@@ -13,7 +13,7 @@ use crate::{
         job_queue::JobOutcomeError,
         steps::{
             local::test_support::serve_json_routes, shared::registration_hold,
-            REGISTRATION_CLEANUP_WAIT, REGISTRATION_COMMIT_TIMEOUT,
+            REGISTRATION_COMMIT_TIMEOUT,
         },
         Job, JobQueue, JobQueueConfig, WorkerRegistrationMode, WorkflowEngines,
     },
@@ -143,13 +143,14 @@ async fn register_during_cleanup(startup_secs: u64, release_after: Option<Durati
         "{reason}"
     );
     let job_timeout = Duration::from_secs(startup_secs + 30);
+    let cleanup_wait = registry.url_cleanup_wait().unwrap();
     assert!(elapsed < job_timeout, "{elapsed:?}");
     assert!(
-        elapsed < REGISTRATION_CLEANUP_WAIT + REGISTRATION_COMMIT_TIMEOUT,
+        elapsed < cleanup_wait + REGISTRATION_COMMIT_TIMEOUT,
         "{elapsed:?}"
     );
-    if job_timeout > REGISTRATION_CLEANUP_WAIT {
-        assert!(elapsed >= REGISTRATION_CLEANUP_WAIT, "{elapsed:?}");
+    if job_timeout > cleanup_wait {
+        assert!(elapsed >= cleanup_wait, "{elapsed:?}");
     }
     assert!(registry.get_id_by_url_or_reservation(&url).is_none());
     assert!(registry.get_url_by_id(&id).is_none());

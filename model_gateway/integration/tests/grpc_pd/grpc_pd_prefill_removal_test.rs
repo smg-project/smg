@@ -19,6 +19,7 @@ use smg::{
 use smg_worker::{
     identity::basic::{RuntimeType, Worker, WorkerType},
     jobs::WorkerJobAsker,
+    workflow::RemovalSelection,
 };
 
 use super::{completion_request, prefill_worker_for};
@@ -134,7 +135,7 @@ async fn submit_removal(bed: &Bed, url: &str) {
         .expect("the test context wires the job queue")
         .submit(Job::RemoveWorker {
             url: url.to_string(),
-            expected_revisions: None,
+            selection: RemovalSelection::ByUrl(None),
             asker: WorkerJobAsker::Api,
         })
         .await

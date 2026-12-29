@@ -50,7 +50,7 @@ pub struct WorkerSyncAdapter {
     cluster_state: ClusterState,
     down_since: Mutex<HashMap<String, Instant>>,
     retired: Mutex<RetiredEndpoints>,
-    retry_imports: Arc<Notify>,
+    retry_imports: Option<Arc<Notify>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -127,6 +127,9 @@ impl WorkerSyncAdapter {
             !node_name.is_empty(),
             "WorkerSyncAdapter requires a non-empty node name"
         );
+        let retry_imports = worker_registry
+            .url_cleanup_wait()
+            .map(|_| Arc::new(Notify::new()));
         Arc::new(Self {
             workers,
             worker_registry,
@@ -134,7 +137,7 @@ impl WorkerSyncAdapter {
             cluster_state,
             down_since: Mutex::new(HashMap::new()),
             retired: Mutex::new(RetiredEndpoints::default()),
-            retry_imports: Arc::new(Notify::new()),
+            retry_imports,
         })
     }
 
@@ -161,9 +164,14 @@ impl WorkerSyncAdapter {
             // Skip the immediate tick because `start` already backfills.
             interval.tick().await;
             loop {
-                tokio::select! {
-                    _ = interval.tick() => reconcile.reconcile_once(),
-                    _ = reconcile.retry_imports.notified() => reconcile.backfill_existing(),
+                if let Some(retry) = &reconcile.retry_imports {
+                    tokio::select! {
+                        _ = interval.tick() => reconcile.reconcile_once(),
+                        _ = retry.notified() => reconcile.backfill_existing(),
+                    }
+                } else {
+                    interval.tick().await;
+                    reconcile.reconcile_once();
                 }
             }
         });
@@ -477,7 +485,7 @@ impl WorkerSyncAdapter {
                 } else {
                     self.worker_registry.import_remote_worker(
                         &remote_worker_state(state),
-                        Some(&self.retry_imports),
+                        self.retry_imports.as_ref(),
                     );
                 }
             }

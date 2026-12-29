@@ -61,11 +61,11 @@ async fn drain_receipt_requires_one_eligible_worker_without_cancelling_a_post() 
         let service = &app.worker_service;
         let absent = Uuid::nil().to_string();
         assert!(matches!(
-            service.delete_worker_with_drain("bad").await,
+            service.delete_worker_strict("bad").await,
             Err(WorkerServiceError::InvalidId { .. })
         ));
         assert!(matches!(
-            service.delete_worker_with_drain(&absent).await,
+            service.delete_worker_strict(&absent).await,
             Err(WorkerServiceError::DrainUnsupported)
         ));
         assert!(matches!(
@@ -73,16 +73,14 @@ async fn drain_receipt_requires_one_eligible_worker_without_cancelling_a_post() 
             Err(WorkerServiceError::NotFound { .. })
         ));
         assert!(matches!(
-            app.worker_service
-                .delete_worker_with_drain(id.as_str())
-                .await,
+            app.worker_service.delete_worker_strict(id.as_str()).await,
             Err(WorkerServiceError::DrainUnsupported)
         ));
     }
     let (app, id) = setup(RouterConfig::default());
     let service = &app.worker_service;
     assert!(matches!(
-        service.delete_worker_with_drain(id.as_str()).await,
+        service.delete_worker_strict(id.as_str()).await,
         Err(WorkerServiceError::QueueNotInitialized)
     ));
     let (queue, mut next) = QueueTest::recording(&app);
@@ -99,10 +97,7 @@ async fn drain_receipt_requires_one_eligible_worker_without_cancelling_a_post() 
         ))
         .unwrap();
     for ineligible in [reserved.as_str(), discovered.as_str()] {
-        let error = service
-            .delete_worker_with_drain(ineligible)
-            .await
-            .unwrap_err();
+        let error = service.delete_worker_strict(ineligible).await.unwrap_err();
         let (status, body, retry) = answer(error).await;
         assert_eq!(status, StatusCode::CONFLICT);
         assert_eq!(body["code"], "WORKER_DRAIN_UNSUPPORTED");
@@ -120,7 +115,7 @@ async fn drain_receipt_requires_one_eligible_worker_without_cancelling_a_post() 
     ] {
         assert_eq!(
             service
-                .delete_worker_with_drain(raw)
+                .delete_worker_strict(raw)
                 .await
                 .unwrap_err()
                 .error_code(),
@@ -130,7 +125,7 @@ async fn drain_receipt_requires_one_eligible_worker_without_cancelling_a_post() 
     assert!(next().is_none());
     drop(next);
     assert!(matches!(
-        service.delete_worker_with_drain(id.as_str()).await,
+        service.delete_worker_strict(id.as_str()).await,
         Err(WorkerServiceError::QueueSubmitFailed { .. })
     ));
     assert!(queue.get_status(URL).is_none());
@@ -160,13 +155,8 @@ async fn drain_receipt_full_store_refuses_before_submission_then_reclaims_capaci
             store.reserve(&pending, gate).unwrap().commit();
         }
     });
-    let (status, body, _) = answer(
-        service
-            .delete_worker_with_drain(id.as_str())
-            .await
-            .unwrap_err(),
-    )
-    .await;
+    let (status, body, _) =
+        answer(service.delete_worker_strict(id.as_str()).await.unwrap_err()).await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(body["code"], "WORKER_DRAIN_RECEIPTS_FULL");
     assert_eq!(store.metrics_snapshot().refusals, 1);
@@ -174,9 +164,9 @@ async fn drain_receipt_full_store_refuses_before_submission_then_reclaims_capaci
     assert!(next().is_none());
     assert!(observed.gate().clone().try_reserve().is_some());
     advance(RECEIPT_TTL).await;
-    let result = service.delete_worker_with_drain(id.as_str()).await.unwrap();
+    let result = service.delete_worker_strict(id.as_str()).await.unwrap();
     assert!(
-        matches!(next(), Some(Job::RemoveHttpRegistration { target, url }) if &target == observed.target() && url == URL)
+        matches!(next(), Some(Job::RemoveWorker { selection: RemovalSelection::Exact(target), url, asker: WorkerJobAsker::Api }) if &target == observed.target() && url == URL)
     );
     let receipt = result.drain.as_ref().unwrap();
     let (instance, key) = (receipt.gateway_instance_id, receipt.receipt_id);
@@ -213,7 +203,7 @@ async fn drain_receipt_cancellation_before_channel_acceptance_releases_the_slot(
     let (app, id, queue) = queued(false);
     let service = &app.worker_service;
     let permit = QueueTest::reserve_slot(&queue).await.unwrap();
-    let mut delete = Box::pin(service.delete_worker_with_drain(id.as_str()));
+    let mut delete = Box::pin(service.delete_worker_strict(id.as_str()));
     assert!(futures::poll!(&mut delete).is_pending());
     assert_eq!(service.drain_receipts.metrics_snapshot().occupied, 1);
     assert_eq!(queue.get_status(URL).unwrap().status, "pending");
@@ -239,7 +229,7 @@ async fn drain_receipt_failed_resubmission_keeps_the_accepted_receipt() {
     app.worker_job_queue.set(queue.clone()).unwrap();
     let service = &app.worker_service;
     let receipt = service
-        .delete_worker_with_drain(id.as_str())
+        .delete_worker_strict(id.as_str())
         .await
         .unwrap()
         .drain
@@ -254,7 +244,7 @@ async fn drain_receipt_failed_resubmission_keeps_the_accepted_receipt() {
     );
     drop(next);
     assert!(matches!(
-        service.delete_worker_with_drain(id.as_str()).await,
+        service.delete_worker_strict(id.as_str()).await,
         Err(WorkerServiceError::QueueSubmitFailed { .. })
     ));
     let status = service
@@ -269,10 +259,10 @@ async fn drain_receipt_deferred_acceptance_survives_first_submitter_cancellation
     let (app, id, queue) = queued(true);
     let service = &app.worker_service;
     let permit = QueueTest::reserve_slot(&queue).await.unwrap();
-    let mut first = Box::pin(service.delete_worker_with_drain(id.as_str()));
+    let mut first = Box::pin(service.delete_worker_strict(id.as_str()));
     assert!(futures::poll!(&mut first).is_pending());
     let receipt = service
-        .delete_worker_with_drain(id.as_str())
+        .delete_worker_strict(id.as_str())
         .await
         .unwrap()
         .drain
@@ -315,7 +305,7 @@ async fn patch_rejects_a_fenced_registration_but_allows_an_ordinary_pause() {
         .transition_status(&id, WorkerStatus::Ready)
         .unwrap();
     let mut events = registry.subscribe_events();
-    service.delete_worker_with_drain(id.as_str()).await.unwrap();
+    service.delete_worker_strict(id.as_str()).await.unwrap();
     QueueTest::state(&queue).concurrency_limit.add_permits(1);
     timeout(Duration::from_secs(5), async {
         while !matches!(events.recv().await.unwrap(), WorkerEvent::StatusChanged { worker_id, new_status: WorkerStatus::Draining, .. } if worker_id == id) {}
@@ -351,13 +341,13 @@ async fn drain_receipt_deferred_duplicates_follow_only_the_observed_gate() {
             .unwrap();
         QueueTest::hold_url_for_tests(&queue, URL, "UpdateWorker");
         let first = service
-            .delete_worker_with_drain(id.as_str())
+            .delete_worker_strict(id.as_str())
             .await
             .unwrap()
             .drain
             .unwrap();
         let retry = service
-            .delete_worker_with_drain(id.as_str())
+            .delete_worker_strict(id.as_str())
             .await
             .unwrap()
             .drain
@@ -426,7 +416,7 @@ async fn drain_receipt_response_loss_and_job_failure_do_not_undo_acceptance() {
         let mut events = app.worker_registry.subscribe_events();
         let (send, receive) = tokio::sync::oneshot::channel();
         let mut response = Box::pin(async {
-            let result = service.delete_worker_with_drain(id.as_str()).await.unwrap();
+            let result = service.delete_worker_strict(id.as_str()).await.unwrap();
             send.send(result.drain.unwrap()).unwrap();
             std::future::pending::<()>().await;
         });
@@ -448,7 +438,7 @@ async fn drain_receipt_response_loss_and_job_failure_do_not_undo_acceptance() {
                 assert!(app.worker_registry.observe_http_drain(&id).unwrap().gate().clone().try_reserve().is_some());
                 assert_eq!(lookup().unwrap().state, "pending");
                 assert!(app.workflow_engines.set(WorkflowEngines::new(&app.router_config)).is_ok());
-                let retry = service.delete_worker_with_drain(id.as_str()).await.unwrap().drain.unwrap();
+                let retry = service.delete_worker_strict(id.as_str()).await.unwrap().drain.unwrap();
                 assert_eq!(retry.receipt_id, receipt.receipt_id);
                 while !matches!(events.recv().await.unwrap(), WorkerEvent::Removed { worker_id, .. } if worker_id == id) {}
                 assert_eq!(lookup().unwrap().state, "drained");

@@ -132,7 +132,7 @@ async fn control_plane_worker_drain_split_listener() {
     assert_eq!(served.status(), StatusCode::OK);
     let delete = |key| {
         client
-            .delete(format!("{admin}/workers/{}?report_drain=true", id.as_str()))
+            .delete(format!("{admin}/workers/{}?drain_mode=strict", id.as_str()))
             .bearer_auth(key)
     };
     let forbidden = delete(USER_KEY).send().await.unwrap();

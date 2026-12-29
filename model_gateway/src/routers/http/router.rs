@@ -65,6 +65,7 @@ use crate::{
         body_timeout::{
             request_body_stalled_response, REQUEST_BODY_STALLED, REQUEST_BODY_TOO_LARGE,
         },
+        edge_body::BodyDuties,
         scheduler::PreemptionGuard,
         sse_keepalive::names_event_stream,
         AuthenticatedTenantId, ReportedRefusal, TenantRequestMeta,
@@ -93,11 +94,12 @@ use crate::{
             kv_transfer::DATA_PARALLEL_RANK_HEADER,
             overload,
             place_request::Callers,
-            placement,
-            placement::{CountAtSend, PlacementFailure, PlacementInputs, RefusalSite},
+            placement::{self, CountAtSend, PlacementFailure, PlacementInputs, RefusalSite},
             realtime::{
-                rest::forward_realtime_rest, webrtc, webrtc::handle_realtime_webrtc,
-                ws::handle_realtime_ws, RealtimeLabels, RealtimeRegistry,
+                rest::forward_realtime_rest,
+                webrtc::{self, handle_realtime_webrtc},
+                ws::handle_realtime_ws,
+                RealtimeLabels, RealtimeRegistry,
             },
             request_lease::{ReleasePoint, RequestLease, RoutingDerivatives},
             responses_compat::lower_responses_request_for_local_backend,
@@ -2415,17 +2417,25 @@ impl Router {
         response: Response,
         max_body_bytes: usize,
     ) -> Response {
-        let (parts, response_body) = response.into_parts();
-        let keep_worker = |mut answer: Response| {
-            if let Some(worker) = parts.headers.get(&header_utils::HEADER_ROUTED_WORKER_ID) {
-                answer.headers_mut().insert(
-                    header_utils::HEADER_ROUTED_WORKER_ID.clone(),
-                    worker.clone(),
-                );
-            }
-            crate::middleware::edge_body::BodyDuties::transfer_http_drain(&parts.extensions, answer)
-        };
-        let body_bytes = match to_bytes(response_body, max_body_bytes).await {
+        let (mut parts, body) = response.into_parts();
+        let bytes = to_bytes(body, max_body_bytes).await;
+        let mut answer = Self::rerank_answer(req, canonical_model, &parts, bytes, max_body_bytes);
+        if let Some(worker) = parts.headers.remove(&header_utils::HEADER_ROUTED_WORKER_ID) {
+            answer
+                .headers_mut()
+                .insert(header_utils::HEADER_ROUTED_WORKER_ID.clone(), worker);
+        }
+        BodyDuties::replace(parts, answer)
+    }
+
+    fn rerank_answer(
+        req: RerankResponseSpec,
+        canonical_model: Option<&str>,
+        parts: &http::response::Parts,
+        bytes: Result<Bytes, axum::Error>,
+        max_body_bytes: usize,
+    ) -> Response {
+        let body_bytes = match bytes {
             Ok(bytes) => bytes,
             Err(e) => {
                 if e.source()
@@ -2436,16 +2446,16 @@ impl Router {
                         limit = max_body_bytes,
                         "Rerank worker response exceeded the body limit"
                     );
-                    return keep_worker(error::bad_gateway(
+                    return error::bad_gateway(
                         WORKER_BODY_TOO_LARGE,
                         format!("Rerank response from worker exceeded {max_body_bytes} bytes"),
-                    ));
+                    );
                 }
                 error!("Failed to read rerank worker response: {e}");
-                return keep_worker(error::bad_gateway(
+                return error::bad_gateway(
                     "read_response_body_failed",
                     format!("Failed to get response body: {e}"),
-                ));
+                );
             }
         };
         let worker = match serde_json::from_slice::<RerankWorkerResponse>(&body_bytes) {
@@ -2458,12 +2468,12 @@ impl Router {
                     .and_then(|value| value.to_str().ok())
                     .unwrap_or("no content type");
                 warn!(%status, content_type, "Rerank worker response is in no rerank shape: {e}");
-                return keep_worker(error::bad_gateway(
+                return error::bad_gateway(
                     "call_upstream_decode_error",
                     format!(
                         "Rerank response from worker ({status}, {content_type}) is not a rerank answer: {e}"
                     ),
-                ));
+                );
             }
         };
         let model = canonical_model.map_or(req.model, ToOwned::to_owned);
@@ -2475,7 +2485,7 @@ impl Router {
         if !req.return_documents {
             rerank_response.drop_documents();
         }
-        keep_worker(Json(rerank_response).into_response())
+        Json(rerank_response).into_response()
     }
 }
 
@@ -3006,14 +3016,8 @@ fn worker_error(status: StatusCode) {
     }
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "the answer, its accounting and the request's end are passed separately"
-)]
 fn relay_transcription_stream(
-    res: reqwest::Response,
-    relay: Option<smg_worker::http_dispatch::HttpDispatchPermit>,
-    status: StatusCode,
+    reply: Response<impl Stream<Item = Result<Bytes, reqwest::Error>> + Send + Unpin + 'static>,
     worker: &Arc<dyn Worker>,
     end: placement::RequestEnd,
     load_guard: WorkerLoadGuard,
@@ -3023,9 +3027,10 @@ fn relay_transcription_stream(
 ) -> Response {
     // Whisper backends may ignore `stream=true` and return a normal JSON body; do not relabel
     // non-SSE responses as SSE.
-    let mut response_headers = header_utils::preserve_response_headers(res.headers());
+    let (parts, stream) = reply.into_parts();
+    let status = parts.status;
+    let mut response_headers = parts.headers;
     header_utils::insert_routed_worker_id(&mut response_headers, worker.redacted_url());
-    let stream = GuardedStream::new(res.bytes_stream(), relay);
     const STREAM_RELAY_BUFFER: usize = 32;
     let (tx, rx) = mpsc::channel::<Result<Bytes, String>>(STREAM_RELAY_BUFFER);
     let worker_for_stream = worker.clone();

@@ -11,13 +11,13 @@ use openai_protocol::worker::{RuntimeType, WorkerSpec, WorkerType, WorkerUpdateR
 pub use queue::{JobOutcomeError, JobQueueConfig};
 use smg_mcp::McpConfig;
 use smg_worker::{
-    http_dispatch::HttpDrainTarget,
     identity::endpoint::{grpc_registration_url, Endpoint},
     jobs::{
         queue::{self, JobHost, JobRun, QueueJob},
         WorkerJob, WorkerJobAsker,
     },
     registry::WorkerId,
+    workflow::RemovalSelection,
 };
 use tracing::{debug, info, warn};
 use wfaas::{
@@ -65,14 +65,8 @@ pub enum Job {
     },
     RemoveWorker {
         url: String,
-        /// Keyed by registry worker id; an id mapped to `None` is removed at any revision, and
-        /// `None` removes every match unguarded.
-        expected_revisions: Option<HashMap<String, Option<u64>>>,
+        selection: RemovalSelection,
         asker: WorkerJobAsker,
-    },
-    RemoveHttpRegistration {
-        url: String,
-        target: HttpDrainTarget,
     },
     InitializeWorkersFromConfig {
         router_config: Box<RouterConfig>,
@@ -107,9 +101,7 @@ impl Job {
             Job::AddWorker { .. } => Self::REGISTRATION_TYPE,
             Job::UpdateWorker { .. } => WorkerJob::UPDATE_TYPE,
             Job::RefreshWorkerLabels { .. } => WorkerJob::REFRESH_LABELS_TYPE,
-            Job::RemoveWorker { .. } | Job::RemoveHttpRegistration { .. } => {
-                WorkerJob::REMOVAL_TYPE
-            }
+            Job::RemoveWorker { .. } => WorkerJob::REMOVAL_TYPE,
             Job::InitializeWorkersFromConfig { .. } => "InitializeWorkersFromConfig",
             Job::InitializeMcpServers { .. } => "InitializeMcpServers",
             Job::RegisterMcpServer { .. } => "RegisterMcpServer",
@@ -146,7 +138,7 @@ impl Job {
             Job::AddWorker { config, .. } => &config.url,
             Job::UpdateWorker { url, .. } => url,
             Job::RefreshWorkerLabels { url, .. } => url,
-            Job::RemoveWorker { url, .. } | Job::RemoveHttpRegistration { url, .. } => url,
+            Job::RemoveWorker { url, .. } => url,
             Job::InitializeWorkersFromConfig { .. } => "startup",
             Job::InitializeMcpServers { .. } => "startup",
             Job::RegisterMcpServer { config } => &config.name,
@@ -174,22 +166,24 @@ impl QueueJob for Job {
     }
 
     fn is_removal(&self) -> bool {
-        matches!(
-            self,
-            Self::RemoveWorker { .. } | Self::RemoveHttpRegistration { .. }
-        )
+        matches!(self, Self::RemoveWorker { .. })
     }
 
     fn merge_removals(held: Self, newer: Self) -> Result<Self, (Self, Self)> {
         if let (
-            Self::RemoveHttpRegistration { url, target },
-            Self::RemoveHttpRegistration {
+            Self::RemoveWorker {
+                url,
+                selection: RemovalSelection::Exact(target),
+                asker,
+            },
+            Self::RemoveWorker {
                 url: next_url,
-                target: next,
+                selection: RemovalSelection::Exact(next),
+                asker: next_asker,
             },
         ) = (&held, &newer)
         {
-            if url == next_url && target == next {
+            if url == next_url && asker == next_asker && target == next {
                 return Ok(held);
             }
         }
@@ -197,12 +191,12 @@ impl QueueJob for Job {
         let (
             Self::RemoveWorker {
                 url,
-                expected_revisions,
+                selection: RemovalSelection::ByUrl(expected_revisions),
                 asker,
             },
             Self::RemoveWorker {
                 url: newer_url,
-                expected_revisions: newer_revisions,
+                selection: RemovalSelection::ByUrl(newer_revisions),
                 asker: newer_asker,
             },
         ) = jobs
@@ -232,7 +226,6 @@ impl QueueJob for Job {
             | Job::UpdateWorker { asker, .. }
             | Job::RefreshWorkerLabels { asker, .. }
             | Job::RemoveWorker { asker, .. } => Some(asker),
-            Job::RemoveHttpRegistration { .. } => Some(&WorkerJobAsker::Api),
             Job::InitializeWorkersFromConfig { .. }
             | Job::InitializeMcpServers { .. }
             | Job::RegisterMcpServer { .. }
@@ -266,7 +259,7 @@ impl From<WorkerJob> for Job {
                 asker,
             } => Self::RemoveWorker {
                 url,
-                expected_revisions,
+                selection: RemovalSelection::ByUrl(expected_revisions),
                 asker,
             },
         }
@@ -431,12 +424,12 @@ async fn queue_removal(
         .ok_or_else(|| "Worker job queue not initialized".to_string())?;
     let job = Job::RemoveWorker {
         url: url.to_string(),
-        expected_revisions: Some(
+        selection: RemovalSelection::ByUrl(Some(
             entries
                 .into_iter()
                 .map(|(id, revision)| (id, Some(revision)))
                 .collect(),
-        ),
+        )),
         asker,
     };
     if queue.claim_if_idle(&job) {
@@ -467,18 +460,12 @@ fn removal_wait() -> Duration {
 async fn run_worker_removal(
     context: &Arc<AppContext>,
     url: &str,
-    expected_revisions: Option<HashMap<String, Option<u64>>>,
+    selection: RemovalSelection,
     asker: WorkerJobAsker,
-    exact: Option<HttpDrainTarget>,
 ) -> Result<String, String> {
     let engines = workflow_engines(context)?;
-    let mut data = create_worker_removal_workflow_data(
-        url.to_string(),
-        expected_revisions,
-        Arc::clone(context),
-        asker,
-    );
-    data.config.exact_http_registration = exact;
+    let data =
+        create_worker_removal_workflow_data(url.to_string(), selection, Arc::clone(context), asker);
     run_workflow(
         &engines.worker_removal,
         "worker_removal",
@@ -822,28 +809,9 @@ impl JobHost for AppContext {
             }
             Job::RemoveWorker {
                 url,
-                expected_revisions,
+                selection,
                 asker,
-            } => {
-                run_worker_removal(
-                    context,
-                    url,
-                    expected_revisions.clone(),
-                    asker.clone(),
-                    None,
-                )
-                .await
-            }
-            Job::RemoveHttpRegistration { url, target } => {
-                run_worker_removal(
-                    context,
-                    url,
-                    None,
-                    WorkerJobAsker::Api,
-                    Some(target.clone()),
-                )
-                .await
-            }
+            } => run_worker_removal(context, url, selection.clone(), asker.clone()).await,
             Job::AddWasmModule { config } => {
                 let engines = workflow_engines(context)?;
 

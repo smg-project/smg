@@ -14,8 +14,8 @@ mod sealed {
 /// Controls generation construction under the lock rules of [`Generation::of`].
 /// Routing hosts implement [`RoutedGeneration`] and return [`Routed`] from [`Generation::publication`].
 pub trait Publication<G: Generation>: sealed::Sealed<G> {
-    /// Initialize registration and projection state only for hosts that publish routing pools.
-    fn on_routed<T: Default>(self, init: impl FnOnce() -> T) -> T;
+    /// Whether the registry publishes routing pools alongside membership.
+    fn is_routed(&self) -> bool;
 
     /// Refresh a model over its existing membership and registration bindings.
     fn default_again_model(self, previous: &G, model_id: &str) -> Option<G>;
@@ -52,8 +52,8 @@ pub(super) struct Membership;
 impl<G: Generation> sealed::Sealed<G> for Membership {}
 
 impl<G: Generation> Publication<G> for Membership {
-    fn on_routed<T: Default>(self, _: impl FnOnce() -> T) -> T {
-        T::default()
+    fn is_routed(&self) -> bool {
+        false
     }
 
     fn default_again_model(self, previous: &G, model_id: &str) -> Option<G> {
@@ -113,8 +113,8 @@ pub struct Routed;
 impl<G: RoutedGeneration> sealed::Sealed<G> for Routed {}
 
 impl<G: RoutedGeneration> Publication<G> for Routed {
-    fn on_routed<T: Default>(self, init: impl FnOnce() -> T) -> T {
-        init()
+    fn is_routed(&self) -> bool {
+        true
     }
 
     fn default_again_model(self, previous: &G, model_id: &str) -> Option<G> {
@@ -155,13 +155,15 @@ impl<G: RoutedGeneration> Publication<G> for Routed {
     }
 }
 
-/// Staged edits must survive a failed generation build. The members and their bindings are
-/// seeded from one generation and are only discarded after every pending model has built.
+/// Membership and its registration bindings always come from the same rows.
+/// Only the publication boundary edits the two columns.
 #[derive(Debug)]
-pub(super) struct PendingModel {
-    members: Vec<Arc<dyn Worker>>,
+pub(super) struct Projection<M> {
+    members: M,
     dispatch: DispatchProjection,
 }
+
+pub(super) type PendingModel = Projection<Vec<Arc<dyn Worker>>>;
 
 impl PendingModel {
     pub(super) fn empty<G: Generation>() -> Self {
@@ -183,25 +185,113 @@ impl PendingModel {
     }
 
     pub(super) fn upsert(&mut self, registered: &RegisteredWorker) {
-        let worker = &registered.worker;
-        self.remove(|member| member.url() == worker.url());
+        self.remove(|member| member.url() == registered.worker.url());
         self.dispatch.push_member(registered);
-        self.members.push(Arc::clone(worker));
+        self.members.push(Arc::clone(&registered.worker));
     }
 
+    pub(super) fn remove(&mut self, matches: impl Fn(&Arc<dyn Worker>) -> bool) {
+        if let Some(index) = self.members.iter().position(matches) {
+            self.dispatch.remove_member(&self.members, index);
+            self.members.remove(index);
+        }
+    }
+
+    /// Retain staged edits until all builds succeed, including on unwind.
     pub(super) fn build<G: Generation>(&mut self, model_id: &str) -> Arc<G> {
-        WorkerRegistry::<G>::model_value(
+        build_model(
             model_id,
             Arc::from(self.members.as_slice()),
             &mut self.dispatch,
         )
     }
+}
 
-    pub(super) fn remove(&mut self, matches: impl Fn(&Arc<dyn Worker>) -> bool) {
-        // The model index has at most one worker per URL.
-        if let Some(index) = self.members.iter().position(matches) {
-            self.dispatch.remove_member(&self.members, index);
-            self.members.remove(index);
+impl Projection<Workers> {
+    pub(super) fn unchanged<G: Generation>(previous: &G) -> Self {
+        Self {
+            members: Arc::clone(previous.members()),
+            dispatch: DispatchProjection::from_generation(previous),
         }
+    }
+
+    pub(super) fn first<G: Generation>(row: &RegisteredWorker) -> Self {
+        let mut dispatch = DispatchProjection::new::<G>();
+        dispatch.push_member(row);
+        Self {
+            members: Arc::from([Arc::clone(&row.worker)]),
+            dispatch,
+        }
+    }
+
+    /// A model has at most one member per URL. Copy survivors once, in pool
+    /// order, without first cloning the member being replaced or removed.
+    pub(super) fn edit<'a, G: Generation>(
+        previous: &'a G,
+        remove: impl Fn(&Arc<dyn Worker>) -> bool,
+        append: Option<&RegisteredWorker>,
+    ) -> (Self, Option<&'a Arc<dyn Worker>>) {
+        let old = previous.members();
+        let at = old.iter().position(remove);
+        if at.is_none() && append.is_none() {
+            return (Self::unchanged(previous), None);
+        }
+        let mut dispatch = DispatchProjection::from_generation(previous);
+        if let Some(index) = at {
+            dispatch.remove_member(old, index);
+        }
+        if let Some(row) = append {
+            dispatch.push_member(row);
+        }
+        let (before, tail) = old.split_at(at.unwrap_or(old.len()));
+        let members = before
+            .iter()
+            .chain(tail.iter().skip(1))
+            .chain(append.map(|row| &row.worker))
+            .cloned()
+            .collect();
+        (Self { members, dispatch }, tail.first())
+    }
+
+    pub(super) fn members(&self) -> &[Arc<dyn Worker>] {
+        &self.members
+    }
+
+    pub(super) fn model<G: Generation>(mut self, id: &str) -> Arc<G> {
+        build_model(id, self.members, &mut self.dispatch)
+    }
+
+    pub(super) fn fleet<G: Generation>(
+        mut self,
+        aliases: impl FnOnce() -> Vec<PublishedModelAlias>,
+    ) -> G {
+        G::publication().fleet(self.members, aliases, |members| {
+            RoutingSnapshot::of_fleet(members).with_dispatch(&mut self.dispatch)
+        })
+    }
+}
+
+fn build_model<G: Generation>(
+    id: &str,
+    members: Workers,
+    dispatch: &mut DispatchProjection,
+) -> Arc<G> {
+    Arc::new(G::publication().model(id, members, |members| {
+        RoutingSnapshot::of(members).with_dispatch(dispatch)
+    }))
+}
+
+impl<G: Generation> WorkerRegistry<G> {
+    pub(super) fn fleet_members(&self) -> Projection<Workers> {
+        let mut dispatch = DispatchProjection::new::<G>();
+        let members = self
+            .workers
+            .iter()
+            .map(|entry| {
+                dispatch.push_member(entry.value());
+                Arc::clone(&entry.worker)
+            })
+            .collect();
+        Projection { members, dispatch }
     }
 }

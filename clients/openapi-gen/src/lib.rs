@@ -119,8 +119,8 @@ struct ParameterSchema {
     items: Option<Box<ParameterSchema>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     format: Option<&'static str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    default: Option<bool>,
+    #[serde(rename = "enum", skip_serializing_if = "Option::is_none")]
+    values: Option<&'static [&'static str]>,
 }
 
 impl ParameterSchema {
@@ -129,7 +129,7 @@ impl ParameterSchema {
             schema_type: schema_type.to_string(),
             items: None,
             format: None,
-            default: None,
+            values: None,
         }
     }
 
@@ -138,7 +138,7 @@ impl ParameterSchema {
             schema_type: "array".to_string(),
             items: Some(Box::new(Self::of(item_type))),
             format: None,
-            default: None,
+            values: None,
         }
     }
 }
@@ -592,7 +592,7 @@ fn drain_middleware_responses(edge_error: &str) -> BTreeMap<String, Response> {
 fn worker_deletion_responses(worker_error: &str, edge_error: &str) -> BTreeMap<String, Response> {
     let accepted = inline_status_response(
         "Removal queued or deferred, not necessarily fenced. Losing this response does not cancel an accepted job. \
-         Reporting retries for the same registration reuse its receipt without extending its lifetime of up to 48 hours from the original reservation. \
+         Repeated strict DELETEs for the same registration reuse its receipt without extending its lifetime of up to 48 hours from the original reservation. \
          At capacity the gateway evicts the oldest eligible terminal receipt (drained or not_proven) at reservation time. \
          Receipts with submissions in progress and live pending or stopped receipts are not eligible.",
         serde_json::json!({
@@ -620,9 +620,9 @@ fn worker_deletion_responses(worker_error: &str, edge_error: &str) -> BTreeMap<S
         serde_json::json!({"oneOf": [schema_ref(worker_error), schema_ref(edge_error)]}),
     ));
     for (code, description) in [
-        ("400", "BAD_REQUEST: invalid worker UUID, unknown query key, or duplicate or invalid report_drain"),
+        ("400", "BAD_REQUEST: invalid worker UUID, unknown query key, or duplicate or invalid drain_mode. Only drain_mode=strict is accepted."),
         ("404", "WORKER_NOT_FOUND: the worker ID is unknown"),
-        ("409", "WORKER_CONTROLLER_OWNED: the controller owns the worker list; WORKER_DRAIN_UNSUPPORTED: drain reporting requires one locally managed regular HTTP worker in regular HTTP mode, without IGW, external providers, mesh imports, discovery ownership, DP ranks or Realtime support"),
+        ("409", "WORKER_CONTROLLER_OWNED: the controller owns the worker list; WORKER_DRAIN_UNSUPPORTED: strict removal requires one locally managed regular HTTP worker in regular HTTP mode, without IGW, external providers, mesh imports, discovery ownership, DP ranks or Realtime support"),
         ("500", "INTERNAL_SERVER_ERROR: the removal could not be queued. If an audited mutation task fails to return an answer, the response has no body."),
     ] {
         responses.extend(status_response(code, worker_error, description));
@@ -1111,12 +1111,12 @@ pub fn document() -> anyhow::Result<OpenApiDoc> {
             )),
             delete: Some(operation(
                 "deleteWorker",
-                "Remove a worker. report_drain=true targets this exact registration and returns a gateway-local receipt. Omit it or pass false for ordinary removal without a receipt.",
+                "Remove a worker. Omit drain_mode for ordinary removal without a receipt. drain_mode=strict targets only the observed registration and returns a gateway-local receipt. Once applied, its dispatch fence is permanent even if removal fails. A replacement registration is not removed.",
                 Some({
                     let mut params = worker_id_param;
-                    params.push(typed_query_param("report_drain", ParameterSchema {
-                        default: Some(false),
-                        ..ParameterSchema::of("boolean")
+                    params.push(typed_query_param("drain_mode", ParameterSchema {
+                        values: Some(&["strict"]),
+                        ..ParameterSchema::of("string")
                     }));
                     params
                 }),

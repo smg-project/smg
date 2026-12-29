@@ -115,8 +115,8 @@ fn accepted(id: &WorkerId) -> Value {
     json!({"status":"accepted", "worker_id":id, "message":"Worker removal queued for background processing"})
 }
 
-async fn report(app: &Router, id: &WorkerId, revision: u64) -> Value {
-    let uri = format!("/workers/{}?report_drain=true", id.as_str());
+async fn strict_delete(app: &Router, id: &WorkerId, revision: u64) -> Value {
+    let uri = format!("/workers/{}?drain_mode=strict", id.as_str());
     let (status, mut body) = send(app, "DELETE", &uri, None).await;
     assert_eq!(status, StatusCode::ACCEPTED, "{body}");
     let receipt = body.as_object_mut().unwrap().remove("drain").unwrap();
@@ -162,10 +162,19 @@ async fn invalid_drain_queries_never_fall_back_to_plain_removal() {
     let url = "http://valid:8000";
     let id = registry.register(worker(url, "m", 0)).unwrap();
     for query in [
-        "report_drain=bogus",
-        "report_drain=",
-        "report_drain=true&report_drain=false",
-        "report_drian=true",
+        "report_drain=true",
+        "report_drain=false",
+        "drain_mode",
+        "drain_mode=",
+        "drain_mode=true",
+        "drain_mode=false",
+        "drain_mode=ordinary",
+        "drain_mode=STRICT",
+        "drain_mode=strict&drain_mode=strict",
+        "drain_mode=strict&drain_mode=bogus",
+        "drain_mode=strict&report_drain=false",
+        "drain_mode=strict&unknown=1",
+        "drain_mdoe=strict",
     ] {
         let uri = format!("/workers/{}?{query}", id.as_str());
         let (status, error) = send(&app, "DELETE", &uri, None).await;
@@ -195,12 +204,12 @@ async fn invalid_drain_queries_never_fall_back_to_plain_removal() {
             "WORKER_DRAIN_UNSUPPORTED",
         ),
     ] {
-        let uri = format!("/workers/{raw}?report_drain=true");
+        let uri = format!("/workers/{raw}?drain_mode=strict");
         let (status, error) = send(&app, "DELETE", &uri, None).await;
         assert_eq!(status, expected);
         assert_eq!(error["code"], code);
         if expected == StatusCode::CONFLICT {
-            assert_eq!(error["error"], "Drain reporting requires one locally managed regular HTTP worker without Realtime support");
+            assert_eq!(error["error"], "Strict removal requires one locally managed regular HTTP worker without Realtime support");
         }
     }
     assert_eq!(
@@ -214,17 +223,15 @@ async fn only_opted_in_deletes_mint_a_gateway_local_receipt() {
     let (context, app) = gateway().await;
     let registry = &context.worker_registry;
     let mut events = registry.subscribe_events();
-    for (name, query) in [("plain", ""), ("disabled", "?report_drain=false")] {
-        let id = registry
-            .register(worker(&format!("http://{name}:8000"), "m", 0))
-            .unwrap();
-        let uri = format!("/workers/{}{query}", id.as_str());
-        assert_eq!(
-            send(&app, "DELETE", &uri, None).await,
-            (StatusCode::ACCEPTED, accepted(&id))
-        );
-        wait_for_worker(&mut events, &id, None).await;
-    }
+    let plain = registry
+        .register(worker("http://plain:8000", "m", 0))
+        .unwrap();
+    let uri = format!("/workers/{}", plain.as_str());
+    assert_eq!(
+        send(&app, "DELETE", &uri, None).await,
+        (StatusCode::ACCEPTED, accepted(&plain))
+    );
+    wait_for_worker(&mut events, &plain, None).await;
     let id = registry
         .register(worker("http://idle:8000", "m", 0))
         .unwrap();
@@ -233,7 +240,7 @@ async fn only_opted_in_deletes_mint_a_gateway_local_receipt() {
         .unwrap()
         .target()
         .registration_revision();
-    let receipt = report(&app, &id, revision).await;
+    let receipt = strict_delete(&app, &id, revision).await;
     wait_for_worker(&mut events, &id, None).await;
     expect_state(&app, &receipt, "drained").await;
     let (_, other) = gateway().await;
@@ -251,16 +258,16 @@ async fn repeated_reports_reuse_the_receipt_without_extending_its_expiry() {
     QueueTest::hold_url_for_tests(context.worker_job_queue.get().unwrap(), url, "UpdateWorker");
 
     time::pause();
-    let receipt = report(&app, &id, revision).await;
+    let receipt = strict_delete(&app, &id, revision).await;
     let day = Duration::from_secs(24 * 60 * 60);
     time::advance(day).await;
-    assert_eq!(report(&app, &id, revision).await, receipt);
+    assert_eq!(strict_delete(&app, &id, revision).await, receipt);
     let tick = Duration::from_nanos(1);
     time::advance(day - tick).await;
     expect_state(&app, &receipt, "pending").await;
     time::advance(tick).await;
     expect_missing(&app, &receipt).await;
-    let renewed = report(&app, &id, revision).await;
+    let renewed = strict_delete(&app, &id, revision).await;
     assert_ne!(renewed["receipt_id"], receipt["receipt_id"]);
     expect_state(&app, &renewed, "pending").await;
 }
@@ -279,7 +286,7 @@ async fn full_store_evicts_oldest_terminal_receipts_before_live_drains() {
     let observed = registry.observe_http_drain(&active).unwrap();
     let handoff = observed.gate().clone().try_reserve().unwrap();
     let mut events = registry.subscribe_events();
-    let live = report(&app, &active, observed.target().registration_revision()).await;
+    let live = strict_delete(&app, &active, observed.target().registration_revision()).await;
     wait_for_worker(&mut events, &active, None).await;
     drop(events);
 
@@ -301,7 +308,7 @@ async fn full_store_evicts_oldest_terminal_receipts_before_live_drains() {
             .unwrap()
             .target()
             .registration_revision();
-        report(&app, &id, revision)
+        strict_delete(&app, &id, revision)
     };
 
     time::pause();
@@ -315,7 +322,7 @@ async fn full_store_evicts_oldest_terminal_receipts_before_live_drains() {
         replace();
         context
             .worker_service
-            .delete_worker_with_drain(id.as_str())
+            .delete_worker_strict(id.as_str())
             .await
             .unwrap();
     }
@@ -354,7 +361,7 @@ async fn patch_cannot_replace_a_fenced_worker_during_settle() {
     let id = registry.register(original.clone()).unwrap();
     let observed = registry.observe_http_drain(&id).unwrap();
     let mut events = registry.subscribe_events();
-    let receipt = report(&app, &id, observed.target().registration_revision()).await;
+    let receipt = strict_delete(&app, &id, observed.target().registration_revision()).await;
     wait_for_worker(&mut events, &id, Some(WorkerStatus::Draining)).await;
 
     let uri = format!("/workers/{}", id.as_str());
@@ -396,7 +403,7 @@ async fn queued_removal_tracks_the_original_registration_on_either_side_of_the_f
             .await
             .unwrap();
         let mut events = registry.subscribe_events();
-        let receipt = report(&app, &id, observed.target().registration_revision()).await;
+        let receipt = strict_delete(&app, &id, observed.target().registration_revision()).await;
         assert!(queue.get_status(url).is_some());
         expect_state(&app, &receipt, "pending").await;
         let successor = worker(url, "new", 0);
@@ -568,7 +575,7 @@ async fn worker_drain_tracks_held_headers_and_sse_after_row_removal() {
     let open_a = tokio::spawn(chat(app.clone(), "worker-a"));
     timeout(LIMIT, a.entered).await.unwrap().unwrap();
     let mut events = registry.subscribe_events();
-    let receipt = report(&app, &id, observed.target().registration_revision()).await;
+    let receipt = strict_delete(&app, &id, observed.target().registration_revision()).await;
     wait_for_worker(&mut events, &id, Some(WorkerStatus::Draining)).await;
     assert!(!open_a.is_finished());
     assert!(registry.get(&id).is_some());

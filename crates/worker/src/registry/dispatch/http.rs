@@ -14,7 +14,9 @@ use super::Dispatch;
 use crate::{
     identity::basic::Worker,
     labels::DISCOVERY_PROVIDER_LABEL,
-    registry::{Generation, RoutingPool, WorkerId, WorkerOrigin, WorkerRegistry},
+    registry::{
+        Generation, RegistrationTarget, RoutingPool, WorkerId, WorkerOrigin, WorkerRegistry,
+    },
     worker::WorkerStatus,
 };
 
@@ -30,7 +32,7 @@ impl<G: Generation> WorkerRegistry<G> {
         let lock = self.mutation_lock_for(id);
         let _guard = lock.lock();
         self.registration(id)
-            .is_some_and(|row| row.dispatch.http_fenced())
+            .is_some_and(|row| row.dispatch.is_fenced())
     }
 
     /// Capture the gate and queue key together, without closing admission.
@@ -42,39 +44,43 @@ impl<G: Generation> WorkerRegistry<G> {
         let _guard = lock.lock();
         // Removal holds this lock from detaching the row through unbinding its URL.
         // A remaining binding without a row is a reservation, not a drain target.
-        let (worker, gate) = self.drainable_http_registration(id).map_err(|error| {
-            if error == HttpDrainObservationError::NotFound
-                && self.url_to_id.iter().any(|entry| entry.value() == id)
-            {
+        let Some(row) = self.registration(id) else {
+            return Err(if self.url_to_id.iter().any(|entry| entry.value() == id) {
                 HttpDrainObservationError::Unsupported
             } else {
-                error
-            }
-        })?;
-        Ok(HttpDrainObservation {
-            target: HttpDrainTarget {
-                worker_id: id.clone(),
-                registration_revision: gate.registration_revision(),
-                registry_instance_id: self.http_dispatch_instance_id(),
-            },
-            url: worker.url().to_string(),
-            gate,
-        })
-    }
-
-    /// Caller holds the ID's mutation lock. Tracked dispatch alone does not imply local ownership.
-    fn drainable_http_registration(
-        &self,
-        id: &WorkerId,
-    ) -> Result<HttpRegistration, HttpDrainObservationError> {
-        let row = self
-            .registration(id)
-            .ok_or(HttpDrainObservationError::NotFound)?;
+                HttpDrainObservationError::NotFound
+            });
+        };
+        let registration_revision = row
+            .dispatch
+            .removal_revision(row.worker.as_ref(), self.origin_of(id))
+            .ok_or(HttpDrainObservationError::Unsupported)?;
         let Dispatch::Http(gate) = row.dispatch else {
             return Err(HttpDrainObservationError::Unsupported);
         };
-        let worker = row.worker;
-        if self.origin_of(id) != Some(WorkerOrigin::Local)
+        Ok(HttpDrainObservation {
+            target: RegistrationTarget {
+                worker_id: id.clone(),
+                registration_revision,
+                registry_instance_id: self.http_dispatch_instance_id(),
+            },
+            url: row.worker.url().to_string(),
+            gate,
+        })
+    }
+}
+
+impl Dispatch {
+    /// Recheck eligibility at each write: a tracked worker need not be locally managed.
+    pub(in crate::registry) fn removal_revision(
+        &self,
+        worker: &dyn Worker,
+        origin: Option<WorkerOrigin>,
+    ) -> Option<u64> {
+        let Self::Http(gate) = self else {
+            return None;
+        };
+        if origin != Some(WorkerOrigin::Local)
             || worker.is_dp_aware()
             || worker.is_realtime_capable()
             || worker
@@ -83,63 +89,11 @@ impl<G: Generation> WorkerRegistry<G> {
                 .labels
                 .contains_key(DISCOVERY_PROVIDER_LABEL)
         {
-            return Err(HttpDrainObservationError::Unsupported);
-        }
-        Ok((worker, gate))
-    }
-
-    #[cfg(feature = "workflow")]
-    fn matching_http_registration_locked(
-        &self,
-        target: &HttpDrainTarget,
-    ) -> Option<HttpRegistration> {
-        if target.registry_instance_id != self.http_dispatch_instance_id() {
             return None;
         }
-        let row = self.drainable_http_registration(&target.worker_id).ok()?;
-        (row.1.registration_revision() == target.registration_revision).then_some(row)
-    }
-
-    #[cfg(feature = "workflow")]
-    pub(crate) fn current_http_registration(
-        &self,
-        target: &HttpDrainTarget,
-    ) -> Option<Arc<dyn Worker>> {
-        let lock = self.mutation_lock_for(&target.worker_id);
-        let _guard = lock.lock();
-        self.matching_http_registration_locked(target)
-            .map(|(worker, _)| worker)
-    }
-
-    #[cfg(feature = "workflow")]
-    pub(crate) fn fence_http_registration(
-        &self,
-        target: &HttpDrainTarget,
-    ) -> Option<(Arc<dyn Worker>, WorkerStatus)> {
-        self.transition_under_lock(&target.worker_id, None, |_| {
-            let Some((worker, gate)) = self.matching_http_registration_locked(target) else {
-                return (None, None);
-            };
-            let previous = worker.status();
-            // Upgrade an ordinary pause even when the status write would be a no-op.
-            gate.fence();
-            (Some((worker, previous)), Some(WorkerStatus::Draining))
-        })?
-        .0
-    }
-
-    #[cfg(feature = "workflow")]
-    pub(crate) fn remove_http_registration(
-        &self,
-        target: &HttpDrainTarget,
-    ) -> Option<Arc<dyn Worker>> {
-        self.remove_if(&target.worker_id, |_| {
-            self.matching_http_registration_locked(target).is_some()
-        })
+        Some(gate.registration_revision())
     }
 }
-
-type HttpRegistration = (Arc<dyn Worker>, Arc<HttpDispatchGate>);
 
 /// The admission rule for one position in a published regular HTTP pool.
 #[derive(Debug, Clone)]
@@ -156,41 +110,16 @@ pub enum HttpDispatch {
 #[error("missing HTTP dispatch binding")]
 pub struct MissingHttpDispatch;
 
-/// A registration revision is unique only within the registry that issued it.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct HttpDrainTarget {
-    worker_id: WorkerId,
-    registration_revision: u64,
-    registry_instance_id: Uuid,
-}
-
-impl HttpDrainTarget {
-    /// The registry row named by the request.
-    pub fn worker_id(&self) -> &WorkerId {
-        &self.worker_id
-    }
-
-    /// The gate's immutable registration revision, not the mutable worker revision.
-    pub fn registration_revision(&self) -> u64 {
-        self.registration_revision
-    }
-
-    /// The instance that issued this revision.
-    pub fn registry_instance_id(&self) -> Uuid {
-        self.registry_instance_id
-    }
-}
-
 /// The URL schedules the job; only the target authorizes removal.
 pub struct HttpDrainObservation {
-    target: HttpDrainTarget,
+    target: RegistrationTarget,
     url: String,
     gate: Arc<HttpDispatchGate>,
 }
 
 impl HttpDrainObservation {
     /// The exact registration to validate at each removal step.
-    pub fn target(&self) -> &HttpDrainTarget {
+    pub fn target(&self) -> &RegistrationTarget {
         &self.target
     }
 
@@ -205,7 +134,7 @@ impl HttpDrainObservation {
     }
 
     /// Move the target and queue key to the removal job and the gate to its receipt.
-    pub fn into_parts(self) -> (HttpDrainTarget, String, Arc<HttpDispatchGate>) {
+    pub fn into_parts(self) -> (RegistrationTarget, String, Arc<HttpDispatchGate>) {
         (self.target, self.url, self.gate)
     }
 }

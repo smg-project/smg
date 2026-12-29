@@ -29,7 +29,7 @@ use crate::{
     },
     workflow::{
         data::{require_app_context, WorkerRegistrationData, WorkerRegistrationMode},
-        steps::{REGISTRATION_CLEANUP_WAIT, REGISTRATION_COMMIT_TIMEOUT},
+        steps::REGISTRATION_COMMIT_TIMEOUT,
     },
 };
 
@@ -181,14 +181,16 @@ async fn claim_registration<'a>(
     registry: &'a WorkerRegistry,
     workers: &'a [Arc<dyn Worker>],
     job_deadline: Option<Instant>,
-) -> WorkflowResult<UrlPublications<'a, ModelWorkerSnapshot>> {
+) -> WorkflowResult<Option<UrlPublications<'a, ModelWorkerSnapshot>>> {
+    let Some(mut wait) = registry.url_cleanup_wait() else {
+        return Ok(None);
+    };
     let mut claim = pin!(registry.claim_registration_batch(workers));
     if let Poll::Ready(publication) = futures::poll!(&mut claim) {
-        return Ok(publication);
+        return Ok(Some(publication));
     }
 
     let now = Instant::now();
-    let mut wait = REGISTRATION_CLEANUP_WAIT;
     if let Some(end) = job_deadline {
         wait = wait.min(
             end.saturating_duration_since(now)
@@ -198,7 +200,7 @@ async fn claim_registration<'a>(
     let deadline = now + wait;
     match timeout_at(deadline, claim).await {
         // timeout_at polls the claim first, even if the deadline also elapsed.
-        Ok(publication) if Instant::now() < deadline => Ok(publication),
+        Ok(publication) if Instant::now() < deadline => Ok(Some(publication)),
         _ => Err(step_failed(
             "Timed out waiting for same-URL cache cleanup; retry registration after cleanup finishes"
                 .to_string(),

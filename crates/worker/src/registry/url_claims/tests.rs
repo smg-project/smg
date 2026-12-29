@@ -8,6 +8,12 @@ use crate::{registry::RoutingSnapshot, test_support::ready_worker};
 type Registry = WorkerRegistry<RoutingSnapshot>;
 const LIMIT: Duration = Duration::from_secs(5);
 
+fn coordinated_registry() -> Registry {
+    let registry = Registry::new();
+    registry.enable_url_cleanup(LIMIT);
+    registry
+}
+
 // The predicate holds the fleet mutex. A guard cannot release its claim until
 // the waiter atomically unlocks and parks. Observing it never wakes it.
 pub(super) fn note_contention<G: Generation>(registry: &WorkerRegistry<G>, blocked: bool) {
@@ -49,7 +55,7 @@ fn while_blocked<T: Send + 'static>(
 
 #[test]
 fn http_dispatch_cleanup_excludes_only_a_rejoin_at_the_claimed_url() {
-    let registry = Arc::new(Registry::new());
+    let registry = Arc::new(coordinated_registry());
     let url = "http://rejoining:8000";
     let claim = registry.claim_url_cleanup(url).unwrap();
     let id = while_blocked(
@@ -73,7 +79,7 @@ fn http_dispatch_cleanup_excludes_only_a_rejoin_at_the_claimed_url() {
 fn http_dispatch_rank_retry_drops_its_provisional_id_before_waiting() {
     use crate::{identity::builder::rank_url, test_support::connected_zmq_group};
 
-    let registry = Arc::new(Registry::new());
+    let registry = Arc::new(coordinated_registry());
     let group = connected_zmq_group("ipc:///tmp/decodes", 2);
     let id = registry.register(group.clone()).unwrap();
     let url = rank_url(group.url(), 1);
@@ -92,7 +98,7 @@ fn http_dispatch_rank_retry_drops_its_provisional_id_before_waiting() {
 
 #[test]
 fn cleanup_waits_for_publication_then_spares_the_new_worker() {
-    let registry = Arc::new(Registry::new());
+    let registry = Arc::new(coordinated_registry());
     let url = "http://publisher:8000";
     let workers = [ready_worker(url, "m")];
     let publication = registry
@@ -112,7 +118,7 @@ fn cleanup_waits_for_publication_then_spares_the_new_worker() {
 
 #[test]
 fn cleanup_waits_for_the_last_overlapping_publisher_even_when_neither_commits() {
-    let registry = Arc::new(Registry::new());
+    let registry = Arc::new(coordinated_registry());
     let url = "http://overlap:8000";
     let first = [ready_worker(url, "first")];
     let second = [ready_worker(url, "second")];
@@ -134,8 +140,42 @@ fn cleanup_waits_for_the_last_overlapping_publisher_even_when_neither_commits() 
 }
 
 #[test]
+fn a_cleanup_wakes_every_publisher_of_its_url_and_no_others() {
+    use std::{
+        future::Future,
+        pin::pin,
+        task::{Context, Wake, Waker},
+    };
+
+    struct Signal(mpsc::Sender<()>);
+    impl Wake for Signal {
+        fn wake(self: Arc<Self>) {
+            self.0.send(()).unwrap();
+        }
+    }
+
+    let registry = coordinated_registry();
+    let workers = [ready_worker("http://waiting:8000", "m")];
+    let claim = registry.claim_url_cleanup(workers[0].url()).unwrap();
+    let other = registry.claim_url_cleanup("http://other:8000").unwrap();
+    let (tx, wakes) = mpsc::channel();
+    let waker = Waker::from(Arc::new(Signal(tx)));
+    let mut cx = Context::from_waker(&waker);
+    let mut first = pin!(registry.claim_registration_batch(&workers));
+    let mut second = pin!(registry.claim_registration_batch(&workers));
+    assert!(first.as_mut().poll(&mut cx).is_pending());
+    assert!(second.as_mut().poll(&mut cx).is_pending());
+    drop(other);
+    assert!(wakes.try_recv().is_err());
+    drop(claim);
+    assert_eq!(wakes.try_iter().count(), 2);
+    assert!(first.poll(&mut cx).is_ready());
+    assert!(second.poll(&mut cx).is_ready());
+}
+
+#[test]
 fn duplicate_urls_balance_and_a_blocked_tail_takes_no_partial_claims() {
-    let registry = Registry::new();
+    let registry = coordinated_registry();
     let a = "http://a:8000";
     let b = "http://b:8000";
     let batch = [
@@ -143,8 +183,14 @@ fn duplicate_urls_balance_and_a_blocked_tail_takes_no_partial_claims() {
         ready_worker(a, "second"),
         ready_worker(b, "third"),
     ];
-    let all = registry.try_publish_urls(&batch, None).unwrap();
-    let one = registry.try_publish_urls(&batch[..1], None).unwrap();
+    let all = registry
+        .claim_registration_batch(&batch)
+        .now_or_never()
+        .unwrap();
+    let one = registry
+        .claim_registration_batch(&batch[..1])
+        .now_or_never()
+        .unwrap();
     {
         let update = registry.global_routing_update.lock();
         assert!(matches!(
@@ -166,7 +212,10 @@ fn duplicate_urls_balance_and_a_blocked_tail_takes_no_partial_claims() {
         assert!(!update.url_activity.contains_key(b));
     }
     let cleanup = registry.claim_url_cleanup(b).unwrap();
-    assert!(registry.try_publish_urls(&batch, None).is_none());
+    assert!(registry
+        .claim_registration_batch(&batch)
+        .now_or_never()
+        .is_none());
     drop(one);
     {
         let update = registry.global_routing_update.lock();

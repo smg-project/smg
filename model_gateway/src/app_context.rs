@@ -678,6 +678,9 @@ impl AppContextBuilder {
         let worker_registry = self
             .worker_registry
             .ok_or(AppContextBuildError::MissingField("worker_registry"))?;
+        if let Some(wait) = router_config.worker_url_cleanup_wait() {
+            worker_registry.enable_url_cleanup(wait);
+        }
         let policy_registry = self
             .policy_registry
             .ok_or(AppContextBuildError::MissingField("policy_registry"))?;
@@ -2904,6 +2907,9 @@ pub(crate) mod testing {
         router_config: RouterConfig,
         worker_registry: Arc<WorkerRegistry>,
     ) -> Arc<AppContext> {
+        if let Some(wait) = router_config.worker_url_cleanup_wait() {
+            worker_registry.enable_url_cleanup(wait);
+        }
         let job_queue = Arc::new(std::sync::OnceLock::new());
         let tokenizer_registry = Arc::new(llm_tokenizer::registry::TokenizerRegistry::new());
         let multimodal_config_registry = Arc::new(

@@ -1,7 +1,7 @@
 //! URL-keyed policy state outlives registry removal. Serialize its eviction with
 //! publication under the fleet lock, but never hold that lock across the purge.
 
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use tokio::sync::Notify;
 
@@ -11,15 +11,18 @@ use super::{FleetUpdate, Generation, Worker, WorkerRegistry};
 #[derive(Debug)]
 pub(super) enum UrlActivity {
     Publishing(usize),
-    Cleaning { retry_import: Option<Arc<Notify>> },
+    Cleaning(CleanupWaiters),
+}
+
+#[derive(Debug, Default)]
+pub(super) struct CleanupWaiters {
+    publishers: Option<Arc<Notify>>,
+    retry_import: Option<Arc<Notify>>,
 }
 
 impl FleetUpdate {
     pub(super) fn cleaning_url(&self, url: &str) -> bool {
-        matches!(
-            self.url_activity.get(url),
-            Some(UrlActivity::Cleaning { .. })
-        )
+        matches!(self.url_activity.get(url), Some(UrlActivity::Cleaning(_)))
     }
 }
 
@@ -39,12 +42,13 @@ impl<G: Generation> Drop for UrlCleanup<'_, G> {
             .url_activity
             .remove(self.url);
         self.registry.url_cleaned.notify_all();
-        self.registry.cleanup_finished.notify_waiters();
-        if let Some(UrlActivity::Cleaning {
-            retry_import: Some(retry),
-        }) = activity
-        {
-            retry.notify_one();
+        if let Some(UrlActivity::Cleaning(waiters)) = activity {
+            if let Some(publishers) = waiters.publishers {
+                publishers.notify_waiters();
+            }
+            if let Some(retry) = waiters.retry_import {
+                retry.notify_one();
+            }
         }
     }
 }
@@ -79,6 +83,18 @@ impl<G: Generation> Drop for UrlPublications<'_, G> {
 }
 
 impl<G: Generation> WorkerRegistry<G> {
+    /// Enable guarded eviction when composing a host that owns URL-keyed policy
+    /// state. Configure before starting publishers, including the mesh adapter.
+    pub fn enable_url_cleanup(&self, wait: Duration) {
+        self.url_cleanup_wait.get_or_init(|| wait);
+    }
+
+    /// Maximum time a publisher on this registry can spend waiting for cleanup.
+    /// Hosts without guarded eviction need no batch or mesh publication claims.
+    pub fn url_cleanup_wait(&self) -> Option<Duration> {
+        self.url_cleanup_wait.get().copied()
+    }
+
     pub(super) fn wait_for_url_cleanup(&self, url: &str) {
         let mut update = self.global_routing_update.lock();
         self.url_cleaned.wait_while(&mut update, |u| {
@@ -89,22 +105,18 @@ impl<G: Generation> WorkerRegistry<G> {
         });
     }
 
-    pub(super) fn try_publish_urls<'a>(
+    fn try_publish_urls<'a, W>(
         &'a self,
         workers: &'a [Arc<dyn Worker>],
-        retry: Option<&Arc<Notify>>,
-    ) -> Option<UrlPublications<'a, G>> {
+        blocked: impl FnOnce(&mut CleanupWaiters) -> W,
+    ) -> Result<UrlPublications<'a, G>, W> {
         let mut update = self.global_routing_update.lock();
-        // Check the entire batch before taking any claims. A mesh pass cannot
-        // wait here: arrange a fresh read of the store after cleanup instead.
+        // Subscribe under the same lock that checks the entire batch, before
+        // taking any claims. Unrelated URL purges never wake these publishers.
         for worker in workers {
-            if let Some(UrlActivity::Cleaning { retry_import }) =
-                update.url_activity.get_mut(worker.url())
+            if let Some(UrlActivity::Cleaning(waiters)) = update.url_activity.get_mut(worker.url())
             {
-                if let Some(wake) = retry {
-                    *retry_import = Some(Arc::clone(wake));
-                }
-                return None;
+                return Err(blocked(waiters));
             }
         }
         for worker in workers {
@@ -117,10 +129,22 @@ impl<G: Generation> WorkerRegistry<G> {
                     .insert(url.to_owned(), UrlActivity::Publishing(1));
             }
         }
-        Some(UrlPublications {
+        Ok(UrlPublications {
             registry: self,
             workers,
         })
+    }
+
+    /// A mesh pass must re-read the store rather than wait with a stale record.
+    pub(super) fn try_publish_import<'a>(
+        &'a self,
+        worker: &'a Arc<dyn Worker>,
+        retry: &Arc<Notify>,
+    ) -> Option<UrlPublications<'a, G>> {
+        self.try_publish_urls(std::slice::from_ref(worker), |waiters| {
+            waiters.retry_import = Some(Arc::clone(retry));
+        })
+        .ok()
     }
 
     /// Wait without occupying an executor thread or reserving part of a batch.
@@ -130,12 +154,12 @@ impl<G: Generation> WorkerRegistry<G> {
         workers: &'a [Arc<dyn Worker>],
     ) -> UrlPublications<'a, G> {
         loop {
-            // Subscribe before checking so a release before the first poll isn't lost.
-            let finished = self.cleanup_finished.notified();
-            if let Some(claim) = self.try_publish_urls(workers, None) {
-                return claim;
+            match self.try_publish_urls(workers, |waiters| {
+                Arc::clone(waiters.publishers.get_or_insert_default()).notified_owned()
+            }) {
+                Ok(claim) => return claim,
+                Err(finished) => finished.await,
             }
-            finished.await;
         }
     }
 
@@ -144,6 +168,7 @@ impl<G: Generation> WorkerRegistry<G> {
     /// claim holds no registry lock; drop it before calling back into membership.
     #[must_use = "do not evict unless the URL was claimed; hold the claim until eviction ends"]
     pub fn claim_url_cleanup<'a>(&'a self, url: &'a str) -> Option<UrlCleanup<'a, G>> {
+        self.url_cleanup_wait()?;
         let mut update = self.global_routing_update.lock();
         self.url_cleaned.wait_while(&mut update, |u| {
             let blocked = u.url_activity.contains_key(url);
@@ -154,9 +179,10 @@ impl<G: Generation> WorkerRegistry<G> {
         if self.get_by_url(url).is_some() {
             return None;
         }
-        update
-            .url_activity
-            .insert(url.to_owned(), UrlActivity::Cleaning { retry_import: None });
+        update.url_activity.insert(
+            url.to_owned(),
+            UrlActivity::Cleaning(CleanupWaiters::default()),
+        );
         Some(UrlCleanup {
             registry: self,
             url,

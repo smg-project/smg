@@ -28,6 +28,7 @@ use tracing::{debug, warn};
 
 use crate::{
     middleware::{
+        edge_body::BodyDuties,
         messages_error_type,
         request_id::{is_acceptable_inbound_id, REQUEST_ID},
     },
@@ -453,10 +454,7 @@ impl MessageThreads {
                     "thread_answer_unreadable",
                     "The answer of a thread turn could not be read back",
                 );
-                return crate::middleware::edge_body::BodyDuties::transfer_http_drain(
-                    &parts.extensions,
-                    answer,
-                );
+                return BodyDuties::replace(parts, answer);
             }
         };
         let (outcome, bytes) = match serde_json::from_slice::<Value>(&bytes) {

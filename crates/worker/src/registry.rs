@@ -9,7 +9,7 @@ use std::{
     num::NonZeroUsize,
     sync::{
         atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering},
-        Arc, Weak,
+        Arc, OnceLock, Weak,
     },
     thread::{current, LocalKey, ThreadId},
 };
@@ -23,7 +23,9 @@ use uuid::Uuid;
 
 pub use self::{
     alias_claims::PublishedModelAlias,
+    dispatch::Delivery,
     publication::{Publication, Routed, RoutedGeneration},
+    registration::RegistrationTarget,
     snapshot::{
         url_fingerprint, InferencePoolCounts, PoolMemberIndex, RoutingPool, RoutingSnapshot,
     },
@@ -31,9 +33,9 @@ pub use self::{
 };
 use self::{
     alias_claims::{is_self_hosted, registration_models, AliasClaims, ResolvedAlias},
-    dispatch::{Dispatch, DispatchProjection},
+    dispatch::{BindingChange, Dispatch},
     overload_edge::{CountedModels, EdgeHeld},
-    publication::PendingModel,
+    publication::{PendingModel, Projection},
     url_claims::UrlActivity,
 };
 use crate::{
@@ -59,6 +61,7 @@ pub(crate) mod dispatch;
 pub mod event;
 mod pool;
 mod publication;
+mod registration;
 mod snapshot;
 mod url_claims;
 #[cfg(feature = "workflow")]
@@ -789,6 +792,13 @@ impl RegisteredWorker {
         let dispatch = Dispatch::for_worker::<G>(worker.as_ref(), update);
         Self { worker, dispatch }
     }
+
+    /// A metadata refresh may carry a reversible pause, but may not strand a
+    /// successor behind a permanent fence that belongs to the old registration.
+    fn allows_rebuild(&self, next: &Arc<dyn Worker>, refuse_draining: bool) -> bool {
+        (!refuse_draining || self.worker.status() != WorkerStatus::Draining)
+            && (Arc::ptr_eq(&self.worker, next) || !self.dispatch.is_fenced())
+    }
 }
 
 #[derive(Debug)]
@@ -810,8 +820,8 @@ pub struct WorkerRegistry<G> {
     atomic_gate: AtomicGate,
     has_pending_ready_promotions: AtomicU8,
     global_routing_update: parking_lot::Mutex<FleetUpdate>,
+    url_cleanup_wait: OnceLock<std::time::Duration>,
     url_cleaned: parking_lot::Condvar,
-    cleanup_finished: Notify,
     global_routing_snapshot: ArcSwap<G>,
     empty_generation: Arc<G>,
 
@@ -903,8 +913,8 @@ impl<G: Generation> WorkerRegistry<G> {
             atomic_gate: AtomicGate::default(),
             has_pending_ready_promotions: AtomicU8::new(PROMOTIONS_NONE),
             global_routing_update: parking_lot::Mutex::default(),
+            url_cleanup_wait: OnceLock::new(),
             url_cleaned: parking_lot::Condvar::new(),
-            cleanup_finished: Notify::new(),
             global_routing_snapshot: ArcSwap::from(Arc::clone(&empty_generation)),
             empty_generation,
             model_alias_index: Arc::new(DashMap::with_hasher(FxBuildHasher)),
@@ -1946,7 +1956,7 @@ impl<G: Generation> WorkerRegistry<G> {
     /// Like [`Self::register_or_replace`], but a replacement that inherits `Draining`
     /// starts in `Pending`. If the replacement leaves `Failed`, its probe counters reset.
     ///
-    /// Refreshing the same tracked worker does not clear its drain.
+    /// An in-place refresh can clear a reversible pause, never a permanent fence.
     pub fn register_or_replace_clearing_drain(&self, worker: Arc<dyn Worker>) -> WorkerId {
         self.upsert(
             worker,
@@ -1958,7 +1968,7 @@ impl<G: Generation> WorkerRegistry<G> {
     /// A replacement resets its probe counters and starts in `Pending` unless it
     /// inherits a drain and `clear_drain` is false.
     ///
-    /// Refreshing the same tracked worker preserves its drain even when `clear_drain` is true.
+    /// A permanent fence vetoes restarting the same registration, even with `clear_drain`.
     pub fn register_or_replace_starting_anew(
         &self,
         worker: Arc<dyn Worker>,
@@ -2142,11 +2152,7 @@ impl<G: Generation> WorkerRegistry<G> {
                 );
                 return false;
             }
-            // A metadata rebuild would inherit Draining under a new gate that the
-            // strict job cannot remove. Ordinary reversible pauses still carry.
-            if (refuse_draining && old_worker.status() == WorkerStatus::Draining)
-                || (!Arc::ptr_eq(old_worker, &new_worker) && old.dispatch.http_fenced())
-            {
+            if !old.allows_rebuild(&new_worker, refuse_draining) {
                 tracing::warn!(
                     worker_id = %worker_id.as_str(),
                     worker_url = old_worker.redacted_url(),
@@ -2182,26 +2188,21 @@ impl<G: Generation> WorkerRegistry<G> {
         self.record_registered_models(&new_worker, new_model_ids.iter().map(String::as_str));
         let new_models: HashSet<String> = new_model_ids.into_iter().collect();
         let same_handle = Arc::ptr_eq(old_worker, &new_worker);
+        let mut binding_change = BindingChange::Unchanged;
         let prepare = || {
-            // Keep the predecessor usable while waiting for the overload lock, but retire
-            // its binding before the successor can change their shared runtime.
-            let reuse_dispatch = old
+            // Retire before a distinct successor can mutate the shared runtime.
+            binding_change = old
                 .dispatch
                 .prepare_replacement(same_handle, intended_status);
-            if !reuse_dispatch && !new_worker.inherit_shared_state_from(old_worker.as_ref()) {
+            if !same_handle && !new_worker.inherit_shared_state_from(old_worker.as_ref()) {
                 tracing::warn!(
                     worker_id = %worker_id.as_str(),
                     worker_url = old_worker.redacted_url(),
                     "replace() did not preserve shared mutable worker state"
                 );
             }
-            let reset_probes = |restart_admission: bool| {
+            let reset_probes = || {
                 if let Some(state) = new_worker.runtime_state() {
-                    // Reusing the dispatch gate skips state inheritance and its revision bump.
-                    // A restarted admission still has to reject probes already in flight.
-                    if restart_admission && reuse_dispatch {
-                        state.bump_revision();
-                    }
                     state.consecutive_failures_reset();
                     state.consecutive_successes_reset();
                     state.total_pending_probes_reset();
@@ -2210,28 +2211,36 @@ impl<G: Generation> WorkerRegistry<G> {
             // Promotions to Ready wait until routing indexes are updated, so no live index lists a
             // failed predecessor as Ready under its old models.
             let set_status = |status| {
-                self.set_worker_status(new_worker.as_ref(), Some(old_worker.as_ref()), status);
+                if same_handle {
+                    old.dispatch.apply_transition(status, || {
+                        // No inheritance bump on a refresh. Invalidate in-flight
+                        // probes only when admission actually restarts.
+                        if let Some(state) = new_worker.runtime_state() {
+                            state.bump_revision();
+                        }
+                        self.set_worker_status(new_worker.as_ref(), None, status);
+                    });
+                } else {
+                    self.set_worker_status(new_worker.as_ref(), Some(old_worker.as_ref()), status);
+                }
             };
             match status_policy {
                 ReplacementStatus::Inherit => {}
                 ReplacementStatus::StartAnew { clear_drain } => {
-                    let restart_admission = (clear_drain && !reuse_dispatch)
-                        || new_worker.status() != WorkerStatus::Draining;
-                    reset_probes(restart_admission);
+                    let restart_admission =
+                        clear_drain || new_worker.status() != WorkerStatus::Draining;
+                    reset_probes();
                     if restart_admission {
                         set_status(WorkerStatus::Pending);
                     }
                 }
                 ReplacementStatus::AdmitRegistration { clear_drain } => {
-                    if clear_drain
-                        && !reuse_dispatch
-                        && new_worker.status() == WorkerStatus::Draining
-                    {
+                    if clear_drain && new_worker.status() == WorkerStatus::Draining {
                         set_status(WorkerStatus::Pending);
                     } else if new_worker.status() == WorkerStatus::Failed
                         && intended_status != WorkerStatus::Failed
                     {
-                        reset_probes(false);
+                        reset_probes();
                         if intended_status == WorkerStatus::Ready {
                             promote_to_ready = true;
                         } else {
@@ -2244,7 +2253,7 @@ impl<G: Generation> WorkerRegistry<G> {
                         && health_check_disabled
                         && new_worker.status() != WorkerStatus::Draining
                     {
-                        reset_probes(false);
+                        reset_probes();
                         if new_worker.status() != WorkerStatus::Ready {
                             promote_to_ready = true;
                         }
@@ -2290,14 +2299,11 @@ impl<G: Generation> WorkerRegistry<G> {
         };
         #[cfg(test)]
         self.pause_at_hook(|h| &mut h.before_model_deindex);
-        // The live row has changed and the old gate is terminal. Prepare every affected
-        // model before calling a routed host so an unwind can retry the entire replacement.
-        if !same_handle && !update.staging_indexes() {
-            G::publication().on_routed(|| {
-                for model_id in old_models.union(&new_models) {
-                    self.pending_model_members(&mut update, model_id);
-                }
-            });
+        // An irreversible retirement needs all affected models staged for retry.
+        if binding_change == BindingChange::Retired && !update.staging_indexes() {
+            for model_id in old_models.union(&new_models) {
+                self.pending_model_members(&mut update, model_id);
+            }
         }
         for removed_model in old_models.difference(&new_models) {
             self.unindex_model(&mut update, removed_model, old_worker);
@@ -2808,19 +2814,8 @@ impl<G: Generation> WorkerRegistry<G> {
         self.publish_global_again(self.global_routing_update.lock());
     }
 
-    fn model_value(
-        model_id: &str,
-        members: Arc<[Arc<dyn Worker>]>,
-        dispatch: &mut DispatchProjection,
-    ) -> Arc<G> {
-        Arc::new(G::publication().model(model_id, members, |members| {
-            RoutingSnapshot::of(members).with_dispatch(dispatch)
-        }))
-    }
-
     fn published_again(model_id: &str, entry: &mut Arc<G>) -> Arc<G> {
-        let mut dispatch = DispatchProjection::from_generation(entry.as_ref());
-        let next = Self::model_value(model_id, Arc::clone(entry.members()), &mut dispatch);
+        let next = Projection::unchanged(entry.as_ref()).model(model_id);
         std::mem::replace(entry, next)
     }
 
@@ -3335,26 +3330,14 @@ impl<G: Generation> WorkerRegistry<G> {
         self.model_index
             .entry(model_id.to_string())
             .and_modify(|existing| {
-                let mut dispatch = DispatchProjection::from_generation(existing.as_ref());
-                let mut evicted = Vec::new();
-                let mut new_workers = Vec::with_capacity(existing.members().len() + 1);
-                for (index, member) in existing.members().iter().enumerate() {
-                    if member.url() == worker.url() {
-                        dispatch.remove_member(existing.members(), index);
-                        evicted.push(member);
-                    } else {
-                        new_workers.push(Arc::clone(member));
-                    }
-                }
-                dispatch.push_member(registered);
-                new_workers.push(Arc::clone(worker));
-                self.settle_model_retry(model_id, &new_workers, Some((worker, origin)));
-                let next = Self::model_value(
-                    model_id,
-                    Arc::from(new_workers.into_boxed_slice()),
-                    &mut dispatch,
+                let (projection, evicted) = Projection::edit(
+                    existing.as_ref(),
+                    |member| member.url() == worker.url(),
+                    Some(registered),
                 );
-                self.record_group_index_add(model_id, worker, &evicted);
+                self.settle_model_retry(model_id, projection.members(), Some((worker, origin)));
+                let next = projection.model(model_id);
+                self.record_group_index_add(model_id, worker, evicted);
                 // An entry a removal emptied and has not evicted yet takes its first worker again.
                 if existing.members().is_empty() {
                     self.indexed_models.fetch_add(1, Ordering::Relaxed);
@@ -3367,11 +3350,8 @@ impl<G: Generation> WorkerRegistry<G> {
                     std::slice::from_ref(worker),
                     Some((worker, origin)),
                 );
-                let mut dispatch = DispatchProjection::new::<G>();
-                dispatch.push_member(registered);
-                let first =
-                    Self::model_value(model_id, Arc::from([Arc::clone(worker)]), &mut dispatch);
-                self.record_group_index_add(model_id, worker, &[]);
+                let first = Projection::first::<G>(registered).model(model_id);
+                self.record_group_index_add(model_id, worker, None);
                 self.indexed_models.fetch_add(1, Ordering::Relaxed);
                 first
             });
@@ -3382,7 +3362,7 @@ impl<G: Generation> WorkerRegistry<G> {
         &self,
         model_id: &str,
         added: &Arc<dyn Worker>,
-        evicted: &[&Arc<dyn Worker>],
+        evicted: Option<&Arc<dyn Worker>>,
     ) {
         let added_group = (*added.worker_type(), *added.connection_mode());
         let added_override = added.metadata().spec.load_monitor_interval_secs;
@@ -3392,7 +3372,7 @@ impl<G: Generation> WorkerRegistry<G> {
                 .entry(model_id.to_string())
                 .or_default();
             groups.entry(added_group).or_default().add(added_override);
-            for old in evicted {
+            if let Some(old) = evicted {
                 let old_group = (*old.worker_type(), *old.connection_mode());
                 let old_override = old.metadata().spec.load_monitor_interval_secs;
                 if let Some(entry) = groups.get_mut(&old_group) {
@@ -3402,7 +3382,7 @@ impl<G: Generation> WorkerRegistry<G> {
                 }
             }
         }
-        for old in evicted {
+        if let Some(old) = evicted {
             if !Arc::ptr_eq(old, added) {
                 self.untrack_worker_indexed_model(old, model_id);
             }
@@ -3410,13 +3390,13 @@ impl<G: Generation> WorkerRegistry<G> {
         self.track_worker_indexed_model(added, model_id);
     }
 
-    fn record_group_index_remove(&self, model_id: &str, worker: &Arc<dyn Worker>, count: usize) {
+    fn record_group_index_remove(&self, model_id: &str, worker: &Arc<dyn Worker>) {
         let group = (*worker.worker_type(), *worker.connection_mode());
         let override_secs = worker.metadata().spec.load_monitor_interval_secs;
         let mut remove_model = false;
         if let Some(mut groups) = self.model_group_summaries.get_mut(model_id) {
             if let Some(entry) = groups.get_mut(&group) {
-                if entry.remove(override_secs, count) {
+                if entry.remove(override_secs, 1) {
                     groups.remove(&group);
                 }
             }
@@ -3978,39 +3958,18 @@ impl<G: Generation> WorkerRegistry<G> {
         drop(previous);
     }
 
-    fn fleet_members(&self) -> (Arc<[Arc<dyn Worker>]>, DispatchProjection) {
-        let mut dispatch = DispatchProjection::new::<G>();
-        let members = self
-            .workers
-            .iter()
-            .map(|entry| {
-                dispatch.push_member(entry.value());
-                Arc::clone(&entry.worker)
-            })
-            .collect();
-        (members, dispatch)
-    }
-
     fn publish_global_snapshot(&self, update: &mut FleetUpdate) -> Arc<G> {
-        let (members, mut dispatch) = if update.changed {
+        let projection = if update.changed {
             self.fleet_members()
         } else {
-            let previous = self.global_routing_snapshot.load();
-            (
-                Arc::clone(previous.members()),
-                DispatchProjection::from_generation(previous.as_ref()),
-            )
+            Projection::unchanged(self.global_routing_snapshot.load().as_ref())
         };
-        update.shown = models_shown_by(&members);
+        update.shown = models_shown_by(projection.members());
         let models = update.shown.len();
         // Raised before the swap and lowered after, so a reader that loads the fleet and then
         // `model_count` is never told fewer models than the fleet shows.
         self.fleet_models.fetch_max(models, Ordering::Relaxed);
-        let next = G::publication().fleet(
-            members,
-            || self.active_aliases(update),
-            |members| RoutingSnapshot::of_fleet(members).with_dispatch(&mut dispatch),
-        );
+        let next = projection.fleet(|| self.active_aliases(update));
         let previous = self.global_routing_snapshot.swap(Arc::new(next));
         self.fleet_models.store(models, Ordering::Relaxed);
         self.flush_held_aliases(update);
@@ -4264,32 +4223,16 @@ impl<G: Generation> WorkerRegistry<G> {
         let mut previous = None;
 
         if let Some(mut entry) = self.model_index.get_mut(model_id) {
-            let mut dispatch = DispatchProjection::from_generation(entry.value().as_ref());
-            let mut removed_count = 0usize;
-            let new_workers: Vec<Arc<dyn Worker>> = entry
-                .members()
-                .iter()
-                .enumerate()
-                .filter_map(|(index, member)| {
-                    if Arc::ptr_eq(member, worker) {
-                        dispatch.remove_member(entry.members(), index);
-                        removed_count += 1;
-                        None
-                    } else {
-                        Some(Arc::clone(member))
-                    }
-                })
-                .collect();
-            self.settle_model_retry(model_id, &new_workers, None);
-
-            let is_empty = new_workers.is_empty();
-            let next = Self::model_value(
-                model_id,
-                Arc::from(new_workers.into_boxed_slice()),
-                &mut dispatch,
+            let (projection, removed) = Projection::edit(
+                entry.value().as_ref(),
+                |member| Arc::ptr_eq(member, worker),
+                None,
             );
-            if removed_count > 0 {
-                self.record_group_index_remove(model_id, worker, removed_count);
+            self.settle_model_retry(model_id, projection.members(), None);
+            let is_empty = projection.members().is_empty();
+            let next = projection.model(model_id);
+            if removed.is_some() {
+                self.record_group_index_remove(model_id, worker);
             }
             let replaced = std::mem::replace(&mut *entry, next);
             if is_empty {
@@ -4831,8 +4774,7 @@ impl<G: Generation> WorkerRegistry<G> {
         let spec_applied = spec.is_some();
         let worker: Arc<dyn Worker> = Arc::new(self.import_from(state, spec));
         let _publication = if let Some(retry) = retry {
-            let Some(claim) = self.try_publish_urls(std::slice::from_ref(&worker), Some(retry))
-            else {
+            let Some(claim) = self.try_publish_import(&worker, retry) else {
                 return;
             };
             Some(claim)

@@ -7,6 +7,7 @@ use wfaas::{StepExecutor, StepResult, WorkflowContext, WorkflowError, WorkflowRe
 
 use super::{
     data::WorkerRemovalWorkflowData,
+    find_workers_to_remove::RemovalSelection,
     host::{require_host, WorkflowHost},
 };
 use crate::{
@@ -27,23 +28,23 @@ impl<H: WorkflowHost> StepExecutor<WorkerRemovalWorkflowData<H>> for RemoveFromW
         &self,
         context: &mut WorkflowContext<WorkerRemovalWorkflowData<H>>,
     ) -> WorkflowResult<StepResult> {
-        let host = Arc::clone(require_host(context.data.host.as_ref())?);
-        let registry = host.worker_registry();
-        if let Some(target) = &context.data.config.exact_http_registration {
-            context.data.removed_workers.clear();
-            if !context.data.worker_urls.is_empty() {
-                context
-                    .data
-                    .removed_workers
-                    .extend(registry.remove_http_registration(target));
+        let registry = require_host(context.data.host.as_ref())?.worker_registry();
+        let worker_urls = &context.data.worker_urls;
+        let pins = match &context.data.config.selection {
+            RemovalSelection::ByUrl(pins) => pins,
+            RemovalSelection::Exact(target) => {
+                context.data.removed_workers.clear();
+                if !worker_urls.is_empty() {
+                    context
+                        .data
+                        .removed_workers
+                        .extend(registry.remove_registration(target));
+                }
+                // Cleanup must never see a stale selection, even for a draining successor.
+                context.data.keep_only(context.data.removed_workers.clone());
+                return Ok(StepResult::Success);
             }
-            // Cleanup must never see a stale selection, even for a draining successor.
-            context.data.keep_only(context.data.removed_workers.clone());
-            return Ok(StepResult::Success);
-        }
-
-        let worker_urls = context.data.worker_urls.clone();
-        let pins = context.data.config.expected_revisions.clone();
+        };
 
         debug!(
             "Removing {} worker(s) from worker registry",
@@ -55,8 +56,8 @@ impl<H: WorkflowHost> StepExecutor<WorkerRemovalWorkflowData<H>> for RemoveFromW
         let mut removed: Vec<Arc<dyn Worker>> = Vec::with_capacity(worker_urls.len());
         let mut standing: Vec<&str> = Vec::new();
         registry.batch_membership(worker_urls.len(), || {
-            for worker_url in &worker_urls {
-                let outcome = match &pins {
+            for worker_url in worker_urls {
+                let outcome = match pins {
                     None => registry.remove_by_url(worker_url),
                     Some(pins) => {
                         let Some(worker_id) = registry.get_id_by_url(worker_url) else {
@@ -210,8 +211,7 @@ mod tests {
             asker: WorkerJobAsker::Api,
             config: WorkerRemovalRequest {
                 url: url.to_string(),
-                expected_revisions,
-                exact_http_registration: None,
+                selection: RemovalSelection::ByUrl(expected_revisions),
             },
             workers_to_remove: Some(WorkerList::from_workers(&workers)),
             worker_urls: workers.iter().map(|w| w.url().to_string()).collect(),

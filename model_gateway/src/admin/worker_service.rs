@@ -16,7 +16,7 @@ use smg_worker::{
     health::manager::MAX_PROBE_DELAY,
     http_dispatch::HttpDrainObservationError,
     identity::{
-        basic::{merge_labels, worker_to_info, ConnectionMode, Worker, WorkerType},
+        basic::{merge_labels, worker_to_info, Worker, WorkerType},
         endpoint::Endpoint,
         metadata::check_worker_key,
     },
@@ -24,7 +24,7 @@ use smg_worker::{
     labels::has_control_character,
     registry::WorkerId,
     worker::JobStatus,
-    workflow::find_workers_by_url,
+    workflow::{find_workers_by_url, RemovalSelection},
 };
 use tracing::warn;
 use uuid::Uuid;
@@ -33,7 +33,7 @@ use super::worker_drains::{DrainReceipt, DrainReceiptStore, DrainReservation, Dr
 use crate::{
     config::{
         unused_credentials_warning, validate_worker_url, validation::ConfigValidator,
-        CircuitBreakerConfig, RouterConfig, RoutingMode,
+        CircuitBreakerConfig, RouterConfig,
     },
     routers::{
         common::snapshot::WorkerRegistry, grpc::backend_client::BasicWorkerBuilder,
@@ -424,7 +424,7 @@ impl std::fmt::Display for WorkerServiceError {
             Self::NotFound { worker_id } => write!(f, "Worker {worker_id} not found"),
             Self::DrainNotFound => f.write_str("Worker drain receipt not found"),
             Self::DrainUnsupported => f.write_str(
-                "Drain reporting requires one locally managed regular HTTP worker without Realtime support",
+                "Strict removal requires one locally managed regular HTTP worker without Realtime support",
             ),
             Self::DrainReceiptsFull => f.write_str("The gateway cannot retain another worker drain receipt"),
             Self::InvalidId { raw, message } => {
@@ -976,8 +976,9 @@ impl WorkerService {
         self.delete_worker_inner(worker_id_raw, false).await
     }
 
-    /// Queue removal of just the observed registration. Acceptance is not a fence.
-    pub async fn delete_worker_with_drain(
+    /// Queue removal of just the observed registration and issue a receipt.
+    /// Acceptance is not a fence. Once applied, the fence is permanent.
+    pub async fn delete_worker_strict(
         &self,
         worker_id_raw: &str,
     ) -> Result<DeleteWorkerResult, WorkerServiceError> {
@@ -1001,18 +1002,14 @@ impl WorkerService {
     async fn delete_worker_inner(
         &self,
         worker_id_raw: &str,
-        report_drain: bool,
+        strict: bool,
     ) -> Result<DeleteWorkerResult, WorkerServiceError> {
         let worker_id = Self::parse_worker_id(worker_id_raw)?;
         let missing = || WorkerServiceError::NotFound {
             worker_id: worker_id_raw.to_string(),
         };
-        let (url, exact) = if report_drain {
-            let config = &self.router_config;
-            if config.connection_mode != ConnectionMode::Http
-                || !matches!(config.mode, RoutingMode::Regular { .. })
-                || config.enable_igw
-            {
+        let (url, exact) = if strict {
+            if !self.router_config.manages_regular_http_workers() {
                 return Err(WorkerServiceError::DrainUnsupported);
             }
             let (target, url, gate) = self
@@ -1033,18 +1030,12 @@ impl WorkerService {
             )
         };
         let job_queue = self.get_job_queue()?;
-        let (job, reservation) = if let Some((target, gate)) = exact {
+        let (selection, reservation) = if let Some((target, gate)) = exact {
             let reservation = self
                 .drain_receipts
                 .reserve(&worker_id, gate)
                 .ok_or(WorkerServiceError::DrainReceiptsFull)?;
-            (
-                Job::RemoveHttpRegistration {
-                    url: url.clone(),
-                    target,
-                },
-                Some(reservation),
-            )
+            (RemovalSelection::Exact(target), Some(reservation))
         } else {
             // Only a plain DELETE may cancel a pending POST and release its reservation.
             if self.worker_registry.get(&worker_id).is_none() {
@@ -1073,12 +1064,12 @@ impl WorkerService {
             // The named worker's own id, not one read back through the URL: a registration landing at
             // the URL between the two reads is not this request's to remove.
             entries.insert(worker_id.as_str().to_string(), None);
-            let job = Job::RemoveWorker {
-                url: url.clone(),
-                expected_revisions: Some(entries),
-                asker: WorkerJobAsker::Api,
-            };
-            (job, None)
+            (RemovalSelection::ByUrl(Some(entries)), None)
+        };
+        let job = Job::RemoveWorker {
+            url: url.clone(),
+            selection,
+            asker: WorkerJobAsker::Api,
         };
         // Reuse the receipt, not the submission: a previous removal may have
         // failed. Commit on either submission or deferral in this same poll.

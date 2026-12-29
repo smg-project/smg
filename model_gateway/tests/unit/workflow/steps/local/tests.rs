@@ -66,7 +66,7 @@ async fn removing_a_models_last_worker_releases_its_tokenizer() {
             WorkflowInstanceId::new(),
             create_worker_removal_workflow_data(
                 url.to_string(),
-                None,
+                RemovalSelection::ByUrl(None),
                 Arc::clone(&app_context),
                 WorkerJobAsker::Api,
             ),
@@ -178,14 +178,12 @@ fn strict_removal(status: WorkerStatus) -> WorkflowContext<WorkerRemovalWorkflow
     );
     let id = registry.register(worker).unwrap();
     registry.transition_status(&id, status);
-    let mut data = create_worker_removal_workflow_data(
+    let data = create_worker_removal_workflow_data(
         "http://not-the-target:8000".into(),
-        None,
+        RemovalSelection::Exact(registry.observe_http_drain(&id).unwrap().into_parts().0),
         app,
         WorkerJobAsker::Api,
     );
-    data.config.exact_http_registration =
-        Some(registry.observe_http_drain(&id).unwrap().into_parts().0);
     WorkflowContext::new(WorkflowInstanceId::new(), data)
 }
 
@@ -277,9 +275,11 @@ async fn strict_removal_leaves_replacements_before_and_during_settle() {
 async fn restored_strict_removal_rejects_a_different_registry() {
     let mut ctx = strict_removal(WorkerStatus::Ready);
     FindWorkersToRemoveStep.execute(&mut ctx).await.unwrap();
-    let mut fresh = strict_removal(WorkerStatus::Ready);
+    let fresh = strict_removal(WorkerStatus::Ready);
     // Isolate the instance check: even the ID and the registration revision collide.
-    let target = fresh.data.config.exact_http_registration.take().unwrap();
+    let RemovalSelection::Exact(target) = fresh.data.config.selection else {
+        panic!("an exact removal");
+    };
     let mut saved = serde_json::to_value(&ctx.data).unwrap();
     saved["config"]["exact_http_registration"]["worker_id"] = serde_json::json!(target.worker_id());
     ctx.data = serde_json::from_value(saved).unwrap();
@@ -384,7 +384,7 @@ async fn a_failed_policy_cleanup_does_not_keep_the_departed_models_tokenizer() {
                 WorkflowId::new("worker_removal"),
                 create_worker_removal_workflow_data(
                     url.to_string(),
-                    None,
+                    RemovalSelection::ByUrl(None),
                     Arc::clone(&app_context),
                     WorkerJobAsker::Api,
                 ),

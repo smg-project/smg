@@ -12,7 +12,10 @@ use openai_protocol::validated::{
 };
 use tracing::{error, warn};
 
-use super::request_id::{generate_request_id, RequestId};
+use super::{
+    edge_body::BodyDuties,
+    request_id::{generate_request_id, RequestId},
+};
 use crate::{
     routers::error,
     server::AppState,
@@ -237,7 +240,7 @@ async fn run_response_hook(wasm_manager: &WasmModuleManager, response: Response)
                 "wasm_response_body_too_large",
                 "Response body exceeded the WASM middleware's body limit",
             );
-            return super::edge_body::BodyDuties::transfer_http_drain(&parts.extensions, answer);
+            return BodyDuties::replace(parts, answer);
         }
         Err(e) => {
             error!("Failed to read response body for WASM processing: {}", e);
@@ -245,7 +248,7 @@ async fn run_response_hook(wasm_manager: &WasmModuleManager, response: Response)
                 "wasm_response_body_unreadable",
                 "Failed to read response body",
             );
-            return super::edge_body::BodyDuties::transfer_http_drain(&parts.extensions, answer);
+            return BodyDuties::replace(parts, answer);
         }
     };
 

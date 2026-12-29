@@ -13,7 +13,7 @@ use futures_util::FutureExt;
 use http_body_util::BodyExt;
 use smg_worker::{
     http_dispatch::{
-        HttpDispatchGate,
+        HttpDispatchGate, HttpDispatchPermit,
         HttpDrainState::{Drained, Stopped},
     },
     test_support::{ready_worker, tracked_http_gate},
@@ -45,7 +45,7 @@ pub(crate) fn fenced_response_permit() -> (Arc<HttpDispatchGate>, HttpDispatchPe
 
 pub(crate) fn attach_worker_drain(response: &mut Response) -> Arc<HttpDispatchGate> {
     let (gate, permit) = fenced_response_permit();
-    BodyDuties::hand(response, |duties| duties.http_drain = Some(permit));
+    BodyDuties::hold_for_delivery(response, permit.into());
     gate
 }
 
@@ -263,8 +263,8 @@ async fn preemption_closes_the_relay_while_the_ended_body_is_retained() {
     let (gate, response_owner) = fenced_response_permit();
     let producer = response_owner.fork();
     let mut response = Response::new(Body::from_stream(ReceiverStream::new(rx)));
+    BodyDuties::hold_for_delivery(&mut response, response_owner.into());
     BodyDuties::hand(&mut response, |duties| {
-        duties.http_drain = Some(response_owner);
         duties.permit = Some(Box::new(permit(&Arc::new(Mutex::new(false)), false)));
     });
     let mut body = at_the_edge(response).into_body();
@@ -381,20 +381,24 @@ async fn replacement_moves_only_the_worker_duty() {
     let gate = attach_worker_drain(&mut old);
     failure.tell();
 
-    let replacement =
-        BodyDuties::transfer_http_drain(old.extensions(), Response::new(Body::from("replacement")));
-    let duties = BodyDuties::take(&mut old);
+    let (parts, body) = old.into_parts();
+    let mut retained = Response::new(body);
+    *retained.extensions_mut() = parts.extensions.clone();
+    let replacement = BodyDuties::replace(parts, Response::new(Body::from("replacement")));
+    let duties = BodyDuties::take(&mut retained);
     assert!(duties.failure.as_ref().is_some_and(BodyFailure::told));
     assert!(duties.permit.is_some());
-    assert!(duties.http_drain.is_none());
+    assert!(duties.delivery.is_none());
     assert_eq!(read_buffered_at_edge(replacement, &gate), "replacement");
     assert!(!*released.lock().unwrap());
     drop(duties);
     assert!(*released.lock().unwrap());
 
-    let mut independent =
-        BodyDuties::transfer_http_drain(old.extensions(), Response::new(Body::from("independent")));
-    assert!(BodyDuties::take(&mut independent).http_drain.is_none());
+    let mut independent = BodyDuties::replace(
+        retained.into_parts().0,
+        Response::new(Body::from("independent")),
+    );
+    assert!(BodyDuties::take(&mut independent).delivery.is_none());
     let body = axum::body::to_bytes(independent.into_body(), usize::MAX)
         .await
         .unwrap();

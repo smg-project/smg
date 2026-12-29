@@ -1042,12 +1042,17 @@ async fn get_worker(
     }
 }
 
-// A misspelled opt-in must not silently perform an ordinary deletion.
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum DrainMode {
+    Strict,
+}
+
+// Only omission requests ordinary deletion. Reject unknown keys and modes.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct DeleteWorkerQuery {
-    #[serde(default)]
-    report_drain: bool,
+    drain_mode: Option<DrainMode>,
 }
 
 async fn delete_worker(
@@ -1056,10 +1061,9 @@ async fn delete_worker(
     AdminQuery(query): AdminQuery<DeleteWorkerQuery>,
 ) -> Response {
     let service = &state.context.worker_service;
-    let removal = if query.report_drain {
-        service.delete_worker_with_drain(&worker_id_raw).await
-    } else {
-        service.delete_worker(&worker_id_raw).await
+    let removal = match query.drain_mode {
+        Some(DrainMode::Strict) => service.delete_worker_strict(&worker_id_raw).await,
+        None => service.delete_worker(&worker_id_raw).await,
     };
     removal.into_response()
 }
@@ -4236,7 +4240,7 @@ mod tests {
         );
         app.worker_job_queue.set(queue).unwrap();
         app.worker_service
-            .delete_worker_with_drain(id.as_str())
+            .delete_worker_strict(id.as_str())
             .await
             .unwrap();
 

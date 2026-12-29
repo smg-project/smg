@@ -8,7 +8,7 @@ use smg_worker::{
     settings::{RegistrationSettings, UnhealthyRemovalScope},
     workflow::{
         pin, require_host, single_attempt, worker_registration_workflow, worker_removal_workflow,
-        Pin, RegistrationGates, RemovalOrder, WorkerKind, WorkerList,
+        Pin, RegistrationGates, RemovalOrder, RemovalSelection, WorkerKind, WorkerList,
         WorkerRegistrationWorkflowData, WorkerRemovalWorkflowData, WorkflowHost,
         CREATE_LOCAL_WORKER_STEP, FIND_WORKERS_TO_REMOVE_STEP, SETTLE_DRAINED_WORKERS_STEP,
     },
@@ -344,14 +344,19 @@ impl<H: WorkflowHost> StepExecutor<WorkerRemovalWorkflowData<H>>
             .actual_workers_to_remove
             .as_ref()
             .ok_or_else(|| WorkflowError::ContextValueNotFound("workers_to_remove".to_owned()))?;
-        let pins = data.config.expected_revisions.as_ref();
+        let RemovalSelection::ByUrl(pins) = &data.config.selection else {
+            return Err(failed(
+                DRAIN_WORKERS_IN_STORE_STEP,
+                "the store cannot fence an exact registration",
+            ));
+        };
         let by = remover_of(&data.asker, self.scope);
         data.drained_workers.clear();
         let mut kept = Vec::with_capacity(workers.len());
         let mut refusal = None;
         for worker in workers {
             let url = worker.url();
-            let (id, revision) = match pin(registry, pins, url) {
+            let (id, revision) = match pin(registry, pins.as_ref(), url) {
                 Pin::Held { id, revision } => (id, revision),
                 // The URL can be registered again between the pin's two reads.
                 Pin::Absent => {

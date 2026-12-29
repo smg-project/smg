@@ -167,7 +167,11 @@ async fn start_routes_remote_state_into_registry() {
 
 #[tokio::test]
 async fn mesh_rechecks_the_store_after_cleanup_without_stalling_other_imports() {
-    let (ns, registry, adapter) = setup();
+    let mesh = MeshKV::new("node-a".into());
+    let ns = worker_namespace(&mesh);
+    let registry = Arc::new(WorkerRegistry::new());
+    registry.enable_url_cleanup(Duration::from_secs(30));
+    let adapter = adapter(ns.clone(), registry.clone());
     let url = "http://cleaning:8080";
     let claim = registry.claim_url_cleanup(url).unwrap();
     adapter.on_worker_changed("old", &sample_state("old", url));

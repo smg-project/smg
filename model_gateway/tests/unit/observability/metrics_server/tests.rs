@@ -414,7 +414,7 @@ async fn drain_receipt_scrapes_belong_to_the_issuing_gateway() {
     first.worker_job_queue.set(queue).unwrap();
     first
         .worker_service
-        .delete_worker_with_drain(id.as_str())
+        .delete_worker_strict(id.as_str())
         .await
         .unwrap();
     scrape(a, 1).await;

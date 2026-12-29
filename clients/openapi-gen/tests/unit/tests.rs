@@ -87,7 +87,7 @@ fn worker_drain_contract() {
         delete["parameters"],
         json!([
             {"name":"worker_id", "in":"path", "required":true, "schema":{"type":"string"}},
-            {"name":"report_drain", "in":"query", "required":false, "schema":{"type":"boolean","default":false}}
+            {"name":"drain_mode", "in":"query", "required":false, "schema":{"type":"string","enum":["strict"]}}
         ])
     );
     assert_eq!(get["operationId"], "getWorkerDrain");

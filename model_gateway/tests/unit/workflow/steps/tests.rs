@@ -193,6 +193,43 @@ fn step<'a>(
 }
 
 #[test]
+fn only_reporting_gateways_budget_for_url_cleanup() {
+    let timeout = |config: &RouterConfig| {
+        let workflow = create_worker_registration_workflow(config);
+        step(&workflow, REGISTER_WORKERS_STEP).timeout.unwrap()
+    };
+    let mut config = RouterConfig::default();
+    assert_eq!(
+        timeout(&config),
+        Duration::from_secs(300) + REGISTRATION_COMMIT_TIMEOUT
+    );
+    config.grand_central = true;
+    assert_eq!(
+        timeout(&config),
+        Duration::from_secs(300) + REGISTRATION_COMMIT_TIMEOUT
+    );
+    config.grand_central_address = Some("controller:8080".into());
+    assert_eq!(timeout(&config), REGISTRATION_COMMIT_TIMEOUT);
+    config.grand_central_address = None;
+    config.grand_central = false;
+    for mode in [ConnectionMode::Grpc, ConnectionMode::Zmq] {
+        config.connection_mode = mode;
+        assert_eq!(timeout(&config), REGISTRATION_COMMIT_TIMEOUT);
+    }
+    config.connection_mode = ConnectionMode::Http;
+    config.enable_igw = true;
+    assert_eq!(timeout(&config), REGISTRATION_COMMIT_TIMEOUT);
+    config.enable_igw = false;
+    config.mode = crate::config::RoutingMode::PrefillDecode {
+        prefill_urls: Vec::new(),
+        decode_urls: Vec::new(),
+        prefill_policy: None,
+        decode_policy: None,
+    };
+    assert_eq!(timeout(&config), REGISTRATION_COMMIT_TIMEOUT);
+}
+
+#[test]
 fn a_local_workers_steps_write_the_data_one_after_another() {
     let workflow = create_worker_registration_workflow(&config_with(1800, 30));
     let line = [

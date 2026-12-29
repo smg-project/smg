@@ -600,13 +600,13 @@ async fn check_batch_rejects_stale_or_mismatched_pool_tls_policy_guard() {
     .expect_err("mismatched expected digest must fail closed");
     assert!(matches!(err, WorkflowError::StepFailed { .. }));
 
-    let claim = registry.claim_url_cleanup(guarded.url()).unwrap();
     let mut data = create_worker_workflow_data(
         WorkerSpec::new(guarded.url()),
         WorkerRegistrationMode::Upsert,
         app_context_for_tests(RouterConfig::default(), registry.clone()),
         WorkerJobAsker::Api,
     );
+    let claim = registry.claim_url_cleanup(guarded.url()).unwrap();
     data.expected_pool_tls_digest = Some(policy_v1.digest());
     data.actual_workers = Some(vec![guarded.clone()]);
     let mut ctx = WorkflowContext::new(WorkflowInstanceId::new(), data);

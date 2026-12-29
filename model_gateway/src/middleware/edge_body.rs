@@ -1,6 +1,6 @@
 //! The one body wrapper of the HTTP edge; inner layers hand it their duties through the response's
-//! extensions (`BodyDuties`). A layer that rebuilds a response without its extensions drops them:
-//! the permit and keep-alive end with the head, and the span closes unpolled.
+//! extensions (`BodyDuties`). Keep the parts when rebuilding the same answer. For a different
+//! answer use `BodyDuties::replace`: only the delivery lifetime follows the replacement.
 
 use std::{
     pin::Pin,
@@ -17,7 +17,7 @@ use axum::{
     response::Response,
 };
 use http_body::{Body as HttpBody, Frame, SizeHint};
-use smg_worker::http_dispatch::HttpDispatchPermit;
+use smg_worker::registry::Delivery;
 
 use super::{
     logging::SpanDuty,
@@ -39,7 +39,7 @@ pub(crate) trait Permit: Send {
 
 #[derive(Default)]
 pub(crate) struct BodyDuties {
-    pub(crate) http_drain: Option<HttpDispatchPermit>,
+    delivery: Option<Delivery>,
     pub(crate) permit: Option<Box<dyn Permit>>,
     pub(crate) keep_alive: Option<KeepAlive>,
     pub(crate) head_at: Option<Instant>,
@@ -75,22 +75,23 @@ impl BodyDuties {
         fill(&mut slot.0.duties.lock().unwrap_or_else(PoisonError::into_inner));
     }
 
-    /// A replacement answer owns the same dispatch. Do not move scheduler, span or
-    /// failure duties out of the response that was actually read.
-    pub(crate) fn transfer_http_drain(
-        from: &http::Extensions,
-        mut replacement: Response,
-    ) -> Response {
-        if let Some(slot) = from.get::<DutySlot>() {
-            let drain = slot
+    pub(crate) fn hold_for_delivery(response: &mut Response, delivery: Delivery) {
+        Self::hand(response, |duties| duties.delivery = Some(delivery));
+    }
+
+    /// Discard the old head and its body-specific duties. Never carry the old producer's
+    /// failure cell, admission decision, timers or span into the new response.
+    pub(crate) fn replace(parts: http::response::Parts, mut replacement: Response) -> Response {
+        if let Some(slot) = parts.extensions.get::<DutySlot>() {
+            let delivery = slot
                 .0
                 .duties
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
-                .http_drain
+                .delivery
                 .take();
-            if let Some(permit) = drain {
-                Self::hand(&mut replacement, |duties| duties.http_drain = Some(permit));
+            if let Some(delivery) = delivery {
+                Self::hold_for_delivery(&mut replacement, delivery);
             }
         }
         replacement
@@ -159,7 +160,7 @@ impl Drop for BodyDuties {
 
 pub(crate) struct EdgeBody {
     inner: Option<Body>,
-    http_drain: Option<HttpDispatchPermit>,
+    delivery: Option<Delivery>,
     guard: Option<InFlightGuard>,
     tracker: Arc<InFlightRequestTracker>,
     outcome: ResponseOutcome,
@@ -185,7 +186,7 @@ impl EdgeBody {
     ) -> Self {
         let mut body = Self {
             inner: Some(inner),
-            http_drain: duties.http_drain.take(),
+            delivery: duties.delivery.take(),
             guard: Some(guard),
             tracker,
             outcome,
@@ -205,7 +206,7 @@ impl EdgeBody {
     }
 
     fn release(&mut self) {
-        self.http_drain = None;
+        self.delivery = None;
         if let Some(guard) = self.guard.take() {
             // Drop before reading len() so the gauge reflects the decrement.
             drop(guard);

@@ -113,12 +113,12 @@ async fn control_plane_worker_drain_names_only_the_accepted_mutation() {
         .admin
         .unwrap();
     let worker = format!("/workers/{}", id.as_str());
-    let delete = format!("{worker}?report_drain=true");
+    let delete = format!("{worker}?drain_mode=strict");
 
     let refused = call(
         &admin,
         "DELETE",
-        &format!("{worker}?report_drain=invalid"),
+        &format!("{worker}?drain_mode=invalid"),
         None,
         Some(ADMIN_KEY),
     )
@@ -188,7 +188,7 @@ async fn control_plane_shutdown_can_answer_503_while_an_audited_removal_still_ru
         .admin
         .unwrap();
     let mut events = registry.subscribe_events();
-    let uri = format!("/workers/{}?report_drain=true", id.as_str());
+    let uri = format!("/workers/{}?drain_mode=strict", id.as_str());
 
     // On this current-thread runtime the audited mutation is spawned, not
     // polled inline. The shutdown notice can end the caller's wait first.

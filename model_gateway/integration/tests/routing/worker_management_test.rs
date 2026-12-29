@@ -19,7 +19,7 @@ mod dp_removal_tests {
         routers::{grpc::backend_client::BasicWorkerBuilder, http::router::Router as HttpRouter},
         workflow::create_worker_removal_workflow_data,
     };
-    use smg_worker::{identity::basic::Worker, jobs::WorkerJobAsker};
+    use smg_worker::{identity::basic::Worker, jobs::WorkerJobAsker, workflow::RemovalSelection};
     use wfaas::WorkflowId;
 
     use super::*;
@@ -140,7 +140,7 @@ mod dp_removal_tests {
         let engine = &context.workflow_engines.get().unwrap().worker_removal;
         let data = create_worker_removal_workflow_data(
             url.to_string(),
-            expected_revisions,
+            RemovalSelection::ByUrl(expected_revisions),
             Arc::clone(context),
             WorkerJobAsker::Api,
         );
@@ -1075,7 +1075,7 @@ mod under_a_controller_tests {
         let id = context.worker_registry.get_id_by_url(FOLLOWED).unwrap();
         let one = format!("/workers/{}", id.as_str());
 
-        let reporting = format!("{one}?report_drain=true");
+        let strict = format!("{one}?drain_mode=strict");
         let worker = json!({"url": "http://new:30000"});
         for (method, uri, body) in [
             ("POST", "/workers", Some(worker.clone())),
@@ -1096,8 +1096,8 @@ mod under_a_controller_tests {
             ),
             ("PATCH", one.as_str(), Some(json!({"priority": 7}))),
             ("DELETE", one.as_str(), None),
-            ("DELETE", reporting.as_str(), None),
-            ("DELETE", "/workers/bad?report_drain=bogus", None),
+            ("DELETE", strict.as_str(), None),
+            ("DELETE", "/workers/bad?drain_mode=bogus", None),
             // A body no handler takes: the refusal comes ahead of it.
             ("POST", "/workers", Some(json!("no worker"))),
         ] {
@@ -1126,7 +1126,7 @@ mod under_a_controller_tests {
 
         let (keyed, _context) = under_a_controller(&unserved, Some("admin-key")).await;
         assert_eq!(
-            send(&keyed, "DELETE", &reporting, None).await.0,
+            send(&keyed, "DELETE", &strict, None).await.0,
             StatusCode::UNAUTHORIZED
         );
         let (status, answer) = send(&keyed, "POST", "/workers", Some(worker)).await;

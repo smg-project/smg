@@ -10,7 +10,7 @@ use openai_protocol::model_card::ModelCard;
 use smg_worker::{
     identity::basic::{ConnectionMode, Worker},
     jobs::WorkerJobAsker,
-    workflow::RemoveFromWorkerRegistryStep,
+    workflow::{RemovalSelection, RemoveFromWorkerRegistryStep},
 };
 use tokio::sync::Notify;
 use tracing::Level;
@@ -86,7 +86,7 @@ async fn remove_from_registries(
     let url = worker.url().to_string();
     let mut data = create_worker_removal_workflow_data(
         url.clone(),
-        None,
+        RemovalSelection::ByUrl(None),
         Arc::clone(app_context),
         WorkerJobAsker::Api,
     );
@@ -148,14 +148,17 @@ async fn strict_release_only_unloads_the_departed_workers_unserved_model() {
         let old = bare_http_worker(&app, url, "m");
         worker_tokenizer(&app, "m", "/tok/m").await;
         let id = app.worker_registry.get_id_by_url(url).unwrap();
-        let mut data =
-            create_worker_removal_workflow_data(url.into(), None, app.clone(), WorkerJobAsker::Api);
-        data.config.exact_http_registration = Some(
-            app.worker_registry
-                .observe_http_drain(&id)
-                .unwrap()
-                .into_parts()
-                .0,
+        let target = app
+            .worker_registry
+            .observe_http_drain(&id)
+            .unwrap()
+            .into_parts()
+            .0;
+        let mut data = create_worker_removal_workflow_data(
+            url.into(),
+            RemovalSelection::Exact(target),
+            app.clone(),
+            WorkerJobAsker::Api,
         );
         data.keep_only(vec![old]);
         let mut ctx = WorkflowContext::new(WorkflowInstanceId::new(), data);

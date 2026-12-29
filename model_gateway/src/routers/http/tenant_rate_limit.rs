@@ -37,7 +37,7 @@ use super::usage::{body_usage, generate_counts, Count, GenerateCounts, UsageCoun
 #[cfg(test)]
 use crate::routers::common::request_lease::test_probe::DropProbeRequest;
 use crate::{
-    middleware::TenantRequestMeta,
+    middleware::{edge_body::BodyDuties, TenantRequestMeta},
     rate_limit::{RateLimitManager, ReservationAttachment, UsageSettlement},
     routers::{
         common::{
@@ -599,10 +599,7 @@ pub(crate) async fn resolve(
                 "read_response_body_failed",
                 format!("Failed to get response body: {e}"),
             );
-            return crate::middleware::edge_body::BodyDuties::transfer_http_drain(
-                &parts.extensions,
-                answer,
-            );
+            return BodyDuties::replace(parts, answer);
         }
     };
     match usage_from_body(route, *samples_per_prompt, &bytes) {

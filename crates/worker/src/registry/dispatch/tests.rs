@@ -190,15 +190,13 @@ fn http_dispatch_strict_fence_upgrades_a_pause_without_another_event() {
             .transition_status(&id, WorkerStatus::Draining)
             .unwrap();
         let mut events = registry.subscribe_events();
-        let (_, prior) = registry.fence_http_registration(observed.target()).unwrap();
+        let (_, prior) = registry.fence_registration(observed.target()).unwrap();
         assert_eq!(prior, WorkerStatus::Draining);
         assert_eq!(registry.transition_status(&id, WorkerStatus::Ready), None);
         assert!(events.try_recv().is_err());
         registry.register_or_replace_clearing_drain(worker.clone());
         assert!(observed.gate().clone().try_reserve().is_none());
-        registry
-            .remove_http_registration(observed.target())
-            .unwrap();
+        registry.remove_registration(observed.target()).unwrap();
         assert_eq!(
             observed.gate().state(),
             if busy {
@@ -210,12 +208,8 @@ fn http_dispatch_strict_fence_upgrades_a_pause_without_another_event() {
         drop(response);
         assert_eq!(observed.gate().state(), HttpDrainState::Drained);
         let new_id = registry.register(worker).unwrap();
-        assert!(registry
-            .fence_http_registration(observed.target())
-            .is_none());
-        assert!(registry
-            .remove_http_registration(observed.target())
-            .is_none());
+        assert!(registry.fence_registration(observed.target()).is_none());
+        assert!(registry.remove_registration(observed.target()).is_none());
         assert_eq!(gate(&registry, &new_id).state(), HttpDrainState::Pending);
     }
 }
@@ -234,9 +228,9 @@ fn http_dispatch_an_old_target_cannot_fence_or_remove_a_new_revision_of_the_same
         old.target().registration_revision(),
         current.target().registration_revision()
     );
-    assert!(registry.current_http_registration(old.target()).is_none());
-    assert!(registry.fence_http_registration(old.target()).is_none());
-    assert!(registry.remove_http_registration(old.target()).is_none());
+    assert!(registry.current_registration(old.target()).is_none());
+    assert!(registry.fence_registration(old.target()).is_none());
+    assert!(registry.remove_registration(old.target()).is_none());
     assert!(Arc::ptr_eq(&registry.get(&id).unwrap(), &next));
     let model = registry.generation("m");
     let gate = crate::test_support::tracked_http_gate(&model, &next);
@@ -256,14 +250,12 @@ fn http_dispatch_metadata_rebuild_cannot_inherit_a_strict_fence_even_before_hand
     let revision = worker.revision();
     assert!(!registry.http_registration_fenced(&id));
     // The update found this revision before the drain took the mutation lock.
-    registry.fence_http_registration(observed.target()).unwrap();
+    registry.fence_registration(observed.target()).unwrap();
     assert_eq!(observed.gate().state(), HttpDrainState::Pending);
     assert!(registry.http_registration_fenced(&id));
     assert!(!registry.replace_claiming_local(&id, ready_worker(url, "m"), revision));
     assert!(Arc::ptr_eq(
-        &registry
-            .remove_http_registration(observed.target())
-            .unwrap(),
+        &registry.remove_registration(observed.target()).unwrap(),
         &worker
     ));
     drop(held);
@@ -341,15 +333,21 @@ fn http_dispatch_recovery_respects_revision_and_preserves_outstanding_work() {
         registry.transition_status_if_revision(&id, revision, WorkerStatus::Ready),
         None
     );
+    let paused_revision = worker.revision();
     assert_eq!(
         registry.register_or_replace_clearing_drain(worker.clone()),
         id
     );
-    assert_eq!(worker.status(), WorkerStatus::Draining);
-    assert!(selected.clone().try_reserve().is_none());
+    assert_eq!(worker.status(), WorkerStatus::Pending);
+    assert!(Arc::ptr_eq(&selected, &gate(&registry, &id)));
+    assert!(selected.clone().try_reserve().is_some());
+    assert_eq!(
+        registry.transition_status_if_revision(&id, paused_revision, WorkerStatus::Ready),
+        None
+    );
     assert_eq!(
         registry.transition_status_if_revision(&id, worker.revision(), WorkerStatus::Ready),
-        Some((WorkerStatus::Draining, WorkerStatus::Ready))
+        Some((WorkerStatus::Pending, WorkerStatus::Ready))
     );
     assert!(selected.clone().try_reserve().is_some());
     registry.remove(&id).unwrap();
@@ -535,6 +533,70 @@ fn http_dispatch_a_fence_vetoes_a_deferred_ready_promotion() {
             assert_eq!(successor.status(), WorkerStatus::Ready);
             assert!(selected.try_reserve().is_some());
         }
+    }
+}
+
+#[test]
+fn in_place_admission_has_the_same_revision_and_pause_rules_across_transports() {
+    for mode in [
+        ConnectionMode::Http,
+        ConnectionMode::Grpc,
+        ConnectionMode::Zmq,
+    ] {
+        let registry = WorkerRegistry::<RoutingSnapshot>::new();
+        let worker: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("http://refresh:8000")
+                .connection_mode(mode)
+                .status(WorkerStatus::Ready)
+                .build(),
+        );
+        let id = registry.register(worker.clone()).unwrap();
+        let revision = worker.revision();
+        registry.register_or_replace(worker.clone());
+        assert_eq!(worker.revision(), revision);
+        registry
+            .transition_status(&id, WorkerStatus::Draining)
+            .unwrap();
+        registry.register_or_replace_starting_anew(worker.clone(), false);
+        assert_eq!(worker.status(), WorkerStatus::Draining);
+        assert_eq!(worker.revision(), revision);
+        registry.register_or_replace_starting_anew(worker.clone(), true);
+        assert_eq!(worker.status(), WorkerStatus::Pending);
+        assert_eq!(worker.revision(), revision + 1);
+        if mode == ConnectionMode::Http {
+            assert!(gate(&registry, &id).try_reserve().is_some());
+        }
+    }
+}
+
+#[test]
+fn untracked_replacements_publish_ready_without_waiting_for_an_unrelated_lock() {
+    let registry = WorkerRegistry::<RoutingSnapshot>::new();
+    let other = registry
+        .register(ready_worker("http://other:8000", "m"))
+        .unwrap();
+    // Pending promotions cannot run while this thread holds another ID lock.
+    // An ordinary replacement must publish Ready inline, not join that queue.
+    let lock = registry.mutation_lock_for(&other);
+    let _held = lock.lock();
+    for builder in [
+        BasicWorkerBuilder::new("grpc://grpc:8000").connection_mode(ConnectionMode::Grpc),
+        BasicWorkerBuilder::new("ipc:///tmp/zmq").connection_mode(ConnectionMode::Zmq),
+        BasicWorkerBuilder::new("http://prefill:8000").worker_type(WorkerType::Prefill),
+        BasicWorkerBuilder::new("http://external:8000").runtime_type(RuntimeType::External),
+    ] {
+        let first: Arc<dyn Worker> = Arc::new(builder.status(WorkerStatus::Failed).build());
+        let id = registry.register(first.clone()).unwrap();
+        let next: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::carrying(&first)
+                .status(WorkerStatus::Ready)
+                .build(),
+        );
+        assert_eq!(
+            registry.register_or_replace_clearing_drain(next.clone()),
+            id
+        );
+        assert_eq!(next.status(), WorkerStatus::Ready, "{}", next.url());
     }
 }
 

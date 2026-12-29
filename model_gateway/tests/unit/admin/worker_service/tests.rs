@@ -509,7 +509,10 @@ async fn a_delete_behind_a_removal_in_flight_keeps_its_removal() {
         .expect("the worker registers");
     let cleanup = Job::RemoveWorker {
         url: url.to_string(),
-        expected_revisions: Some(HashMap::from([(id.as_str().to_string(), Some(1))])),
+        selection: RemovalSelection::ByUrl(Some(HashMap::from([(
+            id.as_str().to_string(),
+            Some(1),
+        )]))),
         asker: WorkerJobAsker::Api,
     };
     assert!(queue.claim_if_idle(&cleanup), "the cleanup holds the URL");
@@ -1763,7 +1766,7 @@ async fn a_delete_after_a_late_patch_sets_no_mark_and_keeps_its_removal_behind_t
         );
         let kept = state.kept.get(url).expect("the removal is kept");
         let Some(Job::RemoveWorker {
-            expected_revisions: Some(pins),
+            selection: RemovalSelection::ByUrl(Some(pins)),
             ..
         }) = kept.removals.front()
         else {

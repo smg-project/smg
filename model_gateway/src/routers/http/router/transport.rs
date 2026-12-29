@@ -17,7 +17,7 @@ use axum::{
     response::Response,
 };
 use bytes::Bytes;
-use futures_util::TryStreamExt;
+use futures_util::{Stream, TryStreamExt};
 use http_body::{Body as HttpBody, Frame, SizeHint};
 use http_body_util::Full;
 use reqwest::{multipart::Form, RequestBuilder};
@@ -350,6 +350,14 @@ struct Reserved {
     handoff: Option<HttpDispatchHandoff>,
 }
 
+fn guarded_reply(
+    response: reqwest::Response,
+    drain: Option<&HttpDispatchPermit>,
+) -> Response<impl Stream<Item = Result<Bytes, reqwest::Error>> + Send + Unpin + 'static> {
+    worker_reply(response)
+        .map(|stream| GuardedStream::new(stream, drain.map(HttpDispatchPermit::fork)))
+}
+
 #[derive(Debug)]
 pub(super) struct RegularUpstream {
     response: reqwest::Response,
@@ -397,14 +405,7 @@ impl RegularUpstream {
         guard: WorkerLoadGuard,
     ) -> Response {
         let Self { response, drain } = self;
-        let reply = worker_reply(response).map(|stream| {
-            let relay = if mode.is_stream {
-                drain.as_ref().map(HttpDispatchPermit::fork)
-            } else {
-                None
-            };
-            GuardedStream::new(stream, relay)
-        });
+        let reply = guarded_reply(response, drain.as_ref().filter(|_| mode.is_stream));
         let answer = router
             .forward_worker_response(reply, mode, source, guard)
             .await;
@@ -419,12 +420,9 @@ impl RegularUpstream {
         limit: usize,
     ) -> Response {
         let Self { response, drain } = self;
-        let status = response.status();
         let answer = if attempt.is_stream {
             relay_transcription_stream(
-                response,
-                drain.as_ref().map(HttpDispatchPermit::fork),
-                status,
+                guarded_reply(response, drain.as_ref()),
                 placed.worker(),
                 placement::RequestEnd::of(&guard),
                 guard,
@@ -433,6 +431,7 @@ impl RegularUpstream {
                 attempt.start,
             )
         } else {
+            let status = response.status();
             buffer_transcription_response(
                 response,
                 status,
@@ -450,7 +449,7 @@ impl RegularUpstream {
 
 fn at_edge(mut answer: Response, drain: Option<HttpDispatchPermit>) -> Response {
     if let Some(permit) = drain {
-        BodyDuties::hand(&mut answer, |duties| duties.http_drain = Some(permit));
+        BodyDuties::hold_for_delivery(&mut answer, permit.into());
     }
     answer
 }

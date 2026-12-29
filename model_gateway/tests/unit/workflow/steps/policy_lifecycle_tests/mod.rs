@@ -12,7 +12,7 @@ use smg_worker::{
     identity::basic::Worker,
     jobs::WorkerJobAsker,
     kv_events::{SubscriptionKind, MAX_CONCURRENT_SINK_REMOVALS, SINK_REMOVAL_PERMITS},
-    workflow::RemoveFromWorkerRegistryStep,
+    workflow::{RemovalSelection, RemoveFromWorkerRegistryStep},
 };
 use wfaas::{StepExecutor, WorkflowContext, WorkflowInstanceId};
 
@@ -119,7 +119,7 @@ fn removal_of(
     let url = worker.url().to_string();
     let mut data = create_worker_removal_workflow_data(
         url.clone(),
-        None,
+        RemovalSelection::ByUrl(None),
         Arc::clone(app_context),
         WorkerJobAsker::Api,
     );
@@ -174,7 +174,7 @@ async fn a_batch_removal_starts_all_its_kv_cleanups_in_one_poll() {
         .expect("the sink-removal semaphore is open");
     let mut data = create_worker_removal_workflow_data(
         workers[0].url().to_string(),
-        None,
+        RemovalSelection::ByUrl(None),
         Arc::clone(&app_context),
         WorkerJobAsker::Api,
     );
@@ -439,6 +439,56 @@ async fn a_removal_takes_the_policy_of_the_worker_a_replacement_put_in_its_place
     assert_eq!(policy_of(&app_context, "qwen"), None);
 }
 
+#[tokio::test]
+async fn exact_cleanup_retires_only_a_stream_with_no_current_owner() {
+    for rejoin in [false, true] {
+        let mut app = (*app_context()).clone();
+        let monitor = Arc::new(KvEventMonitor::new());
+        monitor.set_worker_registry(&app.worker_registry);
+        app.kv_event_monitor = Some(monitor.clone());
+        let app = Arc::new(app);
+        let registry = &app.worker_registry;
+        let url = "http://127.0.0.1:8000";
+        let streaming_worker = || -> Arc<dyn Worker> {
+            Arc::new(
+                BasicWorkerBuilder::new(url)
+                    .connection_mode(ConnectionMode::Grpc)
+                    .runtime_type(RuntimeType::TokenSpeed)
+                    .model(ModelCard::new("streaming"))
+                    .build(),
+            )
+        };
+        let prior = streaming_worker();
+        let id = registry.register(prior.clone()).unwrap();
+        monitor
+            .on_worker_added(&prior, SubscriptionKind::Events)
+            .await;
+        let selected = worker(url, "m");
+        assert!(registry.replace(&id, selected.clone()));
+        let mut ctx = removal_of(&app, selected);
+        ctx.data.config.selection =
+            RemovalSelection::Exact(registry.observe_http_drain(&id).unwrap().into_parts().0);
+        RemoveFromWorkerRegistryStep
+            .execute(&mut ctx)
+            .await
+            .unwrap();
+        if rejoin {
+            let next = streaming_worker();
+            registry.register(next.clone()).unwrap();
+            monitor
+                .on_worker_added(&next, SubscriptionKind::Events)
+                .await;
+        }
+        assert!(monitor.get_indexer("streaming").is_some());
+        RemoveFromPolicyRegistryStep
+            .execute(&mut ctx)
+            .await
+            .unwrap();
+        assert_eq!(monitor.get_indexer("streaming").is_some(), rejoin);
+        monitor.stop().await;
+    }
+}
+
 #[test]
 fn strict_cleanup_rechecks_publication_when_blocking_work_starts() {
     // Hold only this runtime's blocking thread, not the process-wide cache semaphore.
@@ -455,7 +505,7 @@ fn strict_cleanup_rechecks_publication_when_blocking_work_starts() {
             register(&app, old.clone(), "cache_aware").await;
             let id = app.worker_registry.get_id_by_url(url).unwrap();
             let mut ctx = removal_of(&app, old);
-            ctx.data.config.exact_http_registration = Some(
+            ctx.data.config.selection = RemovalSelection::Exact(
                 app.worker_registry
                     .observe_http_drain(&id)
                     .unwrap()

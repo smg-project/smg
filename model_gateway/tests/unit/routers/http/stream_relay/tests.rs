@@ -132,7 +132,7 @@ fn sse_drain_has_no_incremental_frame_allocation() {
             .body(Body::from_stream(stream))
             .unwrap();
         let gate = owners.map(|(gate, permit)| {
-            BodyDuties::hand(&mut response, |d| d.http_drain = Some(permit));
+            BodyDuties::hold_for_delivery(&mut response, permit.into());
             gate
         });
         let mut body = at_the_edge(response).into_body();
@@ -164,7 +164,7 @@ fn sse_drain_has_no_incremental_frame_allocation() {
             BodyDuties::hand(&mut response, |_| {});
         }
         let allocated = bytes_allocated_during(|| {
-            BodyDuties::hand(&mut response, |d| d.http_drain = Some(permit));
+            BodyDuties::hold_for_delivery(&mut response, permit.into());
         });
         assert_eq!(gate.state(), Stopped);
         drop(response);
@@ -196,7 +196,7 @@ async fn the_hooks_last_chunk_ends_the_relay_before_the_edge_drains() {
         .unwrap();
     let upstream = GuardedStream::new(ReceiverStream::new(rx), permit.fork());
     let mut answer = relay_of(upstream, stop_at_done());
-    BodyDuties::hand(&mut answer, |duties| duties.http_drain = Some(permit));
+    BodyDuties::hold_for_delivery(&mut answer, permit.into());
     let body = at_the_edge(answer).into_body();
 
     tokio::time::timeout(Duration::from_secs(10), async {

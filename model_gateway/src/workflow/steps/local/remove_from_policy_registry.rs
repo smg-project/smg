@@ -6,7 +6,7 @@ use std::{
 use async_trait::async_trait;
 use futures::future::join_all;
 use smg_grpc_client::tokenspeed_encoder::TokenSpeedEncoderClient;
-use smg_worker::identity::basic::Worker;
+use smg_worker::{identity::basic::Worker, workflow::RemovalSelection};
 use tokio::sync::Semaphore;
 use tracing::{debug, error};
 use wfaas::{StepExecutor, StepResult, WorkflowContext, WorkflowError, WorkflowResult};
@@ -46,9 +46,11 @@ impl RemoveFromPolicyRegistryStep {
         TokenSpeedEncoderClient::forget_cached_if(url, || registry.get_by_url(url).is_none());
     }
 
-    async fn forget_http_registration(app: &AppContext, worker: &Arc<dyn Worker>) {
-        // HTTP has no KV subscription. The URL can be reclaimed while this work
-        // waits for a permit or a blocking thread.
+    async fn forget_registration(app: &AppContext, worker: &Arc<dyn Worker>) {
+        // The monitor checks the current stream owner under its slot lock.
+        // Retire a stale stream, but never a same-URL successor's subscription.
+        forget_cache_events(app, worker.url()).await;
+        // Recheck URL ownership separately when blocking policy eviction starts.
         let registry = Arc::clone(&app.worker_registry);
         let policies = Arc::clone(&app.policy_registry);
         let worker = Arc::clone(worker);
@@ -78,9 +80,9 @@ impl StepExecutor<WorkerRemovalWorkflowData> for RemoveFromPolicyRegistryStep {
         context: &mut WorkflowContext<WorkerRemovalWorkflowData>,
     ) -> WorkflowResult<StepResult> {
         let app_context = require_app_context(context.data.host.as_ref())?;
-        if context.data.config.exact_http_registration.is_some() {
-            if let Some(removed) = context.data.removed_workers.first() {
-                Self::forget_http_registration(app_context, removed).await;
+        if matches!(context.data.config.selection, RemovalSelection::Exact(_)) {
+            for removed in &context.data.removed_workers {
+                Self::forget_registration(app_context, removed).await;
             }
             return Ok(StepResult::Success);
         }

@@ -8,20 +8,39 @@ pub(super) use self::http::HttpDispatchColumn;
 use self::http::{HttpDispatchGate, HttpDispatchSlots};
 use super::{FleetUpdate, Generation, Publication, RegisteredWorker, Worker, WorkerStatus};
 
+/// Ownership handed to the downstream response. The edge can move it to a
+/// replacement body or drop it, but cannot fork another transport owner.
+#[derive(Debug)]
+#[must_use = "hold until response delivery ends"]
+pub struct Delivery {
+    _owner: http::HttpDispatchPermit,
+}
+
+impl From<http::HttpDispatchPermit> for Delivery {
+    fn from(permit: http::HttpDispatchPermit) -> Self {
+        Self { _owner: permit }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub(super) enum Dispatch {
     Untracked,
     Http(Arc<HttpDispatchGate>),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum BindingChange {
+    Unchanged,
+    Retired,
+}
+
 impl Dispatch {
     pub(super) fn for_worker<G: Generation>(worker: &dyn Worker, update: &mut FleetUpdate) -> Self {
-        G::publication()
-            .on_routed(|| {
-                HttpDispatchGate::for_regular_worker(worker, || update.next_registration_revision())
-                    .map(Self::Http)
-            })
-            .unwrap_or(Self::Untracked)
+        if !G::publication().is_routed() {
+            return Self::Untracked;
+        }
+        HttpDispatchGate::for_regular_worker(worker, || update.next_registration_revision())
+            .map_or(Self::Untracked, Self::Http)
     }
 
     /// The caller holds the worker mutation lock, but no gate lock spans the status write.
@@ -36,24 +55,26 @@ impl Dispatch {
         true
     }
 
-    /// A refresh of the same live handle keeps its binding. A distinct successor never does.
-    pub(super) fn prepare_replacement(&self, same_handle: bool, status: WorkerStatus) -> bool {
-        match self {
-            Self::Untracked => false,
-            Self::Http(gate) if same_handle => {
-                if status == WorkerStatus::Draining {
-                    gate.pause();
-                }
-                true
-            }
-            Self::Http(gate) => {
+    /// In-place refreshes keep the existing binding. Only retiring a binding
+    /// requires a recoverable publication if a snapshot builder unwinds.
+    pub(super) fn prepare_replacement(
+        &self,
+        same_handle: bool,
+        status: WorkerStatus,
+    ) -> BindingChange {
+        if let Self::Http(gate) = self {
+            if !same_handle {
                 gate.supersede();
-                false
+                return BindingChange::Retired;
+            }
+            if status == WorkerStatus::Draining {
+                gate.pause();
             }
         }
+        BindingChange::Unchanged
     }
 
-    pub(super) fn http_fenced(&self) -> bool {
+    pub(super) fn is_fenced(&self) -> bool {
         matches!(self, Self::Http(gate) if gate.is_fenced())
     }
 
@@ -74,7 +95,9 @@ pub(super) struct DispatchProjection {
 impl DispatchProjection {
     pub(super) fn new<G: Generation>() -> Self {
         Self {
-            http_regular: G::publication().on_routed(|| Some(HttpDispatchSlots::AllExempt(0))),
+            http_regular: G::publication()
+                .is_routed()
+                .then_some(HttpDispatchSlots::AllExempt(0)),
         }
     }
 
