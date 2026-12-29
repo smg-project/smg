@@ -4,12 +4,14 @@ pub(crate) mod history;
 mod non_streaming;
 pub(crate) mod route;
 mod streaming;
+mod usage;
 pub(crate) mod utils;
 
 pub(crate) use accumulator::StreamingResponseAccumulator;
 pub(crate) use common::{extract_output_index, get_event_type};
 pub use non_streaming::handle_non_streaming_response;
 pub use streaming::handle_streaming_response;
+pub(crate) use usage::state_usage;
 
 use crate::metrics::{metrics_labels, Metrics};
 

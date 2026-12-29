@@ -67,11 +67,11 @@ def test_server_info_carries_the_structural_tag_vocabulary(tokenspeed_servicer_m
     other = _server_info(tokenspeed_servicer_mod, monkeypatch, grammar_backend="none").server_args
     assert "structural_tag_vocabulary" not in other
 
-    monkeypatch.setitem(labels, "installed_xgrammar_version", lambda: "0.1.33")
+    monkeypatch.setitem(labels, "installed_xgrammar_version", lambda: "0.2.7")
     current = _server_info(
         tokenspeed_servicer_mod, monkeypatch, grammar_backend="xgrammar"
     ).server_args
-    assert "structural_tag_vocabulary" not in current
+    assert current["structural_tag_vocabulary"] == "xgrammar-0.2.7"
 
 
 def test_server_info_reports_the_engines_constrained_decoding_policy(
