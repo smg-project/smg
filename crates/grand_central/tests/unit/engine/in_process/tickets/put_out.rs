@@ -154,6 +154,29 @@ fn an_arrival_behind_a_starved_ticket_asks_nobody() {
 }
 
 #[test]
+fn a_starved_first_ticket_asks_unless_a_lower_one_has_starved_too() {
+    let entry = |bands, starvation_threshold_ms| BandTerms {
+        bands,
+        queue_timeout_ms: 10_000,
+        starvation_threshold_ms,
+        queue_size: 8,
+        queue_order: QueueOrder::Fifo,
+        limit_percent: 100,
+    };
+    let entries = || BandEntries::of([entry((-100, -11), 700), entry((-10, -1), 500)]);
+    for (waited, asks) in [(499, true), (500, true), (699, true), (700, false)] {
+        let spec = full(entries());
+        let (tickets, now) = (Tickets::default(), Instant::now());
+        held(tickets.admit(&asked(-100, 1), spec.pool(), &spec, now));
+        let first = held(tickets.admit(&asked(-10, 2), spec.pool(), &spec, now));
+        let later = now + Duration::from_millis(waited);
+        tickets.sought(first, spec.pool(), -10, later);
+        let expected: &[i32] = if asks { &[-10] } else { &[] };
+        assert_eq!(seekers(&spec), expected, "after {waited} ms");
+    }
+}
+
+#[test]
 fn a_ticket_filed_so_tells_its_room_of_its_turns_take_up() {
     let spec = full(BandEntries::NONE);
     let (tickets, now) = (Tickets::default(), Instant::now());

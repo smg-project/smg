@@ -1615,6 +1615,7 @@ impl File {
         Some((self.under, (part, pools, stated)))
     }
 
+    /// Leaves out the order's first ticket: it is the one that seeks, and starved it takes the room.
     fn order_has_starved(
         tickets: &FxHashMap<u64, Ticket>,
         order: &Order,
@@ -1625,6 +1626,7 @@ impl File {
             let (lowest, highest) = entry.bands;
             let run = (Reverse(highest), u64::MIN)..=(Reverse(lowest), u64::MAX);
             let first = order.range(run).next();
+            let first = first.filter(|&key| Some(key) != order.first());
             let first = first.and_then(|(_, id)| tickets.get(id));
             let threshold = Duration::from_millis(entry.starvation_threshold_ms.into());
             let starved = Starved::of((highest, now, threshold));

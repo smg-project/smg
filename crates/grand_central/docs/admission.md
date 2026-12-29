@@ -1013,6 +1013,9 @@ Decision 57 gave the block these three parts.
 - A request whose ticket took its turn starved is never put out.
   It has waited its queue's threshold, and ageing gave it that turn.
 
+- **A starved ticket** that stands first in its order may put a request out as any other.
+  While another starved ticket waits behind it, the first ticket puts nobody out: that one would take the room.
+
 - **The choice** is a request that has sent nothing, then the lowest queue's, then the one placed last, among 32 looked at.
   Inside a queue the number of a request's band plays no part.
 

@@ -3955,6 +3955,44 @@ async fn owed_victim_room_handed_on_sweep_promotes_next_head_to_preempt() {
 }
 
 #[tokio::test]
+async fn a_waiter_promoted_past_its_starvation_threshold_puts_out_the_next_victim() {
+    let queues = json!([
+        {
+            "priority": -1, "size": 8, "timeout_ms": 5000, "can_preempt": true,
+            "starvation_threshold_ms": 1,
+        },
+        { "priority": -11, "size": 8, "timeout_ms": 5000, "preemptible": "before_first_byte" },
+    ]);
+    let document = holding(stock("round_robin"), 1, one_per_worker(), 8);
+    let engine = hosted(&queued(document, queues));
+    let members = PublishedList::new(pool(2));
+    let [(mut v0, w0), (mut v1, w1)] = two_listed(engine, &members);
+    v0.sent(Side::Single);
+    v1.sent(Side::Single);
+
+    let ask = || request(-5, 0, None, WorkerLists::Single(members.lent()));
+    let Err(Unplaced::Held(h1)) = engine.place(&ask()) else {
+        panic!("h1 must wait");
+    };
+    let Err(Unplaced::Held(h2)) = engine.place(&ask()) else {
+        panic!("h2 must wait");
+    };
+    assert!(put_out(&w1).is_some(), "h1 puts out victim 1");
+    assert!(put_out(&w0).is_none(), "h2 waits behind h1");
+
+    thread::sleep(Duration::from_millis(5));
+    drop((v1, w1));
+    assert_eq!(engine.turn(h1).await, Turn::Now, "h1 takes victim 1's room");
+    assert!(
+        put_out(&w0).is_some(),
+        "h2 stands first past its threshold and puts out victim 0"
+    );
+    assert_eq!(counted_out(engine), Some(2));
+    drop((v0, w0));
+    assert_eq!(engine.turn(h2).await, Turn::Now, "h2 takes victim 0's room");
+}
+
+#[tokio::test]
 async fn unobservable_refresh_hand_owed_promotes_next_head_to_preempt() {
     use crate::engine::{
         framework::admission::{LoadLimits, TicketEnd},
