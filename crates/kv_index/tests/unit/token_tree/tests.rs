@@ -3283,6 +3283,35 @@ fn dropping_the_tree_leaves_a_held_entry_its_children() {
 }
 
 #[test]
+fn has_tenant_by_hash_checks_live_owner_without_touching_recency() {
+    let tree = TokenTree::new();
+    let (tokens, sibling, _) = branching_paths();
+    let hash = crate::hash_token_path(&tokens);
+    assert!(!tree.has_tenant_by_hash(hash, "w1"));
+    tree.insert_tokens_with_hash(&tokens, "w1", hash);
+    tree.insert_tokens(&tokens, "w2");
+    tree.insert_tokens(&sibling, "w3");
+
+    let before = tree.entry_by_hash(hash).unwrap();
+    assert!(tree.has_tenant_by_hash(hash, "w1"));
+    assert!(tree.has_tenant_by_hash(hash, "w2"));
+    assert!(!tree.has_tenant_by_hash(hash, "w3")); // Only shares the prefix.
+    assert!(!tree.has_tenant_by_hash(0, "w1"));
+    assert_eq!(tree.entry_by_hash(hash), Some(before));
+
+    tree.remove_tenant_all(&intern_tenant("w1"));
+    assert!(!tree.has_tenant_by_hash(hash, "w1"));
+    assert!(tree.has_tenant_by_hash(hash, "w2"));
+
+    // Keep the entire detached branch alive, including the hash and tenant.
+    let key = page_key_of(&tokens, tree.page_size());
+    let _detached = tree.root.children.remove(&key).unwrap();
+    assert!(!tree.has_tenant_by_hash(hash, "w2"));
+    tree.clear();
+    assert!(!tree.has_tenant_by_hash(hash, "w2"));
+}
+
+#[test]
 fn entry_by_hash_returns_path_and_tenants_for_live_hash() {
     let tree = TokenTree::new();
     let tokens = make_tokens(1, 2);

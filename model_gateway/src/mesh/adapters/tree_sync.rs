@@ -8,8 +8,9 @@ use std::{
 };
 
 use bytes::Bytes;
-use dashmap::DashMap;
+use dashmap::{mapref::entry::Entry, DashMap};
 use kv_index::TenantId;
+use parking_lot::RwLock;
 use rand::seq::IndexedRandom;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use smg_mesh::{DrainHandle, StreamNamespace, MAX_STREAM_CHUNK_BYTES};
@@ -17,7 +18,7 @@ use smg_worker::identity::endpoint::Endpoint;
 use tracing::{debug, error, trace, warn};
 use uuid::Uuid;
 
-use crate::policies::{TreeHandle, TreeKind};
+use crate::policies::{normalize_model_key, TreeHandle, TreeKind};
 
 const PREFIX: &str = "td:";
 pub(crate) const REPAIR_REQUEST_PREFIX: &str = "tree:req:";
@@ -29,6 +30,10 @@ const TREE_REPAIR_RETRY_TIMEOUT: Duration = Duration::from_secs(5);
 const TREE_REPAIR_RETRY_SCAN_INTERVAL: Duration = Duration::from_secs(1);
 
 const TREE_REPAIR_MAX_RETRIES: u32 = 3;
+
+// Bound work and retained worker names per model and tree kind.
+const MAX_PENDING_DELTAS: usize = 64;
+const MAX_PENDING_WORKER_BYTES: usize = 16 * 1024;
 
 /// Soft cap, in bincode bytes, on one [`TreeRepairPage`] this node sends.
 pub const TREE_REPAIR_PAGE_BYTE_CAP: usize = 2 * 1024 * 1024;
@@ -63,7 +68,7 @@ pub struct TreeDelta {
 /// Why a tree repair was requested, for diagnostics only.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RepairReason {
-    /// Unknown hash from an inbound delta. Retries use zero as a placeholder.
+    /// A hash from an inbound delta that the local tree could not resolve.
     UnknownHash(u64),
 }
 
@@ -79,6 +84,61 @@ pub struct TreeRepairRequest {
     /// Best-effort count of entries to skip (bincode `u64`). `None` starts at the beginning.
     pub cursor: Option<Vec<u8>>,
     pub reason: RepairReason,
+}
+
+// Legacy decoders accept trailing bytes and answer a filtered request with a full tree.
+const PATHS_V1: &[u8] = b"TRH1";
+
+fn encode_repair_request(request: &TreeRepairRequest, hashes: &[u64]) -> Option<Bytes> {
+    let mut bytes = bincode::serialize(request)
+        .inspect_err(|err| warn!(%err, "failed to serialize tree repair request"))
+        .ok()?;
+    if !hashes.is_empty() {
+        bytes.extend_from_slice(PATHS_V1);
+        for hash in hashes {
+            bytes.extend_from_slice(&hash.to_le_bytes());
+        }
+    }
+    Some(Bytes::from(bytes))
+}
+
+fn decode_repair_request(fragments: &[Bytes]) -> Option<(TreeRepairRequest, Vec<u64>)> {
+    let assembled;
+    let buf: &[u8] = match fragments {
+        [one] => one,
+        _ => {
+            assembled = fragments.concat();
+            &assembled
+        }
+    };
+    // Slice decoding rejects length claims beyond the packet before allocating.
+    let request: TreeRepairRequest = bincode::deserialize(buf)
+        .inspect_err(|err| warn!(%err, "failed to decode TreeRepairRequest"))
+        .ok()?;
+    let prefix = bincode::serialized_size(&request).ok()? as usize;
+    let rest = buf.get(prefix..)?;
+    if rest.is_empty() {
+        return Some((request, Vec::new()));
+    }
+    let Some(list) = rest.strip_prefix(PATHS_V1) else {
+        warn!("unknown repair request extension");
+        return None;
+    };
+    let (words, tail) = list.as_chunks::<8>();
+    if !tail.is_empty()
+        || words.is_empty()
+        || words.len() > MAX_PENDING_DELTAS
+        || request.cursor.is_some()
+    {
+        warn!("invalid targeted tree repair request");
+        return None;
+    }
+    let hashes: Vec<_> = words.iter().copied().map(u64::from_le_bytes).collect();
+    if hashes.windows(2).any(|pair| pair[0] >= pair[1]) {
+        warn!("targeted repair hashes must be sorted and unique");
+        return None;
+    }
+    Some((request, hashes))
 }
 
 /// One tree entry of a repair page with its tenants; the variant matches the requested
@@ -275,6 +335,28 @@ fn decode_cursor(cursor: Option<&[u8]>) -> u64 {
         .unwrap_or(0)
 }
 
+struct WorkerClaim {
+    model: String,
+    worker: TenantId,
+    // An invalidation waits for any replay already writing this generation to the tree.
+    current: RwLock<bool>,
+}
+
+impl WorkerClaim {
+    fn new(model: &str, worker: &str) -> Arc<Self> {
+        Arc::new(Self {
+            model: normalize_model_key(model).into(),
+            worker: worker.into(),
+            current: RwLock::new(true),
+        })
+    }
+
+    fn replay(&self, tree: &dyn TreeHandle, key: &(String, TreeKind), hash: u64) -> Option<bool> {
+        let current = self.current.read();
+        current.then(|| tree.replay_remote_insert(&key.0, key.1, hash, &self.worker))
+    }
+}
+
 struct RepairProgress {
     session_id: Uuid,
     target_peer_id: String,
@@ -284,6 +366,15 @@ struct RepairProgress {
     applied: BTreeMap<u32, Option<Vec<u8>>>,
     /// Every page through this index must be applied, even if the last page arrives first.
     terminal_page_index: Option<u32>,
+    /// A page can name the right path and the wrong worker.
+    pending: Vec<(u64, Arc<WorkerClaim>)>,
+    skipped: usize,
+    /// A repeated miss invalidates the slot even while replay runs without the lock.
+    dirty: [bool; MAX_PENDING_DELTAS],
+    /// A snapshot cannot cover deltas announced after the request.
+    requested: Vec<u64>,
+    /// The first entry tracks the full traversal. Later entries record exact lookups.
+    tried: Vec<(String, Vec<u64>)>,
 }
 
 impl RepairProgress {
@@ -296,7 +387,59 @@ impl RepairProgress {
             retry_count: 0,
             applied: BTreeMap::new(),
             terminal_page_index: None,
+            pending: Vec::new(),
+            skipped: 0,
+            dirty: [false; MAX_PENDING_DELTAS],
+            requested: Vec::new(),
+            tried: Vec::new(),
         }
+    }
+
+    fn remember(&mut self, hash: u64, claim: Arc<WorkerClaim>) {
+        if !*claim.current.read() {
+            return;
+        }
+        let mut bytes = claim.worker.len();
+        for (i, (pending, old)) in self.pending.iter_mut().enumerate() {
+            if *pending == hash && old.worker == claim.worker {
+                *old = claim;
+                self.dirty[i] = true;
+                return;
+            }
+            bytes = bytes.saturating_add(old.worker.len());
+        }
+        if self.pending.len() >= MAX_PENDING_DELTAS || bytes > MAX_PENDING_WORKER_BYTES {
+            self.skipped = self.skipped.saturating_add(1);
+            return;
+        }
+        self.dirty[self.pending.len()] = true;
+        self.pending.push((hash, claim));
+    }
+
+    fn tried(&self, peer: &str, hash: u64) -> bool {
+        self.tried
+            .iter()
+            .any(|(name, sent)| name == peer && sent.binary_search(&hash).is_ok())
+    }
+
+    fn pending_hashes(&self, installed: &[(u64, Arc<WorkerClaim>)]) -> Vec<u64> {
+        let mut hashes = Vec::new();
+        for (hash, claim) in &self.pending {
+            if !installed
+                .iter()
+                .any(|(h, done)| h == hash && Arc::ptr_eq(done, claim))
+            {
+                hashes.push(*hash);
+            }
+        }
+        hashes.sort_unstable();
+        hashes.dedup();
+        hashes
+    }
+
+    fn is_stale(&self, now: Instant, timeout: Duration) -> bool {
+        // After the last gap closes only the replay may replace this session.
+        now.duration_since(self.last_activity_at) >= timeout && !self.is_contiguously_complete()
     }
 
     fn contiguous_cursor(&self) -> Option<Vec<u8>> {
@@ -314,7 +457,8 @@ impl RepairProgress {
         let Some(last_page_index) = self.terminal_page_index else {
             return false;
         };
-        (0..=last_page_index).all(|idx| self.applied.contains_key(&idx))
+        self.applied.len() > last_page_index as usize
+            && (0..=last_page_index).all(|idx| self.applied.contains_key(&idx))
     }
 }
 
@@ -328,6 +472,7 @@ pub struct TreeSyncAdapter {
     /// At most one session per `(model_id, tree_kind)`. Further unknown hashes coalesce
     /// while it is active because the initial request asks for the whole tree.
     outstanding_repairs: DashMap<(String, TreeKind), RepairProgress>,
+    claims: parking_lot::Mutex<Vec<std::sync::Weak<WorkerClaim>>>,
     serving_repairs: DashMap<(String, String, TreeKind), u64>,
     repair_walks: AtomicU64,
     node_name: String,
@@ -412,6 +557,7 @@ impl TreeSyncAdapter {
             tree,
             peers,
             outstanding_repairs: DashMap::new(),
+            claims: parking_lot::Mutex::default(),
             serving_repairs: DashMap::new(),
             repair_walks: AtomicU64::new(0),
             node_name,
@@ -574,6 +720,20 @@ impl TreeSyncAdapter {
         entries
     }
 
+    pub(crate) fn invalidate_claims(&self, model: Option<&str>, workers: &[TenantId]) {
+        let mut claims = self.claims.lock();
+        claims.retain(|weak| {
+            let Some(claim) = weak.upgrade() else {
+                return false;
+            };
+            if model.is_none_or(|m| m == claim.model) && workers.contains(&claim.worker) {
+                *claim.current.write() = false;
+                return false;
+            }
+            true
+        });
+    }
+
     fn handle_incoming_batch(&self, model_id: &str, fragments: &[Bytes]) {
         let Some(batch) = decode::<Vec<TreeDelta>>(fragments, |err| {
             warn!(model_id, %err, "failed to decode tenant-delta batch");
@@ -586,12 +746,15 @@ impl TreeSyncAdapter {
             "remote tenant-delta batch received"
         );
         for delta in &batch {
+            // A clear must see the claim even when it races the initial miss.
+            let mut claims = self.claims.lock();
             if self.tree.apply_known_remote_insert(
                 model_id,
                 delta.tree_kind,
                 delta.node_hash,
                 &delta.worker_url,
             ) {
+                drop(claims);
                 trace!(
                     model_id,
                     kind = ?delta.tree_kind,
@@ -601,6 +764,14 @@ impl TreeSyncAdapter {
                     "applied remote tenant delta against local tree",
                 );
             } else {
+                let claim = WorkerClaim::new(model_id, &delta.worker_url);
+                if claims.len() == claims.capacity() {
+                    claims.retain(|weak| weak.strong_count() > 0);
+                    let live = claims.len();
+                    claims.reserve(live);
+                }
+                claims.push(Arc::downgrade(&claim));
+                drop(claims);
                 debug!(
                     model_id,
                     kind = ?delta.tree_kind,
@@ -609,15 +780,13 @@ impl TreeSyncAdapter {
                     epoch = delta.epoch,
                     "unknown remote tenant delta hash, requesting repair",
                 );
-                self.request_repair_for_unknown_hash(model_id, delta.tree_kind, delta.node_hash);
+                self.request_repair_for_unknown_hash(model_id, delta, claim);
             }
         }
     }
 
     fn handle_incoming_repair_request(self: &Arc<Self>, fragments: &[Bytes]) {
-        let Some(request) = decode::<TreeRepairRequest>(fragments, |err| {
-            warn!(%err, "failed to decode TreeRepairRequest");
-        }) else {
+        let Some((request, hashes)) = decode_repair_request(fragments) else {
             return;
         };
         if request.target_peer_id != self.node_name {
@@ -635,11 +804,16 @@ impl TreeSyncAdapter {
         tokio::task::spawn_blocking(move || {
             serving
                 .adapter
-                .respond_to_repair_request(request, || serving.holds_key());
+                .respond_to_repair_request(request, hashes, || serving.holds_key());
         });
     }
 
-    fn respond_to_repair_request(&self, request: TreeRepairRequest, holds_key: impl Fn() -> bool) {
+    fn respond_to_repair_request(
+        &self,
+        request: TreeRepairRequest,
+        hashes: Vec<u64>,
+        holds_key: impl Fn() -> bool,
+    ) {
         if !holds_key() {
             debug!(
                 session_id = %request.session_id,
@@ -650,10 +824,22 @@ impl TreeSyncAdapter {
             );
             return;
         }
-        let stream: Box<dyn Iterator<Item = RepairEntry> + Send> = self
-            .tree
-            .open_repair_stream(&request.model_id, request.tree_kind)
-            .unwrap_or_else(|| Box::new(std::iter::empty()));
+        let targeted_hashes = hashes.len();
+        let stream: Box<dyn Iterator<Item = RepairEntry> + Send> = if hashes.is_empty() {
+            self.tree
+                .open_repair_stream(&request.model_id, request.tree_kind)
+                .unwrap_or_else(|| Box::new(std::iter::empty()))
+        } else {
+            // Reconstruct one path at a time to avoid buffering large prefixes.
+            let tree = Arc::clone(&self.tree);
+            let model = request.model_id.clone();
+            let kind = request.tree_kind;
+            Box::new(
+                hashes
+                    .into_iter()
+                    .filter_map(move |hash| tree.repair_entry_by_hash(&model, kind, hash)),
+            )
+        };
 
         let start_skip = decode_cursor(request.cursor.as_deref());
         let mut pager = PagingIter::new(
@@ -708,71 +894,83 @@ impl TreeSyncAdapter {
             kind = ?request.tree_kind,
             requester = %request.requester_peer_id,
             pages_sent,
+            targeted_hashes,
             "completed repair response",
         );
     }
 
-    fn request_repair_for_unknown_hash(&self, model_id: &str, tree_kind: TreeKind, node_hash: u64) {
-        let key = (model_id.to_string(), tree_kind);
-        if self.outstanding_repairs.contains_key(&key) {
-            trace!(
-                model_id,
-                kind = ?tree_kind,
-                hash = node_hash,
-                "repair already in flight, coalescing unknown-hash trigger",
-            );
+    fn request_repair_for_unknown_hash(
+        &self,
+        model_id: &str,
+        delta: &TreeDelta,
+        claim: Arc<WorkerClaim>,
+    ) {
+        let key = (model_id.to_string(), delta.tree_kind);
+        if let Some(mut progress) = self.outstanding_repairs.get_mut(&key) {
+            progress.remember(delta.node_hash, claim);
             return;
         }
-
+        if !self.tree.accepts_repair(model_id) {
+            return;
+        }
         let alive = self.peers.alive_peers();
         let Some(target) = alive.choose(&mut rand::rng()) else {
-            warn!(
-                model_id,
-                kind = ?tree_kind,
-                hash = node_hash,
-                "no alive peers to request repair from; will retry on next unknown delta",
-            );
+            warn!(model_id, kind = ?delta.tree_kind, hash = delta.node_hash,
+                "no alive peers to request repair from; will retry on next unknown delta");
             return;
         };
-
+        // A page may have closed a session between the miss and our lookup.
+        if claim.replay(self.tree.as_ref(), &key, delta.node_hash) != Some(false) {
+            return;
+        }
+        let session_id = Uuid::now_v7();
+        match self.outstanding_repairs.entry(key) {
+            Entry::Occupied(mut active) => {
+                active.get_mut().remember(delta.node_hash, claim);
+                return;
+            }
+            Entry::Vacant(slot) => {
+                let mut progress = RepairProgress::new(session_id, target.clone(), Instant::now());
+                progress.remember(delta.node_hash, claim);
+                if progress.pending.is_empty() {
+                    if progress.skipped > 0 {
+                        warn!(model_id, kind = ?delta.tree_kind, "repair delta exceeds worker byte budget");
+                    }
+                    return;
+                }
+                progress.requested.push(delta.node_hash);
+                slot.insert(progress);
+            }
+        }
         let request = TreeRepairRequest {
-            session_id: Uuid::now_v7(),
+            session_id,
             requester_peer_id: self.node_name.clone(),
             target_peer_id: target.clone(),
             model_id: model_id.to_string(),
-            tree_kind,
+            tree_kind: delta.tree_kind,
             cursor: None,
-            reason: RepairReason::UnknownHash(node_hash),
+            reason: RepairReason::UnknownHash(delta.node_hash),
         };
-
-        let Some(bytes) = encode(&request, |err| {
-            warn!(model_id, %err, "failed to serialize tree repair request");
-        }) else {
-            return;
-        };
-
-        let stream_key = format!("{REPAIR_REQUEST_PREFIX}{}", request.session_id);
-        self.tree_repair_requests
-            .publish_to(target, &stream_key, bytes);
-
-        // Publish first so a panic in `publish_to` leaves no session blocking later requests.
-        self.outstanding_repairs.insert(
-            key,
-            RepairProgress::new(request.session_id, target.clone(), Instant::now()),
-        );
-
-        debug!(
-            model_id,
-            kind = ?tree_kind,
-            hash = node_hash,
-            target = %target,
-            session_id = %request.session_id,
-            "sent tree repair request",
-        );
+        if self.publish_repair(&request, &[]) {
+            debug!(model_id, kind = ?delta.tree_kind, hash = delta.node_hash,
+                target = %target, %session_id, "sent tree repair request");
+        }
     }
 
-    /// The subscription supplies no authenticated sender. Check the live session ID for
-    /// this model and tree kind to reject delayed pages from an earlier attempt.
+    fn publish_repair(&self, request: &TreeRepairRequest, hashes: &[u64]) -> bool {
+        let Some(bytes) = encode_repair_request(request, hashes) else {
+            self.outstanding_repairs
+                .remove_if(&(request.model_id.clone(), request.tree_kind), |_, p| {
+                    p.session_id == request.session_id
+                });
+            return false;
+        };
+        let key = format!("{REPAIR_REQUEST_PREFIX}{}", request.session_id);
+        self.tree_repair_requests
+            .publish_to(&request.target_peer_id, &key, bytes);
+        true
+    }
+
     fn handle_incoming_repair_page(&self, fragments: &[Bytes]) {
         let Some(page) = decode::<TreeRepairPage>(fragments, |err| {
             warn!(%err, "failed to decode TreeRepairPage");
@@ -804,7 +1002,7 @@ impl TreeSyncAdapter {
             return;
         }
 
-        if entry.applied.contains_key(&page.page_index) {
+        if entry.applied.contains_key(&page.page_index) || entry.is_contiguously_complete() {
             trace!(
                 model_id = %page.model_id,
                 kind = ?page.tree_kind,
@@ -838,159 +1036,230 @@ impl TreeSyncAdapter {
             "applied tree:page:",
         );
 
-        // Release the shard write lock before `remove_if` takes it again.
         drop(entry);
-
         if is_complete {
-            if self
-                .outstanding_repairs
-                .remove_if(&key, |_, progress| progress.session_id == page.session_id)
-                .is_some()
-            {
-                debug!(
-                    model_id = %page.model_id,
-                    kind = ?page.tree_kind,
-                    session_id = %page.session_id,
-                    "repair session complete",
-                );
-            } else {
-                trace!(
-                    model_id = %page.model_id,
-                    kind = ?page.tree_kind,
-                    session_id = %page.session_id,
-                    "repair session completed but current progress changed before cleanup",
-                );
-            }
+            self.finish_repair(key, page.session_id);
         }
     }
 
+    /// Limit unlocked replay to two passes so new misses cannot starve the subscriber.
+    fn finish_repair(&self, key: (String, TreeKind), session_id: Uuid) {
+        let mut resolved = [false; MAX_PENDING_DELTAS];
+        let mut installed = Vec::new();
+        let mut passes = 0;
+        loop {
+            let Entry::Occupied(mut active) = self.outstanding_repairs.entry(key.clone()) else {
+                return;
+            };
+            let p = active.get_mut();
+            if p.session_id != session_id {
+                return;
+            }
+            let count = p.pending.len();
+            if passes < 2 && p.dirty[..count].contains(&true) {
+                let batch: Vec<_> = p
+                    .pending
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| p.dirty[*i])
+                    .map(|(i, (h, claim))| (i, *h, Arc::clone(claim)))
+                    .collect();
+                p.dirty[..count].fill(false);
+                drop(active);
+                for (i, hash, claim) in batch {
+                    let replay = claim.replay(self.tree.as_ref(), &key, hash);
+                    if replay == Some(true) {
+                        installed.push(hash);
+                    }
+                    resolved[i] = replay != Some(false);
+                }
+                passes += 1;
+                continue;
+            }
+            let mut covered = resolved
+                .into_iter()
+                .zip(p.dirty)
+                .map(|(ok, dirty)| ok && !dirty);
+            p.pending.retain(|_| !covered.next().unwrap_or(false));
+            if p.pending.is_empty() {
+                let skipped = active.remove().skipped;
+                if skipped == 0 {
+                    debug!(model_id = %key.0, kind = ?key.1, %session_id, resolved = count,
+                        "repair session complete");
+                } else {
+                    warn!(model_id = %key.0, kind = ?key.1, %session_id, resolved = count, skipped,
+                        "repair partial: additional deltas exceeded the admission limit");
+                }
+                return;
+            }
+            // Eviction can reuse this donor without reopening earlier donors' misses.
+            p.requested.retain(|h| !installed.contains(h));
+            p.tried
+                .push((p.target_peer_id.clone(), std::mem::take(&mut p.requested)));
+            for (_, hashes) in &mut p.tried {
+                hashes.retain(|h| p.pending.iter().any(|(pending, _)| pending == h));
+            }
+            drop(active);
+            self.retry_repair(
+                key,
+                session_id,
+                Instant::now(),
+                None,
+                TREE_REPAIR_MAX_RETRIES,
+            );
+            return;
+        }
+    }
+
+    /// Keep the claim identity so a fresh miss during unlocked replay still requests its path.
+    fn installed_claims(
+        &self,
+        key: &(String, TreeKind),
+        sid: Uuid,
+    ) -> Vec<(u64, Arc<WorkerClaim>)> {
+        let Some(p) = self.outstanding_repairs.get(key) else {
+            return Vec::new();
+        };
+        if p.session_id != sid || p.tried.is_empty() || p.applied.is_empty() {
+            return Vec::new();
+        }
+        let mut pending = p.pending.clone();
+        drop(p);
+        pending.retain(|(hash, claim)| claim.replay(self.tree.as_ref(), key, *hash) == Some(true));
+        pending
+    }
+
+    fn retry_repair(
+        &self,
+        key: (String, TreeKind),
+        session_id: Uuid,
+        now: Instant,
+        timeout: Option<Duration>,
+        max_retries: u32,
+    ) {
+        let installed = if timeout.is_some() {
+            self.installed_claims(&key, session_id)
+        } else {
+            Vec::new()
+        };
+        let mut alive = self.peers.alive_peers();
+        let Entry::Occupied(mut active) = self.outstanding_repairs.entry(key.clone()) else {
+            return;
+        };
+        let p = active.get_mut();
+        // A late page or a newer request can win while we read membership.
+        if p.session_id != session_id || timeout.is_some_and(|t| !p.is_stale(now, t)) {
+            return;
+        }
+        if !p.pending.is_empty() {
+            p.pending.retain(|(_, claim)| *claim.current.read());
+            if p.pending.is_empty() {
+                active.remove();
+                return;
+            }
+        }
+        let session_age_ms = now.duration_since(p.started_at).as_millis();
+        if p.retry_count >= max_retries {
+            let failed = active.remove();
+            error!(model_id = %key.0, kind = ?key.1, %session_id, retry_count = failed.retry_count,
+                unresolved = failed.pending.len(), skipped = failed.skipped, session_age_ms,
+                "tree repair session exceeded max retries; giving up");
+            return;
+        }
+        let mut hashes = Vec::new();
+        if !p.tried.is_empty() {
+            hashes = p.pending_hashes(&installed);
+            // Keep one probe when all paths are local. An empty filter asks for the whole tree.
+            if hashes.is_empty() {
+                hashes.extend(p.pending.iter().map(|(hash, _)| *hash).min());
+            }
+            // A full traversal may cover only one policy. Exact lookups check every role.
+            if !alive
+                .iter()
+                .any(|peer| hashes.iter().any(|&hash| !p.tried(peer, hash)))
+            {
+                p.tried[0].1.clear();
+            }
+            alive.retain(|peer| hashes.iter().any(|&hash| !p.tried(peer, hash)));
+        }
+        if alive.iter().any(|peer| peer != &p.target_peer_id) {
+            alive.retain(|peer| peer != &p.target_peer_id);
+        }
+        let Some(target) = alive.choose(&mut rand::rng()) else {
+            // Allow transient membership loss, but do not retain workers
+            // indefinitely if this node remains alone.
+            if timeout.is_some_and(|t| {
+                now.duration_since(p.last_activity_at)
+                    < t.saturating_mul(max_retries.saturating_add(1))
+            }) && p.tried.is_empty()
+            {
+                debug!(model_id = %key.0, kind = ?key.1,
+                    "no alive peers to retry repair request; will re-check next scan");
+                return;
+            }
+            let failed = active.remove();
+            warn!(model_id = %key.0, kind = ?key.1, %session_id,
+                unresolved = failed.pending.len(), skipped = failed.skipped,
+                "repair stopped: no untried donor for missing deltas");
+            return;
+        };
+        // Cursors are offsets in a single traversal by a single donor.
+        hashes.retain(|&hash| !p.tried(target, hash));
+        let cursor = if hashes.is_empty() && *target == p.target_peer_id {
+            p.contiguous_cursor()
+        } else {
+            None
+        };
+        // A resumed walk skips a prefix that can now contain late misses.
+        if cursor.is_some() {
+            p.requested.clear();
+        } else if hashes.is_empty() {
+            p.requested = p.pending_hashes(&[]);
+        } else {
+            p.requested.clone_from(&hashes);
+        }
+        p.dirty[..p.pending.len()].fill(true);
+        let hash = hashes
+            .first()
+            .copied()
+            .unwrap_or_else(|| p.pending.first().map_or(0, |pair| pair.0));
+        let new_session_id = Uuid::now_v7();
+        p.session_id = new_session_id;
+        p.target_peer_id.clone_from(target);
+        p.started_at = now;
+        p.last_activity_at = now;
+        p.applied.clear();
+        p.terminal_page_index = None;
+        p.retry_count += 1;
+        let retry_count = p.retry_count;
+        drop(active);
+
+        let request = TreeRepairRequest {
+            session_id: new_session_id,
+            requester_peer_id: self.node_name.clone(),
+            target_peer_id: target.clone(),
+            model_id: key.0,
+            tree_kind: key.1,
+            cursor,
+            reason: RepairReason::UnknownHash(hash),
+        };
+        if self.publish_repair(&request, &hashes) {
+            debug!(model_id = %request.model_id, kind = ?request.tree_kind, hash, target = %target,
+                old_session_id = %session_id, %new_session_id, retry_count, session_age_ms,
+                targeted_hashes = hashes.len(), "reissued repair request");
+        }
+    }
+
+    /// Collect keys first so publishing a retry cannot reenter a locked shard.
     fn scan_for_retries(&self, now: Instant, retry_timeout: Duration, max_retries: u32) {
-        // Snapshot candidates so shard locks do not span publication.
-        let stale_keys: Vec<(String, TreeKind)> = self
+        let stale: Vec<_> = self
             .outstanding_repairs
             .iter()
-            .filter(|e| {
-                let p = e.value();
-                now.duration_since(p.last_activity_at) >= retry_timeout
-            })
-            .map(|e| e.key().clone())
+            .filter(|p| p.is_stale(now, retry_timeout))
+            .map(|p| (p.key().clone(), p.session_id))
             .collect();
-
-        for key in stale_keys {
-            let (session_id, cursor, retry_count, prev_target, started_at, last_activity_at) =
-                match self.outstanding_repairs.get(&key) {
-                    Some(p) => (
-                        p.session_id,
-                        p.contiguous_cursor(),
-                        p.retry_count,
-                        p.target_peer_id.clone(),
-                        p.started_at,
-                        p.last_activity_at,
-                    ),
-                    None => continue,
-                };
-            if now.duration_since(last_activity_at) < retry_timeout {
-                continue;
-            }
-            let session_age_ms = now.duration_since(started_at).as_millis();
-
-            if retry_count >= max_retries {
-                if self
-                    .outstanding_repairs
-                    .remove_if(&key, |_, progress| {
-                        progress.session_id == session_id
-                            && progress.retry_count >= max_retries
-                            && now.duration_since(progress.last_activity_at) >= retry_timeout
-                    })
-                    .is_some()
-                {
-                    error!(
-                        model_id = %key.0,
-                        kind = ?key.1,
-                        retry_count,
-                        session_age_ms,
-                        "tree repair session exceeded max retries; giving up. \
-                         Next unknown-hash delta will restart from scratch.",
-                    );
-                }
-                continue;
-            }
-
-            let mut alive = self.peers.alive_peers();
-            alive.retain(|p| p != &prev_target);
-            if alive.is_empty() {
-                alive = self.peers.alive_peers();
-            }
-            let Some(target) = alive.choose(&mut rand::rng()) else {
-                debug!(
-                    model_id = %key.0,
-                    kind = ?key.1,
-                    "no alive peers to retry repair request; will re-check next scan",
-                );
-                continue;
-            };
-
-            let new_session_id = Uuid::now_v7();
-            let request = TreeRepairRequest {
-                session_id: new_session_id,
-                requester_peer_id: self.node_name.clone(),
-                target_peer_id: target.clone(),
-                model_id: key.0.clone(),
-                tree_kind: key.1,
-                cursor,
-                reason: RepairReason::UnknownHash(0),
-            };
-
-            let Some(bytes) = encode(&request, |err| {
-                warn!(model_id = %key.0, %err, "failed to serialize retry repair request");
-            }) else {
-                continue;
-            };
-            // Publish only after replacing the same still-stale session. If progress or
-            // completion won the race, a retry to the same peer could displace a live walk.
-            let replaced = self
-                .outstanding_repairs
-                .get_mut(&key)
-                .is_some_and(|mut progress| {
-                    if progress.session_id != session_id
-                        || progress.retry_count != retry_count
-                        || now.duration_since(progress.last_activity_at) < retry_timeout
-                    {
-                        return false;
-                    }
-                    *progress = RepairProgress {
-                        session_id: new_session_id,
-                        target_peer_id: target.clone(),
-                        started_at: now,
-                        last_activity_at: now,
-                        retry_count: retry_count + 1,
-                        applied: BTreeMap::new(),
-                        terminal_page_index: None,
-                    };
-                    true
-                });
-
-            if replaced {
-                let stream_key = format!("{REPAIR_REQUEST_PREFIX}{new_session_id}");
-                self.tree_repair_requests
-                    .publish_to(target, &stream_key, bytes);
-                debug!(
-                    model_id = %key.0,
-                    kind = ?key.1,
-                    target = %target,
-                    new_session_id = %new_session_id,
-                    retry_count = retry_count + 1,
-                    session_age_ms,
-                    "reissued repair request",
-                );
-            } else {
-                trace!(
-                    model_id = %key.0,
-                    kind = ?key.1,
-                    new_session_id = %new_session_id,
-                    "skipped retry because session changed or made progress",
-                );
-            }
+        for (key, session_id) in stale {
+            self.retry_repair(key, session_id, now, Some(retry_timeout), max_retries);
         }
     }
 }

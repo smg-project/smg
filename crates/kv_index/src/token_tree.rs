@@ -1135,6 +1135,18 @@ impl TokenTree {
         true
     }
 
+    /// Check whether the live node named by `path_hash` holds `tenant`, without
+    /// rebuilding the path, snapshotting other tenants or updating recency.
+    pub fn has_tenant_by_hash(&self, path_hash: u64, tenant: &str) -> bool {
+        self.read_by_hash(path_hash, |node| {
+            if !node.tenant_last_access_time.contains_key(tenant) {
+                return None;
+            }
+            walk_edges(&self.root, node, false, |_| {})
+        })
+        .is_some()
+    }
+
     /// Look up the live root-to-node tokens and sorted `(tenant, epoch)` pairs for `path_hash`
     /// without walking the tree from the root.
     #[expect(
@@ -1142,30 +1154,37 @@ impl TokenTree {
         reason = "matches EntriesIter::Item tuple shape directly without adding a public alias"
     )]
     pub fn entry_by_hash(&self, path_hash: u64) -> Option<(Vec<TokenId>, Vec<(TenantId, u64)>)> {
+        self.read_by_hash(path_hash, |node| {
+            let tenants = snapshot_tenants(node);
+            if tenants.is_empty() {
+                return None;
+            }
+            Some((self.path_of(node)?, tenants))
+        })
+    }
+
+    /// Check ownership around the read. Read tenants before verifying the
+    /// parent chain so a late attach to a detached leaf cannot count as live.
+    fn read_by_hash<T>(
+        &self,
+        path_hash: u64,
+        read: impl FnOnce(&NodeRef) -> Option<T>,
+    ) -> Option<T> {
         if path_hash == 0 {
             return None;
         }
         let epoch = self.clear_epoch.load(Ordering::Acquire);
-        let node = self
-            .hashed
-            .get(&path_hash)
-            .and_then(|entry| entry.value().upgrade())?;
+        let node = self.hashed.get(&path_hash)?.value().upgrade()?;
         if node.path_hash.load(Ordering::Relaxed) != path_hash {
             return None;
         }
-        // Snapshot tenants before the final reachability check so a tenant
-        // attached to a detached leaf after path validation can never be returned.
-        let tenants = snapshot_tenants(&node);
-        if tenants.is_empty() {
-            return None;
-        }
-        let path = self.path_of(&node)?;
+        let value = read(&node)?;
         if node.path_hash.load(Ordering::Relaxed) != path_hash
             || self.clear_epoch.load(Ordering::Acquire) != epoch
         {
             return None;
         }
-        Some((path, tenants))
+        Some(value)
     }
 
     /// Number of entries in the map from path hash to node.

@@ -207,6 +207,45 @@ impl TreeHandle for PolicyRegistryTreeHandle {
         applied
     }
 
+    fn accepts_repair(&self, model_id: &str) -> bool {
+        self.registry
+            .policies_for_model(model_id)
+            .iter()
+            .any(|p| as_cache_aware(p.as_ref()).is_some())
+    }
+
+    fn replay_remote_insert(
+        &self,
+        model_id: &str,
+        tree_kind: TreeKind,
+        node_hash: u64,
+        worker_url: &str,
+    ) -> bool {
+        // Repair pages seed every distinct role, not just the first policy
+        // to know the hash. Restore the missing worker in each of them.
+        let mut restored = None;
+        self.for_each_cache_aware(model_id, |policy| {
+            let applied = policy.replay_remote_insert(model_id, tree_kind, node_hash, worker_url);
+            restored = Some(applied && restored.unwrap_or(true));
+        });
+        restored.unwrap_or(false)
+    }
+
+    fn repair_entry_by_hash(
+        &self,
+        model_id: &str,
+        tree_kind: TreeKind,
+        node_hash: u64,
+    ) -> Option<RepairEntry> {
+        let mut entry = None;
+        self.for_each_cache_aware(model_id, |policy| {
+            if entry.is_none() {
+                entry = policy.repair_entry_by_hash(model_id, tree_kind, node_hash);
+            }
+        });
+        entry
+    }
+
     fn open_repair_stream(
         &self,
         model_id: &str,

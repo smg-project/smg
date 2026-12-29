@@ -715,6 +715,10 @@ impl CacheAwarePolicy {
 
     pub(crate) fn clear_worker_cache(&self, url: &str) {
         let tenant: TenantId = Arc::from(url);
+        let adapter = self.mesh_tree_sync.read().clone();
+        if let Some(adapter) = adapter {
+            adapter.invalidate_claims(None, std::slice::from_ref(&tenant));
+        }
         self.trees.remove_tenant(&tenant);
         self.placement_index.remove_worker(url);
         if let Some(accounting) = &self.accounting {
@@ -733,6 +737,10 @@ impl CacheAwarePolicy {
             .iter()
             .map(|worker_url| TenantId::from(worker_url.as_str()))
             .collect();
+        let adapter = self.mesh_tree_sync.read().clone();
+        if let Some(adapter) = adapter {
+            adapter.invalidate_claims(Some(model_id), &tenants);
+        }
         self.trees.remove_tenants_from_model(model_id, &tenants);
         self.placement_index
             .remove_workers_from_model(model_id, worker_urls);
@@ -832,6 +840,34 @@ pub trait TreeHandle: Send + Sync + std::fmt::Debug {
         worker_url: &str,
     ) -> bool;
 
+    /// A bridge without a local cache-aware consumer cannot import a page.
+    fn accepts_repair(&self, _model_id: &str) -> bool {
+        true
+    }
+
+    /// Finish an insert that missed before repair. Implementations with a
+    /// tenant index can skip reconstruction when the page already covered it.
+    fn replay_remote_insert(
+        &self,
+        model_id: &str,
+        tree_kind: TreeKind,
+        node_hash: u64,
+        worker_url: &str,
+    ) -> bool {
+        self.apply_known_remote_insert(model_id, tree_kind, node_hash, worker_url)
+    }
+
+    /// Read one path for a targeted follow-up without walking the full tree.
+    /// A handle with no index has no matching path to offer.
+    fn repair_entry_by_hash(
+        &self,
+        _model_id: &str,
+        _tree_kind: TreeKind,
+        _node_hash: u64,
+    ) -> Option<RepairEntry> {
+        None
+    }
+
     /// Returns `None` if no tree exists locally for that model.
     fn open_repair_stream(
         &self,
@@ -862,6 +898,46 @@ impl TreeHandle for CacheAwarePolicy {
             TreeKind::Token => {
                 let tree = self.trees.token_tree(model_id);
                 tree.is_some_and(|tree| tree.insert_tenant_by_hash(node_hash, worker_url))
+            }
+        }
+    }
+
+    fn replay_remote_insert(
+        &self,
+        model_id: &str,
+        tree_kind: TreeKind,
+        node_hash: u64,
+        worker_url: &str,
+    ) -> bool {
+        let model_id = normalize_model_key(model_id);
+        match tree_kind {
+            TreeKind::String => self.trees.string_tree(model_id).is_some_and(|tree| {
+                tree.has_tenant_by_hash(node_hash, worker_url)
+                    || tree.insert_tenant_by_hash(node_hash, worker_url)
+            }),
+            TreeKind::Token => self.trees.token_tree(model_id).is_some_and(|tree| {
+                tree.has_tenant_by_hash(node_hash, worker_url)
+                    || tree.insert_tenant_by_hash(node_hash, worker_url)
+            }),
+        }
+    }
+
+    fn repair_entry_by_hash(
+        &self,
+        model_id: &str,
+        tree_kind: TreeKind,
+        node_hash: u64,
+    ) -> Option<RepairEntry> {
+        let model_id = normalize_model_key(model_id);
+        match tree_kind {
+            TreeKind::String => {
+                let (path, tenants) = self.trees.string_tree(model_id)?.entry_by_hash(node_hash)?;
+                Some(RepairEntry::String { path, tenants })
+            }
+            TreeKind::Token => {
+                let (tokens, tenants) =
+                    self.trees.token_tree(model_id)?.entry_by_hash(node_hash)?;
+                Some(RepairEntry::Token { tokens, tenants })
             }
         }
     }

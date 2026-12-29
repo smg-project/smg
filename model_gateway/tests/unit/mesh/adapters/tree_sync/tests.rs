@@ -6,6 +6,7 @@ use std::{
 use smg_mesh::{MeshKV, StreamConfig, StreamRouting};
 
 use super::*;
+use crate::policies::{CacheAwareConfig, CacheAwarePolicy};
 
 fn td_namespace(mesh: &MeshKV) -> Arc<StreamNamespace> {
     mesh.configure_stream_prefix(
@@ -51,6 +52,7 @@ fn delta(hash: u64, worker: &str) -> TreeDelta {
 #[derive(Debug, Default)]
 struct MockTreeHandle {
     known: DashMap<(String, TreeKind, u64), ()>,
+    miss_once: parking_lot::Mutex<Option<String>>,
     applied: parking_lot::Mutex<Vec<(String, TreeKind, u64, String)>>,
     streams: DashMap<(String, TreeKind), Vec<RepairEntry>>,
     applied_pages: parking_lot::Mutex<Vec<TreeRepairPage>>,
@@ -83,6 +85,11 @@ impl TreeHandle for MockTreeHandle {
         if !self
             .known
             .contains_key(&(model_id.to_string(), tree_kind, node_hash))
+            || self
+                .miss_once
+                .lock()
+                .take_if(|w| w.as_str() == worker_url)
+                .is_some()
         {
             return false;
         }
@@ -123,6 +130,13 @@ impl TreeHandle for MockTreeHandle {
 
 fn empty_handle() -> Arc<MockTreeHandle> {
     Arc::new(MockTreeHandle::default())
+}
+
+fn real_tree() -> Arc<CacheAwarePolicy> {
+    Arc::new(CacheAwarePolicy::with_config(CacheAwareConfig {
+        eviction_interval_secs: 0,
+        ..Default::default()
+    }))
 }
 
 #[derive(Debug, Default)]
@@ -936,7 +950,7 @@ async fn responder_publishes_pages_targeted_at_requester() {
         TreeKind::String,
         None,
     );
-    adapter.respond_to_repair_request(request, || true);
+    adapter.respond_to_repair_request(request, vec![], || true);
 
     let publishes = drain_page_publishes(&mesh);
     assert!(
@@ -973,7 +987,7 @@ async fn responder_emits_empty_ack_for_unknown_model() {
         TreeKind::String,
         None,
     );
-    adapter.respond_to_repair_request(request, || true);
+    adapter.respond_to_repair_request(request, vec![], || true);
 
     let publishes = drain_page_publishes(&mesh);
     assert_eq!(publishes.len(), 1, "exactly one ACK page");
@@ -1041,6 +1055,7 @@ async fn responder_handles_two_distinct_sessions_independently() {
             TreeKind::String,
             None,
         ),
+        vec![],
         || true,
     );
     adapter.respond_to_repair_request(
@@ -1052,6 +1067,7 @@ async fn responder_handles_two_distinct_sessions_independently() {
             TreeKind::Token,
             None,
         ),
+        vec![],
         || true,
     );
 
@@ -1094,6 +1110,7 @@ async fn responder_resumes_from_request_cursor() {
             TreeKind::String,
             Some(cursor),
         ),
+        vec![],
         || true,
     );
 
@@ -1166,6 +1183,671 @@ fn seed_outstanding(
 
 fn applied_pages(tree: &MockTreeHandle) -> Vec<TreeRepairPage> {
     tree.applied_pages.lock().clone()
+}
+
+// A delivered snapshot isn't evidence that the peer knew the missing paths.
+fn advertise(adapter: &TreeSyncAdapter, batch: &[TreeDelta]) {
+    adapter.handle_incoming_batch(
+        "model-1",
+        &[Bytes::from(bincode::serialize(batch).unwrap())],
+    );
+}
+
+fn only_request(mesh: &MeshKV) -> TreeRepairRequest {
+    let sent = drain_repair_publishes(mesh);
+    assert_eq!(sent.len(), 1, "expected exactly one repair request");
+    let request: TreeRepairRequest = bincode::deserialize(&sent[0].2).unwrap();
+    assert_eq!(sent[0].0, request.target_peer_id);
+    request
+}
+
+fn reply(adapter: &TreeSyncAdapter, request: &TreeRepairRequest, entries: Vec<RepairEntry>) {
+    let page = make_page(
+        request.session_id,
+        &request.model_id,
+        request.tree_kind,
+        0,
+        entries,
+        None,
+        true,
+    );
+    adapter.handle_incoming_repair_page(&[page_bytes(&page)]);
+}
+
+#[tokio::test]
+async fn repair_miss_empty_peer_needs_another_donor_without_a_new_delta() {
+    let mesh = MeshKV::new("node-a".into());
+    let tree = empty_handle();
+    let peers = MockPeerList::with(&["empty"]);
+    let adapter = adapter_over(&mesh, tree.clone(), peers.clone());
+    advertise(&adapter, &[delta(41, "original")]);
+    let first = only_request(&mesh);
+    peers.peers.lock().push("producer".into());
+    reply(&adapter, &first, vec![]);
+    let second = only_request(&mesh);
+    assert_ne!(first.session_id, second.session_id);
+    assert_eq!(second.target_peer_id, "producer");
+    assert_eq!(second.reason, RepairReason::UnknownHash(41));
+    assert!(second.cursor.is_none());
+    reply(&adapter, &first, vec![]); // stale response cannot finish this attempt
+    assert_eq!(applied_pages(&tree).len(), 1);
+    tree.mark_known("model-1", TreeKind::String, 41);
+    reply(
+        &adapter,
+        &second,
+        vec![string_entry("path", &[("original", 1)])],
+    );
+    assert_eq!(tree.applied_calls().len(), 1);
+    assert!(adapter.outstanding_repairs.is_empty());
+    assert!(drain_repair_publishes(&mesh).is_empty());
+}
+
+#[tokio::test]
+async fn repair_miss_replays_original_workers_on_real_token_tree() {
+    let mesh = MeshKV::new("node-a".into());
+    let tree = real_tree();
+    let adapter = adapter_over(&mesh, tree.clone(), MockPeerList::with(&["node-b"]));
+    let tokens = vec![17; 32_768];
+    let hash = kv_index::hash_token_path(&tokens);
+    let claim = |worker| TreeDelta {
+        tree_kind: TreeKind::Token,
+        ..delta(hash, worker)
+    };
+    advertise(&adapter, &[claim("a"), claim("a"), claim("c")]);
+    let request = only_request(&mesh);
+    reply(&adapter, &request, vec![token_entry(&tokens, &[("b", 1)])]);
+    // Inspect the tree without dispatching a request (which would insert).
+    let mut stream = tree.open_repair_stream("model-1", TreeKind::Token).unwrap();
+    let tenants = stream
+        .find_map(|entry| match entry {
+            RepairEntry::Token {
+                tokens: path,
+                tenants,
+            } if path == tokens => Some(tenants),
+            _ => None,
+        })
+        .unwrap();
+    let mut holders: Vec<_> = tenants.iter().map(|(worker, _)| worker.as_ref()).collect();
+    holders.sort_unstable();
+    assert_eq!(holders, ["a", "b", "c"]);
+    assert!(adapter.outstanding_repairs.is_empty());
+    assert!(drain_repair_publishes(&mesh).is_empty());
+}
+
+fn holders(tree: &CacheAwarePolicy, kind: TreeKind, hash: u64) -> Vec<String> {
+    let tenants = match tree.repair_entry_by_hash("model-1", kind, hash).unwrap() {
+        RepairEntry::String { tenants, .. } | RepairEntry::Token { tenants, .. } => tenants,
+    };
+    let mut workers: Vec<_> = tenants
+        .into_iter()
+        .map(|(url, _)| url.to_string())
+        .collect();
+    workers.sort_unstable();
+    workers
+}
+
+#[tokio::test]
+async fn clear_between_miss_and_initial_recheck_cancels_the_insert() {
+    #[derive(Debug)]
+    struct ClearOnLookup(Arc<CacheAwarePolicy>);
+    impl PeerList for ClearOnLookup {
+        fn alive_peers(&self) -> Vec<String> {
+            self.0.clear_worker_cache("a");
+            self.0.apply_repair_page(&make_page(
+                Uuid::now_v7(),
+                "model-1",
+                TreeKind::String,
+                0,
+                vec![string_entry("path", &[("b", 1)])],
+                None,
+                true,
+            ));
+            vec!["node-b".into()]
+        }
+    }
+
+    let mesh = MeshKV::new("node-a".into());
+    let tree = real_tree();
+    let adapter = adapter_over(&mesh, tree.clone(), Arc::new(ClearOnLookup(tree.clone())));
+    tree.set_mesh_tree_sync(Some(adapter.clone()));
+    let hash = kv_index::hash_node_path("path");
+    advertise(&adapter, &[delta(hash, "a")]);
+    tree.set_mesh_tree_sync(None);
+    assert_eq!(holders(&tree, TreeKind::String, hash), ["b"]);
+    assert!(drain_repair_publishes(&mesh).is_empty());
+}
+
+#[tokio::test]
+async fn completion_and_timeout_replay_only_current_worker_claims() {
+    let tokens = [17; 256];
+    for (kind, hash, entry) in [
+        (
+            TreeKind::String,
+            kv_index::hash_node_path("path"),
+            string_entry("path", &[("b", 1)]),
+        ),
+        (
+            TreeKind::Token,
+            kv_index::hash_token_path(&tokens),
+            token_entry(&tokens, &[("b", 1)]),
+        ),
+    ] {
+        for timeout in [false, true] {
+            let mesh = MeshKV::new("node-a".into());
+            let tree = real_tree();
+            let adapter = adapter_over(&mesh, tree.clone(), MockPeerList::with(&["node-b"]));
+            tree.set_mesh_tree_sync(Some(adapter.clone()));
+            let claim = |url| TreeDelta {
+                tree_kind: kind,
+                ..delta(hash, url)
+            };
+            advertise(&adapter, &["clear", "remove", "live", "fresh"].map(claim));
+            reply(&adapter, &only_request(&mesh), vec![]);
+            let targeted = expect_targeted(&mesh, &[hash]);
+            tree.clear_worker_cache("clear");
+            tree.remove_workers_from_model("model-1", &["remove".into()].into());
+            tree.remove_workers_from_model("model-2", &["live".into()].into());
+            tree.clear_worker_cache("fresh");
+            advertise(&adapter, &[claim("fresh")]);
+
+            let page = make_page(
+                targeted.session_id,
+                "model-1",
+                kind,
+                0,
+                vec![entry.clone()],
+                timeout.then_some(1),
+                !timeout,
+            );
+            adapter.handle_incoming_repair_page(&[page_bytes(&page)]);
+            if timeout {
+                adapter.scan_for_retries(
+                    Instant::now() + Duration::from_secs(10),
+                    TREE_REPAIR_RETRY_TIMEOUT,
+                    3,
+                );
+            }
+            tree.set_mesh_tree_sync(None);
+            assert_eq!(
+                holders(&tree, kind, hash),
+                ["b", "fresh", "live"],
+                "{kind:?}, timeout={timeout}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn repair_miss_coalesced_hash_waits_for_gap_and_survives_partial_success() {
+    let mesh = MeshKV::new("node-a".into());
+    let tree = empty_handle();
+    let peers = MockPeerList::with(&["node-b"]);
+    let adapter = adapter_over(&mesh, tree.clone(), peers.clone());
+    advertise(&adapter, &[delta(1, "a"), delta(1, "a"), delta(2, "b")]);
+    let first = only_request(&mesh);
+    peers.peers.lock().push("node-c".into());
+    tree.mark_known("model-1", TreeKind::String, 1);
+    let last = make_page(
+        first.session_id,
+        "model-1",
+        TreeKind::String,
+        1,
+        vec![],
+        None,
+        true,
+    );
+    adapter.handle_incoming_repair_page(&[page_bytes(&last)]);
+    assert!(tree.applied_calls().is_empty());
+    assert!(drain_repair_publishes(&mesh).is_empty());
+    let gap = make_page(
+        first.session_id,
+        "model-1",
+        TreeKind::String,
+        0,
+        vec![string_entry("other", &[("a", 1)])],
+        Some(1),
+        false,
+    );
+    adapter.handle_incoming_repair_page(&[page_bytes(&gap)]);
+    let second = only_request(&mesh);
+    assert_eq!(second.reason, RepairReason::UnknownHash(2));
+    tree.mark_known("model-1", TreeKind::String, 2);
+    reply(&adapter, &second, vec![]);
+    assert_eq!(
+        tree.applied_calls().iter().map(|c| c.2).collect::<Vec<_>>(),
+        [1, 2]
+    );
+    assert!(adapter.outstanding_repairs.is_empty());
+}
+
+#[tokio::test]
+async fn repair_miss_timeout_changes_donor_not_the_goal_or_offset() {
+    let mesh = MeshKV::new("node-a".into());
+    let tree = empty_handle();
+    let peers = MockPeerList::with(&["node-b"]);
+    let adapter = adapter_over(&mesh, tree.clone(), peers.clone());
+    advertise(&adapter, &[delta(42, "a")]);
+    let first = only_request(&mesh);
+    let page = make_page(
+        first.session_id,
+        "model-1",
+        TreeKind::String,
+        0,
+        vec![],
+        Some(5),
+        false,
+    );
+    adapter.handle_incoming_repair_page(&[page_bytes(&page)]);
+    peers.peers.lock().push("node-c".into());
+    adapter.scan_for_retries(
+        Instant::now() + Duration::from_secs(10),
+        TREE_REPAIR_RETRY_TIMEOUT,
+        3,
+    );
+    let retry = only_request(&mesh);
+    assert_eq!(retry.target_peer_id, "node-c");
+    assert_eq!(retry.cursor, None, "offsets belong to the previous peer");
+    assert_eq!(retry.reason, first.reason);
+    tree.mark_known("model-1", TreeKind::String, 42);
+    reply(&adapter, &retry, vec![]);
+    assert_eq!(tree.applied_calls()[0].3, "a");
+    assert!(adapter.outstanding_repairs.is_empty());
+}
+
+#[test]
+fn targeted_request_preserves_legacy_prefix_and_bounds_the_extension() {
+    let ask = make_request(Uuid::now_v7(), "b", "a", "model-1", TreeKind::String, None);
+    let legacy = Bytes::from(bincode::serialize(&ask).unwrap());
+    assert_eq!(encode_repair_request(&ask, &[]).unwrap(), legacy);
+    assert_eq!(
+        decode_repair_request(&[legacy]),
+        Some((ask.clone(), vec![]))
+    );
+    let bytes = encode_repair_request(&ask, &[11, 12]).unwrap();
+    // The deployed peer uses exactly this deserializer and sends a full tree.
+    assert_eq!(
+        bincode::deserialize::<TreeRepairRequest>(&bytes).unwrap(),
+        ask
+    );
+    let split = bytes.len() - 3;
+    assert_eq!(
+        decode_repair_request(&[bytes.slice(..split), bytes.slice(split..)]),
+        Some((ask.clone(), vec![11, 12]))
+    );
+    assert!(decode_repair_request(&[bytes.slice(..split)]).is_none());
+    let hashes: Vec<_> = (1..=MAX_PENDING_DELTAS as u64).collect();
+    let full = encode_repair_request(&ask, &hashes).unwrap();
+    assert_eq!(decode_repair_request(&[full]), Some((ask.clone(), hashes)));
+    let over: Vec<_> = (1..=MAX_PENDING_DELTAS as u64 + 1).collect();
+    for invalid in [&over[..], &[1, 1], &[2, 1]] {
+        let encoded = encode_repair_request(&ask, invalid).unwrap();
+        assert!(decode_repair_request(&[encoded]).is_none());
+    }
+    let mut resumed = ask;
+    resumed.cursor = Some(vec![1]);
+    let filtered = encode_repair_request(&resumed, &[1]).unwrap();
+    assert!(decode_repair_request(&[filtered]).is_none());
+}
+
+#[tokio::test]
+async fn targeted_reply_sends_only_the_named_long_path() {
+    let mesh = MeshKV::new("node-a".into());
+    let tree = real_tree();
+    let adapter = adapter_over(&mesh, tree.clone(), empty_peers());
+    let model = "model-1";
+    let kind = TreeKind::Token;
+    let entries = (1..=8)
+        .map(|i| token_entry(&vec![i; 32_768], &[("w1", 1)]))
+        .collect();
+    tree.apply_repair_page(&make_page(
+        Uuid::now_v7(),
+        model,
+        kind,
+        0,
+        entries,
+        None,
+        true,
+    ));
+    let ask = || make_request(Uuid::now_v7(), "node-a", "node-b", model, kind, None);
+    adapter.respond_to_repair_request(ask(), vec![], || true);
+    let full: usize = drain_page_publishes(&mesh).iter().map(|p| p.2.len()).sum();
+    let tokens = vec![6; 32_768];
+    let hash = kv_index::hash_token_path(&tokens);
+    adapter.respond_to_repair_request(ask(), vec![hash], || true);
+    let sent = drain_page_publishes(&mesh);
+    assert_eq!(sent.len(), 1);
+    assert!(sent[0].2.len() * 7 < full);
+    let page: TreeRepairPage = bincode::deserialize(&sent[0].2).unwrap();
+    assert!(page.is_last);
+    assert!(
+        matches!(&page.entries[..], [RepairEntry::Token { tokens: path, .. }] if path == &tokens)
+    );
+}
+
+#[tokio::test]
+async fn targeted_retry_keeps_late_hashes_and_never_asks_twice_for_a_miss() {
+    let mesh = MeshKV::new("node-a".into());
+    let tree = empty_handle();
+    let peers = MockPeerList::with(&["node-b"]);
+    let adapter = adapter_over(&mesh, tree.clone(), peers.clone());
+    advertise(&adapter, &[delta(1, "a"), delta(1, "b")]);
+    let first = only_request(&mesh);
+    peers.peers.lock().push("node-c".into());
+    reply(&adapter, &first, vec![]);
+    let sent = drain_repair_publishes(&mesh);
+    assert_eq!(sent.len(), 1);
+    let (retry, hashes) = decode_repair_request(&[sent[0].2.clone()]).unwrap();
+    assert_eq!(hashes, [1]); // two workers but only one path on the wire
+    advertise(&adapter, &[delta(2, "b")]);
+    // The late delta was not requested of either peer. Only it can be retried.
+    reply(&adapter, &retry, vec![]);
+    let late = only_request(&mesh);
+    assert_eq!(late.reason, RepairReason::UnknownHash(2));
+    assert_eq!(late.target_peer_id, "node-b");
+    reply(&adapter, &late, vec![]);
+    let last = only_request(&mesh);
+    assert_eq!(last.target_peer_id, "node-c");
+    assert_eq!(last.reason, RepairReason::UnknownHash(2));
+    reply(&adapter, &last, vec![]);
+    assert!(adapter.outstanding_repairs.is_empty());
+    assert!(drain_repair_publishes(&mesh).is_empty());
+    assert!(tree.applied_calls().is_empty());
+}
+
+#[tokio::test]
+async fn replay_is_unlocked_and_checks_deltas_arriving_during_the_last_page() {
+    #[derive(Debug, Default)]
+    struct DuringReplay {
+        adapter: OnceLock<std::sync::Weak<TreeSyncAdapter>>,
+        seen: parking_lot::Mutex<Vec<u64>>,
+    }
+    impl TreeHandle for DuringReplay {
+        fn apply_known_remote_insert(&self, _: &str, _: TreeKind, _: u64, _: &str) -> bool {
+            false
+        }
+
+        fn replay_remote_insert(&self, model: &str, kind: TreeKind, hash: u64, _: &str) -> bool {
+            let Some(adapter) = self.adapter.get().and_then(std::sync::Weak::upgrade) else {
+                return false;
+            };
+            self.seen.lock().push(hash);
+            if hash == 1 {
+                // Avoid a deadlock on regression: check before re-entering the adapter.
+                assert!(adapter
+                    .outstanding_repairs
+                    .try_get_mut(&(model.into(), kind))
+                    .is_present());
+                adapter.scan_for_retries(
+                    Instant::now() + Duration::from_secs(30),
+                    TREE_REPAIR_RETRY_TIMEOUT,
+                    3,
+                );
+                // A fresh miss of the same pair (e.g. concurrent eviction)
+                // must invalidate the result of the check in progress.
+                let count = self.seen.lock().len();
+                match count {
+                    1 => advertise(&adapter, &[delta(1, "a"), delta(2, "b")]),
+                    2 => return false,
+                    _ => {}
+                }
+            }
+            true
+        }
+
+        fn open_repair_stream(
+            &self,
+            _: &str,
+            _: TreeKind,
+        ) -> Option<Box<dyn Iterator<Item = RepairEntry> + Send>> {
+            None
+        }
+
+        fn apply_repair_page(&self, _: &TreeRepairPage) -> usize {
+            0
+        }
+    }
+    for first in ["node-b", "empty"] {
+        let mesh = MeshKV::new("node-a".into());
+        let tree = Arc::new(DuringReplay::default());
+        let peers = MockPeerList::with(&[first]);
+        let adapter = adapter_over(&mesh, tree.clone(), peers.clone());
+        advertise(&adapter, &[delta(1, "a")]);
+        reply(&adapter, &only_request(&mesh), vec![]);
+        if first == "empty" {
+            let miss = only_request(&mesh);
+            assert_eq!(miss.target_peer_id, "empty");
+            *peers.peers.lock() = vec!["node-b".into()];
+            reply(&adapter, &miss, vec![]);
+            peers.peers.lock().push("empty".into());
+        }
+        let targeted = expect_targeted(&mesh, &[1]);
+        tree.adapter.set(Arc::downgrade(&adapter)).unwrap();
+        reply(&adapter, &targeted, vec![]);
+        assert_eq!(&*tree.seen.lock(), &[1, 1, 2]);
+        let retry = expect_targeted(&mesh, &[1]);
+        reply(&adapter, &retry, vec![]);
+        assert_eq!(&*tree.seen.lock(), &[1, 1, 2, 1]);
+        assert!(adapter.outstanding_repairs.is_empty());
+        assert!(drain_repair_publishes(&mesh).is_empty());
+    }
+}
+
+#[tokio::test]
+async fn a_full_snapshot_does_not_exhaust_its_donor_for_a_later_delta() {
+    let mesh = MeshKV::new("node-a".into());
+    let tree = empty_handle();
+    let adapter = adapter_over(&mesh, tree.clone(), MockPeerList::with(&["node-b"]));
+    advertise(&adapter, &[delta(1, "a")]);
+    let first = only_request(&mesh);
+    advertise(&adapter, &[delta(2, "b")]);
+    tree.mark_known("model-1", TreeKind::String, 1);
+    reply(&adapter, &first, vec![]);
+    let late = only_request(&mesh);
+    assert_eq!(late.reason, RepairReason::UnknownHash(2));
+    assert_eq!(late.target_peer_id, "node-b");
+    reply(&adapter, &late, vec![]);
+    assert!(drain_repair_publishes(&mesh).is_empty());
+    assert!(adapter.outstanding_repairs.is_empty());
+}
+
+fn expect_targeted(mesh: &MeshKV, hashes: &[u64]) -> TreeRepairRequest {
+    let sent = drain_repair_publishes(mesh);
+    assert_eq!(sent.len(), 1, "missing targeted follow-up for {hashes:?}");
+    let (request, filter) = decode_repair_request(&[sent[0].2.clone()]).unwrap();
+    assert_eq!(filter, hashes);
+    assert_eq!(request.target_peer_id, "node-b");
+    assert!(request.cursor.is_none());
+    request
+}
+
+#[tokio::test]
+async fn repair_followup_resume_cannot_cover_a_late_hash_before_the_cursor() {
+    let mesh = MeshKV::new("node-a".into());
+    let tree = empty_handle();
+    let adapter = adapter_over(&mesh, tree.clone(), MockPeerList::with(&["node-b"]));
+    advertise(&adapter, &[delta(1, "a")]);
+    let first = only_request(&mesh);
+    let page = make_page(
+        first.session_id,
+        "model-1",
+        TreeKind::String,
+        0,
+        vec![string_entry("b", &[("a", 1)])],
+        Some(1),
+        false,
+    );
+    tree.mark_known("model-1", TreeKind::String, 1);
+    adapter.handle_incoming_repair_page(&[page_bytes(&page)]);
+    // The donor inserts a new prefix before the resume offset.
+    advertise(&adapter, &[delta(2, "b")]);
+    adapter.scan_for_retries(
+        Instant::now() + Duration::from_secs(10),
+        TREE_REPAIR_RETRY_TIMEOUT,
+        3,
+    );
+    let resumed = only_request(&mesh);
+    assert_eq!(decode_cursor(resumed.cursor.as_deref()), 1);
+    reply(&adapter, &resumed, vec![]);
+    let lookup = expect_targeted(&mesh, &[2]);
+    tree.mark_known("model-1", TreeKind::String, 2);
+    reply(&adapter, &lookup, vec![]);
+    assert_eq!(tree.applied_calls().last().unwrap().2, 2);
+    assert!(adapter.outstanding_repairs.is_empty());
+}
+
+#[tokio::test]
+async fn repair_followup_eviction_starts_a_new_miss_within_the_same_budget() {
+    let mesh = MeshKV::new("node-a".into());
+    let tree = empty_handle();
+    let adapter = adapter_over(&mesh, tree.clone(), MockPeerList::with(&["node-b"]));
+    advertise(&adapter, &[delta(1, "a"), delta(2, "b")]);
+    let first = only_request(&mesh);
+    tree.mark_known("model-1", TreeKind::String, 1);
+    reply(&adapter, &first, vec![]);
+    let second = expect_targeted(&mesh, &[2]);
+    advertise(&adapter, &[delta(3, "c")]);
+    tree.mark_known("model-1", TreeKind::String, 2);
+    reply(&adapter, &second, vec![]);
+    let third = expect_targeted(&mesh, &[3]);
+    tree.known
+        .remove(&("model-1".into(), TreeKind::String, 2))
+        .unwrap();
+    advertise(&adapter, &[delta(2, "b")]);
+    tree.mark_known("model-1", TreeKind::String, 3);
+    reply(&adapter, &third, vec![]);
+    let last = expect_targeted(&mesh, &[2]);
+    // Still the last retry, not a new session with a fresh budget.
+    advertise(&adapter, &[delta(4, "d")]);
+    tree.mark_known("model-1", TreeKind::String, 2);
+    reply(&adapter, &last, vec![]);
+    assert_eq!(tree.applied_calls().iter().filter(|c| c.2 == 2).count(), 2);
+    assert!(drain_repair_publishes(&mesh).is_empty());
+    assert!(adapter.outstanding_repairs.is_empty());
+}
+
+#[tokio::test]
+async fn repair_followup_one_donor_gets_at_most_one_exact_lookup_after_a_full_walk() {
+    let mesh = MeshKV::new("node-a".into());
+    let adapter = adapter_over(&mesh, empty_handle(), MockPeerList::with(&["node-b"]));
+    advertise(&adapter, &[delta(42, "a")]);
+    let first = only_request(&mesh);
+    reply(
+        &adapter,
+        &first,
+        vec![string_entry("unrelated", &[("b", 1)])],
+    );
+    let exact = expect_targeted(&mesh, &[42]);
+    assert_ne!(first.session_id, exact.session_id);
+    reply(&adapter, &exact, vec![]);
+    assert!(adapter.outstanding_repairs.is_empty());
+    assert!(drain_repair_publishes(&mesh).is_empty());
+}
+
+#[tokio::test]
+async fn partial_targeted_timeout_omits_paths_already_installed() {
+    #[derive(Debug, Default)]
+    struct MissOnRetry {
+        tree: Arc<MockTreeHandle>,
+        adapter: OnceLock<std::sync::Weak<TreeSyncAdapter>>,
+    }
+    impl PeerList for MissOnRetry {
+        fn alive_peers(&self) -> Vec<String> {
+            let Some(adapter) = self.adapter.get().and_then(std::sync::Weak::upgrade) else {
+                return vec!["node-b".into()];
+            };
+            if self
+                .tree
+                .known
+                .remove(&("model-1".into(), TreeKind::String, 2))
+                .is_some()
+            {
+                advertise(&adapter, &[delta(2, "other")]);
+            }
+            vec!["node-c".into()]
+        }
+    }
+
+    let mesh = MeshKV::new("node-a".into());
+    let peers = Arc::new(MissOnRetry::default());
+    let tree = peers.tree.clone();
+    let adapter = adapter_over(&mesh, tree.clone(), peers.clone());
+    advertise(
+        &adapter,
+        &[
+            delta(1, "a"),
+            delta(2, "b"),
+            delta(3, "before"),
+            delta(3, "evicted"),
+            delta(3, "after"),
+            delta(4, "installed"),
+        ],
+    );
+    let first = only_request(&mesh);
+    peers.adapter.set(Arc::downgrade(&adapter)).unwrap();
+    reply(&adapter, &first, vec![]);
+    let targeted = only_request(&mesh);
+    tree.mark_known("model-1", TreeKind::String, 2);
+    tree.mark_known("model-1", TreeKind::String, 3);
+    tree.mark_known("model-1", TreeKind::String, 4);
+    *tree.miss_once.lock() = Some("evicted".into());
+    let tail = make_page(
+        targeted.session_id,
+        "model-1",
+        TreeKind::String,
+        1,
+        vec![],
+        None,
+        true,
+    );
+    adapter.handle_incoming_repair_page(&[page_bytes(&tail)]);
+    adapter.scan_for_retries(
+        Instant::now() + Duration::from_secs(10),
+        TREE_REPAIR_RETRY_TIMEOUT,
+        3,
+    );
+    let sent = drain_repair_publishes(&mesh);
+    assert_eq!(sent.len(), 1);
+    let (retry, hashes) = decode_repair_request(&[sent[0].2.clone()]).unwrap();
+    assert_eq!(hashes, [1, 2, 3]);
+    assert!(tree.applied_calls().iter().any(|call| call.3 == "after"));
+    assert!(retry.cursor.is_none());
+    tree.mark_known("model-1", TreeKind::String, 1);
+    tree.mark_known("model-1", TreeKind::String, 2);
+    reply(&adapter, &retry, vec![]);
+    assert!(tree.applied_calls().iter().any(|call| call.3 == "other"));
+    assert!(adapter.outstanding_repairs.is_empty());
+}
+
+#[tokio::test]
+async fn lost_membership_does_not_pin_pending_workers_forever() {
+    let mesh = MeshKV::new("node-a".into());
+    let peers = MockPeerList::with(&["node-b"]);
+    let adapter = adapter_over(&mesh, empty_handle(), peers.clone());
+    advertise(&adapter, &[delta(1, "a")]);
+    only_request(&mesh);
+    peers.peers.lock().clear();
+    let now = Instant::now();
+    adapter.scan_for_retries(now + Duration::from_secs(6), TREE_REPAIR_RETRY_TIMEOUT, 3);
+    assert_eq!(adapter.outstanding_repairs.len(), 1);
+    adapter.scan_for_retries(now + Duration::from_secs(21), TREE_REPAIR_RETRY_TIMEOUT, 3);
+    assert!(adapter.outstanding_repairs.is_empty());
+    assert!(drain_repair_publishes(&mesh).is_empty());
+}
+
+#[test]
+fn pending_deltas_are_bounded_by_count_and_bytes() {
+    let pending = || RepairProgress::new(Uuid::now_v7(), "b".into(), Instant::now());
+    let claim = |url: &str| WorkerClaim::new("model-1", url);
+    let mut p = pending();
+    for hash in 0..=MAX_PENDING_DELTAS {
+        p.remember(hash as u64, claim("a"));
+    }
+    p.remember(0, claim("a"));
+    assert_eq!((p.pending.len(), p.skipped), (MAX_PENDING_DELTAS, 1));
+    let mut p = pending();
+    p.remember(0, claim(&"x".repeat(MAX_PENDING_WORKER_BYTES)));
+    p.remember(1, claim("a"));
+    assert_eq!((p.pending.len(), p.skipped), (1, 1));
 }
 
 #[tokio::test]
@@ -1409,11 +2091,7 @@ async fn contiguous_cursor_handles_out_of_order_pages() {
 async fn retry_scan_reissues_stale_session_with_contiguous_cursor() {
     let mesh = MeshKV::new("node-a".into());
     let tree = Arc::new(MockTreeHandle::default());
-    let adapter = adapter_over(
-        &mesh,
-        tree.clone(),
-        MockPeerList::with(&["node-b", "node-c"]),
-    );
+    let adapter = adapter_over(&mesh, tree.clone(), MockPeerList::with(&["node-b"]));
 
     let old_session = Uuid::now_v7();
     let mut progress = RepairProgress::new(
@@ -1772,7 +2450,7 @@ async fn a_replaced_repair_walk_stops_ahead_of_and_inside_its_skip() {
         )
     };
 
-    adapter.respond_to_repair_request(resume(), || false);
+    adapter.respond_to_repair_request(resume(), vec![], || false);
     assert_eq!(
         pulled.load(Ordering::SeqCst),
         0,
@@ -1781,7 +2459,7 @@ async fn a_replaced_repair_walk_stops_ahead_of_and_inside_its_skip() {
 
     let reads = AtomicUsize::new(0);
     let first_read_only = || reads.fetch_add(1, Ordering::SeqCst) == 0;
-    adapter.respond_to_repair_request(resume(), first_read_only);
+    adapter.respond_to_repair_request(resume(), vec![], first_read_only);
     assert!(
         pulled.load(Ordering::SeqCst) <= 2,
         "a walk replaced inside its skip pulls at most a page budget of entries"

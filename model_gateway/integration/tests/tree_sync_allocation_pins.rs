@@ -124,6 +124,40 @@ fn delta(node_hash: u64) -> TreeDelta {
     }
 }
 
+/// Confirming a delta covered by a snapshot must not rebuild a long prefix
+/// or insert the same worker again. Measure the policy, not the test fixture.
+#[test]
+fn replay_of_an_already_covered_token_path_allocates_nothing() {
+    use smg::policies::{CacheAwareConfig, CacheAwarePolicy};
+
+    let policy = CacheAwarePolicy::with_config(CacheAwareConfig {
+        block_size: 16,
+        eviction_interval_secs: 0,
+        ..Default::default()
+    });
+    let tokens = vec![17; 212_576];
+    let hash = kv_index::hash_token_path(&tokens);
+    let page = TreeRepairPage {
+        session_id: uuid::Uuid::nil(),
+        model_id: "model-1".into(),
+        tree_kind: TreeKind::Token,
+        page_index: 0,
+        entries: vec![RepairEntry::Token {
+            tokens,
+            tenants: vec![(Arc::from("w1"), 1)],
+        }],
+        next_cursor: None,
+        is_last: true,
+    };
+    assert_eq!(policy.apply_repair_page(&page), 1);
+    let (applied, allocations) = allocations_during(|| {
+        policy.replay_remote_insert(&page.model_id, page.tree_kind, hash, "w1")
+    });
+    assert!(applied);
+    eprintln!("allocation calls for an already covered 212576-token path: {allocations}");
+    assert_eq!(allocations, 0);
+}
+
 #[test]
 fn an_insert_into_an_existing_buffer_allocates_nothing() {
     let adapter = adapter();
