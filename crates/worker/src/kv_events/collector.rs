@@ -2033,6 +2033,7 @@ impl<H: KvEventHost> KvEventCollector<H> {
         let url = worker.url();
         let mut retire_on_drop = self.arm_retire(worker, true);
         retire_on_drop.detached = true;
+        retire_on_drop.load_seq = Some(worker_load_seq(worker));
         let (key, settled) = {
             let mut handles = self.worker_handles.lock().await;
             retire_on_drop.worker = None;
@@ -4766,6 +4767,83 @@ mod tests {
             assert_eq!(sink.0.lock().as_slice(), [url]);
             collector.stop().await;
         }
+    }
+
+    #[tokio::test]
+    async fn a_dropped_add_without_a_stream_keeps_a_report_that_came_in_behind_its_start() {
+        use std::{
+            future::Future,
+            task::{Context, Waker},
+            time::Instant,
+        };
+
+        use crate::{
+            common_proto::EngineLoad, load::monitor::WorkerMonitor, test_support::LoadReaders,
+            worker::WorkerStatus,
+        };
+
+        let registry = Arc::new(WorkerRegistry::new());
+        let monitor = Arc::new(WorkerMonitor::new(
+            Arc::clone(&registry),
+            Arc::new(LoadReaders::Blind),
+            60,
+            false,
+            true,
+        ));
+        let collector = new_collector();
+        collector.set_worker_registry(&registry);
+        collector.set_load_sink(&monitor);
+        let load = EngineLoad {
+            running_requests: 1,
+            load_only: true,
+            ..Default::default()
+        };
+        let push = |worker: &Arc<dyn Worker>| {
+            monitor.apply_pushed_load(worker, 0, &load, Instant::now());
+            monitor.flush_pushed_for_test();
+        };
+        let kept = |worker: &Arc<dyn Worker>| {
+            (
+                worker.runtime_state().unwrap().pushes_load_records(),
+                monitor.load_snapshot().get(worker.url()).is_some(),
+                monitor.has_receipt(worker.url(), 0),
+            )
+        };
+
+        for (url, newer) in [
+            ("grpc://dropped-add-old.invalid:9000", false),
+            ("grpc://dropped-add-newer.invalid:9000", true),
+        ] {
+            let worker = unconnected_grpc_worker_at(url);
+            worker.set_status(WorkerStatus::Ready);
+            registry.register(Arc::clone(&worker)).expect("registered");
+            push(&worker);
+            assert_eq!(kept(&worker), (true, true, true));
+
+            let mut retired = collector.deferred_retires.subscribe();
+            let slot_guard = collector.worker_handles.lock().await;
+            let mut add = Box::pin(collector.on_worker_added_without_stream(&worker));
+            let mut cx = Context::from_waker(Waker::noop());
+            assert!(add.as_mut().poll(&mut cx).is_pending());
+            drop(add);
+            if newer {
+                push(&worker);
+            }
+            drop(slot_guard);
+            tokio::time::timeout(Duration::from_secs(5), retired.changed())
+                .await
+                .expect("the deferred cleanup ran")
+                .expect("its channel is open");
+            assert_eq!(
+                kept(&worker),
+                (newer, newer, newer),
+                "a newer report: {newer}"
+            );
+
+            collector.on_worker_added_without_stream(&worker).await;
+            assert_eq!(kept(&worker), (false, false, false), "an add that ends");
+        }
+        collector.stop().await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
