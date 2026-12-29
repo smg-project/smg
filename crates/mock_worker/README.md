@@ -409,10 +409,10 @@ that is never placed in the per-address registry used by `zmq::serve*`), so a
 rank that exits early (for example on a bind failure or a pre-armed
 `engine-dead`) never strands a sibling that has not been polled yet, and a
 cohort never interferes with individually constructed ranks at the same
-address. A library
-caller that constructs a rank's future only after another member of the same
-cohort has already left still gets a group of its own that waits for
-`--zmq-count` members, and its seat in the cohort's group stays empty, so
+address. A library caller that builds its ranks one at a time with
+`zmq::serve*` and constructs a rank's future only after another of those
+ranks has already left still gets a group of its own that waits for
+`--zmq-count` members, and its seat in the others' group stays empty, so
 neither the late rank nor its surviving siblings complete a lockstep step. Each
 surviving rank still declares `--zmq-count` in its `HELLO`, so a frontend that
 takes the count from `HELLO` still waits for the failed rank, and so does a

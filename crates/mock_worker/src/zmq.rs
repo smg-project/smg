@@ -297,13 +297,15 @@ impl LockstepGroup {
 
 struct Membership {
     group: Arc<LockstepGroup>,
-    handshake_address: String,
+    handshake_address: Option<String>,
 }
 
 impl Drop for Membership {
     fn drop(&mut self) {
         if self.group.leave() {
-            forget_lockstep_group(&self.handshake_address, &self.group);
+            if let Some(handshake_address) = &self.handshake_address {
+                forget_lockstep_group(handshake_address, &self.group);
+            }
         }
     }
 }
@@ -862,7 +864,7 @@ where
                     group.clone(),
                     Membership {
                         group: group.clone(),
-                        handshake_address: handshake_address.to_string(),
+                        handshake_address: None,
                     },
                 )
             });
@@ -913,7 +915,7 @@ pub fn serve_until_with_kv(
         let group = lockstep_group(&handshake_address, size);
         let membership = Membership {
             group: group.clone(),
-            handshake_address: handshake_address.clone(),
+            handshake_address: Some(handshake_address.clone()),
         };
         (group, membership)
     });
@@ -10229,6 +10231,108 @@ mod tests {
             res.expect("non-ls clean stop");
         }
 
+        // An unpolled private cohort future holds its seat: its running sibling cannot advance
+        // wave 0 until the held future is dropped, and dropping it does not lock LOCKSTEP_GROUPS.
+        let held_hs = ep("hs-cohort-held.sock");
+        let mut held_hs_sock = RouterSocket::new();
+        within(held_hs_sock.bind(&held_hs), "held hs")
+            .await
+            .expect("held hs");
+        let mut held_in = RouterSocket::new();
+        let mut held_out = PullSocket::new();
+        let held_in_addr = within(held_in.bind(&ep("in-held.sock")), "held in")
+            .await
+            .expect("held in")
+            .to_string();
+        let held_out_addr = within(held_out.bind(&ep("out-held.sock")), "held out")
+            .await
+            .expect("held out")
+            .to_string();
+        let mut held_cfg = linear_cfg(false, 0.0);
+        held_cfg.zmq_count = 2;
+        held_cfg.zmq_start_index = 4_677;
+        held_cfg.zmq_step_ms = 5;
+        held_cfg.zmq_lockstep = true;
+        let (held_stop, held_stop_rx) = watch::channel(false);
+        let mut held_ranks = cohort_until(&Arc::new(held_cfg), &held_hs, || {
+            let mut rx = held_stop_rx.clone();
+            async move {
+                let _ = rx.wait_for(|done| *done).await;
+            }
+        });
+        let unpolled = held_ranks.pop().expect("held unpolled rank");
+        let running = held_ranks.pop().expect("held running rank");
+        let mut held_workers = JoinSet::new();
+        held_workers.spawn(running);
+
+        let held_id = EngineId::from_engine_index(4_677);
+        let held_hello_frames = within(held_hs_sock.recv(), "held HELLO")
+            .await
+            .expect("held hello")
+            .into_vec();
+        assert_eq!(held_hello_frames[0], held_id.to_frame());
+        let held_hello = decode_msgpack::<ReadyMessage>(&held_hello_frames[1]).expect("hello");
+        assert_eq!(held_hello.engine_count, Some(2));
+        let mut held_reply = ZmqMessage::from(held_id.to_frame());
+        held_reply.push_back(
+            encode_msgpack(&init_message(
+                vec![held_in_addr],
+                vec![held_out_addr],
+                None,
+                None,
+                None,
+            ))
+            .expect("held init")
+            .into(),
+        );
+        within(held_hs_sock.send(held_reply), "held INIT")
+            .await
+            .expect("held init");
+        let _ = within(held_hs_sock.recv(), "held READY")
+            .await
+            .expect("held ready");
+        let _ = within(held_in.recv(), "held reg").await.expect("held reg");
+        let (mut held_in_send, _held_in_recv) = held_in.split();
+        send_raw_wave(&mut held_in_send, &held_id, 0).await;
+        assert!(
+            tokio::time::timeout(Duration::from_millis(120), held_out.recv())
+                .await
+                .is_err(),
+            "running sibling must stay blocked at sync while the unpolled cohort future holds a seat"
+        );
+        {
+            use std::sync::mpsc as sync_mpsc;
+            let guard = lockstep_groups()
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let (done_tx, done_rx) = sync_mpsc::channel();
+            let dropper = std::thread::spawn(move || {
+                drop(unpolled);
+                let _ = done_tx.send(());
+            });
+            let dropped = done_rx.recv_timeout(Duration::from_secs(1));
+            drop(guard);
+            let _ = dropper.join();
+            assert!(
+                dropped.is_ok(),
+                "dropping a private cohort rank must not lock LOCKSTEP_GROUPS"
+            );
+        }
+        let held_frames = within(held_out.recv(), "held WaveComplete(0)")
+            .await
+            .expect("held wave recv")
+            .into_vec();
+        match decode_engine_core_outputs(&held_frames).expect("held decode") {
+            EngineCoreOutputs::DpControl(ctrl) => {
+                assert_eq!(ctrl.control, DpControlMessage::WaveComplete(0));
+            }
+            other => panic!("expected WaveComplete(0), got {other:?}"),
+        }
+        let _ = held_stop.send(true);
+        while let Some(res) = within(held_workers.join_next(), "drain held").await {
+            res.expect("held clean stop");
+        }
+
         // End-to-end check of cohort_until (used by main.rs): rank 4664 hits a synchronous
         // IP-literal bootstrap bind collision on its very first poll while rank 4665 survives.
         let hs = ep("hs-cohort.sock");
@@ -10886,7 +10990,7 @@ mod tests {
         );
         let membership = |group: &Arc<LockstepGroup>| Membership {
             group: group.clone(),
-            handshake_address: address.to_string(),
+            handshake_address: Some(address.to_string()),
         };
         drop((membership(&first), membership(&first)));
         assert!(
@@ -10926,7 +11030,7 @@ mod tests {
         let only = lockstep_group(address, 2);
         drop(Membership {
             group: only,
-            handshake_address: address.to_string(),
+            handshake_address: Some(address.to_string()),
         });
         assert!(
             !lockstep_groups().lock().unwrap().contains_key(address),
@@ -10944,7 +11048,7 @@ mod tests {
         );
         let membership = |group: &Arc<LockstepGroup>| Membership {
             group: group.clone(),
-            handshake_address: address.to_string(),
+            handshake_address: Some(address.to_string()),
         };
         let (first_rank, second_rank) = (membership(&old), membership(&old));
         drop(first_rank);
@@ -10979,7 +11083,7 @@ mod tests {
         );
         let membership = |group: &Arc<LockstepGroup>| Membership {
             group: group.clone(),
-            handshake_address: address.to_string(),
+            handshake_address: Some(address.to_string()),
         };
         let (first_rank, second_rank) = (membership(&old), membership(&old));
         let new_first = lockstep_group(address, 2);
