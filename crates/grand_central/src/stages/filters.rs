@@ -288,6 +288,43 @@ impl HasRoomRule {
         within(used)
     }
 
+    /// [`Self::fits_with`], where a token that both an estimate of the row's only rank and the sends
+    /// hold is priced once. That only lowers the sum, so a row that fits is not asked again.
+    #[inline(always)]
+    fn fits<const RESIDENT: bool, const WAITING: bool, const KV_OR_RUNNING: bool>(
+        &self,
+        asked: f64,
+        facts: &RequestFacts<'_>,
+        row: &Candidate,
+        sent: impl FnOnce() -> Option<DispatchCounts>,
+        within: impl Fn(f64) -> bool,
+    ) -> bool {
+        let fits =
+            self.fits_with::<RESIDENT, WAITING, KV_OR_RUNNING>(asked, facts, row, sent, &within);
+        #[cfg(feature = "in-process")]
+        if let (false, true, Some(sent)) = (fits, WAITING, &self.sent) {
+            if (row.load.as_ref()).is_some_and(|load| load.lone_estimate_lead_ms != 0) {
+                return self.fits_once::<RESIDENT, KV_OR_RUNNING>(asked, facts, *row, sent, within);
+            }
+        }
+        fits
+    }
+
+    #[cfg(feature = "in-process")]
+    #[cold]
+    #[inline(never)]
+    fn fits_once<const RESIDENT: bool, const KV_OR_RUNNING: bool>(
+        &self,
+        asked: f64,
+        facts: &RequestFacts<'_>,
+        mut row: Candidate,
+        sent: &DispatchCredit,
+        within: impl FnOnce(f64) -> bool,
+    ) -> bool {
+        let sent = sent.pass(facts).reconciled(&mut row, &self.terms);
+        self.fits_with::<RESIDENT, true, KV_OR_RUNNING>(asked, facts, &row, || Some(sent), within)
+    }
+
     /// One row's word, by its report and sends as the count holds them now.
     /// `within` closes the sum ([`Self::fits_with`]).
     #[inline(always)]
@@ -295,7 +332,7 @@ impl HasRoomRule {
         &self,
         facts: &RequestFacts<'_>,
         row: &Candidate,
-        within: impl FnOnce(f64) -> bool,
+        within: impl Fn(f64) -> bool,
     ) -> bool {
         // Mapped straight into the `Option`, this closure hands the pair back through memory,
         // costing instructions for each row drawn.
@@ -305,7 +342,7 @@ impl HasRoomRule {
                 .map_or_else(DispatchCounts::default, |sent| sent.pass(facts).counts(row))
         };
         let asked = self.asked(facts);
-        self.fits_with::<RESIDENT, WAITING, KV_OR_RUNNING>(
+        self.fits::<RESIDENT, WAITING, KV_OR_RUNNING>(
             asked,
             facts,
             row,
@@ -361,7 +398,7 @@ impl HasRoomRule {
         for at in 0..kept.len() {
             let i = kept[at];
             let row = &candidates[i as usize];
-            let fits = self.fits_with::<RESIDENT, WAITING, KV_OR_RUNNING>(
+            let fits = self.fits::<RESIDENT, WAITING, KV_OR_RUNNING>(
                 asked,
                 facts,
                 row,
@@ -396,7 +433,7 @@ impl HasRoomRule {
                     .filter(|sends| sends.holds_any())
             },
             |sends, row| {
-                self.fits_with::<RESIDENT, WAITING, KV_OR_RUNNING>(
+                self.fits::<RESIDENT, WAITING, KV_OR_RUNNING>(
                     asked,
                     facts,
                     row,
