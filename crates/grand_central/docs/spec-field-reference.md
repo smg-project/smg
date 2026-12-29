@@ -421,6 +421,7 @@ A request may always ask for less.
 | `overload` | map | See below | Unset | The binding's settings for the overload check. |
 | `sessions` | string | The name of a rule under `sessions` | Unset | The sticky rule the binding follows. |
 | `compare` | string, or a map of side to profile name | | Unset | A second profile that decides next to the live one, and is only counted. |
+| `shadow` | map | See below | Unset | The workers that get a copy of the binding's requests, on a host that sends copies. |
 | `canary` | map | See below | Unset | A second profile that decides a share of the requests. |
 | `override` | string | `allowed` or `locked` | `locked` | Whether a request may name the profile that decides it. |
 | `admission` | string | A name in `admissions` | Unset | The admission the binding's requests are under. |
@@ -447,6 +448,15 @@ A request may always ask for less.
 | `shed_when_all_vetoed` | boolean | | `false` | Whether to refuse with 503 when every usable worker is over its thresholds, instead of falling back. |
 
 A block with `enabled` or `shed_when_all_vetoed` true is refused where a profile that can decide the binding's requests does not list `not-overloaded`.
+
+### `bindings[].shadow`
+
+| Field | Type | Bounds | Default | Meaning |
+|---|---|---|---|---|
+| `labels` | list of strings | One or more; unique, listed in `view.labels`, one value of a key | Required | The workers that get the copies carry every label. |
+| `percent` | integer | 1 to 100 | `100` | The percent of routing keys, and of requests with no key, that are copied. |
+
+[A shadow](policy-spec.md#a-shadow) says what it is refused beside.
 
 ### `bindings[].canary`
 
