@@ -4,7 +4,7 @@ use smg_worker::identity::basic::{RuntimeType, Worker};
 
 use super::*;
 use crate::{
-    policies::selection_tag::{PickClass, DEEPEST_HOLDER, NOT_DEEPEST},
+    observability::selection_tag::{PickClass, DEEPEST_HOLDER, NOT_DEEPEST},
     routers::grpc::{
         backend_client::BasicWorkerBuilder, context::ExecutionPlanKind,
         proto_wrapper::ProtoGenerateRequest,

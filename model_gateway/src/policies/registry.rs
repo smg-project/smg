@@ -30,8 +30,6 @@ use tracing::{debug, info, warn};
 
 use super::{
     as_bucket, as_cache_aware, get_healthy_worker_indices,
-    hash_ring::HashRing,
-    kept_rings::KeptRings,
     manual::{ExecutionBranch, PinState},
     normalize_model_key, DPRankLoadPolicy, LentTrees, LoadBalancingPolicy, ManualConfig,
     ManualPolicy, PolicyFactory, SelectWorkerInfo, WorkerRole,
@@ -41,6 +39,7 @@ use crate::{
         ManualAssignmentMode, PdPairingMode, PolicyConfig, RouterConfig, RoutingKeyOverrideConfig,
         DEFAULT_GRAND_CENTRAL_ANSWER_WAIT_MS,
     },
+    engine_host::{hash_ring::HashRing, kept_rings::KeptRings, labels},
     kv_events::event_monitor::KvEventMonitor,
     mesh::adapters::TreeSyncAdapter,
     observability::{cache_trace, metrics::Metrics},
@@ -288,7 +287,7 @@ pub struct PolicyRegistry {
     under_controller: bool,
     supplied_document: bool,
     rings: Arc<KeptRings>,
-    labels: Arc<super::labels::Labels>,
+    labels: Arc<labels::Labels>,
     callers: Arc<Callers>,
     /// The room of the requests this gateway holds on a ticket under a
     /// controller's address ([`Self::wait_place`]): fewer than its bound
@@ -833,7 +832,7 @@ impl PolicyRegistry {
         }
     }
 
-    /// Applies a pushed spec in the order [`trees_under`](super::labels::trees_under) states.
+    /// Applies a pushed spec in the order [`trees_under`](labels::trees_under) states.
     pub(crate) fn put_pushed(
         &self,
         engine: &InProcess,
@@ -844,7 +843,7 @@ impl PolicyRegistry {
         let shed = RouterConfig::shed_word_of(&document);
         let overload_on = spec.overload_switch() != OverloadSwitch::Off;
         let trees = &self.lent_trees;
-        let followed = super::labels::trees_under(trees, workers, document, &spec);
+        let followed = labels::trees_under(trees, workers, document, &spec);
         let applied = {
             // Spans the apply: a refresh in between would put back the standing spec's bits.
             let _one_at_a_time = self.text_needs_refresh.lock();
@@ -866,7 +865,7 @@ impl PolicyRegistry {
             applied
         };
         if let Err(stale) = applied {
-            super::labels::trees_back(trees, followed);
+            labels::trees_back(trees, followed);
             return Err(stale);
         }
         #[cfg(test)]
@@ -897,13 +896,13 @@ impl PolicyRegistry {
 
     /// Hands the registry the maker of every later spec of this process,
     /// once, with the engine at the start
-    /// ([`Respec`](super::labels::Respec)). A worker's `policy` label is
+    /// ([`Respec`](labels::Respec)). A worker's `policy` label is
     /// built into a spec by it. A registry that was handed none applies no
     /// label. `workers` is the registry of the worker lists the engine is
     /// lent: they are published again behind each spec a label puts in
     /// force. The maker is handed with the cell of the lent trees, which
     /// follow each of those specs.
-    pub(crate) fn set_respec(&self, respec: super::labels::Respec, workers: Arc<WorkerRegistry>) {
+    pub(crate) fn set_respec(&self, respec: labels::Respec, workers: Arc<WorkerRegistry>) {
         self.labels
             .host()
             .set_respec(respec, workers, Arc::clone(&self.lent_trees));
@@ -1693,8 +1692,8 @@ mod tests {
     use crate::{
         config::RoutingMode,
         policies::{
-            hash_ring::HashRing, test_support::headers_with_routing_key, BucketConfig,
-            BucketPolicy, CacheAwareConfig, CacheAwarePolicy, LeastLoadPolicy, SelectWorkerInfo,
+            test_support::headers_with_routing_key, BucketConfig, BucketPolicy, CacheAwareConfig,
+            CacheAwarePolicy, LeastLoadPolicy, SelectWorkerInfo,
         },
         routers::common::snapshot::test_support::worker_of,
     };

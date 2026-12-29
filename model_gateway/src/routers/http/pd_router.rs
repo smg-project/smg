@@ -60,7 +60,7 @@ use crate::{
         metrics::{bool_to_static_str, metrics_labels, Metrics},
         otel_trace::with_trace_context_http,
     },
-    policies::{CacheNamespace, PolicyRegistry, WorkerRole},
+    policies::PolicyRegistry,
     rate_limit::RateLimitManager,
     routers::{
         common::{
@@ -69,6 +69,7 @@ use crate::{
                 failed_side_type, is_definitive_failure, mark_failed_side, mark_upstream_answer,
                 AttemptLedger,
             },
+            cache_namespace::CacheNamespace,
             header_utils,
             kv_transfer::{
                 carries_moriio_peer_markers, connector_mode_for_worker, is_moriio_worker,
@@ -83,7 +84,7 @@ use crate::{
             pd_failure::{deregistered_decode_response, PdSide, SidePhase},
             placement::{
                 self, CandidateFilter, CountAtSend, PairFailure, Placed, PlacementFailure,
-                PlacementInputs, RefusalSite, RequestEnd, SingleMiss,
+                PlacementInputs, RefusalSite, RequestEnd, SingleMiss, WorkerRole,
             },
             prefill_admission::{
                 acquire_prefill, PrefillAcquireError, PrefillAdmission, PrefillAdmissionRejection,
