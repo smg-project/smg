@@ -427,7 +427,16 @@ impl LoadLimits {
         over & !NOT_READY & if reported { !0 } else { !self.report_rules }
     }
 
-    pub(super) fn moved_over(&self, was: u64, is: u64) {
+    pub(super) fn moved_over(&self, pool: usize, was: u64, is: u64) {
+        if self.request_rules != 0 {
+            let has = |w: u64, level| w & RETIRED == 0 && has_room(self.usable_word(w), level);
+            for (level, usable) in self.pools[pool].usable.iter().enumerate() {
+                let by = i32::from(has(is, level)) - i32::from(has(was, level));
+                if by != 0 {
+                    usable.fetch_add(by, SeqCst);
+                }
+            }
+        }
         let vetoes = UNCOUNTED | OVER_MASK;
         let refused = |w: u64| w & RETIRED == 0 && self.verdict_word(w) & vetoes != 0;
         let by = i32::from(refused(is)) - i32::from(refused(was));
@@ -898,7 +907,7 @@ impl Since {
         if newly_set == 0 {
             return 0;
         }
-        load_limits.moved_over(was, was | marks);
+        load_limits.moved_over(self.pool, was, was | marks);
         self.mark_sizing_dirty();
         match pending {
             Some(pending) => {
@@ -1104,7 +1113,7 @@ impl Since {
             super::tests::run_the_rejudge_step();
             match self.load.over.compare_exchange(was, next, SeqCst, SeqCst) {
                 Ok(_) => {
-                    load_limits.moved_over(was, next);
+                    load_limits.moved_over(self.pool, was, next);
                     self.mark_sizing_dirty();
                     let added = next & !was;
                     let cleared = was & !next;
@@ -1141,7 +1150,7 @@ impl Since {
             let next = ((is & !moved) | (was & moved)) | (was & RETIRED);
             match self.load.over.compare_exchange(was, next, SeqCst, SeqCst) {
                 Ok(_) => {
-                    self.load_limits.moved_over(was, next);
+                    self.load_limits.moved_over(self.pool, was, next);
                     let mut cleared = was & !next & !(UNCOUNTED | UNREPORTED) != 0;
                     let mut gained = false;
                     if was != next {
@@ -1193,7 +1202,7 @@ impl Since {
             }
         }
         let was = self.load.over.fetch_or(UNCOUNTED | RETIRED, SeqCst);
-        self.load_limits.moved_over(was, was | RETIRED);
+        self.load_limits.moved_over(self.pool, was, was | RETIRED);
         self.load_limits.moved(self.pool, was, was | UNCOUNTED);
     }
 }

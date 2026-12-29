@@ -549,31 +549,22 @@ impl LoadLimits {
     #[inline(never)]
     pub(crate) fn fits(&self, part: impl Booked, pools: u8) -> bool {
         let on = pools & self.enforced_queue_pools();
+        // Read before any member is: a pick adds its part to one, then ends its turn.
+        let usable = |pool| self.usable_beyond_turns(pool, part.level());
         self.candidate(part)
             && (0..self.pools.len())
                 .filter(|pool| on & (1 << pool) != 0)
-                .all(|pool| {
-                    self.usable_beyond_turns(pool, part.level())
-                        && self.taken_on(pool, (part.level(), part.whole()), true)
-                })
+                .all(|pool| usable(pool) && self.taken_on(pool, (part.level(), part.whole()), true))
     }
 
-    /// `free` counts a worker that only a request limit refuses, and no turn out can go there: with
-    /// such a limit, more workers than turns out must be usable.
+    /// A turn out may take any usable worker, and none that a request limit refuses.
     fn usable_beyond_turns(&self, pool: usize, level: usize) -> bool {
-        let Some(room) = self.pools.get(pool).filter(|_| self.request_rules != 0) else {
+        if self.request_rules == 0 || self.hears_no_report() {
             return true;
-        };
-        // Read before any member, here and at the size: a pick adds its part, then ends its turn.
+        }
+        let room = &self.pools[pool];
         let out = room.turns_out.load(SeqCst);
-        let Some(sizing) = room.sizing.as_deref().filter(|_| out != 0) else {
-            return true;
-        };
-        let members = sizing.members();
-        let mut usable = members
-            .iter()
-            .filter(|member| has_room(self.usable_word(member.over.load(SeqCst)), level));
-        usable.nth(out as usize).is_some()
+        i64::from(room.usable[level].load(SeqCst)) > i64::from(out)
     }
 
     pub(super) fn taken_on(&self, pool: usize, asked: (usize, Part), rejudge: bool) -> bool {
