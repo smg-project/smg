@@ -463,7 +463,7 @@ impl ProviderProfile {
 
     /// Validate a Responses `reasoning.effort` for a converted Chat prompt under this profile.
     ///
-    /// GLM-5.4 cannot switch thinking off and refuses `none` on gRPC Responses as well as Chat.
+    /// GLM-5.3 and GLM-5.4 cannot switch thinking off and refuse `none`, as Chat does.
     pub fn validate_responses_reasoning_effort(
         self,
         requested: &str,
@@ -471,7 +471,7 @@ impl ProviderProfile {
         effort: &str,
     ) -> Result<(), validator::ValidationError> {
         if self == Self::Zai
-            && self.is_resolved_series(requested, canonical, zai::is_glm54_name)
+            && self.is_resolved_series(requested, canonical, zai::is_forced_thinking_name)
             && zai::glm53_level(effort).is_none()
         {
             return Err(zai::invalid_responses_effort());
@@ -1928,9 +1928,12 @@ mod tests {
         assert!(zai
             .validate_responses_reasoning_effort("glm-5.2", Some(SHADOWED_PROD), "none")
             .is_ok());
-        assert!(zai
-            .validate_responses_reasoning_effort("zai-org/GLM-5.3", None, "none")
-            .is_ok());
+        for model in ["zai-org/GLM-5.3", "zai-org/GLM-5.3-Flash"] {
+            let err = zai
+                .validate_responses_reasoning_effort(model, None, "none")
+                .expect_err("GLM-5.3 must reject Responses effort none");
+            assert_eq!(err.code, "reasoning_effort_not_allowed", "{model}");
+        }
 
         let mut req = chat("restore-defaults/glm-5.4", json!({"do_sample": false}));
         zai.normalize_chat(&mut req);
