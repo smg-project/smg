@@ -390,7 +390,8 @@ In a rolling upgrade, upgrade the controllers first and the gateways second.
 With several controller replicas, upgrade the standbys first and the leader last.
 From v1.16 or earlier, upgrade every controller and gateway together instead: [When a gateway meets a new leader](guarantees.md#when-a-gateway-meets-a-new-leader) has the steps.
 
-Before upgrading the first controller, remove any key the new release refuses from `--spec-file` and end any open audit ([A compare profile](policy-spec.md#a-compare-profile) has the steps for v1.18 `shadow`).
+Before upgrading the first controller, remove any key the new release refuses from `--spec-file` and each gateway's `--policy-spec`, and end any open audit.
+[A compare profile](policy-spec.md#a-compare-profile) has the steps for v1.18 `shadow`.
 Wait until every gateway runs the new release before adding new spec fields to `--spec-file`.
 
 A new gateway can ask for fields or features that only a new controller knows.
@@ -408,7 +409,7 @@ While controllers run the new build and gateways still run the older one, you wi
 - As each gateway upgrades and reconnects, `smg_grand_central_settings_mismatches` returns to 0.
 
 To roll back, reverse the order: downgrade the gateways first, then the controllers.
-If you added spec fields that the older release does not read, remove them from `--spec-file` before downgrading.
+If you added spec fields that the older release does not read, remove them from `--spec-file` and each gateway's `--policy-spec` before downgrading.
 Downgrading the gateways while the newer controller still runs keeps every session compatible during the rollback.
 With several controller replicas, downgrade the standbys first and the leader last.
 To roll back to v1.16 or earlier, stop every gateway and controller and clear the lease as [When a gateway meets a new leader](guarantees.md#when-a-gateway-meets-a-new-leader) describes.
