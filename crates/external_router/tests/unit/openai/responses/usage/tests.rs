@@ -739,12 +739,30 @@ async fn an_event_is_over_the_bound_by_its_length_in_every_cut() {
 }
 
 #[tokio::test]
+async fn a_last_event_without_a_blank_line_counts_up_to_the_bound() {
+    for eol in ["", "\n", "\r\n", "\r"] {
+        let sized = |pad: usize| {
+            let own = json!({ "usage": usage(10, 20, 0) });
+            let data =
+                json!({ "type": "response.completed", "response": own, "pad": "x".repeat(pad) });
+            format!("data: {data}{eol}")
+        };
+        let last = Bytes::from(sized(EVENT_BOUND - sized(0).len()));
+        assert_eq!(last.len(), EVENT_BOUND);
+        assert_eq!(stated_of(&last, &[]).await, [used(10, 20, 0)], "{eol:?}");
+    }
+}
+
+#[tokio::test]
 async fn an_end_counts_alike_in_every_cut_of_every_shape() {
     let data = json!({
         "type": "response.completed",
         "response": response("completed", json!([]), usage(10, 20, 0)),
         "text": "\u{e9}\u{1f600}",
     });
+    // Sent as a byte that no UTF-8 holds.
+    const INVALID: char = '\u{1}';
+    let untyped = json!({ "response": data["response"] });
     let pretty = serde_json::to_string_pretty(&data).expect("JSON");
     let lines: Vec<_> = pretty.lines().map(|line| format!("data: {line}")).collect();
     for shape in [
@@ -753,11 +771,18 @@ async fn an_end_counts_alike_in_every_cut_of_every_shape() {
         format!(": ping\n\n   \n\n\n\ndata:{data}\n\n"),
         format!("\u{feff}event: response.completed\ndata: {data}\n\n"),
         format!("{}\n\n", lines.join("\n")),
+        format!("event:  response.completed \ndata: {untyped}\n\n"),
+        format!(": {INVALID}\ndata: {data}\n\n"),
+        format!("data: {data}\n: {INVALID}"),
         format!("data: {data}\n"),
         format!("data: {data}"),
     ] {
         for eol in ["\n", "\r\n", "\r"] {
-            let sent = Bytes::from(shape.replace('\n', eol));
+            let mut sent = shape.replace('\n', eol).into_bytes();
+            for byte in sent.iter_mut().filter(|byte| **byte == INVALID as u8) {
+                *byte = 0xff;
+            }
+            let sent = Bytes::from(sent);
             let every: Vec<_> = (1..sent.len()).collect();
             for cuts in [&[], &every[..]].into_iter().chain(every.chunks(1)) {
                 let stated = stated_of(&sent, cuts).await;

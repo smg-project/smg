@@ -14,7 +14,7 @@ use tokio::time::timeout;
 use tracing::warn;
 
 use crate::{
-    sse::{SseDecodeError, SseDecoder, SseFrame},
+    sse::{parse_block, SseDecodeError, SseDecoder},
     usage::{CallUsage, UsageSink},
 };
 
@@ -44,14 +44,17 @@ pub(crate) fn state_usage(sink: Option<&UsageSink>, response: &Value) {
     }
 }
 
-/// The usage in `frame` where that is an event that ends a call. As on a worker's stream, the type
-/// in the data says so, and a `response.failed` is no such end.
-fn usage_at_end(frame: &SseFrame<'_>) -> Option<CallUsage> {
+/// The usage in `block` where that is an event that ends a call. As on a worker's stream, the type
+/// in the data says so, and a `response.failed` is no such end. Any other event is not copied.
+fn usage_at_end(block: &[u8]) -> Option<CallUsage> {
     let ends = [ResponseEvent::COMPLETED, ResponseEvent::INCOMPLETE];
-    let name = frame.event_type.as_deref();
     ends.iter()
-        .find(|kind| name == Some(**kind) || frame.data.contains(**kind))?;
+        .find(|kind| memchr::memmem::find(block, kind.as_bytes()).is_some())?;
+    // Invalid bytes read as U+FFFD, as in the relay.
+    let block = String::from_utf8_lossy(block);
+    let frame = parse_block(&block)?;
     let event: Value = frame.decode_data().ok()?;
+    let name = frame.event_type.as_deref().map(str::trim);
     let kind = event["type"].as_str().or(name)?;
     usage_of(&event["response"]).filter(|_| ends.contains(&kind))
 }
@@ -64,8 +67,8 @@ fn read_call(
 ) -> Result<Option<CallUsage>, SseDecodeError> {
     while !chunk.is_empty() {
         events.push_part(&mut chunk)?;
-        while let Some(frame) = events.next_frame() {
-            if let Some(call) = frame.ok().as_ref().and_then(usage_at_end) {
+        while let Some(block) = events.next_block() {
+            if let Some(call) = usage_at_end(block) {
                 return Ok(Some(call));
             }
         }
@@ -84,10 +87,11 @@ pub(super) struct CountedStream<S> {
 
 impl<S: Stream<Item = reqwest::Result<Bytes>> + Unpin + Send + 'static> CountedStream<S> {
     pub(super) fn new(upstream: S, sink: Option<UsageSink>) -> Self {
+        let bound = if sink.is_some() { EVENT_BOUND } else { 0 };
         Self {
             upstream,
             sink,
-            events: SseDecoder::with_max_size(EVENT_BOUND),
+            events: SseDecoder::with_max_size(bound),
         }
     }
 
@@ -109,21 +113,21 @@ impl<S: Stream<Item = reqwest::Result<Bytes>> + Unpin> Stream for CountedStream<
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let read = ready!(self.upstream.poll_next_unpin(cx));
         if self.sink.is_some() {
-            let (chunk, over) = match &read {
-                Some(Ok(chunk)) => (&chunk[..], false),
-                Some(Err(_)) => (&b""[..], true),
-                // Closes a last event that has no blank line behind it.
-                None => (&b"\n\n"[..], true),
+            let call = match &read {
+                Some(Ok(chunk)) => read_call(&mut self.events, chunk).unwrap_or_else(|_| {
+                    warn!(
+                        bound_bytes = EVENT_BOUND,
+                        "An event of a provider call is over the bound: the call's usage is not counted"
+                    );
+                    Some(CallUsage::default())
+                }),
+                Some(Err(_)) => None,
+                // The last event may have no blank line behind it.
+                None => usage_at_end(self.events.rest()),
             };
-            let call = read_call(&mut self.events, chunk).unwrap_or_else(|_| {
-                warn!(
-                    bound_bytes = EVENT_BOUND,
-                    "An event of a provider call is over the bound: the call's usage is not counted"
-                );
-                Some(CallUsage::default())
-            });
+            let over = !matches!(read, Some(Ok(_)));
             if let Some(sink) = self.sink.take_if(|_| over || call.is_some()) {
-                self.events = SseDecoder::new();
+                self.events = SseDecoder::with_max_size(0);
                 (sink.0)(call.unwrap_or_default());
             }
         }
