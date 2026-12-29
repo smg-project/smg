@@ -2763,7 +2763,7 @@ impl CallIdFamily {
 /// the engine's reason (which is "length" when stop strings are enforced
 /// gateway-side rather than by the backend); the API's words `stop`,
 /// `length` and `content_filter` pass, and so do the engines' own signals
-/// `abort`, `error` and `failed`, which the chat paths pass through too and
+/// `repetition`, `abort`, `error` and `failed`, which the chat paths pass through too and
 /// clients read as the failure they are; each as a plain word or as a JSON
 /// object's `type`. Anything else (an empty reason, an unmapped type, an
 /// unrecognized word) is `stop`, logged once with the raw value. One table
@@ -2776,6 +2776,7 @@ pub(crate) fn completion_finish_reason(local_stop: bool, engine: &str) -> &'stat
         match word {
             "stop" => Some("stop"),
             "length" => Some("length"),
+            "repetition" => Some("repetition"),
             "content_filter" => Some("content_filter"),
             "abort" => Some("abort"),
             "error" => Some("error"),

@@ -64,6 +64,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "#[derive(serde::Serialize)]",
         )
         .type_attribute(
+            "vllm.grpc.engine.RepetitionDetectionParams",
+            "#[derive(serde::Deserialize)] #[serde(default)]",
+        )
+        .type_attribute(
             "trtllm.GetServerInfoResponse",
             "#[derive(serde::Serialize)]",
         )

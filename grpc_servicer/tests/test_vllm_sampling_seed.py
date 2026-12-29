@@ -64,6 +64,7 @@ def convert():
     )
     namespace = {
         "SamplingParams": Capture,
+        "RepetitionDetectionParams": Capture,
         "StructuredOutputsParams": Capture,
         "RequestOutputKind": SimpleNamespace(DELTA="delta", FINAL_ONLY="final_only"),
     }
@@ -103,3 +104,10 @@ def test_seed_reaches_the_engine_as_the_unsigned_word(convert, seed, engine_seed
 def test_no_seed_stays_none(convert):
     result = convert(sampling(None, n=1))
     assert result["seed"] is None
+
+
+def test_repetition_detection_reaches_the_engine(convert):
+    rule = {"max_pattern_size": 128, "min_pattern_size": 4, "min_count": 8}
+    params = proto.SamplingParams(repetition_detection=proto.RepetitionDetectionParams(**rule))
+    assert convert(params)["repetition_detection"] == rule
+    assert convert(proto.SamplingParams())["repetition_detection"] is None
