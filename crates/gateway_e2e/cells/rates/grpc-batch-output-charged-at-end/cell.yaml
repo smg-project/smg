@@ -1,4 +1,4 @@
-shows: A gRPC completions batch is charged the output of its prompts together, one that ended at a stop sequence included, and a batch that a failed prompt ends is charged none.
+shows: A gRPC completions batch is charged the output of its prompts together, one that ended at a stop sequence included, and a batch that fails before any output is charged none.
 
 not_under:
   - file: not-under-count-only.yaml
@@ -36,6 +36,7 @@ script:
       as: whole
       path: /v1/completions
       body: { model: mock-model, max_tokens: 15, stop: w113, prompt: [hello, w107] }
+  - mark: between
   - send:
       as: streamed
       path: /v1/completions
@@ -54,13 +55,19 @@ expect:
       status: 200
       stream: { done: true, error: false }
   # The two batches leave a debt of 15, 22.5 seconds of refill. Charged one
-  # prompt each, they would leave 10 of the budget.
+  # prompt each, they would leave 10 or 15 of the budget.
   - answers:
       of: over
       status: 429
       code: policy_rate_limit_exceeded
       headers:
         retry-after: { min: 23, max: 23, less_seconds_since: start }
+  - metric:
+      name: smg_policy_admission_rate_limit_tokens_total
+      labels: { admission: output, kind: output }
+      since: start
+      until: between
+      rose: 30
   - metric:
       name: smg_policy_admission_rate_limit_tokens_total
       labels: { admission: output, kind: output }
