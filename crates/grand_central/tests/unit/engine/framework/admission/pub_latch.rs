@@ -313,10 +313,11 @@ async fn incremental_publication_expiry_and_no_report_latch_only_due_rooms() {
     admitted.staffed(&lim_d, 0, (&list_d, &ids_d, None), Some(&s0), &clock, t0);
     admitted.reported(&s0, &clock, t0);
 
-    // 1. Stale expiries promotion during incremental publication must not latch adm-a.
+    // 1. A publication that mends an entry left early by an unwound pass must not latch adm-a.
     let t_brief = t0 + Duration::from_secs(2) + Duration::from_millis(10);
     admitted.refresh(&clock, t_brief);
     assert!(lim_a.open(), "brief expiry alone must leave adm-a open");
+    admitted.kept.lock().expiries.insert((1, (id_a, 0)));
     let latch_a_before = lim_a.latch.load(Relaxed);
     let latch_c_before = lim_c.latch.load(Relaxed);
     let t_promo = t_brief + Duration::from_millis(50);
@@ -329,8 +330,9 @@ async fn incremental_publication_expiry_and_no_report_latch_only_due_rooms() {
     assert_eq!(
         lim_a.latch.load(Relaxed),
         latch_a_before,
-        "stale expiries promotion must not latch adm-a"
+        "an entry ahead of its worker's bound must not latch adm-a"
     );
+    assert!(!admitted.kept.lock().expiries.contains(&(1, (id_a, 0))));
     assert_eq!(lim_c.latch.load(Relaxed), latch_c_before);
 
     // 2. At one deadline adm-a loses its worker and adm-d, ready again, gets its worker back.
@@ -717,14 +719,13 @@ async fn publication_after_interrupted_sweep_and_join_latches_every_room() {
     );
     assert!(!admitted.kept.lock().latch_all);
 
-    // Interrupted else-branch pass (forced refresh via zero worker bound).
-    admitted
-        .kept
-        .lock()
-        .workers
-        .get_mut(&(id_c, 0))
-        .expect("c held")
-        .valid_through = 0;
+    // Interrupted refresh (forced via zero worker bound).
+    {
+        let mut kept = admitted.kept.lock();
+        let held = kept.workers.get_mut(&(id_c, 0)).expect("c held");
+        held.valid_through = 0;
+        kept.expiries.insert((0, (id_c, 0)));
+    }
     admitted.valid_through.store(0, Relaxed);
     let ref_unwound = catch_unwind(AssertUnwindSafe(|| {
         look::at_the_look(|| panic_any("simulated refresh unwind"));
@@ -741,7 +742,7 @@ async fn publication_after_interrupted_sweep_and_join_latches_every_room() {
     assert_ne!(
         lim_a.latch.load(Relaxed),
         latch_a_before_ref,
-        "publication after interrupted else-branch pass must latch every room"
+        "publication after interrupted refresh must latch every room"
     );
     assert!(!admitted.kept.lock().latch_all);
     drop((l_a2, l_b_new, l_c, l_b_fail));

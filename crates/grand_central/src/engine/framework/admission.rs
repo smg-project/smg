@@ -2633,6 +2633,8 @@ struct Kept {
     by_url: FxHashMap<Box<str>, FxHashSet<Key>>,
     /// Pool-0 `Since::unobservable` members keyed by `LoadLimits::number`; kept in lockstep with `workers`.
     unobservable: Unobservable,
+    /// Each finite `Held::valid_through`, for a request to find its due workers by. A refresh's walk
+    /// or an unwind can leave an entry early; none may be late or missing.
     expiries: BTreeSet<(u64, Key)>,
     parked: ParkedMap,
     /// Keys whose last read or restate failed, or that a sweep rebound, with any unread request
@@ -4097,6 +4099,7 @@ impl Admitted {
             for (key, held) in workers.extract_if(|_, held| !held.in_a_pool()) {
                 mark_dirty(dirty, key, held.ranks);
                 unindex_url(by_url, &held.filed, key);
+                update_expiry(expiries, key, held.valid_through, u64::MAX);
                 retry.remove(&key);
                 deferred_workers.push(held.worker);
             }
@@ -4143,6 +4146,15 @@ impl Admitted {
         let ctx = (clock, now_micros, &*self.columns);
         let mut cleared = Vec::new();
         let mut scoped_latch = false;
+        // Past a quarter of the workers, walking them all costs a request less than the index does.
+        // The walk leaves their entries early, for a publication or the sweep to put right.
+        let walks = refresh && {
+            let quarter = workers.len() / 4;
+            let due = expiries
+                .iter()
+                .take_while(|&&(at, _)| at == 0 || now_micros > at);
+            due.take(quarter + 1).count() > quarter
+        };
         let through = if let Some(changed_urls) = incremental {
             scoped_latch = true;
             let mut pending = if retry.is_empty() {
@@ -4195,7 +4207,7 @@ impl Admitted {
                 payloads,
             );
             next_live_expiry(workers, expiries)
-        } else if !whole && !refresh && published.is_none() {
+        } else if !whole && !walks && published.is_none() {
             scoped_latch = true;
             reopened |= self.restate_expired(
                 workers,
@@ -4425,11 +4437,12 @@ impl Admitted {
             if at != 0 && now_micros <= at {
                 break;
             }
-            expiries.pop_first();
             if let Some(held) = workers.get_mut(&key) {
                 let due = held.due(now_micros);
                 let res =
                     held.refresh_until(key, now_micros, &self.columns, (false, false), payloads);
+                // Only now: an unwind above leaves the worker to the next pass.
+                expiries.pop_first();
                 if let Some(pending) = pending_latches.as_mut().filter(|_| due) {
                     for m in &held.of {
                         pending.push(m.load_limits.number());
@@ -4446,6 +4459,8 @@ impl Admitted {
                     expiries.insert((until, key));
                 }
                 reopened |= woke;
+            } else {
+                expiries.pop_first();
             }
         }
         for key in reinsert_zero {

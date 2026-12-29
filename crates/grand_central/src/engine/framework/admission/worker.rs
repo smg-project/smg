@@ -133,6 +133,8 @@ impl Held {
         (changed, url_faulted): (bool, bool),
         payloads: &mut DeferredPayloads,
     ) -> Option<(u64, bool)> {
+        #[cfg(test)]
+        super::tests::due_refresh::count_visit();
         if !changed && !self.due(now) {
             return Some((self.valid_through, false));
         }
