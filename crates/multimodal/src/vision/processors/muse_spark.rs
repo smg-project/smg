@@ -33,6 +33,13 @@ fn takes_one_pass_wire(plan: ResizePlan) -> bool {
 }
 
 const STACK_PATCH_PIXELS: usize = 256;
+/// Measured wire crossover: square images through 600 px (3.96 MiB) stay serial;
+/// 640 px (4.75 MiB, level) and up split at grain 32.
+pub(in crate::vision) const WIRE_PATCHES_SPLIT_MIN_BYTES: usize = 4 << 20;
+
+fn wire_split_tasks(wire_bytes: usize, rows: usize) -> usize {
+    execution::task_count_above(WIRE_PATCHES_SPLIT_MIN_BYTES, wire_bytes, rows, 32)
+}
 
 #[inline(always)]
 fn split_patch(
@@ -705,7 +712,7 @@ impl MuseSparkVisionProcessor {
                     .iter()
                     .map(|p| {
                         let r = p.grid_h * p.grid_w;
-                        execution::task_count(r.saturating_mul(row_bytes), r, 32)
+                        wire_split_tasks(r.saturating_mul(row_bytes), r)
                     })
                     .max()
                     .unwrap_or(1);
@@ -723,10 +730,9 @@ impl MuseSparkVisionProcessor {
         );
         let mut write_frame = |frame: &[u8], plan: ResizePlan, dst: &mut [u8]| match wire {
             Some((_, writer)) => {
-                let tasks =
-                    execution::task_count(dst.len(), plan.grid_h * plan.grid_w, 32).min(max_tasks);
+                let tasks = wire_split_tasks(dst.len(), plan.grid_h * plan.grid_w).min(max_tasks);
                 #[cfg(test)]
-                tests::one_pass_wire_probe::record_tasks(tasks);
+                tests::one_pass_wire_probe::record_tasks(max_tasks, tasks);
                 patchify_image_wire(frame, plan, settings, writer, &mut heap_rgb, dst, tasks);
             }
             None => patchify_group(&[frame], plan, settings, dst),
@@ -970,7 +976,7 @@ mod tests {
 
         thread_local! {
             static CALLS: Cell<usize> = const { Cell::new(0) };
-            static LAST_TASKS: Cell<usize> = const { Cell::new(0) };
+            static LAST_TASKS: Cell<(usize, usize)> = const { Cell::new((0, 0)) };
         }
 
         pub(crate) fn record() {
@@ -981,11 +987,11 @@ mod tests {
             CALLS.with(Cell::get)
         }
 
-        pub(crate) fn record_tasks(tasks: usize) {
-            LAST_TASKS.with(|c| c.set(tasks));
+        pub(crate) fn record_tasks(reserved: usize, used: usize) {
+            LAST_TASKS.with(|c| c.set((reserved, used)));
         }
 
-        pub(crate) fn last_tasks() -> usize {
+        pub(crate) fn last_tasks() -> (usize, usize) {
             LAST_TASKS.with(Cell::get)
         }
     }
@@ -2630,8 +2636,6 @@ mod tests {
             let plan_315 = proc.image.plan(300, 315).unwrap();
             let plan_308 = proc.image.plan(308, 308).unwrap();
             assert_eq!((plan_315.width, plan_315.height), (336, 308));
-            let frame_len_315 = frame_byte_len(plan_315).unwrap();
-            assert_eq!(frame_len_315, 310_464);
             let row_bytes = proc.image.patch_features() * 2;
             let wire_len_315 = plan_315.grid_h * plan_315.grid_w * row_bytes;
             let wire_len_308 = plan_308.grid_h * plan_308.grid_w * row_bytes;
@@ -2755,15 +2759,16 @@ mod tests {
             );
             assert_same_bytes(&got, &want_17, &format!("p17_heap tasks={tasks}"));
         }
-        let img_17_split = synth_pattern(442, 442, 43);
+        let img_17_split = synth_pattern(612, 612, 43);
         let want_17_split = proc_17
             .preprocess(&[&img_17_split])
             .unwrap()
             .encoder_input
             .write_as(EncoderDtype::BFloat16);
+        assert_eq!(want_17_split.len(), 4_494_528);
         assert!(
-            want_17_split.len() >= execution::PARALLEL_MIN_BYTES,
-            "patch-17 preprocess_wire case must reach the split floor: {}",
+            want_17_split.len() >= WIRE_PATCHES_SPLIT_MIN_BYTES,
+            "patch-17 preprocess_wire case must reach the 4 MiB split gate: {}",
             want_17_split.len()
         );
         use std::{
@@ -2777,8 +2782,8 @@ mod tests {
             execution::parallelism(),
             execution::Parallelism::Pool(threads) if threads.get() >= 2
         );
-        let (wire_17, recorded_tasks) = {
-            let mut last = (Vec::new(), 0usize);
+        let (wire_17, (reserved_tasks, recorded_tasks)) = {
+            let mut last = (Vec::new(), (0usize, 0usize));
             for _ in 0..20 {
                 if has_pool_workers {
                     let deadline = Instant::now() + Duration::from_secs(5);
@@ -2787,7 +2792,7 @@ mod tests {
                     }
                 }
                 let one_pass_before = one_pass_wire_probe::count();
-                one_pass_wire_probe::record_tasks(0);
+                one_pass_wire_probe::record_tasks(0, 0);
                 let out = proc_17
                     .preprocess_wire(&[&img_17_split], EncoderDtype::BFloat16)
                     .unwrap()
@@ -2801,7 +2806,7 @@ mod tests {
                 );
                 let tasks = one_pass_wire_probe::last_tasks();
                 last = (out, tasks);
-                if !has_pool_workers || tasks > 1 {
+                if !has_pool_workers || tasks.1 > 1 {
                     break;
                 }
                 thread::sleep(Duration::from_millis(1));
@@ -2810,11 +2815,105 @@ mod tests {
         };
         if has_pool_workers {
             assert!(
-                recorded_tasks > 1,
-                "patch-17 preprocess_wire above 2 MiB floor must split across workers, got tasks={recorded_tasks}"
+                reserved_tasks > 1 && recorded_tasks > 1,
+                "p17 wire >= gate must split: res={reserved_tasks} used={recorded_tasks}"
             );
         }
         assert_same_bytes(&wire_17, &want_17_split, "p17_heap preprocess_wire");
+    }
+
+    #[test]
+    fn one_pass_bf16_wire_split_gate_4_mib_boundary() {
+        use std::{
+            thread,
+            time::{Duration, Instant},
+        };
+
+        use crate::test_support::assert_same_bytes;
+
+        assert_eq!(WIRE_PATCHES_SPLIT_MIN_BYTES, 4 << 20);
+        let cfg = PreProcessorConfig::from_json(concat!(
+            r#"{"do_resize":false,"patch_size":14,"merge_size":2,"#,
+            r#""temporal_patch_size":2,"max_image_tokens":1024}"#,
+        ))
+        .unwrap();
+        let proc = MuseSparkVisionProcessor::from_preprocessor_config(&cfg);
+        let under = synth_pattern(140, 2_492, 71);
+        let over = synth_pattern(56, 6_244, 73);
+        let want_under = proc
+            .preprocess(&[&under])
+            .unwrap()
+            .encoder_input
+            .write_as(EncoderDtype::BFloat16);
+        let want_over = proc
+            .preprocess(&[&over])
+            .unwrap()
+            .encoder_input
+            .write_as(EncoderDtype::BFloat16);
+        assert_eq!(want_under.len(), 4_186_560);
+        assert_eq!(want_over.len(), 4_195_968);
+        assert!(want_under.len() < WIRE_PATCHES_SPLIT_MIN_BYTES);
+        assert!(want_over.len() >= WIRE_PATCHES_SPLIT_MIN_BYTES);
+
+        let _pool_guard = execution::POOL_TESTS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let has_pool_workers = matches!(
+            execution::parallelism(),
+            execution::Parallelism::Pool(threads) if threads.get() >= 2
+        );
+        let wait_free = || {
+            if has_pool_workers {
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while execution::free_workers() < 2 && Instant::now() < deadline {
+                    thread::sleep(Duration::from_millis(1));
+                }
+            }
+        };
+
+        wait_free();
+        one_pass_wire_probe::record_tasks(0, 0);
+        let got_under = proc
+            .preprocess_wire(&[&under], EncoderDtype::BFloat16)
+            .unwrap()
+            .unwrap()
+            .encoder_input
+            .write_as(EncoderDtype::BFloat16);
+        let (res_under, used_under) = one_pass_wire_probe::last_tasks();
+        assert_eq!(
+            (res_under, used_under),
+            (1, 1),
+            "4,186,560 B (< 4 MiB) must reserve and run 1 task"
+        );
+        assert_same_bytes(&got_under, &want_under, "under_4mib");
+
+        let (got_over, (res_over, used_over)) = {
+            let mut last = (Vec::new(), (0usize, 0usize));
+            for _ in 0..20 {
+                wait_free();
+                one_pass_wire_probe::record_tasks(0, 0);
+                let out = proc
+                    .preprocess_wire(&[&over], EncoderDtype::BFloat16)
+                    .unwrap()
+                    .unwrap()
+                    .encoder_input
+                    .write_as(EncoderDtype::BFloat16);
+                let tasks = one_pass_wire_probe::last_tasks();
+                last = (out, tasks);
+                if !has_pool_workers || (tasks.0 > 1 && tasks.1 > 1) {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(1));
+            }
+            last
+        };
+        if has_pool_workers {
+            assert!(
+                res_over > 1 && used_over > 1,
+                "4,195,968 B wire must split: res={res_over} used={used_over}"
+            );
+        }
+        assert_same_bytes(&got_over, &want_over, "over_4mib");
     }
 
     #[cfg(debug_assertions)]

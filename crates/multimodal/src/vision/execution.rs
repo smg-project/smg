@@ -380,6 +380,7 @@ mod tests {
         use crate::vision::{
             processors::{
                 glm53_flash::{WIRE_PATCHES_GRAIN as GG, WIRE_PATCHES_SPLIT_MIN_BYTES as GB},
+                muse_spark::WIRE_PATCHES_SPLIT_MIN_BYTES as MB,
                 qwen_vl_base::{PATCH_BLOCKS_GRAIN as QG, PATCH_BLOCKS_SPLIT_MIN_BYTES as QB},
             },
             transforms::{
@@ -412,6 +413,8 @@ mod tests {
             ("qwen_at", QB, MIB5, 576, QG, 8, 8),
             ("glm_below", GB, MIB4 - 1, 3136, GG, 8, 1),
             ("glm_at", GB, MIB4, 3136, GG, 8, 8),
+            ("muse_below", MB, MIB4 - 1, 1780, 32, 8, 1),
+            ("muse_at", MB, MIB4, 1784, 32, 8, 8),
             ("deint_below", DB, MIB12 - 1, (1 << 20) - 1, DG, 8, 1),
             ("deint_at", DB, MIB12, 1 << 20, DG, 8, 8),
             ("deint_1344", DB, 1344 * 1344 * 12, 1344 * 1344, DG, 8, 8),
