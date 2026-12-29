@@ -77,7 +77,9 @@ fn heard(limits: Value) -> PolicySpec {
 }
 
 fn applied(document: &PolicySpec) -> AppliedSpec {
-    let catalog = StageRegistry::builtin().stating_tenants();
+    let catalog = StageRegistry::builtin()
+        .stating_tenants()
+        .holding_requests();
     let applied = AppliedSpec::validate_in(document, &catalog, &[]);
     applied.expect("the document validates")
 }
@@ -768,12 +770,12 @@ fn a_charged_pick_beside_a_load_limit_over_sends_holds_no_lease_and_its_send_is_
     let mut judged = judged.expect("a placement");
     let leased = ids();
     assert!(leased > before, "the load limit's own binding is leased");
-    assert_eq!(super::load_limits_of(engine), [(0.0, 200.0, 2)]);
+    assert_eq!(super::load_limits_of(engine), [(1.0, 200.0, 2)]);
     let mut later = [plain(true), plain(true)];
     assert_eq!(ids(), leased, "neither takes an id");
     let four = [("capped".to_owned(), 0, [4, 0, 0, 0, 0], 1)];
     assert_eq!(capped_of(engine), four, "one charge a pick");
-    let mut sent = 0.0;
+    let mut sent = 1.0;
     for placement in &mut later {
         placement.sent(Side::Single);
         sent += 1.0;
@@ -1259,7 +1261,6 @@ fn paid_admission_skips_duplicate_charge_only_for_same_admission_across_fast_and
                 "load_limits": { "single": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }] },
                 "rate_limits": [{ "by": "tenant", "requests_per_minute": 1, "mode": "enforce" }],
                 "scheduler": {
-                    "mode": "enforce",
                     "retry_after_s": { "min": 1, "max": 1 },
                     "queues": [{ "priority": 0, "size": 2, "timeout_ms": 60_000 }],
                 },
@@ -1480,7 +1481,6 @@ fn paid_admission_settles_tokens_across_charge_at_charge_looking_and_turned_tick
                 "load_limits": { "single": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }] },
                 "rate_limits": [{ "by": "tenant", "tokens_per_minute": 100, "mode": "enforce" }],
                 "scheduler": {
-                    "mode": "enforce",
                     "retry_after_s": { "min": 1, "max": 1 },
                     "queues": [{ "priority": 0, "size": 2, "timeout_ms": 60_000 }],
                 },
@@ -1559,7 +1559,6 @@ fn queued_paid_handback_does_not_refund_unreserved_tokens_after_policy_update() 
             "load_limits": { "single": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }] },
             "rate_limits": rate_limits,
             "scheduler": {
-                "mode": "enforce",
                 "retry_after_s": { "min": 1, "max": 1 },
                 "queues": [{ "priority": 0, "size": 4, "timeout_ms": 60_000 }],
             },
@@ -1776,7 +1775,6 @@ fn assert_swept_turn_replacement_preserves_uncharged(
             "load_limits": { "single": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }] },
             "rate_limits": limits,
             "scheduler": {
-                "mode": "enforce",
                 "retry_after_s": { "min": 1, "max": 1 },
                 "queues": [{ "priority": 0, "size": 4, "timeout_ms": 60_000 }],
             },
@@ -1967,7 +1965,6 @@ fn put_out_paid_handback_does_not_refund_unreserved_tokens() {
             "mode": "enforce"
         }],
         "scheduler": {
-            "mode": "enforce",
             "retry_after_s": { "min": 1, "max": 1 },
             "queues": [
                 { "priority": -1, "size": 4, "timeout_ms": 60_000, "can_preempt": true },

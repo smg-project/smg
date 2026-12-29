@@ -16,7 +16,11 @@ use metrics_exporter_prometheus::PrometheusBuilder;
 use smg_data_connector::{
     MemoryConversationItemStorage, MemoryConversationStorage, MemoryResponseStorage,
 };
-use tokio::sync::{mpsc, oneshot, Notify};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener, TcpStream},
+    sync::{mpsc, oneshot, Notify},
+};
 use tokio_stream::wrappers::ReceiverStream;
 use tower::ServiceExt;
 
@@ -542,4 +546,85 @@ fn admission_metrics_record_timeout_rejections() {
     );
     assert_metric_line(&rendered, "smg_admission_queue_depth", "0");
     assert_metric_line(&rendered, "smg_admission_inflight", "0");
+}
+
+/// A client that writes its whole body before it reads, as most HTTP clients do.
+async fn send_slowly(client: &mut TcpStream, body_len: usize) -> String {
+    let head =
+        format!("POST {ECHO_PATH} HTTP/1.1\r\nhost: x\r\ncontent-length: {body_len}\r\n\r\n");
+    client.write_all(head.as_bytes()).await.unwrap();
+    for part in vec![b'x'; body_len].chunks(64 * 1024) {
+        client
+            .write_all(part)
+            .await
+            .expect("the gateway closed the connection on the upload");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    // The answer ends where its `content-length` says.
+    let mut answer = String::new();
+    loop {
+        let mut part = [0; 4096];
+        let read = tokio::time::timeout(Duration::from_secs(10), client.read(&mut part))
+            .await
+            .expect("the gateway did not answer")
+            .unwrap();
+        assert_ne!(read, 0, "the gateway closed the connection");
+        answer.push_str(&String::from_utf8_lossy(&part[..read]));
+        let Some((head, body)) = answer.split_once("\r\n\r\n") else {
+            continue;
+        };
+        let length = head
+            .lines()
+            .find_map(|line| line.strip_prefix("content-length: "))
+            .expect("the refusal declares its length");
+        if body.len() >= length.parse::<usize>().unwrap() {
+            return answer;
+        }
+    }
+}
+
+#[tokio::test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "test serves the real stack over a socket"
+)]
+async fn a_client_that_is_still_sending_gets_the_refusal_and_keeps_its_connection() {
+    // Refused with no queue, then by a queue that is full.
+    let full = Arc::new(AdmissionQueue::new(0, Duration::from_secs(5)));
+    for queue in [None, Some(full)] {
+        let bucket = Arc::new(TokenBucket::new(1, 0));
+        let _held = TokenPermit::try_acquire(Arc::clone(&bucket), 1.0).unwrap();
+        let app = echo_app(test_app_state(bucket, queue));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await });
+
+        let mut client = TcpStream::connect(address).await.unwrap();
+        for _ in 0..2 {
+            let answer = send_slowly(&mut client, 1024 * 1024).await;
+            assert!(answer.starts_with("HTTP/1.1 429"), "{answer}");
+            assert!(answer.contains(ADMISSION_QUEUE_FULL_CODE), "{answer}");
+        }
+        server.abort();
+    }
+}
+
+#[tokio::test(start_paused = true)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "test looks at the queue while a refusal is under way"
+)]
+async fn a_request_refused_after_its_wait_leaves_the_queue_before_its_body_ends() {
+    let bucket = Arc::new(TokenBucket::new(1, 0));
+    let _held = TokenPermit::try_acquire(Arc::clone(&bucket), 1.0).unwrap();
+    let queue = Arc::new(AdmissionQueue::new(1, Duration::from_secs(1)));
+    let app = echo_app(test_app_state(bucket, Some(queue.clone())));
+    let endless = Body::from_stream(futures::stream::pending::<Result<Bytes, Infallible>>());
+
+    let refused = tokio::spawn(app.oneshot(echo_request(endless)));
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(queue.slots.available_permits(), 1);
+    assert!(!refused.is_finished());
+    let response = refused.await.unwrap().unwrap();
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
 }

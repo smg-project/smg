@@ -341,7 +341,7 @@ fn shadowed_by_size(named: [bool; 2], rest: Option<Bounds<u32>>) -> (Host, Seen)
         document.bindings.insert(0, long);
         for (binding, named) in document.bindings.iter_mut().zip(named) {
             if !named {
-                binding.shadow = None;
+                binding.compare = None;
             }
         }
     })

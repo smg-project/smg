@@ -1,7 +1,7 @@
 # The full policy spec in one file
 
 **Main reads this target spec but for the keys and names below; [What changed against the spec on main](#what-changed-against-the-spec-on-main) lists the changes, and main has made some already.**
-**Unread on main: `has-capacity.limits` and `candidate.in_flight` in a `decode` load limit.**
+**Unread on main: `candidate.in_flight` in a `decode` load limit.**
 
 The page shows every key of the target spec at once, as one annotated file.
 Each key is shown with its default, and a comment says what the key is for.
@@ -81,6 +81,10 @@ index:
     ttl_s: 180                     # under hash: the seconds that a placement lives
     max_size: 67108864             # a tree's size bound, summed over its workers
     sweep_s: 120                   # seconds between sweeps
+    peer_reads:                    # how a request names a peer: the worker its own worker reads a cached prefix from
+      enabled: true                # false = no request names one
+      min_tokens: 2048             # the fewest tokens a peer must hold past the worker's own share of the prompt
+      domain_label:                # example: rack; name only a peer with the worker's own value of this label
 
 # ====================================================================================================
 # 4. signals: named values from worker reports
@@ -265,7 +269,7 @@ bindings:                          # read in order, and the first match wins; de
     sessions:                      # the name of a rule of the block sessions; unset = no sticky rule
     labels: []                     # a worker must carry every label to serve the binding's requests; each listed in view.labels
     override: locked               # allowed | locked: may a request name the profile that decides it
-    shadow:                        # a profile's name, or a map by role: it decides beside the live one and is only counted
+    compare:                       # a profile's name, or a map by role: it decides beside the live one and is only counted
 
     canary:                        # a second profile that decides a share of the requests
       profile:                     # a profile's name, or a map of role to profile name
@@ -434,7 +438,7 @@ pick:
 
 Under the plan `single` a binding's `profile` is one name.
 Under `pd-pair` it is a map with a profile for `prefill` and for `decode`, and under `epd` for `encode` too.
-A `shadow` and a canary's `profile` are written the same way.
+A `compare` profile and a canary's `profile` are written the same way.
 
 ```text
 bindings:
@@ -446,8 +450,8 @@ bindings:
       decode: decode-live
     admission: batch
     sessions: sticky
-    shadow:                        # prefill, decode or both; a profile that no live decision uses
-      decode: decode-shadow
+    compare:                       # prefill, decode or both; a profile that no live decision uses
+      decode: decode-trial
     canary:
       profile:                     # prefill, decode or both; a role left out keeps the binding's own
         prefill: prefill-next
@@ -476,7 +480,6 @@ No release has shipped that format, so nothing reads the old layout: a spec is r
 | `admissions.<name>.share` defaults to `auto`. Pushed specs use the controller's count. Local specs count Ready, non-terminating pods under `--router-selector`, otherwise live mesh members by address. With neither, each takes the whole. | `share`, `auto` by default | Under `auto` a gateway takes one part in as many as there are gateways. A number still states the part. |
 | `rate_limits[].shared` or the deprecated `rate_limits[].by` | `rate_limits[].shared` | For one release, a limit can still use `by: tenant` for `shared: false` or `by: admission` for `shared: true`. |
 | `rate_limits[].tenants`, overriding only amounts the limit states | `rate_limits[].tenants` | Named tenants may override any of the six amounts. |
-| `scheduler.mode` | Removed | A scheduler that is written holds requests. |
 | `candidate.in_flight` in `single` and `prefill` alone (`request.prompt_tokens` and `request.max_output_tokens` are read) | `candidate.in_flight` in `decode` too, `request.prompt_tokens` and `request.max_output_tokens` | New names of a metric. |
 | Under a scheduler, each listed non-`encode` role's load limits name a `sent.` name, or `candidate.in_flight` on `single` or `prefill` | Each role's limits name at least one `sent.` name or `candidate.in_flight` | An admission of caps on `candidate.in_flight` alone stands. Every multiplier is above 0. |
 | `scheduler`, optional with load limits (written where requests wait) | `scheduler`, written only where requests wait | Load limits already stand with no scheduler on main. |

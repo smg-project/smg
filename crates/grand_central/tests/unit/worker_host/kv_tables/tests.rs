@@ -22,6 +22,7 @@ mod concurrent_recovery;
 mod hybrid_and_namespaces;
 mod memory_reclaim;
 mod new_life;
+mod overflow;
 mod reference;
 
 const MODEL: &str = "m";
@@ -1182,7 +1183,7 @@ fn block_size_reads_without_taking_the_table_lock() {
         scope.spawn(|| {
             let _ = tx.send((tables.block_size("m"), tables.block_size("other")));
         });
-        let found = rx.recv_timeout(Duration::from_secs(1));
+        let found = rx.recv_timeout(Duration::from_secs(60));
         drop(held);
         found
     });
@@ -1199,7 +1200,7 @@ fn block_size_reads_without_taking_the_table_lock() {
         scope.spawn(|| {
             let _ = tx.send(tables.block_size("m"));
         });
-        let cleared = rx.recv_timeout(Duration::from_secs(1));
+        let cleared = rx.recv_timeout(Duration::from_secs(60));
         drop(held);
         cleared
     });

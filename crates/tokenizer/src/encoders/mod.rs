@@ -3,7 +3,7 @@
 //! form of a prompt such a renderer hands its backend: control tokens the
 //! renderer wrote, and plain text in which the same spellings stay text.
 
-use std::{borrow::Cow, collections::HashMap, fmt, ops::Deref};
+use std::{borrow::Cow, collections::HashMap};
 
 use serde_json::Value;
 
@@ -11,11 +11,18 @@ use crate::{
     chat_template::{
         ChatTemplateContentFormat, ChatTemplateState, ThinkingKeyName, ThinkingToggle,
     },
-    traits::{MediaHandling, RendererCapabilities, ToolTurn},
+    traits::{
+        MediaHandling, RendererCapabilities, ToolCallArgumentsPolicies, ToolCallArgumentsPolicy,
+        ToolTurn,
+    },
 };
 
 mod deepseek_common;
-pub(crate) use deepseek_common::{InvalidToolMessagesDisplay, PromptScratchHold};
+#[cfg(test)]
+pub(crate) use deepseek_common::SMALL_OBJECT_MAX;
+pub(crate) use deepseek_common::{
+    field, has_tools, render_request_tools_schemas, InvalidToolMessagesDisplay,
+};
 pub mod deepseek_v32;
 pub mod deepseek_v4;
 pub mod deepseek_v41;
@@ -25,114 +32,125 @@ pub mod kimi_k25_tools;
 pub mod kimi_k3_xtml;
 pub(crate) mod marks;
 pub mod mistral_v15;
+mod segment;
+pub(crate) use segment::{join_segments, PromptSegment};
 
-/// Owned or `'static` text payload of a [`PromptSegment`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct SegmentText(Cow<'static, str>);
+/// Number of coalesced Kimi K3 static tags carrying piecewise seam tables (`1..=10`).
+pub(crate) const SEAM_TAG_COUNT: usize = 10;
+/// Total sealed Kimi K3 static tags and control/close tokens cached per tokenizer (`1..=23`).
+pub(crate) const STATIC_TAG_COUNT: usize = 23;
 
-impl SegmentText {
-    #[inline]
-    pub(crate) fn as_str(&self) -> &str {
-        &self.0
-    }
+/// Sealed static Kimi K3 tags and control/close tokens paired with their 1-based tag IDs
+/// (`1..=SEAM_TAG_COUNT` pieced; `11..=STATIC_TAG_COUNT` unsplit). Constructors are
+/// private so no caller can forge a tag ID with non-canonical text.
+pub(crate) mod k3_tags {
+    use super::{kimi_k3_xtml as k3, SEAM_TAG_COUNT, STATIC_TAG_COUNT};
 
-    #[cfg(test)]
-    pub(crate) fn is_borrowed(&self) -> bool {
-        matches!(self.0, Cow::Borrowed(_))
-    }
-}
+    /// Sealed static tag text paired with its 1-based tag ID (`CTRL == allow_special`).
+    #[derive(Clone, Copy)]
+    pub(crate) struct SealedTag<const CTRL: bool>(&'static str, u8);
+    pub(crate) type StaticTag = SealedTag<false>;
+    pub(crate) type StaticControlTag = SealedTag<true>;
 
-impl Deref for SegmentText {
-    type Target = str;
-
-    #[inline]
-    fn deref(&self) -> &str {
-        &self.0
-    }
-}
-
-impl fmt::Display for SegmentText {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.pad(&self.0)
-    }
-}
-
-impl PartialEq<&str> for SegmentText {
-    #[inline]
-    fn eq(&self, other: &&str) -> bool {
-        self.as_str() == *other
-    }
-}
-
-impl From<String> for SegmentText {
-    #[inline]
-    fn from(s: String) -> Self {
-        Self(Cow::Owned(s))
-    }
-}
-
-/// One piece of a rendered prompt, tagged with how special-token strings in
-/// it must be encoded (the Kimi reference's `EncodeSegment { text,
-/// allow_special }`; the DeepSeek reference's special ranges). Each backend
-/// encodes a list of these: the tiktoken backend for the K3 renderer, the
-/// Hugging Face backend for the DeepSeek renderers (see `marks`).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct PromptSegment {
-    pub(crate) text: SegmentText,
-    /// `true`: special-token strings map to their control ids (structural
-    /// markers emitted by the renderer). `false`: ordinary BPE, so a literal
-    /// marker string inside message text stays text.
-    pub(crate) allow_special: bool,
-}
-
-impl PromptSegment {
-    pub(crate) fn control(text: impl Into<String>) -> Self {
-        Self {
-            text: SegmentText(Cow::Owned(text.into())),
-            allow_special: true,
+    impl StaticTag {
+        /// Builds a pieced static tag after verifying at compile time that `tag_id`
+        /// indexes `expected` in `STATIC_SEAM_TABLES` and that every offset is
+        /// strictly increasing, inside `text`, and on a UTF-8 character boundary.
+        const fn pieced(text: &'static str, tag_id: u8, expected: &'static [u8]) -> Self {
+            assert!(tag_id >= 1 && (tag_id as usize) <= SEAM_TAG_COUNT);
+            let (row, bytes) = (STATIC_SEAM_TABLES[(tag_id - 1) as usize], text.as_bytes());
+            assert!(!expected.is_empty() && row.len() == expected.len());
+            let (mut prev, mut i) = (0usize, 0usize);
+            while i < expected.len() {
+                let end = expected[i] as usize;
+                assert!(row[i] == expected[i] && end > prev && end < bytes.len());
+                assert!((bytes[end] & 0xC0) != 0x80);
+                prev = end;
+                i += 1;
+            }
+            Self(text, tag_id)
         }
     }
 
-    pub(crate) fn text(text: impl Into<String>) -> Self {
-        Self {
-            text: SegmentText(Cow::Owned(text.into())),
-            allow_special: false,
+    impl<const CTRL: bool> SealedTag<CTRL> {
+        const fn unsplit(text: &'static str, tag_id: u8) -> Self {
+            assert!(!text.is_empty());
+            assert!((tag_id as usize) > SEAM_TAG_COUNT && (tag_id as usize) <= STATIC_TAG_COUNT);
+            if CTRL {
+                return Self(text, tag_id);
+            }
+            let (bytes, mut i) = (text.as_bytes(), 0);
+            while i < bytes.len() {
+                assert!(bytes[i] != b' ' && bytes[i] != b'=');
+                i += 1;
+            }
+            Self(text, tag_id)
+        }
+
+        #[inline(always)]
+        pub(super) const fn parts(self) -> (&'static str, u8) {
+            (self.0, self.1)
         }
     }
 
-    #[inline]
-    pub(crate) fn static_control(text: &'static str) -> Self {
-        Self {
-            text: SegmentText(Cow::Borrowed(text)),
-            allow_special: true,
-        }
+    macro_rules! k3_message_tags {
+        ($( $name:ident = ($id:literal, $text:literal, $seams:expr) ),* $(,)?) => {
+            pub(super) const STATIC_SEAM_TABLES: &[&[u8]] = &[ $( $seams ),* ];
+            $( pub(crate) const $name: StaticTag = StaticTag::pieced($text, $id, $seams); )*
+            const PIECED_IDS: &[u8] = &[ $( $id ),* ];
+        };
     }
 
-    #[inline]
-    pub(crate) fn static_text(text: &'static str) -> Self {
-        Self {
-            text: SegmentText(Cow::Borrowed(text)),
-            allow_special: false,
-        }
+    macro_rules! k3_unsplit_tags {
+        ($( $name:ident: $ty:ident = ($id:literal, $text:expr) ),* $(,)?) => {
+            $( pub(crate) const $name: $ty = $ty::unsplit($text, $id); )*
+            const UNSPLIT_IDS: &[u8] = &[ $( $id ),* ];
+        };
     }
 
-    #[inline]
-    pub(crate) fn cow_text(text: Cow<'static, str>) -> Self {
-        Self {
-            text: SegmentText(text),
-            allow_special: false,
-        }
+    k3_message_tags! {
+        ROLE_USER_PLAIN = (1, "message role=\"user\"", &[7, 12, 14, 18]),
+        ROLE_SYSTEM_PLAIN = (2, "message role=\"system\"", &[7, 12, 14, 20]),
+        ROLE_ASSISTANT_PLAIN = (3, "message role=\"assistant\"", &[7, 12, 14, 23]),
+        ROLE_USER_NAME = (4, "message role=\"user\" name=\"", &[7, 12, 14, 18, 19, 24]),
+        ROLE_SYSTEM_NAME = (5, "message role=\"system\" name=\"", &[7, 12, 14, 20, 21, 26]),
+        ROLE_ASSISTANT_NAME = (6, "message role=\"assistant\" name=\"", &[7, 12, 14, 23, 24, 29]),
+        SYS_TOOL_DECLARE = (7, "message role=\"system\" type=\"tool-declare\"", &[7, 12, 14, 20, 21, 26, 28, 40]),
+        SYS_THINKING_EFFORT = (8, "message role=\"system\" type=\"thinking-effort\"", &[7, 12, 14, 20, 21, 26, 28, 43]),
+        SYS_TOOL_CHOICE = (9, "message role=\"system\" type=\"tool-choice\"", &[7, 12, 14, 20, 21, 26, 28, 39]),
+        SYS_RESPONSE_FORMAT = (10, "message role=\"system\" type=\"response-format\"", &[7, 12, 14, 20, 21, 26, 28, 43]),
     }
-}
 
-/// The flat prompt string: segment texts concatenated in order.
-pub(crate) fn join_segments(segments: &[PromptSegment]) -> String {
-    let total: usize = segments.iter().map(|s| s.text.len()).sum();
-    let mut out = String::with_capacity(total);
-    for segment in segments {
-        out.push_str(segment.text.as_str());
+    k3_unsplit_tags! {
+        THINK: StaticTag = (11, "think"),
+        RESPONSE: StaticTag = (12, "response"),
+        TOOLS: StaticTag = (13, "tools"),
+        MESSAGE: StaticTag = (14, "message"),
+        QUOTE: StaticTag = (15, "\""),
+        JSON: StaticTag = (16, "json"),
+        CALL: StaticTag = (17, "call"),
+        ARGUMENT: StaticTag = (18, "argument"),
+        OPEN: StaticControlTag = (19, k3::OPEN_TOKEN),
+        CLOSE: StaticControlTag = (20, k3::CLOSE_TOKEN),
+        SEP: StaticControlTag = (21, k3::SEP_TOKEN),
+        END_OF_MSG: StaticControlTag = (22, k3::END_OF_MSG_TOKEN),
+        MEDIA_ANCHOR: StaticControlTag = (23, k3::MEDIA_ANCHOR),
     }
-    out
+
+    const _: () = {
+        assert!(STATIC_TAG_COUNT < u8::MAX as usize);
+        assert!(PIECED_IDS.len() == SEAM_TAG_COUNT);
+        assert!(UNSPLIT_IDS.len() == STATIC_TAG_COUNT - SEAM_TAG_COUNT);
+        let mut i = 0;
+        while i < SEAM_TAG_COUNT {
+            assert!(PIECED_IDS[i] as usize == i + 1);
+            i += 1;
+        }
+        while i < STATIC_TAG_COUNT {
+            assert!(UNSPLIT_IDS[i - SEAM_TAG_COUNT] as usize == i + 1);
+            i += 1;
+        }
+    };
 }
 
 /// Python's truthiness of a JSON value, the test the reference encoders and
@@ -202,6 +220,9 @@ impl RendererProfile {
         thinking_mode_words: false,
         native_assistant_continuation: false,
         raw_tool_call_arguments: false,
+        tool_call_arguments_policies: ToolCallArgumentsPolicies::uniform(
+            ToolCallArgumentsPolicy::StrictJson,
+        ),
         leading_system_only: false,
         json_requires_separate_reasoning: false,
         json_requires_empty_assistant_prefix: false,
@@ -298,6 +319,7 @@ impl TemplateAnswers<'_> {
     pub(crate) fn renderer_capabilities(
         &self,
         media_handling: MediaHandling,
+        tool_call_arguments_policies: ToolCallArgumentsPolicies,
     ) -> RendererCapabilities {
         if let Some(renderer) = self.template.python_chat_renderer() {
             return RendererCapabilities {
@@ -310,6 +332,7 @@ impl TemplateAnswers<'_> {
             || RendererCapabilities {
                 media_handling,
                 raw_tool_call_arguments: self.template.raw_tool_call_arguments(),
+                tool_call_arguments_policies,
                 enable_thinking_alias: self.template.takes_enable_thinking_alias(),
                 thinking_mode_words: self.template.takes_thinking_mode_words(),
                 ..RendererProfile::TEMPLATE_CAPABILITIES
@@ -359,6 +382,34 @@ pub(crate) fn ends_with_generation_header(marked: &str) -> bool {
     header(deepseek_common::THINKING_START) || header(deepseek_common::THINKING_END)
 }
 
+/// Span counterpart of [`ends_with_generation_header`]: checks that the last
+/// contiguous control spans at `text.len()` are `ASSISTANT` + think opener/closer
+/// (optionally followed by the `"action"` task token).
+pub(crate) fn ends_with_generation_header_spans(
+    text: &str,
+    controls: &[std::ops::Range<usize>],
+) -> bool {
+    let Some(last) = controls.last().filter(|span| span.end == text.len()) else {
+        return false;
+    };
+    let action = deepseek_common::task_sp_token("action").map(marks::unmark);
+    let (rest_end, rest) = if action.is_some_and(|a| &text[last.clone()] == a) {
+        (last.start, &controls[..controls.len() - 1])
+    } else {
+        (text.len(), controls)
+    };
+    let [.., prev, think] = rest else {
+        return false;
+    };
+    think.end == rest_end
+        && prev.end == think.start
+        && &text[prev.clone()] == deepseek_common::ASSISTANT_SP_TOKEN
+        && matches!(
+            &text[think.clone()],
+            deepseek_common::THINKING_START_TOKEN | deepseek_common::THINKING_END_TOKEN
+        )
+}
+
 /// Where the DeepSeek V4 and V4.1 renderers write the tool results of a
 /// request: [`crate::traits::Tokenizer::rendered_tool_result_order`] for
 /// both. The runs are those of `deepseek_common::merge_tool_messages` and the
@@ -398,4 +449,58 @@ pub(crate) fn tool_results_in_call_order(turns: &[ToolTurn<'_>]) -> Option<Vec<u
         }
     }
     moved.then_some(order)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ends_with_generation_header_spans_requires_contiguous_trailing_controls() {
+        let a = deepseek_common::ASSISTANT_SP_TOKEN;
+        let t = deepseek_common::THINKING_START_TOKEN;
+        let e = deepseek_common::THINKING_END_TOKEN;
+        let act = marks::unmark(deepseek_common::task_sp_token("action").expect("action"));
+
+        let valid = format!("{a}{t}");
+        assert!(ends_with_generation_header_spans(
+            &valid,
+            &[0..a.len(), a.len()..valid.len()]
+        ));
+        let valid_end = format!("{a}{e}");
+        assert!(ends_with_generation_header_spans(
+            &valid_end,
+            &[0..a.len(), a.len()..valid_end.len()]
+        ));
+        let valid_act = format!("{a}{t}{act}");
+        assert!(ends_with_generation_header_spans(
+            &valid_act,
+            &[
+                0..a.len(),
+                a.len()..a.len() + t.len(),
+                a.len() + t.len()..valid_act.len()
+            ]
+        ));
+
+        let gap_think = format!("{a}x{t}");
+        assert!(!ends_with_generation_header_spans(
+            &gap_think,
+            &[0..a.len(), a.len() + 1..gap_think.len()]
+        ));
+        let gap_act = format!("{a}{t}x{act}");
+        assert!(!ends_with_generation_header_spans(
+            &gap_act,
+            &[
+                0..a.len(),
+                a.len()..a.len() + t.len(),
+                a.len() + t.len() + 1..gap_act.len()
+            ]
+        ));
+        let trailing_text = format!("{a}{t}x");
+        assert!(!ends_with_generation_header_spans(
+            &trailing_text,
+            &[0..a.len(), a.len()..a.len() + t.len()]
+        ));
+        assert!(!ends_with_generation_header_spans(&valid, &[]));
+    }
 }

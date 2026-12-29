@@ -21,7 +21,7 @@ use crate::{
 
 const ADMISSION_ON: &str = "an admission that a binding names";
 
-const ENFORCE_WITH_NO_HOLD: &str = "an admission in `enforce`, under a host that holds no request";
+const SCHEDULER_WITH_NO_HOLD: &str = "a scheduler, under a host that holds no request";
 
 /// A host that counts no worker load would read `candidate.in_flight` as zero without load guards.
 const IN_FLIGHT_WITHOUT_WORKER_LOAD: &str =
@@ -42,10 +42,11 @@ const BOTH_ENDS: &str = "a range with both min and max";
 const UNCACHED_ELSEWHERE: &str =
     "a name this load limit takes: a load limit of the `single` role reads it, in a build with the engine over worker lists";
 
-const LIMIT_BOUNDS: &str = "a number from 1e-12 to 1e12: a role's ceiling adds it up over its \
+pub(super) const LIMIT_BOUNDS: &str =
+    "a number from 1e-12 to 1e12: a role's ceiling adds it up over its \
      workers, in fixed steps too fine to move a limit of 1e-12 or more";
 
-const ABOVE_ZERO: &str =
+pub(super) const ABOVE_ZERO: &str =
     "a number above zero, at most 1e15: each metric adds to a load limit's use, and none takes from it";
 
 const LIMIT_ON: &str = "a rate limit of an admission that a binding names";
@@ -77,7 +78,7 @@ const RESERVED_SHARE_LEFT: &str = "left out: a queue states its own ceiling as `
 
 /// Refused in this order, ahead of every check of the new layout.
 const OLD_WORDS: [(&str, &str); 6] = [
-    ("mode", "left out: the word is written `scheduler.mode`"),
+    ("mode", "left out: a written `scheduler` always enforces"),
     (
         "priority",
         "left out: each queue states its own priority, `scheduler.queues[N].priority`",
@@ -231,7 +232,7 @@ pub(super) fn check_admissions(
             continue;
         }
         if admission.holds() && !host.holds_requests {
-            deferred.note(at.sub("scheduler").field("mode"), ENFORCE_WITH_NO_HOLD);
+            deferred.note(at.field("scheduler"), SCHEDULER_WITH_NO_HOLD);
         }
         if let Some(path) = written_at(admission, &at).filter(|_| !host.answers_refusal_blocks) {
             deferred.note(path, BLOCK_WITH_NO_ANSWER);

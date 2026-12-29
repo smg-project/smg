@@ -707,8 +707,9 @@ struct TransitionTestHooks {
     upsert_pauses: std::collections::VecDeque<(test_mpsc::Sender<()>, test_mpsc::Receiver<()>)>,
     #[cfg(test)]
     between_fleet_reads: Option<(test_mpsc::Sender<()>, test_mpsc::Receiver<()>)>,
-    #[cfg(test)]
     after_card_write: Option<(test_mpsc::Sender<()>, test_mpsc::Receiver<()>)>,
+    #[cfg(test)]
+    before_refresh_gate: Option<(test_mpsc::Sender<()>, test_mpsc::Receiver<()>)>,
     #[cfg(test)]
     after_model_index_write: Option<(test_mpsc::Sender<()>, test_mpsc::Receiver<()>)>,
     #[cfg(test)]
@@ -1564,7 +1565,7 @@ impl<G: Generation> WorkerRegistry<G> {
         (self.global_generation(), held_back)
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-util"))]
     fn pause_hook(pause: Option<(test_mpsc::Sender<()>, test_mpsc::Receiver<()>)>) {
         if let Some((reached, resume)) = pause {
             let _ = reached.send(());
@@ -2613,11 +2614,18 @@ impl<G: Generation> WorkerRegistry<G> {
     /// Write refreshed model cards if `worker` is still the current handle; `false` when it is not
     /// or the cards are unchanged.
     pub fn refresh_models(&self, worker: &Arc<dyn Worker>, models: Vec<ModelCard>) -> bool {
+        // Compared behind the gate: an atomic batch can take back the cards that this call matches.
+        let _drain = DrainPromotionsGuard::new(self);
+        #[cfg(test)]
+        self.pause_at_hook(|h| &mut h.before_refresh_gate);
+        let _write = self.atomic_gate.enter_write();
         if worker.models() == models {
+            let publication = self.global_routing_update.lock();
+            if publication.cards_changed && !publication.atomic_batch {
+                self.publish_global(publication);
+            }
             return false;
         }
-        let _drain = DrainPromotionsGuard::new(self);
-        let _write = self.atomic_gate.enter_write();
         let empty = {
             let mut edge = self.hold_overload_edge();
             if !self.is_current_handle(worker) {
@@ -2634,7 +2642,7 @@ impl<G: Generation> WorkerRegistry<G> {
                 .then(|| self.update_overload_counts(&mut edge, worker, true))
         };
         self.forget_emptied_overload_counts(empty);
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-util"))]
         {
             let pause = self.transition_test_hooks.lock().after_card_write.take();
             Self::pause_hook(pause);
@@ -4383,6 +4391,14 @@ impl<G: Generation> WorkerRegistry<G> {
                 .expect("the paused transition is waiting");
             paused.join().expect("the transition did not panic")
         })
+    }
+
+    pub fn pause_after_card_write(
+        &self,
+        reached: test_mpsc::Sender<()>,
+        resume: test_mpsc::Receiver<()>,
+    ) {
+        self.transition_test_hooks.lock().after_card_write = Some((reached, resume));
     }
 }
 

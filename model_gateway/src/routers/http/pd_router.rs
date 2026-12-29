@@ -972,6 +972,7 @@ impl PDRouter {
                     missed: None,
                     paid_admission,
                     paid_admission_kept: None,
+                    one_decode_room: false,
                 },
                 sticky_key,
                 move || {
@@ -6638,7 +6639,6 @@ mod tests {
                         "single": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }]
                     },
                     "scheduler": {
-                        "mode": "enforce",
                         "retry_after_s": { "min": 1, "max": 2 },
                         "queues": [{
                             "priority": 0,

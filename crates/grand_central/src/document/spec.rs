@@ -54,10 +54,10 @@ pub use self::{
     refusal::RefusalSpec,
     stages::{
         AffinitySource, BestParams, BestWithTemperatureParams, BoundedLoadParams, BucketParams,
-        Capacity, ConsistentHashParams, CostMargin, FilterSpec, FilterStage, HasCapacityParams,
-        HasRoomParams, KvPressureParams, LeastCostParams, LeastLoadParams, PickSpec, PickStage,
-        PrefixAffinityParams, ResidentWorkParams, ScoreSpec, ScoreStage, SpillParams, Unreported,
-        WarmupSliceParams, Weight,
+        Capacity, CapacityLimit, ConsistentHashParams, CostMargin, FilterSpec, FilterStage,
+        HasCapacityParams, HasRoomParams, KvPressureParams, LeastCostParams, LeastLoadParams,
+        PickSpec, PickStage, PrefixAffinityParams, ResidentWorkParams, ScoreSpec, ScoreStage,
+        SpillParams, Unreported, WarmupSliceParams, Weight,
     },
     view_lists::{ViewListPositions, ViewLists},
 };
@@ -750,6 +750,10 @@ pub struct IndexSpec {
     /// sweep the map is held to no size.
     #[schemars(range(min = 1))]
     pub sweep_s: u32,
+    /// How a request names the worker that its own worker reads the rest of a
+    /// cached prefix from. A host that names none refuses the block.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub peer_reads: Option<PeerReadSpec>,
 }
 
 impl Default for IndexSpec {
@@ -759,7 +763,40 @@ impl Default for IndexSpec {
             ttl_s: 180,
             max_size: 67_108_864,
             sweep_s: 120,
+            peer_reads: None,
         }
+    }
+}
+
+/// A request names the worker that holds the most of its prompt, of those its
+/// own worker can read from. A worker takes part where it states an endpoint.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields, default)]
+#[non_exhaustive]
+pub struct PeerReadSpec {
+    /// `false` names no peer, so no worker streams cache events for one.
+    pub enabled: bool,
+    /// The fewest tokens a peer must hold past the worker's own share.
+    #[schemars(range(min = 1))]
+    pub min_tokens: u32,
+    /// A worker label: only workers of one value of it read from each other.
+    /// Absent, all workers of one cache identity and one `InferencePool` do.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(length(min = 1))]
+    pub domain_label: Option<String>,
+}
+
+impl PeerReadSpec {
+    pub(crate) const DEFAULT: Self = Self {
+        enabled: true,
+        min_tokens: 2048,
+        domain_label: None,
+    };
+}
+
+impl Default for PeerReadSpec {
+    fn default() -> Self {
+        Self::DEFAULT
     }
 }
 
@@ -1590,7 +1627,7 @@ pub enum Override {
 pub const MAX_ADMISSIONS: usize = 16;
 
 /// The most load limits an admission keeps.
-const MAX_ADMISSION_LOAD_LIMITS: usize = 6;
+pub(crate) const MAX_ADMISSION_LOAD_LIMITS: usize = 6;
 
 /// The longest wait an admission may promise a ticket, in milliseconds:
 /// under one hour.
@@ -1679,17 +1716,15 @@ impl<'de> Deserialize<'de> for Written {
     }
 }
 
-/// How an admission treats a request of a band it may hold, and how one of
-/// its limits treats a request over its budget.
+/// How a rate limit treats a request over its budget.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "kebab-case")]
 #[non_exhaustive]
 pub enum AdmissionMode {
-    /// The admission judges each request and counts what it would hold. A
-    /// limit judges each request and counts what it would refuse.
+    /// The limit judges each request and counts what it would refuse.
     #[default]
     CountOnly,
-    /// The admission also holds. A limit also refuses.
+    /// The limit also refuses.
     Enforce,
 }
 
@@ -2172,7 +2207,7 @@ pub struct AdmissionQueue {
     /// placed request of a lower queue (default `false`). The lower queue
     /// says how far that reaches (`preemptible`). Written `true` only where
     /// a queue under it states a `preemptible` other than `never`: with
-    /// none there, nobody could be evicted. It acts under `enforce` alone.
+    /// none there, nobody could be evicted.
     #[serde(default, skip_serializing_if = "is_default")]
     pub can_preempt: bool,
     /// When a higher queue may evict this queue's placed requests.
@@ -2280,10 +2315,6 @@ fn one_priority<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<i32
 #[schemars(transform = queues_required)]
 #[non_exhaustive]
 pub struct AdmissionScheduler {
-    /// Whether the admission holds, or judges and counts alone (default
-    /// `count-only`).
-    #[serde(default, skip_serializing_if = "is_default")]
-    pub mode: AdmissionMode,
     /// The range a refusal's retry hint is drawn from, in seconds: `min`
     /// and `max`, each from 1 to 65535, `min` at or under `max`. A
     /// scheduler that leaves it out is refused.
@@ -2383,7 +2414,7 @@ pub struct Admission {
     /// `candidate.in_flight` on `single` or `prefill`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scheduler: Option<AdmissionScheduler>,
-    /// The word left the layout: it is written `scheduler.mode`. An
+    /// Removed: a written scheduler always holds requests. An
     /// admission that still writes it is refused by this path.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "()")]
@@ -2443,18 +2474,12 @@ impl Admission {
         })
     }
 
-    /// Whether the admission may hold a request: its scheduler is under
-    /// `enforce`. An admission that no binding names holds none, whatever
-    /// it states ([`PolicySpec::names_admission`]).
+    /// Whether the admission may hold a request: it writes a scheduler.
+    /// An admission that no binding names holds none, whatever it states
+    /// ([`PolicySpec::names_admission`]).
     #[must_use]
     pub const fn holds(&self) -> bool {
-        matches!(
-            &self.scheduler,
-            Some(AdmissionScheduler {
-                mode: AdmissionMode::Enforce,
-                ..
-            })
-        )
+        self.scheduler.is_some()
     }
 
     /// Whether the admission's part follows the count of hosts that
@@ -2666,16 +2691,17 @@ impl PlanName {
 /// A second profile for a binding of one profile, or a profile per side.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, JsonSchema)]
 #[serde(untagged)]
+#[schemars(rename = "CompareSpec")]
 #[non_exhaustive]
 pub enum ShadowSpec {
-    /// The shadow of a binding that names one live profile.
+    /// The compare profile of a binding that names one live profile.
     Profile(String),
-    /// A pair's shadow profiles by side: `prefill`, `decode` or both.
+    /// A pair's compare profiles by side: `prefill`, `decode` or both.
     Sides(BTreeMap<String, String>),
 }
 
 /// A profile's name, or a map of sides to profile names: the two forms of
-/// a binding's `profile`, of its `shadow` and of its canary's `profile`.
+/// a binding's `profile`, of its `compare` and of its canary's `profile`.
 /// Read by form, so a value that is neither is refused by what the field
 /// takes, and a side written twice by its key. The two functions make the
 /// field's own value of each form.
@@ -2813,9 +2839,9 @@ pub struct BindingSpec {
     /// A second profile for comparison on the same view. Only the live
     /// profile's decision serves the request.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub shadow: Option<ShadowSpec>,
+    pub compare: Option<ShadowSpec>,
     /// A second profile deciding a share of the requests. Its decisions
-    /// serve their requests, where a shadow's are only counted.
+    /// serve their requests, where a compare profile's are only counted.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub canary: Option<CanarySpec>,
     /// Whether a request may name the profile that decides it (default

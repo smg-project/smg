@@ -134,6 +134,13 @@ def server_mod(monkeypatch):
             "smg_grpc_proto",
             sglang_scheduler_pb2=SimpleNamespace(),
             sglang_scheduler_pb2_grpc=SimpleNamespace(),
+            realtime_pb2=SimpleNamespace(
+                GetCapabilitiesResponse=lambda **kw: SimpleNamespace(**kw)
+            ),
+            realtime_pb2_grpc=SimpleNamespace(
+                RealtimeServiceServicer=object,
+                add_RealtimeServiceServicer_to_server=lambda _servicer, _server: None,
+            ),
         ),
         "smg_grpc_servicer.sglang.health_servicer": _module(
             "smg_grpc_servicer.sglang.health_servicer",
@@ -354,8 +361,10 @@ def test_the_planned_warm_up_stays_off_on_a_disaggregation_role(monkeypatch, ser
     asked = Mock(return_value=None)
     monkeypatch.setattr(server_mod, "warmup_inputs", asked)
     single = SimpleNamespace(disaggregation_mode="null")
-    assert server_mod._planned_warmup(single, SimpleNamespace(), channel=None) is None
+    info = SimpleNamespace(default_sampling_params_json='{"repetition_penalty":1.05}')
+    assert server_mod._planned_warmup(single, info, channel=None) is None
     asked.assert_called_once()
+    assert asked.call_args.args[1]["default_sampling_params_json"] == '{"repetition_penalty":1.05}'
 
 
 def test_a_failed_planned_warm_up_never_ends_the_server(monkeypatch, server_mod, caplog):

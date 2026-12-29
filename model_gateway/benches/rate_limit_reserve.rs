@@ -1,4 +1,4 @@
-//! Run: `cargo bench -p smg --bench rate_limit_reserve`.
+//! Run: `cargo bench -p smg-gateway-benches --bench rate_limit_reserve`.
 
 #![expect(clippy::expect_used, clippy::unwrap_used)]
 

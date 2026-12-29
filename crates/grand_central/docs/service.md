@@ -173,14 +173,17 @@ Pass `--spec-file` on every start.
 |---|---|---|
 | `--shutdown-settle-secs` | 5 | The settle window, in seconds. At most half of the grace period. |
 | `--shutdown-grace-period-secs` | 30 | The grace period, in seconds. It is positive and includes the settle window. |
-| `--decide-shards` | available parallelism, at most 8 | From 1 to 256. Each model maps to one shard with room for 128 jobs. |
+| `--decide-shards` | available parallelism, at most 8 | From 1 to 256. Each model maps to one shard with room for up to 1,024 jobs, bounded by each request's budget. |
 | `--runtime-worker-threads` | the async runtime's default | From 1 to 4096 when set. |
 | `--log-level` | `info` | Also accepts `debug`, `warn` and `error`. |
 | `--log-json` | off | Write logs as JSON. Text output is the default. |
 
 - At a shutdown `/readiness` answers 503 at once; the listeners take calls for `--shutdown-settle-secs` more, then close within the grace period.
 
-- A full shard of `--decide-shards` answers `Busy` (`queue_depth`), and the gateway decides the request, or holds it and asks again.
+- A shard of `--decide-shards` answers `Busy` (`queue_depth`) when its 1,024-job queue is full, or when backlog reaches half the request's remaining budget at measured decision time.
+  The gateway then decides the request, or holds it and asks again.
+
+- Past 128 jobs in the shard that half is at most 2.5 ms, and a request that repeats an unanswered ask (`again`) is refused only by a full queue.
 
 - `RUST_LOG` can set the log filter.
 
@@ -831,7 +834,7 @@ It builds the protocol and the clients, and no part of the controller.
 - One spec the gateway runs already is applied once more: the one it started under, where a `share` of `auto` stood as one host alone.
   Its first push puts it in force under the controller's count of gateways.
 
-- A pushed spec can be an [audit's](guarantees.md#an-audit): the standing spec with the audit's shadows, under profile names that begin with `audit/`.
+- A pushed spec can be an [audit's](guarantees.md#an-audit): the standing spec with the audit's compare profiles, under profile names that begin with `audit/`.
   The gateway checks it as it checks every pushed spec.
 
 - One reader takes the pushes.
@@ -1322,8 +1325,11 @@ The controller also records it on the served worker's circuit breaker, under a l
 
 - A patch sets and removes labels and can replace overload thresholds.
 
-- A deregistration can mark draining, or remove.
-  A drain needs a later remove.
+- A deregistration with `drain` marks the row draining, or removes it at once when `drain_settle_secs` is zero.
+  With counted leases it leaves when the last ends or the drain window (`drain_settle_secs`, default 5 s) elapses; otherwise it waits the window.
+
+- A leader re-arms control-owned draining rows under its new term after a leadership change.
+  Re-registering the URL cancels pending removal, and a call without `drain` removes the row immediately.
 
 - A patch or a deregistration of a row that another maker holds is refused with `PERMISSION_DENIED`, whatever revision it names.
   A row that discovery wrote is one such.
@@ -1892,7 +1898,7 @@ let placement = asked.place(&request)?;
 - The ask of such a request waits for its answer as long as the ticket has left, where the host's wait is shorter and not zero.
   A late answer then means that the ticket's wait is over, and the request is refused with its retry hint.
 
-- One more request waits: a first ask with no answer, of a band the host's own spec holds under `enforce`.
+- One more request waits: a first ask with no answer, of a band the host's own spec holds.
   `Asked::place` answers it a ticket of the host's own (`Unplaced::Held`), which waits its band's longest wait at most.
 
 - That first frame states the band's longest wait, and the ticket keeps the ask where no answer came inside the host's wait.

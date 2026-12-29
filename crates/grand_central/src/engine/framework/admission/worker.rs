@@ -133,7 +133,7 @@ impl Held {
         (changed, url_faulted): (bool, bool),
         payloads: &mut DeferredPayloads,
     ) -> Option<(u64, bool)> {
-        if !changed && self.valid_through != 0 && now <= self.valid_through {
+        if !changed && !self.due(now) {
             return Some((self.valid_through, false));
         }
         let reopened = self.restate(key, now, (true, url_faulted), payloads)?;
@@ -168,10 +168,7 @@ impl Verdicts<'_> {
         if self.shut && self.limits.queue_pools & (1 << pool) != 0 {
             return Some(Err(()));
         }
-        let mut word = member.load.over.load(SeqCst) & !NOT_READY;
-        if word & UNREPORTED != 0 {
-            word &= !self.limits.report_rules;
-        }
+        let word = self.limits.verdict_word(member.load.over.load(SeqCst));
         Some(
             has_room(word, self.level)
                 .then_some((&**member, pool))
@@ -390,9 +387,11 @@ impl LoadLimits {
     }
 
     /// Apply the transition that actually won the exchange, even if another writer followed.
-    /// Returns whether an enforced queue pool gained free room past its turns out.
+    /// Closes the latch where an enforced queue level lost room (which [`Since::crossed_in`]
+    /// relies on), and returns whether an enforced queue pool gained free room past its turns out.
     pub(super) fn moved(&self, pool: usize, was: u64, is: u64) -> bool {
         let mut gained = false;
+        let mut lost = false;
         if self.enforced_queue_pools() & (1 << pool) != 0 && (was ^ is) & self.queue_rules != 0 {
             let room = &self.pools[pool];
             let free = room.free.iter().enumerate();
@@ -401,17 +400,38 @@ impl LoadLimits {
                 let (had, has) = (free_at(was), free_at(is));
                 if had != has {
                     let prev = free.fetch_add(i32::from(has) - i32::from(had), SeqCst);
-                    if has && i64::from(prev) <= i64::from(room.turns_out.load(SeqCst)) {
-                        gained = true;
+                    if has {
+                        if i64::from(prev) <= i64::from(room.turns_out.load(SeqCst)) {
+                            gained = true;
+                        }
+                    } else {
+                        lost = true;
                     }
                 }
             }
+        }
+        if lost {
+            self.close(pool);
         }
         self.moved_counted(pool, was, is);
         gained
     }
 
+    /// The marks of `over` that a verdict reads: not readiness, and no report-only rule's on a
+    /// worker with no report.
+    #[inline(always)]
+    const fn verdict_word(&self, over: u64) -> u64 {
+        let reported = over & UNREPORTED == 0;
+        over & !NOT_READY & if reported { !0 } else { !self.report_rules }
+    }
+
     pub(super) fn moved_over(&self, was: u64, is: u64) {
+        let vetoes = UNCOUNTED | OVER_MASK;
+        let refused = |w: u64| w & RETIRED == 0 && self.verdict_word(w) & vetoes != 0;
+        let by = i32::from(refused(is)) - i32::from(refused(was));
+        if by != 0 {
+            self.refused.fetch_add(by, SeqCst);
+        }
         if !self.takes_ends {
             return;
         }
@@ -435,7 +455,9 @@ impl LoadLimits {
         };
         for (at, (rule, counted)) in self.limits().enumerate() {
             if rule.pool == pool {
-                let bit = NOT_READY | uncounted_bit(at);
+                let bit = NOT_READY
+                    | uncounted_bit(at)
+                    | if rule.reads_report() { UNREPORTED } else { 0 };
                 turned(was & bit == 0, is & bit == 0, counted);
             }
         }
@@ -876,15 +898,15 @@ impl Since {
         }
         load_limits.moved_over(was, was | marks);
         self.mark_sizing_dirty();
-        let should_close = match pending {
-            Some(pending) => pending.apply_closing(was, was | marks),
+        match pending {
+            Some(pending) => {
+                if pending.apply_closing(was, was | marks) {
+                    load_limits.close(self.pool);
+                }
+            }
             None => {
                 load_limits.moved(self.pool, was, was | marks);
-                true
             }
-        };
-        if should_close {
-            load_limits.close(self.pool);
         }
         // Full Dekker fence behind `over.fetch_or(SeqCst)` so any subsequent
         // `Acquire` read of `worker.load()` in `Self::stabilize` is totally

@@ -101,7 +101,7 @@ fn a_request_that_names_a_profile_is_decided_by_that_profile() {
 
 #[test]
 fn a_name_the_binding_cannot_take_declines_the_request() {
-    let allowed = engine(r#"{ "profile": "first", "shadow": "shade", "override": "allowed" }"#);
+    let allowed = engine(r#"{ "profile": "first", "compare": "shade", "override": "allowed" }"#);
     let list = pool(4);
     let members = PublishedList::new(Arc::clone(&list));
     let request = PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()));
@@ -334,7 +334,7 @@ fn a_kept_decision_names_the_profile_the_request_named() {
 
 #[test]
 fn a_shadow_beside_a_named_profile_counts_for_the_binding() {
-    let binding = r#"{ "profile": "first", "shadow": "shade", "override": "allowed" }"#;
+    let binding = r#"{ "profile": "first", "compare": "shade", "override": "allowed" }"#;
     let engine = engine(binding);
     let list = pool(4);
     let members = PublishedList::new(Arc::clone(&list));
@@ -526,7 +526,7 @@ fn a_named_request_is_not_drawn_by_its_bindings_canary() {
 fn a_shadow_beside_a_canary_counts_every_request_the_canary_left() {
     let canary = r#""canary": { "profile": "turns", "percent": 50 }"#;
     let engine = engine(&format!(
-        r#"{{ "profile": "first", "shadow": "shade", "override": "allowed", {canary} }}"#
+        r#"{{ "profile": "first", "compare": "shade", "override": "allowed", {canary} }}"#
     ));
     let list = pool(4);
     let members = PublishedList::new(Arc::clone(&list));
@@ -579,7 +579,6 @@ fn delay_load_limit_spec(generation: u64, delay_ms: Option<u32>) -> PolicySpec {
                         }}]
                     }},
                     "scheduler": {{
-                        "mode": "enforce",
                         "retry_after_s": {{ "min": 1, "max": 5 }},
                         "queues": [{{ "size": 4, "timeout_ms": 100 }}]
                     }}
@@ -734,7 +733,6 @@ fn load_limit_only_sent_timing_spec(
     }
     let scheduler = if scheduled {
         r#", "scheduler": {
-            "mode": "enforce",
             "retry_after_s": { "min": 1, "max": 5 },
             "queues": [{ "size": 4, "timeout_ms": 100 }]
         }"#

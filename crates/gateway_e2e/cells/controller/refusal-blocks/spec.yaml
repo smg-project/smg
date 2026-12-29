@@ -23,7 +23,6 @@ admissions:
         - limit: 1
           metrics: [{ name: load.running }, { name: sent.requests }]
     scheduler:
-      mode: enforce
       retry_after_s: { min: 60, max: 60 }
       queues:
         - priority: -1

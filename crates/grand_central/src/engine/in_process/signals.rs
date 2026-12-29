@@ -241,6 +241,7 @@ fn behind_charge<'a>(
                 kept,
             );
             if charged {
+                hold::ticket_keeps(own, &decision, word);
                 left(said, asker, &decision, word);
             }
             return decision;

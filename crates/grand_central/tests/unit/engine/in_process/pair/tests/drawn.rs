@@ -2406,7 +2406,8 @@ fn revalidation_after_admission_preserves_admission_overload_verdicts() {
     .expect("valid admission");
     document.admissions.insert("batch".to_owned(), admission);
     document.bindings[0].admission = Some("batch".to_owned());
-    let spec = AppliedSpec::validate(&document).expect("valid spec");
+    let catalog = StageRegistry::builtin().holding_requests();
+    let spec = AppliedSpec::validate_in(&document, &catalog, &[]).expect("valid spec");
     let host = Host::under((spec, Arc::default()), 3, 2);
     let classes = every(3, 2);
     let now = Instant::now();

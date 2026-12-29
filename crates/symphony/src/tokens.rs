@@ -28,14 +28,6 @@ impl Ledger {
         !self.uncounted
     }
 
-    pub(crate) fn received(&self) -> usize {
-        self.received
-    }
-
-    pub(crate) fn emitted(&self) -> usize {
-        self.emitted
-    }
-
     /// Take note of a delta's tokens before its text is parsed.
     pub fn note(&mut self, text: &str, spans: &[TokenSpan]) {
         let at = self.received;
@@ -52,6 +44,25 @@ impl Ledger {
             if !span.continued {
                 self.starts.push_back(at + span.start);
             }
+        }
+    }
+
+    /// Take note of `bytes` one token brought, read apart from its delta: the token starts at
+    /// their first unless `continued`, and with no bytes it is counted where the next byte is.
+    pub fn note_token(&mut self, bytes: usize, continued: bool) {
+        let at = self.received;
+        self.received += bytes;
+        if !self.uncounted && !continued {
+            self.starts.push_back(at);
+        }
+    }
+
+    /// Take note of `bytes` that came without spans: from them on the output is uncounted.
+    pub fn note_uncounted(&mut self, bytes: usize) {
+        self.received += bytes;
+        if bytes > 0 {
+            self.uncounted = true;
+            self.starts.clear();
         }
     }
 

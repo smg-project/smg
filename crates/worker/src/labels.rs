@@ -1,13 +1,13 @@
 //! Labels of a worker's spec, and the flat map an engine's answer becomes.
 
-use std::collections::HashMap;
+use std::{collections::HashMap, sync::Arc};
 
 pub use crate::inference_pool::{INFERENCE_POOL_DISCOVERY_PROVIDER, INFERENCE_POOL_LABEL};
 #[cfg(feature = "runtime")]
 use crate::{
     identity::basic::{Worker, NIXL_CONNECTOR},
     pd::encode::{encode_handoff, EncodeHandoff},
-    worker::{ConnectionMode, RuntimeType, WorkerType},
+    worker::{ConnectionMode, RuntimeType, WorkerSpec, WorkerType},
 };
 
 /// Which discovery provider owns the worker: `kubernetes`, `inference-pool`,
@@ -59,6 +59,43 @@ pub fn cache_partition_support(worker: &dyn Worker) -> (bool, bool) {
         carried.contains(&field) && listed.split(',').any(|name| name.trim() == field)
     };
     (passes("cache_salt"), passes("extra_key"))
+}
+
+/// A JSON array: the peer endpoint of each attention-DP rank of the worker's engine, in rank order.
+pub const PEER_PREFIX_ENDPOINTS_LABEL: &str = "peer_prefix_endpoints";
+/// The label carries the digest an engine compares before it reads a prefix from a peer.
+pub const PEER_PREFIX_IDENTITY_LABEL: &str = "peer_prefix_identity";
+
+/// What a worker states of its engine's peer prefix sharing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PeerPrefix {
+    /// The name a request gives this worker as the holder to read from.
+    pub endpoint: Arc<str>,
+    /// Two workers read from each other only where their identities are equal.
+    pub identity: Arc<str>,
+}
+
+#[cfg(feature = "runtime")]
+impl PeerPrefix {
+    /// `None` for a worker that states no peer endpoint, and for one that stands for several ranks: a
+    /// request could not name the rank that holds its prefix.
+    pub(crate) fn of(spec: &WorkerSpec) -> Option<Self> {
+        let identity = spec.labels.get(PEER_PREFIX_IDENTITY_LABEL)?;
+        let listed = spec.labels.get(PEER_PREFIX_ENDPOINTS_LABEL)?;
+        let endpoints: Vec<String> = serde_json::from_str(listed).ok()?;
+        let alone = spec.dp_size.is_none_or(|ranks| ranks == 1);
+        let rank = match (spec.dp_rank, endpoints.len()) {
+            (Some(rank), ranks) if rank < ranks => rank,
+            (None, 1) if alone => 0,
+            _ => return None,
+        };
+        let endpoint = &endpoints[rank];
+        let usable = !endpoint.is_empty() && !identity.is_empty();
+        usable.then(|| Self {
+            endpoint: endpoint.as_str().into(),
+            identity: identity.as_str().into(),
+        })
+    }
 }
 
 /// The label carries the media processor a worker advertises (`GetServerInfo.mm_processor`); a
@@ -231,7 +268,7 @@ mod tests {
     use super::{accepts_media_refs, runs_gateway_pipeline};
     #[cfg(feature = "runtime")]
     use crate::{
-        identity::builder::BasicWorkerBuilder,
+        identity::{basic::Worker, builder::BasicWorkerBuilder},
         worker::{ConnectionMode, RuntimeType},
     };
 
@@ -277,6 +314,47 @@ mod tests {
                 (processes, pipeline),
                 "{runtime:?} on {wire:?} under {says:?}"
             );
+        }
+    }
+
+    #[cfg(feature = "runtime")]
+    #[test]
+    fn a_worker_is_a_peer_only_where_a_request_can_name_its_rank() {
+        let two = r#"["10.0.0.2:7100","10.0.0.2:7100/1"]"#;
+        let one = r#"["10.0.0.2:7100"]"#;
+        let rows = [
+            (Some(one), Some("aa"), (None, 1), Some("10.0.0.2:7100")),
+            (Some(two), Some("aa"), (Some(1), 2), Some("10.0.0.2:7100/1")),
+            (Some(two), Some("aa"), (None, 1), None),
+            (Some(two), Some("aa"), (Some(2), 3), None),
+            (Some(two), Some("aa"), (None, 2), None),
+            (Some(one), Some("aa"), (None, 2), None),
+            (Some(one), None, (None, 1), None),
+            (None, Some("aa"), (None, 1), None),
+            (Some(r#"[""]"#), Some("aa"), (None, 1), None),
+            (Some(one), Some(""), (None, 1), None),
+            (Some("10.0.0.2:7100"), Some("aa"), (None, 1), None),
+        ];
+        for (endpoints, identity, (rank, ranks), named) in rows {
+            let mut built = <BasicWorkerBuilder>::new("grpc://worker:9000");
+            for (key, value) in [
+                ("peer_prefix_endpoints", endpoints),
+                ("peer_prefix_identity", identity),
+            ] {
+                if let Some(value) = value {
+                    built = built.label(key, value);
+                }
+            }
+            let built = match rank {
+                Some(rank) => built.dp_config(rank, ranks),
+                None if ranks > 1 => built.zmq_engine_group(ranks),
+                None => built,
+            };
+            let worker = built.build();
+            let peer = worker.metadata().peer_prefix.as_ref();
+            let endpoint = peer.map(|peer| &*peer.endpoint);
+            assert_eq!(endpoint, named, "{endpoints:?} at {rank:?} of {ranks}");
+            assert!(peer.is_none_or(|peer| &*peer.identity == "aa"));
         }
     }
 

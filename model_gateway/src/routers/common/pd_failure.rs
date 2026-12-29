@@ -77,15 +77,20 @@ impl PdSide {
 }
 
 pub(crate) fn deregistered_decode_response(decode: &dyn Worker) -> Response {
+    deregistered_response(PdSide::Decode, decode)
+}
+
+pub(crate) fn deregistered_response(side: PdSide, worker: &dyn Worker) -> Response {
+    let name = side.name();
     warn!(
-        worker = Endpoint::redacted_str(decode.url()),
-        "Selected decode worker is no longer the live registered instance; \
-         aborting sequential decode dispatch"
+        worker = Endpoint::redacted_str(worker.url()),
+        "Selected {name} worker is no longer the live registered instance; \
+         aborting its PD dispatch"
     );
-    let mut response = PdSide::Decode.answer(
+    let mut response = side.answer(
         SidePhase::Start,
         StatusCode::SERVICE_UNAVAILABLE,
-        "selected decode worker was deregistered or replaced",
+        format_args!("selected {name} worker was deregistered or replaced"),
     );
     mark_error_reason(&mut response, metrics_labels::REASON_NO_AVAILABLE_WORKERS);
     response

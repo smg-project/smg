@@ -75,7 +75,7 @@ use crate::{
         protocol::{frame_ranges::VETOES_MAX, settings_digest, SpecState, PAGE_NAMED},
     },
     store::{identity, LeaseState, LookOutcome, MemoryStore},
-    tests::logs::CapturedLogs,
+    tests::logs::{subscribe, CapturedLogs},
     tracking::lease::LeaseId,
 };
 
@@ -1207,9 +1207,7 @@ async fn a_sessions_bound_on_its_failed_ends_under_own_ids_logs_one_line() {
         .with_ansi(false)
         .with_writer(move || writer.clone())
         .finish();
-    // A second dispatcher keeps callsite interest per thread, whoever reaches the line first.
-    let _beside = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
-    let _kept = tracing::subscriber::set_default(subscriber);
+    let _kept = subscribe(subscriber);
 
     let mut bed = bed(PATIENT).await;
     bed.leads(1);
@@ -1562,16 +1560,14 @@ impl io::Write for Logged {
 
 #[tokio::test]
 async fn the_welcomes_log_line_reads_a_forged_release_string_as_the_fixed_word() {
-    // A subscriber of the case's own keeps the lines of this thread. A second one stays registered
-    // beside it: with one alone a line is on or off by the thread that reaches it first.
+    // A subscriber of the case's own keeps the lines of this thread.
     let lines = Logged::default();
     let writer = lines.clone();
     let subscriber = tracing_subscriber::fmt()
         .with_ansi(false)
         .with_writer(move || writer.clone())
         .finish();
-    let _beside = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
-    let _kept = tracing::subscriber::set_default(subscriber);
+    let _kept = subscribe(subscriber);
 
     let mut bed = bed(PATIENT).await;
     bed.leads(1);

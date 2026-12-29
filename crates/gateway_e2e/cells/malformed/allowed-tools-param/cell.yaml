@@ -1,0 +1,72 @@
+shows: Refused chat allowed_tools choices report nested tool_choice.allowed_tools.* error.param for both nested and flat forms, reaching no worker.
+
+workers:
+  - name: a
+
+script:
+  - send:
+      as: nested-mode
+      body:
+        model: mock-model
+        messages: [{ role: user, content: weather? }]
+        tools: [{ type: function, function: { name: get_weather } }]
+        tool_choice:
+          type: allowed_tools
+          allowed_tools:
+            mode: "none"
+            tools: [{ type: function, function: { name: get_weather } }]
+  - send:
+      as: nested-missing
+      body:
+        model: mock-model
+        messages: [{ role: user, content: weather? }]
+        tools: [{ type: function, function: { name: get_weather } }]
+        tool_choice:
+          type: allowed_tools
+          allowed_tools:
+            mode: required
+            tools: [{ type: function, function: { name: missing_fn } }]
+  - send:
+      as: nested-non-function
+      body:
+        model: mock-model
+        messages: [{ role: user, content: weather? }]
+        tools: [{ type: function, function: { name: get_weather } }]
+        tool_choice:
+          type: allowed_tools
+          allowed_tools:
+            mode: required
+            tools: [{ type: mcp, server_label: docs }]
+  - send:
+      as: flat-mode
+      body:
+        model: mock-model
+        messages: [{ role: user, content: weather? }]
+        tools: [{ type: function, function: { name: get_weather } }]
+        tool_choice:
+          type: allowed_tools
+          mode: "none"
+          tools: [{ type: function, name: get_weather }]
+
+expect:
+  - answers:
+      of: nested-mode
+      status: 400
+      code: tool_choice_invalid_mode
+      param: tool_choice.allowed_tools.mode
+  - answers:
+      of: nested-missing
+      status: 400
+      code: tool_choice_tool_not_found
+      param: tool_choice.allowed_tools.tools
+  - answers:
+      of: nested-non-function
+      status: 400
+      code: tool_choice_invalid_tool_type
+      param: tool_choice.allowed_tools.tools
+  - answers:
+      of: flat-mode
+      status: 400
+      code: tool_choice_invalid_mode
+      param: tool_choice.allowed_tools.mode
+  - received: { a: 0 }

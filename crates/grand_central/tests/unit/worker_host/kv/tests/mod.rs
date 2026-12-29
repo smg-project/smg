@@ -31,6 +31,18 @@ impl KvAdapter {
     fn new(tables: Arc<KvTables>) -> Self {
         Self::over(tables, None)
     }
+
+    #[cfg(feature = "controller")]
+    pub(crate) fn has_feed(&self, row: WorkerId) -> bool {
+        self.feeds.lock().contains_key(&row)
+    }
+}
+
+#[cfg(feature = "controller")]
+impl<G: Generation> KvHost<G> {
+    pub(crate) fn sink(&self) -> &Arc<KvAdapter> {
+        &self.sink
+    }
 }
 
 struct Fixture {
@@ -113,6 +125,11 @@ fn open_feed(sink: &KvAdapter, row: WorkerId) {
         Ok(()),
         "the row begins"
     );
+}
+
+fn feed_of(sink: &Arc<KvAdapter>, row: WorkerId, url: &str) -> Arc<KvAdapter> {
+    let begun = sink.begin_with_runtime(row, (MODEL, url), None, || true);
+    sink.handle(begun.expect("the row begins"))
 }
 
 /// `None` where the rows' lock is held, or where the adapter keeps no entry of the row.
@@ -272,8 +289,9 @@ fn opened(f: &Fixture) -> (KvHost<Members>, Arc<KvAdapter>) {
         .get_by_url(URL)
         .expect("the worker's object");
     let ticket = host.enroll(&worker, MODEL);
-    let (sink, row) = host.open(ticket, &worker, MODEL).expect("the row's feed");
+    let (_, row) = host.open(ticket, &worker, MODEL).expect("the row's feed");
     assert_eq!(row, f.row);
+    let sink = Arc::clone(&host.sink);
     (host, sink)
 }
 

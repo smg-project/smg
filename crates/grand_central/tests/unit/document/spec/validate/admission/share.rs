@@ -75,17 +75,25 @@ fn no_host_refuses_auto_and_a_host_that_states_no_count_is_alone() {
         (admitted.awaits_hosts(), admitted.alone())
     };
     for document in [&written, &left_out, &held] {
-        assert_eq!(kept(document, StageRegistry::builtin()), (false, true));
-        let stating = StageRegistry::builtin().stating_hosts();
+        assert_eq!(
+            kept(document, StageRegistry::builtin().holding_requests()),
+            (false, true)
+        );
+        let stating = StageRegistry::builtin().holding_requests().stating_hosts();
         assert_eq!(kept(document, stating), (true, false));
-        let unread = StageRegistry::builtin().reading_no_share();
+        let unread = StageRegistry::builtin()
+            .holding_requests()
+            .reading_no_share();
         assert_eq!(kept(document, unread), (false, false));
-        let unread = StageRegistry::builtin().reading_no_share().stating_hosts();
+        let unread = StageRegistry::builtin()
+            .holding_requests()
+            .reading_no_share()
+            .stating_hosts();
         assert_eq!(kept(document, unread), (false, false));
     }
     for host in [
-        StageRegistry::builtin(),
-        StageRegistry::builtin().stating_hosts(),
+        StageRegistry::builtin().holding_requests(),
+        StageRegistry::builtin().holding_requests().stating_hosts(),
     ] {
         assert_eq!(kept(&numbered, host), (false, false), "a number");
     }

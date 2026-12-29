@@ -381,7 +381,7 @@ fn a_canary_and_a_shadow_each_walk_the_lent_ring_by_a_place_of_their_own() {
     document
         .profiles
         .insert("zz-twin".into(), twin.expect("the preset's profile"));
-    document.bindings[0].shadow = Some(ShadowSpec::Profile("zz-twin".into()));
+    document.bindings[0].compare = Some(ShadowSpec::Profile("zz-twin".into()));
     let engine = lender_of(&document);
     let list = pool(3);
     let members = PublishedList::new(Arc::clone(&list));
@@ -507,7 +507,7 @@ fn a_canary_with_a_ring_of_its_own_beside_a_shadow_and_request_match_skips_the_s
     document.profiles.insert("zz-shade".into(), turns);
     let mut fallback = document.bindings[0].clone();
     fallback.canary = None;
-    document.bindings[0].shadow = Some(ShadowSpec::Profile("zz-shade".into()));
+    document.bindings[0].compare = Some(ShadowSpec::Profile("zz-shade".into()));
     document.bindings[0].matcher.prompt_tokens =
         serde_json::from_value(serde_json::json!({ "min": 64 })).ok();
     document.bindings.push(fallback);
