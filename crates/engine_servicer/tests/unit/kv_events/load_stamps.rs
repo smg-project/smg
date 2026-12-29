@@ -582,6 +582,8 @@ async fn a_request_that_ends_is_reported_ahead_of_the_load_tick() {
     let (_live, rx) = broadcast::channel(4);
     let start = tokio::time::Instant::now();
     let mut sub = engine.subscriber(rx);
+    sub.ranks.push(-1);
+    sub.clocks.push(RankClock::new());
     let mut heard = Vec::new();
     let mut hear = async |sub: &mut Subscriber| {
         let batch = next_batch(sub).await;
@@ -779,13 +781,17 @@ async fn a_request_that_ends_behind_its_ranks_sample_is_reported_within_the_gap(
 
 #[tokio::test(start_paused = true)]
 async fn counts_that_fall_at_each_poll_hold_back_no_batch_and_no_failure() {
-    for falling in [0, 1] {
+    for (falling, as_replay) in [(0, false), (1, false), (1, true)] {
         let engine = Counted::new(100, 100);
         let (live, rx) = broadcast::channel(4);
         let mut sub = engine.subscriber(rx);
         replayed(&mut sub, &[(0, 1), (1, 1)]).await;
-        let batch = Arc::new(LiveBatch::new(event(0, 2), 1));
-        let _ = live.send(Live::Batch(batch));
+        if as_replay {
+            sub.replay.push_back(EncodedBatch::new(&event(0, 2)));
+        } else {
+            let batch = Arc::new(LiveBatch::new(event(0, 2), 1));
+            let _ = live.send(Live::Batch(batch));
+        }
         let _ = live.send(Live::Failed("gone".to_string()));
 
         let mut load_only = Vec::new();
@@ -797,7 +803,11 @@ async fn counts_that_fall_at_each_poll_hold_back_no_batch_and_no_failure() {
                 Err(_) => break,
             }
         }
-        assert_eq!(load_only, [true, false, true], "rank {falling} falls");
+        assert_eq!(
+            load_only,
+            [true, false, true],
+            "rank {falling} falls, replay={as_replay}"
+        );
     }
 }
 
@@ -862,6 +872,9 @@ async fn an_unread_write_leaves_a_batchs_own_refresh_with_the_batch() {
     assert!(due_at.is_some());
 
     tokio::time::advance(STAMP_MAX_GAP).await;
+    let asked = engine.asked();
+    assert!(!sub.queue_overdue_refreshes(Some(0)).await);
+    assert_eq!(engine.asked(), asked, "no write, no read");
     engine.runs(1, 6);
     assert!(!sub.queue_overdue_refreshes(Some(0)).await);
     assert!(sub.due.is_empty());
