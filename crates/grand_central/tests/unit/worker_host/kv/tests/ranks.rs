@@ -102,6 +102,35 @@ impl Ranked {
             .admit(self.lower, rank, facts(sequence), &batch([data]))
     }
 
+    /// A batch that shows the relay can rebuild: a snapshot's chunk, or one of its history.
+    fn rebuilt(&self, rank: u16, sequence: u64, hash: i64, chunk: bool) -> BatchOutcome {
+        let sent = KvEventBatch {
+            snapshot: chunk.then(KvSnapshotChunk::default),
+            replayed: !chunk,
+            ..wide(hash, 16)
+        };
+        let facts = BatchFacts {
+            snapshot: chunk.then(SnapshotChunk::default),
+            ..facts(sequence)
+        };
+        self.sink.admit(self.lower, rank, facts, &sent)
+    }
+
+    fn live(&self, rank: u16, sequence: u64, hash: i64) -> BatchOutcome {
+        self.sink
+            .admit(self.lower, rank, facts(sequence), &wide(hash, 16))
+    }
+
+    fn duplicate(&self) -> WorkerId {
+        self.write(rank_facts("http://a:8000#1-again", URL, 1))
+    }
+
+    fn leaves(&self, row: WorkerId) {
+        let objects = &self.host.objects;
+        let revision = objects.read_row(row).expect("the row").revision;
+        assert!(objects.remove(&self.store, row, revision).is_some());
+    }
+
     fn blocks(&self, upper: WorkerId) -> (usize, usize) {
         (
             self.tables.indexed_blocks(self.lower, 0),
@@ -1797,6 +1826,200 @@ fn an_older_feeds_batch_is_refused_ahead_of_the_newer_ones_mark_on_its_row() {
     });
     let size = f.tables.block_size(MODEL);
     assert_eq!(size, Some(16), "nothing learned under the newer feed");
+}
+
+const ANEW: fn(u64) -> BatchOutcome = |received| BatchOutcome::Gap {
+    expected: 0,
+    received,
+};
+
+#[test]
+fn a_late_rank_asks_a_relay_that_sent_a_snapshot_for_another() {
+    let f = Ranked::new();
+    f.sink.resync(f.lower, None, ResyncReason::Snapshot);
+    assert_eq!(f.rebuilt(0, 10, 1, true), BatchOutcome::Applied);
+    assert_eq!(f.rebuilt(1, 10, 2, true), BatchOutcome::Skipped);
+    // A connection that resumes is no new start: what it brought before still counts.
+    f.sink.reconnected(f.lower);
+    let upper = f.upper();
+    assert_eq!(f.live(1, 11, 3), ANEW(11));
+    assert_eq!(f.blocks(upper), (1, 0), "the batch waits for the snapshot");
+
+    f.sink.resync(f.lower, None, ResyncReason::OutOfRange);
+    f.sink.reconnected(f.lower);
+    f.sink.resync(f.lower, None, ResyncReason::Snapshot);
+    for (rank, hash) in [(0, 1), (1, 2), (1, 3)] {
+        let chunk = f.rebuilt(rank, 11, hash, true);
+        assert_eq!(chunk, BatchOutcome::Applied);
+    }
+    assert_eq!(f.live(1, 12, 4), BatchOutcome::Applied);
+    assert_eq!(f.blocks(upper), (1, 3));
+}
+
+#[test]
+fn a_late_rank_asks_a_relay_that_sent_its_history_for_it_again() {
+    let f = Ranked::new();
+    assert_eq!(f.rebuilt(0, 0, 1, false), BatchOutcome::Applied);
+    assert_eq!(f.rebuilt(1, 0, 2, false), BatchOutcome::Skipped);
+    let upper = f.upper();
+    assert_eq!(f.live(1, 1, 3), ANEW(1));
+
+    f.sink.resync(f.lower, None, ResyncReason::OutOfRange);
+    f.sink.reconnected(f.lower);
+    for (rank, sequence, hash) in [(0, 0, 1), (1, 0, 2), (1, 1, 3)] {
+        let again = f.rebuilt(rank, sequence, hash, false);
+        assert_eq!(again, BatchOutcome::Applied);
+    }
+    assert_eq!(f.blocks(upper), (1, 2));
+}
+
+#[test]
+fn a_rank_that_registers_while_its_snapshot_arrives_asks_for_a_whole_one() {
+    let f = Ranked::new();
+    f.sink.resync(f.lower, None, ResyncReason::Snapshot);
+    assert_eq!(f.rebuilt(1, 9, 1, true), BatchOutcome::Skipped);
+    let upper = f.upper();
+    assert_eq!(f.rebuilt(1, 10, 2, true), ANEW(10));
+
+    // What the collector does with a snapshot it leaves unfinished.
+    f.sink
+        .resync(f.lower, None, ResyncReason::SnapshotAbandoned);
+    f.sink.reconnected(f.lower);
+    f.sink.resync(f.lower, None, ResyncReason::Snapshot);
+    for (sequence, hash) in [(9, 1), (10, 2)] {
+        let chunk = f.rebuilt(1, sequence, hash, true);
+        assert_eq!(chunk, BatchOutcome::Applied);
+    }
+    assert_eq!(f.blocks(upper), (0, 2));
+}
+
+#[test]
+fn a_rank_that_stands_in_time_asks_for_nothing() {
+    for chunk in [true, false] {
+        let f = Ranked::new();
+        let upper = f.upper();
+        for round in 0..2 {
+            f.sink.resync(f.lower, None, ResyncReason::Snapshot);
+            for (rank, sequence) in [(0, 0), (1, 0), (1, 1)] {
+                let sent = f.rebuilt(rank, sequence, round * 2 + 1, chunk);
+                assert_eq!(sent, BatchOutcome::Applied, "round {round}");
+            }
+            f.sink.reconnected(f.lower);
+            assert_eq!(f.live(1, 2, round * 2 + 2), BatchOutcome::Applied);
+        }
+        assert_eq!(f.blocks(upper), (1, 2));
+    }
+}
+
+#[test]
+fn a_relay_that_shows_no_rebuild_is_asked_for_nothing() {
+    let f = Ranked::new();
+    assert_eq!(f.live(0, 1, 1), BatchOutcome::Applied);
+    assert_eq!(f.live(1, 1, 2), BatchOutcome::Skipped);
+    // A gap's replay in the middle of a stream is no history from the start.
+    assert_eq!(f.rebuilt(1, 2, 3, false), BatchOutcome::Skipped);
+    let upper = f.upper();
+    assert_eq!(f.live(1, 3, 4), BatchOutcome::Applied);
+    assert_eq!(f.blocks(upper), (1, 1));
+}
+
+#[test]
+fn a_relay_that_answers_with_live_batches_is_asked_once_for_each_start_of_a_lane() {
+    // A relay of several ranks refuses rank 0's cursor. Where rank 0 is silent none is named, and
+    // the ask is taken with no reset between it and the next batch.
+    for refuses in [true, false] {
+        let f = Ranked::new();
+        let mut upper = f.upper();
+        for start in 0..3 {
+            f.sink.resync(f.lower, None, ResyncReason::Snapshot);
+            assert_eq!(f.rebuilt(1, 10, 1, true), BatchOutcome::Applied);
+            f.leaves(upper);
+            upper = f.upper();
+            assert_eq!(f.live(1, 11, 2), ANEW(11), "start {start}");
+            if refuses {
+                f.sink.resync(f.lower, None, ResyncReason::OutOfRange);
+            }
+            f.sink.reconnected(f.lower);
+            for sequence in 12..15 {
+                assert_eq!(f.live(1, sequence, 2), BatchOutcome::Applied);
+            }
+            // No batch since that ask has shown that the relay still can.
+            f.leaves(upper);
+            upper = f.upper();
+            assert_eq!(f.live(1, 15, 3), BatchOutcome::Applied);
+        }
+    }
+}
+
+#[test]
+fn a_duplicate_that_becomes_the_routed_row_asks_for_its_blocks() {
+    let f = Ranked::new();
+    let (upper, duplicate) = (f.upper(), f.duplicate());
+    f.sink.resync(f.lower, None, ResyncReason::Snapshot);
+    assert_eq!(f.rebuilt(1, 10, 1, true), BatchOutcome::Applied);
+    f.sink.reconnected(f.lower);
+    assert_eq!(f.live(1, 11, 2), BatchOutcome::Applied);
+    f.leaves(upper);
+    assert_eq!(f.live(1, 12, 3), ANEW(12));
+    f.sink.resync(f.lower, None, ResyncReason::Snapshot);
+    assert_eq!(f.rebuilt(1, 12, 1, true), BatchOutcome::Applied);
+    assert_eq!(f.blocks(duplicate), (0, 1));
+}
+
+#[test]
+fn a_row_stated_again_beside_a_duplicate_keeps_its_blocks_and_asks_for_nothing() {
+    let f = Ranked::new();
+    let (upper, duplicate) = (f.upper(), f.duplicate());
+    f.sink.resync(f.lower, None, ResyncReason::Snapshot);
+    assert_eq!(f.rebuilt(1, 10, 1, true), BatchOutcome::Applied);
+    let mut stated = rank_facts(UPPER, URL, 1);
+    stated.labels.insert("zone".into(), "a".into());
+    assert_eq!(f.write(stated), upper);
+    assert_eq!(f.live(1, 11, 2), BatchOutcome::Applied);
+    assert_eq!((f.blocks(upper), f.blocks(duplicate)), ((0, 2), (0, 0)));
+}
+
+#[test]
+fn a_lane_laid_anew_under_a_stream_asks_for_its_blocks() {
+    let f = Ranked::new();
+    let upper = f.upper();
+    for (rank, row) in [(0, f.lower), (1, upper)] {
+        f.sink.resync(f.lower, None, ResyncReason::Snapshot);
+        for rank in [0, 1] {
+            let chunk = f.rebuilt(rank, 10, 1, true);
+            assert_eq!(chunk, BatchOutcome::Applied);
+        }
+        f.tables.free_lane(row);
+        f.tables.member(&f.host.objects.read_row(row).expect("it"));
+        assert_eq!(f.live(rank, 11, 2), ANEW(11));
+        let read = f.sink.cursor(f.lower, rank);
+        assert_eq!(read, None, "rank 0 resumes from no place");
+    }
+}
+
+#[test]
+fn a_row_taken_from_another_stream_asks_for_its_blocks() {
+    let f = Ranked::new();
+    let other = f.other(OTHER);
+    let upper = f.write(rank_facts(UPPER, OTHER, 1));
+    let sent = f.sink.admit(other, 1, facts(20), &wide(9, 16));
+    assert_eq!(sent, BatchOutcome::Applied);
+    f.sink.resync(f.lower, None, ResyncReason::Snapshot);
+    assert_eq!(f.rebuilt(1, 10, 1, true), BatchOutcome::Skipped);
+    assert_eq!(f.write(rank_facts(UPPER, URL, 1)), upper);
+    assert_eq!(f.live(1, 11, 2), ANEW(11));
+}
+
+#[test]
+fn a_newer_feed_does_not_ask_for_what_an_older_one_brought() {
+    let f = Ranked::new();
+    f.sink.resync(f.lower, None, ResyncReason::Snapshot);
+    assert_eq!(f.rebuilt(1, 10, 1, true), BatchOutcome::Skipped);
+    let upper = f.upper();
+    let new = f.feed_at(URL);
+    let outcome = new.admit(f.lower, 1, facts(11), &wide(2, 16));
+    assert_eq!(outcome, BatchOutcome::Applied);
+    assert_eq!(f.blocks(upper), (0, 1));
 }
 
 #[test]

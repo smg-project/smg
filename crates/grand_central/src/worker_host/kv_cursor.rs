@@ -129,6 +129,11 @@ impl RankCursor {
             .map_or(0, |(expected, received)| received - expected)
     }
 
+    /// Whether the next batch is the rank's first here, or the first since a reset.
+    pub fn unplaced(&self) -> bool {
+        self.applied.is_none()
+    }
+
     pub fn reset_sequence(&mut self) {
         *self = Self {
             incarnation: self.incarnation,

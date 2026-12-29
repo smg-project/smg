@@ -313,6 +313,26 @@ impl PartitionBed {
             .ok_or("subscribe channel closed unexpectedly")
     }
 
+    /// The row of rank 1 of the bed's engine.
+    fn upper(&self) -> Option<WorkerId> {
+        let facts = WorkerFacts {
+            key: format!("{WORKER_URL}#1"),
+            engine: WORKER_URL.to_owned(),
+            incarnation: 1,
+            models: vec![MODEL.to_owned()],
+            wire_modes: WireModes::GRPC,
+            dp_rank: 1,
+            dp_size: 2,
+            signals: Signals {
+                events: true,
+                ..Signals::default()
+            },
+            ..WorkerFacts::default()
+        };
+        let written = self.objects.upsert(&self.store, facts, Registrant::Control);
+        written.map(|written| written.id())
+    }
+
     fn move_row(&self, url: &str) {
         let mut cut = self.objects.checkpoint(&self.store);
         for row in cut.rows.iter_mut().filter(|row| row.id == self.row) {
@@ -991,6 +1011,134 @@ async fn publisher_incarnation_resumes_on_match_and_clears_old_life_on_restart()
     tokio::join!(biased; feed.run(stopped), driver);
 }
 
+fn of_rank(rank: i32, sent: KvEventBatch) -> KvEventBatch {
+    KvEventBatch {
+        dp_rank: Some(rank),
+        publisher_incarnation: 77,
+        ..sent
+    }
+}
+
+/// A relay of two ranks: rank 1's row registers behind the snapshot of its first stream, and the
+/// relay refuses the cursor the collector then names, as it does where it follows several ranks.
+async fn asked_by_a_late_rank(
+    bed: &mut PartitionBed,
+) -> Result<(WorkerId, PendingSubscribe), &'static str> {
+    let first = bed.next_subscribe().await?;
+    let sent = first.open_stream();
+    for rank in [1, 0] {
+        let chunk = two_ranks_chunk(1 - rank, 10);
+        sent.send(Ok(of_rank(rank, chunk))).map_err(|_| "send")?;
+    }
+    bed.wait_applied(10).await;
+    let upper = bed.upper().ok_or("rank 1's row")?;
+    let next = live_batch(11, vec![stored_event(None, vec![kv_block(9, 9)])]);
+    sent.send(Ok(of_rank(1, next))).map_err(|_| "send")?;
+    let refused = bed.next_subscribe().await?;
+    assert_eq!((refused.start_seq, refused.publisher_incarnation), (10, 77));
+    refused.refuse(Status::out_of_range("a cursor names one rank's sequence"));
+    let anew = bed.next_subscribe().await?;
+    assert_eq!((anew.start_seq, anew.publisher_incarnation), (0, 0));
+    Ok((upper, anew))
+}
+
+fn two_ranks_chunk(index: i32, sequence: u64) -> KvEventBatch {
+    let chunk = KvSnapshotChunk {
+        index: index.unsigned_abs(),
+        count: 2,
+        blocks: 2,
+        unknown_before: 0,
+    };
+    let id = index.unsigned_abs() + 1;
+    let stored = stored_event(None, vec![kv_block(i64::from(id), id)]);
+    snapshot_batch(sequence, chunk, vec![stored])
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_rank_that_registers_late_gets_its_engines_earlier_blocks() {
+    let (feed, mut bed) = PartitionBed::new().expect("partition bed");
+    bed.tell(&feed, WORKER_URL).await.expect("the worker");
+    let asked = asked_by_a_late_rank(&mut bed).await;
+    let (upper, anew) = asked.expect("the late rank's ask");
+    let sent = anew.open_stream();
+    for rank in [1, 0] {
+        let chunk = two_ranks_chunk(1 - rank, 11);
+        sent.send(Ok(of_rank(rank, chunk))).expect("send");
+    }
+    let next = live_batch(12, vec![stored_event(None, vec![kv_block(3, 3)])]);
+    sent.send(Ok(of_rank(1, next))).expect("send");
+    let last = live_batch(12, vec![stored_event(None, vec![kv_block(4, 4)])]);
+    sent.send(Ok(of_rank(0, last))).expect("send");
+    bed.wait_applied(12).await;
+    assert_eq!(bed.tables.indexed_blocks(bed.row, 0), 2);
+    assert_eq!(bed.tables.indexed_blocks(upper, 1), 2);
+    let before = bed.tables.overlaps(MODEL, &[content_hash(1).0]);
+    assert_eq!(before, [(upper, 1)], "stored before the rank registered");
+    assert!(bed.subscribes.try_recv().is_err(), "one ask");
+    feed.collector().stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_relay_that_never_rebuilds_is_asked_once_by_a_late_rank() {
+    let (feed, mut bed) = PartitionBed::new().expect("partition bed");
+    bed.tell(&feed, WORKER_URL).await.expect("the worker");
+    let asked = asked_by_a_late_rank(&mut bed).await;
+    let (upper, anew) = asked.expect("the late rank's ask");
+    let sent = anew.open_stream();
+    for sequence in 12..40_u32 {
+        for (rank, id) in [(1, sequence * 2), (0, sequence * 2 + 1)] {
+            let stored = stored_event(None, vec![kv_block(i64::from(id), id)]);
+            let live = live_batch(u64::from(sequence), vec![stored]);
+            sent.send(Ok(of_rank(rank, live))).expect("send");
+        }
+    }
+    bed.wait_applied(39).await;
+    assert_eq!(bed.tables.indexed_blocks(bed.row, 0), 28);
+    assert_eq!(bed.tables.indexed_blocks(upper, 1), 28);
+    tokio::time::advance(RECONNECT_CAP).await;
+    assert!(bed.subscribes.try_recv().is_err(), "one ask");
+    feed.collector().stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_lane_laid_anew_is_asked_for_once_whatever_the_relay_answers() {
+    for rebuilds in [true, false] {
+        let (feed, mut bed) = PartitionBed::new().expect("partition bed");
+        let batch = |sequence: u32, replayed| {
+            let stored = stored_event(None, vec![kv_block(i64::from(sequence) + 1, sequence + 1)]);
+            let sent = live_batch(u64::from(sequence), vec![stored]);
+            Ok(of_rank(0, KvEventBatch { replayed, ..sent }))
+        };
+        bed.tell(&feed, WORKER_URL).await.expect("the worker");
+        let first = bed.next_subscribe().await.expect("the first stream");
+        let sent = first.open_stream();
+        for sequence in 0..3 {
+            sent.send(batch(sequence, true)).expect("send");
+        }
+        bed.wait_applied(2).await;
+
+        let row = bed.objects.read_row(bed.row).expect("the row");
+        bed.tables.free_lane(bed.row);
+        bed.tables.member(&row);
+        sent.send(batch(3, false)).expect("send");
+        let anew = bed.next_subscribe().await.expect("the lane's ask");
+        assert_eq!((anew.start_seq, anew.publisher_incarnation), (0, 77));
+        let sent = anew.open_stream();
+        for sequence in if rebuilds { 0..4 } else { 4..4 } {
+            sent.send(batch(sequence, true)).expect("send");
+        }
+        for sequence in 4..8 {
+            sent.send(batch(sequence, false)).expect("send");
+        }
+        bed.wait_applied(7).await;
+        let blocks = if rebuilds { 8 } else { 4 };
+        assert_eq!(bed.tables.indexed_blocks(bed.row, 0), blocks);
+        tokio::time::advance(RECONNECT_CAP).await;
+        assert!(bed.subscribes.try_recv().is_err(), "one ask");
+        feed.collector().stop().await;
+    }
+}
+
 const MOVED_URL: &str = "grpc://127.0.0.1:41002";
 
 #[tokio::test(start_paused = true)]
@@ -1013,11 +1161,14 @@ async fn an_engine_that_moves_inside_a_snapshot_is_asked_for_a_whole_one() {
     old.send(sent(0)).expect("send");
     bed.wait_applied(9).await;
 
-    // The move empties the row; the old stream's last chunk is the first batch it gets.
+    // The move empties the row, so the old stream asks again; what it then gets lands in the row.
     bed.move_row(MOVED_URL);
     old.send(sent(1)).expect("send");
-    bed.wait_applied(10).await;
-    bed.assert_lane_state(10, 1, false);
+    let again = bed.next_subscribe().await.expect("the old stream again");
+    let old = again.open_stream();
+    old.send(sent(0)).expect("send");
+    bed.wait_applied(9).await;
+    bed.assert_lane_state(9, 1, false);
 
     bed.tell(&feed, MOVED_URL).await.expect("the moved worker");
     let second = bed.next_subscribe().await.expect("the second stream");

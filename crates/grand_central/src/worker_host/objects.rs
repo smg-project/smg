@@ -228,8 +228,12 @@ impl Held {
     /// The caller reports the refusal after it lets the `held` lock go.
     #[must_use]
     fn state(&mut self, row: &WorkerRow) -> Option<Refusal> {
-        self.unrank(row.id);
-        self.rank(row.id, &row.facts);
+        // A row stated again in place keeps its place: the first of its rank gets the rank's events.
+        let ranked = self.ranks.get(dial_address(&row.facts));
+        if !ranked.is_some_and(|rows| rows.contains(&(row.facts.dp_rank, row.id))) {
+            self.unrank(row.id);
+            self.rank(row.id, &row.facts);
+        }
         self.tables.as_ref()?.member(row)
     }
 

@@ -3,7 +3,7 @@ use std::sync::mpsc;
 use smg_worker::{
     common_proto::{
         KvBlock, KvBlocksRemoved, KvBlocksStored, KvCacheCleared, KvCacheEvent, KvCacheLocality,
-        KvCacheTier,
+        KvCacheTier, KvSnapshotChunk,
     },
     identity::builder::BasicWorkerBuilder,
     kv_events::port::SnapshotChunk,

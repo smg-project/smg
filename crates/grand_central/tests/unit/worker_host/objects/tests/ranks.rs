@@ -47,6 +47,27 @@ fn an_engines_ranks_stand_under_an_address_that_ends_in_a_slash() {
 }
 
 #[test]
+fn a_row_stated_again_keeps_its_place_and_a_moved_one_gives_it_up() {
+    let replica = Replica::new();
+    let lower = replica.write(rank_facts(A, C, 0));
+    let first = replica.write(rank_facts(B, C, 1));
+    let second = replica.write(rank_facts(D, C, 1));
+    let labels = BTreeMap::from([("tier".to_string(), "gold".to_string())]);
+    let stated = WorkerFacts {
+        labels,
+        ..rank_facts(B, C, 1)
+    };
+    let objects = &replica.objects;
+    assert_eq!(replica.write(stated), first);
+    assert_eq!(objects.rank_row(lower, 1), Some(first));
+
+    assert_eq!(replica.write(rank_facts(B, C, 2)), first);
+    assert_eq!(objects.rank_row(lower, 1), Some(second));
+    assert_eq!(objects.rank_row(lower, 2), Some(first));
+    assert_eq!(objects.rank_rows(lower).len(), 3, "each row once");
+}
+
+#[test]
 fn a_rank_row_that_leaves_is_answered_no_longer() {
     let replica = Replica::new();
     let lower = replica.write(rank_facts(A, C, 0));

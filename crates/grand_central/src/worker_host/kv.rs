@@ -14,7 +14,7 @@ use std::{
 
 use arc_swap::ArcSwap;
 use parking_lot::{Condvar, Mutex};
-use rustc_hash::{FxBuildHasher, FxHashMap};
+use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet};
 #[cfg(test)]
 use smg_worker::kv_events::apply::apply_counted;
 use smg_worker::{
@@ -310,6 +310,36 @@ struct Feed {
     /// until then. Steady-state stores skip the `sizes`, `feeds` and `tables` locks on it.
     learned_size: AtomicU64,
     has_other_ranks: AtomicBool,
+    /// A lane's lock may be held here; nothing else is locked under it.
+    brought: Mutex<Brought>,
+}
+
+/// What a feed's stream has brought since it last began from zero. The stream's own task alone
+/// writes it, so a row that registers, moves or leaves has nothing to keep true here.
+#[derive(Default)]
+struct Brought {
+    ranks: FxHashSet<u16>,
+    /// The relay sent a snapshot or its history: it can bring every block again.
+    rebuilds: bool,
+}
+
+impl Brought {
+    /// Notes a batch that no lane took, or a lane's first. `false` where the rank's batches before
+    /// it can be brought again.
+    fn note(&mut self, rank: u16, batch: &KvEventBatch) -> bool {
+        let first = self.ranks.insert(rank);
+        self.rebuilds |= batch.snapshot.is_some() || (first && batch.replayed);
+        first || !self.rebuilds
+    }
+
+    /// Whether a lane starts with this batch. A refusal forgets all, so the rank's next one does.
+    fn starts_lane(&mut self, rank: u16, batch: &KvEventBatch) -> bool {
+        let starts = self.note(rank, batch);
+        if !starts {
+            *self = Self::default();
+        }
+        starts
+    }
 }
 
 impl KvAdapter {
@@ -642,6 +672,7 @@ impl KvAdapter {
             generation,
             learned_size: AtomicU64::new(0),
             has_other_ranks: AtomicBool::new(has_other_ranks),
+            brought: Mutex::default(),
         };
         feeds.insert(row, Arc::new(feed));
         self.feeds_view.store(Arc::new(feeds.clone()));
@@ -741,6 +772,7 @@ impl KvAdapter {
         let facts = AdmitFacts {
             batch: facts,
             clears_cache,
+            starts_lane: &|| feed.brought.lock().starts_lane(rank, batch),
         };
         let mut record = None;
         let mut stats = None;
@@ -857,24 +889,16 @@ impl KvAdapter {
         }
         outcome
     }
-}
 
-impl KvEventSink for KvAdapter {
-    type Batch = KvEventBatch;
-    type Id = WorkerId;
-
-    fn admit(
+    fn admit_from(
         &self,
+        feed: &Arc<Feed>,
         id: WorkerId,
         rank: u16,
         facts: BatchFacts,
         batch: &KvEventBatch,
     ) -> BatchOutcome {
         let Some(row) = self.routed(id, rank) else {
-            return BatchOutcome::Skipped;
-        };
-        let feeds = self.feeds_view.load();
-        let Some(feed) = feeds.get(&id).filter(|feed| self.stands(feed)) else {
             return BatchOutcome::Skipped;
         };
         let written = self.written_view.load();
@@ -890,6 +914,29 @@ impl KvEventSink for KvAdapter {
             return BatchOutcome::Skipped;
         };
         self.admit_under_ref(id, (row, rank), feed, &applied, facts, batch)
+    }
+}
+
+impl KvEventSink for KvAdapter {
+    type Batch = KvEventBatch;
+    type Id = WorkerId;
+
+    fn admit(
+        &self,
+        id: WorkerId,
+        rank: u16,
+        facts: BatchFacts,
+        batch: &KvEventBatch,
+    ) -> BatchOutcome {
+        let feeds = self.feeds_view.load();
+        let Some(feed) = feeds.get(&id).filter(|feed| self.stands(feed)) else {
+            return BatchOutcome::Skipped;
+        };
+        let outcome = self.admit_from(feed, id, rank, facts, batch);
+        if outcome == BatchOutcome::Skipped {
+            feed.brought.lock().note(rank, batch);
+        }
+        outcome
     }
 
     fn reconnected(&self, id: WorkerId) {
@@ -929,6 +976,9 @@ impl KvEventSink for KvAdapter {
             // Hold each row's state lock through `tables.resync` so a delayed reset cannot consume
             // a pending gap written by another stream that claimed the row in between.
             None => {
+                if let Some(feed) = &feed {
+                    *feed.brought.lock() = Brought::default();
+                }
                 for (row, applied) in self.written_by(id) {
                     let locked = applied.state.lock();
                     if self.closed(&locked) {

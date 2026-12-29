@@ -134,9 +134,11 @@ impl Drop for Lent<'_> {
 }
 
 #[derive(Clone, Copy)]
-pub(super) struct AdmitFacts {
+pub(super) struct AdmitFacts<'a> {
     pub(super) batch: BatchFacts,
     pub(super) clears_cache: bool,
+    /// Asked under the lane's lock where the lane has no position; `false` leaves it without one.
+    pub(super) starts_lane: &'a dyn Fn() -> bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -614,6 +616,7 @@ impl KvTables {
         let facts = AdmitFacts {
             batch: facts,
             clears_cache: facts.clears,
+            starts_lane: &|| true,
         };
         self.admit_noted_cached(id, rank, &mut None, facts, body).0
     }
@@ -630,6 +633,7 @@ impl KvTables {
         let facts = AdmitFacts {
             batch: facts,
             clears_cache: facts.clears,
+            starts_lane: &|| true,
         };
         self.admit_noted_cached(id, rank, cached, facts, body).0
     }
@@ -640,7 +644,7 @@ impl KvTables {
         id: WorkerId,
         rank: u16,
         cached: &mut Option<CachedLane>,
-        facts: AdmitFacts,
+        facts: AdmitFacts<'_>,
         body: &mut dyn FnMut(&mut LaneWriter<'_>),
     ) -> (BatchOutcome, AdmitNote) {
         if let Some(entry) = cached.as_ref().filter(|entry| entry.rank == rank) {
@@ -683,7 +687,7 @@ impl KvTables {
     fn admit_locked(
         &self,
         lane: &mut Lane,
-        facts: AdmitFacts,
+        facts: AdmitFacts<'_>,
         body: &mut dyn FnMut(&mut LaneWriter<'_>),
     ) -> (BatchOutcome, AdmitNote) {
         let Lane {
@@ -695,6 +699,12 @@ impl KvTables {
         let Some(held) = held else {
             return (BatchOutcome::Skipped, AdmitNote::default());
         };
+        if cursor.unplaced() && !(facts.starts_lane)() {
+            let received = facts.batch.sequence;
+            let expected = 0;
+            let anew = BatchOutcome::Gap { expected, received };
+            return (anew, AdmitNote::default());
+        }
         *heard = true;
         let note = match admitted_with(cursor, held, facts.batch, facts.clears_cache) {
             Ok(note) => note,
