@@ -1777,7 +1777,7 @@ mod tests {
         let (tx, rx) = mpsc::unbounded::<std::io::Result<&'static [u8]>>();
         tx.unbounded_send(Ok(tok_a.as_bytes())).unwrap();
         let origin = Instant::now();
-        let (sse, ()) = tokio::join!(read_decode_sse(rx), async move {
+        let (sse, ()) = tokio::join!(biased; read_decode_sse(rx), async move {
             tokio::time::advance(Duration::from_millis(15)).await;
             tx.unbounded_send(Ok(tok_b.as_bytes())).unwrap();
             tx.unbounded_send(Ok(done.as_bytes())).unwrap();
@@ -1815,6 +1815,7 @@ mod tests {
         let (tx, rx) = mpsc::unbounded::<std::io::Result<&'static [u8]>>();
         tx.unbounded_send(Ok(tok_a.as_bytes())).unwrap();
         let (sse, ()) = tokio::join!(
+            biased;
             read_decode_sse_with_window(rx, Duration::ZERO),
             async move {
                 tx.unbounded_send(Ok(tok_b.as_bytes())).unwrap();
@@ -1835,7 +1836,7 @@ mod tests {
 
         let (tx, rx) = mpsc::unbounded::<std::io::Result<&'static [u8]>>();
         tx.unbounded_send(Ok(tok_a.as_bytes())).unwrap();
-        let (sse, ()) = tokio::join!(read_decode_sse_with_window(rx, Duration::MAX), async move {
+        let (sse, ()) = tokio::join!(biased; read_decode_sse_with_window(rx, Duration::MAX), async move {
             tx.unbounded_send(Ok(tok_b.as_bytes())).unwrap();
             tx.unbounded_send(Ok(done.as_bytes())).unwrap();
             drop(tx);
@@ -1863,7 +1864,7 @@ mod tests {
         let (tx, rx) = mpsc::unbounded::<std::io::Result<&'static [u8]>>();
         tx.unbounded_send(Ok(role_only.as_bytes())).unwrap();
         let started = Instant::now();
-        let (sse, ()) = tokio::join!(read_prefill_sse(rx), async move {
+        let (sse, ()) = tokio::join!(biased; read_prefill_sse(rx), async move {
             tokio::time::advance(Duration::from_millis(20)).await;
             tx.unbounded_send(Ok(tok_a.as_bytes())).unwrap();
             tx.unbounded_send(Ok(done.as_bytes())).unwrap();
@@ -1995,16 +1996,10 @@ mod tests {
             let mut next_at = origin;
             for i in 0..10usize {
                 if i > 0 {
-                    let delay = if i == 3 {
-                        Duration::from_millis(70)
-                    } else {
-                        Duration::from_millis(20)
-                    };
+                    next_at += Duration::from_millis(20);
                     if i == 3 {
-                        tokio::time::sleep(delay).await;
-                        next_at += Duration::from_millis(20);
+                        tokio::time::sleep(Duration::from_millis(70)).await;
                     } else {
-                        next_at += delay;
                         tokio::time::sleep_until(next_at).await;
                     }
                 }
@@ -2018,6 +2013,43 @@ mod tests {
             .unwrap();
         });
         let stalled = sse.expect("stalled").finish_decode(origin).expect("sample");
+        assert_eq!(
+            stalled.bursts,
+            vec![
+                DecodeBurst {
+                    time_ms: 0.0,
+                    visible_events: 1,
+                },
+                DecodeBurst {
+                    time_ms: 20.0,
+                    visible_events: 1,
+                },
+                DecodeBurst {
+                    time_ms: 40.0,
+                    visible_events: 1,
+                },
+                DecodeBurst {
+                    time_ms: 110.0,
+                    visible_events: 3,
+                },
+                DecodeBurst {
+                    time_ms: 120.0,
+                    visible_events: 1,
+                },
+                DecodeBurst {
+                    time_ms: 140.0,
+                    visible_events: 1,
+                },
+                DecodeBurst {
+                    time_ms: 160.0,
+                    visible_events: 1,
+                },
+                DecodeBurst {
+                    time_ms: 180.0,
+                    visible_events: 1,
+                },
+            ]
+        );
         let stalled_ms = decode_step_ms(&[stalled]).expect("stalled step");
         assert!(
             (stalled_ms - 20.0).abs() < 1e-9,
@@ -2029,6 +2061,7 @@ mod tests {
     async fn paused_decode_reader_enforces_exact_burst_join_window_boundary() {
         let tok_a = "data: {\"choices\":[{\"delta\":{\"content\":\"a\"}}]}\n\n";
         let tok_b = "data: {\"choices\":[{\"delta\":{\"content\":\"b\"}}]}\n\n";
+        let tok_c = "data: {\"choices\":[{\"delta\":{\"content\":\"c\"}}]}\n\n";
         let done =
             "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":16,\"completion_tokens\":2}}\n\n\
              data: [DONE]\n\n";
@@ -2036,7 +2069,7 @@ mod tests {
         let (tx, rx) = mpsc::unbounded::<std::io::Result<&'static [u8]>>();
         tx.unbounded_send(Ok(tok_a.as_bytes())).unwrap();
         let origin = Instant::now();
-        let (sse, ()) = tokio::join!(read_decode_sse(rx), async move {
+        let (sse, ()) = tokio::join!(biased; read_decode_sse(rx), async move {
             tx.unbounded_send(Ok(tok_b.as_bytes())).unwrap();
             tx.unbounded_send(Ok(done.as_bytes())).unwrap();
             drop(tx);
@@ -2056,7 +2089,7 @@ mod tests {
         let (tx, rx) = mpsc::unbounded::<std::io::Result<&'static [u8]>>();
         tx.unbounded_send(Ok(tok_a.as_bytes())).unwrap();
         let origin = Instant::now();
-        let (sse, ()) = tokio::join!(read_decode_sse(rx), async move {
+        let (sse, ()) = tokio::join!(biased; read_decode_sse(rx), async move {
             tx.unbounded_send(Ok(tok_b.as_bytes())).unwrap();
             tx.unbounded_send(Ok(done.as_bytes())).unwrap();
             drop(tx);
@@ -2077,6 +2110,33 @@ mod tests {
             ],
             "chunk ready at exact BURST_JOIN_WINDOW must start a new burst: {:?}",
             at_edge.bursts
+        );
+
+        let (tx, rx) = mpsc::unbounded::<std::io::Result<&'static [u8]>>();
+        tx.unbounded_send(Ok(tok_a.as_bytes())).unwrap();
+        let origin = Instant::now();
+        let (sse, ()) = tokio::join!(biased; read_decode_sse(rx), async move {
+            tx.unbounded_send(Ok(tok_b.as_bytes())).unwrap();
+            tokio::time::advance(Duration::from_micros(600)).await;
+            tx.unbounded_send(Ok(tok_c.as_bytes())).unwrap();
+            tokio::time::advance(Duration::from_micros(600)).await;
+            tx.unbounded_send(Ok(done.as_bytes())).unwrap();
+        });
+        let chained = sse.expect("chained").finish_decode(origin).expect("sample");
+        assert_eq!(
+            chained.bursts,
+            vec![
+                DecodeBurst {
+                    time_ms: 0.0,
+                    visible_events: 2,
+                },
+                DecodeBurst {
+                    time_ms: 1.2,
+                    visible_events: 1,
+                },
+            ],
+            "BURST_JOIN_WINDOW must be measured from burst start, not latest join: {:?}",
+            chained.bursts
         );
     }
 
@@ -2130,8 +2190,12 @@ mod tests {
             tx.unbounded_send(Ok(role_only.as_bytes())).unwrap();
             tokio::time::sleep(Duration::from_millis(300)).await;
             tx.unbounded_send(Ok(
-                b"data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n\
-                  data: {\"choices\":[],\"usage\":{\"prompt_tokens\":32,\"completion_tokens\":1}}\n\n\
+                b"data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+            ))
+            .unwrap();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            tx.unbounded_send(Ok(
+                b"data: {\"choices\":[],\"usage\":{\"prompt_tokens\":32,\"completion_tokens\":1}}\n\n\
                   data: [DONE]\n\n",
             ))
             .unwrap();
@@ -2213,14 +2277,14 @@ mod tests {
               data: [DONE]\n\n",
         )
         .expect("feed outside runtime");
-        let (usage, ttft_ms) = sse.finish(started).expect("finish outside runtime");
+        let (usage, _) = sse.finish(started).expect("finish outside runtime");
         assert_eq!(usage, Some((16, 0)));
-        assert!(ttft_ms.is_finite() && ttft_ms >= 0.0, "ttft={ttft_ms}");
 
         let origin = Instant::now();
         let mut dec = SseStream::default();
         dec.feed_bytes(b"data: {\"choices\":[{\"delta\":{\"content\":\"a\"}}]}\n\n")
             .expect("feed burst 1");
+        std::thread::sleep(Duration::from_millis(2));
         dec.feed_bytes(
             b"data: {\"choices\":[{\"delta\":{\"content\":\"b\"}}]}\n\ndata: [DONE]\n\n",
         )
@@ -2229,10 +2293,11 @@ mod tests {
             .finish_decode(origin)
             .expect("finish_decode outside runtime");
         assert_eq!(sample.bursts.len(), 2);
-        assert!(sample
-            .bursts
-            .iter()
-            .all(|b| b.time_ms.is_finite() && b.time_ms >= 0.0));
+        assert!(
+            sample.bursts[1].time_ms - sample.bursts[0].time_ms >= 2.0,
+            "clock outside the runtime did not advance: {:?}",
+            sample.bursts
+        );
     }
 
     #[tokio::test]
