@@ -56,8 +56,8 @@ pub(crate) struct SendSize(u32);
 
 impl SendSize {
     const ESTIMATE: u32 = 1 << 31;
-    const AHEAD: u32 = 1 << 30;
-    const MOST: u32 = Self::AHEAD - 1;
+    const EARLY: u32 = 1 << 30;
+    const MOST: u32 = Self::EARLY - 1;
 
     /// One of no tokens stated no size: it is held as an estimate of none.
     pub(crate) const fn stated(tokens: u32) -> Self {
@@ -89,12 +89,12 @@ impl SendSize {
     }
 
     /// The worker cannot hold such a send yet, so no estimate of its queue does.
-    pub(crate) const fn ahead(self) -> Self {
-        Self(self.0 | Self::AHEAD)
+    pub(crate) const fn early(self) -> Self {
+        Self(self.0 | Self::EARLY)
     }
 
-    const fn is_ahead(self) -> bool {
-        self.0 & Self::AHEAD != 0
+    const fn is_early(self) -> bool {
+        self.0 & Self::EARLY != 0
     }
 
     /// Of `tokens`, as sized and as early as this one.
@@ -220,7 +220,7 @@ struct Fold {
     estimates: u64,
     sends: u32,
     unsized_sends: u16,
-    ahead: bool,
+    early: bool,
 }
 
 impl Fold {
@@ -236,7 +236,7 @@ impl Fold {
         self.unsized_sends = self
             .unsized_sends
             .wrapping_add(u16::from(size.is_unsized()));
-        self.ahead |= size.is_ahead();
+        self.early |= size.is_early();
     }
 }
 
@@ -616,7 +616,7 @@ impl RankCredit {
         rel: u64,
         hi: u64,
         cap: u64,
-        counts_ahead: bool,
+        counts_early: bool,
     ) -> (DispatchCounts, u64) {
         if self.reaches(rel) {
             self.release_through(rel);
@@ -634,13 +634,13 @@ impl RankCredit {
         if counts.tokens == 0 {
             return (counts, 0);
         }
-        let holds = |at_micros: u64, ahead: bool| at_micros <= hi && (counts_ahead || !ahead);
+        let holds = |at_micros: u64, early: bool| at_micros <= hi && (counts_early || !early);
         let (mut eligible, mut all_folds_eligible) = (0u64, true);
         if !self.folds_idle() {
             let folds = self.folds.lock();
             for fold in [folds.first, folds.second] {
                 if fold.stands() {
-                    if holds(fold.newest_micros, fold.ahead) {
+                    if holds(fold.newest_micros, fold.early) {
                         eligible =
                             eligible.saturating_add(fold.tokens.saturating_add(fold.estimates));
                     } else {
@@ -650,7 +650,7 @@ impl RankCredit {
             }
         }
         let mut sends = held_lanes.iter().flat_map(|lane| &lane.0);
-        let all_lanes_eligible = sends.all(|&(at, size)| holds(at, size.is_ahead()));
+        let all_lanes_eligible = sends.all(|&(at, size)| holds(at, size.is_early()));
         if all_folds_eligible && all_lanes_eligible {
             return (counts, counts.tokens.min(cap));
         }
@@ -660,7 +660,7 @@ impl RankCredit {
                     if at_micros > hi {
                         break;
                     }
-                    if holds(at_micros, size.is_ahead()) {
+                    if holds(at_micros, size.is_early()) {
                         eligible = eligible.saturating_add(u64::from(size.read()));
                     }
                     if eligible >= cap {

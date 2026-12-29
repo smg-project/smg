@@ -317,8 +317,8 @@ fn a_decode_over_what_a_count_holds_frees_what_it_counts() {
         );
         let listed = listed.expect("listed");
         let sent = start + Duration::from_secs(1);
-        room.send(&tally, 0, 1 << 31, sent);
-        load_limits.sent_listed(&listed, Side::Decode, Some((1 << 31, 0)));
+        room.send(&tally, 0, 1 << 30, sent);
+        load_limits.sent_listed(&listed, Side::Decode, Some((1 << 30, 0)));
         assert_eq!(load_limits.frees(&listed, 1), [1, (1 << 30) - 1, 0]);
         if restated {
             admitted.swept(&room.clock, sent);

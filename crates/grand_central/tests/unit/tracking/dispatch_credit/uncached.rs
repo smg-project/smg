@@ -364,7 +364,7 @@ fn an_unleased_holding_send_under_a_report_only_load_limit_ends_by_remainder() {
 /// The worker caches 1,000 of the 4,000 tokens sent to it, 5 ms before its estimate arrives.
 #[cfg(feature = "in-process")]
 #[test]
-fn the_uncached_part_of_a_send_counted_ahead_is_in_no_estimate() {
+fn the_uncached_part_of_a_send_counted_early_is_in_no_estimate() {
     use crate::{
         stages::cost_terms::{Coefficients, CostTerm, LoadField},
         tracking::dispatch_credit::SentSettings,

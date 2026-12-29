@@ -298,7 +298,7 @@ fn a_read_is_as_long_as_the_dispatches_it_counts_folded_or_not() {
             estimates: 0,
             sends: 2,
             unsized_sends: 0,
-            ahead: false,
+            early: false,
         },
         ..Folds::default()
     };
@@ -374,7 +374,7 @@ fn a_stated_size_of_no_tokens_is_held_as_a_send_of_no_stated_size() {
 #[test]
 fn a_size_at_the_marks_bit_is_held_under_it_and_in_its_own_word() {
     const MOST: u64 = (1 << 30) - 1;
-    for size in [1u32 << 31, u32::MAX] {
+    for size in [1u32 << 30, 1 << 31, u32::MAX] {
         let row = RankCredit::default();
         row.record(1, SendSize::stated(size));
         assert_eq!(row.words_for_test(), (MOST, 1, 0, 0), "stated {size}");
@@ -1467,16 +1467,16 @@ fn counts_reconciling_single_handles_empty_o1_prefix_folds_and_under_lock_releas
 
 #[cfg(feature = "in-process")]
 #[test]
-fn an_estimate_holds_no_token_of_a_send_counted_ahead_unless_the_reader_dates_it() {
+fn an_estimate_holds_no_token_of_a_send_counted_early_unless_the_reader_dates_it() {
     let row = RankCredit::default();
-    row.record(90, SendSize::stated(4_000).ahead());
+    row.record(90, SendSize::stated(4_000).early());
     row.record(95, SendSize::stated(1_000));
     row.record(96, SendSize::estimated(200));
     let copy = RankCredit::default();
     copy.hold(&row.held_sends());
     for (of, row) in [("the row", &row), ("its copy", &copy)] {
-        let read = |rel, ahead| {
-            let (counts, shared) = row.counts_reconciling_single(rel, 100, 9_000, ahead);
+        let read = |rel, early| {
+            let (counts, shared) = row.counts_reconciling_single(rel, 100, 9_000, early);
             (counts.requests, counts.tokens, shared)
         };
         assert_eq!(read(80, false), (3, 5_200, 1_200), "{of}");
@@ -1485,29 +1485,33 @@ fn an_estimate_holds_no_token_of_a_send_counted_ahead_unless_the_reader_dates_it
     }
 
     let folded = RankCredit::default();
-    folded.record(90, SendSize::stated(1).ahead());
+    folded.record(90, SendSize::stated(1).early());
     for _ in 0..9_000 {
         folded.record(95, SendSize::stated(1));
     }
     folded.held_sends();
     let folds = u64::from(folded.folded.load(Ordering::Relaxed));
     assert!(folds > 0, "the oldest sends are folded");
-    let shared = |ahead| {
-        let (_, shared) = folded.counts_reconciling_single(80, 100, 10_000, ahead);
+    let shared = |early| {
+        let (_, shared) = folded.counts_reconciling_single(80, 100, 10_000, early);
         shared
     };
     assert_eq!((shared(false), shared(true)), (9_001 - folds, 9_001));
 }
 
 #[test]
-fn a_send_cut_to_its_uncached_part_stays_ahead_and_as_sized() {
+fn a_send_cut_to_its_uncached_part_stays_early_and_as_sized() {
     for size in [SendSize::stated(400), SendSize::estimated(400)] {
-        for size in [size, size.ahead()] {
+        for size in [size, size.early()] {
             let part = size.cut_to(100);
             assert_eq!((part.read(), part.is_unsized()), (100, size.is_unsized()));
-            assert_eq!(part.is_ahead(), size.is_ahead());
+            assert_eq!(part.is_early(), size.is_early());
         }
     }
-    let most = SendSize::stated(u32::MAX).ahead();
-    assert_eq!((most.tokens(), most.estimate()), ((1 << 30) - 1, 0));
+    for size in [1 << 30, 1 << 31, u32::MAX] {
+        assert!(!SendSize::stated(size).is_early(), "stated {size}");
+        assert!(!SendSize::estimated(size).is_early(), "estimated {size}");
+        let most = SendSize::stated(size).early();
+        assert_eq!((most.tokens(), most.estimate()), ((1 << 30) - 1, 0));
+    }
 }

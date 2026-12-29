@@ -602,9 +602,9 @@ async fn a_send_counted_at_its_issue_is_in_no_estimate_but_by_the_report_delay()
     monitor.flush_pushed_for_test();
     let loads = monitor.load_snapshot();
     let issues = ["a single", "a decode", "a booked decode"];
-    let ahead = issues.map(|told| [(told, None, 1), (told, Some(4), 0), (told, Some(6), 1)]);
+    let early = issues.map(|told| [(told, None, 1), (told, Some(4), 0), (told, Some(6), 1)]);
     let sent = [("a dispatch", None, 0)];
-    for (told_of, delay_ms, picked) in ahead.into_iter().flatten().chain(sent) {
+    for (told_of, delay_ms, picked) in early.into_iter().flatten().chain(sent) {
         let spec = spec_from_json(json!({
             "apiVersion": "smg.policy/v1",
             "generation": 1,

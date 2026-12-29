@@ -317,7 +317,7 @@ impl Credits {
         let dispatched_micros = lease.issued_micros + u64::from(since.unwrap_or(0));
         let size = || match since {
             Some(_) => SendSize::of(lease),
-            None => SendSize::of(lease).ahead(),
+            None => SendSize::of(lease).early(),
         };
         self.credit_rank(rank, dispatched_micros, size, present, credit);
         rank
