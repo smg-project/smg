@@ -889,16 +889,17 @@ mod tests {
 
         let white = Rgb([255, 255, 255]);
         let fill_values = |w: u32, h: u32| -> Vec<f32> {
+            use crate::test_support::assert_same_bytes;
             let image = DynamicImage::ImageRgb8(RgbImage::from_pixel(w, h, white));
             let out = processor.preprocess(&[&image]).unwrap();
             let wire = processor
                 .preprocess_wire(&[&image], EncoderDtype::BFloat16)
                 .unwrap()
                 .unwrap();
-            assert_eq!(
-                wire.encoder_input.write_as(EncoderDtype::BFloat16),
-                out.encoder_input.write_as(EncoderDtype::BFloat16),
-                "{w}x{h} bf16 wire must equal two-pass"
+            assert_same_bytes(
+                &wire.encoder_input.write_as(EncoderDtype::BFloat16),
+                &out.encoder_input.write_as(EncoderDtype::BFloat16),
+                &format!("{w}x{h} bfloat16 wire"),
             );
             out.encoder_input.as_f32().iter().copied().collect()
         };
@@ -1071,12 +1072,12 @@ mod tests {
     }
 
     /// The one-pass wire against the two-pass bytes (`preprocess`, then the
-    /// write in the wire's dtype): single images and a batch of different
-    /// sizes, resized and padded (640x480, 1920x1080, 96x48) and at the
-    /// plan's own size (546x546), in the three dtypes the wire is written
-    /// in: the two narrow ones and `float32`, whose wire holds the four
-    /// bytes of the reference's value of every byte. The outputs beside the
-    /// patches are the two-pass path's.
+    /// write in the wire's dtype): single images and a batch, padded above and
+    /// below (640x480, 1920x1080, 96x48), at the sides (480x640; 965x1708 with
+    /// a 1-px right pad and no resize) and at the plan's own size (546x546),
+    /// in the three dtypes the wire is written in: the two narrow ones and
+    /// `float32`, whose wire holds the four bytes of the reference's value of
+    /// every byte. The outputs beside the patches are the two-pass path's.
     #[test]
     fn the_wire_equals_the_two_pass_bytes() {
         let processor = DeepseekV41Processor::new();
