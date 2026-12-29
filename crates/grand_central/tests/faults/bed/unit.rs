@@ -193,7 +193,7 @@ pub(super) fn received(url: &str, arrivals: impl IntoIterator<Item = (usize, Ins
         urls: vec![url.to_owned()],
         requests: Arc::new(Receipts {
             rows: Mutex::new(requests),
-            arrived: Notify::new(),
+            ..Receipts::default()
         }),
         servers: JoinSet::new(),
     }
@@ -344,7 +344,7 @@ async fn an_excess_dates_the_first_overlap_from_the_kill() {
             }],
         };
         let excess = usage.peaks(killed - step..end, 0).expect_err("over limit");
-        assert!(excess.contains(&format!("SIGKILL{offset}")), "{excess}");
+        assert!(excess.contains(&format!("signal{offset}")), "{excess}");
     }
 }
 

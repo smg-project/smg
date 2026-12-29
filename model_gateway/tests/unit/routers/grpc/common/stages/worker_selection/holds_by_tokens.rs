@@ -2,7 +2,7 @@ use axum::http::StatusCode;
 use smg_grand_central::{document::PolicySpec, engine::AdmissionResult};
 
 use super::{
-    tests::{prepared_ctx_of, register_pd_workers, round_robin_pd_stage},
+    tests::{prepared_ctx_of, register_pd_workers, stage_without_engine},
     *,
 };
 use crate::routers::common::placement::{
@@ -37,7 +37,7 @@ fn token_stage(wait_ms: u32, tickets: u32) -> (WorkerSelectionStage, Arc<WorkerR
                 "profile":{{"prefill":"p","decode":"p"}},"admission":"batch"}}]}}"#
     );
     let document: PolicySpec = serde_json::from_str(&text).expect("a policy spec");
-    let stage = round_robin_pd_stage(Arc::clone(&registry));
+    let stage = stage_without_engine(Arc::clone(&registry), WorkerSelectionMode::PrefillDecode);
     stage
         .policy_registry
         .set_engine(engine_under(&registry, &document));
