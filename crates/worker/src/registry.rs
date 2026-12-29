@@ -1243,20 +1243,21 @@ impl<G: Generation> WorkerRegistry<G> {
         let _guard = ((worker.status() == WorkerStatus::Ready)
             != (new_status == WorkerStatus::Ready))
             .then(|| {
-                let (mut touched, mut len) = ([0u16; 32], 0usize);
+                let (mut touched, mut len) = ([0u16; 48], 0usize);
                 for w in [Some(worker), predecessor].into_iter().flatten() {
                     if w.metadata().spec.runtime_type != RuntimeType::External {
                         continue;
                     }
-                    let (wt, cm, prov) = (
+                    let (wt, cm, prov, registered) = (
                         wt_slot(*w.worker_type()),
                         cm_slot(*w.connection_mode()),
                         prov_slot(w.default_provider()),
+                        prov_slot(w.registered_provider()),
                     );
                     for wi in [wt, ANY_WT] {
                         for ci in [cm, ANY_CM] {
                             for ri in 0..=usize::from(w.is_realtime_capable()) {
-                                for pi in [prov, ANY_PROV] {
+                                for pi in [prov, registered, ANY_PROV] {
                                     let idx = readiness_slot(wi, ci, ri, pi);
                                     if !touched[..len].contains(&(idx as u16)) {
                                         touched[len] = idx as u16;
@@ -4483,7 +4484,7 @@ const fn prov_slot(provider: Option<&ProviderType>) -> usize {
     }
 }
 
-struct ReadinessTransitionGuard<'a>(&'a [AtomicU64; READINESS_SLOTS], [u16; 32], usize);
+struct ReadinessTransitionGuard<'a>(&'a [AtomicU64; READINESS_SLOTS], [u16; 48], usize);
 
 impl Drop for ReadinessTransitionGuard<'_> {
     fn drop(&mut self) {

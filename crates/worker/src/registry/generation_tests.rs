@@ -1947,6 +1947,36 @@ fn external_readiness_generation_tracks_external_readiness_edges_only() {
 }
 
 #[test]
+fn a_proxy_that_names_no_provider_moves_the_readiness_of_its_declared_cards_provider() {
+    let of = |provider: Option<ProviderType>| {
+        ExternalReadinessScope::new(None, None, false, |p| p == provider.as_ref(), false)
+    };
+    let moved = [false, true].map(|discovered| {
+        let registry = WorkerRegistry::<RoutingSnapshot>::new();
+        let card = ModelCard::new("claude-x").with_provider(ProviderType::Anthropic);
+        let proxy = crate::test_support::BasicWorkerBuilder::new("http://proxy:8000")
+            .runtime_type(RuntimeType::External)
+            .label("realtime", "true")
+            .model(card)
+            .discovered_models(discovered)
+            .health_config(crate::test_support::no_health_check())
+            .build();
+        let id = registry.register(Arc::new(proxy)).expect("registered");
+        registry.transition_status(&id, WorkerStatus::NotReady);
+
+        [
+            None,
+            Some(ProviderType::Anthropic),
+            Some(ProviderType::Gemini),
+        ]
+        .map(|provider| registry.external_readiness_generation(of(provider)))
+    });
+    let declared = [Some(1), Some(1), Some(0)];
+    let discovered = [Some(1), Some(0), Some(0)];
+    assert_eq!(moved, [declared, discovered]);
+}
+
+#[test]
 fn cross_runtime_replacement_demoting_external_worker_bumps_token_before_publish() {
     use std::time::Duration;
 
