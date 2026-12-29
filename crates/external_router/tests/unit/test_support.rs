@@ -143,7 +143,7 @@ pub(crate) async fn answering(status: u16, body: &'static str, cut_short: bool) 
 /// The provider of the requested model's card, the path of the worker's address, and the one
 /// credential of [`two_credentials`] that goes upstream.
 #[cfg(feature = "openai")]
-pub(crate) const CREDENTIAL_CASES: [(ProviderType, &str, &str); 3] = [
+pub(crate) const CREDENTIAL_CASES: [(ProviderType, &str, &str); 4] = [
     // The address alone reads as another provider's.
     (
         ProviderType::OpenAI,
@@ -151,7 +151,17 @@ pub(crate) const CREDENTIAL_CASES: [(ProviderType, &str, &str); 3] = [
         "authorization: Bearer caller-key",
     ),
     (ProviderType::OpenAI, "", "authorization: Bearer caller-key"),
-    (ProviderType::Gemini, "", "x-goog-api-key: native-key"),
+    // The router serves neither of these, as when discovery guessed from the model's id.
+    (
+        ProviderType::Anthropic,
+        "",
+        "authorization: Bearer caller-key",
+    ),
+    (
+        ProviderType::Gemini,
+        "/googleapis.com",
+        "x-goog-api-key: native-key",
+    ),
 ];
 
 #[cfg(feature = "openai")]
@@ -228,7 +238,8 @@ impl StubWorker {
         not(feature = "openai"),
         expect(dead_code, reason = "read by the OpenAI paths' tests alone")
     )]
-    /// A worker of Anthropic's whose card for its own model names `provider`.
+    /// The spec names Anthropic for every model. Only the live card of `m`, which is not the
+    /// worker's primary model, names `provider`.
     pub(crate) fn declaring(url: &str, provider: ProviderType) -> Arc<dyn ExternalWorker> {
         Arc::new(Self {
             url: url.to_string(),
@@ -277,20 +288,20 @@ impl ExternalWorker for StubWorker {
     }
 
     fn model_id(&self) -> &str {
-        "m"
+        self.declared.as_ref().map_or("m", |_| "primary")
     }
 
     fn is_healthy(&self) -> bool {
         self.healthy
     }
 
-    fn provider_for_model(&self, model_id: &str) -> Option<&ProviderType> {
-        let declared = self.declared.as_ref()?;
-        Some(if model_id == self.model_id() {
-            declared
-        } else {
-            &ProviderType::Anthropic
-        })
+    fn provider_for_model(&self, _model_id: &str) -> Option<&ProviderType> {
+        self.declared.as_ref().map(|_| &ProviderType::Anthropic)
+    }
+
+    fn effective_provider_for_model(&self, model_id: &str) -> Option<ProviderType> {
+        let live = self.declared.as_ref().filter(|_| model_id == "m");
+        live.or_else(|| self.provider_for_model(model_id)).cloned()
     }
 
     fn record_outcome(&self, _status_code: u16) {}
