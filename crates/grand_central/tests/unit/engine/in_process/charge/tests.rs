@@ -1,4 +1,8 @@
-use std::{cell::Cell, sync::Arc};
+use std::{
+    cell::Cell,
+    panic::{catch_unwind, AssertUnwindSafe},
+    sync::{atomic::Ordering, Arc},
+};
 
 use serde_json::{json, Value};
 
@@ -56,6 +60,15 @@ fn charge(engine: &InProcess, tenant: &str, body_tokens: u32) -> Result<(), Unpl
     engine.charge(&mut request_of(tenant), unread, || body_tokens)
 }
 
+/// Told from an engine fault, which refuses a request too.
+fn shed_by_a_limit(refused: &Unplaced) -> bool {
+    matches!(
+        *refused,
+        Unplaced::Shed { reason: ShedReason::FlowLimit, emptied_by: ADMISSION_LIMIT, retry_after_secs, .. }
+            if retry_after_secs > 0
+    )
+}
+
 #[test]
 fn a_limit_refuses_the_request_that_is_over_its_budget() {
     let engine = engine(json!([{
@@ -73,14 +86,7 @@ fn a_limit_refuses_the_request_that_is_over_its_budget() {
     over.refusal_block_kept = Some(&block);
     let refused = engine.charge(&mut over, unread, || 60);
     let refused = refused.expect_err("40 of 100 tokens are left");
-    assert!(
-        matches!(
-            refused,
-            Unplaced::Shed { reason: ShedReason::FlowLimit, emptied_by: ADMISSION_LIMIT, retry_after_secs, .. }
-                if retry_after_secs > 0
-        ),
-        "{refused:?}"
-    );
+    assert!(shed_by_a_limit(&refused), "{refused:?}");
     assert_eq!(amount.get(), Some(LimitAmount::Tokens));
     let block = block.into_inner().expect("the limit's own answer");
     assert_eq!(block.status().as_u16(), 503);
@@ -116,7 +122,8 @@ fn a_body_is_sized_only_where_its_own_binding_counts_tokens() {
         assert_eq!(ask("batch-1"), Ok(()), "its binding names no admission");
     }
     assert_eq!(ask("small-1"), Ok(()));
-    assert!(ask("small-1").is_err(), "a limit of requests alone");
+    let over = ask("small-1").expect_err("a limit of requests alone");
+    assert!(shed_by_a_limit(&over), "{over:?}");
     assert_eq!(charge(&engine, "alice", 60), Ok(()));
     assert!(
         charge(&engine, "alice", 60).is_err(),
@@ -229,5 +236,17 @@ fn a_fault_in_the_engine_is_answered_and_not_raised() {
     request.headers = &Faulty;
     let faulted = engine.charge(&mut request, unread, || 1);
     assert_eq!(faulted, Err(Unplaced::Refused(DecisionRefused::Faulted)));
+    assert_eq!(engine.held.decisions.load(Ordering::Relaxed), 1);
     assert_eq!(charge(&engine, "alice", 1), Ok(()), "nothing was charged");
+}
+
+#[test]
+fn a_panic_of_the_host_while_it_sizes_a_body_is_its_own() {
+    let engine = engine(json!([{ "tokens_per_minute": 100, "mode": "enforce" }]));
+    let sizing = || engine.charge(&mut request_of("alice"), unread, || panic!("the host's"));
+    let raised = catch_unwind(AssertUnwindSafe(sizing)).expect_err("it reaches the host");
+    assert_eq!(raised.downcast_ref::<&str>(), Some(&"the host's"));
+    let faults = engine.held.decisions.load(Ordering::Relaxed);
+    assert_eq!(faults, 0, "no fault of the engine");
+    assert_eq!(charge(&engine, "alice", 100), Ok(()), "nothing was charged");
 }

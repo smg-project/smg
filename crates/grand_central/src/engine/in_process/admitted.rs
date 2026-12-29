@@ -598,6 +598,31 @@ pub(super) fn charge_keeping(
     charge_at(own, listed, facts, body_tokens, pools, late, asker, now)
 }
 
+/// [`charge_keeping`] for a host that sizes its body here, and only where a limit counts tokens.
+#[expect(
+    clippy::result_large_err,
+    reason = "matched where it is returned: the refusal is the request's decision, and a boxed one would allocate at each refused request"
+)]
+pub(super) fn charge_sizing(
+    own: Loaded<'_, '_>,
+    facts: &RequestFacts<'_>,
+    size: impl FnOnce() -> u32,
+    made: &Made<'_, '_>,
+) -> Result<Charged, Decision> {
+    let engine = own.document.spec.engine();
+    let listed = engine.admitted().and_then(|admitted| {
+        let at = engine.binding_position_of(facts, facts.phase)?;
+        let (list, enforces, place) = admitted.kept_of(at)?;
+        Some((admitted, at, list, enforces, place))
+    });
+    let Some(listed) = listed else {
+        return Ok(Charged::NONE);
+    };
+    let tokens = if listed.4.is_some() { size() } else { 0 };
+    let now = Instant::now();
+    charge_at(own, listed, facts, tokens, FIRST, Some(made), None, now)
+}
+
 type Listed<'d> = (&'d Arc<Admitted>, u32, &'d [Limit], bool, Option<usize>);
 
 #[inline(always)]
