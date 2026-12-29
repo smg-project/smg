@@ -1,3 +1,5 @@
+use std::alloc::Layout;
+
 use image::{DynamicImage, GenericImageView, RgbImage};
 use ndarray::{ArrayD, IxDyn};
 
@@ -158,7 +160,7 @@ impl InklingImageProcessor {
         }
         if self
             .checked_patch_features()
-            .and_then(|features| features.checked_mul(EncoderDtype::Float32.element_size()))
+            .and_then(|features| Layout::array::<f32>(features).ok())
             .is_none()
         {
             return Err(TransformError::ShapeError(format!(
@@ -467,7 +469,7 @@ struct PatchLayout {
 }
 
 /// Write HWC `[patch, temporal, patch_size, patch_size, 3]` patches directly into `output`,
-/// writing both temporal slots in one source pass when `temporal_patch_size == 2`.
+/// writing both temporal slots in one pass when `C::PAIRED_SLOTS && temporal_patch_size == 2`.
 fn write_rgb_patches<E: Copy, C: PatchCells<E>>(
     layout: PatchLayout,
     raw: &[u8],
@@ -1862,8 +1864,8 @@ mod tests {
                     "unexpected error message: {msg}"
                 );
             }
-            let max_patch = (usize::MAX
-                / (DEFAULT_TEMPORAL_PATCH_SIZE * 3 * EncoderDtype::Float32.element_size()))
+            let max_patch = (isize::MAX as usize
+                / (DEFAULT_TEMPORAL_PATCH_SIZE * 3 * size_of::<f32>()))
             .isqrt() as u32;
             let ok_cfg = PreProcessorConfig {
                 patch_size: Some(PatchSize {
@@ -1875,8 +1877,9 @@ mod tests {
             let ok_proc = InklingImageProcessor::from_preprocessor_config(&ok_cfg)
                 .expect("largest non-overflowing patch_size must construct");
             assert!(matches!(
-                ok_proc.preprocess_wire(&[&tiny, &tiny], EncoderDtype::Float32),
-                Some(Err(TransformError::ShapeError(_)))
+                ok_proc.preprocess_wire(&[&tiny, &tiny, &tiny], EncoderDtype::Float32),
+                Some(Err(TransformError::ShapeError(ref msg)))
+                    if msg == "Inkling patch output size overflow"
             ));
             assert_eq!(POOL.held(), err_cap, "held after request-time overflow");
             let over_cfg = PreProcessorConfig {
@@ -1888,11 +1891,37 @@ mod tests {
             };
             assert!(matches!(
                 InklingImageProcessor::from_preprocessor_config(&over_cfg),
-                Err(TransformError::ShapeError(_))
+                Err(TransformError::ShapeError(ref msg))
+                    if msg.contains("patch_size") && msg.contains("overflow patch byte size")
             ));
+            let max_temporal = (isize::MAX as usize) / (3 * size_of::<f32>());
+            let ok_temporal_cfg = PreProcessorConfig {
+                patch_size: Some(PatchSize {
+                    height: Some(1),
+                    width: Some(1),
+                }),
+                temporal_patch_size: Some(max_temporal),
+                ..PreProcessorConfig::default()
+            };
+            assert!(InklingImageProcessor::from_preprocessor_config(&ok_temporal_cfg).is_ok());
+            let over_temporal_cfg = PreProcessorConfig {
+                temporal_patch_size: Some(max_temporal + 1),
+                ..ok_temporal_cfg
+            };
             assert!(matches!(
-                budget_proc.preprocess_wire(&[&small_img, &tiny], EncoderDtype::BFloat16),
-                Some(Err(TransformError::ShapeError(_)))
+                InklingImageProcessor::from_preprocessor_config(&over_temporal_cfg),
+                Err(TransformError::ShapeError(ref msg))
+                    if msg.contains("temporal_patch_size")
+                        && msg.contains("overflow patch byte size")
+            ));
+            let batch_budget_proc = InklingImageProcessor {
+                max_patches: Some(15),
+                ..InklingImageProcessor::new()
+            };
+            assert!(matches!(
+                batch_budget_proc.preprocess_wire(&[&small_img, &tiny], EncoderDtype::BFloat16),
+                Some(Err(TransformError::ShapeError(ref msg)))
+                    if msg.contains("16 patches exceed the limit of 15")
             ));
             assert_eq!(POOL.held(), err_cap, "held after failing batch");
             assert!(matches!(
@@ -1920,6 +1949,15 @@ mod tests {
             );
             drop(after_err.into_payload());
             assert_eq!(POOL.held(), err_cap, "held after follow-up recycle");
+            let at_limit = batch_budget_proc
+                .preprocess_wire(&[&small_img], EncoderDtype::BFloat16)
+                .unwrap()
+                .expect("15 patches must pass a limit of 15")
+                .encoder_input
+                .into_wire_bytes_as(EncoderDtype::BFloat16)
+                .unwrap();
+            drop(at_limit.into_payload());
+            assert_eq!(POOL.held(), err_cap, "held after at-limit pass");
         });
     }
 }
