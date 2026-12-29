@@ -18,7 +18,7 @@ use smg_grpc_client::{
     sglang_managed::{Limits, PreparedAttempt, PreparedDetail, PreparedMedia},
     sglang_proto,
     tokenspeed_encoder::tokenspeed_encoder_proto as tokenspeed_encoder,
-    vllm_proto as vllm,
+    vllm_proto as vllm, RequestDeadline,
 };
 #[cfg(test)]
 use smg_worker::identity::basic::WorkerType;
@@ -541,6 +541,7 @@ pub(crate) struct PreparedInputPlan {
     details: Vec<Option<ImageDetail>>,
     digests: Vec<Vec<u8>>,
     deadline: Instant,
+    pub(crate) request_deadline: Option<RequestDeadline>,
 }
 
 pub(crate) fn plan_prepared_input(
@@ -618,6 +619,7 @@ pub(crate) fn plan_prepared_input(
         details,
         digests,
         deadline: Instant::now() + PREPARED_INPUT_TIMEOUT,
+        request_deadline: None,
     }))
 }
 
@@ -644,10 +646,6 @@ fn item_digest(item: &vllm::MediaRef, detail: Option<ImageDetail>) -> Vec<u8> {
 }
 
 impl PreparedInputPlan {
-    pub(crate) fn limit_deadline(&mut self, deadline: tokio::time::Instant) {
-        self.deadline = self.deadline.min(deadline.into_std());
-    }
-
     pub(crate) fn hashes(&self) -> &[Vec<u8>] {
         &self.digests
     }

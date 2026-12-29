@@ -19647,6 +19647,8 @@ mod tests {
             &ctx.workers.as_ref().unwrap().encode_assignments().unwrap()[0].worker,
             &encoders[1]
         ));
+        registry.set_worker_overloaded(&encoders[1], false);
+        stage.reselect(&mut ctx, &plan).await.unwrap();
         registry.remove_by_url(prefill.url());
         assert!(stage.reselect(&mut ctx, &plan).await.is_err());
     }

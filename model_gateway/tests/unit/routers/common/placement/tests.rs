@@ -8945,7 +8945,7 @@ fn a_wire_pinned_retry_reads_the_snapshots_list() {
 #[test]
 fn with_pair_request_forwards_the_snapshots_prepared_input_bit() {
     use smg_grand_central::{
-        engine::WorkerLists,
+        engine::{WorkerId, WorkerLists},
         store::{EncodeHandoff, EncodeOffer},
     };
 
@@ -9008,14 +9008,17 @@ fn with_pair_request_forwards_the_snapshots_prepared_input_bit() {
             None,
             None,
             PlacementInputs {
-                tried: &["grpc://e:1".into()],
+                tried: &["grpc://gone:1".into()],
                 ..Default::default()
             },
             Stated::nothing(),
             Some(encode),
             |request| match request.lists {
                 WorkerLists::Encode(lists) => {
-                    assert_eq!(request.tried.len(), usize::from(prepared));
+                    if prepared {
+                        assert_eq!(request.tried, [WorkerId::from_address("grpc://gone:1")]);
+                        assert!(lists.encoders_stalled.is_empty());
+                    }
                     lists.prepared_input
                 }
                 _ => panic!("expected encode lists"),

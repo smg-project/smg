@@ -823,6 +823,7 @@ mod prepared_input_plan {
             details: vec![None],
             digests: vec![vec![1; 32]],
             deadline: Instant::now() + Duration::from_secs(30),
+            request_deadline: None,
         }
     }
 
@@ -933,6 +934,7 @@ mod prepared_input_plan {
             details: media.iter().map(|(_, _, detail)| *detail).collect(),
             digests: vec![vec![1; 32]],
             deadline: Instant::now() + Duration::from_secs(30),
+            request_deadline: None,
         }
     }
 

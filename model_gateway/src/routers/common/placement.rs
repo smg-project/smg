@@ -3549,13 +3549,9 @@ fn with_pair_request<'e, R>(
     let lists = PairLists::of(prefill, decode, classes, admission);
     let mut tried = TriedIds::new();
     if retained.is_some() {
-        // Admission uses the refused encoders' IDs to settle the retry's output tokens.
-        tried_ids(
-            pairs.generation(),
-            RoutingPool::GrpcEncode,
-            inputs.tried,
-            &mut tried,
-        );
+        use smg_grand_central::engine::WorkerId;
+        // Settlement still needs the tried engine if it left during backoff.
+        tried.extend(inputs.tried.iter().map(|url| WorkerId::from_address(url)));
     } else {
         let mut side = TriedIds::new();
         let (prefills, decodes) = pairs.wire.pools();
