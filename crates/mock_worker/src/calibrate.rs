@@ -3987,18 +3987,14 @@ mod tests {
         decode_batches: Option<Vec<usize>>,
     ) -> CalibrateConfig {
         CalibrateConfig {
-            endpoint: "http://127.0.0.1:0".into(),
-            model: "fixed-model".into(),
-            lengths,
-            repeats,
-            answer_tokens: DEFAULT_ANSWER_TOKENS,
             decode_batches,
-            decode_tokens: 8,
-            kv_capacity_tokens: Some(4096),
-            timeout_secs: 30,
-            chat_template_kwargs: None,
-            seed: Some(7),
+            ..stub_cfg(0, lengths, repeats, DEFAULT_ANSWER_TOKENS)
         }
+    }
+
+    async fn echo_prefill(body: Value) -> Result<(Option<(u32, u32)>, f64)> {
+        let words = prompt_word_count(&body) as u32;
+        Ok((Some((words, 0)), f64::from(words)))
     }
 
     fn fixed_decode_wave(
@@ -4012,16 +4008,22 @@ mod tests {
             .collect()
     }
 
+    fn invalid_decode_wave(batch: usize, bad: DecodeStreamSample) -> Vec<DecodeStreamSample> {
+        let mut wave = fixed_decode_wave(batch - 1, 15.0, Some(5));
+        wave.push(bad);
+        wave
+    }
+
     #[tokio::test]
     async fn run_with_decode_batch_uses_median_across_full_and_partial_valid_repeats() {
-        let invalid_burst = || vec![decode_sample(&[0.0], Some(5))];
+        let invalid_burst = |n| invalid_decode_wave(n, decode_sample(&[0.0], Some(5)));
         let mut plan: std::collections::VecDeque<Vec<DecodeStreamSample>> = [
             fixed_decode_wave(1, 15.0, Some(5)),
             fixed_decode_wave(1, 15.0, Some(5)),
             fixed_decode_wave(1, 500.0, Some(5)),
             fixed_decode_wave(1, 15.0, Some(5)),
             fixed_decode_wave(1, 15.0, Some(5)),
-            invalid_burst(),
+            invalid_burst(2),
             fixed_decode_wave(2, 15.0, Some(5)),
             fixed_decode_wave(2, 15.0, Some(5)),
             fixed_decode_wave(2, 500.0, Some(5)),
@@ -4029,7 +4031,7 @@ mod tests {
             fixed_decode_wave(4, 15.0, Some(5)),
             fixed_decode_wave(4, 15.0, Some(5)),
             fixed_decode_wave(4, 500.0, Some(5)),
-            invalid_burst(),
+            invalid_burst(4),
             fixed_decode_wave(4, 15.0, Some(5)),
             fixed_decode_wave(8, 60.0, Some(5)),
             fixed_decode_wave(8, 60.0, Some(5)),
@@ -4041,27 +4043,11 @@ mod tests {
 
         let cfg = fixed_cfg(vec![32, 128], 5, Some(vec![1, 2, 4, 8]));
         let mut log = Vec::new();
-        let fit = run_with(
-            &cfg,
-            7,
-            &mut log,
-            |body| {
-                let words = prompt_word_count(&body) as u32;
-                std::future::ready(Ok((Some((words, 0)), f64::from(words))))
-            },
-            move |bodies| {
-                let wave = plan.pop_front().expect("scheduled decode wave");
-                assert_eq!(
-                    wave.len(),
-                    if wave[0].bursts.len() < 2 {
-                        1
-                    } else {
-                        bodies.len()
-                    }
-                );
-                std::future::ready(Ok(wave))
-            },
-        )
+        let fit = run_with(&cfg, 7, &mut log, echo_prefill, move |bodies| {
+            let wave = plan.pop_front().expect("scheduled decode wave");
+            assert_eq!(wave.len(), bodies.len());
+            std::future::ready(Ok(wave))
+        })
         .await
         .expect("run_with succeeds");
 
@@ -4120,16 +4106,11 @@ mod tests {
         ]
         .into();
         let even_cfg = fixed_cfg(vec![32, 128], 4, Some(vec![1, 2]));
-        let even_fit = run_with(
-            &even_cfg,
-            7,
-            &mut Vec::new(),
-            |body| {
-                let words = prompt_word_count(&body) as u32;
-                std::future::ready(Ok((Some((words, 0)), f64::from(words))))
-            },
-            move |_| std::future::ready(Ok(even_plan.pop_front().expect("even wave"))),
-        )
+        let even_fit = run_with(&even_cfg, 7, &mut Vec::new(), echo_prefill, move |bodies| {
+            let wave = even_plan.pop_front().expect("even wave");
+            assert_eq!(wave.len(), bodies.len());
+            std::future::ready(Ok(wave))
+        })
         .await
         .expect("even run_with succeeds");
         assert_eq!(
@@ -4141,35 +4122,28 @@ mod tests {
     #[tokio::test]
     async fn run_with_continues_after_invalid_decode_repeat_and_skips_when_none_valid() {
         let mut plan: std::collections::VecDeque<Vec<DecodeStreamSample>> = [
-            vec![decode_sample(&[0.0], Some(5))],
-            vec![decode_sample(&[0.0, 10.0], Some(1))],
+            invalid_decode_wave(1, decode_sample(&[0.0], Some(5))),
+            invalid_decode_wave(1, decode_sample(&[0.0, 10.0], Some(1))),
             fixed_decode_wave(1, 15.0, Some(5)),
             fixed_decode_wave(1, 15.0, Some(5)),
-            vec![decode_sample(&[0.0], Some(5))],
+            invalid_decode_wave(2, decode_sample(&[0.0], Some(5))),
             vec![
                 decode_sample(&[0.0, 10.0, 20.0], Some(3)),
                 decode_sample(&[30.0, 40.0, 50.0], Some(3)),
             ],
-            vec![decode_sample(&[0.0, 10.0], Some(1))],
-            vec![decode_sample(&[0.0, 10.0], Some(1))],
+            invalid_decode_wave(2, decode_sample(&[0.0, 10.0], Some(1))),
+            invalid_decode_wave(2, decode_sample(&[0.0, 10.0], Some(1))),
         ]
         .into();
         let mut wave_calls = Vec::new();
         let cfg = fixed_cfg(vec![32, 128], 4, Some(vec![1, 2]));
         let mut log = Vec::new();
-        let fit = run_with(
-            &cfg,
-            7,
-            &mut log,
-            |body| {
-                let words = prompt_word_count(&body) as u32;
-                std::future::ready(Ok((Some((words, 0)), f64::from(words))))
-            },
-            |bodies| {
-                wave_calls.push(bodies.len());
-                std::future::ready(Ok(plan.pop_front().expect("wave")))
-            },
-        )
+        let fit = run_with(&cfg, 7, &mut log, echo_prefill, |bodies| {
+            let wave = plan.pop_front().expect("wave");
+            assert_eq!(wave.len(), bodies.len());
+            wave_calls.push(bodies.len());
+            std::future::ready(Ok(wave))
+        })
         .await
         .expect("run_with succeeds with partial failure");
 
@@ -4200,21 +4174,22 @@ mod tests {
         let all_invalid_cfg = fixed_cfg(vec![32, 128], 2, Some(vec![1, 2]));
         let mut zero_log = Vec::new();
         let mut zero_plan: std::collections::VecDeque<Vec<DecodeStreamSample>> = [
-            vec![decode_sample(&[0.0], Some(5))],
-            vec![decode_sample(&[0.0], Some(5))],
-            vec![decode_sample(&[0.0, 10.0], Some(1))],
-            vec![decode_sample(&[0.0, 10.0], Some(1))],
+            invalid_decode_wave(1, decode_sample(&[0.0], Some(5))),
+            invalid_decode_wave(1, decode_sample(&[0.0], Some(5))),
+            invalid_decode_wave(2, decode_sample(&[0.0, 10.0], Some(1))),
+            invalid_decode_wave(2, decode_sample(&[0.0, 10.0], Some(1))),
         ]
         .into();
         let zero_fit = run_with(
             &all_invalid_cfg,
             7,
             &mut zero_log,
-            |body| {
-                let words = prompt_word_count(&body) as u32;
-                std::future::ready(Ok((Some((words, 0)), f64::from(words))))
+            echo_prefill,
+            move |bodies| {
+                let wave = zero_plan.pop_front().expect("zero wave");
+                assert_eq!(wave.len(), bodies.len());
+                std::future::ready(Ok(wave))
             },
-            move |_| std::future::ready(Ok(zero_plan.pop_front().expect("zero wave"))),
         )
         .await
         .expect("all-invalid sweep still returns FitOutput");
@@ -4238,25 +4213,16 @@ mod tests {
         let mut wave_calls = Vec::new();
         let cfg = fixed_cfg(vec![32, 128], 3, Some(vec![1, 4, 2]));
         let mut log = Vec::new();
-        let fit = run_with(
-            &cfg,
-            7,
-            &mut log,
-            |body| {
-                let words = prompt_word_count(&body) as u32;
-                std::future::ready(Ok((Some((words, 0)), f64::from(words))))
-            },
-            |bodies| {
-                let b = bodies.len();
-                wave_calls.push(b);
-                if b == 4 {
-                    std::future::ready(Err(anyhow!("HTTP 429: overloaded")))
-                } else {
-                    let step = if b == 1 { 15.0 } else { 50.0 };
-                    std::future::ready(Ok(fixed_decode_wave(b, step, Some(5))))
-                }
-            },
-        )
+        let fit = run_with(&cfg, 7, &mut log, echo_prefill, |bodies| {
+            let b = bodies.len();
+            wave_calls.push(b);
+            if b == 4 {
+                std::future::ready(Err(anyhow!("HTTP 429: overloaded")))
+            } else {
+                let step = if b == 1 { 15.0 } else { 50.0 };
+                std::future::ready(Ok(fixed_decode_wave(b, step, Some(5))))
+            }
+        })
         .await
         .expect("run_with keeps other batches");
 
@@ -4272,30 +4238,21 @@ mod tests {
         let mut wave_calls_after_valid = Vec::new();
         let mut batch4_attempts = 0usize;
         let mut log_after_valid = Vec::new();
-        let fit_after_valid = run_with(
-            &cfg,
-            7,
-            &mut log_after_valid,
-            |body| {
-                let words = prompt_word_count(&body) as u32;
-                std::future::ready(Ok((Some((words, 0)), f64::from(words))))
-            },
-            |bodies| {
-                let b = bodies.len();
-                wave_calls_after_valid.push(b);
-                if b == 4 {
-                    batch4_attempts += 1;
-                    if batch4_attempts == 1 {
-                        std::future::ready(Ok(fixed_decode_wave(4, 30.0, Some(5))))
-                    } else {
-                        std::future::ready(Err(anyhow!("HTTP 429: overloaded after valid repeat")))
-                    }
+        let fit_after_valid = run_with(&cfg, 7, &mut log_after_valid, echo_prefill, |bodies| {
+            let b = bodies.len();
+            wave_calls_after_valid.push(b);
+            if b == 4 {
+                batch4_attempts += 1;
+                if batch4_attempts == 1 {
+                    std::future::ready(Ok(fixed_decode_wave(4, 30.0, Some(5))))
                 } else {
-                    let step = if b == 1 { 15.0 } else { 50.0 };
-                    std::future::ready(Ok(fixed_decode_wave(b, step, Some(5))))
+                    std::future::ready(Err(anyhow!("HTTP 429: overloaded after valid repeat")))
                 }
-            },
-        )
+            } else {
+                let step = if b == 1 { 15.0 } else { 50.0 };
+                std::future::ready(Ok(fixed_decode_wave(b, step, Some(5))))
+            }
+        })
         .await
         .expect("run_with drops batch on error after valid repeat");
 
@@ -4324,12 +4281,12 @@ mod tests {
     #[tokio::test]
     async fn run_with_aggregates_prefill_medians_warnings_and_skips_decode_below_two_uncached() {
         let mut prefill_plan: std::collections::VecDeque<(Option<(u32, u32)>, f64)> = [
-            (Some((32, 0)), 10.0),
-            (Some((48, 0)), 100.0),
-            (Some((36, 4)), 20.0),
-            (Some((128, 0)), 40.0),
-            (Some((160, 0)), 400.0),
-            (Some((132, 4)), 60.0),
+            (Some((32, 0)), 20.0),
+            (Some((48, 8)), 100.0),
+            (Some((64, 4)), 10.0),
+            (Some((112, 0)), 60.0),
+            (Some((132, 4)), 400.0),
+            (Some((184, 4)), 40.0),
         ]
         .into();
         let cfg = fixed_cfg(vec![32, 128], 3, None);
@@ -4344,10 +4301,10 @@ mod tests {
         .await
         .expect("prefill median sweep");
 
-        assert_eq!(calibrated_table(fit), vec![(32.0, 20.0), (128.0, 60.0)]);
+        assert_eq!(calibrated_table(fit), vec![(40.0, 20.0), (128.0, 60.0)]);
         let text = String::from_utf8(log).expect("utf8 log");
         assert!(
-            text.contains("prefill len=32 uncached=32 ttft_ms=20.00 repeats=3"),
+            text.contains("prefill len=32 uncached=40 ttft_ms=20.00 repeats=3"),
             "{text}"
         );
         assert!(
@@ -4488,7 +4445,7 @@ mod tests {
             assert!(prompts.insert(body["messages"][0]["content"].as_str().unwrap().to_string()));
         }
         for body in &decode_bodies {
-            assert_eq!(body["max_tokens"], json!(8));
+            assert_eq!(body["max_tokens"], json!(DEFAULT_DECODE_TOKENS));
             assert_eq!(body["stream"], json!(true));
             assert_eq!(body["stream_options"]["include_usage"], json!(true));
             assert_eq!(
