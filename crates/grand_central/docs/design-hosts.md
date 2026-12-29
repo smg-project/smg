@@ -35,7 +35,7 @@ A host's start has these steps.
    A host with no load monitor or no index says `None`.
    The call returns the engine, which lives as long as the process, and the engine's own task.
 2. **It spawns that task, once,** on a runtime of its choice, which needs its timer on.
-   The task does six things:
+   The task does seven things:
 
    - it runs the upkeep once a second;
 
@@ -47,7 +47,9 @@ A host's start has these steps.
 
    - it fills the cells of the lists the host handed, ahead of their requests;
 
-   - it wakes orders owed a deferred pass after a starved promotion or a filing pass that emptied its queue.
+   - it wakes orders owed a deferred pass after a starved promotion or a filing pass that emptied its queue;
+
+   - it checks the workers every 100 ms while a request waits.
 
 3. **It keeps an empty cell beside each published worker list**: a `ListCell` in its value of a membership generation.
    The cell is lent with the list as a `LentList`, with `facts` where the host knows a fact of its workers that their objects do not hold.
@@ -277,7 +279,7 @@ Each request gives its own.
 The engine's task asks only the lists a host hands it beside the start, to fill their cells (the fifth job below).
 
 The engine's background task does what a host did by hand.
-Six of its jobs are built (`InProcess::run`), the six that section 8.1's step 2 lists:
+Seven of its jobs are built (`InProcess::run`), the seven that section 8.1's step 2 lists:
 
 1. the upkeep, once a second;
 
@@ -289,7 +291,9 @@ Six of its jobs are built (`InProcess::run`), the six that section 8.1's step 2 
 
 5. a model's cells filled ahead of its requests, for a host that handed its lists;
 
-6. deferred passes woken on the orders owed one after a starved promotion or a filing pass that emptied its queue (a controller's `Gateways::run` runs the same wake).
+6. deferred passes woken on the orders owed one after a starved promotion or a filing pass that emptied its queue (a controller's `Gateways::run` runs the same wake);
+
+7. the workers checked every 100 ms while a request waits, by the admission's part of the upkeep (`Gateways::run` runs the same check).
 
 A host that builds another load monitor hands its channel again (`engine.set_loads`): a channel ends with its monitor.
 
