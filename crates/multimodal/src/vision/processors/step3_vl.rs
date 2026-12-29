@@ -902,7 +902,7 @@ mod tests {
         use crate::{
             buffer_pool::{allocation_capacity, with_pool, BufferPool},
             test_support::lcg_bytes,
-            vision::execution::on_caller,
+            vision::execution::{on_caller, PARALLEL_MIN_BYTES},
         };
         static SEEDED_CUT_POOL: BufferPool = BufferPool::new();
         static BATCH_POOL: BufferPool = BufferPool::new();
@@ -1045,21 +1045,25 @@ mod tests {
         VIEW_POOL.recycle(view_reused);
         assert_eq!(view_bits(view_out), want_view, "view poison leak");
 
-        let par_src = lcg_bytes(1009 * 1009 * 3, 53);
-        let mut par_out = vec![0xA5_u8; 1008 * 1008 * 3];
+        let par_src = lcg_bytes(1513 * 1009 * 3, 53);
+        let mut par_out = vec![0xA5_u8; 1512 * 1008 * 3];
+        assert!(
+            transforms::pil_both_work_bytes(par_src.len(), par_out.len(), 2) >= PARALLEL_MIN_BYTES,
+            "parallel resize fixture must clear the split floor"
+        );
         transforms::resize_bilinear_pil_rgb_pooled_into(
             &par_src,
-            (1009, 1009),
-            (1008, 1008),
+            (1513, 1009),
+            (1512, 1008),
             &mut par_out,
         )
         .expect("parallel pooled resize ok");
-        assert_eq!(
-            par_out,
-            transforms::resize_bilinear_pil_rgb(&par_src, 1009, 1009, 1008, 1008)
+        let par_ref = on_caller(|| {
+            transforms::resize_bilinear_pil_rgb(&par_src, 1513, 1009, 1512, 1008)
                 .expect("parallel ref ok")
                 .into_raw()
-        );
+        });
+        assert_eq!(par_out, par_ref);
 
         static SHORT_CUT_POOL: BufferPool = BufferPool::new();
         let s_img =
