@@ -408,7 +408,7 @@ pub(crate) mod fast_json {
     use serde::de::DeserializeOwned;
 
     use super::*;
-    use crate::classify::ClassifyRequest;
+    use crate::{classify::ClassifyRequest, rerank::fast_json::trim_spare};
 
     const K_MODEL: u8 = 0;
     const K_INPUT: u8 = 1;
@@ -589,7 +589,10 @@ pub(crate) mod fast_json {
             }
             out.push_str(body.get(seg..i)?);
             match *bytes.get(i)? {
-                b'"' => return Some((out, body.get(i + 1..)?)),
+                b'"' => {
+                    trim_spare(&mut out);
+                    return Some((out, body.get(i + 1..)?));
+                }
                 b'\\' => {
                     let (ch, step) = match *bytes.get(i + 1)? {
                         e @ (b'"' | b'\\' | b'/') => (e as char, 2),

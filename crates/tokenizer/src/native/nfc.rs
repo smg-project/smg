@@ -36,30 +36,42 @@ enum Stop {
 }
 
 fn ascii_end(bytes: &[u8], at: usize) -> usize {
-    first_non_ascii_wide(&bytes[at..]).map_or(bytes.len(), |run| at + run)
+    bytes
+        .get(at..)
+        .and_then(first_non_ascii_wide)
+        .map_or(bytes.len(), |run| at + run)
+}
+
+/// Inlined into `check` to avoid call setup on short and 64-byte failing runs; `walk` calls
+/// `first_non_ascii_wide` out of line.
+#[inline(always)]
+fn first_non_ascii_chunked(bytes: &[u8]) -> Option<usize> {
+    let (chunks, mut rest) = bytes.as_chunks::<64>();
+    let mut at = 0;
+    for chunk in chunks {
+        if !chunk.is_ascii() {
+            rest = chunk;
+            break;
+        }
+        at += 64;
+    }
+    let (words, tail) = rest.as_chunks::<8>();
+    for word in words {
+        let high = u64::from_le_bytes(*word) & NON_ASCII;
+        if high != 0 {
+            return Some(at + (high.trailing_zeros() as usize) / 8);
+        }
+        at += 8;
+    }
+    tail.iter()
+        .position(|byte| !byte.is_ascii())
+        .map(|i| at + i)
 }
 
 /// Out of line: inlined into the walk, the loop reloads its mask at every step.
 #[inline(never)]
 fn first_non_ascii_wide(bytes: &[u8]) -> Option<usize> {
-    const HIGH_BITS: u64 = 0x8080_8080_8080_8080;
-    const HIGH_BITS_16: u128 = 0x8080_8080_8080_8080_8080_8080_8080_8080;
-    let (blocks, _) = bytes.as_chunks::<16>();
-    let at = 16
-        * blocks
-            .iter()
-            .position(|block| u128::from_ne_bytes(*block) & HIGH_BITS_16 != 0)
-            .unwrap_or(blocks.len());
-    let (words, _) = bytes[at..].as_chunks::<8>();
-    let at = at
-        + 8 * words
-            .iter()
-            .position(|word| u64::from_ne_bytes(*word) & HIGH_BITS != 0)
-            .unwrap_or(words.len());
-    bytes[at..]
-        .iter()
-        .position(|byte| !byte.is_ascii())
-        .map(|i| at + i)
+    first_non_ascii_chunked(bytes)
 }
 
 struct Held {
@@ -168,14 +180,16 @@ impl NfcQuick {
         while at < bytes.len() {
             if bytes[at].is_ascii() {
                 at += 1;
-                while let Some(word) = bytes.get(at..at + 8) {
-                    let word = word.try_into().map_err(|_| Unplaced { cut, at })?;
-                    if u64::from_ne_bytes(word) & NON_ASCII != 0 {
-                        break;
+                if let Some(first8) = bytes.get(at..).and_then(<[u8]>::first_chunk::<8>) {
+                    if u64::from_le_bytes(*first8) & NON_ASCII == 0 {
+                        at += 8;
+                        at = bytes
+                            .get(at..)
+                            .and_then(first_non_ascii_chunked)
+                            .map_or(bytes.len(), |run| at + run);
                     }
-                    at += 8;
                 }
-                while at < bytes.len() && bytes[at].is_ascii() {
+                while bytes.get(at).is_some_and(u8::is_ascii) {
                     at += 1;
                 }
                 cut = at - 1;
@@ -401,7 +415,7 @@ mod tests {
         UnicodeNormalization,
     };
 
-    use super::{ascii_end, NfcQuick, Stop, Unplaced};
+    use super::{ascii_end, char_beyond_ascii, NfcQuick, Stop, Unplaced, PLANE};
 
     #[test]
     fn the_tables_are_the_librarys_answers_for_every_character_of_the_plane() {
@@ -564,13 +578,21 @@ mod tests {
 
     #[test]
     fn the_ascii_end_is_the_first_byte_beyond_ascii_from_where_it_starts() {
-        for len in 0..48usize {
+        for len in (0..48usize).chain([63, 64, 65, 71, 72, 73, 127, 128, 129, 140]) {
             for stop in (0..len).map(Some).chain([None]) {
                 let mut bytes = vec![b'a'; len];
                 if let Some(stop) = stop {
                     bytes[stop] = 0xC3;
                 }
-                for start in 0..len {
+                let starts: Vec<usize> = if len <= 48 {
+                    (0..len).collect()
+                } else {
+                    [0, 1, 7, 8, 9, 63, 64, 65, 72, 127, 128]
+                        .into_iter()
+                        .filter(|&s| s < len)
+                        .collect()
+                };
+                for start in starts {
                     let want = (start..len).find(|&i| !bytes[i].is_ascii()).unwrap_or(len);
                     assert_eq!(
                         ascii_end(&bytes, start),
@@ -579,6 +601,161 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    fn check_scalar_reference(quick: &NfcQuick, text: &str) -> Result<bool, Unplaced> {
+        let bytes = text.as_bytes();
+        let mut at = 0;
+        let mut cut = 0;
+        let mut last = 0u8;
+        while at < bytes.len() {
+            if bytes[at].is_ascii() {
+                while at < bytes.len() && bytes[at].is_ascii() {
+                    at += 1;
+                }
+                cut = at - 1;
+                last = 0;
+                if at == bytes.len() {
+                    break;
+                }
+            }
+            let lead = bytes[at];
+            let (code, len) = char_beyond_ascii(bytes, at, lead);
+            at += len;
+            let code = code as usize;
+            if code < PLANE && NfcQuick::bit(&quick.plain, code) {
+                last = 0;
+                continue;
+            }
+            let ch = char::from_u32(code as u32).ok_or(Unplaced { cut, at: at - len })?;
+            let (yes, marked) = if code < PLANE {
+                (
+                    NfcQuick::bit(&quick.yes, code),
+                    NfcQuick::bit(&quick.marked, code),
+                )
+            } else {
+                (
+                    is_nfc_quick(std::iter::once(ch)) == IsNormalized::Yes,
+                    canonical_combining_class(ch) != 0,
+                )
+            };
+            let class = if marked {
+                canonical_combining_class(ch)
+            } else {
+                0
+            };
+            if last > class && class != 0 {
+                return Ok(false);
+            }
+            if !yes {
+                return Err(Unplaced { cut, at: at - len });
+            }
+            last = class;
+        }
+        Ok(true)
+    }
+
+    #[test]
+    fn check_matches_scalar_reference_across_chunk_boundaries_and_word_lanes() {
+        let quick = NfcQuick::read();
+        for len in [0usize, 7, 8, 9, 63, 64, 65, 71, 72, 73, 127, 128, 129, 200] {
+            let pure = "a".repeat(len);
+            assert_eq!(quick.check(&pure), Ok(true), "pure ASCII len={len}");
+            assert_eq!(
+                quick.check(&pure),
+                check_scalar_reference(&quick, &pure),
+                "pure ASCII ref len={len}"
+            );
+        }
+        for pos in [
+            0usize, 1, 7, 8, 9, 16, 24, 32, 40, 48, 56, 63, 64, 65, 71, 72, 73, 80, 81, 82, 127,
+            128, 129, 144, 145, 146,
+        ] {
+            let tail = 160usize.saturating_sub(pos);
+            let combining = format!("{}\u{0301}{}", "a".repeat(pos), "b".repeat(tail));
+            let expected = if pos == 0 {
+                Err(Unplaced { cut: 0, at: 0 })
+            } else {
+                Err(Unplaced {
+                    cut: pos - 1,
+                    at: pos,
+                })
+            };
+            assert_eq!(quick.check(&combining), expected, "combining at pos={pos}");
+            assert_eq!(
+                quick.check(&combining),
+                check_scalar_reference(&quick, &combining),
+                "combining ref pos={pos}"
+            );
+            assert_normalizes_as_the_library(&quick, &combining);
+            let precomposed = format!("{}\u{00E9}{}", "a".repeat(pos), "b".repeat(tail));
+            assert_eq!(
+                quick.check(&precomposed),
+                Ok(true),
+                "precomposed at pos={pos}"
+            );
+            let out_of_order = format!(
+                "{}\u{0E01}\u{0E48}\u{0E38}{}",
+                "a".repeat(pos),
+                "b".repeat(tail)
+            );
+            assert_eq!(
+                quick.check(&out_of_order),
+                Ok(false),
+                "out-of-order at pos={pos}"
+            );
+        }
+        for lane in 0..8usize {
+            let pos = 9 + lane * 8 + 3;
+            let s = format!("{}\u{0301}{}", "a".repeat(pos), "b".repeat(80));
+            assert_eq!(
+                quick.check(&s),
+                Err(Unplaced {
+                    cut: pos - 1,
+                    at: pos
+                }),
+                "chunk word lane={lane} pos={pos}"
+            );
+        }
+        let mut seed = 0x51A7_992B_3C4D_E801u64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let marks = [
+            "\u{0301}",
+            "\u{00E9}",
+            "\u{0E01}\u{0E48}\u{0E38}",
+            "\u{1100}\u{1161}",
+            "漢",
+        ];
+        let mut buf = String::with_capacity(256);
+        for case in 0..10_000usize {
+            buf.clear();
+            let segs = 1 + (next() % 3) as usize;
+            for _ in 0..segs {
+                let run = match next() % 6 {
+                    0 => (next() % 12) as usize,
+                    1 => 60 + (next() % 16) as usize,
+                    2 => 124 + (next() % 12) as usize,
+                    _ => (next() % 80) as usize,
+                };
+                for _ in 0..run {
+                    buf.push(b'a' as char);
+                }
+                if next() % 3 != 0 {
+                    buf.push_str(marks[(next() as usize) % marks.len()]);
+                }
+            }
+            assert_eq!(
+                quick.check(&buf),
+                check_scalar_reference(&quick, &buf),
+                "case={case} len={}",
+                buf.len()
+            );
         }
     }
 

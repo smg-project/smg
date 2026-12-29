@@ -77,7 +77,9 @@ use crate::{
     },
     routers::{
         common::{
-            header_utils, overload,
+            header_utils,
+            kv_transfer::is_moriio_worker,
+            overload,
             pair_index::PdPairIndex,
             pd_admission,
             place_request::{named_profile, place_request, tried_ids, TriedIds, PROFILE_HEADER},
@@ -88,7 +90,10 @@ use crate::{
             },
         },
         error,
-        grpc::utils::{error_reason_for_response, error_type_for_response},
+        grpc::{
+            common::stages::pd_protocol::PdProtocol,
+            utils::{error_reason_for_response, error_type_for_response},
+        },
     },
 };
 
@@ -155,6 +160,7 @@ pub(crate) struct PlacementInputs<'a> {
     pub missed: Option<&'a OnceLock<ByHost>>,
     pub paid_admission: Option<&'a Arc<str>>,
     pub paid_admission_kept: Option<&'a OnceLock<Arc<str>>>,
+    pub one_decode_room: bool,
 }
 
 #[derive(Default)]
@@ -3399,6 +3405,7 @@ struct PairGates<'a> {
     prefills: &'a [Arc<dyn Worker>],
     decodes: &'a [Arc<dyn Worker>],
     capacity: Option<&'a PrefillSelectionContext<'a>>,
+    one_decode_room: bool,
 }
 
 impl fmt::Debug for PairGates<'_> {
@@ -3438,6 +3445,23 @@ impl PairAdmission for PairGates<'_> {
     fn open_sides(&self) -> (bool, bool) {
         (self.capacity.is_none(), pd_admission::is_disabled())
     }
+
+    // A pair that dispatch would refuse never waits: dispatch reads the runtime of the prefill,
+    // and `SequentialPlan::decide` refuses a MoRIIO side.
+    fn waits_for_room(&self, prefill: usize, decode: usize) -> bool {
+        let (Some(prefill), Some(decode)) = (self.prefills.get(prefill), self.decodes.get(decode))
+        else {
+            return false;
+        };
+        let runtime = prefill.metadata().spec.runtime_type;
+        self.one_decode_room
+            && !pd_admission::admission_wait().is_zero()
+            && PdProtocol::for_runtime(runtime).is_some()
+            && decode.metadata().spec.runtime_type == runtime
+            && pd_admission::admission_window(decode.as_ref()).is_some_and(|window| window >= 1)
+            && !is_moriio_worker(prefill.as_ref())
+            && !is_moriio_worker(decode.as_ref())
+    }
 }
 
 struct ClaimedGates<'a> {
@@ -3469,6 +3493,10 @@ impl PairAdmission for ClaimedGates<'_> {
 
     fn open_sides(&self) -> (bool, bool) {
         self.gates.open_sides()
+    }
+
+    fn waits_for_room(&self, prefill: usize, decode: usize) -> bool {
+        self.gates.waits_for_room(prefill, decode)
     }
 }
 
@@ -3537,6 +3565,7 @@ fn with_pair_request<'e, R>(
         prefills: prefill.workers,
         decodes: decode.workers,
         capacity: prefill_capacity,
+        one_decode_room: inputs.one_decode_room,
     };
     let claimed = claimed.map(|claimed| ClaimedGates {
         gates: &gates,

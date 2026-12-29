@@ -127,6 +127,11 @@ fn open_feed(sink: &KvAdapter, row: WorkerId) {
     );
 }
 
+fn feed_of(sink: &Arc<KvAdapter>, row: WorkerId, url: &str) -> Arc<KvAdapter> {
+    let begun = sink.begin_with_runtime(row, (MODEL, url), None, || true);
+    sink.handle(begun.expect("the row begins"))
+}
+
 /// `None` where the rows' lock is held, or where the adapter keeps no entry of the row.
 fn mark_of(sink: &KvAdapter, row: WorkerId) -> Option<bool> {
     Some(sink.rows.try_lock()?.written.get(&row)?.leaving)
@@ -284,8 +289,9 @@ fn opened(f: &Fixture) -> (KvHost<Members>, Arc<KvAdapter>) {
         .get_by_url(URL)
         .expect("the worker's object");
     let ticket = host.enroll(&worker, MODEL);
-    let (sink, row) = host.open(ticket, &worker, MODEL).expect("the row's feed");
+    let (_, row) = host.open(ticket, &worker, MODEL).expect("the row's feed");
     assert_eq!(row, f.row);
+    let sink = Arc::clone(&host.sink);
     (host, sink)
 }
 

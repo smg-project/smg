@@ -458,6 +458,21 @@ pub fn recycled_bytes(buf: Vec<u8>) -> Bytes {
     })
 }
 
+/// Returns its buffer to the pool on drop unless taken with [`Self::take`].
+pub(crate) struct PooledFrame(pub(crate) Vec<u8>);
+
+impl PooledFrame {
+    pub(crate) fn take(&mut self) -> Vec<u8> {
+        std::mem::take(&mut self.0)
+    }
+}
+
+impl Drop for PooledFrame {
+    fn drop(&mut self) {
+        recycle(std::mem::take(&mut self.0));
+    }
+}
+
 struct Recycled {
     buf: Vec<u8>,
     pool: &'static BufferPool,
@@ -478,6 +493,44 @@ impl Drop for Recycled {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pooled_frame_recycles_on_drop_and_is_noop_after_take() {
+        static GUARD_POOL: BufferPool = BufferPool::new();
+        let len = SMALLEST;
+        let cap = allocation_capacity(len);
+
+        with_pool(&GUARD_POOL, || {
+            let _ = GUARD_POOL.trim_if_quiet() + GUARD_POOL.trim_if_quiet();
+            assert_eq!(GUARD_POOL.held(), 0);
+
+            drop(PooledFrame(take(len)));
+            assert_eq!(
+                GUARD_POOL.held(),
+                cap,
+                "dropping PooledFrame must recycle its buffer once"
+            );
+
+            let _ = GUARD_POOL.trim_if_quiet() + GUARD_POOL.trim_if_quiet();
+            assert_eq!(GUARD_POOL.held(), 0);
+
+            let mut guard = PooledFrame(take(len));
+            let taken = guard.take();
+            assert_eq!(taken.len(), len);
+            assert!(guard.0.is_empty(), "take must leave the guard empty");
+            drop(guard);
+            assert_eq!(
+                GUARD_POOL.held(),
+                0,
+                "dropping PooledFrame after take must be a no-op"
+            );
+            drop(taken);
+
+            let _ = GUARD_POOL.trim_if_quiet() + GUARD_POOL.trim_if_quiet();
+            assert_eq!(GUARD_POOL.trim_if_quiet(), 0);
+            assert_eq!(GUARD_POOL.held(), 0);
+        });
+    }
 
     #[test]
     fn idle_capacity_includes_the_cross_thread_float_shelf() {

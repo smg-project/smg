@@ -165,6 +165,7 @@ The contract was written for it: it has a push of the document "for every fallba
 
 ### Decision 7: shadow and explain
 
+A document names a shadow under a binding's `compare`: a second profile whose decisions are only counted.
 The engine runs a single request's shadow, and counts as skipped one that reads affinity rows of its own.
 Inside a lent placement map a head stands by the live profile's test of a worker.
 So a shadow that reads the live rows is counted as skipped too where the engine cannot tell that both profiles hold a worker to one test.
@@ -184,7 +185,7 @@ Under the rule its shadow starts from the session pins the live side read, and w
 A shadow with a picker of its own runs its own profile beside a side the assignment alone placed.
 A shadow that reads a ring where neither live side does is stated its own place on the lent ring ahead of that run, as a single request's shadow is.
 A host reads the shadow counts in one call of the engine (`InProcess::shadow_counts`).
-A gateway shows them at each scrape of its metrics endpoint, as the series `smg_policy_shadow_decisions_total`.
+A gateway shows them at each scrape of its metrics endpoint, as the series `smg_policy_compare_decisions_total`.
 A served controller shows its own under that name at each scrape of its endpoint.
 A gateway takes a document that names a pair's shadows.
 A served controller asks each side's shadow at a pair's first decision, and counts it behind the filing of the pair's leases.
@@ -591,9 +592,10 @@ The first token's 99th percentile read 20 to 35 percent above llm-d's at 4 to 16
 | Is issued and never sent | is not counted | counts until its worker's next report or the count's time limit, as a pair's decode does |
 
 The turn holds under a document whose admission states no load limit, not even a report-only one.
-Under any load limit the engine ends sends, and a later `sent.` limit trusts those ends.
+Under a load limit the engine ends sends, and a later `sent.` limit trusts those ends.
 A single counted at its issue and released unsent would then stand live until its worker's next report.
 So under a load limit, or behind a reload that superseded the decision, a single stays under (a); rate limits alone keep the turn.
+A spec of draws of two under report-only limits ([admission-spec.md](admission-spec.md) names its terms) ends none, and a later `sent.` limit starts from zero behind it; its singles still stay under (a).
 
 A prefill or decode frame that stands alone under a plan that pairs no side of its phase carries a single's lease and follows the same rule (if a host holds a standalone decode across prefill, it behaves as a pair's decode does).
 A request placed in the gateway's own process stays under (a) as well: its guard tells the dispatch where the guard is made, with no round trip.

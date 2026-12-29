@@ -17,6 +17,8 @@ use std::{
 use parking_lot::Mutex;
 use tokio::sync::{watch, Notify};
 
+#[cfg(any(test, feature = "test-util"))]
+pub use super::map::URL_LOOKUPS;
 #[doc(inline)]
 pub use super::scored::OverlapTable;
 pub use super::scored::{load_clock_packed, LoadKey, ScoredRow, ScoredRowTable, ScoredSummary};
@@ -83,6 +85,9 @@ pub(super) struct ReadBaselines {
     decode_window: DecodeWindow,
 }
 
+/// A placeholder's rank, when it was observed, and whether its servicer states that rank alone.
+pub(super) type PlaceholderObserve = (i32, Instant, bool);
+
 #[cfg_attr(test, derive(Clone, Debug))]
 pub(super) enum LoadOutcome {
     Start,
@@ -99,7 +104,7 @@ impl LoadOutcome {
 
     pub(super) fn report_with_observe(
         load: Arc<WorkerLoadResponse>,
-        placeholder_observe: &[(i32, Instant)],
+        placeholder_observe: &[PlaceholderObserve],
     ) -> Self {
         let sampled_at = load
             .sampled_at
@@ -312,6 +317,7 @@ pub(super) struct Reading {
     decode_mean: Option<DecodeMeanSample>,
     unmeasured_decode: bool,
     overlap: Option<Arc<[OverlapRank]>>,
+    lone_estimate_lead_ms: u8,
     complete_at: Option<Instant>,
     complete_ranks: u32,
 }
@@ -325,7 +331,7 @@ impl Reading {
         load: Arc<WorkerLoadResponse>,
         sampled_at: Instant,
         state: SampleState,
-        placeholder_observe: &[(i32, Instant)],
+        placeholder_observe: &[PlaceholderObserve],
     ) -> Self {
         // A gateway rollup can hold a whole fleet. Classify it once before publication.
         let has_pushed = load.source == LoadReportSource::Events;
@@ -382,7 +388,7 @@ impl Reading {
                     let observe_at = if row.is_placeholder {
                         placeholder_observe
                             .iter()
-                            .find_map(|&(rank, at)| (rank == row.dp_rank).then_some(at))
+                            .find_map(|&(rank, at, _)| (rank == row.dp_rank).then_some(at))
                             .unwrap_or(s_at)
                     } else {
                         s_at
@@ -399,6 +405,18 @@ impl Reading {
                 .collect::<Vec<_>>()
                 .into()
         });
+        // A servicer of one rank reads an estimate and hands it to the stream in one poll; one of
+        // several reads them all first. A placeholder states no age, so a wait for a full HTTP/2
+        // window to open does not show here, nor does the trip.
+        let lone_estimate_lead_ms = match (load.loads.as_slice(), placeholder_observe) {
+            ([row], &[(_, at, true)])
+                if row.num_waiting_reqs == 0 && row.num_waiting_uncached_tokens > 0 =>
+            {
+                let lead = at.saturating_duration_since(row.sampled_at.unwrap_or(sampled_at));
+                u8::try_from(lead.as_millis()).unwrap_or(0)
+            }
+            _ => 0,
+        };
         Self {
             load,
             sampled_at,
@@ -419,6 +437,7 @@ impl Reading {
             decode_mean: None,
             unmeasured_decode: false,
             overlap,
+            lone_estimate_lead_ms,
             complete_at,
             complete_ranks,
         }
@@ -628,7 +647,8 @@ impl LoadEntry {
     fn scored_cell(&self) -> Option<ScoredRowCell> {
         let sample = self.sample.as_ref().filter(|s| s.scored())?;
         let publication = NonZeroU64::new(self.publication)?;
-        let (summary, oldest) = ScoredSummary::from_report(&sample.load, sample.sampled_at);
+        let (mut summary, oldest) = ScoredSummary::from_report(&sample.load, sample.sampled_at);
+        summary.lone_estimate_lead_ms = sample.lone_estimate_lead_ms;
         #[cfg(any(test, feature = "test-util"))]
         let source_addr = if Weak::ptr_eq(&self.source, &LoadSnapshot::no_source()) {
             0
@@ -1538,6 +1558,26 @@ impl LoadSnapshot {
         })
     }
 
+    /// `worker`'s scored row and the running window kept for it, scored or not: by the slot of
+    /// `key`, or by one lookup by URL without one.
+    #[inline]
+    pub fn scored_row_and_window(
+        &self,
+        key: Option<&LoadKey>,
+        worker: &dyn Worker,
+    ) -> (Option<&ScoredRow>, Option<NonZeroU32>) {
+        let Some((key, slot)) = key.and_then(|key| Some((key, key.slot()?))) else {
+            let entry = self.entries.get(worker.url());
+            let entry = entry.filter(|entry| entry.matches_worker(worker));
+            let row = entry.and_then(|entry| self.scored_rows.get_by_slot(entry.key.slot()));
+            return (row, entry.and_then(|e| e.sample.as_ref()?.running_window));
+        };
+        let row = self.scored_rows.table().get(key, worker);
+        let stated = row.and_then(|row| NonZeroU32::new(row.summary.max_running));
+        let kept = || self.scored_rows.window(slot, worker);
+        (row, stated.or_else(kept))
+    }
+
     /// `worker`'s scored `(publication, published_at, complete_ranks)` for O(1) credit checks.
     #[inline]
     pub fn scored_coverage_for(&self, worker: &dyn Worker) -> Option<ScoredCoverage> {
@@ -1761,9 +1801,16 @@ impl LoadSnapshot {
 }
 
 fn sync_scored_row(scored_rows: &mut ScoredRows, entry: &LoadEntry) {
-    match entry.scored_cell() {
+    let cell = entry.scored_cell();
+    let source = entry.source.as_ptr() as *const () as usize;
+    let (source, stated) = cell.map_or((source, 0), |c| (c.source_addr, c.row.summary.max_running));
+    match cell {
         Some(cell) => scored_rows.set(entry.key.slot(), cell, entry.scored_overlap()),
         None => scored_rows.clear(entry.key.slot()),
+    }
+    let kept = entry.sample.as_ref().and_then(|s| s.running_window);
+    if let Some((slot, window)) = entry.key.slot().zip(kept).filter(|_| stated == 0) {
+        scored_rows.keep_window(slot, (source, window));
     }
 }
 
@@ -2206,7 +2253,7 @@ impl<G: Generation> LoadState<G> {
                                         if let Some(sample) = slot.sample.as_mut() {
                                             snapshot.counts.retire_mean(sample);
                                         }
-                                        snapshot.scored_rows.clear(slot.key.slot());
+                                        sync_scored_row(&mut snapshot.scored_rows, slot);
                                         if let Some(key) = &key {
                                             touched.push(Arc::clone(key));
                                         }
@@ -2401,7 +2448,7 @@ impl<G: Generation> LoadState<G> {
                             if let Some(sample) = entry.sample.as_mut() {
                                 snapshot.counts.retire_mean(sample);
                             }
-                            snapshot.scored_rows.clear(entry.key.slot());
+                            sync_scored_row(&mut snapshot.scored_rows, entry);
                             touched.push(Arc::clone(key));
                         }
                         changed.record(Arc::clone(key));
@@ -5172,6 +5219,10 @@ mod tests {
         let starting = state.snapshot();
         assert!(starting.scored_for(worker.as_ref()).is_none());
         assert!(starting.scored_with_baseline_for(worker.as_ref()).is_none());
+        assert!(starting
+            .scored_row_and_window(None, worker.as_ref())
+            .0
+            .is_none());
 
         let t0 = tick();
         let mut load0 = one_rank_load_reqs_only(0, 0.5, 10.0);
@@ -5191,8 +5242,15 @@ mod tests {
         assert_eq!(sb.sample.sampled_at, sf_sample.sampled_at);
         assert_eq!(sb.sample.starting, sf_sample.starting);
         assert_eq!(sb.decode_slot, sf_decode);
+        let decode0 = sb.decode_slot.expect("decode slot");
         let slot0 = sb.baseline_slot.expect("baseline slot");
         assert_eq!(slot0.get(), 1);
+        let row = live
+            .scored_row_and_window(None, worker.as_ref())
+            .0
+            .expect("row");
+        assert_eq!(row.publication.get(), sb.sample.publication);
+        assert_eq!(row.decode_slot, Some(decode0));
         assert_eq!(
             live.local_baseline(slot0),
             Some(LocalBaseline {
@@ -5208,6 +5266,10 @@ mod tests {
         assert!(live
             .scored_with_baseline_for(replacement.as_ref())
             .is_none());
+        assert!(live
+            .scored_row_and_window(None, replacement.as_ref())
+            .0
+            .is_none());
 
         state.publish(vec![(Arc::clone(&worker), Failed)]);
         let kept = state.snapshot();
@@ -5217,7 +5279,14 @@ mod tests {
             .expect("kept baseline");
         assert_eq!(kb.sample.publication, kf_sample.publication);
         assert_eq!(kb.decode_slot, kf_decode);
+        assert_eq!(kb.decode_slot, Some(decode0));
         assert_eq!(kb.baseline_slot, Some(slot0));
+        let row = kept
+            .scored_row_and_window(None, worker.as_ref())
+            .0
+            .expect("row");
+        assert_eq!(row.publication.get(), kb.sample.publication);
+        assert_eq!(row.decode_slot, Some(decode0));
         assert_eq!(
             kept.local_baseline(slot0),
             Some(LocalBaseline {
@@ -5231,11 +5300,19 @@ mod tests {
         let aged = state.snapshot();
         assert!(aged.scored_for(worker.as_ref()).is_none());
         assert!(aged.scored_with_baseline_for(worker.as_ref()).is_none());
+        assert!(aged
+            .scored_row_and_window(None, worker.as_ref())
+            .0
+            .is_none());
 
         state.publish(vec![(Arc::clone(&worker), Empty)]);
         let withdrawn = state.snapshot();
         assert!(withdrawn
             .scored_with_baseline_for(worker.as_ref())
+            .is_none());
+        assert!(withdrawn
+            .scored_row_and_window(None, worker.as_ref())
+            .0
             .is_none());
         assert_eq!(withdrawn.local_baseline(slot0), None);
         assert_eq!(
@@ -6110,6 +6187,106 @@ mod tests {
             150_000,
             "decode slot and baseline column must agree on the synthetic fallback baseline"
         );
+    }
+
+    /// The scored row's own window and the kept one, which the worker's key gives as the URL does.
+    fn row_and_kept(
+        snapshot: &LoadSnapshot,
+        worker: &Arc<dyn Worker>,
+    ) -> (Option<u32>, Option<u32>) {
+        let (row, window) = snapshot.scored_row_and_window(None, worker.as_ref());
+        let entry = snapshot.entries.get(worker.url());
+        let key = entry.map_or_else(
+            || key_for_worker(worker.as_ref()),
+            |entry| entry.key.clone(),
+        );
+        URL_LOOKUPS.set(0);
+        let (by_key, kept) = snapshot.scored_row_and_window(Some(&key), worker.as_ref());
+        let lookups = usize::from(key.slot().is_none());
+        assert_eq!(URL_LOOKUPS.get(), lookups, "a slot needs no lookup by URL");
+        assert_eq!(by_key.map(ptr::from_ref), row.map(ptr::from_ref));
+        assert_eq!(kept, window);
+        let scored = snapshot.scored_row_for(worker.as_ref());
+        assert_eq!(row.map(ptr::from_ref), scored.map(ptr::from_ref));
+        (
+            row.map(|row| row.summary.max_running),
+            window.map(NonZeroU32::get),
+        )
+    }
+
+    #[test]
+    fn a_kept_window_stands_beside_its_row_and_outlives_it() {
+        for slotted in [true, false] {
+            let (registry, state) = setup();
+            let worker = ready_worker("http://w-win:8080", "m");
+            registry.register(Arc::clone(&worker)).unwrap();
+            let read = || row_and_kept(&state.snapshot(), &worker);
+            let report = |windows: &[(i32, bool)]| {
+                let outcome = windowed_outcome(2, windows, tick());
+                state.publish(vec![(Arc::clone(&worker), outcome)]);
+            };
+            // An entry without a slot has no scored row.
+            let row = |window: u32| slotted.then_some(window);
+            assert_eq!(read(), (None, None));
+            start_idle(&state, &worker);
+            if !slotted {
+                state.rebuild(|snapshot, changed| {
+                    let entry = snapshot.entries.get_mut(worker.url()).expect("started");
+                    entry.key = LoadKey::without_slot(worker.url());
+                    changed.record(Arc::from(worker.url()));
+                });
+            }
+            assert_eq!(read(), (None, None), "a start states no window");
+
+            report(&[(3, false), (3, false)]);
+            assert_eq!(read(), (row(6), Some(6)), "slotted: {slotted}");
+            let replacement = ready_worker(worker.url(), "m");
+            let replaced = || row_and_kept(&state.snapshot(), &replacement);
+            assert_eq!(replaced(), (None, None));
+            report(&[(3, false)]);
+            assert_eq!(read(), (row(0), Some(6)), "a partial report keeps it");
+            assert_eq!(replaced(), (None, None));
+            report(&[(4, false), (4, false)]);
+            assert_eq!(read(), (row(8), Some(8)), "a whole report takes its place");
+            report(&[(0, false), (0, false)]);
+            assert_eq!(read(), (row(0), None), "a whole report of none ends it");
+
+            report(&[(3, false), (3, false)]);
+            state.publish(vec![(Arc::clone(&worker), Failed)]);
+            assert_eq!(read(), (None, Some(6)), "an idle worker's failed poll");
+            assert_eq!(replaced(), (None, None));
+            report(&[(3, false), (3, false)]);
+            state.recover(Vec::new());
+            assert_eq!(read(), (None, Some(6)), "a report set aside at a restart");
+
+            state.publish(vec![(Arc::clone(&worker), Empty)]);
+            assert_eq!(read(), (None, None), "a withdrawal");
+            assert!(state.snapshot().scored_rows.is_empty());
+        }
+    }
+
+    #[test]
+    fn a_lookup_by_url_takes_the_kept_window_from_the_entry_it_found() {
+        let (registry, state) = setup();
+        let worker = ready_worker("http://w-win-url:8080", "m");
+        registry.register(Arc::clone(&worker)).unwrap();
+        for windows in [&[(3, false), (3, false)][..], &[(3, false)]] {
+            let outcome = windowed_outcome(2, windows, tick());
+            state.publish(vec![(Arc::clone(&worker), outcome)]);
+        }
+        let mut snapshot = LoadSnapshot::clone(&state.snapshot());
+        let key = key_for_worker(worker.as_ref());
+        let window = |snapshot: &LoadSnapshot, key| {
+            let (_, window) = snapshot.scored_row_and_window(key, worker.as_ref());
+            window.map(NonZeroU32::get)
+        };
+        assert_eq!(window(&snapshot, Some(&key)), Some(6));
+        // With nothing left by slot, a second lookup there comes back without a window.
+        snapshot.scored_rows.clear(key.slot());
+        assert_eq!(window(&snapshot, Some(&key)), None);
+        URL_LOOKUPS.set(0);
+        assert_eq!(window(&snapshot, None), Some(6));
+        assert_eq!(URL_LOOKUPS.get(), 1);
     }
 
     #[test]

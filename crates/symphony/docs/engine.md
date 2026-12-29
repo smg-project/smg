@@ -255,6 +255,45 @@ state moves the engine as any terminal does, and anything else starts the turn i
 where it is read; the first piece is the replay's first, or the output's when the prompt left
 nothing to replay.
 
+## A request's stop strings
+
+An engine given a request's stop strings (`Engine::stopping_at`, `StopStrings`) ends its output
+at them itself, and its driver's decoder matches none. The strings are matched in front of the
+scan, on the bytes the engine has not read yet (`engine/stops.rs`).
+
+- **Outside a thought** a byte that may begin a stop is not read until the bytes after it decide.
+  At a match the engine reads what the stop leaves (the text before a hidden stop, through a
+  visible one) and nothing after it. A call the stop falls in therefore ends as a cut call does
+  and is never completed, and the finish is `Other("stop")`.
+- **Inside a thought** the stops rest: the thought's bytes go to the engine as they come, its
+  close among them. They rest for a table that bounds its thoughts by one opener and one close,
+  where no stop holds either marker (`StopStrings::rest_in_thoughts`), and count everywhere
+  otherwise. `StopStrings::new` takes the model's table before a request's variant is made of it;
+  the engine given the stops may run a variant.
+- **The opener.** A stop counts in an opener that is text, such as one written in a call's
+  arguments, and never runs into one that opens a thought. The engine says which an opener is
+  before it reads it, from where it stands: text moves it to no other state, so its state and the
+  table's rows for the opener answer (`Format::thought_opens_from`). A copy of the engine reads
+  ahead instead in two cases, since only reading says where the engine will stand. One is bytes
+  a stop still holds that end a marker themselves (a stop such as `><`, held at the last byte of
+  a call's closing tag). The other is a table whose state cannot say what an opener is: one with
+  a row for the opener that depends on the text before it, a turn that starts in a state of its
+  own, a forced call's variant, or another marker that ends as the opener begins.
+- **Tokens.** A token's bytes held for a stop are counted at the token that releases them. A stop
+  counts only where the token that brought its last byte comes after the first `min_tokens`
+  (`StopStrings::after`). `Engine::tokens_resolved` says how many tokens are resolved: the
+  tokens after the first one whose bytes may still begin an opener are not.
+- **The end.** `Input::End` first reads what is held as the output's end, where a stop may still
+  end it. A driver calls `Engine::settle_stops` earlier to learn how the output ended
+  (`Engine::stopped_at`) before it names the finish, or to feed text no stop applies to, such as
+  a stop token's own.
+
+A hidden stop's own bytes and the output after a stop are not read, so they reach no event: the
+rule that every byte lands in one event holds for the bytes the engine reads.
+
+An engine given no stop strings pays one test of a field a delta. With them, a delta that holds
+none of the bytes a stop, the opener or the close begins with is read as before.
+
 ## The shape of a step's events
 
 The engine fills a buffer the caller keeps; it never hands out a vector of its own. One

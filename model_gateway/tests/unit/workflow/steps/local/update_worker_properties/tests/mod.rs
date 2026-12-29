@@ -2339,11 +2339,13 @@ async fn a_rebuild_carries_the_card_record_and_a_replacement_drops_it() {
     );
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+/// On one thread the started stream's task cannot hold the slot lock while the step fails; the step
+/// would then leave the retirement to a later task.
+#[tokio::test]
 async fn partial_update_failure_retires_already_replaced_rank_stalls() {
     use smg_worker::{identity::basic::StallReason, kv_events::SubscriptionKind};
 
-    use crate::policies::kv_index::event_monitor::KvEventMonitor;
+    use crate::kv_events::event_monitor::KvEventMonitor;
 
     let make = |rank: usize| -> Arc<dyn Worker> {
         Arc::new(

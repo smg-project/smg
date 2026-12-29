@@ -34,7 +34,6 @@ pub mod expected_wait;
 mod factory;
 pub mod hash_ring;
 mod kept_rings;
-pub mod kv_index;
 mod labels;
 mod least_load;
 mod lent_trees;
@@ -71,6 +70,9 @@ pub(crate) use registry::UnderController;
 pub use registry::{PolicyRegistry, Side};
 pub use round_robin::RoundRobinPolicy;
 pub(crate) use smg_worker::periodic_task as utils;
+
+// The public path that crates outside this one know the module by.
+pub use crate::kv_events as kv_index;
 
 /// A load balancing policy, for regular single-worker selection and for PD dual-worker selection.
 pub trait LoadBalancingPolicy: Send + Sync + Debug {

@@ -1888,7 +1888,12 @@ fn a_batch_gives_the_storage_a_sent_request_returned_to_its_larger_buffer() {
         }))
     };
     let small = pixels(640, 480);
-    for (sent_images, width, height, crops) in [(2, 1024, 768, 4), (4, 1920, 1080, 8)] {
+    // `pool_bytes` is the cut's class (4 and 8 MiB) plus one band's 1 MiB class. The bands ask
+    // 532,224 and 538,272 bytes, under 3% over 512 KiB, so a smaller band budget moves the pin.
+    for (sent_images, width, height, crops, pool_calls, pool_bytes) in [
+        (2, 1024, 768, 4, 2, 5 << 20),
+        (4, 1920, 1080, 8, 2, 9 << 20),
+    ] {
         let next = pixels(width, height);
         for _ in 0..2 {
             drop(step3.preprocess(&[&next]).expect("preprocess"));
@@ -1908,9 +1913,13 @@ fn a_batch_gives_the_storage_a_sent_request_returned_to_its_larger_buffer() {
         );
         assert_eq!(
             (without.calls, without.bytes),
-            (with.calls + 1, with.bytes + crops_bytes),
-            "{width}x{height} behind {sent_images} sent views: the call allocates its crops of \
-             {crops_bytes} bytes beside the returned storage, not its views of {views_bytes}"
+            (
+                with.calls + 1 - pool_calls,
+                with.bytes + crops_bytes - pool_bytes
+            ),
+            "{width}x{height} behind {sent_images} sent views: the second call allocates \
+             {crops_bytes} crop bytes beside the returned storage (not {views_bytes} view bytes) \
+             while reusing the {pool_calls} pooled buffers ({pool_bytes} bytes) filled by the first"
         );
     }
 }
@@ -4644,20 +4653,38 @@ fn clip_resize_scratch_reuses_frame_and_band_buffers_across_video_families() {
             Ok(()),
         );
         let _ = trim_pool();
-        let big_raw: Vec<u8> = (0..650_usize * 500 * 3).map(|i| (i % 251) as u8).collect();
+        let big_raw: Vec<u8> = (0..1030_usize * 780 * 3).map(|i| (i % 251) as u8).collect();
         let big_f = RgbFrameRef {
-            width: 650,
-            height: 500,
+            width: 1030,
+            height: 780,
             data: &big_raw,
         };
-        let out = qwen
-            .preprocess_video_rgb(&[big_f, big_f], &VideoClipOptions::sampled_at(2.0))
-            .expect("pool2");
+        let clip = VideoClipOptions::sampled_at(2.0);
+        let warm = qwen
+            .preprocess_video_rgb(&[big_f, big_f], &clip)
+            .expect("pool2 warm");
+        drop(warm);
+        let _ = trim_pool();
+        let (out, count) = counted(|| {
+            qwen.preprocess_video_rgb(&[big_f, big_f], &clip)
+                .expect("pool2")
+        });
         let leaked = trim_pool();
         assert_eq!(
             leaked, 0,
             "split ClipResizeScratch left {leaked} B in buffer_pool"
         );
+        if cfg!(target_arch = "x86_64") {
+            let frame_bytes = 1024 * 768 * 3;
+            let slots_and_out = 2 * frame_bytes + buffer_pool::allocation_capacity(2 * frame_bytes);
+            assert_eq!(out.item_sizes, vec![(1030, 780)]);
+            assert!(
+                count.bytes < slots_and_out + 256 * 1024,
+                "expected split Pool(2) resize to keep ClipResizeScratch::mid off the calling \
+                 thread, got {} B (slots+out={slots_and_out})",
+                count.bytes
+            );
+        }
         drop(out);
         let _ = trim_pool();
         std::fs::write(&completed, b"ok").expect("record child completion");

@@ -42,6 +42,7 @@ struct Params {
     patch: usize,
     merge: usize,
     temporal: usize,
+    pad_before_resize: bool,
     factor: usize,
     min_pixels: usize,
     max_pixels: usize,
@@ -196,6 +197,7 @@ impl Params {
             patch,
             merge,
             temporal,
+            pad_before_resize: false,
             factor,
             min_pixels,
             max_pixels,
@@ -265,6 +267,19 @@ impl Params {
         patches / (self.merge * self.merge)
     }
 
+    fn video_budget_frames(self, frames: usize) -> Result<usize, TransformError> {
+        if frames == 0 {
+            return Err(TransformError::EmptyBatch);
+        }
+        if self.pad_before_resize {
+            frames
+                .checked_next_multiple_of(self.temporal)
+                .ok_or_else(|| overflow_error("GLM frame count"))
+        } else {
+            Ok(frames)
+        }
+    }
+
     fn geometry(
         self,
         frames: usize,
@@ -276,8 +291,9 @@ impl Params {
         }
         let align =
             |value: usize| product(&[value.div_ceil(self.factor), self.factor], "GLM alignment");
-        let aligned_frames = (round_half_to_even(frames as f64 / self.temporal as f64) as usize
-            * self.temporal)
+        let aligned_frames = (round_half_to_even(frames as f64 / self.temporal as f64) as usize)
+            .checked_mul(self.temporal)
+            .ok_or_else(|| overflow_error("GLM frame alignment"))?
             .max(self.temporal);
         let volume = |n: usize, h: usize, w: usize| {
             (n as u128)
@@ -777,8 +793,11 @@ fn wire_len(elements: &[usize], element_size: usize) -> Result<usize, TransformE
         .ok_or_else(|| shape("GLM image batch size overflow"))
 }
 
-/// The merged blocks go to the pool in bands by the rule [`EncoderInput::into_bytes_as`] splits its
-/// patch rows by: at least 32 patches a band.
+/// Measured wire crossover: 512 px stays serial, 640 px and up split at grain 32.
+pub(in crate::vision) const WIRE_PATCHES_SPLIT_MIN_BYTES: usize = 4 << 20;
+/// Fine grain above the byte gate so >= 256 patches fill all 8 threads without a two-task valley.
+pub(in crate::vision) const WIRE_PATCHES_GRAIN: usize = 32;
+
 fn write_image_wire(
     rgb: &[u8],
     geometry: Geometry,
@@ -787,7 +806,12 @@ fn write_image_wire(
     band: &mut [u8],
 ) -> Result<(), TransformError> {
     let (grid_h, grid_w) = params.patch_grid(geometry);
-    let tasks = execution::task_count(band.len(), grid_h * grid_w, 32);
+    let tasks = execution::task_count_above(
+        WIRE_PATCHES_SPLIT_MIN_BYTES,
+        band.len(),
+        grid_h * grid_w,
+        WIRE_PATCHES_GRAIN,
+    );
     write_image_wire_in_bands(rgb, geometry, params, writer, band, tasks)
 }
 
@@ -1111,7 +1135,12 @@ fn write_image_wire_f16(
     band: &mut [u8],
 ) -> Result<(), TransformError> {
     let (grid_h, grid_w) = params.patch_grid(geometry);
-    let tasks = execution::task_count(band.len(), grid_h * grid_w, 32);
+    let tasks = execution::task_count_above(
+        WIRE_PATCHES_SPLIT_MIN_BYTES,
+        band.len(),
+        grid_h * grid_w,
+        WIRE_PATCHES_GRAIN,
+    );
     if splits_short_rows(params.patch) {
         write_image_wire_in_bands_of::<true, _>(rgb, geometry, params, &formula, band, tasks)
     } else {
@@ -1337,7 +1366,8 @@ fn preprocess_video_frames<F: RgbSource>(
         .ok_or(TransformError::EmptyBatch)?
         .dimensions();
     let mut values = Vec::new();
-    let patches = encode::<true, _>(frames, frames.len(), params, pixels, &mut values)?;
+    let budget_frames = params.video_budget_frames(frames.len())?;
+    let patches = encode::<true, _>(frames, budget_frames, params, pixels, &mut values)?;
     let fps = clip.sample_fps;
     if !fps.is_finite() || fps <= 0.0 {
         return Err(shape(format!("GLM video fps must be positive, got {fps}")));
@@ -1513,6 +1543,36 @@ impl Glm53FlashProcessor {
             pixels,
             f16_formula,
         })
+    }
+
+    /// Size the video canvas for the frame count padded to a temporal multiple, as GLM-5.4
+    /// (`glm_loop`) repeats an odd trailing frame before resizing. Ignored for image processors.
+    #[must_use]
+    pub fn with_pad_before_resize(mut self, pad: bool) -> Self {
+        self.params.pad_before_resize = pad && self.modality == Modality::Video;
+        self
+    }
+
+    fn video_num_tokens(
+        &self,
+        width: u32,
+        height: u32,
+        frames: usize,
+    ) -> Result<usize, TransformError> {
+        let params = self.params_for(Modality::Video)?;
+        let budget = params.video_budget_frames(frames)?;
+        let geometry = params.input_geometry(
+            self.pixels.do_resize,
+            budget,
+            true,
+            height as usize,
+            width as usize,
+        )?;
+        let (grid_h, grid_w) = params.patch_grid(geometry);
+        let grid_t = frames.div_ceil(params.temporal);
+        let count = product(&[grid_t, grid_h, grid_w], "GLM patch count")?;
+        product(&[count, params.features()], "GLM patch output size")?;
+        Ok(params.tokens(count))
     }
 
     fn image_geometry(
@@ -1719,6 +1779,15 @@ impl VisionPreProcessor for Glm53FlashProcessor {
         let (params, geometry) = self.image_geometry(width, height)?;
         let (grid_h, grid_w) = params.patch_grid(geometry);
         Ok(params.tokens(grid_h * grid_w))
+    }
+
+    fn calculate_video_num_tokens(
+        &self,
+        width: u32,
+        height: u32,
+        frames: usize,
+    ) -> Option<Result<usize, TransformError>> {
+        (self.modality == Modality::Video).then(|| self.video_num_tokens(width, height, frames))
     }
 
     fn model_name(&self) -> &'static str {
@@ -4214,5 +4283,186 @@ mod tests {
         }
         assert_eq!(checked_rgb_len(usize::MAX, 1), None);
         assert!(validate_rgb(usize::MAX, 1, 0).is_err());
+    }
+
+    #[test]
+    fn pad_before_resize_aligns_odd_frame_video_canvas_budget() {
+        let cfg =
+            PreProcessorConfig::from_json(r#"{"do_resize":true,"max_video_tokens":36}"#).unwrap();
+        let default_proc = Glm53FlashProcessor::from_config_for(&cfg, Modality::Video).unwrap();
+        let padded_proc = default_proc.clone().with_pad_before_resize(true);
+        let clip = VideoClipOptions::sampled_at(2.0);
+
+        let five: Vec<DynamicImage> = (0..5)
+            .map(|k| crate::test_support::lcg_rgb_image(224, 224, 10 + k))
+            .collect();
+        let mut six = five.clone();
+        six.push(five[4].clone());
+
+        let unpadded = default_proc.preprocess_video(&five, &clip).unwrap();
+        let padded = padded_proc.preprocess_video(&five, &clip).unwrap();
+        let explicit_six = default_proc.preprocess_video(&six, &clip).unwrap();
+
+        let grid = |out: &PreprocessedEncoderInputs| match out.model_specific.get("video_grid_thw")
+        {
+            Some(ModelSpecificValue::IntTensor { data, shape }) => (data.clone(), shape.clone()),
+            other => panic!("expected video_grid_thw IntTensor, got {other:?}"),
+        };
+        assert_eq!(
+            padded.feature_token_counts,
+            explicit_six.feature_token_counts
+        );
+        assert_eq!(grid(&padded), grid(&explicit_six));
+        assert_eq!(
+            padded.encoder_input.write_as(EncoderDtype::Uint8),
+            explicit_six.encoder_input.write_as(EncoderDtype::Uint8)
+        );
+        assert!(
+            padded.feature_token_counts[0] < unpadded.feature_token_counts[0],
+            "expected padded 5-frame budget ({}) < unpadded ({})",
+            padded.feature_token_counts[0],
+            unpadded.feature_token_counts[0]
+        );
+
+        let three_small: Vec<DynamicImage> = (0..3)
+            .map(|k| crate::test_support::lcg_rgb_image(10, 10, 30 + k))
+            .collect();
+        let mut four_small = three_small.clone();
+        four_small.push(three_small[2].clone());
+        let unpadded_small = default_proc.preprocess_video(&three_small, &clip).unwrap();
+        let padded_small = padded_proc.preprocess_video(&three_small, &clip).unwrap();
+        let explicit_four = default_proc.preprocess_video(&four_small, &clip).unwrap();
+        assert_eq!(
+            padded_small.feature_token_counts,
+            explicit_four.feature_token_counts
+        );
+        assert_eq!(padded_small.feature_token_counts, vec![18]);
+        assert_eq!(unpadded_small.feature_token_counts, vec![32]);
+
+        let img_proc = Glm53FlashProcessor::from_config_for(&cfg, Modality::Image)
+            .unwrap()
+            .with_pad_before_resize(true);
+        assert!(!img_proc.params.pad_before_resize);
+    }
+
+    #[test]
+    fn calculate_video_num_tokens_matches_encoder_and_enforces_limits() {
+        let img_proc =
+            Glm53FlashProcessor::from_config_for(&PreProcessorConfig::default(), Modality::Image)
+                .unwrap();
+        assert!(img_proc.calculate_video_num_tokens(224, 224, 2).is_none());
+
+        let clip = VideoClipOptions::sampled_at(2.0);
+        let default_vid =
+            Glm53FlashProcessor::from_config_for(&PreProcessorConfig::default(), Modality::Video)
+                .unwrap();
+        let padded_vid = default_vid.clone().with_pad_before_resize(true);
+
+        for (w, h, n) in [(448u32, 336u32, 5usize), (448, 336, 6), (10, 10, 3)] {
+            let frames: Vec<DynamicImage> = (0..n)
+                .map(|_| crate::test_support::create_test_image(w, h, Rgb([4, 5, 6])))
+                .collect();
+            for proc in [&default_vid, &padded_vid] {
+                let out = proc.preprocess_video(&frames, &clip).unwrap();
+                assert_eq!(
+                    proc.calculate_video_num_tokens(w, h, n).unwrap().unwrap(),
+                    out.feature_token_counts[0],
+                    "{w}x{h} n={n} pad={}",
+                    proc.params.pad_before_resize
+                );
+            }
+        }
+        assert_eq!(
+            padded_vid
+                .calculate_video_num_tokens(1920, 1080, 120)
+                .unwrap()
+                .unwrap(),
+            161_460
+        );
+
+        for (json_cfg, w, h, n, expected) in [
+            (
+                r#"{"do_resize":true,"max_video_tokens":36}"#,
+                224u32,
+                224u32,
+                5usize,
+                None,
+            ),
+            (
+                r#"{"do_resize":true,"patch_expand_factor":2,"temporal_patch_size":3}"#,
+                252,
+                252,
+                5,
+                Some(200),
+            ),
+            (r#"{"do_resize":false}"#, 56, 56, 3, None),
+        ] {
+            let cfg = PreProcessorConfig::from_json(json_cfg).unwrap();
+            let frames: Vec<DynamicImage> = (0..n)
+                .map(|_| crate::test_support::create_test_image(w, h, Rgb([7, 8, 9])))
+                .collect();
+            for pad in [false, true] {
+                let proc = Glm53FlashProcessor::from_config_for(&cfg, Modality::Video)
+                    .unwrap()
+                    .with_pad_before_resize(pad);
+                let out = proc.preprocess_video(&frames, &clip).unwrap();
+                let est = proc.calculate_video_num_tokens(w, h, n).unwrap().unwrap();
+                assert_eq!(est, out.feature_token_counts[0], "{json_cfg} pad={pad}");
+                if let Some(expected) = expected {
+                    assert_eq!(est, expected, "{json_cfg} pad={pad}");
+                }
+            }
+        }
+        assert_eq!(
+            default_vid
+                .calculate_video_num_tokens(252, 252, 5)
+                .unwrap()
+                .unwrap(),
+            243
+        );
+
+        let no_resize = Glm53FlashProcessor::from_config_for(
+            &PreProcessorConfig::from_json(r#"{"do_resize":false}"#).unwrap(),
+            Modality::Video,
+        )
+        .unwrap();
+        assert!(matches!(
+            no_resize.calculate_video_num_tokens(50, 50, 2),
+            Some(Err(TransformError::ShapeError(_)))
+        ));
+
+        for (w, h) in [(7000u32, 7000u32), (8000, 8000), (8192, 8192)] {
+            let err = padded_vid
+                .calculate_video_num_tokens(w, h, 2)
+                .unwrap()
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("536870912"), "{w}x{h}: {err}");
+        }
+        assert!(padded_vid
+            .calculate_video_num_tokens(4000, 3000, 2)
+            .unwrap()
+            .is_ok());
+
+        for proc in [&default_vid, &padded_vid] {
+            assert!(matches!(
+                proc.calculate_video_num_tokens(224, 224, 0),
+                Some(Err(TransformError::EmptyBatch))
+            ));
+            for (w, h, n) in [
+                (0u32, 224u32, 2usize),
+                (224, 0, 2),
+                (224, 224, usize::MAX / 2),
+                (224, 224, usize::MAX),
+            ] {
+                assert!(
+                    matches!(
+                        proc.calculate_video_num_tokens(w, h, n),
+                        Some(Err(TransformError::ShapeError(_)))
+                    ),
+                    "{w}x{h} n={n}"
+                );
+            }
+        }
     }
 }

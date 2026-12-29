@@ -665,8 +665,8 @@ pub(crate) fn with_kept(
     let mut cut = Vec::with_capacity(segments.len());
     for segment in segments {
         let mut cursor = 0;
-        if !segment.allow_special {
-            let text = segment.text.as_str();
+        if !segment.allow_special() {
+            let text = segment.text_ref().as_str();
             for (range, id) in added.tokens(text) {
                 if kept.binary_search(&id).is_ok() {
                     if cursor < range.start {
@@ -679,8 +679,8 @@ pub(crate) fn with_kept(
         }
         if cursor == 0 {
             cut.push(segment);
-        } else if cursor < segment.text.len() {
-            cut.push(PromptSegment::text(&segment.text[cursor..]));
+        } else if cursor < segment.text_ref().len() {
+            cut.push(PromptSegment::text(&segment.text_ref()[cursor..]));
         }
     }
     cut
@@ -1703,7 +1703,9 @@ mod tests {
                 assert_eq!(ranges, vec![pos..pos + 5], "flatten mismatch at {pos}");
                 assert_eq!(flat.len(), base.len() + 5);
                 let segs = segments(&with_mark).unwrap();
-                assert!(segs.iter().any(|s| s.allow_special && s.text == "<|c|>"));
+                assert!(segs
+                    .iter()
+                    .any(|s| s.allow_special() && s.text_ref() == "<|c|>"));
             }
         }
 

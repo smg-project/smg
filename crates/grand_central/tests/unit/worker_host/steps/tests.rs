@@ -1209,10 +1209,9 @@ async fn a_removal_leaves_workers_without_a_row() {
 #[cfg(feature = "controller")]
 #[test]
 fn a_removal_skip_logs_one_reason_and_masks_the_address() {
-    use tracing::{
-        subscriber::{self, NoSubscriber},
-        Dispatch, Level,
-    };
+    use tracing::Level;
+
+    use crate::tests::logs::subscribe;
 
     let log = tempfile::NamedTempFile::new().expect("a file for this case");
     let subscriber = tracing_subscriber::fmt()
@@ -1221,8 +1220,7 @@ fn a_removal_skip_logs_one_reason_and_masks_the_address() {
         .without_time()
         .with_writer(log.reopen().expect("the log writer"))
         .finish();
-    let _beside = Dispatch::new(NoSubscriber::default());
-    let _kept = subscriber::set_default(subscriber);
+    let _kept = subscribe(subscriber);
 
     let url = "http://user:secret@worker:8000/p?token=hidden";
     let answers = [

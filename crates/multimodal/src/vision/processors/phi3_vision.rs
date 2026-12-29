@@ -808,7 +808,12 @@ mod avx2 {
         debug_assert_eq!(pixels, g_plane.len());
         debug_assert_eq!(pixels, b_plane.len());
         debug_assert_eq!(rgb.len(), pixels * 3);
-        let nthreads = transforms::par_threads(pixels * 3 * 4, pixels);
+        let nthreads = execution::task_count_above(
+            transforms::DEINTERLEAVE_SPLIT_MIN_BYTES,
+            pixels.saturating_mul(3 * 4),
+            pixels,
+            transforms::DEINTERLEAVE_GRAIN,
+        );
         if nthreads <= 1 {
             deinterleave_normalize(rgb, [r_plane, g_plane, b_plane], mean, std);
             return;

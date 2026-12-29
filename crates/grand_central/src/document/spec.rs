@@ -54,10 +54,10 @@ pub use self::{
     refusal::RefusalSpec,
     stages::{
         AffinitySource, BestParams, BestWithTemperatureParams, BoundedLoadParams, BucketParams,
-        Capacity, ConsistentHashParams, CostMargin, FilterSpec, FilterStage, HasCapacityParams,
-        HasRoomParams, KvPressureParams, LeastCostParams, LeastLoadParams, PickSpec, PickStage,
-        PrefixAffinityParams, ResidentWorkParams, ScoreSpec, ScoreStage, SpillParams, Unreported,
-        WarmupSliceParams, Weight,
+        Capacity, CapacityLimit, ConsistentHashParams, CostMargin, FilterSpec, FilterStage,
+        HasCapacityParams, HasRoomParams, KvPressureParams, LeastCostParams, LeastLoadParams,
+        PickSpec, PickStage, PrefixAffinityParams, ResidentWorkParams, ScoreSpec, ScoreStage,
+        SpillParams, Unreported, WarmupSliceParams, Weight,
     },
     view_lists::{ViewListPositions, ViewLists},
 };
@@ -1627,7 +1627,7 @@ pub enum Override {
 pub const MAX_ADMISSIONS: usize = 16;
 
 /// The most load limits an admission keeps.
-const MAX_ADMISSION_LOAD_LIMITS: usize = 6;
+pub(crate) const MAX_ADMISSION_LOAD_LIMITS: usize = 6;
 
 /// The longest wait an admission may promise a ticket, in milliseconds:
 /// under one hour.
@@ -2691,16 +2691,17 @@ impl PlanName {
 /// A second profile for a binding of one profile, or a profile per side.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, JsonSchema)]
 #[serde(untagged)]
+#[schemars(rename = "CompareSpec")]
 #[non_exhaustive]
 pub enum ShadowSpec {
-    /// The shadow of a binding that names one live profile.
+    /// The compare profile of a binding that names one live profile.
     Profile(String),
-    /// A pair's shadow profiles by side: `prefill`, `decode` or both.
+    /// A pair's compare profiles by side: `prefill`, `decode` or both.
     Sides(BTreeMap<String, String>),
 }
 
 /// A profile's name, or a map of sides to profile names: the two forms of
-/// a binding's `profile`, of its `shadow` and of its canary's `profile`.
+/// a binding's `profile`, of its `compare` and of its canary's `profile`.
 /// Read by form, so a value that is neither is refused by what the field
 /// takes, and a side written twice by its key. The two functions make the
 /// field's own value of each form.
@@ -2838,9 +2839,9 @@ pub struct BindingSpec {
     /// A second profile for comparison on the same view. Only the live
     /// profile's decision serves the request.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub shadow: Option<ShadowSpec>,
+    pub compare: Option<ShadowSpec>,
     /// A second profile deciding a share of the requests. Its decisions
-    /// serve their requests, where a shadow's are only counted.
+    /// serve their requests, where a compare profile's are only counted.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub canary: Option<CanarySpec>,
     /// Whether a request may name the profile that decides it (default
