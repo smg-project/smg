@@ -1008,10 +1008,6 @@ mod tests {
         pub(crate) fn take_tasks() -> Vec<(usize, usize)> {
             TASKS.with(|t| mem::take(&mut *t.borrow_mut()))
         }
-
-        pub(crate) fn last_tasks() -> (usize, usize) {
-            TASKS.with(|t| t.borrow().last().copied().unwrap_or((0, 0)))
-        }
     }
 
     use super::transforms::resize_lanczos_torch_aa_rgb_bytes;
@@ -2582,9 +2578,10 @@ mod tests {
         let img_pair_a = synth_pattern(350, 315, 27);
         let img_pair_b = synth_pattern(350, 315, 28);
         let img_pair_c = synth_pattern(350, 315, 29);
+        let img_640 = synth_pattern(640, 640, 30);
 
         let seed_poison = || {
-            for len in [256 << 10, 512 << 10, 1 << 20, 2 << 20, 4 << 20] {
+            for len in [256 << 10, 512 << 10, 1 << 20, 2 << 20, 4 << 20, 8 << 20] {
                 let mut bufs = Vec::with_capacity(3);
                 for _ in 0..3 {
                     let mut buf = buffer_pool::take(len);
@@ -2598,13 +2595,14 @@ mod tests {
         };
 
         buffer_pool::with_pool(&TEST_POOL, || {
-            let cases: [(&str, Vec<&DynamicImage>); 11] = [
+            let cases: [(&str, Vec<&DynamicImage>); 12] = [
                 ("poison_308x308_aligned", vec![&img_a]),
                 ("poison_336x308_aligned", vec![&img_b]),
                 ("poison_560x336_aligned", vec![&img_c]),
                 ("poison_315x300_just_above_resize", vec![&img_just_above]),
                 ("poison_600x350_landscape_resize", vec![&img_landscape]),
                 ("poison_350x600_portrait_resize", vec![&img_portrait]),
+                ("poison_640x640_split", vec![&img_640]),
                 ("poison_batch2_same_aligned", vec![&img_a, &img_a]),
                 ("poison_batch2_mixed_aligned", vec![&img_a, &img_b]),
                 (
@@ -2789,59 +2787,24 @@ mod tests {
             "patch-17 preprocess_wire case must reach the 4 MiB split gate: {}",
             want_17_split.len()
         );
-        use std::{
-            thread,
-            time::{Duration, Instant},
-        };
-        let _pool_guard = execution::POOL_TESTS
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let has_pool_workers = matches!(
-            execution::parallelism(),
-            execution::Parallelism::Pool(threads) if threads.get() >= 2
+        assert_wire_split_batch(
+            &proc_17,
+            &[&img_17_split],
+            &want_17_split,
+            &[true],
+            "p17_heap preprocess_wire",
         );
-        let (wire_17, (reserved_tasks, recorded_tasks)) = {
-            let mut last = (Vec::new(), (0usize, 0usize));
-            for _ in 0..20 {
-                if has_pool_workers {
-                    let deadline = Instant::now() + Duration::from_secs(5);
-                    while execution::free_workers() < 2 && Instant::now() < deadline {
-                        thread::sleep(Duration::from_millis(1));
-                    }
-                }
-                let one_pass_before = one_pass_wire_probe::count();
-                one_pass_wire_probe::clear_tasks();
-                let out = proc_17
-                    .preprocess_wire(&[&img_17_split], EncoderDtype::BFloat16)
-                    .unwrap()
-                    .unwrap()
-                    .encoder_input
-                    .write_as(EncoderDtype::BFloat16);
-                assert_eq!(
-                    one_pass_wire_probe::count() - one_pass_before,
-                    1,
-                    "p17_heap preprocess_wire: one-pass road"
-                );
-                let tasks = one_pass_wire_probe::last_tasks();
-                last = (out, tasks);
-                if !has_pool_workers || tasks.1 > 1 {
-                    break;
-                }
-                thread::sleep(Duration::from_millis(1));
-            }
-            last
-        };
-        if has_pool_workers {
-            assert!(
-                reserved_tasks > 1 && recorded_tasks > 1,
-                "p17 wire >= gate must split: res={reserved_tasks} used={recorded_tasks}"
-            );
-        }
-        assert_same_bytes(&wire_17, &want_17_split, "p17_heap preprocess_wire");
     }
 
-    #[test]
-    fn one_pass_bf16_wire_split_gate_4_mib_boundary() {
+    /// Runs `preprocess_wire` and checks every invariant on every attempt before any retry
+    /// (bytes, worker caps, sub-gate serial, single batch reserve); retries only worker shortages.
+    fn assert_wire_split_batch(
+        proc: &MuseSparkVisionProcessor,
+        batch: &[&DynamicImage],
+        want: &[u8],
+        expect_split: &[bool],
+        label: &str,
+    ) {
         use std::{
             thread,
             time::{Duration, Instant},
@@ -2849,6 +2812,86 @@ mod tests {
 
         use crate::test_support::assert_same_bytes;
 
+        assert_eq!(batch.len(), expect_split.len());
+        let any_split = expect_split.iter().any(|&s| s);
+        let max_workers = match execution::parallelism() {
+            execution::Parallelism::Pool(threads) => threads.get().min(8),
+            execution::Parallelism::Inline => 1,
+        };
+        let _pool_guard = execution::POOL_TESTS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let attempts = if any_split && max_workers > 1 { 20 } else { 1 };
+        let mut got = Vec::new();
+        for attempt in 1..=attempts {
+            if any_split && max_workers > 1 {
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while execution::free_workers() < 2 && Instant::now() < deadline {
+                    thread::sleep(Duration::from_millis(1));
+                }
+            }
+            let before = one_pass_wire_probe::count();
+            one_pass_wire_probe::clear_tasks();
+            let out = proc
+                .preprocess_wire(batch, EncoderDtype::BFloat16)
+                .unwrap()
+                .unwrap();
+            assert_eq!(one_pass_wire_probe::count() - before, 1, "{label}");
+            got = one_pass_wire_probe::take_tasks();
+            assert_eq!(got.len(), batch.len(), "{label} attempt {attempt}: {got:?}");
+            for (&(reserved, used), &should_split) in got.iter().zip(expect_split) {
+                assert_eq!(
+                    reserved, got[0].0,
+                    "{label} attempt {attempt}: one reserve: {got:?}"
+                );
+                assert!(
+                    1 <= used && used <= reserved && reserved <= max_workers,
+                    "{label} attempt {attempt}: cap {max_workers}: {got:?}"
+                );
+                if !should_split {
+                    assert_eq!(used, 1, "{label} attempt {attempt}: sub-gate: {got:?}");
+                }
+                if !any_split {
+                    assert_eq!(reserved, 1, "{label} attempt {attempt}: serial: {got:?}");
+                }
+            }
+            let ctx = format!("{label} attempt {attempt} tasks={got:?}");
+            assert_same_bytes(
+                &out.encoder_input.write_as(EncoderDtype::BFloat16),
+                want,
+                &ctx,
+            );
+            let split_ok = !any_split
+                || max_workers == 1
+                || (got[0].0 > 1
+                    && got
+                        .iter()
+                        .zip(expect_split)
+                        .all(|(&(_, used), &s)| !s || used > 1));
+            if split_ok {
+                break;
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+        if any_split && max_workers > 1 {
+            assert!(got[0].0 > 1, "{label}: batch must reserve split: {got:?}");
+            for (&(reserved, used), &should_split) in got.iter().zip(expect_split) {
+                if should_split {
+                    assert!(
+                        (2..=reserved).contains(&used),
+                        "{label}: large frame must split: {got:?}"
+                    );
+                }
+            }
+        } else {
+            for &entry in &got {
+                assert_eq!(entry, (1, 1), "{label}: serial/single-worker: {got:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn one_pass_bf16_wire_split_gate_4_mib_boundary() {
         assert_eq!(WIRE_PATCHES_SPLIT_MIN_BYTES, 4 << 20);
         let cfg = PreProcessorConfig::from_json(concat!(
             r#"{"do_resize":false,"patch_size":14,"merge_size":2,"#,
@@ -2873,78 +2916,14 @@ mod tests {
         assert!(want_under.len() < WIRE_PATCHES_SPLIT_MIN_BYTES);
         assert!(want_over.len() >= WIRE_PATCHES_SPLIT_MIN_BYTES);
 
-        let _pool_guard = execution::POOL_TESTS
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let has_pool_workers = matches!(
-            execution::parallelism(),
-            execution::Parallelism::Pool(threads) if threads.get() >= 2
-        );
-        let wait_free = || {
-            if has_pool_workers {
-                let deadline = Instant::now() + Duration::from_secs(5);
-                while execution::free_workers() < 2 && Instant::now() < deadline {
-                    thread::sleep(Duration::from_millis(1));
-                }
-            }
-        };
-
-        wait_free();
-        one_pass_wire_probe::clear_tasks();
-        let got_under = proc
-            .preprocess_wire(&[&under], EncoderDtype::BFloat16)
-            .unwrap()
-            .unwrap()
-            .encoder_input
-            .write_as(EncoderDtype::BFloat16);
-        let (res_under, used_under) = one_pass_wire_probe::last_tasks();
-        assert_eq!(
-            (res_under, used_under),
-            (1, 1),
-            "4,186,560 B (< 4 MiB) must reserve and run 1 task"
-        );
-        assert_same_bytes(&got_under, &want_under, "under_4mib");
-
-        let (got_over, (res_over, used_over)) = {
-            let mut last = (Vec::new(), (0usize, 0usize));
-            for _ in 0..20 {
-                wait_free();
-                one_pass_wire_probe::clear_tasks();
-                let out = proc
-                    .preprocess_wire(&[&over], EncoderDtype::BFloat16)
-                    .unwrap()
-                    .unwrap()
-                    .encoder_input
-                    .write_as(EncoderDtype::BFloat16);
-                let tasks = one_pass_wire_probe::last_tasks();
-                last = (out, tasks);
-                if !has_pool_workers || (tasks.0 > 1 && tasks.1 > 1) {
-                    break;
-                }
-                thread::sleep(Duration::from_millis(1));
-            }
-            last
-        };
-        if has_pool_workers {
-            assert!(
-                res_over > 1 && used_over > 1,
-                "4,195,968 B wire must split: res={res_over} used={used_over}"
-            );
-        }
-        assert_same_bytes(&got_over, &want_over, "over_4mib");
+        assert_wire_split_batch(&proc, &[&under], &want_under, &[false], "under_4mib");
+        assert_wire_split_batch(&proc, &[&over], &want_over, &[true], "over_4mib");
     }
 
     /// Each probe entry is `(reserved, used)`: the first number is the batch's `max_tasks`
     /// reservation and the second is that frame's per-frame split count.
     #[test]
     fn one_pass_bf16_wire_mixed_batches_gate_per_frame() {
-        use std::{
-            thread,
-            time::{Duration, Instant},
-        };
-
-        use crate::test_support::assert_same_bytes;
-
         let proc = MuseSparkVisionProcessor::new();
         let img_420 = synth_pattern(420, 420, 81);
         let img_512 = synth_pattern(512, 512, 82);
@@ -2952,69 +2931,27 @@ mod tests {
         let img_640 = synth_pattern(640, 640, 84);
         let img_1080 = synth_pattern(1920, 1080, 85);
 
-        let _pool_guard = execution::POOL_TESTS
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let has_pool_workers = matches!(
-            execution::parallelism(),
-            execution::Parallelism::Pool(threads) if threads.get() >= 2
-        );
-
-        one_pass_wire_probe::clear_tasks();
-        let _ = proc
-            .preprocess_wire(
-                &[&img_600, &img_600, &img_600, &img_600],
-                EncoderDtype::BFloat16,
-            )
+        let batch_600x4 = [&img_600, &img_600, &img_600, &img_600];
+        let want_600x4 = proc
+            .preprocess(&batch_600x4)
             .unwrap()
-            .unwrap();
-        let got_600x4 = one_pass_wire_probe::take_tasks();
-        assert_eq!(got_600x4, [(1, 1), (1, 1), (1, 1), (1, 1)], "600x4");
+            .encoder_input
+            .write_as(EncoderDtype::BFloat16);
+        assert_wire_split_batch(&proc, &batch_600x4, &want_600x4, &[false; 4], "600x4");
 
-        let mixed_cases: [(&str, [&DynamicImage; 2], usize, usize); 4] = [
-            ("512+1080p", [&img_512, &img_1080], 0, 1),
-            ("1080p+512", [&img_1080, &img_512], 1, 0),
-            ("640+420", [&img_640, &img_420], 1, 0),
-            ("420+640", [&img_420, &img_640], 0, 1),
+        let mixed_cases: [(&str, [&DynamicImage; 2], [bool; 2]); 4] = [
+            ("512+1080p", [&img_512, &img_1080], [false, true]),
+            ("1080p+512", [&img_1080, &img_512], [true, false]),
+            ("640+420", [&img_640, &img_420], [true, false]),
+            ("420+640", [&img_420, &img_640], [false, true]),
         ];
-        for (label, batch, serial_idx, split_idx) in mixed_cases {
+        for (label, batch, expect_split) in mixed_cases {
             let want = proc
                 .preprocess(&batch)
                 .unwrap()
                 .encoder_input
                 .write_as(EncoderDtype::BFloat16);
-            let mut got = Vec::new();
-            let mut wire_bytes = Vec::new();
-            for _ in 0..20 {
-                if has_pool_workers {
-                    let deadline = Instant::now() + Duration::from_secs(5);
-                    while execution::free_workers() < 2 && Instant::now() < deadline {
-                        thread::sleep(Duration::from_millis(1));
-                    }
-                }
-                one_pass_wire_probe::clear_tasks();
-                let out = proc
-                    .preprocess_wire(&batch, EncoderDtype::BFloat16)
-                    .unwrap()
-                    .unwrap();
-                got = one_pass_wire_probe::take_tasks();
-                assert_eq!(got.len(), 2, "{label}: {got:?}");
-                assert_eq!(got[serial_idx].1, 1, "{label}: sub-gate serial: {got:?}");
-                assert_eq!(got[0].0, got[1].0, "{label}: one reserve: {got:?}");
-                wire_bytes = out.encoder_input.write_as(EncoderDtype::BFloat16);
-                if !has_pool_workers || (got[0].0 > 1 && got[split_idx].1 > 1) {
-                    break;
-                }
-                thread::sleep(Duration::from_millis(1));
-            }
-            if has_pool_workers {
-                assert!(got[0].0 > 1, "{label}: batch must reserve split: {got:?}");
-                assert!(
-                    (2..=got[0].0).contains(&got[split_idx].1),
-                    "{label}: large frame must split: {got:?}"
-                );
-            }
-            assert_same_bytes(&wire_bytes, &want, label);
+            assert_wire_split_batch(&proc, &batch, &want, &expect_split, label);
         }
     }
 
