@@ -1033,7 +1033,19 @@ mod tests {
         static SHORT_CUT_POOL: BufferPool = BufferPool::new();
         let s_img =
             DynamicImage::ImageRgb8(RgbImage::from_raw(40, 700, lcg_bytes(84_000, 59)).expect("s"));
-        let s_want = crops_bits(processor.preprocess(&[&s_img]).expect("short ref"));
+        let s_cut = transforms::resize_bilinear_pil_rgb(
+            s_img.as_rgb8().expect("s").as_raw(),
+            40,
+            700,
+            40,
+            720,
+        )
+        .expect("short ref cut");
+        let s_want = crops_bits(
+            processor
+                .preprocess(&[&DynamicImage::ImageRgb8(s_cut)])
+                .expect("short ref"),
+        );
         let s_seed = vec![0xA5_u8; buffer_pool::SMALLEST];
         let s_ptr = s_seed.as_ptr();
         SHORT_CUT_POOL.recycle(s_seed);
@@ -1083,15 +1095,17 @@ mod tests {
         );
         let refused = DynamicImage::new_rgb8(6048, 64);
         PREFLIGHT_POOL.recycle(vec![0xA5_u8; cap]);
+        assert_eq!(PREFLIGHT_POOL.trim_if_quiet(), 0);
         assert!(with_pool(&PREFLIGHT_POOL, || {
             on_caller(|| processor.preprocess(&[&valid, &refused]))
         })
         .is_err());
         assert_eq!(
-            PREFLIGHT_POOL.held(),
+            PREFLIGHT_POOL.trim_if_quiet(),
             cap,
-            "a refused batch leaks no buffer"
+            "a refused batch neither takes nor leaks the seeded buffer"
         );
+        assert_eq!(PREFLIGHT_POOL.held(), 0);
     }
 
     #[test]
