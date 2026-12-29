@@ -68,6 +68,9 @@ use crate::{
 
 pub(crate) const MODEL: &str = "m";
 
+/// Whether Grand Central places, in a case that asks the same of the classic policies.
+pub(crate) const UNDER_BOTH: [bool; 2] = [false, true];
+
 fn pd_worker(url: &str, worker_type: WorkerType, connector: Option<&str>) -> BasicWorker {
     let mut builder = BasicWorkerBuilder::new(url)
         .model(ModelCard::new(MODEL))
