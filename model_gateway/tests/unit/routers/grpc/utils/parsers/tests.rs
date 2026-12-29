@@ -104,7 +104,7 @@ fn a_retry_takes_only_workers_that_decide_the_constraint_alike() {
 
 #[test]
 fn a_strict_tool_takes_a_grammar_under_auto_where_every_engine_sent_it_compiles_one() {
-    let compiles = ("structural_tag_vocabulary", "xgrammar-0.1.33");
+    let compiles = ("structural_tag_vocabulary", "xgrammar-0.2.7");
     let always = ("constrained_decoding", "always");
     let taken = |workers: &WorkerSelection| WorkerDecoding::of(Some(workers)).strict_tools;
     let engine = |role: WorkerType, labels: &[(&str, &str)]| {

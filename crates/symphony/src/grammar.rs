@@ -540,6 +540,12 @@ fn block_of(ways_in: &[WayIn<'_>], content: Grammar, close: &str, count: Count<'
     }
 }
 
+/// Whether xgrammar compiles `schema`, as far as its keywords tell. It may still refuse a malformed
+/// pattern, or bounds that contradict each other or their type.
+pub fn compiles(schema: &Value) -> bool {
+    values::schema_compiles(schema, schema)
+}
+
 /// What a structural tag is asked for: how many calls the request lets the model make, and where
 /// its prompt left the model.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -745,11 +751,11 @@ impl Format {
     }
 
     /// Whether the tag of a tool without `properties` takes any arguments the model can write: a
-    /// Python call ends at its first `)`, Gemma's values are no array or object, and a shaped
-    /// call may take one parameter alone.
+    /// Python call ends at its first `)`, a `<function=` call's value holds no `<parameter`, Gemma's
+    /// values are no array or object, and a shaped call may take one parameter alone.
     pub fn frees_arguments(&self) -> bool {
         match self.call_syntax() {
-            Some(CallSyntax::Pythonic(_) | CallSyntax::Gemma(_)) => false,
+            Some(CallSyntax::Tagged(..) | CallSyntax::Pythonic(_) | CallSyntax::Gemma(_)) => false,
             Some(CallSyntax::Shaped(shape)) => !matches!(shape.arguments, Arguments::Params { .. }),
             _ => true,
         }
@@ -2512,6 +2518,9 @@ mod tests {
         assert_eq!(
             names(&|format| !format.frees_arguments()),
             [
+                "qwen3_tagged",
+                "qwen3_tagged_direct",
+                "seed_oss",
                 "olmo3",
                 "lfm2.5",
                 "lfm2.5_quoted",
@@ -2520,6 +2529,8 @@ mod tests {
                 "function_gemma",
                 "muse_spark",
                 "llama4",
+                "zaya",
+                "step5",
                 "beam",
             ]
         );

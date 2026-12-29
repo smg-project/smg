@@ -1748,7 +1748,7 @@ def test_server_facts_carry_the_structural_tag_vocabulary_of_an_older_xgrammar(m
     # The xgrammar installed beside the engine predates the structural-tag
     # nodes the Router writes (0.1.33 is the first release with them): the
     # key says so under the backends that run xgrammar (the engine's default
-    # included), and `xgrammar-0.1.33` from that release on; a backend with
+    # included), and `xgrammar-0.2.7` from that release on; a backend with
     # a vocabulary of its own leaves no key.
     monkeypatch.setattr(rust, "pairing_protocol_from_env", lambda: "")
     monkeypatch.setattr(cd, "installed_xgrammar_version", lambda: "0.1.32")
@@ -1759,11 +1759,11 @@ def test_server_facts_carry_the_structural_tag_vocabulary_of_an_older_xgrammar(m
         rust.server_facts(_server_args(grammar_backend="llguidance"))["server_args_json"]
     )
     assert "structural_tag_vocabulary" not in other
-    monkeypatch.setattr(cd, "installed_xgrammar_version", lambda: "0.1.33")
+    monkeypatch.setattr(cd, "installed_xgrammar_version", lambda: "0.2.7")
     current = json.loads(
         rust.server_facts(_server_args(grammar_backend="xgrammar"))["server_args_json"]
     )
-    assert current["structural_tag_vocabulary"] == "xgrammar-0.1.33"
+    assert current["structural_tag_vocabulary"] == "xgrammar-0.2.7"
 
 
 def test_native_media_processor_launch_options(monkeypatch):

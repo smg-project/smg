@@ -328,6 +328,54 @@ pub(super) fn compiles(pattern: &str) -> bool {
     true
 }
 
+/// Whether xgrammar compiles `schema`, which stands in `root`, as far as each keyword's value tells.
+pub(super) fn schema_compiles(schema: &Value, root: &Value) -> bool {
+    const TYPES: [&str; 7] = [
+        "string", "integer", "number", "boolean", "null", "object", "array",
+    ];
+    let Value::Object(map) = schema else {
+        return schema == &ANY;
+    };
+    let below = |schema: &Value| schema_compiles(schema, root);
+    let known = |name: &Value| name.as_str().is_some_and(|name| TYPES.contains(&name));
+    map.iter().all(|(key, value)| match (key.as_str(), value) {
+        ("type", Value::Array(names)) => names.iter().all(known),
+        ("type", name) => known(name),
+        ("enum", values) => values.as_array().is_some_and(|values| !values.is_empty()),
+        ("pattern", pattern) => pattern.as_str().is_some_and(compiles),
+        ("$ref", target) => target
+            .as_str()
+            .and_then(|target| target.strip_prefix('#'))
+            .is_some_and(|pointer| root.pointer(pointer).is_some()),
+        // Its integers have 64 bits, signed.
+        ("minimum" | "maximum" | "exclusiveMinimum" | "exclusiveMaximum", bound) => {
+            map.get("type").is_some_and(|name| name == "number")
+                || bound.as_i64().is_some()
+                || bound.as_f64().is_some_and(|bound| bound.abs() < 9.2e18)
+        }
+        (
+            "items"
+            | "additionalProperties"
+            | "propertyNames"
+            | "unevaluatedItems"
+            | "unevaluatedProperties",
+            schema,
+        ) => schema.is_boolean() || below(schema),
+        ("patternProperties", schemas) => schemas.as_object().is_some_and(|schemas| {
+            schemas
+                .iter()
+                .all(|(pattern, schema)| compiles(pattern) && below(schema))
+        }),
+        ("anyOf" | "oneOf" | "allOf" | "prefixItems", schemas) => schemas
+            .as_array()
+            .is_some_and(|schemas| schemas.iter().all(below)),
+        ("properties" | "$defs" | "definitions", schemas) => schemas
+            .as_object()
+            .is_some_and(|schemas| schemas.values().all(below)),
+        _ => true,
+    })
+}
+
 /// `schema` without the `pattern`s xgrammar does not compile ([`compiles`]), at every depth;
 /// whether it held one.
 pub(super) fn drop_uncompiled_patterns(schema: &mut Value) -> bool {
@@ -410,8 +458,41 @@ mod tests {
             "a": {"type": "string", "pattern": r"^(?!x)"},
             "b": {"type": "string", "pattern": "^b$"}
         }});
+        assert!(!schema_compiles(&schema, &schema));
         assert!(drop_uncompiled_patterns(&mut schema));
         assert!(schema["properties"]["a"].get("pattern").is_none());
         assert_eq!(schema["properties"]["b"]["pattern"], "^b$");
+        assert!(schema_compiles(&schema, &schema));
+    }
+
+    #[test]
+    fn schemas_xgrammar_refuses_are_told_apart() {
+        let holds = |property: Value| {
+            let schema = json!({"type": "object", "properties": {"x": property},
+                "$defs": {"unit": {"enum": ["C", "F"]}}, "additionalProperties": false});
+            schema_compiles(&schema, &schema)
+        };
+        for property in [
+            json!({}),
+            json!({"type": ["string", "null"], "pattern": "^a$"}),
+            json!({"type": "integer", "minimum": i64::MIN, "maximum": i64::MAX}),
+            json!({"type": "number", "maximum": f32::MAX}),
+            json!({"type": "array", "items": {"$ref": "#/$defs/unit"}}),
+            json!({"type": "array", "prefixItems": [{"type": "null"}], "items": false}),
+            json!({"anyOf": [{"$ref": "#"}, {"const": {"type": "any"}}]}),
+        ] {
+            assert!(holds(property.clone()), "{property}");
+        }
+        for property in [
+            json!(false),
+            json!({"type": "any"}),
+            json!({"enum": []}),
+            json!({"type": "integer", "maximum": u64::MAX}),
+            json!({"type": "array", "items": [{"type": "string"}]}),
+            json!({"type": "object", "patternProperties": {r"^\p{L}+$": {}}}),
+            json!({"anyOf": [{"$ref": "#/$defs/none"}]}),
+        ] {
+            assert!(!holds(property.clone()), "{property}");
+        }
     }
 }

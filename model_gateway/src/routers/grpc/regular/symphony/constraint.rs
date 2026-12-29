@@ -1,5 +1,6 @@
 use std::{borrow::Cow, fmt, sync::Arc};
 
+use engine_zmq_client::protocol::vllm::structured_outputs::xgrammar_refusal_in_text;
 use openai_protocol::{
     chat::ChatCompletionRequest,
     common::{ResponseFormat, Tool, ToolChoice, ToolChoiceValue, ToolReference},
@@ -10,10 +11,11 @@ use openai_protocol::{
 use serde_json::{json, Value};
 use smg_worker::identity::basic::{Worker, WorkerType};
 use symphony::{
-    grammar::{GrammarStart, Options},
+    grammar::{self, GrammarStart, Options},
     Format, Grammar, GrammarBackend, OutputAnswer, OutputChoice, Spelling, Turn, Unspelled,
     Whitespace,
 };
+use tracing::debug;
 
 use super::{
     names::{reading, ByAlias, Reading},
@@ -1156,15 +1158,21 @@ impl AutoTag {
             ),
         };
         if self.only_strict {
-            for tool in tools.to_mut() {
-                if tool.function.strict != Some(true) {
-                    // Without `propertyNames` xgrammar's XML styles take identifiers alone.
-                    tool.function.parameters = Some(json!({
-                        "type": "object",
-                        "propertyNames": {"type": "string"},
-                        "additionalProperties": true,
-                    }));
+            for at in 0..tools.len() {
+                if self.holds(&tools[at]) {
+                    continue;
                 }
+                let free = &mut tools.to_mut()[at].function;
+                free.strict = None;
+                // Without `propertyNames` xgrammar's XML styles take identifiers alone.
+                free.parameters = Some(json!({
+                    "type": "object",
+                    "propertyNames": {"type": "string"},
+                    "additionalProperties": true,
+                }));
+            }
+            if tools.iter().all(|tool| tool.function.strict.is_none()) {
+                return Ok(None);
             }
         }
         auto_constraint(
@@ -1183,6 +1191,25 @@ impl AutoTag {
             vocabulary,
             &self.templates,
         )
+    }
+
+    /// Whether `tool` is strict and xgrammar takes its schema. No call is owed, so a schema the
+    /// engine would refuse leaves the tool free, as before, rather than failing the request.
+    fn holds(&self, tool: &Tool) -> bool {
+        if tool.function.strict != Some(true) {
+            return false;
+        }
+        let schema = tool.function.parameters_schema();
+        let takes = grammar::compiles(schema)
+            && xgrammar_refusal_in_text(&schema.to_string(), false).is_none();
+        if !takes {
+            debug!(
+                model = self.model(),
+                tool = tool.function.name,
+                "xgrammar does not take a strict tool's schema, so its calls go unconstrained"
+            );
+        }
+        takes
     }
 
     fn model(&self) -> &str {

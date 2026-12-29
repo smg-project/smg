@@ -382,7 +382,7 @@ pub(crate) fn decide(
         },
     )
     .map_err(|why| error::bad_request("invalid_parser_configuration", why))?;
-    if decided.by_policy {
+    if decided.by_policy && !decoding.strict_tools {
         ctx.state.constraint_decided_on = Some(decoding);
     }
     // Symphony's assignment reads only a constraint no table built (a `json_schema` pair there is a
@@ -522,15 +522,19 @@ mod tests {
             assert!(decided
                 .table_tag
                 .is_none_or(|tag| tag.only_where_compiled()));
+            assert!(
+                ctx.state.constraint_decided_on.is_none(),
+                "a retry may take any worker"
+            );
             decided.tool_constraints
         };
         let tools = json!([tool("a", true), tool("b", false)]);
-        let (kind, tag) = constrained(Some("xgrammar-0.1.33"), json!({"tools": tools}))
+        let (kind, tag) = constrained(Some("xgrammar-0.2.7"), json!({"tools": tools}))
             .expect("the strict tool's");
         assert_eq!(kind, "structural_tag");
         assert!(tag.contains("triggered_tags"), "{tag}");
         let qwen = json!({"model": "Qwen/Qwen2.5-7B-Instruct", "tools": tools});
-        let (_, tag) = constrained(Some("xgrammar-0.1.33"), qwen).expect("the strict tool's");
+        let (_, tag) = constrained(Some("xgrammar-0.2.7"), qwen).expect("the strict tool's");
         assert_eq!(
             tag.matches(r#""required":["zip"]"#).count(),
             1,
@@ -538,13 +542,13 @@ mod tests {
         );
         let lfm = |tools| {
             let asked = json!({"model": "LiquidAI/LFM2.5-1.2B-Instruct", "tools": tools});
-            constrained(Some("xgrammar-0.1.33"), asked)
+            constrained(Some("xgrammar-0.2.7"), asked)
         };
         assert!(lfm(json!([tool("a", true)])).is_some());
         assert_eq!(lfm(tools.clone()), None, "`b` would be held");
         let llama = json!({"model": "meta-llama/Llama-3.1-8B-Instruct", "tools": tools});
         assert_eq!(
-            constrained(Some("xgrammar-0.1.33"), llama),
+            constrained(Some("xgrammar-0.2.7"), llama),
             None,
             "the answer would be held"
         );
@@ -557,13 +561,29 @@ mod tests {
             }}),
         ] {
             assert_eq!(
-                constrained(Some("xgrammar-0.1.33"), free.clone()),
+                constrained(Some("xgrammar-0.2.7"), free.clone()),
                 None,
                 "{free}"
             );
         }
         for silent in [None, Some("older")] {
             assert_eq!(constrained(silent, json!({"tools": tools})), None);
+        }
+        for refused in [
+            json!({"type": "array", "uniqueItems": true}),
+            json!({"type": "integer", "maximum": u64::MAX}),
+        ] {
+            let mut loose = tool("b", true);
+            loose["function"]["parameters"]["properties"]["zip"] = refused;
+            assert_eq!(
+                constrained(Some("xgrammar-0.2.7"), json!({"tools": [loose]})),
+                None,
+                "{loose} goes without a tag, not to a refusal"
+            );
+            let both =
+                json!({"model": "Qwen/Qwen2.5-7B-Instruct", "tools": [tool("a", true), loose]});
+            let (_, tag) = constrained(Some("xgrammar-0.2.7"), both).expect("the other tool's");
+            assert_eq!(tag.matches(r#""required":["zip"]"#).count(), 1, "{tag}");
         }
     }
 
