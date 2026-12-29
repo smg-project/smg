@@ -709,7 +709,7 @@ impl Tree {
 
     fn name_of(&self, node: &NodeRef) -> Option<u64> {
         if node.path_hash.load(Ordering::Relaxed) == 0 {
-            let path = self.path_of(node).filter(|path| !path.is_empty())?;
+            let path = self.path_of(node)?;
             self.record_if_live(node, Naming::Newest(crate::hash_node_path(&path)));
         }
         Some(node.path_hash.load(Ordering::Relaxed)).filter(|&path_hash| path_hash != 0)
@@ -776,7 +776,6 @@ impl Tree {
         parent: &NodeRef,
         text: &str,
         t: &TenantKey,
-        naming: Naming,
         stamp: Option<u64>,
     ) -> NodeRef {
         let leaf = Arc::new(Node {
@@ -792,7 +791,6 @@ impl Tree {
         self.add_tenant_chars(t, text.chars().count() + NODE_WEIGHT);
         leaf.tenant_last_access_time
             .insert(TenantKey::clone(t), stamp.unwrap_or_else(get_epoch));
-        self.record(&leaf, naming);
         leaf
     }
 
@@ -908,7 +906,11 @@ impl Tree {
 
             let step = match prev.children.entry(first_char) {
                 Entry::Vacant(entry) => {
-                    entry.insert(self.make_leaf(&prev, remaining, &tenant_id, naming, stamp));
+                    let leaf = self.make_leaf(&prev, remaining, &tenant_id, stamp);
+                    // Recorded linked, since a take reads the end's path, and under the edge's
+                    // lock, so no eviction comes between.
+                    let linked = entry.insert(leaf);
+                    self.record(linked.value(), naming);
                     InsertStep::Done
                 }
 
@@ -958,10 +960,8 @@ impl Tree {
                         }
                         let suffix = &remaining[shared_bytes..];
                         if let Some(suffix_first) = suffix.chars().next() {
-                            let leaf =
-                                self.make_leaf(&new_node, suffix, &tenant_id, Naming::None, stamp);
+                            let leaf = self.make_leaf(&new_node, suffix, &tenant_id, stamp);
                             new_node.children.insert(suffix_first, Arc::clone(&leaf));
-                            // A take reads the end's path, so the leaf is linked first.
                             self.record(&leaf, naming);
                         }
                         // Populate the split node's child link before exposing it via
@@ -1238,7 +1238,11 @@ impl Tree {
         );
 
         let sent_for = TenantKey::clone(&tenant_id);
-        let sent = Naming::Sent(&sent_for);
+        let sent = if text.is_empty() {
+            Naming::None
+        } else {
+            Naming::Sent(&sent_for)
+        };
 
         // Each attach is made under the parent's child entry after confirming it still names the
         // node, so it serializes with `detach_if_empty` and never credits a detached node.
@@ -1880,6 +1884,10 @@ impl Tree {
         self.root_tenants.clear();
         self.total_char_count.store(0, Ordering::Relaxed);
         self.hashed.clear();
+        // An open iterator keeps the nodes, and so the names, of these ends.
+        for _ in 0..self.ends.log.len() {
+            self.ends.log.pop();
+        }
         *self.root.text.write() = NodeText::new(String::new());
         // Advance after clearing root so iterators created concurrently never
         // observe pre-clear entries as valid after clear() returns.
