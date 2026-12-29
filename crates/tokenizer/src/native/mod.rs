@@ -203,18 +203,25 @@ fn processors() -> usize {
     std::thread::available_parallelism().map_or(usize::MAX, usize::from)
 }
 
-/// Holds one thread-local [`PieceCache`] borrow and `mapped` scratch across a
-/// prompt's segments so piecewise encoding writes directly into the caller's
-/// `ids` buffer without a per-segment `Vec<u32>`, copy, or cache lookup.
+/// Appends the ids of a prompt's serial segments straight to the caller's buffer, lazily borrowing
+/// this thread's [`PieceCache`] at the first serial piece and reusing `mapped`. A pool-sized piece
+/// (which encodes into a temporary buffer and copies) or a declined piece releases the borrow.
 pub(crate) struct PieceSession<'a> {
     encoder: &'a NativeEncoder,
     total_bytes: usize,
     cache: Option<RefMut<'a, PieceCache>>,
     mapped: String,
-    _inside: Option<Inside<'a>>,
+    inside: Option<Inside<'a>>,
+    warmed: bool,
+    read_back_done: bool,
 }
 
 impl PieceSession<'_> {
+    /// Appends the ids of `text` to `ids`. On `Err`, `ids` is truncated back to its length on
+    /// entry and the cache borrow and contention guard are released for the caller's fallback.
+    /// After a non-empty serial call the session retains this thread's piece cache until a pool
+    /// handoff, `Err`, or drop; while held, another encode on the same encoder on this thread
+    /// panics in `borrow_mut`.
     pub(crate) fn encode_into(
         &mut self,
         model: Option<&ModelWrapper>,
@@ -228,15 +235,36 @@ impl PieceSession<'_> {
         }
         if NativeEncoder::worth_the_pool(text) {
             self.cache = None;
+            self.inside = None;
             let tmp = self
                 .encoder
                 .encode_units(model, text, true, added, false, at_start)?;
             ids.extend_from_slice(&tmp);
             return Ok(());
         }
-        let cache = self
-            .cache
-            .get_or_insert_with(|| self.encoder.piece_cache_for_text(self.total_bytes));
+        let cache = self.cache.get_or_insert_with(|| {
+            let mut cache = if self.warmed {
+                self.encoder.piece_cache_for_call()
+            } else {
+                self.encoder.piece_cache_for_text(self.total_bytes)
+            };
+            self.warmed = true;
+            if self.total_bytes >= READ_BACK_MIN_BYTES && self.inside.is_none() {
+                let others = self.encoder.inside.fetch_add(1, Ordering::Relaxed);
+                self.inside = Some(Inside(&self.encoder.inside));
+                if !self.read_back_done {
+                    self.read_back_done = true;
+                    if others >= self.encoder.processors {
+                        if cache.reads_back(Instant::now(), self.total_bytes) {
+                            cache.packed.read_through();
+                        }
+                    } else {
+                        cache.last_long = None;
+                    }
+                }
+            }
+            cache
+        });
         let words = text.len() >= WORD_SCAN_MIN_BYTES;
         let saved = ids.len();
         let res = if !added && self.encoder.normalizer == Normalizer::None {
@@ -284,6 +312,7 @@ impl PieceSession<'_> {
             cache.waiting.clear();
             ids.truncate(saved);
             self.cache = None;
+            self.inside = None;
             return Err(fb);
         }
         self.encoder.answer_rest(ids, cache);
@@ -3270,19 +3299,9 @@ impl NativeEncoder {
             total_bytes,
             cache: None,
             mapped: String::new(),
-            _inside: (total_bytes >= READ_BACK_MIN_BYTES)
-                .then(|| Inside(&self.inside))
-                .inspect(|_| {
-                    let others = self.inside.fetch_add(1, Ordering::Relaxed);
-                    let mut cache = self.piece_cache_for_text(total_bytes);
-                    if others >= self.processors {
-                        if cache.reads_back(Instant::now(), total_bytes) {
-                            cache.packed.read_through();
-                        }
-                    } else {
-                        cache.last_long = None;
-                    }
-                }),
+            inside: None,
+            warmed: false,
+            read_back_done: false,
         }
     }
 
