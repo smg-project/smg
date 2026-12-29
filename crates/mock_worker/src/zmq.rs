@@ -5796,32 +5796,27 @@ mod tests {
                 .await
                 .expect("send utility");
             }
-            loop {
-                let frames = within(transport.output_socket.recv(), "raw probe")
-                    .await
-                    .expect("recv")
-                    .into_vec();
-                if let Ok(EngineCoreOutputs::Utility(u)) = decode_engine_core_outputs(&frames) {
+            let probe_frames = within(transport.output_socket.recv(), "raw probe")
+                .await
+                .expect("recv")
+                .into_vec();
+            match decode_engine_core_outputs(&probe_frames) {
+                Ok(EngineCoreOutputs::Utility(u)) => {
                     assert_eq!(u.output.call_id, 2, "reset reply arrived while pass held");
-                    break;
                 }
+                other => panic!("expected probe utility reply, got {other:?}"),
             }
             assert!(send_engine_dead("zmq:4917"));
-            loop {
-                let frames = within(transport.output_socket.recv(), "dead sentinel")
-                    .await
-                    .expect("recv")
-                    .into_vec();
-                if frames.len() == 1 && frames[0].as_ref() == ENGINE_CORE_DEAD_SENTINEL {
-                    break;
-                }
-                if let Ok(EngineCoreOutputs::Utility(u)) = decode_engine_core_outputs(&frames) {
-                    panic!(
-                        "unexpected utility reply (call_id={}) ahead of ENGINE_CORE_DEAD",
-                        u.output.call_id
-                    );
-                }
-            }
+            let dead_frames = within(transport.output_socket.recv(), "dead sentinel")
+                .await
+                .expect("recv")
+                .into_vec();
+            assert_eq!(
+                dead_frames.len(),
+                1,
+                "expected single-frame ENGINE_CORE_DEAD sentinel, got {dead_frames:?}"
+            );
+            assert_eq!(dead_frames[0].as_ref(), ENGINE_CORE_DEAD_SENTINEL);
             drop(release_raw);
             within(raw_holder, "raw barrier thread exits")
                 .await
