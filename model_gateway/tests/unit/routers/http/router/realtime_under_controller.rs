@@ -263,7 +263,7 @@ fn dispatched(served: &Served, row: WorkerId) -> usize {
 }
 
 #[tokio::test]
-async fn issue_9777_selection_binds_the_controller_winner_in_the_snapshot_lent_after_the_ask() {
+async fn selection_binds_the_controller_winner_in_the_snapshot_lent_after_the_ask() {
     let case = |served: Served| async move {
         let row = tell(&served, PLAIN, false);
         let (_app, router) = gateway(served.address, 1).await;

@@ -206,7 +206,7 @@ async fn two_turns(close_before_head: bool) {
 }
 
 #[tokio::test]
-async fn issue_9777_responses_websocket_releases_each_http_turn() {
+async fn responses_websocket_releases_each_http_turn() {
     for close_before_head in [true, false] {
         timeout(Duration::from_secs(10), two_turns(close_before_head))
             .await

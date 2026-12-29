@@ -307,21 +307,21 @@ async fn replay(multipart: bool, retry: Retry) {
 }
 
 #[tokio::test]
-async fn issue_9777_transport_inline_retry_requires_fresh_admission() {
+async fn transport_inline_retry_requires_fresh_admission() {
     for retry in [Retry::Success, Retry::SecondClose, Retry::Fenced] {
         replay(false, retry).await;
     }
 }
 
 #[tokio::test]
-async fn issue_9777_transport_rebuilt_form_requires_fresh_admission() {
+async fn transport_rebuilt_form_requires_fresh_admission() {
     for retry in [Retry::Success, Retry::SecondClose, Retry::Fenced] {
         replay(true, retry).await;
     }
 }
 
 #[tokio::test]
-async fn issue_9777_transport_failure_before_rebuilt_send_keeps_first_error() {
+async fn transport_failure_before_rebuilt_send_keeps_first_error() {
     enum Failure {
         InvalidHead,
         Fence,
@@ -364,7 +364,7 @@ async fn issue_9777_transport_failure_before_rebuilt_send_keeps_first_error() {
 }
 
 #[tokio::test]
-async fn issue_9777_transport_does_not_replay_a_deferred_or_unretained_upload() {
+async fn transport_does_not_replay_a_deferred_or_unretained_upload() {
     for payload in [Payload::OneShot, Payload::Capped, Payload::Opaque] {
         let wire = Wire::bind().await;
         let router = router_with_client(&wire.url, client());
@@ -438,7 +438,7 @@ async fn issue_9777_transport_does_not_replay_a_deferred_or_unretained_upload() 
 }
 
 #[tokio::test]
-async fn issue_9777_transport_worker_status_and_timeout_do_not_trigger_retry() {
+async fn transport_worker_status_and_timeout_do_not_trigger_retry() {
     for timed_out in [false, true] {
         let wire = Wire::bind().await;
         let client = http_client_builder()
@@ -490,7 +490,7 @@ async fn issue_9777_transport_worker_status_and_timeout_do_not_trigger_retry() {
 }
 
 #[tokio::test]
-async fn issue_9777_transport_unpolled_or_invalid_requests_never_execute_on_the_wire() {
+async fn transport_unpolled_or_invalid_requests_never_execute_on_the_wire() {
     let wire = Wire::bind().await;
     let (router, dispatch, gate) = selected(&wire.url);
     let client = client();
@@ -525,7 +525,7 @@ async fn issue_9777_transport_unpolled_or_invalid_requests_never_execute_on_the_
 }
 
 #[tokio::test]
-async fn issue_9777_transport_external_head_has_no_permit() {
+async fn transport_external_head_has_no_permit() {
     let wire = Wire::bind().await;
     let external = BasicWorkerBuilder::new(&wire.url)
         .runtime_type(RuntimeType::External)
@@ -548,7 +548,7 @@ async fn issue_9777_transport_external_head_has_no_permit() {
 }
 
 #[tokio::test]
-async fn issue_9777_transport_reservation_survives_fence_until_poll_or_abandonment() {
+async fn transport_reservation_survives_fence_until_poll_or_abandonment() {
     for abandon in [true, false] {
         let wire = Wire::bind().await;
         let (router, dispatch, gate) = selected(&wire.url);
@@ -647,7 +647,7 @@ async fn streaming_transcription(
 }
 
 #[test]
-fn issue_9777_relay_abort_releases_only_the_reader() {
+fn relay_abort_releases_only_the_reader() {
     for transcription in [false, true] {
         for drop_edge_first in [false, true] {
             let runtime = tokio::runtime::Builder::new_current_thread()
@@ -720,7 +720,7 @@ fn issue_9777_relay_abort_releases_only_the_reader() {
 }
 
 #[tokio::test]
-async fn issue_9777_transport_first_poll_and_cancellation_preserve_drop_order() {
+async fn transport_first_poll_and_cancellation_preserve_drop_order() {
     for (pending_first, cancel) in [(false, false), (true, false), (true, true)] {
         let (router, dispatch, gate) = selected(LOCAL);
         let reserved = reserve_head(client().get(LOCAL), &dispatch).unwrap();
@@ -811,7 +811,7 @@ impl Payload {
 }
 
 #[tokio::test]
-async fn issue_9777_transport_upload_and_response_end_independently() {
+async fn transport_upload_and_response_end_independently() {
     let client = client();
     for payload in [
         Payload::Inline,
@@ -862,7 +862,7 @@ async fn issue_9777_transport_upload_and_response_end_independently() {
 }
 
 #[tokio::test]
-async fn issue_9777_transport_opaque_body_preserves_hints_trailers_and_errors() {
+async fn transport_opaque_body_preserves_hints_trailers_and_errors() {
     let (router, dispatch, gate) = selected(LOCAL);
     let client = client();
     let mut full =
@@ -917,7 +917,7 @@ async fn issue_9777_transport_opaque_body_preserves_hints_trailers_and_errors() 
 }
 
 #[tokio::test]
-async fn issue_9777_transport_capped_upload_reports_limit_and_client_abort_separately() {
+async fn transport_capped_upload_reports_limit_and_client_abort_separately() {
     for (limit, abort) in [(8, false), (7, false), (8, true)] {
         let (router, dispatch, gate) = selected(LOCAL);
         let progress = Arc::new(StreamProgress::new());
@@ -945,7 +945,7 @@ async fn issue_9777_transport_capped_upload_reports_limit_and_client_abort_separ
 }
 
 #[tokio::test(start_paused = true)]
-async fn issue_9777_transport_stall_only_arms_on_client_wait_and_releases_upload_last() {
+async fn transport_stall_only_arms_on_client_wait_and_releases_upload_last() {
     let (router, dispatch, gate) = selected(LOCAL);
     let progress = Arc::new(StreamProgress::new());
     let incoming = Body::from_stream(stream::pending::<io::Result<Bytes>>());
@@ -980,7 +980,7 @@ const SIZES: [usize; 3] = [
 ];
 
 #[tokio::test]
-async fn issue_9777_transport_sized_body_preserves_framing_and_original_bytes() {
+async fn transport_sized_body_preserves_framing_and_original_bytes() {
     let client = client();
     let regular_sizes = [0, 4, SIZES[0], SIZES[1], SIZES[2]];
     for (regular, sizes) in [(true, &regular_sizes[..]), (false, &SIZES[..])] {
@@ -1039,7 +1039,7 @@ async fn issue_9777_transport_sized_body_preserves_framing_and_original_bytes() 
 }
 
 #[tokio::test]
-async fn issue_9777_transport_large_bytes_released_before_headers() {
+async fn transport_large_bytes_released_before_headers() {
     for len in SIZES {
         let wire = Wire::bind().await;
         let (router, dispatch, gate) = selected(&wire.url);
@@ -1083,7 +1083,7 @@ async fn issue_9777_transport_large_bytes_released_before_headers() {
 ))]
 #[test]
 #[expect(clippy::print_stderr, reason = "report ownership metadata cost")]
-fn issue_9777_transport_chunk_ownership_cost_is_independent_of_payload_size() {
+fn transport_chunk_ownership_cost_is_independent_of_payload_size() {
     use std::hint::black_box;
 
     use crate::routers::grpc::testing::bytes_allocated_during;
@@ -1131,7 +1131,7 @@ fn issue_9777_transport_chunk_ownership_cost_is_independent_of_payload_size() {
     clippy::print_stderr,
     reason = "report transport attachment costs by body shape"
 )]
-fn issue_9777_transport_attachment_bytes_at_the_replay_threshold() {
+fn transport_attachment_bytes_at_the_replay_threshold() {
     use crate::routers::grpc::testing::bytes_allocated_during;
 
     let client = client();
@@ -1166,7 +1166,7 @@ fn issue_9777_transport_attachment_bytes_at_the_replay_threshold() {
     clippy::print_stderr,
     reason = "distinguish discarded-head cost from construction"
 )]
-fn issue_9777_transport_discarded_head_releases_its_owner() {
+fn transport_discarded_head_releases_its_owner() {
     use crate::routers::grpc::testing::bytes_allocated_during;
 
     let discard = |tracked: bool| {
@@ -1192,7 +1192,7 @@ fn issue_9777_transport_discarded_head_releases_its_owner() {
     not(target_env = "musl")
 ))]
 #[test]
-fn issue_9777_transport_untracked_attachments_do_not_allocate() {
+fn transport_untracked_attachments_do_not_allocate() {
     use crate::routers::grpc::testing::bytes_allocated_during;
 
     let client = client();

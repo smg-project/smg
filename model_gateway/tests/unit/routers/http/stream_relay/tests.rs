@@ -112,7 +112,7 @@ fn stop_at_done() -> ChunkMode {
     clippy::print_stderr,
     reason = "report setup separately from frame cost"
 )]
-fn issue_9777_sse_drain_has_no_incremental_frame_allocation() {
+fn sse_drain_has_no_incremental_frame_allocation() {
     use futures_util::FutureExt;
 
     use crate::routers::grpc::testing::bytes_allocated_during;
@@ -181,7 +181,7 @@ fn issue_9777_sse_drain_has_no_incremental_frame_allocation() {
 }
 
 #[tokio::test]
-async fn issue_9777_the_hooks_last_chunk_ends_the_relay_before_the_edge_drains() {
+async fn the_hooks_last_chunk_ends_the_relay_before_the_edge_drains() {
     let (gate, permit) = fenced_response_permit();
     let (sender, rx) = mpsc::channel(3);
     let expected = [

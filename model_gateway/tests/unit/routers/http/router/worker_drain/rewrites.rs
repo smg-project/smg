@@ -7,7 +7,7 @@ use super::{
 use crate::{middleware::edge_body::read_buffered_at_edge, tenant::TenantKey};
 
 #[tokio::test]
-async fn issue_9777_rerank_rewritten_answer_and_decode_error_keep_the_worker() {
+async fn rerank_rewritten_answer_and_decode_error_keep_the_worker() {
     tokio::time::timeout(Duration::from_secs(10), async {
         for (payload, expected) in [
             (r#"{"results":[{"index":1,"relevance_score":0.9},{"index":0,"relevance_score":0.1}]}"#, StatusCode::OK),

@@ -20,7 +20,7 @@ fn worker(model_id: &str) -> Arc<dyn Worker> {
 }
 
 #[tokio::test]
-async fn issue_9777_registration_yields_to_cleanup_and_cancels_without_a_late_write() {
+async fn registration_yields_to_cleanup_and_cancels_without_a_late_write() {
     use std::time::Duration;
 
     use openai_protocol::worker::WorkerSpec;

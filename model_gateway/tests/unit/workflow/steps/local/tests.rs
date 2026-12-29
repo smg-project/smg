@@ -190,7 +190,7 @@ fn strict_removal(status: WorkerStatus) -> WorkflowContext<WorkerRemovalWorkflow
 }
 
 #[tokio::test(start_paused = true)]
-async fn issue_9777_strict_removal_settles_only_previously_ready_or_draining_workers() {
+async fn strict_removal_settles_only_previously_ready_or_draining_workers() {
     use WorkerStatus::*;
     for status in [Ready, Draining, Pending, NotReady, Failed] {
         let mut ctx = strict_removal(status);
@@ -219,7 +219,7 @@ async fn issue_9777_strict_removal_settles_only_previously_ready_or_draining_wor
 }
 
 #[tokio::test(start_paused = true)]
-async fn issue_9777_strict_removal_leaves_replacements_before_and_during_settle() {
+async fn strict_removal_leaves_replacements_before_and_during_settle() {
     for before_fence in [true, false] {
         let mut ctx = strict_removal(WorkerStatus::Ready);
         let registry = ctx.data.host.as_ref().unwrap().worker_registry.clone();
@@ -274,7 +274,7 @@ async fn issue_9777_strict_removal_leaves_replacements_before_and_during_settle(
 }
 
 #[tokio::test(start_paused = true)]
-async fn issue_9777_restored_strict_removal_rejects_a_different_registry() {
+async fn restored_strict_removal_rejects_a_different_registry() {
     let mut ctx = strict_removal(WorkerStatus::Ready);
     FindWorkersToRemoveStep.execute(&mut ctx).await.unwrap();
     let mut fresh = strict_removal(WorkerStatus::Ready);
@@ -301,7 +301,7 @@ async fn issue_9777_restored_strict_removal_rejects_a_different_registry() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn issue_9777_strict_fence_survives_a_failed_detach() {
+async fn strict_fence_survives_a_failed_detach() {
     let ctx = strict_removal(WorkerStatus::Draining);
     let registry = ctx.data.host.as_ref().unwrap().worker_registry.clone();
     let id = registry.get_id_by_url(HTTP_URL).unwrap();

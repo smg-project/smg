@@ -46,7 +46,7 @@ fn queued(engines: bool) -> (Arc<AppContext>, WorkerId, Arc<JobQueue>) {
 }
 
 #[tokio::test]
-async fn issue_9777_drain_receipt_requires_one_eligible_worker_without_cancelling_a_post() {
+async fn drain_receipt_requires_one_eligible_worker_without_cancelling_a_post() {
     for config in [
         RouterConfig::builder().grpc_connection().build_unchecked(),
         RouterConfig::builder()
@@ -138,7 +138,7 @@ async fn issue_9777_drain_receipt_requires_one_eligible_worker_without_cancellin
 }
 
 #[tokio::test(start_paused = true)]
-async fn issue_9777_drain_receipt_full_store_refuses_before_submission_then_reclaims_capacity() {
+async fn drain_receipt_full_store_refuses_before_submission_then_reclaims_capacity() {
     let (app, id) = setup(
         RouterConfig::builder()
             .regular_mode(vec![URL.into()])
@@ -209,7 +209,7 @@ async fn issue_9777_drain_receipt_full_store_refuses_before_submission_then_recl
 }
 
 #[tokio::test]
-async fn issue_9777_drain_receipt_cancellation_before_channel_acceptance_releases_the_slot() {
+async fn drain_receipt_cancellation_before_channel_acceptance_releases_the_slot() {
     let (app, id, queue) = queued(false);
     let service = &app.worker_service;
     let permit = QueueTest::reserve_slot(&queue).await.unwrap();
@@ -233,7 +233,7 @@ async fn issue_9777_drain_receipt_cancellation_before_channel_acceptance_release
 }
 
 #[tokio::test]
-async fn issue_9777_drain_receipt_failed_resubmission_keeps_the_accepted_receipt() {
+async fn drain_receipt_failed_resubmission_keeps_the_accepted_receipt() {
     let (app, id) = setup(RouterConfig::default());
     let (queue, mut next) = QueueTest::recording(&app);
     app.worker_job_queue.set(queue.clone()).unwrap();
@@ -265,7 +265,7 @@ async fn issue_9777_drain_receipt_failed_resubmission_keeps_the_accepted_receipt
 }
 
 #[tokio::test]
-async fn issue_9777_drain_receipt_deferred_acceptance_survives_first_submitter_cancellation() {
+async fn drain_receipt_deferred_acceptance_survives_first_submitter_cancellation() {
     let (app, id, queue) = queued(true);
     let service = &app.worker_service;
     let permit = QueueTest::reserve_slot(&queue).await.unwrap();
@@ -294,7 +294,7 @@ async fn issue_9777_drain_receipt_deferred_acceptance_survives_first_submitter_c
 }
 
 #[tokio::test(start_paused = true)]
-async fn issue_9777_patch_rejects_a_fenced_registration_but_allows_an_ordinary_pause() {
+async fn patch_rejects_a_fenced_registration_but_allows_an_ordinary_pause() {
     let (app, paused, queue) = queued(true);
     let registry = &app.worker_registry;
     let service = &app.worker_service;
@@ -337,7 +337,7 @@ async fn issue_9777_patch_rejects_a_fenced_registration_but_allows_an_ordinary_p
 }
 
 #[tokio::test]
-async fn issue_9777_drain_receipt_deferred_duplicates_follow_only_the_observed_gate() {
+async fn drain_receipt_deferred_duplicates_follow_only_the_observed_gate() {
     for replace in [false, true] {
         let (app, id, queue) = queued(true);
         let service = &app.worker_service;
@@ -419,7 +419,7 @@ async fn issue_9777_drain_receipt_deferred_duplicates_follow_only_the_observed_g
 }
 
 #[tokio::test(start_paused = true)]
-async fn issue_9777_drain_receipt_response_loss_and_job_failure_do_not_undo_acceptance() {
+async fn drain_receipt_response_loss_and_job_failure_do_not_undo_acceptance() {
     for succeeds in [true, false] {
         let (app, id, queue) = queued(succeeds);
         let service = &app.worker_service;

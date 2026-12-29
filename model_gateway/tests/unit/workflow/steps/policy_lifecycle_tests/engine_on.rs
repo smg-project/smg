@@ -58,7 +58,7 @@ fn with_the_engine_on(case: fn()) {
 }
 
 #[tokio::test]
-async fn issue_9777_strict_cleanup_republishes_labels_only_after_the_last_worker_leaves() {
+async fn strict_cleanup_republishes_labels_only_after_the_last_worker_leaves() {
     let app = app_context(
         RouterConfig::builder()
             .round_robin_policy()

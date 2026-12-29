@@ -187,7 +187,7 @@ async fn assert_refused(answer: Response) {
 }
 
 #[tokio::test]
-async fn issue_9777_drain_fences_preselected_buffered_http_dispatch() {
+async fn drain_fences_preselected_buffered_http_dispatch() {
     assert_no_stale_dispatch(false).await;
 }
 
@@ -249,7 +249,7 @@ fn rejoin(registry: &WorkerRegistry, url: &str) {
 }
 
 #[tokio::test]
-async fn issue_9777_cancel_fences_a_queued_regular_before_first_poll() {
+async fn cancel_fences_a_queued_regular_before_first_poll() {
     use smg_worker::http_dispatch::HttpDrainState::Drained;
 
     tokio::time::timeout(Duration::from_secs(10), async {
@@ -337,7 +337,7 @@ fn raw_request(polls: &Arc<AtomicUsize>) -> Request {
 }
 
 #[tokio::test]
-async fn issue_9777_raw_route_reselects_before_reading_the_upload_or_refuses_it_unread() {
+async fn raw_route_reselects_before_reading_the_upload_or_refuses_it_unread() {
     for alternate in [false, true] {
         let (other, hits) = counting_worker("/generate", StatusCode::OK).await;
         let (url, arrivals) = counting_worker("/generate", StatusCode::OK).await;
@@ -398,7 +398,7 @@ async fn transcribe(router: &Router) -> Response {
 }
 
 #[tokio::test]
-async fn issue_9777_multipart_fence_only_counts_a_terminal_router_error_or_the_real_retry() {
+async fn multipart_fence_only_counts_a_terminal_router_error_or_the_real_retry() {
     let budget = CLIP.len() as u64;
     // Last attempt, over-budget one-shot, and a move to B (including an identical wire 503).
     for (tries, limit, retry) in [
@@ -488,6 +488,6 @@ mod rewrites;
 mod typed_edge;
 
 #[tokio::test]
-async fn issue_9777_drain_fences_preselected_streamed_http_dispatch() {
+async fn drain_fences_preselected_streamed_http_dispatch() {
     assert_no_stale_dispatch(true).await;
 }

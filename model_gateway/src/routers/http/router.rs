@@ -5156,7 +5156,7 @@ mod tests {
     }
 
     #[test]
-    fn issue_9777_test_select_first_worker_regular_and_cancel_bind_the_same_registration() {
+    fn test_select_first_worker_regular_and_cancel_bind_the_same_registration() {
         let router = create_test_regular_router();
         let registry = &router.worker_registry;
         let fleet = registry.global_generation();
@@ -10064,7 +10064,7 @@ mod tests {
     const TRANSCRIPTIONS: &str = "/v1/audio/transcriptions";
 
     #[tokio::test]
-    async fn issue_9777_the_engine_hears_the_status_a_transcriptions_worker_answered() {
+    async fn the_engine_hears_the_status_a_transcriptions_worker_answered() {
         for (status, word) in [
             (StatusCode::OK, "completed Ok 200"),
             (StatusCode::BAD_REQUEST, "completed ClientError 400"),
@@ -10140,7 +10140,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn issue_9777_the_engine_hears_a_streamed_transcriptions_end_from_its_relay() {
+    async fn the_engine_hears_a_streamed_transcriptions_end_from_its_relay() {
         for (status, word) in [
             (StatusCode::OK, "completed Ok 200"),
             (StatusCode::SERVICE_UNAVAILABLE, "completed ServerError 503"),
@@ -10168,7 +10168,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn issue_9777_the_engine_hears_a_transcriptions_client_that_left_as_cancelled() {
+    async fn the_engine_hears_a_transcriptions_client_that_left_as_cancelled() {
         #[expect(
             clippy::disallowed_methods,
             reason = "test stub server lives for the duration of the test process"

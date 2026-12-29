@@ -433,7 +433,7 @@ fn stale_handback(
 }
 
 #[tokio::test]
-async fn issue_9777_fenced_handback_retries_on_b_and_counts_only_its_real_answer() {
+async fn fenced_handback_retries_on_b_and_counts_only_its_real_answer() {
     for (tries, status, payload, completed) in [
         (1, StatusCode::OK, "{}", "completed Ok 200"),
         (2, StatusCode::OK, "{}", "completed Ok 200"),
@@ -537,7 +537,7 @@ async fn issue_9777_fenced_handback_retries_on_b_and_counts_only_its_real_answer
 }
 
 #[tokio::test]
-async fn issue_9777_typed_fenced_booking_is_released_without_a_worker_verdict() {
+async fn typed_fenced_booking_is_released_without_a_worker_verdict() {
     timeout(LIMIT, async {
         let mut peer = Peer::listen("m").await;
         let candidate = trips_on_first_failure(peer.builder());
@@ -585,7 +585,7 @@ async fn issue_9777_typed_fenced_booking_is_released_without_a_worker_verdict() 
 }
 
 #[tokio::test]
-async fn issue_9777_last_attempt_stops_after_one_local_reselection() {
+async fn last_attempt_stops_after_one_local_reselection() {
     // Chat and retained audio spend one outer retry on A. On the last attempt
     // (the only attempt for raw), fence both the pick and its local replacement.
     for (route, endpoint, retried) in [
@@ -656,7 +656,7 @@ async fn issue_9777_last_attempt_stops_after_one_local_reselection() {
 }
 
 #[tokio::test]
-async fn issue_9777_typed_resend_keeps_the_original_validated_client() {
+async fn typed_resend_keeps_the_original_validated_client() {
     use smg_worker::{
         connection::backend_tls::{
             BackendTlsPolicyConfig, PoolBackendTlsRegistry, PoolTlsPolicyGuard,
@@ -739,7 +739,7 @@ async fn issue_9777_typed_resend_keeps_the_original_validated_client() {
 }
 
 #[tokio::test]
-async fn issue_9777_typed_connection_failure_counts_one_dispatch_and_no_response_owner() {
+async fn typed_connection_failure_counts_one_dispatch_and_no_response_owner() {
     let refused = RefusedAddress::reserve();
     let url = format!("http://{}", refused.addr());
     let worker = trips_on_first_failure(
@@ -790,7 +790,7 @@ async fn issue_9777_typed_connection_failure_counts_one_dispatch_and_no_response
 }
 
 #[tokio::test]
-async fn issue_9777_typed_retry_preserves_the_original_builder_error_accounting() {
+async fn typed_retry_preserves_the_original_builder_error_accounting() {
     const BAD: &str = "http://bad-worker:8000";
     let bad = BasicWorkerBuilder::new(BAD)
         .worker_type(WorkerType::Regular)
@@ -875,7 +875,7 @@ async fn issue_9777_typed_retry_preserves_the_original_builder_error_accounting(
 }
 
 #[tokio::test]
-async fn issue_9777_typed_discarded_response_drains_before_outer_retry_backoff_ends() {
+async fn typed_discarded_response_drains_before_outer_retry_backoff_ends() {
     for streamed in [false, true] {
         timeout(LIMIT, retry_after_discard(streamed)).await.unwrap();
     }
@@ -976,7 +976,7 @@ async fn retry_after_discard(streamed: bool) {
 }
 
 #[tokio::test]
-async fn issue_9777_typed_buffered_edge_is_registration_local() {
+async fn typed_buffered_edge_is_registration_local() {
     for end in [End::Complete, End::Cancel, End::ReadError] {
         timeout(LIMIT, two_workers(false, end))
             .await
@@ -989,7 +989,7 @@ async fn issue_9777_typed_buffered_edge_is_registration_local() {
     clippy::print_stderr,
     reason = "report loopback teardown time, not a latency gate"
 )]
-async fn issue_9777_http_drain_disconnect_burst_spares_the_successor() {
+async fn http_drain_disconnect_burst_spares_the_successor() {
     const STREAMS: usize = 8;
     timeout(LIMIT, async {
         let mut a = Peer::listen("model-a").await;
@@ -1070,7 +1070,7 @@ async fn issue_9777_http_drain_disconnect_burst_spares_the_successor() {
 }
 
 #[tokio::test]
-async fn issue_9777_typed_sse_edge_and_relay_end_independently() {
+async fn typed_sse_edge_and_relay_end_independently() {
     for end in [End::Complete, End::Cancel, End::ReadError] {
         timeout(LIMIT, two_workers(true, end))
             .await

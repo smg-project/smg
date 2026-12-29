@@ -135,7 +135,7 @@ fn bare_http_worker(app_context: &AppContext, url: &str, model: &str) -> Arc<dyn
 }
 
 #[tokio::test]
-async fn issue_9777_strict_release_only_unloads_the_departed_workers_unserved_model() {
+async fn strict_release_only_unloads_the_departed_workers_unserved_model() {
     let url = "http://strict:8000";
     for (before, after, keep) in [
         (None, None, false),
@@ -183,7 +183,7 @@ async fn issue_9777_strict_release_only_unloads_the_departed_workers_unserved_mo
 }
 
 #[tokio::test]
-async fn issue_9777_legacy_release_checks_both_selected_and_removed_models() {
+async fn legacy_release_checks_both_selected_and_removed_models() {
     let app = app_context();
     let url = "http://legacy:8000";
     let selected = bare_http_worker(&app, url, "m");

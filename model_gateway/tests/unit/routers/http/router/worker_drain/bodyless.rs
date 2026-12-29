@@ -38,7 +38,7 @@ fn status_of(router: &Router, peer: &Peer, status: WorkerStatus) {
 }
 
 #[tokio::test]
-async fn issue_9777_proxy_uses_the_captured_registration() {
+async fn proxy_uses_the_captured_registration() {
     timeout(LIMIT, async {
         let mut peer = Peer::listen("m").await;
         let worker = peer.builder().api_key("worker-key").build();
@@ -109,7 +109,7 @@ async fn issue_9777_proxy_uses_the_captured_registration() {
 }
 
 #[tokio::test]
-async fn issue_9777_proxy_reselects_after_pause_or_unpublished_replacement() {
+async fn proxy_reselects_after_pause_or_unpublished_replacement() {
     use futures_util::FutureExt;
 
     for replace in [false, true] {
@@ -158,7 +158,7 @@ async fn issue_9777_proxy_reselects_after_pause_or_unpublished_replacement() {
 }
 
 #[test]
-fn issue_9777_unpublished_replacement_waits_at_most_250ms() {
+fn unpublished_replacement_waits_at_most_250ms() {
     // The atomic batch cannot cross an await. Drive its reader on a paused clock
     // inside the synchronous callback, with publication held until it returns.
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -197,7 +197,7 @@ fn issue_9777_unpublished_replacement_waits_at_most_250ms() {
 }
 
 #[tokio::test]
-async fn issue_9777_published_alternative_never_waits_for_a_batched_replacement() {
+async fn published_alternative_never_waits_for_a_batched_replacement() {
     use futures_util::FutureExt;
 
     let router = streaming_router(
@@ -222,7 +222,7 @@ async fn issue_9777_published_alternative_never_waits_for_a_batched_replacement(
 }
 
 #[tokio::test]
-async fn issue_9777_proxy_holds_the_capped_answer() {
+async fn proxy_holds_the_capped_answer() {
     for (end, limit) in [
         (End::Complete, WINDOW + 1),
         (End::Complete, WINDOW),
@@ -278,7 +278,7 @@ async fn issue_9777_proxy_holds_the_capped_answer() {
 }
 
 #[tokio::test]
-async fn issue_9777_bodyless_retry_reserves_again() {
+async fn bodyless_retry_reserves_again() {
     for cancel in [false, true] {
         for (fence_first, succeed) in [(false, true), (false, false), (true, false)] {
             timeout(LIMIT, async {
@@ -365,7 +365,7 @@ async fn issue_9777_bodyless_retry_reserves_again() {
 }
 
 #[tokio::test]
-async fn issue_9777_cancel_skips_only_fenced_branches() {
+async fn cancel_skips_only_fenced_branches() {
     for (kind, external, status) in [
         (WorkerType::Regular, false, StatusCode::OK),
         (WorkerType::Regular, false, StatusCode::NOT_FOUND),
@@ -420,7 +420,7 @@ async fn issue_9777_cancel_skips_only_fenced_branches() {
 }
 
 #[tokio::test]
-async fn issue_9777_cancel_releases_losers_and_keeps_last_real_answer() {
+async fn cancel_releases_losers_and_keeps_last_real_answer() {
     for (first, limit) in [
         (StatusCode::OK, WINDOW + 1),
         (StatusCode::OK, WINDOW),

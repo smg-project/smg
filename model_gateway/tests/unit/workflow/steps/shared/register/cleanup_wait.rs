@@ -20,7 +20,7 @@ use crate::{
 };
 
 #[tokio::test(start_paused = true)]
-async fn issue_9777_registration_reserves_exactly_five_seconds_for_commit() {
+async fn registration_reserves_exactly_five_seconds_for_commit() {
     use wfaas::{StepExecutor, WorkflowContext, WorkflowInstanceId};
 
     use super::{worker_at, RegisterWorkersStep};
@@ -164,12 +164,12 @@ async fn register_during_cleanup(startup_secs: u64, release_after: Option<Durati
 }
 
 #[tokio::test]
-async fn issue_9777_registration_survives_cleanup_beyond_the_old_retry_window() {
+async fn registration_survives_cleanup_beyond_the_old_retry_window() {
     register_during_cleanup(90, Some(Duration::from_secs(45))).await;
 }
 
 #[tokio::test]
-async fn issue_9777_cleanup_exhaustion_releases_the_registration_before_the_job_deadline() {
+async fn cleanup_exhaustion_releases_the_registration_before_the_job_deadline() {
     // One run is bounded by the job, the other by the policy cleanup budget.
     for startup_secs in [20, 1800] {
         register_during_cleanup(startup_secs, None).await;

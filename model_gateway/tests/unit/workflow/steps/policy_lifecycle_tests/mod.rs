@@ -440,7 +440,7 @@ async fn a_removal_takes_the_policy_of_the_worker_a_replacement_put_in_its_place
 }
 
 #[test]
-fn issue_9777_strict_cleanup_rechecks_publication_when_blocking_work_starts() {
+fn strict_cleanup_rechecks_publication_when_blocking_work_starts() {
     // Hold only this runtime's blocking thread, not the process-wide cache semaphore.
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()

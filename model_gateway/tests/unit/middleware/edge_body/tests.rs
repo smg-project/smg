@@ -189,8 +189,7 @@ async fn every_duty_ends_with_the_body() {
 }
 
 #[tokio::test]
-async fn issue_9777_a_body_the_client_dropped_mid_stream_releases_every_duty_and_logs_the_close_once(
-) {
+async fn a_body_the_client_dropped_mid_stream_releases_every_duty_and_logs_the_close_once() {
     let sink = ResponseLines::default();
     let _subscriber = test_subscriber(sink.clone());
     let tracker = InFlightRequestTracker::new();
@@ -227,7 +226,7 @@ async fn issue_9777_a_body_the_client_dropped_mid_stream_releases_every_duty_and
 }
 
 #[tokio::test]
-async fn issue_9777_a_permit_that_refuses_the_first_frame_ends_the_body_without_it() {
+async fn a_permit_that_refuses_the_first_frame_ends_the_body_without_it() {
     // The refusal must finish the answer even when the producer stays open.
     let (tx, rx) = mpsc::channel::<Result<Bytes, Infallible>>(1);
     tx.try_send(Ok(Bytes::from_static(b"withheld"))).unwrap();
@@ -258,7 +257,7 @@ async fn issue_9777_a_permit_that_refuses_the_first_frame_ends_the_body_without_
 }
 
 #[tokio::test]
-async fn issue_9777_preemption_closes_the_relay_while_the_ended_body_is_retained() {
+async fn preemption_closes_the_relay_while_the_ended_body_is_retained() {
     let (tx, rx) = mpsc::channel::<Result<Bytes, Infallible>>(1);
     tx.try_send(Ok(Bytes::from_static(b"withheld"))).unwrap();
     let (gate, response_owner) = fenced_response_permit();
@@ -280,7 +279,7 @@ async fn issue_9777_preemption_closes_the_relay_while_the_ended_body_is_retained
 }
 
 #[tokio::test]
-async fn issue_9777_an_already_complete_body_is_finished_at_the_edge() {
+async fn an_already_complete_body_is_finished_at_the_edge() {
     let tracker = InFlightRequestTracker::new();
     let released = Arc::new(Mutex::new(false));
     let (app, gate) = app(Body::empty(), permit(&released, true), tracker.clone());
@@ -293,7 +292,7 @@ async fn issue_9777_an_already_complete_body_is_finished_at_the_edge() {
 }
 
 #[tokio::test]
-async fn issue_9777_edge_unpolled_drop_and_declared_length() {
+async fn edge_unpolled_drop_and_declared_length() {
     let (_tx, rx) = mpsc::channel::<Result<Bytes, Infallible>>(1);
     let mut response = Response::new(Body::from_stream(ReceiverStream::new(rx)));
     let gate = attach_worker_drain(&mut response);
@@ -320,7 +319,7 @@ async fn issue_9777_edge_unpolled_drop_and_declared_length() {
 }
 
 #[tokio::test]
-async fn issue_9777_edge_body_error_releases_the_worker_without_another_poll() {
+async fn edge_body_error_releases_the_worker_without_another_poll() {
     let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(2);
     tx.try_send(Ok(Bytes::from_static(b"first"))).unwrap();
     let mut response = Response::new(Body::from_stream(ReceiverStream::new(rx)));
@@ -371,7 +370,7 @@ async fn duties_nobody_took_keep_the_access_log_quiet() {
 }
 
 #[tokio::test]
-async fn issue_9777_replacement_moves_only_the_worker_duty() {
+async fn replacement_moves_only_the_worker_duty() {
     let mut old = Response::new(Body::from("original"));
     let released = Arc::new(Mutex::new(false));
     BodyDuties::hand(&mut old, |duties| {

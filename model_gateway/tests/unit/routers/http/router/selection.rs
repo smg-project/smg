@@ -57,7 +57,7 @@ pub(super) fn gate<T>(selection: &HttpSelection<T>) -> &Arc<HttpDispatchGate> {
     not(target_env = "musl")
 ))]
 #[test]
-fn issue_9777_warm_http_binding_and_reservation_allocate_no_bytes() {
+fn warm_http_binding_and_reservation_allocate_no_bytes() {
     use std::hint::black_box;
 
     use crate::routers::grpc::testing::bytes_allocated_during;
@@ -101,7 +101,7 @@ fn issue_9777_warm_http_binding_and_reservation_allocate_no_bytes() {
 }
 
 #[test]
-fn issue_9777_selection_binds_the_filtered_winner_in_the_original_pool() {
+fn selection_binds_the_filtered_winner_in_the_original_pool() {
     for engine in [false, true] {
         let router = round_robin(vec![ready("http://a:8000"), ready("http://b:8000")], engine);
         let registry = &router.worker_registry;
@@ -154,7 +154,7 @@ fn issue_9777_selection_binds_the_filtered_winner_in_the_original_pool() {
 }
 
 #[test]
-fn issue_9777_selection_reregistration_inside_the_filter_cannot_rebind_the_winner() {
+fn selection_reregistration_inside_the_filter_cannot_rebind_the_winner() {
     for engine in [false, true] {
         let router = round_robin(vec![ready("http://a:8000")], engine);
         let registry = &router.worker_registry;
@@ -190,7 +190,7 @@ fn issue_9777_selection_reregistration_inside_the_filter_cannot_rebind_the_winne
 }
 
 #[test]
-fn issue_9777_selection_neither_pins_the_generation_nor_reserves_a_send() {
+fn selection_neither_pins_the_generation_nor_reserves_a_send() {
     let router = streaming_router(PolicyConfig::RoundRobin, 1024, vec![ready("http://a:8000")]);
     let registry = &router.worker_registry;
     let generation = Arc::downgrade(&registry.get_routing_snapshot("m"));
@@ -203,7 +203,7 @@ fn issue_9777_selection_neither_pins_the_generation_nor_reserves_a_send() {
 }
 
 #[test]
-fn issue_9777_selection_refuses_foreign_objects_and_unpublished_bindings() {
+fn selection_refuses_foreign_objects_and_unpublished_bindings() {
     let router = streaming_router(PolicyConfig::RoundRobin, 1024, vec![ready("http://a:8000")]);
     let snapshot = router.worker_registry.get_routing_snapshot("m");
     let worker = &snapshot.pool(RoutingPool::HttpRegular)[0];
@@ -243,8 +243,7 @@ fn assert_missing_dispatch(refusal: &Response) {
 }
 
 #[tokio::test]
-async fn issue_9777_selection_unpublished_winners_refuse_streams_and_forms_without_holding_admission(
-) {
+async fn selection_unpublished_winners_refuse_streams_and_forms_without_holding_admission() {
     for engine in [false, true] {
         let router = streaming_router(PolicyConfig::RoundRobin, 1024, vec![ready("http://a:8000")]);
         if engine {
@@ -334,7 +333,7 @@ fn decode() -> BasicWorker {
 }
 
 #[test]
-fn issue_9777_selection_cancel_distinguishes_external_exemption_from_decode() {
+fn selection_cancel_distinguishes_external_exemption_from_decode() {
     let router = streaming_router(PolicyConfig::RoundRobin, 1024, vec![decode(), external()]);
     let selected = select(&router, UNKNOWN_MODEL_ID, PlacementInputs::default());
     assert!(matches!(selected.reserve(), Ok(None)));
@@ -348,7 +347,7 @@ fn issue_9777_selection_cancel_distinguishes_external_exemption_from_decode() {
 }
 
 #[test]
-fn issue_9777_selection_cancel_skips_unbound_workers_without_losing_decode() {
+fn selection_cancel_skips_unbound_workers_without_losing_decode() {
     let regular: Arc<dyn Worker> = Arc::new(ready("http://a:8000"));
     let fleet = ModelWorkerSnapshot::of(Arc::from([Arc::clone(&regular)]));
     assert!(matches!(regular_at(&fleet, 0), Err(MissingHttpDispatch)));

@@ -38,7 +38,7 @@ fn admitted_reservation() -> (TenantReservation, Arc<RecordingBackend>) {
 }
 
 #[tokio::test]
-async fn issue_9777_quota_resolution_keeps_the_worker_on_success_and_read_error() {
+async fn quota_resolution_keeps_the_worker_on_success_and_read_error() {
     use axum::http::StatusCode;
 
     let payload = r#"{"usage":{"prompt_tokens":7,"completion_tokens":3}}"#;
@@ -76,7 +76,7 @@ async fn issue_9777_quota_resolution_keeps_the_worker_on_success_and_read_error(
 }
 
 #[tokio::test]
-async fn issue_9777_streaming_quota_drop_releases_the_worker() {
+async fn streaming_quota_drop_releases_the_worker() {
     use std::convert::Infallible;
 
     use bytes::Bytes;

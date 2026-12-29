@@ -805,7 +805,7 @@ fn indexed_urls<'a>(snapshot: &'a ModelWorkerSnapshot, model: &str) -> Option<Ha
 }
 
 #[test]
-fn issue_9777_fleet_and_model_keep_the_same_dispatch_gate_across_policy_and_card_refreshes() {
+fn fleet_and_model_keep_the_same_dispatch_gate_across_policy_and_card_refreshes() {
     let registry = WorkerRegistry::new();
     let worker = worker_with_model_aliases(
         "http://worker:8080",
@@ -871,7 +871,7 @@ fn issue_9777_fleet_and_model_keep_the_same_dispatch_gate_across_policy_and_card
 }
 
 #[test]
-fn issue_9777_batched_membership_keeps_fleet_eligibility_and_dispatch_aligned_with_model_pools() {
+fn batched_membership_keeps_fleet_eligibility_and_dispatch_aligned_with_model_pools() {
     let registry = WorkerRegistry::new();
     let http = |url| worker_with_model_aliases(url, "model", &[], WorkerType::Regular);
     let first = http("http://first:8080");

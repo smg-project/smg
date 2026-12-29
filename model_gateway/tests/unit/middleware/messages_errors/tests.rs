@@ -105,7 +105,7 @@ fn assert_envelope(json: &Value, error_type: &str, message: &str) {
 }
 
 #[tokio::test]
-async fn issue_9777_messages_error_rewrite_keeps_the_answer_until_delivery() {
+async fn messages_error_rewrite_keeps_the_answer_until_delivery() {
     use http_body_util::BodyExt;
     use smg_worker::http_dispatch::HttpDrainState::{Drained, Stopped};
 

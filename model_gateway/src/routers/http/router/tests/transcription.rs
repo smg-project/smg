@@ -189,7 +189,7 @@ async fn expect(members: &[Member], shed: bool, expected: &Answer) {
 }
 
 #[tokio::test]
-async fn issue_9777_selection_multipart_retry_binds_each_attempt_to_its_winner() {
+async fn selection_multipart_retry_binds_each_attempt_to_its_winner() {
     for placer in PLACERS {
         let bed = Bed::of(&[plain(0), plain(1)], false, placer).await;
         let registry = &bed.router.worker_registry;

@@ -498,7 +498,7 @@ async fn a_reused_root_id_is_refused_not_spliced() {
 }
 
 #[tokio::test]
-async fn issue_9777_thread_read_error_keeps_the_worker_until_delivery() {
+async fn thread_read_error_keeps_the_worker_until_delivery() {
     let threads = MessageThreads::new().limited(1024);
     let (_, turn) = accepted(threads.resolve(create("hi", false), None).await);
     let mut reply = answer(
@@ -592,7 +592,7 @@ async fn an_evicted_create_turn_ends_the_thread() {
 }
 
 #[tokio::test]
-async fn issue_9777_an_answer_under_a_stored_id_leaves_the_first_turn() {
+async fn an_answer_under_a_stored_id_leaves_the_first_turn() {
     let threads = MessageThreads::new();
     let create = |system: &str| {
         request(json!({

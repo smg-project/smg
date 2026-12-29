@@ -156,7 +156,7 @@ async fn expect_missing(app: &Router, receipt: &Value) {
 }
 
 #[tokio::test]
-async fn issue_9777_invalid_drain_queries_never_fall_back_to_plain_removal() {
+async fn invalid_drain_queries_never_fall_back_to_plain_removal() {
     let (context, app) = gateway().await;
     let registry = &context.worker_registry;
     let url = "http://valid:8000";
@@ -210,7 +210,7 @@ async fn issue_9777_invalid_drain_queries_never_fall_back_to_plain_removal() {
 }
 
 #[tokio::test]
-async fn issue_9777_only_opted_in_deletes_mint_a_gateway_local_receipt() {
+async fn only_opted_in_deletes_mint_a_gateway_local_receipt() {
     let (context, app) = gateway().await;
     let registry = &context.worker_registry;
     let mut events = registry.subscribe_events();
@@ -241,7 +241,7 @@ async fn issue_9777_only_opted_in_deletes_mint_a_gateway_local_receipt() {
 }
 
 #[tokio::test]
-async fn issue_9777_repeated_reports_reuse_the_receipt_without_extending_its_expiry() {
+async fn repeated_reports_reuse_the_receipt_without_extending_its_expiry() {
     let (context, app) = gateway().await;
     let registry = &context.worker_registry;
     let url = "http://held:8000";
@@ -266,7 +266,7 @@ async fn issue_9777_repeated_reports_reuse_the_receipt_without_extending_its_exp
 }
 
 #[tokio::test]
-async fn issue_9777_full_store_evicts_oldest_terminal_receipts_before_live_drains() {
+async fn full_store_evicts_oldest_terminal_receipts_before_live_drains() {
     const CAPACITY: usize = 4096;
     let (context, app) = gateway().await;
     let registry = &context.worker_registry;
@@ -347,7 +347,7 @@ async fn pass_settle_window() {
 }
 
 #[tokio::test]
-async fn issue_9777_patch_cannot_replace_a_fenced_worker_during_settle() {
+async fn patch_cannot_replace_a_fenced_worker_during_settle() {
     let (context, app) = gateway().await;
     let registry = &context.worker_registry;
     let original = worker("http://settling:8000", "m", SETTLE);
@@ -376,7 +376,7 @@ async fn issue_9777_patch_cannot_replace_a_fenced_worker_during_settle() {
 }
 
 #[tokio::test]
-async fn issue_9777_queued_removal_tracks_the_original_registration_on_either_side_of_the_fence() {
+async fn queued_removal_tracks_the_original_registration_on_either_side_of_the_fence() {
     let url = "http://replaced:8000";
     for before_fence in [true, false] {
         let (context, app) = gateway().await;
@@ -546,7 +546,7 @@ async fn finish(events: mpsc::Sender<&'static str>, body: Body) {
     clippy::disallowed_methods,
     reason = "join both requests after releasing their response headers"
 )]
-async fn issue_9777_worker_drain_tracks_held_headers_and_sse_after_row_removal() {
+async fn worker_drain_tracks_held_headers_and_sse_after_row_removal() {
     let (context, app) = gateway().await;
     let registry = &context.worker_registry;
     let a = controlled_upstream().await;

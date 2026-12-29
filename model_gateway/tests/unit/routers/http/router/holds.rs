@@ -760,7 +760,7 @@ async fn a_placement_handed_back_by_a_second_model_is_reused_without_double_char
 }
 
 #[tokio::test]
-async fn issue_9777_selection_reregistration_on_a_pending_ticket_binds_the_resumed_turn() {
+async fn selection_reregistration_on_a_pending_ticket_binds_the_resumed_turn() {
     use openai_protocol::worker::WorkerStatus;
     use smg_worker::test_support::tracked_http_gate;
 
@@ -817,7 +817,7 @@ async fn issue_9777_selection_reregistration_on_a_pending_ticket_binds_the_resum
 }
 
 #[tokio::test]
-async fn issue_9777_typed_handback_cannot_send_to_a_new_registration_of_the_same_worker() {
+async fn typed_handback_cannot_send_to_a_new_registration_of_the_same_worker() {
     for rate_limited in [false, true] {
         stale_handback(rate_limited).await;
     }
@@ -3854,7 +3854,7 @@ mod under_controller {
     }
 
     #[tokio::test]
-    async fn issue_9777_fence_during_render_keeps_one_controller_dispatch_pending() {
+    async fn fence_during_render_keeps_one_controller_dispatch_pending() {
         use smg_worker::{http_dispatch::HttpDrainState, test_support::tracked_http_gate};
         let spec = one_request_per_tenant();
         let pushed = spec.digest().unwrap();

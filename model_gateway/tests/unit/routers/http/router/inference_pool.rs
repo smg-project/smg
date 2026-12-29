@@ -165,7 +165,7 @@ async fn body_text(resp: Response) -> String {
 }
 
 #[test]
-fn issue_9777_selection_scoped_get_and_cancel_use_the_original_fleet_position() {
+fn selection_scoped_get_and_cancel_use_the_original_fleet_position() {
     use smg_worker::{inference_pool::inference_pool_key_of, test_support::tracked_http_gate};
 
     let router = streaming_router(

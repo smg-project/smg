@@ -3015,7 +3015,7 @@ fn a_delete_setting(url: &str) -> DeleteSetting {
 }
 
 #[tokio::test]
-async fn issue_9777_kept_removals_merge_only_identical_strict_jobs_in_place() {
+async fn kept_removals_merge_only_identical_strict_jobs_in_place() {
     let url = "http://ordered:8000";
     let (app, _, registry, _, id) = a_delete_setting(url);
     let (queue, _next) = QueueTest::recording(&app);
@@ -3070,7 +3070,7 @@ async fn issue_9777_kept_removals_merge_only_identical_strict_jobs_in_place() {
 }
 
 #[tokio::test]
-async fn issue_9777_strict_job_ignores_same_url_rejoin_and_detaches_with_live_work() {
+async fn strict_job_ignores_same_url_rejoin_and_detaches_with_live_work() {
     use smg_worker::http_dispatch::HttpDrainState;
     let url = "http://rejoined:8000";
     let (app, _, registry, worker, id) = a_delete_setting(url);

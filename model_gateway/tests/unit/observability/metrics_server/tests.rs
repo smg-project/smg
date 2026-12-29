@@ -340,7 +340,7 @@ async fn bind_metrics_listener_error_includes_addr() {
 }
 
 #[tokio::test]
-async fn issue_9777_drain_receipt_scrapes_belong_to_the_issuing_gateway() {
+async fn drain_receipt_scrapes_belong_to_the_issuing_gateway() {
     use smg_worker::jobs::queue::testing::QueueTest;
 
     use crate::app_context::testing::create_test_app_context;

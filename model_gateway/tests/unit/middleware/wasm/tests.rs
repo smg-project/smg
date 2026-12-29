@@ -234,7 +234,7 @@ async fn the_response_hook_leaves_an_event_stream_alone_however_its_type_is_spel
 }
 
 #[tokio::test]
-async fn issue_9777_the_response_hook_rebuilds_a_plain_response_unchanged() {
+async fn the_response_hook_rebuilds_a_plain_response_unchanged() {
     let manager = manager_with_an_inert_module_under(small_cap());
     let mut response = Response::builder()
         .status(StatusCode::CREATED)
@@ -254,7 +254,7 @@ async fn issue_9777_the_response_hook_rebuilds_a_plain_response_unchanged() {
 }
 
 #[tokio::test]
-async fn issue_9777_guest_rewrite_owns_the_dispatch_until_delivery_or_drop() {
+async fn guest_rewrite_owns_the_dispatch_until_delivery_or_drop() {
     // Canonical ABI for action::modify: tag 2 at offset 0, then the aligned
     // modify-action record at 4. Return Some(503) and only the first four
     // bytes of the input body (on-response's fourth parameter is its pointer).
@@ -384,7 +384,7 @@ async fn delivered_hook_error(
 }
 
 #[tokio::test]
-async fn issue_9777_the_response_hook_answers_an_unreadable_body_with_the_error_envelope() {
+async fn the_response_hook_answers_an_unreadable_body_with_the_error_envelope() {
     let manager = manager_with_an_inert_module();
     let body =
         delivered_hook_error(&manager, unreadable_body(), "wasm_response_body_unreadable").await;
@@ -602,7 +602,7 @@ async fn the_response_hook_passes_an_in_memory_body_over_the_cap_through() {
 }
 
 #[tokio::test]
-async fn issue_9777_the_response_hook_names_a_streamed_body_over_the_cap() {
+async fn the_response_hook_names_a_streamed_body_over_the_cap() {
     let manager = manager_with_an_inert_module_under(small_cap());
     let (tx, rx) = mpsc::channel::<Result<Bytes, io::Error>>(4);
     for _ in 0..3 {

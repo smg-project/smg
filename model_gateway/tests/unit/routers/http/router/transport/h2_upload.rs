@@ -329,7 +329,7 @@ async fn typed_exchange(len: usize, end: TypedEnd) {
 }
 
 #[tokio::test]
-async fn issue_9777_transport_h2_typed_post_tracks_blocked_data() {
+async fn transport_h2_typed_post_tracks_blocked_data() {
     for len in [4, SIZES[0], SIZES[1], SIZES[2]] {
         for end in [
             TypedEnd::ReadFirst,
@@ -437,7 +437,7 @@ async fn early_post(kind: Post) {
 }
 
 #[tokio::test]
-async fn issue_9777_transport_h2_early_head_leaves_only_the_bound_post_upload() {
+async fn transport_h2_early_head_leaves_only_the_bound_post_upload() {
     for kind in [
         Post::Streamed,
         Post::Form,
@@ -540,7 +540,7 @@ async fn blocked_reset(multipart: bool, end_response: bool) {
 }
 
 #[tokio::test]
-async fn issue_9777_transport_reset_cannot_release_blocked_data() {
+async fn transport_reset_cannot_release_blocked_data() {
     for multipart in [false, true] {
         for end_response in [false, true] {
             timeout(LIMIT, blocked_reset(multipart, end_response))
@@ -561,16 +561,16 @@ async fn exercise_uploads(end: End) {
 }
 
 #[tokio::test]
-async fn issue_9777_transport_h2_zero_credit_then_complete() {
+async fn transport_h2_zero_credit_then_complete() {
     exercise_uploads(End::ReadFirst).await;
 }
 
 #[tokio::test]
-async fn issue_9777_transport_h2_early_response_while_upload_waits() {
+async fn transport_h2_early_response_while_upload_waits() {
     exercise_uploads(End::EarlyResponse).await;
 }
 
 #[tokio::test]
-async fn issue_9777_transport_h2_cancel_while_upload_waits() {
+async fn transport_h2_cancel_while_upload_waits() {
     exercise_uploads(End::Cancel).await;
 }

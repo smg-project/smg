@@ -12,7 +12,7 @@ fn registration(registry: &WorkerRegistry, url: &str) -> (WorkerId, Arc<HttpDisp
 }
 
 #[tokio::test(start_paused = true)]
-async fn issue_9777_drain_receipt_expiry_is_from_reservation_not_commit_or_lookup() {
+async fn drain_receipt_expiry_is_from_reservation_not_commit_or_lookup() {
     let registry = WorkerRegistry::new();
     let (id, gate) = registration(&registry, "http://expires:8000");
     let store = DrainReceiptStore::new();
@@ -65,13 +65,13 @@ async fn issue_9777_drain_receipt_expiry_is_from_reservation_not_commit_or_looku
 }
 
 #[tokio::test(start_paused = true)]
-async fn issue_9777_snapshot_and_receipt_release_independent_roots() {
+async fn snapshot_and_receipt_release_independent_roots() {
     receipt_churn(18, false).await;
 }
 
 #[tokio::test(start_paused = true)]
 #[ignore = "diagnostic: emit per-cycle allocator and registry capacity samples"]
-async fn issue_9777_registration_capacity_churn() {
+async fn registration_capacity_churn() {
     receipt_churn(1024, true).await;
 }
 
@@ -174,7 +174,7 @@ async fn receipt_churn(cycles: usize, capacities: bool) {
 }
 
 #[tokio::test(start_paused = true)]
-async fn issue_9777_drain_receipt_provisional_claims_cancel_independently_and_cannot_revive() {
+async fn drain_receipt_provisional_claims_cancel_independently_and_cannot_revive() {
     let registry = WorkerRegistry::new();
     let (id, gate) = registration(&registry, "http://shared:8000");
     let store = DrainReceiptStore::new();
@@ -214,7 +214,7 @@ async fn issue_9777_drain_receipt_provisional_claims_cancel_independently_and_ca
 }
 
 #[tokio::test(start_paused = true)]
-async fn issue_9777_drain_receipt_pressure_evicts_only_the_oldest_idle_terminal() {
+async fn drain_receipt_pressure_evicts_only_the_oldest_idle_terminal() {
     let registry = WorkerRegistry::new();
     let store = DrainReceiptStore::new();
     let lookup = |key| store.lookup(store.gateway_instance_id, key);
@@ -303,7 +303,7 @@ async fn issue_9777_drain_receipt_pressure_evicts_only_the_oldest_idle_terminal(
 }
 
 #[tokio::test(start_paused = true)]
-async fn issue_9777_drain_receipt_metrics_sample_only_committed_pending_gates() {
+async fn drain_receipt_metrics_sample_only_committed_pending_gates() {
     let registry = WorkerRegistry::new();
     let store = DrainReceiptStore::new();
     let (id, gate) = registration(&registry, "http://active:8000");

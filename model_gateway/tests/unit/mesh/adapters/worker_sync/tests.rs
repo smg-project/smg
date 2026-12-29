@@ -166,7 +166,7 @@ async fn start_routes_remote_state_into_registry() {
 }
 
 #[tokio::test]
-async fn issue_9777_mesh_rechecks_the_store_after_cleanup_without_stalling_other_imports() {
+async fn mesh_rechecks_the_store_after_cleanup_without_stalling_other_imports() {
     let (ns, registry, adapter) = setup();
     let url = "http://cleaning:8080";
     let claim = registry.claim_url_cleanup(url).unwrap();
