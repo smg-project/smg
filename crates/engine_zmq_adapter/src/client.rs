@@ -156,12 +156,12 @@ fn xgrammar_before_0_2_7(dialect: ZmqDialect, engines: &[ConnectedEngine]) -> bo
                 SglangProtocol::read_layout(ready).generate == GenerateLayout::Before0_5_21
             }
             // Its first candidates of 1.4.0 still pin 0.1.32.
-            ZmqDialect::Trtllm => ready
-                .vllm_version
-                .strip_prefix("trtllm-")
-                .is_some_and(|it| {
-                    it.starts_with("1.4.0rc") || release_of(it).is_some_and(|it| it < (1, 4, 0))
-                }),
+            ZmqDialect::Trtllm => {
+                let version = &ready.vllm_version;
+                let version = version.strip_prefix("trtllm-").unwrap_or(version);
+                version.starts_with("1.4.0rc")
+                    || release_of(version).is_some_and(|it| it < (1, 4, 0))
+            }
             // Its one supported commit pins 0.2.9.
             ZmqDialect::TokenSpeed => false,
         }
@@ -4031,6 +4031,23 @@ mod tests {
         }
     }
 
+    #[test]
+    fn one_rank_that_may_run_an_older_xgrammar_is_enough() {
+        let rank = |index, version: &str| ConnectedEngine {
+            engine_id: EngineId::from_engine_index(index),
+            ready_response: EngineCoreReadyResponse {
+                vllm_version: version.to_string(),
+                ..default_ready_response()
+            },
+        };
+        let old = |versions: [&str; 2]| {
+            let ranks = [rank(0, versions[0]), rank(1, versions[1])];
+            xgrammar_before_0_2_7(ZmqDialect::Vllm, &ranks)
+        };
+        assert!(old(["0.31.0", "0.30.0"]));
+        assert!(!old(["0.31.0", "0.31.0"]));
+    }
+
     #[tokio::test]
     async fn an_engine_that_pins_an_older_xgrammar_is_sent_no_schema_it_would_drop() {
         use engine_zmq_client::protocol::vllm::structured_outputs::StructuredOutputBackend;
@@ -4049,6 +4066,7 @@ mod tests {
             (RuntimeType::Sglang, "sglang-0.5.20", true),
             (RuntimeType::Sglang, "sglang-0.5.21", false),
             (RuntimeType::Trtllm, "trtllm-1.3.0", true),
+            (RuntimeType::Trtllm, "1.3.0", true),
             (RuntimeType::Trtllm, "trtllm-1.4.0rc2", true),
             (RuntimeType::Trtllm, "trtllm-1.4.0", false),
         ] {
@@ -4119,7 +4137,7 @@ mod tests {
             };
             let refusal = outcome.as_ref().map(|status| status.message());
             assert_eq!(
-                refusal.is_some_and(|it| it.contains("`propertyNames beside other")),
+                refusal.is_some_and(|it| it.contains("enforced from xgrammar 0.2.7")),
                 refused,
                 "{version}: {outcome:?}"
             );

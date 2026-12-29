@@ -212,10 +212,10 @@ pub enum XgrammarRefusal {
 /// What xgrammar refuses in `text`, a JSON schema or with `structural_tag` a structural tag: a
 /// feature it drops, else bounds that leave no value; `None` for neither or for text not JSON.
 pub fn xgrammar_refusal_in_text(text: &str, structural_tag: bool) -> Option<XgrammarRefusal> {
-    xgrammar_refusal_in_text_for(text, structural_tag, false)
+    xgrammar_refusal_in_text_for(text, structural_tag, true)
 }
 
-/// [`xgrammar_refusal_in_text`] for the engine's xgrammar: one before 0.2.7 also drops an
+/// [`xgrammar_refusal_in_text`] where the engine's xgrammar is known: from 0.2.7 it enforces an
 /// `additionalProperties` schema beside `propertyNames` (mlc-ai/xgrammar#836).
 pub fn xgrammar_refusal_in_text_for(
     text: &str,
@@ -275,8 +275,6 @@ const STRING_SUPPORTED_FORMATS: [&str; 14] = [
     "json-pointer",
     "relative-json-pointer",
 ];
-
-const PROPERTY_NAMES_BESIDE_OTHERS: &str = "propertyNames beside other property keywords";
 
 type ObjectRule = fn(&serde_json::Map<String, Value>) -> Option<Cow<'static, str>>;
 
@@ -435,7 +433,7 @@ fn unsupported_keyword_of(obj: &serde_json::Map<String, Value>) -> Option<Cow<'s
                     .get("unevaluatedProperties")
                     .is_some_and(|value| *value != Value::Bool(true)))
         {
-            return Some(PROPERTY_NAMES_BESIDE_OTHERS.into());
+            return Some("propertyNames beside other property keywords".into());
         }
         if obj
             .get("patternProperties")
@@ -457,7 +455,9 @@ fn unsupported_keyword_before_0_2_7_of(
             && obj
                 .get("additionalProperties")
                 .is_some_and(Value::is_object);
-        drops_the_values.then(|| PROPERTY_NAMES_BESIDE_OTHERS.into())
+        drops_the_values.then(|| {
+            "additionalProperties beside propertyNames (enforced from xgrammar 0.2.7)".into()
+        })
     })
 }
 
@@ -1340,28 +1340,39 @@ mod tests {
 
     #[test]
     fn a_value_schema_beside_property_names_is_refused_before_0_2_7_alone() {
-        let refused = Some(XgrammarRefusal::Unsupported(XgrammarUnsupportedFeature {
-            keyword: "propertyNames beside other property keywords".into(),
-            pointer: String::new(),
-            openers: Vec::new(),
-        }));
-        for (beside, current) in [
-            (r#""additionalProperties":{"type":"integer"}"#, &None),
-            (r#""properties":{"A":{}}"#, &refused),
-            (r#""patternProperties":{"^A":{}}"#, &refused),
-            (r#""unevaluatedProperties":{"type":"integer"}"#, &refused),
-            (r#""unevaluatedProperties":false"#, &refused),
+        let others = Some("propertyNames beside other property keywords");
+        let values =
+            Some("additionalProperties beside propertyNames (enforced from xgrammar 0.2.7)");
+        for (beside, before, since) in [
+            (r#""additionalProperties":{"type":"integer"}"#, values, None),
+            (r#""properties":{"A":{}}"#, others, others),
+            (r#""patternProperties":{"^A":{}}"#, others, others),
+            (
+                r#""unevaluatedProperties":{"type":"integer"}"#,
+                others,
+                others,
+            ),
+            (r#""unevaluatedProperties":false"#, others, others),
         ] {
             let schema =
                 format!(r#"{{"type":"object","propertyNames":{{"pattern":"^[a-z]+$"}},{beside}}}"#);
+            let refused = |keyword: &str| {
+                XgrammarRefusal::Unsupported(XgrammarUnsupportedFeature {
+                    keyword: keyword.to_string().into(),
+                    pointer: String::new(),
+                    openers: Vec::new(),
+                })
+            };
+            for (before_0_2_7, keyword) in [(true, before), (false, since)] {
+                assert_eq!(
+                    xgrammar_refusal_in_text_for(&schema, false, before_0_2_7),
+                    keyword.map(refused),
+                    "{schema}"
+                );
+            }
             assert_eq!(
                 xgrammar_refusal_in_text(&schema, false),
-                *current,
-                "{schema}"
-            );
-            assert_eq!(
-                xgrammar_refusal_in_text_for(&schema, false, true),
-                refused,
+                before.map(refused),
                 "{schema}"
             );
         }

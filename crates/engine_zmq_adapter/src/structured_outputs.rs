@@ -223,10 +223,10 @@ pub fn refuse_unenforceable_constraint(
     constraint: Option<ConstraintRef<'_>>,
     support: StructuredOutputsSupport,
 ) -> Result<(), String> {
-    refuse_unenforceable_constraint_by(constraint, support, false)
+    refuse_unenforceable_constraint_by(constraint, support, true)
 }
 
-/// [`refuse_unenforceable_constraint`] by what the engine's xgrammar enforces.
+/// [`refuse_unenforceable_constraint`] where the engine's xgrammar is known.
 pub(crate) fn refuse_unenforceable_constraint_by(
     constraint: Option<ConstraintRef<'_>>,
     support: StructuredOutputsSupport,
