@@ -13,10 +13,13 @@ use serde_json::Value;
 use tokio::time::timeout;
 use tracing::warn;
 
-use super::common::{parse_sse_block, ChunkProcessor};
-use crate::usage::{CallUsage, UsageSink};
+use crate::{
+    sse::{SseDecodeError, SseDecoder, SseFrame},
+    usage::{CallUsage, UsageSink},
+};
 
-/// Bytes of one event that a [`CountedStream`] keeps: past them the call's usage is unknown.
+/// Bytes in which an event has to end, its blank line included: past them the call's usage is
+/// unknown.
 const EVENT_BOUND: usize = 8 * 1024 * 1024;
 
 /// `None` unless both counts are stated, in the layout of Responses or in that of chat.
@@ -41,15 +44,34 @@ pub(crate) fn state_usage(sink: Option<&UsageSink>, response: &Value) {
     }
 }
 
-/// The usage in `block` where that is an event that ends a call. As on a worker's stream, the type
+/// The usage in `frame` where that is an event that ends a call. As on a worker's stream, the type
 /// in the data says so, and a `response.failed` is no such end.
-fn usage_at_end(block: &str) -> Option<CallUsage> {
+fn usage_at_end(frame: &SseFrame<'_>) -> Option<CallUsage> {
     let ends = [ResponseEvent::COMPLETED, ResponseEvent::INCOMPLETE];
-    ends.iter().find(|kind| block.contains(**kind))?;
-    let (name, data) = parse_sse_block(block);
-    let event: Value = serde_json::from_str(&data).ok()?;
+    let name = frame.event_type.as_deref();
+    ends.iter()
+        .find(|kind| name == Some(**kind) || frame.data.contains(**kind))?;
+    let event: Value = frame.decode_data().ok()?;
     let kind = event["type"].as_str().or(name)?;
     usage_of(&event["response"]).filter(|_| ends.contains(&kind))
+}
+
+/// The usage at the first end that `chunk` completes. The bound holds for each event alone, however
+/// the chunks part it.
+fn read_call(
+    events: &mut SseDecoder,
+    mut chunk: &[u8],
+) -> Result<Option<CallUsage>, SseDecodeError> {
+    while !chunk.is_empty() {
+        events.push_part(&mut chunk)?;
+        while let Some(frame) = events.next_frame() {
+            if let Some(call) = frame.ok().as_ref().and_then(usage_at_end) {
+                return Ok(Some(call));
+            }
+        }
+        events.compact();
+    }
+    Ok(None)
 }
 
 /// The answer of one streamed call. It states the call's usage once: as soon as it reads the end,
@@ -57,7 +79,7 @@ fn usage_at_end(block: &str) -> Option<CallUsage> {
 pub(super) struct CountedStream<S> {
     upstream: S,
     sink: Option<UsageSink>,
-    blocks: ChunkProcessor,
+    events: SseDecoder,
 }
 
 impl<S: Stream<Item = reqwest::Result<Bytes>> + Unpin + Send + 'static> CountedStream<S> {
@@ -65,7 +87,7 @@ impl<S: Stream<Item = reqwest::Result<Bytes>> + Unpin + Send + 'static> CountedS
         Self {
             upstream,
             sink,
-            blocks: ChunkProcessor::new(),
+            events: SseDecoder::with_max_size(EVENT_BOUND),
         }
     }
 
@@ -93,25 +115,15 @@ impl<S: Stream<Item = reqwest::Result<Bytes>> + Unpin> Stream for CountedStream<
                 // Closes a last event that has no blank line behind it.
                 None => (&b"\n\n"[..], true),
             };
-            self.blocks.push_chunk(chunk);
-            let mut too_long = false;
-            let mut call = None;
-            while !too_long && call.is_none() {
-                let Some(block) = self.blocks.next_block() else {
-                    too_long = self.blocks.held() > EVENT_BOUND;
-                    break;
-                };
-                too_long = block.len() > EVENT_BOUND;
-                call = usage_at_end(block).filter(|_| !too_long);
-            }
-            if too_long {
+            let call = read_call(&mut self.events, chunk).unwrap_or_else(|_| {
                 warn!(
                     bound_bytes = EVENT_BOUND,
                     "An event of a provider call is over the bound: the call's usage is not counted"
                 );
-            }
-            if let Some(sink) = self.sink.take_if(|_| over || too_long || call.is_some()) {
-                self.blocks = ChunkProcessor::new();
+                Some(CallUsage::default())
+            });
+            if let Some(sink) = self.sink.take_if(|_| over || call.is_some()) {
+                self.events = SseDecoder::new();
                 (sink.0)(call.unwrap_or_default());
             }
         }

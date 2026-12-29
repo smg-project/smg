@@ -143,12 +143,6 @@ impl ChunkProcessor {
         }
     }
 
-    /// The length of the unfinished block, without a newline that may start its blank line.
-    pub fn held(&self) -> usize {
-        let held = &self.pending[self.read..];
-        held.strip_suffix('\n').unwrap_or(held).len()
-    }
-
     pub fn has_remaining(&self) -> bool {
         !self.pending[self.read..].trim().is_empty() || !self.carry.is_empty()
     }

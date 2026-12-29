@@ -745,7 +745,7 @@ Over a limit in `enforce` it is refused as any request is, and the provider is n
   The gateway reads the provider's stream on for up to 30 seconds, for the usage of that call alone.
   A call that takes longer states none.
 
-- **An event of more than 8 MiB in a provider's stream** leaves that call without a usage.
+- **An event that does not end within 8 MiB** in a provider's stream leaves that call without a usage.
   The client still gets the whole event.
 
 - **Behind a spec pushed under the request** a call that ends later is not counted, as for a worker's request.

@@ -675,38 +675,93 @@ async fn an_event_that_does_not_end_is_kept_to_the_bound_alone() {
     assert_eq!(told.recv().await, None, "stated once");
 }
 
+/// What a stream of `sent` states, cut at each of `cuts`; its bytes pass unchanged.
+async fn stated_of(sent: &Bytes, cuts: &[usize]) -> Vec<CallUsage> {
+    let ends = cuts.iter().copied().chain([sent.len()]);
+    let mut from = 0;
+    let parts: Vec<_> = ends
+        .map(|to| Ok(sent.slice(std::mem::replace(&mut from, to)..to)))
+        .collect();
+    let (sink, mut told) = told();
+    let read = CountedStream::new(stream::iter(parts), Some(sink));
+    let read: Vec<reqwest::Result<Bytes>> = read.collect().await;
+    let read: Vec<_> = read.into_iter().map(|part| part.expect("a part")).collect();
+    assert!(read.concat() == sent[..], "the same bytes");
+    let mut stated = Vec::new();
+    while let Some(call) = told.recv().await {
+        stated.push(call);
+    }
+    stated
+}
+
 /// An end behind the event tells what became of it: that end counts only behind one that passes.
 #[tokio::test]
 async fn an_event_is_over_the_bound_by_its_length_in_every_cut() {
-    let own = json!({ "usage": usage(10, 20, 0) });
-    for (kind, passes) in [
-        ("response.completed", used(10, 20, 0)),
-        ("response.output_text.delta", used(1, 2, 0)),
-    ] {
-        for (over, newline) in [(0, "\n"), (0, "\r\n"), (1, "\n"), (1, "\r\n")] {
+    let (end, delta) = ("response.completed", "response.output_text.delta");
+    let behind = ends(end, usage(1, 2, 0));
+    // The bytes behind the event that complete it: `\r\n\r` is a line end and an empty line.
+    for (eol, closing) in [("\n", 2), ("\r\n", 3), ("\r", 2)] {
+        for (kind, blank, over) in [
+            (end, 0, 0),
+            (end, 0, 1),
+            (end, 1, 0),
+            (end, 1, 1),
+            (end, 2, 0),
+            (end, 3, 0),
+            (end, 3, 1),
+            (delta, 1, 0),
+            (delta, 1, 1),
+        ] {
             let sized = |pad: usize| {
+                let own = json!({ "usage": usage(10, 20, 0) });
                 let data = json!({ "type": kind, "response": own, "pad": "x".repeat(pad) });
-                format!("event: {kind}\ndata: {data}")
+                format!("event: {kind}{eol}data: {data}")
             };
-            let block = sized(EVENT_BOUND + over - sized(0).len());
-            assert_eq!(block.len(), EVENT_BOUND + over);
-            let sent = Bytes::from(block.replace('\n', newline) + newline + newline);
-            let behind = Bytes::from(ends("response.completed", usage(1, 2, 0)));
-            for cut in 0..=5 {
-                let at = sent.len() - cut;
-                let parts = [sent.slice(..at), sent.slice(at..), behind.clone()];
-                let (sink, mut told) = told();
-                let parts = stream::iter(parts.map(reqwest::Result::Ok));
-                let read: Vec<_> = CountedStream::new(parts, Some(sink)).collect().await;
-                let read: Vec<_> = read.into_iter().map(|part| part.expect("a part")).collect();
-                assert!(
-                    read.concat() == [&sent[..], &behind].concat(),
-                    "the same bytes"
-                );
-                let expected = if over == 0 { passes } else { UNKNOWN };
-                let why = format!("{kind}, {over} over, {newline:?}, cut {cut} ahead of its end");
-                assert_eq!(told.recv().await, Some(expected), "{why}");
-                assert_eq!(told.recv().await, None, "{why}: stated once");
+            let block = sized(EVENT_BOUND + over - closing - sized(0).len());
+            let ahead = created().replace('\n', eol);
+            let start = ahead.len() + blank * eol.len();
+            let closed = start + block.len() + 2 * eol.len();
+            let sent = [&ahead, &eol.repeat(blank), &block, eol, eol, &behind].concat();
+            let sent = Bytes::from(sent);
+            let expected = match (over, kind == end) {
+                (0, true) => used(10, 20, 0),
+                (0, false) => used(1, 2, 0),
+                _ => UNKNOWN,
+            };
+            let near: Vec<_> = (ahead.len()..=start).chain(closed - 5..=closed).collect();
+            for cuts in [&[], &near[..]].into_iter().chain(near.chunks(1)) {
+                let stated = stated_of(&sent, cuts).await;
+                let why = format!("{kind}, {blank} blank lines, {over} over, {eol:?}, {cuts:?}");
+                assert_eq!(stated, [expected], "{why}");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_end_counts_alike_in_every_cut_of_every_shape() {
+    let data = json!({
+        "type": "response.completed",
+        "response": response("completed", json!([]), usage(10, 20, 0)),
+        "text": "\u{e9}\u{1f600}",
+    });
+    let pretty = serde_json::to_string_pretty(&data).expect("JSON");
+    let lines: Vec<_> = pretty.lines().map(|line| format!("data: {line}")).collect();
+    for shape in [
+        format!("event: response.completed\ndata: {data}\n\n"),
+        format!(": a comment\nid: 4\nretry: 5\ndata: {data}\n: another\n\n"),
+        format!(": ping\n\n   \n\n\n\ndata:{data}\n\n"),
+        format!("\u{feff}event: response.completed\ndata: {data}\n\n"),
+        format!("{}\n\n", lines.join("\n")),
+        format!("data: {data}\n"),
+        format!("data: {data}"),
+    ] {
+        for eol in ["\n", "\r\n", "\r"] {
+            let sent = Bytes::from(shape.replace('\n', eol));
+            let every: Vec<_> = (1..sent.len()).collect();
+            for cuts in [&[], &every[..]].into_iter().chain(every.chunks(1)) {
+                let stated = stated_of(&sent, cuts).await;
+                assert_eq!(stated, [used(10, 20, 0)], "{shape:?}, {eol:?}, {cuts:?}");
             }
         }
     }
