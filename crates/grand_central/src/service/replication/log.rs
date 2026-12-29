@@ -162,6 +162,12 @@ impl Kept {
         self.takes.iter().rfind(|(t, _)| *t == term).map(|(_, k)| k)
     }
 
+    /// Whether `term` is known to be of another take than the one a reader states.
+    #[cfg(feature = "controller")]
+    fn of_another(&self, term: u64, by: Option<&Take>) -> bool {
+        by.is_some_and(|by| self.take_for(term).is_some_and(|take| take != by))
+    }
+
     #[cfg(feature = "controller")]
     fn note_take(&mut self, term: u64, take: Take) {
         let ok = term != 0 && term >= self.floor.term && !take.holder.is_empty() && take.stamp != 0;
@@ -257,6 +263,11 @@ struct Ring {
 }
 
 impl Ring {
+    fn holds(&self, at: Position) -> bool {
+        (at == Position::default() || (at.term != 0 && self.reused != at.term))
+            && self.continues(at)
+    }
+
     fn continues(&self, at: Position) -> bool {
         self.after(at).is_some()
     }
@@ -495,15 +506,22 @@ impl Log {
     /// that position under that term and retains every event after it.
     /// False under a term reused by a different or unverified take's restart; reads still work.
     pub fn holds(&self, at: Position) -> bool {
-        let r = self.ring.lock();
-        (at == Position::default() || (at.term != 0 && r.reused != at.term)) && r.continues(at)
+        self.ring.lock().holds(at)
+    }
+
+    /// [`Log::holds`], unless `at` is known to be of another take than the one the reader states.
+    #[cfg(feature = "controller")]
+    pub(crate) fn holds_of(&self, at: Position, by: Option<&Take>) -> bool {
+        let ring = self.ring.lock();
+        ring.holds(at) && !ring.watched.of_another(at.term, by)
     }
 
     #[cfg(feature = "controller")]
-    pub(crate) fn behind(&self, at: Position) -> bool {
+    pub(crate) fn behind(&self, at: Position, by: Option<&Take>) -> bool {
         let ring = self.ring.lock();
         let head = ring.head;
         at.term != 0
+            && !ring.watched.of_another(at.term, by)
             && at.term != ring.reused
             && at.term >= head.term
             && at
@@ -858,6 +876,14 @@ impl Log {
         if ok && floor.is_none_or(|at| ring.watched.floor == at) {
             ring.watched.note_take(term, take);
         }
+    }
+
+    /// The take that wrote the events of `term`, as far as the log knows it; `None` too where the
+    /// log restarted since `restarts`.
+    pub(crate) fn writer(&self, restarts: Option<u64>, term: u64) -> Option<Take> {
+        let ring = self.ring.lock();
+        let stands = restarts.is_none_or(|restarts| restarts == ring.restarts);
+        ring.watched.take_for(term).filter(|_| stands).cloned()
     }
 
     pub(crate) fn retire_lead(&self, term: u64, closed: impl FnOnce() -> bool) -> bool {

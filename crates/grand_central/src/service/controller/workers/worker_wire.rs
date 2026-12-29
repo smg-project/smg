@@ -16,7 +16,7 @@ use crate::{
     },
     service::{
         proto::{self, worker_event::Event},
-        replication::{Entry, Event as Written},
+        replication::{Entry, Event as Written, Log},
     },
     store::{
         membership::blank, EncodeHandoff, EncodeOffer, HealthPolicy, HttpVersion, MembershipChange,
@@ -322,6 +322,13 @@ pub(crate) fn rank_row(event: Event) -> Option<proto::RankRow> {
     Some(proto::RankRow { made: Some(made) })
 }
 
+/// States the take that wrote `told`, where `log` knows it ([`Log::writer`]).
+pub(crate) fn sign(told: &mut proto::WorkerEvent, log: &Log, restarts: Option<u64>) {
+    if let Some(take) = log.writer(restarts, told.term) {
+        (told.acquired_at_micros, told.acquired_by) = (take.stamp, take.holder);
+    }
+}
+
 pub(crate) fn event(
     event: Event,
     seq: u64,
@@ -333,6 +340,7 @@ pub(crate) fn event(
         membership_epoch,
         event: Some(event),
         term,
+        ..Default::default()
     }
 }
 

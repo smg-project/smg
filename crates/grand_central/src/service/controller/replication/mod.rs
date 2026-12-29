@@ -1379,7 +1379,9 @@ impl Feed {
         let bound = MESSAGE_BYTES.saturating_sub(holder);
         let (world, d) = (self.source.store.snapshot(), self.deltas.as_ref());
         let copies = samples.as_deref().map(|s| (s, clock(), &*world, d));
-        let (events, last) = match fitting(first, head, &self.entries, bound, documents, copies) {
+        let log = &self.source.log;
+        let fit = fitting(first, head, &self.entries, bound, documents, copies, log);
+        let (events, last) = match fit {
             Ok(fit) => fit,
             Err(Miss::TableChanged) => {
                 return self.unsampled(table_changed(), clock(), RECHECK);
@@ -1487,6 +1489,7 @@ fn fitting(
     bound: usize,
     documents: Option<&Generations>,
     copies: Option<(&Samples, Instant, &StoreSnapshot, Option<&Installed>)>,
+    log: &Log,
 ) -> Result<(Vec<proto::ReplicationEvent>, Position), Miss> {
     let mut bytes = proto::ReplicationBatch {
         first_seq: first.seq,
@@ -1502,6 +1505,9 @@ fn fitting(
     let mut last = first;
     for entry in entries {
         let mut event = worker_wire::replication(entry);
+        if let Some(Sent::Membership(told)) = &mut event.event {
+            worker_wire::sign(told, log, None);
+        }
         if let (Written::Generation { generation }, Some(documents)) = (&entry.event, documents) {
             event.event = Some(Sent::Generation(documents.sent(*generation)));
         }

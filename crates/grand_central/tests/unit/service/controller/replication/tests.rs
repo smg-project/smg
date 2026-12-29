@@ -1169,9 +1169,9 @@ fn a_batch_stops_at_its_bound_to_the_byte_and_holds_its_first_event_whatever_it_
     let read = leader.log.read(START, Log::BATCH, &mut entries);
     assert!(read.is_ok());
     let first = entries.first().expect("the take's event").at;
-    let head = leader.log.head();
+    let (head, log) = (leader.log.head(), &leader.log);
     let (all, last) =
-        fitting(first, head.seq, &entries, usize::MAX, None, None).expect("no copies");
+        fitting(first, head.seq, &entries, usize::MAX, None, None, log).expect("no copies");
     assert_eq!((all.len(), last), (5, head));
     let weighs = |count: usize| {
         proto::ReplicationBatch {
@@ -1190,14 +1190,22 @@ fn a_batch_stops_at_its_bound_to_the_byte_and_holds_its_first_event_whatever_it_
     };
     for count in 2..=5 {
         let (fits, last) =
-            fitting(first, head.seq, &entries, weighs(count), None, None).expect("no copies");
+            fitting(first, head.seq, &entries, weighs(count), None, None, log).expect("no copies");
         assert_eq!(fits.len(), count);
         assert_eq!(last.seq, first.seq + count as u64 - 1);
-        let (short, _) =
-            fitting(first, head.seq, &entries, weighs(count) - 1, None, None).expect("no copies");
+        let (short, _) = fitting(
+            first,
+            head.seq,
+            &entries,
+            weighs(count) - 1,
+            None,
+            None,
+            log,
+        )
+        .expect("no copies");
         assert_eq!(short.len(), count - 1, "one byte under {count} events");
     }
-    let (alone, last) = fitting(first, head.seq, &entries, 0, None, None).expect("no copies");
+    let (alone, last) = fitting(first, head.seq, &entries, 0, None, None, log).expect("no copies");
     assert_eq!((alone.len(), last), (1, first));
 }
 

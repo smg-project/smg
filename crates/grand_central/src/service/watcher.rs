@@ -99,6 +99,9 @@ pub struct Watcher<G> {
     store: Arc<MemoryStore>,
     objects: Arc<Objects<G>>,
     stands: Stands,
+    /// The acquire stamp and the holder of the take that wrote the last event taken, as it states
+    /// them.
+    writer: (u64, String),
     snapshots: u64,
 }
 
@@ -170,6 +173,7 @@ impl<G: Generation> Watcher<G> {
             store,
             objects,
             stands: Stands::Nowhere,
+            writer: Default::default(),
             snapshots: 0,
         }
     }
@@ -241,7 +245,9 @@ impl<G: Generation> Watcher<G> {
         let at = self.at().unwrap_or_default();
         if !matches!(self.stands, Stands::At(_)) {
             self.stands = Stands::Nowhere;
+            self.writer = Default::default();
         }
+        let (stamp, holder) = self.writer.clone();
         proto::WatchWorkersRequest {
             // Every model: a watch that names some is told some changes only, and a followed
             // write takes the next epoch alone.
@@ -249,6 +255,8 @@ impl<G: Generation> Watcher<G> {
             resume_seq: at.seq,
             with_needs: false,
             resume_term: at.term,
+            resume_acquired_at_micros: stamp,
+            resume_acquired_by: holder,
         }
     }
 
@@ -261,6 +269,8 @@ impl<G: Generation> Watcher<G> {
         if taken.is_err() {
             self.stands = Stands::LetGo;
         }
+        self.writer.0 = told.acquired_at_micros;
+        self.writer.1.clone_from(&told.acquired_by);
         taken
     }
 

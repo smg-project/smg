@@ -30,7 +30,7 @@ use crate::{
         SerialTurn,
     },
     service::{
-        elector::Fence,
+        elector::{Fence, Take},
         proto,
         protocol::WATCH_LEAD_LOST,
         replication::{Entry, Event, Log, LogPositionLost, ReadStamp},
@@ -195,12 +195,12 @@ impl Feed {
         self.log.floor()
     }
 
-    fn behind(&self, place: Position) -> bool {
-        self.log.behind(place)
+    fn behind(&self, place: Position, by: Option<&Take>) -> bool {
+        self.log.behind(place, by)
     }
 
-    fn holds(&self, place: Position) -> bool {
-        self.log.holds(place)
+    fn holds(&self, place: Position, by: Option<&Take>) -> bool {
+        self.log.holds_of(place, by)
     }
 
     fn passed(&self, place: Position) -> bool {
@@ -416,6 +416,8 @@ pub(crate) struct Watching {
     source: Source,
     asked: Asked,
     at: At,
+    /// The take its watcher states for the place it resumes from.
+    by: Option<Take>,
     restarts: u64,
     entries: Vec<Entry>,
     seen: usize,
@@ -424,6 +426,14 @@ pub(crate) struct Watching {
 }
 
 impl Watching {
+    /// Ahead of the stream's first step.
+    pub(crate) fn resumed_by(mut self, asked: &proto::WatchWorkersRequest) -> Self {
+        let by = asked.resume_acquired_by.clone();
+        let by = Take::stated(by, asked.resume_acquired_at_micros, asked.resume_term);
+        self.by = by.map(|(take, _)| take);
+        self
+    }
+
     fn left(&mut self) -> bool {
         match self.source.role.has_changed() {
             Ok(false) => false,
@@ -459,7 +469,7 @@ impl Watching {
                 .term
                 .is_some_and(|term| self.source.fence.leader_term(Instant::now()) != Some(term))
             || self.source.unsynced().is_some()
-            || !self.source.feed.holds(place)
+            || !self.source.feed.holds(place, self.by.as_ref())
         {
             return false;
         }
@@ -630,6 +640,7 @@ pub(crate) fn open(
         source,
         asked: Asked { models },
         at: At::Start(start),
+        by: None,
         entries: Vec::new(),
         seen: 0,
         slot,
@@ -743,10 +754,11 @@ impl Watching {
                 At::Start(Start::After(place)) => {
                     let place = *place;
                     let feed = &self.source.feed;
-                    if self.source.term.is_none() && feed.behind(place) {
+                    let by = self.by.as_ref();
+                    if self.source.term.is_none() && feed.behind(place, by) {
                         return Poll::Pending;
                     }
-                    if !feed.holds(place) {
+                    if !feed.holds(place, by) {
                         let another = self.source.term.is_some() && !feed.passed(place);
                         let (store, now) = (&self.source.store, now.into_std());
                         let first = !store.decides_nothing(now);
@@ -838,7 +850,10 @@ impl Watching {
         }
     }
 
-    fn hand(&mut self, told: Option<Told>, now: time::Instant) -> Poll<Option<Told>> {
+    fn hand(&mut self, mut told: Option<Told>, now: time::Instant) -> Poll<Option<Told>> {
+        if let Some(Ok(told)) = &mut told {
+            worker_wire::sign(told, &self.source.feed.log, Some(self.restarts));
+        }
         self.handed = matches!(told, Some(Ok(_))).then_some(now);
         Poll::Ready(told)
     }

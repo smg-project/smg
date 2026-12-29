@@ -18,6 +18,7 @@ fn a_registration_writes_the_row_its_caller_stated_and_answers_it_pending() {
             membership_epoch: 1,
             event: Some(Event::Registered(super::super::worker_wire::row(&stored))),
             term: TERM,
+            ..Default::default()
         }
     );
     let row = row_of(&told);
@@ -280,6 +281,7 @@ fn an_upsert_of_equal_facts_writes_nothing_and_answers_the_row_unmoved() {
                 membership_epoch: 1,
                 event: Some(Event::Relabelled(super::super::worker_wire::row(&stood))),
                 term: TERM,
+                ..Default::default()
             }
         );
     }

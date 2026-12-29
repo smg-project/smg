@@ -138,6 +138,16 @@ fn watched(watcher: &Watcher<Members>) -> Held {
     plain(watcher.objects().all_rows(watcher.store()))
 }
 
+impl Watcher<Members> {
+    pub(crate) fn asks(&mut self) -> proto::WatchWorkersRequest {
+        self.request()
+    }
+
+    pub(crate) fn follows(&mut self, told: &proto::WorkerEvent) -> Result<(), WatchPositionLost> {
+        self.take(told, Instant::now())
+    }
+}
+
 fn over(store: Arc<MemoryStore>) -> Watcher<Members> {
     let objects = Objects::new(Arc::new(WorkerRegistry::new()));
     Watcher::new(store, Arc::new(objects))

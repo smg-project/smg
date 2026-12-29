@@ -165,6 +165,7 @@ fn every_status_has_its_own_word_on_the_wire() {
                 health: proto::HealthFlag::Healthy as u32,
             })),
             term: 4,
+            ..Default::default()
         }
     );
 }

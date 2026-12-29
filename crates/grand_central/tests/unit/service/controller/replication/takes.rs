@@ -276,6 +276,56 @@ fn a_cross_term_failover_after_term_reuse_separates_matching_and_diverged_standb
 }
 
 #[test]
+fn a_replica_that_joins_late_learns_who_wrote_the_terms_before_its_leaders() {
+    let leader_a = leader_as("leader-a@10.0.0.1:30100");
+    leader_a.registers(worker("http://alpha:8000"));
+    let (place, at) = (leader_a.log.head(), leader_a.at);
+    let take_a = leader_a.elector.observed().expect("take A").take();
+    let replica = || {
+        let (store, log, feed) = journaled_from(&LeasePlace::File("shared".into()), 0);
+        let objects = holder(&store);
+        let follower =
+            standby::Follower::new(Arc::clone(&store), Arc::clone(&log), Arc::clone(&objects));
+        (store, log, feed, objects, follower)
+    };
+    let (store_b, log_b, feed_b, objects_b, follower_b) = replica();
+    let mut from_a = joined_with(&leader_a.replication(), "b", 1, START, None, 0, at);
+    let live = batch(from_a.look(at));
+    follower_b.apply(&live, at).expect("B follows A");
+    let mut elector_b =
+        Elector::alone("leader-b@10.0.0.2:30100", ElectionSettings::default()).expect("valid");
+    let _ = elector_b.step_down(Some(leader_a.term), at);
+    let took = elector_b.tick_with_readiness(at, true, |term, take, synced| {
+        log_b.note_take(term, None, false, take.clone());
+        election::taken(&store_b, term, synced)
+    });
+    assert!(matches!(took, Ok(TickOutcome::Acquired { term: 2 })));
+    let take_b = elector_b.observed().expect("take B").take();
+    let source_b = Replication::new(
+        Arc::clone(&store_b),
+        Arc::clone(&log_b),
+        elector_b.fence(),
+        objects_b,
+        Wakes::new(feed_b.moved(), watch::channel(Some(2)).1),
+    );
+
+    let (_, log, _, _, follower) = replica();
+    let mut from_b = joined_with(&source_b, "late", 2, START, None, 0, at);
+    while log.head() != log_b.head() {
+        let sent = batch(from_b.look(at));
+        follower.apply(&sent, at).expect("the late one follows B");
+    }
+    assert_eq!(log.writer(None, 1), Some(take_a.clone()));
+    assert!(log.holds_of(place, Some(&take_a)));
+    assert!(
+        !log.holds_of(place, Some(&take_b)),
+        "another take of term 1"
+    );
+    let joins = log.join_at(place, 3, &take_b, Some(&take_a));
+    assert_eq!(joins, JoinPlace::Held(place), "a standby that A led");
+}
+
+#[test]
 fn a_reconnect_with_missing_or_partial_take_and_nonzero_seq_forces_a_snapshot() {
     let leader = leader_as("leader-a@10.0.0.1:30100");
     leader.registers(worker("http://alpha:8000"));

@@ -1,4 +1,10 @@
+use smg_worker::registry::WorkerRegistry;
+
 use super::*;
+use crate::{
+    service::{controller::workers::worker_wire, elector::Take, watcher::Watcher},
+    worker_host::Objects,
+};
 
 #[tokio::test]
 async fn a_watch_past_its_principals_ceiling_is_refused_by_name() {
@@ -128,6 +134,136 @@ async fn a_watch_is_served_by_the_leader_once_its_store_stands_in_the_term() {
         "{}",
         refused.message()
     );
+}
+
+/// Whether `service` says that the watcher is caught up, and what it tells within a moment.
+async fn opened(
+    service: &Service,
+    asked: proto::WatchWorkersRequest,
+) -> (bool, Option<proto::WorkerEvent>) {
+    let answer = service.watch_workers(from("gateway-a", asked)).await;
+    let answer = answer.expect("opened");
+    let caught_up = answer
+        .metadata()
+        .contains_key(super::super::WATCH_CAUGHT_UP);
+    let mut stream = answer.into_inner();
+    let told = tokio::time::timeout(Duration::from_millis(200), stream.next()).await;
+    let told = told.ok();
+    (
+        caught_up,
+        told.map(|told| told.expect("open").expect("an event")),
+    )
+}
+
+/// A leader of term 1 from the log's start, as `holder`, over the one worker at `url`.
+async fn led_as(holder: &str, url: &str) -> (Elector, watch::Sender<ElectionObservation>, Service) {
+    let (mut elector, standing, service) = service_alone(&[Scope::Gateway, Scope::Control]);
+    elector.lead_at(Instant::now());
+    service.shared.store.set_term(1);
+    let take = Take {
+        holder: holder.to_owned(),
+        stamp: 1,
+    };
+    service.shared.log.note_take(1, None, false, take);
+    let spec = proto::WorkerSpec {
+        url: url.to_owned(),
+        wire: proto::WireMode::Grpc as i32,
+        role: proto::Role::Single as i32,
+        models: vec!["model-a".to_owned()],
+        ..Default::default()
+    };
+    let request = proto::RegisterWorkerRequest {
+        spec: Some(spec),
+        ..Default::default()
+    };
+    let registered = service.register_worker(from("operator-a", request)).await;
+    registered.expect("registered");
+    (elector, standing, service)
+}
+
+#[tokio::test]
+async fn a_gateway_starts_again_at_another_take_of_its_term_and_not_at_its_own() {
+    use crate::service::proto::worker_event::Event;
+
+    let (_, _, mine) = &led_as("controller-1@10.0.0.1:1", "grpc://10.0.0.5:8000").await;
+    let (_, _, other) = &led_as("controller-2@10.0.0.2:1", "grpc://10.0.0.6:8000").await;
+    let objects = Objects::new(Arc::new(WorkerRegistry::new()));
+    let mut watcher = Watcher::new(Arc::new(MemoryStore::new()), Arc::new(objects));
+    let (_, page) = opened(mine, watcher.asks()).await;
+    watcher
+        .follows(&page.expect("a snapshot"))
+        .expect("followed");
+    assert_eq!(watcher.at(), Some(Position { seq: 2, term: 1 }));
+    assert_eq!(opened(mine, watcher.asks()).await, (true, None));
+
+    let older = proto::WatchWorkersRequest {
+        resume_seq: 2,
+        resume_term: 1,
+        ..Default::default()
+    };
+    assert_eq!(opened(other, older).await, (true, None), "no take stated");
+    let (caught_up, word) = opened(other, watcher.asks()).await;
+    assert!(!caught_up, "another take wrote this place");
+    let word = word.expect("the word to start again");
+    assert!(
+        matches!(word.event, Some(Event::SnapshotRequired(_))),
+        "{word:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_quiet_gateway_goes_on_at_a_leader_that_joined_late_and_does_not_know_its_take() {
+    use crate::service::proto::replication_event::Event as Sent;
+
+    let (_, _, first) = &led_as("controller-1@10.0.0.1:1", "grpc://10.0.0.5:8000").await;
+    let objects = Objects::new(Arc::new(WorkerRegistry::new()));
+    let mut watcher = Watcher::new(Arc::new(MemoryStore::new()), Arc::new(objects));
+    let (_, page) = opened(first, watcher.asks()).await;
+    let page = page.expect("a snapshot");
+    watcher.follows(&page).expect("followed");
+    let place = watcher.at().expect("a place");
+    assert_eq!(page.acquired_by, "controller-1@10.0.0.1:1");
+
+    // The leader of term 2 changed no worker. To a controller that joins it, it sends the log of
+    // both terms, and as a build before the fields it does not say who wrote the first.
+    let log = &first.shared.log;
+    let (start, mut entries) = (log.first().expect("every write"), Vec::new());
+    log.read(start, 64, &mut entries).expect("held");
+    let batch = |first_seq, term, events| proto::ReplicationBatch {
+        first_seq,
+        term,
+        events,
+        acquired_at_micros: 2,
+        acquired_by: "controller-2@10.0.0.2:1".to_owned(),
+        acquired_term: 2,
+        ..Default::default()
+    };
+    let written = entries.iter().map(worker_wire::replication).collect();
+    let started = Some(Sent::TermStart(proto::TermStart {}));
+    let started = vec![proto::ReplicationEvent { event: started }];
+    let sent = [
+        batch(entries[0].at.seq, 1, written),
+        batch(place.seq + 1, 2, started),
+    ];
+    for synced in [true, false] {
+        let (mut elector, _standing, late) = service_alone(&[Scope::Gateway]);
+        let (now, shared) = (Instant::now(), &late.shared);
+        for batch in &sent {
+            assert_eq!(shared.follower().apply(batch, now), Ok(()));
+        }
+        let _ = elector.step_down(Some(2), now);
+        let took = elector.tick_with_readiness(now, true, |term, take, _| {
+            shared.log.note_take(term, None, false, take.clone());
+            election::taken(&shared.store, term, synced)
+        });
+        assert!(matches!(took, Ok(TickOutcome::Acquired { term: 3 })));
+        shared.store.lead_opened(now);
+
+        let goes_on = opened(&late, watcher.asks()).await;
+        assert_eq!(goes_on, (true, None), "synced: {synced}");
+        let halted = shared.store.decides_nothing(Instant::now());
+        assert!(!halted, "synced: {synced}");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

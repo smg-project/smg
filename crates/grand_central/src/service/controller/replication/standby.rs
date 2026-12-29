@@ -335,6 +335,11 @@ impl Follower {
                 Some(Sent::Membership(told)) => {
                     let (epoch, change, row) =
                         worker_wire::told_change(told, now).map_err(Halt::Unread)?;
+                    // Ahead of the event, so that no watch tells it without its take.
+                    let by = told.acquired_by.clone();
+                    if let Some((take, _)) = Take::stated(by, told.acquired_at_micros, at.term) {
+                        self.log.note_take(at.term, None, true, take);
+                    }
                     self.objects.follow_at(&self.store, at, epoch, change, row);
                 }
                 // A leader of this build sends no load row, so this one is an older leader's. The
