@@ -182,12 +182,41 @@ impl StallReason {
 }
 
 const STALL_REASON_MASK: u8 = 0x7f;
-/// An uncommitted `Unreachable` in `stall`, set only inside `note_contact_failure` (under
+/// An uncommitted `Unreachable` in the stall byte, set only inside `note_contact_failure` (under
 /// `unreachable_since_ms` and `publish_lock`). `stall_reason()` masks it; a contact path tests it
 /// after moving the epoch, then waits on `liveness_lock` for that failure to commit or roll back.
 const STALL_PROVISIONAL_UNREACHABLE_BIT: u8 = 0x80;
-/// A transport cooldown, independent of the liveness veto beside it in `stall`.
+/// A transport cooldown, independent of the liveness veto beside it in the stall byte.
 const STALL_COOLDOWN_BIT: u8 = 0x40;
+
+/// The places of a worker's [`Facts`] in their word, a byte each. The bits above count their moves.
+const STATUS: u32 = 0;
+const OVERLOADED: u32 = 8;
+const STALL: u32 = 16;
+const MOVE: u64 = 1 << 24;
+
+/// A worker's status, overload flag and liveness veto as they stood at one moment.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct Facts(u64);
+
+impl Facts {
+    pub(super) fn status(self) -> WorkerStatus {
+        WorkerStatus::from_u8((self.0 >> STATUS) as u8)
+    }
+
+    pub(super) const fn overloaded(self) -> bool {
+        (self.0 >> OVERLOADED) as u8 != 0
+    }
+
+    pub(super) const fn stall(self) -> Option<StallReason> {
+        StallReason::from_u8((self.0 >> STALL) as u8)
+    }
+
+    /// Whether the worker is ready and has no veto but maybe its breaker's.
+    pub(super) fn eligible(self) -> bool {
+        self.status() == WorkerStatus::Ready && !self.overloaded() && self.stall().is_none()
+    }
+}
 
 /// A worker's health, breaker, load, overload and stall facts, read together for one routing
 /// decision.
@@ -922,7 +951,9 @@ impl LoadTimeline {
 /// Shared mutable worker state preserved across same-URL replacements.
 #[derive(Debug)]
 pub struct WorkerRuntime {
-    status: AtomicU8,
+    /// One word, so that a read has the [`Facts`] of one moment. The stall byte's low 7 bits hold a
+    /// [`StallReason`] (0 = none); its high bit is the private `STALL_PROVISIONAL_UNREACHABLE_BIT`.
+    facts: AtomicU64,
     status_epoch: AtomicU64,
     cache_trace_epochs_valid: AtomicBool,
     consecutive_failures: AtomicUsize,
@@ -942,21 +973,16 @@ pub struct WorkerRuntime {
     worker_routing_key_load: WorkerRoutingKeyLoad,
     revision: AtomicU64,
     drained_at: AtomicU64,
-    overloaded: AtomicBool,
-    /// Liveness veto: low 6 bits hold a [`StallReason`] (0 = none), beside `STALL_COOLDOWN_BIT`; high
-    /// bit is the private `STALL_PROVISIONAL_UNREACHABLE_BIT` (masked by `stall_reason()`). Each
-    /// writer holds `unreachable_since_ms`.
-    stall: AtomicU8,
     /// When the cooldown ends, in [`super::health::liveness::now_ms`] milliseconds; 0 while it has no
     /// timer. Moved under `unreachable_since_ms`.
     cooldown_until_ms: AtomicU64,
-    /// Serializes liveness's moves of `stall` and `engine_stalled`. Taken inside the load
+    /// Serializes liveness's moves of the veto and `engine_stalled`. Taken inside the load
     /// monitor's reports lock, the registry's mutation lock, and the collector's slot lock,
     /// outside `publish_lock` and `prefill`.
     liveness_lock: Mutex<()>,
     liveness_signalled: AtomicBool,
     /// Series table index plus one (0 = none yet), with `BREAKER_OPEN_BIT` when the breaker is open
-    /// and `STALE_BIT` when a retired instance marked it.
+    /// and `STALE_BIT` when a retired instance or a publish without a quiet moment marked it.
     published_state: AtomicU8,
     /// Held from the read of the facts to the last gauge write: racing publishes would otherwise
     /// leave two series at 1, or a stale code over a fresh one.
@@ -1621,7 +1647,7 @@ impl PdQueue {
 impl WorkerRuntime {
     pub fn new(url: &str, initial_status: WorkerStatus) -> Self {
         Self {
-            status: AtomicU8::new(initial_status as u8),
+            facts: AtomicU64::new((initial_status as u64) << STATUS),
             status_epoch: AtomicU64::new(0),
             cache_trace_epochs_valid: AtomicBool::new(!matches!(
                 initial_status,
@@ -1641,8 +1667,6 @@ impl WorkerRuntime {
             worker_routing_key_load: WorkerRoutingKeyLoad::new(url),
             revision: AtomicU64::new(0),
             drained_at: AtomicU64::new(0),
-            overloaded: AtomicBool::new(false),
-            stall: AtomicU8::new(0),
             cooldown_until_ms: AtomicU64::new(0),
             liveness_lock: Mutex::new(()),
             liveness_signalled: AtomicBool::new(false),
@@ -1784,16 +1808,13 @@ impl WorkerRuntime {
         // Hold `publish_lock` across the provisional check and commit while keeping the provisional
         // bit private from lock-free `stall_reason()` readers.
         let _publish = self.publish_lock.lock();
-        let prev_raw = self.stall.load(Ordering::Relaxed);
-        self.stall.store(
-            prev_raw | STALL_PROVISIONAL_UNREACHABLE_BIT,
-            Ordering::Release,
-        );
+        let prev_raw = (self.facts().0 >> STALL) as u8;
+        self.move_fact(STALL, prev_raw | STALL_PROVISIONAL_UNREACHABLE_BIT);
         fence(Ordering::SeqCst);
         #[cfg(test)]
         tests::fire_provisional_stall_hook(tests::ProvisionalStallPoint::BeforeEpochCheck);
         if self.contact_state.load(Ordering::Acquire) & CONTACT_EPOCH_MASK != observed_epoch {
-            self.stall.store(prev_raw, Ordering::Release);
+            self.move_fact(STALL, prev_raw);
             return None;
         }
         #[cfg(test)]
@@ -1824,30 +1845,28 @@ impl WorkerRuntime {
     }
 
     pub fn stall_reason(&self) -> Option<StallReason> {
-        summary_hook(18);
-        StallReason::from_u8(self.stall.load(Ordering::Acquire) & STALL_REASON_MASK)
+        self.facts().stall()
     }
 
     /// [`Self::stall_reason`] without the cooldown: what the liveness rules set and end.
     pub(crate) fn liveness_veto(&self) -> Option<StallReason> {
-        let raw = self.stall.load(Ordering::Acquire);
-        StallReason::from_u8(raw & STALL_REASON_MASK & !STALL_COOLDOWN_BIT)
+        StallReason::from_u8((self.facts().0 >> STALL) as u8 & !STALL_COOLDOWN_BIT)
     }
 
     pub(crate) fn unreachable_or_provisional(&self) -> bool {
-        let raw = self.stall.load(Ordering::Acquire) & !STALL_COOLDOWN_BIT;
+        let raw = (self.facts.load(Ordering::Acquire) >> STALL) as u8 & !STALL_COOLDOWN_BIT;
         raw & STALL_PROVISIONAL_UNREACHABLE_BIT != 0
             || StallReason::from_u8(raw & STALL_REASON_MASK) == Some(StallReason::Unreachable)
     }
 
     pub(crate) fn has_stall_or_provisional(&self) -> bool {
-        self.stall.load(Ordering::Acquire) & !STALL_COOLDOWN_BIT != 0
+        (self.facts.load(Ordering::Acquire) >> STALL) as u8 & !STALL_COOLDOWN_BIT != 0
     }
 
     fn set_stall_locked(&self, since: &mut u64, reason: Option<StallReason>) -> bool {
-        let cooling = self.stall.load(Ordering::Relaxed) & STALL_COOLDOWN_BIT;
+        let cooling = (self.facts().0 >> STALL) as u8 & STALL_COOLDOWN_BIT;
         let next = cooling | reason.map_or(0, |r| r as u8);
-        if self.stall.swap(next, Ordering::AcqRel) & STALL_REASON_MASK == next {
+        if self.move_fact(STALL, next) & STALL_REASON_MASK == next {
             return false;
         }
         *since = (reason == Some(StallReason::Unreachable))
@@ -1866,7 +1885,8 @@ impl WorkerRuntime {
         let _stall = self.unreachable_since_ms.lock();
         let until = super::health::liveness::now_ms() + super::health::liveness::COOLDOWN_MS;
         let timed = self.cooldown_until_ms.swap(until, Ordering::Relaxed) != 0;
-        let before = self.stall.fetch_or(STALL_COOLDOWN_BIT, Ordering::AcqRel);
+        let raw = (self.facts().0 >> STALL) as u8;
+        let before = self.move_fact(STALL, raw | STALL_COOLDOWN_BIT);
         (before & STALL_COOLDOWN_BIT == 0, !timed)
     }
 
@@ -1880,14 +1900,14 @@ impl WorkerRuntime {
             return Some(Duration::from_millis(left));
         }
         self.cooldown_until_ms.store(0, Ordering::Relaxed);
-        self.stall.fetch_and(!STALL_COOLDOWN_BIT, Ordering::AcqRel);
+        self.move_fact(STALL, (self.facts().0 >> STALL) as u8 & !STALL_COOLDOWN_BIT);
         None
     }
 
     /// For another engine at the same place. The timer runs on, for a failure of that engine.
     pub(crate) fn clear_transport_cooldown(&self) {
         let _stall = self.unreachable_since_ms.lock();
-        self.stall.fetch_and(!STALL_COOLDOWN_BIT, Ordering::AcqRel);
+        self.move_fact(STALL, (self.facts().0 >> STALL) as u8 & !STALL_COOLDOWN_BIT);
     }
 
     /// Returns `true` when no signal was waiting, which is when the caller sends one.
@@ -2505,7 +2525,36 @@ impl WorkerRuntime {
     }
 
     pub fn status(&self) -> WorkerStatus {
-        WorkerStatus::from_u8(self.status.load(Ordering::Acquire))
+        self.facts().status()
+    }
+
+    pub(super) fn facts(&self) -> Facts {
+        summary_hook(18);
+        const PRIVATE: u64 = (STALL_PROVISIONAL_UNREACHABLE_BIT as u64) << STALL;
+        Facts(self.facts.load(Ordering::Acquire) & !PRIVATE)
+    }
+
+    /// The facts, and what `allows` answered while they stood. A move in between asks once more, and
+    /// after a second one there is no answer: a worker that does not hold still is out.
+    #[inline(always)]
+    pub(super) fn facts_with(self: &Arc<Self>, allows: impl Fn() -> bool) -> (Facts, Option<bool>) {
+        let (mut facts, mut allowed) = (self.facts(), allows());
+        let mut stood = self.facts() == facts;
+        if !stood {
+            (facts, allowed) = (self.facts(), allows());
+            stood = self.facts() == facts;
+        }
+        (facts, stood.then_some(allowed))
+    }
+
+    /// Stores one fact and counts the move in one step; returns the byte before. A store that
+    /// changes nothing but the private bit is no move.
+    fn move_fact(&self, fact: u32, to: u8) -> u8 {
+        let step = |word: u64| match (word >> fact) as u8 ^ to {
+            by @ (0 | STALL_PROVISIONAL_UNREACHABLE_BIT) => word ^ (u64::from(by) << fact),
+            by => (word ^ (u64::from(by) << fact)).wrapping_add(MOVE),
+        };
+        (self.facts.update(Ordering::AcqRel, Ordering::Acquire, step) >> fact) as u8
     }
 
     pub(crate) fn status_epoch(&self) -> u64 {
@@ -2528,7 +2577,7 @@ impl WorkerRuntime {
         if status == WorkerStatus::Draining && self.status() != WorkerStatus::Draining {
             self.drained_at.store(self.revision(), Ordering::Release);
         }
-        self.status.store(status as u8, Ordering::Release);
+        self.move_fact(STATUS, status as u8);
         self.status_epoch.fetch_add(1, Ordering::AcqRel);
     }
 
@@ -3148,12 +3197,12 @@ impl WorkerRuntime {
     }
 
     pub fn is_overloaded(&self) -> bool {
-        self.overloaded.load(Ordering::Acquire)
+        self.facts().overloaded()
     }
 
     /// Returns `true` when the flag transitioned.
     pub fn set_overloaded(&self, overloaded: bool) -> bool {
-        self.overloaded.swap(overloaded, Ordering::AcqRel) != overloaded
+        self.move_fact(OVERLOADED, overloaded.into()) != u8::from(overloaded)
     }
 
     fn touch_summaries(&self, delta: i8, detach: bool) {
@@ -3249,6 +3298,10 @@ pub(crate) mod tests {
     }
 
     impl WorkerRuntime {
+        pub(crate) fn publishing(&self) -> bool {
+            self.publish_lock.is_locked()
+        }
+
         pub(crate) fn unreachable_age(&self) -> Option<Duration> {
             let since = *self.unreachable_since_ms.lock();
             (since != u64::MAX).then(|| Self::age_of(since))
