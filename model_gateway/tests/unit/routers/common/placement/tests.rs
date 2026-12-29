@@ -1707,6 +1707,9 @@ fn a_filtered_single_placement_steers_to_its_only_admitted_worker() {
 struct VetoLiftsAfterARead {
     worker: BasicWorker,
     reads_left: Mutex<usize>,
+    lift: fn(&BasicWorker),
+    /// Whether it stands for its worker where a caller asks for the kind.
+    as_basic: bool,
 }
 
 impl VetoLiftsAfterARead {
@@ -1724,6 +1727,10 @@ impl VetoLiftsAfterARead {
         Arc::new(Self {
             worker,
             reads_left: Mutex::new(reads),
+            lift: |worker| {
+                worker.set_overloaded(false);
+            },
+            as_basic: false,
         })
     }
 
@@ -1734,7 +1741,7 @@ impl VetoLiftsAfterARead {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if *left == 1 {
-            self.worker.set_overloaded(false);
+            (self.lift)(&self.worker);
         }
         *left = left.saturating_sub(1);
         seen
@@ -1744,6 +1751,9 @@ impl VetoLiftsAfterARead {
 #[async_trait::async_trait]
 impl Worker for VetoLiftsAfterARead {
     fn as_any(&self) -> &dyn std::any::Any {
+        if self.as_basic {
+            return &self.worker;
+        }
         self
     }
     fn url(&self) -> &str {
@@ -1832,6 +1842,32 @@ impl Worker for VetoLiftsAfterARead {
     }
 }
 
+/// Which read is taken, not a race: asking the parts of this worker one by one would change it.
+#[test]
+fn the_live_read_asks_a_basic_worker_for_one_state_and_not_for_its_parts() {
+    let worker = BasicWorkerBuilder::new("http://w:1")
+        .model(ModelCard::new(MODEL))
+        .build();
+    worker.set_status(WorkerStatus::Ready);
+    assert!(worker.set_stall(Some(StallReason::Wedged)));
+    let pool: [Arc<dyn Worker>; 1] = [Arc::new(VetoLiftsAfterARead {
+        worker,
+        reads_left: Mutex::new(1),
+        lift: |worker| {
+            worker.set_status(WorkerStatus::Draining);
+            assert!(worker.set_stall(None));
+        },
+        as_basic: true,
+    })];
+    let live = overload::VetoRead::Live;
+    let outcome =
+        overload::evaluate_veto_miss(&pool, MODEL, STAGE_SELECTION, false, false, false, live);
+    assert!(
+        matches!(outcome, overload::VetoOutcome::Steered(_)),
+        "{outcome:?}"
+    );
+}
+
 #[test]
 fn a_veto_that_lifts_between_the_two_reads_is_no_refusal() {
     let registry = WorkerRegistry::new();
@@ -1873,6 +1909,43 @@ fn a_veto_that_lifts_between_the_two_reads_is_no_refusal() {
         refused.is_empty(),
         "refused while its only worker was available, under: {refused:?}"
     );
+}
+
+/// The filter is asked in the middle of the look at a worker. There the prefill starts to drain,
+/// and then the wedge that kept it out ends (#14808).
+#[test]
+fn a_pair_over_vetoes_takes_no_prefill_that_is_out_at_every_moment() {
+    let registry = pd_registry(&[
+        ("grpc://p:1", WorkerType::Prefill, Some("NixlConnector")),
+        ("grpc://d:1", WorkerType::Decode, Some("NixlConnector")),
+    ]);
+    let pairs = pairs_of(&registry, &PolicyRegistry::new(PolicyConfig::RoundRobin));
+    let prefill = &pairs.prefill[0];
+    prefill.set_stall(Some(StallReason::Wedged));
+    let over_vetoes = |filter: CandidateFilter<'_>| {
+        let inputs = PlacementInputs {
+            candidate_filter: Some(filter),
+            ..Default::default()
+        };
+        let pool = &pairs.prefill;
+        relaxed_pair(&registry, MODEL, &pairs, None, None, &inputs, pool).is_some()
+    };
+    assert!(
+        over_vetoes(&|_| true),
+        "a wedged prefill alone still serves"
+    );
+    let drains = |worker: &dyn Worker| {
+        if worker.url() == prefill.url() && worker.stall_reason().is_some() {
+            prefill.set_status(WorkerStatus::Draining);
+            prefill.set_stall(None);
+        }
+        true
+    };
+    assert!(
+        !over_vetoes(&drains),
+        "the draining prefill got the request"
+    );
+    assert_eq!(prefill.status(), WorkerStatus::Draining);
 }
 
 #[test]
@@ -2812,6 +2885,10 @@ fn early_role_logs_use_snapshot_lengths_and_the_shared_throttle() {
             let tracked = Arc::new(VetoLiftsAfterARead {
                 worker,
                 reads_left: Mutex::new(0),
+                lift: |worker| {
+                    worker.set_overloaded(false);
+                },
+                as_basic: false,
             });
             registry.register(tracked.clone()).expect("prefill");
             workers.push(tracked);

@@ -1399,7 +1399,29 @@ impl BasicWorker {
     // `AVAILABLE_CODE` fast path.
     #[inline(never)]
     fn breaker_allows(&self, rt: &Arc<WorkerRuntime>) -> bool {
+        crate::runtime::summary_hook(19);
         self.breaker_state(rt) != CircuitState::Open
+    }
+
+    /// [`Worker::routing_state`] from the facts as they stand, not as they were last published. A
+    /// worker that is not ready cannot execute: its breaker is not asked, which can start a trial.
+    #[inline(never)]
+    pub fn live_routing_state(&self) -> RoutingState {
+        let rt = self.runtime.load();
+        self.live_state(&rt, || rt.status() == WorkerStatus::Ready)
+    }
+
+    #[inline(always)]
+    fn live_state(&self, rt: &Arc<WorkerRuntime>, asks: impl Fn() -> bool) -> RoutingState {
+        let (facts, can_execute) = rt.facts_with(|| asks() && self.breaker_allows(rt));
+        RoutingState {
+            healthy: facts.status() == WorkerStatus::Ready,
+            can_execute,
+            load: rt.load(),
+            processed: rt.processed_requests(),
+            overloaded: facts.overloaded(),
+            stalled: facts.stall().is_some(),
+        }
     }
 
     /// Every fact is stored before its publish is called, so the last publish in lock order reads
@@ -1418,7 +1440,7 @@ impl BasicWorker {
         rt.notify_or_defer_readiness(usize::from(notify));
     }
 
-    fn publish_state_locked(&self, rt: &WorkerRuntime, forget_previous: bool) -> bool {
+    fn publish_state_locked(&self, rt: &Arc<WorkerRuntime>, forget_previous: bool) -> bool {
         if self.superseded.load(Ordering::Acquire) {
             return rt
                 .update_published_state_raw(|p| (p & STALE_BIT == 0).then_some(p | STALE_BIT), None)
@@ -1427,9 +1449,11 @@ impl BasicWorker {
         if forget_previous {
             let _ = rt.update_published_state_raw(|p| (p != 0).then_some(0), None);
         }
-        let (status, stall) = (rt.status(), rt.stall_reason());
-        let circuit_open = self.circuit_breaker.load().peek_state() == CircuitState::Open;
-        let index = routing_state_series(status, rt.is_overloaded(), stall, circuit_open);
+        // An `available` code answers a read alone, so it too must be of one moment.
+        let closed = || self.circuit_breaker.load().peek_state() != CircuitState::Open;
+        let (facts, closed) = rt.facts_with(closed);
+        let (status, stall, circuit_open) = (facts.status(), facts.stall(), !closed);
+        let index = routing_state_series(status, facts.overloaded(), stall, circuit_open);
         let series = index as u8 + 1;
         let code = series | (u8::from(circuit_open) * BREAKER_OPEN_BIT);
         let ready = status == WorkerStatus::Ready && !circuit_open && stall.is_none();
@@ -2173,15 +2197,12 @@ impl Worker for BasicWorker {
         if code & STALE_BIT != 0 {
             self.publish_state_under(&rt, false, None);
         }
-        rt.status() == WorkerStatus::Ready
-            && !rt.is_overloaded()
-            && rt.stall_reason().is_none()
-            && self.breaker_allows(&rt)
+        // The breaker of a worker that is out anyway is not asked.
+        rt.facts().eligible() && self.live_routing_state().eligible()
     }
 
     fn is_healthy_and_eligible(&self) -> bool {
-        let rt = self.runtime.load();
-        rt.status() == WorkerStatus::Ready && !rt.is_overloaded() && rt.stall_reason().is_none()
+        self.runtime.load().facts().eligible()
     }
 
     fn completion_sink(&self) -> Option<Arc<dyn RequestCompletionSink>> {
@@ -2216,14 +2237,7 @@ impl Worker for BasicWorker {
         if code & STALE_BIT != 0 {
             self.publish_state_under(&rt, false, None);
         }
-        RoutingState {
-            healthy: rt.status() == WorkerStatus::Ready,
-            can_execute: self.breaker_allows(&rt),
-            load: rt.load(),
-            processed: rt.processed_requests(),
-            overloaded: rt.is_overloaded(),
-            stalled: rt.stall_reason().is_some(),
-        }
+        self.live_state(&rt, || true)
     }
 
     fn published_available(&self) -> bool {

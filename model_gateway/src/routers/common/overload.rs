@@ -18,7 +18,7 @@ use smg_worker::{
         BRANCH_OVERLOADED_AT_DISPATCH, BRANCH_PD_ADMISSION_SHED, STAGE_DISPATCH,
         STAGE_PD_ADMISSION, STAGE_SELECTION,
     },
-    identity::basic::Worker,
+    identity::basic::{BasicWorker, Worker},
     runtime::{PoolRoutingSnapshot, PoolRoutingSummary, RoutingState},
 };
 use tracing::debug;
@@ -154,7 +154,10 @@ pub(crate) enum VetoRead {
     Live,
 }
 
-fn live_routing_state(worker: &dyn Worker) -> RoutingState {
+pub(crate) fn live_routing_state(worker: &dyn Worker) -> RoutingState {
+    if let Some(basic) = worker.as_any().downcast_ref::<BasicWorker>() {
+        return basic.live_routing_state();
+    }
     if !(worker.is_healthy() && worker.circuit_breaker_can_execute()) {
         return RoutingState {
             healthy: false,
