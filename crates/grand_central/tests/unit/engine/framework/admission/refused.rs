@@ -1,4 +1,5 @@
-//! The room's count of members that a verdict refuses, beside a recount by verdict.
+//! The room's counts of members that a verdict refuses and of members that are usable for a turn,
+//! each beside a recount.
 
 use std::{
     cell::Cell,
@@ -6,9 +7,12 @@ use std::{
     sync::atomic::{AtomicU8, Ordering::SeqCst},
 };
 
-use smg_worker::test_support::{panicking_reads, PANIC_ROUTING_STATE};
+use smg_worker::test_support::{panicking_reads, PANIC_METADATA, PANIC_ROUTING_STATE};
 
-use super::*;
+use super::{
+    super::{has_room, RequestTerms, RETIRED},
+    *,
+};
 
 type List = Arc<[Arc<dyn Worker>]>;
 
@@ -25,14 +29,41 @@ impl Bed {
         Self { room, start }
     }
 
+    /// Four workers under a limit of two sends, beside the one of [`Self::new`] on a request's size.
+    fn sized() -> Self {
+        let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+        Self::beside(load_limit(
+            &[(CostTerm::SentRequests, 1.0)],
+            2.0,
+            Some(&tally),
+        ))
+    }
+
+    fn beside(sends: LoadLimitRule) -> Self {
+        let request = LoadLimitRule {
+            index: 1,
+            request_terms: RequestTerms {
+                prompt: 1.0,
+                output: 0.0,
+            },
+            ..load_limit(&[(QUEUED, 1.0)], 5.0, None)
+        };
+        let start = Instant::now();
+        let room = room(vec![sends, request], 4);
+        Self { room, start }
+    }
+
     /// [`Self::new`], with a first worker whose readiness read panics while the mask is up.
     fn panicking() -> (Self, Arc<AtomicU8>) {
+        Self::new().masked()
+    }
+
+    fn masked(mut self) -> (Self, Arc<AtomicU8>) {
         let mask = Arc::new(AtomicU8::new(0));
-        let mut bed = Self::new();
-        let mut workers = bed.room.workers.to_vec();
+        let mut workers = self.room.workers.to_vec();
         workers[0] = panicking_reads(Arc::clone(&workers[0]), Arc::clone(&mask));
-        bed.room.workers = workers.into();
-        (bed, mask)
+        self.room.workers = workers.into();
+        (self, mask)
     }
 
     fn listed(&self) -> (List, Vec<WorkerId>) {
@@ -65,6 +96,24 @@ impl Bed {
 
     fn sweep(&self, second: u64) {
         drop(self.room.admitted.swept(&self.room.clock, self.at(second)));
+    }
+
+    fn usable(&self) -> (i32, usize) {
+        let Room {
+            admitted,
+            load_limits: limits,
+            ids,
+            ..
+        } = &self.room;
+        let usable = |id: &&WorkerId| {
+            let member = admitted.member_of(limits, 0, (**id, 0));
+            member.is_some_and(|member| {
+                let over = member.load.over.load(SeqCst);
+                over & RETIRED == 0 && has_room(limits.usable_word(over), 0)
+            })
+        };
+        let recount = ids.iter().filter(usable).count();
+        (limits.pools[0].usable[0].load(SeqCst), recount)
     }
 
     fn told(&self) -> (i32, usize) {
@@ -110,6 +159,75 @@ fn the_count_of_refused_members_is_a_recount_by_verdict_behind_each_change() {
     bed.sweep(8);
     assert_eq!(bed.told(), (0, 0), "the refused worker left");
     assert_eq!(bed.room.load_limits.members[0].load(SeqCst), 2, "staffed");
+}
+
+#[test]
+fn the_count_of_usable_members_is_a_recount_behind_each_change() {
+    let bed = Bed::sized();
+    let (all, ids) = bed.listed();
+    bed.joins(&all, &ids, 0);
+    assert_eq!(bed.usable(), (4, 4), "no report refuses none");
+    bed.report([9, 1, 9, 1], 1);
+    assert_eq!(bed.usable(), (2, 2), "the request limit refuses two");
+    bed.report([9, 1, 1, 1], 2);
+    assert_eq!(bed.usable(), (3, 3), "one is under its reopen mark");
+    for seed in [1, 2] {
+        assert!(bed.room.pick(seed, 1, Part::default()));
+    }
+    assert_eq!(bed.usable(), (2, 2), "one is full of sends");
+    bed.room.admitted.unbook(Key::Seed(2), FIRST);
+    assert_eq!(bed.usable(), (3, 3));
+    all[3].set_status(WorkerStatus::NotReady);
+    bed.sweep(3);
+    assert_eq!(bed.usable(), (2, 2));
+    all[3].set_status(WorkerStatus::Ready);
+    bed.sweep(4);
+    assert_eq!(bed.usable(), (3, 3));
+
+    // The refused worker leaves, then a usable one.
+    let Bed { mut room, start } = bed;
+    let mut held = all;
+    for (second, usable) in [(5, (3, 3)), (7, (2, 2))] {
+        let left: List = held[1..].into();
+        let at = start + Duration::from_secs(second);
+        let first = ids.len() - left.len();
+        let list = (&left, &ids[first..], None);
+        (room.admitted).staffed(&room.load_limits, 0, list, None, &room.clock, at);
+        room.workers = Arc::clone(&left);
+        held = left;
+        let bed = Bed { room, start };
+        bed.sweep(second + 1);
+        assert_eq!(bed.usable(), usable);
+        room = bed.room;
+    }
+}
+
+#[test]
+fn a_member_whose_window_read_panics_leaves_the_usable_ones_and_returns_once() {
+    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let (bed, mask) = Bed::beside(LoadLimitRule {
+        capacity: Some(OwnLimit::RunningWindow),
+        rest: 100,
+        ..load_limit(&[(CostTerm::SentRequests, 1.0)], 1.0, Some(&tally))
+    })
+    .masked();
+    let (all, ids) = bed.listed();
+    bed.joins(&all, &ids, 0);
+    assert_eq!(bed.usable(), (4, 4));
+    let steps = [
+        (PANIC_METADATA, WorkerStatus::NotReady),
+        (PANIC_METADATA, WorkerStatus::Ready),
+        (0, WorkerStatus::Ready),
+    ];
+    let mut seen = Vec::new();
+    for (second, (panics, status)) in (1..).zip(steps.into_iter().cycle().take(6)) {
+        mask.store(panics, SeqCst);
+        all[0].set_status(status);
+        bed.sweep(second);
+        seen.push(bed.usable());
+    }
+    let each = [(3, 3), (3, 3), (4, 4)];
+    assert_eq!(seen, [each, each].concat(), "the count, beside a recount");
 }
 
 #[test]
