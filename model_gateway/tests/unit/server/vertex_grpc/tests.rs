@@ -693,11 +693,16 @@ fn a_long_request_is_read_on_a_runtime_of_one_thread_and_of_many() {
                 let read = to_bytes(request.into_body(), usize::MAX).await;
                 read.expect("the request").slice(..12)
             });
-            let mut client = client_within(2 * LONG_JSON, route, &["m"]);
-            let long = format!("{{\"pad\": \"{}\"}}", " ".repeat(LONG_JSON));
-            let (_, messages, status) = answer(&mut client, chat(long)).await;
-            assert_eq!(status.code(), Code::Ok, "{status}");
-            assert_eq!(messages[0].data, r#"{"model":"m""#);
+            let mut client = client_within(2 * MOST_SEARCHED, route, &["m"]);
+            for (padding, received) in [
+                (LONG_JSON, r#"{"model":"m""#),
+                (MOST_SEARCHED, r#"{"pad": "   "#),
+            ] {
+                let long = format!("{{\"pad\": \"{}\"}}", " ".repeat(padding));
+                let (_, messages, status) = answer(&mut client, chat(long)).await;
+                assert_eq!(status.code(), Code::Ok, "{status}");
+                assert_eq!(messages[0].data, received);
+            }
         };
         let runtime = runtime.enable_all().build().expect("a runtime");
         let called = runtime.block_on(runtime.spawn(call));

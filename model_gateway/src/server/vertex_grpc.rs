@@ -23,7 +23,7 @@ use axum::{
     Router,
 };
 use bytes::{Buf, Bytes, BytesMut};
-use futures::{stream, StreamExt, TryStreamExt};
+use futures::{stream, StreamExt};
 use memchr::memmem;
 use openai_protocol::UNKNOWN_MODEL_ID;
 use serde::{Deserialize, Deserializer};
@@ -65,6 +65,8 @@ const MAX_FIELD: usize = 256;
 const END_WAIT: Duration = Duration::from_secs(1);
 /// The JSON from which on the route's parser leaves the runtime's threads.
 const LONG_JSON: usize = 8 * 1024 * 1024;
+/// The most JSON that is searched for its model. A Vertex AI endpoint takes requests up to 10 MB.
+const MOST_SEARCHED: usize = 16 * 1024 * 1024;
 
 /// `google.api.HttpBody`, without its `extensions`.
 #[derive(Clone, PartialEq, prost::Message)]
@@ -242,7 +244,7 @@ impl Vertex {
             Ok(set_apart(|| self.with_only_model(json)))
         };
         let mut read = Some(Box::pin(read));
-        let pieces = stream::poll_fn(move |cx| {
+        Body::from_stream(stream::poll_fn(move |cx| {
             let Some(reading) = &mut read else {
                 return Poll::Ready(None);
             };
@@ -256,19 +258,17 @@ impl Vertex {
                 }
                 // An empty chunk tells the route's stall timer that the upload goes on.
                 Poll::Pending if moved.swap(false, Ordering::Relaxed) => {
-                    Poll::Ready(Some(Ok(vec![Bytes::new()])))
+                    Poll::Ready(Some(Ok(Bytes::new())))
                 }
                 Poll::Pending => Poll::Pending,
             }
-        });
-        let pieces = pieces.map_ok(|pieces| stream::iter(pieces.into_iter().map(Ok::<_, Status>)));
-        Body::from_stream(pieces.try_flatten())
+        }))
     }
 
     /// Names the gateway's only model in a request that names none: on a Vertex AI endpoint, the
     /// endpoint is the model. The parser needs the name to choose the vendor's rules. Every other
-    /// byte stays, for the route to judge, which joins these pieces as it joins those of any body.
-    fn with_only_model(&self, mut json: Bytes) -> Vec<Bytes> {
+    /// byte stays, for the route to judge.
+    fn with_only_model(&self, json: Bytes) -> Bytes {
         /// Tells a `null` from a field that is not there.
         fn stated<'de, D: Deserializer<'de>>(value: D) -> Result<Option<&'de RawValue>, D::Error> {
             Deserialize::deserialize(value).map(Some)
@@ -280,7 +280,8 @@ impl Vertex {
         }
         let named = || {
             // Of the index's keys only the wildcard names no model: a third key means two models.
-            if json.len() > self.max_payload_size || self.workers.indexed_model_count() > 2 {
+            let most = self.max_payload_size.min(MOST_SEARCHED);
+            if json.len() > most || self.workers.indexed_model_count() > 2 {
                 return None;
             }
             let request = serde_json::from_slice::<Named>(&json).ok()?;
@@ -301,22 +302,18 @@ impl Vertex {
             Some(match stated {
                 Some(blank) => {
                     let at = blank.as_ptr().addr() - json.as_ptr().addr();
-                    (at..at + blank.len(), only)
+                    let rest = &json[at + blank.len()..];
+                    [&json[..at], only.as_bytes(), rest].concat()
                 }
                 None => {
-                    let at = memchr::memchr(b'{', &json)? + 1;
-                    let empty = json[at..].trim_ascii_start().starts_with(b"}");
-                    let comma = if empty { "" } else { "," };
-                    (at..at, format!("\"model\":{only}{comma}"))
+                    let (open, rest) = json.split_at(memchr::memchr(b'{', &json)? + 1);
+                    let empty = rest.trim_ascii_start().starts_with(b"}");
+                    let comma: &[u8] = if empty { b"" } else { b"," };
+                    [open, b"\"model\":", only.as_bytes(), comma, rest].concat()
                 }
             })
         };
-        let Some((at, name)) = named() else {
-            return vec![json];
-        };
-        let rest = json.split_off(at.end);
-        json.truncate(at.start);
-        vec![json, Bytes::from(name), rest]
+        named().map_or_else(|| json.clone(), Bytes::from)
     }
 }
 
