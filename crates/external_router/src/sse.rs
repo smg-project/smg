@@ -208,7 +208,10 @@ impl SseDecoder {
     }
 
     /// Append bytes; `Err(BufferOverflow)` when the unconsumed bytes would pass the size limit.
-    pub fn push(&mut self, chunk: &[u8]) -> Result<(), SseDecodeError> {
+    pub fn push(&mut self, mut chunk: &[u8]) -> Result<(), SseDecodeError> {
+        if self.buffered_len() == 0 {
+            chunk = &chunk[blank_lines(chunk)..];
+        }
         if self.buf.len() + chunk.len() > self.max_size {
             self.compact();
             if self.buf.len() + chunk.len() > self.max_size {
@@ -216,6 +219,15 @@ impl SseDecoder {
             }
         }
         self.buf.extend_from_slice(chunk);
+        Ok(())
+    }
+
+    /// Append what fits of `chunk` and leave the rest in it; drain `next_frame` between two calls.
+    pub fn push_part(&mut self, chunk: &mut &[u8]) -> Result<(), SseDecodeError> {
+        let room = self.max_size - self.buffered_len();
+        let (part, rest) = chunk.split_at(chunk.len().min(room.max(1)));
+        self.push(part)?;
+        *chunk = rest;
         Ok(())
     }
 
@@ -243,6 +255,7 @@ impl SseDecoder {
 
             let owned = parse_frame(frame_str).map(SseFrame::into_owned);
             self.consumed += pos + delim_len;
+            self.consumed += blank_lines(&self.buf[self.consumed..]);
             if let Some(frame) = owned {
                 return Some(Ok(frame));
             }
@@ -306,6 +319,13 @@ pub fn parse_block(block: &str) -> Option<SseFrame<'_>> {
 #[inline]
 fn find_frame_boundary(buf: &[u8]) -> Option<(usize, usize)> {
     find_frame_boundary_from(buf, 0).ok()
+}
+
+/// The line ends at the head of `bytes`. Ahead of a frame, they say nothing and would take its room:
+/// each is a blank line or the rest of a CRLF that a cut parted.
+fn blank_lines(bytes: &[u8]) -> usize {
+    let blank = |byte: &&u8| matches!(byte, b'\r' | b'\n');
+    bytes.iter().take_while(blank).count()
 }
 
 /// Finds the two EOLs that end the first frame in `buf`, searching from `from`: the first one's

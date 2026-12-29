@@ -1282,9 +1282,9 @@ pub fn usage() -> String {
                                 sliding_window:<tokens>, sliding_window_mla:<tokens> and mamba: a
                                 window group retains the window tail and a Mamba group the state block
                                 at both prompt replay boundaries (resend at prompt tokens minus one and
-                                extension at prompt tokens, floored to blocks), as vLLM 0.35.0 retains
-                                them by default (the Mamba decode state it caches when a request is
-                                freed is not modeled) (one main-attention group on the SGLang wire)\n\
+                                extension at prompt tokens, floored to blocks) plus the latest computed
+                                decode block past the prompt when a request is freed, as vLLM 0.35.0
+                                retains them by default (one main-attention group on the SGLang wire)\n\
        --loads-like <mock|vllm>  kept for starts that name it: both values report the same\n\
                                 figures (the vLLM servicer fills all the simulator knows)\n\
        --step-reports <bool>    the load record says the wire reports every scheduler step (as\n\

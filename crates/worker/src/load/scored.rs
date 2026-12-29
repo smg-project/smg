@@ -157,6 +157,9 @@ pub struct ScoredSummary {
     pub queue_complete: bool,
     pub resident_counted: bool,
     pub source: LoadReportSource,
+    /// How long after the sample instant a placeholder of a worker's only rank was observed, in
+    /// milliseconds, if it holds waiting tokens and no count of requests; 0 for any other report.
+    pub lone_estimate_lead_ms: u8,
 }
 
 impl ScoredSummary {
@@ -259,6 +262,7 @@ impl ScoredSummary {
             // Counted when the report is complete and every rank it lists sends it.
             resident_counted: resident.is_some(),
             source: report.source,
+            lone_estimate_lead_ms: 0,
         };
         (summary, oldest.unwrap_or(sampled_at))
     }

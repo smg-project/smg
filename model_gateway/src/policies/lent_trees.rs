@@ -6,10 +6,9 @@ use tracing::{debug, error, warn};
 
 use super::{
     cache_aware::{evict_trees, CacheAwarePolicy},
-    kv_index::event_monitor::KvEventMonitor,
     normalize_model_key,
 };
-use crate::observability::metrics::Metrics;
+use crate::{kv_events::event_monitor::KvEventMonitor, observability::metrics::Metrics};
 
 pub(crate) type LentTrees = engine::LentTrees<Host>;
 
@@ -19,8 +18,8 @@ pub(crate) type EngineCaches = engine::EngineCaches<KvEventMonitor, Host>;
 pub(crate) struct Host;
 
 impl TreeHost for Host {
-    fn hold_to_size(&self, trees: &ModelTrees, max_size: usize) {
-        evict_trees(trees, max_size);
+    fn hold_to_size(&self, trees: &ModelTrees, max_size: usize, ttl: Duration) {
+        evict_trees(trees, max_size, ttl);
     }
 
     fn sweep(&self, maps: &ModelPlacements, ttl: Duration, now: Instant) {

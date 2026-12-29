@@ -83,8 +83,8 @@ use smg_worker::{
 };
 
 use crate::{
+    kv_events::index_backend::WorkerBlocks,
     observability::metrics::CACHE_AWARE_MATCH_RATIO_BUCKETS,
-    policies::kv_index::index_backend::WorkerBlocks,
     routers::{
         common::snapshot::test_support::worker_of, grpc::backend_client::BasicWorkerBuilder,
     },
@@ -123,6 +123,27 @@ fn test_cache_aware_with_balanced_load() {
 
     let idx3 = route_text(&policy, &workers, "hello").unwrap();
     assert_eq!(idx1, idx3);
+}
+
+#[test]
+fn a_prompt_no_request_repeats_leaves_the_trees_after_the_ttl() {
+    let policy = CacheAwarePolicy::with_config(CacheAwareConfig {
+        eviction_interval_secs: 1,
+        cache_ttl_secs: Some(1),
+        ..Default::default()
+    });
+    let workers = make_workers(&["http://w1:8000", "http://w2:8000"]);
+    policy.init_workers(&workers);
+    route_text(&policy, &workers, "a private prompt sent once").unwrap();
+    // Its size, as a lookup would count as a use.
+    let kept = || policy.string_tree("").unwrap().total_char_size();
+    assert!(kept() > 0);
+
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while kept() > 0 {
+        assert!(Instant::now() < deadline, "the prompt is still in the tree");
+        std::thread::sleep(Duration::from_millis(100));
+    }
 }
 
 #[test]
@@ -4380,7 +4401,7 @@ fn hash_mode_ttl_expires_holders_on_read() {
 #[test]
 fn hash_mode_expired_holder_falls_back_to_expected_wait() {
     let policy = CacheAwarePolicy::with_config(CacheAwareConfig {
-        cache_ttl_secs: 1,
+        cache_ttl_secs: Some(1),
         ..hash_config(&[16])
     });
     let workers = make_workers(&["http://w1:8000", "http://w2:8000"]);

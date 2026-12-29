@@ -131,8 +131,8 @@ impl LoadLimits {
     /// at all: a ticket that waits across a pushed document stands on
     /// the later document's load limits, which no request was judged over.
     /// Such a pool's load limits count no worker, and a request alone asks a
-    /// list. The word is taken at its read, and the next whole pass of
-    /// the load limits says it again while it holds: the file of tickets gives
+    /// list. The word is taken at its read, and the next upkeep
+    /// says it again while it holds: the file of tickets gives
     /// one ticket its turn by it, whose request has the list asked.
     ///
     /// The word is a pair's two pools': a load limit of the encoders

@@ -1198,7 +1198,7 @@ async fn cross_model_handback_preserves_paid_admission_after_buffering_preemptio
     use tokio_stream::wrappers::UnboundedReceiverStream;
     use tower::ServiceExt;
 
-    use crate::middleware::scheduler::HEADER_X_SMG_PREEMPTED;
+    use crate::middleware::HEADER_X_SMG_PREEMPTED;
 
     for preempt_target in [false, true] {
         let (url_m, taken_m, let_go_m) = holding_worker().await;
@@ -1771,7 +1771,7 @@ async fn a_carried_placement_stays_preemptible_across_buffering_and_typed_dispat
     use tokio_stream::wrappers::UnboundedReceiverStream;
     use tower::ServiceExt;
 
-    use crate::middleware::scheduler::HEADER_X_SMG_PREEMPTED;
+    use crate::middleware::HEADER_X_SMG_PREEMPTED;
 
     #[derive(Clone, Copy, Debug)]
     enum Mode {
@@ -2265,7 +2265,7 @@ async fn igw_honors_deferred_preemption_when_model_switches_from_http_to_grpc_du
     use tokio_stream::wrappers::UnboundedReceiverStream;
     use tower::ServiceExt;
 
-    use crate::middleware::scheduler::HEADER_X_SMG_PREEMPTED;
+    use crate::middleware::HEADER_X_SMG_PREEMPTED;
 
     let (url, taken, let_go) = holding_worker().await;
     let PreemptingIgwApp {
@@ -2390,7 +2390,7 @@ async fn igw_honors_same_poll_preemption_when_model_switches_to_grpc() {
     use tokio_stream::wrappers::UnboundedReceiverStream;
     use tower::ServiceExt;
 
-    use crate::middleware::scheduler::HEADER_X_SMG_PREEMPTED;
+    use crate::middleware::HEADER_X_SMG_PREEMPTED;
 
     let (url, _taken, let_go) = holding_worker().await;
     let PreemptingIgwApp {
@@ -3496,7 +3496,7 @@ mod under_controller {
         let mut binding = json!({
             "match": { "model": "*" },
             "profile": "live",
-            "shadow": "twin",
+            "compare": "twin",
         });
         if canaried {
             tenants[CANARIED] = json!({});

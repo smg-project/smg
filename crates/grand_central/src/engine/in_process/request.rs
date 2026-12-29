@@ -9,7 +9,7 @@ use std::{
 use smg_worker::identity::basic::Worker;
 
 use self::issued::IssuedSession;
-use super::{refusal::RefusalBlock, short_eq, WorkerLists};
+use super::{refusal::RefusalBlock, short_eq, InProcess, WorkerLists};
 use crate::{
     document::spec::{
         routing_key::{issued_under, KeptName, SourceRead},
@@ -25,7 +25,9 @@ use crate::{
             tokens_or_text, Header, Identity, MediaCounts, Phase, RequestFacts, WireModes, WorkerId,
         },
     },
+    fresh_seed,
     policies::consistent_hashing::LentRing,
+    Draw,
 };
 
 /// A request's headers as the engine reads them: only the spec's routing, client, target, priority
@@ -79,6 +81,30 @@ pub(super) struct ByKeptName<'a>(&'a dyn HeaderRead, Option<&'a IssuedSession<'a
 impl<'a> ByKeptName<'a> {
     pub(super) const fn of(request: &PlaceRequest<'a>) -> Self {
         Self(request.headers, request.issued_session)
+    }
+}
+
+impl InProcess {
+    /// The binding whose `shadow` gets a copy of `request`, by its place in the document. Ask at
+    /// the first send, with the request as it was placed: one over a pair's lists and a retry get
+    /// none. A request with no routing key is drawn anew at each call.
+    #[must_use]
+    pub fn copied_under(&self, request: &PlaceRequest<'_>) -> Option<u32> {
+        if !matches!(request.lists, WorkerLists::Single(_)) || request.is_retry() {
+            return None;
+        }
+        let spec = &self.in_force().spec;
+        let (at, percent) = spec.copied_under(request.model)?;
+        if percent < 100 {
+            let sources = spec.key_sources_at(at);
+            let read = ByKeptName::of(request);
+            let key = sources.and_then(|sources| sources.session_found(&read, request.request_id));
+            let key = key.map_or(0, |(found, _)| found.key.hash);
+            let opened = if key == 0 { fresh_seed() } else { key };
+            let drawn = Draw::for_stage(opened, "shadow").next_u64() % 100;
+            return (drawn < u64::from(percent)).then_some(at);
+        }
+        Some(at)
     }
 }
 

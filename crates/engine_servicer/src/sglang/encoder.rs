@@ -2,7 +2,7 @@
 //! only an explicit released response permits the control owner to return execution permits.
 
 use std::{
-    collections::{BTreeMap, HashMap, VecDeque},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     path::PathBuf,
     sync::{
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
@@ -556,6 +556,11 @@ fn wire_error(error: impl std::fmt::Display) -> Status {
 }
 
 const PRE_DECODE_CACHE_MAX_ENTRIES: usize = 65_536;
+const VIDEO_SINGLEFLIGHT_MAX_ENTRIES: usize = 4_096;
+const VIDEO_KEY_HASH_CHUNK_BYTES: usize = 256 * 1024;
+const SINGLEFLIGHT_WAIT_CAP: Duration = Duration::from_secs(30);
+const MAX_SINGLEFLIGHT_WAIT_ROUNDS: usize = 4;
+static SHM_LINK_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// RAII cleanup guard for a `/dev/shm` pixel payload file owned by an in-flight encoder command.
 #[derive(Debug)]
@@ -646,12 +651,296 @@ struct CachedSourceMeta {
     token_count: u32,
 }
 
+#[derive(Clone)]
+struct InflightEntry {
+    flight_id: u64,
+    done_rx: watch::Receiver<bool>,
+}
+
+enum InflightOutcome {
+    Proceed,
+    Leader {
+        flight_id: u64,
+        keys: Vec<[u8; 32]>,
+        done_tx: watch::Sender<bool>,
+    },
+    Wait {
+        waiters: Vec<InflightEntry>,
+        keys: Vec<[u8; 32]>,
+    },
+}
+
+/// Releases claimed in-flight singleflight keys and wakes waiting followers on drop.
+struct InflightGuard {
+    runtime: Arc<EncoderRuntime>,
+    flight_id: u64,
+    keys: Vec<[u8; 32]>,
+    done_tx: watch::Sender<bool>,
+}
+
+impl Drop for InflightGuard {
+    fn drop(&mut self) {
+        if let Ok(mut cache) = self.runtime.pre_decode_cache.lock() {
+            cache.release_inflight(self.flight_id, &self.keys);
+        }
+        self.done_tx.send_replace(true);
+    }
+}
+
+struct SharedVideoArtifact {
+    batches: Arc<[NativeBatchMeta]>,
+    shm_anchor: Option<ShmGuard>,
+    shm_nbytes: usize,
+    inline_pixels: Option<Bytes>,
+    embedding_tokens: u64,
+    backing_memory: Arc<EncoderMemory>,
+    private_native_bytes: usize,
+}
+
+struct SharedVideoDispatch {
+    artifact: EncoderArtifact,
+    backing_memory: Arc<EncoderMemory>,
+    private_native_bytes: usize,
+}
+
+#[derive(Clone)]
+enum VideoFlightState {
+    Running,
+    Ready(Arc<SharedVideoArtifact>),
+    Retry,
+    Fallback,
+}
+
+struct VideoInflightEntry {
+    flight_id: u64,
+    state_rx: watch::Receiver<VideoFlightState>,
+}
+
+struct VideoInflightLedger {
+    entries: HashMap<[u8; 32], VideoInflightEntry>,
+    max_entries: usize,
+    next_flight_id: u64,
+}
+
+enum VideoInflightOutcome {
+    Leader {
+        flight_id: u64,
+        state_tx: watch::Sender<VideoFlightState>,
+    },
+    Wait(watch::Receiver<VideoFlightState>),
+    Fallback,
+}
+
+impl VideoInflightLedger {
+    fn new(max_entries: usize) -> Self {
+        Self {
+            entries: HashMap::new(),
+            max_entries,
+            next_flight_id: 0,
+        }
+    }
+
+    /// Join an active leader for `key`, or claim `key` if under `max_entries`.
+    fn begin_or_wait(&mut self, key: [u8; 32]) -> VideoInflightOutcome {
+        if let Some(entry) = self.entries.get(&key) {
+            return VideoInflightOutcome::Wait(entry.state_rx.clone());
+        }
+        if self.entries.len() >= self.max_entries {
+            return VideoInflightOutcome::Fallback;
+        }
+        let flight_id = self.next_flight_id;
+        self.next_flight_id = self.next_flight_id.wrapping_add(1);
+        let (state_tx, state_rx) = watch::channel(VideoFlightState::Running);
+        self.entries.insert(
+            key,
+            VideoInflightEntry {
+                flight_id,
+                state_rx,
+            },
+        );
+        VideoInflightOutcome::Leader {
+            flight_id,
+            state_tx,
+        }
+    }
+
+    /// Guard removal with `flight_id` so a retired leader cannot evict a re-elected leader's entry.
+    fn release(&mut self, flight_id: u64, key: [u8; 32]) {
+        if self
+            .entries
+            .get(&key)
+            .is_some_and(|entry| entry.flight_id == flight_id)
+        {
+            self.entries.remove(&key);
+        }
+    }
+}
+
+/// Releases an ephemeral video preprocessing claim on drop or publishes its shared compact output.
+struct VideoInflightGuard {
+    runtime: Arc<EncoderRuntime>,
+    flight_id: u64,
+    key: Option<[u8; 32]>,
+    state_tx: watch::Sender<VideoFlightState>,
+}
+
+impl VideoInflightGuard {
+    fn remove_entry(&mut self) {
+        if let Some(key) = self.key.take() {
+            if let Ok(mut ledger) = self.runtime.video_inflight.lock() {
+                ledger.release(self.flight_id, key);
+            }
+        }
+    }
+
+    /// Drop the in-flight key and signal waiting followers to fall back without re-electing.
+    fn fail_fallback(mut self) {
+        self.remove_entry();
+        self.state_tx.send_replace(VideoFlightState::Fallback);
+    }
+
+    /// Remove the in-flight key and hand waiting followers an ephemeral shared artifact backed by
+    /// only the shared storage reservation; when `keep_for_leader` is false, hand the original SHM
+    /// anchor directly to followers without creating a leader link.
+    fn publish_compact(
+        mut self,
+        mut artifact: EncoderArtifact,
+        memory: &Arc<EncoderMemory>,
+        keep_for_leader: bool,
+    ) -> (EncoderArtifact, Option<Arc<EncoderMemory>>) {
+        self.remove_entry();
+        if self.state_tx.receiver_count() == 0 || self.runtime.draining.load(Ordering::Acquire) {
+            self.state_tx.send_replace(VideoFlightState::Fallback);
+            return (artifact, None);
+        }
+        let EncoderPayload::Compact {
+            batches,
+            shm_name,
+            shm_nbytes,
+            shm_guard,
+            inline_pixels,
+        } = &mut artifact.payload
+        else {
+            self.state_tx.send_replace(VideoFlightState::Fallback);
+            return (artifact, None);
+        };
+        let shm_anchor = match (&*shm_name, shm_guard.as_ref()) {
+            (Some(_), Some(_)) if !keep_for_leader => {
+                *shm_name = None;
+                shm_guard.take()
+            }
+            (Some(_), Some(anchor)) => match hard_link_shm(anchor) {
+                Ok((link_name, link_guard)) => {
+                    *shm_name = Some(link_name);
+                    shm_guard.replace(link_guard)
+                }
+                Err(error) => {
+                    tracing::debug!(%error, "video singleflight hard_link failed; falling back");
+                    self.state_tx.send_replace(VideoFlightState::Fallback);
+                    return (artifact, None);
+                }
+            },
+            (None, None) => None,
+            _ => {
+                self.state_tx.send_replace(VideoFlightState::Fallback);
+                return (artifact, None);
+            }
+        };
+        let backing_bytes = if shm_anchor.is_some() || inline_pixels.is_some() {
+            compact_wire_bytes(batches, *shm_nbytes, inline_pixels.as_ref())
+        } else {
+            0
+        };
+        let (backing_memory, private_native_bytes) = memory.split_shared(backing_bytes);
+        if !keep_for_leader {
+            memory.release();
+        }
+        let shared = Arc::new(SharedVideoArtifact {
+            batches: Arc::from(batches.as_slice()),
+            shm_anchor,
+            shm_nbytes: *shm_nbytes,
+            inline_pixels: inline_pixels.clone(),
+            embedding_tokens: artifact.embedding_tokens,
+            backing_memory: backing_memory.clone(),
+            private_native_bytes,
+        });
+        self.state_tx.send_replace(VideoFlightState::Ready(shared));
+        let leader_backing = keep_for_leader.then_some(backing_memory);
+        (artifact, leader_backing)
+    }
+}
+
+fn compact_wire_bytes(
+    batches: &[NativeBatchMeta],
+    shm_nbytes: usize,
+    inline_pixels: Option<&Bytes>,
+) -> usize {
+    batches
+        .last()
+        .map_or(0, |batch| {
+            batch.pixel_offset.saturating_add(batch.pixel_nbytes)
+        })
+        .max(shm_nbytes)
+        .max(inline_pixels.map_or(0, Bytes::len))
+}
+
+impl Drop for VideoInflightGuard {
+    fn drop(&mut self) {
+        if self.key.is_some() {
+            self.remove_entry();
+            self.state_tx.send_replace(VideoFlightState::Retry);
+        }
+    }
+}
+
+enum FlightGuard {
+    Image(
+        #[expect(
+            dead_code,
+            reason = "held for InflightGuard::drop to release image singleflight keys"
+        )]
+        InflightGuard,
+    ),
+    Video(VideoInflightGuard),
+}
+
+enum VideoFlightRole {
+    Leader(VideoInflightGuard),
+    Shared(SharedVideoDispatch),
+    Fallback,
+}
+
+/// Create an O(1) sibling hard link under the same SHM directory so each request owns its unlink.
+fn hard_link_shm(anchor: &ShmGuard) -> std::io::Result<(String, ShmGuard)> {
+    let dir = anchor
+        .path
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "missing SHM parent directory",
+            )
+        })?;
+    let seq = SHM_LINK_SEQ.fetch_add(1, Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or_default();
+    let link_name = format!("smg-epd-{}-{nanos}-sf-{seq}.bin", std::process::id());
+    let link_path = dir.join(&link_name);
+    std::fs::hard_link(&anchor.path, &link_path)?;
+    Ok((link_name, ShmGuard::new(link_path)))
+}
+
 struct PreDecodeCache {
     by_source: HashMap<[u8; 32], (CachedSourceMeta, u64)>,
     order: VecDeque<([u8; 32], u64)>,
     by_item_key: HashMap<String, Vec<[u8; 32]>>,
+    inflight: HashMap<[u8; 32], InflightEntry>,
     max_entries: usize,
     next_gen: u64,
+    next_flight_id: u64,
 }
 
 impl PreDecodeCache {
@@ -660,8 +949,84 @@ impl PreDecodeCache {
             by_source: HashMap::new(),
             order: VecDeque::new(),
             by_item_key: HashMap::new(),
+            inflight: HashMap::new(),
             max_entries,
             next_gen: 0,
+            next_flight_id: 0,
+        }
+    }
+
+    /// Return waiters for any unwaited in-flight uncached keys without claiming new ones, or
+    /// atomically claim remaining unwaited uncached keys (up to `max_entries`) as one leader.
+    fn begin_or_wait(
+        &mut self,
+        source_keys: &[Option<[u8; 32]>],
+        waited_keys: &HashSet<[u8; 32]>,
+    ) -> InflightOutcome {
+        let mut waiters: Vec<InflightEntry> = Vec::new();
+        let mut seen_flights: HashSet<u64> = HashSet::new();
+        let mut awaited_keys: Vec<[u8; 32]> = Vec::new();
+        let mut uncached: Vec<[u8; 32]> = Vec::new();
+        for key in source_keys.iter().flatten().copied() {
+            if self.by_source.contains_key(&key) || waited_keys.contains(&key) {
+                continue;
+            }
+            if let Some(entry) = self.inflight.get(&key) {
+                if seen_flights.insert(entry.flight_id) {
+                    waiters.push(entry.clone());
+                }
+                awaited_keys.push(key);
+            } else if waiters.is_empty() {
+                uncached.push(key);
+            }
+        }
+        if !waiters.is_empty() {
+            return InflightOutcome::Wait {
+                waiters,
+                keys: awaited_keys,
+            };
+        }
+        if uncached.is_empty() {
+            return InflightOutcome::Proceed;
+        }
+        if uncached.len() > 1 {
+            uncached.sort_unstable();
+            uncached.dedup();
+        }
+        let available = self.max_entries.saturating_sub(self.inflight.len());
+        if available == 0 {
+            return InflightOutcome::Proceed;
+        }
+        uncached.truncate(available);
+        let flight_id = self.next_flight_id;
+        self.next_flight_id = self.next_flight_id.wrapping_add(1);
+        let (done_tx, done_rx) = watch::channel(false);
+        for &key in &uncached {
+            self.inflight.insert(
+                key,
+                InflightEntry {
+                    flight_id,
+                    done_rx: done_rx.clone(),
+                },
+            );
+        }
+        InflightOutcome::Leader {
+            flight_id,
+            keys: uncached,
+            done_tx,
+        }
+    }
+
+    /// Remove `keys` from `inflight` if they are still owned by `flight_id`.
+    fn release_inflight(&mut self, flight_id: u64, keys: &[[u8; 32]]) {
+        for key in keys {
+            if self
+                .inflight
+                .get(key)
+                .is_some_and(|entry| entry.flight_id == flight_id)
+            {
+                self.inflight.remove(key);
+            }
         }
     }
 
@@ -753,11 +1118,8 @@ impl PreDecodeCache {
     }
 }
 
-/// Remote URLs (`http:`/`https:`) return `None` because their bytes may change remotely.
-fn compute_source_key(modality: EncoderModality, item: &EncoderMediaItem) -> Option<[u8; 32]> {
-    if modality != EncoderModality::Image {
-        return None;
-    }
+/// Classify an inline `data:` item's detail hint; remote URLs or unknown hints return `None`.
+fn inline_detail_tag(item: &EncoderMediaItem) -> Option<u8> {
     if !item
         .url
         .as_bytes()
@@ -766,19 +1128,60 @@ fn compute_source_key(modality: EncoderModality, item: &EncoderMediaItem) -> Opt
     {
         return None;
     }
+    match item.detail.as_deref() {
+        None | Some("") => Some(0u8),
+        Some(d) if d.eq_ignore_ascii_case("auto") || d.eq_ignore_ascii_case("default") => Some(1u8),
+        Some(d) if d.eq_ignore_ascii_case("low") => Some(2u8),
+        Some(d) if d.eq_ignore_ascii_case("high") => Some(3u8),
+        Some(_) => None,
+    }
+}
+
+/// Remote URLs (`http:`/`https:`) return `None` because their bytes may change remotely.
+fn compute_source_key(modality: EncoderModality, item: &EncoderMediaItem) -> Option<[u8; 32]> {
+    if modality != EncoderModality::Image {
+        return None;
+    }
+    let detail_tag = inline_detail_tag(item)?;
     let mut hasher = blake3::Hasher::new();
     hasher.update(b"smg-epd-src-v1\0");
     hasher.update(modality.as_str().as_bytes());
-    let detail_tag = match item.detail.as_deref() {
-        None | Some("") => 0u8,
-        Some(d) if d.eq_ignore_ascii_case("auto") || d.eq_ignore_ascii_case("default") => 1u8,
-        Some(d) if d.eq_ignore_ascii_case("low") => 2u8,
-        Some(d) if d.eq_ignore_ascii_case("high") => 3u8,
-        Some(_) => return None,
-    };
     hasher.update(&[detail_tag]);
     hasher.update(&(item.url.len() as u64).to_le_bytes());
     hasher.update(item.url.as_bytes());
+    Some(*hasher.finalize().as_bytes())
+}
+
+/// Validate inline video eligibility up front so mixed inline/remote requests avoid hashing bytes.
+fn new_video_flight_hasher(
+    modality: EncoderModality,
+    items: &[EncoderMediaItem],
+) -> Option<blake3::Hasher> {
+    if modality != EncoderModality::Video
+        || items.is_empty()
+        || items.iter().any(|item| inline_detail_tag(item).is_none())
+    {
+        return None;
+    }
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"smg-epd-video-sf-v1\0");
+    hasher.update(&(items.len() as u64).to_le_bytes());
+    Some(hasher)
+}
+
+/// Hash all inline video items and detail hints in prompt order into one ephemeral singleflight key.
+#[cfg(test)]
+fn compute_video_flight_key(
+    modality: EncoderModality,
+    items: &[EncoderMediaItem],
+) -> Option<[u8; 32]> {
+    let mut hasher = new_video_flight_hasher(modality, items)?;
+    for item in items {
+        let detail_tag = inline_detail_tag(item)?;
+        hasher.update(&[detail_tag]);
+        hasher.update(&(item.url.len() as u64).to_le_bytes());
+        hasher.update(item.url.as_bytes());
+    }
     Some(*hasher.finalize().as_bytes())
 }
 
@@ -872,6 +1275,35 @@ impl EncoderMemory {
         Ok(())
     }
 
+    /// Transfer up to `bytes` of this reservation into a shared backing guard without changing
+    /// `self.budget.used`, returning `(shared_backing, remaining_private_bytes)`.
+    fn split_shared(&self, bytes: usize) -> (Arc<Self>, usize) {
+        let mut transferred = 0usize;
+        let mut remaining = 0usize;
+        let _ = self
+            .reserved
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |reserved| {
+                transferred = reserved.min(bytes);
+                remaining = reserved - transferred;
+                Some(remaining)
+            });
+        (
+            Arc::new(Self {
+                budget: self.budget.clone(),
+                reserved: AtomicUsize::new(transferred),
+            }),
+            remaining,
+        )
+    }
+
+    /// Release the remaining reservation back to `self.budget.used` immediately.
+    fn release(&self) {
+        let reserved = self.reserved.swap(0, Ordering::Relaxed);
+        if reserved > 0 {
+            self.budget.used.fetch_sub(reserved, Ordering::AcqRel);
+        }
+    }
+
     /// Quarantine the reservation when native release cannot be confirmed.
     fn forget(&self) {
         self.reserved.store(0, Ordering::Relaxed);
@@ -913,8 +1345,9 @@ pub struct EncoderConfig {
     pub model_type: String,
     #[serde(default)]
     pub mm_item_limits: String,
-    /// `Some(0)` means the engine's per-item embedding cache is off, so no pre-decode entry is
-    /// kept; absent or `null` keeps the pre-decode index on.
+    /// Rank-zero per-item embedding cache budget in bytes.
+    /// `Some(0)` disables the pre-decode index; `Some(n > 0)` enables it (including for
+    /// `tp_size > 1`); `None` keeps the legacy default (enabled for `tp_size == 1` only).
     #[serde(default)]
     pub item_cache_bytes: Option<u64>,
     /// Effective per-request image item limit enforced by the worker media pipeline
@@ -990,6 +1423,7 @@ pub struct EncoderRuntime {
     processor: EncoderProcessor,
     owners: Mutex<OwnerLedger>,
     pre_decode_cache: Mutex<PreDecodeCache>,
+    video_inflight: Mutex<VideoInflightLedger>,
     execution: Arc<Semaphore>,
     cpu: Arc<Semaphore>,
     cpu_budget: Arc<CpuBudget>,
@@ -999,6 +1433,7 @@ pub struct EncoderRuntime {
     quarantined: AtomicUsize,
     fatal: Mutex<Option<String>>,
     cancel_grace: Duration,
+    singleflight_wait_cap: Duration,
 }
 
 impl EncoderRuntime {
@@ -1016,6 +1451,23 @@ impl EncoderRuntime {
         native: NativeEncoderLink,
         processor: EncoderProcessor,
         cancel_grace: Duration,
+    ) -> Result<Arc<Self>, Status> {
+        Self::with_timeouts(
+            config,
+            native,
+            processor,
+            cancel_grace,
+            SINGLEFLIGHT_WAIT_CAP,
+        )
+    }
+
+    /// Construct a runtime with explicit post-cancel receipt grace and singleflight wait cap.
+    fn with_timeouts(
+        config: EncoderConfig,
+        native: NativeEncoderLink,
+        processor: EncoderProcessor,
+        cancel_grace: Duration,
+        singleflight_wait_cap: Duration,
     ) -> Result<Arc<Self>, Status> {
         if config.max_active == 0
             || config.max_cpu == 0
@@ -1046,12 +1498,14 @@ impl EncoderRuntime {
             processor,
             owners: Mutex::new(OwnerLedger::default()),
             pre_decode_cache: Mutex::new(PreDecodeCache::new(PRE_DECODE_CACHE_MAX_ENTRIES)),
+            video_inflight: Mutex::new(VideoInflightLedger::new(VIDEO_SINGLEFLIGHT_MAX_ENTRIES)),
             draining: AtomicBool::new(false),
             drain_tx,
             warmup_inflight: AtomicUsize::new(0),
             quarantined: AtomicUsize::new(0),
             fatal: Mutex::new(None),
             cancel_grace,
+            singleflight_wait_cap,
         }))
     }
 
@@ -1250,6 +1704,27 @@ impl EncoderRuntime {
         Ok((owner, modality, trace_headers))
     }
 
+    /// Refund up to `discard_bytes` of `owner`'s queued control charge after dropping discarded
+    /// payload fields while keeping still-retained control fields (`trace_headers`, ids) billed.
+    fn release_queued_control_bytes(&self, owner: &EncodeOwner, discard_bytes: usize) {
+        if discard_bytes == 0 {
+            return;
+        }
+        let mut refunded = 0usize;
+        let _ =
+            owner
+                .queued_control_bytes
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |bytes| {
+                    refunded = bytes.min(discard_bytes);
+                    (refunded > 0).then_some(bytes - refunded)
+                });
+        if refunded > 0 {
+            if let Ok(mut ledger) = self.owners.lock() {
+                ledger.queued_control_bytes = ledger.queued_control_bytes.saturating_sub(refunded);
+            }
+        }
+    }
+
     fn release_queued_control(&self, owner: &EncodeOwner) {
         let bytes = owner.queued_control_bytes.swap(0, Ordering::AcqRel);
         if bytes > 0 {
@@ -1392,6 +1867,10 @@ impl EncoderRuntime {
         Ok(Bytes::from(header))
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal helper carries wire command, trace headers, cancel watch, and singleflight guard"
+    )]
     async fn send_and_await_execute(
         &self,
         rid: &str,
@@ -1399,6 +1878,7 @@ impl EncoderRuntime {
         binary_frame: Option<Bytes>,
         trace_headers: Option<&BTreeMap<String, String>>,
         cancelled: &mut watch::Receiver<bool>,
+        inflight: &mut Option<FlightGuard>,
         owner: &Arc<EncodeOwner>,
     ) -> (PendingReply, bool) {
         let sequence = self.native.next_sequence();
@@ -1406,6 +1886,14 @@ impl EncoderRuntime {
             Ok(header) => header,
             Err(error) => return (Err(error), false),
         };
+        if self.draining.load(Ordering::Acquire) {
+            return (
+                Err(NativeCallError::NotSent(Status::unavailable(
+                    "encoder is draining",
+                ))),
+                false,
+            );
+        }
         let mut timed_out_sent = false;
         let receipt: PendingReply = match self.native.enqueue(sequence, header, binary_frame).await
         {
@@ -1421,6 +1909,7 @@ impl EncoderRuntime {
                     receipt = &mut exec => Ok(receipt),
                     () = wait_cancel(cancelled, owner.deadline) => {
                         self.native.send_cancel(rid).await;
+                        drop(inflight.take());
                         tokio::time::timeout(self.cancel_grace, &mut exec).await
                     }
                 };
@@ -1559,6 +2048,34 @@ impl EncoderRuntime {
         release_control: bool,
         owner: &EncodeOwner,
     ) -> Result<(EncoderArtifact, u64), Status> {
+        self.finish_processor_inner(
+            cpu,
+            modality,
+            items,
+            clone_guard,
+            memory,
+            release_control,
+            &mut None,
+            owner,
+        )
+        .await
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal helper shares post-preprocess cleanup and mid-decode video publication"
+    )]
+    async fn finish_processor_inner(
+        &self,
+        cpu: OwnedSemaphorePermit,
+        modality: EncoderModality,
+        items: Vec<EncoderMediaItem>,
+        clone_guard: Option<Arc<EncoderMemory>>,
+        memory: &Arc<EncoderMemory>,
+        release_control: bool,
+        inflight: &mut Option<FlightGuard>,
+        owner: &EncodeOwner,
+    ) -> Result<(EncoderArtifact, u64), Status> {
         if let Some(status) = Self::status_before_preprocess(owner) {
             return Err(status);
         }
@@ -1578,18 +2095,31 @@ impl EncoderRuntime {
                 .as_millis(),
         )
         .unwrap_or(u64::MAX);
-        if *owner.cancel.borrow() {
-            return Err(Status::cancelled("encoder cancelled after preprocessing"));
-        }
-        if remaining_ms == 0 {
-            return Err(Status::deadline_exceeded(
+        let post_status = if *owner.cancel.borrow() {
+            Some(Status::cancelled("encoder cancelled after preprocessing"))
+        } else if remaining_ms == 0 {
+            Some(Status::deadline_exceeded(
                 "encoder expired after preprocessing",
-            ));
+            ))
+        } else {
+            None
+        };
+        if let Some(status) = post_status {
+            if let Some(FlightGuard::Video(video_guard)) =
+                inflight.take_if(|guard| matches!(guard, FlightGuard::Video(_)))
+            {
+                let _ = video_guard.publish_compact(artifact, memory, false);
+            }
+            return Err(status);
         }
         Ok((artifact, remaining_ms))
     }
 
     /// Acquire `self.cpu`, run `self.processor` on owned `items`, and validate deadline/cancel.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal helper carries cancel watch and singleflight guard alongside processor inputs"
+    )]
     async fn run_processor(
         &self,
         modality: EncoderModality,
@@ -1597,11 +2127,34 @@ impl EncoderRuntime {
         memory: &Arc<EncoderMemory>,
         release_control: bool,
         cancelled: &mut watch::Receiver<bool>,
+        inflight: &mut Option<FlightGuard>,
         owner: &EncodeOwner,
     ) -> Result<(EncoderArtifact, u64), Status> {
         let cpu = self.acquire_cpu_for_preprocess(cancelled, owner).await?;
-        self.finish_processor(cpu, modality, items, None, memory, release_control, owner)
+        if matches!(inflight, Some(FlightGuard::Video(_))) {
+            // Once a video leader enters `self.processor`, keep its claim alive so an in-progress
+            // decode can still publish its shared artifact to waiting followers if only the leader
+            // cancels or expires.
+            self.finish_processor_inner(
+                cpu,
+                modality,
+                items,
+                None,
+                memory,
+                release_control,
+                inflight,
+                owner,
+            )
             .await
+        } else {
+            run_retiring_inflight(
+                self.finish_processor(cpu, modality, items, None, memory, release_control, owner),
+                cancelled,
+                owner.deadline,
+                inflight,
+            )
+            .await
+        }
     }
 
     /// Acquire `self.cpu`, reserve the duplicated payload bytes for `indices` before cloning, and
@@ -1619,6 +2172,7 @@ impl EncoderRuntime {
         memory: &Arc<EncoderMemory>,
         release_control: bool,
         cancelled: &mut watch::Receiver<bool>,
+        inflight: &mut Option<FlightGuard>,
         owner: &EncodeOwner,
     ) -> Result<Option<(EncoderArtifact, u64)>, Status> {
         let cpu = self.acquire_cpu_for_preprocess(cancelled, owner).await?;
@@ -1633,17 +2187,286 @@ impl EncoderRuntime {
             return Ok(None);
         }
         let cloned = indices.iter().map(|&idx| items[idx].clone()).collect();
-        self.finish_processor(
-            cpu,
-            modality,
-            cloned,
-            Some(clone_guard),
-            memory,
-            release_control,
-            owner,
+        run_retiring_inflight(
+            self.finish_processor(
+                cpu,
+                modality,
+                cloned,
+                Some(clone_guard),
+                memory,
+                release_control,
+                owner,
+            ),
+            cancelled,
+            owner.deadline,
+            inflight,
         )
         .await
         .map(Some)
+    }
+
+    /// Await every in-flight leader in `waiters`, bounded by cancellation, request deadline,
+    /// and `wait_deadline`; returns `Ok(false)` when only `wait_deadline` elapsed.
+    async fn wait_for_inflight(
+        waiters: &mut [InflightEntry],
+        cancelled: &mut watch::Receiver<bool>,
+        owner: &EncodeOwner,
+        wait_deadline: Instant,
+    ) -> Result<bool, Status> {
+        let capped = wait_deadline < owner.deadline;
+        let wait_all = async {
+            for waiter in waiters.iter_mut() {
+                let _ = waiter.done_rx.wait_for(|&done| done).await;
+            }
+        };
+        tokio::select! {
+            biased;
+            () = wait_cancel(cancelled, owner.deadline) => {
+                Err(if *owner.cancel.borrow() {
+                    Status::cancelled("encoder cancelled while waiting for in-flight image")
+                } else {
+                    Status::deadline_exceeded("encoder timed out waiting for in-flight image")
+                })
+            }
+            () = tokio::time::sleep_until(wait_deadline), if capped => Ok(false),
+            () = wait_all => Ok(true),
+        }
+    }
+
+    /// Coalesce concurrent requests sharing uncached inline image keys before acquiring
+    /// execution or CPU permits so waiting followers hold neither permits nor keys.
+    async fn acquire_singleflight(
+        self: &Arc<Self>,
+        source_keys: &[Option<[u8; 32]>],
+        cancelled: &mut watch::Receiver<bool>,
+        owner: &EncodeOwner,
+    ) -> Result<Option<InflightGuard>, Status> {
+        let now = Instant::now();
+        let remaining = owner.deadline.saturating_duration_since(now);
+        let wait_deadline = now + self.singleflight_wait_cap.min(remaining / 2);
+        let mut waited_keys: HashSet<[u8; 32]> = HashSet::new();
+        for round in 0..=MAX_SINGLEFLIGHT_WAIT_ROUNDS {
+            if *owner.cancel.borrow() {
+                return Err(Status::cancelled(
+                    "encoder cancelled before singleflight coordination",
+                ));
+            }
+            if self.draining.load(Ordering::Acquire) {
+                return Err(Status::unavailable("encoder is draining"));
+            }
+            if Instant::now() >= owner.deadline {
+                return Err(Status::deadline_exceeded(
+                    "encoder timed out before singleflight coordination",
+                ));
+            }
+            let outcome = {
+                let Ok(mut cache) = self.pre_decode_cache.lock() else {
+                    return Ok(None);
+                };
+                cache.begin_or_wait(source_keys, &waited_keys)
+            };
+            match outcome {
+                InflightOutcome::Proceed => return Ok(None),
+                InflightOutcome::Leader {
+                    flight_id,
+                    keys,
+                    done_tx,
+                } => {
+                    return Ok(Some(InflightGuard {
+                        runtime: self.clone(),
+                        flight_id,
+                        keys,
+                        done_tx,
+                    }));
+                }
+                InflightOutcome::Wait { mut waiters, keys } => {
+                    if round == MAX_SINGLEFLIGHT_WAIT_ROUNDS {
+                        return Ok(None);
+                    }
+                    let waited =
+                        Self::wait_for_inflight(&mut waiters, cancelled, owner, wait_deadline)
+                            .await?;
+                    if *owner.cancel.borrow() {
+                        return Err(Status::cancelled(
+                            "encoder cancelled while waiting for in-flight image",
+                        ));
+                    }
+                    if self.draining.load(Ordering::Acquire) {
+                        return Err(Status::unavailable("encoder is draining"));
+                    }
+                    if !waited {
+                        return Ok(None);
+                    }
+                    waited_keys.extend(keys);
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    /// Hash inline video items in bounded chunks so large payloads yield cooperatively and stop
+    /// promptly on cancel, drain, or deadline expiry on a single-threaded Tokio worker.
+    async fn compute_video_flight_key_cooperative(
+        &self,
+        modality: EncoderModality,
+        items: &[EncoderMediaItem],
+        owner: &EncodeOwner,
+    ) -> Result<Option<[u8; 32]>, Status> {
+        let Some(mut hasher) = new_video_flight_hasher(modality, items) else {
+            return Ok(None);
+        };
+        let mut hashed_since_yield = 0usize;
+        for item in items {
+            let Some(detail_tag) = inline_detail_tag(item) else {
+                return Ok(None);
+            };
+            hasher.update(&[detail_tag]);
+            hasher.update(&(item.url.len() as u64).to_le_bytes());
+            for chunk in item.url.as_bytes().chunks(VIDEO_KEY_HASH_CHUNK_BYTES) {
+                if hashed_since_yield >= VIDEO_KEY_HASH_CHUNK_BYTES {
+                    tokio::task::yield_now().await;
+                    if *owner.cancel.borrow() {
+                        return Err(Status::cancelled(
+                            "encoder cancelled before video singleflight coordination",
+                        ));
+                    }
+                    if self.draining.load(Ordering::Acquire) {
+                        return Err(Status::unavailable("encoder is draining"));
+                    }
+                    if Instant::now() >= owner.deadline {
+                        return Err(Status::deadline_exceeded(
+                            "encoder timed out before video singleflight coordination",
+                        ));
+                    }
+                    hashed_since_yield = 0;
+                }
+                hasher.update(chunk);
+                hashed_since_yield = hashed_since_yield.saturating_add(chunk.len());
+            }
+        }
+        Ok(Some(*hasher.finalize().as_bytes()))
+    }
+
+    /// Coalesce concurrent inline video requests into one ephemeral preprocessing pass before
+    /// acquiring execution or CPU permits, sharing `/dev/shm` via O(1) hard links with zero cache.
+    async fn acquire_video_singleflight(
+        self: &Arc<Self>,
+        key: [u8; 32],
+        cancelled: &mut watch::Receiver<bool>,
+        owner: &EncodeOwner,
+    ) -> Result<VideoFlightRole, Status> {
+        let now = Instant::now();
+        let remaining = owner.deadline.saturating_duration_since(now);
+        let wait_deadline = now + self.singleflight_wait_cap.min(remaining / 2);
+        for round in 0..=MAX_SINGLEFLIGHT_WAIT_ROUNDS {
+            if *owner.cancel.borrow() {
+                return Err(Status::cancelled(
+                    "encoder cancelled before video singleflight coordination",
+                ));
+            }
+            if self.draining.load(Ordering::Acquire) {
+                return Err(Status::unavailable("encoder is draining"));
+            }
+            if Instant::now() >= owner.deadline {
+                return Err(Status::deadline_exceeded(
+                    "encoder timed out before video singleflight coordination",
+                ));
+            }
+            let outcome = {
+                let Ok(mut ledger) = self.video_inflight.lock() else {
+                    return Ok(VideoFlightRole::Fallback);
+                };
+                ledger.begin_or_wait(key)
+            };
+            let mut state_rx = match outcome {
+                VideoInflightOutcome::Leader {
+                    flight_id,
+                    state_tx,
+                } => {
+                    return Ok(VideoFlightRole::Leader(VideoInflightGuard {
+                        runtime: self.clone(),
+                        flight_id,
+                        key: Some(key),
+                        state_tx,
+                    }));
+                }
+                VideoInflightOutcome::Fallback => return Ok(VideoFlightRole::Fallback),
+                VideoInflightOutcome::Wait(_) if round == MAX_SINGLEFLIGHT_WAIT_ROUNDS => {
+                    return Ok(VideoFlightRole::Fallback);
+                }
+                VideoInflightOutcome::Wait(rx) => rx,
+            };
+            if Instant::now() >= wait_deadline {
+                return Ok(VideoFlightRole::Fallback);
+            }
+            let capped = wait_deadline < owner.deadline;
+            let state = tokio::select! {
+                biased;
+                () = wait_cancel(cancelled, owner.deadline) => {
+                    return Err(if *owner.cancel.borrow() {
+                        Status::cancelled("encoder cancelled while waiting for in-flight video")
+                    } else {
+                        Status::deadline_exceeded("encoder timed out waiting for in-flight video")
+                    });
+                }
+                () = tokio::time::sleep_until(wait_deadline), if capped => {
+                    VideoFlightState::Fallback
+                }
+                res = state_rx.wait_for(|state| !matches!(state, VideoFlightState::Running)) => {
+                    res.map_or(VideoFlightState::Fallback, |state| state.clone())
+                }
+            };
+            drop(state_rx);
+            if *owner.cancel.borrow() {
+                return Err(Status::cancelled(
+                    "encoder cancelled while waiting for in-flight video",
+                ));
+            }
+            if self.draining.load(Ordering::Acquire) {
+                return Err(Status::unavailable("encoder is draining"));
+            }
+            if Instant::now() >= owner.deadline {
+                return Err(Status::deadline_exceeded(
+                    "encoder timed out waiting for in-flight video",
+                ));
+            }
+            let shared = match state {
+                VideoFlightState::Ready(shared) => shared,
+                VideoFlightState::Retry => continue,
+                VideoFlightState::Running | VideoFlightState::Fallback => {
+                    return Ok(VideoFlightRole::Fallback);
+                }
+            };
+            let (shm_name, shm_guard) = match &shared.shm_anchor {
+                Some(anchor) => match hard_link_shm(anchor) {
+                    Ok((link_name, link_guard)) => (Some(link_name), Some(link_guard)),
+                    Err(error) => {
+                        tracing::debug!(%error, "video singleflight follower hard_link failed; falling back");
+                        return Ok(VideoFlightRole::Fallback);
+                    }
+                },
+                None => (None, None),
+            };
+            let artifact = EncoderArtifact {
+                payload: EncoderPayload::Compact {
+                    batches: shared.batches.to_vec(),
+                    shm_name,
+                    shm_nbytes: shared.shm_nbytes,
+                    shm_guard,
+                    inline_pixels: shared.inline_pixels.clone(),
+                },
+                embedding_tokens: shared.embedding_tokens,
+            };
+            let backing_memory = shared.backing_memory.clone();
+            let private_native_bytes = shared.private_native_bytes;
+            drop(shared);
+            return Ok(VideoFlightRole::Shared(SharedVideoDispatch {
+                artifact,
+                backing_memory,
+                private_native_bytes,
+            }));
+        }
+        Ok(VideoFlightRole::Fallback)
     }
 
     /// Execute one admitted encode request, serving all-hit or partial-hit pre-decode matches
@@ -1662,25 +2485,31 @@ impl EncoderRuntime {
             num_parts,
             part_idx,
             prefill_host,
+            embedding_port,
             item_options: options,
-            ..
+            modality: raw_modality,
         } = request;
+        drop((embedding_port, raw_modality));
         let item_count = raw_items.len();
-        let permit = tokio::select! {
-            biased;
-            () = wait_cancel(&mut cancelled, owner.deadline) => None,
-            permit = self.execution.clone().acquire_owned() => permit.ok(),
-        };
-        if permit.is_none() {
-            let status = if *owner.cancel.borrow() {
-                Status::cancelled("encoder cancelled before execution")
-            } else {
-                Status::deadline_exceeded("encoder timed out waiting for execution slot")
-            };
-            self.fail_before_execute(&rid, &owner, status);
+        if *owner.cancel.borrow() {
+            self.fail_before_execute(
+                &rid,
+                None,
+                &owner,
+                Status::cancelled("encoder cancelled before execution"),
+            );
             return;
         }
-        let items: Vec<EncoderMediaItem> = raw_items
+        if Instant::now() >= owner.deadline {
+            self.fail_before_execute(
+                &rid,
+                None,
+                &owner,
+                Status::deadline_exceeded("encoder timed out waiting for execution slot"),
+            );
+            return;
+        }
+        let mut items: Vec<EncoderMediaItem> = raw_items
             .into_iter()
             .enumerate()
             .map(|(index, url)| {
@@ -1691,10 +2520,13 @@ impl EncoderRuntime {
                 }
             })
             .collect();
+        drop(options);
 
         let can_pre_decode_cache = modality == EncoderModality::Image
-            && self.config.capabilities.tp_size == 1
-            && self.config.item_cache_bytes != Some(0);
+            && self
+                .config
+                .item_cache_bytes
+                .map_or(self.config.capabilities.tp_size == 1, |bytes| bytes > 0);
         let source_keys: Vec<Option<[u8; 32]>> = if can_pre_decode_cache {
             items
                 .iter()
@@ -1703,6 +2535,69 @@ impl EncoderRuntime {
         } else {
             Vec::new()
         };
+        let all_keys_cacheable = can_pre_decode_cache
+            && !source_keys.is_empty()
+            && source_keys.iter().all(Option::is_some);
+        let mut shared_video: Option<SharedVideoDispatch> = None;
+        let mut inflight = if all_keys_cacheable {
+            match self
+                .acquire_singleflight(&source_keys, &mut cancelled, &owner)
+                .await
+            {
+                Ok(guard) => guard.map(FlightGuard::Image),
+                Err(status) => {
+                    self.fail_before_execute(&rid, None, &owner, status);
+                    return;
+                }
+            }
+        } else {
+            match self
+                .compute_video_flight_key_cooperative(modality, &items, &owner)
+                .await
+            {
+                Ok(Some(video_key)) => match self
+                    .acquire_video_singleflight(video_key, &mut cancelled, &owner)
+                    .await
+                {
+                    Ok(VideoFlightRole::Leader(guard)) => Some(FlightGuard::Video(guard)),
+                    Ok(VideoFlightRole::Shared(shared)) => {
+                        let discarded_bytes = items.iter().fold(0usize, |acc, item| {
+                            acc.saturating_add(item.url.len())
+                                .saturating_add(item.detail.as_ref().map_or(0, String::len))
+                        });
+                        items = Vec::new();
+                        self.release_queued_control_bytes(&owner, discarded_bytes);
+                        shared_video = Some(shared);
+                        None
+                    }
+                    Ok(VideoFlightRole::Fallback) => None,
+                    Err(status) => {
+                        self.fail_before_execute(&rid, None, &owner, status);
+                        return;
+                    }
+                },
+                Ok(None) => None,
+                Err(status) => {
+                    self.fail_before_execute(&rid, None, &owner, status);
+                    return;
+                }
+            }
+        };
+        let permit = tokio::select! {
+            biased;
+            () = wait_cancel(&mut cancelled, owner.deadline) => None,
+            permit = self.execution.clone().acquire_owned() => permit.ok(),
+        };
+        if permit.is_none() {
+            drop(shared_video);
+            let status = if *owner.cancel.borrow() {
+                Status::cancelled("encoder cancelled before execution")
+            } else {
+                Status::deadline_exceeded("encoder timed out waiting for execution slot")
+            };
+            self.fail_before_execute(&rid, inflight, &owner, status);
+            return;
+        }
 
         // If Python reports a race eviction (`cache_miss=true`), fall through to the normal decode
         // path under the same owner and permit.
@@ -1741,7 +2636,7 @@ impl EncoderRuntime {
                 } else {
                     Status::deadline_exceeded("encoder expired before cache hit dispatch")
                 };
-                self.fail_before_execute(&rid, &owner, status);
+                self.fail_before_execute(&rid, inflight, &owner, status);
                 return;
             }
             let (receipt, timed_out_sent) = self
@@ -1768,6 +2663,7 @@ impl EncoderRuntime {
                     None,
                     trace_headers.as_ref(),
                     &mut cancelled,
+                    &mut inflight,
                     &owner,
                 )
                 .await;
@@ -1775,7 +2671,7 @@ impl EncoderRuntime {
                 self.evict_cache_miss(&receipt, &hit_keys);
                 if let Some(status) = Self::status_after_cache_miss(&owner) {
                     drop(permit);
-                    self.fail_before_execute(&rid, &owner, status);
+                    self.fail_before_execute(&rid, inflight, &owner, status);
                     return;
                 }
             } else {
@@ -1784,7 +2680,7 @@ impl EncoderRuntime {
                         self.apply_cache_feedback(val, &source_keys, None);
                     }
                 }
-                self.finish_execute(&rid, permit, &owner, receipt, timed_out_sent);
+                self.finish_execute(&rid, permit, inflight, &owner, receipt, timed_out_sent);
                 return;
             }
         } else if self.config.partial_cache_hit
@@ -1792,7 +2688,7 @@ impl EncoderRuntime {
             && !miss_indices.is_empty()
             // Only decode misses speculatively when every item is an inline `data:` URL so a
             // race-eviction fallback can never repeat a remote HTTP/HTTPS download.
-            && source_keys.iter().all(Option::is_some)
+            && all_keys_cacheable
         {
             let miss_memory = self.cpu_memory();
             match self
@@ -1804,6 +2700,7 @@ impl EncoderRuntime {
                     // Keep the queued control charge: `items` stays alive for the cache-miss fallback.
                     false,
                     &mut cancelled,
+                    &mut inflight,
                     &owner,
                 )
                 .await
@@ -1867,6 +2764,7 @@ impl EncoderRuntime {
                                     inline_pixels,
                                     trace_headers.as_ref(),
                                     &mut cancelled,
+                                    &mut inflight,
                                     &owner,
                                 )
                                 .await;
@@ -1876,7 +2774,7 @@ impl EncoderRuntime {
                                 self.evict_cache_miss(&receipt, &hit_keys);
                                 if let Some(status) = Self::status_after_cache_miss(&owner) {
                                     drop(permit);
-                                    self.fail_before_execute(&rid, &owner, status);
+                                    self.fail_before_execute(&rid, inflight, &owner, status);
                                     return;
                                 }
                             } else {
@@ -1894,7 +2792,14 @@ impl EncoderRuntime {
                                     miss_memory.forget();
                                 }
                                 drop(miss_memory);
-                                self.finish_execute(&rid, permit, &owner, receipt, timed_out_sent);
+                                self.finish_execute(
+                                    &rid,
+                                    permit,
+                                    inflight,
+                                    &owner,
+                                    receipt,
+                                    timed_out_sent,
+                                );
                                 return;
                             }
                         } else {
@@ -1913,31 +2818,104 @@ impl EncoderRuntime {
                     drop(miss_memory);
                     if let Some(status) = Self::status_before_preprocess(&owner) {
                         drop(permit);
-                        self.fail_before_execute(&rid, &owner, status);
+                        self.fail_before_execute(&rid, inflight, &owner, status);
                         return;
                     }
                 }
                 Err(error) => {
                     drop(miss_memory);
                     drop(permit);
-                    self.fail_before_execute(&rid, &owner, error);
+                    self.fail_before_execute(&rid, inflight, &owner, error);
                     return;
                 }
             }
         }
 
-        let memory = self.cpu_memory();
-        let (artifact, remaining_ms) = match self
-            .run_processor(modality, items, &memory, true, &mut cancelled, &owner)
-            .await
-        {
-            Ok(ready) => ready,
-            Err(error) => {
-                drop(memory);
+        let (memory, backing_memory, artifact, remaining_ms) = if let Some(shared) = shared_video {
+            drop(items);
+            let remaining_ms = u64::try_from(
+                owner
+                    .deadline
+                    .saturating_duration_since(Instant::now())
+                    .as_millis(),
+            )
+            .unwrap_or(u64::MAX);
+            let abort_status = if *owner.cancel.borrow() {
+                Some(Status::cancelled("encoder cancelled before video dispatch"))
+            } else if self.draining.load(Ordering::Acquire) {
+                Some(Status::unavailable("encoder is draining"))
+            } else if remaining_ms == 0 {
+                Some(Status::deadline_exceeded(
+                    "encoder expired before video dispatch",
+                ))
+            } else {
+                None
+            };
+            if let Some(status) = abort_status {
+                drop(shared);
                 drop(permit);
-                self.fail_before_execute(&rid, &owner, error);
+                self.fail_before_execute(&rid, inflight, &owner, status);
                 return;
             }
+            let memory = self.cpu_memory();
+            if let Err(status) = memory.reserve(shared.private_native_bytes) {
+                drop(shared);
+                drop(memory);
+                drop(permit);
+                self.fail_before_execute(&rid, inflight, &owner, status);
+                return;
+            }
+            owner.running.store(true, Ordering::Release);
+            self.release_queued_control(&owner);
+            (
+                memory,
+                Some(shared.backing_memory),
+                shared.artifact,
+                remaining_ms,
+            )
+        } else {
+            let memory = self.cpu_memory();
+            let (mut artifact, remaining_ms) = match self
+                .run_processor(
+                    modality,
+                    items,
+                    &memory,
+                    true,
+                    &mut cancelled,
+                    &mut inflight,
+                    &owner,
+                )
+                .await
+            {
+                Ok(ready) => ready,
+                Err(error) => {
+                    if !matches!(
+                        error.code(),
+                        tonic::Code::Cancelled | tonic::Code::DeadlineExceeded
+                    ) {
+                        if let Some(FlightGuard::Video(video_guard)) =
+                            inflight.take_if(|guard| matches!(guard, FlightGuard::Video(_)))
+                        {
+                            video_guard.fail_fallback();
+                        }
+                    }
+                    drop(memory);
+                    drop(permit);
+                    self.fail_before_execute(&rid, inflight, &owner, error);
+                    return;
+                }
+            };
+            let backing_memory = if let Some(FlightGuard::Video(video_guard)) =
+                inflight.take_if(|guard| matches!(guard, FlightGuard::Video(_)))
+            {
+                let (leader_artifact, backing) =
+                    video_guard.publish_compact(artifact, &memory, true);
+                artifact = leader_artifact;
+                backing
+            } else {
+                None
+            };
+            (memory, backing_memory, artifact, remaining_ms)
         };
 
         let mut command = serde_json::json!({
@@ -1983,6 +2961,7 @@ impl EncoderRuntime {
                 binary_frame,
                 trace_headers.as_ref(),
                 &mut cancelled,
+                &mut inflight,
                 &owner,
             )
             .await;
@@ -1994,16 +2973,27 @@ impl EncoderRuntime {
         drop(shm_guard);
         if !Self::safely_released(&receipt) {
             memory.forget();
+            if let Some(backing) = backing_memory.as_ref() {
+                backing.forget();
+            }
         }
         drop(memory);
-        self.finish_execute(&rid, permit, &owner, receipt, timed_out_sent);
+        drop(backing_memory);
+        self.finish_execute(&rid, permit, inflight, &owner, receipt, timed_out_sent);
     }
 
-    /// Release admission ownership, publish `error` to the gRPC caller, and then wake Prefill
-    /// facade waiters via `forget` so the gateway sees typed faults before Prefill's cascading
-    /// abort.
-    fn fail_before_execute(&self, rid: &str, owner: &EncodeOwner, error: Status) {
+    /// Release admission ownership and singleflight claims, publish `error` to the gRPC caller,
+    /// and wake Prefill facade waiters via `forget` so the gateway sees typed faults before
+    /// Prefill's cascading abort.
+    fn fail_before_execute(
+        &self,
+        rid: &str,
+        inflight: Option<FlightGuard>,
+        owner: &EncodeOwner,
+        error: Status,
+    ) {
         self.release_owner(rid);
+        drop(inflight);
         owner.result.send_replace(Some(Err(error)));
         self.native.notify_forget(rid);
     }
@@ -2019,6 +3009,7 @@ impl EncoderRuntime {
         &self,
         rid: &str,
         permit: Option<OwnedSemaphorePermit>,
+        inflight: Option<FlightGuard>,
         owner: &Arc<EncodeOwner>,
         receipt: PendingReply,
         timed_out_sent: bool,
@@ -2026,6 +3017,7 @@ impl EncoderRuntime {
         if let Err(NativeCallError::NotSent(error)) = receipt {
             self.release_owner(rid);
             drop(permit);
+            drop(inflight);
             if !timed_out_sent {
                 owner.result.send_replace(Some(Err(error)));
             }
@@ -2071,6 +3063,7 @@ impl EncoderRuntime {
                 permit.forget();
             }
         }
+        drop(inflight);
         if !timed_out_sent {
             owner.result.send_replace(Some(outcome));
         }
@@ -2197,6 +3190,27 @@ async fn wait_cancel(cancel: &mut watch::Receiver<bool>, deadline: Instant) {
         return;
     }
     tokio::select! { _ = cancel.changed() => {}, () = tokio::time::sleep_until(deadline) => {} }
+}
+
+/// Await `work` to completion while retiring `inflight` if cancellation or `deadline` fires first.
+async fn run_retiring_inflight<F, T, G>(
+    work: F,
+    cancelled: &mut watch::Receiver<bool>,
+    deadline: Instant,
+    inflight: &mut Option<G>,
+) -> T
+where
+    F: std::future::Future<Output = T>,
+{
+    let mut work = std::pin::pin!(work);
+    tokio::select! {
+        biased;
+        out = &mut work => out,
+        () = wait_cancel(cancelled, deadline), if inflight.is_some() => {
+            drop(inflight.take());
+            work.await
+        }
+    }
 }
 
 #[derive(Clone)]

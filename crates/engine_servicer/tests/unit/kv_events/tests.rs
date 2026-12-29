@@ -4493,6 +4493,60 @@ async fn every_rank_of_a_quiet_publisher_keeps_its_own_heartbeat() {
     }
 }
 
+/// Grand Central's `has-room` dates a lone rank's estimate by its arrival, for this order.
+#[tokio::test]
+async fn a_lone_ranks_record_leaves_the_relay_on_the_poll_that_reads_it() {
+    /// A load that holds how often it was read.
+    struct Readings(AtomicU64);
+    impl LoadSource for Readings {
+        fn load(&self, _: Option<i32>) -> Option<common::EngineLoad> {
+            let reading = self.0.fetch_add(1, Ordering::Relaxed) + 1;
+            Some(common::EngineLoad {
+                waiting_uncached_tokens: u32::try_from(reading).ok(),
+                ..Default::default()
+            })
+        }
+    }
+
+    let loads = Arc::new(Readings(AtomicU64::new(0)));
+    let read_so_far = || loads.0.load(Ordering::Relaxed);
+    let interval = Duration::from_millis(5);
+    let mut lab = rank_lab(1, 100, [interval; 3]).await;
+    lab.relay
+        .set_load_source(Arc::clone(&loads) as Arc<dyn LoadSource>);
+    lab.relay.start();
+    lab.prime().await;
+    let mut stream = lab.subscribe(0).expect("history");
+    let (mut alone, mut with_events) = (0, 0);
+    for sequence in 1..=20 {
+        let payload = store_payload(1.0, &[sequence as i64 + 1], Some(1));
+        lab.publish(0, sequence, &payload).await;
+        wait_relayed(&lab.relay, sequence + 1).await;
+        // An event batch waits here, and a record is due beside it.
+        tokio::time::sleep(interval * 2).await;
+        for _ in 0..2 {
+            let next = poll_fn(|cx| {
+                let before = read_so_far();
+                let batch = stream.poll_next_unpin(cx);
+                batch.map(|batch| (batch, before))
+            });
+            let (batch, before) = timeout(Duration::from_secs(5), next)
+                .await
+                .expect("a batch in time");
+            let batch = batch.expect("the stream is open").expect("a batch");
+            let reading = record_of(&batch).waiting_uncached_tokens.map(u64::from);
+            assert_eq!(reading, Some(read_so_far()), "the newest reading");
+            assert!(reading > Some(before), "read on this poll");
+            if load_only_marker(&batch) {
+                alone += 1;
+            } else {
+                with_events += 1;
+            }
+        }
+    }
+    assert!(alone > 0 && with_events > 0, "{alone}, {with_events}");
+}
+
 #[tokio::test]
 async fn a_quiet_rank_keeps_its_own_heartbeat_while_another_publishes() {
     let mut lab = rank_lab(

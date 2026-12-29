@@ -309,21 +309,27 @@ async fn replayed_mark_holds_across_load_sourced_catchup_and_multichunk_snapshot
     let mut late = snap_lab.subscribe(0).expect("late snapshot joiner");
     assert_eq!(snap_lab.relay.counts().snapshots_built, 1);
 
+    const MAX_SNAPSHOT_CHUNKS: u32 = 16;
     for (stream, post_cut_replayed) in [(&mut first, false), (&mut late, true)] {
-        let mut chunk_count = 0usize;
+        let mut expected_count = None;
+        let mut chunk_count = 0u32;
         let mut saw_unstamped_chunk = false;
         loop {
             let batch = read(stream).await;
             assert!(!load_only_marker(&batch));
             assert!(!batch.replayed);
             let marker = batch.snapshot.expect("snapshot chunk");
+            let count = *expected_count.get_or_insert(marker.count);
+            assert!((2..=MAX_SNAPSHOT_CHUNKS).contains(&count));
+            assert_eq!(marker.count, count);
+            assert_eq!(marker.index, chunk_count);
             if chunk_count == 0 {
                 assert!(batch.load.is_some());
             } else if batch.load.is_none() {
                 saw_unstamped_chunk = true;
             }
             chunk_count += 1;
-            if marker.index + 1 == marker.count {
+            if chunk_count == count {
                 break;
             }
         }

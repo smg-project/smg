@@ -65,7 +65,7 @@ fn a_matched_models_ring_profile_walks_the_ring_its_caller_lends() {
 
 #[test]
 fn a_shadow_that_reads_the_ring_is_lent_it_beside_a_request_match() {
-    let engine = by_ring(r#""profile":"idle","shadow":"ring""#);
+    let engine = by_ring(r#""profile":"idle","compare":"ring""#);
     let list = pool(2);
     let ring = owned_by(&list[0]);
     list[0].increment_load();
@@ -282,8 +282,8 @@ fn a_ring_by_the_routing_key_and_one_by_heads_are_each_stated_their_own_place() 
 fn a_shadow_whose_ring_places_by_the_routing_key_is_lent_it_beside_a_request_match() {
     let mut document = by_key_ring("idle");
     document.bindings[0].profile = Some("idle".into());
-    document.bindings[0].shadow = serde_json::from_str(r#""ring""#).ok();
-    assert!(document.bindings[0].shadow.is_some());
+    document.bindings[0].compare = serde_json::from_str(r#""ring""#).ok();
+    assert!(document.bindings[0].compare.is_some());
     let engine = keyed_by_binding(&document, StageRegistry::builtin());
     let list = pool(2);
     let members = PublishedList::new(Arc::clone(&list));

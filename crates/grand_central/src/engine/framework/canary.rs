@@ -26,7 +26,7 @@ const ROWS_ANOTHER_WAY: &str =
     "a canary profile that reads affinity rows another way than its binding's profile (both must read the same rows: where a `sample` parts them, write `pick: best` on both profiles, or one `sample` on both)";
 const ROWS_BESIDE_A_MATCH: &str = "a canary profile that reads affinity rows of its own in a document that matches by a fact of the request";
 const ROWS_BESIDE_A_SHADOW: &str =
-    "a canary profile that reads affinity rows of its own beside a shadow";
+    "a canary profile that reads affinity rows of its own beside a compare profile";
 const ROWS_ON_A_SIDE: &str =
     "a canary profile that reads affinity rows of its own on a pair's side";
 const RING_OF_ITS_OWN: &str = "a canary profile that reads a hash ring by a place of its own";

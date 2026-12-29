@@ -1461,7 +1461,7 @@ fn scorerless_best_matches_push_alike_with_shadows_canaries_and_filters() {
             r#"{{
                 "apiVersion":"smg.policy/v1",
                 "profiles":{{"live":{{"pick":"random"}},"target":{profile_json}}},
-                "bindings":[{{"match":{{"model":"*"}},"profile":"live","shadow":"target"}}]
+                "bindings":[{{"match":{{"model":"*"}},"profile":"live","compare":"target"}}]
             }}"#
         );
         let shadowed: Engine = serde_json::from_str::<PolicySpec>(&doc)

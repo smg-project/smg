@@ -543,7 +543,7 @@ struct Router {
     cache_boundaries: Vec<usize>,
     cache_index: String,
     cache_threshold: f32,
-    cache_ttl_secs: u64,
+    cache_ttl_secs: Option<u64>,
     cb_failure_threshold: u32,
     cb_success_threshold: u32,
     cb_timeout_duration_secs: u64,
@@ -614,6 +614,7 @@ struct Router {
     history_memory_max_items: usize,
     history_memory_max_responses: usize,
     history_memory_retention_secs: u64,
+    http2_connection_window_bytes: Option<u32>,
     idle_connection_timeout_secs: u64,
     jemalloc_prof_dir: Option<String>,
     job_queue_capacity: usize,
@@ -1617,6 +1618,7 @@ impl Router {
             .max_buffered_request_bytes(self.max_buffered_request_bytes)
             .stream_body_stall_timeout_secs(self.stream_body_stall_timeout_secs)
             .header_read_timeout_secs(self.header_read_timeout_secs)
+            .http2_connection_window_bytes(self.http2_connection_window_bytes)
             .idle_connection_timeout_secs(self.idle_connection_timeout_secs)
             .max_connections(self.max_connections)
             .admin_max_connections(self.admin_max_connections)
@@ -1696,7 +1698,7 @@ impl Router {
         cache_boundaries = vec![],
         cache_index = String::from("tree"),
         cache_threshold = 0.3,
-        cache_ttl_secs = 180,
+        cache_ttl_secs = None,
         cb_failure_threshold = 10,
         cb_success_threshold = 3,
         cb_timeout_duration_secs = 60,
@@ -1763,6 +1765,7 @@ impl Router {
         history_memory_max_items = 100000,
         history_memory_max_responses = 10000,
         history_memory_retention_secs = 86400,
+        http2_connection_window_bytes = None,
         idle_connection_timeout_secs = 90,
         jemalloc_prof_dir = None,
         job_queue_capacity = 1000,
@@ -1951,7 +1954,7 @@ impl Router {
         cache_boundaries: Vec<usize>,
         cache_index: String,
         cache_threshold: f32,
-        cache_ttl_secs: u64,
+        cache_ttl_secs: Option<u64>,
         cb_failure_threshold: u32,
         cb_success_threshold: u32,
         cb_timeout_duration_secs: u64,
@@ -2018,6 +2021,7 @@ impl Router {
         history_memory_max_items: usize,
         history_memory_max_responses: usize,
         history_memory_retention_secs: u64,
+        http2_connection_window_bytes: Option<u32>,
         idle_connection_timeout_secs: u64,
         jemalloc_prof_dir: Option<String>,
         job_queue_capacity: usize,
@@ -2308,6 +2312,7 @@ impl Router {
             history_memory_max_items,
             history_memory_max_responses,
             history_memory_retention_secs,
+            http2_connection_window_bytes,
             idle_connection_timeout_secs,
             jemalloc_prof_dir,
             job_queue_capacity,
