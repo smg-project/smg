@@ -3361,11 +3361,33 @@ mod tests {
         }
 
         buffer_pool::with_pool(&TEST_POOL, || {
+            let unpooled_bf16 = |inputs: &PreprocessedEncoderInputs| -> Vec<u8> {
+                let view = inputs.encoder_input.view();
+                let mut buf = vec![0x11_u8; view.len() * EncoderDtype::BFloat16.element_size()];
+                view.write_into(EncoderDtype::BFloat16, &mut buf).unwrap();
+                buf
+            };
+            let mut pooled_singles = 0usize;
             for (i, img) in pool_imgs.iter().enumerate() {
+                let plan = proc
+                    .image
+                    .plan(img.height() as usize, img.width() as usize)
+                    .unwrap();
+                let expect_one_pass = usize::from(takes_one_pass_wire(plan));
+                let before = one_pass_wire_probe::count();
                 let wire = proc
                     .preprocess_wire(&[img], EncoderDtype::BFloat16)
                     .unwrap()
                     .unwrap();
+                let delta = one_pass_wire_probe::count() - before;
+                assert_eq!(
+                    delta,
+                    expect_one_pass,
+                    "seed={SEED:#x} single={i} {}x{} one-pass probe mismatch",
+                    img.width(),
+                    img.height()
+                );
+                pooled_singles += delta;
                 let two = proc.preprocess(&[img]).unwrap();
                 let ctx = format!("seed={SEED:#x} single={i} {}x{}", img.width(), img.height());
                 assert_same_model_specific(&wire.model_specific, &two.model_specific, &ctx);
@@ -3373,32 +3395,73 @@ mod tests {
                     .encoder_input
                     .into_bytes_as(EncoderDtype::BFloat16)
                     .unwrap();
-                let want = two.encoder_input.write_as(EncoderDtype::BFloat16);
+                let want = unpooled_bf16(&two);
                 assert_same_bytes(&got, &want, &ctx);
                 buffer_pool::recycle(got);
             }
+            assert_eq!(pooled_singles, 20, "seed={SEED:#x} eligible singles count");
 
-            // 16 mixed batches of 1..=8 frames mixing below/above both gates (48 + 16 = 64 cases).
+            // 16 eligible batches of lengths 1..=8 (2 per length) drawn strictly from above-floor
+            // entries; every length >= 2 places a resized pick twice in a row for ReuseBuf::Pooled.
+            const ABOVE_FLOOR: [usize; 8] = [1, 2, 6, 7, 8, 9, 10, 11];
+            const RESIZED_ABOVE: [usize; 5] = [7, 8, 9, 10, 11];
             for b in 0..16_usize {
                 let count = 1 + (b % 8);
-                let batch: Vec<&DynamicImage> = (0..count)
-                    .map(|j| {
-                        let pick = ((next() as usize) + b + j) % 12;
-                        &pool_imgs[pick]
-                    })
-                    .collect();
+                let mut batch: Vec<&DynamicImage> = Vec::with_capacity(count);
+                if count >= 2 {
+                    let pair = RESIZED_ABOVE[b % RESIZED_ABOVE.len()];
+                    batch.push(&pool_imgs[pair]);
+                    batch.push(&pool_imgs[pair]);
+                }
+                while batch.len() < count {
+                    let pick =
+                        ABOVE_FLOOR[((next() as usize) + b + batch.len()) % ABOVE_FLOOR.len()];
+                    batch.push(&pool_imgs[pick]);
+                }
+                let before = one_pass_wire_probe::count();
                 let wire = proc
                     .preprocess_wire(&batch, EncoderDtype::BFloat16)
                     .unwrap()
                     .unwrap();
+                assert_eq!(
+                    one_pass_wire_probe::count() - before,
+                    1,
+                    "seed={SEED:#x} eligible batch={b} len={count} must take one-pass road"
+                );
                 let two = proc.preprocess(&batch).unwrap();
-                let ctx = format!("seed={SEED:#x} batch={b} len={count}");
+                let ctx = format!("seed={SEED:#x} eligible_batch={b} len={count}");
                 assert_same_model_specific(&wire.model_specific, &two.model_specific, &ctx);
                 let got = wire
                     .encoder_input
                     .into_bytes_as(EncoderDtype::BFloat16)
                     .unwrap();
-                let want = two.encoder_input.write_as(EncoderDtype::BFloat16);
+                let want = unpooled_bf16(&two);
+                assert_same_bytes(&got, &want, &ctx);
+                buffer_pool::recycle(got);
+            }
+
+            // 4 explicit fallback-control mixed batches containing a below-floor frame.
+            let controls: [[usize; 2]; 4] = [[7, 0], [8, 3], [9, 4], [10, 5]];
+            for (c, [hi, lo]) in controls.into_iter().enumerate() {
+                let batch = [&pool_imgs[hi], &pool_imgs[lo]];
+                let before = one_pass_wire_probe::count();
+                let wire = proc
+                    .preprocess_wire(&batch, EncoderDtype::BFloat16)
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(
+                    one_pass_wire_probe::count() - before,
+                    0,
+                    "seed={SEED:#x} fallback control={c} must stay on two-pass road"
+                );
+                let two = proc.preprocess(&batch).unwrap();
+                let ctx = format!("seed={SEED:#x} fallback_control={c}");
+                assert_same_model_specific(&wire.model_specific, &two.model_specific, &ctx);
+                let got = wire
+                    .encoder_input
+                    .into_bytes_as(EncoderDtype::BFloat16)
+                    .unwrap();
+                let want = unpooled_bf16(&two);
                 assert_same_bytes(&got, &want, &ctx);
                 buffer_pool::recycle(got);
             }
