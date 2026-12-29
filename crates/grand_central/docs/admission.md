@@ -654,6 +654,9 @@ So a request that runs on past its worker's report is counted no more.
 To bound the work in flight, a load limit reads a `load.` metric beside its `sent.` metric.
 On `single` or `prefill`, `candidate.in_flight` counts that work, and no report clears it.
 
+Right after a spec reload, a new load limit on `candidate.in_flight` does not count requests placed just before it until they are sent or end.
+Until each such request takes its load guard at send or finishes, the new limit can admit one extra request for it.
+
 **A missing report field or fresh signal closes the limits that need it.**
 A failed poll leaves the last sample and its original time intact.
 A load record counts at any age, and a signal's value through its own `max_age_ms`.
