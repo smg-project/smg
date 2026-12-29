@@ -18,6 +18,14 @@ const LIMIT: usize = 1024 * 1024;
 
 /// A gRPC client of the method in front of an app whose chat route is `route`.
 fn client(route: axum::routing::MethodRouter, models: &[&str]) -> Grpc<Router> {
+    client_within(LIMIT, route, models)
+}
+
+fn client_within(
+    limit: usize,
+    route: axum::routing::MethodRouter,
+    models: &[&str],
+) -> Grpc<Router> {
     let workers = WorkerRegistry::new();
     for model in models {
         let worker = BasicWorkerBuilder::new(format!("http://{model}:80"))
@@ -26,7 +34,7 @@ fn client(route: axum::routing::MethodRouter, models: &[&str]) -> Grpc<Router> {
         workers.register(Arc::new(worker)).expect("a new worker");
     }
     let app = Router::new().route("/v1/chat/completions", route);
-    Grpc::new(mount(app, Arc::new(workers), LIMIT))
+    Grpc::new(mount(app, Arc::new(workers), limit))
 }
 
 fn chat(json: impl Into<Bytes>) -> Call<ChatCompletionsRequest> {
@@ -185,29 +193,32 @@ async fn a_message_of_a_stream_is_one_event() {
 
 #[tokio::test]
 async fn a_stream_reads_the_same_wherever_it_is_cut() {
-    const FIRST: &str = "\u{feff}data: 1\n\n";
-    const LAST: &str = "data: {\"error\":\"lost\"}\r\n\r\n";
-    let whole = Bytes::from([FIRST, LAST, "data: 2\n\n"].concat());
-    for one in 0..=whole.len() {
-        for two in one..=whole.len() {
-            let chunks = [
-                whole.slice(..one),
-                whole.slice(one..two),
-                whole.slice(two..),
-            ];
-            let route = post(move || async move {
-                let chunks = stream::iter(chunks).map(Ok::<_, Infallible>);
-                ([(header::CONTENT_TYPE, EVENTS)], Body::from_stream(chunks))
-            });
-            let (_, messages, status) = answer(&mut client(route, &[]), chat("{}")).await;
-            assert_eq!((status.code(), status.message()), (Code::Internal, "lost"));
-            let data: Vec<_> = messages.iter().map(|message| &message.data[..]).collect();
-            // The blank line can end with a CR whose LF comes in the next chunk.
-            assert!(
-                data == [FIRST, LAST].map(str::as_bytes)
-                    || data == [FIRST, &LAST[..LAST.len() - 1]].map(str::as_bytes),
-                "cut at {one} and {two}: {data:?}"
-            );
+    const ERROR: &str = "\u{feff}data: {\"\\u0065rror\":\"lost\"}";
+    let ends = [ERROR, "data: 2"].join("\r\n\r\n");
+    let long = ["data: 1", "data: 22", "data: 333"].join("\r\n\r\n");
+    for (whole, limit, sent, code) in [
+        (ends, LIMIT, vec![ERROR], Code::Internal),
+        (long, 8, vec!["data: 1", "data: 22"], Code::Unavailable),
+    ] {
+        let whole = Bytes::from(whole);
+        for one in 0..=whole.len() {
+            for two in one..=whole.len() {
+                let chunks = [
+                    whole.slice(..one),
+                    whole.slice(one..two),
+                    whole.slice(two..),
+                ];
+                let route = post(move || async move {
+                    let chunks = stream::iter(chunks).map(Ok::<_, Infallible>);
+                    ([(header::CONTENT_TYPE, EVENTS)], Body::from_stream(chunks))
+                });
+                let mut client = client_within(limit, route, &[]);
+                let (_, messages, status) = answer(&mut client, chat("{}")).await;
+                assert_eq!(status.code(), code, "cut at {one} and {two}: {status}");
+                let data = messages.iter().map(|message| message.data.trim_ascii_end());
+                let sent = sent.iter().map(|event| event.as_bytes());
+                assert!(data.eq(sent), "cut at {one} and {two}: {messages:?}");
+            }
         }
     }
 }
@@ -385,6 +396,7 @@ async fn a_stream_ends_with_its_last_event_whatever_its_body_does_then() {
     const LOST: &str = "data: {\"error\":{\"message\":\"lost\"}}\n\n";
     const COMMENT: &str = ": data: [DONE]\n\n";
     const PING: &str = ": ping\n\n";
+    const MARKED: &str = "\u{feff}data: [DONE]\n\n";
     for (events, sent, code) in [
         (&[ONE, DONE, COMMENT, ONE][..], &[ONE, DONE][..], Code::Ok),
         (&[ONE, LOST, DONE], &[ONE, LOST], Code::Internal),
@@ -400,31 +412,15 @@ async fn a_stream_ends_with_its_last_event_whatever_its_body_does_then() {
             Code::Internal,
         ),
         (
-            &["data: 1\r\n\r", "\ndata: [DONE]\r\n\r\n", ONE],
-            &["data: 1\r\n\r", "\ndata: [DONE]\r\n\r\n"],
-            Code::Ok,
-        ),
-        (
             &["data: {\"\\u0065rror\":\"lost\"}\n\n", DONE],
             &["data: {\"\\u0065rror\":\"lost\"}\n\n"],
             Code::Internal,
         ),
-        // A byte order mark counts at the start of a stream alone, behind the gateway's keepalives.
-        (
-            &[PING, "\u{feff}data: {\"error\":\"lost\"}\n\n", DONE],
-            &[PING, "\u{feff}data: {\"error\":\"lost\"}\n\n"],
-            Code::Internal,
-        ),
-        (
-            &["\u{feff}data: [DONE]\n\n", ONE],
-            &["\u{feff}data: [DONE]\n\n"],
-            Code::Ok,
-        ),
-        (
-            &[ONE, "\u{feff}data: [DONE]\n\n", LOST],
-            &[ONE, "\u{feff}data: [DONE]\n\n", LOST],
-            Code::Internal,
-        ),
+        // A byte order mark counts at the very start of the stream alone.
+        (&[MARKED, ONE], &[MARKED], Code::Ok),
+        (&[ONE, MARKED, LOST], &[ONE, MARKED, LOST], Code::Internal),
+        (&[PING, MARKED, LOST], &[PING, MARKED, LOST], Code::Internal),
+        (&["\n", MARKED, LOST], &[MARKED, LOST], Code::Internal),
     ] {
         let whole: &'static str = events.concat().leak();
         for chunks in [events.to_vec(), vec![whole]] {

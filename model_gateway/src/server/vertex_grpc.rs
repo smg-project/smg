@@ -22,7 +22,7 @@ use axum::{
     routing::post,
     Router,
 };
-use bytes::{Bytes, BytesMut};
+use bytes::{Buf, Bytes, BytesMut};
 use futures::{stream, StreamExt};
 use memchr::memmem;
 use openai_protocol::UNKNOWN_MODEL_ID;
@@ -44,8 +44,7 @@ use tower::ServiceExt;
 use tracing::debug;
 
 use crate::{
-    middleware::sse_keepalive::{self, names_event_stream},
-    routers::common::snapshot::WorkerRegistry,
+    middleware::sse_keepalive::names_event_stream, routers::common::snapshot::WorkerRegistry,
 };
 
 const SERVICE: &str = "/google.cloud.aiplatform.v1beta1.PredictionService/{method}";
@@ -332,9 +331,9 @@ impl Events {
         let Some(data) = self.event().await? else {
             return Ok(None);
         };
-        // A worker's stream may begin with a byte order mark, behind keepalives of the gateway.
-        let mark: &[u8] = if self.begun { b"" } else { b"\xef\xbb\xbf" };
-        self.begun |= data != sse_keepalive::COMMENT;
+        // A reader of the stream passes over a byte order mark at its very start alone.
+        let begun = std::mem::replace(&mut self.begun, true);
+        let mark: &[u8] = if begun { b"" } else { b"\xef\xbb\xbf" };
         self.end = end_after(data.strip_prefix(mark).unwrap_or(&data));
         let content_type = self.content_type.clone();
         Ok(Some(HttpBody { content_type, data }))
@@ -343,6 +342,11 @@ impl Events {
     /// The next event with the blank line that ends it, or what a body that ends has left.
     async fn event(&mut self) -> Result<Option<Bytes>, Status> {
         loop {
+            // An event has no empty line in front, nor the LF of a CR that ended the one before.
+            while self.held.starts_with(b"\n") {
+                self.held.advance(1);
+                self.begun = true;
+            }
             let found = find_frame_boundary_from(&self.held, self.searched);
             // A line ending that comes last may begin the blank line, so it does not count yet.
             let length = found.map_or_else(|searched| searched, |(length, _)| length);
@@ -366,8 +370,9 @@ impl Events {
             let chunk = chunk.map_err(|cut| Status::unavailable(cut.to_string()))?;
             // Most events come in a chunk of their own, which goes on as it is.
             let is_event = || {
-                find_frame_boundary_from(&chunk, 0)
-                    .is_ok_and(|(length, blank)| length + blank == chunk.len())
+                let end = find_frame_boundary_from(&chunk, 0);
+                !chunk.starts_with(b"\n")
+                    && end.is_ok_and(|(length, blank)| length + blank == chunk.len())
             };
             if self.held.is_empty() && chunk.len() <= self.limit && is_event() {
                 return Ok(Some(chunk));
