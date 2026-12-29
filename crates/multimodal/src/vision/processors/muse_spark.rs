@@ -2821,15 +2821,27 @@ mod tests {
         let _pool_guard = execution::POOL_TESTS
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let attempts = if any_split && max_workers > 1 { 20 } else { 1 };
+        let attempts = if max_workers > 1 { 20 } else { 1 };
         let mut got = Vec::new();
+        let mut saw_free = max_workers == 1;
+        let mut last_free = max_workers;
         for attempt in 1..=attempts {
-            if any_split && max_workers > 1 {
+            let attempt_free = if max_workers > 1 {
                 let deadline = Instant::now() + Duration::from_secs(5);
-                while execution::free_workers() < 2 && Instant::now() < deadline {
+                loop {
+                    last_free = execution::free_workers();
+                    if last_free >= 2 {
+                        break true;
+                    }
+                    if Instant::now() >= deadline {
+                        break false;
+                    }
                     thread::sleep(Duration::from_millis(1));
                 }
-            }
+            } else {
+                true
+            };
+            saw_free |= attempt_free;
             let before = one_pass_wire_probe::count();
             one_pass_wire_probe::clear_tasks();
             let out = proc
@@ -2861,14 +2873,17 @@ mod tests {
                 want,
                 &ctx,
             );
-            let split_ok = !any_split
-                || max_workers == 1
-                || (got[0].0 > 1
-                    && got
-                        .iter()
-                        .zip(expect_split)
-                        .all(|(&(_, used), &s)| !s || used > 1));
-            if split_ok {
+            let done = if any_split {
+                max_workers == 1
+                    || (got[0].0 > 1
+                        && got
+                            .iter()
+                            .zip(expect_split)
+                            .all(|(&(_, used), &s)| !s || used > 1))
+            } else {
+                attempt_free
+            };
+            if done {
                 break;
             }
             thread::sleep(Duration::from_millis(1));
@@ -2884,6 +2899,10 @@ mod tests {
                 }
             }
         } else {
+            assert!(
+                saw_free,
+                "{label}: <2 free workers after {attempts} attempts (last free={last_free})"
+            );
             for &entry in &got {
                 assert_eq!(entry, (1, 1), "{label}: serial/single-worker: {got:?}");
             }
