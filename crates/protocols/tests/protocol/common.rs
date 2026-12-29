@@ -1,5 +1,19 @@
-use openai_protocol::common::{CompletionTokensDetails, PromptTokenUsageInfo, Usage, UsageInfo};
-use serde::{de, ser, Deserialize, Serialize};
+use openai_protocol::{
+    chat::ChatCompletionRequest,
+    classify::ClassifyRequest,
+    common::{
+        CompletionTokensDetails, GenerationRequest, PromptTokenUsageInfo, SecondSend, Usage,
+        UsageInfo,
+    },
+    completion::CompletionRequest,
+    embedding::EmbeddingRequest,
+    generate::GenerateRequest,
+    messages::{CountMessageTokensRequest, CreateMessageRequest},
+    rerank::RerankRequest,
+    responses::ResponsesRequest,
+};
+use serde::{de, de::DeserializeOwned, ser, Deserialize, Serialize};
+use serde_json::{json, Value};
 
 fn expected_object(entries: &[(&str, String)]) -> String {
     let mut out = String::from("{");
@@ -1531,8 +1545,7 @@ fn tool_and_function_parameters_deserialize_parity_with_serde_value() {
         serde_json::from_str::<Value>(r#"{"$serde_json::private::RawValue":"[]"}"#)
             .is_ok_and(|v| v.is_array());
     let chat_raw = r#"{"model":"m","messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function","function":{"name":"f","parameters":{"$serde_json::private::RawValue":"[]"}}}]}"#;
-    let chat_req: openai_protocol::chat::ChatCompletionRequest =
-        serde_json::from_str(chat_raw).unwrap();
+    let chat_req: ChatCompletionRequest = serde_json::from_str(chat_raw).unwrap();
     if raw_value_enabled {
         assert!(
             validator::Validate::validate(&chat_req).is_err(),
@@ -1540,5 +1553,131 @@ fn tool_and_function_parameters_deserialize_parity_with_serde_value() {
         );
     } else {
         assert!(validator::Validate::validate(&chat_req).is_ok());
+    }
+}
+
+/// What a second send of `body` would do once `more` is written over it.
+#[expect(clippy::expect_used, reason = "test helper")]
+fn second_send<T: DeserializeOwned + GenerationRequest>(body: &Value, more: Value) -> SecondSend {
+    let mut written = body.clone();
+    let fields = written.as_object_mut().expect("an object");
+    fields.extend(more.as_object().expect("an object").clone());
+    let request: T = serde_json::from_value(written).expect("a request");
+    request.second_send()
+}
+
+/// A body whose key is written with an escape reads as the same request, and the name of a field
+/// inside a prompt is no field.
+#[test]
+fn a_request_that_reaches_out_says_so() {
+    let words = "\"mcp_servers\": [{ \"authorization_token\": \"t\" }]";
+    let turns = json!({ "model": "m", "max_tokens": 8,
+        "messages": [{ "role": "user", "content": words }] });
+    let prompt = json!({ "model": "m", "prompt": words });
+    let text = json!({ "model": "m", "text": words });
+    let input = json!({ "model": "m", "input": words });
+    type Asked<'a> = (&'a str, fn(&Value, Value) -> SecondSend, &'a Value);
+    let kinds: [Asked<'_>; 6] = [
+        ("messages", second_send::<CreateMessageRequest>, &turns),
+        ("chat", second_send::<ChatCompletionRequest>, &turns),
+        ("completion", second_send::<CompletionRequest>, &prompt),
+        ("generate", second_send::<GenerateRequest>, &text),
+        ("embedding", second_send::<EmbeddingRequest>, &input),
+        ("classify", second_send::<ClassifyRequest>, &input),
+    ];
+    for (kind, asked, body) in kinds {
+        for harmless in [
+            json!({}),
+            json!({ "kv_transfer_params": null, "web_search_options": null }),
+            json!({ "cache_salt": "tenant-1", "priority": 2, "chat_template": "{{ x }}" }),
+        ] {
+            let answer = asked(body, harmless.clone());
+            assert_eq!(answer, SecondSend::Harmless, "{kind}: {harmless}");
+        }
+        for reaching in [
+            json!({ "mcp_servers": [{ "type": "url", "name": "mail", "url": "https://mcp.example",
+                "authorization_token": "t" }] }),
+            json!({ "kv_transfer_params": { "remote_host": "10.0.0.1" } }),
+            json!({ "ec_transfer_params": { "peer": "10.0.0.1" } }),
+            json!({ "bootstrap_host": "10.0.0.1" }),
+            json!({ "bootstrap_room": 7 }),
+            json!({ "web_search_options": {} }),
+        ] {
+            let answer = asked(body, reaching.clone());
+            assert_eq!(answer, SecondSend::ReachesOut, "{kind}: {reaching}");
+        }
+    }
+
+    let escaped = r#"{ "model": "m", "max_tokens": 8, "messages": [], "mcp_\u0073ervers":
+        [{ "name": "mail", "url": "https://mcp.example" }] }"#;
+    let request: CreateMessageRequest = serde_json::from_str(escaped).unwrap();
+    assert_eq!(request.second_send(), SecondSend::ReachesOut);
+}
+
+#[test]
+fn a_tool_that_the_server_runs_reaches_out() {
+    let turns = json!({ "model": "m", "max_tokens": 8,
+        "messages": [{ "role": "user", "content": "hello" }] });
+    let schema = json!({ "type": "object" });
+    for (more, answer) in [
+        (json!({ "mcp_servers": [] }), SecondSend::Harmless),
+        (
+            json!({ "container": "container_1" }),
+            SecondSend::ReachesOut,
+        ),
+        (
+            json!({ "tools": [{ "name": "f", "input_schema": schema },
+                { "type": "custom", "name": "g", "input_schema": schema }] }),
+            SecondSend::Harmless,
+        ),
+        (
+            json!({ "tools": [{ "name": "f", "input_schema": schema },
+                { "type": "web_search_20250305", "name": "web_search" }] }),
+            SecondSend::ReachesOut,
+        ),
+        (
+            json!({ "tools": [{ "type": "web_fetch_20250910", "name": "web_fetch",
+                "input_schema": schema }] }),
+            SecondSend::ReachesOut,
+        ),
+        (
+            json!({ "tools": [{ "type": "mcp_toolset", "mcp_server_name": "mail" }] }),
+            SecondSend::ReachesOut,
+        ),
+    ] {
+        let asked = second_send::<CreateMessageRequest>(&turns, more.clone());
+        assert_eq!(asked, answer, "{more}");
+    }
+    for (kind, answer) in [
+        ("function", SecondSend::Harmless),
+        ("builtin_function", SecondSend::ReachesOut),
+    ] {
+        let more = json!({ "tools": [{ "type": kind, "function": { "name": "f" } }] });
+        let asked = second_send::<ChatCompletionRequest>(&turns, more);
+        assert_eq!(asked, answer, "{kind}");
+    }
+}
+
+#[test]
+fn a_kind_of_request_that_nobody_judged_says_so() {
+    let input = json!({ "model": "m", "input": "hello" });
+    let turns = json!({ "model": "m", "messages": [{ "role": "user", "content": "hello" }] });
+    let documents = json!({ "model": "m", "query": "q", "documents": ["a"] });
+    let none = json!({});
+    for (answer, expected) in [
+        (
+            second_send::<ResponsesRequest>(&input, none.clone()),
+            SecondSend::Unjudged,
+        ),
+        (
+            second_send::<CountMessageTokensRequest>(&turns, none.clone()),
+            SecondSend::Unjudged,
+        ),
+        (
+            second_send::<RerankRequest>(&documents, none.clone()),
+            SecondSend::Harmless,
+        ),
+    ] {
+        assert_eq!(answer, expected);
     }
 }

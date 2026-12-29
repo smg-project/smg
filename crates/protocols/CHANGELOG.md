@@ -61,6 +61,10 @@ All notable changes to `openai-protocol` are recorded here, newest first.
 
 ### Added
 
+- `GenerationRequest::second_send` says what it would do to send a request to a second server too,
+  as a `SecondSend`: `Harmless`, or `ReachesOut` where the body names an MCP server, a tool that
+  the server runs, a container, or the cache that another server holds for the request. A type that
+  does not implement it answers `Unjudged`.
 - Z.AI profile support for GLM-5.4 (`glm-5.4` / `glm_loop`), matching GLM-5.3-Flash sampling
   defaults, `temperature` in `[0, 1]`, `do_sample` boolean validation, `tool_reference` content
   parts, forced thinking (refusing `thinking.type: disabled`), and three-tier effort mapping
