@@ -8138,6 +8138,8 @@ fn an_idle_eviction_drops_the_rest_of_an_edge_a_later_prompt_left() {
     let cutoff = Tree::next_stamp();
     for _ in 0..16 {
         tree.match_prefix_with_counts("system prompt, other");
+    }
+    for _ in 0..16 {
         tree.match_and_insert_with("system prompt", |_| None);
     }
     tree.match_and_insert("system prompt, other", "w1");
