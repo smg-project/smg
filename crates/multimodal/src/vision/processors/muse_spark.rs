@@ -385,34 +385,18 @@ fn pil_rgb_bytes(image: &DynamicImage) -> (usize, usize, std::borrow::Cow<'_, [u
     }
 }
 
-struct Frame<'a> {
-    data: std::borrow::Cow<'a, [u8]>,
-}
-
 enum ResizedFrame<'a> {
-    Plain(Frame<'a>),
+    Plain(std::borrow::Cow<'a, [u8]>),
     #[cfg(target_arch = "x86_64")]
     Pooled(PooledFrame),
 }
 
-impl<'a> ResizedFrame<'a> {
+impl ResizedFrame<'_> {
     fn as_slice(&self) -> &[u8] {
         match self {
-            Self::Plain(frame) => &frame.data,
+            Self::Plain(data) => data,
             #[cfg(target_arch = "x86_64")]
             Self::Pooled(frame) => &frame.0,
-        }
-    }
-
-    fn into_cow(self) -> std::borrow::Cow<'a, [u8]> {
-        debug_assert!(
-            matches!(self, Self::Plain(_)),
-            "into_cow must not detach a pooled frame"
-        );
-        match self {
-            Self::Plain(frame) => frame.data,
-            #[cfg(target_arch = "x86_64")]
-            Self::Pooled(mut frame) => std::borrow::Cow::Owned(frame.take()),
         }
     }
 }
@@ -426,7 +410,7 @@ fn resized_frame<'a>(
     pooled: bool,
 ) -> Result<ResizedFrame<'a>, TransformError> {
     if width == plan.width && height == plan.height {
-        return Ok(ResizedFrame::Plain(Frame { data }));
+        return Ok(ResizedFrame::Plain(data));
     }
     if !do_resize {
         return Err(TransformError::ShapeError(format!(
@@ -471,9 +455,7 @@ fn resized_frame<'a>(
         plan.width as u32,
         plan.height as u32,
     )?;
-    Ok(ResizedFrame::Plain(Frame {
-        data: std::borrow::Cow::Owned(resized),
-    }))
+    Ok(ResizedFrame::Plain(std::borrow::Cow::Owned(resized)))
 }
 
 /// `out` must hold `grid_h * grid_w * patch_features` bytes: for every patch its temporal slots,
@@ -618,7 +600,7 @@ impl MuseSparkVisionProcessor {
         let mut original = (0u32, 0u32);
         let mut rows_per_group = 0;
         let mut out = PooledFrame(Vec::new());
-        let mut group: Vec<std::borrow::Cow<'a, [u8]>> = Vec::new();
+        let mut group: Vec<ResizedFrame<'a>> = Vec::new();
         let mut written = 0;
         for (index, (width, height, data)) in frames.enumerate() {
             let plan = match plan {
@@ -673,14 +655,14 @@ impl MuseSparkVisionProcessor {
                 slot_count == temporal || index + 1 == count
             } else {
                 let frame = resized_frame(data, width, height, plan, do_resize, false)?;
-                group.push(frame.into_cow());
+                group.push(frame);
                 group.len() == temporal || index + 1 == count
             };
             if last_of_group {
                 let refs: Vec<&[u8]> = if shared.is_some() {
                     slot_bufs[..slot_count].iter().map(Vec::as_slice).collect()
                 } else {
-                    group.iter().map(AsRef::as_ref).collect()
+                    group.iter().map(ResizedFrame::as_slice).collect()
                 };
                 let slice =
                     &mut out.0[written * rows_per_group * features..][..rows_per_group * features];
@@ -3457,14 +3439,6 @@ mod tests {
             let _ = TEST_POOL.trim_if_quiet();
             assert_eq!(TEST_POOL.held(), 0, "private sweep pool must drain to 0");
         });
-    }
-
-    #[cfg(all(debug_assertions, target_arch = "x86_64"))]
-    #[test]
-    #[should_panic(expected = "into_cow must not detach a pooled frame")]
-    fn resized_frame_into_cow_rejects_pooled_variant() {
-        let frame = ResizedFrame::Pooled(PooledFrame(vec![0u8; 16]));
-        let _ = frame.into_cow();
     }
 
     #[test]
