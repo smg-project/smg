@@ -99,9 +99,9 @@ impl TreeHandle for MockTreeHandle {
         &self,
         model_id: &str,
         tree_kind: TreeKind,
-    ) -> Option<Box<dyn Iterator<Item = RepairEntry> + Send>> {
+    ) -> Option<Box<dyn Iterator<Item = AgedRepairEntry> + Send>> {
         let entries = self.streams.get(&(model_id.to_string(), tree_kind))?;
-        Some(Box::new(entries.value().clone().into_iter()))
+        Some(Box::new(entries.value().clone().into_iter().map(unaged)))
     }
 
     fn apply_repair_page(&self, page: &TreeRepairPage) -> usize {
@@ -614,6 +614,12 @@ async fn known_hashes_do_not_trigger_repair() {
     assert!(publishes.is_empty(), "known hash skips repair entirely");
 }
 
+fn unaged(entry: RepairEntry) -> AgedRepairEntry {
+    let (RepairEntry::String { tenants, .. } | RepairEntry::Token { tenants, .. }) = &entry;
+    let idle = vec![0; tenants.len()];
+    (entry, idle)
+}
+
 fn string_entry(path: &str, tenants: &[(&str, u64)]) -> RepairEntry {
     RepairEntry::String {
         path: path.into(),
@@ -670,6 +676,7 @@ async fn repair_entry_and_page_round_trip_through_bincode() {
         entries: entries.clone(),
         next_cursor: Some(vec![1, 2, 3]),
         is_last: false,
+        idle_secs: Vec::new(),
     };
     let bytes = bincode::serialize(&page).unwrap();
     let decoded: TreeRepairPage = bincode::deserialize(&bytes).unwrap();
@@ -684,10 +691,53 @@ async fn repair_entry_and_page_round_trip_through_bincode() {
         entries: tk_entries.clone(),
         next_cursor: None,
         is_last: true,
+        idle_secs: Vec::new(),
     };
     let bytes = bincode::serialize(&tk_page).unwrap();
     let decoded: TreeRepairPage = bincode::deserialize(&bytes).unwrap();
     assert_eq!(decoded, tk_page);
+}
+
+#[test]
+fn a_page_reads_across_gateways_of_which_one_predates_the_idle_seconds() {
+    #[derive(Debug, PartialEq, Serialize, Deserialize)]
+    struct OlderPage {
+        session_id: Uuid,
+        model_id: String,
+        tree_kind: TreeKind,
+        page_index: u32,
+        entries: Vec<RepairEntry>,
+        next_cursor: Option<Vec<u8>>,
+        is_last: bool,
+    }
+    let entries = || vec![string_entry("hello", &[("w1", 7), ("w2", 8)])];
+    let mut page = make_page(
+        Uuid::now_v7(),
+        "m",
+        TreeKind::String,
+        0,
+        entries(),
+        None,
+        true,
+    );
+    page.idle_secs = vec![vec![5, 86_000]];
+    let older = OlderPage {
+        session_id: page.session_id,
+        model_id: "m".into(),
+        tree_kind: TreeKind::String,
+        page_index: 0,
+        entries: entries(),
+        next_cursor: None,
+        is_last: true,
+    };
+
+    let sent = page_bytes(&page);
+    assert_eq!(bincode::deserialize::<TreeRepairPage>(&sent).unwrap(), page);
+    assert_eq!(bincode::deserialize::<OlderPage>(&sent).unwrap(), older);
+
+    let sent = bincode::serialize(&older).unwrap();
+    page.idle_secs.clear();
+    assert_eq!(bincode::deserialize::<TreeRepairPage>(&sent).unwrap(), page);
 }
 
 #[tokio::test]
@@ -705,7 +755,7 @@ async fn paging_drops_entries_above_wire_ceiling() {
     ];
 
     let pager = PagingIter::new(
-        Box::new(entries.into_iter()),
+        Box::new(entries.into_iter().map(unaged)),
         Uuid::now_v7(),
         "m".into(),
         TreeKind::String,
@@ -737,9 +787,15 @@ async fn paging_pages_never_exceed_wire_ceiling() {
         },
         string_entry("small-3", &[("w1", 3)]),
     ];
+    let aged: Vec<AgedRepairEntry> = entries
+        .into_iter()
+        .zip((10..).map(|age| vec![age]))
+        .collect();
+    let mut kept = aged.clone();
+    kept.remove(3);
 
     let pager = PagingIter::new(
-        Box::new(entries.into_iter()),
+        Box::new(aged.into_iter()),
         Uuid::now_v7(),
         "m".into(),
         TreeKind::String,
@@ -756,12 +812,18 @@ async fn paging_pages_never_exceed_wire_ceiling() {
                  ({TREE_REPAIR_PAGE_HARD_CEILING}) — would invoke \
                  multi-chunk path forbidden for tree:page:*",
         );
+        assert_eq!(p.entries.len(), p.idle_secs.len());
     }
+    assert!(pages.len() > 1, "an entry was held back for the next page");
+    let sent = pages
+        .into_iter()
+        .flat_map(|p| p.entries.into_iter().zip(p.idle_secs));
+    assert_eq!(sent.collect::<Vec<_>>(), kept);
 }
 
 #[tokio::test]
 async fn paging_empty_stream_emits_one_is_last_page() {
-    let stream: Box<dyn Iterator<Item = RepairEntry> + Send> = Box::new(std::iter::empty());
+    let stream: Box<dyn Iterator<Item = AgedRepairEntry> + Send> = Box::new(std::iter::empty());
     let pager = PagingIter::new(
         stream,
         Uuid::now_v7(),
@@ -791,7 +853,7 @@ async fn paging_chunks_by_byte_cap_and_marks_last() {
     let total = entries.len();
 
     let pager = PagingIter::new(
-        Box::new(entries.clone().into_iter()),
+        Box::new(entries.clone().into_iter().map(unaged)),
         Uuid::now_v7(),
         "m".into(),
         TreeKind::String,
@@ -830,7 +892,7 @@ async fn paging_oversized_single_entry_still_emits_one_per_page() {
         tenants: vec![(Arc::from("w1"), 0)],
     };
     let pager = PagingIter::new(
-        Box::new(vec![huge].into_iter()),
+        Box::new(vec![huge].into_iter().map(unaged)),
         Uuid::now_v7(),
         "m".into(),
         TreeKind::String,
@@ -855,7 +917,7 @@ async fn paging_cursor_resume_yields_same_total() {
         .collect();
 
     let full: Vec<RepairEntry> = PagingIter::new(
-        Box::new(entries.clone().into_iter()),
+        Box::new(entries.clone().into_iter().map(unaged)),
         Uuid::now_v7(),
         "m".into(),
         TreeKind::String,
@@ -869,7 +931,7 @@ async fn paging_cursor_resume_yields_same_total() {
     assert_eq!(full, entries);
 
     let resumed: Vec<RepairEntry> = PagingIter::new(
-        Box::new(entries.clone().into_iter()),
+        Box::new(entries.clone().into_iter().map(unaged)),
         Uuid::now_v7(),
         "m".into(),
         TreeKind::String,
@@ -893,7 +955,7 @@ async fn paging_cursor_encodes_cumulative_count() {
         })
         .collect();
     let pager = PagingIter::new(
-        Box::new(entries.into_iter()),
+        Box::new(entries.into_iter().map(unaged)),
         Uuid::now_v7(),
         "m".into(),
         TreeKind::String,
@@ -1144,6 +1206,7 @@ fn make_page(
         entries,
         next_cursor: next_cursor.map(|n| bincode::serialize(&n).unwrap()),
         is_last,
+        idle_secs: Vec::new(),
     }
 }
 
@@ -1618,16 +1681,16 @@ struct HeldWalk {
 }
 
 impl Iterator for HeldWalk {
-    type Item = RepairEntry;
+    type Item = AgedRepairEntry;
 
-    fn next(&mut self) -> Option<RepairEntry> {
+    fn next(&mut self) -> Option<AgedRepairEntry> {
         self.gate.waiting.fetch_add(1, Ordering::SeqCst);
         let mut let_go = self.gate.let_go.lock();
         while *let_go <= self.walk {
             self.gate.wake.wait(&mut let_go);
         }
         drop(let_go);
-        self.entries.next()
+        self.entries.next().map(unaged)
     }
 }
 
@@ -1649,7 +1712,7 @@ impl TreeHandle for HeldWalkTree {
         &self,
         _model_id: &str,
         _tree_kind: TreeKind,
-    ) -> Option<Box<dyn Iterator<Item = RepairEntry> + Send>> {
+    ) -> Option<Box<dyn Iterator<Item = AgedRepairEntry> + Send>> {
         let half_page = TREE_REPAIR_PAGE_BYTE_CAP / 2 + 1;
         Some(Box::new(HeldWalk {
             gate: Arc::clone(&self.0),
@@ -1737,12 +1800,12 @@ impl TreeHandle for CountingTree {
         &self,
         _model_id: &str,
         _tree_kind: TreeKind,
-    ) -> Option<Box<dyn Iterator<Item = RepairEntry> + Send>> {
+    ) -> Option<Box<dyn Iterator<Item = AgedRepairEntry> + Send>> {
         let pulled = Arc::clone(&self.pulled);
         let half_page = TREE_REPAIR_PAGE_BYTE_CAP / 2 + 1;
         Some(Box::new((0..self.entries).map(move |_| {
             pulled.fetch_add(1, Ordering::SeqCst);
-            string_entry(&"a".repeat(half_page), &[("w1", 1)])
+            unaged(string_entry(&"a".repeat(half_page), &[("w1", 1)]))
         })))
     }
 
