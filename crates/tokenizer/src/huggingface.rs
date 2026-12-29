@@ -4190,13 +4190,16 @@ impl HuggingFaceTokenizer {
         messages: Cow<'_, [serde_json::Value]>,
         params: ChatTemplateParams,
     ) -> Result<(String, bool)> {
-        self.render_marked_with_controls(messages, params, &[])
+        self.render_marked_with_controls(messages, params, None, &[])
     }
 
+    /// [`Self::render_marked`] with trusted `control_spans` (marked Jinja and GLM), for a caller
+    /// that appends `assistant_prefix` after the render; DeepSeek V4 reads whether one follows.
     fn render_marked_with_controls(
         &self,
         messages: Cow<'_, [serde_json::Value]>,
         params: ChatTemplateParams,
+        assistant_prefix: Option<&str>,
         control_spans: &[ControlSpan],
     ) -> Result<(String, bool)> {
         match self.renderer {
@@ -4215,7 +4218,9 @@ impl HuggingFaceTokenizer {
             | Renderer::DeepseekV41(_) => Err(Error::msg(
                 "the Jinja, GLM, Inkling2, DeepSeek V3.2 and V4.1 renderers render no marked prompt here",
             )),
-            Renderer::DeepseekV4 => apply_deepseek_v4(&messages, &params).map(|m| (m, false)),
+            Renderer::DeepseekV4 => {
+                apply_deepseek_v4(&messages, &params, assistant_prefix.is_some()).map(|m| (m, false))
+            }
         }
     }
 
@@ -4346,13 +4351,13 @@ impl HuggingFaceTokenizer {
         assistant_prefix: Option<&str>,
         control_spans: &[ControlSpan],
     ) -> Result<ChatTemplateOutput> {
-        // DeepSeek V4 closes a trailing assistant with EOS and reports the
-        // header read from the marked render after preprocessing.
+        // DeepSeek V4 closes a trailing assistant with EOS, then writes the header if asked, except
+        // before a prefix in thinking mode, and reports the header read from the marked render.
         let generation_prompt_unless_continued = params.generation_prompt_unless_continued();
         let specials = params.special_tokens.unwrap_or(&self.special_tokens);
         let flash = self.chat_template.glm_flash_marked(&params);
         let (mut marked, continued_final_message) =
-            self.render_marked_with_controls(messages, params, control_spans)?;
+            self.render_marked_with_controls(messages, params, assistant_prefix, control_spans)?;
         let generation_prompt = match self.renderer {
             Renderer::DeepseekV4 => ends_with_generation_header(&marked),
             // The template's header is the flag it rendered under.
@@ -5013,8 +5018,8 @@ fn explicit_thinking_kwarg(params: &ChatTemplateParams) -> Option<bool> {
 /// server (its `tokenizers/deepseek_v4.py`) with the effort read as DeepSeek's
 /// API reads it: thinking is on unless the request says otherwise, and a
 /// thinking prompt carries the `high` effort unless `reasoning_effort` names
-/// another level. A request's JSON schema (`response_format`) is written
-/// after the tools, as DeepSeek's API writes it.
+/// another level. A request's JSON schema (`response_format`) is written after the tools, and the
+/// assistant headers where `deepseek_v4::opens_a_turn` puts them, as DeepSeek's API writes both.
 ///
 /// The thinking mode mirrors the gateway's parser-arming precedence
 /// (`resolve_thinking_pref` in `model_gateway/src/routers/grpc/utils/parsers.rs`),
@@ -5045,6 +5050,7 @@ fn explicit_thinking_kwarg(params: &ChatTemplateParams) -> Option<bool> {
 fn apply_deepseek_v4(
     messages: &[serde_json::Value],
     params: &ChatTemplateParams,
+    appends_prefix: bool,
 ) -> Result<String> {
     // A developer message reaches the encoder as written, as the engine's
     // renderer hands it to its tokenizer wrapper (no developer-to-system
@@ -5105,8 +5111,13 @@ fn apply_deepseek_v4(
         drop_thinking,
         reasoning_effort,
     };
+    // The engine's ending (no header after a final assistant message, none alone) stays under
+    // `add_generation_prompt: false` and before a prefix the gateway appends in thinking mode,
+    // where the header would open the thought around it (the API writes `<think></think>` first).
+    let add_generation_prompt = params.add_generation_prompt
+        && !(appends_prefix && thinking_mode == deepseek_v32::ThinkingMode::Thinking);
     let msgs = owned.map_or(Cow::Borrowed(messages), Cow::Owned);
-    deepseek_v4::render_messages(msgs, thinking_mode, &encode_params)
+    deepseek_v4::render_messages(msgs, thinking_mode, &encode_params, add_generation_prompt)
         .map_err(|e| Error::msg(format!("DeepSeek V4 encode failed: {e}")))
 }
 
