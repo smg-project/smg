@@ -13,6 +13,7 @@ use crate::{
         http_client::LazyHttpClient,
     },
     load::counts::{FailureTotals, PollTotals},
+    test_support::RefusedAddress,
     worker::ProfileOptions,
 };
 
@@ -173,13 +174,6 @@ async fn spawn_page(status: StatusCode, body: &'static str) -> String {
         axum::serve(listener, app).await.expect("serve the page");
     });
     format!("http://{addr}")
-}
-
-async fn closed_address() -> String {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("bind");
-    format!("http://{}", listener.local_addr().expect("an address"))
 }
 
 fn no_table_worker(url: &str) -> Arc<dyn Worker> {
@@ -371,7 +365,8 @@ async fn a_read_over_http_counts_a_report_or_its_failure_by_its_reason() {
     fetch(&counts, &gauge_worker(&refusing)).await;
     let bare = spawn_page(StatusCode::OK, "up 1\n").await;
     fetch(&counts, &gauge_worker(&bare)).await;
-    fetch(&counts, &gauge_worker(&closed_address().await)).await;
+    let held = RefusedAddress::reserve();
+    fetch(&counts, &gauge_worker(&held.http_url())).await;
     let second = worker_on(
         &bare,
         ConnectionMode::Http,
@@ -404,7 +399,8 @@ async fn a_read_over_http_counts_a_report_or_its_failure_by_its_reason() {
 #[tokio::test]
 async fn a_native_read_that_fails_counts_its_reason_once_an_engine() {
     let counts = PollCounts::default();
-    let closed = closed_address().await;
+    let held = RefusedAddress::reserve();
+    let closed = held.http_url();
     fetch(&counts, &gauge_dp_worker(&closed, 1, 2)).await;
     fetch(&counts, &no_table_worker(&closed)).await;
     let ranks = two_ranks(&closed);
