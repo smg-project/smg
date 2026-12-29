@@ -50,7 +50,7 @@ impl NamedWalk<'_> {
     pub(crate) fn entry(&mut self, index: u32) -> AffinityFacts {
         let holder = self.0.find(index, |holder| holder.row);
         holder.map_or_else(AffinityFacts::default, |holder| AffinityFacts {
-            cut: self.1,
+            cut: self.1 & (holder.predicted_blocks > 0),
             ..holder.facts()
         })
     }

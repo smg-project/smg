@@ -654,7 +654,7 @@ pub struct AffinityRows<'a> {
     /// nothing for a naming that stands as made, which every naming of a
     /// host outside this crate is. The in-process engine alone says more.
     pub(crate) cap: Cap,
-    /// As [`AffinityFacts::cut`], for every holder: one read of the record names them.
+    /// As [`AffinityFacts::cut`], for every holder with a prediction: one read of the record names them.
     pub(crate) cut: bool,
 }
 
@@ -797,10 +797,9 @@ impl<'a> AffinityRows<'a> {
         };
         let at = self.holders.partition_point(|holder| holder.row < index);
         let found = &self.holders[at.min(last)];
-        let named = found.row == index;
-        let holder = if named { found } else { &NOBODY };
+        let holder = if found.row == index { found } else { &NOBODY };
         AffinityFacts {
-            cut: named & self.cut,
+            cut: self.cut & (holder.predicted_blocks > 0),
             ..holder.facts()
         }
     }
