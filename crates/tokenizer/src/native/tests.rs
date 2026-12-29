@@ -11545,3 +11545,233 @@ fn chain_walk_splits_window_long_and_edge_keys() {
         "block-words chain walk must keep in_window (not in_window_split): {block_counts:?}"
     );
 }
+
+#[test]
+fn piece_session_added_else_loop_rollback_and_waiting_clear() {
+    use tokenizers::{
+        decoders::byte_level::ByteLevel as HfByteLevelDecoder,
+        models::bpe::{Merges, Vocab, BPE},
+        pre_tokenizers::byte_level::ByteLevel as HfByteLevelPre,
+        AddedToken, Tokenizer as HfTokenizer,
+    };
+
+    let mut vocab = Vocab::default();
+    let mut next_escape = 0x100u32;
+    for b in 0u8..=255 {
+        let ch = if (b'!'..=b'~').contains(&b)
+            || (0xA1..=0xAC).contains(&b)
+            || (0xAE..=0xFF).contains(&b)
+        {
+            char::from(b)
+        } else {
+            let c = char::from_u32(next_escape).unwrap();
+            next_escape += 1;
+            c
+        };
+        if b != 0x7F {
+            vocab.insert(ch.to_string(), u32::from(b));
+        }
+    }
+    vocab.insert("<unk>".to_owned(), 256);
+    vocab.insert("<|sp|>".to_owned(), 257);
+    let mut bpe = BPE::builder()
+        .vocab_and_merges(vocab, Merges::new())
+        .unk_token("<unk>".to_owned())
+        .build()
+        .unwrap();
+    bpe.unk_token = Some("<unk>".to_owned());
+    let mut hf = HfTokenizer::new(bpe);
+    hf.with_pre_tokenizer(Some(HfByteLevelPre::new(false, true, true)));
+    hf.with_decoder(Some(HfByteLevelDecoder::new(false, true, true)));
+    let _ = hf.add_special_tokens([AddedToken::from("<|sp|>", true)]);
+    let mut native = NativeEncoder::from_tokenizer(&hf).unwrap();
+    native.misses_wait = true;
+
+    let declining_seg = "ab cd<|sp|>!!!!!!!!!!!!!!!!!!!!\x7F";
+    let declining_fallback: Vec<u32> = [
+        &[97u32, 98, 32, 99, 100, 257][..],
+        &[33u32; 20][..],
+        &[256u32][..],
+    ]
+    .concat();
+    let cases: [(&str, [&str; 3], Vec<u32>); 3] = [
+        (
+            "first",
+            [declining_seg, "xy", "zw"],
+            [&declining_fallback[..], &[120, 121, 122, 119]].concat(),
+        ),
+        (
+            "middle",
+            ["xy", declining_seg, "zw"],
+            [&[120, 121][..], &declining_fallback[..], &[122, 119]].concat(),
+        ),
+        (
+            "last",
+            ["xy", "zw", declining_seg],
+            [&[120, 121, 122, 119][..], &declining_fallback[..]].concat(),
+        ),
+    ];
+    for (pos, segs, want) in cases {
+        let mut ids = Vec::with_capacity(64);
+        let mut session = native.open_piece_session(64);
+        for seg in segs {
+            let prefix_len = ids.len();
+            if session
+                .encode_into(None, seg, true, false, &mut ids)
+                .is_err()
+            {
+                assert_eq!(
+                    ids.len(),
+                    prefix_len,
+                    "added=true else-loop rollback at {pos} must leave prefix intact"
+                );
+                assert!(
+                    native.thread_piece_cache().borrow().waiting.is_empty(),
+                    "added=true else-loop rollback at {pos} must clear cache.waiting"
+                );
+                ids.extend_from_slice(&declining_fallback);
+            }
+        }
+        assert_eq!(ids, want, "added=true else-loop final ids at {pos}");
+    }
+}
+
+#[test]
+fn piece_session_parallel_branch_preserves_added_and_at_start() {
+    let mut state = 0x5049_4543_4553_4553u64;
+    let shape = sentencepiece_shapes()
+        .into_iter()
+        .find(|s| s.name == "metaspace-first")
+        .expect("metaspace-first shape");
+    let hf = sentencepiece_tokenizer(&shape, &mut state);
+    let native = seeded(&hf);
+
+    let long_plain = "a ".repeat(40_000);
+    let long_added = format!("{}<|strip|> {}", "a ".repeat(20_000), "a ".repeat(20_000));
+    assert!(NativeEncoder::worth_the_pool(&long_plain));
+    assert!(NativeEncoder::worth_the_pool(&long_added));
+    assert!(
+        native.units(&long_plain, true, false).as_slice().len() >= 2,
+        "long_plain must cut into >= 2 units so encode_units takes its parallel branch"
+    );
+    assert!(
+        native.units(&long_added, true, true).as_slice().len() >= 2,
+        "long_added must cut into >= 2 units so encode_units takes its parallel branch"
+    );
+
+    let plain_start = plain_tokenizer(&hf, true);
+    let plain_mid = plain_tokenizer(&hf, false);
+    let ref_long_plain_start = plain_start
+        .encode(long_plain.as_str(), false)
+        .expect("hf plain start")
+        .get_ids()
+        .to_vec();
+    let ref_long_plain_mid = plain_mid
+        .encode(long_plain.as_str(), false)
+        .expect("hf plain mid")
+        .get_ids()
+        .to_vec();
+    assert_ne!(
+        ref_long_plain_start, ref_long_plain_mid,
+        "metaspace-first must distinguish at_start=true from at_start=false"
+    );
+    let ref_long_added_true = hf
+        .encode(long_added.as_str(), false)
+        .expect("hf added true")
+        .get_ids()
+        .to_vec();
+    let ref_long_added_false = plain_mid
+        .encode(long_added.as_str(), false)
+        .expect("hf added false")
+        .get_ids()
+        .to_vec();
+    assert_ne!(
+        ref_long_added_true, ref_long_added_false,
+        "<|strip|> must split when added=true and stay literal text when added=false"
+    );
+
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(4)
+        .build()
+        .expect("4-thread pool");
+    pool.install(|| {
+        for (label, text, added, at_start, want) in [
+            (
+                "long_plain_at_start",
+                long_plain.as_str(),
+                false,
+                true,
+                &ref_long_plain_start,
+            ),
+            (
+                "long_plain_mid",
+                long_plain.as_str(),
+                false,
+                false,
+                &ref_long_plain_mid,
+            ),
+            (
+                "long_added_true",
+                long_added.as_str(),
+                true,
+                true,
+                &ref_long_added_true,
+            ),
+            (
+                "long_added_false",
+                long_added.as_str(),
+                false,
+                false,
+                &ref_long_added_false,
+            ),
+        ] {
+            let mut ids = Vec::new();
+            let mut session = native.open_piece_session(text.len() + 4);
+            session
+                .encode_into(Some(hf.get_model()), "hi", false, false, &mut ids)
+                .expect("warm cache borrow before parallel handoff");
+            let prefix = ids.len();
+            session
+                .encode_into(Some(hf.get_model()), text, added, at_start, &mut ids)
+                .expect("parallel encode_into");
+            assert_eq!(&ids[prefix..], want.as_slice(), "parallel {label}");
+        }
+    });
+
+    let short = "hello <|strip|> world";
+    for (label, added, at_start, want) in [
+        (
+            "short_added_start",
+            true,
+            true,
+            hf.encode(short, false).expect("hf").get_ids().to_vec(),
+        ),
+        (
+            "short_plain_start",
+            false,
+            true,
+            plain_start
+                .encode(short, false)
+                .expect("hf")
+                .get_ids()
+                .to_vec(),
+        ),
+        (
+            "short_plain_mid",
+            false,
+            false,
+            plain_mid
+                .encode(short, false)
+                .expect("hf")
+                .get_ids()
+                .to_vec(),
+        ),
+    ] {
+        let mut ids = Vec::new();
+        let mut session = native.open_piece_session(short.len());
+        session
+            .encode_into(Some(hf.get_model()), short, added, at_start, &mut ids)
+            .expect("leaf encode_into");
+        assert_eq!(ids, want, "leaf {label}");
+    }
+}

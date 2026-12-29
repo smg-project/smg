@@ -1711,3 +1711,132 @@ fn the_deepseek_renderers_write_the_requests_response_format() {
         }
     }
 }
+
+#[test]
+fn encoder_core_encode_segments_rolls_back_mid_piece_fallback() {
+    use tokenizers::{
+        decoders::byte_level::ByteLevel as HfByteLevelDecoder,
+        models::bpe::{Merges, Vocab, BPE},
+        pre_tokenizers::byte_level::ByteLevel as HfByteLevelPre,
+        AddedToken, Tokenizer as HfTokenizer,
+    };
+
+    use crate::{encoders::PromptSegment, huggingface::EncoderCore, native::NativeEncoder};
+
+    let mut vocab = Vocab::default();
+    let mut next_escape = 0x100u32;
+    for b in 0u8..=255 {
+        let ch = if (b'!'..=b'~').contains(&b)
+            || (0xA1..=0xAC).contains(&b)
+            || (0xAE..=0xFF).contains(&b)
+        {
+            char::from(b)
+        } else {
+            let c = char::from_u32(next_escape).unwrap();
+            next_escape += 1;
+            c
+        };
+        if b != 0x7F {
+            vocab.insert(ch.to_string(), u32::from(b));
+        }
+    }
+    vocab.insert("<unk>".to_owned(), 256);
+    vocab.insert("<|ctl|>".to_owned(), 257);
+    let mut bpe = BPE::builder()
+        .vocab_and_merges(vocab, Merges::new())
+        .unk_token("<unk>".to_owned())
+        .build()
+        .unwrap();
+    bpe.unk_token = Some("<unk>".to_owned());
+    let mut hf = HfTokenizer::new(bpe);
+    hf.with_pre_tokenizer(Some(HfByteLevelPre::new(false, true, true)));
+    hf.with_decoder(Some(HfByteLevelDecoder::new(false, true, true)));
+    let _ = hf.add_special_tokens([AddedToken::from("<|ctl|>", true)]);
+    let native = NativeEncoder::from_tokenizer(&hf).unwrap();
+    let core = EncoderCore::new(hf, Some(native), None, None, None, None);
+    assert!(core.native.is_some(), "fixture must exercise NativeEncoder");
+
+    let cases: [(&str, [PromptSegment; 5], &[u32]); 3] = [
+        (
+            "first",
+            [
+                PromptSegment::text("ok \x7F"),
+                PromptSegment::control("<|ctl|>"),
+                PromptSegment::text("ab"),
+                PromptSegment::control("<|ctl|>"),
+                PromptSegment::text("cd"),
+            ],
+            &[111, 107, 32, 256, 257, 97, 98, 257, 99, 100],
+        ),
+        (
+            "middle",
+            [
+                PromptSegment::text("ab"),
+                PromptSegment::control("<|ctl|>"),
+                PromptSegment::text("ok \x7F"),
+                PromptSegment::control("<|ctl|>"),
+                PromptSegment::text("cd"),
+            ],
+            &[97, 98, 257, 111, 107, 32, 256, 257, 99, 100],
+        ),
+        (
+            "last",
+            [
+                PromptSegment::text("ab"),
+                PromptSegment::control("<|ctl|>"),
+                PromptSegment::text("cd"),
+                PromptSegment::control("<|ctl|>"),
+                PromptSegment::text("ok \x7F"),
+            ],
+            &[97, 98, 257, 99, 100, 257, 111, 107, 32, 256],
+        ),
+    ];
+    for (pos, segs, want) in cases {
+        let got = core.encode_segments(&segs).unwrap();
+        assert_eq!(got, want, "hf encode_segments fallback rollback at {pos}");
+    }
+
+    // Without unk_token, model.tokenize declines 0x7F mid-piece after "ok" writes [111, 107],
+    // exercising EncoderCore::encode_plain's exact prefix rollback at first, middle, and last.
+    let mut vocab_no_unk = Vocab::default();
+    let mut esc = 0x100u32;
+    for b in 0u8..=255 {
+        let ch = if (b'!'..=b'~').contains(&b)
+            || (0xA1..=0xAC).contains(&b)
+            || (0xAE..=0xFF).contains(&b)
+        {
+            char::from(b)
+        } else {
+            let c = char::from_u32(esc).unwrap();
+            esc += 1;
+            c
+        };
+        if b != 0x7F {
+            vocab_no_unk.insert(ch.to_string(), u32::from(b));
+        }
+    }
+    let bpe_no_unk = BPE::builder()
+        .vocab_and_merges(vocab_no_unk, Merges::new())
+        .unk_token("<missing>".to_owned())
+        .build()
+        .unwrap();
+    let mut hf_no_unk = HfTokenizer::new(bpe_no_unk);
+    hf_no_unk.with_pre_tokenizer(Some(HfByteLevelPre::new(false, true, true)));
+    hf_no_unk.with_decoder(Some(HfByteLevelDecoder::new(false, true, true)));
+    let nat_no_unk = NativeEncoder::from_tokenizer(&hf_no_unk).unwrap();
+    let core_no_unk = EncoderCore::new(hf_no_unk, Some(nat_no_unk), None, None, None, None);
+    for (pos, prefix) in [
+        ("first", &[][..]),
+        ("middle", &[97u32, 98][..]),
+        ("last", &[97u32, 98, 99, 100][..]),
+    ] {
+        let mut ids = prefix.to_vec();
+        let mut session = core_no_unk
+            .native
+            .as_ref()
+            .map(|n| n.open_piece_session(32));
+        let err = core_no_unk.encode_plain(session.as_mut(), "ok \x7F", false, &mut ids);
+        assert!(err.is_err(), "hf encode_plain must decline 0x7F at {pos}");
+        assert_eq!(ids, prefix, "hf encode_plain rollback at {pos}");
+    }
+}

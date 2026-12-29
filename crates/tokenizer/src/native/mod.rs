@@ -203,6 +203,94 @@ fn processors() -> usize {
     std::thread::available_parallelism().map_or(usize::MAX, usize::from)
 }
 
+/// Holds one thread-local [`PieceCache`] borrow and `mapped` scratch across a
+/// prompt's segments so piecewise encoding writes directly into the caller's
+/// `ids` buffer without a per-segment `Vec<u32>`, copy, or cache lookup.
+pub(crate) struct PieceSession<'a> {
+    encoder: &'a NativeEncoder,
+    total_bytes: usize,
+    cache: Option<RefMut<'a, PieceCache>>,
+    mapped: String,
+    _inside: Option<Inside<'a>>,
+}
+
+impl PieceSession<'_> {
+    pub(crate) fn encode_into(
+        &mut self,
+        model: Option<&ModelWrapper>,
+        text: &str,
+        added: bool,
+        at_start: bool,
+        ids: &mut Vec<u32>,
+    ) -> Result<(), Fallback> {
+        if text.is_empty() {
+            return Ok(());
+        }
+        if NativeEncoder::worth_the_pool(text) {
+            self.cache = None;
+            let tmp = self
+                .encoder
+                .encode_units(model, text, true, added, false, at_start)?;
+            ids.extend_from_slice(&tmp);
+            return Ok(());
+        }
+        let cache = self
+            .cache
+            .get_or_insert_with(|| self.encoder.piece_cache_for_text(self.total_bytes));
+        let words = text.len() >= WORD_SCAN_MIN_BYTES;
+        let saved = ids.len();
+        let res = if !added && self.encoder.normalizer == Normalizer::None {
+            let marker = self
+                .encoder
+                .chars
+                .as_ref()
+                .is_some_and(|chars| chars.prepends(true, at_start));
+            self.encoder.encode_unit(
+                model,
+                &Segment::Text(text),
+                marker,
+                words,
+                &mut self.mapped,
+                ids,
+                cache,
+            )
+        } else {
+            let gaps = (self.encoder.normalizer != Normalizer::None && !self.encoder.in_form(text))
+                .then(|| self.encoder.normalized_gaps(text, added));
+            let units = match &gaps {
+                Some(gaps) => self.encoder.units_of(gaps, false, added),
+                None => self.encoder.units(text, false, added),
+            };
+            let units = units.as_slice();
+            let mut err = Ok(());
+            for (index, unit) in units.iter().enumerate() {
+                let marker = self.encoder.marker_before(units, index, at_start);
+                if let Err(fb) = self.encoder.encode_unit(
+                    model,
+                    unit,
+                    marker,
+                    words,
+                    &mut self.mapped,
+                    ids,
+                    cache,
+                ) {
+                    err = Err(fb);
+                    break;
+                }
+            }
+            err
+        };
+        if let Err(fb) = res {
+            cache.waiting.clear();
+            ids.truncate(saved);
+            self.cache = None;
+            return Err(fb);
+        }
+        self.encoder.answer_rest(ids, cache);
+        Ok(())
+    }
+}
+
 struct Inside<'a>(&'a AtomicUsize);
 
 impl Drop for Inside<'_> {
@@ -3174,6 +3262,28 @@ impl NativeEncoder {
             false,
             at_start,
         )
+    }
+
+    pub(crate) fn open_piece_session(&self, total_bytes: usize) -> PieceSession<'_> {
+        PieceSession {
+            encoder: self,
+            total_bytes,
+            cache: None,
+            mapped: String::new(),
+            _inside: (total_bytes >= READ_BACK_MIN_BYTES)
+                .then(|| Inside(&self.inside))
+                .inspect(|_| {
+                    let others = self.inside.fetch_add(1, Ordering::Relaxed);
+                    let mut cache = self.piece_cache_for_text(total_bytes);
+                    if others >= self.processors {
+                        if cache.reads_back(Instant::now(), total_bytes) {
+                            cache.packed.read_through();
+                        }
+                    } else {
+                        cache.last_long = None;
+                    }
+                }),
+        }
     }
 
     pub(crate) fn encode_with(
