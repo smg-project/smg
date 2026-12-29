@@ -9,7 +9,7 @@ use crate::{
     document::spec::{Admission, ProfileNames, TenantSpec},
     engine::{
         decision::{ADMISSION_LIMIT, BINDING},
-        framework::admission::{AdmissionResult, LoadLimits},
+        framework::admission::{edges::tests::logged, AdmissionResult, LoadLimits},
         in_process::{made::Made, request::PlaceRequest, task::tests::publish_reports},
     },
 };
@@ -611,6 +611,69 @@ fn a_request_whose_load_limits_read_the_encoders_has_each_new_list_of_theirs_ask
     let (left, _, _) = host.decide(said, &keys, None, &mut placed);
     assert_eq!(declined_under(&left), Some("places"), "{left:?}");
     assert!(encoders_asked(&host), "a request left to its pair");
+}
+
+#[test]
+fn the_next_request_behind_the_last_encoder_warns_once_and_shows_no_worker() {
+    for scheduled in [false, true] {
+        let case = format!("scheduled: {scheduled}");
+        let mut written = json!({ "load_limits": {
+            "prefill": [{ "limit": 100, "metrics": [{ "name": "sent.requests" }] }],
+            "encode": [{ "limit": 4, "metrics": [{ "name": "load.queued" }] }],
+        } });
+        if scheduled {
+            written["scheduler"] = json!({
+                "retry_after_s": { "min": 1, "max": 2 },
+                "queues": [{ "priority": -1, "size": 8, "timeout_ms": 1000 }],
+            });
+        }
+        let mut document = stock();
+        let admission = serde_json::from_value(written).expect("a well-formed admission");
+        document.admissions.insert("batch".to_owned(), admission);
+        document.bindings[0].admission = Some("batch".to_owned());
+        let catalog = StageRegistry::builtin().holding_requests();
+        let spec = AppliedSpec::validate_in(&document, &catalog, &[]);
+        let mut host = Host::under(spec.expect("the document validates"), 2, 2, 1);
+        host.loads = Some(reports(0));
+        let ask = |host: &Host, encoders: &[EncoderFacts]| {
+            let mut placed = EncodePlaced::new();
+            let keys = [Identity::plain("item")];
+            host.decide((encoders, &[1, 1]), &keys, None, &mut placed).0
+        };
+        let counted = |host: &Host| {
+            let mut counted = Vec::new();
+            host.engine
+                .admission_load_limits(|load_limit| counted.push(load_limit.workers));
+            counted
+        };
+        assert!(ask(&host, &[of(1)]).pick().is_some(), "{case}");
+        assert_eq!(counted(&host), [2, 1], "{case}");
+
+        let encoder = Arc::clone(host.lists[2].workers());
+        host.lists[2] = PublishedList::new(Arc::from([]));
+        let said = logged(|| host.engine.sweep(Instant::now()));
+        assert_eq!(
+            said, "",
+            "{case}: another encoder can stand in the next list"
+        );
+        assert_eq!(counted(&host), [2], "{case}: the next list is unasked");
+
+        let said = logged(|| {
+            for _ in 0..2 {
+                assert!(ask(&host, &[]).pick().is_none(), "{case}: no encoder");
+                host.engine.sweep(Instant::now());
+            }
+        });
+        let warned = said.matches("has no list with a worker: it closes nothing");
+        assert_eq!(warned.count(), 1, "{case}: {said}");
+        assert_eq!(said.lines().count(), 1, "{case}: {said}");
+        assert_eq!(counted(&host), [2, 0], "{case}: the list holds no encoder");
+
+        host.lists[2] = PublishedList::new(encoder);
+        let said = logged(|| assert!(ask(&host, &[of(1)]).pick().is_some(), "{case}"));
+        assert_eq!(said.matches("counts a worker again").count(), 1, "{said}");
+        assert_eq!(counted(&host), [2, 1], "{case}");
+    }
 }
 
 fn prefills_asked(host: &Host) -> bool {

@@ -806,15 +806,15 @@ This section is a host's own process.
   Such a turn books no capacity, so its request can go over the load limit.
   Its request has the next list asked, and the others wait.
 
-- **A load limit says nothing between two worker lists.**
-  It writes no warning and shows no row of its gauges until a request brings the next list.
-
 - **The encoders' pool is the exception**, where a load limit reads it.
   With no list, or a list with no worker, the load limit closes nothing, and no ticket takes its turn by it.
   A request with no item needs no encoder: its pair's load limits judge it.
 
 - **A request with an item** is shed there with no endpoint, as at any pool with no worker.
   One that waits on a ticket is shed so at its turn: its pair's load limits give that turn, or its longest wait ends it.
+
+- **A load limit says nothing between two worker lists.**
+  It writes no warning and shows no row of its gauges until a request brings the next list.
 
 - **Across a pushed spec.**
   A ticket that keeps its place stands on the later spec's load limits.

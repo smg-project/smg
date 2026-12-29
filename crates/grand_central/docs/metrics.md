@@ -691,6 +691,9 @@ An SMG gateway does (`InProcess::render_series`), and so does the standalone con
   A worker that joins or leaves ends the pool's list, and the rows go within about a second.
   The next request on the new list brings them back, and no alert on their values fires in between.
 
+- A prefill or decode role whose last worker left has no such request.
+  The gateway refuses each request for that pair ahead of the engine, so the role has no row until a worker joins it and a request follows.
+
 - `smg_policy_admission_tickets_total{admission,band,end}` counts the tickets that ended, each once.
   `end` is `turn`, `waited`, `closed`, `client` or `abandoned`, and `aged` under a queue that ages.
 
@@ -872,7 +875,9 @@ No line says that a worker turns overloaded or has capacity again.
 A gateway under a controller writes none of these lines for a load limit that reads a load report.
 
 Between two worker lists the engine warns of no load limit: the workers that stay can all be ready.
-So a model whose last worker leaves at once gets no warning, and `smg_worker_pool_size` reads 0 for it.
+So a model, or a prefill or decode role, whose last worker leaves at once gets no warning, and `smg_worker_pool_size` reads 0 for it.
+That gauge counts a worker under its primary model alone.
+For a model that is served as a secondary one only, ask `GET /v1/models/{id}`: it answers 404 once no worker serves it.
 
 It warns once for each worker that states no running window under a limit of `load.max_running`, by the worker's name.
 

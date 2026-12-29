@@ -107,3 +107,65 @@ fn a_load_limit_that_warned_says_its_return_once_across_a_list_that_went() {
     assert_eq!(said.lines().count(), 1, "{said}");
     assert_eq!(load_limits_of(engine), [(0.0, 4.0, 1)]);
 }
+
+/// Each role is asked of its own lists, by the early check of a waiting request as by the upkeep.
+#[test]
+fn a_pairs_role_is_silent_between_two_lists_and_warns_once_its_list_counts_no_worker() {
+    let one = json!([{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }]);
+    let presets = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
+    let mut document = admitting(presets, 1, json!({ "prefill": one, "decode": one }));
+    let batch = document.admissions.get_mut("batch").expect("the admission");
+    let scheduler = batch.scheduler.as_mut().expect("a scheduler");
+    scheduler.queues[0].timeout_ms = Some(60_000);
+    let classes = PartnerClasses::number(1, [&[0_u32][..]]);
+    let prefills = |name| PublishedList::new(side(name, WorkerType::Prefill, 1));
+    let decodes = |name| PublishedList::new(side(name, WorkerType::Decode, 1));
+    let workers = |engine| -> Vec<u32> {
+        let rows = load_limits_of(engine);
+        rows.iter().map(|&(_, _, workers)| workers).collect()
+    };
+    for (case, both, stand) in [
+        ("the decodes' list went", false, &[1][..]),
+        ("both lists went", true, &[]),
+    ] {
+        let engine = hosted(&document);
+        let mut lists = [prefills("p1"), decodes("d1")];
+        let ask = |lists: &[PublishedList; 2], priority| {
+            let pair = WorkerLists::Pair(paired(lists, &classes));
+            engine
+                .place(&request(priority, 0, pair))
+                .map(Placement::kept)
+        };
+        let unsent = ask(&lists, -100).expect("room");
+        let waits = ask(&lists, -100).map(drop).err();
+        assert!(
+            matches!(waits, Some(Unplaced::Held(_))),
+            "{case}: {waits:?}"
+        );
+        assert_eq!(workers(engine), [1, 1], "{case}");
+
+        lists[1] = decodes("d2");
+        if both {
+            lists[0] = prefills("p2");
+        }
+        assert!(engine.tickets.any_waits(), "{case}: the early check runs");
+        let sweep = |engine: &InProcess| engine.sweep(Instant::now());
+        for check in [InProcess::recheck, sweep] {
+            assert_eq!(logged(|| check(engine)), "", "{case}");
+            assert_eq!(workers(engine), stand, "{case}");
+        }
+
+        let said = logged(|| drop(ask(&lists, 0).expect("a band that is not held")));
+        assert_eq!(said, "", "{case}: nothing was lost");
+        assert_eq!(workers(engine), [1, 1], "{case}: the next request");
+
+        lists[1] = decodes("d3");
+        lists[1].workers()[0].set_status(WorkerStatus::NotReady);
+        let said = logged(|| drop(ask(&lists, 0)));
+        assert_eq!(said.matches(COUNTS_NONE).count(), 1, "{case}: {said}");
+        assert_eq!(said.lines().count(), 1, "{case}: {said}");
+        assert!(said.contains("role=decode"), "{case}: {said}");
+        assert_eq!(workers(engine), [1, 0], "{case}: its list stands");
+        drop((unsent, waits));
+    }
+}

@@ -330,7 +330,9 @@ impl<'d> Loaded<'_, 'd> {
             if m.load_limits[pool].get().is_some() {
                 continue;
             }
-            if m.workers.is_empty() && !schedules {
+            // Beside a pair, an empty list alone says that the last encoder left.
+            let encoders_left = pool == LoadLimits::ENCODERS && !first.workers.is_empty();
+            if m.workers.is_empty() && !schedules && !encoders_left {
                 let _ = m.load_limits[pool].set((place.0.into(), None));
                 continue;
             }
