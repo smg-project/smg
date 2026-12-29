@@ -24,9 +24,10 @@ use super::super::{index_sink::RowId, IndexSink, KvEventMonitor, OpenRow};
 use crate::{
     kv_events::index_backend::KvIndex,
     policies::{
-        test_support::make_workers, CacheAwareConfig, CacheAwarePolicy, CacheNamespace,
-        LoadBalancingPolicy, SelectWorkerInfo,
+        test_support::make_workers, CacheAwareConfig, CacheAwarePolicy, LoadBalancingPolicy,
+        SelectWorkerInfo,
     },
+    routers::common::cache_namespace::CacheNamespace,
 };
 
 const BLOCK_SIZE: usize = 4;

@@ -10,8 +10,7 @@ use smg_grand_central::{
 };
 use tracing::{debug, info, warn};
 
-use super::lent_trees::LentTrees;
-use crate::routers::common::snapshot::WorkerRegistry;
+use crate::{policies::LentTrees, routers::common::snapshot::WorkerRegistry};
 
 /// `labels` maps exact model IDs to policy preset names; the second argument is the generation.
 pub(crate) type Respec = Box<
@@ -134,5 +133,5 @@ pub(crate) fn cut_mark(model: &str) -> &'static str {
 }
 
 #[cfg(test)]
-#[path = "../../tests/unit/policies/labels/tests.rs"]
+#[path = "../../tests/unit/engine_host/labels/tests.rs"]
 mod tests;

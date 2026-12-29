@@ -27,10 +27,11 @@ use super::super::{
 };
 use crate::{
     kv_events::index_backend::KvIndex,
-    policies::{
-        CacheAwareConfig, CacheAwarePolicy, CacheNamespace, LoadBalancingPolicy, SelectWorkerInfo,
+    policies::{CacheAwareConfig, CacheAwarePolicy, LoadBalancingPolicy, SelectWorkerInfo},
+    routers::{
+        common::{cache_namespace::CacheNamespace, snapshot::RoutingPool},
+        grpc::backend_client::BasicWorkerBuilder,
     },
-    routers::{common::snapshot::RoutingPool, grpc::backend_client::BasicWorkerBuilder},
 };
 
 const BLOCK_SIZE: usize = 4;
