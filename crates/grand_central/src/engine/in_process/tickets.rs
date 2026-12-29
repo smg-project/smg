@@ -962,6 +962,10 @@ enum Seek {
     Deferred,
 }
 
+/// What a ticket at its turn says of its request's charge: the spec that charged it, the part
+/// charged as cached, `false` if it states [`UNCHARGED`], and the first charge.
+pub(crate) type TurnCharge = (u64, u32, bool, Charged);
+
 /// A candidate deferred preemption check collected under [`File`] without
 /// consuming [`Seek::Deferred`]; each entry is revalidated and claimed under
 /// [`File`] immediately before executing outside the file lock.
@@ -2715,11 +2719,12 @@ impl Tickets {
         rooms: &impl Rooms,
         now: Instant,
     ) -> Admitted {
-        self.admit_with_aged(asked, room, rooms, now, false).0
+        self.admit_with_aged(asked, room, rooms, now, None).0
     }
 
     /// [`Self::admit`], also returning the removed ticket's booked-turn `(model, aged)` (if any),
     /// ID, and `Paid` record (`Counts::Nothing`) to restore into [`ChargedHere`] on unwind.
+    /// `charge` is that of a request which this ask did not charge, for a ticket filed here.
     #[inline(never)]
     pub(crate) fn admit_with_aged(
         &self,
@@ -2727,12 +2732,12 @@ impl Tickets {
         room: &dyn Room,
         rooms: &impl Rooms,
         now: Instant,
-        uncharged: bool,
+        charge: Option<TurnCharge>,
     ) -> (Admitted, Option<TakenTicket>) {
         if rooms.reads_in_flight() {
-            return self.admit_with_aged_deferred(asked, room, rooms, now, uncharged);
+            return self.admit_with_aged_deferred(asked, room, rooms, now, charge);
         }
-        self.admit_with_aged_inner(asked, room, rooms, now, uncharged)
+        self.admit_with_aged_inner(asked, room, rooms, now, charge)
     }
 
     #[cold]
@@ -2743,11 +2748,11 @@ impl Tickets {
         room: &dyn Room,
         rooms: &impl Rooms,
         now: Instant,
-        uncharged: bool,
+        charge: Option<TurnCharge>,
     ) -> (Admitted, Option<TakenTicket>) {
         let mut payloads = DeferredPayloads::default();
         let _load_defer = LoadDefer::enter(&mut payloads);
-        self.admit_with_aged_inner(asked, room, rooms, now, uncharged)
+        self.admit_with_aged_inner(asked, room, rooms, now, charge)
     }
 
     #[inline(never)]
@@ -2757,7 +2762,7 @@ impl Tickets {
         room: &dyn Room,
         rooms: &impl Rooms,
         now: Instant,
-        uncharged: bool,
+        charge: Option<TurnCharge>,
     ) -> (Admitted, Option<TakenTicket>) {
         #[cfg(test)]
         tests::run_at_the_file();
@@ -3028,12 +3033,19 @@ impl Tickets {
                     || {
                         let under = rooms.number();
                         let (gateway, stated) = (asked.gateway, asked.ticket);
-                        let (word, charged) = if uncharged {
-                            (UNCHARGED, Charged::NONE)
-                        } else {
-                            found::filed_under(gateway, stated, under, asked.minted_under)
+                        let minted = asked.minted_under;
+                        let (under, word, cached, charged) = match charge {
+                            Some((under, cached, true, first)) => (under, minted, cached, first),
+                            Some((under, cached, false, _)) => {
+                                (under, UNCHARGED, cached, Charged::NONE)
+                            }
+                            None => {
+                                let (word, charged) =
+                                    found::filed_under(gateway, stated, under, minted);
+                                (under, word, 0, charged)
+                            }
                         };
-                        (under, word, 0, charged, asked.held_tokens, false)
+                        (under, word, cached, charged, asked.held_tokens, false)
                     },
                     |paid| {
                         (
@@ -3582,7 +3594,7 @@ impl Tickets {
         admission: &str,
         model: &str,
         pools: u8,
-    ) -> Option<(u64, u32, bool, Charged)> {
+    ) -> Option<TurnCharge> {
         let file = self.file.lock();
         let Some(ticket) = file.tickets.get(&id) else {
             return file

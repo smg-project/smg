@@ -17,7 +17,7 @@ use super::{
     overlap, put_out,
     request::{would_refuse_into, Ticket},
     single,
-    tickets::{self, Asked, Tickets},
+    tickets::{self, Asked, Rooms, Tickets},
     with_shadow::Beside,
     Loaded, PoolMembers,
 };
@@ -798,10 +798,14 @@ fn filed<'m>(
     // Under an entry that says an order other than `fifo` the order may
     // choose a ticket at its filing: the ask's own pass, out of line.
     let room = &**load_limits;
-    let uncharged = late.is_some_and(Made::is_uncharged);
+    let uncharged = || {
+        late.filter(|made| made.is_uncharged())
+            .map(|_| (Rooms::number(own.document), 0, false, Charged::NONE))
+    };
+    let charge = late.and_then(|made| made.turned.get()).or_else(uncharged);
     let (admitted, extra) = own
         .tickets
-        .admit_with_aged(&asked, room, own.document, now, uncharged);
+        .admit_with_aged(&asked, room, own.document, now, charge);
     let (turned, taken_paid) = extra.map_or((None, None), |(t, id, p)| (t, Some((id, p))));
     let with_paid = |step, taken_paid| match (taken_paid, step) {
         (Some((id, paid)), Step::Booked(mut b)) => {

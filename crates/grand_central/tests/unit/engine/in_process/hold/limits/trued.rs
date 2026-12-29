@@ -20,7 +20,7 @@ use crate::{
         in_process::tickets::Rooms,
     },
     stages::registry::StageRegistry,
-    tracking::lease::{Outcome, TransportClass},
+    tracking::lease::{Outcome, TransportClass, DISPATCH_TTL},
 };
 
 fn sixty(document: PolicySpec, load_limits: Value, queue_size: u16) -> PolicySpec {
@@ -1390,8 +1390,10 @@ async fn a_nested_placement_in_a_sized_pair_callback_preserves_the_outer_tickets
 
 #[tokio::test]
 async fn a_turn_that_waits_again_is_refunded_once_by_its_next_turn() {
+    use crate::engine::in_process::tickets::tests::at_the_file;
+
     let limits = json!([{ "by": "admission", "tokens_per_minute": 600, "mode": "enforce" }]);
-    for pushed in [false, true] {
+    for (pushed, swept) in [(false, false), (false, true), (true, false), (true, true)] {
         let engine = hosted(&with_limits(1, limits.clone()));
         freeze(engine);
         let members = PublishedList::new(pool(2));
@@ -1423,10 +1425,13 @@ async fn a_turn_that_waits_again_is_refunded_once_by_its_next_turn() {
                 sends.push(send);
             }
         }
+        if swept {
+            at_the_file(move || engine.sweep(Instant::now() + DISPATCH_TTL));
+        }
         let Err(Unplaced::Held(again)) = place(20, Some(ticket)).map(|_| ()) else {
             panic!("the workers took other sends since its turn came");
         };
-        assert_eq!(again.id, ticket.id, "it keeps its ticket");
+        assert_eq!(again.id != ticket.id, swept, "it keeps a ticket on file");
         spent_at(engine, 0, 0, 50.0);
 
         if pushed {
@@ -1435,8 +1440,8 @@ async fn a_turn_that_waits_again_is_refunded_once_by_its_next_turn() {
         }
         drop(sends);
         engine.sweep(Instant::now());
-        assert_eq!(engine.turn(ticket).await, Turn::Now);
-        let mut placed = place(20, Some(ticket)).expect("its second turn came");
+        assert_eq!(engine.turn(again).await, Turn::Now);
+        let mut placed = place(20, Some(again)).expect("its second turn came");
         placed.sent(Side::Single);
         placed.ended(Side::Single, good(5, 5));
         spent_at(engine, 0, 0, 40.0);
