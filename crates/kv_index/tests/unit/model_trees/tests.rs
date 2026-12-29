@@ -260,6 +260,11 @@ fn a_quiet_time_before_a_repair_does_not_age_its_entries() {
 
     pass(2_400);
     assert_eq!(sizes(), (6 + NODE_WEIGHT, 2));
+    let (clock, now) = (trees.stamp_clock(), start + Duration::from_secs(2_400));
+    for kind in [StampKind::String, StampKind::Token] {
+        let oldest = clock.stamp(kind, 600, now);
+        assert_eq!(clock.idle_secs(kind, oldest, now), 601, "{kind:?}");
+    }
     pass(2_500);
     assert_eq!(sizes(), (0, 0));
 }
