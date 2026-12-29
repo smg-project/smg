@@ -1764,3 +1764,98 @@ async fn place_saying_without_fallback_never_runs_host_fallback() {
     assert!(matches!(placed, Err(Unplaced::Shed { .. })));
     assert!(silent(&mut peer));
 }
+
+#[tokio::test(start_paused = true)]
+async fn native_retry_capability_non_native_ignore_departed_sentinel_and_local_recheck() {
+    use crate::engine::{demands::Demands, worker_id};
+
+    // 1. Non-native request ignores `tried_engines` on both unsupported and supported peers.
+    for supports in [false, true] {
+        let mut peer = Peer::with_tried_engines(4, supports);
+        peer.read_hello().await;
+        let host = Host::new(3, &peer);
+        let tried_engines = [worker_id(host.workers[0].as_ref())];
+        let req = PlaceRequest {
+            tried_engines: &tried_engines,
+            ..host.request()
+        };
+        let (frame, asked) = host
+            .asked_beside(&mut peer, &req, pick_of(&[host.rows[1]]), None)
+            .await;
+        assert!(
+            frame.tried_engines.is_empty(),
+            "non-native request must omit tried_engines (supports={supports})"
+        );
+        assert!(asked.by_host().is_none());
+    }
+
+    // 2. Exact-rank-only native retry is refused unsent on unsupported peer.
+    {
+        let mut peer = Peer::with_tried_engines(4, false);
+        peer.read_hello().await;
+        let host = Host::new(3, &peer);
+        let tried = [worker_id(host.workers[0].as_ref())];
+        let req = PlaceRequest {
+            tried: &tried,
+            demands: Demands {
+                native_realtime: true,
+                ..Demands::default()
+            },
+            ..host.request()
+        };
+        let asked = host.ask(&req).await;
+        assert!(
+            matches!(
+                asked.unavailable(),
+                Some(Unavailable::Unsent(Error::OutOfRange("tried_engines")))
+            ),
+            "unsupported peer must reject exact-rank-only native retry unsent: {:?}",
+            asked.unavailable()
+        );
+        assert!(silent(&mut peer));
+    }
+
+    // 3. Departed native retry at attempt 0 sends sentinel 0 in `tried_engines`;
+    //    and `holds` rejects any returned worker in `request.tried`.
+    {
+        let mut peer = Peer::with_tried_engines(4, true);
+        peer.read_hello().await;
+        let host = Host::new(3, &peer);
+        let departed = [WorkerId(0xDEAD_BEEF_CAFE_0099)];
+        let req_departed = PlaceRequest {
+            tried_engines: &departed,
+            demands: Demands {
+                native_realtime: true,
+                ..Demands::default()
+            },
+            ..host.request()
+        };
+        let (frame, _) = host
+            .asked_beside(&mut peer, &req_departed, pick_of(&[host.rows[1]]), None)
+            .await;
+        assert_eq!(
+            frame.tried_engines,
+            vec![0],
+            "departed native retry must preserve retry presence with sentinel 0"
+        );
+        assert_eq!(report(&mut peer).await, released(Reason::Abandoned));
+
+        let tried = [worker_id(host.workers[0].as_ref())];
+        let req_tried = PlaceRequest {
+            request_id: Some("\u{2}"),
+            tried: &tried,
+            demands: Demands {
+                native_realtime: true,
+                ..Demands::default()
+            },
+            ..host.request()
+        };
+        let (_, asked) = host
+            .asked(&mut peer, &req_tried, pick_of(&[host.rows[0]]))
+            .await;
+        let (placed, gave_up) = asked.place_saying_without_fallback(&req_tried);
+        assert_eq!(gave_up, Some(GivenUp::NoTargetHeld));
+        assert!(matches!(placed, Err(Unplaced::Shed { .. })));
+        assert_eq!(report(&mut peer).await, released(Reason::CommitFailed));
+    }
+}

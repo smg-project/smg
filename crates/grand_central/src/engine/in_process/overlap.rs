@@ -5390,7 +5390,6 @@ pub(super) fn decide_hashed_lent<'p, 'h, 'r, A: Again>(
     )
 }
 
-#[cold]
 #[inline(never)]
 #[expect(
     clippy::too_many_arguments,

@@ -725,42 +725,31 @@ fn decide_lent_hard(
     members: &PoolMembers,
     records: &PoolRecords,
     maker: &(impl RequestMaker + ?Sized),
-    made: &Made<'_, '_>,
+    late: Option<&Made<'_, '_>>,
     loads: Option<&Arc<LoadSnapshot>>,
     now: Instant,
     whole: impl WholeDecision,
     lent: Option<Lent<'_>>,
 ) -> Decision {
+    let tried_engines = late.map_or(&[][..], |made| made.request.tried_engines);
     let mut places = HARD_PLACES.take();
     let mut engines = HARD_ENGINES.take();
-    places.clear();
-    for &id in request.facts.tried {
-        if let Some(place) = records.place_of(id) {
-            places.push(place);
-        }
-    }
-    if places.len() > 1 {
-        places.sort_unstable();
-        places.dedup();
-    }
-    engines.clear();
-    for &id in made.request.tried_engines {
-        if let Some(engine) = records.engine_index_of(id) {
-            engines.push(engine);
-        }
-    }
-    if engines.len() > 1 {
-        engines.sort_unstable();
-        engines.dedup();
-    }
-    let hard =
-        (!places.is_empty() || !engines.is_empty() || !made.request.tried_engines.is_empty())
-            .then_some(HardExclusions {
-                places: &places,
-                engines: &engines,
-                stalled_digest: Some(MaskDigest::EMPTY),
-                written_stalled: false,
-            });
+    records.resolve_hard_exclusions(
+        request.facts.tried.iter().copied(),
+        tried_engines.iter().copied(),
+        &mut places,
+        &mut engines,
+    );
+    let hard = (!places.is_empty()
+        || !engines.is_empty()
+        || !request.facts.tried.is_empty()
+        || !tried_engines.is_empty())
+    .then_some(HardExclusions {
+        places: &places,
+        engines: &engines,
+        stalled_digest: Some(MaskDigest::EMPTY),
+        written_stalled: false,
+    });
     let next_cx = if hard.is_some() {
         Constraints {
             hard_excluded: hard.as_ref(),
@@ -770,16 +759,7 @@ fn decide_lent_hard(
         cx
     };
     let decision = decide_lent_inner::<false>(
-        own,
-        request,
-        next_cx,
-        members,
-        maker,
-        Some(made),
-        loads,
-        now,
-        whole,
-        lent,
+        own, request, next_cx, members, maker, late, loads, now, whole, lent,
     );
     HARD_PLACES.set(places);
     HARD_ENGINES.set(engines);
@@ -819,12 +799,11 @@ fn decide_lent_inner<const CHECK_HARD: bool>(
         &cx
     } else {
         if CHECK_HARD && cx.demands.native_realtime && cx.hard_excluded.is_none() {
-            if let Some(made) = late {
-                if !request.facts.tried.is_empty() || !made.request.tried_engines.is_empty() {
-                    return decide_lent_hard(
-                        own, request, cx, members, records, maker, made, loads, now, whole, lent,
-                    );
-                }
+            let tried_engines = late.map_or(&[][..], |made| made.request.tried_engines);
+            if !request.facts.tried.is_empty() || !tried_engines.is_empty() {
+                return decide_lent_hard(
+                    own, request, cx, members, records, maker, late, loads, now, whole, lent,
+                );
             }
         }
         match held(records, cx, request.facts.phase, &mut meeting) {

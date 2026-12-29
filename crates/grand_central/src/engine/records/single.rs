@@ -398,7 +398,10 @@ impl PoolRecords {
                         return ControlFlow::Break(decision);
                     }
                 }
-                ControlFlow::Continue(None)
+                ControlFlow::Continue(
+                    (cx.has_hard_exclusions() && asked && engine.draws_size(drawn, self.len()))
+                        .then_some(drawn),
+                )
             }
             RetryDraw::Draws(drawn) => ControlFlow::Continue(drawn.filter(|_| asked)),
         }
@@ -481,7 +484,7 @@ fn decide_as<const ASKED: bool, const RETRY: bool, const AGAIN: bool>(
     // own copy of it, one more write a decision.
     let decide = move |buffers: &mut Buffers| {
         let (rows, scratch) = buffers.ready::<true>(live);
-        let unsaid = pool.facts(live, false);
+        let unsaid = pool.facts_for(live, false, cx.places);
         // Under the draw floor, a draw is asked only where no filter refuses a row (else its pick
         // may differ from the pass's), of no session key and no list with ranks.
         let drawn = if RETRY {
@@ -510,8 +513,10 @@ fn decide_as<const ASKED: bool, const RETRY: bool, const AGAIN: bool>(
             return Decision::again();
         }
         if let Some(drawn) = drawn.filter(|drawn| !drawn.claims()) {
-            // A request held to places is asked no draw; hard exclusions are enforced per probe.
-            if cx.places.is_none() {
+            // Hard exclusions draw in O(1) over both whole pools and `cx.places` subsets.
+            if cx.places.is_none()
+                || (cx.has_hard_exclusions() && engine.can_draw_hard_places(drawn, cx))
+            {
                 return pool.draw::<AGAIN>(
                     engine, drawn, workers, live, facts, &unsaid, cx, rows, scratch,
                 );
@@ -578,7 +583,7 @@ fn by_canary_as<const VETOED: bool>(
     with_buffers(move |buffers: &mut Buffers| {
         let (rows, scratch) = buffers.ready::<false>(live);
         if !VETOED && pool.len() >= DRAW_FROM {
-            let unsaid = pool.facts(live, false);
+            let unsaid = pool.facts_for(live, false, cx.places);
             if let Some((drawn, unnamed)) =
                 engine.drawn_for_canary_with(facts, &unsaid, pool.len(), cx.has_hard_exclusions())
             {
@@ -593,7 +598,9 @@ fn by_canary_as<const VETOED: bool>(
                     facts
                 };
                 if !drawn.claims() {
-                    if cx.places.is_none() {
+                    if cx.places.is_none()
+                        || (cx.has_hard_exclusions() && engine.can_draw_hard_places(drawn, cx))
+                    {
                         let (rows, written, mark, scratch) = buffers.stamped(pool.len());
                         let singly = Singly::new(pool, workers, live);
                         let singly_ref = &singly;

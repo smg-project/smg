@@ -123,6 +123,107 @@ fn a_number_that_reaches_no_worker_is_shed_under_target_worker() {
     }
 }
 
+#[test]
+fn native_hard_exclusions_skip_excluded_workers_during_named_target_count() {
+    use smg_worker::realtime::{
+        NativeRealtimeCapabilities, RealtimeAudioEncoding, RealtimeAudioFormat, RealtimeOperation,
+        RealtimeSessionLimits, RealtimeTurnDetection, REALTIME_NATIVE_CAPABILITIES_LABEL,
+        REALTIME_PROTOCOL_VERSION,
+    };
+
+    use crate::store::{Registrant, WorkerFacts};
+
+    let store = ring_store();
+    let objects = holder(&store);
+    let pcm = RealtimeAudioFormat {
+        encoding: RealtimeAudioEncoding::PcmS16le,
+        sample_rate_hz: 16_000,
+        channels: 1,
+    };
+    let encoded = NativeRealtimeCapabilities {
+        protocol_version: REALTIME_PROTOCOL_VERSION,
+        min_protocol_version: REALTIME_PROTOCOL_VERSION,
+        max_protocol_version: REALTIME_PROTOCOL_VERSION,
+        engine: "vllm".to_owned(),
+        model_id: PAIRED.to_owned(),
+        model_revision: String::new(),
+        operations: vec![RealtimeOperation::Transcription],
+        supported_input_formats: vec![pcm],
+        native_input_format: pcm,
+        supported_turn_detection: vec![RealtimeTurnDetection::Manual],
+        max_sessions: 4,
+        data_parallel_size: 1,
+        available_dp_ranks: vec![0],
+        limits: RealtimeSessionLimits::default(),
+        emits_provisional_partials: false,
+        supports_language_hint: false,
+        supports_prompt_hint: false,
+        emits_pre_commit_partials: false,
+        segment_duration_ms: None,
+    }
+    .encode_label()
+    .expect("encode caps");
+    let mut members = Vec::new();
+    for name in ["n0", "n1", "n2"] {
+        let key = format!("grpc://{name}:50051");
+        let mut facts = WorkerFacts {
+            key: key.clone(),
+            engine: key,
+            incarnation: 1,
+            wire_modes: WireModes::GRPC,
+            models: vec![PAIRED.to_owned()],
+            dp_size: 1,
+            ..WorkerFacts::default()
+        };
+        facts.labels.insert(
+            REALTIME_NATIVE_CAPABILITIES_LABEL.to_owned(),
+            encoded.clone(),
+        );
+        let id = objects
+            .upsert(&store, facts, Registrant::Control)
+            .expect("upsert")
+            .id();
+        let row = objects.read_row(id).expect("row");
+        objects.connect_row(&store, id, row.revision);
+        members.push((name, id));
+    }
+    let generation = objects
+        .registry()
+        .model_generation(PAIRED)
+        .expect("generation");
+    let lent = objects.lent(&generation, Role::Single);
+    let order: Vec<WorkerId> = lent
+        .workers
+        .iter()
+        .map(|w| {
+            members
+                .iter()
+                .find(|(name, _)| format!("grpc://{name}:50051") == w.url())
+                .expect("member")
+                .1
+        })
+        .collect();
+    let now = Instant::now();
+    let ask_named = |number: u32, tried: Vec<u64>, tried_engines: Vec<u64>| {
+        let mut frame = naming(keyed(frame_for(PAIRED, 1, 11), 11), number);
+        frame.demands = Some(proto::Demands {
+            native_realtime: true,
+            ..proto::Demands::default()
+        });
+        frame.facts.as_mut().expect("facts").tried = tried;
+        frame.tried_engines = tried_engines;
+        served(&store, &objects, frame, GATEWAY, (now, now), None)
+    };
+    // Excluding order[0] via `tried`: ordinal 0 reaches order[1], ordinal 1 reaches order[2],
+    // ordinal 2 sheds under target-worker (matching local `target::single`).
+    assert_eq!(first(&ask_named(0, vec![order[0].0], vec![])), Some(order[1]));
+    assert_eq!(first(&ask_named(1, vec![order[0].0], vec![])), Some(order[2]));
+    assert_eq!(shed_of(&ask_named(2, vec![order[0].0], vec![])), MISSED);
+    // Same via `tried_engines`:
+    assert_eq!(first(&ask_named(0, vec![], vec![order[0].0])), Some(order[1]));
+    assert_eq!(first(&ask_named(1, vec![], vec![order[0].0])), Some(order[2]));
+}
+
 /// The number counts, in list order, the workers the asking gateway can be sent to, passing over
 /// one another gateway alone dials, one under this gateway's standing veto, an unavailable one.
 #[test]

@@ -2979,3 +2979,133 @@ bindings:
         "stalled row 57 must be skipped in draw_turns_hard without triggering fallback scans"
     );
 }
+
+#[test]
+fn hard_retry_turn_key_ignores_unrelated_pool_builds_and_separates_equal_sized_lists() {
+    use crate::engine::view::HardExclusions;
+
+    let (spec, clock) = (applied("round_robin"), DecisionClock::new());
+    let list_a = fleet(20);
+    let pool_a = PoolRecords::new(&list_a, &spec, &clock);
+    let live = Live::at(spec.engine(), &clock, Instant::now(), None, None);
+    let hard = HardExclusions {
+        places: &[0],
+        engines: &[],
+        stalled_digest: None,
+        written_stalled: false,
+    };
+    let cx = Constraints {
+        hard_excluded: Some(&hard),
+        ..Constraints::default()
+    };
+    let pick_on = |pool: &PoolRecords, workers: &[Arc<dyn Worker>]| {
+        let mut f = single();
+        f.now_micros = live.now_micros();
+        decide(spec.engine(), pool, workers, &live, &mut f, &cx)
+            .pick()
+            .expect("pick")
+            .targets
+            .first()
+            .expect("t")
+            .position
+    };
+
+    let p1 = pick_on(&pool_a, &list_a);
+    // Building an unrelated pool bumps `DecisionClock::pools`, which must not reset `pool_a`.
+    let unrelated = fleet(16);
+    let _unrelated_pool = PoolRecords::new(&unrelated, &spec, &clock);
+    let p2 = pick_on(&pool_a, &list_a);
+    let expected_p2 = if p1 + 1 == 20 { 1 } else { p1 + 1 };
+    assert_eq!(
+        p2, expected_p2,
+        "unrelated pool build must not reset hard-retry rotation"
+    );
+
+    // A distinct equal-sized list for the same model must not share `pool_a`'s retry cursor.
+    let list_b: Vec<Arc<dyn Worker>> = (0..20)
+        .map(|i| {
+            let w: Arc<dyn Worker> = Arc::new(
+                smg_worker::test_support::BasicWorkerBuilder::new(format!(
+                    "grpc://other-list-{i:02}:50051"
+                ))
+                .status(WorkerStatus::Ready)
+                .build(),
+            );
+            w
+        })
+        .collect();
+    let pool_b = PoolRecords::new(&list_b, &spec, &clock);
+    let _ = pick_on(&pool_b, &list_b);
+    let _ = pick_on(&pool_b, &list_b);
+    let p3 = pick_on(&pool_a, &list_a);
+    let expected_p3 = if p2 + 1 == 20 { 1 } else { p2 + 1 };
+    assert_eq!(
+        p3, expected_p3,
+        "distinct equal-sized list must not advance pool_a's hard-retry cursor"
+    );
+}
+
+#[test]
+fn hard_excluded_retries_stay_o1_as_fleet_grows_for_whole_and_mixed_places() {
+    use std::cell::Cell;
+
+    use crate::engine::{framework::DRAWN_FALLBACK_SCANS, view::HardExclusions};
+
+    for (preset_name, max_reads) in [
+        ("round_robin", 4u32),
+        ("random", 4u32),
+        ("power_of_two", 2u32),
+    ] {
+        let (spec, clock) = (applied(preset_name), DecisionClock::new());
+        for size in [16usize, 64, 256] {
+            let workers = fleet(size);
+            let pool = PoolRecords::new(&workers, &spec, &clock);
+            let live = Live::at(spec.engine(), &clock, Instant::now(), None, None);
+            let even_places: Vec<u32> = (0..size as u32).step_by(2).collect();
+            let hard = HardExclusions {
+                places: &[0],
+                engines: &[],
+                stalled_digest: None,
+                written_stalled: false,
+            };
+            for places in [None, Some(even_places.as_slice())] {
+                let cx = Constraints {
+                    places,
+                    hard_excluded: Some(&hard),
+                    ..Constraints::default()
+                };
+                let mut f = single();
+                f.seed = 42;
+                f.now_micros = live.now_micros();
+                RECORDS_WRITTEN.with(|w| w.set(0));
+                DRAWN_FALLBACK_SCANS.with(|s| s.set(0));
+                let picked = decide(spec.engine(), &pool, &workers, &live, &mut f, &cx)
+                    .pick()
+                    .expect("pick")
+                    .targets
+                    .first()
+                    .expect("t")
+                    .position;
+                assert_ne!(picked, 0, "{preset_name} size={size} must exclude row 0");
+                if let Some(p) = places {
+                    assert!(
+                        p.binary_search(&picked).is_ok(),
+                        "{preset_name} size={size} picked {picked} outside cx.places"
+                    );
+                }
+                let reads = RECORDS_WRITTEN.with(Cell::get);
+                assert!(
+                    reads <= max_reads,
+                    "{preset_name} size={size} places={} read {reads} workers (limit {max_reads})",
+                    places.is_some()
+                );
+                assert_eq!(
+                    DRAWN_FALLBACK_SCANS.with(Cell::get),
+                    0,
+                    "{preset_name} size={size} places={} must not trigger fallback scan",
+                    places.is_some()
+                );
+            }
+        }
+    }
+}

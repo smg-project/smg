@@ -37,7 +37,7 @@ use crate::{
             tickets::{self, Again},
             InProcess, WorkerLists,
         },
-        view::{fingerprint, RequestFacts, WorkerId},
+        view::{fingerprint, Phase, RequestFacts, WorkerId},
         Role,
     },
     service::{
@@ -453,7 +453,9 @@ fn frame<G: Generation>(
         None
     };
     let rows = tried_rows(objects, lists.into_iter().flatten(), request.tried);
-    let engine_rows = if request.tried_engines.is_empty() {
+    let native_retry = request.demands.native_realtime
+        && (!request.tried.is_empty() || !request.tried_engines.is_empty());
+    let mut engine_rows = if !native_retry {
         Vec::new()
     } else if !link.stands() {
         return Err(Some(DecisionUnavailable::Ended));
@@ -540,6 +542,16 @@ fn frame<G: Generation>(
     }
     // Zero omits the field. Token limits can charge the stated size on any protocol.
     asked.body_tokens = request.body_tokens;
+    if native_retry
+        && rows.is_empty()
+        && engine_rows.is_empty()
+        && request.phase() == Phase::Single
+        && !asked.decode_later
+    {
+        // Preserve retry presence with reserved non-target id 0 when every tried rank/engine
+        // departed locally so the controller stays on `hard_retry_turns`.
+        engine_rows.push(WorkerId(0));
+    }
     if !engine_rows.is_empty() {
         asked.tried_engines = engine_rows.into_iter().map(|id| id.0).collect();
     }

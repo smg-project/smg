@@ -75,6 +75,18 @@ impl Peer {
         Self::over(window, Endpoint::from_static(NOWHERE))
     }
 
+    pub(crate) fn with_tried_engines(window: u32, supports_tried_engines: bool) -> Self {
+        use crate::service::protocol::PROTOCOL_VERSION;
+
+        let link = Link::idle();
+        let told = Welcome {
+            protocol: PROTOCOL_VERSION,
+            supports_tried_engines,
+            ..welcome(window, Duration::ZERO)
+        };
+        Self::session(link, Endpoint::from_static(NOWHERE), told)
+    }
+
     pub(crate) fn hashing(window: u32, hashing: Vec<ModelHashing>) -> Self {
         let link = Link::idle();
         let told = Welcome {
@@ -2061,6 +2073,26 @@ async fn tried_engines_ask_respects_welcome_capability_and_in_range_guards() {
             )))
         ),
         "unsupported welcome must reject tried_engines unsent: {refused:?}"
+    );
+    assert!(poll(Box::pin(peer.requests.next()).as_mut()).is_pending());
+    assert!(link.stands() && link.ended().is_none());
+
+    // Exact-rank-only native retries (`tried` non-empty, `tried_engines` empty) must also be
+    // refused unsent when Welcome.supports_tried_engines is false.
+    let mut exact_native = native_with_tried(10, Vec::new());
+    exact_native.facts = Some(RequestFacts {
+        tried: vec![42],
+        ..RequestFacts::default()
+    });
+    let refused_exact = link.ask(exact_native, WAIT).await;
+    assert!(
+        matches!(
+            refused_exact,
+            Err(DecisionUnavailable::Unsent(Error::OutOfRange(
+                "tried_engines"
+            )))
+        ),
+        "unsupported welcome must reject exact-rank native retries unsent: {refused_exact:?}"
     );
     assert!(poll(Box::pin(peer.requests.next()).as_mut()).is_pending());
     assert!(link.stands() && link.ended().is_none());

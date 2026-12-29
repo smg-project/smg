@@ -4505,8 +4505,6 @@ fn run_drawn_written_four_alike(
     finish_drawn_four_alike(index, profile, facts, pool, rows, buf)
 }
 
-/// The seed's stream is continued, never restarted: a pass that read the refused draws' values
-/// again would skew the picker's law.
 /// Whole-pass fallback for catalog `RoundRobin` profiles that started in `draw_turns_hard`,
 /// advancing the same cursor so probe exhaustion never repeats a primary on the next draw.
 #[cold]
@@ -4555,6 +4553,17 @@ fn run_whole_hard_turns(
             // Reuse the slot already claimed in `draw_turns_hard` when a soft filter stepped aside.
             let chosen = if let Some(idx) = reserved.and_then(|pos| kept.binary_search(&pos).ok()) {
                 idx
+            } else if let Some(places) = cx.places.filter(|p| !p.is_empty()) {
+                let total = places.len();
+                turns.advance_to(retry_key, |cur| {
+                    let at = (cur as usize) % total;
+                    let start_pos = places[at];
+                    let idx = kept.partition_point(|&pos| pos < start_pos) % kept.len();
+                    let pos = kept[idx];
+                    let chosen_slot = places.binary_search(&pos).unwrap_or(at);
+                    let step = (chosen_slot + total - at) % total + 1;
+                    (idx, step as u64)
+                })
             } else {
                 turns.advance_to(retry_key, |cur| {
                     let at = (cur as usize) % rows;
@@ -4579,8 +4588,7 @@ fn run_whole_hard_turns(
 }
 
 /// Domain-separated turn key for hard-excluded catalog `RoundRobin` retries, distinguishing
-/// effective gateway vetoes, exclusions, and request-dependent filter asks so callers with
-/// different survivor sets do not collide.
+/// ordered membership identity, exclusions, vetoes, and request-dependent filter asks.
 #[cold]
 #[inline(never)]
 #[expect(
@@ -4614,9 +4622,20 @@ fn hard_retry_turn_key(
         key.write_u64(facts.model_fingerprint.get());
     }
     key.write_u8(facts.phase as u8);
-    key.write_u64(pool.membership_epoch);
-    key.write_u64(pool.reach);
-    key.write_usize(candidates.len());
+    let (list_key, list_len) = match cx.places {
+        Some(places) => (
+            pool.places_key
+                .unwrap_or_else(|| RoundRobin::set_key(candidates, places)),
+            places.len(),
+        ),
+        None => (
+            pool.whole_key
+                .unwrap_or_else(|| RoundRobin::whole_key(candidates)),
+            candidates.len(),
+        ),
+    };
+    key.write_u64(list_key);
+    key.write_usize(list_len);
     key.write_usize(hard.places.len());
     for &place in hard.places {
         key.write_u32(place);
@@ -4667,54 +4686,157 @@ fn hard_retry_turn_key(
 #[inline(never)]
 #[expect(
     clippy::too_many_arguments,
-    reason = "shared retry cursor, key, candidates, exclusions, veto mask, probe callback, kept buffer, and reserved slot"
+    reason = "shared retry cursor, key, candidates, optional places, exclusions, veto mask, probe callback, kept buffer, and reserved slot"
 )]
 fn draw_turns_hard(
     turns: &RoundRobin,
     retry_key: u64,
     candidates: &[Candidate],
+    places: Option<&[u32]>,
     hard: &HardExclusions<'_>,
     masked_cx: Option<&Constraints<'_>>,
     keep: &mut dyn FnMut(&Candidate) -> bool,
     kept: &mut Vec<u32>,
     reserved: &mut Option<u32>,
 ) -> bool {
-    let rows = candidates.len();
-    let probes = (DRAW_BOUND as usize).min(rows.saturating_sub(1));
+    let total = places.map_or(candidates.len(), |p| p.len());
+    if total == 0 {
+        return false;
+    }
+    let row_at = |slot: usize| places.map_or(slot, |p| p[slot] as usize);
+    let probes = (DRAW_BOUND as usize).min(total.saturating_sub(1));
     let pick = turns.advance_to(retry_key, |cur| {
-        let start = (cur as usize) % rows;
+        let start = (cur as usize) % total;
         for step in 0..=probes {
-            let at = (start + step) % rows;
-            let row = &candidates[at];
+            let slot = (start + step) % total;
+            let at = row_at(slot);
+            let Some(row) = candidates.get(at) else {
+                continue;
+            };
             if hard.admits(row.position, row.engine)
                 && masked_cx.is_none_or(|cx| !cx.masks(row.position))
             {
-                return (Some(at), (step + 1) as u64);
+                return (Some(slot), (step + 1) as u64);
             }
         }
         (None, (probes + 1) as u64)
     });
-    let Some(pick) = pick else {
+    let Some(pick_slot) = pick else {
         return false;
     };
-    if !keep(&candidates[pick]) {
-        *reserved = Some(pick as u32);
+    let pick_row = row_at(pick_slot);
+    if !keep(&candidates[pick_row]) {
+        *reserved = Some(pick_row as u32);
         return false;
     }
-    kept.push(pick as u32);
+    kept.push(pick_row as u32);
     let mut refused = 0;
-    for step in 1..rows {
+    for step in 1..total {
         if kept.len() == MAX_TARGETS || refused == DRAW_BOUND {
             break;
         }
-        let row = (pick + step) % rows;
-        if keep(&candidates[row]) {
-            kept.push(row as u32);
-        } else {
-            refused += 1;
+        let at = row_at((pick_slot + step) % total);
+        if let Some(row) = candidates.get(at) {
+            if keep(row) {
+                kept.push(at as u32);
+            } else {
+                refused += 1;
+            }
         }
     }
     true
+}
+
+fn draw_kept_places(
+    draw: &mut Draw,
+    candidates: &[Candidate],
+    places: &[u32],
+    except: Option<usize>,
+    keep: &mut dyn FnMut(&Candidate) -> bool,
+    refused: &mut u32,
+) -> Option<usize> {
+    let rows = places.len() - usize::from(except.is_some());
+    if rows == 0 {
+        return None;
+    }
+    while *refused < DRAW_BOUND {
+        let mut slot = draw.below(rows);
+        if except.is_some_and(|taken| slot >= taken) {
+            slot += 1;
+        }
+        if let Some(row) = candidates.get(places[slot] as usize) {
+            if keep(row) {
+                return Some(slot);
+            }
+        }
+        *refused += 1;
+    }
+    None
+}
+
+#[cold]
+#[inline(never)]
+fn draw_places_hard(
+    picker_name: &str,
+    candidates: &[Candidate],
+    places: &[u32],
+    keep: &mut dyn FnMut(&Candidate) -> bool,
+    kept: &mut Vec<u32>,
+    draw: &mut Draw,
+) -> bool {
+    if places.is_empty() {
+        return false;
+    }
+    if picker_name == "random" {
+        let Some(pick_slot) = draw_kept_places(draw, candidates, places, None, keep, &mut 0) else {
+            return false;
+        };
+        kept.push(places[pick_slot]);
+        let mut drawn = [pick_slot; MAX_TARGETS];
+        for len in 1..MAX_TARGETS.min(places.len()) {
+            let mut slot = draw.below(places.len() - len);
+            for &taken in &drawn[..len] {
+                if slot >= taken {
+                    slot += 1;
+                }
+            }
+            let at = drawn[..len].partition_point(|&taken| taken < slot);
+            drawn.copy_within(at..len, at + 1);
+            drawn[at] = slot;
+            if let Some(row) = candidates.get(places[slot] as usize) {
+                if keep(row) {
+                    kept.push(places[slot]);
+                }
+            }
+        }
+        return true;
+    }
+    if DRAWS_TWO.contains(&picker_name) {
+        if places.len() < 2 {
+            return false;
+        }
+        let mut own = *draw;
+        let (stream, start) = if places.len() < DRAW_FROM {
+            use crate::policies::power_of_two::SMALL_POOL_BOUND;
+
+            (&mut own, DRAW_BOUND - SMALL_POOL_BOUND)
+        } else {
+            (&mut *draw, 0)
+        };
+        let mut refused = start;
+        let Some(first) = draw_kept_places(stream, candidates, places, None, keep, &mut refused)
+        else {
+            return false;
+        };
+        let Some(second) =
+            draw_kept_places(stream, candidates, places, Some(first), keep, &mut refused)
+        else {
+            return false;
+        };
+        kept.extend([places[first], places[second]]);
+        return true;
+    }
+    false
 }
 
 struct HardDraw<'e> {
@@ -4753,7 +4875,8 @@ fn draw_with_hard<'e>(
     );
     let has_healthy = set.healthy || profile_has_healthy;
     let masked_cx = (has_healthy && !cx.stalled.is_empty()).then_some(cx);
-    let retry_turns = (cx.places.is_none() && !candidates.is_empty())
+    let has_rows = cx.places.map_or(!candidates.is_empty(), |p| !p.is_empty());
+    let retry_turns = has_rows
         .then(|| {
             let turns = engine.hard_retry_turns(at)?;
             let key = hard_retry_turn_key(
@@ -4778,6 +4901,7 @@ fn draw_with_hard<'e>(
                     turns,
                     key,
                     candidates,
+                    cx.places,
                     hard,
                     masked_cx,
                     ask,
@@ -4787,12 +4911,20 @@ fn draw_with_hard<'e>(
             })
         } else if profile.picker.takes_turns() {
             false
+        } else if let Some(places) = cx.places {
+            draw_places_hard(
+                profile.picker.name(),
+                candidates,
+                places,
+                ask,
+                &mut buf.kept,
+                draw,
+            )
         } else {
             buf.draw_first(&*profile.picker, facts, pool, candidates, ask, draw)
         }
     };
     let drew = match eff_tests {
-        _ if cx.places.is_some() => false,
         Some(tests) => draw_by(&mut |c| {
             cx.admits_place(c.position, c.engine)
                 && tests.keeps(facts, c, cx)
@@ -4814,7 +4946,11 @@ fn draw_with_hard<'e>(
 #[cold]
 #[inline(never)]
 fn empty_open_stage(candidates: &[Candidate], cx: &Constraints<'_>) -> &'static str {
-    if cx.has_hard_exclusions() && !candidates.is_empty() && cx.places.is_none_or(|p| !p.is_empty())
+    if cx
+        .hard_excluded
+        .is_some_and(|h| !h.places.is_empty() || !h.engines.is_empty())
+        && !candidates.is_empty()
+        && cx.places.is_none_or(|p| !p.is_empty())
     {
         NotTried.name()
     } else {
@@ -4822,6 +4958,8 @@ fn empty_open_stage(candidates: &[Candidate], cx: &Constraints<'_>) -> &'static 
     }
 }
 
+/// The seed's stream is continued, never restarted: a pass that read the refused draws' values
+/// again would skew the picker's law.
 #[inline(never)]
 fn run_drawn(
     engine: &Engine,
@@ -5526,7 +5664,7 @@ fn run_drawn_written_inner<const AGAIN: bool, const IMPLICIT_HEALTHY: bool, cons
             });
     let retry_turns = if HARD {
         cx.hard_excluded
-            .filter(|_| !fixed.is_empty())
+            .filter(|_| cx.places.map_or(!fixed.is_empty(), |p| !p.is_empty()))
             .and_then(|hard| {
                 let turns = engine.hard_retry_turns(at)?;
                 let has_healthy = IMPLICIT_HEALTHY || engine.has_healthy(index);
@@ -5550,8 +5688,8 @@ fn run_drawn_written_inner<const AGAIN: bool, const IMPLICIT_HEALTHY: bool, cons
     let mut draw = Draw::new(facts.seed);
     let hard = HARD && cx.has_hard_exclusions();
     debug_assert!(
-        cx.places.is_none(),
-        "a request held to places is asked no draw over rows written when asked"
+        cx.places.is_none() || hard,
+        "a request held to places is asked no draw over rows written when asked without hard exclusions"
     );
     let drew = if let Some(left) = left {
         draw = Draw::new(left.state);
@@ -5607,6 +5745,7 @@ fn run_drawn_written_inner<const AGAIN: bool, const IMPLICIT_HEALTHY: bool, cons
                 let rows_ref = &mut *rows;
                 let write_ref = &mut *write;
                 let written_ref = &mut *written;
+                let lacks_healthy = IMPLICIT_HEALTHY && !engine.unfolded_has_healthy(index);
                 let mut marked = false;
                 let mut last_kept = u32::MAX;
                 let mut ask = move |fixed: &Candidate| {
@@ -5634,9 +5773,7 @@ fn run_drawn_written_inner<const AGAIN: bool, const IMPLICIT_HEALTHY: bool, cons
                             tests.keeps(facts, row, cx) && !(masked && cx.masks(row.position))
                         }
                         None => {
-                            (!IMPLICIT_HEALTHY
-                                || engine.unfolded_has_healthy(index)
-                                || Healthy.keep(facts, row, cx))
+                            (!lacks_healthy || Healthy.keep(facts, row, cx))
                                 && profile.filters.iter().all(|f| f.keep(facts, row, cx))
                         }
                     };
@@ -5659,6 +5796,7 @@ fn run_drawn_written_inner<const AGAIN: bool, const IMPLICIT_HEALTHY: bool, cons
                                     turns,
                                     key,
                                     fixed,
+                                    cx.places,
                                     hard,
                                     masked.then_some(cx),
                                     &mut ask,
@@ -5668,6 +5806,16 @@ fn run_drawn_written_inner<const AGAIN: bool, const IMPLICIT_HEALTHY: bool, cons
                             })
                         }
                         Some(_) if engine.takes_turns[at] => false,
+                        Some(_) if cx.places.is_some() => cx.places.is_some_and(|places| {
+                            draw_places_hard(
+                                picker.name(),
+                                fixed,
+                                places,
+                                &mut ask,
+                                kept,
+                                &mut draw,
+                            )
+                        }),
                         _ => picker.draw_first(facts, pool, fixed, &mut ask, kept, &mut draw),
                     }
                 } else {
@@ -5770,7 +5918,28 @@ fn run_drawn_written_inner<const AGAIN: bool, const IMPLICIT_HEALTHY: bool, cons
     DRAWN_FALLBACK_SCANS.with(|scans| scans.set(scans.get() + 1));
     on_fallback();
     let skip_cx = (hard && !engine.reads_for(facts.model, facts.phase).1).then_some(cx);
-    let reported = if buf.before_soft.is_empty() && buf.kept.is_empty() {
+    let reported = if let Some(places) = cx.places.filter(|_| skip_cx.is_some()) {
+        mark_kept_rows(&mut buf.before_soft, &buf.kept);
+        buf.before_soft.sort_unstable();
+        let mut reported = true;
+        for &place in places {
+            let at = place as usize;
+            let (Some(src), Some(row)) = (fixed.get(at), rows.get_mut(at)) else {
+                continue;
+            };
+            if !cx.admits_place(src.position, src.engine) {
+                row.position = src.position;
+                row.engine = src.engine;
+                continue;
+            }
+            if buf.before_soft.binary_search(&place).is_err() {
+                write(src, row);
+            }
+            reported &= row.load.is_some();
+        }
+        buf.before_soft.clear();
+        reported
+    } else if buf.before_soft.is_empty() && buf.kept.is_empty() {
         let mut reported = true;
         for (row, fixed) in rows.iter_mut().zip(fixed) {
             if skip_cx.is_some_and(|cx| !cx.admits_place(fixed.position, fixed.engine)) {
@@ -10198,6 +10367,28 @@ impl Engine {
     #[cfg(feature = "in-process")]
     pub(crate) fn folds(&self, drawn: Drawn) -> bool {
         self.row_tests[usize::from(drawn.index)].is_some()
+    }
+
+    #[cfg(feature = "in-process")]
+    pub(crate) fn draws_size(&self, drawn: Drawn, rows: usize) -> bool {
+        rows >= self
+            .written_from
+            .get(usize::from(drawn.index))
+            .copied()
+            .unwrap_or(usize::MAX)
+    }
+
+    #[cfg(feature = "in-process")]
+    pub(crate) fn can_draw_hard_places(&self, drawn: Drawn, cx: &Constraints<'_>) -> bool {
+        let at = usize::from(drawn.index);
+        let Some(places) = cx.places.filter(|p| !p.is_empty()) else {
+            return false;
+        };
+        if self.set_turns[at] {
+            return true;
+        }
+        let name = self.profiles[at].picker.name();
+        name == "random" || (places.len() >= 2 && DRAWS_TWO.contains(&name))
     }
 
     #[cfg(all(test, feature = "in-process"))]

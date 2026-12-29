@@ -2206,6 +2206,10 @@ pub struct PoolFacts<'a> {
     /// length equal to the candidates slice handed beside it, `map[&id] == i`
     /// iff `candidates[i].id == id`; `None` when duplicate ids exist.
     pub(crate) places: Option<&'a FxHashMap<WorkerId, u32>>,
+    /// Stable ordered membership identity (`RoundRobin::whole_key`) of the full candidate list.
+    pub(crate) whole_key: Option<u64>,
+    /// Precomputed ordered identity (`RoundRobin::set_key`) for the active `Constraints::places`.
+    pub(crate) places_key: Option<u64>,
 }
 
 #[cfg(test)]

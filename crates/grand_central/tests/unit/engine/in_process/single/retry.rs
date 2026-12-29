@@ -384,3 +384,99 @@ fn a_retry_under_a_document_of_two_kinds_is_decided_as_it_was() {
         assert_eq!(written, workers as u32, "{workers} workers at rest");
     }
 }
+
+#[test]
+fn decide_under_enforces_native_exact_rank_hard_exclusions() {
+    use smg_worker::realtime::{
+        NativeRealtimeCapabilities, RealtimeAudioEncoding, RealtimeAudioFormat, RealtimeOperation,
+        RealtimeSessionLimits, RealtimeTurnDetection, REALTIME_NATIVE_CAPABILITIES_LABEL,
+        REALTIME_PROTOCOL_VERSION,
+    };
+
+    use crate::{
+        document::{PolicySpec, API_VERSION},
+        engine::demands::Demands,
+    };
+
+    let yaml = format!(
+        "apiVersion: {API_VERSION}
+profiles:
+  healthy_only:
+    filter:
+      - healthy
+    pick: round-robin
+bindings:
+  - match: {{ model: \"*\" }}
+    profile: healthy_only
+"
+    );
+    let doc: PolicySpec = serde_yaml::from_str(&yaml).expect("healthy-only spec parses");
+    let engine = InProcess::new(AppliedSpec::validate(&doc).expect("valid spec"));
+    let pcm = RealtimeAudioFormat {
+        encoding: RealtimeAudioEncoding::PcmS16le,
+        sample_rate_hz: 16_000,
+        channels: 1,
+    };
+    let encoded = NativeRealtimeCapabilities {
+        protocol_version: REALTIME_PROTOCOL_VERSION,
+        min_protocol_version: REALTIME_PROTOCOL_VERSION,
+        max_protocol_version: REALTIME_PROTOCOL_VERSION,
+        engine: "vllm".to_owned(),
+        model_id: MODEL.to_owned(),
+        model_revision: String::new(),
+        operations: vec![RealtimeOperation::Transcription],
+        supported_input_formats: vec![pcm],
+        native_input_format: pcm,
+        supported_turn_detection: vec![RealtimeTurnDetection::Manual],
+        max_sessions: 4,
+        data_parallel_size: 1,
+        available_dp_ranks: vec![0],
+        limits: RealtimeSessionLimits::default(),
+        emits_provisional_partials: false,
+        supports_language_hint: false,
+        supports_prompt_hint: false,
+        emits_pre_commit_partials: false,
+        segment_duration_ms: None,
+    }
+    .encode_label()
+    .expect("encode caps");
+    let list: Arc<[Arc<dyn Worker>]> = (0..3)
+        .map(|i| {
+            let w: Arc<dyn Worker> = Arc::new(
+                smg_worker::test_support::BasicWorkerBuilder::new(format!(
+                    "grpc://native-under-{i}:50051"
+                ))
+                .connection_mode(smg_worker::worker::ConnectionMode::Grpc)
+                .status(WorkerStatus::Ready)
+                .label(REALTIME_NATIVE_CAPABILITIES_LABEL, encoded.clone())
+                .build(),
+            );
+            w
+        })
+        .collect();
+    let mut fact = FixedFacts::default();
+    fact.demands.support.native_realtime = true;
+    let members =
+        PublishedList::stating(Arc::clone(&list), vec![fact; list.len()].into_boxed_slice());
+    let tried = [worker_id(list[0].as_ref())];
+    for seed in 0..16 {
+        let mut req = request();
+        req.facts.seed = seed;
+        req.facts.attempt = 1;
+        req.facts.tried = &tried;
+        req.constraints.demands = Demands {
+            native_realtime: true,
+            ..Demands::default()
+        };
+        let asks = Asks::of(req, Some(&members));
+        let decided = engine
+            .decide_under(GatewayId::LOCAL, &asks, Instant::now())
+            .expect("decides");
+        let whole = decided.whole().expect("whole");
+        let pick = whole.0.decision.pick().expect("pick");
+        assert!(
+            pick.targets.iter().all(|t| t.id != tried[0]),
+            "decide_under must hard-exclude tried rank even without a NotTried stage"
+        );
+    }
+}

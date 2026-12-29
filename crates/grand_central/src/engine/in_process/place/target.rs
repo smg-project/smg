@@ -210,24 +210,12 @@ pub(super) fn single<'a>(
             .caught(|| {
                 let records = engine.members_of(list).records(spec, &engine.clock);
                 if has_native_hard {
-                    for &id in request.tried {
-                        if let Some(place) = records.place_of(id) {
-                            excluded_places.push(place);
-                        }
-                    }
-                    if excluded_places.len() > 1 {
-                        excluded_places.sort_unstable();
-                        excluded_places.dedup();
-                    }
-                    for &id in request.tried_engines {
-                        if let Some(engine_idx) = records.engine_index_of(id) {
-                            excluded_engines.push(engine_idx);
-                        }
-                    }
-                    if excluded_engines.len() > 1 {
-                        excluded_engines.sort_unstable();
-                        excluded_engines.dedup();
-                    }
+                    records.resolve_hard_exclusions(
+                        request.tried.iter().copied(),
+                        request.tried_engines.iter().copied(),
+                        &mut excluded_places,
+                        &mut excluded_engines,
+                    );
                     if !excluded_engines.is_empty() {
                         fixed_engines = Some(records.fixed());
                     }

@@ -88,7 +88,6 @@ impl RoundRobin {
         Self::key_of(kept.iter().map(|&i| &candidates[i as usize]))
     }
 
-    #[cfg(feature = "in-process")]
     pub(crate) fn whole_key(rows: &[Candidate]) -> u64 {
         Self::key_of(rows.iter())
     }

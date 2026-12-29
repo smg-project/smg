@@ -441,20 +441,23 @@ fn decide_at(
                     let list = WorkerLists::Single(lent);
                     let maker = FrameRequest::new(frame, &read, left, list);
                     let maker = maker.held_to(held.places, held.stalled, held.held);
-                    let excluded;
-                    let maker = if has_native_exclusions {
-                        excluded = resolve_native_exclusions(
-                            records,
-                            joins,
-                            now,
-                            held.stalled,
-                            stalled_digest,
-                            stalled_by_engine,
-                            frame.tried(),
-                            frame.tried_engines(),
-                            excluded_places,
-                            excluded_engines,
-                        );
+                    let excluded = has_native_exclusions
+                        .then(|| {
+                            resolve_native_exclusions(
+                                records,
+                                joins,
+                                now,
+                                held.stalled,
+                                stalled_digest,
+                                stalled_by_engine,
+                                frame.tried(),
+                                frame.tried_engines(),
+                                excluded_places,
+                                excluded_engines,
+                            )
+                        })
+                        .flatten();
+                    let maker = if excluded.is_some() {
                         maker.excluding(excluded.as_ref())
                     } else {
                         maker
@@ -506,6 +509,7 @@ fn decide_at(
                                 workers: &lent.workers[..],
                                 records,
                                 held,
+                                hard_excluded: excluded.as_ref(),
                                 read: &read,
                                 asker,
                             };
@@ -860,30 +864,16 @@ fn resolve_native_exclusions<'a>(
     places: &'a mut Vec<u32>,
     engines: &'a mut Vec<u32>,
 ) -> Option<HardExclusions<'a>> {
-    places.clear();
-    for &id in tried {
-        if let Some(place) = records.place_of(WorkerId(id)) {
-            places.push(place);
-        }
-    }
-    if places.len() > 1 {
-        places.sort_unstable();
-        places.dedup();
-    }
-    engines.clear();
-    for &id in tried_engines {
-        if let Some(engine) = records.engine_index_of(WorkerId(id)) {
-            engines.push(engine);
-        }
-    }
-    if engines.len() > 1 {
-        engines.sort_unstable();
-        engines.dedup();
-    }
-    // Keep `HardExclusions` present (even when empty) when `tried_engines` was non-empty so a
-    // stale compact retry at `attempt = 0` routes to `hard_retry_turns` without altering `attempt`
-    // (which gates admission charging) or consuming a first-attempt round-robin pool turn.
-    if places.is_empty() && engines.is_empty() && tried_engines.is_empty() {
+    records.resolve_hard_exclusions(
+        tried.iter().copied().map(WorkerId),
+        tried_engines.iter().copied().map(WorkerId),
+        places,
+        engines,
+    );
+    // Keep `HardExclusions` present (even when empty) when either tried list was non-empty so a
+    // stale retry at `attempt = 0` routes to `hard_retry_turns` without altering `attempt` (which
+    // gates admission charging) or consuming a first-attempt round-robin pool turn.
+    if places.is_empty() && engines.is_empty() && tried.is_empty() && tried_engines.is_empty() {
         return None;
     }
     let stalled_digest = stalled_digest.map(|tracked| {
@@ -1034,6 +1024,7 @@ struct Named<'a> {
     workers: &'a [Arc<dyn Worker>],
     records: &'a PoolRecords,
     held: Held<'a>,
+    hard_excluded: Option<&'a HardExclusions<'a>>,
     read: &'a FrameLists<'a>,
     asker: Asker,
 }
@@ -1054,6 +1045,7 @@ fn decide_named(
         workers,
         records,
         held,
+        hard_excluded,
         read,
         asker,
     } = named;
@@ -1071,12 +1063,18 @@ fn decide_named(
     // Both run ascending, as the count walks the list: each is read in step with it.
     let mut may = counted.map(|places| places.iter().copied().peekable());
     let mut stalls = held.stalled.iter().copied().peekable();
+    let fixed = records.fixed();
     let reached = named_worker::reached(workers, Some(number), |place, worker| {
         let taken = may
             .as_mut()
             .is_none_or(|may| may.next_if_eq(&place).is_some());
         let stalled = stalls.next_if_eq(&place).is_some();
-        taken && !stalled && worker.is_available()
+        let admitted = hard_excluded.is_none_or(|hard| {
+            fixed
+                .get(place as usize)
+                .is_some_and(|row| hard.admits(place, row.engine))
+        });
+        taken && !stalled && admitted && worker.is_available()
     });
     match reached {
         Reached::Place(place) => {

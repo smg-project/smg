@@ -1124,6 +1124,37 @@ impl PoolRecords {
         Some(self.fixed.get(place as usize)?.engine)
     }
 
+    /// Resolves `tried` ranks and `tried_engines` representatives into sorted, deduplicated
+    /// place and engine indices against this pool's fixed rows.
+    pub(crate) fn resolve_hard_exclusions(
+        &self,
+        tried: impl IntoIterator<Item = WorkerId>,
+        tried_engines: impl IntoIterator<Item = WorkerId>,
+        places: &mut Vec<u32>,
+        engines: &mut Vec<u32>,
+    ) {
+        places.clear();
+        for id in tried {
+            if let Some(place) = self.place_of(id) {
+                places.push(place);
+            }
+        }
+        if places.len() > 1 {
+            places.sort_unstable();
+            places.dedup();
+        }
+        engines.clear();
+        for id in tried_engines {
+            if let Some(engine) = self.engine_index_of(id) {
+                engines.push(engine);
+            }
+        }
+        if engines.len() > 1 {
+            engines.sort_unstable();
+            engines.dedup();
+        }
+    }
+
     /// Packed engine index per row in a multi-rank pool, or empty when every worker is single-rank
     /// (where each row's engine index equals its row position).
     #[cfg(feature = "controller")]
@@ -1299,6 +1330,15 @@ impl PoolRecords {
     }
 
     pub(crate) fn facts<'a>(&'a self, live: &Live<'a>, reported: bool) -> PoolFacts<'a> {
+        self.facts_for(live, reported, None)
+    }
+
+    pub(crate) fn facts_for<'a>(
+        &'a self,
+        live: &Live<'a>,
+        reported: bool,
+        places: Option<&[u32]>,
+    ) -> PoolFacts<'a> {
         PoolFacts {
             pool_size: self.fixed.len() as u32,
             membership_epoch: live.clock.membership_epoch(),
@@ -1311,6 +1351,8 @@ impl PoolRecords {
             engines: Engines::new(self.number, &self.engine_rows, &self.engine_ends),
             word: live.word,
             places: self.places.by_id(),
+            whole_key: Some(self.whole_key),
+            places_key: places.and_then(|p| self.key_at(p)),
         }
     }
 
@@ -1721,7 +1763,10 @@ impl PoolRecords {
                 }
             }
         }
-        (rows.as_mut_slice(), self.facts(live, reported))
+        (
+            rows.as_mut_slice(),
+            self.facts_for(live, reported, Some(places)),
+        )
     }
 
     #[cold]
@@ -1755,10 +1800,20 @@ impl PoolRecords {
             {
                 reported
             }
-            _ => return self.write_over::<true, false>(workers, live, rows, stands),
+            _ => {
+                let (rows, facts) = self.write_over::<true, false>(workers, live, rows, stands);
+                return (
+                    rows,
+                    PoolFacts {
+                        places_key: cx.places.and_then(|p| self.key_at(p)),
+                        ..facts
+                    },
+                );
+            }
         };
         let stamps = live.loads.is_some() && live.stamps();
         let counted = self.counted();
+        let fast_states = counted.filter(|_| !live.counts_sessions() && live.verdicts.is_none());
         let mut refresh = |place: u32| {
             let at = place as usize;
             let Some(fixed) = self.fixed.get(at) else {
@@ -1767,11 +1822,17 @@ impl PoolRecords {
             if !cx.admits_place(place, fixed.engine) {
                 return;
             }
-            let (Some(row), Some(worker)) = (rows.get_mut(at), workers.get(at)) else {
+            let Some(row) = rows.get_mut(at) else {
                 return;
             };
-            let state = counted.and_then(|states| states.get(at)).map(Arc::as_ref);
-            live.object_as::<false>(state, worker.as_ref(), row);
+            if let Some(state) = fast_states.and_then(|states| states.get(at)) {
+                Live::state_as(state.as_ref(), row);
+            } else if let Some(worker) = workers.get(at) {
+                let state = counted.and_then(|states| states.get(at)).map(Arc::as_ref);
+                live.object_as::<false>(state, worker.as_ref(), row);
+            } else {
+                return;
+            }
             if stamps {
                 live.stamp(row);
             }
@@ -1788,7 +1849,10 @@ impl PoolRecords {
                 }
             }
         }
-        (rows.as_mut_slice(), self.facts(live, reported))
+        (
+            rows.as_mut_slice(),
+            self.facts_for(live, reported, cx.places),
+        )
     }
 
     /// The claim is never waited for: a decision that finds it taken converts nothing and writes

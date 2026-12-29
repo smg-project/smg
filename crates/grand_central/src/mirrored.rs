@@ -271,6 +271,8 @@ pub fn pool_facts() -> &'static [&'static str] {
             engines,
             word,
             places,
+            whole_key,
+            places_key,
         }
     )
 }

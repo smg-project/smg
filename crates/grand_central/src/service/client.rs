@@ -745,7 +745,11 @@ impl Client {
         if request.mirror && !reads_mirror(self.welcome.protocol) {
             return Err(Error::OutOfRange("mirror"));
         }
-        if !self.welcome.supports_tried_engines && !request.tried_engines.is_empty() {
+        let native_tried = request.demands.as_ref().is_some_and(|d| d.native_realtime)
+            && request.facts.as_ref().is_some_and(|f| !f.tried.is_empty());
+        if !self.welcome.supports_tried_engines
+            && (!request.tried_engines.is_empty() || native_tried)
+        {
             return Err(Error::OutOfRange("tried_engines"));
         }
         let cut = fit(&mut request)?;
