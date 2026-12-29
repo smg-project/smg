@@ -323,7 +323,7 @@ fn find_frame_boundary(buf: &[u8]) -> Option<(usize, usize)> {
 
 /// The line ends at the head of `bytes`. Ahead of a frame, they say nothing and would take its room:
 /// each is a blank line or the rest of a CRLF that a cut parted.
-fn blank_lines(bytes: &[u8]) -> usize {
+pub fn blank_lines(bytes: &[u8]) -> usize {
     let blank = |byte: &&u8| matches!(byte, b'\r' | b'\n');
     bytes.iter().take_while(blank).count()
 }

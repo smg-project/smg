@@ -31,7 +31,7 @@ use serde_json::{
     json,
     value::{RawValue, Value},
 };
-use smg_external_router::sse::{find_frame_boundary_from, parse_block};
+use smg_external_router::sse::{blank_lines, find_frame_boundary_from, parse_block};
 use tokio::time::{timeout_at, Instant};
 use tonic::{
     codec::{Codec, CompressionEncoding, EncodeBody, SingleMessageCompressionOverride, Streaming},
@@ -342,9 +342,9 @@ impl Events {
     /// The next event with the blank line that ends it, or what a body that ends has left.
     async fn event(&mut self) -> Result<Option<Bytes>, Status> {
         loop {
-            // An event has no empty line in front, nor the LF of a CR that ended the one before.
-            while self.held.starts_with(b"\n") {
-                self.held.advance(1);
+            let blank = blank_lines(&self.held);
+            if blank > 0 {
+                self.held.advance(blank);
                 self.begun = true;
             }
             let found = find_frame_boundary_from(&self.held, self.searched);
@@ -371,7 +371,7 @@ impl Events {
             // Most events come in a chunk of their own, which goes on as it is.
             let is_event = || {
                 let end = find_frame_boundary_from(&chunk, 0);
-                !chunk.starts_with(b"\n")
+                blank_lines(&chunk) == 0
                     && end.is_ok_and(|(length, blank)| length + blank == chunk.len())
             };
             if self.held.is_empty() && chunk.len() <= self.limit && is_event() {
