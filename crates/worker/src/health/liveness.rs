@@ -668,6 +668,15 @@ fn is_superseded(worker: &Arc<dyn Worker>) -> bool {
         .is_some_and(|worker| worker.superseded.load(Ordering::Acquire))
 }
 
+/// Whether the registry has let go of `worker`. One whose replacement has another breaker config is
+/// superseded ahead of that, while its stream still speaks for the engine of both.
+fn is_retired(worker: &Arc<dyn Worker>) -> bool {
+    worker
+        .as_any()
+        .downcast_ref::<BasicWorker>()
+        .is_some_and(|worker| worker.liveness_retired.load(Ordering::Acquire))
+}
+
 /// A reachable transport is not health: a draining engine answering 503 on `/health` still relays
 /// KV batches and answers `GetLoads`, so only an outage demotion is signalled for promotion.
 pub fn on_contact(worker: &Arc<dyn Worker>) {
@@ -1056,6 +1065,20 @@ enum Silence {
 pub(crate) fn on_load_poll(worker: &Arc<dyn Worker>, state: Option<&WorkerRuntime>, waiting: i64) {
     let (_, wedge, _) = thresholds();
     on_load_report_on(worker, state, waiting, Silence::Poll, false, None, wedge);
+}
+
+/// From its first load record on, `worker` is judged by its stream's cadence. A record that comes
+/// in behind the worker's replacement says nothing of the stream of the runtime's new owner.
+pub(crate) fn on_load_record(worker: &Arc<dyn Worker>, state: &WorkerRuntime) {
+    if state.pushes_load_records() {
+        return;
+    }
+    let _liveness = state.liveness_lock();
+    let activity = worker.engine_activity();
+    let same_engine = activity.is_none_or(|own| Arc::ptr_eq(&own, &state.engine_activity()));
+    if same_engine && !is_retired(worker) {
+        state.note_load_record();
+    }
 }
 
 pub(crate) fn on_load_report(

@@ -18,7 +18,8 @@ use arc_swap::ArcSwap;
 use kv_index::PLACEMENT_HOLDER_CAP;
 use kv_index::{
     compute_request_content_hashes, request_prefix_hashes, salt::request_content_hashes_with_seed,
-    ContentHash, GroupCap, ModelPlacements, ModelTrees, SequenceHash, TenantId, TokenTree, Tree,
+    ContentHash, GroupCap, ModelPlacements, ModelTrees, SequenceHash, StampKind, TenantId,
+    TokenTree, Tree,
 };
 use parking_lot::RwLock;
 use rand::RngExt;
@@ -50,7 +51,9 @@ use crate::{
         event_monitor::KvEventMonitor,
         index_backend::{KvIndex, CHAIN_INDEX_MAX_WORKERS},
     },
-    mesh::adapters::tree_sync::{RepairEntry, TreeDelta, TreeRepairPage, TreeSyncAdapter},
+    mesh::adapters::tree_sync::{
+        AgedRepairEntry, RepairEntry, TreeDelta, TreeRepairPage, TreeSyncAdapter,
+    },
     observability::{
         cache_trace,
         metrics::Metrics,
@@ -822,6 +825,15 @@ pub enum TreeKind {
     Token,
 }
 
+impl TreeKind {
+    fn stamp_kind(self) -> StampKind {
+        match self {
+            Self::String => StampKind::String,
+            Self::Token => StampKind::Token,
+        }
+    }
+}
+
 /// What the policy exposes to the mesh for applying remote tenant inserts to its local trees.
 pub trait TreeHandle: Send + Sync + std::fmt::Debug {
     /// Returns `false` when the path was evicted or never seen; the caller is expected to request
@@ -839,7 +851,7 @@ pub trait TreeHandle: Send + Sync + std::fmt::Debug {
         &self,
         model_id: &str,
         tree_kind: TreeKind,
-    ) -> Option<Box<dyn Iterator<Item = RepairEntry> + Send>>;
+    ) -> Option<Box<dyn Iterator<Item = AgedRepairEntry> + Send>>;
 
     /// Returns the number of entries applied (mismatched variants are skipped); idempotent for the
     /// same page.
@@ -872,31 +884,52 @@ impl TreeHandle for CacheAwarePolicy {
         &self,
         model_id: &str,
         tree_kind: TreeKind,
-    ) -> Option<Box<dyn Iterator<Item = RepairEntry> + Send>> {
+    ) -> Option<Box<dyn Iterator<Item = AgedRepairEntry> + Send>> {
         let model_id = normalize_model_key(model_id);
+        let (clock, kind) = (self.trees.stamp_clock(), tree_kind.stamp_kind());
+        // An entry waits for its page to be built, so its age is as of when it is read.
+        let ages = move |tenants: &[(TenantId, u64)]| {
+            let now = Instant::now();
+            let age = |(_, stamp): &(_, u64)| clock.idle_secs(kind, *stamp, now);
+            tenants.iter().map(age).collect()
+        };
         match tree_kind {
             TreeKind::String => {
                 let tree = self.trees.string_tree(model_id)?;
-                Some(Box::new(tree.iter_entries().map(|(path, tenants)| {
-                    RepairEntry::String { path, tenants }
+                Some(Box::new(tree.iter_entries().map(move |(path, tenants)| {
+                    let idle = ages(&tenants);
+                    (RepairEntry::String { path, tenants }, idle)
                 })))
             }
             TreeKind::Token => {
                 let tree = self.trees.token_tree(model_id)?;
-                Some(Box::new(tree.iter_entries().map(|(tokens, tenants)| {
-                    RepairEntry::Token { tokens, tenants }
-                })))
+                Some(Box::new(tree.iter_entries().map(
+                    move |(tokens, tenants)| {
+                        let idle = ages(&tenants);
+                        (RepairEntry::Token { tokens, tenants }, idle)
+                    },
+                )))
             }
         }
     }
 
     fn apply_repair_page(&self, page: &TreeRepairPage) -> usize {
         let model_id = normalize_model_key(&page.model_id);
+        let (clock, now) = (self.trees.stamp_clock(), Instant::now());
+        let kind = page.tree_kind.stamp_kind();
+        // Without a TTL no pass dates a use. This gateway then reports its uptime as the age, so a
+        // copy idle for no longer may count as used now and still never gets younger.
+        let undated = self.config.cache_ttl() >= ModelTrees::NO_TTL;
+        let stamp = |entry: usize, tenant: usize| {
+            let idle = *page.idle_secs.get(entry)?.get(tenant)?;
+            let as_now = undated && clock.started_before(idle, now);
+            (!as_now).then(|| clock.stamp(kind, idle, now))
+        };
         let mut applied: usize = 0;
         match page.tree_kind {
             TreeKind::String => {
                 let tree = self.trees.string_tree_or_new(model_id);
-                for entry in &page.entries {
+                for (i, entry) in page.entries.iter().enumerate() {
                     match entry {
                         RepairEntry::String { path, tenants } => {
                             // The path rides with its hash, so a later delta
@@ -904,8 +937,11 @@ impl TreeHandle for CacheAwarePolicy {
                             // gateway named from its own request keeps that hash
                             // (a repair fills, it never displaces).
                             let path_hash = kv_index::hash_node_path(path);
-                            for (tenant, _epoch) in tenants {
-                                tree.insert_text_with_hash_unless_named(path, tenant, path_hash);
+                            for (j, (tenant, _epoch)) in tenants.iter().enumerate() {
+                                let stamp = stamp(i, j);
+                                tree.insert_text_with_hash_unless_named(
+                                    path, tenant, path_hash, stamp,
+                                );
                             }
                             applied += 1;
                         }
@@ -922,7 +958,7 @@ impl TreeHandle for CacheAwarePolicy {
             }
             TreeKind::Token => {
                 let tree = self.trees.token_tree_or_new(model_id);
-                for entry in &page.entries {
+                for (i, entry) in page.entries.iter().enumerate() {
                     match entry {
                         RepairEntry::Token { tokens, tenants } => {
                             // A request names the sequence it routed, a repair
@@ -930,9 +966,10 @@ impl TreeHandle for CacheAwarePolicy {
                             // keeps the hash this gateway recorded itself and the
                             // repair fills the rest.
                             let path_hash = kv_index::hash_token_path(tokens);
-                            for (tenant, _epoch) in tenants {
+                            for (j, (tenant, _epoch)) in tenants.iter().enumerate() {
+                                let stamp = stamp(i, j);
                                 tree.insert_tokens_with_hash_unless_named(
-                                    tokens, tenant, path_hash,
+                                    tokens, tenant, path_hash, stamp,
                                 );
                             }
                             applied += 1;
@@ -2656,7 +2693,7 @@ impl CacheAwarePolicy {
     }
 
     /// When no deepest holder is in this pool and routable (a PD role's pool sharing the model's
-    /// index, a holder down), the full gather decides.
+    /// index, a holder down), the shallower holders decide.
     fn top_group(
         workers: &[Arc<dyn Worker>],
         table: &PoolTable<'_>,
@@ -2669,11 +2706,11 @@ impl CacheAwarePolicy {
         if deepest == 0 {
             return;
         }
-        Self::holders_at(workers, table, overlap, deepest, cap, info, all);
+        let tied = Self::holders_at(workers, table, overlap, deepest, cap, info, all, rand::rng);
         if !all.is_empty() {
             return;
         }
-        Self::all_holders(workers, table, overlap, None, info, all);
+        Self::all_holders(workers, table, &overlap[tied..], None, info, all);
         let best = all
             .iter()
             .map(|candidate| candidate.raw_score)
@@ -2682,7 +2719,12 @@ impl CacheAwarePolicy {
         Self::draw(all, cap);
     }
 
-    fn holders_at(
+    /// Moves the ties at `depth` to the front of `overlap`; returns their number, gathered or not.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "hot-path tie gather threads selection inputs and a lazy RNG hook"
+    )]
+    fn holders_at<R: RngExt>(
         workers: &[Arc<dyn Worker>],
         table: &PoolTable<'_>,
         overlap: &mut [(u32, u32)],
@@ -2690,7 +2732,9 @@ impl CacheAwarePolicy {
         cap: Option<usize>,
         info: &SelectWorkerInfo,
         group: &mut Vec<OverlapCandidate>,
-    ) {
+        make_rng: impl FnOnce() -> R,
+    ) -> usize {
+        debug_assert!(group.is_empty(), "the draw counts `group` against `take`");
         let mut tied = 0;
         for index in 0..overlap.len() {
             if overlap[index].1 == depth {
@@ -2699,28 +2743,45 @@ impl CacheAwarePolicy {
             }
         }
         let take = cap.map_or(tied, |limit| limit.min(tied));
-        if take < tied {
-            let mut rng = rand::rng();
-            for index in 0..take {
+        group.reserve(take);
+        if take == tied {
+            for &(id, _) in &overlap[..tied] {
+                Self::push_holder(workers, table, id, depth, info, group);
+            }
+        } else if take > 0 {
+            let mut rng = make_rng();
+            let mut index = 0;
+            while group.len() < take && index < tied {
                 let chosen = rng.random_range(index..tied);
                 overlap.swap(index, chosen);
+                Self::push_holder(workers, table, overlap[index].0, depth, info, group);
+                index += 1;
             }
         }
-        group.reserve(take);
-        for &(id, _) in &overlap[..take] {
-            let Some(idx) = table.candidate(id, workers) else {
-                continue;
-            };
-            if !super::is_pre_admitted() && !info.admits(workers[idx].routing_state()) {
-                continue;
-            }
-            group.push(OverlapCandidate {
-                idx,
-                raw_score: f64::from(depth),
-                effective_score: f64::from(depth),
-                group_cap: None,
-            });
+        tied
+    }
+
+    #[inline(always)]
+    fn push_holder(
+        workers: &[Arc<dyn Worker>],
+        table: &PoolTable<'_>,
+        id: u32,
+        score: u32,
+        info: &SelectWorkerInfo,
+        group: &mut Vec<OverlapCandidate>,
+    ) {
+        let Some(idx) = table.candidate(id, workers) else {
+            return;
+        };
+        if !super::is_pre_admitted() && !info.admits(workers[idx].routing_state()) {
+            return;
         }
+        group.push(OverlapCandidate {
+            idx,
+            raw_score: f64::from(score),
+            effective_score: f64::from(score),
+            group_cap: None,
+        });
     }
 
     fn draw<T>(items: &mut Vec<T>, cap: Option<usize>) {
@@ -2751,18 +2812,7 @@ impl CacheAwarePolicy {
             if score == 0 {
                 continue;
             }
-            let Some(idx) = table.candidate(id, workers) else {
-                continue;
-            };
-            if !super::is_pre_admitted() && !info.admits(workers[idx].routing_state()) {
-                continue;
-            }
-            candidates.push(OverlapCandidate {
-                idx,
-                raw_score: f64::from(score),
-                effective_score: f64::from(score),
-                group_cap: None,
-            });
+            Self::push_holder(workers, table, id, score, info, candidates);
         }
         if let Some(cap) = cap {
             if candidates.len() > cap {
