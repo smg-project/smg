@@ -3185,7 +3185,11 @@ async fn m31_flash_batching_follows_the_requested_alias() {
             panic!("a chat spec");
         };
         assert_eq!(spec.wire, wire, "{alias}");
-        assert_eq!(Wire::for_model(alias), wire, "{alias} over HTTP");
+        assert_eq!(
+            Wire::for_model(alias, Some(canonical)),
+            wire,
+            "{alias} over HTTP"
+        );
     }
 }
 

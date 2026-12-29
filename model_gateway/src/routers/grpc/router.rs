@@ -287,8 +287,9 @@ impl GrpcRouter {
                 .extension::<lora::NormalizedChatBase>()
                 .map(|_| served)
         });
-        let provider = ProviderProfile::for_resolved_model(model_id, target);
-        let validation = provider.prepare_resolved_chat(Arc::make_mut(&mut body), model_id, target);
+        let resolved = ProviderProfile::resolve(model_id, target);
+        let provider = resolved.provider;
+        let validation = resolved.prepare_chat(Arc::make_mut(&mut body));
         let result = match validation {
             Ok(()) => self.check_scope_at_admission(tenant_meta, served, false),
             Err(err) => self
@@ -1201,21 +1202,11 @@ fn canonicalize_responses_request<'a>(
     model_id: &'a str,
 ) -> (Cow<'a, str>, responses::ResponsesProfile, Option<Response>) {
     let canonical_model = worker_registry.resolve_model_alias(model_id);
-    let provider = ProviderProfile::for_resolved_model(model_id, canonical_model.as_deref());
+    let resolved = ProviderProfile::resolve(model_id, canonical_model.as_deref());
+    let provider = resolved.provider;
     let (prompt_effort, effort_refusal) = match body.reasoning.as_ref().and_then(|r| r.effort) {
-        Some(effort) => match provider.validate_responses_reasoning_effort(
-            model_id,
-            canonical_model.as_deref(),
-            effort.as_str(),
-        ) {
-            Ok(()) => (
-                Some(provider.responses_reasoning_effort(
-                    model_id,
-                    canonical_model.as_deref(),
-                    effort.as_str(),
-                )),
-                None,
-            ),
+        Some(effort) => match resolved.validate_responses_effort(effort.as_str()) {
+            Ok(()) => (Some(resolved.responses_effort(effort.as_str())), None),
             Err(err) => (
                 None,
                 Some(openai_protocol::validated::validation_error_response(&err)),

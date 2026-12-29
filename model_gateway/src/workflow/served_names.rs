@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 
 use openai_protocol::{
+    model_card::ModelCard,
     profile::{ProviderProfile, ServedModel},
     UNKNOWN_MODEL_ID,
 };
@@ -53,22 +54,26 @@ fn served_models(fleet: &ModelWorkerSnapshot) -> BTreeMap<String, ServedModel> {
     let mut served = BTreeMap::<String, ServedModel>::new();
     for worker in fleet.iter() {
         let spec = &worker.metadata().spec;
-        // The provider behind an external worker has rules of its own, for all requests to the name.
-        let external = spec.runtime_type == RuntimeType::External;
+        let mut tell = |card: &ModelCard, release| {
+            if card.id != UNKNOWN_MODEL_ID {
+                let model = served.entry(card.id.clone()).or_default();
+                model.checkpoints.insert(release);
+            }
+        };
+        // The provider behind an external worker has rules of its own, for all requests to a name
+        // that the worker was registered with. The inventory it lists later moves no name to it.
+        if spec.runtime_type == RuntimeType::External {
+            let cards = spec.models.all().iter();
+            cards.for_each(|card| tell(card, UNKNOWN_MODEL_ID));
+            continue;
+        }
         // An engine loads one checkpoint, whichever names its cards give it. TensorRT-LLM reports
         // its path as the model's id.
         let label = |name: &str| spec.labels.get(name).map(String::as_str);
         let path = label("model_path").or_else(|| label("model_id"));
         worker.any_model(&mut |card| {
-            if card.id != UNKNOWN_MODEL_ID {
-                let model = served.entry(card.id.clone()).or_default();
-                let model_type = card.hf_model_type.as_deref();
-                model.checkpoints.insert(if external {
-                    UNKNOWN_MODEL_ID
-                } else {
-                    ProviderProfile::checkpoint_release(path, model_type)
-                });
-            }
+            let model_type = card.hf_model_type.as_deref();
+            tell(card, ProviderProfile::checkpoint_release(path, model_type));
             false
         });
     }

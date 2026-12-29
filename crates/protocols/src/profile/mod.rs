@@ -69,6 +69,8 @@ pub struct ChatProfileRewrites {
     adaptive: bool,
     projected_thinking: Option<ThinkingBeforeProjection>,
     tool_references: Option<bool>,
+    /// The vendor whose rules ingress read the request by.
+    parsed_as: Option<ProviderProfile>,
 }
 
 impl ChatProfileRewrites {
@@ -453,18 +455,22 @@ impl ProviderProfile {
     /// can supply the contract only when the served model has none of its own and no
     /// configured alias gives the name to another vendor.
     pub fn for_resolved_model(requested: &str, canonical: Option<&str>) -> Self {
+        Self::resolve(requested, canonical).provider
+    }
+
+    /// [`Self::for_resolved_model`] with all that a route prepares a request by, of one reading.
+    pub fn resolve<'a>(requested: &'a str, canonical: Option<&'a str>) -> ResolvedProfile<'a> {
         let found = served::found(requested, canonical);
-        match (&found.model, found.loaded) {
+        let provider = match (&found.model, found.loaded) {
             (Some(served), loaded) => Self::for_live_alias(requested, served, loaded),
             (None, Some(release)) => Self::from_model_segments(release),
             (None, None) => for_model_in(&REGISTRY, requested),
+        };
+        ResolvedProfile {
+            provider,
+            requested,
+            found,
         }
-    }
-
-    /// Whether the request was parsed as one for another model than the route found, so that
-    /// [`Self::prepare_resolved_chat`] has to read it again.
-    pub fn parsed_as_another(requested: &str, canonical: Option<&str>) -> bool {
-        served::found(requested, canonical).model.is_some()
     }
 
     fn for_live_alias(requested: &str, served: &str, loaded: Option<&str>) -> Self {
@@ -487,12 +493,7 @@ impl ProviderProfile {
         canonical: Option<&str>,
         effort: &'a str,
     ) -> &'a str {
-        if self == Self::Zai
-            && self.is_resolved_series(requested, canonical, zai::is_forced_thinking_name)
-        {
-            return zai::glm53_level(effort).unwrap_or(effort);
-        }
-        effort
+        self.at(requested, canonical).responses_effort(effort)
     }
 
     /// Validate a Responses `reasoning.effort` for a converted Chat prompt under this profile.
@@ -504,13 +505,8 @@ impl ProviderProfile {
         canonical: Option<&str>,
         effort: &str,
     ) -> Result<(), validator::ValidationError> {
-        if self == Self::Zai
-            && self.is_resolved_series(requested, canonical, zai::is_glm54_name)
-            && zai::glm53_level(effort).is_none()
-        {
-            return Err(zai::invalid_responses_effort());
-        }
-        Ok(())
+        self.at(requested, canonical)
+            .validate_responses_effort(effort)
     }
 
     /// Recheck `tool_choice`. Live aliases recover original thinking inputs and non-Flash
@@ -524,16 +520,32 @@ impl ProviderProfile {
         requested: &str,
         canonical: Option<&str>,
     ) -> Result<(), validator::ValidationError> {
+        self.at(requested, canonical).prepare_chat(req)
+    }
+
+    fn at<'a>(self, requested: &'a str, canonical: Option<&'a str>) -> ResolvedProfile<'a> {
+        ResolvedProfile {
+            provider: self,
+            requested,
+            found: served::found(requested, canonical),
+        }
+    }
+
+    fn prepare_chat_for(
+        self,
+        req: &mut ChatCompletionRequest,
+        resolved: &ResolvedProfile,
+    ) -> Result<(), validator::ValidationError> {
         if let Some(tool_choice) = &req.tool_choice {
             crate::chat::validate_tool_choice(req, self, tool_choice)?;
         }
-        // One reading of the live target for every version rule.
-        let found = served::found(requested, canonical);
-        let (canonical, loaded) = (found.model.as_deref(), found.loaded);
-        let is = |rule: fn(&str) -> bool| self.is_live_series(requested, canonical, loaded, rule);
+        let is = |rule| resolved.is(rule);
         let flash = self == Self::Zai && is(zai::is_flash_name);
         let k3 = self == Self::Kimi && is(kimi::is_k3_name);
-        let routed = canonical.is_some();
+        // Ingress read it by the rules of another model, so those of this one apply in full.
+        let parsed_as = req.profile_rewrites.and_then(|rewrites| rewrites.parsed_as);
+        let routed = resolved.found.model.is_some()
+            || parsed_as != self.is_vendor_contract().then_some(self);
         if let Some(original) = req.profile_rewrites.take() {
             if !flash {
                 original.restore_sampling(req, k3)?;
@@ -579,16 +591,6 @@ impl ProviderProfile {
             }
             _ => Ok(()),
         }
-    }
-
-    fn is_resolved_series(
-        self,
-        requested: &str,
-        canonical: Option<&str>,
-        matches: fn(&str) -> bool,
-    ) -> bool {
-        let found = served::found(requested, canonical);
-        self.is_live_series(requested, found.model.as_deref(), found.loaded, matches)
     }
 
     fn is_live_series(
@@ -1235,12 +1237,14 @@ fn default_stream_usage(req: &mut ChatCompletionRequest) {
 fn normalize_kimi_chat(req: &mut ChatCompletionRequest) {
     let () = ALL_CHAT_EXTENSIONS_ARE_KIMI;
     kimi::normalize_chat(req);
+    set_parsed_as(req, ProviderProfile::Kimi);
 }
 
 #[inline(never)]
 fn normalize_deepseek_chat(req: &mut ChatCompletionRequest) {
     deepseek::normalize_chat(req);
     strip_foreign_chat_extensions(req, ProviderProfile::DeepSeek);
+    set_parsed_as(req, ProviderProfile::DeepSeek);
 }
 
 #[inline(never)]
@@ -1248,12 +1252,61 @@ fn normalize_minimax_chat(req: &mut ChatCompletionRequest) {
     minimax::normalize_chat(req);
     default_stream_usage(req);
     strip_foreign_chat_extensions(req, ProviderProfile::Minimax);
+    set_parsed_as(req, ProviderProfile::Minimax);
 }
 
 #[inline(never)]
 fn normalize_zai_chat(req: &mut ChatCompletionRequest) {
     zai::normalize_chat(req);
     strip_foreign_chat_extensions(req, ProviderProfile::Zai);
+    set_parsed_as(req, ProviderProfile::Zai);
+}
+
+fn set_parsed_as(req: &mut ChatCompletionRequest, vendor: ProviderProfile) {
+    req.profile_rewrites.get_or_insert_default().parsed_as = Some(vendor);
+}
+
+/// What one reading of the workers tells a route of the model behind a request's name.
+pub struct ResolvedProfile<'a> {
+    pub provider: ProviderProfile,
+    requested: &'a str,
+    found: served::Found<'a>,
+}
+
+impl ResolvedProfile<'_> {
+    fn is(&self, rule: fn(&str) -> bool) -> bool {
+        let model = self.found.model.as_deref();
+        self.provider
+            .is_live_series(self.requested, model, self.found.loaded, rule)
+    }
+
+    pub fn responses_effort<'e>(&self, effort: &'e str) -> &'e str {
+        if self.provider == ProviderProfile::Zai && self.is(zai::is_forced_thinking_name) {
+            return zai::glm53_level(effort).unwrap_or(effort);
+        }
+        effort
+    }
+
+    pub fn validate_responses_effort(
+        &self,
+        effort: &str,
+    ) -> Result<(), validator::ValidationError> {
+        if self.provider == ProviderProfile::Zai
+            && self.is(zai::is_glm54_name)
+            && zai::glm53_level(effort).is_none()
+        {
+            return Err(zai::invalid_responses_effort());
+        }
+        Ok(())
+    }
+
+    /// See [`ProviderProfile::prepare_resolved_chat`].
+    pub fn prepare_chat(
+        &self,
+        req: &mut ChatCompletionRequest,
+    ) -> Result<(), validator::ValidationError> {
+        self.provider.prepare_chat_for(req, self)
+    }
 }
 
 #[inline(never)]

@@ -16,12 +16,7 @@ const ALIAS: &str = "http-live-target/kimi-k2";
 const K3: &str = "http-live-target/kimi-k3";
 const K2: &str = "http-live-target/moonshotai/Kimi-K2.6";
 
-async fn send(
-    router: &dyn RouterTrait,
-    tenant: &TenantRequestMeta,
-    alias: &str,
-    mut fields: Value,
-) -> Response {
+async fn ingress(alias: &str, mut fields: Value) -> Arc<ChatCompletionRequest> {
     fields["model"] = json!(alias);
     if fields.get("messages").is_none() {
         fields["messages"] = json!([{"role":"user", "content":"hi"}]);
@@ -33,7 +28,17 @@ async fn send(
     let ValidatedJson(chat) = ValidatedJson::<ChatCompletionRequest>::from_request(request, &())
         .await
         .expect("valid ingress");
-    router.route_chat(None, tenant, Arc::new(chat), alias).await
+    Arc::new(chat)
+}
+
+async fn send(
+    router: &dyn RouterTrait,
+    tenant: &TenantRequestMeta,
+    alias: &str,
+    fields: Value,
+) -> Response {
+    let chat = ingress(alias, fields).await;
+    router.route_chat(None, tenant, chat, alias).await
 }
 
 type Recorded = Arc<std::sync::Mutex<Vec<(String, Value)>>>;
@@ -335,22 +340,30 @@ async fn neither_http_route_grants_medium_to_a_direct_k3_with_an_inactive_k31_al
 #[tokio::test]
 async fn both_http_routes_judge_a_k3_that_took_over_the_alias_of_a_k2_as_a_k3() {
     const K3: &str = "http-handoff/kimi-k3";
-    let told = ServedModel {
+    let tell = |told: &ServedModel| {
+        ProviderProfile::set_served_models(&[("http-handoff/foo", told)].into());
+    };
+    let alias = ServedModel {
         checkpoints: ["kimi-k2"].into(),
         aliases: [K3.to_owned()].into(),
     };
-    ProviderProfile::set_served_models(&[("http-handoff/foo", &told)].into());
     let (single, pair, recorded) = http_workers(K3, "http-handoff/unused").await;
     let tenant = TenantRequestMeta::new(TenantKey::new("test-tenant"));
     let routes: [&dyn RouterTrait; 2] = [&single, &pair];
     for router in routes {
-        let response = send(router, &tenant, K3, json!({"temperature": 0.3})).await;
-        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
-            .await
-            .expect("error");
-        let body: Value = serde_json::from_slice(&bytes).expect("error");
-        assert_eq!(body["error"]["code"], "temperature_not_allowed");
+        // The parser hears of the takeover after the route, or between the two.
+        for by_then in [&alias, &ServedModel::default()] {
+            tell(&alias);
+            let chat = ingress(K3, json!({"temperature": 0.3})).await;
+            tell(by_then);
+            let response = router.route_chat(None, &tenant, chat, K3).await;
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .expect("error");
+            let body: Value = serde_json::from_slice(&bytes).expect("error");
+            assert_eq!(body["error"]["code"], "temperature_not_allowed");
+        }
     }
     assert!(recorded
         .iter()

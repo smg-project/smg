@@ -169,6 +169,27 @@ fn a_name_that_a_provider_serves_too_has_no_rules_from_a_checkpoint() {
 }
 
 #[test]
+fn an_inventory_of_a_provider_takes_no_name_from_the_workers() {
+    const FOO: &str = "followed-inventory/foo";
+    const ALIAS: &str = "followed-inventory/prod";
+    let mut fleet = Fleet::new();
+    let card = ModelCard::new(FOO).with_alias(ALIAS);
+    fleet.register(worker(
+        "grpc://own:1",
+        card,
+        "org/Kimi-K3",
+        RuntimeType::Vllm,
+    ));
+    let other = ModelCard::new("followed-inventory/other");
+    let provider = worker("https://provider:443", other, "", RuntimeType::External);
+    fleet.register(Arc::clone(&provider));
+    let inventory = vec![ModelCard::new(ALIAS)];
+    assert!(fleet.registry.refresh_models(&provider, inventory));
+    fleet.names.follow(&fleet.registry, None, false);
+    assert_eq!(ProviderProfile::for_model(ALIAS), ProviderProfile::Kimi);
+}
+
+#[test]
 fn an_external_worker_leaves_its_names_to_the_provider() {
     const FOO: &str = "followed-external/foo";
     const ALIAS: &str = "followed-external/prod";

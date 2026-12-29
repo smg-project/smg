@@ -31,9 +31,9 @@ impl Wire {
         }
     }
 
-    /// Pass the model name as requested, including any alias, to match request validation.
-    pub(crate) fn for_model(model: &str) -> Self {
-        Self::of(ProviderProfile::for_model(model), model)
+    /// `model` is the name as requested, alias included, and `canonical` what the route found.
+    pub(crate) fn for_model(model: &str, canonical: Option<&str>) -> Self {
+        Self::of(ProviderProfile::for_resolved_model(model, canonical), model)
     }
 
     pub(crate) fn stream(self, options: Option<&StreamOptions>) -> StreamShape {

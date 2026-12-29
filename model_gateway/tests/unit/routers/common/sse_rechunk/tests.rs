@@ -93,7 +93,7 @@ fn content_sizes(evs: &[Value]) -> Vec<usize> {
 #[test]
 fn m31_flash_releases_content_after_five_single_character_deltas_and_m3_after_eighty() {
     for (model, threshold) in [("MiniMax-M3.1-Flash", 5), ("MiniMax-M3", 80)] {
-        let mut r = Wire::for_model(model).rechunker().unwrap();
+        let mut r = Wire::for_model(model, None).rechunker().unwrap();
         for _ in 1..threshold {
             assert!(r.feed(chunk("字")).is_empty(), "{model}");
         }
@@ -109,7 +109,9 @@ fn m31_flash_releases_content_after_five_single_character_deltas_and_m3_after_ei
 #[test]
 fn m31_flash_sends_the_first_reasoning_character_immediately() {
     for field in ["reasoning_content", "reasoning"] {
-        let mut r = Wire::for_model("MiniMax-M3.1-Flash").rechunker().unwrap();
+        let mut r = Wire::for_model("MiniMax-M3.1-Flash", None)
+            .rechunker()
+            .unwrap();
         let delta = |text: &str| bytes(reasoning_event(text).replace("reasoning_content", field));
         assert!(r.feed(delta("")).is_empty());
         let first = events(&r.feed(delta("想")));
@@ -124,7 +126,9 @@ fn m31_flash_sends_the_first_reasoning_character_immediately() {
 /// A short answer still has a normal packet. Later content and tool arguments keep batching.
 #[test]
 fn m31_flash_waits_for_five_content_characters_once() {
-    let mut r = Wire::for_model("MiniMax-M3.1-Flash").rechunker().unwrap();
+    let mut r = Wire::for_model("MiniMax-M3.1-Flash", None)
+        .rechunker()
+        .unwrap();
     assert!(!r.feed(bytes(reasoning_event("想"))).is_empty());
     assert!(r.feed(chunk("你好世界")).is_empty());
     assert_eq!(contents(&[r.feed(chunk("！"))]), ["你好世界！"]);

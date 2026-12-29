@@ -698,6 +698,28 @@ mod tests {
     }
 
     #[test]
+    fn a_request_whose_name_changes_hands_is_read_by_one_model_alone() {
+        const PRO: &str = "served-change/deepseek-v4-pro";
+        let off = json!({"thinking": {"type": "disabled"}, "reasoning_effort": "high"});
+        set("served-change/foo", &told(["minimax-m3"], [PRO]));
+        let mut request = parse(PRO, &off).expect("MiniMax takes it");
+        // The event comes between ingress and the route.
+        set("served-change/foo", &ServedModel::default());
+        let resolved = ProviderProfile::resolve(PRO, None);
+        assert_eq!(resolved.prepare_chat(&mut request), Ok(()));
+        let kwargs = request.chat_template_kwargs.unwrap_or_default();
+        assert_eq!(kwargs.get("thinking"), Some(&json!(false)));
+
+        const PROD: &str = "served-change/prod";
+        set("served-change/bar", &told(["glm-5.3"], [PROD]));
+        let mut request = parse(PROD, &json!({"reasoning_effort": "medium"})).expect("GLM's");
+        let resolved = ProviderProfile::resolve(PROD, None);
+        set(PROD, &told(["deepseek-v4-pro"], []));
+        assert_eq!(resolved.prepare_chat(&mut request), Ok(()));
+        assert_eq!(request.reasoning_effort.as_deref(), Some("high"));
+    }
+
+    #[test]
     fn names_contradict_a_checkpoint_of_another_vendor_or_release() {
         const FOO: &str = "served-contradict/foo";
         ProviderProfile::register_model_aliases([("served-contradict/kimi-k3", FOO)]);

@@ -34,8 +34,10 @@ fn the_model_refines_only_the_selected_profile() {
         ("gpt-4o", Wire::OpenAi),
         ("self-hosted-model", Wire::OpenAi),
     ] {
-        assert_eq!(Wire::for_model(model), wire, "{model}");
+        assert_eq!(Wire::for_model(model, None), wire, "{model}");
     }
+    let found = Wire::for_model("unrecorded/fast", Some("MiniMax-M3"));
+    assert_eq!(found, Wire::Minimax);
 }
 
 #[test]
