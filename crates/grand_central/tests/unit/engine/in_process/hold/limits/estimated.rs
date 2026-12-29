@@ -734,12 +734,21 @@ async fn a_ticket_swept_inside_its_turns_decision_hands_its_charge_to_the_next_o
 }
 
 #[tokio::test]
-async fn a_ticket_swept_under_a_limit_of_requests_hands_its_charge_to_the_next_one() {
+async fn a_ticket_swept_under_no_limit_of_tokens_hands_its_charge_to_the_next_one() {
     use crate::engine::in_process::tickets::tests::at_the_file;
 
     let whole = f64::from(PROMPT);
-    for (swept, paid) in [(false, false), (true, false), (true, true)] {
-        let case = format!("swept {swept}, paid ahead {paid}");
+    let requests = json!([{ "by": "admission", "requests_per_minute": 600, "mode": "enforce" }]);
+    let none = json!([]);
+    for (limits, elsewhere, swept, paid) in [
+        (&requests, false, false, false),
+        (&requests, false, true, false),
+        (&requests, false, true, true),
+        (&none, false, false, false),
+        (&none, false, true, false),
+        (&none, true, true, false),
+    ] {
+        let case = format!("{limits}, others limited {elsewhere}, swept {swept}, paid {paid}");
         let members = PublishedList::new(pool(2));
         let tokens = prompt(0);
         let entry = Entry::of(&tokens);
@@ -747,21 +756,27 @@ async fn a_ticket_swept_under_a_limit_of_requests_hands_its_charge_to_the_next_o
         drop(fitted);
         engine.sweep(Instant::now());
         assert_eq!(engine.turn(ticket).await, Turn::Now);
-        let push = |generation, limits: &Value| {
+        let push = |generation, limits: &Value, elsewhere: bool| {
             let load_limits =
                 json!({ "single": [{ "limit": 1.5, "metrics": [{ "name": "sent.requests" }] }] });
             let mut next = limited_by(holding(stock("cache_aware"), 1, load_limits, 8), limits);
             next.generation = generation;
+            if elsewhere {
+                let other = json!({ "rate_limits": by_kind(12_000) });
+                let other = serde_json::from_value(other).expect("a well-formed admission");
+                next.admissions.insert("other".to_owned(), other);
+                let mut binding = next.bindings[0].clone();
+                binding.matcher.model = "other".to_owned();
+                binding.admission = Some("other".to_owned());
+                next.bindings.insert(0, binding);
+            }
             engine.apply(validated(&next)).expect("a later generation");
         };
 
-        push(
-            2,
-            &json!([{ "by": "admission", "requests_per_minute": 600, "mode": "enforce" }]),
-        );
+        push(2, limits, elsewhere);
         if swept {
             let sends = refilled(engine, &members);
-            let requests = charged(engine);
+            let before = charged(engine);
             at_the_file(move || engine.sweep(Instant::now() + DISPATCH_TTL));
             let named = Cell::new(paid.then(|| Arc::from("batch")));
             let ask = PlaceRequest {
@@ -772,14 +787,14 @@ async fn a_ticket_swept_under_a_limit_of_requests_hands_its_charge_to_the_next_o
                 panic!("the workers took other sends since its turn came: {case}");
             };
             assert_ne!(next.id, ticket.id, "the sweep took its ticket: {case}");
-            assert_eq!(charged(engine), requests, "it is charged once: {case}");
+            assert_eq!(charged(engine), before, "it is charged once: {case}");
             ticket = next;
             drop(sends);
             engine.sweep(Instant::now());
             assert_eq!(engine.turn(ticket).await, Turn::Now);
         }
 
-        push(3, &by_kind(12_000));
+        push(3, &by_kind(12_000), false);
         freeze_refill(engine);
         let [uncached, cached] = inputs(engine);
         let placed = engine.place(&stating(-100, Some(ticket), &members, &entry));
