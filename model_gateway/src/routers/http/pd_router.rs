@@ -48,7 +48,8 @@ use super::{
     request_body::RawBody,
     stream_failure::{cause, head_success_recorded, RelaySource},
     stream_relay::{relay_streaming_body, ChunkHook, ChunkMode, ChunkStep, Relay},
-    tenant_rate_limit::{self, TenantCharge},
+    tenant_rate_limit,
+    token_estimate::TenantCharge,
     usage, ResolvedModel,
 };
 use crate::{
