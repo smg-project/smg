@@ -461,6 +461,12 @@ impl ProviderProfile {
         }
     }
 
+    /// Whether the request was parsed as one for another model than the route found, so that
+    /// [`Self::prepare_resolved_chat`] has to read it again.
+    pub fn parsed_as_another(requested: &str, canonical: Option<&str>) -> bool {
+        served::found(requested, canonical).model.is_some()
+    }
+
     fn for_live_alias(requested: &str, served: &str, loaded: Option<&str>) -> Self {
         let own = Self::for_served_model(served, loaded);
         if own.is_vendor_contract() {
@@ -654,7 +660,15 @@ impl ProviderProfile {
     /// MiniMax-M3.1-Flash permits small text deltas at the start of a chat stream.
     /// Opaque names inherit this contract only when their vendor names agree.
     pub fn allows_small_initial_deltas(self, model: &str) -> bool {
-        self == Self::Minimax && served_under(model, minimax::is_m31_flash_name)
+        let is_flash = minimax::is_m31_flash_name;
+        let named = Self::from_model_segments(model) == self;
+        self == Self::Minimax
+            && match served::live(model) {
+                // An alias that names the vendor asks for the batching that its own name tells.
+                Some(live) if named && !live.is_of(model) => is_flash(model),
+                Some(live) => live.holds(model, is_flash),
+                None => served_under_in(&REGISTRY, model, is_flash),
+            }
     }
 
     /// The thinking on/off preference the profile reads from a request's

@@ -53,10 +53,8 @@ fn served_models(fleet: &ModelWorkerSnapshot) -> BTreeMap<String, ServedModel> {
     let mut served = BTreeMap::<String, ServedModel>::new();
     for worker in fleet.iter() {
         let spec = &worker.metadata().spec;
-        // The provider behind an external worker has rules of its own.
-        if spec.runtime_type == RuntimeType::External {
-            continue;
-        }
+        // The provider behind an external worker has rules of its own, for all requests to the name.
+        let external = spec.runtime_type == RuntimeType::External;
         // An engine loads one checkpoint, whichever names its cards give it. TensorRT-LLM reports
         // its path as the model's id.
         let label = |name: &str| spec.labels.get(name).map(String::as_str);
@@ -65,8 +63,11 @@ fn served_models(fleet: &ModelWorkerSnapshot) -> BTreeMap<String, ServedModel> {
             if card.id != UNKNOWN_MODEL_ID {
                 let model = served.entry(card.id.clone()).or_default();
                 let model_type = card.hf_model_type.as_deref();
-                let release = ProviderProfile::checkpoint_release(path, model_type);
-                model.checkpoints.insert(release);
+                model.checkpoints.insert(if external {
+                    UNKNOWN_MODEL_ID
+                } else {
+                    ProviderProfile::checkpoint_release(path, model_type)
+                });
             }
             false
         });

@@ -83,6 +83,10 @@ pub(super) struct Live {
 }
 
 impl Live {
+    pub(super) fn is_of(&self, model: &str) -> bool {
+        *self.model == *model
+    }
+
     pub(super) fn holds(&self, name: &str, matches: impl Fn(&str) -> bool) -> bool {
         self.profile
             .is_live_series(name, Some(&self.model), self.loaded, matches)
@@ -112,7 +116,7 @@ pub(super) struct Found<'a> {
 pub(super) fn found<'a>(requested: &'a str, canonical: Option<&'a str>) -> Found<'a> {
     let model = canonical.unwrap_or(requested);
     let (model, loaded) = match live(model) {
-        Some(own) if *own.model == *model => (canonical.map(Cow::Borrowed), own.loaded),
+        Some(own) if own.is_of(model) => (canonical.map(Cow::Borrowed), own.loaded),
         Some(alias) if canonical.is_none() => {
             if Named::of(requested).leaves_open(alias.profile) {
                 (Some(alias.model.to_string().into()), alias.loaded)
@@ -205,10 +209,10 @@ impl ProviderProfile {
         }
     }
 
-    /// Record what the workers of each model tell of it, in place of what they told before, for
-    /// all of them at once. An empty [`ServedModel`] forgets the model. A version in the model's
-    /// own name or in a configured alias ([`Self::register_model_aliases`]) comes before the
-    /// checkpoints. An alias is judged as the route judges it.
+    /// Record what the workers of each model tell of it, in place of what they told before. An
+    /// empty [`ServedModel`] forgets the model. A version in the model's own name comes before the
+    /// checkpoints, as does, where that names no vendor, one in a configured alias of it
+    /// ([`Self::register_model_aliases`]). An alias is judged as the route judges it.
     pub fn set_served_models(told: &BTreeMap<&str, &ServedModel>) {
         if told.is_empty() {
             return;
@@ -279,11 +283,12 @@ impl ProviderProfile {
     /// its workers loaded.
     fn loaded_release(model: &str, told: &ServedModel) -> Option<&'static str> {
         let named = Named::of(model);
-        let checkpoints = &told.checkpoints;
-        if checkpoints.iter().any(|loaded| named.contradicts(loaded)) {
+        // One release stands for all that the rules read alike, as `minimax-m3` for M2.
+        let read_as = &told.checkpoints;
+        if read_as.iter().any(|loaded| named.contradicts(loaded)) {
             tracing::warn!(
                 model,
-                ?checkpoints,
+                ?read_as,
                 "requests for this model follow its name or its configured aliases, not what \
                  some of its workers loaded"
             );
@@ -293,10 +298,10 @@ impl ProviderProfile {
             return None;
         }
         let Some(vendor) = told.vendor() else {
-            if checkpoints.len() > 1 {
+            if read_as.len() > 1 {
                 tracing::warn!(
                     model,
-                    ?checkpoints,
+                    ?read_as,
                     "requests for this model follow no checkpoint's rules: its workers loaded \
                      models of several vendors, or one does not tell what it loaded"
                 );
@@ -306,11 +311,11 @@ impl ProviderProfile {
         tracing::info!(
             model,
             ?vendor,
-            ?checkpoints,
+            ?read_as,
             "requests for this model follow the rules of its checkpoint's vendor"
         );
         let mut releases = RELEASES.iter().map(|(_, release, _)| *release);
-        releases.find(|release| checkpoints.contains(release))
+        releases.find(|release| read_as.contains(release))
     }
 }
 
@@ -581,7 +586,6 @@ mod tests {
         const PROD: &str = "served-version/prod";
         const FLASH: &str = "served-version/glm-5.3-flash";
         const OLDER: &str = "served-version/glm-5.2";
-        // The name of this model is configured for another one too.
         const CHAINED: &str = "served-version/chained";
         const CHAINED_FLASH: &str = "served-version/chained/glm-5.3-flash";
         let is_flash = |name| ProviderProfile::for_model(name).supports_chat_tool_references(name);

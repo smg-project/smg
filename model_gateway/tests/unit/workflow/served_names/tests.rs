@@ -156,6 +156,19 @@ fn a_burst_of_events_is_read_once_after_the_last_of_them() {
 }
 
 #[test]
+fn a_name_that_a_provider_serves_too_has_no_rules_from_a_checkpoint() {
+    const FOO: &str = "followed-shared/foo";
+    let mut fleet = Fleet::new();
+    fleet.register(loaded("grpc://own:1", FOO, OPAQUE_PATH, "kimi_k3"));
+    let card = ModelCard::new(FOO).with_hf_model_type("kimi_k3");
+    let url = "https://provider:443";
+    let provider = fleet.register(worker(url, card, "org/Kimi-K3", RuntimeType::External));
+    assert_eq!(ProviderProfile::for_model(FOO), ProviderProfile::Generic);
+    fleet.remove(&provider);
+    assert_eq!(ProviderProfile::for_model(FOO), ProviderProfile::Kimi);
+}
+
+#[test]
 fn an_external_worker_leaves_its_names_to_the_provider() {
     const FOO: &str = "followed-external/foo";
     const ALIAS: &str = "followed-external/prod";

@@ -66,9 +66,10 @@ All notable changes to `openai-protocol` are recorded here, newest first.
   `profile::ServedModel`. A host records what the workers of a model tell of it, and a model whose
   name does not tell its checkpoint (`foo`, `kimi-prod`) follows the rules of the checkpoint they
   loaded, as an alias of a model card follows those of the model it names, version included. A
-  version in the model's own name or in an alias recorded by
-  `ProviderProfile::register_model_aliases` comes first, and a pool takes a vendor's rules only
-  while every checkpoint in it is known to be that vendor's.
+  version in the model's own name comes first, as does, where that names no vendor, one in an alias
+  recorded by `ProviderProfile::register_model_aliases`. A pool takes a vendor's rules only while
+  every checkpoint in it is known to be that vendor's. `ProviderProfile::parsed_as_another` tells a
+  route that a request was parsed as one for another model than it found.
 - Z.AI profile support for GLM-5.4 (`glm-5.4` / `glm_loop`), matching GLM-5.3-Flash sampling
   defaults, `temperature` in `[0, 1]`, `do_sample` boolean validation, `tool_reference` content
   parts, forced thinking (refusing `thinking.type: disabled`), and three-tier effort mapping
