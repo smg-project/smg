@@ -692,7 +692,7 @@ An SMG gateway does (`InProcess::render_series`), and so does the standalone con
   The next request on the new list brings them back, and no alert on their values fires in between.
 
 - A prefill or decode role whose last worker left has no such request.
-  The gateway refuses each request for that pair ahead of the engine, so the role has no row until a worker joins it and a request follows.
+  The gateway refuses each request for that pair ahead of the engine, so neither role has a row until a worker joins the empty one and a request follows.
 
 - `smg_policy_admission_tickets_total{admission,band,end}` counts the tickets that ended, each once.
   `end` is `turn`, `waited`, `closed`, `client` or `abandoned`, and `aged` under a queue that ages.

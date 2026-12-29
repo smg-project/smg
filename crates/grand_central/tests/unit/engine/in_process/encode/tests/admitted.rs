@@ -2,14 +2,16 @@
 //! binding mismatch can decline the request.
 
 use serde_json::{json, Value};
-use smg_worker::load::state::one_rank_load_reqs_only;
+use smg_worker::{load::state::one_rank_load_reqs_only, test_support::count_worker_reads};
 
 use super::*;
 use crate::{
     document::spec::{Admission, ProfileNames, TenantSpec},
     engine::{
         decision::{ADMISSION_LIMIT, BINDING},
-        framework::admission::{edges::tests::logged, AdmissionResult, LoadLimits},
+        framework::admission::{
+            edges::tests::logged, on_between_pools, AdmissionResult, LoadLimits,
+        },
         in_process::{made::Made, request::PlaceRequest, task::tests::publish_reports},
     },
 };
@@ -613,41 +615,55 @@ fn a_request_whose_load_limits_read_the_encoders_has_each_new_list_of_theirs_ask
     assert!(encoders_asked(&host), "a request left to its pair");
 }
 
+const NO_ENCODER: &str = "has no list with a worker: it closes nothing";
+
+fn beside_one_encoder(scheduled: bool) -> Host {
+    let mut written = json!({ "load_limits": {
+        "prefill": [{ "limit": 100, "metrics": [{ "name": "sent.requests" }] }],
+        "encode": [{ "limit": 4, "metrics": [{ "name": "load.queued" }] }],
+    } });
+    if scheduled {
+        written["scheduler"] = json!({
+            "retry_after_s": { "min": 1, "max": 2 },
+            "queues": [{ "priority": -1, "size": 8, "timeout_ms": 1000 }],
+        });
+    }
+    let mut document = stock();
+    let admission = serde_json::from_value(written).expect("a well-formed admission");
+    document.admissions.insert("batch".to_owned(), admission);
+    document.bindings[0].admission = Some("batch".to_owned());
+    let catalog = StageRegistry::builtin().holding_requests();
+    let spec = AppliedSpec::validate_in(&document, &catalog, &[]);
+    let mut host = Host::under(spec.expect("the document validates"), 2, 2, 1);
+    host.loads = Some(reports(0));
+    host
+}
+
+fn asks_with_an_item(host: &Host) -> Decision {
+    let encoders = vec![of(1); host.lists[2].workers().len()];
+    let keys = [Identity::plain("item")];
+    let mut placed = EncodePlaced::new();
+    host.decide((&encoders, &[1, 1]), &keys, None, &mut placed)
+        .0
+}
+
+fn counted_of_model_a(host: &Host) -> Vec<u32> {
+    let mut counted = Vec::new();
+    host.engine.admission_load_limits(|load_limit| {
+        if load_limit.model == "model-a" {
+            counted.push(load_limit.workers);
+        }
+    });
+    counted
+}
+
 #[test]
 fn the_next_request_behind_the_last_encoder_warns_once_and_shows_no_worker() {
     for scheduled in [false, true] {
         let case = format!("scheduled: {scheduled}");
-        let mut written = json!({ "load_limits": {
-            "prefill": [{ "limit": 100, "metrics": [{ "name": "sent.requests" }] }],
-            "encode": [{ "limit": 4, "metrics": [{ "name": "load.queued" }] }],
-        } });
-        if scheduled {
-            written["scheduler"] = json!({
-                "retry_after_s": { "min": 1, "max": 2 },
-                "queues": [{ "priority": -1, "size": 8, "timeout_ms": 1000 }],
-            });
-        }
-        let mut document = stock();
-        let admission = serde_json::from_value(written).expect("a well-formed admission");
-        document.admissions.insert("batch".to_owned(), admission);
-        document.bindings[0].admission = Some("batch".to_owned());
-        let catalog = StageRegistry::builtin().holding_requests();
-        let spec = AppliedSpec::validate_in(&document, &catalog, &[]);
-        let mut host = Host::under(spec.expect("the document validates"), 2, 2, 1);
-        host.loads = Some(reports(0));
-        let ask = |host: &Host, encoders: &[EncoderFacts]| {
-            let mut placed = EncodePlaced::new();
-            let keys = [Identity::plain("item")];
-            host.decide((encoders, &[1, 1]), &keys, None, &mut placed).0
-        };
-        let counted = |host: &Host| {
-            let mut counted = Vec::new();
-            host.engine
-                .admission_load_limits(|load_limit| counted.push(load_limit.workers));
-            counted
-        };
-        assert!(ask(&host, &[of(1)]).pick().is_some(), "{case}");
-        assert_eq!(counted(&host), [2, 1], "{case}");
+        let mut host = beside_one_encoder(scheduled);
+        assert!(asks_with_an_item(&host).pick().is_some(), "{case}");
+        assert_eq!(counted_of_model_a(&host), [2, 1], "{case}");
 
         let encoder = Arc::clone(host.lists[2].workers());
         host.lists[2] = PublishedList::new(Arc::from([]));
@@ -656,24 +672,79 @@ fn the_next_request_behind_the_last_encoder_warns_once_and_shows_no_worker() {
             said, "",
             "{case}: another encoder can stand in the next list"
         );
-        assert_eq!(counted(&host), [2], "{case}: the next list is unasked");
+        assert_eq!(counted_of_model_a(&host), [2], "{case}: no list is asked");
+
+        let said = logged(|| assert!(asks_with_an_item(&host).pick().is_none(), "{case}"));
+        assert_eq!(said.matches(NO_ENCODER).count(), 1, "{case}: {said}");
+        assert_eq!(said.lines().count(), 1, "{case}: {said}");
+        assert_eq!(counted_of_model_a(&host), [2, 0], "{case}: at that request");
 
         let said = logged(|| {
             for _ in 0..2 {
-                assert!(ask(&host, &[]).pick().is_none(), "{case}: no encoder");
                 host.engine.sweep(Instant::now());
+                assert!(asks_with_an_item(&host).pick().is_none(), "{case}");
             }
         });
-        let warned = said.matches("has no list with a worker: it closes nothing");
-        assert_eq!(warned.count(), 1, "{case}: {said}");
-        assert_eq!(said.lines().count(), 1, "{case}: {said}");
-        assert_eq!(counted(&host), [2, 0], "{case}: the list holds no encoder");
+        assert_eq!(said, "", "{case}: it is said once");
+        assert_eq!(counted_of_model_a(&host), [2, 0], "{case}");
 
         host.lists[2] = PublishedList::new(encoder);
-        let said = logged(|| assert!(ask(&host, &[of(1)]).pick().is_some(), "{case}"));
+        let said = logged(|| assert!(asks_with_an_item(&host).pick().is_some(), "{case}"));
         assert_eq!(said.matches("counts a worker again").count(), 1, "{said}");
-        assert_eq!(counted(&host), [2, 1], "{case}");
+        assert_eq!(counted_of_model_a(&host), [2, 1], "{case}");
     }
+}
+
+/// A whole pass of the admission reads each worker it holds, those of another model too.
+#[test]
+fn an_empty_list_of_the_encoders_joins_once_and_has_no_worker_read() {
+    let mut host = beside_one_encoder(false);
+    let reads = Arc::new(AtomicUsize::new(0));
+    let others = [0, 1, 2].map(|list| {
+        let other = |at| ready_worker(&format!("http://other-{list}-{at}:8000"), "model-b");
+        let counting = |at| count_worker_reads(other(at), Arc::clone(&reads));
+        PublishedList::new((0..2).map(counting).collect())
+    });
+    let own = std::mem::replace(&mut host.lists, others);
+    let keys = [Identity::plain("item")];
+    assert!(decided_for(&host, "model-b", &keys).pick().is_some());
+    let _others = std::mem::replace(&mut host.lists, own);
+    assert!(asks_with_an_item(&host).pick().is_some());
+    assert_eq!(counted_of_model_a(&host), [2, 1]);
+
+    let joins = Arc::new(AtomicUsize::new(0));
+    let ask = |host: &Host| {
+        let joins = Arc::clone(&joins);
+        on_between_pools(move |pool| {
+            assert_eq!(pool, LoadLimits::ENCODERS);
+            joins.fetch_add(1, Ordering::Relaxed);
+        });
+        assert!(asks_with_an_item(host).pick().is_none(), "no encoder");
+        on_between_pools(|_| {});
+    };
+    reads.store(0, Ordering::Relaxed);
+    let said = logged(|| {
+        for lists in 1..=2 {
+            host.lists[2] = PublishedList::new(Arc::from([]));
+            for _ in 0..3 {
+                ask(&host);
+                let seen = [&reads, &joins].map(|count| count.load(Ordering::Relaxed));
+                assert_eq!(seen, [0, lists], "worker reads, and joins of {lists} lists");
+            }
+        }
+    });
+    assert_eq!(said, "", "the encoder that left counts until the upkeep");
+    assert_eq!(counted_of_model_a(&host), [2, 1]);
+
+    let said = logged(|| host.engine.sweep(Instant::now()));
+    assert_eq!(said.matches(NO_ENCODER).count(), 1, "{said}");
+    assert_eq!(said.lines().count(), 1, "{said}");
+    assert_eq!(counted_of_model_a(&host), [2, 0]);
+    let said = logged(|| {
+        ask(&host);
+        host.engine.sweep(Instant::now());
+    });
+    assert_eq!(said, "", "it is said once");
 }
 
 fn prefills_asked(host: &Host) -> bool {
