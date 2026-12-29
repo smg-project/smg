@@ -13,6 +13,7 @@ use crate::{
 
 mod accounted;
 mod decayed;
+mod kv_limits;
 mod prefix_affinity;
 mod tempered;
 mod warmup_slice;
