@@ -19,7 +19,8 @@ use crate::identity::{
 pub struct WorkerRemovalRequest {
     pub url: String,
     /// Revision guards by registry worker id; a worker missing from the map is left alone, an id
-    /// mapped to `None` is removed at any revision, and a `None` map removes every match.
+    /// mapped to `None` is removed at any revision, and a `None` map removes every match. Mapped to
+    /// `None`, an id that names the URL and has no worker of its own is a group's: every rank goes.
     pub expected_revisions: Option<HashMap<String, Option<u64>>>,
 }
 
@@ -57,6 +58,15 @@ impl<H: WorkflowHost> StepExecutor<WorkerRemovalWorkflowData<H>> for FindWorkers
                         }
                     }
                 }
+            }
+            // Read when the removal runs: a registration that failed has given its id back by then.
+            let group = registry
+                .get_id_by_url_or_reservation(&request.url)
+                .filter(|id| registry.get(id).is_none());
+            if group.is_some_and(|id| expected_revisions.get(id.as_str()) == Some(&None)) {
+                let ranks = workers_to_remove.iter();
+                let ids = ranks.filter_map(|rank| registry.get_id_by_url(rank.url()));
+                expected_revisions.extend(ids.map(|id| (id.as_str().to_owned(), None)));
             }
             // An id absent from the map or a moved revision means a different worker, skipped until
             // the next reconcile pass.
@@ -170,5 +180,89 @@ mod tests {
         assert_eq!(registry.len(), 1);
         assert!(registry.get(&sibling).is_some());
         assert!(registry.get_url_by_id(&id).is_none());
+    }
+
+    /// Runs the removal's selection, `between`, and the registry step at `http://group:8000`.
+    async fn remove_pinned(
+        registry: &Arc<WorkerRegistry>,
+        pins: HashMap<String, Option<u64>>,
+        between: impl FnOnce(),
+    ) {
+        use wfaas::{StepExecutor, WorkflowContext, WorkflowInstanceId};
+
+        use crate::{
+            jobs::WorkerJobAsker,
+            workflow::{DrainWorkersStep, RemoveFromWorkerRegistryStep},
+        };
+
+        let data = WorkerRemovalWorkflowData {
+            config: WorkerRemovalRequest {
+                url: "http://group:8000".to_owned(),
+                expected_revisions: Some(pins),
+            },
+            asker: WorkerJobAsker::Api,
+            workers_to_remove: None,
+            worker_urls: Vec::new(),
+            affected_models: Default::default(),
+            host: Some(Arc::new(RegistryHost {
+                worker_registry: Arc::clone(registry),
+            })),
+            actual_workers_to_remove: None,
+            drained_workers: Vec::new(),
+            removed_workers: Vec::new(),
+        };
+        let mut context = WorkflowContext::new(WorkflowInstanceId::new(), data);
+        FindWorkersToRemoveStep.execute(&mut context).await.unwrap();
+        between();
+        DrainWorkersStep.execute(&mut context).await.unwrap();
+        let removed = RemoveFromWorkerRegistryStep.execute(&mut context).await;
+        removed.unwrap();
+    }
+
+    fn rank(rank: usize) -> Arc<dyn Worker> {
+        let builder = BasicWorkerBuilder::new("http://group:8000");
+        Arc::new(builder.dp_config(rank, 2).build())
+    }
+
+    #[tokio::test]
+    async fn a_groups_id_takes_its_ranks_as_they_stand_and_no_other_id_does() {
+        let url = "http://group:8000";
+        for (case, left) in [
+            ("the group's id", 0),
+            ("the group's id, a rank rebuilt since the selection", 0),
+            ("the group's id at a revision", 2),
+            ("an id that was given back", 2),
+        ] {
+            let registry = Arc::new(WorkerRegistry::new());
+            let id = registry.reserve_id_for_url(url);
+            let ids: Vec<_> = (0..2)
+                .map(|at| registry.register(rank(at)).unwrap())
+                .collect();
+            if case == "an id that was given back" {
+                registry.release_reservation_if_id(url, &id);
+                registry.reserve_id_for_url(url);
+            }
+            let revision = (case == "the group's id at a revision").then_some(0);
+            let pins = HashMap::from([(id.as_str().to_owned(), revision)]);
+            remove_pinned(&registry, pins, || {
+                if case.ends_with("since the selection") {
+                    assert!(registry.replace(&ids[0], rank(0)));
+                }
+            })
+            .await;
+            assert_eq!(registry.len(), left, "{case}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_id_with_a_worker_of_its_own_takes_that_worker_alone() {
+        let registry = Arc::new(WorkerRegistry::new());
+        let worker = BasicWorkerBuilder::new("http://group:8000").build();
+        let id = registry.register(Arc::new(worker)).unwrap();
+        registry.register(rank(0)).unwrap();
+        let pins = HashMap::from([(id.as_str().to_owned(), None)]);
+        remove_pinned(&registry, pins, || ()).await;
+        assert_eq!(registry.len(), 1);
+        assert!(registry.get(&id).is_none());
     }
 }

@@ -722,10 +722,10 @@ impl WorkerService {
             });
         }
 
-        // The stable id for the 202, reserved behind the claim. A mapping
-        // found here has no job behind it: a reservation left over (a
-        // data-parallel registration leaves its base URL's once its ranks are
-        // registered under their own URLs), adopted as it always was.
+        // The id for the 202, reserved behind the claim. A mapping found here has no job behind it:
+        // a data-parallel group leaves its base URL's. It is not adopted: a removal kept for that
+        // group would take the ranks of this one.
+        self.worker_registry.release_reservation(&worker_url);
         let worker_id = self.worker_registry.reserve_id_for_url(&worker_url);
 
         queue.submit_claimed(job).await.map_err(|e| {
@@ -946,26 +946,27 @@ impl WorkerService {
             })?;
         let job_queue = self.get_job_queue()?;
 
-        // An id with no worker is a POST's registration still in flight; removing it cancels that
-        // job, which releases the id and the URL when it ends.
-        if self.worker_registry.get(&worker_id).is_none() {
+        // An id with no worker is a data-parallel group's, or a POST's registration still in
+        // flight; removing that cancels its job, which releases the id and the URL when it ends.
+        let group = self.worker_registry.get(&worker_id).is_none();
+        if group {
             let ended = cancel_registration(job_queue, &url, &worker_id)
                 .await
                 .map_err(|message| WorkerServiceError::QueueSubmitFailed { message })?;
-            let Some(cancelled) = ended else {
+            if ended.is_none() {
                 return Err(WorkerServiceError::NotFound {
                     worker_id: worker_id_raw.to_string(),
                 });
-            };
-            if cancelled > 0 && self.worker_registry.get(&worker_id).is_none() {
-                return Ok(DeleteWorkerResult { worker_id, url });
             }
         }
 
         // The removal is pinned by id at no revision: a worker rebuilt under its id meanwhile still
-        // goes, one registered under a fresh id stays.
-        let mut entries = find_workers_by_url(&self.worker_registry, &url)
+        // goes, one registered under a fresh id stays. A group's id is pinned alone: the removal
+        // finds the ranks when it runs, and those that stand now can be another registration's.
+        let mut entries = (!group)
+            .then(|| find_workers_by_url(&self.worker_registry, &url))
             .into_iter()
+            .flatten()
             .filter_map(|worker| {
                 let id = self.worker_registry.get_id_by_url(worker.url())?;
                 Some((id.as_str().to_string(), None))
