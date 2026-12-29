@@ -348,10 +348,9 @@ impl InklingImageProcessor {
         );
     }
 
-    fn plan_batch(
+    fn plan_batch<E, C: CellFormat<E>>(
         &self,
         images: &[&DynamicImage],
-        channel: usize,
     ) -> Result<BatchPlan, TransformError> {
         TransformError::if_empty(images)?;
 
@@ -377,7 +376,7 @@ impl InklingImageProcessor {
             || TransformError::ShapeError("Inkling patch output size overflow".to_string());
         let patch_elems = self
             .checked_patch_features()
-            .and_then(|features| features.checked_mul(channel))
+            .and_then(|features| features.checked_mul(C::CHANNEL))
             .ok_or_else(overflow)?;
         let total_elems = total_patches
             .checked_mul(patch_elems)
@@ -399,21 +398,13 @@ impl InklingImageProcessor {
         cells: C,
         finish: impl FnOnce(Vec<E>, usize) -> Result<EncoderInput, TransformError>,
     ) -> Result<PreprocessedEncoderInputs, TransformError> {
-        let plan = self.plan_batch(images, C::CHANNEL)?;
+        let plan = self.plan_batch::<E, C>(images)?;
         let mut patches = take(plan.total_elems)?;
         for image in images {
             self.append_image_patches(image, &cells, &mut patches);
         }
         let encoder_input = finish(patches, plan.total_patches)?;
-        Ok(PreprocessedEncoderInputs::new(
-            encoder_input,
-            plan.feature_token_counts,
-            plan.item_sizes,
-        )
-        .with_extra(
-            "tokens_per_item",
-            ModelSpecificValue::int_1d(plan.tokens_per_item),
-        ))
+        Ok(plan.into_inputs(encoder_input))
     }
 
     fn batch<E: Copy, C: PatchCells<E>>(
@@ -423,7 +414,7 @@ impl InklingImageProcessor {
         cells: C,
         finish: impl FnOnce(Vec<E>, usize) -> Result<EncoderInput, TransformError>,
     ) -> Result<PreprocessedEncoderInputs, TransformError> {
-        let plan = self.plan_batch(images, C::CHANNEL)?;
+        let plan = self.plan_batch::<E, C>(images)?;
         let mut patches = take(plan.total_elems)?;
         assert_eq!(patches.len(), plan.total_elems, "taken wire buffer length");
         let mut rest = patches.as_mut_slice();
@@ -433,16 +424,7 @@ impl InklingImageProcessor {
             self.write_image_patches(image, &cells, image_out);
         }
         let encoder_input = finish(patches, plan.total_patches)?;
-
-        Ok(PreprocessedEncoderInputs::new(
-            encoder_input,
-            plan.feature_token_counts,
-            plan.item_sizes,
-        )
-        .with_extra(
-            "tokens_per_item",
-            ModelSpecificValue::int_1d(plan.tokens_per_item),
-        ))
+        Ok(plan.into_inputs(encoder_input))
     }
 
     fn shape(&self, total_patches: usize) -> Vec<usize> {
@@ -463,6 +445,16 @@ struct BatchPlan {
     total_patches: usize,
     patch_elems: usize,
     total_elems: usize,
+}
+
+impl BatchPlan {
+    fn into_inputs(self, encoder_input: EncoderInput) -> PreprocessedEncoderInputs {
+        PreprocessedEncoderInputs::new(encoder_input, self.feature_token_counts, self.item_sizes)
+            .with_extra(
+                "tokens_per_item",
+                ModelSpecificValue::int_1d(self.tokens_per_item),
+            )
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -599,19 +591,20 @@ fn pack_u16_pixel(p: [u8; 3], [t0, t1, t2]: &[[u16; 256]; 3]) -> [u8; 6] {
     ])
 }
 
-trait AppendCells<E> {
+trait CellFormat<E> {
     /// The elements one channel of a pixel takes.
     const CHANNEL: usize;
-
-    fn extend_pixels(&self, pixels: &[[u8; 3]], output: &mut Vec<E>);
 
     fn padding(&self, count: usize) -> Vec<E>;
 }
 
-trait PatchCells<E> {
-    /// The elements one channel of a pixel takes.
-    const CHANNEL: usize;
+trait AppendCells<E>: CellFormat<E> {
+    fn extend_pixels(&self, pixels: &[[u8; 3]], output: &mut Vec<E>);
+}
 
+/// Direct pixel writer: every element of `dst` must be written
+/// (`dst.len() == pixels.len() * 3 * CHANNEL`).
+trait PatchCells<E>: CellFormat<E> {
     /// Whether `temporal_patch_size == 2` writes both temporal slots in one pass over the source
     /// row; when `false`, slot 0 is written once and copied into further slots.
     const PAIRED_SLOTS: bool = false;
@@ -625,8 +618,6 @@ trait PatchCells<E> {
         self.write_pixels(pixels, dst0);
         dst1.copy_from_slice(dst0);
     }
-
-    fn padding(&self, count: usize) -> Vec<E>;
 }
 
 /// `PAD_RAW_VALUE` is in the [0,1] domain; the norm takes the raw byte.
@@ -646,9 +637,15 @@ impl<E: Copy, const N: usize> ChannelTables<E, N> {
     }
 }
 
-impl<E: Copy, const N: usize> AppendCells<E> for ChannelTables<E, N> {
+impl<E: Copy, const N: usize> CellFormat<E> for ChannelTables<E, N> {
     const CHANNEL: usize = N;
 
+    fn padding(&self, count: usize) -> Vec<E> {
+        vec![self.pad; count].into_flattened().into_flattened()
+    }
+}
+
+impl<E: Copy, const N: usize> AppendCells<E> for ChannelTables<E, N> {
     fn extend_pixels(&self, pixels: &[[u8; 3]], output: &mut Vec<E>) {
         output.extend(
             pixels
@@ -663,16 +660,11 @@ impl<E: Copy, const N: usize> AppendCells<E> for ChannelTables<E, N> {
                 .flatten(),
         );
     }
-
-    fn padding(&self, count: usize) -> Vec<E> {
-        vec![self.pad; count].into_flattened().into_flattened()
-    }
 }
 
 impl<E: Copy, const N: usize> PatchCells<E> for ChannelTables<E, N> {
-    const CHANNEL: usize = N;
-
     fn write_pixels(&self, pixels: &[[u8; 3]], dst: &mut [E]) {
+        debug_assert_eq!(dst.len(), pixels.len() * 3 * Self::CHANNEL);
         for (pixel, out) in pixels.iter().zip(dst.chunks_exact_mut(3 * N)) {
             let cell = [
                 self.table[0][usize::from(pixel[0])],
@@ -681,10 +673,6 @@ impl<E: Copy, const N: usize> PatchCells<E> for ChannelTables<E, N> {
             ];
             out.copy_from_slice(cell.as_flattened());
         }
-    }
-
-    fn padding(&self, count: usize) -> Vec<E> {
-        vec![self.pad; count].into_flattened().into_flattened()
     }
 }
 
@@ -703,11 +691,19 @@ impl PackedWords {
     }
 }
 
-impl PatchCells<u8> for PackedWords {
+impl CellFormat<u8> for PackedWords {
     const CHANNEL: usize = 2;
+
+    fn padding(&self, count: usize) -> Vec<u8> {
+        vec![self.pad; count].into_flattened().into_flattened()
+    }
+}
+
+impl PatchCells<u8> for PackedWords {
     const PAIRED_SLOTS: bool = true;
 
     fn write_pixels(&self, pixels: &[[u8; 3]], dst: &mut [u8]) {
+        debug_assert_eq!(dst.len(), pixels.len() * 3 * Self::CHANNEL);
         let (quads, rem) = pixels.as_chunks::<4>();
         let (o_quads, o_rem) = dst.as_chunks_mut::<24>();
         for (&quad, o) in quads.iter().zip(o_quads) {
@@ -720,6 +716,8 @@ impl PatchCells<u8> for PackedWords {
     }
 
     fn write_pixels_twin(&self, pixels: &[[u8; 3]], dst0: &mut [u8], dst1: &mut [u8]) {
+        debug_assert_eq!(dst0.len(), pixels.len() * 3 * Self::CHANNEL);
+        debug_assert_eq!(dst1.len(), pixels.len() * 3 * Self::CHANNEL);
         let (quads, rem) = pixels.as_chunks::<4>();
         let (o0_quads, o0_rem) = dst0.as_chunks_mut::<24>();
         let (o1_quads, o1_rem) = dst1.as_chunks_mut::<24>();
@@ -735,10 +733,6 @@ impl PatchCells<u8> for PackedWords {
             *o0 = bytes;
             *o1 = bytes;
         }
-    }
-
-    fn padding(&self, count: usize) -> Vec<u8> {
-        vec![self.pad; count].into_flattened().into_flattened()
     }
 }
 
@@ -1748,8 +1742,8 @@ mod tests {
             }
 
             // Pooled wire (320x296 has 320 % 40 == 0 so trailing column hits `columns.is_empty()`):
-            // live pointer equals seeded buffer, two distinct images overwrite every byte in release
-            // builds across bf16/f32/temporal=3, plus `preprocess()`, and recycle restores held cap.
+            // live pointer equals seeded buffer, two distinct images overwrite every byte in
+            // release builds across bf16/f32/temporal=3, plus `preprocess()`, restoring held cap.
             let _ = POOL.trim_if_quiet() + POOL.trim_if_quiet();
             let imgs = [
                 crate::test_support::lcg_rgb_image(320, 296, 7),
@@ -1829,12 +1823,13 @@ mod tests {
             POOL.recycle(err_seeded);
             assert_eq!(POOL.held(), err_cap, "seeded before errors");
 
+            let small_img = crate::test_support::lcg_rgb_image(160, 120, 31);
             let budget_proc = InklingImageProcessor {
                 max_patches: Some(1),
                 ..InklingImageProcessor::new()
             };
             assert!(matches!(
-                budget_proc.preprocess_wire(&[&imgs[0]], EncoderDtype::BFloat16),
+                budget_proc.preprocess_wire(&[&small_img], EncoderDtype::BFloat16),
                 Some(Err(TransformError::ShapeError(_)))
             ));
             assert_eq!(POOL.held(), err_cap, "held after patch budget error");
@@ -1896,7 +1891,7 @@ mod tests {
                 Err(TransformError::ShapeError(_))
             ));
             assert!(matches!(
-                budget_proc.preprocess_wire(&[&tiny, &tiny], EncoderDtype::BFloat16),
+                budget_proc.preprocess_wire(&[&small_img, &tiny], EncoderDtype::BFloat16),
                 Some(Err(TransformError::ShapeError(_)))
             ));
             assert_eq!(POOL.held(), err_cap, "held after failing batch");
@@ -1906,7 +1901,6 @@ mod tests {
             ));
             assert_eq!(POOL.held(), err_cap, "held after empty batch");
 
-            let small_img = crate::test_support::lcg_rgb_image(160, 120, 31);
             let after_err = proc
                 .preprocess_wire(&[&small_img], EncoderDtype::BFloat16)
                 .unwrap()
