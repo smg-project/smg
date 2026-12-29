@@ -681,23 +681,19 @@ fn a_pair_with_a_moriio_side_never_waits_for_room() {
             ))
             .expect("decode registers");
     }
-    let policies = pair_engine(DecodePick::WithPrefill);
-    let pairs = pairs_of(&registry, &policies);
-    let ([prefill, _], _) = pairs.lent();
-    // The pairs leave the MoRIIO decode out, so it is read from the generation.
-    let decodes = pairs.generation().pool(pairs.wire.pools().1);
+    // The pools leave the MoRIIO workers out beside another pair, so the gates get every worker.
+    let workers = registry.get_all();
     let at = |workers: &[Arc<dyn Worker>], url: &str| {
         workers
             .iter()
             .position(|worker| worker.url() == url)
             .expect("worker index")
     };
-    let [nixl_prefill, moriio_prefill] =
-        ["grpc://p:1", "grpc://p:2"].map(|url| at(prefill.workers, url));
-    let [nixl_decode, moriio_decode] = ["grpc://d:1", "grpc://d:2"].map(|url| at(decodes, url));
+    let [nixl_prefill, moriio_prefill] = ["grpc://p:1", "grpc://p:2"].map(|url| at(&workers, url));
+    let [nixl_decode, moriio_decode] = ["grpc://d:1", "grpc://d:2"].map(|url| at(&workers, url));
     let gates = PairGates {
-        prefills: prefill.workers,
-        decodes,
+        prefills: &workers,
+        decodes: &workers,
         capacity: None,
         one_decode_room: true,
     };

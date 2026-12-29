@@ -8,9 +8,7 @@ use smg_worker::{
     runtime::PoolRoutingSummary,
 };
 
-use crate::routers::common::{
-    kv_transfer::is_moriio_worker, pair_classes, place_request::stated_facts, snapshot::RoutingPool,
-};
+use crate::routers::common::{pair_classes, place_request::stated_facts, snapshot::RoutingPool};
 
 type Workers = Arc<[Arc<dyn Worker>]>;
 
@@ -96,7 +94,7 @@ impl PdPairIndex {
         let (prefill, decode) = wire.pools();
         let prefill_pool = Arc::clone(generation.pool(prefill));
         let decode_pool = Arc::clone(generation.pool(decode));
-        Self::sendable(generation, prefill_pool, decode_pool, wire, mode)
+        Self::paired(generation, prefill_pool, decode_pool, wire, mode)
     }
 
     #[cfg(test)]
@@ -110,32 +108,6 @@ impl PdPairIndex {
 
         let members = prefill_pool.iter().chain(decode_pool.iter()).cloned();
         let generation = Arc::new(RoutingSnapshot::of(members.collect()));
-        Self::sendable(generation, prefill_pool, decode_pool, wire, mode)
-    }
-
-    /// gRPC dispatch refuses a pair with a MoRIIO side. Such pairs are listed only where there is no
-    /// other, so that the request gets the refusal that names the connector. The prefill pool stays
-    /// whole, since the encode columns are parallel to it. An idle decode that no pair has would keep
-    /// the decode pool from reading as overloaded.
-    fn sendable(
-        generation: Arc<RoutingSnapshot>,
-        prefill_pool: Workers,
-        decode_pool: Workers,
-        wire: PdWire,
-        mode: PdPairingMode,
-    ) -> Self {
-        let refused = |w: &Arc<dyn Worker>| wire == PdWire::Grpc && is_moriio_worker(w.as_ref());
-        if prefill_pool.iter().chain(decode_pool.iter()).any(refused) {
-            let taken = |pool: &Workers| pool.iter().filter(|w| !refused(w)).cloned().collect();
-            let (prefill, decode) = (taken(&prefill_pool), taken(&decode_pool));
-            let index = Self::paired(Arc::clone(&generation), prefill, decode, wire, mode);
-            if index.can_pair() {
-                return Self {
-                    prefill_pool,
-                    ..index
-                };
-            }
-        }
         Self::paired(generation, prefill_pool, decode_pool, wire, mode)
     }
 
@@ -534,46 +506,43 @@ mod tests {
 
     #[test]
     fn a_moriio_pair_is_listed_over_grpc_only_where_no_other_pair_is() {
+        use smg_worker::registry::Generation;
+
         const MORIIO: Option<&str> = Some("MoRIIOConnector");
         const NIXL: Option<&str> = Some("NixlConnector");
-        let side = |side: &str, role: WorkerType, connectors: &[Option<&str>]| -> Workers {
-            let made = connectors.iter().enumerate();
-            made.map(|(at, connector)| worker(&format!("{side}{at}"), role, *connector))
-                .collect()
-        };
-        let listed = |prefills: &[Option<&str>], decodes: &[Option<&str>], wire, mode| {
-            let prefills = side("p", WorkerType::Prefill, prefills);
-            let decodes = side("d", WorkerType::Decode, decodes);
-            let sent = Arc::clone(&prefills);
-            let index = PdPairIndex::build(prefills, decodes, wire, mode);
-            assert!(Arc::ptr_eq(&index.prefill_pool, &sent), "the whole pool");
-            let paired = |d: &Arc<dyn Worker>| {
-                let mut listed = index.partners.iter().flat_map(|list| list.iter());
-                listed.any(|partner| Arc::ptr_eq(partner, d))
-            };
-            assert!(
-                index.decode_pool.iter().all(paired),
-                "no decode without a pair"
-            );
+        let listed = |prefills: &[Option<&str>], decodes: &[Option<&str>], mode| {
+            let sides = [
+                ("p", WorkerType::Prefill, prefills),
+                ("d", WorkerType::Decode, decodes),
+            ];
+            let members = sides.iter().flat_map(|(side, role, connectors)| {
+                let made = connectors.iter().enumerate();
+                made.map(move |(at, connector)| worker(&format!("{side}{at}"), *role, *connector))
+            });
+            let generation = Arc::new(RoutingSnapshot::of(members.collect()));
+            let index = PdPairIndex::of(generation, PdWire::Grpc, mode);
             assert!(index.refusal.is_none());
+            // The engine reads the kept counts and finds a worker by key, not by a walk.
+            for list in index.lent().0 {
+                let summary = list.summary().expect("a summary");
+                assert_eq!(summary.len(), list.workers.len());
+                let places = list.member_index().expect("a member index");
+                assert!(places.covers(list.workers));
+            }
             let pairs = index.prefill.iter().zip(&index.partners);
             pairs
                 .map(|(prefill, list)| format!("{} to {}", prefill.url(), urls(list).join(" ")))
                 .collect::<Vec<_>>()
         };
         let (lenient, off) = (PdPairingMode::Lenient, PdPairingMode::Off);
-        let (grpc, http) = (PdWire::Grpc, PdWire::Http);
         let mixed = [MORIIO, NIXL];
-        assert_eq!(listed(&mixed, &mixed, grpc, lenient), ["p1 to d1"]);
-        assert_eq!(listed(&mixed, &mixed, grpc, off), ["p1 to d1"]);
-        assert_eq!(listed(&[None], &mixed, grpc, lenient), ["p0 to d1"]);
+        assert_eq!(listed(&mixed, &mixed, lenient), ["p1 to d1"]);
+        assert_eq!(listed(&mixed, &mixed, off), ["p1 to d1"]);
+        assert_eq!(listed(&mixed, &[NIXL], lenient), ["p1 to d0"]);
+        assert_eq!(listed(&[None], &mixed, lenient), ["p0 to d1"]);
         // No other pair: dispatch names the connector in its refusal.
-        assert_eq!(listed(&[MORIIO], &[MORIIO], grpc, lenient), ["p0 to d0"]);
-        assert_eq!(listed(&mixed, &[MORIIO], grpc, lenient), ["p0 to d0"]);
-        assert_eq!(
-            listed(&mixed, &mixed, http, lenient),
-            ["p0 to d0", "p1 to d1"]
-        );
+        assert_eq!(listed(&[MORIIO], &[MORIIO], lenient), ["p0 to d0"]);
+        assert_eq!(listed(&mixed, &[MORIIO], lenient), ["p0 to d0"]);
     }
 
     #[test]

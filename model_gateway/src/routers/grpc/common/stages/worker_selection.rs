@@ -3204,7 +3204,6 @@ impl WorkerSelectionStage {
             if !pool.is_empty() {
                 let processing: Vec<&Arc<dyn Worker>> = pool
                     .iter()
-                    .filter(|w| !is_moriio_worker(w.as_ref()))
                     .filter(|w| accepts_media_refs(w.as_ref()) || media.exempts(w.as_ref()))
                     .collect();
                 if processing.is_empty() {
@@ -19568,29 +19567,51 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn references_that_moriio_workers_alone_process_are_refused_for_good() {
+    async fn a_moriio_worker_counts_for_media_references_only_where_no_other_pair_is() {
         use smg_worker::identity::basic::MORIIO_CONNECTOR;
 
-        let (moriio, nixl) = (Some(MORIIO_CONNECTOR), Some(NIXL_CONNECTOR));
         let refs = || with_refs(VISION_ENCODER);
         let plain = || VISION_ENCODER.to_vec();
-        let registry = refs_pool(
-            "test-model",
-            &[
-                (9040, WorkerType::Prefill, refs(), moriio, None),
-                (9041, WorkerType::Decode, refs(), moriio, None),
-                (9042, WorkerType::Prefill, plain(), nixl, None),
-                (9043, WorkerType::Decode, plain(), nixl, None),
-            ],
-        );
-        let single = serde_json::json!({"n": 1});
-        let answer = selected_refs_pairs(&registry, &refs_plan(true), single).await;
-        let refusal = answer.expect_err("no pair that gRPC can run takes it");
-        assert_eq!(
-            error::extract_error_code_from_response(&refusal),
-            "no_media_ref_capable_worker"
-        );
-        assert!(!is_retryable_response(&refusal));
+        let prefill =
+            |port, labels, connector| (port, WorkerType::Prefill, labels, Some(connector), None);
+        let decode =
+            |port, labels, connector| (port, WorkerType::Decode, labels, Some(connector), None);
+        let moriio = [
+            prefill(9040, refs(), MORIIO_CONNECTOR),
+            decode(9041, refs(), MORIIO_CONNECTOR),
+        ];
+        let nixl = [
+            prefill(9042, plain(), NIXL_CONNECTOR),
+            decode(9043, plain(), NIXL_CONNECTOR),
+        ];
+        let mismatched = [prefill(9044, refs(), NIXL_CONNECTOR), moriio[1].clone()];
+        for (fleet, down, code, retried) in [
+            // Only the MoRIIO workers process references, and gRPC cannot send to them.
+            (
+                [moriio.clone(), nixl].concat(),
+                None,
+                "no_media_ref_capable_worker",
+                false,
+            ),
+            (mismatched.to_vec(), None, "no_compatible_pd_pair", true),
+            (
+                moriio.to_vec(),
+                Some("grpc://127.0.0.1:9041"),
+                "no_available_workers",
+                false,
+            ),
+        ] {
+            let registry = refs_pool("test-model", &fleet);
+            if let Some(url) = down {
+                let worker = registry.get_by_url(url).expect("registered");
+                worker.set_status(openai_protocol::worker::WorkerStatus::NotReady);
+            }
+            let single = serde_json::json!({"n": 1});
+            let answer = selected_refs_pairs(&registry, &refs_plan(true), single).await;
+            let refusal = answer.expect_err("no pair takes it");
+            assert_eq!(error::extract_error_code_from_response(&refusal), code);
+            assert_eq!(is_retryable_response(&refusal), retried, "{code}");
+        }
     }
 
     #[tokio::test]
@@ -19672,12 +19693,17 @@ mod tests {
             routers::common::placement::tests::hearing_pairs_on,
         };
 
-        let side = |port, role, connector| (port, role, Vec::new(), Some(connector), None);
+        let side = |port, role, connector, protocol| {
+            let labels = vec![("pairing_protocol", protocol)];
+            (port, role, labels, Some(connector), None)
+        };
         let fleet = [
-            side(9030, WorkerType::Prefill, MORIIO_CONNECTOR),
-            side(9031, WorkerType::Prefill, NIXL_CONNECTOR),
-            side(9032, WorkerType::Decode, MORIIO_CONNECTOR),
-            side(9033, WorkerType::Decode, NIXL_CONNECTOR),
+            side(9030, WorkerType::Prefill, MORIIO_CONNECTOR, "b"),
+            side(9031, WorkerType::Prefill, NIXL_CONNECTOR, "a"),
+            side(9032, WorkerType::Decode, MORIIO_CONNECTOR, "b"),
+            side(9033, WorkerType::Decode, NIXL_CONNECTOR, "a"),
+            // It pairs with the MoRIIO prefill alone, so it is as idle as the MoRIIO decode.
+            side(9034, WorkerType::Decode, NIXL_CONNECTOR, "b"),
         ];
         for engine in [false, true] {
             for overloaded in ["grpc://127.0.0.1:9031", "grpc://127.0.0.1:9033"] {

@@ -10,7 +10,10 @@ use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet};
 
 use super::{ConnectionMode, Generation, RuntimeType, Worker, WorkerType};
 use crate::{
-    identity::running_window::{DecodeWindowBound, DecodeWindowBucket, WindowSource},
+    identity::{
+        basic::MORIIO_CONNECTOR,
+        running_window::{DecodeWindowBound, DecodeWindowBucket, WindowSource},
+    },
     inference_pool::{is_inference_pool_spec, InferencePoolKey, INFERENCE_POOL_LABEL},
     pd::pairing::{PdPairing, PdPairingMode},
     runtime::PoolRoutingSummary,
@@ -213,6 +216,46 @@ fn build_http_pd_paired(
             .any(|&p| d_descs.iter().any(|&d| p.mismatch(d, mode).is_none()));
     }
     paired
+}
+
+/// The workers that the gRPC prefill and decode pools leave out, by address. gRPC dispatch refuses a
+/// vLLM pair with a MoRIIO side, so those go, and with them each worker that pairs with them alone.
+/// Where the rest forms no pair, all stay, and the refusal names the connector. A generation knows no
+/// pairing mode: this judges by the default one.
+fn refused_over_grpc(members: &[Arc<dyn Worker>]) -> FxHashSet<usize> {
+    let refused = |worker: &&Arc<dyn Worker>| {
+        let spec = &worker.metadata().spec;
+        spec.runtime_type == RuntimeType::Vllm
+            && spec.kv_connector.as_deref() == Some(MORIIO_CONNECTOR)
+    };
+    if !members.iter().any(|worker| refused(&worker)) {
+        return FxHashSet::default();
+    }
+    let [prefills, decodes] = [RoutingPool::GrpcPrefill, RoutingPool::GrpcDecode].map(|pool| {
+        let side = members
+            .iter()
+            .filter(|worker| pool.matches(worker.as_ref()));
+        side.partition::<Vec<_>, _>(refused)
+    });
+    let pairs = |worker: &Arc<dyn Worker>, others: &FxHashSet<&PdPairing>| {
+        let (own, mode) = (worker.pd_pairing(), PdPairingMode::default());
+        others
+            .iter()
+            .any(|other| own.mismatch(other, mode).is_none())
+    };
+    let mut left_out = FxHashSet::default();
+    for ((out, kept), others) in [(&prefills, &decodes), (&decodes, &prefills)] {
+        let others_out = others.0.iter().map(|w| w.pd_pairing()).collect();
+        let others_kept = others.1.iter().map(|w| w.pd_pairing()).collect();
+        if !kept.iter().any(|w| pairs(w, &others_kept)) {
+            return FxHashSet::default();
+        }
+        let alone = kept
+            .iter()
+            .filter(|w| !pairs(w, &others_kept) && pairs(w, &others_out));
+        left_out.extend(out.iter().chain(alone).map(|w| worker_address(w)));
+    }
+    left_out
 }
 
 /// A request that names no model is placed under the primary model even where its cards leave that
@@ -518,9 +561,11 @@ impl Generation for RoutingSnapshot {
         let mut ranks: [FxHashMap<&str, Vec<_>>; RoutingPool::COUNT] = Default::default();
         let mut sglang_grpc = [0; RoutingPool::COUNT];
         let mut scoped = FxHashMap::<&str, InferencePoolCounts>::default();
+        let left_out = refused_over_grpc(&members);
         for worker in members.iter() {
             let spec = &worker.metadata().spec;
-            let pool = RoutingPool::of(worker.as_ref(), spec.runtime_type);
+            let pool = RoutingPool::of(worker.as_ref(), spec.runtime_type)
+                .filter(|_| !left_out.contains(&worker_address(worker)));
             let wire = Self::wire_of(worker.as_ref());
             let adapter = wire == (RuntimeType::Sglang, ConnectionMode::Grpc);
             let external = spec.runtime_type == RuntimeType::External;
@@ -691,6 +736,7 @@ impl RoutingSnapshot {
         snap
     }
 
+    /// The gRPC prefill and decode pools can leave MoRIIO workers out (`refused_over_grpc`).
     pub fn pool(&self, pool: RoutingPool) -> &Workers {
         &self.pools[pool.index()]
     }
@@ -1054,6 +1100,77 @@ mod tests {
         assert!(lazy.by_url_fingerprint.get().is_none());
         assert!(lazy.worker_by_url_fingerprint(&rotated, ext_fp).is_none());
         assert!(lazy.position_of(&rotated, &counted_ext).is_none());
+    }
+
+    #[test]
+    fn the_grpc_pools_leave_moriio_out_where_the_rest_can_pair() {
+        use ConnectionMode::{Grpc, Http};
+        use RuntimeType::{Sglang, Vllm};
+        use WorkerType::{Decode, Prefill};
+
+        const NIXL: &str = "NixlConnector";
+        type Side = (&'static str, WorkerType, &'static str, &'static str);
+        let snapshot_of = |sides: &[Side], runtime, connection| {
+            let workers = sides.iter().map(|(url, role, connector, protocol)| {
+                let window = if *connector == NIXL { "1" } else { "4" };
+                let worker = BasicWorkerBuilder::new(*url)
+                    .worker_type(*role)
+                    .connection_mode(connection)
+                    .runtime_type(runtime)
+                    .kv_connector(*connector)
+                    .label("pairing_protocol", *protocol)
+                    .label("max_running_requests", window);
+                Arc::new(worker.build()) as Arc<dyn Worker>
+            });
+            RoutingSnapshot::of(workers.collect())
+        };
+        let urls = |list: &Workers| list.iter().map(|w| w.url()).collect::<Vec<_>>().join(" ");
+        let pair = [("p1", Prefill, NIXL, "a"), ("d1", Decode, NIXL, "a")];
+        let moriio = [
+            ("p2", Prefill, MORIIO_CONNECTOR, "b"),
+            ("d2", Decode, MORIIO_CONNECTOR, "b"),
+        ];
+        let mixed = [pair, moriio].concat();
+        let and = |more: &[Side]| [&mixed, more].concat();
+        for (sides, runtime, connection, prefills, decodes) in [
+            (mixed.clone(), Vllm, Grpc, "p1", "d1"),
+            // These pair with the MoRIIO workers alone.
+            (and(&[("d3", Decode, NIXL, "b")]), Vllm, Grpc, "p1", "d1"),
+            (and(&[("p3", Prefill, NIXL, "b")]), Vllm, Grpc, "p1", "d1"),
+            // This one had no partner to lose.
+            (and(&[("d3", Decode, NIXL, "c")]), Vllm, Grpc, "p1", "d1 d3"),
+            (moriio.to_vec(), Vllm, Grpc, "p2", "d2"),
+            // The rest forms no pair.
+            (
+                vec![pair[0], moriio[0], moriio[1]],
+                Vllm,
+                Grpc,
+                "p1 p2",
+                "d2",
+            ),
+            // Dispatch refuses the connector on vLLM over gRPC alone.
+            (mixed.clone(), Sglang, Grpc, "p1 p2", "d1 d2"),
+            (mixed.clone(), Vllm, Http, "p1 p2", "d1 d2"),
+        ] {
+            let snapshot = snapshot_of(&sides, runtime, connection);
+            let pools = match connection {
+                Http => [RoutingPool::HttpPrefill, RoutingPool::HttpDecode],
+                _ => [RoutingPool::GrpcPrefill, RoutingPool::GrpcDecode],
+            };
+            assert_eq!(snapshot.members().len(), sides.len());
+            for (pool, listed) in pools.into_iter().zip([prefills, decodes]) {
+                let list = snapshot.pool(pool);
+                assert_eq!(urls(list), listed, "{pool:?} of {sides:?}");
+                assert_eq!(urls(snapshot.pool_on(pool, runtime, connection)), listed);
+                let summary = snapshot.pool_summary(pool).expect("a summary");
+                assert_eq!(summary.len(), list.len());
+                let index = snapshot.pool_member_index(pool).expect("an index");
+                assert!(index.covers(list));
+            }
+        }
+        let snapshot = snapshot_of(&mixed, Vllm, Grpc);
+        let bound = snapshot.grpc_decode_window_on(PdPairingMode::Lenient, Vllm, Grpc);
+        assert_eq!(bound.and_then(DecodeWindowBound::bounded), Some(1));
     }
 
     #[test]

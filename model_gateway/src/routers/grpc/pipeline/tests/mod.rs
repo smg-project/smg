@@ -1323,6 +1323,51 @@ async fn text_only_request_sends_its_ids_without_the_prompt_text() {
     );
 }
 
+#[test]
+fn a_moriio_worker_keeps_no_retry_window_open_beside_another_pair() {
+    use axum::response::IntoResponse;
+    use smg_worker::{identity::basic::MORIIO_CONNECTOR, test_support::no_health_check};
+
+    use crate::routers::common::{
+        attempt_ledger::{mark_upstream_answer, AttemptLedger},
+        placement::PipelinePin,
+    };
+
+    let registry = Arc::new(WorkerRegistry::new());
+    for (url, role, connector) in [
+        ("grpc://p:1", WorkerType::Prefill, "NixlConnector"),
+        ("grpc://d:1", WorkerType::Decode, "NixlConnector"),
+        ("grpc://p:2", WorkerType::Prefill, MORIIO_CONNECTOR),
+        ("grpc://d:2", WorkerType::Decode, MORIIO_CONNECTOR),
+    ] {
+        let worker = BasicWorkerBuilder::new(url)
+            .model(ModelCard::new(MODEL))
+            .worker_type(role)
+            .connection_mode(ConnectionMode::Grpc)
+            .runtime_type(RuntimeType::Vllm)
+            .kv_connector(connector)
+            .health_config(no_health_check());
+        registry
+            .register(Arc::new(worker.build()))
+            .expect("register");
+    }
+    let wire = WireConstraint {
+        runtime: RuntimeType::Vllm,
+        connection: ConnectionMode::Grpc,
+        requires_media_refs: false,
+        pipeline: PipelinePin::Any,
+        hints: false,
+        detail: false,
+    };
+    let pools = completion_pipeline(&registry, Mode::PrefillDecode).retry_pools(MODEL, wire);
+    let answered_by = ["grpc://p:1", "grpc://d:1"].map(|url| registry.get_by_url(url));
+    let mut failure = (http::StatusCode::INTERNAL_SERVER_ERROR, "upstream").into_response();
+    mark_upstream_answer(&mut failure);
+    let candidates = pools.iter().flat_map(|pool| pool.as_slice().iter());
+    AttemptLedger::default().settle(&mut failure, answered_by.iter().flatten(), candidates);
+    assert!(!is_retryable_response(&failure), "nobody else can answer");
+}
+
 #[tokio::test]
 async fn pd_streaming_releases_parsed_request_before_first_token() {
     let request = completion_request(true);
