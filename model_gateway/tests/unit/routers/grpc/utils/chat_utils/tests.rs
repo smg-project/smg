@@ -1150,6 +1150,8 @@ fn the_openai_transform_leaves_a_text_part_uncopied() {
             ChatTemplateContentFormat::OpenAI,
             None,
             MediaPartOrder::Authored,
+            0,
+            &mut Vec::new(),
         )
         .unwrap();
     });
@@ -2546,6 +2548,108 @@ fn rendered_markers_are_anchored_before_tokenizing() {
     let anchored = render(Some(&placeholders));
     assert!(anchored.contains("<SPECIAL_30>") && !anchored.contains("<video>"));
     assert!(render(None).contains("<video>"));
+}
+
+/// A tekken vocabulary whose template takes one string per message. `[IMG]` is the control 10.
+pub(crate) fn tekken_with_string_template() -> llm_tokenizer::TiktokenTokenizer {
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+
+    const PATTERN: &str = r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+";
+    let vocab: Vec<Value> = (0u8..=255)
+        .map(|byte| json!({"rank": byte, "token_bytes": STANDARD.encode([byte])}))
+        .collect();
+    let controls = [
+        (0, "<unk>"),
+        (1, "<s>"),
+        (2, "</s>"),
+        (3, "[INST]"),
+        (4, "[/INST]"),
+        (10, "[IMG]"),
+    ]
+    .map(|(rank, text)| json!({"rank": rank, "token_str": text, "is_control": true}));
+    let file = json!({
+        "config": {
+            "pattern": PATTERN,
+            "num_vocab_tokens": vocab.len(),
+            "default_vocab_size": 267,
+            "default_num_special_tokens": 11,
+            "version": "v13",
+        },
+        "vocab": vocab,
+        "special_tokens": controls,
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("tekken.json");
+    std::fs::write(&path, file.to_string()).unwrap();
+    std::fs::write(
+        dir.path().join("chat_template.jinja"),
+        "{{ bos_token }}{% for m in messages %}{% if m['role'] == 'user' %}\
+         [INST]{{ m['content'] }}[/INST]{% else %}{{ m['content'] }}{% endif %}{% endfor %}",
+    )
+    .unwrap();
+    llm_tokenizer::TiktokenTokenizer::from_tekken_file(&path).unwrap()
+}
+
+/// The ids the tokenize step sends for a rendered prompt.
+pub(crate) fn prompt_ids(
+    tokenizer: &dyn Tokenizer,
+    text: &str,
+    encoding: PromptEncoding,
+) -> Vec<u32> {
+    match encoding {
+        PromptEncoding::FromText => tokenizer.encode(text, false).unwrap().token_ids().to_vec(),
+        PromptEncoding::Deferred(job) => job.run().unwrap().into_token_ids(),
+    }
+}
+
+#[test]
+fn a_string_template_takes_the_gateways_media_anchor_as_a_control_and_a_typed_one_as_text() {
+    let tokenizer = tekken_with_string_template();
+    assert_eq!(
+        tokenizer.chat_template_content_format(),
+        ChatTemplateContentFormat::String
+    );
+    let placeholders = placeholders(&[(Modality::Image, "[IMG]")]);
+    let image = json!({"type": "image_url", "image_url": {"url": "https://a/i.png"}});
+    let typed = json!({"type": "text", "text": "what is [IMG]?"});
+    for (order, parts, images, prompt) in [
+        (
+            MediaPartOrder::MediaFirst,
+            json!([typed, image]),
+            1,
+            "[INST][IMG]\nwhat is [IMG]?[/INST]",
+        ),
+        (
+            MediaPartOrder::Authored,
+            json!([image, typed, image]),
+            2,
+            "[INST][IMG]\nwhat is [IMG]?\n[IMG][/INST]",
+        ),
+        (
+            MediaPartOrder::MediaFirst,
+            json!([typed]),
+            0,
+            "[INST]what is [IMG]?[/INST]",
+        ),
+    ] {
+        let request: ChatCompletionRequest = serde_json::from_value(json!({
+            "model": "m",
+            "messages": [
+                {"role": "system", "content": "No [IMG] here."},
+                {"role": "user", "content": parts}
+            ]
+        }))
+        .unwrap();
+        let (processed, encoding) =
+            process_with_derived_profile(&request, &tokenizer, Some(&placeholders), order).unwrap();
+        assert!(processed.text.ends_with(prompt), "{}", processed.text);
+        let ids = prompt_ids(&tokenizer, &processed.text, encoding);
+        assert_eq!(
+            ids.iter().filter(|&&id| id == 10).count(),
+            images,
+            "{prompt}"
+        );
+    }
 }
 
 /// An assistant turn that opens with a header the generation prompt
@@ -4077,6 +4181,7 @@ fn a_thought_beside_calls_takes_the_tables_key_only_where_the_turn_hands_no_cont
             MediaPartOrder::MediaFirst,
             &key,
             None,
+            &mut Vec::new(),
         )
         .expect("the message as a template value")
         .0
@@ -4137,6 +4242,7 @@ fn a_thought_beside_calls_takes_the_tables_key_only_where_the_turn_hands_no_cont
         MediaPartOrder::MediaFirst,
         &key,
         None,
+        &mut Vec::new(),
     )
     .expect("the messages as template values");
     assert!(
@@ -4176,6 +4282,7 @@ fn a_turn_of_several_calls_is_handed_one_call_a_message_where_the_table_says_so(
             MediaPartOrder::MediaFirst,
             &table,
             None,
+            &mut Vec::new(),
         )
         .expect("the messages as template values")
         .0
@@ -4312,6 +4419,7 @@ fn a_long_turn_of_calls_is_split_in_one_walk_of_its_results() {
             MediaPartOrder::MediaFirst,
             &table,
             None,
+            &mut Vec::new(),
         )
         .expect("the messages as template values")
         .0
@@ -4360,7 +4468,7 @@ fn a_long_turn_of_calls_is_split_in_one_walk_of_its_results() {
 }
 
 #[test]
-fn one_call_a_message_mapped_carries_index_map_across_splits_and_reordered_results() {
+fn one_call_a_message_mapped_carries_index_map_and_anchors_across_splits_and_reordered_results() {
     let call = |id: &str| {
         json!({
             "id": id,
@@ -4377,8 +4485,20 @@ fn one_call_a_message_mapped_carries_index_map_across_splits_and_reordered_resul
         json!({"role": "user", "content": "next"}),
     ];
     let orig_map = [Some(0), Some(1), Some(3), Some(4), Some(5), Some(6)];
-    let (split, mapped) =
-        one_call_a_message_mapped(values, ChatTemplateContentFormat::String, Some(&orig_map));
+    // One in the turn that is split, one in the result of `a`, which moves ahead of two others,
+    // and one in the last turn.
+    let mut anchors = [1, 4, 5].map(|message| ControlSpan {
+        message,
+        range: 0..3,
+    });
+    let (split, mapped) = one_call_a_message_mapped(
+        values,
+        ChatTemplateContentFormat::String,
+        Some(&orig_map),
+        &mut anchors,
+    );
+    assert_eq!(split[2]["content"], "res_a");
+    assert_eq!(anchors.map(|anchor| anchor.message), [1, 2, 6]);
     let mapped = mapped.expect("split index map");
     assert_eq!(split.len(), mapped.len());
     assert_eq!(

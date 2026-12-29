@@ -240,6 +240,7 @@ fn a_tool_use_input_reaches_a_renderer_that_reads_objects_as_its_object() {
             MediaPartOrder::MediaFirst,
             &CallTurns::default,
             as_objects,
+            &mut Vec::new(),
         )
         .unwrap()
     };
@@ -383,6 +384,46 @@ fn test_user_media_order_follows_contract() {
     };
     assert_eq!(string(MediaPartOrder::MediaFirst), "<image>\nquestion");
     assert_eq!(string(MediaPartOrder::Authored), "question\n<image>");
+}
+
+#[test]
+fn a_string_template_takes_the_gateways_image_anchor_as_a_control_and_a_typed_one_as_text() {
+    let tokenizer = chat_utils::tekken_with_string_template();
+    let mut tokens = PlaceholderTokens::default();
+    tokens.insert(Modality::Image, "[IMG]".to_string());
+    let image = json!({"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "AAAA"}});
+    for system in [None, Some("Answer in one word.")] {
+        let request: CreateMessageRequest = serde_json::from_value(json!({
+            "model": "m",
+            "max_tokens": 1,
+            "system": system,
+            "messages": [
+                {"role": "user", "content": "What does [IMG] mean?"},
+                {"role": "assistant", "content": "An image."},
+                {"role": "user", "content": [image, {"type": "text", "text": "And this [IMG]?"}]}
+            ]
+        }))
+        .unwrap();
+        for order in [MediaPartOrder::MediaFirst, MediaPartOrder::Authored] {
+            let (processed, encoding) = process_messages(
+                &request,
+                &tokenizer,
+                None,
+                Some(&tokens),
+                order,
+                ProviderProfile::Generic,
+            )
+            .unwrap();
+            assert!(processed.text.contains("[INST][IMG]\nAnd this [IMG]?"));
+            let ids = chat_utils::prompt_ids(&tokenizer, &processed.text, encoding);
+            assert_eq!(
+                ids.iter().filter(|&&id| id == 10).count(),
+                1,
+                "system {system:?}, {order:?}: {}",
+                processed.text
+            );
+        }
+    }
 }
 
 #[test]
