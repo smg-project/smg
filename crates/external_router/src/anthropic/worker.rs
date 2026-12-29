@@ -268,13 +268,14 @@ pub(crate) async fn handle_error_response(
             warn!(
                 model = %model_id,
                 status = %status,
+                upstream_request_id = error::upstream_request_id(&headers),
                 max_size = %MAX_ERROR_RESPONSE_SIZE,
                 "Error response body too large"
             );
             format!("Backend returned error: {status} (response too large)")
         }
         ReadBodyResult::Error(e) => {
-            warn!(model = %model_id, status = %status, error = %e, "Failed to read error response body");
+            warn!(model = %model_id, status = %status, upstream_request_id = error::upstream_request_id(&headers), error = %e, "Failed to read error response body");
             format!("Backend returned error: {status}")
         }
     };

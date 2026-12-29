@@ -92,6 +92,7 @@ pub async fn read_error(resp: reqwest::Response, model: &str) -> UpstreamError {
             warn!(
                 model = %model,
                 status = %status,
+                upstream_request_id = error::upstream_request_id(&headers),
                 max_size = MAX_ERROR_RESPONSE_SIZE,
                 "Upstream error body too large"
             );
@@ -101,6 +102,7 @@ pub async fn read_error(resp: reqwest::Response, model: &str) -> UpstreamError {
             warn!(
                 model = %model,
                 status = %status,
+                upstream_request_id = error::upstream_request_id(&headers),
                 error = %e,
                 "Failed to read upstream error body"
             );

@@ -214,12 +214,19 @@ fn error_param(payload: &Value) -> Option<&str> {
 }
 
 /// The ID a provider gave the request, for its support: OpenAI's header, then Anthropic's.
-fn upstream_request_id(headers: &HeaderMap) -> Option<&str> {
-    ["x-request-id", "request-id"]
-        .iter()
-        .find_map(|name| headers.get(*name)?.to_str().ok())
-        .filter(|id| id.len() <= 128)
+pub(crate) fn upstream_request_id(headers: &HeaderMap) -> Option<&str> {
+    ["x-request-id", "request-id"].iter().find_map(|name| {
+        let id = headers.get(*name)?.to_str().ok()?;
+        (1..=SHOWN_BYTES).contains(&id.len()).then_some(id)
+    })
 }
+
+/// A name or an ID that a model or provider wrote, cut to a length a log line can hold.
+pub(crate) fn shown(text: &str) -> &str {
+    &text[..text.floor_char_boundary(SHOWN_BYTES)]
+}
+
+const SHOWN_BYTES: usize = 128;
 
 /// The most of an upstream's error body that one DEBUG line holds.
 const DEBUG_BODY_BYTES: usize = 8 * 1024;

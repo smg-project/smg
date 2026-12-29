@@ -3,7 +3,7 @@ use metrics_exporter_prometheus::PrometheusBuilder;
 
 use super::{probe::counted_failure, *};
 use crate::test_support::{
-    a_warning_holds, answering, only_debug_quotes, text_of, upstream, RefusedAddress, StubWorker,
+    a_line_holds, answering, only_debug_quotes, text_of, upstream, RefusedAddress, StubWorker,
     CREDENTIALED_WORKER_URL, MASKED_WORKER_URL,
 };
 
@@ -68,6 +68,20 @@ async fn a_plain_answer_that_is_no_json_object_is_still_a_parse_error() {
         let (error_type, _, count, _) = counted_failure(&handle, "broken");
         assert_eq!((error_type.as_str(), count), ("parse_error", 1), "{body}");
     }
+}
+
+#[tracing_test::traced_test]
+#[tokio::test]
+async fn an_answer_that_does_not_parse_is_logged_without_its_text() {
+    let answer = upstream(200, Some("application/json"), r#""my private answer""#);
+
+    relay_response(answer, "m", Instant::now()).await;
+
+    logs_assert(a_line_holds(
+        "ERROR",
+        &["Failed to parse response", "body_bytes=19"],
+    ));
+    logs_assert(only_debug_quotes("my private answer"));
 }
 
 #[tokio::test]
@@ -373,18 +387,36 @@ async fn an_upstream_errors_line_names_its_type_and_not_its_text() {
     let response = handle_error_response(refusal, "m", Instant::now()).await;
 
     assert!(text_of(response).await.contains("my private prompt"));
-    logs_assert(a_warning_holds(&[
-        "Upstream error",
-        "invalid_request_error",
-    ]));
+    logs_assert(a_line_holds(
+        "WARN",
+        &["Upstream error", "invalid_request_error"],
+    ));
     logs_assert(only_debug_quotes("my private prompt"));
 }
 
 #[tracing_test::traced_test]
 #[tokio::test]
-async fn an_empty_error_body_is_logged_as_empty() {
-    let response = handle_error_response(upstream(502, None, ""), "m", Instant::now()).await;
+async fn an_error_body_with_nothing_to_show_is_logged_with_the_providers_request_id() {
+    let cut = futures::stream::iter([Err::<Vec<u8>, _>(std::io::Error::other("cut"))]);
+    for (body, line) in [
+        ("".into(), "body_bytes=0"),
+        (
+            "x".repeat(MAX_ERROR_RESPONSE_SIZE + 1).into(),
+            "Error response body too large",
+        ),
+        (
+            reqwest::Body::wrap_stream(cut),
+            "Failed to read error response body",
+        ),
+    ] {
+        let mut refusal = upstream(502, None, body);
+        refusal
+            .headers_mut()
+            .insert("request-id", HeaderValue::from_static("req_upstream"));
 
-    assert!(text_of(response).await.contains("Backend returned error"));
-    logs_assert(a_warning_holds(&["Upstream error", "502", "body_bytes=0"]));
+        let response = handle_error_response(refusal, "m", Instant::now()).await;
+
+        assert!(text_of(response).await.contains("Backend returned error"));
+        logs_assert(a_line_holds("WARN", &[line, "502", "req_upstream"]));
+    }
 }

@@ -134,7 +134,8 @@ fn execute_mcp_streaming(router: &RouterContext, req_ctx: RequestContext) -> Res
                 debug!(error = %e, "Streaming tool loop ended: client disconnected");
                 return;
             }
-            warn!(error = %e, "Streaming tool loop failed");
+            let shown = &e[..e.floor_char_boundary(512)];
+            warn!(error = shown, "Streaming tool loop failed");
             let mut enc = SseEncoder::new();
             let _ = sse::send_error(&tx, &mut enc, &e).await;
         }

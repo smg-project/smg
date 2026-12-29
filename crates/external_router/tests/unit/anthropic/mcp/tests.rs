@@ -654,15 +654,18 @@ async fn a_streamed_request_keeps_the_allowance() {
 
 #[tracing_test::traced_test]
 #[tokio::test]
-async fn a_failed_tool_call_is_logged_without_the_servers_text() {
+async fn a_failed_tool_call_is_logged_without_the_servers_text_or_name() {
     let mcp_url = mcp_server(|| Err("no record of my private argument")).await;
     let answers = vec![model_turn(0, 1).to_string(), model_turn(1, 0).to_string()];
     let model_url = model_answering("application/json", answers).await;
-    let (router, req_ctx) = relay_to(&model_url, &mcp_url, false).await;
+    let (router, mut req_ctx) = relay_to(&model_url, &mcp_url, false).await;
+    let named_by_the_caller = "https://user:my-private-key@mcp.example";
+    req_ctx.mcp_servers.as_mut().expect("a server")[0].label = named_by_the_caller.to_string();
 
     let response = non_streaming::execute(&router, req_ctx).await;
 
     assert!(text_of(response).await.contains("my private argument"));
     assert!(logs_contain("MCP tool execution failed"));
     logs_assert(only_debug_quotes("my private argument"));
+    logs_assert(only_debug_quotes("my-private-key"));
 }

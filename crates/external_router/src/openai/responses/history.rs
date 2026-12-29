@@ -243,8 +243,11 @@ fn stored_item_as_input(item: ConversationItem) -> Option<ResponseInputOutputIte
                     phase: stored_phase,
                 }),
                 Err(e) => {
-                    tracing::error!(item_id = %item.id.0, "Failed to deserialize message content");
-                    debug!(item_id = %item.id.0, error = %e, "Deserialization error text");
+                    tracing::error!(
+                        item_id = error::shown(&item.id.0),
+                        "Failed to deserialize message content"
+                    );
+                    debug!(item_id = error::shown(&item.id.0), error = %e, "Deserialization error text");
                     None
                 }
             }
@@ -253,8 +256,11 @@ fn stored_item_as_input(item: ConversationItem) -> Option<ResponseInputOutputIte
             match serde_json::from_value::<ResponseInputOutputItem>(item.content) {
                 Ok(func_call) => Some(func_call),
                 Err(e) => {
-                    tracing::error!(item_id = %item.id.0, "Failed to deserialize function_call");
-                    debug!(item_id = %item.id.0, error = %e, "Deserialization error text");
+                    tracing::error!(
+                        item_id = error::shown(&item.id.0),
+                        "Failed to deserialize function_call"
+                    );
+                    debug!(item_id = error::shown(&item.id.0), error = %e, "Deserialization error text");
                     None
                 }
             }
@@ -270,8 +276,11 @@ fn stored_item_as_input(item: ConversationItem) -> Option<ResponseInputOutputIte
                     Some(func_output)
                 }
                 Err(e) => {
-                    tracing::error!(item_id = %item.id.0, "Failed to deserialize function_call_output");
-                    debug!(item_id = %item.id.0, error = %e, "Deserialization error text");
+                    tracing::error!(
+                        item_id = error::shown(&item.id.0),
+                        "Failed to deserialize function_call_output"
+                    );
+                    debug!(item_id = error::shown(&item.id.0), error = %e, "Deserialization error text");
                     None
                 }
             }
@@ -281,15 +290,22 @@ fn stored_item_as_input(item: ConversationItem) -> Option<ResponseInputOutputIte
             match serde_json::from_value::<ResponseInputOutputItem>(item.content) {
                 Ok(replayed) => Some(replayed),
                 Err(e) => {
-                    tracing::error!(item_id = %item.id.0, "Failed to deserialize {}", item.item_type);
-                    debug!(item_id = %item.id.0, error = %e, "Deserialization error text");
+                    tracing::error!(
+                        item_id = error::shown(&item.id.0),
+                        "Failed to deserialize {}",
+                        item.item_type
+                    );
+                    debug!(item_id = error::shown(&item.id.0), error = %e, "Deserialization error text");
                     None
                 }
             }
         }
         "reasoning" => None,
         _ => {
-            warn!("Unknown item type in conversation: {}", item.item_type);
+            warn!(
+                "Unknown item type in conversation: {}",
+                error::shown(&item.item_type)
+            );
             None
         }
     }
@@ -304,8 +320,8 @@ fn deserialize_items_from_array(array: &Value) -> Vec<ResponseInputOutputItem> {
                     ResponseInputOutputItem::deserialize(item)
                         .map_err(|_| {
                             warn!(
-                                item_id = item["id"].as_str(),
-                                item_type = item["type"].as_str(),
+                                item_id = item["id"].as_str().map(error::shown),
+                                item_type = item["type"].as_str().map(error::shown),
                                 "Failed to deserialize item"
                             );
                             debug!(%item, "Item that does not deserialize");

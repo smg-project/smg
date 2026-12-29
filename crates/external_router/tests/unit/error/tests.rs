@@ -1,5 +1,4 @@
 use super::*;
-use crate::test_support::a_warning_holds;
 
 #[tokio::test]
 async fn envelope_type_is_the_public_vocabulary_for_every_status_class() {
@@ -265,15 +264,32 @@ fn an_errors_param_is_shown_as_its_request_field_alone() {
     }
 }
 
-#[tracing_test::traced_test]
 #[test]
-fn an_upstream_errors_line_carries_the_providers_request_id() {
-    for name in ["x-request-id", "request-id"] {
+fn the_providers_request_id_is_read_from_the_first_header_that_holds_one() {
+    let long = "x".repeat(SHOWN_BYTES + 1);
+    for (openai, anthropic, shown) in [
+        (Some("req_openai"), None, Some("req_openai")),
+        (None, Some("req_anthropic"), Some("req_anthropic")),
+        (
+            Some("req_openai"),
+            Some("req_anthropic"),
+            Some("req_openai"),
+        ),
+        (Some(""), Some("req_anthropic"), Some("req_anthropic")),
+        (
+            Some(long.as_str()),
+            Some("req_anthropic"),
+            Some("req_anthropic"),
+        ),
+        (Some(long.as_str()), None, None),
+    ] {
         let mut headers = HeaderMap::new();
-        headers.insert(name, HeaderValue::from_static("req_from_the_provider"));
-        assert_eq!(upstream_request_id(&headers), Some("req_from_the_provider"));
-        warn_upstream_error("m", StatusCode::BAD_REQUEST, &headers, "{}");
-        logs_assert(a_warning_holds(&["req_from_the_provider"]));
+        for (name, id) in [("x-request-id", openai), ("request-id", anthropic)] {
+            if let Some(id) = id {
+                headers.insert(name, HeaderValue::from_str(id).expect("a header value"));
+            }
+        }
+        assert_eq!(upstream_request_id(&headers), shown, "{headers:?}");
     }
 }
 

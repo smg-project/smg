@@ -12,6 +12,7 @@ use smg_mcp::{McpToolSession, ToolEntry, ToolExecutionInput};
 use tracing::{debug, info, warn};
 
 use crate::{
+    error,
     mcp_utils::DEFAULT_MAX_ITERATIONS,
     metrics::{metrics_labels, Metrics},
 };
@@ -318,7 +319,7 @@ async fn execute_mcp_tool_calls(
 
             if output.is_error {
                 warn!(
-                    tool = %tool_call.name,
+                    tool = error::shown(&tool_call.name),
                     error_bytes = output.error_message.as_ref().map(String::len),
                     "MCP tool execution failed"
                 );
@@ -629,10 +630,13 @@ fn build_assistant_content_blocks(
             ContentBlock::McpToolUse { .. } | ContentBlock::McpToolResult { .. } => {}
             ContentBlock::Other(block) => match InputContentBlock::deserialize(block) {
                 Ok(block) => blocks.push(block),
-                Err(error) => {
+                Err(e) => {
                     let block_type = block.get("type").and_then(Value::as_str).unwrap_or("");
-                    debug!(%error, "Deserialization error text");
-                    warn!(block_type, "an answer block the next round cannot carry");
+                    debug!(error = %e, "Deserialization error text");
+                    warn!(
+                        block_type = error::shown(block_type),
+                        "an answer block the next round cannot carry"
+                    );
                     return Err(format!(
                         "The answer holds a '{block_type}' block, which the MCP loop cannot carry into its next round; tool calls will not be executed"
                     ));

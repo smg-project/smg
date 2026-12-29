@@ -30,17 +30,18 @@ pub(crate) const CREDENTIALED_WORKER_URL: &str = "https://user:secret@127.0.0.1:
 
 pub(crate) const MASKED_WORKER_URL: &str = "https://***@127.0.0.1:1";
 
-/// For `logs_assert`: one WARN line holds every one of `parts`.
-pub(crate) fn a_warning_holds<'a>(
+/// For `logs_assert`: one line at `level` holds every one of `parts`.
+pub(crate) fn a_line_holds<'a>(
+    level: &'a str,
     parts: &'a [&str],
 ) -> impl Fn(&[&str]) -> Result<(), String> + 'a {
     move |lines| {
-        let found = lines
-            .iter()
-            .any(|line| line.contains(" WARN ") && parts.iter().all(|part| line.contains(part)));
+        let found = lines.iter().any(|line| {
+            line.contains(&format!(" {level} ")) && parts.iter().all(|part| line.contains(part))
+        });
         found
             .then_some(())
-            .ok_or_else(|| format!("no WARN line holds {parts:?}"))
+            .ok_or_else(|| format!("no {level} line holds {parts:?}"))
     }
 }
 

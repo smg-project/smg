@@ -1,5 +1,8 @@
 use super::*;
-use crate::{error::HEADER_X_SMG_ERROR_CODE, test_support::only_debug_quotes};
+use crate::{
+    error::HEADER_X_SMG_ERROR_CODE,
+    test_support::{a_line_holds, only_debug_quotes},
+};
 
 #[test]
 fn build_sse_response_drops_smg_owned_error_code() {
@@ -150,4 +153,20 @@ fn a_tool_input_cut_short_is_logged_without_its_text() {
     assert!(logs_contain("Failed to parse tool input JSON"));
     assert!(logs_contain("json_bytes=26"));
     logs_assert(only_debug_quotes("my private argument"));
+}
+
+#[tracing_test::traced_test]
+#[test]
+fn a_block_that_does_not_deserialize_is_logged_without_its_text() {
+    let block = BlockAccumulator::Passthrough {
+        content_block: serde_json::json!("my private answer"),
+    };
+
+    block.finalize();
+
+    logs_assert(a_line_holds(
+        "WARN",
+        &["Failed to deserialize passthrough content block", "Data"],
+    ));
+    assert!(!logs_contain("my private answer"));
 }

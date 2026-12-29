@@ -8,7 +8,10 @@ use smg_data_connector::{
 use smg_mcp::{McpConfig, McpOrchestrator};
 
 use super::*;
-use crate::{openai::context::ResponsesComponents, test_support::only_debug_quotes};
+use crate::{
+    openai::context::ResponsesComponents,
+    test_support::{a_line_holds, only_debug_quotes},
+};
 
 async fn components() -> ResponsesComponents {
     let conversations = Arc::new(MemoryConversationStorage::new());
@@ -339,19 +342,39 @@ fn a_stored_row_replays_as_its_item_or_not_at_all() {
 #[tracing_test::traced_test]
 #[test]
 fn an_unreadable_stored_item_is_logged_without_its_content() {
-    let items = json!([{"type": "message", "id": "msg_1", "role": "user", "content": {"text": "my private prompt"}}]);
+    let id = format!("msg_1{}the end", "x".repeat(200));
+    let items = json!([{"type": "message", "id": id, "role": "user", "content": {"text": "my private prompt"}}]);
 
     assert!(deserialize_items_from_array(&items).is_empty());
-    assert!(logs_contain("Failed to deserialize item"));
-    assert!(logs_contain("msg_1"));
+    logs_assert(a_line_holds(
+        "WARN",
+        &["Failed to deserialize item", "msg_1xxx"],
+    ));
     logs_assert(only_debug_quotes("my private prompt"));
 }
 
 #[tracing_test::traced_test]
 #[test]
 fn a_stored_content_of_the_wrong_type_is_logged_without_its_text() {
-    assert!(stored_item_as_input(row("message", json!("my private prompt"))).is_none());
-    assert!(logs_contain("Failed to deserialize message content"));
-    assert!(logs_contain("item_id="));
+    let mut stored = row("message", json!("my private prompt"));
+    stored.id.0 = format!("msg_{}the end", "x".repeat(200));
+
+    assert!(stored_item_as_input(stored).is_none());
+    logs_assert(a_line_holds(
+        "ERROR",
+        &["Failed to deserialize message content", "msg_xxx"],
+    ));
+    assert!(!logs_contain("the end"));
     logs_assert(only_debug_quotes("my private prompt"));
+}
+
+#[tracing_test::traced_test]
+#[test]
+fn an_unknown_item_type_is_cut_in_its_line() {
+    let kind = format!("strange_{}the end", "x".repeat(200));
+
+    assert!(stored_item_as_input(row(&kind, json!({}))).is_none());
+
+    assert!(logs_contain("Unknown item type in conversation: strange_"));
+    assert!(!logs_contain("the end"));
 }
