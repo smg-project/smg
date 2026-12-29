@@ -262,6 +262,10 @@ pub(crate) struct ProcessingState {
     pub tokenizer: Option<Arc<dyn Tokenizer>>,
 
     pub workers: Option<WorkerSelection>,
+    /// The attempts that ended at a failed connect, with their charges and the engines they tried.
+    pub attempt: u32,
+    pub ledger: AttemptLedger,
+    pub tried: Vec<String>,
 
     pub sticky_key: Option<String>,
 
@@ -1150,9 +1154,9 @@ impl RequestContext {
             },
             request_id,
             cache_trace: None,
-            attempt: 0,
-            ledger: AttemptLedger::default(),
-            tried: Vec::new(),
+            attempt: self.state.attempt,
+            ledger: self.state.ledger,
+            tried: self.state.tried,
             model_id,
             dispatch_model,
             streaming,

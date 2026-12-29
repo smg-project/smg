@@ -947,6 +947,16 @@ fn behind(connection: Arc<dyn EngineConnection>) -> Behind {
 
 const NOT_THE_GATEWAYS_REASON: &str = "its engine connection is not the gateway's backend client";
 
+/// Whether the gateway itself refused to connect `worker`, which says nothing of the worker.
+pub(crate) fn is_local_refusal(worker: &dyn Worker, error: &WorkerError) -> bool {
+    matches!(
+        error,
+        WorkerError::ConnectionFailed { reason, .. }
+            if reason == STALE_POOL_TLS_POLICY || reason == NOT_THE_GATEWAYS_REASON
+    ) || EngineDial::for_worker(worker).is_err()
+        || !GrpcClient::has_wire(worker.metadata().spec.runtime_type)
+}
+
 #[cold]
 fn not_the_gateways(worker: &dyn Worker) -> WorkerError {
     WorkerError::ConnectionFailed {
@@ -1128,13 +1138,8 @@ pub(crate) async fn send_sglang_encode_rpc(
             return outcome;
         }
         Err(err) => {
-            let is_local_refusal = matches!(
-                &err,
-                WorkerError::ConnectionFailed { reason, .. }
-                    if reason == STALE_POOL_TLS_POLICY || reason == NOT_THE_GATEWAYS_REASON
-            );
             let outcome = Err(EncodeDispatchFailure::Transport(err.to_string()));
-            if !is_local_refusal {
+            if !is_local_refusal(worker, &err) {
                 record_sglang_encode_outcome(worker, &outcome, charges);
             }
             return outcome;

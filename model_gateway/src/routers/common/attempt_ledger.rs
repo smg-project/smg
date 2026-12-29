@@ -54,6 +54,10 @@ pub(crate) fn mark_pending_charge(
     });
 }
 
+pub(crate) fn owes_charge(response: &Response) -> bool {
+    response.extensions().get::<PendingCharge>().is_some()
+}
+
 pub(crate) fn failed_side_type(response: &Response) -> Option<WorkerType> {
     let side = response.extensions().get::<FailedSide>();
     side.map(|side| side.worker_type)
