@@ -7133,15 +7133,17 @@ fn resize_pil_image(
     )
 }
 
-pub(crate) fn resize_bicubic_pil_rgb(
+fn resize_bicubic_pil_rgb_in(
     data: &[u8],
     width: u32,
     height: u32,
     out_w: u32,
     out_h: u32,
-) -> Result<RgbImage> {
-    let (in_w, in_h) = (width as usize, height as usize);
-    let expected = in_w.saturating_mul(in_h).saturating_mul(3);
+    buffers: Buffers,
+) -> Result<Vec<u8>> {
+    let expected = (width as usize)
+        .saturating_mul(height as usize)
+        .saturating_mul(3);
     if data.len() != expected {
         return Err(TransformError::ShapeError(format!(
             "PIL bicubic RGB source has {} bytes, expected {expected} for {width}x{height}",
@@ -7158,20 +7160,40 @@ pub(crate) fn resize_bicubic_pil_rgb(
             "PIL bicubic RGB target {out_w}x{out_h} must be non-empty"
         )));
     }
-    let output = resize_pil_bytes::<3>(
+    Ok(resize_pil_bytes_in::<3>(
         data,
-        width,
-        height,
-        out_w,
-        out_h,
-        PilResizeFilter::Bicubic,
-        KernelQuantization::Pillow,
-    );
+        (width, height),
+        (out_w, out_h),
+        (PilResizeFilter::Bicubic, KernelQuantization::Pillow),
+        buffers,
+    ))
+}
+
+pub(crate) fn resize_bicubic_pil_rgb(
+    data: &[u8],
+    width: u32,
+    height: u32,
+    out_w: u32,
+    out_h: u32,
+) -> Result<RgbImage> {
+    let output = resize_bicubic_pil_rgb_in(data, width, height, out_w, out_h, Buffers::Fresh)?;
     RgbImage::from_raw(out_w, out_h, output).ok_or_else(|| {
         TransformError::ShapeError(format!(
             "failed to build PIL bicubic RGB image for {out_w}x{out_h}"
         ))
     })
+}
+
+/// [`resize_bicubic_pil_rgb`] into a pooled buffer (`Buffers::Pooled`); wrap in
+/// [`crate::buffer_pool::PooledFrame`] to recycle on drop.
+pub(super) fn resize_bicubic_pil_rgb_pooled(
+    data: &[u8],
+    width: u32,
+    height: u32,
+    out_w: u32,
+    out_h: u32,
+) -> Result<Vec<u8>> {
+    resize_bicubic_pil_rgb_in(data, width, height, out_w, out_h, Buffers::Pooled)
 }
 
 pub(super) fn resize_bilinear_pil_rgb_pooled_into(
@@ -10244,6 +10266,53 @@ fn pad_to_size_pil(
 
 /// `contain` uses exact round-half-to-even, so `471.49999999999994` rounds to 471 like Python, not
 /// up like an epsilon tie test would.
+/// Pillow-exact `ImageOps.pad` geometry `(target_w, target_h, pad_x, pad_y)` with `(0.5, 0.5)`
+/// centering.
+pub(super) fn contain_pad_plan(
+    width: u32,
+    height: u32,
+    out_w: u32,
+    out_h: u32,
+) -> Result<(u32, u32, u32, u32)> {
+    let (mut target_w, mut target_h) = (out_w, out_h);
+    let im_ratio = f64::from(width) / f64::from(height);
+    let dest_ratio = f64::from(out_w) / f64::from(out_h);
+    if im_ratio != dest_ratio {
+        if im_ratio > dest_ratio {
+            let new_h =
+                (f64::from(height) / f64::from(width) * f64::from(out_w)).round_ties_even() as u32;
+            if new_h != out_h {
+                target_h = new_h;
+            }
+        } else {
+            let new_w =
+                (f64::from(width) / f64::from(height) * f64::from(out_h)).round_ties_even() as u32;
+            if new_w != out_w {
+                target_w = new_w;
+            }
+        }
+    }
+    if target_w == 0 || target_h == 0 {
+        return Err(TransformError::ShapeError(format!(
+            "contain fit of {width}x{height} into {out_w}x{out_h} has a zero dimension ({target_w}x{target_h})"
+        )));
+    }
+    let (pad_x, pad_y) = if target_w == out_w && target_h == out_h {
+        (0, 0)
+    } else if target_w == out_w {
+        (
+            0,
+            (f64::from(out_h - target_h) * 0.5).round_ties_even() as u32,
+        )
+    } else {
+        (
+            (f64::from(out_w - target_w) * 0.5).round_ties_even() as u32,
+            0,
+        )
+    };
+    Ok((target_w, target_h, pad_x, pad_y))
+}
+
 pub(crate) fn pad_to_size_pil_rgb(
     data: &[u8],
     width: u32,
@@ -10261,34 +10330,12 @@ pub(crate) fn pad_to_size_pil_rgb(
             data.len()
         )));
     }
-    let (w, h) = (width, height);
-    let (mut target_w, mut target_h) = (out_w, out_h);
-
-    let im_ratio = f64::from(w) / f64::from(h);
-    let dest_ratio = f64::from(out_w) / f64::from(out_h);
-    if im_ratio != dest_ratio {
-        if im_ratio > dest_ratio {
-            let new_h = (f64::from(h) / f64::from(w) * f64::from(out_w)).round_ties_even() as u32;
-            if new_h != out_h {
-                target_h = new_h;
-            }
-        } else {
-            let new_w = (f64::from(w) / f64::from(h) * f64::from(out_h)).round_ties_even() as u32;
-            if new_w != out_w {
-                target_w = new_w;
-            }
-        }
-    }
-    if target_w == 0 || target_h == 0 {
-        return Err(TransformError::ShapeError(format!(
-            "contain fit of {w}x{h} into {out_w}x{out_h} has a zero dimension ({target_w}x{target_h})"
-        )));
-    }
+    let (target_w, target_h, x, y) = contain_pad_plan(width, height, out_w, out_h)?;
 
     let resized = resize_pil_bytes::<3>(
         data,
-        w,
-        h,
+        width,
+        height,
         target_w,
         target_h,
         PilResizeFilter::Bicubic,
@@ -10302,17 +10349,6 @@ pub(crate) fn pad_to_size_pil_rgb(
     if target_w == out_w && target_h == out_h {
         return Ok(resized);
     }
-    let (x, y) = if target_w == out_w {
-        (
-            0,
-            (f64::from(out_h - target_h) * 0.5).round_ties_even() as u32,
-        )
-    } else {
-        (
-            (f64::from(out_w - target_w) * 0.5).round_ties_even() as u32,
-            0,
-        )
-    };
     Ok(paste_rgb(&resized, out_w, out_h, x, y, color.0))
 }
 

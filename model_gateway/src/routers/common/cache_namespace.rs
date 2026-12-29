@@ -1,4 +1,4 @@
-use std::borrow::Cow;
+use std::{borrow::Cow, sync::Arc};
 
 use kv_index::salt::namespace_seed;
 use openai_protocol::common::CachePartition;
@@ -152,6 +152,39 @@ impl CacheNamespace {
     }
 }
 
+impl From<CacheNamespace> for [u32; 2] {
+    fn from(namespace: CacheNamespace) -> Self {
+        namespace.token_marker()
+    }
+}
+
+pub(crate) type PrefillImagePrefix = Arc<[(usize, [u32; 4])]>;
+
+pub(crate) fn keyed_prefill_tokens(
+    namespace: Option<CacheNamespace>,
+    tokens: &[u32],
+    prefix: &PrefillImagePrefix,
+    page_size: usize,
+) -> Option<(Vec<u32>, usize)> {
+    if prefix.is_empty() {
+        return None;
+    }
+    for (offset, marker) in prefix.iter() {
+        tokens.get(*offset..offset.checked_add(marker.len())?)?;
+    }
+    let (mut keyed, marker_len) = match namespace {
+        Some(namespace) => (
+            namespace.prefixed_tokens(tokens, page_size),
+            CacheNamespace::token_marker_len(page_size),
+        ),
+        None => (tokens.to_vec(), 0),
+    };
+    for (offset, marker) in prefix.iter() {
+        keyed[marker_len + *offset..marker_len + *offset + marker.len()].copy_from_slice(marker);
+    }
+    Some((keyed, marker_len))
+}
+
 #[cfg(test)]
-#[path = "../../tests/unit/policies/cache_namespace/tests.rs"]
+#[path = "../../../tests/unit/routers/common/cache_namespace/tests.rs"]
 mod tests;

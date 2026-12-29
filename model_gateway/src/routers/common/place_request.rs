@@ -25,11 +25,14 @@ use smg_worker::{
 };
 use tracing::warn;
 
-use super::placement::{PipelinePin, PlacementInputs, Stated, WireConstraint};
+use super::{
+    cache_namespace::{keyed_prefill_tokens, CacheNamespace},
+    placement::{PipelinePin, PlacementInputs, Stated, WireConstraint},
+};
 use crate::{
     config::RouterConfig,
     middleware::{auth::AuthConfig, request_id, scheduler::policy::ServingTenants},
-    policies::{keyed_prefill_tokens, CacheNamespace, PolicyRegistry},
+    policies::PolicyRegistry,
     routers::grpc::multimodal,
     tenant::RouteRequestMeta,
 };
@@ -328,9 +331,13 @@ mod tests {
 
     use super::*;
     use crate::{
-        policies::{CacheAwarePolicy, SelectWorkerInfo, TEXT_MARKER_LEN},
+        policies::{CacheAwarePolicy, SelectWorkerInfo},
         routers::{
-            common::snapshot::test_support::counted, grpc::backend_client::BasicWorkerBuilder,
+            common::{
+                cache_namespace::{PrefillImagePrefix, TEXT_MARKER_LEN},
+                snapshot::test_support::counted,
+            },
+            grpc::backend_client::BasicWorkerBuilder,
         },
     };
 
@@ -687,7 +694,7 @@ mod tests {
         );
 
         let marker = [1 << 30, (1 << 30) + 1, (1 << 30) + 2, (1 << 30) + 3];
-        let image_prefix: crate::policies::PrefillImagePrefix = vec![(4, marker)].into();
+        let image_prefix: PrefillImagePrefix = vec![(4, marker)].into();
         let with_image = PlacementInputs {
             tokens: Some(&tokens),
             prefill_image_prefix: Some(&image_prefix),
@@ -738,7 +745,7 @@ mod tests {
             );
         }
 
-        let oob: crate::policies::PrefillImagePrefix = vec![(tokens.len() - 2, marker)].into();
+        let oob: PrefillImagePrefix = vec![(tokens.len() - 2, marker)].into();
         let oob_inputs = PlacementInputs {
             tokens: Some(&tokens),
             prefill_image_prefix: Some(&oob),
