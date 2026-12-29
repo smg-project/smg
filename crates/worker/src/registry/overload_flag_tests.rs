@@ -334,7 +334,13 @@ fn leave_clears_recorded_overload_counts_when_setter_is_a_noop() {
         .register(without_overload_setter(Arc::clone(&inner)))
         .expect("registers");
     check(1);
+    use crate::runtime::PoolRoutingSummary;
+
     assert!(registry.replace(&id, Arc::clone(&inner)));
+    assert!(
+        PoolRoutingSummary::from_workers_gated(&[Arc::clone(&inner)]).is_some(),
+        "wrapper-to-inner replacement sharing runtime must preserve active breaker ownership"
+    );
     assert!(inner.is_overloaded());
     assert!(!inner.is_available());
     check(1);

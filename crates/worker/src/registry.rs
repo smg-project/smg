@@ -2211,12 +2211,18 @@ impl<G: Generation> WorkerRegistry<G> {
                     worker_url = old_worker.redacted_url(),
                     "replace() did not preserve shared mutable worker state"
                 );
-                if let Some(old_rt) = old_worker.runtime_state() {
-                    {
-                        let _publish = old_rt.publish_lock();
-                        old_rt.clear_active_breaker();
+                let same_runtime = match (old_worker.runtime_state(), new_worker.runtime_state()) {
+                    (Some(old_rt), Some(new_rt)) => Arc::ptr_eq(&old_rt, &new_rt),
+                    _ => false,
+                };
+                if !same_runtime {
+                    if let Some(old_rt) = old_worker.runtime_state() {
+                        {
+                            let _publish = old_rt.publish_lock();
+                            old_rt.clear_active_breaker();
+                        }
+                        old_rt.invalidate_routing_summaries();
                     }
-                    old_rt.invalidate_routing_summaries();
                 }
             }
             let reset_probes = || {

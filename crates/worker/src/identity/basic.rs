@@ -29,6 +29,8 @@ pub use super::{
     running_window::{running_window, WINDOW_LABELS},
 };
 pub(crate) use crate::runtime::COLD_PREFILL_TOKENS_PER_SEC;
+#[cfg(test)]
+use crate::runtime::{routing_state_series, ROUTING_STATE_SERIES};
 // The wire type, re-exported beside the worker that carries it
 pub use crate::worker::ConnectionMode;
 use crate::{
@@ -58,10 +60,7 @@ use crate::{
     model_card::ModelCard,
     pd::{pairing::PdPairing, prepared_input::PreparedInputCapability},
     registry::event::{WorkerConnected, WorkerSignal},
-    runtime::{
-        routing_state_series, EngineActivity, AVAILABLE_CODE, BREAKER_OPEN_BIT,
-        ROUTING_STATE_SERIES, SERIES_MASK, STALE_BIT,
-    },
+    runtime::{EngineActivity, AVAILABLE_CODE, BREAKER_OPEN_BIT, STALE_BIT},
     worker::{
         EngineDial, ProviderType, TransportState, TransportStateHook, WorkerInfo,
         WorkerLoadResponse, WorkerModels, WorkerStatus,
@@ -1451,40 +1450,9 @@ impl BasicWorker {
     /// Revalidates breaker ownership against `rt.is_active_breaker` under `publish_lock` so only
     /// the live breaker publishes recovery without marking `STALE_BIT`.
     pub(crate) fn probe_due_breaker(&self) -> crate::runtime::DueBreakerProbe {
-        use crate::runtime::DueBreakerProbe;
-
         let rt = self.runtime.load();
         let breaker = self.circuit_breaker.load_full();
-        if !rt.is_active_breaker(&breaker) {
-            return DueBreakerProbe::Superseded;
-        }
-        if breaker.peek_state() != CircuitState::Open {
-            if rt.published_state() & BREAKER_OPEN_BIT != 0
-                && !self.publish_breaker_probe(&rt, &breaker, None)
-            {
-                return DueBreakerProbe::Superseded;
-            }
-            return DueBreakerProbe::Recovered;
-        }
-        let g = breaker
-            .open_window_left()
-            .is_none()
-            .then(|| rt.begin_routing_mutation());
-        let (state, transitioned) = breaker.state_with_transition();
-        if (transitioned
-            || (state != CircuitState::Open && rt.published_state() & BREAKER_OPEN_BIT != 0))
-            && !self.publish_breaker_probe(&rt, &breaker, g)
-        {
-            return DueBreakerProbe::Superseded;
-        }
-        if !rt.is_active_breaker(&breaker) {
-            return DueBreakerProbe::Superseded;
-        }
-        if state == CircuitState::Open {
-            DueBreakerProbe::StillOpen
-        } else {
-            DueBreakerProbe::Recovered
-        }
+        rt.probe_breaker(&breaker)
     }
 
     // Kept out of line so `routing_state` and `is_available` do not spill registers on the
@@ -1492,26 +1460,6 @@ impl BasicWorker {
     #[inline(never)]
     fn breaker_allows(&self, rt: &Arc<WorkerRuntime>) -> bool {
         self.breaker_state(rt) != CircuitState::Open
-    }
-
-    pub(crate) fn publish_breaker_probe(
-        &self,
-        rt: &Arc<WorkerRuntime>,
-        breaker: &Arc<CircuitBreaker>,
-        in_flight: Option<crate::runtime::RoutingMutationGuard>,
-    ) -> bool {
-        let _defer = WorkerRuntime::defer_readiness_notifications();
-        let mut publish = rt.publish_lock();
-        let active = rt.is_active_breaker(breaker);
-        let notify = if active {
-            self.publish_state_for_breaker_locked(rt, breaker, false)
-        } else {
-            false
-        };
-        publish.record_readiness(notify);
-        drop(publish);
-        drop(in_flight);
-        active
     }
 
     /// Every fact is stored before its publish is called, so the last publish in lock order reads
@@ -1537,41 +1485,7 @@ impl BasicWorker {
                 .1;
         }
         let breaker = self.circuit_breaker.load();
-        self.publish_state_for_breaker_locked(rt, &breaker, forget_previous)
-    }
-
-    fn publish_state_for_breaker_locked(
-        &self,
-        rt: &WorkerRuntime,
-        breaker: &CircuitBreaker,
-        forget_previous: bool,
-    ) -> bool {
-        if forget_previous {
-            let _ = rt.update_published_state_raw(|p| (p != 0).then_some(0), None);
-        }
-        let (status, stall) = (rt.status(), rt.stall_reason());
-        let open_until_ms = breaker.open_until_ms();
-        let circuit_open = open_until_ms.is_some();
-        let index = routing_state_series(status, rt.is_overloaded(), stall, circuit_open);
-        let series = index as u8 + 1;
-        let code = series | (u8::from(circuit_open) * BREAKER_OPEN_BIT);
-        let ready = status == WorkerStatus::Ready && !circuit_open && stall.is_none();
-        let (prev, notify) = rt.update_published_state_with_breaker(
-            |p| (p != code).then_some(code),
-            Some(ready),
-            open_until_ms,
-        );
-        let previous = prev & SERIES_MASK;
-        if previous == series {
-            return notify;
-        }
-        let (state, reason) = ROUTING_STATE_SERIES[index];
-        Metrics::set_worker_state(self.url(), state, reason, true);
-        if let Some(left) = (previous as usize).checked_sub(1) {
-            let (state, reason) = ROUTING_STATE_SERIES[left];
-            Metrics::set_worker_state(self.url(), state, reason, false);
-        }
-        notify
+        rt.publish_state_for_breaker_locked(&breaker, forget_previous)
     }
 
     fn same_engine_identity(
