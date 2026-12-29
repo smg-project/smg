@@ -647,19 +647,19 @@ fn pair_and_claimed_gates_follow_admission_wait() {
     assert!(claimed.waits_for_room(vllm, vllm_bounded));
     assert!(counted.waits_for_room(vllm, vllm_bounded));
 
-    let multi_room = PairGates {
+    let never_waits = PairGates {
         prefills: prefill.workers,
         decodes: decode.workers,
         capacity: None,
         one_decode_room: OneDecodeRoom::Never,
     };
-    let claimed_multi = ClaimedGates {
-        gates: &multi_room,
+    let claimed_never = ClaimedGates {
+        gates: &never_waits,
         claimed: &claimed_guard,
     };
-    assert!(!multi_room.waits_for_room(vllm, vllm_bounded));
-    assert!(!claimed_multi.waits_for_room(vllm, vllm_bounded));
-    assert!(!multi_room.waits_for_room(sglang, sglang_bounded));
+    assert!(!never_waits.waits_for_room(vllm, vllm_bounded));
+    assert!(!claimed_never.waits_for_room(vllm, vllm_bounded));
+    assert!(!never_waits.waits_for_room(sglang, sglang_bounded));
 }
 
 #[test]

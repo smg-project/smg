@@ -127,7 +127,7 @@ fn plan_sub_requests_on(plan: &ExecutionPlan, runtime: Option<RuntimeType>) -> u
 /// A multimodal payload is one SHM segment the prefill unlinks on read, so it cannot go to n
 /// prefills.
 fn pd_fanout_width(request: &ProtoGenerateRequest, protocol: PdProtocol) -> Option<u32> {
-    if protocol.dispatch != PdDispatch::Parallel
+    if !protocol.dispatch.splits_samples()
         || request.has_mm_inputs()
         || request.has_vllm_media_refs()
     {

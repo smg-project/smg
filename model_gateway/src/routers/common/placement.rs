@@ -90,7 +90,7 @@ use crate::{
         },
         error,
         grpc::{
-            common::stages::pd_protocol::{PdDispatch, PdProtocol},
+            common::stages::pd_protocol::PdProtocol,
             utils::{error_reason_for_response, error_type_for_response},
         },
         http::{router::take_paid_admission, tenant_rate_limit::TenantCharge},
@@ -163,12 +163,13 @@ pub(crate) struct PlacementInputs<'a> {
     pub one_decode_room: OneDecodeRoom,
 }
 
-/// The pairs on which a request takes one room of the decode's window.
+/// The pairs on which a request can wait for a decode room: it takes one there, and no check behind
+/// the pick can refuse the pair's workers.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum OneDecodeRoom {
     #[default]
     Never,
-    /// Several samples: a parallel pair takes a room for each.
+    /// Several samples: the pairs whose dispatch does not split them.
     Sequential,
     Always,
 }
@@ -3523,7 +3524,7 @@ impl PairAdmission for PairGates<'_> {
         let runtime = prefill.metadata().spec.runtime_type;
         PdProtocol::for_runtime(runtime).is_some_and(|protocol| match self.one_decode_room {
             OneDecodeRoom::Never => false,
-            OneDecodeRoom::Sequential => protocol.dispatch == PdDispatch::Sequential,
+            OneDecodeRoom::Sequential => !protocol.dispatch.splits_samples(),
             OneDecodeRoom::Always => true,
         }) && !pd_admission::admission_wait().is_zero()
             && decode.metadata().spec.runtime_type == runtime

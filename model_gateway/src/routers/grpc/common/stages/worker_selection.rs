@@ -9788,6 +9788,15 @@ mod tests {
                     OneDecodeRoom::Sequential,
                 ),
                 (
+                    "pd n=2 vllm compiled template",
+                    pd,
+                    2,
+                    false,
+                    true,
+                    ExecutionPlan::PrefillDecode(vllm_proto(2, false, false)),
+                    OneDecodeRoom::Never,
+                ),
+                (
                     "pd n=2 sglang text",
                     pd,
                     2,
@@ -9907,16 +9916,22 @@ mod tests {
                 ),
                 OneDecodeRoom::Always
             );
-            assert_eq!(
-                first_one_decode_room(
-                    pd,
-                    &RequestType::Completion(Arc::new(cmpl_one.clone())),
-                    &batch_cmpl,
-                    false,
-                    false
-                ),
-                OneDecodeRoom::Never
-            );
+            let cmpl_two = CompletionRequest {
+                n: Some(2),
+                ..cmpl_one.clone()
+            };
+            for request in [cmpl_one.clone(), cmpl_two] {
+                assert_eq!(
+                    first_one_decode_room(
+                        pd,
+                        &RequestType::Completion(Arc::new(request)),
+                        &batch_cmpl,
+                        false,
+                        false
+                    ),
+                    OneDecodeRoom::Never
+                );
+            }
             assert_eq!(
                 plan_one_decode_room(pd, &batch_plan, false),
                 OneDecodeRoom::Never
