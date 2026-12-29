@@ -2861,6 +2861,56 @@ fn early_role_logs_use_snapshot_lengths_and_the_shared_throttle() {
 }
 
 #[test]
+fn a_refusal_line_reads_the_kept_counts_and_no_worker() {
+    use smg_worker::health::circuit_breaker::CircuitBreakerConfig;
+
+    let site = RefusalSite {
+        function: "Router::route_typed_request",
+        mode: "Regular",
+        pools: &[("regular", RoutingPool::HttpRegular)],
+        canonical: false,
+    };
+    for size in [8, 512] {
+        let lines = Arc::new(Mutex::new(Vec::new()));
+        let _subscriber = test_subscriber(EventLines(tracing::Level::WARN, Arc::clone(&lines)));
+        let _clock = refusal_log_clock();
+        let registry = WorkerRegistry::new();
+        let workers: Vec<Arc<dyn Worker>> = (0..size)
+            .map(|at| {
+                let worker = BasicWorkerBuilder::new(format!("http://worker-{at}:8080"))
+                    .model(ModelCard::new("m1"))
+                    .worker_type(WorkerType::Regular)
+                    .health_config(no_health_check())
+                    .circuit_breaker_config(CircuitBreakerConfig {
+                        failure_threshold: 1,
+                        ..Default::default()
+                    });
+                Arc::new(worker.build()) as Arc<dyn Worker>
+            })
+            .collect();
+        for worker in &workers {
+            registry.register(Arc::clone(worker)).unwrap();
+        }
+        workers[0].set_status(WorkerStatus::NotReady);
+        registry.set_worker_overloaded(&workers[1], true);
+        let throttle = KeyedLogThrottle::new(2, Duration::from_millis(100), REFUSAL_LOG_MODELS);
+        let refused = |available: usize, healthy: usize| {
+            let _ = overload::take_selection_overloaded_scan_steps();
+            let refusal = no_available_workers("none takes the request");
+            report_refusal_under(&throttle, &registry, site, None, "m1", refusal);
+            let line = lines.lock().unwrap().pop().expect("a line");
+            let counts = format!("pool=regular {available}/{size} available ({healthy} healthy)");
+            assert!(line.contains(&counts), "{counts} missing from {line:?}");
+            overload::take_selection_overloaded_scan_steps()
+        };
+        assert_eq!(refused(size - 2, size - 1), 0, "{size} workers");
+        // An open breaker may have closed since: each worker is read, once.
+        workers[2].record_circuit_breaker_outcome(false);
+        assert_eq!(refused(size - 3, size - 1), size, "{size} workers");
+    }
+}
+
+#[test]
 fn a_refusal_is_marked_and_written_once_at_warn_with_the_pools_state() {
     let lines = Arc::new(Mutex::new(Vec::new()));
     let _subscriber = test_subscriber(EventLines(tracing::Level::WARN, Arc::clone(&lines)));

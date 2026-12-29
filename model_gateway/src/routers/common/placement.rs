@@ -3007,11 +3007,23 @@ impl PoolState {
                 .iter()
                 .map(|(role, pool)| {
                     let workers = snapshot.pool(*pool);
+                    let summary = snapshot.routing().pool_summary(*pool);
+                    let kept =
+                        summary.and_then(|kept| kept.try_snapshot()?.healthy_and_available());
+                    let (healthy, available) = kept.unwrap_or_else(|| {
+                        let mut live = (0, 0);
+                        for worker in workers.iter() {
+                            overload::scan_step();
+                            live.0 += usize::from(worker.is_healthy());
+                            live.1 += usize::from(worker.is_available());
+                        }
+                        live
+                    });
                     RoleState {
                         role,
                         workers: workers.len(),
-                        healthy: workers.iter().filter(|w| w.is_healthy()).count(),
-                        available: workers.iter().filter(|w| w.is_available()).count(),
+                        healthy,
+                        available,
                     }
                 })
                 .collect(),
