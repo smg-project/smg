@@ -824,7 +824,7 @@ async fn stream_mcp_call(
         warn!(
             response_id = %emitter.response_id,
             item_id,
-            tool_answered = tool_output.error_message.is_none(),
+            error_kind = tool_output.error_kind.unwrap_or("tool_error"),
             tool = &tool[..tool.floor_char_boundary(128)],
             error_bytes = err_text.len(),
             "Tool execution returned error"

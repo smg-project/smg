@@ -3216,19 +3216,21 @@ async fn a_failed_mcp_call_is_logged_without_the_tools_text() {
     let mut emitter = ResponseStreamEventEmitter::new("resp_1".to_string(), "m".to_string(), 0);
     let (tx, mut rx) = mpsc::channel(64);
 
-    stream_mcp_call(
-        &site,
-        &mut ToolLoopState::default(),
-        &mut emitter,
-        &tx,
-        ExtractedToolCall {
-            call_id: "call_1".to_string(),
-            name: "echo".to_string(),
-            arguments: "{}".to_string(),
-        },
-    )
-    .await
-    .expect("the call's events are sent");
+    for name in ["echo", "absent"] {
+        stream_mcp_call(
+            &site,
+            &mut ToolLoopState::default(),
+            &mut emitter,
+            &tx,
+            ExtractedToolCall {
+                call_id: format!("call_{name}"),
+                name: name.to_string(),
+                arguments: "{}".to_string(),
+            },
+        )
+        .await
+        .expect("the call's events are sent");
+    }
     drop(tx);
     mcp_server.abort();
 
@@ -3238,19 +3240,18 @@ async fn a_failed_mcp_call_is_logged_without_the_tools_text() {
         .find(|event| event["type"] == "response.mcp_call.failed")
         .expect("the failed call's event");
     assert!(failed.to_string().contains("my private argument"));
-    logs.assert(|lines| {
-        let parts = [
-            " WARN ",
-            "resp_1",
-            "echo",
-            "error_bytes=",
-            "tool_answered=true",
-        ];
-        lines
-            .iter()
-            .any(|line| parts.iter().all(|part| line.contains(part)))
-            .then_some(())
-            .ok_or_else(|| format!("no line holds {parts:?}: {lines:?}"))
-    });
+    for (tool, kind) in [
+        ("echo", "error_kind=\"tool_error\""),
+        ("absent", "error_kind=\"tool_not_found\""),
+    ] {
+        let parts = [" WARN ", "resp_1", tool, "error_bytes=", kind];
+        logs.assert(|lines| {
+            lines
+                .iter()
+                .any(|line| parts.iter().all(|part| line.contains(part)))
+                .then_some(())
+                .ok_or_else(|| format!("no line holds {parts:?}: {lines:?}"))
+        });
+    }
     logs.assert_only_debug_quotes("my private argument");
 }
