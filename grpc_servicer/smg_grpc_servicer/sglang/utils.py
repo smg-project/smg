@@ -67,11 +67,25 @@ def grammar_abort(output: dict) -> dict | None:
     return None
 
 
+# SGLang words these in ``Scheduler._abort_on_queued_limit``; recheck them on
+# SGLang upgrades, as a reworded shed falls back to UNAVAILABLE silently.
+_SGLANG_SHED_REASONS = (
+    "The request queue is full.",
+    "The request is aborted by a higher priority request.",
+)
+
+
 def abort_code_from_output(output: dict) -> grpc.StatusCode:
     """Map a scheduler error output to the appropriate gRPC status code."""
     finish_reason = output.get("meta_info", {}).get("finish_reason")
     if isinstance(finish_reason, dict):
         status_code = finish_reason.get("status_code")
         if status_code is not None:
-            return grpc_code_for_http_status(status_code)
+            code = grpc_code_for_http_status(status_code)
+            if (
+                code is grpc.StatusCode.UNAVAILABLE
+                and finish_reason.get("message") in _SGLANG_SHED_REASONS
+            ):
+                return grpc.StatusCode.RESOURCE_EXHAUSTED
+            return code
     return grpc.StatusCode.INTERNAL

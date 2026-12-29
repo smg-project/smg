@@ -28,9 +28,17 @@ def test_a_scheduler_refusal_is_an_abort_with_its_status():
 
 
 def test_a_full_queue_is_an_abort_the_worker_answers_for():
-    output = _output({"type": "abort", "message": "The request queue is full", "status_code": 503})
-    assert scheduler_abort(output) is not None
-    assert abort_code_from_output(output) == grpc.StatusCode.UNAVAILABLE
+    for message, expected in (
+        ("The request queue is full.", grpc.StatusCode.RESOURCE_EXHAUSTED),
+        (
+            "The request is aborted by a higher priority request.",
+            grpc.StatusCode.RESOURCE_EXHAUSTED,
+        ),
+        ("Request waiting timeout reached.", grpc.StatusCode.UNAVAILABLE),
+    ):
+        output = _output({"type": "abort", "message": message, "status_code": 503})
+        assert scheduler_abort(output) is not None
+        assert abort_code_from_output(output) == expected
 
 
 def test_a_full_queue_refused_with_429_and_a_timeout_carry_their_own_codes():
