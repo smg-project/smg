@@ -13,7 +13,8 @@ use wfaas::{
 
 use crate::{
     app_context::AppContext,
-    policies::{kv_index::event_monitor::KvEventMonitor, PolicyRegistry},
+    kv_events::event_monitor::KvEventMonitor,
+    policies::PolicyRegistry,
     routers::common::snapshot::{WorkerMonitor, WorkerRegistry},
     workflow::data::{require_app_context, WorkerRegistrationData},
 };
@@ -321,9 +322,10 @@ mod tests {
     use crate::{
         app_context::{testing::app_context_for_tests, AppContext},
         config::{PolicyConfig, RouterConfig},
+        kv_events::event_monitor::KvEventMonitor,
         policies::{
-            as_cache_aware, kv_index::event_monitor::KvEventMonitor, BucketPolicy,
-            LoadBalancingPolicy, PolicyFactory, PolicyRegistry, SelectWorkerInfo,
+            as_cache_aware, BucketPolicy, LoadBalancingPolicy, PolicyFactory, PolicyRegistry,
+            SelectWorkerInfo,
         },
         routers::{common::snapshot::WorkerRegistry, grpc::backend_client::BasicWorkerBuilder},
         workflow::{data::WorkerRegistrationMode, steps::create_worker_workflow_data},

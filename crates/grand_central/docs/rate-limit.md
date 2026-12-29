@@ -404,6 +404,7 @@ Its answers may hold 400,000 tokens.
 
 - **A ticket keeps the part charged as cached.**
   When the request ends, that estimate affects the correction to the cached and uncached budgets alone.
+  Where a host's own ticket expires inside its turn's decision, the ticket filed in its place keeps the same charge.
 
 - **A retry is given nothing back**, in any counter: its end only takes what the request used beyond the size it states.
   So it is for a later decision of a turn's call.

@@ -7174,7 +7174,44 @@ pub(crate) fn resize_bicubic_pil_rgb(
     })
 }
 
-pub(crate) fn resize_bilinear_pil_rgb(
+pub(super) fn resize_bilinear_pil_rgb_pooled_into(
+    data: &[u8],
+    (width, height): (u32, u32),
+    (out_w, out_h): (u32, u32),
+    out: &mut [u8],
+) -> Result<()> {
+    let expected = (width as usize)
+        .saturating_mul(height as usize)
+        .saturating_mul(3);
+    let out_expected = (out_w as usize)
+        .saturating_mul(out_h as usize)
+        .saturating_mul(3);
+    if data.len() != expected
+        || out.len() != out_expected
+        || width == 0
+        || height == 0
+        || out_w == 0
+        || out_h == 0
+    {
+        let (in_len, out_len) = (data.len(), out.len());
+        return Err(TransformError::ShapeError(format!(
+            "PIL bilinear RGB resize {width}x{height} ({in_len}B/{expected}B) -> \
+             {out_w}x{out_h} ({out_len}B/{out_expected}B)"
+        )));
+    }
+    resize_pil_bytes_into::<3>(
+        data,
+        (width, height),
+        (out_w, out_h),
+        (PilResizeFilter::Bilinear, KernelQuantization::Pillow),
+        Buffers::Pooled,
+        out,
+    );
+    Ok(())
+}
+
+#[cfg(test)]
+pub(super) fn resize_bilinear_pil_rgb(
     data: &[u8],
     width: u32,
     height: u32,
@@ -10048,14 +10085,33 @@ pub(crate) fn rgb_pixels(image: &RgbImage) -> &[u8] {
 
 pub(crate) fn crop_rgb(image: &RgbImage, x: u32, y: u32, width: u32, height: u32) -> RgbImage {
     let (image_w, image_h) = image.dimensions();
+    crop_rgb_bytes(image.as_raw(), image_w, image_h, x, y, width, height)
+}
+
+/// Caller invariant: `src.len() >= image_w * image_h * 3` packed RGB bytes.
+pub(super) fn crop_rgb_bytes(
+    src: &[u8],
+    image_w: u32,
+    image_h: u32,
+    x: u32,
+    y: u32,
+    width: u32,
+    height: u32,
+) -> RgbImage {
+    debug_assert!(
+        (image_w as usize)
+            .checked_mul(3)
+            .and_then(|row| row.checked_mul(image_h as usize))
+            .is_some_and(|needed| src.len() >= needed),
+        "crop_rgb_bytes source shorter than {image_w}x{image_h}x3 RGB"
+    );
     let (x, y) = (x.min(image_w), y.min(image_h));
     let (width, height) = (width.min(image_w - x), height.min(image_h - y));
     // A zero-width image has no rows; a chunk size of 0 would panic.
     let stride = (image_w as usize * 3).max(1);
     let (start, len) = (x as usize * 3, width as usize * 3);
     let mut data = Vec::with_capacity(len * height as usize);
-    for row in image
-        .as_raw()
+    for row in src
         .chunks_exact(stride)
         .skip(y as usize)
         .take(height as usize)
