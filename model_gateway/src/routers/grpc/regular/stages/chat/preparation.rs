@@ -6,7 +6,6 @@ use openai_protocol::{
     common::{ResponseFormat, Tool, ToolChoice, ToolChoiceValue},
     profile::ProviderProfile,
 };
-use tracing::{error, warn};
 
 use crate::routers::{
     common::snapshot::RoutingPool,
@@ -241,11 +240,10 @@ pub(crate) async fn prepare_chat_like(
                     // Only a refusal typed as the request's own is the client's to fix: WARN and
                     // mark it reported; every other failure keeps ERROR and stays unmarked.
                     let refused = e.is_refusal();
-                    if refused {
-                        warn!(function = "ChatPreparationStage::execute", error = %e, "Failed to process chat messages");
-                    } else {
-                        error!(function = "ChatPreparationStage::execute", error = %e, "Failed to process chat messages");
-                    }
+                    e.log(
+                        "ChatPreparationStage::execute",
+                        "Failed to process chat messages",
+                    );
                     let answer = e.answer();
                     return Err(if refused {
                         utils::reported(answer)

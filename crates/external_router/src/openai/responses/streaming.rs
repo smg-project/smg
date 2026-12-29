@@ -12,7 +12,10 @@ use std::{
 
 use axum::{
     body::Body,
-    http::{header::CONTENT_TYPE, HeaderMap, HeaderValue, StatusCode},
+    http::{
+        header::{CONTENT_LENGTH, CONTENT_TYPE},
+        HeaderMap, HeaderValue, StatusCode,
+    },
     response::{IntoResponse, Response},
 };
 use bytes::Bytes;
@@ -655,6 +658,8 @@ pub(super) async fn handle_simple_streaming_passthrough(
     }
 
     let mut preserved_headers = preserve_response_headers(response.headers());
+    // The relay rewrites events, so the provider's length is not the body's.
+    preserved_headers.remove(CONTENT_LENGTH);
     insert_routed_worker_id(&mut preserved_headers, worker.redacted_url());
     let mut upstream_stream = response.bytes_stream();
 

@@ -513,17 +513,13 @@ fn refusal_verdict_tracks_membership_swaps_wire_pins_and_pair_summaries_without_
         pd::pairing::PdPairingMode, registry::RoutingPool,
     };
 
-    use crate::{
-        config::PolicyConfig,
-        policies::PolicyRegistry,
-        routers::common::{
-            pair_index::PdWire,
-            placement::{
-                miss_failure, select_pair, single_failure, PipelinePin, PlacementFailure,
-                PlacementInputs, SingleMiss, Stated, WireConstraint, WorkerRole,
-            },
-            snapshot::{WorkerRegistry, WorkerRegistryExt},
+    use crate::routers::common::{
+        pair_index::PdWire,
+        placement::{
+            miss_failure, select_pair, single_failure, tests::engine_registry, PipelinePin,
+            PlacementFailure, PlacementInputs, SingleMiss, Stated, WireConstraint, WorkerRole,
         },
+        snapshot::{WorkerRegistry, WorkerRegistryExt},
     };
 
     // Membership updates and generation swaps preserve O(1) parity without locking summaries.
@@ -694,7 +690,7 @@ fn refusal_verdict_tracks_membership_swaps_wire_pins_and_pair_summaries_without_
         );
         pd_reg.register(d).expect("register decode");
     }
-    let policies = PolicyRegistry::new(PolicyConfig::RoundRobin);
+    let policies = engine_registry();
     let mut sheds = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
     let mut overload = OverloadSpec::default();
     overload.shed_when_all_vetoed = true;
