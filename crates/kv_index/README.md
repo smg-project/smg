@@ -677,9 +677,11 @@ four differences:
 
 ### Per-request opt-in
 
-Sending `x-smg-cache-trace: 1` returns `x-smg-cache-trace` on that response regardless of both
-gateway switches, without a restart. The header writes no log line; `SMG_CACHE_TRACE=1` still logs
-every dispatch (opted-in ones included), and other requests keep both switches' behavior.
+On a gateway started with `--debug-headers`, sending `x-smg-cache-trace: 1` returns
+`x-smg-cache-trace` on that response regardless of both gateway switches. Without the flag the
+request header returns nothing: the record names workers by address, as `x-smg-routed-worker-id`
+does. The header writes no log line; `SMG_CACHE_TRACE=1` still logs every dispatch (opted-in ones
+included), and other requests keep both switches' behavior.
 
 ## Testing without engines
 

@@ -495,7 +495,8 @@ pub struct RouterConfig {
     /// have always been, so nothing that reads the log changes.
     #[serde(default)]
     pub access_log_fields: Vec<AccessLogField>,
-    /// Include the worker address in the x-smg-routed-worker-id response header.
+    /// Include the worker address in the x-smg-routed-worker-id response header, and answer a
+    /// request's `x-smg-cache-trace: 1`.
     /// The access log can record the worker independently with `access_log_fields`.
     #[serde(default)]
     pub debug_headers: bool,

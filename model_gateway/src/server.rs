@@ -4299,6 +4299,8 @@ mod tests {
         use tower::ServiceExt;
 
         const WORKER: &str = "grpc://10.0.0.7:8080@3";
+        const TRACE: &str = r#"{"selections":[{"worker":"grpc://10.0.0.7:8080@3"}]}"#;
+        let on_every_response = std::env::var("SMG_CACHE_TRACE_HEADER").is_ok_and(|v| v == "1");
         for debug_headers in [false, true] {
             let app = attach_edge_layers(
                 Router::new().route(
@@ -4307,6 +4309,7 @@ mod tests {
                         (
                             [
                                 ("x-smg-routed-worker-id", WORKER),
+                                ("x-smg-cache-trace", TRACE),
                                 ("x-smg-parser", "upstream"),
                             ],
                             "ok",
@@ -4342,6 +4345,11 @@ mod tests {
                 header("x-smg-routed-worker-id"),
                 debug_headers.then(|| WORKER.to_owned()),
                 "debug_headers {debug_headers}"
+            );
+            assert_eq!(
+                header("x-smg-cache-trace"),
+                (debug_headers || on_every_response).then(|| TRACE.to_owned()),
+                "debug_headers {debug_headers}, on_every_response {on_every_response}"
             );
             assert!(header("x-smg-parser").is_none());
         }

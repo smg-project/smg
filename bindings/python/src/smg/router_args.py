@@ -2200,7 +2200,9 @@ class RouterArgs:
             action="store_true",
             default=RouterArgs.debug_headers,
             help=(
-                "Include the routed worker address in x-smg-routed-worker-id. "
+                "Include the routed worker address in x-smg-routed-worker-id, and answer a "
+                "request's x-smg-cache-trace: 1 with the routing decision, which names workers "
+                "too. "
                 "Use --access-log-fields worker to record it in the access log."
             ),
         )

@@ -1327,7 +1327,8 @@ struct ServingArgs {
     #[arg(long, value_delimiter = ',', value_parser = parse_access_log_field, help_heading = "Logging")]
     access_log_fields: Vec<AccessLogField>,
 
-    /// Include the routed worker address in the x-smg-routed-worker-id response header.
+    /// Include the routed worker address in the x-smg-routed-worker-id response header, and
+    /// answer a request's x-smg-cache-trace: 1 with the routing decision, which names workers too.
     /// The access log can record the worker independently with --access-log-fields worker.
     #[arg(long, default_value_t = false, help_heading = "Logging")]
     debug_headers: bool,
