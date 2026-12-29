@@ -646,6 +646,15 @@ fn item_digest(item: &vllm::MediaRef, detail: Option<ImageDetail>) -> Vec<u8> {
 }
 
 impl PreparedInputPlan {
+    /// Clamp the wire budget and retain the source of the winning deadline.
+    pub(super) fn limit_deadline(&mut self, limit: RequestDeadline) {
+        let at = limit.at().into_std();
+        if at <= self.deadline {
+            self.deadline = at;
+            self.request_deadline = Some(limit);
+        }
+    }
+
     pub(crate) fn hashes(&self) -> &[Vec<u8>] {
         &self.digests
     }
@@ -710,7 +719,11 @@ impl PreparedInputPlan {
         let remaining = self
             .deadline
             .checked_duration_since(Instant::now())
-            .ok_or_else(|| tonic::Status::deadline_exceeded("prepared request expired"))?;
+            .filter(|left| left.as_millis() > 0)
+            .ok_or_else(|| match self.request_deadline {
+                Some(limit) => limit.status(),
+                None => tonic::Status::deadline_exceeded("prepared request expired"),
+            })?;
         let attempt = Uuid::now_v7().to_string();
         let rendezvous = generation
             .disaggregated_params

@@ -377,8 +377,8 @@ pub(crate) fn execute_plan<'a>(
         let dispatched_at = tokio::time::Instant::now();
         let deadline =
             request_timeout.map(|timeout| RequestDeadline::after_from(dispatched_at, timeout));
-        if let Some(EncodeOutputs::PreparedInput(input)) = &mut encode {
-            input.request_deadline = deadline;
+        if let (Some(EncodeOutputs::PreparedInput(input)), Some(limit)) = (&mut encode, deadline) {
+            input.limit_deadline(limit);
         }
         let language_model_reads_grids = ctx.routing.language_model_reads_grids;
         let dispatch = async {
@@ -1825,6 +1825,27 @@ pub(super) struct PreparedDeadline {
     request: Option<RequestDeadline>,
 }
 
+impl PreparedDeadline {
+    /// A ready layout can win the timer race. Attachment rechecks the remaining budget.
+    async fn attach(
+        self,
+        rx: oneshot::Receiver<Vec<u8>>,
+        decode: &mut ProtoGenerateRequest,
+    ) -> Result<(), tonic::Status> {
+        match attach_decode_layout(self.layout, rx, decode).await {
+            Err(s) if s.code() == tonic::Code::DeadlineExceeded => Err(self.expired()),
+            result => result,
+        }
+    }
+
+    fn expired(self) -> tonic::Status {
+        match self.request {
+            Some(limit) => limit.status(),
+            None => tonic::Status::deadline_exceeded("prepared layout expired"),
+        }
+    }
+}
+
 /// An encoder refused before prefill exported a layout to decode.
 #[derive(Clone)]
 pub(crate) struct FailedEncode(pub(crate) String);
@@ -1836,9 +1857,8 @@ async fn await_prepared_prefill(
     race: &mut EncodeRace,
     limits: PreparedDeadline,
 ) -> Result<StreamResult, FailedEncode> {
-    let request = limits.request.filter(|d| d.at() <= limits.layout);
-    let deadline = request.map_or(limits.layout, RequestDeadline::at);
-    let failure = tokio::select! {
+    let deadline = limits.layout;
+    let (failure, prefill_error) = tokio::select! {
         biased;
         result = prefill => match result {
             // An encoder's notify_forget can cancel the rendezvous before its RPC answers.
@@ -1846,16 +1866,19 @@ async fn await_prepared_prefill(
                 let Ok(Some(failure)) = tokio::time::timeout_at(deadline, await_encode_failure_grace(&mut race.watch)).await else {
                     return Ok(Err(error));
                 };
-                failure
+                (failure, Some(error))
             }
             result => return Ok(result),
         },
-        failure = encode_dispatch_failed(Some(&mut race.watch)) => failure,
-        () = tokio::time::sleep_until(deadline) => return Ok(Err(match request {
-            Some(limit) => limit.status(),
-            None => tonic::Status::deadline_exceeded("prepared layout expired"),
-        })),
+        failure = encode_dispatch_failed(Some(&mut race.watch)) => (failure, None),
+        () = tokio::time::sleep_until(deadline) => return Ok(Err(limits.expired())),
     };
+    // The encoder RPC can time out on the same tick as the grace timer.
+    if tokio::time::Instant::now() >= deadline
+        && matches!(&failure, EncodeDispatchFailure::Status(s) if s.code() == tonic::Code::DeadlineExceeded)
+    {
+        return Ok(Err(prefill_error.unwrap_or_else(|| limits.expired())));
+    }
     let verdict = race.verdict(&failure);
     match failure {
         EncodeDispatchFailure::Refused { encoder, .. } => Err(FailedEncode(encoder)),
@@ -1884,12 +1907,11 @@ async fn execute_parallel_pd(
     let prepared = ProtoGenerateRequest::split_prepared(&mut prefill_request, &mut decode_request)
         .map_err(|s| s.to_http_error("prepared_input", s.message().to_owned()))?
         .map(|timeout| {
-            let layout = tokio::time::Instant::now() + timeout;
-            let mut deadline = prepared_deadline.unwrap_or(PreparedDeadline {
-                layout,
+            // The wire budget rounds down to milliseconds. Keep the job's absolute limit.
+            let deadline = prepared_deadline.unwrap_or_else(|| PreparedDeadline {
+                layout: tokio::time::Instant::now() + timeout,
                 request: None,
             });
-            deadline.layout = deadline.layout.min(layout);
             let (tx, rx) = oneshot::channel();
             (tx, (deadline, rx))
         });
@@ -2027,7 +2049,8 @@ async fn execute_parallel_pd(
             Ok(Ok(stream)) => stream,
         };
         // A local layout error precedes the decode RPC and cannot be its breaker sample.
-        attach_decode_layout(deadline.layout, rx, &mut decode_request)
+        deadline
+            .attach(rx, &mut decode_request)
             .await
             .map_err(|s| s.to_http_error("prepared_input", s.message().to_owned()))?;
         prefill_dispatch = Box::pin(std::future::ready(Ok(stream)));
@@ -4182,7 +4205,7 @@ pub(crate) mod tests {
         let request = RequestDeadline::after(Duration::from_millis(100));
         let at = request.at();
         let limits = PreparedDeadline {
-            layout: at + Duration::from_secs(1),
+            layout: at,
             request: Some(request),
         };
         let failed: SideDispatch = Box::pin(async { Err(tonic::Status::not_found("prefill")) });
@@ -4192,6 +4215,22 @@ pub(crate) mod tests {
         assert!(
             matches!(await_prepared_prefill(never_answers(), &mut race, limits).await, Ok(Err(s)) if smg_grpc_client::is_request_timeout(&s))
         );
+        tx.send_replace(Some(EncodeDispatchFailure::Status(Box::new(
+            tonic::Status::deadline_exceeded("encoder"),
+        ))));
+        let failed: SideDispatch = Box::pin(async { Err(tonic::Status::not_found("prefill")) });
+        assert!(
+            matches!(await_prepared_prefill(failed, &mut race, limits).await, Ok(Err(s)) if s.code() == tonic::Code::NotFound)
+        );
+        assert!(
+            matches!(await_prepared_prefill(never_answers(), &mut race, limits).await, Ok(Err(s)) if smg_grpc_client::is_request_timeout(&s))
+        );
+        let (layout, rx) = oneshot::channel();
+        layout.send(vec![7]).unwrap();
+        let mut decode = ProtoGenerateRequest::Sglang(Box::default());
+        let error = limits.attach(rx, &mut decode).await.unwrap_err();
+        assert!(smg_grpc_client::is_request_timeout(&error));
+        assert!(decode.as_sglang().prepared_input.is_empty());
         let local = PreparedDeadline {
             layout: at,
             request: None,
