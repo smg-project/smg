@@ -11945,8 +11945,8 @@ fn piece_session_pool_handoff_releases_inside_guard_at_64kib() {
 
 #[test]
 fn piece_session_resume_does_not_repeat_calls_to_read_or_reads_back() {
-    // Audit check 1 (`warmed`): resuming serial work after a rollback releases the borrow must
-    // not decrement `calls_to_read` a second time for the same prompt.
+    // Resuming serial work after a rollback releases the borrow must not decrement
+    // `calls_to_read` a second time for the same prompt.
     let hf_dec = byte_level_tokenizer_without_0x7f(Some("<missing>"), false, &[]);
     let dec = NativeEncoder::from_tokenizer(&hf_dec).unwrap();
     dec.piece_cache_for_call().calls_to_read = 5;
@@ -11969,8 +11969,8 @@ fn piece_session_resume_does_not_repeat_calls_to_read_or_reads_back() {
         "calls_to_read must decrement at most once per PieceSession"
     );
 
-    // Audit check 2 (`read_back_done`): resuming serial work after a rollback on a long prompt
-    // must not invoke `reads_back` (updating `last_long`) a second time.
+    // Resuming serial work after a rollback on a long prompt must release `inside` on rollback,
+    // re-acquire it on resume, and not invoke `reads_back` (updating `last_long`) a second time.
     let mut dec_rb = NativeEncoder::from_tokenizer(&hf_dec).unwrap();
     dec_rb.processors = 1;
     {
@@ -11982,14 +11982,29 @@ fn piece_session_resume_does_not_repeat_calls_to_read_or_reads_back() {
         assert!(session
             .encode_into(Some(hf_dec.get_model()), "ok \x7F", false, false, &mut ids)
             .is_err());
+        assert_eq!(
+            dec_rb.inside.load(Ordering::Relaxed),
+            0,
+            "rollback must release the contention guard"
+        );
         // Simulate another active encoder before resuming serial work on the same session:
-        // because `read_back_done` is already true, `reads_back` must not fire a second time.
+        // the guard is re-acquired, while the read-back choice runs only on the first acquisition.
         let _other = Inside(&dec_rb.inside);
         dec_rb.inside.fetch_add(1, Ordering::Relaxed);
         session
             .encode_into(Some(hf_dec.get_model()), "ok", false, false, &mut ids)
             .expect("resumed serial skips second reads_back");
+        assert_eq!(
+            dec_rb.inside.load(Ordering::Relaxed),
+            2,
+            "resumed serial encode must re-acquire the contention guard alongside _other"
+        );
     }
+    assert_eq!(
+        dec_rb.inside.load(Ordering::Relaxed),
+        0,
+        "every contention guard taken by the session must be released on drop"
+    );
     assert!(
         dec_rb.piece_cache_for_call().last_long.is_none(),
         "reads_back must run at most once per PieceSession"

@@ -1871,6 +1871,10 @@ fn encode_segments_nfc_decomposed_after_control_matches_plain_tokenizer() {
         PromptSegment::text(decomposed),
     ];
     let got = core.encode_segments(&segs).unwrap();
+    assert!(
+        core.plain.get().is_none(),
+        "decomposed NFC segment must be answered natively without fallback"
+    );
     let mut want = vec![256u32];
     want.extend_from_slice(
         core.plain_tokenizer(false)
