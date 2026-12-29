@@ -32,6 +32,12 @@ permissions:
 
 jobs:
   campaign:
+    # A job for the crate's checks and one for the targets: neither stops the other, and the log of
+    # each ends with its own result.
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [checks, targets]
     runs-on: ubuntu-latest
     timeout-minutes: 120
     # No Rust cache step: this one run a day would be its entry's only reader, and the entry would
@@ -63,9 +69,22 @@ jobs:
       - uses: dtolnay/rust-toolchain@nightly
         with:
           components: clippy, rustfmt
+      # The crate is a workspace of its own, outside the repository's fmt, clippy and rustdoc
+      # jobs. Its seed tests read the tree; without the variable they would skip.
+      - name: Format, lint, document and test the fuzz crate
+        if: matrix.part == 'checks'
+        env:
+          BELLWETHER_FIXTURES: ${{ github.workspace }}/.bellwether/fixtures
+        run: |
+          cargo fmt --manifest-path crates/symphony/fuzz/Cargo.toml --all -- --check
+          cargo clippy --manifest-path crates/symphony/fuzz/Cargo.toml --all-targets -- -D warnings
+          RUSTDOCFLAGS='-D warnings' cargo doc --manifest-path crates/symphony/fuzz/Cargo.toml --no-deps
+          cargo test --manifest-path crates/symphony/fuzz/Cargo.toml
       - name: Install cargo-fuzz
+        if: matrix.part == 'targets'
         run: cargo install cargo-fuzz --locked
       - name: Run the targets
+        if: matrix.part == 'targets'
         env:
           BELLWETHER_FIXTURES: ${{ github.workspace }}/.bellwether/fixtures
           MINUTES: ${{ github.event.inputs.minutes || '10' }}
@@ -79,20 +98,8 @@ jobs:
           if [ "$EVENT" = workflow_dispatch ]; then ALLOW=$ALLOW_INPUT; else ALLOW=; fi
           # shellcheck disable=SC2086
           crates/symphony/fuzz/run.sh --minutes "$MINUTES" --jobs 3 ${ALLOW:+--allow "$ALLOW"} $TARGETS
-      # The crate is a workspace of its own, outside the repository's fmt, clippy and rustdoc
-      # jobs. Its seed tests read the tree; without the variable they would skip. It comes after
-      # the targets, so that a failure here never stops them.
-      - name: Format, lint, document and test the fuzz crate
-        if: ${{ !cancelled() }}
-        env:
-          BELLWETHER_FIXTURES: ${{ github.workspace }}/.bellwether/fixtures
-        run: |
-          cargo fmt --manifest-path crates/symphony/fuzz/Cargo.toml --all -- --check
-          cargo clippy --manifest-path crates/symphony/fuzz/Cargo.toml --all-targets -- -D warnings
-          RUSTDOCFLAGS='-D warnings' cargo doc --manifest-path crates/symphony/fuzz/Cargo.toml --no-deps
-          cargo test --manifest-path crates/symphony/fuzz/Cargo.toml
       - name: Upload crashes and logs
-        if: always()
+        if: always() && matrix.part == 'targets'
         uses: actions/upload-artifact@v7
         with:
           name: symphony-fuzz-${{ github.sha }}
