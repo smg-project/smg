@@ -96,8 +96,8 @@ struct Vertex {
     app: Router,
     workers: Arc<WorkerRegistry>,
     max_payload_size: usize,
-    /// The turns of long requests, as many as the host has threads: each can take a second copy.
-    long: Arc<Semaphore>,
+    /// How many more long requests can be set apart, one for each thread of the host.
+    apart: Arc<Semaphore>,
 }
 
 /// Puts the method in front of `app`, the HTTP app with its layers.
@@ -107,7 +107,7 @@ pub(super) fn mount(app: Router, workers: Arc<WorkerRegistry>, max_payload_size:
         app: app.clone(),
         workers,
         max_payload_size,
-        long: Arc::new(Semaphore::new(threads)),
+        apart: Arc::new(Semaphore::new(threads)),
     };
     app.route(SERVICE, post(serve).with_state(vertex))
 }
@@ -246,8 +246,15 @@ impl Vertex {
             if json.len() < LONG_JSON {
                 return Ok(self.with_only_model(json));
             }
-            let _turn = self.long.acquire().await;
-            Ok(set_apart(|| self.with_only_model(json)))
+            // With no place left it runs on, so that no call waits here with its upload complete. The
+            // runtime's threads then bound the copies in memory.
+            let place = self.apart.try_acquire();
+            let work = || self.with_only_model(json);
+            Ok(if place.is_ok() {
+                set_apart(work)
+            } else {
+                work()
+            })
         };
         let mut read = Some(Box::pin(read));
         Body::from_stream(stream::poll_fn(move |cx| {

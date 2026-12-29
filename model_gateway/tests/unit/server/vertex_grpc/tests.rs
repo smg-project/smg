@@ -1,14 +1,14 @@
 use std::{
     convert::Infallible,
     future::pending,
-    pin::{pin, Pin},
+    pin::Pin,
     sync::{mpsc, Mutex},
     task::Context,
 };
 
 use axum::Json;
 use chrono::{DateTime, Utc};
-use futures::poll;
+use futures::FutureExt;
 use http::{uri::PathAndQuery, HeaderName};
 use openai_protocol::model_card::ModelCard;
 use prost::Message;
@@ -721,24 +721,24 @@ fn other_tasks_run_while_a_long_request_is_read() {
 }
 
 #[tokio::test]
-async fn a_long_request_waits_for_a_turn_and_a_short_one_does_not() {
+async fn a_long_request_waits_for_no_other() {
+    let apart = Arc::new(Semaphore::new(1));
     let vertex = Vertex {
         app: Router::new(),
         workers: Arc::new(WorkerRegistry::new()),
         max_payload_size: LONG_JSON,
-        long: Arc::new(Semaphore::new(0)),
+        apart: Arc::clone(&apart),
     };
-    let read = |length| {
-        let body = Body::from(framed(" ".repeat(length)));
+    let read = || {
+        let body = Body::from(framed(" ".repeat(LONG_JSON)));
         let json = vertex.clone().json_of(body, Arc::default());
-        to_bytes(json, usize::MAX)
+        let json = to_bytes(json, usize::MAX).now_or_never().expect("at once");
+        json.expect("the JSON").len()
     };
-    let short = read(LONG_JSON - 1).await.expect("the JSON");
-    assert_eq!(short.len(), LONG_JSON - 1);
-    let mut long = pin!(read(LONG_JSON));
-    assert!(poll!(long.as_mut()).is_pending());
-    vertex.long.add_permits(1);
-    assert_eq!(long.await.expect("the JSON").len(), LONG_JSON);
+    assert_eq!(read(), LONG_JSON);
+    let taken = apart.try_acquire().expect("the place is free again");
+    assert_eq!(read(), LONG_JSON);
+    drop(taken);
 }
 
 #[tokio::test]
