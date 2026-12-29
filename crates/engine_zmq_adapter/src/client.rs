@@ -24,7 +24,10 @@ use engine_zmq_client::{
         cache_hits::CacheHits,
         handshake::{EngineCoreReadyResponse, REQUEST_KIND_ENCODE},
         kv_transfer::KvTransferStats,
-        sglang::{request::SglangRequest, takes_dispatch_notices, SglangProtocol},
+        sglang::{
+            request::{GenerateLayout, SglangRequest},
+            takes_dispatch_notices, SglangProtocol,
+        },
         tokenspeed::{
             request::TokenSpeedRequestType, wire_carries_control_calls, TokenSpeedProtocol,
         },
@@ -60,7 +63,8 @@ use crate::{
     sockets::{ensure_ipc_socket_dir, zmq_socket_addresses, Handshake},
     stream::{RequestDeadline, ZmqGenerateStream},
     structured_outputs::{
-        refuse_unenforceable_constraint, StructuredOutputsBackendConfig, StructuredOutputsSupport,
+        refuse_unenforceable_constraint_by, ConstraintRef, StructuredOutputsBackendConfig,
+        StructuredOutputsSupport,
     },
     tokenspeed::{
         constraint_ref as tokenspeed_constraint_ref, fan_out_tokenspeed_requests, loads_by_rank,
@@ -77,7 +81,7 @@ use crate::{
     vllm::{
         constraint_ref as vllm_constraint_ref, fan_out_requests, has_media, kv_transfer_params,
         now_secs, pulls_on_do_remote_prefill, ranked_candidate_count, refuse_greedy_choices,
-        refuse_too_many_stop_token_ids,
+        refuse_too_many_stop_token_ids, release_of,
         send_answer_tag_as_schema as vllm_send_answer_tag_as_schema, translate_media,
         translate_request_with_media, translated_from_processed, validate_token_ids,
         ProcessedMedia, StopIdCaps, TranslatedMedia, VllmGenerateStream, VocabBounds,
@@ -139,6 +143,29 @@ pub(crate) fn default_structured_outputs_support(dialect: ZmqDialect) -> Structu
             StructuredOutputsBackendConfig::Other.into()
         }
     }
+}
+
+/// Whether an engine may run an xgrammar before 0.2.7, by the versions its release allows; a
+/// version that tells nothing (a source build's) counts as current.
+fn xgrammar_before_0_2_7(dialect: ZmqDialect, engines: &[ConnectedEngine]) -> bool {
+    engines.iter().any(|engine| {
+        let ready = &engine.ready_response;
+        match dialect {
+            ZmqDialect::Vllm => release_of(&ready.vllm_version).is_some_and(|it| it < (0, 31, 0)),
+            ZmqDialect::Sglang => {
+                SglangProtocol::read_layout(ready).generate == GenerateLayout::Before0_5_21
+            }
+            // Its first candidates of 1.4.0 still pin 0.1.32.
+            ZmqDialect::Trtllm => {
+                let version = &ready.vllm_version;
+                let version = version.strip_prefix("trtllm-").unwrap_or(version);
+                version.starts_with("1.4.0rc")
+                    || release_of(version).is_some_and(|it| it < (1, 4, 0))
+            }
+            // Its one supported commit pins 0.2.9.
+            ZmqDialect::TokenSpeed => false,
+        }
+    })
 }
 
 /// What a refused request must still release: NIXL's `do_remote_prefill` marks a PD decode side
@@ -227,6 +254,7 @@ pub(crate) struct ZmqConnectionMeta {
     /// Lives here rather than on the client so every clone shares the one adoption.
     tokenizer_eos: OnceLock<EosTokenIds>,
     structured_outputs: OnceLock<StructuredOutputsSupport>,
+    xgrammar_before_0_2_7: bool,
     vocab_bounds: OnceLock<VocabBounds>,
     remote_kv_local_tail: OnceLock<NonZeroUsize>,
     supported_tasks: tokio::sync::OnceCell<Arc<[String]>>,
@@ -492,8 +520,7 @@ impl ZmqEngineClient {
         if let Some(sp) = req.sampling_params.as_mut() {
             let support = self.structured_outputs_support();
             sglang_send_answer_tag_as_schema(sp, support);
-            refuse_unenforceable_constraint(sglang_constraint_ref(sp), support)
-                .map_err(constraint_refused_status)?;
+            self.refuse_unenforceable_constraint(sglang_constraint_ref(sp), support)?;
         }
         let original_text = req.tokenized.as_ref().map(|t| t.original_text.clone());
         let bootstrap = binding
@@ -760,6 +787,7 @@ impl ZmqEngineClient {
                 StopIdCaps::default()
             }
         };
+        let xgrammar_before_0_2_7 = xgrammar_before_0_2_7(dialect, &transport.engines);
         let backend = match dialect {
             ZmqDialect::Vllm => ZmqBackend::Vllm(Arc::new(EngineCoreClient::new(transport))),
             ZmqDialect::TokenSpeed => {
@@ -775,6 +803,7 @@ impl ZmqEngineClient {
                 eos,
                 tokenizer_eos: OnceLock::new(),
                 structured_outputs: OnceLock::new(),
+                xgrammar_before_0_2_7,
                 vocab_bounds: OnceLock::new(),
                 remote_kv_local_tail: OnceLock::new(),
                 supported_tasks: tokio::sync::OnceCell::new(),
@@ -834,6 +863,15 @@ impl ZmqEngineClient {
             .get()
             .copied()
             .unwrap_or_else(|| default_structured_outputs_support(self.dialect()))
+    }
+
+    fn refuse_unenforceable_constraint(
+        &self,
+        constraint: Option<ConstraintRef<'_>>,
+        support: StructuredOutputsSupport,
+    ) -> Result<(), tonic::Status> {
+        refuse_unenforceable_constraint_by(constraint, support, self.meta.xgrammar_before_0_2_7)
+            .map_err(constraint_refused_status)
     }
 
     /// Set once: a later call changes nothing.
@@ -1211,8 +1249,7 @@ impl ZmqEngineClient {
         if let Some(sp) = req.sampling_params.as_mut() {
             vllm_send_answer_tag_as_schema(sp, support);
             refuse_greedy_choices(sp).map_err(tonic::Status::invalid_argument)?;
-            refuse_unenforceable_constraint(vllm_constraint_ref(sp), support)
-                .map_err(constraint_refused_status)?;
+            self.refuse_unenforceable_constraint(vllm_constraint_ref(sp), support)?;
         }
         // After the media translation: an SHM payload must be read (and so unlinked) even when the
         // request is then refused, and the translation says which positions the media fills.
@@ -1424,8 +1461,7 @@ impl ZmqEngineClient {
         if let Some(sp) = req.sampling_params.as_mut() {
             let support = self.structured_outputs_support();
             tokenspeed_send_answer_tag_as_schema(sp, support);
-            refuse_unenforceable_constraint(tokenspeed_constraint_ref(sp), support)
-                .map_err(constraint_refused_status)?;
+            self.refuse_unenforceable_constraint(tokenspeed_constraint_ref(sp), support)?;
         }
         let connection = TokenSpeedConnection {
             grid_tensors,
@@ -1608,8 +1644,7 @@ impl ZmqEngineClient {
         if let Some(sp) = req.sampling_params.as_mut() {
             let support = self.structured_outputs_support();
             sglang_send_answer_tag_as_schema(sp, support);
-            refuse_unenforceable_constraint(sglang_constraint_ref(sp), support)
-                .map_err(constraint_refused_status)?;
+            self.refuse_unenforceable_constraint(sglang_constraint_ref(sp), support)?;
         }
         let max_model_len = self.prompt_bound()?;
         let placement = if self.meta.engine_places_by_rendezvous_room.get().is_none() {
@@ -1781,8 +1816,7 @@ impl ZmqEngineClient {
         };
         let support = self.structured_outputs_support();
         trtllm_send_answer_tag_as_schema(&mut req, support);
-        refuse_unenforceable_constraint(trtllm_constraint_ref(&req), support)
-            .map_err(constraint_refused_status)?;
+        self.refuse_unenforceable_constraint(trtllm_constraint_ref(&req), support)?;
         let max_model_len = self.prompt_bound()?;
         let mut streams = Vec::new();
         for (index, sub) in fan_out_trtllm_requests(req).enumerate() {
@@ -3994,6 +4028,117 @@ mod tests {
                 .strip_prefix("tcp://127.0.0.1:")
                 .unwrap_or_else(|| panic!("a data-plane address on the worker's host: {address}"));
             assert_ne!(bound.parse::<u16>().unwrap(), 0, "{address}");
+        }
+    }
+
+    #[test]
+    fn one_rank_that_may_run_an_older_xgrammar_is_enough() {
+        let rank = |index, version: &str| ConnectedEngine {
+            engine_id: EngineId::from_engine_index(index),
+            ready_response: EngineCoreReadyResponse {
+                vllm_version: version.to_string(),
+                ..default_ready_response()
+            },
+        };
+        let old = |versions: [&str; 2]| {
+            let ranks = [rank(0, versions[0]), rank(1, versions[1])];
+            xgrammar_before_0_2_7(ZmqDialect::Vllm, &ranks)
+        };
+        assert!(old(["0.31.0", "0.30.0"]));
+        assert!(!old(["0.31.0", "0.31.0"]));
+    }
+
+    #[tokio::test]
+    async fn an_engine_that_pins_an_older_xgrammar_is_sent_no_schema_it_would_drop() {
+        use engine_zmq_client::protocol::vllm::structured_outputs::StructuredOutputBackend;
+        use smg_grpc_client::trtllm_proto as trtllm;
+
+        use crate::test_support::connected_pair_declaring;
+
+        let record = r#"{"type":"object","propertyNames":{"type":"string"},"additionalProperties":{"type":"integer"}}"#;
+        let tag = format!(
+            r#"{{"format":{{"type":"tag","begin":"<tool_call>","content":{{"type":"json_schema","json_schema":{record}}},"end":"</tool_call>"}}}}"#
+        );
+        for (runtime, version, refused) in [
+            (RuntimeType::Vllm, "0.30.0", true),
+            (RuntimeType::Vllm, "0.31.0", false),
+            (RuntimeType::Vllm, "0.1.dev1+g4cc0dd4", false),
+            (RuntimeType::Sglang, "sglang-0.5.20", true),
+            (RuntimeType::Sglang, "sglang-0.5.21", false),
+            (RuntimeType::Trtllm, "trtllm-1.3.0", true),
+            (RuntimeType::Trtllm, "1.3.0", true),
+            (RuntimeType::Trtllm, "trtllm-1.4.0rc2", true),
+            (RuntimeType::Trtllm, "trtllm-1.4.0", false),
+        ] {
+            let ready = EngineCoreReadyResponse {
+                vllm_version: version.to_string(),
+                ..default_ready_response()
+            };
+            let (client, _engine, _dir) = connected_pair_declaring(runtime, ready).await;
+            client.set_structured_outputs_support(
+                StructuredOutputsBackendConfig::Pinned(StructuredOutputBackend::Xgrammar).into(),
+            );
+            let outcome = match runtime {
+                RuntimeType::Vllm => {
+                    let request = vllm::GenerateRequest {
+                        request_id: "r".to_string(),
+                        input: Some(vllm::generate_request::Input::Tokenized(
+                            vllm::TokenizedInput {
+                                input_ids: vec![1, 2, 3],
+                                ..Default::default()
+                            },
+                        )),
+                        sampling_params: Some(vllm::SamplingParams {
+                            constraint: Some(vllm::sampling_params::Constraint::StructuralTag(
+                                tag.clone(),
+                            )),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    };
+                    client.generate_vllm_streams(request).await.err()
+                }
+                RuntimeType::Sglang => {
+                    let request = sglang_proto::GenerateRequest {
+                        request_id: "r".to_string(),
+                        tokenized: Some(sglang_proto::TokenizedInput {
+                            input_ids: vec![1, 2, 3],
+                            ..Default::default()
+                        }),
+                        sampling_params: Some(sglang_proto::SamplingParams {
+                            constraint: Some(
+                                sglang_proto::sampling_params::Constraint::StructuralTag(
+                                    tag.clone(),
+                                ),
+                            ),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    };
+                    client.generate_sglang_streams(request).await.err()
+                }
+                _ => {
+                    let request = trtllm::GenerateRequest {
+                        request_id: "r".to_string(),
+                        tokenized: Some(trtllm::TokenizedInput {
+                            input_token_ids: vec![1, 2, 3],
+                            ..Default::default()
+                        }),
+                        guided_decoding: Some(trtllm::GuidedDecodingParams {
+                            guide_type: trtllm::guided_decoding_params::GuideType::StructuralTag
+                                as i32,
+                            guide: tag.clone(),
+                        }),
+                        max_tokens: 8,
+                        ..Default::default()
+                    };
+                    client.generate_trtllm_streams(request, None).await.err()
+                }
+            };
+            let named = outcome
+                .as_ref()
+                .map(|status| status.message().contains("enforced from xgrammar 0.2.7"));
+            assert_eq!(named, refused.then_some(true), "{version}: {outcome:?}");
         }
     }
 

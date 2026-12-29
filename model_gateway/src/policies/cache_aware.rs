@@ -404,7 +404,8 @@ fn token_tree_totals(tree: &TokenTree) -> (usize, usize) {
     (counts.values().sum(), counts.len())
 }
 
-pub(super) fn evict_trees(trees: &ModelTrees, max_tree_size: usize) {
+pub(super) fn evict_trees(trees: &ModelTrees, max_tree_size: usize, ttl: Duration) {
+    trees.evict_idle(ttl, Instant::now());
     let mut total_size: usize = 0;
     let mut string_hashed: usize = 0;
     trees.evict_string_trees(max_tree_size, |model_id, tree| {
@@ -463,7 +464,7 @@ impl CacheAwarePolicy {
         let eviction_task = if config.cache_index == CacheIndexKind::Hash {
             (config.eviction_interval_secs > 0).then(|| {
                 let placement_clone = Arc::clone(&placement_index);
-                let ttl = Duration::from_secs(config.cache_ttl_secs);
+                let ttl = config.cache_ttl();
                 PeriodicTask::spawn(config.eviction_interval_secs, "PlacementSweep", move || {
                     Self::sweep_placement_index(&placement_clone, ttl, Instant::now());
                 })
@@ -471,11 +472,12 @@ impl CacheAwarePolicy {
         } else if config.eviction_interval_secs > 0 {
             let trees_clone = Arc::clone(&trees);
             let max_tree_size = config.max_tree_size;
+            let ttl = config.cache_ttl();
 
             Some(PeriodicTask::spawn(
                 config.eviction_interval_secs,
                 "Eviction",
-                move || evict_trees(&trees_clone, max_tree_size),
+                move || evict_trees(&trees_clone, max_tree_size, ttl),
             ))
         } else {
             None
@@ -3079,7 +3081,7 @@ impl CacheAwarePolicy {
         key: (usize, u64),
         now: Instant,
     ) -> Vec<usize> {
-        let ttl = Duration::from_secs(self.config.cache_ttl_secs);
+        let ttl = self.config.cache_ttl();
         self.placement_index
             .live_holders(model_id, key, now, ttl, |holders| {
                 holders
@@ -3101,7 +3103,7 @@ impl CacheAwarePolicy {
         worker_url: &str,
         now: Instant,
     ) {
-        let ttl = Duration::from_secs(self.config.cache_ttl_secs);
+        let ttl = self.config.cache_ttl();
         self.placement_index.record(
             model_id, namespace, tokens, boundaries, worker_url, now, ttl,
         );

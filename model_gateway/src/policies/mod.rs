@@ -1,4 +1,4 @@
-use std::{any::TypeId, cell::Cell, fmt::Debug, sync::Arc};
+use std::{any::TypeId, cell::Cell, fmt::Debug, sync::Arc, time::Duration};
 
 use rand::RngExt as _;
 use smg_worker::{identity::basic::Worker, load::state::LoadReceiver, runtime::RoutingState};
@@ -244,13 +244,20 @@ pub struct CacheAwareConfig {
     /// scores divided by this temperature.
     pub selection_temperature: f32,
     pub cache_index: CacheIndexKind,
-    /// Seconds a hash-index placement stays routable; should approximate
-    /// serving-engine cache retention.
-    pub cache_ttl_secs: u64,
+    /// Seconds an unused placement, or a prompt prefix in the trees, stays routable.
+    /// `None` takes [`CacheIndexKind::default_ttl_secs`].
+    pub cache_ttl_secs: Option<u64>,
     pub cache_boundaries: Vec<usize>,
     pub selection_policy: Option<String>,
     /// `0` disables; set a little above the engine's event lag.
     pub selection_accounting_ttl_ms: u64,
+}
+
+impl CacheAwareConfig {
+    fn cache_ttl(&self) -> Duration {
+        let default = || self.cache_index.default_ttl_secs();
+        Duration::from_secs(self.cache_ttl_secs.unwrap_or_else(default))
+    }
 }
 
 impl Default for CacheAwareConfig {
@@ -269,7 +276,7 @@ impl Default for CacheAwareConfig {
             overlap_decay: 0.0,
             selection_temperature: 0.0,
             cache_index: CacheIndexKind::Tree,
-            cache_ttl_secs: 180,
+            cache_ttl_secs: None,
             cache_boundaries: Vec::new(),
             selection_policy: None,
             selection_accounting_ttl_ms: 0,
