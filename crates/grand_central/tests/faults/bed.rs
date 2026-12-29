@@ -1499,38 +1499,35 @@ impl Controllers {
         let woken = Instant::now();
         kill_process(pid_of(self.processes.replicas[0].pid())?, Signal::CONT)
             .map_err(|error| format!("SIGCONT: {error}"))?;
-        while woken.elapsed() < ROOM {
-            if self.deposed().await?.is_some() {
-                return Ok(woken);
+        self.deposed().await.map(|_| woken)
+    }
+
+    /// The old leader answers within one renew period and again after it, never as the leader.
+    pub async fn stays_deposed(&mut self) -> Result<(), String> {
+        let period = self.election.renew_period;
+        let until = Instant::now() + period;
+        if self.deposed().await? > until {
+            return Err(format!("the old leader answered no call in {period:?}"));
+        }
+        while self.deposed().await? <= until {
+            time::sleep(PACE).await;
+        }
+        self.record.check()
+    }
+
+    async fn deposed(&mut self) -> Result<Instant, String> {
+        let old = &mut self.processes.replicas[..1];
+        let asked = Instant::now();
+        while asked.elapsed() < ROOM {
+            if let [answer] = &self.record.sample(old).await[..] {
+                if answer.info.is_leader || answer.info.controller_id == answer.replica {
+                    return Err(format!("the old leader still leads: {answer:?}"));
+                }
+                return Ok(answer.returned);
             }
             time::sleep(PACE).await;
         }
         Err(format!("the old leader answered no call in {ROOM:?}"))
-    }
-
-    /// The old leader answers within one renew period, and no answer claims the lead.
-    pub async fn stays_deposed(&mut self) -> Result<(), String> {
-        let period = self.election.renew_period;
-        let until = Instant::now() + period;
-        let mut answered = false;
-        while Instant::now() < until {
-            answered |= self.deposed().await?.is_some_and(|at| at <= until);
-            time::sleep(PACE).await;
-        }
-        if !answered {
-            return Err(format!("the old leader answered no call in {period:?}"));
-        }
-        Ok(())
-    }
-
-    async fn deposed(&mut self) -> Result<Option<Instant>, String> {
-        let old = &mut self.processes.replicas[..1];
-        match &self.record.sample(old).await[..] {
-            [answer] if answer.info.is_leader => {
-                Err(format!("the old leader still leads: {answer:?}"))
-            }
-            answers => Ok(answers.first().map(|answer| answer.returned)),
-        }
     }
 
     async fn signal_leader<G>(
