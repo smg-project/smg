@@ -493,9 +493,8 @@ pub(crate) const SYSTEM_REWRITES: SystemRewrites = SystemRewrites {
 /// memory (`1,024 * size_of::<PromptSegment>() = 32 KiB` on 64-bit).
 const MAX_INITIAL_SEGMENTS: usize = 1024;
 
-/// Extra segments per `tool` message beyond the 10 shared with non-assistant turns
-/// (`0`: coalesced tool open/close emits 9 empty / 10 string for indices `1..=16`,
-/// and `+1` slack across `1..=16` offsets `+2` on `17..=32`; `33+` saturates the cap).
+/// Extra segments per `tool` message beyond the 10-segment base (`0`: indices `1..=16` emit 9
+/// empty / 10 string, `17+` emit +2 more, and `scan_tool_runs` adds +1 per result past 32).
 const TOOL_MESSAGE_SEGMENTS: usize = 0;
 /// Segments for one calling assistant turn's `<tools>...</tools>` wrapper.
 const TOOLS_WRAPPER_SEGMENTS: usize = 6;
@@ -516,7 +515,7 @@ const NONEMPTY_STR_CALL_SEGMENTS: usize = 26;
 /// Expected `render_xtml_cow` segment count before power-of-two rounding: 8
 /// per internal system directive, 6 for the generation opener, 1 for a prefill,
 /// 10 per non-assistant message, 16/23 per assistant turn (chat/thinking), plus
-/// `tool_bonus` (renderable content segments per tool turn up to cap, `6` per
+/// `tool_bonus` (content segments and `+1` per tool result past 32 up to cap, `6` per
 /// calling wrapper, and `8` / `8 + 9*n` / `17` / `26` per tool call, `+2` at `17+`).
 fn raw_segment_estimate(
     messages: &[Value],
@@ -1602,6 +1601,9 @@ fn push_xtml_value_ref(out: &mut Vec<PromptSegment>, value: ContentRef<'_>) {
     }
 }
 
+/// `_xtml_value`: strings pass through verbatim; everything else is written as
+/// the reference's `json.dumps(value, ensure_ascii=False)` writes it (spaced
+/// `", "` / `": "`, key order kept), which `TRUE_VAL` / `FALSE_VAL` / `NULL_VAL` spell.
 fn push_xtml_value(out: &mut Vec<PromptSegment>, value: &Value) {
     match value {
         Value::String(s) => push_text(out, s),
@@ -1878,16 +1880,24 @@ fn tool_calls_bonus(calls: &[Value], limit: usize) -> usize {
 fn scan_tool_runs<'a>(messages: &'a [Value]) -> (usize, usize, Option<DirtyToolRun<'a>>) {
     let mut assistant_turns = 0usize;
     let mut tool_turns = 0usize;
+    let mut run_tools = 0usize;
     let mut tool_bonus = 0usize;
     // `raw_segment_estimate` adds at least 10 per message plus `tool_bonus`, and any raw
     // estimate of 513 or more starts at 1,024 slots, so work past this budget changes nothing.
     let budget = (MAX_INITIAL_SEGMENTS / 2 + 1).saturating_sub(messages.len().saturating_mul(10));
     for m in messages {
         match role_of(m) {
-            Some("assistant") => assistant_turns += 1,
+            Some("assistant") => {
+                assistant_turns += 1;
+                run_tools = 0;
+            }
             Some("tool") => {
                 tool_turns += 1;
+                run_tools += 1;
                 tool_bonus = tool_bonus.saturating_add(TOOL_MESSAGE_SEGMENTS);
+                if tool_bonus < budget {
+                    tool_bonus += usize::from(run_tools > k3_tags::STATIC_INDEX_TAILS.len() * 2);
+                }
                 if tool_bonus < budget {
                     tool_bonus += match m
                         .as_object()
@@ -8067,6 +8077,88 @@ pub(crate) mod tests {
         assert_eq!(INITIAL_SEGMENT_CAP.with(Cell::get), 64);
         assert_eq!(r_tools_only.segments.capacity(), 64);
 
+        for count in [1usize, 4, 16, 17, 33, 46, 49, 50] {
+            for (content, is_str) in [("", false), ("r", true)] {
+                let named: Vec<Value> = (0..count)
+                    .map(|_| json!({"role": "tool", "name": "f", "content": content}))
+                    .collect();
+                let out = render_kimi_k3_xtml_prompt_cow(
+                    KimiXtml::K3,
+                    Cow::Borrowed(&named),
+                    &p_chat_nogen,
+                    None,
+                )
+                .expect("named tool run");
+                let raw = RAW_SEGMENT_ESTIMATE.with(Cell::get);
+                let cap = INITIAL_SEGMENT_CAP.with(Cell::get);
+                if cap < MAX_INITIAL_SEGMENTS {
+                    assert!(
+                        raw >= out.segments.len(),
+                        "named count={count} str={is_str}: raw={raw} < len={}",
+                        out.segments.len()
+                    );
+                }
+                assert!(
+                    cap >= out.segments.len(),
+                    "named count={count} str={is_str}: cap={cap} < len={}",
+                    out.segments.len()
+                );
+                assert_eq!(
+                    out.segments.capacity(),
+                    cap,
+                    "named count={count} str={is_str}: realloc from {cap} to {}",
+                    out.segments.capacity()
+                );
+                if count == 49 && !is_str {
+                    assert_eq!(cap, 512, "49 empty named results stay at 512 cap");
+                }
+
+                let calls: Vec<Value> = (0..count)
+                    .map(|i| {
+                        json!({
+                            "id": format!("c{i}"),
+                            "function": {"name": "f", "arguments": "{}"},
+                        })
+                    })
+                    .collect();
+                let mut unnamed = Vec::with_capacity(count + 1);
+                unnamed.push(json!({"role": "assistant", "content": "", "tool_calls": calls}));
+                for i in 0..count {
+                    unnamed.push(json!({
+                        "role": "tool",
+                        "tool_call_id": format!("c{i}"),
+                        "content": content,
+                    }));
+                }
+                let out_u = render_kimi_k3_xtml_prompt_cow(
+                    KimiXtml::K3,
+                    Cow::Borrowed(&unnamed),
+                    &p_chat_nogen,
+                    None,
+                )
+                .expect("unnamed paired tool run");
+                let raw_u = RAW_SEGMENT_ESTIMATE.with(Cell::get);
+                let cap_u = INITIAL_SEGMENT_CAP.with(Cell::get);
+                if cap_u < MAX_INITIAL_SEGMENTS {
+                    assert!(
+                        raw_u >= out_u.segments.len(),
+                        "unnamed count={count} str={is_str}: raw={raw_u} < len={}",
+                        out_u.segments.len()
+                    );
+                }
+                if out_u.segments.len() <= MAX_INITIAL_SEGMENTS {
+                    assert_eq!(
+                        out_u.segments.capacity(),
+                        cap_u,
+                        "unnamed count={count} str={is_str}: realloc from {cap_u} to {}",
+                        out_u.segments.capacity()
+                    );
+                } else {
+                    assert_eq!(cap_u, MAX_INITIAL_SEGMENTS);
+                }
+            }
+        }
+
         let p_quiet = ChatTemplateParams {
             thinking: Some(false),
             ..Default::default()
@@ -9155,8 +9247,8 @@ pub(crate) mod tests {
     #[test]
     fn tool_call_segment_estimate_holds_across_generated_conversations() {
         // Excluded shapes (1 extra Vec doubling, +0 B net): zero-`tool`-message unpaired chats,
-        // 3+-key JSON-encoded argument strings (past the 44-segment 2-key allowance), and
-        // multi-part (>=2) content arrays on non-`tool` roles (`system`, `user`, `assistant`).
+        // 3+-key JSON argument strings (past `NONEMPTY_STR_CALL_SEGMENTS`), and multi-part (>=2)
+        // content arrays on non-`tool` roles (`system`, `user`, `assistant`).
         let arg_pool: [Option<Value>; 24] = [
             None,
             Some(Value::Null),

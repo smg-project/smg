@@ -6771,18 +6771,36 @@ mod tests {
                         b_cached, b_uncached,
                         "{label} native={use_native} tag/dynamic boundary"
                     );
-                    let flat_text = join_segments(&boundary_segs);
-                    let b_flat = encode_segments(
-                        &tok.tokenizer,
-                        native,
-                        &[PromptSegment::text(flat_text)],
-                        false,
-                    )
-                    .unwrap();
-                    assert_ne!(
-                        b_cached, b_flat,
-                        "{label} native={use_native} boundary merge must differ when flat"
-                    );
+                    let mut seamed_pieces = Vec::new();
+                    let mut dyn_positions = Vec::new();
+                    for seg in &boundary_segs {
+                        if seg.tag_index().is_none() {
+                            dyn_positions.push(seamed_pieces.len());
+                        }
+                        let text = seg.text_ref();
+                        let mut start = 0usize;
+                        for &end in seg.seam_offsets() {
+                            let end = usize::from(end);
+                            seamed_pieces.push(text[start..end].to_string());
+                            start = end;
+                        }
+                        seamed_pieces.push(text[start..].to_string());
+                    }
+                    for &pos in &dyn_positions {
+                        for merge_at in [pos - 1, pos] {
+                            let mut joined_one = seamed_pieces.clone();
+                            let right = joined_one.remove(merge_at + 1);
+                            joined_one[merge_at].push_str(&right);
+                            let segs: Vec<PromptSegment> =
+                                joined_one.into_iter().map(PromptSegment::text).collect();
+                            let b_joined =
+                                encode_segments(&tok.tokenizer, native, &segs, false).unwrap();
+                            assert_ne!(
+                                b_cached, b_joined,
+                                "{label} native={use_native} merge_at={merge_at} boundary cut"
+                            );
+                        }
+                    }
                 }
             }
         }
