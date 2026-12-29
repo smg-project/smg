@@ -972,11 +972,14 @@ impl VisionPreProcessor for MuseSparkVisionProcessor {
 #[cfg(test)]
 mod tests {
     pub(super) mod one_pass_wire_probe {
-        use std::cell::Cell;
+        use std::{
+            cell::{Cell, RefCell},
+            mem,
+        };
 
         thread_local! {
             static CALLS: Cell<usize> = const { Cell::new(0) };
-            static LAST_TASKS: Cell<(usize, usize)> = const { Cell::new((0, 0)) };
+            static TASKS: RefCell<Vec<(usize, usize)>> = const { RefCell::new(Vec::new()) };
         }
 
         pub(crate) fn record() {
@@ -987,12 +990,20 @@ mod tests {
             CALLS.with(Cell::get)
         }
 
+        pub(crate) fn clear_tasks() {
+            TASKS.with(|t| t.borrow_mut().clear());
+        }
+
         pub(crate) fn record_tasks(reserved: usize, used: usize) {
-            LAST_TASKS.with(|c| c.set((reserved, used)));
+            TASKS.with(|t| t.borrow_mut().push((reserved, used)));
+        }
+
+        pub(crate) fn take_tasks() -> Vec<(usize, usize)> {
+            TASKS.with(|t| mem::take(&mut *t.borrow_mut()))
         }
 
         pub(crate) fn last_tasks() -> (usize, usize) {
-            LAST_TASKS.with(Cell::get)
+            TASKS.with(|t| t.borrow().last().copied().unwrap_or((0, 0)))
         }
     }
 
@@ -2792,7 +2803,7 @@ mod tests {
                     }
                 }
                 let one_pass_before = one_pass_wire_probe::count();
-                one_pass_wire_probe::record_tasks(0, 0);
+                one_pass_wire_probe::clear_tasks();
                 let out = proc_17
                     .preprocess_wire(&[&img_17_split], EncoderDtype::BFloat16)
                     .unwrap()
@@ -2872,7 +2883,7 @@ mod tests {
         };
 
         wait_free();
-        one_pass_wire_probe::record_tasks(0, 0);
+        one_pass_wire_probe::clear_tasks();
         let got_under = proc
             .preprocess_wire(&[&under], EncoderDtype::BFloat16)
             .unwrap()
@@ -2891,7 +2902,7 @@ mod tests {
             let mut last = (Vec::new(), (0usize, 0usize));
             for _ in 0..20 {
                 wait_free();
-                one_pass_wire_probe::record_tasks(0, 0);
+                one_pass_wire_probe::clear_tasks();
                 let out = proc
                     .preprocess_wire(&[&over], EncoderDtype::BFloat16)
                     .unwrap()
@@ -2914,6 +2925,64 @@ mod tests {
             );
         }
         assert_same_bytes(&got_over, &want_over, "over_4mib");
+    }
+
+    /// Each probe entry is `(reserved, used)`: the first number is the batch's `max_tasks`
+    /// reservation and the second is that frame's per-frame split count.
+    #[test]
+    fn one_pass_bf16_wire_mixed_batches_gate_per_frame() {
+        use std::{
+            thread,
+            time::{Duration, Instant},
+        };
+
+        let proc = MuseSparkVisionProcessor::new();
+        let img_420 = synth_pattern(420, 420, 81);
+        let img_512 = synth_pattern(512, 512, 82);
+        let img_600 = synth_pattern(600, 600, 83);
+        let img_640 = synth_pattern(640, 640, 84);
+        let img_1080 = synth_pattern(1920, 1080, 85);
+
+        let _pool_guard = execution::POOL_TESTS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let split = match execution::parallelism() {
+            execution::Parallelism::Pool(threads) => threads.get().min(8),
+            execution::Parallelism::Inline => 1,
+        };
+        let run_batch = |batch: &[&DynamicImage], want: &[(usize, usize)]| {
+            let mut got = Vec::new();
+            for _ in 0..20 {
+                if split > 1 {
+                    let deadline = Instant::now() + Duration::from_secs(5);
+                    while execution::free_workers() < split && Instant::now() < deadline {
+                        thread::sleep(Duration::from_millis(1));
+                    }
+                }
+                one_pass_wire_probe::clear_tasks();
+                let _ = proc
+                    .preprocess_wire(batch, EncoderDtype::BFloat16)
+                    .unwrap()
+                    .unwrap();
+                got = one_pass_wire_probe::take_tasks();
+                if got == want || split == 1 {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(1));
+            }
+            got
+        };
+
+        let got_600x4 = run_batch(&[&img_600, &img_600, &img_600, &img_600], &[(1, 1); 4]);
+        assert_eq!(got_600x4, [(1, 1), (1, 1), (1, 1), (1, 1)], "600x4");
+
+        let want_512_1080 = [(split, 1), (split, split)];
+        let got_512_1080 = run_batch(&[&img_512, &img_1080], &want_512_1080);
+        assert_eq!(got_512_1080, want_512_1080, "512+1080p");
+
+        let want_640_420 = [(split, split), (split, 1)];
+        let got_640_420 = run_batch(&[&img_640, &img_420], &want_640_420);
+        assert_eq!(got_640_420, want_640_420, "640+420");
     }
 
     #[cfg(debug_assertions)]
