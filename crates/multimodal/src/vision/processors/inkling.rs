@@ -128,8 +128,8 @@ impl InklingImageProcessor {
 
     fn patch_grid(&self, width: usize, height: usize) -> (usize, usize, usize) {
         let nph = height.div_ceil(self.patch_size);
-        let npw = width / self.patch_size + 1;
-        let num_patches = nph * npw;
+        let npw = (width / self.patch_size).saturating_add(1);
+        let num_patches = nph.saturating_mul(npw);
         (nph, npw, num_patches)
     }
 
@@ -157,16 +157,6 @@ impl InklingImageProcessor {
             return Err(TransformError::ShapeError(
                 "Inkling patch_size and temporal_patch_size must be positive".to_string(),
             ));
-        }
-        if self
-            .checked_patch_features()
-            .and_then(|features| Layout::array::<f32>(features).ok())
-            .is_none()
-        {
-            return Err(TransformError::ShapeError(format!(
-                "Inkling patch_size ({}) and temporal_patch_size ({}) overflow patch byte size",
-                self.patch_size, self.temporal_patch_size
-            )));
         }
         if let Some(frac) = self.rescale_image_frac {
             if !frac.is_finite() || frac <= 0.0 {
@@ -368,21 +358,31 @@ impl InklingImageProcessor {
             feature_token_counts.push(num_patches);
             tokens_per_item.push(num_patches as i64);
             item_sizes.push((scaled_width, scaled_height));
-            total_patches += num_patches;
+            total_patches = total_patches.saturating_add(num_patches);
         }
 
         // Enforce the patch budget before reserving: a small crafted image can decode to huge
         // dimensions.
         self.ensure_patch_budget(total_patches)?;
-        let overflow =
-            || TransformError::ShapeError("Inkling patch output size overflow".to_string());
         let patch_elems = self
             .checked_patch_features()
             .and_then(|features| features.checked_mul(C::CHANNEL))
-            .ok_or_else(overflow)?;
-        let total_elems = total_patches
-            .checked_mul(patch_elems)
-            .ok_or_else(overflow)?;
+            .ok_or_else(|| {
+                TransformError::ReserveRefused(format!(
+                    "Inkling: patch_size ({}) and temporal_patch_size ({}) overflow patch size",
+                    self.patch_size, self.temporal_patch_size
+                ))
+            })?;
+        let total_elems = total_patches.checked_mul(patch_elems).ok_or_else(|| {
+            TransformError::ReserveRefused(format!(
+                "Inkling: {total_patches} patches of {patch_elems} elements overflow output size"
+            ))
+        })?;
+        if Layout::array::<E>(total_elems).is_err() {
+            return Err(TransformError::ReserveRefused(format!(
+                "Inkling: {total_elems} output elements exceed allocation limit"
+            )));
+        }
         Ok(BatchPlan {
             feature_token_counts,
             tokens_per_item,
@@ -1832,88 +1832,221 @@ mod tests {
             };
             assert!(matches!(
                 budget_proc.preprocess_wire(&[&small_img], EncoderDtype::BFloat16),
-                Some(Err(TransformError::ShapeError(_)))
+                Some(Err(TransformError::ShapeError(ref msg)))
+                    if msg.contains("15 patches exceed the limit of 1")
             ));
             assert_eq!(POOL.held(), err_cap, "held after patch budget error");
+            // Impossible output sizes return ReserveRefused on wire and preprocess().
             assert!(matches!(
                 overflow_proc.preprocess_wire(&[&tiny], EncoderDtype::BFloat16),
-                Some(Err(TransformError::ShapeError(_)))
+                Some(Err(TransformError::ReserveRefused(ref msg)))
+                    if msg.contains("overflow patch size")
             ));
             assert_eq!(POOL.held(), err_cap, "held after overflow error");
             assert!(matches!(
                 overflow_proc.preprocess(&[&tiny]),
-                Err(TransformError::ShapeError(_))
+                Err(TransformError::ReserveRefused(ref msg))
+                    if msg.contains("overflow patch size")
             ));
             for bad_patch in [u32::MAX, 1_u32 << 31] {
-                let bad_cfg = PreProcessorConfig {
+                let cfg = PreProcessorConfig {
                     patch_size: Some(PatchSize {
                         height: Some(bad_patch),
                         width: Some(bad_patch),
                     }),
                     ..PreProcessorConfig::default()
                 };
-                let err = InklingImageProcessor::from_preprocessor_config(&bad_cfg)
-                    .expect_err("overflowing patch_size must be refused at construction");
-                assert!(matches!(err, TransformError::ShapeError(_)), "{err:?}");
-                let msg = err.to_string();
-                assert!(
-                    msg.contains("patch_size")
-                        && msg.contains(&bad_patch.to_string())
-                        && msg.contains("temporal_patch_size")
-                        && msg.contains("overflow"),
-                    "unexpected error message: {msg}"
-                );
+                let p = InklingImageProcessor::from_preprocessor_config(&cfg)
+                    .expect("config that main constructs must still construct");
+                for dtype in [
+                    EncoderDtype::BFloat16,
+                    EncoderDtype::Float16,
+                    EncoderDtype::Float32,
+                ] {
+                    assert!(matches!(
+                        p.preprocess_wire(&[&tiny], dtype),
+                        Some(Err(TransformError::ReserveRefused(ref msg)))
+                            if msg.contains("overflow patch size")
+                    ));
+                }
+                assert!(matches!(
+                    p.preprocess(&[&tiny]),
+                    Err(TransformError::ReserveRefused(ref msg))
+                        if msg.contains("overflow patch size")
+                ));
+                assert_eq!(POOL.held(), err_cap, "held after patch={bad_patch}");
             }
-            let max_patch = (isize::MAX as usize
+
+            let alloc_cfg = PreProcessorConfig {
+                patch_size: Some(PatchSize {
+                    height: Some(700_000_000),
+                    width: Some(700_000_000),
+                }),
+                ..PreProcessorConfig::default()
+            };
+            let alloc_proc = InklingImageProcessor::from_preprocessor_config(&alloc_cfg)
+                .expect("700M patch config constructs as on main");
+            for dtype in [EncoderDtype::BFloat16, EncoderDtype::Float16] {
+                assert!(matches!(
+                    alloc_proc.preprocess_wire(&[&tiny], dtype),
+                    Some(Err(TransformError::ReserveRefused(ref msg)))
+                        if msg.contains("cannot reserve")
+                ));
+            }
+            assert!(matches!(
+                alloc_proc.preprocess_wire(&[&tiny], EncoderDtype::Float32),
+                Some(Err(TransformError::ReserveRefused(ref msg)))
+                    if msg.contains("exceed allocation limit")
+            ));
+            assert!(matches!(
+                alloc_proc.preprocess(&[&tiny]),
+                Err(TransformError::ReserveRefused(ref msg))
+                    if msg.contains("exceed allocation limit")
+            ));
+            assert_eq!(POOL.held(), err_cap, "held after allocator refusal");
+
+            let max_alloc_patch = (isize::MAX as usize
                 / (DEFAULT_TEMPORAL_PATCH_SIZE * 3 * size_of::<f32>()))
             .isqrt() as u32;
-            let ok_cfg = PreProcessorConfig {
-                patch_size: Some(PatchSize {
-                    height: Some(max_patch),
-                    width: Some(max_patch),
-                }),
-                ..PreProcessorConfig::default()
-            };
-            let ok_proc = InklingImageProcessor::from_preprocessor_config(&ok_cfg)
-                .expect("largest non-overflowing patch_size must construct");
+            let alloc_bound_proc =
+                InklingImageProcessor::from_preprocessor_config(&PreProcessorConfig {
+                    patch_size: Some(PatchSize {
+                        height: Some(max_alloc_patch),
+                        width: Some(max_alloc_patch),
+                    }),
+                    ..PreProcessorConfig::default()
+                })
+                .unwrap();
             assert!(matches!(
-                ok_proc.preprocess_wire(&[&tiny, &tiny, &tiny], EncoderDtype::Float32),
-                Some(Err(TransformError::ShapeError(ref msg)))
-                    if msg == "Inkling patch output size overflow"
+                alloc_bound_proc.preprocess_wire(&[&tiny], EncoderDtype::Float32),
+                Some(Err(TransformError::ReserveRefused(ref msg)))
+                    if msg.contains("cannot reserve")
             ));
-            assert_eq!(POOL.held(), err_cap, "held after request-time overflow");
-            let over_cfg = PreProcessorConfig {
-                patch_size: Some(PatchSize {
-                    height: Some(max_patch + 1),
-                    width: Some(max_patch + 1),
-                }),
-                ..PreProcessorConfig::default()
+            assert!(matches!(
+                alloc_bound_proc.preprocess(&[&tiny]),
+                Err(TransformError::ReserveRefused(ref msg)) if msg.contains("cannot reserve")
+            ));
+            assert!(matches!(
+                alloc_bound_proc.preprocess_wire(&[&tiny, &tiny, &tiny], EncoderDtype::Float32),
+                Some(Err(TransformError::ReserveRefused(ref msg)))
+                    if msg.contains("overflow output size")
+            ));
+            let alloc_over_proc =
+                InklingImageProcessor::from_preprocessor_config(&PreProcessorConfig {
+                    patch_size: Some(PatchSize {
+                        height: Some(max_alloc_patch + 1),
+                        width: Some(max_alloc_patch + 1),
+                    }),
+                    ..PreProcessorConfig::default()
+                })
+                .unwrap();
+            assert!(matches!(
+                alloc_over_proc.preprocess_wire(&[&tiny], EncoderDtype::Float32),
+                Some(Err(TransformError::ReserveRefused(ref msg)))
+                    if msg.contains("exceed allocation limit")
+            ));
+            assert!(matches!(
+                alloc_over_proc.preprocess(&[&tiny]),
+                Err(TransformError::ReserveRefused(ref msg))
+                    if msg.contains("exceed allocation limit")
+            ));
+            // `patch_size = 1` on a 1x1 image has `1 % 1 == 0` -> 2 patches (extra column).
+            let max_temporal = (isize::MAX as usize) / (2 * 3 * size_of::<f32>());
+            let temporal_bound_proc =
+                InklingImageProcessor::from_preprocessor_config(&PreProcessorConfig {
+                    patch_size: Some(PatchSize {
+                        height: Some(1),
+                        width: Some(1),
+                    }),
+                    temporal_patch_size: Some(max_temporal),
+                    ..PreProcessorConfig::default()
+                })
+                .unwrap();
+            assert!(matches!(
+                temporal_bound_proc.preprocess(&[&tiny]),
+                Err(TransformError::ReserveRefused(ref msg)) if msg.contains("cannot reserve")
+            ));
+            let temporal_over_proc =
+                InklingImageProcessor::from_preprocessor_config(&PreProcessorConfig {
+                    patch_size: Some(PatchSize {
+                        height: Some(1),
+                        width: Some(1),
+                    }),
+                    temporal_patch_size: Some(max_temporal + 1),
+                    ..PreProcessorConfig::default()
+                })
+                .unwrap();
+            assert!(matches!(
+                temporal_over_proc.preprocess(&[&tiny]),
+                Err(TransformError::ReserveRefused(ref msg))
+                    if msg.contains("exceed allocation limit")
+            ));
+            let max_pre_patch = (usize::MAX / (DEFAULT_TEMPORAL_PATCH_SIZE * 3)).isqrt() as u32;
+            let pre_agg_proc =
+                InklingImageProcessor::from_preprocessor_config(&PreProcessorConfig {
+                    patch_size: Some(PatchSize {
+                        height: Some(max_pre_patch),
+                        width: Some(max_pre_patch),
+                    }),
+                    ..PreProcessorConfig::default()
+                })
+                .unwrap();
+            assert!(matches!(
+                pre_agg_proc.preprocess(&[&tiny, &tiny]),
+                Err(TransformError::ReserveRefused(ref msg))
+                    if msg.contains("overflow output size")
+            ));
+            let huge_grid_proc = InklingImageProcessor {
+                patch_size: 1,
+                temporal_patch_size: 1,
+                rescale_image_frac: Some(1e12),
+                rescale_image_max_upscaled_long_edge: None,
+                max_patches: None,
+                ..InklingImageProcessor::new()
             };
             assert!(matches!(
-                InklingImageProcessor::from_preprocessor_config(&over_cfg),
+                huge_grid_proc.preprocess_wire(&[&tiny, &tiny], EncoderDtype::BFloat16),
+                Some(Err(TransformError::ReserveRefused(ref msg)))
+                    if msg.contains("overflow output size")
+            ));
+            assert!(matches!(
+                huge_grid_proc.preprocess(&[&tiny, &tiny]),
+                Err(TransformError::ReserveRefused(ref msg))
+                    if msg.contains("overflow output size")
+            ));
+            let capped_huge_proc = InklingImageProcessor {
+                max_patches: Some(100),
+                ..huge_grid_proc.clone()
+            };
+            for dtype in [
+                EncoderDtype::BFloat16,
+                EncoderDtype::Float16,
+                EncoderDtype::Float32,
+            ] {
+                assert!(matches!(
+                    capped_huge_proc.preprocess_wire(&[&tiny, &tiny], dtype),
+                    Some(Err(TransformError::ShapeError(ref msg)))
+                        if msg.contains("patches exceed the limit of 100")
+                ));
+            }
+            assert!(matches!(
+                capped_huge_proc.preprocess(&[&tiny, &tiny]),
                 Err(TransformError::ShapeError(ref msg))
-                    if msg.contains("patch_size") && msg.contains("overflow patch byte size")
+                    if msg.contains("patches exceed the limit of 100")
             ));
-            let max_temporal = (isize::MAX as usize) / (3 * size_of::<f32>());
-            let ok_temporal_cfg = PreProcessorConfig {
-                patch_size: Some(PatchSize {
-                    height: Some(1),
-                    width: Some(1),
-                }),
-                temporal_patch_size: Some(max_temporal),
-                ..PreProcessorConfig::default()
-            };
-            assert!(InklingImageProcessor::from_preprocessor_config(&ok_temporal_cfg).is_ok());
-            let over_temporal_cfg = PreProcessorConfig {
-                temporal_patch_size: Some(max_temporal + 1),
-                ..ok_temporal_cfg
-            };
+            assert_eq!(POOL.held(), err_cap, "held after capped huge grid");
             assert!(matches!(
-                InklingImageProcessor::from_preprocessor_config(&over_temporal_cfg),
-                Err(TransformError::ShapeError(ref msg))
-                    if msg.contains("temporal_patch_size")
-                        && msg.contains("overflow patch byte size")
+                overflow_proc.preprocess_wire(&[], EncoderDtype::BFloat16),
+                Some(Err(TransformError::EmptyBatch))
             ));
+            let zero_img = DynamicImage::ImageRgb8(RgbImage::new(0, 0));
+            assert!(matches!(
+                overflow_proc.preprocess_wire(&[&zero_img], EncoderDtype::BFloat16),
+                Some(Err(TransformError::ReserveRefused(ref msg)))
+                    if msg.contains("overflow patch size")
+            ));
+            assert_eq!(POOL.held(), err_cap, "held after boundary checks");
+
             let batch_budget_proc = InklingImageProcessor {
                 max_patches: Some(15),
                 ..InklingImageProcessor::new()
