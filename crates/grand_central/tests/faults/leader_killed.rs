@@ -17,7 +17,7 @@ use crate::{
         check_takeover, leads_between, local_pick, spec_text, Controllers, Decisions, Fleet,
         Gateway, KillAt, Recovery, Replication, Takeover, LIMIT, LOAD_POLL, OUTLASTS_SIGNAL, PACE,
     },
-    load::{held_over_room, Load, WriteTimes},
+    load::{gateway_index, held_over_room, Load, WriteTimes},
     net::http_get,
     replicas::ROOM,
 };
@@ -268,8 +268,9 @@ pub async fn lost_under_load(replication: Replication, loss: Loss) {
         let mut kept = None;
         if matches!(loss, Loss::Paused) {
             let id = workers.keep_next().await;
-            let lease = controllers.lease_of(id).await;
-            kept = Some((id, lease.expect("the leader lists its lease")));
+            let sender = addresses[gateway_index(id)];
+            let lease = controllers.lease_of(id, sender).await;
+            kept = Some((id, sender, lease.expect("the leader lists its lease")));
         }
         let over_from = Instant::now();
         load.set_rate(OVER_RATE);
@@ -315,11 +316,8 @@ pub async fn lost_under_load(replication: Replication, loss: Loss) {
         }
         .transpose()
         .expect("the old leader wakes and does not lead");
-        if let Some((id, lease)) = kept {
+        if woken.is_some() {
             controllers.rejoined().await.expect("one new leader");
-            let restored = controllers.lease_of(id).await;
-            assert_eq!(restored, Ok(lease), "the open request {id} keeps its lease");
-            workers.release();
         }
         let (registered_after, ids) = if copies {
             (None, ids)
@@ -334,13 +332,22 @@ pub async fn lost_under_load(replication: Replication, loss: Loss) {
             .picks(ids)
             .await
             .expect("the new leader holds the registered workers and serves Explain");
+        // Polled once both gateways place through the new leader, so on sessions that stand.
+        let drain = async {
+            if let Some((id, sender, lease)) = kept {
+                let restored = controllers.lease_of(id, sender).await;
+                assert_eq!(restored, Ok(lease), "the open request {id} keeps its lease");
+                workers.release();
+            }
+            load.stop_after(ANSWERS_PER_BATCH).await
+        };
         let observed = workers.observe(
             killed..outage.end,
             killed_wall,
             addresses,
             local_pick,
             picked,
-            load.stop_after(ANSWERS_PER_BATCH),
+            drain,
         );
         let (first, outcomes) = match loss {
             Loss::Killed(_) => observed.await,

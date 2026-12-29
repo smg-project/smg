@@ -84,7 +84,7 @@ impl Probe {
         }
     }
 
-    /// Each request gets one answer, `Busy(NotLeader)`. The session gets a `NotLeader` and aborts.
+    /// Each request gets one answer, `Busy(NotLeader)`. The session aborts right after a `NotLeader`.
     async fn refused(mut self) {
         let deadline = time::Instant::now() + ROOM;
         let mut waiting: HashSet<_> = BUFFERED.map(|id| vec![id]).collect();
@@ -109,7 +109,7 @@ impl Probe {
             let next = by_deadline(deadline, self.session.message()).await;
             match next.expect("the session ends in time") {
                 Ok(Some(frame)) => {
-                    told |= matches!(frame.frame, Some(controller_frame::Frame::NotLeader(_)));
+                    told = matches!(frame.frame, Some(controller_frame::Frame::NotLeader(_)));
                 }
                 Ok(None) => break None,
                 Err(status) => break Some(status.code()),
@@ -165,6 +165,7 @@ async fn fenced() {
     let woken = controllers.resume_leader().await;
     woken.expect("the old leader wakes and does not lead");
     probe.refused().await;
+    controllers.stays_deposed().await.expect("no claim to lead");
     dir.disable_cleanup(false);
 }
 
@@ -197,6 +198,7 @@ async fn taken_over(attempt: u32) -> Takeover {
     let woken = controllers.resume_leader().await;
     woken.expect("the old leader wakes and does not lead");
     probe.refused().await;
+    controllers.stays_deposed().await.expect("no claim to lead");
     controllers.rejoined().await.expect("one new leader");
     dir.disable_cleanup(false);
     takeover

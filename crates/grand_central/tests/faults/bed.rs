@@ -1217,16 +1217,16 @@ async fn leases(door: &mut GrandCentralClient<Channel>) -> Result<Vec<proto::Lea
     ask.slices = vec![Slice::Leases.into()];
     let page = door.get_snapshot(stating(ask)).await;
     let page = page.map_err(|status| status.to_string())?.into_inner();
+    if page.truncated {
+        return Err("the snapshot left leases out".to_owned());
+    }
     leased_once(&page.leases).map(|()| page.leases)
 }
 
-/// A request that holds two leases counts twice against its worker.
+/// A request that holds two leases counts twice against its worker. One gateway sends each id.
 fn leased_once(rows: &[proto::LeaseRow]) -> Result<(), String> {
     let mut seen = HashSet::new();
-    match rows
-        .iter()
-        .find(|row| !seen.insert((&row.gateway_id, &row.request_id)))
-    {
+    match rows.iter().find(|row| !seen.insert(&row.request_id)) {
         Some(twice) => Err(format!("a second lease of one request: {twice:?}")),
         None => Ok(()),
     }
@@ -1456,19 +1456,27 @@ impl Controllers {
     pub async fn rejoined(&mut self) -> Result<(), String> {
         let agreed = self.record.agreed(&mut self.processes.replicas).await?;
         let led = (self.leads, self.latest.record.term);
-        let same = (agreed == led).then_some(());
-        same.ok_or_else(|| format!("the replicas name {agreed:?}, not {led:?}"))
+        if agreed != led {
+            return Err(format!("the replicas name {agreed:?}, not {led:?}"));
+        }
+        // An answer that disagreed before the replicas agreed is on record too.
+        self.record.check()
     }
 
     /// The lease and the worker of a request, once the leader lists it as dispatched.
-    pub async fn lease_of(&self, id: usize) -> Result<(u64, u64), String> {
+    pub async fn lease_of(&self, id: usize, sender: SocketAddr) -> Result<(u64, u64), String> {
         let mut door = self.control().await?;
+        let sender = format!("{GATEWAY_HOST}-{}", sender.port());
         let request =
             smg_grand_central::engine::fingerprint(id.to_string().as_bytes()).to_be_bytes();
         let asked = Instant::now();
         while asked.elapsed() < ROOM {
             let mut rows = leases(&mut door).await?.into_iter();
-            let row = rows.find(|row| row.dispatched && row.request_id == request);
+            let row = rows.find(|row| row.request_id == request);
+            if let Some(other) = row.as_ref().filter(|row| row.gateway_id != sender) {
+                return Err(format!("{sender} sent request {id}, leased as {other:?}"));
+            }
+            let row = row.filter(|row| row.dispatched);
             if let Some(lease) = row.and_then(|row| Some((row.lease?.id, row.worker_id))) {
                 return Ok(lease);
             }
@@ -1479,16 +1487,31 @@ impl Controllers {
 
     /// Wakes the paused leader. It must answer a Leader call, and not as the leader.
     pub async fn resume_leader(&mut self) -> Result<Instant, String> {
-        let old = &mut self.processes.replicas[..1];
         let woken = Instant::now();
-        kill_process(pid_of(old[0].pid())?, Signal::CONT)
+        kill_process(pid_of(self.processes.replicas[0].pid())?, Signal::CONT)
             .map_err(|error| format!("SIGCONT: {error}"))?;
-        while woken.elapsed() < ROOM {
+        self.deposed().await.map(|()| woken)
+    }
+
+    /// No answer of the old leader over one renew period may claim the lead.
+    pub async fn stays_deposed(&mut self) -> Result<(), String> {
+        let until = Instant::now() + self.election.renew_period;
+        while Instant::now() < until {
+            self.deposed().await?;
+            time::sleep(PACE).await;
+        }
+        Ok(())
+    }
+
+    async fn deposed(&mut self) -> Result<(), String> {
+        let old = &mut self.processes.replicas[..1];
+        let asked = Instant::now();
+        while asked.elapsed() < ROOM {
             if let [answer] = &self.record.sample(old).await[..] {
                 if answer.info.is_leader {
                     return Err(format!("the old leader still leads: {answer:?}"));
                 }
-                return Ok(woken);
+                return Ok(());
             }
             time::sleep(PACE).await;
         }
