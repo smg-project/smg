@@ -1,17 +1,18 @@
-use std::{
-    future::pending,
-    sync::atomic::{AtomicBool, Ordering},
-};
+use std::{convert::Infallible, future::pending};
 
 use axum::Json;
 use http::uri::PathAndQuery;
 use openai_protocol::model_card::ModelCard;
-use serde_json::json;
+use prost::Message;
 use tonic::{client::Grpc, Request as Call};
 
 use super::*;
-use crate::routers::grpc::backend_client::BasicWorkerBuilder;
+use crate::{
+    config::RouterConfig, middleware::RequestBodyTimeouts,
+    routers::grpc::backend_client::BasicWorkerBuilder,
+};
 
+const EVENTS: &str = "text/event-stream";
 const METHOD: &str = "/google.cloud.aiplatform.v1beta1.PredictionService/ChatCompletions";
 const LIMIT: usize = 1024 * 1024;
 
@@ -210,14 +211,79 @@ async fn a_refusal_without_an_openai_error_repeats_its_text() {
 }
 
 #[tokio::test]
-async fn a_stream_that_fails_ends_with_the_failures_status() {
-    const EVENT: &str = "data: {\"error\":{\"message\":\"lost\",\"type\":\"stream_error\"}}\n\n";
-    let route = post(|| async { events(vec![Ok("data: 1\n\n"), Ok(EVENT), Ok("data: 2\n\n")]) });
+async fn any_other_answer_is_one_message_within_the_limit_of_a_workers_answer() {
+    let json = [("content-type", "application/json")];
+    let route = post(move || async move {
+        let chunks = stream::iter(["{\"a\":", "1}"].map(Ok::<_, Infallible>));
+        (json, Body::from_stream(chunks))
+    });
     let (_, messages, status) = answer(&mut client(route, &[]), chat("{}")).await;
-    assert_eq!(messages.len(), 3);
-    assert_eq!(messages[1].data, EVENT);
-    assert_eq!(status.code(), Code::Unavailable);
-    assert_eq!(status.message(), "lost");
+    assert_eq!(status.code(), Code::Ok, "{status}");
+    assert_eq!(messages.len(), 1);
+    assert_eq!(messages[0].data, "{\"a\":1}");
+
+    let long = Bytes::from(vec![b' '; LIMIT + 1]);
+    for in_memory in [true, false] {
+        let long = long.clone();
+        let route = post(move || async move {
+            let chunk = stream::iter([Ok::<_, Infallible>(long.clone())]);
+            let streamed = Body::from_stream(chunk);
+            (
+                json,
+                if in_memory {
+                    Body::from(long)
+                } else {
+                    streamed
+                },
+            )
+        });
+        let (_, messages, status) = answer(&mut client(route, &[]), chat("{}")).await;
+        assert_eq!(messages.len(), usize::from(in_memory));
+        let expected = if in_memory {
+            Code::Ok
+        } else {
+            Code::Unavailable
+        };
+        assert_eq!(status.code(), expected, "{status}");
+    }
+}
+
+#[tokio::test]
+async fn a_stream_that_fails_ends_with_the_failures_status() {
+    for (event, code, message) in [
+        (
+            "data: {\"error\":{\"message\":\"lost\",\"type\":\"stream_error\"}}\n\n",
+            Code::Unavailable,
+            "lost",
+        ),
+        (
+            "data: {\ndata: \"error\": {\"message\": \"lost\"}\ndata: }\n\n",
+            Code::Internal,
+            "lost",
+        ),
+        (
+            "data: {\"error\":\"serialization_failed\"}\n\n",
+            Code::Internal,
+            "serialization_failed",
+        ),
+        (
+            "data: {\"error\":{\"reason\":7}}\n\n",
+            Code::Internal,
+            "{\"reason\":7}",
+        ),
+        ("data: {\"error\":null}\n\n", Code::Ok, ""),
+    ] {
+        let route = post(move || async move {
+            let chunks = [event, "data: 2\n\n"].map(Ok::<_, Infallible>);
+            let body = Body::from_stream(stream::iter(chunks));
+            // A media type is read in any case.
+            ([(header::CONTENT_TYPE, "Text/Event-Stream")], body)
+        });
+        let (_, messages, status) = answer(&mut client(route, &[]), chat("{}")).await;
+        assert_eq!(messages.len(), 2, "{event}");
+        assert_eq!(messages[0].data, event);
+        assert_eq!((status.code(), status.message()), (code, message));
+    }
 
     let cut = || Err(std::io::Error::other("cut"));
     let route = post(move || async move { events(vec![Ok("data: 1\n\n"), Ok("data"), cut()]) });
@@ -253,6 +319,39 @@ async fn a_deadline_ends_the_call_and_the_work_behind_it() {
     }
 }
 
+#[tokio::test(start_paused = true)]
+async fn an_upload_that_goes_on_is_not_a_stalled_one() {
+    let config = RouterConfig {
+        stream_body_stall_timeout_secs: 5,
+        ..RouterConfig::default()
+    };
+    let message = chat("{}").into_inner().encode_to_vec();
+    let length = u32::try_from(message.len()).expect("a length");
+    let framed = [&[0][..], &length.to_be_bytes(), &message].concat();
+    for (pause, refused) in [(4, None), (6, Some("4"))] {
+        let parts: Vec<Bytes> = framed.chunks(16).map(Bytes::copy_from_slice).collect();
+        let body = stream::iter(parts).then(move |part| async move {
+            tokio::time::sleep(Duration::from_secs(pause)).await;
+            Ok::<_, Infallible>(part)
+        });
+        let timeouts = RequestBodyTimeouts::from_config(&config).layer();
+        let route = post(|body: Bytes| async { body });
+        let app = Router::new()
+            .route("/v1/chat/completions", route)
+            .layer(timeouts);
+        let request = http::Request::post(METHOD)
+            .header(header::CONTENT_TYPE, GRPC)
+            .body(Body::from_stream(body))
+            .expect("a request");
+        let app = mount(app, Arc::new(WorkerRegistry::new()), LIMIT);
+        let Ok(response) = app.oneshot(request).await;
+        // The status of a refused call is in its headers.
+        let status = response.headers().get("grpc-status");
+        let status = status.and_then(|status| status.to_str().ok());
+        assert_eq!(status, refused, "{pause} s between two frames");
+    }
+}
+
 #[tokio::test]
 async fn a_message_that_cannot_be_read_is_the_callers_fault() {
     let mut without_body = chat("{}");
@@ -279,23 +378,34 @@ async fn a_message_that_cannot_be_read_is_the_callers_fault() {
 
 #[tokio::test]
 async fn a_request_that_names_no_model_goes_to_the_only_one() {
+    let past_the_limit = format!("{{{}}}", " ".repeat(LIMIT));
     for (models, sent, received) in [
         (
             &["m"][..],
-            r#"{"seed": 1.0}"#,
-            r#"{"model":"m","seed":1.0}"#,
+            r#" {"seed": 1.0}"#,
+            r#" {"model":"m","seed": 1.0}"#,
         ),
-        (&["m"], r#"{"model": " "}"#, r#"{"model":"m"}"#),
-        (&["m"], r#"{"model": null}"#, r#"{"model":"m"}"#),
+        (&["m"], r#"{"model": " "}"#, r#"{"model": "m"}"#),
+        (&["m"], r#"{"model": null}"#, r#"{"model": "m"}"#),
+        (&["m"], "{}", r#"{"model":"m"}"#),
+        // The route judges a field that is there twice.
+        (
+            &["m"],
+            r#"{"mod\u0065l": "", "n": 1, "n": 2}"#,
+            r#"{"mod\u0065l": "m", "n": 1, "n": 2}"#,
+        ),
         (&["m"], r#"{"model": "other"}"#, r#"{"model": "other"}"#),
+        (&["m"], r#"{"model": 7}"#, r#"{"model": 7}"#),
         (&["m", "n"], r#"{"seed": 1}"#, r#"{"seed": 1}"#),
+        (&["m", "n", "o"], r#"{"seed": 1}"#, r#"{"seed": 1}"#),
         (&[], r#"{"seed": 1}"#, r#"{"seed": 1}"#),
         (&["m"], "[not json", "[not json"),
+        (&["m"], &past_the_limit, &past_the_limit),
     ] {
         let mut client = client(post(|body: Bytes| async { body }), models);
-        let (_, messages, status) = answer(&mut client, chat(sent)).await;
+        let (_, messages, status) = answer(&mut client, chat(sent.to_owned())).await;
         assert_eq!(status.code(), Code::Ok, "{status}");
-        assert_eq!(messages[0].data, received, "{models:?} {sent}");
+        assert_eq!(messages[0].data, received, "{models:?}");
     }
 }
 
