@@ -10,7 +10,7 @@ use smg_grpc_client::common_proto::{
 use smg_worker::{identity::basic::ConnectionMode, test_support::no_health_check};
 
 use super::{
-    tests::{prepared_ctx_of, register_pd_workers, retained_plan, round_robin_pd_stage},
+    tests::{prepared_ctx_of, register_pd_workers, retained_plan, stage_without_engine},
     *,
 };
 use crate::{
@@ -72,7 +72,7 @@ fn pair_stage_under(
 ) -> (WorkerSelectionStage, Arc<WorkerRegistry>, Said) {
     let registry = Arc::new(WorkerRegistry::new());
     register_pd_workers(&registry, MODEL, 2);
-    let stage = round_robin_pd_stage(Arc::clone(&registry));
+    let stage = stage_without_engine(Arc::clone(&registry), WorkerSelectionMode::PrefillDecode);
     let said = Said::default();
     let mut stages = StageRegistry::builtin();
     for word in ["own", "high", "rest"] {
@@ -303,7 +303,7 @@ fn gold_stage() -> (WorkerSelectionStage, Arc<WorkerRegistry>) {
             registered.expect("a worker registers");
         }
     }
-    let stage = round_robin_pd_stage(Arc::clone(&registry));
+    let stage = stage_without_engine(Arc::clone(&registry), WorkerSelectionMode::PrefillDecode);
     let sides = r#""plan":"pd-pair","profile":{"prefill":"first","decode":"second"}"#;
     let text = format!(
         r#"{{"apiVersion":"smg.policy/v1","generation":1,
@@ -344,7 +344,7 @@ async fn a_long_prompts_pair_is_held_to_the_labels_of_its_own_binding() {
 fn shadowed_stage() -> (WorkerSelectionStage, Arc<WorkerRegistry>) {
     let registry = Arc::new(WorkerRegistry::new());
     register_pd_workers(&registry, MODEL, 2);
-    let stage = round_robin_pd_stage(Arc::clone(&registry));
+    let stage = stage_without_engine(Arc::clone(&registry), WorkerSelectionMode::PrefillDecode);
     let text = r#"{"apiVersion":"smg.policy/v1","generation":1,
         "view":{"headers":["x-talk"],"routing_key":{"sources":[{"header":"x-talk"}]}},
         "profiles":{"first":{"pick":"round-robin"},
@@ -383,7 +383,7 @@ pub(super) fn side_shadows(stage: &WorkerSelectionStage, place: u32) -> [[u64; 3
 fn shadowed_by_size_stage(named: [bool; 2]) -> (WorkerSelectionStage, Arc<WorkerRegistry>) {
     let registry = Arc::new(WorkerRegistry::new());
     register_pd_workers(&registry, MODEL, 2);
-    let stage = round_robin_pd_stage(Arc::clone(&registry));
+    let stage = stage_without_engine(Arc::clone(&registry), WorkerSelectionMode::PrefillDecode);
     let sides = |named: bool| {
         let shadow = r#","compare":{"prefill":"twin","decode":"twin"}"#;
         let shadow = if named { shadow } else { "" };
@@ -490,7 +490,7 @@ fn hosted_spec(text: &str, says: &[&'static str]) -> (AppliedSpec, Said) {
 fn canaried_stage() -> (WorkerSelectionStage, Arc<WorkerRegistry>, Said) {
     let registry = Arc::new(WorkerRegistry::new());
     register_pd_workers(&registry, MODEL, 2);
-    let stage = round_robin_pd_stage(Arc::clone(&registry));
+    let stage = stage_without_engine(Arc::clone(&registry), WorkerSelectionMode::PrefillDecode);
     let sides = |canary: &str| {
         format!(
             r#""plan":"pd-pair","profile":{{"prefill":"first","decode":"own"}},
@@ -525,7 +525,7 @@ async fn a_canarys_pair_is_decoded_by_the_profile_of_its_own_bindings_canary() {
 fn ringed_stage() -> (WorkerSelectionStage, Arc<WorkerRegistry>) {
     let registry = Arc::new(WorkerRegistry::new());
     register_pd_workers(&registry, MODEL, 2);
-    let stage = round_robin_pd_stage(Arc::clone(&registry));
+    let stage = stage_without_engine(Arc::clone(&registry), WorkerSelectionMode::PrefillDecode);
     let rule = r#""sessions":"sticky""#;
     let text = format!(
         r#"{{"apiVersion":"smg.policy/v1","generation":1,
@@ -584,7 +584,7 @@ async fn a_long_prompts_pair_is_decoded_where_its_key_stands_on_the_ring() {
 fn keyed_stage() -> (WorkerSelectionStage, Arc<WorkerRegistry>) {
     let registry = Arc::new(WorkerRegistry::new());
     register_pd_workers(&registry, MODEL, 2);
-    let stage = round_robin_pd_stage(Arc::clone(&registry));
+    let stage = stage_without_engine(Arc::clone(&registry), WorkerSelectionMode::PrefillDecode);
     let sides = |rule: &str| {
         format!(
             r#""plan":"pd-pair","profile":{{"prefill":"first","decode":"ring"}},
@@ -644,7 +644,7 @@ fn estimating_stage() -> (
 ) {
     let registry = Arc::new(WorkerRegistry::new());
     register_pd_workers(&registry, MODEL, 2);
-    let stage = round_robin_pd_stage(Arc::clone(&registry));
+    let stage = stage_without_engine(Arc::clone(&registry), WorkerSelectionMode::PrefillDecode);
     let sides = |prefill: &str| {
         format!(r#""plan":"pd-pair","profile":{{"prefill":"{prefill}","decode":"second"}}"#)
     };

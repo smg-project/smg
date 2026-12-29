@@ -123,6 +123,17 @@ pub(in crate::engine::in_process) fn take_wake(notify: &Notify) -> bool {
     pin!(notify.notified()).poll(&mut cx).is_ready()
 }
 
+impl Tickets {
+    pub(crate) fn turned_for(&self, id: u64, model: &str, pools: u8) -> bool {
+        self.turned_under(id, model, pools).is_some()
+    }
+
+    pub(crate) fn turned_under(&self, id: u64, model: &str, pools: u8) -> Option<u64> {
+        self.turned_charged(id, "", model, pools)
+            .map(|(under, ..)| under)
+    }
+}
+
 thread_local! {
     /// A case's step, run once where this thread's request reaches the file's lock.
     static AT_THE_FILE: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };

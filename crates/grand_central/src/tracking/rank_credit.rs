@@ -49,14 +49,15 @@ pub(crate) struct RankCredit {
     lanes: [DispatchLane; DISPATCH_LANES],
 }
 
-/// The top bit marks an estimate, so either size is held under 2^31 (a larger one as the largest
-/// under it).
+/// The top bit marks an estimate and the next one a send counted ahead of its dispatch, so either
+/// size is held under 2^30 (a larger one as the largest under it).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct SendSize(u32);
 
 impl SendSize {
     const ESTIMATE: u32 = 1 << 31;
-    const MOST: u32 = Self::ESTIMATE - 1;
+    const EARLY: u32 = 1 << 30;
+    const MOST: u32 = Self::EARLY - 1;
 
     /// One of no tokens stated no size: it is held as an estimate of none.
     pub(crate) const fn stated(tokens: u32) -> Self {
@@ -87,6 +88,20 @@ impl SendSize {
         }
     }
 
+    /// The worker cannot hold such a send yet, so no estimate of its queue does.
+    pub(crate) const fn early(self) -> Self {
+        Self(self.0 | Self::EARLY)
+    }
+
+    const fn is_early(self) -> bool {
+        self.0 & Self::EARLY != 0
+    }
+
+    /// Of `tokens`, as sized and as early as this one.
+    pub(crate) const fn cut_to(self, tokens: u32) -> Self {
+        Self(self.0 & !Self::MOST | tokens)
+    }
+
     const fn is_unsized(self) -> bool {
         self.0 & Self::ESTIMATE != 0
     }
@@ -95,7 +110,7 @@ impl SendSize {
         if self.is_unsized() {
             0
         } else {
-            self.0
+            self.read()
         }
     }
 
@@ -205,6 +220,7 @@ struct Fold {
     estimates: u64,
     sends: u32,
     unsized_sends: u16,
+    early: bool,
 }
 
 impl Fold {
@@ -220,6 +236,7 @@ impl Fold {
         self.unsized_sends = self
             .unsized_sends
             .wrapping_add(u16::from(size.is_unsized()));
+        self.early |= size.is_early();
     }
 }
 
@@ -290,7 +307,7 @@ pub(crate) struct SentCredit {
 pub struct DispatchCounts {
     pub requests: u32,
     /// The sends' prompt tokens, summed: each one's stated count or, where it stated none, its
-    /// text's bytes over four, each held under 2^31.
+    /// text's bytes over four, each held under 2^30.
     pub tokens: u64,
 }
 
@@ -599,6 +616,7 @@ impl RankCredit {
         rel: u64,
         hi: u64,
         cap: u64,
+        counts_early: bool,
     ) -> (DispatchCounts, u64) {
         if self.reaches(rel) {
             self.release_through(rel);
@@ -616,12 +634,13 @@ impl RankCredit {
         if counts.tokens == 0 {
             return (counts, 0);
         }
+        let holds = |at_micros: u64, early: bool| at_micros <= hi && (counts_early || !early);
         let (mut eligible, mut all_folds_eligible) = (0u64, true);
         if !self.folds_idle() {
             let folds = self.folds.lock();
             for fold in [folds.first, folds.second] {
                 if fold.stands() {
-                    if fold.newest_micros <= hi {
+                    if holds(fold.newest_micros, fold.early) {
                         eligible =
                             eligible.saturating_add(fold.tokens.saturating_add(fold.estimates));
                     } else {
@@ -630,9 +649,8 @@ impl RankCredit {
                 }
             }
         }
-        let all_lanes_eligible = held_lanes
-            .iter()
-            .all(|lane| lane.newest().is_none_or(|at| at <= hi));
+        let mut sends = held_lanes.iter().flat_map(|lane| &lane.0);
+        let all_lanes_eligible = sends.all(|&(at, size)| holds(at, size.is_early()));
         if all_folds_eligible && all_lanes_eligible {
             return (counts, counts.tokens.min(cap));
         }
@@ -642,7 +660,9 @@ impl RankCredit {
                     if at_micros > hi {
                         break;
                     }
-                    eligible = eligible.saturating_add(u64::from(size.read()));
+                    if holds(at_micros, size.is_early()) {
+                        eligible = eligible.saturating_add(u64::from(size.read()));
+                    }
                     if eligible >= cap {
                         break 'lanes;
                     }

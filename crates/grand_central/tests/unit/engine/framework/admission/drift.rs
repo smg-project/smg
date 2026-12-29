@@ -710,6 +710,6 @@ fn a_decode_is_credited_no_more_than_its_count_holds() {
     );
     bed.place(false, [0, 0]);
     let (limits, listed) = (&bed.load_limits, &bed.requests[0].listed);
-    limits.sent_listed(listed, Side::Decode, Some((1 << 31, 0)));
-    assert_eq!(limits.frees(listed, 1), [1, (1 << 31) - 1, 0]);
+    limits.sent_listed(listed, Side::Decode, Some((1 << 30, 0)));
+    assert_eq!(limits.frees(listed, 1), [1, (1 << 30) - 1, 0]);
 }
