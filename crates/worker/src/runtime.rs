@@ -19,6 +19,8 @@ use arc_swap::{ArcSwap, ArcSwapOption};
 use parking_lot::{Mutex, MutexGuard};
 use tokio::{runtime::Handle, sync::Notify};
 
+use crate::health::circuit_breaker::CircuitBreaker;
+
 /// Called lock-free, outside any `WorkerRuntime` mutex, immediately after the atomic load counter
 /// update.
 pub trait WorkerLoadObserver: Send + Sync + fmt::Debug {
@@ -99,8 +101,10 @@ thread_local! {
         const { RefCell::new(([(0, 0, 0); 4], VecDeque::new())) };
     static DEFERRED_AVAILABLE_WAKES: RefCell<(usize, VecDeque<PendingAvailableWake>)> =
         const { RefCell::new((0, VecDeque::new())) };
-    static LOCAL_AGG_EPOCH_STEPS: std::cell::Cell<(usize, u64)> = const { std::cell::Cell::new((0, 0)) };
+    static LOCAL_AGG_EPOCH_STEPS: RefCell<Vec<(usize, u64)>> = const { RefCell::new(Vec::new()) };
 }
+
+const MAX_SYNC_WAKE_RETRIES: u8 = 8;
 
 #[derive(Clone, Debug)]
 enum WakeAggs {
@@ -141,6 +145,7 @@ impl WakeAggs {
 struct PendingAvailableWake {
     waker: Arc<dyn AvailableWaker>,
     aggs: WakeAggs,
+    retries: u8,
 }
 
 #[derive(Debug)]
@@ -197,14 +202,90 @@ fn pop_deferred_available_wake() -> Option<PendingAvailableWake> {
         .flatten()
 }
 
+fn spawn_or_yield_available_wake(
+    waker: Arc<dyn AvailableWaker>,
+    agg: Arc<AvailableAggregate>,
+    requeue: &mut VecDeque<PendingAvailableWake>,
+) {
+    if let Ok(handle) = Handle::try_current() {
+        // Best-effort wake retry continuation beyond synchronous drain budget; may terminate on shutdown.
+        handle.spawn(async move {
+            let mut local_requeue = VecDeque::new();
+            loop {
+                tokio::task::yield_now().await;
+                let Some(seq) = agg.readable_seq() else {
+                    agg.rearm_if_unreadable(&waker, &mut local_requeue);
+                    if local_requeue.is_empty() {
+                        return;
+                    }
+                    local_requeue.clear();
+                    continue;
+                };
+                let tracked_start = LOCAL_AGG_EPOCH_STEPS
+                    .try_with(|c| {
+                        let mut steps = c.borrow_mut();
+                        let start = steps.len();
+                        steps.push((Arc::as_ptr(&agg).addr(), 0));
+                        start
+                    })
+                    .ok();
+                let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    waker.wake_available();
+                }));
+                let self_steps = tracked_start.and_then(|start| {
+                    LOCAL_AGG_EPOCH_STEPS
+                        .try_with(|c| {
+                            let mut steps = c.borrow_mut();
+                            let found = steps.drain(start..).next().map(|(_, n)| n);
+                            found
+                        })
+                        .ok()
+                        .flatten()
+                });
+                if let Err(payload) = res {
+                    WorkerRuntime::release_panic_payload(payload);
+                    return;
+                }
+                if agg.sequence_unchanged(seq) {
+                    return;
+                }
+                if agg.is_readable() {
+                    if let Some(steps) = self_steps {
+                        let expected_self = seq.wrapping_add(steps.wrapping_mul(EPOCH_STEP));
+                        if agg.seq.load(Ordering::Acquire) == expected_self {
+                            return;
+                        }
+                    }
+                    continue;
+                }
+                agg.rearm_if_unreadable(&waker, &mut local_requeue);
+                if local_requeue.is_empty() {
+                    return;
+                }
+                local_requeue.clear();
+            }
+        });
+        return;
+    }
+    std::thread::yield_now();
+    requeue.push_back(PendingAvailableWake {
+        waker,
+        aggs: WakeAggs::One(agg),
+        retries: MAX_SYNC_WAKE_RETRIES,
+    });
+}
+
 fn run_pending_available_wake(
     item: PendingAvailableWake,
     requeue: &mut VecDeque<PendingAvailableWake>,
-    rearm_budget: &mut usize,
     isolate: bool,
     first_panic: &mut Option<Box<dyn Any + Send>>,
 ) {
-    let PendingAvailableWake { waker, aggs } = item;
+    let PendingAvailableWake {
+        waker,
+        aggs,
+        retries,
+    } = item;
     let mut before_seqs: Vec<(Arc<AvailableAggregate>, u64)> = Vec::new();
     let mut had_unreadable = false;
     let mut had_readable = false;
@@ -239,15 +320,33 @@ fn run_pending_available_wake(
         WorkerRuntime::drop_isolated(waker, isolate || first_panic.is_some());
         return;
     }
-    let tracked_ptr = (before_seqs.len() == 1).then(|| Arc::as_ptr(&before_seqs[0].0).addr());
-    let prev_local =
-        tracked_ptr.and_then(|ptr| LOCAL_AGG_EPOCH_STEPS.try_with(|c| c.replace((ptr, 0))).ok());
+    let tracked_start = if before_seqs.is_empty() {
+        None
+    } else {
+        LOCAL_AGG_EPOCH_STEPS
+            .try_with(|c| {
+                let mut steps = c.borrow_mut();
+                let start = steps.len();
+                for (agg, _) in &before_seqs {
+                    steps.push((Arc::as_ptr(agg).addr(), 0));
+                }
+                start
+            })
+            .ok()
+    };
     let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         waker.wake_available();
     }));
-    let local_steps = prev_local
-        .and_then(|prev| LOCAL_AGG_EPOCH_STEPS.try_with(|c| c.replace(prev).1).ok())
-        .unwrap_or(0);
+    let local_steps: Vec<u64> = tracked_start
+        .and_then(|start| {
+            LOCAL_AGG_EPOCH_STEPS
+                .try_with(|c| {
+                    let mut steps = c.borrow_mut();
+                    steps.drain(start..).map(|(_, n)| n).collect()
+                })
+                .ok()
+        })
+        .unwrap_or_default();
     if let Err(payload) = res {
         if !isolate && first_panic.is_none() {
             *first_panic = Some(payload);
@@ -255,18 +354,23 @@ fn run_pending_available_wake(
             WorkerRuntime::release_panic_payload(payload);
         }
     } else {
-        for (agg, seq) in before_seqs {
+        for (idx, (agg, seq)) in before_seqs.into_iter().enumerate() {
             if !agg.sequence_unchanged(seq) {
                 if agg.is_readable() {
-                    let expected_self = seq.wrapping_add(local_steps.wrapping_mul(EPOCH_STEP));
-                    let only_self = tracked_ptr.is_some_and(|p| p == Arc::as_ptr(&agg).addr())
-                        && agg.seq.load(Ordering::Acquire) == expected_self;
-                    if !only_self && *rearm_budget > 0 {
-                        *rearm_budget -= 1;
-                        requeue.push_back(PendingAvailableWake {
-                            waker: Arc::clone(&waker),
-                            aggs: WakeAggs::One(agg),
-                        });
+                    let steps = local_steps.get(idx).copied().unwrap_or(0);
+                    let expected_self = seq.wrapping_add(steps.wrapping_mul(EPOCH_STEP));
+                    let only_self =
+                        idx < local_steps.len() && agg.seq.load(Ordering::Acquire) == expected_self;
+                    if !only_self {
+                        if retries < MAX_SYNC_WAKE_RETRIES {
+                            requeue.push_back(PendingAvailableWake {
+                                waker: Arc::clone(&waker),
+                                aggs: WakeAggs::One(agg),
+                                retries: retries + 1,
+                            });
+                        } else if !isolate {
+                            spawn_or_yield_available_wake(Arc::clone(&waker), agg, requeue);
+                        }
                     }
                 } else {
                     agg.rearm_if_unreadable(&waker, requeue);
@@ -280,20 +384,19 @@ fn run_pending_available_wake(
 fn drain_available_wakes_step(
     drain_tls: bool,
     fallback: &mut VecDeque<PendingAvailableWake>,
-    rearm_budget: &mut usize,
     isolate: bool,
     first_panic: &mut Option<Box<dyn Any + Send>>,
 ) -> bool {
     let mut did_work = false;
     while let Some(item) = fallback.pop_front() {
         did_work = true;
-        run_pending_available_wake(item, fallback, rearm_budget, isolate, first_panic);
+        run_pending_available_wake(item, fallback, isolate, first_panic);
     }
     if drain_tls {
         let mut requeue = VecDeque::new();
         while let Some(item) = pop_deferred_available_wake() {
             did_work = true;
-            run_pending_available_wake(item, &mut requeue, rearm_budget, isolate, first_panic);
+            run_pending_available_wake(item, &mut requeue, isolate, first_panic);
             while let Some(re) = requeue.pop_front() {
                 if let Err(fb) = push_tls_available_wake(re) {
                     fallback.push_back(fb);
@@ -327,10 +430,8 @@ fn drain_deferred_available_wakes(
             }
             if std::thread::panicking() {
                 let mut requeue = VecDeque::new();
-                let mut budget = 0usize;
                 let mut ignored = None;
-                let _ =
-                    drain_available_wakes_step(true, &mut requeue, &mut budget, true, &mut ignored);
+                let _ = drain_available_wakes_step(true, &mut requeue, true, &mut ignored);
             }
             let _ = DEFERRED_AVAILABLE_WAKES.try_with(|c| {
                 let mut s = c.borrow_mut();
@@ -341,14 +442,7 @@ fn drain_deferred_available_wakes(
     let isolate = isolate_panics || std::thread::panicking();
     let guard = DrainGuard(drain_tls);
     let mut first_panic = None;
-    let mut rearm_budget = 8usize;
-    while drain_available_wakes_step(
-        drain_tls,
-        fallback,
-        &mut rearm_budget,
-        isolate,
-        &mut first_panic,
-    ) {}
+    while drain_available_wakes_step(drain_tls, fallback, isolate, &mut first_panic) {}
     drop(guard);
     finish_notification_panic(first_panic, isolate);
 }
@@ -467,15 +561,8 @@ impl Drop for ReadinessNotifyDefer {
                     }
                     if self.avail {
                         let mut requeue = VecDeque::new();
-                        let mut budget = 0usize;
                         let mut ignored = None;
-                        let _ = drain_available_wakes_step(
-                            true,
-                            &mut requeue,
-                            &mut budget,
-                            true,
-                            &mut ignored,
-                        );
+                        let _ = drain_available_wakes_step(true, &mut requeue, true, &mut ignored);
                     }
                 }
                 if self.readiness {
@@ -498,7 +585,6 @@ impl Drop for ReadinessNotifyDefer {
         };
         let isolate = self.avail.isolate_panics || std::thread::panicking();
         let mut first_panic: Option<Box<dyn Any + Send>> = None;
-        let mut rearm_budget = 8usize;
         loop {
             let mut did_work = false;
             if drain_readiness {
@@ -523,7 +609,6 @@ impl Drop for ReadinessNotifyDefer {
             did_work |= drain_available_wakes_step(
                 drain_avail_tls,
                 &mut fallback,
-                &mut rearm_budget,
                 isolate,
                 &mut first_panic,
             );
@@ -536,7 +621,10 @@ impl Drop for ReadinessNotifyDefer {
     }
 }
 
-struct PublishFlushGuard<'a>(&'a Arc<WorkerRuntime>);
+struct PublishFlushGuard<'a> {
+    rt: &'a Arc<WorkerRuntime>,
+    extra_readiness: Option<(usize, u64)>,
+}
 
 impl fmt::Debug for PublishFlushGuard<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -546,25 +634,85 @@ impl fmt::Debug for PublishFlushGuard<'_> {
 
 impl Drop for PublishFlushGuard<'_> {
     fn drop(&mut self) {
-        self.0.flush_pending_batch(self.0.take_pending_readiness());
+        let pending_readiness = self.rt.take_pending_readiness();
+        let extra = self.extra_readiness.take();
+        let stashed_wakes = if self.rt.defer_lock_depth.fetch_sub(1, Ordering::AcqRel) == 1 {
+            fence(Ordering::SeqCst);
+            if self.rt.has_pending_available_wakes.load(Ordering::Acquire) {
+                self.rt.take_pending_available_wakes()
+            } else {
+                Vec::new()
+            }
+        } else {
+            Vec::new()
+        };
+        let mut avail = defer_available_wakes();
+        avail.push(stashed_wakes);
+        if let Some((count, cutoff)) = extra {
+            if self.rt.has_readiness_observers.load(Ordering::Acquire) {
+                self.rt.notify_or_defer_readiness_slow(count, cutoff);
+            }
+        }
+        self.rt.flush_pending_batch(pending_readiness);
+        drop(avail);
     }
 }
 
 /// RAII guard for [`WorkerRuntime::publish_lock`] that unlocks, flushes pending transitions, and
-/// drains deferred readiness notifications on drop.
+/// drains deferred readiness and available notifications on drop.
 #[must_use = "if unused the publish lock will immediately unlock"]
 #[derive(Debug)]
 pub struct PublishGuard<'a> {
-    // Field drop order: unlock `_guard`, queue pending transitions in `_flush`, then drain `_defer`.
+    // Field drop order: unlock `_guard`, flush pending transitions/wakes in `_flush`, then drain `_defer`.
     _guard: MutexGuard<'a, ()>,
     _flush: PublishFlushGuard<'a>,
     _defer: ReadinessNotifyDefer,
+}
+
+impl PublishGuard<'_> {
+    pub(crate) fn record_readiness(&mut self, notify: bool) {
+        if !notify {
+            return;
+        }
+        fence(Ordering::SeqCst);
+        if self
+            ._flush
+            .rt
+            .has_readiness_observers
+            .load(Ordering::Acquire)
+        {
+            let cutoff = self
+                ._flush
+                .rt
+                .next_readiness_observer_id
+                .load(Ordering::Acquire);
+            self._flush.extra_readiness = Some(match self._flush.extra_readiness {
+                Some((n, _)) => (n.saturating_add(1), cutoff),
+                None => (1, cutoff),
+            });
+        }
+    }
+}
+
+#[derive(Debug)]
+struct LivenessFlushGuard<'a>(&'a WorkerRuntime);
+
+impl Drop for LivenessFlushGuard<'_> {
+    fn drop(&mut self) {
+        if self.0.defer_lock_depth.fetch_sub(1, Ordering::AcqRel) == 1 {
+            fence(Ordering::SeqCst);
+            if self.0.has_pending_available_wakes.load(Ordering::Acquire) {
+                dispatch_available_wakes(self.0.take_pending_available_wakes());
+            }
+        }
+    }
 }
 
 #[must_use = "if unused the liveness lock will immediately unlock"]
 #[derive(Debug)]
 pub(crate) struct LivenessGuard<'a> {
     _guard: MutexGuard<'a, ()>,
+    _flush: LivenessFlushGuard<'a>,
     _defer: ReadinessNotifyDefer,
 }
 
@@ -763,6 +911,14 @@ const fn classify_published_state(code: u8) -> PublishedRouting {
         }
         _ => PublishedRouting::Other,
     }
+}
+
+/// Result of a summary-initiated due breaker probe on a [`BasicWorker`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DueBreakerProbe {
+    Superseded,
+    StillOpen,
+    Recovered,
 }
 
 /// Maximum expired open-breaker members probed synchronously in one request-path call.
@@ -1061,6 +1217,7 @@ impl AvailableAggregate {
             requeue.push_back(PendingAvailableWake {
                 waker: w,
                 aggs: WakeAggs::One(Arc::clone(self)),
+                retries: 0,
             });
         }
     }
@@ -1101,6 +1258,7 @@ impl AvailableAggregate {
             out.push(PendingAvailableWake {
                 waker,
                 aggs: WakeAggs::One(Arc::clone(self)),
+                retries: 0,
             });
         }
     }
@@ -1123,6 +1281,7 @@ impl AvailableAggregate {
             out.push(PendingAvailableWake {
                 waker,
                 aggs: WakeAggs::One(Arc::clone(self)),
+                retries: 0,
             });
         }
     }
@@ -1136,9 +1295,12 @@ impl AvailableAggregate {
     fn begin_writes(&self, n: usize) {
         let addr = std::ptr::from_ref(self).addr();
         let _ = LOCAL_AGG_EPOCH_STEPS.try_with(|c| {
-            let (tracked, steps) = c.get();
-            if tracked == addr {
-                c.set((tracked, steps.wrapping_add(1)));
+            if let Ok(mut steps) = c.try_borrow_mut() {
+                for (tracked, count) in steps.iter_mut() {
+                    if *tracked == addr {
+                        *count = count.wrapping_add(1);
+                    }
+                }
             }
         });
         self.seq.fetch_add(EPOCH_STEP + n as u64, Ordering::Relaxed);
@@ -1217,6 +1379,28 @@ impl AvailableAggregate {
     pub fn sequence_unchanged(&self, seq: u64) -> bool {
         fence(Ordering::Acquire);
         self.seq.load(Ordering::Relaxed) == seq
+    }
+}
+
+impl Drop for AvailableAggregate {
+    fn drop(&mut self) {
+        let wakes = std::mem::take(self.deferred_wakes.get_mut());
+        if wakes.is_empty() {
+            return;
+        }
+        let pending = wakes
+            .into_iter()
+            .filter_map(|w| w.upgrade())
+            .map(|waker| PendingAvailableWake {
+                waker,
+                aggs: WakeAggs::None,
+                retries: 0,
+            })
+            .collect::<Vec<_>>();
+        if !pending.is_empty() {
+            let mut defer = defer_available_wakes_with(true);
+            defer.push(pending);
+        }
     }
 }
 
@@ -1394,6 +1578,7 @@ impl PoolRoutingSummary {
             live.push(PendingAvailableWake {
                 waker,
                 aggs: aggs.clone(),
+                retries: 0,
             });
             true
         });
@@ -1717,11 +1902,10 @@ impl PoolRoutingSummary {
             let (alive, moved, worker) = match weak.upgrade() {
                 Some(worker) => {
                     if let Some(basic) = (&*worker as &dyn Any).downcast_ref::<BasicWorker>() {
-                        if basic.superseded.load(Ordering::Acquire) {
-                            (false, false, None)
-                        } else {
-                            let moved = basic.probe_due_breaker();
-                            (true, moved, track.then_some(worker))
+                        match basic.probe_due_breaker() {
+                            DueBreakerProbe::Superseded => (false, false, None),
+                            DueBreakerProbe::StillOpen => (true, false, track.then_some(worker)),
+                            DueBreakerProbe::Recovered => (true, true, track.then_some(worker)),
                         }
                     } else {
                         let moved = worker.circuit_breaker_can_execute();
@@ -2744,6 +2928,10 @@ pub struct WorkerRuntime {
     /// Held from the read of the facts to the last gauge write: racing publishes would otherwise
     /// leave two series at 1, or a stale code over a fresh one.
     publish_lock: Mutex<()>,
+    defer_lock_depth: AtomicUsize,
+    has_pending_available_wakes: AtomicBool,
+    pending_available_wakes: Mutex<Vec<PendingAvailableWake>>,
+    active_breaker: ArcSwapOption<CircuitBreaker>,
     /// Fast-path flag paired with `pending_summaries` so uncontended unlocks skip `ArcSwap::load`.
     has_pending_summaries: AtomicBool,
     routing_summaries: Mutex<RoutingSummaries>,
@@ -3431,6 +3619,10 @@ impl WorkerRuntime {
             published_state: AtomicU8::new(0),
             breaker_open_until_ms: AtomicU64::new(0),
             publish_lock: Mutex::new(()),
+            defer_lock_depth: AtomicUsize::new(0),
+            has_pending_available_wakes: AtomicBool::new(false),
+            pending_available_wakes: Mutex::new(Vec::new()),
+            active_breaker: ArcSwapOption::empty(),
             has_pending_summaries: AtomicBool::new(false),
             routing_summaries: Mutex::new(RoutingSummaries {
                 published_ready: Some(initial_status == WorkerStatus::Ready),
@@ -3795,8 +3987,52 @@ impl WorkerRuntime {
         }
     }
 
-    fn attach_routing_summary(&self, summary: &Arc<PoolRoutingSummary>) -> Option<(u8, u64)> {
+    pub(crate) fn set_active_breaker(&self, breaker: Arc<CircuitBreaker>) {
+        self.active_breaker.store(Some(breaker));
+    }
+
+    pub(crate) fn is_active_breaker(&self, breaker: &Arc<CircuitBreaker>) -> bool {
+        self.active_breaker
+            .load()
+            .as_ref()
+            .is_some_and(|active| Arc::ptr_eq(active, breaker))
+    }
+
+    fn take_pending_available_wakes(&self) -> Vec<PendingAvailableWake> {
+        let mut pending = self.pending_available_wakes.lock();
+        self.has_pending_available_wakes
+            .store(false, Ordering::Release);
+        std::mem::take(&mut *pending)
+    }
+
+    fn dispatch_or_defer_wakes(&self, wakes: Vec<PendingAvailableWake>) {
+        if wakes.is_empty() {
+            return;
+        }
         let mut defer = defer_available_wakes();
+        if defer.tls_active {
+            defer.push(wakes);
+            return;
+        }
+        drop(defer);
+        if self.defer_lock_depth.load(Ordering::Acquire) > 0 {
+            {
+                let mut pending = self.pending_available_wakes.lock();
+                pending.extend(wakes);
+                self.has_pending_available_wakes
+                    .store(true, Ordering::Release);
+            }
+            fence(Ordering::SeqCst);
+            if self.defer_lock_depth.load(Ordering::Acquire) == 0 {
+                let drained = self.take_pending_available_wakes();
+                dispatch_available_wakes(drained);
+            }
+            return;
+        }
+        dispatch_available_wakes(wakes);
+    }
+
+    fn attach_routing_summary(&self, summary: &Arc<PoolRoutingSummary>) -> Option<(u8, u64)> {
         if let Some(mut guard) = self.routing_summaries.try_lock() {
             let mut wakes = Vec::new();
             let replaced = guard.push(summary);
@@ -3804,10 +4040,9 @@ impl WorkerRuntime {
             let until = self.breaker_open_until_ms.load(Ordering::Relaxed);
             self.unlock_and_drain(guard, &mut wakes);
             drop(replaced);
-            defer.push(wakes);
+            self.dispatch_or_defer_wakes(wakes);
             return Some((classify_summary_bucket(code), until));
         }
-        drop(defer);
         self.attach_routing_summary_deferred(summary);
         None
     }
@@ -3815,7 +4050,6 @@ impl WorkerRuntime {
     #[cold]
     #[inline(never)]
     fn attach_routing_summary_deferred(&self, summary: &Arc<PoolRoutingSummary>) {
-        let mut defer = defer_available_wakes();
         summary.pending_init.fetch_add(1, Ordering::Relaxed);
         let observer = Arc::downgrade(summary);
         self.pending_summaries.rcu(|head| {
@@ -3831,7 +4065,7 @@ impl WorkerRuntime {
         if let Some(guard) = self.routing_summaries.try_lock() {
             let mut wakes = Vec::new();
             self.unlock_and_drain(guard, &mut wakes);
-            defer.push(wakes);
+            self.dispatch_or_defer_wakes(wakes);
         }
     }
 
@@ -3849,7 +4083,6 @@ impl WorkerRuntime {
         next_ready: Option<bool>,
         open_until_ms: Option<u64>,
     ) -> (u8, bool) {
-        let mut defer = defer_available_wakes();
         let mut wakes = Vec::new();
         let mut summaries = self.routing_summaries.lock();
         let previous = self.published_state.load(Ordering::Relaxed);
@@ -3870,7 +4103,7 @@ impl WorkerRuntime {
                 summaries.update_breaker_probe(rt_addr, next_until, &mut wakes);
             }
             self.unlock_and_drain(summaries, &mut wakes);
-            defer.push(wakes);
+            self.dispatch_or_defer_wakes(wakes);
             return (previous, readiness_changed);
         };
         if next_ready.is_none() && code & STALE_BIT != 0 {
@@ -3899,7 +4132,7 @@ impl WorkerRuntime {
         }
         PUBLISHED_WORD.0.fetch_add(1, Ordering::AcqRel);
         self.unlock_and_drain(summaries, &mut wakes);
-        defer.push(wakes);
+        self.dispatch_or_defer_wakes(wakes);
         let stale_marked = code & STALE_BIT != 0 && previous & STALE_BIT == 0;
         (previous, readiness_changed || stale_marked)
     }
@@ -4021,7 +4254,11 @@ impl WorkerRuntime {
     /// observer drops) outside the mutex.
     pub fn publish_lock(self: &Arc<Self>) -> PublishGuard<'_> {
         let _guard = self.publish_lock.lock();
-        let _flush = PublishFlushGuard(self);
+        self.defer_lock_depth.fetch_add(1, Ordering::AcqRel);
+        let _flush = PublishFlushGuard {
+            rt: self,
+            extra_readiness: None,
+        };
         let _defer = Self::defer_readiness_notifications();
         PublishGuard {
             _guard,
@@ -4038,8 +4275,14 @@ impl WorkerRuntime {
 
     pub(crate) fn liveness_lock(&self) -> LivenessGuard<'_> {
         let _guard = self.liveness_lock.lock();
+        self.defer_lock_depth.fetch_add(1, Ordering::AcqRel);
+        let _flush = LivenessFlushGuard(self);
         let _defer = Self::defer_readiness_notifications();
-        LivenessGuard { _guard, _defer }
+        LivenessGuard {
+            _guard,
+            _flush,
+            _defer,
+        }
     }
 
     fn advance_contact_epoch(&self) {
@@ -4727,6 +4970,7 @@ impl WorkerRuntime {
     }
 
     #[inline]
+    #[cfg(test)]
     pub(super) fn notify_or_defer_readiness(self: &Arc<Self>, count: usize) {
         if count == 0 {
             return;
@@ -4992,7 +5236,6 @@ impl WorkerRuntime {
     }
 
     fn touch_summaries(&self, delta: i8, detach: bool) {
-        let mut defer = defer_available_wakes();
         let mut wakes = Vec::new();
         let mut s = self.routing_summaries.lock();
         self.drain_pending(&mut s, &mut wakes);
@@ -5044,7 +5287,7 @@ impl WorkerRuntime {
             fence(Ordering::Release);
         }
         self.unlock_and_drain(s, &mut wakes);
-        defer.push(wakes);
+        self.dispatch_or_defer_wakes(wakes);
     }
 
     /// Every writer of a fact the published code reads (status, overload flag, stall, breaker)
@@ -7975,8 +8218,9 @@ pub(crate) mod tests {
             .as_any()
             .downcast_ref::<BasicWorker>()
             .expect("basic");
-        assert!(!basic_old.probe_due_breaker());
-        basic_old.publish_breaker_probe(&shared_rt, None);
+        assert_eq!(basic_old.probe_due_breaker(), DueBreakerProbe::Superseded);
+        let old_breaker = basic_old.circuit_breaker.load_full();
+        basic_old.publish_breaker_probe(&shared_rt, &old_breaker, None);
         assert_eq!(
             shared_rt.published_state() & STALE_BIT,
             0,
@@ -8191,5 +8435,342 @@ pub(crate) mod tests {
             "dropping pending summary flushes deferred waker while isolating its panic"
         );
         drop(hold_c);
+    }
+
+    #[test]
+    fn same_config_replacement_preserves_breaker_deadline_and_publishes_shared_recovery() {
+        use std::sync::atomic::AtomicUsize;
+
+        use crate::{
+            health::circuit_breaker::CircuitBreakerConfig, test_support::BasicWorkerBuilder,
+        };
+
+        #[derive(Debug, Default)]
+        struct CountReadiness(AtomicUsize);
+        impl WorkerReadinessObserver for CountReadiness {
+            fn on_readiness_changed(&self) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        // 1. Same-config replacement with an unexpired open breaker keeps the deadline tracked
+        // when a retained summary probes the superseded old handle.
+        let long_cb = CircuitBreakerConfig {
+            failure_threshold: 1,
+            success_threshold: 1,
+            timeout_duration: Duration::from_secs(60),
+            window_duration: Duration::from_secs(60),
+        };
+        let old_long: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("grpc://same-cb-long:30051")
+                .circuit_breaker_config(long_cb.clone())
+                .status(WorkerStatus::Ready)
+                .build(),
+        );
+        old_long.record_outcome(500);
+        let rt_long = old_long.runtime_state().expect("rt_long");
+        assert!(rt_long.is_published_breaker_open());
+        let summary_long =
+            PoolRoutingSummary::from_workers_gated(&[Arc::clone(&old_long)]).expect("gated");
+
+        let new_long: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("grpc://same-cb-long:30051")
+                .circuit_breaker_config(long_cb)
+                .status(WorkerStatus::Ready)
+                .build(),
+        );
+        let reg_long = crate::registry::WorkerRegistry::<crate::registry::RoutingSnapshot>::new();
+        let id_long = reg_long.register(Arc::clone(&old_long)).expect("register");
+        assert!(reg_long.replace(&id_long, Arc::clone(&new_long)));
+        // Force the tracked deadline due so probe_due_batch probes the superseded old handle.
+        {
+            let gated = summary_long.gates.as_ref().expect("gated");
+            let mut gates = gated.gates.lock();
+            let rt_addr = std::ptr::from_ref(rt_long.as_ref()).addr();
+            if let Some(entry) = gates.open_breaker_by_rt.get_mut(&rt_addr) {
+                let prev = entry.0;
+                entry.0 = 0;
+                gates.open_breakers.remove(&(prev, rt_addr));
+                gates.open_breakers.insert((0, rt_addr));
+            }
+            summary_long
+                .next_breaker_probe_ms
+                .store(0, Ordering::Release);
+        }
+        let _ = summary_long.probe_due_breakers(MAX_SYNC_BREAKER_PROBES);
+        let still_tracked = summary_long
+            .gates
+            .as_ref()
+            .expect("gated")
+            .gates
+            .lock()
+            .open_breaker_by_rt
+            .contains_key(&std::ptr::from_ref(rt_long.as_ref()).addr());
+        assert!(
+            still_tracked,
+            "same-config replacement must not drop live open-breaker deadline"
+        );
+        assert!(rt_long.is_published_breaker_open());
+
+        // 2. Probing a superseded old handle after a same-config replacement with an expired
+        // shared breaker publishes recovery and notifies readiness observers on the shared runtime.
+        let fast_cb = CircuitBreakerConfig {
+            failure_threshold: 1,
+            success_threshold: 1,
+            timeout_duration: Duration::ZERO,
+            window_duration: Duration::from_secs(60),
+        };
+        let old_fast: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("grpc://same-cb-fast:30052")
+                .circuit_breaker_config(fast_cb.clone())
+                .status(WorkerStatus::Ready)
+                .build(),
+        );
+        old_fast.record_outcome(500);
+        let rt_fast = old_fast.runtime_state().expect("rt_fast");
+        assert!(rt_fast.is_published_breaker_open());
+        let summary_fast =
+            PoolRoutingSummary::from_workers_gated(&[Arc::clone(&old_fast)]).expect("gated");
+
+        let new_fast: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("grpc://same-cb-fast:30052")
+                .circuit_breaker_config(fast_cb)
+                .status(WorkerStatus::Ready)
+                .build(),
+        );
+        let reg_fast = crate::registry::WorkerRegistry::<crate::registry::RoutingSnapshot>::new();
+        let id_fast = reg_fast.register(Arc::clone(&old_fast)).expect("register");
+        assert!(reg_fast.replace(&id_fast, Arc::clone(&new_fast)));
+        let obs = Arc::new(CountReadiness::default());
+        let _reg = rt_fast.register_readiness_observer(Arc::<CountReadiness>::clone(&obs));
+        assert_eq!(
+            summary_fast.probe_due_breakers(MAX_SYNC_BREAKER_PROBES),
+            BreakerProbeOutcome::Drained
+        );
+        assert_eq!(
+            rt_fast.published_routing(),
+            PublishedRouting::Available,
+            "shared breaker recovery through superseded handle must publish Available"
+        );
+        assert_eq!(
+            rt_fast.published_state() & STALE_BIT,
+            0,
+            "shared breaker recovery must not mark runtime stale"
+        );
+        assert_eq!(
+            obs.0.load(Ordering::SeqCst),
+            1,
+            "readiness observer must be notified of shared breaker recovery"
+        );
+    }
+
+    #[test]
+    fn dropping_pending_aggregate_transfers_skipped_summary_wakes() {
+        #[derive(Debug, Default)]
+        struct CountWaker(AtomicUsize);
+        impl AvailableWaker for CountWaker {
+            fn wake_available(&self) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        let rt_a = Arc::new(WorkerRuntime::new(
+            "grpc://agg-a:30053",
+            WorkerStatus::Ready,
+        ));
+        rt_a.update_published_state_raw(|_| Some(AVAILABLE_CODE), Some(true));
+        let rt_b = Arc::new(WorkerRuntime::new(
+            "grpc://agg-b:30054",
+            WorkerStatus::NotReady,
+        ));
+        rt_b.update_published_state_raw(|_| Some(PENDING_CODE), Some(false));
+
+        let agg = Arc::new(AvailableAggregate::default());
+        let hold_a = rt_a.lock_routing_summaries_for_test();
+        let sum_a = PoolRoutingSummary::new_empty(
+            1,
+            DecodeMembers::from_workers(&[]),
+            true,
+            Box::default(),
+        );
+        let mut init_a = [0usize; SUMMARY_BUCKETS];
+        if let Some((state, _)) = rt_a.attach_routing_summary(&sum_a) {
+            init_a[state as usize] += 1;
+        }
+        sum_a.finish_initial(init_a, &[]);
+        assert!(sum_a.set_available_gate(&agg, 1, true));
+        assert!(agg.try_read_with_sequence().is_none());
+
+        let sum_b = PoolRoutingSummary::new_empty(
+            1,
+            DecodeMembers::from_workers(&[]),
+            true,
+            Box::default(),
+        );
+        let mut init_b = [0usize; SUMMARY_BUCKETS];
+        if let Some((state, _)) = rt_b.attach_routing_summary(&sum_b) {
+            init_b[state as usize] += 1;
+        }
+        sum_b.finish_initial(init_b, &[]);
+        assert!(sum_b.set_available_gate(&agg, 2, true));
+
+        let waker = Arc::new(CountWaker::default());
+        let dyn_waker: Arc<dyn AvailableWaker> = Arc::<CountWaker>::clone(&waker);
+        assert!(sum_b.add_available_waker(&dyn_waker));
+
+        // B becomes available while A's attachment keeps `agg` unreadable; B's wake parks on `agg`.
+        rt_b.update_published_state_raw(|_| Some(AVAILABLE_CODE), Some(true));
+        assert_eq!(waker.0.load(Ordering::SeqCst), 0);
+
+        // Dropping the unrelated aggregate must deliver B's parked listener instead of losing it.
+        drop(agg);
+        assert_eq!(
+            waker.0.load(Ordering::SeqCst),
+            1,
+            "dropping pending aggregate must deliver parked summary wakes"
+        );
+        drop(hold_a);
+    }
+
+    #[test]
+    fn overlapping_mutations_across_ten_listeners_never_drop_wakes() {
+        #[derive(Debug)]
+        struct MutateOnceWaker {
+            rt_other: Arc<WorkerRuntime>,
+            agg: Arc<AvailableAggregate>,
+            injected: AtomicBool,
+            clean_reads: AtomicUsize,
+        }
+        impl AvailableWaker for MutateOnceWaker {
+            fn wake_available(&self) {
+                if !self.injected.swap(true, Ordering::SeqCst) {
+                    let rt = Arc::clone(&self.rt_other);
+                    thread::spawn(move || {
+                        let _g = rt.begin_routing_mutation();
+                    })
+                    .join()
+                    .expect("join mutator");
+                    return;
+                }
+                if self.agg.try_read_with_sequence().is_some() {
+                    self.clean_reads.fetch_add(1, Ordering::SeqCst);
+                }
+            }
+        }
+
+        let rt_a = Arc::new(WorkerRuntime::new(
+            "grpc://ten-a:30055",
+            WorkerStatus::NotReady,
+        ));
+        rt_a.update_published_state_raw(|_| Some(PENDING_CODE), Some(false));
+        let rt_b = Arc::new(WorkerRuntime::new(
+            "grpc://ten-b:30056",
+            WorkerStatus::Ready,
+        ));
+        rt_b.update_published_state_raw(|_| Some(AVAILABLE_CODE), Some(true));
+
+        let make = |rt: &Arc<WorkerRuntime>| {
+            let sum = PoolRoutingSummary::new_empty(
+                1,
+                DecodeMembers::from_workers(&[]),
+                true,
+                Box::default(),
+            );
+            let mut init = [0usize; SUMMARY_BUCKETS];
+            if let Some((state, _)) = rt.attach_routing_summary(&sum) {
+                init[state as usize] += 1;
+            }
+            sum.finish_initial(init, &[]);
+            sum
+        };
+        let sum_a = make(&rt_a);
+        let sum_b = make(&rt_b);
+        let agg = Arc::new(AvailableAggregate::default());
+        assert!(sum_a.set_available_gate(&agg, 1, true));
+        assert!(sum_b.set_available_gate(&agg, 2, true));
+
+        let wakers: Vec<Arc<MutateOnceWaker>> = (0..10)
+            .map(|_| {
+                let w = Arc::new(MutateOnceWaker {
+                    rt_other: Arc::clone(&rt_b),
+                    agg: Arc::clone(&agg),
+                    injected: AtomicBool::new(false),
+                    clean_reads: AtomicUsize::new(0),
+                });
+                let dyn_w: Arc<dyn AvailableWaker> = Arc::<MutateOnceWaker>::clone(&w);
+                assert!(sum_a.add_available_waker(&dyn_w));
+                w
+            })
+            .collect();
+
+        rt_a.update_published_state_raw(|_| Some(AVAILABLE_CODE), Some(true));
+        for (idx, w) in wakers.iter().enumerate() {
+            assert_eq!(
+                w.clean_reads.load(Ordering::SeqCst),
+                1,
+                "listener {idx} missed its post-mutation wake"
+            );
+        }
+    }
+
+    #[test]
+    fn tls_teardown_publish_guard_dispatches_wakes_after_unlocking_publish_lock() {
+        use std::sync::mpsc;
+
+        use crate::test_support::BasicWorkerBuilder;
+
+        #[derive(Debug)]
+        struct RelockPublishWaker {
+            rt: Arc<WorkerRuntime>,
+            hits: Arc<AtomicUsize>,
+        }
+        impl AvailableWaker for RelockPublishWaker {
+            fn wake_available(&self) {
+                let _publish = self.rt.publish_lock();
+                self.hits.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        let worker = Arc::new(
+            BasicWorkerBuilder::new("grpc://tls-pub:30057")
+                .status(WorkerStatus::NotReady)
+                .build(),
+        );
+        let rt = worker.runtime_state().expect("rt");
+        let summary = PoolRoutingSummary::from_workers_gated(&[Arc::clone(&worker) as _])
+            .expect("gated summary");
+        let hits = Arc::new(AtomicUsize::new(0));
+        let waker = Arc::new(RelockPublishWaker {
+            rt: Arc::clone(&rt),
+            hits: Arc::clone(&hits),
+        });
+        let dyn_waker: Arc<dyn AvailableWaker> = Arc::<RelockPublishWaker>::clone(&waker);
+        assert!(summary.add_available_waker(&dyn_waker));
+
+        let (done_tx, done_rx) = mpsc::channel();
+        let worker_bg = Arc::clone(&worker);
+        let handle = thread::spawn(move || {
+            struct OnExit(Option<(Arc<BasicWorker>, mpsc::Sender<()>)>);
+            impl Drop for OnExit {
+                fn drop(&mut self) {
+                    if let Some((w, tx)) = self.0.take() {
+                        w.set_status(WorkerStatus::Ready);
+                        let _ = tx.send(());
+                    }
+                }
+            }
+            thread_local! {
+                static EXIT_TRIGGER: RefCell<Option<OnExit>> = const { RefCell::new(None) };
+            }
+            EXIT_TRIGGER.with(|slot| *slot.borrow_mut() = Some(OnExit(Some((worker_bg, done_tx)))));
+            // Touch `DEFERRED_AVAILABLE_WAKES` AFTER `EXIT_TRIGGER` so LIFO teardown destroys it first.
+            drop(defer_available_wakes());
+        });
+
+        done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("TLS-teardown PublishGuard wake must not deadlock on publish_lock");
+        handle.join().expect("join teardown thread");
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
     }
 }

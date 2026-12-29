@@ -564,6 +564,12 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
             None
         };
 
+        let circuit_breaker = Arc::new(CircuitBreaker::with_config_and_label(
+            self.circuit_breaker_config,
+            metadata.spec.url.clone(),
+        ));
+        runtime.set_active_breaker(Arc::clone(&circuit_breaker));
+
         BasicWorker {
             grpc_dial: Default::default(),
             key_check: self.key_check,
@@ -574,10 +580,7 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
             kv_engine_id_unconfirmed: Arc::new(AtomicBool::new(false)),
             runtime: ArcSwap::from(runtime),
             engine_activity,
-            circuit_breaker: ArcSwap::from_pointee(CircuitBreaker::with_config_and_label(
-                self.circuit_breaker_config,
-                metadata.spec.url.clone(),
-            )),
+            circuit_breaker: ArcSwap::from(circuit_breaker),
             prepared_input: PreparedInputCapability::of(&metadata.spec.labels).map(Arc::new),
             native_realtime_capabilities,
             metadata,

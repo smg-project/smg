@@ -1446,34 +1446,40 @@ impl BasicWorker {
         state
     }
 
-    /// Probe an expired open circuit breaker on behalf of a [`PoolRoutingSummary`], revalidating
-    /// ownership under `publish_lock` so an in-flight probe on a superseded worker never marks a
-    /// replacement's shared runtime stale.
-    pub(crate) fn probe_due_breaker(&self) -> bool {
-        if self.superseded.load(Ordering::Acquire) {
-            return false;
-        }
+    /// Probe an expired open circuit breaker on behalf of a [`PoolRoutingSummary`].
+    ///
+    /// Revalidates breaker ownership against `rt.is_active_breaker` under `publish_lock`: a
+    /// same-config replacement shares the live breaker and still publishes recovery, while a
+    /// different-config replacement leaves the old handle superseded without marking `STALE_BIT`.
+    pub(crate) fn probe_due_breaker(&self) -> crate::runtime::DueBreakerProbe {
+        use crate::runtime::DueBreakerProbe;
+
         let rt = self.runtime.load();
-        let breaker = self.circuit_breaker.load();
+        let breaker = self.circuit_breaker.load_full();
+        if self.superseded.load(Ordering::Acquire) && !rt.is_active_breaker(&breaker) {
+            return DueBreakerProbe::Superseded;
+        }
         if breaker.peek_state() != CircuitState::Open {
-            drop(breaker);
             if rt.published_state() & BREAKER_OPEN_BIT != 0 {
-                self.publish_breaker_probe(&rt, None);
+                self.publish_breaker_probe(&rt, &breaker, None);
             }
-            return true;
+            return DueBreakerProbe::Recovered;
         }
         let g = breaker
             .open_window_left()
             .is_none()
             .then(|| self.begin_routing_mutation());
         let (state, transitioned) = breaker.state_with_transition();
-        drop(breaker);
         if transitioned
             || (state != CircuitState::Open && rt.published_state() & BREAKER_OPEN_BIT != 0)
         {
-            self.publish_breaker_probe(&rt, g);
+            self.publish_breaker_probe(&rt, &breaker, g);
         }
-        state != CircuitState::Open
+        if state == CircuitState::Open {
+            DueBreakerProbe::StillOpen
+        } else {
+            DueBreakerProbe::Recovered
+        }
     }
 
     // Kept out of line so `routing_state` and `is_available` do not spill registers on the
@@ -1486,18 +1492,18 @@ impl BasicWorker {
     pub(crate) fn publish_breaker_probe(
         &self,
         rt: &Arc<WorkerRuntime>,
+        breaker: &Arc<CircuitBreaker>,
         in_flight: Option<crate::runtime::RoutingMutationGuard>,
     ) {
         let _defer = WorkerRuntime::defer_readiness_notifications();
-        let notify = {
-            let _publish = rt.publish_lock();
-            if self.superseded.load(Ordering::Acquire) {
-                false
-            } else {
-                self.publish_state_locked(rt, false)
-            }
+        let mut publish = rt.publish_lock();
+        let notify = if !self.superseded.load(Ordering::Acquire) || rt.is_active_breaker(breaker) {
+            self.publish_state_for_breaker_locked(rt, breaker, false)
+        } else {
+            false
         };
-        rt.notify_or_defer_readiness(usize::from(notify));
+        publish.record_readiness(notify);
+        drop(publish);
         drop(in_flight);
     }
 
@@ -1510,11 +1516,10 @@ impl BasicWorker {
         in_flight: Option<crate::runtime::RoutingMutationGuard>,
     ) {
         let _defer = WorkerRuntime::defer_readiness_notifications();
-        let notify = {
-            let _publish = rt.publish_lock();
-            self.publish_state_locked(rt, forget_previous)
-        };
-        rt.notify_or_defer_readiness(usize::from(notify));
+        let mut publish = rt.publish_lock();
+        let notify = self.publish_state_locked(rt, forget_previous);
+        publish.record_readiness(notify);
+        drop(publish);
         drop(in_flight);
     }
 
@@ -1524,11 +1529,21 @@ impl BasicWorker {
                 .update_published_state_raw(|p| (p & STALE_BIT == 0).then_some(p | STALE_BIT), None)
                 .1;
         }
+        let breaker = self.circuit_breaker.load();
+        self.publish_state_for_breaker_locked(rt, &breaker, forget_previous)
+    }
+
+    fn publish_state_for_breaker_locked(
+        &self,
+        rt: &WorkerRuntime,
+        breaker: &CircuitBreaker,
+        forget_previous: bool,
+    ) -> bool {
         if forget_previous {
             let _ = rt.update_published_state_raw(|p| (p != 0).then_some(0), None);
         }
         let (status, stall) = (rt.status(), rt.stall_reason());
-        let open_until_ms = self.circuit_breaker.load().open_until_ms();
+        let open_until_ms = breaker.open_until_ms();
         let circuit_open = open_until_ms.is_some();
         let index = routing_state_series(status, rt.is_overloaded(), stall, circuit_open);
         let series = index as u8 + 1;
@@ -1662,13 +1677,18 @@ impl BasicWorker {
         }
         self.runtime.store(Arc::clone(&shared_runtime));
 
-        let existing_cb = self.circuit_breaker.load();
+        let existing_cb = self.circuit_breaker.load_full();
         let other_cb = other.circuit_breaker.load_full();
         if other_cb.config() == existing_cb.config() {
-            self.circuit_breaker.store(other_cb);
+            self.circuit_breaker.store(Arc::clone(&other_cb));
+            shared_runtime.set_active_breaker(other_cb);
         } else {
-            other.superseded.store(true, Ordering::Release);
-            self.runtime.load().invalidate_routing_summaries();
+            {
+                let _publish = shared_runtime.publish_lock();
+                other.superseded.store(true, Ordering::Release);
+                shared_runtime.set_active_breaker(existing_cb);
+            }
+            shared_runtime.invalidate_routing_summaries();
         }
         self.publish_state();
 

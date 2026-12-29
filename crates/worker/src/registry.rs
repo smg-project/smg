@@ -1174,7 +1174,7 @@ impl<G: Generation> WorkerRegistry<G> {
     /// The model's generation, an alias looked up as its canonical model; `None` for a model no
     /// worker serves.
     pub fn model_generation(&self, model_id: &str) -> Option<Arc<G>> {
-        self.resolve_model_generation(model_id)
+        self.resolve_model_generation_arc(model_id)
             .map(|(_, generation)| generation)
     }
 
@@ -1186,11 +1186,17 @@ impl<G: Generation> WorkerRegistry<G> {
     ) -> Option<(std::borrow::Cow<'a, str>, Arc<G>)> {
         use std::borrow::Cow;
 
+        let (canonical, generation) = self.resolve_model_generation_arc(model_id)?;
+        let key = canonical.map_or(Cow::Borrowed(model_id), |id| Cow::Owned(id.to_string()));
+        Some((key, generation))
+    }
+
+    fn resolve_model_generation_arc(&self, model_id: &str) -> Option<(Option<Arc<str>>, Arc<G>)> {
         // Bind the clone via a `let` so the shard `Ref` drops at the end of the statement: what a
         // host builds from the value must not run under the shard read guard.
         let snapshot = self.canonical_model_generation(model_id);
         if let Some(snapshot) = snapshot {
-            return Some((Cow::Borrowed(model_id), snapshot));
+            return Some((None, snapshot));
         }
         let mut prev: Option<Arc<str>> = None;
         for _ in 0..2 {
@@ -1200,20 +1206,17 @@ impl<G: Generation> WorkerRegistry<G> {
                         .is_some()
                         .then(|| self.canonical_model_generation(model_id))
                         .flatten()
-                        .map(|snapshot| (Cow::Borrowed(model_id), snapshot));
+                        .map(|snapshot| (None, snapshot));
                 };
                 #[cfg(test)]
                 self.pause_at_hook(|h| &mut h.after_alias_resolve);
                 if let Some(pinned) = &resolved.pinned {
-                    return Some((
-                        Cow::Owned(resolved.canonical_id.to_string()),
-                        Arc::clone(pinned),
-                    ));
+                    return Some((Some(Arc::clone(&resolved.canonical_id)), Arc::clone(pinned)));
                 }
                 if let Some(snapshot) =
                     self.canonical_model_generation(resolved.canonical_id.as_ref())
                 {
-                    return Some((Cow::Owned(resolved.canonical_id.to_string()), snapshot));
+                    return Some((Some(Arc::clone(&resolved.canonical_id)), snapshot));
                 }
                 Arc::clone(&resolved.canonical_id)
             };
