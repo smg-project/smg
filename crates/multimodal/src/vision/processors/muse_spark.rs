@@ -2867,13 +2867,30 @@ mod tests {
             );
             assert_same_bytes(&got, &want_17, &format!("p17_heap tasks={tasks}"));
         }
+        let img_17_split = synth_pattern(442, 442, 43);
+        let want_17_split = proc_17
+            .preprocess(&[&img_17_split])
+            .unwrap()
+            .encoder_input
+            .write_as(EncoderDtype::BFloat16);
+        assert!(
+            want_17_split.len() >= execution::PARALLEL_MIN_BYTES,
+            "patch-17 preprocess_wire case must reach the split floor: {}",
+            want_17_split.len()
+        );
+        let one_pass_before = one_pass_wire_probe::count();
         let wire_17 = proc_17
-            .preprocess_wire(&[&img_17], EncoderDtype::BFloat16)
+            .preprocess_wire(&[&img_17_split], EncoderDtype::BFloat16)
             .unwrap()
             .unwrap()
             .encoder_input
             .write_as(EncoderDtype::BFloat16);
-        assert_same_bytes(&wire_17, &want_17, "p17_heap preprocess_wire");
+        assert_eq!(
+            one_pass_wire_probe::count() - one_pass_before,
+            1,
+            "p17_heap preprocess_wire: one-pass road"
+        );
+        assert_same_bytes(&wire_17, &want_17_split, "p17_heap preprocess_wire");
     }
 
     #[cfg(debug_assertions)]
