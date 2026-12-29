@@ -108,6 +108,17 @@ impl Admitted {
         (false, 0)
     }
 
+    /// Where a signal has expired, leaves the wake owed behind the next [`Self::refresh`] or the
+    /// check that runs while a ticket waits: the end of a request restates no worker.
+    pub(crate) fn leaves_owed(&self, clock: &DecisionClock, now: Instant) -> bool {
+        let through = self.valid_through.load(Acquire);
+        let expired = through != u64::MAX && (through == 0 || clock.micros(now) > through);
+        if expired {
+            self.owes.0.store(true, SeqCst);
+        }
+        expired
+    }
+
     #[cold]
     #[inline(never)]
     fn refresh_due(&self, clock: &DecisionClock, now: Instant, at: u64) -> (bool, u64) {

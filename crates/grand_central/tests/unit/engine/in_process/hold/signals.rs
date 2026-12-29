@@ -132,20 +132,24 @@ async fn a_decode_workers_recovery_hands_out_no_turn_on_a_prefill_value_that_age
     );
 }
 
-#[tokio::test(start_paused = true)]
-async fn a_request_that_ends_hands_out_no_turn_on_a_capacity_that_aged_out() {
+/// Each worker takes as many requests as its `held` states, for 10 s behind its sample.
+fn sized_by_a_signal(queue_size: u16) -> PolicySpec {
     let load_limits = json!({
         "single": [{ "limit": "signal.held", "metrics": [{ "name": "sent.requests" }] }],
     });
     // `place` reads the real clock: seconds, so that a slow machine ages nothing out.
-    let queues = json!([{ "priority": -1, "size": 1, "timeout_ms": 60_000 }]);
-    let mut document = declaring(queued(
-        holding(stock("round_robin"), 1, load_limits, 1),
-        queues,
-    ));
+    let queues = json!([{ "priority": -1, "size": queue_size, "timeout_ms": 60_000 }]);
+    let limited = holding(stock("round_robin"), 1, load_limits, queue_size);
+    let mut document = declaring(queued(limited, queues));
     let signal = json!({ "unit": "tokens", "max_age_ms": 10_000 });
     let signal = serde_json::from_value(signal).expect("a well-formed signal");
     document.signals.insert("held".to_owned(), signal);
+    document
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_request_that_ends_hands_out_no_turn_on_a_capacity_that_aged_out() {
+    let document = sized_by_a_signal(1);
     for (age, fresh) in [(9, true), (11, false)] {
         let engine = hosted(&document);
         let members = PublishedList::new(pool(1));
@@ -163,8 +167,58 @@ async fn a_request_that_ends_hands_out_no_turn_on_a_capacity_that_aged_out() {
         tokio::time::advance(Duration::from_secs(age)).await;
         drop(running);
         assert_eq!(turned(), fresh, "a capacity {age} s old, valid for 10 s");
+        engine.recheck();
+        assert_eq!(turned(), fresh, "the check reads the same age");
         publish_reports(engine, &stating(&[1.0]));
         assert!(turned(), "the next report states the capacity again");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_wake_behind_another_workers_expired_signal_comes_with_the_next_request_or_check() {
+    let document = sized_by_a_signal(2);
+    for by_request in [true, false] {
+        let engine = hosted(&document);
+        let list = pool(2);
+        let members = PublishedList::new(Arc::clone(&list));
+        let place = || {
+            let request = request(-100, 0, None, WorkerLists::Single(members.lent()));
+            engine.place(&request)
+        };
+        let mut reports = stating(&[1.0, 1.0]);
+        let older = reports.get_mut(&url(0)).expect("the first worker's report");
+        for value in &mut older.loads[0].values {
+            value.age_ms = Some(5_000);
+        }
+        publish_reports(engine, &reports);
+        let mut running = [(); 2].map(|()| {
+            let mut placed = place().expect("each worker states room for one request");
+            placed.sent(Side::Single);
+            placed
+        });
+        running.sort_by_key(|placed| placed.worker.url() != list[0].url());
+        let [on_expired, on_fresh] = running;
+        let Err(Unplaced::Held(ticket)) = place() else {
+            panic!("both places are taken");
+        };
+        let turned = || engine.tickets.turned_for(ticket.id, MODEL, FIRST);
+        tokio::time::advance(Duration::from_secs(7)).await;
+        drop(on_fresh);
+        assert!(!turned(), "the first worker's signal has expired");
+        if by_request {
+            let mut next = stated();
+            next.facts.priority = -100;
+            let now = tokio::time::Instant::now().into_std();
+            let asks = Asks::of(next, Some(&members));
+            let _answer = engine.decide_at(&asks, || now);
+        } else {
+            engine.recheck();
+        }
+        assert!(
+            turned(),
+            "by a request {by_request}: the second worker has room"
+        );
+        drop(on_expired);
     }
 }
 

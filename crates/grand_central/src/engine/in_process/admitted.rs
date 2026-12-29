@@ -1227,13 +1227,11 @@ impl InProcess {
     #[inline(never)]
     fn woken(&self, document: &InForce) {
         let now = tokio::time::Instant::now().into_std();
-        let engine = document.spec.engine();
-        if let Some(admitted) = engine.admitted() {
-            // A worker that reopens here needs no wake of its own: the one below reads every order.
-            let (_, faults) = admitted.refresh(&self.clock, now);
-            self.note_upkeep(faults);
+        let admitted = document.spec.engine().admitted();
+        if admitted.is_some_and(|admitted| admitted.leaves_owed(&self.clock, now)) {
+            return;
         }
-        pair::keeping_turns(engine, || self.tickets.woken(document, now));
+        pair::keeping_turns(document.spec.engine(), || self.tickets.woken(document, now));
     }
 
     #[cold]
