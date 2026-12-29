@@ -950,6 +950,7 @@ fn found_where_the_thought_is_the_models(
             open,
             false,
             closed,
+            false,
             start,
             TagVocabulary::Current,
             &templates(),
@@ -1457,6 +1458,7 @@ fn an_always_worker_takes_the_tables_tag_for_the_calls_auto_allows() {
         false,
         false,
         false,
+        false,
         symphony::GrammarStart::Unknown,
         TagVocabulary::Current,
         &templates(),
@@ -1484,6 +1486,7 @@ fn an_always_worker_takes_the_tables_tag_for_the_calls_auto_allows() {
         false,
         false,
         false,
+        false,
         symphony::GrammarStart::Unknown,
         TagVocabulary::Current,
         &templates()
@@ -1494,6 +1497,7 @@ fn an_always_worker_takes_the_tables_tag_for_the_calls_auto_allows() {
         &ModelNames::default(),
         Asks::Chat(&request(json!({"tool_choice": "none"}))),
         &tools(),
+        false,
         false,
         false,
         false,
@@ -1523,6 +1527,7 @@ fn an_always_worker_takes_the_tables_tag_for_the_calls_auto_allows() {
                 false,
                 false,
                 false,
+                false,
                 symphony::GrammarStart::Unknown,
                 TagVocabulary::Current,
                 &templates()
@@ -1548,6 +1553,7 @@ fn an_always_worker_takes_the_tables_tag_for_the_calls_auto_allows() {
             false,
             false,
             false,
+            false,
             symphony::GrammarStart::Unknown,
             TagVocabulary::Current,
             &templates()
@@ -1559,6 +1565,7 @@ fn an_always_worker_takes_the_tables_tag_for_the_calls_auto_allows() {
         &ModelNames::default(),
         Asks::for_messages(&messages_auto, true),
         &tools,
+        false,
         false,
         false,
         false,
@@ -1576,6 +1583,7 @@ fn an_always_worker_takes_the_tables_tag_for_the_calls_auto_allows() {
         &ModelNames::default(),
         Asks::for_messages(&messages_any, false),
         &tools,
+        false,
         false,
         false,
         false,
@@ -1826,6 +1834,7 @@ fn the_decision_says_when_its_constraint_starts_at_the_first_token() {
         reasoning_open: true,
         model_opens_thought: false,
         thought_closed: false,
+        only_strict: false,
         templates: Arc::clone(&templates),
     };
     let decided = |policy, start, turn: Option<ToolConstraint>| {
@@ -1834,6 +1843,7 @@ fn the_decision_says_when_its_constraint_starts_at_the_first_token() {
                 policy,
                 start,
                 vocabulary: TagVocabulary::Current,
+                strict_tools: false,
             },
             Ok(Prepared::None),
             || Ok(turn),
@@ -1865,6 +1875,7 @@ fn the_decision_says_when_its_constraint_starts_at_the_first_token() {
                     policy: Requested,
                     start,
                     vocabulary: TagVocabulary::Current,
+                    strict_tools: false,
                 },
                 Ok(Prepared::Constraint {
                     constraint: ToolConstraint::StructuralTag("prepared".to_string()),
@@ -1903,6 +1914,7 @@ fn the_selected_workers_policy_decides_once() {
         reasoning_open: true,
         model_opens_thought: false,
         thought_closed: false,
+        only_strict: false,
         templates: Arc::clone(&templates),
     };
     let decide = |policy,
@@ -1915,6 +1927,7 @@ fn the_selected_workers_policy_decides_once() {
                 policy,
                 start,
                 vocabulary: TagVocabulary::Current,
+                strict_tools: false,
             },
             prepared,
             || {
@@ -2051,6 +2064,7 @@ fn the_selected_workers_policy_decides_once() {
             policy: Always,
             start: AfterReasoning,
             vocabulary: TagVocabulary::Current,
+            strict_tools: false,
         },
         Ok(Prepared::None),
         || Ok(None),
@@ -2062,6 +2076,7 @@ fn the_selected_workers_policy_decides_once() {
             reasoning_open: true,
             model_opens_thought: false,
             thought_closed: false,
+            only_strict: false,
             templates: Arc::clone(&templates),
         },
     )
@@ -2110,6 +2125,7 @@ fn a_json_answers_tag_derives_for_the_selected_worker_and_the_worker_a_retry_tak
                 policy: ConstrainedDecoding::Requested,
                 start,
                 vocabulary: TagVocabulary::Current,
+                strict_tools: false,
             },
             Ok(Prepared::Answer(Arc::clone(&answer))),
             || panic!("requested: the whole turn is not asked"),
@@ -2215,6 +2231,7 @@ fn the_auto_tag_derives_again_for_the_start_of_the_worker_a_retry_takes() {
             reasoning_open: true,
             model_opens_thought: false,
             thought_closed: false,
+            only_strict: false,
             templates: Arc::clone(&templates),
         },
         AutoTag {
@@ -2230,6 +2247,7 @@ fn the_auto_tag_derives_again_for_the_start_of_the_worker_a_retry_takes() {
             reasoning_open: true,
             model_opens_thought: false,
             thought_closed: false,
+            only_strict: false,
             templates: Arc::clone(&templates),
         },
     ];
@@ -2243,6 +2261,7 @@ fn the_auto_tag_derives_again_for_the_start_of_the_worker_a_retry_takes() {
                     true,
                     false,
                     false,
+                    false,
                     start,
                     TagVocabulary::Current,
                     &templates,
@@ -2252,6 +2271,7 @@ fn the_auto_tag_derives_again_for_the_start_of_the_worker_a_retry_takes() {
                     Asks::for_messages(&messages, false),
                     &tools(),
                     true,
+                    false,
                     false,
                     false,
                     start,
@@ -2289,6 +2309,7 @@ fn the_auto_tag_derives_again_for_the_start_of_the_worker_a_retry_takes() {
         reasoning_open: true,
         model_opens_thought: false,
         thought_closed: false,
+        only_strict: false,
         templates,
     };
     for start in [Unknown, AfterReasoning, FirstToken] {
@@ -2608,6 +2629,7 @@ fn a_worker_of_the_older_vocabulary_gets_its_tags_without_the_newer_nodes() {
                 false,
                 false,
                 false,
+                false,
                 symphony::GrammarStart::Unknown,
                 vocabulary,
                 &templates(),
@@ -2650,6 +2672,7 @@ fn the_older_registrys_constraint_is_not_the_tables() {
                 policy: Requested,
                 start: Unknown,
                 vocabulary: TagVocabulary::Current,
+                strict_tools: false,
             },
             Ok(Prepared::from(Some(constraint.clone()))),
             || panic!("requested: the whole turn is not asked"),
