@@ -530,6 +530,10 @@ impl Cell {
                 controller.as_ref().is_some_and(|c| c.dial.is_some()),
                 "`controller.dial`",
             ),
+            (
+                controller.is_some() && self.workers.iter().any(Worker::is_provider),
+                "`workers[].provider` under `controller`",
+            ),
         ]);
         if let Some(word) = unsupported {
             return Err(not_supported_yet(word));

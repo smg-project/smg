@@ -125,47 +125,12 @@ impl KimiXtml {
     }
 }
 
-const OPEN_TOKEN: &str = "<|open|>";
-const CLOSE_TOKEN: &str = "<|close|>";
-const SEP_TOKEN: &str = "<|sep|>";
-const END_OF_MSG_TOKEN: &str = "<|end_of_msg|>";
+pub(super) const OPEN_TOKEN: &str = "<|open|>";
+pub(super) const CLOSE_TOKEN: &str = "<|close|>";
+pub(super) const SEP_TOKEN: &str = "<|sep|>";
+pub(super) const END_OF_MSG_TOKEN: &str = "<|end_of_msg|>";
 /// The gateway's per-image anchor (`KimiK3VisionSpec::placeholder_token`).
-const MEDIA_ANCHOR: &str = "<|media_pad|>";
-
-mod static_attr {
-    /// A `'static` XTML attribute value with no `&` or `"`: `static_attr!` checks
-    /// this at compile time, while [`StaticAttr::new`] asserts when called directly.
-    #[derive(Clone, Copy)]
-    pub(super) struct StaticAttr(&'static str);
-
-    impl StaticAttr {
-        pub(super) const fn new(s: &'static str) -> Self {
-            let bytes = s.as_bytes();
-            let mut i = 0;
-            while i < bytes.len() {
-                assert!(
-                    bytes[i] != b'&' && bytes[i] != b'"',
-                    "static attr must not contain '&' or '\"'"
-                );
-                i += 1;
-            }
-            Self(s)
-        }
-
-        #[inline]
-        pub(super) const fn as_str(self) -> &'static str {
-            self.0
-        }
-    }
-}
-
-use static_attr::StaticAttr;
-
-macro_rules! static_attr {
-    ($s:expr) => {
-        const { StaticAttr::new($s) }
-    };
-}
+pub(super) const MEDIA_ANCHOR: &str = "<|media_pad|>";
 
 use super::k3_tags::{self, StaticTag};
 
@@ -239,6 +204,104 @@ impl std::ops::Deref for PendingIds {
     }
 }
 
+/// Cold-path fallible initializer (`OnceLock::get_or_try_init` is unstable on
+/// `1.100.0`): one `Mutex<()>` serializes slot fills and stores on `Ok` only;
+/// `PoisonError::into_inner` is safe since the lock guards only ordering.
+#[cold]
+#[inline(never)]
+fn fill_once_slot<'a>(
+    lock: &Mutex<()>,
+    slot: &'a OnceLock<Box<[u32]>>,
+    encode: impl FnOnce() -> Result<Vec<u32>>,
+) -> Result<(&'a [u32], bool)> {
+    let _guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(ids) = slot.get() {
+        return Ok((ids, false));
+    }
+    let encoded = encode()?.into_boxed_slice();
+    Ok((slot.get_or_init(|| encoded), true))
+}
+
+/// Per-tokenizer cache of encoded IDs for Kimi K3's constant static segments
+/// (`STATIC_TAG_COUNT` fixed slots). Hits read lock-free via [`Self::get`];
+/// misses serialize in [`Self::fill`] and leave the slot empty on error.
+pub(crate) struct StaticTagIdCache {
+    slots: [OnceLock<Box<[u32]>>; super::STATIC_TAG_COUNT],
+    #[cfg(debug_assertions)]
+    slot_tags: [OnceLock<(String, bool)>; super::STATIC_TAG_COUNT],
+    fill_lock: Mutex<()>,
+}
+
+impl Default for StaticTagIdCache {
+    fn default() -> Self {
+        Self {
+            slots: std::array::from_fn(|_| OnceLock::new()),
+            #[cfg(debug_assertions)]
+            slot_tags: std::array::from_fn(|_| OnceLock::new()),
+            fill_lock: Mutex::new(()),
+        }
+    }
+}
+
+impl StaticTagIdCache {
+    #[cfg(debug_assertions)]
+    fn check_debug_key(&self, slot_idx: usize, seg: &PromptSegment) {
+        if let Some((ct, cs)) = self.slot_tags[slot_idx].get() {
+            debug_assert_eq!(
+                (seg.text_ref().as_str(), seg.allow_special()),
+                (ct.as_str(), *cs),
+                "slot {slot_idx}"
+            );
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn get(&self, seg: &PromptSegment) -> Option<&[u32]> {
+        let slot_idx = seg.tag_index()?;
+        let ids = self.slots.get(slot_idx)?.get()?;
+        #[cfg(debug_assertions)]
+        self.check_debug_key(slot_idx, seg);
+        #[cfg(test)]
+        tests::STATIC_TAG_CACHE_HITS.with(|c| c.set(c.get() + 1));
+        Some(ids)
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn fill(
+        &self,
+        seg: &PromptSegment,
+        encode: impl FnOnce(&PromptSegment) -> Result<Vec<u32>>,
+    ) -> Result<&[u32]> {
+        let slot_idx = seg
+            .tag_index()
+            .ok_or_else(|| anyhow!("static tag cache fill called for untagged segment"))?;
+        let slot = self
+            .slots
+            .get(slot_idx)
+            .ok_or_else(|| anyhow!("static tag slot {slot_idx} out of range"))?;
+        let (ids, filled) = fill_once_slot(&self.fill_lock, slot, || {
+            #[cfg(test)]
+            tests::STATIC_TAG_CACHE_FILLS.with(|c| c.set(c.get() + 1));
+            let out = encode(seg)?;
+            #[cfg(debug_assertions)]
+            let _ = self.slot_tags[slot_idx]
+                .set((seg.text_ref().as_str().to_owned(), seg.allow_special()));
+            Ok(out)
+        })?;
+        #[cfg(debug_assertions)]
+        if !filled {
+            self.check_debug_key(slot_idx, seg);
+        }
+        #[cfg(test)]
+        if !filled {
+            tests::STATIC_TAG_CACHE_HITS.with(|c| c.set(c.get() + 1));
+        }
+        let _ = filled;
+        Ok(ids)
+    }
+}
+
 /// Per-tokenizer cache of encoded IDs for Kimi K3's two constant 3-segment
 /// generation-prompt stubs. One cache per tokenizer isolates distinct
 /// vocabularies and immutable `native`/`checkpoint_pieces` (`may_cut` never
@@ -255,15 +318,15 @@ impl PendingStubCache {
         let [open, chan, sep] = pending else {
             return None;
         };
-        if !open.allow_special
-            || open.text != OPEN_TOKEN
-            || chan.allow_special
-            || !sep.allow_special
-            || sep.text != SEP_TOKEN
+        if !open.allow_special()
+            || open.text_ref() != OPEN_TOKEN
+            || chan.allow_special()
+            || !sep.allow_special()
+            || sep.text_ref() != SEP_TOKEN
         {
             return None;
         }
-        match chan.text.as_str() {
+        match chan.text_ref().as_str() {
             "think" => Some(&self.think),
             "response" => Some(&self.response),
             _ => None,
@@ -288,9 +351,6 @@ impl PendingStubCache {
         self.fill_slot(slot, pending, encode)
     }
 
-    /// Cold-path fallible initializer (`OnceLock::get_or_try_init` is unstable on
-    /// `1.100.0`): one `Mutex<()>` intentionally serializes both slots and writes on
-    /// `Ok` only; `PoisonError::into_inner` is safe since the lock guards only order.
     #[cold]
     #[inline(never)]
     fn fill_slot(
@@ -299,17 +359,11 @@ impl PendingStubCache {
         pending: &[PromptSegment],
         encode: impl FnOnce(&[PromptSegment]) -> Result<Vec<u32>>,
     ) -> Result<PendingIds> {
-        let _guard = self
-            .fill_lock
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        if let Some(ids) = slot.get() {
-            return Ok(PendingIds::from_cached(ids));
-        }
-        #[cfg(test)]
-        PENDING_STUB_ENCODES.with(|c| c.set(c.get() + 1));
-        let encoded: Box<[u32]> = encode(pending)?.into_boxed_slice();
-        let ids: &[u32] = slot.get_or_init(|| encoded);
+        let (ids, _) = fill_once_slot(&self.fill_lock, slot, || {
+            #[cfg(test)]
+            PENDING_STUB_ENCODES.with(|c| c.set(c.get() + 1));
+            encode(pending)
+        })?;
         Ok(PendingIds::from_cached(ids))
     }
 }
@@ -439,30 +493,30 @@ pub(crate) const SYSTEM_REWRITES: SystemRewrites = SystemRewrites {
 /// memory (`1,024 * size_of::<PromptSegment>() = 32 KiB` on 64-bit).
 const MAX_INITIAL_SEGMENTS: usize = 1024;
 
-/// Extra segments per `tool` message beyond the 10 shared with non-assistant turns
-/// (9 when content is empty, plus renderable content segments).
-const TOOL_MESSAGE_SEGMENTS: usize = 9;
+/// Extra segments per `tool` message beyond the 10-segment base (`0`: indices `1..=16` emit 9
+/// empty / 10 string, `17+` emit +2 more, and `scan_tool_runs` adds +1 per result past 32).
+const TOOL_MESSAGE_SEGMENTS: usize = 0;
 /// Segments for one calling assistant turn's `<tools>...</tools>` wrapper.
 const TOOLS_WRAPPER_SEGMENTS: usize = 6;
-/// Segments per tool call with no argument block (`<call>...</call>`).
-const EMPTY_CALL_SEGMENTS: usize = 14;
+/// Segments per tool call with no argument block (`<call>...</call>`, `1..=16`; `+2` at `17+`).
+const EMPTY_CALL_SEGMENTS: usize = 8;
 /// Segments per structured object argument (`<argument>...</argument>`).
-const OBJECT_ARG_SEGMENTS: usize = 15;
+const OBJECT_ARG_SEGMENTS: usize = 9;
 /// Segments for a short (`<= 256` B) comma-free JSON-string tool-call argument
-/// (`14 + 15`, exact for one key and covering 25-segment raw JSON blocks).
-const ONE_KEY_STR_CALL_SEGMENTS: usize = 29;
+/// (`8 + 9`, exact for one key and covering 15-segment raw JSON blocks).
+const ONE_KEY_STR_CALL_SEGMENTS: usize = 17;
 /// Flat allowance for a non-empty JSON-string tool-call argument that may hold
 /// multiple keys (contains `,` or exceeds 256 bytes): K3 receives gateway
 /// arguments as JSON text (`raw_tool_call_arguments: true`) and emits
-/// `14 + 15 * n` for `n` keys, so `44` covers calls of up to 2 keys; calls
+/// `8 + 9 * n` for `n` keys, so `26` covers calls of up to 2 keys; calls
 /// with 3+ keys grow the segment vector through `Vec`'s standard doubling.
-const NONEMPTY_STR_CALL_SEGMENTS: usize = 44;
+const NONEMPTY_STR_CALL_SEGMENTS: usize = 26;
 
 /// Expected `render_xtml_cow` segment count before power-of-two rounding: 8
 /// per internal system directive, 6 for the generation opener, 1 for a prefill,
 /// 10 per non-assistant message, 16/23 per assistant turn (chat/thinking), plus
-/// `tool_bonus` (`9` + renderable content segments per tool turn up to cap, `6`
-/// per calling wrapper, and `14` / `14 + 15*n` / `29` / `44` per tool call).
+/// `tool_bonus` (content segments and `+1` per tool result past 32 up to cap, `6` per
+/// calling wrapper, and `8` / `8 + 9*n` / `17` / `26` per tool call, `+2` at `17+`).
 fn raw_segment_estimate(
     messages: &[Value],
     directives: usize,
@@ -883,22 +937,22 @@ fn emit_messages_owned(
                 cursor.start_turn(idx);
                 push_open_message(out, ROLE_ASSISTANT, name);
                 if let Some(reasoning) = think {
-                    push_open_tag(out, "think", &[]);
+                    push_static_open_tag(out, k3_tags::THINK);
                     if let Some(rc) = reasoning {
                         push_plain_ref(out, rc);
                     }
-                    push_close_tag(out, "think");
+                    push_close_tag(out, k3_tags::THINK);
                 }
-                push_open_tag(out, "response", &[]);
+                push_static_open_tag(out, k3_tags::RESPONSE);
                 push_content_ref(out, content);
-                push_close_tag(out, "response");
+                push_close_tag(out, k3_tags::RESPONSE);
                 if let Some(calls) = tool_calls.filter(|a| !a.is_empty()) {
                     push_assistant_tool_calls(out, calls)?;
                 }
             }
             OwnedFields::Other => continue,
         }
-        push_close_tag(out, "message");
+        push_close_tag(out, k3_tags::MESSAGE);
         push_end_of_msg(out);
     }
     Ok(())
@@ -923,7 +977,7 @@ fn push_role_message(
 ) {
     push_open_message(out, role, name);
     push_content(out, content);
-    push_close_tag(out, "message");
+    push_close_tag(out, k3_tags::MESSAGE);
     push_end_of_msg(out);
 }
 
@@ -970,30 +1024,31 @@ fn format_usize(mut n: usize, buf: &mut [u8; 20]) -> &str {
     }
 }
 
-/// Static decimal strings for small 1-based tool indices so common turns avoid heap copies.
-const STATIC_INDICES: [StaticAttr; 16] = [
-    static_attr!("1"),
-    static_attr!("2"),
-    static_attr!("3"),
-    static_attr!("4"),
-    static_attr!("5"),
-    static_attr!("6"),
-    static_attr!("7"),
-    static_attr!("8"),
-    static_attr!("9"),
-    static_attr!("10"),
-    static_attr!("11"),
-    static_attr!("12"),
-    static_attr!("13"),
-    static_attr!("14"),
-    static_attr!("15"),
-    static_attr!("16"),
-];
-
-fn attr_index<'a>(n: usize, buf: &'a mut [u8; 20]) -> AttrVal<'a> {
-    n.checked_sub(1)
-        .and_then(|i| STATIC_INDICES.get(i).copied())
-        .map_or_else(|| AttrVal::Dynamic(format_usize(n, buf)), AttrVal::Static)
+fn push_open_tag_indexed(
+    out: &mut Vec<PromptSegment>,
+    head: StaticTag,
+    tool_name: &str,
+    index: usize,
+) {
+    if let Some(&tail) = index
+        .checked_sub(1)
+        .and_then(|i| k3_tags::STATIC_INDEX_TAILS.get(i))
+    {
+        push_open_tag_dyn(out, head, tool_name, tail);
+    } else {
+        let mut buf = [0u8; 20];
+        let idx = format_usize(index, &mut buf);
+        push_open_tag_with_tail(
+            out,
+            head,
+            tool_name,
+            [
+                PromptSegment::from_static_tag(k3_tags::INDEX_MID_TAG),
+                PromptSegment::text(idx),
+                PromptSegment::from_static_tag(k3_tags::QUOTE),
+            ],
+        );
+    }
 }
 
 fn push_tool_open(
@@ -1011,17 +1066,7 @@ fn push_tool_open(
                  or match a preceding assistant tool_call by order."
             )
         })?;
-    let mut buf = [0u8; 20];
-    let idx = attr_index(tool_index, &mut buf);
-    push_open_tag(
-        out,
-        "message",
-        &[
-            ("role", AttrVal::Static(static_attr!("tool"))),
-            ("tool", AttrVal::Dynamic(tool_name)),
-            ("index", idx),
-        ],
-    );
+    push_open_tag_indexed(out, k3_tags::TOOL_OPEN_HEAD, tool_name, tool_index);
     Ok(())
 }
 
@@ -1037,7 +1082,7 @@ fn push_tool_message(
 ) -> Result<()> {
     push_tool_open(out, prev, name, cursor)?;
     push_content(out, content);
-    push_close_tag(out, "message");
+    push_close_tag(out, k3_tags::MESSAGE);
     push_end_of_msg(out);
     Ok(())
 }
@@ -1053,7 +1098,7 @@ fn push_assistant_message(
 ) -> Result<()> {
     push_open_message(out, ROLE_ASSISTANT, name);
     render_assistant_segments(out, content, tool_calls, think)?;
-    push_close_tag(out, "message");
+    push_close_tag(out, k3_tags::MESSAGE);
     push_end_of_msg(out);
     Ok(())
 }
@@ -1094,7 +1139,14 @@ fn push_tool_choice(
 fn push_generation_prompt(out: &mut Vec<PromptSegment>, thinking: bool) -> std::ops::Range<usize> {
     push_static_open_tag(out, ROLE_ASSISTANT.0);
     let start = out.len();
-    push_open_tag(out, if thinking { "think" } else { "response" }, &[]);
+    push_static_open_tag(
+        out,
+        if thinking {
+            k3_tags::THINK
+        } else {
+            k3_tags::RESPONSE
+        },
+    );
     start..out.len()
 }
 
@@ -1102,23 +1154,9 @@ fn push_generation_prompt(out: &mut Vec<PromptSegment>, thinking: bool) -> std::
 // Rendering helpers (one segment per reference `_control` / `_text` call)
 // ---------------------------------------------------------------------------
 
-/// Attribute value passed to [`push_open_tag`]: `Static` borrows a `'static`
-/// [`StaticAttr`]; `Dynamic` copies request-derived or formatted strings.
-#[derive(Clone, Copy)]
-enum AttrVal<'a> {
-    Static(StaticAttr),
-    Dynamic(&'a str),
-}
-
 fn push_control(out: &mut Vec<PromptSegment>, text: &str) {
     if !text.is_empty() {
         out.push(PromptSegment::control(text));
-    }
-}
-
-fn push_static_control(out: &mut Vec<PromptSegment>, text: &'static str) {
-    if !text.is_empty() {
-        out.push(PromptSegment::static_control(text));
     }
 }
 
@@ -1167,77 +1205,49 @@ fn escape_attr_value(value: &str) -> Cow<'_, str> {
     }
 }
 
-fn spaced_attr_key(key: &str) -> Cow<'static, str> {
-    match key {
-        "role" => Cow::Borrowed(" role"),
-        "name" => Cow::Borrowed(" name"),
-        "type" => Cow::Borrowed(" type"),
-        "tool" => Cow::Borrowed(" tool"),
-        "index" => Cow::Borrowed(" index"),
-        "key" => Cow::Borrowed(" key"),
-        other => {
-            let mut spaced = String::with_capacity(other.len() + 1);
-            spaced.push(' ');
-            spaced.push_str(other);
-            Cow::Owned(spaced)
-        }
-    }
-}
-
-fn push_attr_val(out: &mut Vec<PromptSegment>, key: &str, value: AttrVal<'_>) {
-    out.push(PromptSegment::cow_text(spaced_attr_key(key)));
-    push_static_text(out, "=\"");
-    match value {
-        AttrVal::Static(s) => push_static_text(out, s.as_str()),
-        AttrVal::Dynamic(s) => push_text_cow(out, escape_attr_value(s)),
-    }
-    push_static_text(out, "\"");
-}
-
-#[cfg(test)]
-fn push_attr(out: &mut Vec<PromptSegment>, key: &str, value: &str) {
-    push_attr_val(out, key, AttrVal::Dynamic(value));
-}
-
 #[inline(always)]
 fn push_static_open_tag(out: &mut Vec<PromptSegment>, body: StaticTag) {
     out.extend([
-        PromptSegment::static_control(OPEN_TOKEN),
+        PromptSegment::from_static_tag(k3_tags::OPEN),
         PromptSegment::from_static_tag(body),
-        PromptSegment::static_control(SEP_TOKEN),
+        PromptSegment::from_static_tag(k3_tags::SEP),
     ]);
 }
 
-/// Pushes an open tag with static `head` and `tail` flanking one dynamic value.
+/// Pushes an open tag with static `head` and `tail` segments flanking one dynamic value.
 /// Empty values omit the value segment so `head` and `tail` stay separate across BPE seams.
-fn push_open_tag_dyn(out: &mut Vec<PromptSegment>, head: StaticTag, value: &str, tail: StaticTag) {
-    out.reserve(4 + usize::from(!value.is_empty()));
-    out.push(PromptSegment::static_control(OPEN_TOKEN));
+#[inline(always)]
+fn push_open_tag_with_tail<const N: usize>(
+    out: &mut Vec<PromptSegment>,
+    head: StaticTag,
+    value: &str,
+    tail: [PromptSegment; N],
+) {
+    out.reserve(N + 3 + usize::from(!value.is_empty()));
+    out.push(PromptSegment::from_static_tag(k3_tags::OPEN));
     out.push(PromptSegment::from_static_tag(head));
     if !value.is_empty() {
         out.push(PromptSegment::text(escape_attr_value(value).into_owned()));
     }
-    out.push(PromptSegment::from_static_tag(tail));
-    out.push(PromptSegment::static_control(SEP_TOKEN));
+    out.extend(tail);
+    out.push(PromptSegment::from_static_tag(k3_tags::SEP));
 }
 
-fn push_open_tag(out: &mut Vec<PromptSegment>, tag: &'static str, attrs: &[(&str, AttrVal<'_>)]) {
-    push_static_control(out, OPEN_TOKEN);
-    push_static_text(out, tag);
-    for &(key, value) in attrs {
-        push_attr_val(out, key, value);
-    }
-    push_static_control(out, SEP_TOKEN);
+fn push_open_tag_dyn(out: &mut Vec<PromptSegment>, head: StaticTag, value: &str, tail: StaticTag) {
+    push_open_tag_with_tail(out, head, value, [PromptSegment::from_static_tag(tail)]);
 }
 
-fn push_close_tag(out: &mut Vec<PromptSegment>, tag: &'static str) {
-    push_static_control(out, CLOSE_TOKEN);
-    push_static_text(out, tag);
-    push_static_control(out, SEP_TOKEN);
+#[inline(always)]
+fn push_close_tag(out: &mut Vec<PromptSegment>, tag: StaticTag) {
+    out.reserve(3);
+    out.push(PromptSegment::from_static_tag(k3_tags::CLOSE));
+    out.push(PromptSegment::from_static_tag(tag));
+    out.push(PromptSegment::from_static_tag(k3_tags::SEP));
 }
 
+#[inline(always)]
 fn push_end_of_msg(out: &mut Vec<PromptSegment>) {
-    push_static_control(out, END_OF_MSG_TOKEN);
+    out.push(PromptSegment::from_static_tag(k3_tags::END_OF_MSG));
 }
 
 /// Emit an internal `role="system"` message with the given `type` and a
@@ -1245,7 +1255,7 @@ fn push_end_of_msg(out: &mut Vec<PromptSegment>) {
 fn push_internal_system_message(out: &mut Vec<PromptSegment>, tag: StaticTag, body: &'static str) {
     push_static_open_tag(out, tag);
     push_static_text(out, body.trim());
-    push_close_tag(out, "message");
+    push_close_tag(out, k3_tags::MESSAGE);
     push_end_of_msg(out);
 }
 
@@ -1254,7 +1264,7 @@ fn push_internal_system_owned(out: &mut Vec<PromptSegment>, tag: StaticTag, body
     debug_assert_eq!(body, body.trim(), "owned system body must be pre-trimmed");
     push_static_open_tag(out, tag);
     push_text_owned(out, body);
-    push_close_tag(out, "message");
+    push_close_tag(out, k3_tags::MESSAGE);
     push_end_of_msg(out);
 }
 
@@ -1293,12 +1303,12 @@ fn push_content_owned(out: &mut Vec<PromptSegment>, content: Option<&mut Value>)
                         }
                     }
                     if is_image {
-                        push_static_control(out, MEDIA_ANCHOR);
+                        out.push(PromptSegment::from_static_tag(k3_tags::MEDIA_ANCHOR));
                     } else if let Some(Value::String(s)) = text {
                         push_message_text_owned(out, std::mem::take(s));
                     }
                 } else if is_image_part_type(obj.get("type")) {
-                    push_static_control(out, MEDIA_ANCHOR);
+                    out.push(PromptSegment::from_static_tag(k3_tags::MEDIA_ANCHOR));
                 } else if let Some(Value::String(s)) = obj.get_mut("text") {
                     push_message_text_owned(out, std::mem::take(s));
                 }
@@ -1324,7 +1334,7 @@ fn push_content(out: &mut Vec<PromptSegment>, content: Option<&Value>) {
                     !is_image_part_type(ty)
                 });
                 if is_image_part_type(ty) {
-                    push_static_control(out, MEDIA_ANCHOR);
+                    out.push(PromptSegment::from_static_tag(k3_tags::MEDIA_ANCHOR));
                 } else if let Some(text) = text.and_then(Value::as_str) {
                     push_message_text(out, text);
                 }
@@ -1487,16 +1497,16 @@ fn render_assistant_segments(
     // to fill in. In non-thinking mode the channel is dropped entirely. Mirrors
     // the Python `_render_assistant_segments(..., thinking)`.
     if let Some(reasoning) = think {
-        push_open_tag(out, "think", &[]);
+        push_static_open_tag(out, k3_tags::THINK);
         if let Some(rc) = reasoning {
             push_text_cow(out, plain_string(rc));
         }
-        push_close_tag(out, "think");
+        push_close_tag(out, k3_tags::THINK);
     }
 
-    push_open_tag(out, "response", &[]);
+    push_static_open_tag(out, k3_tags::RESPONSE);
     push_content(out, content);
-    push_close_tag(out, "response");
+    push_close_tag(out, k3_tags::RESPONSE);
 
     if let Some(tool_calls) = tool_calls.filter(|a| !a.is_empty()) {
         push_assistant_tool_calls(out, tool_calls)?;
@@ -1506,7 +1516,7 @@ fn render_assistant_segments(
 }
 
 fn push_assistant_tool_calls(out: &mut Vec<PromptSegment>, tool_calls: &[Value]) -> Result<()> {
-    push_open_tag(out, "tools", &[]);
+    push_static_open_tag(out, k3_tags::TOOLS);
     for (idx, tool_call) in tool_calls.iter().enumerate() {
         let fnobj = function_or_self(tool_call);
         let (name, arguments) = match fnobj.as_object() {
@@ -1518,22 +1528,12 @@ fn push_assistant_tool_calls(out: &mut Vec<PromptSegment>, tool_calls: &[Value])
         let name = name
             .and_then(Value::as_str)
             .ok_or_else(|| anyhow!("Kimi K3 tool call is missing a function name"))?;
-        let mut buf = [0u8; 20];
-        let idx = attr_index(idx + 1, &mut buf);
-        push_open_tag(
-            out,
-            "call",
-            &[("tool", AttrVal::Dynamic(name)), ("index", idx)],
-        );
+        push_open_tag_indexed(out, k3_tags::CALL_OPEN_HEAD, name, idx + 1);
         let resolved = resolve_tool_arguments(arguments);
         if let NormalizedArgs::JsonBlock(block) = resolved {
-            push_open_tag(
-                out,
-                "json",
-                &[("type", AttrVal::Static(static_attr!("object")))],
-            );
+            push_static_open_tag(out, k3_tags::JSON_OBJECT_TAG);
             push_message_text(out, block);
-            push_close_tag(out, "json");
+            push_close_tag(out, k3_tags::JSON);
         } else if let NormalizedArgs::Args(mut args) = resolved {
             match &mut args {
                 Cow::Owned(map) => {
@@ -1548,9 +1548,9 @@ fn push_assistant_tool_calls(out: &mut Vec<PromptSegment>, tool_calls: &[Value])
                 }
             }
         }
-        push_close_tag(out, "call");
+        push_close_tag(out, k3_tags::CALL);
     }
-    push_close_tag(out, "tools");
+    push_close_tag(out, k3_tags::TOOLS);
     Ok(())
 }
 
@@ -1571,54 +1571,45 @@ fn function_or_self(tool_call: &Value) -> &Value {
 // XTML value typing
 // ---------------------------------------------------------------------------
 
-fn xtml_type(value: &Value) -> StaticAttr {
+fn xtml_type(value: &Value) -> StaticTag {
     match value {
-        Value::Bool(_) => static_attr!("boolean"),
-        Value::Null => static_attr!("null"),
-        Value::Number(_) => static_attr!("number"),
-        Value::String(_) => static_attr!("string"),
-        Value::Object(_) => static_attr!("object"),
-        Value::Array(_) => static_attr!("array"),
+        Value::Bool(_) => k3_tags::TYPE_BOOLEAN,
+        Value::Null => k3_tags::TYPE_NULL,
+        Value::Number(_) => k3_tags::TYPE_NUMBER,
+        Value::String(_) => k3_tags::TYPE_STRING,
+        Value::Object(_) => k3_tags::TYPE_OBJECT,
+        Value::Array(_) => k3_tags::TYPE_ARRAY,
     }
 }
 
-#[inline(always)]
 fn push_tool_argument(out: &mut Vec<PromptSegment>, key: &str, value: ContentRef<'_>) {
     let ty = match &value {
         ContentRef::Borrowed(v) => xtml_type(v),
         ContentRef::Owned(v) => xtml_type(v),
     };
-    push_open_tag(
-        out,
-        "argument",
-        &[
-            ("key", AttrVal::Dynamic(key)),
-            ("type", AttrVal::Static(ty)),
-        ],
-    );
+    push_open_tag_dyn(out, k3_tags::ARG_OPEN_HEAD, key, ty);
     push_xtml_value_ref(out, value);
-    push_close_tag(out, "argument");
+    push_close_tag(out, k3_tags::ARGUMENT);
 }
 
 #[inline(always)]
 fn push_xtml_value_ref(out: &mut Vec<PromptSegment>, value: ContentRef<'_>) {
     match value {
-        ContentRef::Owned(Value::String(s)) => push_message_text_owned(out, std::mem::take(s)),
-        ContentRef::Owned(other) => push_xtml_value(out, other),
         ContentRef::Borrowed(v) => push_xtml_value(out, v),
+        ContentRef::Owned(Value::String(s)) => push_text_owned(out, std::mem::take(s)),
+        ContentRef::Owned(v) => push_xtml_value(out, v),
     }
 }
 
 /// `_xtml_value`: strings pass through verbatim; everything else is written as
 /// the reference's `json.dumps(value, ensure_ascii=False)` writes it (spaced
-/// `", "` / `": "`, key order kept), so `true`, `false` and `null` borrow that spelling.
-#[inline(always)]
+/// `", "` / `": "`, key order kept), which `TRUE_VAL` / `FALSE_VAL` / `NULL_VAL` spell.
 fn push_xtml_value(out: &mut Vec<PromptSegment>, value: &Value) {
     match value {
         Value::String(s) => push_text(out, s),
-        Value::Bool(true) => push_static_text(out, "true"),
-        Value::Bool(false) => push_static_text(out, "false"),
-        Value::Null => push_static_text(out, "null"),
+        Value::Bool(true) => out.push(PromptSegment::from_static_tag(k3_tags::TRUE_VAL)),
+        Value::Bool(false) => out.push(PromptSegment::from_static_tag(k3_tags::FALSE_VAL)),
+        Value::Null => out.push(PromptSegment::from_static_tag(k3_tags::NULL_VAL)),
         other => push_text_owned(out, json_dumps::to_string(other)),
     }
 }
@@ -1849,7 +1840,7 @@ struct DirtyToolRun<'a> {
 fn tool_calls_bonus(calls: &[Value], limit: usize) -> usize {
     let is_ws = |c: char| matches!(c, ' ' | '\t' | '\n' | '\r');
     let mut bonus = TOOLS_WRAPPER_SEGMENTS;
-    for call in calls {
+    for (idx, call) in calls.iter().enumerate() {
         if bonus >= limit {
             break;
         }
@@ -1876,7 +1867,9 @@ fn tool_calls_bonus(calls: &[Value], limit: usize) -> usize {
             }
             _ => EMPTY_CALL_SEGMENTS,
         };
-        bonus = bonus.saturating_add(segs);
+        bonus = bonus
+            .saturating_add(segs)
+            .saturating_add(usize::from(idx >= 16) * 2);
     }
     bonus.min(limit)
 }
@@ -1887,16 +1880,24 @@ fn tool_calls_bonus(calls: &[Value], limit: usize) -> usize {
 fn scan_tool_runs<'a>(messages: &'a [Value]) -> (usize, usize, Option<DirtyToolRun<'a>>) {
     let mut assistant_turns = 0usize;
     let mut tool_turns = 0usize;
+    let mut run_tools = 0usize;
     let mut tool_bonus = 0usize;
     // `raw_segment_estimate` adds at least 10 per message plus `tool_bonus`, and any raw
     // estimate of 513 or more starts at 1,024 slots, so work past this budget changes nothing.
     let budget = (MAX_INITIAL_SEGMENTS / 2 + 1).saturating_sub(messages.len().saturating_mul(10));
     for m in messages {
         match role_of(m) {
-            Some("assistant") => assistant_turns += 1,
+            Some("assistant") => {
+                assistant_turns += 1;
+                run_tools = 0;
+            }
             Some("tool") => {
                 tool_turns += 1;
+                run_tools += 1;
                 tool_bonus = tool_bonus.saturating_add(TOOL_MESSAGE_SEGMENTS);
+                if tool_bonus < budget {
+                    tool_bonus += usize::from(run_tools > k3_tags::STATIC_INDEX_TAILS.len() * 2);
+                }
                 if tool_bonus < budget {
                     tool_bonus += match m
                         .as_object()
@@ -2083,6 +2084,22 @@ fn role_of(message: &Value) -> Option<&str> {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    fn push_piecewise_open_tag(
+        out: &mut Vec<PromptSegment>,
+        tag: &'static str,
+        attrs: &[(&str, &str)],
+    ) {
+        out.push(PromptSegment::from_static_tag(k3_tags::OPEN));
+        push_static_text(out, tag);
+        for &(key, value) in attrs {
+            out.push(PromptSegment::text(format!(" {key}")));
+            push_static_text(out, "=\"");
+            push_text_cow(out, escape_attr_value(value));
+            push_static_text(out, "\"");
+        }
+        out.push(PromptSegment::from_static_tag(k3_tags::SEP));
+    }
+
     use std::{
         cell::Cell,
         collections::HashMap,
@@ -2104,6 +2121,87 @@ pub(crate) mod tests {
         pub(super) static OWNED_HELPER_CALLS: Cell<usize> = const { Cell::new(0) };
         pub(super) static RAW_SEGMENT_ESTIMATE: Cell<usize> = const { Cell::new(0) };
         pub(super) static INITIAL_SEGMENT_CAP: Cell<usize> = const { Cell::new(0) };
+        pub(super) static STATIC_TAG_CACHE_HITS: Cell<usize> = const { Cell::new(0) };
+        pub(super) static STATIC_TAG_CACHE_FILLS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub(crate) fn static_tag_cache_counts() -> (usize, usize) {
+        (
+            STATIC_TAG_CACHE_HITS.with(Cell::get),
+            STATIC_TAG_CACHE_FILLS.with(Cell::get),
+        )
+    }
+
+    #[test]
+    fn static_tag_id_cache_gates_error_retry_and_64_thread_race() {
+        use std::sync::{Arc, Barrier};
+
+        let all_tags = super::super::tests::all_static_tag_segments();
+
+        let cache = StaticTagIdCache::default();
+        let plain = PromptSegment::text("plain");
+        assert!(cache.get(&plain).is_none());
+        assert!(cache.fill(&plain, |_| Ok(vec![1])).is_err());
+
+        for (idx, seg) in all_tags.iter().enumerate() {
+            assert!(cache.get(seg).is_none(), "fresh slot {idx} must be empty");
+        }
+        let err = cache
+            .fill(&all_tags[1], |_| Err(anyhow!("fill boom")))
+            .unwrap_err();
+        assert!(err.to_string().contains("fill boom"));
+        assert!(cache.get(&all_tags[1]).is_none());
+        let ok = cache.fill(&all_tags[1], |_| Ok(vec![91, 92])).unwrap();
+        assert_eq!(ok, &[91, 92]);
+        assert_eq!(cache.get(&all_tags[1]), Some(&[91, 92][..]));
+
+        for (idx, seg) in all_tags.iter().enumerate() {
+            if idx == 1 || idx == 2 {
+                continue;
+            }
+            let want = vec![1000 + idx as u32, 2000 + idx as u32];
+            let got = cache.fill(seg, |_| Ok(want.clone())).unwrap();
+            assert_eq!(got, want.as_slice(), "fill {idx}");
+        }
+        for (idx, seg) in all_tags.iter().enumerate() {
+            if idx == 1 || idx == 2 {
+                continue;
+            }
+            assert_eq!(
+                cache.get(seg),
+                Some(&[1000 + idx as u32, 2000 + idx as u32][..]),
+                "slot {idx} served wrong ids"
+            );
+        }
+
+        let shared = Arc::new(cache);
+        let barrier = Arc::new(Barrier::new(64));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let race_seg = all_tags[2].clone();
+        let handles: Vec<_> = (0..64u32)
+            .map(|tid| {
+                let c = Arc::clone(&shared);
+                let b = Arc::clone(&barrier);
+                let n = Arc::clone(&calls);
+                let seg = race_seg.clone();
+                thread::spawn(move || {
+                    b.wait();
+                    c.fill(&seg, |_| {
+                        let seq = n.fetch_add(1, Ordering::SeqCst) as u32;
+                        Ok(vec![500 + seq, 600 + tid])
+                    })
+                    .unwrap()
+                    .to_vec()
+                })
+            })
+            .collect();
+        let results: Vec<Vec<u32>> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        let canonical = shared.get(&race_seg).unwrap();
+        assert_eq!(canonical[0], 500);
+        for (tid, got) in results.iter().enumerate() {
+            assert_eq!(got.as_slice(), canonical, "race worker {tid}");
+        }
     }
 
     #[test]
@@ -3054,11 +3152,11 @@ pub(crate) mod tests {
                 let body_idx = out
                     .segments
                     .iter()
-                    .position(|s| s.text.as_str().starts_with("# Tools\n"))
+                    .position(|s| s.text_ref().as_str().starts_with("# Tools\n"))
                     .expect("tool-declare body segment");
-                assert!(!out.segments[body_idx].allow_special);
+                assert!(!out.segments[body_idx].allow_special());
                 assert_eq!(
-                    out.segments[body_idx].text.as_str(),
+                    out.segments[body_idx].text_ref().as_str(),
                     concat!(
                         "# Tools\nHere are the available tools, described in JSONSchema.\n\n",
                         "```json\n[{\"a\":2,\"m\":{\"b\":2,\"y\":1e-06},\"z\":1}]\n```"
@@ -3497,7 +3595,7 @@ pub(crate) mod tests {
         assert_eq!(owned.segments, borrowed.segments);
         assert_eq!(owned.pending, borrowed.pending);
         assert!(
-            owned.segments.iter().all(|s| !s.text.is_empty()),
+            owned.segments.iter().all(|s| !s.text_ref().is_empty()),
             "empty content/reasoning must emit no empty segment"
         );
 
@@ -3522,14 +3620,14 @@ pub(crate) mod tests {
         assert!(joined.contains("val-one"));
 
         for seg in &owned.segments {
-            if seg.allow_special {
+            if seg.allow_special() {
                 assert!(
                     matches!(
-                        seg.text.as_str(),
+                        seg.text_ref().as_str(),
                         OPEN_TOKEN | CLOSE_TOKEN | SEP_TOKEN | END_OF_MSG_TOKEN | MEDIA_ANCHOR
                     ),
                     "client text marked control: {:?}",
-                    seg.text
+                    seg.text_ref()
                 );
             }
         }
@@ -3610,10 +3708,19 @@ pub(crate) mod tests {
 
     #[test]
     fn attr_values_are_escaped() {
+        assert_eq!(escape_attr_value("a&b\"c"), "a&amp;b&quot;c");
         let mut out = Vec::new();
-        push_attr(&mut out, "name", "a&b\"c");
-        assert_eq!(join_segments(&out), " name=\"a&amp;b&quot;c\"");
-        assert!(out.iter().all(|s| !s.allow_special));
+        push_open_tag_dyn(
+            &mut out,
+            k3_tags::ARG_OPEN_HEAD,
+            "a&b\"c",
+            k3_tags::TYPE_STRING,
+        );
+        assert_eq!(
+            join_segments(&out),
+            "<|open|>argument key=\"a&amp;b&quot;c\" type=\"string\"<|sep|>"
+        );
+        assert!(!out[2].allow_special());
     }
 
     // --- Segments ---------------------------------------------------------------
@@ -3621,8 +3728,8 @@ pub(crate) mod tests {
     fn control_texts(segments: &[PromptSegment]) -> Vec<&str> {
         segments
             .iter()
-            .filter(|s| s.allow_special)
-            .map(|s| s.text.as_str())
+            .filter(|s| s.allow_special())
+            .map(|s| s.text_ref().as_str())
             .collect()
     }
 
@@ -3655,7 +3762,7 @@ pub(crate) mod tests {
             join_segments(&segments),
             apply_kimi_k3_xtml(&messages, &params).unwrap()
         );
-        assert!(segments.iter().all(|s| !s.text.is_empty()));
+        assert!(segments.iter().all(|s| !s.text_ref().is_empty()));
     }
 
     #[test]
@@ -3676,7 +3783,7 @@ pub(crate) mod tests {
         }
         assert!(segments
             .iter()
-            .any(|s| s.text == "message" && !s.allow_special));
+            .any(|s| s.text_ref() == "message" && !s.allow_special()));
     }
 
     #[test]
@@ -3700,10 +3807,12 @@ pub(crate) mod tests {
             .unwrap()
             .segments;
 
-        let injected_segments: Vec<&PromptSegment> =
-            segments.iter().filter(|s| s.text == injected).collect();
+        let injected_segments: Vec<&PromptSegment> = segments
+            .iter()
+            .filter(|s| s.text_ref() == injected)
+            .collect();
         assert_eq!(injected_segments.len(), 3);
-        assert!(injected_segments.iter().all(|s| !s.allow_special));
+        assert!(injected_segments.iter().all(|s| !s.allow_special()));
         // The structure is unchanged by what the text contains.
         assert_eq!(control_texts(&segments), control_texts(&plain_segments));
     }
@@ -4628,10 +4737,10 @@ pub(crate) mod tests {
         let expand = |segs: &[PromptSegment]| -> Vec<PromptSegment> {
             let mut out = Vec::new();
             for s in segs {
-                let text = s.text.as_str();
+                let text = s.text_ref().as_str();
                 let seams = s.seam_offsets();
                 if seams.is_empty() {
-                    out.push(if s.allow_special {
+                    out.push(if s.allow_special() {
                         PromptSegment::control(text)
                     } else {
                         PromptSegment::text(text)
@@ -6647,7 +6756,7 @@ pub(crate) mod tests {
         // User message open-tag segments: exact kind + bytes for every piece.
         let user_head: Vec<(bool, &str)> = rendered.segments[..5]
             .iter()
-            .map(|s| (s.allow_special, s.text.as_str()))
+            .map(|s| (s.allow_special(), s.text_ref().as_str()))
             .collect();
         assert_eq!(
             user_head,
@@ -6663,21 +6772,21 @@ pub(crate) mod tests {
         assert!(rendered
             .segments
             .iter()
-            .any(|s| !s.allow_special && s.text == "hi<|sep|>"));
+            .any(|s| !s.allow_special() && s.text_ref() == "hi<|sep|>"));
         assert!(rendered
             .segments
             .iter()
-            .any(|s| !s.allow_special && s.text == "fn&amp;&quot;1"));
+            .any(|s| !s.allow_special() && s.text_ref() == "fn&amp;&quot;1"));
         assert!(rendered
             .segments
             .iter()
-            .any(|s| !s.allow_special && s.text == "v&\"1"));
+            .any(|s| !s.allow_special() && s.text_ref() == "v&\"1"));
         // Only the exact structural markers carry `allow_special == true`.
         for seg in &rendered.segments {
-            if seg.allow_special {
+            if seg.allow_special() {
                 assert!(
                     matches!(
-                        seg.text.as_str(),
+                        seg.text_ref().as_str(),
                         OPEN_TOKEN | CLOSE_TOKEN | SEP_TOKEN | END_OF_MSG_TOKEN | MEDIA_ANCHOR
                     ),
                     "unexpected control segment: {seg:?}"
@@ -6723,10 +6832,14 @@ pub(crate) mod tests {
             None,
         )
         .expect("render static-segment turn");
-        assert!(rendered.segments[0].allow_special && rendered.segments[0].text.is_borrowed());
-        assert!(!rendered.segments[1].allow_special && rendered.segments[1].text.is_borrowed());
+        assert!(
+            rendered.segments[0].allow_special() && rendered.segments[0].text_ref().is_borrowed()
+        );
+        assert!(
+            !rendered.segments[1].allow_special() && rendered.segments[1].text_ref().is_borrowed()
+        );
         assert_eq!(
-            rendered.segments[1].text.as_str(),
+            rendered.segments[1].text_ref().as_str(),
             "message role=\"user\" name=\""
         );
         for piece in [
@@ -6736,39 +6849,38 @@ pub(crate) mod tests {
             "message role=\"system\" type=\"response-format\"",
         ] {
             assert!(
-                rendered
-                    .segments
-                    .iter()
-                    .any(|s| s.text == piece && !s.allow_special && s.text.is_borrowed()),
+                rendered.segments.iter().any(|s| s.text_ref() == piece
+                    && !s.allow_special()
+                    && s.text_ref().is_borrowed()),
                 "missing borrowed coalesced message tag {piece:?}"
             );
         }
-        for key in [" type", " tool", " index", " key"] {
+        for piece in [
+            "call tool=\"",
+            "argument key=\"",
+            "\" type=\"boolean\"",
+            "\" type=\"null\"",
+            "\" type=\"string\"",
+            "\" index=\"1\"",
+            "\" index=\"16\"",
+            "\" index=\"",
+            "true",
+            "false",
+            "null",
+        ] {
             assert!(
-                rendered
-                    .segments
-                    .iter()
-                    .filter(|s| s.text == key && !s.allow_special && s.text.is_borrowed())
-                    .count()
-                    >= 1,
-                "missing borrowed attr key {key:?}"
+                rendered.segments.iter().any(|s| s.text_ref() == piece
+                    && !s.allow_special()
+                    && s.text_ref().is_borrowed()),
+                "missing borrowed coalesced tool tag {piece:?}"
             );
         }
-        let index_vals: Vec<(&str, bool)> = rendered
+        let dyn_idx_17 = rendered
             .segments
-            .windows(3)
-            .filter(|w| w[0].text == " index" && w[1].text == "=\"")
-            .map(|w| {
-                assert!(!w[2].allow_special, "index {:?}", w[2].text);
-                (w[2].text.as_str(), w[2].text.is_borrowed())
-            })
-            .collect();
-        assert_eq!(index_vals.len(), 17);
-        for (offset, &(text, borrowed)) in index_vals.iter().enumerate() {
-            let idx = offset + 1;
-            assert_eq!(text, idx.to_string(), "index slot {idx}");
-            assert_eq!(borrowed, idx <= 16, "index {idx} borrow boundary");
-        }
+            .windows(2)
+            .find(|w| w[0].text_ref() == "\" index=\"" && w[1].text_ref() == "17")
+            .expect("missing dynamic index 17");
+        assert!(!dyn_idx_17[1].allow_special() && !dyn_idx_17[1].text_ref().is_borrowed());
         let joined = join_segments(&rendered.segments);
         assert_eq!(joined.capacity(), joined.len());
         assert_eq!(join_segments(&[]).capacity(), 0);
@@ -6791,51 +6903,11 @@ pub(crate) mod tests {
             let call = format!("<|open|>call tool=\"f&amp;&quot;{i}\" index=\"{i}\"<|sep|>");
             assert!(joined.contains(&call), "{call}");
         }
-        for (key, ty, expected) in [
-            ("b", "boolean", Some("true")),
-            ("n", "boolean", Some("false")),
-            ("z", "null", Some("null")),
-            ("s", "string", None),
-        ] {
-            let matches: Vec<(bool, bool)> = rendered
-                .segments
-                .windows(11)
-                .filter(|w| {
-                    w[0].text == " key"
-                        && w[2].text == key
-                        && w[4].text == " type"
-                        && w[8].allow_special
-                        && w[8].text == SEP_TOKEN
-                        && w[10].allow_special
-                        && w[10].text == CLOSE_TOKEN
-                })
-                .map(|w| {
-                    assert_eq!(w[6].text.as_str(), ty, "key {key}");
-                    assert!(!w[6].allow_special, "key {key}");
-                    if let Some(exp) = expected {
-                        assert_eq!(w[9].text.as_str(), exp, "key {key}");
-                        assert!(!w[9].allow_special, "key {key}");
-                    }
-                    (w[6].text.is_borrowed(), w[9].text.is_borrowed())
-                })
-                .collect();
-            assert_eq!(matches.len(), 17, "windows for {key}");
-            assert!(
-                matches.iter().all(|&(ty_b, _)| ty_b),
-                "type attr must borrow for key {key}"
-            );
-            if expected.is_some() {
-                assert!(
-                    matches.iter().all(|&(_, val_b)| val_b),
-                    "borrowed payloads for {key}"
-                );
-            }
-        }
         let non_borrowed: Vec<&str> = rendered
             .segments
             .iter()
-            .filter(|s| !s.text.is_borrowed())
-            .map(|s| s.text.as_str())
+            .filter(|s| !s.text_ref().is_borrowed())
+            .map(|s| s.text_ref().as_str())
             .collect();
         let mut expected_owned = vec!["a&amp;&quot;u", body_text.as_str()];
         let call_names: Vec<String> = (1..=17).map(|i| format!("f&amp;&quot;{i}")).collect();
@@ -6850,43 +6922,21 @@ pub(crate) mod tests {
         let borrowed_nulls = rendered
             .segments
             .iter()
-            .filter(|s| s.text == "null" && !s.allow_special && s.text.is_borrowed())
+            .filter(|s| s.text_ref() == "null" && !s.allow_special() && s.text_ref().is_borrowed())
             .count();
-        assert_eq!(
-            borrowed_nulls, 34,
-            "17 calls x (type=\"null\" + null value)"
-        );
-        let mut custom = Vec::new();
-        push_attr(&mut custom, "custom", "x&\"y");
-        let custom_pairs: Vec<(bool, &str, bool)> = custom
-            .iter()
-            .map(|s| (s.allow_special, s.text.as_str(), s.text.is_borrowed()))
-            .collect();
-        assert_eq!(
-            custom_pairs,
-            vec![
-                (false, " custom", false),
-                (false, "=\"", true),
-                (false, "x&amp;&quot;y", false),
-                (false, "\"", true),
-            ]
-        );
-    }
-
-    #[test]
-    fn static_attr_rejects_quotes_and_ampersands() {
-        assert_eq!(static_attr!("user").as_str(), "user");
-        assert!(std::panic::catch_unwind(|| StaticAttr::new("a&b")).is_err());
-        assert!(std::panic::catch_unwind(|| StaticAttr::new("a\"b")).is_err());
+        assert_eq!(borrowed_nulls, 17, "17 calls x null value");
     }
 
     #[test]
     fn segment_text_display_honors_padding_and_precision() {
         assert_eq!(
-            format!("{:>6}", PromptSegment::static_text("hi").text),
+            format!("{:>6}", PromptSegment::static_text("hi").text_ref()),
             "    hi"
         );
-        assert_eq!(format!("{:.2}", PromptSegment::text("hello").text), "he");
+        assert_eq!(
+            format!("{:.2}", PromptSegment::text("hello").text_ref()),
+            "he"
+        );
     }
 
     #[test]
@@ -7207,25 +7257,25 @@ pub(crate) mod tests {
                 "content": "ok"
             }));
         }
-        let sat_494_parts: Vec<Value> = (0..494)
+        let sat_504_parts: Vec<Value> = (0..504)
             .map(|_| json!({"type": "text", "text": "ok"}))
             .collect();
         let conv_sat_boundary_513 = vec![json!({
             "role": "tool",
             "tool_call_id": "b0",
             "name": "f",
-            "content": sat_494_parts
+            "content": sat_504_parts
         })];
-        let mut sat_mixed_parts = Vec::with_capacity(495);
+        let mut sat_mixed_parts = Vec::with_capacity(505);
         sat_mixed_parts.push(json!({"type": "text", "text": ""}));
-        sat_mixed_parts.extend((0..494).map(|_| json!({"type": "text", "text": "ok"})));
+        sat_mixed_parts.extend((0..504).map(|_| json!({"type": "text", "text": "ok"})));
         let conv_sat_mixed_513 = vec![json!({
             "role": "tool",
             "tool_call_id": "b1",
             "name": "f",
             "content": sat_mixed_parts
         })];
-        let sat_call_12: Vec<Value> = (0..12)
+        let sat_call_23: Vec<Value> = (0..23)
             .map(|c| {
                 json!({
                     "id": format!("k{c}"),
@@ -7237,7 +7287,7 @@ pub(crate) mod tests {
             "role": "assistant",
             "name": "a",
             "content": "x",
-            "tool_calls": sat_call_12
+            "tool_calls": sat_call_23
         })];
         for c in 0..10 {
             conv_sat_calls_boundary.push(json!({
@@ -7291,7 +7341,7 @@ pub(crate) mod tests {
                 &conv_tool_no_decl,
                 &p_plain,
                 None,
-                343,
+                315,
                 512,
             ),
             (
@@ -7324,7 +7374,7 @@ pub(crate) mod tests {
                 &conv_par_7_zero_arg,
                 &p_chat_nogen,
                 None,
-                250,
+                138,
                 256,
             ),
             (
@@ -7332,23 +7382,23 @@ pub(crate) mod tests {
                 &conv_par_7_with_args,
                 &p_chat_nogen,
                 None,
-                355,
-                512,
+                201,
+                256,
             ),
             (
                 "par_7_blank_str_calls",
                 &conv_par_7_blank,
                 &p_chat_nogen,
                 None,
-                327,
-                512,
+                187,
+                256,
             ),
             (
                 "par_7_non_object_calls",
                 &conv_par_7_non_obj,
                 &p_chat_nogen,
                 None,
-                250,
+                138,
                 256,
             ),
             (
@@ -7356,39 +7406,39 @@ pub(crate) mod tests {
                 &conv_one_empty_call,
                 &p_tools_chat_gen,
                 None,
-                67,
-                128,
+                51,
+                64,
             ),
             (
                 "tool_array_content_four_results",
                 &conv_tool_array_4,
                 &p_chat_nogen,
                 None,
-                130,
-                256,
+                78,
+                128,
             ),
             (
                 "tool_array_four_parts_first_result",
                 &conv_tool_array_4_in_first,
                 &p_chat_nogen,
                 None,
-                130,
-                256,
+                78,
+                128,
             ),
             (
                 "par_4_two_key_str_calls",
                 &conv_par_4_two_key_str,
                 &p_tools_chat_gen,
                 None,
-                297,
-                512,
+                185,
+                256,
             ),
             (
                 "par_4_one_key_str_calls",
                 &conv_par_4_one_key_str,
                 &p_tools_chat_gen,
                 None,
-                237,
+                149,
                 256,
             ),
             (
@@ -7396,8 +7446,8 @@ pub(crate) mod tests {
                 &conv_par_4_comma_val_str,
                 &p_tools_chat_gen,
                 None,
-                237,
-                512,
+                149,
+                256,
             ),
             (
                 "tool_array_saturation_boundary_513",
@@ -7420,7 +7470,7 @@ pub(crate) mod tests {
                 &conv_sat_calls_boundary,
                 &p_chat_nogen,
                 None,
-                570,
+                527,
                 1024,
             ),
             (
@@ -7428,15 +7478,15 @@ pub(crate) mod tests {
                 &conv_three_key_str,
                 &p_tools,
                 None,
-                142,
-                256,
+                108,
+                128,
             ),
             (
                 "sparse_512_empty_parts_tool",
                 &conv_sparse_512_empty,
                 &p_chat_nogen,
                 None,
-                52,
+                36,
                 64,
             ),
         ] {
@@ -7472,27 +7522,27 @@ pub(crate) mod tests {
                 }
                 "c_chat" => assert_eq!(RAW_SEGMENT_ESTIMATE.with(Cell::get), 260),
                 "c" => assert_eq!(RAW_SEGMENT_ESTIMATE.with(Cell::get), 331),
-                "par_7_zero_arg_calls" => assert_eq!(RAW_SEGMENT_ESTIMATE.with(Cell::get), 253),
-                "par_7_with_arg_calls" => assert_eq!(RAW_SEGMENT_ESTIMATE.with(Cell::get), 358),
-                "par_7_blank_str_calls" => assert_eq!(RAW_SEGMENT_ESTIMATE.with(Cell::get), 358),
-                "par_7_non_object_calls" => assert_eq!(RAW_SEGMENT_ESTIMATE.with(Cell::get), 253),
+                "par_7_zero_arg_calls" => assert_eq!(RAW_SEGMENT_ESTIMATE.with(Cell::get), 148),
+                "par_7_with_arg_calls" => assert_eq!(RAW_SEGMENT_ESTIMATE.with(Cell::get), 211),
+                "par_7_blank_str_calls" => assert_eq!(RAW_SEGMENT_ESTIMATE.with(Cell::get), 211),
+                "par_7_non_object_calls" => assert_eq!(RAW_SEGMENT_ESTIMATE.with(Cell::get), 148),
                 "single_empty_call_declared_tools" => {
-                    assert_eq!(RAW_SEGMENT_ESTIMATE.with(Cell::get), 70);
+                    assert_eq!(RAW_SEGMENT_ESTIMATE.with(Cell::get), 55);
                 }
                 "tool_array_content_four_results" => {
-                    assert_eq!(RAW_SEGMENT_ESTIMATE.with(Cell::get), 130);
+                    assert_eq!(RAW_SEGMENT_ESTIMATE.with(Cell::get), 82);
                 }
                 "tool_array_four_parts_first_result" => {
-                    assert_eq!(RAW_SEGMENT_ESTIMATE.with(Cell::get), 130);
+                    assert_eq!(RAW_SEGMENT_ESTIMATE.with(Cell::get), 82);
                 }
                 "par_4_two_key_str_calls" => {
-                    assert_eq!(RAW_SEGMENT_ESTIMATE.with(Cell::get), 302);
+                    assert_eq!(RAW_SEGMENT_ESTIMATE.with(Cell::get), 194);
                 }
                 "par_4_one_key_str_calls" => {
-                    assert_eq!(RAW_SEGMENT_ESTIMATE.with(Cell::get), 242);
+                    assert_eq!(RAW_SEGMENT_ESTIMATE.with(Cell::get), 158);
                 }
                 "par_4_one_key_comma_val_str_calls" => {
-                    assert_eq!(RAW_SEGMENT_ESTIMATE.with(Cell::get), 302);
+                    assert_eq!(RAW_SEGMENT_ESTIMATE.with(Cell::get), 194);
                 }
                 "tool_array_saturation_boundary_513" => {
                     assert_eq!(RAW_SEGMENT_ESTIMATE.with(Cell::get), 513);
@@ -7504,10 +7554,10 @@ pub(crate) mod tests {
                     assert_eq!(RAW_SEGMENT_ESTIMATE.with(Cell::get), 519);
                 }
                 "three_key_str_call_thinking_tools" => {
-                    assert_eq!(RAW_SEGMENT_ESTIMATE.with(Cell::get), 135);
+                    assert_eq!(RAW_SEGMENT_ESTIMATE.with(Cell::get), 108);
                 }
                 "sparse_512_empty_parts_tool" => {
-                    assert_eq!(RAW_SEGMENT_ESTIMATE.with(Cell::get), 55);
+                    assert_eq!(RAW_SEGMENT_ESTIMATE.with(Cell::get), 40);
                 }
                 _ => {}
             }
@@ -7623,13 +7673,21 @@ pub(crate) mod tests {
         let (bonus_100, lin_100, hash_100) =
             small_map::count_lookups(|| tool_calls_bonus(&calls_100, 483));
         assert_eq!(bonus_100, 483);
+        assert_eq!(
+            tool_calls_bonus(&calls_100[..16], usize::MAX),
+            6 + 16 * 17,
+            "16 cached-index calls must not add the idx >= 16 dynamic-index bonus"
+        );
+        assert_eq!(
+            tool_calls_bonus(&calls_100[..17], usize::MAX),
+            6 + 16 * 17 + 19,
+            "17th call (idx == 16) must add +2 dynamic-index segments"
+        );
         assert!(
             lin_100 + hash_100 < 60,
             "100-call bonus must stop scanning once budget saturates (got lin={lin_100} hash={hash_100})"
         );
 
-        // Visible 3+ key JSON-string gap: 3 parallel 4-key string calls exceed
-        // the 44-segment allowance and double once via Vec (256 -> 512).
         let par_3_four_key_calls: Vec<Value> = (0..3)
             .map(|c| {
                 json!({
@@ -7656,16 +7714,16 @@ pub(crate) mod tests {
             None,
         )
         .expect("3x4-key string gap");
-        assert_eq!(r_gap.segments.len(), 301);
-        assert_eq!(RAW_SEGMENT_ESTIMATE.with(Cell::get), 214);
+        assert_eq!(r_gap.segments.len(), 181);
+        assert_eq!(RAW_SEGMENT_ESTIMATE.with(Cell::get), 133);
         assert_eq!(INITIAL_SEGMENT_CAP.with(Cell::get), 256);
-        assert_eq!(r_gap.segments.capacity(), 512);
+        assert_eq!(r_gap.segments.capacity(), 256);
 
         INITIAL_SEGMENT_CAP.with(|c| c.set(usize::MAX));
         let d_rendered =
             render_kimi_k3_xtml_prompt_cow(KimiXtml::K3, Cow::Borrowed(&conv_d), &p_tools, None)
                 .expect("shape d");
-        assert_eq!(d_rendered.segments.len(), 442);
+        assert_eq!(d_rendered.segments.len(), 374);
         assert_eq!(INITIAL_SEGMENT_CAP.with(Cell::get), 512);
         assert_eq!(d_rendered.segments.capacity(), 512);
 
@@ -7876,7 +7934,7 @@ pub(crate) mod tests {
             }));
         }
         assert!(find_dirty_tool_run(&dirty_10).is_some());
-        assert_eq!(total_tool_bonus(&dirty_10), 110);
+        assert_eq!(total_tool_bonus(&dirty_10), 14);
         INITIAL_SEGMENT_CAP.with(|c| c.set(usize::MAX));
         let r_dirty_10 = render_kimi_k3_xtml_prompt_cow(
             KimiXtml::K3,
@@ -7885,7 +7943,7 @@ pub(crate) mod tests {
             None,
         )
         .expect("dirty 10");
-        assert_eq!(RAW_SEGMENT_ESTIMATE.with(Cell::get), 226);
+        assert_eq!(RAW_SEGMENT_ESTIMATE.with(Cell::get), 130);
         assert_eq!(INITIAL_SEGMENT_CAP.with(Cell::get), 256);
         assert_eq!(r_dirty_10.segments.capacity(), 256);
 
@@ -8004,7 +8062,6 @@ pub(crate) mod tests {
             assert_eq!(out.segments.capacity(), want_cap, "{label} no realloc");
         }
 
-        // Standalone tool results reserve 20 slots each without pairing.
         let standalone_tools: Vec<Value> = (0..3)
             .map(|i| json!({"role": "tool", "tool": "fn_x", "content": format!("r{i}")}))
             .collect();
@@ -8015,10 +8072,92 @@ pub(crate) mod tests {
             None,
         )
         .expect("standalone tools");
-        assert_eq!(r_tools_only.segments.len(), 60);
-        assert_eq!(RAW_SEGMENT_ESTIMATE.with(Cell::get), 60);
+        assert_eq!(r_tools_only.segments.len(), 30);
+        assert_eq!(RAW_SEGMENT_ESTIMATE.with(Cell::get), 33);
         assert_eq!(INITIAL_SEGMENT_CAP.with(Cell::get), 64);
         assert_eq!(r_tools_only.segments.capacity(), 64);
+
+        for count in [1usize, 4, 16, 17, 33, 46, 49, 50] {
+            for (content, is_str) in [("", false), ("r", true)] {
+                let named: Vec<Value> = (0..count)
+                    .map(|_| json!({"role": "tool", "name": "f", "content": content}))
+                    .collect();
+                let out = render_kimi_k3_xtml_prompt_cow(
+                    KimiXtml::K3,
+                    Cow::Borrowed(&named),
+                    &p_chat_nogen,
+                    None,
+                )
+                .expect("named tool run");
+                let raw = RAW_SEGMENT_ESTIMATE.with(Cell::get);
+                let cap = INITIAL_SEGMENT_CAP.with(Cell::get);
+                if cap < MAX_INITIAL_SEGMENTS {
+                    assert!(
+                        raw >= out.segments.len(),
+                        "named count={count} str={is_str}: raw={raw} < len={}",
+                        out.segments.len()
+                    );
+                }
+                assert!(
+                    cap >= out.segments.len(),
+                    "named count={count} str={is_str}: cap={cap} < len={}",
+                    out.segments.len()
+                );
+                assert_eq!(
+                    out.segments.capacity(),
+                    cap,
+                    "named count={count} str={is_str}: realloc from {cap} to {}",
+                    out.segments.capacity()
+                );
+                if count == 49 && !is_str {
+                    assert_eq!(cap, 512, "49 empty named results stay at 512 cap");
+                }
+
+                let calls: Vec<Value> = (0..count)
+                    .map(|i| {
+                        json!({
+                            "id": format!("c{i}"),
+                            "function": {"name": "f", "arguments": "{}"},
+                        })
+                    })
+                    .collect();
+                let mut unnamed = Vec::with_capacity(count + 1);
+                unnamed.push(json!({"role": "assistant", "content": "", "tool_calls": calls}));
+                for i in 0..count {
+                    unnamed.push(json!({
+                        "role": "tool",
+                        "tool_call_id": format!("c{i}"),
+                        "content": content,
+                    }));
+                }
+                let out_u = render_kimi_k3_xtml_prompt_cow(
+                    KimiXtml::K3,
+                    Cow::Borrowed(&unnamed),
+                    &p_chat_nogen,
+                    None,
+                )
+                .expect("unnamed paired tool run");
+                let raw_u = RAW_SEGMENT_ESTIMATE.with(Cell::get);
+                let cap_u = INITIAL_SEGMENT_CAP.with(Cell::get);
+                if cap_u < MAX_INITIAL_SEGMENTS {
+                    assert!(
+                        raw_u >= out_u.segments.len(),
+                        "unnamed count={count} str={is_str}: raw={raw_u} < len={}",
+                        out_u.segments.len()
+                    );
+                }
+                if out_u.segments.len() <= MAX_INITIAL_SEGMENTS {
+                    assert_eq!(
+                        out_u.segments.capacity(),
+                        cap_u,
+                        "unnamed count={count} str={is_str}: realloc from {cap_u} to {}",
+                        out_u.segments.capacity()
+                    );
+                } else {
+                    assert_eq!(cap_u, MAX_INITIAL_SEGMENTS);
+                }
+            }
+        }
 
         let p_quiet = ChatTemplateParams {
             thinking: Some(false),
@@ -8352,7 +8491,7 @@ pub(crate) mod tests {
                 }
             }
         }
-        for (extra_res, want_bonus) in [(7usize, 83usize), (10, 110), (12, 128)] {
+        for (extra_res, want_bonus) in [(7usize, 14usize), (10, 14), (12, 14)] {
             let mut msgs = vec![json!({
                 "role": "assistant",
                 "content": "",
@@ -8393,7 +8532,7 @@ pub(crate) mod tests {
         ];
         assert_eq!(
             total_tool_bonus(&mirror_12c_1r),
-            183,
+            102,
             "12 calls with 1 result must budget all 12 emitted calls"
         );
         check_case(
@@ -8776,51 +8915,75 @@ pub(crate) mod tests {
         coalesced: &mut Vec<PromptSegment>,
         piecewise: &mut Vec<PromptSegment>,
     ) {
-        let (role_tags, role_attr) = match role {
-            "user" => (ROLE_USER, static_attr!("user")),
-            "system" => (ROLE_SYSTEM, static_attr!("system")),
-            "assistant" => (ROLE_ASSISTANT, static_attr!("assistant")),
+        let role_tags = match role {
+            "user" => ROLE_USER,
+            "system" => ROLE_SYSTEM,
+            "assistant" => ROLE_ASSISTANT,
             other => panic!("unexpected role {other}"),
         };
         push_open_message(coalesced, role_tags, name);
         if let Some(n) = name.filter(|s| !s.is_empty()) {
-            push_open_tag(
-                piecewise,
-                "message",
-                &[
-                    ("role", AttrVal::Static(role_attr)),
-                    ("name", AttrVal::Dynamic(n)),
-                ],
-            );
+            push_piecewise_open_tag(piecewise, "message", &[("role", role), ("name", n)]);
         } else {
-            push_open_tag(
-                piecewise,
-                "message",
-                &[("role", AttrVal::Static(role_attr))],
-            );
+            push_piecewise_open_tag(piecewise, "message", &[("role", role)]);
         }
         for (sys_tag, sys_attr) in [
-            (k3_tags::SYS_TOOL_DECLARE, static_attr!("tool-declare")),
-            (
-                k3_tags::SYS_THINKING_EFFORT,
-                static_attr!("thinking-effort"),
-            ),
-            (k3_tags::SYS_TOOL_CHOICE, static_attr!("tool-choice")),
-            (
-                k3_tags::SYS_RESPONSE_FORMAT,
-                static_attr!("response-format"),
-            ),
+            (k3_tags::SYS_TOOL_DECLARE, "tool-declare"),
+            (k3_tags::SYS_THINKING_EFFORT, "thinking-effort"),
+            (k3_tags::SYS_TOOL_CHOICE, "tool-choice"),
+            (k3_tags::SYS_RESPONSE_FORMAT, "response-format"),
         ] {
             push_static_open_tag(coalesced, sys_tag);
-            push_open_tag(
+            push_piecewise_open_tag(
                 piecewise,
                 "message",
-                &[
-                    ("role", AttrVal::Static(static_attr!("system"))),
-                    ("type", AttrVal::Static(sys_attr)),
-                ],
+                &[("role", "system"), ("type", sys_attr)],
             );
         }
+    }
+
+    pub(crate) fn push_coalesced_and_piecewise_tool_tags(
+        tool_name: &str,
+        index: usize,
+        arg_key: &str,
+        arg_val: &Value,
+        coalesced: &mut Vec<PromptSegment>,
+        piecewise: &mut Vec<PromptSegment>,
+    ) {
+        let mut buf = [0u8; 20];
+        let idx_str = format_usize(index, &mut buf);
+        push_open_tag_indexed(coalesced, k3_tags::TOOL_OPEN_HEAD, tool_name, index);
+        push_piecewise_open_tag(
+            piecewise,
+            "message",
+            &[("role", "tool"), ("tool", tool_name), ("index", idx_str)],
+        );
+        push_open_tag_indexed(coalesced, k3_tags::CALL_OPEN_HEAD, tool_name, index);
+        push_piecewise_open_tag(
+            piecewise,
+            "call",
+            &[("tool", tool_name), ("index", idx_str)],
+        );
+        push_static_open_tag(coalesced, k3_tags::JSON_OBJECT_TAG);
+        push_piecewise_open_tag(piecewise, "json", &[("type", "object")]);
+        push_tool_argument(coalesced, arg_key, ContentRef::Borrowed(arg_val));
+        let ty_str = match arg_val {
+            Value::Bool(_) => "boolean",
+            Value::Null => "null",
+            Value::Number(_) => "number",
+            Value::String(_) => "string",
+            Value::Object(_) => "object",
+            Value::Array(_) => "array",
+        };
+        push_piecewise_open_tag(piecewise, "argument", &[("key", arg_key), ("type", ty_str)]);
+        match arg_val {
+            Value::String(s) => push_text(piecewise, s),
+            Value::Bool(true) => push_static_text(piecewise, "true"),
+            Value::Bool(false) => push_static_text(piecewise, "false"),
+            Value::Null => push_static_text(piecewise, "null"),
+            other => push_text_owned(piecewise, json_dumps::to_string(other)),
+        }
+        push_close_tag(piecewise, k3_tags::ARGUMENT);
     }
 
     #[test]
@@ -8828,18 +8991,18 @@ pub(crate) mod tests {
         fn expand_pieces(segments: &[PromptSegment]) -> Vec<(bool, &str)> {
             let mut out = Vec::new();
             for s in segments {
-                let text = s.text.as_str();
+                let text = s.text_ref().as_str();
                 let seams = s.seam_offsets();
                 if seams.is_empty() {
-                    out.push((s.allow_special, text));
+                    out.push((s.allow_special(), text));
                 } else {
                     let mut pos = 0usize;
                     for &end in seams {
                         let end = usize::from(end);
-                        out.push((s.allow_special, &text[pos..end]));
+                        out.push((s.allow_special(), &text[pos..end]));
                         pos = end;
                     }
-                    out.push((s.allow_special, &text[pos..]));
+                    out.push((s.allow_special(), &text[pos..]));
                 }
             }
             out
@@ -8858,13 +9021,146 @@ pub(crate) mod tests {
         let mut empty_val = Vec::new();
         push_open_tag_dyn(&mut empty_val, k3_tags::ROLE_USER_NAME, "", k3_tags::QUOTE);
         assert_eq!(empty_val.len(), 4);
-        assert_eq!(empty_val[1].text.as_str(), "message role=\"user\" name=\"");
-        assert_eq!(empty_val[2].text.as_str(), "\"");
-        assert!(!PromptSegment::from_static_tag(k3_tags::QUOTE).has_seams());
         assert_eq!(
-            PromptSegment::from_static_tag(k3_tags::QUOTE).seam_offsets(),
-            &[] as &[u8]
+            empty_val[1].text_ref().as_str(),
+            "message role=\"user\" name=\""
         );
+        assert_eq!(empty_val[2].text_ref().as_str(), "\"");
+        for val in [
+            Value::Bool(true),
+            Value::Bool(false),
+            Value::Null,
+            json!(7),
+            json!(1.5),
+            json!(1e3),
+            json!(-0.0),
+            json!(9_007_199_254_740_993_u64),
+            Value::String("s".into()),
+            Value::String("true".into()),
+            Value::String("false".into()),
+            Value::String("null".into()),
+            json!({}),
+            json!([]),
+        ] {
+            for idx in 1..=17usize {
+                for tool_name in ["", "lookup", "a&\"b"] {
+                    for arg_key in ["", "k", "k&\"1"] {
+                        let (mut coal, mut piece) = (Vec::new(), Vec::new());
+                        push_coalesced_and_piecewise_tool_tags(
+                            tool_name, idx, arg_key, &val, &mut coal, &mut piece,
+                        );
+                        assert_eq!(
+                            expand_pieces(&coal),
+                            expand_pieces(&piece),
+                            "tool={tool_name:?} idx={idx} key={arg_key:?} val={val:?}"
+                        );
+                    }
+                }
+            }
+        }
+        for idx in 1..=17usize {
+            let mut segs = Vec::new();
+            push_open_tag_indexed(&mut segs, k3_tags::CALL_OPEN_HEAD, "fn_x", idx);
+            if idx <= 16 {
+                assert_eq!(segs.len(), 5, "idx={idx}: cached index len");
+                assert_eq!(
+                    segs[3].tag_index(),
+                    PromptSegment::from_static_tag(k3_tags::STATIC_INDEX_TAILS[idx - 1])
+                        .tag_index(),
+                    "idx={idx}: cached index slot"
+                );
+            } else {
+                assert_eq!(segs.len(), 7, "idx={idx}: dynamic index len");
+                assert_eq!(
+                    segs[3].tag_index(),
+                    PromptSegment::from_static_tag(k3_tags::INDEX_MID_TAG).tag_index(),
+                    "idx={idx}: dynamic index mid slot"
+                );
+                assert_eq!(
+                    segs[4].tag_index(),
+                    None,
+                    "idx={idx}: dynamic digits uncached"
+                );
+                assert_eq!(segs[4].text_ref().as_str(), "17", "idx={idx}: digits text");
+                assert_eq!(
+                    segs[5].tag_index(),
+                    PromptSegment::from_static_tag(k3_tags::QUOTE).tag_index(),
+                    "idx={idx}: closing quote slot"
+                );
+            }
+        }
+        for literal in ["true", "false", "null"] {
+            let mut segs = Vec::new();
+            let v = Value::String(literal.into());
+            push_tool_argument(&mut segs, "k", ContentRef::Borrowed(&v));
+            assert_eq!(
+                segs[2].tag_index(),
+                None,
+                "string {literal:?}: argument key must stay uncached"
+            );
+            assert_eq!(
+                segs[3].tag_index(),
+                PromptSegment::from_static_tag(k3_tags::TYPE_STRING).tag_index(),
+                "string {literal:?}: type tag must be TYPE_STRING"
+            );
+            assert_eq!(
+                segs[5].tag_index(),
+                None,
+                "string {literal:?}: value segment must carry no slot"
+            );
+            assert_eq!(
+                segs[5].text_ref().as_str(),
+                literal,
+                "string {literal:?}: value text preserved"
+            );
+        }
+        for (val, expected_type, expected_val_tag) in [
+            (Value::Bool(true), k3_tags::TYPE_BOOLEAN, k3_tags::TRUE_VAL),
+            (
+                Value::Bool(false),
+                k3_tags::TYPE_BOOLEAN,
+                k3_tags::FALSE_VAL,
+            ),
+            (Value::Null, k3_tags::TYPE_NULL, k3_tags::NULL_VAL),
+        ] {
+            let mut segs = Vec::new();
+            push_tool_argument(&mut segs, "k", ContentRef::Borrowed(&val));
+            assert_eq!(
+                segs[3].tag_index(),
+                PromptSegment::from_static_tag(expected_type).tag_index(),
+                "literal {val:?}: type slot"
+            );
+            assert_eq!(
+                segs[5].tag_index(),
+                PromptSegment::from_static_tag(expected_val_tag).tag_index(),
+                "literal {val:?}: cached value slot"
+            );
+        }
+        for (val, expected_text) in [
+            (json!(1.5), "1.5"),
+            (json!(1e3), "1000.0"),
+            (json!(-0.0), "-0.0"),
+            (json!(7), "7"),
+            (json!(9_007_199_254_740_993_u64), "9007199254740993"),
+        ] {
+            let mut segs = Vec::new();
+            push_tool_argument(&mut segs, "k", ContentRef::Borrowed(&val));
+            assert_eq!(
+                segs[3].tag_index(),
+                Some(12),
+                "number {val:?}: type tag must be TYPE_NUMBER (slot 12)"
+            );
+            assert_eq!(
+                segs[5].tag_index(),
+                None,
+                "number {val:?}: value segment must carry no slot"
+            );
+            assert_eq!(
+                segs[5].text_ref().as_str(),
+                expected_text,
+                "number {val:?}: formatted text"
+            );
+        }
     }
 
     #[test]
@@ -8934,7 +9230,7 @@ pub(crate) mod tests {
                 push_assistant_tool_calls(&mut segs, std::slice::from_ref(&call))
                     .unwrap_or_else(|e| panic!("{label}/{shape}: {e}"));
                 assert_eq!(
-                    segs.len() == 20,
+                    segs.len() == TOOLS_WRAPPER_SEGMENTS + EMPTY_CALL_SEGMENTS,
                     emitter_empty,
                     "{label}/{shape}: rendered {} segments vs resolver empty={emitter_empty}",
                     segs.len()
@@ -8951,8 +9247,8 @@ pub(crate) mod tests {
     #[test]
     fn tool_call_segment_estimate_holds_across_generated_conversations() {
         // Excluded shapes (1 extra Vec doubling, +0 B net): zero-`tool`-message unpaired chats,
-        // 3+-key JSON-encoded argument strings (past the 44-segment 2-key allowance), and
-        // multi-part (>=2) content arrays on non-`tool` roles (`system`, `user`, `assistant`).
+        // 3+-key JSON argument strings (past `NONEMPTY_STR_CALL_SEGMENTS`), and multi-part (>=2)
+        // content arrays on non-`tool` roles (`system`, `user`, `assistant`).
         let arg_pool: [Option<Value>; 24] = [
             None,
             Some(Value::Null),
@@ -9075,7 +9371,11 @@ pub(crate) mod tests {
                     },
                 )
             } else {
-                let turns = 1 + (case_idx % 4);
+                let turns = if case_idx % 40 == 0 {
+                    8
+                } else {
+                    1 + (case_idx % 4)
+                };
                 let thinking = (case_idx & 4) != 0;
                 let declare_tools = (case_idx & 8) != 0;
                 let add_gen = (case_idx & 16) != 0;
@@ -9121,7 +9421,11 @@ pub(crate) mod tests {
                 }
                 let mut total_results = msgs.iter().filter(|m| role_of(m) == Some("tool")).count();
                 for t in 0..turns {
-                    let n_calls = 1 + (next() % 8);
+                    let n_calls = if case_idx % 40 == 0 {
+                        12 + (next() % 12)
+                    } else {
+                        1 + (next() % 8)
+                    };
                     let mut calls = Vec::with_capacity(n_calls);
                     for c in 0..n_calls {
                         let arg = &arg_pool[next() % arg_pool.len()];

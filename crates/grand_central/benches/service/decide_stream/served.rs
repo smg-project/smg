@@ -227,10 +227,10 @@ fn fill(store: &MemoryStore, objects: &Objects<Members>, catalog: &StageRegistry
         if shadow == "other" {
             let mut other = document.bindings[0].clone();
             "another-model".clone_into(&mut other.matcher.model);
-            other.shadow = named;
+            other.compare = named;
             document.bindings.insert(0, other);
         } else {
-            document.bindings[0].shadow = named;
+            document.bindings[0].compare = named;
         }
     }
     if shape.road.limited() {

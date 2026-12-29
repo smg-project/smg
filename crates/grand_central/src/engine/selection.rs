@@ -141,6 +141,7 @@ mod rt {
     pub(crate) struct NamedDepth {
         pub(crate) overlap: u32,
         pub(crate) predicted: u32,
+        pub(crate) cut: bool,
         pub(crate) complete: bool,
     }
 
@@ -250,6 +251,7 @@ mod rt {
             const EMPTY: NamedDepth = NamedDepth {
                 overlap: 0,
                 predicted: 0,
+                cut: false,
                 complete: false,
             };
             state_holders_slow(decision, &[], facts, table, &EMPTY);
@@ -342,7 +344,8 @@ mod rt {
             return;
         }
         if let Some(th) = profile_threshold(pick, &table.thresholds) {
-            let road = u8::from(d > 0 && whole_clears(d, facts, table.block, th));
+            let clears = depth.cut && th < 1.0 || whole_clears(d, facts, table.block, th);
+            let road = u8::from(d > 0 && clears);
             pick.targets.classed(code(road, outcome));
         }
     }

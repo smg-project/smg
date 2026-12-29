@@ -45,6 +45,7 @@ fn an_answer_says_its_code_and_itself_in_short() {
     };
     assert_eq!(refused.code().as_deref(), Some("rate_limited"));
     assert_eq!(refused.param().as_deref(), Some("model"));
+    assert_eq!(refused.message().as_deref(), Some("slow down"));
     assert!(refused.in_short().starts_with("status 429 ({\"error\""));
     let plain = Answer {
         status: 200,
@@ -53,6 +54,7 @@ fn an_answer_says_its_code_and_itself_in_short() {
     };
     assert_eq!(plain.code(), None);
     assert_eq!(plain.param(), None);
+    assert_eq!(plain.message(), None);
     let none = Answer::none("connection refused".to_string());
     assert_eq!(none.status, 0);
     assert_eq!(none.in_short(), "no answer (connection refused)");

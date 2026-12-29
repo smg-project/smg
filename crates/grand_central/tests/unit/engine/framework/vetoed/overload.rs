@@ -104,18 +104,18 @@ fn a_shadow_uses_the_overload_rule_it_would_have_if_promoted() {
     row.has_capacity = true;
     let (pool, cx) = (PoolFacts::default(), Constraints::default());
     for (binding, live_sheds, shadow_sheds) in [
-        ("profile: bare, shadow: refuse", false, true),
-        ("profile: refuse, shadow: bare", true, false),
-        ("profile: steer, shadow: refuse", false, true),
-        ("profile: refuse, shadow: steer", true, false),
-        ("profile: bare, shadow: steer", false, false),
+        ("profile: bare, compare: refuse", false, true),
+        ("profile: refuse, compare: bare", true, false),
+        ("profile: steer, compare: refuse", false, true),
+        ("profile: refuse, compare: steer", true, false),
+        ("profile: bare, compare: steer", false, false),
         (
-            "profile: bare, shadow: other, canary: { profile: refuse, percent: 5 }",
+            "profile: bare, compare: other, canary: { profile: refuse, percent: 5 }",
             true,
             true,
         ),
         (
-            "profile: other, shadow: bare, overload: { shed_when_all_vetoed: true }",
+            "profile: other, compare: bare, overload: { shed_when_all_vetoed: true }",
             true,
             true,
         ),
@@ -147,12 +147,12 @@ fn conflicting_explicit_refusals_fail_at_load_in_each_binding() {
         "plan: pd-pair, profile: { prefill: steer, decode: refuse }",
         "plan: epd, profile: { prefill: bare, decode: refuse, encode: steer }",
         "plan: pd-pair, profile: { prefill: bare, decode: other }, \
-         shadow: { prefill: steer, decode: refuse }",
-        "plan: pd-pair, profile: { prefill: bare, decode: refuse }, shadow: { prefill: steer }",
+         compare: { prefill: steer, decode: refuse }",
+        "plan: pd-pair, profile: { prefill: bare, decode: refuse }, compare: { prefill: steer }",
         "plan: epd, profile: { prefill: bare, decode: other, encode: refuse }, \
-         shadow: { prefill: steer }",
-        "profile: bare, shadow: refuse, canary: { profile: steer, percent: 5 }",
-        "profile: other, shadow: steer, overload: { shed_when_all_vetoed: true }",
+         compare: { prefill: steer }",
+        "profile: bare, compare: refuse, canary: { profile: steer, percent: 5 }",
+        "profile: other, compare: steer, overload: { shed_when_all_vetoed: true }",
     ] {
         let error = capacity_spec(binding).validate().expect_err(binding);
         assert_eq!(
@@ -252,13 +252,13 @@ fn a_binding_shares_its_refusal_with_the_profiles_a_request_can_name() {
         ("profile: bare, override: allowed", 3, true, None),
         ("profile: refuse, override: allowed", 3, true, None),
         (
-            "profile: bare, override: allowed, shadow: refuse",
+            "profile: bare, override: allowed, compare: refuse",
             2,
             false,
             Some(true),
         ),
         (
-            "profile: refuse, override: allowed, shadow: bare",
+            "profile: refuse, override: allowed, compare: bare",
             2,
             true,
             Some(false),
@@ -311,7 +311,7 @@ fn a_shadow_counts_the_overrides_left_after_promotion() {
     ] {
         for shadow in ["bare", "steer"] {
             let mut spec = capacity_spec(&format!(
-                "profile: refuse, shadow: {shadow}, override: allowed"
+                "profile: refuse, compare: {shadow}, override: allowed"
             ));
             if shadow == "bare" {
                 spec.profiles.remove("steer");
@@ -513,8 +513,8 @@ fn an_audit_resolves_overrides_among_the_profiles_of_each_revision() {
         }
         let [chat, batch] = names;
         spec.bindings = serde_yaml::from_str(&format!(
-            "{unchanged}- {{match: {{model: chat}}, profile: chat, shadow: audit/{chat}, override: allowed}}\n\
-             - {{match: {{model: '*'}}, profile: batch, shadow: audit/{batch}, override: allowed}}"
+            "{unchanged}- {{match: {{model: chat}}, profile: chat, compare: audit/{chat}, override: allowed}}\n\
+             - {{match: {{model: '*'}}, profile: batch, compare: audit/{batch}, override: allowed}}"
         ))
         .expect("two bindings with audited profiles");
         let engine = spec.validate_in(&catalog, &[]).expect("valid revisions");

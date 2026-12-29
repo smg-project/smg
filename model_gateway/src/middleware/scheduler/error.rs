@@ -4,10 +4,8 @@ use axum::{
 };
 
 use super::engine::RejectionReason;
+pub use crate::middleware::HEADER_X_SMG_PREEMPTED;
 use crate::{middleware::SHED_RETRY_AFTER_SECS, routers::error::create_error};
-
-/// Lets clients and proxies tell a preemption 503 apart from an ordinary overload 503.
-pub const HEADER_X_SMG_PREEMPTED: &str = "X-SMG-Preempted";
 
 /// Client-Closed-Request (nginx convention).
 const STATUS_CLIENT_CLOSED_REQUEST: u16 = 499;

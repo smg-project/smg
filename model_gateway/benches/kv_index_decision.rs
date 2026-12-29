@@ -20,14 +20,11 @@ use criterion::Criterion;
 use kv_index::{compute_content_hash, compute_request_content_hashes, request_prefix_hashes};
 use openai_protocol::worker::{HealthCheckConfig, WorkerLoadResponse};
 use smg::{
-    policies::{
-        cost,
-        kv_index::{
-            event_monitor::{bench_support::IndexFeed, KvEventMonitor},
-            index_backend::KvIndex,
-        },
-        CacheAwareConfig, CacheAwarePolicy, LoadBalancingPolicy, SelectWorkerInfo,
+    kv_events::{
+        event_monitor::{bench_support::IndexFeed, KvEventMonitor},
+        index_backend::KvIndex,
     },
+    policies::{cost, CacheAwareConfig, CacheAwarePolicy, LoadBalancingPolicy, SelectWorkerInfo},
     routers::grpc::backend_client::BasicWorkerBuilder,
 };
 use smg_grpc_client::common_proto::{
@@ -38,7 +35,7 @@ use smg_worker::{
     load::state::{one_rank_load, TestFeed},
 };
 
-#[path = "../tests/unit/policies/kv_index/index_backend/mock_streams.rs"]
+#[path = "../tests/unit/kv_events/index_backend/mock_streams.rs"]
 #[expect(
     dead_code,
     reason = "the bench takes the payloads; the exactness tests the checkpoints and prompts too"

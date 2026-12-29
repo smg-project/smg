@@ -69,8 +69,9 @@ use crate::{
     observability::{
         cache_trace,
         metrics::{bool_to_static_str, metrics_labels, Metrics},
+        selection_tag,
     },
-    policies::{selection_tag, PolicyRegistry},
+    policies::PolicyRegistry,
     rate_limit::{RateLimitManager, UsageSettlement},
     routers::{
         common::{

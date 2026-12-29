@@ -8,7 +8,7 @@ use super::Added;
 
 pub(super) const MAX_FAST_FIRST_BYTES: usize = 3;
 /// Minimum byte length of an added token on the fast path so a second-byte filter always applies.
-const MIN_FAST_TOKEN_BYTES: usize = 2;
+pub(super) const MIN_FAST_TOKEN_BYTES: usize = 2;
 /// Consecutive failed candidates before handing the remaining slice to the automaton.
 pub(super) const HANDOVER_MISS_LIMIT: u8 = 16;
 /// Failed-candidate work budget divisor: failed hashing and probe comparisons are bounded by

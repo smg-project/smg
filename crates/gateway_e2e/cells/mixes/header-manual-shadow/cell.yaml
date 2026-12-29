@@ -1,4 +1,4 @@
-shows: A header binding's label places a burst on the labelled worker alone, and the binding's round-robin shadow, held to the same label, agrees on every pick.
+shows: A header binding's label places a burst on the labelled worker alone, and the binding's round-robin compare profile, held to the same label, agrees on every pick.
 
 workers:
   # Each serves its own context length: the label the binding pins `x-pin` by.
@@ -21,15 +21,15 @@ expect:
       status: 200
       worker: { a: 2, b: 2 }
       in_turn: true
-  # The shadow's picks reach no worker.
+  # The compare profile's picks reach no worker.
   - received: { a: 2, b: 10 }
-  # The shadow decides over the binding's labelled workers too, so its
+  # The compare profile decides over the binding's labelled workers too, so its
   # turns meet `b` alone. Over both workers, half would name `a`.
   - metric:
-      name: smg_policy_shadow_decisions_total
+      name: smg_policy_compare_decisions_total
       labels: { binding: "0", side: single, kind: agreed }
       is: 8
   - metric:
-      name: smg_policy_shadow_decisions_total
+      name: smg_policy_compare_decisions_total
       labels: { binding: "0", side: single, kind: other-target }
       is: 0

@@ -547,7 +547,7 @@ fn shaded(document: &mut PolicySpec) {
         document.profiles.insert(name.clone(), twin);
         sides.insert(side.to_owned(), name);
     }
-    document.bindings[0].shadow = Some(ShadowSpec::Sides(sides));
+    document.bindings[0].compare = Some(ShadowSpec::Sides(sides));
 }
 
 /// Shadows compare against the binding's own profiles, so a canary pair skips them on both calls.
@@ -581,7 +581,7 @@ fn a_pair_its_canary_decides_beside_a_match_asks_no_sides_shadow() {
     let (host, _) = canaried([true; 2], BY_HEADER, |document| {
         shaded(document);
         let mut rest = document.bindings[0].clone();
-        rest.shadow = None;
+        rest.compare = None;
         document.bindings[0].matcher.prompt_tokens = Some(Bounds {
             min: Some(LONG),
             max: None,

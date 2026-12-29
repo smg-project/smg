@@ -20,7 +20,7 @@ use aho_corasick::{
     packed, AhoCorasick, AhoCorasickBuilder, Anchored, Input, MatchKind, Span, StartKind,
 };
 use rayon::prelude::*;
-use rustc_hash::{FxBuildHasher, FxHashMap};
+use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet};
 use serde::Serialize;
 use serde_json::Value;
 use thread_local::ThreadLocal;
@@ -203,6 +203,106 @@ fn processors() -> usize {
     std::thread::available_parallelism().map_or(usize::MAX, usize::from)
 }
 
+/// Appends the ids of a prompt's serial segments straight to the caller's buffer, lazily borrowing
+/// this thread's [`PieceCache`] at the first serial piece and reusing `mapped`. A pool-sized piece
+/// (which encodes into a temporary buffer and copies) or a declined piece releases the borrow.
+pub(crate) struct PieceSession<'a> {
+    encoder: &'a NativeEncoder,
+    total_bytes: usize,
+    cache: Option<RefMut<'a, PieceCache>>,
+    mapped: String,
+    inside: Option<Inside<'a>>,
+    warmed: bool,
+}
+
+impl PieceSession<'_> {
+    /// Appends the ids of `text` to `ids`. On `Err`, `ids` is truncated back to its length on
+    /// entry and the cache borrow and contention guard are released for the caller's fallback.
+    /// After a non-empty serial call the session retains this thread's piece cache until a pool
+    /// handoff, `Err`, or drop; while held, another encode on the same encoder on this thread
+    /// panics in `borrow_mut`.
+    pub(crate) fn encode_into(
+        &mut self,
+        model: Option<&ModelWrapper>,
+        text: &str,
+        added: bool,
+        at_start: bool,
+        ids: &mut Vec<u32>,
+    ) -> Result<(), Fallback> {
+        if text.is_empty() {
+            return Ok(());
+        }
+        if NativeEncoder::worth_the_pool(text) {
+            self.cache = None;
+            self.inside = None;
+            let tmp = self
+                .encoder
+                .encode_units(model, text, true, added, false, at_start)?;
+            ids.extend_from_slice(&tmp);
+            return Ok(());
+        }
+        let cache = self.cache.get_or_insert_with(|| {
+            let first = !std::mem::replace(&mut self.warmed, true);
+            let mut cache = if first {
+                self.encoder.piece_cache_for_text(self.total_bytes)
+            } else {
+                self.encoder.piece_cache_for_call()
+            };
+            if self.total_bytes >= READ_BACK_MIN_BYTES {
+                let others = self.encoder.inside.fetch_add(1, Ordering::Relaxed);
+                self.inside = Some(Inside(&self.encoder.inside));
+                if first {
+                    if others >= self.encoder.processors {
+                        if cache.reads_back(Instant::now(), self.total_bytes) {
+                            cache.packed.read_through();
+                        }
+                    } else {
+                        cache.last_long = None;
+                    }
+                }
+            }
+            cache
+        });
+        let words = text.len() >= WORD_SCAN_MIN_BYTES;
+        let saved = ids.len();
+        let res = if !added && self.encoder.normalizer == Normalizer::None {
+            self.encoder.encode_serial(
+                model,
+                &[Segment::Text(text)],
+                words,
+                at_start,
+                &mut self.mapped,
+                ids,
+                cache,
+            )
+        } else {
+            let gaps = (self.encoder.normalizer != Normalizer::None && !self.encoder.in_form(text))
+                .then(|| self.encoder.normalized_gaps(text, added));
+            let units = match &gaps {
+                Some(gaps) => self.encoder.units_of(gaps, false, added),
+                None => self.encoder.units(text, false, added),
+            };
+            self.encoder.encode_serial(
+                model,
+                units.as_slice(),
+                words,
+                at_start,
+                &mut self.mapped,
+                ids,
+                cache,
+            )
+        };
+        if let Err(fb) = res {
+            cache.waiting.clear();
+            ids.truncate(saved);
+            self.cache = None;
+            self.inside = None;
+            return Err(fb);
+        }
+        Ok(())
+    }
+}
+
 struct Inside<'a>(&'a AtomicUsize);
 
 impl Drop for Inside<'_> {
@@ -322,6 +422,7 @@ struct Walks {
     chain_block_words: usize,
     chain_block_non_words: usize,
     chain_as_words: usize,
+    chain_as_ascii: usize,
     chain_as_non_words: usize,
     folded_compares: [usize; Walks::COUNT],
 }
@@ -354,6 +455,7 @@ impl Walks {
         chain_block_words: 0,
         chain_block_non_words: 0,
         chain_as_words: 0,
+        chain_as_ascii: 0,
         chain_as_non_words: 0,
         folded_compares: [0; Self::COUNT],
     };
@@ -409,10 +511,13 @@ impl Walks {
         });
     }
 
-    fn count_chain_as(words: bool) {
+    fn count_chain_as(words: bool, ascii: bool) {
         Self::update(|walks| {
             if words {
                 walks.chain_as_words += 1;
+                if ascii {
+                    walks.chain_as_ascii += 1;
+                }
             } else {
                 walks.chain_as_non_words += 1;
             }
@@ -581,6 +686,7 @@ fn escape_literal(literal: &str) -> String {
     out
 }
 
+/// Word at a time: in `stretches`, 64-byte chunks slow short runs.
 fn first_non_ascii(bytes: &[u8]) -> Option<usize> {
     const HIGH_BITS: u64 = 0x8080_8080_8080_8080;
     let (words, _) = bytes.as_chunks::<8>();
@@ -1048,6 +1154,14 @@ struct Sought {
 
 impl AddedTokens {
     pub(crate) fn build(tokens: &[Added]) -> Result<Option<Self>, Declined> {
+        Self::build_with_fast(tokens, true)
+    }
+
+    fn build_automaton_only(tokens: &[Added]) -> Result<Option<Self>, Declined> {
+        Self::build_with_fast(tokens, false)
+    }
+
+    fn build_with_fast(tokens: &[Added], build_fast: bool) -> Result<Option<Self>, Declined> {
         if tokens.is_empty() {
             return Ok(None);
         }
@@ -1076,7 +1190,7 @@ impl AddedTokens {
                         .collect()
                 }),
             prefixes,
-            fast: FastAdded::of(tokens),
+            fast: build_fast.then(|| FastAdded::of(tokens)).flatten(),
         }))
     }
 
@@ -1231,6 +1345,13 @@ impl AddedSlot {
         })
     }
 
+    fn automaton_of(tokens: &[Added]) -> Result<Self, Declined> {
+        Ok(match AddedTokens::build_automaton_only(tokens)? {
+            None => Self::None,
+            Some(added) => Self::Automaton(added),
+        })
+    }
+
     #[inline(always)]
     fn split<'t>(&self, text: &'t str, mut f: impl FnMut(Segment<'t>)) {
         match self {
@@ -1241,6 +1362,185 @@ impl AddedSlot {
             Self::None => f(Segment::Text(text)),
         }
     }
+
+    #[inline(always)]
+    fn split_from<'t>(&self, text: &'t str, from: usize, mut f: impl FnMut(Segment<'t>)) {
+        match self {
+            Self::Automaton(added) => {
+                added.emit_split(text, added.matches_automaton_from(text, from), f);
+            }
+            Self::Fast(added) => {
+                debug_assert!(
+                    from == 0,
+                    "split_from with non-zero offset is only called after merged handover on Automaton slots"
+                );
+                added.split_fast(text, f);
+            }
+            Self::None => f(Segment::Text(text)),
+        }
+    }
+}
+
+/// Maximum combined added-token count for the two-set fast-scan merge.
+const MAX_MERGE_TOKENS: usize = 2_048;
+/// Maximum byte length of any added token in a merged fast scan.
+const MAX_MERGE_TOKEN_BYTES: usize = 96;
+/// Maximum distinct framed opening bytes accepted by the framed-set verifier.
+const MAX_MERGE_FRAMED_GROUPS: usize = 2;
+
+/// Single-pass fast scanner over disjoint raw and normalized added tokens.
+struct MergedFast {
+    fast: FastAdded,
+    ids: Box<[u32]>,
+}
+
+impl MergedFast {
+    fn try_build(normalizer: Normalizer, raw: &[Added], normalized: &[Added]) -> Option<Self> {
+        if normalizer != Normalizer::None || !are_disjoint_framed_sets(raw, normalized) {
+            return None;
+        }
+        let mut combined = Vec::with_capacity(raw.len() + normalized.len());
+        combined.extend_from_slice(raw);
+        combined.extend_from_slice(normalized);
+        let fast = FastAdded::of(&combined)?;
+        let ids = combined.iter().map(|token| token.id).collect();
+        Some(Self { fast, ids })
+    }
+}
+
+#[inline(always)]
+fn set_bit(set: &mut [u64; 4], byte: u8) {
+    set[usize::from(byte >> 6)] |= 1u64 << (byte & 63);
+}
+
+#[inline(always)]
+fn bit(set: &[u64; 4], byte: u8) -> bool {
+    (set[usize::from(byte >> 6)] >> (byte & 63)) & 1 != 0
+}
+
+fn has_boundary_overlap(left: &[u8], right: &[u8]) -> bool {
+    let limit = left.len().min(right.len());
+    (1..limit).any(|overlap| left[left.len() - overlap..] == right[..overlap])
+}
+
+fn has_any_substring(needles: &[&[u8]], haystacks: &[&[u8]]) -> bool {
+    needles.iter().any(|&needle| {
+        let finder = memchr::memmem::Finder::new(needle);
+        haystacks.iter().any(|hay| finder.find(hay).is_some())
+    })
+}
+
+/// Holds when no raw token can overlap a normalized token in any text (no equality, containment
+/// or prefix-suffix overlap), so one leftmost-longest scan of the union splits as the raw scan
+/// followed by the normalized scan of each raw gap does.
+fn are_disjoint_framed_sets(raw: &[Added], normalized: &[Added]) -> bool {
+    if raw.is_empty() || normalized.is_empty() || raw.len() + normalized.len() > MAX_MERGE_TOKENS {
+        return false;
+    }
+    let mut first_counts = [0u16; 256];
+    for token in raw.iter().chain(normalized.iter()) {
+        let len = token.content.len();
+        if token.lstrip
+            || token.rstrip
+            || !(fast_added::MIN_FAST_TOKEN_BYTES..=MAX_MERGE_TOKEN_BYTES).contains(&len)
+        {
+            return false;
+        }
+        first_counts[usize::from(token.content.as_bytes()[0])] += 1;
+    }
+    let mut opens = [0u8; MAX_MERGE_FRAMED_GROUPS];
+    let mut open_len = 0usize;
+    let mut open_mask = [0u64; 4];
+    for (byte, &count) in first_counts.iter().enumerate() {
+        if count >= 2 {
+            if open_len == MAX_MERGE_FRAMED_GROUPS {
+                return false;
+            }
+            opens[open_len] = byte as u8;
+            open_len += 1;
+            set_bit(&mut open_mask, byte as u8);
+        }
+    }
+    if open_len == 0 {
+        return false;
+    }
+    let mut close_mask = [0u64; 4];
+    for &open in &opens[..open_len] {
+        let mut closers = [0u8; 2];
+        let mut closer_len = 0usize;
+        for token in raw.iter().chain(normalized.iter()) {
+            let bytes = token.content.as_bytes();
+            if bytes[0] != open {
+                continue;
+            }
+            let last = bytes[bytes.len() - 1];
+            if !closers[..closer_len].contains(&last) {
+                if closer_len == closers.len() {
+                    return false;
+                }
+                closers[closer_len] = last;
+                closer_len += 1;
+                set_bit(&mut close_mask, last);
+            }
+        }
+    }
+    if (0..4).any(|word| open_mask[word] & close_mask[word] != 0) {
+        return false;
+    }
+    let delim_mask = std::array::from_fn(|word| open_mask[word] | close_mask[word]);
+    let mut raw_framed = Vec::new();
+    let mut raw_res = Vec::new();
+    let mut norm_framed = Vec::new();
+    let mut norm_res = Vec::new();
+    for (tokens, framed, residuals) in [
+        (raw, &mut raw_framed, &mut raw_res),
+        (normalized, &mut norm_framed, &mut norm_res),
+    ] {
+        for token in tokens {
+            let bytes = token.content.as_bytes();
+            if bit(&open_mask, bytes[0]) {
+                if bytes[1..bytes.len() - 1]
+                    .iter()
+                    .any(|&b| bit(&delim_mask, b))
+                {
+                    return false;
+                }
+                framed.push(bytes);
+            } else {
+                if bytes.iter().any(|&b| bit(&delim_mask, b)) {
+                    return false;
+                }
+                residuals.push(bytes);
+            }
+        }
+    }
+    if open_len + raw_res.len() + norm_res.len() > fast_added::MAX_FAST_FIRST_BYTES {
+        return false;
+    }
+    let (small, large) = if raw_framed.len() <= norm_framed.len() {
+        (&raw_framed, &norm_framed)
+    } else {
+        (&norm_framed, &raw_framed)
+    };
+    let seen: FxHashSet<&[u8]> = small.iter().copied().collect();
+    if large.iter().any(|bytes| seen.contains(bytes)) {
+        return false;
+    }
+    if has_any_substring(&raw_res, &norm_framed) || has_any_substring(&norm_res, &raw_framed) {
+        return false;
+    }
+    for &left in &raw_res {
+        for &right in &norm_res {
+            if memchr::memmem::find(left, right).is_some()
+                || memchr::memmem::find(right, left).is_some()
+                || has_boundary_overlap(left, right)
+                || has_boundary_overlap(right, left)
+            {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 /// Control-span matcher wrapping [`AddedTokens`] with a non-ASCII first-byte fast path.
@@ -1655,6 +1955,7 @@ pub(crate) struct NativeEncoder {
     image_opens: Option<Box<[bool; 256]>>,
     raw_added: AddedSlot,
     normalized_added: AddedSlot,
+    merged_fast: Option<MergedFast>,
     stages: Vec<Stage>,
     space_inside: bool,
     byte_split: bool,
@@ -1765,14 +2066,24 @@ impl NativeEncoder {
             Some(_) => None,
         };
         let alphabet = bytes_char();
+        let merged_fast = MergedFast::try_build(normalizer, &raw, &normalized);
+        let (raw_added, normalized_added) = if merged_fast.is_some() {
+            (
+                AddedSlot::automaton_of(&raw)?,
+                AddedSlot::automaton_of(&normalized)?,
+            )
+        } else {
+            (AddedSlot::of(&raw)?, AddedSlot::of(&normalized)?)
+        };
         Ok(Self {
             end_anchored: stages.iter().any(|stage| stage.pattern.end_anchored()),
             mapped_from,
             image_opens: Self::image_opening_bytes(&stages, mapped_from, &alphabet),
             nfc_quick: (normalizer == Normalizer::Nfc).then(NfcQuick::read),
             normalizer,
-            raw_added: AddedSlot::of(&raw)?,
-            normalized_added: AddedSlot::of(&normalized)?,
+            raw_added,
+            normalized_added,
+            merged_fast,
             byte_split: stages.iter().any(|stage| stage.pattern.has_byte_split()),
             space_inside: stages
                 .iter()
@@ -1845,6 +2156,7 @@ impl NativeEncoder {
             nfc_quick: None,
             raw_added: AddedSlot::of(&raw)?,
             normalized_added: AddedSlot::of(&normalized)?,
+            merged_fast: None,
             stages: Vec::new(),
             space_inside: false,
             byte_split: false,
@@ -2696,6 +3008,7 @@ impl NativeEncoder {
             normalizer: Normalizer::None,
             raw_added: AddedSlot::of(&specials)?,
             normalized_added: AddedSlot::None,
+            merged_fast: None,
             nfc_quick: None,
             end_anchored: false,
             mapped_from: None,
@@ -2968,6 +3281,17 @@ impl NativeEncoder {
         )
     }
 
+    pub(crate) fn open_piece_session(&self, total_bytes: usize) -> PieceSession<'_> {
+        PieceSession {
+            encoder: self,
+            total_bytes,
+            cache: None,
+            mapped: String::new(),
+            inside: None,
+            warmed: false,
+        }
+    }
+
     pub(crate) fn encode_with(
         &self,
         model: Option<&ModelWrapper>,
@@ -3110,24 +3434,35 @@ impl NativeEncoder {
             Some(_) => cache.last_long = None,
             None => {}
         }
-        self.encode_serial(model, units, words, at_start, &mut ids, &mut cache)?;
+        let mut mapped = String::new();
+        self.encode_serial(
+            model,
+            units,
+            words,
+            at_start,
+            &mut mapped,
+            &mut ids,
+            &mut cache,
+        )?;
         ids.extend_from_slice(after);
         Ok(ids)
     }
 
+    #[inline(always)]
+    #[expect(clippy::too_many_arguments)]
     fn encode_serial(
         &self,
         model: Option<&ModelWrapper>,
         units: &[Segment<'_>],
         words: bool,
         at_start: bool,
+        mapped: &mut String,
         ids: &mut Vec<u32>,
         cache: &mut PieceCache,
     ) -> Result<(), Fallback> {
-        let mut mapped = String::new();
         for (index, unit) in units.iter().enumerate() {
             let marker = self.marker_before(units, index, at_start);
-            self.encode_unit(model, unit, marker, words, &mut mapped, ids, cache)?;
+            self.encode_unit(model, unit, marker, words, mapped, ids, cache)?;
         }
         self.answer_rest(ids, cache);
         Ok(())
@@ -3140,11 +3475,20 @@ impl NativeEncoder {
             "Caf\u{e9} na\u{ef}ve \u{4f60}\u{597d} \u{2014} the user's question: what is 2 + 2?\n",
         ];
         let mut cache = PieceCache::with_share(self.piece_cache_share());
+        let mut mapped = String::new();
         for text in TEXTS {
             let units = self.units(text, false, true);
             let mut ids = Vec::with_capacity(text.len() / 3 + 8);
             if self
-                .encode_serial(model, units.as_slice(), false, true, &mut ids, &mut cache)
+                .encode_serial(
+                    model,
+                    units.as_slice(),
+                    false,
+                    true,
+                    &mut mapped,
+                    &mut ids,
+                    &mut cache,
+                )
                 .is_err()
             {
                 break;
@@ -3179,17 +3523,83 @@ impl NativeEncoder {
         })
     }
 
+    #[cfg(test)]
+    pub(crate) fn unit_count_for_test(&self, text: &str, chunked: bool, added: bool) -> usize {
+        self.units(text, chunked, added).as_slice().len()
+    }
+
     fn units<'t>(&self, text: &'t str, chunked: bool, added: bool) -> Units<'t> {
         let mut units = Units::new();
         if !added {
             self.push_text(text, chunked, &mut units);
             return units;
         }
+        if let Some(merged) = &self.merged_fast {
+            self.push_merged(merged, text, chunked, &mut units);
+            return units;
+        }
+        self.push_two_set(text, chunked, &mut units);
+        units
+    }
+
+    #[inline(always)]
+    fn push_two_set<'t>(&self, text: &'t str, chunked: bool, units: &mut Units<'t>) {
         self.raw_added.split(text, |segment| match segment {
             Segment::Added(id) => units.push(Segment::Added(id)),
-            Segment::Text(text) => self.push_normalized(text, chunked, &mut units),
+            Segment::Text(gap) => self.push_normalized(gap, chunked, units),
         });
-        units
+    }
+
+    /// Kept apart from `push_two_set`: a captured offset slows the hot two-set path.
+    #[inline(always)]
+    fn push_two_set_from<'t>(
+        &self,
+        text: &'t str,
+        from: usize,
+        chunked: bool,
+        units: &mut Units<'t>,
+    ) {
+        let mut norm_from = from;
+        self.raw_added
+            .split_from(text, from, |segment| match segment {
+                Segment::Added(id) => {
+                    norm_from = 0;
+                    units.push(Segment::Added(id));
+                }
+                Segment::Text(gap) => {
+                    let at = std::mem::take(&mut norm_from);
+                    self.push_normalized_from(gap, at, chunked, units);
+                }
+            });
+    }
+
+    #[inline(never)]
+    fn push_merged<'t>(
+        &self,
+        merged: &MergedFast,
+        text: &'t str,
+        chunked: bool,
+        units: &mut Units<'t>,
+    ) {
+        let mut state = FastState::default();
+        let mut cursor = 0usize;
+        while let Some((range, index)) = merged.fast.next_match(text, &mut state) {
+            if range.start > cursor {
+                self.push_text(&text[cursor..range.start], chunked, units);
+            }
+            units.push(Segment::Added(merged.ids[index]));
+            cursor = range.end;
+        }
+        if state.handed_over {
+            if cursor < text.len() {
+                // `FastAdded::next_match` ruled out every token start in `cursor..state.at`.
+                self.push_two_set_from(&text[cursor..], state.at - cursor, chunked, units);
+            }
+            return;
+        }
+        if cursor < text.len() {
+            self.push_text(&text[cursor..], chunked, units);
+        }
     }
 
     fn units_of<'g>(&self, gaps: &'g [Gap<'_>], chunked: bool, added: bool) -> Units<'g> {
@@ -3228,6 +3638,21 @@ impl NativeEncoder {
             Segment::Added(id) => units.push(Segment::Added(id)),
             Segment::Text(text) => self.push_text(text, chunked, units),
         });
+    }
+
+    #[inline(always)]
+    fn push_normalized_from<'t>(
+        &self,
+        text: &'t str,
+        from: usize,
+        chunked: bool,
+        units: &mut Units<'t>,
+    ) {
+        self.normalized_added
+            .split_from(text, from, |segment| match segment {
+                Segment::Added(id) => units.push(Segment::Added(id)),
+                Segment::Text(text) => self.push_text(text, chunked, units),
+            });
     }
 
     fn push_text<'t>(&self, text: &'t str, chunked: bool, units: &mut Units<'t>) {
@@ -3484,6 +3909,7 @@ impl NativeEncoder {
                     chain.pieces_other(
                         text,
                         words,
+                        cache.unit_ascii,
                         #[inline(always)]
                         move |start, end| {
                             if let Err(declined) = self.tokenize_piece_in_place_split(
@@ -4850,3 +5276,5 @@ impl NativeEncoder {
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+pub(crate) use tests::byte_level_tokenizer_without_0x7f;

@@ -54,6 +54,7 @@ fn a_pick_states_its_workers_entry_of_the_rows_its_host_named() {
             drawn_idle_peer: false,
             tree: None,
             cap: Cap::Unsaid,
+            cut: false,
         }),
         ..request(&asked, 7, NOW)
     };

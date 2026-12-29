@@ -139,9 +139,7 @@ async fn a_reader_panic_ends_the_chat_stream_with_an_error_event_and_done() {
     assert!(logs.contain("request_id=\"chatcmpl-eof\""));
     assert!(logs.contain("table=\"qwen3\""));
     assert!(logs.contain("panic.message="));
-    // The marker is quoted in the trap's own message, and quoted spans are
-    // elided from the line.
-    assert!(!logs.contain(MARKER));
+    logs.assert_only_debug_quotes(MARKER);
 }
 
 #[tokio::test]
@@ -174,7 +172,7 @@ async fn a_reader_panic_answers_the_whole_chat_with_a_500_under_its_code() {
     assert_counted_once(&scrape);
     assert!(logs.contain("The response's reader panicked; the request ends with an error"));
     assert!(logs.contain("request_id=\"chatcmpl-eof\""));
-    assert!(!logs.contain(MARKER));
+    logs.assert_only_debug_quotes(MARKER);
 }
 
 #[tokio::test]
@@ -217,7 +215,7 @@ async fn a_reader_panic_ends_the_messages_stream_with_its_error_event() {
     );
     assert_counted_once(&scrape);
     assert!(logs.contain("panic.message="));
-    assert!(!logs.contain(MARKER));
+    logs.assert_only_debug_quotes(MARKER);
 }
 
 #[tokio::test]

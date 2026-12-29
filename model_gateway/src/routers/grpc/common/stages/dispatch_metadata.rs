@@ -2,7 +2,7 @@
 //! plan and the attempt's worker selection.
 
 use crate::{
-    policies::selection_tag,
+    observability::selection_tag,
     routers::grpc::context::{DispatchMetadata, ExecutionPlan, WorkerSelection},
 };
 

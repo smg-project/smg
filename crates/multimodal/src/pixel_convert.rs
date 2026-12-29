@@ -631,6 +631,25 @@ impl WireWriter {
         None
     }
 
+    /// Whether this writer holds a vector patch-grid formula (`bfloat16` on AVX2 `x86_64`).
+    pub(crate) fn has_patch_formula(&self) -> bool {
+        #[cfg(target_arch = "x86_64")]
+        {
+            matches!(
+                self,
+                Self::Half {
+                    formula: Some(_),
+                    ..
+                }
+            )
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            let _ = self;
+            false
+        }
+    }
+
     /// `false`, with `dst` as it was, where this writer holds no formula for a patch layout; its
     /// caller then walks the patches through the tables.
     pub(crate) fn write_patches(&self, dst: &mut [u8], rgb: &[u8], layout: &PatchGrid) -> bool {

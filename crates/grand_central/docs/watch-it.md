@@ -79,7 +79,7 @@ These are new with Grand Central:
 | Series | What it shows |
 |---|---|
 | `smg_policy_faults_total{kind}` | Panics Grand Central caught and counted: `decision`, `event` or `upkeep`. |
-| `smg_policy_shadow_decisions_total{binding,side,kind}` | [Shadow](policy-spec.md#a-shadow-profile) decisions, by the binding's position in the spec, the side of its plan, and the result: `agreed`, `other-target`, `other-outcome` or `skipped`. |
+| `smg_policy_compare_decisions_total{binding,side,kind}` | [Compare profile](policy-spec.md#a-compare-profile) decisions, by the binding's position in the spec, the side of its plan, and the result: `agreed`, `other-target`, `other-outcome` or `skipped`. |
 | `smg_policy_admission_*` | What a spec's admissions count: [the metrics page](metrics.md#admissions) has the ten families. |
 | `smg_policy_sheds_total{reason,name}` | Requests that Grand Central refused, by the reason and by the stage or check that stopped the decision: [the metrics page](metrics.md#refusals-by-reason-and-name) has the five reasons. |
 | `smg_policy_placed_without_controller_total{reason}` | On a gateway under a controller: the requests it placed by itself, by why: [the metrics page](metrics.md#requests-a-gateway-placed-by-itself) has the nine reasons. |
@@ -100,7 +100,10 @@ The four `smg_*_policy_branch_total` series and `smg_kv_index_lookup_seconds` ar
 `smg_policy_session_table_full_total` counts keyed decisions that a full session table turned away at lookup.
 
 To compare a spec with the built-in policies, read the request series, which keep their names: `smg_router_request_errors_total` and `smg_router_request_duration_seconds`.
-The first token has two series: the gRPC routers write `smg_router_ttft_seconds`, for streamed answers alone, and the HTTP pair route writes `smg_pd_ttft_seconds`.
+The first token has two series.
+The gRPC routers and the HTTP route to a single worker write `smg_router_ttft_seconds`, for streamed answers alone.
+The HTTP pair route writes `smg_pd_ttft_seconds`.
+[The times of an answer](metrics.md#the-times-of-an-answer) says which HTTP answers have no first token.
 
 ## Series of the controller
 
@@ -128,7 +131,7 @@ The series to watch first:
 | `smg_grand_central_circuit_breakers_open` | The workers whose circuit breaker on the controller is open. A filter that reads it, such as `healthy`, keeps them out of a decision. |
 
 The two spec series appear once the controller has applied its first spec.
-The controller also serves `smg_policy_faults_total`, `smg_policy_shadow_decisions_total`, `smg_policy_sheds_total`, `smg_policy_session_table_full_total`, the admission series and `smg_policy_hosts`, the count of gateways that its frames stated last.
+The controller also serves `smg_policy_faults_total`, `smg_policy_compare_decisions_total`, `smg_policy_sheds_total`, `smg_policy_session_table_full_total`, the admission series and `smg_policy_hosts`, the count of gateways that its frames stated last.
 Only the leader checks its workers' health, so sum `smg_worker_health_checks_total` over every controller.
 [The metrics page](metrics.md#the-services-metrics) has every series of the controller, with its label values.
 

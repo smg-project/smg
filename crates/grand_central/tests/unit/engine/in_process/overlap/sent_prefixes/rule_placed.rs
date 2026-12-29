@@ -8,7 +8,7 @@ fn a_pick_the_sessions_rule_placed_is_recorded_by_the_rules_word_at_both_writes(
             document.generation = 1;
             let twin = document.profiles["cache_aware"].clone();
             document.profiles.insert("twin".into(), twin);
-            document.bindings[0].shadow = Some(ShadowSpec::Profile("twin".into()));
+            document.bindings[0].compare = Some(ShadowSpec::Profile("twin".into()));
             let profile = document
                 .profiles
                 .get_mut("cache_aware")
