@@ -44,7 +44,9 @@ use crate::{
     observability::metrics::{metrics_labels, Metrics},
     routers::{
         common::STREAM_UPSTREAM_BODY_OVER,
-        http::{request_stream::CappedBodyStream, stream_failure::cause},
+        http::{
+            answer_times::AnswerTimes, request_stream::CappedBodyStream, stream_failure::cause,
+        },
     },
 };
 
@@ -226,10 +228,12 @@ impl BoundPost<'_> {
     ) -> Response {
         let selection = self.admitted.selection;
         let worker = selection.target().worker();
+        let mut times = None;
         let upstream = match self
             .send(body, || {
                 WorkerMetrics::record_worker_request(worker.as_ref());
                 count.count();
+                times = AnswerTimes::sent_now(route, mode.hides_first_token);
             })
             .await
         {
@@ -239,9 +243,9 @@ impl BoundPost<'_> {
                 return convert_reqwest_error(e);
             }
         };
-        upstream
-            .forward(router, mode, selection.relay_source(model_id, route), guard)
-            .await
+        let mut source = selection.relay_source(model_id, route);
+        source.times = times;
+        upstream.forward(router, mode, source, guard).await
     }
 
     async fn send(

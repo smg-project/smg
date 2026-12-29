@@ -223,11 +223,11 @@ impl PrefixAffinityParams {
     }
 }
 
-/// The KV-pressure gate: the fleet's KV-usage spread, or the usage the
-/// hottest candidate crosses, past which the profile's affinity stages
-/// yield to load. The stage orders nothing itself. A profile has one gate:
-/// its `kv-pressure` entries write the same limits. Limits that are off (1
-/// and above) count as the same.
+/// The KV limits of the affinity stages. Where a candidate that `prefix-affinity`
+/// would prefer for a request is past one, load decides that request;
+/// `warmup-slice` passes over such a candidate. The stage orders nothing
+/// itself. All `kv-pressure` entries of a profile write the same limits;
+/// limits that are off (1 and above) count as the same.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[non_exhaustive]
@@ -236,13 +236,13 @@ pub struct KvPressureParams {
     #[serde(default = "one")]
     #[schemars(extend("exclusiveMinimum" = 0))]
     pub weight: f32,
-    /// The usage spread above which load wins; above zero, 1 and above
-    /// switches the rule off (default 1).
+    /// A candidate's KV usage above the coldest candidate's; above zero, 1
+    /// and above switches the limit off (default 1).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("exclusiveMinimum" = 0))]
     pub spread: Option<f32>,
-    /// The usage the hottest candidate crosses for affinity to yield to
-    /// load; above zero, 1 and above switches the rule off (default 1).
+    /// A candidate's own KV usage; above zero, 1 and above switches the
+    /// limit off (default 1).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("exclusiveMinimum" = 0))]
     pub ceiling: Option<f32>,

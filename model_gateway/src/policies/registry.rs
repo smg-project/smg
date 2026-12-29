@@ -41,9 +41,9 @@ use crate::{
         ManualAssignmentMode, PdPairingMode, PolicyConfig, RouterConfig, RoutingKeyOverrideConfig,
         DEFAULT_GRAND_CENTRAL_ANSWER_WAIT_MS,
     },
+    kv_events::event_monitor::KvEventMonitor,
     mesh::adapters::TreeSyncAdapter,
     observability::{cache_trace, metrics::Metrics},
-    policies::kv_index::event_monitor::KvEventMonitor,
     routers::common::{
         header_utils::{
             extract_routing_key_hint_named, parse_routing_tokens_hint, ROUTING_KEY_HINT_MAX_BYTES,
@@ -3342,7 +3342,7 @@ mod tests {
     fn hinted_policy_publication_races_integration_setter() {
         use std::sync::Barrier;
 
-        use crate::policies::kv_index::event_monitor::KvEventMonitor;
+        use crate::kv_events::event_monitor::KvEventMonitor;
 
         const ADDERS: usize = 4;
 

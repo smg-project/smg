@@ -179,8 +179,14 @@ fn the_holders_of_one_match_are_one_group_whatever_the_seed() {
     ];
     let mut seen = [0u32; 2];
     for seed in 0..512 {
-        assert_eq!(scores(&gated, &seeded(seed), &spread), vec![1.0; 3]);
         let scored = scores(&gated, &seeded(seed), &balanced);
+        // Only a draw of the hot holder's match leaves the request to load.
+        let pressed = if scored[0] == 1.0 {
+            vec![1.0; 3]
+        } else {
+            scored.clone()
+        };
+        assert_eq!(scores(&gated, &seeded(seed), &spread), pressed);
         seen[usize::from(scored == [0.5, 1.0, 0.5])] += 1;
         assert!(scored == [1.0, 0.5, 0.5] || scored == [0.5, 1.0, 0.5]);
     }

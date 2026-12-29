@@ -47,12 +47,12 @@ use super::{
 };
 use crate::{
     config::CacheIndexKind,
-    mesh::adapters::tree_sync::{RepairEntry, TreeDelta, TreeRepairPage, TreeSyncAdapter},
-    observability::{cache_trace, metrics::Metrics},
-    policies::kv_index::{
+    kv_events::{
         event_monitor::KvEventMonitor,
         index_backend::{KvIndex, CHAIN_INDEX_MAX_WORKERS},
     },
+    mesh::adapters::tree_sync::{RepairEntry, TreeDelta, TreeRepairPage, TreeSyncAdapter},
+    observability::{cache_trace, metrics::Metrics},
 };
 
 const WARMUP_MISS_BLOCKS: f64 = 4.0;

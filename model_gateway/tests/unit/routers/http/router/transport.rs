@@ -681,6 +681,7 @@ fn relay_abort_releases_only_the_reader() {
                         usage: None,
                         samples: None,
                         keeps_frame: false,
+                        hides_first_token: false,
                     };
                     let source = winner.relay_source(UNKNOWN_MODEL_ID, "/generate");
                     upstream.forward(&router, mode, source, guard).await

@@ -11,7 +11,9 @@ use std::{
     },
 };
 
-const PARALLEL_MIN_BYTES: usize = 1 << 19;
+/// Measured split crossover across image resizes and wire writers: below 2 MiB a pool wake-up
+/// costs more than serial work on one or two concurrent requests.
+pub(super) const PARALLEL_MIN_BYTES: usize = 2 << 20;
 const MAX_TASKS_PER_OPERATION: usize = 8;
 const DEFAULT_POOL_THREADS: usize = 8;
 /// Overrides the dedicated pool's size (a positive thread count): threads one image may use.
@@ -177,29 +179,85 @@ pub(crate) fn on_caller<R>(operation: impl FnOnce() -> R) -> R {
     operation()
 }
 
+/// Pure split decision: tasks to spawn for a site's byte gate, output bytes, work items, per-task
+/// grain, and currently free pool workers.
+#[inline]
+pub(super) fn split_task_count(
+    min_bytes: usize,
+    output_bytes: usize,
+    work_items: usize,
+    min_items_per_task: usize,
+    free_workers: usize,
+) -> usize {
+    debug_assert!(min_items_per_task > 0);
+    let floor = min_bytes.max(PARALLEL_MIN_BYTES);
+    if free_workers <= 1
+        || output_bytes < floor
+        || work_items < min_items_per_task.saturating_mul(2)
+    {
+        return 1;
+    }
+    (work_items / min_items_per_task)
+        .min(free_workers)
+        .clamp(1, MAX_TASKS_PER_OPERATION)
+}
+
+#[inline]
+fn task_count_for(
+    mode: Parallelism,
+    min_bytes: usize,
+    output_bytes: usize,
+    work_items: usize,
+    min_items_per_task: usize,
+) -> usize {
+    if ON_CALLER.get() {
+        return 1;
+    }
+    let threads = match mode {
+        Parallelism::Inline => return 1,
+        Parallelism::Pool(threads) => threads.get(),
+    };
+    let free = if threads <= 1 {
+        0
+    } else {
+        threads.saturating_sub(BUSY_TASKS.load(Ordering::Relaxed))
+    };
+    split_task_count(
+        min_bytes,
+        output_bytes,
+        work_items,
+        min_items_per_task,
+        free,
+    )
+}
+
 pub(crate) fn task_count(
     output_bytes: usize,
     work_items: usize,
     min_items_per_task: usize,
 ) -> usize {
-    debug_assert!(min_items_per_task > 0);
-    if ON_CALLER.get() {
-        return 1;
-    }
-    let threads = match parallelism() {
-        Parallelism::Inline => return 1,
-        Parallelism::Pool(threads) => threads.get(),
-    };
-    if output_bytes < PARALLEL_MIN_BYTES || work_items < 2 * min_items_per_task {
-        return 1;
-    }
-    let free = threads.saturating_sub(BUSY_TASKS.load(Ordering::Relaxed));
-    if free <= 1 {
-        return 1;
-    }
-    (work_items / min_items_per_task)
-        .min(free)
-        .clamp(1, MAX_TASKS_PER_OPERATION)
+    task_count_above(
+        PARALLEL_MIN_BYTES,
+        output_bytes,
+        work_items,
+        min_items_per_task,
+    )
+}
+
+/// Like [`task_count`], with a per-site byte gate independent of `min_items_per_task`.
+pub(super) fn task_count_above(
+    min_bytes: usize,
+    output_bytes: usize,
+    work_items: usize,
+    min_items_per_task: usize,
+) -> usize {
+    task_count_for(
+        parallelism(),
+        min_bytes,
+        output_bytes,
+        work_items,
+        min_items_per_task,
+    )
 }
 
 /// Whole tasks asked of the pool and not yet ended: the queue ahead of the next one, which
@@ -268,6 +326,81 @@ mod tests {
     fn small_operations_stay_serial() {
         assert_eq!(task_count(PARALLEL_MIN_BYTES - 1, 1_024, 1), 1);
         assert_eq!(task_count(PARALLEL_MIN_BYTES, 63, 32), 1);
+    }
+
+    #[test]
+    fn split_task_count_pins_gates_grain_cap_and_caller_rules() {
+        use crate::vision::{
+            processors::{
+                glm53_flash::{WIRE_PATCHES_GRAIN as GG, WIRE_PATCHES_SPLIT_MIN_BYTES as GB},
+                qwen_vl_base::{PATCH_BLOCKS_GRAIN as QG, PATCH_BLOCKS_SPLIT_MIN_BYTES as QB},
+            },
+            transforms::{
+                pil_both_work_bytes, DEINTERLEAVE_GRAIN as DG, DEINTERLEAVE_SPLIT_MIN_BYTES as DB,
+            },
+        };
+
+        const MIB2: usize = 2 << 20;
+        const MIB4: usize = 4 << 20;
+        const MIB5: usize = 5 << 20;
+        const MIB12: usize = 12 << 20;
+        const P: usize = PARALLEL_MIN_BYTES;
+
+        assert_eq!((QG, GG, DG), (32, 32, 32));
+        let cases = [
+            ("global_below", P, MIB2 - 1, usize::MAX, 1, 8, 1),
+            ("global_at", P, MIB2, usize::MAX, 1, 8, 8),
+            ("clamp_below", 1, MIB2 - 1, 1024, 32, 8, 1),
+            ("clamp_at", 1, MIB2, 64, 32, 8, 2),
+            ("grain_below", MIB5, MIB5, 63, 32, 8, 1),
+            ("grain_at", MIB5, MIB5, 64, 32, 8, 2),
+            ("grain_three", MIB5, MIB5, 96, 32, 8, 3),
+            ("cap_max", P, P, usize::MAX, 1, 12, 8),
+            ("cap_free", P, P, 1024, 32, 3, 3),
+            ("free_zero", P, usize::MAX, usize::MAX, 1, 0, 1),
+            ("free_one", P, usize::MAX, usize::MAX, 1, 1, 1),
+            ("free_two", P, usize::MAX, usize::MAX, 1, 2, 2),
+            ("grain_overflow", MIB5, MIB5, 1024, usize::MAX, 8, 1),
+            ("qwen_below", QB, MIB5 - 1, 576, QG, 8, 1),
+            ("qwen_at", QB, MIB5, 576, QG, 8, 8),
+            ("glm_below", GB, MIB4 - 1, 3136, GG, 8, 1),
+            ("glm_at", GB, MIB4, 3136, GG, 8, 8),
+            ("deint_below", DB, MIB12 - 1, (1 << 20) - 1, DG, 8, 1),
+            ("deint_at", DB, MIB12, 1 << 20, DG, 8, 8),
+            ("deint_1344", DB, 1344 * 1344 * 12, 1344 * 1344, DG, 8, 8),
+            (
+                "pil_below",
+                P,
+                pil_both_work_bytes(MIB2 - 2, MIB2, 4),
+                756,
+                32,
+                8,
+                1,
+            ),
+            (
+                "pil_at",
+                P,
+                pil_both_work_bytes(MIB2, MIB2, 4),
+                756,
+                32,
+                8,
+                8,
+            ),
+        ];
+        for (name, min_bytes, output_bytes, work_items, grain, free, want) in cases {
+            assert_eq!(
+                split_task_count(min_bytes, output_bytes, work_items, grain, free),
+                want,
+                "{name}"
+            );
+        }
+
+        on_caller(|| assert_eq!(task_count_above(QB, usize::MAX, usize::MAX, 1), 1));
+        assert_eq!(
+            task_count_for(Parallelism::Inline, QB, usize::MAX, usize::MAX, 1),
+            1
+        );
+        assert_eq!(task_count_above(QB, MIB5 - 1, 576, QG), 1);
     }
 
     #[test]

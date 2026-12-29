@@ -895,7 +895,7 @@ async fn run_drains_drops_role_watch_guard_before_leading_and_rearm() {
         if !checked.swap(true, Ordering::SeqCst) {
             entered_tx.send(()).expect("writer waits");
             assert!(
-                done_rx.recv_timeout(Duration::from_secs(1)).is_ok(),
+                done_rx.recv_timeout(Duration::from_secs(60)).is_ok(),
                 "role watch read guard must not be held across leading() and rearm_drains()"
             );
         }

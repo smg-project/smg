@@ -142,6 +142,7 @@ async fn assert_no_stale_dispatch(stream_request: bool) {
                         usage: None,
                         samples: None,
                         keeps_frame: false,
+                        hides_first_token: false,
                     },
                     UNKNOWN_MODEL_ID,
                     "/generate",

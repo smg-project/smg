@@ -16,7 +16,7 @@ use crate::policies::{normalize_model_key, PolicyRegistry};
 
 mod admission;
 #[cfg(test)]
-#[path = "../../../tests/unit/policies/kv_index/event_monitor/gateway_tests.rs"]
+#[path = "../../tests/unit/kv_events/event_monitor/gateway_tests.rs"]
 mod gateway_tests;
 mod index_sink;
 mod recovery;
@@ -394,7 +394,7 @@ pub mod bench_support {
     use smg_worker::kv_events::apply::{apply_events, WorkerIndexState};
 
     use super::KvEventMonitor;
-    use crate::policies::kv_index::index_backend::{KvIndex, WorkerBlocks};
+    use crate::kv_events::index_backend::{KvIndex, WorkerBlocks};
 
     impl KvEventMonitor {
         /// Make `index` the model's index, as a worker's first subscription would; a later
@@ -451,5 +451,5 @@ impl fmt::Debug for KvEventMonitor {
 }
 
 #[cfg(test)]
-#[path = "../../../tests/unit/policies/kv_index/event_monitor/tests.rs"]
+#[path = "../../tests/unit/kv_events/event_monitor/tests.rs"]
 mod tests;

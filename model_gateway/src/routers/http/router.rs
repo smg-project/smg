@@ -124,6 +124,7 @@ use crate::{
             wire::Wire,
         },
         http::{
+            answer_times::states_failure,
             request_body::{
                 ask_usage_frame, serialize_request_body, serialize_request_body_preserving_fields,
                 RequestBodyError,
@@ -163,6 +164,7 @@ struct StreamRelayMode {
     /// Whether the route asked the stream's worker for its usage frame: the relay then keeps that
     /// frame from the client, which did not ask for it.
     keeps_frame: bool,
+    hides_first_token: bool,
 }
 
 mod binding;
@@ -1496,6 +1498,9 @@ impl Router {
             usage: attempt.usage_target.cloned(),
             samples: Some(attempt.samples),
             keeps_frame: false,
+            hides_first_token: attempt
+                .lease
+                .with_view(|view| view.request.hides_first_token()),
         }
     }
 
@@ -2212,7 +2217,7 @@ impl Router {
         &self,
         reply: Response<S>,
         mode: StreamRelayMode,
-        source: RelaySource,
+        mut source: RelaySource,
         load_guard: WorkerLoadGuard,
     ) -> Response
     where
@@ -2224,6 +2229,7 @@ impl Router {
             usage,
             samples,
             keeps_frame,
+            ..
         } = mode;
         let (parts, stream) = reply.into_parts();
         let status = parts.status;
@@ -2289,6 +2295,8 @@ impl Router {
             {
                 Ok(body) => {
                     if status.is_success() {
+                        source.times.take_if(|_| states_failure(&body));
+                        source.record_times(None);
                         // One reading for the tenant's metrics and for the
                         // request's end. Under a spec that limits tokens
                         // the end takes the answer's tokens, ahead of the
@@ -2404,6 +2412,7 @@ impl Router {
                 usage,
                 samples: None,
                 keeps_frame: false,
+                hides_first_token: false,
             },
             RelaySource::new(model_id, route, Arc::clone(worker)),
             load_guard,
@@ -4263,6 +4272,10 @@ mod realtime_under_controller;
 #[cfg(test)]
 #[path = "../../../tests/unit/routers/http/router/selection.rs"]
 mod selection;
+
+#[cfg(test)]
+#[path = "../../../tests/unit/routers/http/router/answer_times.rs"]
+mod answer_times;
 
 #[cfg(test)]
 #[path = "../../../tests/unit/routers/http/router/usage_frame.rs"]
@@ -8402,6 +8415,7 @@ mod tests {
                     usage: None,
                     samples: None,
                     keeps_frame: false,
+                    hides_first_token: false,
                 },
                 RelaySource::new("m", "/v1/chat/completions", Arc::clone(&worker)),
                 WorkerLoadGuard::with_key(Arc::clone(&worker), None),
