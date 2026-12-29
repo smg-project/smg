@@ -1895,6 +1895,7 @@ mod tests {
             const OVER_ALLOC_PATCH: u32 = MAX_ALLOC_PATCH + 1;
             const MAX_TEMPORAL: usize = max_temporal(isize::MAX as u64) as usize;
             const MAX_PRE_PATCH: u32 = max_pre_patch(usize::MAX as u64) as u32;
+            // The 32-bit arithmetic of the un-gated asserts below, checked on every target.
             const _: () = {
                 let (lim, p) = (i32::MAX as u64 - F32_A, max_alloc_patch(i32::MAX as u64));
                 let over = 2 * (p + 1) * (p + 1) * 3 * F32_B;
