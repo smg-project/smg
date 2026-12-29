@@ -26,13 +26,13 @@ use mock_worker::drain::{InFlight, WorkerInFlight};
 use openai_protocol::worker::RuntimeType;
 use parking_lot::Mutex;
 use prost_types::Timestamp;
-use rustix::process::Signal;
+use rustix::process::{kill_process, waitid, Pid, Signal, WaitId, WaitIdOptions};
 use serde_json::{json, Value};
 use smg_grand_central::service::{
     elector::{ElectionSettings, FileLease, LeaseBackend, LeaseRecord},
     proto::{
         self, decision::Outcome, explain_request::Key, grand_central_client::GrandCentralClient,
-        register_worker_request::Mode, worker_event::Event,
+        register_worker_request::Mode, snapshot_request::Slice, worker_event::Event,
     },
 };
 use tokio::{net::TcpListener as Listener, sync::Notify, task::JoinSet, time};
@@ -48,12 +48,15 @@ use crate::{
 
 pub mod churn;
 mod receipts;
+mod takeover;
 mod unit;
+
+pub use takeover::{check_takeover, leads_between, spec_text, Takeover, LIMIT};
 
 const LEADER: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
 const STANDBY: IpAddr = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2));
 
-const OPERATOR: &str = "faults-operator";
+pub const OPERATOR: &str = "faults-operator";
 const GATEWAY_HOST: &str = "faults";
 const DECISION_PRECISION: Duration = Duration::from_micros(1);
 const ASKS_FOR_A_DATE: u32 = 3;
@@ -535,6 +538,20 @@ impl Fleet {
         }
     }
 
+    /// A woken leader can answer again, so the new leader must know each pick that a worker sees
+    /// from then on.
+    pub fn explained_since(&self, woken: Instant) -> Result<(), String> {
+        let rows = self.requests.rows.lock();
+        let unknown = |row: &&Receipt| row.entered >= woken && matches!(row.pick, Ok(None));
+        match rows.iter().find(unknown) {
+            Some(row) => Err(format!(
+                "request {} reached worker {}, and the new leader did not pick it",
+                row.id, row.worker
+            )),
+            None => Ok(()),
+        }
+    }
+
     pub fn usage(
         self,
         mut routes: HashMap<usize, (SocketAddr, &str, WriteTimes)>,
@@ -973,8 +990,11 @@ enum KillSkip {
 enum KillAttempt {
     Unchanged,
     Skipped(KillSkip),
-    Killed((RangeInclusive<Instant>, SystemTime, Duration)),
+    Killed(Signaled),
 }
+
+/// The signal's span, its start on the wall clock, and the lease's age then.
+type Signaled = (RangeInclusive<Instant>, SystemTime, Duration);
 
 struct LeaseRead {
     started: time::Instant,
@@ -1012,7 +1032,7 @@ impl LeaseRead {
         let previous = self.record.term;
         let second = killed
             .duration_since(UNIX_EPOCH + TERMS_FROM)
-            .map_err(|_| format!("SIGKILL at {killed:?} precedes the first term"))?
+            .map_err(|_| format!("the signal at {killed:?} precedes the first term"))?
             .as_secs();
         if term <= previous || term < second {
             return Err(format!(
@@ -1041,7 +1061,7 @@ impl LeaseRead {
         let acquired = UNIX_EPOCH + Duration::from_micros(self.record.acquired_at_micros);
         acquired.duration_since(killed).map_err(|_| {
             format!(
-                "lease {:?} acquired before SIGKILL at {killed:?}",
+                "lease {:?} acquired before the signal at {killed:?}",
                 self.record
             )
         })
@@ -1144,6 +1164,42 @@ fn check_exit(
     Ok(())
 }
 
+/// Stops the process while it is outside the lease file's lock: a stopped holder of that lock
+/// would keep the standby from the lease.
+fn stop(pid: u32, lock: &Path) -> Result<(), String> {
+    let pid = pid_of(pid)?;
+    let held = File::options().write(true).open(lock);
+    let held = held.map_err(|error| format!("{}: {error}", lock.display()))?;
+    held.lock().map_err(|error| error.to_string())?;
+    kill_process(pid, Signal::STOP).map_err(|error| format!("SIGSTOP: {error}"))?;
+    // A parent hears of the stop once every thread has stopped.
+    let either = WaitIdOptions::STOPPED | WaitIdOptions::EXITED | WaitIdOptions::NOWAIT;
+    match waitid(WaitId::Pid(pid), either) {
+        Ok(Some(status)) if status.stopped() => Ok(()),
+        other => Err(format!("the leader did not stop: {other:?}")),
+    }
+}
+
+fn pid_of(pid: u32) -> Result<Pid, String> {
+    let pid = i32::try_from(pid).ok().and_then(Pid::from_raw);
+    pid.ok_or_else(|| "no process id".to_owned())
+}
+
+/// A request that holds two leases counts twice against its worker.
+fn leased_once(rows: &[proto::LeaseRow]) -> Result<(), String> {
+    let mut seen = HashSet::new();
+    match rows
+        .iter()
+        .find(|row| !seen.insert((&row.gateway_id, &row.request_id)))
+    {
+        Some(twice) => Err(format!("a second lease of one request: {twice:?}")),
+        None => Ok(()),
+    }
+}
+
+/// A gateway reports an end right after its answer.
+const LEASES_END_WITHIN: Duration = Duration::from_secs(5);
+
 const NUMBERS: usize = 16;
 
 fn start_leader<T>(
@@ -1241,6 +1297,14 @@ impl Controllers {
         self.election
     }
 
+    pub fn leader_address(&self) -> SocketAddr {
+        self.processes.replicas[self.leads].gateway
+    }
+
+    pub fn lease_path(&self) -> &Path {
+        self.lease_file.path()
+    }
+
     pub fn standby_address(&self) -> SocketAddr {
         self.processes.replicas[1].gateway
     }
@@ -1326,9 +1390,60 @@ impl Controllers {
     pub async fn kill_leader(
         &mut self,
         at: KillAt,
+        overload: impl AsyncFnMut(SocketAddr) -> Result<(), String>,
+        in_flight: impl AsyncFnMut(),
+    ) -> Result<(Signaled, [u32; 4]), String> {
+        let sent = self
+            .signal_leader(at, overload, in_flight, Replica::kill)
+            .await?;
+        let status = self.processes.replicas[0].exited()?;
+        let after = LeaseRead::read(&mut self.lease_file)?;
+        check_exit(status, &self.latest.record, &after.record)?;
+        Ok(sent)
+    }
+
+    /// Stops the leader just after a renewal. Its drop kills it, stopped or not.
+    pub async fn pause_leader(
+        &mut self,
+        overload: impl AsyncFnMut(SocketAddr) -> Result<(), String>,
+        in_flight: impl AsyncFnMut(),
+    ) -> Result<(Signaled, [u32; 4]), String> {
+        let lock = self.lease_file.path().with_added_extension("lock");
+        let pause = |leader: &mut Replica| stop(leader.pid(), &lock);
+        let sent = self
+            .signal_leader(KillAt::AfterRenewal, overload, in_flight, pause)
+            .await?;
+        if LeaseRead::read(&mut self.lease_file)?.record != self.latest.record {
+            return Err("the lease changed between the final read and the stop".to_owned());
+        }
+        Ok(sent)
+    }
+
+    /// Wakes the paused leader. It must answer a Leader call, and not as the leader.
+    pub async fn resume_leader(&mut self) -> Result<Instant, String> {
+        let old = &mut self.processes.replicas[..1];
+        let woken = Instant::now();
+        kill_process(pid_of(old[0].pid())?, Signal::CONT)
+            .map_err(|error| format!("SIGCONT: {error}"))?;
+        while woken.elapsed() < ROOM {
+            if let [answer] = &self.record.sample(old).await[..] {
+                if answer.info.is_leader {
+                    return Err(format!("the old leader still leads: {answer:?}"));
+                }
+                return Ok(woken);
+            }
+            time::sleep(PACE).await;
+        }
+        Err(format!("the old leader answered no call in {ROOM:?}"))
+    }
+
+    async fn signal_leader(
+        &mut self,
+        at: KillAt,
         mut overload: impl AsyncFnMut(SocketAddr) -> Result<(), String>,
         mut in_flight: impl AsyncFnMut(),
-    ) -> Result<((RangeInclusive<Instant>, SystemTime, Duration), [u32; 4]), String> {
+        mut signal: impl FnMut(&mut Replica) -> Result<(), String>,
+    ) -> Result<(Signaled, [u32; 4]), String> {
         let delay = at.delay(self.election);
         let mut read = || LeaseRead::read(&mut self.lease_file);
         let last = &mut self.latest;
@@ -1342,15 +1457,12 @@ impl Controllers {
             let check = overload(admin);
             let wait = in_flight();
             let wall = async { SystemTime::now() };
-            let kill = async { leader.kill() };
+            let kill = async { signal(leader) };
             match last
                 .try_kill(delay, deadline, &mut read, (check, wait), wall, kill)
                 .await?
             {
-                KillAttempt::Killed(sample) => {
-                    check_exit(leader.exited()?, &last.record, &read()?.record)?;
-                    return Ok((sample, unused));
-                }
+                KillAttempt::Killed(sample) => return Ok((sample, unused)),
                 KillAttempt::Skipped(why) => {
                     let slot = match why {
                         KillSkip::ReadLate => 0,
@@ -1370,6 +1482,42 @@ impl Controllers {
              and {sampled_late} at the clock sample or a new renewal",
             KILL_TOLERANCE + IN_FLIGHT_WAIT + SIGNAL_TOLERANCE
         ))
+    }
+
+    /// While `work` runs, no request holds two leases. Soon after it, no lease is left.
+    pub async fn leases_through<T>(
+        &self,
+        work: impl Future<Output = Result<T, String>>,
+    ) -> Result<T, String> {
+        let mut door = self.control().await?;
+        let mut leases = async || {
+            let mut ask = proto::SnapshotRequest::default();
+            ask.slices = vec![Slice::Leases.into()];
+            let page = door.get_snapshot(stating(ask)).await;
+            let rows = page
+                .map_err(|status| status.to_string())?
+                .into_inner()
+                .leases;
+            leased_once(&rows).map(|()| rows)
+        };
+        let mut work = pin!(work);
+        let done = loop {
+            leases().await?;
+            if let Ok(done) = time::timeout(PACE, &mut work).await {
+                break done?;
+            }
+        };
+        let ended = Instant::now();
+        loop {
+            let left = leases().await?;
+            if left.is_empty() {
+                return Ok(done);
+            }
+            if ended.elapsed() > LEASES_END_WITHIN {
+                return Err(format!("leases left over: {left:?}"));
+            }
+            time::sleep(PACE).await;
+        }
     }
 
     pub async fn wait_for_leader(&mut self, killed: SystemTime) -> Result<Duration, String> {
@@ -1459,7 +1607,7 @@ fn flags<'a>(spec: &'a Path, told: &'a str, extra: &[&'a OsStr]) -> Vec<&'a OsSt
     flags
 }
 
-fn stating<T>(message: T) -> Request<T> {
+pub fn stating<T>(message: T) -> Request<T> {
     let mut call = Request::new(message);
     call.metadata_mut()
         .insert("x-smg-principal", AsciiMetadataValue::from_static(OPERATOR));
