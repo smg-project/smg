@@ -850,18 +850,19 @@ impl DerefMut for Told {
 }
 
 #[derive(Debug, Default)]
-struct FileMutex(Mutex<File>);
+struct FileMutex(Mutex<File>, AtomicBool);
 
 impl FileMutex {
     #[inline(always)]
     fn lock(&self) -> FileLock<'_> {
-        FileLock(self.0.lock(), Wakes::default())
+        FileLock(self.0.lock(), Wakes::default(), &self.1)
     }
 }
 
 /// Releases `File` before dropping `Wakes` so wakers never execute under `Tickets::file`.
+/// Its drop says in the flag whether a ticket waits; `unlocked` leaves the flag to that drop.
 #[derive(Debug)]
-struct FileLock<'a>(MutexGuard<'a, File>, Wakes);
+struct FileLock<'a>(MutexGuard<'a, File>, Wakes, &'a AtomicBool);
 
 impl FileLock<'_> {
     fn into_wakes(mut self) -> Wakes {
@@ -898,6 +899,7 @@ impl Drop for FileLock<'_> {
         if !self.0.turned.wakes.is_empty() {
             self.1.append(std::mem::take(&mut self.0.turned.wakes));
         }
+        self.2.store(!self.0.held.is_empty(), Ordering::Relaxed);
     }
 }
 
@@ -2642,6 +2644,10 @@ impl Tickets {
         self.file.lock().first.clone()
     }
 
+    pub(super) fn any_waits(&self) -> bool {
+        self.file.1.load(Ordering::Relaxed)
+    }
+
     pub(crate) fn orders_wake(&self) -> Arc<Notify> {
         Arc::clone(&self.file.lock().turned.orders)
     }
@@ -2653,7 +2659,7 @@ impl Tickets {
             ..File::default()
         };
         Self {
-            file: FileMutex(Mutex::new(file)),
+            file: FileMutex(Mutex::new(file), AtomicBool::default()),
             #[cfg(feature = "follower")]
             asked: asked::AskedTickets::default(),
             #[cfg(feature = "controller")]
@@ -3912,7 +3918,7 @@ impl Tickets {
     /// still queues its stated band for its model; the new load limits then decide its turn.
     /// If the spec gives the band another queue, a waiting ticket is refiled there by its
     /// arrival ([`Order::refiled`]). The new load limits count no worker until a request asks
-    /// for the model's list, so one such ticket per pass gets its turn with nothing booked, and
+    /// for the model's list, so one such ticket per upkeep gets its turn with nothing booked, and
     /// its request asks for the list ([`Room::unlisted`]). Any other waiting ticket gets its
     /// turn at once, with nothing booked: the new spec decides its request without holding it.
     /// A turn booked under the old spec keeps naming the old room, so its booking is never
