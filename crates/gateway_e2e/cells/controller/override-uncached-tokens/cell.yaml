@@ -1,0 +1,60 @@
+shows: "Under a remote controller, a policy with match.uncached_tokens and override: allowed switches to the warm binding once KV events land and honors x-smg-policy-profile there while refusing unknown profile names with 400."
+
+not_under:
+  - file: not-under-locked.yaml
+    why: A locked warm binding ignores x-smg-policy-profile, splitting warm_named across both workers and not refusing warm_unknown.
+
+controller: { replicas: [lead] }
+
+gateway:
+  args: [--grand-central-answer-wait-ms, "50"]
+
+workers:
+  - name: a
+    wire: grpc
+    args: [--context-length, "65536", --engine, realistic]
+  - name: b
+    wire: grpc
+    args: [--context-length, "32768", --engine, realistic]
+
+script:
+  - send:
+      as: cold_prime
+      headers: { x-smg-policy-profile: cached }
+      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: &walk "w100 w101 w102 w103 w104 w105 w106 w107 w108 w109 w110 w111 w112 w113 w114 w115 w101 w102 w103 w104 w105 w106 w107 w108 w109 w110 w111 w112 w113 w114 w115 w100 w102 w103 w104 w105 w106 w107 w108 w109 w110 w111 w112 w113 w114 w115 w100 w101 w103 w104 w105 w106 w107 w108 w109 w110 w111 w112 w113 w114 w115 w100 w101 w102 w104 w105 w106 w107 w108 w109 w110 w111 w112 w113 w114 w115 w100 w101 w102 w103 w105 w106 w107 w108 w109 w110 w111 w112 w113 w114 w115 w100 w101 w102 w103 w104 w106 w107 w108 w109 w110 w111 w112 w113 w114 w115 w100 w101 w102 w103 w104 w105 w107 w108 w109 w110 w111 w112 w113 w114 w115 w100 w101 w102 w103 w104 w105 w106 w108 w109 w110 w111 w112 w113 w114 w115 w100 w101 w102 w103 w104 w105 w106 w107 w109 w110 w111 w112 w113 w114 w115 w100 w101 w102 w103 w104 w105 w106 w107 w108" }] }
+  - send:
+      as: cold_unknown
+      headers: { x-smg-policy-profile: missing }
+      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: "u200 u201 u202 u203 u204 u205 u206 u207 u208 u209 u210 u211 u212 u213 u214 u215 u201 u202 u203 u204 u205 u206 u207 u208 u209 u210 u211 u212 u213 u214 u215 u200 u202 u203 u204 u205 u206 u207 u208 u209 u210 u211 u212 u213 u214 u215 u200 u201 u203 u204 u205 u206 u207 u208 u209 u210 u211 u212 u213 u214 u215 u200 u201 u202 u204 u205 u206 u207 u208 u209 u210 u211 u212 u213 u214 u215 u200 u201 u202 u203 u205 u206 u207 u208 u209 u210 u211 u212 u213 u214 u215" }] }
+  - until:
+      metric: { of: lead, name: smg_kv_index_blocks, labels: { worker: "${b}" }, min: 10 }
+  - send:
+      as: warm_named
+      count: 4
+      headers: { x-smg-policy-profile: cached }
+      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: *walk }] }
+  - send:
+      as: warm_bare
+      count: 4
+      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: *walk }] }
+  - send:
+      as: warm_unknown
+      count: 2
+      headers: { x-smg-policy-profile: missing }
+      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: *walk }] }
+
+expect:
+  - answers: { of: cold_prime, status: 200, worker: { b: 1 } }
+  - answers: { of: cold_unknown, status: 200, worker: { b: 1 } }
+  - answers: { of: warm_named, status: 200, worker: { b: 4 } }
+  - answers: { of: warm_bare, status: 200, worker: { a: 2, b: 2 }, in_turn: true }
+  - answers:
+      of: warm_unknown
+      status: 400
+      code: unknown_policy_profile
+      headers:
+        retry-after: { present: false }
+      attempts: 0
+  - received: { a: 2, b: 8 }
+  - metric: { of: lead, name: smg_kv_index_blocks, labels: { worker: "${b}" }, min: 10 }
+  - metric: { name: smg_worker_selection_total, labels: { policy: controller, connection_mode: grpc }, is: 10 }

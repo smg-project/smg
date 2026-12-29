@@ -258,7 +258,7 @@ fn each_side_of_a_pair_states_its_own_session_verdict() {
         });
         let issued = issue(engine, &keyed(), &decision, LeaseId(9), true);
         let (prefill, _) = issued.expect("a pair's lease");
-        let decode = issue_decode(engine, engine, &keyed(), &decision, &prefill, 9_900);
+        let decode = issue_decode(engine, engine, &keyed(), &decision, (&prefill, None), 9_900);
         let decode = decode.expect("the decode side's lease");
         (prefill.session_verdict, decode.session_verdict)
     };
@@ -601,6 +601,7 @@ fn a_pairs_decision_alone_is_its_leasing_forms_and_takes_no_id_and_tells_no_stag
         super::super::decided(
             leasing.engine.loaded(),
             &leased.1,
+            None,
             &mut leased.0,
             None,
             now,
@@ -634,6 +635,7 @@ fn a_pairs_decision_alone_is_its_leasing_forms_and_takes_no_id_and_tells_no_stag
     super::super::decided(
         leasing.engine.loaded(),
         &leased.1,
+        None,
         &mut leased.0,
         None,
         now,
@@ -675,7 +677,7 @@ fn a_pairs_decision_alone_is_its_leasing_forms_and_takes_no_id_and_tells_no_stag
         SessionCountedUnder::default,
         None,
     );
-    let issued = decided_again(
+    let issued = decided_again::<false>(
         leasing.engine.loaded(),
         &leased.1,
         &mut leased.0,
@@ -723,6 +725,7 @@ fn a_pairs_decision_alone_is_its_leasing_forms_and_takes_no_id_and_tells_no_stag
                 super::super::decided(
                     own,
                     lists,
+                    None,
                     request,
                     None,
                     call,
@@ -737,7 +740,7 @@ fn a_pairs_decision_alone_is_its_leasing_forms_and_takes_no_id_and_tells_no_stag
                 );
                 outcome
             }
-            Some(held) => decided_again(
+            Some(held) => decided_again::<false>(
                 own,
                 lists,
                 request,

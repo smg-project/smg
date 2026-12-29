@@ -48,17 +48,18 @@ use super::{
     },
     spec::{MessagesTools, ResponseSpec},
     utils::{Names, ParserResolver, WorkerDecoding},
+    wire::Wire,
 };
 use crate::{
     middleware::{RequestStarted, TenantRequestMeta},
-    observability::{cache_trace, metrics::Metrics},
-    policies::{selection_tag::PickClass, CacheNamespace},
+    observability::{cache_trace, metrics::Metrics, selection_tag::PickClass},
     routers::{
         common::{
             attempt_ledger::AttemptLedger,
+            cache_namespace::{CacheNamespace, PrefillImagePrefix},
             pd_admission::PdAdmissionGuard,
-            placement::{CountAtSend, Placed, RequestEnd, SharedEnd},
-            prefill_admission::{PrefillAhead, PrefillLoadGuard},
+            placement::{CountAtSend, Placed, RequestEnd, SharedEnd, Stated},
+            prefill_load::{PrefillAhead, PrefillLoadGuard},
             snapshot::WorkerRegistry,
             sse::SseSender,
         },
@@ -84,6 +85,8 @@ pub(crate) struct RequestInput {
     pub streaming: bool,
     pub tenant_request_meta: Option<TenantRequestMeta>,
     pub rate_limit_cell: Option<Arc<RateLimitCell>>,
+    /// Maps each `chat_request.messages` index to its caller `input` index (same length when set).
+    pub message_index_map: Option<Arc<Vec<Option<usize>>>>,
 }
 
 pub(crate) enum RequestType {
@@ -210,16 +213,21 @@ pub(crate) struct ProcessingState {
 
     pub parser_names: Option<Names>,
 
-    /// The provider profile of the request's model (`ProviderProfile::for_model`), derived once
-    /// by the chat and Messages preparations and read by the later stages in place of a
+    /// The provider profile of the request's model: the one its route resolved with the model
+    /// (`RequestContext::for_resolved_chat`), else `ProviderProfile::for_model`'s, derived once
+    /// by the chat and Messages preparations; read by the later stages in place of a
     /// derivation of their own (the constraint's tool-call reading, request building, the
     /// response spec). `None` on the other endpoints; a read then derives it itself.
     pub provider: Option<ProviderProfile>,
+    /// MiniMax aliases can name a different stream contract from the served model.
+    pub alias_wire: Option<Wire>,
     /// The table's replay of the rendered prompt, as preparation read it for the forced call's
     /// tag (`reading::prepare`): request building's reasoning decision takes it in place of a
     /// second replay of the same prompt (`reading::reasoning_decision`). `None` where the
     /// endpoint's preparation reads no prompt; a decision then replays itself.
     pub prompt_thought: Option<PromptReplay>,
+    /// Parser-only view of the last turn, consumed when assigning the response reader.
+    pub replay_turn: Option<Box<str>>,
     /// The output format selected during preparation, retained for request building.
     pub reading: Option<Reading>,
 
@@ -277,7 +285,7 @@ pub(crate) struct RoutingSnapshot {
     /// Captured when the prompt has no token ids, or when a configured policy
     /// reads request text next to them.
     pub routing_text: Option<String>,
-    pub prefill_image_prefix: Option<crate::policies::PrefillImagePrefix>,
+    pub prefill_image_prefix: Option<PrefillImagePrefix>,
     pub rid: Option<String>,
     pub cache_namespace: Option<CacheNamespace>,
     pub needs_vision: bool,
@@ -288,6 +296,7 @@ pub(crate) struct RoutingSnapshot {
     pub language_model_reads_grids: bool,
     pub cache_partition: CachePartitionDemand,
     pub runtime_pin: Option<WireConstraint>,
+    pub compiled_reading: bool,
 }
 
 pub(crate) use crate::routers::common::placement::{PipelinePin, WireConstraint};
@@ -344,6 +353,7 @@ pub(crate) struct DispatchContext {
     pub constraint_decided_on: Option<WorkerDecoding>,
     pub tokenizer: Option<Arc<dyn Tokenizer>>,
     pub workers: Option<WorkerSelection>,
+    pub pd_stated: Stated,
     pub sticky_key: Option<String>,
     pub clients: Option<ClientSelection>,
     pub encode_outputs: Option<EncodeOutputs>,
@@ -1024,17 +1034,18 @@ impl RequestContext {
         model_id: String,
         components: Arc<SharedComponents>,
     ) -> Self {
-        Self::new_inner(request_type, headers, model_id, components, false)
+        Self::new_inner(request_type, headers, model_id, components, None)
     }
 
+    /// `resolved` is the provider profile of a `model_id` its caller resolved already.
     fn new_inner(
         mut request_type: RequestType,
         headers: Option<HeaderMap>,
         mut model_id: String,
         components: Arc<SharedComponents>,
-        model_resolved: bool,
+        resolved: Option<ProviderProfile>,
     ) -> Self {
-        if !model_resolved {
+        if resolved.is_none() {
             if let Some(canonical_model_id) =
                 components.worker_registry.resolve_model_alias(&model_id)
             {
@@ -1058,13 +1069,17 @@ impl RequestContext {
                 request_type,
                 headers,
                 model_id,
-                model_resolved,
+                model_resolved: resolved.is_some(),
                 streaming,
                 tenant_request_meta: None,
                 rate_limit_cell: None,
+                message_index_map: None,
             },
             components,
-            state: ProcessingState::default(),
+            state: ProcessingState {
+                provider: resolved,
+                ..ProcessingState::default()
+            },
         }
     }
 
@@ -1083,6 +1098,7 @@ impl RequestContext {
             streaming,
             tenant_request_meta,
             rate_limit_cell,
+            message_index_map: _,
         } = self.input;
         // Native `/generate` callers may leave the model field empty, so the resolved id is
         // preferred there.
@@ -1149,6 +1165,7 @@ impl RequestContext {
             constraint_decided_on: self.state.constraint_decided_on,
             tokenizer: self.state.tokenizer,
             workers: self.state.workers,
+            pd_stated: Stated::nothing(),
             sticky_key: self.state.sticky_key,
             clients: self.state.clients,
             encode_outputs: self.state.encode_outputs,
@@ -1171,21 +1188,33 @@ impl RequestContext {
         Self::new(RequestType::Chat(request), headers, model_id, components)
     }
 
-    /// Create context for a chat request whose `model_id` was already resolved
-    /// once by the caller.
+    /// Keep the alias's wire, then put the resolved `model_id` in the body for parser
+    /// selection and response metadata. Matching names avoid copying a shared request.
     pub(crate) fn for_resolved_chat(
-        request: Arc<ChatCompletionRequest>,
+        mut request: Arc<ChatCompletionRequest>,
         headers: Option<HeaderMap>,
         model_id: String,
+        provider: ProviderProfile,
         components: Arc<SharedComponents>,
     ) -> Self {
-        Self::new_inner(
+        let mut alias_wire = None;
+        if request.model != model_id {
+            if request.stream
+                && ProviderProfile::for_model(&request.model) == ProviderProfile::Minimax
+            {
+                alias_wire = Some(Wire::of(ProviderProfile::Minimax, &request.model));
+            }
+            Arc::make_mut(&mut request).model.clone_from(&model_id);
+        }
+        let mut ctx = Self::new_inner(
             RequestType::Chat(request),
             headers,
             model_id,
             components,
-            true,
-        )
+            Some(provider),
+        );
+        ctx.state.alias_wire = alias_wire;
+        ctx
     }
 
     pub fn for_transcription(

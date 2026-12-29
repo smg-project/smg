@@ -4,6 +4,7 @@ use async_trait::async_trait;
 use smg_worker::{
     identity::basic::{ConnectionMode, RuntimeType, Worker},
     kv_events::SubscriptionKind,
+    registry::WorkerOrigin,
 };
 use tracing::{debug, warn};
 use wfaas::{
@@ -12,6 +13,10 @@ use wfaas::{
 
 use crate::{
     app_context::AppContext,
+    engine_host::labels::cut_mark,
+    kv_events::event_monitor::KvEventMonitor,
+    policies::PolicyRegistry,
+    routers::common::snapshot::{WorkerMonitor, WorkerRegistry},
     workflow::data::{require_app_context, WorkerRegistrationData},
 };
 
@@ -32,6 +37,7 @@ pub(crate) async fn start_kv_stream(
     app_context: &AppContext,
     worker: &Arc<dyn Worker>,
     needs_kv_events: bool,
+    retire_on_drop: bool,
 ) {
     if *worker.connection_mode() == ConnectionMode::Http {
         return;
@@ -39,18 +45,69 @@ pub(crate) async fn start_kv_stream(
     let Some(monitor) = app_context.kv_event_monitor.as_ref() else {
         return;
     };
-    let kind = if needs_kv_events && *worker.connection_mode() == ConnectionMode::Grpc {
-        Some(SubscriptionKind::Events)
-    } else {
-        app_context
-            .worker_monitor
-            .as_ref()
-            .is_some_and(|loads| loads.loads_wanted(std::slice::from_ref(worker)))
-            .then_some(SubscriptionKind::Loads)
-    };
-    match kind {
-        Some(kind) => monitor.on_worker_added(worker, kind).await,
+    let loads = app_context.worker_monitor.as_deref();
+    match stream_kind(loads, worker, needs_kv_events) {
+        Some(kind) if retire_on_drop => monitor.on_worker_added(worker, kind).await,
+        Some(kind) => monitor.on_worker_added_retrying(worker, kind).await,
         None => monitor.on_worker_added_without_stream(worker).await,
+    }
+}
+
+fn stream_kind(
+    loads: Option<&WorkerMonitor>,
+    worker: &Arc<dyn Worker>,
+    needs_kv_events: bool,
+) -> Option<SubscriptionKind> {
+    if needs_kv_events && *worker.connection_mode() == ConnectionMode::Grpc {
+        return Some(SubscriptionKind::Events);
+    }
+    loads
+        .is_some_and(|loads| loads.loads_wanted(std::slice::from_ref(worker)))
+        .then_some(SubscriptionKind::Loads)
+}
+
+/// Moves the stream of each gRPC worker of this node's own to what the spec in force now asks of it:
+/// a live edit can read cache events that nothing read when the worker registered.
+pub(crate) async fn follow_spec(
+    events: &KvEventMonitor,
+    loads: &WorkerMonitor,
+    policies: &PolicyRegistry,
+    workers: &WorkerRegistry,
+) {
+    // A worker of the mesh leaves by no workflow that would end a stream.
+    let mut listed = workers.get_all_with_ids();
+    listed.retain(|(id, worker)| {
+        let own = workers.origin_of(id) == Some(WorkerOrigin::Local);
+        own && *worker.connection_mode() == ConnectionMode::Grpc
+    });
+    // The ranks of one engine share the stream that its rank 0 opens.
+    listed.sort_by_key(|(_, worker)| worker.dp_rank());
+    for (_, worker) in &listed {
+        let desired = |worker: &Arc<dyn Worker>| {
+            let needs_kv_events = policies.worker_needs_kv_events(worker.as_ref());
+            stream_kind(Some(loads), worker, needs_kv_events)
+        };
+        events.reconcile_worker(worker, desired).await;
+        events.regroup_peer(workers, worker);
+    }
+}
+
+pub(crate) fn retire_unstarted_stalls(app_context: &AppContext, workers: &[Arc<dyn Worker>]) {
+    if let Some(monitor) = app_context.kv_event_monitor.as_ref() {
+        monitor.retire_unstarted_stalls(workers);
+    }
+}
+
+pub(crate) struct RetireUnstartedStalls<'a>(
+    pub(crate) &'a AppContext,
+    pub(crate) &'a [Arc<dyn Worker>],
+);
+
+impl Drop for RetireUnstartedStalls<'_> {
+    fn drop(&mut self) {
+        if !self.1.is_empty() {
+            retire_unstarted_stalls(self.0, self.1);
+        }
     }
 }
 
@@ -59,16 +116,15 @@ pub(crate) async fn start_kv_stream(
 pub struct UpdatePoliciesStep;
 
 impl UpdatePoliciesStep {
-    fn warn_on_cache_aware_without_kv_events(
+    fn warn_on_zmq_without_kv_events(
         model_id: &str,
         worker: &Arc<dyn Worker>,
-        cache_aware: bool,
+        needs_kv_events: bool,
     ) {
-        if cache_aware && *worker.connection_mode() == ConnectionMode::Zmq {
+        if needs_kv_events && *worker.connection_mode() == ConnectionMode::Zmq {
             warn!(
-                "cache_aware policy for model {model_id} includes ZMQ worker {}: the ZMQ \
-                 transport has no KV-event stream, so cache tracking for it falls back to the \
-                 approximate prefix tree",
+                "Model {model_id} needs KV events, but ZMQ worker {} has no KV-event stream; \
+                 its cache events are not indexed",
                 worker.redacted_url()
             );
         }
@@ -145,12 +201,27 @@ impl<D: WorkerRegistrationData + WorkflowData> StepExecutor<D> for UpdatePolicie
 
         let policy_hint = labels.get("policy").map(|s| s.as_str());
 
-        Self::register(&app_context, workers, policy_hint).await;
+        Self::register(&app_context, workers, policy_hint, false).await;
         Ok(StepResult::Success)
     }
 
     fn is_retryable(&self, _error: &WorkflowError) -> bool {
         false
+    }
+
+    async fn on_failure(
+        &self,
+        context: &WorkflowContext<D>,
+        _error: &WorkflowError,
+    ) -> WorkflowResult<()> {
+        let monitor = context
+            .data
+            .get_app_context()
+            .and_then(|app| app.kv_event_monitor.as_ref());
+        if let (Some(monitor), Some(workers)) = (monitor, context.data.get_actual_workers()) {
+            monitor.retire_unstarted_stalls_async(workers).await;
+        }
+        Ok(())
     }
 }
 
@@ -159,8 +230,11 @@ impl UpdatePoliciesStep {
         app_context: &AppContext,
         workers: &[Arc<dyn Worker>],
         policy_hint: Option<&str>,
+        retire_on_drop: bool,
     ) {
         let mut updated_models = Vec::new();
+        let slice = if retire_on_drop { workers } else { &[] };
+        let mut unstarted = RetireUnstartedStalls(app_context, slice);
 
         for worker in workers {
             let model_id = worker.model_id().to_string();
@@ -180,9 +254,10 @@ impl UpdatePoliciesStep {
             let needs_kv_events = app_context
                 .policy_registry
                 .worker_needs_kv_events(worker.as_ref());
-            start_kv_stream(app_context, worker, needs_kv_events).await;
+            start_kv_stream(app_context, worker, needs_kv_events, retire_on_drop).await;
+            unstarted.1 = unstarted.1.split_first().map_or(&[], |(_, r)| r);
 
-            Self::warn_on_cache_aware_without_kv_events(&model_id, worker, needs_kv_events);
+            Self::warn_on_zmq_without_kv_events(&model_id, worker, needs_kv_events);
 
             if !updated_models.contains(&model_id) {
                 updated_models.push(model_id);
@@ -195,7 +270,7 @@ impl UpdatePoliciesStep {
             let policies = &app_context.policy_registry;
             for model_id in &updated_models {
                 if policies.label_places(model_id, hint) == Some(false) {
-                    let cut = crate::policies::cut_mark(model_id);
+                    let cut = cut_mark(model_id);
                     warn!(
                         "Worker label policy of model {model_id:.64}{cut} is not what places \
                          the model under the policy spec in force"
@@ -240,7 +315,7 @@ mod tests {
         document::{AppliedSpec, PolicySpec},
         engine::InProcess,
     };
-    use smg_worker::jobs::WorkerJobAsker;
+    use smg_worker::{jobs::WorkerJobAsker, registry::RemoteWorkerState};
     use tracing_test::traced_test;
     use wfaas::WorkflowInstanceId;
 
@@ -248,9 +323,10 @@ mod tests {
     use crate::{
         app_context::{testing::app_context_for_tests, AppContext},
         config::{PolicyConfig, RouterConfig},
+        kv_events::event_monitor::KvEventMonitor,
         policies::{
-            as_cache_aware, kv_index::event_monitor::KvEventMonitor, BucketPolicy,
-            LoadBalancingPolicy, PolicyFactory, PolicyRegistry, SelectWorkerInfo,
+            as_cache_aware, BucketPolicy, LoadBalancingPolicy, PolicyFactory, PolicyRegistry,
+            SelectWorkerInfo,
         },
         routers::{common::snapshot::WorkerRegistry, grpc::backend_client::BasicWorkerBuilder},
         workflow::{data::WorkerRegistrationMode, steps::create_worker_workflow_data},
@@ -429,6 +505,160 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_peers_events_stream_follows_a_live_edit_of_peer_reads() {
+        let mut config = RouterConfig::builder()
+            .policy(PolicyConfig::RoundRobin)
+            .build_unchecked();
+        config.grand_central = true;
+        let spec = |generation: u64, enabled: bool| {
+            let text = format!(
+                r#"{{"apiVersion":"smg.policy/v1","generation":{generation},
+                     "index":{{"*":{{"peer_reads":{{"enabled":false}}}},
+                               "behind":{{"peer_reads":{{"enabled":{enabled}}}}}}},
+                     "profiles":{{"p":{{"pick":"round-robin"}}}}}}"#
+            );
+            let document: PolicySpec = serde_json::from_str(&text).expect("a policy document");
+            let spec = config.hosted_policy(&document, &config.stage_table(None));
+            spec.expect("the gateway takes the document")
+        };
+        let mut context = AppContext::clone(&app_context_for_tests(
+            config.clone(),
+            Arc::new(WorkerRegistry::new()),
+        ));
+        let engine: &'static InProcess = Box::leak(Box::new(InProcess::new(spec(1, false))));
+        let policies = PolicyRegistry::of_config(&config);
+        policies.set_engine(engine);
+        context.policy_registry = Arc::new(policies);
+        let monitor = Arc::new(KvEventMonitor::new());
+        context.kv_event_monitor = Some(Arc::clone(&monitor));
+        monitor.set_worker_registry(&context.worker_registry);
+        monitor.follow_peers(&context.policy_registry);
+        let app_context = Arc::new(context);
+        let peer = |url: &str, model: &str| {
+            BasicWorkerBuilder::new(url)
+                .connection_mode(ConnectionMode::Grpc)
+                .runtime_type(RuntimeType::TokenSpeed)
+                .models(vec![ModelCard::new(model), ModelCard::new("behind")])
+                .label("peer_prefix_endpoints", r#"["10.0.0.2:7100"]"#)
+                .label("peer_prefix_identity", "0a")
+                .build()
+        };
+        let own = peer("grpc://127.0.0.1:2", "peers");
+        register(&app_context, Arc::new(own), &[]).await;
+        register(&app_context, grpc_worker(WorkerType::Regular), &[]).await;
+        let imported = peer("grpc://127.0.0.1:3", "imported");
+        let published = RemoteWorkerState {
+            worker_id: "of-another-node".to_owned(),
+            model_id: "imported".to_owned(),
+            url: imported.url().to_owned(),
+            health: true,
+            version: 1,
+            spec: serde_json::to_vec(&imported.metadata().spec).expect("a spec encodes"),
+        };
+        app_context
+            .worker_registry
+            .on_remote_worker_state(&published);
+        assert!(monitor.get_indexer("peers").is_none(), "peer reads are off");
+
+        engine.apply(spec(2, true)).expect("a later generation");
+        let (policies, workers) = (&app_context.policy_registry, &app_context.worker_registry);
+        let loads = WorkerMonitor::new(Arc::clone(workers), Arc::clone(policies), 1, false, true);
+        follow_spec(&monitor, &loads, policies, workers).await;
+        assert!(monitor.get_indexer("peers").is_some());
+        assert!(monitor.get_indexer(MODEL).is_none(), "it is no peer");
+        let import = workers.get_by_url(imported.url()).expect("the import");
+        assert!(policies.worker_needs_kv_events(import.as_ref()));
+        let streams = monitor.get_indexer("imported").is_some();
+        assert!(!streams, "its own node reads its events");
+        monitor.stop().await;
+    }
+
+    #[tokio::test]
+    async fn under_the_engine_an_uncached_tokens_match_opens_kv_event_streams() {
+        let cases = [
+            (
+                "single",
+                r#"{ "match": { "model": "*", "uncached_tokens": { "max": 32 } }, "profile": "warm" },
+                   { "match": { "model": "*" }, "profile": "cold" }"#,
+                [
+                    (WorkerType::Regular, true),
+                    (WorkerType::Decode, false),
+                    (WorkerType::Encode, false),
+                ]
+                .as_slice(),
+            ),
+            (
+                "pd-pair",
+                r#"{ "match": { "model": "*", "uncached_tokens": { "max": 32 } },
+                     "plan": "pd-pair", "profile": { "prefill": "warm", "decode": "side" } },
+                   { "match": { "model": "*" },
+                     "plan": "pd-pair", "profile": { "prefill": "cold", "decode": "side" } }"#,
+                &[
+                    (WorkerType::Prefill, true),
+                    (WorkerType::Decode, false),
+                    (WorkerType::Regular, false),
+                ],
+            ),
+            (
+                "epd",
+                r#"{ "match": { "model": "*", "uncached_tokens": { "max": 32 } },
+                     "plan": "epd", "profile": { "encode": "side", "prefill": "warm", "decode": "side" } },
+                   { "match": { "model": "*" },
+                     "plan": "epd", "profile": { "encode": "side", "prefill": "cold", "decode": "side" } }"#,
+                &[
+                    (WorkerType::Prefill, true),
+                    (WorkerType::Decode, false),
+                    (WorkerType::Encode, false),
+                ],
+            ),
+        ];
+        for (plan, bindings, roles) in cases {
+            let text = format!(
+                r#"{{
+                  "apiVersion": "smg.policy/v1",
+                  "profiles": {{
+                    "warm": {{ "filter": ["healthy"], "score": ["least-load"], "pick": "best" }},
+                    "cold": {{ "filter": ["healthy"], "pick": "round-robin" }},
+                    "side": {{ "filter": ["healthy"], "pick": "round-robin" }}
+                  }},
+                  "bindings": [{bindings}]
+                }}"#
+            );
+            let document: PolicySpec = serde_json::from_str(&text).expect("a policy document");
+            for &(role, streams) in roles {
+                let mut config = RouterConfig::builder()
+                    .policy(PolicyConfig::RoundRobin)
+                    .build_unchecked();
+                config.grand_central = true;
+                let stages = config.stage_table(None);
+                let spec = config
+                    .hosted_policy(&document, &stages)
+                    .expect("the gateway takes the document");
+                let mut context = AppContext::clone(&app_context_for_tests(
+                    config.clone(),
+                    Arc::new(WorkerRegistry::new()),
+                ));
+                let policies = PolicyRegistry::of_config(&config);
+                policies.set_engine(Box::leak(Box::new(InProcess::new(spec))));
+                context.policy_registry = Arc::new(policies);
+                let monitor = Arc::new(KvEventMonitor::new());
+                context.kv_event_monitor = Some(Arc::clone(&monitor));
+                monitor.set_worker_registry(&context.worker_registry);
+                let app_context = Arc::new(context);
+
+                register(&app_context, grpc_worker(role), &[]).await;
+
+                assert_eq!(
+                    monitor.get_indexer(MODEL).is_some(),
+                    streams,
+                    "{plan} {role:?}"
+                );
+                monitor.stop().await;
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn a_prefill_worker_placed_by_cache_aware_streams_its_kv_events() {
         let (app_context, monitor) = context_over(PolicyConfig::RoundRobin);
         app_context
@@ -589,8 +819,8 @@ mod tests {
 
     #[traced_test]
     #[test]
-    fn cache_aware_over_zmq_warns_that_kv_events_are_missing() {
-        UpdatePoliciesStep::warn_on_cache_aware_without_kv_events(
+    fn zmq_worker_needing_kv_events_warns_that_kv_events_are_missing() {
+        UpdatePoliciesStep::warn_on_zmq_without_kv_events(
             "glm-5.2",
             &worker("ipc:///tmp/smg-zmq/a.ipc", ConnectionMode::Zmq),
             true,
@@ -599,18 +829,20 @@ mod tests {
         assert!(logs_contain("has no KV-event stream"));
         assert!(logs_contain("glm-5.2"));
         assert!(logs_contain("ipc:///tmp/smg-zmq/a.ipc"));
+        assert!(!logs_contain("cache_aware"));
+        assert!(!logs_contain("approximate prefix tree"));
     }
 
     #[test]
-    fn kv_event_capable_and_non_cache_aware_workers_stay_quiet() {
+    fn grpc_workers_and_zmq_workers_needing_no_kv_events_stay_quiet() {
         use crate::observability::logging::test_support::every_line;
         let logs = every_line();
-        UpdatePoliciesStep::warn_on_cache_aware_without_kv_events(
+        UpdatePoliciesStep::warn_on_zmq_without_kv_events(
             "glm-5.2",
             &worker("grpc://worker:8080", ConnectionMode::Grpc),
             true,
         );
-        UpdatePoliciesStep::warn_on_cache_aware_without_kv_events(
+        UpdatePoliciesStep::warn_on_zmq_without_kv_events(
             "glm-5.2",
             &worker("ipc:///tmp/smg-zmq/a.ipc", ConnectionMode::Zmq),
             false,
@@ -698,5 +930,351 @@ mod tests {
         use crate::observability::logging::test_support::every_line;
         let logs = every_line();
         only_the_warned_pairs_log("has dp_size > 1", |text| logs.contain(text));
+    }
+
+    #[tokio::test]
+    async fn canceling_update_policies_register_retires_unstarted_rank_stalls() {
+        use smg_worker::identity::basic::StallReason;
+
+        let (app_context, monitor) = context_over(cache_aware());
+        let make = |index: usize| -> Arc<dyn Worker> {
+            Arc::new(
+                BasicWorkerBuilder::new(format!("grpc://127.0.0.1:{}", index + 1))
+                    .worker_type(WorkerType::Regular)
+                    .connection_mode(ConnectionMode::Grpc)
+                    .runtime_type(RuntimeType::TokenSpeed)
+                    .model(ModelCard::new(MODEL))
+                    .health_config(HealthCheckConfig {
+                        disable_health_check: true,
+                        ..Default::default()
+                    })
+                    .build(),
+            )
+        };
+        let arm_engine_wedge = |worker: &Arc<dyn Worker>| {
+            assert!(worker.set_stall(Some(StallReason::Wedged)));
+            worker
+                .runtime_state()
+                .expect("runtime")
+                .note_engine_stall(true);
+        };
+
+        let rank0 = make(0);
+        let old1 = make(1);
+        let old2 = make(2);
+        for w in [&rank0, &old1, &old2] {
+            app_context
+                .worker_registry
+                .register(Arc::clone(w))
+                .expect("registered");
+            monitor.on_worker_added(w, SubscriptionKind::Events).await;
+            arm_engine_wedge(w);
+        }
+
+        let new1 = make(1);
+        let new2 = make(2);
+        app_context
+            .worker_registry
+            .register_or_replace_clearing_drain(Arc::clone(&new1));
+        app_context
+            .worker_registry
+            .register_or_replace_clearing_drain(Arc::clone(&new2));
+
+        let workers = vec![Arc::clone(&rank0), Arc::clone(&new1), Arc::clone(&new2)];
+        let mut step = Box::pin(UpdatePoliciesStep::register(
+            &app_context,
+            &workers,
+            None,
+            true,
+        ));
+        {
+            let mut cx = std::task::Context::from_waker(futures::task::noop_waker_ref());
+            assert!(
+                std::future::Future::poll(step.as_mut(), &mut cx).is_pending(),
+                "register suspends restarting rank1 before reaching rank2"
+            );
+        }
+        drop(step);
+
+        assert_eq!(
+            rank0.stall_reason(),
+            Some(StallReason::Wedged),
+            "already-joined rank0 keeps its live stream's Wedged veto"
+        );
+        assert!(rank0.runtime_state().unwrap().engine_stalled());
+        assert_eq!(
+            new1.stall_reason(),
+            None,
+            "in-flight cancelled rank1 must retire its inherited engine wedge"
+        );
+        assert!(!new1.runtime_state().unwrap().engine_stalled());
+        assert_eq!(
+            new2.stall_reason(),
+            None,
+            "unstarted later rank2 must retire its inherited engine wedge on step timeout"
+        );
+        assert!(!new2.runtime_state().unwrap().engine_stalled());
+        monitor.stop().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn retryable_update_policies_timeout_keeps_wedges_until_terminal_failure_or_cancel() {
+        use std::time::Duration;
+
+        use smg_worker::identity::basic::StallReason;
+        use wfaas::{
+            BackoffStrategy, EventSubscriber, FailureAction, RetryPolicy, StepDefinition,
+            StepStatus, WorkflowDefinition, WorkflowEngine, WorkflowEvent, WorkflowId,
+            WorkflowStatus,
+        };
+
+        struct OnRetry<F: Fn() + Send + Sync>(F);
+        #[async_trait]
+        impl<F: Fn() + Send + Sync> EventSubscriber for OnRetry<F> {
+            async fn on_event(&self, event: &WorkflowEvent) {
+                if matches!(event, WorkflowEvent::StepRetrying { .. }) {
+                    (self.0)();
+                }
+            }
+        }
+
+        let setup = || async {
+            let (app_context, monitor) = context_over(cache_aware());
+            let make = |index: usize| -> Arc<dyn Worker> {
+                Arc::new(
+                    BasicWorkerBuilder::new(format!("grpc://127.0.0.1:{}", index + 1))
+                        .worker_type(WorkerType::Regular)
+                        .connection_mode(ConnectionMode::Grpc)
+                        .runtime_type(RuntimeType::TokenSpeed)
+                        .model(ModelCard::new(MODEL))
+                        .health_config(HealthCheckConfig {
+                            disable_health_check: true,
+                            ..Default::default()
+                        })
+                        .build(),
+                )
+            };
+            let arm_engine_wedge = |worker: &Arc<dyn Worker>| {
+                assert!(worker.set_stall(Some(StallReason::Wedged)));
+                worker
+                    .runtime_state()
+                    .expect("runtime")
+                    .note_engine_stall(true);
+            };
+            let rank0 = make(0);
+            let old1 = make(1);
+            let old2 = make(2);
+            for w in [&rank0, &old1, &old2] {
+                app_context
+                    .worker_registry
+                    .register(Arc::clone(w))
+                    .expect("registered");
+                monitor.on_worker_added(w, SubscriptionKind::Events).await;
+                arm_engine_wedge(w);
+            }
+            let hold = monitor.hold_reservation(old1.url()).await;
+            let new1 = make(1);
+            let new2 = make(2);
+            app_context
+                .worker_registry
+                .register_or_replace_clearing_drain(Arc::clone(&new1));
+            app_context
+                .worker_registry
+                .register_or_replace_clearing_drain(Arc::clone(&new2));
+            let mut data = create_worker_workflow_data(
+                WorkerSpec::new(rank0.base_url()),
+                WorkerRegistrationMode::Upsert,
+                Arc::clone(&app_context),
+                WorkerJobAsker::Api,
+            );
+            data.actual_workers = Some(vec![
+                Arc::clone(&rank0),
+                Arc::clone(&new1),
+                Arc::clone(&new2),
+            ]);
+            (monitor, hold, rank0, new1, new2, data)
+        };
+
+        // 1. Retryable timeout followed by a successful retry keeps every rank's wedge.
+        {
+            let (monitor, hold, rank0, new1, new2, data) = setup().await;
+            let old2_slot = monitor
+                .slot_ids_for_test(new2.url())
+                .await
+                .0
+                .expect("old2 has an active subscription");
+            let engine = WorkflowEngine::new();
+            let hold = Arc::new(Mutex::new(Some(hold)));
+            let observed = Arc::new(Mutex::new(None));
+            let (w1, w2) = (Arc::clone(&new1), Arc::clone(&new2));
+            let (hold_cb, obs_cb) = (Arc::clone(&hold), Arc::clone(&observed));
+            engine
+                .event_bus()
+                .subscribe(Arc::new(OnRetry(move || {
+                    let mut slot = obs_cb.lock();
+                    if slot.is_none() {
+                        *slot = Some((
+                            w1.stall_reason(),
+                            w1.runtime_state().unwrap().engine_stalled(),
+                            w2.stall_reason(),
+                            w2.runtime_state().unwrap().engine_stalled(),
+                        ));
+                        drop(hold_cb.lock().take());
+                    }
+                })))
+                .await;
+            let def = WorkflowDefinition::new("retry_ok", "retry succeeds").add_step(
+                StepDefinition::new(
+                    "update_policies",
+                    "Update Policies",
+                    Arc::new(UpdatePoliciesStep),
+                )
+                .with_timeout(Duration::from_millis(500))
+                .with_retry(RetryPolicy {
+                    max_attempts: 3,
+                    backoff: BackoffStrategy::Fixed(Duration::from_millis(10)),
+                })
+                .with_failure_action(FailureAction::ContinueNextStep),
+            );
+            engine.register_workflow(def).unwrap();
+            let id = engine
+                .start_workflow(WorkflowId::new("retry_ok"), data)
+                .await
+                .unwrap();
+            let state = engine
+                .wait_for_terminal_state(id, "retry_ok", Duration::from_secs(10))
+                .await
+                .unwrap();
+            assert_eq!(
+                *observed.lock(),
+                Some((Some(StallReason::Wedged), true, Some(StallReason::Wedged), true)),
+                "retryable timeout must keep both rank1 and rank2 inherited Wedged vetoes before retry"
+            );
+            assert_eq!(state.status, WorkflowStatus::Completed);
+            assert_eq!(
+                state.step_states[&wfaas::StepId::new("update_policies")].status,
+                StepStatus::Succeeded
+            );
+            for (name, w) in [("rank0", &rank0), ("new1", &new1), ("new2", &new2)] {
+                assert_eq!(
+                    w.stall_reason(),
+                    Some(StallReason::Wedged),
+                    "{name} must keep its Wedged veto after successful retry without a fresh push"
+                );
+                assert!(w.runtime_state().unwrap().engine_stalled());
+                assert!(monitor.slot_ids_for_test(w.url()).await.0.is_some());
+            }
+            let new2_slot = monitor
+                .slot_ids_for_test(new2.url())
+                .await
+                .0
+                .expect("new2 has an active subscription");
+            assert_ne!(
+                new2_slot, old2_slot,
+                "successful retry must replace old2's subscription with new2's"
+            );
+            monitor.stop().await;
+        }
+
+        // 2. Terminal timeout exhaustion retires unstarted ranks while keeping rank0.
+        {
+            let (monitor, hold, rank0, new1, new2, data) = setup().await;
+            let engine = WorkflowEngine::new();
+            let def = WorkflowDefinition::new("retry_exhausted", "retry exhausted").add_step(
+                StepDefinition::new(
+                    "update_policies",
+                    "Update Policies",
+                    Arc::new(UpdatePoliciesStep),
+                )
+                .with_timeout(Duration::from_millis(50))
+                .with_retry(RetryPolicy {
+                    max_attempts: 2,
+                    backoff: BackoffStrategy::Fixed(Duration::from_millis(20)),
+                })
+                .with_failure_action(FailureAction::ContinueNextStep),
+            );
+            engine.register_workflow(def).unwrap();
+            let id = engine
+                .start_workflow(WorkflowId::new("retry_exhausted"), data)
+                .await
+                .unwrap();
+            let state = engine
+                .wait_for_terminal_state(id, "retry_exhausted", Duration::from_secs(5))
+                .await
+                .unwrap();
+            assert_eq!(state.status, WorkflowStatus::Completed);
+            assert_eq!(
+                state.step_states[&wfaas::StepId::new("update_policies")].status,
+                StepStatus::Skipped
+            );
+            assert_eq!(rank0.stall_reason(), Some(StallReason::Wedged));
+            assert!(rank0.runtime_state().unwrap().engine_stalled());
+            assert_eq!(new1.stall_reason(), None);
+            assert!(!new1.runtime_state().unwrap().engine_stalled());
+            assert_eq!(new2.stall_reason(), None);
+            assert!(!new2.runtime_state().unwrap().engine_stalled());
+            drop(hold);
+            monitor.stop().await;
+        }
+
+        // 3. Cancellation after a retryable timeout retires unstarted ranks while keeping rank0.
+        {
+            let (monitor, hold, rank0, new1, new2, data) = setup().await;
+            let engine = WorkflowEngine::new();
+            let retrying = Arc::new(tokio::sync::Notify::new());
+            let retrying_cb = Arc::clone(&retrying);
+            engine
+                .event_bus()
+                .subscribe(Arc::new(OnRetry(move || retrying_cb.notify_one())))
+                .await;
+            let def = WorkflowDefinition::new("retry_cancelled", "retry cancelled").add_step(
+                StepDefinition::new(
+                    "update_policies",
+                    "Update Policies",
+                    Arc::new(UpdatePoliciesStep),
+                )
+                .with_timeout(Duration::from_millis(50))
+                .with_retry(RetryPolicy {
+                    max_attempts: 3,
+                    backoff: BackoffStrategy::Fixed(Duration::from_secs(30)),
+                })
+                .with_failure_action(FailureAction::ContinueNextStep),
+            );
+            engine.register_workflow(def).unwrap();
+            let id = engine
+                .start_workflow(WorkflowId::new("retry_cancelled"), data)
+                .await
+                .unwrap();
+            tokio::time::timeout(Duration::from_secs(5), retrying.notified())
+                .await
+                .expect("attempt 1 timed out and entered retry backoff");
+            engine.cancel_workflow(id).await.unwrap();
+            let state = match engine
+                .wait_for_terminal_state(id, "retry_cancelled_short", Duration::from_millis(50))
+                .await
+            {
+                Ok(state) => state,
+                Err(err) => {
+                    assert!(err.contains("timeout"), "unexpected wait error: {err}");
+                    engine
+                        .wait_for_terminal_state(id, "retry_cancelled", Duration::from_secs(5))
+                        .await
+                        .unwrap()
+                }
+            };
+            assert_eq!(state.status, WorkflowStatus::Cancelled);
+            assert_eq!(
+                state.step_states[&wfaas::StepId::new("update_policies")].status,
+                StepStatus::Cancelled
+            );
+            assert_eq!(rank0.stall_reason(), Some(StallReason::Wedged));
+            assert!(rank0.runtime_state().unwrap().engine_stalled());
+            assert_eq!(new1.stall_reason(), None);
+            assert!(!new1.runtime_state().unwrap().engine_stalled());
+            assert_eq!(new2.stall_reason(), None);
+            assert!(!new2.runtime_state().unwrap().engine_stalled());
+            drop(hold);
+            monitor.stop().await;
+        }
     }
 }

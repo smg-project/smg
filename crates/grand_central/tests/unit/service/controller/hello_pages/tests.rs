@@ -3,8 +3,8 @@ use std::time::{Duration, Instant};
 use tonic::{Code, Status};
 
 use super::{
-    asserted, by_key, restore_pins, Asserted, KeysRead, Pages, Pinned, RestoreCounts, LEASES_MAX,
-    STEP,
+    asserted, by_key, restore_pins, stated, Asserted, KeysRead, Pages, Pinned, RestoreCounts,
+    LEASES_MAX, STEP,
 };
 use crate::{
     document::{AppliedSpec, PolicySpec},
@@ -15,7 +15,7 @@ use crate::{
         view::{fingerprint, Session, WorkerId},
     },
     service::{proto, protocol::frame_ranges::MAX_REQUEST_ID},
-    store::{identity, MemoryStore, WorkerFacts},
+    store::{identity, GatewayId, LeaseState, MemoryStore, WorkerFacts},
     tracking::lease::{LeaseId, Side},
 };
 
@@ -773,4 +773,39 @@ fn the_counts_of_welcomed_hellos_add_up_for_each_clone() {
     counts.welcomed([3, 2], [1, 2]);
     counts.welcomed([1, 4], [0, 2]);
     assert_eq!(scraped.read(), [[1, 3], [4, 2]]);
+}
+
+#[test]
+fn a_pair_with_a_dispatched_decode_and_waiting_prefill_is_stated_with_decode_sent() {
+    let now = Instant::now();
+    for chosen in [false, true] {
+        let prefill = asserted(0, &sided(1, proto::Side::Prefill))
+            .expect("prefill reads")
+            .expect("prefill side");
+        let mut raw_decode = sided(1, proto::Side::Decode);
+        raw_decode.worker_id = 9;
+        raw_decode.dispatched = true;
+        raw_decode.chosen = chosen;
+        let decode = asserted(1, &raw_decode)
+            .expect("decode reads")
+            .expect("decode side");
+        let (page, sent) = stated(&[prefill, decode], GatewayId(1), (1, 10), now)
+            .expect("decode-dispatched / prefill-waiting pair is restored");
+        assert_eq!(sent, [false, true]);
+        assert_eq!(page.record.state, LeaseState::ISSUED);
+        assert!(page.record.picked.restored());
+        let laid_decode = page.decode.expect("decode side");
+        assert_eq!(laid_decode.state, LeaseState::ISSUED);
+        assert!(laid_decode.picked.restored());
+    }
+
+    let mut lonely_prefill = sided(2, proto::Side::Prefill);
+    lonely_prefill.dispatched = true;
+    let lonely = asserted(0, &lonely_prefill)
+        .expect("prefill reads")
+        .expect("prefill side");
+    assert!(
+        stated(&[lonely], GatewayId(1), (1, 10), now).is_none(),
+        "a prefill listed with no decode is still not restored"
+    );
 }

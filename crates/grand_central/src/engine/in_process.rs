@@ -5,6 +5,7 @@ mod binding_labels;
 mod budget;
 mod by_canary;
 mod call;
+mod charge;
 mod document;
 pub(super) mod encode;
 mod first_ask;
@@ -12,6 +13,8 @@ mod hold;
 pub(crate) use hold::Asker;
 #[cfg(feature = "controller")]
 pub(crate) use hold::{take_unfiled, take_would_refuse};
+#[cfg(feature = "controller")]
+pub(crate) use refusal::take_asked_refusal;
 #[cfg(feature = "follower")]
 pub use series::{ByHost, WithoutController};
 #[cfg(feature = "controller")]
@@ -27,6 +30,8 @@ mod made;
 pub(super) mod membership;
 pub mod overlap;
 pub(super) mod pair;
+pub(super) mod peer_groups;
+pub(super) mod peer_source;
 pub(super) mod place;
 pub(super) mod policy_labels;
 pub(super) mod put_out;
@@ -39,6 +44,7 @@ pub(super) mod request_hold;
 mod sample;
 mod series;
 mod sheds;
+mod short_eq;
 mod signals;
 mod single;
 mod stands_alone;
@@ -47,6 +53,8 @@ mod task;
 mod tenant_cut;
 mod tickets;
 mod told_loads;
+#[cfg(feature = "controller")]
+pub(crate) use told_loads::RevisionChange;
 pub(super) mod unplaced;
 mod with_shadow;
 
@@ -57,18 +65,22 @@ use std::{
     ptr,
     sync::{
         atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering},
-        Arc, OnceLock, Weak,
+        Arc, OnceLock,
     },
     time::Instant,
 };
 
-use arc_swap::{ArcSwap, ArcSwapOption};
+use arc_swap::ArcSwap;
 use parking_lot::Mutex;
 use smg_worker::{identity::basic::Worker, load::state::LoadSnapshot, runtime::RoutingState};
+#[cfg(feature = "controller")]
+use tokio::sync::watch;
 
 pub use self::document::SpecHandle;
 #[cfg(test)]
 use self::handed::Handed;
+#[cfg(all(test, feature = "controller"))]
+pub(crate) use self::loaded::take_made_of_calls;
 pub(crate) use self::loaded::Loaded;
 #[cfg(feature = "controller")]
 pub(crate) use self::place::target as named_worker;
@@ -79,6 +91,7 @@ use self::{
     lists::{HandedLists, LentList},
     made::Made,
     overlap::{Affinity, PoolAffinity},
+    short_eq::eq as str_eq,
     with_shadow::Beside,
 };
 use super::{
@@ -89,7 +102,8 @@ use super::{
     },
     explain::shadow::Shadowed,
     framework::{
-        admission::{booked, Admitted, AheadState, FirstPass},
+        admission::{booked, AheadState, FirstPass},
+        limits::Charged,
         release, AloneAsks, AloneProfile, Apart, Canary, Engine, Issuing, ModelTakers, NotAlone,
         OwnPicker, Picker, Place, PoolWord, ShadowRows, SingleTakers,
     },
@@ -101,6 +115,8 @@ use super::{
 };
 #[cfg(feature = "follower")]
 use crate::document::spec::Digest;
+#[cfg(feature = "controller")]
+use crate::stages::Lifecycle;
 use crate::{
     document::spec::{AppliedSpec, Pairing},
     fresh_seed,
@@ -141,7 +157,7 @@ pub const POLICY_FAULTS_TOTAL: &str = "smg_policy_faults_total";
 
 /// The help text of [`POLICY_FAULTS_TOTAL`]: what each fault kind counts.
 pub const POLICY_FAULTS_HELP: &str = "Panics Grand Central held under its own catches, by kind: \
-    decision (a decision that panicked, a shadow's beside a live decision among them), event (a \
+    decision (a decision that panicked, a compare profile's beside a live decision among them), event (a \
     stage at a word Grand Central told it), upkeep (a step of Grand Central's upkeep)";
 
 /// Must match the order of [`DecisionEngine::faults`], [`InProcess::unheard`] and
@@ -171,9 +187,6 @@ impl fmt::Debug for InFlightWakeFn {
     }
 }
 
-/// A document's generation beside its admissions, which the engine keeps no document alive by.
-type KeptAdmitted = (u64, Weak<Admitted>);
-
 /// Built once at gateway startup. The engine keeps stage state such as rotations and sent
 /// prefixes. Worker lists stay with the host. Health, vetoes and live in-flight counts stay on
 /// workers.
@@ -182,13 +195,15 @@ pub struct InProcess {
     document: Arc<ArcSwap<InForce>>,
     /// Usually published after the spec; see `number_first` in Self::apply for the lease exception.
     applied: AtomicU64,
-    /// [`Self::apply`] enables `sent.in_flight` with Release before publishing the spec. Guard
+    /// [`Self::apply`] enables `candidate.in_flight` with Release before publishing the spec. Guard
     /// paths that test this flag need just one Acquire load to see it's disabled.
     reads_in_flight: AtomicBool,
     words: AtomicU8,
     /// Serializes membership notifications with [`Self::apply`] and the first `asks_a_controller`
     /// call so stages hear changes outside replacement. Decisions take no such lock.
     telling: Mutex<()>,
+    #[cfg(feature = "controller")]
+    keeper_dispatch: told_loads::KeeperDispatch,
     epochs: AtomicU64,
     clock: DecisionClock,
     held: HeldFaults,
@@ -199,10 +214,11 @@ pub struct InProcess {
     asks: AtomicBool,
     /// The count and the single pass before it survive changes of document.
     hosts: AtomicU32,
+    #[cfg(feature = "follower")]
+    hosts_generation: Mutex<u64>,
     first: FirstPass,
-    /// What [`Self::keep_admitted`] keeps, each value published whole: a word reads it with no
-    /// lock. Unset until a document keeps a booking, and again behind an apply that finds none.
-    admitted_under: ArcSwapOption<Vec<KeptAdmitted>>,
+    /// Shared booking tables across documents; set when a document with an admission is installed.
+    bookings: OnceLock<Arc<booked::ActiveBookings>>,
     /// Pairs reserve one ID each. Threads reserve 64 at a time for singles. The gateway bit
     /// [`LeaseId::OWN`] lasts until the counter advances by 2^63 (at least 2^57 runs of 64).
     leases: OwnWord,
@@ -286,6 +302,7 @@ fn singles_read_holders(spec: &AppliedSpec) -> bool {
 
 #[derive(Debug)]
 pub(crate) struct PoolMembers {
+    pub(super) live: OnceLock<Arc<()>>,
     workers: Arc<[Arc<dyn Worker>]>,
     rotation: OwnWord,
     ruled_draws: OwnWord,
@@ -334,6 +351,10 @@ impl PoolMembers {
     #[must_use]
     pub fn workers(&self) -> &Arc<[Arc<dyn Worker>]> {
         &self.workers
+    }
+
+    pub(super) fn live(&self) -> &Arc<()> {
+        self.live.get_or_init(|| Arc::new(()))
     }
 
     fn ruled_draw_word(&self) -> u64 {
@@ -435,7 +456,7 @@ impl PoolMembers {
             Some(kept) => kept,
             None => self.alone_keep(spec, model),
         };
-        if **named == *model {
+        if str_eq(named, model) {
             (*alone, *at, *fingerprint)
         } else {
             (self.alone_other(spec, model), None, ModelFingerprint::NONE)
@@ -448,7 +469,7 @@ impl PoolMembers {
             .alone
             .get()
             .unwrap_or_else(|| self.alone_keep(spec, model));
-        (*kept.0 == *model).then_some(kept.5.as_ref()).flatten()
+        str_eq(&kept.0, model).then_some(kept.5.as_ref()).flatten()
     }
 
     #[inline]
@@ -461,7 +482,7 @@ impl PoolMembers {
             Some(kept) => kept,
             None => self.alone_keep(spec, model),
         };
-        if *kept.0 == *model {
+        if str_eq(&kept.0, model) {
             (kept.1, Some(kept))
         } else {
             (self.alone_other(spec, model), None)
@@ -477,7 +498,7 @@ impl PoolMembers {
     #[inline]
     fn alone_kept(&self, model: &str) -> Option<Option<AloneWord>> {
         let (named, alone, ..) = self.alone.get()?;
-        (**named == *model).then_some(*alone)
+        str_eq(named, model).then_some(*alone)
     }
 
     #[inline]
@@ -530,7 +551,7 @@ impl PoolMembers {
         let (named, [free, _]) = self
             .labelled
             .get_or_init(|| self.labelled_first(spec, model));
-        if **named == *model {
+        if str_eq(named, model) {
             *free
         } else {
             find()[0]
@@ -542,7 +563,7 @@ impl PoolMembers {
         let (named, [_, charged]) = self
             .labelled
             .get_or_init(|| self.labelled_first(spec, model));
-        if **named == *model {
+        if str_eq(named, model) {
             *charged
         } else {
             find()[1]
@@ -584,7 +605,7 @@ impl PoolMembers {
             bare_stands(spec, model).then_some(profile)
         };
         let (named, drawn) = self.drawn_charged.get_or_init(|| (model.into(), find()));
-        if **named == *model {
+        if str_eq(named, model) {
             *drawn
         } else {
             find()
@@ -606,7 +627,7 @@ impl PoolMembers {
             return find();
         }
         match self.shadow.get() {
-            Some((named, shadow)) if **named == *model => Second::Shadow(*shadow),
+            Some((named, shadow)) if str_eq(named, model) => Second::Shadow(*shadow),
             Some(_) => find(),
             None => {
                 let found = find();
@@ -656,8 +677,10 @@ impl InProcess {
             }
         }));
         let wake_id = Arc::as_ptr(&tickets).addr();
+        let bookings = OnceLock::new();
         if let Some(admitted) = document.load().spec.engine().admitted() {
             admitted.share_first(&first);
+            admitted.share_active(Arc::clone(bookings.get_or_init(Arc::default)));
             if admitted.reads_in_flight() {
                 admitted.share_in_flight_wake(wake_id, Arc::clone(&in_flight_wake.0));
             }
@@ -675,6 +698,8 @@ impl InProcess {
             listings: put_out::Listings::default(),
             document,
             telling: Mutex::new(()),
+            #[cfg(feature = "controller")]
+            keeper_dispatch: told_loads::KeeperDispatch::default(),
             epochs: AtomicU64::new(0),
             clock: DecisionClock::new(),
             held: HeldFaults::default(),
@@ -682,8 +707,10 @@ impl InProcess {
             spec_applies: series::SpecApplies::at_start(),
             asks: AtomicBool::new(false),
             hosts: AtomicU32::new(0),
+            #[cfg(feature = "follower")]
+            hosts_generation: Mutex::new(0),
             first,
-            admitted_under: ArcSwapOption::empty(),
+            bookings,
             leases: OwnWord(AtomicU64::new(LeaseId::OWN)),
             sessions,
             affinity: Affinity::default(),
@@ -698,38 +725,44 @@ impl InProcess {
             digest,
             sheds: sheds::Sheds::new(),
         };
-        engine.keep_admitted(&engine.document.load());
+        engine.keep_bookings(&engine.document.load());
         engine
     }
 
-    /// Keeps `document`'s admissions, where they keep a booking, for the words of its leases
-    /// told behind a later document, and lets go of each document that is gone. One writer at a
-    /// time reads the value it replaces: the engine's start, then each apply under `telling`.
-    fn keep_admitted(&self, document: &InForce) {
+    /// Keeps `document`'s booking table while it lives or still holds a booking; drops empty
+    /// tables of gone documents. Single writer: startup, then each apply under `telling`.
+    fn keep_bookings(&self, document: &InForce) {
         let admitted = document.spec.engine().admitted().filter(|on| on.holds());
-        let kept = self.admitted_under.load();
+        let Some(active) = self.bookings.get() else {
+            return;
+        };
+        let kept = active.load();
         if admitted.is_none() && kept.is_none() {
             return;
         }
         #[cfg(test)]
         tests::run_keeping_admitted();
         let live = kept.as_deref().into_iter().flatten();
-        let live = live.filter(|(_, of)| of.strong_count() != 0).cloned();
-        let added = admitted.map(|on| (document.spec.generation(), Arc::downgrade(on)));
+        let live = live
+            .filter(|(g, table)| {
+                // Count > 1 means Admitted still owns its clone (or a reader holds one briefly).
+                let alive = Arc::strong_count(table) > 1;
+                let survives = !alive && table.has_bookings();
+                if survives {
+                    tracing::debug!(generation = *g, "orphaned booking table kept");
+                }
+                alive || survives
+            })
+            .cloned();
+        let added = admitted.map(|on| (document.spec.generation(), on.shared_bookings()));
         let next: Vec<_> = live.chain(added).collect();
         drop(kept);
-        self.admitted_under
-            .store((!next.is_empty()).then(|| Arc::new(next)));
+        active.keep(next);
     }
 
-    /// The admissions of the document of `generation` while that document lives: `None` where
-    /// it kept no booking, and where it is gone and its bookings with it.
-    fn admitted_of(&self, generation: u64) -> Option<Arc<Admitted>> {
-        #[cfg(test)]
-        tests::looked_up();
-        let kept = self.admitted_under.load();
-        let found = kept.as_deref()?.iter().find(|(of, _)| *of == generation)?;
-        found.1.upgrade()
+    /// The booking table of `generation` while its document lives or still holds a booking.
+    fn bookings_of(&self, generation: u64) -> Option<Arc<booked::Bookings>> {
+        self.bookings.get()?.of(generation)
     }
 
     /// Use the host's origin so stages read host-dated leases on the clock that wrote them.
@@ -753,8 +786,18 @@ impl InProcess {
         &self.affinity
     }
 
+    /// Clears sent-prefix records for `addresses` (keyed by [`WorkerId::from_address`]) without
+    /// altering membership; use [`Affinity::forget_prefixes`] for custom worker IDs.
+    pub fn forget_prefixes<S: AsRef<str>>(&self, addresses: &[S]) {
+        let ids: Vec<WorkerId> = addresses
+            .iter()
+            .map(|address| WorkerId::from_address(address.as_ref()))
+            .collect();
+        self.affinity.forget_prefixes(&ids);
+    }
+
     /// At a reused address call this before [`Self::joined`] or the serving worker will appear
-    /// gone.
+    /// gone. Mark the worker not ready first: a request can still hold an older list that names it.
     pub fn forget(&self, address: &str) {
         self.left(WorkerId::from_address(address));
     }
@@ -778,7 +821,8 @@ impl InProcess {
         self.told(self.document.load().spec.engine(), change);
     }
 
-    /// Caller holds `telling`. Unlike [`Self::on_membership`], this skips the session table.
+    /// Caller holds `telling`. Unlike `Self::on_membership` and `Self::on_membership_revised`,
+    /// this skips the session table.
     fn told(&self, engine: &Engine, change: &Membership<'_>) {
         self.hears(engine, change, |engine, now| {
             self.word_caught(|| engine.membership_stages_at(change, now));
@@ -788,7 +832,7 @@ impl InProcess {
     /// A panic skips the remaining stages in `tell` and counts toward [`Self::unheard`]. Return
     /// `None` so the request, registration, removal or apply can continue.
     #[inline]
-    fn word_caught<R>(&self, tell: impl FnOnce() -> R) -> Option<R> {
+    pub(super) fn word_caught<R>(&self, tell: impl FnOnce() -> R) -> Option<R> {
         match catch_unwind(AssertUnwindSafe(tell)) {
             Ok(answered) => Some(answered),
             Err(payload) => {
@@ -814,24 +858,36 @@ impl InProcess {
         self.word_caught(tell);
     }
 
+    #[cold]
+    #[inline(never)]
+    fn wake_owed_caught(&self, document: &InForce) {
+        self.word_caught(|| self.wake_owed(document));
+    }
+
+    #[inline(always)]
+    fn tell_and_wake(&self, document: &InForce, tell: impl FnOnce()) {
+        if self
+            .word_caught(|| {
+                tell();
+                if document.admits {
+                    self.wake_owed(document);
+                }
+            })
+            .is_none()
+            && document.admits
+        {
+            self.wake_owed_caught(document);
+        }
+    }
+
     /// `send` must keep the `ends` it is given for [`Self::sent_ended`]. Zero means no end.
     pub(crate) fn sent(&self, send: impl FnOnce(u32) -> RankSend) -> bool {
         let document = self.in_force();
         let sent = send(document.ends_unleased);
-        let mut reads_in_flight = false;
-        if self
-            .word_caught(|| {
-                lease_events::sent_of_host(document.spec.engine(), sent);
-                reads_in_flight = self.reads_in_flight.load(Ordering::Acquire);
-                if reads_in_flight {
-                    self.wake_owed(&document);
-                }
-            })
-            .is_none()
-        {
-            return self.reads_in_flight.load(Ordering::Acquire);
-        }
-        reads_in_flight
+        self.tell_and_wake(&document, || {
+            lease_events::sent_of_host(document.spec.engine(), sent);
+        });
+        self.reads_in_flight.load(Ordering::Acquire)
     }
 
     #[inline]
@@ -842,7 +898,9 @@ impl InProcess {
     pub(crate) fn sent_ended(&self, sent: RankSend, ends: u32) {
         let document = self.in_force();
         if document.ends_unleased == ends {
-            self.word_caught(|| lease_events::sent_ended_of_host(document.spec.engine(), sent));
+            self.tell_and_wake(&document, || {
+                lease_events::sent_ended_of_host(document.spec.engine(), sent);
+            });
         }
         if self.reads_in_flight.load(Ordering::Acquire) {
             let ((worker, rank), _) = sent.counted();
@@ -883,7 +941,8 @@ impl InProcess {
         (guard, state)
     }
 
-    /// Call before dispatch notification for a single placement.
+    /// Call before dispatch notification for a single or prefill placement, or from
+    /// [`Self::replica_guard_added`] for a live replica.
     pub(crate) fn primary_guard_added(
         door: &'static Self,
         worker: WorkerId,
@@ -893,6 +952,33 @@ impl InProcess {
         let lease = lease?;
         let (room, listed) = door.listings.guard_added(lease)?;
         Some(GuardHold::new(door, room, listed, worker, rank, lease))
+    }
+
+    /// For a guard that has already raised `worker.load()` (a replica of a live primary guard, or
+    /// an unleased prefill's own guard): judges the worker's `candidate.in_flight` members, then takes
+    /// the lease's guard credit.
+    pub(crate) fn replica_guard_added(
+        door: &'static Self,
+        worker: WorkerId,
+        rank: u16,
+        lease: Option<u64>,
+    ) -> Option<GuardHold> {
+        if door.reads_in_flight.load(Ordering::Acquire) {
+            let document = door.in_force();
+            if let Some(admitted) = document
+                .spec
+                .engine()
+                .admitted()
+                .filter(|admitted| admitted.reads_in_flight())
+            {
+                door.word_caught(|| {
+                    if admitted.judge_in_flight_for((worker, rank)) {
+                        door.wake_owed(&document);
+                    }
+                });
+            }
+        }
+        Self::primary_guard_added(door, worker, rank, lease)
     }
 
     pub(crate) fn in_flight_guard_added(
@@ -911,7 +997,9 @@ impl InProcess {
                 };
                 let now = Instant::now();
                 door.word_caught(|| {
-                    if admitted.restated_of_added(&target, &door.clock, now) {
+                    let (reopened, faults) = admitted.restated_of_added(&target, &door.clock, now);
+                    door.note_upkeep(faults);
+                    if reopened {
                         door.tickets.reported(&*document, now);
                     }
                 });
@@ -971,16 +1059,21 @@ impl InProcess {
                     self.listings.mark_sent(held.lease.id.0, dispatch.side);
                 }
             }
-            // The lease's own document keeps its booking: it ends there, ahead of the stages.
-            if let Some(end) = lease_events::ends_behind(held, said) {
-                if let Some(admitted) = self.admitted_of(held.lease.generation) {
-                    self.word_caught(|| lease_events::unbooked_behind(&admitted, held, said, end));
+            let sends = document.spec.engine();
+            // Under a send-reading document the counts' `sent_booked` ends the earlier booking
+            // through `ActiveBookings`; the fallback ends it only where no count asks.
+            let converts = matches!(said, Said::Dispatched(..))
+                && sends.admitted().is_some_and(|a| a.reads_sends());
+            if let Some(end) = lease_events::ends_behind(held, said).filter(|_| !converts) {
+                if let Some(table) = self.bookings_of(held.lease.generation) {
+                    self.word_caught(|| lease_events::unbooked_behind(&table, held, said, end));
                 }
             }
             let stood = document.stood_at(held.lease.generation);
-            self.told_of(stood, document.spec.engine(), held, said);
+            self.told_of(stood, sends, held, said);
             // The old engine took its charge with it. Don't consult the listing for that charge.
             self.lease_said(held, said, None);
+            self.wake_owed_in_word(document);
             return;
         }
         if document.settles_alone {
@@ -1004,18 +1097,26 @@ impl InProcess {
                 self.listings.mark_sent(held.lease.id.0, dispatch.side);
             }
         }
-        self.told_own(document, held, said);
+        self.told_taken(document, held, said);
         if !document.settles {
             self.lease_said(held, said, None);
+            self.wake_owed_in_word(document);
             return;
         }
         let admitted = document.spec.engine().admitted();
         let untrued = self.lease_said(held, said, admitted.map(|admitted| &**admitted));
+        self.wake_owed_in_word(document);
         self.settling(document, held, said, untrued);
     }
 
     #[inline(always)]
     fn told_own(&self, document: &InForce, held: &HeldDecision<'_>, said: Said) {
+        self.told_taken(document, held, said);
+        self.wake_owed_in_word(document);
+    }
+
+    #[inline(always)]
+    fn told_taken(&self, document: &InForce, held: &HeldDecision<'_>, said: Said) {
         let kind = match said {
             Said::Dispatched(..) => EventKind::Dispatched,
             Said::Completed(_) => EventKind::Completed,
@@ -1027,7 +1128,6 @@ impl InProcess {
         };
         if taken {
             self.told_held(document, held, said);
-            self.wake_owed(document);
         }
     }
 
@@ -1079,6 +1179,7 @@ impl InProcess {
 
     /// The store holds its worker lock. Acquire `telling` next, then the sent-prefix record locks;
     /// decisions can take a record lock but neither outer lock.
+    #[cfg(any(test, not(feature = "controller")))]
     pub(crate) fn on_membership(&self, word: &Membership<'_>) {
         let _held = self.telling.lock();
         let document = self.document.load();
@@ -1087,6 +1188,26 @@ impl InProcess {
         });
     }
 
+    #[cfg(feature = "controller")]
+    pub(crate) fn on_membership_revised(&self, word: &Membership<'_>, rev: RevisionChange) {
+        let _held = self.telling.lock();
+        let document = self.document.load_full();
+        if document.spec.engine().keeps_loads() {
+            self.hears(document.spec.engine(), word, |engine, now| {
+                self.word_caught(|| engine.membership_non_keepers_heard_at(word, now));
+            });
+            self.keeper_dispatch.enqueue_membership(document, word, rev);
+        } else {
+            self.hears(document.spec.engine(), word, |engine, now| {
+                self.word_caught(|| engine.membership_heard_at(word, now));
+            });
+            if matches!(rev, RevisionChange::Snapshot(_)) {
+                self.keeper_dispatch.clear_revisions();
+            }
+        }
+    }
+
+    #[cfg(not(feature = "controller"))]
     pub(crate) fn on_membership_built_new(&self, word: &Membership<'_>) {
         let _held = self.telling.lock();
         let document = self.document.load();
@@ -1095,6 +1216,49 @@ impl InProcess {
         self.hears(&new, word, |new, now| {
             self.word_caught(|| new.membership_heard_at(word, now));
         });
+    }
+
+    #[cfg(feature = "controller")]
+    pub(crate) fn on_membership_built_new_controller(
+        &self,
+        word: &Membership<'_>,
+        revisions: Vec<(WorkerId, u64)>,
+        generation: u64,
+        notify: Arc<watch::Sender<u64>>,
+    ) {
+        let _held = self.telling.lock();
+        let document = self.document.load_full();
+        let own = document.spec.generation();
+        let new = document.spec.engine().hearing(|made| made == own);
+        if document.spec.engine().keeps_loads() {
+            self.hears(&new, word, |new, now| {
+                self.word_caught(|| new.membership_non_keepers_heard_at(word, now));
+            });
+            let members = match *word {
+                Membership::Snapshot(ids) => ids.to_vec(),
+                _ => Vec::new(),
+            };
+            self.keeper_dispatch
+                .enqueue_built_new(document, members, revisions, generation, notify);
+        } else {
+            self.hears(&new, word, |new, now| {
+                self.word_caught(|| new.membership_heard_at(word, now));
+            });
+            self.keeper_dispatch.clear_revisions();
+            notify.send_if_modified(|cur| {
+                if generation > *cur {
+                    *cur = generation;
+                    true
+                } else {
+                    false
+                }
+            });
+        }
+    }
+
+    #[cfg(feature = "controller")]
+    pub(crate) fn drain_keepers(&self) {
+        self.keeper_dispatch.drain(self);
     }
 
     /// Caller holds `telling`. Update sent prefixes before notifying the selected engine or stages.
@@ -1184,6 +1348,7 @@ impl InProcess {
         }
         let _held = self.telling.lock();
         Self::hear_no_report(self.document.load().spec.engine());
+        self.affinity.set_asks_controller();
         self.asks.store(true, Ordering::Release);
     }
 
@@ -1237,6 +1402,7 @@ impl InProcess {
     pub(crate) fn pool_members(&self, pool: &Arc<[Arc<dyn Worker>]>) -> PoolMembers {
         let epoch = self.epochs.fetch_add(1, Ordering::Relaxed) + 1;
         PoolMembers {
+            live: OnceLock::new(),
             workers: Arc::clone(pool),
             rotation: OwnWord(AtomicU64::new(mixed(epoch) >> 32)),
             ruled_draws: OwnWord(AtomicU64::new(0)),
@@ -1772,7 +1938,8 @@ impl Loaded<'_, '_> {
                 }
                 (
                     Phase::Prefill,
-                    WorkerLists::Pair(lists) | WorkerLists::Encode(EncodeLists { pair: lists, .. }),
+                    workers @ (WorkerLists::Pair(lists)
+                    | WorkerLists::Encode(EncodeLists { pair: lists, .. })),
                 ) => {
                     let read = own.loads_read(maker);
                     let loads = read.snapshot();
@@ -1782,11 +1949,47 @@ impl Loaded<'_, '_> {
                         own.document.pair_beside,
                         PairBeside::Judges | PairBeside::Holds
                     );
+                    let pairs = matches!(workers, WorkerLists::Pair(_));
+                    let (pair_sides, word) = match admits
+                        .then(|| admitted::pair_sides(own, &lists, request.constraints.wire_modes))
+                        .flatten()
+                    {
+                        Some(s) => {
+                            match admitted::charge_unleased(own, &request.facts, pairs, asker, now)
+                            {
+                                Ok(word) => (Some(s), word),
+                                Err(answer) => return Ok((answer, None)),
+                            }
+                        }
+                        None => (None, None),
+                    };
+                    if let Some(limits) = pair_sides.filter(|_| own.document.sizes).and_then(|s| {
+                        let enc = own.pair_encoders(&workers);
+                        hold::pair_inside(own, &request.facts, (&s[..], enc), None, loads, now)
+                    }) {
+                        let at = (pairs, asker, word);
+                        let by = (own, limits, hold::PAIR, now);
+                        let d = hold::sized_unleased(by, &mut request, at, |o, r, f| {
+                            let l: super::records::with_shadow::Lends<'_> =
+                                &|s| maker.shadow_ring(&o.document.spec, s);
+                            let room = sides.filter(|_| o.document.any_shadow).map(|s| (s, l));
+                            let (mut d, no) = (pair::undecided(), overlap::no_list);
+                            let (send, held) = (|t: &_| maker.sends_to(t), (None, None));
+                            let tok = overlap::MakerKeys(maker);
+                            let cnt = || maker.session_counted_under();
+                            let (none, step) = (made::AskFlags::NONE, pair::StepBy(f));
+                            pair::decide_with(
+                                o, &lists, r, held, loads, now, tok, no, send, cnt, room, false,
+                                none, step, &mut d,
+                            );
+                            d
+                        });
+                        return Ok((d, None));
+                    }
                     let unfiled = if admits {
-                        let (facts, wires) = (&request.facts, request.constraints.wire_modes);
-                        let pairs = matches!(maker.workers(), WorkerLists::Pair(_));
-                        let lent = (&lists, pairs);
-                        match own.pair_asked_first(facts, lent, wires, asker, loads, now) {
+                        let facts = &request.facts;
+                        let lent = (&lists, pair_sides, own.pair_encoders(&workers), pairs);
+                        match own.pair_asked_first(facts, lent, asker, word, loads, now) {
                             Ok(unfiled) => unfiled,
                             Err(answer) => return Ok((answer, None)),
                         }
@@ -1809,7 +2012,7 @@ impl Loaded<'_, '_> {
                         None,
                         loads,
                         now,
-                        |page| maker.token_key(page),
+                        overlap::MakerKeys(maker),
                         sends_to,
                         counted,
                         room,
@@ -1829,6 +2032,13 @@ impl Loaded<'_, '_> {
         })
     }
 
+    fn pair_encoders<'m>(self, lists: &WorkerLists<'m>) -> Option<LentList<'m>> {
+        let (WorkerLists::Encode(e), true) = (lists, self.document.load_limits_encoders) else {
+            return None;
+        };
+        Some(e.encoders)
+    }
+
     #[cold]
     #[inline(never)]
     #[expect(
@@ -1838,35 +2048,36 @@ impl Loaded<'_, '_> {
     fn pair_asked_first<'m>(
         self,
         facts: &super::view::RequestFacts<'_>,
-        (lists, pairs): (&pair::PairLists<'m>, bool),
-        wires: WireModes,
+        (lists, sides, encoders, pairs): (
+            &pair::PairLists<'m>,
+            Option<[&'m PoolMembers; 2]>,
+            Option<LentList<'m>>,
+            bool,
+        ),
         asker: Option<&Asker>,
+        word: Option<Charged>,
         loads: Option<&Arc<LoadSnapshot>>,
         now: Instant,
     ) -> Result<Option<hold::Unfiled<'m>>, super::decision::Decision> {
-        let keeps = pairs && self.document.settles;
-        let word = match asker.filter(|_| keeps) {
-            Some(asker) => Some(admitted::pair_unleased_keeping(
-                self, facts, lists, wires, asker, loads, now,
-            )?),
-            None => {
-                let refused = admitted::pair_unleased(self, facts, lists, wires, asker, loads, now);
-                if let Some(refused) = refused {
-                    return Err(refused);
-                }
-                None
-            }
-        };
+        if let Some(sides) = sides {
+            let road = ((&sides[..], encoders), hold::PAIR);
+            let _ = admitted::unleased(self, facts, road, (None, true), asker, loads, now);
+        }
         let holds = pairs && self.document.pair_beside == PairBeside::Holds;
         let booking = match asker.filter(|_| holds && self.document.holds_band(facts.priority)) {
             Some(asker) => {
-                let sides = [
-                    self.members_of(lists.prefill),
-                    self.members_of(lists.decode),
-                ];
+                let sides = sides.unwrap_or_else(|| {
+                    [
+                        self.members_of(lists.prefill),
+                        self.members_of(lists.decode),
+                    ]
+                });
                 match hold::pair(self, facts, sides, None, Some(asker), loads, now) {
                     hold::Step::Go => None,
-                    hold::Step::Answer(decision) => return Err(decision),
+                    hold::Step::Answer(decision) => {
+                        hold::ticket_keeps(self, &decision, word.unwrap_or_default());
+                        return Err(decision);
+                    }
                     hold::Step::Booked(booking) => Some(booking),
                 }
             }
@@ -2023,12 +2234,12 @@ impl Loaded<'_, '_> {
             let (model, phase) = (request.facts.model, request.facts.phase);
             match members.second(&self.document.spec, model, phase) {
                 Second::Canary(canary, _) if canary.takes(&request.facts) => {
-                    return match canary.ring_of_its_own().zip(late) {
+                    return match canary.ring_of_its_own() {
                         None => by_canary::decide(
                             self, request, members, maker, late, loads, now, stepped,
                         ),
-                        Some((profile, made)) => by_canary::decide_apart(
-                            self, profile, made, request, members, maker, loads, now, stepped,
+                        Some(profile) => by_canary::decide_apart(
+                            self, profile, request, members, maker, late, loads, now, stepped,
                         ),
                     };
                 }
@@ -2116,13 +2327,20 @@ impl Loaded<'_, '_> {
         let records = members.records(spec, &self.clock);
         let (workers, rows) = (members.workers(), records.len());
         let kept = self.loads.newest_if(self.document.reads_loads);
-        let loads = kept.as_ref().and_then(|newest| newest.as_ref());
+        #[cfg(feature = "controller")]
+        let list_revision = self.list_revision;
+        #[cfg(not(feature = "controller"))]
+        let list_revision = None;
+        let loads = kept
+            .as_ref()
+            .and_then(|g| g.as_deref())
+            .and_then(|k| k.snapshot_for(spec.generation(), list_revision));
         let live = super::records::Live::of_front(engine, &self.clock, now, loads, None)
             .turning(&members.rotation.0);
         facts.now_micros = live.now_micros();
-        let drawn = rows >= 2
-            && !records.has_ranks()
-            && records.stands(workers, smg_worker::runtime::published_word());
+        let limited = engine.seat_flags() & super::framework::ADMISSIONS != 0;
+        let refuses = limited && self.refuses_one(facts, members, loads, now);
+        let drawn = !refuses && rows >= 2 && !records.has_ranks() && records.stands();
         if drawn {
             let target =
                 super::records::pick_drawn(engine, records, profile, workers, &live, facts);
@@ -2130,7 +2348,26 @@ impl Loaded<'_, '_> {
                 return Ok((target, LiftedVeto::None));
             }
         }
+        if limited {
+            return self.first_judged(members, records, live, facts, loads, now);
+        }
         self.first_decided(records, workers, live, facts)
+    }
+
+    #[inline(never)]
+    fn first_judged(
+        self,
+        members: &PoolMembers,
+        records: &PoolRecords,
+        live: super::records::Live<'_>,
+        facts: &mut super::view::RequestFacts<'_>,
+        loads: Option<&Arc<LoadSnapshot>>,
+        now: Instant,
+    ) -> Result<(Target, LiftedVeto), unplaced::Unplaced> {
+        let verdicts = self.worker_verdicts(facts, &[members], loads, now, true);
+        let verdicts = verdicts.as_ref().map(|verdicts| verdicts.as_dyn());
+        let live = live.judged_by(super::view::Role::Single, verdicts);
+        self.first_decided(records, members.workers(), live, facts)
     }
 
     /// On `None`, the caller must apply the rule to the list and decide among workers it accepts.
@@ -2149,7 +2386,14 @@ impl Loaded<'_, '_> {
             return None;
         }
         let kept = self.loads.newest_if(self.document.reads_loads);
-        let loads = kept.as_ref().and_then(|newest| newest.as_ref());
+        #[cfg(feature = "controller")]
+        let list_revision = self.list_revision;
+        #[cfg(not(feature = "controller"))]
+        let list_revision = None;
+        let loads = kept
+            .as_ref()
+            .and_then(|g| g.as_deref())
+            .and_then(|k| k.snapshot_for(spec.generation(), list_revision));
         let live = super::records::Live::of_front(engine, &self.clock, now, loads, None)
             .turning(&members.rotation.0);
         facts.now_micros = live.now_micros();
@@ -2172,7 +2416,7 @@ impl Loaded<'_, '_> {
         let cx = super::view::Constraints::default();
         let engine = document.spec.engine();
         let decision = super::records::decide(engine, records, workers, &live, facts, &cx);
-        let pick = place::picked(&decision)?;
+        let pick = place::picked_local(self, &decision)?;
         let target = pick.targets.first().ok_or(unplaced::Unplaced::NoWorkers)?;
         Ok((*target, pick.trace.lifted))
     }
@@ -2388,6 +2632,7 @@ impl Loaded<'_, '_> {
                 &own
             }
         };
+        let encoders = self.pair_encoders(lists);
         let decided = match (request.facts.phase, lists) {
             (
                 Phase::Prefill,
@@ -2404,10 +2649,11 @@ impl Loaded<'_, '_> {
                 pair::decided(
                     self,
                     lists,
+                    encoders,
                     &mut request,
                     loads,
                     now,
-                    |page| maker.token_key(page),
+                    overlap::MakerKeys(maker),
                     move || late?.hashed_whole(spec),
                     sends_to,
                     counted,
@@ -2416,6 +2662,9 @@ impl Loaded<'_, '_> {
                     late,
                     answer,
                 );
+                if let Some(made) = late {
+                    made.note_shed_over(&answer.decision, pair::shed_over);
+                }
                 sample::whole(self, maker, &request, now, whole.as_ref(), None);
                 return Ok(None);
             }
@@ -2534,13 +2783,14 @@ impl<M: LendsLists> Decides<M> for InProcess {
         held: &HeldDecision<'_>,
         now: Instant,
     ) -> Result<DecideOutcome, DecisionRefused> {
-        self.decode_decided(&self.in_force(), maker, (held, None), now)
+        let doc = self.in_force_for(held.lease.generation);
+        self.decode_decided::<false>(&doc, maker, (held, None), now)
     }
 }
 
 impl InProcess {
     #[cfg_attr(not(test), inline(always))]
-    fn decode_decided(
+    fn decode_decided<const DEFER: bool>(
         &self,
         document: &InForce,
         #[cfg(not(test))] maker: &impl LendsLists,
@@ -2570,7 +2820,7 @@ impl InProcess {
                         }
                         None => first,
                     };
-                    pair::decided_again(
+                    pair::decided_again::<DEFER>(
                         own,
                         &lists,
                         &mut request,
@@ -2609,7 +2859,7 @@ impl DecisionEngine for InProcess {
         } {
             self.told_in_line(&document, held, said);
         }
-        if held.lease.side == Side::Single
+        if matches!(held.lease.side, Side::Single | Side::Prefill)
             && !matches!(said, Said::Dispatched(..))
             && self.reads_in_flight.load(Ordering::Acquire)
         {
@@ -2622,7 +2872,7 @@ impl DecisionEngine for InProcess {
     fn sweep(&self, now: Instant) {
         self.sessions.sweep_due(self.clock.micros(now));
         self.affinity.sweep();
-        self.admitted_swept(now);
+        let _deferred = self.admitted_swept(now);
         self.tickets.sweep(&*self.in_force(), now);
         self.listings.swept();
         #[cfg(feature = "follower")]
@@ -2642,8 +2892,9 @@ impl DecisionEngine for InProcess {
         text: Option<&str>,
         seeds: HashSeeds,
     ) -> PromptHashes {
-        let size = self.affinity.block_size(model);
-        PromptHashes::under_document(&self.in_force().spec, size, tokens, text, seeds)
+        let in_force = self.in_force();
+        let size = self.affinity.block_size_under(&in_force.spec, model);
+        PromptHashes::under_document(&in_force.spec, size, tokens, text, seeds)
     }
 
     fn faults(&self) -> u64 {
@@ -2701,21 +2952,13 @@ fn rows_of(members: &PoolMembers) -> Option<&[Candidate]> {
     Some(rows)
 }
 
-const ASKS_ITS_LIST: usize = 3;
-
 #[inline]
-fn resting(members: &PoolMembers, places: usize) -> Option<&PoolRecords> {
-    let workers = &members.workers;
-    if places.saturating_mul(ASKS_ITS_LIST) < workers.len() {
-        return None;
-    }
+fn resting(members: &PoolMembers) -> Option<&PoolRecords> {
     let records = members.records.get()?;
-    if records.fixed().len() != workers.len() {
+    if records.fixed().len() != members.workers.len() {
         return None;
     }
-    records
-        .stands(workers, smg_worker::runtime::published_word())
-        .then_some(records)
+    records.stands().then_some(records)
 }
 
 const FOLDS_ITS_KEY: usize = 4;
@@ -2725,7 +2968,7 @@ fn set_at_rest(members: &PoolMembers, places: &[u32]) -> Option<u64> {
     if places.is_empty() {
         return None;
     }
-    let records = resting(members, places.len())?;
+    let records = resting(members)?;
     if places.len() > FOLDS_ITS_KEY {
         if let Some(kept) = records.key_at(places) {
             return Some(kept);

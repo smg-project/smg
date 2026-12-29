@@ -318,13 +318,13 @@ fn a_send_told_while_a_push_takes_over_reads_as_nothing() {
         id: WorkerId::from_address(list[0].url()),
         ..Candidate::default()
     };
-    let flying = || {
-        let count = &next.engine().sent_credits[0];
-        count.pass(&RequestFacts::default()).flying(&row).requests
+    let read = || {
+        let pass = next.engine().sent_credits[0].pass(&RequestFacts::default());
+        (pass.counts(&row).requests, pass.flying(&row).requests)
     };
-    assert_eq!(flying(), 1, "the take-over read the row ahead of the send");
+    assert_eq!(read(), (2, 0), "behind the take-over it is born ended");
     next.engine().succeed_again(standing.spec.engine(), None);
-    assert_eq!(flying(), 0, "the push's last step reads it as ended");
+    assert_eq!(read(), (2, 0), "and the push's last step leaves it so");
     drop(early);
 }
 
@@ -509,4 +509,64 @@ fn a_rank_first_heard_behind_a_pushs_last_step_is_counted_and_ends_on_its_own_ro
     assert_eq!(flying_at(&next, 0), 2, "both sends");
     drop(early);
     assert_eq!(flying_at(&next, 0), 1, "the later send stands whole");
+}
+
+#[test]
+fn a_send_decided_ahead_of_a_report_only_load_limit_is_not_stranded_under_a_later_send_limit() {
+    let report_only = |mut document: PolicySpec, number: u64, sample: u32| {
+        let written = json!({
+            "load_limits": { "single": [{ "limit": 100, "metrics": [{ "name": "load.queued" }] }] },
+        });
+        let admission: Admission =
+            serde_json::from_value(written).expect("a well-formed admission");
+        document.generation = number;
+        document.explain.sample = sample;
+        document.admissions.insert("batch".to_owned(), admission);
+        document.bindings[0].admission = Some("batch".to_owned());
+        document
+    };
+    for ttl_ms in [Some(60_000), None] {
+        for gen2_sample in [0, 1] {
+            let mut first = under(ttl_ms, None);
+            first.generation = 1;
+            first.explain.sample = 1;
+            let engine = hosted(&first);
+            let list = pool(2);
+            let members = PublishedList::new(Arc::clone(&list));
+            let mut early_done = decided(engine, &members);
+            let mut early_late = decided(engine, &members);
+            let second = applied(&report_only(under(None, None), 2, gen2_sample));
+            engine
+                .apply(second)
+                .expect("a number above the standing one");
+            asked(engine, &members);
+            early_done.sent(Side::Single);
+            early_late.sent(Side::Single);
+            drop(early_done);
+            drop(sent(engine, &members, 0));
+            let in_flight = (gen2_sample != 0).then(|| sent(engine, &members, 0));
+            let expected = if in_flight.is_some() { 1.0 } else { 0.0 };
+            let third = applied(&admitting(under(None, None), 3, sends_alone(100)));
+            engine
+                .apply(third)
+                .expect("a number above the standing one");
+            asked(engine, &members);
+            swept(engine);
+            assert_eq!(
+                load_limits_of(engine),
+                [(expected, 200.0, 2)],
+                "superseded sends must not count (ttl_ms={ttl_ms:?}, sample={gen2_sample})"
+            );
+            drop(early_late);
+            swept(engine);
+            assert_eq!(
+                load_limits_of(engine),
+                [(expected, 200.0, 2)],
+                "completing the superseded send takes nothing (ttl_ms={ttl_ms:?}, sample={gen2_sample})"
+            );
+            drop(in_flight);
+            swept(engine);
+            assert_eq!(load_limits_of(engine), [(0.0, 200.0, 2)]);
+        }
+    }
 }

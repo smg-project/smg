@@ -29,7 +29,7 @@ fn counted(admitted: &Admitted, name: &str) -> Vec<(u64, u64, usize)> {
 
 #[test]
 fn a_bindings_limits_are_those_of_the_admission_it_names() {
-    let mut admitted = Admitted::new(3, u64::MAX);
+    let mut admitted = Admitted::new(3);
     assert!(!admitted.has_limits() && !admitted.has_load_limits());
     let two = vec![
         requests(RateLimitBy::Admission, 3),
@@ -69,7 +69,7 @@ fn a_bindings_limits_are_those_of_the_admission_it_names() {
 
 #[test]
 fn a_lists_word_says_whether_a_limit_of_it_enforces() {
-    let mut admitted = Admitted::new(4, u64::MAX);
+    let mut admitted = Admitted::new(4);
     let counts = || requests(RateLimitBy::Admission, 3);
     let refuses = |by: RateLimitBy| requests(by, 3).enforcing(true);
     admitted.limit("counting", vec![counts(), counts()], [0]);
@@ -94,7 +94,7 @@ fn a_lists_word_says_whether_a_limit_of_it_enforces() {
 #[test]
 fn a_limit_of_tokens_asks_each_size_and_a_limit_by_tenant_each_tenant() {
     let asked = |limit: Limit| {
-        let mut admitted = Admitted::new(1, u64::MAX);
+        let mut admitted = Admitted::new(1);
         admitted.limit("budget", vec![limit], [0]);
         (admitted.needs(), admitted.limits_by_tenant())
     };
@@ -108,7 +108,7 @@ fn a_limit_of_tokens_asks_each_size_and_a_limit_by_tenant_each_tenant() {
 
 #[test]
 fn a_limit_goes_on_at_its_place_under_its_admissions_name() {
-    let mut standing = Admitted::new(1, u64::MAX);
+    let mut standing = Admitted::new(1);
     let stood = vec![
         requests(RateLimitBy::Admission, 3),
         requests(RateLimitBy::Admission, 3),
@@ -119,7 +119,7 @@ fn a_limit_goes_on_at_its_place_under_its_admissions_name() {
         assert_eq!(passed.count(), 3, "three of four find room");
     }
 
-    let mut next = Admitted::new(2, u64::MAX);
+    let mut next = Admitted::new(2);
     let kept = vec![
         requests(RateLimitBy::Admission, 5),
         requests(RateLimitBy::Tenant, 3),
@@ -154,14 +154,14 @@ fn a_limit_goes_on_at_its_place_under_its_admissions_name() {
 fn the_upkeeps_pass_drops_the_counters_that_have_filled_again() {
     let clock = DecisionClock::new();
     let start = Instant::now();
-    let mut admitted = Admitted::new(1, u64::MAX);
+    let mut admitted = Admitted::new(1);
     admitted.limit("budget", vec![requests(RateLimitBy::Tenant, 60)], [0]);
     let limit = &admitted.limits_of(0)[0];
     let at = |seconds: u64| start + Duration::from_secs(seconds);
     for tenant in 1..=3 {
         limit.charge(tenant, 0, clock.micros(at(0)), |_| ());
     }
-    admitted.swept(&clock, at(0));
+    admitted.limits_swept(&clock, at(0));
     assert_eq!(
         counted(&admitted, "budget"),
         [(3, 0, 3)],
@@ -170,18 +170,18 @@ fn the_upkeeps_pass_drops_the_counters_that_have_filled_again() {
     for _ in 0..40 {
         limit.charge(3, 0, clock.micros(at(30)), |_| ());
     }
-    admitted.swept(&clock, at(31));
+    admitted.limits_swept(&clock, at(31));
     assert_eq!(
         counted(&admitted, "budget"),
         [(43, 0, 1)],
         "one request fills again in a second: the two that spent one are dropped"
     );
-    admitted.swept(&clock, at(60));
+    admitted.limits_swept(&clock, at(60));
     assert_eq!(
         counted(&admitted, "budget"),
         [(43, 0, 1)],
         "forty requests fill again in forty seconds"
     );
-    admitted.swept(&clock, at(71));
+    admitted.limits_swept(&clock, at(71));
     assert_eq!(counted(&admitted, "budget"), [(43, 0, 0)]);
 }

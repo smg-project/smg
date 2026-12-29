@@ -7,7 +7,7 @@ use tonic::{Request, Status};
 pub(super) use crate::service::protocol::gateway_id;
 pub use crate::service::protocol::PRINCIPAL_ENTRY as ENTRY;
 use crate::{
-    service::proto::principal::Method,
+    service::{proto::principal::Method, protocol::certificate_subject},
     store::{token, GatewayId},
 };
 
@@ -17,6 +17,7 @@ pub(crate) const NAME_MAX: usize = 253;
 pub(crate) enum Layer {
     Off,
     AsTold,
+    Mtls,
 }
 
 pub(super) enum ReplicaIdentity {
@@ -79,7 +80,6 @@ impl Principal {
         gateway_id(&self.subject)
     }
 
-    #[cfg(feature = "discovery")]
     pub(crate) fn replica(controller_id: &str) -> Self {
         Self {
             subject: controller_id.to_owned(),
@@ -109,8 +109,26 @@ pub(crate) fn as_told(mut request: Request<()>) -> Request<()> {
     request
 }
 
+pub(crate) fn mtls(mut request: Request<()>) -> Request<()> {
+    if let Some(subject) = request
+        .peer_certs()
+        .and_then(|c| c.first().and_then(certificate_subject))
+    {
+        request.extensions_mut().insert(Principal {
+            subject,
+            method: Method::Mtls,
+        });
+    }
+    request
+}
+
 pub(crate) fn principal<T>(request: &Request<T>) -> Result<&Principal, Status> {
     request.extensions().get::<Principal>().ok_or_else(|| {
+        if request.peer_certs().is_some() {
+            return Status::unauthenticated(
+                "the call has no principal: the client certificate carries no single valid subject",
+            );
+        }
         Status::unauthenticated(format!(
             "the call has no principal: this listener takes none as told, or the call states no single valid name in {ENTRY}"
         ))

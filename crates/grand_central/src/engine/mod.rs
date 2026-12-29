@@ -19,6 +19,7 @@ pub(crate) mod prompt_hashes;
 #[cfg(feature = "in-process")]
 pub(crate) mod records;
 pub(crate) mod refused_places;
+pub(crate) mod selection;
 pub(crate) mod sticky_sessions;
 pub(crate) mod view;
 pub(crate) mod warm_up;
@@ -64,6 +65,10 @@ pub use in_process::overlap::{self, Affinity, CacheIndex, CacheIndexes, PoolAffi
 #[cfg(feature = "in-process")]
 pub use in_process::pair::{prefills_full, PairAdmission, PairLists};
 #[cfg(feature = "in-process")]
+pub use in_process::peer_groups::{PeerGroup, PeerGroups};
+#[cfg(feature = "in-process")]
+pub use in_process::peer_source::PeerSource;
+#[cfg(feature = "in-process")]
 pub use in_process::place::Asked;
 #[cfg(feature = "follower")]
 pub use in_process::place::DecodeAsked;
@@ -98,6 +103,7 @@ pub use prompt_hashes::{HashSeeds, PromptHashes};
 #[cfg(feature = "in-process")]
 pub use records::{decide, worker_id, worker_rank, DecisionClock, Live, PoolRecords};
 pub use refused_places::RefusedSet;
+pub use selection::{CacheAwareBranch, SelectionClass, SelectionOutcome};
 pub use sticky_sessions::{
     DecodeVerdict, SessionExpiry, SessionPins, SessionRule, SessionSides, SessionTable,
     SessionVerdict,

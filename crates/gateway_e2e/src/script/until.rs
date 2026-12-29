@@ -10,7 +10,7 @@ use tokio::{
 use super::{beside_open, fill, held_so_far, page_beside, EVER_HELD, POLL};
 use crate::{
     bed::{Bed, Load},
-    cell::{Condition, LoadRead, ReportRead, Until},
+    cell::{Condition, LoadRead, ReportRead, Until, WorkerCount},
     http,
     metrics::{self, Metric},
 };
@@ -31,6 +31,7 @@ pub(super) async fn run(
             until_metric(want, until.within_ms, rise, bed, client, open).await
         }
         Condition::Ready(of) => until_ready(of, until.within_ms, bed, client, open).await,
+        Condition::Aborts(want) => until_aborts(want, until.within_ms, bed, client, open).await,
         Condition::ReportRead(ReportRead::Every) => {
             bail!("`report_read: every` is not supported yet")
         }
@@ -201,6 +202,35 @@ async fn until_ready(
             None => bail!("within {within_ms} ms `{asked}` did not answer its readiness route"),
         },
     }
+}
+
+async fn until_aborts(
+    want: &WorkerCount,
+    within_ms: u64,
+    bed: &mut Bed,
+    client: &Client,
+    open: &mut JoinSet<Result<()>>,
+) -> Result<()> {
+    let worker = bed.worker(&want.worker)?.clone();
+    let (mut last, within) = (None, Duration::from_millis(within_ms));
+    let deadline = Instant::now() + within;
+    let res = timeout(within, async {
+        loop {
+            let n = beside_open(open, bed.aborts(client, &worker)).await??;
+            last = Some(n);
+            if want.count.holds(n) && Instant::now() < deadline {
+                return Ok::<(), anyhow::Error>(());
+            }
+            bed.all_alive()?;
+            beside_open(open, sleep(POLL)).await?;
+        }
+    })
+    .await;
+    let (w, c) = (&want.worker, want.count);
+    let got = last.map_or_else(|| "none".into(), |n| n.to_string());
+    res.unwrap_or_else(|_| {
+        bail!("within {within_ms} ms `{w}` did not record {c} abort(s): last {got}")
+    })
 }
 
 fn holds(want: &LoadRead, load: Load) -> bool {

@@ -1,5 +1,4 @@
 apiVersion: smg.policy/v1
-view: { max_report_age_ms: 30000 }
 admissions:
   worker_load:
     load_limits:
@@ -23,7 +22,7 @@ bindings:
   - match: { model: mock-model }
     profile: default
     admission: batch
-    shadow: bare
+    compare: bare
     override: allowed
   - match: { model: "*" }
     profile: default

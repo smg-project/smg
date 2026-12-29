@@ -23,7 +23,7 @@ A *soft* filter steps aside when it would drop the last ones.
 
 No filter takes a parameter under its bare name.
 `has-room` can be written with a rule.
-`has-capacity` can be written as `{has-capacity: {refuse_when_all_overloaded: true}}`.
+`has-capacity` can be written with `limits`, `refuse_when_all_overloaded`, and `refusal`.
 
 ### When every worker is overloaded
 
@@ -32,13 +32,13 @@ No filter takes a parameter under its bare name.
   Even when every prefill is overloaded, the decode profile keeps its overload check if any eligible partner of the chosen prefill passes.
 - Under a steering policy with `has-capacity`, admission waits if every compatible prefill is overloaded and out of slots.
   The prefill picker takes no turn while the request waits.
-- With `refuse_when_all_overloaded: true` on `has-capacity`, the request is refused instead: 503 `worker_overload_protection_shed`, with `Retry-After`.
+- With `refuse_when_all_overloaded: true` on `has-capacity`, the request is refused instead: 503 (or `refusal.status`) `worker_overload_protection_shed`, with `Retry-After` and any `refusal.headers` of the refusing profile.
 - The binding's older `overload.shed_when_all_vetoed: true` refuses the same way.
   A profile that writes `false` conflicts with that setting.
 - The binding's own profiles, its canary and every profile a request can name share one rule.
   A bare `has-capacity` inherits the rule, so one `true` makes the binding refuse.
   Conflicting explicit values fail validation.
-- A [shadow](policy-spec.md#a-shadow-profile) uses the rule it would have if promoted.
+- A [compare profile](policy-spec.md#a-compare-profile) uses the rule it would have if promoted.
   Its setting never changes the live decision.
   A former profile can still be an override if another binding keeps it.
   An audit uses the overrides in the audited revision.
@@ -100,6 +100,12 @@ profiles:
 
 - `used` adds each named value times its coefficient, in the document's units.
 
+- Before its engine's first snapshot, a gRPC worker can report waiting tokens with no count of requests.
+  A token sent in the 20 ms before such a report arrived can be in both `load.waiting_uncached_tokens` and `sent.tokens`.
+
+- `has-room` counts that token once, at the larger coefficient, if the worker says that it has exactly one rank and both coefficients are above zero.
+  For any other worker it counts twice.
+
 - The names are the ones `least-cost` reads, and two of the request's own.
 
 - `request.prompt_tokens` is the request's size: its token count, and for a request of text alone its bytes over four.
@@ -110,8 +116,6 @@ profiles:
   The request's own values alone are refused there: every worker would read the same sum.
 
 - A worker that lacks a named value has no room: one with no report under a `load.` name, or one whose report does not count its resident tokens.
-
-- Under `view.max_report_age_ms` an older report reads as none.
 
 - The filter stays soft.
   Where no worker has room, every worker stands, and the filter sheds nothing.
@@ -174,7 +178,7 @@ It does so in a host's own process: a served controller is sent no rule, and dec
 
 The `power_of_two` preset spares a first attempt that states no demand and no budget that cost, over sixteen workers or more.
 Its two workers are drawn among the ones the rule takes: the rule is asked of each worker a draw lands on, and of no other.
-Where the rule takes too few workers for two draws to hold, it is asked of the list as above.
+Where it takes too few workers for two draws to hold, or under load limits, it is asked of the list as above.
 So it is over a list that holds a worker of several ranks, and under a spec that names another kind of single place beside such a profile.
 
 A rule that takes few workers runs its draws out often.
@@ -219,6 +223,11 @@ Other roles without a live rate drain at the eligible compared peers' mean rate,
 On `single` workers, each reported running request, and each in-flight request when unreported beside reporting peers, counts at a quarter of `mean_prefill_tokens`.
 Queued requests of unknown size, unsized sends, unaccounted in-flight requests and the other roles count all of `mean_prefill_tokens`.
 
+When active KV pricing is enabled for a decode pool, unaccounted decode requests count at the compared decoders' mean active KV per request, floored at `mean_prefill_tokens`.
+That mean uses only clean samples (`local <= reported`) when any exist, and falls back to `reported.max(local)` across reporting decoders otherwise.
+Under `power_of_two` forms that draw two workers (`LeastRequests` uses `count-first` instead), the mean covers only those two decoders.
+Excess active KV already allocated for pre-enqueue transfers is absorbed before charging them, keeping `mean_prefill_tokens` as the floor.
+
 ### `prefix-affinity`
 
 - A hit the index names counts at any depth.
@@ -249,7 +258,7 @@ Under a `decay` above zero a holder's backlog takes from its match:
 
 - The workers a tree's match names stand at 1 each before the decay.
 
-- A backlog is read in 32 bits, from a report no older than the profile reads.
+- A backlog is read in 32 bits, from the row's report.
   The classic policy holds it in 64 and reads its monitor's last snapshot.
 
 - A decay weighs every holder, as the classic policy decays each one.
@@ -269,7 +278,8 @@ Under a `temperature` above zero the stage draws which match leads, among the wo
   Every holder of that match leads, within the spill rule, and the profile's load scorer orders them.
 
 - Holders of one match are one group, so nothing is drawn.
-  Nothing is drawn either where nobody holds the prefix, or under the KV pressure gate.
+  Nothing is drawn either where nobody holds the prefix.
+  The KV limits apply after the draw.
 
 - The draw reads the request's seed and the holder's id, so a decision replays.
 
@@ -366,7 +376,16 @@ The classic policy draws from a generator of its thread, so its picks do not rep
 
 ### `kv-pressure`
 
-- The affinity stages that use the gate read the spread and the peak of reported active KV occupancy.
+- The affinity stages judge each worker by the active KV occupancy it reports.
+  It is past `ceiling` when its own is above that, and past `spread` when it is more than `spread` above the coldest worker's.
+
+- Where a worker that holds the prefix and has the highest score for a request is past a limit, `prefix-affinity` scores every worker alike, so load decides.
+  Any other request is scored as if the limits were off.
+
+- `warmup-slice` passes over a worker past a limit: it neither warms, nor counts as a holder, nor as the least loaded.
+
+- The classic policy stops both for the whole pool where one worker is past a limit.
+  [Decision 20](design-decisions.md#decision-20-the-requests-that-the-kv-limits-leave-to-load) keeps that difference.
 
 - Each limit at 1 or above is off.
 
@@ -543,11 +562,7 @@ A row with 49,152 folded sends folds no more: where it would fold, it lets go th
 These rules hold for the reports:
 
 - A standalone controller's decision is given its load monitor's newest snapshot, and a send ends at a report there too.
-
-- Such a controller gives none yet to a document that holds a stage that keeps reports.
-  There no report ends a send: the other events of the list above do.
-
-- A report older than `view.max_report_age_ms` still ends sends as a fresh one does.
+  Under a document that holds a stage that keeps reports, a decision reads the snapshot kept after those stages hear its new reports.
 
 - A `least-cost` that names a `sent.` term asks the host for load reports even where no term reads one, because a report ends sends.
 
@@ -722,7 +737,7 @@ The gateway's `--selection-temperature` is therefore written on [`prefix-affinit
   On its sample it is named the sample's rows, and every holder under `proportional`, a `temperature` or a `decay`.
   On the full path it is named every holder, or none where it holds a plugin stage.
 
-- A second binding of one model's requests, a canary and a shadow ask for the same rows as the profile beside them.
+- A second binding of one model's requests, a canary and a compare profile ask for the same rows as the profile beside them.
   [What a match on the request changes](policy-spec.md#what-a-match-on-the-request-changes) lists what makes two profiles' rows the same.
 
 - It runs at 16 or more rows and more than twice the sample size.

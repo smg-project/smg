@@ -131,6 +131,7 @@ fn pinned(cap: u16, fewest: bool) -> AppliedSpec {
     document.sessions = stock.sessions;
     document.bindings[0].sessions = stock.bindings[0].sessions.take();
     document.view.headers.push(KEY_HEADER.to_owned());
+    document.view.routing_key = stock.view.routing_key;
     AppliedSpec::validate(&document).expect("the document validates")
 }
 

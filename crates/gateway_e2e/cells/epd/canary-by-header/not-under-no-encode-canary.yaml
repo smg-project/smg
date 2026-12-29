@@ -1,0 +1,27 @@
+# Without the canary block, every post-setup image request stays on stable_e (least-load) and hits e1 alone.
+apiVersion: smg.policy/v1
+view:
+  headers: [x-setup, x-canary]
+admissions:
+  setup:
+    load_limits:
+      encode:
+        - { limit: 16, metrics: [{ name: load.queued }] }
+profiles:
+  stable_e:
+    score: [least-load]
+    pick: best
+  canary_e:
+    pick: round-robin
+  pre:
+    pick: round-robin
+  dec:
+    pick: round-robin
+bindings:
+  - match: { model: "*", header: { name: x-setup, values: ["on"] } }
+    plan: epd
+    profile: { encode: canary_e, prefill: pre, decode: dec }
+    admission: setup
+  - match: { model: "*" }
+    plan: epd
+    profile: { encode: stable_e, prefill: pre, decode: dec }

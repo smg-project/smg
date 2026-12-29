@@ -89,12 +89,23 @@ pub struct Ring {
     index: FxHashMap<WorkerId, u32>,
     /// `(position, member index)`, sorted by position.
     entries: Vec<(u64, u32)>,
+    /// `buckets[b]`: the first entry whose `position >> bucket_shift` is `b` or more. The last
+    /// slot holds `entries.len()`; a lookup binary searches when it does not, so every change to
+    /// `entries` calls `rebuild_buckets`.
+    buckets: Vec<u32>,
+    bucket_shift: u8,
     fence: RetiredWorkers,
     shown: Vec<(u32, bool)>,
     shown_epoch: u64,
     shown_by: Vec<u32>,
     shown_many: bool,
 }
+
+/// Cap bucket directory at 1 Mi slots (4 MiB) for very large fleets.
+const MAX_BUCKETS: usize = 1 << 20;
+
+/// The most entries a lookup scans in order; a larger bucket is binary searched.
+const MAX_SCAN: usize = 8;
 
 const NO_POOL: u32 = u32::MAX;
 
@@ -203,7 +214,28 @@ impl Ring {
         merged.extend(self.entries[i..].iter().map(renamed));
         merged.extend_from_slice(&fresh[j..]);
         self.entries = merged;
+        self.rebuild_buckets();
         joiners.len()
+    }
+
+    fn rebuild_buckets(&mut self) {
+        let len = self.entries.len();
+        if len == 0 || len > u32::MAX as usize {
+            return self.buckets.clear();
+        }
+        let count = (len / 2).max(2).next_power_of_two().clamp(2, MAX_BUCKETS);
+        let shift = 64 - count.trailing_zeros() as u8;
+        self.bucket_shift = shift;
+        self.buckets.resize(count + 1, len as u32);
+        let mut b = 0;
+        for (i, &(p, _)) in self.entries.iter().enumerate() {
+            let end = (p >> shift) as usize + 1;
+            if end > b {
+                self.buckets[b..end].fill(i as u32);
+                b = end;
+            }
+        }
+        self.buckets[b..].fill(len as u32);
     }
 
     fn join(&mut self, id: WorkerId, key: u32, fresh: &mut Vec<(u64, u32)>) {
@@ -332,6 +364,7 @@ impl Ring {
         for at in self.index.values_mut() {
             *at -= u32::from(*at > gone);
         }
+        self.rebuild_buckets();
         true
     }
 
@@ -399,13 +432,32 @@ impl Ring {
                 for &id in &gone {
                     self.fence.retire(id, now);
                 }
+                self.rebuild_buckets();
             }
+        }
+    }
+
+    #[inline(always)]
+    fn start_of(&self, at: u64) -> usize {
+        if self.buckets.last().copied() != Some(self.entries.len() as u32) {
+            return self.entries.partition_point(|&(p, _)| p < at);
+        }
+        let b = (at >> self.bucket_shift) as usize;
+        let (lo, hi) = (self.buckets[b] as usize, self.buckets[b + 1] as usize);
+        if lo == hi {
+            return lo;
+        }
+        let w = &self.entries[lo..hi];
+        lo + if w.len() <= MAX_SCAN {
+            w.iter().take_while(|&&(p, _)| p < at).count()
+        } else {
+            w.partition_point(|&(p, _)| p < at)
         }
     }
 
     fn around(&self, key: u64) -> impl Iterator<Item = u32> + '_ {
         let at = key_position(key);
-        let start = self.entries.partition_point(|&(p, _)| p < at);
+        let start = self.start_of(at);
         let (before, from) = self.entries.split_at(start);
         from.iter().chain(before).map(|&(_, member)| member)
     }
@@ -588,7 +640,7 @@ impl ConsistentHash {
         clippy::too_many_arguments,
         reason = "the scorer's inputs, with the ring, the slots and the keys still to try"
     )]
-    #[inline(always)]
+    #[inline(never)]
     fn rank_by(
         &self,
         facts: &RequestFacts<'_>,
@@ -615,6 +667,7 @@ impl ConsistentHash {
         }
     }
 
+    #[inline(never)]
     fn bound(
         &self,
         facts: &RequestFacts<'_>,

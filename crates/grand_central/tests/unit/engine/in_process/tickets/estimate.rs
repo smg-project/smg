@@ -55,7 +55,7 @@ fn a_tickets_count_leaves_the_file_with_the_ticket() {
     assert_eq!(kept(&tickets, id), None, "the turn was taken up");
 
     let (tickets, spec, id, now) = one_ticket();
-    assert!(tickets.waited(id, &spec, now).is_some());
+    assert!(matches!(tickets.waited(id, &spec, now), Waited::Hint(_)));
     assert_eq!(kept(&tickets, id), None, "its longest wait passed");
 
     let (tickets, spec, id, now) = one_ticket();

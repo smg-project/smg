@@ -27,7 +27,7 @@ use crate::{
     native::NativeEncoder,
     python_chat::PythonChatRenderer,
     traits::{
-        AppendedStep, ChatTemplateOutput, DecodeStep, Decoder, Encoder, Encoding,
+        AppendedStep, ChatTemplateOutput, ControlSpan, DecodeStep, Decoder, Encoder, Encoding,
         IncrementalDecoder, RendererCapabilities, SpecialTokens, TokenIdType, Tokenizer, ToolTurn,
     },
 };
@@ -525,6 +525,21 @@ impl Tokenizer for CachedTokenizer {
     ) -> Result<ChatTemplateOutput> {
         self.inner
             .apply_chat_template_with_encoding_owned(messages, params, assistant_prefix)
+    }
+
+    fn apply_chat_template_with_encoding_and_controls(
+        &self,
+        messages: Vec<serde_json::Value>,
+        params: ChatTemplateParams,
+        assistant_prefix: Option<&str>,
+        control_spans: &[ControlSpan],
+    ) -> Result<ChatTemplateOutput> {
+        self.inner.apply_chat_template_with_encoding_and_controls(
+            messages,
+            params,
+            assistant_prefix,
+            control_spans,
+        )
     }
 
     fn chat_template_content_format(&self) -> ChatTemplateContentFormat {

@@ -96,7 +96,7 @@ fn a_request_asked_again_after_a_take_of_the_lead_tells_its_room_of_its_turn() {
         starvation_threshold_ms: 500,
         queue_size: 8,
         queue_order: QueueOrder::Fifo,
-        reserved_share: 0.0,
+        limit_percent: 100,
     };
     let entries = BandEntries::of([entry]).putting_out([(true, QueuePreemptible::Never)]);
     let spec = full(entries);
@@ -136,7 +136,7 @@ fn an_arrival_behind_a_starved_ticket_asks_nobody() {
         starvation_threshold_ms: 500,
         queue_size: 8,
         queue_order: QueueOrder::Fifo,
-        reserved_share: 0.0,
+        limit_percent: 100,
     };
     let spec = full(BandEntries::of([entry]));
     let (tickets, now) = (Tickets::default(), Instant::now());
@@ -182,7 +182,7 @@ fn a_starved_turn_tells_the_room_nothing() {
         starvation_threshold_ms: 500,
         queue_size: 8,
         queue_order: QueueOrder::Fifo,
-        reserved_share: 0.0,
+        limit_percent: 100,
     };
     let spec = full(BandEntries::of([entry]));
     let (tickets, now) = (Tickets::default(), Instant::now());
@@ -207,6 +207,538 @@ fn a_turn_taken_up_with_nothing_booked_tells_the_room_nothing() {
     let passed = tickets.admit(&again(-50, id), spec.pool(), &spec, now);
     assert_eq!(passed, Admitted::Passed { booked: None });
     assert!(turns(&spec).is_empty(), "nothing stands booked for it");
+}
+
+#[test]
+fn starved_ahead_and_fits_behind_promotions_keep_next_waiter_unarmed() {
+    // starved_ahead promotes a non-starved waiter behind a starved head without arming it.
+    let entries = BandEntries::of([
+        BandTerms {
+            bands: (-10, -1),
+            queue_timeout_ms: 10_000,
+            starvation_threshold_ms: 500,
+            queue_size: 8,
+            queue_order: QueueOrder::Fifo,
+            limit_percent: 100,
+        },
+        BandTerms {
+            bands: (-100, -11),
+            queue_timeout_ms: 10_000,
+            starvation_threshold_ms: 500,
+            queue_size: 8,
+            queue_order: QueueOrder::Fifo,
+            limit_percent: 100,
+        },
+    ])
+    .putting_out([
+        (true, QueuePreemptible::Never),
+        (false, QueuePreemptible::BeforeFirstByte),
+    ]);
+    let spec = full(entries);
+    let (tickets, now) = (Tickets::default(), Instant::now());
+    let _h1 = held(tickets.admit(&asked(-5, 1), spec.pool(), &spec, now));
+    let _h2 = held(tickets.admit(
+        &asked(-5, 2),
+        spec.pool(),
+        &spec,
+        now + Duration::from_millis(400),
+    ));
+    assert_eq!(seekers(&spec), [-5]);
+
+    spec.pool().free.set(1);
+    let starved = now + Duration::from_millis(550);
+    let _h3 = held(tickets.admit(&asked(-5, 3), spec.pool(), &spec, starved));
+    spec.pool().free.set(0);
+    tickets.wake_deferred_orders(&spec, starved);
+    assert_eq!(
+        seekers(&spec),
+        [-5],
+        "starved_ahead promotion must leave the promoted waiter unarmed"
+    );
+
+    // fits_behind (first-fit) promotes a lower-band waiter via defer_order without arming it.
+    let ff_entries = BandEntries::of([
+        BandTerms {
+            bands: (-5, -1),
+            queue_timeout_ms: 10_000,
+            starvation_threshold_ms: 0,
+            queue_size: 8,
+            queue_order: QueueOrder::FirstFit,
+            limit_percent: 100,
+        },
+        BandTerms {
+            bands: (-10, -6),
+            queue_timeout_ms: 10_000,
+            starvation_threshold_ms: 0,
+            queue_size: 8,
+            queue_order: QueueOrder::Fifo,
+            limit_percent: 100,
+        },
+        BandTerms {
+            bands: (-100, -11),
+            queue_timeout_ms: 10_000,
+            starvation_threshold_ms: 0,
+            queue_size: 8,
+            queue_order: QueueOrder::Fifo,
+            limit_percent: 100,
+        },
+    ])
+    .putting_out([
+        (true, QueuePreemptible::Never),
+        (true, QueuePreemptible::Never),
+        (false, QueuePreemptible::BeforeFirstByte),
+    ]);
+    let ff_spec = full(ff_entries);
+    ff_spec.pool().by_tokens.set(true);
+    let tickets_ff = Tickets::default();
+    let ask_tok = |band, seed, tokens| Asked {
+        part: Part {
+            tokens,
+            uncached: 0,
+            output: 0,
+        },
+        ..asked(band, seed)
+    };
+    let f1 = held(tickets_ff.admit(&ask_tok(-1, 1, 10), ff_spec.pool(), &ff_spec, now));
+    let f2 = held(tickets_ff.admit(&ask_tok(-8, 2, 50), ff_spec.pool(), &ff_spec, now));
+    assert_eq!(seekers(&ff_spec), [-1]);
+
+    ff_spec.pool().free.set(60);
+    let f3 = held(tickets_ff.admit(&ask_tok(-1, 3, 50), ff_spec.pool(), &ff_spec, now));
+    assert_eq!(stands(&tickets_ff, f1), Some(Wait::Now), "f1 must turn");
+    assert_eq!(stands(&tickets_ff, f3), Some(Wait::Now), "f3 must turn");
+    assert_eq!(
+        tickets_ff.file.lock().held[ADMISSION].orders[MODEL].first(),
+        Some(&(Reverse(-6), f2)),
+        "f2 must be promoted to order head by fits_behind"
+    );
+    ff_spec.pool().free.set(0);
+    tickets_ff.wake_deferred_orders(&ff_spec, now);
+    assert_eq!(
+        seekers(&ff_spec),
+        [-1],
+        "fits_behind promotion must leave the promoted waiter unarmed"
+    );
+}
+
+#[test]
+fn higher_band_cancel_leaves_lower_waiter_unarmed() {
+    let entries = BandEntries::of([
+        BandTerms {
+            bands: (-5, -1),
+            queue_timeout_ms: 10_000,
+            starvation_threshold_ms: 0,
+            queue_size: 8,
+            queue_order: QueueOrder::Fifo,
+            limit_percent: 100,
+        },
+        BandTerms {
+            bands: (-10, -6),
+            queue_timeout_ms: 10_000,
+            starvation_threshold_ms: 0,
+            queue_size: 8,
+            queue_order: QueueOrder::Fifo,
+            limit_percent: 100,
+        },
+        BandTerms {
+            bands: (-100, -11),
+            queue_timeout_ms: 10_000,
+            starvation_threshold_ms: 0,
+            queue_size: 8,
+            queue_order: QueueOrder::Fifo,
+            limit_percent: 100,
+        },
+    ])
+    .putting_out([
+        (true, QueuePreemptible::Never),
+        (true, QueuePreemptible::Never),
+        (false, QueuePreemptible::BeforeFirstByte),
+    ]);
+    let spec = full(entries);
+    let (tickets, now) = (Tickets::default(), Instant::now());
+    let hi = held(tickets.admit(&asked(-1, 1), spec.pool(), &spec, now));
+    let _lo = held(tickets.admit(&asked(-8, 2), spec.pool(), &spec, now));
+    assert_eq!(seekers(&spec), [-1]);
+
+    assert!(tickets.give_up(hi, &spec, now));
+    assert_eq!(
+        seekers(&spec),
+        [-1],
+        "canceling a higher-band head must leave the lower-band waiter unarmed"
+    );
+}
+
+#[test]
+fn ineligible_filings_start_claimed_under_preempting_entries() {
+    let entries = BandEntries::of([
+        BandTerms {
+            bands: (-5, -1),
+            queue_timeout_ms: 10_000,
+            starvation_threshold_ms: 0,
+            queue_size: 8,
+            queue_order: QueueOrder::Fifo,
+            limit_percent: 100,
+        },
+        BandTerms {
+            bands: (-10, -6),
+            queue_timeout_ms: 10_000,
+            starvation_threshold_ms: 0,
+            queue_size: 8,
+            queue_order: QueueOrder::Fifo,
+            limit_percent: 100,
+        },
+        BandTerms {
+            bands: (-100, -11),
+            queue_timeout_ms: 10_000,
+            starvation_threshold_ms: 0,
+            queue_size: 8,
+            queue_order: QueueOrder::Fifo,
+            limit_percent: 100,
+        },
+    ])
+    .putting_out([
+        (true, QueuePreemptible::Never),
+        (false, QueuePreemptible::Never),
+        (false, QueuePreemptible::BeforeFirstByte),
+    ]);
+    let spec = full(entries);
+    let (tickets, now) = (Tickets::default(), Instant::now());
+    let head = held(tickets.admit(&asked(-1, 1), spec.pool(), &spec, now));
+    let behind = held(tickets.admit(&asked(-1, 2), spec.pool(), &spec, now));
+    let no_right = held(tickets.admit(&asked(-8, 3), spec.pool(), &spec, now));
+    let file = tickets.file.lock();
+    assert_eq!(file.tickets[&head].seek, Seek::Claimed);
+    assert_eq!(file.tickets[&behind].seek, Seek::Idle);
+    assert_eq!(
+        file.tickets[&no_right].seek,
+        Seek::Claimed,
+        "band without can_preempt must file Claimed so handed rooms never arm it"
+    );
+}
+
+#[test]
+fn in_flight_deferred_seek_cannot_rearm_requeued_stale_turn() {
+    struct RequeueOnSeek<'a> {
+        pool: &'a Pool,
+        tickets: &'a Tickets,
+        spec: &'a Spec,
+        now: Instant,
+        ticket_id: &'a Cell<u64>,
+        calls: &'a Cell<usize>,
+    }
+
+    impl Room for RequeueOnSeek<'_> {
+        fn holds(&self, band: i32) -> bool {
+            self.pool.holds(band)
+        }
+        fn arrives(&self, part: Part, pools: u8, band: i32) -> bool {
+            self.pool.arrives(part, pools, band)
+        }
+        fn book(&self, part: Part, pools: u8, band: Option<i32>) -> bool {
+            self.pool.book(part, pools, band)
+        }
+        fn candidate(&self, part: Part, pools: u8, band: i32) -> bool {
+            self.pool.candidate(part, pools, band)
+        }
+        fn turn_stands(&self, pools: u8, band: Option<i32>) -> bool {
+            self.pool.turn_stands(pools, band)
+        }
+        fn measure(&self, band: i32) -> Measure {
+            self.pool.measure(band)
+        }
+        fn unbook(&self, part: Part, pools: u8) {
+            self.pool.unbook(part, pools);
+        }
+        fn unbooking_closed(&self) -> bool {
+            self.pool.unbooking_closed()
+        }
+        fn unstaffed(&self) -> bool {
+            self.pool.unstaffed()
+        }
+        fn unlisted(&self) -> bool {
+            self.pool.unlisted()
+        }
+        fn number(&self) -> u64 {
+            self.pool.number()
+        }
+        fn waits(&self, any: bool) {
+            self.pool.waits(any);
+        }
+        fn terms(&self) -> Terms {
+            self.pool.terms()
+        }
+        fn entries(&self) -> &BandEntries {
+            self.pool.entries()
+        }
+        fn ended(&self, band: i32, end: TicketEnd, waited: Duration) {
+            self.pool.ended(band, end, waited);
+        }
+        fn put_out(&self, part: Part, pools: u8, band: i32) -> bool {
+            self.pool.put_out(part, pools, band)
+        }
+        fn put_out_checked(&self, _: Part, _: u8, _: i32) -> PutOut {
+            let n = self.calls.get() + 1;
+            self.calls.set(n);
+            if n == 1 {
+                let id = self.ticket_id.get();
+                self.pool.free.set(1);
+                wake(self.tickets, ADMISSION, MODEL, self.pool, self.now);
+                self.pool.free.set(0);
+                assert!(matches!(
+                    self.tickets.admit(
+                        &again(-5, id),
+                        self.pool,
+                        self.spec,
+                        self.now + Duration::from_millis(5),
+                    ),
+                    Admitted::Held { id: requeued, filed: false, .. } if requeued == id
+                ));
+                return PutOut::Deferred;
+            }
+            PutOut::Evicted(-100)
+        }
+        fn sought(&self, band: i32) -> (bool, bool) {
+            self.pool.sought(band)
+        }
+        fn took_turn(&self, part: Part, pools: u8, band: i32, carried: Carried) {
+            self.pool.took_turn(part, pools, band, carried);
+        }
+        fn owing(&self) -> Option<&LoadLimits> {
+            self.pool.owing()
+        }
+    }
+
+    let entries = BandEntries::of([
+        BandTerms {
+            bands: (-10, -1),
+            queue_timeout_ms: 10_000,
+            starvation_threshold_ms: 0,
+            queue_size: 8,
+            queue_order: QueueOrder::Fifo,
+            limit_percent: 100,
+        },
+        BandTerms {
+            bands: (-100, -11),
+            queue_timeout_ms: 10_000,
+            starvation_threshold_ms: 0,
+            queue_size: 8,
+            queue_order: QueueOrder::Fifo,
+            limit_percent: 100,
+        },
+    ])
+    .putting_out([
+        (true, QueuePreemptible::Never),
+        (false, QueuePreemptible::BeforeFirstByte),
+    ]);
+    let spec = full(entries);
+    let (tickets, now) = (Tickets::default(), Instant::now());
+    spec.pool().unbooking.set(true);
+    let t1 = held(tickets.admit(&asked(-5, 1), spec.pool(), &spec, now));
+    spec.pool().unbooking.set(false);
+    assert_eq!(tickets.file.lock().tickets[&t1].seek, Seek::Deferred);
+
+    let (ticket_id, calls) = (Cell::new(t1), Cell::new(0));
+    let hook = RequeueOnSeek {
+        pool: spec.pool(),
+        tickets: &tickets,
+        spec: &spec,
+        now,
+        ticket_id: &ticket_id,
+        calls: &calls,
+    };
+    tickets.seek_deferred_on(t1, spec.number(), &hook, now);
+    assert_eq!(
+        calls.get(),
+        1,
+        "in-flight PutOut::Deferred must not re-arm a stale turn requeued by waits_again"
+    );
+    assert_eq!(
+        tickets.file.lock().tickets[&t1].seek,
+        Seek::Idle,
+        "requeued stale turn must remain Idle so defer_seek rejects it"
+    );
+    assert!(
+        tickets.file.lock().tickets[&t1]
+            .waiter
+            .taken
+            .load(Ordering::Acquire),
+        "requeued stale turn keeps waiter.taken set so arm_promoted skips it"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn seek_all_skips_second_order_head_expiring_during_first_seek() {
+    use std::sync::mpsc;
+
+    use tokio::{runtime::Handle, sync::oneshot};
+
+    struct MultiDelayRoom<'a> {
+        pool: &'a Pool,
+        calls: &'a Cell<usize>,
+        hit_tx: &'a RefCell<Option<oneshot::Sender<()>>>,
+        go_rx: &'a RefCell<Option<mpsc::Receiver<()>>>,
+    }
+
+    impl Room for MultiDelayRoom<'_> {
+        fn holds(&self, band: i32) -> bool {
+            self.pool.holds(band)
+        }
+        fn arrives(&self, part: Part, pools: u8, band: i32) -> bool {
+            self.pool.arrives(part, pools, band)
+        }
+        fn book(&self, part: Part, pools: u8, band: Option<i32>) -> bool {
+            self.pool.book(part, pools, band)
+        }
+        fn candidate(&self, part: Part, pools: u8, band: i32) -> bool {
+            self.pool.candidate(part, pools, band)
+        }
+        fn turn_stands(&self, pools: u8, band: Option<i32>) -> bool {
+            self.pool.turn_stands(pools, band)
+        }
+        fn measure(&self, band: i32) -> Measure {
+            self.pool.measure(band)
+        }
+        fn unbook(&self, part: Part, pools: u8) {
+            self.pool.unbook(part, pools);
+        }
+        fn unbooking_closed(&self) -> bool {
+            self.pool.unbooking_closed()
+        }
+        fn unstaffed(&self) -> bool {
+            self.pool.unstaffed()
+        }
+        fn unlisted(&self) -> bool {
+            self.pool.unlisted()
+        }
+        fn number(&self) -> u64 {
+            self.pool.number()
+        }
+        fn waits(&self, any: bool) {
+            self.pool.waits(any);
+        }
+        fn terms(&self) -> Terms {
+            self.pool.terms()
+        }
+        fn entries(&self) -> &BandEntries {
+            self.pool.entries()
+        }
+        fn ended(&self, band: i32, end: TicketEnd, waited: Duration) {
+            self.pool.ended(band, end, waited);
+        }
+        fn put_out(&self, part: Part, pools: u8, band: i32) -> bool {
+            self.pool.put_out(part, pools, band)
+        }
+        fn put_out_checked(&self, _: Part, _: u8, _: i32) -> PutOut {
+            self.calls.set(self.calls.get() + 1);
+            if let Some(tx) = self.hit_tx.borrow_mut().take() {
+                let _ = tx.send(());
+            }
+            if let Some(rx) = self.go_rx.borrow_mut().take() {
+                let _ = rx.recv();
+            }
+            PutOut::Evicted(-100)
+        }
+        fn sought(&self, band: i32) -> (bool, bool) {
+            self.pool.sought(band)
+        }
+        fn took_turn(&self, part: Part, pools: u8, band: i32, carried: Carried) {
+            self.pool.took_turn(part, pools, band, carried);
+        }
+        fn owing(&self) -> Option<&LoadLimits> {
+            self.pool.owing()
+        }
+    }
+
+    struct MultiDelayRooms<'a> {
+        spec: &'a Spec,
+        calls: &'a Cell<usize>,
+        hit_tx: &'a RefCell<Option<oneshot::Sender<()>>>,
+        go_rx: &'a RefCell<Option<mpsc::Receiver<()>>>,
+    }
+
+    impl Rooms for MultiDelayRooms<'_> {
+        type Room<'a>
+            = MultiDelayRoom<'a>
+        where
+            Self: 'a;
+
+        fn room<'a>(&'a self, admission: &str, model: &str, _: u8) -> Option<Self::Room<'a>> {
+            let (_, pool) = self
+                .spec
+                .0
+                .iter()
+                .find(|((a, m), _)| *a == admission && *m == model)?;
+            Some(MultiDelayRoom {
+                pool,
+                calls: self.calls,
+                hit_tx: self.hit_tx,
+                go_rx: self.go_rx,
+            })
+        }
+        fn number(&self) -> u64 {
+            self.spec.number()
+        }
+        fn unheld(&self, admission: &str, band: i32, end: TicketEnd, waited: Duration) {
+            self.spec.unheld(admission, band, end, waited);
+        }
+    }
+
+    let handle = Handle::current();
+    let t0 = tokio::time::Instant::now().into_std();
+    let (hit_tx, hit_rx) = oneshot::channel();
+    let (go_tx, go_rx) = mpsc::channel();
+    let (done_tx, done_rx) = oneshot::channel();
+
+    let worker = std::thread::spawn(move || {
+        const MODEL_B: &str = "model-b";
+        let _entered = handle.enter();
+        let make_pool = || Pool {
+            terms: Terms {
+                queue_size: 8,
+                queue_timeout: Duration::from_secs(1),
+                ..TERMS
+            },
+            ..Pool::with_room(0)
+        };
+        let spec = Spec::default().with(ADMISSION, MODEL, make_pool()).with(
+            ADMISSION,
+            MODEL_B,
+            make_pool(),
+        );
+        let tickets = Tickets::default();
+        spec.0[&(ADMISSION, MODEL)].unbooking.set(true);
+        spec.0[&(ADMISSION, MODEL_B)].unbooking.set(true);
+        let head_a = held(tickets.admit(&asked(-10, 1), &spec.0[&(ADMISSION, MODEL)], &spec, t0));
+        tickets.sought(head_a, &spec.0[&(ADMISSION, MODEL)], -10, t0);
+        let ask_b = Asked {
+            model: MODEL_B,
+            ..asked(-10, 2)
+        };
+        let head_b = held(tickets.admit(&ask_b, &spec.0[&(ADMISSION, MODEL_B)], &spec, t0));
+        tickets.sought(head_b, &spec.0[&(ADMISSION, MODEL_B)], -10, t0);
+        spec.0[&(ADMISSION, MODEL)].unbooking.set(false);
+        spec.0[&(ADMISSION, MODEL_B)].unbooking.set(false);
+
+        let calls = Cell::new(0usize);
+        let wrapped = MultiDelayRooms {
+            spec: &spec,
+            calls: &calls,
+            hit_tx: &RefCell::new(Some(hit_tx)),
+            go_rx: &RefCell::new(Some(go_rx)),
+        };
+        tickets.reported(&wrapped, t0);
+        let _ = done_tx.send(calls.get());
+    });
+
+    hit_rx.await.expect("first seek entered put_out_checked");
+    tokio::time::advance(Duration::from_secs(2)).await;
+    go_tx.send(()).expect("resume seek_all");
+    let calls = done_rx.await.expect("worker finished");
+    worker.join().expect("worker joined");
+    assert_eq!(
+        calls, 1,
+        "second order head that expired during first seek must not evict"
+    );
 }
 
 #[test]
@@ -337,6 +869,9 @@ fn a_deferred_seek_canceled_or_turned_by_an_earlier_eviction_in_seek_all_does_no
         }
         fn candidate(&self, part: Part, pools: u8, band: i32) -> bool {
             self.pool.candidate(part, pools, band)
+        }
+        fn turn_stands(&self, pools: u8, band: Option<i32>) -> bool {
+            self.pool.turn_stands(pools, band)
         }
         fn arrives(&self, part: Part, pools: u8, band: i32) -> bool {
             self.pool.arrives(part, pools, band)
@@ -543,6 +1078,10 @@ fn a_refresh_panic_in_wake_all_does_not_consume_another_orders_deferred_seek() {
             self.spec.room(admission, model, pools)
         }
 
+        fn needs_unobservable_refresh(&self, _room: &Self::Room<'_>) -> bool {
+            true
+        }
+
         fn refresh_unobservable(&self, _room: &Self::Room<'_>) {
             let call = self.calls.get() + 1;
             self.calls.set(call);
@@ -591,8 +1130,8 @@ fn a_refresh_panic_in_wake_all_does_not_consume_another_orders_deferred_seek() {
 
     let wrapped = PanicOnSecondRefresh {
         spec,
-        // Each order refreshes in hand_owed, then in wake_all: call 4 is wake_all's second order.
-        panic_on_call: Cell::new(4),
+        // Each order refreshes once in wake_all: call 2 is wake_all's second order.
+        panic_on_call: Cell::new(2),
         calls: Cell::new(0),
     };
     let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -644,6 +1183,9 @@ fn a_deferred_seek_displaced_by_a_higher_band_ticket_stays_deferred_until_head_a
         }
         fn candidate(&self, part: Part, pools: u8, band: i32) -> bool {
             self.pool.candidate(part, pools, band)
+        }
+        fn turn_stands(&self, pools: u8, band: Option<i32>) -> bool {
+            self.pool.turn_stands(pools, band)
         }
         fn arrives(&self, part: Part, pools: u8, band: i32) -> bool {
             self.pool.arrives(part, pools, band)
@@ -788,5 +1330,37 @@ fn a_deferred_seek_displaced_by_a_higher_band_ticket_stays_deferred_until_head_a
         *spec.0[&(ADMISSION, displaced)].seekers.borrow(),
         [-10],
         "canceling the higher-priority newcomer must restore the displaced head's deferred eviction"
+    );
+}
+
+#[test]
+fn stale_turn_requeue_runs_deferred_preemption_seek() {
+    let spec = full(BandEntries::NONE);
+    let (tickets, now) = (Tickets::default(), Instant::now());
+
+    let low = held(tickets.admit(&asked(-100, 1), spec.pool(), &spec, now));
+    spec.pool().free.set(1);
+    wake(&tickets, ADMISSION, MODEL, spec.pool(), now);
+    assert_eq!(stands(&tickets, low), Some(Wait::Now));
+
+    spec.pool().free.set(0);
+    spec.pool().unbooking.set(true);
+    let _high = sought(&tickets, &asked(-10, 2), &spec, now);
+    spec.pool().unbooking.set(false);
+    assert!(seekers(&spec).is_empty());
+
+    assert!(matches!(
+        tickets.admit(
+            &again(-100, low),
+            spec.pool(),
+            &spec,
+            now + Duration::from_millis(5)
+        ),
+        Admitted::Held { id, filed: false, .. } if id == low
+    ));
+    assert_eq!(
+        seekers(&spec),
+        [-10],
+        "requeuing stale low-band turn must run deferred preemption seek for waiting head"
     );
 }

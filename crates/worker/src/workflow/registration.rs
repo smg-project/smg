@@ -18,6 +18,7 @@ pub const WORKER_REGISTRATION_WORKFLOW: &str = "worker_registration";
 pub const DETECT_CONNECTION_MODE_STEP: &str = "detect_connection_mode";
 /// The id of the step that tells which runtime a worker runs.
 pub const DETECT_RUNTIME_STEP: &str = "detect_backend";
+pub(super) const DETECT_RUNTIME_TIMEOUT_SECS: u64 = 10;
 /// The id of the step that reads what a worker's engine reports about itself.
 pub const DISCOVER_METADATA_STEP: &str = "discover_metadata";
 /// The id of the step that reads a worker's data-parallel (DP) shape.
@@ -90,8 +91,8 @@ pub fn worker_registration_workflow<H: WorkflowHost>(
                     max: Duration::from_secs(5),
                 },
             })
-            .with_timeout(Duration::from_secs(10))
-            .with_failure_action(FailureAction::ContinueNextStep)
+            .with_timeout(Duration::from_secs(DETECT_RUNTIME_TIMEOUT_SECS))
+            .with_failure_action(FailureAction::FailWorkflow)
             .depends_on(&[DETECT_CONNECTION_MODE_STEP]),
         )
         .add_step(

@@ -6,7 +6,7 @@ use std::{
     future::Future,
     ops::{Bound, ControlFlow},
     pin::Pin,
-    sync::Arc,
+    sync::{Arc, Weak},
     task::Poll,
     time::Duration,
 };
@@ -21,12 +21,17 @@ use tokio::{
     sync::{broadcast, mpsc, Notify},
     task::JoinHandle,
 };
+use tonic::Code;
 use tracing::{debug, error, info, warn};
 
 use crate::{
     connection::{
-        engine::NO_ENGINE_CONNECTOR, engine_admin::admin_grpc_result,
-        http_client::STALE_POOL_TLS_POLICY,
+        engine::{AdminAnswer, EngineConnection, EngineConnector, NO_ENGINE_CONNECTOR},
+        engine_admin::{
+            self, admin_backend_client, admin_grpc_result, admin_http_post_classified,
+            no_backend_client, AdminHttpPostError, FLUSH_HTTP_TIMEOUT, PROFILE_HTTP_TIMEOUT,
+        },
+        http_client::{answers_grpc, LazyHttpClient, STALE_POOL_TLS_POLICY},
     },
     health::{
         liveness,
@@ -35,10 +40,10 @@ use crate::{
     identity::{
         basic::{
             is_tls_policy_current, try_http_client, ConnectionMode, RuntimeType, Worker,
-            WorkerType, WorkerTypeExt,
+            WorkerType, WorkerTypeExt, GRPC_CONNECT_FAILED,
         },
         endpoint::{grpc_base_url, Endpoint},
-        error::WorkerResult,
+        error::{WorkerError, WorkerResult},
     },
     jobs::{WorkerJobAsker, WorkerJobs},
     labels::DISCOVERY_PROVIDER_LABEL,
@@ -52,12 +57,12 @@ use crate::{
         event::{WorkerConnected, WorkerEvent, WorkerSignal},
         Generation, ProbeSnapshot, WorkerId, WorkerOrigin, WorkerRegistry,
     },
-    runtime::WorkerRuntime,
+    runtime::{StallReason, WorkerRuntime},
     settings::UnhealthyRemovalScope,
     worker::{
-        EngineAggregateMetricsSnapshot, EngineDial, FlushCacheResult, HealthCheckConfig,
-        LoadReportSource, ProfileOptions, ProfileResult, SchedulerLoadSnapshot, WorkerLoadResponse,
-        WorkerStatus,
+        EngineAggregateMetricsSnapshot, EngineDial, FlushCacheResult, GrpcPolicyRefusal,
+        HealthCheckConfig, LoadReportSource, ProfileOptions, ProfileResult, SchedulerLoadSnapshot,
+        WorkerLoadResponse, WorkerStatus,
     },
 };
 
@@ -78,6 +83,8 @@ struct WorkerResponse {
     url: String,
     result: Result<reqwest::Response, FanOutError>,
 }
+
+type AdminGroupOutcome = (Vec<(String, String)>, Vec<(String, String)>);
 
 /// Addressed to `worker.base_url()`: `url()` carries an SMG-internal `@{dp_rank}` suffix. Callers
 /// wanting one request per base worker must dedupe by base URL first.
@@ -179,6 +186,57 @@ const PROFILE_STOP: ProfileVerb = ProfileVerb {
     done: "stopped",
     call: "stop",
 };
+
+enum AdminOp<'a> {
+    Flush,
+    StartProfile {
+        options: &'a ProfileOptions,
+        http_body: Result<serde_json::Value, String>,
+    },
+    StopProfile,
+}
+
+impl AdminOp<'_> {
+    fn operation(&self) -> &'static str {
+        match self {
+            Self::Flush => "flush_cache",
+            Self::StartProfile { .. } => "start_profile",
+            Self::StopProfile => "stop_profile",
+        }
+    }
+
+    fn http_route(&self) -> &'static str {
+        match self {
+            Self::Flush => "/flush_cache",
+            Self::StartProfile { .. } => "/start_profile",
+            Self::StopProfile => "/stop_profile",
+        }
+    }
+
+    fn http_timeout(&self) -> Duration {
+        match self {
+            Self::Flush => FLUSH_HTTP_TIMEOUT,
+            Self::StartProfile { .. } | Self::StopProfile => PROFILE_HTTP_TIMEOUT,
+        }
+    }
+
+    fn http_body(&self) -> Result<Option<&serde_json::Value>, &str> {
+        match self {
+            Self::Flush | Self::StopProfile => Ok(None),
+            Self::StartProfile { http_body, .. } => {
+                http_body.as_ref().map(Some).map_err(String::as_str)
+            }
+        }
+    }
+
+    async fn call_grpc(&self, client: &dyn EngineConnection) -> Result<AdminAnswer, tonic::Status> {
+        match self {
+            Self::Flush => client.flush_cache(0.0).await,
+            Self::StartProfile { options, .. } => client.start_profile(options).await,
+            Self::StopProfile => client.stop_profile().await,
+        }
+    }
+}
 
 impl WorkerManager {
     /// `zmq_transport_enabled` comes from configuration, not the registry: config workers register
@@ -348,7 +406,237 @@ struct ProbeCompletion {
     worker: Arc<dyn Worker>,
     expected_revision: u64,
     launched_status: WorkerStatus,
+    launched_at: tokio::time::Instant,
     probe_result: WorkerResult<()>,
+    probe_contact: Option<(u64, u64)>,
+    http2_downgraded: bool,
+}
+
+struct LivenessProbeGate {
+    worker: Weak<dyn Worker>,
+    revision: u64,
+    not_before: Option<tokio::time::Instant>,
+    queued: Option<tokio::time::Instant>,
+    dispatched: bool,
+}
+
+impl LivenessProbeGate {
+    fn for_worker(worker: &Arc<dyn Worker>, revision: u64) -> Self {
+        Self {
+            worker: Arc::downgrade(worker),
+            revision,
+            not_before: None,
+            queued: None,
+            dispatched: false,
+        }
+    }
+
+    fn matches(&self, worker: &Arc<dyn Worker>, revision: u64) -> bool {
+        self.revision == revision
+            && self
+                .worker
+                .upgrade()
+                .is_some_and(|current| Arc::ptr_eq(&current, worker))
+    }
+}
+
+fn ready_unreachable_probed(snapshot: &ProbeSnapshot, config: &WorkerManagerConfig) -> bool {
+    snapshot.worker.stall_reason() == Some(StallReason::Unreachable)
+        && snapshot.status == WorkerStatus::Ready
+        && matches!(
+            ProbeSlot::of_snapshot(
+                snapshot.worker.as_ref(),
+                snapshot.status,
+                snapshot.origin,
+                config,
+            ),
+            ProbeSlot::Probe(_)
+        )
+}
+
+fn timeout_gap(worker: &dyn Worker) -> Duration {
+    Duration::from_secs(worker.metadata().health_config.timeout_secs.max(1))
+}
+
+struct ProbeDispatch<'a> {
+    next_check: &'a mut DeadlineSchedule,
+    in_flight: &'a mut HashSet<WorkerId>,
+    probes: &'a mut ProbeFutures,
+    liveness_gates: &'a mut LivenessProbeGates,
+}
+
+#[derive(Default)]
+struct LivenessProbeGates(FxHashMap<WorkerId, LivenessProbeGate>);
+
+impl LivenessProbeGates {
+    fn drop_stale(&mut self, worker_id: &WorkerId, worker: &Arc<dyn Worker>, revision: u64) {
+        if self
+            .0
+            .get(worker_id)
+            .is_some_and(|g| !g.matches(worker, revision))
+        {
+            self.0.remove(worker_id);
+        }
+    }
+
+    fn gate_for(
+        &mut self,
+        worker_id: &WorkerId,
+        worker: &Arc<dyn Worker>,
+        revision: u64,
+    ) -> &mut LivenessProbeGate {
+        let gate = self
+            .0
+            .entry(worker_id.clone())
+            .or_insert_with(|| LivenessProbeGate::for_worker(worker, revision));
+        if !gate.matches(worker, revision) {
+            *gate = LivenessProbeGate::for_worker(worker, revision);
+        }
+        gate
+    }
+
+    fn has_dispatched(
+        &self,
+        worker_id: &WorkerId,
+        worker: &Arc<dyn Worker>,
+        revision: u64,
+    ) -> bool {
+        self.0
+            .get(worker_id)
+            .is_some_and(|g| g.matches(worker, revision) && g.dispatched)
+    }
+
+    fn clear_queued(&mut self, worker_id: &WorkerId) {
+        if let Some(gate) = self.0.get_mut(worker_id) {
+            gate.queued = None;
+        }
+    }
+
+    /// Bring a `Ready` worker vetoed `Unreachable` forward for probing, bounded to one probe per
+    /// timeout window measured from actual probe dispatch.
+    fn probe_unreachable<G: Generation>(
+        &mut self,
+        registry: &Arc<WorkerRegistry<G>>,
+        worker_id: &WorkerId,
+        next_check: &mut DeadlineSchedule,
+        in_flight: &HashSet<WorkerId>,
+        config: &WorkerManagerConfig,
+    ) {
+        let Some(snapshot) = registry.snapshot_for_probe(worker_id) else {
+            self.0.remove(worker_id);
+            return;
+        };
+        self.drop_stale(worker_id, &snapshot.worker, snapshot.revision);
+        if !in_flight.contains(worker_id) {
+            self.probe_unreachable_snapshot(worker_id, &snapshot, next_check, config);
+        }
+    }
+
+    fn probe_unreachable_snapshot(
+        &mut self,
+        worker_id: &WorkerId,
+        snapshot: &ProbeSnapshot,
+        next_check: &mut DeadlineSchedule,
+        config: &WorkerManagerConfig,
+    ) {
+        if !ready_unreachable_probed(snapshot, config) {
+            return;
+        }
+        let now = tokio::time::Instant::now();
+        let due = self
+            .0
+            .get(worker_id)
+            .filter(|g| g.matches(&snapshot.worker, snapshot.revision))
+            .and_then(|g| g.not_before)
+            .filter(|&at| at > now)
+            .unwrap_or(now);
+        if next_check.bring_forward(worker_id.clone(), due) {
+            self.gate_for(worker_id, &snapshot.worker, snapshot.revision)
+                .queued = Some(due);
+        }
+    }
+
+    fn probe_unreachable_all<G: Generation>(
+        &mut self,
+        registry: &Arc<WorkerRegistry<G>>,
+        next_check: &mut DeadlineSchedule,
+        in_flight: &HashSet<WorkerId>,
+        config: &WorkerManagerConfig,
+    ) {
+        for d in registry.reconcile_snapshot() {
+            self.probe_unreachable(registry, &d.worker_id, next_check, in_flight, config);
+        }
+    }
+
+    fn on_launched(
+        &mut self,
+        worker_id: &WorkerId,
+        worker: &Arc<dyn Worker>,
+        revision: u64,
+        launched_status: WorkerStatus,
+        scheduled_due: Option<tokio::time::Instant>,
+        launched_at: tokio::time::Instant,
+    ) {
+        let gate = self.gate_for(worker_id, worker, revision);
+        gate.dispatched = true;
+        if std::mem::take(&mut gate.queued).is_some_and(|due| scheduled_due == Some(due))
+            && launched_status == WorkerStatus::Ready
+        {
+            gate.not_before = Some(deadline_after(launched_at, timeout_gap(worker.as_ref())));
+        } else if gate.not_before.is_some_and(|at| launched_at >= at) {
+            gate.not_before = None;
+        }
+    }
+
+    fn on_ready_probe<G: Generation>(
+        &mut self,
+        registry: &Arc<WorkerRegistry<G>>,
+        worker_id: &WorkerId,
+        probed: (&Arc<dyn Worker>, u64, tokio::time::Instant),
+        next_check: &mut DeadlineSchedule,
+        config: &WorkerManagerConfig,
+    ) {
+        let (worker, expected_revision, launched_at) = probed;
+        let Some(snapshot) = registry.snapshot_for_probe(worker_id) else {
+            self.0.remove(worker_id);
+            return;
+        };
+        self.drop_stale(worker_id, &snapshot.worker, snapshot.revision);
+        if snapshot.revision != expected_revision || !Arc::ptr_eq(&snapshot.worker, worker) {
+            self.probe_unreachable_snapshot(worker_id, &snapshot, next_check, config);
+            return;
+        }
+        if ready_unreachable_probed(&snapshot, config) {
+            let due = deadline_after(launched_at, timeout_gap(snapshot.worker.as_ref()));
+            let queued = next_check
+                .bring_forward(worker_id.clone(), due)
+                .then_some(due);
+            let gate = self.gate_for(worker_id, &snapshot.worker, snapshot.revision);
+            gate.not_before = Some(due);
+            gate.queued = queued;
+            gate.dispatched = true;
+            return;
+        }
+        let now = tokio::time::Instant::now();
+        if let Some(gate) = self.0.get_mut(worker_id) {
+            if gate.queued.is_none() && gate.not_before.is_some_and(|at| now >= at) {
+                gate.not_before = None;
+            }
+        }
+    }
+
+    fn remove(&mut self, worker_id: &WorkerId) {
+        self.0.remove(worker_id);
+    }
+
+    fn retain_matching<G: Generation>(&mut self, registry: &WorkerRegistry<G>) {
+        self.0.retain(|worker_id, gate| {
+            gate.queued = None;
+            registry
+                .snapshot_for_probe(worker_id)
+                .is_some_and(|s| gate.matches(&s.worker, s.revision))
+        });
+    }
 }
 
 #[derive(Debug)]
@@ -481,15 +769,16 @@ impl DeadlineSchedule {
         self.ordered.insert(DeadlineKey::Entry(deadline, worker_id));
     }
 
-    fn bring_forward(&mut self, worker_id: WorkerId, deadline: tokio::time::Instant) {
+    fn bring_forward(&mut self, worker_id: WorkerId, deadline: tokio::time::Instant) -> bool {
         if self
             .deadlines
             .get(&worker_id)
             .is_some_and(|&old| old <= deadline)
         {
-            return;
+            return false;
         }
         self.insert(worker_id, deadline);
+        true
     }
 
     fn remove(&mut self, worker_id: &WorkerId) {
@@ -780,17 +1069,23 @@ async fn run_health_loop<G: Generation>(
     let mut probes: ProbeFutures = FuturesUnordered::new();
     let mut in_flight: HashSet<WorkerId> = HashSet::new();
     let mut pending_removals: HashMap<WorkerId, u64> = HashMap::new();
+    let mut liveness_gates = LivenessProbeGates::default();
 
     tell_liveness_of_all(&registry, sink.as_ref());
+    liveness_gates.probe_unreachable_all(&registry, &mut next_check, &in_flight, &config);
 
     loop {
         let now = tokio::time::Instant::now();
-        let removals = queue_due_probes(
+        let removals = queue_due_probes_with_gates(
             &registry,
+            job_queue.is_some().then_some(&sink),
             &config,
-            &mut next_check,
-            &mut in_flight,
-            &mut probes,
+            &mut ProbeDispatch {
+                next_check: &mut next_check,
+                in_flight: &mut in_flight,
+                probes: &mut probes,
+                liveness_gates: &mut liveness_gates,
+            },
             now,
         );
         for removal in removals {
@@ -821,8 +1116,10 @@ async fn run_health_loop<G: Generation>(
                 let worker_id = completion.worker_id.clone();
                 let worker = Arc::clone(&completion.worker);
                 let expected_revision = completion.expected_revision;
+                let launched_at = completion.launched_at;
                 let probe_ok = completion.probe_result.is_ok();
                 in_flight.remove(&worker_id);
+                let mut recheck_ready = false;
                 match apply_probe_completion(
                     &registry,
                     sink.as_ref(),
@@ -842,11 +1139,15 @@ async fn run_health_loop<G: Generation>(
                         ) == ProbeSlot::Removal
                         {
                             next_check.remove(&worker_id);
+                            liveness_gates.remove(&worker_id);
                             if removal_queue.is_some() {
-                                pending_removals.insert(worker_id, expected_revision);
+                                pending_removals.insert(worker_id.clone(), expected_revision);
                             }
-                        } else if new != WorkerStatus::Failed {
-                            pending_removals.remove(&worker_id);
+                        } else {
+                            if new != WorkerStatus::Failed {
+                                pending_removals.remove(&worker_id);
+                            }
+                            recheck_ready = new == WorkerStatus::Ready;
                         }
                     }
                     ProbeAnswer::Stood(status)
@@ -868,10 +1169,29 @@ async fn run_health_loop<G: Generation>(
                                 worker.metadata().health_config.timeout_secs.max(1),
                             );
                             let due = deadline_after(tokio::time::Instant::now(), gap);
-                            next_check.bring_forward(worker_id, due);
+                            next_check.bring_forward(worker_id.clone(), due);
                         }
                     }
-                    ProbeAnswer::Stood(_) | ProbeAnswer::Stale => {}
+                    ProbeAnswer::Stood(WorkerStatus::Ready) => recheck_ready = true,
+                    ProbeAnswer::Stale => {
+                        liveness_gates.probe_unreachable(
+                            &registry,
+                            &worker_id,
+                            &mut next_check,
+                            &in_flight,
+                            &config,
+                        );
+                    }
+                    ProbeAnswer::Stood(_) => {}
+                }
+                if recheck_ready {
+                    liveness_gates.on_ready_probe(
+                        &registry,
+                        &worker_id,
+                        (&worker, expected_revision, launched_at),
+                        &mut next_check,
+                        &config,
+                    );
                 }
             }
             () = tokio::time::sleep_until(sleep_until) => {}
@@ -879,7 +1199,17 @@ async fn run_health_loop<G: Generation>(
             signal = signals.recv() => {
                 match signal {
                     Some(WorkerSignal::LivenessMoved { url }) => {
-                        apply_liveness_signal(&registry, sink.as_ref(), &url);
+                        if let Some(worker_id) =
+                            apply_liveness_signal(&registry, sink.as_ref(), &url)
+                        {
+                            liveness_gates.probe_unreachable(
+                                &registry,
+                                &worker_id,
+                                &mut next_check,
+                                &in_flight,
+                                &config,
+                            );
+                        }
                     }
                     Some(WorkerSignal::Connected(connected)) => {
                         apply_connect_signal_and_refresh(
@@ -897,11 +1227,21 @@ async fn run_health_loop<G: Generation>(
             }
             event = events_rx.recv() => {
                 tell_liveness_at_event(&event, &registry, sink.as_ref());
+                let lagged = matches!(event, Err(broadcast::error::RecvError::Lagged(_)));
+                let promoted_ready = match &event {
+                    Ok(WorkerEvent::StatusChanged {
+                        worker_id,
+                        new_status: WorkerStatus::Ready,
+                        ..
+                    }) => Some(worker_id.clone()),
+                    _ => None,
+                };
                 match apply_registry_event(
                     event,
                     &registry,
                     &mut next_check,
                     &mut pending_removals,
+                    &mut liveness_gates,
                     &config,
                 ) {
                     ControlFlow::Break(()) => break,
@@ -918,6 +1258,23 @@ async fn run_health_loop<G: Generation>(
                         }
                     }
                     ControlFlow::Continue(None) => {}
+                }
+                if let Some(worker_id) = promoted_ready {
+                    liveness_gates.probe_unreachable(
+                        &registry,
+                        &worker_id,
+                        &mut next_check,
+                        &in_flight,
+                        &config,
+                    );
+                }
+                if lagged {
+                    liveness_gates.probe_unreachable_all(
+                        &registry,
+                        &mut next_check,
+                        &in_flight,
+                        &config,
+                    );
                 }
             }
             () = shutdown.notified() => {
@@ -936,6 +1293,7 @@ fn apply_registry_event<G: Generation>(
     registry: &Arc<WorkerRegistry<G>>,
     next_check: &mut DeadlineSchedule,
     pending_removals: &mut HashMap<WorkerId, u64>,
+    liveness_gates: &mut LivenessProbeGates,
     config: &WorkerManagerConfig,
 ) -> ControlFlow<(), Option<RemovalCandidate>> {
     match event {
@@ -969,10 +1327,24 @@ fn apply_registry_event<G: Generation>(
             }) = registry.snapshot_for_probe(&worker_id)
             else {
                 next_check.remove(&worker_id);
+                liveness_gates.remove(&worker_id);
                 pending_removals.remove(&worker_id);
                 return ControlFlow::Continue(None);
             };
+            liveness_gates.drop_stale(&worker_id, &worker, revision);
             let slot = ProbeSlot::of_snapshot(worker.as_ref(), status, origin, config);
+            if matches!(slot, ProbeSlot::Probe(_))
+                && next_check.contains_key(&worker_id)
+                && liveness_gates.has_dispatched(&worker_id, &worker, revision)
+            {
+                pending_removals.remove(&worker_id);
+                return ControlFlow::Continue(None);
+            }
+            if matches!(slot, ProbeSlot::Probe(_)) {
+                liveness_gates.clear_queued(&worker_id);
+            } else {
+                liveness_gates.remove(&worker_id);
+            }
             schedule_at(
                 next_check,
                 worker_id.clone(),
@@ -991,6 +1363,7 @@ fn apply_registry_event<G: Generation>(
         }
         Ok(WorkerEvent::Removed { worker_id, .. }) => {
             next_check.remove(&worker_id);
+            liveness_gates.remove(&worker_id);
             pending_removals.remove(&worker_id);
         }
         Ok(WorkerEvent::StatusChanged {
@@ -1040,6 +1413,7 @@ fn apply_registry_event<G: Generation>(
                 )
             });
             reconcile_from_registry(registry, next_check, config);
+            liveness_gates.retain_matching(registry);
         }
         Err(broadcast::error::RecvError::Closed) => {
             debug!("WorkerEvent channel closed; WorkerManager exiting");
@@ -1078,14 +1452,44 @@ fn reconcile_with_first_due<G: Generation>(
     next_check.clamp_after(tokio::time::Instant::now(), first_due);
 }
 
+#[cfg(test)]
 fn queue_due_probes<G: Generation>(
     registry: &Arc<WorkerRegistry<G>>,
+    http2_sink: Option<&Arc<dyn HealthSink>>,
     config: &WorkerManagerConfig,
     next_check: &mut DeadlineSchedule,
     in_flight: &mut HashSet<WorkerId>,
     probes: &mut ProbeFutures,
     now: tokio::time::Instant,
 ) -> Vec<RemovalCandidate> {
+    let mut liveness_gates = LivenessProbeGates::default();
+    queue_due_probes_with_gates(
+        registry,
+        http2_sink,
+        config,
+        &mut ProbeDispatch {
+            next_check,
+            in_flight,
+            probes,
+            liveness_gates: &mut liveness_gates,
+        },
+        now,
+    )
+}
+
+fn queue_due_probes_with_gates<G: Generation>(
+    registry: &Arc<WorkerRegistry<G>>,
+    http2_sink: Option<&Arc<dyn HealthSink>>,
+    config: &WorkerManagerConfig,
+    dispatch: &mut ProbeDispatch<'_>,
+    now: tokio::time::Instant,
+) -> Vec<RemovalCandidate> {
+    let ProbeDispatch {
+        next_check,
+        in_flight,
+        probes,
+        liveness_gates,
+    } = dispatch;
     let capacity = MAX_CONCURRENT_HEALTH_PROBES.saturating_sub(in_flight.len());
     if capacity == 0 {
         return Vec::new();
@@ -1103,6 +1507,7 @@ fn queue_due_probes<G: Generation>(
         }) = registry.snapshot_for_probe(&worker_id)
         else {
             next_check.remove(&worker_id);
+            liveness_gates.remove(&worker_id);
             continue;
         };
 
@@ -1111,10 +1516,12 @@ fn queue_due_probes<G: Generation>(
             ProbeSlot::Probe(interval) => interval,
             ProbeSlot::Unprobed => {
                 next_check.remove(&worker_id);
+                liveness_gates.remove(&worker_id);
                 continue;
             }
             ProbeSlot::Removal => {
                 next_check.remove(&worker_id);
+                liveness_gates.remove(&worker_id);
                 removals.push(RemovalCandidate {
                     worker_id: worker_id.clone(),
                     url: worker.base_url().to_string(),
@@ -1124,21 +1531,54 @@ fn queue_due_probes<G: Generation>(
             }
         };
 
+        let scheduled_due = next_check.deadlines.get(&worker_id).copied();
         next_check.insert(worker_id.clone(), deadline_after(now, interval));
         in_flight.insert(worker_id.clone());
+        liveness_gates.on_launched(
+            &worker_id,
+            &worker,
+            expected_revision,
+            launched_status,
+            scheduled_due,
+            now,
+        );
+        let http2_sink = http2_sink
+            .filter(|_| {
+                launched_status == WorkerStatus::Ready
+                    && *worker.connection_mode() == ConnectionMode::Http
+                    && !worker.http2()
+            })
+            .cloned();
         probes.push(Box::pin(async move {
             let probe_result = worker.check_health_async().await;
+            let probe_contact = probe_result
+                .is_ok()
+                .then(|| {
+                    let contact_ms = liveness::now_ms();
+                    liveness::contact_failure_seq(&worker).map(|seq| (seq, contact_ms))
+                })
+                .flatten();
             if probe_result.is_ok() && engine_id_may_be_stale(launched_status, worker.as_ref()) {
                 let timeout =
                     Duration::from_secs(worker.metadata().health_config.timeout_secs.max(1));
                 refresh_kv_engine_id_after_recovery(&worker, timeout).await;
             }
+            let http2_downgraded = match (probe_result.is_ok(), http2_sink) {
+                (true, Some(sink)) => match sink.http2_probe_client(&worker_id) {
+                    Some(client) => !http2_health_reachable(worker.as_ref(), &client).await,
+                    None => false,
+                },
+                _ => false,
+            };
             ProbeCompletion {
                 worker_id,
                 worker,
                 expected_revision,
                 launched_status,
+                launched_at: now,
                 probe_result,
+                probe_contact,
+                http2_downgraded,
             }
         }));
     }
@@ -1158,7 +1598,10 @@ async fn apply_probe_completion<G: Generation>(
         worker,
         expected_revision,
         launched_status,
+        launched_at: _,
         probe_result,
+        probe_contact,
+        http2_downgraded,
     } = completion;
 
     let probe_ok = match probe_result {
@@ -1181,7 +1624,26 @@ async fn apply_probe_completion<G: Generation>(
         },
     );
     if probe_ok {
-        liveness::on_probe_passed(&worker);
+        let current = registry
+            .with_current_worker(&worker, || {
+                let matches = registry
+                    .get(&worker_id)
+                    .is_some_and(|w| Arc::ptr_eq(&w, &worker))
+                    && worker.revision() == expected_revision;
+                if matches {
+                    liveness::on_probe_passed_if_seq(&worker, probe_contact);
+                }
+                matches
+            })
+            .unwrap_or(false);
+        if !current {
+            debug!(
+                worker_url = %worker.redacted_url(),
+                expected_revision,
+                "Discarding stale probe outcome after worker replacement"
+            );
+            return ProbeAnswer::Stale;
+        }
     }
 
     // The single pending worker stays out of placement until the same connected link has a worker
@@ -1228,9 +1690,71 @@ async fn apply_probe_completion<G: Generation>(
                 submit_label_refresh(&worker, jq).await;
             }
         }
+    } else if http2_downgraded
+        && answer == ProbeAnswer::Stood(WorkerStatus::Ready)
+        && labels_follow_the_engine(registry, &worker_id, &worker)
+    {
+        if let Some(jq) = refresh_queue {
+            submit_label_refresh(&worker, jq).await;
+        }
     }
 
     answer
+}
+
+async fn http2_health_reachable(worker: &dyn Worker, slot: &LazyHttpClient) -> bool {
+    let Ok(client) = slot.try_client() else {
+        return true;
+    };
+    let health_url = worker.endpoint_url(&worker.metadata().health_endpoint);
+    let timeout = Duration::from_secs(worker.metadata().health_config.timeout_secs.max(1));
+    let mut request = client.get(&health_url).timeout(timeout);
+    if let Some(api_key) = worker.api_key() {
+        request = request.bearer_auth(api_key);
+    }
+    match request.send().await {
+        Ok(resp) if answers_grpc(resp.headers()) => {
+            debug!(
+                worker_url = %worker.redacted_url(),
+                status = %resp.status(),
+                "HTTP/2 health revalidation received a gRPC response"
+            );
+            false
+        }
+        Ok(resp)
+            if matches!(
+                resp.status(),
+                StatusCode::HTTP_VERSION_NOT_SUPPORTED | StatusCode::UNSUPPORTED_MEDIA_TYPE
+            ) =>
+        {
+            debug!(
+                worker_url = %worker.redacted_url(),
+                status = %resp.status(),
+                "HTTP/2 health revalidation returned non-success status"
+            );
+            false
+        }
+        Ok(resp) => {
+            if !resp.status().is_success() {
+                debug!(
+                    worker_url = %worker.redacted_url(),
+                    status = %resp.status(),
+                    "HTTP/2 health revalidation returned non-success status; treating as inconclusive"
+                );
+            }
+            true
+        }
+        Err(err) => {
+            let timeout = err.is_timeout();
+            debug!(
+                worker_url = %worker.redacted_url(),
+                error = %err.without_url(),
+                timeout,
+                "HTTP/2 health revalidation failed"
+            );
+            timeout
+        }
+    }
 }
 
 struct HeldSignals<G: Generation> {
@@ -1281,14 +1805,11 @@ fn apply_liveness_signal<G: Generation>(
     registry: &Arc<WorkerRegistry<G>>,
     sink: &dyn HealthSink,
     url: &str,
-) {
-    let Some(worker_id) = registry.get_id_by_url(url) else {
-        return;
-    };
-    let Some(worker) = registry.get(&worker_id) else {
-        return;
-    };
+) -> Option<WorkerId> {
+    let worker_id = registry.get_id_by_url(url)?;
+    let worker = registry.get(&worker_id)?;
     tell_liveness(sink, &worker_id, worker.as_ref());
+    Some(worker_id)
 }
 
 fn tell_liveness_of_all<G: Generation>(registry: &Arc<WorkerRegistry<G>>, sink: &dyn HealthSink) {
@@ -1797,50 +2318,26 @@ impl WorkerManager {
             .collect()
     }
 
-    async fn admin_fan_out<K, N, F, Fut>(
-        workers: Vec<Arc<dyn Worker>>,
-        name: N,
-        op: F,
-    ) -> (Vec<K>, Vec<(K, String)>)
-    where
-        N: Fn(&dyn Worker) -> K,
-        F: Fn(Arc<dyn Worker>) -> Fut,
-        Fut: Future<Output = WorkerResult<()>>,
-    {
-        let futures: Vec<_> = workers
-            .into_iter()
-            .map(|worker| {
-                let key = name(worker.as_ref());
-                let fut = op(worker);
-                async move { (key, fut.await) }
-            })
-            .collect();
-
-        let results: Vec<(K, WorkerResult<()>)> = stream::iter(futures)
-            .buffer_unordered(MAX_CONCURRENT)
-            .collect()
-            .await;
-
-        let mut successful = Vec::new();
-        let mut failed = Vec::new();
-        for (key, result) in results {
-            match result {
-                Ok(()) => successful.push(key),
-                Err(e) => failed.push((key, e.to_string())),
+    /// Mask an unmatched profile target without misreading `userinfo@<digits>` as a DP rank; of the
+    /// authority-only targets, only a registered, credential-free DP base keeps its `@rank` suffix.
+    fn redact_unmatched_profile_url<G: Generation>(
+        worker_registry: &WorkerRegistry<G>,
+        url: &str,
+    ) -> String {
+        let trimmed = url.trim();
+        if let Some((base, rank)) = trimmed.rsplit_once('@') {
+            let valid_rank =
+                rank.bytes().all(|b| b.is_ascii_digit()) && rank.parse::<usize>().is_ok();
+            if valid_rank && !base.contains(['?', '#']) {
+                if let Ok(base_endpoint) = Endpoint::parse_unranked(base) {
+                    if !base_endpoint.has_credentials() && worker_registry.has_ranked_dp_base(base)
+                    {
+                        return format!("{}@{rank}", base_endpoint.redacted());
+                    }
+                }
             }
         }
-        (successful, failed)
-    }
-
-    fn admin_target_workers<G: Generation>(
-        worker_registry: &WorkerRegistry<G>,
-        url_filter: Option<&str>,
-    ) -> Vec<Arc<dyn Worker>> {
-        let workers = worker_registry.get_all();
-        match url_filter {
-            Some(url) => workers.into_iter().filter(|w| w.url() == url).collect(),
-            None => workers,
-        }
+        Endpoint::redacted_str_unmatched(trimmed)
     }
 
     /// Flush the cache on every worker that takes it (a ZMQ worker without admin calls is skipped);
@@ -1849,6 +2346,266 @@ impl WorkerManager {
         worker_registry: &WorkerRegistry<G>,
     ) -> FlushCacheResult {
         Self::flush_cache_all_with_keys(worker_registry).await.0
+    }
+
+    fn map_grpc_admin(
+        ranks: Vec<(String, String)>,
+        operation: &str,
+        outcome: Result<AdminAnswer, tonic::Status>,
+    ) -> AdminGroupOutcome {
+        let (mut ok, mut err) = (Vec::new(), Vec::new());
+        for pair in ranks {
+            match admin_grpc_result(&pair.1, operation, outcome.clone()) {
+                Ok(()) => ok.push(pair),
+                Err(e) => {
+                    let msg = e.display_redacted(&pair.1, &pair.0);
+                    err.push((pair.0, msg));
+                }
+            }
+        }
+        (ok, err)
+    }
+
+    fn worker_url_pairs(members: &[Arc<dyn Worker>]) -> Vec<(String, String)> {
+        members
+            .iter()
+            .map(|w| (w.redacted_url().to_string(), w.url().to_string()))
+            .collect()
+    }
+
+    fn log_dropped_rank_errors(operation: &str, per_rank: &[(String, String)]) {
+        for (worker_url, error) in per_rank {
+            warn!(
+                operation = %operation,
+                worker_url = %worker_url,
+                error = %error,
+                "admin call fell back past rank error"
+            );
+        }
+    }
+
+    /// One admin call per DP engine: ranked workers share their rank-free base URL; an unranked
+    /// worker is its own group.
+    fn admin_group_key(worker: &dyn Worker) -> (bool, String) {
+        let ranked = worker.dp_rank().is_some();
+        let addr = if ranked {
+            worker.base_url()
+        } else {
+            worker.url()
+        };
+        (ranked, addr.to_string())
+    }
+
+    async fn admin_direct_group(
+        mode: ConnectionMode,
+        mut members: Vec<Arc<dyn Worker>>,
+        op: &AdminOp<'_>,
+    ) -> AdminGroupOutcome {
+        members.sort_by_key(|w| w.dp_rank());
+        match mode {
+            ConnectionMode::Http => Self::admin_http_group(members, op).await,
+            ConnectionMode::Grpc | ConnectionMode::Zmq => Self::admin_grpc_group(members, op).await,
+        }
+    }
+
+    async fn admin_http_group(
+        members: Vec<Arc<dyn Worker>>,
+        op: &AdminOp<'_>,
+    ) -> AdminGroupOutcome {
+        let operation = op.operation();
+        let route = op.http_route();
+        let timeout = op.http_timeout();
+        let pairs = Self::worker_url_pairs(&members);
+        let body = match op.http_body() {
+            Ok(body) => body,
+            Err(reason) => {
+                return (
+                    Vec::new(),
+                    pairs
+                        .into_iter()
+                        .map(|(redacted, raw)| {
+                            let err = engine_admin::failed(&raw, operation, reason.to_string());
+                            let msg = err.display_redacted(&raw, &redacted);
+                            (redacted, msg)
+                        })
+                        .collect(),
+                );
+            }
+        };
+        let mut per_rank = Vec::with_capacity(members.len());
+        let mut tried_rank: Vec<(Arc<reqwest::Client>, Option<String>, String, String)> =
+            Vec::new();
+        for (worker, (redacted, raw)) in members.into_iter().zip(pairs.iter()) {
+            let client = match try_http_client(worker.as_ref()) {
+                Ok(c) => c,
+                Err(cause) => {
+                    let err = engine_admin::failed(raw, operation, cause.to_string());
+                    per_rank.push((redacted.clone(), err.display_redacted(raw, redacted)));
+                    continue;
+                }
+            };
+            let api_key = worker.api_key().cloned();
+            let endpoint = worker.endpoint_url(route);
+            if let Some((_, _, _, prior_err)) = tried_rank
+                .iter()
+                .find(|(c, k, ep, _)| Arc::ptr_eq(c, &client) && *k == api_key && *ep == endpoint)
+            {
+                per_rank.push((redacted.clone(), prior_err.clone()));
+                continue;
+            }
+            drop(worker);
+            match admin_http_post_classified(
+                &client,
+                endpoint.clone(),
+                api_key.as_ref(),
+                body,
+                operation,
+                timeout,
+            )
+            .await
+            {
+                Ok(()) => {
+                    Self::log_dropped_rank_errors(operation, &per_rank);
+                    return (pairs, Vec::new());
+                }
+                Err(AdminHttpPostError::RankLocal(e)) => {
+                    let msg = e.display_redacted(raw, redacted);
+                    tried_rank.push((client, api_key, endpoint, msg.clone()));
+                    per_rank.push((redacted.clone(), msg));
+                }
+                Err(AdminHttpPostError::Terminal(e)) => {
+                    Self::log_dropped_rank_errors(operation, &per_rank);
+                    return (
+                        Vec::new(),
+                        pairs
+                            .into_iter()
+                            .map(|(r, raw)| {
+                                let msg = e.display_redacted(&raw, &r);
+                                (r, msg)
+                            })
+                            .collect(),
+                    );
+                }
+            }
+        }
+        (Vec::new(), per_rank)
+    }
+
+    fn is_grpc_policy_refusal(status: &tonic::Status) -> bool {
+        let mut source = std::error::Error::source(status);
+        while let Some(err) = source {
+            if err.is::<GrpcPolicyRefusal>() {
+                return true;
+            }
+            source = err.source();
+        }
+        false
+    }
+
+    async fn admin_grpc_group(
+        mut members: Vec<Arc<dyn Worker>>,
+        op: &AdminOp<'_>,
+    ) -> AdminGroupOutcome {
+        let operation = op.operation();
+        // Try already-connected ranks first so an unready rank never triggers an extra dial.
+        members.sort_by_key(|w| (w.engine_connection_if_initialized().is_none(), w.dp_rank()));
+        let pairs = Self::worker_url_pairs(&members);
+        let mut per_rank = Vec::with_capacity(members.len());
+        let mut tried_dials: Vec<(_, _, Option<Option<String>>, String)> = Vec::new();
+        let mut tried_auth_clients: Vec<(Arc<dyn EngineConnection>, tonic::Status)> = Vec::new();
+        let mut tried_auth_dials: Vec<(Arc<dyn EngineConnector>, Option<String>, tonic::Status)> =
+            Vec::new();
+        for (worker, (redacted, raw)) in members.into_iter().zip(pairs.iter()) {
+            let was_uninitialized = worker.engine_connection_if_initialized().is_none();
+            let connector = worker.engine_connector();
+            let runtime = worker.metadata().spec.runtime_type;
+            let api_key = worker.api_key().cloned();
+            if was_uninitialized {
+                if let Some(ref conn) = connector {
+                    if let Some((_, _, _, prior_reason)) =
+                        tried_dials.iter().find(|(c, rt, k, _)| {
+                            Arc::ptr_eq(c, conn)
+                                && *rt == runtime
+                                && k.as_ref().is_none_or(|prior| *prior == api_key)
+                        })
+                    {
+                        let err = WorkerError::ConnectionFailed {
+                            url: raw.clone(),
+                            reason: prior_reason.clone(),
+                        };
+                        per_rank.push((redacted.clone(), err.display_redacted(raw, redacted)));
+                        continue;
+                    }
+                    if let Some((_, _, prior_status)) = tried_auth_dials
+                        .iter()
+                        .find(|(c, k, _)| Arc::ptr_eq(c, conn) && *k == api_key)
+                    {
+                        let err = engine_admin::failed(raw, operation, prior_status.to_string());
+                        per_rank.push((redacted.clone(), err.display_redacted(raw, redacted)));
+                        continue;
+                    }
+                }
+            }
+            let client = match worker
+                .engine_connection()
+                .await
+                .and_then(|c| admin_backend_client(raw, operation, c))
+            {
+                Ok(c) => c,
+                Err(e) => {
+                    if let WorkerError::ConnectionFailed { ref reason, .. } = e {
+                        if was_uninitialized
+                            && reason.starts_with(GRPC_CONNECT_FAILED)
+                            && !reason.contains(NO_ENGINE_CONNECTOR)
+                        {
+                            if let (Some(conn), Some(detail)) =
+                                (connector, reason.strip_prefix(GRPC_CONNECT_FAILED))
+                            {
+                                let key = (!conn.is_key_independent_connect_failure(detail))
+                                    .then_some(api_key);
+                                tried_dials.push((conn, runtime, key, reason.clone()));
+                            }
+                        }
+                    }
+                    per_rank.push((redacted.clone(), e.display_redacted(raw, redacted)));
+                    continue;
+                }
+            };
+            drop(worker);
+            if let Some((_, prior_status)) = tried_auth_clients
+                .iter()
+                .find(|(c, _)| Arc::ptr_eq(c, &client))
+            {
+                let err = engine_admin::failed(raw, operation, prior_status.to_string());
+                per_rank.push((redacted.clone(), err.display_redacted(raw, redacted)));
+                continue;
+            }
+            let outcome = op.call_grpc(client.as_ref()).await;
+            if let Err(ref status) = outcome {
+                if Self::is_grpc_policy_refusal(status) {
+                    let err = engine_admin::failed(raw, operation, status.to_string());
+                    per_rank.push((redacted.clone(), err.display_redacted(raw, redacted)));
+                    continue;
+                }
+                if matches!(
+                    status.code(),
+                    Code::Unauthenticated | Code::PermissionDenied
+                ) {
+                    let err = engine_admin::failed(raw, operation, status.to_string());
+                    tried_auth_clients.push((client, status.clone()));
+                    if was_uninitialized {
+                        if let Some(conn) = connector {
+                            tried_auth_dials.push((conn, api_key, status.clone()));
+                        }
+                    }
+                    per_rank.push((redacted.clone(), err.display_redacted(raw, redacted)));
+                    continue;
+                }
+            }
+            Self::log_dropped_rank_errors(operation, &per_rank);
+            return Self::map_grpc_admin(pairs, operation, outcome);
+        }
+        (Vec::new(), per_rank)
     }
 
     /// As [`Self::flush_cache_all`], plus the raw URLs of the workers that succeeded.
@@ -1861,22 +2618,40 @@ impl WorkerManager {
             .iter()
             .filter(|w| matches!(w.connection_mode(), ConnectionMode::Http))
             .count();
-        let mut workers = Vec::with_capacity(all_workers.len());
+        let op = AdminOp::Flush;
+        let mut direct: HashMap<_, Vec<Arc<dyn Worker>>> = HashMap::new();
         let mut zmq = HashMap::new();
+        let mut prefailed = Vec::new();
         let mut zmq_skipped = 0usize;
         for worker in all_workers {
-            if matches!(worker.connection_mode(), ConnectionMode::Zmq) {
-                match worker.engine_connection().await {
+            match *worker.connection_mode() {
+                ConnectionMode::Zmq => match worker.engine_connection().await {
                     Ok(Some(client)) if client.carries_admin_calls() => {
                         let names = (worker.redacted_url().to_string(), worker.url().to_string());
                         let key = Arc::as_ptr(&client).cast::<()>().addr();
                         zmq.entry(key).or_insert((client, Vec::new())).1.push(names);
                     }
-                    _ => zmq_skipped += 1,
+                    Ok(Some(_)) => zmq_skipped += 1,
+                    Ok(None) => {
+                        let raw = worker.url();
+                        let redacted = worker.redacted_url().to_string();
+                        let err = no_backend_client(raw, op.operation());
+                        let msg = err.display_redacted(raw, &redacted);
+                        prefailed.push((redacted, msg));
+                    }
+                    Err(e) => {
+                        let redacted = worker.redacted_url().to_string();
+                        let msg = e.display_redacted(worker.url(), &redacted);
+                        prefailed.push((redacted, msg));
+                    }
+                },
+                mode @ (ConnectionMode::Http | ConnectionMode::Grpc) => {
+                    direct
+                        .entry((mode, Self::admin_group_key(worker.as_ref())))
+                        .or_default()
+                        .push(worker);
                 }
-                continue;
             }
-            workers.push(worker);
         }
         let eligible = total_workers - zmq_skipped;
         let grpc_workers = total_workers - http_workers - zmq_skipped;
@@ -1908,48 +2683,37 @@ impl WorkerManager {
             eligible, http_workers, grpc_workers, zmq_skipped
         );
 
-        // Workers sharing one ZMQ connection (ranks or expansion overlap) share one flush;
-        // HTTP, gRPC, and ZMQ flushes share the single MAX_CONCURRENT bound.
-        let mut flushes: Vec<_> = workers
+        // One flush per DP engine (or shared ZMQ handle); all groups share MAX_CONCURRENT.
+        let op_ref = &op;
+        let flushes: Vec<_> = direct
             .into_iter()
-            .map(|w| {
-                let pair = (w.redacted_url().to_string(), w.url().to_string());
+            .map(|((mode, _), members)| {
                 futures::future::Either::Left(async move {
-                    match w.flush_cache().await {
-                        Ok(()) => (vec![pair], vec![]),
-                        Err(e) => (vec![], vec![(pair, e.to_string())]),
-                    }
+                    Self::admin_direct_group(mode, members, op_ref).await
                 })
             })
+            .chain(zmq.into_values().map(|(c, ranks)| {
+                futures::future::Either::Right(async move {
+                    Self::map_grpc_admin(
+                        ranks,
+                        op_ref.operation(),
+                        op_ref.call_grpc(c.as_ref()).await,
+                    )
+                })
+            }))
             .collect();
-        flushes.extend(zmq.into_values().map(|(c, ranks)| {
-            futures::future::Either::Right(async move {
-                let outcome = c.flush_cache(0.0).await;
-                let (mut ok, mut err) = (Vec::new(), Vec::new());
-                for pair in ranks {
-                    match admin_grpc_result(&pair.1, "flush_cache", outcome.clone()) {
-                        Ok(()) => ok.push(pair),
-                        Err(e) => err.push((pair, e.to_string())),
-                    }
-                }
-                (ok, err)
-            })
-        }));
-        let (mut ok_pairs, mut failed_pairs) = (Vec::new(), Vec::new());
         let outcomes: Vec<_> = stream::iter(flushes)
             .buffer_unordered(MAX_CONCURRENT)
             .collect()
             .await;
+        let mut ok_pairs = Vec::new();
+        let mut failed = prefailed;
         for (ok, err) in outcomes {
             ok_pairs.extend(ok);
-            failed_pairs.extend(err);
+            failed.extend(err);
         }
         let (successful, successful_keys): (Vec<String>, Vec<String>) =
             ok_pairs.into_iter().unzip();
-        let failed: Vec<(String, String)> = failed_pairs
-            .into_iter()
-            .map(|((redacted, _raw), err)| (redacted, err))
-            .collect();
 
         let mut message = if failed.is_empty() {
             format!(
@@ -1983,42 +2747,51 @@ impl WorkerManager {
         (result, successful_keys)
     }
 
-    /// Start a profiling run on all workers, or only on the one matching `worker_url`.
+    /// Start a profiling run on all workers, or only on the one matching `worker_url`; the result
+    /// names workers by redacted URL.
     pub async fn start_profile_all<G: Generation>(
         worker_registry: &WorkerRegistry<G>,
         options: &ProfileOptions,
         worker_url: Option<&str>,
     ) -> ProfileResult {
-        let options = options.clone();
-        Self::admin_profile(worker_registry, worker_url, &PROFILE_START, move |w| {
-            let options = options.clone();
-            async move { w.start_profile(&options).await }
-        })
-        .await
+        Self::admin_profile(worker_registry, worker_url, Some(options)).await
     }
 
-    /// Stop the in-flight profiling run on all workers, or only on the one matching `worker_url`.
+    /// Stop the in-flight profiling run on all workers, or only on the one matching `worker_url`;
+    /// the result names workers by redacted URL.
     pub async fn stop_profile_all<G: Generation>(
         worker_registry: &WorkerRegistry<G>,
         worker_url: Option<&str>,
     ) -> ProfileResult {
-        Self::admin_profile(worker_registry, worker_url, &PROFILE_STOP, |w| async move {
-            w.stop_profile().await
-        })
-        .await
+        Self::admin_profile(worker_registry, worker_url, None).await
     }
 
-    async fn admin_profile<G: Generation, F, Fut>(
+    async fn admin_profile<G: Generation>(
         worker_registry: &WorkerRegistry<G>,
         worker_url: Option<&str>,
-        verb: &ProfileVerb,
-        op: F,
-    ) -> ProfileResult
-    where
-        F: Fn(Arc<dyn Worker>) -> Fut,
-        Fut: Future<Output = WorkerResult<()>>,
-    {
-        let workers = Self::admin_target_workers(worker_registry, worker_url);
+        options: Option<&ProfileOptions>,
+    ) -> ProfileResult {
+        let workers = match worker_url {
+            Some(url) => {
+                let exact = |key: &str| worker_registry.get_by_url(key).filter(|w| w.url() == key);
+                let trimmed = url.trim();
+                let Some(worker) =
+                    exact(url).or_else(|| (trimmed != url).then_some(trimmed).and_then(exact))
+                else {
+                    return ProfileResult {
+                        successful: vec![],
+                        failed: vec![],
+                        total_workers: 0,
+                        message: format!(
+                            "No worker matching url '{}'",
+                            Self::redact_unmatched_profile_url(worker_registry, trimmed)
+                        ),
+                    };
+                };
+                vec![worker]
+            }
+            None => worker_registry.get_all(),
+        };
         let total_workers = workers.len();
 
         if workers.is_empty() {
@@ -2026,18 +2799,85 @@ impl WorkerManager {
                 successful: vec![],
                 failed: vec![],
                 total_workers,
-                message: match worker_url {
-                    Some(url) => {
-                        format!("No worker matching url '{}'", Endpoint::redacted_str(url))
-                    }
-                    None => "No workers available for profiling".to_string(),
-                },
+                message: "No workers available for profiling".to_string(),
             };
         }
 
+        let (verb, op) = match options {
+            Some(options) => (
+                &PROFILE_START,
+                AdminOp::StartProfile {
+                    options,
+                    http_body: serde_json::to_value(options)
+                        .map_err(|e| format!("failed to serialize profile options: {e}")),
+                },
+            ),
+            None => (&PROFILE_STOP, AdminOp::StopProfile),
+        };
+
         info!("{} profiling on {} workers", verb.doing, total_workers);
 
-        let (successful, failed) = Self::admin_fan_out(workers, |w| w.url().to_string(), op).await;
+        let mut direct: HashMap<_, Vec<Arc<dyn Worker>>> = HashMap::new();
+        let mut zmq = HashMap::new();
+        let mut failed = Vec::new();
+        for worker in workers {
+            match *worker.connection_mode() {
+                ConnectionMode::Zmq => {
+                    let redacted = worker.redacted_url().to_string();
+                    let raw = worker.url().to_string();
+                    match worker
+                        .engine_connection()
+                        .await
+                        .and_then(|conn| admin_backend_client(&raw, op.operation(), conn))
+                    {
+                        Ok(client) => {
+                            let key = Arc::as_ptr(&client).cast::<()>().addr();
+                            zmq.entry(key)
+                                .or_insert((client, Vec::new()))
+                                .1
+                                .push((redacted, raw));
+                        }
+                        Err(e) => {
+                            let err = e.display_redacted(&raw, &redacted);
+                            failed.push((redacted, err));
+                        }
+                    }
+                }
+                mode @ (ConnectionMode::Http | ConnectionMode::Grpc) => {
+                    direct
+                        .entry((mode, Self::admin_group_key(worker.as_ref())))
+                        .or_default()
+                        .push(worker);
+                }
+            }
+        }
+
+        // One profile call per DP engine (or shared ZMQ handle); all groups share MAX_CONCURRENT.
+        let op_ref = &op;
+        let calls: Vec<_> = direct
+            .into_iter()
+            .map(|((mode, _), members)| {
+                futures::future::Either::Left(async move {
+                    Self::admin_direct_group(mode, members, op_ref).await
+                })
+            })
+            .chain(zmq.into_values().map(|(client, ranks)| {
+                futures::future::Either::Right(async move {
+                    let outcome = op_ref.call_grpc(client.as_ref()).await;
+                    Self::map_grpc_admin(ranks, op_ref.operation(), outcome)
+                })
+            }))
+            .collect();
+
+        let outcomes: Vec<_> = stream::iter(calls)
+            .buffer_unordered(MAX_CONCURRENT)
+            .collect()
+            .await;
+        let mut successful = Vec::new();
+        for (ok, err) in outcomes {
+            successful.extend(ok.into_iter().map(|(redacted, _)| redacted));
+            failed.extend(err);
+        }
 
         let message = if failed.is_empty() {
             format!(
@@ -2075,23 +2915,51 @@ impl WorkerManager {
         let mut workers = worker_registry.get_all();
         workers.sort_by(|a, b| a.url().cmp(b.url()));
 
+        let now = tokio::time::Instant::now().into_std();
         let (mut loads, mut rank_count) = (Vec::new(), 0);
         for worker in workers {
             if model_id.is_some_and(|model| !worker.supports_model(model)) {
                 continue;
             }
-            let Some(report) = snapshot.get(worker.url()) else {
+            let Some((report, sampled_at, _, rank_fresh_at)) =
+                snapshot.report_with_revision(worker.url())
+            else {
                 continue;
             };
             let worker_type = worker.worker_type().to_string();
             rank_count += usize::try_from(report.dp_rank_count)
                 .unwrap_or(0)
                 .max(report.loads.len());
-            loads.extend(report.current_ranks().map(|rank| SchedulerLoadSnapshot {
-                worker: Some(worker.redacted_url().to_string()),
-                worker_type: Some(worker_type.clone()),
-                ..rank.clone()
-            }));
+            for (i, rank) in report.loads.iter().enumerate() {
+                if rank.verdict_excluded {
+                    continue;
+                }
+                let mut row = SchedulerLoadSnapshot {
+                    worker: Some(worker.redacted_url().to_string()),
+                    worker_type: Some(worker_type.clone()),
+                    ..rank.clone()
+                };
+                let from = rank_fresh_at
+                    .and_then(|fresh| fresh.get(i).copied().flatten())
+                    .or(row.sampled_at)
+                    .unwrap_or(sampled_at);
+                row.rebase_prefill_work(from, now);
+                let elapsed_ns = now.saturating_duration_since(from).as_nanos();
+                let elapsed_ms = u32::try_from(elapsed_ns.div_ceil(1_000_000)).unwrap_or(u32::MAX);
+                for value in &mut row.values {
+                    if let Some(age) = &mut value.age_ms {
+                        *age = age.saturating_add(elapsed_ms);
+                    }
+                }
+                if let Some(age) = &mut row.kept_used_tokens_age_ms {
+                    *age = age.saturating_add(elapsed_ms);
+                }
+                if let Some(age) = &mut row.kept_total_tokens_age_ms {
+                    *age = age.saturating_add(elapsed_ms);
+                }
+                row.sampled_at = Some(now);
+                loads.push(row);
+            }
         }
 
         WorkerLoadResponse {
@@ -2100,7 +2968,7 @@ impl WorkerManager {
             dp_rank_count: i32::try_from(rank_count).unwrap_or(i32::MAX),
             aggregate: EngineAggregateMetricsSnapshot::from_ranks(&loads),
             loads,
-            sampled_at: None,
+            sampled_at: Some(now),
             dp_rank_count_unverified: false,
             source: LoadReportSource::Poll,
         }

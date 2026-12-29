@@ -1116,11 +1116,12 @@ impl<'a> Lowering<'a> {
             Grammar::Token(text) => (self.token_ref(text)?, false),
             Grammar::TriggeredTags {
                 triggers,
+                excludes,
                 tags,
                 at_least_one,
                 stop_after_first,
             } => (
-                self.triggered_tags(triggers, tags, *at_least_one, *stop_after_first)?,
+                self.triggered_tags(triggers, excludes, tags, *at_least_one, *stop_after_first)?,
                 false,
             ),
             Grammar::TagsWithSeparator {
@@ -1173,11 +1174,12 @@ impl<'a> Lowering<'a> {
     fn triggered_tags(
         &mut self,
         triggers: &[String],
+        excludes: &[String],
         tags: &[Tag],
         at_least_one: bool,
         stop_after_first: bool,
     ) -> Result<String, Inexpressible> {
-        let text = self.text_expr(&[], triggers)?;
+        let text = self.text_expr(excludes, triggers)?;
         let mut heads: HashMap<&str, String> = HashMap::new();
         let mut first_alts = Vec::with_capacity(tags.len());
         let mut later_alts = Vec::with_capacity(tags.len());
@@ -1189,7 +1191,7 @@ impl<'a> Lowering<'a> {
                 )));
             };
             if !heads.contains_key(trigger.as_str()) {
-                let head = self.lazy_text(&[], &[bytes_word(trigger)], triggers)?;
+                let head = self.lazy_text(excludes, &[bytes_word(trigger)], triggers)?;
                 heads.insert(trigger.as_str(), head);
             }
             let body = self.tag_body(tag, trigger.len())?;

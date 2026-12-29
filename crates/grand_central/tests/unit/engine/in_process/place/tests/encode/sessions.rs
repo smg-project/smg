@@ -12,9 +12,11 @@ fn an_encode_requests_rule_covers_the_side_of_the_pair_it_names() {
         let mut document = presets.expect("presets");
         document.generation = 1;
         document.view.headers = vec![MANUAL_SESSION_HEADER.to_owned()];
-        let rule = format!(
-            r#"{{"sticky_header":"{MANUAL_SESSION_HEADER}","inflight_cap":65535,"sides":["{named}"]}}"#
-        );
+        document.view.routing_key = Some(RoutingKeySpec::of(vec![KeySourceSpec {
+            header: Some(MANUAL_SESSION_HEADER.to_owned()),
+            ..KeySourceSpec::default()
+        }]));
+        let rule = format!(r#"{{"inflight_cap":65535,"sides":["{named}"]}}"#);
         let rule = serde_json::from_str(&rule).expect("a rule");
         document.set_rule(0, Some(rule));
         let engine = hosted(engine_of(&document));
@@ -59,8 +61,12 @@ fn an_encode_requests_pair_states_the_key_by_the_decode_profile_its_request_take
     profiles.insert("ruled".to_owned(), ruled.expect("the decode profile"));
     document.generation = 1;
     document.view.headers = vec![MANUAL_SESSION_HEADER.to_owned()];
-    let rule = format!(r#"{{"sticky_header":"{MANUAL_SESSION_HEADER}","inflight_cap":65535}}"#);
-    document.set_rule(0, Some(serde_json::from_str(&rule).expect("a rule")));
+    document.view.routing_key = Some(RoutingKeySpec::of(vec![KeySourceSpec {
+        header: Some(MANUAL_SESSION_HEADER.to_owned()),
+        ..KeySourceSpec::default()
+    }]));
+    let rule = r#"{"inflight_cap":65535}"#;
+    document.set_rule(0, Some(serde_json::from_str(rule).expect("a rule")));
     let mut long = document.bindings[0].clone();
     long.matcher.prompt_tokens = Some(Bounds {
         min: Some(8),

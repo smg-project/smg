@@ -3,7 +3,7 @@ use std::{
     future::pending,
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc,
+        mpsc as sync_mpsc, Arc,
     },
     thread,
     time::{Duration, Instant},
@@ -47,10 +47,23 @@ use crate::{
         proto::{self, busy::Reason, grand_central_server::GrandCentral as _},
     },
     store::{HealthPolicy, Registrant, WorkerFacts, WorkerStatus},
+    tests::shutdown,
 };
 
+mod h2_windows;
 #[cfg(feature = "follower")]
 mod silent_gateways;
+
+impl Controller {
+    async fn serve_until(
+        self,
+        shutdown: impl std::future::Future<Output = ()>,
+        fault: impl std::future::Future<Output = Error>,
+    ) -> Result<(), Error> {
+        let warm = super::warm_up::executable(self.config.controller_id.clone());
+        Box::pin(self.serve_with(shutdown, fault, warm)).await
+    }
+}
 
 struct GivesWay {
     lease: MemoryLease,
@@ -265,12 +278,18 @@ async fn a_served_controller_counts_the_election_steps_its_lease_store_fails() {
 }
 
 #[tokio::test]
-async fn overlapping_lone_binds_issue_distinct_first_leases_under_the_store_lock() {
+async fn overlapping_lone_binds_issue_distinct_first_leases() {
     use std::{sync::atomic::AtomicU64, time::UNIX_EPOCH};
 
     use crate::service::elector::TERMS_FROM;
 
-    let directory = tempfile::tempdir().expect("a spec store");
+    let directory = tempfile::tempdir().expect("a spec directory");
+    let file = directory.path().join("policy.yaml");
+    std::fs::write(
+        &file,
+        "apiVersion: smg.policy/v1\nprofiles:\n  default:\n    pick: random\n",
+    )
+    .expect("the spec file");
     let (first, second) = tokio::join!(Controller::bind(valid()), Controller::bind(valid()));
     let mut ids = Vec::new();
     for (bound, serving_second) in [(first, 41), (second, 42)] {
@@ -282,7 +301,7 @@ async fn overlapping_lone_binds_issue_distinct_first_leases_under_the_store_lock
                 UNIX_EPOCH + TERMS_FROM + Duration::from_secs(clock.fetch_add(1, Ordering::Relaxed))
             })
             .expect("both bound in second 40");
-        controller.spec_store(directory.path()).await.expect("lock");
+        controller.spec_file(&file).await.expect("spec file");
         let mut readiness = controller.readiness();
         let shared = Arc::clone(&controller.shared);
         let store = controller.store();
@@ -290,7 +309,7 @@ async fn overlapping_lone_binds_issue_distinct_first_leases_under_the_store_lock
         let serve = controller.serve(async {
             assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
             bed::fleet(&store, &workers);
-            store.apply(bed::preset("random", 1)).expect("a policy");
+            store.apply(bed::preset("random", 2)).expect("a policy");
             let (send, mut answers) = mpsc::channel(16);
             let issued = bed::burst(&shared.deciders, &send, &mut answers).await;
             ids.push(issued.into_iter().flatten().min().expect("a lease"));
@@ -309,9 +328,7 @@ async fn a_served_controller_decides_under_its_next_term_past_a_terms_mark() {
     let (shared, store) = (Arc::clone(&controller.shared), controller.store());
     let workers = controller.workers();
     let (stop, stopped) = oneshot::channel::<()>();
-    let serve = controller.serve(async {
-        let _ = stopped.await;
-    });
+    let serve = controller.serve(shutdown::requested(stopped));
     let case = async {
         let (wait, begun) = (Duration::from_secs(20), Instant::now());
         let first = loop {
@@ -353,9 +370,7 @@ async fn a_served_controller_keeps_no_sent_prefixes_of_a_model_whose_workers_lef
     let (shared, store) = (Arc::clone(&controller.shared), controller.store());
     let workers = controller.workers();
     let (stop, stopped) = oneshot::channel::<()>();
-    let serve = controller.serve(async {
-        let _ = stopped.await;
-    });
+    let serve = controller.serve(shutdown::requested(stopped));
     let case = async {
         let (wait, begun) = (Duration::from_secs(20), Instant::now());
         while shared.leading(Instant::now()).is_none() {
@@ -396,9 +411,7 @@ async fn a_served_controller_lays_a_worker_written_through_its_holder() {
     let (shared, store) = (Arc::clone(&controller.shared), controller.store());
     let workers = controller.workers();
     let (stop, stopped) = oneshot::channel::<()>();
-    let serve = controller.serve(async {
-        let _ = stopped.await;
-    });
+    let serve = controller.serve(shutdown::requested(stopped));
     let case = async {
         let (wait, begun) = (Duration::from_secs(20), Instant::now());
         while shared.leading(Instant::now()).is_none() {
@@ -444,9 +457,7 @@ async fn a_served_controller_probes_its_rows_while_it_leads() {
     let (shared, store) = (Arc::clone(&controller.shared), controller.store());
     let workers = controller.workers();
     let (stop, stopped) = oneshot::channel::<()>();
-    let serve = controller.serve(async {
-        let _ = stopped.await;
-    });
+    let serve = controller.serve(shutdown::requested(stopped));
     let case = async {
         let (wait, begun) = (Duration::from_secs(20), Instant::now());
         while shared.leading(Instant::now()).is_none() {
@@ -488,9 +499,7 @@ async fn a_served_controller_lets_a_stalled_restore_go_by_its_clock() {
     let controller = Controller::bind(valid()).await.expect("the listeners bind");
     let shared = Arc::clone(&controller.shared);
     let (stop, stopped) = oneshot::channel::<()>();
-    let serve = controller.serve(async {
-        let _ = stopped.await;
-    });
+    let serve = controller.serve(shutdown::requested(stopped));
     let case = async {
         let (wait, begun) = (Duration::from_secs(20), Instant::now());
         let since = begun
@@ -535,7 +544,14 @@ async fn a_serve_whose_deciding_thread_unwound_ends_with_an_error() {
             }
         };
         let (served, ()) = timeout(Duration::from_secs(20), async {
-            tokio::join!(controller.serve(pending()), unwinds)
+            if told == Told::BeforeReady {
+                tokio::join!(
+                    Box::pin(controller.serve_with(pending(), pending(), std::future::ready(()))),
+                    unwinds
+                )
+            } else {
+                tokio::join!(controller.serve(pending()), unwinds)
+            }
         })
         .await
         .expect("the serve ends within twenty seconds");
@@ -614,6 +630,131 @@ async fn a_serve_that_leaves_by_an_error_while_it_leads_has_released_its_lease()
     assert!(
         record.holder.is_empty(),
         "the lease is released when the serve has returned: {record:?}"
+    );
+}
+
+struct StallsRenewal {
+    lease: MemoryLease,
+    armed: Arc<AtomicBool>,
+    entered: Option<oneshot::Sender<()>>,
+    resume: sync_mpsc::Receiver<()>,
+}
+
+impl LeaseBackend for StallsRenewal {
+    fn read(&mut self) -> Result<Option<LeaseRecord>, ElectError> {
+        self.lease.read()
+    }
+
+    fn write(
+        &mut self,
+        expected: Option<&LeaseRecord>,
+        record: &LeaseRecord,
+    ) -> Result<ConditionalWriteOutcome, ElectError> {
+        if expected.is_some() && !record.is_released() && self.armed.load(Ordering::SeqCst) {
+            if let Some(entered) = self.entered.take() {
+                let _ = entered.send(());
+                let _ = self.resume.recv();
+            }
+        }
+        self.lease.write(expected, record)
+    }
+
+    fn place(&self) -> String {
+        self.lease.place()
+    }
+}
+
+#[tokio::test]
+async fn a_stop_during_a_stalled_renewal_waits_and_releases_the_lease() {
+    let mut lease = MemoryLease::new();
+    let prior = LeaseRecord {
+        term: 1,
+        ..LeaseRecord::default()
+    };
+    assert_eq!(
+        lease.write(None, &prior).expect("seed"),
+        ConditionalWriteOutcome::Done
+    );
+    let armed = Arc::new(AtomicBool::new(false));
+    let (entered_tx, entered_rx) = oneshot::channel();
+    let (resume_tx, resume_rx) = sync_mpsc::channel();
+    let mut config = valid();
+    config.shutdown_settle = Duration::ZERO;
+    config.shutdown_grace = Duration::from_secs(30);
+    let mut controller = Controller::bind(config).await.expect("the listeners bind");
+    controller.elector = Elector::new(
+        Box::new(StallsRenewal {
+            lease: lease.clone(),
+            armed: Arc::clone(&armed),
+            entered: Some(entered_tx),
+            resume: resume_rx,
+        }),
+        "controller-0@127.0.0.1:1",
+        ElectionSettings {
+            duration: Duration::from_millis(600),
+            renew_period: Duration::from_millis(50),
+            renew_deadline: Duration::from_millis(400),
+        },
+    )
+    .expect("the settings are in order");
+    let addresses = controller.addresses();
+    let mut role = controller.shared.role.clone();
+    let fence = controller.elector.fence();
+    let (stop, stopped) = oneshot::channel::<()>();
+    let mut serve = JoinSet::new();
+    serve.spawn(async move { controller.serve(shutdown::requested(stopped)).await });
+    let stalled = async {
+        while fence.leader_term(Instant::now()) != Some(2) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        armed.store(true, Ordering::SeqCst);
+        entered_rx.await.expect("a renewal stalls");
+    };
+    timeout(Duration::from_secs(30), async {
+        tokio::select! {
+            () = stalled => {}
+            ended = serve.join_next() => {
+                panic!("the serve ended before the renewal stalled: {ended:?}");
+            }
+        }
+    })
+    .await
+    .expect("the controller takes term 2 and stalls a renewal within 30 s");
+    stop.send(()).expect("the serve waits for its stop");
+    timeout(Duration::from_secs(30), async {
+        while role.changed().await.is_ok() {}
+        for addr in addresses
+            .listeners
+            .iter()
+            .map(|listener| listener.addr)
+            .chain([addresses.admin])
+        {
+            while TcpStream::connect(addr).await.is_ok() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }
+    })
+    .await
+    .expect("the listeners and role task drain within 30 s");
+    assert!(
+        timeout(Duration::from_millis(100), serve.join_next())
+            .await
+            .is_err(),
+        "the serve returned before the stalled renewal and release finished"
+    );
+    drop(resume_tx);
+    timeout(Duration::from_secs(60), serve.join_next())
+        .await
+        .expect("the serve ends within its grace period")
+        .expect("the serve task is present")
+        .expect("the serve task joins")
+        .expect("a clean stop");
+    let record = lease.read().expect("a read").expect("a record");
+    assert!(record.is_released(), "{record:?}");
+    assert_eq!(record.term, 2);
+    assert_eq!(
+        record.released_by,
+        Some(("controller-0@127.0.0.1:1".to_owned(), 2))
     );
 }
 

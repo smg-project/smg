@@ -39,6 +39,7 @@ const PLAIN: &[&str] = &[
     "stream_body_stall_timeout_secs",
     "header_read_timeout_secs",
     "idle_connection_timeout_secs",
+    "http2_connection_window_bytes",
     "max_connections",
     "enable_responses_websocket",
     "admin_max_connections",
@@ -146,6 +147,8 @@ const PLAIN: &[&str] = &[
     "grand_central_address",
     "grand_central_answer_wait_ms",
     "grand_central_ca_cert_path",
+    "grand_central_client_cert_path",
+    "grand_central_client_key_path",
     "gateway_api",
 ];
 

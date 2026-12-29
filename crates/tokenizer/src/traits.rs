@@ -19,19 +19,25 @@ use crate::{
 
 pub type TokenIdType = u32;
 
-/// Run it exactly where `encode(&text, false)` would run; a flat encode of the prompt text does not
-/// reproduce these ids, so wrappers must forward `apply_chat_template_with_encoding`.
-#[must_use = "run it where you would encode the prompt text; a flat encode yields different ids"]
-pub struct EncodeJob(Box<dyn FnOnce() -> Result<Encoding> + Send + 'static>);
+/// Run where `encode(&text, false)` would run. Wrappers must forward the job
+/// to preserve control boundaries and any separate parser replay text.
+#[must_use = "run the job where you would encode the prompt text"]
+pub struct EncodeJob {
+    encode: Box<dyn FnOnce() -> Result<Encoding> + Send + 'static>,
+    pub(crate) replay: Option<Box<str>>,
+}
 
 impl EncodeJob {
     pub(crate) fn new(f: impl FnOnce() -> Result<Encoding> + Send + 'static) -> Self {
-        Self(Box::new(f))
+        Self {
+            encode: Box::new(f),
+            replay: None,
+        }
     }
 
     /// Runs the deferred encode and returns the prompt's encoding.
     pub fn run(self) -> Result<Encoding> {
-        (self.0)()
+        (self.encode)()
     }
 }
 
@@ -50,6 +56,55 @@ pub enum MediaHandling {
     TextOnly,
 }
 
+/// Historical tool-call argument handling before chat-template rendering.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ToolCallArgumentsPolicy {
+    /// Parse JSON object strings and replace non-object or missing arguments with `{}`.
+    #[default]
+    StrictJson,
+    /// Official GLM templates iterate over argument keys. Parse JSON object strings,
+    /// treat missing, null or blank arguments as `{}`, and preserve other non-object
+    /// values as `{"arguments": value}` so the template can render them.
+    GlmObjectFallback,
+}
+
+/// Historical tool-call argument policies keyed by whether a request declares `tools`, matching
+/// the template slot chosen at render time (`default`/`processor` vs named `tool_use`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ToolCallArgumentsPolicies {
+    pub without_tools: ToolCallArgumentsPolicy,
+    pub with_tools: ToolCallArgumentsPolicy,
+}
+
+impl ToolCallArgumentsPolicies {
+    /// Apply the same argument policy to requests with and without `tools`.
+    pub const fn uniform(policy: ToolCallArgumentsPolicy) -> Self {
+        Self {
+            without_tools: policy,
+            with_tools: policy,
+        }
+    }
+
+    /// Return `None` to forward arguments verbatim. Official GLM templates
+    /// always need an object, even beside a `tool_use` template that takes
+    /// raw text. Other slots keep the renderer's existing raw argument rule.
+    pub fn normalization(
+        self,
+        has_tools: bool,
+        raw_tool_call_arguments: bool,
+    ) -> Option<ToolCallArgumentsPolicy> {
+        let policy = if has_tools {
+            self.with_tools
+        } else {
+            self.without_tools
+        };
+        match policy {
+            ToolCallArgumentsPolicy::GlmObjectFallback => Some(policy),
+            ToolCallArgumentsPolicy::StrictJson => (!raw_tool_call_arguments).then_some(policy),
+        }
+    }
+}
+
 /// One message of a chat request as [`Tokenizer::rendered_tool_result_order`] reads it, one per
 /// message in request order.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -60,6 +115,15 @@ pub enum ToolTurn<'a> {
     Result(&'a str),
     User,
     Other,
+}
+
+/// Byte range of a trusted control token inside a message's string `content`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ControlSpan {
+    /// Index into the `messages` slice passed to the render call.
+    pub message: usize,
+    /// Byte range in raw `messages[message]["content"]` before marks are stripped.
+    pub range: Range<usize>,
 }
 
 /// Renderer behaviours the gateway mirrors when it prepares a request, so the rendered prompt and
@@ -74,9 +138,12 @@ pub struct RendererCapabilities {
     /// The renderer continues a trailing assistant message itself; the gateway must keep the
     /// message instead of popping it into a text prefix.
     pub native_assistant_continuation: bool,
-    /// The renderer parses tool-call `arguments` strings itself or writes them as sent; the gateway
-    /// must forward them as written instead of pre-parsing them.
+    /// Whether the renderer ordinarily takes arguments as written. A named
+    /// pair reports the `tool_use` template's answer here.
     pub raw_tool_call_arguments: bool,
+    /// [`ToolCallArgumentsPolicies::normalization`] combines the renderer's raw
+    /// argument flag with the selected template's object requirement.
+    pub tool_call_arguments_policies: ToolCallArgumentsPolicies,
     /// A `system` message after the first renders as bare text with no role marker, so on the
     /// Messages path the gateway renders one past the leading run of system messages as a user turn
     /// at its position.
@@ -110,8 +177,20 @@ impl RendererCapabilities {
 #[derive(Debug)]
 pub enum PromptEncoding {
     FromText,
-    /// Run the job instead of encoding `text` (renderers whose ids are not a function of the text).
+    /// Run the job to preserve token boundaries. If the parser needs the replay
+    /// text, call [`PromptEncoding::take_replay`] first.
     Deferred(EncodeJob),
+}
+
+impl PromptEncoding {
+    /// Take the parser's view of the final turn when the flat text would replay
+    /// literal spellings as control tokens. The model still receives the original IDs.
+    pub fn take_replay(&mut self) -> Option<Box<str>> {
+        match self {
+            Self::FromText => None,
+            Self::Deferred(job) => job.replay.take(),
+        }
+    }
 }
 
 /// The applied chat template: the flat prompt string plus how to encode it.
@@ -863,6 +942,22 @@ pub trait Tokenizer: Encoder + Decoder {
         self.apply_chat_template_with_encoding(&messages, params, assistant_prefix)
     }
 
+    /// [`Self::apply_chat_template_with_encoding_owned`] with trusted control spans.
+    /// Applied and validated (bounds, UTF-8 boundaries, non-overlapping, solely
+    /// control tokens) only on marked Jinja templates; unmarked templates, native
+    /// renderers, and this default ignore `control_spans` without checking them.
+    /// Offsets index raw string `content` before control marks are stripped.
+    fn apply_chat_template_with_encoding_and_controls(
+        &self,
+        messages: Vec<serde_json::Value>,
+        params: ChatTemplateParams,
+        assistant_prefix: Option<&str>,
+        control_spans: &[ControlSpan],
+    ) -> Result<ChatTemplateOutput> {
+        let _ = control_spans;
+        self.apply_chat_template_with_encoding_owned(messages, params, assistant_prefix)
+    }
+
     fn chat_template_content_format(&self) -> ChatTemplateContentFormat {
         ChatTemplateContentFormat::default()
     }
@@ -1040,6 +1135,24 @@ pub struct SpecialTokens {
     pub cls_token: Option<String>,
     pub mask_token: Option<String>,
     pub additional_special_tokens: Vec<String>,
+}
+
+impl SpecialTokens {
+    pub(crate) fn contains(&self, text: &str) -> bool {
+        [
+            &self.bos_token,
+            &self.eos_token,
+            &self.unk_token,
+            &self.sep_token,
+            &self.pad_token,
+            &self.cls_token,
+            &self.mask_token,
+        ]
+        .into_iter()
+        .flatten()
+        .chain(&self.additional_special_tokens)
+        .any(|token| token == text)
+    }
 }
 
 #[cfg(test)]

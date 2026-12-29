@@ -1,6 +1,8 @@
 //! On a replica, one number must never identify two documents. Keep store entry outside [`holding`]
 //! because a panic there may leave a partial write.
 
+#[cfg(feature = "controller")]
+use std::collections::VecDeque;
 use std::{
     any::Any,
     fmt,
@@ -18,7 +20,7 @@ use parking_lot::Mutex;
 use parking_lot::MutexGuard;
 use tracing::{info, warn};
 
-#[cfg(any(test, feature = "controller"))]
+#[cfg(test)]
 use super::spec_store::StoreRefused;
 use super::{
     answers::OnFile,
@@ -27,10 +29,13 @@ use super::{
     ApplyCounts, ApplyOutcome, Document, DryRun, EnforceOutcome, EnforceRefused, Format, NeedsRow,
     NotHeld, SpecRejected, Status,
 };
-#[cfg(feature = "controller")]
+#[cfg(all(test, feature = "controller"))]
 use super::{over_bound, Stored};
 #[cfg(feature = "controller")]
-use crate::store::Position;
+use crate::{
+    document::spec::Needs,
+    store::{Position, RestoredSpec, StoreCheckpoint, WorkerRow},
+};
 use crate::{
     document::spec::{AppliedSpec, Digest, PolicySpec, SpecError},
     engine::{framework, framework::Engine},
@@ -40,7 +45,7 @@ use crate::{
 
 #[derive(Clone, Copy, Debug)]
 #[cfg_attr(
-    not(feature = "controller"),
+    not(all(test, feature = "controller")),
     expect(
         dead_code,
         reason = "Hosts without a spec store do not read its retained documents."
@@ -54,14 +59,14 @@ struct Retained {
     audit: bool,
 }
 
-#[cfg(any(test, feature = "controller"))]
+#[cfg(test)]
 enum Unrestored {
     Refused(SpecRejected),
     /// An unreadable file or a refused generation number stops the bind without fallback.
     Halts(SpecRejected),
 }
 
-#[cfg(any(test, feature = "controller"))]
+#[cfg(test)]
 impl From<StaleGeneration> for Unrestored {
     fn from(stale: StaleGeneration) -> Self {
         Self::Halts(stale.into())
@@ -112,6 +117,14 @@ pub(crate) type Validate =
 
 #[cfg(feature = "controller")]
 pub(crate) type Entered = Box<dyn Fn(&MemoryStore) + Send + Sync>;
+
+#[cfg(feature = "controller")]
+type Commit<'a> = &'a mut dyn FnMut() -> Result<bool, StaleGeneration>;
+/// The `bool` is `true` on a leader's apply and `false` on a follower's replay, whose rows
+/// come from the leader's journal: a hook writes rows of its own only when it is `true`.
+#[cfg(feature = "controller")]
+pub(crate) type Preparing =
+    Box<dyn Fn(Needs, bool, Commit<'_>) -> Result<bool, StaleGeneration> + Send + Sync>;
 
 /// Under `Claim` and `Next` a missing or zero `generation` requests the next number; other lines
 /// ignore it.
@@ -363,8 +376,25 @@ pub(crate) fn pushed_against(
     Ok((checked.next, read))
 }
 
+#[cfg(feature = "controller")]
+struct DrainKeepers<'a>(&'a MemoryStore);
+
+#[cfg(feature = "controller")]
+impl Drop for DrainKeepers<'_> {
+    fn drop(&mut self) {
+        self.0.drain_keepers();
+    }
+}
+
 fn publish_local(store: &MemoryStore, spec: AppliedSpec) -> Result<bool, StaleGeneration> {
-    store.apply(spec).map(|()| true)
+    #[cfg(feature = "controller")]
+    {
+        store.apply_deferred(spec).map(|()| true)
+    }
+    #[cfg(not(feature = "controller"))]
+    {
+        store.apply(spec).map(|()| true)
+    }
 }
 
 fn no_spec_store() -> SpecRejected {
@@ -374,12 +404,17 @@ fn no_spec_store() -> SpecRejected {
 /// Generation, digest and host requirements. `None` means the document was unchanged.
 type Written = (u64, Digest, Option<Vec<NeedsRow>>);
 
+#[cfg(feature = "controller")]
+const SEEN_DIGESTS_MAX: usize = 64;
+
 /// Manages one policy source and, for a spec store, owns its directory and rollback history.
 pub struct DocumentManager {
     store: Arc<MemoryStore>,
     catalog: Arc<StageRegistry>,
     denied_headers: Vec<String>,
     validate: Validate,
+    #[cfg(feature = "controller")]
+    preparing: Option<Preparing>,
     #[cfg(feature = "controller")]
     entered: Option<Entered>,
     /// Serializes writers from the standing read through validation, file writes and entry.
@@ -393,9 +428,11 @@ pub struct DocumentManager {
     /// Locked across store entry and the swap so readers see matching numbers and bytes
     /// without waiting for validation. Initially `None`.
     held: Mutex<Option<Held>>,
+    #[cfg(feature = "controller")]
+    seen: Mutex<VecDeque<Digest>>,
     /// Highest number on file at bind, including refusals. Zero without a spec store.
     highest_at_bind: AtomicU64,
-    #[cfg(any(test, feature = "controller"))]
+    #[cfg(test)]
     refused_at_bind: OnceLock<Vec<u64>>,
     applied: AtomicU64,
     rejected: AtomicU64,
@@ -427,18 +464,29 @@ impl DocumentManager {
             denied_headers,
             validate,
             #[cfg(feature = "controller")]
+            preparing: None,
+            #[cfg(feature = "controller")]
             entered: None,
             applying: Mutex::new(None),
             binding: Mutex::new(()),
             dir: OnceLock::new(),
             on_file: Mutex::new(Vec::new()),
             held: Mutex::new(None),
+            #[cfg(feature = "controller")]
+            seen: Mutex::new(VecDeque::new()),
             highest_at_bind: AtomicU64::new(0),
-            #[cfg(any(test, feature = "controller"))]
+            #[cfg(test)]
             refused_at_bind: OnceLock::new(),
             applied: AtomicU64::new(0),
             rejected: AtomicU64::new(0),
         }
+    }
+
+    #[cfg(feature = "controller")]
+    #[must_use]
+    pub(crate) fn preparing(mut self, preparing: Preparing) -> Self {
+        self.preparing = Some(preparing);
+        self
     }
 
     #[cfg(feature = "controller")]
@@ -513,7 +561,7 @@ impl DocumentManager {
             return Ok(ApplyOutcome::Unchanged(standing));
         };
         let generation = next.generation();
-        if !self.enter(next, hold(generation), publish, on_standing)? {
+        if !self.enter(next, hold(generation), publish, on_standing, true)? {
             return Ok(ApplyOutcome::Waits(standing));
         }
         drop(applying);
@@ -528,16 +576,69 @@ impl DocumentManager {
         kept: Held,
         publish: impl FnOnce(&MemoryStore, AppliedSpec) -> Result<bool, StaleGeneration>,
         on_standing: impl FnOnce(u64, Digest),
+        leading: bool,
     ) -> Result<bool, StaleGeneration> {
+        #[cfg(not(feature = "controller"))]
+        let _ = leading;
         let (generation, digest, format) = (kept.generation, kept.digest, kept.format);
         let bytes = kept.document.len();
-        {
+        #[cfg(feature = "controller")]
+        let (standing, previous) = self.standing();
+        #[cfg(feature = "controller")]
+        let needs = next.needs();
+        #[cfg(feature = "controller")]
+        let drain = DrainKeepers(&self.store);
+        let mut run = Some(|| {
             let mut held = self.held.lock();
             if !publish(&self.store, next)? {
                 return Ok(false);
             }
             *held = Some(kept);
             on_standing(generation, digest);
+            Ok(true)
+        });
+        let mut commit = || run.take().map_or(Ok(false), |run| run());
+        #[cfg(feature = "controller")]
+        let published = match &self.preparing {
+            Some(preparing) if generation > standing => preparing(needs, leading, &mut commit)?,
+            _ => commit()?,
+        };
+        #[cfg(not(feature = "controller"))]
+        let published = commit()?;
+        if !published {
+            return Ok(false);
+        }
+        #[cfg(feature = "controller")]
+        drop(drain);
+        self.after_entry(
+            #[cfg(feature = "controller")]
+            previous,
+            generation,
+            digest,
+            format,
+            bytes,
+        );
+        #[cfg(feature = "controller")]
+        if let Some(entered) = &self.entered {
+            entered(&self.store);
+        }
+        Ok(true)
+    }
+
+    fn after_entry(
+        &self,
+        #[cfg(feature = "controller")] previous: Option<Digest>,
+        generation: u64,
+        digest: Digest,
+        format: Format,
+        bytes: usize,
+    ) {
+        #[cfg(feature = "controller")]
+        {
+            if let Some(previous) = previous {
+                self.record_digest(previous);
+            }
+            self.record_digest(digest);
         }
         self.applied.fetch_add(1, Ordering::Relaxed);
         info!(
@@ -547,11 +648,6 @@ impl DocumentManager {
             bytes,
             "policy spec applied"
         );
-        #[cfg(feature = "controller")]
-        if let Some(entered) = &self.entered {
-            entered(&self.store);
-        }
-        Ok(true)
     }
 
     pub(crate) fn pass(
@@ -619,13 +715,30 @@ impl DocumentManager {
     pub(crate) fn follower_turn(&self) -> FollowerTurn<'_> {
         FollowerTurn {
             door: self,
-            applying: self.applying.lock(),
+            _applying: self.applying.lock(),
+            restored: None,
         }
     }
 
     #[cfg(feature = "controller")]
     pub(crate) fn catalog(&self) -> &StageRegistry {
         &self.catalog
+    }
+
+    #[cfg(feature = "controller")]
+    fn record_digest(&self, digest: Digest) {
+        let mut seen = self.seen.lock();
+        if let Some(pos) = seen.iter().position(|&existing| existing == digest) {
+            seen.remove(pos);
+        } else if seen.len() == SEEN_DIGESTS_MAX {
+            seen.pop_front();
+        }
+        seen.push_back(digest);
+    }
+
+    #[cfg(feature = "controller")]
+    pub(crate) fn seen_digests(&self) -> Vec<Digest> {
+        self.seen.lock().iter().copied().collect()
     }
 
     #[cfg(feature = "controller")]
@@ -678,7 +791,7 @@ impl DocumentManager {
         })
     }
 
-    #[cfg(any(test, feature = "controller"))]
+    #[cfg(test)]
     pub(crate) fn bind_store(
         &self,
         dir: SpecStore,
@@ -737,6 +850,10 @@ impl DocumentManager {
                 ),
             }
         }
+        #[cfg(feature = "controller")]
+        for digest in on_file.iter().filter_map(|retained| retained.digest) {
+            self.record_digest(digest);
+        }
         *self.on_file.lock() = on_file;
         let highest = dir.newest_first().next().map_or(0, |file| file.generation);
         self.highest_at_bind.store(highest, Ordering::Relaxed);
@@ -747,7 +864,7 @@ impl DocumentManager {
         Ok(())
     }
 
-    #[cfg(any(test, feature = "controller"))]
+    #[cfg(test)]
     fn restore(&self, dir: &SpecStore, persisted: Persisted) -> Result<Retained, Unrestored> {
         let Persisted { generation, format } = persisted;
         let unreadable =
@@ -772,7 +889,7 @@ impl DocumentManager {
             audit,
         };
         match next {
-            Some(next) => drop(self.enter(next, kept, publish_local, |_, _| {})?),
+            Some(next) => drop(self.enter(next, kept, publish_local, |_, _| {}, true)?),
             None => {
                 let standing = self.generation();
                 if standing != generation {
@@ -793,7 +910,7 @@ impl DocumentManager {
         })
     }
 
-    #[cfg(any(test, feature = "controller"))]
+    #[cfg(test)]
     fn told_unread(dir: &SpecStore, persisted: Persisted) -> Result<Retained, SpecRejected> {
         let applied = dir
             .written(persisted)
@@ -806,7 +923,7 @@ impl DocumentManager {
         })
     }
 
-    #[cfg(any(test, feature = "controller"))]
+    #[cfg(test)]
     fn told(dir: &SpecStore, persisted: Persisted) -> Result<Retained, SpecRejected> {
         let unreadable = |error: std::io::Error| SpecRejected::Unreadable(error.to_string());
         let document = dir.read(persisted).map_err(unreadable)?;
@@ -865,37 +982,6 @@ impl DocumentManager {
             });
         drop(applying);
         Ok(self.enforced(standing, before, written))
-    }
-
-    /// Either `leads` denial returns `None` without entry or count.
-    #[cfg(feature = "controller")]
-    pub(crate) fn audit_unwritten(
-        &self,
-        expected: &str,
-        document: &[u8],
-        format: Format,
-        leads: impl Fn() -> bool,
-        on_standing: impl FnOnce(u64, Digest, Option<audit::Base>),
-    ) -> Result<Option<EnforceOutcome>, EnforceRefused> {
-        let applying = self.applying.lock();
-        if !leads() {
-            return Ok(None);
-        }
-        let world = self.store.snapshot();
-        let standing = guard(world.spec(), expected)?;
-        let before = needs_rows(world.spec().engine());
-        let entered = if applying.is_some() {
-            Err(SpecRejected::SecondSource)
-        } else {
-            let stands = self.stood_under(standing.0)?;
-            self.composing(standing, &stands, document, format)
-                .and_then(|(composed, digest)| {
-                    self.unwritten(standing, composed, digest, &leads, on_standing)
-                })
-        };
-        drop(applying);
-        let entered = entered.transpose();
-        Ok(entered.map(|entered| self.enforced(standing, before, entered)))
     }
 
     fn stood_under(&self, standing: u64) -> Result<(Vec<u8>, Format), EnforceRefused> {
@@ -984,43 +1070,6 @@ impl DocumentManager {
         }
     }
 
-    #[cfg(feature = "controller")]
-    fn unwritten(
-        &self,
-        standing: (u64, Option<Digest>),
-        document: Vec<u8>,
-        composed: Digest,
-        leads: impl FnOnce() -> bool,
-        on_standing: impl FnOnce(u64, Digest, Option<audit::Base>),
-    ) -> Result<Option<Written>, SpecRejected> {
-        let format = Format::Yaml;
-        let Checked {
-            digest,
-            next,
-            audit,
-            ..
-        } = self.pass(standing, &document, format, Line::Audit(composed))?;
-        let Some(next) = next else {
-            return Ok(Some((standing.0, digest, None)));
-        };
-        let generation = next.generation();
-        above(standing.0, generation)?;
-        let after = needs_rows(next.engine());
-        let kept = Held {
-            generation,
-            digest,
-            document,
-            format,
-            applied: SystemTime::now(),
-            audit,
-        };
-        let publish = |store: &MemoryStore, spec| store.apply_admitted(spec, leads);
-        let entered = self.enter(next, kept, publish, |generation, digest| {
-            on_standing(generation, digest, audit);
-        })?;
-        Ok(entered.then_some((generation, digest, Some(after))))
-    }
-
     /// Caller holds `applying` through validation, persistence, publication and listing.
     fn write(
         &self,
@@ -1055,7 +1104,7 @@ impl DocumentManager {
             applied,
             audit,
         };
-        if let Err(stale) = self.enter(next, kept, publish_local, |_, _| {}) {
+        if let Err(stale) = self.enter(next, kept, publish_local, |_, _| {}, true) {
             // Try removal before unlocking because a restart may run a leftover file.
             return Err(match dir.forget() {
                 Ok(()) => stale.into(),
@@ -1140,7 +1189,7 @@ impl DocumentManager {
         })
     }
 
-    #[cfg(any(test, feature = "controller"))]
+    #[cfg(test)]
     pub(crate) fn refused_above_standing(&self) -> u64 {
         let standing = self.generation();
         let refused = self.refused_at_bind.get().map_or(0, |refused| {
@@ -1206,7 +1255,7 @@ impl DocumentManager {
     }
 
     /// `read_at` reads at most one extra byte to detect overflow.
-    #[cfg(feature = "controller")]
+    #[cfg(all(test, feature = "controller"))]
     pub(crate) fn retained(
         &self,
         generation: u64,
@@ -1249,15 +1298,12 @@ impl DocumentManager {
 #[must_use = "the apply lock is let go when the turn drops"]
 pub(crate) struct FollowerTurn<'a> {
     door: &'a DocumentManager,
-    applying: MutexGuard<'a, Option<SpecStore>>,
+    _applying: MutexGuard<'a, Option<SpecStore>>,
+    restored: Option<(u64, bool)>,
 }
 
 #[cfg(feature = "controller")]
 impl FollowerTurn<'_> {
-    pub(crate) fn beside_spec_store(&self) -> bool {
-        self.applying.is_some()
-    }
-
     /// Pass `None` on restore because the whole snapshot shares one position.
     pub(crate) fn enter(
         self,
@@ -1267,13 +1313,63 @@ impl FollowerTurn<'_> {
         on_standing: impl FnOnce(u64, Digest),
     ) -> Result<(), StaleGeneration> {
         let publish = |store: &MemoryStore, spec| {
-            match at {
+            #[cfg(feature = "controller")]
+            let applied = match at {
+                Some(at) => store.follow_generation_deferred(at, spec),
+                None => store.apply_deferred(spec),
+            };
+            #[cfg(not(feature = "controller"))]
+            let applied = match at {
                 Some(at) => store.follow_generation(at, spec),
                 None => store.apply(spec),
-            }
-            .map(|()| true)
+            };
+            applied.map(|()| true)
         };
-        self.door.enter(next, kept, publish, on_standing).map(drop)
+        self.door
+            .enter(next, kept, publish, on_standing, false)
+            .map(drop)
+    }
+
+    pub(crate) fn restore_handed(
+        &mut self,
+        cut: StoreCheckpoint,
+        dropped: Vec<WorkerRow>,
+        next: AppliedSpec,
+        kept: Held,
+        on_standing: impl FnOnce(u64, Digest),
+    ) -> Result<bool, StaleGeneration> {
+        let (generation, digest, format) = (kept.generation, kept.digest, kept.format);
+        let (bytes, previous) = (kept.document.len(), self.door.standing().1);
+        let needs_ring = next.needs().ring;
+        let mut held = self.door.held.lock();
+        let landed = self.door.store.restore_handed(
+            cut,
+            dropped,
+            RestoredSpec::Apply(Box::new(next)),
+            || {
+                *held = Some(kept);
+                on_standing(generation, digest);
+            },
+        )?;
+        drop(held);
+        if landed {
+            self.door
+                .after_entry(previous, generation, digest, format, bytes);
+            self.restored = Some((generation, needs_ring));
+        }
+        Ok(landed)
+    }
+
+    pub(crate) fn finish_restored(self, before_entered: impl FnOnce(bool)) -> bool {
+        let Some((generation, needs_ring)) = self.restored else {
+            return false;
+        };
+        self.door.store.announce_generation(generation);
+        before_entered(needs_ring);
+        if let Some(entered) = &self.door.entered {
+            entered(&self.door.store);
+        }
+        true
     }
 
     pub(crate) fn place(self, at: Position, number: u64) {

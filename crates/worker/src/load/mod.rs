@@ -6,4 +6,5 @@ mod map;
 pub mod metrics_aggregator;
 pub mod monitor;
 pub mod port;
+mod scored;
 pub mod state;

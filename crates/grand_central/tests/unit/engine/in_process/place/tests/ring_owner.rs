@@ -3,7 +3,7 @@ use std::cell::Cell;
 use super::*;
 use crate::engine::records::RECORDS_WRITTEN;
 
-const KEYS: [&str; 6] = ["talk-1", "talk-2", "talk-3", "talk-4", "talk-5", "talk-6"];
+pub(super) const KEYS: [&str; 6] = ["talk-1", "talk-2", "talk-3", "talk-4", "talk-5", "talk-6"];
 
 const ORDER: [usize; 16] = [6, 1, 12, 4, 0, 15, 7, 2, 9, 5, 14, 3, 11, 8, 13, 10];
 
@@ -24,7 +24,11 @@ fn reached(ring: &Lent, key: &str) -> Vec<u32> {
     reached_by(ring, key, 4)
 }
 
-fn named(engine: &'static InProcess, request: &PlaceRequest<'_>, spent: usize) -> Vec<u32> {
+pub(super) fn named(
+    engine: &'static InProcess,
+    request: &PlaceRequest<'_>,
+    spent: usize,
+) -> Vec<u32> {
     let call = Call {
         spent: Cell::new(spent),
         ..Call::default()
@@ -52,7 +56,7 @@ fn a_keyed_requests_first_ask_is_named_its_rings_first_worker_alone() {
     document
         .profiles
         .insert("twin".into(), twin.expect("the preset's profile"));
-    document.bindings[0].shadow = Some(ShadowSpec::Profile("twin".into()));
+    document.bindings[0].compare = Some(ShadowSpec::Profile("twin".into()));
     document.generation = 1;
     let shadowed = hosted(engine_of(&document));
     let (list, ring) = ringed();
@@ -120,7 +124,7 @@ fn a_keyed_request_ends_where_the_rings_walk_ends_behind_a_first_worker_it_canno
     }
 }
 
-fn unfiltered() -> &'static InProcess {
+pub(super) fn unfiltered() -> &'static InProcess {
     let mut document = PolicySpec::preset("consistent_hashing").expect("a built-in preset");
     document.generation = 1;
     for profile in document.profiles.values_mut() {

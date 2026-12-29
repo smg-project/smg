@@ -1,0 +1,75 @@
+shows: A load limit naming request.prompt_tokens and request.max_output_tokens accepts a small request on the shorter-queue worker, diverts oversized prompt and answer requests to a worker with room, refuses a request that fits nowhere with 503, and keeps accepting small requests afterwards.
+
+not_under:
+  - file: not-under-no-request-metrics.yaml
+    why: Without request.prompt_tokens and request.max_output_tokens, worker a stays at 500 under limit 1000 and serves every request instead of diverting or refusing oversized ones.
+
+workers:
+  - name: a
+  - name: b
+
+script:
+  # a holds 500 of 1000 with queue 0; b holds 100 of 1000 with queue 3.
+  - state_load: { worker: a, load: { num_running_reqs: 5, num_waiting_reqs: 0 } }
+  - state_load: { worker: b, load: { num_running_reqs: 1, num_waiting_reqs: 3 } }
+  - until:
+      report_read: { worker: a, running: 5, waiting: 0 }
+  - until:
+      report_read: { worker: b, running: 1, waiting: 3 }
+  # Prime the admission so both workers are counted before asserting per-request verdicts (#11676).
+  - send:
+      as: prime
+      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: hello }] }
+  - until:
+      metric:
+        name: smg_policy_admission_load_limit_workers
+        labels: { admission: token_room }
+        is: 2
+  - until:
+      metric:
+        name: smg_policy_admission_load_limit_use_ratio
+        labels: { admission: token_room }
+        is: 0.3
+  - send:
+      as: short
+      body: { model: mock-model, max_tokens: 10, messages: [{ role: user, content: hello }] }
+  - send: { as: long-prompt, prompt_tokens: 700 }
+  - send:
+      as: long-answer
+      body: { model: mock-model, max_tokens: 600, messages: [{ role: user, content: hello }] }
+  - send: { as: too-big, prompt_tokens: 1100 }
+  - send:
+      as: short-after
+      body: { model: mock-model, max_tokens: 10, messages: [{ role: user, content: hello }] }
+
+expect:
+  - answers:
+      of: prime
+      status: 200
+  - answers:
+      of: short
+      status: 200
+      worker: { a: 1 }
+  - answers:
+      of: long-prompt
+      status: 200
+      worker: { b: 1 }
+  - answers:
+      of: long-answer
+      status: 200
+      worker: { b: 1 }
+  - answers:
+      of: too-big
+      status: 503
+      code: worker_overload_protection_shed
+      headers:
+        retry-after: "1"
+  - answers:
+      of: short-after
+      status: 200
+      worker: { a: 1 }
+  - received: { a: { min: 2, max: 3 }, b: { min: 2, max: 3 } }
+  - metric:
+      name: smg_router_request_body_path_total
+      labels: { path: buffered }
+      is: 6

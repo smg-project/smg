@@ -553,6 +553,27 @@ impl Roles {
         }
         (pos, last_marked_end)
     }
+
+    #[inline(always)]
+    pub(super) fn run_end_marked_ascii(
+        &self,
+        text: &str,
+        mut pos: usize,
+        bit: Bits,
+        marked: Bits,
+    ) -> (usize, Option<usize>) {
+        let mut last_marked_end = None;
+        while let Some((bits, len)) = self.at_by::<true>(text, pos) {
+            if bits & bit == 0 {
+                break;
+            }
+            if bits & marked != 0 {
+                last_marked_end = Some(pos + len);
+            }
+            pos += len;
+        }
+        (pos, last_marked_end)
+    }
 }
 
 #[cfg(test)]

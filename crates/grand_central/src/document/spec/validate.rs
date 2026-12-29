@@ -11,6 +11,7 @@ use self::{
     },
     canary::{canary_by, canary_lacks, canary_sides, check_canary, check_shadow},
     profile::{accounting_of, check_own_rings, check_profile},
+    refusal::{capacity_written_at, BLOCK_WITH_NO_ANSWER},
     sessions::{check_issued_id, check_session_rules, check_sessions, session_rule},
 };
 use super::{
@@ -35,10 +36,7 @@ use crate::{
         },
         view::MAX_LOAD_REPORT_AGE_MS,
     },
-    load::{
-        load_report_reader::LoadReportReader,
-        signals::{column_named, SignalColumn},
-    },
+    load::signals::{column_named, SignalColumn},
     stages::{
         cost_terms::{signal_named, CostTerm},
         registry::{Callers, PluginHold, StageKind, StageRegistry},
@@ -47,6 +45,7 @@ use crate::{
 
 mod admission;
 mod canary;
+mod copies;
 #[cfg(feature = "in-process")]
 mod load_limits;
 mod overload;
@@ -136,9 +135,7 @@ fn check_header_outside(
     stock: &[&str],
     denied: &[&str],
 ) -> Result<(), SpecError> {
-    let token =
-        |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit() || b"!#$%&'*+-.^_`|~".contains(&b);
-    if name.is_empty() || !name.bytes().all(token) {
+    if !super::RefusalSpec::is_header_name(name) {
         return Err(SpecError::BadField {
             path,
             value: name.to_string(),
@@ -187,12 +184,6 @@ fn check_view(view: &ViewSpec, denied: &[&str]) -> Result<(), SpecError> {
         check_priority(&view.priority)?;
     }
     at.nonzero("block_size", view.block_size)?;
-    at.number(
-        "max_report_age_ms",
-        view.max_report_age_ms,
-        |ms| (1..=u64::from(MAX_LOAD_REPORT_AGE_MS)).contains(&ms),
-        "a whole number from 1 to 3599999",
-    )?;
     if view.boundaries.first() == Some(&0) {
         return Err(SpecError::BadField {
             path: "view.boundaries[0]".to_string(),
@@ -312,6 +303,14 @@ fn check_index(index: &BTreeMap<String, IndexSpec>, view: &ViewSpec) -> Result<(
             return Err(SpecError::HashIndexNeedsBoundaries {
                 model: model.clone(),
             });
+        }
+        if let Some(reads) = &spec.peer_reads {
+            if reads.min_tokens == 0 {
+                return Err(at().bad("peer_reads.min_tokens", 0, "above zero"));
+            }
+            if reads.domain_label.as_deref() == Some("") {
+                return Err(at().bad("peer_reads.domain_label", "", "a label's key"));
+            }
         }
     }
     match overlap(index.keys()) {
@@ -614,7 +613,6 @@ fn check_plugins<'a>(
 #[derive(Clone, Copy)]
 struct StageInputs<'a> {
     catalog: &'a StageRegistry,
-    reports: LoadReportReader,
     signals: &'a [SignalColumn],
     plugins: &'a BTreeMap<&'a str, NamedHold>,
 }
@@ -668,7 +666,7 @@ fn check_header_match(
     })
 }
 
-fn header_place(view: &ViewSpec, name: &str) -> Option<u8> {
+pub(super) fn header_place(view: &ViewSpec, name: &str) -> Option<u8> {
     let mut listed = view.headers.iter().zip(0..=u8::MAX);
     listed.find_map(|(listed, place)| (listed.as_str() == name).then_some(place))
 }
@@ -717,7 +715,7 @@ fn check_matcher(
     }
     if let Some(uncached) = &m.uncached_tokens {
         check_bounds(uncached, &at.sub("uncached_tokens"))?;
-        if cx.stated.estimates_under(b.plan.unwrap_or_default()) {
+        if cx.stated.estimates {
             let least = uncached.min.unwrap_or(0);
             asked.uncached = Some((least, uncached.max.unwrap_or(u32::MAX)));
         } else {
@@ -766,7 +764,6 @@ fn labels_lack(holds: bool) -> Option<&'static str> {
 struct Stated {
     tenants: bool,
     estimates: bool,
-    by_frames: bool,
 }
 
 impl Stated {
@@ -774,12 +771,7 @@ impl Stated {
         Self {
             tenants: catalog.states_tenants(),
             estimates: catalog.estimates_uncached_tokens(),
-            by_frames: catalog.states_places_by_frames(),
         }
-    }
-
-    fn estimates_under(self, plan: PlanName) -> bool {
-        self.estimates && (!self.by_frames || plan == PlanName::Single)
     }
 }
 
@@ -828,14 +820,13 @@ fn matches_requests(bindings: &[BindingSpec], stated: Stated) -> bool {
 }
 
 fn matches_estimate(binding: &BindingSpec, stated: Stated) -> bool {
-    let plan = binding.plan.unwrap_or_default();
-    stated.estimates_under(plan) && binding.matcher.uncached_tokens.is_some()
+    stated.estimates && binding.matcher.uncached_tokens.is_some()
 }
 
 const SHADOW_BESIDE_A_REQUEST_MATCH: &str =
-    "a shadow in a document that matches by a fact of the request";
+    "a compare profile in a document that matches by a fact of the request";
 const SHADOW_HOLDERS_BESIDE_A_REQUEST_MATCH: &str =
-    "a shadow that reads who holds a prompt in a document that matches by a fact of the request";
+    "a compare profile that reads who holds a prompt in a document that matches by a fact of the request";
 const SECOND_RING_BESIDE_A_REQUEST_MATCH: &str =
     "a second profile that reads a hash ring in a document that matches by a fact of the request";
 const SECOND_RING_RULE_BESIDE_A_REQUEST_MATCH: &str =
@@ -857,16 +848,16 @@ impl UnderAPlan {
         holders: None,
         ring: "a pair's side whose profile reads a hash ring on a binding that names a canary in a document that matches by a fact of the request",
         ring_rule: "a pair's side whose profile reads a hash ring by another rule than its other side's in a document that matches by a fact of the request",
-        shadow_holders: "a pair's side whose shadow reads who holds a prompt in a document that matches by a fact of the request",
-        shadow_ring: "a pair's side whose shadow reads a hash ring in a document that matches by a fact of the request",
+        shadow_holders: "a pair's side whose compare profile reads who holds a prompt in a document that matches by a fact of the request",
+        shadow_ring: "a pair's side whose compare profile reads a hash ring in a document that matches by a fact of the request",
         overload: "an overload block chosen by a fact of the request under the pd-pair plan",
     };
     const EPD: Self = Self {
         holders: Some("a side of the epd plan whose profile reads who holds a prompt in a document that matches by a fact of the request"),
         ring: "a side of the epd plan whose profile reads a hash ring on a binding that names a canary in a document that matches by a fact of the request",
         ring_rule: "a side of the epd plan whose profile reads a hash ring by another rule than another side's in a document that matches by a fact of the request",
-        shadow_holders: "a side of the epd plan whose shadow reads who holds a prompt in a document that matches by a fact of the request",
-        shadow_ring: "a side of the epd plan whose shadow reads a hash ring in a document that matches by a fact of the request",
+        shadow_holders: "a side of the epd plan whose compare profile reads who holds a prompt in a document that matches by a fact of the request",
+        shadow_ring: "a side of the epd plan whose compare profile reads a hash ring in a document that matches by a fact of the request",
         overload: "an overload block chosen by a fact of the request under the epd plan",
     };
 
@@ -896,7 +887,7 @@ fn note_beside_request_match(
         let named = place.and_then(|place| cx.holders.get(usize::from(place)));
         named.is_some_and(Option::is_some)
     };
-    let shadow = b.shadow.as_ref().and_then(|shadow| match (under, shadow) {
+    let shadow = b.compare.as_ref().and_then(|shadow| match (under, shadow) {
         (Some(_), _) => None,
         (None, ShadowSpec::Profile(name)) => {
             holds(name).then_some(SHADOW_HOLDERS_BESIDE_A_REQUEST_MATCH)
@@ -904,7 +895,7 @@ fn note_beside_request_match(
         (None, ShadowSpec::Sides(_)) => Some(SHADOW_BESIDE_A_REQUEST_MATCH),
     });
     if let Some(what) = shadow {
-        deferred.note(at.field("shadow"), what);
+        deferred.note(at.field("compare"), what);
     }
     let Some(under) = under else {
         return;
@@ -933,7 +924,7 @@ fn note_beside_request_match(
             deferred.note(at.sub("profile").field(side), what);
         }
     }
-    let shadows = match &b.shadow {
+    let shadows = match &b.compare {
         Some(ShadowSpec::Sides(sides)) => Some(sides),
         _ => None,
     };
@@ -944,7 +935,7 @@ fn note_beside_request_match(
             rings(profile).then_some(under.shadow_ring)
         };
         if let Some(what) = lacks {
-            deferred.note(at.sub("shadow").field(side), what);
+            deferred.note(at.sub("compare").field(side), what);
         }
     }
     for (side, profile) in b.canary.iter().flat_map(|canary| canary.profile.sides()) {
@@ -982,7 +973,7 @@ impl<'a> Reached<'a> {
 fn own_names(binding: &BindingSpec) -> Vec<&str> {
     let own = binding.profile.iter().flat_map(ProfileNames::names);
     let mut names: Vec<&str> = own.collect();
-    match &binding.shadow {
+    match &binding.compare {
         Some(ShadowSpec::Profile(name)) => names.push(name),
         Some(ShadowSpec::Sides(sides)) => names.extend(sides.values().map(String::as_str)),
         None => {}
@@ -1154,8 +1145,6 @@ fn check_keys_alike(document: &PolicySpec, beside: &BesideAPair<'_>) -> Result<(
 const KEY_BY_ESTIMATE: &str = "a key chosen by a request's estimated uncached tokens";
 const RING_BY_ESTIMATE: &str =
     "a reading of a hash ring chosen by a request's estimated uncached tokens";
-const NAME_BESIDE_AN_ESTIMATE: &str =
-    "a profile that a request names where its estimated uncached tokens choose its binding";
 
 fn check_estimated_alike(
     document: &PolicySpec,
@@ -1163,44 +1152,55 @@ fn check_estimated_alike(
     beside: &BesideAPair<'_>,
     asked: &[RequestMatch],
     rings: &[Option<RingRead>],
+    overriding: bool,
 ) -> Result<(), SpecError> {
     let specs = &document.bindings;
-    let named = |at: usize, binding: &BindingSpec| {
-        let allowed = binding.profile_override == Override::Allowed;
-        allowed.then(|| SpecError::NotInBuild {
-            path: format!("bindings[{at}].override"),
-            what: NAME_BESIDE_AN_ESTIMATE,
-        })
-    };
     let ring = |name: &str| {
-        let place = positions.get(name).copied();
-        place.and_then(|place| rings.get(usize::from(place))?.as_ref())
+        let place = positions.get(name).copied()?;
+        Some((place, rings.get(usize::from(place))?.as_ref()?))
+    };
+    let binding_ring = |b: &BindingSpec| {
+        let p = b.profile.as_ref()?;
+        p.one()
+            .and_then(ring)
+            .or_else(|| p.of("prefill").and_then(ring))
+            .or_else(|| p.of("decode").and_then(ring))
+    };
+    let encode_ring = |b: &BindingSpec| b.profile.as_ref()?.of("encode").and_then(ring);
+    let rings_alike = |a: Option<(u16, &RingRead)>, b: Option<(u16, &RingRead)>| {
+        matches!((a, b), (None, None))
+            || matches!((a, b), (Some((i, r1)), Some((j, r2))) if i == j || r1.alike(r2))
+    };
+    let canary_ring = |b: &BindingSpec| {
+        let name = (!overriding).then(|| b.canary.as_ref()?.profile.one())??;
+        let second = ring(name)?;
+        (*second.1 != RingRead::Apart && !rings_alike(binding_ring(b), Some(second)))
+            .then_some(second)
     };
     let mut sources = BindingSources::of(document);
     for (first, earlier) in specs.iter().enumerate() {
         let Some((_, most)) = asked.get(first).and_then(|asks| asks.uncached) else {
             continue;
         };
-        if let Some(refused) = named(first, earlier) {
-            return Err(refused);
-        }
         let own = sources.of_binding(earlier);
+        let (first_ring, first_encode) = (binding_ring(earlier), encode_ring(earlier));
+        let first_canary = canary_ring(earlier);
         if most != u32::MAX && beside.leaves_to_none(first) {
-            let reads_ring = |name: &str| ring(name).is_some();
-            let key = own.as_ref().map(|_| match document.view.routing_key {
-                Some(_) => "view.routing_key".to_owned(),
-                None => format!("bindings[{first}].sessions"),
-            });
-            check_estimated_alone(first, earlier, key, reads_ring)?;
+            let key = own.as_ref().map(|_| "view.routing_key".to_owned());
+            check_estimated_alone(first, key, first_ring.is_some() || first_encode.is_some())?;
+            if first_canary.is_some() {
+                let path = format!("bindings[{first}].canary.profile");
+                return Err(SpecError::NotInBuild {
+                    path,
+                    what: RING_BY_ESTIMATE,
+                });
+            }
         }
         let last = beside.reach_of_a_request(first).min(specs.len() - 1);
         let behind = specs.iter().enumerate().take(last + 1).skip(first + 1);
         for (second, later) in behind {
             if !beside.share_a_request(first, second) {
                 continue;
-            }
-            if let Some(refused) = named(second, later) {
-                return Err(refused);
             }
             let at = At::new(format!("bindings[{second}]"));
             let differs = |path, what| {
@@ -1210,16 +1210,18 @@ fn check_estimated_alike(
             if own != sources.of_binding(later) {
                 return differs(at.field("sessions"), KEY_BY_ESTIMATE);
             }
-            let (Some(one), Some(other)) = (own_profile(earlier), own_profile(later)) else {
-                continue;
-            };
-            let alike = match (ring(one), ring(other)) {
-                (None, None) => true,
-                (Some(one), Some(other)) => one.alike(other),
-                _ => false,
-            };
-            if one != other && !alike {
+            if !rings_alike(first_ring, binding_ring(later))
+                || !rings_alike(first_encode, encode_ring(later))
+            {
                 return differs(at.field("profile"), RING_BY_ESTIMATE);
+            }
+            if !rings_alike(first_canary, canary_ring(later)) {
+                let field = if later.canary.is_some() {
+                    "canary.profile"
+                } else {
+                    "profile"
+                };
+                return differs(at.field(field), RING_BY_ESTIMATE);
             }
         }
     }
@@ -1228,19 +1230,18 @@ fn check_estimated_alike(
 
 fn check_estimated_alone(
     first: usize,
-    binding: &BindingSpec,
     key: Option<String>,
-    reads_ring: impl Fn(&str) -> bool,
+    reads_ring: bool,
 ) -> Result<(), SpecError> {
     let at = At::new(format!("bindings[{first}]"));
     let lost = |path, what| Err(SpecError::NotInBuild { path, what });
     if let Some(path) = key {
         return lost(path, KEY_BY_ESTIMATE);
     }
-    match own_profile(binding) {
-        Some(name) if reads_ring(name) => lost(at.field("profile"), RING_BY_ESTIMATE),
-        _ => Ok(()),
+    if reads_ring {
+        return lost(at.field("profile"), RING_BY_ESTIMATE);
     }
+    Ok(())
 }
 
 const TARGET_BY_ESTIMATE: &str = "a target source chosen by a request's estimated uncached tokens";
@@ -1250,24 +1251,112 @@ fn target_of(view: &ViewSpec) -> Option<usize> {
     sources.iter().position(|source| source.target)
 }
 
-fn reads_number(binding: &Binding, plain: &[bool]) -> bool {
-    let is_plain = |profile: u16| plain.get(usize::from(profile)).copied().unwrap_or(false);
+enum TargetRead<'a> {
+    No,
+    Every,
+    Tenants(Vec<&'a str>),
+    Header(&'a str, Vec<&'a str>),
+}
+
+type Side<'a> = (&'a super::Match, Option<&'a HeaderAsked>);
+
+/// True when `found` reads the number for every request `given` reads it for, among the requests
+/// that both bindings' `header` and `tenant` matches admit. In the closures, a `None` given side
+/// reads every request, and a `None` found side reads none.
+fn target_covered(given: &TargetRead<'_>, found: &TargetRead<'_>, pair: [Side<'_>; 2]) -> bool {
+    let has = |s: &[&str], v: &str| s.binary_search(&v).is_ok();
+    let ten = pair[0].0.tenant.as_ref().or(pair[1].0.tenant.as_ref());
+    let tenants = |[g, f]: [Option<&[&str]>; 2]| match ten {
+        Some(t) => !g.is_none_or(|g| has(g, t)) || f.is_some_and(|f| has(f, t)),
+        None => g.zip(f).is_some_and(|(g, f)| g.iter().all(|v| has(f, v))),
+    };
+    let headers = |name: &str, [g, f]: [Option<&[&str]>; 2]| {
+        let [h0, h1] = pair.map(|(m, a)| m.header.as_ref().filter(|h| h.name == name).and(a));
+        let [b0, b1] = [h0, h1].map(|h| h.map(HeaderAsked::values).filter(|v| !v.is_empty()));
+        if let Some((base, other)) = match (b0, b1) {
+            (Some(a), Some(b)) if a.len() > b.len() => Some((b, Some(a))),
+            (Some(a), b) | (b, Some(a)) => Some((a, b)),
+            (None, None) => None,
+        } {
+            let ok = |s: Option<&[&str]>, v: &str| s.is_none_or(|s| s.is_empty() || has(s, v));
+            let mut vals = base
+                .iter()
+                .filter(|v| other.is_none_or(|o| o.binary_search(v).is_ok()));
+            return vals.all(|v| !ok(g, v) || (f.is_some() && ok(f, v)));
+        }
+        match (g, f) {
+            (_, Some([])) => h0.is_some() || h1.is_some() || g.is_some(),
+            (Some(g), Some(f)) => !g.is_empty() && g.iter().all(|v| has(f, v)),
+            _ => false,
+        }
+    };
+    use TargetRead as R;
+    let one = |r: &R<'_>, w: bool| match r {
+        R::Tenants(t) => tenants([(!w).then_some(t.as_slice()), w.then_some(t.as_slice())]),
+        R::Header(n, v) => headers(n, [(!w).then_some(v.as_slice()), w.then_some(v.as_slice())]),
+        _ => false,
+    };
+    match (given, found) {
+        (R::No, _) | (_, R::Every) => true,
+        (R::Tenants(g), R::Tenants(f)) => tenants([Some(g), Some(f)]),
+        (R::Header(a, g), R::Header(b, f)) if a == b => headers(a, [Some(g), Some(f)]),
+        (g, f) => one(g, false) || one(f, true),
+    }
+}
+
+fn reads_number<'a>(
+    binding: &Binding,
+    spec: &'a BindingSpec,
+    positions: &BTreeMap<&str, u16>,
+    plain: &[bool],
+) -> TargetRead<'a> {
+    let is_plain = |p: u16| plain.get(usize::from(p)).copied().unwrap_or(false);
     let decode = binding
         .decode_profile
         .filter(|_| binding.plan != Plan::Single);
-    is_plain(binding.profile) || decode.is_some_and(is_plain)
+    if is_plain(binding.profile) || decode.is_some_and(is_plain) {
+        return TargetRead::Every;
+    }
+    let named = |n: &str| positions.get(n).copied().is_some_and(is_plain);
+    let Some(c) = spec
+        .canary
+        .as_ref()
+        .filter(|c| binding.plan == Plan::Single && c.profile.one().is_some_and(named))
+    else {
+        return TargetRead::No;
+    };
+    let sorted = |vals: &'a [String]| {
+        let mut out: Vec<&str> = vals.iter().map(String::as_str).collect();
+        out.sort_unstable();
+        out
+    };
+    match (&c.header, c.tenants.as_slice()) {
+        (Some(header), _) => TargetRead::Header(&header.name, sorted(&header.values)),
+        (None, []) => TargetRead::Every,
+        (None, tenants) => TargetRead::Tenants(sorted(tenants)),
+    }
 }
 
-fn check_estimated_targets(
+fn check_estimated_targets<'a>(
     document: &PolicySpec,
     beside: &BesideAPair<'_>,
     asked: &[RequestMatch],
-    reads: impl Fn(usize) -> bool,
+    override_at: Option<usize>,
+    reads: impl Fn(usize) -> TargetRead<'a>,
 ) -> Result<(), SpecError> {
     let Some(source) = target_of(&document.view) else {
         return Ok(());
     };
-    let unfound = |given: usize, found: Option<usize>| reads(given) && !found.is_some_and(&reads);
+    let mut cache = Vec::new();
+    cache.resize_with(document.bindings.len(), std::cell::OnceCell::new);
+    let read = |i: usize| cache[i].get_or_init(|| reads(i));
+    let unfound = |given: usize, found: Option<usize>| {
+        let side = |i: usize| (&document.bindings[i].matcher, asked[i].header.as_ref());
+        let first = side(given);
+        let pair = [first, found.map_or((first.0, None), side)];
+        override_at.is_none_or(|at| at == given)
+            && !target_covered(read(given), found.map_or(&TargetRead::No, read), pair)
+    };
     let refused = || SpecError::NotInBuild {
         path: format!("view.routing_key.sources[{source}].target"),
         what: TARGET_BY_ESTIMATE,
@@ -1295,16 +1384,12 @@ fn check_estimated_targets(
                     .get(second)
                     .is_some_and(|later| !own.apart_from(later))
             };
-            if ends.iter().any(lost) && beside.share_a_request(first, second) && meet() {
+            if beside.share_a_request(first, second) && meet() && ends.iter().any(lost) {
                 return Err(refused());
             }
         }
     }
     Ok(())
-}
-
-fn own_profile(b: &BindingSpec) -> Option<&str> {
-    b.profile.as_ref().and_then(ProfileNames::one)
 }
 
 /// One set of thresholds stands for each worker, its registration's own over its program's default,
@@ -1405,7 +1490,7 @@ fn check_routing_key(block: &RoutingKeySpec, denied: &[&str], at: &At) -> Result
 }
 
 const EVERY_REQUEST_BESIDE_A_SHADOW: &str =
-    "under 100 beside a shadow: the canary would decide every request and the shadow none";
+    "under 100 beside `compare`: the canary would decide every request and the compare profile none";
 
 fn check_binding_rules(
     b: &BindingSpec,
@@ -1421,9 +1506,8 @@ fn check_binding_rules(
             let reason = "a rule the document lists under `sessions`";
             return Err(at.bad("sessions", format!("{name:?}"), reason));
         };
-        check_sessions(sessions, name, cx.view, cx.index)?;
+        let routing_key = check_sessions(name, cx.view, at)?;
         if sessions.issue_session_id {
-            let routing_key = cx.view.routing_key.as_ref();
             let issued =
                 check_issued_id(sessions, name, cx.index, cx.issues_session_ids, routing_key);
             if let Some((path, what)) = issued? {
@@ -1432,14 +1516,14 @@ fn check_binding_rules(
         }
     }
     let plan = b.plan.unwrap_or_default();
-    let shadow = match &b.shadow {
+    let shadow = match &b.compare {
         Some(shadow) => check_shadow(shadow, plan, cx.profiles, cx.live_profiles, at)?,
         None => [None; 2],
     };
     if let Some(canary) = &b.canary {
         let at = at.sub("canary");
         check_canary(canary, plan, cx.index, cx.profiles, cx.view, cx.denied, &at)?;
-        if b.shadow.is_some() && canary.percent == Some(100) {
+        if b.compare.is_some() && canary.percent == Some(100) {
             return Err(at.bad("percent", 100, EVERY_REQUEST_BESIDE_A_SHADOW));
         }
         let lacks = canary_lacks(
@@ -1595,6 +1679,13 @@ const BY_RULE_ON_A_SIDE_LEFT_OUT: &str =
     "a picker that places by the sessions rule on a side the rule's `sides` leaves out";
 
 impl PolicySpec {
+    /// Predicate for whether any binding can reach a profile name, directly, as a shadow or
+    /// canary, or through `override: allowed`; an empty bindings list reaches every profile.
+    pub fn reached_profiles(&self) -> impl Fn(&str) -> bool + '_ {
+        let reached = (!self.bindings.is_empty()).then(|| Reached::by(&self.bindings));
+        move |name| reached.as_ref().is_none_or(|r| r.takes(name))
+    }
+
     /// Validate the document and build the engine; the needs summary comes with it.
     pub fn validate(&self) -> Result<Engine, SpecError> {
         self.validate_with(&[])
@@ -1663,10 +1754,18 @@ impl PolicySpec {
         let plugins = check_plugins(&self.plugins, &self.profiles, catalog)?;
         let signal_columns = resolve_signals(&self.signals);
         let mut deferred = Deferred::default();
+        let reads = self.index.iter().find(|(_, at)| at.peer_reads.is_some());
+        if let Some((model, _)) = reads.filter(|_| !catalog.names_peers()) {
+            deferred.note(format!("index.{model}.peer_reads"), "naming a peer");
+        }
+        copies::check_shadows(self, catalog.sends_copies(), &mut deferred)?;
         let mut depth = HashDepths::default();
         let mut needs = Needs::default();
-        let mut build = Engine::builder(self.view.max_report_age_ms, catalog.own);
-        let has_shadows = self.bindings.iter().any(|binding| binding.shadow.is_some());
+        let mut build = Engine::builder(catalog.own);
+        let has_shadows = self
+            .bindings
+            .iter()
+            .any(|binding| binding.compare.is_some());
         let stated = Stated::by(catalog);
         let matches_requests = matches_requests(&self.bindings, stated);
         // Noted by name: the built vector lines up with the document's
@@ -1676,23 +1775,30 @@ impl PolicySpec {
         let mut accounted = Vec::new();
         let from = StageInputs {
             catalog,
-            reports: LoadReportReader::new(build.max_report_age_ms()),
             signals: &signal_columns,
             plugins: &plugins,
         };
         let mut holders = Vec::new();
         let mut rings = Vec::new();
         let mut plain = Vec::new();
-        let reached = matches_requests.then(|| Reached::by(&self.bindings));
+        let mut reached = matches_requests.then(|| Reached::by(&self.bindings));
         let (mut ring_ahead, mut lone_ahead) = (false, false);
+        // Override variants displace a binding's profile, and the copies' document leaves the
+        // admissions out, after the base document checked the sent timing.
+        let override_at = match &purpose {
+            BuildFor::Override(at) => Some(*at),
+            _ => None,
+        };
+        let overriding = override_at.is_some();
+        let sent_checked = overriding || self.for_copies;
         for (name, profile) in &self.profiles {
-            let (built, by_key, asked) = check_profile(
+            let (built, by_key, asked, sizes_sends) = check_profile(
                 name,
                 profile,
                 &self.view,
                 from,
                 &mut depth,
-                load_limit_reads_sent(self, name),
+                sent_checked || load_limit_reads_sent(self, name),
                 |settings| build.sent_under(settings),
             )?;
             let within = accounting_of(profile);
@@ -1724,21 +1830,30 @@ impl PolicySpec {
             if within != 0 {
                 accounted.push((build.len(), within));
             }
-            build.push(built, asked);
+            build.push(built, asked, sizes_sends);
         }
         let host = Host {
             holds_requests: catalog.holds_requests(),
             states_tenants: stated.tenants,
             sizes_by_estimate: cfg!(feature = "in-process"),
-            asks_by_frames: catalog.states_places_by_frames(),
             answers_refusal_blocks: catalog.answers_refusal_blocks(),
             counts_worker_load: catalog.counts_worker_load(),
         };
         check_admissions(self, &signal_columns, host, &mut deferred)?;
+        if !host.answers_refusal_blocks {
+            let b = &self.bindings;
+            for (name, profile) in &self.profiles {
+                if let Some(path) = capacity_written_at(profile, name) {
+                    if b.is_empty() || reached.get_or_insert_with(|| Reached::by(b)).takes(name) {
+                        deferred.note(path, BLOCK_WITH_NO_ANSWER);
+                    }
+                }
+            }
+        }
         check_tenants(self, stated.tenants, &mut deferred)?;
         check_tenants_listed(self)?;
         // The sticky rules, each by its own shape, ahead of the bindings that name them.
-        check_session_rules(&self.sessions, &self.view, denied_headers)?;
+        check_session_rules(&self.sessions)?;
         // A binding addresses its profile by position in the built vector, which holds every
         // profile only once the deferred check has passed; the bound keeps the position in a u16.
         let mut positions: BTreeMap<&str, u16> = BTreeMap::new();
@@ -1755,11 +1870,6 @@ impl PolicySpec {
             let share = load_limits::HostShare::of(catalog.reads_share(), catalog.states_hosts());
             load_limits::admitted_of(self, &signal_columns, sent, share, &mut deferred)?
         };
-        #[cfg(feature = "in-process")]
-        if let Some((loads, sizes)) = admitted.as_ref().map(|admitted| admitted.needs()) {
-            needs.loads |= loads;
-            needs.prompt_size |= sizes;
-        }
         let mut bindings = Vec::with_capacity(self.bindings.len());
         let mut live_profiles = BTreeSet::new();
         if has_shadows {
@@ -1838,11 +1948,8 @@ impl PolicySpec {
                 let second = || second_ring_of(self, &positions, &beside, &rings);
                 rings_apart = by_request && second().is_some();
             }
-            let reads = |at: usize| {
-                let binding = bindings.get(at);
-                binding.is_some_and(|binding| reads_number(binding, &plain))
-            };
-            check_estimated_targets(self, &beside, &asked, reads)?;
+            let reads = |i| reads_number(&bindings[i], &self.bindings[i], &positions, &plain);
+            check_estimated_targets(self, &beside, &asked, override_at, reads)?;
             // The ring profiles are checked ahead of the rules below; a host that states the
             // deciding profile's places is not asked here.
             if !by_request {
@@ -1859,7 +1966,7 @@ impl PolicySpec {
                 check_keys_alike(self, &beside)?;
             }
             if catalog.states_places_by_frames() {
-                check_estimated_alike(self, &positions, &beside, &asked, &rings)?;
+                check_estimated_alike(self, &positions, &beside, &asked, &rings, overriding)?;
             }
         }
         check_admissions_alike(
@@ -1885,15 +1992,11 @@ impl PolicySpec {
         needs.headers |= !self.view.headers.is_empty();
         let mut engine = Engine::built(build, bindings, self.generation, needs);
         #[cfg(feature = "in-process")]
-        if let Some(admitted) = admitted {
-            engine.admit(admitted);
-        }
-        #[cfg(feature = "in-process")]
         {
             let states = self.tenants.values().any(|tenant| tenant.states_priority());
             let states = states || !self.view.priority.is_default();
             let matched = |binding: &BindingSpec| binding.matcher.priority.is_some();
-            let holds = engine.admitted().is_some_and(|on| {
+            let holds = admitted.as_ref().is_some_and(|on| {
                 on.queues_requests()
                     || (on.has_load_limits()
                         && (uses_added_stage(&self.profiles) || catalog.asks_controller()))
@@ -1934,6 +2037,10 @@ impl PolicySpec {
             engine.match_requests(asked);
         }
         #[cfg(feature = "in-process")]
+        if let Some(admitted) = admitted {
+            engine.admit(admitted);
+        }
+        #[cfg(feature = "in-process")]
         {
             if decodes_apart[0] {
                 engine.decode_by_request();
@@ -1950,7 +2057,7 @@ impl PolicySpec {
                 engine.hold_to_labels(at, mask);
             }
         }
-        let places_apart = !catalog.states_places_by_frames() && states_deciding_places(catalog);
+        let places_apart = states_deciding_places(catalog);
         for (at, binding) in self.bindings.iter().enumerate() {
             let Some(canary) = &binding.canary else {
                 continue;

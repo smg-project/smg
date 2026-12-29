@@ -354,7 +354,9 @@ async fn an_answers_guard_follows_the_key_its_hosts_engine_read_by_the_two_halve
     ruled.generation = 2;
     ruled.plans.pd_pair.decode = DecodePick::AfterPrefill;
     ruled.view.headers = vec!["x-talk".to_owned()];
-    let rule = serde_json::from_str(r#"{"sticky_header":"x-talk"}"#).expect("a sessions rule");
+    ruled.view.routing_key =
+        Some(serde_json::from_str(r#"{"sources":[{"header":"x-talk"}]}"#).expect("a routing key"));
+    let rule = serde_json::from_str("{}").expect("a sessions rule");
     ruled.sessions.insert("sticky".to_owned(), rule);
     for binding in &mut ruled.bindings {
         binding.sessions = Some("sticky".to_owned());
@@ -409,9 +411,10 @@ async fn a_decode_taken_by_the_two_halves_is_read_without_the_request_under_its_
 
     document.generation = 2;
     document.view.headers = vec!["x-talk".to_owned()];
+    document.view.routing_key =
+        Some(serde_json::from_str(r#"{"sources":[{"header":"x-talk"}]}"#).expect("a routing key"));
     // Counting this request against its own pin would reach the cap of two and move the decode.
-    let rule = serde_json::from_str(r#"{"sticky_header":"x-talk","inflight_cap":2}"#)
-        .expect("a sessions rule");
+    let rule = serde_json::from_str(r#"{"inflight_cap":2}"#).expect("a sessions rule");
     document.sessions.insert("sticky".to_owned(), rule);
     for binding in &mut document.bindings {
         binding.sessions = Some("sticky".to_owned());

@@ -4,13 +4,15 @@ use super::{
     binding_labels::{debug_assert_held, debug_assert_sides_held},
     carries_a_column, classed, counts_no_place, filter, keeps_its_first, live_sides,
     number_not_counted, places, reason_of, rows_not_written, run_pair_side, run_profile_joined,
-    run_side, shed, target_missed, undecided, vetoed, written, AllVetoed, Count, Engine, Filter,
-    Half, PairPools, Scratch, Set, ShedOver, UNWRITTEN_ROOM,
+    run_side, shed, target_missed, undecided, vetoed, written, AllVetoed, AscendingMask, Count,
+    Engine, Entry, Filter, Half, PairPools, PairTable, Planned, Scratch, Set, ShedOver,
+    UNWRITTEN_ROOM,
 };
 #[cfg(feature = "in-process")]
 use super::{
-    pair_classes::PartnerClasses, run_side_drawn_written, DrawnPair, DrawnSide, Marks, PairDrawn,
-    PairFallback, RefusedPlaces, RowTests, WRITTEN_PAIR_FROM,
+    fold_survivors, pair_classes::PartnerClasses, run_side_drawn_written, score_survivors,
+    single_emptied, Buffers, DrawnPair, DrawnSide, Marks, PairDrawn, PairFallback, RefusedPlaces,
+    RowTests, WRITTEN_PAIR_FROM,
 };
 #[cfg(feature = "in-process")]
 use crate::{engine::view::Phase, Draw};
@@ -51,12 +53,265 @@ pub(crate) fn prefill_row(
     prefills.iter().find(|row| row.id == id)
 }
 
+#[cfg(feature = "in-process")]
+mod kept {
+    use std::cell::Cell;
+
+    use super::*;
+
+    #[inline]
+    pub(in crate::engine::framework) fn prefill_classes_key(classes: &[u32]) -> u32 {
+        if classes.is_empty() {
+            return 0;
+        }
+        classes
+            .iter()
+            .fold(0x811c_9dc5_u32, |h, &v| (h ^ v).wrapping_mul(0x0100_0193))
+            .max(1)
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(in crate::engine::framework) fn prefill_set_key(
+        classes: &[u32],
+        places: Option<&[u32]>,
+        rows: usize,
+    ) -> u32 {
+        let key = prefill_classes_key(classes);
+        let Some(places) = places
+            .filter(|p| key != 0 && !(p.len() == rows && p.iter().copied().eq(0..rows as u32)))
+        else {
+            return key;
+        };
+        (key ^ prefill_classes_key(places).rotate_left(13))
+            .wrapping_mul(0x0100_0193)
+            .max(1)
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) struct PrefillOrigin {
+        pub(crate) profile: u16,
+        pub(crate) set_key: u32,
+    }
+
+    /// Decode profile and partner-list selection of a pick that consumed a normal decode turn.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) struct DecodeOrigin {
+        pub(crate) profile: u16,
+        pub(crate) among_first: bool,
+    }
+
+    /// Normal decode turn lent across one retry ask of the same placing call.
+    #[cfg(test)]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) struct DecodeTurn {
+        pub(crate) place: u32,
+        pub(crate) profile: u16,
+        pub(crate) partners_id: u32,
+    }
+
+    pub(crate) type PairTurns = (Option<PrefillOrigin>, Option<DecodeOrigin>);
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) struct KeptTurn {
+        pub(crate) prefill: bool,
+        pub(crate) place: u32,
+        pub(crate) profile: u16,
+        pub(crate) key: u32,
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) enum LeftTurn {
+        Prefill(u32, PrefillOrigin),
+        Decode((u32, u32), DecodeOrigin),
+    }
+
+    thread_local! {
+        static LEFT: Cell<Option<LeftTurn>> = const { Cell::new(None) };
+        static LOST: Cell<Option<(KeptTurn, *const [WorkerId])>> = const { Cell::new(None) };
+    }
+
+    /// Restores the outer call's lent turn when dropped.
+    pub(crate) struct Lent(Option<(KeptTurn, *const [WorkerId])>);
+
+    impl Lent {
+        pub(crate) fn leave(lost: Option<LeftTurn>) {
+            LEFT.set(lost);
+        }
+
+        pub(crate) fn left() -> Option<LeftTurn> {
+            LEFT.take()
+        }
+
+        #[cfg(test)]
+        pub(crate) fn of(turn: Option<DecodeTurn>, missed: &[WorkerId]) -> Self {
+            let kept = turn.map(|t| KeptTurn {
+                prefill: false,
+                place: t.place,
+                profile: t.profile,
+                key: t.partners_id,
+            });
+            Self::turn(kept, missed)
+        }
+
+        pub(crate) fn turn(turn: Option<KeptTurn>, missed: &[WorkerId]) -> Self {
+            Self(LOST.replace(turn.map(|t| (t, std::ptr::from_ref(missed)))))
+        }
+    }
+
+    impl Drop for Lent {
+        fn drop(&mut self) {
+            LOST.set(self.0);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(in crate::engine::framework) fn kept_turn(
+        prefill: bool,
+        index: u16,
+        profile: Planned<'_>,
+        cx: &Constraints<'_>,
+        key: u32,
+    ) -> Option<u32> {
+        let (turn, missed) = LOST.get()?;
+        let ok = turn.prefill == prefill
+            && std::ptr::eq(missed, cx.excluded)
+            && turn.profile == index
+            && turn.key != 0
+            && turn.key == key
+            && keeps_its_first(profile);
+        ok.then_some(turn.place)
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(in crate::engine::framework) fn kept_decode(
+        index: u16,
+        profile: Planned<'_>,
+        cx: &Constraints<'_>,
+        partners_id: u32,
+    ) -> Option<u32> {
+        kept_turn(false, index, profile, cx, partners_id)
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(in crate::engine::framework) fn side_asked_again<const TOP: bool>(
+        (profile, index): (Planned<'_>, u16),
+        (facts, pool, cx): (&RequestFacts<'_>, &PoolFacts<'_>, &Constraints<'_>),
+        set: Set<'_>,
+        buf: &mut Buffers,
+        turns: bool,
+        partners: Option<(&PairPools<'_>, u32, bool)>,
+        room: &mut Decision,
+    ) {
+        let key = match partners {
+            Some((pools, class, firsts)) => pools.partner_id(class, firsts),
+            None => set
+                .partnered
+                .map_or(0, |c| prefill_set_key(c, cx.places, set.candidates.len())),
+        };
+        let Some(kept) = (!buf.turnless)
+            .then(|| kept_turn(TOP, index, profile, cx, key))
+            .flatten()
+        else {
+            return run_side::<true, TOP>(
+                profile, index, facts, pool, set, cx, buf, None, turns, room,
+            );
+        };
+        let rows = set.candidates;
+        let emptied = (!fold_survivors(facts, set, cx, buf))
+            .then(|| filter(profile, facts, cx, buf, set))
+            .flatten();
+        let lifted = emptied.map_or(LiftedVeto::None, |_| buf.lifted);
+        let pick = (lifted != LiftedVeto::Liveness)
+            .then(|| buf.keep_place::<TOP>(profile, index, facts, pool, rows, kept, lifted))
+            .flatten();
+        *room = match (pick, emptied) {
+            (Some(pick), _) => pick,
+            (None, Some(by)) => single_emptied(profile, index, facts, pool, rows, by, buf, None),
+            (None, None) => score_survivors(profile, index, facts, pool, rows, buf, None),
+        };
+    }
+}
+
+#[cfg(all(test, feature = "in-process"))]
+pub(crate) use kept::DecodeTurn;
+#[cfg(feature = "in-process")]
+pub(super) use kept::{
+    kept_decode, kept_turn, prefill_classes_key, prefill_set_key, side_asked_again,
+};
+#[cfg(feature = "in-process")]
+pub(crate) use kept::{DecodeOrigin, KeptTurn, LeftTurn, Lent, PairTurns, PrefillOrigin};
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum FollowsBy {
     #[cfg(feature = "in-process")]
     Pair(bool),
     Seed(u64),
     Request,
+}
+
+#[inline(always)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "decode side inputs and health predicate shared by hot and cold paths"
+)]
+fn open_decodes(
+    decode_profile: Planned<'_>,
+    decode_facts: &RequestFacts<'_>,
+    decodes: &[Candidate],
+    decode_cx: &Constraints<'_>,
+    table: &PairTable<'_>,
+    asked_whole: bool,
+    scratch: &mut Scratch,
+    mut healthy: impl FnMut(&Candidate) -> bool,
+) -> u32 {
+    let mut open = places::rows(decodes, decode_cx)
+        .filter(move |d| {
+            d.pair_class != 0
+                && healthy(d)
+                && decode_profile
+                    .hard_filters()
+                    .all(|f| f.keep(decode_facts, d, decode_cx))
+        })
+        .map(|d| d.pair_class);
+    let key = table.partnered(open.by_ref(), &mut scratch.classes, &mut scratch.marks);
+    // A filter the engine does not hold itself is asked about every decode all the same, in the
+    // pass's order: what it keeps of its asks stands.
+    if asked_whole {
+        open.for_each(drop);
+    }
+    key
+}
+
+#[cold]
+#[inline(never)]
+fn open_healthy_decodes(
+    decode_profile: Planned<'_>,
+    decode_facts: &RequestFacts<'_>,
+    decodes: &[Candidate],
+    decode_cx: &Constraints<'_>,
+    table: &PairTable<'_>,
+    asked_whole: bool,
+    scratch: &mut Scratch,
+) -> u32 {
+    open_decodes(
+        decode_profile,
+        decode_facts,
+        decodes,
+        decode_cx,
+        table,
+        asked_whole,
+        scratch,
+        healthy_cursor(decode_cx),
+    )
+}
+
+fn healthy_cursor<'a>(cx: &Constraints<'a>) -> impl FnMut(&Candidate) -> bool + 'a {
+    let mut mask = AscendingMask::new(cx.stalled);
+    let stalled = !cx.stalled.is_empty();
+    move |row| row.health.routable_ignoring_overload() && !(stalled && mask.contains(row.position))
 }
 
 impl Engine {
@@ -96,6 +351,8 @@ impl Engine {
     ) {
         // A shed-over word an earlier decision left is cleared here ([`Scratch::shed_over`]).
         scratch.shed_over = None;
+        #[cfg(feature = "in-process")]
+        scratch.set_decode_turn(None);
         scratch.single.reset_exclusions();
         scratch.decode.reset_exclusions();
         let bare = Trace {
@@ -161,25 +418,35 @@ impl Engine {
         );
         // The prefill pool narrows to prefills with a partner the decode hard filters keep, before
         // the prefill picker truncates to its targets, so a pair that exists is found.
-        let mut open = places::rows(decodes, decode_cx)
-            .filter(|d| {
-                d.pair_class != 0
-                    && decode_profile
-                        .hard_filters()
-                        .all(|f| f.keep(&decode_facts, d, decode_cx))
-            })
-            .map(|d| d.pair_class);
-        pools
-            .table
-            .partnered(open.by_ref(), &mut scratch.classes, &mut scratch.marks);
-        // A filter the engine does not hold itself is asked about every decode all the same, in the
-        // pass's order: what it keeps of its asks stands.
+        let decode_healthy = self.session_needs_healthy(binding, decode_index, true, &decode_facts);
+        let table = pools.table;
         let asked_whole = self.row_tests[usize::from(decode_index)].is_none();
-        if asked_whole {
-            open.for_each(drop);
-        }
+        let mut key = if decode_healthy {
+            open_healthy_decodes(
+                decode_profile,
+                &decode_facts,
+                decodes,
+                decode_cx,
+                &table,
+                asked_whole,
+                scratch,
+            )
+        } else {
+            open_decodes(
+                decode_profile,
+                &decode_facts,
+                decodes,
+                decode_cx,
+                &table,
+                asked_whole,
+                scratch,
+                |_| true,
+            )
+        };
         if scratch.classes.is_empty() {
-            let whole = Set::side(decodes, None, None).ruled(vetoed);
+            let whole = Set::side(decodes, None, None)
+                .ruled(vetoed)
+                .with_healthy(decode_healthy);
             let buf = &mut scratch.decode;
             let emptied = filter(decode_profile, &decode_facts, decode_cx, buf, whole);
             let lifted = !buf.is_empty() && buf.lifted == LiftedVeto::Overload;
@@ -193,12 +460,15 @@ impl Engine {
                     ..*decode_cx
                 };
                 let hard = || decode_profile.hard_filters();
+                let mut healthy = healthy_cursor(&pass);
                 let mut kept = places::rows(decodes, decode_cx)
-                    .filter(|d| d.pair_class != 0 && hard().all(|f| f.keep(&all, d, &pass)))
+                    .filter(|d| {
+                        d.pair_class != 0
+                            && (!decode_healthy || healthy(d))
+                            && hard().all(|f| f.keep(&all, d, &pass))
+                    })
                     .map(|d| d.pair_class);
-                pools
-                    .table
-                    .partnered(kept.by_ref(), &mut scratch.classes, &mut scratch.marks);
+                key = table.partnered(kept.by_ref(), &mut scratch.classes, &mut scratch.marks);
                 if asked_whole {
                     kept.for_each(drop);
                 }
@@ -214,9 +484,10 @@ impl Engine {
             "the first partners do not stand within the pair table: {:?}",
             pools.first.within(&pools.table)
         );
-        let mut firsts = pools
+        let firsts_key = pools
             .first
             .open(&pools.table, &scratch.marks, &mut scratch.firsts);
+        let mut firsts = firsts_key != 0;
         let prefill_fold = || self.row_tests[usize::from(prefill_index)];
         let placed = self.places_side(entry, prefill_index, PairSide::Prefill, &prefill_facts);
         let mut prefill_full = false;
@@ -263,7 +534,13 @@ impl Engine {
                         &prefill_facts,
                         prefills,
                         run_cx,
-                    );
+                    )
+                    .with_healthy(self.session_needs_healthy(
+                        binding,
+                        prefill_index,
+                        false,
+                        &prefill_facts,
+                    ));
                     if takes.waits_among(&scratch.firsts) {
                         let limit = HasCapacity.name();
                         *room =
@@ -281,6 +558,7 @@ impl Engine {
                 // The classes the prefill profile was shown stand in
                 // `classes`, as a side's shadow reads them.
                 std::mem::swap(&mut scratch.classes, &mut scratch.firsts);
+                key = firsts_key;
             } else {
                 firsts = false;
                 let places =
@@ -323,22 +601,27 @@ impl Engine {
                 decode_cx,
             )
             .placed_by_rule(decode_placed)
+            .with_healthy(decode_healthy)
         };
         if let Decision::Shed(prefill_shed) = &prefill {
             if prefill_shed.reason != ShedReason::PolicyDeclined {
                 let first = prefill_index;
-                let sides = [
-                    Half::new(prefill_profile, first, &prefill_facts, prefills, cx)
-                        .placed_by_rule(placed),
-                    decode_half(),
-                ];
-                let takes = Half::new(prefill_profile, first, &prefill_facts, prefills, run_cx);
+                let prefill_h =
+                    self.session_needs_healthy(binding, prefill_index, false, &prefill_facts);
+                let takes = Half::new(prefill_profile, first, &prefill_facts, prefills, run_cx)
+                    .with_healthy(prefill_h);
                 if takes.waits_among(&scratch.classes) {
                     let limit = HasCapacity.name();
                     *room = shed(reason_of(limit), limit, prefill_shed.trace)
                         .of_side(PairSide::Prefill);
                     return;
                 }
+                let sides = [
+                    Half::new(prefill_profile, first, &prefill_facts, prefills, cx)
+                        .placed_by_rule(placed)
+                        .with_healthy(prefill_h),
+                    decode_half(),
+                ];
                 let steers = vetoed == AllVetoed::Steer;
                 if let Some(step) =
                     vetoed::paired::<false>(sides, &pools.table, steers, pool, scratch)
@@ -386,7 +669,11 @@ impl Engine {
                     if let Some((Count::WhollyOver(_), over)) = asked {
                         let veto = NotOverloaded.name();
                         scratch.shed_over = Some(over);
-                        *room = shed(reason_of(veto), veto, prefill_shed.trace).of_side(side);
+                        let mut trace = prefill_shed.trace;
+                        if over == ShedOver::Decodes {
+                            trace.profile = decode_index;
+                        }
+                        *room = shed(reason_of(veto), veto, trace).of_side(side);
                         return;
                     }
                     let named = if routable == 0 {
@@ -396,7 +683,8 @@ impl Engine {
                         Some(PARTNERED)
                     } else {
                         pools.table.listed(&mut scratch.classes, &mut scratch.marks);
-                        let partners = Set::side(decodes, None, Some(&scratch.classes));
+                        let partners = Set::side(decodes, None, Some(&scratch.classes))
+                            .with_healthy(decode_healthy);
                         let buf = &mut scratch.decode;
                         filter(decode_profile, &decode_facts, decode_cx, buf, partners)
                             .filter(|&stage| stage != NO_STAGE)
@@ -426,7 +714,11 @@ impl Engine {
                         return;
                     }
                     if let Some(stage) = named {
-                        *room = shed(reason, stage, prefill_shed.trace).of_side(side);
+                        let mut trace = prefill_shed.trace;
+                        if reason == ShedReason::Saturated && routable > 0 {
+                            trace.profile = decode_index;
+                        }
+                        *room = shed(reason, stage, trace).of_side(side);
                         return;
                     }
                     *room = prefill.of_side(side);
@@ -439,8 +731,25 @@ impl Engine {
             return;
         };
         let defaulted = scratch.single.lifted != LiftedVeto::None;
+        #[cfg(feature = "in-process")]
+        if !defaulted && self.takes_turns[usize::from(prefill_index)] {
+            if !placed && !scratch.single.turnless {
+                scratch.single.turned = Some(prefill_index);
+            }
+            if cx.places.is_some() && scratch.single.turned.is_some() {
+                scratch.prefill_key = prefill_set_key(&scratch.classes, cx.places, prefills.len());
+            }
+        }
+        #[cfg(feature = "in-process")]
+        if scratch.single.turned.is_some() && scratch.prefill_key == 0 {
+            scratch.prefill_key = key;
+        }
+        #[cfg(not(feature = "in-process"))]
+        let _ = key;
         let lift_placed = !defaulted && lifted_run.is_some() && {
-            let shown = Set::side(prefills, None, Some(&scratch.classes));
+            let shown = Set::side(prefills, None, Some(&scratch.classes)).with_healthy(
+                self.session_needs_healthy(binding, prefill_index, false, &prefill_facts),
+            );
             let buf = &mut scratch.single;
             vetoed::all_vetoed(prefill_profile, &prefill_facts, shown, cx, buf)
         };
@@ -459,14 +768,41 @@ impl Engine {
             let classes = pools.partners(&class, firsts);
             let partners = Set::side(decodes, Some(classes), None).ruled(vetoed);
             if defaulted {
-                *room = vetoed::paired_decode(
+                #[cfg(feature = "in-process")]
+                let kept = (!decode_cx.excluded.is_empty())
+                    .then(|| {
+                        kept_turn(
+                            false,
+                            decode_index,
+                            decode_profile,
+                            decode_cx,
+                            pools.partner_id(class, firsts),
+                        )
+                    })
+                    .flatten();
+                #[cfg(not(feature = "in-process"))]
+                let kept = None;
+                *room = vetoed::paired_decode_with::<false>(
                     &decode_half(),
                     classes,
                     pool,
                     &mut scratch.decode,
                     last_shed.is_some(),
+                    kept,
                 );
+                #[cfg(feature = "in-process")]
+                if scratch.decode.lifted == LiftedVeto::Overload
+                    && !decode_placed
+                    && !scratch.decode.turnless
+                    && matches!(room, Decision::Pick(_))
+                {
+                    scratch.decode.turned = Some(decode_index);
+                }
             } else if decode_placed {
+                #[cfg(feature = "in-process")]
+                if self.takes_turns[usize::from(decode_index)] {
+                    scratch.decode.partners = pools.partner_id(class, firsts);
+                }
                 *room = self.placed_side::<true, false>(
                     binding,
                     decode_index,
@@ -495,6 +831,8 @@ impl Engine {
                     decode_cx,
                     &mut scratch.decode,
                     self.set_turns[usize::from(decode_index)],
+                    #[cfg(feature = "in-process")]
+                    (&pools, class, firsts),
                     room,
                 );
             }
@@ -548,6 +886,8 @@ impl Engine {
             let (key, at) = (prefill_facts.session(), prefill_facts.now_micros);
             self.sessions.move_claim(key, claimed, WorkerId(0), at);
         }
+        #[cfg(feature = "in-process")]
+        scratch.set_decode_turn(None);
         *room = match last_shed {
             Some(last) if named_decode => target_missed(Decision::Shed(last)),
             Some(last) => Decision::Shed(last),
@@ -667,6 +1007,7 @@ impl Engine {
             .filter(|_| tests_room)
             .and_then(|set| set.with_open_count(decodes.0.len()));
         scratch.shed_over = None;
+        scratch.set_decode_turn(None);
         scratch.single.no_lift();
         let mut side_facts = *facts;
         side_facts.phase = Phase::Prefill;
@@ -679,7 +1020,7 @@ impl Engine {
             (prefill_index, tests_capacity),
             &side_facts,
             pool,
-            prefills,
+            (prefills.0, &mut *prefills.1, &mut *prefills.2),
             prefill_set,
             cx,
             &mut scratch.single,
@@ -720,6 +1061,17 @@ impl Engine {
         *trace = prefill_pick.trace;
         trace.lifted = lifted;
         *session_verdict = prefill_pick.session_verdict;
+        if self.takes_turns[usize::from(prefill_index)] && !scratch.single.turnless {
+            let class = prefills.1[prefill_target.position as usize].pair_class;
+            scratch.single.turned = (class != 0).then_some(prefill_index);
+            scratch.prefill_key = prefill_classes_key(&[class]);
+        }
+        if self.takes_turns[usize::from(decode_index)] && !scratch.decode.turnless {
+            scratch.set_decode_turn(Some(DecodeOrigin {
+                profile: decode_index,
+                among_first: false,
+            }));
+        }
         true
     }
 
@@ -876,29 +1228,22 @@ impl Engine {
         );
         let class = prefill.pair_class;
         let first = pools.first.of(class);
-        let firsts = !first.is_empty() && {
-            let hard = || profile.hard_filters();
-            let open = |among: &[u32], facts: &RequestFacts<'_>, cx: &Constraints<'_>| {
-                let kept = |d: &Candidate| hard().all(|f| f.keep(facts, d, cx));
-                places::rows(decodes, decode_cx).any(|d| classed(among, d.pair_class) && kept(d))
-            };
-            let all = RequestFacts {
-                tried: &[],
-                ..decode_facts
-            };
-            let pass = Constraints {
-                overload_lifted: true,
-                ..*decode_cx
-            };
-            open(first, &decode_facts, decode_cx)
-                || (!open(pools.table.of(&class), &decode_facts, decode_cx)
-                    && open(first, &all, &pass))
-        };
+        let firsts = !first.is_empty()
+            && self.open_first_partner(
+                entry,
+                index,
+                profile,
+                &pools,
+                class,
+                first,
+                &decode_facts,
+                decode_cx,
+            );
         scratch.among_first = firsts;
         let partners = pools.partners(&class, firsts);
-        let partners = Set::side(decodes, Some(partners), None).ruled(entry.vetoed);
         let placed = self.places_side(entry, index, PairSide::Decode, &decode_facts);
         let mut decision = if placed {
+            let partners = Set::side(decodes, Some(partners), None).ruled(entry.vetoed);
             // The rule's run reads no `first_decode`: a session's first decision claimed its decode
             // in the session table, and the key's pin answers this call.
             self.placed_side::<true, false>(
@@ -919,12 +1264,15 @@ impl Engine {
         };
         if !placed {
             let fold = self.row_tests[usize::from(index)];
+            let partners = Set::side(decodes, Some(partners), None)
+                .ruled(entry.vetoed)
+                .folded(fold);
             run_side::<false, true>(
                 profile,
                 index,
                 &decode_facts,
                 pool,
-                partners.folded(fold),
+                partners,
                 decode_cx,
                 &mut scratch.decode,
                 first_decode.filter(|_| keeps_its_first(profile)),
@@ -937,7 +1285,7 @@ impl Engine {
             pick.targets.pair_under(
                 &target_of(prefill),
                 decode,
-                Placing::Stages,
+                Placing::Stages as u8,
                 canary.is_some(),
             );
             return decision;
@@ -946,5 +1294,50 @@ impl Engine {
             decision = target_missed(decision);
         }
         decision.of_side(PairSide::Decode)
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the decode side's first-partner check split off decode_again's hot path"
+    )]
+    fn open_first_partner(
+        &self,
+        entry: &Entry,
+        index: u16,
+        profile: Planned<'_>,
+        pools: &PairPools<'_>,
+        class: u32,
+        first: &[u32],
+        decode_facts: &RequestFacts<'_>,
+        decode_cx: &Constraints<'_>,
+    ) -> bool {
+        let decode_healthy = self.session_needs_healthy(&entry.binding, index, true, decode_facts);
+        let decodes = pools.decodes;
+        let hard = || profile.hard_filters();
+        let open = |among: &[u32], facts: &RequestFacts<'_>, cx: &Constraints<'_>| {
+            let mut healthy = healthy_cursor(cx);
+            let mut kept = |d: &Candidate| {
+                (!decode_healthy || healthy(d)) && hard().all(|f| f.keep(facts, d, cx))
+            };
+            places::rows(decodes, decode_cx).any(|d| classed(among, d.pair_class) && kept(d))
+        };
+        if open(first, decode_facts, decode_cx) {
+            return true;
+        }
+        if entry.vetoed != AllVetoed::Steer || open(pools.table.of(&class), decode_facts, decode_cx)
+        {
+            return false;
+        }
+        let all = RequestFacts {
+            tried: &[],
+            ..*decode_facts
+        };
+        let pass = Constraints {
+            overload_lifted: true,
+            ..*decode_cx
+        };
+        open(first, &all, &pass)
     }
 }

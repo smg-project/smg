@@ -68,6 +68,7 @@ pub(in crate::engine) struct InForce {
     pub(super) settles: bool,
     pub(super) lists: bool,
     pub(super) settles_alone: bool,
+    pub(super) counts_ended: bool,
     tells_ends: bool,
     tells_in_line: u64,
     tells_own: u64,
@@ -295,6 +296,7 @@ impl InForce {
         let hears = spec.engine().hears_untrued();
         let hears_beside_table = spec.engine().hears_beside_table();
         let tells_ends = spec.engine().hears().contains(EventKind::Completed);
+        let counts_ended = spec.engine().counting_ended().next().is_some();
         let needs = spec.needs();
         let seat_flags = spec.engine().seat_flags();
         let any_shadow = seat_flags & SHADOWS != 0;
@@ -361,6 +363,7 @@ impl InForce {
             settles,
             lists,
             settles_alone: settles && !lists,
+            counts_ended,
             tells_ends,
             tells_in_line: spec.generation(),
             tells_own: spec.generation(),
@@ -482,6 +485,18 @@ impl InForce {
         let mut kept = self.named.iter();
         let kept = kept.find(|named| named.number == Some(number))?;
         Some(&kept.name)
+    }
+
+    #[cfg(feature = "follower")]
+    pub(super) fn number_for(
+        &self,
+        mut places: impl Iterator<Item = usize>,
+        name: &[u8],
+    ) -> Option<NonZeroU16> {
+        places.find_map(|at| {
+            let binding = u32::try_from(at).ok()?;
+            self.named(binding, name).ok().flatten()?.1
+        })
     }
 
     fn nameable(
@@ -722,7 +737,7 @@ impl InProcess {
     /// A host must publish each worker list again with a fresh `ListCell` after `apply`; otherwise
     /// each apply adds a value to the list's cell chain that stays allocated until republished.
     pub fn apply(&self, mut spec: AppliedSpec) -> Result<(), StaleGeneration> {
-        let _held = self.telling.lock();
+        let held = self.telling.lock();
         let standing = self.document.load_full();
         let (stood, offered) = (standing.spec.generation(), spec.generation());
         if offered <= stood {
@@ -739,6 +754,7 @@ impl InProcess {
         spec.keep_from(&standing.spec);
         let next = Arc::new(InForce::of(spec).behind(Some(&*standing)));
         if let Some(admitted) = next.spec.engine().admitted() {
+            admitted.share_active(Arc::clone(self.bookings.get_or_init(Arc::default)));
             if admitted.reads_in_flight() {
                 admitted.share_in_flight_wake(
                     self.in_flight_wake_id(),
@@ -809,7 +825,7 @@ impl InProcess {
         if reads_in_flight {
             self.reads_in_flight.store(true, Ordering::Release);
         }
-        self.keep_admitted(&next);
+        self.keep_bookings(&next);
         self.document.store(next);
         // A case's step runs here, behind the store.
         #[cfg(test)]
@@ -831,8 +847,10 @@ impl InProcess {
         // A ticket stays with the admission of its name: the document
         // that stands now says whether it still waits. The push ends the
         // hold of the file that the store began.
-        push.applied(&*self.document.load_full(), Instant::now());
+        let wakes = push.applied(&*self.document.load_full(), Instant::now());
         self.spec_applied();
+        drop(held);
+        drop(wakes);
         Ok(())
     }
 
@@ -850,6 +868,18 @@ impl InProcess {
         AtEntry(kept.unwrap_or_else(|_| self.read_anew()))
     }
 
+    /// A thread keeps the standing document between an apply's two stores; a lease of the newer
+    /// generation must still be decided and counted in the cell's document, where it booked.
+    #[inline(always)]
+    pub(in crate::engine) fn in_force_for(&self, generation: u64) -> AtEntry {
+        let doc = self.in_force();
+        if generation > doc.spec.generation() {
+            AtEntry(self.read_anew())
+        } else {
+            doc
+        }
+    }
+
     #[cold]
     #[inline(never)]
     fn read_anew(&self) -> Rc<Kept> {
@@ -862,6 +892,8 @@ impl InProcess {
             object: self,
             document,
             reserved: None,
+            #[cfg(feature = "controller")]
+            list_revision: None,
         }
     }
 }

@@ -1,0 +1,24 @@
+# Every request goes to the worker of the context length its header names, under
+# a profile that reads the cache events itself: they come, and name no peer.
+apiVersion: smg.policy/v1
+view:
+  headers: [x-pin]
+  labels: [max_context_length=65536, max_context_length=49152, max_context_length=32768]
+index:
+  "*":
+    peer_reads: { enabled: false }
+profiles:
+  pinned:
+    filter: [healthy]
+    score: [prefix-affinity]
+    pick: best
+bindings:
+  - match: { model: "*", header: { name: x-pin, values: [a] } }
+    labels: [max_context_length=65536]
+    profile: pinned
+  - match: { model: "*", header: { name: x-pin, values: [b] } }
+    labels: [max_context_length=49152]
+    profile: pinned
+  - match: { model: "*" }
+    labels: [max_context_length=32768]
+    profile: pinned

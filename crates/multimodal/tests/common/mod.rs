@@ -3,12 +3,13 @@
 pub mod counting_alloc;
 
 use std::{
-    io::Read,
-    net::{Ipv4Addr, SocketAddr, TcpStream},
+    io::{ErrorKind, Read},
+    net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream},
+    thread,
+    time::{Duration, Instant},
 };
 
 use rustls::crypto::ring;
-use tokio::net::TcpSocket;
 
 #[expect(
     clippy::disallowed_methods,
@@ -43,24 +44,33 @@ pub fn read_head(stream: &mut TcpStream) {
     }
 }
 
-/// Bound and never listening, so connections are refused and the port stays taken; a dropped
-/// listener frees its port for another test's stub. Keep it in a named binding.
+/// Refuses connections on a port no other test is given: it holds a connection, not a listener.
 #[must_use = "the address is refused only while this value lives"]
 pub struct RefusedAddress {
-    _reservation: TcpSocket,
+    _connection: (TcpStream, TcpStream),
     addr: SocketAddr,
 }
 
 impl RefusedAddress {
     #[allow(clippy::expect_used)] // a fixture: a loopback socket the system cannot give is a test failure
     pub fn reserve() -> Self {
-        let socket = TcpSocket::new_v4().expect("a TCP socket");
-        socket
-            .bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
             .expect("a loopback port of the system's choice");
-        let addr = socket.local_addr().expect("the bound address");
+        let addr = listener.local_addr().expect("the bound address");
+        let dialed = TcpStream::connect(addr).expect("the listener answers");
+        let (accepted, _) = listener.accept().expect("the listener accepts");
+        drop(listener);
+        // A child process forked before the drop holds a copy, which answers until its exec.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let error = loop {
+            match TcpStream::connect_timeout(&addr, Duration::from_secs(1)) {
+                Ok(_) if Instant::now() < deadline => thread::sleep(Duration::from_millis(1)),
+                dial => break dial.expect_err("a copy of the listener still answers"),
+            }
+        };
+        assert_eq!(error.kind(), ErrorKind::ConnectionRefused, "{error}");
         Self {
-            _reservation: socket,
+            _connection: (dialed, accepted),
             addr,
         }
     }

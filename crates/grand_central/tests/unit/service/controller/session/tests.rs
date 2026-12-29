@@ -55,7 +55,10 @@ use crate::{
                 LEASES_MAX,
             },
             lifecycle::tests::{a_completed, a_dispatched, a_released, worker},
-            policy::generations::{tests::switched, Format},
+            policy::generations::{
+                tests::{switched, LEAST_LOAD},
+                Format,
+            },
             principal::{tests::told, Layer, ENTRY},
             replication::{
                 election::{tests::Said, ElectionObservation, LeasePlace},
@@ -72,7 +75,7 @@ use crate::{
         protocol::{frame_ranges::VETOES_MAX, settings_digest, SpecState, PAGE_NAMED},
     },
     store::{identity, LeaseState, LookOutcome, MemoryStore},
-    tests::logs::CapturedLogs,
+    tests::logs::{subscribe, CapturedLogs},
     tracking::lease::LeaseId,
 };
 
@@ -357,7 +360,7 @@ async fn a_hello_is_welcomed_under_the_fences_term_and_the_gateway_is_present() 
                 }),
                 needs: None,
                 hashing: Vec::new(),
-                decide_window: 128,
+                decide_window: 1_024,
                 max_decide_streams: 256,
                 grace_period_ms: 10_000,
                 dispatch_ttl_ms: 5_000,
@@ -847,6 +850,231 @@ async fn a_gateway_settings_mismatch_warns_once_and_leaves_with_its_session() {
         .all(|line| line.contains(GATEWAY) && line.contains("WARN")));
 }
 
+fn hello_with(generation: u64, settings_digest: Vec<u8>) -> proto::GatewayFrame {
+    let mut frame = hello(GATEWAY);
+    let Some(Frame::Hello(said)) = frame.frame.as_mut() else {
+        panic!("the first frame is a Hello");
+    };
+    said.generation = generation;
+    said.settings_digest = settings_digest;
+    frame
+}
+
+fn spec_ack(generation: u64, accepted: bool, error: &str) -> proto::GatewayFrame {
+    frame(
+        0,
+        Some(Frame::SpecAck(proto::SpecAck {
+            generation,
+            accepted,
+            error: error.to_owned(),
+        })),
+    )
+}
+
+fn assert_welcomed_and_pushed(stream: &mut Driven, generation: u64) {
+    assert!(matches!(
+        stream.poll(),
+        Poll::Ready(Some(Ok(proto::ControllerFrame {
+            frame: Some(controller_frame::Frame::Welcome(welcome)),
+            ..
+        }))) if welcome.generation == generation
+    ));
+    assert!(matches!(
+        stream.poll(),
+        Poll::Ready(Some(Ok(proto::ControllerFrame {
+            frame: Some(controller_frame::Frame::Spec(push)),
+            ..
+        }))) if push.generation == generation
+    ));
+    assert!(stream.poll().is_pending());
+}
+
+#[tokio::test]
+async fn a_gateway_spec_mismatch_clears_when_the_gateway_accepts_the_pushed_spec() {
+    let mut bed = bed(PATIENT).await;
+    bed.leads(1);
+    let metrics = bed.shared.metrics();
+    let breaker = CircuitBreakerConfig::default();
+    applied(&bed, &spec(false));
+    let (gen1, first_digest) = bed.shared.generations.standing();
+    applied(&bed, &spec(true));
+    let (gen2, second_digest) = bed.shared.generations.standing();
+    assert_eq!((gen1, gen2), (1, 2));
+    assert_ne!(first_digest, second_digest);
+
+    let stale = settings_digest(SpecState::Running(first_digest), &breaker, &[]);
+    let mut stream = Driven::over(&bed.shared);
+    stream.hand(&hello_with(gen1, stale));
+    assert_welcomed_and_pushed(&mut stream, gen2);
+    assert_eq!(metrics.settings_mismatches(), 1);
+
+    stream.hand(&spec_ack(gen1, true, ""));
+    assert!(stream.poll().is_pending());
+    assert_eq!(metrics.settings_mismatches(), 1);
+
+    stream.hand(&spec_ack(gen2, false, "refused"));
+    assert!(stream.poll().is_pending());
+    assert_eq!(metrics.settings_mismatches(), 1);
+
+    stream.hand(&spec_ack(gen2, true, ""));
+    assert!(stream.poll().is_pending());
+    assert_eq!(metrics.settings_mismatches(), 0);
+
+    drop(stream);
+    assert_eq!(metrics.settings_mismatches(), 0);
+}
+
+#[tokio::test]
+async fn a_gateway_non_spec_mismatch_stays_after_accepting_the_pushed_spec() {
+    let mut bed = bed(PATIENT).await;
+    bed.leads(1);
+    let metrics = bed.shared.metrics();
+    let breaker = CircuitBreakerConfig::default();
+    let other_breaker = CircuitBreakerConfig {
+        failure_threshold: breaker.failure_threshold + 1,
+        ..breaker
+    };
+    applied(&bed, &spec(false));
+    let (gen1, first_digest) = bed.shared.generations.standing();
+    applied(&bed, &spec(true));
+    let (gen2, _) = bed.shared.generations.standing();
+
+    let wrong = settings_digest(SpecState::Running(first_digest), &other_breaker, &[]);
+    let mut stream = Driven::over(&bed.shared);
+    stream.hand(&hello_with(gen1, wrong));
+    assert_welcomed_and_pushed(&mut stream, gen2);
+    assert_eq!(metrics.settings_mismatches(), 1);
+
+    stream.hand(&spec_ack(gen2, true, ""));
+    assert!(stream.poll().is_pending());
+    assert_eq!(metrics.settings_mismatches(), 1);
+
+    drop(stream);
+    assert_eq!(metrics.settings_mismatches(), 0);
+}
+
+#[tokio::test]
+async fn a_gateway_spec_mismatch_waits_for_a_later_standing_generation_to_be_accepted() {
+    let mut bed = bed(PATIENT).await;
+    bed.leads(1);
+    let metrics = bed.shared.metrics();
+    let breaker = CircuitBreakerConfig::default();
+    applied(&bed, &spec(false));
+    let (gen1, first_digest) = bed.shared.generations.standing();
+    applied(&bed, &spec(true));
+    let (gen2, _) = bed.shared.generations.standing();
+
+    let stale = settings_digest(SpecState::Running(first_digest), &breaker, &[]);
+    let mut stream = Driven::over(&bed.shared);
+    stream.hand(&hello_with(gen1, stale));
+    assert_welcomed_and_pushed(&mut stream, gen2);
+    assert_eq!(metrics.settings_mismatches(), 1);
+
+    applied(&bed, LEAST_LOAD);
+    let (gen3, _) = bed.shared.generations.standing();
+    assert_eq!(gen3, 3);
+
+    stream.hand(&spec_ack(gen2, true, ""));
+    let mut pushed = Vec::new();
+    while let Poll::Ready(Some(Ok(frame))) = stream.poll() {
+        if let Some(controller_frame::Frame::Spec(push)) = frame.frame {
+            pushed.push(push.generation);
+        }
+    }
+    assert_eq!(pushed, [gen3]);
+    assert_eq!(metrics.settings_mismatches(), 1);
+
+    stream.hand(&spec_ack(gen3, true, ""));
+    assert!(stream.poll().is_pending());
+    assert_eq!(metrics.settings_mismatches(), 0);
+
+    drop(stream);
+    assert_eq!(metrics.settings_mismatches(), 0);
+}
+
+#[tokio::test]
+async fn a_gateway_mismatch_on_an_initially_unknown_spec_clears_once_the_controller_enters_it() {
+    let breaker = CircuitBreakerConfig::default();
+    let other_breaker = CircuitBreakerConfig {
+        failure_threshold: breaker.failure_threshold + 1,
+        ..breaker
+    };
+    let read = Format::Yaml.read(LEAST_LOAD.as_bytes()).expect("valid");
+    let unknown_digest = AppliedSpec::validate(&read).expect("valid").digest();
+
+    for (peer_breaker, expected_after) in [(breaker, 0), (other_breaker, 1)] {
+        let mut bed = bed(PATIENT).await;
+        bed.leads(1);
+        let metrics = bed.shared.metrics();
+        applied(&bed, &spec(false));
+        let (gen1, _) = bed.shared.generations.standing();
+
+        let unknown = settings_digest(SpecState::Running(unknown_digest), &peer_breaker, &[]);
+        let mut stream = Driven::over(&bed.shared);
+        stream.hand(&hello_with(0, unknown));
+        assert_welcomed_and_pushed(&mut stream, gen1);
+        assert_eq!(metrics.settings_mismatches(), 1);
+
+        stream.hand(&spec_ack(gen1, false, "refused"));
+        assert!(stream.poll().is_pending());
+        assert_eq!(metrics.settings_mismatches(), 1);
+
+        applied(&bed, LEAST_LOAD);
+        let (gen2, _) = bed.shared.generations.standing();
+        assert_eq!(gen2, 2);
+
+        let mut pushed = Vec::new();
+        while let Poll::Ready(Some(Ok(frame))) = stream.poll() {
+            if let Some(controller_frame::Frame::Spec(push)) = frame.frame {
+                pushed.push(push.generation);
+            }
+        }
+        assert_eq!(pushed, [gen2]);
+
+        stream.hand(&spec_ack(gen2, true, ""));
+        assert!(stream.poll().is_pending());
+        assert_eq!(metrics.settings_mismatches(), expected_after);
+
+        drop(stream);
+        assert_eq!(metrics.settings_mismatches(), 0);
+    }
+}
+
+#[tokio::test]
+async fn a_gateway_spec_mismatch_logs_classification_and_clear() {
+    let mut bed = bed(PATIENT).await;
+    bed.leads(1);
+    let logs = CapturedLogs::start();
+    let metrics = bed.shared.metrics();
+    let breaker = CircuitBreakerConfig::default();
+    applied(&bed, &spec(false));
+    let (gen1, first_digest) = bed.shared.generations.standing();
+    applied(&bed, &spec(true));
+    let (gen2, _) = bed.shared.generations.standing();
+
+    let stale = settings_digest(SpecState::Running(first_digest), &breaker, &[]);
+    let mut stream = Driven::over(&bed.shared);
+    stream.hand(&hello_with(gen1, stale));
+    assert_welcomed_and_pushed(&mut stream, gen2);
+    assert_eq!(metrics.settings_mismatches(), 1);
+
+    stream.hand(&spec_ack(gen2, true, ""));
+    assert!(stream.poll().is_pending());
+    assert_eq!(metrics.settings_mismatches(), 0);
+
+    let text = logs.text();
+    assert!(
+        text.lines()
+            .any(|line| line.contains("settings differ") && line.contains("spec_only=true")),
+        "{text}"
+    );
+    assert!(
+        text.lines()
+            .any(|line| line.contains("mismatch cleared") && line.contains(GATEWAY)),
+        "{text}"
+    );
+}
+
 #[tokio::test]
 async fn a_standby_that_applied_nothing_is_compared_without_the_spec() {
     let bed = bed(PATIENT).await;
@@ -979,9 +1207,7 @@ async fn a_sessions_bound_on_its_failed_ends_under_own_ids_logs_one_line() {
         .with_ansi(false)
         .with_writer(move || writer.clone())
         .finish();
-    // A second dispatcher keeps callsite interest per thread, whoever reaches the line first.
-    let _beside = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
-    let _kept = tracing::subscriber::set_default(subscriber);
+    let _kept = subscribe(subscriber);
 
     let mut bed = bed(PATIENT).await;
     bed.leads(1);
@@ -1334,16 +1560,14 @@ impl io::Write for Logged {
 
 #[tokio::test]
 async fn the_welcomes_log_line_reads_a_forged_release_string_as_the_fixed_word() {
-    // A subscriber of the case's own keeps the lines of this thread. A second one stays registered
-    // beside it: with one alone a line is on or off by the thread that reaches it first.
+    // A subscriber of the case's own keeps the lines of this thread.
     let lines = Logged::default();
     let writer = lines.clone();
     let subscriber = tracing_subscriber::fmt()
         .with_ansi(false)
         .with_writer(move || writer.clone())
         .finish();
-    let _beside = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
-    let _kept = tracing::subscriber::set_default(subscriber);
+    let _kept = subscribe(subscriber);
 
     let mut bed = bed(PATIENT).await;
     bed.leads(1);

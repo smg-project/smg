@@ -2,6 +2,7 @@
 //! connections and relays data-channel messages and audio RTP between them.
 
 use std::{
+    borrow::Cow,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     sync::Arc,
     time::{Duration, Instant},
@@ -19,7 +20,10 @@ use tokio::net::UdpSocket;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, trace, warn};
 
-use super::registry::{ConnectionState, RealtimeRegistry};
+use super::{
+    proxy,
+    registry::{ConnectionState, RealtimeRegistry},
+};
 use crate::upstream_body;
 
 /// A live call carries constant RTP and ICE/DTLS keepalives, so this much silence means the peer
@@ -627,10 +631,10 @@ impl WebRtcBridge {
                 self.flush_pending(Side::Upstream);
             }
             Event::ChannelData(data) => {
-                log_data_channel(&self.call_id, &data, "Upstream→Client");
+                let payload = relayed_upstream_payload(&self.call_id, data.binary, data.data);
                 if let Some(ch_id) = self.client_channel {
                     if let Some(mut ch) = self.client_rtc.channel(ch_id) {
-                        let _ = ch.write(data.binary, &data.data);
+                        let _ = ch.write(data.binary, &payload);
                     }
                 } else if self.pending_to_client.len() >= 1000 {
                     warn!(
@@ -642,7 +646,7 @@ impl WebRtcBridge {
                         call_id = self.call_id,
                         "Buffering upstream event (client channel not open)"
                     );
-                    self.pending_to_client.push((data.binary, data.data));
+                    self.pending_to_client.push((data.binary, payload));
                 }
             }
             Event::ChannelClose(id) => {
@@ -734,6 +738,25 @@ impl WebRtcBridge {
     }
 }
 
+fn relayed_upstream_payload(call_id: &str, binary: bool, data: Vec<u8>) -> Vec<u8> {
+    if binary {
+        trace!(call_id, bytes = data.len(), "Upstream→Client binary");
+        return data;
+    }
+    let sanitized = match std::str::from_utf8(&data) {
+        Ok(text) => {
+            let (event_type, relayed) = proxy::scrub_upstream_text(text);
+            log_event_type(call_id, event_type.as_deref(), "Upstream→Client");
+            match relayed {
+                Cow::Borrowed(_) => None,
+                Cow::Owned(sanitized) => Some(sanitized.into_bytes()),
+            }
+        }
+        Err(_) => None,
+    };
+    sanitized.unwrap_or(data)
+}
+
 fn log_data_channel(call_id: &str, data: &ChannelData, direction: &str) {
     if data.binary {
         trace!(call_id, bytes = data.data.len(), "{direction} binary");
@@ -747,12 +770,16 @@ fn log_data_channel(call_id: &str, data: &ChannelData, direction: &str) {
         .ok()
         .and_then(|v| v.get("type")?.as_str().map(String::from));
 
-    let Some(et) = et else {
+    log_event_type(call_id, et.as_deref(), direction);
+}
+
+fn log_event_type(call_id: &str, event_type: Option<&str>, direction: &str) {
+    let Some(et) = event_type else {
         debug!(call_id, "{direction} (non-JSON or missing type)");
         return;
     };
 
-    match et.as_str() {
+    match et {
         "input_audio_buffer.append"
         | "response.output_audio.delta"
         | "response.output_text.delta"

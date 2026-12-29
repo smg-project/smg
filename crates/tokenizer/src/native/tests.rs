@@ -2473,6 +2473,7 @@ fn added_tokens_are_found_where_the_unanchored_search_finds_them() {
     all.push((declined, true));
     all.push((calls.iter().map(String::as_str).collect(), true));
     let mut state = 0x2545_F491_4F6C_DD1Du64;
+    let mut fast_sets = 0usize;
     for (tokens, by_prefixes) in &all {
         let list: Vec<Added> = tokens
             .iter()
@@ -2483,6 +2484,10 @@ fn added_tokens_are_found_where_the_unanchored_search_finds_them() {
             .expect("the tokens form an automaton")
             .expect("a non-empty set");
         assert_eq!(added.prefixes.is_some(), *by_prefixes, "{tokens:?}");
+        let matcher = ControlMatcher::build(&list)
+            .expect("the tokens form an automaton")
+            .expect("a non-empty set");
+        let fast_before = RANGES_EQUAL_FAST_CALLS.with(Cell::get);
         let reference = AhoCorasick::builder()
             .match_kind(MatchKind::LeftmostLongest)
             .build(tokens)
@@ -2506,8 +2511,33 @@ fn added_tokens_are_found_where_the_unanchored_search_finds_them() {
                     .eq(expected.iter().map(|(range, _)| range.clone())),
                 "{tokens:?} on {text:?}"
             );
+            let spans: Vec<Range<usize>> =
+                expected.iter().map(|(range, _)| range.clone()).collect();
+            assert!(
+                matcher.ranges_equal(&text, &spans),
+                "{tokens:?} on {text:?}"
+            );
+            for skip in 0..spans.len() {
+                let mut fewer = spans.clone();
+                fewer.remove(skip);
+                assert!(
+                    !matcher.ranges_equal(&text, &fewer),
+                    "{tokens:?} on {text:?} without {skip}"
+                );
+            }
+        }
+        if matcher.fast.is_some() {
+            assert!(
+                RANGES_EQUAL_FAST_CALLS.with(Cell::get) >= fast_before + 3000,
+                "{tokens:?} must exercise ranges_equal fast path"
+            );
+            fast_sets += 1;
         }
     }
+    assert!(
+        fast_sets >= 2,
+        "seeded loop must cover fast-path vocabularies"
+    );
 }
 
 fn bar_fenced_calls() -> Vec<String> {
@@ -2555,6 +2585,1914 @@ fn the_added_tokens_prefixes_fit_the_narrow_searcher_where_they_stay_long() {
         .map(|i| format!("{}{}ing", letter(i % 26), letter(i / 26)))
         .collect();
     assert_eq!(chosen(words), None);
+}
+
+thread_local! {
+    pub(super) static FIRST_BYTES_FALLBACK_CALLS: Cell<usize> = const { Cell::new(0) };
+    pub(super) static RANGES_EQUAL_FAST_CALLS: Cell<usize> = const { Cell::new(0) };
+    pub(super) static RANGES_EQUAL_FALLBACK_CALLS: Cell<usize> = const { Cell::new(0) };
+    pub(super) static RANGES_EQUAL_PREFIX_NFA_CALLS: Cell<usize> = const { Cell::new(0) };
+}
+
+fn deepseek_shaped_added(extra: &[&str]) -> Vec<Added> {
+    let base = [
+        "<｜begin▁of▁sentence｜>",
+        "<｜User｜>",
+        "<｜Assistant｜>",
+        "<think>",
+        "</think>",
+        "｜DSML｜",
+    ];
+    base.into_iter()
+        .chain(extra.iter().copied())
+        .enumerate()
+        .map(|(i, s)| Added::plain(s.to_owned(), 1000 + i as u32))
+        .collect()
+}
+
+#[test]
+fn non_ascii_two_byte_first_bytes_and_max_inner_boundary() {
+    let tokens = deepseek_shaped_added(&[]);
+    let matcher = ControlMatcher::build(&tokens)
+        .expect("build")
+        .expect("non-empty");
+    assert!(matches!(
+        matcher.added.prefixes,
+        Some(Prefixes {
+            searcher: Search::Packed(_)
+        })
+    ));
+    let fast = matcher.fast.as_ref().expect("control fast path");
+    assert_eq!(fast.first_bytes.bytes, [0x3C, 0xEF, 0xEF]);
+
+    let text = "a，。？！｜b｜DSML｜c<think>d";
+    let dsml_start = text.find("｜DSML｜").expect("dsml");
+    let think_start = text.find("<think>").expect("think");
+    let two_spans = [
+        dsml_start..dsml_start + "｜DSML｜".len(),
+        think_start..think_start + "<think>".len(),
+    ];
+    assert!(matcher.ranges_equal(text, &two_spans));
+    assert!(!matcher.ranges_equal(text, &two_spans[..1]));
+    assert!(!matcher.ranges_equal(text, &two_spans[1..]));
+    assert!(!matcher.ranges_equal("x<｜DSML｜y", &[]));
+    assert!(!matcher.ranges_equal("｜｜DSML｜", &[]));
+
+    let three_lead_tokens = deepseek_shaped_added(&["[TOOL]"]);
+    let three_matcher = ControlMatcher::build(&three_lead_tokens)
+        .expect("build three leads")
+        .expect("non-empty");
+    let three_fast = three_matcher.fast.as_ref().expect("three-lead fast path");
+    assert_eq!(three_fast.first_bytes.bytes, [0x3C, 0x5B, 0xEF]);
+    let clean_three = "<｜User｜>mid[TOOL]tail｜DSML｜";
+    let three_spans: Vec<Range<usize>> = three_matcher.added.ranges(clean_three).collect();
+    assert_eq!(three_spans.len(), 3);
+    assert!(three_matcher.ranges_equal(clean_three, &three_spans));
+    for forged in ["<think>", "[TOOL]", "｜DSML｜"] {
+        let with_forged = format!("<｜User｜>gap{forged}end<｜Assistant｜>");
+        let outer = [
+            0.."<｜User｜>".len(),
+            with_forged.len() - "<｜Assistant｜>".len()..with_forged.len(),
+        ];
+        assert!(
+            !three_matcher.ranges_equal(&with_forged, &outer),
+            "three-lead gap must reject forged {forged}"
+        );
+    }
+    assert!(!three_matcher.ranges_equal("[｜DSML｜", &[]));
+
+    let at_inner = deepseek_shaped_added(&["<｜DSML｜x>"]);
+    assert!(NonAsciiFirstBytes::of(&at_inner).is_some());
+    let over_inner = deepseek_shaped_added(&["<｜DSML｜DSML｜>"]);
+    assert!(NonAsciiFirstBytes::of(&over_inner).is_none());
+
+    let short_cp = deepseek_shaped_added(&["｜OTHER｜"]);
+    assert!(NonAsciiFirstBytes::of(&short_cp).is_none());
+
+    let with_empty = deepseek_shaped_added(&[""]);
+    assert!(NonAsciiFirstBytes::of(&with_empty).is_none());
+
+    let one_lead = vec![
+        Added::plain("<bos>".into(), 1),
+        Added::plain("<eos>".into(), 2),
+    ];
+    assert!(NonAsciiFirstBytes::of(&one_lead).is_none());
+    let two_ascii = vec![
+        Added::plain("<a1>".into(), 1),
+        Added::plain("[b2]".into(), 2),
+    ];
+    assert!(NonAsciiFirstBytes::of(&two_ascii).is_none());
+    let four_leads_non_ascii = vec![
+        Added::plain("<a1>".into(), 1),
+        Added::plain("[b2]".into(), 2),
+        Added::plain("/c3/".into(), 3),
+        Added::plain("｜DSML｜".into(), 4),
+    ];
+    assert!(NonAsciiFirstBytes::of(&four_leads_non_ascii).is_none());
+}
+
+#[test]
+fn non_ascii_first_bytes_hands_over_at_fallback_threshold_without_changing_matches() {
+    let tokens = deepseek_shaped_added(&[]);
+    let matcher = ControlMatcher::build(&tokens)
+        .expect("build")
+        .expect("non-empty");
+
+    let under = format!("{}<think>", "<a".repeat(7));
+    let under_spans: Vec<Range<usize>> = matcher.added.ranges(&under).collect();
+    let fb0 = FIRST_BYTES_FALLBACK_CALLS.with(Cell::get);
+    assert!(matcher.ranges_equal(&under, &under_spans));
+    assert_eq!(FIRST_BYTES_FALLBACK_CALLS.with(Cell::get), fb0);
+
+    let under_anchored = format!("{}<think>", "<t".repeat(7));
+    let under_anc_spans: Vec<Range<usize>> = matcher.added.ranges(&under_anchored).collect();
+    let fb1 = FIRST_BYTES_FALLBACK_CALLS.with(Cell::get);
+    assert!(matcher.ranges_equal(&under_anchored, &under_anc_spans));
+    assert_eq!(FIRST_BYTES_FALLBACK_CALLS.with(Cell::get), fb1);
+
+    for (label, case) in [
+        ("8_lt_a", format!("{}<think>tail", "<a".repeat(8))),
+        ("8_lt_run", format!("{}<｜User｜>", "<".repeat(8))),
+        ("8_anchored_gap", format!("{}<think>", "<t".repeat(8))),
+        (
+            "8_anchored_trailing",
+            format!("<think>{}end", "<t".repeat(8)),
+        ),
+        ("8_non_ascii", format!("{}｜DSML｜", "｜x".repeat(8))),
+        ("8_eof_lt", format!("{}<", "<a".repeat(8))),
+        (
+            "4_plus_4_across_gaps",
+            format!(
+                "{}<｜User｜>{}<｜Assistant｜>",
+                "<t".repeat(4),
+                "<t".repeat(4)
+            ),
+        ),
+    ] {
+        let true_spans: Vec<Range<usize>> = matcher.added.ranges(&case).collect();
+        let fb_before = FIRST_BYTES_FALLBACK_CALLS.with(Cell::get);
+        assert!(
+            matcher.ranges_equal(&case, &true_spans),
+            "{label}: true spans must pass"
+        );
+        assert!(
+            FIRST_BYTES_FALLBACK_CALLS.with(Cell::get) > fb_before,
+            "{label}: 8 misses must hand over to Packed fallback"
+        );
+        if !true_spans.is_empty() {
+            assert!(
+                !matcher.ranges_equal(&case, &true_spans[..true_spans.len() - 1]),
+                "{label}: dropped span after handover must fail"
+            );
+        }
+    }
+}
+
+fn naive_leftmost_longest(tokens: &[Added], text: &str) -> Vec<(Range<usize>, usize)> {
+    let bytes = text.as_bytes();
+    let mut out = Vec::new();
+    let mut pos = 0;
+    while pos < bytes.len() {
+        let mut best: Option<(usize, usize)> = None;
+        for (idx, tok) in tokens.iter().enumerate() {
+            let tb = tok.content.as_bytes();
+            if bytes[pos..].starts_with(tb) && best.is_none_or(|(blen, _)| tb.len() > blen) {
+                best = Some((tb.len(), idx));
+            }
+        }
+        if let Some((len, idx)) = best {
+            out.push((pos..pos + len, idx));
+            pos += len;
+        } else {
+            pos += 1;
+        }
+    }
+    out
+}
+
+#[test]
+fn fast_added_gates_accept_and_refuse_every_boundary_condition() {
+    use super::fast_added::FastBucketKind;
+    let mk = |items: &[&str]| -> Vec<Added> {
+        items
+            .iter()
+            .enumerate()
+            .map(|(i, s)| Added::plain((*s).to_owned(), 100 + i as u32))
+            .collect()
+    };
+
+    let three_leads = AddedTokens::build(&mk(&["<|a|>", "[B]", "/plain"]))
+        .unwrap()
+        .unwrap();
+    let fast3 = three_leads.fast.as_ref().expect("3 first bytes accepted");
+    assert_eq!(fast3.n_firsts, 3);
+    assert!(matches!(fast3.buckets[0].1, FastBucketKind::Single(_, _)));
+    assert!(matches!(fast3.buckets[1].1, FastBucketKind::Single(_, _)));
+    assert!(matches!(fast3.buckets[2].1, FastBucketKind::Single(_, _)));
+
+    let four_leads = AddedTokens::build(&mk(&["<|a|>", "[B]", "/c", "{d}"]))
+        .unwrap()
+        .unwrap();
+    assert!(four_leads.fast.is_none());
+
+    let gemma3_shaped = AddedTokens::build(&mk(&[
+        "<pad>",
+        "[MASK]",
+        "\t\t",
+        "\n\n",
+        "\u{2581}\u{2581}",
+    ]))
+    .unwrap()
+    .unwrap();
+    assert!(gemma3_shaped.fast.is_none());
+    assert!(matches!(
+        AddedSlot::of(&mk(&[
+            "<pad>",
+            "[MASK]",
+            "\t\t",
+            "\n\n",
+            "\u{2581}\u{2581}"
+        ]))
+        .unwrap(),
+        AddedSlot::Automaton(_)
+    ));
+    assert!(matches!(
+        AddedSlot::of(&mk(&["<|a|>", "[B]", "/plain"])).unwrap(),
+        AddedSlot::Fast(_)
+    ));
+    assert!(matches!(AddedSlot::of(&[]).unwrap(), AddedSlot::None));
+
+    let mut stripped = mk(&["<|a|>", "<|b|>"]);
+    stripped[1].lstrip = true;
+    assert!(AddedTokens::build(&stripped)
+        .unwrap()
+        .unwrap()
+        .fast
+        .is_none());
+    let mut rstripped = mk(&["<|a|>", "<|b|>"]);
+    rstripped[0].rstrip = true;
+    assert!(AddedTokens::build(&rstripped)
+        .unwrap()
+        .unwrap()
+        .fast
+        .is_none());
+
+    assert!(AddedTokens::build(&mk(&["<", "<|a|>"]))
+        .unwrap()
+        .unwrap()
+        .fast
+        .is_none());
+    let len2 = AddedTokens::build(&mk(&["<>", "<|a|>"])).unwrap().unwrap();
+    assert!(len2.fast.is_some());
+
+    let internal_closer = AddedTokens::build(&mk(&["<a|>", "<a|>x>"]))
+        .unwrap()
+        .unwrap();
+    assert!(internal_closer.fast.is_none());
+    assert_eq!(
+        internal_closer.matches("<a|>x>").collect::<Vec<_>>(),
+        vec![(0..6, 1)]
+    );
+    let mut prefix_segs = Vec::new();
+    let ic_slot = AddedSlot::of(&mk(&["<a|>", "<a|>x>"])).unwrap();
+    assert!(matches!(ic_slot, AddedSlot::Automaton(_)));
+    ic_slot.split("p<a|>x>q", |seg| match seg {
+        Segment::Added(id) => prefix_segs.push((Some(id), "")),
+        Segment::Text(t) => prefix_segs.push((None, t)),
+    });
+    assert_eq!(prefix_segs, vec![(None, "p"), (Some(101), ""), (None, "q")]);
+
+    // Three distinct closing bytes disable Closed on that bucket.
+    let three_closers = AddedTokens::build(&mk(&["<a:>", "<b:", "<c]"]))
+        .unwrap()
+        .unwrap();
+    assert!(three_closers.fast.is_none());
+
+    // Two closers without internal occurrences qualify as Closed (DeepSeek-shaped `<` + `0xef`).
+    let ds = AddedTokens::build(&mk(&[
+        "<｜User｜>",
+        "<｜Assistant｜>",
+        "<dsml:",
+        "</dsml:",
+        "｜DSML｜",
+    ]))
+    .unwrap()
+    .unwrap();
+    let ds_fast = ds.fast.as_ref().expect("DeepSeek-shaped set accepted");
+    assert_eq!(ds_fast.n_firsts, 2);
+    assert!(matches!(
+        ds_fast.buckets[0].1,
+        FastBucketKind::Closed(_, _, _, _)
+    ));
+    assert!(matches!(ds_fast.buckets[1].1, FastBucketKind::Single(_, _)));
+
+    // A vocabulary whose bucket contains internal closers declines FastAdded cleanly.
+    let mm = AddedTokens::build(&mk(&[
+        "<fim_prefix>",
+        "<fim_suffix>",
+        "]~b]",
+        "]<]speech[>[",
+    ]))
+    .unwrap()
+    .unwrap();
+    assert!(mm.fast.is_none());
+
+    // Duplicate spelling retains the earliest pattern index.
+    let dup = AddedTokens::build(&[
+        Added::plain("<|dup|>".into(), 10),
+        Added::plain("<|dup|>".into(), 20),
+        Added::plain("<|other|>".into(), 30),
+    ])
+    .unwrap()
+    .unwrap();
+    assert_eq!(dup.tokens("<|dup|>").collect::<Vec<_>>(), vec![(0..7, 10)]);
+}
+
+fn split_segments_owned(added: &AddedTokens, text: &str) -> Vec<(Option<u32>, String)> {
+    let mut out = Vec::new();
+    let mut push = |seg| match seg {
+        Segment::Added(id) => out.push((Some(id), String::new())),
+        Segment::Text(t) => out.push((None, t.to_owned())),
+    };
+    if added.fast.is_some() {
+        added.split_fast(text, &mut push);
+    } else {
+        added.emit_split(text, added.matches_automaton_from(text, 0), &mut push);
+    }
+    out
+}
+
+fn segments_from_matches(
+    tokens: &[Added],
+    text: &str,
+    matches: &[(Range<usize>, usize)],
+) -> Vec<(Option<u32>, String)> {
+    let mut out = Vec::new();
+    let mut cursor = 0;
+    for (range, idx) in matches {
+        if cursor < range.start {
+            out.push((None, text[cursor..range.start].to_owned()));
+        }
+        out.push((Some(tokens[*idx].id), String::new()));
+        cursor = range.end;
+    }
+    if cursor < text.len() {
+        out.push((None, text[cursor..].to_owned()));
+    }
+    out
+}
+
+#[test]
+fn fast_added_closed_table_rejects_hash_bucket_collision_differing_only_in_closer() {
+    use super::fast_added::FastBucketKind;
+
+    // Discover at runtime two 4-byte literals differing only in their closing delimiter (`>` vs `]`)
+    // that share the same home slot under the built table's actual bucket mask.
+    let probe_vocab = vec![
+        Added::plain("<a1>".into(), 10),
+        Added::plain("<b0]".into(), 20),
+    ];
+    let probe = AddedTokens::build(&probe_vocab).unwrap().unwrap();
+    let mask = match &probe.fast.as_ref().unwrap().buckets[0].1 {
+        FastBucketKind::Closed(_, _, _, table) => table.buckets.len() - 1,
+        FastBucketKind::Single(_, _) => panic!("expected Closed bucket"),
+    };
+    let (present_key, colliding_key) = (b'a'..=b'z')
+        .flat_map(|c1| (b'0'..=b'9').map(move |c2| (c1, c2)))
+        .map(|(c1, c2)| {
+            (
+                format!("<{}{}>", c1 as char, c2 as char),
+                format!("<{}{}]", c1 as char, c2 as char),
+            )
+        })
+        .find(|(a, b)| {
+            (FxBuildHasher.hash_one(a.as_bytes()) as usize & mask)
+                == (FxBuildHasher.hash_one(b.as_bytes()) as usize & mask)
+        })
+        .expect("pigeonhole collision over 260 pairs for 4-slot mask");
+    let other_closer = if present_key == "<b0>" {
+        "<c0]".to_owned()
+    } else {
+        "<b0]".to_owned()
+    };
+
+    let absent_vocab = vec![
+        Added::plain(present_key.clone(), 10),
+        Added::plain(other_closer.clone(), 20),
+    ];
+    let absent = AddedTokens::build(&absent_vocab).unwrap().unwrap();
+    assert!(absent.fast.is_some());
+    let absent_input = format!("x{colliding_key}y{present_key}z{other_closer}");
+    assert_eq!(
+        absent.tokens(&absent_input).collect::<Vec<_>>(),
+        vec![(6..10, 10), (11..15, 20)],
+    );
+    assert_eq!(
+        split_segments_owned(&absent, &absent_input),
+        vec![
+            (None, format!("x{colliding_key}y")),
+            (Some(10), String::new()),
+            (None, "z".to_owned()),
+            (Some(20), String::new()),
+        ],
+    );
+
+    let both_vocab = vec![
+        Added::plain(present_key.clone(), 10),
+        Added::plain(colliding_key.clone(), 20),
+    ];
+    let both = AddedTokens::build(&both_vocab).unwrap().unwrap();
+    let both_mask = match &both.fast.as_ref().unwrap().buckets[0].1 {
+        FastBucketKind::Closed(_, _, _, table) => table.buckets.len() - 1,
+        FastBucketKind::Single(_, _) => panic!("expected Closed bucket"),
+    };
+    assert_eq!(
+        FxBuildHasher.hash_one(present_key.as_bytes()) as usize & both_mask,
+        FxBuildHasher.hash_one(colliding_key.as_bytes()) as usize & both_mask,
+    );
+    let both_input = format!("{colliding_key}{present_key}");
+    assert_eq!(
+        both.tokens(&both_input).collect::<Vec<_>>(),
+        vec![(0..4, 20), (4..8, 10)],
+    );
+    assert_eq!(
+        split_segments_owned(&both, &both_input),
+        vec![(Some(20), String::new()), (Some(10), String::new())],
+    );
+}
+
+#[test]
+fn fast_added_bounds_speculative_work_on_interleaved_long_candidates() {
+    use super::fast_added::FastState;
+
+    // 1. A Closed first candidate longer than the budget (60,001 B against 30,000 B) spends the
+    // first-candidate allowance and hands over before any `ab` match, touching <= 3 * len bytes.
+    let long_closed = format!("<{}>", "q".repeat(60_000));
+    let closed_tokens = vec![
+        Added::plain("<a>".into(), 1),
+        Added::plain("ab".into(), 2),
+        Added::plain(long_closed, 3),
+    ];
+    let closed_added = AddedTokens::build(&closed_tokens).unwrap().unwrap();
+    let closed_fast = closed_added.fast.as_ref().unwrap();
+    let closed_input = format!("{}>", "<ab".repeat(20_000));
+    let mut state = FastState::default();
+    let mut matched_bytes = 0usize;
+    while let Some((range, _)) = closed_fast.next_match(&closed_input, &mut state) {
+        matched_bytes += range.len();
+    }
+    assert!(state.handed_over);
+    assert!(state.failed_work_bytes <= 2 * closed_input.len());
+    assert!(
+        state.failed_work_bytes + 2 * matched_bytes <= 3 * closed_input.len(),
+        "touched {} bytes for {} input bytes",
+        state.failed_work_bytes + 2 * matched_bytes,
+        closed_input.len()
+    );
+    let got: Vec<_> = closed_added.matches(&closed_input).collect();
+    assert_eq!(got.len(), 20_000);
+    assert_eq!(got[0], (1..3, 1));
+    assert_eq!(got[19_999], (59_998..60_000, 1));
+    assert_eq!(
+        got,
+        closed_added
+            .matches_automaton_from(&closed_input, 0)
+            .collect::<Vec<_>>()
+    );
+
+    // 2. Interleaved medium-length candidates pin the `text.len() / 2` failed-work budget directly,
+    // including misses whose home bucket is EMPTY (exercising the pre-hash `begin_work` guard).
+    let med_tokens = vec![
+        Added::plain("<a>".into(), 1),
+        Added::plain(format!("<{}>", "q".repeat(120)), 2),
+    ];
+    let med_added = AddedTokens::build(&med_tokens).unwrap().unwrap();
+    let med_fast = med_added.fast.as_ref().unwrap();
+    let med_table = med_fast
+        .buckets
+        .iter()
+        .find_map(|fast_added::FastBucket(_, kind)| match kind {
+            fast_added::FastBucketKind::Closed(_, _, _, table) => Some(table),
+            fast_added::FastBucketKind::Single(_, _) => None,
+        })
+        .expect("closed table");
+    let med_mask = med_table.buckets.len() - 1;
+    let empty_miss = (60usize..120)
+        .map(|k| format!("<{}>", "q".repeat(k)))
+        .find(|cand| {
+            let slot = FxBuildHasher.hash_one(cand.as_bytes()) as usize & med_mask;
+            med_table.buckets[slot] == u16::MAX
+        })
+        .expect("empty home slot exists at <= 2/3 load");
+    let med_unit = format!("{empty_miss}<a>");
+    let med_input = med_unit.repeat(64);
+    let mut med_state = FastState::default();
+    while med_fast.next_match(&med_input, &mut med_state).is_some() {}
+    assert!(med_state.handed_over);
+    assert_eq!(med_state.at % med_unit.len(), 0);
+    assert!(med_state.failed_work_bytes <= med_input.len() / 2);
+    assert_eq!(
+        med_added.matches(&med_input).collect::<Vec<_>>(),
+        med_added
+            .matches_automaton_from(&med_input, 0)
+            .collect::<Vec<_>>()
+    );
+
+    // 3. A Single first candidate longer than the budget (30,001 B against 30,000 B) spends the
+    // first-candidate allowance and hands over at the first `cc` match (offset 1).
+    let long_single = format!("{}z", "acc".repeat(10_000));
+    let single_tokens = vec![Added::plain(long_single, 10), Added::plain("cc".into(), 20)];
+    let single_added = AddedTokens::build(&single_tokens).unwrap().unwrap();
+    let single_fast = single_added.fast.as_ref().unwrap();
+    let single_input = "acc".repeat(20_000);
+    let mut single_state = FastState::default();
+    let mut single_matched_bytes = 0usize;
+    while let Some((range, _)) = single_fast.next_match(&single_input, &mut single_state) {
+        single_matched_bytes += range.len();
+    }
+    assert!(single_state.handed_over);
+    assert!(single_state.failed_work_bytes <= single_input.len());
+    assert!(
+        single_state.failed_work_bytes + single_matched_bytes <= 3 * single_input.len(),
+        "compared {} bytes for {} input bytes",
+        single_state.failed_work_bytes + single_matched_bytes,
+        single_input.len()
+    );
+    let single_got: Vec<_> = single_added.matches(&single_input).collect();
+    assert_eq!(single_got.len(), 20_000);
+    assert_eq!(single_got[0], (1..3, 1));
+    assert_eq!(single_got[19_999], (59_998..60_000, 1));
+    assert_eq!(
+        single_got,
+        single_added
+            .matches_automaton_from(&single_input, 0)
+            .collect::<Vec<_>>()
+    );
+
+    // 4. Budget exhaustion right before a valid token resumes at `start`, never `start + 1`:
+    // 8 x 4 B = 32 B (`aaab`, kills floor 31) and 10 x 3 B = 30 B before 33 B (`aab`, kills 33).
+    let edge_tokens = vec![Added::plain("aaab".into(), 1)];
+    let edge_added = AddedTokens::build(&edge_tokens).unwrap().unwrap();
+    let edge_fast = edge_added.fast.as_ref().unwrap();
+    let edge_input = "aaaaaaaaaaab";
+    let mut edge_state = FastState::default();
+    assert_eq!(edge_fast.next_match(edge_input, &mut edge_state), None);
+    assert!(edge_state.handed_over);
+    assert_eq!(edge_state.at, 8);
+    assert_eq!(edge_state.failed_work_bytes, 32);
+    assert_eq!(
+        edge_added.matches(edge_input).collect::<Vec<_>>(),
+        vec![(8..12, 0)]
+    );
+    assert_eq!(
+        edge_added.matches("aaaaaaab").collect::<Vec<_>>(),
+        vec![(4..8, 0)]
+    );
+
+    let step3_tokens = vec![Added::plain("aab".into(), 1)];
+    let step3_added = AddedTokens::build(&step3_tokens).unwrap().unwrap();
+    let step3_fast = step3_added.fast.as_ref().unwrap();
+    let step3_input = "aaaaaaaaaaaaab";
+    let mut step3_state = FastState::default();
+    assert_eq!(step3_fast.next_match(step3_input, &mut step3_state), None);
+    assert!(step3_state.handed_over);
+    assert_eq!(step3_state.at, 10);
+    assert_eq!(step3_state.failed_work_bytes, 30);
+    assert_eq!(
+        step3_added.matches(step3_input).collect::<Vec<_>>(),
+        vec![(11..14, 0)]
+    );
+
+    // 5. Short prompts whose valid token exceeds `max(text.len() / 2, HANDOVER_WORK_FLOOR)` (40 B
+    // > 32 B on a 42 B prompt) still match on the fast path when no prior speculative work has
+    // failed (`Closed` and `Single`), killing dropping `failed_work_bytes > 0` in `begin_work`.
+    let long_first_tok = "<|text_post_train_reserved_special_000|>";
+    let short_prompt = "<|text_post_train_reserved_special_000|>Hi";
+    assert_eq!(long_first_tok.len(), 40);
+    assert!(long_first_tok.len() > (short_prompt.len() / 2).max(fast_added::HANDOVER_WORK_FLOOR));
+    for tokens in [
+        vec![
+            Added::plain(long_first_tok.into(), 1),
+            Added::plain("<|User|>".into(), 2),
+        ],
+        vec![Added::plain(long_first_tok.into(), 1)],
+    ] {
+        let added = AddedTokens::build(&tokens).unwrap().unwrap();
+        let fast = added.fast.as_ref().unwrap();
+        let mut s = FastState::default();
+        assert_eq!(fast.next_match(short_prompt, &mut s), Some((0..40, 0)));
+        assert!(!s.handed_over, "first valid token must not hand over early");
+        assert_eq!(s.failed_work_bytes, 0);
+    }
+}
+
+#[test]
+fn fast_added_bounds_collision_probe_comparisons() {
+    use std::collections::HashMap;
+
+    use super::fast_added::{FastBucket, FastBucketKind, FastState};
+
+    let build_colliding_cluster = |cluster: usize, tok_len: usize| -> (Vec<Added>, String) {
+        let cap = (cluster + cluster / 2 + 1).next_power_of_two().max(4);
+        let mask = cap - 1;
+        let prefix = format!("<{}", "q".repeat(tok_len - 10));
+        let token = |i: &u64| format!("{prefix}{i:08x}>");
+        let mut by_slot: HashMap<usize, Vec<u64>> = HashMap::new();
+        for i in 0u64..10_000_000 {
+            let slot = FxBuildHasher.hash_one(token(&i).as_bytes()) as usize & mask;
+            let list = by_slot.entry(slot).or_default();
+            list.push(i);
+            if list.len() == cluster + 1 {
+                let mut toks: Vec<String> = list.iter().map(token).collect();
+                let absent = toks.pop().unwrap();
+                let mut added: Vec<Added> = toks
+                    .into_iter()
+                    .enumerate()
+                    .map(|(idx, content)| Added::plain(content, idx as u32 + 1))
+                    .collect();
+                added.push(Added::plain("ab".into(), 900_000));
+                return (added, absent);
+            }
+        }
+        panic!("no colliding cluster found for size {cluster}");
+    };
+
+    // Literal 32- and 64-entry clusters of 1,023-byte tokens, smaller clusters from 2 up, and the
+    // format's longest 65,535-byte token (`u16::MAX`).
+    for &(cluster, tok_len, reps, max_handover_at) in &[
+        (2, 64, 16, 132),
+        (16, 256, 32, 258),
+        (24, 512, 24, 0),
+        (32, 1023, 64, 1025),
+        (64, 1023, 64, 0),
+        (4, 65_535, 6, 0),
+    ] {
+        let (tokens, absent) = build_colliding_cluster(cluster, tok_len);
+        let added = AddedTokens::build(&tokens).unwrap().unwrap();
+        let fast = added.fast.as_ref().unwrap();
+        let table = fast
+            .buckets
+            .iter()
+            .find_map(|FastBucket(_, kind)| match kind {
+                FastBucketKind::Closed(_, _, _, table) => Some(table),
+                FastBucketKind::Single(_, _) => None,
+            })
+            .expect("closed table");
+        // Verify the test fixture truly forms a contiguous colliding cluster of length >= cluster.
+        let mask = table.buckets.len() - 1;
+        let home = FxBuildHasher.hash_one(absent.as_bytes()) as usize & mask;
+        let mut run = 0usize;
+        while table.buckets[(home + run) & mask] != u16::MAX {
+            run += 1;
+        }
+        assert!(run >= cluster, "expected cluster >= {cluster}, got {run}");
+
+        let input = format!("{absent}ab").repeat(reps);
+        let mut state = FastState::default();
+        let mut matched_bytes = 0usize;
+        while let Some((range, _)) = fast.next_match(&input, &mut state) {
+            matched_bytes += range.len();
+        }
+        assert!(
+            state.handed_over,
+            "colliding cluster {cluster} x {tok_len} must trigger budget handover"
+        );
+        assert!(
+            state.at <= max_handover_at,
+            "cluster {cluster} handed over too late at {} (limit {max_handover_at})",
+            state.at
+        );
+        assert!(
+            state.failed_work_bytes <= input.len() / 2,
+            "failed work {} exceeded half of input {}",
+            state.failed_work_bytes,
+            input.len()
+        );
+        assert!(state.failed_work_bytes + 2 * matched_bytes <= 3 * input.len());
+        let got: Vec<_> = added.matches(&input).collect();
+        let want: Vec<_> = added.matches_automaton_from(&input, 0).collect();
+        assert_eq!(got.len(), reps);
+        assert_eq!(got, want);
+    }
+
+    // Short-text floor: a genuine 14-byte tag behind an occupied unequal-length slot stays on the
+    // fast path without handing over (kills removing `HANDOVER_WORK_FLOOR`).
+    let tag = "<|end_of_msg|>";
+    let tag_home = FxBuildHasher.hash_one(tag.as_bytes()) as usize & 3;
+    let collider = (0u64..10_000)
+        .map(|i| format!("<c{i:02}>"))
+        .find(|cand| (FxBuildHasher.hash_one(cand.as_bytes()) as usize & 3) == tag_home)
+        .expect("unequal-length slot collider");
+    let tag_tokens = vec![Added::plain(collider, 1), Added::plain(tag.into(), 2)];
+    let tag_added = AddedTokens::build(&tag_tokens).unwrap().unwrap();
+    let tag_fast = tag_added.fast.as_ref().unwrap();
+    let mut tag_state = FastState::default();
+    assert_eq!(tag_fast.next_match(tag, &mut tag_state), Some((0..14, 1)));
+    assert!(
+        !tag_state.handed_over,
+        "floor must keep collided short tag on fast scan"
+    );
+    assert_eq!(
+        tag_state.failed_work_bytes, 1,
+        "the tag must probe past exactly one unequal-length slot"
+    );
+
+    // Short hostile text still hands over at the 32-byte floor (kills raising floor to 1 MB).
+    let (short_tokens, short_absent) = build_colliding_cluster(16, 12);
+    let short_added = AddedTokens::build(&short_tokens).unwrap().unwrap();
+    let short_fast = short_added.fast.as_ref().unwrap();
+    let short_hostile = format!("{short_absent}ab").repeat(3);
+    assert!(short_hostile.len() < 64);
+    let mut short_state = FastState::default();
+    while short_fast
+        .next_match(&short_hostile, &mut short_state)
+        .is_some()
+    {}
+    assert!(
+        short_state.handed_over,
+        "short hostile text must still hand over"
+    );
+    assert!(short_state.failed_work_bytes <= 32);
+    assert_eq!(
+        short_added.matches(&short_hostile).collect::<Vec<_>>(),
+        short_added
+            .matches_automaton_from(&short_hostile, 0)
+            .collect::<Vec<_>>()
+    );
+
+    // Colliding hits must retain prior failed probe bytes so repeated deep hits still hand over.
+    let hit_input = short_tokens[2].content.repeat(8);
+    let mut hit_state = FastState::default();
+    assert_eq!(
+        short_fast.next_match(&hit_input, &mut hit_state),
+        Some((0..12, 2))
+    );
+    assert_eq!(hit_state.failed_work_bytes, 24);
+    assert_eq!(short_fast.next_match(&hit_input, &mut hit_state), None);
+    assert!(hit_state.handed_over);
+    assert_eq!(hit_state.at, 12);
+    assert_eq!(hit_state.failed_work_bytes, 48);
+    let hit_got: Vec<_> = short_added.matches(&hit_input).collect();
+    let hit_want: Vec<_> = (0..8).map(|i| (i * 12..(i + 1) * 12, 2)).collect();
+    assert_eq!(hit_got, hit_want);
+}
+
+#[test]
+fn fast_added_miss_handover_switches_at_exact_miss_limit() {
+    use super::fast_added::FastState;
+
+    let ds_tokens = vec![
+        Added::plain("<｜User｜>".into(), 1),
+        Added::plain("<dsml:".into(), 2),
+        Added::plain("｜DSML｜".into(), 3),
+    ];
+    let ds = AddedTokens::build(&ds_tokens).unwrap().unwrap();
+    let probe_handover = |added: &AddedTokens, text: &str| -> bool {
+        let f = added.fast.as_ref().unwrap();
+        let mut st = FastState::default();
+        while f.next_match(text, &mut st).is_some() {}
+        st.handed_over
+    };
+
+    let p15_na = "\u{FF0C}a".repeat(15);
+    let p15_asc = "<x".repeat(15);
+    let under = format!("{p15_na}<｜User｜>{p15_asc}｜DSML｜");
+    assert!(!probe_handover(&ds, &under));
+    assert_eq!(
+        ds.matches(&under).collect::<Vec<_>>(),
+        naive_leftmost_longest(&ds_tokens, &under)
+    );
+    assert_eq!(
+        split_segments_owned(&ds, &under),
+        vec![
+            (None, p15_na),
+            (Some(1), String::new()),
+            (None, p15_asc),
+            (Some(3), String::new()),
+        ]
+    );
+
+    let p16_na = "\u{FF0C}a".repeat(16);
+    let at_na = format!("{p16_na}<｜User｜>中文，。？！<dsml:｜DSML｜<｜User｜>");
+    assert!(probe_handover(&ds, &at_na));
+    let got_a: Vec<_> = ds.matches(&at_na).collect();
+    assert_eq!(got_a, naive_leftmost_longest(&ds_tokens, &at_na));
+    assert_eq!(
+        got_a,
+        ds.matches_automaton_from(&at_na, 0).collect::<Vec<_>>()
+    );
+    assert_eq!(
+        split_segments_owned(&ds, &at_na),
+        vec![
+            (None, p16_na),
+            (Some(1), String::new()),
+            (None, "中文，。？！".to_owned()),
+            (Some(2), String::new()),
+            (Some(3), String::new()),
+            (Some(1), String::new()),
+        ]
+    );
+
+    let p16_asc = "<|".repeat(16);
+    let at_asc = format!("{p16_asc}<｜User｜>mid｜DSML｜");
+    assert!(probe_handover(&ds, &at_asc));
+    let got_asc: Vec<_> = ds.matches(&at_asc).collect();
+    assert_eq!(got_asc, naive_leftmost_longest(&ds_tokens, &at_asc));
+    assert_eq!(
+        got_asc,
+        ds.matches_automaton_from(&at_asc, 0).collect::<Vec<_>>()
+    );
+    assert_eq!(
+        split_segments_owned(&ds, &at_asc),
+        vec![
+            (None, p16_asc),
+            (Some(1), String::new()),
+            (None, "mid".to_owned()),
+            (Some(3), String::new()),
+        ]
+    );
+
+    let p16_lt = "<".repeat(16);
+    let adj = format!("{p16_lt}<｜User｜>");
+    assert!(probe_handover(&ds, &adj));
+    assert_eq!(
+        ds.matches(&adj).collect::<Vec<_>>(),
+        vec![(16..adj.len(), 0)]
+    );
+    assert_eq!(
+        split_segments_owned(&ds, &adj),
+        vec![(None, p16_lt), (Some(1), String::new())]
+    );
+}
+
+#[test]
+fn fast_added_matches_automaton_and_naive_oracle_across_adversarial_texts() {
+    let mk = |items: &[&str]| -> Vec<Added> {
+        items
+            .iter()
+            .enumerate()
+            .map(|(i, s)| Added::plain((*s).to_owned(), 1000 + i as u32))
+            .collect()
+    };
+    let vocabs: Vec<Vec<Added>> = vec![
+        mk(&[
+            "<|begin_of_text|>",
+            "<|im_start|>",
+            "<|im_end|>",
+            "<|eot_id|>",
+        ]),
+        mk(&["<unk>", "<s>", "</s>", "[INST]", "[/INST]", "[TOOL_CALLS]"]),
+        mk(&[
+            "<｜begin▁of▁sentence｜>",
+            "<｜User｜>",
+            "<dsml:",
+            "</dsml:",
+            "｜DSML｜",
+        ]),
+        mk(&["<|endoftext|>", "<|user|>", "[MASK]", "[gMASK]", "/plain"]),
+        mk(&["<>", "<ax>", "<ab:", "<abc>", "<abe>"]),
+        vec![
+            Added::plain("<|a|>".into(), 1),
+            Added::plain("<|a|>".into(), 2),
+            Added::plain("<|ab|>".into(), 3),
+        ],
+    ];
+    let atoms = [
+        "<|im_start|>",
+        "<|im_end|>",
+        "<|im_sta",
+        "im_start|>",
+        "<|im_xstart|>",
+        "<|<|im_start|>|>",
+        "<>",
+        "<:",
+        "<",
+        ">",
+        ":",
+        "[INST]",
+        "[/INST]",
+        "[",
+        "]",
+        "]<]speech[>[",
+        "]~b]",
+        "/plain",
+        "/pl",
+        "<｜User｜>",
+        "<dsml:",
+        "</dsml:",
+        "｜DSML｜",
+        "\u{FF5C}",
+        "\u{FF01}",
+        "plain ",
+        "a>b<c",
+    ];
+    let mut state = 0x9E37_79B9_7F4A_7C15u64;
+    let mut total_hits = 0usize;
+    for (v_idx, tokens) in vocabs.iter().enumerate() {
+        let added = AddedTokens::build(tokens).unwrap().unwrap();
+        assert!(added.fast.is_some(), "vocab={v_idx} must qualify");
+        let fixed = [
+            String::new(),
+            "<".repeat(200),
+            "<|".repeat(200),
+            "<|a".repeat(100),
+            "<|<|im_start|>|>｜DSML｜｜DSML｜<dsml:</dsml:[INST][/INST]/plain<".to_owned(),
+            "<|a|><|ab|>".to_owned(),
+            "no lead bytes at all here 1234567890".to_owned(),
+            "trailing<".to_owned(),
+            "trailing\u{FF5C}".to_owned(),
+        ];
+        for text in fixed.iter().map(String::as_str) {
+            let got: Vec<_> = added.matches(text).collect();
+            let auto: Vec<_> = added.matches_automaton_from(text, 0).collect();
+            let naive = naive_leftmost_longest(tokens, text);
+            assert_eq!(got, auto, "vocab={v_idx} automaton mismatch on {text:?}");
+            assert_eq!(got, naive, "vocab={v_idx} naive mismatch on {text:?}");
+            assert_eq!(
+                split_segments_owned(&added, text),
+                segments_from_matches(tokens, text, &naive),
+                "vocab={v_idx} split mismatch on {text:?}"
+            );
+            total_hits += got.len();
+        }
+        for round in 0..2_500 {
+            let parts = 1 + (round % 10);
+            let mut text = String::new();
+            for _ in 0..parts {
+                let idx = (pseudo_random(&mut state) as usize) % atoms.len();
+                text.push_str(atoms[idx]);
+            }
+            let got: Vec<_> = added.matches(&text).collect();
+            let auto: Vec<_> = added.matches_automaton_from(&text, 0).collect();
+            let naive = naive_leftmost_longest(tokens, &text);
+            assert_eq!(
+                got, auto,
+                "vocab={v_idx} round={round} automaton mismatch on {text:?}"
+            );
+            assert_eq!(
+                got, naive,
+                "vocab={v_idx} round={round} naive mismatch on {text:?}"
+            );
+            assert_eq!(
+                split_segments_owned(&added, &text),
+                segments_from_matches(tokens, &text, &naive),
+                "vocab={v_idx} round={round} split mismatch on {text:?}"
+            );
+            total_hits += got.len();
+        }
+    }
+    let dup_added = AddedTokens::build(&vocabs[5]).unwrap().unwrap();
+    assert_eq!(
+        dup_added.matches("<|a|><|ab|>").collect::<Vec<_>>(),
+        vec![(0..5, 0), (5..11, 2)]
+    );
+    assert_eq!(
+        split_segments_owned(&dup_added, "<|a|><|ab|>"),
+        vec![(Some(1), String::new()), (Some(3), String::new())]
+    );
+    assert!(
+        total_hits > 5_000,
+        "expected > 5,000 hits, got {total_hits}"
+    );
+}
+
+#[test]
+fn fast_added_two_set_preserves_raw_before_normalized_order_and_independent_handover() {
+    // 1. Both Fast, Normalizer::None: raw `<a]` (256) is a prefix of normalized `<a]x:` (258).
+    // Consulting raw first yields [256, b'x', b':', 259, 257]; reversed order would emit 258.
+    let (hf_ff, enc_ff) = byte_level_two_set_tokenizer("null", &["<a]", "<r]"], &["<a]x:", "<n>"]);
+    assert!(matches!(enc_ff.raw_added, AddedSlot::Fast(_)));
+    assert!(matches!(enc_ff.normalized_added, AddedSlot::Fast(_)));
+    assert_eq!(
+        enc_ff
+            .encode(Some(hf_ff.get_model()), "<a]x:<n><r]", false)
+            .unwrap(),
+        vec![256, 120, 58, 259, 257],
+    );
+
+    // 2. Both Fast, Normalizer::Nfc: raw `<\u{00E9}>` (256) and NFC-normalized `<e\u{0301}>` (258)
+    // share `<\u{00E9}>`; raw `<p]` (257) prefixes `<p]q:` (259). Composed input hits raw
+    // (256, 257); decomposed input misses raw and matches normalized (258) after NFC.
+    let (hf_nfc, enc_nfc) = byte_level_two_set_tokenizer(
+        r#"{"type":"NFC"}"#,
+        &["<\u{00E9}>", "<p]"],
+        &["<e\u{0301}>", "<p]q:"],
+    );
+    assert!(matches!(enc_nfc.raw_added, AddedSlot::Fast(_)));
+    assert!(matches!(enc_nfc.normalized_added, AddedSlot::Fast(_)));
+    assert_eq!(
+        enc_nfc
+            .encode(Some(hf_nfc.get_model()), "<\u{00E9}><p]q:", false)
+            .unwrap(),
+        vec![256, 257, 113, 58],
+    );
+    assert_eq!(
+        enc_nfc
+            .encode(Some(hf_nfc.get_model()), "<e\u{0301}>", false)
+            .unwrap(),
+        vec![258],
+    );
+
+    // 3. (Fast, Automaton): raw qualifies; normalized has internal closer `]` so uses Automaton.
+    let (hf_fa, enc_fa) = byte_level_two_set_tokenizer("null", &["<a]"], &["<a]x]", "<b]"]);
+    assert!(matches!(enc_fa.raw_added, AddedSlot::Fast(_)));
+    assert!(matches!(enc_fa.normalized_added, AddedSlot::Automaton(_)));
+    assert_eq!(
+        enc_fa
+            .encode(Some(hf_fa.get_model()), "<a]x]<b]", false)
+            .unwrap(),
+        vec![256, 120, 93, 258],
+    );
+
+    // 4. (Automaton, Fast): raw has 4 distinct lead bytes so uses Automaton; normalized is Fast.
+    let (hf_af, enc_af) =
+        byte_level_two_set_tokenizer("null", &["<a]", "[b]", "/c", "{d}"], &["<a]x:", "<n>"]);
+    assert!(matches!(enc_af.raw_added, AddedSlot::Automaton(_)));
+    assert!(matches!(enc_af.normalized_added, AddedSlot::Fast(_)));
+    assert_eq!(
+        enc_af
+            .encode(Some(hf_af.get_model()), "<a]x:<n>", false)
+            .unwrap(),
+        vec![256, 120, 58, 261],
+    );
+
+    // 5. (Automaton, Automaton): both sets use Automaton; raw still wins at position 0.
+    let (hf_aa, enc_aa) =
+        byte_level_two_set_tokenizer("null", &["<a]", "[b]", "/c", "{d}"], &["<a]x]", "<b]"]);
+    assert!(matches!(enc_aa.raw_added, AddedSlot::Automaton(_)));
+    assert!(matches!(enc_aa.normalized_added, AddedSlot::Automaton(_)));
+    assert_eq!(
+        enc_aa
+            .encode(Some(hf_aa.get_model()), "<a]x]<b]", false)
+            .unwrap(),
+        vec![256, 120, 93, 261],
+    );
+
+    // 6. Independent per-set handover: 16 raw misses hand raw over to automaton while still
+    // matching raw `<a]` (256) before normalized; 15 raw misses + 15 normalized misses leave
+    // neither set handed over when probed independently.
+    let p16 = "<x".repeat(16);
+    let handover_text = format!("{p16}<a]x:<n>");
+    let mut expected_handover = Vec::new();
+    for _ in 0..16 {
+        expected_handover.extend_from_slice(&[60, 120]);
+    }
+    expected_handover.extend_from_slice(&[256, 120, 58, 259]);
+    assert_eq!(
+        enc_ff
+            .encode(Some(hf_ff.get_model()), &handover_text, false)
+            .unwrap(),
+        expected_handover,
+    );
+
+    let (hf_ind, enc_ind) = byte_level_two_set_tokenizer("null", &["<a]"], &["[n>"]);
+    let raw_15 = "<x".repeat(15);
+    let norm_15 = "[x".repeat(15);
+    let ind_text = format!("{raw_15}<a]{norm_15}[n>");
+    let mut expected_ind = Vec::new();
+    for _ in 0..15 {
+        expected_ind.extend_from_slice(&[60, 120]);
+    }
+    expected_ind.push(256);
+    for _ in 0..15 {
+        expected_ind.extend_from_slice(&[91, 120]);
+    }
+    expected_ind.push(257);
+    assert_eq!(
+        enc_ind
+            .encode(Some(hf_ind.get_model()), &ind_text, false)
+            .unwrap(),
+        expected_ind,
+    );
+    let AddedSlot::Fast(raw_toks) = &enc_ind.raw_added else {
+        panic!("expected fast raw slot");
+    };
+    let AddedSlot::Fast(norm_toks) = &enc_ind.normalized_added else {
+        panic!("expected fast normalized slot");
+    };
+    let mut raw_state = FastState::default();
+    while raw_toks
+        .fast
+        .as_ref()
+        .unwrap()
+        .next_match(&ind_text, &mut raw_state)
+        .is_some()
+    {}
+    let mut norm_state = FastState::default();
+    while norm_toks
+        .fast
+        .as_ref()
+        .unwrap()
+        .next_match(&norm_15, &mut norm_state)
+        .is_some()
+    {}
+    assert!(!raw_state.handed_over, "15 raw misses must not hand over");
+    assert!(
+        !norm_state.handed_over,
+        "15 normalized misses must not hand over"
+    );
+}
+
+fn byte_level_two_set_tokenizer(
+    normalizer_json: &str,
+    raw_tokens: &[&str],
+    norm_tokens: &[&str],
+) -> (HfTokenizer, NativeEncoder) {
+    let mut base_bytes: Vec<u32> = (33..=126).chain(161..=172).chain(174..=255).collect();
+    let mut base_chars = base_bytes.clone();
+    let mut next_cp = 0u32;
+    for byte in 0..256u32 {
+        if !base_bytes.contains(&byte) {
+            base_bytes.push(byte);
+            base_chars.push(256 + next_cp);
+            next_cp += 1;
+        }
+    }
+    let mut pairs: Vec<(u32, u32)> = base_bytes.into_iter().zip(base_chars).collect();
+    pairs.sort_by_key(|p| p.0);
+    let vocab_entries: String = pairs
+        .into_iter()
+        .enumerate()
+        .map(|(id, (_, cp))| {
+            let key = serde_json::to_string(&char::from_u32(cp).unwrap().to_string()).unwrap();
+            format!("{key}:{id}")
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    let mut added = Vec::new();
+    let mut id = 256u32;
+    for &content in raw_tokens {
+        let esc = serde_json::to_string(content).unwrap();
+        added.push(format!(
+            r#"{{"id":{id},"content":{esc},"single_word":false,"lstrip":false,"rstrip":false,"normalized":false,"special":true}}"#
+        ));
+        id += 1;
+    }
+    for &content in norm_tokens {
+        let esc = serde_json::to_string(content).unwrap();
+        added.push(format!(
+            r#"{{"id":{id},"content":{esc},"single_word":false,"lstrip":false,"rstrip":false,"normalized":true,"special":false}}"#
+        ));
+        id += 1;
+    }
+    let json = format!(
+        r#"{{"version":"1.0","truncation":null,"padding":null,"added_tokens":[{}],"normalizer":{normalizer_json},"pre_tokenizer":{{"type":"ByteLevel","add_prefix_space":false,"trim_offsets":true,"use_regex":true}},"post_processor":null,"decoder":{{"type":"ByteLevel","add_prefix_space":true,"trim_offsets":true,"use_regex":true}},"model":{{"type":"BPE","dropout":null,"unk_token":null,"continuing_subword_prefix":null,"end_of_word_suffix":null,"fuse_unk":false,"byte_fallback":false,"ignore_merges":false,"vocab":{{{vocab_entries}}},"merges":[]}}}}"#,
+        added.join(",")
+    );
+    let hf = HfTokenizer::from_bytes(json.as_bytes()).expect("hf tokenizer");
+    let native = NativeEncoder::from_tokenizer(&hf).expect("native encoder");
+    (hf, native)
+}
+
+#[test]
+fn merged_fast_accepts_deepseek_and_two_frame_shapes_with_automaton_slots() {
+    let (hf_ds, enc_ds) = byte_level_two_set_tokenizer(
+        "null",
+        &["<｜begin｜>", "<｜box｜>", "｜DSML｜"],
+        &["<dsml:", "<think>", "<｜User｜>"],
+    );
+    assert!(enc_ds.merged_fast.is_some());
+    assert!(matches!(enc_ds.raw_added, AddedSlot::Automaton(_)));
+    assert!(matches!(enc_ds.normalized_added, AddedSlot::Automaton(_)));
+    let ds_cases: &[(&str, &[u32])] = &[
+        ("plain", &[112, 108, 97, 105, 110]),
+        (
+            "<｜begin｜>hi<think>mid｜DSML｜<dsml:<｜User｜><｜box｜>",
+            &[256, 104, 105, 260, 109, 105, 100, 258, 259, 261, 257],
+        ),
+        ("<x<｜box｜><dsml:｜DSML｜>", &[60, 120, 257, 259, 258, 62]),
+    ];
+    for &(sample, want_ids) in ds_cases {
+        let got = enc_ds
+            .encode(Some(hf_ds.get_model()), sample, false)
+            .unwrap();
+        assert_eq!(
+            got, want_ids,
+            "deepseek-shape literal mismatch on {sample:?}"
+        );
+        assert_eq!(
+            got,
+            hf_ds.encode(sample, false).unwrap().get_ids(),
+            "deepseek-shape hf mismatch on {sample:?}"
+        );
+    }
+
+    let (hf_two, mut enc_two) =
+        byte_level_two_set_tokenizer("null", &["<r0>", "<r1>"], &["[n0]", "[n1]"]);
+    assert!(enc_two.merged_fast.is_some());
+    let sample = "a<r0>b[n1]c[n0]<r1>d";
+    let got_two = enc_two
+        .encode(Some(hf_two.get_model()), sample, false)
+        .unwrap();
+    assert_eq!(got_two, vec![97, 256, 98, 259, 99, 258, 257, 100]);
+    assert_eq!(got_two, hf_two.encode(sample, false).unwrap().get_ids());
+
+    // Exact lead-byte budget combinations: open_len + residuals <= MAX_FAST_FIRST_BYTES (3).
+    let (_, enc_1o_2r) =
+        byte_level_two_set_tokenizer("null", &["<r0>", "<r1>", "qq"], &["<n0>", "dd"]);
+    assert!(enc_1o_2r.merged_fast.is_some());
+    let (_, enc_2o_1r) =
+        byte_level_two_set_tokenizer("null", &["<r0>", "<r1>", "qq"], &["[n0]", "[n1]"]);
+    assert!(enc_2o_1r.merged_fast.is_some());
+
+    // Poison merged IDs to prove `units` dispatches accepted vocabularies through `push_merged`.
+    for id in &mut enc_two.merged_fast.as_mut().unwrap().ids {
+        *id = 999;
+    }
+    let poisoned: Vec<u32> = enc_two
+        .units("a<r0>b[n1]", false, true)
+        .as_slice()
+        .iter()
+        .filter_map(|seg| match *seg {
+            Segment::Added(id) => Some(id),
+            Segment::Text(_) => None,
+        })
+        .collect();
+    assert_eq!(poisoned, vec![999, 999]);
+}
+
+#[test]
+fn merged_fast_refuses_every_overlap_and_box_boundary() {
+    type RefusalCase = (
+        &'static str,
+        &'static str,
+        &'static [&'static str],
+        &'static [&'static str],
+        &'static str,
+    );
+    let cases: &[RefusalCase] = &[
+        (
+            "interior-delim-closer",
+            "null",
+            &["<a:b>", "<r1>"],
+            &["<c:", "<n1>"],
+            "<a:b><c:",
+        ),
+        (
+            "interior-delim-opener",
+            "null",
+            &["<a<b>", "<r1>"],
+            &["<n0>", "<n1>"],
+            "<a<b><n0>",
+        ),
+        (
+            "residual-has-delim",
+            "null",
+            &["<r0>", "<r1>", "x<y"],
+            &["<n0>", "<n1>"],
+            "x<y<r0><n0>",
+        ),
+        (
+            "residual-inside-framed-raw-in-norm",
+            "null",
+            &["<r0>", "<r1>", "mid"],
+            &["<amid>", "<n1>"],
+            "<amid>mid",
+        ),
+        (
+            "residual-inside-framed-norm-in-raw",
+            "null",
+            &["<amid>", "<r1>"],
+            &["<n0>", "<n1>", "mid"],
+            "<amid>mid",
+        ),
+        (
+            "residual-substring-raw-contains-norm",
+            "null",
+            &["<r0>", "<r1>", "abcd"],
+            &["<n0>", "<n1>", "bc"],
+            "abcd",
+        ),
+        (
+            "residual-substring-norm-contains-raw",
+            "null",
+            &["<r0>", "<r1>", "bc"],
+            &["<n0>", "<n1>", "abcd"],
+            "abcd",
+        ),
+        (
+            "three-closers-in-group",
+            "null",
+            &["<r0>", "<r1]"],
+            &["<n0:", "<n1>"],
+            "<r0><r1]<n0:",
+        ),
+        (
+            "len-one-token",
+            "null",
+            &["<r0>", "<r1>", "x"],
+            &["<n0>", "<n1>"],
+            "<r0>x<n0>",
+        ),
+        (
+            "one-byte-boundary-raw-left",
+            "null",
+            &["<r0>", "<r1>", "ab"],
+            &["<n0>", "<n1>", "bc"],
+            "abc",
+        ),
+        (
+            "one-byte-boundary-norm-left",
+            "null",
+            &["<r0>", "<r1>", "bc"],
+            &["<n0>", "<n1>", "ab"],
+            "abc",
+        ),
+        (
+            "two-byte-boundary-raw-left",
+            "null",
+            &["<r0>", "<r1>", "zab"],
+            &["<n0>", "<n1>", "abw"],
+            "zabw",
+        ),
+        (
+            "two-byte-boundary-norm-left",
+            "null",
+            &["<r0>", "<r1>", "abw"],
+            &["<n0>", "<n1>", "zab"],
+            "zabw",
+        ),
+        (
+            "one-opener-three-residuals",
+            "null",
+            &["<r0>", "<r1>", "qq", "ww"],
+            &["<n0>", "<n1>", "dd"],
+            "<r0>qqdd<n0>",
+        ),
+        (
+            "two-openers-two-residuals",
+            "null",
+            &["<r0>", "<r1>", "qq"],
+            &["[n0]", "[n1]", "dd"],
+            "<r0>qqdd[n0]",
+        ),
+        ("no-opener-group", "null", &["<r0>"], &["[n0]"], "<r0>[n0]"),
+        (
+            "three-framed-groups",
+            "null",
+            &["<r0>", "<r1>", "[r2]", "[r3]"],
+            &["{n0}", "{n1}"],
+            "<r0>[r2]{n0}",
+        ),
+        (
+            "open-equals-closer",
+            "null",
+            &["<r0>", "<r1>"],
+            &[">n0<", ">n1<"],
+            "<r0>>n0<",
+        ),
+        (
+            "nfc-normalizer",
+            r#"{"type":"NFC"}"#,
+            &["<r0>", "<r1>"],
+            &["<n0>", "<n1>"],
+            "<r0><n0>",
+        ),
+    ];
+    for &(label, norm_json, raw, norm, sample) in cases {
+        let (hf, enc) = byte_level_two_set_tokenizer(norm_json, raw, norm);
+        assert!(enc.merged_fast.is_none(), "case {label} must refuse merge");
+        let want = hf.encode(sample, false).unwrap().get_ids().to_vec();
+        let got = enc.encode(Some(hf.get_model()), sample, false).unwrap();
+        assert_eq!(got, want, "refused case {label} parity mismatch");
+    }
+
+    // Direct verifier pins for checks also enforced downstream by `FastAdded::of`.
+    assert!(!are_disjoint_framed_sets(
+        &[
+            Added::plain("<same>".into(), 1),
+            Added::plain("<r1>".into(), 2)
+        ],
+        &[
+            Added::plain("<same>".into(), 3),
+            Added::plain("<n1>".into(), 4)
+        ],
+    ));
+    assert!(!are_disjoint_framed_sets(
+        &[
+            Added::plain("<r0>".into(), 1),
+            Added::plain("<r1]".into(), 2)
+        ],
+        &[
+            Added::plain("<n0:".into(), 3),
+            Added::plain("<n1>".into(), 4)
+        ],
+    ));
+    assert!(!are_disjoint_framed_sets(
+        &[
+            Added::plain("<r0>".into(), 1),
+            Added::plain("qq".into(), 2),
+            Added::plain("ww".into(), 3),
+        ],
+        &[Added::plain("<n0>".into(), 4), Added::plain("dd".into(), 5)],
+    ));
+    assert!(!are_disjoint_framed_sets(
+        &[
+            Added::plain("<r0>".into(), 1),
+            Added::plain("<r1>".into(), 2),
+            Added::plain("qq".into(), 3),
+        ],
+        &[
+            Added::plain("[n0]".into(), 4),
+            Added::plain("[n1]".into(), 5),
+            Added::plain("dd".into(), 6),
+        ],
+    ));
+
+    // Exact thresholds: empty sets, min/max token bytes (1, 2, 96, 97), max tokens (2048, 2049),
+    // both strip flags, and raw_framed > norm_framed orientation.
+    assert!(!are_disjoint_framed_sets(
+        &[],
+        &[
+            Added::plain("<n0>".into(), 1),
+            Added::plain("<n1>".into(), 2),
+        ],
+    ));
+    assert!(!are_disjoint_framed_sets(
+        &[
+            Added::plain("<r0>".into(), 1),
+            Added::plain("<r1>".into(), 2),
+        ],
+        &[],
+    ));
+    assert!(!are_disjoint_framed_sets(
+        &[Added::plain("<r0>".into(), 1), Added::plain("x".into(), 2)],
+        &[Added::plain("<n0>".into(), 3)],
+    ));
+    assert!(are_disjoint_framed_sets(
+        &[Added::plain("<>".into(), 1), Added::plain("<r1>".into(), 2)],
+        &[Added::plain("<n0>".into(), 3)],
+    ));
+    let max_ok = format!("<{}>", "a".repeat(94));
+    assert_eq!(max_ok.len(), 96);
+    assert!(are_disjoint_framed_sets(
+        &[Added::plain(max_ok, 1), Added::plain("<r1>".into(), 2)],
+        &[Added::plain("<n0>".into(), 3)],
+    ));
+    let max_over = format!("<{}>", "a".repeat(95));
+    assert_eq!(max_over.len(), 97);
+    assert!(!are_disjoint_framed_sets(
+        &[Added::plain(max_over, 1), Added::plain("<r1>".into(), 2)],
+        &[Added::plain("<n0>".into(), 3)],
+    ));
+    let at_cap: Vec<Added> = (0..2_047)
+        .map(|i| Added::plain(format!("<r{i}>"), i as u32))
+        .collect();
+    assert!(are_disjoint_framed_sets(
+        &at_cap,
+        &[Added::plain("<n0>".into(), 9999)],
+    ));
+    assert!(!are_disjoint_framed_sets(
+        &at_cap[..4],
+        &[
+            Added::plain("<n0>".into(), 9998),
+            Added::plain("<r0>".into(), 9999),
+        ],
+    ));
+    let over_cap: Vec<Added> = (0..2_048)
+        .map(|i| Added::plain(format!("<r{i}>"), i as u32))
+        .collect();
+    assert!(!are_disjoint_framed_sets(
+        &over_cap,
+        &[Added::plain("<n0>".into(), 9999)],
+    ));
+    for (lstrip, rstrip) in [(true, false), (false, true)] {
+        let stripped = Added {
+            content: "<r0>".into(),
+            id: 1,
+            lstrip,
+            rstrip,
+        };
+        assert!(!are_disjoint_framed_sets(
+            &[stripped, Added::plain("<r1>".into(), 2)],
+            &[Added::plain("<n0>".into(), 3)],
+        ));
+    }
+}
+
+#[test]
+fn merged_fast_handover_uses_two_automata_and_bounds_work_without_match_refill() {
+    let (hf, mut enc) = byte_level_two_set_tokenizer(
+        "null",
+        &[
+            "<｜begin｜>",
+            "<｜place_holder_no_1234567890｜>",
+            "｜DSML｜",
+        ],
+        &["<dsml:", "<think>"],
+    );
+    assert!(enc.merged_fast.is_some());
+    assert!(matches!(enc.raw_added, AddedSlot::Automaton(_)));
+    assert!(matches!(enc.normalized_added, AddedSlot::Automaton(_)));
+
+    let miss_run = "<x".repeat(usize::from(fast_added::HANDOVER_MISS_LIMIT) + 2);
+    let sample = format!("<｜begin｜><dsml:before{miss_run}<dsml:｜DSML｜<｜begin｜><think>after");
+    let mut want_sample = vec![
+        256,
+        259,
+        b'b' as u32,
+        b'e' as u32,
+        b'f' as u32,
+        b'o' as u32,
+        b'r' as u32,
+        b'e' as u32,
+    ];
+    for _ in 0..usize::from(fast_added::HANDOVER_MISS_LIMIT) + 2 {
+        want_sample.extend_from_slice(&[b'<' as u32, b'x' as u32]);
+    }
+    want_sample.extend_from_slice(&[
+        259,
+        258,
+        256,
+        260,
+        b'a' as u32,
+        b'f' as u32,
+        b't' as u32,
+        b'e' as u32,
+        b'r' as u32,
+    ]);
+    let got_sample = enc.encode(Some(hf.get_model()), &sample, false).unwrap();
+    assert_eq!(got_sample, want_sample);
+    assert_eq!(
+        got_sample,
+        hf.encode(sample.as_str(), false).unwrap().get_ids()
+    );
+
+    let interleaved = "<｜<｜<｜<｜<｜<｜<dsml:".repeat(128);
+    let mut state = FastState::default();
+    let merged = enc.merged_fast.as_ref().unwrap();
+    let mut pre_handover_matches = 0usize;
+    while merged.fast.next_match(&interleaved, &mut state).is_some() {
+        pre_handover_matches += 1;
+    }
+    assert!(
+        state.handed_over && pre_handover_matches > 0,
+        "interleaved matches must still trip the work budget without refilling"
+    );
+    assert!(state.failed_work_bytes <= interleaved.len() / 2);
+    assert_eq!(
+        enc.encode(Some(hf.get_model()), &interleaved, false)
+            .unwrap(),
+        hf.encode(interleaved.as_str(), false).unwrap().get_ids(),
+    );
+
+    // Work-budget handover with fewer than HANDOVER_MISS_LIMIT (16) misses total.
+    let miss_33 = format!("<d{}>", "a".repeat(30));
+    let budget_text = format!("{miss_33}{miss_33}{miss_33}<dsml:");
+    let mut budget_state = FastState::default();
+    assert!(merged
+        .fast
+        .next_match(&budget_text, &mut budget_state)
+        .is_none());
+    assert!(budget_state.handed_over);
+    assert!(
+        budget_state.failed_work_bytes > 0
+            && budget_state.failed_work_bytes <= budget_text.len() / 2
+    );
+    let got_budget = enc
+        .encode(Some(hf.get_model()), &budget_text, false)
+        .unwrap();
+    let mut want_budget: Vec<u32> = format!("{miss_33}{miss_33}{miss_33}")
+        .bytes()
+        .map(u32::from)
+        .collect();
+    want_budget.push(259);
+    assert_eq!(got_budget, want_budget);
+    assert_eq!(
+        got_budget,
+        hf.encode(budget_text.as_str(), false).unwrap().get_ids()
+    );
+
+    let merged_mut = enc.merged_fast.as_mut().unwrap();
+    for id in &mut merged_mut.ids {
+        *id = 999;
+    }
+    let split_ids = |text: &str| -> Vec<u32> {
+        enc.units(text, false, true)
+            .as_slice()
+            .iter()
+            .filter_map(|seg| match *seg {
+                Segment::Added(id) => Some(id),
+                Segment::Text(_) => None,
+            })
+            .collect()
+    };
+    let straddling = format!("<｜begin｜>{miss_run}<dsml:");
+    assert_eq!(
+        split_ids(&straddling),
+        vec![999, 259],
+        "units must serve pre-handover match via merged_fast and post-handover via automata"
+    );
+    let handover_at_start = format!("{miss_run}<｜begin｜>｜DSML｜<dsml:");
+    assert_eq!(
+        split_ids(&handover_at_start),
+        vec![256, 258, 259],
+        "post-handover matches must be served by raw_added and normalized_added automata"
+    );
+
+    let tag = "<|end_of_msg|>";
+    let tag_home = FxBuildHasher.hash_one(tag.as_bytes()) as usize & 3;
+    let collider = (0u64..10_000)
+        .map(|i| format!("<c{i:02}>"))
+        .find(|cand| (FxBuildHasher.hash_one(cand.as_bytes()) as usize & 3) == tag_home)
+        .expect("unequal-length slot collider");
+    let (_, floor_enc) = byte_level_two_set_tokenizer("null", &[collider.as_str()], &[tag]);
+    let floor_merged = floor_enc.merged_fast.as_ref().expect("merged fast");
+    let mut floor_state = FastState::default();
+    assert_eq!(
+        floor_merged.fast.next_match(tag, &mut floor_state),
+        Some((0..14, 1))
+    );
+    assert!(!floor_state.handed_over);
+    assert_eq!(floor_state.failed_work_bytes, 1);
+}
+
+#[test]
+fn merged_fast_handover_resumes_both_automata_at_relative_offset() {
+    let (_, mut enc) = byte_level_two_set_tokenizer("null", &["<r0>", "<r1>"], &["<n0>", "<n1>"]);
+    enc.merged_fast = MergedFast::try_build(
+        Normalizer::None,
+        &[
+            Added::plain("<z0>".into(), 900),
+            Added::plain("<z1>".into(), 901),
+        ],
+        &[Added::plain("<y0>".into(), 902)],
+    );
+    #[derive(Debug, PartialEq)]
+    enum Seg<'t> {
+        Text(&'t str),
+        Added(u32),
+    }
+    fn segments<'t>(e: &NativeEncoder, text: &'t str) -> Vec<Seg<'t>> {
+        let units = e.units(text, false, true);
+        units
+            .as_slice()
+            .iter()
+            .map(|seg| match *seg {
+                Segment::Text(s) => Seg::Text(s),
+                Segment::Added(id) => Seg::Added(id),
+            })
+            .collect()
+    }
+    let added_ids = |text: &str| -> Vec<u32> {
+        segments(&enc, text)
+            .into_iter()
+            .filter_map(|seg| match seg {
+                Seg::Added(id) => Some(id),
+                Seg::Text(_) => None,
+            })
+            .collect()
+    };
+    let miss15 = "<x".repeat(usize::from(fast_added::HANDOVER_MISS_LIMIT) - 1);
+
+    // Miss #16 at byte 30 sets state.at = 31; raw/norm automata must skip byte 30 and resume at 31.
+    assert_eq!(added_ids(&format!("{miss15}<r0><r1><n1>")), vec![257, 259]);
+    assert_eq!(added_ids(&format!("{miss15}<n0><n1><r1>")), vec![259, 257]);
+    assert_eq!(added_ids(&format!("{miss15}<<r1>")), vec![257]);
+    assert_eq!(added_ids(&format!("{miss15}<<n1>")), vec![259]);
+    let with_cursor = format!("<z0>{miss15}<<r1><n1>");
+    assert_eq!(
+        segments(&enc, &with_cursor),
+        vec![
+            Seg::Added(900),
+            Seg::Text(&with_cursor[4..35]),
+            Seg::Added(257),
+            Seg::Added(259),
+        ]
+    );
+
+    // Late handover after a long plain prefix preserves the full text gap and exact literal IDs.
+    let (hf_late, enc_late) = byte_level_two_set_tokenizer(
+        "null",
+        &["<r>", "<r_long_padding_token_1234567890>"],
+        &["<n>"],
+    );
+    assert!(enc_late.merged_fast.is_some());
+    let late = format!("{}{}<r><n>", "a".repeat(200), "<x".repeat(16));
+    assert_eq!(
+        segments(&enc_late, &late),
+        vec![Seg::Text(&late[..232]), Seg::Added(256), Seg::Added(258)]
+    );
+    let mut want_late = vec![b'a' as u32; 200];
+    for _ in 0..16 {
+        want_late.extend_from_slice(&[b'<' as u32, b'x' as u32]);
+    }
+    want_late.extend_from_slice(&[256, 258]);
+    let got_late = enc_late
+        .encode(Some(hf_late.get_model()), &late, false)
+        .unwrap();
+    assert_eq!(got_late, want_late);
+    assert_eq!(
+        got_late,
+        hf_late.encode(late.as_str(), false).unwrap().get_ids()
+    );
+
+    // Exhaustive short-text handovers across lengths 4..=96 covering miss and budget triggers.
+    let miss_long = format!("<r{}>", "q".repeat(28));
+    for len in 4..=96usize {
+        for pat in [
+            format!("{}{}<r><n>", "p".repeat(len), "<x".repeat(16)),
+            format!("<r>{}{}<n>", "p".repeat(len), "<x".repeat(16)),
+            format!("<n>{}{}<r>", "p".repeat(len), "<x".repeat(16)),
+            format!("{}{miss_long}{miss_long}<n><r>", "p".repeat(len % 32)),
+        ] {
+            let text = &pat[..pat.len().min(len + 64)];
+            let got = enc_late
+                .encode(Some(hf_late.get_model()), text, false)
+                .unwrap();
+            let want = hf_late.encode(text, false).unwrap().get_ids().to_vec();
+            assert_eq!(
+                got, want,
+                "short handover mismatch at len={len} on {text:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn ranges_equal_verifies_controls_gaps_prefixes_and_invalid_spans() {
+    let tokens = deepseek_shaped_added(&[
+        "<｜DSML｜",
+        "<｜DSML｜call>",
+        "<x",
+        "<x<think>",
+        "<a<｜User｜>",
+    ]);
+    let matcher = ControlMatcher::build(&tokens)
+        .expect("build")
+        .expect("non-empty");
+    assert!(matcher.fast.is_some());
+
+    let fast_before = RANGES_EQUAL_FAST_CALLS.with(Cell::get);
+    let fb_before = RANGES_EQUAL_FALLBACK_CALLS.with(Cell::get);
+    let pfx_before = RANGES_EQUAL_PREFIX_NFA_CALLS.with(Cell::get);
+
+    let clean = "<｜User｜>hello<｜Assistant｜><think>";
+    let true_spans: Vec<Range<usize>> = matcher.added.ranges(clean).collect();
+    assert_eq!(true_spans.len(), 3);
+    assert!(matcher.ranges_equal(clean, &true_spans));
+    assert!(!matcher.ranges_equal(clean, &true_spans[..2]));
+    let mut extra = true_spans.clone();
+    extra.push(clean.len()..clean.len());
+    assert!(!matcher.ranges_equal(clean, &extra));
+    let mut shifted = true_spans.clone();
+    shifted[1] = (shifted[1].start + 1)..shifted[1].end;
+    assert!(!matcher.ranges_equal(clean, &shifted));
+    assert!(!matcher.ranges_equal(clean, &[true_spans[1].clone(), true_spans[0].clone()]));
+    assert!(!matcher.ranges_equal(clean, &[0..true_spans[0].end, 0..true_spans[0].end]));
+    assert!(!matcher.ranges_equal("<think>", &[0..7, 0..7]));
+    assert!(!matcher.ranges_equal(clean, std::slice::from_ref(&(0..clean.len() + 1))));
+    // Byte 2 lies inside the 3-byte UTF-8 '｜' in `<｜User｜>`.
+    assert!(!matcher.ranges_equal(clean, std::slice::from_ref(&(0..2))));
+
+    let forged_mid = "<｜User｜>a<think>b<｜Assistant｜>";
+    let outer = vec![
+        0.."<｜User｜>".len(),
+        forged_mid.len() - "<｜Assistant｜>".len()..forged_mid.len(),
+    ];
+    assert!(!matcher.ranges_equal(forged_mid, &outer));
+    let forged_tail = "<｜User｜>ok｜DSML｜";
+    assert!(!matcher.ranges_equal(forged_tail, std::slice::from_ref(&(0.."<｜User｜>".len()))));
+
+    let cross = "x<a<｜User｜>";
+    let user_start = cross.find("<｜User｜>").expect("user");
+    assert!(!matcher.ranges_equal(cross, std::slice::from_ref(&(user_start..cross.len()))));
+
+    let pfx_ok = "<｜DSML｜plain";
+    assert!(matcher.ranges_equal(pfx_ok, std::slice::from_ref(&(0.."<｜DSML｜".len()))));
+    let pfx_long = "<｜DSML｜call>";
+    assert!(!matcher.ranges_equal(pfx_long, std::slice::from_ref(&(0.."<｜DSML｜".len()))));
+    assert!(matcher.ranges_equal(pfx_long, std::slice::from_ref(&(0..pfx_long.len()))));
+    let adj_text = "<x<think>";
+    let adj_split = [0.."<x".len(), "<x".len()..adj_text.len()];
+    assert!(!matcher.ranges_equal(adj_text, &adj_split));
+
+    assert_eq!(RANGES_EQUAL_FAST_CALLS.with(Cell::get), fast_before + 16);
+    assert_eq!(RANGES_EQUAL_FALLBACK_CALLS.with(Cell::get), fb_before);
+    assert_eq!(
+        RANGES_EQUAL_PREFIX_NFA_CALLS.with(Cell::get),
+        pfx_before + 3
+    );
+}
+
+#[test]
+fn exact_controls_handles_collisions_wraparound_prefixes_and_extensions() {
+    let mut tokens: Vec<Added> = (0..1000u32)
+        .map(|i| Added::plain(format!("<｜place▁holder▁no▁{i}｜>"), 1000 + i))
+        .collect();
+    tokens.push(Added::plain("<｜place▁holder▁no▁0｜>ext".to_owned(), 2000));
+    let cap = (tokens.len() + 2)
+        .checked_mul(2)
+        .unwrap()
+        .next_power_of_two();
+    let mask = cap - 1;
+    let mut wrap_keys = 0u32;
+    let mut probe = 0u32;
+    while wrap_keys < 2 {
+        let s = format!("<｜wrap_{probe}｜>");
+        if FxBuildHasher.hash_one(s.as_bytes()) as usize & mask == mask {
+            tokens.push(Added::plain(s, 3000 + wrap_keys));
+            wrap_keys += 1;
+        }
+        probe += 1;
+    }
+    let exact = ExactControls::build(&tokens).expect("exact table");
+    assert_eq!(exact.buckets.len(), cap);
+    let mut collisions = 0usize;
+    let mut wraparounds = 0usize;
+    for token in &tokens {
+        let key = token.content.as_bytes();
+        let home = FxBuildHasher.hash_one(key) as usize & mask;
+        let mut slot = home;
+        let mut steps = 0usize;
+        loop {
+            let entry = exact.buckets[slot];
+            assert_ne!(entry, ExactControls::EMPTY, "missing {token:?}");
+            let (start, packed) = exact.spans[entry as usize];
+            let len = (packed & !ExactControls::NON_PREFIX_BIT) as usize;
+            if &exact.bytes[start as usize..start as usize + len] == key {
+                break;
+            }
+            steps += 1;
+            let next = (slot + 1) & mask;
+            if next < slot {
+                wraparounds += 1;
+            }
+            slot = next;
+        }
+        if steps > 0 {
+            collisions += 1;
+        }
+        let expected_non_prefix = token.content != "<｜place▁holder▁no▁0｜>";
+        assert_eq!(
+            exact.get(key),
+            Some(expected_non_prefix),
+            "{}",
+            token.content
+        );
+        assert_eq!(
+            exact.get(&key[..key.len() - 1]),
+            None,
+            "prefix of {}",
+            token.content
+        );
+        let ext = format!("{}x", token.content);
+        assert_eq!(
+            exact.get(ext.as_bytes()),
+            None,
+            "extension of {}",
+            token.content
+        );
+    }
+    assert!(collisions > 0, "1003 keys must exercise collision probing");
+    assert!(
+        wraparounds > 0,
+        "two keys hashing to mask must wrap around bucket 0"
+    );
+}
+
+#[test]
+fn ranges_equal_falls_back_for_flagged_and_non_first_bytes_vocabularies() {
+    let mut lstrip_tokens = deepseek_shaped_added(&[]);
+    lstrip_tokens[1].lstrip = true;
+    let lstrip_matcher = ControlMatcher::build(&lstrip_tokens)
+        .expect("build")
+        .expect("non-empty");
+    assert!(lstrip_matcher.fast.is_none());
+
+    let mut rstrip_tokens = deepseek_shaped_added(&[]);
+    rstrip_tokens[1].rstrip = true;
+    let rstrip_matcher = ControlMatcher::build(&rstrip_tokens)
+        .expect("build")
+        .expect("non-empty");
+    assert!(rstrip_matcher.fast.is_none());
+
+    let one_lead = ControlMatcher::build(&[
+        Added::plain("<bos>".into(), 1),
+        Added::plain("<eos>".into(), 2),
+    ])
+    .expect("build")
+    .expect("non-empty");
+    assert!(one_lead.fast.is_none());
+
+    let fast_before = RANGES_EQUAL_FAST_CALLS.with(Cell::get);
+    let fb_before = RANGES_EQUAL_FALLBACK_CALLS.with(Cell::get);
+
+    let ltext = " <｜User｜>";
+    let ltrue: Vec<Range<usize>> = lstrip_matcher.added.ranges(ltext).collect();
+    assert_eq!(ltrue, vec![0..ltext.len()]);
+    assert!(lstrip_matcher.ranges_equal(ltext, &ltrue));
+    assert!(!lstrip_matcher.ranges_equal(ltext, std::slice::from_ref(&(1..ltext.len()))));
+
+    let rtext = "<｜User｜> ";
+    let rtrue: Vec<Range<usize>> = rstrip_matcher.added.ranges(rtext).collect();
+    assert_eq!(rtrue, vec![0..rtext.len()]);
+    assert!(rstrip_matcher.ranges_equal(rtext, &rtrue));
+
+    assert!(one_lead.ranges_equal("<bos>hi<eos>", &[0..5, 7..12]));
+
+    assert_eq!(RANGES_EQUAL_FAST_CALLS.with(Cell::get), fast_before);
+    assert_eq!(RANGES_EQUAL_FALLBACK_CALLS.with(Cell::get), fb_before + 4);
 }
 
 #[test]
@@ -9085,6 +11023,398 @@ fn which_walks_ask_by_the_folded_forms() {
                 "only the chain walk takes in_window_split (walk {walk}): {total:?}"
             );
         }
+    }
+}
+
+#[test]
+fn cased_ascii_lean_road_gates_and_handoff_at_512_bytes() {
+    let mut state = 0x5C0F_E000_0000_0042u64;
+    let cased_shape = Shape {
+        name: "cased-single",
+        normalizer: Normalizer::None,
+        pre_tokenizers: vec![
+            split(CASED, SplitDelimiterBehavior::Isolated, false),
+            byte_level(false),
+        ],
+        ignore_merges: false,
+        special: &["<|endoftext|>"],
+        added: &[],
+        stripped: &[],
+    };
+    let uncased_shape = shapes()
+        .into_iter()
+        .find(|s| s.name == "cl100k-ignore-merges")
+        .expect("cl100k shape");
+
+    let cased_tok = tokenizer_of(&cased_shape, &mut state);
+    let cased_nat = seeded(&cased_tok);
+    let uncased_tok = tokenizer_of(&uncased_shape, &mut state);
+    let uncased_nat = seeded(&uncased_tok);
+
+    let run = |label: &str, tok: &tokenizers::Tokenizer, nat: &NativeEncoder, text: &str| {
+        let want = tok
+            .encode(text, false)
+            .expect("reference encode")
+            .get_ids()
+            .to_vec();
+        Walks::reset();
+        CASED_ASCII_UNITS.with(|n| n.set(0));
+        CASED_GENERAL_UNITS.with(|n| n.set(0));
+        let got = nat
+            .encode_with(Some(tok.get_model()), text, false, false)
+            .expect("native encode");
+        assert_eq!(got, want, "ids diverged on {label} (len={})", text.len());
+        (
+            CASED_ASCII_UNITS.with(Cell::get),
+            CASED_GENERAL_UNITS.with(Cell::get),
+            Walks::counted(),
+        )
+    };
+
+    let (ascii_units, general_units, walks) = run("empty", &cased_tok, &cased_nat, "");
+    assert_eq!(ascii_units, 0, "empty input must emit no units");
+    assert_eq!(general_units, 0, "empty input must emit no general units");
+    assert_eq!(walks.units[Walks::CASED_BLOCKS], 0);
+    assert_eq!(walks.units[Walks::CASED_ASKED_AHEAD], 0);
+
+    let base_ascii = "Hello, world! It's 123 and we're testing. ".repeat(16);
+    let len_511 = &base_ascii[..block::MIN_BYTES - 1];
+    let len_512 = &base_ascii[..block::MIN_BYTES];
+    let len_513 = &base_ascii[..block::MIN_BYTES + 1];
+
+    let (u511, g511, w511) = run("ascii_511", &cased_tok, &cased_nat, len_511);
+    assert_eq!(u511, 1, "511-byte ASCII cased unit must take lean path");
+    assert_eq!(g511, 0, "511-byte ASCII cased unit must not enter general");
+    assert_eq!(w511.units[Walks::CASED_BLOCKS], 0);
+    assert_eq!(w511.units[Walks::CASED_ASKED_AHEAD], 0);
+
+    for (len, s) in [(512, len_512), (513, len_513)] {
+        let (u, g, w) = run(&format!("ascii_{len}"), &cased_tok, &cased_nat, s);
+        assert_eq!(u, 0, "{len}-byte ASCII cased unit must hand off to blocks");
+        assert_eq!(g, 0, "{len}-byte ASCII cased unit must not enter general");
+        assert_eq!(
+            w.units[Walks::CASED_BLOCKS],
+            1,
+            "{len}-byte ASCII cased unit must run cased block road"
+        );
+        assert_eq!(
+            w.units[Walks::CASED_ASKED_AHEAD],
+            0,
+            "{len}-byte ASCII cased unit must not run asked-ahead road"
+        );
+    }
+
+    let non_ascii_stretched = format!("{}é", "a".repeat(block::MIN_BYTES));
+    let (u_str, g_str, w_str) = run(
+        "non_ascii_ge_512_with_stretch",
+        &cased_tok,
+        &cased_nat,
+        &non_ascii_stretched,
+    );
+    assert_eq!(
+        u_str, 0,
+        ">=512-byte stretched non-ASCII unit must never take cased ASCII lean path"
+    );
+    assert_eq!(
+        g_str, 0,
+        ">=512-byte stretched non-ASCII unit hands off to cased blocks"
+    );
+    assert_eq!(w_str.units[Walks::CASED_BLOCKS], 1);
+    assert_eq!(w_str.units[Walks::CASED_ASKED_AHEAD], 0);
+    assert_eq!(w_str.units[Walks::SINGLE_STAGE], 0);
+
+    let non_ascii_no_stretch = "aé".repeat(200);
+    let (u_ns, g_ns, w_ns) = run(
+        "non_ascii_ge_512_without_stretch",
+        &cased_tok,
+        &cased_nat,
+        &non_ascii_no_stretch,
+    );
+    assert_eq!(
+        u_ns, 0,
+        ">=512-byte unstretched non-ASCII unit must never take cased ASCII lean path"
+    );
+    assert_eq!(
+        g_ns, 1,
+        ">=512-byte unstretched non-ASCII unit must enter general cased matcher"
+    );
+    assert_eq!(w_ns.units[Walks::CASED_BLOCKS], 0);
+    assert_eq!(w_ns.units[Walks::CASED_ASKED_AHEAD], 0);
+    assert_eq!(w_ns.units[Walks::SINGLE_STAGE], 1);
+
+    for non_ascii in ["\u{0080}", "é", "中"] {
+        for sample in [
+            format!("{non_ascii}hello world 123"),
+            format!("hello {non_ascii} world 123"),
+            format!("hello world 123{non_ascii}"),
+        ] {
+            let (u, g, w) = run(&sample, &cased_tok, &cased_nat, &sample);
+            assert_eq!(
+                u, 0,
+                "non-ASCII sample {sample:?} must never take cased ASCII lean path"
+            );
+            assert_eq!(
+                g, 1,
+                "non-ASCII sample {sample:?} must enter general cased matcher"
+            );
+            assert_eq!(
+                w.units[Walks::SINGLE_STAGE],
+                1,
+                "non-ASCII sample {sample:?} must run single-stage general path"
+            );
+        }
+    }
+
+    let adjacent = "Hello world!<|endoftext|>H\u{00e9}llo world!<|endoftext|>we're ok";
+    let (u_adj, g_adj, w_adj) = run("adjacent_mixed", &cased_tok, &cased_nat, adjacent);
+    assert_eq!(
+        u_adj, 2,
+        "only the two pure-ASCII units around added tokens may take cased ASCII lean path"
+    );
+    assert_eq!(
+        g_adj, 1,
+        "the non-ASCII unit between added tokens must enter general cased matcher"
+    );
+    assert_eq!(w_adj.units[Walks::SINGLE_STAGE], 3);
+
+    let (u_unc, g_unc, w_unc) = run("uncased_511", &uncased_tok, &uncased_nat, len_511);
+    assert_eq!(
+        u_unc, 0,
+        "uncased family must never take cased ASCII lean path"
+    );
+    assert_eq!(g_unc, 0, "uncased family must never enter cased matcher");
+    assert_eq!(w_unc.units[Walks::SINGLE_STAGE], 1);
+
+    let kimi_shape = Shape {
+        name: "kimi-run-single",
+        normalizer: Normalizer::None,
+        pre_tokenizers: vec![
+            split(KIMI_K2_PATTERN, SplitDelimiterBehavior::Isolated, false),
+            byte_level(false),
+        ],
+        ignore_merges: false,
+        special: &["<|endoftext|>"],
+        added: &[],
+        stripped: &[],
+    };
+    let kimi_tok = tokenizer_of(&kimi_shape, &mut state);
+    let kimi_nat = seeded(&kimi_tok);
+    let (uk_a, gk_a, _) = run("kimi_ascii", &kimi_tok, &kimi_nat, "Hello, it's 123");
+    assert_eq!(
+        uk_a, 1,
+        "pure-ASCII Kimi unit must take cased ASCII lean path"
+    );
+    assert_eq!(
+        gk_a, 0,
+        "pure-ASCII Kimi unit must not enter general matcher"
+    );
+    for (label, sample) in [
+        (
+            "kimi_han",
+            "人工智能技术在自然语言处理与大规模语言模型推理领域取得了显著进展。",
+        ),
+        (
+            "kimi_mixed",
+            "Hello 人工智能 inference 12345 — don't stop, it's fast.",
+        ),
+    ] {
+        let (u, g, w) = run(label, &kimi_tok, &kimi_nat, sample);
+        assert_eq!(u, 0, "Kimi {label} must never take cased ASCII lean path");
+        assert_eq!(
+            g, 1,
+            "Kimi {label} with Role::Run must enter the unchanged general cased matcher"
+        );
+        assert_eq!(w.units[Walks::SINGLE_STAGE], 1, "Kimi {label} single-stage");
+    }
+    let kimi_adj = "人工智能<|endoftext|>Hello world!<|endoftext|>模型推理";
+    let (uk_adj, gk_adj, wk_adj) = run("kimi_adjacent", &kimi_tok, &kimi_nat, kimi_adj);
+    assert_eq!(
+        uk_adj, 1,
+        "only pure-ASCII unit in Kimi adjacent takes lean path"
+    );
+    assert_eq!(
+        gk_adj, 2,
+        "both Han units in Kimi adjacent enter general matcher"
+    );
+    assert_eq!(wk_adj.units[Walks::SINGLE_STAGE], 3);
+
+    let non_tiling_pat = CASED
+        .replace(r"[^\r\n\p{L}\p{N}]?", r"[^\r\n\p{L}\p{N}_]?")
+        .replace(r"[^\s\p{L}\p{N}]+", r"[^\s\p{L}\p{N}_]+");
+    let non_tiling_shape = Shape {
+        name: "cased-non-tiling",
+        normalizer: Normalizer::None,
+        pre_tokenizers: vec![
+            split(&non_tiling_pat, SplitDelimiterBehavior::Isolated, false),
+            byte_level(false),
+        ],
+        ignore_merges: false,
+        special: &["<|endoftext|>"],
+        added: &[],
+        stripped: &[],
+    };
+    let nt_tok = tokenizer_of(&non_tiling_shape, &mut state);
+    let nt_nat = seeded(&nt_tok);
+    for sample in ["_hello_world_", "___lead", "tail___", "___"] {
+        let (u, g, _) = run(sample, &nt_tok, &nt_nat, sample);
+        assert_eq!(
+            u, 1,
+            "non-tiling ASCII cased sample {sample:?} must take cased ASCII lean path"
+        );
+        assert_eq!(
+            g, 0,
+            "non-tiling ASCII sample must not enter general matcher"
+        );
+    }
+    for (len, s) in [(511, len_511), (512, len_512), (513, len_513)] {
+        let (u, g, w) = run(&format!("non_blocks_ascii_{len}"), &nt_tok, &nt_nat, s);
+        assert_eq!(
+            u, 1,
+            "{len}-byte ASCII unit without blocks must stay on cased ASCII lean path"
+        );
+        assert_eq!(
+            g, 0,
+            "{len}-byte ASCII unit without blocks must not enter general matcher"
+        );
+        assert_eq!(w.units[Walks::CASED_BLOCKS], 0);
+        assert_eq!(w.units[Walks::CASED_ASKED_AHEAD], 0);
+        assert_eq!(w.units[Walks::SINGLE_STAGE], 1);
+    }
+}
+
+#[test]
+fn cased_ascii_lean_reports_piece_declined_on_match_gap_and_tail() {
+    let mut state = 0x5C0F_E000_0000_0077u64;
+    let table = bytes_char();
+    let without_byte = |drop_byte: u8| {
+        let mut vocab = Vocab::default();
+        for ch in table
+            .iter()
+            .filter(|&&ch| ch != table[usize::from(drop_byte)])
+        {
+            let id = vocab.len() as u32;
+            vocab.insert(ch.to_string(), id);
+        }
+        let mut bpe = BPE::builder()
+            .vocab_and_merges(vocab, Merges::new())
+            .build()
+            .expect("bpe");
+        bpe.unk_token = Some("<unk>".to_owned());
+        bpe
+    };
+
+    let cased_shape = Shape {
+        name: "cased-declined",
+        normalizer: Normalizer::None,
+        pre_tokenizers: vec![
+            split(CASED, SplitDelimiterBehavior::Isolated, false),
+            byte_level(false),
+        ],
+        ignore_merges: false,
+        special: &["<|endoftext|>"],
+        added: &[],
+        stripped: &[],
+    };
+    let mut cased_tok = tokenizer_of(&cased_shape, &mut state);
+    cased_tok.with_model(without_byte(0x7F));
+    let cased_nat = NativeEncoder::from_tokenizer(&cased_tok).expect("native path");
+
+    CASED_ASCII_UNITS.with(|n| n.set(0));
+    CASED_GENERAL_UNITS.with(|n| n.set(0));
+    let ok_ids = cased_nat
+        .encode(Some(cased_tok.get_model()), "plain text", false)
+        .expect("ASCII without missing byte succeeds");
+    assert_eq!(
+        ok_ids,
+        cased_tok
+            .encode("plain text", false)
+            .expect("reference encode")
+            .get_ids()
+    );
+    assert_eq!(CASED_ASCII_UNITS.with(Cell::get), 1);
+    assert_eq!(CASED_GENERAL_UNITS.with(Cell::get), 0);
+
+    CASED_ASCII_UNITS.with(|n| n.set(0));
+    CASED_GENERAL_UNITS.with(|n| n.set(0));
+    assert_eq!(
+        cased_nat.encode(Some(cased_tok.get_model()), "plain text\u{7F}", false),
+        Err(Fallback::PieceDeclined),
+        "declined piece on cased ASCII lean path must return PieceDeclined"
+    );
+    assert_eq!(CASED_ASCII_UNITS.with(Cell::get), 1);
+    assert_eq!(CASED_GENERAL_UNITS.with(Cell::get), 0);
+    assert!(cased_tok.encode("plain text\u{7F}", false).is_err());
+
+    CASED_ASCII_UNITS.with(|n| n.set(0));
+    CASED_GENERAL_UNITS.with(|n| n.set(0));
+    assert_eq!(
+        cased_nat.encode(Some(cased_tok.get_model()), "plain text\u{7F}é", false),
+        Err(Fallback::PieceDeclined),
+        "general path must also return PieceDeclined for missing byte"
+    );
+    assert_eq!(CASED_ASCII_UNITS.with(Cell::get), 0);
+    assert_eq!(CASED_GENERAL_UNITS.with(Cell::get), 1);
+
+    let non_tiling_pat = CASED
+        .replace(r"[^\r\n\p{L}\p{N}]?", r"[^\r\n\p{L}\p{N}_]?")
+        .replace(r"[^\s\p{L}\p{N}]+", r"[^\s\p{L}\p{N}_]+");
+    let gap_shape = Shape {
+        name: "cased-non-tiling-declined",
+        normalizer: Normalizer::None,
+        pre_tokenizers: vec![
+            split(&non_tiling_pat, SplitDelimiterBehavior::Isolated, false),
+            byte_level(false),
+        ],
+        ignore_merges: false,
+        special: &["<|endoftext|>"],
+        added: &[],
+        stripped: &[],
+    };
+    let mut gap_tok = tokenizer_of(&gap_shape, &mut state);
+    gap_tok.with_model(without_byte(b'_'));
+    let gap_nat = NativeEncoder::from_tokenizer(&gap_tok).expect("native gap path");
+
+    for (label, sample) in [("interior_gap", "a_b"), ("trailing_gap", "ab_")] {
+        CASED_ASCII_UNITS.with(|n| n.set(0));
+        CASED_GENERAL_UNITS.with(|n| n.set(0));
+        assert_eq!(
+            gap_nat.encode(Some(gap_tok.get_model()), sample, false),
+            Err(Fallback::PieceDeclined),
+            "{label} ({sample:?}) must report PieceDeclined on cased ASCII lean path"
+        );
+        assert_eq!(CASED_ASCII_UNITS.with(Cell::get), 1);
+        assert_eq!(CASED_GENERAL_UNITS.with(Cell::get), 0);
+        assert!(gap_tok.encode(sample, false).is_err());
+    }
+
+    let removed_gap_shape = Shape {
+        name: "cased-non-tiling-removed",
+        normalizer: Normalizer::None,
+        pre_tokenizers: vec![
+            split(&non_tiling_pat, SplitDelimiterBehavior::Removed, true),
+            byte_level(false),
+        ],
+        ignore_merges: false,
+        special: &["<|endoftext|>"],
+        added: &[],
+        stripped: &[],
+    };
+    let rem_tok = tokenizer_of(&removed_gap_shape, &mut state);
+    let rem_nat = seeded(&rem_tok);
+    for sample in ["a_b", "_a_b_", "ab_"] {
+        CASED_ASCII_UNITS.with(|n| n.set(0));
+        CASED_GENERAL_UNITS.with(|n| n.set(0));
+        let got = rem_nat
+            .encode_with(Some(rem_tok.get_model()), sample, false, false)
+            .expect("removed-gap ASCII encode");
+        let want = rem_tok
+            .encode(sample, false)
+            .expect("reference removed-gap encode")
+            .get_ids()
+            .to_vec();
+        assert_eq!(got, want, "removed-gap ids diverged on {sample:?}");
+        assert_eq!(CASED_ASCII_UNITS.with(Cell::get), 1);
+        assert_eq!(CASED_GENERAL_UNITS.with(Cell::get), 0);
     }
 }
 

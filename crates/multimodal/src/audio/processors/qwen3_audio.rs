@@ -12,7 +12,7 @@ use serde_json::Value;
 use crate::{
     audio::{
         decode::audio_max_decoded_bytes,
-        reserve_refused,
+        finite, reserve_refused,
         transforms::{
             bandlimited_resample, ensure_resampled_within_cap, hann_window, mel_bands, mel_basis,
         },
@@ -222,7 +222,7 @@ impl Qwen3AudioProcessor {
                     "decoded audio contains no samples".to_string(),
                 ));
             }
-            if !all_samples_finite(&clip.samples) {
+            if !finite::all_finite_f32(&clip.samples) {
                 return Err(TransformError::ShapeError(
                     "decoded audio contains a non-finite sample".to_string(),
                 ));
@@ -453,16 +453,6 @@ const MAX_N_FFT: usize = 1 << 16;
 const MAX_N_MELS: usize = 1 << 12;
 const MAX_MIN_LENGTH: usize = 1 << 24;
 
-#[cfg_attr(
-    target_arch = "x86_64",
-    multiversion::multiversion(targets("x86_64+avx2"))
-)]
-fn all_samples_finite(samples: &[f32]) -> bool {
-    samples
-        .chunks(256)
-        .all(|chunk| chunk.iter().fold(true, |ok, s| ok & s.is_finite()))
-}
-
 fn pad_with_zeros(samples: Cow<'_, [f32]>, len: usize) -> Result<Cow<'_, [f32]>, TransformError> {
     if samples.len() >= len {
         return Ok(samples);
@@ -523,7 +513,9 @@ fn qwen3_audio_output_length(input_length: usize, n_window: usize) -> usize {
         + qwen_audio_cnn_output_length(remainder)
 }
 
-const FRAMES_PER_CHUNK: usize = 16;
+const FRAMES_PER_CHUNK: usize = 32;
+const FFT_BATCH_FRAMES: usize = 8;
+const _: () = assert!(FFT_BATCH_FRAMES > 0 && FFT_BATCH_FRAMES <= FRAMES_PER_CHUNK);
 
 const POWER_FLOOR: f32 = 1e-10;
 
@@ -559,14 +551,14 @@ impl MelScratch {
     fn new(fft_len: usize, params: &Qwen3AudioParams) -> Self {
         let fft_bins = params.n_fft / 2 + 1;
         Self {
-            frames: vec![Complex32::new(0.0, 0.0); FRAMES_PER_CHUNK * params.n_fft],
+            frames: vec![Complex32::new(0.0, 0.0); FFT_BATCH_FRAMES * params.n_fft],
             fft_scratch: vec![Complex32::new(0.0, 0.0); fft_len],
             power_cols: vec![ChunkFrames([0.0; FRAMES_PER_CHUNK]); fft_bins],
         }
     }
 }
 
-const MAX_KEPT_FRAMES: usize = FRAMES_PER_CHUNK * 2048;
+const MAX_KEPT_FRAMES: usize = FFT_BATCH_FRAMES * 2048;
 const MAX_KEPT_FFT_SCRATCH: usize = 65_536;
 const MAX_KEPT_POWER_COLS: usize = 1025;
 
@@ -592,7 +584,7 @@ impl MelFrontend {
         params: &Qwen3AudioParams,
         f: impl FnOnce(&mut MelScratch) -> R,
     ) -> R {
-        let frames_len = FRAMES_PER_CHUNK * params.n_fft;
+        let frames_len = FFT_BATCH_FRAMES * params.n_fft;
         let fft_len = self.fft.get_inplace_scratch_len();
         let fft_bins = params.n_fft / 2 + 1;
         let kept = MEL_SCRATCH
@@ -652,27 +644,32 @@ impl MelFrontend {
         let mut frame = 0;
         while frame < frame_count {
             let count = FRAMES_PER_CHUNK.min(frame_count - frame);
-            window_chunk(
-                samples,
-                samples.len(),
-                params.padding_value,
-                params.hop_length,
-                &self.window,
-                frame,
-                &mut scratch.frames[..count * n_fft],
-            );
-            self.fft.process_with_scratch(
-                &mut scratch.frames[..count * n_fft],
-                &mut scratch.fft_scratch,
-            );
+            let mut all_finite = true;
+            let mut sub = 0;
+            while sub < count {
+                let step = FFT_BATCH_FRAMES.min(count - sub);
+                let buf = &mut scratch.frames[..step * n_fft];
+                window_chunk(
+                    samples,
+                    samples.len(),
+                    params.padding_value,
+                    params.hop_length,
+                    &self.window,
+                    frame + sub,
+                    buf,
+                );
+                self.fft.process_with_scratch(buf, &mut scratch.fft_scratch);
+                all_finite &= fill_power_cols(buf, &mut scratch.power_cols, n_fft, sub);
+                sub += step;
+            }
 
-            let chunk_peak = power_and_mel_rows(
-                &scratch.frames[..count * n_fft],
+            let chunk_peak = mel_rows_from_power(
                 &mut scratch.power_cols,
+                all_finite,
                 &self.filters,
                 &self.bands,
                 n_fft,
-                (frame, stride),
+                (frame, count, stride),
                 out,
             );
             peak = peak.max(chunk_peak);
@@ -729,36 +726,60 @@ fn window_chunk(
     target_arch = "x86_64",
     multiversion::multiversion(targets("x86_64+avx2+fma"))
 )]
-fn power_and_mel_rows(
+fn fill_power_cols(
     frames: &[Complex32],
     power_cols: &mut [ChunkFrames],
-    filters: &[f32],
-    bands: &[(usize, usize)],
     n_fft: usize,
-    span: (usize, usize),
-    out: &mut [f32],
-) -> f32 {
+    at_offset: usize,
+) -> bool {
     if n_fft == 0 {
-        return f32::NEG_INFINITY;
+        return true;
     }
-    let (frame, stride) = span;
-    let count = (frames.len() / n_fft).min(FRAMES_PER_CHUNK);
     let fft_bins = n_fft / 2 + 1;
-    debug_assert!(count > 0 && power_cols.len() >= fft_bins);
+    let count = (frames.len() / n_fft)
+        .min(FFT_BATCH_FRAMES)
+        .min(FRAMES_PER_CHUNK.saturating_sub(at_offset));
+    debug_assert!(count > 0 && frames.len() == count * n_fft && power_cols.len() >= fft_bins);
     let Some(power_cols) = power_cols.get_mut(..fft_bins) else {
-        return f32::NEG_INFINITY;
+        return true;
     };
-
     // `mul_add`, as the product reads it, not `re * re + im * im`, which rounds twice and differs
     // on real spectra; do not copy the sibling frontends' unfused form.
     let mut all_finite = true;
-    for (at, frame_bins) in frames.chunks_exact(n_fft).take(count).enumerate() {
+    for (k, frame_bins) in frames.chunks_exact(n_fft).take(count).enumerate() {
+        let at = at_offset + k;
         for (col, bin) in power_cols.iter_mut().zip(frame_bins) {
             let p = bin.re.mul_add(bin.re, bin.im * bin.im);
             col.0[at] = p;
             all_finite &= p.is_finite();
         }
     }
+    all_finite
+}
+
+#[cfg_attr(
+    target_arch = "x86_64",
+    multiversion::multiversion(targets("x86_64+avx2+fma"))
+)]
+fn mel_rows_from_power(
+    power_cols: &mut [ChunkFrames],
+    all_finite: bool,
+    filters: &[f32],
+    bands: &[(usize, usize)],
+    n_fft: usize,
+    span: (usize, usize, usize),
+    out: &mut [f32],
+) -> f32 {
+    if n_fft == 0 {
+        return f32::NEG_INFINITY;
+    }
+    let (frame, count, stride) = span;
+    let count = count.min(FRAMES_PER_CHUNK);
+    let fft_bins = n_fft / 2 + 1;
+    debug_assert!(count > 0 && power_cols.len() >= fft_bins);
+    let Some(power_cols) = power_cols.get_mut(..fft_bins) else {
+        return f32::NEG_INFINITY;
+    };
 
     if count < FRAMES_PER_CHUNK {
         for col in power_cols.iter_mut() {
@@ -1368,6 +1389,65 @@ mod tests {
     }
 
     #[test]
+    fn chunk32_boundaries_and_tail_match_frame_by_frame_reference() {
+        let make_signal = |len: usize| -> Vec<f32> {
+            let mut state = 0x9e37_79b9_u32 ^ (len as u32);
+            (0..len)
+                .map(|i| {
+                    state ^= state << 13;
+                    state ^= state >> 17;
+                    state ^= state << 5;
+                    let n = (state as f32 / u32::MAX as f32) * 2.0 - 1.0;
+                    (i as f32 * 0.017).sin() * 0.35 + (i as f32 * 0.113).cos() * 0.2 + n * 0.15
+                })
+                .collect()
+        };
+        std::thread::spawn(move || {
+            let processor = Qwen3AudioProcessor::new();
+            let params = processor.params().clone();
+            // Keep a MEL_SCRATCH so shorter clips reuse the +inf poison set below: a lane under
+            // `count` that the sub-batch walk misses would read +inf.
+            let _ = log_mel_of(&processor, &make_signal(32 * params.hop_length));
+            let scratch_ptr = MEL_SCRATCH.with(|slot| {
+                slot.borrow()
+                    .as_ref()
+                    .expect("MEL_SCRATCH kept after 32-frame clip")
+                    .power_cols
+                    .as_ptr() as usize
+            });
+            for frames in [
+                1_usize, 7, 8, 9, 15, 16, 17, 31, 32, 33, 39, 40, 41, 63, 64, 65,
+            ] {
+                let active = frames.min(FRAMES_PER_CHUNK);
+                MEL_SCRATCH.with(|slot| {
+                    let mut guard = slot.borrow_mut();
+                    let s = guard.as_mut().expect("MEL_SCRATCH stays kept");
+                    for col in &mut s.power_cols {
+                        col.0[..active].fill(f32::INFINITY);
+                    }
+                });
+                let samples = make_signal(frames * params.hop_length + 37);
+                let actual = log_mel_of(&processor, &samples);
+                let expected = frame_by_frame_reference(&samples, samples.len(), frames, &params);
+                assert_same_bits(&format!("frames={frames}"), &actual, &expected);
+            }
+            let ptr_after = MEL_SCRATCH.with(|slot| {
+                slot.borrow()
+                    .as_ref()
+                    .expect("MEL_SCRATCH stays kept")
+                    .power_cols
+                    .as_ptr() as usize
+            });
+            assert_eq!(
+                ptr_after, scratch_ptr,
+                "MEL_SCRATCH must be reused in place"
+            );
+        })
+        .join()
+        .unwrap();
+    }
+
+    #[test]
     fn a_batch_of_unequal_clips_equals_each_clip_alone() {
         let processor = Qwen3AudioProcessor::new();
         let params = processor.params().clone();
@@ -1431,6 +1511,44 @@ mod tests {
             !a_power_term_overflows(&ordinary, &params),
             "an ordinary clip should take the band product"
         );
+    }
+
+    #[test]
+    fn overflow_in_chunk_and_tail_sub_batch_takes_full_product() {
+        let processor = Qwen3AudioProcessor::new();
+        let params = processor.params().clone();
+        let burst: Vec<f32> = (0..160)
+            .map(|i| if i % 2 == 0 { 1e30 } else { -1e30 })
+            .collect();
+        // Isolate every sub-batch offset (0, 8, 16, 24) and short tails (sub==0 and sub>0).
+        for (frames, spike_frame) in [
+            (33_usize, 0_usize),
+            (33, 12),
+            (33, 20),
+            (33, 31),
+            (33, 32),
+            (29, 28),
+            (40, 39),
+            (43, 42),
+            (5, 4),
+        ] {
+            let mut samples: Vec<f32> = (0..frames * params.hop_length)
+                .map(|i| (i as f32 * 0.031).sin() * 0.25)
+                .collect();
+            let start = spike_frame * params.hop_length;
+            samples[start..start + params.hop_length].copy_from_slice(&burst);
+            assert!(
+                a_power_term_overflows(&samples, &params),
+                "frames={frames} spike={spike_frame}: expected power overflow"
+            );
+            let actual = log_mel_of(&processor, &samples);
+            let expected = frame_by_frame_reference(&samples, samples.len(), frames, &params);
+            assert_same_bits(
+                &format!("overflow_f{frames}_s{spike_frame}"),
+                &actual,
+                &expected,
+            );
+        }
     }
 
     #[test]
@@ -1612,6 +1730,78 @@ mod tests {
                 other => panic!("expected a shape error, got {other}"),
             }
         }
+    }
+
+    #[test]
+    fn refuses_non_finite_samples_across_positions_and_preserves_refusal_order() {
+        let processor = Qwen3AudioProcessor::new();
+        let make = |samples: Vec<f32>, sample_rate: usize| DecodedAudio {
+            samples,
+            sample_rate,
+        };
+        let expect_non_finite = |clips: &[&DecodedAudio], label: &str| {
+            let err = processor.preprocess_decoded_clips(clips).expect_err(label);
+            match err {
+                TransformError::ShapeError(msg) => {
+                    assert_eq!(msg, "decoded audio contains a non-finite sample", "{label}");
+                }
+                other => panic!("{label}: expected ShapeError, got {other}"),
+            }
+        };
+
+        // Sub-hop clip (non-finite before too-short), first/last, partial tails (255/259), every 257th.
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            for (len, pos) in [
+                (1usize, 0usize),
+                (160, 0),
+                (160, 159),
+                (255, 252),
+                (259, 257),
+                (1025, 0),
+                (1025, 257),
+                (1025, 514),
+                (1025, 771),
+                (1025, 1024),
+            ] {
+                let mut s = vec![0.25_f32; len];
+                s[pos] = bad;
+                let clip = make(s, 16_000);
+                expect_non_finite(&[&clip], &format!("bad={bad} len={len} pos={pos}"));
+            }
+        }
+
+        let finite_edge = make([f32::MIN_POSITIVE * 0.5, -0.0_f32].repeat(128), 16_000);
+        assert!(processor.preprocess_decoded_clips(&[&finite_edge]).is_ok());
+
+        let good = make(vec![0.1_f32; 256], 16_000);
+        let mut bad_tail = vec![0.1_f32; 255];
+        bad_tail[253] = f32::NAN;
+        let bad_clip = make(bad_tail, 16_000);
+        expect_non_finite(&[&good, &bad_clip], "second clip tail NaN");
+
+        let bad_rate = make(vec![f32::NAN; 160], 0);
+        assert_eq!(
+            processor
+                .preprocess_decoded_clips(&[&bad_rate])
+                .unwrap_err()
+                .to_string(),
+            "Shape error: decoded audio sample rate must be positive"
+        );
+        let empty = make(Vec::new(), 16_000);
+        assert_eq!(
+            processor
+                .preprocess_decoded_clips(&[&empty, &bad_clip])
+                .unwrap_err()
+                .to_string(),
+            "Shape error: decoded audio contains no samples"
+        );
+        let err = processor
+            .preprocess_decoded_clips_within(&[&bad_clip], 1)
+            .expect_err("finiteness must run ahead of feature byte cap");
+        assert_eq!(
+            err.to_string(),
+            "Shape error: decoded audio contains a non-finite sample"
+        );
     }
 
     #[test]

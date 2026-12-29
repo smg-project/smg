@@ -221,7 +221,7 @@ impl TrtllmService for MockScheduler {
         &self,
         _request: Request<smg_grpc_client::common_proto::GetTokenizerRequest>,
     ) -> Result<Response<Self::GetTokenizerStream>, Status> {
-        match super::recorded_tokenizer(&self.cfg, TOKENIZER_CALL)? {
+        match super::recorded_tokenizer(&self.cfg, TOKENIZER_CALL).await? {
             Some(chunks) => Ok(Response::new(chunks)),
             None => Err(Status::unimplemented("mock-worker")),
         }

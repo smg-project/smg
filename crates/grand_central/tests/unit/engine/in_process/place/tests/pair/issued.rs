@@ -22,9 +22,10 @@ fn one_own_id_is_one_session_id_at_a_pairs_two_decisions() {
     document.generation = 1;
     document.plans.pd_pair.decode = DecodePick::AfterPrefill;
     document.view.headers = vec!["x-session-id".to_owned()];
-    let rule = serde_json::from_str(
-        r#"{"sticky_header":"x-session-id","inflight_cap":65535,"issue_session_id":true}"#,
+    document.view.routing_key = Some(
+        serde_json::from_str(r#"{"sources":[{"header":"x-session-id"}]}"#).expect("a routing key"),
     );
+    let rule = serde_json::from_str(r#"{"inflight_cap":65535,"issue_session_id":true}"#);
     document.set_rule(0, Some(rule.expect("a sessions rule")));
     let catalog = StageRegistry::builtin()
         .asking_by_placing_calls()

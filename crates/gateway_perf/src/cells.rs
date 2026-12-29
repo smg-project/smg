@@ -1,22 +1,22 @@
 use std::{
     collections::BTreeMap,
-    fs,
+    fs, io,
     path::{Path, PathBuf},
     process::{Command, Stdio},
     thread,
     time::{Duration, Instant},
 };
 
-use anyhow::{anyhow, bail, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 pub use crate::results::{Results, SideResults};
 use crate::{
-    bed::{enqueue, Bed, BedConfig, ScriptCounts},
-    counters::{parse_jemalloc, settled_snapshot, snapshot, PerfStat, Snapshot},
+    bed::{enqueue, script_delta, Bed, BedConfig, ScriptCounts},
+    counters::{parse_jemalloc, settled_snapshot_with, snapshot, PerfStat, Snapshot},
     gate, hms, loadavg, now_seconds,
-    paths::{answers, interleaved_order, PathSpec},
+    paths::{answer, interleaved_order, PathSpec},
     py_g,
     report::{numbers_table, thousands},
     SIDES,
@@ -134,8 +134,57 @@ pub struct CellRecord {
     pub warnings: Vec<String>,
 }
 
-fn count(v: &Value, key: &str) -> u64 {
-    v.get(key).and_then(Value::as_u64).unwrap_or(0)
+pub(crate) const SUMMARY_COUNTERS: [&str; 5] = ["sent", "ok", "failed", "skipped", "unfinished"];
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SummaryCounters {
+    pub(crate) sent: u64,
+    pub(crate) ok: u64,
+    pub(crate) failed: u64,
+    pub(crate) skipped: u64,
+    pub(crate) unfinished: u64,
+    pub(crate) unreadable: Vec<&'static str>,
+}
+
+/// Reads the five client request counters strictly as unsigned integers, recording any missing
+/// or non-unsigned-integer key as unreadable in canonical order while defaulting its value to 0.
+pub(crate) fn read_summary_counters(summary: &Value) -> SummaryCounters {
+    let mut unreadable = Vec::new();
+    let mut read = |key: &'static str| -> u64 {
+        match summary.get(key).and_then(Value::as_u64) {
+            Some(n) => n,
+            None => {
+                unreadable.push(key);
+                0
+            }
+        }
+    };
+    let sent = read("sent");
+    let ok = read("ok");
+    let failed = read("failed");
+    let skipped = read("skipped");
+    let unfinished = read("unfinished");
+    SummaryCounters {
+        sent,
+        ok,
+        failed,
+        skipped,
+        unfinished,
+        unreadable,
+    }
+}
+
+pub(crate) fn unreadable_counters_message<S: AsRef<str>>(names: &[S]) -> Option<String> {
+    if names.is_empty() {
+        None
+    } else {
+        let joined = names
+            .iter()
+            .map(AsRef::as_ref)
+            .collect::<Vec<_>>()
+            .join(", ");
+        Some(format!("client summary counters unreadable ({joined})"))
+    }
 }
 
 fn number(v: &Value, path: &[&str]) -> Option<f64> {
@@ -157,6 +206,7 @@ pub struct ClientRun<'a> {
 }
 
 pub fn run_client(settings: &Settings, bed: &Bed, run: &ClientRun<'_>) -> Result<Value> {
+    let summary_path = run.out.join("summary.json");
     let mut cmd = if settings.bed.gen_cores.is_empty() {
         Command::new(&settings.bed.load_bin)
     } else {
@@ -187,7 +237,15 @@ pub fn run_client(settings: &Settings, bed: &Bed, run: &ClientRun<'_>) -> Result
         .args(run.spec.client)
         .args(run.extra)
         .arg("--out")
-        .arg(run.out.join("summary.json"));
+        .arg(&summary_path);
+    match fs::remove_file(&summary_path) {
+        Ok(()) => {}
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => {
+            return Err(err)
+                .with_context(|| format!("removing earlier summary {}", summary_path.display()));
+        }
+    }
     let stdout = fs::File::create(run.out.join("client.out"))?;
     let stderr = fs::File::create(run.out.join("client.err"))?;
     let status = cmd
@@ -196,7 +254,6 @@ pub fn run_client(settings: &Settings, bed: &Bed, run: &ClientRun<'_>) -> Result
         .stderr(stderr)
         .status()?;
     let rc = i64::from(status.code().unwrap_or(-1));
-    let summary_path = run.out.join("summary.json");
     if !summary_path.exists() {
         bail!(
             "the client wrote no summary (rc {rc}); see {}",
@@ -229,6 +286,16 @@ fn measure(
     spec: Option<&PathSpec>,
     cdir: &Path,
 ) -> Result<Measured> {
+    measure_with(settings, bed, spec, cdir, thread::sleep)
+}
+
+fn measure_with(
+    settings: &Settings,
+    bed: &Bed,
+    spec: Option<&PathSpec>,
+    cdir: &Path,
+    mut wait: impl FnMut(Duration),
+) -> Result<Measured> {
     let rate = spec.map_or(0.0, |s| s.rate * settings.rate_scale);
     let seconds = spec.map_or(settings.idle_seconds, |_| {
         window_seconds(settings.requests, rate)
@@ -236,21 +303,19 @@ fn measure(
     if let Some(spec) = spec {
         enqueue(
             bed,
-            &answers(
-                spec,
-                (rate * seconds as f64) as usize + 256,
-                settings.bed.fleet.wire(),
-            ),
+            &answer(spec, settings.bed.fleet.wire()),
+            (rate * seconds as f64) as usize + 256,
         )?;
     }
-    thread::sleep(Duration::from_secs(2));
+    wait(Duration::from_secs(2));
     let s0 = snapshot(bed)?;
     let perf = if settings.counters {
         Some(PerfStat::start(bed.pid()?, &cdir.join("perf.csv"))?)
     } else {
         None
     };
-    thread::sleep(Duration::from_millis(500));
+    wait(Duration::from_millis(500));
+    let script0 = spec.map(|_| bed.script_counts());
     let summary = match spec {
         Some(spec) => run_client(
             settings,
@@ -266,16 +331,16 @@ fn measure(
             },
         )?,
         None => {
-            thread::sleep(Duration::from_secs(seconds));
-            json!({"sent": 0, "ok": 0, "failed": 0, "skipped": 0, "statuses": {}, "errors": {}})
+            wait(Duration::from_secs(seconds));
+            json!({"sent": 0, "ok": 0, "failed": 0, "skipped": 0, "unfinished": 0, "statuses": {}, "errors": {}})
         }
     };
-    thread::sleep(Duration::from_secs(1));
+    wait(Duration::from_secs(1));
     let counters = perf.map(PerfStat::stop).unwrap_or_default();
     // The memory after the window is the gated figure: it is read once the purge this
     // snapshot's scrape starts has ended.
-    let s1 = settled_snapshot(bed)?;
-    let script = spec.map(|_| bed.script_counts());
+    let s1 = settled_snapshot_with(bed, &mut wait)?;
+    let script = script0.map(|before| script_delta(&before, &bed.script_counts()));
     Ok(Measured {
         summary,
         s0,
@@ -340,11 +405,12 @@ pub fn cell(
 
 fn fill_record(record: &mut CellRecord, loaded: bool, m: &Measured, gateway_log: &str) {
     let s = &m.summary;
-    record.sent = count(s, "sent");
-    record.ok = count(s, "ok");
-    record.failed = count(s, "failed");
-    record.skipped = count(s, "skipped");
-    record.unfinished = count(s, "unfinished");
+    let counters = read_summary_counters(s);
+    record.sent = counters.sent;
+    record.ok = counters.ok;
+    record.failed = counters.failed;
+    record.skipped = counters.skipped;
+    record.unfinished = counters.unfinished;
     record.statuses = s.get("statuses").cloned().unwrap_or_else(|| json!({}));
     record.errors = s.get("errors").cloned().unwrap_or_else(|| json!({}));
     record.achieved_rps = number(s, &["achieved_rps"]);
@@ -373,6 +439,11 @@ fn fill_record(record: &mut CellRecord, loaded: bool, m: &Measured, gateway_log:
             "{} requests cut off at the client's drain",
             record.unfinished
         ));
+    }
+    if loaded {
+        if let Some(msg) = unreadable_counters_message(&counters.unreadable) {
+            bad.push(msg);
+        }
     }
     if let Some(script) = &m.script {
         if loaded && script.misses > 0 {
@@ -728,8 +799,28 @@ pub fn soak_record(
         (key("peak_rss_mb_after_burst"), after_burst.hwm_mb()),
         (key("allocator_live_mb_after_last_window"), last.live_mb()),
     ]);
-    let failed: u64 = summaries.iter().map(|s| count(s, "failed")).sum();
-    let unfinished: u64 = summaries.iter().map(|s| count(s, "unfinished")).sum();
+    let mut sent = 0u64;
+    let mut ok = 0u64;
+    let mut failed = 0u64;
+    let mut unfinished = 0u64;
+    let mut unreadable_mask = [false; SUMMARY_COUNTERS.len()];
+    for summary in &summaries {
+        let counters = read_summary_counters(summary);
+        sent = sent.saturating_add(counters.sent);
+        ok = ok.saturating_add(counters.ok);
+        failed = failed.saturating_add(counters.failed);
+        unfinished = unfinished.saturating_add(counters.unfinished);
+        for (slot, name) in unreadable_mask.iter_mut().zip(SUMMARY_COUNTERS) {
+            if counters.unreadable.contains(&name) {
+                *slot = true;
+            }
+        }
+    }
+    let unreadable: Vec<&'static str> = SUMMARY_COUNTERS
+        .into_iter()
+        .zip(unreadable_mask)
+        .filter_map(|(name, missing)| missing.then_some(name))
+        .collect();
     let mut bad = Vec::new();
     if failed > 0 {
         bad.push(format!("{failed} failed requests"));
@@ -738,6 +829,9 @@ pub fn soak_record(
         bad.push(format!(
             "{unfinished} requests cut off at the client's drain"
         ));
+    }
+    if let Some(msg) = unreadable_counters_message(&unreadable) {
+        bad.push(msg);
     }
     if script.misses > 0 {
         bad.push(format!(
@@ -760,8 +854,8 @@ pub fn soak_record(
         loadavg_1: rows.last().map_or(0.0, |r| r.snap.loadavg),
         rows,
         values,
-        sent: summaries.iter().map(|s| count(s, "sent")).sum(),
-        ok: summaries.iter().map(|s| count(s, "ok")).sum(),
+        sent,
+        ok,
         failed,
         unfinished,
         client_rc: summaries
@@ -774,6 +868,13 @@ pub fn soak_record(
     })
 }
 
+fn soak_row(bed: &Bed, after: String, wait: impl FnOnce(Duration)) -> Result<SoakRow> {
+    Ok(SoakRow {
+        after,
+        snap: settled_snapshot_with(bed, wait)?,
+    })
+}
+
 fn soak_windows(
     settings: &Settings,
     bed: &Bed,
@@ -782,28 +883,32 @@ fn soak_windows(
     windows: usize,
     burst: f64,
 ) -> Result<SoakMeasured> {
+    soak_windows_with(settings, bed, spec, cdir, windows, burst, thread::sleep)
+}
+
+fn soak_windows_with(
+    settings: &Settings,
+    bed: &Bed,
+    spec: &PathSpec,
+    cdir: &Path,
+    windows: usize,
+    burst: f64,
+    mut wait: impl FnMut(Duration),
+) -> Result<SoakMeasured> {
     let rate = spec.rate * settings.rate_scale;
     let seconds = window_seconds(settings.requests, rate);
     let mut rows = Vec::new();
     let mut summaries = Vec::new();
-    let row = |after: String| -> Result<SoakRow> {
-        Ok(SoakRow {
-            after,
-            snap: settled_snapshot(bed)?,
-        })
-    };
-    thread::sleep(Duration::from_secs(2));
-    rows.push(row("start".to_string())?);
+    wait(Duration::from_secs(2));
+    rows.push(soak_row(bed, "start".to_string(), &mut wait)?);
+    let script0 = bed.script_counts();
     for w in 1..=windows {
         let wdir = cdir.join(format!("window-{w}"));
         fs::create_dir_all(&wdir)?;
         enqueue(
             bed,
-            &answers(
-                spec,
-                (rate * seconds as f64) as usize + 256,
-                settings.bed.fleet.wire(),
-            ),
+            &answer(spec, settings.bed.fleet.wire()),
+            (rate * seconds as f64) as usize + 256,
         )?;
         summaries.push(run_client(
             settings,
@@ -818,21 +923,22 @@ fn soak_windows(
                 threads: 4,
             },
         )?);
-        thread::sleep(Duration::from_secs(2));
-        rows.push(row(format!(
-            "window {w} ({} requests)",
-            thousands((w as u64 * settings.requests) as f64, 0, false)
-        ))?);
+        wait(Duration::from_secs(2));
+        rows.push(soak_row(
+            bed,
+            format!(
+                "window {w} ({} requests)",
+                thousands((w as u64 * settings.requests) as f64, 0, false)
+            ),
+            &mut wait,
+        )?);
     }
     let bdir = cdir.join("burst");
     fs::create_dir_all(&bdir)?;
     enqueue(
         bed,
-        &answers(
-            spec,
-            (rate * burst * seconds as f64) as usize + 256,
-            settings.bed.fleet.wire(),
-        ),
+        &answer(spec, settings.bed.fleet.wire()),
+        (rate * burst * seconds as f64) as usize + 256,
     )?;
     summaries.push(run_client(
         settings,
@@ -847,14 +953,18 @@ fn soak_windows(
             threads: 4,
         },
     )?);
-    thread::sleep(Duration::from_secs(2));
-    rows.push(row(format!("burst window (x{} rate)", py_g(burst, 6)))?);
-    thread::sleep(Duration::from_secs(10));
-    rows.push(row("10 s idle".to_string())?);
+    wait(Duration::from_secs(2));
+    rows.push(soak_row(
+        bed,
+        format!("burst window (x{} rate)", py_g(burst, 6)),
+        &mut wait,
+    )?);
+    wait(Duration::from_secs(10));
+    rows.push(soak_row(bed, "10 s idle".to_string(), &mut wait)?);
     Ok(SoakMeasured {
         rows,
         summaries,
-        script: bed.script_counts(),
+        script: script_delta(&script0, &bed.script_counts()),
     })
 }
 
@@ -995,11 +1105,30 @@ pub fn smoke(settings: &Settings, paths: &[PathSpec]) -> Result<i32> {
 }
 
 fn smoke_paths(settings: &Settings, bed: &Bed, paths: &[PathSpec]) -> Result<i32> {
-    let mut rc = 0;
+    let outcomes = smoke_paths_run(settings, bed, paths)?;
+    Ok(i32::from(outcomes.iter().any(|(ok, _)| !ok)))
+}
+
+fn smoke_paths_run(
+    settings: &Settings,
+    bed: &Bed,
+    paths: &[PathSpec],
+) -> Result<Vec<(bool, ScriptCounts)>> {
+    smoke_paths_run_with(settings, bed, paths, |line| println!("{line}"))
+}
+
+fn smoke_paths_run_with(
+    settings: &Settings,
+    bed: &Bed,
+    paths: &[PathSpec],
+    mut emit: impl FnMut(&str),
+) -> Result<Vec<(bool, ScriptCounts)>> {
+    let mut outcomes = Vec::with_capacity(paths.len());
     for spec in paths {
         let sdir = settings.out.join("smoke").join(spec.name);
         fs::create_dir_all(&sdir)?;
-        enqueue(bed, &answers(spec, 16, settings.bed.fleet.wire()))?;
+        enqueue(bed, &answer(spec, settings.bed.fleet.wire()), 16)?;
+        let script0 = bed.script_counts();
         let summary = run_client(
             settings,
             bed,
@@ -1013,7 +1142,7 @@ fn smoke_paths(settings: &Settings, bed: &Bed, paths: &[PathSpec]) -> Result<i32
                 threads: 2,
             },
         )?;
-        let counts = bed.script_counts();
+        let counts = script_delta(&script0, &bed.script_counts());
         let first = fs::read_to_string(sdir.join("client.err"))
             .unwrap_or_default()
             .lines()
@@ -1023,31 +1152,46 @@ fn smoke_paths(settings: &Settings, bed: &Bed, paths: &[PathSpec]) -> Result<i32
             })
             .map(|l| l.chars().take(300).collect::<String>())
             .unwrap_or_default();
-        let ok = count(&summary, "ok") > 0
-            && count(&summary, "failed") == 0
+        let counters = read_summary_counters(&summary);
+        let ok = counters.unreadable.is_empty()
+            && counters.ok > 0
+            && counters.failed == 0
+            && counters.unfinished == 0
+            && counters.skipped == 0
             && counts.misses == 0
             && counts.unreadable == 0;
-        if !ok {
-            rc = 1;
-        }
-        println!(
-            "{} {}: sent {}, ok {}, failed {}, statuses {}, frames/req {}, script hits {} misses {} unreadable {}",
+        let unfinished = if counters.unfinished > 0 {
+            format!(", unfinished {}", counters.unfinished)
+        } else {
+            String::new()
+        };
+        let skipped = if counters.skipped > 0 {
+            format!(", skipped {}", counters.skipped)
+        } else {
+            String::new()
+        };
+        let unreadable = unreadable_counters_message(&counters.unreadable)
+            .map(|msg| format!(", {msg}"))
+            .unwrap_or_default();
+        emit(&format!(
+            "{} {}: sent {}, ok {}, failed {}{unfinished}{skipped}, statuses {}, frames/req {}, script hits {} misses {} unreadable {}{unreadable}",
             if ok { "ok  " } else { "FAIL" },
             spec.name,
-            count(&summary, "sent"),
-            count(&summary, "ok"),
-            count(&summary, "failed"),
+            counters.sent,
+            counters.ok,
+            counters.failed,
             summary.get("statuses").map(Value::to_string).unwrap_or_default(),
             number(&summary, &["frames_per_request"]).map(crate::py_float).unwrap_or_else(|| "None".to_string()),
             counts.hits,
             counts.misses,
             counts.unreadable
-        );
+        ));
         if !first.is_empty() {
-            println!("     {first}");
+            emit(&format!("     {first}"));
         }
+        outcomes.push((ok, counts));
     }
-    Ok(rc)
+    Ok(outcomes)
 }
 
 pub fn bed_for(settings: &Settings, jemalloc_stats: bool) -> Result<Bed> {

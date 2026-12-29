@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::{cell::RefCell, sync::Arc};
 
 use super::{
     super::{credits::DROPPED_KEPT, *},
@@ -566,4 +566,82 @@ fn a_row_laid_while_its_worker_leaves_stands_behind_that_leave() {
         took
     });
     assert_eq!(took, None, "the round whose end took a part");
+}
+
+type LiveReadStep = Box<dyn FnMut(u8)>;
+
+thread_local! {
+    static LIVE_READ_STEP: RefCell<Option<LiveReadStep>> = const { RefCell::new(None) };
+}
+
+pub(in crate::tracking::rank_credit) fn run_the_live_read_step(point: u8) {
+    if let Some(mut step) = LIVE_READ_STEP.with(RefCell::take) {
+        step(point);
+        LIVE_READ_STEP.with(|cell| *cell.borrow_mut() = Some(step));
+    }
+}
+
+pub(crate) fn on_live_read_step(step: impl FnMut(u8) + 'static) {
+    LIVE_READ_STEP.with(|cell| *cell.borrow_mut() = Some(Box::new(step)));
+}
+
+pub(crate) fn clear_live_read_step() {
+    drop(LIVE_READ_STEP.with(RefCell::take));
+}
+
+#[test]
+fn flying_live_never_undercounts_across_concurrent_ends_born_ended_sends_and_releases() {
+    for point in [0u8, 1] {
+        // Case 1: concurrent send_ended landing mid-read must never drop below remaining in-flight (1, 10).
+        let row = Arc::new(RankCredit::default());
+        row.record(100, SendSize::stated(10));
+        row.record(200, SendSize::stated(20));
+        let r = Arc::clone(&row);
+        on_live_read_step(move |p| {
+            if p == point {
+                r.send_ended(20, 200, || true, &UNMARKED);
+            }
+        });
+        let got = row.flying_live(u64::MAX).expect("no release ran");
+        on_live_read_step(|_| {});
+        assert!(
+            got.0 >= 1 && got.1 >= 10,
+            "point {point}: end race undercounted: {got:?}"
+        );
+        assert_eq!(row.flying_live(u64::MAX), Some((1, 10)));
+
+        // Case 2: concurrent born-ended send landing mid-read must never drop below existing in-flight (1, 10).
+        let row = Arc::new(RankCredit::default());
+        row.record(100, SendSize::stated(10));
+        let r = Arc::clone(&row);
+        on_live_read_step(move |p| {
+            if p == point {
+                r.record_told(200, SendSize::stated(30), || true, &UNMARKED);
+            }
+        });
+        let got = row.flying_live(u64::MAX).expect("no release ran");
+        on_live_read_step(|_| {});
+        assert!(
+            got.0 >= 1 && got.1 >= 10,
+            "point {point}: born-ended race undercounted: {got:?}"
+        );
+        assert_eq!(row.flying_live(u64::MAX), Some((1, 10)));
+
+        // Case 3: concurrent release past max_since landing mid-read must return None.
+        let row = Arc::new(RankCredit::default());
+        row.record(100, SendSize::stated(10));
+        row.record(200, SendSize::stated(20));
+        let r = Arc::clone(&row);
+        on_live_read_step(move |p| {
+            if p == point {
+                r.release_through(150);
+            }
+        });
+        let got = row.flying_live(120);
+        on_live_read_step(|_| {});
+        assert_eq!(
+            got, None,
+            "point {point}: release past max_since must fall back"
+        );
+    }
 }

@@ -4,6 +4,7 @@
 use std::sync::Arc;
 
 use smg_worker::{
+    connection::http_client::LazyHttpClient,
     health::port::{HealthSink, ProbeAnswer},
     registry::{Generation, WorkerId as ObjectId},
     worker::WorkerStatus as ObjectStatus,
@@ -99,6 +100,12 @@ impl<G: Generation> HealthSink for HealthAdapter<G> {
         let leads = || self.leads();
         self.objects
             .connect(&self.store, worker_id, revision, &leads)
+    }
+
+    fn http2_probe_client(&self, worker_id: &ObjectId) -> Option<Arc<LazyHttpClient>> {
+        self.leads()
+            .then(|| self.objects.http2_probe_client(worker_id))
+            .flatten()
     }
 }
 

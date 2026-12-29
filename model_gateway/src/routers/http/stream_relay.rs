@@ -17,7 +17,7 @@ use super::{
     usage::StreamUsageObserver,
 };
 use crate::routers::common::{
-    placement::RequestEnd,
+    placement::{scope_relay_outcome, RequestEnd},
     sse::SSE_CHANNEL_BUFFER,
     sse_rechunk::{FlushTimer, NoopObserver, SseRechunker},
     stream::GuardedStream,
@@ -95,7 +95,7 @@ where
     let Relay {
         status,
         upstream_sse,
-        source,
+        mut source,
         guard,
         end,
         mut headers,
@@ -131,7 +131,7 @@ where
         reason = "fire-and-forget stream relay; gateway shutdown need not wait for individual stream forwarding"
     )]
     tokio::spawn(
-        async move {
+        scope_relay_outcome(async move {
             let mut stream = std::pin::pin!(stream);
             let mut relayed: u64 = 0;
             let mut sent_tail = SentTail::default();
@@ -152,6 +152,9 @@ where
                             }
                             Some(Ok(mut bytes)) => {
                                 if upstream_sse {
+                                    if let Some(times) = source.times.as_mut() {
+                                        times.read(&bytes);
+                                    }
                                     if let Some(observer) = usage.as_mut() {
                                         let Some(read) = observer.read(bytes) else {
                                             mode.arm(&mut flush, timer.as_mut());
@@ -265,6 +268,9 @@ where
                     () = &mut client_gone => break,
                 }
             }
+            if good_head && upstream_sse && ended_cleanly {
+                source.record_times(usage.as_ref().and_then(StreamUsageObserver::output_tokens));
+            }
             if let Some(observer) = usage {
                 if ended_cleanly {
                     observer.finish_clean();
@@ -276,7 +282,7 @@ where
             if owes_success && source.worker().circuit_breaker_state() == CircuitState::Closed {
                 source.worker().record_outcome(status.as_u16());
             }
-        }
+        })
         .instrument(span),
     );
 

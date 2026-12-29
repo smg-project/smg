@@ -27,8 +27,9 @@ mod vllm;
 mod vllm_cache_salt;
 
 pub use client::{
-    connect_for_worker, connect_with_eos, kv_transfer_rejection_params, AtSend,
-    ManagedExternalEncode, ZmqDialect, ZmqEngineClient, ZmqModelInfo, ZmqServerInfo,
+    connect_for_worker, connect_with_eos, kv_transfer_rejection_params, AtSend, ManagedDecodeInput,
+    ManagedExternalEncode, ObservedRankLoad, RankLoadSample, RankLoadsSnapshot, ZmqDialect,
+    ZmqEngineClient, ZmqModelInfo, ZmqServerInfo,
 };
 pub use embed::translate_embed_request;
 pub use engine_zmq_client::{
@@ -38,6 +39,8 @@ pub use engine_zmq_client::{
     },
     EngineCount,
 };
+#[cfg(feature = "test-util")]
+pub use engine_zmq_client::{with_bind_observer, BindObserver};
 pub use eos::{fold_tokenizer_eos_backstop, EosTokenIds};
 pub use sglang::{
     cache_partition_fields_arg, to_sglang_response, SglangGenerateStream, SglangProfileStart,

@@ -5,6 +5,8 @@ use std::{
 };
 
 use super::*;
+#[cfg(feature = "controller")]
+use crate::service::elector::{ElectionSettings, Elector, TickOutcome};
 use crate::{
     service::replication::tests::ascends,
     store::{pairing::PairingDescriptor, Registrant, WorkerFacts},
@@ -232,6 +234,34 @@ fn a_former_leader_can_finish_only_its_own_old_term() {
     }
     log.term_rose(5);
     assert!(!log.finish_before_take(3, || panic!("the new term has its own leases")));
+}
+
+#[cfg(feature = "controller")]
+#[test]
+fn a_retired_lead_permits_finish_before_take_while_an_active_lead_refuses_it() {
+    let log = Log::new(16);
+    log.term_rose(3);
+    assert!(!log.retired_lead(3));
+    assert!(!log.finish_before_take(3, || panic!("active lead must not finish")));
+
+    assert!(!log.retire_lead(3, || false));
+    assert!(!log.retired_lead(3));
+    assert!(!log.finish_before_take(3, || panic!("unclosed fence must not retire")));
+
+    assert!(log.retire_lead(3, || true));
+    assert!(log.retired_lead(3));
+    assert!(!log.retire_lead(3, || true));
+    let mut ran = false;
+    assert!(log.finish_before_take(3, || {
+        ran = true;
+        true
+    }));
+    assert!(ran);
+
+    log.term_rose(4);
+    assert!(!log.retired_lead(4));
+    assert!(!log.finish_before_take(3, || panic!("promoted term changed led")));
+    assert!(!log.finish_before_take(4, || panic!("new active lead must not finish")));
 }
 
 #[test]
@@ -985,6 +1015,40 @@ fn a_take_ends_an_application_and_starts_its_term_after_the_head() {
 }
 
 #[test]
+fn a_same_term_take_that_overtakes_an_adoption_does_not_mark_it_landed() {
+    let log = Log::new(16);
+    apply(&log, at(1, 3), 1);
+    let adopting = log.adopt(at(2, 4)).expect("adopts term 4");
+    log.term_rose(4);
+    log.term_followed(at(2, 4));
+    assert_eq!(log.head(), at(2, 4));
+    assert!(
+        !adopting.landed(),
+        "local term_rose at the same position must not satisfy the follower's adoption"
+    );
+    assert_eq!(log.leads(4), Ok(()));
+    #[cfg(feature = "controller")]
+    {
+        let remote = Take {
+            holder: "remote@10.0.0.2:30100".to_owned(),
+            stamp: 11,
+        };
+        let local = Take {
+            holder: "local@10.0.0.1:30100".to_owned(),
+            stamp: 22,
+        };
+        log.note_take(4, None, true, remote);
+        assert_eq!(
+            log.place_with_take().1,
+            None,
+            "follower attribution must be rejected for a term the log leads"
+        );
+        log.note_take(4, None, false, local.clone());
+        assert_eq!(log.place_with_take().1, Some(local));
+    }
+}
+
+#[test]
 fn an_appliers_write_that_a_take_overtook_stands_as_the_stores_own() {
     for led in ["a status write", "a member", "a term's start"] {
         let log = Log::new(16);
@@ -1533,6 +1597,93 @@ fn a_reply_keeps_its_own_write_across_a_concurrent_probe_and_eviction() {
     }
 }
 
+/// The log leads its term from the take until a later leader's entry, past both ends of the lease.
+#[cfg(feature = "controller")]
+#[test]
+fn a_row_write_and_a_drain_that_name_a_term_land_only_while_the_lease_is_held() {
+    let hour = Duration::from_secs(3_600);
+    let settings = ElectionSettings {
+        duration: 2 * hour,
+        renew_period: Duration::from_secs(1),
+        renew_deadline: hour,
+    };
+    let mut elector = Elector::alone("controller-0", settings).expect("the settings are in order");
+    let log = Log::new(64);
+    log.fenced_by(elector.fence());
+    let told = |term, from, to, veto| {
+        log.status(None, term, 1, WorkerId(1), from, to, veto, Arc::default())
+    };
+    let heard = |term| {
+        let member = log.member(None, term, 1, relabel(1), None, None);
+        (member, drains(&log, None, term, 1))
+    };
+    let unheard = |term| {
+        let (ready, draining) = (WorkerStatus::Ready, WorkerStatus::Draining);
+        [
+            told(term, WorkerStatus::Pending, ready, false),
+            told(term, ready, ready, false),
+            told(term, draining, draining, false),
+        ]
+    };
+    let asks = |held: bool| {
+        log.start_turn();
+        assert_eq!(log.admits(1), held, "asked ahead of any write");
+        assert_eq!((heard(Some(1)), log.admits(1)), ((held, held), held));
+        assert_eq!(heard(None), (true, true), "names no term, held: {held}");
+        for term in [None, Some(1)] {
+            assert_eq!(unheard(term), [true; 3], "{term:?}, held: {held}");
+        }
+    };
+    log.term_rose(1);
+    asks(false);
+    let taken = elector.tick(Instant::now()).expect("the lease is free");
+    assert_eq!(taken, TickOutcome::Acquired { term: 1 });
+    asks(true);
+    assert!(elector.release().expect("the lease is held"));
+    assert_eq!(log.leads(1), Ok(()));
+    asks(false);
+}
+
+/// The probe writes an engine's id beside the door's turn, and the lease can refuse both.
+#[cfg(feature = "controller")]
+#[test]
+fn a_refusal_outlasts_a_late_renewal_for_the_turn_of_its_writer_alone() {
+    let settings = ElectionSettings {
+        duration: Duration::from_secs(60),
+        renew_period: Duration::from_secs(1),
+        renew_deadline: Duration::from_secs(30),
+    };
+    let mut elector = Elector::alone("controller-0", settings).expect("the settings are in order");
+    elector.lead_at(Instant::now());
+    let log = Log::new(64);
+    log.fenced_by(elector.fence());
+    log.term_rose(1);
+    let mut refused_and_renewed = |write: &dyn Fn() -> bool| {
+        for late in [
+            settings.renew_deadline + settings.renew_period,
+            Duration::ZERO,
+        ] {
+            let renewed = elector.tick(Instant::now() - late).expect("a renewal");
+            assert_eq!(renewed, TickOutcome::Renewed { term: 1 });
+            assert_eq!(write(), late.is_zero());
+        }
+    };
+    let relabels = || log.member(None, Some(1), 1, relabel(1), None, None);
+    let elsewhere = || thread::scope(|on| on.spawn(relabels).join().expect("no panic"));
+
+    log.start_turn();
+    refused_and_renewed(&elsewhere);
+    assert!(log.admits(1), "another writer's refusal");
+    for write in [&relabels as &dyn Fn() -> bool, &|| {
+        drains(&log, None, Some(1), 1)
+    }] {
+        log.start_turn();
+        assert!(log.admits(1), "a turn starts with no refusal");
+        refused_and_renewed(write);
+        assert!(!log.admits(1), "the writer's own refusal");
+    }
+}
+
 #[test]
 fn a_write_refused_for_its_term_ends_no_hold_of_an_applier() {
     let log = Log::new(16);
@@ -1652,4 +1803,158 @@ fn a_status_entry_shares_the_list_of_models_it_was_handed() {
         panic!("one status entry: {told:?}");
     };
     assert!(Arc::ptr_eq(models, &handed), "the handed list itself");
+}
+
+#[test]
+fn a_same_term_restart_rejects_reused_positions_in_holds_while_reading_from_the_floor_still_works()
+{
+    let log = Log::new(16);
+    apply(&log, at(1, 3), 1);
+    apply(&log, at(2, 3), 2);
+    assert!(log.holds(at(2, 3)));
+
+    log.restart(at(2, 3)).expect("same-term replacement");
+    assert!(
+        !log.holds(at(2, 3)),
+        "reused floor under same term must be rejected by holds"
+    );
+    let mut out = Vec::new();
+    assert_eq!(log.read(at(2, 3), 8, &mut out), Ok(()));
+    assert!(out.is_empty());
+
+    apply(&log, at(3, 3), 3);
+    assert!(!log.holds(at(2, 3)), "reused floor stays ambiguous");
+    assert!(
+        !log.holds(at(3, 3)),
+        "later writes under a reused term must also be rejected by holds"
+    );
+    assert_eq!(log.read(at(2, 3), 8, &mut out), Ok(()));
+    assert_eq!(places(&out), [at(3, 3)]);
+
+    // A later non-reused term holds its own writes while the reused term stays unheld.
+    apply(&log, at(4, 4), 4);
+    assert!(
+        !log.holds(at(3, 3)),
+        "reused term stays unheld after a later term starts"
+    );
+    assert!(log.holds(at(4, 4)), "writes under a later term hold");
+
+    // A restart under a higher term does not collide with prior-term positions.
+    log.restart(at(4, 5)).expect("higher-term restart");
+    assert!(log.holds(at(4, 5)));
+}
+
+#[cfg(feature = "controller")]
+#[test]
+fn a_same_term_restart_excludes_reused_term_positions_from_behind() {
+    let log = Log::new(16);
+    apply(&log, at(1, 3), 1);
+    apply(&log, at(2, 3), 2);
+    apply(&log, at(3, 3), 3);
+    assert!(log.behind(at(4, 3)));
+
+    log.restart(at(2, 3)).expect("same-term rollback");
+    assert!(
+        !log.behind(at(3, 3)),
+        "rolled-back position under reused term must not count as behind"
+    );
+    assert!(
+        !log.behind(at(4, 3)),
+        "higher position under reused term must not count as behind"
+    );
+    assert!(
+        log.behind(at(3, 4)),
+        "higher non-reused term ahead of head still counts as behind"
+    );
+}
+
+#[cfg(feature = "controller")]
+#[test]
+fn a_same_writer_forward_restart_preserves_holds_and_behind_while_rollback_and_other_take_mark_reused(
+) {
+    let take_a = Take {
+        holder: "leader-a".to_owned(),
+        stamp: 11,
+    };
+    let take_b = Take {
+        holder: "leader-b".to_owned(),
+        stamp: 22,
+    };
+
+    // Same-writer forward (and same-position) restarts keep `holds`, `behind`, and recorded take,
+    // including across promotion to a later term.
+    let log = Log::new(16);
+    apply(&log, at(1, 3), 1);
+    log.note_take(3, None, true, take_a.clone());
+    apply(&log, at(2, 3), 2);
+    log.restoring_as(Some(&(take_a.clone(), 3)), || log.restart(at(4, 3)))
+        .expect("same-writer forward restart");
+    assert!(log.holds(at(4, 3)), "same-writer floor stays held");
+    assert!(
+        log.behind(at(5, 3)),
+        "same-writer behind cursor still waits"
+    );
+    assert_eq!(log.place_with_take(), (at(4, 3), Some(take_a.clone())));
+
+    // Same-position restart from the same writer also preserves holds/behind.
+    log.restoring_as(Some(&(take_a.clone(), 3)), || log.restart(at(4, 3)))
+        .expect("same-writer same-position restart");
+    assert!(log.holds(at(4, 3)));
+    assert!(log.behind(at(5, 3)));
+    apply(&log, at(5, 3), 5);
+    assert!(log.holds(at(5, 3)));
+    Journal::term_rose(&log, 4);
+    assert!(
+        log.holds(at(4, 3)) && log.holds(at(5, 3)),
+        "retained term-3 cursors remain valid in holds after promotion to term 4"
+    );
+
+    // Same-writer rollback (at.seq < head.seq) still marks term 3 reused.
+    let rollback = Log::new(16);
+    apply(&rollback, at(1, 3), 1);
+    rollback.note_take(3, None, true, take_a.clone());
+    apply(&rollback, at(2, 3), 2);
+    apply(&rollback, at(3, 3), 3);
+    rollback
+        .restoring_as(Some(&(take_a.clone(), 3)), || rollback.restart(at(2, 3)))
+        .expect("same-writer rollback");
+    assert!(!rollback.holds(at(2, 3)), "rollback must mark term reused");
+    assert!(
+        !rollback.behind(at(3, 3)),
+        "rollback must exclude term from behind"
+    );
+
+    // Different take under the same term marks term 3 reused, and a later same-writer forward
+    // restart from take_b must preserve that mark.
+    let diverged = Log::new(16);
+    apply(&diverged, at(1, 3), 1);
+    diverged.note_take(3, None, true, take_a.clone());
+    diverged
+        .restoring_as(Some(&(take_b.clone(), 3)), || diverged.restart(at(3, 3)))
+        .expect("other-take forward restart");
+    assert!(!diverged.holds(at(3, 3)));
+    assert!(!diverged.behind(at(4, 3)));
+    assert_eq!(diverged.place_with_take(), (at(3, 3), Some(take_b.clone())));
+    diverged
+        .restoring_as(Some(&(take_b.clone(), 3)), || diverged.restart(at(5, 3)))
+        .expect("follow-up same-writer restart after reuse");
+    assert!(
+        !diverged.holds(at(5, 3)),
+        "subsequent same-writer restart must not clear earlier reused mark"
+    );
+    assert!(!diverged.behind(at(6, 3)));
+
+    // Unverified (no take) or retired-lead restarts still mark term 3 reused.
+    let retired = Log::new(16);
+    Journal::term_rose(&retired, 3);
+    retired.note_take(3, None, false, take_a.clone());
+    assert!(retired.retire_lead(3, || true));
+    retired
+        .restoring_as(Some(&(take_a, 3)), || retired.restart(at(3, 3)))
+        .expect("retired-lead restart");
+    assert!(
+        !retired.holds(at(3, 3)),
+        "retired lead must mark term reused"
+    );
+    assert!(!retired.behind(at(4, 3)));
 }

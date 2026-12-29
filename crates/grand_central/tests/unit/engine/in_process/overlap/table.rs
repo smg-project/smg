@@ -246,3 +246,58 @@ fn a_profile_that_reads_affinity_is_named_its_rows_beside_one_that_reads_none() 
     assert!(bed.pool.table.load().is_some(), "the list's table says so");
     assert_eq!(bed.holders(&asked, NOW), [(2, 4, 0)]);
 }
+
+#[test]
+fn a_cached_table_is_reread_when_its_hosts_tree_generation_moves() {
+    use parking_lot::Mutex;
+
+    struct Rotating {
+        tree: Mutex<Arc<TokenTree>>,
+        generation: AtomicU64,
+    }
+
+    impl CacheIndexes for Rotating {
+        fn index(&self, _: &str) -> Option<Arc<dyn CacheIndex>> {
+            None
+        }
+
+        fn block_size(&self, _: &str) -> Option<u32> {
+            Some(BLOCK)
+        }
+
+        fn token_tree(&self, _: &str, _: Phase) -> Option<Arc<TokenTree>> {
+            Some(Arc::clone(&self.tree.lock()))
+        }
+
+        fn tree_generation(&self) -> u64 {
+            self.generation.load(Ordering::Acquire)
+        }
+    }
+
+    let first = Arc::new(TokenTree::with_config(BLOCK as usize, Default::default()));
+    let second = Arc::new(TokenTree::with_config(BLOCK as usize, Default::default()));
+    let host = Arc::new(Rotating {
+        tree: Mutex::new(Arc::clone(&first)),
+        generation: AtomicU64::new(0),
+    });
+    let bed = Bed::new(Affinity::default(), preset("cache_aware"), 4);
+    bed.affinity
+        .set_indexes(Arc::clone(&host) as Arc<dyn CacheIndexes>);
+
+    let asked = tokens(1_000, 4);
+    let hashes = hashed(&asked);
+    let key = || TokenKey::of(Cow::Borrowed(&asked[..]), 0);
+    let _ = bed.decide_keyed(&request(&hashes, 7, NOW), Some(key()), Some(1));
+    assert!(first.total_token_size() > 0);
+    assert_eq!(second.total_token_size(), 0);
+
+    *host.tree.lock() = Arc::clone(&second);
+    host.generation.fetch_add(1, Ordering::Release);
+
+    let named = bed.decide_keyed(&request(&hashes, 8, NOW + 1), Some(key()), Some(2));
+    assert!(
+        named.expect("rows named").holders.is_empty(),
+        "stale table from the old tree generation must not be reused within TABLE_STANDS_MICROS"
+    );
+    assert!(second.total_token_size() > 0);
+}

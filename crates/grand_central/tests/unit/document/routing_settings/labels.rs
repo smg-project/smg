@@ -6,7 +6,7 @@ fn a_label_keeps_its_own_rule_and_shares_the_views_key() {
     let own = manual.policy_document().expect("the manual document");
     let document = with_labels(&manual, &[("m", "round_robin")]).expect("a labelled one");
     assert_eq!(document.bindings[0].sessions, None);
-    assert_eq!(document.view.routing_key, None);
+    assert_eq!(document.view.routing_key, own.view.routing_key);
     assert!(own.bindings[0].sessions.is_some());
     assert_eq!(document.bindings[1], own.bindings[0]);
     assert_eq!(document.view, own.view);
@@ -51,29 +51,21 @@ fn a_label_keeps_its_own_rule_and_shares_the_views_key() {
 }
 
 #[test]
-fn a_manual_label_names_its_header_beside_a_prefix_ring_with_no_source() {
+fn a_manual_label_is_refused_beside_a_prefix_ring_with_no_source() {
     let mut settings = config(at_flag_defaults("prefix_hash"));
     settings.routing_key_override.headers.clear();
     let own = settings
         .policy_document()
         .expect("the prefix ring's document");
     assert_eq!(own.view.routing_key, None);
-    let document = with_labels(&settings, &[("m", "manual")]).expect("a labelled one");
-    let [label, prefix] = document.bindings.as_slice() else {
-        panic!(
-            "the label and the main binding, not {:?}",
-            document.bindings
-        );
-    };
-    assert_eq!(document.view.routing_key, None);
-    assert_eq!(document.view.headers, ["x-smg-routing-key"]);
-    assert_eq!(label.matcher.model, "m");
-    assert_eq!(label.profile, Some("manual:m".into()));
-    let rule = document.rule(0).expect("the manual label's rule");
-    assert_eq!(rule.sticky_header, "x-smg-routing-key");
-    assert!(rule.headers.is_empty());
-    assert_eq!(prefix.sessions, None);
-    assert_eq!(prefix, &own.bindings[0]);
+    assert_eq!(
+        with_labels(&settings, &[("m", "manual")]),
+        Err(label_error(
+            "m",
+            "manual",
+            "policy = prefix_hash and manual: the two sides read two lists of key sources and a spec names one"
+        )),
+    );
 }
 
 #[test]
@@ -99,9 +91,11 @@ fn the_label_that_needs_the_key_in_the_view_is_refused_in_either_order() {
         assert_eq!(
             with_labels(&settings, &named),
             Err(label_error(
-                "c",
-                "consistent_hashing",
-                "policy = prefix_hash and consistent_hashing: the two sides read two lists of key sources and a spec names one"
+                "b",
+                second,
+                &format!(
+                    "policy = {first} and {second}: the two sides read two lists of key sources and a spec names one"
+                )
             )),
             "{first} and {second}"
         );
@@ -804,34 +798,20 @@ fn a_label_past_a_bound_of_the_document_is_refused_by_name() {
     );
     assert!(with_labels(&headed(7), &[("m", "consistent_hashing")]).is_ok());
 
-    let full = headed(255);
-    let document = with_labels(&full, &[("b", "manual"), ("m", "manual")]).expect("256 headers");
-    assert_eq!(document.view.headers.len(), 256);
-    assert!(validated(&document).is_ok());
-    let over = headed(256);
-    let own = over.policy_document().expect("the settings' own document");
-    assert!(own.view.headers.is_empty());
-    let too_many = SpecError::TooManyHeaders {
-        count: 257,
-        max: 256,
-    };
-    assert_eq!(
-        with_labels(&over, &[("a", "random"), ("m", "manual")]),
-        Err(label_error("m", "manual", &too_many.to_string())),
-    );
-    assert_eq!(
-        with_labels(&over, &[("a", "random")]).map(|document| document.bindings.len()),
-        Ok(2)
-    );
-    let own_over = RoutingSettings {
+    let manual_main = RoutingSettings {
         policy: at_flag_defaults("manual"),
-        ..headed(256)
-    };
-    let headers = |document: PolicySpec| document.view.headers.len();
-    assert_eq!(own_over.policy_document().map(headers), Ok(257));
+        ..eight.clone()
+    }
+    .policy_document()
+    .expect_err("a ninth source of the manual key");
     assert_eq!(
-        with_labels(&own_over, &[("m", "random")]).map(headers),
-        Ok(257)
+        with_labels(&eight, &[("a", "random"), ("m", "manual")]),
+        Err(label_error("m", "manual", &manual_main.to_string())),
+    );
+    assert!(with_labels(&headed(7), &[("b", "manual"), ("m", "manual")]).is_ok());
+    assert_eq!(
+        with_labels(&eight, &[("a", "random")]).map(|document| document.bindings.len()),
+        Ok(2)
     );
 }
 

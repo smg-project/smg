@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING, Any
 from smg_grpc_proto import sglang_scheduler_pb2
 from smg_grpc_proto.generated import common_pb2
 
-from smg_grpc_servicer.load_record import engine_load_from
+from smg_grpc_servicer.load_record import dp_rank_mask, engine_load_from, stamp_dp_ranks
 
 if TYPE_CHECKING:
     from sglang.srt.managers.load_snapshot import LoadSnapshot
@@ -190,14 +190,17 @@ def load_record_lookup(
             if lowest_rank is None or rank < lowest_rank:
                 lowest_rank = rank
 
+    ranks = range(dp_rank_count) if dp_rank_count is not None else None
+    rank_mask = dp_rank_mask(ranks) if ranks is not None else None
+
     def lookup(dp_rank: int | None) -> common_pb2.EngineLoad | None:
         key = lowest_rank if dp_rank is None else dp_rank
         chosen = by_rank.get(key) if key is not None else None
         if chosen is None:
             return None
         record = engine_load_from(convert_loads_to_protobuf(chosen), queued_token_work=True)
-        if dp_rank_count is not None and "dp_rank_count" in record.DESCRIPTOR.fields_by_name:
-            record.dp_rank_count = dp_rank_count
+        if ranks is not None:
+            stamp_dp_ranks(record, ranks, rank_mask)
         return record
 
     return lookup

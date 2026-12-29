@@ -26,6 +26,7 @@ use crate::{
 };
 
 const SAN_OID_BYTES: &[u8] = &[0x55, 0x1D, 0x11];
+const CN_OID_BYTES: &[u8] = &[0x55, 0x04, 0x03];
 const DNS_NAME: u8 = 0x82;
 const URI: u8 = 0x86;
 
@@ -454,6 +455,10 @@ pub(crate) fn validate_pem_framing(pem: &[u8]) -> Result<(), &'static str> {
 }
 
 pub(crate) fn tbs_extensions(cert_der: &[u8]) -> Result<Option<&[u8]>, ()> {
+    tbs_subject_and_extensions(cert_der).map(|(_, exts)| exts)
+}
+
+fn tbs_subject_and_extensions(cert_der: &[u8]) -> Result<(&[u8], Option<&[u8]>), ()> {
     let (cert_body, trailing) = expect_der_tag(cert_der, 0x30)?;
     if !trailing.is_empty() {
         return Err(());
@@ -476,10 +481,12 @@ pub(crate) fn tbs_extensions(cert_der: &[u8]) -> Result<Option<&[u8]>, ()> {
         (0u8, tbs)
     };
 
-    for expected_tag in [0x02u8, 0x30, 0x30, 0x30, 0x30, 0x30] {
+    for expected_tag in [0x02u8, 0x30, 0x30, 0x30] {
         let (_, rest) = expect_der_tag(cursor, expected_tag)?;
         cursor = rest;
     }
+    let (subject_der, rest) = expect_der_tag(cursor, 0x30)?;
+    let (_, mut cursor) = expect_der_tag(rest, 0x30)?;
 
     let mut last_opt_rank = 0u8;
     let mut extensions_der = None;
@@ -504,7 +511,7 @@ pub(crate) fn tbs_extensions(cert_der: &[u8]) -> Result<Option<&[u8]>, ()> {
             extensions_der = Some(exts);
         }
     }
-    Ok(extensions_der)
+    Ok((subject_der, extensions_der))
 }
 
 pub(crate) fn parse_client_identity(
@@ -808,6 +815,50 @@ impl ServerCertVerifier for BackendServerCertVerifier {
 /// certificate that does not parse gives `false`.
 pub fn has_exact_dns_name(cert: &CertificateDer<'_>, name: &str) -> bool {
     text_sans(cert, DNS_NAME).is_ok_and(|names| names.contains(&name))
+}
+
+/// Extracts one subject from `cert`: a sole URI SAN, else a sole non-wildcard DNS SAN, else a
+/// sole Subject Common Name; returns `None` when absent, ambiguous, or malformed.
+pub fn certificate_subject<'a>(cert: &'a CertificateDer<'a>) -> Option<&'a str> {
+    let (subject, _) = tbs_subject_and_extensions(cert.as_ref()).ok()?;
+    let (uris, dns) = (text_sans(cert, URI).ok()?, text_sans(cert, DNS_NAME).ok()?);
+    if !uris.is_empty() {
+        return (uris.len() == 1).then(|| uris[0]);
+    }
+    if !dns.is_empty() {
+        return (dns.len() == 1 && !dns[0].contains('*')).then(|| dns[0]);
+    }
+    let cns = common_names(subject).ok()?;
+    (cns.len() == 1).then(|| cns[0])
+}
+
+/// Returns whether `cert` has valid DER-encoded X.509 certificate structure.
+pub fn is_valid_x509_der(cert: &CertificateDer<'_>) -> bool {
+    tbs_extensions(cert.as_ref()).is_ok()
+}
+
+fn common_names(mut seq: &[u8]) -> Result<Vec<&str>, ()> {
+    let mut names = Vec::new();
+    while !seq.is_empty() {
+        let (mut rdn, rest) = expect_der_tag(seq, 0x31)?;
+        seq = rest;
+        while !rdn.is_empty() {
+            let (atv, rest) = expect_der_tag(rdn, 0x30)?;
+            rdn = rest;
+            let (oid, val) = expect_der_tag(atv, 0x06)?;
+            let (vt, vb, tail) = parse_der_tlv(val)?;
+            if !tail.is_empty() {
+                return Err(());
+            }
+            if oid == CN_OID_BYTES {
+                if !matches!(vt, 0x0C | 0x13 | 0x16) || vb.contains(&0) {
+                    return Err(());
+                }
+                names.push(std::str::from_utf8(vb).map_err(|_| ())?);
+            }
+        }
+    }
+    Ok(names)
 }
 
 fn text_sans(cert_der: &[u8], kind: u8) -> Result<Vec<&str>, ()> {

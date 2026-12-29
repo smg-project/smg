@@ -542,7 +542,7 @@ fn an_uncertain_unsynced_takeover_released_below_floor_keeps_the_list_unproven_o
     let saw = opened + settings.renew_period;
     assert!(!matches!(
         standby
-            .tick_with_readiness(saw, false, |term, synced| {
+            .tick_with_readiness(saw, false, |term, _, synced| {
                 super::super::taken(&store, term, synced)
             })
             .expect("first look"),

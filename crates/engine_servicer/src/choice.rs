@@ -3,7 +3,6 @@ use std::{
     pin::Pin,
     sync::Arc,
     task::{Context, Poll},
-    time::Instant,
 };
 
 use engine_zmq_adapter::{
@@ -13,6 +12,7 @@ use engine_zmq_adapter::{
 use futures::Stream;
 use llm_tokenizer::stop::StopSequenceDecoder;
 use smg_grpc_client::vllm_proto as vllm;
+use tokio::time::Instant;
 use tonic::Status;
 
 use crate::{

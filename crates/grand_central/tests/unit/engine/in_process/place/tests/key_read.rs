@@ -32,9 +32,15 @@ fn overridden(policy: PolicySettings, assignment: Assignment) -> &'static InProc
 
 fn rule_over(sides: Option<&str>) -> SessionsSpec {
     let sides = sides.map_or(String::new(), |side| format!(r#","sides":["{side}"]"#));
-    let rule =
-        format!(r#"{{"sticky_header":"{MANUAL_SESSION_HEADER}","inflight_cap":65535{sides}}}"#);
+    let rule = format!(r#"{{"inflight_cap":65535{sides}}}"#);
     serde_json::from_str(&rule).expect("a rule")
+}
+
+fn set_manual_key(document: &mut PolicySpec) {
+    document.view.routing_key = Some(RoutingKeySpec::of(vec![KeySourceSpec {
+        header: Some(MANUAL_SESSION_HEADER.to_owned()),
+        ..KeySourceSpec::default()
+    }]));
 }
 
 #[test]
@@ -101,6 +107,7 @@ fn a_pair_states_the_key_for_each_side_its_rule_covers() {
         let mut document = presets.expect("presets");
         document.generation = 1;
         document.view.headers = vec![MANUAL_SESSION_HEADER.to_owned()];
+        set_manual_key(&mut document);
         document.set_rule(0, Some(rule_over(named)));
         let engine = hosted(engine_of(&document));
         let members = PublishedList::new(pool(4));
@@ -143,6 +150,7 @@ fn a_pair_its_bindings_canary_decided_states_the_key_by_the_canarys_profile_of_a
         profiles.insert("next".to_owned(), twin.expect("the side's profile"));
         document.generation = 1;
         document.view.headers = vec!["x-canary".to_owned(), MANUAL_SESSION_HEADER.to_owned()];
+        set_manual_key(&mut document);
         document.set_rule(0, Some(rule_over(None)));
         let by = r#""header":{"name":"x-canary"}"#;
         let canary = format!(r#"{{"profile":{{"{name}":"next"}},{by}}}"#);
@@ -184,6 +192,7 @@ fn by_size(decode: &str, more: &[(&str, &str)]) -> PolicySpec {
     }
     document.generation = 1;
     document.view.headers = vec![MANUAL_SESSION_HEADER.to_owned()];
+    set_manual_key(&mut document);
     document.set_rule(0, Some(rule_over(None)));
     let mut first = document.bindings[0].clone();
     first.matcher.prompt_tokens = Some(Bounds {

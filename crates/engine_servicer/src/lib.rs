@@ -22,6 +22,7 @@ pub mod managed {
 }
 mod metrics;
 mod proto_json;
+pub mod realtime;
 mod requests;
 mod rpc;
 mod server;
@@ -49,6 +50,11 @@ pub use engine_zmq_adapter::{
 pub use engine_zmq_client::codec::OpaqueValue;
 pub use error::ServicerError;
 use futures::Stream;
+#[cfg(feature = "test-util")]
+pub use kv_events::{
+    FrameMessage, KvEventRelay, LoadSample, LoadSource, RelayConfig, ReplayFrameStream,
+    SubFrameStream, ZmqFrameTransport,
+};
 pub use server::init_tracing;
 pub(crate) use server::{lock, record_error, ServerThread, SharedError, Shutdown, STOP_MARGIN};
 pub use servicer_config::ServicerConfig;

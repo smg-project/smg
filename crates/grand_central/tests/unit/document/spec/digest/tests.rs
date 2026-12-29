@@ -159,7 +159,7 @@ fn a_document_that_lists_runtimes_keeps_the_digest_it_had_under_engines() {
         ))
     };
     let list_alone = r#"{"runtimes":["alpha","beta"]}"#;
-    let every_field = r#"{"headers":["x-team"],"priority":{"default":4},"block_size":128,"boundaries":[256,1024],"max_block_hashes":512,"max_report_age_ms":4000,"labels":["tier=gold"],"zones":["east"],"runtimes":["alpha","beta"],"routing_key":{"sources":[{"rid":true}]}}"#;
+    let every_field = r#"{"headers":["x-team"],"priority":{"default":4},"block_size":128,"boundaries":[256,1024],"max_block_hashes":512,"labels":["tier=gold"],"zones":["east"],"runtimes":["alpha","beta"],"routing_key":{"sources":[{"rid":true}]}}"#;
     let fields = |of: &serde_json::Value| -> BTreeSet<String> {
         let fields = of.as_object().expect("a map of fields");
         fields.keys().cloned().collect()

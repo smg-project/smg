@@ -1,0 +1,72 @@
+shows: POST /flush_cache clears the gateway's prefix-affinity predictor so a repeated prompt stops steering to a loaded flushed worker and goes to the idle peer instead.
+
+not_under:
+  - file: not-under-least-load.yaml
+    why: Without prefix affinity, `before-flush` routes to idle `b` instead of loaded `a`.
+
+gateway:
+  # One runtime thread: no scrape or pick runs between the engine's restating
+  # of the load limit and its storing of the loads that placement reads.
+  args: [--runtime-worker-threads, "1"]
+
+workers:
+  - name: a
+  - name: b
+
+script:
+  # Until the load limit counts both workers: see the README (#11676).
+  - send: { as: prime, count: 2, headers: { x-setup: "on" } }
+  - until:
+      metric: { name: smg_policy_admission_load_limit_workers, labels: { admission: setup }, is: 2 }
+  # `b` has a queue: the first ask goes to `a` by load. Workers less use,
+  # 2 - 6/128, holds only once the engine has read both reports.
+  - state_load: { worker: a, load: { num_running_reqs: 3, num_waiting_reqs: 0, num_waiting_uncached_tokens: 0 } }
+  - state_load: { worker: b, load: { num_running_reqs: 3, num_waiting_reqs: 4, num_waiting_uncached_tokens: 64000 } }
+  - until:
+      metric:
+        name: smg_policy_admission_load_limit_workers{admission="setup"} - smg_policy_admission_load_limit_use_ratio
+        labels: { admission: setup }
+        is: 1.953125
+  - send:
+      as: first
+      body:
+        model: mock-model
+        max_tokens: 1
+        messages: [{ role: user, content: &prompt "A walking group plans a day on the coast path. They start at the harbour at eight, walk north past the lighthouse and the old lifeboat station, and stop for lunch at the village with the stone bridge. In the afternoon they follow the cliff top to the bay, where a bus takes them back to the harbour. The group has twelve walkers, two of them new to long walks, and one dog. The forecast gives light rain in the morning and sun after noon, with a fresh wind from the west. The tide is low at eleven and high at five. The path above the bay is closed for repairs between two and four. Each walker carries water, lunch and a coat. The leader carries a map, a first aid kit and the bus times. Plan the day hour by hour, say where the group should rest, and say what to do if the two new walkers tire before the bay." }]
+  # Now `a` has a queue; before flushing, prefix affinity still steers to `a`.
+  # Total running of 2 (2 - 2/128) holds only once both new reports are read.
+  - state_load: { worker: a, load: { num_running_reqs: 2, num_waiting_reqs: 4, num_waiting_uncached_tokens: 64000 } }
+  - state_load: { worker: b, load: { num_running_reqs: 0, num_waiting_reqs: 0, num_waiting_uncached_tokens: 0 } }
+  - until:
+      metric:
+        name: smg_policy_admission_load_limit_workers{admission="setup"} - smg_policy_admission_load_limit_use_ratio
+        labels: { admission: setup }
+        is: 1.984375
+  - send:
+      as: before-flush
+      count: 3
+      body:
+        model: mock-model
+        max_tokens: 1
+        messages: [{ role: user, content: *prompt }]
+  # Flush caches across workers; the gateway must drop its predicted affinity for `a`.
+  - send:
+      as: flush
+      path: /flush_cache
+      body: {}
+  # After flushing, least-load steers the same prompt to idle `b`.
+  - send:
+      as: after-flush
+      count: 3
+      body:
+        model: mock-model
+        max_tokens: 1
+        messages: [{ role: user, content: *prompt }]
+
+expect:
+  - answers: { of: prime, status: 200, worker: { a: 1, b: 1 } }
+  - answers: { of: first, status: 200, worker: { a: 1 } }
+  - answers: { of: before-flush, status: 200, worker: { a: 3 } }
+  - answers: { of: flush, status: 200 }
+  - answers: { of: after-flush, status: 200, worker: { b: 3 } }
+  - received: { a: 5, b: 4 }

@@ -94,28 +94,11 @@ impl ServerInfo {
                     );
                 }
                 if let Some(ref sched) = info.scheduler_info {
-                    pick_prost_fields(&mut labels, sched, &["shm_namespace_id"]);
-                    if let Some(prost_types::Value {
-                        kind: Some(prost_types::value::Kind::ListValue(values)),
-                    }) = sched.fields.get("cache_trace_epochs")
-                    {
-                        let epochs: Option<Vec<&str>> = values
-                            .values
-                            .iter()
-                            .map(|value| match &value.kind {
-                                Some(prost_types::value::Kind::StringValue(epoch))
-                                    if !epoch.is_empty() =>
-                                {
-                                    Some(epoch.as_str())
-                                }
-                                _ => None,
-                            })
-                            .collect();
-                        if let Some(epochs) = epochs.filter(|epochs| !epochs.is_empty()) {
-                            labels.insert(
-                                "cache_trace_epochs".to_string(),
-                                serde_json::json!(epochs).to_string(),
-                            );
+                    let texts = ["shm_namespace_id", "peer_prefix_identity"];
+                    pick_prost_fields(&mut labels, sched, &texts);
+                    for key in ["cache_trace_epochs", "peer_prefix_endpoints"] {
+                        if let Some(listed) = listed_strings(sched, key) {
+                            labels.insert(key.to_string(), listed);
                         }
                     }
                 }
@@ -210,6 +193,25 @@ const TOKENSPEED_GRPC_KEYS: &[&str] = &[
     "rl.sleep_wake",
     "rl.reports_weight_version",
 ];
+
+/// The strings listed under `key`, as JSON; `None` where one is empty or there is none.
+fn listed_strings(s: &prost_types::Struct, key: &str) -> Option<String> {
+    let Some(prost_types::value::Kind::ListValue(list)) = &s.fields.get(key)?.kind else {
+        return None;
+    };
+    let texts: Option<Vec<&str>> = list
+        .values
+        .iter()
+        .map(|value| match &value.kind {
+            Some(prost_types::value::Kind::StringValue(text)) if !text.is_empty() => {
+                Some(text.as_str())
+            }
+            _ => None,
+        })
+        .collect();
+    let texts = texts.filter(|texts| !texts.is_empty())?;
+    Some(serde_json::json!(texts).to_string())
+}
 
 fn pick_prost_fields(labels: &mut HashMap<String, String>, s: &prost_types::Struct, keys: &[&str]) {
     for key in keys {
@@ -529,6 +531,15 @@ mod tests {
         }
     }
 
+    fn list_value(texts: [&str; 2]) -> prost_types::Value {
+        let values = texts.map(string_value).to_vec();
+        prost_types::Value {
+            kind: Some(prost_types::value::Kind::ListValue(
+                prost_types::ListValue { values },
+            )),
+        }
+    }
+
     fn number_value(n: f64) -> prost_types::Value {
         prost_types::Value {
             kind: Some(prost_types::value::Kind::NumberValue(n)),
@@ -595,17 +606,13 @@ mod tests {
                     ("status".to_string(), string_value("ready")),
                     (
                         "cache_trace_epochs".to_string(),
-                        prost_types::Value {
-                            kind: Some(prost_types::value::Kind::ListValue(
-                                prost_types::ListValue {
-                                    values: vec![
-                                        string_value("replica-one"),
-                                        string_value("replica-two"),
-                                    ],
-                                },
-                            )),
-                        },
+                        list_value(["replica-one", "replica-two"]),
                     ),
+                    (
+                        "peer_prefix_endpoints".to_string(),
+                        list_value(["10.0.0.5:7100", "10.0.0.5:7100/1"]),
+                    ),
+                    ("peer_prefix_identity".to_string(), string_value("0a1b")),
                 ]),
             }),
             active_requests: 3,
@@ -634,6 +641,14 @@ mod tests {
         assert_eq!(
             labels.get("cache_trace_epochs").map(String::as_str),
             Some(r#"["replica-one","replica-two"]"#)
+        );
+        assert_eq!(
+            labels.get("peer_prefix_endpoints").map(String::as_str),
+            Some(r#"["10.0.0.5:7100","10.0.0.5:7100/1"]"#)
+        );
+        assert_eq!(
+            labels.get("peer_prefix_identity").map(String::as_str),
+            Some("0a1b")
         );
         assert!(!labels.contains_key("host"));
         assert_eq!(

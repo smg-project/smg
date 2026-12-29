@@ -16,7 +16,7 @@ use smg_external_router::realtime::webrtc::default_bind_addr;
 use smg_grand_central::{
     document::{operator::SpecFileWatch, AppliedSpec, IndexKind, LeftOut, PolicySpec},
     engine::{CacheIndexes, InProcess, Members, WorkerData},
-    service::worker_follower::{LinkKeeper, PemFile, Tls},
+    service::worker_follower::{ClientIdentity, LinkKeeper, PemFile, Tls},
     stages::StageRegistry,
 };
 use smg_mcp::McpOrchestrator;
@@ -42,9 +42,11 @@ use tracing::{debug, info};
 use crate::{
     admin::worker_service::WorkerService,
     config::{validation::ConfigValidator, RouterConfig},
+    engine_host::labels::Respec,
+    kv_events::event_monitor::KvEventMonitor,
     middleware::{scheduler::SchedulerSettings, AuthConfig, TokenBucket},
     observability::inflight_tracker::InFlightRequestTracker,
-    policies::{kv_index::event_monitor::KvEventMonitor, EngineCaches, PolicyRegistry},
+    policies::{EngineCaches, PolicyRegistry},
     rate_limit::RateLimitManager,
     rl_adapter,
     routers::{
@@ -65,7 +67,10 @@ use crate::{
     },
     server::worker_client_builder,
     wasm::{config::WasmRuntimeConfig, module_manager::WasmModuleManager},
-    workflow::{data::RegistrationNotes, JobQueue, TokenizerLoadFailures, WorkflowEngines},
+    workflow::{
+        data::RegistrationNotes, steps::shared::follow_spec, JobQueue, TokenizerLoadFailures,
+        WorkflowEngines,
+    },
 };
 
 fn left_out_line(left: &[LeftOut]) -> String {
@@ -437,15 +442,37 @@ fn gateway_name(hostname: Option<String>, port: u16) -> String {
 }
 
 const CONTROLLER_ROOT: &str = "--grand-central-ca-cert-path";
+const CONTROLLER_CERT: &str = "--grand-central-client-cert-path";
+const CONTROLLER_KEY: &str = "--grand-central-client-key-path";
 
-fn controller_tls(config: &RouterConfig) -> Result<Option<Tls>, String> {
-    let Some(path) = &config.grand_central_ca_cert_path else {
-        return Ok(None);
+pub(crate) fn controller_tls(cfg: &RouterConfig) -> Result<(Option<Tls>, Option<String>), String> {
+    let paths = (
+        cfg.grand_central_ca_cert_path.as_ref(),
+        cfg.grand_central_client_cert_path.as_ref(),
+        cfg.grand_central_client_key_path.as_ref(),
+    );
+    let req = |a, b| Err(format!("Grand Central: {a} requires {b}"));
+    let (ca, pair) = match paths {
+        (None, None, None) => return Ok((None, None)),
+        (None, Some(_), _) => return req(CONTROLLER_CERT, CONTROLLER_ROOT),
+        (None, None, Some(_)) => return req(CONTROLLER_KEY, CONTROLLER_ROOT),
+        (Some(ca), None, None) => (ca, None),
+        (Some(ca), Some(c), Some(k)) => (ca, Some((c, k))),
+        (Some(_), Some(_), None) => return req(CONTROLLER_CERT, CONTROLLER_KEY),
+        (Some(_), None, Some(_)) => return req(CONTROLLER_KEY, CONTROLLER_CERT),
     };
-    let root = PemFile::of(CONTROLLER_ROOT, path.clone());
+    let root = PemFile::of(CONTROLLER_ROOT, ca.clone());
     root.check_as_root()
-        .map_err(|unusable| format!("Grand Central: {unusable}"))?;
-    Ok(Some(Tls::of(root, None)))
+        .map_err(|e| format!("Grand Central: {e}"))?;
+    let Some((c, k)) = pair else {
+        return Ok((Some(Tls::of(root, None)), None));
+    };
+    let id = ClientIdentity::of(
+        PemFile::of(CONTROLLER_CERT, c.clone()),
+        PemFile::of(CONTROLLER_KEY, k.clone()),
+    );
+    let subject = id.check().map_err(|e| format!("Grand Central: {e}"))?;
+    Ok((Some(Tls::of(root, Some(id))), Some(subject)))
 }
 
 type SpecInForce = (PolicySpec, AppliedSpec);
@@ -1119,7 +1146,7 @@ impl AppContextBuilder {
     fn with_engine(
         self,
         policy: Option<(PolicySpec, AppliedSpec)>,
-        respec: Option<crate::policies::Respec>,
+        respec: Option<Respec>,
         pushed: bool,
     ) -> Result<Self, String> {
         let Some((document, spec)) = policy else {
@@ -1157,7 +1184,7 @@ impl AppContextBuilder {
         config: &RouterConfig,
         stages: Option<StageRegistry>,
         caps: Option<SchedulerSettings>,
-    ) -> crate::policies::Respec {
+    ) -> Respec {
         let config = config.clone();
         let stages = stages.unwrap_or_else(|| config.stage_table(None));
         Box::new(move |labels, generation| {
@@ -1185,7 +1212,7 @@ impl AppContextBuilder {
         data: WorkerData,
         policies: &PolicyRegistry,
         workers: &Arc<WorkerRegistry>,
-        respec: Option<crate::policies::Respec>,
+        respec: Option<Respec>,
     ) -> Result<(), String> {
         let runtime = tokio::runtime::Handle::try_current().map_err(|error| {
             format!("Grand Central: the engine's task needs a Tokio runtime: {error}")
@@ -1214,8 +1241,8 @@ impl AppContextBuilder {
         };
         {
             use smg_grand_central::{
-                service::worker_follower::WorkerFollowerSettings, store::MemoryStore,
-                worker_host::Objects,
+                document::OverloadSwitch, service::worker_follower::WorkerFollowerSettings,
+                store::MemoryStore, worker_host::Objects,
             };
 
             let unset = |field: &str| format!("{field} must be set before the worker follower");
@@ -1236,9 +1263,14 @@ impl AppContextBuilder {
                 .with_circuit_breaker(config.registration_settings().circuit_breaker)
                 .with_http_clients(Arc::clone(&followed_cache));
             let objects = Arc::new(objects);
-            let tls = controller_tls(config)?;
-            let name = gateway_name(std::env::var("HOSTNAME").ok(), config.port);
-            let dial = if tls.is_some() { ", under TLS" } else { "" };
+            let (tls, subject) = controller_tls(config)?;
+            let name = subject
+                .unwrap_or_else(|| gateway_name(std::env::var("HOSTNAME").ok(), config.port));
+            let dial = match &tls {
+                Some(tls) if tls.identity.is_some() => ", under mutual TLS",
+                Some(_) => ", under TLS",
+                None => "",
+            };
             info!(
                 "Grand Central: gateway {name} follows the workers of the controller at {address}{dial}"
             );
@@ -1247,8 +1279,19 @@ impl AppContextBuilder {
             let engine = policies.engine().ok_or(
                 "Grand Central must be started before the reader of its controller's specs",
             )?;
+            objects.state_overload_switch(
+                &store,
+                engine.spec().overload_switch() != OverloadSwitch::Off,
+                &|| false,
+            );
             let peer = WorkerFollowerSettings::of(address.clone(), tls, name).with_engine(engine);
-            let mut keeper = LinkKeeper::start(peer, store, Arc::clone(&objects), || {});
+            let followed_windows =
+                pd_admission::FollowedDecodeWindows::new(registry, config.disable_pd_admission);
+            let followed_registry = Arc::clone(registry);
+            let followed_objects = Arc::clone(&objects);
+            let mut keeper = LinkKeeper::start(peer, store, Arc::clone(&objects), move || {
+                followed_windows.drain(&followed_registry, &followed_objects);
+            });
             let stages = stages.unwrap_or_else(|| config.stage_table(None));
             let denied = config.denied_view_headers().map(str::to_owned);
             keeper.link().say_breaker_vetoes();
@@ -1296,7 +1339,22 @@ impl AppContextBuilder {
             }
             Ok(checked)
         };
-        let put = move |document, spec| policies.put_pushed(engine, &workers, document, spec);
+        let streams = self
+            .kv_event_monitor
+            .clone()
+            .zip(self.worker_monitor.clone());
+        let runtime = tokio::runtime::Handle::current();
+        let put = move |document, spec| {
+            policies.put_pushed(engine, &workers, document, spec)?;
+            if let Some((events, loads)) = streams.clone() {
+                let (policies, workers) = (Arc::clone(&policies), Arc::clone(&workers));
+                // No shutdown waits for it: a stream it has not moved yet ends with the process.
+                runtime.spawn(async move {
+                    follow_spec(&events, &loads, &policies, &workers).await;
+                });
+            }
+            Ok(())
+        };
         let watch = SpecFileWatch::start(path.into(), engine, check, put);
         self.spec_file_watch = Some(Arc::new(watch));
         self
@@ -1371,6 +1429,10 @@ impl AppContextBuilder {
         let orchestrator = McpOrchestrator::new(config)
             .await
             .map_err(|e| format!("Failed to initialize MCP orchestrator: {e}"))?;
+        if let Some(mcp_config) = router_config.mcp_config.as_ref() {
+            orchestrator
+                .note_configured_static_servers(mcp_config.servers.iter().map(|s| s.name.clone()));
+        }
 
         mcp_orchestrator_lock
             .set(Arc::new(orchestrator))
@@ -1394,6 +1456,7 @@ impl AppContextBuilder {
 
         if let Some(ref registry) = self.policy_registry {
             registry.set_kv_event_monitor(Some(Arc::clone(&monitor)));
+            monitor.follow_peers(registry);
         }
 
         self.kv_event_monitor = Some(monitor);
@@ -2041,7 +2104,7 @@ mod tests {
         use openai_protocol::worker::RuntimeType;
 
         use crate::{
-            policies::kv_index::index_backend::{KvIndex, WorkerBlocks},
+            kv_events::index_backend::{KvIndex, WorkerBlocks},
             routers::common::{
                 placement::{select_single, PlacementInputs, Stated},
                 snapshot::{test_support::grpc_worker, RoutingPool},

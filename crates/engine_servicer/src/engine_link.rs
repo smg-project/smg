@@ -1,12 +1,15 @@
 use std::{
+    borrow::Cow,
+    collections::HashMap,
     sync::{Arc, Mutex, OnceLock},
     time::Duration,
 };
 
 use engine_zmq_adapter::{connect_with_eos, EosTokenIds, Handshake, ZmqEngineClient};
-use engine_zmq_client::{EngineLiveness, LoadSignal, StartupBudget};
+use engine_zmq_client::{EngineId, EngineLiveness, LoadSignal, StartupBudget};
 use llm_tokenizer::traits::Tokenizer;
 use openai_protocol::worker::RuntimeType;
+use tokio::sync::watch;
 use tracing::{error, info, warn};
 
 use crate::{record_error, servicer_config::SilenceBounds, SharedError};
@@ -122,6 +125,7 @@ pub(crate) async fn connect_engine(
                 "{} connected",
                 words.peer
             );
+            let _ = link.managed_ranks.set(RankTable::of(&client));
             let _ = link.client.set(client);
             link.load_signal.bump();
         }
@@ -140,9 +144,55 @@ pub(crate) async fn connect_engine(
     }
 }
 
+pub(crate) fn client_managed_ranks(client: &ZmqEngineClient) -> (Vec<i32>, Option<u64>) {
+    let expected = client.engine_count();
+    let mut ranks: Vec<i32> = client
+        .load_rank_indices(None)
+        .into_iter()
+        .map(|(rank, _)| rank)
+        .chain(
+            client
+                .engines()
+                .iter()
+                .filter(|engine| engine.engine_id.engine_index().is_none())
+                .map(|engine| {
+                    i32::try_from(engine.ready_response.data_parallel_rank).unwrap_or(i32::MAX)
+                }),
+        )
+        .collect();
+    ranks.sort_unstable();
+    ranks.dedup();
+    let mask = (ranks.len() == expected)
+        .then(|| smg_grpc_client::engine_load::dp_rank_mask_of(ranks.iter().copied()))
+        .flatten();
+    (ranks, mask)
+}
+
+struct RankTable {
+    ranks: Vec<i32>,
+    mask: Option<u64>,
+    by_id: HashMap<EngineId, i32>,
+}
+
+impl RankTable {
+    fn of(client: &ZmqEngineClient) -> Self {
+        let (ranks, mask) = client_managed_ranks(client);
+        let mut by_id = HashMap::with_capacity(client.engines().len());
+        for engine in client.engines() {
+            let rank = match engine.engine_id.engine_index() {
+                Some(index) => client.rank_of_engine(index).unwrap_or(index),
+                None => engine.ready_response.data_parallel_rank,
+            };
+            by_id.insert(engine.engine_id.clone(), i32::try_from(rank).unwrap_or(0));
+        }
+        Self { ranks, mask, by_id }
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct EngineLink {
     pub(crate) client: OnceLock<ZmqEngineClient>,
+    managed_ranks: OnceLock<RankTable>,
     pub(crate) error: Mutex<Option<String>>,
     pub(crate) liveness: EngineLiveness,
     /// Bumped on connect, when the state drops, and at every write that may move a rank's load
@@ -185,10 +235,45 @@ impl EngineLink {
         Some(u32::try_from(tokens).unwrap_or(u32::MAX))
     }
 
+    fn rank_table(&self) -> Option<&RankTable> {
+        let client = self.client.get()?;
+        Some(self.managed_ranks.get_or_init(|| RankTable::of(client)))
+    }
+
+    pub(crate) fn connected_ranks(&self) -> Option<(&[i32], Option<u64>)> {
+        let table = self.rank_table()?;
+        (!table.ranks.is_empty()).then_some((table.ranks.as_slice(), table.mask))
+    }
+
+    pub(crate) fn managed_ranks(&self, fallback: usize) -> Cow<'_, [i32]> {
+        match self.connected_ranks() {
+            Some((ranks, _)) => Cow::Borrowed(ranks),
+            None => Cow::Owned(crate::load_report::rank_ids(fallback).collect()),
+        }
+    }
+
+    /// O(1) routing rank of the engine handling a request, from the handshake identity-to-rank
+    /// index built once at connect (covering both indexed and opaque identities).
+    pub(crate) fn rank_for_engine(&self, engine_id: &EngineId) -> i32 {
+        if let Some(table) = self.rank_table() {
+            if let Some(&rank) = table.by_id.get(engine_id) {
+                return rank;
+            }
+        }
+        engine_id
+            .engine_index()
+            .and_then(|index| i32::try_from(index).ok())
+            .unwrap_or(0)
+    }
+
     pub(crate) fn note_engine_progress(&self) {
         if let Some(client) = self.client.get() {
             client.note_progress();
         }
+    }
+
+    pub(crate) fn closed(&self) -> Option<watch::Receiver<bool>> {
+        self.client.get().map(ZmqEngineClient::closed)
     }
 }
 

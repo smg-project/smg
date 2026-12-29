@@ -3,7 +3,10 @@
 use std::{
     collections::BTreeMap,
     fmt,
-    sync::{Arc, OnceLock, Weak},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, OnceLock, Weak,
+    },
 };
 
 use arc_swap::{ArcSwap, Guard};
@@ -20,6 +23,8 @@ use crate::{identity::basic::Worker, metrics::intern_model_label};
 pub const KV_EVENT_LAG_SECONDS: &str = "smg_kv_event_lag_seconds";
 /// `smg_kv_event_apply_seconds`, named for the exporter's bucket list.
 pub const KV_EVENT_APPLY_SECONDS: &str = "smg_kv_event_apply_seconds";
+/// `smg_pd_admission_window`, shared by gateway writers and registry role-change cleanup.
+pub const PD_ADMISSION_WINDOW: &str = "smg_pd_admission_window";
 
 // Interned strings are never freed; only intern low-cardinality, server-controlled
 // labels (model IDs, worker URLs, normalized paths), never user-controlled input.
@@ -82,6 +87,7 @@ pub fn is_interned(s: &str) -> bool {
 pub struct WorkerHandles {
     url: String,
     kept: ArcSwap<handles::Kept>,
+    pd_window_published: AtomicBool,
 }
 
 impl WorkerHandles {
@@ -91,7 +97,16 @@ impl WorkerHandles {
         Self {
             url: url.into(),
             kept: ArcSwap::new(handles::Kept::none()),
+            pd_window_published: AtomicBool::new(false),
         }
+    }
+
+    pub(crate) fn mark_pd_window_published(&self) {
+        self.pd_window_published.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn take_pd_window_published(&self) -> bool {
+        self.pd_window_published.swap(false, Ordering::AcqRel)
     }
 
     /// The worker URL the set's series carry.
@@ -533,13 +548,15 @@ pub fn describe_series() {
         "smg_kv_event_batches_total",
         "KV event batches by worker and disposition (applied, stale, snapshot, load_only, \
          other_rank, not_indexed: a batch of events on a stream opened for load records alone, \
-         or one whose rank fits no rank)"
+         one whose rank fits no rank, or, on the controller, one for a row the model's KV index \
+         refused)"
     );
     describe_counter!(
         "smg_engine_load_polls_total",
         "Load-monitor tick decisions by worker and mode: poll (no pushed load record on file), \
-         fallback (pushed records older than the tick interval), skipped_fresh_push (the \
-         worker's KV-event stream pushed its load within the interval; no GetLoads RPC)"
+         fallback (pushed records older than the tick interval, or a recovery poll of a worker \
+         whose pushed load is fresh), skipped_fresh_push (the worker's KV-event stream pushed \
+         its load within the interval; no GetLoads RPC)"
     );
     describe_counter!(
         "smg_engine_load_values_dropped_total",
@@ -560,7 +577,7 @@ pub fn describe_series() {
     describe_counter!(
         "smg_kv_event_resyncs_total",
         "KV event rank resyncs by worker and reason (out_of_range, data_loss, \
-         publisher_restart, gap_cleared, snapshot)"
+         publisher_restart, gap_cleared, snapshot, member_joined)"
     );
     describe_histogram!(
         KV_EVENT_LAG_SECONDS,
@@ -568,8 +585,8 @@ pub fn describe_series() {
     );
     describe_counter!(
         "smg_kv_event_parentless_stores_total",
-        "Stores whose parent block the index did not hold for the worker, placed as a \
-         new chain from the root instead (a parent evicted, dropped, or cleared), by worker"
+        "Stores whose parent block the index did not hold for the worker (a parent evicted, \
+         dropped, or cleared), left out of the index, by worker"
     );
     describe_counter!(
         "smg_kv_event_parentless_blocks_total",
@@ -604,7 +621,8 @@ pub fn describe_series() {
     );
     describe_gauge!(
         "smg_kv_event_degraded_ranks",
-        "KV event ranks whose index may be stale after an unreplayed gap, by worker"
+        "KV event ranks whose index may be stale after an unreplayed gap or a partial relay \
+         snapshot, or, on the controller, whose row the model's KV index refused, by worker"
     );
     describe_gauge!(
         "smg_kv_index_memberships",
@@ -967,6 +985,11 @@ impl Metrics {
     /// An `increment(0)` creates a series and leaves an existing one alone, so a worker added again
     /// keeps its counts.
     pub fn init_kv_event_series(worker_url: &str) {
+        Self::init_kv_event_counters(worker_url);
+        gauge!("smg_kv_event_degraded_ranks", "worker" => intern_string(worker_url)).set(0.0);
+    }
+
+    pub(crate) fn init_kv_event_counters(worker_url: &str) {
         let worker = intern_string(worker_url);
         for outcome in [
             "replay_requested",
@@ -987,6 +1010,7 @@ impl Metrics {
             "publisher_restart",
             "gap_cleared",
             "snapshot",
+            "member_joined",
         ] {
             counter!(
                 "smg_kv_event_resyncs_total",
@@ -1013,9 +1037,7 @@ impl Metrics {
             .increment(0);
         counter!("smg_kv_event_cap_refused_stores_total", "worker" => Arc::clone(&worker))
             .increment(0);
-        counter!("smg_kv_event_cap_refused_blocks_total", "worker" => Arc::clone(&worker))
-            .increment(0);
-        gauge!("smg_kv_event_degraded_ranks", "worker" => worker).set(0.0);
+        counter!("smg_kv_event_cap_refused_blocks_total", "worker" => worker).increment(0);
     }
 
     /// Record a KV event subscription failure: a failed task, or a row the
@@ -1028,6 +1050,14 @@ impl Metrics {
             "reason" => reason
         )
         .increment(1);
+    }
+
+    pub(crate) fn kv_event_join_error_counter(worker_url: &str) -> metrics::Counter {
+        counter!(
+            "smg_kv_event_subscription_failures_total",
+            "worker" => intern_string(worker_url),
+            "reason" => "join_error"
+        )
     }
 
     /// Count a KV event stream connecting, the first time and at every reconnect.
@@ -1047,6 +1077,10 @@ impl Metrics {
             "error" => error
         )
         .increment(1);
+    }
+
+    pub(crate) fn kv_events_unavailable_gauge(worker_url: &str) -> metrics::Gauge {
+        gauge!("smg_kv_events_unavailable", "worker" => intern_string(worker_url))
     }
 
     /// Set whether a worker's backend serves no KV events (`UNIMPLEMENTED` or a latched
@@ -1254,8 +1288,8 @@ impl Metrics {
             .increment(blocks as u64);
     }
 
-    /// Count the stores a batch placed without their parent (as new chains from the root) and the
-    /// blocks they carried.
+    /// Count the stores a batch left out of the index because their parent block was not held,
+    /// and the blocks they carried.
     pub fn record_kv_event_parentless(worker_url: &str, stores: u64, blocks: u64) {
         let worker = intern_string(worker_url);
         counter!("smg_kv_event_parentless_stores_total", "worker" => worker.clone())
@@ -1684,6 +1718,49 @@ impl Metrics {
         }
         handles::worker_set_changed();
         STRING_INTERNER.remove(worker_url);
+    }
+
+    /// Records `smg_pd_admission_window` for `worker` and marks its metric handles so
+    /// plain-recorder cleanup resets only previously published gauges.
+    pub fn set_pd_admission_window(worker: &dyn Worker, window: Option<u16>) {
+        if let Some(handles) = worker.metric_handles() {
+            handles.mark_pd_window_published();
+        }
+        let label = intern_string(worker.url());
+        gauge!(PD_ADMISSION_WINDOW, "worker" => label).set(window.map_or(0.0, f64::from));
+    }
+
+    /// Drops `smg_pd_admission_window` from the per-worker series store, or resets it to zero on a
+    /// plain recorder when `worker` previously published a window gauge.
+    pub(crate) fn clear_pd_admission_window(worker: &dyn Worker, remove_from_series: bool) {
+        let store = series::installed().map(Arc::as_ref);
+        if remove_from_series || store.is_none() {
+            Self::clear_pd_admission_window_with(worker, store);
+        }
+    }
+
+    /// Transfers the `smg_pd_admission_window` published flag across a same-URL Decode-to-Decode
+    /// replacement so plain-recorder removal resets the gauge even before republication runs.
+    pub(crate) fn carry_pd_admission_window_published(old: &dyn Worker, new: &dyn Worker) {
+        if old
+            .metric_handles()
+            .is_some_and(WorkerHandles::take_pd_window_published)
+        {
+            if let Some(handles) = new.metric_handles() {
+                handles.mark_pd_window_published();
+            }
+        }
+    }
+
+    fn clear_pd_admission_window_with(worker: &dyn Worker, store: Option<&series::WorkerSeries>) {
+        let published = worker
+            .metric_handles()
+            .is_some_and(WorkerHandles::take_pd_window_published);
+        if let Some(store) = store {
+            store.remove_gauge(PD_ADMISSION_WINDOW, worker.url());
+        } else if published {
+            gauge!(PD_ADMISSION_WINDOW, "worker" => worker.url().to_owned()).set(0.0);
+        }
     }
 
     /// Callers pass an existing `Arc<str>` URL label so clearing never re-interns a removed

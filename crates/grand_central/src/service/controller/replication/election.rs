@@ -481,6 +481,7 @@ pub(crate) enum FloorDelivery {
 pub(crate) fn start(
     mut elector: Elector,
     store: Arc<MemoryStore>,
+    log: Option<Arc<Log>>,
     standing: watch::Sender<ElectionObservation>,
 ) -> io::Result<Running> {
     let (words, heard) = mpsc::channel();
@@ -492,11 +493,16 @@ pub(crate) fn start(
         .name("election".to_owned())
         .spawn(move || {
             let result = catch_unwind(AssertUnwindSafe(|| {
-                run_loop(&mut elector, &store, &standing, &heard, &counted)
+                let log = log.as_deref();
+                run_loop(&mut elector, &store, log, &standing, &heard, &counted)
             }));
             // Cleanup after unwind is safe. Release closes the fence before I/O, a stale
             // held record only fails the compare-and-swap, and the elector's locks do not poison.
             give_up(&mut elector, &counted);
+            let term = elector.fence().term();
+            if term > 0 {
+                lead_left(&store, term);
+            }
             let failure = match result {
                 Ok(seen) => {
                     publish_end(&elector, &standing, seen);
@@ -567,6 +573,7 @@ impl LeaseCleanup {
 fn run_loop(
     elector: &mut Elector,
     store: &Arc<MemoryStore>,
+    log: Option<&Log>,
     standing: &watch::Sender<ElectionObservation>,
     words: &mpsc::Receiver<Word>,
     failures: &StepFailures,
@@ -587,8 +594,13 @@ fn run_loop(
         // Schedule renewals from the step's start to preserve the fence margin.
         let began = Instant::now();
         let held = elector.is_holder();
-        let ticked =
-            elector.tick_with_readiness(began, ready, |term, synced| taken(store, term, synced));
+        let ticked = elector.tick_with_readiness(began, ready, |term, take, synced| {
+            let started = taken(store, term, synced);
+            if started {
+                let _ = log.inspect(|log| log.note_take(term, None, false, take.clone()));
+            }
+            started
+        });
         // Before naming a holder, count our own term and every record read, even
         // if the step later failed. A restored file or replaced Lease can lose history.
         seen.term = seen.term.max(elector.highest_term());
@@ -621,9 +633,20 @@ fn run_loop(
                         late = closed;
                         stamped = Some(began);
                     }
+                    TickOutcome::Lost { term, .. } => {
+                        stamped = None;
+                        late = false;
+                        lead_left(store, *term);
+                    }
                     _ => {
                         stamped = None;
                         late = false;
+                        if held && !elector.is_holder() {
+                            let term = elector.fence().term();
+                            if term > 0 {
+                                lead_left(store, term);
+                            }
+                        }
                     }
                 }
                 // Loss to an empty holder can mean release or erasure.
@@ -669,7 +692,7 @@ fn run_loop(
                     let above = (followed > *term).then_some(followed);
                     // Even at equality, keep the lease with a closed fence if no successor fits.
                     let left = match term_said(Some(followed)) {
-                        Ok(()) => leaves(elector, above, &mut leading, &mut seen, failures),
+                        Ok(()) => leaves(elector, store, above, &mut leading, &mut seen, failures),
                         Err(_) => None,
                     };
                     match left {
@@ -736,7 +759,9 @@ fn run_loop(
                         under,
                         "the leader that left named this replica its successor; its step follows at once"
                     );
-                    break false;
+                    named = true;
+                    next = began;
+                    continue;
                 }
                 Ok(Word::Named(false, under, take)) => {
                     elector.named_under(under, &take);
@@ -749,7 +774,8 @@ fn run_loop(
                     continue;
                 }
             };
-            let Some(left) = leaves(elector, above, &mut leading, &mut seen, failures) else {
+            let Some(left) = leaves(elector, store, above, &mut leading, &mut seen, failures)
+            else {
                 continue;
             };
             if left.moved {
@@ -799,6 +825,10 @@ pub(crate) fn taken(store: &MemoryStore, term: u64, synced: bool) -> bool {
     store.with_snapshot(|world| world.front().lead_taken(term << LeaseId::MINTED_UNDER));
     store.set_term(term);
     store.followed().is_none()
+}
+
+fn lead_left(store: &MemoryStore, term: u64) {
+    store.with_snapshot(|world| world.front().lead_left(term));
 }
 
 fn report(
@@ -940,17 +970,21 @@ struct Left {
 
 fn leaves(
     elector: &mut Elector,
+    store: &MemoryStore,
     above: Option<u64>,
     leading: &mut bool,
     seen: &mut ElectionObservation,
     failures: &StepFailures,
 ) -> Option<Left> {
+    let was_holder = elector.is_holder();
     let left = step_down(elector, above, failures)?;
-    if left {
+    let lost = was_holder && !elector.is_holder();
+    if left || lost {
         *leading = false;
+        lead_left(store, elector.fence().term());
     }
     let highest = elector.highest_term();
-    let moved = left || highest > seen.term;
+    let moved = left || lost || highest > seen.term;
     if moved {
         seen.holder.clear();
         seen.term = seen.term.max(highest);

@@ -3,7 +3,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::{collections::VecDeque, sync::Arc};
 
 use arc_swap::ArcSwap;
-use parking_lot::Mutex;
+use parking_lot::{Mutex, MutexGuard};
 
 use super::{table::RankTable, HeldSends, RankCredit, RankKey, SendSize};
 #[cfg(feature = "in-process")]
@@ -87,7 +87,7 @@ impl Credits {
             .map_or(0, |since| since.sends())
     }
 
-    /// `None` where a membership change took the rank away meanwhile.
+    /// Returns the row standing under `dropped` (never a post-unlock replacement row).
     pub(super) fn entry(&self, rank: RankKey) -> Option<Arc<RankCredit>> {
         if let Some(since) = self.tally.load().get(&rank) {
             return Some(Arc::clone(since));
@@ -95,6 +95,14 @@ impl Credits {
         // The note is read and the row laid under the notes' lock, which `forget` holds from a
         // row's removal to its note; a row laid between would stand behind the old note.
         let dropped = self.dropped.lock();
+        self.insert_under(dropped, rank)
+    }
+
+    fn insert_under(
+        &self,
+        dropped: MutexGuard<'_, Dropped>,
+        rank: RankKey,
+    ) -> Option<Arc<RankCredit>> {
         let since = dropped.behind(rank.0);
         self.tally.rcu(|tally| {
             if tally.contains_key(&rank) {
@@ -108,8 +116,11 @@ impl Credits {
             next.insert(rank, Arc::new(row));
             Arc::new(next)
         });
+        let snapshot = self.tally.load();
         drop(dropped);
-        self.tally.load().get(&rank).map(Arc::clone)
+        #[cfg(test)]
+        super::tests::pause_after_insert_unlock();
+        snapshot.get(&rank).map(Arc::clone)
     }
 
     /// The notes' lock is held from the removal to the last note, and `now()` is read after the

@@ -33,9 +33,7 @@ async fn a_drain_ends_the_open_decide_streams_and_returns_inside_its_grace_perio
     let mut readiness = controller.readiness();
 
     let (stop, stopped) = oneshot::channel::<()>();
-    let serve = controller.serve(async {
-        let _ = stopped.await;
-    });
+    let serve = controller.serve(crate::shutdown::requested(stopped));
     let probe = async {
         assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
         let addr = addresses
@@ -151,9 +149,7 @@ async fn readiness_fails_at_the_signal_and_the_listeners_settle_before_they_clos
     let gateway = addresses.of(Scope::Gateway).expect("the gateway listener");
 
     let (stop, stopped) = oneshot::channel::<()>();
-    let serve = controller.serve(async {
-        let _ = stopped.await;
-    });
+    let serve = controller.serve(crate::shutdown::requested(stopped));
     let probe = async {
         assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
         let (status, _) = http_get(addresses.admin, "/readiness").await.expect("GET");
@@ -206,12 +202,13 @@ async fn readiness_fails_at_the_signal_and_the_listeners_settle_before_they_clos
 
 #[tokio::test]
 async fn a_controller_that_cannot_read_its_lease_is_not_ready_until_it_can() {
-    let dir = tempfile::tempdir().expect("a temp dir");
+    let dir = crate::replicas::lease_dir();
     // A directory where the lease file belongs: every look fails.
     let lease = dir.path().join("lease");
     std::fs::create_dir(&lease).expect("a directory in the lease's place");
     let mut config = config();
     config.shutdown_settle = Duration::ZERO;
+    config.shutdown_grace = Duration::from_secs(30);
     config.election = ElectionConfig::default();
     config.election.lease = LeasePlace::File(lease.clone());
     config.election.settings.duration = Duration::from_millis(600);
@@ -225,9 +222,7 @@ async fn a_controller_that_cannot_read_its_lease_is_not_ready_until_it_can() {
     let mut readiness = controller.readiness();
 
     let (stop, stopped) = oneshot::channel::<()>();
-    let serve = controller.serve(async {
-        let _ = stopped.await;
-    });
+    let serve = controller.serve(crate::shutdown::requested(stopped));
     let probe = async {
         tokio::time::sleep(Duration::from_millis(500)).await;
         assert_eq!(readiness.state(), State::Starting);
@@ -280,4 +275,8 @@ async fn a_controller_that_cannot_read_its_lease_is_not_ready_until_it_can() {
         .expect("the lease file holds a record");
     assert!(record.is_released(), "{record:?}");
     assert_eq!(record.term, term);
+    assert_eq!(
+        record.released_by,
+        Some((format!("test-controller@{gateway}"), term))
+    );
 }

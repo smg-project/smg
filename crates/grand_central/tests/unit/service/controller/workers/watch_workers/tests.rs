@@ -56,6 +56,7 @@ use crate::{
         Journal, MembershipChange, MemoryStore, Position, Registrant, StoreCheckpoint, WorkerFacts,
         WorkerPatch, WorkerRow, WorkerStatus,
     },
+    tests::logs::subscribe,
     worker_host::{tests::stand, Members, Objects},
 };
 
@@ -65,7 +66,7 @@ mod standby_watches;
 
 impl Feed {
     pub(in crate::service::controller) fn kept(&self) -> Option<Arc<StoreCheckpoint>> {
-        self.rows.lock().clone()
+        self.rows.lock().as_ref().map(|(_, cut)| Arc::clone(cut))
     }
 }
 
@@ -598,8 +599,7 @@ async fn a_membership_entry_with_no_wire_form_is_logged_once_and_told_to_no_watc
         .with_ansi(false)
         .with_writer(move || writer.clone())
         .finish();
-    let _beside = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
-    let _kept = tracing::subscriber::set_default(subscriber);
+    let _kept = subscribe(subscriber);
 
     let leader = leader();
     let id = leader.register(0, 1, "model-a");
@@ -1090,7 +1090,7 @@ async fn a_stream_that_waits_on_the_log_is_not_ended_at_the_bound() {
 async fn watches_that_start_at_one_place_share_one_cut_and_a_write_ends_it() {
     let leader = leader();
     leader.register(0, 1, "model-a");
-    let kept = || leader.feed.rows.lock().clone().expect("a cut is kept");
+    let kept = || leader.feed.kept().expect("a cut is kept");
     let mut first = leader.watch(Start::Snapshot, &[]);
     let page = next(&mut first).await;
     let cut = kept();
@@ -1512,4 +1512,149 @@ async fn a_write_that_lands_while_a_snapshot_is_handed_over_is_told_after_it() {
         panic!("the write after the cut: {told:?}");
     };
     assert_eq!(row.id, id.0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_resumed_watch_reports_caught_up_only_when_held_with_no_pending_events() {
+    let leader = leader();
+    leader.register(0, 1, "model-a");
+    let held = leader.head();
+
+    assert!(!leader.watch(Start::Snapshot, &[]).caught_up());
+    assert!(leader.watch(Start::After(held), &[]).caught_up());
+
+    leader.feed.log.generation(None, 1);
+    assert!(
+        leader.watch(Start::After(held), &[]).caught_up(),
+        "non-worker log entries after held position keep resumed watch caught up"
+    );
+
+    leader.register(1, 1, "model-a");
+    assert!(
+        !leader.watch(Start::After(held), &[]).caught_up(),
+        "pending worker event after held position is not caught up"
+    );
+    assert!(leader.watch(Start::After(leader.head()), &[]).caught_up());
+
+    let unheld = Position {
+        term: held.term + 1,
+        ..held
+    };
+    assert!(!leader.watch(Start::After(unheld), &[]).caught_up());
+
+    let restarted = fresh(9_000);
+    assert!(
+        !restarted.watch(Start::After(held), &[]).caught_up(),
+        "restarted controller with unproven list must not report caught up"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_resumed_watch_reports_caught_up_before_the_role_notification_lands() {
+    let mut leader = leader();
+    leader.register(0, 1, "model-a");
+    let held = leader.head();
+
+    leader.role.send_replace(None);
+    let mut stream = leader.watch(Start::After(held), &[]);
+    assert!(
+        stream.caught_up(),
+        "delayed leadership role notification must not withhold caught-up while the fence leads"
+    );
+
+    leader.role.send_replace(None);
+    assert!(
+        !stream.caught_up(),
+        "post-open role loss must withhold caught-up"
+    );
+    assert_eq!(last_word(&mut stream).await.code(), Code::Aborted);
+    assert!(stream.next().await.is_none());
+
+    leader.role.send_replace(Some(1));
+    let closed = leader.watch(Start::After(held), &[]);
+    assert!(leader.elector.release().expect("release"));
+    assert!(
+        !closed.caught_up(),
+        "closed fence must withhold caught-up even before role updates"
+    );
+}
+
+#[tokio::test]
+async fn policy_reload_tells_live_watch_and_replays_to_resumed_watch_on_signal_change() {
+    use tokio::time::timeout;
+
+    use crate::{
+        document::spec::PolicySpec,
+        engine::view::WireModes,
+        service::controller::policy::generations::{Format, Generations},
+        stages::registry::StageRegistry,
+        worker_host::DISCOVERY,
+    };
+
+    let leader = leader();
+    let url = key(1);
+    let facts = WorkerFacts {
+        key: url.clone(),
+        engine: url.clone(),
+        models: vec!["model-a".to_owned()],
+        wire_modes: WireModes::GRPC,
+        ..WorkerFacts::default()
+    };
+    let maker = Registrant::provider(DISCOVERY, &url).expect("provider");
+    leader
+        .objects
+        .upsert(&leader.store, facts, maker)
+        .expect("worker registered");
+    let before_rev = leader.objects.read_row_under(&url).expect("row").revision;
+
+    let mut live = leader.watch(Start::Snapshot, &[]);
+    let snap = next(&mut live).await;
+    let before_reload = Position {
+        seq: snap.seq,
+        term: snap.term,
+    };
+    let Event::Snapshot(page) = snap.event.expect("snapshot event") else {
+        panic!("expected snapshot page");
+    };
+    assert!(page.last && page.workers.len() == 1);
+    assert!(!page.workers[0].signals.as_ref().expect("signals").events);
+
+    let lag = Lag::new(Duration::ZERO).1;
+    let generations = Generations::stating(
+        Arc::clone(&leader.store),
+        Arc::new(StageRegistry::builtin()),
+        Arc::clone(&leader.objects),
+        Some(leader.elector.fence()),
+        lag,
+        None,
+    );
+    let mut spec = PolicySpec::preset("cache_aware").expect("preset");
+    spec.generation = 0;
+    let yaml = serde_yaml::to_string(&spec).expect("yaml").into_bytes();
+    generations.apply(yaml, Format::Yaml).expect("apply");
+
+    let told = timeout(Duration::from_secs(5), next(&mut live))
+        .await
+        .expect("live watch must receive signal change");
+    let Event::Relabelled(row) = told.event.expect("relabelled event") else {
+        panic!("expected Relabelled on live watch");
+    };
+    assert_eq!(row.url, url);
+    assert_eq!(row.revision, before_rev + 1);
+    assert!(row.signals.expect("signals").events);
+
+    let mut resumed = leader.watch(Start::After(before_reload), &[]);
+    assert!(
+        !resumed.caught_up(),
+        "resumed watch from before reload must not report caught up"
+    );
+    let replayed = timeout(Duration::from_secs(5), next(&mut resumed))
+        .await
+        .expect("resumed watch must replay signal change");
+    let Event::Relabelled(replayed_row) = replayed.event.expect("replayed event") else {
+        panic!("expected Relabelled on resumed watch");
+    };
+    assert_eq!(replayed_row.url, url);
+    assert_eq!(replayed_row.revision, before_rev + 1);
+    assert!(replayed_row.signals.expect("signals").events);
 }

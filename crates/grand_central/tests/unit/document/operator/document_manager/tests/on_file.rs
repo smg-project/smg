@@ -3,9 +3,12 @@ use std::os::unix::fs::symlink;
 use std::{collections::BTreeSet, sync::mpsc};
 
 use super::*;
-use crate::document::operator::spec_store::{
-    tests::{name_of, names},
-    LINK_NOT_FOLLOWED, NOT_A_FILE, RETAINED,
+use crate::{
+    document::operator::spec_store::{
+        tests::{name_of, names},
+        LINK_NOT_FOLLOWED, NOT_A_FILE, RETAINED,
+    },
+    tests::logs::subscribe,
 };
 
 const UNKNOWN_FILTER: &str =
@@ -235,7 +238,8 @@ fn bound_logging(dir: &Path) -> (Arc<MemoryStore>, DocumentManager, String) {
         .with_writer(move || writer.clone())
         .finish();
     let (store, generations) = generations();
-    tracing::subscriber::with_default(subscriber, || bind(&generations, dir));
+    let _kept = subscribe(subscriber);
+    bind(&generations, dir);
     let log = String::from_utf8(lines.0.lock().clone()).expect("a log in UTF-8");
     (store, generations, log)
 }
@@ -1014,4 +1018,45 @@ fn a_stale_pre_upgrade_256_digest_does_not_overwrite_a_restored_4096_cap() {
     assert_eq!(standing(&store), (2, Some(restored_digest)));
     assert_eq!(store.snapshot().spec().max_block_hashes(), 4_096);
     assert_eq!(names(dir.path()).len(), 2);
+}
+
+#[cfg(feature = "controller")]
+#[test]
+fn binding_a_spec_store_records_retained_digests_in_seen_history() {
+    let (dir, _store, first) = stored();
+    let (_, d1) = enforce(&first, LEAST_LOAD).expect("gen 1");
+    let (_, d2) = enforce(&first, RANDOM).expect("gen 2");
+    drop(first);
+
+    let (_store, restarted) = generations();
+    bind(&restarted, dir.path());
+    assert_eq!(restarted.seen_digests(), vec![d1, d2]);
+}
+
+#[cfg(feature = "controller")]
+#[test]
+fn seen_digests_caps_at_sixty_four_and_moves_reapplied_digests_to_the_back() {
+    let (_store, generations) = generations();
+    let mut digests = Vec::with_capacity(SEEN_DIGESTS_MAX + 2);
+    for n in 1..=(SEEN_DIGESTS_MAX as u64 + 1) {
+        yaml(&generations, bound_to(n)).expect("valid");
+        digests.push(generations.standing().1.expect("digest"));
+    }
+    let seen = generations.seen_digests();
+    assert_eq!(seen.len(), SEEN_DIGESTS_MAX);
+    assert!(!seen.contains(&digests[0]));
+    assert_eq!(seen[0], digests[1]);
+    assert_eq!(seen.last(), digests.last());
+
+    yaml(&generations, bound_to(2)).expect("reapply gen 2");
+    let reapplied = generations.seen_digests();
+    assert_eq!(reapplied.len(), SEEN_DIGESTS_MAX);
+    assert_eq!(reapplied[0], digests[2]);
+    assert_eq!(reapplied.last(), Some(&digests[1]));
+
+    yaml(&generations, bound_to(SEEN_DIGESTS_MAX as u64 + 2)).expect("gen 66");
+    let evicted = generations.seen_digests();
+    assert_eq!(evicted.len(), SEEN_DIGESTS_MAX);
+    assert!(!evicted.contains(&digests[2]));
+    assert!(evicted.contains(&digests[1]));
 }

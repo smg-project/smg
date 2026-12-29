@@ -1,14 +1,12 @@
 use std::{any::TypeId, cell::Cell, fmt::Debug, sync::Arc};
 
-use openai_protocol::UNKNOWN_MODEL_ID;
 use rand::RngExt as _;
 use smg_worker::{identity::basic::Worker, load::state::LoadReceiver, runtime::RoutingState};
 
-use crate::{config::CacheIndexKind, policies::hash_ring::HashRing};
+use crate::{config::CacheIndexKind, engine_host::hash_ring::HashRing};
 
 mod bucket;
 mod cache_aware;
-mod cache_namespace;
 #[cfg(test)]
 #[expect(clippy::print_stdout, reason = "a recorder says where its sheet went")]
 mod classic_all_vetoed_rows;
@@ -32,10 +30,6 @@ pub mod cost;
 mod dp_min_token;
 pub mod expected_wait;
 mod factory;
-pub mod hash_ring;
-mod kept_rings;
-pub mod kv_index;
-mod labels;
 mod least_load;
 mod lent_trees;
 mod manual;
@@ -45,7 +39,6 @@ mod prefix_hash;
 mod random;
 mod registry;
 mod round_robin;
-pub mod selection_tag;
 #[cfg(test)]
 pub(crate) mod test_support;
 #[cfg(test)]
@@ -53,13 +46,11 @@ mod worker_load_tests;
 
 pub use ::kv_index::PrefixMatchResult;
 pub use bucket::BucketPolicy;
-pub(crate) use cache_aware::{with_prefill_image_prefix, PrefillImagePrefix};
+pub(crate) use cache_aware::with_prefill_image_prefix;
 pub use cache_aware::{CacheAwarePolicy, TreeHandle, TreeKind};
-pub use cache_namespace::{CacheNamespace, TEXT_MARKER_LEN, TOKEN_MARKER_LEN};
 pub use consistent_hashing::ConsistentHashingPolicy;
 pub use dp_min_token::MinimumTokensPolicy;
 pub use factory::PolicyFactory;
-pub(crate) use labels::{cut_mark, Respec};
 pub use least_load::LeastLoadPolicy;
 pub(crate) use lent_trees::{EngineCaches, LentTrees};
 pub use manual::{ManualConfig, ManualPolicy};
@@ -71,6 +62,18 @@ pub(crate) use registry::UnderController;
 pub use registry::{PolicyRegistry, Side};
 pub use round_robin::RoundRobinPolicy;
 pub(crate) use smg_worker::periodic_task as utils;
+
+pub(crate) use crate::engine_host::normalize_model_key;
+// The public paths that crates outside this one know these items by.
+pub use crate::{
+    engine_host::hash_ring,
+    kv_events as kv_index,
+    observability::selection_tag,
+    routers::common::{
+        cache_namespace::{CacheNamespace, TEXT_MARKER_LEN, TOKEN_MARKER_LEN},
+        placement::WorkerRole,
+    },
+};
 
 /// A load balancing policy, for regular single-worker selection and for PD dual-worker selection.
 pub trait LoadBalancingPolicy: Send + Sync + Debug {
@@ -196,6 +199,16 @@ pub(crate) fn policy_filters_unavailable_workers(policy: &dyn LoadBalancingPolic
         || policy == TypeId::of::<CacheAwarePolicy>()
         || policy == TypeId::of::<ManualPolicy>()
         || policy == TypeId::of::<PassthroughPolicy>()
+        || policy == TypeId::of::<BucketPolicy>()
+}
+
+/// Whether a built-in policy returns `None` on a non-empty pool only from worker ineligibility,
+/// once strict-target misses are handled separately.
+pub(crate) fn policy_misses_only_on_availability(policy: &dyn LoadBalancingPolicy) -> bool {
+    let any = policy.as_any();
+    policy_filters_unavailable_workers(policy)
+        || any.is::<ConsistentHashingPolicy>()
+        || any.is::<PrefixHashPolicy>()
 }
 
 /// A policy that starts to read the ring must join this list; left out, it is handed none and
@@ -335,35 +348,6 @@ pub(crate) fn draw_eligible(
         let idx = rng.random_range(0..workers.len());
         (taken != Some(idx) && info.admits(workers[idx].routing_state())).then_some(idx)
     })
-}
-
-#[inline]
-pub(crate) fn normalize_model_key(model_id: &str) -> &str {
-    if model_id.is_empty() {
-        UNKNOWN_MODEL_ID
-    } else {
-        model_id
-    }
-}
-
-/// Which PD role a selection is for.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum WorkerRole {
-    #[default]
-    Single,
-    Prefill,
-    Decode,
-}
-
-impl WorkerRole {
-    /// Prefix that namespaces sticky routing IDs per role; empty for `Single`.
-    pub fn routing_id_prefix(self) -> &'static str {
-        match self {
-            WorkerRole::Single => "",
-            WorkerRole::Prefill => "prefill:",
-            WorkerRole::Decode => "decode:",
-        }
-    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -568,6 +552,7 @@ mod tests {
             "cache_aware",
             "manual",
             "passthrough",
+            "bucket",
         ] {
             let policy = PolicyFactory::create_by_name(name).unwrap();
             assert!(
@@ -576,13 +561,53 @@ mod tests {
             );
         }
 
-        for name in ["bucket", "consistent_hashing", "prefix_hash"] {
+        for name in ["consistent_hashing", "prefix_hash"] {
             let policy = PolicyFactory::create_by_name(name).unwrap();
             assert!(
                 !policy_filters_unavailable_workers(policy.as_ref()),
                 "{name}"
             );
         }
+    }
+
+    #[test]
+    fn only_built_in_policies_report_availability_only_misses() {
+        #[derive(Debug)]
+        struct CustomDecliner;
+
+        impl LoadBalancingPolicy for CustomDecliner {
+            fn select_worker(&self, _: &[Arc<dyn Worker>], _: &SelectWorkerInfo) -> Option<usize> {
+                None
+            }
+
+            fn name(&self) -> &'static str {
+                "custom_decliner"
+            }
+
+            fn as_any(&self) -> &dyn std::any::Any {
+                self
+            }
+        }
+
+        for name in [
+            "random",
+            "round_robin",
+            "least_load",
+            "power_of_two",
+            "cache_aware",
+            "manual",
+            "passthrough",
+            "bucket",
+            "consistent_hashing",
+            "prefix_hash",
+        ] {
+            let policy = PolicyFactory::create_by_name(name).unwrap();
+            assert!(
+                policy_misses_only_on_availability(policy.as_ref()),
+                "{name}"
+            );
+        }
+        assert!(!policy_misses_only_on_availability(&CustomDecliner));
     }
 
     #[test]
@@ -635,6 +660,7 @@ mod tests {
             "cache_aware",
             "manual",
             "passthrough",
+            "bucket",
         ] {
             let policy = PolicyFactory::create_by_name(name).unwrap();
 
@@ -661,6 +687,34 @@ mod tests {
                         });
                     assert_eq!(idx, 0, "{name} selected the unavailable worker");
                 }
+            }
+        }
+
+        let bucket = BucketPolicy::new();
+        let initial = [worker("http://a:1"), worker("http://b:1")];
+        bucket.init_prefill_worker_urls(&initial);
+        for unavailable in [
+            [overloaded("http://a:1"), overloaded("http://b:1")],
+            [breaker_open("http://a:1"), breaker_open("http://b:1")],
+        ] {
+            assert_eq!(
+                bucket.select_worker(&unavailable, &SelectWorkerInfo::default()),
+                None,
+                "initialized bucket selected an unavailable worker"
+            );
+        }
+        for (mixed, expected) in [
+            ([worker("http://a:1"), overloaded("http://b:1")], 0),
+            ([worker("http://a:1"), breaker_open("http://b:1")], 0),
+            ([overloaded("http://a:1"), worker("http://b:1")], 1),
+            ([breaker_open("http://a:1"), worker("http://b:1")], 1),
+        ] {
+            for _ in 0..16 {
+                assert_eq!(
+                    bucket.select_worker(&mixed, &SelectWorkerInfo::default()),
+                    Some(expected),
+                    "initialized bucket selected the unavailable worker"
+                );
             }
         }
     }

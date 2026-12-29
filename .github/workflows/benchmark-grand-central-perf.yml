@@ -27,7 +27,8 @@ name: Benchmark - Grand Central perf
 # updated in place when the token may write one, and as an artifact. The
 # thresholds are crates/grand_central_perf/gates.toml's and growth.toml's.
 #
-# WHAT FAILS: allocation calls per decision over their 1 % gate on any cell,
+# WHAT FAILS: the head build's layout check (`test_layout.py`, on 12 cheap
+# cells), allocation calls per decision over their 1 % gate on any cell,
 # valgrind instructions per decision over their 1 % gate on steady cells, any
 # gated cell gone from the head (`--fail-on
 # allocation_calls_per_decision,valgrind_instructions_per_decision`), and any cell
@@ -39,9 +40,10 @@ name: Benchmark - Grand Central perf
 # cells, excluded in `gates.toml`), the anonymous resident set and the time. They
 # are reported and never fail the run.
 #
-# A run that did not measure fails, and its last lines say that it is no verdict.
-# A mirror or a timeout fails the measuring job. A failed build fails its own job
-# and skips the measuring job, which GitHub then counts as passed.
+# A run that did not measure fails, and its last lines say that it is no verdict,
+# or that the layout check confirmed a layout violation. A mirror or a timeout
+# fails the measuring job. A failed build fails its own job and skips the
+# measuring job, which GitHub then counts as passed.
 
 on:
   pull_request:
@@ -65,6 +67,8 @@ on:
       - 'crates/gateway_perf/src/**'
       - 'crates/grand_central_perf/**'
       - '!crates/grand_central_perf/tests/**'
+      # The measure job runs the layout check on the head build.
+      - 'crates/grand_central_perf/tests/test_layout.py'
       - '!**/*.md'
   workflow_dispatch:
 
@@ -149,7 +153,7 @@ jobs:
     # is skipped on a dispatch. What this job needs is the two builds.
     if: ${{ !cancelled() && needs.build.result == 'success' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 70
+    timeout-minutes: 80
     permissions:
       contents: read
       pull-requests: write
@@ -187,6 +191,27 @@ jobs:
             echo "desc=origin/main at the time of the run" >> "$GITHUB_OUTPUT"
           fi
           nproc; free -m
+
+      # A count must not follow where a build puts the strings a decision compares
+      # (the harness's README). Such a move is a few instructions a compare, so the
+      # cheapest cells, whose 1 % gate is the fewest instructions, show it most.
+      - name: Check that planted strings move no count
+        id: layout
+        timeout-minutes: 10
+        env:
+          CELLS: random,round-robin,passthrough,sessions-no-key,consistent-hashing-no-key,pair-decode-later,consistent-hashing-by-header-no-key,manual,bucket,plain,pick-passthrough,sessions
+        run: |
+          head="$RUNNER_TEMP/sides/head"
+          build=$(cat "$head/current.build")
+          violations="$RUNNER_TEMP/layout-violations.txt"
+          rm -f "$violations"
+          rc=0
+          IN_PROCESS="$head/$build/in_process" JOBS=4 LAYOUT_VIOLATIONS="$violations" \
+            python3 crates/grand_central_perf/tests/test_layout.py || rc=$?
+          if [ "$rc" -eq 1 ] && [ -s "$violations" ]; then
+            echo "verdict=violation" >> "$GITHUB_OUTPUT"
+          fi
+          exit "$rc"
 
       # Every cell at every pool size, three interleaved plain repeats a side. The
       # verdict, the run's 1, fails the job in the last step, after the comment.
@@ -235,7 +260,9 @@ jobs:
               : `Read the failed step's log in the [Run](${run}).`;
             const title = `${marker}\n## Grand Central perf\n\n`;
             let body;
-            if ('${{ steps.measure.outcome }}' !== 'success' || read('summary.md') === '') {
+            if ('${{ steps.layout.outcome }}' === 'failure' && '${{ steps.layout.outputs.verdict }}' === 'violation') {
+              body = `${title}The layout check on ${sha} failed, so nothing was measured. ${log}\n`;
+            } else if ('${{ steps.measure.outcome }}' !== 'success' || read('summary.md') === '') {
               body = `${title}The run on ${sha} failed (exit ${rc || 'none'}): no numbers for this commit, and no verdict. ${log}\n`;
             } else {
               const max = 60000;
@@ -281,6 +308,7 @@ jobs:
           path: |
             grand-central-perf.log
             grand-central-perf/cells.json
+            grand-central-perf/head-cells.json
             grand-central-perf/results.json
             grand-central-perf/results.txt
             grand-central-perf/summary.md
@@ -290,11 +318,15 @@ jobs:
             grand-central-perf/failures.md
           retention-days: 30
 
-      # The job's last lines: the ids over a gate that fails the run, or that nothing was
-      # measured to a verdict.
+      # The job's last lines: a confirmed layout violation, the ids over a gate that
+      # fails the run, or that nothing was measured to a verdict.
       - name: Judge the head
         if: ${{ !cancelled() }}
         run: |
+          if [ "${{ steps.layout.outcome }}" = failure ] && [ "${{ steps.layout.outputs.verdict }}" = violation ]; then
+            echo "::error::the layout check failed and nothing was measured: read that step's log for the missing short compare or cells whose counts moved"
+            exit 1
+          fi
           if [ "${{ steps.measure.outcome }}" != success ]; then
             echo "::error::the run did not measure (a step above failed): this is no verdict on the pull request's cost"
             exit 2

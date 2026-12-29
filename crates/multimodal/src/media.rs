@@ -84,6 +84,10 @@ const LOW_CONCURRENCY_LIMIT: usize = 8;
 const LOW_CONCURRENCY_CPU_MULTIPLIER: usize = 2;
 const HIGH_CONCURRENCY_CPU_BUDGET_NUMERATOR: usize = 6;
 const HIGH_CONCURRENCY_CPU_BUDGET_DENOMINATOR: usize = 7;
+// Decoded-pixel work tiers capping single-decode H.264 FFmpeg frame threads.
+const SMALL_WORK_DECODED_PIXELS: u64 = 30_000_000;
+const MEDIUM_WORK_DECODED_PIXELS: u64 = 150_000_000;
+const _: () = assert!(SMALL_WORK_DECODED_PIXELS < MEDIUM_WORK_DECODED_PIXELS);
 
 use super::{
     error::MediaConnectorError,
@@ -521,6 +525,34 @@ impl MediaConnector {
         self.reserve_bytes.as_deref().filter(|_| media != "audio")
     }
 
+    /// Fetch a remote image or video within the caller's remaining byte budget.
+    /// Enforce the smaller limit while streaming, before buffering the response.
+    pub async fn fetch_url_bytes(
+        &self,
+        source: &str,
+        modality: crate::Modality,
+        remaining: usize,
+    ) -> Result<Bytes, MediaConnectorError> {
+        let url =
+            Url::parse(source).map_err(|err| MediaConnectorError::InvalidUrl(err.to_string()))?;
+        if has_url_credentials(&url) {
+            return Err(MediaConnectorError::InvalidUrl(
+                "unexpected URL credentials".into(),
+            ));
+        }
+        let (timeout, limit, media) = match modality {
+            crate::Modality::Image => (self.fetch_timeout, image_max_input_bytes(), "image"),
+            crate::Modality::Video => (self.video_fetch_timeout, video_max_input_bytes(), "video"),
+            _ => {
+                return Err(MediaConnectorError::InvalidUrl(
+                    "expected image or video".into(),
+                ))
+            }
+        };
+        self.fetch_http_bytes_inner(&url, timeout, limit.min(remaining), media, true)
+            .await
+    }
+
     /// Fetch encoded image bytes without parsing the image header or pixels.
     pub async fn fetch_image_bytes(
         &self,
@@ -874,6 +906,18 @@ impl MediaConnector {
         limit: usize,
         media: &'static str,
     ) -> Result<Bytes, MediaConnectorError> {
+        self.fetch_http_bytes_inner(url, budget, limit, media, false)
+            .await
+    }
+
+    async fn fetch_http_bytes_inner(
+        &self,
+        url: &Url,
+        budget: Duration,
+        limit: usize,
+        media: &'static str,
+        reject_credentials: bool,
+    ) -> Result<Bytes, MediaConnectorError> {
         if !fetched_scheme(url.scheme()) {
             return Err(MediaConnectorError::UnsupportedScheme(
                 url.scheme().to_string(),
@@ -885,7 +929,14 @@ impl MediaConnector {
         let mut attempt = 0u32;
         loop {
             match self
-                .fetch_http_bytes_once(url, budget, limit, media, &mut reserved_peak)
+                .fetch_http_bytes_once(
+                    url,
+                    budget,
+                    limit,
+                    media,
+                    reject_credentials,
+                    &mut reserved_peak,
+                )
                 .await
             {
                 Ok(bytes) => return Ok(bytes),
@@ -916,11 +967,12 @@ impl MediaConnector {
         budget: Duration,
         limit: usize,
         media: &'static str,
+        reject_credentials: bool,
         reserved_peak: &mut usize,
     ) -> Result<Bytes, MediaConnectorError> {
         let started = Instant::now();
         let timed_out = || MediaConnectorError::Timeout {
-            url: url.to_string(),
+            url: redact_url_credentials(url),
             budget,
         };
         let remaining = || -> Result<Option<Duration>, MediaConnectorError> {
@@ -936,6 +988,18 @@ impl MediaConnector {
         let mut current = url.clone();
         let mut redirects = 0;
         loop {
+            if reject_credentials && has_url_credentials(&current) {
+                let reason = MediaConnectorError::InvalidUrl("unexpected URL credentials".into());
+                return Err(if redirects == 0 {
+                    reason
+                } else {
+                    MediaConnectorError::DisallowedRedirect {
+                        url: redact_url_credentials(url),
+                        target: redact_url_credentials(&current),
+                        reason: reason.to_string(),
+                    }
+                });
+            }
             let _hop = within_budget(remaining()?, self.resolver.admit(&self.policy, &current))
                 .await
                 .ok_or_else(timed_out)?
@@ -944,8 +1008,8 @@ impl MediaConnector {
                         reason
                     } else {
                         MediaConnectorError::DisallowedRedirect {
-                            url: url.to_string(),
-                            target: current.to_string(),
+                            url: redact_url_credentials(url),
+                            target: redact_url_credentials(&current),
                             reason: reason.to_string(),
                         }
                     }
@@ -967,12 +1031,12 @@ impl MediaConnector {
                 redirects += 1;
                 if redirects > MAX_REDIRECTS {
                     return Err(MediaConnectorError::TooManyRedirects {
-                        url: url.to_string(),
+                        url: redact_url_credentials(url),
                         limit: MAX_REDIRECTS,
                     });
                 }
                 current = target.map_err(|reason| MediaConnectorError::DisallowedRedirect {
-                    url: url.to_string(),
+                    url: redact_url_credentials(url),
                     target: reason.target,
                     reason: reason.reason,
                 })?;
@@ -1160,20 +1224,20 @@ fn redirect_target(response: &reqwest::Response) -> Option<Result<Url, RefusedRe
     let location = response.headers().get(LOCATION)?;
     let Ok(location) = location.to_str() else {
         return Some(Err(RefusedRedirect {
-            target: String::from_utf8_lossy(location.as_bytes()).into_owned(),
+            target: "<invalid redirect location>".to_string(),
             reason: "the redirect location is not text".to_string(),
         }));
     };
     let Ok(target) = response.url().join(location) else {
         return Some(Err(RefusedRedirect {
-            target: location.to_string(),
+            target: "<invalid redirect location>".to_string(),
             reason: "the redirect location is not a URL".to_string(),
         }));
     };
     if !fetched_scheme(target.scheme()) {
         return Some(Err(RefusedRedirect {
             reason: MediaConnectorError::UnsupportedScheme(target.scheme().to_string()).to_string(),
-            target: target.to_string(),
+            target: redact_url_credentials(&target),
         }));
     }
     Some(Ok(target))
@@ -1294,6 +1358,17 @@ fn is_retryable_fetch_status(status: StatusCode) -> bool {
             | StatusCode::SERVICE_UNAVAILABLE
             | StatusCode::GATEWAY_TIMEOUT
     )
+}
+
+fn has_url_credentials(url: &Url) -> bool {
+    !url.username().is_empty() || url.password().is_some()
+}
+
+fn redact_url_credentials(url: &Url) -> String {
+    let mut sanitized = url.clone();
+    let _ = sanitized.set_username("");
+    let _ = sanitized.set_password(None);
+    sanitized.into()
 }
 
 fn redact_url_for_log(url: &Url) -> String {
@@ -1892,7 +1967,7 @@ fn decode_video_with_opencv_file(
     })?;
 
     let active_decode = ActiveVideoDecode::enter();
-    let decoder_threads = decoder_threads(active_decode.count());
+    let decoder_threads = decoder_threads(active_decode.count(), None);
     let capture = open_opencv_video_capture(input, decoder_threads)?;
     decode_video_from_opencv_capture(capture, cfg, budget)
 }
@@ -1904,7 +1979,7 @@ fn decode_video_with_opencv_bytes(
     budget: Option<&VideoByteBudget>,
 ) -> Result<DecodedVideoFrames, MediaConnectorError> {
     let active_decode = ActiveVideoDecode::enter();
-    let decoder_threads = decoder_threads(active_decode.count());
+    let decoder_threads = decoder_threads(active_decode.count(), None);
     let capture = open_opencv_video_capture_from_buffer(bytes, decoder_threads)?;
     decode_video_from_opencv_capture(capture, cfg, budget)
 }
@@ -2216,16 +2291,38 @@ impl Drop for ActiveVideoDecode {
     }
 }
 
-fn decoder_threads(active_decodes: usize) -> i32 {
+fn estimated_h264_decoded_pixels(
+    metadata: Option<VideoMetadata>,
+    selection: Option<&FrameSelection>,
+) -> Option<u64> {
+    let metadata = metadata.filter(|meta| meta.single_h264_track)?;
+    let frames = selection
+        .map(FrameSelection::sequential_frames)
+        .filter(|&frames| frames > 0)
+        .or_else(|| metadata.total_frames.filter(|&frames| frames > 0))
+        .or_else(|| {
+            let frames = (metadata.duration_seconds? * metadata.source_fps?).round();
+            (frames.is_finite() && frames >= 1.0).then_some(frames as usize)
+        })?;
+    u64::from(metadata.width)
+        .checked_mul(u64::from(metadata.height))?
+        .checked_mul(frames as u64)
+}
+
+fn decoder_threads(active_decodes: usize, h264_decoded_pixels: Option<u64>) -> i32 {
     let available = *AVAILABLE_DECODE_CPUS.get_or_init(|| {
         std::thread::available_parallelism()
             .map(|parallelism| parallelism.get())
             .unwrap_or(1)
     });
-    adaptive_decoder_threads(available, active_decodes)
+    adaptive_decoder_threads(available, active_decodes, h264_decoded_pixels)
 }
 
-fn adaptive_decoder_threads(available_cpus: usize, active_decodes: usize) -> i32 {
+fn adaptive_decoder_threads(
+    available_cpus: usize,
+    active_decodes: usize,
+    h264_decoded_pixels: Option<u64>,
+) -> i32 {
     let available_cpus = available_cpus.max(1);
     let active_decodes = active_decodes.max(1);
 
@@ -2248,7 +2345,23 @@ fn adaptive_decoder_threads(available_cpus: usize, active_decodes: usize) -> i32
         )
     };
 
-    (decoder_budget.max(1) / active_decodes).clamp(1, max_threads) as i32
+    let base_threads = (decoder_budget.max(1) / active_decodes).clamp(1, max_threads);
+    let threads = match h264_decoded_pixels {
+        // A lone H.264 decode only: capping bursts regressed, and other codecs are unmeasured.
+        Some(pixels) if active_decodes == 1 && pixels > 0 => {
+            if available_cpus == 1 {
+                1
+            } else if pixels <= SMALL_WORK_DECODED_PIXELS {
+                base_threads.min(2)
+            } else if pixels <= MEDIUM_WORK_DECODED_PIXELS {
+                base_threads.min(4)
+            } else {
+                base_threads
+            }
+        }
+        _ => base_threads,
+    };
+    threads as i32
 }
 
 /// The source index of each output frame of a clip of `total_frames` at `fps` under `cfg`, in
@@ -3333,6 +3446,15 @@ mod unselected_switch {
     }
 }
 
+#[cfg(test)]
+mod png_sizing_hint {
+    use std::cell::Cell;
+
+    thread_local! {
+        pub(super) static LAST: Cell<Option<Option<u64>>> = const { Cell::new(None) };
+    }
+}
+
 async fn decode_video_with_ffmpeg_runners(
     input_path: &Path,
     input_bytes: usize,
@@ -3403,7 +3525,7 @@ async fn decode_video_with_ffmpeg_runners(
                         input_path,
                         input_bytes,
                         cfg,
-                        Some(metadata),
+                        Some(metadata.without_sizing_hint()),
                         selection,
                         sampling,
                         budget,
@@ -3433,7 +3555,7 @@ async fn decode_video_with_ffmpeg_runners(
                     input_path,
                     input_bytes,
                     cfg,
-                    Some(metadata),
+                    Some(metadata.without_sizing_hint()),
                     selection,
                     sampling,
                     budget,
@@ -3987,6 +4109,93 @@ async fn run_video_command_checked(
     Ok(output)
 }
 
+fn ffmpeg_sized_decode_command(
+    active_decodes: usize,
+    metadata: Option<VideoMetadata>,
+    selection: Option<&FrameSelection>,
+    autorotate: bool,
+) -> Command {
+    let threads = decoder_threads(
+        active_decodes,
+        estimated_h264_decoded_pixels(metadata, selection),
+    );
+    ffmpeg_decode_command(threads, autorotate)
+}
+
+fn ffmpeg_ppm_decode_command(
+    input_path: &Path,
+    frame_args: &FfmpegFrameArgs,
+    output_limit: usize,
+    active_decodes: usize,
+    metadata: VideoMetadata,
+    selection: Option<&FrameSelection>,
+) -> Command {
+    let mut command = ffmpeg_sized_decode_command(active_decodes, Some(metadata), selection, true);
+    command.arg(input_path);
+    frame_args.apply(&mut command);
+    command.args([
+        "-fs",
+        &output_limit.to_string(),
+        "-f",
+        "image2pipe",
+        "-vcodec",
+        "ppm",
+        "-pix_fmt",
+        "rgb24",
+        "pipe:1",
+    ]);
+    command
+}
+
+fn ffmpeg_raw_decode_command(
+    input_path: &Path,
+    frame_args: &FfmpegFrameArgs,
+    output_limit: &str,
+    active_decodes: usize,
+    metadata: VideoMetadata,
+    selection: Option<&FrameSelection>,
+) -> Command {
+    let mut command = ffmpeg_sized_decode_command(active_decodes, Some(metadata), selection, false);
+    command.arg(input_path);
+    frame_args.apply(&mut command);
+    command.args([
+        "-fs",
+        output_limit,
+        "-f",
+        "rawvideo",
+        "-pix_fmt",
+        "rgb24",
+        "pipe:1",
+    ]);
+    command
+}
+
+fn ffmpeg_png_decode_command(
+    input_path: &Path,
+    frame_args: &FfmpegFrameArgs,
+    output_limit: &str,
+    active_decodes: usize,
+    metadata: Option<VideoMetadata>,
+    selection: Option<&FrameSelection>,
+) -> Command {
+    #[cfg(test)]
+    png_sizing_hint::LAST
+        .with(|last| last.set(Some(estimated_h264_decoded_pixels(metadata, selection))));
+    let mut command = ffmpeg_sized_decode_command(active_decodes, metadata, selection, true);
+    command.arg(input_path);
+    frame_args.apply(&mut command);
+    command.args([
+        "-fs",
+        output_limit,
+        "-f",
+        "image2pipe",
+        "-vcodec",
+        "png",
+        "pipe:1",
+    ]);
+    command
+}
+
 async fn decode_video_with_ffmpeg_ppm(
     input_path: &Path,
     cfg: VideoFetchConfig,
@@ -4006,20 +4215,14 @@ async fn decode_video_with_ffmpeg_ppm(
         .unwrap_or_else(video_max_decoded_bytes)
         .min(video_max_decoded_bytes());
     let active_decode = ActiveVideoDecode::enter_async().await;
-    let mut command = ffmpeg_decode_command(decoder_threads(active_decode.count()), true);
-    command.arg(input_path);
-    frame_args.apply(&mut command);
-    command.args([
-        "-fs",
-        &output_limit.to_string(),
-        "-f",
-        "image2pipe",
-        "-vcodec",
-        "ppm",
-        "-pix_fmt",
-        "rgb24",
-        "pipe:1",
-    ]);
+    let command = ffmpeg_ppm_decode_command(
+        input_path,
+        &frame_args,
+        output_limit,
+        active_decode.count(),
+        metadata,
+        selection,
+    );
     let past_limit = if selection.is_none() && target_frames < cfg.max_frames {
         frame_size.saturating_add(64)
     } else {
@@ -4080,18 +4283,14 @@ async fn decode_video_with_ffmpeg_raw(
     // Rawvideo has no per-frame header, so stdout is framed by the metadata's size; autorotation is
     // disabled because a display-matrix rotation can swap width and height.
     let active_decode = ActiveVideoDecode::enter_async().await;
-    let mut command = ffmpeg_decode_command(decoder_threads(active_decode.count()), false);
-    command.arg(input_path);
-    frame_args.apply(&mut command);
-    command.args([
-        "-fs",
+    let command = ffmpeg_raw_decode_command(
+        input_path,
+        &frame_args,
         &output_limit,
-        "-f",
-        "rawvideo",
-        "-pix_fmt",
-        "rgb24",
-        "pipe:1",
-    ]);
+        active_decode.count(),
+        metadata,
+        selection,
+    );
     let stdout_bytes = counted.map_or(0, |_| decoded_bytes);
     let stdout_limit = video_max_decoded_bytes().saturating_add(frame_size);
     let output = run_video_command_checked(
@@ -4161,18 +4360,14 @@ async fn decode_video_with_ffmpeg_png(
     };
     let output_limit = video_max_decoded_bytes().to_string();
     let active_decode = ActiveVideoDecode::enter_async().await;
-    let mut command = ffmpeg_decode_command(decoder_threads(active_decode.count()), true);
-    command.arg(input_path);
-    frame_args.apply(&mut command);
-    command.args([
-        "-fs",
+    let command = ffmpeg_png_decode_command(
+        input_path,
+        &frame_args,
         &output_limit,
-        "-f",
-        "image2pipe",
-        "-vcodec",
-        "png",
-        "pipe:1",
-    ]);
+        active_decode.count(),
+        metadata,
+        selection,
+    );
     let stdout_limit = ffmpeg_png_stdout_limit();
     if let Some(budget) = budget {
         budget.admit(0, 0)?;
@@ -4249,11 +4444,19 @@ struct VideoMetadata {
     total_frames: Option<usize>,
     container_frames: Option<usize>,
     from_container: bool,
+    single_h264_track: bool,
 }
 
 impl VideoMetadata {
     fn is_unsized(&self) -> bool {
         self.width == 0 || self.height == 0
+    }
+
+    fn without_sizing_hint(self) -> Self {
+        Self {
+            single_h264_track: false,
+            ..self
+        }
     }
 }
 
@@ -4272,11 +4475,17 @@ async fn probe_video_metadata(input_path: &Path) -> Result<VideoMetadata, MediaC
     let from_container = task::spawn_blocking(move || crate::mp4_metadata::read(&path))
         .await
         .map_err(MediaConnectorError::Blocking)?;
-    let (info, from_container) = match from_container {
-        Ok(Some(container)) => (probed_from_container(&container), true),
-        _ => (probe_video_info(input_path).await?, false),
+    let (info, from_container, single_h264_track) = match from_container {
+        Ok(Some(container)) => (
+            probed_from_container(&container),
+            true,
+            container.single_h264_track,
+        ),
+        _ => (probe_video_info(input_path).await?, false, false),
     };
-    video_metadata_from(info, from_container)
+    let mut metadata = video_metadata_from(info, from_container)?;
+    metadata.single_h264_track = single_h264_track;
+    Ok(metadata)
 }
 
 fn video_metadata_from(
@@ -4297,6 +4506,7 @@ fn video_metadata_from(
         total_frames: info.total_frames,
         container_frames: info.container_frames,
         from_container,
+        single_h264_track: false,
     })
 }
 
@@ -4453,7 +4663,8 @@ async fn decode_video_with_ffmpeg_seek(
     let frame_size = rawvideo_frame_size(metadata.width, metadata.height)?;
     let expected_bytes = checked_decoded_rgb_bytes(selection.unique_count(), frame_size)?;
     let active_decode = ActiveVideoDecode::enter_async().await;
-    let parallel = usize::try_from(decoder_threads(active_decode.count()))
+    // Pass None: this bounds concurrent -threads 1 seek processes, not frame-decoder threads.
+    let parallel = usize::try_from(decoder_threads(active_decode.count(), None))
         .unwrap_or(1)
         .max(1);
     let semaphore = Arc::new(tokio::sync::Semaphore::new(parallel));
@@ -5595,7 +5806,7 @@ pub(crate) fn decode_frame_bytes(
                             break 'general image;
                         }
                     }
-                    let is_bmp = reader.format() == Some(image::ImageFormat::Bmp);
+                    let format = reader.format();
                     let mut decoder = reader.into_decoder()?;
                     // `ImageReader::decode` reserves the decoded buffer against the
                     // crate's allocation limit (512 MiB by default) before it
@@ -5606,20 +5817,37 @@ pub(crate) fn decode_frame_bytes(
                     // coefficients a JPEG decode holds beside the buffer are
                     // reserved with it.
                     let mut limits = image::Limits::default();
-                    limits.reserve(decoder.total_bytes().saturating_add(held as u64))?;
+                    let total_bytes = decoder.total_bytes();
+                    limits.reserve(total_bytes.saturating_add(held as u64))?;
+                    // The cap `TiffDecoder::set_limits` puts on one strip's stored bytes
+                    // (`tiff`'s `intermediate_buffer_size`); the TIFF fast path keeps to it.
+                    let tiff_intermediate_limit = limits
+                        .max_alloc
+                        .unwrap_or(u64::MAX)
+                        .saturating_sub(total_bytes);
                     decoder.set_limits(limits)?;
                     let orientation = decoder
                         .orientation()
                         .unwrap_or(image::metadata::Orientation::NoTransforms);
-                    // A bitmap of the plain kind is read here, behind the
-                    // decoder's own reading of the header and the reservation
-                    // above; any other one stays with the decoder.
-                    let plain_bmp = if is_bmp {
-                        plain_bmp_into_pool(bytes, decoder.dimensions())
-                    } else {
-                        None
+                    // Plain BMP and uncompressed baseline RGB TIFF are read here,
+                    // behind the decoder's header parse and allocation limit; any
+                    // other file stays with the crate's decoder.
+                    let direct = match format {
+                        Some(image::ImageFormat::Bmp) => {
+                            plain_bmp_into_pool(bytes, decoder.dimensions())
+                        }
+                        Some(image::ImageFormat::Tiff)
+                            if decoder.color_type() == image::ColorType::Rgb8 =>
+                        {
+                            plain_tiff_into_pool(
+                                bytes,
+                                decoder.dimensions(),
+                                tiff_intermediate_limit,
+                            )
+                        }
+                        _ => None,
                     };
-                    let image = if let Some(image) = plain_bmp {
+                    let image = if let Some(image) = direct {
                         image
                     } else {
                         // No decoder here is held to write every byte of the image it reports (a
@@ -5718,7 +5946,7 @@ fn gif_by_palette_indices(
         if channels == 4 {
             spread_indices_in_place::<4>(table, frame_rows, [above, below]);
         } else {
-            spread_indices_in_place::<3>(table, frame_rows, [above, below]);
+            spread_indices_in_place_rgb(table, frame_rows, [above, below]);
         }
     } else {
         let mut indices = buffer_pool::take(place.width * place.rows);
@@ -5730,7 +5958,7 @@ fn gif_by_palette_indices(
         if channels == 4 {
             compose_indices::<4>(table, &indices, &mut pixels, width as usize, place);
         } else {
-            compose_indices::<3>(table, &indices, &mut pixels, width as usize, place);
+            compose_indices_rgb(table, &indices, &mut pixels, width as usize, place);
         }
         buffer_pool::recycle(indices);
     }
@@ -5796,17 +6024,77 @@ impl std::error::Error for SharedGifError {
     }
 }
 
-fn spread_indices_in_place<const N: usize>(
-    table: &[u8],
-    frame_rows: &mut [u8],
-    outside: [&mut [u8]; 2],
-) {
-    const LAST: usize = 128;
+/// Fewest frame pixels that take `PackedRgbPalette`: a smaller frame does not repay
+/// filling its 1 KiB table, so it expands through the scalar `::<3>` walkers.
+const RGB_PACK_MIN_PIXELS: usize = 512;
+
+#[cfg(test)]
+thread_local! {
+    static RGB_4PX_CHUNKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static RGB_PACK_TABLES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn palette_colors<const N: usize>(table: &[u8]) -> &[[u8; N]; 257] {
     #[expect(
         clippy::expect_used,
         reason = "the table holds a colour for each of the 256 indices and one behind them"
     )]
-    let colors: &[[u8; N]; 257] = table.as_chunks::<N>().0.first_chunk().expect("257 colours");
+    table.as_chunks::<N>().0.first_chunk().expect("257 colours")
+}
+
+struct PackedRgbPalette {
+    packed: [u32; 256],
+}
+
+impl PackedRgbPalette {
+    fn new(colors: &[[u8; 3]; 257]) -> Self {
+        #[cfg(test)]
+        RGB_PACK_TABLES.with(|c| c.set(c.get() + 1));
+        let packed = std::array::from_fn(|i| {
+            let [r, g, b] = colors[i];
+            u32::from_le_bytes([r, g, b, 0])
+        });
+        Self { packed }
+    }
+
+    /// Expand `indices` into `dst`. Panics unless `dst.len() == 3 * indices.len()`.
+    fn write_run(&self, dst: &mut [u8], indices: &[u8]) {
+        assert_eq!(
+            indices.len().checked_mul(3),
+            Some(dst.len()),
+            "RGB output buffer length {} must equal 3 * {} indices",
+            dst.len(),
+            indices.len()
+        );
+        let (dst12, dst_tail) = dst.as_chunks_mut::<12>();
+        let (idx4, idx_tail) = indices.as_chunks::<4>();
+        #[cfg(test)]
+        RGB_4PX_CHUNKS.with(|c| c.set(c.get() + idx4.len()));
+        for (out, &[i0, i1, i2, i3]) in dst12.iter_mut().zip(idx4) {
+            let p0 = self.packed[usize::from(i0)];
+            let p1 = self.packed[usize::from(i1)];
+            let p2 = self.packed[usize::from(i2)];
+            let p3 = self.packed[usize::from(i3)];
+            let w0 = p0 | (p1 << 24);
+            let w1 = (p1 >> 8) | (p2 << 16);
+            let w2 = (p2 >> 16) | (p3 << 8);
+            *out = bytemuck::cast([w0.to_le(), w1.to_le(), w2.to_le()]);
+        }
+        for (pixel, &index) in dst_tail.as_chunks_mut::<3>().0.iter_mut().zip(idx_tail) {
+            let [r, g, b, _] = self.packed[usize::from(index)].to_le_bytes();
+            *pixel = [r, g, b];
+        }
+    }
+}
+
+#[inline(always)]
+fn spread_indices_in_place_with<const N: usize>(
+    colors: &[[u8; N]; 257],
+    frame_rows: &mut [u8],
+    outside: [&mut [u8]; 2],
+    mut write_run: impl FnMut(&mut [u8], &[u8]),
+) {
+    const LAST: usize = 128;
     let count = frame_rows.len() / N;
     let tail = frame_rows.len() - count;
     debug_assert_eq!(frame_rows.len(), N * count, "whole pixels of N bytes");
@@ -5817,22 +6105,41 @@ fn spread_indices_in_place<const N: usize>(
             break;
         }
         let (written, unread) = frame_rows.split_at_mut(tail + next);
-        let pixels = written[N * next..N * (next + run)].as_chunks_mut::<N>().0;
-        for (pixel, &index) in pixels.iter_mut().zip(&unread[..run]) {
-            *pixel = colors[usize::from(index)];
-        }
+        write_run(&mut written[N * next..N * (next + run)], &unread[..run]);
         next += run;
     }
     let mut last = [0_u8; 2 * LAST];
     let left = count - next;
     last[..left].copy_from_slice(&frame_rows[tail + next..]);
-    let pixels = frame_rows[N * next..].as_chunks_mut::<N>().0;
-    for (pixel, &index) in pixels.iter_mut().zip(&last[..left]) {
-        *pixel = colors[usize::from(index)];
-    }
+    write_run(&mut frame_rows[N * next..], &last[..left]);
     for part in outside {
         part.as_chunks_mut::<N>().0.fill(colors[256]);
     }
+}
+
+fn spread_indices_in_place_rgb(table: &[u8], frame_rows: &mut [u8], outside: [&mut [u8]; 2]) {
+    if frame_rows.len() / 3 < RGB_PACK_MIN_PIXELS {
+        spread_indices_in_place::<3>(table, frame_rows, outside);
+        return;
+    }
+    let colors = palette_colors::<3>(table);
+    let palette = PackedRgbPalette::new(colors);
+    spread_indices_in_place_with::<3>(colors, frame_rows, outside, |dst, idxs| {
+        palette.write_run(dst, idxs);
+    });
+}
+
+fn spread_indices_in_place<const N: usize>(
+    table: &[u8],
+    frame_rows: &mut [u8],
+    outside: [&mut [u8]; 2],
+) {
+    let colors = palette_colors::<N>(table);
+    spread_indices_in_place_with::<N>(colors, frame_rows, outside, |dst, idxs| {
+        for (pixel, &index) in dst.as_chunks_mut::<N>().0.iter_mut().zip(idxs) {
+            *pixel = colors[usize::from(index)];
+        }
+    });
 }
 
 #[derive(Clone, Copy)]
@@ -5843,18 +6150,15 @@ struct FramePlace {
     rows: usize,
 }
 
-fn compose_indices<const N: usize>(
-    table: &[u8],
+#[inline(always)]
+fn compose_indices_with<const N: usize>(
+    colors: &[[u8; N]; 257],
     indices: &[u8],
     pixels: &mut [u8],
     screen_width: usize,
     place: FramePlace,
+    mut write_run: impl FnMut(&mut [[u8; N]], &[u8]),
 ) {
-    #[expect(
-        clippy::expect_used,
-        reason = "the table holds a colour for each of the 256 indices and one behind them"
-    )]
-    let colors: &[[u8; N]; 257] = table.as_chunks::<N>().0.first_chunk().expect("257 colours");
     let blank = colors[256];
     debug_assert_eq!(
         indices.len(),
@@ -5886,11 +6190,58 @@ fn compose_indices<const N: usize>(
         let (before, rest) = row.split_at_mut(start);
         let (inside, after) = rest.split_at_mut(end - start);
         before.fill(blank);
-        for (pixel, &index) in inside.iter_mut().zip(frame_row) {
-            *pixel = colors[usize::from(index)];
-        }
+        write_run(inside, &frame_row[..end - start]);
         after.fill(blank);
     }
+}
+
+fn compose_indices_rgb(
+    table: &[u8],
+    indices: &[u8],
+    pixels: &mut [u8],
+    screen_width: usize,
+    place: FramePlace,
+) {
+    if place.width.saturating_mul(place.rows) < RGB_PACK_MIN_PIXELS
+        || place.width.min(screen_width.saturating_sub(place.left)) < 4
+    {
+        compose_indices::<3>(table, indices, pixels, screen_width, place);
+        return;
+    }
+    let colors = palette_colors::<3>(table);
+    let palette = PackedRgbPalette::new(colors);
+    compose_indices_with::<3>(
+        colors,
+        indices,
+        pixels,
+        screen_width,
+        place,
+        |inside, idxs| {
+            palette.write_run(inside.as_flattened_mut(), idxs);
+        },
+    );
+}
+
+fn compose_indices<const N: usize>(
+    table: &[u8],
+    indices: &[u8],
+    pixels: &mut [u8],
+    screen_width: usize,
+    place: FramePlace,
+) {
+    let colors = palette_colors::<N>(table);
+    compose_indices_with::<N>(
+        colors,
+        indices,
+        pixels,
+        screen_width,
+        place,
+        |inside, idxs| {
+            for (pixel, &index) in inside.iter_mut().zip(idxs) {
+                *pixel = colors[usize::from(index)];
+            }
+        },
+    );
 }
 
 fn gif_error(error: gif::DecodingError) -> image::ImageError {
@@ -5982,6 +6333,282 @@ fn plain_bmp_into_pool(bytes: &[u8], dimensions: (u32, u32)) -> Option<image::Dy
     let stored = bytes.get(offset..)?.get(..stride.checked_mul(rows)?)?;
     let mut pixels = buffer_pool::take(row_len.checked_mul(rows)?);
     bgr_rows_into_rgb(stored, stride, stored_height < 0, row_len, &mut pixels);
+    image::RgbImage::from_raw(width, height, pixels).map(image::DynamicImage::ImageRgb8)
+}
+
+#[derive(Clone, Copy)]
+enum TiffEndian {
+    Little,
+    Big,
+}
+
+impl TiffEndian {
+    fn u16(self, b: [u8; 2]) -> u16 {
+        match self {
+            Self::Little => u16::from_le_bytes(b),
+            Self::Big => u16::from_be_bytes(b),
+        }
+    }
+
+    fn u32(self, b: [u8; 4]) -> u32 {
+        match self {
+            Self::Little => u32::from_le_bytes(b),
+            Self::Big => u32::from_be_bytes(b),
+        }
+    }
+
+    fn read_u16(self, bytes: &[u8], off: usize) -> Option<u16> {
+        Some(self.u16(bytes.get(off..off.checked_add(2)?)?.try_into().ok()?))
+    }
+
+    fn read_u32(self, bytes: &[u8], off: usize) -> Option<u32> {
+        Some(self.u32(bytes.get(off..off.checked_add(4)?)?.try_into().ok()?))
+    }
+}
+
+#[derive(Clone, Copy)]
+struct TiffEntry {
+    ty: u16,
+    count: usize,
+    raw: [u8; 4],
+}
+
+fn tiff_read_uint(bytes: &[u8], endian: TiffEndian, entry: TiffEntry, idx: usize) -> Option<u32> {
+    let elem = match entry.ty {
+        1 => 1_usize,
+        3 => 2,
+        4 => 4,
+        _ => return None,
+    };
+    if idx >= entry.count {
+        return None;
+    }
+    let total = entry.count.checked_mul(elem)?;
+    let slice = if total <= 4 {
+        &entry.raw[..total]
+    } else {
+        let off = usize::try_from(endian.u32(entry.raw)).ok()?;
+        bytes.get(off..)?.get(..total)?
+    };
+    let at = idx * elem;
+    match entry.ty {
+        1 => Some(u32::from(slice[at])),
+        3 => Some(u32::from(endian.u16([slice[at], slice[at + 1]]))),
+        4 => Some(endian.u32([slice[at], slice[at + 1], slice[at + 2], slice[at + 3]])),
+        _ => None,
+    }
+}
+
+/// Decodes classic 32-bit (`II`/`MM`, magic 42, `next_ifd == 0`) uncompressed RGB8 TIFFs into
+/// the byte pool without `TiffDecoder`'s zeroed buffer. Accepts tags 256/257 (dimensions),
+/// 258 (8), 259 (1), 262 (2 RGB), 266 (1), 273/279 (monotonic non-overlapping strips matching
+/// `intermediate_limit`), 277 (3), 278 (>0), 284 (1), 317 (1), 339 (1), and ignores other tags;
+/// tiles, palettes, extra samples, unknown field types and repeated checked tags fall back.
+fn plain_tiff_into_pool(
+    bytes: &[u8],
+    dimensions: (u32, u32),
+    intermediate_limit: u64,
+) -> Option<image::DynamicImage> {
+    let endian = match bytes.get(..2)? {
+        b"II" => TiffEndian::Little,
+        b"MM" => TiffEndian::Big,
+        _ => return None,
+    };
+    if endian.read_u16(bytes, 2)? != 42 {
+        return None;
+    }
+    let ifd_off = usize::try_from(endian.read_u32(bytes, 4)?).ok()?;
+    if ifd_off < 8 {
+        return None;
+    }
+    let num_entries = usize::from(endian.read_u16(bytes, ifd_off)?);
+    let entries_start = ifd_off.checked_add(2)?;
+    let next_ifd_off = entries_start.checked_add(num_entries.checked_mul(12)?)?;
+    if endian.read_u32(bytes, next_ifd_off)? != 0 {
+        return None;
+    }
+
+    let (width, height) = dimensions;
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let mut seen = 0_u32;
+    let mut mark = |bit: u32| -> Option<()> {
+        if seen & bit != 0 {
+            return None;
+        }
+        seen |= bit;
+        Some(())
+    };
+    let mut rows_per_strip = height;
+    let mut strip_offsets: Option<TiffEntry> = None;
+    let mut strip_byte_counts: Option<TiffEntry> = None;
+
+    for i in 0..num_entries {
+        let off = entries_start + i * 12;
+        let tag = endian.read_u16(bytes, off)?;
+        let ty = endian.read_u16(bytes, off + 2)?;
+        if ty == 0 || ty > 13 {
+            return None;
+        }
+        let count = usize::try_from(endian.read_u32(bytes, off + 4)?).ok()?;
+        let raw: [u8; 4] = bytes.get(off + 8..off + 12)?.try_into().ok()?;
+        let entry = TiffEntry { ty, count, raw };
+        let scalar = || -> Option<u32> {
+            (entry.count == 1)
+                .then(|| tiff_read_uint(bytes, endian, entry, 0))
+                .flatten()
+        };
+        match tag {
+            256 => {
+                mark(1 << 0)?;
+                if scalar()? != width {
+                    return None;
+                }
+            }
+            257 => {
+                mark(1 << 1)?;
+                if scalar()? != height {
+                    return None;
+                }
+            }
+            258 => {
+                mark(1 << 2)?;
+                if entry.count != 1 && entry.count != 3 {
+                    return None;
+                }
+                for j in 0..entry.count {
+                    if tiff_read_uint(bytes, endian, entry, j)? != 8 {
+                        return None;
+                    }
+                }
+            }
+            259 => {
+                mark(1 << 3)?;
+                if scalar()? != 1 {
+                    return None;
+                }
+            }
+            262 => {
+                mark(1 << 4)?;
+                if scalar()? != 2 {
+                    return None;
+                }
+            }
+            266 => {
+                mark(1 << 5)?;
+                if scalar()? != 1 {
+                    return None;
+                }
+            }
+            273 => {
+                mark(1 << 6)?;
+                if entry.count == 0 {
+                    return None;
+                }
+                strip_offsets = Some(entry);
+            }
+            277 => {
+                mark(1 << 7)?;
+                if scalar()? != 3 {
+                    return None;
+                }
+            }
+            278 => {
+                mark(1 << 8)?;
+                let rps = scalar()?;
+                if rps == 0 {
+                    return None;
+                }
+                rows_per_strip = rps;
+            }
+            279 => {
+                mark(1 << 9)?;
+                if entry.count == 0 {
+                    return None;
+                }
+                strip_byte_counts = Some(entry);
+            }
+            284 => {
+                mark(1 << 10)?;
+                if scalar()? != 1 {
+                    return None;
+                }
+            }
+            317 => {
+                mark(1 << 11)?;
+                if scalar()? != 1 {
+                    return None;
+                }
+            }
+            339 => {
+                mark(1 << 12)?;
+                if entry.count != 1 && entry.count != 3 {
+                    return None;
+                }
+                for j in 0..entry.count {
+                    if tiff_read_uint(bytes, endian, entry, j)? != 1 {
+                        return None;
+                    }
+                }
+            }
+            // Reject tiles, palettes, transfer functions, extra samples, JPEG tables, YCbCr.
+            301 | 320 | 322..=325 | 338 | 347 | 530 => return None,
+            _ => {}
+        }
+    }
+
+    const REQUIRED: u32 =
+        (1 << 0) | (1 << 1) | (1 << 2) | (1 << 4) | (1 << 6) | (1 << 7) | (1 << 9);
+    if seen & REQUIRED != REQUIRED {
+        return None;
+    }
+    let (offsets, counts) = (strip_offsets?, strip_byte_counts?);
+    let row_bytes = usize::try_from(width).ok()?.checked_mul(3)?;
+    let total_bytes = row_bytes.checked_mul(usize::try_from(height).ok()?)?;
+    let strip_count = usize::try_from((height - 1) / rows_per_strip + 1).ok()?;
+    if offsets.count != strip_count || counts.count != strip_count {
+        return None;
+    }
+
+    // Validate every strip range and limit before taking a pooled buffer.
+    let mut prev_end = 8_usize;
+    let mut rem_rows = height;
+    for idx in 0..strip_count {
+        let strip_rows = usize::try_from(rows_per_strip.min(rem_rows)).ok()?;
+        let expected = strip_rows.checked_mul(row_bytes)?;
+        let offset = usize::try_from(tiff_read_uint(bytes, endian, offsets, idx)?).ok()?;
+        let count = usize::try_from(tiff_read_uint(bytes, endian, counts, idx)?).ok()?;
+        if count != expected || u64::try_from(count).ok()? > intermediate_limit || offset < prev_end
+        {
+            return None;
+        }
+        let end = offset.checked_add(expected)?;
+        if end > bytes.len() {
+            return None;
+        }
+        prev_end = end;
+        rem_rows -= strip_rows as u32;
+    }
+    if rem_rows != 0 {
+        return None;
+    }
+
+    let mut pixels = buffer_pool::take(total_bytes);
+    let mut written = 0_usize;
+    let mut rem_rows = height;
+    for idx in 0..strip_count {
+        let strip_rows = usize::try_from(rows_per_strip.min(rem_rows)).ok()?;
+        let expected = strip_rows * row_bytes;
+        let offset = usize::try_from(tiff_read_uint(bytes, endian, offsets, idx)?).ok()?;
+        pixels[written..written + expected].copy_from_slice(&bytes[offset..offset + expected]);
+        written += expected;
+        rem_rows -= strip_rows as u32;
+    }
+    debug_assert_eq!(
+        written, total_bytes,
+        "plain TIFF must write every pooled byte"
+    );
     image::RgbImage::from_raw(width, height, pixels).map(image::DynamicImage::ImageRgb8)
 }
 
@@ -6599,6 +7226,16 @@ mod blend_avx2 {
 #[cfg(not(target_arch = "x86_64"))]
 fn blend_over_white(pixels: &[[u8; 4]], out: &mut [u8]) {
     blend_over_white_by_table(pixels, out);
+}
+
+/// Composite an image carrying an alpha channel over opaque white using
+/// Pillow's integer paste blend, matching `mistral_common._convert_to_rgb`.
+pub(crate) fn composite_over_white_rgb(image: &image::DynamicImage) -> image::RgbImage {
+    match image {
+        image::DynamicImage::ImageRgba8(rgba) => composite_over_white(rgba),
+        image::DynamicImage::ImageLumaA8(la) => composite_luma_a_over_white(la),
+        other => composite_over_white(&other.to_rgba8()),
+    }
 }
 
 /// Composite straight-alpha RGBA over opaque white with the reference's

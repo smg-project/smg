@@ -3,7 +3,7 @@ use super::{
     HeaderAsked, RequestMatch, Tenant,
 };
 use crate::{
-    document::spec::{PolicySpec, ProfileSpec, SpecError},
+    document::spec::{KeySourceSpec, Needs, PolicySpec, ProfileSpec, RoutingKeySpec, SpecError},
     engine::{
         decision::{Decision, ShedReason, BINDING},
         view::{
@@ -300,7 +300,7 @@ fn a_match_by_the_estimate_is_refused_where_no_estimate_is_taken() {
     }
     // An unsupported estimate field does not enable request matching, so its error precedes
     // the earlier binding's match-specific shadow error.
-    let shadowed = r#"{"match":{"model":"other"},"profile":"second","shadow":"held"}"#;
+    let shadowed = r#"{"match":{"model":"other"},"profile":"second","compare":"held"}"#;
     let mut behind = document(&format!("{shadowed},{estimated}"));
     behind.profiles.insert("held".to_owned(), aware());
     assert_eq!(
@@ -310,8 +310,8 @@ fn a_match_by_the_estimate_is_refused_where_no_estimate_is_taken() {
     assert_eq!(
         lacks_in(&behind, &estimating()),
         Some((
-            "bindings[0].shadow".to_owned(),
-            "a shadow that reads who holds a prompt in a document that matches by a fact of the request"
+            "bindings[0].compare".to_owned(),
+            "a compare profile that reads who holds a prompt in a document that matches by a fact of the request"
         ))
     );
     // Check for crossed token bounds before checking host support for estimates.
@@ -332,21 +332,20 @@ fn a_match_by_the_estimate_is_refused_where_no_estimate_is_taken() {
 #[test]
 fn a_match_by_the_estimate_stands_beside_a_hold_and_beside_a_named_profile() {
     let catalog = estimating().naming_profiles().holding_requests();
-    let lacks = |mode: &str, bindings: &str| {
+    let lacks = |bindings: &str| {
         let text = format!(
             r#"{{"apiVersion":"smg.policy/v1",
                 "profiles":{{"first":{{"filter":["healthy"],"pick":"random"}},
                     "second":{{"filter":["healthy"],"pick":"passthrough"}}}},
                 "admissions":{{"batch":{{
                     "load_limits":{{"single":[{{"limit":2,"metrics":[{{"name":"sent.requests"}}]}}]}},
-                    "scheduler":{{{mode}"retry_after_s":{{"min":1,"max":2}},
+                    "scheduler":{{"retry_after_s":{{"min":1,"max":2}},
                         "queues":[{{"priority":-1,"size":8,"timeout_ms":1000}}]}}}}}},
                 "bindings":[{bindings}]}}"#
         );
         let document: PolicySpec = serde_json::from_str(&text).expect("a well-formed document");
         lacks_in(&document, &catalog)
     };
-    let (enforce, count_only) = (r#""mode":"enforce","#, "");
     let estimated = r#"{"match":{"model":"m","uncached_tokens":{"min":1}},"profile":"first"}"#;
 
     let held = format!(
@@ -354,28 +353,26 @@ fn a_match_by_the_estimate_stands_beside_a_hold_and_beside_a_named_profile() {
     );
     let own = r#"{"match":{"model":"m","uncached_tokens":{"min":1}},"profile":"first",
         "admission":"batch"},{"match":{"model":"m"},"profile":"second"}"#;
-    for mode in [enforce, count_only] {
-        assert_eq!(lacks(mode, &held), None, "{mode}");
-        assert_eq!(lacks(mode, own), None, "{mode}");
-    }
+    assert_eq!(lacks(&held), None);
+    assert_eq!(lacks(own), None);
 
     let naming = format!(
         r#"{estimated},{{"match":{{"model":"m"}},"profile":"second","override":"allowed"}}"#
     );
-    assert_eq!(lacks(count_only, &naming), None);
+    assert_eq!(lacks(&naming), None);
     let own = r#"{"match":{"model":"m","uncached_tokens":{"min":1}},"profile":"first",
         "override":"allowed"},{"match":{"model":"m"},"profile":"second"}"#;
-    assert_eq!(lacks(count_only, own), None);
+    assert_eq!(lacks(own), None);
     let apart = format!(
         r#"{estimated},{{"match":{{"model":"m"}},"profile":"second"}},
            {{"match":{{"model":"other"}},"profile":"second","override":"allowed"}}"#
     );
-    assert_eq!(lacks(count_only, &apart), None);
+    assert_eq!(lacks(&apart), None);
     let both = format!(
         r#"{estimated},{{"match":{{"model":"m"}},"profile":"second","override":"allowed",
            "admission":"batch"}}"#
     );
-    assert_eq!(lacks(enforce, &both), None);
+    assert_eq!(lacks(&both), None);
 }
 
 #[test]
@@ -498,7 +495,7 @@ fn the_engine_says_an_admission_that_is_on_reads_a_band() {
                 "bindings":[{{"match":{{"model":"*"}},"profile":"first"{name}}}]}}"#
         );
         let document: PolicySpec = serde_json::from_str(&text).expect("a well-formed document");
-        let engine = document.validate_in(&stating(), &[]);
+        let engine = document.validate_in(&stating().holding_requests(), &[]);
         engine.expect("the document validates").asks_of_callers()
     };
     assert_eq!(asks(true), (false, true));
@@ -865,11 +862,15 @@ fn what_is_not_built_beside_a_request_match_is_refused_by_its_path() {
             "a canary under the pd-pair plan"
         )
     );
-    let ruled = |bindings: &str| {
+    let ruled = |bindings: &str, issues: bool| {
         let mut document = document(bindings);
         document.view.headers = vec!["x-session-id".to_owned()];
-        let rule =
-            serde_json::from_str(r#"{"sticky_header":"x-session-id"}"#).expect("a sessions rule");
+        document.view.routing_key = Some(RoutingKeySpec::of(vec![KeySourceSpec {
+            header: Some("x-session-id".to_owned()),
+            ..KeySourceSpec::default()
+        }]));
+        let rule = serde_json::from_str(&format!(r#"{{"issue_session_id":{issues}}}"#))
+            .expect("a sessions rule");
         document.sessions.insert("sticky".to_owned(), rule);
         document
     };
@@ -880,47 +881,62 @@ fn what_is_not_built_beside_a_request_match_is_refused_by_its_path() {
     );
     let by_binding = StageRegistry::builtin().keying_by_binding();
     for bindings in [format!("{sized},{sessions}"), asking.to_owned()] {
-        let taken = ruled(&bindings).validate_in(&by_binding, &[]);
-        assert!(taken.is_ok(), "{bindings}");
-        assert_eq!(
-            ruled(&bindings).validate().err(),
-            Some(SpecError::NotAlikeInBuild {
-                path: "bindings[1].sessions".to_owned(),
-                what: "a sessions key chosen by a fact of the request",
-                other: 0,
-            }),
+        assert!(ruled(&bindings, false).validate().is_ok(), "{bindings}");
+        assert!(
+            ruled(&bindings, false)
+                .validate_in(&by_binding, &[])
+                .is_ok(),
             "{bindings}"
         );
     }
-    let refused = ruled(asking).validate().err();
-    assert_eq!(
-        refused.map(|refusal| refusal.to_string()).as_deref(),
-        Some(concat!(
-            "bindings[1].sessions: a sessions key chosen by a fact of the request is not in ",
-            "this build: it differs from that of bindings[0], which takes requests of the ",
-            "same model"
-        ))
-    );
-    assert!(ruled(sessions).validate().is_ok());
-    assert!(ruled(sessions).validate_in(&by_binding, &[]).is_ok());
-    for matcher in [
-        r#""tenant":"acme""#,
-        r#""priority":{"max":-1}"#,
-        r#""header":{"name":"x-session-id"}"#,
-    ] {
-        if !cfg!(feature = "in-process") && matcher.contains("priority") {
-            continue;
+    assert!(ruled(sessions, false).validate().is_ok());
+    assert!(ruled(sessions, false).validate_in(&by_binding, &[]).is_ok());
+    #[cfg(feature = "in-process")]
+    {
+        let issuing = StageRegistry::builtin().issuing_session_ids();
+        let issuing_by_binding = StageRegistry::builtin()
+            .issuing_session_ids()
+            .keying_by_binding();
+        for bindings in [format!("{sized},{sessions}"), asking.to_owned()] {
+            let taken = ruled(&bindings, true).validate_in(&issuing_by_binding, &[]);
+            assert!(taken.is_ok(), "{bindings}");
+            assert_eq!(
+                ruled(&bindings, true).validate_in(&issuing, &[]).err(),
+                Some(SpecError::NotAlikeInBuild {
+                    path: "bindings[1].sessions".to_owned(),
+                    what: "a sessions key chosen by a fact of the request",
+                    other: 0,
+                }),
+                "{bindings}"
+            );
         }
-        let asking = format!(r#"{{"match":{{{matcher}}},"profile":"first"}},{sessions}"#);
+        let refused = ruled(asking, true).validate_in(&issuing, &[]).err();
         assert_eq!(
-            ruled(&asking).validate_in(&stating(), &[]).err(),
-            Some(SpecError::NotAlikeInBuild {
-                path: "bindings[1].sessions".to_owned(),
-                what: "a sessions key chosen by a fact of the request",
-                other: 0,
-            }),
-            "{matcher}"
+            refused.map(|refusal| refusal.to_string()).as_deref(),
+            Some(concat!(
+                "bindings[1].sessions: a sessions key chosen by a fact of the request is not in ",
+                "this build: it differs from that of bindings[0], which takes requests of the ",
+                "same model"
+            ))
         );
+        for matcher in [
+            r#""tenant":"acme""#,
+            r#""priority":{"max":-1}"#,
+            r#""header":{"name":"x-session-id"}"#,
+        ] {
+            let asking = format!(r#"{{"match":{{{matcher}}},"profile":"first"}},{sessions}"#);
+            assert_eq!(
+                ruled(&asking, true)
+                    .validate_in(&stating().issuing_session_ids(), &[])
+                    .err(),
+                Some(SpecError::NotAlikeInBuild {
+                    path: "bindings[1].sessions".to_owned(),
+                    what: "a sessions key chosen by a fact of the request",
+                    other: 0,
+                }),
+                "{matcher}"
+            );
+        }
     }
 }
 
@@ -945,6 +961,7 @@ fn lacks_in(document: &PolicySpec, catalog: &StageRegistry) -> Option<(String, &
 
 #[test]
 fn a_models_bindings_name_one_key_under_a_host_that_keys_by_the_model() {
+    #[cfg(feature = "in-process")]
     const TWO_KEYS: &str = "a sessions key chosen by a fact of the request";
     const LONG: &str = r#""model":"m","prompt_tokens":{"min":8}"#;
     const REST: &str = r#""model":"m""#;
@@ -955,17 +972,16 @@ fn a_models_bindings_name_one_key_under_a_host_that_keys_by_the_model() {
     let ruled = |bindings: &str, rules: &str| {
         let mut document = document(bindings);
         document.view.headers = vec!["x-a".to_owned(), "x-b".to_owned()];
+        document.view.routing_key = Some(RoutingKeySpec::of(vec![KeySourceSpec {
+            header: Some("x-a".to_owned()),
+            ..KeySourceSpec::default()
+        }]));
         document.sessions = serde_json::from_str(rules).expect("the named rules");
         document
     };
-    let refused = |spec: &PolicySpec| match spec.validate().err() {
-        None => None,
-        Some(SpecError::NotAlikeInBuild { path, what, other }) => Some((path, what, other)),
-        Some(other) => panic!("refused as {other:?}"),
-    };
-    let a = r#"{"sticky":{"sticky_header":"x-a"}}"#;
-    let b = r#"{"sticky":{"sticky_header":"x-b"}}"#;
-    let both = r#"{"first":{"sticky_header":"x-a"},"second":{"sticky_header":"x-b"}}"#;
+    let a = r#"{"sticky":{}}"#;
+    let b = r#"{"sticky":{"ttl_s":600}}"#;
+    let both = r#"{"first":{},"second":{"ttl_s":600}}"#;
     let long = |name| binding(LONG, "first", name);
     let rest = |name| binding(REST, "second", name);
     let one = format!("{},{}", long(Some("sticky")), rest(Some("sticky")));
@@ -976,18 +992,17 @@ fn a_models_bindings_name_one_key_under_a_host_that_keys_by_the_model() {
     let other = binding(r#""model":"other""#, "third", Some("second"));
     let other = format!("{},{},{other}", long(Some("first")), rest(Some("first")));
     let none = format!("{},{}", long(None), rest(None));
-    let apart = || Some(("bindings[1].sessions".to_owned(), TWO_KEYS, 0));
-    for (bindings, rules, lacks) in [
-        (&one, a, None),
-        (&two, both, apart()),
-        (&earlier, a, apart()),
-        (&later, b, apart()),
-        (&behind, both, None),
-        (&other, both, None),
-        (&none, "{}", None),
+    for (bindings, rules) in [
+        (&one, a),
+        (&two, both),
+        (&earlier, a),
+        (&later, b),
+        (&behind, both),
+        (&other, both),
+        (&none, "{}"),
     ] {
         let spec = ruled(bindings, rules);
-        assert_eq!(refused(&spec), lacks, "{bindings}");
+        assert!(spec.validate().is_ok(), "{bindings}");
         let by_binding = StageRegistry::builtin().keying_by_binding();
         let taken = spec.validate_in(&by_binding, &[]);
         assert!(taken.is_ok(), "{bindings}: {:?}", taken.err());
@@ -996,6 +1011,31 @@ fn a_models_bindings_name_one_key_under_a_host_that_keys_by_the_model() {
     #[cfg(feature = "in-process")]
     {
         let issuing = StageRegistry::builtin().issuing_session_ids();
+        let issuing_by_binding = StageRegistry::builtin()
+            .issuing_session_ids()
+            .keying_by_binding();
+        let issued = r#"{"sticky":{"issue_session_id":true}}"#;
+        let mixed = r#"{"first":{"issue_session_id":true},"second":{}}"#;
+        let apart = || Some(("bindings[1].sessions".to_owned(), TWO_KEYS, 0));
+        let refused = |spec: &PolicySpec| match spec.validate_in(&issuing, &[]).err() {
+            None => None,
+            Some(SpecError::NotAlikeInBuild { path, what, other }) => Some((path, what, other)),
+            Some(other) => panic!("refused as {other:?}"),
+        };
+        for (bindings, rules, lacks) in [
+            (&one, issued, None),
+            (&two, mixed, apart()),
+            (&earlier, issued, apart()),
+            (&later, issued, apart()),
+            (&behind, mixed, None),
+            (&other, mixed, None),
+            (&none, "{}", None),
+        ] {
+            let spec = ruled(bindings, rules);
+            assert_eq!(refused(&spec), lacks, "{bindings}");
+            let taken = spec.validate_in(&issuing_by_binding, &[]);
+            assert!(taken.is_ok(), "{bindings}: {:?}", taken.err());
+        }
         for (long, rest, taken) in [
             (true, true, true),
             (false, false, true),
@@ -1009,7 +1049,6 @@ fn a_models_bindings_name_one_key_under_a_host_that_keys_by_the_model() {
             let mut spec = ruled(bindings, rules);
             for (at, issues) in [long, rest].into_iter().enumerate() {
                 let rule = spec.rule_mut(at).expect("the binding's rule");
-                rule.sticky_header = "x-a".to_owned();
                 rule.issue_session_id = issues;
             }
             let refused = spec.validate_in(&issuing, &[]).err();
@@ -1100,6 +1139,281 @@ fn a_target_source_beside_an_estimate_stands_where_the_whole_prompt_finds_it() {
         let expected = lacks.then_some(&refused);
         assert_eq!(checked(&alone).as_ref(), expected, "{alone}");
     }
+}
+
+#[cfg(feature = "in-process")]
+#[test]
+fn a_target_source_beside_an_estimate_checks_canary_target_eligibility() {
+    const CHOSEN: &str = "a target source chosen by a request's estimated uncached tokens";
+    let placing = StageRegistry::builtin()
+        .asking_by_placing_calls()
+        .stating_tenants();
+    let numbered =
+        r#"{"sources":[{"header":"x-routing-key"},{"header":"x-target","target":true}]}"#;
+    let ring = r#"{"filter":["healthy"],"score":["consistent-hash"],"pick":"best"}"#;
+    let refused = SpecError::NotInBuild {
+        path: "view.routing_key.sources[1].target".to_owned(),
+        what: CHOSEN,
+    };
+    let checked = |bindings: &str| {
+        let mut spec = document(bindings);
+        spec.view.headers = vec!["x-can".to_owned(), "x-other".to_owned()];
+        let ring = serde_json::from_str(ring).expect("a profile");
+        spec.profiles.insert("ring".to_owned(), ring);
+        spec.view.routing_key = Some(serde_json::from_str(numbered).expect("a routing key"));
+        spec.validate_in(&placing, &[]).err()
+    };
+    let with_canary = |head: &str, canary: &str| {
+        if canary.is_empty() {
+            format!(r#"{{{head},"profile":"second"}}"#)
+        } else {
+            format!(r#"{{{head},"profile":"second","canary":{{"profile":"ring",{canary}}}}}"#)
+        }
+    };
+    let min_head = r#""match":{"model":"m","uncached_tokens":{"min":64}}"#;
+    let max_head = r#""match":{"model":"m","uncached_tokens":{"max":64}}"#;
+    let fallback_head = r#""match":{"model":"m"}"#;
+    let hdr_a = r#""header":{"name":"x-can","values":["a"]}"#;
+    let hdr_b = r#""header":{"name":"x-can","values":["b"]}"#;
+    let hdr_ab = r#""header":{"name":"x-can","values":["a","b"]}"#;
+    let hdr_any = r#""header":{"name":"x-can"}"#;
+    let hdr_other = r#""header":{"name":"x-other","values":["a"]}"#;
+    let ten_a = r#""tenants":["t1"]"#;
+    let ten_b = r#""tenants":["t2"]"#;
+    let ten_ab = r#""tenants":["t1","t2"]"#;
+    let share = r#""percent":50"#;
+    for (first, second, lacks) in [
+        (hdr_a, hdr_b, true),
+        (hdr_a, hdr_a, false),
+        (hdr_ab, hdr_a, false),
+        (hdr_any, hdr_a, false),
+        (hdr_a, hdr_any, true),
+        (hdr_a, hdr_other, true),
+        (ten_a, ten_b, true),
+        (ten_ab, ten_a, false),
+        (ten_a, ten_ab, true),
+        (ten_a, hdr_a, true),
+        (hdr_a, share, true),
+        (share, hdr_a, false),
+        (share, share, false),
+        ("", hdr_a, true),
+        (hdr_a, "", false),
+    ] {
+        let bindings = format!(
+            "{},{}",
+            with_canary(min_head, first),
+            with_canary(fallback_head, second)
+        );
+        assert_eq!(
+            checked(&bindings).as_ref(),
+            lacks.then_some(&refused),
+            "{bindings}"
+        );
+    }
+    for canary in [hdr_a, share] {
+        let alone = with_canary(max_head, canary);
+        assert_eq!(checked(&alone).as_ref(), Some(&refused), "{alone}");
+    }
+}
+
+#[cfg(feature = "in-process")]
+#[test]
+fn a_target_source_narrows_canary_coverage_to_shared_match_predicates() {
+    const CHOSEN: &str = "a target source chosen by a request's estimated uncached tokens";
+    let placing = StageRegistry::builtin()
+        .asking_by_placing_calls()
+        .stating_tenants();
+    let numbered =
+        r#"{"sources":[{"header":"x-routing-key"},{"header":"x-target","target":true}]}"#;
+    let ring = r#"{"filter":["healthy"],"score":["consistent-hash"],"pick":"best"}"#;
+    let refused = SpecError::NotInBuild {
+        path: "view.routing_key.sources[1].target".to_owned(),
+        what: CHOSEN,
+    };
+    let checked = |bindings: &str| {
+        let mut spec = document(bindings);
+        spec.view.headers = vec!["x-can".to_owned(), "x-other".to_owned()];
+        let ring = serde_json::from_str(ring).expect("a profile");
+        spec.profiles.insert("ring".to_owned(), ring);
+        spec.view.routing_key = Some(serde_json::from_str(numbered).expect("a routing key"));
+        spec.validate_in(&placing, &[]).err()
+    };
+    let binding = |matcher: &str, profile: &str, canary: &str| {
+        if canary.is_empty() {
+            format!(r#"{{"match":{matcher},"profile":"{profile}"}}"#)
+        } else {
+            format!(
+                r#"{{"match":{matcher},"profile":"{profile}","canary":{{"profile":"ring",{canary}}}}}"#
+            )
+        }
+    };
+    let m_hdr_a =
+        r#"{"model":"m","uncached_tokens":{"min":64},"header":{"name":"x-can","values":["a"]}}"#;
+    let m_hdr_ab = r#"{"model":"m","uncached_tokens":{"min":64},"header":{"name":"x-can","values":["a","b"]}}"#;
+    let m_hdr_ac = r#"{"model":"m","header":{"name":"x-can","values":["a","c"]}}"#;
+    let m_ten_1 = r#"{"model":"m","uncached_tokens":{"min":64},"tenant":"t1"}"#;
+    let m_any = r#"{"model":"m"}"#;
+    let c_a = r#""header":{"name":"x-can","values":["a"]}"#;
+    let c_b = r#""header":{"name":"x-can","values":["b"]}"#;
+    let c_ab = r#""header":{"name":"x-can","values":["a","b"]}"#;
+    let c_ac = r#""header":{"name":"x-can","values":["a","c"]}"#;
+    let c_any = r#""header":{"name":"x-can"}"#;
+    let c_t1 = r#""tenants":["t1"]"#;
+    let c_t2 = r#""tenants":["t2"]"#;
+    let c_t12 = r#""tenants":["t1","t2"]"#;
+    for (b0, b1, lacks) in [
+        (
+            binding(m_hdr_a, "second", c_a),
+            binding(m_any, "second", c_ab),
+            false,
+        ),
+        (
+            binding(m_hdr_ab, "second", c_a),
+            binding(m_any, "second", c_ab),
+            true,
+        ),
+        (
+            binding(m_hdr_a, "second", c_a),
+            binding(m_any, "second", c_any),
+            false,
+        ),
+        (
+            binding(m_hdr_ab, "second", c_a),
+            binding(m_hdr_ac, "second", c_ac),
+            false,
+        ),
+        (
+            binding(m_hdr_ab, "second", c_a),
+            binding(m_hdr_ac, "second", c_any),
+            false,
+        ),
+        (
+            binding(m_hdr_a, "second", ""),
+            binding(m_any, "second", c_b),
+            false,
+        ),
+        (
+            binding(m_hdr_a, "second", c_a),
+            binding(m_any, "ring", ""),
+            false,
+        ),
+        (
+            binding(m_hdr_ab, "second", c_a),
+            binding(m_any, "ring", ""),
+            true,
+        ),
+        (
+            binding(m_ten_1, "second", c_t1),
+            binding(m_any, "second", c_t12),
+            false,
+        ),
+        (
+            binding(m_ten_1, "second", c_t2),
+            binding(m_any, "second", c_t12),
+            true,
+        ),
+        (
+            binding(m_ten_1, "second", ""),
+            binding(m_any, "second", c_t2),
+            false,
+        ),
+        (
+            binding(m_ten_1, "second", c_t1),
+            binding(m_any, "ring", ""),
+            false,
+        ),
+    ] {
+        let bindings = format!("{b0},{b1}");
+        assert_eq!(
+            checked(&bindings).as_ref(),
+            lacks.then_some(&refused),
+            "{bindings}"
+        );
+    }
+    let max_a =
+        r#"{"model":"m","uncached_tokens":{"max":64},"header":{"name":"x-can","values":["a"]}}"#;
+    assert_eq!(checked(&binding(max_a, "second", c_b)), None);
+    assert_eq!(
+        checked(&binding(max_a, "second", c_a)).as_ref(),
+        Some(&refused)
+    );
+}
+
+#[cfg(feature = "in-process")]
+#[test]
+fn a_target_source_validates_large_header_lists_without_rescanning() {
+    const CHOSEN: &str = "a target source chosen by a request's estimated uncached tokens";
+    let placing = StageRegistry::builtin().asking_by_placing_calls();
+    let numbered =
+        r#"{"sources":[{"header":"x-routing-key"},{"header":"x-target","target":true}]}"#;
+    let ring = r#"{"filter":["healthy"],"score":["consistent-hash"],"pick":"best"}"#;
+    let refused = SpecError::NotInBuild {
+        path: "view.routing_key.sources[1].target".to_owned(),
+        what: CHOSEN,
+    };
+    let many = (0..10_000)
+        .map(|i| format!("\"{i}\""))
+        .collect::<Vec<_>>()
+        .join(",");
+    let unrelated = (0..300)
+        .map(|i| format!(r#"{{"match":{{"model":"u{i}"}},"profile":"ring"}}"#))
+        .collect::<Vec<_>>()
+        .join(",");
+    let other = (0..2_000)
+        .map(|i| format!("\"other-{i}\""))
+        .collect::<Vec<_>>()
+        .join(",");
+    let validate = |bindings: &str| {
+        let mut spec = document(bindings);
+        spec.view.headers = vec!["x-can".to_owned()];
+        let ring = serde_json::from_str(ring).expect("a profile");
+        spec.profiles.insert("ring".to_owned(), ring);
+        spec.view.routing_key = Some(serde_json::from_str(numbered).expect("a routing key"));
+        spec.validate_in(&placing, &[]).err()
+    };
+    let check = |canary: &str, shared: &str| {
+        let first = format!(
+            r#"{{"match":{{"model":"m","uncached_tokens":{{"min":64}},"header":{{"name":"x-can","values":[{many}]}}}},"profile":"second","canary":{{"profile":"ring","header":{{"name":"x-can"{canary}}}}}}}"#
+        );
+        let fallback = format!(
+            r#"{{"match":{{"model":"m","header":{{"name":"x-can","values":[{shared},{other}]}}}},"profile":"second","canary":{{"profile":"ring","header":{{"name":"x-can"}}}}}}"#
+        );
+        validate(&format!("{first},{unrelated},{fallback}"))
+    };
+    assert_eq!(check("", "\"0\""), None);
+    assert_eq!(check(r#","values":["0"]"#, "\"0\""), None);
+    assert_eq!(
+        check(r#","values":["0"]"#, "\"0\",\"1\"").as_ref(),
+        Some(&refused)
+    );
+    let canary_many = (0..10_000)
+        .map(|i| {
+            if i == 0 {
+                "\"a\"".to_owned()
+            } else {
+                format!("\"v{i}\"")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    let wildcard = format!(
+        r#"{{"match":{{"model":"*","uncached_tokens":{{"min":64}}}},"profile":"second","canary":{{"profile":"ring","header":{{"name":"x-can","values":[{canary_many}]}}}}}}"#
+    );
+    let fallbacks = (0..300)
+        .map(|i| {
+            let vals = if i == 0 { r#""a","v2""# } else { r#""a""# };
+            format!(
+                r#"{{"match":{{"model":"m{i}","header":{{"name":"x-can","values":[{vals}]}}}},"profile":"second","canary":{{"profile":"ring","header":{{"name":"x-can"}}}}}}"#
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    assert_eq!(validate(&format!("{wildcard},{fallbacks}")), None);
+    let uncovered = r#"{"match":{"model":"m300","header":{"name":"x-can","values":["a","z"]}},"profile":"second","canary":{"profile":"ring","header":{"name":"x-can"}}}"#;
+    assert_eq!(
+        validate(&format!("{wildcard},{fallbacks},{uncovered}")).as_ref(),
+        Some(&refused)
+    );
 }
 
 #[cfg(feature = "in-process")]
@@ -1306,4 +1620,111 @@ fn a_models_bindings_are_kept_where_each_asks_a_size_or_a_band_alone() {
 
     let plain = engine(r#"{"match":{"model":"*"},"profile":"first"}"#, "");
     assert_eq!(plain.takers_of("chat-a", Phase::Single), None);
+}
+
+#[test]
+fn an_uncached_tokens_match_declares_events_for_its_estimated_phases() {
+    let phases = [Phase::Single, Phase::Prefill, Phase::Decode, Phase::Encode];
+    let by_estimate = |bindings: &str| {
+        document(bindings)
+            .validate_in(&estimating(), &[])
+            .expect("the document validates")
+    };
+    let row_events = |engine: &Engine, glob: &str| {
+        let rows = engine.needs_rows();
+        phases.map(|phase| {
+            rows.iter()
+                .find(|(model, at, _)| *model == glob && *at == phase)
+                .is_some_and(|(_, _, needs)| needs.events)
+        })
+    };
+
+    let single = by_estimate(
+        r#"{"match":{"model":"chat-*","uncached_tokens":{"max":32}},"profile":"first"},
+           {"match":{"model":"chat-*"},"profile":"second"},
+           {"match":{"model":"*"},"profile":"third"}"#,
+    );
+    assert!(single.needs().events);
+    assert_eq!(
+        phases.map(|phase| single.needs_for("chat-1", phase).events),
+        [true, true, false, false]
+    );
+    assert_eq!(
+        phases.map(|phase| single.needs_for("embed-1", phase).events),
+        [false; 4]
+    );
+    assert_eq!(
+        phases.map(|phase| single.needs_for_phase(phase).events),
+        [true, true, false, false]
+    );
+    assert_eq!(row_events(&single, "chat-*"), [true, true, false, false]);
+    let without_events = Needs {
+        events: false,
+        ..single.needs()
+    };
+    assert!(!single.single_and_fed(without_events));
+    assert!(single.single_and_fed(single.needs()));
+
+    let pair = by_estimate(
+        r#"{"match":{"model":"chat-*","uncached_tokens":{"max":32}},
+            "plan":"pd-pair","profile":{"prefill":"first","decode":"third"}},
+           {"match":{"model":"chat-*"},
+            "plan":"pd-pair","profile":{"prefill":"second","decode":"third"}}"#,
+    );
+    assert!(pair.needs().events);
+    assert_eq!(
+        phases.map(|phase| pair.needs_for("chat-1", phase).events),
+        [false, true, false, false]
+    );
+    assert_eq!(
+        phases.map(|phase| pair.needs_for("embed-1", phase).events),
+        [false; 4]
+    );
+    assert_eq!(
+        phases.map(|phase| pair.needs_for_phase(phase).events),
+        [false, true, false, false]
+    );
+    assert_eq!(row_events(&pair, "chat-*"), [false, true, false, false]);
+
+    let epd = by_estimate(
+        r#"{"match":{"model":"chat-*","uncached_tokens":{"max":32}},
+            "plan":"epd","profile":{"encode":"second","prefill":"first","decode":"third"}},
+           {"match":{"model":"chat-*"},
+            "plan":"epd","profile":{"encode":"second","prefill":"second","decode":"third"}}"#,
+    );
+    assert!(epd.needs().events);
+    assert_eq!(
+        phases.map(|phase| epd.needs_for("chat-1", phase).events),
+        [false, true, false, false]
+    );
+    assert_eq!(
+        phases.map(|phase| epd.needs_for("embed-1", phase).events),
+        [false; 4]
+    );
+    assert_eq!(
+        phases.map(|phase| epd.needs_for_phase(phase).events),
+        [false, true, false, false]
+    );
+    assert_eq!(row_events(&epd, "chat-*"), [false, true, false, false]);
+
+    let behind = by_estimate(
+        r#"{"match":{"model":"chat-a"},"profile":"second"},
+           {"match":{"model":"chat-*","prompt_tokens":{"min":1000}},"profile":"third"},
+           {"match":{"model":"chat-*","uncached_tokens":{"max":32}},"profile":"first"},
+           {"match":{"model":"*"},"profile":"third"}"#,
+    );
+    assert!(!behind.needs_for("chat-a", Phase::Single).events);
+    assert!(behind.needs_for("chat-b", Phase::Single).events);
+    assert!(!behind.needs_for("embed-1", Phase::Single).events);
+
+    let sized = engine_of(BY_SIZE);
+    assert!(!sized.needs().events);
+    assert_eq!(
+        phases.map(|phase| sized.needs_for("chat-1", phase).events),
+        [false; 4]
+    );
+    assert_eq!(
+        phases.map(|phase| sized.needs_for_phase(phase).events),
+        [false; 4]
+    );
 }

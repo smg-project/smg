@@ -247,8 +247,8 @@ fn a_pair_the_deadline_took_whole_is_filed_again_by_its_prefills_dispatch() {
     assert_eq!(booked(&store, &[p, d]), [0, 0]);
 
     assert!(
-        !store.dispatched(GATEWAY, id, on(Side::Decode, 0), end),
-        "a decode said first"
+        !store.dispatched(GATEWAY, id, on(Side::Single, 0), end),
+        "a single side said for a pair"
     );
     assert!(store.dispatched(GATEWAY, id, on(Side::Prefill, 0), end));
     assert_eq!(booked(&store, &[p, d]), [1, 1], "each side that waited");
@@ -283,6 +283,61 @@ fn a_chosen_decode_stands_chosen_in_a_pair_filed_again() {
     assert_eq!(booked(&store, &[p, d]), [1, 1]);
 }
 
+fn decode_first_re_files_expired_pair(
+    make: fn(u64, WorkerId, &[WorkerId], Instant) -> (LeaseRecord, DecodeSide),
+    initial_booked: [u32; 2],
+) {
+    let store = hosted(MemoryStore::new());
+    let (p, d) = (ready(&store, "http://p:1"), ready(&store, "http://d:1"));
+    let (id, t0) = (LeaseId(1), Instant::now());
+    MemoryStore::set_term(&store, 1);
+    issue_pair(&store, make(id.0, p, &[d], t0)).expect("the key is free");
+    assert_eq!(booked(&store, &[p, d]), initial_booked);
+    let end = t0 + DISPATCH_TTL + Duration::from_secs(1);
+    assert_eq!(store.expire(end).len(), 1);
+    assert_eq!(booked(&store, &[p, d]), [0, 0]);
+
+    let late = end + Duration::from_secs(10);
+    assert!(
+        store.dispatched(GATEWAY, id, on(Side::Decode, 0), late),
+        "decode-first parallel dispatch recovers an expired pair"
+    );
+    assert_eq!(booked(&store, &[p, d]), [1, 1]);
+    let sides = store.sides(GATEWAY, id).expect("on file again");
+    assert_eq!(sides.record.state, LeaseState::ISSUED);
+    assert_eq!(sides.record.dispatch_deadline, late + DISPATCH_TTL);
+    assert_eq!(
+        sides.decode.map(|side| side.state),
+        Some(LeaseState::Dispatched { at: late })
+    );
+
+    assert!(store.dispatched(GATEWAY, id, on(Side::Prefill, 0), late));
+    let sides = store.sides(GATEWAY, id).expect("both sides dispatched");
+    assert_eq!(sides.record.state, LeaseState::Dispatched { at: late });
+    assert_eq!(
+        sides.decode.map(|side| side.state),
+        Some(LeaseState::Dispatched { at: late })
+    );
+
+    assert!(store.completed(GATEWAY, id, &done(Side::Prefill)));
+    assert_eq!(booked(&store, &[p, d]), [0, 1]);
+    assert_eq!(store.live(GATEWAY), 1);
+
+    assert!(store.completed(GATEWAY, id, &done(Side::Decode)));
+    assert_eq!(booked(&store, &[p, d]), [0, 0]);
+    assert_eq!((store.live(GATEWAY), store.remembered().0), (0, 0));
+}
+
+#[test]
+fn a_pair_the_deadline_took_whole_is_filed_again_by_its_decodes_dispatch() {
+    decode_first_re_files_expired_pair(pair, [1, 1]);
+}
+
+#[test]
+fn a_chosen_decode_dispatch_files_an_expired_pair_ahead_of_its_waiting_prefill() {
+    decode_first_re_files_expired_pair(chosen_pair, [1, 0]);
+}
+
 #[cfg(feature = "controller")]
 #[test]
 fn a_pair_filed_again_says_its_first_decisions_word_of_the_canary() {
@@ -290,12 +345,12 @@ fn a_pair_filed_again_says_its_first_decisions_word_of_the_canary() {
     let (p, d) = (ready(&store, "http://p:1"), ready(&store, "http://d:1"));
     let t0 = Instant::now();
     MemoryStore::set_term(&store, 1);
-    let decided = |said: (bool, u64)| {
+    let decided = |said: (bool, u64, u32, bool)| {
         let (record, decode) = chosen_pair(0, p, &[d], t0);
         let lease = store.issue_decided_pair(record, decode, said, |_| ());
         lease.expect("minted under the store's term").id
     };
-    let (taken, left) = (decided((true, 7)), decided((false, 0)));
+    let (taken, left) = (decided((true, 7, 32, true)), decided((false, 0, 0, false)));
     let end = t0 + DISPATCH_TTL + Duration::from_secs(1);
     assert_eq!(store.expire(end).len(), 2, "each waited out its deadline");
     for id in [taken, left] {
@@ -303,9 +358,12 @@ fn a_pair_filed_again_says_its_first_decisions_word_of_the_canary() {
     }
     let says = |id: LeaseId| {
         let held = store.held_pair(GATEWAY, id);
-        held.map(|held| (held.canary, held.prefill_row))
+        held.map(|held| (held.canary, held.prefill_row, held.named))
     };
-    assert_eq!([says(taken), says(left)], [Ok((true, 7)), Ok((false, 0))]);
+    assert_eq!(
+        [says(taken), says(left)],
+        [Ok((true, 7, true)), Ok((false, 0, false))]
+    );
 }
 
 #[test]
@@ -572,7 +630,7 @@ fn a_side_of_a_lease_on_file_that_bears_no_mark_is_not_taken_up() {
     assert_eq!(store.remembered(), (1, 1));
 
     let (record, decode) = pair(0, p, &[d], second);
-    let minted = store.issue_decided_pair(record, decode, (false, 0), |_| ());
+    let minted = store.issue_decided_pair(record, decode, (false, 0, 0, false), |_| ());
     let minted = minted.expect("minted under the store's term");
     assert_eq!(minted.id, id, "the mint names the id filed first");
     let abandoned = ReleaseReason::Abandoned;

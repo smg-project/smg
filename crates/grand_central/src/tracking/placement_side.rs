@@ -18,7 +18,7 @@ use crate::engine::{
     decision_engine::{DecisionRefused, DecodeRefused},
     fingerprint,
     framework::admission::booked,
-    in_process::{GuardHold, InProcess},
+    in_process::{GuardHold, InFlightDrop, InProcess},
     view::WorkerId,
     PlaceRequest, Unplaced,
 };
@@ -173,10 +173,17 @@ impl Of {
         }
     }
 
+    fn reads_in_flight(&self) -> bool {
+        match self {
+            Self::Whole(_) => false,
+            Self::Shared(pair) => pair.lock().placement.reads_in_flight(),
+        }
+    }
+
     fn in_flight_target(&self) -> Option<(&'static InProcess, (WorkerId, u16), Option<u64>)> {
         match self {
             Self::Whole(placement) => placement.in_flight_target(),
-            Self::Shared(_) => None,
+            Self::Shared(pair) => pair.lock().placement.in_flight_target(),
         }
     }
 
@@ -184,6 +191,13 @@ impl Of {
     fn in_flight_booking_key(&self) -> Option<(&'static InProcess, booked::Key)> {
         match self {
             Self::Whole(placement) => placement.in_flight_booking_key(),
+            Self::Shared(pair) => pair.lock().placement.in_flight_booking_key(),
+        }
+    }
+
+    fn dispatch_deadline(&self) -> Option<Instant> {
+        match self {
+            Self::Whole(placement) => placement.dispatch_deadline(),
             Self::Shared(_) => None,
         }
     }
@@ -202,6 +216,10 @@ impl Drop for Told {
             return;
         };
         let mut end = self.reported.unwrap_or(End { at, outcome: None });
+        if self.tokens_in != 0 || self.tokens_out != 0 {
+            end.outcome
+                .get_or_insert_with(|| Outcome::reported(0, TransportClass::Cancelled));
+        }
         if let Some(outcome) = &mut end.outcome {
             outcome.tokens_in = outcome.tokens_in.saturating_add(self.tokens_in);
             outcome.tokens_out = outcome.tokens_out.saturating_add(self.tokens_out);
@@ -329,6 +347,16 @@ impl PlacementSide {
         }
     }
 
+    pub(super) fn reads_in_flight(&self) -> bool {
+        if self.side != Side::Prefill {
+            return false;
+        }
+        match &self.kept {
+            Kept::Own(of) => of.reads_in_flight(),
+            Kept::Told(told) => told.lock().of.reads_in_flight(),
+        }
+    }
+
     pub(super) fn recheck_in_flight_on_drop(&mut self) {
         self.recheck_in_flight = true;
     }
@@ -352,7 +380,7 @@ impl PlacementSide {
     pub(super) fn in_flight_target(
         &self,
     ) -> Option<(&'static InProcess, (WorkerId, u16), Option<u64>)> {
-        if self.side != Side::Single {
+        if !matches!(self.side, Side::Single | Side::Prefill) {
             return None;
         }
         match &self.kept {
@@ -361,14 +389,24 @@ impl PlacementSide {
         }
     }
 
-    /// [`Placement::in_flight_booking_key`], for an unsent single placement.
+    /// [`Placement::in_flight_booking_key`], for an unsent single or prefill placement.
     pub(super) fn in_flight_booking_key(&self) -> Option<(&'static InProcess, booked::Key)> {
-        if self.side != Side::Single {
+        if !matches!(self.side, Side::Single | Side::Prefill) {
             return None;
         }
         match &self.kept {
             Kept::Own(of) => of.in_flight_booking_key(),
             Kept::Told(told) => told.lock().of.in_flight_booking_key(),
+        }
+    }
+
+    pub(super) fn dispatch_deadline(&self) -> Option<Instant> {
+        if self.side != Side::Single {
+            return None;
+        }
+        match &self.kept {
+            Kept::Own(of) => of.dispatch_deadline(),
+            Kept::Told(told) => told.lock().of.dispatch_deadline(),
         }
     }
 
@@ -517,10 +555,22 @@ impl Drop for PlacementSide {
                 }
             }
             Kept::Own(Of::Shared(pair)) => {
-                let mut pair = pair.lock();
-                if pair.placement.owes_events() {
-                    let at = Instant::now();
-                    pair.ended(self.side, End { at, outcome: None });
+                let target = {
+                    let mut pair = pair.lock();
+                    let owes = pair.placement.owes_events();
+                    if owes {
+                        let at = Instant::now();
+                        pair.ended(self.side, End { at, outcome: None });
+                    }
+                    (self.side == Side::Prefill
+                        && self.recheck_in_flight
+                        && (!owes || pair.held_end.is_some())
+                        && pair.placement.reads_in_flight())
+                    .then(|| pair.placement.in_flight_target())
+                    .flatten()
+                };
+                if let Some((door, (worker, rank), _)) = target {
+                    InProcess::in_flight_guard_dropped(door, worker, rank);
                 }
             }
             Kept::Told(told) => {
@@ -530,9 +580,13 @@ impl Drop for PlacementSide {
                     if owes {
                         locked.dropped = Some(Instant::now());
                     }
+                    let prefill_live = self.side == Side::Prefill
+                        && self.recheck_in_flight
+                        && locked.of.reads_in_flight();
                     // `Told::drop` rejudges only where it says an end right here: something is owed
-                    // and no other handle holds `told`. Else rejudge live `sent.in_flight` now.
-                    (self.recheck_in_flight && (!owes || Arc::strong_count(told) > 1))
+                    // and no other handle holds `told`. A prefill can also defer its end for decode.
+                    (prefill_live
+                        || (self.recheck_in_flight && (!owes || Arc::strong_count(told) > 1)))
                         .then(|| locked.of.in_flight_target())
                         .flatten()
                 };
@@ -705,7 +759,29 @@ impl RequestEnd {
     #[inline(never)]
     pub fn kept_by_replica_of(guard: &WorkerLoadGuard) -> WorkerLoadGuard {
         let end = Self::of(guard);
-        let replica = guard.replicate();
+        let target = end
+            .0
+             .0
+            .as_ref()
+            .and_then(|told| {
+                let locked = told.lock();
+                matches!(locked.side, Side::Single | Side::Prefill)
+                    .then(|| locked.of.in_flight_target())
+                    .flatten()
+            })
+            .or_else(|| guard.kept_ref::<PlacementSide>()?.in_flight_target())
+            .or_else(|| guard.kept_ref::<GuardedSide>()?.side.in_flight_target());
+        let mut replica = guard.replicate();
+        if let Some((door, (worker, rank), lease)) = target {
+            let hook: Box<dyn GuardKept> =
+                match InProcess::replica_guard_added(door, worker, rank, lease) {
+                    Some(hold) => Box::new(hold),
+                    None => Box::new(InFlightDrop::new(door, worker, rank)),
+                };
+            replica = replica.keeping_with_release(hook);
+        } else if let Some(drop) = guard.kept_ref::<InFlightDrop>() {
+            replica = replica.keeping_with_release(Box::new(drop.replicate()));
+        }
         if end.0.is_empty() {
             replica
         } else {
@@ -716,7 +792,7 @@ impl RequestEnd {
 
 struct SharedState {
     end: RequestEnd,
-    ttft: RequestEnd,
+    facts: RequestEnd,
     open: usize,
 }
 
@@ -728,7 +804,7 @@ impl SharedEnd {
     /// `end` for the readers of one request's answers.
     pub fn among(end: RequestEnd) -> Arc<Self> {
         Arc::new(Self(Mutex::new(SharedState {
-            ttft: end.clone(),
+            facts: end.clone(),
             end,
             open: 0,
         })))
@@ -744,19 +820,19 @@ impl SharedEnd {
     /// One reader's part of the request's tokens, stated ahead of its own end
     /// ([`RequestEnd::add_tokens`]): added through the handle the readers still share.
     pub fn add_tokens(&self, tokens_in: u32, tokens_out: u32) {
-        self.0.lock().end.add_tokens(tokens_in, tokens_out);
+        self.0.lock().facts.add_tokens(tokens_in, tokens_out);
     }
 
     /// One reader's part of the request's cached tokens, stated ahead of its own end
     /// ([`RequestEnd::add_cached_tokens`]).
     pub fn add_cached_tokens(&self, tokens_cached: u32) {
-        self.0.lock().end.add_cached_tokens(tokens_cached);
+        self.0.lock().facts.add_cached_tokens(tokens_cached);
     }
 
     /// One reader's time to the request's first token, stated ahead of its own end
     /// ([`RequestEnd::state_ttft`]); the least time the readers state stands.
     pub fn state_ttft(&self, dispatched_at: Instant, read_at: Instant) {
-        self.0.lock().ttft.state_ttft(dispatched_at, read_at);
+        self.0.lock().facts.state_ttft(dispatched_at, read_at);
     }
 
     /// The request's own handle for the first failure and for the last good end, the empty one for
@@ -765,7 +841,7 @@ impl SharedEnd {
         let mut state = self.0.lock();
         state.open = state.open.saturating_sub(1);
         if state.open == 0 {
-            state.ttft = RequestEnd::default();
+            state.facts = RequestEnd::default();
         }
         if failed || state.open == 0 {
             std::mem::take(&mut state.end)

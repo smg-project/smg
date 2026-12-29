@@ -1076,16 +1076,22 @@ fn what_is_not_built_beside_a_pairs_plan_is_refused_by_its_path() {
     }
 }
 
-fn ruled(bindings: &str) -> PolicySpec {
+fn ruled(bindings: &str, issues: bool) -> PolicySpec {
     let mut document = document(bindings);
     document.view.headers = vec!["x-tier".to_owned()];
-    let rule = serde_json::from_str(r#"{"sticky_header":"x-tier"}"#).expect("a sessions rule");
+    document.view.routing_key = Some(RoutingKeySpec::of(vec![KeySourceSpec {
+        header: Some("x-tier".to_owned()),
+        ..KeySourceSpec::default()
+    }]));
+    let rule = serde_json::from_str(&format!(r#"{{"issue_session_id":{issues}}}"#))
+        .expect("a sessions rule");
     document.sessions.insert("sticky".to_owned(), rule);
     document
 }
 
 #[test]
 fn a_pairs_sessions_rule_beside_a_match_stands_under_a_host_that_keys_by_binding() {
+    #[cfg(feature = "in-process")]
     const ONE_KEY: &str = "a sessions key chosen by a fact of the request";
     const SESSIONS: &str = r#""sessions":"sticky""#;
     let stock = StageRegistry::builtin();
@@ -1095,34 +1101,44 @@ fn a_pairs_sessions_rule_beside_a_match_stands_under_a_host_that_keys_by_binding
         format!("{{{SIZED},{PAIR},{SESSIONS}}},{rest}"),
         format!(r#"{{{SIZED},{PAIR}}},{{"match":{{"model":"m"}},{PAIR},{SESSIONS}}}"#),
     ] {
-        let validated = ruled(&bindings).validate_in(&by_binding, &[]);
+        let validated = ruled(&bindings, false).validate_in(&stock, &[]);
         assert!(validated.is_ok(), "{bindings}: {:?}", validated.err());
-        assert_eq!(
-            ruled(&bindings).validate_in(&stock, &[]).err(),
-            Some(differs("bindings[1].sessions", ONE_KEY, 0)),
-            "{bindings}"
-        );
+        let validated = ruled(&bindings, false).validate_in(&by_binding, &[]);
+        assert!(validated.is_ok(), "{bindings}: {:?}", validated.err());
         #[cfg(feature = "in-process")]
         {
-            let placing = StageRegistry::builtin().asking_by_placing_calls();
-            let validated = ruled(&bindings).validate_in(&placing, &[]);
+            let issuing = StageRegistry::builtin().issuing_session_ids();
+            let issuing_by_binding = StageRegistry::builtin()
+                .issuing_session_ids()
+                .keying_by_binding();
+            let validated = ruled(&bindings, true).validate_in(&issuing_by_binding, &[]);
+            assert!(validated.is_ok(), "{bindings}: {:?}", validated.err());
+            assert_eq!(
+                ruled(&bindings, true).validate_in(&issuing, &[]).err(),
+                Some(differs("bindings[1].sessions", ONE_KEY, 0)),
+                "{bindings}"
+            );
+            let placing = StageRegistry::builtin()
+                .asking_by_placing_calls()
+                .issuing_session_ids();
+            let validated = ruled(&bindings, true).validate_in(&placing, &[]);
             assert!(validated.is_ok(), "{bindings}: {:?}", validated.err());
         }
     }
     let both =
         format!(r#"{{{SIZED},{PAIR},{SESSIONS}}},{{"match":{{"model":"m"}},{PAIR},{SESSIONS}}}"#);
-    let validated = ruled(&both).validate_in(&stock, &[]);
+    let validated = ruled(&both, false).validate_in(&stock, &[]);
     assert!(validated.is_ok(), "{:?}", validated.err());
     let single = format!(
         r#"{{{SIZED},{PAIR}}},{rest},{{"match":{{"model":"other"}},"profile":"first",{SESSIONS}}}"#
     );
     for catalog in [&stock, &by_binding] {
-        let validated = ruled(&single).validate_in(catalog, &[]);
+        let validated = ruled(&single, false).validate_in(catalog, &[]);
         assert!(validated.is_ok(), "{:?}", validated.err());
     }
     let plain = format!(r#"{{"match":{{"model":"m"}},{PAIR},{SESSIONS}}}"#);
     for catalog in [&stock, &by_binding] {
-        let validated = ruled(&plain).validate_in(catalog, &[]);
+        let validated = ruled(&plain, false).validate_in(catalog, &[]);
         assert!(validated.is_ok(), "{:?}", validated.err());
     }
 }
@@ -1161,7 +1177,7 @@ fn a_decode_decided_again_answers_alike_under_each_of_a_models_pair_bindings() {
 fn a_decode_decided_again_runs_under_the_sessions_rule_of_its_requests_binding() {
     let text = r#"{"apiVersion":"smg.policy/v1","profiles":{
         "loaded":{"filter":["healthy"],"score":["least-requests"],"pick":"best"}},
-        "sessions":{"sticky":{"sticky_header":"x-tier"}},
+        "sessions":{"sticky":{}},
         "bindings":[
         {"match":{"model":"m","prompt_tokens":{"min":4096}},"plan":"pd-pair",
          "profile":{"prefill":"loaded","decode":"loaded"}},
@@ -1170,6 +1186,10 @@ fn a_decode_decided_again_runs_under_the_sessions_rule_of_its_requests_binding()
          "sessions":"sticky"}]}"#;
     let mut document: PolicySpec = serde_json::from_str(text).expect("a well-formed document");
     document.view.headers = vec!["x-tier".to_owned()];
+    document.view.routing_key = Some(RoutingKeySpec::of(vec![KeySourceSpec {
+        header: Some("x-tier".to_owned()),
+        ..KeySourceSpec::default()
+    }]));
     let by_binding = StageRegistry::builtin().keying_by_binding();
     let engine = document.validate_in(&by_binding, &[]);
     let engine = engine.expect("the document validates");
@@ -1243,12 +1263,12 @@ fn a_decode_decided_again_runs_under_the_sessions_rule_of_its_requests_binding()
 
 #[test]
 fn a_pair_takes_the_views_key_and_its_sides_shadows_beside_a_match() {
-    const HELD: &str = "a pair's side whose shadow reads who holds a prompt in a document that matches by a fact of the request";
-    const RINGED: &str = "a pair's side whose shadow reads a hash ring in a document that matches by a fact of the request";
+    const HELD: &str = "a pair's side whose compare profile reads who holds a prompt in a document that matches by a fact of the request";
+    const RINGED: &str = "a pair's side whose compare profile reads a hash ring in a document that matches by a fact of the request";
     const KEY: &str = r#"{"sources":[{"rid":true}]}"#;
     const NUMBERED: &str =
         r#"{"sources":[{"rid":true},{"header":"x-smg-target-worker","target":true}]}"#;
-    const SHADOW: &str = r#""shadow":{"prefill":"first"}"#;
+    const SHADOW: &str = r#""compare":{"prefill":"first"}"#;
     let stock = StageRegistry::builtin();
     let by_binding = StageRegistry::builtin().keying_by_binding();
     let on_each = |stated: &str| {
@@ -1275,10 +1295,10 @@ fn a_pair_takes_the_views_key_and_its_sides_shadows_beside_a_match() {
     let reads = [("cache_aware", HELD), ("consistent_hashing", RINGED)];
     for side in ["prefill", "decode"] {
         for (preset, what) in reads {
-            let shadow = format!(r#""shadow":{{"{side}":"reads"}}"#);
+            let shadow = format!(r#""compare":{{"{side}":"reads"}}"#);
             for (at, bindings) in on_each(&shadow).iter().enumerate() {
                 let document = with_presets(bindings, &[("reads", preset)]);
-                let path = format!("bindings[{at}].shadow.{side}");
+                let path = format!("bindings[{at}].compare.{side}");
                 for catalog in [&stock, &by_binding] {
                     let lacks = lacks_in(&document, catalog);
                     assert_eq!(lacks, Some((path.clone(), what)), "{bindings}");
@@ -1300,7 +1320,7 @@ fn a_pair_takes_the_views_key_and_its_sides_shadows_beside_a_match() {
 #[cfg(feature = "in-process")]
 #[test]
 fn a_pairs_shadow_word_is_its_requests_bindings() {
-    const SHADOW: &str = r#""shadow":{"prefill":"first","decode":"first"}"#;
+    const SHADOW: &str = r#""compare":{"prefill":"first","decode":"first"}"#;
     // A prompt of 1,000 tokens matches neither binding.
     const SHORT: &str = r#""match":{"model":"m","prompt_tokens":{"max":99}}"#;
     let mut scratch = Scratch::new();

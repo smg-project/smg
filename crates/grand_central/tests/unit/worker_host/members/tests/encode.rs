@@ -99,6 +99,8 @@ fn the_encode_columns_are_by_the_lent_lists_places_under_the_stores_rule() {
     }
     let generation = replica.generation();
     assert_eq!(generation.members().len(), 9, "the worker with no row too");
+    let unstated_before = replica.objects.unstated();
+    assert!(unstated_before >= 1);
     let columns = replica.objects.encode_columns(&generation);
 
     let references = EncoderFacts {
@@ -113,7 +115,7 @@ fn the_encode_columns_are_by_the_lent_lists_places_under_the_stores_rule() {
 
     let again = replica.objects.encode_columns(&generation);
     assert!(ptr::eq(again, columns), "derived once");
-    assert_eq!(replica.objects.unstated(), 1, "the lists were cut once");
+    assert_eq!(replica.objects.unstated(), unstated_before, "no cut on ask");
 }
 
 #[test]

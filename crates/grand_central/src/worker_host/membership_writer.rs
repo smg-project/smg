@@ -8,12 +8,21 @@
 
 use std::{mem, slice, sync::Arc};
 
+#[cfg(feature = "discovery")]
+use smg_service_discovery::DISCOVERY_ID_LABEL;
+#[cfg(feature = "discovery")]
+use smg_worker::{
+    identity::endpoint::{endpoint_key, EndpointKey},
+    labels::DISCOVERY_PROVIDER_LABEL,
+};
 use smg_worker::{
     identity::{basic::Worker, builder::rank_url},
     settings::UnhealthyRemovalScope,
 };
 
 use super::object::KV_ENGINE_ID_LABEL;
+#[cfg(feature = "discovery")]
+use super::DISCOVERY;
 use crate::{
     engine::{
         view::{Phase, Role, WireModes, WorkerId},
@@ -161,7 +170,12 @@ pub(crate) trait Turn {
 
     fn rows_of(&self, engine: &str) -> Vec<WorkerRow>;
 
-    /// `None` where another writer moved the row, or where the log left the term ahead of the row's
+    #[cfg(feature = "discovery")]
+    fn discovery_rows_at(&self, _endpoint: &EndpointKey) -> Vec<WorkerRow> {
+        Vec::new()
+    }
+
+    /// `None` where another writer moved the row, or where the turn's lead ended ahead of the row's
     /// event; the routine then asks [`Self::check_term`].
     fn upsert(&self, facts: WorkerFacts, maker: Registrant) -> Option<MembershipChange>;
 
@@ -169,7 +183,7 @@ pub(crate) trait Turn {
 
     fn connect(&self, id: WorkerId, revision: u64);
 
-    /// Returns `false` where another writer moved the row, or the log left the turn's term ahead of
+    /// Returns `false` where another writer moved the row, or the turn's lead ended ahead of
     /// the status's event.
     fn drain(&self, id: WorkerId, revision: u64) -> bool;
 
@@ -198,7 +212,7 @@ fn asks_events(facts: &WorkerFacts, engine: &Engine) -> bool {
             .is_some_and(|model| engine.needs_for(model, phase_of(facts.role)).events)
 }
 
-const fn phase_of(role: Role) -> Phase {
+pub(super) const fn phase_of(role: Role) -> Phase {
     match role {
         Role::Single => Phase::Single,
         Role::Prefill => Phase::Prefill,
@@ -456,6 +470,18 @@ pub(crate) fn lay_ready(
         .into_iter()
         .filter(|row| ready.iter().all(|(facts, _)| facts.key != row.facts.key))
         .collect();
+    #[cfg(feature = "discovery")]
+    if !adds && matches!(maker, Registrant::Provider(by) if by.provider() == DISCOVERY) {
+        if let (Some(id), Ok(key)) = (first.labels.get(DISCOVERY_ID_LABEL), endpoint_key(engine)) {
+            let provider = first.labels.get(DISCOVERY_PROVIDER_LABEL);
+            left.extend(turn.discovery_rows_at(&key).into_iter().filter(|row| {
+                row.facts.engine != engine
+                    && row.maker == *maker
+                    && row.facts.labels.get(DISCOVERY_ID_LABEL) == Some(id)
+                    && row.facts.labels.get(DISCOVERY_PROVIDER_LABEL) == provider
+            }));
+        }
+    }
     left.sort_by_key(|row| row.facts.dp_rank);
     for row in &left {
         if adds {

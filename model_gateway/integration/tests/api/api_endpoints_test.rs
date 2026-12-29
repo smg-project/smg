@@ -2752,3 +2752,871 @@ mod validated_body_tests {
         ctx.shutdown().await;
     }
 }
+
+#[cfg(test)]
+mod openapi_admin_schema_tests {
+    use std::{collections::BTreeSet, convert::Infallible};
+
+    use axum::{
+        body::Body,
+        extract::Request,
+        http::{
+            header::{CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE},
+            StatusCode,
+        },
+        response::IntoResponse,
+    };
+    use bytes::Bytes;
+    use futures_util::stream;
+    use serde_json::Value;
+    use smg::config::RouterConfig;
+    use smg_worker::worker::{FlushCacheResult, ProfileResult};
+    use tower::ServiceExt;
+
+    use crate::common::AppTestContext;
+
+    const SUPPORTED_SCHEMA_KEYS: &[&str] = &[
+        "$ref",
+        "oneOf",
+        "type",
+        "enum",
+        "minimum",
+        "required",
+        "properties",
+        "additionalProperties",
+        "items",
+        "prefixItems",
+        "minItems",
+        "maxItems",
+        "description",
+        "title",
+    ];
+
+    const SUPPORTED_SCHEMA_TYPES: &[&str] = &[
+        "object", "array", "string", "integer", "number", "boolean", "null",
+    ];
+
+    fn check_schema_supported(
+        doc: &Value,
+        schema: &Value,
+        at: &str,
+        seen_refs: &mut BTreeSet<String>,
+    ) -> Result<(), String> {
+        let schema_obj = schema
+            .as_object()
+            .ok_or_else(|| format!("{at}: expected schema object, got {schema}"))?;
+        for key in schema_obj.keys() {
+            if !SUPPORTED_SCHEMA_KEYS.contains(&key.as_str()) {
+                return Err(format!("{at}: unsupported schema keyword `{key}`"));
+            }
+        }
+        if let Some(reference) = schema_obj.get("$ref") {
+            for key in schema_obj.keys() {
+                if !matches!(key.as_str(), "$ref" | "description" | "title") {
+                    return Err(format!("{at}: unsupported $ref sibling keyword `{key}`"));
+                }
+            }
+            let reference = reference
+                .as_str()
+                .ok_or_else(|| format!("{at}: non-string $ref {reference}"))?;
+            let name = reference
+                .strip_prefix("#/components/schemas/")
+                .ok_or_else(|| format!("{at}: unsupported $ref {reference}"))?;
+            let target = doc["components"]["schemas"]
+                .get(name)
+                .ok_or_else(|| format!("{at}: unresolved $ref {reference}"))?;
+            if seen_refs.insert(reference.to_string()) {
+                check_schema_supported(doc, target, at, seen_refs)?;
+            }
+            return Ok(());
+        }
+        if let Some(expected_type) = schema_obj.get("type") {
+            let valid = match expected_type {
+                Value::String(kind) => SUPPORTED_SCHEMA_TYPES.contains(&kind.as_str()),
+                Value::Array(kinds) => {
+                    !kinds.is_empty()
+                        && kinds.iter().all(|kind| {
+                            kind.as_str()
+                                .is_some_and(|name| SUPPORTED_SCHEMA_TYPES.contains(&name))
+                        })
+                }
+                _ => false,
+            };
+            if !valid {
+                return Err(format!("{at}: unsupported schema type {expected_type}"));
+            }
+        }
+        if let Some(additional) = schema_obj.get("additionalProperties") {
+            if !additional.is_boolean() {
+                return Err(format!(
+                    "{at}: unsupported non-boolean additionalProperties {additional}"
+                ));
+            }
+        }
+        if let Some(branches) = schema_obj.get("oneOf") {
+            let branches = branches
+                .as_array()
+                .ok_or_else(|| format!("{at}: non-array oneOf {branches}"))?;
+            for (idx, branch) in branches.iter().enumerate() {
+                check_schema_supported(doc, branch, &format!("{at}.oneOf[{idx}]"), seen_refs)?;
+            }
+        }
+        if let Some(props) = schema_obj.get("properties") {
+            let props = props
+                .as_object()
+                .ok_or_else(|| format!("{at}: non-object properties {props}"))?;
+            for (key, prop_schema) in props {
+                check_schema_supported(doc, prop_schema, &format!("{at}.{key}"), seen_refs)?;
+            }
+        }
+        if let Some(prefix) = schema_obj.get("prefixItems") {
+            let prefix = prefix
+                .as_array()
+                .ok_or_else(|| format!("{at}: non-array prefixItems {prefix}"))?;
+            for (idx, item_schema) in prefix.iter().enumerate() {
+                check_schema_supported(doc, item_schema, &format!("{at}[{idx}]"), seen_refs)?;
+            }
+        }
+        if let Some(item_schema) = schema_obj.get("items") {
+            check_schema_supported(doc, item_schema, &format!("{at}[]"), seen_refs)?;
+        }
+        Ok(())
+    }
+
+    fn validate_against_schema(
+        doc: &Value,
+        schema: &Value,
+        instance: &Value,
+        at: &str,
+    ) -> Result<(), String> {
+        let mut seen_refs = BTreeSet::new();
+        check_schema_supported(doc, schema, at, &mut seen_refs)?;
+        validate_against_schema_inner(doc, schema, instance, at)
+    }
+
+    fn validate_against_schema_inner(
+        doc: &Value,
+        schema: &Value,
+        instance: &Value,
+        at: &str,
+    ) -> Result<(), String> {
+        if let Some(name) = schema
+            .get("$ref")
+            .and_then(Value::as_str)
+            .and_then(|reference| reference.strip_prefix("#/components/schemas/"))
+        {
+            if let Some(target) = doc["components"]["schemas"].get(name) {
+                return validate_against_schema_inner(doc, target, instance, at);
+            }
+        }
+
+        if let Some(branches) = schema.get("oneOf").and_then(Value::as_array) {
+            let mut matches = 0usize;
+            let mut errors = Vec::new();
+            for (idx, branch) in branches.iter().enumerate() {
+                match validate_against_schema_inner(
+                    doc,
+                    branch,
+                    instance,
+                    &format!("{at}.oneOf[{idx}]"),
+                ) {
+                    Ok(()) => matches += 1,
+                    Err(err) => errors.push(err),
+                }
+            }
+            if matches != 1 {
+                return Err(format!(
+                    "{at}: expected exactly 1 oneOf branch to match, got {matches} ({})",
+                    errors.join("; ")
+                ));
+            }
+        }
+
+        if let Some(expected_type) = schema.get("type") {
+            let allowed: Vec<&str> = match expected_type {
+                Value::String(kind) => vec![kind.as_str()],
+                Value::Array(kinds) => kinds.iter().filter_map(Value::as_str).collect(),
+                _ => Vec::new(),
+            };
+            let matched = allowed.iter().any(|kind| match *kind {
+                "object" => instance.is_object(),
+                "array" => instance.is_array(),
+                "string" => instance.is_string(),
+                "integer" => instance.is_i64() || instance.is_u64(),
+                "number" => instance.is_number(),
+                "boolean" => instance.is_boolean(),
+                "null" => instance.is_null(),
+                _ => false,
+            });
+            if !matched {
+                return Err(format!(
+                    "{at}: expected type {expected_type}, got {instance}"
+                ));
+            }
+        }
+
+        if let Some(allowed) = schema.get("enum").and_then(Value::as_array) {
+            if !allowed.contains(instance) {
+                return Err(format!(
+                    "{at}: value {instance} not in enum {}",
+                    Value::Array(allowed.clone())
+                ));
+            }
+        }
+
+        if let Some(minimum) = schema.get("minimum").and_then(Value::as_f64) {
+            if let Some(actual) = instance.as_f64() {
+                if actual < minimum {
+                    return Err(format!("{at}: value {actual} is below minimum {minimum}"));
+                }
+            }
+        }
+
+        if let Some(obj) = instance.as_object() {
+            if let Some(required) = schema.get("required").and_then(Value::as_array) {
+                for field in required.iter().filter_map(Value::as_str) {
+                    if !obj.contains_key(field) {
+                        return Err(format!("{at}: missing required property `{field}`"));
+                    }
+                }
+            }
+            let properties = schema.get("properties").and_then(Value::as_object);
+            if schema.get("additionalProperties") == Some(&Value::Bool(false)) {
+                for key in obj.keys() {
+                    if !properties.is_some_and(|props| props.contains_key(key)) {
+                        return Err(format!("{at}: unexpected property `{key}`"));
+                    }
+                }
+            }
+            if let Some(props) = properties {
+                for (key, value) in obj {
+                    if let Some(prop_schema) = props.get(key) {
+                        validate_against_schema_inner(
+                            doc,
+                            prop_schema,
+                            value,
+                            &format!("{at}.{key}"),
+                        )?;
+                    }
+                }
+            }
+        }
+
+        if let Some(arr) = instance.as_array() {
+            if let Some(min_items) = schema.get("minItems").and_then(Value::as_u64) {
+                if (arr.len() as u64) < min_items {
+                    return Err(format!(
+                        "{at}: array length {} is below minItems {min_items}",
+                        arr.len()
+                    ));
+                }
+            }
+            if let Some(max_items) = schema.get("maxItems").and_then(Value::as_u64) {
+                if (arr.len() as u64) > max_items {
+                    return Err(format!(
+                        "{at}: array length {} exceeds maxItems {max_items}",
+                        arr.len()
+                    ));
+                }
+            }
+            if let Some(prefix) = schema.get("prefixItems").and_then(Value::as_array) {
+                for (idx, item_schema) in prefix.iter().enumerate() {
+                    if let Some(item) = arr.get(idx) {
+                        validate_against_schema_inner(
+                            doc,
+                            item_schema,
+                            item,
+                            &format!("{at}[{idx}]"),
+                        )?;
+                    }
+                }
+            }
+            if let Some(item_schema) = schema.get("items") {
+                for (idx, item) in arr.iter().enumerate() {
+                    validate_against_schema_inner(doc, item_schema, item, &format!("{at}[{idx}]"))?;
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    async fn read_wire_response(
+        response: axum::response::Response,
+    ) -> Result<(StatusCode, Value), String> {
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+            .await
+            .map_err(|err| format!("failed to read body: {err}"))?;
+        let body = serde_json::from_slice(&bytes)
+            .map_err(|err| format!("failed to parse JSON body: {err}"))?;
+        Ok((status, body))
+    }
+
+    fn check_route_response(
+        doc: &Value,
+        path: &str,
+        status: StatusCode,
+        body: &Value,
+        case: &str,
+    ) -> Result<(), String> {
+        let status_key = status.as_u16().to_string();
+        let responses = &doc["paths"][path]["post"]["responses"];
+        let schema = responses
+            .get(&status_key)
+            .and_then(|resp| resp["content"]["application/json"].get("schema"))
+            .filter(|schema| schema.is_object())
+            .ok_or_else(|| {
+                format!("{case}: POST {path} missing application/json schema for {status_key}")
+            })?;
+        validate_against_schema(doc, schema, body, &format!("{case} ({path} {status_key})"))
+    }
+
+    #[tokio::test]
+    async fn flush_cache_and_profile_wire_responses_match_openapi_schemas() {
+        let doc = serde_json::to_value(openapi_gen::document().expect("openapi doc"))
+            .expect("serialize openapi doc");
+
+        let flush_cases = [
+            (
+                "flush 200 all ok",
+                StatusCode::OK,
+                FlushCacheResult {
+                    successful: vec!["http://***@w1:8000".to_string()],
+                    failed: vec![],
+                    total_workers: 2,
+                    http_workers: 1,
+                    grpc_workers: 0,
+                    zmq_workers: 1,
+                    message: "Successfully flushed cache on all 1 workers".to_string(),
+                },
+            ),
+            (
+                "flush 200 no workers",
+                StatusCode::OK,
+                FlushCacheResult {
+                    successful: vec![],
+                    failed: vec![],
+                    total_workers: 0,
+                    http_workers: 0,
+                    grpc_workers: 0,
+                    zmq_workers: 0,
+                    message: "No workers available for cache flush".to_string(),
+                },
+            ),
+            (
+                "flush 206 partial",
+                StatusCode::PARTIAL_CONTENT,
+                FlushCacheResult {
+                    successful: vec!["http://***@w1:8000".to_string()],
+                    failed: vec![("http://***@w2:8000".to_string(), "timeout".to_string())],
+                    total_workers: 2,
+                    http_workers: 2,
+                    grpc_workers: 0,
+                    zmq_workers: 0,
+                    message: "Cache flush: 1 succeeded, 1 failed".to_string(),
+                },
+            ),
+            (
+                "flush 206 all failed",
+                StatusCode::PARTIAL_CONTENT,
+                FlushCacheResult {
+                    successful: vec![],
+                    failed: vec![("http://***@w2:8000".to_string(), "refused".to_string())],
+                    total_workers: 1,
+                    http_workers: 1,
+                    grpc_workers: 0,
+                    zmq_workers: 0,
+                    message: "Cache flush: 0 succeeded, 1 failed".to_string(),
+                },
+            ),
+        ];
+
+        for (case, expected_status, result) in flush_cases {
+            let (status, body) = read_wire_response(result.into_response())
+                .await
+                .expect("flush wire response");
+            assert_eq!(status, expected_status, "{case}: {body}");
+            check_route_response(&doc, "/flush_cache", status, &body, case)
+                .unwrap_or_else(|err| panic!("{err}; body={body}"));
+        }
+
+        let flush_500_cases = [
+            (
+                "flush 500 cleanup panic all ok",
+                FlushCacheResult {
+                    successful: vec!["http://***@w1:8000".to_string()],
+                    failed: vec![],
+                    total_workers: 1,
+                    http_workers: 1,
+                    grpc_workers: 0,
+                    zmq_workers: 0,
+                    message: "Successfully flushed cache on all 1 workers".to_string(),
+                },
+            ),
+            (
+                "flush 500 cleanup panic partial",
+                FlushCacheResult {
+                    successful: vec!["http://***@w1:8000".to_string()],
+                    failed: vec![("http://***@w2:8000".to_string(), "timeout".to_string())],
+                    total_workers: 2,
+                    http_workers: 2,
+                    grpc_workers: 0,
+                    zmq_workers: 0,
+                    message: "Cache flush: 1 succeeded, 1 failed".to_string(),
+                },
+            ),
+        ];
+
+        for (case, result) in flush_500_cases {
+            let panicked = tokio::task::spawn_blocking(|| panic!("simulated cleanup panic"));
+            let response = smg::server::finish_flush_cache_for_test(result, Some(panicked)).await;
+            let (status, body) = read_wire_response(response)
+                .await
+                .expect("flush 500 wire response");
+            assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{case}: {body}");
+            check_route_response(&doc, "/flush_cache", status, &body, case)
+                .unwrap_or_else(|err| panic!("{err}; body={body}"));
+        }
+
+        let profile_cases = [
+            (
+                "profile 200 all ok",
+                StatusCode::OK,
+                ProfileResult {
+                    successful: vec!["http://w1:8000".to_string()],
+                    failed: vec![],
+                    total_workers: 1,
+                    message: "Successfully started profiling on all 1 workers".to_string(),
+                },
+            ),
+            (
+                "profile 206 partial",
+                StatusCode::PARTIAL_CONTENT,
+                ProfileResult {
+                    successful: vec!["http://w1:8000".to_string()],
+                    failed: vec![("http://w2:8000".to_string(), "timeout".to_string())],
+                    total_workers: 2,
+                    message: "Profile start: 1 succeeded, 1 failed".to_string(),
+                },
+            ),
+            (
+                "profile 206 all failed",
+                StatusCode::PARTIAL_CONTENT,
+                ProfileResult {
+                    successful: vec![],
+                    failed: vec![("http://w2:8000".to_string(), "refused".to_string())],
+                    total_workers: 1,
+                    message: "Profile start: 0 succeeded, 1 failed".to_string(),
+                },
+            ),
+            (
+                "profile 404 no workers",
+                StatusCode::NOT_FOUND,
+                ProfileResult {
+                    successful: vec![],
+                    failed: vec![],
+                    total_workers: 0,
+                    message: "No workers available for profiling".to_string(),
+                },
+            ),
+        ];
+
+        for (case, expected_status, result) in profile_cases {
+            let (status, body) = read_wire_response(result.into_response())
+                .await
+                .expect("profile wire response");
+            assert_eq!(status, expected_status, "{case}: {body}");
+            for path in ["/start_profile", "/stop_profile"] {
+                check_route_response(&doc, path, status, &body, case)
+                    .unwrap_or_else(|err| panic!("{err}; body={body}"));
+            }
+        }
+
+        let mut config = RouterConfig::builder()
+            .regular_mode(vec![])
+            .round_robin_policy()
+            .host("127.0.0.1")
+            .port(4399)
+            .max_payload_size(64)
+            .request_timeout_secs(60)
+            .worker_startup_timeout_secs(5)
+            .worker_startup_check_interval_secs(1)
+            .max_concurrent_requests(64)
+            .queue_timeout_secs(60)
+            .build_unchecked();
+        config.health_check.disable_health_check = true;
+        let ctx = AppTestContext::new_with_config(config, vec![]).await;
+        let app = ctx.create_app();
+        for path in ["/start_profile", "/stop_profile"] {
+            let malformed = Request::builder()
+                .method("POST")
+                .uri(path)
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from("{not json"))
+                .expect("malformed profile request");
+            let (status, body) =
+                read_wire_response(app.clone().oneshot(malformed).await.expect("400"))
+                    .await
+                    .expect("400 body");
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{path}: {body}");
+            check_route_response(&doc, path, status, &body, "profile 400 refusal")
+                .unwrap_or_else(|err| panic!("{err}; body={body}"));
+
+            let bad_encoding = Request::builder()
+                .method("POST")
+                .uri(path)
+                .header(CONTENT_TYPE, "application/json")
+                .header(CONTENT_ENCODING, "br")
+                .body(Body::from("{}"))
+                .expect("unsupported encoding profile request");
+            let (status, body) =
+                read_wire_response(app.clone().oneshot(bad_encoding).await.expect("415"))
+                    .await
+                    .expect("415 body");
+            assert_eq!(status, StatusCode::UNSUPPORTED_MEDIA_TYPE, "{path}: {body}");
+            check_route_response(&doc, path, status, &body, "profile 415 refusal")
+                .unwrap_or_else(|err| panic!("{err}; body={body}"));
+
+            let declared_too_large = Request::builder()
+                .method("POST")
+                .uri(path)
+                .header(CONTENT_TYPE, "application/json")
+                .header(CONTENT_LENGTH, "128")
+                .body(Body::from(" ".repeat(128)))
+                .expect("declared oversized profile request");
+            let (status, body) = read_wire_response(
+                app.clone()
+                    .oneshot(declared_too_large)
+                    .await
+                    .expect("413 edge"),
+            )
+            .await
+            .expect("413 edge body");
+            assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE, "{path}: {body}");
+            assert!(
+                body["error"].is_object(),
+                "{path} edge 413 should use ErrorResponse: {body}"
+            );
+            check_route_response(&doc, path, status, &body, "profile 413 declared")
+                .unwrap_or_else(|err| panic!("{err}; body={body}"));
+
+            let frames: Vec<Result<Bytes, Infallible>> = vec![
+                Ok(Bytes::from(vec![b' '; 40])),
+                Ok(Bytes::from(vec![b' '; 40])),
+            ];
+            let streamed_too_large = Request::builder()
+                .method("POST")
+                .uri(path)
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from_stream(stream::iter(frames)))
+                .expect("streamed oversized profile request");
+            let (status, body) = read_wire_response(
+                app.clone()
+                    .oneshot(streamed_too_large)
+                    .await
+                    .expect("413 worker"),
+            )
+            .await
+            .expect("413 worker body");
+            assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE, "{path}: {body}");
+            assert!(
+                body["error"].is_string(),
+                "{path} streamed 413 should use WorkerErrorResponse: {body}"
+            );
+            check_route_response(&doc, path, status, &body, "profile 413 streamed")
+                .unwrap_or_else(|err| panic!("{err}; body={body}"));
+        }
+        ctx.shutdown().await;
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test stub servers live for the duration of the test process"
+    )]
+    async fn profile_routes_redact_worker_urls_in_206_responses_and_match_openapi_schemas() {
+        use std::{sync::Arc, time::Duration};
+
+        use axum::{routing::post, Router};
+        use openai_protocol::{
+            model_card::ModelCard,
+            worker::{ConnectionMode, HealthCheckConfig},
+        };
+        use smg::routers::grpc::backend_client::BasicWorkerBuilder;
+        use smg_worker::identity::basic::WorkerType;
+        use tokio::sync::watch;
+
+        async fn spawn_profile_stub(status: StatusCode) -> String {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let app = Router::new()
+                .route("/start_profile", post(move || async move { status }))
+                .route("/stop_profile", post(move || async move { status }));
+            tokio::spawn(async move {
+                let _ = axum::serve(listener, app).await;
+            });
+            format!("http://{addr}")
+        }
+
+        let doc = serde_json::to_value(openapi_gen::document().expect("openapi doc"))
+            .expect("serialize openapi doc");
+        let ok_base = spawn_profile_stub(StatusCode::OK).await;
+        let fail_base = spawn_profile_stub(StatusCode::INTERNAL_SERVER_ERROR).await;
+        let ok_addr = ok_base.strip_prefix("http://").unwrap();
+        let fail_addr = fail_base.strip_prefix("http://").unwrap();
+        let ok_url = format!("http://user:oksecret@{ok_addr}?token=qok");
+        let fail_url = format!("http://admin:failsecret@{fail_addr}?token=qfail");
+
+        let mut config = RouterConfig::builder()
+            .regular_mode(vec![])
+            .round_robin_policy()
+            .host("127.0.0.1")
+            .port(4398)
+            .request_timeout_secs(60)
+            .worker_startup_timeout_secs(5)
+            .worker_startup_check_interval_secs(1)
+            .max_concurrent_requests(64)
+            .queue_timeout_secs(60)
+            .build_unchecked();
+        config.health_check.disable_health_check = true;
+        let ctx = AppTestContext::new_with_config(config, vec![]).await;
+        for url in [&ok_url, &fail_url] {
+            let worker = Arc::new(
+                BasicWorkerBuilder::new(url)
+                    .model(ModelCard::new("llama"))
+                    .worker_type(WorkerType::Regular)
+                    .connection_mode(ConnectionMode::Http)
+                    .health_config(HealthCheckConfig {
+                        disable_health_check: true,
+                        ..Default::default()
+                    })
+                    .build(),
+            );
+            ctx.app_context.worker_registry.register(worker).unwrap();
+        }
+        let app = ctx.create_app();
+
+        for path in ["/start_profile", "/stop_profile"] {
+            let req = Request::builder()
+                .method("POST")
+                .uri(path)
+                .body(Body::empty())
+                .expect("profile request");
+            let resp = app.clone().oneshot(req).await.expect("206 response");
+            assert_eq!(resp.status(), StatusCode::PARTIAL_CONTENT, "{path}");
+            let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20)
+                .await
+                .expect("body bytes");
+            let raw_text = String::from_utf8(bytes.to_vec()).expect("utf8");
+            for secret in ["user:", "oksecret", "qok", "admin:", "failsecret", "qfail"] {
+                assert!(
+                    !raw_text.contains(secret),
+                    "{path} 206 leaked `{secret}`: {raw_text}"
+                );
+            }
+            let body: Value = serde_json::from_str(&raw_text).expect("json body");
+            assert_eq!(
+                body["successful"],
+                serde_json::json!([format!("http://***@{ok_addr}")]),
+                "{path}"
+            );
+            assert_eq!(
+                body["failed"][0]["worker"],
+                serde_json::json!(format!("http://***@{fail_addr}")),
+                "{path}"
+            );
+            check_route_response(&doc, path, StatusCode::PARTIAL_CONTENT, &body, path)
+                .unwrap_or_else(|err| panic!("{err}; body={body}"));
+
+            let targeted = Request::builder()
+                .method("POST")
+                .uri(path)
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({ "url": fail_url }).to_string(),
+                ))
+                .expect("targeted profile request");
+            let resp = app.clone().oneshot(targeted).await.expect("targeted 206");
+            assert_eq!(
+                resp.status(),
+                StatusCode::PARTIAL_CONTENT,
+                "{path} targeted"
+            );
+            let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20)
+                .await
+                .expect("body bytes");
+            let raw_text = String::from_utf8(bytes.to_vec()).expect("utf8");
+            for secret in ["admin:", "failsecret", "qfail"] {
+                assert!(
+                    !raw_text.contains(secret),
+                    "{path} targeted 206 leaked `{secret}`: {raw_text}"
+                );
+            }
+            let body: Value = serde_json::from_str(&raw_text).expect("json body");
+            assert_eq!(body["successful"], serde_json::json!([]), "{path} targeted");
+            assert_eq!(
+                body["failed"][0]["worker"],
+                serde_json::json!(format!("http://***@{fail_addr}")),
+                "{path} targeted"
+            );
+            check_route_response(&doc, path, StatusCode::PARTIAL_CONTENT, &body, "targeted")
+                .unwrap_or_else(|err| panic!("{err}; body={body}"));
+
+            let missing = Request::builder()
+                .method("POST")
+                .uri(path)
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({ "url": "http://user:misssecret@missing:8000?token=qmiss" })
+                        .to_string(),
+                ))
+                .expect("missing profile request");
+            let resp = app.clone().oneshot(missing).await.expect("missing 404");
+            assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{path} missing");
+            let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20)
+                .await
+                .expect("body bytes");
+            let raw_text = String::from_utf8(bytes.to_vec()).expect("utf8");
+            for secret in ["misssecret", "qmiss"] {
+                assert!(
+                    !raw_text.contains(secret),
+                    "{path} 404 leaked `{secret}`: {raw_text}"
+                );
+            }
+            let body: Value = serde_json::from_str(&raw_text).expect("json body");
+            check_route_response(&doc, path, StatusCode::NOT_FOUND, &body, "missing")
+                .unwrap_or_else(|err| panic!("{err}; body={body}"));
+        }
+
+        let digit_host_url = "http://pebble@2130706433";
+        for path in ["/start_profile", "/stop_profile"] {
+            let mut cfg = RouterConfig::builder()
+                .regular_mode(vec![])
+                .round_robin_policy()
+                .host("127.0.0.1")
+                .port(4397)
+                .request_timeout_secs(60)
+                .worker_startup_timeout_secs(5)
+                .worker_startup_check_interval_secs(1)
+                .max_concurrent_requests(64)
+                .queue_timeout_secs(60)
+                .build_unchecked();
+            cfg.health_check.disable_health_check = true;
+            let removal_ctx = AppTestContext::new_with_config(cfg, vec![]).await;
+            let (removed_tx, removed_rx) = watch::channel::<Option<bool>>(None);
+
+            let digit_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let digit_addr = digit_listener.local_addr().unwrap();
+            let digit_rx = removed_rx.clone();
+            let digit_app = Router::new().route(
+                path,
+                post(move || {
+                    let mut rx = digit_rx.clone();
+                    async move {
+                        let _ = rx.wait_for(Option::is_some).await;
+                        StatusCode::OK
+                    }
+                }),
+            );
+            tokio::spawn(async move {
+                let _ = axum::serve(digit_listener, digit_app).await;
+            });
+            let digit_stub = format!("http://{digit_addr}");
+            removal_ctx
+                .app_context
+                .worker_registry
+                .register(Arc::new(
+                    BasicWorkerBuilder::new(digit_host_url)
+                        .model(ModelCard::new("llama"))
+                        .worker_type(WorkerType::Regular)
+                        .connection_mode(ConnectionMode::Http)
+                        .http_request_base_url(&digit_stub)
+                        .health_config(HealthCheckConfig {
+                            disable_health_check: true,
+                            ..Default::default()
+                        })
+                        .build(),
+                ))
+                .unwrap();
+
+            let reg_for_hook = Arc::clone(&removal_ctx.app_context.worker_registry);
+            let hook_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let hook_addr = hook_listener.local_addr().unwrap();
+            let hook_app = Router::new().route(
+                path,
+                post(move || {
+                    let reg = Arc::clone(&reg_for_hook);
+                    let tx = removed_tx.clone();
+                    async move {
+                        let _ = tx.send(Some(reg.remove_by_url(digit_host_url).is_some()));
+                        StatusCode::INTERNAL_SERVER_ERROR
+                    }
+                }),
+            );
+            tokio::spawn(async move {
+                let _ = axum::serve(hook_listener, hook_app).await;
+            });
+            let hook_url = format!("http://{hook_addr}");
+            removal_ctx
+                .app_context
+                .worker_registry
+                .register(Arc::new(
+                    BasicWorkerBuilder::new(&hook_url)
+                        .model(ModelCard::new("llama"))
+                        .worker_type(WorkerType::Regular)
+                        .connection_mode(ConnectionMode::Http)
+                        .health_config(HealthCheckConfig {
+                            disable_health_check: true,
+                            ..Default::default()
+                        })
+                        .build(),
+                ))
+                .unwrap();
+
+            let resp = tokio::time::timeout(
+                Duration::from_secs(10),
+                removal_ctx.create_app().oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri(path)
+                        .body(Body::empty())
+                        .expect("removal profile request"),
+                ),
+            )
+            .await
+            .expect("profile removal request must not stall")
+            .expect("removal 206");
+            assert_eq!(
+                *removed_rx.borrow(),
+                Some(true),
+                "{path}: hook must remove digit-host worker during fan-out"
+            );
+            assert_eq!(resp.status(), StatusCode::PARTIAL_CONTENT, "{path} removal");
+            assert!(removal_ctx
+                .app_context
+                .worker_registry
+                .get_by_url(digit_host_url)
+                .is_none());
+            let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20)
+                .await
+                .expect("body bytes");
+            let raw_text = String::from_utf8(bytes.to_vec()).expect("utf8");
+            assert!(
+                !raw_text.contains("pebble"),
+                "{path} removal 206 leaked `pebble`: {raw_text}"
+            );
+            let body: Value = serde_json::from_str(&raw_text).expect("json body");
+            assert_eq!(
+                body["successful"],
+                serde_json::json!(["http://***@2130706433"]),
+                "{path} removal"
+            );
+            assert_eq!(body["failed"][0]["worker"], serde_json::json!(hook_url));
+            check_route_response(&doc, path, StatusCode::PARTIAL_CONTENT, &body, "removal")
+                .unwrap_or_else(|err| panic!("{err}; body={body}"));
+            removal_ctx.shutdown().await;
+        }
+        ctx.shutdown().await;
+    }
+}

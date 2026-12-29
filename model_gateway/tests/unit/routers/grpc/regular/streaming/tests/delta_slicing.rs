@@ -186,3 +186,11 @@ async fn a_minimax_stream_is_re_sliced_as_the_contract_asks() {
         "the re-slicing changes the cuts, not the text"
     );
 }
+
+/// Three two-character deltas reach the first threshold. The next three wait for idle.
+#[tokio::test]
+async fn m31_flash_sends_the_content_after_five_characters() {
+    let (parked, resumed) = content_deltas_around_the_park("MiniMaxAI/MiniMax-M3.1-Flash").await;
+    assert_eq!(parked, ["000102", "030405"]);
+    assert_eq!(resumed.concat(), "060708091011");
+}

@@ -258,6 +258,13 @@ const CONTROLLER_RPCS: &[Rpc] = &[
         false,
         false,
     ),
+    (
+        "FlushWorkerCache",
+        "FlushWorkerCacheRequest",
+        "FlushWorkerCacheResponse",
+        false,
+        false,
+    ),
     ("GetSnapshot", "SnapshotRequest", "Snapshot", false, false),
     ("Explain", "ExplainRequest", "DecisionRecord", false, false),
     (

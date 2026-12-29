@@ -1,6 +1,6 @@
 [package]
 name = "smg-grand-central"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2021"
 description = "Grand Central: the routing engine (a bounded view, a typed decision, a lifecycle, a filter, score and pick framework under one versioned spec) and the standalone controller's store, election, replication and gRPC API"
 license = "Apache-2.0"
@@ -672,13 +672,6 @@ path = "benches/decision/signals.rs"
 name = "has_room"
 harness = false
 path = "benches/decision/has_room.rs"
-
-# A registered scorer's read of a row's report through the view's
-# reading, beside the same scorer reading the row's field.
-[[bench]]
-name = "load_report_reader"
-harness = false
-path = "benches/decision/load_report_reader.rs"
 
 # The in-process engine over a host's worker objects: a binary with switches.
 [[bench]]

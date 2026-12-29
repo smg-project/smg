@@ -283,14 +283,14 @@ mod under_controller {
     const WITHIN: Duration = Duration::from_secs(20);
 
     const KEYED: &str = r#"{"apiVersion":"smg.policy/v1","generation":1,
-        "view":{"headers":["x-tier","x-talk","x-chat"]},
-        "profiles":{"ring":{"filter":["healthy"],"score":["consistent-hash"],"pick":"best"}},
-        "sessions":{"talk":{"sticky_header":"x-talk","inflight_cap":65535},
-                    "chat":{"sticky_header":"x-chat","inflight_cap":65535}},
+        "view":{"headers":["x-tier","x-talk","x-chat"],"routing_key":{"sources":[{"header":"x-talk"}]}},
+        "profiles":{"ring":{"filter":["healthy"],"score":["consistent-hash"],"pick":"best"},
+                    "turns":{"filter":["healthy"],"pick":"round-robin"}},
+        "sessions":{"talk":{"inflight_cap":65535}},
         "bindings":[
             {"match":{"model":"*","header":{"name":"x-tier","values":["talk"]}},
              "profile":"ring","sessions":"talk"},
-            {"match":{"model":"*"},"profile":"ring","sessions":"chat"}]}"#;
+            {"match":{"model":"*"},"profile":"turns"}]}"#;
 
     fn stating(
         tier: Option<&'static str>,
@@ -368,20 +368,19 @@ mod under_controller {
             until("the controller's spec in force", in_force).await;
 
             let rows = [
-                (Some("talk"), "x-talk", "x-chat"),
-                (None, "x-chat", "x-talk"),
+                (Some("talk"), "x-talk", "x-chat", true),
+                (Some("talk"), "x-chat", "x-talk", false),
+                (None, "x-talk", "x-chat", false),
             ];
-            for (tier, own, other) in rows {
-                for (kept, varied) in [(own, other), (other, own)] {
-                    let mut keyed = BTreeSet::new();
-                    for n in 0..16 {
-                        let stated = stating(tier, kept, varied, n);
-                        let chat = || keyed_chat(&router, &stated);
-                        keyed.insert(the_controller_places(chat).await);
-                    }
-                    let row = format!("x-tier: {tier:?}, one value of {kept}");
-                    assert_eq!(keyed.len() == 1, kept == own, "{row}: {keyed:?}");
+            for (tier, kept, varied, one) in rows {
+                let mut keyed = BTreeSet::new();
+                for n in 0..16 {
+                    let stated = stating(tier, kept, varied, n);
+                    let chat = || keyed_chat(&router, &stated);
+                    keyed.insert(the_controller_places(chat).await);
                 }
+                let row = format!("x-tier: {tier:?}, one value of {kept}");
+                assert_eq!(keyed.len() == 1, one, "{row}: {keyed:?}");
             }
             assert!(link(&app).stands(), "the session stood throughout");
         };

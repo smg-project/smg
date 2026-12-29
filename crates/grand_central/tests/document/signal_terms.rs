@@ -447,10 +447,9 @@ fn under_a_capacity_of_zero_no_row_fits_and_the_decision_stands() {
 }
 
 #[test]
-fn the_views_report_age_and_a_signals_age_each_reach_their_own() {
+fn a_signals_age_limit_reaches_the_signal_while_reports_count_at_any_age() {
     let engine = serde_yaml::from_str::<PolicySpec>(&format!(
         "apiVersion: {API_VERSION}
-view: {{ max_report_age_ms: 100 }}
 signals:
   {PENDING}: {{ unit: tokens, max_age_ms: 500 }}
 profiles:
@@ -464,7 +463,7 @@ profiles:
     ))
     .expect("a policy document")
     .validate()
-    .expect("a rule under the view's report age");
+    .expect("a rule under a signal's age");
     let ages = [(50, 300), (150, 0), (0, 501), (0, 500)];
     let mut rows: Vec<_> = (0..4).map(|position| row(position, 0)).collect();
     for (row, (report, _)) in rows.iter_mut().zip(ages) {
@@ -475,7 +474,7 @@ profiles:
     }
     let cells = ages.map(|(_, signal)| aged(1.0, signal)).to_vec();
     let cells = SignalCells::new(cells, 1);
-    assert_eq!(kept(&engine, &facts(Some(&cells), 0), &rows), [0, 3]);
+    assert_eq!(kept(&engine, &facts(Some(&cells), 0), &rows), [0, 1, 3]);
 }
 
 #[test]

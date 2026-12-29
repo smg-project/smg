@@ -257,6 +257,12 @@ impl PromptThought {
     pub fn or_switch(self, switch: impl FnOnce() -> bool) -> bool {
         !self.closed && !self.answer_opened && (self.open || (!self.alone && switch()))
     }
+
+    /// Whether the thought is open (`reasoning_open`, [`Self::or_switch`]'s answer) though the
+    /// prompt wrote no opener, so the model writes it.
+    pub fn opened_by_the_switch(self, reasoning_open: bool) -> bool {
+        reasoning_open && !self.open
+    }
 }
 
 /// [`keeps_special_tokens_for`] over the table decision read here ([`reading`]; `None` when it
@@ -269,7 +275,9 @@ pub(crate) fn keeps_special_tokens(
     tokenizer: &Arc<dyn Tokenizer>,
 ) -> Option<bool> {
     match reading(names, model, templates) {
-        Ok(read) => Some(keeps_special_tokens_for(&read, model, templates, tokenizer)),
+        Ok(read) => Some(keeps_special_tokens_for(
+            &read, model, templates, tokenizer, false,
+        )),
         Err(_) => None,
     }
 }
@@ -279,24 +287,40 @@ pub(crate) fn keeps_special_tokens_for(
     model: &str,
     templates: &Templates,
     tokenizer: &Arc<dyn Tokenizer>,
+    past_the_end: bool,
 ) -> bool {
     match read {
-        Reading(format, _) => templates.markers_hidden(model, format, tokenizer, || {
-            markers_hidden_by_the_decoder(format, tokenizer.as_ref())
-        }),
+        Reading(format, _) => {
+            templates.markers_hidden(model, format, tokenizer, || {
+                markers_hidden_by_the_decoder(format, tokenizer.as_ref())
+            }) || (past_the_end && stops_hidden_by_the_decoder(format, tokenizer.as_ref()))
+        }
     }
 }
 
 pub(super) fn markers_hidden_by_the_decoder(format: &Format, tokenizer: &dyn Tokenizer) -> bool {
-    format.terminal_texts().any(|marker| {
-        let Ok(encoding) = tokenizer.encode(marker, false) else {
-            return false;
-        };
-        let ids = encoding.token_ids();
-        let kept = tokenizer.decode(ids, false);
-        let dropped = tokenizer.decode(ids, true);
-        matches!((kept, dropped), (Ok(kept), Ok(dropped)) if kept == marker && dropped != marker)
-    })
+    format
+        .terminal_texts()
+        .any(|marker| hidden_by_the_decoder(marker, tokenizer))
+}
+
+/// Past the end the engine finds a stop that is no terminal in the text, so the decoder must
+/// show it. Asked for each request that ignores the end, and for no other.
+pub(super) fn stops_hidden_by_the_decoder(format: &Format, tokenizer: &dyn Tokenizer) -> bool {
+    format
+        .stops_found_in_text()
+        .iter()
+        .any(|stop| hidden_by_the_decoder(stop, tokenizer))
+}
+
+fn hidden_by_the_decoder(text: &str, tokenizer: &dyn Tokenizer) -> bool {
+    let Ok(encoding) = tokenizer.encode(text, false) else {
+        return false;
+    };
+    let ids = encoding.token_ids();
+    let kept = tokenizer.decode(ids, false);
+    let dropped = tokenizer.decode(ids, true);
+    matches!((kept, dropped), (Ok(kept), Ok(dropped)) if kept == text && dropped != text)
 }
 
 #[cfg(test)]

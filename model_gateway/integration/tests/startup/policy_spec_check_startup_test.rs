@@ -12,8 +12,6 @@ const MISSING_LIMIT: &str = "WARNING: Grand Central: bindings[0] requests overlo
                              an admission attached to the binding\n";
 
 const HOLDING: &str = r#"apiVersion: smg.policy/v1
-view:
-  max_report_age_ms: 15000
 tenants:
   "*": { max_priority: 200 }
 profiles:
@@ -30,7 +28,6 @@ admissions:
             - name: load.queued
             - name: sent.requests
     scheduler:
-      mode: enforce
       retry_after_s: { min: 10, max: 30 }
       queues:
         - priority: -1
@@ -209,7 +206,7 @@ bindings:
     canary: { profile: trial, percent: 5 }
   - match: { model: "*" }
     profile: live
-    shadow: beside
+    compare: beside
 "#;
     let file = file_of(document).expect("a spec file");
     let path = file.path().to_str().expect("a UTF-8 path");

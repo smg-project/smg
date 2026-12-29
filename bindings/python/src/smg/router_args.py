@@ -518,6 +518,8 @@ class RouterArgs:
     grand_central_address: str | None = None
     grand_central_answer_wait_ms: int = 5
     grand_central_ca_cert_path: str | None = None
+    grand_central_client_cert_path: str | None = None
+    grand_central_client_key_path: str | None = None
     # Pin a routing key's requests to one engine of a grouped data-parallel
     # worker: off (the default) or hash
     grouped_dp_sticky: str = "off"
@@ -545,6 +547,7 @@ class RouterArgs:
     history_memory_max_items: int = 100000
     history_memory_max_responses: int = 10000
     history_memory_retention_secs: int = 86400
+    http2_connection_window_bytes: int | None = None
     # HTTP edge: seconds a keep-alive connection may sit with no request in flight
     # (0 disables)
     idle_connection_timeout_secs: int = 90
@@ -856,7 +859,7 @@ class RouterArgs:
     zmq_engine_count: int | None = dataclasses.field(default=None, repr=False)
     # Seconds any one stage of a ZMQ engine's startup handshake may stay silent;
     # it alone covers the engine's init between its HELLO and its READY
-    zmq_startup_timeout_secs: int = 3600
+    zmq_startup_timeout_secs: int | None = None
 
     @staticmethod
     def add_cli_args(
@@ -1133,7 +1136,8 @@ class RouterArgs:
                 " an admission of the policy spec holds waits on a ticket where no answer"
                 " comes, and the gateway asks again."
                 f" Needs --{prefix}grand-central on and Linux or macOS, and is"
-                " refused beside worker URLs, a discovery provider or a mesh."
+                " refused beside worker URLs, ZMQ settings, a discovery provider"
+                " or a mesh."
             ),
         )
         routing_group.add_argument(
@@ -1150,11 +1154,27 @@ class RouterArgs:
             help=(
                 "Dial that controller under TLS: the PEM file of the root that proves the"
                 " controller's certificate. The gateway trusts that root alone for the dial,"
-                " holds the certificate to the address's host, and presents no certificate of"
-                " its own. With no file the dial is plain. A file that cannot be read, that"
-                " holds a block that does not decode, or that holds no certificate, refuses"
-                f" the start. Needs --{prefix}grand-central-address."
+                " holds the certificate to the address's host, and optionally presents a"
+                " client certificate. With no file the dial is plain. A file that cannot be"
+                " read, that holds a block that does not decode, or that holds no certificate,"
+                f" refuses the start. Needs --{prefix}grand-central-address."
             ),
+        )
+        routing_group.add_argument(
+            f"--{prefix}grand-central-client-cert-path",
+            metavar="PATH",
+            default=RouterArgs.grand_central_client_cert_path,
+            help=(
+                "Client certificate (PEM) for controller mTLS; requires client key and CA."
+                " Its subject (sole URI SAN, else sole non-wildcard DNS SAN, else sole CN)"
+                " becomes the gateway name, so use one certificate subject per gateway."
+            ),
+        )
+        routing_group.add_argument(
+            f"--{prefix}grand-central-client-key-path",
+            metavar="PATH",
+            default=RouterArgs.grand_central_client_key_path,
+            help="Client private key (PEM) for controller mTLS; requires client cert and CA.",
         )
         routing_group.add_argument(
             f"--{prefix}policy-spec",
@@ -1170,8 +1190,8 @@ class RouterArgs:
                 " document states its own load limits. The gateway's own Prefill admission"
                 f" (--{prefix}prefill-max-inflight-requests-per-worker and its two queue"
                 " options) is refused beside it too: the document writes that wait as a"
-                " queue, and that cap as a load limit, which is no strict cap on requests"
-                " in flight."
+                " queue, and that cap as a load limit of its `prefill` role on"
+                " `candidate.in_flight`."
             ),
         )
         if not use_router_prefix:
@@ -1381,12 +1401,15 @@ class RouterArgs:
             type=float,
             default=RouterArgs.balance_token_usage_threshold,
             help=(
-                "Cache-aware KV-usage SPREAD threshold (0.0-1.0): the hottest minus"
-                " coldest backend KV utilization above which cache affinity is"
-                " abandoned for expected-wait routing. Catches long-context KV"
-                " imbalance that in-flight request counts miss, and is invariant to"
-                " gateway replica count. Backend must report token_usage. Finite and"
-                " > 0.0; >= 1.0 disables it. Defaults to 1.0 (disabled)."
+                "Cache-aware KV-usage SPREAD threshold (0.0-1.0). Classic routing"
+                " abandons cache affinity for every request, for expected-wait"
+                " routing, when the hottest backend is more than this above the"
+                f" coldest. Under --{prefix}grand-central on only a request whose"
+                " preferred prefix holder is more than this above the coldest goes by"
+                " load, and worker warm-up passes over such a backend. Catches"
+                " long-context KV imbalance that in-flight request counts miss, and is"
+                " invariant to gateway replica count. Backend must report token_usage."
+                " Finite and > 0.0; >= 1.0 disables it. Defaults to 1.0 (disabled)."
             ),
         )
         routing_group.add_argument(
@@ -1394,9 +1417,12 @@ class RouterArgs:
             type=float,
             default=RouterArgs.overload_token_usage_threshold,
             help=(
-                "Cache-aware KV-utilization CEILING (0.0-1.0): when the hottest backend"
-                " exceeds it, shed load off that engine regardless of spread. A safety"
-                " valve for critically-saturated engines, best set high (e.g. 0.9)."
+                "Cache-aware KV-utilization CEILING (0.0-1.0), a safety valve for"
+                " critically-saturated engines. Classic routing abandons cache affinity"
+                " for every request, for expected-wait routing, when the hottest backend"
+                f" exceeds it, regardless of spread. Under --{prefix}grand-central on"
+                " only a request whose preferred prefix holder exceeds it goes by load,"
+                " and worker warm-up passes over such a backend. Best set high (e.g. 0.9)."
                 " Backend must report token_usage. Finite and > 0.0; >= 1.0 disables"
                 " it. Defaults to 1.0 (disabled)."
             ),
@@ -1870,10 +1896,10 @@ class RouterArgs:
                 "Maximum in-flight Prefill requests per worker in PD or EPD mode."
                 " A non-positive value disables the limit (default: -1)."
                 f" Refused beside --{prefix}policy-spec, as the two Prefill queue options are:"
-                " a policy spec writes the cap as a load limit of its `prefill` role, and"
-                " holds the wait in a queue of that admission's scheduler."
-                " That load limit is not a strict cap on requests in flight: where the cap"
-                f" must be strict, keep this option and state no --{prefix}policy-spec."
+                " a policy spec writes the cap as a load limit of its `prefill` role on"
+                " `candidate.in_flight`, and holds the wait in a queue of that admission's"
+                " scheduler. Requests that arrive at the same instant can pass that limit"
+                f" together: where none may, keep this option and state no --{prefix}policy-spec."
             ),
         )
         pd_group.add_argument(
@@ -2541,6 +2567,16 @@ class RouterArgs:
             ),
         )
         request_group.add_argument(
+            f"--{prefix}http2-connection-window-bytes",
+            type=int,
+            default=RouterArgs.http2_connection_window_bytes,
+            help=(
+                "Initial HTTP/2 receive window in bytes shared by all streams on each"
+                " data connection (65535..=2147483647). Hyper currently defaults to 1 MiB"
+                " per connection and per stream. Larger windows can buffer more request data"
+            ),
+        )
+        request_group.add_argument(
             f"--{prefix}idle-connection-timeout-secs",
             type=int,
             default=RouterArgs.idle_connection_timeout_secs,
@@ -3086,7 +3122,7 @@ class RouterArgs:
         backend_group.add_argument(
             f"--{prefix}zmq-startup-timeout-secs",
             type=int,
-            default=RouterArgs.zmq_startup_timeout_secs,
+            default=argparse.SUPPRESS,
             help=(
                 "Seconds any one stage of a ZMQ engine's startup handshake (its HELLO, "
                 "its READY, its input registration) may stay silent before the router "
@@ -3094,7 +3130,8 @@ class RouterArgs:
                 "engine and sees nothing from it beside the wire, so this alone must "
                 "cover the engine's whole init between its HELLO and its READY; an "
                 "engine says HELLO once and READY once, so a bound shorter than its "
-                "init strands it (default: 3600)"
+                "init strands it (default: 3600). "
+                f"Refused beside --{prefix}grand-central-address."
             ),
         )
         backend_group.add_argument(

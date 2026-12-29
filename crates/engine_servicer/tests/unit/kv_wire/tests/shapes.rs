@@ -16,7 +16,7 @@ use smg_grpc_client::common_proto::{
     kv_block_extra_key, kv_cache_event, KvBlocksStored, KvCacheEvent, KvCacheTier, KvEventBatch,
 };
 
-use super::super::{Counts, Normalizer, WireBatch};
+use super::super::{Counts, DropReason, Normalizer, WireBatch};
 
 const BLOCK_SIZE: u64 = 4;
 
@@ -574,10 +574,12 @@ fn check(scenario: &Scenario, batches: &[KvEventBatch], counts: &Counts) {
         (want.group_stores, want.group_removals),
         "{name}: group lane"
     );
-    let dropped: BTreeMap<&'static str, u64> = counts
-        .dropped
-        .iter()
-        .map(|(reason, count)| (reason.as_str(), *count))
+    let dropped: BTreeMap<&'static str, u64> = DropReason::ALL
+        .into_iter()
+        .filter_map(|reason| {
+            let count = counts.dropped(reason);
+            (count > 0).then_some((reason.as_str(), count))
+        })
         .collect();
     assert_eq!(dropped, want.dropped, "{name}: dropped");
 }
@@ -1125,12 +1127,9 @@ fn apply_stored(indexer: &mut ReferenceIndexer, worker: u32, stored: &KvBlocksSt
         })
         .collect();
     let parent = stored.parent_block_hash.map(SequenceHash::from);
-    if let Err(ApplyError::WorkerNotTracked | ApplyError::ParentBlockNotFound) =
-        indexer.apply_stored(worker, &converted, parent)
-    {
-        indexer
-            .apply_stored(worker, &converted, None)
-            .expect("a parentless store applies");
+    match indexer.apply_stored(worker, &converted, parent) {
+        Ok(()) | Err(ApplyError::WorkerNotTracked | ApplyError::ParentBlockNotFound) => {}
+        Err(err) => panic!("unexpected reference index error: {err}"),
     }
 }
 

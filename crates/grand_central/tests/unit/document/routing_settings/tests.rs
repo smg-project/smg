@@ -331,7 +331,6 @@ fn the_sides_of_a_spec_share_one_list_of_key_sources() {
         let document = document.expect("a document of the two sides");
         let rule = document.rule(0).expect("the manual policy's rule");
         assert_eq!(rule.sides, Some(vec![side.to_string()]), "{side}");
-        assert!(rule.sticky_header.is_empty() && rule.headers.is_empty());
         assert_eq!(document.view.routing_key, ring, "{side}");
         assert_eq!(document.view.headers, ["x-smg-routing-key"], "{side}");
         assert_eq!(validated(&document).err(), None, "{side}");
@@ -352,8 +351,7 @@ fn the_sides_of_a_spec_share_one_list_of_key_sources() {
     let rule = document.rule(0);
     let rule = rule.expect("the manual policy's rule");
     assert_eq!(rule.sides, Some(vec!["prefill".to_string()]));
-    assert_eq!(rule.sticky_header, "x-smg-routing-key");
-    assert_eq!(document.view.routing_key, None);
+    assert_eq!(document.view.routing_key, preset("manual").view.routing_key);
     assert_eq!(validated(&document).err(), None);
     let mut bare = pair("manual", "prefix_hash");
     bare.routing_key_override.headers = Vec::new();
@@ -676,10 +674,7 @@ fn the_manual_policy_on_both_sides_of_a_pair_runs_under_three_sides() {
     let placed = sticky("round_robin").policy_document();
     let placed = placed.expect("the main policy's document under the override");
     let overrides = placed.rule(0).cloned();
-    let keyed = rule.clone().map(|mut rule| {
-        rule.sticky_header.clear();
-        rule
-    });
+    let keyed = rule.clone();
     assert!(overrides.is_some() && overrides != keyed);
     for (settings, single) in [(&pairs, &overrides), (&unnamed, &keyed)] {
         let mut overridden = settings.clone();

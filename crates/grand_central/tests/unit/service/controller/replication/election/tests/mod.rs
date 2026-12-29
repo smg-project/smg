@@ -14,9 +14,9 @@ use parking_lot::Mutex;
 use tokio::sync::watch;
 
 use super::{
-    elector, give_up, identity, publish_end, run_loop, split_identity, start, start_term,
-    ElectionConfig, ElectionNotifier, ElectionObservation, LeaseError, LeasePlace, Pace, Running,
-    StepFailures, Word, TERMS_FROM,
+    elector, give_up, identity, publish_end, run_loop, split_identity, start_term, ElectionConfig,
+    ElectionNotifier, ElectionObservation, LeaseError, LeasePlace, Pace, Running, StepFailures,
+    Word, TERMS_FROM,
 };
 use crate::{
     service::{
@@ -27,7 +27,16 @@ use crate::{
         },
     },
     store::{MemoryStore, Position},
+    tests::logs::subscribe,
 };
+
+fn start(
+    elector: Elector,
+    store: Arc<MemoryStore>,
+    standing: watch::Sender<ElectionObservation>,
+) -> std::io::Result<Running> {
+    super::start(elector, store, None, standing)
+}
 
 mod followed_term;
 mod lease_place;
@@ -118,7 +127,7 @@ fn run(
     words: &mpsc::Receiver<Word>,
 ) {
     let failed = StepFailures::default();
-    let seen = run_loop(&mut elector, store, standing, words, &failed);
+    let seen = run_loop(&mut elector, store, None, standing, words, &failed);
     give_up(&mut elector, &failed);
     publish_end(&elector, standing, seen);
 }
@@ -362,7 +371,6 @@ struct Looping {
     lines: Logged,
     stop: mpsc::Sender<Word>,
     thread: thread::JoinHandle<()>,
-    _beside: tracing::Dispatch,
 }
 
 fn looping(elector: Elector, standing: watch::Sender<ElectionObservation>) -> Looping {
@@ -400,7 +408,6 @@ fn looping_on(
         .with_ansi(false)
         .with_writer(move || writer.clone())
         .finish();
-    let beside = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
     let (stop, stopped) = mpsc::channel();
     for word in ahead {
         stop.send(word)
@@ -413,15 +420,13 @@ fn looping_on(
         stop
     };
     let thread = thread::spawn(move || {
-        tracing::subscriber::with_default(subscriber, || {
-            run(elector, &store, &standing, &stopped);
-        });
+        let _kept = subscribe(subscriber);
+        run(elector, &store, &standing, &stopped);
     });
     Looping {
         lines,
         stop,
         thread,
-        _beside: beside,
     }
 }
 

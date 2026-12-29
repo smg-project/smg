@@ -1,6 +1,7 @@
 use crate::{
     document::spec::{
-        Assignment, ProfileSpec, Recovery, RulePlaced, SessionsSpec, MANUAL_SESSION_HEADER,
+        Assignment, KeySourceSpec, ProfileSpec, Recovery, RulePlaced, SessionsSpec,
+        MANUAL_SESSION_HEADER,
     },
     engine::{
         decision::Targets,
@@ -23,8 +24,6 @@ pub(crate) fn profile() -> ProfileSpec {
 
 pub(crate) fn sessions() -> SessionsSpec {
     SessionsSpec {
-        sticky_header: MANUAL_SESSION_HEADER.into(),
-        headers: vec![],
         ttl_s: 14_400,
         sweep_s: 60,
         assignment: Assignment::Random,
@@ -34,6 +33,10 @@ pub(crate) fn sessions() -> SessionsSpec {
         rule_placed: RulePlaced::Told,
         sides: None,
     }
+}
+
+pub(crate) fn key_sources<F: Fn(&str, bool) -> KeySourceSpec>(header: F) -> Vec<KeySourceSpec> {
+    vec![header(MANUAL_SESSION_HEADER, false)]
 }
 
 pub(crate) fn view_headers() -> Vec<String> {

@@ -22,6 +22,7 @@ mod overriding;
 mod pair;
 mod prompt_entry;
 mod refusal;
+mod removed_worker;
 mod request;
 mod request_match;
 mod ring_owner;
@@ -589,7 +590,7 @@ fn a_trace_names_its_best_rows_for_whoever_can_read_them() {
         document
             .profiles
             .insert("twin".into(), twin.expect("the preset's profile"));
-        document.bindings[0].shadow = Some(ShadowSpec::Profile("twin".into()));
+        document.bindings[0].compare = Some(ShadowSpec::Profile("twin".into()));
         document.generation = 1;
         hosted(engine_of(&document))
     };

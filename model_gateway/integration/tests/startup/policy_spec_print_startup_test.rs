@@ -32,7 +32,6 @@ fn disabling_protection_prints_the_switch_on_every_binding_without_limits() {
     let spec: PolicySpec = serde_yaml::from_slice(&answer.stdout).expect("a printed spec");
     assert!(spec.bindings.len() > 1);
     assert!(spec.admissions.is_empty());
-    assert_eq!(spec.view.max_report_age_ms, None);
     for binding in spec.bindings {
         assert!(binding.admission.is_none());
         assert!(!binding.overload.expect("the explicit switch").enabled);
@@ -58,7 +57,6 @@ fn the_print_is_the_document_alone_on_stdout_and_a_zero_exit() {
     let preset = PolicySpec::preset("cache_aware").expect("a preset");
     let limits: Vec<&str> = document.admissions.keys().map(String::as_str).collect();
     assert_eq!(limits, ["worker_load_single"]);
-    assert_eq!(document.view.max_report_age_ms, None);
     document.admissions.clear();
     for binding in &mut document.bindings {
         assert_eq!(binding.admission.as_deref(), Some("worker_load_single"));

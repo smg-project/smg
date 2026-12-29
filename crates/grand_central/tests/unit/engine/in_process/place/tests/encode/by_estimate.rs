@@ -54,6 +54,7 @@ fn over_an_index(document: &PolicySpec) -> (&'static InProcess, Arc<ChainIndex>)
     let catalog = StageRegistry::builtin()
         .asking_by_placing_calls()
         .holding_labels()
+        .holding_requests()
         .naming_profiles();
     let spec = AppliedSpec::validate_in(document, &catalog, &[]);
     let engine = InProcess::new(spec.expect("the document validates"));
@@ -250,7 +251,6 @@ fn a_named_encode_request_goes_by_one_estimate() {
         document.view.headers = vec!["x-tier".to_owned()];
         document.bindings[0].profile_override = Override::Allowed;
         if gated {
-            document.view.max_report_age_ms = Some(15_000);
             // With an encoder limit on the stock binding, checking the third list before
             // a pair without items must preserve the override lookup's estimate.
             let limits = json!({

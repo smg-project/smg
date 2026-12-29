@@ -111,7 +111,7 @@ impl<'a> Bench<'a> {
             (*handler).clone().serve(client_io)
         );
         let connection = Arc::new(connection.unwrap());
-        let tools = tools_of(connection.as_ref(), name, ToolCategory::Static).await;
+        let tools = tools_of(connection.as_ref(), name, name, ToolCategory::Static).await;
         for entry in tools.unwrap() {
             orchestrator.tool_inventory().insert_entry(entry);
         }

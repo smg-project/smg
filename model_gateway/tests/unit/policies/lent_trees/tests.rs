@@ -17,7 +17,7 @@ use smg_worker::test_support::ready_worker;
 use super::*;
 use crate::{
     config::{types::PolicyConfig, RouterConfig},
-    policies::kv_index::index_backend::{KvIndex, WorkerBlocks},
+    kv_events::index_backend::{KvIndex, WorkerBlocks},
     routers::common::snapshot::WorkerRegistry,
 };
 

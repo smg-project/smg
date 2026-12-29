@@ -97,12 +97,14 @@ at once. Their pause is engine time by design: a 300-frame answer takes about si
 they serve the cost cells (`cpu`, `alloc`, `mem`), and `live` on one of them needs
 `--slo-e2e-p99-ms` above about 6,000 to hold a step.
 
-`generate_stream_spaced_long` is the spaced generate path on a long answer: its text passes
-the gateway's 16 KiB frame bound about two thirds of the way through, so each of the last 1,700
-or so events fills a frame of its own with 20 ms between them, where `generate_stream_long`
-fills its frames from a burst (its events stay under 10 KiB; two or three make a frame) and the
-300-frame spaced path never reaches the bound. It
-reads what a whole-text-per-event stream loop's frame buffer does between full frames at an
+`generate_stream_spaced_long` is the spaced generate path on a long answer: on a gRPC fleet,
+its text passes the gateway's 16 KiB frame bound about two thirds of the way through, so each
+of the last 1,700 or so events fills a frame of its own with 20 ms between them, where
+`generate_stream_long` fills its frames from a burst (its events stay under 10 KiB; two or
+three make a frame) and the 300-frame spaced path never reaches the bound. On the HTTP fleet
+the gateway does not pack `/generate` frames; it relays each non-empty byte chunk from the
+worker's stream as it arrives (`ChunkMode::Plain` in `relay_streaming_body`). On a gRPC fleet
+the path reads what a whole-text-per-event stream loop's frame buffer does between full frames at an
 engine's pace: the allocation calls, the KiB and the allocations of 16 KiB and above per
 request, and the RSS after the window, beside the instruction count. An answer takes about 100 s and about 600
 streams are open at once at 6/s; 10,000 requests at that rate are about 28 minutes of window
@@ -132,14 +134,13 @@ log level `warn`, as `grpc_stress/bed.sh` sets it up; 4 mock engines (`--workers
 
 ## The fleets
 
-Every path above runs on any fleet (`--fleet`, a bed flag of every mode), except on the HTTP
-fleet the generate paths (that wire answers `/generate` in the chat shape): the driver refuses
-them there, and each
-fleet has a default path list (`chat,stream,tools,json` on HTTP). A run is one fleet, named in its
+Every path above runs on any fleet (`--fleet`, a bed flag of every mode), and every fleet shares
+the same default path list (`chat,stream,tools,json,messages`). A run is one fleet, named in its
 setup line, and the ids of `results.json` are the same on every fleet, so a gate file reads a
 prefill-decode or an HTTP run as it reads a regular one. On the HTTP wire the scripted
 text goes as one piece per word, the units that wire streams by, so a streamed answer frames one
-token at a time there too, and a path that asks for logprobs scripts one value per piece.
+token at a time there too; a generate path scripts one `output_ids` entry per piece, and a path
+that asks for logprobs scripts one value per piece.
 
 | fleet | engines | the gateway path a cell reads |
 |---|---|---|
@@ -202,14 +203,15 @@ or hub id>`.
   the moment of reading, a few percent, and it is the part the gate judges. The file part
   (`RssFile`) is the file pages the kernel has mapped: mostly the gateway's own binary, and
   its shared libraries (3.8 MB of 40 at idle on the bed). A fault maps the cached
-  neighbours inside the 64 KB window around it, so the part follows two things that are
-  not the gateway's work. One is how much of the measured FILE is cached: two copies of
-  one binary read apart, and on the hosted runner the copy whose pages the cache has
-  dropped reads lower. The other is where the linker put the code that runs: a change
-  that touched nearly as many pages of its binary on both sides held one megabyte more,
-  the same code lying in more windows. So the whole set, its peak and the file part are
-  reported and never judged. To compare them, read
-  both binaries whole before the run on an idle machine, and on a machine under memory
+  neighbours inside the 64 KB window around it, and on the hosted runner more of a file
+  read back from disk, so the part follows two things that are
+  not the gateway's work. One is how much of the measured FILE is cached, and how it got
+  there: two copies of one binary read apart, and on the hosted runner the copy whose pages
+  the cache has dropped reads lower, and higher once it is read back from disk. The other is
+  where the linker put the code that runs: a change that touched nearly as many pages of
+  its binary on both sides held one megabyte more, the same code lying in more windows. So
+  the whole set, its peak and the file part are reported and never judged. To compare them,
+  copy both binaries right before the run on an idle machine, and on a machine under memory
   pressure keep both files locked in memory for its length. `perf-mem` separates a slope
   (growth per 10,000 requests on one gateway) from the band.
 - **The spread** in the setup column is the base's (max - min) / median over its repeats:
@@ -222,10 +224,22 @@ or hub id>`.
 - **Some paths have a per-process band**: the `tools` path's allocation count can differ by
   a few calls per request between two processes of ONE binary (a hash order decided at
   start); a change there is one that moves every head cell out of the base cells' range.
-- **Warnings** at the end of a run (failed requests, script misses = answers served by the
-  engine simulator instead of the script, unreadable script counters, missing jemalloc
-  statistics) mean the cell did not measure what it should: the run exits 2 with its tables
-  on disk; read `cells.json` before using its row.
+- **Warnings** at the end of a run (failed requests, unreadable client summary counters, script
+  misses = answers served by the engine simulator instead of the script, unreadable script
+  counters, missing jemalloc statistics) mean the cell did not measure what it should: the run
+  exits 2 with its tables on disk; read `cells.json` before using its row. Every loaded cell,
+  soak window and `bed smoke` path requires the client's `summary.json` to state `sent`, `ok`,
+  `failed`, `skipped` and `unfinished` as unsigned integers: any missing or non-unsigned-integer
+  counter is recorded as 0 but warns on the cell or soak record (and fails the `bed smoke` path).
+  A `bed smoke` path also fails when `unfinished` or `skipped` is above 0, and names the nonzero
+  count on its line.
+  `cpu`, `alloc`, `mem` and `bed smoke`
+  read the mock engines' script counters before and after their load and judge each worker's
+  difference on its own (as `live` does), so a startup probe miss is not charged and in `bed
+  smoke` one path's miss is not charged to the next; a worker unreadable at either point (or
+  whose answer does not state both `hits` and `misses` as unsigned integers) adds nothing to
+  hits or misses and counts once per failed read, and a worker whose hits or misses went down
+  during the load adds nothing and counts as unreadable.
 
 Measured spreads on one shared many-core machine (1-minute load 19-36), the same binary on
 both sides, three interleaved repeats per side, 10,000 requests per cell, the gateway pinned
@@ -251,8 +265,8 @@ commit's first parent against the pull request, built by the same cargo line (`p
 on the chat, stream and tools paths, 4,000 requests per cell at half the bed's rates, 3+3 interleaved cells, judged by
 `.github/bench-gates/gateway-perf.toml` (allocation calls, KiB and user instructions at 2 %,
 anonymous RSS at 10 %; the whole RSS, its peak, its file part, CPU time and cycles report only). The
-job reads both gateway binaries whole right before it measures, so both files are in the
-page cache when the cells start. The job is ADVISORY: the tables go to the step
+job copies both gateway binaries right before it measures, so both files are in the
+page cache, written the same way, when the cells start. The job is ADVISORY: the tables go to the step
 summary, to a comment on the pull request when the token may write one, and to the
 `gateway-perf-<sha>` artifact (with `results.json`, the per-repeat values); its verdict never
 fails the job. A hosted runner exposes no hardware counters, so the instruction ids are
@@ -261,11 +275,23 @@ absent there and the exact allocation counts carry the judgement; the artifact's
 
 ## The capacity rule of `perf-live`
 
-A step holds when TTFT p99, end-to-end p99 and the error rate are within the SLO flags and
-the achieved rate is within 95 % of the offered one. The capacity is the HIGHEST offered step
-at which the SLO holds; the strict reading (the last holding step before the first failing
-one) is printed beside it, with the failing steps below the hold named. Steps run on a fresh
-gateway each, so a step never inherits the previous step's queue.
+A step holds when TTFT p99, end-to-end p99 and the error rate (failed, skipped and cut-off
+requests over the requests due, `sent + skipped`) are within the SLO flags, the
+achieved rate is within 95 % of the offered one, and the client's `summary.json` states `sent`,
+`ok`, `failed`, `skipped` and `unfinished` as unsigned integers (any missing or
+non-unsigned-integer counter keeps the step from holding). The capacity is the HIGHEST offered step
+that holds; the strict reading (the last holding step before the first failing one) is printed
+beside it, with the failing steps below the hold named. Steps run on a fresh gateway each, so a
+step never inherits the previous step's queue. `live` reads the mock engines' script counters
+(hits, misses, unreadable counters, and queued answers left) before the client starts and after
+it stops, and judges each worker's difference on its own, so the bring-up probe is not counted:
+a step with script misses (answers served by the engine simulator instead of the script),
+unreadable counters (including a worker answer without both `hits` and `misses` as unsigned
+integers), or a worker whose counters went down during the step (counted as unreadable, adding
+nothing to hits or misses) does not hold.
+When any step of any side has script misses, unreadable script counters, or unreadable client
+summary counters, `live` writes `live.json` and `live.md` and exits 2, as `cpu`, `alloc` and
+`mem` do; SLO breaches on steps with readable summaries and clean script counters still exit 0.
 
 ## The crate
 
@@ -286,7 +312,9 @@ gateway each, so a step never inherits the previous step's queue.
 
 A run directory holds `cells/<side>/<path>/<repeat>/` (the bed's logs, `summary.json` of the
 client, `perf.csv`, `cell.json`), `cells.json`, `results.json`, `numbers.md`, `gate.md`
-(`live.md` / `live.json` for a ramp). `python3 scripts/bench_gate.py compare --gates <toml>
+(`live.md` / `live.json` for a ramp). A `summary.json` left in the output folder by an earlier
+run is removed before the load client starts, so a client that ends without writing fails the
+run instead of reusing it. `python3 scripts/bench_gate.py compare --gates <toml>
 <run>/results.json` re-evaluates a run with the Python gate.
 
 Ports: a free block from 29700 (gateway, +1 metrics, +9 the mock admin API, +10.. the

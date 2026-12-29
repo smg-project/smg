@@ -1,4 +1,4 @@
-shows: A rule's second header pins a request that carries it alone, and a request carrying both headers follows the pin of the first.
+shows: The key's second source pins a request that carries it alone, and a request carrying both follows the pin of the first.
 
 workers:
   # One decode pass every 100 ms: a request of N output tokens runs N passes.

@@ -17,7 +17,7 @@ use serde_json::{json, Value};
 use smg_data_connector::{
     with_request_context, ConditionalStore, RequestContext as StorageRequestContext, ResponseId,
     ResponseStorage, ResponseStorageError, StorageFailure, StoredResponse,
-    TERMINAL_RESPONSE_STATUSES,
+    TERMINAL_RESPONSE_STATUSES, UNSTORED_RETENTION,
 };
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
@@ -55,9 +55,6 @@ const TERMINAL_WRITE_RETRIES: u32 = 30;
 pub(crate) fn terminal_write_window(watch: Duration) -> Duration {
     watch.saturating_mul(TERMINAL_WRITE_RETRIES)
 }
-
-/// Match the public API's roughly ten-minute polling window after a `store: false` response ends.
-pub(crate) const UNSTORED_RETENTION: Duration = Duration::from_secs(10 * 60);
 
 /// The gateway and the store's conditional writes must agree on which statuses close a record.
 pub(crate) fn is_terminal(status: &str) -> bool {
@@ -351,12 +348,12 @@ fn retire_unstored(
                 .await
         };
         let expired = under_context(request_context.clone(), expire).await;
-        // Stores without deadlines return Ok by default. A deadline error leaves only our timer.
+        // Stores without deadlines return Ok by default.
         if let Err(e) = expired {
             warn!(
                 response_id = %id,
                 error = %e,
-                "Failed to set the store's deadline on the unstored background response record; only this gateway's timer retires it"
+                "Failed to set the store's deadline on the unstored background response record"
             );
         }
         tokio::time::sleep(after).await;
@@ -514,19 +511,25 @@ async fn close_retrying(
     }
 }
 
+fn non_empty_error_code(response: &Response) -> Option<String> {
+    let code = error::extract_error_code_from_response(response);
+    (!code.is_empty()).then(|| code.to_string())
+}
+
 pub(crate) async fn error_object(response: Response) -> Value {
     let status = response.status();
+    let ext_code = non_empty_error_code(&response);
     let body = to_bytes(response.into_body(), 1 << 20)
         .await
         .unwrap_or_default();
-    error_object_from(status, &body)
+    error_object_from(status, ext_code.as_deref(), &body)
 }
 
-fn error_object_from(status: StatusCode, body: &[u8]) -> Value {
+fn error_object_from(status: StatusCode, ext_code: Option<&str>, body: &[u8]) -> Value {
     let parsed: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
     let error = &parsed["error"];
-    let code = error["code"]
-        .as_str()
+    let code = ext_code
+        .or_else(|| error["code"].as_str().filter(|s| !s.is_empty()))
         .map(str::to_string)
         .unwrap_or_else(|| {
             if status.is_client_error() {
@@ -542,6 +545,14 @@ fn error_object_from(status: StatusCode, body: &[u8]) -> Value {
     json!({ "code": code, "message": message })
 }
 
+pub(crate) async fn split_error(response: Response) -> (Value, Response) {
+    let ext_code = non_empty_error_code(&response);
+    let (parts, body) = response.into_parts();
+    let bytes = to_bytes(body, 1 << 20).await.unwrap_or_default();
+    let error = error_object_from(parts.status, ext_code.as_deref(), &bytes);
+    (error, Response::from_parts(parts, Body::from(bytes)))
+}
+
 pub(crate) async fn close_before_stream(
     storage: &Arc<dyn ResponseStorage>,
     request_context: Option<StorageRequestContext>,
@@ -551,10 +562,8 @@ pub(crate) async fn close_before_stream(
     if response.status().is_success() {
         return response;
     }
-    let (parts, body) = response.into_parts();
-    let bytes = to_bytes(body, 1 << 20).await.unwrap_or_default();
-    let error = error_object_from(parts.status, &bytes);
-    info!(response_id = %id, status = %parts.status, "Background stream failed before it opened");
+    let (error, response) = split_error(response).await;
+    info!(response_id = %id, status = %response.status(), "Background stream failed before it opened");
     if close(
         storage,
         id,
@@ -584,7 +593,7 @@ pub(crate) async fn close_before_stream(
             .await;
         });
     }
-    Response::from_parts(parts, Body::from(bytes))
+    response
 }
 
 pub(crate) type BackgroundWork = Box<

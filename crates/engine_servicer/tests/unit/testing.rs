@@ -4,15 +4,19 @@ use std::{
     net::{SocketAddr, TcpStream},
     panic::Location,
     path::Path,
-    sync::{mpsc, Arc, Mutex, OnceLock, PoisonError},
+    sync::{mpsc, Arc, LazyLock, Mutex, OnceLock, PoisonError},
     thread,
     time::Duration,
 };
 
 use engine_zmq_client::mock_engine::MOCK_DEADLINE;
 use smg_grpc_client::common_proto::KvEventBatch;
-use tokio::time::timeout;
-use tonic::Streaming;
+use tokio::{
+    runtime::{Builder, Runtime},
+    sync::oneshot,
+    time::timeout,
+};
+use tonic::{transport::Channel, Streaming};
 use tracing::{
     subscriber::{DefaultGuard, NoSubscriber},
     Dispatch,
@@ -20,6 +24,27 @@ use tracing::{
 use tracing_subscriber::EnvFilter;
 
 use crate::{kv_events::KvEventRelay, ServicerConfig};
+
+/// Drive the gRPC connection while the test thread blocks in `server.stop()`.
+/// Otherwise the client cannot answer the HTTP/2 shutdown handshake until
+/// the server has waited out its entire drain grace.
+pub(crate) async fn grpc_channel(address: String) -> Channel {
+    static CLIENTS: LazyLock<Runtime> = LazyLock::new(|| {
+        Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .expect("gRPC test client runtime")
+    });
+    let endpoint = Channel::from_shared(format!("http://{address}"))
+        .expect("grpc address")
+        .timeout(MOCK_DEADLINE);
+    CLIENTS
+        .spawn(async move { endpoint.connect().await })
+        .await
+        .expect("gRPC connection task")
+        .expect("grpc client")
+}
 
 /// A probed TCP port is not reserved, so parallel tests could pick the same one and a mock engine
 /// would handshake with another test's servicer and wait forever.
@@ -450,4 +475,41 @@ pub(crate) async fn replayed_from_the_publishers_start(
         (4, 4, 0),
         "{counts:?}"
     );
+}
+
+pub(crate) async fn get_loads_across_disconnect<T, F, D, Fut>(
+    loads: F,
+    disconnect: D,
+) -> Result<T, tonic::Status>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T, tonic::Status> + Send + 'static,
+    D: FnOnce() -> Fut,
+    Fut: Future<Output = ()>,
+{
+    struct ClearHook;
+    impl Drop for ClearHook {
+        fn drop(&mut self) {
+            crate::servicer::AFTER_LOADS_ENGINE_FOR_TEST.with(|slot| {
+                slot.borrow_mut().take();
+            });
+        }
+    }
+
+    let (entered_tx, entered_rx) = oneshot::channel();
+    let (resume_tx, resume_rx) = mpsc::channel();
+    let task = tokio::task::spawn_blocking(move || {
+        let _clear = ClearHook;
+        crate::servicer::AFTER_LOADS_ENGINE_FOR_TEST.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(move || {
+                let _ = entered_tx.send(());
+                let _ = resume_rx.recv();
+            }));
+        });
+        loads()
+    });
+    entered_rx.await.expect("loads_engine hook fired");
+    disconnect().await;
+    let _ = resume_tx.send(());
+    task.await.expect("loads task joined")
 }

@@ -13,21 +13,14 @@ async fn a_request_put_out_that_a_report_states_hands_its_room_on_at_the_next_re
             { "limit": 1, "metrics": [{ "name": "load.queued" }, { "name": "sent.requests" }], "reopen_at_percent": 25 },
         ],
     });
-    let mut document = putting_out(holding(stock("round_robin"), 1, load_limits, 4));
-    document.view.max_report_age_ms = Some(15_000);
+    let document = putting_out(holding(stock("round_robin"), 1, load_limits, 4));
     let engine = hosted(&document);
     let members = PublishedList::new(pool(2));
     let single = |priority: i32, ticket: Option<Ticket>| {
         request(priority, 0, ticket, WorkerLists::Single(members.lent()))
     };
-    // A load limit that reads a report counts no worker ahead of one: the
-    // first request waits for each worker's first report.
-    let Err(Unplaced::Held(first)) = engine.place(&single(-100, None)).map(|_| ()) else {
-        panic!("no worker is counted ahead of its first report");
-    };
     engine.reported(&stating_queued([0, 0]), Instant::now());
-    assert_eq!(engine.turn(first).await, Turn::Now, "two workers of one");
-    let mut stays = single_on(engine, &members, 0, -100, Some(first)).expect("room");
+    let mut stays = single_on(engine, &members, 0, -100, None).expect("room");
     let (out, wait) = engine.preemptible(|| single_on(engine, &members, 1, -100, None));
     let mut out = out.expect("room");
     let wait = wait.expect("a band under the queue is listed");
@@ -110,8 +103,7 @@ fn gates_close(rows: &[(f64, f64, u8, i32, i32)]) {
                 },
             ],
         });
-        let mut document = holding(stock("round_robin"), 1, load_limits, 4);
-        document.view.max_report_age_ms = Some(15_000);
+        let document = holding(stock("round_robin"), 1, load_limits, 4);
         let engine = hosted(&document);
         let list = pool(1);
         let members = PublishedList::new(Arc::clone(&list));
@@ -149,8 +141,7 @@ fn a_report_only_limit_never_puts_a_request_out() {
             { "limit": 1, "metrics": [{ "name": "load.queued" }] },
         ],
     });
-    let mut document = putting_out(holding(stock("round_robin"), 1, load_limits, 4));
-    document.view.max_report_age_ms = Some(15_000);
+    let document = putting_out(holding(stock("round_robin"), 1, load_limits, 4));
     let engine = hosted(&document);
     let members = PublishedList::new(pool(2));
     let listed = two_listed(engine, &members);

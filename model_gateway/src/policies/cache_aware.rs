@@ -3,7 +3,9 @@
 
 use std::{
     borrow::Cow,
+    cell::Cell,
     collections::{HashMap, HashSet},
+    marker::PhantomData,
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, Weak,
@@ -16,7 +18,7 @@ use arc_swap::ArcSwap;
 use kv_index::PLACEMENT_HOLDER_CAP;
 use kv_index::{
     compute_request_content_hashes, request_prefix_hashes, salt::request_content_hashes_with_seed,
-    ContentHash, ModelPlacements, ModelTrees, OverlapScores, TenantId, TokenTree, Tree,
+    ContentHash, GroupCap, ModelPlacements, ModelTrees, SequenceHash, TenantId, TokenTree, Tree,
 };
 use parking_lot::RwLock;
 use rand::RngExt;
@@ -38,16 +40,23 @@ use super::{
     },
     least_load::DEFAULT_MEAN_PREFILL_TOKENS,
     normalize_model_key,
-    selection_tag::{self, PickClass},
     utils::PeriodicTask,
     CacheAwareConfig, CacheNamespace, LeastLoadPolicy, LoadBalancingPolicy, NamedList,
     SelectWorkerInfo, WorkerRole,
 };
 use crate::{
     config::CacheIndexKind,
+    kv_events::{
+        event_monitor::KvEventMonitor,
+        index_backend::{KvIndex, CHAIN_INDEX_MAX_WORKERS},
+    },
     mesh::adapters::tree_sync::{RepairEntry, TreeDelta, TreeRepairPage, TreeSyncAdapter},
-    observability::{cache_trace, metrics::Metrics},
-    policies::kv_index::{event_monitor::KvEventMonitor, index_backend::KvIndex},
+    observability::{
+        cache_trace,
+        metrics::Metrics,
+        selection_tag::{self, PickClass},
+    },
+    routers::common::cache_namespace::{keyed_prefill_tokens, PrefillImagePrefix},
 };
 
 const WARMUP_MISS_BLOCKS: f64 = 4.0;
@@ -254,6 +263,7 @@ fn fresh_rank_load(
     local_at_sample: Option<usize>,
     now: Instant,
     fallback: Instant,
+    rank_fresh_at: Option<&[Option<Instant>]>,
     max_age: Duration,
     require_complete: bool,
 ) -> Option<FreshRankLoad> {
@@ -271,8 +281,11 @@ fn fresh_rank_load(
     let mut per_worker: Option<rustc_hash::FxHashMap<Option<&str>, (u64, u64)>> =
         (!is_dp).then(rustc_hash::FxHashMap::default);
 
-    for rank in &report.loads {
-        let at = rank.sampled_at.unwrap_or(fallback);
+    for (i, rank) in report.loads.iter().enumerate() {
+        let at = rank_fresh_at
+            .and_then(|fresh| fresh.get(i).copied().flatten())
+            .or(rank.sampled_at)
+            .unwrap_or(fallback);
         if now.saturating_duration_since(at) > max_age {
             if require_complete {
                 return None;
@@ -317,12 +330,14 @@ fn fresh_rank_load_for(
     worker: &Arc<dyn Worker>,
     require_complete: bool,
 ) -> Option<FreshRankLoad> {
-    let (report, sampled_at, local_at_sample) = loads.report_for_worker(worker)?;
+    let (report, sampled_at, local_at_sample, rank_fresh_at) =
+        loads.report_fresh_for_worker(worker)?;
     fresh_rank_load(
         report,
         local_at_sample,
         now,
         sampled_at,
+        rank_fresh_at,
         SPILL_REPORT_MAX_AGE,
         require_complete,
     )
@@ -373,12 +388,6 @@ pub struct CacheAwarePolicy {
     mesh_attached: AtomicBool,
     mesh_tree_sync: RwLock<Option<Arc<TreeSyncAdapter>>>,
     placement_index: Arc<ModelPlacements>,
-}
-
-impl From<CacheNamespace> for [u32; 2] {
-    fn from(namespace: CacheNamespace) -> Self {
-        namespace.token_marker()
-    }
 }
 
 fn hash_token_head(namespace: Option<CacheNamespace>, head: &[u32]) -> u64 {
@@ -525,22 +534,10 @@ impl CacheAwarePolicy {
     ) -> (Cow<'a, [u32]>, usize) {
         let page_size = self.config.block_size.max(1);
         if info.role == WorkerRole::Prefill {
-            if let Ok(Some(marked)) = PREFILL_IMAGE_PREFIX.try_with(|prefix| {
-                let mut marked = tokens.to_vec();
-                for (offset, marker) in prefix.iter() {
-                    marked
-                        .get_mut(*offset..*offset + marker.len())?
-                        .copy_from_slice(marker);
-                }
-                Some(marked)
+            if let Ok(Some((marked, marker_len))) = PREFILL_IMAGE_PREFIX.try_with(|prefix| {
+                keyed_prefill_tokens(info.cache_namespace, tokens, prefix, page_size)
             }) {
-                return match info.cache_namespace {
-                    Some(namespace) => (
-                        Cow::Owned(namespace.prefixed_tokens(&marked, page_size)),
-                        CacheNamespace::token_marker_len(page_size),
-                    ),
-                    None => (Cow::Owned(marked), 0),
-                };
+                return (Cow::Owned(marked), marker_len);
             }
         }
         CacheNamespace::keyed_tokens(info.cache_namespace, tokens, page_size)
@@ -954,11 +951,71 @@ impl TreeHandle for CacheAwarePolicy {
     }
 }
 
+#[cfg_attr(test, derive(Clone))]
 struct OverlapCandidate {
     idx: usize,
     raw_score: f64,
     effective_score: f64,
     group_cap: Option<(u32, u32)>,
+}
+
+/// Max holder-indexed capacity retained per thread (`scores`, `caps`, `candidates`), matching
+/// `CHAIN_INDEX_MAX_WORKERS` (1,024 = 64 KiB/thread across the three buffers).
+const SCORE_SCRATCH_MAX_HOLDERS: usize = CHAIN_INDEX_MAX_WORKERS;
+
+/// Max group-prefix capacity retained per thread: 8,192 blocks covers a 128K-token prompt at the
+/// default 16-token block size (64 KiB/thread); longer hybrid spikes shrink back on drop.
+const SCORE_SCRATCH_MAX_PREFIXES: usize = 8_192;
+
+#[derive(Default)]
+struct ScoreScratch {
+    scores: Vec<(u32, u32)>,
+    prefixes: Vec<SequenceHash>,
+    caps: Vec<GroupCap>,
+    candidates: Vec<OverlapCandidate>,
+}
+
+thread_local! {
+    static OVERLAP_SCRATCH: Cell<ScoreScratch> = const {
+        Cell::new(ScoreScratch {
+            scores: Vec::new(),
+            prefixes: Vec::new(),
+            caps: Vec::new(),
+            candidates: Vec::new(),
+        })
+    };
+}
+
+/// `!Send` so a thread's scratch buffer stays on the thread that took it.
+struct ScoreBuf {
+    scratch: ScoreScratch,
+    _not_send: PhantomData<*const ()>,
+}
+
+impl std::ops::Deref for ScoreBuf {
+    type Target = [OverlapCandidate];
+
+    fn deref(&self) -> &[OverlapCandidate] {
+        &self.scratch.candidates
+    }
+}
+
+impl Drop for ScoreBuf {
+    fn drop(&mut self) {
+        let mut scratch = std::mem::take(&mut self.scratch);
+        if scratch.scores.capacity() == 0 {
+            return;
+        }
+        scratch.scores.clear();
+        scratch.scores.shrink_to(SCORE_SCRATCH_MAX_HOLDERS);
+        scratch.prefixes.clear();
+        scratch.prefixes.shrink_to(SCORE_SCRATCH_MAX_PREFIXES);
+        scratch.caps.clear();
+        scratch.caps.shrink_to(SCORE_SCRATCH_MAX_HOLDERS);
+        scratch.candidates.clear();
+        scratch.candidates.shrink_to(SCORE_SCRATCH_MAX_HOLDERS);
+        let _ = OVERLAP_SCRATCH.try_with(|cell| cell.set(scratch));
+    }
 }
 
 #[derive(Debug)]
@@ -969,7 +1026,7 @@ struct Rows {
     index: Weak<KvIndex>,
     reused: u64,
     id_at: Vec<Option<u32>>,
-    row_of: HashMap<u32, u32>,
+    row_of: rustc_hash::FxHashMap<u32, u32>,
     fleet_level: usize,
     warming: Vec<u32>,
     thin: Vec<u32>,
@@ -982,7 +1039,8 @@ impl Rows {
         // the rows a count the index has moved past.
         let reused = indexer.numbers_reused();
         let mut id_at = Vec::with_capacity(workers.len());
-        let mut row_of = HashMap::with_capacity(workers.len());
+        let mut row_of =
+            rustc_hash::FxHashMap::with_capacity_and_hasher(workers.len(), Default::default());
         let mut sized: Vec<Option<(usize, usize)>> = Vec::with_capacity(workers.len());
         for (row, worker) in workers.iter().enumerate() {
             let id = indexer.worker_id(worker.url());
@@ -1271,8 +1329,6 @@ impl LoadBalancingPolicy for CacheAwarePolicy {
         self
     }
 }
-
-pub(crate) type PrefillImagePrefix = Arc<[(usize, [u32; 4])]>;
 
 tokio::task_local! {
     static PREFILL_IMAGE_PREFIX: PrefillImagePrefix;
@@ -2479,7 +2535,8 @@ impl CacheAwarePolicy {
             block_size,
             Gather::All { cap: None },
             &SelectWorkerInfo::default(),
-        );
+        )
+        .to_vec();
         candidates.retain(|candidate| healthy_indices.contains(&candidate.idx));
         if !candidates.is_empty() {
             Self::apply_overlap_decay(
@@ -2506,7 +2563,7 @@ impl CacheAwarePolicy {
         tuning: &OverlapTuning<'_>,
         gather: Gather,
         info: &SelectWorkerInfo,
-    ) -> Vec<OverlapCandidate> {
+    ) -> ScoreBuf {
         let mut candidates = Self::overlap_holders(
             workers,
             content_hashes,
@@ -2522,7 +2579,7 @@ impl CacheAwarePolicy {
 
         Self::apply_overlap_decay(
             workers,
-            &mut candidates,
+            &mut candidates.scratch.candidates,
             content_hashes.len(),
             block_size,
             tuning,
@@ -2539,29 +2596,50 @@ impl CacheAwarePolicy {
         block_size: usize,
         gather: Gather,
         info: &SelectWorkerInfo,
-    ) -> Vec<OverlapCandidate> {
+    ) -> ScoreBuf {
         if content_hashes.is_empty() {
-            return Vec::new();
+            return ScoreBuf {
+                scratch: ScoreScratch::default(),
+                _not_send: PhantomData,
+            };
         }
+        let mut buf = ScoreBuf {
+            scratch: OVERLAP_SCRATCH.try_with(Cell::take).unwrap_or_default(),
+            _not_send: PhantomData,
+        };
 
+        let scratch = &mut buf.scratch;
         let started = Instant::now();
-        let mut overlap = indexer.find_matches(content_hashes, false);
+        indexer.score_into(content_hashes, false, |worker, score| {
+            scratch.scores.push((worker, score));
+        });
         Metrics::record_kv_index_lookup(indexer.name(), started.elapsed().as_secs_f64());
-        if overlap.scores.is_empty() {
-            return Vec::new();
+        if scratch.scores.is_empty() {
+            return buf;
         }
-        let caps = indexer.cap_by_groups(content_hashes, block_size, &mut overlap);
+        indexer.cap_scores_by_groups(
+            content_hashes,
+            block_size,
+            &mut scratch.scores,
+            &mut scratch.prefixes,
+            &mut scratch.caps,
+        );
         // The reuse count is read after both reads of the index by id: an id handed on since the
         // rows were read holds its new worker's blocks.
-        if overlap.scores.is_empty() || !table.rows().numbered(indexer) {
-            return Vec::new();
+        if scratch.scores.is_empty() || !table.rows().numbered(indexer) {
+            return buf;
         }
 
-        let mut candidates = match gather {
-            Gather::TopGroup { cap } => Self::top_group(workers, table, &overlap, cap, info),
-            Gather::All { cap } => Self::all_holders(workers, table, &overlap, cap, info),
-        };
-        for cap in &caps {
+        let candidates = &mut scratch.candidates;
+        match gather {
+            Gather::TopGroup { cap } => {
+                Self::top_group(workers, table, &mut scratch.scores, cap, info, candidates);
+            }
+            Gather::All { cap } => {
+                Self::all_holders(workers, table, &scratch.scores, cap, info, candidates);
+            }
+        }
+        for cap in &scratch.caps {
             let Some(idx) = table.candidate(cap.worker, workers) else {
                 continue;
             };
@@ -2572,7 +2650,7 @@ impl CacheAwarePolicy {
         // Downstream reads candidates in slice order: the all-workers merge
         // in `resolve_selection` and the tie-breaks.
         candidates.sort_unstable_by_key(|candidate| candidate.idx);
-        candidates
+        buf
     }
 
     /// When no deepest holder is in this pool and routable (a PD role's pool sharing the model's
@@ -2580,45 +2658,54 @@ impl CacheAwarePolicy {
     fn top_group(
         workers: &[Arc<dyn Worker>],
         table: &PoolTable<'_>,
-        overlap: &OverlapScores,
+        overlap: &mut [(u32, u32)],
         cap: Option<usize>,
         info: &SelectWorkerInfo,
-    ) -> Vec<OverlapCandidate> {
-        let deepest = overlap.scores.values().copied().max().unwrap_or(0);
+        all: &mut Vec<OverlapCandidate>,
+    ) {
+        let deepest = overlap.iter().map(|&(_, score)| score).max().unwrap_or(0);
         if deepest == 0 {
-            return Vec::new();
+            return;
         }
-        let group = Self::holders_at(workers, table, overlap, deepest, cap, info);
-        if !group.is_empty() {
-            return group;
+        Self::holders_at(workers, table, overlap, deepest, cap, info, all);
+        if !all.is_empty() {
+            return;
         }
-        let mut all = Self::all_holders(workers, table, overlap, None, info);
+        Self::all_holders(workers, table, overlap, None, info, all);
         let best = all
             .iter()
             .map(|candidate| candidate.raw_score)
             .fold(0.0_f64, f64::max);
         all.retain(|candidate| candidate.raw_score == best);
-        Self::draw(&mut all, cap);
-        all
+        Self::draw(all, cap);
     }
 
     fn holders_at(
         workers: &[Arc<dyn Worker>],
         table: &PoolTable<'_>,
-        overlap: &OverlapScores,
+        overlap: &mut [(u32, u32)],
         depth: u32,
         cap: Option<usize>,
         info: &SelectWorkerInfo,
-    ) -> Vec<OverlapCandidate> {
-        let mut tied: Vec<u32> = overlap
-            .scores
-            .iter()
-            .filter(|(_, &score)| score == depth)
-            .map(|(&id, _)| id)
-            .collect();
-        Self::draw(&mut tied, cap);
-        let mut group = Vec::with_capacity(tied.len());
-        for id in tied {
+        group: &mut Vec<OverlapCandidate>,
+    ) {
+        let mut tied = 0;
+        for index in 0..overlap.len() {
+            if overlap[index].1 == depth {
+                overlap.swap(index, tied);
+                tied += 1;
+            }
+        }
+        let take = cap.map_or(tied, |limit| limit.min(tied));
+        if take < tied {
+            let mut rng = rand::rng();
+            for index in 0..take {
+                let chosen = rng.random_range(index..tied);
+                overlap.swap(index, chosen);
+            }
+        }
+        group.reserve(take);
+        for &(id, _) in &overlap[..take] {
             let Some(idx) = table.candidate(id, workers) else {
                 continue;
             };
@@ -2632,7 +2719,6 @@ impl CacheAwarePolicy {
                 group_cap: None,
             });
         }
-        group
     }
 
     fn draw<T>(items: &mut Vec<T>, cap: Option<usize>) {
@@ -2653,12 +2739,13 @@ impl CacheAwarePolicy {
     fn all_holders(
         workers: &[Arc<dyn Worker>],
         table: &PoolTable<'_>,
-        overlap: &OverlapScores,
+        scores: &[(u32, u32)],
         cap: Option<usize>,
         info: &SelectWorkerInfo,
-    ) -> Vec<OverlapCandidate> {
-        let mut candidates: Vec<OverlapCandidate> = Vec::with_capacity(overlap.scores.len());
-        for (&id, &score) in &overlap.scores {
+        candidates: &mut Vec<OverlapCandidate>,
+    ) {
+        candidates.reserve(scores.len());
+        for &(id, score) in scores {
             if score == 0 {
                 continue;
             }
@@ -2682,7 +2769,6 @@ impl CacheAwarePolicy {
                 candidates.truncate(cap);
             }
         }
-        candidates
     }
 
     fn apply_overlap_decay(

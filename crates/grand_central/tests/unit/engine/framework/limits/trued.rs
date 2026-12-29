@@ -1,5 +1,7 @@
 use std::{cell::Cell, mem::size_of};
 
+#[cfg(feature = "controller")]
+use super::super::spending as limit_spending;
 use super::*;
 
 impl<const N: usize> Counters<N> {
@@ -45,7 +47,7 @@ impl Charged {
     }
 
     fn made(&self) -> Again {
-        let again = [Again::Sized, Again::Taking, Again::Unsized];
+        let again = [Again::Sized, Again::Taking, Again::Unsized, Again::Carried];
         let made = again.into_iter().find(|again| self.is(*again));
         made.unwrap_or(Again::No)
     }
@@ -64,7 +66,7 @@ fn true_up(
         tokens_cached: 0,
     };
     let by_kind = limits.iter().any(Limit::counts_by_kind);
-    super::super::true_up(limits, by_kind, charged, counts, now);
+    super::super::true_up(limits, by_kind, charged, counts, false, now);
 }
 
 fn a_minute(tokens: u32) -> [Limit; 1] {
@@ -262,11 +264,17 @@ fn a_word_names_the_limits_of_tokens_that_charged_its_request() {
 
     let passed = judge_marking(&limits, NOBODY, 100, MINUTE, |_| ())
         .expect("no limit that enforces refuses");
-    assert_eq!(passed, 0b0101);
+    assert_eq!(passed, 0b1101);
     let word = Charged::first(&limits, 0, passed, NOBODY, 100);
-    assert_eq!(word.limits(), 0b0100);
+    assert_eq!(word.limits(), 0b1100);
+    true_up(&limits, word, 120, 30, || MINUTE);
+    assert_eq!(limits[3].spent(NOBODY), Some(150.0));
     let again = Charged::again(&limits, 0, NOBODY, 100, false);
-    assert_eq!(again.limits(), 0b0100, "no limit by tenant reads it");
+    assert_eq!(
+        again.limits(),
+        0b1110,
+        "no-tenant settles tenant limits too"
+    );
 
     let counted = [Limit::new(RateLimitBy::Admission, Some(10), None, 1.0)];
     let passed = judge_marking(&counted, a, 100, MINUTE, |_| ()).expect("counted alone");
@@ -277,7 +285,7 @@ fn a_word_names_the_limits_of_tokens_that_charged_its_request() {
 }
 
 #[test]
-fn a_tenant_that_passed_uncounted_past_the_bound_takes_the_word_of_no_limit() {
+fn a_tenant_past_the_bound_marks_and_trues_up_the_shared_overflow_bucket() {
     let limits = [Limit::new(RateLimitBy::Tenant, None, Some(1_000), 1.0).enforcing(true)];
     let tenants = u64::try_from(TENANTS).expect("a count that fits");
     for number in 0..tenants {
@@ -287,9 +295,16 @@ fn a_tenant_that_passed_uncounted_past_the_bound_takes_the_word_of_no_limit() {
         );
     }
     let new = tenant(tenants);
-    let passed = judge_marking(&limits, new, 100, MINUTE, |_| ()).expect("it passes uncounted");
-    assert_eq!(passed, 0, "the limit took nothing of it");
-    assert!(!Charged::first(&limits, 0, passed, new, 100).any());
+    let passed =
+        judge_marking(&limits, new, 100, MINUTE, |_| ()).expect("charged to overflow fallback");
+    assert_eq!(passed, 0b0001_0001, "charged and marked as overflow");
+    let word = Charged::first(&limits, 0, passed, new, 100);
+    assert!(word.any());
+    true_up(&limits, word, 120, 30, || MINUTE);
+    let Slot::Plain(Counters::Tenants(table)) = &limits[0].state().counters else {
+        panic!("a tenant table");
+    };
+    assert_eq!(table.past_bound_spent()[1], 150.0);
 }
 
 fn overflowed() -> ([Limit; 1], u64) {
@@ -302,8 +317,8 @@ fn overflowed() -> ([Limit; 1], u64) {
         );
     }
     let late = tenant(tenants);
-    let passed = judge_marking(&limits, late, 40, MINUTE, |_| ()).expect("it passes uncounted");
-    assert!(!Charged::first(&limits, 0, passed, late, 40).any());
+    let passed = judge_marking(&limits, late, 40, MINUTE, |_| ()).expect("charged to overflow");
+    assert!(Charged::first(&limits, 0, passed, late, 40).any());
     limits[0].sweep(3 * MINUTE);
     assert_eq!(limits[0].held(), 0, "every counter has filled again");
     (limits, late)
@@ -430,4 +445,317 @@ fn a_counter_settles_by_the_gateway_limiters_rule() {
             assert_eq!(left(&counter), settled, "spent {spent}, delta {delta}");
         }
     }
+}
+
+#[test]
+fn a_carried_over_limit_tracks_continuity_and_settles_per_limit() {
+    let gen1 = [Limit::new(RateLimitBy::Admission, None, Some(1_000), 1.0).enforcing(true)];
+    gen1[0].held_under(1);
+    let first = charged(&gen1, NOBODY, 100, MINUTE);
+
+    let gen2 = [
+        Limit::new(RateLimitBy::Admission, None, Some(2_000), 1.0).enforcing(true),
+        Limit::new(RateLimitBy::Admission, None, Some(1_000), 1.0).enforcing(true),
+    ];
+    for limit in &gen2 {
+        limit.held_under(2);
+    }
+    gen2[0].succeed(&gen1[0]);
+    let _other = charged(&gen2, NOBODY, 100, MINUTE);
+    assert_eq!(gen2[0].carried_since()[0], 1);
+    assert_eq!(gen2[1].carried_since()[0], 2);
+
+    let word = Charged::turned(&gen2, 0, (1, first), (NOBODY, 100));
+    assert_eq!(word.made(), Again::Carried);
+    true_up(&gen2, word, 30, 10, || MINUTE);
+    assert_eq!(gen2[0].spent(NOBODY), Some(140.0));
+    assert_eq!(gen2[1].spent(NOBODY), Some(100.0));
+    true_up(&gen2, word, 120, 30, || MINUTE);
+    assert_eq!(gen2[0].spent(NOBODY), Some(190.0));
+    assert_eq!(gen2[1].spent(NOBODY), Some(150.0));
+    let resized = Charged::turned(&gen2, 0, (1, first), (NOBODY, 99));
+    assert_eq!(resized.made(), Again::Taking, "it was not charged 99");
+
+    let dropped = Limit::new(RateLimitBy::Admission, Some(60), None, 1.0).enforcing(true);
+    dropped.held_under(3);
+    dropped.succeed(&gen2[0]);
+    assert_eq!(dropped.carried_since()[0], u64::MAX);
+    let added_back = Limit::new(RateLimitBy::Admission, None, Some(1_000), 1.0).enforcing(true);
+    added_back.held_under(4);
+    added_back.succeed(&dropped);
+    assert_eq!(added_back.carried_since()[0], 4);
+    assert_eq!(
+        Charged::turned(&[added_back], 0, (1, first), (NOBODY, 100)).made(),
+        Again::Taking
+    );
+}
+
+#[test]
+fn adding_a_token_budget_tracks_continuity_per_amount_and_requires_shared_state() {
+    let of_kinds = |input: Option<u32>| {
+        let limit = Limit::new(RateLimitBy::Admission, None, None, 1.0);
+        [limit
+            .with_kinds([None, Some(1_000), None, input], 1.0)
+            .enforcing(true)]
+    };
+    let gen1 = of_kinds(None);
+    gen1[0].held_under(1);
+    let first = charged(&gen1, NOBODY, 100, MINUTE);
+    let gen2 = of_kinds(Some(1_000));
+    gen2[0].held_under(2);
+    // The engine settles the standing limits ahead of a push.
+    gen1[0].settle(MINUTE + 1);
+    gen2[0].succeed(&gen1[0]);
+    let _other = charged(&gen2, NOBODY, 500, MINUTE + 1);
+
+    let word = Charged::turned(&gen2, 0, (1, first), (NOBODY, 100));
+    true_up(&gen2, word, 30, 0, || MINUTE + 1);
+    // One microsecond of refill is far under a token.
+    let spent = |amount| gen2[0].spent_of(NOBODY, amount).map(f64::round);
+    assert_eq!(spent(LimitAmount::UncachedTokens), Some(530.0));
+    assert_eq!(
+        spent(LimitAmount::InputTokens),
+        Some(500.0),
+        "the input budget that the push added did not charge the ticket"
+    );
+
+    let plain1 = a_minute(1_000);
+    plain1[0].held_under(1);
+    let plain_first = charged(&plain1, NOBODY, 100, MINUTE);
+    let unshared = a_minute(1_000);
+    unshared[0].held_under(2);
+    let _own = charged(&unshared, NOBODY, 100, MINUTE);
+    unshared[0].succeed(&plain1[0]);
+    let turn = Charged::turned(&unshared, 0, (1, plain_first), (NOBODY, 100));
+    true_up(&unshared, turn, 20, 0, || MINUTE);
+    assert_eq!(
+        unshared[0].spent(NOBODY),
+        Some(100.0),
+        "unshared state must not inherit carried_since or refund"
+    );
+}
+
+#[test]
+fn a_reconstructed_overflow_charge_debits_positive_deltas_to_the_overflow_bucket_without_refunding()
+{
+    let tenants = u64::try_from(TENANTS).expect("a count that fits");
+    let vip = tenant(tenants);
+    let limits = [Limit::new(RateLimitBy::Tenant, None, Some(100), 1.0)
+        .naming([(vip, [None, Some(1_000), None, None, None, None])], 1.0)
+        .enforcing(true)];
+    for number in 0..tenants {
+        assert_eq!(
+            judge_marking(&limits, tenant(number), 1, MINUTE, |_| ()),
+            Ok(1)
+        );
+    }
+    let passed = judge_marking(&limits, vip, 40, MINUTE, |_| ()).expect("overflow fits default");
+    assert_eq!(passed, 0b0001_0001);
+    let Slot::Plain(Counters::Tenants(table)) = &limits[0].state().counters else {
+        panic!("a tenant table");
+    };
+    assert_eq!(table.past_bound_spent()[1], 40.0);
+
+    let retry = Charged::again(&limits, 0, vip, 40, true);
+    true_up(&limits, retry, 10, 5, || MINUTE);
+    assert_eq!(
+        table.past_bound_spent()[1],
+        40.0,
+        "reconstructed overflow end must not refund"
+    );
+    true_up(&limits, retry, 40, 30, || MINUTE);
+    assert_eq!(
+        table.past_bound_spent()[1],
+        70.0,
+        "reconstructed overflow end must debit positive delta to overflow bucket"
+    );
+    assert_eq!(limits[0].held(), TENANTS);
+
+    let by_kind = [Limit::new(RateLimitBy::Tenant, None, None, 1.0)
+        .with_kinds([Some(100), Some(100), Some(100), None], 1.0)
+        .enforcing(true)];
+    for number in 0..tenants {
+        assert_eq!(
+            judge_marking(&by_kind, tenant(number), 1, MINUTE, |_| ()),
+            Ok(1)
+        );
+    }
+    let passed = judge_estimated(&by_kind, vip, Held::of(40, 20), MINUTE, |_| ()).expect("room");
+    assert_eq!(passed, 0b0001_0001);
+    let retry = Charged::again(&by_kind, 0, vip, 40, true).holding(20);
+    let counts = EndCounts {
+        tokens_in: 30,
+        tokens_out: 30,
+        tokens_cached: 10,
+    };
+    super::super::true_up(&by_kind, true, retry, counts, false, || MINUTE);
+    let Slot::ByKind(Counters::Tenants(kind_table)) = &by_kind[0].state().counters else {
+        panic!("a by-kind tenant table");
+    };
+    let spent = kind_table.past_bound_spent();
+    assert_eq!(
+        (spent[2], spent[3], spent[4]),
+        (30.0, 20.0, 20.0),
+        "positive output debited to overflow without refunding cached or uncached"
+    );
+    assert_eq!(by_kind[0].read().told, Some([20, 10, 30]));
+}
+
+#[test]
+fn a_refused_overflow_request_does_not_disable_refunds_or_set_refund_mask_for_its_shard() {
+    let tenants = u64::try_from(TENANTS).expect("a count that fits");
+    let whole = u32::try_from(TENANTS).expect("a count that fits");
+    let limits = [
+        Limit::new(RateLimitBy::Tenant, None, Some(100), 1.0).enforcing(true),
+        Limit::new(RateLimitBy::Admission, Some(whole), None, 1.0).enforcing(true),
+    ];
+    for number in 0..tenants {
+        assert_eq!(
+            judge_marking(&limits, tenant(number), 1, MINUTE, |_| ()),
+            Ok(0b11)
+        );
+    }
+    let overflow = tenant(tenants);
+    assert!(
+        judge_marking(&limits, overflow, 10, MINUTE, |_| ()).is_err(),
+        "second limit rejects overflow request"
+    );
+    assert_eq!(
+        limits[0].uncounted_beside(overflow),
+        0,
+        "a refused overflow request must not mark its shard past_bound"
+    );
+    #[cfg(feature = "controller")]
+    {
+        let (_, _, refund_mask, _) = limit_spending::sample(&limits[0], MINUTE).expect("sampled");
+        assert_eq!(refund_mask, 0, "no shard refund mask bit set on refusal");
+    }
+    let shard = (overflow >> 32) & (SHARDS as u64 - 1);
+    let peer = (0..tenants)
+        .map(tenant)
+        .find(|&id| ((id >> 32) & (SHARDS as u64 - 1)) == shard)
+        .expect("a tracked tenant in the same shard");
+    let alone = &limits[..1];
+    assert_eq!(judge_marking(alone, peer, 40, MINUTE, |_| ()), Ok(1));
+    assert_eq!(alone[0].spent(peer), Some(41.0));
+    let turn = Charged::again(alone, 0, peer, 40, true);
+    true_up(alone, turn, 10, 5, || MINUTE);
+    assert_eq!(
+        alone[0].spent(peer),
+        Some(16.0),
+        "tracked peer in the same shard must still receive refunds"
+    );
+
+    // Rejection by this limit's own fallback bucket also leaves past_bound unset.
+    assert!(judge_marking(alone, overflow, 101, MINUTE, |_| ()).is_err());
+    assert_eq!(alone[0].uncounted_beside(overflow), 0);
+
+    // Count-only overflow that would-refuse also leaves past_bound unset.
+    let counted = Limit::new(RateLimitBy::Tenant, None, Some(100), 1.0);
+    for number in 0..tenants {
+        assert_eq!(
+            counted.charge(tenant(number), 1, MINUTE, |_| ()),
+            Answer::Passed
+        );
+    }
+    assert_eq!(
+        counted.charge(overflow, 101, MINUTE, |_| ()),
+        Answer::WouldRefuse
+    );
+    assert_eq!(counted.uncounted_beside(overflow), 0);
+
+    // Passing overflow request sets past_bound and suppresses refunds in that shard.
+    assert_eq!(
+        judge_marking(alone, overflow, 10, MINUTE, |_| ()),
+        Ok(0b0001_0001)
+    );
+    assert_eq!(alone[0].uncounted_beside(overflow), 1);
+    #[cfg(feature = "controller")]
+    {
+        let (_, _, refund_mask, _) = limit_spending::sample(&alone[0], MINUTE).expect("sampled");
+        assert_eq!(refund_mask, 1 << shard);
+    }
+}
+
+#[test]
+fn overflow_first_and_turned_words_keep_overflow_and_fallback_refund_rules_distinct() {
+    let tenants = u64::try_from(TENANTS).expect("a count that fits");
+    let overflow = tenant(tenants);
+    let gen1 = [
+        Limit::new(RateLimitBy::Tenant, None, Some(1_000), 1.0).enforcing(true),
+        Limit::new(RateLimitBy::Admission, None, Some(1_000_000), 1.0).enforcing(true),
+    ];
+    for limit in &gen1 {
+        limit.held_under(1);
+    }
+    for number in 0..tenants {
+        assert_eq!(
+            judge_marking(&gen1, tenant(number), 1, MINUTE, |_| ()),
+            Ok(0b11)
+        );
+    }
+    let passed = judge_marking(&gen1, overflow, 100, MINUTE, |_| ()).expect("fits fallback");
+    assert_eq!(passed, 0b0001_0011);
+    let first = Charged::first(&gen1, 0, passed, overflow, 100);
+    assert_eq!(first.made(), Again::No);
+
+    let gen2 = [
+        Limit::new(RateLimitBy::Tenant, None, Some(1_000), 1.0).enforcing(true),
+        Limit::new(RateLimitBy::Admission, None, Some(1_000_000), 1.0).enforcing(true),
+    ];
+    for (next, prev) in gen2.iter().zip(&gen1) {
+        next.held_under(2);
+        next.succeed(prev);
+    }
+    let turned = Charged::turned(&gen2, 0, (1, first), (overflow, 100));
+    assert_eq!(turned.made(), Again::Carried);
+    true_up(&gen2, turned, 30, 10, || MINUTE);
+    let Slot::Plain(Counters::Tenants(table)) = &gen2[0].state().counters else {
+        panic!("a tenant table");
+    };
+    assert_eq!(table.past_bound_spent()[1], 100.0);
+    assert_eq!(gen2[1].spent(NOBODY), Some(tenants as f64 + 40.0));
+    true_up(&gen2, turned, 120, 30, || MINUTE);
+    assert_eq!(table.past_bound_spent()[1], 150.0);
+
+    true_up(&gen1, first, 30, 10, || MINUTE);
+    assert_eq!(table.past_bound_spent()[1], 90.0);
+
+    let no_tenant_1 = [Limit::new(RateLimitBy::Tenant, None, Some(1_000), 1.0).enforcing(true)];
+    no_tenant_1[0].held_under(1);
+    let first_nt = charged(&no_tenant_1, NOBODY, 100, MINUTE);
+    let no_tenant_2 = [Limit::new(RateLimitBy::Tenant, None, Some(1_000), 1.0).enforcing(true)];
+    no_tenant_2[0].held_under(2);
+    no_tenant_2[0].succeed(&no_tenant_1[0]);
+    let turned_nt = Charged::turned(&no_tenant_2, 0, (1, first_nt), (NOBODY, 100));
+    true_up(&no_tenant_2, turned_nt, 30, 10, || MINUTE);
+    assert_eq!(no_tenant_2[0].spent(NOBODY), Some(40.0));
+}
+
+#[test]
+fn a_ticket_charged_past_the_bound_gives_nothing_back_to_its_tenants_later_counter() {
+    let by_tenant = || [Limit::new(RateLimitBy::Tenant, None, Some(100), 1.0).enforcing(true)];
+    let gen1 = by_tenant();
+    gen1[0].held_under(1);
+    for number in 0..TENANTS as u64 {
+        charged(&gen1, tenant(number), 1, MINUTE);
+    }
+    let past_bound = tenant(TENANTS as u64);
+    let first = charged(&gen1, past_bound, 60, MINUTE);
+    let later = MINUTE + 2 * SECOND;
+    gen1[0].sweep(later);
+    assert_eq!(gen1[0].held(), 0);
+    let gen2 = by_tenant();
+    gen2[0].held_under(2);
+    gen2[0].succeed(&gen1[0]);
+    charged(&gen2, past_bound, 50, later);
+    assert_eq!(
+        gen2[0].spent(past_bound),
+        Some(50.0),
+        "a counter of its own"
+    );
+
+    let word = Charged::turned(&gen2, 0, (1, first), (past_bound, 60));
+    true_up(&gen2, word, 10, 0, || later);
+    assert_eq!(gen2[0].spent(past_bound), Some(50.0));
 }

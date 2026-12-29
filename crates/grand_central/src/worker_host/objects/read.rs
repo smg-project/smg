@@ -1,7 +1,11 @@
+#[cfg(feature = "discovery")]
+use std::collections::HashSet;
 #[cfg(any(test, feature = "controller"))]
 use std::time::Instant;
 
 use parking_lot::MutexGuard;
+#[cfg(feature = "discovery")]
+use smg_worker::identity::endpoint::EndpointKey;
 use smg_worker::registry::Generation;
 #[cfg(any(test, feature = "controller"))]
 use smg_worker::{identity::basic::Worker, worker::WorkerStatus as ObjectStatus};
@@ -110,6 +114,101 @@ impl<G: Generation> Objects<G> {
         for laid in held.rows.values() {
             each(laid.object.as_ref(), laid.remainder.zone.as_deref());
         }
+    }
+
+    /// `each` must not read the holder: the objects stay read-locked across every call.
+    #[cfg(feature = "controller")]
+    pub(crate) fn each_object(&self, mut each: impl FnMut(WorkerId, &dyn Worker)) {
+        for (&id, (_, laid)) in &self.held.read().objects {
+            each(id, laid.object.as_ref());
+        }
+    }
+    #[cfg(feature = "controller")]
+    pub(crate) fn arm_drains(&self, term: u64, due: impl Fn(Option<u32>) -> Option<Instant>) {
+        let (_turn, _booking) = (self.turn.lock(), self.idle.booking.write());
+        let held = self.held.read();
+        let rows = held.objects.iter().filter_map(|(&id, (_, l))| {
+            let ok = l.object.status() == ObjectStatus::Draining
+                && l.remainder.maker == crate::store::Registrant::Control;
+            ok.then(|| (id, due(l.remainder.drain_settle_secs), l.count.0.load() > 0))
+        });
+        let rows: Vec<_> = rows.collect();
+        drop(held);
+        self.idle.arm(term, rows);
+    }
+
+    /// Resolves `urls` (or all standing workers) filtered by `model`, returning `(urls, ids)`.
+    #[cfg(feature = "controller")]
+    pub(crate) fn flush_targets(
+        &self,
+        urls: &[String],
+        model: Option<&str>,
+    ) -> (Vec<String>, Vec<WorkerId>) {
+        use rustc_hash::FxHashSet;
+        use smg_worker::registry::worker_model_ids;
+        let serves = |w| model.is_none_or(|m| worker_model_ids(w).iter().any(|id| id == m));
+        if urls.is_empty() {
+            let held = self.held.read();
+            return held
+                .objects
+                .iter()
+                .filter(|(_, (_, l))| serves(&l.object))
+                .map(|(&id, (_, l))| (l.object.url().to_owned(), id))
+                .unzip();
+        }
+        let mut seen = FxHashSet::default();
+        let found: Vec<_> = urls
+            .iter()
+            .filter(|u| seen.insert(u.as_str()))
+            .map(|u| (u.as_str(), self.registry.get_id_by_url_or_reservation(u)))
+            .collect();
+        let held = self.held.read();
+        let (mut seen_ids, mut out, mut ids) = (FxHashSet::default(), Vec::new(), Vec::new());
+        for (url, oid) in found {
+            match oid.and_then(|id| held.rows.get(&id)) {
+                Some(l) if serves(&l.object) && seen_ids.insert(l.remainder.standing.row) => {
+                    ids.push(l.remainder.standing.row);
+                    out.push(l.object.url().to_owned());
+                }
+                Some(_) => {}
+                None => out.push(url.to_owned()),
+            }
+        }
+        (out, ids)
+    }
+
+    /// Runs `after` under the holder's turn with `acc` populated from standing discovery rows
+    /// (under each canonical key of `endpoints`, ranks included) after dropping `held`.
+    /// Neither `visit` nor `after` may call the holder: both run inside its turn.
+    #[cfg(feature = "discovery")]
+    pub(crate) fn with_discovery_workers<T>(
+        &self,
+        endpoints: &HashSet<EndpointKey>,
+        mut acc: T,
+        mut visit: impl FnMut(&mut T, &EndpointKey, &dyn Worker),
+        after: impl FnOnce(T),
+    ) {
+        let _turn = self.turn.lock();
+        let held = self.held.read();
+        for key in endpoints {
+            for row in held.by_endpoint.get(key).into_iter().flatten() {
+                if let Some((_, laid)) = held.objects.get(row) {
+                    visit(&mut acc, key, laid.object.as_ref());
+                }
+            }
+        }
+        drop(held);
+        after(acc);
+    }
+
+    #[cfg(feature = "discovery")]
+    pub(crate) fn discovery_records_at(&self, endpoint: &EndpointKey) -> Vec<WorkerRow> {
+        let _turn = self.turn.lock();
+        let held = self.held.read();
+        let rows = held.by_endpoint.get(endpoint).into_iter().flatten();
+        rows.filter_map(|row| held.objects.get(row))
+            .map(|(_, laid)| laid.remainder.row(laid.object.as_ref()))
+            .collect()
     }
 
     /// `read` runs under the entries' lock and in no turn: it must not ask the holder. It is handed

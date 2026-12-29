@@ -19,35 +19,81 @@ use crate::{
     store::StaleGeneration,
 };
 
-/// Use one reader per link to avoid duplicate replies. `put` must apply the engine's next
-/// generation as given and return [`InProcess::apply`]'s result.
+/// Use one reader per link to avoid duplicate replies. Rebinding fences only subsequent gateway
+/// counts and new push admissions to the last reader on an engine (earlier ones stay muted even
+/// after it ends); an already-admitted `put` can still finish, so drain the previous reader first
+/// for an exclusive policy handoff. `put` must apply the engine's next generation as given and
+/// return [`InProcess::apply`]'s result.
 pub async fn apply_pushes(
     link: &Link,
     engine: &InProcess,
     catalog: &StageRegistry,
     denied_headers: &[&str],
+    put: impl FnMut(PolicySpec, AppliedSpec) -> Result<(), StaleGeneration>,
+) {
+    let writer = bind_engine(link, engine);
+    read_pushes(
+        link,
+        engine,
+        writer.generation,
+        catalog,
+        denied_headers,
+        put,
+    )
+    .await;
+}
+
+#[must_use = "dropping the guard retires the reader's generation, so it ignores later counts and pushes"]
+struct HostsWriter<'a> {
+    engine: &'a InProcess,
+    generation: u64,
+}
+
+impl Drop for HostsWriter<'_> {
+    fn drop(&mut self) {
+        self.engine.retire_hosts_writer(self.generation);
+    }
+}
+
+fn bind_engine<'a>(link: &Link, engine: &'a InProcess) -> HostsWriter<'a> {
+    engine.asks_a_controller();
+    HostsWriter {
+        engine,
+        generation: engine.claim_hosts_writer(link.hashing()),
+    }
+}
+
+async fn read_pushes(
+    link: &Link,
+    engine: &InProcess,
+    reader_generation: u64,
+    catalog: &StageRegistry,
+    denied_headers: &[&str],
     mut put: impl FnMut(PolicySpec, AppliedSpec) -> Result<(), StaleGeneration>,
 ) {
-    engine.asks_a_controller();
     let mut pushes = link.spec_pushes();
     let mut counts = link.gateways();
-    state_hosts(engine, *counts.borrow_and_update());
-    link.read_spec_from(engine.digest_in_force());
+    if state_hosts(engine, reader_generation, *counts.borrow_and_update()) {
+        link.read_spec_from(engine.digest_in_force());
+    }
     loop {
         let push = tokio::select! {
             biased;
-            push = pushes.next() => push,
+            push = pushes.next_in_session() => push,
             Ok(()) = counts.changed() => {
-                state_hosts(engine, *counts.borrow_and_update());
+                let _ = state_hosts(engine, reader_generation, *counts.borrow_and_update());
                 continue;
             }
         };
-        let Some(push) = push else {
+        let Some((session, push)) = push else {
             break;
         };
         // The link records any count update before the frame's push. Read again
         // to include that update or a newer one, whichever arm ran first.
-        state_hosts(engine, *counts.borrow_and_update());
+        if !state_hosts(engine, reader_generation, *counts.borrow_and_update()) {
+            task::yield_now().await;
+            continue;
+        }
         let generation = push.generation;
         let answer = match taken(&push, engine, catalog, denied_headers, &mut put) {
             Ok(applied) => {
@@ -61,16 +107,19 @@ pub async fn apply_pushes(
                 Err(refused.to_string())
             }
         };
-        link.spec_ack(generation, answer);
+        link.spec_ack_in_session(session, generation, answer);
         task::yield_now().await;
     }
 }
 
-/// Zero means the link has no count yet. Keep the engine's count.
-fn state_hosts(engine: &InProcess, gateways: u32) {
-    if let Some(hosts) = NonZeroU32::new(gateways) {
-        engine.set_hosts(hosts);
-    }
+/// Returns `true` while this reader still holds the engine's generation, even when `gateways` is
+/// zero (the link has no count yet, leaving the engine's count unchanged). Returns `false` once
+/// retired or superseded, in which case the push arm drops the push unanswered.
+fn state_hosts(engine: &InProcess, reader_generation: u64, gateways: u32) -> bool {
+    let active = engine.set_hosts_for(reader_generation, NonZeroU32::new(gateways));
+    #[cfg(test)]
+    tests::observe_hosts_check(engine, reader_generation, active);
+    active
 }
 
 fn taken(
@@ -106,6 +155,7 @@ fn passed(
 }
 
 pub(crate) struct PushReader {
+    _writer: HostsWriter<'static>,
     stop: oneshot::Sender<()>,
     read: JoinHandle<()>,
 }
@@ -120,8 +170,10 @@ impl PushReader {
         denied_headers: Vec<String>,
         put: impl FnMut(PolicySpec, AppliedSpec) -> Result<(), StaleGeneration> + Send + 'static,
     ) -> Self {
-        // Mark the engine before spawning so the first request sees it.
-        engine.asks_a_controller();
+        // Bind before spawning so a delayed thread cannot overwrite a replacement's hashing cell
+        // or gateway count.
+        let writer = bind_engine(&link, engine);
+        let reader_generation = writer.generation;
         let catalog = catalog.stating_hosts();
         let runtime = Handle::current();
         let (stop, stopped) = oneshot::channel::<()>();
@@ -129,7 +181,7 @@ impl PushReader {
         let polling = runtime.clone();
         let mut thread = runtime.spawn_blocking(move || {
             let denied: Vec<&str> = denied_headers.iter().map(String::as_str).collect();
-            let pushes = apply_pushes(&link, engine, &catalog, &denied, put);
+            let pushes = read_pushes(&link, engine, reader_generation, &catalog, &denied, put);
             polling.block_on(async {
                 tokio::select! {
                     biased;
@@ -152,10 +204,15 @@ impl PushReader {
                 ),
             }
         });
-        Self { stop, read }
+        Self {
+            _writer: writer,
+            stop,
+            read,
+        }
     }
 
     pub(crate) async fn stop(self) {
+        drop(self._writer);
         drop(self.stop);
         if let Err(error) = self.read.await {
             warn!(%error, "the reader of the controller's policy specs did not end clean");

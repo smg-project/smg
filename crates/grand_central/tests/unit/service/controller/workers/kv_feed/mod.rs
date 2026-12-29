@@ -29,6 +29,7 @@ mod tests {
             workers::worker_objects::WorkerObjects, Controller,
         },
         store::{MemoryStore, Registrant, Signals, WorkerFacts, WorkerStatus},
+        tests::shutdown,
         worker_host::{
             tests::HolderDoor, KvFeed, KvTables, Members, MembershipWriter as _, Objects,
             Precondition,
@@ -338,15 +339,26 @@ mod tests {
                 let url = format!("{engine}@{rank}");
                 ids.push(f.new_slot(&url, None).await);
             }
-            for pair in ids.windows(2) {
-                assert!(
-                    pair[0] < pair[1],
-                    "expected ascending subscription ids by dp_rank, got {ids:?}"
-                );
-            }
+            // Rank zero's events stream opens first, and all upper ranks share
+            // that single engine stream without restarting it.
+            assert!(
+                ids.iter().all(|id| *id == ids[0]),
+                "expected all 8 ranks to share rank zero's subscription, got {ids:?}"
+            );
+            let r0 = f
+                .objects
+                .registry()
+                .get_by_url(&format!("{engine}@0"))
+                .expect("rank zero registered");
+            assert!(
+                r0.runtime_state()
+                    .and_then(|s| s.kv_event_totals())
+                    .is_some_and(|t| t.events_subscribed),
+                "rank zero opened the shared stream for events"
+            );
         })
         .await
-        .expect("reconcile opens all 8 rank slots in dp_rank order");
+        .expect("reconcile opens one shared events stream from rank zero");
     }
 
     #[tokio::test]
@@ -552,9 +564,7 @@ mod tests {
         let applied = AppliedSpec::validate(&spec).expect("the preset validates");
         store.apply(applied).expect("the first generation");
         let (stop, stopped) = oneshot::channel();
-        let serve = Box::pin(controller.serve(async {
-            let _ = stopped.await;
-        }));
+        let serve = Box::pin(controller.serve(shutdown::requested(stopped)));
         let case = async {
             let ready = |facts: WorkerFacts| {
                 let written = objects.upsert(&store, facts, Registrant::Control);
@@ -687,9 +697,7 @@ mod tests {
         let (store, objects) = (controller.store(), controller.workers.holder());
         let readiness = controller.readiness();
         let (stop, stopped) = oneshot::channel();
-        let serve = Box::pin(controller.serve(async {
-            let _ = stopped.await;
-        }));
+        let serve = Box::pin(controller.serve(shutdown::requested(stopped)));
         let case = async {
             // The worker is laid after the take: a quiet stream's first records come within its
             // first seconds, and a standby drops them.

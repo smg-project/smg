@@ -203,8 +203,16 @@ PY
                 --extra-index-url https://lightseek.org/whl/nightly
         fi
     fi
-    python3 -c "from importlib import metadata; \
-        print('Installed tokenspeed-scheduler==' + metadata.version('tokenspeed-scheduler'))"
+    # A nightly whose engine package links the scheduler in installs no
+    # scheduler package.
+    python3 - <<'PY'
+from importlib import metadata
+
+try:
+    print("Installed tokenspeed-scheduler==" + metadata.version("tokenspeed-scheduler"))
+except metadata.PackageNotFoundError:
+    print("No tokenspeed-scheduler package installed")
+PY
     # Since the engine's ranks moved onto its Rust control plane, each rank is
     # the ``ts-host`` binary of the ``tokenspeed-engine`` package the nightly
     # requires. Prove it is installed and executable here, where the install

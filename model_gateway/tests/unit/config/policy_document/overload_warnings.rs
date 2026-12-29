@@ -54,6 +54,21 @@ fn startup_names_supplied_overload_switches_in_one_warning() {
 }
 
 #[test]
+fn startup_omits_ignored_overload_switch_warning_under_a_controller() {
+    let mut off = OverloadSpec::default();
+    off.enabled = false;
+    let mut document = PolicySpec::preset("round_robin").expect("a preset");
+    document.bindings[0].overload = Some(off);
+    let mut config = supplied(document);
+    config.grand_central_address = Some("http://127.0.0.1:50051".to_owned());
+    let lines = warned(&config, "gateway ignores bindings[");
+    assert!(
+        lines.is_empty(),
+        "follower honors overload.enabled and must not emit ignored-switch warning: {lines:?}"
+    );
+}
+
+#[test]
 fn startup_names_overload_steering_without_a_load_limit() {
     let explicit = PolicySpec::preset("round_robin").expect("a preset");
     let mut implicit = explicit.clone();
@@ -101,19 +116,19 @@ fn a_bare_filter_inherits_only_its_own_live_or_shadow_refusal() {
         (
             "bare",
             "bare",
-            json!({"shadow": {"prefill": "refuse"}}),
+            json!({"compare": {"prefill": "refuse"}}),
             true,
         ),
         (
             "refuse",
             "healthy",
-            json!({"shadow": {"decode": "bare"}}),
+            json!({"compare": {"decode": "bare"}}),
             true,
         ),
         (
             "bare",
             "bare",
-            json!({"shadow": {"prefill": "refuse", "decode": "healthy"}}),
+            json!({"compare": {"prefill": "refuse", "decode": "healthy"}}),
             false,
         ),
     ] {
@@ -155,7 +170,7 @@ fn startup_names_a_shadow_refusal_without_a_load_limit() {
                 "pick": "round-robin"
             }
         },
-        "bindings": [{ "profile": "live", "shadow": "shadow" }]
+        "bindings": [{ "profile": "live", "compare": "shadow" }]
     });
     let document = serde_json::from_value(document).expect("a spec");
     let lines = warned(&supplied(document), "states no load limit");

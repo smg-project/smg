@@ -88,11 +88,24 @@ async fn a_host_that_refuses_the_connection_is_the_requests_fault() {
 }
 
 #[test]
+fn the_refused_address_holds_a_port_a_listener_may_bind_beside() {
+    let refused = common::RefusedAddress::reserve();
+    let socket = tokio::net::TcpSocket::new_v4().expect("a TCP socket");
+    socket.set_reuseaddr(true).expect("address reuse");
+    socket.bind(refused.addr()).expect(
+        "only a port a bind owns takes this: a dial never picks such a port as its own source",
+    );
+}
+
+#[test]
 fn the_refused_address_refuses_connections_and_keeps_its_port() {
     let refused = common::RefusedAddress::reserve();
     let error = TcpStream::connect(refused.addr()).expect_err("nothing answers there");
     assert_eq!(error.kind(), ErrorKind::ConnectionRefused, "{error}");
-    let taken = TcpListener::bind(refused.addr()).expect_err("the port is held");
+    let taken = tokio::net::TcpSocket::new_v4()
+        .expect("a TCP socket")
+        .bind(refused.addr())
+        .expect_err("the port is held");
     assert_eq!(taken.kind(), ErrorKind::AddrInUse, "{taken}");
     assert_eq!(refused.addr().port(), refused.port());
 }

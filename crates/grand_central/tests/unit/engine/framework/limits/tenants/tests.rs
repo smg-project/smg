@@ -18,16 +18,23 @@ impl<const N: usize> Tenants<N> {
     }
 
     pub(in crate::engine::framework::limits) fn uncounted_beside(&self, tenant: u64) -> u64 {
-        self.shard(tenant).0.lock().past_bound
+        u64::from(self.shard(tenant).0.lock().past_bound)
     }
 
     pub(in crate::engine::framework::limits) fn pass_uncounted_beside(&self, tenant: u64) {
-        self.shard(tenant).0.lock().past_bound = 1;
+        self.shard(tenant).0.lock().past_bound = true;
     }
 
     pub(in crate::engine::framework::limits) fn spent(&self, tenant: u64) -> Option<[f64; N]> {
+        if tenant == 0 {
+            return Some(self.fallbacks[0].lock().0.spent);
+        }
         let shard = self.shard(tenant).0.lock();
         shard.counters.get(&tenant).map(|counter| counter.spent)
+    }
+
+    pub(in crate::engine::framework::limits) fn past_bound_spent(&self) -> [f64; N] {
+        self.fallbacks[1].lock().0.spent
     }
 
     pub(in crate::engine::framework::limits) fn told_beside(&self, tenant: u64) -> Told {
@@ -58,6 +65,43 @@ impl<const N: usize> Tenants<N> {
 
     pub(in crate::engine::framework::limits) fn shard_is_locked(&self, index: usize) -> bool {
         self.shards[index].0.is_locked()
+    }
+
+    pub(in crate::engine::framework::limits) fn dirty_is_empty(&self, index: usize) -> bool {
+        self.shards[index]
+            .0
+            .lock()
+            .dirty
+            .as_deref()
+            .is_some_and(Vec::is_empty)
+    }
+
+    pub(in crate::engine::framework::limits) fn dirty_is_reset(&self) -> bool {
+        self.shards[0].0.lock().dirty.is_none()
+    }
+
+    pub(in crate::engine::framework::limits) fn set_over_bound(&self, key: u64, at: Option<u64>) {
+        let mut shard = self.shard(key).0.lock();
+        if let Some(refilled_at) = at {
+            assert!(
+                shard
+                    .counters
+                    .insert(
+                        key,
+                        Counter {
+                            spent: [1.0; N],
+                            refilled_at,
+                        },
+                    )
+                    .is_none(),
+                "over-bound test key must be distinct from active tenants"
+            );
+        } else {
+            assert!(
+                shard.counters.remove(&key).is_some(),
+                "over-bound test key must be present when cleared"
+            );
+        }
     }
 }
 

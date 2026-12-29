@@ -1,4 +1,5 @@
 use super::*;
+use crate::stages::registry::StageRegistry;
 
 #[test]
 fn a_registration_is_laid_over_what_it_expects() {
@@ -8,6 +9,98 @@ fn a_registration_is_laid_over_what_it_expects() {
 #[test]
 fn a_found_row_states_its_event_signal() {
     check_event_signal(local_door);
+}
+
+#[test]
+fn a_found_row_states_its_event_signal_under_an_uncached_tokens_match() {
+    let applied = |bindings: &str| {
+        let text = format!(
+            r#"{{
+              "apiVersion": "smg.policy/v1",
+              "generation": 1,
+              "profiles": {{
+                "warm": {{ "filter": ["healthy"], "score": ["least-load"], "pick": "best" }},
+                "cold": {{ "filter": ["healthy"], "pick": "round-robin" }},
+                "side": {{ "filter": ["healthy"], "pick": "round-robin" }}
+              }},
+              "bindings": [{bindings}]
+            }}"#
+        );
+        let spec: PolicySpec = serde_json::from_str(&text).expect("a well-formed document");
+        let catalog = StageRegistry::builtin().estimating_uncached_tokens();
+        AppliedSpec::validate_in(&spec, &catalog, &[]).expect("the document validates")
+    };
+    type Row = (&'static str, Role, WireModes, bool);
+    let cases: [(&str, &[Row]); 3] = [
+        (
+            r#"{ "match": { "model": "chat/*", "uncached_tokens": { "max": 32 } }, "profile": "warm" },
+               { "match": { "model": "chat/*" }, "profile": "cold" }"#,
+            &[
+                ("chat/x", Role::Single, WireModes::GRPC, true),
+                ("chat/x", Role::Prefill, WireModes::GRPC, true),
+                ("chat/x", Role::Decode, WireModes::GRPC, false),
+                ("chat/x", Role::Encode, WireModes::GRPC, false),
+                ("chat/x", Role::Single, WireModes::HTTP, false),
+                ("other", Role::Single, WireModes::GRPC, false),
+            ],
+        ),
+        (
+            r#"{ "match": { "model": "pd/*", "uncached_tokens": { "max": 32 } },
+                 "plan": "pd-pair", "profile": { "prefill": "warm", "decode": "side" } },
+               { "match": { "model": "pd/*" },
+                 "plan": "pd-pair", "profile": { "prefill": "cold", "decode": "side" } }"#,
+            &[
+                ("pd/x", Role::Prefill, WireModes::GRPC, true),
+                ("pd/x", Role::Decode, WireModes::GRPC, false),
+                ("pd/x", Role::Single, WireModes::GRPC, false),
+                ("pd/x", Role::Prefill, WireModes::HTTP, false),
+                ("other", Role::Prefill, WireModes::GRPC, false),
+            ],
+        ),
+        (
+            r#"{ "match": { "model": "epd/*", "uncached_tokens": { "max": 32 } },
+                 "plan": "epd", "profile": { "encode": "side", "prefill": "warm", "decode": "side" } },
+               { "match": { "model": "epd/*" },
+                 "plan": "epd", "profile": { "encode": "side", "prefill": "cold", "decode": "side" } }"#,
+            &[
+                ("epd/x", Role::Prefill, WireModes::GRPC, true),
+                ("epd/x", Role::Decode, WireModes::GRPC, false),
+                ("epd/x", Role::Encode, WireModes::GRPC, false),
+                ("epd/x", Role::Single, WireModes::GRPC, false),
+                ("other", Role::Prefill, WireModes::GRPC, false),
+            ],
+        ),
+    ];
+    for (bindings, rows) in cases {
+        for &(model, role, wire_modes, asked) in rows {
+            let (store, door) = local_door();
+            store.apply(applied(bindings)).expect("the spec applies");
+            let found = WorkerFacts {
+                models: vec![model.to_owned()],
+                role,
+                wire_modes,
+                signals: Signals {
+                    events: !asked,
+                    ..Signals::default()
+                },
+                ..stated()
+            };
+            door.found_one_over(&Registrant::Control, Precondition::Absent, URL, &|_| {
+                found.clone()
+            })
+            .expect("registered");
+            let row = door.read_under(URL).expect("the found row");
+            assert_eq!(
+                row.facts.signals.events, asked,
+                "{model} {role:?} {wire_modes:?}"
+            );
+            assert_eq!(
+                indexed_under(&row).is_some(),
+                asked,
+                "{model} {role:?} {wire_modes:?}"
+            );
+        }
+    }
 }
 
 fn prefill_reads_the_index() -> AppliedSpec {
