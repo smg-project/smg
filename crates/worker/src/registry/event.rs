@@ -22,6 +22,10 @@ pub enum WorkerEvent {
         worker_id: WorkerId,
         old: Arc<dyn Worker>,
         new: Arc<dyn Worker>,
+        /// The ids of the models that `old` left and `new` entered at the replacement: one in both
+        /// lists was kept. A later refresh of a worker's cards changes neither.
+        old_models: Arc<[String]>,
+        new_models: Arc<[String]>,
     },
 
     StatusChanged {

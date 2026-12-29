@@ -10,7 +10,7 @@ use kv_index::{
 use parking_lot::{MappedMutexGuard, Mutex, MutexGuard};
 use smg_worker::{
     periodic_task::PeriodicTask,
-    registry::{event::WorkerEvent, worker_model_ids, Generation, WorkerRegistry},
+    registry::{event::WorkerEvent, Generation, WorkerRegistry},
 };
 use tokio::{
     runtime::Handle,
@@ -609,13 +609,13 @@ impl<H: TreeHost> LentTrees<H> {
             loop {
                 let mut left = Left::default();
                 match events.recv().await {
-                    Ok(event) => left.note::<G>(&event),
+                    Ok(event) => left.note(&event),
                     Err(RecvError::Lagged(lost)) => left.missed(lost),
                     Err(RecvError::Closed) => return,
                 }
                 loop {
                     match events.try_recv() {
-                        Ok(event) => left.note::<G>(&event),
+                        Ok(event) => left.note(&event),
                         Err(TryRecvError::Lagged(lost)) => left.missed(lost),
                         Err(TryRecvError::Empty | TryRecvError::Closed) => break,
                     }
@@ -651,6 +651,17 @@ impl<H: TreeHost> LentTrees<H> {
         self.forget_the_removed(&left);
     }
 
+    /// The key of each model that a replaced worker is held under no more, with that worker.
+    fn dropped<'a>(&'a self, left: &'a Left) -> Vec<(&'a str, &'a TenantId)> {
+        let replaced = left.replaced.iter().flat_map(|(worker, held, holds)| {
+            let kept = |key: &str| holds.iter().any(|model| self.key_of(model) == key);
+            let keys = held.iter().map(|model| self.key_of(model));
+            keys.filter(move |key| !kept(key))
+                .map(move |key| (key, worker))
+        });
+        replaced.collect()
+    }
+
     /// A worker is taken out even where one stands at the address again: its cache may not have
     /// outlived the one that left.
     fn forget_the_removed(&self, left: &Left) {
@@ -665,8 +676,8 @@ impl<H: TreeHost> LentTrees<H> {
                 .iter()
                 .flat_map(|(trees, sides)| each_map(trees, sides))
         };
-        for (model, worker) in &left.dropped {
-            let key = self.key_of(model);
+        let dropped = self.dropped(left);
+        for (key, worker) in &dropped {
             maps().for_each(|map| map.remove_tenants_from_model(key, std::slice::from_ref(worker)));
         }
         for tree in maps().flat_map(ModelTrees::token_trees) {
@@ -692,38 +703,42 @@ impl<H: TreeHost> LentTrees<H> {
                 self.host.sweep(maps, Duration::ZERO, Instant::now());
             }
             maps.remove_workers(&left.addresses);
-            for (model, worker) in &left.dropped {
-                let worker = HashSet::from([worker.to_string()]);
-                maps.remove_workers_from_model(self.key_of(model), &worker);
+            for (key, worker) in &dropped {
+                maps.remove_workers_from_model(key, &HashSet::from([worker.to_string()]));
             }
         }
     }
 }
 
+type Models = Arc<[String]>;
+
 #[derive(Debug, Default)]
 struct Left {
     addresses: Vec<String>,
-    /// The model, and the worker that serves it no more.
-    dropped: Vec<(String, TenantId)>,
+    /// A replaced worker, the models it was held under, and those it is held under now.
+    replaced: Vec<(TenantId, Models, Models)>,
     unheard: u64,
 }
 
 impl Left {
     /// A worker replaced at its address in its role keeps what the trees and maps hold for it, but
-    /// for a model whose id it serves no more: there it would hide the holders of a prompt's start.
-    fn note<G: Generation>(&mut self, event: &WorkerEvent) {
+    /// for a model it is held under no more: there it would hide the holders of a prompt's start.
+    fn note(&mut self, event: &WorkerEvent) {
         match event {
             WorkerEvent::Removed { worker, .. } => self.addresses.push(worker.url().to_owned()),
             WorkerEvent::Replaced { old, new, .. } if old.worker_type() != new.worker_type() => {
                 self.addresses.push(old.url().to_owned());
             }
-            WorkerEvent::Replaced { old, new, .. } => {
-                let serves = worker_model_ids(new);
-                // A refresh of its cards may have left out a model that the registry held it under.
-                let mut left = WorkerRegistry::<G>::policy_model_ids(old);
-                left.retain(|model| !serves.contains(model));
-                let worker = std::iter::repeat(TenantId::from(old.url()));
-                self.dropped.extend(left.into_iter().zip(worker));
+            WorkerEvent::Replaced {
+                old,
+                old_models,
+                new_models,
+                ..
+            } => {
+                if old_models.iter().any(|model| !new_models.contains(model)) {
+                    let (held, holds) = (Arc::clone(old_models), Arc::clone(new_models));
+                    self.replaced.push((old.url().into(), held, holds));
+                }
             }
             WorkerEvent::Registered { .. } | WorkerEvent::StatusChanged { .. } => {}
         }
@@ -738,7 +753,7 @@ impl Left {
     }
 
     fn asks_for_a_purge(&self) -> bool {
-        self.unheard > 0 || !self.addresses.is_empty() || !self.dropped.is_empty()
+        self.unheard > 0 || !self.addresses.is_empty() || !self.replaced.is_empty()
     }
 
     fn purge(&self, empty: impl FnOnce(), forget: impl Fn(&TenantId)) {

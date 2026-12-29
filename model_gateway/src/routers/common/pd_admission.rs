@@ -507,6 +507,7 @@ impl FollowedDecodeWindows {
                     worker_id,
                     old,
                     new,
+                    ..
                 }) => {
                     if matches!(old.worker_type(), WorkerType::Decode) {
                         pruned = true;

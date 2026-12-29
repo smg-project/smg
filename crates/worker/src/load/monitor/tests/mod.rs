@@ -4686,6 +4686,8 @@ async fn replayed_predecessor_events_over_snapshot_do_not_corrupt_group() {
             worker_id: id.clone(),
             old: worker_a,
             new: Arc::clone(&worker_b),
+            old_models: Arc::default(),
+            new_models: Arc::default(),
         },
         Some(Arc::from([String::from("m1")])),
     ))

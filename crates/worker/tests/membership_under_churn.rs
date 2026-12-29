@@ -592,6 +592,7 @@ fn take_event(shared: &Shared, state: &mut Events, event: WorkerEvent) {
             worker_id,
             old,
             new,
+            ..
         } => {
             let life = life_of(&new);
             match state.live.insert(worker_id.clone(), life) {

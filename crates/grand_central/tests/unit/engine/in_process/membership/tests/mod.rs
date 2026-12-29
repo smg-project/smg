@@ -186,6 +186,8 @@ fn replaced(object: &ObjectId, old: &Arc<dyn Worker>, new: &Arc<dyn Worker>) -> 
         worker_id: object.clone(),
         old: Arc::clone(old),
         new: Arc::clone(new),
+        old_models: Arc::default(),
+        new_models: Arc::default(),
     }
 }
 

@@ -2310,6 +2310,8 @@ impl<G: Generation> WorkerRegistry<G> {
                 worker_id: worker_id.clone(),
                 old: old_worker,
                 new: new_worker,
+                old_models: old_models.into_iter().collect(),
+                new_models: new_models.into_iter().collect(),
             },
             old_indexed_models,
         );

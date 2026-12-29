@@ -594,6 +594,7 @@ impl InProcess {
                 worker_id,
                 old,
                 new,
+                ..
             }) => {
                 // A replacement of another object than the one held is older than a read that found
                 // a later one, or follows its worker's removal: it notifies nothing.

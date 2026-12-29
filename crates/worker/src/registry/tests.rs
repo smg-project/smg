@@ -3919,8 +3919,21 @@ fn a_replaced_worker_leaves_every_model_the_index_holds_it_under() {
             .models(vec![ModelCard::new("llama")])
             .build(),
     );
+    let mut events = registry.subscribe_events();
 
     assert!(registry.replace(&id, Arc::clone(&next)));
+    let Ok(WorkerEvent::Replaced {
+        old_models,
+        new_models,
+        ..
+    }) = events.try_recv()
+    else {
+        panic!("a replacement");
+    };
+    let mut old_models = old_models.to_vec();
+    old_models.sort();
+    assert_eq!(old_models, ["llama", "qwen"]);
+    assert_eq!(*new_models, ["llama"]);
     assert!(registry.get_by_model("qwen").is_empty());
     let llama = registry.get_by_model("llama");
     assert_eq!(llama.len(), 1);
