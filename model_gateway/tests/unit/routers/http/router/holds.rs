@@ -760,6 +760,56 @@ async fn a_placement_handed_back_by_a_second_model_is_reused_without_double_char
 }
 
 #[tokio::test]
+async fn a_chat_placed_as_an_alias_appears_is_read_and_sent_under_its_models_name() {
+    let (url, seen) = capturing_worker(StatusCode::OK).await;
+    let mut router = streaming_router(
+        PolicyConfig::RoundRobin,
+        1024 * 1024,
+        vec![worker_of(&url, "m")],
+    );
+    router.retry_config.max_retries = 1;
+    holding_rpm_on(&router, 1).await;
+
+    let mut chat = asking("hello", false);
+    chat.model = "m-latest".to_owned();
+    let (caller, body, rows) = wait_and_hand_back(
+        &router,
+        streamed(&chat),
+        "/v1/chat/completions",
+        "auth:caller",
+        || {
+            let aliased = BasicWorkerBuilder::new("grpc://127.0.0.1:9")
+                .worker_type(WorkerType::Regular)
+                .connection_mode(ConnectionMode::Grpc)
+                .health_config(no_health_check())
+                .model(ModelCard::new("m").with_alias("m-latest"))
+                .build();
+            router
+                .worker_registry
+                .register_or_replace(Arc::new(aliased));
+        },
+    )
+    .await;
+    assert_eq!(router.worker_registry.model_count(), 1);
+    assert_eq!(
+        rows,
+        [r#"smg_router_request_body_path_total{path="buffered",reason="model_ambiguous"} 1"#]
+    );
+
+    let chat: ChatCompletionRequest = serde_json::from_slice(&body).expect("the chat body");
+    let answer = router
+        .route_chat(None, &caller, Arc::new(chat), "m-latest")
+        .await;
+    assert_eq!(answer.status(), StatusCode::OK);
+    let sent: Vec<Value> = seen
+        .lock()
+        .iter()
+        .map(|body| body["model"].clone())
+        .collect();
+    assert_eq!(sent, ["m"]);
+}
+
+#[tokio::test]
 async fn a_placement_handed_back_by_a_mutating_worker_is_reused_and_mutates_the_body() {
     let (dp_url, seen_dp) = capturing_worker(StatusCode::OK).await;
     let plain_url = "http://127.0.0.1:9";

@@ -3269,7 +3269,7 @@ impl Router {
                 .any_policy_needs_request_body(Some(headers)),
             // A worker knows a model's canonical id alone, and only a body
             // read here has an alias in it rewritten to that id.
-            model_ambiguous: self.worker_registry.model_count() > 1 || generation.aliased(),
+            model_ambiguous: self.model_ambiguous(&generation),
             worker_mutates_body: held_back_edit
                 || match kept {
                     Some(facts) => facts.mutates,
@@ -3287,6 +3287,13 @@ impl Router {
             tenant_rate_limited: self.rate_limit_manager.is_some(),
             message_thread: header_utils::anthropic_beta_named(headers, "message-threads"),
         })
+    }
+
+    /// `fleet` answers for its own models and aliases, so no publication falls between the two;
+    /// `model_count` adds a model that a batch holds back.
+    fn model_ambiguous(&self, fleet: &ModelWorkerSnapshot) -> bool {
+        let several = fleet.routing().several_models() || self.worker_registry.model_count() > 1;
+        several || fleet.aliased()
     }
 
     fn worker_of_the_served_model(&self) -> Result<Arc<dyn Worker>, &'static str> {
@@ -3406,7 +3413,7 @@ impl Router {
         };
         let paid = paid_admission.into_inner();
         let of_model = !waited && matches!(selected, Err(Some(SelectionRefusal::OfModel(_))));
-        if of_model || self.worker_registry.model_count() > 1 {
+        if of_model || self.model_ambiguous(&self.worker_registry.global_generation()) {
             let reason = if of_model {
                 REASON_NO_AVAILABLE_WORKER
             } else {
@@ -6451,6 +6458,42 @@ mod tests {
             BodyPath::Buffer(REASON_MODEL_AMBIGUOUS),
             "a body that may name an alias is read first"
         );
+
+        router.worker_registry.publish_again();
+        assert_eq!(
+            router.request_body_path(&headers_with_content_length(Some("64")), false),
+            BodyPath::Buffer(REASON_MODEL_AMBIGUOUS),
+            "a fleet published again keeps its aliases"
+        );
+    }
+
+    #[test]
+    fn a_fleet_replaced_behind_its_read_still_answers_for_its_own_models() {
+        let declaring = |url: &str| {
+            BasicWorkerBuilder::new(url)
+                .worker_type(WorkerType::Regular)
+                .health_config(no_health_check())
+                .model(ModelCard::new("model-a").with_alias("model-b"))
+                .build()
+        };
+        let shadowing = BasicWorkerBuilder::new("http://worker2:8080")
+            .worker_type(WorkerType::Regular)
+            .health_config(no_health_check())
+            .model(ModelCard::new("model-b"))
+            .build();
+        let router = streaming_router(
+            least_load_policy(),
+            1024 * 1024,
+            vec![declaring("http://worker1:8080"), shadowing],
+        );
+        let registry = &router.worker_registry;
+        let read = registry.global_generation();
+        assert!(!read.aliased(), "a served model shadows the alias");
+
+        registry.register_or_replace(Arc::new(declaring("http://worker2:8080")));
+        assert_eq!(registry.model_count(), 1);
+        assert!(router.model_ambiguous(&read));
+        assert!(router.model_ambiguous(&registry.global_generation()));
     }
 
     #[test]
