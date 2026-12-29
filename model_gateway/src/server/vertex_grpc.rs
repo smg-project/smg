@@ -31,7 +31,7 @@ use serde_json::{
     json,
     value::{RawValue, Value},
 };
-use smg_external_router::sse::parse_block;
+use smg_external_router::sse::{find_frame_boundary_from, SseDecoder};
 use tokio::time::{timeout_at, Instant};
 use tonic::{
     codec::{Codec, CompressionEncoding, EncodeBody, SingleMessageCompressionOverride, Streaming},
@@ -44,11 +44,7 @@ use tower::ServiceExt;
 use tracing::debug;
 
 use crate::{
-    middleware::sse_keepalive::names_event_stream,
-    routers::common::{
-        snapshot::WorkerRegistry,
-        sse_rechunk::{find_frame_end, DELIMITER_OVERLAP, MAX_FRAME_BYTES},
-    },
+    middleware::sse_keepalive::names_event_stream, routers::common::snapshot::WorkerRegistry,
 };
 
 const SERVICE: &str = "/google.cloud.aiplatform.v1beta1.PredictionService/{method}";
@@ -178,9 +174,11 @@ impl Vertex {
                 body: body.into_data_stream(),
                 content_type,
                 held: BytesMut::new(),
+                searched: 0,
+                limit: self.max_payload_size,
                 deadline,
                 failed: None,
-                continued: false,
+                begun: false,
                 closing: false,
                 ended: false,
             };
@@ -315,11 +313,13 @@ impl Vertex {
 struct Events {
     body: BodyDataStream,
     content_type: Bytes,
+    /// An event that is not whole yet, of at most `limit` bytes.
     held: BytesMut,
+    searched: usize,
+    limit: usize,
     deadline: Option<Instant>,
     failed: Option<Status>,
-    /// What is read next begins within an event of which a part is out.
-    continued: bool,
+    begun: bool,
     /// The last event is out: `[DONE]`, or an error.
     closing: bool,
     ended: bool,
@@ -332,10 +332,13 @@ impl Events {
                 Ok(Some(Ok(_))) if self.closing => continue,
                 Ok(Some(Ok(chunk))) => {
                     let read = self.whole(chunk);
-                    if read.is_empty() {
+                    if !read.is_empty() {
+                        return Some(Ok(self.message(read)));
+                    }
+                    if self.held.len() <= self.limit {
                         continue;
                     }
-                    return Some(Ok(self.message(read)));
+                    Some(Status::unavailable("a worker's event is too large"))
                 }
                 Ok(Some(Err(cut))) => Some(Status::unavailable(cut.to_string())),
                 Ok(None) => None,
@@ -356,11 +359,15 @@ impl Events {
     /// The route's body ends by itself after its last event. One that a worker holds open does not
     /// hold the call, which has no other way to tell its client that the answer is complete.
     fn message(&mut self, mut events: Bytes) -> HttpBody {
-        let ends = [&b"\n\n"[..], b"\r\n\r\n", b"\r\r"];
-        let whole = ends.iter().any(|end| events.ends_with(end));
-        let continued = std::mem::replace(&mut self.continued, !whole);
-        if let Some((length, failed)) = last_event(&events, continued) {
-            events.truncate(length);
+        // A stream may begin with a byte order mark.
+        let first = !std::mem::replace(&mut self.begun, true);
+        let mark = if first && events.starts_with(b"\xef\xbb\xbf") {
+            3
+        } else {
+            0
+        };
+        if let Some((length, failed)) = last_event(&events[mark..]) {
+            events.truncate(mark + length);
             self.failed = failed;
             self.closing = true;
             let end = Instant::now() + END_WAIT;
@@ -372,21 +379,23 @@ impl Events {
         }
     }
 
-    /// What can go out once `chunk` is in: the events that are whole, and an event past
-    /// [`MAX_FRAME_BYTES`] as it comes.
+    /// The events that are whole once `chunk` is in.
     fn whole(&mut self, chunk: Bytes) -> Bytes {
         if self.held.is_empty() && chunk.ends_with(b"\n\n") {
             return chunk;
         }
-        let from = self.held.len().saturating_sub(DELIMITER_OVERLAP);
         self.held.extend_from_slice(&chunk);
-        let end = |from: usize| find_frame_end(&self.held, from).map(|(at, mark)| at + mark);
-        let ready = match std::iter::successors(end(from), |ended| end(*ended)).last() {
-            Some(ended) => ended,
-            None if self.held.len() > MAX_FRAME_BYTES => self.held.len(),
-            None => 0,
+        let mut whole = 0;
+        self.searched = loop {
+            match find_frame_boundary_from(&self.held[whole..], self.searched) {
+                Ok((end, both)) => {
+                    whole += end + both;
+                    self.searched = 0;
+                }
+                Err(next) => break next,
+            }
         };
-        self.held.split_to(ready).freeze()
+        self.held.split_to(whole).freeze()
     }
 }
 
@@ -436,23 +445,19 @@ fn refusal(http: StatusCode, headers: HeaderMap, body: &[u8]) -> Status {
 }
 
 /// The length of `events` up to the end of a stream's last one, `[DONE]` or an error, and the status
-/// of that error. The first of them is no whole event where it is `continued`.
-fn last_event(events: &[u8], continued: bool) -> Option<(usize, Option<Status>)> {
+/// of that error.
+fn last_event(events: &[u8]) -> Option<(usize, Option<Status>)> {
     let named = |mark: &[u8]| memmem::find(events, mark).is_some();
     if !named(b"[DONE]") && !named(b"\"error\"") {
         return None;
     }
-    let mut length = 0;
-    while length < events.len() {
-        let start = length;
-        length = find_frame_end(events, start).map_or(events.len(), |(at, mark)| at + mark);
-        let event = std::str::from_utf8(&events[start..length]).ok();
-        let event = event.filter(|_| start > 0 || !continued);
-        // A stream may begin with a byte order mark.
-        let event = event.and_then(|event| parse_block(event.trim_start_matches('\u{feff}')));
-        let Some(event) = event else {
+    let mut decoder = SseDecoder::with_max_size(events.len());
+    decoder.push(events).ok()?;
+    while let Some(event) = decoder.next_frame().or_else(|| decoder.flush()) {
+        let Ok(event) = event else {
             continue;
         };
+        let length = events.len() - decoder.buffered_len();
         if event.is_done() {
             return Some((length, None));
         }

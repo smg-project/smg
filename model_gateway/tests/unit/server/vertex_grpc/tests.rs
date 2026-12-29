@@ -182,29 +182,26 @@ async fn a_message_of_a_stream_holds_whole_events() {
 }
 
 #[tokio::test]
-async fn an_event_past_the_bound_goes_out_as_it_comes() {
-    let long = Bytes::from(vec![b'x'; MAX_FRAME_BYTES + 1]);
-    let chunks = [long.clone(), Bytes::from_static(b"\n\n")];
-    let route = post(move || async move {
-        let chunks = stream::iter(chunks.map(Ok::<_, std::io::Error>));
-        ([(header::CONTENT_TYPE, EVENTS)], Body::from_stream(chunks))
-    });
-    let (_, messages, status) = answer(&mut client(route, &[]), chat("{}")).await;
-    assert_eq!(status.code(), Code::Ok, "{status}");
-    assert_eq!(messages.len(), 2);
-    assert_eq!(messages[0].data, long);
-
-    // The rest of a comment is a comment, whatever it looks like.
-    let comment = [&b":"[..], &long].concat();
-    let rest = b"data: [DONE]\n\ndata: {\"error\":\"lost\"}\n\n";
-    let chunks = [Bytes::from(comment), Bytes::from_static(rest)];
-    let route = post(move || async move {
-        let chunks = stream::iter(chunks.map(Ok::<_, Infallible>));
-        ([(header::CONTENT_TYPE, EVENTS)], Body::from_stream(chunks))
-    });
-    let (_, messages, status) = answer(&mut client(route, &[]), chat("{}")).await;
-    assert_eq!((status.code(), status.message()), (Code::Internal, "lost"));
-    assert_eq!(messages[1].data, &rest[..]);
+async fn an_event_is_held_whole_up_to_the_limit_of_a_workers_answer() {
+    for (length, code) in [(LIMIT, Code::Ok), (LIMIT + 1, Code::Unavailable)] {
+        let event = Bytes::from(vec![b'x'; length]);
+        let chunks = [event, Bytes::from_static(b"\n\n")];
+        let route = post(move || async move {
+            let chunks = stream::iter(chunks.map(Ok::<_, Infallible>));
+            ([(header::CONTENT_TYPE, EVENTS)], Body::from_stream(chunks))
+        });
+        let (_, messages, status) = answer(&mut client(route, &[]), chat("{}")).await;
+        assert_eq!(status.code(), code, "{status}");
+        let lengths: Vec<_> = messages.iter().map(|message| message.data.len()).collect();
+        assert_eq!(
+            lengths,
+            if code == Code::Ok {
+                vec![length + 2]
+            } else {
+                vec![]
+            }
+        );
+    }
 }
 
 #[tokio::test]
@@ -353,14 +350,25 @@ async fn a_stream_ends_with_its_last_event_whatever_its_body_does_then() {
         (&[ONE, LOST, DONE], &[ONE, LOST], Code::Internal),
         (&[COMMENT, ONE, DONE], &[COMMENT, ONE, DONE], Code::Ok),
         (
-            &["data: 1\r\r", "data: [DONE]\r\r", ONE],
-            &["data: 1\r\r", "data: [DONE]\r\r"],
+            &["data: 1\r\r", "data: [DONE]\r\n\n", ONE],
+            &["data: 1\r\r", "data: [DONE]\r\n\n"],
             Code::Ok,
         ),
+        (
+            &["data: 1\n\r\n", LOST, DONE],
+            &["data: 1\n\r\n", LOST],
+            Code::Internal,
+        ),
+        // A byte order mark counts at the start of a stream alone.
         (
             &["\u{feff}data: [DONE]\n\n", ONE],
             &["\u{feff}data: [DONE]\n\n"],
             Code::Ok,
+        ),
+        (
+            &[ONE, "\u{feff}data: [DONE]\n\n", LOST],
+            &[ONE, "\u{feff}data: [DONE]\n\n", LOST],
+            Code::Internal,
         ),
     ] {
         let whole: &'static str = events.concat().leak();

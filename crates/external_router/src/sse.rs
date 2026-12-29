@@ -303,17 +303,17 @@ pub fn parse_block(block: &str) -> Option<SseFrame<'_>> {
     parse_frame(block.trim_end_matches(['\r', '\n']))
 }
 
-/// The SSE spec recognizes `\r\n`, `\r` and `\n` as EOL, so any mix counts; returns the first EOL's
-/// start and the length of both.
 #[inline]
 fn find_frame_boundary(buf: &[u8]) -> Option<(usize, usize)> {
     find_frame_boundary_from(buf, 0).ok()
 }
 
-/// An EOL sequence that reaches the end of `buf` is read again by the next search; `Err` holds
-/// where the next search may start.
+/// Finds the two EOLs that end the first frame in `buf`, searching from `from`: the first one's
+/// start and the length of both. The SSE spec recognizes `\r\n`, `\r` and `\n` as EOL, so any mix
+/// counts. An EOL sequence that reaches the end of `buf` is read again by the next search; `Err`
+/// holds where the next search may start.
 #[inline]
-fn find_frame_boundary_from(buf: &[u8], from: usize) -> Result<(usize, usize), usize> {
+pub fn find_frame_boundary_from(buf: &[u8], from: usize) -> Result<(usize, usize), usize> {
     let mut i = from;
     while i < buf.len() {
         let Some(offset) = memchr::memchr2(b'\r', b'\n', &buf[i..]) else {
