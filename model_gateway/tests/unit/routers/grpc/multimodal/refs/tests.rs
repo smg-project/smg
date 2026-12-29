@@ -322,19 +322,6 @@ fn schemes_label_is_parsed_case_insensitively() {
 }
 
 #[test]
-fn a_plan_names_each_scheme_once_in_its_own_order() {
-    let urls = [
-        "ftp://a/1.png",
-        "https://a/1.png",
-        "FTP://a/2.png",
-        "/1.png",
-        "https://a/2.png",
-    ];
-    let schemes = ref_schemes(&plan(urls.map(image_url).to_vec()));
-    assert_eq!(schemes, ["ftp", "https", ""]);
-}
-
-#[test]
 fn a_model_without_a_spec_goes_to_a_capable_worker_or_is_refused() {
     let worker_only = PlaceholderTokens::worker_only();
     let plan_ok = plan(vec![image_url("https://a/1.png")]);

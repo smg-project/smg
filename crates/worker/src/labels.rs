@@ -1,6 +1,9 @@
 //! Labels of a worker's spec, and the flat map an engine's answer becomes.
 
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::{BTreeSet, HashMap},
+    sync::Arc,
+};
 
 pub use crate::inference_pool::{INFERENCE_POOL_DISCOVERY_PROVIDER, INFERENCE_POOL_LABEL};
 #[cfg(feature = "runtime")]
@@ -111,7 +114,7 @@ pub const MM_MEDIA_REF_SCHEMES_LABEL: &str = "mm_media_ref_schemes";
 
 /// The schemes a worker states under [`MM_MEDIA_REF_SCHEMES_LABEL`], in lower case.
 #[derive(Clone, Debug, Default)]
-pub struct MediaRefSchemes(Box<[Box<str>]>);
+pub struct MediaRefSchemes(BTreeSet<Box<str>>);
 
 impl MediaRefSchemes {
     #[cfg(feature = "runtime")]
@@ -123,11 +126,17 @@ impl MediaRefSchemes {
         Self(stated.map(Box::from).collect())
     }
 
-    /// Asked in lower case. A worker that states no scheme refuses none.
-    pub fn takes(&self, scheme: &str) -> bool {
-        self.0.is_empty() || self.stated().any(|stated| stated == scheme)
+    /// Whether the worker states no scheme, and so takes every one.
+    pub fn refuses_none(&self) -> bool {
+        self.0.is_empty()
     }
 
+    /// Asked in lower case.
+    pub fn takes(&self, scheme: &str) -> bool {
+        self.refuses_none() || self.0.contains(scheme)
+    }
+
+    /// In alphabetical order.
     pub fn stated(&self) -> impl Iterator<Item = &str> {
         self.0.iter().map(AsRef::as_ref)
     }
@@ -289,7 +298,7 @@ pub fn flat_labels<T: serde::Serialize>(value: &T) -> HashMap<String, String> {
 #[cfg(test)]
 mod tests {
     #[cfg(feature = "runtime")]
-    use std::sync::Arc;
+    use std::{collections::BTreeSet, sync::Arc};
 
     use serde::Serialize;
 
@@ -365,7 +374,9 @@ mod tests {
             };
             let worker = built.build();
             let schemes = &worker.metadata().media_ref_schemes;
-            assert_eq!(schemes.stated().collect::<Vec<_>>(), stated, "{says:?}");
+            let read: BTreeSet<_> = schemes.stated().collect();
+            assert_eq!(read, stated.iter().copied().collect(), "{says:?}");
+            assert_eq!(schemes.refuses_none(), stated.is_empty(), "{says:?}");
             for scheme in ["https", "file", "ftp", ""] {
                 let taken = stated.is_empty() || stated.contains(&scheme);
                 assert_eq!(schemes.takes(scheme), taken, "'{scheme}' under {says:?}");

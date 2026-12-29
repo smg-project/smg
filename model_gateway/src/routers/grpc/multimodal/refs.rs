@@ -450,17 +450,6 @@ pub(crate) fn models_without_media_processing(
         .collect()
 }
 
-/// Each URL scheme of the plan's references once, in the plan's order.
-fn ref_schemes(plan: &MediaPlan) -> Vec<String> {
-    let mut schemes = Vec::new();
-    for scheme in plan.parts().iter().filter_map(part_scheme) {
-        if !schemes.contains(&scheme) {
-            schemes.push(scheme);
-        }
-    }
-    schemes
-}
-
 fn ensure_worker_expandable(
     plan: &MediaPlan,
     placeholders: &PlaceholderTokens,
@@ -767,8 +756,13 @@ pub(crate) fn ensure_selection_supports_media_refs(
         }
     }
     let stated = workers.iter().map(|w| &w.metadata().media_ref_schemes);
+    if stated.clone().all(MediaRefSchemes::refuses_none) {
+        return Ok(());
+    }
     let taken = |scheme: &str| stated.clone().all(|stated| stated.takes(scheme));
-    let Some(scheme) = ref_schemes(plan).into_iter().find(|scheme| !taken(scheme)) else {
+    // The client names the schemes, as many as it likes: none is kept, and the first refusal ends it.
+    let mut schemes = plan.parts().iter().filter_map(part_scheme);
+    let Some(scheme) = schemes.find(|scheme| !taken(scheme)) else {
         return Ok(());
     };
     let mut accepted: BTreeSet<_> = stated.clone().flat_map(MediaRefSchemes::stated).collect();
