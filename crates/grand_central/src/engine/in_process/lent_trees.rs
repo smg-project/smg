@@ -609,13 +609,13 @@ impl<H: TreeHost> LentTrees<H> {
             loop {
                 let mut left = Left::default();
                 match events.recv().await {
-                    Ok(event) => left.note(&event),
+                    Ok(event) => left.note::<G>(&event),
                     Err(RecvError::Lagged(lost)) => left.missed(lost),
                     Err(RecvError::Closed) => return,
                 }
                 loop {
                     match events.try_recv() {
-                        Ok(event) => left.note(&event),
+                        Ok(event) => left.note::<G>(&event),
                         Err(TryRecvError::Lagged(lost)) => left.missed(lost),
                         Err(TryRecvError::Empty | TryRecvError::Closed) => break,
                     }
@@ -666,8 +666,8 @@ impl<H: TreeHost> LentTrees<H> {
                 .flat_map(|(trees, sides)| each_map(trees, sides))
         };
         for (model, worker) in &left.dropped {
-            maps()
-                .for_each(|map| map.remove_tenants_from_model(model, std::slice::from_ref(worker)));
+            let key = self.key_of(model);
+            maps().for_each(|map| map.remove_tenants_from_model(key, std::slice::from_ref(worker)));
         }
         for tree in maps().flat_map(ModelTrees::token_trees) {
             left.purge(
@@ -693,7 +693,8 @@ impl<H: TreeHost> LentTrees<H> {
             }
             maps.remove_workers(&left.addresses);
             for (model, worker) in &left.dropped {
-                maps.remove_workers_from_model(model, &HashSet::from([worker.to_string()]));
+                let worker = HashSet::from([worker.to_string()]);
+                maps.remove_workers_from_model(self.key_of(model), &worker);
             }
         }
     }
@@ -709,18 +710,20 @@ struct Left {
 
 impl Left {
     /// A worker replaced at its address in its role keeps what the trees and maps hold for it, but
-    /// for a model it serves no more: there it would hide the holders of a prompt's start.
-    fn note(&mut self, event: &WorkerEvent) {
+    /// for a model whose id it serves no more: there it would hide the holders of a prompt's start.
+    fn note<G: Generation>(&mut self, event: &WorkerEvent) {
         match event {
             WorkerEvent::Removed { worker, .. } => self.addresses.push(worker.url().to_owned()),
             WorkerEvent::Replaced { old, new, .. } if old.worker_type() != new.worker_type() => {
                 self.addresses.push(old.url().to_owned());
             }
             WorkerEvent::Replaced { old, new, .. } => {
-                let left = worker_model_ids(old).into_iter();
-                let left = left.filter(|model| !new.supports_model(model));
-                let worker = TenantId::from(old.url());
-                self.dropped.extend(left.zip(std::iter::repeat(worker)));
+                let serves = worker_model_ids(new);
+                // A refresh of its cards may have left out a model that the registry held it under.
+                let mut left = WorkerRegistry::<G>::policy_model_ids(old);
+                left.retain(|model| !serves.contains(model));
+                let worker = std::iter::repeat(TenantId::from(old.url()));
+                self.dropped.extend(left.into_iter().zip(worker));
             }
             WorkerEvent::Registered { .. } | WorkerEvent::StatusChanged { .. } => {}
         }

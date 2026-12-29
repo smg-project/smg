@@ -10,7 +10,7 @@ use openai_protocol::model_card::ModelCard;
 use smg_worker::{
     identity::basic::{Worker, WorkerType},
     registry::RemoteWorkerState,
-    test_support::{ready_worker, BasicWorkerBuilder},
+    test_support::{ready_worker, BasicWorkerBuilder, Members},
     worker::WorkerStatus,
     UNKNOWN_MODEL_ID,
 };
@@ -302,7 +302,7 @@ fn a_removal_asks_for_a_purge_and_a_replacement_by_its_like_does_not() {
                 WorkerEvent::Removed { .. } => "a removal",
             };
             let mut left = Left::default();
-            left.note(&event);
+            left.note::<Members>(&event);
             assert_eq!(left.asks_for_a_purge(), !left.addresses.is_empty());
             (kind, left.addresses)
         })
@@ -972,13 +972,24 @@ const A: &str = "http://a:1";
 const B: &str = "http://b:1";
 
 fn replaced(old: Arc<dyn Worker>, new: Arc<dyn Worker>) -> Left {
+    refreshed_and_replaced(old, None, new)
+}
+
+fn refreshed_and_replaced(
+    old: Arc<dyn Worker>,
+    cards: Option<Vec<ModelCard>>,
+    new: Arc<dyn Worker>,
+) -> Left {
     let registry = WorkerRegistry::new();
     let mut events = registry.subscribe_events();
-    let id = registry.register(old).expect("a worker");
+    let id = registry.register(Arc::clone(&old)).expect("a worker");
+    if let Some(cards) = cards {
+        assert!(registry.refresh_models(&old, cards));
+    }
     assert!(registry.replace(&id, new));
     let mut left = Left::default();
     while let Ok(event) = events.try_recv() {
-        left.note(&event);
+        left.note::<Members>(&event);
     }
     left
 }
@@ -987,6 +998,34 @@ fn serving(worker_type: WorkerType, models: &[&str]) -> Arc<dyn Worker> {
     let cards = models.iter().map(|&model| ModelCard::new(model));
     let worker = BasicWorkerBuilder::new(A).models(cards.collect::<Vec<_>>());
     Arc::new(worker.worker_type(worker_type).build())
+}
+
+/// The registry holds a worker under the ids of its cards, one a refresh left out among them.
+#[test]
+fn a_replaced_worker_is_held_under_the_ids_the_registry_knows() {
+    let regular = |models: &[&str]| serving(WorkerType::Regular, models);
+    let dropped = |left: Left| -> Vec<String> {
+        assert!(left.addresses.is_empty());
+        left.dropped.into_iter().map(|(model, _)| model).collect()
+    };
+    let aliased = BasicWorkerBuilder::new(A).model(ModelCard::new("n").with_alias(MODEL));
+    let left = replaced(regular(&[MODEL]), Arc::new(aliased.build()));
+    assert_eq!(dropped(left), [MODEL], "an alias holds no worker");
+
+    let both = regular(&[MODEL, "kept"]);
+    let kept = Some(vec![ModelCard::new("kept")]);
+    let left = refreshed_and_replaced(both, kept, regular(&["kept"]));
+    assert_eq!(dropped(left), [MODEL], "a refresh had left it out");
+
+    let trees = owner(document(1_000_000, 3_600));
+    let map = trees.placement_map("");
+    sent(&trees, "", &[A, B]);
+    for worker in [A, B] {
+        placed(&map, 1, worker, Instant::now());
+    }
+    trees.forget_the_removed(&replaced(regular(&[""]), regular(&["n"])));
+    assert!(holds(&trees, "", &[B]));
+    assert_eq!(held(&map, 1), [B]);
 }
 
 /// The model that A drops loses A in each tree; another keeps it.
@@ -1198,13 +1237,14 @@ fn a_worker_that_left_is_taken_out_of_every_placement_map() {
         assert_eq!(held(map, 1), ["http://a:1"]);
         assert_eq!(map.len(), 1);
     }
+    placed(&other, 1, "http://c:1", now);
     let dropped = Left {
         dropped: vec![("brief-a".to_owned(), TenantId::from("http://a:1"))],
         ..Left::default()
     };
     maps.forget_the_removed(&dropped);
     assert_eq!(held(&one, 1), ["http://a:1"], "the model it kept");
-    assert!(other.is_empty());
+    assert_eq!(held(&other, 1), ["http://c:1"], "the worker alone");
 
     let later = Instant::now() + Duration::from_secs(60);
     placed(&one, 3, "http://c:1", later);

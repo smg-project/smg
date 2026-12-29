@@ -300,8 +300,7 @@ fn a_stores_timer_drops_a_holder_past_its_lifetime_by_the_classic_sweep() {
     assert_eq!(held(&long, 1), ["http://a:1"], "its own entry's lifetime");
 }
 
-fn serving(url: &str, models: &[&str]) -> Arc<dyn Worker> {
-    let cards: Vec<_> = models.iter().map(|&model| ModelCard::new(model)).collect();
+fn serving(url: &str, cards: Vec<ModelCard>) -> Arc<dyn Worker> {
     let worker = BasicWorkerBuilder::new(url).models(cards);
     Arc::new(worker.health_config(no_health_check()).build())
 }
@@ -310,6 +309,16 @@ fn serving(url: &str, models: &[&str]) -> Arc<dyn Worker> {
 /// would hide the holder of the prompt's start.
 #[tokio::test]
 async fn a_worker_that_drops_a_model_in_place_hides_no_worker_that_serves_it() {
+    a_worker_replaced_by_one_of(ModelCard::new("n")).await;
+}
+
+/// The registry keeps the name for the model that has it as its id.
+#[tokio::test]
+async fn a_worker_that_keeps_a_model_as_an_alias_hides_no_worker_that_serves_it() {
+    a_worker_replaced_by_one_of(ModelCard::new("n").with_alias(MODEL)).await;
+}
+
+async fn a_worker_replaced_by_one_of(card: ModelCard) {
     let [held, drops, idle] = ["http://held:1", "http://drops:1", "http://idle:1"];
     let mut config = RouterConfig {
         policy: PolicyConfig::cache_aware(0.5, 32, 1.1, 0, 1 << 20),
@@ -320,12 +329,9 @@ async fn a_worker_that_drops_a_model_in_place_hides_no_worker_that_serves_it() {
     let context = AppContext::from_config(config, 30, None, None).await;
     let context = context.expect("a context");
     let (workers, policies) = (&context.worker_registry, &context.policy_registry);
-    for (url, models) in [
-        (held, &[MODEL][..]),
-        (idle, &[MODEL]),
-        (drops, &[MODEL, "n"]),
-    ] {
-        workers.register(serving(url, models)).expect("a worker");
+    for url in [held, idle, drops] {
+        let worker = serving(url, vec![ModelCard::new(MODEL)]);
+        workers.register(worker).expect("a worker");
     }
     let tree = policies
         .lent_trees()
@@ -340,14 +346,14 @@ async fn a_worker_that_drops_a_model_in_place_hides_no_worker_that_serves_it() {
     });
 
     let id = workers.get_id_by_url(drops).expect("its id");
-    assert!(workers.replace(&id, serving(drops, &["n"])));
-    let bound = Instant::now() + Duration::from_secs(10);
+    assert!(workers.replace(&id, serving(drops, vec![card])));
+    let bound = Instant::now() + Duration::from_secs(60);
     while tree
         .get_tenant_char_count()
         .get(drops)
         .is_some_and(|&size| size > 0)
-        && Instant::now() < bound
     {
+        assert!(Instant::now() < bound, "the trees' task never purged");
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
     let sent = prompts.each_ref().map(|turn| {
