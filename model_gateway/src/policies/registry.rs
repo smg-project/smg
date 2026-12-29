@@ -450,8 +450,38 @@ impl PolicyRegistry {
     }
 }
 
+/// The host's public methods under the registry's own path, so a call such as
+/// `PolicyRegistry::pd_pairing_mode(&registry)` keeps compiling.
+impl PolicyRegistry {
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn hash_rings_are_current(&self, registry: &WorkerRegistry) -> bool {
+        self.host.hash_rings_are_current(registry)
+    }
+    pub fn pd_pairing_mode(&self) -> PdPairingMode {
+        self.host.pd_pairing_mode()
+    }
+    pub fn derive_rid_key<'a>(&self, rid: Option<&'a str>) -> Option<&'a str> {
+        self.host.derive_rid_key(rid)
+    }
+    pub fn resolve_routing_key<'a>(&self, headers: Option<&'a HeaderMap>) -> Option<&'a str> {
+        self.host.resolve_routing_key(headers)
+    }
+    pub fn sticky_header_key<'a>(&self, headers: Option<&'a HeaderMap>) -> Option<&'a str> {
+        self.host.sticky_header_key(headers)
+    }
+    pub fn any_policy_needs_request_text(&self, headers: Option<&HeaderMap>) -> bool {
+        self.host.any_policy_needs_request_text(headers)
+    }
+    pub fn any_policy_needs_request_text_with_tokens(&self, headers: Option<&HeaderMap>) -> bool {
+        self.host.any_policy_needs_request_text_with_tokens(headers)
+    }
+    pub fn any_policy_needs_request_body(&self, headers: Option<&HeaderMap>) -> bool {
+        self.host.any_policy_needs_request_body(headers)
+    }
+}
+
 impl EngineHost {
-    /// The host of a gateway whose requests Grand Central places, before its engine is set.
+    /// The host before its engine is set. A classic registry has one too, which decides nothing.
     pub fn for_engine(
         default_policy_config: PolicyConfig,
         routing_key_override: RoutingKeyOverrideConfig,
@@ -1796,6 +1826,31 @@ mod tests {
         }
         registry.set_decode_policy(PolicyFactory::create_from_config(&PolicyConfig::Random));
         registry.set_dp_rank_policy(Arc::new(crate::policies::MinimumTokensPolicy::new(None)));
+    }
+
+    /// A client can name each method by the registry's path, as it could before the host held them.
+    #[test]
+    fn the_hosts_public_methods_answer_under_the_registrys_path() {
+        type Reads = fn(&PolicyRegistry, Option<&HeaderMap>) -> bool;
+        let reads: [Reads; 3] = [
+            PolicyRegistry::any_policy_needs_request_text,
+            PolicyRegistry::any_policy_needs_request_text_with_tokens,
+            PolicyRegistry::any_policy_needs_request_body,
+        ];
+        let registry = PolicyRegistry::new(PolicyConfig::RoundRobin);
+        let some = || Some(&registry);
+        assert!(reads.iter().all(|reads| !reads(&registry, None)));
+        assert_eq!(
+            some().map(PolicyRegistry::pd_pairing_mode),
+            Some(PdPairingMode::default())
+        );
+        assert_eq!(PolicyRegistry::derive_rid_key(&registry, Some("a")), None);
+        assert_eq!(PolicyRegistry::resolve_routing_key(&registry, None), None);
+        assert_eq!(PolicyRegistry::sticky_header_key(&registry, None), None);
+        assert!(PolicyRegistry::hash_rings_are_current(
+            &registry,
+            &WorkerRegistry::new()
+        ));
     }
 
     #[test]
@@ -5185,61 +5240,63 @@ mod tests {
         assert!(reg.put_pushed(engine, &workers, doc, spec).is_ok());
         assert_eq!(flags(), (false, false, false));
 
-        let clear_done = Arc::new(AtomicBool::new(false));
-        let clear_done_hook = Arc::clone(&clear_done);
-        let handle_slot: Arc<Mutex<Option<thread::JoinHandle<()>>>> = Arc::new(Mutex::new(None));
-        let handle_hook = Arc::clone(&handle_slot);
+        type Refresh = (&'static str, fn(&PolicyRegistry));
+        let refreshes: [Refresh; 2] = [
+            ("the registry's", PolicyRegistry::clear),
+            ("the host's", |reg| reg.host.refresh_text_needs()),
+        ];
+        let done = Arc::new(AtomicUsize::new(0));
+        let done_hook = Arc::clone(&done);
+        let handles: Arc<Mutex<Vec<thread::JoinHandle<()>>>> = Arc::default();
+        let handles_hook = Arc::clone(&handles);
         let cleared = reg.clone();
         PUT_PUSHED_BEFORE_APPLY.with(|cell| {
-            *cell.borrow_mut() = Some(Box::new(move |_engine, reg| {
-                let (tx, rx) = mpsc::sync_channel::<bool>(1);
-                let reg_bg = cleared.clone();
-                let done_bg = Arc::clone(&clear_done_hook);
-                let handle = thread::spawn(move || {
-                    REFRESH_CONTENDED.with(|cell| *cell.borrow_mut() = Some(tx));
-                    reg_bg.clear();
-                    done_bg.store(true, Ordering::Release);
-                });
-                let contended = rx
-                    .recv_timeout(Duration::from_secs(5))
-                    .expect("refresh_text_needs must reach text_needs_refresh before apply");
-                assert!(
-                    contended,
-                    "concurrent refresh via clear() must encounter the held text_needs_refresh mutex"
-                );
-                assert!(
-                    !clear_done_hook.load(Ordering::Acquire),
-                    "concurrent refresh via clear() must wait until put_pushed finishes engine.apply"
+            *cell.borrow_mut() = Some(Box::new(move |_engine, _host| {
+                for (whose, refresh) in refreshes {
+                    let (tx, rx) = mpsc::sync_channel::<bool>(1);
+                    let reg_bg = cleared.clone();
+                    let done_bg = Arc::clone(&done_hook);
+                    handles_hook.lock().push(thread::spawn(move || {
+                        REFRESH_CONTENDED.with(|cell| *cell.borrow_mut() = Some(tx));
+                        refresh(&reg_bg);
+                        done_bg.fetch_add(1, Ordering::Release);
+                    }));
+                    let contended = rx
+                        .recv_timeout(Duration::from_secs(5))
+                        .unwrap_or_else(|_| panic!("{whose} refresh must reach the lock"));
+                    assert!(contended, "{whose} refresh must find the lock held");
+                }
+                thread::sleep(Duration::from_millis(50));
+                assert_eq!(
+                    done_hook.load(Ordering::Acquire),
+                    0,
+                    "both refreshes must wait until put_pushed finishes engine.apply"
                 );
                 assert_eq!(
                     (
-                        reg.pair_needs_request_text(),
-                        reg.any_policy_needs_request_text(None),
-                        reg.prefill_single_needs_request_text(),
+                        cleared.pair_needs_request_text(),
+                        cleared.any_policy_needs_request_text(None),
+                        cleared.prefill_single_needs_request_text(),
                     ),
                     (true, true, true),
-                    "concurrent clear() must not overwrite joined bits before engine.apply"
+                    "a concurrent refresh must not overwrite joined bits before engine.apply"
                 );
-                *handle_hook.lock() = Some(handle);
             }));
         });
         let (doc, spec) = single_min_prompt(8);
         let (applied, steps) = record(doc, spec);
         assert!(applied.is_ok());
-        handle_slot
-            .lock()
-            .take()
-            .expect("clear thread spawned")
-            .join()
-            .expect("clear thread joined");
-        assert!(clear_done.load(Ordering::Acquire));
+        for handle in handles.lock().drain(..) {
+            handle.join().expect("refresh thread joined");
+        }
+        assert_eq!(done.load(Ordering::Acquire), 2);
         assert_eq!(
             steps,
             vec![
                 (false, 7, (true, true, true)),
                 (true, 8, (true, true, true))
             ],
-            "interleaved clear() must not disturb put_pushed's joined or applied bits"
+            "interleaved refreshes must not disturb put_pushed's joined or applied bits"
         );
         assert_eq!(flags(), (true, true, true));
     }
