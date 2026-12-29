@@ -331,22 +331,28 @@ async fn a_stream_that_fails_ends_with_the_failures_status() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_stream_ends_after_its_last_event_even_if_its_body_does_not() {
-    for (last, code) in [
-        ("data: [DONE]\n\n", Code::Ok),
-        (
-            "data: {\"error\":{\"message\":\"lost\"}}\n\n",
-            Code::Internal,
-        ),
+async fn a_stream_ends_with_its_last_event_whatever_its_body_does_then() {
+    const ONE: &str = "data: 1\n\n";
+    const DONE: &str = "data: [DONE]\n\n";
+    const LOST: &str = "data: {\"error\":{\"message\":\"lost\"}}\n\n";
+    const COMMENT: &str = ": data: [DONE]\n\n";
+    for (events, sent, code) in [
+        (&[ONE, DONE, COMMENT, ONE][..], &[ONE, DONE][..], Code::Ok),
+        (&[ONE, LOST, DONE], &[ONE, LOST], Code::Internal),
+        (&[COMMENT, ONE, DONE], &[COMMENT, ONE, DONE], Code::Ok),
     ] {
-        let route = post(move || async move {
-            let chunks = stream::iter(["data: 1\n\n", last].map(Ok::<_, Infallible>));
-            let body = Body::from_stream(chunks.chain(stream::pending()));
-            ([(header::CONTENT_TYPE, EVENTS)], body)
-        });
-        let (_, messages, status) = answer(&mut client(route, &[]), chat("{}")).await;
-        assert_eq!(status.code(), code, "{status}");
-        assert_eq!(messages.len(), 2);
+        let whole: &'static str = events.concat().leak();
+        for chunks in [events.to_vec(), vec![whole]] {
+            let route = post(move || async move {
+                let chunks = stream::iter(chunks).map(Ok::<_, Infallible>);
+                let body = Body::from_stream(chunks.chain(stream::pending()));
+                ([(header::CONTENT_TYPE, EVENTS)], body)
+            });
+            let (_, messages, status) = answer(&mut client(route, &[]), chat("{}")).await;
+            assert_eq!(status.code(), code, "{status}");
+            let data: Vec<_> = messages.iter().map(|message| &message.data[..]).collect();
+            assert_eq!(data.concat(), sent.concat().as_bytes());
+        }
     }
 }
 

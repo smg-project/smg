@@ -352,13 +352,10 @@ impl Events {
 
     /// The route's body ends by itself after its last event. One that a worker holds open does not
     /// hold the call, which has no other way to tell its client that the answer is complete.
-    fn message(&mut self, events: Bytes) -> HttpBody {
-        self.failed = failure_in(&events);
-        let last = events.trim_ascii_end();
-        if self.failed.is_some()
-            || last.ends_with(b"data: [DONE]")
-            || last.ends_with(b"data:[DONE]")
-        {
+    fn message(&mut self, mut events: Bytes) -> HttpBody {
+        if let Some((length, failed)) = last_event(&events) {
+            events.truncate(length);
+            self.failed = failed;
             self.closing = true;
             let end = Instant::now() + END_WAIT;
             self.deadline = Some(self.deadline.map_or(end, |deadline| deadline.min(end)));
@@ -433,21 +430,35 @@ fn refusal(http: StatusCode, headers: HeaderMap, body: &[u8]) -> Status {
     )
 }
 
-/// The status of the error event among `events`: the call ends with it, after the event itself.
-fn failure_in(events: &[u8]) -> Option<Status> {
-    memmem::find(events, b"\"error\"")?;
+/// The length of `events` up to the end of a stream's last one, `[DONE]` or an error, and the status
+/// of that error.
+fn last_event(events: &[u8]) -> Option<(usize, Option<Status>)> {
+    let named = |mark: &[u8]| memmem::find(events, mark).is_some();
+    if !named(b"[DONE]") && !named(b"\"error\"") {
+        return None;
+    }
     let mut decoder = SseDecoder::with_max_size(events.len());
     decoder.push(events).ok()?;
-    let error = std::iter::from_fn(|| decoder.next_frame().or_else(|| decoder.flush()))
-        .filter_map(Result::ok)
-        .find_map(|event| error_in(event.data.as_bytes()))?;
-    let code = match error["type"].as_str() {
-        Some("invalid_request_error") => Code::InvalidArgument,
-        Some("rate_limit_error") => Code::ResourceExhausted,
-        Some("stream_error" | "overloaded_error") => Code::Unavailable,
-        _ => Code::Internal,
-    };
-    Some(status_of(code, &error, None, None, HeaderMap::new()))
+    while let Some(event) = decoder.next_frame().or_else(|| decoder.flush()) {
+        let Ok(event) = event else {
+            continue;
+        };
+        let length = events.len() - decoder.buffered_len();
+        if event.is_done() {
+            return Some((length, None));
+        }
+        if let Some(error) = error_in(event.data.as_bytes()) {
+            let code = match error["type"].as_str() {
+                Some("invalid_request_error") => Code::InvalidArgument,
+                Some("rate_limit_error") => Code::ResourceExhausted,
+                Some("stream_error" | "overloaded_error") => Code::Unavailable,
+                _ => Code::Internal,
+            };
+            let status = status_of(code, &error, None, None, HeaderMap::new());
+            return Some((length, Some(status)));
+        }
+    }
+    None
 }
 
 fn status_of(
