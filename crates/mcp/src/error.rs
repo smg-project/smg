@@ -79,13 +79,16 @@ pub enum McpError {
 }
 
 impl McpError {
+    pub(crate) const TOOL_NOT_FOUND: &'static str = "tool_not_found";
+    pub(crate) const APPROVAL: &'static str = "approval";
+
     /// The failure's class in one fixed word. The error's text may quote the server, so a log line
     /// above DEBUG shows this instead.
     pub fn kind(&self) -> &'static str {
         match self {
             Self::ServerNotFound(_) => "server_not_found",
             Self::ServerDisconnected(_) | Self::OutcomeUnknown { .. } => "server_disconnected",
-            Self::ToolNotFound(_) => "tool_not_found",
+            Self::ToolNotFound(_) => Self::TOOL_NOT_FOUND,
             Self::ToolCollision { .. } => "tool_collision",
             Self::Transport(_) | Self::Http(_) | Self::Io(_) => "transport",
             Self::ToolExecution(_) | Self::Sdk(_) => "call_failed",
@@ -95,7 +98,7 @@ impl McpError {
             Self::ResourceNotFound(_) => "resource_not_found",
             Self::PromptNotFound(_) => "prompt_not_found",
             Self::InvalidArguments(_) => "invalid_arguments",
-            Self::Approval(_) => "approval",
+            Self::Approval(_) => Self::APPROVAL,
             Self::ServerAccessDenied(_) | Self::ToolDenied(_) => "denied",
             Self::CallTimeout { .. } => "timeout",
         }
