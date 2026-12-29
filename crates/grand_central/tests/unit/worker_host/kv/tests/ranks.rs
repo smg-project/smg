@@ -1,4 +1,5 @@
 use super::*;
+use crate::worker_host::kv_tables::INDEX_WORKERS;
 
 pub(super) const UPPER: &str = "http://a:8000#1";
 const BESIDE: &str = "http://a:8000#0";
@@ -121,11 +122,28 @@ impl Ranked {
             .admit(self.lower, rank, facts(sequence), &wide(hash, 16))
     }
 
+    pub(super) fn cleared(&self, rank: u16, sequence: u64) -> BatchOutcome {
+        let clear = batch([Data::Cleared(KvCacheCleared::default())]);
+        self.sink
+            .admit(self.lower, rank, facts_of(sequence, &clear), &clear)
+    }
+
+    pub(super) fn reads_degraded(&self, row: WorkerId, rank: u16) -> bool {
+        let cursor = self.tables.cursor(row, rank);
+        cursor.expect("the rank was heard").degraded
+    }
+
+    pub(super) fn lays_anew(&self, row: WorkerId) {
+        let stated = self.host.objects.read_row(row).expect("the row");
+        self.tables.free_lane(row);
+        self.tables.member(&stated);
+    }
+
     fn duplicate(&self) -> WorkerId {
         self.write(rank_facts("http://a:8000#1-again", URL, 1))
     }
 
-    fn leaves(&self, row: WorkerId) {
+    pub(super) fn leaves(&self, row: WorkerId) {
         let objects = &self.host.objects;
         let revision = objects.read_row(row).expect("the row").revision;
         assert!(objects.remove(&self.store, row, revision).is_some());
@@ -1845,7 +1863,6 @@ fn a_late_rank_asks_a_relay_that_sent_a_snapshot_for_another() {
     assert_eq!(f.live(1, 11, 3), ANEW(11));
     assert_eq!(f.blocks(upper), (1, 0), "the batch waits for the snapshot");
 
-    f.sink.resync(f.lower, None, ResyncReason::OutOfRange);
     f.sink.reconnected(f.lower);
     f.sink.resync(f.lower, None, ResyncReason::Snapshot);
     for (rank, hash) in [(0, 1), (1, 2), (1, 3)] {
@@ -1864,13 +1881,107 @@ fn a_late_rank_asks_a_relay_that_sent_its_history_for_it_again() {
     let upper = f.upper();
     assert_eq!(f.live(1, 1, 3), ANEW(1));
 
-    f.sink.resync(f.lower, None, ResyncReason::OutOfRange);
     f.sink.reconnected(f.lower);
-    for (rank, sequence, hash) in [(0, 0, 1), (1, 0, 2), (1, 1, 3)] {
-        let again = f.rebuilt(rank, sequence, hash, false);
+    assert_eq!(f.rebuilt(0, 0, 1, false), BatchOutcome::Skipped, "held");
+    for (sequence, hash) in [(0, 2), (1, 3)] {
+        let again = f.rebuilt(1, sequence, hash, false);
         assert_eq!(again, BatchOutcome::Applied);
     }
     assert_eq!(f.blocks(upper), (1, 2));
+    assert!(!f.reads_degraded(upper, 1));
+}
+
+#[test]
+fn a_replay_from_sequence_zero_shows_a_rebuild_for_a_rank_heard_before() {
+    let f = Ranked::new();
+    assert_eq!(f.live(1, 0, 1), BatchOutcome::Skipped);
+    f.sink.reconnected(f.lower);
+    assert_eq!(f.rebuilt(1, 0, 1, false), BatchOutcome::Skipped);
+    f.upper();
+    assert_eq!(f.live(1, 1, 2), ANEW(1));
+}
+
+#[test]
+fn a_rank_that_keeps_its_place_is_not_forgotten_by_another_ranks_ask() {
+    let f = Ranked::new();
+    let stood = f.write(rank_facts(THIRD, URL, 2));
+    assert_eq!(f.rebuilt(1, 0, 1, false), BatchOutcome::Skipped);
+    for (sequence, hash) in [(0, 2), (1, 3)] {
+        let sent = f.rebuilt(2, sequence, hash, false);
+        assert_eq!(sent, BatchOutcome::Applied);
+    }
+    f.upper();
+    assert_eq!(f.live(1, 1, 4), ANEW(1));
+    f.sink.reconnected(f.lower);
+    for (rank, sequence, hash) in [(1, 0, 1), (1, 1, 4), (2, 0, 2), (2, 1, 3)] {
+        let sent = f.rebuilt(rank, sequence, hash, false);
+        assert_eq!(sent, BatchOutcome::Applied);
+    }
+    f.lays_anew(stood);
+    assert_eq!(f.live(2, 2, 5), ANEW(2));
+}
+
+#[test]
+fn a_rank_that_holds_no_stored_block_is_missed_by_no_lane() {
+    for case in ["a clear alone", "an empty chunk", "a clear behind a block"] {
+        let f = Ranked::new();
+        f.sink.resync(f.lower, None, ResyncReason::Snapshot);
+        assert_eq!(f.rebuilt(0, 10, 1, true), BatchOutcome::Applied);
+        if case == "an empty chunk" {
+            let sent = KvEventBatch {
+                snapshot: Some(KvSnapshotChunk::default()),
+                ..KvEventBatch::default()
+            };
+            let chunk = BatchFacts {
+                snapshot: Some(SnapshotChunk::default()),
+                ..facts(9)
+            };
+            let passed = f.sink.admit(f.lower, 1, chunk, &sent);
+            assert_eq!(passed, BatchOutcome::Skipped);
+        } else {
+            if case == "a clear behind a block" {
+                assert_eq!(f.live(1, 8, 9), BatchOutcome::Skipped);
+            }
+            assert_eq!(f.cleared(1, 9), BatchOutcome::Skipped);
+        }
+        let upper = f.upper();
+        assert_eq!(f.live(1, 10, 2), BatchOutcome::Applied, "{case}");
+        assert_eq!(f.blocks(upper), (1, 1), "{case}");
+    }
+}
+
+#[test]
+fn a_history_that_comes_again_by_itself_is_not_asked_for() {
+    let f = Ranked::new();
+    for (sequence, hash) in [(0, 1), (1, 2)] {
+        let sent = f.rebuilt(1, sequence, hash, false);
+        assert_eq!(sent, BatchOutcome::Skipped);
+    }
+    let upper = f.upper();
+    f.sink.reconnected(f.lower);
+    for (sequence, hash) in [(0, 1), (1, 2)] {
+        let sent = f.rebuilt(1, sequence, hash, false);
+        assert_eq!(sent, BatchOutcome::Applied);
+    }
+    assert_eq!(f.blocks(upper), (0, 2));
+}
+
+#[test]
+fn a_stream_that_asked_names_no_place_until_it_brings_a_batch() {
+    let f = Ranked::new();
+    f.sink.resync(f.lower, None, ResyncReason::Snapshot);
+    assert_eq!(f.rebuilt(0, 10, 1, true), BatchOutcome::Applied);
+    assert_eq!(f.rebuilt(1, 10, 2, true), BatchOutcome::Skipped);
+    let upper = f.upper();
+    let place = || f.sink.cursor(f.lower, 0).map(|cursor| cursor.applied);
+    assert_eq!(place(), Some(10));
+    assert_eq!(f.live(1, 11, 3), ANEW(11));
+    assert_eq!(place(), None);
+    f.sink.reconnected(f.lower);
+    assert_eq!(place(), None, "a stream that ended before its first batch");
+    assert_eq!(f.blocks(upper), (1, 0), "the other rank keeps its blocks");
+    assert_eq!(f.live(0, 11, 4), BatchOutcome::Applied);
+    assert_eq!(place(), Some(11));
 }
 
 #[test]
@@ -1924,31 +2035,53 @@ fn a_relay_that_shows_no_rebuild_is_asked_for_nothing() {
 }
 
 #[test]
-fn a_relay_that_answers_with_live_batches_is_asked_once_for_each_start_of_a_lane() {
-    // A relay of several ranks refuses rank 0's cursor. Where rank 0 is silent none is named, and
-    // the ask is taken with no reset between it and the next batch.
-    for refuses in [true, false] {
-        let f = Ranked::new();
-        let mut upper = f.upper();
-        for start in 0..3 {
-            f.sink.resync(f.lower, None, ResyncReason::Snapshot);
-            assert_eq!(f.rebuilt(1, 10, 1, true), BatchOutcome::Applied);
-            f.leaves(upper);
-            upper = f.upper();
-            assert_eq!(f.live(1, 11, 2), ANEW(11), "start {start}");
-            if refuses {
-                f.sink.resync(f.lower, None, ResyncReason::OutOfRange);
-            }
-            f.sink.reconnected(f.lower);
-            for sequence in 12..15 {
-                assert_eq!(f.live(1, sequence, 2), BatchOutcome::Applied);
-            }
-            // No batch since that ask has shown that the relay still can.
-            f.leaves(upper);
-            upper = f.upper();
-            assert_eq!(f.live(1, 15, 3), BatchOutcome::Applied);
+fn an_ask_in_vain_leaves_its_lane_degraded_and_is_not_repeated() {
+    let f = Ranked::new();
+    let mut upper = f.upper();
+    for start in 0..3 {
+        f.sink.resync(f.lower, None, ResyncReason::Snapshot);
+        assert_eq!(f.rebuilt(1, 10, 1, true), BatchOutcome::Applied);
+        assert!(!f.reads_degraded(upper, 1), "start {start}");
+        f.leaves(upper);
+        upper = f.upper();
+        assert_eq!(f.live(1, 11, 2), ANEW(11), "start {start}");
+        f.sink.reconnected(f.lower);
+        for sequence in 12..15 {
+            assert_eq!(f.live(1, sequence, 2), BatchOutcome::Applied);
+            assert!(f.reads_degraded(upper, 1), "0 to 11 are lost");
         }
     }
+    assert_eq!(f.cleared(1, 15), BatchOutcome::Applied);
+    assert!(!f.reads_degraded(upper, 1), "a cleared cache lacks nothing");
+}
+
+#[test]
+fn each_late_lane_asks_a_relay_that_answers_in_vain_once_and_is_marked() {
+    let f = Ranked::new();
+    f.sink.resync(f.lower, None, ResyncReason::Snapshot);
+    for rank in [1, 2] {
+        let chunk = f.rebuilt(rank, 10, 1, true);
+        assert_eq!(chunk, BatchOutcome::Skipped);
+    }
+    let rows = [(1, f.upper()), (2, f.write(rank_facts(THIRD, URL, 2)))];
+    for (rank, row) in rows {
+        assert_eq!(f.live(rank, 11, 2), ANEW(11));
+        f.sink.reconnected(f.lower);
+        assert_eq!(f.live(rank, 12, 3), BatchOutcome::Applied);
+        assert!(f.reads_degraded(row, rank));
+    }
+}
+
+#[test]
+fn a_clear_answers_an_ask() {
+    let f = Ranked::new();
+    f.sink.resync(f.lower, None, ResyncReason::Snapshot);
+    assert_eq!(f.rebuilt(1, 10, 1, true), BatchOutcome::Skipped);
+    let upper = f.upper();
+    assert_eq!(f.live(1, 11, 2), ANEW(11));
+    f.sink.reconnected(f.lower);
+    assert_eq!(f.cleared(1, 12), BatchOutcome::Applied);
+    assert!(!f.reads_degraded(upper, 1));
 }
 
 #[test]
@@ -1980,6 +2113,57 @@ fn a_row_stated_again_beside_a_duplicate_keeps_its_blocks_and_asks_for_nothing()
 }
 
 #[test]
+fn a_restated_row_keeps_its_place_and_a_moved_one_gives_it_up() {
+    let f = Ranked::new();
+    let (first, second) = (f.upper(), f.duplicate());
+    let routed = |rank| f.host.objects.rank_row(f.lower, rank);
+    let mut stated = rank_facts(UPPER, URL, 1);
+    stated.labels.insert("zone".into(), "a".into());
+    assert_eq!(f.write(stated), first);
+    assert_eq!(routed(1), Some(first));
+
+    assert_eq!(f.write(rank_facts(UPPER, URL, 2)), first);
+    assert_eq!((routed(1), routed(2)), (Some(second), Some(first)));
+    let rows = f.host.objects.rank_rows(f.lower);
+    assert_eq!(rows.len(), 3, "each row once");
+}
+
+#[test]
+fn a_restated_row_that_lost_its_lane_gives_its_rank_to_the_duplicate() {
+    let silent = WorkerFacts {
+        signals: Signals::default(),
+        ..rank_facts(UPPER, URL, 1)
+    };
+    let refused = WorkerFacts {
+        models: vec!["full".into()],
+        ..rank_facts(UPPER, URL, 1)
+    };
+    for (name, stated) in [("no events", silent), ("a full index", refused)] {
+        let f = Ranked::new();
+        let (upper, duplicate) = (f.upper(), f.duplicate());
+        for n in 0..INDEX_WORKERS {
+            let url = format!("http://full-{n}:8000");
+            let facts = WorkerFacts {
+                models: vec!["full".into()],
+                ..rank_facts(&url, &url, 0)
+            };
+            let row = f.store.upsert(facts).id();
+            f.tables.member(&f.store.row(row).expect("the row"));
+        }
+        assert_eq!(f.write(stated), upper);
+        for sequence in 0..3 {
+            let hash = i64::try_from(sequence).expect("a small number") + 1;
+            let sent = f.live(1, sequence, hash);
+            assert_eq!(sent, BatchOutcome::Applied, "{name}");
+        }
+        assert_eq!(f.blocks(duplicate), (0, 3), "{name}");
+        assert_eq!(f.upper(), upper);
+        let routed = f.host.objects.rank_row(f.lower, 1);
+        assert_eq!(routed, Some(duplicate), "{name}: it keeps what it holds");
+    }
+}
+
+#[test]
 fn a_lane_laid_anew_under_a_stream_asks_for_its_blocks() {
     let f = Ranked::new();
     let upper = f.upper();
@@ -1989,8 +2173,7 @@ fn a_lane_laid_anew_under_a_stream_asks_for_its_blocks() {
             let chunk = f.rebuilt(rank, 10, 1, true);
             assert_eq!(chunk, BatchOutcome::Applied);
         }
-        f.tables.free_lane(row);
-        f.tables.member(&f.host.objects.read_row(row).expect("it"));
+        f.lays_anew(row);
         assert_eq!(f.live(rank, 11, 2), ANEW(11));
         let read = f.sink.cursor(f.lower, rank);
         assert_eq!(read, None, "rank 0 resumes from no place");

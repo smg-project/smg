@@ -18,6 +18,7 @@ use crate::{
 
 mod application;
 mod feeds_and_block_size;
+mod orders;
 mod ranks;
 #[cfg(feature = "controller")]
 mod series;

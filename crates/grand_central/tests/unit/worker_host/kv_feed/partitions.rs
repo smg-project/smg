@@ -313,16 +313,15 @@ impl PartitionBed {
             .ok_or("subscribe channel closed unexpectedly")
     }
 
-    /// The row of rank 1 of the bed's engine.
-    fn upper(&self) -> Option<WorkerId> {
+    fn upper(&self, dp_rank: u16, dp_size: u16) -> Option<WorkerId> {
         let facts = WorkerFacts {
-            key: format!("{WORKER_URL}#1"),
+            key: format!("{WORKER_URL}#{dp_rank}"),
             engine: WORKER_URL.to_owned(),
             incarnation: 1,
             models: vec![MODEL.to_owned()],
             wire_modes: WireModes::GRPC,
-            dp_rank: 1,
-            dp_size: 2,
+            dp_rank,
+            dp_size,
             signals: Signals {
                 events: true,
                 ..Signals::default()
@@ -1019,8 +1018,8 @@ fn of_rank(rank: i32, sent: KvEventBatch) -> KvEventBatch {
     }
 }
 
-/// A relay of two ranks: rank 1's row registers behind the snapshot of its first stream, and the
-/// relay refuses the cursor the collector then names, as it does where it follows several ranks.
+/// A relay of two ranks: rank 1's row registers behind the snapshot of its first stream. Such a
+/// relay refuses every place but zero, so the collector names none.
 async fn asked_by_a_late_rank(
     bed: &mut PartitionBed,
 ) -> Result<(WorkerId, PendingSubscribe), &'static str> {
@@ -1031,14 +1030,12 @@ async fn asked_by_a_late_rank(
         sent.send(Ok(of_rank(rank, chunk))).map_err(|_| "send")?;
     }
     bed.wait_applied(10).await;
-    let upper = bed.upper().ok_or("rank 1's row")?;
+    let upper = bed.upper(1, 2).ok_or("rank 1's row")?;
     let next = live_batch(11, vec![stored_event(None, vec![kv_block(9, 9)])]);
     sent.send(Ok(of_rank(1, next))).map_err(|_| "send")?;
-    let refused = bed.next_subscribe().await?;
-    assert_eq!((refused.start_seq, refused.publisher_incarnation), (10, 77));
-    refused.refuse(Status::out_of_range("a cursor names one rank's sequence"));
     let anew = bed.next_subscribe().await?;
-    assert_eq!((anew.start_seq, anew.publisher_incarnation), (0, 0));
+    assert_eq!((anew.start_seq, anew.publisher_incarnation), (0, 77));
+    assert_eq!(bed.tables.indexed_blocks(bed.row, 0), 1, "nothing cleared");
     Ok((upper, anew))
 }
 
@@ -1088,13 +1085,17 @@ async fn a_relay_that_never_rebuilds_is_asked_once_by_a_late_rank() {
     for sequence in 12..40_u32 {
         for (rank, id) in [(1, sequence * 2), (0, sequence * 2 + 1)] {
             let stored = stored_event(None, vec![kv_block(i64::from(id), id)]);
-            let live = live_batch(u64::from(sequence), vec![stored]);
+            let sequence = u64::from(sequence) - u64::from(rank == 0);
+            let live = live_batch(sequence, vec![stored]);
             sent.send(Ok(of_rank(rank, live))).expect("send");
         }
     }
-    bed.wait_applied(39).await;
-    assert_eq!(bed.tables.indexed_blocks(bed.row, 0), 28);
+    bed.wait_applied(38).await;
+    assert_eq!(bed.tables.indexed_blocks(bed.row, 0), 29);
     assert_eq!(bed.tables.indexed_blocks(upper, 1), 28);
+    let partial = |row, rank| bed.tables.cursor(row, rank).map(|place| place.degraded);
+    assert_eq!(partial(upper, 1), Some(true), "its first blocks are lost");
+    assert_eq!(partial(bed.row, 0), Some(false));
     tokio::time::advance(RECONNECT_CAP).await;
     assert!(bed.subscribes.try_recv().is_err(), "one ask");
     feed.collector().stop().await;
@@ -1133,10 +1134,135 @@ async fn a_lane_laid_anew_is_asked_for_once_whatever_the_relay_answers() {
         bed.wait_applied(7).await;
         let blocks = if rebuilds { 8 } else { 4 };
         assert_eq!(bed.tables.indexed_blocks(bed.row, 0), blocks);
+        let place = bed.tables.cursor(bed.row, 0).expect("rank 0's place");
+        assert_eq!(place.degraded, !rebuilds);
         tokio::time::advance(RECONNECT_CAP).await;
         assert!(bed.subscribes.try_recv().is_err(), "one ask");
         feed.collector().stop().await;
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_start_over_that_fails_keeps_the_other_ranks_blocks() {
+    let (feed, mut bed) = PartitionBed::new().expect("partition bed");
+    bed.tell(&feed, WORKER_URL).await.expect("the worker");
+    let asked = asked_by_a_late_rank(&mut bed).await;
+    let (upper, mut anew) = asked.expect("the late rank's ask");
+    for _ in 0..3 {
+        let failed = anew.open_stream();
+        let snapshot = Status::internal("the snapshot could not be built");
+        failed.send(Err(snapshot)).expect("send");
+        anew = bed.next_subscribe().await.expect("another attempt");
+        assert_eq!((anew.start_seq, anew.publisher_incarnation), (0, 77));
+        assert_eq!(bed.tables.indexed_blocks(bed.row, 0), 1);
+    }
+    let sent = anew.open_stream();
+    for rank in [1, 0] {
+        let chunk = two_ranks_chunk(1 - rank, 11);
+        sent.send(Ok(of_rank(rank, chunk))).expect("send");
+    }
+    bed.wait_applied(11).await;
+    assert_eq!(bed.tables.indexed_blocks(bed.row, 0), 1);
+    assert_eq!(bed.tables.indexed_blocks(upper, 1), 1);
+    feed.collector().stop().await;
+}
+
+/// What eight ranks cost that register one a second, with a relay whose snapshot takes 180 ms.
+#[derive(Debug, Default, PartialEq)]
+struct Price {
+    subscribes: usize,
+    refused: usize,
+    /// The longest time a rank that held blocks held none.
+    empty_ms: usize,
+    lacking: usize,
+}
+
+async fn eight_ranks_one_a_second() -> Option<Price> {
+    const RANKS: u16 = 8;
+    const SNAPSHOT_MS: usize = 180;
+
+    let (feed, mut bed) = PartitionBed::new()?;
+    bed.tell(&feed, WORKER_URL).await?;
+    let mut rows = vec![(0, bed.row)];
+    let mut stored = vec![Vec::new(); usize::from(RANKS)];
+    let mut empty = vec![None; usize::from(RANKS)];
+    let mut price = Price::default();
+    let (mut stream, mut due) = (None, None);
+    let last = |blocks: &[u32]| u64::try_from(blocks.len()).map_or(0, |count| count - 1);
+    for ms in 1..9_000_usize {
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        if let Ok(call) = bed.subscribes.try_recv() {
+            price.subscribes += 1;
+            stream = None;
+            if call.start_seq == 0 {
+                due = Some((ms + SNAPSHOT_MS, call.open_stream()));
+            } else {
+                price.refused += 1;
+                call.refuse(Status::out_of_range("a cursor names one rank's sequence"));
+            }
+        }
+        if ms.is_multiple_of(20) {
+            for rank in 0..RANKS {
+                let blocks: &mut Vec<u32> = &mut stored[usize::from(rank)];
+                let id = u32::from(rank) * 10_000 + u32::try_from(ms).ok()?;
+                blocks.push(id);
+                let event = stored_event(None, vec![kv_block(i64::from(id), id)]);
+                let live = of_rank(i32::from(rank), live_batch(last(blocks), vec![event]));
+                let open: Option<&BatchTx> = stream.as_ref();
+                if let Some(open) = open {
+                    // The collector drops the stream when a lane asks.
+                    let _ = open.send(Ok(live));
+                }
+            }
+        }
+        if due.as_ref().is_some_and(|&(at, _)| at == ms) {
+            let (_, open) = due.take()?;
+            for rank in 0..RANKS {
+                let blocks = &stored[usize::from(rank)];
+                let events = blocks
+                    .iter()
+                    .map(|&id| stored_event(None, vec![kv_block(i64::from(id), id)]));
+                let chunk = KvSnapshotChunk {
+                    index: u32::from(rank),
+                    count: u32::from(RANKS),
+                    blocks: 0,
+                    unknown_before: 0,
+                };
+                let chunk = snapshot_batch(last(blocks), chunk, events.collect());
+                open.send(Ok(of_rank(i32::from(rank), chunk))).ok()?;
+            }
+            stream = Some(open);
+        }
+        if ms.is_multiple_of(1_000) && rows.len() < usize::from(RANKS) {
+            let rank = u16::try_from(rows.len()).ok()?;
+            rows.push((rank, bed.upper(rank, RANKS)?));
+        }
+        for &(rank, row) in &rows {
+            let since = &mut empty[usize::from(rank)];
+            if bed.tables.indexed_blocks(row, rank) > 0 {
+                *since = Some(0);
+            } else if let Some(since) = since {
+                *since += 1;
+                price.empty_ms = price.empty_ms.max(*since);
+            }
+        }
+    }
+    let lacks = |&(rank, row): &(u16, WorkerId)| {
+        stored[usize::from(rank)].len() - bed.tables.indexed_blocks(row, rank)
+    };
+    price.lacking = rows.iter().map(lacks).sum();
+    feed.collector().stop().await;
+    Some(price)
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_rank_that_registers_late_costs_one_subscribe_and_clears_no_other() {
+    let price = eight_ranks_one_a_second().await.expect("the bed");
+    let whole = Price {
+        subscribes: 8,
+        ..Price::default()
+    };
+    assert_eq!(price, whole);
 }
 
 const MOVED_URL: &str = "grpc://127.0.0.1:41002";

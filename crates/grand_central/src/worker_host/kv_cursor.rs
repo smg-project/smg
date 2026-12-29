@@ -67,7 +67,12 @@ impl RankCursor {
         let Some(last) = self.applied else {
             self.applied = Some(seq);
             self.track_incarnation(incarnation);
-            self.replay = None;
+            // Behind an ask, only sequence 0 or a clear shows that the lane lacks nothing.
+            if self.replay.take().is_some() && seq > 0 && !clears_cache {
+                self.degraded = true;
+                let (missed, cleared) = (seq, false);
+                return BatchAdmission::Unrecovered { missed, cleared };
+            }
             return BatchAdmission::Apply;
         };
         if last.checked_add(1) == Some(seq) {
@@ -129,9 +134,15 @@ impl RankCursor {
             .map_or(0, |(expected, received)| received - expected)
     }
 
-    /// Whether the next batch is the rank's first here, or the first since a reset.
-    pub fn unplaced(&self) -> bool {
-        self.applied.is_none()
+    /// Has the batch `seq` wait for a rebuild instead of starting the lane. Once: `false` for a
+    /// rank that has a position, or that asked and got no answer.
+    pub fn asks(&mut self, seq: u64) -> bool {
+        let asks = self.applied.is_none() && self.replay.is_none();
+        if asks {
+            // An empty gap: what is missing is counted once the answer is there.
+            self.replay = Some((seq, seq));
+        }
+        asks
     }
 
     pub fn reset_sequence(&mut self) {

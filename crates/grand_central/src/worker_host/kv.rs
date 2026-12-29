@@ -18,7 +18,7 @@ use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet};
 #[cfg(test)]
 use smg_worker::kv_events::apply::apply_counted;
 use smg_worker::{
-    common_proto::{kv_cache_event::Data, KvEventBatch},
+    common_proto::{kv_cache_event::Data, KvCacheEvent, KvEventBatch},
     identity::basic::Worker,
     kv_events::{
         apply::{
@@ -310,35 +310,36 @@ struct Feed {
     /// until then. Steady-state stores skip the `sizes`, `feeds` and `tables` locks on it.
     learned_size: AtomicU64,
     has_other_ranks: AtomicBool,
-    /// A lane's lock may be held here; nothing else is locked under it.
     brought: Mutex<Brought>,
 }
 
-/// What a feed's stream has brought since it last began from zero. The stream's own task alone
-/// writes it, so a row that registers, moves or leaves has nothing to keep true here.
+/// What a feed's stream has brought since its last full reset. It hears each batch once, ahead of
+/// any lane, so nothing that happens to a row or its lane has to be kept true here.
 #[derive(Default)]
 struct Brought {
-    ranks: FxHashSet<u16>,
-    /// The relay sent a snapshot or its history: it can bring every block again.
+    /// The ranks with a stored block since their first batch or last clear.
+    stored: FxHashSet<u16>,
+    /// The relay sent a snapshot, or its history from the start: it can send every block again.
     rebuilds: bool,
+    /// A lane asked for that, and no batch has come since.
+    asked: bool,
 }
 
 impl Brought {
-    /// Notes a batch that no lane took, or a lane's first. `false` where the rank's batches before
-    /// it can be brought again.
-    fn note(&mut self, rank: u16, batch: &KvEventBatch) -> bool {
-        let first = self.ranks.insert(rank);
-        self.rebuilds |= batch.snapshot.is_some() || (first && batch.replayed);
-        first || !self.rebuilds
-    }
-
-    /// Whether a lane starts with this batch. A refusal forgets all, so the rank's next one does.
-    fn starts_lane(&mut self, rank: u16, batch: &KvEventBatch) -> bool {
-        let starts = self.note(rank, batch);
-        if !starts {
-            *self = Self::default();
+    /// Returns whether a lane that starts with this batch lacks blocks the relay can send again.
+    fn hear(&mut self, rank: u16, facts: BatchFacts, batch: &KvEventBatch) -> bool {
+        self.asked = false;
+        let first = facts.sequence == 0;
+        if first || facts.clears {
+            self.stored.remove(&rank);
         }
-        starts
+        self.rebuilds |= batch.snapshot.is_some() || (first && batch.replayed);
+        let lacks = self.rebuilds && self.stored.contains(&rank);
+        let stores = |event: &KvCacheEvent| matches!(event.data, Some(Data::Stored(_)));
+        if batch.events.iter().any(stores) {
+            self.stored.insert(rank);
+        }
+        lacks
     }
 }
 
@@ -739,7 +740,7 @@ impl KvAdapter {
         facts: BatchFacts,
         batch: &KvEventBatch,
     ) -> BatchOutcome {
-        self.admit_under_ref(id, place, feed, &applied, facts, batch)
+        self.admit_under_ref(id, place, feed, &applied, (facts, false), batch)
     }
 
     fn admit_under_ref(
@@ -748,7 +749,7 @@ impl KvAdapter {
         (row, rank): (WorkerId, u16),
         feed: &Arc<Feed>,
         applied: &AppliedCell,
-        facts: BatchFacts,
+        (facts, lacks): (BatchFacts, bool),
         batch: &KvEventBatch,
     ) -> BatchOutcome {
         let url = &*feed.url;
@@ -772,7 +773,7 @@ impl KvAdapter {
         let facts = AdmitFacts {
             batch: facts,
             clears_cache,
-            starts_lane: &|| feed.brought.lock().starts_lane(rank, batch),
+            lacks,
         };
         let mut record = None;
         let mut stats = None;
@@ -883,37 +884,12 @@ impl KvAdapter {
                     }
                 }
             }
-            BatchOutcome::Gap { .. } => {
+            BatchOutcome::Gap { expected, .. } => {
+                feed.brought.lock().asked = expected == 0;
                 Metrics::record_kv_event_gap(url, "replay_requested", 0);
             }
         }
         outcome
-    }
-
-    fn admit_from(
-        &self,
-        feed: &Arc<Feed>,
-        id: WorkerId,
-        rank: u16,
-        facts: BatchFacts,
-        batch: &KvEventBatch,
-    ) -> BatchOutcome {
-        let Some(row) = self.routed(id, rank) else {
-            return BatchOutcome::Skipped;
-        };
-        let written = self.written_view.load();
-        if let Some(entry) = written.get(&row) {
-            if entry.stream == id
-                && (row == id || written.get(&id).is_some_and(|own| own.stream == id))
-            {
-                return self.admit_under_ref(id, (row, rank), feed, &entry.applied, facts, batch);
-            }
-        }
-        drop(written);
-        let Some(applied) = self.applied(id, (row, rank)) else {
-            return BatchOutcome::Skipped;
-        };
-        self.admit_under_ref(id, (row, rank), feed, &applied, facts, batch)
     }
 }
 
@@ -932,11 +908,24 @@ impl KvEventSink for KvAdapter {
         let Some(feed) = feeds.get(&id).filter(|feed| self.stands(feed)) else {
             return BatchOutcome::Skipped;
         };
-        let outcome = self.admit_from(feed, id, rank, facts, batch);
-        if outcome == BatchOutcome::Skipped {
-            feed.brought.lock().note(rank, batch);
+        let lacks = feed.brought.lock().hear(rank, facts, batch);
+        let facts = (facts, lacks);
+        let Some(row) = self.routed(id, rank) else {
+            return BatchOutcome::Skipped;
+        };
+        let written = self.written_view.load();
+        if let Some(entry) = written.get(&row) {
+            if entry.stream == id
+                && (row == id || written.get(&id).is_some_and(|own| own.stream == id))
+            {
+                return self.admit_under_ref(id, (row, rank), feed, &entry.applied, facts, batch);
+            }
         }
-        outcome
+        drop(written);
+        let Some(applied) = self.applied(id, (row, rank)) else {
+            return BatchOutcome::Skipped;
+        };
+        self.admit_under_ref(id, (row, rank), feed, &applied, facts, batch)
     }
 
     fn reconnected(&self, id: WorkerId) {
@@ -1011,8 +1000,9 @@ impl KvEventSink for KvAdapter {
         // Asked behind the read, since a newer feed is on record before it moves a cursor. At that
         // one's place an older feed would be refused, and would ask again at once.
         let feeds = self.feeds_view.load();
-        let newer = feeds.get(&id).is_some_and(|feed| !self.stands(feed));
-        read.filter(|_| !newer)
+        // A stream whose lane asked for every block again has no place either: it starts at zero.
+        let none = |feed: &Arc<Feed>| !self.stands(feed) || feed.brought.lock().asked;
+        read.filter(|_| !feeds.get(&id).is_some_and(none))
     }
 
     fn removed(&self, id: WorkerId) {

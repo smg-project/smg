@@ -228,13 +228,19 @@ impl Held {
     /// The caller reports the refusal after it lets the `held` lock go.
     #[must_use]
     fn state(&mut self, row: &WorkerRow) -> Option<Refusal> {
-        // A row stated again in place keeps its place: the first of its rank gets the rank's events.
+        let tables = self.tables.as_ref();
+        let refusal = tables.and_then(|tables| tables.member(row));
+        // The first of its rank gets the rank's events: a row stated again in place keeps its
+        // place while it has a lane for them.
+        let place = (row.facts.dp_rank, row.id);
+        let model = indexed_under(row).map(String::as_str);
+        let has_lane = tables.and_then(|tables| tables.holds_lane_of(row.id, model, place.0));
         let ranked = self.ranks.get(dial_address(&row.facts));
-        if !ranked.is_some_and(|rows| rows.contains(&(row.facts.dp_rank, row.id))) {
+        if has_lane != Some(true) || !ranked.is_some_and(|rows| rows.contains(&place)) {
             self.unrank(row.id);
             self.rank(row.id, &row.facts);
         }
-        self.tables.as_ref()?.member(row)
+        refusal
     }
 
     fn rank(&mut self, row: WorkerId, facts: &WorkerFacts) {
