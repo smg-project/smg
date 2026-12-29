@@ -156,6 +156,16 @@ impl InklingImageProcessor {
                 "Inkling patch_size and temporal_patch_size must be positive".to_string(),
             ));
         }
+        if self
+            .checked_patch_features()
+            .and_then(|features| features.checked_mul(EncoderDtype::Float32.element_size()))
+            .is_none()
+        {
+            return Err(TransformError::ShapeError(format!(
+                "Inkling patch_size ({}) and temporal_patch_size ({}) overflow patch byte size",
+                self.patch_size, self.temporal_patch_size
+            )));
+        }
         if let Some(frac) = self.rescale_image_frac {
             if !frac.is_finite() || frac <= 0.0 {
                 return Err(TransformError::ShapeError(format!(
@@ -1840,6 +1850,54 @@ mod tests {
             assert_eq!(POOL.held(), err_cap, "held after overflow error");
             assert!(matches!(
                 overflow_proc.preprocess(&[&tiny]),
+                Err(TransformError::ShapeError(_))
+            ));
+            for bad_patch in [u32::MAX, 1_u32 << 31] {
+                let bad_cfg = PreProcessorConfig {
+                    patch_size: Some(PatchSize {
+                        height: Some(bad_patch),
+                        width: Some(bad_patch),
+                    }),
+                    ..PreProcessorConfig::default()
+                };
+                let err = InklingImageProcessor::from_preprocessor_config(&bad_cfg)
+                    .expect_err("overflowing patch_size must be refused at construction");
+                assert!(matches!(err, TransformError::ShapeError(_)), "{err:?}");
+                let msg = err.to_string();
+                assert!(
+                    msg.contains("patch_size")
+                        && msg.contains(&bad_patch.to_string())
+                        && msg.contains("temporal_patch_size")
+                        && msg.contains("overflow"),
+                    "unexpected error message: {msg}"
+                );
+            }
+            let max_patch = (usize::MAX
+                / (DEFAULT_TEMPORAL_PATCH_SIZE * 3 * EncoderDtype::Float32.element_size()))
+            .isqrt() as u32;
+            let ok_cfg = PreProcessorConfig {
+                patch_size: Some(PatchSize {
+                    height: Some(max_patch),
+                    width: Some(max_patch),
+                }),
+                ..PreProcessorConfig::default()
+            };
+            let ok_proc = InklingImageProcessor::from_preprocessor_config(&ok_cfg)
+                .expect("largest non-overflowing patch_size must construct");
+            assert!(matches!(
+                ok_proc.preprocess_wire(&[&tiny, &tiny], EncoderDtype::Float32),
+                Some(Err(TransformError::ShapeError(_)))
+            ));
+            assert_eq!(POOL.held(), err_cap, "held after request-time overflow");
+            let over_cfg = PreProcessorConfig {
+                patch_size: Some(PatchSize {
+                    height: Some(max_patch + 1),
+                    width: Some(max_patch + 1),
+                }),
+                ..PreProcessorConfig::default()
+            };
+            assert!(matches!(
+                InklingImageProcessor::from_preprocessor_config(&over_cfg),
                 Err(TransformError::ShapeError(_))
             ));
             assert!(matches!(
