@@ -108,14 +108,13 @@ impl Probe {
         let ended = loop {
             let next = by_deadline(deadline, self.session.message()).await;
             match next.expect("the session ends in time") {
-                Ok(Some(frame)) => {
+                Ok(Some(frame)) if !told => {
                     told = matches!(frame.frame, Some(controller_frame::Frame::NotLeader(_)));
                 }
-                Ok(None) => break None,
-                Err(status) => break Some(status.code()),
+                next => break next.map_err(|status| status.code()),
             }
         };
-        assert_eq!((told, ended), (true, Some(Code::Aborted)));
+        assert_eq!((told, ended), (true, Err(Code::Aborted)));
     }
 }
 

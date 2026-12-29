@@ -1465,19 +1465,9 @@ impl Controllers {
 
     /// The lease and the worker of a request, once the leader lists it as dispatched.
     pub async fn lease_of(&self, id: usize, sender: SocketAddr) -> Result<(u64, u64), String> {
-        let mut door = self.control().await?;
-        let sender = format!("{GATEWAY_HOST}-{}", sender.port());
-        let request =
-            smg_grand_central::engine::fingerprint(id.to_string().as_bytes()).to_be_bytes();
         let asked = Instant::now();
         while asked.elapsed() < ROOM {
-            let mut rows = leases(&mut door).await?.into_iter();
-            let row = rows.find(|row| row.request_id == request);
-            if let Some(other) = row.as_ref().filter(|row| row.gateway_id != sender) {
-                return Err(format!("{sender} sent request {id}, leased as {other:?}"));
-            }
-            let row = row.filter(|row| row.dispatched);
-            if let Some(lease) = row.and_then(|row| Some((row.lease?.id, row.worker_id))) {
+            if let Some(lease) = self.lease_now(id, sender).await? {
                 return Ok(lease);
             }
             time::sleep(PACE).await;
@@ -1485,37 +1475,62 @@ impl Controllers {
         Err(format!("no lease of request {id} in {ROOM:?}"))
     }
 
+    /// Reads one snapshot: `None` where it does not list the request as dispatched.
+    pub async fn lease_now(
+        &self,
+        id: usize,
+        sender: SocketAddr,
+    ) -> Result<Option<(u64, u64)>, String> {
+        let mut door = self.control().await?;
+        let sender = format!("{GATEWAY_HOST}-{}", sender.port());
+        let request =
+            smg_grand_central::engine::fingerprint(id.to_string().as_bytes()).to_be_bytes();
+        let mut rows = leases(&mut door).await?.into_iter();
+        let row = rows.find(|row| row.request_id == request);
+        if let Some(other) = row.as_ref().filter(|row| row.gateway_id != sender) {
+            return Err(format!("{sender} sent request {id}, leased as {other:?}"));
+        }
+        let row = row.filter(|row| row.dispatched);
+        Ok(row.and_then(|row| Some((row.lease?.id, row.worker_id))))
+    }
+
     /// Wakes the paused leader. It must answer a Leader call, and not as the leader.
     pub async fn resume_leader(&mut self) -> Result<Instant, String> {
         let woken = Instant::now();
         kill_process(pid_of(self.processes.replicas[0].pid())?, Signal::CONT)
             .map_err(|error| format!("SIGCONT: {error}"))?;
-        self.deposed().await.map(|()| woken)
-    }
-
-    /// No answer of the old leader over one renew period may claim the lead.
-    pub async fn stays_deposed(&mut self) -> Result<(), String> {
-        let until = Instant::now() + self.election.renew_period;
-        while Instant::now() < until {
-            self.deposed().await?;
-            time::sleep(PACE).await;
-        }
-        Ok(())
-    }
-
-    async fn deposed(&mut self) -> Result<(), String> {
-        let old = &mut self.processes.replicas[..1];
-        let asked = Instant::now();
-        while asked.elapsed() < ROOM {
-            if let [answer] = &self.record.sample(old).await[..] {
-                if answer.info.is_leader {
-                    return Err(format!("the old leader still leads: {answer:?}"));
-                }
-                return Ok(());
+        while woken.elapsed() < ROOM {
+            if self.deposed().await?.is_some() {
+                return Ok(woken);
             }
             time::sleep(PACE).await;
         }
         Err(format!("the old leader answered no call in {ROOM:?}"))
+    }
+
+    /// The old leader answers within one renew period, and no answer claims the lead.
+    pub async fn stays_deposed(&mut self) -> Result<(), String> {
+        let period = self.election.renew_period;
+        let until = Instant::now() + period;
+        let mut answered = false;
+        while Instant::now() < until {
+            answered |= self.deposed().await?.is_some_and(|at| at <= until);
+            time::sleep(PACE).await;
+        }
+        if !answered {
+            return Err(format!("the old leader answered no call in {period:?}"));
+        }
+        Ok(())
+    }
+
+    async fn deposed(&mut self) -> Result<Option<Instant>, String> {
+        let old = &mut self.processes.replicas[..1];
+        match &self.record.sample(old).await[..] {
+            [answer] if answer.info.is_leader => {
+                Err(format!("the old leader still leads: {answer:?}"))
+            }
+            answers => Ok(answers.first().map(|answer| answer.returned)),
+        }
     }
 
     async fn signal_leader<G>(

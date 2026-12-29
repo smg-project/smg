@@ -332,11 +332,15 @@ pub async fn lost_under_load(replication: Replication, loss: Loss) {
             .picks(ids)
             .await
             .expect("the new leader holds the registered workers and serves Explain");
-        // Polled once both gateways place through the new leader, so on sessions that stand.
+        // Polled once both gateways place through the new leader, so each Welcome came before.
         let drain = async {
             if let Some((id, sender, lease)) = kept {
-                let restored = controllers.lease_of(id, sender).await;
-                assert_eq!(restored, Ok(lease), "the open request {id} keeps its lease");
+                let restored = controllers.lease_now(id, sender).await;
+                assert_eq!(
+                    restored,
+                    Ok(Some(lease)),
+                    "the open request {id} keeps its lease"
+                );
                 workers.release();
             }
             load.stop_after(ANSWERS_PER_BATCH).await
