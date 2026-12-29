@@ -372,6 +372,10 @@ impl LoadLimits {
         rejudge: bool,
         plain: Option<u64>,
     ) -> bool {
+        #[cfg(test)]
+        if !rejudge {
+            tests::visited_for_preemption();
+        }
         let turn = load.restating.load(SeqCst);
         let over = load.over.load(SeqCst);
         let word = plain.map_or_else(|| self.usable_word(over), |mask| over & mask);
