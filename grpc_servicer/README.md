@@ -1466,16 +1466,16 @@ python -m smg_grpc_servicer.sglang --model-path MODEL \
 
 Set the gateway's `--max-concurrent-requests` to about 90 % of `max_running_requests * servers / gateways`.
 The default scales with gateway CPU cores rather than GPU slots.
-Do not add a Grand Central admission's `load_limits` with a `scheduler` ([the admission step](../crates/grand_central/docs/admission.md)) for this bound: a held request can lose its cached prefix while waiting.
-The gateway's own admission queue (`--queue-size`) is not the same: it waits before a server is chosen, so cache-aware routing still picks the server holding the prefix when the request goes on.
+Do not add a Grand Central admission's `load_limits` with a `scheduler` ([the admission step](../crates/grand_central/docs/admission.md)) for this bound: a load limit bounds each server, so a held request goes on when any server has room, and the profile's `not-overloaded` filter keeps a full server out of the pick even when it holds the prefix.
+The gateway's own admission queue (`--queue-size`) bounds the gateway as a whole, so when a request goes on, cache-aware routing can still pick the server holding its prefix.
 
 To check the setup, read `max_running_requests` in SGLang's startup log and `smg_admission_queue_depth` on the gateway.
 `smg_admission_queue_depth` stays 0 except during bursts; sustained nonzero values mean the bound is limiting throughput.
 For tokens restored from host memory, start SGLang with `--enable-metrics` and read `sglang:prefill_effective_tokens_total{mode="host_hit"}` from `GET /metrics` on `--smg-http-sidecar-port` or `--port + 1`, not `--metrics-port` (see [Metrics](#metrics---metrics-port-1)).
 
 Measured on December 29, 2026 on single-GPU servers running one hybrid model (Qwen4-35B-A3B, FP8) with SGLang 1.0.1 behind the Rust servicer.
-In both measurements, the gateways' `--max-concurrent-requests` bounds together let in 90 % of the servers' places.
-An answer counted as *in time* (not *missed*) when its first token arrived within 1 second or three times the prompt's idle time, whichever was longer.
+In both measurements, the gateways' `--max-concurrent-requests` bounds together came to 90 % of the servers' summed `max_running_requests`.
+An answer counted as *in time* (not *missed*) when its first token arrived within 1 second or three times the prompt's time to first token on an idle server, whichever was longer.
 It also had to average at most 50 ms per output token with no pause over 1.5 seconds.
 With all three settings together:
 
