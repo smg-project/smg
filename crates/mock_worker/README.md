@@ -448,7 +448,23 @@ neither the late rank nor its surviving siblings complete a lockstep step. Each
 surviving rank still declares `--zmq-count` in its `HELLO`, so a frontend that
 takes the count from `HELLO` still waits for the failed rank, and so does a
 frontend given `--zmq-count` itself (the gateway's `dp_size`); only one told to
-expect the survivors' count is served.
+expect the survivors' count is served. Only a `StartDpWave` from the frontend
+arms a lockstep rank's step timer; if a delayed add (`--zmq-add-delay-ms`) lands
+after its group has parked and is still live, the rank requests a new wave via
+`StartWave` (`DpControlMessage::StartWave(wave)`), at most once per parked wave,
+so a delay beyond the frontend connector's re-wake budget still wakes the whole
+group. In `GET /admin/zmq/{worker}`, `wakes` counts only `StartDpWave` messages
+that take a rank out of the parked state (a wave start obeyed while the rank is
+already running raises `wave` without incrementing `wakes`, so `parks == wakes`
+whenever the rank is parked). Lockstep `StartWave` limits relative to vLLM: (1) `POST
+/admin/fault/{worker}/pause` does not suppress `StartWave` (a delayed add on a
+paused lockstep rank behaves like an add without delay, whereas vLLM sends no
+`start_wave` while its scheduler is paused); (2) the mock sends `StartWave` only
+when the group has parked since the add was read, leaving the initial wake to
+the frontend (vLLM `v0.35.0` sends `start_wave` for every add that lands while
+its engines are not running); and (3) the mock does not emit vLLM's rank-0
+idle-to-running `start_wave` mirror, because the gateway's connector answers
+every `StartWave` from an engine with another `StartDpWave` broadcast.
 A realistic ZMQ rank executes the `reset_prefix_cache` utility call
 (`[reset_running_requests, reset_connector]`, up to two optional positional
 arguments read by Python truthiness of the decoded msgpack value, defaulting to
