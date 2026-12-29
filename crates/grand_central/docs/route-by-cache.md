@@ -116,7 +116,7 @@ A standalone service follows the same rule for a worker that it discovered itsel
 
 | Setting | Default | What it does |
 |---|---|---|
-| `threshold` | 0.3 | A match from the record of sent prefixes must cover more than this share of the request; a match from cache events counts at any length. |
+| `threshold` | 0.3 | A match from the record of sent prefixes must cover more than this share of the request, or all its hashed blocks; one from cache events counts at any length. |
 | `decay` | 0: off | The tokens waiting in a holder's queue lower its match, so a busy holder is preferred less. |
 | `temperature` | 0: off | The stage picks at random which match comes first, favoring the longest. |
 | `source` | `merged` | As in the table above. |
