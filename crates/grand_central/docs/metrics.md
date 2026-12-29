@@ -147,11 +147,11 @@ A spec source adds the four spec series.
 | `smg_kv_index_entries` | Distinct blocks held by the controller's KV index, by `model`. Shares the process model label limit. |
 | `smg_kv_event_batches_total` | KV event batches by `worker` and `disposition` (`applied`, `snapshot`, `stale`, `load_only`, `not_indexed`). |
 | `smg_kv_event_resyncs_total` | KV event rank resyncs by `worker` and `reason`. Active event streams seed the six core reasons at zero. |
-| `smg_kv_event_gaps_total` | KV event sequence gaps by `worker` and `outcome` (`replay_requested`, `unrecovered_kept`, `unrecovered_cleared`). `replay_requested` also counts a late rank asking for its earlier blocks. Active event streams seed all three at zero. |
+| `smg_kv_event_gaps_total` | KV event sequence gaps by `worker` and `outcome` (`replay_requested`, `unrecovered_kept`, `unrecovered_cleared`). Active event streams seed all three at zero. |
 | `smg_kv_event_missed_batches_total` | KV event batches skipped without replay, by `worker`. Active event streams seed this counter at zero. |
 | `smg_kv_event_stream_errors_total` | KV event streams that failed after connecting, by `worker` and gRPC status code `error`. |
 | `smg_kv_event_subscription_failures_total` | Times the KV index refused the worker's row at the 1,024-worker per-model limit, by `worker` and `reason` (`intern_failed`). A refused restatement counts again. Absent until the first refusal. |
-| `smg_kv_event_degraded_ranks` | Degraded ranks per `worker`: 1 while possibly stale after an unreplayed gap, unanswered rebuild request or partial relay snapshot (`unknown_before`), or while refused at the 1,024-worker limit; 0 otherwise. |
+| `smg_kv_event_degraded_ranks` | 1 per `worker` while its index may be stale or incomplete, 0 otherwise. The cases are listed below the table. |
 | `smg_kv_events_unavailable` | 1 while a worker answers `UNIMPLEMENTED` or `FAILED_PRECONDITION` to `SubscribeKvEvents`, 0 on active event streams. Leaves with the worker. |
 
 After a failed poll, the engine load gauges disappear unless the report and its newest running or waiting work were sampled within the last 30 seconds.
@@ -163,6 +163,20 @@ The `worker` label masks URL user information and drops the query and fragment.
 When this changes the URL, the controller appends the registry ID in brackets to distinguish workers with the same masked address.
 A replacement at the same URL has no engine load gauges until it reports its own load.
 Per-worker KV series leave the page when their worker leaves the registry.
+`smg_kv_event_degraded_ranks` reads 1 in these cases:
+
+- A gap in the rank's events was not replayed.
+- The relay's snapshot knows the rank only in part (`unknown_before`).
+- The rank's index began after its engine's stream had brought blocks of the rank, or was emptied because the relay could not resume the stream.
+  The blocks from before are missing.
+- The index refuses the row at its limit of 1,024 workers.
+
+The first three end when the engine clears its cache, with the relay's next snapshot, or when a restarted engine's events arrive from the first one on.
+If the first ones came while the stream was lost, the restart can set the gauge to 1 instead, since their blocks are missing.
+A relay that only sends live events has no snapshot to end that.
+The third case shows from the rank's next batch on.
+The snapshot query's `ranks_resyncing` counts the first two and not the third.
+
 For a data-parallel engine, each rank row exports its own `smg_kv_index_blocks`, `smg_kv_event_degraded_ranks` and `smg_kv_event_subscription_failures_total`, while the shared event stream's counters and availability gauge sit under rank 0.
 
 All six gauges and `smg_kv_index_entries` share the gateway's limit of 1,024 distinct model IDs per process.

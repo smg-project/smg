@@ -33,7 +33,6 @@ pub enum BatchOutcome {
     /// `expected` is the first sequence the rank is missing; not applied, the collector
     /// resubscribes from rank 0's cursor (servicers replay rank 0's publisher), which resends it.
     /// Only a rank's first gap; a second is applied as lost history ([`KvCursor::degraded`]).
-    /// `0` asks for every block again; the sink's `cursor` is `None` until the next batch.
     Gap { expected: u64, received: u64 },
 }
 

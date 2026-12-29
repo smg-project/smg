@@ -861,7 +861,10 @@ grafana:
 #     starvation.
 #   degradedRanksFor 30m: a degraded rank is expected right after a gateway
 #     attaches to a running engine and clears at the next resync; half an
-#     hour means it did not.
+#     hour means it did not. On the controller, a rank whose index began
+#     behind its engine's stream stays degraded until the engine clears its
+#     cache or restarts, or its relay sends a snapshot, which a relay of live
+#     events alone never does.
 prometheusRule:
   enabled: false
   # -- Labels the Prometheus Operator selects rules by (e.g. release: prometheus).

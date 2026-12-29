@@ -738,35 +738,6 @@ fn a_late_reset_of_an_older_feed_is_counted_under_neither_address() {
 }
 
 #[test]
-fn an_ask_in_vain_is_counted_as_a_gap_that_no_replay_closed() {
-    use super::ranks::Ranked;
-
-    let series = Series::new();
-    metrics::with_local_recorder(&series.recorder, || {
-        let f = Ranked::new();
-        let chunk = KvEventBatch {
-            snapshot: Some(KvSnapshotChunk::default()),
-            ..wide(1, 16)
-        };
-        let seen = BatchFacts {
-            snapshot: Some(SnapshotChunk::default()),
-            ..facts(10)
-        };
-        let passed = f.sink.admit(f.lower, 1, seen, &chunk);
-        assert_eq!(passed, BatchOutcome::Skipped);
-        f.upper();
-        let live = |sequence| f.sink.admit(f.lower, 1, facts(sequence), &wide(2, 16));
-        assert!(matches!(live(11), BatchOutcome::Gap { expected: 0, .. }));
-        assert_eq!(live(12), BatchOutcome::Applied);
-        let gaps = |outcome| series.read("smg_kv_event_gaps_total", &[outcome]);
-        assert_eq!(gaps("outcome=\"replay_requested\""), Some(1.0));
-        assert_eq!(gaps("outcome=\"unrecovered_kept\""), Some(1.0));
-        let missed = series.read("smg_kv_event_missed_batches_total", &[]);
-        assert_eq!(missed, Some(12.0), "0 to 11");
-    });
-}
-
-#[test]
 fn a_delayed_resync_skips_a_rank_claimed_by_another_stream() {
     use super::ranks::{rank_facts, Ranked, OTHER, UPPER};
 

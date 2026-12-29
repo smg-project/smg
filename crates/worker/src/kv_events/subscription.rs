@@ -1186,17 +1186,6 @@ impl Rounds {
                 );
                 Round::Backoff
             }
-            StreamResult::GapDetected {
-                expected: 0,
-                received,
-            } => {
-                info!(
-                    worker_url = %Endpoint::redacted_str(worker_url),
-                    received,
-                    "A KV index lane starts in the middle of the stream; asking for every block again"
-                );
-                Round::Again
-            }
             StreamResult::GapDetected { expected, received } => {
                 warn!(
                     worker_url = %Endpoint::redacted_str(worker_url),
@@ -1703,8 +1692,6 @@ mod tests {
     struct Said {
         calls: Mutex<Vec<String>>,
         applied: u64,
-        /// The answer to each batch: a gap from this sequence.
-        gap_from: Option<u64>,
         admit_panics: bool,
         removed_panics: bool,
         in_admit: Option<Box<dyn Fn() + Send + Sync>>,
@@ -1737,10 +1724,6 @@ mod tests {
             assert!(!self.admit_panics, "the sink panics inside admit");
             if let Some(in_admit) = &self.in_admit {
                 in_admit();
-            }
-            if let Some(expected) = self.gap_from {
-                let received = facts.sequence;
-                return BatchOutcome::Gap { expected, received };
             }
             BatchOutcome::Applied
         }
@@ -3100,37 +3083,6 @@ mod tests {
             sequence_number: 9,
             ..Default::default()
         }));
-    }
-
-    #[traced_test]
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn an_ask_for_a_rebuild_is_said_at_info_and_a_gap_at_warn() {
-        for gap_from in [Some(0), Some(4)] {
-            let (worker, _engine) = connected(Script::Stream(vec![Ok(stored_batch(&[(1, 16)]))]));
-            let sink = Arc::new(Said {
-                gap_from,
-                ..Said::default()
-            });
-            let avail = parking_lot::Mutex::new(());
-            let sub = said_subscription(&worker, &sink, &avail);
-            let (_keep, mut shutdown_rx) = oneshot::channel::<()>();
-            let mut backoff = Backoff::new();
-            let round = Rounds::subscription_round(&sub, &mut backoff, &mut shutdown_rx).await;
-            assert!(matches!(round, Round::Again));
-        }
-        logs_assert(|lines: &[&str]| {
-            let said = |level, words| {
-                let named = lines.iter().filter(|line| line.contains(words));
-                named.filter(|line| line.contains(level)).count()
-            };
-            let words = "KV index lane starts in the middle of the stream";
-            let counts = (said("INFO", words), said("WARN", "Sequence gap detected"));
-            if counts == (1, 1) {
-                Ok(())
-            } else {
-                Err(format!("(asks at info, gaps at warn): {counts:?}"))
-            }
-        });
     }
 
     #[tracing_test::traced_test]

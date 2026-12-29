@@ -622,7 +622,8 @@ pub fn describe_series() {
     describe_gauge!(
         "smg_kv_event_degraded_ranks",
         "KV event ranks whose index may be stale after an unreplayed gap or a partial relay \
-         snapshot, or, on the controller, whose row the model's KV index refused, by worker"
+         snapshot, or, on the controller, that began after the engine had stored blocks or \
+         whose row the model's KV index refused, by worker"
     );
     describe_gauge!(
         "smg_kv_index_memberships",

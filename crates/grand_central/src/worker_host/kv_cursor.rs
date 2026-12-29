@@ -34,6 +34,9 @@ pub struct RankCursor {
     replay: Option<(u64, u64)>,
     degraded: bool,
     fresh: bool,
+    /// The rank started behind its stream, with no clear, restart or reset since. Kept out of
+    /// [`Self::view`]: the gauge shows it, the public summary does not.
+    pub(super) late: bool,
 }
 
 impl RankCursor {
@@ -67,12 +70,7 @@ impl RankCursor {
         let Some(last) = self.applied else {
             self.applied = Some(seq);
             self.track_incarnation(incarnation);
-            // Behind an ask, only sequence 0 or a clear shows that the lane lacks nothing.
-            if self.replay.take().is_some() && seq > 0 && !clears_cache {
-                self.degraded = true;
-                let (missed, cleared) = (seq, false);
-                return BatchAdmission::Unrecovered { missed, cleared };
-            }
+            self.replay = None;
             return BatchAdmission::Apply;
         };
         if last.checked_add(1) == Some(seq) {
@@ -134,15 +132,9 @@ impl RankCursor {
             .map_or(0, |(expected, received)| received - expected)
     }
 
-    /// Has the batch `seq` wait for a rebuild instead of starting the lane. Once: `false` for a
-    /// rank that has a position, or that asked and got no answer.
-    pub fn asks(&mut self, seq: u64) -> bool {
-        let asks = self.applied.is_none() && self.replay.is_none();
-        if asks {
-            // An empty gap: what is missing is counted once the answer is there.
-            self.replay = Some((seq, seq));
-        }
-        asks
+    /// Whether the next batch is the rank's first, or its first since a reset.
+    pub fn starts(&self) -> bool {
+        self.applied.is_none()
     }
 
     pub fn reset_sequence(&mut self) {

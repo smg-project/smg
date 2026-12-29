@@ -14,12 +14,12 @@ use std::{
 
 use arc_swap::ArcSwap;
 use parking_lot::{Condvar, Mutex};
-use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet};
+use rustc_hash::{FxBuildHasher, FxHashMap};
 #[cfg(test)]
 use smg_worker::kv_events::apply::apply_counted;
 use smg_worker::{
-    common_proto::{kv_cache_event::Data, KvCacheEvent, KvEventBatch},
-    identity::basic::Worker,
+    common_proto::{kv_cache_event::Data, KvCacheCleared, KvEventBatch},
+    identity::{basic::Worker, endpoint::Endpoint},
     kv_events::{
         apply::{
             apply_batch_measured, Admission as ApplyAdmission, BlockIndex, GroupsShown, HeldBlocks,
@@ -310,36 +310,38 @@ struct Feed {
     /// until then. Steady-state stores skip the `sizes`, `feeds` and `tables` locks on it.
     learned_size: AtomicU64,
     has_other_ranks: AtomicBool,
-    brought: Mutex<Brought>,
+    /// The ranks that hold blocks in the engine, as far as the stream has told, and whether each
+    /// one's batch 0 brought some. A lane that is laid or emptied changes nothing here.
+    brought: Mutex<FxHashMap<u16, bool>>,
 }
 
-/// What a feed's stream has brought since its last full reset. It hears each batch once, ahead of
-/// any lane, so nothing that happens to a row or its lane has to be kept true here.
-#[derive(Default)]
-struct Brought {
-    /// The ranks with a stored block since their first batch or last clear.
-    stored: FxHashSet<u16>,
-    /// The relay sent a snapshot, or its history from the start: it can send every block again.
-    rebuilds: bool,
-    /// A lane asked for that, and no batch has come since.
-    asked: bool,
+/// Whether the index applies the clear.
+fn empties(cleared: &KvCacheCleared) -> bool {
+    let owner = cleared.ownership.as_deref();
+    GroupsShown::default().admit(None, None, false, None, owner) == ApplyAdmission::Main
 }
 
-impl Brought {
-    /// Returns whether a lane that starts with this batch lacks blocks the relay can send again.
-    fn hear(&mut self, rank: u16, facts: BatchFacts, batch: &KvEventBatch) -> bool {
-        self.asked = false;
-        let first = facts.sequence == 0;
-        if first || facts.clears {
-            self.stored.remove(&rank);
+impl Feed {
+    /// Hears what the stream brings ahead of any lane, a batch that a gap refuses too. Returns
+    /// whether a lane that starts with this one lacks blocks: some of the rank came before.
+    fn hears(&self, rank: u16, facts: BatchFacts, batch: &KvEventBatch) -> bool {
+        let mut brought = self.brought.lock();
+        let before = brought.remove(&rank);
+        // A publisher counts from 0 or 1: 1 begins the rank anew unless 0 went before it.
+        let anew = facts.sequence == 0 || (facts.sequence == 1 && before != Some(true));
+        let mut late = before.is_some() && !anew;
+        let mut holds = late || facts.snapshot.is_some_and(|chunk| chunk.unknown_before);
+        for event in &batch.events {
+            match &event.data {
+                Some(Data::Stored(_)) => holds = true,
+                Some(Data::Cleared(cleared)) if empties(cleared) => (late, holds) = (false, false),
+                _ => {}
+            }
         }
-        self.rebuilds |= batch.snapshot.is_some() || (first && batch.replayed);
-        let lacks = self.rebuilds && self.stored.contains(&rank);
-        let stores = |event: &KvCacheEvent| matches!(event.data, Some(Data::Stored(_)));
-        if batch.events.iter().any(stores) {
-            self.stored.insert(rank);
+        if holds {
+            brought.insert(rank, facts.sequence == 0 || before == Some(true));
         }
-        lacks
+        late
     }
 }
 
@@ -749,7 +751,7 @@ impl KvAdapter {
         (row, rank): (WorkerId, u16),
         feed: &Arc<Feed>,
         applied: &AppliedCell,
-        (facts, lacks): (BatchFacts, bool),
+        (facts, late): (BatchFacts, bool),
         batch: &KvEventBatch,
     ) -> BatchOutcome {
         let url = &*feed.url;
@@ -758,22 +760,14 @@ impl KvAdapter {
         for event in &batch.events {
             match &event.data {
                 Some(Data::Stored(_)) => stores = true,
-                Some(Data::Cleared(cleared)) => {
-                    clears_cache |= GroupsShown::default().admit(
-                        None,
-                        None,
-                        false,
-                        None,
-                        cleared.ownership.as_deref(),
-                    ) == ApplyAdmission::Main;
-                }
+                Some(Data::Cleared(cleared)) => clears_cache |= empties(cleared),
                 _ => {}
             }
         }
         let facts = AdmitFacts {
             batch: facts,
             clears_cache,
-            lacks,
+            late,
         };
         let mut record = None;
         let mut stats = None;
@@ -815,6 +809,14 @@ impl KvAdapter {
         drop(locked);
         match outcome {
             BatchOutcome::Applied => {
+                if note.starts_late {
+                    tracing::info!(
+                        worker_url = %Endpoint::redacted_str(url),
+                        rank,
+                        sequence = facts.batch.sequence,
+                        "KV index begins behind the engine's stream; blocks stored before are missing"
+                    );
+                }
                 if let Some(reason) = note.resync {
                     Metrics::record_kv_event_resync(url, reason.as_str());
                     if let Some(runtime) = &feed.runtime {
@@ -884,8 +886,7 @@ impl KvAdapter {
                     }
                 }
             }
-            BatchOutcome::Gap { expected, .. } => {
-                feed.brought.lock().asked = expected == 0;
+            BatchOutcome::Gap { .. } => {
                 Metrics::record_kv_event_gap(url, "replay_requested", 0);
             }
         }
@@ -908,8 +909,7 @@ impl KvEventSink for KvAdapter {
         let Some(feed) = feeds.get(&id).filter(|feed| self.stands(feed)) else {
             return BatchOutcome::Skipped;
         };
-        let lacks = feed.brought.lock().hear(rank, facts, batch);
-        let facts = (facts, lacks);
+        let facts = (facts, feed.hears(rank, facts, batch));
         let Some(row) = self.routed(id, rank) else {
             return BatchOutcome::Skipped;
         };
@@ -965,8 +965,9 @@ impl KvEventSink for KvAdapter {
             // Hold each row's state lock through `tables.resync` so a delayed reset cannot consume
             // a pending gap written by another stream that claimed the row in between.
             None => {
-                if let Some(feed) = &feed {
-                    *feed.brought.lock() = Brought::default();
+                // A snapshot tells the engine's blocks anew; any other reset empties the lanes alone.
+                if let (Some(feed), ResyncReason::Snapshot) = (&feed, reason) {
+                    feed.brought.lock().clear();
                 }
                 for (row, applied) in self.written_by(id) {
                     let locked = applied.state.lock();
@@ -1000,9 +1001,8 @@ impl KvEventSink for KvAdapter {
         // Asked behind the read, since a newer feed is on record before it moves a cursor. At that
         // one's place an older feed would be refused, and would ask again at once.
         let feeds = self.feeds_view.load();
-        // A stream whose lane asked for every block again has no place either: it starts at zero.
-        let none = |feed: &Arc<Feed>| !self.stands(feed) || feed.brought.lock().asked;
-        read.filter(|_| !feeds.get(&id).is_some_and(none))
+        let newer = feeds.get(&id).is_some_and(|feed| !self.stands(feed));
+        read.filter(|_| !newer)
     }
 
     fn removed(&self, id: WorkerId) {

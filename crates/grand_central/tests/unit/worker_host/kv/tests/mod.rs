@@ -3,7 +3,7 @@ use std::sync::mpsc;
 use smg_worker::{
     common_proto::{
         KvBlock, KvBlocksRemoved, KvBlocksStored, KvCacheCleared, KvCacheEvent, KvCacheLocality,
-        KvCacheTier, KvSnapshotChunk,
+        KvCacheTier,
     },
     identity::builder::BasicWorkerBuilder,
     kv_events::port::SnapshotChunk,
@@ -18,7 +18,8 @@ use crate::{
 
 mod application;
 mod feeds_and_block_size;
-mod orders;
+#[cfg(feature = "controller")]
+mod late_lanes;
 mod ranks;
 #[cfg(feature = "controller")]
 mod series;

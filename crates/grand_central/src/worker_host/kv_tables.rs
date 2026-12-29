@@ -137,8 +137,8 @@ impl Drop for Lent<'_> {
 pub(super) struct AdmitFacts {
     pub(super) batch: BatchFacts,
     pub(super) clears_cache: bool,
-    /// A lane that started with the batch would lack blocks the relay can send again.
-    pub(super) lacks: bool,
+    /// A lane that starts with the batch lacks blocks that its stream brought before.
+    pub(super) late: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -147,6 +147,7 @@ pub(super) struct AdmitNote {
     pub(super) unrecovered: Option<(u64, bool)>,
     pub(super) missed: u64,
     pub(super) overflowed: bool,
+    pub(super) starts_late: bool,
 }
 
 #[cfg(test)]
@@ -616,7 +617,7 @@ impl KvTables {
         let facts = AdmitFacts {
             batch: facts,
             clears_cache: facts.clears,
-            lacks: false,
+            late: false,
         };
         self.admit_noted_cached(id, rank, &mut None, facts, body).0
     }
@@ -633,7 +634,7 @@ impl KvTables {
         let facts = AdmitFacts {
             batch: facts,
             clears_cache: facts.clears,
-            lacks: false,
+            late: false,
         };
         self.admit_noted_cached(id, rank, cached, facts, body).0
     }
@@ -699,18 +700,16 @@ impl KvTables {
         let Some(held) = held else {
             return (BatchOutcome::Skipped, AdmitNote::default());
         };
-        let received = facts.batch.sequence;
-        if facts.lacks && cursor.asks(received) {
-            let expected = 0;
-            let ask = BatchOutcome::Gap { expected, received };
-            return (ask, AdmitNote::default());
-        }
         *heard = true;
-        let note = match admitted_with(cursor, held, facts.batch, facts.clears_cache) {
+        let starts_late = facts.late && cursor.starts();
+        let mut note = match admitted_with(cursor, held, facts.batch, facts.clears_cache) {
             Ok(note) => note,
             Err(outcome) => return (outcome, AdmitNote::default()),
         };
-        degraded.store(cursor.view().degraded, Ordering::Relaxed);
+        note.starts_late = starts_late;
+        let whole = facts.clears_cache || note.resync == Some(ResyncReason::PublisherRestart);
+        cursor.late = starts_late || (cursor.late && !whole);
+        degraded.store(cursor.view().degraded || cursor.late, Ordering::Relaxed);
         if let Some(reason) = note.resync {
             self.note(reason);
         }

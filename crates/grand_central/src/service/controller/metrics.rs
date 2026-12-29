@@ -301,7 +301,7 @@ impl HeldKv {
             ),
             (
                 KV_EVENT_DEGRADED_RANKS,
-                "KV event ranks whose index may be stale after an unreplayed gap or a partial relay snapshot, or, on the controller, whose row the model's KV index refused, by worker",
+                "KV event ranks whose index may be stale after an unreplayed gap or a partial relay snapshot, or, on the controller, that began after the engine had stored blocks or whose row the model's KV index refused, by worker",
             ),
             (
                 KV_EVENTS_UNAVAILABLE,
