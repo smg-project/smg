@@ -271,8 +271,9 @@ async fn cancel_releases_queued_immediately_and_inflight_only_after_receipt() {
     let h2 = tokio::spawn({
         let rt = h.runtime.clone();
         async move {
-            rt.encode(encode_request("req-2"), Duration::from_secs(5))
-                .await
+            let mut req = encode_request("req-2");
+            req.mm_items = vec!["data:image/png;base64,req-2".into()];
+            rt.encode(req, Duration::from_secs(5)).await
         }
     });
     tokio::time::sleep(Duration::from_millis(20)).await;
@@ -1078,27 +1079,9 @@ async fn queue_enforces_hard_bound_and_releases_on_cancel_or_deadline() {
     let exec1 = recv_cmd(h.pull.as_mut().unwrap()).await;
     assert_eq!(exec1["operation"], "execute");
 
-    let h2 = tokio::spawn({
-        let rt = h.runtime.clone();
-        async move {
-            rt.encode(encode_request("q-2"), Duration::from_secs(5))
-                .await
-        }
-    });
-    let h3 = tokio::spawn({
-        let rt = h.runtime.clone();
-        async move {
-            rt.encode(encode_request("q-3"), Duration::from_secs(5))
-                .await
-        }
-    });
-    let h4 = tokio::spawn({
-        let rt = h.runtime.clone();
-        async move {
-            rt.encode(encode_request("q-4"), Duration::from_secs(5))
-                .await
-        }
-    });
+    let h2 = h.spawn_items("q-2", &["data:image/png;base64,q-2"]);
+    let h3 = h.spawn_items("q-3", &["data:image/png;base64,q-3"]);
+    let h4 = h.spawn_items("q-4", &["data:image/png;base64,q-4"]);
     h.wait_for(|| h.runtime.loads() == (1, 3)).await;
     assert_eq!(h.runtime.loads(), (1, 3));
 
@@ -1128,8 +1111,9 @@ async fn queue_enforces_hard_bound_and_releases_on_cancel_or_deadline() {
     let h_short = tokio::spawn({
         let rt = h.runtime.clone();
         async move {
-            rt.encode(encode_request("q-3-short"), Duration::from_millis(60))
-                .await
+            let mut req = encode_request("q-3-short");
+            req.mm_items = vec!["data:image/png;base64,q-3-short".into()];
+            rt.encode(req, Duration::from_millis(60)).await
         }
     });
     let err_short = h_short.await.unwrap().unwrap_err();
@@ -4547,11 +4531,135 @@ async fn singleflight_follower_falls_back_when_leader_fails_or_cancels() {
         .await
         .unwrap()
         .expect("follower after cancel");
+
+    let mut cfg1 = test_config();
+    (cfg1.execution_capacity, cfg1.max_cpu) = (1, 1);
+    let mut h1 = EncoderHarness::start_ready(
+        cfg1,
+        counting_compact_processor(Arc::new(AtomicUsize::new(0))),
+    )
+    .await;
+    let blocker = h1.spawn_items("permit-blocker", &["data:image/png;base64,blocker"]);
+    let blocker_cmd = h1.recv().await;
+    let img_q = "data:image/png;base64,queued-leader";
+    let queued_leader = h1.spawn_items("queued-leader", &[img_q]);
+    h1.wait_for(|| h1.inflight_len() == 2).await;
+    assert_eq!(h1.inflight_len(), 2);
+    let queued_follower = h1.spawn_items("queued-follower", &[img_q]);
+    h1.wait_for(|| h1.runtime.loads() == (1, 2)).await;
+
+    queued_leader.abort();
+    let forget_q = h1.recv().await;
+    assert_eq!(
+        (&forget_q["operation"], &forget_q["rid"]),
+        (&json!("forget"), &json!("queued-leader"))
+    );
+    h1.wait_for(|| h1.runtime.loads() == (1, 1) && h1.inflight_len() == 1)
+        .await;
+    assert_eq!(h1.inflight_len(), 1);
+
+    h1.reply_released(&blocker_cmd, None).await;
+    blocker.await.unwrap().unwrap();
+    let q_takeover = h1.recv().await;
+    assert_eq!(
+        (&q_takeover["rid"], &q_takeover["artifact_v2"]["kind"]),
+        (&json!("queued-follower"), &json!("compact"))
+    );
+    h1.reply_released(&q_takeover, Some(json!(["cd".repeat(32)])))
+        .await;
+    queued_follower
+        .await
+        .unwrap()
+        .expect("follower must take over after permit-queued leader cancels");
+    assert_eq!((h1.runtime.loads(), h1.inflight_len()), ((0, 0), 0));
     assert_eq!((h.runtime.loads(), h.inflight_len()), ((0, 0), 0));
 }
 
 #[tokio::test]
 async fn singleflight_follower_respects_cancel_deadline_and_wait_cap() {
+    let calls_default = Arc::new(AtomicUsize::new(0));
+    let mut cfg_default = test_config();
+    (cfg_default.execution_capacity, cfg_default.max_cpu) = (2, 2);
+    let mut h_default = EncoderHarness::start_ready(
+        cfg_default,
+        counting_compact_processor(calls_default.clone()),
+    )
+    .await;
+
+    let leader = h_default.spawn_items("cap-leader", &[]);
+    let leader_cmd = h_default.recv().await;
+
+    let cancelled = h_default.spawn_items("cap-cancel", &[]);
+    h_default
+        .wait_for(|| h_default.runtime.loads() == (1, 1))
+        .await;
+    cancelled.abort();
+    let forget_cancel = h_default.recv().await;
+    assert_eq!(
+        (&forget_cancel["operation"], &forget_cancel["rid"]),
+        (&json!("forget"), &json!("cap-cancel"))
+    );
+    h_default
+        .wait_for(|| h_default.runtime.loads() == (1, 0))
+        .await;
+
+    let short_deadline_fallback = tokio::spawn({
+        let rt = h_default.runtime.clone();
+        async move {
+            rt.encode(encode_request("cap-half-dl"), Duration::from_millis(240))
+                .await
+        }
+    });
+    let half_cmd = h_default.recv().await;
+    assert_eq!(
+        (&half_cmd["rid"], &half_cmd["artifact_v2"]["kind"]),
+        (&json!("cap-half-dl"), &json!("compact")),
+        "follower with deadline <= SINGLEFLIGHT_WAIT_CAP must fall back at remaining/2"
+    );
+    h_default
+        .reply_released(&half_cmd, Some(json!(["dd".repeat(32)])))
+        .await;
+    short_deadline_fallback
+        .await
+        .unwrap()
+        .expect("follower falling back at remaining/2 must finish before its deadline");
+    h_default
+        .reply_released(&leader_cmd, Some(json!(["dd".repeat(32)])))
+        .await;
+    leader.await.unwrap().expect("leader must still succeed");
+    assert_eq!(
+        (
+            calls_default.load(Ordering::SeqCst),
+            h_default.runtime.loads(),
+            h_default.inflight_len(),
+        ),
+        (2, (0, 0), 0)
+    );
+
+    let mut cfg_one = test_config();
+    (cfg_one.execution_capacity, cfg_one.max_cpu) = (1, 1);
+    let mut h_one = EncoderHarness::start_ready(
+        cfg_one,
+        counting_compact_processor(Arc::new(AtomicUsize::new(0))),
+    )
+    .await;
+    let leader_one = h_one.spawn_items("dl-leader", &[]);
+    let leader_one_cmd = h_one.recv().await;
+    let expired = h_one
+        .runtime
+        .encode(encode_request("cap-expire"), Duration::from_millis(60))
+        .await
+        .expect_err("follower past deadline without spare capacity must time out");
+    assert_eq!(expired.code(), tonic::Code::DeadlineExceeded);
+    let forget_expire = h_one.recv().await;
+    assert_eq!(
+        (&forget_expire["operation"], &forget_expire["rid"]),
+        (&json!("forget"), &json!("cap-expire"))
+    );
+    h_one.reply_released(&leader_one_cmd, None).await;
+    leader_one.await.unwrap().unwrap();
+    assert_eq!((h_one.runtime.loads(), h_one.inflight_len()), ((0, 0), 0));
+
     let calls = Arc::new(AtomicUsize::new(0));
     let mut cfg = test_config();
     (cfg.execution_capacity, cfg.max_cpu) = (2, 2);
@@ -4566,48 +4674,28 @@ async fn singleflight_follower_respects_cancel_deadline_and_wait_cap() {
     .await;
     h.mark_ready().await;
 
-    let leader = h.spawn_items("cap-leader", &[]);
-    let leader_cmd = h.recv().await;
-
-    let cancelled = h.spawn_items("cap-cancel", &[]);
-    h.wait_for(|| h.runtime.loads() == (1, 1)).await;
-    cancelled.abort();
-    let forget_cancel = h.recv().await;
-    assert_eq!(
-        (&forget_cancel["operation"], &forget_cancel["rid"]),
-        (&json!("forget"), &json!("cap-cancel"))
-    );
-    h.wait_for(|| h.runtime.loads() == (1, 0)).await;
-
-    let expired = h
-        .runtime
-        .encode(encode_request("cap-expire"), Duration::from_millis(40))
-        .await
-        .expect_err("follower past deadline while waiting must time out");
-    assert_eq!(expired.code(), tonic::Code::DeadlineExceeded);
-    let forget_expire = h.recv().await;
-    assert_eq!(
-        (&forget_expire["operation"], &forget_expire["rid"]),
-        (&json!("forget"), &json!("cap-expire"))
-    );
-
+    let leader_cap = h.spawn_items("cap-leader-2", &[]);
+    let leader_cap_cmd = h.recv().await;
     let capped = h.spawn_items("cap-fallback", &[]);
     let fallback_cmd = h.recv().await;
     assert_eq!(
         (&fallback_cmd["rid"], &fallback_cmd["artifact_v2"]["kind"]),
         (&json!("cap-fallback"), &json!("compact"))
     );
-    h.reply_released(&leader_cmd, Some(json!(["dd".repeat(32)])))
+    h.reply_released(&leader_cap_cmd, Some(json!(["dd".repeat(32)])))
         .await;
     h.reply_released(&fallback_cmd, Some(json!(["dd".repeat(32)])))
         .await;
-    leader.await.unwrap().expect("leader must still succeed");
+    leader_cap
+        .await
+        .unwrap()
+        .expect("leader must still succeed");
     capped.await.unwrap().expect("wait-capped follower");
     assert_eq!(
         (
             calls.load(Ordering::SeqCst),
             h.runtime.loads(),
-            h.inflight_len()
+            h.inflight_len(),
         ),
         (2, (0, 0), 0)
     );
@@ -4736,9 +4824,62 @@ async fn singleflight_with_single_execution_permit_avoids_semaphore_starvation()
             cache_hits,
             calls.load(Ordering::SeqCst),
             h.runtime.loads(),
-            h.inflight_len()
+            h.inflight_len(),
         ),
         (7, 2, (0, 0), 0)
+    );
+
+    let calls2 = Arc::new(AtomicUsize::new(0));
+    let (proc2, started_rx2, release_tx2) = gated_compact_processor(calls2.clone(), false);
+    let mut cfg2 = test_config();
+    (cfg2.max_active, cfg2.execution_capacity, cfg2.max_cpu) = (16, 2, 2);
+    let mut h2 = EncoderHarness::start_ready(cfg2, proc2).await;
+
+    let leader_a = h2.spawn_items("perm2-a-0", &[a]);
+    tokio::time::timeout(Duration::from_secs(2), started_rx2)
+        .await
+        .expect("leader A must enter gated processor")
+        .unwrap();
+    let followers_a: Vec<_> = (1..8)
+        .map(|i| h2.spawn_items(&format!("perm2-a-{i}"), &[a]))
+        .collect();
+    h2.wait_for(|| h2.runtime.loads() == (1, 7)).await;
+
+    let unrelated_b = h2.spawn_items("perm2-b", &[b]);
+    let cmd_b = h2.recv().await;
+    assert_eq!(
+        (&cmd_b["rid"], &cmd_b["artifact_v2"]["kind"]),
+        (&json!("perm2-b"), &json!("compact")),
+        "unrelated B must dispatch while A is gated and A's followers wait"
+    );
+    h2.reply_released(&cmd_b, Some(json!(["22".repeat(32)])))
+        .await;
+    unrelated_b
+        .await
+        .unwrap()
+        .expect("unrelated B must finish before A unblocks");
+
+    release_tx2.send_replace(true);
+    let cmd_a = h2.recv().await;
+    assert_eq!(cmd_a["rid"], "perm2-a-0");
+    h2.reply_released(&cmd_a, Some(json!(["11".repeat(32)])))
+        .await;
+    leader_a.await.unwrap().unwrap();
+    for _ in 0..7 {
+        let cmd = h2.recv().await;
+        assert_eq!(cmd["artifact_v2"]["kind"], "cache_hit");
+        h2.reply_released(&cmd, None).await;
+    }
+    for task in followers_a {
+        task.await.unwrap().unwrap();
+    }
+    assert_eq!(
+        (
+            calls2.load(Ordering::SeqCst),
+            h2.runtime.loads(),
+            h2.inflight_len()
+        ),
+        (2, (0, 0), 0)
     );
 }
 
@@ -4822,7 +4963,7 @@ fn pre_decode_cache_inflight_map_respects_max_entries_bound() {
     let mut cache = PreDecodeCache::new(2);
     let (k1, k2, k3) = ([1u8; 32], [2u8; 32], [3u8; 32]);
     let (flight_id, keys, _tx) =
-        match cache.begin_or_wait(&[Some(k3), Some(k1), Some(k1), Some(k2)]) {
+        match cache.begin_or_wait(&[Some(k3), Some(k1), Some(k1), Some(k2)], &[]) {
             InflightOutcome::Leader {
                 flight_id,
                 keys,
@@ -4832,18 +4973,234 @@ fn pre_decode_cache_inflight_map_respects_max_entries_bound() {
         };
     assert_eq!(keys, vec![k1, k2]);
     assert!(matches!(
-        cache.begin_or_wait(&[Some(k3)]),
+        cache.begin_or_wait(&[Some(k3)], &[]),
         InflightOutcome::Proceed
     ));
     assert_eq!(cache.inflight.len(), 2);
-    match cache.begin_or_wait(&[Some(k1), Some(k3)]) {
-        InflightOutcome::Wait(waiters) => {
-            assert_eq!((waiters.len(), waiters[0].flight_id), (1, flight_id));
+    match cache.begin_or_wait(&[Some(k1), Some(k3)], &[]) {
+        InflightOutcome::Wait {
+            waiters,
+            keys: awaited,
+        } => {
+            assert_eq!(
+                (waiters.len(), waiters[0].flight_id, awaited),
+                (1, flight_id, vec![k1])
+            );
         }
         _ => panic!("in-flight key must still yield a waiter at capacity"),
     }
+    assert!(
+        matches!(
+            cache.begin_or_wait(&[Some(k1)], &[k1]),
+            InflightOutcome::Proceed
+        ),
+        "already-waited key must proceed without waiting or re-claiming"
+    );
     cache.release_inflight(flight_id.wrapping_add(1), &keys);
     assert_eq!(cache.inflight.len(), 2);
     cache.release_inflight(flight_id, &keys);
     assert!(cache.inflight.is_empty());
+}
+
+#[tokio::test]
+async fn singleflight_non_resident_leader_releases_followers_concurrently() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let (processor, started_rx, release_tx) = gated_compact_processor(calls.clone(), false);
+    let mut cfg = test_config();
+    (cfg.max_active, cfg.execution_capacity, cfg.max_cpu) = (8, 4, 4);
+    let mut h = EncoderHarness::start_ready(cfg, processor).await;
+
+    let leader = h.spawn_items("nr-0", &[]);
+    tokio::time::timeout(Duration::from_secs(2), started_rx)
+        .await
+        .expect("leader must enter processor")
+        .unwrap();
+    let followers: Vec<_> = (1..=3)
+        .map(|i| h.spawn_items(&format!("nr-{i}"), &[]))
+        .collect();
+    h.wait_for(|| h.runtime.loads() == (1, 3)).await;
+
+    release_tx.send_replace(true);
+    let leader_cmd = h.recv().await;
+    assert_eq!(leader_cmd["rid"], "nr-0");
+    h.reply_released(&leader_cmd, None).await;
+    leader.await.unwrap().expect("leader must succeed");
+
+    let mut follower_cmds = Vec::with_capacity(3);
+    for _ in 0..3 {
+        let cmd = h.recv().await;
+        assert_eq!(cmd["artifact_v2"]["kind"], "compact");
+        follower_cmds.push(cmd);
+    }
+    for cmd in &follower_cmds {
+        h.reply_released(cmd, None).await;
+    }
+    for task in followers {
+        task.await.unwrap().expect("follower must succeed");
+    }
+    assert_eq!(
+        (
+            calls.load(Ordering::SeqCst),
+            h.runtime.loads(),
+            h.inflight_len()
+        ),
+        (4, (0, 0), 0)
+    );
+}
+
+#[tokio::test]
+async fn singleflight_mixed_inline_and_remote_request_skips_waiting_for_gated_leader() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let (processor, started_rx, release_tx) = gated_compact_processor(calls.clone(), false);
+    let mut cfg = test_config();
+    (cfg.execution_capacity, cfg.max_cpu) = (2, 2);
+    let mut h = EncoderHarness::start_ready(cfg, processor).await;
+
+    let img_a = "data:image/png;base64,mixed-A";
+    let leader = h.spawn_items("mixed-leader", &[img_a]);
+    tokio::time::timeout(Duration::from_secs(2), started_rx)
+        .await
+        .expect("leader must enter gated processor")
+        .unwrap();
+
+    let mixed = h.spawn_items("mixed-req", &[img_a, "https://example.test/remote.png"]);
+    let mixed_cmd = h.recv().await;
+    assert_eq!(
+        (&mixed_cmd["rid"], &mixed_cmd["artifact_v2"]["kind"]),
+        (&json!("mixed-req"), &json!("compact")),
+        "mixed inline+remote request must dispatch without waiting on gated leader"
+    );
+    h.reply_released(&mixed_cmd, None).await;
+    mixed.await.unwrap().expect("mixed request must succeed");
+
+    release_tx.send_replace(true);
+    let leader_cmd = h.recv().await;
+    assert_eq!(leader_cmd["rid"], "mixed-leader");
+    h.reply_released(&leader_cmd, Some(json!(["ee".repeat(32)])))
+        .await;
+    leader.await.unwrap().expect("leader must succeed");
+    assert_eq!(
+        (
+            calls.load(Ordering::SeqCst),
+            h.runtime.loads(),
+            h.inflight_len()
+        ),
+        (2, (0, 0), 0)
+    );
+}
+
+#[tokio::test]
+async fn singleflight_retires_claim_when_leader_cancels_during_gated_preprocessing() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let (started_tx, started_rx) = oneshot::channel::<()>();
+    let started = Arc::new(Mutex::new(Some(started_tx)));
+    let (release_tx, release_rx) = watch::channel(false);
+    let calls_proc = calls.clone();
+    let processor: EncoderProcessor = Arc::new(move |_, items, memory| {
+        let call = calls_proc.fetch_add(1, Ordering::SeqCst);
+        let (started, mut release) = (started.clone(), release_rx.clone());
+        Box::pin(async move {
+            if call == 0 {
+                memory.reserve(64)?;
+                if let Some(tx) = started.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                let _ = release.wait_for(|&go| go).await;
+            }
+            Ok(compact_artifact_for_items(&items))
+        })
+    });
+    let mut cfg = test_config();
+    (cfg.execution_capacity, cfg.max_cpu) = (2, 2);
+    cfg.max_cpu_work_bytes = Some(256);
+    let mut h = EncoderHarness::start_ready(cfg, processor).await;
+
+    let leader = h.spawn_items("cancel-proc-leader", &[]);
+    tokio::time::timeout(Duration::from_secs(2), started_rx)
+        .await
+        .expect("leader must enter gated processor")
+        .unwrap();
+    let follower = h.spawn_items("cancel-proc-follower", &[]);
+    h.wait_for(|| h.runtime.loads() == (1, 1)).await;
+
+    leader.abort();
+    let follower_cmd = h.recv().await;
+    assert_eq!(
+        (&follower_cmd["rid"], &follower_cmd["artifact_v2"]["kind"]),
+        (&json!("cancel-proc-follower"), &json!("compact")),
+        "follower must wake and dispatch while cancelled leader's processor remains gated"
+    );
+    assert_eq!(
+        h.runtime.cpu_budget.used.load(Ordering::Acquire),
+        64,
+        "cancelled leader must keep CPU memory reserved until gated processor returns"
+    );
+    h.reply_released(&follower_cmd, Some(json!(["ff".repeat(32)])))
+        .await;
+    follower
+        .await
+        .unwrap()
+        .expect("follower must succeed before leader unblocks");
+
+    release_tx.send_replace(true);
+    let forget = h.recv().await;
+    assert_eq!(
+        (&forget["operation"], &forget["rid"]),
+        (&json!("forget"), &json!("cancel-proc-leader"))
+    );
+    h.wait_for(|| h.runtime.loads() == (0, 0)).await;
+    assert_eq!(
+        (
+            calls.load(Ordering::SeqCst),
+            h.runtime.cpu_budget.used.load(Ordering::Acquire),
+            h.inflight_len(),
+        ),
+        (2, 0, 0)
+    );
+}
+
+#[tokio::test]
+async fn singleflight_rejects_resumed_follower_when_unconfirmed_release_drains_runtime() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mut cfg = test_config();
+    (cfg.execution_capacity, cfg.max_cpu) = (2, 2);
+    let mut h = EncoderHarness::start_ready(cfg, counting_compact_processor(calls.clone())).await;
+
+    let leader = h.spawn_items("fatal-leader", &[]);
+    let leader_cmd = h.recv().await;
+    let follower = h.spawn_items("fatal-follower", &[]);
+    h.wait_for(|| h.runtime.loads() == (1, 1)).await;
+
+    h.send_reply(json!({
+        "sequence": leader_cmd["sequence"],
+        "result": {"released": false, "error": "busy"}
+    }))
+    .await;
+    let leader_err = leader.await.unwrap().expect_err("leader must fail");
+    assert_eq!(leader_err.code(), tonic::Code::Unavailable);
+    let follower_err = follower
+        .await
+        .unwrap()
+        .expect_err("resumed follower must be rejected once runtime drains");
+    assert_eq!(follower_err.code(), tonic::Code::Unavailable);
+
+    let forget = h.recv().await;
+    assert_eq!(
+        (&forget["operation"], &forget["rid"]),
+        (&json!("forget"), &json!("fatal-follower"))
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(40), h.pull.as_mut().unwrap().recv())
+            .await
+            .is_err(),
+        "draining runtime must not dispatch another execute for resumed follower"
+    );
+    assert_eq!(
+        (
+            calls.load(Ordering::SeqCst),
+            h.runtime.loads(),
+            h.inflight_len()
+        ),
+        (1, (1, 0), 0)
+    );
 }

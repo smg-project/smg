@@ -661,7 +661,10 @@ enum InflightOutcome {
         keys: Vec<[u8; 32]>,
         done_tx: watch::Sender<bool>,
     },
-    Wait(Vec<InflightEntry>),
+    Wait {
+        waiters: Vec<InflightEntry>,
+        keys: Vec<[u8; 32]>,
+    },
 }
 
 /// Releases claimed in-flight singleflight keys and wakes waiting followers on drop.
@@ -704,25 +707,36 @@ impl PreDecodeCache {
         }
     }
 
-    /// Return waiters for any in-flight uncached keys without claiming new ones, or atomically
-    /// claim the remaining uncached keys (up to `max_entries`) as one leader flight.
-    fn begin_or_wait(&mut self, source_keys: &[Option<[u8; 32]>]) -> InflightOutcome {
+    /// Return waiters for any unwaited in-flight uncached keys without claiming new ones, or
+    /// atomically claim remaining unwaited uncached keys (up to `max_entries`) as one leader.
+    fn begin_or_wait(
+        &mut self,
+        source_keys: &[Option<[u8; 32]>],
+        waited_keys: &[[u8; 32]],
+    ) -> InflightOutcome {
         let mut waiters: Vec<InflightEntry> = Vec::new();
+        let mut awaited_keys: Vec<[u8; 32]> = Vec::new();
         let mut uncached: Vec<[u8; 32]> = Vec::new();
         for key in source_keys.iter().flatten().copied() {
-            if self.by_source.contains_key(&key) {
+            if self.by_source.contains_key(&key) || waited_keys.contains(&key) {
                 continue;
             }
             if let Some(entry) = self.inflight.get(&key) {
                 if !waiters.iter().any(|w| w.flight_id == entry.flight_id) {
                     waiters.push(entry.clone());
                 }
+                if !awaited_keys.contains(&key) {
+                    awaited_keys.push(key);
+                }
             } else if waiters.is_empty() {
                 uncached.push(key);
             }
         }
         if !waiters.is_empty() {
-            return InflightOutcome::Wait(waiters);
+            return InflightOutcome::Wait {
+                waiters,
+                keys: awaited_keys,
+            };
         }
         if uncached.is_empty() {
             return InflightOutcome::Proceed;
@@ -1515,6 +1529,10 @@ impl EncoderRuntime {
         Ok(Bytes::from(header))
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal helper carries wire command, trace headers, cancel watch, and singleflight guard"
+    )]
     async fn send_and_await_execute(
         &self,
         rid: &str,
@@ -1522,6 +1540,7 @@ impl EncoderRuntime {
         binary_frame: Option<Bytes>,
         trace_headers: Option<&BTreeMap<String, String>>,
         cancelled: &mut watch::Receiver<bool>,
+        inflight: &mut Option<InflightGuard>,
         owner: &Arc<EncodeOwner>,
     ) -> (PendingReply, bool) {
         let sequence = self.native.next_sequence();
@@ -1544,6 +1563,7 @@ impl EncoderRuntime {
                     receipt = &mut exec => Ok(receipt),
                     () = wait_cancel(cancelled, owner.deadline) => {
                         self.native.send_cancel(rid).await;
+                        drop(inflight.take());
                         tokio::time::timeout(self.cancel_grace, &mut exec).await
                     }
                 };
@@ -1713,6 +1733,10 @@ impl EncoderRuntime {
     }
 
     /// Acquire `self.cpu`, run `self.processor` on owned `items`, and validate deadline/cancel.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal helper carries cancel watch and singleflight guard alongside processor inputs"
+    )]
     async fn run_processor(
         &self,
         modality: EncoderModality,
@@ -1720,11 +1744,17 @@ impl EncoderRuntime {
         memory: &Arc<EncoderMemory>,
         release_control: bool,
         cancelled: &mut watch::Receiver<bool>,
+        inflight: &mut Option<InflightGuard>,
         owner: &EncodeOwner,
     ) -> Result<(EncoderArtifact, u64), Status> {
         let cpu = self.acquire_cpu_for_preprocess(cancelled, owner).await?;
-        self.finish_processor(cpu, modality, items, None, memory, release_control, owner)
-            .await
+        run_retiring_inflight(
+            self.finish_processor(cpu, modality, items, None, memory, release_control, owner),
+            cancelled,
+            owner.deadline,
+            inflight,
+        )
+        .await
     }
 
     /// Acquire `self.cpu`, reserve the duplicated payload bytes for `indices` before cloning, and
@@ -1742,6 +1772,7 @@ impl EncoderRuntime {
         memory: &Arc<EncoderMemory>,
         release_control: bool,
         cancelled: &mut watch::Receiver<bool>,
+        inflight: &mut Option<InflightGuard>,
         owner: &EncodeOwner,
     ) -> Result<Option<(EncoderArtifact, u64)>, Status> {
         let cpu = self.acquire_cpu_for_preprocess(cancelled, owner).await?;
@@ -1756,14 +1787,19 @@ impl EncoderRuntime {
             return Ok(None);
         }
         let cloned = indices.iter().map(|&idx| items[idx].clone()).collect();
-        self.finish_processor(
-            cpu,
-            modality,
-            cloned,
-            Some(clone_guard),
-            memory,
-            release_control,
-            owner,
+        run_retiring_inflight(
+            self.finish_processor(
+                cpu,
+                modality,
+                cloned,
+                Some(clone_guard),
+                memory,
+                release_control,
+                owner,
+            ),
+            cancelled,
+            owner.deadline,
+            inflight,
         )
         .await
         .map(Some)
@@ -1805,14 +1841,18 @@ impl EncoderRuntime {
         cancelled: &mut watch::Receiver<bool>,
         owner: &EncodeOwner,
     ) -> Result<Option<InflightGuard>, Status> {
-        let wait_deadline = Instant::now()
-            .checked_add(self.singleflight_wait_cap)
-            .map_or(owner.deadline, |cap| cap.min(owner.deadline));
+        let now = Instant::now();
+        let remaining = owner.deadline.saturating_duration_since(now);
+        let wait_deadline = now + self.singleflight_wait_cap.min(remaining / 2);
+        let mut waited_keys: Vec<[u8; 32]> = Vec::new();
         for round in 0..=MAX_SINGLEFLIGHT_WAIT_ROUNDS {
             if *owner.cancel.borrow() {
                 return Err(Status::cancelled(
                     "encoder cancelled before singleflight coordination",
                 ));
+            }
+            if self.draining.load(Ordering::Acquire) {
+                return Err(Status::unavailable("encoder is draining"));
             }
             if Instant::now() >= owner.deadline {
                 return Err(Status::deadline_exceeded(
@@ -1823,7 +1863,7 @@ impl EncoderRuntime {
                 let Ok(mut cache) = self.pre_decode_cache.lock() else {
                     return Ok(None);
                 };
-                cache.begin_or_wait(source_keys)
+                cache.begin_or_wait(source_keys, &waited_keys)
             };
             match outcome {
                 InflightOutcome::Proceed => return Ok(None),
@@ -1839,15 +1879,25 @@ impl EncoderRuntime {
                         done_tx,
                     }));
                 }
-                InflightOutcome::Wait(mut waiters) => {
+                InflightOutcome::Wait { mut waiters, keys } => {
                     if round == MAX_SINGLEFLIGHT_WAIT_ROUNDS {
                         return Ok(None);
                     }
-                    if !Self::wait_for_inflight(&mut waiters, cancelled, owner, wait_deadline)
-                        .await?
-                    {
+                    let waited =
+                        Self::wait_for_inflight(&mut waiters, cancelled, owner, wait_deadline)
+                            .await?;
+                    if *owner.cancel.borrow() {
+                        return Err(Status::cancelled(
+                            "encoder cancelled while waiting for in-flight image",
+                        ));
+                    }
+                    if self.draining.load(Ordering::Acquire) {
+                        return Err(Status::unavailable("encoder is draining"));
+                    }
+                    if !waited {
                         return Ok(None);
                     }
+                    waited_keys.extend(keys);
                 }
             }
         }
@@ -1917,7 +1967,10 @@ impl EncoderRuntime {
         } else {
             Vec::new()
         };
-        let inflight = if can_pre_decode_cache && source_keys.iter().any(Option::is_some) {
+        let all_keys_cacheable = can_pre_decode_cache
+            && !source_keys.is_empty()
+            && source_keys.iter().all(Option::is_some);
+        let mut inflight = if all_keys_cacheable {
             match self
                 .acquire_singleflight(&source_keys, &mut cancelled, &owner)
                 .await
@@ -2010,6 +2063,7 @@ impl EncoderRuntime {
                     None,
                     trace_headers.as_ref(),
                     &mut cancelled,
+                    &mut inflight,
                     &owner,
                 )
                 .await;
@@ -2034,7 +2088,7 @@ impl EncoderRuntime {
             && !miss_indices.is_empty()
             // Only decode misses speculatively when every item is an inline `data:` URL so a
             // race-eviction fallback can never repeat a remote HTTP/HTTPS download.
-            && source_keys.iter().all(Option::is_some)
+            && all_keys_cacheable
         {
             let miss_memory = self.cpu_memory();
             match self
@@ -2046,6 +2100,7 @@ impl EncoderRuntime {
                     // Keep the queued control charge: `items` stays alive for the cache-miss fallback.
                     false,
                     &mut cancelled,
+                    &mut inflight,
                     &owner,
                 )
                 .await
@@ -2109,6 +2164,7 @@ impl EncoderRuntime {
                                     inline_pixels,
                                     trace_headers.as_ref(),
                                     &mut cancelled,
+                                    &mut inflight,
                                     &owner,
                                 )
                                 .await;
@@ -2177,7 +2233,15 @@ impl EncoderRuntime {
 
         let memory = self.cpu_memory();
         let (artifact, remaining_ms) = match self
-            .run_processor(modality, items, &memory, true, &mut cancelled, &owner)
+            .run_processor(
+                modality,
+                items,
+                &memory,
+                true,
+                &mut cancelled,
+                &mut inflight,
+                &owner,
+            )
             .await
         {
             Ok(ready) => ready,
@@ -2232,6 +2296,7 @@ impl EncoderRuntime {
                 binary_frame,
                 trace_headers.as_ref(),
                 &mut cancelled,
+                &mut inflight,
                 &owner,
             )
             .await;
@@ -2456,6 +2521,27 @@ async fn wait_cancel(cancel: &mut watch::Receiver<bool>, deadline: Instant) {
         return;
     }
     tokio::select! { _ = cancel.changed() => {}, () = tokio::time::sleep_until(deadline) => {} }
+}
+
+/// Await `work` to completion while retiring `inflight` if cancellation or `deadline` fires first.
+async fn run_retiring_inflight<F, T>(
+    work: F,
+    cancelled: &mut watch::Receiver<bool>,
+    deadline: Instant,
+    inflight: &mut Option<InflightGuard>,
+) -> T
+where
+    F: std::future::Future<Output = T>,
+{
+    let mut work = std::pin::pin!(work);
+    tokio::select! {
+        biased;
+        out = &mut work => out,
+        () = wait_cancel(cancelled, deadline), if inflight.is_some() => {
+            drop(inflight.take());
+            work.await
+        }
+    }
 }
 
 #[derive(Clone)]
