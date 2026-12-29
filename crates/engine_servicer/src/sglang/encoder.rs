@@ -846,19 +846,15 @@ impl VideoInflightGuard {
                 return (artifact, None);
             }
         };
-        let wire_bytes = compact_wire_bytes(batches, *shm_nbytes, inline_pixels.as_ref());
-        let tp_size = usize::try_from(self.runtime.config.capabilities.tp_size.max(1)).unwrap_or(1);
-        let (backing_bytes, private_native_bytes) = if shm_anchor.is_some() {
-            (wire_bytes, wire_bytes.saturating_mul(tp_size))
-        } else if inline_pixels.is_some() {
-            (
-                wire_bytes,
-                wire_bytes.saturating_mul(4usize.saturating_mul(tp_size).saturating_sub(1)),
-            )
+        let backing_bytes = if shm_anchor.is_some() || inline_pixels.is_some() {
+            compact_wire_bytes(batches, *shm_nbytes, inline_pixels.as_ref())
         } else {
-            (0, 0)
+            0
         };
-        let backing_memory = memory.split_shared(backing_bytes);
+        let (backing_memory, private_native_bytes) = memory.split_shared(backing_bytes);
+        if !keep_for_leader {
+            memory.release();
+        }
         let shared = Arc::new(SharedVideoArtifact {
             batches: Arc::from(batches.as_slice()),
             shm_anchor,
@@ -1280,19 +1276,32 @@ impl EncoderMemory {
     }
 
     /// Transfer up to `bytes` of this reservation into a shared backing guard without changing
-    /// `self.budget.used`.
-    fn split_shared(&self, bytes: usize) -> Arc<Self> {
+    /// `self.budget.used`, returning `(shared_backing, remaining_private_bytes)`.
+    fn split_shared(&self, bytes: usize) -> (Arc<Self>, usize) {
         let mut transferred = 0usize;
+        let mut remaining = 0usize;
         let _ = self
             .reserved
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |reserved| {
                 transferred = reserved.min(bytes);
-                Some(reserved - transferred)
+                remaining = reserved - transferred;
+                Some(remaining)
             });
-        Arc::new(Self {
-            budget: self.budget.clone(),
-            reserved: AtomicUsize::new(transferred),
-        })
+        (
+            Arc::new(Self {
+                budget: self.budget.clone(),
+                reserved: AtomicUsize::new(transferred),
+            }),
+            remaining,
+        )
+    }
+
+    /// Release the remaining reservation back to `self.budget.used` immediately.
+    fn release(&self) {
+        let reserved = self.reserved.swap(0, Ordering::Relaxed);
+        if reserved > 0 {
+            self.budget.used.fetch_sub(reserved, Ordering::AcqRel);
+        }
     }
 
     /// Quarantine the reservation when native release cannot be confirmed.
@@ -1693,6 +1702,27 @@ impl EncoderRuntime {
             .saturating_add(total_control_bytes);
         ledger.owners.insert(request.req_id.clone(), owner.clone());
         Ok((owner, modality, trace_headers))
+    }
+
+    /// Refund up to `discard_bytes` of `owner`'s queued control charge after dropping discarded
+    /// payload fields while keeping still-retained control fields (`trace_headers`, ids) billed.
+    fn release_queued_control_bytes(&self, owner: &EncodeOwner, discard_bytes: usize) {
+        if discard_bytes == 0 {
+            return;
+        }
+        let mut refunded = 0usize;
+        let _ =
+            owner
+                .queued_control_bytes
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |bytes| {
+                    refunded = bytes.min(discard_bytes);
+                    (refunded > 0).then_some(bytes - refunded)
+                });
+        if refunded > 0 {
+            if let Ok(mut ledger) = self.owners.lock() {
+                ledger.queued_control_bytes = ledger.queued_control_bytes.saturating_sub(refunded);
+            }
+        }
     }
 
     fn release_queued_control(&self, owner: &EncodeOwner) {
@@ -2455,9 +2485,11 @@ impl EncoderRuntime {
             num_parts,
             part_idx,
             prefill_host,
+            embedding_port,
             item_options: options,
-            ..
+            modality: raw_modality,
         } = request;
+        drop((embedding_port, raw_modality));
         let item_count = raw_items.len();
         if *owner.cancel.borrow() {
             self.fail_before_execute(
@@ -2488,6 +2520,7 @@ impl EncoderRuntime {
                 }
             })
             .collect();
+        drop(options);
 
         let can_pre_decode_cache = modality == EncoderModality::Image
             && self
@@ -2528,8 +2561,12 @@ impl EncoderRuntime {
                 {
                     Ok(VideoFlightRole::Leader(guard)) => Some(FlightGuard::Video(guard)),
                     Ok(VideoFlightRole::Shared(shared)) => {
+                        let discarded_bytes = items.iter().fold(0usize, |acc, item| {
+                            acc.saturating_add(item.url.len())
+                                .saturating_add(item.detail.as_ref().map_or(0, String::len))
+                        });
                         items = Vec::new();
-                        self.release_queued_control(&owner);
+                        self.release_queued_control_bytes(&owner, discarded_bytes);
                         shared_video = Some(shared);
                         None
                     }

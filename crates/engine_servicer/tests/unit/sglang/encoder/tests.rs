@@ -5490,6 +5490,11 @@ async fn video_singleflight_coalesces_concurrent_storm_via_hardlinked_shm_with_z
         h.reply_released(&cmds[0].0, None).await;
         h.wait_for(|| h.runtime.cpu_budget.used.load(Ordering::Acquire) == (1 + 7 * tp) * wire)
             .await;
+        assert_eq!(
+            h.runtime.cpu_budget.used.load(Ordering::Acquire),
+            (1 + 7 * tp) * wire,
+            "tp={tp_size}: releasing leader must drop its private share immediately"
+        );
         for (cmd, _) in &cmds[1..] {
             h.reply_released(cmd, None).await;
         }
@@ -5734,11 +5739,11 @@ async fn video_singleflight_falls_back_on_leader_error_cancel_and_draining() {
         "pre-processor cancel must re-elect one replacement leader (1 blocker + 1 coalesced decode)"
     );
 
-    // Mid-decode leader cancel must still publish the completed artifact directly to waiting
-    // followers without triggering a second decode.
+    // Mid-decode leader cancel must release the leader's unused private share before waking
+    // followers so a tight budget fitting only 1 backing + 3 followers still succeeds in 1 decode.
     let mid_payload = b"mid-cancel-ok";
     let mid_wire = mid_payload.len();
-    cfg.max_cpu_work_bytes = Some((1 + 4) * mid_wire);
+    cfg.max_cpu_work_bytes = Some((1 + 3) * mid_wire);
     let (shm_cancel, calls_cancel, mut h_cancel, started_cancel, release_cancel) =
         start_gated_video(cfg.clone(), mid_payload, false, 2 * mid_wire).await;
     let l_cancel = h_cancel.spawn_video("vl-cancel", &[vid], &[]);
@@ -5973,6 +5978,11 @@ async fn video_singleflight_budgets_private_native_copies_for_shm_and_inline_tra
     h_q.reply_released(&q_cmd0, None).await;
     h_q.wait_for(|| h_q.runtime.cpu_budget.used.load(Ordering::Acquire) == 2 * WIRE)
         .await;
+    assert_eq!(
+        h_q.runtime.cpu_budget.used.load(Ordering::Acquire),
+        2 * WIRE,
+        "confirmed peer must release its private share before unconfirmed peer finishes"
+    );
     h_q.send_reply(json!({
         "sequence": q_cmd1["sequence"],
         "result": {"released": false, "error": "unconfirmed"},
@@ -6081,33 +6091,55 @@ async fn video_singleflight_budgets_private_native_copies_for_shm_and_inline_tra
         (1, 0)
     );
 
-    // Followers that receive Shared release their queued_control_bytes immediately before taking
-    // an execution slot so queued inline videos do not occupy control memory while awaiting dispatch.
+    // Followers that receive Shared refund discarded inline item bytes immediately before taking
+    // an execution slot while keeping still-retained control fields (`trace_headers`, ids) billed.
     let mut cfg_ctl = test_config();
     (
         cfg_ctl.max_active,
         cfg_ctl.execution_capacity,
         cfg_ctl.max_cpu,
     ) = (8, 1, 1);
+    cfg_ctl.max_control_bytes = 16 * 1024;
+    cfg_ctl.max_queued_control_bytes = 64 * 1024;
     let (_shm_ctl, _calls_ctl, mut h_ctl, started_ctl, release_ctl) =
         start_gated_video(cfg_ctl, &[2u8; WIRE], false, 2 * WIRE).await;
-    let c0 = h_ctl.spawn_video("ctl-0", &[vid], &[]);
+    let large_vid = format!("data:video/mp4;base64,{}", "V".repeat(4096));
+    let mut trace: BTreeMap<String, String> = BTreeMap::new();
+    trace.insert(
+        "traceparent".into(),
+        "00-0123456789abcdef0123456789abcdef-0123456789abcdef-01".into(),
+    );
+    let trace_bytes: usize = trace.iter().map(|(k, v)| k.len() + v.len()).sum();
+    let rt0 = h_ctl.runtime.clone();
+    let req0 = video_request("ctl-0", &[&large_vid], &[]);
+    let c0 = tokio::spawn(async move { rt0.encode(req0, Duration::from_secs(5)).await });
     tokio::time::timeout(Duration::from_secs(2), started_ctl)
         .await
         .unwrap()
         .unwrap();
-    let c1 = h_ctl.spawn_video("ctl-1", &[vid], &[]);
+    let rt1 = h_ctl.runtime.clone();
+    let req1 = video_request("ctl-1", &[&large_vid], &[]);
+    let c1_initial = req1.encoded_len() + trace_bytes;
+    let c1 = tokio::spawn(async move {
+        rt1.encode_with_trace(req1, Duration::from_secs(5), Some(trace))
+            .await
+    });
     h_ctl.wait_for(|| h_ctl.runtime.loads() == (1, 1)).await;
-    assert!(h_ctl.runtime.owners.lock().unwrap().queued_control_bytes > 0);
+    assert!(h_ctl.runtime.owners.lock().unwrap().queued_control_bytes >= c1_initial);
     release_ctl.send_replace(true);
     let cmd_c0 = h_ctl.recv().await;
-    // Leader is still in IPC holding the sole execution permit; follower c1 has already released
-    // its queued control bytes upon receiving Shared.
+    // Leader is still in IPC holding the sole execution permit; follower c1 has already refunded
+    // its discarded video URL bytes while retaining the charge for `trace_headers` and request ids.
+    let expected_retained = c1_initial - large_vid.len();
     h_ctl
-        .wait_for(|| h_ctl.runtime.owners.lock().unwrap().queued_control_bytes == 0)
+        .wait_for(|| h_ctl.runtime.owners.lock().unwrap().queued_control_bytes == expected_retained)
         .await;
+    let after_shared = h_ctl.runtime.owners.lock().unwrap().queued_control_bytes;
+    assert_eq!(after_shared, expected_retained);
+    assert!(after_shared >= trace_bytes);
     h_ctl.reply_released(&cmd_c0, None).await;
     let cmd_c1 = h_ctl.recv().await;
+    assert_eq!(h_ctl.runtime.owners.lock().unwrap().queued_control_bytes, 0);
     h_ctl.reply_released(&cmd_c1, None).await;
     c0.await.unwrap().unwrap();
     c1.await.unwrap().unwrap();
