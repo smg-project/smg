@@ -12,11 +12,10 @@
 //! (the second reached by two rules):
 //!
 //! - **unreachable**: a connection failure (load poll, KV event stream) while
-//!   nothing has been heard from the worker for the stall threshold. Any
-//!   successful contact clears it, but a record over a sibling rank's stream
-//!   ends no failure of its own connection. Health probes count when they
-//!   pass; a failed probe is left to the health state machine, because probe
-//!   timeouts on a slow but streaming worker are not unreachability.
+//!   nothing has been heard from the worker for the stall threshold. A contact on the connection
+//!   that failed clears it. Health probes count as contact when they pass; a failed probe is left
+//!   to the health state machine, because probe timeouts on a slow but streaming worker are not
+//!   unreachability.
 //! - **wedged**: the worker still answers polls but has produced no token or
 //!   completion for the wedge bound while it holds in-flight requests and
 //!   its waiting queue grows. Progress clears it; so does an empty pile (the
