@@ -118,12 +118,14 @@ async fn a_model_less_generate_copies_no_more_names_at_512_models_than_at_8() {
 #[tokio::test]
 async fn a_model_less_generate_goes_to_the_one_model_served() {
     let (model, other, untagged) = ("model-a", "model-b", UNKNOWN_MODEL_ID);
-    for (served, named) in [
-        (vec![model], model),
-        (vec![model, untagged], model),
-        (vec![untagged], untagged),
-        (vec![model, other], untagged),
-        (vec![model, other, untagged], untagged),
+    // A model that is served answers for its tokenizer, which no case loads.
+    let (served_model, unserved) = ("tokenizer_not_ready", "model_not_found");
+    for (served, named, code) in [
+        (vec![model], model, served_model),
+        (vec![model, untagged], model, served_model),
+        (vec![untagged], untagged, served_model),
+        (vec![model, other], untagged, unserved),
+        (vec![model, other, untagged], untagged, served_model),
     ] {
         let ctx = grpc_ctx(regular_routing_mode()).await;
         for (at, id) in served.iter().enumerate() {
@@ -138,6 +140,8 @@ async fn a_model_less_generate_goes_to_the_one_model_served() {
         let answer = router
             .route_generate(None, &meta, generate_body(), UNKNOWN_MODEL_ID)
             .await;
+        let answered = error::extract_error_code_from_response(&answer).to_owned();
+        assert_eq!(answered, code, "{served:?}");
         let body = axum::body::to_bytes(answer.into_body(), usize::MAX).await;
         let body = String::from_utf8(body.expect("a body").to_vec()).expect("text");
         assert!(
