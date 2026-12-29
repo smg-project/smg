@@ -3237,16 +3237,8 @@ pub(super) fn convert_reqwest_error(e: reqwest::Error) -> Response {
 
 use async_trait::async_trait;
 
-fn names_an_alias(worker: &Arc<dyn Worker>) -> bool {
-    let models = &worker.metadata().spec.models;
-    models.iter().any(|card| !card.aliases.is_empty())
-}
-
 fn kept_body_facts(workers: &[Arc<dyn Worker>]) -> Option<BodyFacts> {
-    let mut facts = BodyFacts {
-        aliased: false,
-        mutates: false,
-    };
+    let mut facts = BodyFacts { mutates: false };
     for worker in workers {
         // The type of the object itself: `Worker::as_any` is a worker's own
         // answer, and one that wraps a built-in worker may give that one.
@@ -3254,7 +3246,6 @@ fn kept_body_facts(workers: &[Arc<dyn Worker>]) -> Option<BodyFacts> {
         if !object.is::<BasicWorker>() {
             return None;
         }
-        facts.aliased |= names_an_alias(worker);
         facts.mutates |= worker.mutates_request();
     }
     Some(facts)
@@ -3272,11 +3263,7 @@ impl Router {
                 .any_policy_needs_request_body(Some(headers)),
             // A worker knows a model's canonical id alone, and only a body
             // read here has an alias in it rewritten to that id.
-            model_ambiguous: self.worker_registry.model_count() > 1
-                || match kept {
-                    Some(facts) => facts.aliased,
-                    None => live().iter().any(names_an_alias),
-                },
+            model_ambiguous: self.worker_registry.model_count() > 1 || generation.aliased(),
             worker_mutates_body: held_back_edit
                 || match kept {
                     Some(facts) => facts.mutates,
@@ -4216,10 +4203,7 @@ pub(super) mod usage_frame;
 mod tests {
     use std::{
         net::SocketAddr,
-        sync::{
-            atomic::{AtomicBool, AtomicUsize, Ordering as AtomicOrdering},
-            mpsc as thread_mpsc,
-        },
+        sync::atomic::{AtomicBool, AtomicUsize, Ordering as AtomicOrdering},
     };
 
     use axum::http::header::{CONTENT_LENGTH, RETRY_AFTER};
@@ -6475,10 +6459,7 @@ mod tests {
             let generation = router.worker_registry.global_generation();
             generation.body_facts(|_| panic!("no decision kept the answers"))
         };
-        let plain = BodyFacts {
-            aliased: false,
-            mutates: false,
-        };
+        let plain = BodyFacts { mutates: false };
 
         assert_eq!(router.request_body_path(&headers, false), streamed);
         assert_eq!(kept(), Some(plain), "the first decision keeps the answers");
@@ -6496,13 +6477,7 @@ mod tests {
             router.request_body_path(&headers, false),
             BodyPath::Buffer(REASON_WORKER_MUTATES_BODY)
         );
-        assert_eq!(
-            kept(),
-            Some(BodyFacts {
-                mutates: true,
-                ..plain
-            })
-        );
+        assert_eq!(kept(), Some(BodyFacts { mutates: true }));
         router.worker_registry.remove(&joined).unwrap();
         assert_eq!(router.request_body_path(&headers, false), streamed);
         assert_eq!(kept(), Some(plain));
@@ -6513,8 +6488,6 @@ mod tests {
         inner: BasicWorker,
         mutates: AtomicBool,
         asked: AtomicUsize,
-        metadata_pause:
-            parking_lot::Mutex<Option<(thread_mpsc::Sender<()>, thread_mpsc::Receiver<()>)>>,
     }
 
     impl Wrapper {
@@ -6523,7 +6496,6 @@ mod tests {
                 inner: plain_worker(url),
                 mutates: AtomicBool::new(false),
                 asked: AtomicUsize::new(0),
-                metadata_pause: parking_lot::Mutex::new(None),
             }
         }
     }
@@ -6579,13 +6551,6 @@ mod tests {
             self.inner.increment_processed();
         }
         fn metadata(&self) -> &WorkerMetadata {
-            let pause = self.metadata_pause.lock().take();
-            if let Some((reached, resume)) = pause {
-                reached.send(()).expect("the test waits for the pause");
-                resume
-                    .recv_timeout(Duration::from_secs(10))
-                    .expect("the test lets the read go");
-            }
             self.inner.metadata()
         }
         fn circuit_breaker_state(&self) -> CircuitState {
@@ -6648,10 +6613,7 @@ mod tests {
             .worker_registry
             .register_or_replace(Arc::clone(&counted) as Arc<dyn Worker>);
         let headers = headers_with_content_length(Some("64"));
-        let kept = BodyFacts {
-            aliased: false,
-            mutates: true,
-        };
+        let kept = BodyFacts { mutates: true };
         let generation = router.worker_registry.global_generation();
         assert_eq!(generation.body_facts(|_| Some(kept)), Some(kept));
 
@@ -6676,34 +6638,6 @@ mod tests {
         let path = registry.batch_membership(2, || {
             registry.register_or_replace(editing);
             router.request_body_path(&headers, false)
-        });
-        assert_eq!(path, BodyPath::Buffer(REASON_WORKER_MUTATES_BODY));
-    }
-
-    #[test]
-    fn the_body_decision_counts_a_body_edit_published_while_it_decides() {
-        let router = streaming_router(least_load_policy(), 1024 * 1024, vec![]);
-        let registry = &router.worker_registry;
-        let standing = Arc::new(Wrapper::around("http://worker1:8080"));
-        registry.register_or_replace(Arc::clone(&standing) as Arc<dyn Worker>);
-        let headers = headers_with_content_length(Some("64"));
-        let editing = Arc::new(Wrapper::around("http://worker2:8080"));
-        editing.mutates.store(true, AtomicOrdering::SeqCst);
-        let (reached, at_pause) = thread_mpsc::channel();
-        let (resume, paused) = thread_mpsc::channel();
-
-        let path = std::thread::scope(|scope| {
-            let decision = registry.batch_membership(2, || {
-                registry.register_or_replace(editing);
-                *standing.metadata_pause.lock() = Some((reached, paused));
-                let decision = scope.spawn(|| router.request_body_path(&headers, false));
-                at_pause
-                    .recv_timeout(Duration::from_secs(10))
-                    .expect("the decision reads the fleet");
-                decision
-            });
-            resume.send(()).expect("the decision waits");
-            decision.join().expect("the decision ends")
         });
         assert_eq!(path, BodyPath::Buffer(REASON_WORKER_MUTATES_BODY));
     }
@@ -7183,6 +7117,49 @@ mod tests {
             "the worker was sent the alias: a body that may name an alias is read first"
         );
         assert!(handed_back.is_err());
+    }
+
+    #[tokio::test]
+    async fn an_active_alias_that_no_http_spec_names_is_not_streamed_to_the_worker() {
+        let plain = || ModelCard::new("model-a");
+        let aliased = || plain().with_alias("model-a-latest");
+        let worker = |url: &str, mode, card| {
+            BasicWorkerBuilder::new(url)
+                .worker_type(WorkerType::Regular)
+                .connection_mode(mode)
+                .health_config(no_health_check())
+                .model(card)
+                .build()
+        };
+        let (url, captured) = spawn_capture_stub("application/json", r#"{"text":"ok"}"#).await;
+        let learned = worker(&url, ConnectionMode::Http, plain());
+        learned.set_models(vec![aliased()]);
+        let beside_grpc = vec![
+            worker(&url, ConnectionMode::Http, plain()),
+            worker("grpc://worker2:8080", ConnectionMode::Grpc, aliased()),
+        ];
+
+        let mut sent_the_alias = Vec::new();
+        for (case, workers) in [
+            ("a card set before the registration", vec![learned]),
+            ("a gRPC worker of the model", beside_grpc),
+        ] {
+            let router = streaming_router(least_load_policy(), 1024 * 1024, workers);
+            let named = router.worker_registry.resolve_model_alias("model-a-latest");
+            assert_eq!(named.as_deref(), Some("model-a"), "{case}");
+
+            let handed_back = router
+                .route_streaming_request(
+                    streamed_request(&[b"{\"model\":\"model-a-latest\",\"text\":\"hello\"}"]),
+                    "/generate",
+                    false,
+                )
+                .await;
+            if captured.lock().await.take().is_some() || handed_back.is_ok() {
+                sent_the_alias.push(case);
+            }
+        }
+        assert_eq!(sent_the_alias, [""; 0], "the worker was sent the alias of");
     }
 
     fn with_header(mut req: Request<Body>, name: &'static str, value: &str) -> Request<Body> {
