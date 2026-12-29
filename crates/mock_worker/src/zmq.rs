@@ -8078,7 +8078,7 @@ mod tests {
                 "{tag}: after count=1 status"
             );
 
-            // Option A: status + after_tokens (without finish=error) refuses before the engine,
+            // A status with after_tokens (without finish=error) is refused before the engine,
             // carries finished_requests unconditionally, counts under cut_total, and leaves no
             // engine record or cached block.
             let p_cut = mk_prompt(3);
@@ -8102,12 +8102,12 @@ mod tests {
             );
             assert!(
                 !has_record("pf-status-cut"),
-                "{tag}: Option A must not record"
+                "{tag}: status+after_tokens must not record"
             );
             assert_eq!(
                 engine.cached_tokens_for(&p_cut).cached_blocks,
                 0,
-                "{tag}: Option A must not cache"
+                "{tag}: status+after_tokens must not cache"
             );
 
             // finish=error (both alone and winning over an accompanying status) obeys
@@ -8237,8 +8237,8 @@ mod tests {
                 "{tag}: engine never saw aborted stalled prefill"
             );
 
-            // Frontend Abort during stall cancels status, Option A, and finish=error with no
-            // output and no counter increment.
+            // Frontend Abort during stall cancels status, status+after_tokens, and finish=error
+            // with no output and no counter increment.
             for (case, status, after, err, want_stalled) in [
                 ("pf-status-abort", 503u16, None, false, 2u64),
                 ("pf-opt-a-abort", 502, Some(4), false, 3),
