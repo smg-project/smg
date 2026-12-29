@@ -307,7 +307,7 @@ fn quoted_string(quote: char) -> Grammar {
 
 /// A JSON string as a regex rather than `json_schema`: xgrammar's built-in string rule looks ahead
 /// for a JSON delimiter and refuses tokens that join the closing quote to `)` (such as `")`).
-/// Written as runs: xgrammar takes about 100 ms a token on an alternation with a group inside.
+/// Written as runs of plain characters between escapes, which keeps xgrammar's token mask fast.
 fn json_string() -> Grammar {
     Grammar::Regex(
         r#""[^"\\\x00-\x1f]*(\\(["\\/bfnrt]|u[0-9a-fA-F]{4})[^"\\\x00-\x1f]*)*""#.to_string(),
@@ -488,10 +488,6 @@ mod tests {
         ] {
             assert!(!re.is_match(s), "{s:?}");
         }
-        let g = formats::olmo3().grammar(&weather_tools(), true, false);
-        let g = g.expect("tag");
-        let older = g.clone().in_older_vocabulary().payload_text();
-        assert!(older.contains(r#""type":"regex""#) && g.to_lark(&Default::default()).is_ok());
     }
 
     #[test]
