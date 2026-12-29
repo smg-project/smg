@@ -1929,7 +1929,7 @@ async fn an_early_check_and_a_sweep_due_together_behind_a_reload_give_one_turn()
     let ready = |name, model| {
         slot_tests::ready(&store, &objects, name, model, Role::Single, WireModes::HTTP)
     };
-    let (worker, _) = (ready("w0", "m"), ready("w1", "other"));
+    let (worker, idle) = (ready("w0", "m"), ready("w1", "other"));
     let holding = |generation| {
         let spec = slot_tests::holding_requests(generation);
         store.apply(spec).expect("apply holding spec");
@@ -1955,7 +1955,10 @@ async fn an_early_check_and_a_sweep_due_together_behind_a_reload_give_one_turn()
     assert_eq!(turns.take().len(), 1, "no request has asked the list");
     let now = tokio::time::Instant::now().into_std();
     let other = decide_held_for("other", (&store, &objects), (A, TERM), (3, None), now);
-    assert!(!matches!(other, Decision::Queue(_)), "its worker is idle");
+    let picked = other
+        .pick()
+        .and_then(|pick| pick.targets.first().map(|target| target.id));
+    assert_eq!(picked, Some(idle), "over the list that joined");
     tokio::time::sleep(900 * MS).await;
     assert_eq!(turns.take().len(), 0, "another model's list gives none");
 
