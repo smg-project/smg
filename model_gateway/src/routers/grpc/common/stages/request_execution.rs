@@ -68,7 +68,7 @@ use crate::{
             sequential_pd::{execute_sequential_pd, DecodeBehindPrefill, SequentialPlan},
             utils::{
                 account_pd_side_failure,
-                isolation::sanitized,
+                isolation::unfinished,
                 stream_failure::UpstreamClass,
                 tonic_ext::{is_receive_bound_refusal, LogStatus, TonicResultExt, TonicStatusExt},
             },
@@ -1253,14 +1253,16 @@ pub(super) fn launch_encode_dispatch(
     let outcomes = sends.map(|join_res| match join_res {
         Ok(outcome) => outcome,
         Err(join_err) => {
-            let message = join_err.to_string();
-            let logged = sanitized(&message);
+            let logged = unfinished(&join_err);
             error!(
                 function = "execute_epd_dispatch",
-                error = %logged,
-                "Encode dispatch task panicked after EPD dispatch"
+                error = logged,
+                "Encode dispatch task did not finish after EPD dispatch"
             );
-            Err(EncodeDispatchFailure::Quoting { message, logged })
+            Err(EncodeDispatchFailure::Quoting {
+                message: join_err.to_string(),
+                logged: logged.to_string(),
+            })
         }
     });
     let (failed_tx, failed_rx) = watch::channel(None);

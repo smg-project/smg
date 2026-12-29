@@ -12,7 +12,7 @@ use crate::routers::{
     grpc::{
         context::{EncodeOutputs, RequestContext},
         multimodal::{self, MediaContext, MediaPlan, MultimodalIntermediate},
-        utils::{self, isolation::sanitized},
+        utils,
     },
 };
 
@@ -173,8 +173,7 @@ pub(crate) async fn prepare_rendered_prompt(
                         warn!(function = stage, code, "Multimodal processing failed");
                         return Err(utils::reported(response));
                     }
-                    let own = multimodal::media_verdict(&e).is_none();
-                    let error = own.then(|| sanitized(&format!("{e:#}")));
+                    let error = multimodal::loggable_failure(&e);
                     error!(
                         function = stage,
                         code, error, "Multimodal processing failed"

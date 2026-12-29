@@ -37,7 +37,7 @@ use tokio_util::task::AbortOnDropHandle;
 use tracing::{debug, error, warn};
 
 use super::{
-    isolation::sanitized,
+    isolation::unfinished,
     prepared_tools::{prepare_tools_with_calls, ForcedCalls},
 };
 use crate::{
@@ -431,9 +431,13 @@ where
 const POOL_JOB_PANICKED: &str = "tokenizer task failed: the job panicked";
 
 /// The error of a job on the blocking pool that panicked: the fixed
-/// [`POOL_JOB_PANICKED`], with `failed` on one ERROR line.
+/// [`POOL_JOB_PANICKED`], with one ERROR line and `failed` at DEBUG.
 fn panicked_on_pool(failed: &tokio::task::JoinError) -> &'static str {
-    error!(error = %sanitized(&failed.to_string()), "A job on the blocking pool panicked");
+    error!(
+        error = unfinished(failed),
+        "A job on the blocking pool panicked"
+    );
+    debug!(error = %failed, "Blocking pool panic text");
     POOL_JOB_PANICKED
 }
 

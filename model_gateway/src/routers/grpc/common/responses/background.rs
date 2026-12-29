@@ -31,7 +31,7 @@ use crate::routers::{
         sse::{sse_channel, SseSender},
     },
     error,
-    grpc::utils::isolation::{panic_message, sanitized},
+    grpc::utils::isolation::panic_message,
 };
 
 async fn under_context<F: Future>(
@@ -728,7 +728,8 @@ async fn drive_watching<F>(
             }
             Err(panic) => {
                 let message = panic_message(panic.as_ref());
-                warn!(response_id = %id, panic = %sanitized(&message), "Background response task panicked");
+                warn!(response_id = %id, "Background response task panicked");
+                debug!(response_id = %id, panic = %message, "Background response panic text");
                 let error = json!({
                     "code": "server_error",
                     "message": format!("The response's task panicked: {message}"),

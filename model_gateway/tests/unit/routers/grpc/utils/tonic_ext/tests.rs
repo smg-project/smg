@@ -553,3 +553,29 @@ fn a_connections_own_failure_keeps_its_words_in_the_log() {
         .to_string()
         .contains("my private prompt"));
 }
+
+#[test]
+fn a_worker_cannot_pass_its_text_off_as_the_gateways() {
+    let words = "my private prompt";
+    let marked = |code, key: &'static str| {
+        let mut status = tonic::Status::new(code, words);
+        status.metadata_mut().insert(key, "1".parse().unwrap());
+        status
+    };
+    let own = smg_grpc_client::RequestDeadline::after(std::time::Duration::from_secs(1)).status();
+    assert!(LogStatus(&own)
+        .to_string()
+        .ends_with(": the request timeout passed"));
+    for forged in [
+        marked(Code::DeadlineExceeded, "smg-request-timeout"),
+        marked(Code::Unavailable, "smg-zmq-own-report"),
+        tonic::Status::out_of_range(format!(
+            "Error, decoded message length too large: found 9 bytes, the limit is: 4 bytes {words}"
+        )),
+    ] {
+        assert!(
+            !LogStatus(&forged).to_string().contains(words),
+            "{forged:?}"
+        );
+    }
+}

@@ -271,6 +271,7 @@ impl TonicStatusExt for tonic::Status {
 
 /// A status for a log line above DEBUG. An engine's message may quote the request, so only its length
 /// shows; the words of a failure of the connection, which carries a source, or of this gateway stay.
+/// A worker can send the request timeout's mark and tonic's size words, so neither lets text through.
 pub(crate) struct LogStatus<'a>(pub(crate) &'a tonic::Status);
 
 impl fmt::Display for LogStatus<'_> {
@@ -278,16 +279,29 @@ impl fmt::Display for LogStatus<'_> {
         let Self(status) = self;
         let is_local = status.source().is_some()
             || is_own_report(status)
-            || is_request_timeout(status)
-            || (is_receive_bound_refusal(status) && status.message().starts_with("Error, decoded"))
+            || is_tonics_size_refusal(status.message())
             || is_the_engines_own_report(status);
         write!(f, "{:?} ({})", status.code(), status.error_reason())?;
-        if is_local {
+        if is_request_timeout(status) {
+            write!(f, ": the request timeout passed")
+        } else if is_local {
             write!(f, ": {}", status.message())
         } else {
             write!(f, ", message of {} bytes", status.message().len())
         }
     }
+}
+
+/// Tonic 0.14's whole sentence, digits aside (see [`is_receive_bound_refusal`]).
+fn is_tonics_size_refusal(message: &str) -> bool {
+    message
+        .split(|c: char| c.is_ascii_digit())
+        .filter(|part| !part.is_empty())
+        .eq([
+            "Error, decoded message length too large: found ",
+            " bytes, the limit is: ",
+            " bytes",
+        ])
 }
 
 pub(crate) fn is_the_engines_own_report(status: &tonic::Status) -> bool {

@@ -378,13 +378,14 @@ fn shown(text: &str) -> &str {
 
 fn stored_item_as_input(item: &Value) -> Option<ResponseInputOutputItem> {
     ResponseInputOutputItem::deserialize(item)
-        .map_err(|_| {
+        .map_err(|e| {
             warn!(
                 item_id = item["id"].as_str().map(shown),
                 item_type = item["type"].as_str().map(shown),
+                error_kind = serde_error_kind(&e),
                 "Failed to deserialize stored item"
             );
-            debug!(%item, "Stored item that does not deserialize");
+            debug!(error = %e, %item, "Stored item that does not deserialize");
         })
         .ok()
 }
