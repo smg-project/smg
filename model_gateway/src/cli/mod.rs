@@ -2126,7 +2126,7 @@ struct IntegrationArgs {
     /// comma-separated. Each entry is dialed under its retry backoff until it
     /// answers live or a live member is held there, even while other members
     /// are live; with no live member, all entries are dialed in turn. On
-    /// Kubernetes `--router-selector` finds the members instead. A host is looked up at each dial.
+    /// Kubernetes `--router-selector` finds the members instead. A host is looked up again and again.
     #[arg(long, num_args = 0.., value_delimiter = ',')]
     mesh_peer_urls: Vec<String>,
 
@@ -3262,7 +3262,17 @@ mod tests {
             .expect("the mesh is on");
         assert_eq!(mesh.init_peers, ["10.0.0.2:39527".parse().unwrap()]);
 
-        for bad in [
+        let label = "a".repeat(63);
+        let long = [label.as_str(); 4].join(".");
+        for good in [
+            "smg_1.smg.:39527",
+            &format!("{label}:39527"),
+            &format!("{}:39527", &long[..253]),
+        ] {
+            let built = args(good).build_mesh_server_config();
+            assert!(built.is_ok(), "{good}: {:?}", built.err());
+        }
+        let bad = [
             "smg-1",
             "smg-1:0",
             "smg-1:99999",
@@ -3270,14 +3280,23 @@ mod tests {
             "http://smg-1:39527",
             "10.0.0.256:39527",
             "fd00::1:39527",
-        ] {
-            let refused = args(bad).build_mesh_server_config().err();
-            let text = refused.map(|e| e.to_string()).unwrap_or_default();
-            assert!(
-                text.contains("mesh_peer_urls") && text.contains(bad),
-                "{bad}: {text}"
-            );
-        }
+            "127.0.0.1:0",
+            "[::1]:0",
+            "smg%2D1:39527",
+            "\u{ff53}mg-1:39527",
+            "smg..svc:39527",
+            &format!("a{label}:39527"),
+            &format!("{}:39527", &long[..254]),
+        ];
+        let accepted: Vec<&str> = bad
+            .into_iter()
+            .filter(|bad| {
+                let refused = args(bad).build_mesh_server_config().err();
+                let text = refused.map(|e| e.to_string()).unwrap_or_default();
+                !(text.contains("mesh_peer_urls") && text.contains(bad))
+            })
+            .collect();
+        assert_eq!(accepted, Vec::<&str>::new(), "accepted, or not named");
     }
 
     /// The peer URLs may stand as separate values or as one comma-separated

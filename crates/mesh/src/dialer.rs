@@ -20,7 +20,7 @@ use crate::{
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// Bounds the wait for response headers, excluding later stream frames.
 /// Connection setup has its own timeout. Queueing behind calls to the same address is unbounded.
-pub(crate) const RPC_TIMEOUT: Duration = Duration::from_secs(10);
+const RPC_TIMEOUT: Duration = Duration::from_secs(10);
 /// HTTP/2 ping interval and pong timeout, even when idle. If a peer disappears without
 /// closing its socket, two intervals suffice to detect it and the next request redials.
 const KEEP_ALIVE: Duration = Duration::from_secs(5);

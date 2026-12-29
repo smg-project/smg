@@ -55,7 +55,7 @@ pub struct MeshServerHandler {
 
 impl MeshServerHandler {
     /// Whether the gossip loop has sought its peers: the first dial of every
-    /// join peer's socket has ended, answered or failed, or the table holds another
+    /// join peer (a name's lookup too) has ended, answered or failed, or the table holds another
     /// live member. True from the start with no join peer.
     pub fn peers_sought(&self) -> bool {
         self.peers_sought.load(Ordering::Acquire)
@@ -195,8 +195,8 @@ impl MeshServerBuilder {
         }
     }
 
-    /// Adds join peers by `host:port` name. Each dial of one looks its name up and dials the
-    /// addresses that no live member holds.
+    /// Adds join peers by `host:port` name. Each is looked up again and again, and the addresses
+    /// that no live member holds are dialed.
     pub fn with_init_peer_names(mut self, names: Vec<String>) -> Self {
         self.init_peer_names = names;
         self

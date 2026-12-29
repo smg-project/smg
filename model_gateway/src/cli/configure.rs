@@ -289,14 +289,16 @@ impl CliArgs {
             .integrations
             .mesh_peer_urls
             .iter()
-            .filter_map(|url| {
-                crate::config::parse_mesh_peer(url)
-                    .map_err(|reason| ConfigError::InvalidValue {
+            .filter(|url| !crate::config::is_mesh_peer_name(url))
+            .map(|url| {
+                url.parse::<std::net::SocketAddr>()
+                    .ok()
+                    .filter(|peer| peer.port() != 0)
+                    .ok_or_else(|| ConfigError::InvalidValue {
                         field: "mesh_peer_urls".to_string(),
                         value: url.clone(),
-                        reason,
+                        reason: "expected ip:port or host:port".to_string(),
                     })
-                    .transpose()
             })
             .collect::<ConfigResult<Vec<_>>>()?;
 
@@ -1381,7 +1383,7 @@ impl CliArgs {
 
         let mesh_server_config = self.build_mesh_server_config()?;
         let mut mesh_peer_names = self.integrations.mesh_peer_urls.clone();
-        mesh_peer_names.retain(|peer| peer.parse::<std::net::SocketAddr>().is_err());
+        mesh_peer_names.retain(|peer| crate::config::is_mesh_peer_name(peer));
 
         Ok(ServerConfig {
             router_config,

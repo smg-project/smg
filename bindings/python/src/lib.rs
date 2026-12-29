@@ -1017,25 +1017,27 @@ impl Router {
         entries
             .iter()
             .flat_map(|entry| entry.split(','))
-            .filter_map(|url| {
+            .filter(|url| !config::is_mesh_peer_name(url))
+            .map(|url| {
                 if url.trim().is_empty() {
-                    return Some(Err(String::from(
+                    return Err(String::from(
                         "Invalid mesh peer URL '': an entry of mesh_peer_urls is empty; \
                          every entry is an ip:port or a host:port",
-                    )));
+                    ));
                 }
-                config::parse_mesh_peer(url)
-                    .map_err(|e| format!("Invalid mesh peer URL '{url}': {e}"))
-                    .transpose()
+                let peer = url.parse::<std::net::SocketAddr>().ok();
+                peer.filter(|peer| peer.port() != 0).ok_or_else(|| {
+                    format!("Invalid mesh peer URL '{url}': expected ip:port or host:port")
+                })
             })
             .collect()
     }
 
-    /// The others, each a `host:port`; `parse_mesh_peer_urls` checks them.
+    /// The other join peers, each a `host:port`.
     fn mesh_peer_names(entries: &[String]) -> Vec<String> {
         let urls = entries.iter().flat_map(|entry| entry.split(','));
-        let is_name = |url: &&str| url.parse::<std::net::SocketAddr>().is_err();
-        urls.filter(is_name).map(str::to_owned).collect()
+        let names = urls.filter(|url| config::is_mesh_peer_name(url));
+        names.map(str::to_owned).collect()
     }
 
     fn parse_mesh_socket_addr(

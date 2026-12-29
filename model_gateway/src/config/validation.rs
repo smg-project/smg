@@ -318,17 +318,20 @@ pub fn bind_socket_addr(host: &str, port: u16) -> Result<SocketAddr, String> {
     parse_bind_host(host).map(|ip| SocketAddr::new(ip, port))
 }
 
-/// The socket address of a `--mesh-peer-urls` entry, or `None` for one that names its host.
-pub fn parse_mesh_peer(entry: &str) -> Result<Option<SocketAddr>, String> {
-    if let Ok(address) = entry.parse() {
-        return Ok(Some(address));
-    }
-    entry
-        .rsplit_once(':')
-        .filter(|(host, _)| matches!(url::Host::parse(host), Ok(url::Host::Domain(_))))
-        .filter(|(_, port)| port.parse::<u16>().is_ok_and(|port| port != 0))
-        .map(|_| None)
-        .ok_or_else(|| "expected ip:port or host:port".to_owned())
+/// Whether a `--mesh-peer-urls` entry is a `host:port` that a resolver takes; any other has to be
+/// an `ip:port`. A host whose last label is a number is an IP address.
+pub fn is_mesh_peer_name(entry: &str) -> bool {
+    let (host, port) = entry.rsplit_once(':').unwrap_or_default();
+    let host = host.strip_suffix('.').unwrap_or(host);
+    let is_label = |label: &str| {
+        let taken = |b: u8| b.is_ascii_alphanumeric() || b"-_".contains(&b);
+        (1..=63).contains(&label.len()) && label.bytes().all(taken)
+    };
+    let last = host.rsplit('.').next().unwrap_or_default();
+    port.parse::<u16>().is_ok_and(|port| port != 0)
+        && host.len() <= 253
+        && host.split('.').all(is_label)
+        && !last.bytes().all(|b| b.is_ascii_digit())
 }
 
 pub(crate) fn parse_listen_ip(value: &str) -> Result<IpAddr, String> {
