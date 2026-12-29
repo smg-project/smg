@@ -2324,6 +2324,60 @@ fn a_byte_batch_takes_the_tensor_storage_a_sent_request_returned() {
     );
 }
 
+#[test]
+fn deepseek_v41_bf16_wire_pools_resize_and_skips_padded_canvas() {
+    use image::{DynamicImage, Rgb, RgbImage};
+    use llm_multimodal::{
+        buffer_pool,
+        encoder_inputs::EncoderDtype,
+        vision::{DeepseekV41Processor, VisionPreProcessor},
+    };
+
+    let _window = window();
+    assert_eq!(
+        configure_parallelism(Parallelism::Inline),
+        Ok(()),
+        "the pins count the calling thread alone: this test must own the process's mode"
+    );
+    let processor = DeepseekV41Processor::new();
+    let image = DynamicImage::ImageRgb8(RgbImage::from_fn(1920, 1080, |x, y| {
+        Rgb([(x % 251) as u8, (y % 241) as u8, ((x + y) % 239) as u8])
+    }));
+    let _ = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
+    let run_once = || -> usize {
+        let out = processor
+            .preprocess_wire(&[&image], EncoderDtype::BFloat16)
+            .unwrap()
+            .unwrap();
+        let bytes = out
+            .encoder_input
+            .into_bytes_as(EncoderDtype::BFloat16)
+            .unwrap();
+        let len = bytes.len();
+        buffer_pool::recycle(bytes);
+        len
+    };
+    let wire_bytes = run_once();
+    let (warm_wire_bytes, count) = counted(run_once);
+    assert_eq!(warm_wire_bytes, wire_bytes);
+    let _ = &count;
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx2") {
+        assert_eq!(count.large, 0, "warm 1080p bf16 large allocs: {count:?}");
+        assert!(count.bytes < 512 * 1024, "warm 1080p bf16 bytes: {count:?}");
+    }
+    let reclaimed = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
+    assert!(
+        reclaimed >= wire_bytes,
+        "idle trims must reclaim warm buffers ({reclaimed} < {wire_bytes})"
+    );
+    assert!(
+        reclaimed <= buffer_pool::BOUND,
+        "warm pool retention above bound: {reclaimed}"
+    );
+    assert_eq!(buffer_pool::trim_if_quiet(), 0);
+}
+
 /// One image's byte tensor holds exactly its length, whatever the byte pool holds: a
 /// cache that charges an entry its length can keep it. With storage of its class idle
 /// in the pool and with none, the call allocates the same: the tensor itself, at its
@@ -2880,6 +2934,87 @@ fn a_refused_glm53_flash_band_scratch_is_reserve_refused() {
             "{dtype}"
         );
     }
+}
+
+#[test]
+fn a_refused_muse_spark_patch_planes_scratch_is_reserve_refused() {
+    use common::counting_alloc::{record, recorded, refuse};
+
+    let _window = window();
+    assert_eq!(
+        configure_parallelism(Parallelism::Inline),
+        Ok(()),
+        "the pins count the calling thread alone: this test must own the process's mode"
+    );
+    let config = serde_json::json!({ "model_type": "muse_spark" });
+    let metadata = ModelMetadata {
+        model_id: "muse-spark",
+        tokenizer: &NoTokenizer,
+        config: &config,
+    };
+    let registry = ModelRegistry::new();
+    let spec = registry.lookup(&metadata).expect("the muse_spark spec");
+    let large_patch = PreProcessorConfig::from_json(
+        r#"{"do_resize":false,"patch_size":512,"merge_size":1,"temporal_patch_size":1,"max_image_tokens":16}"#,
+    )
+    .unwrap();
+    let processor = spec
+        .vision_processor(&config, &large_patch, Modality::Image)
+        .expect("the muse_spark processor");
+    let image = DynamicImage::ImageRgb8(RgbImage::from_fn(512, 512, |x, y| {
+        image::Rgb([x as u8, y as u8, (x ^ y) as u8])
+    }));
+    let scratch = 3 * 512 * 512;
+    let two_pass = processor.preprocess(&[&image]).unwrap().encoder_input;
+
+    let _ = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
+    let recording = record();
+    drop(processor.preprocess_wire(&[&image], EncoderDtype::BFloat16));
+    drop(recording);
+    let (sizes, seen) = recorded();
+    assert!(seen <= sizes.len(), "{seen} large requests");
+    assert_eq!(
+        sizes.iter().filter(|&&size| size == scratch).count(),
+        1,
+        "the scratch is the call's one request of its size: {sizes:?}"
+    );
+
+    let _ = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
+    let u8_cap = buffer_pool::allocation_capacity(scratch);
+    let u8_refusal = refuse(u8_cap);
+    let two_pass_err = processor.preprocess(&[&image]);
+    drop(u8_refusal);
+    assert!(
+        matches!(two_pass_err, Err(TransformError::ReserveRefused(_))),
+        "two-pass refusal must be ReserveRefused, got {:?}",
+        two_pass_err.map(drop)
+    );
+
+    let _ = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
+    let refusal = refuse(scratch);
+    let answer = processor.preprocess_wire(&[&image], EncoderDtype::BFloat16);
+    drop(refusal);
+    assert!(
+        matches!(
+            &answer,
+            Some(Err(TransformError::ReserveRefused(reason))) if reason.contains("planes")
+        ),
+        "refused scratch must return ReserveRefused mentioning planes: {:?}",
+        answer.map(|answer| answer.map(drop))
+    );
+
+    let _ = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
+    let wire = processor
+        .preprocess_wire(&[&image], EncoderDtype::BFloat16)
+        .expect("bfloat16 wire must return Some")
+        .unwrap()
+        .encoder_input
+        .into_bytes_as(EncoderDtype::BFloat16)
+        .unwrap();
+    assert!(
+        wire == two_pass.into_bytes_as(EncoderDtype::BFloat16).unwrap(),
+        "bfloat16 wire must match two-pass bytes"
+    );
 }
 
 /// Malformed borrowed GLM-5.3-Flash video frames are refused before any shared resize kernel

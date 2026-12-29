@@ -8,8 +8,6 @@ use smg_grand_central::{
     policies::consistent_hashing::{Head, LentRing},
 };
 
-use super::prefix_hash::PrefixHashPolicy;
-
 const VIRTUAL_NODES_PER_WORKER: usize = 150;
 
 const INLINE_VISITED_WORDS: usize = 8;
@@ -247,15 +245,40 @@ impl HashRing {
     }
 }
 
+/// The ring hashes all 16 lowercase hex digits, including leading zeros.
+#[expect(
+    clippy::expect_used,
+    reason = "sixteen hex digits are ASCII, so the buffer is always a str"
+)]
+#[inline(always)]
+pub(crate) fn ring_key(prefix_hash: u64, buf: &mut [u8; 16]) -> &str {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    for (i, byte) in buf.iter_mut().enumerate() {
+        *byte = DIGITS[((prefix_hash >> (60 - 4 * i)) & 0xf) as usize];
+    }
+    std::str::from_utf8(buf).expect("hex digits are ASCII")
+}
+
+/// Grand Central's `LentRing::head_position` must agree with the `prefix_hash` policy's ring lookup.
+pub(crate) fn head_position(head: Head<'_>) -> u64 {
+    let bytes: &[u8] = match head {
+        Head::Tokens(ids) => bytemuck::cast_slice(ids),
+        Head::Text(text) => text.as_bytes(),
+    };
+    let mut buf = [0u8; 16];
+    let key = ring_key(xxhash_rust::xxh3::xxh3_64(bytes), &mut buf);
+    HashRing::hash_position(key)
+}
+
 /// Grand Central borrows the ring without copying. Key positions must match gateway
-/// lookups and prompt heads must match `PrefixHashPolicy::head_position`.
+/// lookups and prompt heads must match `head_position`.
 impl LentRing for HashRing {
     fn position(&self, key: &str) -> u64 {
         Self::hash_position(key)
     }
 
     fn head_position(&self, head: Head<'_>) -> Option<u64> {
-        Some(PrefixHashPolicy::head_position(head))
+        Some(head_position(head))
     }
 
     fn walk(&self, position: u64, take: &mut dyn FnMut(&str) -> bool) {
@@ -280,12 +303,12 @@ impl LentRing for Unfilled {
     }
 
     fn head_position(&self, head: Head<'_>) -> Option<u64> {
-        Some(PrefixHashPolicy::head_position(head))
+        Some(head_position(head))
     }
 
     fn walk(&self, _: u64, _: &mut dyn FnMut(&str) -> bool) {}
 }
 
 #[cfg(test)]
-#[path = "../../tests/unit/policies/hash_ring/tests.rs"]
+#[path = "../../tests/unit/engine_host/hash_ring/tests.rs"]
 mod tests;

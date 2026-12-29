@@ -130,7 +130,8 @@ fn heard(handle: &dyn TreeHandle, text: &str, worker: &str) -> bool {
     heard_for(handle, MODEL, text, worker)
 }
 
-fn page_of(entries: Vec<RepairEntry>) -> TreeRepairPage {
+fn page_of(entries: impl Iterator<Item = AgedRepairEntry>) -> TreeRepairPage {
+    let (entries, idle_secs) = entries.unzip();
     TreeRepairPage {
         session_id: Uuid::nil(),
         model_id: MODEL.to_owned(),
@@ -139,16 +140,19 @@ fn page_of(entries: Vec<RepairEntry>) -> TreeRepairPage {
         entries,
         next_cursor: None,
         is_last: true,
+        idle_secs,
     }
 }
 
 /// A peer's page of `text` alone, which the peer knows of `workers`.
 fn repaired(handle: &dyn TreeHandle, text: &str, workers: &[&str]) -> usize {
     let tenants = workers.iter().map(|&worker| (TenantId::from(worker), 1));
-    handle.apply_repair_page(&page_of(vec![RepairEntry::String {
+    let entry = RepairEntry::String {
         path: text.to_owned(),
         tenants: tenants.collect(),
-    }]))
+    };
+    let aged = (entry, vec![1; workers.len()]);
+    handle.apply_repair_page(&page_of(std::iter::once(aged)))
 }
 
 /// A peer sent `text` to `worker`, and a repair brought its text.
@@ -160,7 +164,7 @@ fn learns(handle: &dyn TreeHandle, text: &str, worker: &str) {
 /// All that `peer` answers a repair with.
 fn whole(peer: &dyn TreeHandle) -> TreeRepairPage {
     let stream = peer.open_repair_stream(MODEL, TreeKind::String);
-    page_of(stream.expect("a tree").collect())
+    page_of(stream.expect("a tree"))
 }
 
 async fn until(what: &str, mut holds: impl FnMut() -> bool) {
@@ -384,6 +388,32 @@ async fn a_prompt_of_no_use_to_this_gateway_asks_for_no_repair() {
         let stream = handle.open_repair_stream(MODEL, TreeKind::String);
         assert!(stream.is_none(), "{name}");
     }
+}
+
+/// A peer under the classic policies ages the prompt from there.
+#[tokio::test]
+async fn an_answer_tells_how_long_each_prompt_was_idle() {
+    let context = gateway(cache_aware(), true).await;
+    let handle = handle_of(&context);
+    let trees = context.policy_registry.lent_trees().expect("lent trees");
+    let (clock, tree) = trees.dated_text_tree(MODEL).expect("a tree");
+    let old = clock.stamp(StampKind::String, 3_600, Instant::now());
+    let text = "an old prompt";
+    tree.insert_text_with_hash_unless_named(text, HELD, kv_index::hash_node_path(text), Some(old));
+    send(&context, "a prompt of now");
+    let page = whole(&*handle);
+    let idle = |text: &str| {
+        let is =
+            |entry: &RepairEntry| matches!(entry, RepairEntry::String { path, .. } if path == text);
+        let at = page.entries.iter().position(is).expect("an entry");
+        page.idle_secs[at].clone()
+    };
+    assert!(
+        matches!(idle(text)[..], [3_600..=3_630]),
+        "{:?}",
+        idle(text)
+    );
+    assert!(matches!(idle("a prompt of now")[..], [0..=30]));
 }
 
 /// The trees stand behind such a reload, and no decision reads them.

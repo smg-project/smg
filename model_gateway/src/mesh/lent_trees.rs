@@ -3,8 +3,10 @@
 use std::{
     panic::{catch_unwind, AssertUnwindSafe},
     sync::{Arc, Once},
+    time::Instant,
 };
 
+use kv_index::StampKind;
 use smg_grand_central::{
     document::PolicySpec,
     engine::{InProcess, Phase},
@@ -16,7 +18,9 @@ use smg_worker::{
 };
 use tracing::{error, warn};
 
-use super::adapters::tree_sync::{RepairEntry, TreeDelta, TreeRepairPage, TreeSyncAdapter};
+use super::adapters::tree_sync::{
+    AgedRepairEntry, RepairEntry, TreeDelta, TreeRepairPage, TreeSyncAdapter,
+};
 use crate::{
     policies::{LentTrees, PolicyRegistry, TreeHandle, TreeKind},
     routers::common::snapshot::WorkerRegistry,
@@ -141,15 +145,18 @@ impl TreeHandle for LentTreeHandle {
         &self,
         model_id: &str,
         tree_kind: TreeKind,
-    ) -> Option<Box<dyn Iterator<Item = RepairEntry> + Send>> {
+    ) -> Option<Box<dyn Iterator<Item = AgedRepairEntry> + Send>> {
         let served = self.workers.generation(model_id);
         let mut workers = served.members().iter();
         if tree_kind != TreeKind::String || !workers.any(|w| self.reads(w.as_ref(), model_id)) {
             return None;
         }
-        let entries = self.trees.text_tree(model_id)?.iter_entries();
-        Some(Box::new(entries.map(|(path, tenants)| {
-            RepairEntry::String { path, tenants }
+        let (clock, tree) = self.trees.dated_text_tree(model_id)?;
+        Some(Box::new(tree.iter_entries().map(move |(path, tenants)| {
+            let now = Instant::now();
+            let age = |(_, stamp): &(_, u64)| clock.idle_secs(StampKind::String, *stamp, now);
+            let idle = tenants.iter().map(age).collect();
+            (RepairEntry::String { path, tenants }, idle)
         })))
     }
 

@@ -45,6 +45,7 @@ use crate::{
 
 mod admission;
 mod canary;
+mod copies;
 #[cfg(feature = "in-process")]
 mod load_limits;
 mod overload;
@@ -291,7 +292,7 @@ fn check_index(index: &BTreeMap<String, IndexSpec>, view: &ViewSpec) -> Result<(
             });
         }
         let counts = [
-            ("ttl_s", u64::from(spec.ttl_s)),
+            ("ttl_s", u64::from(spec.ttl_seconds())),
             ("max_size", spec.max_size),
             ("sweep_s", u64::from(spec.sweep_s)),
         ];
@@ -1757,6 +1758,7 @@ impl PolicySpec {
         if let Some((model, _)) = reads.filter(|_| !catalog.names_peers()) {
             deferred.note(format!("index.{model}.peer_reads"), "naming a peer");
         }
+        copies::check_shadows(self, catalog.sends_copies(), &mut deferred)?;
         let mut depth = HashDepths::default();
         let mut needs = Needs::default();
         let mut build = Engine::builder(catalog.own);
@@ -1781,13 +1783,14 @@ impl PolicySpec {
         let mut plain = Vec::new();
         let mut reached = matches_requests.then(|| Reached::by(&self.bindings));
         let (mut ring_ahead, mut lone_ahead) = (false, false);
-        // Override variants displace a binding's profile after the base document checked its
-        // sent timing.
+        // Override variants displace a binding's profile, and the copies' document leaves the
+        // admissions out, after the base document checked the sent timing.
         let override_at = match &purpose {
             BuildFor::Override(at) => Some(*at),
             _ => None,
         };
         let overriding = override_at.is_some();
+        let sent_checked = overriding || self.for_copies;
         for (name, profile) in &self.profiles {
             let (built, by_key, asked, sizes_sends) = check_profile(
                 name,
@@ -1795,7 +1798,7 @@ impl PolicySpec {
                 &self.view,
                 from,
                 &mut depth,
-                overriding || load_limit_reads_sent(self, name),
+                sent_checked || load_limit_reads_sent(self, name),
                 |settings| build.sent_under(settings),
             )?;
             let within = accounting_of(profile);

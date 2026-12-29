@@ -37,7 +37,7 @@ use smg_worker::metrics::{
 
 use crate::{
     config::{ConfigError, ConfigResult},
-    policies::selection_tag::PickClass,
+    observability::selection_tag::PickClass,
     routers::{common::placement, grpc::regular::symphony::telemetry as symphony_telemetry},
 };
 

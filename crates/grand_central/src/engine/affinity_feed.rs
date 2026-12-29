@@ -43,14 +43,16 @@ impl<'a, T: Copy> Walk<'a, T> {
 }
 
 #[derive(Debug)]
-pub(crate) struct NamedWalk<'a>(Walk<'a, AffinityHolder>);
+pub(crate) struct NamedWalk<'a>(Walk<'a, AffinityHolder>, bool);
 
 impl NamedWalk<'_> {
     #[inline]
     pub(crate) fn entry(&mut self, index: u32) -> AffinityFacts {
-        self.0
-            .find(index, |holder| holder.row)
-            .map_or_else(AffinityFacts::default, AffinityHolder::facts)
+        let holder = self.0.find(index, |holder| holder.row);
+        holder.map_or_else(AffinityFacts::default, |holder| AffinityFacts {
+            cut: self.1 & (holder.predicted_blocks > 0),
+            ..holder.facts()
+        })
     }
 
     #[inline]
@@ -141,7 +143,7 @@ impl Reads<'_> {
 impl<'a> AffinityRows<'a> {
     #[inline]
     pub(crate) fn walk(self) -> NamedWalk<'a> {
-        NamedWalk(Walk::new(self.holders))
+        NamedWalk(Walk::new(self.holders), self.cut)
     }
 }
 

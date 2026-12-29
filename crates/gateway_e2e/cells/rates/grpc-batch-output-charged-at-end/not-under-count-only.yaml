@@ -1,0 +1,15 @@
+# The same admission counts its output and refuses nothing.
+apiVersion: smg.policy/v1
+profiles:
+  default:
+    pick: round-robin
+admissions:
+  output:
+    rate_limits:
+      - by: admission
+        output_tokens_per_minute: 40
+        mode: count-only
+bindings:
+  - match: { model: "*" }
+    profile: default
+    admission: output

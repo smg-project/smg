@@ -38,16 +38,20 @@ use super::{
 #[cfg(test)]
 use crate::observability::log_throttle::KeyedLogThrottle;
 use crate::{
+    engine_host::hash_ring::HashRing,
     middleware::{tenant_resolution::AcceptedAt, SHED_RETRY_AFTER_SECS},
-    observability::metrics::{metrics_labels, Metrics},
+    observability::{
+        metrics::{metrics_labels, Metrics},
+        selection_tag,
+    },
     policies::{
-        hash_ring::HashRing, policy_reads_hash_ring, selection_tag, with_prefill_image_prefix,
-        CacheNamespace, LoadBalancingPolicy, PolicyRegistry, PrefillImagePrefix, SelectWorkerInfo,
-        Side, WorkerRole,
+        policy_reads_hash_ring, with_prefill_image_prefix, LoadBalancingPolicy, PolicyRegistry,
+        SelectWorkerInfo, Side,
     },
     routers::{
         common::{
             attempt_ledger::AttemptLedger,
+            cache_namespace::{CacheNamespace, PrefillImagePrefix},
             kv_transfer::is_moriio_worker,
             overload,
             pair_index::{PdPairIndex, PdWire},
@@ -55,7 +59,7 @@ use crate::{
             place_request::seeds,
             placement::{
                 self, CandidateFilter, EngineMiss, PairFailure, PipelinePin, Placed,
-                PlacementFailure, PlacementInputs, RefusalSite,
+                PlacementFailure, PlacementInputs, RefusalSite, WorkerRole,
             },
             prefill_admission::{
                 acquire_prefill, PrefillAcquireError, PrefillAdmission, PrefillAdmissionRejection,
@@ -4675,7 +4679,7 @@ mod tests {
         policy
             .open_repair_stream("test-model", TreeKind::Token)
             .expect("token tree should be initialized")
-            .any(|entry| {
+            .any(|(entry, _)| {
                 matches!(
                     entry,
                     RepairEntry::Token {
@@ -10320,7 +10324,9 @@ mod tests {
     fn an_unavailable_decode_pool_answers_503_not_404() {
         use openai_protocol::worker::WorkerStatus;
 
-        use crate::{policies::WorkerRole, routers::error::extract_error_code_from_response};
+        use crate::routers::{
+            common::placement::WorkerRole, error::extract_error_code_from_response,
+        };
         let model_id = "test-model-decode-down";
         let worker_registry = Arc::new(WorkerRegistry::new());
         register_pd_workers(&worker_registry, model_id, 1);

@@ -15,7 +15,7 @@ use openai_protocol::{
 use serde_json::json;
 
 use super::*;
-use crate::observability::logging::test_support::TestSubscriber;
+use crate::observability::logging::test_support::{every_line, TestSubscriber};
 
 /// The door as these tests ask it: under the profile the request's own model name selects.
 fn validate_chat_template_content_parts(
@@ -3566,6 +3566,19 @@ fn a_prompt_lent_to_the_blocking_pool_is_not_copied() {
     );
 }
 
+#[tokio::test]
+async fn a_pool_jobs_panic_text_is_logged_at_debug_only() {
+    let logs = every_line();
+    let quoting = "begin <= end (4 <= 2) when slicing `my private prompt`";
+    let failed = tokio::task::spawn_blocking(move || std::panic::panic_any(quoting))
+        .await
+        .expect_err("the panic");
+
+    assert_eq!(panicked_on_pool(&failed), POOL_JOB_PANICKED);
+    assert!(logs.contain("A job on the blocking pool panicked"));
+    logs.assert_only_debug_quotes("my private prompt");
+}
+
 /// A failed encode hands the lent text back beside its error; an encode that
 /// panics takes the text with its task: the call answers the one fixed text
 /// of a job that panicked, nothing of the panic's own, and leaves the text
@@ -5899,4 +5912,17 @@ fn a_v4_checkpoint_with_deepseek_v3s_template_renders_with_the_encoder() {
         tool_turn.contains("<tool_result>18C</tool_result>"),
         "{tool_turn:?}"
     );
+}
+
+#[test]
+fn a_prompt_error_is_logged_without_the_requests_text() {
+    let logs = every_line();
+    for error in [
+        PromptError::Refused("bad role: my private prompt".into()),
+        PromptError::Failed("bad value: my private prompt".into()),
+    ] {
+        error.log("test", "Failed to process");
+    }
+    assert!(logs.contain("Failed to process"));
+    logs.assert_only_debug_quotes("my private prompt");
 }

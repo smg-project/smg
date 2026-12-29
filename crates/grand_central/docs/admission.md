@@ -813,6 +813,9 @@ This section is a host's own process.
 - **A request with an item** is shed there with no endpoint, as at any pool with no worker.
   One that waits on a ticket is shed so at its turn: its pair's load limits give that turn, or its longest wait ends it.
 
+- **A load limit of the `single`, `prefill` or `decode` role says nothing between two worker lists.**
+  It writes no warning and shows no row of its gauges until a request brings the next list.
+
 - **Across a pushed spec.**
   A ticket that keeps its place stands on the later spec's load limits.
   Those count no worker until a request asks a list of the model.
@@ -1958,7 +1961,7 @@ Log lines come at an edge, and none at a request:
 - WARN where a load limit's pool counts no worker, and INFO where it counts one again.
   An encoders' load limit with no list that holds a worker gets a WARN of its own: it closes nothing.
 
-- No WARN is written for a non-encoder pool that never counted a worker and lists none.
+- No WARN is written for a non-encoder pool between two worker lists, nor for one that never counted a worker and lists none.
   Where a warned load limit retires with no list naming its model, an INFO line (`is retired`) closes the warning.
 
 - INFO at the close, with the count of requests refused.

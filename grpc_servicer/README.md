@@ -711,7 +711,9 @@ the context less the positions the engine keeps back (none on vLLM, where a
 prompt and an output budget may fill the context; two on TokenSpeed, or its
 speculative draft window when wider; six on SGLang), never the context
 itself. Every request carries its own token ids, so prefix caching never
-hides a prefill, and the engine's prefix cache is flushed at the end. One INFO line per shape
+hides a prefill, and the engine's prefix cache is flushed at the end (over gRPC, SGLang and
+vLLM get up to 5 s to become idle first, for example to finish copies to a host cache). One
+INFO line per shape
 with its time (a chunk remainder's at DEBUG, with an INFO progress line every
 500 remainders and one at their end); readiness (the gRPC health service, so the startup and
 readiness probes) stays NOT_SERVING until the pass ran, and flips SERVING
@@ -866,7 +868,7 @@ A constraint the engine's backend cannot enforce is refused before the engine,
 the same way on every Rust servicer: a JSON-schema feature xgrammar drops
 (`multipleOf`, `uniqueItems`, a string `format` it lacks, ...) wherever
 xgrammar is the backend, whether the schema is a `response_format`'s or inside
-a forced tool call's structural tag; bounds that leave no value (a `minimum`
+a constrained tool call's structural tag; bounds that leave no value (a `minimum`
 above its `maximum`, or at it where one of the two is exclusive, an integer
 range with no whole number in it, `minItems` above `maxItems`; read where
 the converter compiles a schema, not inside a `const`, `enum`, `default` or
@@ -894,16 +896,19 @@ backend the servicer does not know is left to the engine. The refusal is
 `INVALID_ARGUMENT` with the trailer `smg-constraint-refused: worker`, the
 message naming the constraint and why the engine cannot enforce it (for a
 JSON-schema feature xgrammar drops, the keyword and where it stands; for bounds
-that leave no value, the pair with its values and where it stands). Behind
-the servicers a router answers the client a 400 under the code
-`unsupported_constraint` with the servicer's message alone (not
-`start_generation_failed`, nor on a disaggregated pair the side's
-`prefill_worker_failed_to_start`), replays nothing and samples no circuit
-breaker against the worker. It replays nothing on the premise that every
-worker of the kind refuses the request alike. That need not hold in a pool
-that mixes backends for one model: the refusal of whichever worker an attempt
-picks is the client's answer, though another worker of the pool could serve
-the request. Pin one backend across a model's workers where that matters. On
+that leave no value, the pair with its values and where it stands).
+`propertyNames` beside an `additionalProperties` schema is refused only for an
+engine release that may run an xgrammar before 0.2.7: vLLM before 0.31, SGLang
+before 0.5.21, TensorRT-LLM before 1.4.0. Behind the servicers a router answers
+the client a 400 under the code `unsupported_constraint` with the servicer's
+message alone (not `start_generation_failed`, nor on a disaggregated pair the
+side's `prefill_worker_failed_to_start`), replays nothing and samples no
+circuit breaker against the worker. It replays nothing on the premise that
+every worker of the kind refuses the request alike. That need not hold in a
+pool that mixes backends or engine releases for one model: the refusal of
+whichever worker an attempt picks is the client's answer, though another worker
+of the pool could serve the request. Run one backend and one engine
+release across a model's workers where that matters. On
 `/v1/messages` the answer is the request's `invalid_request_error`, whose
 envelope carries no code (it rides in `X-SMG-Error-Code`). A router that
 predates the trailer answers a 400 under the code of whatever failed to start.
@@ -968,11 +973,17 @@ nodes the engine's grammar compiler takes (`GetServerInfo.structural_tag_vocabul
 the `structural_tag_vocabulary` label): `older` when the xgrammar installed
 beside the engine predates the `optional`, `plus`, `star` and `token` nodes
 (0.1.33 is the first release with them) under `xgrammar` or `auto`, read off
-the distribution's metadata at start-up without importing it; absent for a
-current xgrammar or another backend. A router spells such a worker's structural
-tags without `optional`, `plus` and `star`, the same language, instead of a
-compile-time refusal per request; a `token` node stays as derived, so a table
-that writes single-token markers still meets the older compiler's refusal.
+the distribution's metadata at start-up without importing it;
+`xgrammar-0.2.7` from that release on; absent for one in between, for another
+backend, and for a vLLM engine without a tokenizer or with a diffusion model.
+The deprecated Python servicer does not pin xgrammar under `auto`, so it reports
+`xgrammar-0.2.7` under `xgrammar` alone. Under `constrained_decoding:
+requested`, a router sends a strict tool's grammar under `tool_choice: "auto"`
+only to a worker that reports `xgrammar-0.2.7`. It spells an `older` worker's
+structural tags without `optional`, `plus` and `star`, the same language,
+instead of a compile-time refusal per request; a `token` node stays as
+derived, so a table that writes single-token markers still meets the older
+compiler's refusal.
 
 #### CUDA-graph capture cap
 
@@ -1285,8 +1296,9 @@ it judges nothing ahead of the engine.
 The Rust servicer's launcher also writes the `structural_tag_vocabulary` key
 (`older`) when the xgrammar installed beside the engine predates the
 `optional`, `plus`, `star` and `token` structural-tag nodes (0.1.33 is the
-first release with them), under `xgrammar` or a backend not yet resolved; a
-router spells such a worker's structural tags without `optional`, `plus` and
+first release with them), under `xgrammar` or a backend not yet resolved, and
+`xgrammar-0.2.7` from that release on under `xgrammar`; a router spells an `older`
+worker's structural tags without `optional`, `plus` and
 `star` (a `token` node stays as derived).
 
 Both TokenSpeed servicers also report the engine's constrained-decoding policy,
@@ -1426,8 +1438,9 @@ does not know (a plugin of the scheduler's) is left to the engine.
 The Rust servicer's launcher also writes the `structural_tag_vocabulary` key
 (`older`) when the xgrammar installed beside the engine predates the
 `optional`, `plus`, `star` and `token` structural-tag nodes (0.1.33 is the
-first release with them), under `xgrammar` or an unresolved backend; a router
-spells such a worker's structural tags without `optional`, `plus` and `star` (a
+first release with them), under `xgrammar` or an unresolved backend, and
+`xgrammar-0.2.7` from that release on under `xgrammar`; a router spells an `older`
+worker's structural tags without `optional`, `plus` and `star` (a
 `token` node stays as derived).
 
 #### Preloaded LoRA adapters
@@ -1854,7 +1867,8 @@ engine's guided-decoding backend takes
 label): `older` when the xgrammar installed beside the engine predates the
 `optional`, `plus`, `star` and `token` nodes (0.1.33 is the first release with
 them) under `guided_decoding_backend: xgrammar`, read off the distribution's
-metadata at start-up; absent otherwise. A router spells such a worker's
+metadata at start-up; `xgrammar-0.2.7` from that release on; absent otherwise. A router
+spells an `older` worker's
 structural tags without `optional`, `plus` and `star` (a `token` node stays as
 derived). The engine's own servicer does not report the field.
 
