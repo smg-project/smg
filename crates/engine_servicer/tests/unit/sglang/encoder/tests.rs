@@ -241,6 +241,17 @@ impl EncoderHarness {
         tokio::spawn(async move { rt.encode(req, Duration::from_secs(5)).await })
     }
 
+    fn spawn_video(
+        &self,
+        id: &str,
+        items: &[&str],
+        details: &[&str],
+    ) -> tokio::task::JoinHandle<Result<(), Status>> {
+        let req = video_request(id, items, details);
+        let rt = self.runtime.clone();
+        tokio::spawn(async move { rt.encode(req, Duration::from_secs(5)).await })
+    }
+
     fn inflight_len(&self) -> usize {
         self.runtime.pre_decode_cache.lock().unwrap().inflight.len()
     }
@@ -5277,4 +5288,693 @@ async fn singleflight_rejects_resumed_follower_when_unconfirmed_release_drains_r
         ),
         (2, (1, 0), 0)
     );
+}
+
+fn video_request(id: &str, items: &[&str], details: &[&str]) -> EncodeRequest {
+    EncodeRequest {
+        req_id: id.into(),
+        mm_items: items.iter().map(|&u| u.to_owned()).collect(),
+        num_parts: 1,
+        part_idx: 0,
+        prefill_host: "127.0.0.1".into(),
+        embedding_port: vec![],
+        item_options: details
+            .iter()
+            .map(|&d| ep::ImageOption {
+                detail: d.to_owned(),
+            })
+            .collect(),
+        modality: "video".into(),
+    }
+}
+
+fn gated_shm_video_processor(
+    shm_dir: PathBuf,
+    payload: &'static [u8],
+    calls: Arc<AtomicUsize>,
+    fail_first: bool,
+    reserve_bytes: usize,
+) -> (EncoderProcessor, oneshot::Receiver<()>, watch::Sender<bool>) {
+    let (started_tx, started_rx) = oneshot::channel::<()>();
+    let started = Arc::new(Mutex::new(Some(started_tx)));
+    let (release_tx, release_rx) = watch::channel(false);
+    let processor: EncoderProcessor = Arc::new(move |_, items, memory| {
+        let call = calls.fetch_add(1, Ordering::SeqCst);
+        let (started, mut release, shm_dir) =
+            (started.clone(), release_rx.clone(), shm_dir.clone());
+        Box::pin(async move {
+            if reserve_bytes > 0 {
+                memory.reserve(reserve_bytes)?;
+            }
+            if call == 0 {
+                if let Some(tx) = started.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                let _ = release.wait_for(|&go| go).await;
+                if fail_first {
+                    return Err(Status::internal("transient video decode error"));
+                }
+            }
+            let name = format!("smg-epd-vid-{call}.bin");
+            let path = shm_dir.join(&name);
+            std::fs::write(&path, payload).unwrap();
+            let n = items.len();
+            Ok(EncoderArtifact {
+                payload: EncoderPayload::Compact {
+                    batches: vec![NativeBatchMeta {
+                        pixel_dtype: "bfloat16".into(),
+                        pixel_shape: vec![4 * n as u32, 1],
+                        pixel_offset: 0,
+                        pixel_nbytes: payload.len(),
+                        grid_thw: vec![[2, 2, 2]; n],
+                        placeholder_lengths: vec![8; n],
+                        second_per_grid_ts: None,
+                        second_per_grid_shape: Vec::new(),
+                        video_timestamps: Some(vec![Some(vec![0.0, 1.0]); n]),
+                        item_hashes: items
+                            .iter()
+                            .map(|i| blake3::hash(i.url.as_bytes()).to_hex().to_string())
+                            .collect(),
+                    }],
+                    shm_name: Some(name),
+                    shm_nbytes: payload.len(),
+                    shm_guard: Some(ShmGuard::new(path)),
+                    inline_pixels: None,
+                },
+                embedding_tokens: 8 * n as u64,
+            })
+        })
+    });
+    (processor, started_rx, release_tx)
+}
+
+async fn start_gated_video(
+    cfg: EncoderConfig,
+    payload: &'static [u8],
+    fail_first: bool,
+    reserve_bytes: usize,
+) -> (
+    tempfile::TempDir,
+    Arc<AtomicUsize>,
+    EncoderHarness,
+    oneshot::Receiver<()>,
+    watch::Sender<bool>,
+) {
+    let shm_dir = tempfile::tempdir().unwrap();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let (processor, started_rx, release_tx) = gated_shm_video_processor(
+        shm_dir.path().to_path_buf(),
+        payload,
+        calls.clone(),
+        fail_first,
+        reserve_bytes,
+    );
+    let harness = EncoderHarness::start_ready(cfg, processor).await;
+    (shm_dir, calls, harness, started_rx, release_tx)
+}
+
+#[tokio::test]
+async fn video_singleflight_coalesces_concurrent_storm_via_hardlinked_shm_with_zero_leaks() {
+    use std::os::unix::fs::MetadataExt;
+
+    let payload = b"ephemeral-video-tensor-bytes-v1";
+    for tp_size in [1, 2] {
+        let mut cfg = test_config();
+        (cfg.max_active, cfg.execution_capacity, cfg.max_cpu) = (16, 8, 4);
+        cfg.capabilities.tp_size = tp_size;
+        cfg.item_cache_bytes = Some(0);
+        cfg.max_cpu_work_bytes = Some(128);
+        let (shm_dir, calls, mut h, started_rx, release_tx) =
+            start_gated_video(cfg, payload, false, 64).await;
+
+        let vid = "data:video/mp4;base64,AAAA";
+        let leader = h.spawn_video("vid-0", &[vid], &[]);
+        tokio::time::timeout(Duration::from_secs(2), started_rx)
+            .await
+            .expect("video leader must enter gated processor")
+            .unwrap();
+        let followers: Vec<_> = (1..8)
+            .map(|i| h.spawn_video(&format!("vid-{i}"), &[vid], &[]))
+            .collect();
+        h.wait_for(|| h.runtime.loads() == (1, 7)).await;
+        assert_eq!(
+            (h.runtime.loads(), calls.load(Ordering::SeqCst)),
+            ((1, 7), 1)
+        );
+
+        release_tx.send_replace(true);
+        let mut cmds = Vec::with_capacity(8);
+        let mut seen_names = HashSet::new();
+        let mut shared_ino = None;
+        for _ in 0..8 {
+            let cmd = h.recv().await;
+            assert_eq!(
+                (&cmd["modality"], &cmd["artifact_v2"]["kind"]),
+                (&json!("video"), &json!("compact"))
+            );
+            let name = cmd["artifact_v2"]["shm_name"].as_str().unwrap().to_owned();
+            let rest = name
+                .strip_prefix("smg-epd-")
+                .expect("shared video SHM must carry smg-epd- prefix");
+            let parsed_pid = rest
+                .split('-')
+                .next()
+                .and_then(|token| token.parse::<u32>().ok());
+            assert_eq!(
+                parsed_pid,
+                Some(std::process::id()),
+                "tp={tp_size}: shared video SHM must expose PID for orphan sweeper (got {name})"
+            );
+            assert!(
+                name.contains("-sf-"),
+                "tp={tp_size}: shared video SHM must carry -sf- tag (got {name})"
+            );
+            assert!(
+                seen_names.insert(name.clone()),
+                "each request needs its own hardlink"
+            );
+            let path = shm_dir.path().join(&name);
+            let ino = std::fs::metadata(&path)
+                .expect("hardlinked SHM path must exist")
+                .ino();
+            if let Some(expected) = shared_ino {
+                assert_eq!(ino, expected, "all hardlinks must share one tmpfs inode");
+            } else {
+                shared_ino = Some(ino);
+            }
+            assert_eq!(std::fs::read(&path).unwrap(), payload);
+            cmds.push((cmd, path));
+        }
+        assert_eq!(
+            h.runtime.cpu_budget.used.load(Ordering::Acquire),
+            64,
+            "shared video artifact must charge physical CPU budget once across all 8 requests"
+        );
+        assert!(h.runtime.video_inflight.lock().unwrap().entries.is_empty());
+        assert!(h
+            .runtime
+            .pre_decode_cache
+            .lock()
+            .unwrap()
+            .by_source
+            .is_empty());
+
+        std::fs::remove_file(&cmds[0].1).unwrap();
+        assert_eq!(
+            std::fs::read(&cmds[1].1).unwrap(),
+            payload,
+            "unlinking leader link must leave follower hardlinks intact"
+        );
+        for (cmd, _) in &cmds {
+            h.reply_released(cmd, None).await;
+        }
+        leader.await.unwrap().expect("video leader must succeed");
+        for task in followers {
+            task.await.unwrap().expect("video follower must succeed");
+        }
+        assert_eq!(
+            (
+                calls.load(Ordering::SeqCst),
+                h.runtime.loads(),
+                h.runtime.cpu_budget.used.load(Ordering::Acquire),
+                std::fs::read_dir(shm_dir.path()).unwrap().count(),
+            ),
+            (1, (0, 0), 0, 0),
+            "tp={tp_size}: zero leaked SHM files or CPU bytes after video burst"
+        );
+
+        let after = h.spawn_video("vid-after", &[vid], &[]);
+        let after_cmd = h.recv().await;
+        h.reply_released(&after_cmd, None).await;
+        after.await.unwrap().unwrap();
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            2,
+            "sequential video request must decode fresh with zero persistent cache"
+        );
+        assert_eq!(std::fs::read_dir(shm_dir.path()).unwrap().count(), 0);
+    }
+}
+
+#[tokio::test]
+async fn video_singleflight_distinguishes_options_order_and_skips_remote_urls() {
+    let v1 = EncoderMediaItem {
+        url: "data:video/mp4;base64,V1".into(),
+        detail: None,
+    };
+    let v1_high = EncoderMediaItem {
+        url: "data:video/mp4;base64,V1".into(),
+        detail: Some("high".into()),
+    };
+    let v2 = EncoderMediaItem {
+        url: "data:video/mp4;base64,V2".into(),
+        detail: None,
+    };
+    let remote = EncoderMediaItem {
+        url: "https://example.test/clip.mp4".into(),
+        detail: None,
+    };
+    assert_ne!(
+        compute_video_flight_key(EncoderModality::Video, std::slice::from_ref(&v1)),
+        compute_video_flight_key(EncoderModality::Video, std::slice::from_ref(&v1_high)),
+        "distinct video options must not coalesce"
+    );
+    assert_ne!(
+        compute_video_flight_key(EncoderModality::Video, &[v1.clone(), v2.clone()]),
+        compute_video_flight_key(EncoderModality::Video, &[v2, v1.clone()]),
+        "reversed multi-video order must not coalesce"
+    );
+    assert!(compute_video_flight_key(EncoderModality::Image, std::slice::from_ref(&v1)).is_none());
+    assert!(compute_video_flight_key(EncoderModality::Video, &[v1, remote]).is_none());
+
+    let mut cfg = test_config();
+    (cfg.execution_capacity, cfg.max_cpu) = (2, 2);
+    let (shm_dir, calls, mut h, started_rx, release_tx) =
+        start_gated_video(cfg, b"vid", false, 0).await;
+
+    let vid = "data:video/mp4;base64,OPT";
+    let leader = h.spawn_video("opt-base", &[vid], &[]);
+    tokio::time::timeout(Duration::from_secs(2), started_rx)
+        .await
+        .expect("leader must enter gated processor")
+        .unwrap();
+
+    for (rid, items, details) in [
+        ("opt-high", &[vid][..], &["high"][..]),
+        ("opt-remote", &["https://example.test/v.mp4"][..], &[][..]),
+    ] {
+        let task = h.spawn_video(rid, items, details);
+        let cmd = h.recv().await;
+        assert_eq!(cmd["rid"], rid, "{rid} must bypass gated leader");
+        h.reply_released(&cmd, None).await;
+        task.await.unwrap().unwrap();
+    }
+
+    release_tx.send_replace(true);
+    let leader_cmd = h.recv().await;
+    assert_eq!(leader_cmd["rid"], "opt-base");
+    h.reply_released(&leader_cmd, None).await;
+    leader.await.unwrap().unwrap();
+    assert_eq!(
+        (
+            calls.load(Ordering::SeqCst),
+            h.runtime.loads(),
+            std::fs::read_dir(shm_dir.path()).unwrap().count(),
+        ),
+        (3, (0, 0), 0)
+    );
+}
+
+#[tokio::test]
+async fn video_singleflight_falls_back_on_leader_error_cancel_and_draining() {
+    let vid = "data:video/mp4;base64,FAIL";
+
+    let mut cfg = test_config();
+    (cfg.execution_capacity, cfg.max_cpu) = (4, 4);
+    let (shm_err, calls_err, mut h_err, started_err, release_err) =
+        start_gated_video(cfg.clone(), b"err-ok", true, 0).await;
+    let l_err = h_err.spawn_video("vl-err", &[vid], &[]);
+    tokio::time::timeout(Duration::from_secs(2), started_err)
+        .await
+        .unwrap()
+        .unwrap();
+    let f_err_0 = h_err.spawn_video("vf-err-0", &[vid], &[]);
+    let f_err_1 = h_err.spawn_video("vf-err-1", &[vid], &[]);
+    h_err.wait_for(|| h_err.runtime.loads() == (1, 2)).await;
+    assert_eq!(
+        (h_err.runtime.loads(), calls_err.load(Ordering::SeqCst)),
+        ((1, 2), 1)
+    );
+    release_err.send_replace(true);
+    assert_eq!(
+        l_err.await.unwrap().unwrap_err().code(),
+        tonic::Code::Internal
+    );
+    let mut err_rids = HashSet::new();
+    while err_rids.len() < 2 {
+        let cmd = h_err.recv().await;
+        if cmd["operation"] == "execute" {
+            err_rids.insert(cmd["rid"].as_str().unwrap().to_owned());
+            h_err.reply_released(&cmd, None).await;
+        }
+    }
+    assert_eq!(
+        err_rids,
+        HashSet::from(["vf-err-0".to_owned(), "vf-err-1".to_owned()])
+    );
+    f_err_0
+        .await
+        .unwrap()
+        .expect("follower 0 must fall back after video leader error");
+    f_err_1
+        .await
+        .unwrap()
+        .expect("follower 1 must fall back after video leader error");
+    assert_eq!(
+        (
+            calls_err.load(Ordering::SeqCst),
+            h_err.runtime.video_inflight.lock().unwrap().entries.len(),
+            std::fs::read_dir(shm_err.path()).unwrap().count(),
+        ),
+        (3, 0, 0)
+    );
+
+    // Leader cancel must re-elect ONE replacement leader so remaining followers coalesce instead
+    // of causing an N-1 decode stampede.
+    cfg.max_cpu_work_bytes = Some(256);
+    let shm_cancel = tempfile::tempdir().unwrap();
+    let calls_cancel = Arc::new(AtomicUsize::new(0));
+    let (started0_tx, started0_rx) = oneshot::channel::<()>();
+    let (started1_tx, started1_rx) = oneshot::channel::<()>();
+    let gates = Arc::new(Mutex::new((Some(started0_tx), Some(started1_tx))));
+    let (release0_tx, release0_rx) = watch::channel(false);
+    let (release1_tx, release1_rx) = watch::channel(false);
+    let proc_cancel: EncoderProcessor = {
+        let (calls, shm_dir) = (calls_cancel.clone(), shm_cancel.path().to_path_buf());
+        Arc::new(move |_, items, memory| {
+            let call = calls.fetch_add(1, Ordering::SeqCst);
+            let (gates, mut r0, mut r1, shm_dir) = (
+                gates.clone(),
+                release0_rx.clone(),
+                release1_rx.clone(),
+                shm_dir.clone(),
+            );
+            Box::pin(async move {
+                memory.reserve(64)?;
+                if call == 0 {
+                    if let Some(tx) = gates.lock().unwrap().0.take() {
+                        let _ = tx.send(());
+                    }
+                    let _ = r0.wait_for(|&go| go).await;
+                } else if call == 1 {
+                    if let Some(tx) = gates.lock().unwrap().1.take() {
+                        let _ = tx.send(());
+                    }
+                    let _ = r1.wait_for(|&go| go).await;
+                }
+                let name = format!("smg-epd-cancel-{call}.bin");
+                let path = shm_dir.join(&name);
+                std::fs::write(&path, b"cancel-ok").unwrap();
+                Ok(EncoderArtifact {
+                    payload: EncoderPayload::Compact {
+                        batches: vec![NativeBatchMeta {
+                            pixel_dtype: "bfloat16".into(),
+                            pixel_shape: vec![4, 1],
+                            pixel_offset: 0,
+                            pixel_nbytes: 9,
+                            grid_thw: vec![[2, 2, 2]; items.len()],
+                            placeholder_lengths: vec![8; items.len()],
+                            second_per_grid_ts: None,
+                            second_per_grid_shape: Vec::new(),
+                            video_timestamps: None,
+                            item_hashes: vec!["h".into(); items.len()],
+                        }],
+                        shm_name: Some(name),
+                        shm_nbytes: 9,
+                        shm_guard: Some(ShmGuard::new(path)),
+                        inline_pixels: None,
+                    },
+                    embedding_tokens: 8,
+                })
+            })
+        })
+    };
+    let mut h_cancel = EncoderHarness::start_ready(cfg.clone(), proc_cancel).await;
+    let l_cancel = h_cancel.spawn_video("vl-cancel", &[vid], &[]);
+    tokio::time::timeout(Duration::from_secs(2), started0_rx)
+        .await
+        .unwrap()
+        .unwrap();
+    let followers_cancel: Vec<_> = (0..3)
+        .map(|i| h_cancel.spawn_video(&format!("vf-cancel-{i}"), &[vid], &[]))
+        .collect();
+    h_cancel
+        .wait_for(|| h_cancel.runtime.loads() == (1, 3))
+        .await;
+    l_cancel.abort();
+    tokio::time::timeout(Duration::from_secs(2), started1_rx)
+        .await
+        .unwrap()
+        .unwrap();
+    h_cancel
+        .wait_for(|| h_cancel.runtime.loads() == (2, 2))
+        .await;
+    tokio::task::yield_now().await;
+    assert_eq!(
+        (
+            calls_cancel.load(Ordering::SeqCst),
+            h_cancel.runtime.cpu_budget.used.load(Ordering::Acquire),
+        ),
+        (2, 128),
+        "exactly one replacement leader must decode while peers coalesce behind it"
+    );
+    release1_tx.send_replace(true);
+    let mut cancel_cmds = Vec::with_capacity(3);
+    for _ in 0..3 {
+        let cmd = h_cancel.recv().await;
+        assert_eq!(cmd["operation"], "execute");
+        let name = cmd["artifact_v2"]["shm_name"].as_str().unwrap();
+        assert!(
+            name.contains("-sf-"),
+            "re-elected leader and coalesced peers must share hardlinked SHM (got {name})"
+        );
+        cancel_cmds.push(cmd);
+    }
+    assert_eq!(
+        h_cancel.runtime.cpu_budget.used.load(Ordering::Acquire),
+        128
+    );
+    for cmd in &cancel_cmds {
+        h_cancel.reply_released(cmd, None).await;
+    }
+    for task in followers_cancel {
+        task.await.unwrap().unwrap();
+    }
+    assert_eq!(h_cancel.runtime.cpu_budget.used.load(Ordering::Acquire), 64);
+
+    release0_tx.send_replace(true);
+    let forget = h_cancel.recv().await;
+    assert_eq!(
+        (&forget["operation"], &forget["rid"]),
+        (&json!("forget"), &json!("vl-cancel"))
+    );
+    h_cancel
+        .wait_for(|| h_cancel.runtime.loads() == (0, 0))
+        .await;
+    assert_eq!(
+        (
+            calls_cancel.load(Ordering::SeqCst),
+            h_cancel.runtime.cpu_budget.used.load(Ordering::Acquire),
+            std::fs::read_dir(shm_cancel.path()).unwrap().count(),
+        ),
+        (2, 0, 0)
+    );
+
+    let (shm_drain, calls_drain, h_drain, started_drain, release_drain) =
+        start_gated_video(cfg, b"drain", false, 0).await;
+    let l_drain = h_drain.spawn_video("vl-drain", &[vid], &[]);
+    tokio::time::timeout(Duration::from_secs(2), started_drain)
+        .await
+        .unwrap()
+        .unwrap();
+    let f_drain = h_drain.spawn_video("vf-drain", &[vid], &[]);
+    h_drain.wait_for(|| h_drain.runtime.loads() == (1, 1)).await;
+    assert_eq!(
+        (h_drain.runtime.loads(), calls_drain.load(Ordering::SeqCst)),
+        ((1, 1), 1)
+    );
+    h_drain.runtime.draining.store(true, Ordering::Release);
+    release_drain.send_replace(true);
+    assert_eq!(
+        f_drain.await.unwrap().unwrap_err().code(),
+        tonic::Code::Unavailable
+    );
+    assert_eq!(
+        l_drain.await.unwrap().unwrap_err().code(),
+        tonic::Code::Unavailable
+    );
+    assert_eq!(
+        (
+            calls_drain.load(Ordering::SeqCst),
+            std::fs::read_dir(shm_drain.path()).unwrap().count(),
+        ),
+        (1, 0)
+    );
+
+    // Follower cancel and deadline expiry while waiting exit promptly without blocking leader.
+    let mut cfg_wait = test_config();
+    (cfg_wait.execution_capacity, cfg_wait.max_cpu) = (1, 1);
+    let (shm_wait, calls_wait, mut h_wait, started_wait, release_wait) =
+        start_gated_video(cfg_wait, b"wait-ok", false, 0).await;
+    let l_wait = h_wait.spawn_video("vl-wait", &[vid], &[]);
+    tokio::time::timeout(Duration::from_secs(2), started_wait)
+        .await
+        .unwrap()
+        .unwrap();
+    let f_cancel_wait = h_wait.spawn_video("vf-wait-cancel", &[vid], &[]);
+    let rt_expire = h_wait.runtime.clone();
+    let f_expire_wait = tokio::spawn(async move {
+        rt_expire
+            .encode(
+                video_request("vf-wait-expire", &[vid], &[]),
+                Duration::from_millis(60),
+            )
+            .await
+    });
+    h_wait.wait_for(|| h_wait.runtime.loads() == (1, 2)).await;
+    f_cancel_wait.abort();
+    assert_eq!(
+        f_expire_wait.await.unwrap().unwrap_err().code(),
+        tonic::Code::DeadlineExceeded
+    );
+    h_wait.wait_for(|| h_wait.runtime.loads() == (1, 0)).await;
+    release_wait.send_replace(true);
+    let lw_cmd = loop {
+        let cmd = h_wait.recv().await;
+        if cmd["operation"] == "execute" {
+            break cmd;
+        }
+    };
+    assert_eq!(lw_cmd["rid"], "vl-wait");
+    // All followers left before publish, so leader keeps its original SHM name without hard-linking.
+    assert_eq!(lw_cmd["artifact_v2"]["shm_name"], "smg-epd-vid-0.bin");
+    h_wait.reply_released(&lw_cmd, None).await;
+    l_wait.await.unwrap().unwrap();
+    assert_eq!(
+        (
+            calls_wait.load(Ordering::SeqCst),
+            std::fs::read_dir(shm_wait.path()).unwrap().count(),
+        ),
+        (1, 0)
+    );
+}
+
+#[test]
+fn hard_link_shm_rejects_missing_parent_or_source() {
+    let missing_parent = ShmGuard::new(PathBuf::from("smg-epd-bare.bin"));
+    assert!(hard_link_shm(&missing_parent).is_err());
+
+    let dir = tempfile::tempdir().unwrap();
+    let missing_src = ShmGuard::new(dir.path().join("smg-epd-missing.bin"));
+    assert!(hard_link_shm(&missing_src).is_err());
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+}
+
+#[tokio::test]
+async fn video_singleflight_avoids_semaphore_starvation_under_one_and_two_permits() {
+    let (va, vb) = ("data:video/mp4;base64,VA", "data:video/mp4;base64,VB");
+
+    let mut cfg1 = test_config();
+    (cfg1.max_active, cfg1.execution_capacity, cfg1.max_cpu) = (16, 1, 1);
+    let (shm1, calls1, mut h1, started1, release1) =
+        start_gated_video(cfg1, b"p1", false, 32).await;
+
+    let mut tasks1 = vec![h1.spawn_video("vp1-a-0", &[va], &[])];
+    tokio::time::timeout(Duration::from_secs(2), started1)
+        .await
+        .unwrap()
+        .unwrap();
+    for i in 1..6 {
+        tasks1.push(h1.spawn_video(&format!("vp1-a-{i}"), &[va], &[]));
+    }
+    tasks1.push(h1.spawn_video("vp1-b-0", &[vb], &[]));
+    h1.wait_for(|| h1.runtime.loads() == (1, 6)).await;
+    release1.send_replace(true);
+    for _ in 0..tasks1.len() {
+        let cmd = h1.recv().await;
+        h1.reply_released(&cmd, None).await;
+    }
+    tokio::time::timeout(Duration::from_secs(5), async {
+        for task in tasks1 {
+            task.await
+                .unwrap()
+                .expect("1-permit video request must complete");
+        }
+    })
+    .await
+    .expect("1-permit video wave timed out");
+    assert_eq!(
+        (
+            calls1.load(Ordering::SeqCst),
+            h1.runtime.loads(),
+            h1.runtime.cpu_budget.used.load(Ordering::Acquire),
+            std::fs::read_dir(shm1.path()).unwrap().count(),
+        ),
+        (2, (0, 0), 0, 0)
+    );
+
+    let mut cfg2 = test_config();
+    (cfg2.max_active, cfg2.execution_capacity, cfg2.max_cpu) = (16, 2, 2);
+    let (shm2, calls2, mut h2, started2, release2) = start_gated_video(cfg2, b"p2", false, 0).await;
+
+    let leader_a = h2.spawn_video("vp2-a-0", &[va], &[]);
+    tokio::time::timeout(Duration::from_secs(2), started2)
+        .await
+        .unwrap()
+        .unwrap();
+    let followers_a: Vec<_> = (1..6)
+        .map(|i| h2.spawn_video(&format!("vp2-a-{i}"), &[va], &[]))
+        .collect();
+    h2.wait_for(|| h2.runtime.loads() == (1, 5)).await;
+    assert_eq!(h2.runtime.loads(), (1, 5));
+
+    let unrelated_b = h2.spawn_video("vp2-b", &[vb], &[]);
+    let cmd_b = h2.recv().await;
+    assert_eq!(
+        cmd_b["rid"], "vp2-b",
+        "unrelated video B must dispatch while video A stays gated and followers wait"
+    );
+    h2.reply_released(&cmd_b, None).await;
+    unrelated_b.await.unwrap().unwrap();
+
+    release2.send_replace(true);
+    for _ in 0..6 {
+        let cmd = h2.recv().await;
+        h2.reply_released(&cmd, None).await;
+    }
+    leader_a.await.unwrap().unwrap();
+    for task in followers_a {
+        task.await.unwrap().unwrap();
+    }
+    assert_eq!(
+        (
+            calls2.load(Ordering::SeqCst),
+            h2.runtime.loads(),
+            std::fs::read_dir(shm2.path()).unwrap().count(),
+        ),
+        (2, (0, 0), 0)
+    );
+}
+
+#[test]
+fn video_inflight_ledger_respects_max_entries_bound() {
+    let mut ledger = VideoInflightLedger::new(2);
+    let (k1, k2, k3) = ([1u8; 32], [2u8; 32], [3u8; 32]);
+    let (id1, _tx1) = match ledger.begin_or_wait(k1) {
+        VideoInflightOutcome::Leader {
+            flight_id,
+            state_tx,
+        } => (flight_id, state_tx),
+        _ => panic!("expected leader for k1"),
+    };
+    let (id2, _tx2) = match ledger.begin_or_wait(k2) {
+        VideoInflightOutcome::Leader {
+            flight_id,
+            state_tx,
+        } => (flight_id, state_tx),
+        _ => panic!("expected leader for k2"),
+    };
+    assert!(matches!(
+        ledger.begin_or_wait(k3),
+        VideoInflightOutcome::Fallback
+    ));
+    assert!(matches!(
+        ledger.begin_or_wait(k1),
+        VideoInflightOutcome::Wait(_)
+    ));
+    ledger.release(id1.wrapping_add(1), k1);
+    assert_eq!(ledger.entries.len(), 2);
+    ledger.release(id1, k1);
+    ledger.release(id2, k2);
+    assert!(ledger.entries.is_empty());
 }
