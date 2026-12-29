@@ -396,6 +396,80 @@ fn an_exact_tie_of_the_two_costs_stays_at_the_holder() {
     }
 }
 
+/// The move costs 9,520,576,669,679,975 and staying two more. An `f64` rounds both to one number.
+#[test]
+fn a_move_that_costs_two_less_of_nine_quadrillion_is_made() {
+    let pool = [
+        reported((0, 2, 1), [8, 6, 1_584_728_772]),
+        reported((1, 2, 0), [8, 6, 1_584_720_307]),
+    ];
+    for (at, stage) in queue_stages(&sent([])).iter().enumerate() {
+        let request = (3_000_001, Phase::Single);
+        let by_feed = scores_by_each_feed(stage.as_ref(), request, &pool, &[holder(0, 1)]);
+        for (feed, scored) in by_feed.iter().enumerate() {
+            assert_eq!(scored, &[0.0, 0.5], "stage {at}, feed {feed}");
+        }
+    }
+}
+
+/// A host that states neither tokens nor bytes: the prompt is as long as its 194 blocks.
+#[test]
+fn a_prompt_of_hashes_alone_counts_its_blocks_in_the_costs() {
+    let hashes = [0; 194];
+    let pool = [
+        reported((0, 2, 70), [8, 1, 1_500]),
+        reported((1, 2, 0), [8, 0, 0]),
+    ];
+    let facts = RequestFacts {
+        block_hashes: &hashes,
+        ..RequestFacts::default()
+    };
+    let holders = [holder(0, 70)];
+    for (at, stage) in queue_stages(&sent([])).iter().enumerate() {
+        let column = scores(stage.as_ref(), &facts, &pool);
+        let by_name = scores_named(
+            stage.as_ref(),
+            &facts,
+            &rows(&pool),
+            named(&holders, &[], false),
+        );
+        assert_eq!([column, by_name], [[0.0, 0.5]; 2], "stage {at}");
+    }
+}
+
+#[test]
+fn no_margin_is_said_to_hold_a_row_that_left_for_its_queue() {
+    let params = PrefixAffinityParams {
+        spill: Some(SpillParams {
+            prefix_margin_tokens: Some(8),
+            ..SpillParams::default()
+        }),
+        ..PrefixAffinityParams::default()
+    };
+    let stage = PrefixAffinity::new(&params, Gates::of(Some(&params), None, Some(16)))
+        .with_backend_queue(Some(sent([])));
+    let holders = [holder(0, 8)];
+    for (waiting, held) in [(0, true), (2_048, false)] {
+        let pool = rows(&[
+            reported((0, 12, 8), [8, u32::from(waiting > 0), waiting]),
+            reported((1, 0, 0), [8, 0, 0]),
+        ]);
+        for mean_in_flight in [None, Some(6.0)] {
+            let facts = RequestFacts {
+                named: Some(AffinityRows {
+                    mean_in_flight,
+                    ..named(&holders, &[], false)
+                }),
+                ..facts(16)
+            };
+            let mut out = [0.0; 2];
+            stage.score(&facts, &pool, &kept(2), &mut out);
+            assert_eq!(out[0], f32::from(u8::from(held)), "{waiting} tokens wait");
+            assert_eq!(stage.said(&facts, &pool, 0).margin_held, held);
+        }
+    }
+}
+
 /// `workers` rows with a queue of 20,000 tokens each, but none at the row `free` and `waiting` at
 /// the row 0, which holds 1,120 tokens.
 fn one_free(workers: u32, free: u32, waiting: u32) -> Vec<Held> {
@@ -407,37 +481,73 @@ fn one_free(workers: u32, free: u32, waiting: u32) -> Vec<Held> {
     (0..workers).map(row).collect()
 }
 
-fn holder_scores(stage: &dyn Scorer, pool: &[Held], seed: u64, feed: usize) -> f32 {
-    let holders = [holder(0, 70)];
+fn named_scores(
+    stage: &dyn Scorer,
+    pool: &[Held],
+    holders: &[AffinityHolder],
+    seed: u64,
+    feed: usize,
+) -> Vec<f32> {
     let rows_named = AffinityRows {
-        mean_in_flight: (feed > 0).then_some(2.0),
+        mean_in_flight: (feed % 2 == 1).then_some(2.0),
         tree: (feed > 1).then(|| TreeMatch::new(1_120, 3_104)),
-        ..named(&holders, &[], false)
+        ..named(holders, &[], false)
     };
     let facts = RequestFacts {
         prompt_tokens: 3_104,
         seed,
         ..RequestFacts::default()
     };
-    scores_named(stage, &facts, &rows(pool), rows_named)[0]
+    scores_named(stage, &facts, &rows(pool), rows_named)
 }
 
-/// The pass that finds the matches reads the holder's report once more behind a long queue.
+/// The last `holders` rows hold the text, and 20,000 tokens wait at the last `long` of them. The
+/// decayed pass reads a holder's report three times for its own scores, and the rule adds the sample.
 #[test]
-fn a_long_queue_costs_the_reports_of_a_sample_at_most() {
-    for (at, stage) in queue_stages(&sent([])).iter().enumerate() {
-        for (workers, sampled) in [(2, 2), (64, 64), (65, 64), (512, 64)] {
-            for feed in 0..3 {
-                let reads = |waiting| {
-                    let pool = one_free(workers, workers - 1, waiting);
-                    LOAD_READS.set(0);
-                    holder_scores(stage.as_ref(), &pool, 7, feed);
-                    LOAD_READS.get()
-                };
-                let walked = reads(20_000) - reads(0);
+fn a_long_queue_costs_one_report_a_holder_and_a_sample_at_most() {
+    let stages = queue_stages(&sent([]));
+    for (workers, holders, long) in [
+        (16, 1, 1),
+        (16, 16, 1),
+        (64, 64, 64),
+        (65, 1, 1),
+        (65, 65, 1),
+        (512, 1, 1),
+        (512, 40, 40),
+        (512, 512, 1),
+        (512, 512, 512),
+    ] {
+        let (others, free) = (workers - holders, workers - long);
+        let pool: Vec<Held> = (0..workers)
+            .map(|at| {
+                let queue = if at < free { [8, 0, 0] } else { [8, 6, 20_000] };
+                reported((at, 2, if at < others { 0 } else { 70 }), queue)
+            })
+            .collect();
+        let named: Vec<_> = (others..workers).map(|at| holder(at, 70)).collect();
+        for (at, stage) in stages.iter().enumerate() {
+            let decayed = at == 2;
+            let score = |at| match at {
+                _ if at < others => 0.5,
+                _ if at >= free && others > 0 => 0.0,
+                _ if at >= free && free > 0 && decayed => 0.5,
+                _ => 1.0,
+            };
+            let expected: Vec<f32> = (0..workers).map(score).collect();
+            let most = if decayed {
+                3 * holders + workers.min(64)
+            } else {
+                holders + others.min(64)
+            };
+            for feed in 0..4 {
+                LOAD_READS.set(0);
+                let scored = named_scores(stage.as_ref(), &pool, &named, 7, feed);
+                let case = format!("{holders} of {workers} hold, stage {at}, feed {feed}");
+                assert_eq!(scored, expected, "{case}");
+                let read = LOAD_READS.get();
                 assert!(
-                    (sampled..=sampled + 1).contains(&walked),
-                    "{workers} workers, stage {at}, feed {feed}: {walked} reports"
+                    read <= most as usize,
+                    "{case}: {read} reports, {most} at most"
                 );
             }
         }
@@ -458,8 +568,9 @@ fn each_request_compares_a_long_queue_with_rows_of_its_own_draw() {
     ] {
         let pool = one_free(workers, free, 20_000);
         for (at, stage) in stages.iter().enumerate() {
-            let left =
-                (0..400).filter(|&seed| holder_scores(stage.as_ref(), &pool, seed, 0) == 0.0);
+            let left = (0..400).filter(|&seed| {
+                named_scores(stage.as_ref(), &pool, &[holder(0, 70)], seed, 0)[0] == 0.0
+            });
             let left = left.count();
             assert!(
                 leaving.contains(&left),

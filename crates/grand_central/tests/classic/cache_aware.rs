@@ -1422,6 +1422,14 @@ fn shared_instructions_reach_a_new_worker_and_a_long_session_stays() {
             4..5,
         ),
         (
+            "two holders, one of them without a backlog",
+            instructions,
+            0..2,
+            1_984,
+            [backlog, free, backlog, backlog, backlog],
+            1..2,
+        ),
+        (
             "every worker with a backlog",
             instructions,
             0..4,
@@ -1452,8 +1460,9 @@ fn a_host_counts_its_sends_to_a_free_worker_behind_the_requests_of_other_hosts()
     let reports = [backlog, backlog, backlog, backlog, busy(0, 0)];
     let instructions = ([1_000, 1_120], 1_984);
     for picked in picks_beside("one report interval", reports, 0..4, instructions, 13) {
-        let moved = picked.iter().filter(|&&worker| worker == 4).count();
-        assert_eq!(moved, 5, "{picked:?}");
+        let (moved, stayed) = picked.split_at(5);
+        assert!(moved.iter().all(|&worker| worker == 4), "{picked:?}");
+        assert!(stayed.iter().all(|&worker| worker < 4), "{picked:?}");
     }
 }
 

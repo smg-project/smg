@@ -133,7 +133,7 @@ Load then decides where the request goes.
 A holder also stops being preferred where too much unread text waits: prompt text that its queue holds and its cache does not.
 Both of these must be true:
 
-- Over 1,024 more unread tokens wait there than at the worker with the least, of those within the spill bounds.
+- Over 1,024 more unread tokens wait there than at the worker with the least, of those that hold less of the prompt and are within the spill bounds.
 - Waiting there costs the workers more than reading the match again at that other worker.
 
 For the second, the request counts at its holder with its new text alone, and at the other worker with its whole prompt.
