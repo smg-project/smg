@@ -79,23 +79,23 @@ impl EngineConnectionCache {
 /// A count that moved by a caller's turn means the connect ahead of it failed; its reason is the
 /// caller's answer too, with no connect of its own.
 #[derive(Debug, Default)]
-pub struct FailedConnects<T = String>(Mutex<(u64, T)>);
+pub struct FailedConnects(Mutex<(u64, String)>);
 
-impl<T: Clone> FailedConnects<T> {
+impl FailedConnects {
     /// The count, read before queueing on the cell.
     pub fn count(&self) -> u64 {
         self.0.lock().unwrap_or_else(PoisonError::into_inner).0
     }
 
     /// The reason of the last connect that failed, where one failed since `count` was read.
-    pub fn since(&self, count: u64) -> Option<T> {
+    pub fn since(&self, count: u64) -> Option<String> {
         let failed = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         (failed.0 != count).then(|| failed.1.clone())
     }
 
     /// Count a connect that failed for `reason`, ahead of the end of its
     /// turn on the cell, and hand the reason back.
-    pub fn record(&self, reason: T) -> T {
+    pub fn record(&self, reason: String) -> String {
         let mut failed = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         failed.0 += 1;
         failed.1.clone_from(&reason);

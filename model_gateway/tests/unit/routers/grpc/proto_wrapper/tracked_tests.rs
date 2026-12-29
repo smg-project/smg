@@ -181,7 +181,10 @@ async fn a_tracked_streams_response_clears_a_failure_noted_through_another_handl
 async fn a_connection_lost_under_a_stream_takes_its_regular_worker_out_once_as_it_is_read() {
     use std::time::Duration;
 
-    use smg_worker::{identity::basic::WorkerType, test_support::no_health_check};
+    use smg_worker::{
+        identity::basic::{ConnectionMode, WorkerType},
+        test_support::no_health_check,
+    };
 
     use super::ENGINE_ERROR_MESSAGE;
     use crate::routers::grpc::testing::{call_ended, PeerEnd};
@@ -201,6 +204,7 @@ async fn a_connection_lost_under_a_stream_takes_its_regular_worker_out_once_as_i
         for ahead in [false, true] {
             let worker: Arc<dyn Worker> = Arc::new(
                 BasicWorkerBuilder::new("grpc://w1:30000")
+                    .connection_mode(ConnectionMode::Grpc)
                     .worker_type(side)
                     .health_config(no_health_check())
                     .build(),

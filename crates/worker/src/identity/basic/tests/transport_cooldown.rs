@@ -124,7 +124,8 @@ async fn a_failure_during_the_publish_of_an_expiry_keeps_the_worker_out() {
     }
     const AFTER_STATE_STORE: u8 = 9;
 
-    let worker = Arc::new(BasicWorkerBuilder::new("grpc://engine:1").build());
+    let builder = BasicWorkerBuilder::new("grpc://engine:1").connection_mode(ConnectionMode::Grpc);
+    let worker = Arc::new(builder.build());
     worker.set_status(WorkerStatus::Ready);
     let handle = Arc::clone(&worker) as Arc<dyn Worker>;
     let _summary = PoolRoutingSummary::from_workers(std::slice::from_ref(&handle));
@@ -219,10 +220,14 @@ fn a_failure_that_races_another_engines_replacement_leaves_it_in() {
     let new = built("grpc://engine:1", RuntimeType::Vllm, 3);
     let (replaced, done) = mpsc::channel();
     // Between the check that the failure is of the current engine and its cooldown, the
-    // replacement goes as far as it can.
-    let (before, after) = (Arc::clone(&old), Arc::clone(&new));
+    // replacement puts itself in place and then goes as far as it can.
+    let (rt, before, after) = (runtime(&old), Arc::clone(&old), Arc::clone(&new));
+    assert!(rt.liveness_guard.load().is_none());
     LIVENESS_GUARD_HOOK.set(Some(Box::new(move || {
         thread::spawn(move || replaced.send(after.inherit_shared_state_from(before.as_ref())));
+        while rt.liveness_guard.load().is_none() {
+            thread::yield_now();
+        }
         thread::sleep(Duration::from_millis(200));
     })));
     fail(&old);

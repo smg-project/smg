@@ -37,7 +37,7 @@ use smg_worker::{
         http_client::STALE_POOL_TLS_POLICY,
     },
     identity::{
-        basic::{ConnectionMode, ConnectionModeExt, RuntimeType, Worker, WorkerTypeExt},
+        basic::{ConnectionModeExt, RuntimeType, Worker, WorkerTypeExt},
         builder,
         endpoint::Endpoint,
         error::{WorkerError, WorkerResult},
@@ -551,8 +551,8 @@ impl EngineConnector for BackendConnector {
         runtime: RuntimeType,
         dial: &EngineDial,
     ) -> Result<Arc<dyn EngineConnection>, String> {
-        let client = connect_stock_grpc(base_url, runtime, dial).await;
-        Ok(Arc::new(client.map_err(|(reason, _)| reason)?))
+        let client = connect_stock_grpc(base_url, runtime, dial).await?;
+        Ok(Arc::new(client))
     }
 
     async fn connect_zmq(&self, link: ZmqLink) -> Result<Arc<dyn EngineConnection>, String> {
@@ -608,21 +608,14 @@ fn check_every_rank_is_pinnable(client: &BackendClient) -> Result<(), String> {
     Ok(())
 }
 
-/// A connect's outcome. A failure also says how the connection failed, if it did
-/// ([`TonicStatusExt::connection_failure`]).
-type Connect<T, E> = Result<T, (E, Option<&'static str>)>;
-
 async fn connect_stock_grpc(
     base_url: &str,
     runtime: RuntimeType,
     dial: &EngineDial,
-) -> Connect<BackendClient, String> {
+) -> Result<BackendClient, String> {
     match GrpcClient::connect_with(base_url, &runtime.to_string(), dial).await {
         Ok(client) => Ok(BackendClient::Grpc(client)),
-        Err(e) => {
-            let reason = e.to_string();
-            Err((reason, tonic::Status::from_error(e).connection_failure()))
-        }
+        Err(e) => Err(e.to_string()),
     }
 }
 
@@ -652,7 +645,7 @@ enum Back {
         runtime: RuntimeType,
         dial: EngineDial,
         client: OnceCell<Option<Arc<BackendClient>>>,
-        failed: FailedConnects<(String, Option<&'static str>)>,
+        failed: FailedConnects,
     },
 }
 
@@ -708,7 +701,7 @@ impl Fronted {
     /// that fails, or an ask the channel itself ends, is the error, also of
     /// the calls queued behind it ([`FailedConnects`]): nothing is kept, and
     /// the next call tries again.
-    async fn make(&self) -> Connect<Option<Arc<BackendClient>>, String> {
+    async fn make(&self) -> Result<Option<Arc<BackendClient>>, String> {
         let Back::Made {
             base_url,
             runtime,
@@ -761,7 +754,7 @@ const ASK_BOUND: Duration = Duration::from_secs(CLASSIFY_PROBE_TIMEOUT_SECS);
 enum Asked {
     Speaks,
     NoWire,
-    Lost((String, Option<&'static str>)),
+    Lost(String),
 }
 
 /// A server answers `Unimplemented` at once, from its router; a health call can be a deep probe, so
@@ -770,8 +763,7 @@ async fn asked<T>(ask: impl Future<Output = Result<T, tonic::Status>>) -> Asked 
     match tokio::time::timeout(ASK_BOUND, ask).await {
         Ok(Err(status)) if status.is_no_answer() => {
             let reason = status.client_message();
-            let reason = format!("the engine's health call got no answer: {reason}");
-            Asked::Lost((reason, status.connection_failure()))
+            Asked::Lost(format!("the engine's health call got no answer: {reason}"))
         }
         Ok(Err(status)) if status.code() == tonic::Code::Unimplemented => Asked::NoWire,
         Ok(_) | Err(_) => Asked::Speaks,
@@ -963,40 +955,23 @@ fn not_the_gateways(worker: &dyn Worker) -> WorkerError {
     }
 }
 
-async fn made(worker: &dyn Worker, fronted: &Fronted) -> Connect<Arc<BackendClient>, WorkerError> {
+async fn made(worker: &dyn Worker, fronted: &Fronted) -> WorkerResult<Arc<BackendClient>> {
     match Box::pin(fronted.make()).await {
         Ok(Some(client)) => Ok(client),
-        Ok(None) => Err((not_the_gateways(worker), None)),
-        Err((reason, cause)) => {
-            let url = worker.url().to_string();
-            let reason = format!("the gateway's client behind the host's connection: {reason}");
-            Err((WorkerError::ConnectionFailed { url, reason }, cause))
-        }
+        Ok(None) => Err(not_the_gateways(worker)),
+        Err(reason) => Err(WorkerError::ConnectionFailed {
+            url: worker.url().to_string(),
+            reason: format!("the gateway's client behind the host's connection: {reason}"),
+        }),
     }
-}
-
-/// Read after a worker's own connect failed: whether its dial did, or an earlier one with no contact
-/// since, as the channel told the worker's runtime. A connector that tells it nothing refused.
-fn dial_failure(worker: &dyn Worker) -> Option<&'static str> {
-    let grpc = *worker.connection_mode() == ConnectionMode::Grpc;
-    let failed = worker.runtime_state()?.transport_failure_pending();
-    (grpc && failed).then_some("connect failed")
 }
 
 /// The gateway's client for `worker`, connecting it if needed; `None` for an HTTP worker, an error
 /// when the connect fails or the connection is not the gateway's.
 pub async fn get_backend_client(worker: &dyn Worker) -> WorkerResult<Option<Arc<BackendClient>>> {
-    connect_client(worker).await.map_err(|(error, _)| error)
-}
-
-/// [`get_backend_client`] for a caller that acts on how the connection failed.
-pub(crate) async fn connect_client(
-    worker: &dyn Worker,
-) -> Connect<Option<Arc<BackendClient>>, WorkerError> {
-    let failed = |error| (error, dial_failure(worker));
     let connection = match worker.engine_connection_if_initialized() {
         Some(connection) => connection,
-        None => match worker.engine_connection().await.map_err(failed)? {
+        None => match worker.engine_connection().await? {
             Some(connection) => connection,
             None => return Ok(None),
         },
@@ -1004,7 +979,7 @@ pub(crate) async fn connect_client(
     match behind(connection) {
         Behind::Client(client) => Ok(Some(client)),
         Behind::Unmade(fronted) => made(worker, &fronted).await.map(Some),
-        Behind::NotTheGateways => Err((not_the_gateways(worker), None)),
+        Behind::NotTheGateways => Err(not_the_gateways(worker)),
     }
 }
 
@@ -1369,7 +1344,7 @@ pub(crate) mod tests {
     };
     use smg_worker::{
         health::circuit_breaker::{CircuitBreakerConfig, CircuitState},
-        identity::basic::WorkerType,
+        identity::basic::{ConnectionMode, WorkerType},
         test_support::{no_health_check, NoEngine, RefusedAddress},
     };
     use tokio::sync::oneshot;
@@ -1814,27 +1789,25 @@ pub(crate) mod tests {
             }
         };
         let worker = hosted(&url, RuntimeType::TokenSpeed);
-        let refused = |refusal: Option<(WorkerError, Option<&'static str>)>| {
-            let (refusal, cause) = refusal.expect("no engine answers");
-            let refusal = refusal.to_string();
+        let refused = |refusal: Option<WorkerError>| {
+            let refusal = refusal.expect("no engine answers").to_string();
             assert!(
                 refusal.contains("the gateway's client behind the host's connection"),
                 "{refusal}"
             );
-            assert_eq!(cause, Some("connection lost"), "{refusal}");
         };
         let requests = async {
             let (first, second, third) = tokio::join!(
-                connect_client(&worker),
-                connect_client(&worker),
-                connect_client(&worker),
+                get_backend_client(&worker),
+                get_backend_client(&worker),
+                get_backend_client(&worker),
             );
             for refusal in [first, second, third] {
                 refused(refusal.err());
             }
             assert_eq!(accepts.load(Ordering::SeqCst), 1);
 
-            refused(connect_client(&worker).await.err());
+            refused(get_backend_client(&worker).await.err());
             assert_eq!(accepts.load(Ordering::SeqCst), 2);
         };
 
@@ -1873,18 +1846,15 @@ pub(crate) mod tests {
             panic!("nothing listens on port 1");
         };
         let reset = h2::Error::from(h2::Reason::PROTOCOL_ERROR);
-        let silent = smg_grpc_client::keep_alive_timeout_status();
-        let cancelled = tonic::Status::cancelled("operation was canceled");
-        for (no_answer, how) in [
-            (tonic::Status::from_error(Box::new(reset)), None),
-            (tonic::Status::from_error(refused), Some("connect failed")),
-            (silent, Some("keep-alive timeout")),
-            (cancelled, None),
+        for no_answer in [
+            tonic::Status::from_error(Box::new(reset)),
+            tonic::Status::from_error(refused),
+            smg_grpc_client::keep_alive_timeout_status(),
+            tonic::Status::cancelled("operation was canceled"),
         ] {
             let lost = answer(no_answer).await;
             assert!(
-                matches!(&lost, Asked::Lost((reason, cause))
-                    if reason.contains("no answer") && *cause == how),
+                matches!(&lost, Asked::Lost(reason) if reason.contains("no answer")),
                 "{lost:?}"
             );
         }

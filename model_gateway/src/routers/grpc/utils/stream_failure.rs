@@ -124,15 +124,12 @@ impl UpstreamClass {
     }
 }
 
+/// Takes a regular worker out of routing when its connection failed under a call. Call it before
+/// the call's load guard drops.
 pub(crate) fn cool_down_if_disconnected(worker: &Arc<dyn Worker>, status: &tonic::Status) {
-    cool_down(worker, status.connection_failure());
-}
-
-/// Takes a regular worker out of routing for the `cause` its connection failed. Call it before the
-/// call's load guard drops.
-pub(crate) fn cool_down(worker: &Arc<dyn Worker>, cause: Option<&'static str>) {
     use smg_worker::health::liveness;
 
+    let cause = status.connection_failure();
     if let (WorkerType::Regular, Some(cause)) = (worker.worker_type(), cause) {
         liveness::on_request_transport_failure(worker, cause);
     }
