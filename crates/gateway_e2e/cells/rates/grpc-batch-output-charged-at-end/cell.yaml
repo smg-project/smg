@@ -68,6 +68,7 @@ expect:
       since: start
       until: between
       rose: 30
+      is: 30
   - metric:
       name: smg_policy_admission_rate_limit_tokens_total
       labels: { admission: output, kind: output }
