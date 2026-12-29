@@ -352,7 +352,8 @@ and holds locks meanwhile:
 
 **The rule.** The hook runs under the report lock, usually on a worker of the
 runtime, and every other report on the channel blocks a thread until it returns.
-So it may do only one of these, once, and must then return:
+So a hook that a host writes may do only one of these, once, and must then
+return:
 
 - `store` to a `std::sync::atomic` type;
 - `try_send` the `TransportState` itself on a tokio `mpsc` channel;
@@ -360,8 +361,21 @@ So it may do only one of these, once, and must then return:
 
 At the other end only a tokio task may wait, with its own waker. The list is
 closed, because anything else can run host code in the hook, for example a
-`Drop`. A host's `WorkerReadinessObserver` must keep to the list too: the
-worker's own hook can run it.
+`Drop`. The rule also covers what a host adds under the worker's own hook, such
+as its `WorkerReadinessObserver`, log subscriber or metrics recorder: all of it
+runs under the report lock. Code that waits there, for a lock that another
+thread holds over a call, a channel, a timer or a wake-up that runs host code,
+can stall every report on the channel. This section does not say which forms are
+safe.
+
+This repository's own code is outside the rule. The worker's own hook stores the
+circuit breaker, takes locks of the worker, logs, sets metrics, wakes tasks and
+runs the observers. By itself that cannot stall the reports: this crate waits
+for no call, task or timer while it holds one of those locks. Nor does the
+gateway's recorder, `WorkerSeriesRecorder`, while it holds one of its own.
+
+A task that an observer wakes keeps its latest read of `routing_state()` and no
+more, and nothing bounds how stale that is.
 
 **Everything else is forbidden.** It can wait for a worker or a lock that the
 hook itself holds up, and if it panics, the call that reported panics with it.

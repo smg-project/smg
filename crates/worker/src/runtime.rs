@@ -52,7 +52,7 @@ type LoadObserverEntry = (u64, Arc<dyn WorkerLoadObserver>);
 pub trait WorkerReadinessObserver: Send + Sync + fmt::Debug {
     /// Called after published state changes whether the worker is routable ignoring overload, or
     /// marks published state stale; re-read live readiness via the current handle's
-    /// `routing_state()` so a stale state is republished and cleared.
+    /// `routing_state()` in one task: two threads can be here at once. README, "The transport hook of a gRPC channel".
     fn on_readiness_changed(&self);
 }
 
