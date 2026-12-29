@@ -393,18 +393,38 @@ fn a_string_template_takes_the_gateways_image_anchor_as_a_control_and_a_typed_on
     tokens.insert(Modality::Image, "[IMG]".to_string());
     let image = json!({"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "AAAA"}});
     for system in [None, Some("Answer in one word.")] {
+        // The turn with the tool result renders as two messages, so the image turn stands one place
+        // further in the prompt than in the request.
         let request: CreateMessageRequest = serde_json::from_value(json!({
             "model": "m",
             "max_tokens": 1,
             "system": system,
             "messages": [
                 {"role": "user", "content": "What does [IMG] mean?"},
-                {"role": "assistant", "content": "An image."},
-                {"role": "user", "content": [image, {"type": "text", "text": "And this [IMG]?"}]}
+                {"role": "assistant", "content": [
+                    {"type": "tool_use", "id": "a", "name": "look_up", "input": {}}
+                ]},
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "a", "content": "An image."},
+                    {"type": "text", "text": "Is that so?"}
+                ]},
+                {"role": "assistant", "content": "It is."},
+                {"role": "user", "content": [{"type": "text", "text": "And this [IMG]?"}, image]}
             ]
         }))
         .unwrap();
-        for order in [MediaPartOrder::MediaFirst, MediaPartOrder::Authored] {
+        for (order, prompt, control) in [
+            (
+                MediaPartOrder::MediaFirst,
+                "[INST][IMG]\nAnd this [IMG]?[/INST]",
+                [3, 10],
+            ),
+            (
+                MediaPartOrder::Authored,
+                "[INST]And this [IMG]?\n[IMG][/INST]",
+                [10, 4],
+            ),
+        ] {
             let (processed, encoding) = process_messages(
                 &request,
                 &tokenizer,
@@ -414,14 +434,10 @@ fn a_string_template_takes_the_gateways_image_anchor_as_a_control_and_a_typed_on
                 ProviderProfile::Generic,
             )
             .unwrap();
-            assert!(processed.text.contains("[INST][IMG]\nAnd this [IMG]?"));
+            assert!(processed.text.ends_with(prompt), "{}", processed.text);
             let ids = chat_utils::prompt_ids(&tokenizer, &processed.text, encoding);
-            assert_eq!(
-                ids.iter().filter(|&&id| id == 10).count(),
-                1,
-                "system {system:?}, {order:?}: {}",
-                processed.text
-            );
+            assert_eq!(ids.iter().filter(|&&id| id == 10).count(), 1, "{prompt}");
+            assert!(ids.windows(2).any(|pair| pair == control), "{ids:?}");
         }
     }
 }

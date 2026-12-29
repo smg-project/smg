@@ -1548,11 +1548,11 @@ pub(crate) fn hand_thought_beside_calls(
 /// several calls handed as one message a call, in the order of the calls, for
 /// a template that writes the first call of a message and no other
 /// (`Format::one_call_a_message`). The first message keeps what the turn holds
-/// beside its calls (a thought, a content); each later one holds its call and
-/// the empty content a turn without content is handed. Of the tool messages
-/// that stand right behind the turn, each follows the message of the call it
-/// names; one that names no call of the turn follows them all, in its order.
-/// It reads the values alone, so the chat and the Messages renders share it.
+/// beside its calls; each later one holds its call and empty content. Of the
+/// tool messages right behind the turn, each follows the message of the call
+/// it names; one that names no call of the turn follows them all, in order.
+/// Each of `anchors` must index `values`, and on return indexes the messages
+/// handed back: for a split turn its first, which keeps the content.
 pub(crate) fn one_call_a_message(
     values: Vec<Value>,
     content_format: ChatTemplateContentFormat,
@@ -1571,10 +1571,11 @@ fn one_call_a_message_mapped(
         |value: &Value, role: &str| value.get("role").and_then(Value::as_str) == Some(role);
     let mut split = Vec::with_capacity(values.len() + 1);
     let mut mapped = orig_map.map(|m| Vec::with_capacity(m.len() + 1));
-    // A split turn keeps its content in its first message.
-    let mut places = vec![usize::MAX; values.len()];
+    let mut first_split = (!anchors.is_empty()).then(|| vec![usize::MAX; values.len()]);
     let mut push = |msg: Value, src_idx: usize| {
-        places[src_idx] = places[src_idx].min(split.len());
+        if let Some(first_split) = &mut first_split {
+            first_split[src_idx] = first_split[src_idx].min(split.len());
+        }
         split.push(msg);
         if let (Some(out), Some(src)) = (&mut mapped, orig_map) {
             out.push(src.get(src_idx).copied().flatten());
@@ -1638,8 +1639,10 @@ fn one_call_a_message_mapped(
             }
         }
     }
-    for anchor in anchors {
-        anchor.message = places[anchor.message];
+    if let Some(first_split) = first_split {
+        for anchor in anchors {
+            anchor.message = first_split[anchor.message];
+        }
     }
     (split, mapped)
 }

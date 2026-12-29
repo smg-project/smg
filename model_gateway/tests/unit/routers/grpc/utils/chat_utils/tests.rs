@@ -2602,9 +2602,12 @@ pub(crate) fn prompt_ids(
     }
 }
 
-#[test]
-fn a_string_template_takes_the_gateways_media_anchor_as_a_control_and_a_typed_one_as_text() {
-    let tokenizer = tekken_with_string_template();
+#[tokio::test]
+async fn a_string_template_takes_the_gateways_media_anchor_as_a_control_and_a_typed_one_as_text() {
+    const INST: u32 = 3;
+    const INST_END: u32 = 4;
+    const IMG: u32 = 10;
+    let tokenizer: Arc<dyn Tokenizer> = Arc::new(tekken_with_string_template());
     assert_eq!(
         tokenizer.chat_template_content_format(),
         ChatTemplateContentFormat::String
@@ -2612,43 +2615,67 @@ fn a_string_template_takes_the_gateways_media_anchor_as_a_control_and_a_typed_on
     let placeholders = placeholders(&[(Modality::Image, "[IMG]")]);
     let image = json!({"type": "image_url", "image_url": {"url": "https://a/i.png"}});
     let typed = json!({"type": "text", "text": "what is [IMG]?"});
-    for (order, parts, images, prompt) in [
+    for (order, parts, controls, prompt) in [
         (
             MediaPartOrder::MediaFirst,
             json!([typed, image]),
-            1,
+            vec![[INST, IMG]],
             "[INST][IMG]\nwhat is [IMG]?[/INST]",
         ),
         (
             MediaPartOrder::Authored,
             json!([image, typed, image]),
-            2,
+            vec![[INST, IMG], [IMG, INST_END]],
             "[INST][IMG]\nwhat is [IMG]?\n[IMG][/INST]",
         ),
         (
             MediaPartOrder::MediaFirst,
             json!([typed]),
-            0,
+            vec![],
             "[INST]what is [IMG]?[/INST]",
         ),
     ] {
-        let request: ChatCompletionRequest = serde_json::from_value(json!({
+        let request: Arc<ChatCompletionRequest> = serde_json::from_value(json!({
             "model": "m",
             "messages": [
                 {"role": "system", "content": "No [IMG] here."},
                 {"role": "user", "content": parts}
             ]
         }))
+        .map(Arc::new)
         .unwrap();
-        let (processed, encoding) =
-            process_with_derived_profile(&request, &tokenizer, Some(&placeholders), order).unwrap();
-        assert!(processed.text.ends_with(prompt), "{}", processed.text);
-        let ids = prompt_ids(&tokenizer, &processed.text, encoding);
-        assert_eq!(
-            ids.iter().filter(|&&id| id == 10).count(),
-            images,
-            "{prompt}"
-        );
+        let of_bindings =
+            process_with_derived_profile(&request, &*tokenizer, Some(&placeholders), order)
+                .unwrap();
+        let (processed, encoding, _) = render_chat_blocking(
+            &request,
+            &mut request_as_rendered(&request),
+            &tokenizer,
+            Some(&placeholders),
+            order,
+            ProviderProfile::Generic,
+            None,
+            &CallTurns::default,
+            &|| false,
+            &|| false,
+            || (CallTurns::default, || false, || false),
+        )
+        .await
+        .unwrap();
+        for (route, (processed, encoding)) in
+            [("bindings", of_bindings), ("chat", (processed, encoding))]
+        {
+            assert!(processed.text.ends_with(prompt), "{}", processed.text);
+            let ids = prompt_ids(&*tokenizer, &processed.text, encoding);
+            let images = ids.iter().filter(|&&id| id == IMG).count();
+            assert_eq!(images, controls.len(), "{route}: {prompt}");
+            for control in &controls {
+                assert!(
+                    ids.windows(2).any(|pair| pair == control),
+                    "{route}: no {control:?} in {ids:?}"
+                );
+            }
+        }
     }
 }
 
