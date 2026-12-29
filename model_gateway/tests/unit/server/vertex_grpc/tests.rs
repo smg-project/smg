@@ -272,10 +272,12 @@ async fn a_refusal_becomes_a_status_with_the_error_in_its_details() {
         (403, Code::PermissionDenied),
         (404, Code::NotFound),
         (408, Code::DeadlineExceeded),
+        (409, Code::Aborted),
         (413, Code::InvalidArgument),
         (415, Code::InvalidArgument),
         (422, Code::InvalidArgument),
         (429, Code::ResourceExhausted),
+        (499, Code::Cancelled),
         (500, Code::Internal),
         (501, Code::Unimplemented),
         (502, Code::Unavailable),
@@ -309,6 +311,20 @@ async fn a_refusal_becomes_a_status_with_the_error_in_its_details() {
         let retry = details.retry_info().and_then(|retry| retry.retry_delay);
         assert_eq!(retry, Some(Duration::from_secs(7)));
     }
+}
+
+#[test]
+fn a_retry_after_is_a_number_of_seconds_or_a_date() {
+    let hour = Duration::from_secs(3600);
+    let date = |at: DateTime<Utc>| at.format("%a, %d %b %Y %H:%M:%S GMT").to_string();
+    assert_eq!(retry_after("3600"), Some(hour));
+    let ahead = retry_after(&date(Utc::now() + hour)).expect("a date");
+    assert!(
+        ahead <= hour && ahead > hour - Duration::from_secs(60),
+        "{ahead:?}"
+    );
+    assert_eq!(retry_after(&date(Utc::now() - hour)), Some(Duration::ZERO));
+    assert_eq!(retry_after("soon"), None);
 }
 
 #[tokio::test]
@@ -409,6 +425,11 @@ async fn a_stream_that_fails_ends_with_the_failures_status() {
             Code::InvalidArgument,
             "lost",
         ),
+        (
+            "data: {\"object\":\"\\u0065rror\",\"code\":503,\"at\":1e400}\n\n",
+            Code::Internal,
+            "{\"object\":\"\\u0065rror\",\"code\":503,\"at\":1e400}",
+        ),
         ("data: {\"error\":null}\n\n", Code::Ok, ""),
         ("data: {\"error\":\"\"}\n\n", Code::Ok, ""),
         ("data: {\"error\":false}\n\n", Code::Ok, ""),
@@ -432,10 +453,11 @@ async fn a_stream_that_fails_ends_with_the_failures_status() {
     assert_eq!(status.code(), Code::Unavailable);
 
     // The answer of a request preempted behind the head of a 200.
-    let route = post(|| async { events(vec![]) });
-    let (_, messages, status) = answer(&mut client(route, &[]), chat("{}")).await;
-    assert!(messages.is_empty());
-    assert_eq!(status.code(), Code::Unavailable);
+    for nothing in ["", "\r\n", ": ping\n\n"] {
+        let route = post(move || async move { events(vec![Ok(nothing)]) });
+        let (_, _, status) = answer(&mut client(route, &[]), chat("{}")).await;
+        assert_eq!(status.code(), Code::Unavailable);
+    }
 }
 
 #[tokio::test(start_paused = true)]
@@ -635,16 +657,6 @@ async fn a_request_that_names_no_model_goes_to_the_only_one() {
         assert_eq!(status.code(), Code::Ok, "{status}");
         assert_eq!(messages[0].data, received, "{models:?}");
     }
-
-    let large = format!("{{\"pad\": \"{}\"}}", " ".repeat(OFFLOAD_BYTES));
-    let route = post(|request: Request| async {
-        let read = to_bytes(request.into_body(), usize::MAX).await;
-        read.expect("the request").slice(..12)
-    });
-    let mut client = client_within(2 * OFFLOAD_BYTES, route, &["m"]);
-    let (_, messages, status) = answer(&mut client, chat(large)).await;
-    assert_eq!(status.code(), Code::Ok, "{status}");
-    assert_eq!(messages[0].data, r#"{"model":"m""#);
 }
 
 #[tokio::test]

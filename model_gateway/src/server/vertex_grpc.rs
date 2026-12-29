@@ -23,6 +23,7 @@ use axum::{
     Router,
 };
 use bytes::{Buf, Bytes, BytesMut};
+use chrono::{DateTime, Utc};
 use futures::{stream, StreamExt};
 use memchr::memmem;
 use openai_protocol::UNKNOWN_MODEL_ID;
@@ -32,10 +33,7 @@ use serde_json::{
     value::{RawValue, Value},
 };
 use smg_external_router::sse::{blank_lines, find_frame_boundary_from, parse_block};
-use tokio::{
-    task::spawn_blocking,
-    time::{timeout_at, Instant},
-};
+use tokio::time::{timeout_at, Instant};
 use tonic::{
     codec::{Codec, CompressionEncoding, EncodeBody, SingleMessageCompressionOverride, Streaming},
     metadata::MetadataMap,
@@ -62,8 +60,6 @@ const MAX_MESSAGE: usize = 1024;
 const MAX_FIELD: usize = 256;
 /// The time that a stream has to end after its last event.
 const END_WAIT: Duration = Duration::from_secs(1);
-/// The JSON from which on the route's parser leaves the runtime's threads.
-const OFFLOAD_BYTES: usize = 8 * 1024 * 1024;
 
 /// `google.api.HttpBody`, without its `extensions`.
 #[derive(Clone, PartialEq, prost::Message)]
@@ -183,6 +179,7 @@ impl Vertex {
                 limit: self.max_payload_size,
                 deadline,
                 begun: false,
+                answered: false,
                 end: None,
             };
             let messages = stream::try_unfold(answer, |mut answer| async move {
@@ -237,11 +234,7 @@ impl Vertex {
             debug!(endpoint = ?message.endpoint, "Vertex AI chat completions call");
             let body = message.http_body;
             let body = body.ok_or_else(|| Status::invalid_argument("http_body is missing"))?;
-            if body.data.len() < OFFLOAD_BYTES {
-                return Ok(self.with_only_model(body.data));
-            }
-            let named = spawn_blocking(move || self.with_only_model(body.data)).await;
-            named.map_err(|lost| Status::internal(lost.to_string()))
+            Ok(self.with_only_model(body.data))
         };
         let mut read = Some(Box::pin(read));
         Body::from_stream(stream::poll_fn(move |cx| {
@@ -327,6 +320,8 @@ struct Events {
     limit: usize,
     deadline: Option<Instant>,
     begun: bool,
+    /// An event with data is out: a keepalive has none.
+    answered: bool,
     /// How the call ends, once its last event is out.
     end: Option<Result<(), Status>>,
 }
@@ -337,16 +332,17 @@ impl Events {
             self.finish().await;
             return end.map(|()| None);
         }
-        let event = self.event().await?;
-        let begun = std::mem::replace(&mut self.begun, true);
-        let Some(data) = event else {
+        let Some(data) = self.event().await? else {
             // A preempted request can lose its answer behind the head of a 200.
             let cut = || Status::unavailable("the answer ended before its first event");
-            return if begun { Ok(None) } else { Err(cut()) };
+            return if self.answered { Ok(None) } else { Err(cut()) };
         };
         // A reader of the stream passes over a byte order mark at its very start alone.
+        let begun = std::mem::replace(&mut self.begun, true);
         let mark: &[u8] = if begun { b"" } else { b"\xef\xbb\xbf" };
-        self.end = end_after(data.strip_prefix(mark).unwrap_or(&data));
+        let event = data.strip_prefix(mark).unwrap_or(&data);
+        self.answered = self.answered || parse_block(&String::from_utf8_lossy(event)).is_some();
+        self.end = end_after(event);
         let content_type = self.content_type.clone();
         Ok(Some(HttpBody { content_type, data }))
     }
@@ -417,10 +413,12 @@ fn error_in(json: &[u8]) -> Option<Value> {
     let said = serde_json::from_slice::<Said>(json).ok()?;
     let error = said.error.map(RawValue::get);
     // What every client reads as no error.
-    let Some(error) = error.filter(|error| !matches!(*error, "false" | "0" | "\"\"")) else {
-        let itself = said.object.map(RawValue::get) == Some("\"error\"");
-        return itself.then(|| serde_json::from_slice(json).ok()).flatten();
+    let error = error.filter(|error| !matches!(*error, "false" | "0" | "\"\""));
+    let itself = || {
+        let object: String = serde_json::from_str(said.object?.get()).ok()?;
+        (object == "error").then_some(str::from_utf8(json).ok()?)
     };
+    let error = error.or_else(itself)?;
     match serde_json::from_str(error) {
         Ok(Value::String(message)) => Some(json!({ "message": message })),
         Ok(error @ Value::Object(_)) => Some(error),
@@ -435,7 +433,9 @@ fn code_of(http: u16) -> Code {
         403 => Code::PermissionDenied,
         404 => Code::NotFound,
         408 | 504 => Code::DeadlineExceeded,
+        409 => Code::Aborted,
         429 => Code::ResourceExhausted,
+        499 => Code::Cancelled,
         501 => Code::Unimplemented,
         502 | 503 => Code::Unavailable,
         400..=499 => Code::InvalidArgument,
@@ -452,14 +452,17 @@ fn refusal(http: StatusCode, headers: HeaderMap, body: &[u8]) -> Status {
         json!({ "message": format!("{http}: {text}") })
     });
     let after = headers.get(header::RETRY_AFTER);
-    let after = after.and_then(|value| value.to_str().ok()?.parse().ok());
-    status_of(
-        code,
-        &error,
-        Some(http),
-        after.map(Duration::from_secs),
-        headers,
-    )
+    let after = after.and_then(|value| retry_after(value.to_str().ok()?));
+    status_of(code, &error, Some(http), after, headers)
+}
+
+/// The time that a `Retry-After` tells, by a number of seconds or by a date.
+fn retry_after(value: &str) -> Option<Duration> {
+    if let Ok(seconds) = value.parse() {
+        return Some(Duration::from_secs(seconds));
+    }
+    let date = DateTime::parse_from_rfc2822(value).ok()?;
+    Some((date.to_utc() - Utc::now()).to_std().unwrap_or_default())
 }
 
 /// How a stream ends after `event`, if that is its last one: `[DONE]`, or an error.
