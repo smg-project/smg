@@ -15,8 +15,8 @@ pub trait TenantPolicyResolver: Send + Sync {
 /// Static in-memory resolver: a `HashMap` of explicit per-tenant overrides plus a single default
 /// policy applied to every other tenant.
 pub struct StaticTenantPolicyResolver {
-    pub(crate) policies: HashMap<TenantKey, TenantPolicy>,
-    pub(crate) default: TenantPolicy,
+    policies: HashMap<TenantKey, TenantPolicy>,
+    default: TenantPolicy,
 }
 
 impl StaticTenantPolicyResolver {

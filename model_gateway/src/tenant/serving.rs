@@ -1,13 +1,7 @@
 use std::collections::HashSet;
 
 use super::{is_canonical_serving_tenant_key, TenantKey, MAX_TENANT_ID_LEN};
-use crate::{
-    config::RouterConfig,
-    middleware::{
-        auth::AuthConfig,
-        scheduler::{StaticTenantPolicyResolver, TenantPolicyResolver},
-    },
-};
+use crate::{config::RouterConfig, middleware::auth::AuthConfig};
 
 #[derive(Default)]
 pub(crate) struct ServingTenants {
@@ -31,27 +25,13 @@ impl ServingTenants {
         }
     }
 
-    /// With serving auth, the keys exhaust the callers. Otherwise an unlisted
-    /// IP can take the default under the same wildcard as a band-zero probe.
-    pub(crate) fn candidates<'a>(
-        &'a self,
-        classes: Option<&'a StaticTenantPolicyResolver>,
-    ) -> (i32, impl Iterator<Item = &'a str>) {
-        let open = classes.filter(|_| self.authenticated.is_empty());
-        let unlisted = open.map_or(0, |resolver| resolver.default.max_class.band().max(0));
-        let overrides = open
-            .into_iter()
-            .flat_map(|resolver| resolver.policies.keys());
-        let keys = self.authenticated.iter().chain(overrides);
-        (unlisted, keys.map(TenantKey::as_str))
+    /// With serving auth, the keys exhaust the callers.
+    pub(crate) fn candidates(&self) -> impl Iterator<Item = &str> {
+        self.authenticated.iter().map(TenantKey::as_str)
     }
 
-    pub(crate) fn band_for(
-        &self,
-        classes: Option<&StaticTenantPolicyResolver>,
-        key: &str,
-    ) -> Option<i32> {
-        let tenant = TenantKey::new(key);
+    /// The band of the caller that `key` names: zero, or none where no caller resolves to it.
+    pub(crate) fn band_for(&self, key: &str) -> Option<i32> {
         let resolves = if self.authenticated.is_empty() {
             is_canonical_serving_tenant_key(key)
                 && !key.starts_with("auth:")
@@ -59,8 +39,8 @@ impl ServingTenants {
                     .strip_prefix("header:")
                     .is_none_or(|id| self.trust_header && id.len() <= MAX_TENANT_ID_LEN)
         } else {
-            self.authenticated.contains(&tenant)
+            self.authenticated.contains(&TenantKey::new(key))
         };
-        resolves.then(|| classes.map_or(0, |resolver| resolver.policy(&tenant).max_class.band()))
+        resolves.then_some(0)
     }
 }
