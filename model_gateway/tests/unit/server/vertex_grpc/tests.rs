@@ -1,9 +1,11 @@
 use std::{convert::Infallible, future::pending, pin::Pin, sync::Mutex, task::Context};
 
 use axum::Json;
+use chrono::{DateTime, Utc};
 use http::{uri::PathAndQuery, HeaderName};
 use openai_protocol::model_card::ModelCard;
 use prost::Message;
+use tokio::runtime::Builder;
 use tonic::{client::Grpc, Request as Call};
 
 use super::*;
@@ -316,15 +318,19 @@ async fn a_refusal_becomes_a_status_with_the_error_in_its_details() {
 #[test]
 fn a_retry_after_is_a_number_of_seconds_or_a_date() {
     let hour = Duration::from_secs(3600);
-    let date = |at: DateTime<Utc>| at.format("%a, %d %b %Y %H:%M:%S GMT").to_string();
     assert_eq!(retry_after("3600"), Some(hour));
-    let ahead = retry_after(&date(Utc::now() + hour)).expect("a date");
-    assert!(
-        ahead <= hour && ahead > hour - Duration::from_secs(60),
-        "{ahead:?}"
-    );
-    assert_eq!(retry_after(&date(Utc::now() - hour)), Some(Duration::ZERO));
     assert_eq!(retry_after("soon"), None);
+    // The form that is sent, and the two older ones that a reader has to take.
+    for form in [
+        "%a, %d %b %Y %H:%M:%S GMT",
+        "%A, %d-%b-%y %H:%M:%S GMT",
+        "%a %b %e %H:%M:%S %Y",
+    ] {
+        let told = |at: DateTime<Utc>| retry_after(&at.format(form).to_string());
+        let ahead = told(Utc::now() + hour).expect(form);
+        assert!(ahead <= hour && ahead > hour - Duration::from_secs(60));
+        assert_eq!(told(Utc::now() - hour), Some(Duration::ZERO), "{form}");
+    }
 }
 
 #[tokio::test]
@@ -656,6 +662,26 @@ async fn a_request_that_names_no_model_goes_to_the_only_one() {
         let (_, messages, status) = answer(&mut client, chat(sent.to_owned())).await;
         assert_eq!(status.code(), Code::Ok, "{status}");
         assert_eq!(messages[0].data, received, "{models:?}");
+    }
+}
+
+#[test]
+fn a_long_request_is_read_on_a_runtime_of_one_thread_and_of_many() {
+    for mut runtime in [Builder::new_current_thread(), Builder::new_multi_thread()] {
+        let call = async {
+            let route = post(|request: Request| async {
+                let read = to_bytes(request.into_body(), usize::MAX).await;
+                read.expect("the request").slice(..12)
+            });
+            let mut client = client_within(2 * LONG_JSON, route, &["m"]);
+            let long = format!("{{\"pad\": \"{}\"}}", " ".repeat(LONG_JSON));
+            let (_, messages, status) = answer(&mut client, chat(long)).await;
+            assert_eq!(status.code(), Code::Ok, "{status}");
+            assert_eq!(messages[0].data, r#"{"model":"m""#);
+        };
+        let runtime = runtime.enable_all().build().expect("a runtime");
+        let called = runtime.block_on(runtime.spawn(call));
+        called.expect("the call");
     }
 }
 

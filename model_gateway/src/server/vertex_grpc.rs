@@ -11,7 +11,7 @@ use std::{
         Arc, OnceLock,
     },
     task::Poll,
-    time::Duration,
+    time::{Duration, SystemTime},
 };
 
 use axum::{
@@ -23,7 +23,6 @@ use axum::{
     Router,
 };
 use bytes::{Buf, Bytes, BytesMut};
-use chrono::{DateTime, Utc};
 use futures::{stream, StreamExt};
 use memchr::memmem;
 use openai_protocol::UNKNOWN_MODEL_ID;
@@ -33,7 +32,11 @@ use serde_json::{
     value::{RawValue, Value},
 };
 use smg_external_router::sse::{blank_lines, find_frame_boundary_from, parse_block};
-use tokio::time::{timeout_at, Instant};
+use tokio::{
+    runtime::{Handle, RuntimeFlavor},
+    task::block_in_place,
+    time::{timeout_at, Instant},
+};
 use tonic::{
     codec::{Codec, CompressionEncoding, EncodeBody, SingleMessageCompressionOverride, Streaming},
     metadata::MetadataMap,
@@ -60,6 +63,8 @@ const MAX_MESSAGE: usize = 1024;
 const MAX_FIELD: usize = 256;
 /// The time that a stream has to end after its last event.
 const END_WAIT: Duration = Duration::from_secs(1);
+/// The JSON from which on the route's parser leaves the runtime's threads.
+const LONG_JSON: usize = 8 * 1024 * 1024;
 
 /// `google.api.HttpBody`, without its `extensions`.
 #[derive(Clone, PartialEq, prost::Message)]
@@ -234,7 +239,11 @@ impl Vertex {
             debug!(endpoint = ?message.endpoint, "Vertex AI chat completions call");
             let body = message.http_body;
             let body = body.ok_or_else(|| Status::invalid_argument("http_body is missing"))?;
-            Ok(self.with_only_model(body.data))
+            let json = body.data;
+            if json.len() < LONG_JSON {
+                return Ok(self.with_only_model(json));
+            }
+            Ok(set_apart(|| self.with_only_model(json)))
         };
         let mut read = Some(Box::pin(read));
         Body::from_stream(stream::poll_fn(move |cx| {
@@ -461,8 +470,8 @@ fn retry_after(value: &str) -> Option<Duration> {
     if let Ok(seconds) = value.parse() {
         return Some(Duration::from_secs(seconds));
     }
-    let date = DateTime::parse_from_rfc2822(value).ok()?;
-    Some((date.to_utc() - Utc::now()).to_std().unwrap_or_default())
+    let date = httpdate::parse_http_date(value).ok()?;
+    Some(date.duration_since(SystemTime::now()).unwrap_or_default())
 }
 
 /// How a stream ends after `event`, if that is its last one: `[DONE]`, or an error.
@@ -571,6 +580,15 @@ fn deadline_of(headers: &HeaderMap) -> Result<Option<Instant>, Status> {
     let timeout =
         read().ok_or_else(|| Status::invalid_argument("grpc-timeout is not a timeout"))?;
     Ok(Instant::now().checked_add(timeout))
+}
+
+/// Runs `work` here and leaves the thread's other tasks to another one, where the runtime has more
+/// than one. A job of the blocking pool could wait for its turn, and outlive the call.
+fn set_apart<T>(work: impl FnOnce() -> T) -> T {
+    match Handle::current().runtime_flavor() {
+        RuntimeFlavor::MultiThread => block_in_place(work),
+        _ => work(),
+    }
 }
 
 async fn within<F: Future>(deadline: Option<Instant>, work: F) -> Result<F::Output, Status> {
