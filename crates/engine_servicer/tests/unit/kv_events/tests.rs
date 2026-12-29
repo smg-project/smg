@@ -919,7 +919,6 @@ async fn a_batch_queues_no_refresh_without_a_source_or_for_its_own_rank() {
         last_telemetry_at: BTreeMap::new(),
         yield_before_next: false,
         has_unstamped_buffered: false,
-        signal_read: None,
     };
     without_source.clocks[0].schedule_trailing_refresh(t0);
     let due_at = without_source.clocks[0].trailing_refresh_at();
@@ -961,7 +960,6 @@ async fn a_batch_queues_no_refresh_without_a_source_or_for_its_own_rank() {
         last_telemetry_at: BTreeMap::new(),
         yield_before_next: false,
         has_unstamped_buffered: false,
-        signal_read: None,
     };
     with_source.clocks[0].schedule_trailing_refresh(t0);
     assert!(!with_source.queue_overdue_refreshes(Some(0)).await);
@@ -1030,7 +1028,6 @@ async fn subscriber_stamped_rate_limits_and_reused_tick_sleep_fires() {
         last_telemetry_at: BTreeMap::new(),
         yield_before_next: false,
         has_unstamped_buffered: false,
-        signal_read: None,
     };
     let send = |seq: u64| {
         let batch = common::KvEventBatch {
@@ -1176,7 +1173,6 @@ async fn suppressed_final_batch_schedules_trailing_refresh_cancelled_by_newer_st
         last_telemetry_at: BTreeMap::new(),
         yield_before_next: false,
         has_unstamped_buffered: false,
-        signal_read: None,
     };
     let send = |seq: u64| {
         let batch = common::KvEventBatch {
@@ -1385,7 +1381,6 @@ async fn slow_if_changed_read_crossing_max_gap_stamps_instead_of_suppressing() {
         last_telemetry_at: BTreeMap::new(),
         yield_before_next: false,
         has_unstamped_buffered: false,
-        signal_read: None,
     };
     let send = |seq: u64| {
         let batch = common::KvEventBatch {
@@ -1495,7 +1490,6 @@ async fn overdue_trailing_refresh_runs_before_routine_tick_heartbeat_on_late_wak
         last_telemetry_at: BTreeMap::new(),
         yield_before_next: false,
         has_unstamped_buffered: false,
-        signal_read: None,
     };
     let send = |rank: i32, seq: u64| {
         let batch = common::KvEventBatch {
@@ -1655,7 +1649,6 @@ async fn coincident_trailing_refresh_and_tick_do_not_duplicate_rank_on_concurren
         last_telemetry_at: BTreeMap::new(),
         yield_before_next: false,
         has_unstamped_buffered: false,
-        signal_read: None,
     };
     let send = |rank: i32, seq: u64| {
         let batch = common::KvEventBatch {
@@ -1774,7 +1767,6 @@ async fn busy_rank_trailing_refreshes_cannot_starve_overdue_routine_load_tick() 
         last_telemetry_at: BTreeMap::new(),
         yield_before_next: false,
         has_unstamped_buffered: false,
-        signal_read: None,
     };
     let send = |rank: i32, seq: u64| {
         let batch = common::KvEventBatch {
@@ -1959,7 +1951,6 @@ async fn unavailable_load_sample_retries_trailing_refresh_without_spinning() {
         last_telemetry_at: BTreeMap::new(),
         yield_before_next: false,
         has_unstamped_buffered: false,
-        signal_read: None,
     };
     let send = |rank: i32, seq: u64| {
         let batch = common::KvEventBatch {
@@ -2014,7 +2005,7 @@ async fn unavailable_load_sample_retries_trailing_refresh_without_spinning() {
 
     loads.available[1].store(false, Ordering::Relaxed);
     tokio::time::advance(Duration::from_millis(955)).await;
-    subscriber.queue_due_records(tokio::time::Instant::now(), true, &[], None);
+    subscriber.queue_due_records(tokio::time::Instant::now(), true, None, &[], None);
     assert_eq!(subscriber.clocks[1].trailing_refresh_at(), None);
 }
 
@@ -2094,7 +2085,6 @@ async fn overdue_trailing_refresh_preempts_another_ranks_replay_and_snapshot() {
         last_telemetry_at: BTreeMap::new(),
         yield_before_next: false,
         has_unstamped_buffered: false,
-        signal_read: None,
     };
 
     let r0_1 = next_batch(&mut replay_sub).await;
@@ -2210,7 +2200,6 @@ async fn overdue_trailing_refresh_preempts_another_ranks_replay_and_snapshot() {
         last_telemetry_at: BTreeMap::new(),
         yield_before_next: false,
         has_unstamped_buffered: false,
-        signal_read: None,
     };
 
     let c0 = next_batch(&mut snap_sub).await;
@@ -2314,7 +2303,6 @@ async fn overdue_trailing_refresh_preempts_another_ranks_live_batch_under_backpr
         last_telemetry_at: BTreeMap::new(),
         yield_before_next: false,
         has_unstamped_buffered: false,
-        signal_read: None,
     };
     let send = |rank: i32, seq: u64| {
         let batch = common::KvEventBatch {
@@ -2490,7 +2478,6 @@ async fn slow_load_read_defers_batch_for_another_ranks_overdue_refresh() {
         last_telemetry_at: BTreeMap::new(),
         yield_before_next: false,
         has_unstamped_buffered: false,
-        signal_read: None,
     };
     let send = |rank: i32, seq: u64| {
         let batch = common::KvEventBatch {
@@ -2689,7 +2676,6 @@ async fn slow_load_read_defers_batch_for_another_ranks_overdue_refresh() {
         last_telemetry_at: BTreeMap::new(),
         yield_before_next: false,
         has_unstamped_buffered: false,
-        signal_read: None,
     };
 
     let c0 = next_batch(&mut snap_sub).await;
@@ -2837,7 +2823,6 @@ async fn rate_limited_stamps_and_trailing_refreshes_preserve_age_ms() {
         last_telemetry_at: BTreeMap::new(),
         yield_before_next: false,
         has_unstamped_buffered: false,
-        signal_read: None,
     };
     let send = |rank: i32, seq: u64| {
         let batch = common::KvEventBatch {
@@ -7526,9 +7511,8 @@ async fn buffered_due_rank_age_excludes_earlier_rank_read_time() {
         last_telemetry_at: BTreeMap::new(),
         yield_before_next: false,
         has_unstamped_buffered: false,
-        signal_read: None,
     };
-    subscriber.queue_due_records(t0, true, &[], None);
+    subscriber.queue_due_records(t0, true, None, &[], None);
     assert_eq!(subscriber.due.len(), 2);
     assert_eq!(
         subscriber.clocks[1].stamp_gate(t0 + Duration::from_millis(95)),
@@ -7581,7 +7565,6 @@ async fn buffered_due_rank_age_excludes_earlier_rank_read_time() {
         last_telemetry_at: BTreeMap::new(),
         yield_before_next: false,
         has_unstamped_buffered: false,
-        signal_read: None,
     };
     let Stamped::Ready(first_evt) = evt_sub
         .stamped(common::KvEventBatch {
@@ -8179,7 +8162,6 @@ async fn tonic_encode_body_flushes_unstamped_batches_before_due_load_only_record
         last_telemetry_at: BTreeMap::new(),
         yield_before_next: false,
         has_unstamped_buffered: false,
-        signal_read: None,
     };
     tick_sub.clocks[1].sent(&common::EngineLoad::default(), None, t0);
     let tick_stream: BoxStream<common::KvEventBatch> =
@@ -8265,7 +8247,6 @@ async fn tonic_encode_body_flushes_unstamped_batches_before_due_load_only_record
         last_telemetry_at: BTreeMap::new(),
         yield_before_next: false,
         has_unstamped_buffered: false,
-        signal_read: None,
     };
     refresh_sub.clocks[0].sent(&common::EngineLoad::default(), None, t_now);
     let suppressed = refresh_sub

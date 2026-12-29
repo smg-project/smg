@@ -326,7 +326,6 @@ async fn publisher_incarnation_rides_every_stamped_suppressed_and_load_only_path
         last_telemetry_at: BTreeMap::new(),
         yield_before_next: false,
         has_unstamped_buffered: false,
-        signal_read: None,
     };
     let send = |rank: i32, seq: u64| {
         let batch = common::KvEventBatch {
@@ -471,7 +470,6 @@ async fn publisher_incarnation_rides_every_stamped_suppressed_and_load_only_path
         last_telemetry_at: BTreeMap::new(),
         yield_before_next: false,
         has_unstamped_buffered: false,
-        signal_read: None,
     };
     let _ = tx_bare.send(Live::Batch(Arc::new(LiveBatch::new(
         common::KvEventBatch {
@@ -492,7 +490,7 @@ struct Counted {
     running: [AtomicU64; 2],
     /// A request of the first rank ends right behind its next read.
     ends_at_read: AtomicBool,
-    asked: AtomicU64,
+    asked: [AtomicU64; 2],
     moved: LoadSignal,
 }
 
@@ -501,7 +499,7 @@ impl Counted {
         Arc::new(Self {
             running: [AtomicU64::new(first), AtomicU64::new(second)],
             ends_at_read: AtomicBool::new(false),
-            asked: AtomicU64::new(0),
+            asked: [AtomicU64::new(0), AtomicU64::new(0)],
             moved: LoadSignal::default(),
         })
     }
@@ -509,6 +507,10 @@ impl Counted {
     fn runs(&self, rank: usize, running: u64) {
         self.running[rank].store(running, Ordering::Relaxed);
         self.moved.bump();
+    }
+
+    fn asked(&self) -> [u64; 2] {
+        [0, 1].map(|rank: usize| self.asked[rank].load(Ordering::Relaxed))
     }
 
     fn subscriber(self: &Arc<Self>, rx: broadcast::Receiver<Live>) -> Subscriber {
@@ -550,15 +552,14 @@ impl Counted {
             last_telemetry_at: BTreeMap::new(),
             yield_before_next: false,
             has_unstamped_buffered: false,
-            signal_read: None,
         }
     }
 }
 
 impl LoadSource for Counted {
     fn load(&self, dp_rank: Option<i32>) -> Option<common::EngineLoad> {
-        self.asked.fetch_add(1, Ordering::Relaxed);
         let rank = usize::try_from(dp_rank?).ok()?;
+        self.asked[rank].fetch_add(1, Ordering::Relaxed);
         let running = self.running[rank].load(Ordering::Relaxed);
         if rank == 0 && self.ends_at_read.swap(false, Ordering::Relaxed) {
             self.runs(0, running - 1);
@@ -597,11 +598,11 @@ async fn a_request_that_ends_is_reported_ahead_of_the_load_tick() {
     hear(&mut sub).await;
     wait().await;
     engine.runs(0, 2);
-    let asked = engine.asked.load(Ordering::Relaxed);
+    let [first, second] = engine.asked();
     hear(&mut sub).await;
     assert_eq!(
-        engine.asked.load(Ordering::Relaxed) - asked,
-        2,
+        engine.asked(),
+        [first + 1, second + 1],
         "one read a rank finds the end and is the record sent"
     );
     engine.runs(0, 1);
@@ -620,6 +621,16 @@ async fn a_request_that_ends_is_reported_ahead_of_the_load_tick() {
         ],
         "a start waits for the tick; an end goes out at once, one read each 20 ms"
     );
+
+    tokio::time::advance(DEFAULT_LOAD_TICK).await;
+    engine.runs(0, 0);
+    let [first, second] = engine.asked();
+    let batch = next_batch(&mut sub).await;
+    let record = record_of(&batch);
+    assert_eq!(start.elapsed(), DEFAULT_LOAD_TICK * 4, "at a tick");
+    assert_eq!((batch.dp_rank, record.running_requests), (Some(0), 0));
+    assert_eq!(record.max_total_num_tokens, Some(4_096), "the tick's own");
+    assert_eq!(engine.asked(), [first + 1, second + 1], "one read a rank");
 }
 
 #[tokio::test(start_paused = true)]
@@ -683,53 +694,165 @@ async fn a_request_that_ends_is_reported_between_another_ranks_buffered_batches(
         assert_eq!(first.dp_rank, Some(0), "{from}");
         assert_eq!(record_of(&first).running_requests, 2, "{from}");
 
-        engine.runs(0, 1);
-        let ended = tokio::time::Instant::now();
         let mut passed = 0;
-        let record = loop {
-            tokio::time::advance(STEP).await;
-            let batch = next_batch(&mut sub).await;
-            if batch.dp_rank == Some(0) {
-                break batch;
+        for running in [1, 0] {
+            engine.runs(0, running);
+            let ended = tokio::time::Instant::now();
+            let record = loop {
+                tokio::time::advance(STEP).await;
+                let batch = next_batch(&mut sub).await;
+                if batch.dp_rank == Some(0) {
+                    break batch;
+                }
+                passed += u64::from(!load_only_marker(&batch));
+            };
+            assert!(load_only_marker(&record), "{from}");
+            let stated = u64::from(record_of(&record).running_requests);
+            assert_eq!(stated, running, "{from}");
+            assert!(ended.elapsed() >= STAMP_MAX_GAP, "{from}: read too soon");
+            if ended.elapsed() > STAMP_MAX_GAP + STEP || passed >= BATCHES {
+                late.push((from, running, ended.elapsed().as_millis(), passed));
             }
-            passed += u64::from(!load_only_marker(&batch));
-        };
-        assert!(load_only_marker(&record), "{from}");
-        assert_eq!(record_of(&record).running_requests, 1, "{from}");
-        if ended.elapsed() > STAMP_MAX_GAP + STEP || passed >= BATCHES {
-            late.push((from, ended.elapsed().as_millis(), passed));
         }
     }
-    assert!(late.is_empty(), "(source, ms, batches ahead): {late:?}");
+    assert!(
+        late.is_empty(),
+        "(source, running, ms, batches ahead): {late:?}"
+    );
+}
+
+fn event(rank: i32, sequence_number: u64) -> common::KvEventBatch {
+    common::KvEventBatch {
+        sequence_number,
+        dp_rank: Some(rank),
+        ..Default::default()
+    }
+}
+
+/// Hands `sub` the batches as a replay and reads them.
+async fn replayed(sub: &mut Subscriber, batches: &[(i32, u64)]) -> Vec<Option<u32>> {
+    let mut running = Vec::new();
+    for &(rank, sequence) in batches {
+        sub.replay
+            .push_back(EncodedBatch::new(&event(rank, sequence)));
+        let batch = next_batch(sub).await;
+        assert!(!load_only_marker(&batch));
+        running.push(batch.load.map(|load| load.running_requests));
+    }
+    running
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_request_that_ends_while_its_ranks_batch_is_stamped_is_reported_at_once() {
-    let batch = |sequence_number| {
-        EncodedBatch::new(&common::KvEventBatch {
-            sequence_number,
-            dp_rank: Some(0),
-            ..Default::default()
-        })
-    };
+async fn a_request_that_ends_behind_its_ranks_sample_is_reported_within_the_gap() {
+    let mut behind = Vec::new();
+    for (case, primed, runs) in [
+        ("first stamp", 1, 2),
+        ("later stamp", 0, 2),
+        ("behind a start that no record told", 0, 3),
+    ] {
+        let engine = Counted::new(2, 5);
+        let (_live, rx) = broadcast::channel(4);
+        let mut sub = engine.subscriber(rx);
+        replayed(&mut sub, &[(primed, 1)]).await;
+        tokio::time::advance(Duration::from_millis(25)).await;
+        if runs > 2 {
+            engine.runs(0, runs);
+            let [asked, _] = engine.asked();
+            replayed(&mut sub, &[(1, 1)]).await;
+            assert_eq!(engine.asked()[0], asked + 1, "the start is read");
+            tokio::time::advance(Duration::from_millis(25)).await;
+        }
+        let ended = tokio::time::Instant::now();
+        engine.ends_at_read.store(true, Ordering::Relaxed);
+        let stamped = u32::try_from(runs).ok();
+        assert_eq!(replayed(&mut sub, &[(0, 2)]).await, [stamped], "{case}");
+
+        let record = next_batch(&mut sub).await;
+        assert!(load_only_marker(&record), "{case}");
+        assert_eq!(record.dp_rank, Some(0), "{case}");
+        let stated = u64::from(record_of(&record).running_requests);
+        assert_eq!(stated, runs - 1, "{case}");
+        behind.push((case, ended.elapsed().as_millis()));
+    }
+    assert!(behind.iter().all(|(_, ms)| *ms == 20), "{behind:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn counts_that_fall_at_each_poll_hold_back_no_batch_and_no_failure() {
+    for falling in [0, 1] {
+        let engine = Counted::new(100, 100);
+        let (live, rx) = broadcast::channel(4);
+        let mut sub = engine.subscriber(rx);
+        replayed(&mut sub, &[(0, 1), (1, 1)]).await;
+        let batch = Arc::new(LiveBatch::new(event(0, 2), 1));
+        let _ = live.send(Live::Batch(batch));
+        let _ = live.send(Live::Failed("gone".to_string()));
+
+        let mut load_only = Vec::new();
+        for running in (80..100).rev() {
+            tokio::time::advance(Duration::from_millis(25)).await;
+            engine.runs(falling, running);
+            match sub.next().await.expect("the stream is open") {
+                Ok(batch) => load_only.push(load_only_marker(&batch)),
+                Err(_) => break,
+            }
+        }
+        assert_eq!(load_only, [true, false, true], "rank {falling} falls");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_write_during_a_trailing_refresh_is_read_behind_the_tick() {
+    let engine = Counted::new(2, 5);
+    let (_live, rx) = broadcast::channel(4);
+    let start = tokio::time::Instant::now();
+    let mut sub = engine.subscriber(rx);
+    tokio::time::advance(Duration::from_millis(70)).await;
+    replayed(&mut sub, &[(0, 1), (1, 1)]).await;
+    tokio::time::advance(Duration::from_millis(10)).await;
+    assert_eq!(replayed(&mut sub, &[(0, 2)]).await, [None]);
+    assert_eq!(
+        sub.clocks[0].trailing_refresh_at(),
+        Some(start + DEFAULT_LOAD_TICK),
+        "the refresh and the tick fall together"
+    );
+    tokio::time::advance(STAMP_MAX_GAP).await;
+
+    engine.runs(1, 6);
+    engine.ends_at_read.store(true, Ordering::Relaxed);
+    let [first, second] = engine.asked();
+    let mut heard = Vec::new();
+    for _ in 0..3 {
+        let batch = next_batch(&mut sub).await;
+        let running = record_of(&batch).running_requests;
+        heard.push((start.elapsed().as_millis(), batch.dp_rank, running));
+        if heard.len() == 1 {
+            assert_eq!(engine.asked(), [first + 1, second + 1], "one read a rank");
+        }
+    }
+    assert_eq!(
+        heard,
+        [(100, Some(0), 2), (100, Some(1), 6), (120, Some(0), 1)]
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_unread_write_leaves_a_batchs_own_refresh_with_the_batch() {
     let engine = Counted::new(2, 5);
     let (_live, rx) = broadcast::channel(4);
     let mut sub = engine.subscriber(rx);
-    sub.replay.push_back(batch(1));
-    assert_eq!(record_of(&next_batch(&mut sub).await).running_requests, 2);
+    replayed(&mut sub, &[(0, 1), (1, 1)]).await;
+    tokio::time::advance(Duration::from_millis(5)).await;
+    assert_eq!(replayed(&mut sub, &[(0, 2)]).await, [None]);
+    let due_at = sub.clocks[0].trailing_refresh_at();
+    assert!(due_at.is_some());
 
     tokio::time::advance(STAMP_MAX_GAP).await;
-    let ended = tokio::time::Instant::now();
-    engine.ends_at_read.store(true, Ordering::Relaxed);
-    sub.replay.push_back(batch(2));
-    loop {
-        let next = next_batch(&mut sub).await;
-        let running = next.load.as_ref().map(|load| load.running_requests);
-        if (next.dp_rank, running) == (Some(0), Some(1)) {
-            break;
-        }
-    }
-    assert_eq!(ended.elapsed(), Duration::ZERO);
+    engine.runs(1, 6);
+    assert!(!sub.queue_overdue_refreshes(Some(0)).await);
+    assert!(sub.due.is_empty());
+    assert_eq!(sub.clocks[0].trailing_refresh_at(), due_at);
+    assert_eq!(replayed(&mut sub, &[(0, 3)]).await, [Some(2)]);
 }
 
 #[tokio::test(start_paused = true)]
