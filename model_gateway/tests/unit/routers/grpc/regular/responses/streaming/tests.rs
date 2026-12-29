@@ -2354,19 +2354,14 @@ async fn spawn_mcp_server(call_result: Value) -> (String, tokio::task::AbortHand
         if request.get("id").is_none() {
             return StatusCode::ACCEPTED.into_response();
         }
+        let tools = ["echo", "refuse"].map(|name| json!({ "name": name, "description": "test tool", "inputSchema": { "type": "object" } }));
         let result = match method {
             "initialize" => json!({
                 "protocolVersion": request["params"]["protocolVersion"],
                 "capabilities": { "tools": {} },
                 "serverInfo": { "name": "test-mcp", "version": "0" },
             }),
-            "tools/list" => json!({
-                "tools": ["echo", "refuse"].map(|name| json!({
-                    "name": name,
-                    "description": "test tool",
-                    "inputSchema": { "type": "object" },
-                })),
-            }),
+            "tools/list" => json!({ "tools": tools }),
             "prompts/list" => json!({ "prompts": [] }),
             "resources/list" => json!({ "resources": [] }),
             "tools/call" if request["params"]["name"] == "refuse" => {
@@ -2555,6 +2550,28 @@ async fn run_two_turn_streaming_mcp_loop_stored(
         recording,
         background_registry,
     )
+}
+
+#[tokio::test]
+async fn a_streamed_tool_loop_logs_under_its_requests_span() {
+    use std::sync::Mutex;
+
+    use tracing::{info_span, Span};
+
+    use crate::observability::logging::test_support::every_line;
+
+    let _logs = every_line();
+    let request = info_span!("http_request");
+    let seen = Arc::new(Mutex::new(None));
+    let decoding = Arc::clone(&seen);
+    run_two_turn_streaming_mcp_loop_stored("tool-loop-span-model", false, None, |_, _, _| {
+        Box::new(move || *decoding.lock().unwrap() = Span::current().id())
+    })
+    .instrument(request.clone())
+    .await;
+
+    assert!(request.id().is_some());
+    assert_eq!(*seen.lock().unwrap(), request.id());
 }
 
 #[test]

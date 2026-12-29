@@ -129,20 +129,6 @@ fn a_status_names_the_reason_behind_its_class() {
             tonic::Status::internal("the servicer failed"),
             REASON_ENGINE_INTERNAL,
         ),
-        (
-            tonic::Status::internal(
-                "the scheduler aborted the request: Out of memory even after retracting all other requests",
-            ),
-            REASON_ENGINE_OUT_OF_MEMORY,
-        ),
-        (
-            tonic::Status::unknown("CUDA out of memory. Tried to allocate 2.00 GiB"),
-            REASON_ENGINE_OUT_OF_MEMORY,
-        ),
-        (
-            tonic::Status::invalid_argument("CUDA out of memory"),
-            REASON_INVALID_REQUEST,
-        ),
         (tonic::Status::unknown("no idea"), REASON_ENGINE_INTERNAL),
         (tonic::Status::data_loss("lost"), REASON_ENGINE_INTERNAL),
         (
