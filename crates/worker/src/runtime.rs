@@ -1810,6 +1810,8 @@ impl WorkerRuntime {
         self.set_stall_locked(&mut since, None)
     }
 
+    /// A failure of the worker's own transport, or a sibling's stream that the engine refused with
+    /// nothing heard from the worker since.
     pub fn transport_failure_pending(&self) -> bool {
         self.silent_since_failure(Duration::ZERO)
     }
