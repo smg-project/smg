@@ -387,6 +387,7 @@ fn an_encode_request_counts_its_pairs_two_sides_once() {
             media: MediaCounts::default(),
             references: References::None,
             kept: None,
+            places: None,
         };
         let headers = keyed();
         let inputs = PlacementInputs {

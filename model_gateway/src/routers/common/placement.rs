@@ -3501,6 +3501,8 @@ pub(crate) struct EncodeAsk<'a> {
     pub media: MediaCounts,
     pub references: References,
     pub kept: Option<&'a smg_grand_central::engine::RuleCell>,
+    /// The encoders the items may go to, by their places in the pool, ascending. `None`: every one.
+    pub places: Option<&'a [u32]>,
 }
 
 #[derive(Clone, Copy)]
@@ -3588,6 +3590,7 @@ fn with_pair_request<'e, R>(
                 &encode.columns.prefill_classes,
             );
             lists.prepared_input = encode.columns.prepared_input;
+            lists.encoders_places = encode.places;
             let lists = WorkerLists::Encode(lists);
             let mut request = place_request(model_id, lists, &inputs, &tried, wire, stated);
             request.encode = Some(encode.items);

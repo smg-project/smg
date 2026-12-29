@@ -1,0 +1,23 @@
+# The same spec under a binding that sheds where the encode workers it could use are overloaded.
+apiVersion: smg.policy/v1
+admissions:
+  worker_load:
+    load_limits:
+      encode:
+        - { limit: 8, metrics: [{ name: load.queued }] }
+profiles:
+  encode_side:
+    filter: [healthy, not-overloaded]
+    pick: round-robin
+  prefill_side:
+    filter: [healthy, not-overloaded]
+    pick: round-robin
+  decode_side:
+    filter: [healthy, not-overloaded]
+    pick: round-robin
+bindings:
+  - match: { model: "*" }
+    plan: epd
+    profile: { encode: encode_side, prefill: prefill_side, decode: decode_side }
+    admission: worker_load
+    overload: { shed_when_all_vetoed: true }

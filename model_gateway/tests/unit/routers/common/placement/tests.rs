@@ -6314,6 +6314,7 @@ fn an_encode_requests_ring_is_the_one_of_the_generation_it_holds() {
         media: MediaCounts::default(),
         references: References::None,
         kept: None,
+        places: None,
     };
     let lent = with_pair_request(
         engine,
@@ -7828,10 +7829,22 @@ pub(crate) fn hearing_encode_on(policies: &PolicyRegistry) -> Heard {
     hearing_under(policies, document.expect("the three sides' presets"), false)
 }
 
+pub(crate) fn hearing_encode_refused_on(policies: &PolicyRegistry) -> Heard {
+    let document = PolicySpec::epd_presets("round_robin", "round_robin", "round_robin");
+    let mut document = document.expect("the three sides' presets");
+    let encode = document.profiles.get_mut("encode");
+    let encode = encode.expect("the encode side's profile");
+    encode.filter.push("nobody".into());
+    hearing_under(policies, document, false)
+}
+
 fn hearing_under(policies: &PolicyRegistry, mut document: PolicySpec, sides: bool) -> Heard {
     let heard = Heard::default();
     let kept = Arc::clone(&heard);
     let mut stages = StageRegistry::builtin();
+    stages
+        .filter("nobody", || Box::new(Nobody))
+        .expect("a free name");
     let hears = move || Hears {
         heard: Arc::clone(&kept),
         sides,
@@ -8993,6 +9006,7 @@ fn with_pair_request_forwards_the_snapshots_prepared_input_bit() {
             media: MediaCounts::default(),
             references: References::None,
             kept: None,
+            places: None,
         };
         let seen = with_pair_request(
             engine,

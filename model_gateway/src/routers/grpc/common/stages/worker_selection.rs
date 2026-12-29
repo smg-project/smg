@@ -146,8 +146,12 @@ type EncodePrefillDecodeWorkerSelection = (
 
 type PlacedEpdSelection = (Vec<EncodeWorkerAssignment>, Placed, Placed, RuntimeType);
 
-type AskedAgain<'a> =
-    &'a dyn for<'f> Fn(CandidateFilter<'f>) -> Result<PlacedEpdSelection, Box<PairFailure>>;
+/// The request asked of the engine once more, over the workers a rule takes and the encoders at the
+/// places stated.
+type AskedAgain<'a> = &'a dyn for<'f> Fn(
+    CandidateFilter<'f>,
+    Option<&'f [u32]>,
+) -> Result<PlacedEpdSelection, Box<PairFailure>>;
 
 type AdmittedEpdSelection = (
     Vec<EncodeWorkerAssignment>,
@@ -286,8 +290,7 @@ impl WorkerSelectionStage {
             pair_admitted_by(pairs, None, &|w| all.contains(w.url()))
         };
         let mut served = candidates(&open, prefer_vision);
-        if !engine
-            && !overloaded.is_empty()
+        if !overloaded.is_empty()
             && !pair_admitted_by(pairs, None, &|w| {
                 served.contains(w.url())
                     && (w.is_available() || overload::vetoed_by_overload_alone(w))
@@ -3562,8 +3565,9 @@ impl WorkerSelectionStage {
                 Ok((assignments, pair.prefill, pair.decode, pair.runtime))
             }
         };
-        let ask = |rule: CandidateFilter<'_>| {
-            ask_with(rule, encode, true).map_err(|miss| miss.into_failure(model_id))
+        let ask = |rule: CandidateFilter<'_>, places: Option<&[u32]>| {
+            ask_with(rule, placement::EncodeAsk { places, ..encode }, true)
+                .map_err(|miss| miss.into_failure(model_id))
         };
         // The three rules read what a worker holds from its construction,
         // the generation's encoders and the request's partition demand: the
@@ -3641,6 +3645,7 @@ impl WorkerSelectionStage {
                 PipelinePin::Never => References::Worker,
             },
             kept: None,
+            places: None,
         }
     }
 
@@ -3847,13 +3852,15 @@ impl WorkerSelectionStage {
                 && partition.met_by(worker)
                 && (!needs_encode || encoders.iter().any(|e| compatible(e, worker)))
         };
+        let usable = |worker: &dyn Worker| {
+            worker.is_available() || overload::vetoed_by_overload_alone(worker)
+        };
         let mut fallback_encode = Vec::new();
         if needs_encode
             && !shedding
             && !encode_overload_lifted
             && !pair_admitted_by(&pairs, demand.wire, &|worker| {
-                (worker.is_available() || overload::vetoed_by_overload_alone(worker))
-                    && eligible_for(&available_encode, worker)
+                usable(worker) && eligible_for(&available_encode, worker)
             })
         {
             // Keep healthy encoders intact: a liveness-stalled P/D pair can still pair with them
@@ -3876,12 +3883,37 @@ impl WorkerSelectionStage {
                 || (!fallback_encode.is_empty() && eligible_for(&fallback_encode, worker))
         };
         if let Some(ask) = again {
-            match ask(&eligible) {
+            match ask(&eligible, None) {
                 Ok(placed) => return Ok(placed),
                 Err(failure) if placement_answers(&failure) && !failure.is_at_capacity() => {
                     return Err(EpdSelectionFailure::Placement(failure));
                 }
                 Err(_) => {}
+            }
+            // An open encoder keeps every overloaded one out, also where it serves no pair that can
+            // be used. Held to the encoders that do, the engine lifts the veto if none is open.
+            let serves = |encoder: &Arc<dyn Worker>| {
+                pair_admitted_by(&pairs, demand.wire, &|worker| {
+                    usable(worker) && eligible_for(std::slice::from_ref(encoder), worker)
+                })
+            };
+            // Encoders of one class serve the same workers: one walk over the pairs answers for all.
+            let (hints, detail) = (demand.encode.hints, demand.encode.detail);
+            let offer = |worker: &dyn Worker| media_ref_encode_offer(worker, hints, detail);
+            let classes = &snapshot.encode_columns(hints, detail, offer).facts;
+            let mut judged = std::collections::HashMap::new();
+            let (places, serving): (Vec<u32>, Vec<_>) = (0u32..)
+                .zip(registered_encode.iter().cloned())
+                .filter(|(at, encoder)| {
+                    let class = classes[*at as usize].class;
+                    *judged.entry(class).or_insert_with(|| serves(encoder))
+                })
+                .unzip();
+            let served = |worker: &dyn Worker| eligible_for(&serving, worker);
+            if !places.is_empty() {
+                if let Ok(placed) = ask(&served, Some(&places)) {
+                    return Ok(placed);
+                }
             }
         }
         let picked = placement::select_pair_with_veto(
@@ -12664,7 +12696,7 @@ mod tests {
     async fn items_the_engine_places_nobody_for_read_one_503_whatever_their_count() {
         use crate::{
             config::types::RoutingKeyOverrideConfig,
-            routers::common::placement::tests::hearing_encode_on,
+            routers::common::placement::tests::{hearing_encode_on, hearing_encode_refused_on},
         };
 
         let model = "epd-overload-model";
@@ -12683,18 +12715,23 @@ mod tests {
         };
         let pair = ("grpc://127.0.0.1:8972", "grpc://127.0.0.1:8973");
         let encoder = "grpc://127.0.0.1:8970";
-        let policies = PolicyRegistry::for_engine(
-            PolicyConfig::RoundRobin,
-            RoutingKeyOverrideConfig::default(),
-        );
-        let heard = hearing_encode_on(&policies);
+        let stage_of = |hearing: fn(&PolicyRegistry) -> _| {
+            let policies = PolicyRegistry::for_engine(
+                PolicyConfig::RoundRobin,
+                RoutingKeyOverrideConfig::default(),
+            );
+            let heard = hearing(&policies);
+            let stage = WorkerSelectionStage::new(
+                Arc::clone(&registry),
+                Arc::new(policies),
+                WorkerSelectionMode::EncodePrefillDecode,
+                None,
+            );
+            (stage, heard)
+        };
+        let (stage, _) = stage_of(hearing_encode_on);
+        let (refusing, heard) = stage_of(hearing_encode_refused_on);
         let said = || heard.lock().expect("the stage heard").clone();
-        let stage = WorkerSelectionStage::new(
-            Arc::clone(&registry),
-            Arc::new(policies),
-            WorkerSelectionMode::EncodePrefillDecode,
-            None,
-        );
         let (one, two) = (&[vec![1]][..], &[vec![1], vec![2]][..]);
         let placed = |arm: &WorkerSelectionStage, items: &[Vec<u8>]| {
             let (encoders, prefill, decode, runtime) = arm
@@ -12734,8 +12771,9 @@ mod tests {
         registry.register(serves_no_pair).unwrap();
         for items in [one, two] {
             placed(&classic, items);
+            placed(&stage, items);
             heard.lock().expect("the stage heard").clear();
-            let refusal = stage
+            let refusal = refusing
                 .admit_encode_prefill_decode_workers(
                     model,
                     PlacementInputs::default,
@@ -12746,7 +12784,7 @@ mod tests {
                 )
                 .await
                 .err()
-                .expect("the engine steers no item past an open encoder");
+                .expect("the encode profile takes no encoder");
             assert_eq!(refusal.status(), StatusCode::SERVICE_UNAVAILABLE);
             assert_eq!(
                 error::extract_error_code_from_response(&refusal),
@@ -12755,7 +12793,9 @@ mod tests {
             let released = "released Abandoned";
             assert_eq!(said(), ["issued", "issued", released, released]);
         }
-        assert_eq!(stage.policy_registry.classic_made_or_asked(), 0);
+        for arm in [&stage, &refusing] {
+            assert_eq!(arm.policy_registry.classic_made_or_asked(), 0);
+        }
 
         let (encoders, prefill, decode, _) = stage
             .select_encode_prefill_decode_workers(
@@ -13161,7 +13201,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_encoder_over_its_thresholds_beside_a_healthy_one_is_taken_by_classic_alone() {
+    async fn a_refused_item_goes_to_an_encoder_over_its_thresholds_under_both() {
         use smg_worker::identity::basic::StallReason;
 
         let model = "epd-second-fallback";
@@ -13206,26 +13246,464 @@ mod tests {
             let encoder = encoders[0].worker.url().to_owned();
             (encoder, prefill.url().to_owned())
         };
-        assert_eq!(placed(false, false), (url(8941), url(8942)));
-        let refusal = stage(true, false)
-            .admit_encode_prefill_decode_workers(
-                model,
-                PlacementInputs::default,
-                None,
-                &[vec![1]],
-                one_image(false),
-                || pictured(1),
-            )
-            .await
-            .err()
-            .expect("the engine steers the item to no encoder over its thresholds");
-        assert_eq!(refusal.status(), StatusCode::SERVICE_UNAVAILABLE);
-        assert_eq!(
-            error::extract_error_code_from_response(&refusal),
-            "no_available_workers"
-        );
+        for engine in [false, true] {
+            assert_eq!(placed(engine, false), (url(8941), url(8942)));
+        }
+        // The engine places this one at its first ask, past the stall.
         assert_eq!(placed(false, true), (url(8941), url(8942)));
         assert_eq!(placed(true, true), (url(8940), url(8944)));
+    }
+
+    /// Two encode classes, each with an encoder, a prefill and a decode of its own. The second
+    /// encoder is over its thresholds.
+    fn two_encode_classes(engine: bool, shed: bool) -> (Arc<WorkerRegistry>, WorkerSelectionStage) {
+        two_encode_classes_under(None, engine, shed)
+    }
+
+    fn two_encode_classes_under(
+        encode: Option<PolicyConfig>,
+        engine: bool,
+        shed: bool,
+    ) -> (Arc<WorkerRegistry>, WorkerSelectionStage) {
+        let (open, over) = ("ECOtherConnector", "ECCPUConnector");
+        let fleet = [
+            (9570, WorkerType::Encode, open, "one", true),
+            (9571, WorkerType::Encode, over, "two", true),
+            (9572, WorkerType::Prefill, open, "one", true),
+            (9573, WorkerType::Prefill, over, "two", true),
+            (9574, WorkerType::Decode, open, "one", true),
+            (9575, WorkerType::Decode, over, "two", true),
+        ];
+        let registry = hints_fleet(TWO_CLASSES, &fleet);
+        registry.set_overload_shed(shed);
+        registry.set_worker_overloaded(&of_two_classes(&registry, 9571), true);
+        let stage = WorkerSelectionStage::new(
+            Arc::clone(&registry),
+            Arc::new(epd_policies(encode, engine, shed)),
+            WorkerSelectionMode::EncodePrefillDecode,
+            None,
+        );
+        (registry, stage)
+    }
+
+    const TWO_CLASSES: &str = "epd-two-encode-classes";
+
+    fn of_two_classes(registry: &WorkerRegistry, port: u16) -> Arc<dyn Worker> {
+        let url = format!("grpc://127.0.0.1:{port}");
+        registry.get_by_url(&url).expect("registered")
+    }
+
+    /// The ports of the encoder, the prefill and the decode an image is placed on.
+    fn image_ports(stage: &WorkerSelectionStage) -> Option<[u16; 3]> {
+        let placed = stage.select_encode_prefill_decode_workers(
+            TWO_CLASSES,
+            PlacementInputs::default(),
+            &[vec![1]],
+            one_image(false),
+            None,
+        );
+        let (encoders, prefill, decode, _) = placed.ok()?;
+        assert_eq!(encoders.len(), 1);
+        let port = |worker: &dyn Worker| {
+            let port = worker.url().rsplit(':').next();
+            port.and_then(|port| port.parse().ok()).expect("a port")
+        };
+        Some([port(&*encoders[0].worker), port(&*prefill), port(&*decode)])
+    }
+
+    #[test]
+    fn only_a_refused_item_is_asked_for_past_an_open_encoder() {
+        use smg_worker::identity::basic::StallReason;
+
+        let stalled = |worker: &Arc<dyn Worker>| {
+            worker.set_stall(Some(StallReason::Wedged));
+        };
+        let down = |worker: &Arc<dyn Worker>| {
+            worker.set_status(openai_protocol::worker::WorkerStatus::NotReady);
+        };
+        let (first, second) = (Some([9570, 9572, 9574]), Some([9571, 9573, 9575]));
+        // Each fleet's stalled and down workers, then classic's answer and the engine's.
+        let fleets: [(&str, &[u16], &[u16], _, _); 9] = [
+            (
+                "the open encoder serves a usable pair",
+                &[],
+                &[],
+                first,
+                first,
+            ),
+            ("its prefill is down", &[], &[9572], second, second),
+            ("its decode is down", &[], &[9574], second, second),
+            ("its decode is stalled", &[9574], &[], second, second),
+            ("its prefill is stalled", &[9572], &[], second, first),
+            ("every pair is stalled", &[9574, 9575], &[], second, first),
+            (
+                "its prefill and the other decode",
+                &[9572, 9575],
+                &[],
+                None,
+                first,
+            ),
+            (
+                "its decode and the other prefill",
+                &[9574, 9573],
+                &[],
+                None,
+                None,
+            ),
+            ("no prefill is up", &[], &[9572, 9573], None, None),
+        ];
+        for (case, stall, drop, classic, engine) in fleets {
+            for (by_engine, taken) in [(false, classic), (true, engine)] {
+                let (registry, stage) = two_encode_classes(by_engine, false);
+                let of = |ports: &[u16], spoil: &dyn Fn(&Arc<dyn Worker>)| {
+                    for &port in ports {
+                        spoil(&of_two_classes(&registry, port));
+                    }
+                };
+                // Classic draws among pairs of the same load.
+                of(&[9572, 9574], &|worker| worker.increment_load());
+                of(stall, &stalled);
+                of(drop, &down);
+                assert_eq!(image_ports(&stage), taken, "{case}, engine {by_engine}");
+            }
+        }
+
+        // Under a word that sheds, the overloaded encoder stays out.
+        for by_engine in [false, true] {
+            let (registry, stage) = two_encode_classes(by_engine, true);
+            down(&of_two_classes(&registry, 9572));
+            assert_eq!(image_ports(&stage), None, "shedding, engine {by_engine}");
+        }
+    }
+
+    /// The first encoder's class has an overloaded encoder too, and no pair that can be used.
+    #[test]
+    fn an_item_goes_past_no_open_encoder_of_its_class() {
+        use smg_worker::identity::basic::StallReason;
+
+        for by_engine in [false, true] {
+            let (registry, stage) = two_encode_classes(by_engine, false);
+            let sibling = hints_fleet(
+                TWO_CLASSES,
+                &[(9576, WorkerType::Encode, "ECOtherConnector", "one", true)],
+            );
+            let sibling = of_two_classes(&sibling, 9576);
+            registry.register(Arc::clone(&sibling)).unwrap();
+            registry.set_worker_overloaded(&sibling, true);
+            of_two_classes(&registry, 9574).set_stall(Some(StallReason::Wedged));
+            let second = Some([9571, 9573, 9575]);
+            assert_eq!(image_ports(&stage), second, "engine {by_engine}");
+            of_two_classes(&registry, 9573)
+                .set_status(openai_protocol::worker::WorkerStatus::NotReady);
+            assert_eq!(
+                image_ports(&stage),
+                None,
+                "engine {by_engine}, no other prefill"
+            );
+        }
+    }
+
+    /// The healthy decode left does not pair with the prefill the overloaded encoder serves.
+    #[test]
+    fn an_overloaded_partner_beside_an_unrelated_healthy_decode_is_refused_under_both() {
+        for by_engine in [false, true] {
+            let (registry, stage) = two_encode_classes(by_engine, false);
+            of_two_classes(&registry, 9572)
+                .set_status(openai_protocol::worker::WorkerStatus::NotReady);
+            registry.set_worker_overloaded(&of_two_classes(&registry, 9575), true);
+            assert_eq!(image_ports(&stage), None, "engine {by_engine}");
+        }
+    }
+
+    /// Prepared-input workers, each of a contract of its own model revision.
+    fn contracts(
+        engine: bool,
+        fleet: &[(u16, WorkerType, &str)],
+    ) -> (Arc<WorkerRegistry>, WorkerSelectionStage) {
+        use crate::routers::grpc::common::stages::encode::test_capability;
+
+        let registry = Arc::new(WorkerRegistry::new());
+        for &(port, role, revision) in fleet {
+            let mut capability = test_capability(role, 2);
+            capability.model_revision = revision.into();
+            let capability = serde_json::to_string(&capability).expect("the capability as JSON");
+            let own = if role == WorkerType::Encode {
+                "smg"
+            } else {
+                ""
+            };
+            let worker = BasicWorkerBuilder::new(format!("grpc://127.0.0.1:{port}"))
+                .model(ModelCard::new(TWO_CLASSES))
+                .worker_type(role)
+                .runtime_type(RuntimeType::Sglang)
+                .connection_mode(ConnectionMode::Grpc)
+                .health_config(no_health_check())
+                .label("supports_vision", "true")
+                .label("sglang_prepared", capability)
+                .label("sglang_prepared_key", revision)
+                .label("mm_processor", own)
+                .build();
+            registry.register(Arc::new(worker)).unwrap();
+        }
+        let stage = WorkerSelectionStage::new(
+            Arc::clone(&registry),
+            Arc::new(epd_policies(None, engine, false)),
+            WorkerSelectionMode::EncodePrefillDecode,
+            None,
+        );
+        (registry, stage)
+    }
+
+    /// A decode states its contract, so the added ask leaves out one of the open encoder's. Classic
+    /// keeps it, and refuses.
+    #[test]
+    fn a_decode_of_the_open_encoders_contract_is_no_partner_past_it() {
+        for (by_engine, taken) in [(false, None), (true, Some([9581, 9583, 9585]))] {
+            let fleet = [
+                (9580, WorkerType::Encode, "one"),
+                (9581, WorkerType::Encode, "two"),
+                (9582, WorkerType::Prefill, "one"),
+                (9583, WorkerType::Prefill, "two"),
+                (9584, WorkerType::Decode, "one"),
+                (9585, WorkerType::Decode, "two"),
+            ];
+            let (registry, stage) = contracts(by_engine, &fleet);
+            for port in [9581, 9585] {
+                registry.set_worker_overloaded(&of_two_classes(&registry, port), true);
+            }
+            of_two_classes(&registry, 9582)
+                .set_status(openai_protocol::worker::WorkerStatus::NotReady);
+            assert_eq!(image_ports(&stage), taken, "engine {by_engine}");
+        }
+    }
+
+    /// Both encoders of the first contract hand to its prefill, whose decode is stalled. The healthy
+    /// decode of the second keeps that pair from being taken, and an ask without it would take the
+    /// pair, by way of the overloaded encoder.
+    #[test]
+    fn a_stalled_pair_is_not_reached_by_an_overloaded_encoder_beside_an_open_one() {
+        use smg_worker::identity::basic::StallReason;
+
+        for by_engine in [false, true] {
+            let fleet = [
+                (9580, WorkerType::Encode, "one"),
+                (9581, WorkerType::Encode, "one"),
+                (9582, WorkerType::Encode, "two"),
+                (9583, WorkerType::Prefill, "one"),
+                (9584, WorkerType::Prefill, "two"),
+                (9585, WorkerType::Decode, "one"),
+                (9586, WorkerType::Decode, "two"),
+            ];
+            let (registry, stage) = contracts(by_engine, &fleet);
+            registry.set_worker_overloaded(&of_two_classes(&registry, 9581), true);
+            of_two_classes(&registry, 9584)
+                .set_status(openai_protocol::worker::WorkerStatus::NotReady);
+            of_two_classes(&registry, 9585).set_stall(Some(StallReason::Wedged));
+            assert_eq!(image_ports(&stage), None, "engine {by_engine}");
+        }
+    }
+
+    #[test]
+    fn a_refused_item_is_asked_for_once_more_only_where_a_pair_can_be_used() {
+        let refused = |prefills: &[u16]| {
+            let (registry, stage) = two_encode_classes(true, false);
+            for &port in prefills {
+                of_two_classes(&registry, port)
+                    .set_status(openai_protocol::worker::WorkerStatus::NotReady);
+            }
+            // The healthy decode of the first class stands in the way of this one.
+            registry.set_worker_overloaded(&of_two_classes(&registry, 9575), true);
+            assert_eq!(image_ports(&stage), None, "{prefills:?} down");
+            // Each ask the engine refuses counts one shed.
+            let mut page = String::new();
+            let engine = stage.policy_registry.engine().expect("the engine");
+            engine.render_series(&mut page);
+            let rows = page
+                .lines()
+                .filter(|line| line.starts_with("smg_policy_sheds_total{"));
+            let counts = rows.filter_map(|row| row.rsplit(' ').next()?.parse::<u64>().ok());
+            counts.sum::<u64>()
+        };
+        let asked_of_every_encoder = refused(&[9572, 9573]);
+        assert_eq!(refused(&[9572]), asked_of_every_encoder + 1);
+    }
+
+    /// The engine alone knows of a limit its document states, so the gateway sees every encoder open.
+    #[test]
+    fn an_encoder_past_a_limit_of_the_policy_takes_a_refused_item() {
+        use smg_grand_central::document::{AppliedSpec, PolicySpec};
+
+        use crate::routers::common::placement::tests::engine_on;
+
+        let document = PolicySpec::epd_presets("round_robin", "round_robin", "round_robin");
+        let mut document =
+            serde_json::to_value(document.expect("the presets")).expect("the document as JSON");
+        let limit =
+            serde_json::json!({ "limit": 2, "metrics": [{ "name": "candidate.in_flight" }] });
+        document["profiles"]["encode"]["filter"] =
+            serde_json::json!(["healthy", { "has-capacity": { "limits": [limit] } }]);
+        document["generation"] = 1.into();
+        let document: PolicySpec = serde_json::from_value(document).expect("a document");
+        let (registry, stage) = two_encode_classes(true, false);
+        let policies = PolicyRegistry::new(PolicyConfig::RoundRobin);
+        engine_on(
+            &policies,
+            AppliedSpec::validate(&document).expect("a valid document"),
+        );
+        let stage = WorkerSelectionStage {
+            policy_registry: Arc::new(policies),
+            ..stage
+        };
+        let second = of_two_classes(&registry, 9571);
+        registry.set_worker_overloaded(&second, false);
+        for _ in 0..2 {
+            second.increment_load();
+        }
+        assert_eq!(
+            image_ports(&stage),
+            Some([9570, 9572, 9574]),
+            "a usable pair"
+        );
+        of_two_classes(&registry, 9572).set_status(openai_protocol::worker::WorkerStatus::NotReady);
+        assert_eq!(image_ports(&stage), Some([9571, 9573, 9575]));
+    }
+
+    #[test]
+    fn a_refused_item_costs_one_walk_over_the_pairs_for_each_encode_class() {
+        let walks = |more: u16| {
+            let (registry, stage) = two_encode_classes(true, false);
+            for port in 0..more {
+                let encoder = (
+                    9600 + port,
+                    WorkerType::Encode,
+                    "ECCPUConnector",
+                    "two",
+                    true,
+                );
+                let encoder = of_two_classes(&hints_fleet(TWO_CLASSES, &[encoder]), 9600 + port);
+                registry.register(Arc::clone(&encoder)).unwrap();
+                registry.set_worker_overloaded(&encoder, true);
+            }
+            for port in [9574, 9575] {
+                of_two_classes(&registry, port)
+                    .set_status(openai_protocol::worker::WorkerStatus::NotReady);
+            }
+            encode_callers::PAIR_CHECKS.set(0);
+            assert_eq!(image_ports(&stage), None, "no decode is up");
+            encode_callers::PAIR_CHECKS.get()
+        };
+        assert_eq!(walks(6), walks(0));
+    }
+
+    #[test]
+    fn a_request_placed_past_an_open_encoder_is_charged_once() {
+        use smg_grand_central::document::{AppliedSpec, PolicySpec};
+
+        use crate::routers::common::placement::tests::engine_on;
+
+        let document = PolicySpec::epd_presets("round_robin", "round_robin", "round_robin");
+        let mut document =
+            serde_json::to_value(document.expect("the presets")).expect("the document as JSON");
+        let limit = serde_json::json!([
+            { "by": "admission", "requests_per_minute": 1, "mode": "enforce" }
+        ]);
+        document["admissions"] =
+            serde_json::json!({ "one": { "share": 1.0, "rate_limits": limit } });
+        document["bindings"][0]["admission"] = "one".into();
+        document["generation"] = 1.into();
+        let document: PolicySpec = serde_json::from_value(document).expect("a document");
+        let (registry, stage) = two_encode_classes(true, false);
+        let policies = PolicyRegistry::new(PolicyConfig::RoundRobin);
+        engine_on(
+            &policies,
+            AppliedSpec::validate(&document).expect("a valid document"),
+        );
+        let stage = WorkerSelectionStage {
+            policy_registry: Arc::new(policies),
+            ..stage
+        };
+        of_two_classes(&registry, 9572).set_status(openai_protocol::worker::WorkerStatus::NotReady);
+        let second = Some([9571, 9573, 9575]);
+        assert_eq!(image_ports(&stage), second, "the third ask places it");
+        assert_eq!(
+            image_ports(&stage),
+            None,
+            "the minute's one request is spent"
+        );
+    }
+
+    #[test]
+    fn refused_items_are_shared_out_evenly_past_an_open_encoder() {
+        let turns = Some(PolicyConfig::RoundRobin);
+        let (registry, stage) = two_encode_classes_under(turns, true, false);
+        let over = "ECCPUConnector";
+        let more = hints_fleet(
+            TWO_CLASSES,
+            &[
+                (9577, WorkerType::Encode, over, "two", true),
+                (9578, WorkerType::Prefill, over, "two", true),
+                (9579, WorkerType::Decode, over, "two", true),
+            ],
+        );
+        for port in [9577, 9578, 9579] {
+            registry.register(of_two_classes(&more, port)).unwrap();
+        }
+        registry.set_worker_overloaded(&of_two_classes(&registry, 9577), true);
+        // As many open encoders as overloaded ones: a turn kept by a count of rows would be shared.
+        let twin = hints_fleet(
+            TWO_CLASSES,
+            &[(9576, WorkerType::Encode, "ECOtherConnector", "one", true)],
+        );
+        registry.register(of_two_classes(&twin, 9576)).unwrap();
+        of_two_classes(&registry, 9572).set_status(openai_protocol::worker::WorkerStatus::NotReady);
+        let mut shares = std::collections::BTreeMap::new();
+        for _ in 0..200 {
+            for port in image_ports(&stage).expect("placed") {
+                *shares.entry(port).or_insert(0) += 1;
+            }
+        }
+        let even = [9571, 9573, 9575, 9577, 9578, 9579].map(|port| (port, 100));
+        assert_eq!(shares.into_iter().collect::<Vec<_>>(), even);
+    }
+
+    #[tokio::test]
+    async fn a_refused_item_waits_for_a_full_prefill_past_an_open_encoder() {
+        use smg_worker::identity::basic::StallReason;
+
+        for (by_engine, stalled) in [(false, false), (true, false), (true, true)] {
+            let admission = Arc::new(PrefillAdmission::new(1, 1, Duration::from_secs(60)));
+            let (registry, stage) = two_encode_classes(by_engine, false);
+            let stage = WorkerSelectionStage {
+                prefill_admission: Some(Arc::clone(&admission)),
+                ..stage
+            };
+            let decode = of_two_classes(&registry, 9574);
+            if stalled {
+                decode.set_stall(Some(StallReason::Wedged));
+            } else {
+                decode.set_status(openai_protocol::worker::WorkerStatus::NotReady);
+            }
+            let held = occupy(&admission, &of_two_classes(&registry, 9573)).await;
+            let items = [vec![1]];
+            let asked = stage.admit_encode_prefill_decode_workers(
+                TWO_CLASSES,
+                PlacementInputs::default,
+                None,
+                &items,
+                one_image(false),
+                || pictured(1),
+            );
+            let freed = async {
+                wait_for_queued(&admission, 1).await;
+                drop(held);
+            };
+            let (placed, ()) = tokio::join!(asked, freed);
+            let case = format!("engine {by_engine}, stalled {stalled}");
+            let placed = placed.unwrap_or_else(|refused| panic!("{case}: {}", refused.status()));
+            let ((encoders, prefill, ..), _held) = placed;
+            assert_eq!(encoders[0].worker.url(), "grpc://127.0.0.1:9571", "{case}");
+            assert_eq!(prefill.url(), "grpc://127.0.0.1:9573", "{case}");
+        }
     }
 
     fn hints_fleet(

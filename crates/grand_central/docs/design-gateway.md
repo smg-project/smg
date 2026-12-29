@@ -225,7 +225,8 @@ request ──> route (HTTP or gRPC, any family)
 
   What the engine places then is the answer.
   A plan the document does not bind and a decision the engine refused are answered at that ask as at the first (below).
-  Where it places nobody otherwise, they ask it for the pair alone, by one more call, and let a placed pair go.
+  Where it places nobody otherwise, they ask it for the encoders that serve a usable pair, if there are any (below).
+  Behind that they ask it for the pair alone, by one more call, and let a placed pair go.
   The stage then judges each role's pool, as for a classic request it cannot place: a 503 while the model's workers stand.
 
   That second ask is a stopgap, as the route's first two rules are.
@@ -247,10 +248,17 @@ request ──> route (HTTP or gRPC, any family)
 
   With no shed option, encoders that are all over their overload thresholds take the items under both **[built]**.
   The encode pass lifts the veto where it left no encoder open (section 5.6, step 8).
-  One fleet differs from classic there still, and it is **[planned]**: an encoder over its thresholds beside one under them.
-  Classic may use the first where the second serves no pair it can place.
-  The engine keeps the veto while an encoder is open.
-  So classic places the request where the engine's reads the 503, or the two place it on two pairs.
+  While an encoder is open the engine keeps the veto for every other.
+  So behind a refusal the classic lines ask once more, for the encoders that serve a usable pair **[built]**.
+  That is a prefill and a decode that are healthy, or kept out by overload alone.
+
+  The ask states those encoders' places, and a filter of the workers they serve.
+  Where all of them are over their thresholds the engine finds none open there and lifts the veto.
+  Where one is open the veto stands, so no item goes past an open encoder of its class.
+
+  One fleet differs from classic there still, and it is **[planned]**: the open encoder serves a pair with a stalled worker.
+  The engine places the request on that pair at its first ask.
+  Classic takes a healthy pair of the encoder over its thresholds.
 
   Four answers are not the classic lines'.
   Prefills all at their admission limit make the route wait for a slot, as a pair's do.
