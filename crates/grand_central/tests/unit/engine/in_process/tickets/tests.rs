@@ -128,7 +128,7 @@ thread_local! {
     static AT_THE_FILE: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
     /// A case's step, run once at entry to `LeftCleanup::drop`'s `room.unbook`.
     static AT_THE_LEFT_CLEANUP_UNBOOK: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
-    /// Runs once when `Tickets::seek_with` enters `PutOut::Deferred`, before acquiring `self.file`.
+    /// Runs before a deferred seek reacquires the ticket lock.
     static AT_THE_SEEK_DEFERRED: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
     /// Runs once on entry to `Tickets::wake_one`, before acquiring `self.file`.
     static AT_THE_WAKE_ONE: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
@@ -342,12 +342,7 @@ impl Room for Pool {
         self.ended.borrow_mut().push((band, end, waited));
     }
 
-    fn put_out(&self, _: Part, _: u8, band: i32) -> bool {
-        self.seekers.borrow_mut().push(band);
-        false
-    }
-
-    fn put_out_checked(&self, _: Part, _: u8, band: i32) -> PutOut {
+    fn put_out_checked(&self, _: Part, _: u8, band: i32, _: bool) -> PutOut {
         if self.unbooking.get() {
             return PutOut::Deferred;
         }

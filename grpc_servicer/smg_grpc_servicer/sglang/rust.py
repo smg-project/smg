@@ -792,9 +792,7 @@ def server_facts(server_args: Any, model_config: Any | None = None) -> dict[str,
     # cannot enforce before the scheduler.
     grammar_backend = sglang_grammar_backend(server_args)
     grammar_backend_entry(args_dict, grammar_backend)
-    # The vocabulary of structural-tag nodes that backend takes, when the
-    # xgrammar installed beside the engine predates the current one: the
-    # Router spells such a worker's structural tags in the older vocabulary.
+    # The vocabulary of structural-tag nodes that backend takes.
     structural_tag_vocabulary_entry(args_dict, grammar_backend)
     try:
         from sglang.version import __version__ as sglang_version

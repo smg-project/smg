@@ -24,6 +24,7 @@ pub mod sglang_fields;
 pub mod sse;
 pub mod tenant;
 pub mod upstream_body;
+pub mod usage;
 pub mod worker;
 
 #[cfg(test)]

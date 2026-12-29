@@ -5,7 +5,7 @@ use smg_grand_central::{
 };
 
 use super::*;
-use crate::routers::common::placement::tests::engine_on;
+use crate::routers::common::placement::tests::{engine_on, engine_registry};
 
 const MODEL: &str = "test-model-ranks";
 
@@ -73,7 +73,7 @@ fn the_pair_stage_hands_on_the_rank_row_the_engine_picked() {
     side.score = vec![STAGE.into()];
     side.pick = "best".into();
     let spec = AppliedSpec::validate_in(&document, &stages, &[]);
-    let policies = Arc::new(PolicyRegistry::new(PolicyConfig::RoundRobin));
+    let policies = Arc::new(engine_registry());
     engine_on(&policies, spec.expect("the table holds the stage"));
     let stage =
         WorkerSelectionStage::new(registry, policies, WorkerSelectionMode::PrefillDecode, None);

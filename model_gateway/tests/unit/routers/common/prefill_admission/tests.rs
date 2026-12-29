@@ -12,14 +12,13 @@ use tokio::{
 
 use super::{test_support::select_worker, *};
 use crate::{
-    config::types::PolicyConfig,
     policies::PolicyRegistry,
     routers::{
         common::{
             pair_index::PdPairIndex,
             placement::{
                 select_pair,
-                tests::{hearing_pairs_on, one_pair, pairs_of, MODEL},
+                tests::{engine_registry, hearing_pairs_on, one_pair, pairs_of, MODEL},
                 PairFailure, PlacedPair, PlacementInputs, Stated,
             },
             prefill_load::tests::{handed_on, worker},
@@ -577,7 +576,7 @@ fn pair_selection<'a>(
 #[tokio::test]
 async fn the_engines_pair_answers_prefills_at_their_limit_as_the_wait() {
     let registry = one_pair();
-    let policies = PolicyRegistry::new(PolicyConfig::RoundRobin);
+    let policies = engine_registry();
     let _heard = hearing_pairs_on(&policies, false);
     let pairs = pairs_of(&registry, &policies);
     let admission = PrefillAdmission::new(1, 0, Duration::from_secs(1));
