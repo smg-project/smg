@@ -79,7 +79,7 @@ use crate::{
             header_utils,
             kv_transfer::is_moriio_worker,
             overload,
-            pair_index::PdPairIndex,
+            pair_index::{once_a_list, PdPairIndex},
             pd_admission,
             place_request::{named_profile, place_request, tried_ids, TriedIds, PROFILE_HEADER},
             prefill_admission::{PrefillCandidateError, PrefillSelectionContext},
@@ -4415,8 +4415,11 @@ fn pair_pass(
     let partner_open = |d: &Arc<dyn Worker>, runtime: Option<RuntimeType>| {
         eligible(d, lift_decode) && runtime.is_none_or(|r| d.metadata().spec.runtime_type == r)
     };
-    let can_pair_on = |i: usize, runtime: Option<RuntimeType>| {
-        pairs.partners[i].iter().any(|d| partner_open(d, runtime))
+    let any_open = |partners: &Arc<[_]>, runtime| partners.iter().any(|d| partner_open(d, runtime));
+    // Two memories: one prefill can ask for its own runtime and then for any.
+    let mut any_open = [any_open; 2].map(once_a_list);
+    let mut can_pair_on = |i: usize, runtime: Option<RuntimeType>| {
+        any_open[usize::from(runtime.is_some())](&pairs.partners[i], runtime)
     };
     if !pairs.prefill.iter().any(&prefill_eligible) {
         let admitted = admitted_pool(&pairs.prefill, wire, inputs);

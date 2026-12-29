@@ -54,7 +54,7 @@ use crate::{
             cache_namespace::{CacheNamespace, PrefillImagePrefix},
             kv_transfer::is_moriio_worker,
             overload,
-            pair_index::{PdPairIndex, PdWire},
+            pair_index::{once_a_list, PdPairIndex, PdWire},
             pd_admission::{self, PdAdmissionGuard, Tried},
             place_request::seeds,
             placement::{
@@ -2232,24 +2232,41 @@ fn unheld_by(
     context.enforce(limit, model_id).err()
 }
 
+/// `alone` is what a worker takes, where that does not depend on its partner. A pair that holds the
+/// request is then looked for first, and in the refusal the widest decode stands for its list.
 fn pair_unheld_by(
     pairs: &PdPairIndex,
     wire: Option<WireConstraint>,
     context: ContextRequirements,
     model_id: &str,
     takes_media: &dyn Fn(&dyn Worker, &dyn Worker) -> bool,
+    alone: Option<CandidateFilter<'_>>,
 ) -> Result<(), Response> {
-    if context.binds_nobody() {
+    let takes = |worker: &dyn Worker| alone.is_none_or(|takes| takes(worker));
+    let holds = |worker: &dyn Worker| takes(worker) && context.admits(worker, model_id);
+    if context.binds_nobody() || (alone.is_some() && pair_admitted_by(pairs, wire, &holds)) {
         return Ok(());
     }
+    let mut widest = once_a_list(|partners, runtime| {
+        let paired = partners.iter().filter(|decode| {
+            WireConstraint::admits(wire, decode.as_ref())
+                && decode.metadata().spec.runtime_type == runtime
+                && takes(decode.as_ref())
+        });
+        paired.max_by_key(|decode| decode.context_length(model_id).map_or(u64::MAX, u64::from))
+    });
     let mut largest = None;
     let mut widest_decode = None;
     for (prefill, partners) in pairs.prefill.iter().zip(&pairs.partners) {
-        if !WireConstraint::admits(wire, prefill.as_ref()) {
+        if !WireConstraint::admits(wire, prefill.as_ref()) || !takes(prefill.as_ref()) {
             continue;
         }
         let runtime = prefill.metadata().spec.runtime_type;
-        for decode in partners.iter().filter(|decode| {
+        let decodes = match alone {
+            Some(_) => widest(partners, runtime).map_or(&[][..], std::slice::from_ref),
+            None => &partners[..],
+        };
+        for decode in decodes.iter().filter(|decode| {
             WireConstraint::admits(wire, decode.as_ref())
                 && decode.metadata().spec.runtime_type == runtime
                 && takes_media(prefill.as_ref(), decode.as_ref())
@@ -2282,17 +2299,17 @@ fn pair_admitted_by(
     let admitted = |worker: &Arc<dyn Worker>| {
         WireConstraint::admits(wire, worker.as_ref()) && accepts(worker.as_ref())
     };
+    let mut any_admitted = once_a_list(|partners, runtime| {
+        partners
+            .iter()
+            .any(|decode| admitted(decode) && decode.metadata().spec.runtime_type == runtime)
+    });
     pairs
         .prefill
         .iter()
         .zip(&pairs.partners)
         .filter(|(prefill, _)| admitted(prefill))
-        .any(|(prefill, partners)| {
-            let runtime = prefill.metadata().spec.runtime_type;
-            partners
-                .iter()
-                .any(|decode| admitted(decode) && decode.metadata().spec.runtime_type == runtime)
-        })
+        .any(|(prefill, partners)| any_admitted(partners, prefill.metadata().spec.runtime_type))
 }
 
 /// What a retry's media demands of a candidate. The retained wire carries
@@ -3447,7 +3464,9 @@ impl WorkerSelectionStage {
         // A request no pair holds is refused here, by membership. A demand
         // that binds nobody fits every pair there is.
         let binds = !demand.context.binds_nobody();
-        pair_unheld_by(pairs, wire, demand.context, model_id, &takes_media)
+        // Only the identity fallback makes what a decode takes depend on its prefill.
+        let alone = (!fallback_paired).then_some(&side_takes_media as CandidateFilter<'_>);
+        pair_unheld_by(pairs, wire, demand.context, model_id, &takes_media, alone)
             .map_err(|response| PdSelectionFailure::Context(Box::new(response)))?;
         // The context demand adds its filter only while a window can refuse
         // it: otherwise the candidates reach the placement as they were.
@@ -4523,6 +4542,10 @@ mod holds_by_tokens;
 #[cfg(test)]
 #[path = "../../../../../tests/unit/routers/grpc/common/stages/worker_selection/pair_callers.rs"]
 mod pair_callers;
+
+#[cfg(test)]
+#[path = "../../../../../tests/unit/routers/grpc/common/stages/worker_selection/pair_walks.rs"]
+mod pair_walks;
 
 #[cfg(test)]
 #[path = "../../../../../tests/unit/routers/grpc/common/stages/worker_selection/peer_names.rs"]

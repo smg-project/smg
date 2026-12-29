@@ -231,6 +231,20 @@ impl PdPairIndex {
     }
 }
 
+/// Asks a list of decodes, or answers as before if the list and the runtime are those last asked.
+/// `ask` is given no prefill, so that its answer can stand for the next one.
+pub(crate) fn once_a_list<'a, K: Copy + PartialEq, T: Copy>(
+    ask: impl Fn(&'a Workers, K) -> T,
+) -> impl FnMut(&'a Workers, K) -> T {
+    let mut last: Option<(&Workers, K, T)> = None;
+    move |list, runtime| {
+        let known = last.filter(|(asked, of, _)| Arc::ptr_eq(asked, list) && *of == runtime);
+        let (.., answer) = known.unwrap_or_else(|| (list, runtime, ask(list, runtime)));
+        last = Some((list, runtime, answer));
+        answer
+    }
+}
+
 fn pairing_keys(pool: &[Arc<dyn Worker>]) -> Vec<String> {
     let mut keys: Vec<String> = pool.iter().map(|w| w.pd_pairing().key()).collect();
     keys.sort();
