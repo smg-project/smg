@@ -1344,6 +1344,14 @@ async fn supervise_encode_sends(
     }
 }
 
+/// Prepared RPCs and layout attachment require at least one whole millisecond.
+fn prepared_budget_spent(deadline: tokio::time::Instant) -> bool {
+    deadline
+        .saturating_duration_since(tokio::time::Instant::now())
+        .as_millis()
+        == 0
+}
+
 async fn next_encode_failure(watch: &mut EncodeWatch) -> Option<EncodeDispatchFailure> {
     loop {
         if let Some(mut failure) = watch.watch.borrow_and_update().clone() {
@@ -1353,7 +1361,7 @@ async fn next_encode_failure(watch: &mut EncodeWatch) -> Option<EncodeDispatchFa
                 (&mut failure, watch.request_deadline)
             {
                 if status.code() == tonic::Code::DeadlineExceeded
-                    && tokio::time::Instant::now() >= limit.at()
+                    && prepared_budget_spent(limit.at())
                 {
                     **status = limit.status();
                 }
@@ -1854,7 +1862,7 @@ impl<'a> PdSides<'a> {
 const SGLANG_MEDIA_IDENTITY_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Only the gateway deadline carries the request timeout status.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 struct PreparedDeadline {
     layout: tokio::time::Instant,
     request: Option<RequestDeadline>,
@@ -1903,18 +1911,16 @@ async fn await_prepared_prefill(
                 };
                 (failure, Some(error))
             }
-            Err(error) if is_prefill_silence(&error) && tokio::time::Instant::now() >= deadline => {
-                return Ok(Err(encode_verdict(limits.expired())));
-            }
             result => return Ok(result),
         },
         failure = encode_dispatch_failed(Some(&mut race.watch)) => (failure, None),
         // Neither the layout timer nor the encoder's own timeout is a prefill sample.
         () = tokio::time::sleep_until(deadline) => return Ok(Err(encode_verdict(limits.expired()))),
     };
-    // The encoder RPC can time out on the same tick as the grace timer.
-    if tokio::time::Instant::now() >= deadline
-        && matches!(&failure, EncodeDispatchFailure::Status(s) if s.code() == tonic::Code::DeadlineExceeded)
+    // Neither a refusal nor an encoder timeout can reopen an expired layout.
+    if prepared_budget_spent(deadline)
+        && (matches!(failure, EncodeDispatchFailure::Refused { .. })
+            || matches!(&failure, EncodeDispatchFailure::Status(s) if s.code() == tonic::Code::DeadlineExceeded))
     {
         return Ok(Err(
             prefill_error.unwrap_or_else(|| encode_verdict(limits.expired()))
@@ -1980,7 +1986,7 @@ async fn execute_parallel_pd(
     // embeddings come from an encode worker has the encoder's forward and
     // the transfer in front of its first response as well.
     let prefill_worker = workers.prefill_worker();
-    let bound = prefill_worker.and_then(|worker| {
+    let mut bound = prefill_worker.and_then(|worker| {
         if prefill_request.awaits_encode() {
             PrefillBound::behind_encoders(
                 worker,
@@ -1992,6 +1998,9 @@ async fn execute_parallel_pd(
             PrefillBound::at(worker, sides.prompt_tokens, prefill_start)
         }
     });
+    if let (Some(bound), Some((limits, _))) = (&mut bound, &prepared_decode) {
+        bound.prepared = Some(*limits);
+    }
     // Each side owns its client handle (a cheap channel clone, the same one
     // batched dispatch takes per sub-request) so the side still in flight when
     // its partner fails can be moved off the request path.
@@ -2723,6 +2732,7 @@ const DECODE_SILENCE_MESSAGE: &str = "decode worker produced nothing within";
 
 #[derive(Clone, Debug)]
 pub(crate) struct PrefillBound {
+    prepared: Option<PreparedDeadline>,
     dispatched: Instant,
     deadline: Instant,
     bound: Duration,
@@ -2790,6 +2800,7 @@ impl PrefillBound {
     fn of(bound: Duration, dispatched: Instant) -> Option<Self> {
         let deadline = dispatched.checked_add(bound)?;
         Some(Self {
+            prepared: None,
             dispatched,
             deadline,
             bound,
@@ -3173,6 +3184,10 @@ pub(crate) async fn dispatch_prefill_within(
         };
         if let Ok(result) = timed {
             return result;
+        }
+        // Judging silence records a worker error and retires the RPC. Check the layout first.
+        if let Some(limits) = bound.prepared.filter(|p| prepared_budget_spent(p.layout)) {
+            return Err(encode_verdict(limits.expired()));
         }
         if let Some(later) = void_round(deadline, bound.bound, &mut voided, &worker, &request_id) {
             deadline = later;
@@ -4267,13 +4282,28 @@ pub(crate) mod tests {
             layout: at,
             request: None,
         };
-        let silent = || fails_now(PREFILL_SILENCE_MESSAGE);
-        let early = await_prepared_prefill(silent(), &mut race, local).await;
+        let silent = |deadline| -> SideDispatch {
+            let worker = Arc::clone(workers.prefill_worker().unwrap());
+            let mut bound = bound_from(
+                Instant::now() - Duration::from_millis(100),
+                Duration::from_millis(50),
+            );
+            bound.prepared = Some(deadline);
+            Box::pin(async move { first_media_prompt(&worker, bound, never_answers()).await })
+        };
+        let early = await_prepared_prefill(silent(local), &mut race, local).await;
         assert!(matches!(early, Ok(Err(s)) if is_prefill_silence(&s)));
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let _guard = metrics::set_default_local_recorder(&recorder);
         let timeout =
             EncodeDispatchFailure::Status(Box::new(tonic::Status::deadline_exceeded("ack")));
-        // Preserve a definitive prefill error, whichever timer wins the race.
-        for reply in [None, Some(timeout)] {
+        let refused = EncodeDispatchFailure::Refused {
+            encoder: "refused".into(),
+            reason: "unavailable".into(),
+        };
+        // The encoder RPC can expire a fraction of a millisecond before the layout timer.
+        tokio::time::advance(Duration::from_micros(99_500)).await;
+        for reply in [Some(timeout), None, Some(refused)] {
             tx.send_replace(reply);
             let failed: SideDispatch = Box::pin(async { Err(tonic::Status::not_found("prefill")) });
             let result =
@@ -4281,7 +4311,7 @@ pub(crate) mod tests {
                     .await;
             assert!(matches!(result, Ok(Ok(Err(s))) if s.code() == tonic::Code::NotFound));
             for (deadline, code) in [(local, "prepared_input"), (limits, "call_upstream_timeout")] {
-                for prefill in [never_answers(), silent()] {
+                for prefill in [never_answers(), silent(deadline)] {
                     let Ok(Err(status)) =
                         await_prepared_prefill(prefill, &mut race, deadline).await
                     else {
@@ -4291,6 +4321,8 @@ pub(crate) mod tests {
                 }
             }
         }
+        let rendered = recorder.handle().render();
+        assert!(!rendered.contains("smg_worker_errors_total"), "{rendered}");
         let (layout, rx) = oneshot::channel();
         layout.send(vec![7]).unwrap();
         let mut decode = ProtoGenerateRequest::Sglang(Box::default());
