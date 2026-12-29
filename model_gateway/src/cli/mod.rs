@@ -463,17 +463,17 @@ struct RoutingArgs {
     #[arg(long, default_value_t = 5, help_heading = "Routing Policy")]
     bucket_adjust_interval_secs: usize,
 
-    /// Abandon cache affinity for expected-wait routing when the KV-usage spread
-    /// (hottest minus coldest backend, 0.0-1.0) exceeds this — catches
-    /// long-context KV imbalance that request counts miss. Backend must
-    /// report token_usage. Finite and > 0.0; >= 1.0 disables it.
+    /// KV-usage spread limit of cache_aware (0.0-1.0): how far the hottest backend may stand above the
+    /// coldest. Past it, classic routing places every request by expected wait. Under --grand-central on
+    /// load places only a request whose preferred prefix holder is past it, and warm-up skips such a
+    /// backend. Backend must report token_usage. Finite and > 0.0; >= 1.0 disables it.
     #[arg(long, default_value_t = 1.0, help_heading = "Routing Policy")]
     balance_token_usage_threshold: f32,
 
-    /// Safety valve for critically-saturated engines: when the hottest
-    /// backend's KV utilization (0.0-1.0) exceeds this, shed load off it
-    /// regardless of spread. Best set high (e.g. 0.9). Finite and > 0.0;
-    /// >= 1.0 disables it.
+    /// KV-utilization ceiling of cache_aware (0.0-1.0). When the hottest backend exceeds it, classic
+    /// routing places every request by expected wait. Under --grand-central on load places only a request
+    /// whose preferred prefix holder exceeds it, and warm-up skips such a backend. Best set high (e.g.
+    /// 0.9). Backend must report token_usage. Finite and > 0.0; >= 1.0 disables it.
     #[arg(long, default_value_t = 1.0, help_heading = "Routing Policy")]
     overload_token_usage_threshold: f32,
 
@@ -583,10 +583,12 @@ struct RoutingArgs {
     #[arg(long, default_value = "tree", value_parser = ["tree", "hash"], help_heading = "Routing Policy")]
     cache_index: String,
 
-    /// Seconds a cache-affinity placement stays routable; should
-    /// approximate serving-engine cache retention
-    #[arg(long, default_value_t = 180, value_parser = clap::value_parser!(u64).range(1..), help_heading = "Routing Policy")]
-    cache_ttl_secs: u64,
+    /// Seconds an unused cache-affinity placement, or prompt prefix in the
+    /// routing trees, stays in memory. Default: 180 for --cache-index hash,
+    /// near serving-engine cache retention, and 86400 for the trees. Applied
+    /// every --eviction-interval; a prefix a mesh peer resends counts as used
+    #[arg(long, value_parser = clap::value_parser!(u64).range(1..), help_heading = "Routing Policy")]
+    cache_ttl_secs: Option<u64>,
 
     /// How long an unused sticky routing key stays pinned: keys idle beyond
     /// this many seconds are evicted from the manual-policy / sticky-session
@@ -1780,14 +1782,14 @@ struct ModelArgs {
     #[arg(long, value_enum, alias = "runtime", help_heading = "Backend")]
     backend: Option<Backend>,
 
-    /// History storage backend
+    /// History storage backend. With `none`, the Messages route keeps no message threads either
     #[arg(long, default_value = "memory", value_parser = ["memory", "none", "oracle", "postgres", "redis"], help_heading = "Backend")]
     history_backend: String,
 
     /// Most stored responses the memory history backend keeps; the oldest go
     /// first, on every write (a stored response takes about 12 KB). The
     /// Messages thread store keeps that many turns under every history
-    /// backend, the oldest evicted first.
+    /// backend but `none`, the oldest evicted first.
     #[arg(long, default_value_t = 10_000, help_heading = "Backend")]
     history_memory_max_responses: usize,
 
@@ -1802,7 +1804,7 @@ struct ModelArgs {
     /// conversation is kept that long after its last use (created, read or
     /// updated); a background response still running is not dropped by a
     /// count bound. The Messages thread store keeps a turn that long after it
-    /// was written, under every history backend.
+    /// was written, under every history backend but `none`.
     #[arg(long, default_value_t = 86_400, help_heading = "Backend")]
     history_memory_retention_secs: u64,
 
@@ -5060,7 +5062,7 @@ mod tests {
                 ..
             } => {
                 assert_eq!(*cache_index, CacheIndexKind::Hash);
-                assert_eq!(*cache_ttl_secs, 60);
+                assert_eq!(*cache_ttl_secs, Some(60));
                 assert_eq!(*cache_boundaries, vec![2048, 8192]);
             }
             other => panic!("expected cache_aware policy, got {other:?}"),
@@ -5083,7 +5085,7 @@ mod tests {
                 ..
             } => {
                 assert_eq!(*cache_index, CacheIndexKind::Tree);
-                assert_eq!(*cache_ttl_secs, 180);
+                assert_eq!(*cache_ttl_secs, None);
                 assert!(cache_boundaries.is_empty());
             }
             other => panic!("expected cache_aware policy, got {other:?}"),

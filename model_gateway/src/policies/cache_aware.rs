@@ -40,7 +40,6 @@ use super::{
     },
     least_load::DEFAULT_MEAN_PREFILL_TOKENS,
     normalize_model_key,
-    selection_tag::{self, PickClass},
     utils::PeriodicTask,
     CacheAwareConfig, CacheNamespace, LeastLoadPolicy, LoadBalancingPolicy, NamedList,
     SelectWorkerInfo, WorkerRole,
@@ -52,7 +51,12 @@ use crate::{
         index_backend::{KvIndex, CHAIN_INDEX_MAX_WORKERS},
     },
     mesh::adapters::tree_sync::{RepairEntry, TreeDelta, TreeRepairPage, TreeSyncAdapter},
-    observability::{cache_trace, metrics::Metrics},
+    observability::{
+        cache_trace,
+        metrics::Metrics,
+        selection_tag::{self, PickClass},
+    },
+    routers::common::cache_namespace::{keyed_prefill_tokens, PrefillImagePrefix},
 };
 
 const WARMUP_MISS_BLOCKS: f64 = 4.0;
@@ -386,12 +390,6 @@ pub struct CacheAwarePolicy {
     placement_index: Arc<ModelPlacements>,
 }
 
-impl From<CacheNamespace> for [u32; 2] {
-    fn from(namespace: CacheNamespace) -> Self {
-        namespace.token_marker()
-    }
-}
-
 fn hash_token_head(namespace: Option<CacheNamespace>, head: &[u32]) -> u64 {
     kv_index::hash_token_head(namespace, head)
 }
@@ -406,7 +404,8 @@ fn token_tree_totals(tree: &TokenTree) -> (usize, usize) {
     (counts.values().sum(), counts.len())
 }
 
-pub(super) fn evict_trees(trees: &ModelTrees, max_tree_size: usize) {
+pub(super) fn evict_trees(trees: &ModelTrees, max_tree_size: usize, ttl: Duration) {
+    trees.evict_idle(ttl, Instant::now());
     let mut total_size: usize = 0;
     let mut string_hashed: usize = 0;
     trees.evict_string_trees(max_tree_size, |model_id, tree| {
@@ -465,7 +464,7 @@ impl CacheAwarePolicy {
         let eviction_task = if config.cache_index == CacheIndexKind::Hash {
             (config.eviction_interval_secs > 0).then(|| {
                 let placement_clone = Arc::clone(&placement_index);
-                let ttl = Duration::from_secs(config.cache_ttl_secs);
+                let ttl = config.cache_ttl();
                 PeriodicTask::spawn(config.eviction_interval_secs, "PlacementSweep", move || {
                     Self::sweep_placement_index(&placement_clone, ttl, Instant::now());
                 })
@@ -473,11 +472,12 @@ impl CacheAwarePolicy {
         } else if config.eviction_interval_secs > 0 {
             let trees_clone = Arc::clone(&trees);
             let max_tree_size = config.max_tree_size;
+            let ttl = config.cache_ttl();
 
             Some(PeriodicTask::spawn(
                 config.eviction_interval_secs,
                 "Eviction",
-                move || evict_trees(&trees_clone, max_tree_size),
+                move || evict_trees(&trees_clone, max_tree_size, ttl),
             ))
         } else {
             None
@@ -1330,33 +1330,6 @@ impl LoadBalancingPolicy for CacheAwarePolicy {
     fn as_any(&self) -> &dyn std::any::Any {
         self
     }
-}
-
-pub(crate) type PrefillImagePrefix = Arc<[(usize, [u32; 4])]>;
-
-pub(crate) fn keyed_prefill_tokens(
-    namespace: Option<CacheNamespace>,
-    tokens: &[u32],
-    prefix: &PrefillImagePrefix,
-    page_size: usize,
-) -> Option<(Vec<u32>, usize)> {
-    if prefix.is_empty() {
-        return None;
-    }
-    for (offset, marker) in prefix.iter() {
-        tokens.get(*offset..offset.checked_add(marker.len())?)?;
-    }
-    let (mut keyed, marker_len) = match namespace {
-        Some(namespace) => (
-            namespace.prefixed_tokens(tokens, page_size),
-            CacheNamespace::token_marker_len(page_size),
-        ),
-        None => (tokens.to_vec(), 0),
-    };
-    for (offset, marker) in prefix.iter() {
-        keyed[marker_len + *offset..marker_len + *offset + marker.len()].copy_from_slice(marker);
-    }
-    Some((keyed, marker_len))
 }
 
 tokio::task_local! {
@@ -3108,7 +3081,7 @@ impl CacheAwarePolicy {
         key: (usize, u64),
         now: Instant,
     ) -> Vec<usize> {
-        let ttl = Duration::from_secs(self.config.cache_ttl_secs);
+        let ttl = self.config.cache_ttl();
         self.placement_index
             .live_holders(model_id, key, now, ttl, |holders| {
                 holders
@@ -3130,7 +3103,7 @@ impl CacheAwarePolicy {
         worker_url: &str,
         now: Instant,
     ) {
-        let ttl = Duration::from_secs(self.config.cache_ttl_secs);
+        let ttl = self.config.cache_ttl();
         self.placement_index.record(
             model_id, namespace, tokens, boundaries, worker_url, now, ttl,
         );

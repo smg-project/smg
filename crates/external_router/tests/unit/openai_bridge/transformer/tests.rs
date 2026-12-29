@@ -851,6 +851,7 @@ fn failed_tool_output(tool_name: &str) -> smg_mcp::ToolExecutionOutput {
         serde_json::json!({}),
         /* is_error */ true,
         Some("upstream broke".to_string()),
+        Some("call_failed"),
         std::time::Duration::default(),
     )
 }

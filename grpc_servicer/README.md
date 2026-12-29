@@ -711,7 +711,9 @@ the context less the positions the engine keeps back (none on vLLM, where a
 prompt and an output budget may fill the context; two on TokenSpeed, or its
 speculative draft window when wider; six on SGLang), never the context
 itself. Every request carries its own token ids, so prefix caching never
-hides a prefill, and the engine's prefix cache is flushed at the end. One INFO line per shape
+hides a prefill, and the engine's prefix cache is flushed at the end (over gRPC, SGLang and
+vLLM get up to 5 s to become idle first, for example to finish copies to a host cache). One
+INFO line per shape
 with its time (a chunk remainder's at DEBUG, with an INFO progress line every
 500 remainders and one at their end); readiness (the gRPC health service, so the startup and
 readiness probes) stays NOT_SERVING until the pass ran, and flips SERVING
@@ -894,16 +896,19 @@ backend the servicer does not know is left to the engine. The refusal is
 `INVALID_ARGUMENT` with the trailer `smg-constraint-refused: worker`, the
 message naming the constraint and why the engine cannot enforce it (for a
 JSON-schema feature xgrammar drops, the keyword and where it stands; for bounds
-that leave no value, the pair with its values and where it stands). Behind
-the servicers a router answers the client a 400 under the code
-`unsupported_constraint` with the servicer's message alone (not
-`start_generation_failed`, nor on a disaggregated pair the side's
-`prefill_worker_failed_to_start`), replays nothing and samples no circuit
-breaker against the worker. It replays nothing on the premise that every
-worker of the kind refuses the request alike. That need not hold in a pool
-that mixes backends for one model: the refusal of whichever worker an attempt
-picks is the client's answer, though another worker of the pool could serve
-the request. Pin one backend across a model's workers where that matters. On
+that leave no value, the pair with its values and where it stands).
+`propertyNames` beside an `additionalProperties` schema is refused only for an
+engine release that may run an xgrammar before 0.2.7: vLLM before 0.31, SGLang
+before 0.5.21, TensorRT-LLM before 1.4.0. Behind the servicers a router answers
+the client a 400 under the code `unsupported_constraint` with the servicer's
+message alone (not `start_generation_failed`, nor on a disaggregated pair the
+side's `prefill_worker_failed_to_start`), replays nothing and samples no
+circuit breaker against the worker. It replays nothing on the premise that
+every worker of the kind refuses the request alike. That need not hold in a
+pool that mixes backends or engine releases for one model: the refusal of
+whichever worker an attempt picks is the client's answer, though another worker
+of the pool could serve the request. Run one backend and one engine
+release across a model's workers where that matters. On
 `/v1/messages` the answer is the request's `invalid_request_error`, whose
 envelope carries no code (it rides in `X-SMG-Error-Code`). A router that
 predates the trailer answers a 400 under the code of whatever failed to start.

@@ -1144,7 +1144,9 @@ impl ConfigValidator {
                     ));
                 }
 
-                require_positive("cache_ttl_secs", *cache_ttl_secs)?;
+                if let Some(secs) = *cache_ttl_secs {
+                    require_positive("cache_ttl_secs", secs)?;
+                }
 
                 if *cache_index == CacheIndexKind::Hash && cache_boundaries.is_empty() {
                     return Err(ConfigError::invalid_value(

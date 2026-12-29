@@ -4,7 +4,8 @@
 use std::borrow::Cow;
 
 use engine_zmq_client::protocol::vllm::structured_outputs::{
-    xgrammar_refusal_in_text, StructuredOutputBackend, XgrammarRefusal, XgrammarUnsupportedFeature,
+    xgrammar_refusal_in_text_for, StructuredOutputBackend, XgrammarRefusal,
+    XgrammarUnsupportedFeature,
 };
 
 /// A single-backend engine keeps its first structured request's backend for life, so the adapter
@@ -222,6 +223,15 @@ pub fn refuse_unenforceable_constraint(
     constraint: Option<ConstraintRef<'_>>,
     support: StructuredOutputsSupport,
 ) -> Result<(), String> {
+    refuse_unenforceable_constraint_by(constraint, support, true)
+}
+
+/// [`refuse_unenforceable_constraint`] where the engine's xgrammar is known.
+pub(crate) fn refuse_unenforceable_constraint_by(
+    constraint: Option<ConstraintRef<'_>>,
+    support: StructuredOutputsSupport,
+    xgrammar_before_0_2_7: bool,
+) -> Result<(), String> {
     let Some(constraint) = constraint else {
         return Ok(());
     };
@@ -255,8 +265,12 @@ pub fn refuse_unenforceable_constraint(
         return Ok(());
     }
     let refusal = match constraint {
-        ConstraintRef::JsonSchema(schema) => xgrammar_refusal_in_text(schema, false),
-        ConstraintRef::StructuralTag(tag) => xgrammar_refusal_in_text(tag, true),
+        ConstraintRef::JsonSchema(schema) => {
+            xgrammar_refusal_in_text_for(schema, false, xgrammar_before_0_2_7)
+        }
+        ConstraintRef::StructuralTag(tag) => {
+            xgrammar_refusal_in_text_for(tag, true, xgrammar_before_0_2_7)
+        }
         _ => None,
     };
     match refusal {

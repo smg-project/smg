@@ -216,7 +216,7 @@ A pattern is an exact id, `prefix*`, `*suffix` or `*`.
 | Field | What it holds | Default |
 |---|---|---|
 | `kind` | `tree` or `hash`. | `tree` |
-| `ttl_s` | How many seconds a placement lives in a placement map a host lends under `hash`. No placement of the crate's own record expires. | 180 |
+| `ttl_s` | Seconds without use after which a lent placement map (`hash`) drops a placement, or a lent tree (`tree`) a prefix. The crate's own record, of hashes, never expires. | 86400 under `tree`, 180 under `hash` |
 | `max_size` | The size bound of a `tree`. The crate's engine bounds its record by it under either kind. | 67108864 |
 | `sweep_s` | How many seconds pass between sweeps. | 120 |
 | `peer_reads` | How a request names a peer: the worker that its own worker [reads a cached prefix from](route-by-cache.md#read-a-prefix-from-another-worker). The workers of an `InferencePool` read from each other alone. | On, from 2048 tokens |
@@ -1184,7 +1184,7 @@ A [header match](#a-header) on a header that only the set-up carries, such as a 
 
 A binding holds more than its match.
 The sections below cover the five match fields beyond `model`: the prompt's size, the estimate, a header, the tenant and the band.
-Then come a binding's labels, `overload` and `sessions`, the spec's routing key, and a binding's `compare`, `canary`, `override` and reserved fields.
+Then come a binding's labels, `overload` and `sessions`, the spec's routing key, and a binding's `compare`, `shadow`, `canary`, `override` and reserved fields.
 
 | Key | What it sets | Section |
 |---|---|---|
@@ -1195,6 +1195,7 @@ Then come a binding's labels, `overload` and `sessions`, the spec's routing key,
 | `overload` | The binding's settings for the overload check. | [Overload](#overload) |
 | `sessions` | The name of a rule under `sessions`. | [Sessions](#sessions) |
 | `compare` | A second profile that decides next to the live one, and is only counted. | [A compare profile](#a-compare-profile) |
+| `shadow` | The workers that get a copy of the binding's requests. | [A shadow](#a-shadow) |
 | `canary` | A second profile that decides a share of the requests. | [A canary profile](#a-canary-profile) |
 | `override` | Whether a request may name the profile that decides it. | [A request that names its profile](#a-request-that-names-its-profile) |
 
@@ -1773,8 +1774,14 @@ The second binding takes none of them.
 
 - With no such family the draw keeps the placed families' sizes, and the drawn family sheds the request.
 
-- A provider's request reads no binding.
-  Neither does a call the gateway sends to every worker, or to the first healthy one.
+- A request for a model that an external provider serves reads its binding for one thing: the rate limits of its `admission`.
+  The provider's router picks the worker, by no profile and no label.
+  [The rate limit page](rate-limit.md#a-model-that-an-external-provider-serves) says how such requests are counted.
+
+- Such a request never waits: the admission's load limits and `scheduler` are not asked.
+  A binding of `pd-pair` or `epd` takes none of these requests.
+
+- A call the gateway sends to every worker, or to the first healthy one, reads no binding.
 
 - The gateway's regular HTTP router states a request that names no model under the one model it serves, typed or streamed through unread: that model's binding holds it.
   Where it serves several, it states the wildcard `unknown`, and a labelled binding that names a model does not take it.
@@ -2517,7 +2524,7 @@ An apply in audit mode names such compare profiles itself: [An audit](guarantees
 
 - Name a profile that no binding uses live.
 
-- Through v1.18 this key was `shadow`, which this version refuses at `bindings[N].shadow`.
+- Through v1.18 this key was `shadow`, which now names [a set of workers](#a-shadow): a profile's name written there is refused.
   A gateway or a controller of v1.18 or earlier refuses `compare`.
 
 - A gateway or a controller whose own spec file holds the key that its version refuses does not start.
@@ -2702,6 +2709,54 @@ A pair's side has rules of its own:
 
 - A request waits for one more decision for each compare profile asked.
   A spec that names no compare profile decides as before.
+
+### A shadow
+
+A `shadow` names a second set of workers.
+One worker of the set gets a copy of a request, and the client gets the live answer alone.
+Use it to try a new engine version, other engine flags or other hardware on live traffic.
+To compare two profiles without a second set of workers, use [`compare`](#a-compare-profile), which sends no request.
+
+<!-- refused -->
+```yaml
+apiVersion: smg.policy/v1
+view:
+  labels: [lane=live, lane=trial]
+profiles:
+  current: { pick: round-robin }
+bindings:
+  - match: { model: "*" }
+    labels: [lane=live]
+    profile: current
+    shadow: { labels: [lane=trial], percent: 100 }
+```
+
+```text
+bindings[0].shadow: sending a request's copy to other workers is not in this build
+```
+
+**No SMG gateway sends copies yet.**
+A gateway and the standalone controller refuse the field in these words.
+A program that embeds the engine can send them: [The embedding page](embedding.md#keys-and-compare-profiles-a-hosts-calls) says how.
+
+- No worker is on both sides.
+  The `labels` of every binding and the `labels` of every `shadow` give one key two different values, as `lane=live` and `lane=trial` do.
+  A binding that does not is refused at its `labels`, because one worker can serve several models.
+
+- `percent` copies a share of the requests.
+  It is drawn by the routing key, so a session is copied whole or not at all.
+  Each request without a key is drawn by chance.
+
+- The copies are placed by the binding's own profile and sessions rule, with session pins of their own.
+  They are under no admission.
+
+- A copy carries its request's headers.
+  Where a [target entry](#the-requests-key) holds the request to a live worker, the copy names that worker too, and is refused.
+
+- No worker [reads a cached prefix](route-by-cache.md#read-a-prefix-from-another-worker) from a worker of the other side.
+
+- A `shadow` stands on a `single` binding, with no `canary` and no `override: allowed`.
+  Every binding of its spec matches by the model alone.
 
 ### A canary profile
 
