@@ -13,6 +13,7 @@ use axum::{
 };
 use futures::{future::Either, FutureExt};
 use parking_lot::Mutex;
+use rustc_hash::FxHashSet;
 use smg_grand_central::{
     engine::{Demands, EncodeItems, Identity, InProcess, MediaCounts, References, UnmetDemand},
     store,
@@ -2233,10 +2234,13 @@ fn pair_unheld_by(
     context: ContextRequirements,
     model_id: &str,
     takes_media: &dyn Fn(&dyn Worker, &dyn Worker) -> bool,
+    prefill_media: &dyn Fn(&dyn Worker) -> [bool; 2],
 ) -> Result<(), Response> {
     if context.binds_nobody() {
         return Ok(());
     }
+    // Prefills alike in all that is read below are judged once over a list of decodes.
+    let mut judged = FxHashSet::default();
     let mut largest = None;
     let mut widest_decode = None;
     for (prefill, partners) in pairs.prefill.iter().zip(&pairs.partners) {
@@ -2244,6 +2248,15 @@ fn pair_unheld_by(
             continue;
         }
         let runtime = prefill.metadata().spec.runtime_type;
+        let read = || {
+            let window = prefill.context_length(model_id);
+            let admits = context.admits(prefill.as_ref(), model_id);
+            let media = prefill_media(prefill.as_ref());
+            (partners.as_ptr(), runtime, window, admits, media)
+        };
+        if !judged.is_empty() && judged.contains(&read()) {
+            continue;
+        }
         for decode in partners.iter().filter(|decode| {
             WireConstraint::admits(wire, decode.as_ref())
                 && decode.metadata().spec.runtime_type == runtime
@@ -2262,6 +2275,7 @@ fn pair_unheld_by(
                 widest_decode = widest_decode.max(decode.context_length(model_id));
             }
         }
+        judged.insert(read());
     }
     context.enforce_for_pair(largest, widest_decode, model_id)
 }
@@ -2277,6 +2291,8 @@ fn pair_admitted_by(
     let admitted = |worker: &Arc<dyn Worker>| {
         WireConstraint::admits(wire, worker.as_ref()) && accepts(worker.as_ref())
     };
+    // Prefills share lists of decodes: a list that has none is not walked again.
+    let mut without = FxHashSet::default();
     pairs
         .prefill
         .iter()
@@ -2284,9 +2300,15 @@ fn pair_admitted_by(
         .filter(|(prefill, _)| admitted(prefill))
         .any(|(prefill, partners)| {
             let runtime = prefill.metadata().spec.runtime_type;
-            partners
-                .iter()
-                .any(|decode| admitted(decode) && decode.metadata().spec.runtime_type == runtime)
+            let list = (partners.as_ptr(), runtime);
+            let paired = !without.contains(&list)
+                && partners.iter().any(|decode| {
+                    admitted(decode) && decode.metadata().spec.runtime_type == runtime
+                });
+            if !paired {
+                without.insert(list);
+            }
+            paired
         })
 }
 
@@ -3442,8 +3464,16 @@ impl WorkerSelectionStage {
         // A request no pair holds is refused here, by membership. A demand
         // that binds nobody fits every pair there is.
         let binds = !demand.context.binds_nobody();
-        pair_unheld_by(pairs, wire, demand.context, model_id, &takes_media)
-            .map_err(|response| PdSelectionFailure::Context(Box::new(response)))?;
+        let prefill_media = |p: &dyn Worker| [side_takes_media(p), returns_identity(p)];
+        pair_unheld_by(
+            pairs,
+            wire,
+            demand.context,
+            model_id,
+            &takes_media,
+            &prefill_media,
+        )
+        .map_err(|response| PdSelectionFailure::Context(Box::new(response)))?;
         // The context demand adds its filter only while a window can refuse
         // it: otherwise the candidates reach the placement as they were.
         let inputs = PlacementInputs {
@@ -4541,6 +4571,7 @@ mod tests {
     mod decode_window;
     mod hints;
     mod lora;
+    mod pair_walks;
     mod partition;
     mod rank;
 
