@@ -5,7 +5,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use kv_index::{hash_token_head, record_in};
+use kv_index::{hash_node_path, hash_token_head, record_in};
 use smg_worker::{
     registry::RemoteWorkerState, test_support::ready_worker, worker::WorkerStatus, UNKNOWN_MODEL_ID,
 };
@@ -934,6 +934,83 @@ fn a_follow_back_from_another_block_size_finds_every_tree_with_its_prompts() {
     assert_eq!(words.total_char_size(), 8 * TEXT_NODE);
     assert_eq!(trees.stores.lock().len(), 1, "the refused page's store");
     assert_eq!(told(&trees), [(MODEL.to_owned(), Some(LentTree::Token))]);
+}
+
+fn sent_text(trees: &LentTrees, model: &str, text: &str) {
+    let lent = trees.string_tree(model);
+    lent.match_and_insert_with(text, |_| Some("http://a:1"));
+}
+
+fn taken(trees: &LentTrees) -> Vec<(String, u64)> {
+    let mut taken = Vec::new();
+    let left_out = trees.take_sent(|model, path_hash, worker| {
+        assert_eq!(&**worker, "http://a:1");
+        taken.push((model.to_owned(), path_hash));
+    });
+    assert_eq!(left_out, 0);
+    taken.sort();
+    taken
+}
+
+fn named(sent: &[(&str, &str)]) -> Vec<(String, u64)> {
+    let named = |&(model, text): &(&str, &str)| (model.to_owned(), hash_node_path(text));
+    let mut named: Vec<_> = sent.iter().map(named).collect();
+    named.sort();
+    named
+}
+
+#[test]
+fn every_string_tree_keeps_what_is_sent_from_the_first_call_on() {
+    let trees = owner(document(1_000_000, 3_600));
+    // A decision's table holds its tree and asks for it no more.
+    let held = trees.string_tree(MODEL);
+    sent_text(&trees, MODEL, "sent ahead of the call");
+    assert!(taken(&trees).is_empty());
+    assert!(trees.keep_sent(), "the first call");
+    assert!(!trees.keep_sent(), "a later one");
+    held.match_and_insert_with("a tree made ahead of it", |_| Some("http://a:1"));
+    sent_text(&trees, "another", "a tree made behind it");
+    let sent = [
+        (MODEL, "a tree made ahead of it"),
+        ("another", "a tree made behind it"),
+    ];
+    assert_eq!(taken(&trees), named(&sent));
+    assert!(taken(&trees).is_empty(), "once");
+}
+
+/// The reload runs inside the take, on the thread that walks the old store's tree.
+#[test]
+fn a_reload_beside_a_take_ends_the_old_tree_with_it_and_the_new_one_keeps_what_is_sent() {
+    let start = document(1_000_000, 3_600);
+    let trees = owner(start.clone());
+    trees.keep_sent();
+    for text in ["first", "second"] {
+        sent_text(&trees, MODEL, text);
+    }
+    let old = Arc::downgrade(&trees.string_tree(MODEL));
+    let mut taken_beside = Vec::new();
+    trees.take_sent(|model, path_hash, _| {
+        if taken_beside.is_empty() {
+            trees.follow(sized(start.clone(), 64));
+            trees.retire();
+            sent_text(&trees, MODEL, "third");
+        }
+        taken_beside.push((model.to_owned(), path_hash));
+    });
+    taken_beside.sort();
+    assert_eq!(taken_beside, named(&[(MODEL, "first"), (MODEL, "second")]));
+    assert!(old.upgrade().is_none(), "nothing keeps the old tree");
+    assert_eq!(taken(&trees), named(&[(MODEL, "third")]));
+}
+
+#[test]
+fn a_model_whose_index_is_no_tree_has_no_text_tree() {
+    let mut stated = document(1_000, 0);
+    stated.index.insert("hashed".to_owned(), hashed(180, 60));
+    let trees = owner(stated);
+    assert!(trees.text_tree("hashed").is_none());
+    let lent = trees.text_tree(MODEL).expect("a tree");
+    assert!(Arc::ptr_eq(&lent, &trees.string_tree(MODEL)));
 }
 
 #[test]

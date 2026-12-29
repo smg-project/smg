@@ -3,6 +3,7 @@
 
 pub mod adapters;
 pub mod discovery;
+mod lent_trees;
 pub mod wiring;
 
 pub use adapters::{TreeDelta, TreeSyncAdapter, WorkerSyncAdapter};

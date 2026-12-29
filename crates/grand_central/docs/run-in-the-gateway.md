@@ -343,6 +343,21 @@ A fleet that starts together counts 1 at each gateway until its peers turn Ready
 
 A gateway that starts while the Kubernetes API is unreachable turns ready once its watch lists the pods.
 One whose Kubernetes client settings cannot be read never turns ready, with or without a mesh.
+
+### What a mesh shares of cached prompts
+
+Under `--enable-mesh`, gateways tell each other once a second which worker they sent a prompt to.
+A request that arrives at another gateway can then go to the worker that holds its prefix.
+A gateway that runs the classic policies shares with one that runs Grand Central.
+
+| A request | Shared |
+|---|---|
+| Routed by its text to a single worker, as an HTTP chat | Yes, where the cache index is a tree, the default |
+| Routed by token ids: a gRPC worker, `input_ids`, the routing-tokens header | Not yet. A worker that pushes cache events tells each gateway itself |
+| Placed on a prefill-decode pair | Not yet |
+
+The start says the same in one warning.
+A gateway drops what it hears of a worker that it does not know: once that worker registers, the prompt's next turn or the next repair brings it.
 A mesh that knows no other gateway answers 1 once the first dial of each join peer (`--mesh-peer-urls`) has ended, and at once with none.
 
 A gateway that stops leaves the mesh before it drains, so its peers take its part while its last requests still run.

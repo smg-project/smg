@@ -38,7 +38,7 @@ pub(super) fn prepares() -> bool {
     PREPARED.load(Ordering::Relaxed) != 0
 }
 
-fn prepared_for(decisions: u64) -> u64 {
+pub(super) fn prepared_for(decisions: u64) -> u64 {
     CALLER_WARM.saturating_add(decisions.max(PREPARED.load(Ordering::Relaxed)))
 }
 

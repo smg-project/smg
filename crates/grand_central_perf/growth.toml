@@ -121,7 +121,8 @@ note = "n - 1 overloaded workers force full-pool scans during placement"
 # Excluded flat pull-request cells (all remain gated at 512/64 above):
 # - Sampling / holder-cap cells whose constant cap exceeds 8 workers (8 workers scores
 #   fewer rows than 64 and 512): `cache-aware-held` (512/64 bounded at 1.12, #13260),
-#   `cache-aware`, `cache-aware-no-holder`, `compose-least-load-sample`,
+#   `cache-aware`, `cache-aware-no-holder`, `cache-aware-text`, `cache-aware-text-shared`,
+#   `compose-least-load-sample`,
 #   `compose-prefix-least-load-sample`, `pick-best-sample`.
 # - Below `DRAW_FROM = 16`, these cells take the shorter small-pool path at 8 workers
 #   and draw identically at 64 and 512: `pick-random`, `pick-passthrough`, `pick-best`,
