@@ -6,8 +6,7 @@ apiVersion: smg.policy/v1
 profiles:
   default:
     filter: [healthy, not-overloaded]
-    score: [{ least-cost: { terms: { sent.requests: 1 } } }]
-    pick: best
+    pick: round-robin
     sent_report_delay_ms: 192000
 admissions:
   gate:
