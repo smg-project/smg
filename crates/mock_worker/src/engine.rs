@@ -5557,9 +5557,9 @@ mod tests {
         assert_eq!(finish_req(&engine, "cold", &prompt, 1).await, 0);
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn reset_prefix_cache_false_refuses_running_full_and_partial_blocks_untouched() {
-        let p = reset_params(40.0);
+        let p = reset_params(0.0);
         let prompt: Vec<u32> = (1..=64).collect();
 
         let mut st = SchedulerState::new();
@@ -5579,15 +5579,25 @@ mod tests {
 
         let engine = Engine::spawn(p);
         assert_eq!(finish_req(&engine, "warm", &prompt, 1).await, 0);
+        let (release_pass, holder) = engine.hold_kv_replay().await;
         let (run_req, mut run_rx) = req("run", (1001..=1032).collect(), 12);
         engine.submit(run_req);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while engine.cache_keys().len() != 6 {
+            assert!(Instant::now() < deadline, "pass parked at kv_replay");
+            tokio::task::yield_now().await;
+        }
+        engine.pause();
+        drop(release_pass);
+        tokio::time::timeout(Duration::from_secs(5), holder)
+            .await
+            .expect("holder exit")
+            .expect("holder join");
         let first = tokio::time::timeout(Duration::from_secs(5), run_rx.recv())
             .await
             .expect("first token")
             .expect("open");
         assert!(matches!(first, GenEvent::Token { .. }));
-        engine.pause();
-        assert!(!engine.reset_prefix_cache(false).await);
         let snap = |e: &Engine| {
             let s = e.load_truth();
             (
@@ -5603,6 +5613,7 @@ mod tests {
             engine.cache_keys().len(),
         );
         assert!(!engine.reset_prefix_cache(false).await);
+        assert!(!engine.reset_prefix_cache(false).await);
         assert_eq!(snap(&engine), s0);
         assert_eq!((s0.0, s0.2), (1, 0));
         assert_eq!(engine.shared.kv_replay.lock().unwrap().len(), r0);
@@ -5615,7 +5626,6 @@ mod tests {
             .iter()
             .flat_map(|b| b.events.iter())
             .all(|e| !is_cleared(e)));
-        while run_rx.try_recv().is_ok() {}
         engine.resume();
         let next = tokio::time::timeout(Duration::from_secs(5), run_rx.recv())
             .await

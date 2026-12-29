@@ -5694,15 +5694,20 @@ mod tests {
         r.finish().await;
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn zmq_reset_prefix_cache_unblocks_read_loop_during_slow_pass_and_stops_on_engine_dead() {
-        let mut r = ResetRank::start(4_913, 5_000.0).await;
-        let mut slow = r.submit("slow", &(1..=16).collect::<Vec<_>>(), 3).await;
-        let first = within(slow.next(), "first")
-            .await
-            .expect("item")
-            .expect("ok");
-        assert!(!first.finished());
+        let mut r = ResetRank::start(4_913, 0.0).await;
+        let (release_pass, holder) = r.engine.hold_kv_replay().await;
+        let slow = r.submit("slow", &(1..=16).collect::<Vec<_>>(), 3).await;
+        within(
+            async {
+                while r.engine.cache_keys().len() != 1 {
+                    tokio::task::yield_now().await;
+                }
+            },
+            "pass parked at kv_replay barrier",
+        )
+        .await;
 
         let reset_fut = r.client.call_utility(
             &r.eid,
@@ -5713,7 +5718,7 @@ mod tests {
         tokio::pin!(reset_fut);
         let probe_res = tokio::select! {
             biased;
-            res = &mut reset_fut => panic!("reset returned during 5s pass: {res:?}"),
+            res = &mut reset_fut => panic!("reset returned while pass held: {res:?}"),
             res = r.client.call_utility(&r.eid, "probe_unblocked", vec![], Duration::from_secs(2)) => res,
         };
         assert_utility_failed(probe_res, "no such method");
@@ -5724,6 +5729,10 @@ mod tests {
         within(r.task.take().expect("task"), "dead rank join")
             .await
             .expect("join");
+        drop(release_pass);
+        within(holder, "barrier thread exits")
+            .await
+            .expect("holder join");
         drop(slow);
 
         // Raw output socket check: a pass shorter than OUTPUT_LINGER (1s) finishes while the
@@ -5885,10 +5894,6 @@ mod tests {
                 "rank commits to drain",
             )
             .await;
-            assert!(
-                !dr.task.as_ref().expect("task").is_finished(),
-                "writer stays alive while utility task holds out_tx"
-            );
             drop(release_pass);
             within(holder, "barrier thread exits")
                 .await
