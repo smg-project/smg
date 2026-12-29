@@ -136,7 +136,6 @@ fn a_chat_template_file_is_part_of_what_was_read() {
     assert!(FilesRead::of(&source(&dir), Some("/no/such/template.jinja")).is_none());
 }
 
-#[cfg(unix)]
 /// A pipe gives its bytes once, so a chat template that is no regular file is not opened here:
 /// the loader is its only reader. The null device stands for one that a read does not block on.
 #[cfg(unix)]
@@ -153,6 +152,7 @@ fn a_chat_template_that_is_no_regular_file_is_left_to_the_loader() {
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn a_link_to_a_tokenizer_file_reads_the_directory_of_the_link() {
     use std::os::unix::fs::symlink;
