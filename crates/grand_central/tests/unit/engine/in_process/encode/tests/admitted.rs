@@ -651,6 +651,7 @@ fn a_first_request_with_an_empty_list_of_the_encoders_reads_no_worker_of_another
     let keys = [Identity::plain("item")];
     assert!(decided_for(&host, "model-b", &keys).pick().is_some());
     let _others = std::mem::replace(&mut host.lists, own);
+    reads.store(0, Ordering::Relaxed);
     assert!(asks_with_an_item(&host).pick().is_some());
     assert!(prefills_asked(&host), "the pair's lists have joined");
     assert!(reads.swap(0, Ordering::Relaxed) > 0, "their joins count");
