@@ -1479,11 +1479,11 @@ impl<G: Generation> WorkerMonitor<G> {
     /// receipt less the record's age and, for remote servicers, the one-way margin.
     ///
     /// Negative ranks and other virtual workers' ranks reach no reader and update
-    /// no state. Other records mark the stream live, even if the rank exceeds
-    /// the report's bounds or the handle cannot start a report. Only the current
-    /// handle at the URL can start or replace one. The sink and liveness still
-    /// hear a worker outside `Ready`. Its rows and gauges follow when a join
-    /// or flush finds it `Ready`.
+    /// no state. Other records mark the stream live, even if the rank exceeds the
+    /// report's bounds or the handle is not registered yet, but not if the registry
+    /// let go of it. Only the current handle at the URL can start or replace a report.
+    /// The sink and liveness still hear a worker outside `Ready`. Its rows and gauges
+    /// follow when a join or flush finds it `Ready`.
     pub fn apply_pushed_load<R: LoadRecord>(
         self: &Arc<Self>,
         worker: &Arc<dyn Worker>,
