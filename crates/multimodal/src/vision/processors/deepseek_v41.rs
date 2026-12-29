@@ -269,6 +269,12 @@ impl DeepseekV41Processor {
         }
     }
 
+    /// The reference stretches with `>=` here while `plan_image_grid` clamps with `>` (see `transform`).
+    fn stretches(&self, width: u32, height: u32) -> bool {
+        self.max_wh_ratio
+            .is_some_and(|ratio| f64::from(width) >= ratio * f64::from(height))
+    }
+
     /// The pixel size and layout of one decoded image: the reference
     /// `load_image`'s resize or pad to the plan's size, over the image's own
     /// RGB bytes (borrowed when it is already RGB8).
@@ -276,16 +282,15 @@ impl DeepseekV41Processor {
         let (width, height, rgb) = rgb_bytes(image);
         let (width, height) = (width as u32, height as u32);
         let (out_w, out_h) = (plan.best_width as u32, plan.best_height as u32);
-        match self.max_wh_ratio {
-            // The reference stretches with `>=` here while `plan_image_grid`
-            // clamps the width with `>`, so at exactly
-            // `width == max_wh_ratio * height` the width is kept and the
-            // image is stretched rather than padded. Pillow's `Image.resize`
-            // defaults to BICUBIC.
-            Some(max_wh_ratio) if f64::from(width) >= max_wh_ratio * f64::from(height) => {
-                resize_bicubic_pil_rgb(&rgb, width, height, out_w, out_h)
-            }
-            _ => pad_to_size_pil_rgb(&rgb, width, height, out_w, out_h, PAD_COLOR),
+        // The reference stretches with `>=` here while `plan_image_grid`
+        // clamps the width with `>`, so at exactly
+        // `width == max_wh_ratio * height` the width is kept and the
+        // image is stretched rather than padded. Pillow's `Image.resize`
+        // defaults to BICUBIC.
+        if self.stretches(width, height) {
+            resize_bicubic_pil_rgb(&rgb, width, height, out_w, out_h)
+        } else {
+            pad_to_size_pil_rgb(&rgb, width, height, out_w, out_h, PAD_COLOR)
         }
     }
 
@@ -297,11 +302,10 @@ impl DeepseekV41Processor {
         let (width, height, rgb) = rgb_bytes(image);
         let (width, height) = (width as u32, height as u32);
         let (out_w, out_h) = (plan.best_width as u32, plan.best_height as u32);
-        let (target_w, target_h, pad_x, pad_y) = match self.max_wh_ratio {
-            Some(max_wh_ratio) if f64::from(width) >= max_wh_ratio * f64::from(height) => {
-                (out_w, out_h, 0, 0)
-            }
-            _ => contain_pad_plan(width, height, out_w, out_h)?,
+        let (target_w, target_h, pad_x, pad_y) = if self.stretches(width, height) {
+            (out_w, out_h, 0, 0)
+        } else {
+            contain_pad_plan(width, height, out_w, out_h)?
         };
         if width == target_w && height == target_h {
             if width == 0 || height == 0 {
@@ -347,33 +351,10 @@ impl DeepseekV41Processor {
         }
     }
 
-    /// [`Self::patchify_into`] in a wire dtype: the same elements in the same
-    /// order, each written once through `writer` into `band`, the bytes of
-    /// exactly this image's patches: by the writer's vector formula for a
-    /// patch layout where it holds one, by [`Self::patchify_through_tables`]
-    /// elsewhere.
-    #[cfg(test)]
-    fn patchify_into_wire(
-        &self,
-        image: &RgbImage,
-        plan: &GridPlan,
-        writer: &WireWriter,
-        band: &mut [u8],
-    ) {
-        let layout = PatchGrid {
-            image: (plan.best_width, plan.best_height),
-            grid: (plan.n_vit_w, plan.n_vit_h),
-            patch: self.patch_size,
-        };
-        if !writer.write_patches(band, image.as_raw(), &layout) {
-            self.patchify_through_tables(image, plan, writer, band);
-        }
-    }
-
-    /// [`Self::patchify_into_wire`] through `writer`'s tables, a patch row at
-    /// a time: the road of every dtype and core the vector formula does not
-    /// serve. Out of line: its loops are compiled alone, so what the caller
-    /// holds beside them does not move their registers.
+    /// [`Self::preprocess_into_wire`]'s table fallback, a patch row at a time:
+    /// the road of every dtype and core the vector formula does not serve.
+    /// Out of line: its loops are compiled alone, so what the caller holds
+    /// beside them does not move their registers.
     #[inline(never)]
     fn patchify_through_tables(
         &self,
@@ -438,9 +419,9 @@ impl DeepseekV41Processor {
             .collect()
     }
 
-    /// [`VisionPreProcessor::preprocess_wire`]'s work once the writer exists:
-    /// the batch's patches written once in the wire's dtype into one pooled
-    /// buffer, each image's band behind the one before it.
+    /// One image's band in `writer`'s dtype, `placed` centered in the plan's
+    /// size with `pad_rgb` around it: full interior patch rows straight from
+    /// its bytes, border and side-padded rows through one `p`-row strip.
     fn write_placed_band(
         &self,
         placed: &PlacedRgb<'_>,
@@ -506,7 +487,7 @@ impl DeepseekV41Processor {
                 }
                 let wrote =
                     writer.write_patches(&mut dst[off..off + row_band_bytes], &strip.0, &layout);
-                debug_assert!(wrote, "has_patch_formula guaranteed a patch formula");
+                assert!(wrote, "has_patch_formula guaranteed a patch formula");
                 off += row_band_bytes;
             }
             debug_assert_eq!(off, dst.len(), "every strip row of dst must be written");
@@ -537,7 +518,7 @@ impl DeepseekV41Processor {
                     mid_rgb,
                     &layout,
                 );
-                debug_assert!(wrote, "has_patch_formula guaranteed a patch formula");
+                assert!(wrote, "has_patch_formula guaranteed a patch formula");
                 written_rows += mid_rows;
             }
             if last_full < plan.n_vit_h {
@@ -553,6 +534,9 @@ impl DeepseekV41Processor {
         }
     }
 
+    /// [`VisionPreProcessor::preprocess_wire`]'s work once the writer exists:
+    /// the batch's patches written once in the wire's dtype into one pooled
+    /// buffer, each image's band behind the one before it.
     fn preprocess_into_wire(
         &self,
         images: &[&DynamicImage],
@@ -563,7 +547,11 @@ impl DeepseekV41Processor {
             return Err(TransformError::EmptyBatch);
         }
         let plans = self.plans(images)?;
-        let total_patches: usize = plans.iter().map(|plan| plan.n_vit_h * plan.n_vit_w).sum();
+        let total_patches = checked_patch_total(plans.iter().map(|plan| {
+            plan.n_vit_h
+                .checked_mul(plan.n_vit_w)
+                .ok_or_else(|| refused("its size overflows usize"))
+        }))?;
         let p = self.patch_size;
         let patch_bytes = output_len(&[3, p, p, writer.element_size()])?;
         // A pooled buffer: its bytes are a previous request's until the
@@ -574,12 +562,13 @@ impl DeepseekV41Processor {
         let mut written = 0;
         for (image, plan) in images.iter().zip(&plans) {
             let band_bytes = plan.n_vit_h * plan.n_vit_w * patch_bytes;
-            let band = &mut wire.0[written..written + band_bytes];
             if writer.has_patch_formula() {
                 let placed = self.prepare_placed(image, plan)?;
+                let band = &mut wire.0[written..written + band_bytes];
                 self.write_placed_band(&placed, plan, writer, PAD_COLOR.0, band);
             } else {
                 let transformed = self.transform(image, plan)?;
+                let band = &mut wire.0[written..written + band_bytes];
                 self.patchify_through_tables(&transformed, plan, writer, band);
             }
             written += band_bytes;
@@ -594,6 +583,17 @@ impl DeepseekV41Processor {
         .map_err(TransformError::ShapeError)?;
         Ok(with_spans(images, &plans, encoder_input))
     }
+}
+
+/// The sum of patch counts across a batch, or the request's error on `usize` overflow.
+fn checked_patch_total(
+    counts: impl IntoIterator<Item = Result<usize, TransformError>>,
+) -> Result<usize, TransformError> {
+    counts.into_iter().try_fold(0usize, |total, count| {
+        total
+            .checked_add(count?)
+            .ok_or_else(|| refused("its size overflows usize"))
+    })
 }
 
 /// The request's error for a patch output that cannot be reserved.
@@ -891,6 +891,15 @@ mod tests {
         let fill_values = |w: u32, h: u32| -> Vec<f32> {
             let image = DynamicImage::ImageRgb8(RgbImage::from_pixel(w, h, white));
             let out = processor.preprocess(&[&image]).unwrap();
+            let wire = processor
+                .preprocess_wire(&[&image], EncoderDtype::BFloat16)
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                wire.encoder_input.write_as(EncoderDtype::BFloat16),
+                out.encoder_input.write_as(EncoderDtype::BFloat16),
+                "{w}x{h} bf16 wire must equal two-pass"
+            );
             out.encoder_input.as_f32().iter().copied().collect()
         };
         for (w, h) in [(300, 100), (200, 100)] {
@@ -1076,6 +1085,8 @@ mod tests {
             gradient(1920, 1080, 5),
             gradient(96, 48, 9),
             gradient(546, 546, 7),
+            gradient(480, 640, 3),
+            gradient(965, 1708, 5),
         ];
         let own_size = processor.plan_image_grid(546, 546);
         assert_eq!((own_size.best_width, own_size.best_height), (546, 546));
@@ -1088,6 +1099,8 @@ mod tests {
             for refs in [
                 vec![&images[0]],
                 vec![&images[3]],
+                vec![&images[4]],
+                vec![&images[5]],
                 vec![&images[1], &images[2], &images[3], &images[0]],
             ] {
                 let two_pass = processor.preprocess(&refs).unwrap();
@@ -1205,11 +1218,36 @@ mod tests {
             let p = processor.patch_size;
             let band_bytes = plan.n_vit_h * plan.n_vit_w * 3 * p * p * writer.element_size();
             let mut picked = vec![0xAAu8; band_bytes];
-            processor.patchify_into_wire(&transformed, &plan, &writer, &mut picked);
+            if writer.has_patch_formula() {
+                let placed = processor.prepare_placed(&image, &plan).unwrap();
+                processor.write_placed_band(&placed, &plan, &writer, PAD_COLOR.0, &mut picked);
+            } else {
+                processor.patchify_through_tables(&transformed, &plan, &writer, &mut picked);
+            }
             let mut by_tables = vec![0x55u8; band_bytes];
             processor.patchify_through_tables(&transformed, &plan, &writer, &mut by_tables);
             assert!(picked == by_tables, "{dtype}");
         }
+    }
+
+    #[test]
+    fn checked_patch_total_refuses_overflow_and_invalid_batch_matches_two_pass_error() {
+        assert_eq!(checked_patch_total([Ok(3), Ok(4)]).unwrap(), 7);
+        let overflow = checked_patch_total([Ok(usize::MAX - 1), Ok(2)]).unwrap_err();
+        assert!(
+            matches!(overflow, TransformError::ReserveRefused(ref msg) if msg.contains("overflows usize")),
+            "unexpected overflow error: {overflow:?}"
+        );
+
+        let processor = DeepseekV41Processor::new();
+        let good = gradient(64, 64, 1);
+        let zero_height = DynamicImage::ImageRgb8(RgbImage::from_pixel(100_000, 1, Rgb([1, 2, 3])));
+        let two_pass_err = processor.preprocess(&[&good, &zero_height]).unwrap_err();
+        let wire_err = processor
+            .preprocess_wire(&[&good, &zero_height], EncoderDtype::BFloat16)
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(format!("{wire_err:?}"), format!("{two_pass_err:?}"));
     }
 
     /// Why the `float32` wire is written with the reference's own table.
