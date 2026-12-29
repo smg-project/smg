@@ -952,10 +952,14 @@ impl RankClock {
         }
     }
 
-    fn ran_more_than(&self, current: &common::EngineLoad) -> bool {
-        self.last_record
-            .as_ref()
-            .is_some_and(|last| last.running_requests > current.running_requests)
+    /// Whether fewer requests run than the last record says, which restarts the heartbeats.
+    fn freed(&mut self, current: &common::EngineLoad) -> bool {
+        let last = self.last_record.as_ref();
+        let freed = last.is_some_and(|last| last.running_requests > current.running_requests);
+        if freed {
+            self.published();
+        }
+        freed
     }
 
     pub(crate) fn stamp_gate(&self, now: tokio::time::Instant) -> StampGate {
@@ -2493,7 +2497,6 @@ struct Subscriber {
 enum Waited {
     Live(Result<Live, broadcast::error::RecvError>),
     Tick(tokio::time::Instant),
-    LoadsMoved,
     EngineDead,
 }
 
@@ -2574,22 +2577,22 @@ impl Subscriber {
             .fold(next_tick, tokio::time::Instant::min)
     }
 
-    /// A rank that runs fewer requests than its last record says is due a record at once: a
-    /// request's end stores no block, so no KV event carries it.
-    fn refresh_freed_ranks(&mut self) {
-        let Some((source, signal)) = self.source.get().and_then(|s| Some((s, s.load_signal()?)))
-        else {
-            return;
-        };
-        let now = tokio::time::Instant::now();
-        // The version is taken before the read: a later write is read on the next pass.
-        self.signal_read = Some((now, signal.version()));
-        for (clock, &rank) in self.clocks.iter_mut().zip(&self.ranks) {
-            let current = source.load(Some(rank));
-            if current.is_some_and(|current| clock.ran_more_than(&current)) {
-                clock.trailing_refresh_at = Some(now);
-            }
+    /// The signal's version where a write came since the last read for one and [`STAMP_MAX_GAP`]
+    /// has passed: [`loads_moved`], asked without a wait.
+    fn unread_write(&self, now: tokio::time::Instant) -> Option<u64> {
+        let read = self.signal_read;
+        if read.is_some_and(|(at, _)| now < at + STAMP_MAX_GAP) {
+            return None;
         }
+        let version = self.source.get()?.load_signal()?.version();
+        (read.map(|(_, seen)| seen) != Some(version)).then_some(version)
+    }
+
+    /// Call it before the reads, so that a later write is read on the next pass.
+    fn take_unread_write(&mut self, now: tokio::time::Instant) -> bool {
+        let unread = self.unread_write(now).map(|version| (now, version));
+        self.signal_read = unread.or(self.signal_read);
+        unread.is_some()
     }
 
     fn current(&self, rank: Option<i32>) -> Option<LoadSample> {
@@ -2628,7 +2631,7 @@ impl Subscriber {
             || !self.clocks.iter().zip(&self.ranks).any(|(clock, &rank)| {
                 Some(rank) != exclude_rank
                     && clock.trailing_refresh_at().is_some_and(|at| now >= at)
-            })
+            }) && self.unread_write(now).is_none()
         {
             return false;
         }
@@ -2652,18 +2655,20 @@ impl Subscriber {
         exclude: &[i32],
         mut refreshed: Option<&mut Vec<i32>>,
     ) {
+        let written = self.take_unread_write(now);
         for index in 0..self.clocks.len() {
             let Some(&rank) = self.ranks.get(index) else {
                 continue;
             };
-            if exclude.contains(&rank) {
+            // A write taken as read is read for each rank, or an end of the excluded one is lost.
+            if exclude.contains(&rank) && !written {
                 continue;
             }
             let trailing_due = self
                 .clocks
                 .get_mut(index)
                 .is_some_and(|clock| clock.take_trailing_refresh_if_due(now));
-            if !on_tick && !trailing_due {
+            if !on_tick && !trailing_due && !written {
                 continue;
             }
             // A gateway that predates `load_records_before_first_batch` would take the rank's first
@@ -2673,7 +2678,7 @@ impl Subscriber {
                 None if self.records_before_first_batch => 0,
                 None => continue,
             };
-            if let Some(refreshed) = refreshed.as_deref_mut() {
+            if let Some(refreshed) = refreshed.as_deref_mut().filter(|_| trailing_due) {
                 refreshed.push(rank);
             }
             let Some(sample) = self.current(Some(rank)) else {
@@ -2692,7 +2697,10 @@ impl Subscriber {
                     .clocks
                     .get_mut(index)
                     .is_some_and(|clock| clock.due(&current, sampled_at, now, interval, backoff));
-            if !tick_due && !trailing_due {
+            // A request's end stores no block, so no KV event carries it.
+            let clock = self.clocks.get_mut(index);
+            let freed = clock.is_some_and(|clock| written && clock.freed(&current));
+            if !tick_due && !trailing_due && !freed {
                 continue;
             }
             // The record read for the change check is the one sent: one build per rank and tick.
@@ -2884,14 +2892,14 @@ impl Subscriber {
                         () = engine_dead(&mut self.engine_closed) => Waited::EngineDead,
                         received = self.rx.recv() => Waited::Live(received),
                         () = sleep.as_mut() => Waited::Tick(next_tick),
-                        () = moved => Waited::LoadsMoved,
+                        () = moved => Waited::Tick(next_tick),
                     }
                 } else {
                     tokio::select! {
                         biased;
                         () = engine_dead(&mut self.engine_closed) => Waited::EngineDead,
                         () = sleep.as_mut() => Waited::Tick(next_tick),
-                        () = moved => Waited::LoadsMoved,
+                        () = moved => Waited::Tick(next_tick),
                         received = self.rx.recv() => Waited::Live(received),
                     }
                 }
@@ -2903,10 +2911,6 @@ impl Subscriber {
             };
             let received = match waited {
                 Waited::EngineDead => return Some(self.fail_engine_dead()),
-                Waited::LoadsMoved => {
-                    self.refresh_freed_ranks();
-                    continue;
-                }
                 Waited::Tick(mut next_tick) => {
                     if self.has_unstamped_buffered {
                         self.has_unstamped_buffered = false;
@@ -2914,6 +2918,10 @@ impl Subscriber {
                     }
                     let now = tokio::time::Instant::now();
                     let mut refreshed = Vec::new();
+                    if now >= next_tick {
+                        // The tick below reads each rank.
+                        self.take_unread_write(now);
+                    }
                     self.queue_due_records(now, false, &[], Some(&mut refreshed));
                     if now >= next_tick {
                         next_tick = now + self.load_tick;

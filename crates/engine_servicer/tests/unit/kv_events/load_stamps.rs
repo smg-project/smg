@@ -487,79 +487,100 @@ async fn publisher_incarnation_rides_every_stamped_suppressed_and_load_only_path
     assert_eq!(no_source.publisher_incarnation, INC);
 }
 
+/// Two ranks whose running counts a test moves, each move counted as a write.
+struct Counted {
+    running: [AtomicU64; 2],
+    /// A request of the first rank ends right behind its next read.
+    ends_at_read: AtomicBool,
+    asked: AtomicU64,
+    moved: LoadSignal,
+}
+
+impl Counted {
+    fn new(first: u64, second: u64) -> Arc<Self> {
+        Arc::new(Self {
+            running: [AtomicU64::new(first), AtomicU64::new(second)],
+            ends_at_read: AtomicBool::new(false),
+            asked: AtomicU64::new(0),
+            moved: LoadSignal::default(),
+        })
+    }
+
+    fn runs(&self, rank: usize, running: u64) {
+        self.running[rank].store(running, Ordering::Relaxed);
+        self.moved.bump();
+    }
+
+    fn subscriber(self: &Arc<Self>, rx: broadcast::Receiver<Live>) -> Subscriber {
+        let relay = KvEventRelay::new(RelayConfig::for_publisher(
+            "tcp://127.0.0.1:1",
+            None,
+            "kv",
+            2,
+        ));
+        let (source, source_installed) = load_slot(Some(Arc::clone(self) as Arc<dyn LoadSource>));
+        Subscriber {
+            snapshot: SnapshotPhase::None,
+            replay: VecDeque::new(),
+            refilled: false,
+            pending_live: None,
+            rx,
+            generation: 0,
+            incarnation: 0,
+            sent: BTreeMap::new(),
+            ranks: vec![0, 1],
+            shared: Arc::clone(&relay.shared),
+            endpoint: "test".to_string(),
+            done: false,
+            source,
+            source_installed,
+            engine_closed: None,
+            engine_closed_checked: true,
+            records_before_first_batch: true,
+            load_tick: DEFAULT_LOAD_TICK,
+            heartbeat_interval: DEFAULT_HEARTBEAT_INTERVAL,
+            heartbeat_backoff: DEFAULT_HEARTBEAT_BACKOFF,
+            clocks: vec![RankClock::new(), RankClock::new()],
+            subscribed_at: tokio::time::Instant::now(),
+            next_tick: None,
+            tick_sleep: None,
+            due: VecDeque::new(),
+            prefer_live: false,
+            sample: 0,
+            last_telemetry_at: BTreeMap::new(),
+            yield_before_next: false,
+            has_unstamped_buffered: false,
+            signal_read: None,
+        }
+    }
+}
+
+impl LoadSource for Counted {
+    fn load(&self, dp_rank: Option<i32>) -> Option<common::EngineLoad> {
+        self.asked.fetch_add(1, Ordering::Relaxed);
+        let rank = usize::try_from(dp_rank?).ok()?;
+        let running = self.running[rank].load(Ordering::Relaxed);
+        if rank == 0 && self.ends_at_read.swap(false, Ordering::Relaxed) {
+            self.runs(0, running - 1);
+        }
+        Some(common::EngineLoad {
+            running_requests: u32::try_from(running).ok()?,
+            max_total_num_tokens: Some(4_096),
+            ..Default::default()
+        })
+    }
+
+    fn load_signal(&self) -> Option<LoadSignal> {
+        Some(self.moved.clone())
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_request_that_ends_is_reported_ahead_of_the_load_tick() {
-    struct Counted {
-        running: [AtomicU64; 2],
-        moved: LoadSignal,
-    }
-    impl Counted {
-        fn runs(&self, rank: usize, running: u64) {
-            self.running[rank].store(running, Ordering::Relaxed);
-            self.moved.bump();
-        }
-    }
-    impl LoadSource for Counted {
-        fn load(&self, dp_rank: Option<i32>) -> Option<common::EngineLoad> {
-            let rank = usize::try_from(dp_rank?).ok()?;
-            let running = self.running[rank].load(Ordering::Relaxed);
-            Some(common::EngineLoad {
-                running_requests: u32::try_from(running).ok()?,
-                ..Default::default()
-            })
-        }
-
-        fn load_signal(&self) -> Option<LoadSignal> {
-            Some(self.moved.clone())
-        }
-    }
-
-    let engine = Arc::new(Counted {
-        running: [AtomicU64::new(2), AtomicU64::new(5)],
-        moved: LoadSignal::default(),
-    });
-    let relay = KvEventRelay::new(RelayConfig::for_publisher(
-        "tcp://127.0.0.1:1",
-        None,
-        "kv",
-        2,
-    ));
+    let engine = Counted::new(2, 5);
     let (_live, rx) = broadcast::channel(4);
-    let (source, source_installed) = load_slot(Some(Arc::clone(&engine) as Arc<dyn LoadSource>));
     let start = tokio::time::Instant::now();
-    let mut sub = Subscriber {
-        snapshot: SnapshotPhase::None,
-        replay: VecDeque::new(),
-        refilled: false,
-        pending_live: None,
-        rx,
-        generation: 0,
-        incarnation: 0,
-        sent: BTreeMap::new(),
-        ranks: vec![0, 1],
-        shared: Arc::clone(&relay.shared),
-        endpoint: "test".to_string(),
-        done: false,
-        source,
-        source_installed,
-        engine_closed: None,
-        engine_closed_checked: true,
-        records_before_first_batch: true,
-        load_tick: DEFAULT_LOAD_TICK,
-        heartbeat_interval: DEFAULT_HEARTBEAT_INTERVAL,
-        heartbeat_backoff: DEFAULT_HEARTBEAT_BACKOFF,
-        clocks: vec![RankClock::new(), RankClock::new()],
-        subscribed_at: start,
-        next_tick: None,
-        tick_sleep: None,
-        due: VecDeque::new(),
-        prefer_live: false,
-        sample: 0,
-        last_telemetry_at: BTreeMap::new(),
-        yield_before_next: false,
-        has_unstamped_buffered: false,
-        signal_read: None,
-    };
+    let mut sub = engine.subscriber(rx);
     let mut heard = Vec::new();
     let mut hear = async |sub: &mut Subscriber| {
         let batch = next_batch(sub).await;
@@ -576,7 +597,13 @@ async fn a_request_that_ends_is_reported_ahead_of_the_load_tick() {
     hear(&mut sub).await;
     wait().await;
     engine.runs(0, 2);
+    let asked = engine.asked.load(Ordering::Relaxed);
     hear(&mut sub).await;
+    assert_eq!(
+        engine.asked.load(Ordering::Relaxed) - asked,
+        2,
+        "one read a rank finds the end and is the record sent"
+    );
     engine.runs(0, 1);
     hear(&mut sub).await;
     engine.runs(1, 6);
@@ -592,6 +619,142 @@ async fn a_request_that_ends_is_reported_ahead_of_the_load_tick() {
             (300, Some(1), 6),
         ],
         "a start waits for the tick; an end goes out at once, one read each 20 ms"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_request_that_ends_is_reported_between_another_ranks_buffered_batches() {
+    const STEP: Duration = Duration::from_millis(7);
+    const BATCHES: u64 = 8;
+    let batch = |rank: i32, sequence_number: u64| common::KvEventBatch {
+        sequence_number,
+        dp_rank: Some(rank),
+        ..Default::default()
+    };
+    let batches = || std::iter::once(batch(0, 1)).chain((1..=BATCHES).map(|seq| batch(1, seq)));
+    let snapshot = || {
+        let mut state = LiveState::new();
+        for (rank, chunks) in [(0, 1), (1, BATCHES as i64)] {
+            let blocks = (1..=CHUNK_BLOCKS as i64 * chunks).map(|block_hash| common::KvBlock {
+                block_hash,
+                block_size: 16,
+                ..Default::default()
+            });
+            state.apply(&common::KvEventBatch {
+                events: vec![common::KvCacheEvent {
+                    event_id: 1,
+                    data: Some(kv_cache_event::Data::Stored(common::KvBlocksStored {
+                        blocks: blocks.collect(),
+                        ..Default::default()
+                    })),
+                }],
+                ..batch(rank, 1)
+            });
+        }
+        let cut = RankCut {
+            through: BATCHES,
+            unknown_before: 0,
+        };
+        let cuts = BTreeMap::from([(Some(0), cut), (Some(1), cut)]);
+        let chunks = Arc::new(SnapshotChunks::new(state.snapshot(), &cuts, 1.0));
+        assert_eq!(chunks.chunk_count(), 1 + BATCHES as u32);
+        let built = watch::channel(Some(Ok(chunks))).1;
+        SnapshotPhase::Building(Arc::new(SnapshotBuild {
+            cuts,
+            generation: 0,
+            timestamp: 1.0,
+            built,
+        }))
+    };
+
+    let mut late = Vec::new();
+    for from in ["snapshot", "replay", "live"] {
+        let engine = Counted::new(2, 5);
+        let (live, rx) = broadcast::channel(16);
+        let mut sub = engine.subscriber(rx);
+        match from {
+            "snapshot" => sub.snapshot = snapshot(),
+            "replay" => sub.replay = batches().map(|batch| EncodedBatch::new(&batch)).collect(),
+            _ => batches().for_each(|batch| {
+                let _ = live.send(Live::Batch(Arc::new(LiveBatch::new(batch, 1))));
+            }),
+        }
+        let first = next_batch(&mut sub).await;
+        assert_eq!(first.dp_rank, Some(0), "{from}");
+        assert_eq!(record_of(&first).running_requests, 2, "{from}");
+
+        engine.runs(0, 1);
+        let ended = tokio::time::Instant::now();
+        let mut passed = 0;
+        let record = loop {
+            tokio::time::advance(STEP).await;
+            let batch = next_batch(&mut sub).await;
+            if batch.dp_rank == Some(0) {
+                break batch;
+            }
+            passed += u64::from(!load_only_marker(&batch));
+        };
+        assert!(load_only_marker(&record), "{from}");
+        assert_eq!(record_of(&record).running_requests, 1, "{from}");
+        if ended.elapsed() > STAMP_MAX_GAP + STEP || passed >= BATCHES {
+            late.push((from, ended.elapsed().as_millis(), passed));
+        }
+    }
+    assert!(late.is_empty(), "(source, ms, batches ahead): {late:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_request_that_ends_while_its_ranks_batch_is_stamped_is_reported_at_once() {
+    let batch = |sequence_number| {
+        EncodedBatch::new(&common::KvEventBatch {
+            sequence_number,
+            dp_rank: Some(0),
+            ..Default::default()
+        })
+    };
+    let engine = Counted::new(2, 5);
+    let (_live, rx) = broadcast::channel(4);
+    let mut sub = engine.subscriber(rx);
+    sub.replay.push_back(batch(1));
+    assert_eq!(record_of(&next_batch(&mut sub).await).running_requests, 2);
+
+    tokio::time::advance(STAMP_MAX_GAP).await;
+    let ended = tokio::time::Instant::now();
+    engine.ends_at_read.store(true, Ordering::Relaxed);
+    sub.replay.push_back(batch(2));
+    loop {
+        let next = next_batch(&mut sub).await;
+        let running = next.load.as_ref().map(|load| load.running_requests);
+        if (next.dp_rank, running) == (Some(0), Some(1)) {
+            break;
+        }
+    }
+    assert_eq!(ended.elapsed(), Duration::ZERO);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_request_that_ends_restarts_its_ranks_heartbeats() {
+    let engine = Counted::new(2, 5);
+    let (_live, rx) = broadcast::channel(4);
+    let start = tokio::time::Instant::now();
+    let mut sub = engine.subscriber(rx);
+    let mut hear = async || loop {
+        let batch = next_batch(&mut sub).await;
+        if batch.dp_rank == Some(0) {
+            let capacity = record_of(&batch).max_total_num_tokens;
+            break (start.elapsed().as_millis(), capacity);
+        }
+    };
+    assert_eq!(hear().await, (100, Some(4_096)));
+    assert_eq!(hear().await, (1_100, Some(4_096)));
+    assert_eq!(hear().await, (2_100, Some(4_096)));
+    tokio::time::advance(Duration::from_millis(30)).await;
+    engine.runs(0, 1);
+    assert_eq!(hear().await, (2_130, None), "an end's record is the core");
+    assert_eq!(
+        hear().await,
+        (3_200, Some(4_096)),
+        "the full record follows within a heartbeat, not a backoff"
     );
 }
 
