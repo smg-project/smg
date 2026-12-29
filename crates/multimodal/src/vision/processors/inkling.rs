@@ -1848,16 +1848,19 @@ mod tests {
                 Err(TransformError::ReserveRefused(ref msg))
                     if msg.contains("overflow patch size")
             ));
-            for bad_patch in [u32::MAX, 1_u32 << 31] {
-                let cfg = PreProcessorConfig {
+            let with_patch = |patch: u32, temporal_patch_size: Option<usize>| {
+                InklingImageProcessor::from_preprocessor_config(&PreProcessorConfig {
                     patch_size: Some(PatchSize {
-                        height: Some(bad_patch),
-                        width: Some(bad_patch),
+                        height: Some(patch),
+                        width: Some(patch),
                     }),
+                    temporal_patch_size,
                     ..PreProcessorConfig::default()
-                };
-                let p = InklingImageProcessor::from_preprocessor_config(&cfg)
-                    .expect("config that main constructs must still construct");
+                })
+                .expect("validate() accepts any positive patch geometry")
+            };
+            for bad_patch in [u32::MAX, 1_u32 << 31] {
+                let p = with_patch(bad_patch, None);
                 for dtype in [
                     EncoderDtype::BFloat16,
                     EncoderDtype::Float16,
@@ -1877,69 +1880,92 @@ mod tests {
                 assert_eq!(POOL.held(), err_cap, "held after patch={bad_patch}");
             }
 
-            let alloc_cfg = PreProcessorConfig {
-                patch_size: Some(PatchSize {
-                    height: Some(700_000_000),
-                    width: Some(700_000_000),
-                }),
-                ..PreProcessorConfig::default()
+            const F32_B: u64 = size_of::<f32>() as u64;
+            const F32_A: u64 = (align_of::<f32>() - 1) as u64;
+            const fn max_alloc_patch(m: u64) -> u64 {
+                ((m - F32_A) / (DEFAULT_TEMPORAL_PATCH_SIZE as u64 * 3 * F32_B)).isqrt()
+            }
+            const fn max_temporal(m: u64) -> u64 {
+                (m - F32_A) / (2 * 3 * F32_B)
+            }
+            const fn max_pre_patch(m: u64) -> u64 {
+                (m / (DEFAULT_TEMPORAL_PATCH_SIZE as u64 * 3)).isqrt()
+            }
+            const MAX_ALLOC_PATCH: u32 = max_alloc_patch(isize::MAX as u64) as u32;
+            const OVER_ALLOC_PATCH: u32 = MAX_ALLOC_PATCH + 1;
+            const MAX_TEMPORAL: usize = max_temporal(isize::MAX as u64) as usize;
+            const MAX_PRE_PATCH: u32 = max_pre_patch(usize::MAX as u64) as u32;
+            const _: () = {
+                let (lim, p) = (i32::MAX as u64 - F32_A, max_alloc_patch(i32::MAX as u64));
+                let over = 2 * (p + 1) * (p + 1) * 3 * F32_B;
+                assert!(2 * p * p * 3 * F32_B <= lim && over > lim && over <= u32::MAX as u64);
+                assert!(2 * (p + 1) * (p + 1) * 3 * 2 <= i32::MAX as u64);
+                let t = max_temporal(i32::MAX as u64);
+                let tover = 2 * (t + 1) * 3 * F32_B;
+                assert!(2 * t * 3 * F32_B <= lim && tover > lim && tover <= u32::MAX as u64);
+                let pre = max_pre_patch(u32::MAX as u64);
+                assert!(2 * pre * pre * 3 <= u32::MAX as u64);
+                assert!(4 * pre * pre * 3 > u32::MAX as u64);
+                assert!(2 * (pre + 1) * (pre + 1) * 3 > u32::MAX as u64);
             };
-            let alloc_proc = InklingImageProcessor::from_preprocessor_config(&alloc_cfg)
-                .expect("700M patch config constructs as on main");
-            for dtype in [EncoderDtype::BFloat16, EncoderDtype::Float16] {
+
+            let alloc_bound_proc = with_patch(MAX_ALLOC_PATCH, None);
+            let max_alloc_features = DEFAULT_TEMPORAL_PATCH_SIZE
+                * (MAX_ALLOC_PATCH as usize)
+                * (MAX_ALLOC_PATCH as usize)
+                * 3;
+            assert_eq!(
+                alloc_bound_proc
+                    .plan_batch::<u8, ChannelTables<u8, 4>>(&[&tiny])
+                    .unwrap()
+                    .total_elems,
+                max_alloc_features * size_of::<f32>()
+            );
+            assert_eq!(
+                alloc_bound_proc
+                    .plan_batch::<f32, ChannelTables<f32, 1>>(&[&tiny])
+                    .unwrap()
+                    .total_elems,
+                max_alloc_features
+            );
+            #[cfg(target_pointer_width = "64")]
+            {
                 assert!(matches!(
-                    alloc_proc.preprocess_wire(&[&tiny], dtype),
+                    alloc_bound_proc.preprocess_wire(&[&tiny], EncoderDtype::Float32),
                     Some(Err(TransformError::ReserveRefused(ref msg)))
                         if msg.contains("cannot reserve")
                 ));
+                assert!(matches!(
+                    alloc_bound_proc.preprocess(&[&tiny]),
+                    Err(TransformError::ReserveRefused(ref msg)) if msg.contains("cannot reserve")
+                ));
             }
-            assert!(matches!(
-                alloc_proc.preprocess_wire(&[&tiny], EncoderDtype::Float32),
-                Some(Err(TransformError::ReserveRefused(ref msg)))
-                    if msg.contains("exceed allocation limit")
-            ));
-            assert!(matches!(
-                alloc_proc.preprocess(&[&tiny]),
-                Err(TransformError::ReserveRefused(ref msg))
-                    if msg.contains("exceed allocation limit")
-            ));
-            assert_eq!(POOL.held(), err_cap, "held after allocator refusal");
-
-            let max_alloc_patch = (isize::MAX as usize
-                / (DEFAULT_TEMPORAL_PATCH_SIZE * 3 * size_of::<f32>()))
-            .isqrt() as u32;
-            let alloc_bound_proc =
-                InklingImageProcessor::from_preprocessor_config(&PreProcessorConfig {
-                    patch_size: Some(PatchSize {
-                        height: Some(max_alloc_patch),
-                        width: Some(max_alloc_patch),
-                    }),
-                    ..PreProcessorConfig::default()
-                })
-                .unwrap();
-            assert!(matches!(
-                alloc_bound_proc.preprocess_wire(&[&tiny], EncoderDtype::Float32),
-                Some(Err(TransformError::ReserveRefused(ref msg)))
-                    if msg.contains("cannot reserve")
-            ));
-            assert!(matches!(
-                alloc_bound_proc.preprocess(&[&tiny]),
-                Err(TransformError::ReserveRefused(ref msg)) if msg.contains("cannot reserve")
-            ));
             assert!(matches!(
                 alloc_bound_proc.preprocess_wire(&[&tiny, &tiny, &tiny], EncoderDtype::Float32),
                 Some(Err(TransformError::ReserveRefused(ref msg)))
                     if msg.contains("overflow output size")
             ));
-            let alloc_over_proc =
-                InklingImageProcessor::from_preprocessor_config(&PreProcessorConfig {
-                    patch_size: Some(PatchSize {
-                        height: Some(max_alloc_patch + 1),
-                        width: Some(max_alloc_patch + 1),
-                    }),
-                    ..PreProcessorConfig::default()
-                })
-                .unwrap();
+
+            let alloc_over_proc = with_patch(OVER_ALLOC_PATCH, None);
+            assert_eq!(
+                alloc_over_proc
+                    .plan_batch::<u8, PackedWords>(&[&tiny])
+                    .unwrap()
+                    .total_elems,
+                DEFAULT_TEMPORAL_PATCH_SIZE
+                    * (OVER_ALLOC_PATCH as usize)
+                    * (OVER_ALLOC_PATCH as usize)
+                    * 3
+                    * 2
+            );
+            #[cfg(target_pointer_width = "64")]
+            for dtype in [EncoderDtype::BFloat16, EncoderDtype::Float16] {
+                assert!(matches!(
+                    alloc_over_proc.preprocess_wire(&[&tiny], dtype),
+                    Some(Err(TransformError::ReserveRefused(ref msg)))
+                        if msg.contains("cannot reserve")
+                ));
+            }
             assert!(matches!(
                 alloc_over_proc.preprocess_wire(&[&tiny], EncoderDtype::Float32),
                 Some(Err(TransformError::ReserveRefused(ref msg)))
@@ -1950,47 +1976,28 @@ mod tests {
                 Err(TransformError::ReserveRefused(ref msg))
                     if msg.contains("exceed allocation limit")
             ));
+
             // `patch_size = 1` on a 1x1 image has `1 % 1 == 0` -> 2 patches (extra column).
-            let max_temporal = (isize::MAX as usize) / (2 * 3 * size_of::<f32>());
-            let temporal_bound_proc =
-                InklingImageProcessor::from_preprocessor_config(&PreProcessorConfig {
-                    patch_size: Some(PatchSize {
-                        height: Some(1),
-                        width: Some(1),
-                    }),
-                    temporal_patch_size: Some(max_temporal),
-                    ..PreProcessorConfig::default()
-                })
-                .unwrap();
+            let temporal_bound_proc = with_patch(1, Some(MAX_TEMPORAL));
+            assert_eq!(
+                temporal_bound_proc
+                    .plan_batch::<f32, ChannelTables<f32, 1>>(&[&tiny])
+                    .unwrap()
+                    .total_elems,
+                2 * MAX_TEMPORAL * 3
+            );
+            #[cfg(target_pointer_width = "64")]
             assert!(matches!(
                 temporal_bound_proc.preprocess(&[&tiny]),
                 Err(TransformError::ReserveRefused(ref msg)) if msg.contains("cannot reserve")
             ));
-            let temporal_over_proc =
-                InklingImageProcessor::from_preprocessor_config(&PreProcessorConfig {
-                    patch_size: Some(PatchSize {
-                        height: Some(1),
-                        width: Some(1),
-                    }),
-                    temporal_patch_size: Some(max_temporal + 1),
-                    ..PreProcessorConfig::default()
-                })
-                .unwrap();
+            let temporal_over_proc = with_patch(1, Some(MAX_TEMPORAL + 1));
             assert!(matches!(
                 temporal_over_proc.preprocess(&[&tiny]),
                 Err(TransformError::ReserveRefused(ref msg))
                     if msg.contains("exceed allocation limit")
             ));
-            let max_pre_patch = (usize::MAX / (DEFAULT_TEMPORAL_PATCH_SIZE * 3)).isqrt() as u32;
-            let pre_agg_proc =
-                InklingImageProcessor::from_preprocessor_config(&PreProcessorConfig {
-                    patch_size: Some(PatchSize {
-                        height: Some(max_pre_patch),
-                        width: Some(max_pre_patch),
-                    }),
-                    ..PreProcessorConfig::default()
-                })
-                .unwrap();
+            let pre_agg_proc = with_patch(MAX_PRE_PATCH, None);
             assert!(matches!(
                 pre_agg_proc.preprocess(&[&tiny, &tiny]),
                 Err(TransformError::ReserveRefused(ref msg))
