@@ -83,11 +83,9 @@ pub async fn connect_mcp_servers(
                 continue;
             }
 
-            let Ok(parsed_url) = Url::parse(server_url) else {
-                warn!(
-                    "Ignoring malformed MCP server_url: {}",
-                    redacted_url(server_url)
-                );
+            let parsed = Url::parse(server_url)
+                .inspect_err(|reason| warn!("Ignoring malformed MCP server_url: {reason}"));
+            let Ok(parsed_url) = parsed else {
                 continue;
             };
 
@@ -145,7 +143,9 @@ pub async fn connect_mcp_servers(
                     }
                 }
                 Err(err) => {
-                    warn!("Failed to connect MCP server {}: {}", server_key, err);
+                    // A caller may put a credential in any part of the URL but its origin.
+                    let server = parsed_url.origin().ascii_serialization();
+                    warn!("Failed to connect MCP server {server}: {err}");
                 }
             }
         }
@@ -154,7 +154,7 @@ pub async fn connect_mcp_servers(
         else if !mcp_orchestrator.has_static_server(&input.label) {
             warn!(
                 "Ignoring MCP tool '{}': no server_url and no connected MCP server of that name",
-                input.label
+                redacted_url(&input.label)
             );
         } else if !mcp_servers.iter().any(|b| b.server_key == input.label) {
             mcp_servers.push(McpServerBinding {

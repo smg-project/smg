@@ -23,6 +23,7 @@ use smg_mcp::{
 use tokio::sync::{oneshot, Notify};
 
 use super::*;
+use crate::test_support::{answering, RefusedAddress};
 
 async fn create_test_orchestrator_with_builtin() -> (Arc<McpOrchestrator>, FormatRegistry) {
     let mut tools_config = HashMap::new();
@@ -1420,6 +1421,72 @@ async fn a_refused_server_url_is_named_masked() {
 
 #[tracing_test::traced_test]
 #[tokio::test]
+async fn no_warning_of_an_unbound_server_shows_a_credential_or_the_servers_words() {
+    const DENIED: &str = "denied for /mcp?api_key=s3cret";
+    const RPC_ERROR: &str =
+        r#"{"jsonrpc":"2.0","id":0,"error":{"code":-32600,"message":"no key s3cret"}}"#;
+    let refused = RefusedAddress::reserve();
+    let port = refused.port();
+    let denies = answering(401, DENIED, false).await;
+    let errs = answering(200, RPC_ERROR, false).await;
+    let (orchestrator, format_registry) = create_test_orchestrator_no_builtin().await;
+
+    for (label, url, warning) in [
+        (
+            "tools",
+            Some(format!(
+                "http://user:s3cret@127.0.0.1:{port}/s3cret/mcp?api_key=s3cret#s3cret"
+            )),
+            format!("http://127.0.0.1:{port}: Connection failed: streamable: no answer: connection refused"),
+        ),
+        (
+            "tools",
+            Some(format!("http://user:s3cret@{denies}/mcp")),
+            format!("http://{denies}: Connection failed: streamable: an unexpected answer"),
+        ),
+        (
+            "tools",
+            Some(format!("http://{errs}/mcp?api_key=s3cret")),
+            format!("http://{errs}: Connection failed: streamable: JSON-RPC error -32600"),
+        ),
+        // The backslash ends the authority: the password stands in the path.
+        (
+            "tools",
+            Some(format!("http://127.0.0.1:{port}\\alice:s3cret@host/mcp")),
+            format!("http://127.0.0.1:{port}: Connection failed: streamable: no answer: connection refused"),
+        ),
+        (
+            "https://user:s3cret@mcp.example.com/sse",
+            Some("https:///user:s3cret@mcp.example.com/sse?q={s3cret}".to_string()),
+            "https://mcp.example.com: Transport error: server 'unnamed'".to_string(),
+        ),
+        (
+            "tools",
+            Some("https://user:s3cret/@mcp.example.com/mcp".to_string()),
+            "Ignoring malformed MCP server_url: invalid port number".to_string(),
+        ),
+        (
+            "https:///user:s3cret@mcp.example.com/mcp?api_key=s3cret",
+            None,
+            "Ignoring MCP tool 'https:///***@mcp.example.com/mcp'".to_string(),
+        ),
+    ] {
+        let input = McpServerInput {
+            label: label.to_string(),
+            url,
+            authorization: None,
+            headers: HashMap::new(),
+            allowed_tools: None,
+        };
+        let bindings = connect_mcp_servers(&orchestrator, &format_registry, &[input]).await;
+        assert!(bindings.is_empty());
+        assert!(logs_contain(&warning), "{warning}");
+    }
+    assert!(!logs_contain("s3cret"));
+}
+
+#[tracing_test::traced_test]
+#[tokio::test]
 async fn a_malformed_server_url_is_ignored_without_selecting_transport() {
     let (orchestrator, format_registry) = create_test_orchestrator_no_builtin().await;
     let inputs = [
@@ -1445,10 +1512,10 @@ async fn a_malformed_server_url_is_ignored_without_selecting_transport() {
     assert!(!logs_contain("secret"));
     assert!(!logs_contain("Failed to connect MCP server"));
     assert!(logs_contain(
-        "Ignoring malformed MCP server_url: https://example.com:65536/sse"
+        "Ignoring malformed MCP server_url: invalid port number"
     ));
     assert!(logs_contain(
-        "Ignoring malformed MCP server_url: https://***@my server/mcp"
+        "Ignoring malformed MCP server_url: invalid international domain name"
     ));
 }
 

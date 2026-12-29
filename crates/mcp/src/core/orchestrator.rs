@@ -448,25 +448,40 @@ fn same_origin_redirects() -> reqwest::redirect::Policy {
     })
 }
 
-/// A refused redirect reads as the policy's reason: the HTTP library's error names only the address
-/// the redirect came from.
+/// States the cause from the failure's typed parts alone: the library's texts quote the server's
+/// address, credentials included, and what the server answered.
 fn streamable_connect_failed(context: &str, error: &ClientInitializeError) -> McpError {
-    let refused = if let ClientInitializeError::TransportError { error, .. } = error {
-        match error
-            .error
-            .downcast_ref::<StreamableHttpError<reqwest::Error>>()
-        {
-            Some(StreamableHttpError::Client(error)) if error.is_redirect() => {
-                std::error::Error::source(error)
+    type Failure = StreamableHttpError<reqwest::Error>;
+    let cause = match error {
+        ClientInitializeError::TransportError { error, .. } => {
+            match error.error.downcast_ref::<Failure>() {
+                Some(Failure::Client(error)) => client_failure(error),
+                Some(Failure::HttpStatus(error)) => format!("HTTP {}", error.status),
+                Some(Failure::AuthRequired(_)) => "HTTP 401".to_string(),
+                Some(Failure::InsufficientScope(_)) => "HTTP 403".to_string(),
+                _ => "an unexpected answer".to_string(),
             }
-            _ => None,
         }
-    } else {
-        None
+        ClientInitializeError::JsonRpcError(error) => format!("JSON-RPC error {}", error.code.0),
+        _ => "no MCP handshake".to_string(),
     };
-    match refused {
-        Some(reason) => McpError::ConnectionFailed(format!("{context}: {reason}")),
-        None => McpError::ConnectionFailed(format!("{context}: {error}")),
+    McpError::ConnectionFailed(format!("{context}: {cause}"))
+}
+
+fn client_failure(error: &reqwest::Error) -> String {
+    use std::error::Error;
+
+    let mut causes = std::iter::successors(error.source(), |cause| (*cause).source());
+    if error.is_timeout() {
+        "timed out".to_string()
+    } else if error.is_redirect() {
+        // The redirect policy's own reason.
+        causes.next().map_or_else(String::new, ToString::to_string)
+    } else {
+        match causes.find_map(|cause| cause.downcast_ref::<std::io::Error>()) {
+            Some(io) => format!("no answer: {}", io.kind()),
+            None => "the request failed".to_string(),
+        }
     }
 }
 
@@ -495,8 +510,9 @@ fn build_http_client(
 
 fn sse_unsupported(server_name: &str) -> McpError {
     McpError::Transport(format!(
-        "server '{server_name}': the SSE client transport was removed in rmcp 1.7; \
-         use 'protocol: streamable' instead"
+        "server '{}': the SSE client transport was removed in rmcp 1.7; \
+         use 'protocol: streamable' instead",
+        printable_label(server_name)
     ))
 }
 
