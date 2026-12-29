@@ -651,15 +651,20 @@ impl<H: TreeHost> LentTrees<H> {
         self.forget_the_removed(&left);
     }
 
-    /// The key of each model that a replaced worker is held under no more, with that worker.
-    fn dropped<'a>(&'a self, left: &'a Left) -> Vec<(&'a str, &'a TenantId)> {
-        let replaced = left.replaced.iter().flat_map(|(worker, held, holds)| {
-            let kept = |key: &str| holds.iter().any(|model| self.key_of(model) == key);
-            let keys = held.iter().map(|model| self.key_of(model));
-            keys.filter(move |key| !kept(key))
-                .map(move |key| (key, worker))
-        });
-        replaced.collect()
+    /// Hands `forget` each place, its stores' `numbers` and its key, that a replaced worker left.
+    fn forget_dropped<'a, N: PartialEq>(
+        &'a self,
+        left: &'a Left,
+        numbers: impl Fn(IndexSpec) -> N,
+        mut forget: impl FnMut(N, &str, &[TenantId]),
+    ) {
+        let place = |model: &'a String| (numbers(self.entry_of(model)), self.key_of(model));
+        for (worker, held, holds) in &left.replaced {
+            let kept: Vec<_> = holds.iter().map(place).collect();
+            for (numbers, key) in held.iter().map(place).filter(|place| !kept.contains(place)) {
+                forget(numbers, key, std::slice::from_ref(worker));
+            }
+        }
     }
 
     /// A worker is taken out even where one stands at the address again: its cache may not have
@@ -676,10 +681,14 @@ impl<H: TreeHost> LentTrees<H> {
                 .iter()
                 .flat_map(|(trees, sides)| each_map(trees, sides))
         };
-        let dropped = self.dropped(left);
-        for (key, worker) in &dropped {
-            maps().for_each(|map| map.remove_tenants_from_model(key, std::slice::from_ref(worker)));
-        }
+        let sized = |entry: IndexSpec| (entry.max_size, entry.ttl_seconds(), entry.sweep_s);
+        self.forget_dropped(left, sized, |at, key, workers| {
+            let here = |s: &SizedTrees| ((s.max_size, s.ttl_s, s.sweep_s) == at).then(|| s.maps());
+            let found: Vec<_> = self.stores.lock().iter().filter_map(here).collect();
+            for (trees, sides) in &found {
+                each_map(trees, sides).for_each(|map| map.remove_tenants_from_model(key, workers));
+            }
+        });
         for tree in maps().flat_map(ModelTrees::token_trees) {
             left.purge(
                 || tree.evict_tenant_by_size(0),
@@ -698,14 +707,21 @@ impl<H: TreeHost> LentTrees<H> {
             .iter()
             .map(|store| Arc::clone(&store.maps))
             .collect();
+        let timed = |entry: IndexSpec| (entry.ttl_seconds(), entry.sweep_s);
+        self.forget_dropped(left, timed, |at, key, workers| {
+            let here =
+                |s: &TimedPlacements| ((s.ttl_s, s.sweep_s) == at).then(|| Arc::clone(&s.maps));
+            let found: Vec<_> = self.placements.lock().iter().filter_map(here).collect();
+            let workers: HashSet<_> = workers.iter().map(ToString::to_string).collect();
+            for maps in &found {
+                maps.remove_workers_from_model(key, &workers);
+            }
+        });
         for maps in &maps {
             if left.unheard > 0 {
                 self.host.sweep(maps, Duration::ZERO, Instant::now());
             }
             maps.remove_workers(&left.addresses);
-            for (key, worker) in &dropped {
-                maps.remove_workers_from_model(key, &HashSet::from([worker.to_string()]));
-            }
         }
     }
 }

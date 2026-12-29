@@ -1010,8 +1010,10 @@ fn a_replaced_worker_is_held_under_the_ids_the_registry_knows() {
     let trees = owner(document(1_000_000, 3_600));
     let dropped = |left: Left| -> Vec<String> {
         assert!(left.addresses.is_empty());
-        let keys = trees.dropped(&left).into_iter();
-        keys.map(|(key, _)| key.to_owned()).collect()
+        let mut keys = Vec::new();
+        let numbers = |entry: IndexSpec| entry.ttl_seconds();
+        trees.forget_dropped(&left, numbers, |_, key, _| keys.push(key.to_owned()));
+        keys
     };
     let aliased = BasicWorkerBuilder::new(A).model(ModelCard::new("n").with_alias(MODEL));
     let left = replaced(regular(&[MODEL]), Arc::new(aliased.build()));
@@ -1031,15 +1033,34 @@ fn a_replaced_worker_is_held_under_the_ids_the_registry_knows() {
         regular(&[UNKNOWN_MODEL_ID]),
     );
     assert_eq!(dropped(left), [""; 0], "one key for both ids");
+}
 
-    let map = trees.placement_map("");
-    sent(&trees, "", &[A, B]);
-    for worker in [A, B] {
-        placed(&map, 1, worker, Instant::now());
+/// `""` and `unknown` share a key, and each finds its stores by its own lifetime.
+#[test]
+fn a_replaced_worker_leaves_the_stores_of_the_id_it_dropped() {
+    let mut stated = document(1_000_000, 3_600);
+    let unknown = IndexSpec {
+        ttl_s: Some(60),
+        ..stated.index["*"].clone()
+    };
+    stated.index.insert(UNKNOWN_MODEL_ID.to_owned(), unknown);
+    let trees = owner(stated);
+    for model in ["", UNKNOWN_MODEL_ID] {
+        sent(&trees, model, &[A, B]);
+        for worker in [A, B] {
+            placed(&trees.placement_map(model), 1, worker, Instant::now());
+        }
     }
-    trees.forget_the_removed(&replaced(regular(&[""]), regular(&["n"])));
-    assert!(holds(&trees, "", &[B]));
-    assert_eq!(held(&map, 1), [B]);
+    let regular = |models: &[&str]| serving(WorkerType::Regular, models);
+    let both = regular(&[UNKNOWN_MODEL_ID, ""]);
+    trees.forget_the_removed(&replaced(both, regular(&[UNKNOWN_MODEL_ID])));
+    assert!(holds(&trees, "", &[B]), "the stores of the id it dropped");
+    assert!(
+        holds(&trees, UNKNOWN_MODEL_ID, &[A, B]),
+        "those of the id it kept"
+    );
+    assert_eq!(held(&trees.placement_map(""), 1), [B]);
+    assert_eq!(held(&trees.placement_map(UNKNOWN_MODEL_ID), 1), [A, B]);
 }
 
 /// The model that A drops loses A in each tree; another keeps it.
