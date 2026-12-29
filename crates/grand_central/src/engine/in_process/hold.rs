@@ -257,7 +257,7 @@ impl Booking<'_> {
                 0
             }
         };
-        let local_side = if own.document.spec.pd_overflow().is_some() {
+        let local_side = if own.document.spec.has_pd_overflow() {
             decision.pick().and_then(Pick::local_side)
         } else {
             None
@@ -328,7 +328,7 @@ impl Booking<'_> {
                 0
             }
         };
-        let local_side = if own.document.spec.pd_overflow().is_some() {
+        let local_side = if own.document.spec.has_pd_overflow() {
             decision.pick().and_then(Pick::local_side)
         } else {
             None

@@ -1372,6 +1372,11 @@ impl std::fmt::Debug for LoadSnapshot {
 }
 
 impl LoadSnapshot {
+    #[inline]
+    pub(crate) const fn stream_sequence(&self) -> (u64, u64) {
+        (self.stream, self.sequence)
+    }
+
     pub fn get(&self, url: &str) -> Option<&WorkerLoadResponse> {
         Some(self.entries.get(url)?.live()?.load.as_ref())
     }

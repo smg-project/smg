@@ -1,7 +1,5 @@
 mod held_places;
 mod kinds;
-#[cfg(feature = "in-process")]
-mod overflow;
 mod pair_drawn;
 mod places;
 mod single;
@@ -30,14 +28,11 @@ use smg_worker::{
     identity::basic::{BasicWorker, Worker},
     labels::spec_supports_local_overflow,
     load::state::{load_clock_packed, LoadSnapshot, ScoredRow, ScoredRowTable},
+    overflow::{OverflowScope, OverflowSideRule, PoolOverflowIndex, PoolOverflowSnapshot},
     runtime::{DecodeMembers, PoolRoutingSummary, WorkerRuntime},
     worker::{WorkerLoadResponse, WorkerSpec, WorkerStatus},
 };
 
-#[cfg(feature = "in-process")]
-use self::overflow::PoolOverflowState;
-#[cfg(feature = "in-process")]
-pub(crate) use self::overflow::{OverflowPoolSnapshot, OverflowScope};
 pub use self::single::decide;
 pub(crate) use self::{
     held_places::HeldPlaces,
@@ -49,8 +44,6 @@ pub(crate) use self::{
 use self::{kinds::Kinds, places::Places};
 #[cfg(feature = "in-process")]
 use super::decision::PairSide;
-#[cfg(feature = "in-process")]
-use super::view::Constraints;
 use super::{
     demands::{DemandFacts, Demands, LeastStated, UnmetDemand},
     framework::{Engine, Scratch},
@@ -809,17 +802,6 @@ struct Cut {
     key: u64,
 }
 
-#[cfg(feature = "in-process")]
-impl Cut {
-    #[inline]
-    pub(super) fn contains(&self, pos: u32) -> bool {
-        let idx = pos as usize;
-        self.bits
-            .get(idx / 64)
-            .is_some_and(|&word| (word >> (idx % 64)) & 1 != 0)
-    }
-}
-
 #[cold]
 #[inline(never)]
 fn cuts_of(fixed: &[Candidate], masks: Vec<u64>) -> Box<[Cut]> {
@@ -899,7 +881,7 @@ pub struct PoolRecords {
     /// Empty where any worker of the list is not the worker crate's own type or keeps no state.
     states: Box<[Arc<WorkerRuntime>]>,
     #[cfg(feature = "in-process")]
-    overflow: Option<Box<PoolOverflowState>>,
+    overflow: Option<Box<PoolOverflowIndex>>,
 }
 
 impl PoolRecords {
@@ -1013,8 +995,35 @@ impl PoolRecords {
             mark_local_overflow(workers, &mut fixed);
         }
         #[cfg(feature = "in-process")]
-        let overflow = pd_overflow
-            .and_then(|ov| PoolOverflowState::new(workers, &states, &fixed, &carrying, ov));
+        let overflow = pd_overflow.and_then(|ov| {
+            let mut has_prefill = false;
+            let mut has_decode = false;
+            for row in &fixed {
+                match row.role {
+                    Role::Prefill => has_prefill = true,
+                    Role::Decode => has_decode = true,
+                    Role::Single | Role::Encode => {}
+                }
+            }
+            let rule = match (has_prefill, has_decode) {
+                (true, false) => OverflowSideRule::Prefill {
+                    load_threshold: ov.prefill_load_threshold,
+                    target_ceiling_permille: ov.prefill_kv_ceiling_permille,
+                },
+                (false, true) => OverflowSideRule::Decode {
+                    surge_kv_threshold_permille: ov.decode_surge_kv_threshold_permille,
+                    target_ceiling_permille: ov.decode_kv_ceiling_permille,
+                },
+                (true, true) => OverflowSideRule::TargetsOnly {
+                    target_ceiling_permille: ov
+                        .prefill_kv_ceiling_permille
+                        .max(ov.decode_kv_ceiling_permille),
+                },
+                (false, false) => return None,
+            };
+            let cut_places: Vec<&[u32]> = carrying.iter().map(|c| c.places.as_ref()).collect();
+            PoolOverflowIndex::new(workers, rule, &cut_places).map(Box::new)
+        });
         Self {
             states,
             whole_key: RoundRobin::whole_key(&fixed),
@@ -1061,27 +1070,10 @@ impl PoolRecords {
     #[cfg(feature = "in-process")]
     pub(crate) fn overflow_snapshot(
         &self,
+        workers: &[Arc<dyn Worker>],
         loads: Option<&Arc<LoadSnapshot>>,
-        live_rows: &[Candidate],
-    ) -> Option<(Arc<OverflowPoolSnapshot>, bool)> {
-        let overflow = self.overflow.as_deref()?;
-        match loads {
-            Some(loads) => {
-                let held = self.reported.load();
-                if let Some(reported) = held.as_deref().filter(|r| r.is_of(loads)) {
-                    Some((
-                        overflow.sync(reported.serial, &reported.rows, &self.carrying),
-                        true,
-                    ))
-                } else {
-                    Some((overflow.snapshot_uncached(live_rows, &self.carrying), false))
-                }
-            }
-            None => Some((
-                overflow.sync(self.serial, &self.fixed, &self.carrying),
-                true,
-            )),
-        }
+    ) -> Option<Arc<PoolOverflowSnapshot>> {
+        Some(self.overflow.as_deref()?.snapshot_for(workers, loads))
     }
 
     #[cfg(feature = "in-process")]
@@ -1099,24 +1091,6 @@ impl PoolRecords {
             return OverflowScope::Cut(cut);
         }
         OverflowScope::Custom
-    }
-
-    #[cfg(feature = "in-process")]
-    #[inline]
-    pub(crate) fn overflow_is_pressured(
-        &self,
-        cx: &Constraints<'_>,
-        has_verdicts: bool,
-    ) -> Option<bool> {
-        let overflow = self.overflow.as_deref()?;
-        let scope = self.overflow_scope(cx.places);
-        overflow.is_pressured(
-            scope,
-            cx,
-            &self.carrying,
-            self.summary.as_deref(),
-            has_verdicts,
-        )
     }
 
     #[cfg(feature = "in-process")]

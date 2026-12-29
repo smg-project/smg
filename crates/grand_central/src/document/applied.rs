@@ -817,6 +817,12 @@ impl AppliedSpec {
         self.engine.pd_overflow()
     }
 
+    #[cfg(feature = "in-process")]
+    #[inline(always)]
+    pub(crate) const fn has_pd_overflow(&self) -> bool {
+        self.engine.has_pd_overflow()
+    }
+
     /// Lists used to build worker candidate rows.
     #[must_use]
     pub fn lists(&self) -> &ViewLists {

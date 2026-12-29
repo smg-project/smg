@@ -183,13 +183,13 @@ pub(super) fn ask<'a, const RULE: bool, const TURNLESS: bool>(
         return Err(Unplaced::PrefillsFull);
     }
     let now = dated.unwrap_or_else(Instant::now);
-    let local_side = if engine.document.spec.pd_overflow().is_some() {
+    let local_side = if engine.document.spec.has_pd_overflow() {
         decided.decision.pick().and_then(Pick::local_side)
     } else {
         None
     };
     let held = |target: &Target| match local_side {
-        Some(side) => local_side_worker(request, lists, side, target),
+        Some(side) => local_side_worker(request, lists, side, target, &kept[side as usize]),
         None => sides::<RULE>(request, lists, target, &kept),
     };
     let unsent = Some((&mut call.unsent, RULE.then(pair_turns).flatten()));
@@ -223,6 +223,7 @@ fn local_side_worker(
     lists: &PairLists<'_>,
     side: PairSide,
     target: &Target,
+    kept: &Sent,
 ) -> Result<Sides, [Option<WorkerId>; 2]> {
     let list = match side {
         PairSide::Prefill => lists.prefill,
@@ -232,10 +233,12 @@ fn local_side_worker(
         .workers
         .get(target.position as usize)
         .and_then(|worker| {
-            let sends = match request.local_overflow.and_then(|ov| ov.admits) {
-                Some(admits) => ready(worker.as_ref()) && admits(worker.as_ref()),
-                None => sendable(request, worker.as_ref()),
-            };
+            let sends = kept.answer(target.position).unwrap_or_else(|| {
+                match request.local_overflow.and_then(|ov| ov.admits) {
+                    Some(admits) => ready(worker.as_ref()) && admits(worker.as_ref()),
+                    None => sendable(request, worker.as_ref()),
+                }
+            });
             sends.then(|| Arc::clone(worker))
         });
     match worker {

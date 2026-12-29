@@ -152,6 +152,7 @@ use crate::{
         stats::{KvBatchDisposition, KvEventStats, KvEventTotals, KvGapOutcome},
     },
     load::state::{decode_member_tag, LoadKey},
+    overflow::PoolOverflowSnapshot,
     worker::{WorkerStatus, WorkerType},
 };
 
@@ -357,6 +358,65 @@ const fn classify_published_state(code: u8) -> PublishedRouting {
         }
         _ => PublishedRouting::Other,
     }
+}
+
+/// Exact overflow routing classification for [`PoolOverflowSnapshot`]: only unpublished and stale
+/// states are `Uncertain`; stalled+overloaded, circuit-open, unreachable, wedged, and non-ready
+/// states are `Unroutable`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub(crate) enum OverflowRouting {
+    Available = 0,
+    Overloaded = 1,
+    Unroutable = 2,
+    Uncertain = 3,
+}
+
+impl OverflowRouting {
+    #[inline]
+    const fn from_u8(value: u8) -> Self {
+        match value {
+            0 => Self::Available,
+            1 => Self::Overloaded,
+            2 => Self::Unroutable,
+            _ => Self::Uncertain,
+        }
+    }
+}
+
+#[inline]
+const fn classify_overflow_routing(code: u8, published_ready: Option<bool>) -> OverflowRouting {
+    if code == 0 || code & STALE_BIT != 0 {
+        return OverflowRouting::Uncertain;
+    }
+    match code {
+        AVAILABLE_CODE => OverflowRouting::Available,
+        OVERLOADED_CODE => match published_ready {
+            Some(false) => OverflowRouting::Unroutable,
+            _ => OverflowRouting::Overloaded,
+        },
+        _ => OverflowRouting::Unroutable,
+    }
+}
+
+#[derive(Debug)]
+struct OverflowLoadWatcher {
+    snapshot: Weak<PoolOverflowSnapshot>,
+    index: u32,
+    threshold: usize,
+}
+
+#[cfg(test)]
+static OVERFLOW_LOAD_SLOW_CALLS: AtomicUsize = AtomicUsize::new(0);
+
+#[cfg(test)]
+pub(crate) fn reset_overflow_load_slow_calls_for_test() {
+    OVERFLOW_LOAD_SLOW_CALLS.store(0, Ordering::SeqCst);
+}
+
+#[cfg(test)]
+pub(crate) fn overflow_load_slow_calls_for_test() -> usize {
+    OVERFLOW_LOAD_SLOW_CALLS.load(Ordering::SeqCst)
 }
 
 /// Coherent snapshot of one pool's published routing-state counts.
@@ -699,6 +759,7 @@ struct RoutingSummaries {
     pending_mutations: u64,
     inline: [Option<(Weak<PoolRoutingSummary>, usize)>; 4],
     overflow: Vec<(Weak<PoolRoutingSummary>, usize)>,
+    overflow_watchers: Vec<(Weak<PoolOverflowSnapshot>, u32)>,
     published_ready: Option<bool>,
 }
 
@@ -827,6 +888,23 @@ impl RoutingSummaries {
             s.seq.fetch_sub(1, Ordering::Release);
             summary_hook(12);
         }
+    }
+
+    fn collect_live_overflow(&mut self) -> Vec<(Arc<PoolOverflowSnapshot>, usize)> {
+        if self.overflow_watchers.is_empty() {
+            return Vec::new();
+        }
+        let mut live = Vec::with_capacity(self.overflow_watchers.len());
+        let mut i = 0;
+        while i < self.overflow_watchers.len() {
+            let Some(snap) = self.overflow_watchers[i].0.upgrade() else {
+                self.overflow_watchers.swap_remove(i);
+                continue;
+            };
+            live.push((snap, self.overflow_watchers[i].1 as usize));
+            i += 1;
+        }
+        live
     }
 }
 
@@ -974,6 +1052,10 @@ pub struct WorkerRuntime {
     consecutive_successes: AtomicUsize,
     total_pending_probes: AtomicUsize,
     load_counter: AtomicUsize,
+    /// Boundary threshold for prefill overflow load watchers: `usize::MAX` = none, `0` = multiple
+    /// distinct thresholds, `k > 0` = single shared boundary. Kept adjacent to `load_counter` on
+    /// the same cache line for zero-miss dispatch fast paths.
+    overflow_load_watch: AtomicUsize,
     load_key: LoadKey,
     load_timeline_enabled: AtomicBool,
     load_timeline: Mutex<LoadTimeline>,
@@ -998,6 +1080,10 @@ pub struct WorkerRuntime {
     /// Series table index plus one (0 = none yet), with `BREAKER_OPEN_BIT` when the breaker is open
     /// and `STALE_BIT` when a retired instance or a publish without a quiet moment marked it.
     published_state: AtomicU8,
+    /// Exact overflow routing classification kept in lockstep with `published_state` and
+    /// `routing_summaries.published_ready` (distinguishes stalled+overloaded from live overloaded).
+    published_overflow_state: AtomicU8,
+    overflow_load_watchers: Mutex<Vec<OverflowLoadWatcher>>,
     /// Held from the read of the facts to the last gauge write: racing publishes would otherwise
     /// leave two series at 1, or a stale code over a fresh one.
     publish_lock: Mutex<()>,
@@ -1686,6 +1772,9 @@ impl WorkerRuntime {
             liveness_lock: Mutex::new(()),
             liveness_signalled: AtomicBool::new(false),
             published_state: AtomicU8::new(0),
+            published_overflow_state: AtomicU8::new(OverflowRouting::Uncertain as u8),
+            overflow_load_watch: AtomicUsize::new(usize::MAX),
+            overflow_load_watchers: Mutex::new(Vec::new()),
             publish_lock: Mutex::new(()),
             has_pending_summaries: AtomicBool::new(false),
             routing_summaries: Mutex::new(RoutingSummaries {
@@ -1957,6 +2046,117 @@ impl WorkerRuntime {
         classify_published_state(self.published_state())
     }
 
+    #[inline]
+    pub(crate) fn published_overflow_routing(&self) -> OverflowRouting {
+        OverflowRouting::from_u8(self.published_overflow_state.load(Ordering::Acquire))
+    }
+
+    pub(crate) fn attach_overflow_routing(&self, snap: &Arc<PoolOverflowSnapshot>, index: u32) {
+        let mut summaries = self.routing_summaries.lock();
+        self.drain_pending(&mut summaries);
+        summaries
+            .overflow_watchers
+            .retain(|(w, _)| w.strong_count() > 0);
+        summaries
+            .overflow_watchers
+            .push((Arc::downgrade(snap), index));
+        if summaries.pending_mutations != 0 {
+            if let Ok(pending) = usize::try_from(summaries.pending_mutations) {
+                snap.add_pending_mutations(pending);
+            } else {
+                snap.invalidate();
+            }
+        }
+        let code = self.published_state.load(Ordering::Relaxed);
+        let routing = classify_overflow_routing(code, summaries.published_ready);
+        self.published_overflow_state
+            .store(routing as u8, Ordering::Release);
+        self.unlock_and_drain(summaries);
+    }
+
+    pub(crate) fn attach_overflow_load(
+        &self,
+        snap: &Arc<PoolOverflowSnapshot>,
+        index: u32,
+        threshold: usize,
+    ) {
+        let mut watchers = self.overflow_load_watchers.lock();
+        watchers.retain(|w| w.snapshot.strong_count() > 0);
+        watchers.push(OverflowLoadWatcher {
+            snapshot: Arc::downgrade(snap),
+            index,
+            threshold,
+        });
+        Self::store_overflow_load_watch(&self.overflow_load_watch, &watchers);
+    }
+
+    fn store_overflow_load_watch(watch: &AtomicUsize, watchers: &[OverflowLoadWatcher]) {
+        let mut shared: Option<usize> = None;
+        let mut multi = false;
+        for entry in watchers {
+            match shared {
+                None => shared = Some(entry.threshold),
+                Some(prev) if prev != entry.threshold => {
+                    multi = true;
+                    break;
+                }
+                Some(_) => {}
+            }
+        }
+        let encoded = if multi {
+            0
+        } else {
+            shared.unwrap_or(usize::MAX)
+        };
+        watch.store(encoded, Ordering::SeqCst);
+    }
+
+    #[inline(always)]
+    fn maybe_notify_overflow_load(&self, before: usize, after: usize) {
+        let watch = self.overflow_load_watch.load(Ordering::SeqCst);
+        if watch == usize::MAX {
+            return;
+        }
+        if watch == 0 || (before < watch) != (after < watch) {
+            self.notify_overflow_load_slow(before, after);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn notify_overflow_load_slow(&self, before: usize, after: usize) {
+        #[cfg(test)]
+        OVERFLOW_LOAD_SLOW_CALLS.fetch_add(1, Ordering::Relaxed);
+        let mut inline = [const { None }; 4];
+        let mut n = 0usize;
+        let mut extra = Vec::new();
+        {
+            let mut watchers = self.overflow_load_watchers.lock();
+            let mut i = 0;
+            while i < watchers.len() {
+                let Some(snap) = watchers[i].snapshot.upgrade() else {
+                    watchers.swap_remove(i);
+                    continue;
+                };
+                let threshold = watchers[i].threshold;
+                let idx = watchers[i].index as usize;
+                if (before < threshold) != (after < threshold) {
+                    if n < inline.len() {
+                        inline[n] = Some((snap, idx));
+                        n += 1;
+                    } else {
+                        extra.push((snap, idx));
+                    }
+                }
+                i += 1;
+            }
+            Self::store_overflow_load_watch(&self.overflow_load_watch, &watchers);
+        }
+        for (snap, idx) in inline[..n].iter().flatten().chain(&extra) {
+            snap.refresh_worker(*idx, self);
+        }
+    }
+
     /// Number of live [`PoolRoutingSummary`] observers currently attached to this runtime.
     #[cfg(any(test, feature = "test-util"))]
     pub fn live_routing_summary_count(&self) -> usize {
@@ -2088,30 +2288,61 @@ impl WorkerRuntime {
     ) -> (u8, bool) {
         let mut summaries = self.routing_summaries.lock();
         let previous = self.published_state.load(Ordering::Relaxed);
+        let prev_overflow = classify_overflow_routing(previous, summaries.published_ready);
         let readiness_changed = next_ready.is_some_and(|ready| {
             let changed = summaries.published_ready != Some(ready);
             summaries.published_ready = Some(ready);
             changed
         });
         let Some(code) = next(previous) else {
+            let next_overflow = classify_overflow_routing(previous, summaries.published_ready);
+            let live_overflow = if next_overflow == prev_overflow {
+                Vec::new()
+            } else {
+                self.published_overflow_state
+                    .store(next_overflow as u8, Ordering::Release);
+                let live = summaries.collect_live_overflow();
+                for (snap, idx) in &live {
+                    snap.refresh_worker(*idx, self);
+                }
+                live
+            };
             self.unlock_and_drain(summaries);
+            drop(live_overflow);
             return (previous, readiness_changed);
         };
         if next_ready.is_none() && code & STALE_BIT != 0 {
             summaries.published_ready = None;
         }
+        let next_overflow = classify_overflow_routing(code, summaries.published_ready);
         let (before, after) = (
             classify_summary_bucket(previous),
             classify_summary_bucket(code),
         );
-        let store = || self.published_state.store(code, Ordering::Release);
+        let store = || {
+            self.published_state.store(code, Ordering::Release);
+            if next_overflow != prev_overflow {
+                self.published_overflow_state
+                    .store(next_overflow as u8, Ordering::Release);
+            }
+        };
         if before == after {
             store();
         } else {
             summaries.notify(before, after, store);
         }
+        let live_overflow = if next_overflow == prev_overflow {
+            Vec::new()
+        } else {
+            let live = summaries.collect_live_overflow();
+            for (snap, idx) in &live {
+                snap.refresh_worker(*idx, self);
+            }
+            live
+        };
         PUBLISHED_WORD.0.fetch_add(1, Ordering::AcqRel);
         self.unlock_and_drain(summaries);
+        drop(live_overflow);
         let stale_marked = code & STALE_BIT != 0 && previous & STALE_BIT == 0;
         (previous, readiness_changed || stale_marked)
     }
@@ -2714,9 +2945,10 @@ impl WorkerRuntime {
     }
 
     pub(crate) fn increment_load_on(&self, activity: &EngineActivity) {
-        self.load_counter.fetch_add(1, Ordering::SeqCst);
+        let prev = self.load_counter.fetch_add(1, Ordering::SeqCst);
         self.maybe_record_load_transition();
         activity.note_request_started();
+        self.maybe_notify_overflow_load(prev, prev.wrapping_add(1));
         self.notify_load_observers(true);
     }
 
@@ -2730,9 +2962,10 @@ impl WorkerRuntime {
             .try_update(Ordering::SeqCst, Ordering::Acquire, |current| {
                 current.checked_add(1).filter(|next| *next <= max)
             }) {
-            Ok(_) => {
+            Ok(prev) => {
                 self.maybe_record_load_transition();
                 activity.note_request_started();
+                self.maybe_notify_overflow_load(prev, prev + 1);
                 self.notify_load_observers(true);
                 true
             }
@@ -3080,9 +3313,10 @@ impl WorkerRuntime {
             .try_update(Ordering::SeqCst, Ordering::Relaxed, |current| {
                 current.checked_sub(1)
             }) {
-            Ok(_) => {
+            Ok(prev) => {
                 self.maybe_record_load_transition();
                 activity.note_request_ended();
+                self.maybe_notify_overflow_load(prev, prev - 1);
                 self.notify_load_observers(false);
                 true
             }
@@ -3253,14 +3487,24 @@ impl WorkerRuntime {
             }
         }
         s.overflow.retain(|(w, _)| hit(w));
+        let live_overflow = s.collect_live_overflow();
+        for (snap, _) in &live_overflow {
+            if detach {
+                snap.invalidate();
+            } else {
+                snap.on_mutation_delta(delta);
+            }
+        }
         if detach {
             s.inline = [const { None }; 4];
             s.overflow.clear();
+            s.overflow_watchers.clear();
         }
         if delta > 0 {
             fence(Ordering::Release);
         }
         self.unlock_and_drain(s);
+        drop(live_overflow);
     }
 
     /// Every writer of a fact the published code reads (status, overload flag, stall, breaker)

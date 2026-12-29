@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use rustc_hash::FxHashMap;
 #[cfg(feature = "in-process")]
-use smg_worker::identity::basic::Worker;
+use smg_worker::{identity::basic::Worker, overflow::PoolOverflowSnapshot};
 
 #[cfg(feature = "in-process")]
 use super::pair_classes::PartnerClasses;
@@ -12,9 +12,7 @@ use super::Engine;
 use super::{column_fits, debug_assert_cells, debug_assert_indexed, ClassBits};
 #[cfg(feature = "in-process")]
 use crate::engine::{
-    in_process::request::LocalWorkerRule,
-    records::{OverflowPoolSnapshot, PoolRecords},
-    view::Constraints,
+    in_process::request::LocalWorkerRule, records::PoolRecords, view::Constraints,
 };
 use crate::{
     engine::{
@@ -31,8 +29,10 @@ use crate::{
 pub(crate) struct OverflowLookup<'a> {
     pub(crate) records: &'a PoolRecords,
     pub(crate) workers: &'a [Arc<dyn Worker>],
-    pub(crate) snapshot: &'a OverflowPoolSnapshot,
-    pub(crate) tracker_synced: bool,
+    pub(crate) snapshot: &'a PoolOverflowSnapshot,
+    /// Original pre-`vetoes::written` side masks so scoped profiles keep request vetoes.
+    pub(crate) stalled: &'a [u32],
+    pub(crate) held: &'a [u32],
     pub(crate) has_verdicts: bool,
 }
 
@@ -40,14 +40,23 @@ pub(crate) struct OverflowLookup<'a> {
 impl<'a> OverflowLookup<'a> {
     #[inline]
     pub(crate) fn is_pressured(self, cx: &Constraints<'_>) -> Option<bool> {
-        if !self.tracker_synced {
-            return None;
-        }
-        self.records.overflow_is_pressured(cx, self.has_verdicts)
+        let scope = self.records.overflow_scope(cx.places);
+        let stalled = if self.stalled.is_empty() {
+            cx.stalled
+        } else {
+            self.stalled
+        };
+        let held = if self.held.is_empty() {
+            cx.held
+        } else {
+            self.held
+        };
+        self.snapshot
+            .is_pressured(scope, stalled, held, self.has_verdicts)
     }
 
     #[inline]
-    pub(crate) fn targets_for(self, cx: &Constraints<'_>) -> (&'a [(u16, u32, u32)], bool) {
+    pub(crate) fn targets_for(self, cx: &Constraints<'_>) -> Option<&'a [(u16, u32, u32)]> {
         let scope = self.records.overflow_scope(cx.places);
         self.snapshot.targets_for(scope)
     }

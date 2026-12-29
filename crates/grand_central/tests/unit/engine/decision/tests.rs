@@ -923,6 +923,49 @@ fn survivors_hold_a_count_or_none_in_one_word() {
     assert!(drew.drew_first());
 }
 
+#[test]
+fn local_side_survives_overlap_and_booking_at_zero_size_cost() {
+    assert_eq!(size_of::<Targets>(), MAX_TARGETS * size_of::<Target>() + 8);
+    assert_eq!(size_of::<Pick>(), 256);
+    assert_eq!(size_of::<Decision>(), 256);
+
+    for side in PairSide::BOTH {
+        let mut targets = Targets::new();
+        targets.set_local_side(side);
+        targets.push(Target {
+            position: 2,
+            id: WorkerId(42),
+            dp_rank: 0,
+            pair: None,
+        });
+        assert_eq!(targets.local_side(), Some(side));
+        assert_eq!(targets.len(), 1);
+
+        targets.state(Overlap::of(4, true, 4, false));
+        assert_eq!(targets.local_side(), Some(side));
+        assert_eq!(targets.overlap.blocks, 4);
+        assert_eq!(targets.overlap.of, 4);
+
+        #[cfg(feature = "in-process")]
+        {
+            assert!(targets.book());
+            assert!(targets.booked());
+            assert_eq!(targets.local_side(), Some(side));
+            let pick = Pick {
+                targets,
+                trace: Trace::default(),
+                session_verdict: SessionVerdict::None,
+            };
+            assert_eq!(pick.local_side(), Some(side));
+            assert_eq!(pick.selection(), None);
+        }
+
+        targets.clear();
+        assert_eq!(targets.local_side(), None);
+        assert!(targets.is_empty());
+    }
+}
+
 fn bare_word(text: &str) -> Option<&str> {
     let word = text.strip_prefix('"')?.strip_suffix('"')?;
     let plain = |ch: char| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '-';

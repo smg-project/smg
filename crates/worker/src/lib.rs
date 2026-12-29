@@ -23,6 +23,8 @@ pub mod metrics_labels;
 pub mod model_card;
 pub mod model_type;
 pub mod models;
+#[cfg(feature = "runtime")]
+pub mod overflow;
 pub mod pd;
 #[cfg(feature = "runtime")]
 pub mod periodic_task;

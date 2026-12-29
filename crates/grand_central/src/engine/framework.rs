@@ -7545,6 +7545,12 @@ impl Engine {
         self.pd_overflow.as_deref().copied()
     }
 
+    #[cfg(feature = "in-process")]
+    #[inline(always)]
+    pub(crate) const fn has_pd_overflow(&self) -> bool {
+        self.pd_overflow.is_some()
+    }
+
     pub fn generation(&self) -> u64 {
         self.generation
     }

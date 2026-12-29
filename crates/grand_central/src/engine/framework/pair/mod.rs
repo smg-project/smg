@@ -349,23 +349,9 @@ fn overflow_worker_load(
     active.saturating_add(candidate.load.map_or(0, |l| l.queued))
 }
 
-/// Cap per-request target probes so sorted overflow selection never scans an entire fleet.
-#[cfg(feature = "in-process")]
+/// Cap per-request overflow probes so neither sorted target selection nor fallback pressure
+/// checks ever scan an entire fleet.
 const MAX_OVERFLOW_PROBES: usize = 32;
-
-#[cfg(feature = "in-process")]
-#[inline]
-fn small_places(cx: &Constraints<'_>) -> bool {
-    cx.places
-        .is_some_and(|allowed| allowed.len() <= MAX_OVERFLOW_PROBES)
-}
-
-#[cfg(feature = "in-process")]
-#[inline]
-fn place_allowed(cx: &Constraints<'_>, pos: u32) -> bool {
-    cx.places
-        .is_none_or(|allowed| allowed.binary_search(&pos).is_ok())
-}
 
 fn decode_pool_surging(
     decodes: &[Candidate],
@@ -378,7 +364,10 @@ fn decode_pool_surging(
         return surging;
     }
     let mut alive = false;
-    for row in places::rows(decodes, decode_cx) {
+    for (probed, row) in places::rows(decodes, decode_cx).enumerate() {
+        if probed == MAX_OVERFLOW_PROBES {
+            return false;
+        }
         if !row.health.routable_ignoring_overload() || decode_cx.masks(row.position) {
             continue;
         }
@@ -402,7 +391,10 @@ fn prefill_pool_saturated(
         return saturated;
     }
     let mut alive = false;
-    for row in places::rows(prefills, cx) {
+    for (probed, row) in places::rows(prefills, cx).enumerate() {
+        if probed == MAX_OVERFLOW_PROBES {
+            return false;
+        }
         if !row.health.routable_ignoring_overload() || cx.masks(row.position) {
             continue;
         }
@@ -443,14 +435,7 @@ fn select_overflow_targets(
     let mut eligible = 0u32;
     let mut stopped_early = false;
     #[cfg(feature = "in-process")]
-    let scoped_targets = lookup.and_then(|ov| {
-        let (targets, exact_scope) = ov.targets_for(cx);
-        if !exact_scope && small_places(cx) {
-            None
-        } else {
-            Some((targets, exact_scope))
-        }
-    });
+    let scoped_targets = lookup.and_then(|ov| ov.targets_for(cx));
     #[cfg(feature = "in-process")]
     let sorted = scoped_targets.is_some();
     #[cfg(not(feature = "in-process"))]
@@ -533,45 +518,35 @@ fn select_overflow_targets(
         false
     };
     #[cfg(feature = "in-process")]
-    if let Some((targets, exact_scope)) = scoped_targets {
-        if exact_scope {
-            for (probed, &(_kv, _load, pos)) in targets.iter().enumerate() {
-                if probed == MAX_OVERFLOW_PROBES {
-                    stopped_early = true;
-                    break;
-                }
-                if let Some(row) = candidates.get(pos as usize) {
-                    if consider(row) {
-                        break;
-                    }
-                }
+    if let Some(targets) = scoped_targets {
+        for (probed, &(_kv, _load, pos)) in targets.iter().enumerate() {
+            if probed == MAX_OVERFLOW_PROBES {
+                stopped_early = true;
+                break;
             }
-        } else {
-            for (probed, &(_kv, _load, pos)) in targets
-                .iter()
-                .filter(|&&(_, _, pos)| place_allowed(cx, pos))
-                .enumerate()
-            {
-                if probed == MAX_OVERFLOW_PROBES {
-                    stopped_early = true;
+            if let Some(row) = candidates.get(pos as usize) {
+                if consider(row) {
                     break;
-                }
-                if let Some(row) = candidates.get(pos as usize) {
-                    if consider(row) {
-                        break;
-                    }
                 }
             }
         }
     } else {
-        for row in places::rows(candidates, cx) {
+        for (probed, row) in places::rows(candidates, cx).enumerate() {
+            if probed == MAX_OVERFLOW_PROBES {
+                stopped_early = true;
+                break;
+            }
             if consider(row) {
                 break;
             }
         }
     }
     #[cfg(not(feature = "in-process"))]
-    for row in places::rows(candidates, cx) {
+    for (probed, row) in places::rows(candidates, cx).enumerate() {
+        if probed == MAX_OVERFLOW_PROBES {
+            stopped_early = true;
+            break;
+        }
         if consider(row) {
             break;
         }

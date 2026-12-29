@@ -318,9 +318,9 @@ impl RequestMaker for Made<'_, '_> {
                                 .is_some_and(|w| worker_id(w.as_ref()) == target.id)
                         };
                         if matches_id(lists.prefill) {
-                            self.asks_local(lists.prefill, target.position)
+                            self.asks_local(lists.prefill, PairSide::Prefill, target.position)
                         } else if matches_id(lists.decode) {
-                            self.asks_local(lists.decode, target.position)
+                            self.asks_local(lists.decode, PairSide::Decode, target.position)
                         } else {
                             false
                         }
