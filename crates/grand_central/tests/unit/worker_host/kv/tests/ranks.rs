@@ -267,6 +267,34 @@ fn a_rank_row_stated_again_beside_a_duplicate_keeps_its_ranks_events() {
     assert_eq!(ranked.len(), 3, "each row once");
 }
 
+#[cfg(all(feature = "in-process", feature = "follower"))]
+#[test]
+fn a_batch_amid_a_snapshot_goes_to_the_row_that_keeps_its_lane() {
+    let f = Arc::new(Ranked::new());
+    let rows = [f.upper(), f.write(rank_facts(AGAIN, URL, 1))];
+    let other = f.other(OTHER);
+    let mut cut = f.host.objects.checkpoint(&f.store);
+    for row in &mut cut.rows {
+        if row.id == other {
+            row.facts.labels.insert("zone".into(), "a".into());
+        } else if row.id == rows[0] {
+            row.facts.signals = Signals::default();
+        }
+    }
+    // A row of another engine is stated first: the lane is free by then, and its row not stated.
+    cut.rows.sort_by_key(|row| row.id != other);
+    let amid = Arc::new(Mutex::new(None));
+    let (at, seen) = (Arc::clone(&f), Arc::clone(&amid));
+    let hook = Objects::<Members>::on_reconcile_put_for_test(move |done| {
+        if done == 1 {
+            *seen.lock() = Some(fed(&at, rows));
+        }
+    });
+    assert!(f.host.objects.watch_from(&f.store, cut));
+    drop(hook);
+    assert_eq!(*amid.lock(), Some([0, 3]));
+}
+
 #[test]
 fn a_ranks_cursor_and_resync_reach_its_own_row() {
     let f = Ranked::new();

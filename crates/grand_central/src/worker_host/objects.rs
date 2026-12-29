@@ -242,6 +242,17 @@ impl Held {
         refusal
     }
 
+    /// Frees the lane of a row that is stated later: until then a batch goes to a row beside it.
+    fn free_lane(&mut self, id: WorkerId) {
+        let Some(tables) = &self.tables else { return };
+        tables.free_lane(id);
+        let engine = self.objects.get(&id);
+        let engine = engine.map(|(_, laid)| engine_of(laid.object.as_ref()));
+        if let Some(rows) = engine.and_then(|engine| self.ranks.get_mut(engine)) {
+            tables.lanes_first(rows);
+        }
+    }
+
     fn rank(&mut self, row: WorkerId, facts: &WorkerFacts) {
         self.ranks
             .entry(dial_address(facts).to_owned())
@@ -1224,9 +1235,7 @@ impl<G: Generation> Objects<G> {
             }
             // Ahead of every row that takes a lane: one that finds its index full is not tried again.
             for &id in &vacated {
-                if let Some(tables) = &self.held.write().tables {
-                    tables.free_lane(id);
-                }
+                self.held.write().free_lane(id);
             }
             #[cfg(all(test, feature = "in-process", feature = "follower"))]
             let mut laid_done = 0usize;
