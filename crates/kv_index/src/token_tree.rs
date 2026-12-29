@@ -1118,7 +1118,7 @@ impl TokenTree {
     }
 
     /// The node takes `path_hash` only when it carries none, so a repair never displaces the hash
-    /// this tree recorded from its own request.
+    /// this tree recorded from its own request. `stamp` is the access's, now for `None`.
     pub fn insert_tokens_with_hash_unless_named(
         &self,
         tokens: &[TokenId],

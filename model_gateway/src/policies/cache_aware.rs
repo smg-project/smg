@@ -917,7 +917,12 @@ impl TreeHandle for CacheAwarePolicy {
         let model_id = normalize_model_key(&page.model_id);
         let (clock, now) = (self.trees.stamp_clock(), Instant::now());
         let kind = page.tree_kind.stamp_kind();
+        // Without a TTL no pass dates a use, so a copy's stamp would be below every local one.
+        let ages = self.config.cache_ttl() < Duration::from_secs(u64::from(u32::MAX));
         let stamp = |entry: usize, tenant: usize| {
+            if !ages {
+                return None;
+            }
             let idle = page.idle_secs.get(entry)?.get(tenant)?;
             Some(clock.stamp(kind, *idle, now))
         };

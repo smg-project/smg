@@ -2361,6 +2361,36 @@ fn a_repaired_prompt_counts_as_last_used_when_the_peer_last_used_it() {
 }
 
 #[test]
+fn without_a_ttl_a_repaired_prompt_outlives_an_older_local_one() {
+    let policy = CacheAwarePolicy::with_config(CacheAwareConfig {
+        eviction_interval_secs: 0,
+        cache_ttl_secs: Some(u64::from(u32::MAX)),
+        ..Default::default()
+    });
+    let tree = policy.trees.string_tree_or_new("m");
+    tree.insert_text("local", "http://w1");
+    let one_prompt = tree.total_char_size();
+    policy.apply_repair_page(&TreeRepairPage {
+        session_id: uuid::Uuid::now_v7(),
+        model_id: "m".to_string(),
+        tree_kind: TreeKind::String,
+        page_index: 0,
+        entries: vec![RepairEntry::String {
+            path: "peers".to_string(),
+            tenants: vec![(Arc::from("http://w1"), 1)],
+        }],
+        next_cursor: None,
+        is_last: true,
+        idle_secs: vec![vec![1]],
+    });
+
+    policy.trees.evict_string_trees(one_prompt, |_, _| {});
+    let left: Vec<String> = tree.iter_entries().map(|(path, _)| path).collect();
+    assert!(left.contains(&"peers".to_string()), "{left:?}");
+    assert!(!left.contains(&"local".to_string()), "{left:?}");
+}
+
+#[test]
 fn peers_resolve_every_tail_of_a_shared_prefix() {
     let new_policy = || {
         let policy = CacheAwarePolicy::with_config(CacheAwareConfig {
