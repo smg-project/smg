@@ -45,8 +45,9 @@ def nothing_of_the_launchers_in_the_environment():
     refuses a Rust selection, then fail wherever vLLM is importable. A launch
     writes more, straight into ``os.environ`` for the engine processes to
     inherit: the SGLang rank launch its ZMQ handshake address and engine
-    index, the vLLM engine-core launch the worker spawn method (the TokenSpeed
-    rank launch writes nothing). A test that drives a launch would hand those
+    index (or, without the handshake, the marker of a servicer's rank), the
+    vLLM engine-core launch the worker spawn method (the TokenSpeed rank
+    launch writes nothing). A test that drives a launch would hand those
     to every test after it the same way, whatever it stubbed. The shell's own
     exports are set aside for the same reason: a unit test is not the launcher
     the guard protects, and a test that wants a value makes it itself
@@ -68,6 +69,7 @@ def nothing_of_the_launchers_in_the_environment():
         tokenspeed.SERVICER_IMPL_ENV,
         sglang.HANDSHAKE_ENV,
         sglang.ENGINE_INDEX_ENV,
+        sglang.SERVICER_RANK_ENV,
         vllm.MULTIPROC_METHOD_ENV,
         vllm_warmup.WARMUP_ENV,
         sglang_warmup.WARMUP_ENV,
