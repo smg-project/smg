@@ -280,6 +280,25 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_monitor_set_while_the_feed_runs_counts_for_the_next_worker() {
+        let f = Fixture::new();
+        let monitor = Arc::new(WorkerMonitor::new(
+            Arc::clone(f.objects.registry()),
+            Arc::new(LoadReaders::Blind),
+            1,
+            false,
+            true,
+        ));
+        f.check(async {
+            f.feed.set_loads_wanted(&monitor);
+            f.lay(facts(FIRST, WireModes::GRPC, false));
+            f.new_slot(FIRST, None).await;
+        })
+        .await
+        .expect("the worker laid behind the monitor streams its loads");
+    }
+
+    #[tokio::test]
     async fn an_upper_rank_of_an_indexed_worker_streams_its_loads_alone() {
         const UPPER: &str = "grpc://127.0.0.1:1#1";
         let f = Fixture::new();
@@ -485,13 +504,13 @@ mod tests {
             while f.feed.collector().slot_ids(FIRST).await != (None, Some(old)) {
                 sleep(POLL).await;
             }
-            f.lay(facts(SECOND, WireModes::GRPC, true));
-            f.new_slot(SECOND, None).await;
-            assert_eq!(f.feed.collector().slot_ids(FIRST).await, (None, Some(old)));
-
-            // Both wait for the first worker's turn, and only the last one streams.
-            f.lay(facts(FIRST, WireModes::HTTP, true));
-            f.lay(facts(FIRST, WireModes::GRPC, true));
+            // The stream of the worker laid behind each change shows that the feed read the change.
+            for (wire, behind) in [(WireModes::HTTP, SECOND), (WireModes::GRPC, LAST)] {
+                f.lay(facts(FIRST, wire, true));
+                f.lay(facts(behind, WireModes::GRPC, true));
+                f.new_slot(behind, None).await;
+                assert_eq!(f.feed.collector().slot_ids(FIRST).await, (None, Some(old)));
+            }
             drop(permits);
             let new = f.new_slot(FIRST, Some(old)).await;
             let registry = f.objects.registry();

@@ -1,6 +1,7 @@
 use std::{
     collections::{BTreeMap, HashSet},
-    sync::{Arc, OnceLock},
+    mem,
+    sync::Arc,
 };
 
 use kv_index::{
@@ -15,14 +16,14 @@ use smg_worker::{
     },
     identity::{basic::Worker, builder::BasicWorkerBuilder},
     kv_events::{port::KvCursor, KvEventCollector},
-    registry::{self, Generation},
+    registry::{self, Generation, WorkerRegistry},
 };
 use tokio::task::JoinSet;
 
-use super::{note, Ask, KvFeed, Waiting};
+use super::{Ask, KvFeed, Waiting};
 use crate::{
     engine::view::WorkerId,
-    worker_host::{kv_tables::KvSummary, KvHost, KvTables, Objects},
+    worker_host::{kv_tables::KvSummary, KvHost, KvTables, Members, Objects},
 };
 
 mod partitions;
@@ -77,7 +78,7 @@ impl<G: Generation> KvFeed<G> {
                 collector,
                 registry,
                 objects,
-                loads: OnceLock::new(),
+                loads: Arc::default(),
             },
             host,
         )
@@ -88,13 +89,29 @@ impl<G: Generation> KvFeed<G> {
     }
 
     pub(crate) async fn reconcile_signals_for_test(&self, told: &mut HashSet<String>) {
-        let mut waiting = Waiting::new();
+        let mut waiting = Waiting::default();
         self.reconcile_signals(told, &mut waiting);
         self.apply_all(waiting).await;
     }
 
+    /// The pass over the signals, then `events` as [`Self::run`] reads them, with what waits applied
+    /// behind each.
+    pub(crate) async fn reconcile_signals_before_events_for_test(
+        &self,
+        told: &mut HashSet<String>,
+        events: Vec<(registry::WorkerId, Arc<dyn Worker>)>,
+    ) {
+        let mut waiting = Waiting::default();
+        self.reconcile_signals(told, &mut waiting);
+        for (id, worker) in events {
+            told.insert(worker.url().to_owned());
+            self.note(&mut waiting, id, worker, Ask::Told);
+            self.apply_all(mem::take(&mut waiting)).await;
+        }
+    }
+
     async fn apply_all(&self, waiting: Waiting) {
-        for changes in waiting.into_values() {
+        for changes in waiting.changes.into_values() {
             self.apply(changes).await;
         }
     }
@@ -104,7 +121,7 @@ impl<G: Generation> KvFeed<G> {
         told: &mut HashSet<String>,
         removals: &mut JoinSet<()>,
     ) {
-        let mut waiting = Waiting::new();
+        let mut waiting = Waiting::default();
         self.reconcile(told, removals, &mut waiting);
         self.apply_all(waiting).await;
     }
@@ -113,12 +130,15 @@ impl<G: Generation> KvFeed<G> {
 #[test]
 fn a_reset_that_waits_outlives_later_changes_of_its_worker() {
     let worker: Arc<dyn Worker> = Arc::new(<BasicWorkerBuilder>::new("grpc://127.0.0.1:1").build());
-    let mut waiting = Waiting::new();
+    let registry = Arc::new(WorkerRegistry::<Members>::new());
+    let id = registry.register(Arc::clone(&worker)).expect("the worker");
+    let feed = KvFeed::new(Arc::new(Objects::new(registry)));
+    let mut waiting = Waiting::default();
     for ask in [Ask::Told, Ask::Reset, Ask::Signals, Ask::Told] {
-        let id = registry::WorkerId::new();
-        note(&mut waiting, id, Arc::clone(&worker), ask);
+        feed.note(&mut waiting, id.clone(), Arc::clone(&worker), ask);
     }
     let changes: Vec<_> = waiting
+        .changes
         .into_values()
         .flat_map(BTreeMap::into_values)
         .collect();

@@ -1,5 +1,6 @@
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
+    mem,
     sync::{Arc, OnceLock, Weak},
 };
 
@@ -17,9 +18,17 @@ use tokio::{
 
 use super::{kv_tables::indexed_under, KvHost, Objects};
 
-/// The stream changes that wait for a task of their engine, by its address. Lower ranks go first, so
-/// an engine-shared collector opens rank 0's Events stream before upper ranks join.
-type Waiting = HashMap<String, BTreeMap<(Option<usize>, String), Change>>;
+/// Lower ranks go first, so an engine-shared collector opens rank 0's Events stream before upper
+/// ranks join.
+type Changes = BTreeMap<(Option<usize>, String), Change>;
+
+/// The stream changes that wait for a task of their engine, by its address.
+#[derive(Default)]
+struct Waiting {
+    changes: HashMap<String, Changes>,
+    /// Engines with a new change, or whose task ended.
+    ready: Vec<String>,
+}
 
 struct Change {
     id: WorkerId,
@@ -38,20 +47,13 @@ enum Ask {
     Reset,
 }
 
-fn note(waiting: &mut Waiting, id: WorkerId, worker: Arc<dyn Worker>, ask: Ask) {
-    let engine = waiting.entry(worker.base_url().to_owned()).or_default();
-    let place = (worker.dp_rank(), worker.url().to_owned());
-    let ask = engine.get(&place).map_or(ask, |before| before.ask.max(ask));
-    engine.insert(place, Change { id, worker, ask });
-}
-
 /// A host's cache-event collector and the worker objects it follows.
 pub struct KvFeed<G: Generation> {
     collector: Arc<KvEventCollector<KvHost<G>>>,
     registry: Arc<WorkerRegistry<G>>,
     objects: Arc<Objects<G>>,
     /// The collector holds a separate weak reference to the sink.
-    loads: OnceLock<Weak<WorkerMonitor<G>>>,
+    loads: Arc<OnceLock<Weak<WorkerMonitor<G>>>>,
 }
 
 impl<G: Generation> KvFeed<G> {
@@ -66,7 +68,7 @@ impl<G: Generation> KvFeed<G> {
             collector,
             registry,
             objects,
-            loads: OnceLock::new(),
+            loads: Arc::default(),
         }
     }
 
@@ -87,11 +89,11 @@ impl<G: Generation> KvFeed<G> {
             collector: Arc::clone(&self.collector),
             registry: Arc::clone(&self.registry),
             objects: Arc::clone(&self.objects),
-            loads: self.loads.clone(),
+            loads: Arc::clone(&self.loads),
         });
         let mut told = HashSet::new();
         let mut removals = JoinSet::new();
-        let (mut waiting, mut running) = (Waiting::new(), HashSet::new());
+        let (mut waiting, mut running) = (Waiting::default(), HashSet::new());
         let mut changes = JoinSet::new();
         // Take events before the whole read so a worker laid during it is heard.
         let mut events = self.registry.subscribe_events();
@@ -99,12 +101,18 @@ impl<G: Generation> KvFeed<G> {
         let _ = self.objects.take_signals_reset();
         self.reconcile(&mut told, &mut removals, &mut waiting);
         loop {
-            for (engine, rows) in waiting.extract_if(|engine, _| running.insert(engine.clone())) {
-                let feed = Arc::clone(&feed);
-                changes.spawn(async move {
-                    feed.apply(rows).await;
-                    engine
-                });
+            for engine in mem::take(&mut waiting.ready) {
+                if running.contains(&engine) {
+                    continue;
+                }
+                if let Some(started) = waiting.changes.remove(&engine) {
+                    running.insert(engine.clone());
+                    let feed = Arc::clone(&feed);
+                    changes.spawn(async move {
+                        feed.apply(started).await;
+                        engine
+                    });
+                }
             }
             let event = tokio::select! {
                 _ = stop.wait_for(|stop| *stop) => break,
@@ -117,6 +125,7 @@ impl<G: Generation> KvFeed<G> {
                 Some(ended) = changes.join_next() => {
                     if let Some(engine) = reaped(ended) {
                         running.remove(&engine);
+                        waiting.ready.push(engine);
                     }
                     continue;
                 }
@@ -135,7 +144,7 @@ impl<G: Generation> KvFeed<G> {
                     },
                 ) => {
                     told.insert(worker.url().to_owned());
-                    note(&mut waiting, worker_id, worker, Ask::Told);
+                    self.note(&mut waiting, worker_id, worker, Ask::Told);
                 }
                 Ok(WorkerEvent::Removed { worker, .. }) => {
                     self.removed(worker.url(), &mut told, &mut removals);
@@ -158,6 +167,22 @@ impl<G: Generation> KvFeed<G> {
         self.collector.stop().await;
     }
 
+    /// Leaves out a worker that the registry no longer holds: its event may be read behind a pass over
+    /// the registry, whose change of the current worker must stay.
+    fn note(&self, waiting: &mut Waiting, id: WorkerId, worker: Arc<dyn Worker>, ask: Ask) {
+        if !self.registry.is_current_handle(&worker) {
+            return;
+        }
+        let engine = worker.base_url().to_owned();
+        let changes = waiting.changes.entry(engine.clone()).or_default();
+        let place = (worker.dp_rank(), worker.url().to_owned());
+        let ask = changes
+            .get(&place)
+            .map_or(ask, |before| before.ask.max(ask));
+        changes.insert(place, Change { id, worker, ask });
+        waiting.ready.push(engine);
+    }
+
     fn reconcile(
         &self,
         told: &mut HashSet<String>,
@@ -167,7 +192,7 @@ impl<G: Generation> KvFeed<G> {
         let mut present = HashSet::new();
         for (id, worker) in self.registry.get_all_with_ids() {
             present.insert(worker.url().to_owned());
-            note(waiting, id, worker, Ask::Told);
+            self.note(waiting, id, worker, Ask::Told);
         }
         for url in told.difference(&present) {
             self.leave(url, removals);
@@ -185,12 +210,12 @@ impl<G: Generation> KvFeed<G> {
                 } else {
                     Ask::Signals
                 };
-                note(waiting, id, worker, ask);
+                self.note(waiting, id, worker, ask);
             }
         }
     }
 
-    async fn apply(&self, changes: BTreeMap<(Option<usize>, String), Change>) {
+    async fn apply(&self, changes: Changes) {
         for Change { id, worker, ask } in changes.into_values() {
             if ask == Ask::Told || *worker.connection_mode() != ConnectionMode::Grpc {
                 self.tell(&id, &worker).await;
