@@ -3320,7 +3320,126 @@ impl NativeEncoder {
         parallel: bool,
         add_special_tokens: bool,
     ) -> Result<Vec<u32>, Fallback> {
+        if !parallel {
+            if let Some(merged) = &self.merged_fast {
+                debug_assert_eq!(self.normalizer, Normalizer::None);
+                return self.encode_units_merged_fast(model, merged, text, add_special_tokens);
+            }
+        }
         self.encode_units(model, text, parallel, true, add_special_tokens, true)
+    }
+
+    #[inline(always)]
+    fn enter_serial_read_back(&self, bytes: usize, cache: &mut PieceCache) -> Option<Inside<'_>> {
+        let (guard, others) = (bytes >= READ_BACK_MIN_BYTES).then(|| {
+            let others = self.inside.fetch_add(1, Ordering::Relaxed);
+            (Inside(&self.inside), others)
+        })?;
+        if others >= self.processors {
+            if cache.reads_back(Instant::now(), bytes) {
+                cache.packed.read_through();
+            }
+        } else {
+            // A long text run with a processor to spare: the next gap is not measured across it.
+            cache.last_long = None;
+        }
+        Some(guard)
+    }
+
+    #[inline(never)]
+    fn encode_units_merged_fast(
+        &self,
+        model: Option<&ModelWrapper>,
+        merged: &MergedFast,
+        text: &str,
+        framed: bool,
+    ) -> Result<Vec<u32>, Fallback> {
+        let words = text.len() >= WORD_SCAN_MIN_BYTES;
+        let (before, after): (&[u32], &[u32]) = if framed {
+            (&self.frame.before, &self.frame.after)
+        } else {
+            (&[], &[])
+        };
+        let mut ids = Vec::with_capacity(before.len() + text.len() / 3 + 8 + after.len());
+        ids.extend_from_slice(before);
+        let mut cache = self.piece_cache_for_text(text.len());
+        let _inside = self.enter_serial_read_back(text.len(), &mut cache);
+        self.encode_serial_merged_fast(model, merged, text, words, true, &mut ids, &mut cache)?;
+        ids.extend_from_slice(after);
+        Ok(ids)
+    }
+
+    #[inline(always)]
+    #[expect(clippy::too_many_arguments)]
+    fn encode_serial_merged_fast(
+        &self,
+        model: Option<&ModelWrapper>,
+        merged: &MergedFast,
+        text: &str,
+        words: bool,
+        at_start: bool,
+        ids: &mut Vec<u32>,
+        cache: &mut PieceCache,
+    ) -> Result<(), Fallback> {
+        let saved_len = ids.len();
+        let mut mapped = String::new();
+        let mut state = FastState::default();
+        let mut cursor = 0usize;
+        let mut at_first = true;
+        while let Some((range, index)) = merged.fast.next_match(text, &mut state) {
+            if range.start > cursor {
+                let marker = self
+                    .chars
+                    .as_ref()
+                    .is_some_and(|chars| chars.prepends(true, at_first && at_start));
+                let unit = Segment::Text(&text[cursor..range.start]);
+                if let Err(declined) =
+                    self.encode_unit(model, &unit, marker, words, &mut mapped, ids, cache)
+                {
+                    cache.waiting.clear();
+                    ids.truncate(saved_len);
+                    return Err(declined);
+                }
+            }
+            ids.push(merged.ids[index]);
+            at_first = false;
+            cursor = range.end;
+        }
+        if state.handed_over && cursor < text.len() {
+            // `FastAdded::next_match` ruled out every token start in `cursor..state.at`.
+            let mut tail = Units::new();
+            self.push_two_set_from(&text[cursor..], state.at - cursor, false, &mut tail);
+            let result = self.encode_serial(
+                model,
+                tail.as_slice(),
+                words,
+                at_first && at_start,
+                &mut mapped,
+                ids,
+                cache,
+            );
+            if result.is_err() {
+                cache.waiting.clear();
+                ids.truncate(saved_len);
+            }
+            return result;
+        }
+        if cursor < text.len() {
+            let marker = self
+                .chars
+                .as_ref()
+                .is_some_and(|chars| chars.prepends(true, at_first && at_start));
+            let unit = Segment::Text(&text[cursor..]);
+            if let Err(declined) =
+                self.encode_unit(model, &unit, marker, words, &mut mapped, ids, cache)
+            {
+                cache.waiting.clear();
+                ids.truncate(saved_len);
+                return Err(declined);
+            }
+        }
+        self.answer_rest(ids, cache);
+        Ok(())
     }
 
     fn encode_units(
@@ -3441,20 +3560,7 @@ impl NativeEncoder {
         let mut ids = Vec::with_capacity(before.len() + text.len() / 3 + 8 + after.len());
         ids.extend_from_slice(before);
         let mut cache = self.piece_cache_for_text(text.len());
-        let inside = (text.len() >= READ_BACK_MIN_BYTES).then(|| {
-            let others = self.inside.fetch_add(1, Ordering::Relaxed);
-            (Inside(&self.inside), others)
-        });
-        match &inside {
-            Some((_, others)) if *others >= self.processors => {
-                if cache.reads_back(Instant::now(), text.len()) {
-                    cache.packed.read_through();
-                }
-            }
-            // A long text run with a processor to spare: the next gap is not measured across it.
-            Some(_) => cache.last_long = None,
-            None => {}
-        }
+        let _inside = self.enter_serial_read_back(text.len(), &mut cache);
         let mut mapped = String::new();
         self.encode_serial(
             model,
