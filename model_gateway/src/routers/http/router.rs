@@ -1578,7 +1578,10 @@ impl Router {
                     if status.is_success() {
                         return answer;
                     }
-                    last_response = Some(answer);
+                    // Who refuses may hold the call, so no other worker's 404 replaces a refusal.
+                    if last_response.is_none() || status != StatusCode::NOT_FOUND {
+                        last_response = Some(answer);
+                    }
                 }
                 Err(e) => {
                     last_response = Some(e);
@@ -4904,9 +4907,14 @@ mod tests {
         let app = axum::Router::new().fallback(move |uri: Uri, headers: HeaderMap| {
             let recorder = Arc::clone(&recorder);
             async move {
-                let sent = headers.get(AUTHORIZATION);
-                let sent = sent.map_or("nothing", |value| value.to_str().unwrap());
-                recorder.lock().unwrap().push(format!("{uri}: {sent}"));
+                let sent = headers.get_all(AUTHORIZATION).iter();
+                let sent: Vec<_> = sent.map(|value| value.to_str().unwrap()).collect();
+                recorder.lock().unwrap().push(format!("{uri}: {sent:?}"));
+                if sent.is_empty() {
+                    return StatusCode::UNAUTHORIZED;
+                }
+                // The others say that they do not know the response after the refusal.
+                tokio::time::sleep(Duration::from_millis(100)).await;
                 StatusCode::NOT_FOUND
             }
         });
@@ -4944,15 +4952,15 @@ mod tests {
 
         for (headers, engine_gets) in [(Some(&caller), "caller-key"), (None, "engine-key")] {
             let response = router.cancel_response(headers, &tenant, "resp_1").await;
-            assert_eq!(response.status(), StatusCode::NOT_FOUND);
+            assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
             let mut sent = std::mem::take(&mut *seen.lock().unwrap());
             sent.sort();
             assert_eq!(
                 sent,
                 [
-                    format!("/engine/v1/responses/resp_1/cancel: Bearer {engine_gets}"),
-                    "/keyed/v1/responses/resp_1/cancel: Bearer provider-key".to_owned(),
-                    "/keyless/v1/responses/resp_1/cancel: nothing".to_owned(),
+                    format!("/engine/v1/responses/resp_1/cancel: [\"Bearer {engine_gets}\"]"),
+                    r#"/keyed/v1/responses/resp_1/cancel: ["Bearer provider-key"]"#.to_owned(),
+                    "/keyless/v1/responses/resp_1/cancel: []".to_owned(),
                 ]
             );
         }
