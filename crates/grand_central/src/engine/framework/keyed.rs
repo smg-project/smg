@@ -209,6 +209,9 @@ impl Engine {
         let mut steps = [(WorkerId(0), 0.0); MAX_TARGETS];
         let stands = Cell::new(false);
         let first_place = Cell::new(0);
+        // Copied out of `test`: a read through it after the row test holds a register across the
+        // test's call, and every row of the walk pays for that.
+        let planned = test.planned;
         let mut keep = |place: u32| {
             let behind = FIRST && !targets.is_empty();
             if behind && (!kept || stands.get()) {
@@ -220,7 +223,13 @@ impl Engine {
             if !test.keeps(&row) {
                 return false;
             }
-            stands.set(stands.get() | NotOverloaded.keep(facts, &row, cx));
+            if kept && !stands.get() {
+                if planned.has_capacity_limits() {
+                    vetoed::stands_under_limits(planned, facts, &row, cx, &stands);
+                } else {
+                    stands.set(NotOverloaded.keep(facts, &row, cx));
+                }
+            }
             if behind {
                 return true;
             }

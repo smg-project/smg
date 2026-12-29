@@ -10,6 +10,7 @@ use std::{
 use std::{
     sync::OnceLock,
     thread::{self, ThreadId},
+    time::Instant,
 };
 
 use parking_lot::Mutex;
@@ -17,7 +18,7 @@ use parking_lot::Mutex;
 use parking_lot::RwLock;
 
 #[cfg(feature = "controller")]
-use crate::service::elector::Take;
+use crate::service::elector::{Fence, Take};
 use crate::{
     engine::view::WorkerId,
     store::{Journal, MembershipChange, Position, WorkerRow, WorkerStatus},
@@ -242,6 +243,11 @@ struct Ring {
     reused: u64,
     #[cfg(feature = "controller")]
     retired: u64,
+    #[cfg(feature = "controller")]
+    fence: Option<Arc<Fence>>,
+    /// The thread in the membership door's turn, and whether the lease refused it a write there.
+    #[cfg(feature = "controller")]
+    writer: Option<(ThreadId, bool)>,
     leads: bool,
     alone: bool,
     /// The highest number taken under no term; later ones are past it ([`Ring::fresh`]) even after
@@ -279,6 +285,12 @@ impl Ring {
         self.head = at;
         self.first = at;
         self.unnamed = self.unnamed.max(first);
+    }
+
+    #[cfg(feature = "controller")]
+    fn lease_held(&self, term: u64) -> bool {
+        let open = |fence: &Arc<Fence>| fence.leader_term(Instant::now()) == Some(term);
+        self.fence.as_ref().is_none_or(open)
     }
 }
 
@@ -346,6 +358,10 @@ impl Log {
                 reused: 0,
                 #[cfg(feature = "controller")]
                 retired: 0,
+                #[cfg(feature = "controller")]
+                fence: None,
+                #[cfg(feature = "controller")]
+                writer: None,
                 leads: false,
                 alone: false,
                 unnamed: 0,
@@ -403,6 +419,11 @@ impl Log {
     }
 
     #[cfg(feature = "controller")]
+    pub(crate) fn fenced_by(&self, fence: Arc<Fence>) {
+        self.ring.lock().fence = Some(fence);
+    }
+
+    #[cfg(feature = "controller")]
     pub(crate) fn spending_through(&self) -> Option<u64> {
         self.ring.lock().watched.spending
     }
@@ -456,6 +477,18 @@ impl Log {
         } else {
             Err(NotLeading::Past(seen))
         }
+    }
+
+    #[cfg(feature = "controller")]
+    pub(crate) fn start_turn(&self) {
+        self.ring.lock().writer = Some((thread::current().id(), false));
+    }
+
+    #[cfg(feature = "controller")]
+    pub(crate) fn admits(&self, term: u64) -> bool {
+        let ring = self.ring.lock();
+        let refused = ring.writer.is_some_and(|(_, refused)| refused);
+        self.leads_in(&ring, term).is_ok() && ring.lease_held(term) && !refused
     }
 
     /// Whether a reader that another store's history left at `at` can continue here: the log holds
@@ -559,6 +592,17 @@ impl Log {
         );
         let mut ring = self.ring.lock();
         if under.is_some_and(|term| self.leads_in(&ring, term).is_err()) {
+            return false;
+        }
+        // Nothing sends a refused connect signal or a veto's end again: they ask the term alone.
+        #[cfg(feature = "controller")]
+        if under.is_some_and(|term| !ring.lease_held(term))
+            && !matches!(&event, Event::Status { from, to, .. }
+                if from == to || *to != WorkerStatus::Draining)
+        {
+            if let Some((writer, refused)) = &mut ring.writer {
+                *refused |= *writer == thread::current().id();
+            }
             return false;
         }
         let held = ring.adopting.take();

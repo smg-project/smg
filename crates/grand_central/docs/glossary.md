@@ -162,13 +162,13 @@ Every word here is one the crate's own pages use.
 
 ## Trying a change safely
 
-[A shadow profile](policy-spec.md#a-shadow-profile), [A canary profile](policy-spec.md#a-canary-profile) and [An audit](guarantees.md#an-audit) have the rules.
+[A compare profile](policy-spec.md#a-compare-profile), [A canary profile](policy-spec.md#a-canary-profile) and [An audit](guarantees.md#an-audit) have the rules.
 
 | Term | What it means | Not to be confused with |
 |---|---|---|
-| shadow | A second profile that decides next to the live one; its decision is only counted. | |
+| compare profile | A second profile that decides next to the live one; its decision is only counted. The design pages and the engine call it a shadow. | |
 | canary | A second profile that decides a share of a binding's requests; its decision serves the request. | |
-| audit | An apply in the mode `AUDIT`: the new spec serves no request, and its profiles run as shadows next to the running spec's bindings. | |
+| audit | An apply in the mode `AUDIT`: the new spec serves no request, and its profiles run as compare profiles next to the running spec's bindings. | |
 | digest | A `sha256:` digest of a spec's parsed content; an apply can name the current digest as a guard, in `expected_digest`. | |
 
 ## Holding requests

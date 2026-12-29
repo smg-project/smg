@@ -8,7 +8,7 @@ use ndarray::Array2;
 
 use super::qwen_vl_base::pixel_norm;
 use crate::{
-    buffer_pool,
+    buffer_pool::{self, PooledFrame},
     encoder_inputs::{
         EncoderDtype, EncoderInput, ModelSpecificValue, PixelNorm, PreprocessedEncoderInputs,
     },
@@ -435,7 +435,7 @@ impl MuseSparkVisionProcessor {
         let mut slot_count = 0usize;
         let mut original = (0u32, 0u32);
         let mut rows_per_group = 0;
-        let mut out: Vec<u8> = Vec::new();
+        let mut out = PooledFrame(Vec::new());
         let mut group: Vec<std::borrow::Cow<'a, [u8]>> = Vec::new();
         let mut written = 0;
         for (index, (width, height, data)) in frames.enumerate() {
@@ -445,12 +445,14 @@ impl MuseSparkVisionProcessor {
                     let first = settings.plan(height, width)?;
                     original = (width as u32, height as u32);
                     rows_per_group = first.grid_h.saturating_mul(first.grid_w);
-                    out = buffer_pool::try_take(
-                        groups
-                            .saturating_mul(rows_per_group)
-                            .saturating_mul(features),
-                    )
-                    .map_err(refused)?;
+                    out = PooledFrame(
+                        buffer_pool::try_take(
+                            groups
+                                .saturating_mul(rows_per_group)
+                                .saturating_mul(features),
+                        )
+                        .map_err(refused)?,
+                    );
                     if do_resize && !uniform_sizes {
                         return Err(TransformError::InconsistentShapes);
                     }
@@ -499,7 +501,7 @@ impl MuseSparkVisionProcessor {
                     group.iter().map(AsRef::as_ref).collect()
                 };
                 let slice =
-                    &mut out[written * rows_per_group * features..][..rows_per_group * features];
+                    &mut out.0[written * rows_per_group * features..][..rows_per_group * features];
                 patchify_group(&refs, plan, settings, slice);
                 written += 1;
                 slot_count = 0;
@@ -508,11 +510,12 @@ impl MuseSparkVisionProcessor {
         }
         let plan = plan.ok_or(TransformError::EmptyBatch)?;
         let num_rows = groups * rows_per_group;
-        let encoder_input = Array2::from_shape_vec((num_rows, features), out).map_err(|error| {
-            TransformError::ShapeError(format!(
-                "Muse Spark video encoder_input [{num_rows}, {features}]: {error}"
-            ))
-        })?;
+        let encoder_input =
+            Array2::from_shape_vec((num_rows, features), out.take()).map_err(|error| {
+                TransformError::ShapeError(format!(
+                    "Muse Spark video encoder_input [{num_rows}, {features}]: {error}"
+                ))
+            })?;
         Ok(PreprocessedEncoderInputs::new(
             EncoderInput::bytes(encoder_input, self.norm),
             vec![groups * plan.tokens],
@@ -530,6 +533,128 @@ impl MuseSparkVisionProcessor {
             "patches_per_video",
             ModelSpecificValue::int_1d(vec![num_rows as i64]),
         ))
+    }
+
+    fn plan_images(&self, images: &[&DynamicImage]) -> Result<Vec<ResizePlan>, TransformError> {
+        TransformError::if_empty(images)?;
+        let mut plans = Vec::with_capacity(images.len());
+        for image in images {
+            plans.push(
+                self.image
+                    .plan(image.height() as usize, image.width() as usize)?,
+            );
+        }
+        Ok(plans)
+    }
+
+    /// `plans` holds one plan per image, in order; each image is written whole by its own plan.
+    fn preprocess_with_plans(
+        &self,
+        images: &[&DynamicImage],
+        plans: &[ResizePlan],
+    ) -> Result<PreprocessedEncoderInputs, TransformError> {
+        debug_assert_eq!(
+            plans.len(),
+            images.len(),
+            "Muse Spark plans ({}) must match images ({})",
+            plans.len(),
+            images.len(),
+        );
+        let settings = self.image;
+        let do_resize = self.do_resize;
+        let features = settings.patch_features();
+        let plans = &plans[..plans.len().min(images.len())];
+        let total_rows = plans.iter().fold(0usize, |rows, plan| {
+            rows.saturating_add(plan.grid_h.saturating_mul(plan.grid_w))
+        });
+        let mut out = PooledFrame(
+            buffer_pool::try_take(total_rows.saturating_mul(features)).map_err(refused)?,
+        );
+        let mut tokens = Vec::with_capacity(plans.len());
+        let mut sizes = Vec::with_capacity(plans.len());
+        let mut grids = Vec::with_capacity(plans.len() * 3);
+        let mut rows = Vec::with_capacity(plans.len());
+        let mut written = 0;
+        #[derive(Default)]
+        struct RunScratch {
+            shared: Option<ClipBicubic>,
+            resize_scratch: ClipResizeScratch,
+            reuse_buf: Vec<u8>,
+        }
+        impl RunScratch {
+            fn clear(&mut self) {
+                *self = Self::default();
+            }
+        }
+        let mut run = RunScratch::default();
+        for (idx, (image, plan)) in images.iter().zip(plans).enumerate() {
+            let (width, height, data) = pil_rgb_bytes(image);
+            let source = (width as u32, height as u32);
+            let target = (plan.width as u32, plan.height as u32);
+            let next_same = images
+                .get(idx + 1)
+                .is_some_and(|next| (next.width(), next.height()) == source)
+                && plans.get(idx + 1) == Some(plan);
+            if do_resize && run.shared.is_none() && next_same {
+                run.shared = ClipBicubic::torch_aa_lanczos(2, source, target);
+            }
+            let item_rows = plan.grid_h * plan.grid_w;
+            let dst = &mut out.0[written * features..][..item_rows * features];
+            let reused = match run.shared.as_ref() {
+                Some(kernels) => {
+                    if run.reuse_buf.len() != frame_byte_len(*plan)? {
+                        run.reuse_buf = frame_buffer(*plan)?;
+                    }
+                    let resized = run.resize_scratch.resize_into(
+                        kernels,
+                        source.0,
+                        source.1,
+                        &data,
+                        &mut run.reuse_buf,
+                    );
+                    debug_assert!(resized, "a run's kernel takes every image of the run");
+                    resized
+                }
+                None => false,
+            };
+            if reused {
+                patchify_group(&[&run.reuse_buf], *plan, settings, dst);
+                if !next_same {
+                    run.clear();
+                }
+            } else {
+                if run.shared.is_some() {
+                    run.clear();
+                }
+                let frame = resized_frame(data, width, height, *plan, do_resize)?;
+                patchify_group(&[&frame.data], *plan, settings, dst);
+            }
+            written += item_rows;
+            tokens.push(plan.tokens);
+            sizes.push((width as u32, height as u32));
+            grids.extend([1, plan.grid_h as i64, plan.grid_w as i64]);
+            rows.push(item_rows as i64);
+        }
+        debug_assert_eq!(
+            written, total_rows,
+            "Muse Spark written rows ({written}) must match planned rows ({total_rows})",
+        );
+        let encoder_input =
+            Array2::from_shape_vec((total_rows, features), out.take()).map_err(|error| {
+                TransformError::ShapeError(format!(
+                    "Muse Spark image encoder_input [{total_rows}, {features}]: {error}"
+                ))
+            })?;
+        Ok(PreprocessedEncoderInputs::new(
+            EncoderInput::bytes(encoder_input, self.norm),
+            tokens,
+            sizes,
+        )
+        .with_extra(
+            "image_grid_thw",
+            ModelSpecificValue::int_2d(grids, plans.len(), 3),
+        )
+        .with_extra("patches_per_image", ModelSpecificValue::int_1d(rows)))
     }
 }
 
@@ -590,101 +715,8 @@ impl VisionPreProcessor for MuseSparkVisionProcessor {
         &self,
         images: &[&DynamicImage],
     ) -> Result<PreprocessedEncoderInputs, TransformError> {
-        TransformError::if_empty(images)?;
-        let settings = self.image;
-        let do_resize = self.do_resize;
-        let features = settings.patch_features();
-        let mut plans = Vec::with_capacity(images.len());
-        let mut total_rows = 0usize;
-        for image in images {
-            let (width, height) = (image.width() as usize, image.height() as usize);
-            let plan = settings.plan(height, width)?;
-            total_rows = total_rows.saturating_add(plan.grid_h.saturating_mul(plan.grid_w));
-            plans.push(plan);
-        }
-        let mut out =
-            buffer_pool::try_take(total_rows.saturating_mul(features)).map_err(refused)?;
-        let mut tokens = Vec::with_capacity(images.len());
-        let mut sizes = Vec::with_capacity(images.len());
-        let mut grids = Vec::with_capacity(images.len() * 3);
-        let mut rows = Vec::with_capacity(images.len());
-        let mut written = 0;
-        #[derive(Default)]
-        struct RunScratch {
-            shared: Option<ClipBicubic>,
-            resize_scratch: ClipResizeScratch,
-            reuse_buf: Vec<u8>,
-        }
-        impl RunScratch {
-            fn clear(&mut self) {
-                *self = Self::default();
-            }
-        }
-        let mut run = RunScratch::default();
-        for (idx, (image, plan)) in images.iter().zip(&plans).enumerate() {
-            let (width, height, data) = pil_rgb_bytes(image);
-            let source = (width as u32, height as u32);
-            let target = (plan.width as u32, plan.height as u32);
-            // `settings.plan` is pure in `(height, width)`, so equal sources give equal targets.
-            let next_same = images
-                .get(idx + 1)
-                .is_some_and(|next| (next.width(), next.height()) == source);
-            if do_resize && run.shared.is_none() && next_same {
-                run.shared = ClipBicubic::torch_aa_lanczos(2, source, target);
-            }
-            let item_rows = plan.grid_h * plan.grid_w;
-            let dst = &mut out[written * features..][..item_rows * features];
-            let reused = match run.shared.as_ref() {
-                Some(kernels) => {
-                    if run.reuse_buf.len() != frame_byte_len(*plan)? {
-                        run.reuse_buf = frame_buffer(*plan)?;
-                    }
-                    let resized = run.resize_scratch.resize_into(
-                        kernels,
-                        source.0,
-                        source.1,
-                        &data,
-                        &mut run.reuse_buf,
-                    );
-                    debug_assert!(resized, "a run's kernel takes every image of the run");
-                    resized
-                }
-                None => false,
-            };
-            if reused {
-                patchify_group(&[&run.reuse_buf], *plan, settings, dst);
-                if !next_same {
-                    run.clear();
-                }
-            } else {
-                if run.shared.is_some() {
-                    run.clear();
-                }
-                let frame = resized_frame(data, width, height, *plan, do_resize)?;
-                patchify_group(&[&frame.data], *plan, settings, dst);
-            }
-            written += item_rows;
-            tokens.push(plan.tokens);
-            sizes.push((width as u32, height as u32));
-            grids.extend([1, plan.grid_h as i64, plan.grid_w as i64]);
-            rows.push(item_rows as i64);
-        }
-        let encoder_input =
-            Array2::from_shape_vec((total_rows, features), out).map_err(|error| {
-                TransformError::ShapeError(format!(
-                    "Muse Spark image encoder_input [{total_rows}, {features}]: {error}"
-                ))
-            })?;
-        Ok(PreprocessedEncoderInputs::new(
-            EncoderInput::bytes(encoder_input, self.norm),
-            tokens,
-            sizes,
-        )
-        .with_extra(
-            "image_grid_thw",
-            ModelSpecificValue::int_2d(grids, images.len(), 3),
-        )
-        .with_extra("patches_per_image", ModelSpecificValue::int_1d(rows)))
+        let plans = self.plan_images(images)?;
+        self.preprocess_with_plans(images, &plans)
     }
 
     fn preprocess_video(
@@ -1878,5 +1910,216 @@ mod tests {
                 &clip,
             ),
         );
+    }
+    #[test]
+    fn preprocess_mid_batch_error_recycles_pooled_output_once() {
+        static ERR_POOL: buffer_pool::BufferPool = buffer_pool::BufferPool::new();
+        let cfg = PreProcessorConfig::from_json(
+            r#"{"do_resize":false,"patch_size":14,"merge_size":2,"temporal_patch_size":2}"#,
+        )
+        .unwrap();
+        let proc = MuseSparkVisionProcessor::from_preprocessor_config(&cfg);
+        let aligned = DynamicImage::ImageRgb8(RgbImage::from_fn(308, 308, |x, y| {
+            Rgb([x as u8, y as u8, (x ^ y) as u8])
+        }));
+        let unaligned = DynamicImage::ImageRgb8(RgbImage::from_fn(315, 300, |x, y| {
+            Rgb([x as u8, y as u8, (x ^ y) as u8])
+        }));
+        let plans = proc.plan_images(&[&aligned, &unaligned]).unwrap();
+        let total_rows: usize = plans.iter().map(|plan| plan.grid_h * plan.grid_w).sum();
+        let out_bytes = total_rows * proc.image.patch_features();
+        let expected_cap = buffer_pool::allocation_capacity(out_bytes);
+        assert_eq!(plans.len(), 2);
+
+        buffer_pool::with_pool(&ERR_POOL, || {
+            let _ = ERR_POOL.trim_if_quiet();
+            let _ = ERR_POOL.trim_if_quiet();
+            assert_eq!(ERR_POOL.held(), 0);
+
+            let err = proc.preprocess(&[&aligned, &unaligned]).unwrap_err();
+            assert!(
+                matches!(err, TransformError::ShapeError(_)),
+                "second unaligned image with do_resize=false must fail after output take, got {err:?}"
+            );
+            assert_eq!(
+                ERR_POOL.held(),
+                expected_cap,
+                "mid-batch error must recycle pooled U8 output exactly once"
+            );
+
+            let _ = ERR_POOL.trim_if_quiet();
+            let _ = ERR_POOL.trim_if_quiet();
+            assert_eq!(ERR_POOL.trim_if_quiet(), 0);
+            assert_eq!(ERR_POOL.held(), 0);
+        });
+    }
+
+    #[test]
+    fn preprocess_video_error_after_take_recycles_pooled_output_once() {
+        static VIDEO_ERR_POOL: buffer_pool::BufferPool = buffer_pool::BufferPool::new();
+        let aligned = DynamicImage::ImageRgb8(RgbImage::from_fn(308, 308, |x, y| {
+            Rgb([x as u8, y as u8, (x ^ y) as u8])
+        }));
+        let wider = DynamicImage::ImageRgb8(RgbImage::from_fn(336, 308, |x, y| {
+            Rgb([x as u8, y as u8, (x ^ y) as u8])
+        }));
+        let unaligned = DynamicImage::ImageRgb8(RgbImage::from_fn(315, 300, |x, y| {
+            Rgb([x as u8, y as u8, (x ^ y) as u8])
+        }));
+
+        let resize_proc = MuseSparkVisionProcessor::new();
+        let plan_a = resize_proc.video.plan(308, 308).unwrap();
+        let cap_a = buffer_pool::allocation_capacity(
+            plan_a.grid_h * plan_a.grid_w * resize_proc.video.patch_features(),
+        );
+        assert!(cap_a >= buffer_pool::SMALLEST);
+
+        let no_resize_cfg = PreProcessorConfig::from_json(
+            r#"{"do_resize":false,"patch_size":14,"merge_size":2,"temporal_patch_size":2,"max_video_frame_tokens":4096}"#,
+        )
+        .unwrap();
+        let no_resize_proc = MuseSparkVisionProcessor::from_preprocessor_config(&no_resize_cfg);
+        let plan_u = no_resize_proc.video.plan(300, 315).unwrap();
+        let cap_u = buffer_pool::allocation_capacity(
+            plan_u.grid_h * plan_u.grid_w * no_resize_proc.video.patch_features(),
+        );
+        assert!(cap_u >= buffer_pool::SMALLEST);
+
+        buffer_pool::with_pool(&VIDEO_ERR_POOL, || {
+            let _ = VIDEO_ERR_POOL.trim_if_quiet() + VIDEO_ERR_POOL.trim_if_quiet();
+            assert_eq!(VIDEO_ERR_POOL.held(), 0);
+
+            let err = resize_proc
+                .preprocess_video(
+                    &[aligned.clone(), wider.clone()],
+                    &VideoClipOptions::sampled_at(2.0),
+                )
+                .unwrap_err();
+            assert!(
+                matches!(err, TransformError::InconsistentShapes),
+                "mismatched video frames must return InconsistentShapes, got {err:?}"
+            );
+            assert_eq!(
+                VIDEO_ERR_POOL.held(),
+                cap_a,
+                "video InconsistentShapes error must recycle pooled output once"
+            );
+
+            let _ = VIDEO_ERR_POOL.trim_if_quiet() + VIDEO_ERR_POOL.trim_if_quiet();
+            assert_eq!(VIDEO_ERR_POOL.held(), 0);
+
+            let err = no_resize_proc
+                .preprocess_video(
+                    &[unaligned.clone(), unaligned.clone()],
+                    &VideoClipOptions::sampled_at(2.0),
+                )
+                .unwrap_err();
+            assert!(
+                matches!(err, TransformError::ShapeError(_)),
+                "unaligned video frames with do_resize=false must return ShapeError, got {err:?}"
+            );
+            assert_eq!(
+                VIDEO_ERR_POOL.held(),
+                cap_u,
+                "video resize error must recycle pooled output once"
+            );
+
+            let _ = VIDEO_ERR_POOL.trim_if_quiet() + VIDEO_ERR_POOL.trim_if_quiet();
+            assert_eq!(VIDEO_ERR_POOL.trim_if_quiet(), 0);
+            assert_eq!(VIDEO_ERR_POOL.held(), 0);
+        });
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "Muse Spark plans")]
+    fn preprocess_with_plans_rejects_fewer_plans_than_images() {
+        let proc = MuseSparkVisionProcessor::new();
+        let img_a = DynamicImage::ImageRgb8(RgbImage::from_fn(28, 28, |_, _| Rgb([1, 2, 3])));
+        let img_b = DynamicImage::ImageRgb8(RgbImage::from_fn(56, 28, |_, _| Rgb([4, 5, 6])));
+        let plans = proc.plan_images(&[&img_a, &img_b]).unwrap();
+        let _ = proc.preprocess_with_plans(&[&img_a, &img_b], &plans[..1]);
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "Muse Spark plans")]
+    fn preprocess_with_plans_rejects_more_plans_than_images() {
+        let proc = MuseSparkVisionProcessor::new();
+        let img_a = DynamicImage::ImageRgb8(RgbImage::from_fn(28, 28, |_, _| Rgb([1, 2, 3])));
+        let img_b = DynamicImage::ImageRgb8(RgbImage::from_fn(56, 28, |_, _| Rgb([4, 5, 6])));
+        let plans = proc.plan_images(&[&img_a, &img_b]).unwrap();
+        let _ = proc.preprocess_with_plans(&[&img_a], &plans);
+    }
+
+    #[test]
+    fn preprocess_with_plans_writes_each_equal_sized_image_with_its_own_plan() {
+        static DIFF_PLAN_POOL: buffer_pool::BufferPool = buffer_pool::BufferPool::new();
+        let proc = MuseSparkVisionProcessor::new();
+        let compact_cfg = PreProcessorConfig::from_json(r#"{"max_image_tokens":64}"#).unwrap();
+        let compact = MuseSparkVisionProcessor::from_preprocessor_config(&compact_cfg);
+        let img_a = DynamicImage::ImageRgb8(RgbImage::from_fn(640, 480, |x, y| {
+            Rgb([(10 + (x % 20)) as u8, (20 + (y % 20)) as u8, 30])
+        }));
+        let img_b = DynamicImage::ImageRgb8(RgbImage::from_fn(640, 480, |x, y| {
+            Rgb([(40 + (x % 20)) as u8, (50 + (y % 20)) as u8, 60])
+        }));
+        let plan_large = proc.image.plan(480, 640).unwrap();
+        let plan_small = compact.image.plan(480, 640).unwrap();
+        assert_ne!(plan_large, plan_small);
+        let plan_transposed = proc.image.plan(640, 480).unwrap();
+        assert_eq!(
+            (plan_transposed.width, plan_transposed.height),
+            (plan_large.height, plan_large.width)
+        );
+        let features = proc.image.patch_features();
+
+        for (imgs, plans) in [
+            ([&img_a, &img_b], [plan_small, plan_large]),
+            ([&img_a, &img_b], [plan_large, plan_small]),
+            ([&img_a, &img_b], [plan_large, plan_transposed]),
+        ] {
+            let first_bytes = plans[0].grid_h * plans[0].grid_w * features;
+            let total_bytes = first_bytes + plans[1].grid_h * plans[1].grid_w * features;
+            let cap = buffer_pool::allocation_capacity(total_bytes);
+            assert!(cap >= buffer_pool::SMALLEST);
+            let single_0 = proc
+                .preprocess_with_plans(&[imgs[0]], &[plans[0]])
+                .unwrap()
+                .encoder_input
+                .into_bytes_as(EncoderDtype::Uint8)
+                .unwrap();
+            let single_1 = proc
+                .preprocess_with_plans(&[imgs[1]], &[plans[1]])
+                .unwrap()
+                .encoder_input
+                .into_bytes_as(EncoderDtype::Uint8)
+                .unwrap();
+
+            buffer_pool::with_pool(&DIFF_PLAN_POOL, || {
+                let _ = DIFF_PLAN_POOL.trim_if_quiet() + DIFF_PLAN_POOL.trim_if_quiet();
+                let mut poisoned = Vec::with_capacity(cap);
+                poisoned.resize(cap, 0xA5);
+                let poisoned_ptr = poisoned.as_ptr() as usize;
+                buffer_pool::recycle(poisoned);
+                assert_eq!(DIFF_PLAN_POOL.held(), cap);
+
+                let out = proc
+                    .preprocess_with_plans(&imgs, &plans)
+                    .unwrap()
+                    .encoder_input
+                    .into_bytes_as(EncoderDtype::Uint8)
+                    .unwrap();
+                assert_eq!(DIFF_PLAN_POOL.held(), 0);
+                assert_eq!(out.as_ptr() as usize, poisoned_ptr);
+                assert!(out.iter().all(|&b| b != 0xA5));
+                assert_eq!(out.len(), total_bytes);
+                assert_eq!(&out[..first_bytes], single_0.as_slice());
+                assert_eq!(&out[first_bytes..], single_1.as_slice());
+                drop(out);
+                let _ = DIFF_PLAN_POOL.trim_if_quiet() + DIFF_PLAN_POOL.trim_if_quiet();
+                assert_eq!(DIFF_PLAN_POOL.held(), 0);
+            });
+        }
     }
 }

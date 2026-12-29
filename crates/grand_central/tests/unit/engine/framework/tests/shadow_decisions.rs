@@ -245,7 +245,7 @@ fn shadow_sampling_draws_from_the_seed_and_leaves_the_live_draw_alone() {
     let mut document = PolicySpec::preset("random").expect("a preset");
     let profile = document.profiles["random"].clone();
     document.profiles.insert("second".into(), profile);
-    document.bindings[0].shadow = Some(spec::ShadowSpec::Profile("second".into()));
+    document.bindings[0].compare = Some(spec::ShadowSpec::Profile("second".into()));
     let engine = document.validate().expect("a shadow binding");
     let control = document.validate().expect("the same binding");
     let rows: Vec<_> = (0..23).map(|row| candidate(row, row)).collect();

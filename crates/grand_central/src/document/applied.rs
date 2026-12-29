@@ -154,7 +154,7 @@ impl AppliedSpec {
             && document
                 .bindings
                 .iter()
-                .all(|binding| binding.shadow.is_none());
+                .all(|binding| binding.compare.is_none());
         let no_block = depth.read == HashDepth::Unread && !engine.needs().affinity;
         Self {
             engine,
@@ -589,6 +589,9 @@ impl AppliedSpec {
     pub(crate) fn hold_under(&mut self, number: u64, base: u64) {
         self.held_under = number;
         self.held_base = base;
+        if let Some(admitted) = self.engine.admitted() {
+            admitted.held_under(base);
+        }
     }
 
     #[cfg(feature = "in-process")]
@@ -682,12 +685,25 @@ fn limits_tokens(document: &PolicySpec) -> bool {
 }
 
 fn reads_output_limit(doc: &PolicySpec) -> bool {
-    use super::spec::AdmissionLoadLimit as Lim;
+    use super::spec::{AdmissionLoadLimit as Lim, FilterSpec, FilterStage};
     let out = Lim::REQUEST_MAX_OUTPUT_TOKENS;
     let has = |l: &Lim| l.metrics.iter().any(|m| m.name == out);
     doc.admissions
         .iter()
         .any(|(n, a)| doc.names_admission(n) && a.load_limits.values().flatten().any(has))
+        || {
+            let has = |l: &super::spec::CapacityLimit| l.metrics.iter().any(|m| m.name == out);
+            let limits = |f: &FilterSpec| match f {
+                FilterSpec::Params(FilterStage::HasCapacity(c)) => c.limits.iter().any(has),
+                _ => false,
+            };
+            // The bindings' reach allocates: it is read only where a profile states such a limit.
+            let mut reached = None;
+            doc.profiles.iter().any(|(n, p)| {
+                p.filter.iter().any(limits)
+                    && reached.get_or_insert_with(|| doc.reached_profiles())(n)
+            })
+        }
 }
 
 /// Exclude the `epd` encode side even for shadows and canaries. Its ring places
@@ -704,7 +720,7 @@ fn keyed_profiles(binding: &BindingSpec) -> Vec<&str> {
             .chain(named.sides().filter_map(keyed))
     }
     let mut names: Vec<&str> = binding.profile.iter().flat_map(keyed_of).collect();
-    match &binding.shadow {
+    match &binding.compare {
         Some(ShadowSpec::Profile(name)) => names.push(name),
         Some(ShadowSpec::Sides(sides)) => {
             let sides = sides

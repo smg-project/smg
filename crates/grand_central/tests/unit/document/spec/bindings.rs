@@ -133,15 +133,15 @@ fn the_binding_rules_are_checked_in_shape_then_by_the_build() {
             }),
         })
     );
-    let mut both = spec_with_binding(&format!(r#"{{"profile":"p","shadow":"r",{canary}}}"#));
+    let mut both = spec_with_binding(&format!(r#"{{"profile":"p","compare":"r",{canary}}}"#));
     let third = both.profiles["q"].clone();
     both.profiles.insert("r".into(), third);
     assert_eq!(both.validate().err(), None);
-    let same = spec_with_binding(&format!(r#"{{"profile":"p","shadow":"q",{canary}}}"#));
+    let same = spec_with_binding(&format!(r#"{{"profile":"p","compare":"q",{canary}}}"#));
     assert_eq!(
         same.validate().err(),
         Some(SpecError::BadField {
-            path: "bindings[0].shadow".into(),
+            path: "bindings[0].compare".into(),
             value: "q".into(),
             reason: "a profile unused by live decisions",
         })
@@ -154,7 +154,7 @@ fn the_binding_rules_are_checked_in_shape_then_by_the_build() {
         Some(SpecError::BadField {
             path: "bindings[0].canary.percent".into(),
             value: "100".into(),
-            reason: "under 100 beside a shadow: the canary would decide every request and the shadow none",
+            reason: "under 100 beside `compare`: the canary would decide every request and the compare profile none",
         })
     );
     let alone = r#"{"profile":"p","canary":{"profile":"q","percent":100}}"#;
@@ -770,7 +770,7 @@ fn an_overload_block_that_is_on_needs_the_filter_in_each_profile_a_request_can_b
         refused("canary: { profile: spare, percent: 5 }"),
         Some(lacking(0, "spare"))
     );
-    assert_eq!(refused("shadow: spare"), None);
+    assert_eq!(refused("compare: spare"), None);
     assert_eq!(refused("override: locked"), None);
     // The stock catalog takes no profile name: that refusal comes first.
     assert!(matches!(
@@ -818,7 +818,7 @@ fn of_two_bindings_that_lack_the_filter_the_first_is_named() {
 fn under_override_allowed_a_profile_needs_the_filter_where_the_binding_can_name_it() {
     let naming = StageRegistry::builtin().naming_profiles();
     let on = "overload: { shed_when_all_vetoed: true }, override: allowed";
-    let single = format!("{{ profile: chat, {on}, shadow: spare }}");
+    let single = format!("{{ profile: chat, {on}, compare: spare }}");
     let extra = format!("{CHAT_AND_SPARE}  extra:\n    pick: random\n");
     let pair = format!(
         "{{ plan: pd-pair, profile: {{ prefill: chat, decode: chat }}, sessions: sticky, {on} }}"
@@ -882,7 +882,7 @@ fn the_names_a_binding_can_take_are_asked_of_the_submitted_document_once() {
         format!("{CHAT_AND_SPARE}  extra:\n    filter: [not-overloaded]\n    pick: random\n");
     let shadowed = yaml(
         "",
-        &format!("{{ profile: chat, {on}, shadow: spare }}"),
+        &format!("{{ profile: chat, {on}, compare: spare }}"),
         &extra,
     );
     let pair = yaml(

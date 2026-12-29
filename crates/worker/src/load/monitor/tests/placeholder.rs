@@ -1611,3 +1611,127 @@ async fn overlap_table_clears_on_demotion_withdrawal_and_clear() {
     monitor.load_state.clear();
     assert!(monitor.load_snapshot().overlap_table().get(slot).is_none());
 }
+
+#[tokio::test]
+async fn only_an_estimate_of_a_rank_stated_alone_says_when_it_was_observed() {
+    let (registry, monitor) = build_monitor();
+    let estimate = |ranks| common::EngineLoad {
+        waiting_uncached_tokens: Some(4_000),
+        dp_rank_count: Some(0),
+        dp_rank_mask: ranks,
+        ..Default::default()
+    };
+    let reported = common::EngineLoad {
+        dp_rank_count: Some(1),
+        ..estimate(Some(0b1))
+    };
+    let counted = common::EngineLoad {
+        waiting_requests: 1,
+        ..estimate(Some(0b1))
+    };
+    let (one, two) = (Some(0b1), Some(0b11));
+    let grpc = ConnectionMode::Grpc;
+    let margin = PUSHED_ONE_WAY_MARGIN.as_millis() as u8;
+    // Mode, pinned rank and size, pushed ranks, and the lead that the row states.
+    type Case = (
+        ConnectionMode,
+        Option<(usize, usize)>,
+        Vec<(i32, common::EngineLoad)>,
+        u8,
+    );
+    let cases: [Case; 12] = [
+        (grpc, None, vec![(0, estimate(one))], margin),
+        (grpc, None, vec![(3, estimate(Some(0b1000)))], margin),
+        (grpc, None, vec![(0, estimate(two))], 0),
+        (grpc, None, vec![(0, estimate(None))], 0),
+        (grpc, None, vec![(1, estimate(one))], 0),
+        (grpc, None, vec![(0, reported)], 0),
+        (grpc, None, vec![(0, counted)], 0),
+        (
+            grpc,
+            None,
+            vec![(0, estimate(None)), (1, estimate(Some(0b10)))],
+            margin,
+        ),
+        (grpc, None, vec![(0, estimate(one)), (0, estimate(two))], 0),
+        (grpc, Some((0, 1)), vec![(0, estimate(one))], margin),
+        (grpc, Some((1, 2)), vec![(1, estimate(two))], 0),
+        (ConnectionMode::Zmq, None, vec![(0, estimate(one))], 0),
+    ];
+    let t0 = Instant::now();
+    for (i, (mode, pinned, pushes, lead)) in cases.into_iter().enumerate() {
+        let url = format!("grpc://lone-{i}.invalid:50051");
+        let mut builder = BasicWorkerBuilder::new(url)
+            .worker_type(WorkerType::Regular)
+            .connection_mode(mode)
+            .health_config(no_health_check());
+        if let Some((rank, size)) = pinned {
+            builder = builder.dp_config(rank, size);
+        }
+        let worker: Arc<dyn Worker> = Arc::new(builder.build());
+        registry.register(Arc::clone(&worker)).expect("register");
+        for (at, (rank, record)) in (0..).zip(&pushes) {
+            let received = t0 + Duration::from_millis(at);
+            monitor.apply_pushed_load(&worker, *rank, record, received);
+        }
+        monitor.flush_pushed();
+        let stated = || {
+            let snap = monitor.load_snapshot();
+            let row = snap.scored_row_for(worker.as_ref()).copied();
+            let summary = row.expect("a scored row").summary;
+            (
+                summary.waiting_uncached_tokens,
+                summary.lone_estimate_lead_ms,
+            )
+        };
+        assert_eq!(stated(), (4_000, lead), "case {i}: {pushes:?}");
+
+        // A push behind a poll's ask, which the poll's answer publishes.
+        if pushes.len() == 1 && mode == ConnectionMode::Grpc {
+            let (dp_rank, record) = &pushes[0];
+            let next = common::EngineLoad {
+                waiting_uncached_tokens: Some(5_000),
+                ..record.clone()
+            };
+            let asked = t0 + Duration::from_millis(5);
+            monitor.apply_pushed_load(&worker, *dp_rank, &next, asked + Duration::from_millis(5));
+            let answer = WorkerLoadResponse {
+                dp_rank_count: 1,
+                loads: vec![SchedulerLoadSnapshot {
+                    dp_rank: *dp_rank,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            };
+            publish_poll_at(&monitor, &worker, asked, answer);
+            assert_eq!(stated(), (5_000, lead), "case {i}, by a poll");
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_estimate_of_no_waiting_tokens_does_not_say_when_it_was_observed() {
+    let (registry, monitor) = build_monitor();
+    let worker = worker_with_mode(
+        "grpc://lone-empty.invalid:50051",
+        "llama-3",
+        ConnectionMode::Grpc,
+    );
+    registry.register(Arc::clone(&worker)).expect("register");
+    let t0 = Instant::now();
+    let leads = [Some(1), Some(0), Some(1), None].map(|waiting_uncached_tokens| {
+        let record = common::EngineLoad {
+            waiting_uncached_tokens,
+            dp_rank_count: Some(0),
+            dp_rank_mask: Some(0b1),
+            ..Default::default()
+        };
+        monitor.apply_pushed_load(&worker, 0, &record, t0);
+        monitor.flush_pushed();
+        let snap = monitor.load_snapshot();
+        let row = snap.scored_row_for(worker.as_ref()).expect("a scored row");
+        row.summary.lone_estimate_lead_ms
+    });
+    let margin = PUSHED_ONE_WAY_MARGIN.as_millis() as u8;
+    assert_eq!(leads, [margin, 0, margin, 0]);
+}

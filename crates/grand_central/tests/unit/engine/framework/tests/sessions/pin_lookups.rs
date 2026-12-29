@@ -434,7 +434,7 @@ fn a_full_path_session_pin_lookup_does_not_grow_with_pool_size() {
         let twin = document.profiles["round_robin"].clone();
         document.profiles.insert("twin".into(), twin);
         document.bindings[0].profile = Some(spec::ProfileNames::One("round_robin".into()));
-        document.bindings[0].shadow = Some(spec::ShadowSpec::Profile("twin".into()));
+        document.bindings[0].compare = Some(spec::ShadowSpec::Profile("twin".into()));
         let rule = document.sessions.get_mut("manual").expect("manual rule");
         rule.assignment = Assignment::Delegate;
         let spec = AppliedSpec::validate(&document).expect("valid spec");

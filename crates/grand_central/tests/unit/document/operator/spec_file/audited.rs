@@ -17,7 +17,7 @@ profiles:
     pick: random
 bindings:
   - profile: default
-    shadow: audit/default
+    compare: audit/default
 ";
 
 fn audited_event() -> proto::GenerationEvent {

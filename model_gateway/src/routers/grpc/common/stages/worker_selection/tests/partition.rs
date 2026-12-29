@@ -492,6 +492,7 @@ async fn decode_asked_again(partition: CachePartitionDemand) -> Option<String> {
         language_model_reads_grids: true,
         cache_partition: partition,
         runtime_pin: None,
+        compiled_reading: false,
     };
     let ledger = AttemptLedger::default();
     let request = RequestAgain {

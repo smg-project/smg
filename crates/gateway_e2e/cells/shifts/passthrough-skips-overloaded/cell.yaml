@@ -46,18 +46,18 @@ expect:
       name: smg_worker_overload_fallback_total
       labels: { stage: selection }
       is: 0
-  # The shadow always names the list's first worker: only the one phase
+  # The compare profile always names the list's first worker: only the one phase
   # where that worker is overloaded disagrees, so `after` must return to it.
   - metric:
-      name: smg_policy_shadow_decisions_total
+      name: smg_policy_compare_decisions_total
       labels: { binding: "0", side: single, kind: agreed }
       is: 30
   - metric:
-      name: smg_policy_shadow_decisions_total
+      name: smg_policy_compare_decisions_total
       labels: { binding: "0", side: single, kind: other-target }
       is: 10
   - metric:
-      name: smg_policy_shadow_decisions_total
+      name: smg_policy_compare_decisions_total
       labels: { binding: "0", side: single, kind: other-outcome }
       is: 0
   - metric:

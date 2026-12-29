@@ -3,4 +3,4 @@ profiles: { main: { pick: round-robin }, trial: { pick: random } }
 bindings:
   - plan: epd
     profile: { encode: main, prefill: main, decode: main }
-    shadow: { encode: trial }
+    compare: { encode: trial }

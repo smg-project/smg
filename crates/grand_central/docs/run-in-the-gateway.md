@@ -135,7 +135,7 @@ Under a controller, the gateway honors that switch for default-judged followed w
 
 The gateway warns if a profile steers with `not-overloaded` or refuses overloaded pools and its role has no load limit.
 The warning names the role and binding, or the profile for an implicit binding.
-A bare `has-capacity` inherits its binding's refusal, including on a shadow's unchanged sides.
+A bare `has-capacity` inherits its binding's refusal, including on a compare profile's unchanged sides.
 Turning protection off without requesting refusal suppresses the missing-limit warning.
 
 On a standalone gateway, `/readiness` ignores overload and `smg_workers_overloaded` reads 0.
@@ -189,7 +189,7 @@ The first line and exit 0 mean that a start of the same command line would take 
 Where a start would refuse the spec, the check prints the start's own `Error:` line, and the exit is 1.
 A line that the command line itself refuses exits 2, as at a start.
 
-The check lists every profile in `profiles` once, in name order, including shadows, canaries and profiles that no binding names.
+The check lists every profile in `profiles` once, in name order, including compare profiles, canaries and profiles that no binding names.
 Each row gives the stage names under `filter`, `score` and `pick` in the order the spec lists them.
 An empty list appears as `[]`.
 Built-in scorers and pickers written with parameters show them in compact JSON.
@@ -396,7 +396,7 @@ Some families are new with Grand Central:
 
 | Family | What it counts |
 |---|---|
-| `smg_policy_shadow_decisions_total` | Shadow decisions next to live ones. |
+| `smg_policy_compare_decisions_total` | Compare decisions next to live ones. |
 | `smg_policy_faults_total` | Panics that Grand Central held and counted. |
 | `smg_policy_admission_*` | What a spec's admissions count. |
 | `smg_policy_sheds_total` | Refusals that Grand Central answered, by reason and name. |
