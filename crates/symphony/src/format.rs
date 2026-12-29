@@ -314,6 +314,8 @@ pub struct Format {
     layout: Option<Box<Layout>>,
     answer_whitespace: Whitespace,
     handed_calls: Option<CallSyntax>,
+    /// The states [`Self::without_reasoning`] shows as content, one bit a state.
+    shown_thoughts: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -412,6 +414,7 @@ impl Format {
             layout: None,
             answer_whitespace: Whitespace::Free,
             handed_calls: None,
+            shown_thoughts: 0,
         }
     }
 
@@ -930,10 +933,13 @@ impl Format {
                 terminal.shown = true;
             }
         }
-        for state in &mut self.states {
+        for (index, state) in self.states.iter_mut().enumerate() {
             if state.emits == Emits::Reasoning {
                 state.emits = Emits::Content;
                 state.remade = true;
+                if index < 64 {
+                    self.shown_thoughts |= 1 << index;
+                }
             }
         }
         self.thinks_first = false;
@@ -1077,6 +1083,8 @@ impl Format {
             .filter(|row| row.state != 0);
         self.start = None;
         self.states = states;
+        // A thought shown as content is no state of the forced call's table.
+        self.shown_thoughts = 0;
         self.transitions = rows;
         self.leading_transitions = Vec::new();
         self.recovery_transitions = Vec::new();
@@ -1659,6 +1667,54 @@ impl Format {
 
     pub(crate) fn emits(&self, index: usize) -> Emits {
         self.states[index].emits
+    }
+
+    /// The terminal that opens a thought as `opener` spells it, and the states it opens one from,
+    /// one bit a state. `None` unless where the engine stands says alone what the opener would do:
+    /// every row for it is plain, none leaves a call's arguments, the turn starts with no row of
+    /// its own, and no other terminal ends as the opener begins.
+    pub(crate) fn thought_opens_from(&self, opener: &str) -> Option<(usize, u64)> {
+        let on = self
+            .terminals
+            .iter()
+            .position(|terminal| terminal.text == opener)?;
+        let rows = self.leading_transitions.iter();
+        let own_rows = rows
+            .chain(&self.recovery_transitions)
+            .any(|row| row.on == on);
+        if own_rows || self.start.is_some() || self.generated_opener == Some(on) {
+            return None;
+        }
+        // Another terminal that ends as the opener begins could take the opener's first bytes.
+        let taken = self.terminals.iter().enumerate().any(|(other, terminal)| {
+            other != on
+                && (1..opener.len()).any(|len| {
+                    opener.is_char_boundary(len) && terminal.text.ends_with(&opener[..len])
+                })
+        });
+        if taken {
+            return None;
+        }
+        let mut from = 0;
+        for state in 0..self.states.len() {
+            let opens = self
+                .next(state, on)
+                .is_some_and(|to| self.thinks(to) && !self.thinks(state));
+            if !opens {
+                continue;
+            }
+            if state >= 64 || self.states[state].emits == Emits::Arguments {
+                return None;
+            }
+            from |= 1 << state;
+        }
+        Some((on, from))
+    }
+
+    /// Whether the model thinks in this state, as reasoning or shown as content.
+    pub(crate) fn thinks(&self, index: usize) -> bool {
+        self.states[index].emits == Emits::Reasoning
+            || (index < 64 && self.shown_thoughts & (1 << index) != 0)
     }
 
     pub(crate) fn states(&self) -> usize {

@@ -60,7 +60,8 @@ pub use bind::{bind, bind_ephemeral, BoundPublisher};
 pub(crate) use bind::{close_all, is_loopback_handshake, KvPublisherGuard};
 
 use crate::engine::{
-    unix_seconds, Engine, EngineParams, KvCacheGroup, Place, Published, PublisherControls,
+    locked, take_armed, unix_seconds, Engine, EngineParams, KvCacheGroup, Place, Published,
+    PublisherControls,
 };
 
 /// The engines' end-of-replay marker: `(-1).to_bytes(8, "big", signed=True)`.
@@ -246,7 +247,7 @@ async fn run(
         cfg.dp_rank,
         cfg.wire,
     );
-    let (mut generation, start_seq) = controls.generation_state();
+    let (mut generation, start_seq) = locked(&controls).generation;
     state.restart_at(start_seq);
     // A restart keeps the cache, so a publisher that starts after one is no engine startup.
     if cfg.wire == Wire::Sglang && generation == 0 {
@@ -267,10 +268,11 @@ async fn run(
                 let Some(router) = replay.as_mut() else { continue };
                 let Some((routing, start)) = parse_replay(&request) else { continue };
                 sync_generation(&controls, &mut state, &mut generation);
-                if controls.take_replay_drop() {
+                if take_armed(&mut locked(&controls).replay_drops) {
                     continue;
                 }
-                'replies: for reply in state.replay(&routing, start, controls.replay_page_cap()) {
+                let page_cap = locked(&controls).replay_page_cap;
+                'replies: for reply in state.replay(&routing, start, page_cap) {
                     let mut send = std::pin::pin!(router.send(reply));
                     #[cfg(test)]
                     let mut send = std::pin::pin!(bind::replay_stall::watch(cfg.port, send.as_mut()));
@@ -295,7 +297,7 @@ async fn run(
 }
 
 fn sync_generation(controls: &PublisherControls, state: &mut Publisher, generation: &mut u64) {
-    let (current, start_seq) = controls.generation_state();
+    let (current, start_seq) = locked(controls).generation;
     if current > *generation {
         *generation = current;
         state.restart_at(start_seq);

@@ -7,7 +7,7 @@ use image::{imageops::FilterType, DynamicImage, GenericImageView};
 use ndarray::Array3;
 
 use crate::{
-    buffer_pool,
+    buffer_pool::{self, PooledFrame},
     encoder_inputs::{EncoderDtype, EncoderInput, ModelSpecificValue, PixelNorm},
     pixel_convert::{F16FormulaVerdict, StripWriter, WireWriter},
     types::{Modality, RgbFrameRef},
@@ -573,20 +573,6 @@ fn write_patches_with_lut(
         }
     }
     written
-}
-
-struct PooledFrame(Vec<u8>);
-
-impl PooledFrame {
-    fn take(&mut self) -> Vec<u8> {
-        std::mem::take(&mut self.0)
-    }
-}
-
-impl Drop for PooledFrame {
-    fn drop(&mut self) {
-        buffer_pool::recycle(std::mem::take(&mut self.0));
-    }
 }
 
 /// Write `data`'s RGB patches into `band` in reading order and zero any trailing padding slots.
@@ -2170,26 +2156,6 @@ mod tests {
         let mut band = vec![0xa5_u8; params.max_patches() * params.patch_pixels() * 2];
         let short_data = vec![0_u8; layout.height * layout.width * CHANNELS - 1];
         write_wire_bands(&short_data, &layout, params, &writer, &mut band);
-    }
-
-    #[test]
-    fn pooled_frame_recycles_on_drop_and_releases_on_take() {
-        static MINE: buffer_pool::BufferPool = buffer_pool::BufferPool::new();
-        let cap = 1_usize << 19;
-        buffer_pool::with_pool(&MINE, || {
-            let _ = MINE.trim_if_quiet() + MINE.trim_if_quiet();
-            assert_eq!(MINE.held(), 0);
-            drop(PooledFrame(Vec::with_capacity(cap)));
-            assert_eq!(MINE.held(), cap, "drop must return the pooled buffer");
-            let taken = PooledFrame(buffer_pool::take(cap)).take();
-            assert_eq!(taken.capacity(), cap);
-            assert_eq!(
-                MINE.held(),
-                0,
-                "take must transfer ownership without recycling on drop"
-            );
-            drop(taken);
-        });
     }
 
     #[test]

@@ -197,6 +197,22 @@ impl DispatchCredit {
         self.credits.copy_fullest(rows);
     }
 
+    /// A push replaces an engine that may still tell a send: behind the push's sweep
+    /// ([`Self::ends_from`]) such a send is born ended, as no end of it is taken. The cutoff is
+    /// read under the row's lock, which the sweep takes behind its store of the cutoff.
+    #[inline(always)]
+    #[cfg_attr(
+        not(feature = "in-process"),
+        expect(clippy::unused_self, reason = "no count of such a build ends a send")
+    )]
+    fn record(&self, generation: u64, row: &RankCredit, at_micros: u64, size: SendSize) {
+        #[cfg(feature = "in-process")]
+        let cutoff = || self.ends_since();
+        #[cfg(not(feature = "in-process"))]
+        let cutoff = || 0;
+        row.record_ahead(at_micros, size, || generation < cutoff());
+    }
+
     #[inline(always)]
     pub(crate) fn dispatched(
         &self,
@@ -212,25 +228,26 @@ impl DispatchCredit {
             side,
             since_decision_micros,
             present,
-            |since, at_micros, size| since.record(at_micros, size),
+            |since, at_micros, size| self.record(lease.generation, since, at_micros, size),
         );
     }
 
     #[cfg(feature = "in-process")]
-    pub(crate) fn sent(&self, sent: RankSend, present: impl FnOnce() -> bool) {
+    pub(crate) fn sent(&self, teller: u64, sent: RankSend, present: impl FnOnce() -> bool) {
         self.credits()
             .sent(sent, present, |since, at_micros, size| {
-                since.record(at_micros, size);
+                self.record(teller, since, at_micros, size);
             });
     }
 
     #[cfg(feature = "in-process")]
     #[inline(always)]
-    pub(crate) fn sent_holding(&self, sent: RankSend, present: impl FnOnce() -> bool) {
+    pub(crate) fn sent_holding(&self, teller: u64, sent: RankSend, present: impl FnOnce() -> bool) {
         let held = sent.held();
         self.credits()
             .sent(sent, present, |since, at_micros, size| {
-                since.record(at_micros, self.remainder(Side::Single, size, held));
+                let size = self.remainder(Side::Single, size, held);
+                self.record(teller, since, at_micros, size);
             });
     }
 
@@ -250,26 +267,11 @@ impl DispatchCredit {
             side,
             since_decision_micros,
             present,
-            |since, at_micros, size| since.record(at_micros, self.remainder(side, size, held)),
+            |since, at_micros, size| {
+                let size = self.remainder(side, size, held);
+                self.record(lease.generation, since, at_micros, size);
+            },
         );
-    }
-
-    #[cfg(feature = "controller")]
-    #[inline(always)]
-    pub(crate) fn dispatched_issued(
-        &self,
-        lease: &Lease,
-        target: &Target,
-        side: Side,
-        present: impl FnOnce() -> bool,
-        held: u32,
-    ) {
-        self.credits()
-            .dispatched(lease, target, side, 0, present, |row, at_micros, size| {
-                row.record_ahead(at_micros, self.remainder(side, size, held), || {
-                    self.ahead(lease)
-                });
-            });
     }
 
     fn remainder(&self, side: Side, size: SendSize, held: u32) -> SendSize {

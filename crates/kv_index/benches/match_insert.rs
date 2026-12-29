@@ -5,9 +5,10 @@
 use std::{
     cell::RefCell,
     collections::HashMap,
+    hint::black_box,
     sync::{
         atomic::{AtomicUsize, Ordering},
-        Arc,
+        Arc, Once,
     },
     thread,
     time::{Duration, Instant},
@@ -390,6 +391,16 @@ fn store_and_remove(
 
 const LANE_MAPS: usize = 1024;
 
+/// Leaves the allocator free blocks of every small size. A request that finds none can get a block
+/// of the next size, which is filed under that size when freed, so every repeat is a slow one.
+fn stock_small_blocks() {
+    let sizes = (16..=1024usize).rev().step_by(16);
+    let held: Vec<Vec<u8>> = sizes
+        .flat_map(|size| (0..32).map(move |_| Vec::with_capacity(size)))
+        .collect();
+    black_box(held);
+}
+
 fn assert_pairs_leave_the_index_as_found(index: &ChainIndex, runs: usize, mut pair: impl FnMut()) {
     let held = index.debug_blocks();
     for _ in 0..LANE_MAPS {
@@ -525,7 +536,11 @@ fn bench_chain_index_store(c: &mut Criterion) {
             turn += 1;
         };
         assert_pairs_leave_the_index_as_found(&index, runs, &mut pair);
-        group.bench_function(row, |b| b.iter(&mut pair));
+        let stocked = Once::new();
+        group.bench_function(row, |b| {
+            stocked.call_once(stock_small_blocks);
+            b.iter(&mut pair);
+        });
     }
     group.finish();
 }
@@ -619,10 +634,27 @@ fn bench_chain_index_lookup(c: &mut Criterion) {
     group.finish();
 }
 
-/// Gateway lookup (`find_matches` and map drop), out of line so a count reads it by name.
+/// The lookup that returns a map, and the map's drop. Out of line so a count reads it by name.
 #[inline(never)]
 fn lookup_matches(index: &ShardedChainIndex, request: &[ContentHash]) -> usize {
     index.find_matches(request, false).scores.len()
+}
+
+/// The gateway's lookup: the scores go to a list its thread reuses.
+#[inline(never)]
+fn lookup_scores(
+    index: &ShardedChainIndex,
+    request: &[ContentHash],
+    scores: &mut Vec<(u32, u32)>,
+) -> usize {
+    scores.clear();
+    index.score_into(
+        request,
+        |content| content.0,
+        false,
+        |worker, score| scores.push((worker, score)),
+    );
+    scores.len()
 }
 
 fn holders_checked(
@@ -638,6 +670,9 @@ fn holders_checked(
     found.sort_unstable();
     let expected: Vec<(u32, u32)> = reference.find_matches(request).into_iter().collect();
     assert_eq!(found, expected, "the index answers the reference indexer");
+    lookup_scores(index, request, &mut found);
+    found.sort_unstable();
+    assert_eq!(found, expected, "the list holds the reference's scores");
     found.len()
 }
 
@@ -696,8 +731,8 @@ fn churned_fleet() -> (ShardedChainIndex, Vec<Vec<ContentHash>>) {
     (index, requests)
 }
 
-/// Gateway lookup (`find_matches` on 1 shard, 1,024 slots): 20-holder chain and 128-worker
-/// churned fleet (built lazily so runs filtering out the fleet row skip the fill).
+/// Both lookups on the gateway's shape (1 shard, 1,024 slots): 20-holder chain and 128-worker
+/// churned fleet (built lazily so runs filtering out the fleet rows skip the fill).
 fn bench_find_matches(c: &mut Criterion) {
     let mut group = c.benchmark_group("find_matches");
     group.throughput(Throughput::Elements(1));
@@ -730,6 +765,23 @@ fn bench_find_matches(c: &mut Criterion) {
             let request = &requests[next % FLEET_LIST];
             next += 1;
             lookup_matches(index, request)
+        });
+    });
+    group.finish();
+
+    let mut group = c.benchmark_group("score_into");
+    group.throughput(Throughput::Elements(1));
+    let mut scores = Vec::new();
+    group.bench_function("88_blocks/20_holders", |b| {
+        b.iter(|| lookup_scores(&index, &request, &mut scores));
+    });
+    let mut next = 0usize;
+    group.bench_function("fleet_128_workers/1_holder", |b| {
+        let (index, requests) = &*fleet.get_or_insert_with(churned_fleet);
+        b.iter(|| {
+            let request = &requests[next % FLEET_LIST];
+            next += 1;
+            lookup_scores(index, request, &mut scores)
         });
     });
     group.finish();

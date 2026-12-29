@@ -13,6 +13,7 @@ use axum::{
     routing::{get, post},
     Json, Router,
 };
+use futures::future::join_all;
 use serde_json::{json, Value};
 use tokio::{net::TcpListener, time::Instant};
 
@@ -651,8 +652,10 @@ async fn fault_restart_publisher(Path(worker): Path<String>) -> Response {
     match select(&worker) {
         Ok(engines) => {
             let (mut status, mut failed) = (StatusCode::OK, Vec::new());
-            for e in &engines {
-                if let Err(err) = e.restart_publisher().await {
+            // Asked together, so no rank's 2 s starts only after another rank's wait.
+            let answers = join_all(engines.iter().map(Engine::restart_publisher)).await;
+            for (e, answer) in engines.iter().zip(answers) {
+                if let Err(err) = answer {
                     status = status.max(match err.kind() {
                         io::ErrorKind::TimedOut => StatusCode::GATEWAY_TIMEOUT,
                         _ => StatusCode::SERVICE_UNAVAILABLE,
@@ -1016,8 +1019,8 @@ mod tests {
         (status, String::from_utf8(body.to_vec()).expect("text"))
     }
 
-    fn hold_for_4s(rank: &Engine) -> mpsc::UnboundedReceiver<GenEvent> {
-        rank.fault_cold_shape_ms(4_000);
+    fn hold_for(rank: &Engine, ms: u64) -> mpsc::UnboundedReceiver<GenEvent> {
+        rank.fault_cold_shape_ms(ms);
         let (events, answers) = mpsc::unbounded_channel();
         rank.submit(NewRequest {
             request_id: "cold".to_string(),
@@ -1045,7 +1048,7 @@ mod tests {
         let ranks = ["grpc:restart-held:r0", "grpc:restart-held:r1"]
             .map(|name| Engine::spawn_named(Default::default(), name.into(), true));
         let generations = || ranks.each_ref().map(|rank| rank.fault_status().generation);
-        let _answers = hold_for_4s(&ranks[0]);
+        let _answers = hold_for(&ranks[0], 4_000);
         tokio::time::sleep(Duration::from_millis(1)).await;
 
         let (status, why) = restart("grpc:restart-held").await;
@@ -1082,13 +1085,36 @@ mod tests {
                     spawn_stopped(name)
                 }
             });
-            let _answers = hold_for_4s(&ranks[held]);
+            let _answers = hold_for(&ranks[held], 4_000);
             tokio::time::sleep(Duration::from_millis(1)).await;
 
             let (status, why) = restart(worker).await;
             let stopped: Vec<bool> = why.lines().map(|l| l.contains("has stopped")).collect();
             assert_eq!(stopped, [held != 0, held != 1], "in rank order: {why}");
             assert_eq!(status, StatusCode::GATEWAY_TIMEOUT, "{why}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_restart_gives_every_held_rank_the_same_two_seconds_in_either_rank_order() {
+        for (worker, holds) in [
+            ("grpc:restart-together-a", [1_500, 3_000]),
+            ("grpc:restart-together-b", [3_000, 1_500]),
+        ] {
+            let ranks = [0, 1].map(|rank| {
+                Engine::spawn_named(Default::default(), format!("{worker}:r{rank}"), true)
+            });
+            let _answers = [0, 1].map(|rank| hold_for(&ranks[rank], holds[rank]));
+            tokio::time::sleep(Duration::from_millis(1)).await;
+
+            let asked_at = Instant::now();
+            let (status, why) = restart(worker).await;
+            assert_eq!(status, StatusCode::GATEWAY_TIMEOUT, "{holds:?}: {why}");
+            let late: Vec<bool> = [0, 1]
+                .map(|rank| why.contains(&format!("{worker}:r{rank}: ")))
+                .into();
+            assert_eq!(late, holds.map(|ms| ms > 2_000), "{holds:?}: {why}");
+            assert!(asked_at.elapsed() < Duration::from_millis(2_100));
         }
     }
 

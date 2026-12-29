@@ -756,49 +756,43 @@ impl PublishedLoad {
     }
 }
 
-#[derive(Default)]
-pub(crate) struct PublisherControls {
-    /// The generation and the sequence it starts at, read and written as one.
-    generation: Mutex<(u64, u64)>,
-    replay_page_cap: AtomicUsize,
-    replay_drop: AtomicU32,
-    replay_dropped_total: AtomicU64,
+/// What the fault hooks set and count for the KV publisher, behind one lock: a batch's drop is
+/// decided once, and a status reads the counters of one moment.
+pub(crate) type PublisherControls = Mutex<ControlState>;
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct ControlState {
+    /// The generation and the sequence it starts at.
+    pub generation: (u64, u64),
+    pub replay_page_cap: Option<usize>,
+    /// Each `(armed, taken)`: batches lost live and to replay, lost live alone, replay requests.
+    pub unreplayable_drops: (u32, u64),
+    pub replayable_drops: (u32, u64),
+    pub replay_drops: (u32, u64),
 }
 
-impl PublisherControls {
-    pub(crate) fn generation_state(&self) -> (u64, u64) {
-        *self.generation.lock().unwrap_or_else(|p| p.into_inner())
-    }
-
-    fn advance_generation(&self, start_seq: u64) {
-        let mut state = self.generation.lock().unwrap_or_else(|p| p.into_inner());
-        *state = (state.0 + 1, start_seq);
-    }
-
-    pub(crate) fn replay_page_cap(&self) -> Option<usize> {
-        let cap = self.replay_page_cap.load(Ordering::Relaxed);
-        (cap > 0).then_some(cap)
-    }
-
-    pub(crate) fn take_replay_drop(&self) -> bool {
-        take_armed(&self.replay_drop, &self.replay_dropped_total)
-    }
+pub(crate) fn locked(controls: &PublisherControls) -> std::sync::MutexGuard<'_, ControlState> {
+    controls.lock().unwrap_or_else(|p| p.into_inner())
 }
 
-/// Uses up one `armed` drop, if one is left, and adds it to `total`.
-fn take_armed(armed: &AtomicU32, total: &AtomicU64) -> bool {
-    armed
-        .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
-        .inspect(|_| _ = total.fetch_add(1, Ordering::Relaxed))
-        .is_ok()
+/// Uses up one drop of an `(armed, taken)` pair, if one is left.
+pub(crate) fn take_armed((armed, taken): &mut (u32, u64)) -> bool {
+    let took = *armed > 0;
+    *armed -= u32::from(took);
+    *taken += u64::from(took);
+    took
+}
+
+/// Decides the next batch, the unreplayable drops first: `(dropped, unreplayable)`.
+fn take_batch_drop(controls: &PublisherControls) -> (bool, bool) {
+    let mut controls = locked(controls);
+    let unreplayable = take_armed(&mut controls.unreplayable_drops);
+    let dropped = unreplayable || take_armed(&mut controls.replayable_drops);
+    (dropped, unreplayable)
 }
 
 #[derive(Default)]
 struct Faults {
-    drop_batches: AtomicU32,
-    drop_unreplayable: AtomicU32,
-    dropped_replayable_total: AtomicU64,
-    dropped_unreplayable_total: AtomicU64,
     duplicate_batches: AtomicU32,
     duplicated_total: AtomicU64,
     swap_pairs: AtomicU32,
@@ -1249,16 +1243,12 @@ impl Engine {
     }
 
     pub fn fault_drop(&self, batches: u32) {
-        self.shared
-            .faults
-            .drop_batches
-            .store(batches, Ordering::Relaxed);
+        locked(&self.shared.faults.controls).replayable_drops.0 = batches;
     }
 
     /// Omit the next `batches` KV batches from both live streams and replay buffers.
     pub fn fault_drop_unreplayable(&self, batches: u32) {
-        let f = &self.shared.faults;
-        f.drop_unreplayable.store(batches, Ordering::Relaxed);
+        locked(&self.shared.faults.controls).unreplayable_drops.0 = batches;
     }
 
     pub fn fault_duplicate(&self, batches: u32) {
@@ -1415,14 +1405,12 @@ impl Engine {
 
     /// Cap ZMQ replay responses to `max_batches` per page (`None` or `Some(0)` disables).
     pub fn fault_replay_page_cap(&self, max_batches: Option<usize>) {
-        let cap = &self.shared.faults.controls.replay_page_cap;
-        cap.store(max_batches.unwrap_or(0), Ordering::Relaxed);
+        locked(&self.shared.faults.controls).replay_page_cap = max_batches.filter(|cap| *cap > 0);
     }
 
     /// Silently drop the next `count` ZMQ replay requests without replying.
     pub fn fault_replay_drop(&self, count: u32) {
-        let c = &self.shared.faults.controls;
-        c.replay_drop.store(count, Ordering::Relaxed);
+        locked(&self.shared.faults.controls).replay_drops.0 = count;
     }
 
     pub(crate) fn publisher_controls(&self) -> Arc<PublisherControls> {
@@ -1547,13 +1535,12 @@ impl Engine {
             }
             *armed
         };
-        let dropped_unreplayable_total = f.dropped_unreplayable_total.load(Ordering::Relaxed);
-        let replayable = f.dropped_replayable_total.load(Ordering::Relaxed);
+        let controls = *locked(&f.controls);
         FaultStatus {
-            drop_pending: f.drop_batches.load(Ordering::Relaxed),
-            drop_unreplayable_pending: f.drop_unreplayable.load(Ordering::Relaxed),
-            dropped_total: replayable.saturating_add(dropped_unreplayable_total),
-            dropped_unreplayable_total,
+            drop_pending: controls.replayable_drops.0,
+            drop_unreplayable_pending: controls.unreplayable_drops.0,
+            dropped_total: controls.replayable_drops.1 + controls.unreplayable_drops.1,
+            dropped_unreplayable_total: controls.unreplayable_drops.1,
             duplicate_pending: f.duplicate_batches.load(Ordering::Relaxed),
             duplicated_total: f.duplicated_total.load(Ordering::Relaxed),
             swap_pending: f.swap_pairs.load(Ordering::Relaxed),
@@ -1570,11 +1557,11 @@ impl Engine {
             paused: f.paused.load(Ordering::Relaxed),
             load_fail_status: f.load_fail_status.load(Ordering::Relaxed),
             load_muted: f.load_muted.load(Ordering::Relaxed),
-            generation: f.controls.generation_state().0,
+            generation: controls.generation.0,
             restarts: f.restarts.load(Ordering::Relaxed),
-            replay_page_cap: f.controls.replay_page_cap(),
-            replay_drop_pending: f.controls.replay_drop.load(Ordering::Relaxed),
-            replay_dropped_total: f.controls.replay_dropped_total.load(Ordering::Relaxed),
+            replay_page_cap: controls.replay_page_cap,
+            replay_drop_pending: controls.replay_drops.0,
+            replay_dropped_total: controls.replay_drops.1,
             fail,
             failed_total: f.failed_total.load(Ordering::Relaxed),
             cut_total: f.cut_total.load(Ordering::Relaxed),
@@ -1748,7 +1735,7 @@ impl Engine {
             }
             let f = &self.shared.faults;
             let unreplayed = items.is_empty() && f.restarts.load(Ordering::Relaxed) > 0;
-            let generation = f.controls.generation_state().0;
+            let generation = locked(&f.controls).generation.0;
             (items, stored, generation, inc, unreplayed)
         };
         // A restart notice behind the stored batches is stamped at this call: it is no replay.
@@ -1919,7 +1906,7 @@ async fn run(
                 batch.publisher_incarnation = shared.kv_incarnation.load(Ordering::Acquire);
                 let batch = Arc::new(batch);
                 let f = &shared.faults;
-                let unreplayable = take_armed(&f.drop_unreplayable, &f.dropped_unreplayable_total);
+                let (dropped, unreplayable) = take_batch_drop(&f.controls);
                 let mut buf = shared.kv_replay.lock().unwrap_or_else(|p| p.into_inner());
                 if !unreplayable {
                     f.restart_notice.store(false, Ordering::Relaxed);
@@ -1929,7 +1916,7 @@ async fn run(
                 while buf.len() > params.kv_replay_capacity {
                     evicted = buf.pop_front();
                 }
-                (Some((batch, unreplayable)), evicted, Some(buf))
+                (Some((batch, dropped, unreplayable)), evicted, Some(buf))
             }
             None => (None, None, None),
         };
@@ -1942,10 +1929,8 @@ async fn run(
         shared.publish(&state, step.snapshot);
         drop(replay_guard);
         drop(evicted);
-        if let Some((batch, unreplayable)) = replay_batch {
+        if let Some((batch, dropped, unreplayable)) = replay_batch {
             let faults = &shared.faults;
-            let dropped =
-                unreplayable || take_armed(&faults.drop_batches, &faults.dropped_replayable_total);
             let release_at =
                 Instant::now() + Duration::from_millis(faults.delay_ms.load(Ordering::Relaxed));
             let item = Published {
@@ -1953,7 +1938,7 @@ async fn run(
                 spans: step.spans,
                 dropped,
                 unreplayable,
-                generation: faults.controls.generation_state().0,
+                generation: locked(&faults.controls).generation.0,
                 place: Place::InTurn,
             };
             release(&shared, item, release_at);
@@ -2163,7 +2148,8 @@ fn handle_msg(
                 .swap_held
                 .lock()
                 .unwrap_or_else(|p| p.into_inner()) = None;
-            shared.faults.controls.advance_generation(start_seq);
+            let mut controls = locked(&shared.faults.controls);
+            controls.generation = (controls.generation.0 + 1, start_seq);
             shared.faults.restarts.fetch_add(1, Ordering::Relaxed);
             shared.faults.restart_notice.store(true, Ordering::Relaxed);
             let next = next_incarnation(shared.kv_incarnation.load(Ordering::Relaxed));
@@ -10653,6 +10639,82 @@ mod tests {
         assert_eq!((status.drop_pending, status.dropped_total), (0, 1));
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn drops_armed_while_a_batch_is_in_flight_are_taken_unreplayable_first() {
+        async fn wait_until(what: &str, reached: impl Fn() -> bool) {
+            let waited = tokio::time::timeout(Duration::from_secs(5), async {
+                while !reached() {
+                    tokio::task::yield_now().await;
+                }
+            });
+            assert!(waited.await.is_ok(), "not {what} in 5 s");
+        }
+
+        let engine = live();
+        engine.restart_publisher().await.expect("applied");
+        let mut published = engine.subscribe_published();
+
+        engine.pause();
+        let mut answers = vec![submit(&engine, "in-flight", vec![1; 64])];
+        wait_until("queued", || engine.in_flight() == 1).await;
+
+        // The pass keeps its batch for replay, which clears the notice, then needs this lock.
+        let (locked_tx, locked_rx) = oneshot::channel();
+        let (release_tx, release_rx) = oneshot::channel::<()>();
+        let shared = Arc::clone(&engine.shared);
+        let holder = std::thread::spawn(move || {
+            let _held = shared.snapshot.read().expect("the snapshot");
+            let _ = locked_tx.send(());
+            let _ = release_rx.blocking_recv();
+        });
+        locked_rx.await.expect("holder acquired the snapshot lock");
+        engine.resume();
+        let notice = &engine.shared.faults.restart_notice;
+        wait_until("kept for replay", || !notice.load(Ordering::Relaxed)).await;
+        engine.fault_drop_unreplayable(1);
+        engine.fault_drop(1);
+        drop(release_tx);
+        holder.join().expect("holder thread");
+
+        let mut taken = Vec::new();
+        for request in 1..=3 {
+            if request > 1 {
+                // Sent alone, so it has a pass and a batch of its own.
+                answers.push(submit(&engine, "later", vec![request; 64]));
+            }
+            let item = tokio::time::timeout(Duration::from_secs(5), published.next())
+                .await
+                .expect("a published batch")
+                .expect("the engine lives");
+            taken.push((item.batch.sequence_number, item.dropped, item.unreplayable));
+        }
+        assert_eq!(
+            taken,
+            [(1, false, false), (2, true, true), (3, true, false)],
+            "(sequence, dropped, unreplayable)"
+        );
+        let kept = engine.shared.kv_replay.lock().expect("the replay buffer");
+        let kept: Vec<_> = kept.iter().map(|batch| batch.sequence_number).collect();
+        assert_eq!(kept, [1, 3]);
+    }
+
+    #[test]
+    fn a_batch_takes_one_drop_the_unreplayable_ones_first() {
+        let controls = PublisherControls::new(ControlState {
+            unreplayable_drops: (2, 0),
+            replayable_drops: (1, 0),
+            replay_drops: (1, 0),
+            ..ControlState::default()
+        });
+        let taken: Vec<_> = (0..4).map(|_| take_batch_drop(&controls)).collect();
+        let (unreplayable, replayable, sent) = ((true, true), (true, false), (false, false));
+        assert_eq!(taken, [unreplayable, unreplayable, replayable, sent]);
+        let left = *locked(&controls);
+        assert_eq!(left.unreplayable_drops, (0, 2));
+        assert_eq!(left.replayable_drops, (0, 1));
+        assert_eq!(left.replay_drops, (1, 0), "a replay request's own");
+    }
+
     #[tokio::test]
     async fn replay_stream_marks_batches_replayed_and_live_stream_does_not() {
         let engine = live();
@@ -12060,24 +12122,6 @@ mod tests {
             replayed.sequence_number, 1,
             "only the new generation is replayable"
         );
-    }
-
-    #[test]
-    fn a_generation_is_read_with_its_own_start_sequence() {
-        let controls = PublisherControls::default();
-        std::thread::scope(|scope| {
-            let writer = scope.spawn(|| {
-                for generation in 1..=50_000u64 {
-                    controls.advance_generation(generation * 10);
-                    assert_eq!(controls.generation_state(), (generation, generation * 10));
-                }
-            });
-            while !writer.is_finished() {
-                let (generation, start_seq) = controls.generation_state();
-                assert_eq!(start_seq, generation * 10, "generation {generation}");
-            }
-        });
-        assert_eq!(controls.generation_state(), (50_000, 500_000));
     }
 
     #[tokio::test]

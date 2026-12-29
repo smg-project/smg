@@ -466,25 +466,6 @@ impl<T> Slots<T> {
             .collect()
     }
 
-    pub(super) fn has_events_member_except(
-        &self,
-        skip_key: &str,
-        model: &str,
-        held: Held<'_>,
-    ) -> bool {
-        let ok = |m: &Member| {
-            !m.refused
-                && m.kind == SubscriptionKind::Events
-                && m.model_id == model
-                && m.worker.upgrade().as_ref().is_some_and(held)
-        };
-        self.engines
-            .iter()
-            .filter(|(key, _)| key.as_str() != skip_key)
-            .flat_map(|(_, slot)| slot.members.values())
-            .any(ok)
-    }
-
     pub(super) fn any_waiting(&self) -> bool {
         self.waiting_count > 0
     }
@@ -725,8 +706,6 @@ mod tests {
 
         slots.join(ENGINE, &events, "m".to_string(), Events);
         slots.join(ENGINE, &loads, "m".to_string(), Loads);
-        assert!(slots.has_events_member_except("", "m", &|_| true));
-        assert!(!slots.has_events_member_except("", "other", &|_| true));
         assert_eq!(slots.events_members(ENGINE, &|_| true).len(), 1);
         assert_eq!(
             slots.member(ENGINE, events.url()).map(|m| m.kind),
@@ -739,7 +718,6 @@ mod tests {
             .runtime
             .and_then(|r| r.upgrade())
             .is_some_and(|rt| Arc::ptr_eq(&rt, &events_rt)));
-        assert!(!slots.has_events_member_except("", "m", &|_| true));
         assert!(slots.events_members(ENGINE, &|_| true).is_empty());
         assert_eq!(slots.workers(ENGINE, &|_| true).len(), 1);
     }
@@ -850,7 +828,6 @@ mod tests {
         slots.join(ENGINE, &events, "m".to_string(), Events);
         slots.join(ENGINE, &loads, "m".to_string(), Loads);
         assert_eq!(wanted(&slots), Some((Events, Some(0), "m".to_string())));
-        assert!(slots.has_events_member_except("", "m", &|_| true));
 
         assert!(slots.set_waiting(ENGINE, events.url(), true));
         assert!(slots.any_waiting());
@@ -865,7 +842,6 @@ mod tests {
             .member(ENGINE, events.url())
             .is_some_and(|m| m.refused));
         assert_eq!(wanted(&slots), Some((Loads, Some(1), "m".to_string())));
-        assert!(!slots.has_events_member_except("", "m", &|_| true));
         assert!(slots.events_members(ENGINE, &|_| true).is_empty());
         assert_eq!(slots.workers(ENGINE, &|_| true).len(), 1);
         assert!(slots.holds(ENGINE, &events));
@@ -943,19 +919,5 @@ mod tests {
         assert!(!*old_events_gate.read());
         assert!(*reopened.live.read());
         assert_eq!(wanted(&slots), Some((Events, Some(0), "m".to_string())));
-    }
-
-    #[test]
-    fn has_events_member_except_skips_only_named_slot() {
-        let mut slots = Slots::<u8>::default();
-        let (events, other) = (rank_worker(0), rank_worker(1));
-        let other_engine = "grpc://other-slots:9000";
-        slots.join(ENGINE, &events, "m".to_string(), Events);
-        slots.join(other_engine, &other, "m".to_string(), Events);
-        assert!(slots.has_events_member_except(ENGINE, "m", &|_| true));
-
-        slots.leave(other_engine, other.url());
-        assert!(!slots.has_events_member_except(ENGINE, "m", &|_| true));
-        assert!(slots.has_events_member_except(other_engine, "m", &|_| true));
     }
 }
