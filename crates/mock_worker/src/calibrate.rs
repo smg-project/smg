@@ -4392,7 +4392,7 @@ mod tests {
 
         let mut cfg = fixed_cfg(vec![32, 128], 3, Some(vec![1, 2]));
         cfg.answer_tokens = 5;
-        cfg.decode_tokens = 16;
+        cfg.decode_tokens = 24;
         cfg.chat_template_kwargs = Some(json!({"enable_thinking": false}));
         let mut prefill_bodies = Vec::new();
         let mut decode_bodies = Vec::new();
