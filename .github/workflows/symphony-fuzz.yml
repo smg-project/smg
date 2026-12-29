@@ -63,23 +63,9 @@ jobs:
       - uses: dtolnay/rust-toolchain@nightly
         with:
           components: clippy, rustfmt
-      # The crate is a workspace of its own, outside the repository's fmt, clippy and rustdoc
-      # jobs. Its seed tests read the tree; without the variable they would skip. A failure here
-      # does not stop the targets below; the final step still fails the job.
-      - name: Format, lint, document and test the fuzz crate
-        id: lint
-        continue-on-error: true
-        env:
-          BELLWETHER_FIXTURES: ${{ github.workspace }}/.bellwether/fixtures
-        run: |
-          cargo fmt --manifest-path crates/symphony/fuzz/Cargo.toml --all -- --check
-          cargo clippy --manifest-path crates/symphony/fuzz/Cargo.toml --all-targets -- -D warnings
-          RUSTDOCFLAGS='-D warnings' cargo doc --manifest-path crates/symphony/fuzz/Cargo.toml --no-deps
-          cargo test --manifest-path crates/symphony/fuzz/Cargo.toml
       - name: Install cargo-fuzz
         run: cargo install cargo-fuzz --locked
       - name: Run the targets
-        id: fuzz
         env:
           BELLWETHER_FIXTURES: ${{ github.workspace }}/.bellwether/fixtures
           MINUTES: ${{ github.event.inputs.minutes || '10' }}
@@ -93,6 +79,18 @@ jobs:
           if [ "$EVENT" = workflow_dispatch ]; then ALLOW=$ALLOW_INPUT; else ALLOW=; fi
           # shellcheck disable=SC2086
           crates/symphony/fuzz/run.sh --minutes "$MINUTES" --jobs 3 ${ALLOW:+--allow "$ALLOW"} $TARGETS
+      # The crate is a workspace of its own, outside the repository's fmt, clippy and rustdoc
+      # jobs. Its seed tests read the tree; without the variable they would skip. It comes after
+      # the targets, so that a failure here never stops them.
+      - name: Format, lint, document and test the fuzz crate
+        if: ${{ !cancelled() }}
+        env:
+          BELLWETHER_FIXTURES: ${{ github.workspace }}/.bellwether/fixtures
+        run: |
+          cargo fmt --manifest-path crates/symphony/fuzz/Cargo.toml --all -- --check
+          cargo clippy --manifest-path crates/symphony/fuzz/Cargo.toml --all-targets -- -D warnings
+          RUSTDOCFLAGS='-D warnings' cargo doc --manifest-path crates/symphony/fuzz/Cargo.toml --no-deps
+          cargo test --manifest-path crates/symphony/fuzz/Cargo.toml
       - name: Upload crashes and logs
         if: always()
         uses: actions/upload-artifact@v7
@@ -102,20 +100,3 @@ jobs:
             crates/symphony/fuzz/artifacts/
             crates/symphony/fuzz/logs/
           if-no-files-found: ignore
-      - name: Summarize and check outcomes
-        if: ${{ !cancelled() }}
-        env:
-          LINT_OUTCOME: ${{ steps.lint.outcome }}
-          FUZZ_OUTCOME: ${{ steps.fuzz.outcome }}
-        run: |
-          targets_ran=no
-          if [ -d crates/symphony/fuzz/logs/run ] && [ -n "$(find crates/symphony/fuzz/logs/run -maxdepth 1 -type f -name '*.log' ! -name 'watchdog.log' -print -quit)" ]; then
-            targets_ran=yes
-          fi
-          {
-            echo "## Symphony fuzz campaign"
-            echo
-            echo "- Fuzz crate check: \`${LINT_OUTCOME:-not run}\`"
-            echo "- Fuzz targets ran: $targets_ran (\`${FUZZ_OUTCOME:-not run}\`)"
-          } >> "$GITHUB_STEP_SUMMARY"
-          [ "$LINT_OUTCOME" = success ] && [ "$FUZZ_OUTCOME" = success ]
