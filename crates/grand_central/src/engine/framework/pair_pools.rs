@@ -3,7 +3,10 @@ use std::sync::Arc;
 
 use rustc_hash::FxHashMap;
 #[cfg(feature = "in-process")]
-use smg_worker::{identity::basic::Worker, overflow::PoolOverflowSnapshot};
+use smg_worker::{
+    identity::basic::Worker,
+    overflow::{PoolOverflowSnapshot, PrefillVerdicts},
+};
 
 #[cfg(feature = "in-process")]
 use super::pair_classes::PartnerClasses;
@@ -33,7 +36,7 @@ pub(crate) struct OverflowLookup<'a> {
     /// Original pre-`vetoes::written` side masks so scoped profiles keep request vetoes.
     pub(crate) stalled: &'a [u32],
     pub(crate) held: &'a [u32],
-    pub(crate) has_verdicts: bool,
+    pub(crate) prefill_verdicts: PrefillVerdicts,
 }
 
 #[cfg(feature = "in-process")]
@@ -52,11 +55,11 @@ impl<'a> OverflowLookup<'a> {
             self.held
         };
         self.snapshot
-            .is_pressured(scope, stalled, held, self.has_verdicts)
+            .is_pressured(scope, stalled, held, self.prefill_verdicts)
     }
 
     #[inline]
-    pub(crate) fn targets_for(self, cx: &Constraints<'_>) -> Option<&'a [(u16, u32, u32)]> {
+    pub(crate) fn targets_for(self, cx: &Constraints<'_>) -> (&'a [(u16, u32, u32)], bool) {
         let scope = self.records.overflow_scope(cx.places);
         self.snapshot.targets_for(scope)
     }

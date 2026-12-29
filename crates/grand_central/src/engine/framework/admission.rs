@@ -649,6 +649,12 @@ pub(crate) struct LoadLimits {
     /// How many members a verdict refuses at some level, for want of a first judgment too. Only
     /// [`Self::moved_over`] writes it.
     refused: AtomicI32,
+    /// Non-retired pool-0 members whose verdict has room, per band level.
+    prefill_room: [AtomicI32; BandEntries::LEVELS],
+    /// Non-retired pool-0 members whose verdict refuses admission, per band level.
+    prefill_refused: [AtomicI32; BandEntries::LEVELS],
+    /// Set if any pool-0 join restricted admission to a label cut rather than the whole pool.
+    has_prefill_cut: AtomicBool,
     counted: Box<[AtomicU32]>,
     owes: Arc<(AtomicBool, AtomicI32)>,
     takes_ends: bool,
@@ -759,6 +765,9 @@ impl LoadLimits {
             request_rules,
             report_rules,
             refused: AtomicI32::new(0),
+            prefill_room: [const { AtomicI32::new(0) }; BandEntries::LEVELS],
+            prefill_refused: [const { AtomicI32::new(0) }; BandEntries::LEVELS],
+            has_prefill_cut: AtomicBool::new(false),
             counted: rules.iter().map(|_| AtomicU32::new(0)).collect(),
             owes: Arc::clone(owes),
             takes_ends,
@@ -3824,6 +3833,9 @@ impl Admitted {
         (workers, live, ids, cut, labels): JoinList<'_>,
         (out_workers, reopened): (&mut Vec<Arc<dyn Worker>>, &mut bool),
     ) {
+        if pool == 0 && cut.is_some() {
+            load_limits.has_prefill_cut.store(true, Release);
+        }
         let Kept {
             known,
             workers: held,

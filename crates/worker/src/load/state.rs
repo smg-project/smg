@@ -1234,6 +1234,11 @@ pub struct LoadCursor {
 }
 
 impl LoadCursor {
+    #[inline]
+    pub(crate) const fn from_parts(stream: u64, sequence: u64) -> Self {
+        Self { stream, sequence }
+    }
+
     /// Whether `self` is strictly later than `other` on the same non-zero publisher stream.
     #[inline]
     pub fn is_after(self, other: Self) -> bool {
@@ -2356,6 +2361,19 @@ impl<G: Generation> LoadState<G> {
 
     pub(crate) fn snapshot(&self) -> Arc<LoadSnapshot> {
         self.tx.borrow().clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn publish_report_for_test(
+        &self,
+        worker: &Arc<dyn Worker>,
+        resp: WorkerLoadResponse,
+    ) -> Arc<LoadSnapshot> {
+        self.publish(vec![(
+            Arc::clone(worker),
+            LoadOutcome::report(Arc::new(resp)),
+        )]);
+        self.snapshot()
     }
 
     /// Only the current registration may change a URL's load, and only while Ready unless it

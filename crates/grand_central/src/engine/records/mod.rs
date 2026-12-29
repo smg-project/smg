@@ -881,7 +881,7 @@ pub struct PoolRecords {
     /// Empty where any worker of the list is not the worker crate's own type or keeps no state.
     states: Box<[Arc<WorkerRuntime>]>,
     #[cfg(feature = "in-process")]
-    overflow: Option<Box<PoolOverflowIndex>>,
+    overflow: Option<Arc<PoolOverflowIndex>>,
 }
 
 impl PoolRecords {
@@ -1022,7 +1022,7 @@ impl PoolRecords {
                 (false, false) => return None,
             };
             let cut_places: Vec<&[u32]> = carrying.iter().map(|c| c.places.as_ref()).collect();
-            PoolOverflowIndex::new(workers, rule, &cut_places).map(Box::new)
+            PoolOverflowIndex::new(workers, rule, &cut_places).map(Arc::new)
         });
         Self {
             states,
@@ -1068,12 +1068,18 @@ impl PoolRecords {
     }
 
     #[cfg(feature = "in-process")]
+    #[inline]
+    pub(crate) fn overflow_index(&self) -> Option<&Arc<PoolOverflowIndex>> {
+        self.overflow.as_ref()
+    }
+
+    #[cfg(feature = "in-process")]
     pub(crate) fn overflow_snapshot(
         &self,
         workers: &[Arc<dyn Worker>],
         loads: Option<&Arc<LoadSnapshot>>,
     ) -> Option<Arc<PoolOverflowSnapshot>> {
-        Some(self.overflow.as_deref()?.snapshot_for(workers, loads))
+        self.overflow.as_deref()?.snapshot_for(workers, loads)
     }
 
     #[cfg(feature = "in-process")]

@@ -4,18 +4,19 @@ use std::{
     any::Any,
     ptr,
     sync::{
-        atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering},
+        atomic::{fence, AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering},
         Arc, Weak,
     },
 };
 
 use arc_swap::ArcSwapOption;
 use parking_lot::Mutex;
+use rustc_hash::FxHashMap;
 
 use crate::{
     identity::basic::{BasicWorker, Worker},
     labels::spec_supports_local_overflow,
-    load::state::LoadSnapshot,
+    load::state::{LoadCursor, LoadSnapshot},
     runtime::{OverflowRouting, WorkerRuntime},
 };
 
@@ -26,11 +27,30 @@ const LANE_MASK: u64 = (1 << LANE_BITS) - 1;
 const BIT_ALIVE: u8 = 1 << 0;
 const BIT_NON_PRESSURED: u8 = 1 << 1;
 const BIT_UNCERTAIN: u8 = 1 << 2;
-const BIT_RAW_OVERLOADED: u8 = 1 << 3;
+/// Set only when a prefill worker is pressured solely by its raw overload flag (`load < threshold`),
+/// so clearing raw overload via an admission verdict could flip it back to unsaturated.
+const BIT_OVERLOAD_ONLY: u8 = 1 << 3;
+
+const SEQ_IN_FLIGHT_BITS: u32 = 20;
+const SEQ_IN_FLIGHT_MASK: u64 = (1u64 << SEQ_IN_FLIGHT_BITS) - 1;
+const SEQ_EPOCH_STEP: u64 = 1u64 << SEQ_IN_FLIGHT_BITS;
 
 /// `(kv_usage_permille, reported_load, position)` entry for an overflow-capable target.
 pub type OverflowTarget = (u16, u32, u32);
 type CutTargets = Box<[Box<[OverflowTarget]>]>;
+
+#[cfg(test)]
+std::thread_local! {
+    static MASKED_READ_HOOK: std::cell::Cell<Option<fn()>> = const { std::cell::Cell::new(None) };
+}
+
+#[inline(always)]
+fn masked_read_hook() {
+    #[cfg(test)]
+    if let Some(f) = MASKED_READ_HOOK.get() {
+        f();
+    }
+}
 
 /// Side-specific rule governing pool pressure detection and overflow target eligibility.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -65,6 +85,44 @@ impl OverflowSideRule {
             } => target_ceiling_permille,
         }
     }
+
+    #[inline]
+    const fn worker_param(self, (kv, running, queued): (u16, u32, u32)) -> u32 {
+        match self {
+            Self::Prefill { load_threshold, .. } => {
+                if running.saturating_add(queued) >= load_threshold {
+                    0
+                } else {
+                    load_threshold - queued
+                }
+            }
+            Self::Decode {
+                surge_kv_threshold_permille,
+                ..
+            } => {
+                if kv < surge_kv_threshold_permille {
+                    1
+                } else {
+                    0
+                }
+            }
+            Self::TargetsOnly { .. } => 0,
+        }
+    }
+}
+
+/// O(1) summary of admission verdicts covering the prefill pool for this request.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PrefillVerdicts {
+    /// No admission verdicts apply to prefill workers.
+    #[default]
+    None,
+    /// Every staffed prefill worker currently has admission room (`Some(false)` clears raw overload).
+    AllHaveRoom,
+    /// Zero staffed prefill workers currently have admission room (`Some(true)` forces overload).
+    AllOverloaded,
+    /// Mixed per-worker or per-request admission verdicts; consult effective rows if needed.
+    Mixed,
 }
 
 /// Scope within a pool matching a request's allowed worker positions.
@@ -74,6 +132,31 @@ pub enum OverflowScope {
     Cut(usize),
     Empty,
     Custom,
+}
+
+#[derive(Debug)]
+enum UrlPositions {
+    One(u32),
+    Many(Vec<u32>),
+}
+
+impl UrlPositions {
+    fn push(&mut self, pos: u32) {
+        match self {
+            Self::One(first) => {
+                let first = *first;
+                *self = Self::Many(vec![first, pos]);
+            }
+            Self::Many(list) => list.push(pos),
+        }
+    }
+
+    fn as_slice(&self) -> &[u32] {
+        match self {
+            Self::One(pos) => std::slice::from_ref(pos),
+            Self::Many(list) => list,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -148,6 +231,12 @@ impl CutTopology {
     }
 }
 
+#[derive(Debug, Default)]
+struct MembershipFlags {
+    in_flight_mutations: AtomicUsize,
+    invalidated: AtomicBool,
+}
+
 #[inline]
 const fn pack_bits(bits: u8) -> u64 {
     let mut packed = 0u64;
@@ -160,7 +249,7 @@ const fn pack_bits(bits: u8) -> u64 {
     if bits & BIT_UNCERTAIN != 0 {
         packed |= 1u64 << (LANE_BITS * 2);
     }
-    if bits & BIT_RAW_OVERLOADED != 0 {
+    if bits & BIT_OVERLOAD_ONLY != 0 {
         packed |= 1u64 << (LANE_BITS * 3);
     }
     packed
@@ -174,6 +263,25 @@ fn basic_non_superseded(worker: &Arc<dyn Worker>) -> Option<&BasicWorker> {
         .filter(|b| !b.superseded.load(Ordering::Acquire))
 }
 
+fn update_sorted_targets(
+    list: &mut Vec<OverflowTarget>,
+    old: Option<OverflowTarget>,
+    new: Option<OverflowTarget>,
+) {
+    if old == new {
+        return;
+    }
+    if let Some(old_entry) = old {
+        if let Ok(pos) = list.binary_search(&old_entry) {
+            list.remove(pos);
+        }
+    }
+    if let Some(new_entry) = new {
+        let pos = list.binary_search(&new_entry).unwrap_or_else(|i| i);
+        list.insert(pos, new_entry);
+    }
+}
+
 /// Coherent overflow pressure counts and sorted target lists pinned to one [`LoadSnapshot`]
 /// generation.
 #[derive(Debug)]
@@ -181,31 +289,53 @@ pub struct PoolOverflowSnapshot {
     source: Option<Weak<LoadSnapshot>>,
     source_stream: u64,
     source_sequence: u64,
+    /// Highest sequence on `source_stream` verified to have zero load changes for this pool.
+    verified_sequence: AtomicU64,
     rule: OverflowSideRule,
     pressure_enabled: bool,
+    flags: Arc<MembershipFlags>,
     topology: Arc<CutTopology>,
     all_targets: Box<[OverflowTarget]>,
     cut_targets: CutTargets,
+    /// Per-worker `(kv_usage_permille, running, queued)` captured from this `LoadSnapshot`.
+    worker_loads: Box<[(u16, u32, u32)]>,
     /// Prefill: effective in-flight saturation threshold (`0` when reported load already meets it).
     /// Decode: `1` when reported KV usage is strictly below `surge_kv_threshold_permille`.
     worker_param: Box<[u32]>,
     worker_lock: Box<[Mutex<u8>]>,
     worker_bits: Box<[AtomicU8]>,
+    /// Seqlock versioning `worker_bits` and `scopes` together for consistent masked reads.
+    state_seq: AtomicU64,
     /// Scope `0` is the whole pool; `1 + c` is cut `c`. Four 16-bit lanes:
-    /// `[raw_overloaded | uncertain | non_pressured | alive]`.
+    /// `[overload_only | uncertain | non_pressured | alive]`.
     scopes: Box<[AtomicU64]>,
-    in_flight_mutations: AtomicUsize,
-    invalidated: AtomicBool,
 }
 
 impl PoolOverflowSnapshot {
     #[inline]
-    fn matches_source(&self, loads: Option<&Arc<LoadSnapshot>>) -> bool {
+    fn covers(&self, loads: Option<&Arc<LoadSnapshot>>) -> bool {
         match (&self.source, loads) {
             (None, None) => true,
-            (Some(weak), Some(loads)) => ptr::eq(weak.as_ptr(), Arc::as_ptr(loads)),
+            (Some(weak), Some(loads)) => {
+                if ptr::eq(weak.as_ptr(), Arc::as_ptr(loads)) {
+                    return true;
+                }
+                let (stream, seq) = loads.stream_sequence();
+                stream != 0
+                    && self.source_stream == stream
+                    && seq >= self.source_sequence
+                    && seq <= self.verified_sequence.load(Ordering::Acquire)
+            }
             _ => false,
         }
+    }
+
+    #[inline]
+    fn verified_cursor(&self) -> LoadCursor {
+        LoadCursor::from_parts(
+            self.source_stream,
+            self.verified_sequence.load(Ordering::Acquire),
+        )
     }
 
     #[inline]
@@ -214,7 +344,13 @@ impl PoolOverflowSnapshot {
             OverflowRouting::Unroutable => 0,
             OverflowRouting::Uncertain => BIT_UNCERTAIN,
             OverflowRouting::Overloaded => match self.rule {
-                OverflowSideRule::Prefill { .. } => BIT_ALIVE | BIT_RAW_OVERLOADED,
+                OverflowSideRule::Prefill { .. } => {
+                    if load < self.worker_param[idx] as usize {
+                        BIT_ALIVE | BIT_OVERLOAD_ONLY
+                    } else {
+                        BIT_ALIVE
+                    }
+                }
                 OverflowSideRule::Decode { .. } => {
                     if self.worker_param[idx] != 0 {
                         BIT_ALIVE | BIT_NON_PRESSURED
@@ -244,9 +380,10 @@ impl PoolOverflowSnapshot {
         }
     }
 
-    /// Re-read `rt`'s atomic overflow routing state and in-flight load under `worker_lock[idx]`
-    /// and apply the exact delta to every affected scope.
-    pub(crate) fn refresh_worker(&self, idx: usize, rt: &WorkerRuntime) {
+    fn refresh_worker(&self, idx: usize, rt: &WorkerRuntime) {
+        if !self.pressure_enabled {
+            return;
+        }
         let Some(lock) = self.worker_lock.get(idx) else {
             return;
         };
@@ -260,6 +397,8 @@ impl PoolOverflowSnapshot {
         }
         let delta = pack_bits(next).wrapping_sub(pack_bits(old));
         *prev = next;
+        self.state_seq
+            .fetch_add(SEQ_EPOCH_STEP + 1, Ordering::AcqRel);
         self.worker_bits[idx].store(next, Ordering::Release);
         if delta != 0 {
             self.scopes[0].fetch_add(delta, Ordering::AcqRel);
@@ -267,37 +406,20 @@ impl PoolOverflowSnapshot {
                 self.scopes[scope_idx as usize].fetch_add(delta, Ordering::AcqRel);
             }
         }
+        self.state_seq.fetch_sub(1, Ordering::Release);
     }
 
+    /// Sorted overflow-capable targets for `scope` plus whether the slice already matches `scope`
+    /// exactly (`false` for [`OverflowScope::Custom`], where the full ranked list is returned).
     #[inline]
-    pub(crate) fn add_pending_mutations(&self, count: usize) {
-        self.in_flight_mutations.fetch_add(count, Ordering::AcqRel);
-    }
-
-    #[inline]
-    pub(crate) fn on_mutation_delta(&self, delta: i8) {
-        if delta > 0 {
-            self.in_flight_mutations
-                .fetch_add(delta as usize, Ordering::AcqRel);
-        } else if delta < 0 {
-            self.in_flight_mutations
-                .fetch_sub((-delta) as usize, Ordering::AcqRel);
-        }
-    }
-
-    #[inline]
-    pub(crate) fn invalidate(&self) {
-        self.invalidated.store(true, Ordering::Release);
-    }
-
-    /// Sorted overflow-capable targets for `scope`, or `None` for custom non-cut scopes.
-    #[inline]
-    pub fn targets_for(&self, scope: OverflowScope) -> Option<&[OverflowTarget]> {
+    pub fn targets_for(&self, scope: OverflowScope) -> (&[OverflowTarget], bool) {
         match scope {
-            OverflowScope::All => Some(&self.all_targets),
-            OverflowScope::Cut(cut) => Some(self.cut_targets.get(cut).map_or(&[][..], |v| &v[..])),
-            OverflowScope::Empty => Some(&[]),
-            OverflowScope::Custom => None,
+            OverflowScope::All => (&self.all_targets, true),
+            OverflowScope::Cut(cut) => {
+                (self.cut_targets.get(cut).map_or(&[][..], |v| &v[..]), true)
+            }
+            OverflowScope::Empty => (&[], true),
+            OverflowScope::Custom => (&self.all_targets, false),
         }
     }
 
@@ -308,11 +430,11 @@ impl PoolOverflowSnapshot {
         scope: OverflowScope,
         stalled: &[u32],
         held: &[u32],
-        has_verdicts: bool,
+        verdicts: PrefillVerdicts,
     ) -> Option<bool> {
         if !self.pressure_enabled
-            || self.invalidated.load(Ordering::Acquire)
-            || self.in_flight_mutations.load(Ordering::Acquire) != 0
+            || self.flags.invalidated.load(Ordering::Acquire)
+            || self.flags.in_flight_mutations.load(Ordering::Acquire) != 0
         {
             return None;
         }
@@ -322,15 +444,26 @@ impl PoolOverflowSnapshot {
             OverflowScope::Empty => return Some(false),
             OverflowScope::Custom => return None,
         };
+        let has_masks = !stalled.is_empty() || !held.is_empty();
+        let seq_before = if has_masks {
+            let seq = self.state_seq.load(Ordering::Acquire);
+            if seq & SEQ_IN_FLIGHT_MASK != 0 {
+                return None;
+            }
+            seq
+        } else {
+            0
+        };
         let word = self.scopes.get(scope_idx)?.load(Ordering::Acquire);
         let mut alive = (word & LANE_MASK) as u32;
         let mut non_pressured = ((word >> LANE_BITS) & LANE_MASK) as u32;
         let uncertain = ((word >> (LANE_BITS * 2)) & LANE_MASK) as u32;
-        let mut raw_overloaded = ((word >> (LANE_BITS * 3)) & LANE_MASK) as u32;
+        let mut overload_only = ((word >> (LANE_BITS * 3)) & LANE_MASK) as u32;
         if uncertain != 0 {
             return None;
         }
-        if !stalled.is_empty() || !held.is_empty() {
+        if has_masks {
+            masked_read_hook();
             let cut = match scope {
                 OverflowScope::Cut(c) => Some(c),
                 _ => None,
@@ -351,37 +484,455 @@ impl PoolOverflowSnapshot {
                 if bits & BIT_NON_PRESSURED != 0 {
                     non_pressured = non_pressured.saturating_sub(1);
                 }
-                if bits & BIT_RAW_OVERLOADED != 0 {
-                    raw_overloaded = raw_overloaded.saturating_sub(1);
+                if bits & BIT_OVERLOAD_ONLY != 0 {
+                    overload_only = overload_only.saturating_sub(1);
                 }
                 true
             });
-            if !ok {
+            fence(Ordering::Acquire);
+            if !ok || self.state_seq.load(Ordering::Relaxed) != seq_before {
                 return None;
             }
         }
-        let pressured = alive > 0 && non_pressured == 0;
-        if has_verdicts
-            && matches!(self.rule, OverflowSideRule::Prefill { .. })
-            && (!pressured || raw_overloaded > 0)
-        {
-            return None;
+        if alive == 0 {
+            return Some(false);
         }
-        Some(pressured)
+        let raw_pressured = non_pressured == 0;
+        if !matches!(self.rule, OverflowSideRule::Prefill { .. }) {
+            return Some(raw_pressured);
+        }
+        let load_pressured = raw_pressured && overload_only == 0;
+        match verdicts {
+            PrefillVerdicts::None => Some(raw_pressured),
+            PrefillVerdicts::AllOverloaded => Some(true),
+            PrefillVerdicts::AllHaveRoom => Some(load_pressured),
+            PrefillVerdicts::Mixed => load_pressured.then_some(true),
+        }
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct PoolOverflowInner {
+    rule: OverflowSideRule,
+    local_overflow: Box<[bool]>,
+    workers: Box<[Weak<dyn Worker>]>,
+    runtimes: Box<[Arc<WorkerRuntime>]>,
+    by_url: FxHashMap<Arc<str>, UrlPositions>,
+    attached_load_thresholds: Box<[AtomicU64]>,
+    flags: Arc<MembershipFlags>,
+    topology: Arc<CutTopology>,
+    background_registered: AtomicBool,
+    update_lock: Mutex<()>,
+    snapshot: ArcSwapOption<PoolOverflowSnapshot>,
+    previous: ArcSwapOption<PoolOverflowSnapshot>,
+    building: ArcSwapOption<PoolOverflowSnapshot>,
+    #[cfg(test)]
+    build_count: AtomicUsize,
+}
+
+struct BuiltSnapshotData {
+    worker_loads: Box<[(u16, u32, u32)]>,
+    worker_param: Box<[u32]>,
+    all_targets: Box<[OverflowTarget]>,
+    cut_targets: CutTargets,
+    track_pressure: bool,
+}
+
+impl PoolOverflowInner {
+    pub(crate) fn on_worker_routing_changed(&self, idx: usize, rt: &WorkerRuntime) {
+        let cur = self.snapshot.load();
+        if let Some(snap) = cur.as_deref() {
+            snap.refresh_worker(idx, rt);
+        }
+        let prev = self.previous.load();
+        if let Some(p) = prev.as_deref() {
+            if cur.as_deref().is_none_or(|c| !ptr::eq(c, p)) {
+                p.refresh_worker(idx, rt);
+            }
+        }
+        let building = self.building.load();
+        if let Some(b) = building.as_deref() {
+            if cur.as_deref().is_none_or(|c| !ptr::eq(c, b)) {
+                b.refresh_worker(idx, rt);
+            }
+        }
+    }
+
+    pub(crate) fn on_worker_load_changed(&self, idx: usize, rt: &WorkerRuntime) {
+        self.on_worker_routing_changed(idx, rt);
+    }
+
+    #[inline]
+    pub(crate) fn add_pending_mutations(&self, count: usize) {
+        self.flags
+            .in_flight_mutations
+            .fetch_add(count, Ordering::AcqRel);
+    }
+
+    #[inline]
+    pub(crate) fn on_mutation_delta(&self, delta: i8) {
+        if delta > 0 {
+            self.flags
+                .in_flight_mutations
+                .fetch_add(delta as usize, Ordering::AcqRel);
+        } else if delta < 0 {
+            self.flags
+                .in_flight_mutations
+                .fetch_sub((-delta) as usize, Ordering::AcqRel);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn invalidate(&self) {
+        self.flags.invalidated.store(true, Ordering::Release);
+    }
+
+    /// Check if `loads` belongs to `cached`'s stream with zero changed URLs in this pool; if so,
+    /// advance `cached.verified_sequence` lock-free and return `true`.
+    fn try_skip_unrelated(&self, cached: &PoolOverflowSnapshot, loads: &LoadSnapshot) -> bool {
+        let (stream, seq) = loads.stream_sequence();
+        if stream == 0 || cached.source_stream != stream {
+            return false;
+        }
+        let verified = cached.verified_sequence.load(Ordering::Acquire);
+        if seq <= verified {
+            return seq >= cached.source_sequence;
+        }
+        let Some(changed) = loads.changed_since(LoadCursor::from_parts(stream, verified)) else {
+            return false;
+        };
+        for url in changed {
+            if self.by_url.contains_key(url) {
+                return false;
+            }
+        }
+        cached.verified_sequence.fetch_max(seq, Ordering::Release);
+        true
+    }
+
+    fn read_worker_load(
+        &self,
+        idx: usize,
+        worker: &dyn Worker,
+        loads: Option<&LoadSnapshot>,
+    ) -> (u16, u32, u32) {
+        let Some(loads) = loads else {
+            return (0, 0, 0);
+        };
+        let row = match self.runtimes.get(idx) {
+            Some(rt) => loads.scored_row_by_key(rt.load_key(), worker),
+            None => loads.scored_row_for(worker),
+        };
+        row.map_or((0, 0, 0), |r| {
+            (
+                r.summary.kv_usage_permille,
+                r.summary.running,
+                r.summary.queued,
+            )
+        })
+    }
+
+    fn sync_load_watcher(self: &Arc<Self>, idx: usize, cur_k: u32, prev_k: u32) {
+        if !matches!(self.rule, OverflowSideRule::Prefill { .. }) {
+            return;
+        }
+        let Some(rt) = self.runtimes.get(idx) else {
+            return;
+        };
+        let (a, b) = if cur_k == prev_k {
+            (cur_k, 0)
+        } else if cur_k == 0 {
+            (prev_k, 0)
+        } else if prev_k == 0 {
+            (cur_k, 0)
+        } else if cur_k < prev_k {
+            (cur_k, prev_k)
+        } else {
+            (prev_k, cur_k)
+        };
+        let packed = (u64::from(b) << 32) | u64::from(a);
+        if self.attached_load_thresholds[idx].load(Ordering::Relaxed) == packed {
+            return;
+        }
+        rt.update_overflow_load(self, idx as u32, a as usize, b as usize);
+        self.attached_load_thresholds[idx].store(packed, Ordering::Relaxed);
+    }
+
+    fn publish_next(
+        self: &Arc<Self>,
+        cached: Option<&Arc<PoolOverflowSnapshot>>,
+        loads: Option<&Arc<LoadSnapshot>>,
+        data: BuiltSnapshotData,
+    ) -> Arc<PoolOverflowSnapshot> {
+        let BuiltSnapshotData {
+            worker_loads,
+            worker_param,
+            all_targets,
+            cut_targets,
+            track_pressure,
+        } = data;
+        #[cfg(test)]
+        self.build_count.fetch_add(1, Ordering::Relaxed);
+        let n = worker_loads.len();
+        let (source, source_stream, source_sequence) = match loads {
+            Some(l) => {
+                let (stream, seq) = l.stream_sequence();
+                (Some(Arc::downgrade(l)), stream, seq)
+            }
+            None => (None, 0, 0),
+        };
+        let scope_count = if track_pressure {
+            self.topology.num_cuts() + 1
+        } else {
+            0
+        };
+        let next = Arc::new(PoolOverflowSnapshot {
+            source,
+            source_stream,
+            source_sequence,
+            verified_sequence: AtomicU64::new(source_sequence),
+            rule: self.rule,
+            pressure_enabled: track_pressure,
+            flags: Arc::clone(&self.flags),
+            topology: Arc::clone(&self.topology),
+            all_targets,
+            cut_targets,
+            worker_loads,
+            worker_param,
+            worker_lock: if track_pressure {
+                (0..n).map(|_| Mutex::new(0)).collect()
+            } else {
+                Box::default()
+            },
+            worker_bits: if track_pressure {
+                (0..n).map(|_| AtomicU8::new(0)).collect()
+            } else {
+                Box::default()
+            },
+            state_seq: AtomicU64::new(0),
+            scopes: (0..scope_count).map(|_| AtomicU64::new(0)).collect(),
+        });
+        self.previous.store(cached.cloned());
+        if track_pressure {
+            let prev_params = cached.map(|c| c.worker_param.as_ref());
+            for idx in 0..n {
+                let cur_k = next.worker_param[idx];
+                let prev_k = prev_params.and_then(|p| p.get(idx).copied()).unwrap_or(0);
+                self.sync_load_watcher(idx, cur_k, prev_k);
+            }
+            // Publish `building` before reading runtime state so concurrent transitions update it.
+            self.building.store(Some(Arc::clone(&next)));
+            for (idx, rt) in self.runtimes.iter().take(n).enumerate() {
+                next.refresh_worker(idx, rt);
+            }
+        }
+        self.snapshot.store(Some(Arc::clone(&next)));
+        self.building.store(None);
+        next
+    }
+
+    fn apply_under_lock(
+        self: &Arc<Self>,
+        workers: Option<&[Arc<dyn Worker>]>,
+        loads: Option<&Arc<LoadSnapshot>>,
+    ) -> Option<Arc<PoolOverflowSnapshot>> {
+        let cached = self.snapshot.load_full();
+        if let Some(existing) = cached.as_ref() {
+            if existing.covers(loads) {
+                return Some(Arc::clone(existing));
+            }
+            if let Some(loads) = loads {
+                if self.try_skip_unrelated(existing, loads) {
+                    return Some(Arc::clone(existing));
+                }
+                let (stream, seq) = loads.stream_sequence();
+                if stream != 0 && existing.source_stream == stream && seq < existing.source_sequence
+                {
+                    if let Some(prev) = self.previous.load_full() {
+                        if prev.covers(Some(loads)) {
+                            return Some(prev);
+                        }
+                    }
+                    return Some(Arc::clone(existing));
+                }
+            }
+        }
+
+        // Incremental O(Δ) path when `changed_since` reports the exact modified URLs.
+        if let (Some(existing), Some(loads)) = (cached.as_ref(), loads) {
+            if let Some(changed) = loads.changed_since(existing.verified_cursor()) {
+                let mut touched: Vec<usize> = Vec::new();
+                for url in changed {
+                    if let Some(positions) = self.by_url.get(url) {
+                        for &pos in positions.as_slice() {
+                            let idx = pos as usize;
+                            if !touched.contains(&idx) {
+                                touched.push(idx);
+                            }
+                        }
+                    }
+                }
+                if touched.is_empty() {
+                    let (_, seq) = loads.stream_sequence();
+                    existing.verified_sequence.fetch_max(seq, Ordering::Release);
+                    return Some(Arc::clone(existing));
+                }
+                if let Some(updated) = self.update_incremental(existing, workers, loads, &touched) {
+                    return Some(updated);
+                }
+            }
+        }
+
+        // Full build (initial snapshot, stream reset, or `stream == 0` synthetic snapshot).
+        self.build_full(cached.as_ref(), workers, loads)
+    }
+
+    fn update_incremental(
+        self: &Arc<Self>,
+        existing: &Arc<PoolOverflowSnapshot>,
+        workers: Option<&[Arc<dyn Worker>]>,
+        loads: &Arc<LoadSnapshot>,
+        touched: &[usize],
+    ) -> Option<Arc<PoolOverflowSnapshot>> {
+        let mut updates: Vec<(usize, (u16, u32, u32))> = Vec::with_capacity(touched.len());
+        let mut any_changed = false;
+        for &idx in touched {
+            let upgraded;
+            let worker_ref: &dyn Worker = match workers.and_then(|ws| ws.get(idx)) {
+                Some(w) => w.as_ref(),
+                None => {
+                    upgraded = self.workers.get(idx)?.upgrade()?;
+                    upgraded.as_ref()
+                }
+            };
+            let next_load = self.read_worker_load(idx, worker_ref, Some(loads));
+            if existing.worker_loads.get(idx).copied() != Some(next_load) {
+                any_changed = true;
+                updates.push((idx, next_load));
+            }
+        }
+        if !any_changed {
+            let (_, seq) = loads.stream_sequence();
+            existing.verified_sequence.fetch_max(seq, Ordering::Release);
+            return Some(Arc::clone(existing));
+        }
+
+        let ceiling = self.rule.target_ceiling_permille();
+        let mut worker_loads = existing.worker_loads.to_vec();
+        let mut worker_param = existing.worker_param.to_vec();
+        let mut all_targets = existing.all_targets.to_vec();
+        let mut cut_targets: Vec<Vec<OverflowTarget>> =
+            existing.cut_targets.iter().map(|c| c.to_vec()).collect();
+        let track_pressure = existing.pressure_enabled;
+
+        for (idx, next_load) in updates {
+            let old_load = worker_loads[idx];
+            worker_loads[idx] = next_load;
+            if track_pressure {
+                worker_param[idx] = self.rule.worker_param(next_load);
+            }
+            if self.local_overflow[idx] {
+                let old_target = (old_load.0 <= ceiling).then_some((
+                    old_load.0,
+                    old_load.1.saturating_add(old_load.2),
+                    idx as u32,
+                ));
+                let new_target = (next_load.0 <= ceiling).then_some((
+                    next_load.0,
+                    next_load.1.saturating_add(next_load.2),
+                    idx as u32,
+                ));
+                if old_target != new_target {
+                    update_sorted_targets(&mut all_targets, old_target, new_target);
+                    for &scope_idx in self.topology.scopes_for(idx) {
+                        let cut = (scope_idx - 1) as usize;
+                        if let Some(list) = cut_targets.get_mut(cut) {
+                            update_sorted_targets(list, old_target, new_target);
+                        }
+                    }
+                }
+            }
+        }
+
+        let cut_targets: CutTargets = cut_targets.into_iter().map(Vec::into_boxed_slice).collect();
+        Some(self.publish_next(
+            Some(existing),
+            Some(loads),
+            BuiltSnapshotData {
+                worker_loads: worker_loads.into_boxed_slice(),
+                worker_param: worker_param.into_boxed_slice(),
+                all_targets: all_targets.into_boxed_slice(),
+                cut_targets,
+                track_pressure,
+            },
+        ))
+    }
+
+    fn build_full(
+        self: &Arc<Self>,
+        cached: Option<&Arc<PoolOverflowSnapshot>>,
+        workers: Option<&[Arc<dyn Worker>]>,
+        loads: Option<&Arc<LoadSnapshot>>,
+    ) -> Option<Arc<PoolOverflowSnapshot>> {
+        let n = self.local_overflow.len();
+        let target_ceiling = self.rule.target_ceiling_permille();
+        let track_pressure =
+            !self.runtimes.is_empty() && !self.flags.invalidated.load(Ordering::Acquire);
+        let mut all_targets = Vec::new();
+        let mut worker_loads = Vec::with_capacity(n);
+        let mut worker_param = if track_pressure {
+            Vec::with_capacity(n)
+        } else {
+            Vec::new()
+        };
+        for idx in 0..n {
+            let upgraded;
+            let worker_ref: &dyn Worker = match workers.and_then(|ws| ws.get(idx)) {
+                Some(w) => w.as_ref(),
+                None => {
+                    upgraded = self.workers.get(idx)?.upgrade()?;
+                    upgraded.as_ref()
+                }
+            };
+            let load = self.read_worker_load(idx, worker_ref, loads.map(Arc::as_ref));
+            worker_loads.push(load);
+            if self.local_overflow[idx] && load.0 <= target_ceiling {
+                all_targets.push((load.0, load.1.saturating_add(load.2), idx as u32));
+            }
+            if track_pressure {
+                worker_param.push(self.rule.worker_param(load));
+            }
+        }
+        all_targets.sort_unstable();
+        let cut_targets: CutTargets = (0..self.topology.num_cuts())
+            .map(|cut| {
+                all_targets
+                    .iter()
+                    .copied()
+                    .filter(|&(_, _, pos)| self.topology.cut_contains(cut, pos))
+                    .collect()
+            })
+            .collect();
+        Some(self.publish_next(
+            cached,
+            loads,
+            BuiltSnapshotData {
+                worker_loads: worker_loads.into_boxed_slice(),
+                worker_param: worker_param.into_boxed_slice(),
+                all_targets: all_targets.into_boxed_slice(),
+                cut_targets,
+                track_pressure,
+            },
+        ))
     }
 }
 
 /// Opt-in per-pool overflow index built once per pool membership when `plans.pd-pair.overflow` is
-/// configured. Reads worker reports directly from [`LoadSnapshot`] and tracks live worker state
-/// through [`WorkerRuntime`] hooks with zero overhead on non-overflow pools.
+/// configured. Attaches runtime watchers once per membership, skips unrelated [`LoadSnapshot`]
+/// publications in O(1), and updates incrementally off the request path.
 #[derive(Debug)]
 pub struct PoolOverflowIndex {
-    rule: OverflowSideRule,
-    local_overflow: Box<[bool]>,
-    runtimes: Box<[Arc<WorkerRuntime>]>,
-    topology: Arc<CutTopology>,
-    build_lock: Mutex<()>,
-    snapshot: ArcSwapOption<PoolOverflowSnapshot>,
+    inner: Arc<PoolOverflowInner>,
 }
 
 impl PoolOverflowIndex {
@@ -402,7 +953,7 @@ impl PoolOverflowIndex {
             .collect();
         let can_track = !matches!(rule, OverflowSideRule::TargetsOnly { .. })
             && workers.len() <= MAX_TRACKED_WORKERS;
-        let runtimes = if can_track {
+        let runtimes: Box<[Arc<WorkerRuntime>]> = if can_track {
             workers
                 .iter()
                 .map(|w| basic_non_superseded(w).map(|b| b.runtime.load_full()))
@@ -411,178 +962,104 @@ impl PoolOverflowIndex {
         } else {
             Box::default()
         };
+        let mut by_url: FxHashMap<Arc<str>, UrlPositions> =
+            FxHashMap::with_capacity_and_hasher(workers.len(), Default::default());
+        let mut weak_workers = Vec::with_capacity(workers.len());
+        for (idx, worker) in workers.iter().enumerate() {
+            weak_workers.push(Arc::downgrade(worker));
+            let url: Arc<str> = Arc::from(worker.url());
+            by_url
+                .entry(url)
+                .and_modify(|entry| entry.push(idx as u32))
+                .or_insert(UrlPositions::One(idx as u32));
+        }
+        let attached_load_thresholds = (0..runtimes.len()).map(|_| AtomicU64::new(0)).collect();
         let topology = Arc::new(CutTopology::new(workers.len(), cut_places));
-        Some(Self {
+        let inner = Arc::new(PoolOverflowInner {
             rule,
             local_overflow,
+            workers: weak_workers.into_boxed_slice(),
             runtimes,
+            by_url,
+            attached_load_thresholds,
+            flags: Arc::new(MembershipFlags::default()),
             topology,
-            build_lock: Mutex::new(()),
+            background_registered: AtomicBool::new(false),
+            update_lock: Mutex::new(()),
             snapshot: ArcSwapOption::empty(),
-        })
+            previous: ArcSwapOption::empty(),
+            building: ArcSwapOption::empty(),
+            #[cfg(test)]
+            build_count: AtomicUsize::new(0),
+        });
+        if !inner.runtimes.is_empty() {
+            for (idx, rt) in inner.runtimes.iter().enumerate() {
+                rt.attach_overflow_routing(&inner, idx as u32);
+            }
+            if !workers.iter().all(|w| basic_non_superseded(w).is_some()) {
+                inner.invalidate();
+            }
+        }
+        Some(Self { inner })
     }
 
-    /// Return the coherent [`PoolOverflowSnapshot`] matching `loads` (building and publishing one
-    /// when the [`LoadSnapshot`] generation advances).
+    /// Returns `true` the first time this index is registered with a background load subscriber.
+    #[inline]
+    pub fn mark_background_registered(&self) -> bool {
+        if self.inner.background_registered.load(Ordering::Relaxed) {
+            return false;
+        }
+        !self
+            .inner
+            .background_registered
+            .swap(true, Ordering::AcqRel)
+    }
+
+    /// Update this pool's overflow snapshot off the request path when a new [`LoadSnapshot`]
+    /// arrives from the load monitor.
+    pub fn sync_loads(&self, loads: &Arc<LoadSnapshot>) {
+        if let Some(cached) = self.inner.snapshot.load_full() {
+            if cached.covers(Some(loads)) || self.inner.try_skip_unrelated(&cached, loads) {
+                return;
+            }
+        }
+        let _guard = self.inner.update_lock.lock();
+        let _ = self.inner.apply_under_lock(None, Some(loads));
+    }
+
+    /// Non-blocking request-path lookup of a coherent [`PoolOverflowSnapshot`]. Never waits on an
+    /// in-progress build and skips unrelated [`LoadSnapshot`] updates lock-free; returns `None`
+    /// only if the very first build is still running on another thread.
     pub fn snapshot_for(
         &self,
         workers: &[Arc<dyn Worker>],
         loads: Option<&Arc<LoadSnapshot>>,
-    ) -> Arc<PoolOverflowSnapshot> {
-        if let Some(cached) = self.snapshot.load_full() {
-            if cached.matches_source(loads) {
-                return cached;
-            }
-        }
-        self.build_and_publish(workers, loads)
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn build_and_publish(
-        &self,
-        workers: &[Arc<dyn Worker>],
-        loads: Option<&Arc<LoadSnapshot>>,
-    ) -> Arc<PoolOverflowSnapshot> {
-        let _guard = self.build_lock.lock();
-        let cached = self.snapshot.load_full();
+    ) -> Option<Arc<PoolOverflowSnapshot>> {
+        let cached = self.inner.snapshot.load_full();
         if let Some(existing) = cached.as_ref() {
-            if existing.matches_source(loads) {
-                return Arc::clone(existing);
+            if existing.covers(loads) {
+                return Some(Arc::clone(existing));
             }
-        }
-        let is_older = loads.is_some_and(|l| {
-            let (stream, seq) = l.stream_sequence();
-            stream != 0
-                && cached
-                    .as_deref()
-                    .is_some_and(|c| c.source_stream == stream && seq < c.source_sequence)
-        });
-        let attach = !is_older
-            && !self.runtimes.is_empty()
-            && self.runtimes.len() == workers.len()
-            && workers.iter().all(|w| basic_non_superseded(w).is_some());
-        let snap = self.build_snapshot(workers, loads, attach);
-        if !is_older {
-            self.snapshot.store(Some(Arc::clone(&snap)));
-        }
-        snap
-    }
-
-    fn build_snapshot(
-        &self,
-        workers: &[Arc<dyn Worker>],
-        loads: Option<&Arc<LoadSnapshot>>,
-        attach: bool,
-    ) -> Arc<PoolOverflowSnapshot> {
-        let n = workers.len().min(self.local_overflow.len());
-        let target_ceiling = self.rule.target_ceiling_permille();
-        let mut all_targets = Vec::new();
-        let mut worker_param = if attach { vec![0u32; n] } else { Vec::new() };
-        for (idx, worker) in workers.iter().take(n).enumerate() {
-            let (kv, running, queued) = match loads {
-                None => (0, 0, 0),
-                Some(loads) => {
-                    let row = match self.runtimes.get(idx) {
-                        Some(rt) => loads.scored_row_by_key(rt.load_key(), worker.as_ref()),
-                        None => loads.scored_row_for(worker.as_ref()),
-                    };
-                    row.map_or((0, 0, 0), |r| {
-                        (
-                            r.summary.kv_usage_permille,
-                            r.summary.running,
-                            r.summary.queued,
-                        )
-                    })
+            if let Some(prev) = self.inner.previous.load_full() {
+                if prev.covers(loads) {
+                    return Some(prev);
                 }
-            };
-            if self.local_overflow[idx] && kv <= target_ceiling {
-                all_targets.push((kv, running.saturating_add(queued), idx as u32));
             }
-            if attach {
-                worker_param[idx] = match self.rule {
-                    OverflowSideRule::Prefill { load_threshold, .. } => {
-                        if running.saturating_add(queued) >= load_threshold {
-                            0
-                        } else {
-                            load_threshold - queued
-                        }
-                    }
-                    OverflowSideRule::Decode {
-                        surge_kv_threshold_permille,
-                        ..
-                    } => u32::from(kv < surge_kv_threshold_permille),
-                    OverflowSideRule::TargetsOnly { .. } => 0,
-                };
-            }
-        }
-        all_targets.sort_unstable();
-        let cut_targets: CutTargets = (0..self.topology.num_cuts())
-            .map(|cut| {
-                all_targets
-                    .iter()
-                    .copied()
-                    .filter(|&(_, _, pos)| self.topology.cut_contains(cut, pos))
-                    .collect()
-            })
-            .collect();
-        let (source, source_stream, source_sequence) = match loads {
-            Some(l) => {
-                let (stream, seq) = l.stream_sequence();
-                (Some(Arc::downgrade(l)), stream, seq)
-            }
-            None => (None, 0, 0),
-        };
-        let scope_count = if attach {
-            self.topology.num_cuts() + 1
-        } else {
-            0
-        };
-        let snap = Arc::new(PoolOverflowSnapshot {
-            source,
-            source_stream,
-            source_sequence,
-            rule: self.rule,
-            pressure_enabled: attach,
-            topology: Arc::clone(&self.topology),
-            all_targets: all_targets.into_boxed_slice(),
-            cut_targets,
-            worker_param: worker_param.into_boxed_slice(),
-            worker_lock: if attach {
-                (0..n).map(|_| Mutex::new(0)).collect()
-            } else {
-                Box::default()
-            },
-            worker_bits: if attach {
-                (0..n).map(|_| AtomicU8::new(0)).collect()
-            } else {
-                Box::default()
-            },
-            scopes: (0..scope_count).map(|_| AtomicU64::new(0)).collect(),
-            in_flight_mutations: AtomicUsize::new(0),
-            invalidated: AtomicBool::new(false),
-        });
-        if attach {
-            let track_load = matches!(self.rule, OverflowSideRule::Prefill { .. });
-            for (idx, rt) in self.runtimes.iter().take(n).enumerate() {
-                rt.attach_overflow_routing(&snap, idx as u32);
-                if track_load {
-                    let threshold = snap.worker_param[idx] as usize;
-                    if threshold > 0 {
-                        rt.attach_overflow_load(&snap, idx as u32, threshold);
-                    }
+            if let Some(loads) = loads {
+                if self.inner.try_skip_unrelated(existing, loads) {
+                    return Some(Arc::clone(existing));
                 }
-                snap.refresh_worker(idx, rt);
-            }
-            if !workers
-                .iter()
-                .take(n)
-                .all(|w| basic_non_superseded(w).is_some())
-            {
-                snap.invalidate();
+                let (stream, seq) = loads.stream_sequence();
+                if stream != 0 && existing.source_stream == stream && seq < existing.source_sequence
+                {
+                    return Some(Arc::clone(existing));
+                }
             }
         }
-        snap
+        let Some(_guard) = self.inner.update_lock.try_lock() else {
+            return cached;
+        };
+        self.inner.apply_under_lock(Some(workers), loads).or(cached)
     }
 }
 
@@ -637,7 +1114,7 @@ mod tests {
             builder::BasicWorkerBuilder,
         },
         labels::SUPPORTS_LOCAL_OVERFLOW_LABEL,
-        load::state::LoadSnapshot,
+        load::state::{LoadSnapshot, LoadState},
         model_card::ModelCard,
         registry::{RoutingSnapshot, WorkerRegistry},
         runtime::{
@@ -687,6 +1164,14 @@ mod tests {
         })
     }
 
+    fn publish_worker_load(
+        state: &LoadState<RoutingSnapshot>,
+        worker: &Arc<dyn Worker>,
+        resp: WorkerLoadResponse,
+    ) -> Arc<LoadSnapshot> {
+        state.publish_report_for_test(worker, resp)
+    }
+
     #[test]
     fn stalled_overloaded_decode_is_not_counted_alive() {
         let d0 = make_worker("grpc://ov-stalled-d0:39000", WorkerType::Decode);
@@ -712,30 +1197,27 @@ mod tests {
             &[],
         )
         .unwrap();
-        let snap = index.snapshot_for(&workers, Some(&loads));
+        let snap = index.snapshot_for(&workers, Some(&loads)).unwrap();
         assert_eq!(
-            snap.is_pressured(OverflowScope::All, &[], &[], false),
+            snap.is_pressured(OverflowScope::All, &[], &[], PrefillVerdicts::None),
             Some(false)
         );
 
-        // Overloaded alone leaves low-KV d1 alive, so surge is still false.
         assert!(d1.set_overloaded(true));
         assert_eq!(
-            snap.is_pressured(OverflowScope::All, &[], &[], false),
+            snap.is_pressured(OverflowScope::All, &[], &[], PrefillVerdicts::None),
             Some(false)
         );
 
-        // Stalling the already-overloaded d1 must mark it unroutable so surging d0 triggers surge.
         assert!(d1.set_stall(Some(StallReason::Unreachable)));
         assert_eq!(
-            snap.is_pressured(OverflowScope::All, &[], &[], false),
+            snap.is_pressured(OverflowScope::All, &[], &[], PrefillVerdicts::None),
             Some(true)
         );
 
-        // Clearing stall while still overloaded makes d1 alive again -> surge clears.
         assert!(d1.set_stall(None));
         assert_eq!(
-            snap.is_pressured(OverflowScope::All, &[], &[], false),
+            snap.is_pressured(OverflowScope::All, &[], &[], PrefillVerdicts::None),
             Some(false)
         );
     }
@@ -772,25 +1254,23 @@ mod tests {
             &[],
         )
         .unwrap();
-        let snap = index.snapshot_for(&workers, Some(&loads));
+        let snap = index.snapshot_for(&workers, Some(&loads)).unwrap();
         assert_eq!(
-            snap.is_pressured(OverflowScope::All, &[], &[], false),
+            snap.is_pressured(OverflowScope::All, &[], &[], PrefillVerdicts::None),
             Some(false)
         );
 
-        // Make the three low-KV workers circuit-open, unreachable, and wedged respectively.
         workers[0].record_outcome(500);
         assert!(workers[1].set_stall(Some(StallReason::Unreachable)));
         assert!(workers[2].set_stall(Some(StallReason::Wedged)));
-        // All three are definitely unroutable (not Uncertain), so O(1) reports Some(true).
         assert_eq!(
-            snap.is_pressured(OverflowScope::All, &[], &[], false),
+            snap.is_pressured(OverflowScope::All, &[], &[], PrefillVerdicts::None),
             Some(true)
         );
     }
 
     #[test]
-    fn prefill_load_watch_skips_non_boundary_dispatches_and_flips_on_overload() {
+    fn prefill_load_watch_skips_non_boundary_dispatches_and_tracks_overload_only() {
         let p0 = make_worker("grpc://ov-watch-p0:39200", WorkerType::Prefill);
         let p1 = make_worker("grpc://ov-watch-p1:39201", WorkerType::Prefill);
         let workers = vec![Arc::clone(&p0), Arc::clone(&p1)];
@@ -814,24 +1294,22 @@ mod tests {
             &[],
         )
         .unwrap();
-        let snap = index.snapshot_for(&workers, Some(&loads));
+        let snap = index.snapshot_for(&workers, Some(&loads)).unwrap();
         assert_eq!(
-            snap.is_pressured(OverflowScope::All, &[], &[], false),
+            snap.is_pressured(OverflowScope::All, &[], &[], PrefillVerdicts::None),
             Some(false)
         );
 
         reset_overflow_load_slow_calls_for_test();
-        // 0 -> 1 -> 2 -> 3 stays strictly below threshold 4: zero slow-path calls.
         for _ in 0..3 {
             p0.increment_load();
         }
         assert_eq!(overflow_load_slow_calls_for_test(), 0);
         assert_eq!(
-            snap.is_pressured(OverflowScope::All, &[], &[], false),
+            snap.is_pressured(OverflowScope::All, &[], &[], PrefillVerdicts::None),
             Some(false)
         );
 
-        // 3 -> 4 crosses boundary once; 4 -> 5 -> 6 -> 5 -> 4 never enters slow path.
         p0.increment_load();
         assert_eq!(overflow_load_slow_calls_for_test(), 1);
         p0.increment_load();
@@ -840,37 +1318,184 @@ mod tests {
         p0.decrement_load();
         assert_eq!(overflow_load_slow_calls_for_test(), 1);
 
-        // Flipping p1 overloaded directly updates this pool in O(1) without word rescans.
+        // Flipping p1 overloaded while p1.load == 0 sets BIT_OVERLOAD_ONLY.
         assert!(p1.set_overloaded(true));
         assert_eq!(
-            snap.is_pressured(OverflowScope::All, &[], &[], false),
+            snap.is_pressured(OverflowScope::All, &[], &[], PrefillVerdicts::None),
             Some(true)
         );
-        // With admission verdicts active and a raw-overloaded prefill in scope, return None.
-        assert_eq!(snap.is_pressured(OverflowScope::All, &[], &[], true), None);
-
-        // Clear p1 overload and saturate p1 purely via load -> verdicts can still answer Some(true).
-        assert!(p1.set_overloaded(false));
+        // Under AllHaveRoom, clearing raw overload leaves p1 unsaturated -> Some(false) in O(1).
         assert_eq!(
-            snap.is_pressured(OverflowScope::All, &[], &[], false),
+            snap.is_pressured(OverflowScope::All, &[], &[], PrefillVerdicts::AllHaveRoom),
             Some(false)
         );
+        // Under AllOverloaded -> Some(true) in O(1).
+        assert_eq!(
+            snap.is_pressured(OverflowScope::All, &[], &[], PrefillVerdicts::AllOverloaded),
+            Some(true)
+        );
+        // Under Mixed -> None (falls back to effective rows).
+        assert_eq!(
+            snap.is_pressured(OverflowScope::All, &[], &[], PrefillVerdicts::Mixed),
+            None
+        );
+
+        // Saturate p1 by load while STILL raw-overloaded -> BIT_OVERLOAD_ONLY clears -> even under
+        // AllHaveRoom or Mixed, O(1) knows clearing raw overload cannot clear load saturation!
         for _ in 0..4 {
             p1.increment_load();
         }
         assert_eq!(
-            snap.is_pressured(OverflowScope::All, &[], &[], true),
+            snap.is_pressured(OverflowScope::All, &[], &[], PrefillVerdicts::AllHaveRoom),
+            Some(true)
+        );
+        assert_eq!(
+            snap.is_pressured(OverflowScope::All, &[], &[], PrefillVerdicts::Mixed),
             Some(true)
         );
 
-        // Dropping p0 from 4 -> 3 crosses boundary once and clears saturation.
         reset_overflow_load_slow_calls_for_test();
         p0.decrement_load();
         assert_eq!(overflow_load_slow_calls_for_test(), 1);
         assert_eq!(
-            snap.is_pressured(OverflowScope::All, &[], &[], false),
+            snap.is_pressured(OverflowScope::All, &[], &[], PrefillVerdicts::None),
             Some(false)
         );
+    }
+
+    #[test]
+    fn masked_worker_recovering_mid_read_is_rejected_not_false_surge() {
+        let d0 = make_worker("grpc://ov-mask-d0:39250", WorkerType::Decode);
+        let d1 = make_worker("grpc://ov-mask-d1:39251", WorkerType::Decode);
+        let d2 = make_worker("grpc://ov-mask-d2:39252", WorkerType::Decode);
+        let workers = vec![Arc::clone(&d0), Arc::clone(&d1), Arc::clone(&d2)];
+        let registry = WorkerRegistry::<RoutingSnapshot>::new();
+        for w in &workers {
+            registry.register(Arc::clone(w)).unwrap();
+        }
+        assert!(d2.set_stall(Some(StallReason::Unreachable)));
+        let loads = make_snapshot(
+            &workers,
+            vec![
+                (d0.url().to_owned(), load_resp(100, 0, 0)),
+                (d1.url().to_owned(), load_resp(800, 1, 0)),
+                (d2.url().to_owned(), load_resp(100, 0, 0)),
+            ],
+        );
+        let index = PoolOverflowIndex::new(
+            &workers,
+            OverflowSideRule::Decode {
+                surge_kv_threshold_permille: 680,
+                target_ceiling_permille: 450,
+            },
+            &[],
+        )
+        .unwrap();
+        let snap = index.snapshot_for(&workers, Some(&loads)).unwrap();
+
+        std::thread_local! {
+            static RECOVER_TARGET: std::cell::RefCell<Option<Arc<dyn Worker>>> =
+                const { std::cell::RefCell::new(None) };
+        }
+        RECOVER_TARGET.with(|slot| *slot.borrow_mut() = Some(Arc::clone(&d2)));
+        MASKED_READ_HOOK.set(Some(|| {
+            RECOVER_TARGET.with(|slot| {
+                if let Some(w) = slot.borrow_mut().take() {
+                    assert!(w.set_stall(None));
+                }
+            });
+        }));
+        let mid_read = snap.is_pressured(OverflowScope::All, &[2], &[], PrefillVerdicts::None);
+        MASKED_READ_HOOK.set(None);
+        assert_eq!(
+            mid_read, None,
+            "seqlock must reject masked read when masked worker recovers between scope and bit loads"
+        );
+        assert_eq!(
+            snap.is_pressured(OverflowScope::All, &[2], &[], PrefillVerdicts::None),
+            Some(false)
+        );
+    }
+
+    #[test]
+    fn same_stream_unrelated_updates_skip_rebuilds_and_retained_gen_keeps_pressure() {
+        let registry = Arc::new(WorkerRegistry::<RoutingSnapshot>::new());
+        let decodes: Vec<Arc<dyn Worker>> = (0..33)
+            .map(|i| {
+                make_worker(
+                    &format!("grpc://ov-stream-d{i}:{}", 39400 + i),
+                    WorkerType::Decode,
+                )
+            })
+            .collect();
+        let unrelated = make_worker("grpc://ov-stream-other:39500", WorkerType::Decode);
+        for w in &decodes {
+            registry.register(Arc::clone(w)).unwrap();
+        }
+        registry.register(Arc::clone(&unrelated)).unwrap();
+
+        let state = LoadState::new(Arc::clone(&registry));
+        // Publish surging loads (800) for all 33 decodes on a real stream (stream != 0).
+        let mut gen_surging = state.snapshot();
+        for w in &decodes {
+            gen_surging = publish_worker_load(&state, w, load_resp(800, 1, 0));
+        }
+        let index = PoolOverflowIndex::new(
+            &decodes,
+            OverflowSideRule::Decode {
+                surge_kv_threshold_permille: 680,
+                target_ceiling_permille: 450,
+            },
+            &[],
+        )
+        .unwrap();
+        let snap_surging = index.snapshot_for(&decodes, Some(&gen_surging)).unwrap();
+        assert_eq!(index.inner.build_count.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            snap_surging.is_pressured(OverflowScope::All, &[], &[], PrefillVerdicts::None),
+            Some(true)
+        );
+
+        // Hold `routing_summaries` on every member to prove subsequent load updates never
+        // re-register routing observers or touch `routing_summaries` locks.
+        let rt_guards: Vec<_> = index
+            .inner
+            .runtimes
+            .iter()
+            .map(|rt| rt.lock_routing_summaries_for_test())
+            .collect();
+
+        // Publish 20 unrelated worker load updates: must skip rebuilds completely (build_count stays 1).
+        for step in 0..20 {
+            let gen_other = publish_worker_load(&state, &unrelated, load_resp(100 + step, 1, 0));
+            let s = index.snapshot_for(&decodes, Some(&gen_other)).unwrap();
+            assert!(Arc::ptr_eq(&s, &snap_surging));
+        }
+        assert_eq!(index.inner.build_count.load(Ordering::Relaxed), 1);
+
+        // Publish generation N+1 clearing surge on decodes[0] (KV 100), while another request still
+        // holds `gen_surging` (generation N). Both generations must keep usable O(1) pressure!
+        let gen_calm = publish_worker_load(&state, &decodes[0], load_resp(100, 0, 0));
+        let snap_calm = index.snapshot_for(&decodes, Some(&gen_calm)).unwrap();
+        assert_eq!(index.inner.build_count.load(Ordering::Relaxed), 2);
+        assert_eq!(
+            snap_calm.is_pressured(OverflowScope::All, &[], &[], PrefillVerdicts::None),
+            Some(false)
+        );
+        assert_eq!(snap_calm.targets_for(OverflowScope::All).0.len(), 1);
+
+        // Retained older generation N hits `previous` lock-free and STILL reports Some(true) in O(1)!
+        let retained = index.snapshot_for(&decodes, Some(&gen_surging)).unwrap();
+        assert_eq!(
+            retained.is_pressured(OverflowScope::All, &[], &[], PrefillVerdicts::None),
+            Some(true),
+            "retained generation N must keep usable O(1) pressure without replacing N+1"
+        );
+        assert_eq!(index.inner.build_count.load(Ordering::Relaxed), 2);
+        // Latest cache stays at N+1.
+        let still_calm = index.snapshot_for(&decodes, Some(&gen_calm)).unwrap();
+        assert!(Arc::ptr_eq(&still_calm, &snap_calm));
+        drop(rt_guards);
     }
 
     #[test]
@@ -907,7 +1532,7 @@ mod tests {
             )
             .unwrap(),
         );
-        let _ = index.snapshot_for(&workers, Some(&gen_a));
+        let _ = index.snapshot_for(&workers, Some(&gen_a)).unwrap();
         let done = Arc::new(AtomicBool::new(false));
         let reader_index = Arc::clone(&index);
         let reader_workers = workers.clone();
@@ -919,21 +1544,24 @@ mod tests {
             while !reader_done.load(Ordering::Relaxed) {
                 let loads = if flip { &reader_a } else { &reader_b };
                 flip = !flip;
-                let snap = reader_index.snapshot_for(&reader_workers, Some(loads));
+                let snap = reader_index
+                    .snapshot_for(&reader_workers, Some(loads))
+                    .unwrap();
                 assert_eq!(
-                    snap.is_pressured(OverflowScope::All, &[], &[], false),
+                    snap.is_pressured(OverflowScope::All, &[], &[], PrefillVerdicts::None),
                     Some(false),
                     "neither generation (100,800) nor (800,100) may ever transiently report surge"
                 );
-                let targets = snap.targets_for(OverflowScope::All).unwrap();
+                let (targets, _) = snap.targets_for(OverflowScope::All);
                 assert_eq!(targets.len(), 1);
             }
         });
         for i in 0..400 {
             let loads = if i % 2 == 0 { &gen_b } else { &gen_a };
-            let snap = index.snapshot_for(&workers, Some(loads));
+            index.sync_loads(loads);
+            let snap = index.snapshot_for(&workers, Some(loads)).unwrap();
             assert_eq!(
-                snap.is_pressured(OverflowScope::All, &[], &[], false),
+                snap.is_pressured(OverflowScope::All, &[], &[], PrefillVerdicts::None),
                 Some(false)
             );
         }

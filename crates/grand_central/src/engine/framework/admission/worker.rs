@@ -14,7 +14,7 @@ use std::{
 };
 
 use arc_swap::Guard;
-use smg_worker::identity::basic::Worker;
+use smg_worker::{identity::basic::Worker, overflow::PrefillVerdicts};
 use tracing::warn;
 
 use super::{
@@ -60,12 +60,43 @@ impl WorkerVerdicts<'_> {
             Self::Sized(v) => v,
         }
     }
+
+    #[inline]
+    pub(crate) fn prefill_verdicts(&self) -> PrefillVerdicts {
+        match self {
+            Self::Plain(v) => v.prefill_verdicts(false),
+            Self::Sized(v) => v.0.prefill_verdicts(v.0.limits.request_pools & 1 != 0),
+        }
+    }
 }
 
 impl<'a> Verdicts<'a> {
     pub(crate) const fn shut(mut self, shut: bool) -> Self {
         self.shut = shut;
         self
+    }
+
+    #[inline]
+    fn prefill_verdicts(&self, sized_prefill: bool) -> PrefillVerdicts {
+        if self.pools & 1 == 0 {
+            return PrefillVerdicts::None;
+        }
+        let lim = self.limits;
+        if lim.has_prefill_cut.load(Acquire) || lim.members[0].load(Acquire) != 2 {
+            return PrefillVerdicts::Mixed;
+        }
+        if self.shut && lim.queue_pools & 1 != 0 {
+            return PrefillVerdicts::AllOverloaded;
+        }
+        let room = lim.prefill_room[self.level].load(SeqCst);
+        let refused = lim.prefill_refused[self.level].load(SeqCst);
+        if room <= 0 && refused > 0 {
+            return PrefillVerdicts::AllOverloaded;
+        }
+        if !sized_prefill && !self.shut && refused <= 0 && room > 0 {
+            return PrefillVerdicts::AllHaveRoom;
+        }
+        PrefillVerdicts::Mixed
     }
 
     #[cold]
@@ -443,6 +474,27 @@ impl LoadLimits {
         let by = i32::from(refused(is)) - i32::from(refused(was));
         if by != 0 {
             self.refused.fetch_add(by, SeqCst);
+        }
+        if pool == 0 {
+            let levels = self.hold.entries.levels();
+            let was_live = was & RETIRED == 0;
+            let is_live = is & RETIRED == 0;
+            let was_word = self.verdict_word(was);
+            let is_word = self.verdict_word(is);
+            for level in 0..levels {
+                let was_open = was_live && has_room(was_word, level);
+                let is_open = is_live && has_room(is_word, level);
+                let open_delta = i32::from(is_open) - i32::from(was_open);
+                if open_delta != 0 {
+                    self.prefill_room[level].fetch_add(open_delta, SeqCst);
+                }
+                let was_refused = was_live && !was_open;
+                let is_refused = is_live && !is_open;
+                let refused_delta = i32::from(is_refused) - i32::from(was_refused);
+                if refused_delta != 0 {
+                    self.prefill_refused[level].fetch_add(refused_delta, SeqCst);
+                }
+            }
         }
         if !self.takes_ends {
             return;

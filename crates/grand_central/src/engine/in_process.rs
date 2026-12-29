@@ -66,14 +66,17 @@ use std::{
     ptr,
     sync::{
         atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering},
-        Arc, OnceLock,
+        Arc, OnceLock, Weak,
     },
     time::Instant,
 };
 
 use arc_swap::ArcSwap;
 use parking_lot::Mutex;
-use smg_worker::{identity::basic::Worker, load::state::LoadSnapshot, runtime::RoutingState};
+use smg_worker::{
+    identity::basic::Worker, load::state::LoadSnapshot, overflow::PoolOverflowIndex,
+    runtime::RoutingState,
+};
 
 pub use self::document::SpecHandle;
 #[cfg(test)]
@@ -240,6 +243,8 @@ pub struct InProcess {
     sheds: Box<sheds::Sheds>,
     found_seen: AtomicU64,
     found: Mutex<found_share::FoundShare>,
+    has_overflow_pools: AtomicBool,
+    overflow_pools: Mutex<Vec<Weak<PoolOverflowIndex>>>,
 }
 
 /// `repr(u8)` keeps the tag out of the niche of [`EncodeLists::prepared_input`], which every match
@@ -731,9 +736,48 @@ impl InProcess {
             sheds: sheds::Sheds::new(),
             found_seen: AtomicU64::new(task::UNSEEN),
             found: Mutex::default(),
+            has_overflow_pools: AtomicBool::new(false),
+            overflow_pools: Mutex::new(Vec::new()),
         };
         engine.keep_bookings(&engine.document.load());
         engine
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(super) fn register_overflow_pool(&self, index: &Arc<PoolOverflowIndex>) {
+        if !index.mark_background_registered() {
+            return;
+        }
+        let mut pools = self.overflow_pools.lock();
+        pools.retain(|w| w.strong_count() > 0);
+        pools.push(Arc::downgrade(index));
+        self.has_overflow_pools.store(true, Ordering::Release);
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(super) fn sync_overflow_pools(&self, newest: &Arc<LoadSnapshot>) {
+        let live: Vec<Arc<PoolOverflowIndex>> = {
+            let mut pools = self.overflow_pools.lock();
+            let mut out = Vec::with_capacity(pools.len());
+            let mut i = 0;
+            while i < pools.len() {
+                if let Some(index) = pools[i].upgrade() {
+                    out.push(index);
+                    i += 1;
+                } else {
+                    pools.swap_remove(i);
+                }
+            }
+            if pools.is_empty() {
+                self.has_overflow_pools.store(false, Ordering::Release);
+            }
+            out
+        };
+        for index in live {
+            index.sync_loads(newest);
+        }
     }
 
     /// Keeps `document`'s booking table while it lives or still holds a booking; drops empty

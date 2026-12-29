@@ -430,27 +430,31 @@ fn select_overflow_targets(
     ceiling_permille: u16,
     check_capacity: impl Fn(&Candidate) -> bool,
 ) -> Option<(Targets, Survivors)> {
-    let mut best: [Option<(u16, u32, u32, Target)>; MAX_TARGETS] = [None; MAX_TARGETS];
-    let mut len = 0usize;
-    let mut eligible = 0u32;
-    let mut stopped_early = false;
+    struct TargetPick {
+        best: [Option<(u16, u32, u32, Target)>; MAX_TARGETS],
+        len: usize,
+        eligible: u32,
+        stopped_early: bool,
+    }
+    let mut pick = TargetPick {
+        best: [None; MAX_TARGETS],
+        len: 0,
+        eligible: 0,
+        stopped_early: false,
+    };
     #[cfg(feature = "in-process")]
-    let scoped_targets = lookup.and_then(|ov| ov.targets_for(cx));
-    #[cfg(feature = "in-process")]
-    let sorted = scoped_targets.is_some();
-    #[cfg(not(feature = "in-process"))]
-    let sorted = false;
-    let mut consider = |row: &Candidate| -> bool {
+    let indexed_targets = lookup.map(|ov| ov.targets_for(cx));
+    let consider = |pick: &mut TargetPick, row: &Candidate, sorted: bool| -> bool {
         let (kv, reported_load) = load_stats(row);
         if kv > ceiling_permille {
             return sorted;
         }
         if sorted
-            && len == MAX_TARGETS
-            && best[MAX_TARGETS - 1]
+            && pick.len == MAX_TARGETS
+            && pick.best[MAX_TARGETS - 1]
                 .is_some_and(|last| (kv, reported_load, row.position) >= (last.0, last.1, last.2))
         {
-            stopped_early = true;
+            pick.stopped_early = true;
             return true;
         }
         if !row.local_overflow
@@ -483,7 +487,7 @@ fn select_overflow_targets(
         {
             return false;
         }
-        eligible = eligible.saturating_add(1);
+        pick.eligible = pick.eligible.saturating_add(1);
         let key = (
             kv,
             overflow_worker_load(
@@ -495,14 +499,14 @@ fn select_overflow_targets(
             row.position,
         );
         let entry = (key.0, key.1, key.2, target_of(row));
-        let mut pos = len;
+        let mut pos = pick.len;
         while pos > 0 {
-            if let Some(prev) = best[pos - 1] {
+            if let Some(prev) = pick.best[pos - 1] {
                 if (prev.0, prev.1, prev.2) <= key {
                     break;
                 }
                 if pos < MAX_TARGETS {
-                    best[pos] = Some(prev);
+                    pick.best[pos] = Some(prev);
                 }
                 pos -= 1;
             } else {
@@ -510,59 +514,92 @@ fn select_overflow_targets(
             }
         }
         if pos < MAX_TARGETS {
-            best[pos] = Some(entry);
-            if len < MAX_TARGETS {
-                len += 1;
+            pick.best[pos] = Some(entry);
+            if pick.len < MAX_TARGETS {
+                pick.len += 1;
             }
         }
         false
     };
     #[cfg(feature = "in-process")]
-    if let Some(targets) = scoped_targets {
-        for (probed, &(_kv, _load, pos)) in targets.iter().enumerate() {
-            if probed == MAX_OVERFLOW_PROBES {
-                stopped_early = true;
-                break;
-            }
-            if let Some(row) = candidates.get(pos as usize) {
-                if consider(row) {
+    let fallback_unsorted = match indexed_targets {
+        Some((targets, true)) => {
+            for (probed, &(_kv, _load, pos)) in targets.iter().enumerate() {
+                if probed == MAX_OVERFLOW_PROBES {
+                    pick.stopped_early = true;
                     break;
+                }
+                if let Some(row) = candidates.get(pos as usize) {
+                    if consider(&mut pick, row, true) {
+                        break;
+                    }
+                }
+            }
+            false
+        }
+        Some((all_targets, false)) => match cx.places {
+            Some(allowed) if allowed.len() > MAX_OVERFLOW_PROBES => {
+                for (probed, &(_kv, _load, pos)) in all_targets.iter().enumerate() {
+                    if probed == MAX_OVERFLOW_PROBES {
+                        pick.stopped_early = true;
+                        break;
+                    }
+                    if allowed.binary_search(&pos).is_err() {
+                        continue;
+                    }
+                    if let Some(row) = candidates.get(pos as usize) {
+                        if consider(&mut pick, row, true) {
+                            break;
+                        }
+                    }
+                }
+                pick.len == 0 && pick.stopped_early
+            }
+            _ => true,
+        },
+        None => true,
+    };
+    #[cfg(not(feature = "in-process"))]
+    let fallback_unsorted = true;
+    if fallback_unsorted {
+        match cx.places {
+            Some(allowed) if allowed.len() > MAX_OVERFLOW_PROBES => {
+                pick.stopped_early = true;
+                let start = (facts.seed as usize) % allowed.len();
+                for offset in 0..MAX_OVERFLOW_PROBES {
+                    let pos = allowed[(start + offset) % allowed.len()];
+                    if let Some(row) = candidates.get(pos as usize) {
+                        let _ = consider(&mut pick, row, false);
+                    }
+                }
+            }
+            None if candidates.len() > MAX_OVERFLOW_PROBES => {
+                pick.stopped_early = true;
+                let start = (facts.seed as usize) % candidates.len();
+                for offset in 0..MAX_OVERFLOW_PROBES {
+                    let row = &candidates[(start + offset) % candidates.len()];
+                    let _ = consider(&mut pick, row, false);
+                }
+            }
+            _ => {
+                for row in places::rows(candidates, cx) {
+                    let _ = consider(&mut pick, row, false);
                 }
             }
         }
-    } else {
-        for (probed, row) in places::rows(candidates, cx).enumerate() {
-            if probed == MAX_OVERFLOW_PROBES {
-                stopped_early = true;
-                break;
-            }
-            if consider(row) {
-                break;
-            }
-        }
     }
-    #[cfg(not(feature = "in-process"))]
-    for (probed, row) in places::rows(candidates, cx).enumerate() {
-        if probed == MAX_OVERFLOW_PROBES {
-            stopped_early = true;
-            break;
-        }
-        if consider(row) {
-            break;
-        }
-    }
-    if len == 0 {
+    if pick.len == 0 {
         return None;
     }
     let mut targets = Targets::new();
     targets.set_local_side(side);
-    for item in best.into_iter().take(len).flatten() {
+    for item in pick.best.into_iter().take(pick.len).flatten() {
         targets.push(item.3);
     }
-    let survivors = if stopped_early {
+    let survivors = if pick.stopped_early {
         Survivors::NOT_COUNTED
     } else {
-        Survivors::counted(eligible)
+        Survivors::counted(pick.eligible)
     };
     Some((targets, survivors))
 }

@@ -9,7 +9,9 @@ use std::{
 };
 
 use smg_worker::{
-    identity::basic::Worker, load::state::LoadSnapshot, overflow::PoolOverflowSnapshot,
+    identity::basic::Worker,
+    load::state::LoadSnapshot,
+    overflow::{PoolOverflowSnapshot, PrefillVerdicts},
 };
 
 use self::side_shadows::ask_sides;
@@ -32,9 +34,11 @@ use crate::{
         decision_engine::{DecideOutcome, HeldDecision, HeldDecode, Leased, Request},
         demands::{Demands, UnmetDemand},
         framework::{
-            admission::LoadLimits, limits::Charged, pair_classes::PartnerClasses, prefill_row,
-            written, Apart, Engine, FollowsBy, Issuing, LocalAdmits, OverflowLookup, PairOverflow,
-            PairPools, PairTurns, PrefillHolders, Scratch, ShedOver, UNWRITTEN_ROOM,
+            admission::{LoadLimits, WorkerVerdicts},
+            limits::Charged,
+            pair_classes::PartnerClasses,
+            prefill_row, written, Apart, Engine, FollowsBy, Issuing, LocalAdmits, OverflowLookup,
+            PairOverflow, PairPools, PairTurns, PrefillHolders, Scratch, ShedOver, UNWRITTEN_ROOM,
         },
         in_process::lists::LentList,
         lease_events,
@@ -158,7 +162,7 @@ struct BuiltPairOverflow<'a> {
     decode_workers: &'a [Arc<dyn Worker>],
     prefill_vetoes: (&'a [u32], &'a [u32]),
     decode_vetoes: (&'a [u32], &'a [u32]),
-    has_verdicts: bool,
+    prefill_verdicts: PrefillVerdicts,
     local_demands: Demands,
     overflow_prompt_tokens: Option<u32>,
     local_admits: Option<LocalAdmits<'a>>,
@@ -173,7 +177,7 @@ impl<'a> BuiltPairOverflow<'a> {
                 snapshot,
                 stalled: self.prefill_vetoes.0,
                 held: self.prefill_vetoes.1,
-                has_verdicts: self.has_verdicts,
+                prefill_verdicts: self.prefill_verdicts,
             }),
             decode_overflow: self.decode.as_deref().map(|snapshot| OverflowLookup {
                 records: self.decode_records,
@@ -181,7 +185,7 @@ impl<'a> BuiltPairOverflow<'a> {
                 snapshot,
                 stalled: self.decode_vetoes.0,
                 held: self.decode_vetoes.1,
-                has_verdicts: self.has_verdicts,
+                prefill_verdicts: PrefillVerdicts::None,
             }),
             prefill_demands: (!self.prefill_records.demand_facts().is_empty())
                 .then_some(self.prefill_records.demand_facts()),
@@ -203,13 +207,20 @@ type OverflowSideInput<'a> = (
 #[cold]
 #[inline(never)]
 fn build_pair_overflow<'a>(
+    object: &InProcess,
     loads: Option<&'a Arc<LoadSnapshot>>,
     demands: Demands,
     (workers, prefill_records, prefill_vetoes): OverflowSideInput<'a>,
     (decode_workers, decode_records, decode_vetoes): OverflowSideInput<'a>,
-    has_verdicts: bool,
+    prefill_verdicts: PrefillVerdicts,
     local: Option<&'a super::request::LocalOverflow<'a>>,
 ) -> BuiltPairOverflow<'a> {
+    if let Some(index) = prefill_records.overflow_index() {
+        object.register_overflow_pool(index);
+    }
+    if let Some(index) = decode_records.overflow_index() {
+        object.register_overflow_pool(index);
+    }
     BuiltPairOverflow {
         prefill: prefill_records.overflow_snapshot(workers, loads),
         decode: decode_records.overflow_snapshot(decode_workers, loads),
@@ -219,7 +230,7 @@ fn build_pair_overflow<'a>(
         decode_workers,
         prefill_vetoes,
         decode_vetoes,
-        has_verdicts,
+        prefill_verdicts,
         local_demands: demands.held_by_local(),
         overflow_prompt_tokens: local.and_then(|ov| ov.prompt_tokens),
         local_admits: local.and_then(|ov| ov.admits).map(|rule| LocalAdmits {
@@ -946,6 +957,7 @@ impl<'a> PairLists<'a> {
             };
             let overflow_built = (spec.has_pd_overflow() && cx.allow_local_overflow).then(|| {
                 build_pair_overflow(
+                    loaded.object,
                     loads,
                     cx.demands,
                     (
@@ -958,7 +970,9 @@ impl<'a> PairLists<'a> {
                         decode_records,
                         (self.decode_stalled, self.decode_held),
                     ),
-                    verdicts.is_some(),
+                    verdicts
+                        .as_ref()
+                        .map_or(PrefillVerdicts::None, WorkerVerdicts::prefill_verdicts),
                     late.and_then(Made::local_overflow),
                 )
             });
