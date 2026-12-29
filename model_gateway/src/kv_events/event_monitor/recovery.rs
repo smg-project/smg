@@ -181,5 +181,5 @@ impl RankState {
 }
 
 #[cfg(test)]
-#[path = "../../../../tests/unit/policies/kv_index/event_monitor/recovery/tests.rs"]
+#[path = "../../../tests/unit/kv_events/event_monitor/recovery/tests.rs"]
 mod tests;

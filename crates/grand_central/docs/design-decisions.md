@@ -7,7 +7,7 @@ Section 15 of [the design](design.md), on a page of its own: section 15 and its 
 Each is the maintainer's.
 Work inside the crate goes on where a decision is not needed for it.
 
-All nineteen at a glance.
+All twenty at a glance.
 An answer can be as short as the numbers with their letters.
 The last column says what of each is on main, and names the option that stands there.
 Its marks are the design's three: **[built]** is on main as described, **[partly]** is on main in part, and **[planned]** is not on main.
@@ -33,6 +33,7 @@ Its marks are the design's three: **[built]** is on main as described, **[partly
 | 17 | The pick among workers that tie at the fewest requests | decided: (a) the engine draws among them | rule 6, for `prefix_hash` where it places a request by load | (a) **[built]** |
 | 18 | The workers a tree decision reads over a large list | decided: (a) the engine reads a draw of 16 and the workers its host names | rule 6, for `cache_aware` in a tree over more than 32 workers, with its `kv-pressure` gate off | (a) **[built]** |
 | 19 | A worker whose card states a context window of 0 | decided: (a) a window of 0 states none, and such a card gives its worker's row no window | rule 6, for a found worker whose card states 0 itself | (a) **[built]** |
+| 20 | The requests that the KV limits leave to load | decided: (a) the engine judges the worker a request would follow, under every document | rule 6, for `cache_aware` where `--balance-token-usage-threshold` or `--overload-token-usage-threshold` is under 1 | (a) **[built]** |
 
 ### Decision 1: the name of a cache partition
 
@@ -685,3 +686,27 @@ Stated as the largest number, the demand is met by a worker of that window, and 
 
 **Decided: (a).**
 A window of 0 states none.
+
+### Decision 20: the requests that the KV limits leave to load
+
+*Needed for:* rule 6 (section 1), for `cache_aware` where `--balance-token-usage-threshold` or `--overload-token-usage-threshold` is under 1.
+
+Classic's `cache_aware` reads the two limits over the whole pool (`is_kv_imbalanced` in `model_gateway/src/policies/cache_aware.rs`).
+Where the fullest worker is over `--overload-token-usage-threshold`, or is more than `--balance-token-usage-threshold` above the emptiest, it places every request by expected wait.
+No request then follows its prefix, and no warming worker gets its share of the misses.
+
+The gateway's document writes the two flags into `kv-pressure` as `ceiling` and `spread`, and the engine judges each worker by them (`past_kv` in `policies/cache_aware.rs`).
+Where a worker that `prefix-affinity` would prefer for a request is past a limit, load places that request.
+Every other request follows its prefix as if the limits were off, and `warmup-slice` passes over the workers past a limit alone.
+
+So while one worker is past a limit, the two differ for a request whose prefix a worker under both limits holds, and for the share of the warming workers.
+With a ceiling of 0.82, three workers at 0.90, 0.30 and 0.20, and a prompt that the second alone holds, classic places the prompt by load and the engine keeps it on the second.
+Where no worker is past a limit, or the worker the request would follow is past one, both do the same: the first follows the prefix, the second goes by load.
+
+| Option | Cost |
+|---|---|
+| (a) One rule for every document: the engine judges the worker a request would follow. | While a worker is past a limit, the engine's pick can differ from classic's, by this decision. New conversations whose prefix one worker under the limits holds go to that worker until the spill gate's count of requests stops them. |
+| (b) A pool-wide mode of `kv-pressure`, written for the documents that the flags mean. | The two agree. One worker past a limit then costs all others the prefixes they hold, and the same limits mean one thing in a gateway's flags and another in a written document. |
+
+**Decided: (a).**
+The engine's rule stays, and the help of both flags says what each means under `--grand-central on`.

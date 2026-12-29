@@ -38,7 +38,7 @@ use crate::{
                 tests::{engine_on, hearing_pairs_on, Heard},
                 PipelinePin, PlacedPair, PlacementInputs, Stated, WireConstraint,
             },
-            prefill_admission::hold_unbounded,
+            prefill_load::hold_unbounded,
             snapshot::{WorkerRegistry, WorkerRegistryExt},
         },
         grpc::{

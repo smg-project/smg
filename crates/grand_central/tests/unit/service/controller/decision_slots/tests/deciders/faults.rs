@@ -1,4 +1,5 @@
 use super::*;
+use crate::tests::logs::subscribe;
 
 #[derive(Clone, Default)]
 struct Logged(Arc<Mutex<Vec<u8>>>);
@@ -27,28 +28,24 @@ fn a_streak_of_faults_writes_one_line_and_a_decision_ends_it() {
         .with_ansi(false)
         .with_writer(move || writer.clone())
         .finish();
-    // A second subscriber stays registered beside it: with one alone a
-    // line is on or off by the thread that reaches it first.
-    let _beside = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
     let written = || {
         let text = String::from_utf8(lines.0.lock().clone()).expect("the lines are text");
         text.matches("a decision panicked").count()
     };
-    tracing::subscriber::with_default(subscriber, || {
-        let ask = |decider: &mut Deciding, id| {
-            let handed = decider.answer(checked(frame(id, 1)), GATEWAY, bed.script.taken);
-            handed.frame()
-        };
-        for id in 1..=3 {
-            assert_eq!(busy(&ask(&mut decider, id)), Reason::Unspecified);
-        }
-        assert_eq!(written(), 1, "one line for the streak");
-        let answer = ask(&mut decider, 4);
-        assert!(bed.workers.contains(&picked(&answer)), "{answer:?}");
-        bed.script.steps.lock().extend(fault());
-        assert_eq!(busy(&ask(&mut decider, 5)), Reason::Unspecified);
-        assert_eq!(written(), 2, "a new streak, a new line");
-    });
+    let _kept = subscribe(subscriber);
+    let ask = |decider: &mut Deciding, id| {
+        let handed = decider.answer(checked(frame(id, 1)), GATEWAY, bed.script.taken);
+        handed.frame()
+    };
+    for id in 1..=3 {
+        assert_eq!(busy(&ask(&mut decider, id)), Reason::Unspecified);
+    }
+    assert_eq!(written(), 1, "one line for the streak");
+    let answer = ask(&mut decider, 4);
+    assert!(bed.workers.contains(&picked(&answer)), "{answer:?}");
+    bed.script.steps.lock().extend(fault());
+    assert_eq!(busy(&ask(&mut decider, 5)), Reason::Unspecified);
+    assert_eq!(written(), 2, "a new streak, a new line");
     assert_eq!(bed.counts.faults.load(Ordering::Relaxed), 4);
 }
 

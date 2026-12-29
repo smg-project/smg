@@ -95,7 +95,7 @@ where
     let Relay {
         status,
         upstream_sse,
-        source,
+        mut source,
         guard,
         end,
         mut headers,
@@ -152,6 +152,9 @@ where
                             }
                             Some(Ok(mut bytes)) => {
                                 if upstream_sse {
+                                    if let Some(times) = source.times.as_mut() {
+                                        times.read(&bytes);
+                                    }
                                     if let Some(observer) = usage.as_mut() {
                                         let Some(read) = observer.read(bytes) else {
                                             mode.arm(&mut flush, timer.as_mut());
@@ -264,6 +267,9 @@ where
                     // a long prefill or a stall.
                     () = &mut client_gone => break,
                 }
+            }
+            if good_head && upstream_sse && ended_cleanly {
+                source.record_times(usage.as_ref().and_then(StreamUsageObserver::output_tokens));
             }
             if let Some(observer) = usage {
                 if ended_cleanly {

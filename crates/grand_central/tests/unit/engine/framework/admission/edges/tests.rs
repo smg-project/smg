@@ -16,6 +16,7 @@ use super::{
 use crate::{
     engine::records::DecisionClock,
     stages::cost_terms::{Coefficients, CostTerm, LoadField},
+    tests::logs::subscribe,
 };
 
 const MODEL: &str = "model-a";
@@ -158,10 +159,9 @@ pub(crate) fn logged(run: impl FnOnce()) -> String {
         .with_ansi(false)
         .with_writer(move || writer.clone())
         .finish();
-    // A second subscriber stays registered beside it: with one alone a
-    // load limit is on or off by the thread that reaches it first.
-    let _beside = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
-    tracing::subscriber::with_default(subscriber, run);
+    let kept = subscribe(subscriber);
+    run();
+    drop(kept);
     let text = lines.0.lock().clone();
     String::from_utf8(text).expect("the lines are text")
 }
@@ -279,6 +279,54 @@ fn a_pool_with_no_listed_worker_skips_stale_without_clearing_prior_warning() {
     load_limits.members[0].store(2 | UNLISTED, Relaxed);
     load_limits.latched();
     assert_eq!(told(&load_limits, &mut fresh), [(0, Edge::Stale)]);
+}
+
+#[test]
+fn an_early_sweep_tells_a_lost_list_of_the_encoders_alone() {
+    for (pool, early) in [(0, false), (LoadLimits::ENCODERS, true)] {
+        let (admitted, load_limits) = admitted_over(pool);
+        load_limits.members[pool].store(2, Relaxed);
+        for (by, told) in [(true, early), (false, true)] {
+            drop(admitted.swept_as(by, &DecisionClock::new(), Instant::now()));
+            let members = load_limits.members[pool].load(Relaxed);
+            assert_eq!(members & UNLISTED != 0, told, "pool {pool}, early: {by}");
+        }
+    }
+}
+
+/// Per row, what stands behind an upkeep and behind any other pass, where the pool had no word
+/// before and where it had one.
+#[test]
+fn the_upkeep_alone_says_that_a_queued_pool_has_no_list() {
+    let (_, load_limits) = admitted();
+    let queued = [[true, true], [false, true]];
+    for (what, pool, members, unasked, told) in [
+        ("asked before", 1, 2, false, queued),
+        ("no pool asked", 1, 0, true, queued),
+        ("another asked", 1, 0, false, [[false; 2]; 2]),
+        ("encoders", LoadLimits::ENCODERS, 2, false, [[true; 2]; 2]),
+    ] {
+        for (upkeep, told) in [true, false].into_iter().zip(told) {
+            for (before, told) in [members, members | UNLISTED].into_iter().zip(told) {
+                load_limits.members[pool].store(before, Relaxed);
+                load_limits.staff(pool, None, unasked, upkeep);
+                let behind = members | if told { UNLISTED } else { 0 };
+                let stands = load_limits.members[pool].load(Relaxed);
+                assert_eq!(stands, behind, "{what}, upkeep: {upkeep}");
+            }
+        }
+    }
+}
+
+#[test]
+fn every_sweep_takes_the_word_off_a_pool_never_asked_beside_one_that_was() {
+    for early in [true, false] {
+        let (admitted, load_limits) = admitted();
+        load_limits.members[0].store(2, Relaxed);
+        load_limits.members[1].store(UNLISTED, Relaxed);
+        drop(admitted.swept_as(early, &DecisionClock::new(), Instant::now()));
+        assert_eq!(load_limits.members[1].load(Relaxed), 0, "early: {early}");
+    }
 }
 
 #[test]

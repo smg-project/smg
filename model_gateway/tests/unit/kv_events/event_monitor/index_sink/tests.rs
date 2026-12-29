@@ -21,7 +21,7 @@ fn test_worker(url: &str) -> Arc<dyn Worker> {
 }
 
 impl IndexSink {
-    pub(in crate::policies::kv_index::event_monitor) fn open(
+    pub(in crate::kv_events::event_monitor) fn open(
         self: &Arc<Self>,
         index: Arc<KvIndex>,
         model_id: &str,
@@ -39,7 +39,7 @@ impl IndexSink {
         )
     }
 
-    pub(in crate::policies::kv_index::event_monitor) fn enroll_member_checked(
+    pub(in crate::kv_events::event_monitor) fn enroll_member_checked(
         &self,
         engine_key: &str,
         worker_url: &str,

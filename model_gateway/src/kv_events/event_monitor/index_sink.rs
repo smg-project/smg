@@ -28,7 +28,7 @@ use super::{
     port::{BatchFacts, BatchOutcome, KvCursor, KvEventSink, ResyncReason, ResyncWatch},
     KvBlockSize, KvEventMonitor,
 };
-use crate::policies::kv_index::index_backend::{KvIndex, WorkerBlocks};
+use crate::kv_events::index_backend::{KvIndex, WorkerBlocks};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct RowId(u64);
@@ -749,5 +749,5 @@ impl KvEventSink for IndexSink {
 }
 
 #[cfg(test)]
-#[path = "../../../../tests/unit/policies/kv_index/event_monitor/index_sink/tests.rs"]
+#[path = "../../../tests/unit/kv_events/event_monitor/index_sink/tests.rs"]
 mod tests;
