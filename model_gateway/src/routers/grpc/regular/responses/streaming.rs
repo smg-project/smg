@@ -37,7 +37,7 @@ use smg_data_connector::{
     ResponseStorage,
 };
 use smg_mcp::{McpServerBinding, McpToolSession, ToolExecutionInput};
-use tracing::{debug, trace, warn};
+use tracing::{debug, trace, warn, Instrument as _};
 use uuid::Uuid;
 
 use super::{
@@ -165,7 +165,7 @@ pub(super) async fn convert_chat_stream_to_responses_stream(
             tokio::spawn(run.run(storage, request_context, transform));
         }
         None => {
-            tokio::spawn(transform);
+            tokio::spawn(transform.in_current_span());
         }
     }
 
@@ -643,7 +643,7 @@ pub(super) async fn execute_tool_loop_streaming(
             tokio::spawn(run.run(storage, request_context, tool_loop));
         }
         None => {
-            tokio::spawn(tool_loop);
+            tokio::spawn(tool_loop.in_current_span());
         }
     }
 
