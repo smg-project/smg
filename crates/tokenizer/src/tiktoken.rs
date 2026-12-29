@@ -1398,7 +1398,7 @@ impl TiktokenTokenizer {
             let native = self.native.clone();
             PromptEncoding::Deferred(EncodeJob::new(move || {
                 let total_bytes: usize = pieces.iter().map(|(_, t)| t.len()).sum();
-                let mut ids = Vec::with_capacity(total_bytes / 3 + 8);
+                let mut ids = Vec::with_capacity(ids_capacity(total_bytes));
                 let mut allowed = LazySpecials::new(&bpe);
                 let mut session = native.as_deref().map(|n| n.open_piece_session(total_bytes));
                 let (mut offset, mut cut_idx) = (0usize, 0usize);

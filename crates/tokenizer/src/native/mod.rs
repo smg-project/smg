@@ -213,7 +213,6 @@ pub(crate) struct PieceSession<'a> {
     mapped: String,
     inside: Option<Inside<'a>>,
     warmed: bool,
-    read_back_done: bool,
 }
 
 impl PieceSession<'_> {
@@ -243,17 +242,16 @@ impl PieceSession<'_> {
             return Ok(());
         }
         let cache = self.cache.get_or_insert_with(|| {
-            let mut cache = if self.warmed {
-                self.encoder.piece_cache_for_call()
-            } else {
+            let first = !std::mem::replace(&mut self.warmed, true);
+            let mut cache = if first {
                 self.encoder.piece_cache_for_text(self.total_bytes)
+            } else {
+                self.encoder.piece_cache_for_call()
             };
-            self.warmed = true;
-            if self.total_bytes >= READ_BACK_MIN_BYTES && self.inside.is_none() {
+            if self.total_bytes >= READ_BACK_MIN_BYTES {
                 let others = self.encoder.inside.fetch_add(1, Ordering::Relaxed);
                 self.inside = Some(Inside(&self.encoder.inside));
-                if !self.read_back_done {
-                    self.read_back_done = true;
+                if first {
                     if others >= self.encoder.processors {
                         if cache.reads_back(Instant::now(), self.total_bytes) {
                             cache.packed.read_through();
@@ -3286,7 +3284,6 @@ impl NativeEncoder {
             mapped: String::new(),
             inside: None,
             warmed: false,
-            read_back_done: false,
         }
     }
 
