@@ -41,7 +41,7 @@ from typing import Any
 
 from smg_grpc_servicer.vllm.config_view import EngineConfigView
 from smg_grpc_servicer.warmup import (
-    FlushRefused,
+    FLUSH_IDLE_WAIT_SECS,
     WarmupInputs,
     WarmupPlan,
     WarmupReport,
@@ -138,15 +138,16 @@ class GrpcWire:
             # request, not a covered step.
             raise error
 
-    def flush_cache(self, timeout: float) -> bool:
+    def flush_cache(self) -> bool:
         from smg_grpc_proto.generated import common_pb2
 
-        response = self._stub.FlushCache(common_pb2.FlushCacheRequest(), timeout=timeout)
+        request = common_pb2.FlushCacheRequest(timeout_s=FLUSH_IDLE_WAIT_SECS)
+        response = self._stub.FlushCache(request, timeout=60)
         success = bool(getattr(response, "success", True))
         if not success and (message := str(getattr(response, "message", "") or "")):
             # The servicer answered the refusal with its reason: raised, the
             # warm-up's end line carries the words as it does for a raised status.
-            raise FlushRefused(message)
+            raise RuntimeError(message)
         return success
 
     def close(self) -> None:
@@ -200,7 +201,7 @@ class EngineWire:
 
         await asyncio.wait_for(consume(), timeout)
 
-    async def flush_cache(self, timeout: float) -> bool:
+    async def flush_cache(self) -> bool:
         from smg_grpc_servicer.vllm.admin import _reset_prefix_cache
 
         return bool(await _reset_prefix_cache(self._engine))

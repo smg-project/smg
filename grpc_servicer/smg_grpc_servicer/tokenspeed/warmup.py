@@ -61,7 +61,6 @@ from typing import Any
 from smg_grpc_servicer.tokenspeed.config_view import EngineConfigView
 from smg_grpc_servicer.warmup import (
     OFF_VALUES,
-    FlushRefused,
     WarmupInputs,
     WarmupRequest,
     refused,
@@ -252,15 +251,15 @@ class GrpcWire:
             # request, not a covered step.
             raise error
 
-    def flush_cache(self, timeout: float) -> bool:
+    def flush_cache(self) -> bool:
         from smg_grpc_proto.generated import common_pb2
 
-        response = self._stub.FlushCache(common_pb2.FlushCacheRequest(), timeout=timeout)
+        response = self._stub.FlushCache(common_pb2.FlushCacheRequest(), timeout=60)
         success = bool(getattr(response, "success", True))
         if not success and (message := str(getattr(response, "message", "") or "")):
             # The servicer answered the refusal with its reason: raised, the
             # warm-up's end line carries the words as it does for a raised status.
-            raise FlushRefused(message)
+            raise RuntimeError(message)
         return success
 
     def close(self) -> None:

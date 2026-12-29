@@ -711,9 +711,9 @@ the context less the positions the engine keeps back (none on vLLM, where a
 prompt and an output budget may fill the context; two on TokenSpeed, or its
 speculative draft window when wider; six on SGLang), never the context
 itself. Every request carries its own token ids, so prefix caching never
-hides a prefill, and the engine's prefix cache is flushed at the end (a refused flush is asked
-again for up to 5 s: an engine that copies blocks to a host cache refuses one until the copies
-are done). One INFO line per shape
+hides a prefill, and the engine's prefix cache is flushed at the end (over gRPC, SGLang and
+vLLM get up to 5 s to become idle first, for example to finish copies to a host cache). One
+INFO line per shape
 with its time (a chunk remainder's at DEBUG, with an INFO progress line every
 500 remainders and one at their end); readiness (the gRPC health service, so the startup and
 readiness probes) stays NOT_SERVING until the pass ran, and flips SERVING
