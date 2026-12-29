@@ -1466,7 +1466,7 @@ Five fields read a fact of the request: `match.prompt_tokens`, `match.uncached_t
 - Each `single` binding of such a spec names a profile like the `power_of_two` preset's: its filters, the `least-load` scorer and the `power-of-two` picker.
   None of them states a `compare` profile, a `canary` or a label.
 
-- No binding of such a spec states `sessions` or an admission.
+- No binding of such a spec states `sessions`, or an admission other than report-only load limits ([admission-spec.md](admission-spec.md) names its terms).
   Its `view` lists no header and names no `routing_key`, and it keeps no sample.
   Where a binding says `override: allowed`, no profile of the spec reads who holds a prompt.
 

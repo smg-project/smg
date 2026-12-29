@@ -90,8 +90,8 @@ gRPC workers push load records to the gateway or its [controller](#where-it-runs
 The gateway or controller polls HTTP workers every 10 seconds by default.
 Set its HTTP interval with `--load-monitor-interval` in seconds or `--load-monitor-interval-ms` in milliseconds.
 
-The engine reads a worker again at each of its load reports, and once a second in between.
-So a held request's turn can come up to a second after the end that freed a worker for it.
+The engine reads a worker again at each of its load reports, and every 100 ms in between while a request waits.
+So a held request's turn can come up to about 100 ms after the end that freed a worker for it.
 Each model's held requests then get their turns in order, one for each worker with capacity: under a controller, at all its gateways.
 A queue can change that order: [Which requests it holds](#which-requests-it-holds) says how.
 A `load.` figure still counts work that ended: that capacity comes back all at once, at the worker's next report.

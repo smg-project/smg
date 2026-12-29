@@ -566,7 +566,7 @@ So does `least-cost` where its `unreported` says `over-least`, or its `margin` i
 So does `consistent-hash` where it sets `bounded_load`.
 
 A stock picker that draws two workers spares a first attempt with no demand and no budget that cost: the draw asks the rule of the workers it lands on.
-It does so in a spec whose every single place is such a draw, over sixteen workers or more, none of several ranks.
+It does so in a spec whose every single place is such a draw under no load limit, over sixteen workers or more, none of several ranks.
 
 A pair and an encode request that state a rule are held the same way, where the scorer orders a prefill's rows or a decode's (`orders_at`).
 That costs one call of the rule for each prefill and for each decode, ahead of the first decision.
