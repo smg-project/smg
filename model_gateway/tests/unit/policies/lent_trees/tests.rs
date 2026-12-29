@@ -7,18 +7,28 @@ use kv_index::{
     hash_token_head, record_in, ContentHash, PlacementMap, SequenceHash, StoredBlock, TokenTree,
     Tree as StringTree,
 };
-use openai_protocol::UNKNOWN_MODEL_ID;
+use openai_protocol::{model_card::ModelCard, UNKNOWN_MODEL_ID};
 use smg_grand_central::{
     document::{IndexKind, IndexSpec, PolicySpec},
     engine::CacheIndexes,
 };
-use smg_worker::test_support::ready_worker;
+use smg_worker::{
+    identity::basic::Worker,
+    test_support::{no_health_check, ready_worker},
+};
 
 use super::*;
 use crate::{
+    app_context::AppContext,
     config::{types::PolicyConfig, RouterConfig},
     kv_events::index_backend::{KvIndex, WorkerBlocks},
-    routers::common::snapshot::WorkerRegistry,
+    routers::{
+        common::{
+            placement::{select_single, PlacementInputs, Stated},
+            snapshot::{RoutingPool, WorkerRegistry},
+        },
+        grpc::backend_client::BasicWorkerBuilder,
+    },
 };
 
 const MODEL: &str = "llama";
@@ -288,6 +298,76 @@ fn a_stores_timer_drops_a_holder_past_its_lifetime_by_the_classic_sweep() {
     }
     assert!(brief.is_empty(), "the sweep ran on its timer");
     assert_eq!(held(&long, 1), ["http://a:1"], "its own entry's lifetime");
+}
+
+fn serving(url: &str, models: &[&str]) -> Arc<dyn Worker> {
+    let cards: Vec<_> = models.iter().map(|&model| ModelCard::new(model)).collect();
+    let worker = BasicWorkerBuilder::new(url).models(cards);
+    Arc::new(worker.health_config(no_health_check()).build())
+}
+
+/// The tree names the workers of its deepest match alone, so one that serves the model no more
+/// would hide the holder of the prompt's start.
+#[tokio::test]
+async fn a_worker_that_drops_a_model_in_place_hides_no_worker_that_serves_it() {
+    let [held, drops, idle] = ["http://held:1", "http://drops:1", "http://idle:1"];
+    let mut config = RouterConfig {
+        policy: PolicyConfig::cache_aware(0.5, 32, 1.1, 0, 1 << 20),
+        grand_central: true,
+        ..RouterConfig::default()
+    };
+    config.health_check.disable_health_check = true;
+    let context = AppContext::from_config(config, 30, None, None).await;
+    let context = context.expect("a context");
+    let (workers, policies) = (&context.worker_registry, &context.policy_registry);
+    for (url, models) in [
+        (held, &[MODEL][..]),
+        (idle, &[MODEL]),
+        (drops, &[MODEL, "n"]),
+    ] {
+        workers.register(serving(url, models)).expect("a worker");
+    }
+    let tree = policies
+        .lent_trees()
+        .expect("lent trees")
+        .string_tree(MODEL);
+    let prompts = [0, 1, 2, 3, 4, 5, 6, 7].map(|at| {
+        let start = format!("{at} {}", "a system prompt. ".repeat(12));
+        let turn = format!("{start} and a turn");
+        tree.insert_text(&start, held);
+        tree.insert_text(&turn, drops);
+        turn
+    });
+
+    let id = workers.get_id_by_url(drops).expect("its id");
+    assert!(workers.replace(&id, serving(drops, &["n"])));
+    let bound = Instant::now() + Duration::from_secs(10);
+    while tree
+        .get_tenant_char_count()
+        .get(drops)
+        .is_some_and(|&size| size > 0)
+        && Instant::now() < bound
+    {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let sent = prompts.each_ref().map(|turn| {
+        let inputs = PlacementInputs {
+            text: Some(turn),
+            ..PlacementInputs::default()
+        };
+        let pool = RoutingPool::HttpRegular;
+        let placed = select_single(
+            workers,
+            policies,
+            MODEL,
+            pool,
+            None,
+            inputs,
+            Stated::nothing,
+        );
+        placed.expect("a worker").into_worker().url().to_owned()
+    });
+    assert_eq!(sent, [held; 8], "the holder of each start");
 }
 
 #[test]

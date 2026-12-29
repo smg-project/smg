@@ -1,5 +1,5 @@
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeSet, HashSet},
     sync::{Arc, OnceLock},
     time::{Duration, Instant},
 };
@@ -10,7 +10,7 @@ use kv_index::{
 use parking_lot::{MappedMutexGuard, Mutex, MutexGuard};
 use smg_worker::{
     periodic_task::PeriodicTask,
-    registry::{event::WorkerEvent, Generation, WorkerRegistry},
+    registry::{event::WorkerEvent, worker_model_ids, Generation, WorkerRegistry},
 };
 use tokio::{
     runtime::Handle,
@@ -646,7 +646,7 @@ impl<H: TreeHost> LentTrees<H> {
         }
         let left = Left {
             addresses: addresses.iter().map(|a| a.as_ref().to_owned()).collect(),
-            unheard: 0,
+            ..Left::default()
         };
         self.forget_the_removed(&left);
     }
@@ -665,6 +665,10 @@ impl<H: TreeHost> LentTrees<H> {
                 .iter()
                 .flat_map(|(trees, sides)| each_map(trees, sides))
         };
+        for (model, worker) in &left.dropped {
+            maps()
+                .for_each(|map| map.remove_tenants_from_model(model, std::slice::from_ref(worker)));
+        }
         for tree in maps().flat_map(ModelTrees::token_trees) {
             left.purge(
                 || tree.evict_tenant_by_size(0),
@@ -688,6 +692,9 @@ impl<H: TreeHost> LentTrees<H> {
                 self.host.sweep(maps, Duration::ZERO, Instant::now());
             }
             maps.remove_workers(&left.addresses);
+            for (model, worker) in &left.dropped {
+                maps.remove_workers_from_model(model, &HashSet::from([worker.to_string()]));
+            }
         }
     }
 }
@@ -695,15 +702,27 @@ impl<H: TreeHost> LentTrees<H> {
 #[derive(Debug, Default)]
 struct Left {
     addresses: Vec<String>,
+    /// The model, and the worker that serves it no more.
+    dropped: Vec<(String, TenantId)>,
     unheard: u64,
 }
 
 impl Left {
-    /// A worker replaced at its address keeps what the trees and maps hold for it, for a model it
-    /// no longer serves too.
+    /// A worker replaced at its address in its role keeps what the trees and maps hold for it, but
+    /// for a model it serves no more: there it would hide the holders of a prompt's start.
     fn note(&mut self, event: &WorkerEvent) {
-        if let WorkerEvent::Removed { worker, .. } = event {
-            self.addresses.push(worker.url().to_owned());
+        match event {
+            WorkerEvent::Removed { worker, .. } => self.addresses.push(worker.url().to_owned()),
+            WorkerEvent::Replaced { old, new, .. } if old.worker_type() != new.worker_type() => {
+                self.addresses.push(old.url().to_owned());
+            }
+            WorkerEvent::Replaced { old, new, .. } => {
+                let left = worker_model_ids(old).into_iter();
+                let left = left.filter(|model| !new.supports_model(model));
+                let worker = TenantId::from(old.url());
+                self.dropped.extend(left.zip(std::iter::repeat(worker)));
+            }
+            WorkerEvent::Registered { .. } | WorkerEvent::StatusChanged { .. } => {}
         }
     }
 
@@ -716,7 +735,7 @@ impl Left {
     }
 
     fn asks_for_a_purge(&self) -> bool {
-        self.unheard > 0 || !self.addresses.is_empty()
+        self.unheard > 0 || !self.addresses.is_empty() || !self.dropped.is_empty()
     }
 
     fn purge(&self, empty: impl FnOnce(), forget: impl Fn(&TenantId)) {

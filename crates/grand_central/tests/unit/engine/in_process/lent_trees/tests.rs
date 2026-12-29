@@ -6,8 +6,13 @@ use std::{
 };
 
 use kv_index::{hash_token_head, record_in};
+use openai_protocol::model_card::ModelCard;
 use smg_worker::{
-    registry::RemoteWorkerState, test_support::ready_worker, worker::WorkerStatus, UNKNOWN_MODEL_ID,
+    identity::basic::{Worker, WorkerType},
+    registry::RemoteWorkerState,
+    test_support::{ready_worker, BasicWorkerBuilder},
+    worker::WorkerStatus,
+    UNKNOWN_MODEL_ID,
 };
 
 use super::*;
@@ -277,7 +282,7 @@ fn worker_at(registry: &WorkerRegistry, url: &str) {
 }
 
 #[test]
-fn a_removal_alone_asks_for_a_purge() {
+fn a_removal_asks_for_a_purge_and_a_replacement_by_its_like_does_not() {
     let registry = WorkerRegistry::new();
     let mut events = registry.subscribe_events();
     worker_at(&registry, "http://a:1");
@@ -963,6 +968,53 @@ fn a_follow_back_from_another_block_size_finds_every_tree_with_its_prompts() {
     assert_eq!(told(&trees), [(MODEL.to_owned(), Some(LentTree::Token))]);
 }
 
+const A: &str = "http://a:1";
+const B: &str = "http://b:1";
+
+fn replaced(old: Arc<dyn Worker>, new: Arc<dyn Worker>) -> Left {
+    let registry = WorkerRegistry::new();
+    let mut events = registry.subscribe_events();
+    let id = registry.register(old).expect("a worker");
+    assert!(registry.replace(&id, new));
+    let mut left = Left::default();
+    while let Ok(event) = events.try_recv() {
+        left.note(&event);
+    }
+    left
+}
+
+fn serving(worker_type: WorkerType, models: &[&str]) -> Arc<dyn Worker> {
+    let cards = models.iter().map(|&model| ModelCard::new(model));
+    let worker = BasicWorkerBuilder::new(A).models(cards.collect::<Vec<_>>());
+    Arc::new(worker.worker_type(worker_type).build())
+}
+
+/// The model that A drops loses A in each tree; another keeps it.
+#[test]
+fn a_replaced_worker_loses_what_is_held_for_the_models_it_dropped() {
+    let trees = owner(document(1_000_000, 3_600));
+    let sent_to_both = || {
+        for model in [MODEL, "kept"] {
+            sent(&trees, model, &[A, B]);
+        }
+    };
+    let regular = |models: &[&str]| serving(WorkerType::Regular, models);
+    let both = [MODEL, "kept"];
+
+    sent_to_both();
+    let same = replaced(regular(&both), regular(&both));
+    assert!(!same.asks_for_a_purge(), "its role and its models stand");
+    let left = replaced(regular(&both), regular(&["kept"]));
+    assert!(left.asks_for_a_purge());
+    trees.forget_the_removed(&left);
+    assert!(holds(&trees, MODEL, &[B]) && holds(&trees, "kept", &[A, B]));
+
+    sent_to_both();
+    let prefill = serving(WorkerType::Prefill, &both);
+    trees.forget_the_removed(&replaced(regular(&both), prefill));
+    assert!(holds(&trees, MODEL, &[B]) && holds(&trees, "kept", &[B]));
+}
+
 #[test]
 fn a_follow_of_the_block_size_in_force_keeps_every_tree() {
     let start = document(1_000_000, 3_600);
@@ -1139,13 +1191,20 @@ fn a_worker_that_left_is_taken_out_of_every_placement_map() {
 
     let removed = Left {
         addresses: vec!["http://b:1".to_owned()],
-        unheard: 0,
+        ..Left::default()
     };
     maps.forget_the_removed(&removed);
     for map in [&one, &other] {
         assert_eq!(held(map, 1), ["http://a:1"]);
         assert_eq!(map.len(), 1);
     }
+    let dropped = Left {
+        dropped: vec![("brief-a".to_owned(), TenantId::from("http://a:1"))],
+        ..Left::default()
+    };
+    maps.forget_the_removed(&dropped);
+    assert_eq!(held(&one, 1), ["http://a:1"], "the model it kept");
+    assert!(other.is_empty());
 
     let later = Instant::now() + Duration::from_secs(60);
     placed(&one, 3, "http://c:1", later);
