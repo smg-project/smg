@@ -879,13 +879,52 @@ pub async fn run(cfg: &CalibrateConfig, log: &mut impl Write) -> Result<FitOutpu
     let timeout = Duration::from_secs(cfg.timeout_secs.max(1));
     let client = http_client(timeout)?;
     let url = format!("{}/v1/chat/completions", cfg.endpoint.trim_end_matches('/'));
+    run_with(
+        cfg,
+        seed,
+        log,
+        |body| {
+            let (client, url) = (&client, &url);
+            async move { stream_prefill(client, url, &body, timeout).await }
+        },
+        |bodies| {
+            let (client, url) = (&client, &url);
+            async move {
+                let origin = Instant::now();
+                let results = join_all(
+                    bodies
+                        .iter()
+                        .map(|body| stream_decode(client, url, body, timeout, origin)),
+                )
+                .await;
+                results.into_iter().collect::<Result<Vec<_>>>()
+            }
+        },
+    )
+    .await
+}
+
+/// Runs the sweep loops for a config already validated by [`run`].
+async fn run_with<P, PFut, D, DFut>(
+    cfg: &CalibrateConfig,
+    seed: u64,
+    log: &mut impl Write,
+    mut prefill_req: P,
+    mut decode_wave: D,
+) -> Result<FitOutput>
+where
+    P: FnMut(Value) -> PFut,
+    PFut: std::future::Future<Output = Result<(Option<(u32, u32)>, f64)>>,
+    D: FnMut(Vec<Value>) -> DFut,
+    DFut: std::future::Future<Output = Result<Vec<DecodeStreamSample>>>,
+{
     let (mut prefill, mut nonce, mut warned) = (Vec::new(), 0u64, false);
     for &len in &cfg.lengths {
         let (mut xs, mut ys) = (Vec::new(), Vec::new());
         for _ in 0..cfg.repeats {
             nonce += 1;
             let body = chat_body(cfg, unique_prompt(seed, nonce, len), cfg.answer_tokens);
-            let (usage, ms) = stream_prefill(&client, &url, &body, timeout)
+            let (usage, ms) = prefill_req(body)
                 .await
                 .with_context(|| format!("prefill len={len}"))?;
             let (u, fallback) = resolve_uncached_tokens(usage, len);
@@ -939,14 +978,7 @@ pub async fn run(cfg: &CalibrateConfig, log: &mut impl Write) -> Result<FitOutpu
                             )
                         })
                         .collect();
-                    let origin = Instant::now();
-                    let results = join_all(
-                        bodies
-                            .iter()
-                            .map(|body| stream_decode(&client, &url, body, timeout, origin)),
-                    )
-                    .await;
-                    let samples: Vec<_> = match results.into_iter().collect::<Result<Vec<_>>>() {
+                    let samples: Vec<_> = match decode_wave(bodies).await {
                         Ok(samples) => samples,
                         Err(err) => {
                             batch_err = Some(err);
@@ -3947,5 +3979,524 @@ mod tests {
         .expect("early-EOS sweep succeeds");
         assert_eq!(*seen.lock().expect("lock"), vec![Some(8), Some(8)]);
         assert_eq!(fit.json["prefill_table_ms"][0][0], json!(96.0));
+    }
+
+    fn fixed_cfg(
+        lengths: Vec<usize>,
+        repeats: usize,
+        decode_batches: Option<Vec<usize>>,
+    ) -> CalibrateConfig {
+        CalibrateConfig {
+            endpoint: "http://127.0.0.1:0".into(),
+            model: "fixed-model".into(),
+            lengths,
+            repeats,
+            answer_tokens: DEFAULT_ANSWER_TOKENS,
+            decode_batches,
+            decode_tokens: 8,
+            kv_capacity_tokens: Some(4096),
+            timeout_secs: 30,
+            chat_template_kwargs: None,
+            seed: Some(7),
+        }
+    }
+
+    fn fixed_decode_wave(
+        batch: usize,
+        step_ms: f64,
+        completion_tokens: Option<u64>,
+    ) -> Vec<DecodeStreamSample> {
+        let times = [0.0, step_ms, 2.0 * step_ms, 3.0 * step_ms, 4.0 * step_ms];
+        (0..batch)
+            .map(|_| decode_sample(&times, completion_tokens))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn run_with_decode_batch_uses_median_across_full_and_partial_valid_repeats() {
+        let invalid_burst = || vec![decode_sample(&[0.0], Some(5))];
+        let mut plan: std::collections::VecDeque<Vec<DecodeStreamSample>> = [
+            fixed_decode_wave(1, 15.0, Some(5)),
+            fixed_decode_wave(1, 15.0, Some(5)),
+            fixed_decode_wave(1, 500.0, Some(5)),
+            fixed_decode_wave(1, 15.0, Some(5)),
+            fixed_decode_wave(1, 15.0, Some(5)),
+            invalid_burst(),
+            fixed_decode_wave(2, 15.0, Some(5)),
+            fixed_decode_wave(2, 15.0, Some(5)),
+            fixed_decode_wave(2, 500.0, Some(5)),
+            fixed_decode_wave(2, 15.0, Some(5)),
+            fixed_decode_wave(4, 15.0, Some(5)),
+            fixed_decode_wave(4, 15.0, Some(5)),
+            fixed_decode_wave(4, 500.0, Some(5)),
+            invalid_burst(),
+            fixed_decode_wave(4, 15.0, Some(5)),
+            fixed_decode_wave(8, 60.0, Some(5)),
+            fixed_decode_wave(8, 60.0, Some(5)),
+            fixed_decode_wave(8, 60.0, Some(5)),
+            fixed_decode_wave(8, 60.0, Some(5)),
+            fixed_decode_wave(8, 60.0, Some(5)),
+        ]
+        .into();
+
+        let cfg = fixed_cfg(vec![32, 128], 5, Some(vec![1, 2, 4, 8]));
+        let mut log = Vec::new();
+        let fit = run_with(
+            &cfg,
+            7,
+            &mut log,
+            |body| {
+                let words = prompt_word_count(&body) as u32;
+                std::future::ready(Ok((Some((words, 0)), f64::from(words))))
+            },
+            move |bodies| {
+                let wave = plan.pop_front().expect("scheduled decode wave");
+                assert_eq!(
+                    wave.len(),
+                    if wave[0].bursts.len() < 2 {
+                        1
+                    } else {
+                        bodies.len()
+                    }
+                );
+                std::future::ready(Ok(wave))
+            },
+        )
+        .await
+        .expect("run_with succeeds");
+
+        assert_eq!(fit.decode_failure, None);
+        assert_eq!(
+            decode_table_from_fit(&fit),
+            vec![(1.0, 15.0), (2.0, 15.0), (4.0, 15.0), (8.0, 60.0)]
+        );
+        let text = String::from_utf8(log).expect("utf8 log");
+        assert!(
+            text.contains("decode batch=1 step_ms=15.00 repeats=5/5"),
+            "{text}"
+        );
+        assert!(
+            !text.contains("note: decode batch=1 succeeded in only"),
+            "{text}"
+        );
+        assert!(
+            text.contains("decode batch=2 step_ms=15.00 repeats=4/5"),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                "note: decode batch=2 succeeded in only 4/5 repeats (fewer than 2 timed bursts)"
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains("decode batch=4 step_ms=15.00 repeats=4/5"),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                "note: decode batch=4 succeeded in only 4/5 repeats (fewer than 2 timed bursts)"
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains("decode batch=8 step_ms=60.00 repeats=5/5"),
+            "{text}"
+        );
+        assert!(
+            !text.contains("note: decode batch=8 succeeded in only"),
+            "{text}"
+        );
+
+        let mut even_plan: std::collections::VecDeque<Vec<DecodeStreamSample>> = [
+            fixed_decode_wave(1, 100.0, Some(5)),
+            fixed_decode_wave(1, 10.0, Some(5)),
+            fixed_decode_wave(1, 40.0, Some(5)),
+            fixed_decode_wave(1, 20.0, Some(5)),
+            fixed_decode_wave(2, 80.0, Some(5)),
+            fixed_decode_wave(2, 20.0, Some(5)),
+            fixed_decode_wave(2, 60.0, Some(5)),
+            fixed_decode_wave(2, 40.0, Some(5)),
+        ]
+        .into();
+        let even_cfg = fixed_cfg(vec![32, 128], 4, Some(vec![1, 2]));
+        let even_fit = run_with(
+            &even_cfg,
+            7,
+            &mut Vec::new(),
+            |body| {
+                let words = prompt_word_count(&body) as u32;
+                std::future::ready(Ok((Some((words, 0)), f64::from(words))))
+            },
+            move |_| std::future::ready(Ok(even_plan.pop_front().expect("even wave"))),
+        )
+        .await
+        .expect("even run_with succeeds");
+        assert_eq!(
+            decode_table_from_fit(&even_fit),
+            vec![(1.0, 30.0), (2.0, 50.0)]
+        );
+    }
+
+    #[tokio::test]
+    async fn run_with_continues_after_invalid_decode_repeat_and_skips_when_none_valid() {
+        let mut plan: std::collections::VecDeque<Vec<DecodeStreamSample>> = [
+            vec![decode_sample(&[0.0], Some(5))],
+            vec![decode_sample(&[0.0, 10.0], Some(1))],
+            fixed_decode_wave(1, 15.0, Some(5)),
+            fixed_decode_wave(1, 15.0, Some(5)),
+            vec![decode_sample(&[0.0], Some(5))],
+            vec![
+                decode_sample(&[0.0, 10.0, 20.0], Some(3)),
+                decode_sample(&[30.0, 40.0, 50.0], Some(3)),
+            ],
+            vec![decode_sample(&[0.0, 10.0], Some(1))],
+            vec![decode_sample(&[0.0, 10.0], Some(1))],
+        ]
+        .into();
+        let mut wave_calls = Vec::new();
+        let cfg = fixed_cfg(vec![32, 128], 4, Some(vec![1, 2]));
+        let mut log = Vec::new();
+        let fit = run_with(
+            &cfg,
+            7,
+            &mut log,
+            |body| {
+                let words = prompt_word_count(&body) as u32;
+                std::future::ready(Ok((Some((words, 0)), f64::from(words))))
+            },
+            |bodies| {
+                wave_calls.push(bodies.len());
+                std::future::ready(Ok(plan.pop_front().expect("wave")))
+            },
+        )
+        .await
+        .expect("run_with succeeds with partial failure");
+
+        assert_eq!(wave_calls, vec![1, 1, 1, 1, 2, 2, 2, 2]);
+        let text = String::from_utf8(log).expect("utf8 log");
+        assert!(
+            text.contains("decode batch=1 step_ms=15.00 repeats=2/4"),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                "note: decode batch=1 succeeded in only 2/4 repeats (completion_tokens below 2)"
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                "note: decode batch=2 skipped: completion_tokens below 2 (0/4 repeats valid)"
+            ),
+            "{text}"
+        );
+        assert!(fit.json.get("decode_table_vs_batch_ms").is_none());
+        assert_eq!(
+            fit.decode_failure.as_deref(),
+            Some("decode sweep kept 1 of 2 batch sizes (< 2 required): batch=2: completion_tokens below 2")
+        );
+
+        let all_invalid_cfg = fixed_cfg(vec![32, 128], 2, Some(vec![1, 2]));
+        let mut zero_log = Vec::new();
+        let mut zero_plan: std::collections::VecDeque<Vec<DecodeStreamSample>> = [
+            vec![decode_sample(&[0.0], Some(5))],
+            vec![decode_sample(&[0.0], Some(5))],
+            vec![decode_sample(&[0.0, 10.0], Some(1))],
+            vec![decode_sample(&[0.0, 10.0], Some(1))],
+        ]
+        .into();
+        let zero_fit = run_with(
+            &all_invalid_cfg,
+            7,
+            &mut zero_log,
+            |body| {
+                let words = prompt_word_count(&body) as u32;
+                std::future::ready(Ok((Some((words, 0)), f64::from(words))))
+            },
+            move |_| std::future::ready(Ok(zero_plan.pop_front().expect("zero wave"))),
+        )
+        .await
+        .expect("all-invalid sweep still returns FitOutput");
+        let zero_text = String::from_utf8(zero_log).expect("utf8 log");
+        assert!(
+            zero_text.contains(
+                "note: decode sweep kept 0 of 2 batch sizes (< 2 required): omitted decode_table_vs_batch_ms"
+            ),
+            "{zero_text}"
+        );
+        assert_eq!(
+            zero_fit.decode_failure.as_deref(),
+            Some(
+                "decode sweep kept 0 of 2 batch sizes (< 2 required): batch=1: fewer than 2 timed bursts; batch=2: completion_tokens below 2"
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn run_with_aborts_batch_on_first_stream_error_and_keeps_other_batches() {
+        let mut wave_calls = Vec::new();
+        let cfg = fixed_cfg(vec![32, 128], 3, Some(vec![1, 4, 2]));
+        let mut log = Vec::new();
+        let fit = run_with(
+            &cfg,
+            7,
+            &mut log,
+            |body| {
+                let words = prompt_word_count(&body) as u32;
+                std::future::ready(Ok((Some((words, 0)), f64::from(words))))
+            },
+            |bodies| {
+                let b = bodies.len();
+                wave_calls.push(b);
+                if b == 4 {
+                    std::future::ready(Err(anyhow!("HTTP 429: overloaded")))
+                } else {
+                    let step = if b == 1 { 15.0 } else { 50.0 };
+                    std::future::ready(Ok(fixed_decode_wave(b, step, Some(5))))
+                }
+            },
+        )
+        .await
+        .expect("run_with keeps other batches");
+
+        assert_eq!(wave_calls, vec![1, 1, 1, 4, 2, 2, 2]);
+        assert_eq!(fit.decode_failure, None);
+        assert_eq!(decode_table_from_fit(&fit), vec![(1.0, 15.0), (2.0, 50.0)]);
+        let text = String::from_utf8(log).expect("utf8 log");
+        assert!(
+            text.contains("note: decode batch=4 skipped: HTTP 429: overloaded"),
+            "{text}"
+        );
+
+        let mut wave_calls_after_valid = Vec::new();
+        let mut batch4_attempts = 0usize;
+        let mut log_after_valid = Vec::new();
+        let fit_after_valid = run_with(
+            &cfg,
+            7,
+            &mut log_after_valid,
+            |body| {
+                let words = prompt_word_count(&body) as u32;
+                std::future::ready(Ok((Some((words, 0)), f64::from(words))))
+            },
+            |bodies| {
+                let b = bodies.len();
+                wave_calls_after_valid.push(b);
+                if b == 4 {
+                    batch4_attempts += 1;
+                    if batch4_attempts == 1 {
+                        std::future::ready(Ok(fixed_decode_wave(4, 30.0, Some(5))))
+                    } else {
+                        std::future::ready(Err(anyhow!("HTTP 429: overloaded after valid repeat")))
+                    }
+                } else {
+                    let step = if b == 1 { 15.0 } else { 50.0 };
+                    std::future::ready(Ok(fixed_decode_wave(b, step, Some(5))))
+                }
+            },
+        )
+        .await
+        .expect("run_with drops batch on error after valid repeat");
+
+        assert_eq!(wave_calls_after_valid, vec![1, 1, 1, 4, 4, 2, 2, 2]);
+        assert_eq!(fit_after_valid.decode_failure, None);
+        assert_eq!(
+            decode_table_from_fit(&fit_after_valid),
+            vec![(1.0, 15.0), (2.0, 50.0)]
+        );
+        let text_after_valid = String::from_utf8(log_after_valid).expect("utf8 log");
+        assert!(
+            text_after_valid
+                .contains("note: decode batch=4 skipped: HTTP 429: overloaded after valid repeat"),
+            "{text_after_valid}"
+        );
+        assert!(
+            !text_after_valid.contains("decode batch=4 step_ms="),
+            "{text_after_valid}"
+        );
+        assert!(
+            !text_after_valid.contains("note: decode batch=4 succeeded in only"),
+            "{text_after_valid}"
+        );
+    }
+
+    #[tokio::test]
+    async fn run_with_aggregates_prefill_medians_warnings_and_skips_decode_below_two_uncached() {
+        let mut prefill_plan: std::collections::VecDeque<(Option<(u32, u32)>, f64)> = [
+            (Some((32, 0)), 10.0),
+            (Some((48, 0)), 100.0),
+            (Some((36, 4)), 20.0),
+            (Some((128, 0)), 40.0),
+            (Some((160, 0)), 400.0),
+            (Some((132, 4)), 60.0),
+        ]
+        .into();
+        let cfg = fixed_cfg(vec![32, 128], 3, None);
+        let mut log = Vec::new();
+        let fit = run_with(
+            &cfg,
+            7,
+            &mut log,
+            move |_| std::future::ready(Ok(prefill_plan.pop_front().expect("prefill sample"))),
+            |_| std::future::ready(Ok(Vec::new())),
+        )
+        .await
+        .expect("prefill median sweep");
+
+        assert_eq!(calibrated_table(fit), vec![(32.0, 20.0), (128.0, 60.0)]);
+        let text = String::from_utf8(log).expect("utf8 log");
+        assert!(
+            text.contains("prefill len=32 uncached=32 ttft_ms=20.00 repeats=3"),
+            "{text}"
+        );
+        assert!(
+            text.contains("prefill len=128 uncached=128 ttft_ms=60.00 repeats=3"),
+            "{text}"
+        );
+
+        let mut no_usage_log = Vec::new();
+        let no_usage_fit = run_with(
+            &cfg,
+            7,
+            &mut no_usage_log,
+            |body| {
+                let words = prompt_word_count(&body) as f64;
+                std::future::ready(Ok((None, words)))
+            },
+            |_| std::future::ready(Ok(Vec::new())),
+        )
+        .await
+        .expect("no-usage prefill sweep");
+        assert_eq!(
+            calibrated_table(no_usage_fit),
+            vec![(32.0, 32.0), (128.0, 128.0)]
+        );
+        let no_usage_text = String::from_utf8(no_usage_log).expect("utf8 log");
+        assert_eq!(
+            no_usage_text
+                .matches("falling back to requested prompt lengths")
+                .count(),
+            1,
+            "{no_usage_text}"
+        );
+
+        let mut decode_calls = 0usize;
+        let collapsed_cfg = fixed_cfg(vec![32, 128], 2, Some(vec![1, 2]));
+        let mut collapsed_log = Vec::new();
+        let collapsed_fit = run_with(
+            &collapsed_cfg,
+            7,
+            &mut collapsed_log,
+            |_| std::future::ready(Ok((Some((32, 0)), 15.0))),
+            |_| {
+                decode_calls += 1;
+                std::future::ready(Ok(fixed_decode_wave(1, 15.0, Some(5))))
+            },
+        )
+        .await
+        .expect("collapsed prefill still returns FitOutput");
+        assert_eq!(decode_calls, 0);
+        assert!(collapsed_fit.json.get("decode_table_vs_batch_ms").is_none());
+        assert_eq!(
+            collapsed_fit.decode_failure.as_deref(),
+            Some("prefill sweep measured fewer than 2 distinct uncached lengths (1)")
+        );
+        let collapsed_text = String::from_utf8(collapsed_log).expect("utf8 log");
+        assert!(
+            collapsed_text.contains(
+                "note: prefill sweep measured fewer than 2 distinct uncached lengths (1): skipped decode sweep"
+            ),
+            "{collapsed_text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn run_with_emits_decode_notes_once_checks_request_bodies_and_ratio_helper() {
+        assert_eq!(
+            high_tokens_per_event_ratio(&[decode_sample(&[0.0, 10.0, 20.0], Some(3))]),
+            None
+        );
+        assert_eq!(
+            high_tokens_per_event_ratio(&[decode_sample(&[0.0, 10.0, 20.0], None)]),
+            None
+        );
+        assert_eq!(
+            high_tokens_per_event_ratio(&[DecodeStreamSample {
+                bursts: Vec::new(),
+                completion_tokens: Some(10),
+            }]),
+            None
+        );
+        assert_eq!(
+            high_tokens_per_event_ratio(&[decode_sample(&[0.0, 10.0, 20.0], Some(6))]),
+            Some(2.0)
+        );
+
+        let mut cfg = fixed_cfg(vec![32, 128], 3, Some(vec![1, 2]));
+        cfg.chat_template_kwargs = Some(json!({"enable_thinking": false}));
+        let mut prefill_bodies = Vec::new();
+        let mut decode_bodies = Vec::new();
+        let mut log = Vec::new();
+        let fit = run_with(
+            &cfg,
+            42,
+            &mut log,
+            |body| {
+                let words = prompt_word_count(&body) as u32;
+                prefill_bodies.push(body);
+                std::future::ready(Ok((Some((words, 0)), f64::from(words))))
+            },
+            |bodies| {
+                let b = bodies.len();
+                decode_bodies.extend(bodies);
+                let mut wave = fixed_decode_wave(b, 20.0, Some(10));
+                if b == 2 {
+                    wave[1].completion_tokens = None;
+                }
+                std::future::ready(Ok(wave))
+            },
+        )
+        .await
+        .expect("notes and bodies sweep");
+
+        assert_eq!(fit.decode_failure, None);
+        let text = String::from_utf8(log).expect("utf8 log");
+        assert_eq!(
+            text.matches("no completion_tokens in decode stream")
+                .count(),
+            1,
+            "{text}"
+        );
+        assert_eq!(
+            text.matches("completion tokens per visible event").count(),
+            1,
+            "{text}"
+        );
+
+        assert_eq!(prefill_bodies.len(), 6);
+        assert_eq!(decode_bodies.len(), 9);
+        let mut prompts = std::collections::HashSet::new();
+        for body in &prefill_bodies {
+            assert_eq!(body["max_tokens"], json!(DEFAULT_ANSWER_TOKENS));
+            assert_eq!(body["stream"], json!(true));
+            assert_eq!(body["stream_options"]["include_usage"], json!(true));
+            assert_eq!(
+                body["chat_template_kwargs"],
+                json!({"enable_thinking": false})
+            );
+            assert!(prompts.insert(body["messages"][0]["content"].as_str().unwrap().to_string()));
+        }
+        for body in &decode_bodies {
+            assert_eq!(body["max_tokens"], json!(8));
+            assert_eq!(body["stream"], json!(true));
+            assert_eq!(body["stream_options"]["include_usage"], json!(true));
+            assert_eq!(
+                body["chat_template_kwargs"],
+                json!({"enable_thinking": false})
+            );
+            assert_eq!(prompt_word_count(body), DECODE_PROMPT_WORDS);
+            assert!(prompts.insert(body["messages"][0]["content"].as_str().unwrap().to_string()));
+        }
     }
 }
