@@ -550,6 +550,8 @@ pub struct ToolExecutionOutput {
     pub output: Value,
     pub is_error: bool,
     pub error_message: Option<String>,
+    /// [`McpError::kind`] of a call that failed, as opposed to a tool that answered an error.
+    pub error_kind: Option<&'static str>,
     pub duration: Duration,
 }
 
@@ -570,6 +572,7 @@ impl ToolExecutionOutput {
         output: Value,
         is_error: bool,
         error_message: Option<String>,
+        error_kind: Option<&'static str>,
         duration: Duration,
     ) -> Self {
         Self {
@@ -581,6 +584,7 @@ impl ToolExecutionOutput {
             output,
             is_error,
             error_message,
+            error_kind,
             duration,
         }
     }
@@ -625,6 +629,7 @@ impl ToolExecutionResult {
                 error_message: Some(
                     "Tool requires approval (not supported in this context)".to_string(),
                 ),
+                error_kind: Some(McpError::APPROVAL),
                 duration: pending.duration,
             },
         }
@@ -1204,6 +1209,7 @@ impl McpOrchestrator {
                     output: serde_json::json!({ "error": &err }),
                     is_error: true,
                     error_message: Some(err),
+                    error_kind: Some(McpError::TOOL_NOT_FOUND),
                     duration: start.elapsed(),
                 })
             }
@@ -1246,6 +1252,7 @@ impl McpOrchestrator {
                     output: Self::call_result_to_json(&raw_result),
                     is_error: raw_result.is_error.unwrap_or(false),
                     error_message: None,
+                    error_kind: None,
                     duration: call_start_time.elapsed(),
                 })
             }
@@ -1271,6 +1278,7 @@ impl McpOrchestrator {
                     output: serde_json::json!({ "error": &err }),
                     is_error: true,
                     error_message: Some(err),
+                    error_kind: Some(e.kind()),
                     duration: call_start_time.elapsed(),
                 })
             }
