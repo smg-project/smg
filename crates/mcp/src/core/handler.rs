@@ -15,7 +15,7 @@ use rmcp::{
     ClientHandler, RoleClient,
 };
 use tokio::sync::mpsc;
-use tracing::{debug, error, info, warn};
+use tracing::{debug, enabled, error, info, warn, Level};
 
 use crate::{
     approval::{ApprovalManager, ApprovalMode, ApprovalOutcome, ApprovalParams},
@@ -126,6 +126,9 @@ impl SmgClientHandler {
         reason = "MCP deprecated server-to-client logging (SEP-2577); servers on the earlier protocol versions still send it, so the handler keeps forwarding it until the type goes"
     )]
     fn log_server_message(&self, params: &LoggingMessageNotificationParam) {
+        if params.level == LoggingLevel::Debug && !enabled!(Level::DEBUG) {
+            return;
+        }
         // The server writes all of it, and may quote a tool call's arguments or output.
         let data = params.data.to_string();
         let data_bytes = data.len();
@@ -165,6 +168,8 @@ impl SmgClientHandler {
         debug!(
             server_key = %self.server_key,
             logger = shown(params.logger.as_deref().unwrap_or("mcp")),
+            level = ?params.level,
+            data_bytes,
             data = shown(&data),
             "MCP server log text"
         );
@@ -174,7 +179,7 @@ impl SmgClientHandler {
         info!(server_key = %self.server_key, "MCP server cancelled request");
         debug!(
             server_key = %self.server_key,
-            request_id = ?params.request_id,
+            request_id = shown(&format!("{:?}", params.request_id)),
             reason = params.reason.as_deref().map(shown),
             "MCP cancellation reason"
         );

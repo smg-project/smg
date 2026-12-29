@@ -197,9 +197,8 @@ impl EveryLine {
             let quoting: Vec<_> = lines.iter().filter(|line| line.contains(text)).collect();
             if !quoting.is_empty()
                 && quoting.iter().all(|line| {
-                    [" DEBUG ", " TRACE "]
-                        .iter()
-                        .any(|level| line.contains(level))
+                    let level = line.split_whitespace().nth(1);
+                    matches!(level, Some("DEBUG" | "TRACE"))
                 })
             {
                 Ok(())

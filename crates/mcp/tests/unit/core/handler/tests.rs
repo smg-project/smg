@@ -99,7 +99,7 @@ fn a_servers_reason_and_resource_show_at_debug_only() {
     let handler = test_handler();
     handler.log_cancellation(&CancelledNotificationParam::new(
         Some(rmcp::model::RequestId::String(
-            "call of my private argument".into(),
+            format!("call of my private argument{}the end", "x".repeat(8 * 1024)).into(),
         )),
         Some(format!(
             "my private argument{}the end",

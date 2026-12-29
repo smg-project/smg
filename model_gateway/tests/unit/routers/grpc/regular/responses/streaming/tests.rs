@@ -3239,7 +3239,13 @@ async fn a_failed_mcp_call_is_logged_without_the_tools_text() {
         .expect("the failed call's event");
     assert!(failed.to_string().contains("my private argument"));
     logs.assert(|lines| {
-        let parts = [" WARN ", "resp_1", "echo", "error_bytes="];
+        let parts = [
+            " WARN ",
+            "resp_1",
+            "echo",
+            "error_bytes=",
+            "tool_answered=true",
+        ];
         lines
             .iter()
             .any(|line| parts.iter().all(|part| line.contains(part)))
