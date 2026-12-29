@@ -164,15 +164,16 @@ fn a_starved_first_ticket_asks_unless_a_lower_one_has_starved_too() {
         limit_percent: 100,
     };
     let entries = || BandEntries::of([entry((-100, -11), 700), entry((-10, -1), 500)]);
-    for (waited, asks) in [(499, true), (500, true), (699, true), (700, false)] {
+    let looks: [(u64, &[bool]); 4] = [(499, &[false]), (500, &[true]), (699, &[true]), (700, &[])];
+    for (waited, aged) in looks {
         let spec = full(entries());
         let (tickets, now) = (Tickets::default(), Instant::now());
         held(tickets.admit(&asked(-100, 1), spec.pool(), &spec, now));
         let first = held(tickets.admit(&asked(-10, 2), spec.pool(), &spec, now));
         let later = now + Duration::from_millis(waited);
         tickets.sought(first, spec.pool(), -10, later);
-        let expected: &[i32] = if asks { &[-10] } else { &[] };
-        assert_eq!(seekers(&spec), expected, "after {waited} ms");
+        assert_eq!(*spec.pool().aged.borrow(), aged, "after {waited} ms");
+        assert_eq!(seekers(&spec), vec![-10; aged.len()]);
     }
 }
 

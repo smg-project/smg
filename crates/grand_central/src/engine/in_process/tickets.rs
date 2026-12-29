@@ -1941,20 +1941,8 @@ impl File {
         }
     }
 
-    fn sf_head_aged(ticket: &Ticket, entries: &BandEntries, (band, now, until): Asks) -> bool {
-        if now.saturating_duration_since(ticket.ordered) >= until {
-            return true;
-        }
-        entries.ages()
-            && entries.of_band(band).is_some_and(|e| {
-                e.starvation_threshold_ms != 0
-                    && Starved::of((
-                        band,
-                        now,
-                        Duration::from_millis(e.starvation_threshold_ms.into()),
-                    ))
-                    .at(ticket.issued)
-            })
+    fn sf_head_aged(ticket: &Ticket, entries: &BandEntries, (_, now, until): Asks) -> bool {
+        now.saturating_duration_since(ticket.ordered) >= until || ticket.aged(entries, now)
     }
 
     #[inline(never)]
