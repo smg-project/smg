@@ -178,7 +178,7 @@ It does so in a host's own process: a served controller is sent no rule, and dec
 
 The `power_of_two` preset spares a first attempt that states no demand and no budget that cost, over sixteen workers or more.
 Its two workers are drawn among the ones the rule takes: the rule is asked of each worker a draw lands on, and of no other.
-Where the rule takes too few workers for two draws to hold, it is asked of the list as above.
+Where it takes too few workers for two draws to hold, or under load limits, it is asked of the list as above.
 So it is over a list that holds a worker of several ranks, and under a spec that names another kind of single place beside such a profile.
 
 A rule that takes few workers runs its draws out often.
@@ -233,6 +233,8 @@ Excess active KV already allocated for pre-enqueue transfers is absorbed before 
 - A hit the index names counts at any depth.
 
 - A predicted hit must exceed `threshold`.
+  One that the engine's record cuts at `view.max_block_hashes` blocks counts as the whole of a longer prompt, since nothing says where it ends.
+  Under a small setting, long prompts that share only their instructions then follow each other.
 
 - For a request decided inside a tree the host lends, the stage reads the match's own share: the match's tokens or UTF-8 bytes over the request's.
 
@@ -278,7 +280,8 @@ Under a `temperature` above zero the stage draws which match leads, among the wo
   Every holder of that match leads, within the spill rule, and the profile's load scorer orders them.
 
 - Holders of one match are one group, so nothing is drawn.
-  Nothing is drawn either where nobody holds the prefix, or under the KV pressure gate.
+  Nothing is drawn either where nobody holds the prefix.
+  The KV limits apply after the draw.
 
 - The draw reads the request's seed and the holder's id, so a decision replays.
 
@@ -375,7 +378,16 @@ The classic policy draws from a generator of its thread, so its picks do not rep
 
 ### `kv-pressure`
 
-- The affinity stages that use the gate read the spread and the peak of reported active KV occupancy.
+- The affinity stages judge each worker by the active KV occupancy it reports.
+  It is past `ceiling` when its own is above that, and past `spread` when it is more than `spread` above the coldest worker's.
+
+- Where a worker that holds the prefix and has the highest score for a request is past a limit, `prefix-affinity` scores every worker alike, so load decides.
+  Any other request is scored as if the limits were off.
+
+- `warmup-slice` passes over a worker past a limit: it neither warms, nor counts as a holder, nor as the least loaded.
+
+- The classic policy stops both for the whole pool where one worker is past a limit.
+  [Decision 20](design-decisions.md#decision-20-the-requests-that-the-kv-limits-leave-to-load) keeps that difference.
 
 - Each limit at 1 or above is off.
 

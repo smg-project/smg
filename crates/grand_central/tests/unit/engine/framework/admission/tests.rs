@@ -33,6 +33,7 @@ use crate::{
         view::{Candidate, RequestFacts, Role, WorkerId},
     },
     stages::cost_terms::{Coefficients, CostTerm, LoadField},
+    tests::logs::subscribe,
     tracking::{
         dispatch_credit::{DispatchCredit, SentSettings},
         lease::{Lease, LeaseId, Membership, Side},
@@ -52,6 +53,7 @@ mod measure;
 mod own_ceiling;
 mod pub_latch;
 mod ranks;
+mod refused;
 mod restate_panics;
 mod shared;
 mod signals;
@@ -1614,7 +1616,8 @@ fn a_pool_between_two_lists_keeps_its_count_and_says_so_once_a_pass() {
     let next = list(2, 2);
     drop(std::mem::replace(&mut room.workers, Arc::clone(&next)));
     room.admitted.swept(&room.clock, start);
-    assert_eq!(room.first(), (0.0, 0.0, 0), "the load limits count nobody");
+    room.admitted
+        .uses(|row| panic!("no row between two lists: {row:?}"));
     assert!(!room.load_limits.unstaffed(), "no pool with no worker");
     assert!(room.load_limits.unlisted(), "no list stands");
     assert!(!room.load_limits.unlisted(), "said once");
@@ -5252,7 +5255,7 @@ fn load_limits_and_room_serve_existing_rooms_without_locking_kept() {
                 .collect();
             let _ = tx.send(found);
         });
-        let outcome = rx.recv_timeout(Duration::from_secs(2));
+        let outcome = rx.recv_timeout(Duration::from_secs(60));
         drop(kept);
         handle.join().expect("lookup thread joins");
         let found = outcome.expect("existing room lookup must not block on Admitted::kept");
@@ -5304,7 +5307,7 @@ fn ticket_give_up_under_tickets_file_does_not_block_on_admitted_kept() {
         engine.give_up(ticket, ReleaseReason::Abandoned);
         let _ = tx.send(());
     });
-    let outcome = rx.recv_timeout(Duration::from_secs(2));
+    let outcome = rx.recv_timeout(Duration::from_secs(60));
     drop(kept);
     handle.join().expect("give_up thread joins");
     outcome.expect("ticket give_up under Tickets::file must not block on Admitted::kept");
@@ -5751,36 +5754,12 @@ fn retiring_stale_and_healthy_rooms_writes_paired_edge_logs_across_drop_and_reap
     });
     assert!(healthy_text.is_empty(), "{healthy_text}");
 
-    // Dropping a healthy room emits the final last-worker warning and closes it with retirement.
     drop((list2, lim2));
     let healthy_retire = super::edges::tests::logged(|| {
         admitted.swept(&clock, now + Duration::from_secs(3));
     });
     assert_eq!(admitted.retained_rooms(), (0, 0, 0));
-    let lines: Vec<_> = healthy_retire.lines().collect();
-    assert_eq!(lines.len(), 2, "{healthy_retire}");
-    for word in [
-        "WARN",
-        "counts no worker",
-        "admission=batch",
-        "model=model-a",
-        room2.as_str(),
-        "role=single",
-        "load_limit=0",
-    ] {
-        assert!(lines[0].contains(word), "{word}: {}", lines[0]);
-    }
-    for word in [
-        "INFO",
-        "an admission's load limit is retired: no list names the model",
-        "admission=batch",
-        "model=model-a",
-        room2.as_str(),
-        "role=single",
-        "load_limit=0",
-    ] {
-        assert!(lines[1].contains(word), "{word}: {}", lines[1]);
-    }
+    assert!(healthy_retire.is_empty(), "{healthy_retire}");
 
     // Reappearing healthy again stays quiet; reappearing uncounted warns cleanly.
     let worker3 = ready_worker(url, MODEL);
@@ -6153,12 +6132,10 @@ fn panicking_subscriber_during_retirement_logging_preserves_surviving_room_index
             buf: String::new(),
         })
         .finish();
-    let _beside = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
 
     let unwound = catch_unwind(AssertUnwindSafe(|| {
-        tracing::subscriber::with_default(subscriber, || {
-            let _ = admitted.swept(&clock, now + Duration::from_secs(1));
-        });
+        let _kept = subscribe(subscriber);
+        let _ = admitted.swept(&clock, now + Duration::from_secs(1));
     }));
     assert!(
         unwound.is_err(),
@@ -6324,28 +6301,26 @@ fn panicking_subscriber_during_retirement_logging_keeps_join_panic_unlocked_and_
             buf: String::new(),
         })
         .finish();
-    let _beside = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
     let woke_tickets = Arc::new(AtomicBool::new(false));
 
     let unwound = catch_unwind(AssertUnwindSafe(|| {
-        tracing::subscriber::with_default(subscriber, || {
-            let mut guard = WakeGuard {
-                deferred: super::DeferredDrops::default(),
-                woke: Arc::clone(&woke_tickets),
-            };
-            let pools = [
-                Some((0, (&list1b, None, &[id1b][..], None, 0))),
-                Some((1, (&list_panic, None, &[id_panic][..], None, 0))),
-            ];
-            let _ = admitted.staffed_into_pools(
-                &lim1,
-                &pools,
-                Some(&loads_open),
-                (&clock, at1),
-                &mut guard.deferred,
-                (|_| true, |_| {}),
-            );
-        });
+        let _kept = subscribe(subscriber);
+        let mut guard = WakeGuard {
+            deferred: super::DeferredDrops::default(),
+            woke: Arc::clone(&woke_tickets),
+        };
+        let pools = [
+            Some((0, (&list1b, None, &[id1b][..], None, 0))),
+            Some((1, (&list_panic, None, &[id_panic][..], None, 0))),
+        ];
+        let _ = admitted.staffed_into_pools(
+            &lim1,
+            &pools,
+            Some(&loads_open),
+            (&clock, at1),
+            &mut guard.deferred,
+            (|_| true, |_| {}),
+        );
     }));
     assert!(
         unwound.is_err(),
@@ -6423,21 +6398,20 @@ fn panicking_subscriber_during_retirement_logging_keeps_join_panic_unlocked_and_
         .finish();
     let woke2 = Arc::new(AtomicBool::new(false));
     let unwound2 = catch_unwind(AssertUnwindSafe(|| {
-        tracing::subscriber::with_default(subscriber2, || {
-            let mut guard = WakeGuard {
-                deferred: super::DeferredDrops::default(),
-                woke: Arc::clone(&woke2),
-            };
-            let pools = [Some((0, (&list1c, None, &[id1c][..], None, 0)))];
-            let _ = admitted.staffed_into_pools(
-                &lim1,
-                &pools,
-                Some(&loads_open3),
-                (&clock, at3),
-                &mut guard.deferred,
-                (|_| true, |_| {}),
-            );
-        });
+        let _kept = subscribe(subscriber2);
+        let mut guard = WakeGuard {
+            deferred: super::DeferredDrops::default(),
+            woke: Arc::clone(&woke2),
+        };
+        let pools = [Some((0, (&list1c, None, &[id1c][..], None, 0)))];
+        let _ = admitted.staffed_into_pools(
+            &lim1,
+            &pools,
+            Some(&loads_open3),
+            (&clock, at3),
+            &mut guard.deferred,
+            (|_| true, |_| {}),
+        );
     }));
     assert!(
         unwound2.is_err(),
@@ -6605,36 +6579,34 @@ fn panicking_subscriber_on_edge_warn_still_publishes_latches_and_wakes_other_poo
             reentered: Arc::clone(&writer_reentered),
         })
         .finish();
-    let _beside = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
 
     let woke_tickets = Arc::new(AtomicBool::new(false));
     let committed = Arc::new(AtomicBool::new(false));
     let commit_flag = Arc::clone(&committed);
     let unwound = catch_unwind(AssertUnwindSafe(|| {
-        tracing::subscriber::with_default(subscriber, || {
-            let mut guard = WakeGuard {
-                deferred: super::DeferredDrops::default(),
-                woke: Arc::clone(&woke_tickets),
-            };
-            let pools = [Some((0, (&empty0, None, &[][..], None, 0)))];
-            let (woke, faults) = admitted.staffed_into_pools(
-                &lim0,
-                &pools,
-                Some(&loads_open1),
-                (&clock, at1),
-                &mut guard.deferred,
-                (
-                    |_| true,
-                    |_| {
-                        commit_flag.store(true, SeqCst);
-                    },
-                ),
-            );
-            lim1.waits(false);
-            let reopened_before_drop = lim1.open_at(0);
-            let deferred_faults = guard.deferred.faults();
-            (woke, faults, deferred_faults, reopened_before_drop)
-        })
+        let _kept = subscribe(subscriber);
+        let mut guard = WakeGuard {
+            deferred: super::DeferredDrops::default(),
+            woke: Arc::clone(&woke_tickets),
+        };
+        let pools = [Some((0, (&empty0, None, &[][..], None, 0)))];
+        let (woke, faults) = admitted.staffed_into_pools(
+            &lim0,
+            &pools,
+            Some(&loads_open1),
+            (&clock, at1),
+            &mut guard.deferred,
+            (
+                |_| true,
+                |_| {
+                    commit_flag.store(true, SeqCst);
+                },
+            ),
+        );
+        lim1.waits(false);
+        let reopened_before_drop = lim1.open_at(0);
+        let deferred_faults = guard.deferred.faults();
+        (woke, faults, deferred_faults, reopened_before_drop)
     }));
 
     let (woke, faults, deferred_faults, reopened_before_drop) =

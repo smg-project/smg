@@ -1,0 +1,49 @@
+shows: A local model and a model that a provider serves spend one budget of requests, and once it is spent each is refused with 429.
+
+gateway:
+  # The gateway picks a router by the request's model.
+  args: [--enable-igw]
+
+workers:
+  - name: local
+  - name: provided
+    args: [--model, gpt-4o-mini]
+    provider: openai
+    joins: later
+
+script:
+  - join: provided
+  - send:
+      as: provided-within
+      count: 2
+      body: &provided { model: gpt-4o-mini, max_tokens: 1, messages: [{ role: user, content: hello }] }
+  - send: { as: local-within }
+  - send: { as: local-over }
+  - send: { as: provided-over, body: *provided }
+
+expect:
+  - answers: { of: provided-within, status: 200 }
+  - answers: { of: local-within, status: 200, worker: { local: 1 } }
+  # The bucket refills one request every 20 seconds, and the hint is rounded
+  # up to a second.
+  - answers:
+      of: local-over
+      status: 429
+      code: policy_rate_limit_exceeded
+      headers:
+        retry-after: { min: 15, max: 20 }
+  - answers:
+      of: provided-over
+      status: 429
+      code: policy_rate_limit_exceeded
+      headers:
+        retry-after: { min: 15, max: 20 }
+  - received: { local: 1, provided: 2 }
+  - metric:
+      name: smg_policy_admission_rate_limit_requests_total
+      labels: { admission: shared, result: passed }
+      is: 3
+  - metric:
+      name: smg_policy_admission_rate_limit_requests_total
+      labels: { admission: shared, result: refused, amount: requests }
+      is: 2

@@ -176,16 +176,18 @@ impl HunyuanVlProcessor {
             .collect()
     }
 
+    /// `image` when it has the grid's size already, else a resize (pooled on x86-64) the caller
+    /// offers back via [`buffer_pool::recycle_image`] once the patches are written.
     fn patch_pixels<'a>(
         &self,
         image: &'a DynamicImage,
         (rows, columns): (usize, usize),
     ) -> Cow<'a, DynamicImage> {
-        if self.do_resize {
-            Cow::Owned(transforms::resize_bicubic_torch_aa(
-                image,
-                (columns * self.patch) as u32,
-                (rows * self.patch) as u32,
+        let target_w = (columns * self.patch) as u32;
+        let target_h = (rows * self.patch) as u32;
+        if self.do_resize && image.dimensions() != (target_w, target_h) {
+            Cow::Owned(transforms::resize_bicubic_torch_aa_pooled(
+                image, target_w, target_h,
             ))
         } else {
             Cow::Borrowed(image)
@@ -253,9 +255,14 @@ impl HunyuanVlProcessor {
         let mut written = 0;
         for (&image, &grid) in images.iter().zip(&grids) {
             let source = self.patch_pixels(image, grid);
-            let (_, _, rgb) = transforms::rgb_bytes(&source);
             let band = grid.0 * grid.1 * patch_bytes;
-            self.write_patches(&rgb, grid, writer, &mut wire[written..written + band]);
+            {
+                let (_, _, rgb) = transforms::rgb_bytes(&source);
+                self.write_patches(&rgb, grid, writer, &mut wire[written..written + band]);
+            }
+            if let Cow::Owned(resized) = source {
+                buffer_pool::recycle_image(resized);
+            }
             written += band;
         }
         let encoder_input = EncoderInput::wire(wire, dtype, vec![patches, features], self.norm)
@@ -342,8 +349,13 @@ impl VisionPreProcessor for HunyuanVlProcessor {
         let table = self.norm.table_f32();
         for (&image, &grid) in images.iter().zip(&grids) {
             let source = self.patch_pixels(image, grid);
-            let (_, _, rgb) = transforms::rgb_bytes(&source);
-            self.push_patches(&rgb, grid, &table, &mut values);
+            {
+                let (_, _, rgb) = transforms::rgb_bytes(&source);
+                self.push_patches(&rgb, grid, &table, &mut values);
+            }
+            if let Cow::Owned(resized) = source {
+                buffer_pool::recycle_image(resized);
+            }
         }
         let pixel_values = Array2::from_shape_vec((patches, features), values)
             .map_err(|error| TransformError::ShapeError(error.to_string()))?;
@@ -795,5 +807,403 @@ mod tests {
         })
         .join()
         .unwrap();
+    }
+
+    #[test]
+    fn patch_pixels_borrows_exact_size_and_pools_on_either_axis_mismatch() {
+        let proc = HunyuanVlProcessor::from_config(&PreProcessorConfig::default()).expect("cfg");
+
+        let exact = DynamicImage::ImageRgb8(
+            RgbImage::from_raw(512, 512, lcg_bytes(512 * 512 * 3, 1)).expect("exact"),
+        );
+        let grid = proc.grid(512, 512).expect("grid");
+        assert_eq!(grid, (32, 32));
+        assert!(matches!(proc.patch_pixels(&exact, grid), Cow::Borrowed(_)));
+
+        let wide_by_one = DynamicImage::ImageRgb8(
+            RgbImage::from_raw(513, 512, lcg_bytes(513 * 512 * 3, 2)).expect("wide"),
+        );
+        let grid_w = proc.grid(513, 512).expect("grid_w");
+        assert_eq!(grid_w, (32, 32));
+        let owned_w = proc.patch_pixels(&wide_by_one, grid_w);
+        assert!(matches!(owned_w, Cow::Owned(_)));
+        if let Cow::Owned(img) = owned_w {
+            buffer_pool::recycle_image(img);
+        }
+
+        let tall_by_one = DynamicImage::ImageRgb8(
+            RgbImage::from_raw(512, 513, lcg_bytes(512 * 513 * 3, 3)).expect("tall"),
+        );
+        let grid_h = proc.grid(512, 513).expect("grid_h");
+        assert_eq!(grid_h, (32, 32));
+        let owned_h = proc.patch_pixels(&tall_by_one, grid_h);
+        assert!(matches!(owned_h, Cow::Owned(_)));
+        if let Cow::Owned(img) = owned_h {
+            buffer_pool::recycle_image(img);
+        }
+
+        let no_resize = HunyuanVlProcessor::from_config(&PreProcessorConfig {
+            do_resize: Some(false),
+            ..PreProcessorConfig::default()
+        })
+        .expect("no_resize");
+        assert!(matches!(
+            no_resize.patch_pixels(&wide_by_one, (32, 32)),
+            Cow::Borrowed(_)
+        ));
+    }
+
+    #[test]
+    fn scale_one_bicubic_resize_is_bit_exact_identity_across_color_types() {
+        let u16s = |n: usize, seed: u32| -> Vec<u16> {
+            lcg_bytes(n * 2, seed)
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&c| u16::from_le_bytes(c))
+                .collect()
+        };
+        let f32s = |n: usize, seed: u32| -> Vec<f32> {
+            lcg_bytes(n, seed)
+                .into_iter()
+                .map(|b| f32::from(b) / 255.0)
+                .collect()
+        };
+        let ramp: Vec<u8> = (0..64 * 64 * 3).map(|i| (i % 256) as u8).collect();
+        let cases: Vec<DynamicImage> = vec![
+            DynamicImage::ImageRgb8(RgbImage::from_raw(64, 64, ramp).expect("rgb8")),
+            DynamicImage::ImageRgb8(RgbImage::from_pixel(32, 96, Rgb([0, 0, 0]))),
+            DynamicImage::ImageRgb8(RgbImage::from_pixel(96, 32, Rgb([255, 255, 255]))),
+            DynamicImage::ImageRgba8(
+                RgbaImage::from_raw(64, 32, lcg_bytes(64 * 32 * 4, 11)).expect("rgba8"),
+            ),
+            DynamicImage::ImageLuma8(
+                GrayImage::from_raw(32, 64, lcg_bytes(32 * 64, 13)).expect("luma8"),
+            ),
+            DynamicImage::ImageLumaA8(
+                image::GrayAlphaImage::from_raw(32, 32, lcg_bytes(32 * 32 * 2, 17)).expect("la8"),
+            ),
+            DynamicImage::ImageRgb16(
+                image::ImageBuffer::from_raw(32, 32, u16s(32 * 32 * 3, 19)).expect("rgb16"),
+            ),
+            DynamicImage::ImageRgba16(
+                image::ImageBuffer::from_raw(16, 16, u16s(16 * 16 * 4, 23)).expect("rgba16"),
+            ),
+            DynamicImage::ImageLuma16(
+                image::ImageBuffer::from_raw(16, 16, u16s(16 * 16, 29)).expect("luma16"),
+            ),
+            DynamicImage::ImageLumaA16(
+                image::ImageBuffer::from_raw(16, 16, u16s(16 * 16 * 2, 31)).expect("la16"),
+            ),
+            DynamicImage::ImageRgb32F(
+                image::ImageBuffer::from_raw(16, 16, f32s(16 * 16 * 3, 37)).expect("rgb32f"),
+            ),
+            DynamicImage::ImageRgba32F(
+                image::ImageBuffer::from_raw(16, 16, f32s(16 * 16 * 4, 41)).expect("rgba32f"),
+            ),
+        ];
+        for image in &cases {
+            let (w, h) = image.dimensions();
+            let resized = transforms::resize_bicubic_torch_aa(image, w, h);
+            let (_, _, direct) = transforms::rgb_bytes(image);
+            let (_, _, via_resize) = transforms::rgb_bytes(&resized);
+            assert_eq!(
+                direct.as_ref(),
+                via_resize.as_ref(),
+                "scale-1 mismatch for {w}x{h} {:?}",
+                image.color()
+            );
+        }
+    }
+
+    #[test]
+    fn pooled_resize_reuses_seeded_buffer_and_recycles_once_on_wire_and_f32() {
+        use crate::{
+            buffer_pool::{allocation_capacity, with_pool, BufferPool},
+            vision::execution::on_caller,
+        };
+        static WIRE_POOL: BufferPool = BufferPool::new();
+        static BATCH_POOL: BufferPool = BufferPool::new();
+        static F32_POOL: BufferPool = BufferPool::new();
+
+        let proc = HunyuanVlProcessor::from_config(&PreProcessorConfig::default()).expect("cfg");
+        let img = DynamicImage::ImageRgb8(
+            RgbImage::from_raw(513, 512, lcg_bytes(513 * 512 * 3, 29)).expect("img"),
+        );
+        let img_b = DynamicImage::ImageRgb8(
+            RgbImage::from_raw(513, 512, lcg_bytes(513 * 512 * 3, 37)).expect("img_b"),
+        );
+        let resize_bytes = 512 * 512 * 3;
+        let wire_bytes = 512 * 512 * 3 * 2;
+        let resize_cap = allocation_capacity(resize_bytes);
+        let wire_cap = allocation_capacity(wire_bytes);
+        let batch_wire_cap = allocation_capacity(wire_bytes * 2);
+
+        let ref_img = transforms::resize_bicubic_torch_aa(&img, 512, 512);
+        let ref_img_b = transforms::resize_bicubic_torch_aa(&img_b, 512, 512);
+        let want_wire: Vec<u8> =
+            on_caller(|| proc.preprocess_wire(&[&ref_img], EncoderDtype::BFloat16))
+                .expect("clean wire supported")
+                .expect("clean wire ok")
+                .encoder_input
+                .into_wire_bytes_as(EncoderDtype::BFloat16)
+                .expect("clean wire bytes")
+                .to_vec();
+        let want_wire_b: Vec<u8> =
+            on_caller(|| proc.preprocess_wire(&[&ref_img_b], EncoderDtype::BFloat16))
+                .expect("clean wire b supported")
+                .expect("clean wire b ok")
+                .encoder_input
+                .into_wire_bytes_as(EncoderDtype::BFloat16)
+                .expect("clean wire b bytes")
+                .to_vec();
+        assert_ne!(want_wire, want_wire_b);
+        let want_f32: Vec<u32> = on_caller(|| proc.preprocess(&[&ref_img]))
+            .expect("clean f32")
+            .encoder_input
+            .as_f32()
+            .as_slice()
+            .expect("clean f32 slice")
+            .iter()
+            .map(|v| v.to_bits())
+            .collect();
+
+        let seeded = vec![0xA5_u8; resize_cap];
+        #[cfg(target_arch = "x86_64")]
+        let ptr = seeded.as_ptr();
+        WIRE_POOL.recycle(seeded);
+        #[cfg(target_arch = "x86_64")]
+        {
+            let Cow::Owned(live) = with_pool(&WIRE_POOL, || {
+                on_caller(|| proc.patch_pixels(&img_b, (32, 32)))
+            }) else {
+                panic!("expected owned resized frame");
+            };
+            assert_eq!(
+                live.as_rgb8().expect("rgb8").as_raw().as_ptr(),
+                ptr,
+                "live resized frame must own the seeded pooled buffer before recycling"
+            );
+            with_pool(&WIRE_POOL, || buffer_pool::recycle_image(live));
+        }
+        let seeded_wire = vec![0xA5_u8; wire_cap];
+        let wire_ptr = seeded_wire.as_ptr();
+        WIRE_POOL.recycle(seeded_wire);
+        assert_eq!(WIRE_POOL.held(), resize_cap + wire_cap);
+        assert_eq!(WIRE_POOL.trim_if_quiet(), 0);
+
+        let wire_out = with_pool(&WIRE_POOL, || {
+            on_caller(|| proc.preprocess_wire(&[&img], EncoderDtype::BFloat16))
+        })
+        .expect("wire supported")
+        .expect("wire ok");
+        assert_eq!(
+            WIRE_POOL.held(),
+            resize_cap,
+            "pooled resized frame must return once while wire is still live"
+        );
+        #[cfg(target_arch = "x86_64")]
+        {
+            assert_eq!(
+                WIRE_POOL.trim_if_quiet(),
+                0,
+                "seeded resize buffer sat untouched in aside; resize did not use pool"
+            );
+            let reused = WIRE_POOL.take(resize_bytes);
+            assert_eq!(
+                reused.as_ptr(),
+                ptr,
+                "resize must reuse the seeded pooled buffer"
+            );
+            WIRE_POOL.recycle(reused);
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            assert_eq!(WIRE_POOL.trim_if_quiet(), resize_cap);
+            assert_eq!(WIRE_POOL.held(), 0);
+        }
+        let payload = wire_out
+            .encoder_input
+            .into_wire_bytes_as(EncoderDtype::BFloat16)
+            .expect("wire bytes");
+        assert_eq!(
+            payload.as_ptr(),
+            wire_ptr,
+            "wire output must reuse the seeded wire buffer"
+        );
+        assert_eq!(
+            &*payload,
+            want_wire.as_slice(),
+            "poisoned pool bytes leaked into bf16 wire output"
+        );
+        with_pool(&WIRE_POOL, || drop(payload.into_payload()));
+        #[cfg(target_arch = "x86_64")]
+        assert_eq!(WIRE_POOL.held(), resize_cap + wire_cap);
+        #[cfg(not(target_arch = "x86_64"))]
+        assert_eq!(WIRE_POOL.held(), wire_cap);
+
+        let batch_seeded = vec![0xA5_u8; resize_cap];
+        #[cfg(target_arch = "x86_64")]
+        let batch_ptr = batch_seeded.as_ptr();
+        BATCH_POOL.recycle(batch_seeded);
+        BATCH_POOL.recycle(vec![0xA5_u8; batch_wire_cap]);
+        assert_eq!(BATCH_POOL.trim_if_quiet(), 0);
+        let batch_out = with_pool(&BATCH_POOL, || {
+            on_caller(|| proc.preprocess_wire(&[&img, &img_b], EncoderDtype::BFloat16))
+        })
+        .expect("batch wire supported")
+        .expect("batch wire ok");
+        assert_eq!(
+            BATCH_POOL.held(),
+            resize_cap,
+            "two-image batch must reuse one resized frame buffer across items"
+        );
+        #[cfg(target_arch = "x86_64")]
+        {
+            assert_eq!(
+                BATCH_POOL.trim_if_quiet(),
+                0,
+                "batch seeded resize buffer sat untouched in aside; resize did not use pool"
+            );
+            let batch_reused = BATCH_POOL.take(resize_bytes);
+            assert_eq!(
+                batch_reused.as_ptr(),
+                batch_ptr,
+                "two-image batch must reuse the seeded resized frame buffer"
+            );
+            BATCH_POOL.recycle(batch_reused);
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            assert_eq!(BATCH_POOL.trim_if_quiet(), resize_cap);
+            assert_eq!(BATCH_POOL.held(), 0);
+        }
+        let batch_payload = batch_out
+            .encoder_input
+            .into_wire_bytes_as(EncoderDtype::BFloat16)
+            .expect("batch wire bytes");
+        assert_eq!(batch_payload.len(), want_wire.len() * 2);
+        assert_eq!(
+            &batch_payload[..want_wire.len()],
+            want_wire.as_slice(),
+            "first batch item mismatched clean wire output"
+        );
+        assert_eq!(
+            &batch_payload[want_wire.len()..],
+            want_wire_b.as_slice(),
+            "second batch item mismatched clean wire output"
+        );
+        with_pool(&BATCH_POOL, || drop(batch_payload.into_payload()));
+        #[cfg(target_arch = "x86_64")]
+        assert_eq!(BATCH_POOL.held(), resize_cap + batch_wire_cap);
+        #[cfg(not(target_arch = "x86_64"))]
+        assert_eq!(BATCH_POOL.held(), batch_wire_cap);
+
+        let seeded2 = vec![0x5A_u8; resize_cap];
+        #[cfg(target_arch = "x86_64")]
+        let ptr2 = seeded2.as_ptr();
+        F32_POOL.recycle(seeded2);
+        assert_eq!(F32_POOL.trim_if_quiet(), 0);
+        let f32_out = with_pool(&F32_POOL, || on_caller(|| proc.preprocess(&[&img]))).expect("f32");
+        let got_f32: Vec<u32> = f32_out
+            .encoder_input
+            .as_f32()
+            .as_slice()
+            .expect("f32 slice")
+            .iter()
+            .map(|v| v.to_bits())
+            .collect();
+        assert_eq!(
+            got_f32, want_f32,
+            "poisoned pool bytes leaked into f32 output"
+        );
+        assert_eq!(
+            F32_POOL.held(),
+            resize_cap,
+            "f32 road must return resized frame once"
+        );
+        #[cfg(target_arch = "x86_64")]
+        {
+            assert_eq!(
+                F32_POOL.trim_if_quiet(),
+                0,
+                "f32 seeded resize buffer sat untouched in aside; resize did not use pool"
+            );
+            let reused2 = F32_POOL.take(resize_bytes);
+            assert_eq!(
+                reused2.as_ptr(),
+                ptr2,
+                "f32 resize must reuse seeded buffer"
+            );
+            F32_POOL.recycle(reused2);
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            assert_eq!(F32_POOL.trim_if_quiet(), resize_cap);
+            assert_eq!(F32_POOL.held(), 0);
+        }
+    }
+
+    #[test]
+    fn borrowed_exact_size_frame_never_enters_pool_on_wire_or_f32() {
+        use crate::{
+            buffer_pool::{allocation_capacity, with_pool, BufferPool},
+            vision::execution::on_caller,
+        };
+        static WIRE_SINGLE: BufferPool = BufferPool::new();
+        static WIRE_BATCH: BufferPool = BufferPool::new();
+        static F32_SINGLE: BufferPool = BufferPool::new();
+        static F32_BATCH: BufferPool = BufferPool::new();
+
+        let proc = HunyuanVlProcessor::from_config(&PreProcessorConfig::default()).expect("cfg");
+        let mut rgb_buf = Vec::with_capacity(allocation_capacity(512 * 512 * 3));
+        rgb_buf.extend_from_slice(&lcg_bytes(512 * 512 * 3, 43));
+        let exact_rgb =
+            DynamicImage::ImageRgb8(RgbImage::from_raw(512, 512, rgb_buf).expect("exact_rgb"));
+        let exact_rgba = DynamicImage::ImageRgba8(
+            RgbaImage::from_raw(512, 512, lcg_bytes(512 * 512 * 4, 47)).expect("exact_rgba"),
+        );
+
+        for img in [&exact_rgb, &exact_rgba] {
+            let wire_one = with_pool(&WIRE_SINGLE, || {
+                on_caller(|| proc.preprocess_wire(&[img], EncoderDtype::BFloat16))
+            })
+            .expect("wire single supported")
+            .expect("wire single ok");
+            assert_eq!(
+                WIRE_SINGLE.held(),
+                0,
+                "borrowed single frame must not be recycled into pool on wire road"
+            );
+            drop(wire_one);
+
+            let wire_two = with_pool(&WIRE_BATCH, || {
+                on_caller(|| proc.preprocess_wire(&[img, img], EncoderDtype::BFloat16))
+            })
+            .expect("wire batch supported")
+            .expect("wire batch ok");
+            assert_eq!(
+                WIRE_BATCH.held(),
+                0,
+                "borrowed batch frames must not be recycled into pool on wire road"
+            );
+            drop(wire_two);
+
+            let _f32_one =
+                with_pool(&F32_SINGLE, || on_caller(|| proc.preprocess(&[img]))).expect("f32 one");
+            assert_eq!(
+                F32_SINGLE.held(),
+                0,
+                "borrowed single frame must not be recycled into pool on f32 road"
+            );
+
+            let _f32_two = with_pool(&F32_BATCH, || on_caller(|| proc.preprocess(&[img, img])))
+                .expect("f32 two");
+            assert_eq!(
+                F32_BATCH.held(),
+                0,
+                "borrowed batch frames must not be recycled into pool on f32 road"
+            );
+        }
     }
 }

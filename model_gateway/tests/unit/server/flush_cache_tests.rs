@@ -23,14 +23,13 @@ use super::*;
 use crate::{
     app_context::AppContext,
     config::{CacheIndexKind, PolicyConfig, RouterConfig, RoutingMode},
-    observability::metrics::CACHE_AWARE_MATCH_RATIO_BUCKETS,
+    kv_events::{
+        event_monitor::KvEventMonitor,
+        index_backend::{KvIndex, WorkerBlocks},
+    },
+    observability::{metrics::CACHE_AWARE_MATCH_RATIO_BUCKETS, selection_tag},
     policies::{
-        kv_index::{
-            event_monitor::KvEventMonitor,
-            index_backend::{KvIndex, WorkerBlocks},
-        },
-        selection_tag, CacheAwareConfig, CacheAwarePolicy, LoadBalancingPolicy, PolicyRegistry,
-        SelectWorkerInfo,
+        CacheAwareConfig, CacheAwarePolicy, LoadBalancingPolicy, PolicyRegistry, SelectWorkerInfo,
     },
     routers::{
         common::{

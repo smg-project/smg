@@ -2840,6 +2840,11 @@ pub struct BindingSpec {
     /// profile's decision serves the request.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub compare: Option<ShadowSpec>,
+    /// A set of workers of its own that gets copies of the binding's requests,
+    /// to try a second set-up on live traffic. The client gets the live answer
+    /// alone. A host that sends no copies refuses the field.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub shadow: Option<CopySpec>,
     /// A second profile deciding a share of the requests. Its decisions
     /// serve their requests, where a compare profile's are only counted.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -2853,6 +2858,27 @@ pub struct BindingSpec {
     /// `admissions`. The key takes a name alone.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub admission: Option<String>,
+}
+
+/// The workers that get a copy of a binding's requests, and of how many.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[non_exhaustive]
+pub struct CopySpec {
+    /// The labels a worker must carry to get the copies, each one a selector
+    /// of the view's `labels`. They and the `labels` of every binding give one
+    /// key two different values, so that no worker serves both.
+    #[schemars(length(min = 1), extend("uniqueItems" = true))]
+    pub labels: Vec<String>,
+    /// A share in a hundred, 1 to 100 (the default), drawn as a canary's is:
+    /// the requests of one routing key are all copied or none is.
+    #[serde(default = "every_request")]
+    #[schemars(range(min = 1, max = 100))]
+    pub percent: u8,
+}
+
+const fn every_request() -> u8 {
+    100
 }
 
 /// Which decisions a decider keeps for explain.
@@ -3042,6 +3068,9 @@ pub struct PolicySpec {
     #[serde(default, skip_serializing)]
     #[schemars(skip)]
     kind: Option<String>,
+    /// Set by [`PolicySpec::for_copies`] alone: no text states it or shows it.
+    #[serde(skip)]
+    for_copies: bool,
     /// What the host builds into every decision's view.
     #[serde(default, skip_serializing_if = "is_default")]
     pub view: ViewSpec,
@@ -3410,7 +3439,7 @@ const LABEL_SELECTOR_PATTERN: &str = r"^[^=]+(=[\s\S]+)?$";
 
 /// A label selector's two sides: the key, and the value after the first
 /// `=` when it names one.
-fn selector(label: &str) -> (&str, Option<&str>) {
+pub(in crate::document) fn selector(label: &str) -> (&str, Option<&str>) {
     label
         .split_once('=')
         .map_or((label, None), |(key, value)| (key, Some(value)))
@@ -3539,6 +3568,7 @@ impl PolicySpec {
             api_version: API_VERSION.to_string(),
             generation: 0,
             kind: None,
+            for_copies: false,
             view: ViewSpec::default(),
             index: BTreeMap::new(),
             signals: BTreeMap::new(),

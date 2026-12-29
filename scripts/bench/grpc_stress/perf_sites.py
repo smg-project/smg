@@ -69,7 +69,13 @@ SELF_BUCKETS = [
     ("tonic/prost", lambda sym, dso: sym.startswith(("tonic", "<tonic", "prost", "<prost"))),
     (
         "kv_index/radix/policies",
-        lambda sym, dso: "kv_index" in sym or "radix_tree" in sym or "smg::policies" in sym,
+        lambda sym, dso: (
+            "kv_index" in sym
+            or "radix_tree" in sym
+            or "smg::engine_host" in sym
+            or "smg::kv_events" in sym
+            or "smg::policies" in sym
+        ),
     ),
     (
         "symphony/minijinja/template",
@@ -117,7 +123,10 @@ INCLUSIVE = [
     ("serde/serde_json", re.compile(r"serde_json|serde_core|serde::")),
     ("hyper/h2 (http edge + grpc transport)", re.compile(r"\bh2::|hyper::|hyper_util")),
     ("tonic/prost", re.compile(r"tonic::|prost::")),
-    ("kv_index/radix/policies", re.compile(r"kv_index|radix_tree|smg::policies")),
+    (
+        "kv_index/radix/policies",
+        re.compile(r"kv_index|radix_tree|smg::engine_host|smg::kv_events|smg::policies"),
+    ),
     ("worker_selection", re.compile(r"worker_selection")),
     ("request_execution/client", re.compile(r"request_execution|grpc::client|backend_client")),
     (
