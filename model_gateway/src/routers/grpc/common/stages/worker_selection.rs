@@ -5576,8 +5576,8 @@ mod tests {
                 worker_follower_tests::{
                     after_answer_wait, binding_the_tenant_alone, controller_config,
                     controller_shutdown, gateway_following, link, placed_without_controller,
-                    proven_from_its_first_lead, tell_over, until, until_one_waits, Apart,
-                    ANSWER_WAIT_MS, MODEL, PUSHED,
+                    proven_from_its_first_lead, spec_applied, tell_over, until, until_one_waits,
+                    Apart, ANSWER_WAIT_MS, MODEL, PUSHED,
                 },
                 AppContext,
             },
@@ -5878,10 +5878,12 @@ mod tests {
                     ctx
                 };
                 let acme = caller("auth:acme");
+                let engine = app.policy_registry.engine().expect("the engine runs");
+                let pushed = store.with_snapshot(|world| world.spec().digest());
                 until("the spec that binds the tenant", || {
                     let callers = app.policy_registry.callers();
                     let stated = callers.states(placement::Stated::nothing(), Some(&acme));
-                    stated.tenant != 0
+                    stated.tenant != 0 && spec_applied(engine, |spec| spec.digest() == pushed)
                 })
                 .await;
 
@@ -6225,7 +6227,7 @@ mod tests {
             tell_over(store, holder, URL, Role::Single, MODEL, WireModes::GRPC);
             let app = gateway_following(apart.address, URL).await;
             let engine = app.policy_registry.engine().expect("the engine runs");
-            let taken = || engine.spec().digest() == Some(pushed);
+            let taken = || spec_applied(engine, |spec| spec.digest() == Some(pushed));
             until("the controller's spec in force", taken).await;
             let stage = stage_of(&app).with_queue_timeout(Duration::from_secs(1));
             let let_go = apart.held().await;
@@ -6337,7 +6339,7 @@ mod tests {
         async fn pair_spec_in_force_for(app: &AppContext, spec: &PolicySpec) {
             let pushed = spec.digest().expect("the presets' digest");
             let engine = app.policy_registry.engine().expect("the engine runs");
-            let held = || engine.spec().digest() == Some(pushed);
+            let held = || spec_applied(engine, |spec| spec.digest() == Some(pushed));
             until("the controller's pair spec in force", held).await;
         }
 
@@ -6717,7 +6719,7 @@ mod tests {
         ) -> (WorkerSelectionStage, Arc<PrefillAdmission>) {
             let pushed = spec.digest().expect("the spec's digest");
             let engine = app.policy_registry.engine().expect("the engine runs");
-            let held = || engine.spec().digest() == Some(pushed);
+            let held = || spec_applied(engine, |spec| spec.digest() == Some(pushed));
             until("the controller's spec in force", held).await;
             let admission = Arc::new(PrefillAdmission::new(1, 1, Duration::from_secs(60)));
             let stage = pd_stage(
@@ -6944,7 +6946,7 @@ mod tests {
                 let app = gateway_following_a_pair(address, PAIR).await;
                 let pushed = spec.digest().expect("the spec's digest");
                 let engine = app.policy_registry.engine().expect("the engine runs");
-                let held = || engine.spec().digest() == Some(pushed);
+                let held = || spec_applied(engine, |spec| spec.digest() == Some(pushed));
                 until("the controller's spec in force", held).await;
                 let stage = pair_stage_of(&app);
                 let turn = |tokens: usize| {
@@ -7013,7 +7015,7 @@ mod tests {
                 until("the labelled pair the controller told", all).await;
                 let pushed = spec.digest().expect("the spec's digest");
                 let engine = app.policy_registry.engine().expect("the engine runs");
-                let held = || engine.spec().digest() == Some(pushed);
+                let held = || spec_applied(engine, |spec| spec.digest() == Some(pushed));
                 until("the controller's spec in force", held).await;
                 let stage = pair_stage_of(&app);
 
@@ -7160,7 +7162,11 @@ mod tests {
 
         async fn later_in_force(app: &AppContext) {
             let engine = app.policy_registry.engine().expect("the engine runs");
-            let later = || engine.spec().decode_pick() == DecodePick::AfterPrefill;
+            let later = || {
+                spec_applied(engine, |spec| {
+                    spec.decode_pick() == DecodePick::AfterPrefill
+                })
+            };
             until("the controller's spec in force", later).await;
         }
 

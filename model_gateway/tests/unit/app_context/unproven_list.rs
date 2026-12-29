@@ -132,7 +132,7 @@ async fn a_held_request_waits_for_a_worker_its_unproven_controller_was_not_told_
         let spec: PolicySpec = serde_json::from_str(HOLDS_LONG).expect("a policy spec");
         let pushed = spec.digest().expect("the spec's digest");
         let engine = app.policy_registry.engine().expect("the engine runs");
-        let taken = || engine.spec().digest() == Some(pushed);
+        let taken = || spec_applied(engine, |spec| spec.digest() == Some(pushed));
         until("the controller's spec in force", taken).await;
         let (kept_url, kept) = counting_worker().await;
         hold_here(&app, &kept_url);
@@ -208,7 +208,7 @@ async fn a_held_http_request_whose_model_is_absent_once_proven_answers_503() {
         .await;
         let engine = app.policy_registry.engine().expect("the engine runs");
         until("the controller's spec in force", || {
-            engine.spec().digest() == Some(pushed)
+            spec_applied(engine, |spec| spec.digest() == Some(pushed))
         })
         .await;
         let router = Router::new(&app).await.expect("the HTTP router");
@@ -351,7 +351,7 @@ async fn a_held_streamed_http_request_whose_model_is_absent_once_proven_answers_
         .await;
         let engine = app.policy_registry.engine().expect("the engine runs");
         until("the controller's spec in force", || {
-            engine.spec().digest() == Some(pushed)
+            spec_applied(engine, |spec| spec.digest() == Some(pushed))
         })
         .await;
         let router = Router::new(&app).await.expect("the HTTP router");
@@ -460,7 +460,7 @@ async fn a_request_queued_before_restart_answers_503_when_resumed_after_relist()
         .await;
         let engine = app.policy_registry.engine().expect("the engine runs");
         until("the controller's spec in force", || {
-            engine.spec().digest() == Some(pushed)
+            spec_applied(engine, |spec| spec.digest() == Some(pushed))
         })
         .await;
         let router = Router::new(&app).await.expect("the HTTP router");
@@ -618,7 +618,7 @@ async fn a_relist_during_the_first_controller_ask_keeps_candidate_evidence() {
         .await;
         let engine = app.policy_registry.engine().expect("the engine runs");
         until("the controller's spec in force", || {
-            engine.spec().digest() == Some(pushed)
+            spec_applied(engine, |spec| spec.digest() == Some(pushed))
         })
         .await;
         let led = link(&app).term_floor();
@@ -804,7 +804,7 @@ async fn an_unasked_hold_preserves_the_controller_wait_mark() {
         .await;
         let engine = app.policy_registry.engine().expect("the engine runs");
         until("the controller's spec in force", || {
-            engine.spec().digest() == Some(pushed)
+            spec_applied(engine, |spec| spec.digest() == Some(pushed))
         })
         .await;
         let led = link(&app).term_floor();
@@ -1048,7 +1048,7 @@ async fn a_scoped_http_request_held_across_restart_keeps_inference_pool_unavaila
         .await;
         let engine = app.policy_registry.engine().expect("the engine runs");
         until("the controller's spec in force", || {
-            engine.spec().digest() == Some(pushed)
+            spec_applied(engine, |spec| spec.digest() == Some(pushed))
         })
         .await;
         let router = Router::new(&app).await.expect("the HTTP router");
@@ -1581,7 +1581,10 @@ async fn a_pd_pair_shed_by_controller_before_link_close_does_not_dispatch_locall
     );
     until("session open", || link(&app).stands()).await;
     let engine = app.policy_registry.engine().expect("engine runs");
-    until("pd spec applied", || engine.spec().digest() == Some(pushed)).await;
+    until("pd spec applied", || {
+        spec_applied(engine, |spec| spec.digest() == Some(pushed))
+    })
+    .await;
     register_grpc_pair(
         &app,
         "grpc://127.0.0.1:41001",
@@ -1717,7 +1720,10 @@ async fn a_streamed_http_relist_during_the_first_ask_preserves_503_refusal() {
     );
     until("session open", || link(&app).stands()).await;
     let engine = app.policy_registry.engine().expect("engine runs");
-    until("spec applied", || engine.spec().digest() == Some(pushed)).await;
+    until("spec applied", || {
+        spec_applied(engine, |spec| spec.digest() == Some(pushed))
+    })
+    .await;
     let (url_b, sent_b) = counting_worker().await;
     register_http_worker(&app, &url_b, MODEL_B);
     let router = Router::new(&app).await.expect("http router");
@@ -1802,7 +1808,10 @@ async fn credit_exhaustion_on_same_session_keeps_explicit_removal_404() {
     );
     until("session open", || link(&app).stands()).await;
     let engine = app.policy_registry.engine().expect("engine runs");
-    until("spec applied", || engine.spec().digest() == Some(pushed)).await;
+    until("spec applied", || {
+        spec_applied(engine, |spec| spec.digest() == Some(pushed))
+    })
+    .await;
     let (url_b, _) = counting_worker().await;
     register_http_worker(&app, &url_b, MODEL_B);
 
@@ -1947,7 +1956,10 @@ async fn single_queued_reask_shed(removal: RemovalPoint, reconnect: bool) -> Pla
     );
     until("session A open", || link(&app).stands()).await;
     let engine = app.policy_registry.engine().expect("engine");
-    until("spec applied", || engine.spec().digest() == Some(pushed)).await;
+    until("spec applied", || {
+        spec_applied(engine, |spec| spec.digest() == Some(pushed))
+    })
+    .await;
     let session_a = link(&app).session().expect("session A id");
     let (url_b, _) = counting_worker().await;
     register_http_worker(&app, &url_b, MODEL_B);
@@ -2077,7 +2089,7 @@ async fn same_session_removal_during_a_queued_requests_reask_stays_404() {
     until("pd session open", || link(&pd_app).stands()).await;
     let pd_engine = pd_app.policy_registry.engine().expect("pd engine");
     until("pd spec applied", || {
-        pd_engine.spec().digest() == Some(pd_pushed)
+        spec_applied(pd_engine, |spec| spec.digest() == Some(pd_pushed))
     })
     .await;
     let (p_url, d_url) = ("grpc://127.0.0.1:41011", "grpc://127.0.0.1:41012");
@@ -2210,7 +2222,7 @@ async fn a_newer_session_relist_after_a_same_session_shed_answers_503() {
     until("pd session A open", || link(&pd_app).stands()).await;
     let pd_engine = pd_app.policy_registry.engine().expect("pd engine");
     until("pd spec applied", || {
-        pd_engine.spec().digest() == Some(pd_pushed)
+        spec_applied(pd_engine, |spec| spec.digest() == Some(pd_pushed))
     })
     .await;
     let pd_session_a = link(&pd_app).session().expect("pd session A id");

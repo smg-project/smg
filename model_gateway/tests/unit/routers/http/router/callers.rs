@@ -276,7 +276,7 @@ mod under_controller {
         *,
     };
     use crate::{
-        app_context::worker_follower_tests::{link, until, MODEL},
+        app_context::worker_follower_tests::{link, spec_applied, until, MODEL},
         observability::cache_trace,
     };
 
@@ -364,7 +364,7 @@ mod under_controller {
             }
             let (app, router) = gateway(served.address, 3).await;
             let engine = app.policy_registry.engine().expect("the engine runs");
-            let in_force = || engine.spec().digest() == Some(pushed);
+            let in_force = || spec_applied(engine, |spec| spec.digest() == Some(pushed));
             until("the controller's spec in force", in_force).await;
 
             let rows = [
@@ -413,7 +413,7 @@ mod under_controller {
             tell(&served, &url, false);
             let (app, router) = gateway(served.address, 1).await;
             let engine = app.policy_registry.engine().expect("the engine runs");
-            let in_force = || engine.spec().digest() == Some(pushed);
+            let in_force = || spec_applied(engine, |spec| spec.digest() == Some(pushed));
             until("the controller's spec in force", in_force).await;
 
             let theirs = || async {

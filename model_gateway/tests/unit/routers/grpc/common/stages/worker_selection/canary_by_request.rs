@@ -129,7 +129,7 @@ async fn an_encode_request_under_a_controller_is_asked_the_canary_of_the_binding
     joined(&app, ROLES.len()).await;
     let engine = app.policy_registry.engine();
     let engine = engine.expect("the gateway's own engine");
-    let held = || engine.spec().digest() == Some(pushed);
+    let held = || spec_applied(engine, |spec| spec.digest() == Some(pushed));
     until("the controller's spec in force", held).await;
 
     each_row_is_decided_by_its_own_binding(&stage, true).await;
