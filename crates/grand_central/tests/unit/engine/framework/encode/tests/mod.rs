@@ -1,6 +1,9 @@
-use std::sync::{
-    atomic::{AtomicU32, Ordering},
-    Arc,
+use std::{
+    collections::HashMap,
+    sync::{
+        atomic::{AtomicU32, Ordering},
+        Arc, Mutex,
+    },
 };
 
 use super::*;
@@ -10,7 +13,7 @@ use crate::{
         ModeSettings, PolicySettings, RoutingSettings,
     },
     engine::{
-        framework::{self, encode_classes::tests::WALKED, PairTable, Profile, StagePlan},
+        framework::{self, PairTable, Profile, StagePlan},
         view::{Health, MediaCounts, Role, WorkerId},
         LiftedVeto, Pick, PlacedBy,
     },
@@ -304,6 +307,25 @@ impl framework::Filter for RefusesOne {
 
     fn keep(&self, _: &RequestFacts<'_>, row: &Candidate, _: &Constraints<'_>) -> bool {
         row.id != self.0
+    }
+}
+
+/// Keeps the first worker it is asked for of each request, and no other.
+#[derive(Debug, Default)]
+struct KeepsTheFirst(Mutex<HashMap<u64, WorkerId>>);
+
+impl framework::Filter for KeepsTheFirst {
+    fn name(&self) -> &'static str {
+        "keeps-the-first"
+    }
+
+    fn row_wise(&self) -> bool {
+        false
+    }
+
+    fn keep(&self, facts: &RequestFacts<'_>, row: &Candidate, _: &Constraints<'_>) -> bool {
+        let mut first = self.0.lock().expect("no test poisons it");
+        *first.entry(facts.seed).or_insert(row.id) == row.id
     }
 }
 

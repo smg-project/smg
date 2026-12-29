@@ -623,7 +623,9 @@ impl Engine {
                     decode_half(),
                 ];
                 let steers = vetoed == AllVetoed::Steer;
-                if let Some(step) = vetoed::paired::<false>(sides, &pools, steers, pool, scratch) {
+                if let Some(step) =
+                    vetoed::paired::<false>(sides, &pools.table, steers, pool, scratch)
+                {
                     prefill = step;
                 } else {
                     let says = vetoed == AllVetoed::Shed;

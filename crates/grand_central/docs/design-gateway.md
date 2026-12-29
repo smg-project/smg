@@ -249,8 +249,9 @@ request ──> route (HTTP or gRPC, any family)
   The encode pass lifts the veto where it left no encoder open (section 5.6, step 8).
   An encoder over its thresholds beside one under them takes the items under both too **[built]**.
   That is where no open encoder serves a pair of two workers that are healthy or kept out by overload alone.
-  Then each class with none open adds its encoders that overload alone keeps out, and one pass chooses the pair over all of them.
-  Where every such pair is stalled, that is the pair with the fewest requests, whichever encoder serves it.
+  The engine turns to it only behind a refusal, or behind a pair with a stalled worker, and runs the encode pass a second time.
+  Where every pair has a stalled worker, the engine keeps the open encoder's, and classic takes the one with the fewest requests.
+  Where the overloaded encoder's healthy prefill is full, the engine keeps the open encoder's stalled pair, and classic waits.
   Classic refuses one such request that the engine places: where a healthy prefill and a healthy decode are left, and the two do not pair.
 
   Four answers are not the classic lines'.

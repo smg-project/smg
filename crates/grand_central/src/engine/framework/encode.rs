@@ -4,7 +4,7 @@
 use std::ops::Range;
 
 use super::{
-    carries_a_column, column_fits, debug_assert_cells, debug_assert_indexed,
+    carries_a_column, classed, column_fits, debug_assert_cells, debug_assert_indexed,
     encode_classes::{number, DecodeClasses, EncoderClasses, EncoderFacts},
     reason_of, run_profile, shed, undecided, written, AllVetoed, Buffers, Engine, Filter as _,
     PairPools, PairSide, Plan, Planned, Scratch, Set, ShedOver, UNWRITTEN_ROOM,
@@ -301,23 +301,12 @@ pub(super) struct EncodeScratch {
     run: Buffers,
     encoders: EncoderClasses,
     decode_classes: DecodeClasses,
-    /// Of the usable decodes, where the pass may take an overloaded encoder.
-    usable: DecodeClasses,
     prefill_places: Vec<u32>,
-    /// Where the pass widened, the prefills it had admitted ahead of that.
-    ahead_places: Vec<u32>,
     decode_places: Vec<u32>,
     offered: Admitted,
     bounded: Vec<u32>,
     among: Vec<u32>,
-    /// Whether the pass held its prefills to places of its own, its decodes, and whether it widened.
-    pair_under: Option<[bool; 3]>,
-}
-
-/// Whether the request reaches the row and no veto but overload keeps it out.
-fn usable(facts: &RequestFacts<'_>, row: &Candidate, cx: &Constraints<'_>) -> bool {
-    let at = |places: &[u32]| places.binary_search(&row.position).is_ok();
-    cx.places.is_none_or(at) && Healthy.keep(facts, row, cx)
+    pair_under: Option<[bool; 2]>,
 }
 
 #[cfg(feature = "in-process")]
@@ -326,14 +315,11 @@ impl Scratch {
     /// where the pass answered ahead of its pair.
     pub(crate) fn beside_encode_pair<R>(
         &mut self,
-        pools: PairPools<'_>,
         (cx, decode_cx): (&Constraints<'_>, &Constraints<'_>),
-        ask: impl FnOnce(PairPools<'_>, (&Constraints<'_>, &Constraints<'_>), &mut Self) -> R,
+        ask: impl FnOnce(&Constraints<'_>, &Constraints<'_>, &mut Self) -> R,
     ) -> Option<R> {
         let side = self.encode.take()?;
-        let asked = side.pair_under.map(|[prefill, decode, widened]| {
-            let mut pools = pools;
-            pools.widened = widened.then_some(&side.ahead_places);
+        let asked = side.pair_under.map(|[prefill, decode]| {
             let prefill_held = Constraints {
                 places: Some(side.prefill_places.as_slice()),
                 ..*cx
@@ -344,7 +330,7 @@ impl Scratch {
             };
             let cx = if prefill { &prefill_held } else { cx };
             let decode_cx = if decode { &decode_held } else { decode_cx };
-            ask(pools, (cx, decode_cx), self)
+            ask(cx, decode_cx, self)
         });
         self.encode = Some(side);
         asked
@@ -355,7 +341,7 @@ fn admitted_places<'a>(
     places: &'a mut Vec<u32>,
     whole: usize,
     stated: Option<&[u32]>,
-    mut admits: impl FnMut(u32) -> bool,
+    admits: impl Fn(u32) -> bool,
 ) -> Option<&'a [u32]> {
     places.clear();
     // A row's place is a `u32`, and a list's count of rows need not fit
@@ -751,7 +737,7 @@ impl Engine {
         let pixels = facts.media.holds_pixels();
         let images = items.holds_decode_to_images(pixels);
         if !items.lays_a_pass(pixels) {
-            side.pair_under = Some([false; 3]);
+            side.pair_under = Some([false; 2]);
             self.decide_pair_into(facts, pool, pools, cx, decode_cx, scratch, room);
             return;
         }
@@ -775,11 +761,6 @@ impl Engine {
             let hard = profile.hard_filters();
             hard.into_iter().all(|f| f.keep(&encode_facts, row, cx))
         };
-        let past_overload = || Constraints {
-            overload_lifted: true,
-            places: None,
-            ..*encode_cx
-        };
         if needs {
             let any_member = side.encoders.read(
                 encode.encoders,
@@ -787,17 +768,6 @@ impl Engine {
                 encode_cx.places,
                 |at, row, of| wanted.takes(at, row, of),
                 |row| open(encode_cx, row),
-                |row, known| {
-                    vetoed == AllVetoed::Steer
-                        && !super::vetoed::overload_keeps_row(
-                            profile,
-                            &encode_facts,
-                            row,
-                            encode_cx,
-                        )
-                        && usable(&encode_facts, row, encode_cx)
-                        && (known || open(&past_overload(), row))
-                },
             );
             if let Some(places) = encode_cx.places {
                 let mut at_places = reached(&encode, Some(places)).peekable();
@@ -863,33 +833,23 @@ impl Engine {
             Some(true) => (&[], &[]),
             _ => (pools.decodes, pools.prefills),
         };
-        let shut = needs && encoders.any_shut();
-        let decode_classes = if shut {
-            let keep = |row: &Candidate| usable(facts, row, decode_cx);
-            side.decode_classes
-                .fill_both(&mut side.usable, decodes, &pools.table, keep)
-        } else {
-            side.decode_classes
-                .fill(decodes, pools.decodes.len(), &pools.table)
-        };
-        // Whether an open encoder serves a usable pair: with any decode, and with one that sees.
-        let mut usable_pair = [!shut; 2];
+        let decode_classes = side
+            .decode_classes
+            .fill(decodes, pools.decodes.len(), &pools.table);
         for (at, row) in prefills.iter().enumerate() {
-            #[cfg(test)]
-            super::encode_classes::tests::walked("prefill", row.position);
             let listed = pools.table.of(&row.pair_class);
             if listed.iter().any(|&class| decode_classes.holds(class)) {
                 any_pair = true;
                 if !needs || encoders.serves(class_of(at)) {
                     any_served = true;
-                    any_vision |=
-                        images && listed.iter().any(|&of| decode_classes.holds_vision(of));
-                    if shut && encoders.open().holds(class_of(at)) && usable(facts, row, cx) {
-                        let [any, sees] = &mut usable_pair;
-                        *any |= listed.iter().any(|&class| side.usable.holds(class));
-                        *sees |= images && listed.iter().any(|&of| side.usable.holds_vision(of));
+                    if !images {
+                        break;
                     }
-                    if (any_vision || !images) && usable_pair[usize::from(images)] {
+                    if listed
+                        .iter()
+                        .any(|&class| decode_classes.holds_vision(class))
+                    {
+                        any_vision = true;
                         break;
                     }
                 }
@@ -909,39 +869,28 @@ impl Engine {
             return;
         }
         let vision = items.decode_images || (items.references && pixels && any_vision);
-        let mut every_prefill = !needs || ahead.unwrap_or_else(&every_open);
-        let mut widened = false;
+        let every_prefill = !needs || ahead.unwrap_or_else(&every_open);
+        let stated = [cx, decode_cx, encode_cx];
+        let lifts = || needs && vetoed == AllVetoed::Steer && !key_cx.overload_lifted;
         let (mut cx, mut decode_cx) = (cx, decode_cx);
         let (prefill_held, decode_held);
         if !every_prefill {
             let open = encoders.open();
             let serves = |at: u32| open.holds(class_of(at as usize));
             let whole = pools.prefills.len();
-            // As the gateway's classic lines do, turn to the overloaded encoders where there is none.
-            widened = !usable_pair[usize::from(vision)];
-            let admitted = if widened {
-                side.ahead_places.clear();
-                let admits = |at: u32| {
-                    let open = serves(at);
-                    if open {
-                        side.ahead_places.push(at);
-                    }
-                    open || encoders.holds_shut(class_of(at as usize))
-                };
-                admitted_places(&mut side.prefill_places, whole, cx.places, admits)
-            } else {
-                admitted_places(&mut side.prefill_places, whole, cx.places, serves)
-            };
-            if admitted.is_none() {
+            let admitted = admitted_places(&mut side.prefill_places, whole, cx.places, serves);
+            let Some(places) = admitted else {
                 *room = gap(PLACES);
+                if lifts() {
+                    let read = (profile, &encode_facts, encoders, vision);
+                    self.past_the_veto(
+                        facts, pool, pools, encode, items, stated, read, scratch, placed, room,
+                    );
+                }
                 return;
-            }
-            widened &= side.prefill_places.len() > side.ahead_places.len();
-            every_prefill = side.prefill_places.len() == whole;
-        }
-        if !every_prefill {
+            };
             prefill_held = Constraints {
-                places: Some(&side.prefill_places),
+                places: Some(places),
                 ..*cx
             };
             cx = &prefill_held;
@@ -969,36 +918,40 @@ impl Engine {
         }
         // Which sides this pass held to its places, for the side shadows an entry reads behind the
         // pass ([`Scratch::beside_encode_pair`]). No line below writes the scratch the pair leaves.
-        let mut pools = pools;
-        pools.widened = widened.then_some(&side.ahead_places);
-        side.pair_under = Some([!every_prefill, !every_decode, widened]);
+        side.pair_under = Some([!every_prefill, !every_decode]);
         self.decide_pair_into(facts, pool, pools, cx, decode_cx, scratch, room);
+        let past_stall = |pick: &Pick| pick.trace.lifted == LiftedVeto::Liveness;
+        if room.pick().is_none_or(past_stall) && lifts() {
+            let read = (profile, &encode_facts, encoders, vision);
+            let ran = self.past_the_veto(
+                facts, pool, pools, encode, items, stated, read, scratch, placed, room,
+            );
+            if ran {
+                // The scratch holds the second run's pair: no side is asked beside either answer.
+                side.pair_under = None;
+                if placed.overload_lifted {
+                    return;
+                }
+            }
+        }
         let Decision::Pick(pick) = room else {
             return;
         };
         if !needs {
             return;
         }
-        let chosen = pick.targets.first().map(|target| target.position as usize);
-        let class = chosen.map_or(0, class_of);
-        let mut standing = encoders.opened();
-        let past = widened && !encoders.open().holds(class);
-        let lifted;
-        if past {
-            standing = &encoders.over;
-            lifted = past_overload();
-            key_cx = &lifted;
-        }
         let encoders_lifted = key_cx.overload_lifted && !encode_cx.overload_lifted;
         placed.overload_lifted = encoders_lifted;
         if encoders_lifted && pick.trace.lifted == LiftedVeto::None {
             pick.trace.lifted = LiftedVeto::Overload;
         }
+        let chosen = pick.targets.first().map(|target| target.position as usize);
+        let class = chosen.map_or(0, class_of);
         let mut form = EncodeHandoff::None;
-        let kept = standing.iter().filter_map(|&at| {
+        let kept = encoders.opened().iter().filter_map(|&at| {
             let at = at as usize;
             let (row, of) = (encode.encoders.get(at)?, encode.facts.get(at)?);
-            (of.class == class && (!past || open(key_cx, row))).then(|| {
+            (of.class == class).then(|| {
                 form = of.handoff;
                 (at, row)
             })
@@ -1166,6 +1119,101 @@ impl Engine {
             let taken = placed.encoders.last().map(|encoder| encoder.position);
             side.among.retain(|&at| Some(offered.origin(at)) != taken);
         }
+    }
+
+    /// Where no open encoder serves a usable pair, runs the pass once more over the encoders that
+    /// overload alone keeps out in the classes with none open; returns whether it ran. Its answer
+    /// stands, with `placed.overload_lifted`, in place of a refusal, and past no stall in place of a
+    /// pair that is. A usable pair is one no veto but overload keeps out, as the gateway's classic
+    /// lines ask it.
+    #[cold]
+    #[inline(never)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the pass's inputs, what it read of the encoders and its answer"
+    )]
+    fn past_the_veto(
+        &self,
+        facts: &RequestFacts<'_>,
+        pool: &PoolFacts<'_>,
+        pools: PairPools<'_>,
+        encode: EncodePool<'_>,
+        items: EncodeItems<'_>,
+        [cx, decode_cx, encode_cx]: [&Constraints<'_>; 3],
+        (profile, encode_facts, encoders, vision): (
+            Planned<'_>,
+            &RequestFacts<'_>,
+            &EncoderClasses,
+            bool,
+        ),
+        scratch: &mut Scratch,
+        placed: &mut EncodePlaced,
+        room: &mut Decision,
+    ) -> bool {
+        let open = encoders.open();
+        let kept_out = |(at, row, of): (usize, &Candidate, &EncoderFacts)| {
+            let shut = of.class != 0 && !open.holds(of.class);
+            let over =
+                shut && !super::vetoed::overload_keeps_row(profile, encode_facts, row, encode_cx);
+            (over && Healthy.keep(encode_facts, row, encode_cx)).then_some(at as u32)
+        };
+        let over: Vec<u32> = reached(&encode, encode_cx.places)
+            .filter_map(kept_out)
+            .collect();
+        if over.is_empty() {
+            return false;
+        }
+        let mut decodes: Vec<u32> = super::places::rows(pools.decodes, decode_cx)
+            .filter(|row| (row.vision || !vision) && Healthy.keep(facts, row, decode_cx))
+            .map(|row| row.pair_class)
+            .collect();
+        let refused = room.pick().is_none();
+        if decodes.is_empty() && !refused {
+            return false;
+        }
+        decodes.sort_unstable();
+        let served = |row: &&Candidate| {
+            let class = encode.prefill_classes.get(row.position as usize);
+            class.is_some_and(|&class| open.holds(class)) && Healthy.keep(facts, row, cx)
+        };
+        let usable = super::places::rows(pools.prefills, cx).filter(served);
+        let mut partners = usable.flat_map(|row| pools.table.of(&row.pair_class));
+        if partners.any(|&class| classed(&decodes, class)) {
+            return false;
+        }
+        let lifted = Constraints {
+            overload_lifted: true,
+            places: Some(&over),
+            ..*encode_cx
+        };
+        let (mut second, mut taken) = (undecided(), EncodePlaced::default());
+        self.encode_pair(
+            facts,
+            pool,
+            pools,
+            encode,
+            items,
+            cx,
+            decode_cx,
+            &lifted,
+            None,
+            scratch,
+            &mut Box::default(),
+            &mut taken,
+            &mut second,
+        );
+        // Under a binding that steers, a refusal says no list: a word left here is the second run's.
+        scratch.shed_over = None;
+        if let Decision::Pick(pick) = &mut second {
+            if refused || pick.trace.lifted != LiftedVeto::Liveness {
+                if pick.trace.lifted == LiftedVeto::None {
+                    pick.trace.lifted = LiftedVeto::Overload;
+                }
+                taken.overload_lifted = true;
+                (*room, *placed) = (second, taken);
+            }
+        }
+        true
     }
 
     /// Only a claim of this decision still unconfirmed goes; a verdict that is no claim writes

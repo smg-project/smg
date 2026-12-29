@@ -1,24 +1,8 @@
-use std::cell::RefCell;
-
 use super::{hands_to, DecodeClasses, EncodeClasses, EncodeMember, EncoderClasses};
 use crate::{
-    engine::{
-        view::{Candidate, Role, WorkerId},
-        EncoderFacts,
-    },
+    engine::EncoderFacts,
     store::{EncodeHandoff, EncodeOffer},
 };
-
-type Walked = (&'static str, u32);
-
-thread_local! {
-    pub(in crate::engine::framework) static WALKED: RefCell<Vec<Walked>> =
-        const { RefCell::new(Vec::new()) };
-}
-
-pub(in crate::engine::framework) fn walked(list: &'static str, at: u32) {
-    WALKED.with_borrow_mut(|walked| walked.push((list, at)));
-}
 
 impl EncoderClasses {
     pub(in crate::engine::framework) fn widths(&self) -> [usize; 2] {
@@ -447,69 +431,4 @@ fn an_encoders_facts_are_its_class_and_what_its_offer_states() {
     let facts: Vec<EncoderFacts> = EncodeClasses::default().encoder_facts(offers());
     let unclassed = stated.map(|fact| EncoderFacts { class: 0, ..fact });
     assert_eq!(facts, unclassed);
-}
-
-#[test]
-fn an_overloaded_encoder_is_noted_in_a_class_with_none_open() {
-    // Numbers past the bit set's width go to the lists beside it.
-    for (first, second) in [(1, 2), (500, 900), (900, 500)] {
-        let row = |at: u32| {
-            let mut row = Candidate::ready(at, WorkerId(u64::from(at)), Role::Encode);
-            row.health.overloaded = at != 1;
-            row
-        };
-        let rows: Vec<Candidate> = (0..6).map(row).collect();
-        let class = |class| EncoderFacts {
-            class,
-            ..EncoderFacts::default()
-        };
-        let facts = [second, first, first, second, second, 0].map(class);
-        let taken = |at: usize, _: &Candidate, _: EncoderFacts| at != 4;
-        let mut classes = EncoderClasses::default();
-        let mut read = |places: Option<&[u32]>| {
-            let open = |row: &Candidate| !row.health.overloaded;
-            let over = |row: &Candidate, _| places.is_none_or(|at| at.contains(&row.position));
-            classes.read(&rows, &facts, places, taken, open, over);
-            let of = |class| {
-                let over = classes.over.iter().copied();
-                let over = over.filter(|&at| facts[at as usize].class == class);
-                classes.any_shut() && classes.holds_shut(class) && over.count() > 0
-            };
-            let open = [first, second].map(|class| classes.open().holds(class));
-            (
-                classes.any_shut(),
-                of(second),
-                open,
-                classes.opened().to_vec(),
-            )
-        };
-        let first_open = [true, false];
-        assert_eq!(read(None), (true, true, first_open, vec![1]));
-        assert_eq!(read(Some(&[1, 3, 5])), (true, true, first_open, vec![1]));
-        assert_eq!(read(Some(&[1, 2, 4])), (false, false, first_open, vec![1]));
-        let out_of_reach = (true, false, [false; 2], vec![]);
-        assert_eq!(read(Some(&[2, 5])), out_of_reach, "the open one is");
-        assert_eq!(read(Some(&[1])), (false, false, first_open, vec![1]));
-        assert!(
-            classes.over.is_empty(),
-            "nothing is left of an earlier read"
-        );
-    }
-    let class = |class| EncoderFacts {
-        class,
-        ..EncoderFacts::default()
-    };
-    let facts = [900, 700, 500].map(class);
-    let mut row = Candidate::ready(0, WorkerId(0), Role::Encode);
-    row.health.overloaded = true;
-    let mut classes = EncoderClasses::default();
-    classes.read(
-        &[row; 3],
-        &facts,
-        None,
-        |_, _, _| true,
-        |_| false,
-        |_, _| true,
-    );
-    assert!(facts.iter().all(|of| classes.holds_shut(of.class)));
 }

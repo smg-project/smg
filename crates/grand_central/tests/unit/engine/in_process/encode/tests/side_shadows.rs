@@ -489,108 +489,39 @@ fn over_a_list_with_no_worker_a_demanding_or_hinted_encode_request_counts_no_sid
 }
 
 /// Two classes, each with an encoder, a prefill and a decode of its own, the second encoder over its
-/// thresholds. `side` is shadowed by a twin that refuses overload or steers past it.
-fn overloaded_beside_open(side: &str, refuses: bool) -> Host {
+/// thresholds. A profile that refuses overload would not have run the pass a second time.
+#[test]
+fn a_request_decided_in_a_second_run_counts_no_side() {
     let mut document = stock();
-    let mut twin = document.profiles[side].clone();
-    let filters = serde_json::json!([
-        "healthy",
-        { "has-capacity": { "refuse_when_all_overloaded": refuses } }
-    ]);
-    twin.filter = serde_json::from_value(filters).expect("the filters");
-    document.profiles.insert("next".into(), twin);
-    let sides = BTreeMap::from([(side.to_owned(), "next".to_owned())]);
-    document.bindings[0].compare = Some(ShadowSpec::Sides(sides));
+    let mut twins = BTreeMap::new();
+    for side in ["prefill", "decode"] {
+        let twin = document.profiles[side].clone();
+        document.profiles.insert(format!("{side}-next"), twin);
+        twins.insert(side.to_owned(), format!("{side}-next"));
+    }
+    document.bindings[0].compare = Some(ShadowSpec::Sides(twins));
     let spec = AppliedSpec::validate(&document).expect("a valid document");
     let mut host = Host::under(spec, 2, 2, 2);
     host.partners = PartnerClasses::number(2, [&[0][..], &[1][..]]);
     host.worker(2, 1).set_overloaded(true);
-    host
-}
-
-type Counted = (Option<(usize, usize)>, Vec<u32>, [[u64; 4]; 2]);
-
-fn asked_of_two_classes(host: &Host) -> Counted {
     let said = (&[of(1), of(2)][..], &[1, 2][..]);
     let keys = [Identity::plain("item")];
     let items = EncodeItems {
         keys: &keys,
         ..EncodeItems::default()
     };
-    let (decided, encoders) = asked(host, said, items);
-    (pair_of(&decided.decision), encoders, side_kinds(host))
-}
-
-const AGREED: [u64; 4] = [1, 0, 0, 0];
-const OTHER_TARGET: [u64; 4] = [0, 1, 0, 0];
-const OTHER_OUTCOME: [u64; 4] = [0, 0, 1, 0];
-const SKIPPED: [u64; 4] = [0, 0, 0, 1];
-
-/// The live pass widens past the open encoder and falls back to a stalled pair. A prefill shadow
-/// that refuses overload would never widen, so it refuses the request that one that steers takes.
-#[test]
-fn a_prefill_shadow_goes_past_a_healthy_prefill_only_where_its_own_rule_steers() {
-    for (refuses, kind) in [(false, AGREED), (true, OTHER_OUTCOME)] {
-        let host = overloaded_beside_open("prefill", refuses);
-        for (side, at) in [(1, 0), (0, 1)] {
-            host.worker(side, at).set_stall(Some(StallReason::Wedged));
-        }
-        host.worker(0, 1).increment_load();
-        let taken = (Some((0, 0)), vec![0], [kind, [0; 4]]);
-        assert_eq!(asked_of_two_classes(&host), taken, "{refuses}");
-    }
-}
-
-/// A shadow that refuses overload reads the prefills its rule would admit, not those the live pass
-/// admitted behind the overloaded encoder.
-#[test]
-fn a_prefill_shadow_that_refuses_overload_reads_no_prefill_the_widening_admitted() {
-    // The healthy prefill the widening admits has no decode here, and both fall back to the first.
-    for refuses in [false, true] {
-        let mut host = overloaded_beside_open("prefill", refuses);
-        host.places[1] = Some(vec![0]);
-        host.worker(0, 0).set_stall(Some(StallReason::Wedged));
-        let taken = (Some((0, 0)), vec![0], [AGREED, [0; 4]]);
-        assert_eq!(asked_of_two_classes(&host), taken, "{refuses}");
-    }
-    // The live pass takes the prefill it admitted, which the rule would not have offered.
-    for (refuses, kind) in [(false, AGREED), (true, OTHER_TARGET)] {
-        let host = overloaded_beside_open("prefill", refuses);
-        host.worker(0, 0).set_stall(Some(StallReason::Wedged));
-        let taken = (Some((1, 1)), vec![1], [kind, [0; 4]]);
-        assert_eq!(asked_of_two_classes(&host), taken, "{refuses}");
-    }
-}
-
-/// A decode's shadow is asked for a partner of the live prefill. One that refuses overload would not
-/// have come to that pair, so it has no word behind a widened pass.
-#[test]
-fn a_decode_shadow_that_refuses_overload_is_skipped_behind_a_widened_pass() {
-    for (refuses, kind) in [(false, AGREED), (true, SKIPPED)] {
-        let mut host = overloaded_beside_open("decode", refuses);
-        host.worker(0, 0).set_stall(Some(StallReason::Wedged));
-        let taken = (Some((1, 1)), vec![1], [[0; 4], kind]);
-        assert_eq!(asked_of_two_classes(&host), taken, "{refuses}");
-        host.places[1] = Some(vec![0]);
-        let twice = kind.map(|count| 2 * count);
-        let taken = (Some((0, 0)), vec![0], [[0; 4], twice]);
-        assert_eq!(
-            asked_of_two_classes(&host),
-            taken,
-            "{refuses}: of the open class"
-        );
-    }
-    // With a usable pair behind the open encoder the pass does not widen, nor where that would add
-    // no prefill the request reaches.
-    let mut host = overloaded_beside_open("decode", true);
-    let taken = (Some((0, 0)), vec![0], [[0; 4], AGREED]);
-    assert_eq!(asked_of_two_classes(&host), taken);
-    host.places[0] = Some(vec![0]);
-    host.worker(0, 0).set_stall(Some(StallReason::Wedged));
-    let taken = (
-        Some((0, 0)),
-        vec![0],
-        [[0; 4], AGREED.map(|count| 2 * count)],
+    let agreed = [[1, 0, 0, 0]; 2];
+    let (first, encoders) = asked(&host, said, items);
+    assert_eq!(
+        (pair_of(&first.decision), &encoders[..]),
+        (Some((0, 0)), &[0][..])
     );
-    assert_eq!(asked_of_two_classes(&host), taken);
+    assert_eq!(side_kinds(&host), agreed, "the pass ran once");
+    host.worker(0, 0).set_stall(Some(StallReason::Wedged));
+    let (second, encoders) = asked(&host, said, items);
+    assert_eq!(
+        (pair_of(&second.decision), &encoders[..]),
+        (Some((1, 1)), &[1][..])
+    );
+    assert_eq!(side_kinds(&host), agreed, "and nothing more is counted");
 }

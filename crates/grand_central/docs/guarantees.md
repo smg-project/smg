@@ -65,7 +65,9 @@ It also covers a gateway whose stream ends, and how a policy spec is updated.
   Under `shed_when_all_vetoed: true` they shed as saturated there.
 
 - Under `shed_when_all_vetoed: false` the items also go to encoders over their thresholds where no open one serves a usable pair.
-  A usable pair is a prefill and a decode that are healthy, or kept out by overload alone.
+  That holds for a request that would else be refused or go to a stalled worker.
+
+- A usable pair is a prefill and a decode that are healthy, or kept out by overload alone.
 
 - An encoder under a liveness doubt takes no item.
   Any other want of an open encoder is a missing endpoint, under `encoders` or a narrower name.

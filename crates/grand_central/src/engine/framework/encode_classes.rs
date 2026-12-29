@@ -11,7 +11,7 @@ use crate::{
 
 #[cfg(test)]
 #[path = "../../../tests/unit/engine/framework/encode_classes/tests.rs"]
-pub(super) mod tests;
+mod tests;
 
 /// One encoder or prefill as the derivation reads it.
 #[derive(Clone, Copy, Debug)]
@@ -238,16 +238,12 @@ pub(super) struct EncoderClasses {
     far_open: Vec<u32>,
     far_member: Vec<u32>,
     opened: Vec<u32>,
-    /// The encoders overload kept out of the last read: in each class one at least by itself.
-    pub(super) over: Vec<u32>,
-    shut: ClassBits,
-    far_shut: Vec<u32>,
     reached: Vec<u32>,
 }
 
 impl EncoderClasses {
     /// Membership is read over every encoder even under `places`: it says what the model takes,
-    /// and a place only what this request may reach. `over_alone` hears if it took one of the class.
+    /// and a place only what this request may reach.
     #[inline(always)]
     pub(super) fn read(
         &mut self,
@@ -256,7 +252,6 @@ impl EncoderClasses {
         places: Option<&[u32]>,
         takes: impl Fn(usize, &Candidate, EncoderFacts) -> bool,
         open: impl Fn(&Candidate) -> bool,
-        over_alone: impl Fn(&Candidate, bool) -> bool,
     ) -> bool {
         let width = encoders.len() + 1;
         self.open.reset(width);
@@ -265,12 +260,7 @@ impl EncoderClasses {
         self.far_member.clear();
         let mut any_member = false;
         self.opened.clear();
-        self.over.clear();
-        self.shut.reset(width);
-        self.far_shut.clear();
         for (at, (row, of)) in (0u32..).zip(encoders.iter().zip(facts)) {
-            #[cfg(test)]
-            tests::walked("encoder", at);
             if of.class != 0 && takes(at as usize, row, *of) {
                 any_member = true;
                 if !self.member.insert(of.class) {
@@ -281,14 +271,6 @@ impl EncoderClasses {
                     if !self.open.insert(of.class) {
                         self.far_open.push(of.class);
                     }
-                // Under places the open one may be out of the request's reach.
-                } else if (places.is_some() || !self.open.has(of.class))
-                    && over_alone(row, self.shut.has(of.class))
-                {
-                    self.over.push(at);
-                    if !self.shut.insert(of.class) {
-                        self.far_shut.push(of.class);
-                    }
                 }
             }
         }
@@ -297,7 +279,6 @@ impl EncoderClasses {
         }
         self.far_open.sort_unstable();
         self.far_member.sort_unstable();
-        self.far_shut.sort_unstable();
         any_member
     }
 
@@ -312,18 +293,8 @@ impl EncoderClasses {
         takes: impl Fn(usize, &Candidate, EncoderFacts) -> bool,
         open: impl Fn(&Candidate) -> bool,
     ) -> bool {
-        self.read(encoders, facts, places, takes, open, |_, _| false);
+        self.read(encoders, facts, places, takes, open);
         self.any_open()
-    }
-
-    /// Whether overload alone keeps an encoder out in a class with none open.
-    pub(super) fn any_shut(&self) -> bool {
-        let mut shut = self.shut.classes().chain(self.far_shut.iter().copied());
-        shut.any(|class| !self.open().holds(class))
-    }
-
-    pub(super) fn holds_shut(&self, class: u32) -> bool {
-        holds(&self.shut, &self.far_shut, class)
     }
 
     #[cold]
@@ -414,17 +385,7 @@ impl DecodeClasses {
         self.vision.reset(width);
         self.far.clear();
         self.far_vision.clear();
-        self.add(decodes, tabled);
-        self.far.sort_unstable();
-        self.far_vision.sort_unstable();
-        self
-    }
-
-    #[inline(always)]
-    fn add<'d>(&mut self, decodes: impl IntoIterator<Item = &'d Candidate>, tabled: bool) {
-        for row in decodes.into_iter().filter(|row| row.pair_class != 0) {
-            #[cfg(test)]
-            tests::walked("decode", row.position);
+        for row in decodes.iter().filter(|row| row.pair_class != 0) {
             if self.registered.insert(row.pair_class) {
                 if row.vision {
                     self.vision.insert(row.pair_class);
@@ -436,29 +397,8 @@ impl DecodeClasses {
                 }
             }
         }
-    }
-
-    /// [`Self::fill`], which fills `usable` with the decodes `keep` takes in the same walk.
-    #[inline(never)]
-    pub(super) fn fill_both(
-        &mut self,
-        usable: &mut Self,
-        decodes: &[Candidate],
-        table: &PairTable<'_>,
-        keep: impl Fn(&Candidate) -> bool,
-    ) -> &Self {
-        self.fill(&[], decodes.len(), table);
-        usable.fill(&[], decodes.len(), table);
-        for row in decodes {
-            self.add(Some(row), !table.is_empty());
-            if keep(row) {
-                usable.add(Some(row), !table.is_empty());
-            }
-        }
-        for classes in [&mut *self, usable] {
-            classes.far.sort_unstable();
-            classes.far_vision.sort_unstable();
-        }
+        self.far.sort_unstable();
+        self.far_vision.sort_unstable();
         self
     }
 

@@ -1,5 +1,3 @@
-use std::sync::Mutex;
-
 use super::*;
 use crate::engine::{
     sticky_sessions::{Claim, SessionRule, SessionTable},
@@ -54,6 +52,79 @@ fn keyed(bed: &Bed, key: u64) -> RequestFacts<'static> {
         session_key: Identity::hashed(key),
         ..bed.asked().0
     }
+}
+
+/// So a second run past the overload veto has no claim to give back, whichever answer stands.
+#[test]
+fn a_pair_past_a_stall_claims_nothing() {
+    let (mut past, mut claimed) = (0, 0);
+    let (engine, mut keeps) = (ruled(spec::RulePlaced::Told), ruled(spec::RulePlaced::Told));
+    for profile in keeps.profiles.iter_mut().map(own) {
+        profile.filters.push(Box::<KeepsTheFirst>::default());
+    }
+    refold(&mut keeps);
+    for engine in [engine, keeps] {
+        for fleet in 0..overloaded_beside_open::FLEETS {
+            let bed = overloaded_beside_open::fleet_of(fleet);
+            let facts = RequestFacts {
+                seed: fleet as u64 + 1,
+                ..keyed(&bed, fleet as u64 + 1)
+            };
+            let (decision, _) = bed.decide_asked(&engine, &facts, &bed.asked().1);
+            let Decision::Pick(pick) = &decision else {
+                continue;
+            };
+            let pair = pick.targets.first().and_then(|target| target.pair);
+            let pair = pair.expect("a decode");
+            let made = [pick.session_verdict, pair.decode_verdict.on(pair.decode_id)];
+            if pick.trace.lifted == LiftedVeto::Liveness {
+                assert_eq!(made, [SessionVerdict::None; 2], "fleet {fleet}");
+                past += 1;
+            } else {
+                claimed += usize::from(made != [SessionVerdict::None; 2]);
+            }
+        }
+    }
+    assert!(
+        past > 0 && claimed > 0,
+        "{past} past a stall, {claimed} claimed"
+    );
+}
+
+/// The first run's pair is past a stall and claims nothing; the second run's claims its own workers.
+#[test]
+fn a_second_run_past_the_overload_veto_claims_its_own_pair_alone() {
+    let engine = ruled(spec::RulePlaced::Told);
+    let mut bed = Bed::new();
+    bed.encoders.push(overloaded(row(1, Role::Encode, 0, 0)));
+    bed.facts.push(pushing(2));
+    bed.prefills[0].health.stalled = true;
+    bed.prefills.push(row(1, Role::Prefill, 2, 0));
+    bed.prefill_classes.push(2);
+    bed.decodes.push(row(1, Role::Decode, 2, 0));
+    let (facts, pool) = (keyed(&bed, 7), bed.asked().1);
+    let claimed = SessionVerdict::Claimed;
+    for (time, verdicts) in [
+        [claimed(bed.prefills[1].id), claimed(bed.decodes[1].id)],
+        [SessionVerdict::Pinned; 2],
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (decision, _) = bed.decide_asked(&engine, &facts, &pool);
+        assert_eq!(pair_of(&decision), (1, 1), "decision {time}");
+        let pick = decision.pick().expect("a pair");
+        let pair = pick.targets.first().and_then(|target| target.pair);
+        let pair = pair.expect("a decode");
+        let made = [pick.session_verdict, pair.decode_verdict.on(pair.decode_id)];
+        assert_eq!(made, verdicts, "decision {time}");
+        dispatched(&engine, &facts, pick);
+    }
+    // The pair the first run would take holds no pin of the key's.
+    bed.prefills[0].health.stalled = false;
+    bed.prefills[1].health.stalled = true;
+    let (decision, _) = bed.decide_asked(&engine, &facts, &pool);
+    assert_eq!(pair_of(&decision), (0, 0));
 }
 
 #[test]

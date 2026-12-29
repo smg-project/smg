@@ -1870,7 +1870,9 @@ When the binding and its profiles [refuse overload](stages.md#when-every-worker-
   Under `true` they are shed as saturated there.
 
 - Under `false` the items also go to encoders over their thresholds, or past the `limits` of their profile, where no open one serves a usable pair.
-  A usable pair is a prefill and a decode that are healthy, or kept out by overload alone.
+  That holds for a request that would else be refused or go to a stalled worker.
+
+- A usable pair is a prefill and a decode that are healthy, or kept out by overload alone.
 
 - An open encoder that serves a usable pair keeps the veto standing for every other encoder.
   One that serves none still keeps it for the encoders that hand to the same prefills.
@@ -2509,8 +2511,7 @@ An apply in audit mode names such compare profiles itself: [An audit](guarantees
 
 - There a side's compare profile reads the workers its live side read: the prefills an open encoder serves, and the decodes that take images where the request needs them.
 
-- Where the live side also took prefills behind overloaded encoders, a compare profile whose rule refuses overload reads those of the open encoders alone.
-  Its decode side is counted as `skipped` there.
+- Where the encode side ran a second time for an overloaded encoder, no side's compare profile is asked or counted.
 
 - A side's compare profile is counted once for each decision its pair's profiles made.
   Where an item then finds no encoder, the request is turned away and each side is counted as `skipped`.

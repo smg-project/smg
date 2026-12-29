@@ -559,7 +559,6 @@ impl EncodeLists<'_> {
                     table: pair.classes.table(),
                     first: pair.classes.first(),
                     part,
-                    widened: None,
                     prefill_places: prefill_records.places_by_id(),
                     decode_places: decode_records.places_by_id(),
                     classes: Some(pair.classes),
@@ -598,11 +597,10 @@ impl EncodeLists<'_> {
                 let due = scratch.sides_shadowed();
                 if let Some((said, lends)) = room.as_mut().filter(|_| due) {
                     let sides = (prefill_cx, decode_cx);
-                    let asked =
-                        scratch.beside_encode_pair(pools, sides, |pools, sides, scratch| {
-                            let request = (facts, *lends);
-                            sides_under(loaded, request, sides, &pool, pools, decision, scratch)
-                        });
+                    let asked = scratch.beside_encode_pair(sides, |cx, decode_cx, scratch| {
+                        let (request, sides) = ((facts, *lends), (cx, decode_cx));
+                        sides_under(loaded, request, sides, &pool, pools, decision, scratch)
+                    });
                     if let Some(asked) = asked {
                         **said = asked;
                     }

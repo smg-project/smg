@@ -110,48 +110,80 @@ fn an_open_encoder_with_a_usable_pair_keeps_the_items() {
     assert_eq!(shed_of(&bed.decide_with(&with_capacity()).0), full);
     bed.prefills[0] = overloaded(bed.prefills[0]);
     assert_eq!(shed_of(&bed.decide_with(&with_capacity()).0), full);
+    bed.decodes = vec![
+        row(0, Role::Decode, 3, 0),
+        row(1, Role::Decode, 2, 0),
+        row(2, Role::Decode, 1, 0),
+    ];
+    let decide = |bed: &Bed| shed_of(&bed.decide_with(&with_capacity()).0);
+    assert_eq!(decide(&bed), full, "the decodes' classes descend");
+
+    // Profiles that keep no health take a stalled worker past no veto: that answer stands.
+    let mut bare = document();
+    for profile in bare.profiles.values_mut() {
+        profile.filter = vec!["not-overloaded".into()];
+    }
+    let bare = bare.validate().expect("the form validates");
+    let mut bed = two_classes();
+    bed.prefills[0] = stalled(bed.prefills[0]);
+    let first = ((0, 0), vec![0], LiftedVeto::None, false);
+    assert_eq!(taken_of(bed.decide_with(&bare)), first);
+}
+
+/// The second run turns the request away over the encoders it was held to. A host that read that
+/// word would take the first refusal for one of the encoders'.
+#[test]
+fn a_refusal_that_stands_keeps_its_own_word_of_the_list() {
+    let mut bed = two_classes();
+    bed.decodes[0] = stalled(bed.decodes[0]);
+    bed.encoders[1].vision = false;
+    let mut scratch = Scratch::new();
+    let refused = shed_of(&bed.decide_in(&engine(), &mut scratch));
+    assert_eq!(scratch.shed_over(), None);
+    bed.encoders[1].health.healthy = false;
+    assert_eq!(shed_of(&bed.decide_in(&engine(), &mut scratch)), refused);
 }
 
 #[test]
-fn a_full_prefill_is_waited_for_only_where_it_is_usable() {
+fn a_full_prefill_is_waited_for_only_where_no_other_pair_places() {
     let engine = with_capacity();
     let mut bed = two_classes();
     bed.prefills[0] = stalled(bed.prefills[0]);
     bed.prefills[0].has_capacity = false;
     let second = ((1, 1), vec![1], OVER, true);
     assert_eq!(taken_of(bed.decide_with(&engine)), second);
-    bed.prefills[0].has_capacity = true;
     bed.prefills[1].has_capacity = false;
     let full = (ShedReason::NoEndpoints, "has-capacity");
     assert_eq!(shed_of(&bed.decide_with(&engine).0), full);
+    bed.prefills[0].has_capacity = true;
+    let first = ((0, 0), vec![0], DOUBTED, false);
+    assert_eq!(taken_of(bed.decide_with(&engine)), first);
 }
 
 #[test]
-fn stalled_pairs_of_both_classes_go_by_load_and_an_open_class_keeps_its_open_encoders() {
+fn a_stalled_pair_behind_an_overloaded_encoder_is_taken_only_where_the_request_was_refused() {
+    let first = ((0, 0), vec![0], DOUBTED, false);
     let mut bed = two_classes();
     bed.prefills = bed.prefills.into_iter().map(stalled).collect();
-    bed.encoders[0].in_flight = 9;
-    bed.encoders.push(overloaded(row(2, Role::Encode, 0, 0)));
-    bed.facts.push(pushing(1));
-    bed.prefills[1].in_flight = 5;
-    assert_eq!(taken(&bed), ((0, 0), vec![0], DOUBTED, false));
-    bed.prefills[0].in_flight = 6;
-    assert_eq!(taken(&bed), ((1, 1), vec![1], DOUBTED, true));
-}
-
-#[test]
-fn a_healthy_prefill_and_decode_that_do_not_pair_leave_a_stalled_pair_to_take() {
+    bed.prefills[0].in_flight = 9;
+    assert_eq!(taken(&bed), first, "every pair is past a stall");
     let mut bed = two_classes();
     bed.prefills[0] = stalled(bed.prefills[0]);
     bed.decodes[1] = stalled(bed.decodes[1]);
-    bed.prefills[1].in_flight = 1;
-    assert_eq!(taken(&bed), ((0, 0), vec![0], DOUBTED, false));
-    bed.prefills[0].in_flight = 2;
+    assert_eq!(taken(&bed), first, "a healthy prefill and decode are left");
+    let mut bed = two_classes();
+    bed.decodes[0] = stalled(bed.decodes[0]);
+    bed.prefills[1] = stalled(bed.prefills[1]);
+    assert_eq!(taken(&bed), ((1, 1), vec![1], DOUBTED, true));
+    let mut bed = two_classes();
+    bed.decodes = bed.decodes.into_iter().map(stalled).collect();
+    assert_eq!(taken(&bed), first, "every decode is stalled");
+    bed.prefills[0].health.healthy = false;
     assert_eq!(taken(&bed), ((1, 1), vec![1], DOUBTED, true));
 }
 
 #[test]
-fn a_widening_that_adds_no_prefill_leaves_the_answer_as_it_was() {
+fn an_overloaded_encoder_that_reaches_no_prefill_leaves_the_refusal_as_it_was() {
     let open = Constraints::default();
     let first = Constraints {
         places: Some(&[0]),
@@ -217,11 +249,11 @@ fn an_encoder_past_its_profiles_own_limit_places_as_an_overloaded_one() {
     assert!(bed.decide_with(&engine).0.pick().is_none(), "and not ready");
 }
 
-const FLEETS: usize = 4096;
+pub(super) const FLEETS: usize = 4096;
 
 /// Each fleet of three pairs, the first behind the open encoder and two behind the other one, with
 /// every worker healthy, overloaded, stalled or not ready.
-fn fleet_of(fleet: usize) -> Bed {
+pub(super) fn fleet_of(fleet: usize) -> Bed {
     let states: [fn(&mut Health); 4] = [
         |_| {},
         |health| health.overloaded = true,
@@ -240,72 +272,122 @@ fn fleet_of(fleet: usize) -> Bed {
     bed
 }
 
+/// With the second class not ready the pass runs once: that is its answer with the class overloaded
+/// too, before it looks past the veto.
 #[test]
-fn what_places_with_the_second_class_out_places_with_it_overloaded() {
-    let answer = |bed: &Bed, engine: &Engine| {
-        let (decision, _) = bed.decide_with(engine);
-        let placed = decision.pick().is_some();
-        placed
-            .then(|| pair_of(&decision))
-            .ok_or_else(|| shed_of(&decision))
-    };
+fn a_second_run_only_places_a_refused_request_or_moves_one_off_a_stalled_worker() {
     let mut refuses = engine();
     for profile in refuses.profiles.iter_mut().map(own) {
         let refused = RefusesOne(two_classes().decodes[1].id);
         profile.filters.push(Box::new(refused));
     }
     refold(&mut refuses);
+    let up = |row: &Candidate| row.health.healthy && !row.health.stalled;
+    let mut changed = [0; 2];
     for engine in [engine(), refuses] {
         for fleet in 0..FLEETS {
             let mut bed = fleet_of(fleet);
-            let usable = |row: &Candidate| row.health.healthy && !row.health.stalled;
-            let first = usable(&bed.prefills[0]) && usable(&bed.decodes[0]);
-            let over = answer(&bed, &engine);
+            let (over, placed) = bed.decide_with(&engine);
             bed.encoders[1].health.healthy = false;
-            let out = answer(&bed, &engine);
-            if first {
+            let (once, once_placed) = bed.decide_with(&engine);
+            let of = |answer: &Decision| {
+                let Decision::Pick(pick) = answer else {
+                    return None;
+                };
+                let (prefill, decode) = pair_of(answer);
+                let rows = (
+                    &bed.prefills[prefill as usize],
+                    &bed.decodes[decode as usize],
+                );
+                let stalled = !up(rows.0) || !up(rows.1);
                 assert_eq!(
-                    over, out,
-                    "fleet {fleet}: the open encoder's pair is usable"
+                    stalled,
+                    pick.trace.lifted == DOUBTED,
+                    "fleet {fleet}: {answer:?}"
+                );
+                Some(((prefill, decode), stalled))
+            };
+            let same = over == once && placed.encoders() == once_placed.encoders();
+            match (of(&once), of(&over)) {
+                _ if same => assert!(!placed.overload_lifted(), "fleet {fleet}"),
+                (None, Some(((1 | 2, _), _))) => changed[0] += 1,
+                (Some((_, true)), Some(((1 | 2, _), false))) => changed[1] += 1,
+                changes => panic!("fleet {fleet}: {changes:?}"),
+            }
+            if !same {
+                assert!(placed.overload_lifted(), "fleet {fleet}");
+                assert!(
+                    !up(&bed.prefills[0]) || !up(&bed.decodes[0]),
+                    "fleet {fleet}"
                 );
             }
-            assert!(
-                over.is_ok() || out.is_err(),
-                "fleet {fleet}: {out:?} to {over:?}"
-            );
         }
     }
-}
-
-/// Refuses a worker under its thresholds once the veto is lifted.
-#[derive(Debug)]
-struct OverUnderTheLift;
-
-impl framework::Filter for OverUnderTheLift {
-    fn name(&self) -> &'static str {
-        "over-under-the-lift"
-    }
-
-    fn keep(&self, _: &RequestFacts<'_>, row: &Candidate, cx: &Constraints<'_>) -> bool {
-        !cx.overload_lifted || row.health.overloaded
-    }
+    assert!(changed.iter().all(|&fleets| fleets > 0), "{changed:?}");
 }
 
 #[test]
-fn an_item_of_a_class_that_was_open_runs_under_the_stated_veto() {
+fn no_filter_is_asked_past_the_veto_ahead_of_the_ordinary_pass() {
     let mut engine = engine();
     let encode = usize::from(sheds_and_declines::encode_profile(&engine).expect("the plan"));
     let filters = &mut own(&mut engine.profiles[encode]).filters;
-    filters.push(Box::new(OverUnderTheLift));
+    filters.push(Box::<KeepsTheFirst>::default());
     refold(&mut engine);
     let mut bed = two_classes();
-    bed.prefills = bed.prefills.into_iter().map(stalled).collect();
-    bed.prefills[1].in_flight = 1;
-    let first = ((0, 0), vec![0], DOUBTED, false);
-    assert_eq!(taken_of(bed.decide_with(&engine)), first);
-    bed.prefills[0].in_flight = 2;
-    let second = ((1, 1), vec![1], DOUBTED, true);
+    bed.encoders[0] = overloaded(bed.encoders[0]);
+    bed.encoders[1].health.overloaded = false;
+    let second = ((1, 1), vec![1], LiftedVeto::None, false);
     assert_eq!(taken_of(bed.decide_with(&engine)), second);
+}
+
+/// Each class has two encoders, so a list drawn by its count of rows alone would share one rotation
+/// between them.
+#[test]
+fn a_second_run_shares_its_workers_out_evenly() {
+    let mut spec = document();
+    for profile in spec.profiles.values_mut() {
+        profile.pick = "round-robin".into();
+    }
+    let engine = spec.validate().expect("the form validates");
+    let mut bed = two_classes();
+    let more = |role| overloaded(row(3, role, 0, 0));
+    bed.encoders = vec![
+        row(0, Role::Encode, 0, 0),
+        row(1, Role::Encode, 0, 0),
+        overloaded(row(2, Role::Encode, 0, 0)),
+        more(Role::Encode),
+    ];
+    bed.facts = [1, 1, 2, 2].map(pushing).to_vec();
+    bed.prefills.push(row(2, Role::Prefill, 2, 0));
+    bed.prefill_classes.push(2);
+    bed.decodes.push(row(2, Role::Decode, 2, 0));
+    let spoils: [fn(&mut Bed); 2] = [
+        |bed| bed.prefills[0].health.stalled = true,
+        |bed| {
+            bed.prefills[0].health.stalled = false;
+            bed.decodes[0].health.stalled = true;
+        },
+    ];
+    for (at, spoil) in spoils.into_iter().enumerate() {
+        spoil(&mut bed);
+        let mut shares: HashMap<(&str, u32), u32> = HashMap::new();
+        for _ in 0..200 {
+            let ((prefill, decode), encoders, ..) = taken_of(bed.decide_with(&engine));
+            for of in [
+                ("prefill", prefill),
+                ("decode", decode),
+                ("encoder", encoders[0]),
+            ] {
+                *shares.entry(of).or_default() += 1;
+            }
+        }
+        for list in [("prefill", [1, 2]), ("decode", [1, 2]), ("encoder", [2, 3])] {
+            let of = list
+                .1
+                .map(|at| shares.get(&(list.0, at)).copied().unwrap_or(0));
+            assert_eq!(of, [100, 100], "spoil {at}, {}: {shares:?}", list.0);
+        }
+    }
 }
 
 #[test]
@@ -360,6 +442,10 @@ fn the_places_of_each_side_bound_the_pair_and_the_encoders_asked_for() {
         taken_of(decide_under(bed, &engine(), &facts, pools, sides))
     };
     let placed = ((1, 1), vec![1], OVER, true);
+    let mut sheds = engine();
+    sheds.shed_when_all_vetoed(0);
+    let refused = decide_under(&bed, &sheds, &facts, bed.pools(), [&second, &open, &open]);
+    assert!(refused.0.pick().is_none(), "under a binding that sheds");
     assert_eq!(decide(&bed, [&second, &open, &open]), placed);
     assert_eq!(decide(&bed, [&open, &second, &open]), placed);
 
@@ -380,7 +466,7 @@ fn a_decode_held_to_images_makes_the_pair_usable_only_with_vision() {
 
 /// Prepared items spread over the idle encoders of the class, and one here is refused.
 #[test]
-fn an_encoder_noted_beside_another_is_asked_past_its_veto_before_it_is_offered() {
+fn an_encoder_another_filter_refuses_is_not_offered_past_the_veto() {
     let mut bed = two_classes();
     bed.prefills[0] = stalled(bed.prefills[0]);
     bed.encoders[1].in_flight = 7;
@@ -409,119 +495,22 @@ fn every_item_goes_to_the_class_the_pair_took() {
     assert_eq!(taken(&bed), ((1, 1), vec![2, 2, 2], OVER, true));
 }
 
-/// The places the pass's walks came to in each list. A usable decode is told twice.
-fn walks(bed: &Bed, sides: [&Constraints<'_>; 3]) -> [Vec<u32>; 3] {
-    let facts = bed.asked().0;
-    WALKED.take();
-    decide_under(bed, &engine(), &facts, bed.pools(), sides);
-    let walked = WALKED.take();
-    ["encoder", "decode", "prefill"].map(|list| {
-        let of_list = walked.iter().filter(|&&(of, _)| of == list);
-        of_list.map(|&(_, at)| at).collect()
-    })
-}
-
-/// Every state of a small fleet, with an overloaded encoder in a class that has none open. A second
-/// walk of a list would go back to its start.
-#[test]
-fn a_pass_that_may_widen_walks_each_list_once() {
-    let open = Constraints::default();
-    let at = Constraints {
-        places: Some(&[0, 2]),
-        ..Constraints::default()
-    };
-    let up = |row: &Candidate| row.health.healthy && !row.health.stalled;
-    for fleet in 0..FLEETS {
-        let bed = fleet_of(fleet);
-        for sides in [[&open; 3], [&at, &at, &open]] {
-            let [encoders, mut decodes, prefills] = walks(&bed, sides);
-            assert_eq!(encoders, [0, 1], "fleet {fleet}");
-            assert!(decodes.is_sorted(), "fleet {fleet}: {decodes:?}");
-            decodes.dedup();
-            assert_eq!(decodes, [0, 1, 2], "fleet {fleet}");
-            // The first prefill ends its walk where it and its decode are usable.
-            let usable = up(&bed.prefills[0]) && up(&bed.decodes[0]);
-            let walked = if usable { vec![0] } else { vec![0, 1, 2] };
-            assert_eq!(prefills, walked, "fleet {fleet}");
-        }
-    }
-}
-
-#[test]
-fn a_pass_with_no_encoder_to_open_reads_no_more_of_its_fleet() {
-    type Spoil = (&'static str, fn(&mut Bed), usize);
-    let open = Constraints::default();
-    let held = Constraints {
-        places: Some(&[0]),
-        ..Constraints::default()
-    };
-    let to_the_open = [&open, &open, &held];
-    let mains = [vec![0, 1], vec![0, 1], vec![0]];
-    assert_eq!(
-        walks(&two_classes(), to_the_open),
-        mains,
-        "held to the open encoder"
-    );
-
-    let spoils: [Spoil; 5] = [
-        // Every prefill's class is open, so the pass reads neither of the pair's lists for it.
-        ("open", |bed| bed.encoders[1].health.overloaded = false, 0),
-        ("not ready", |bed| bed.encoders[1].health.healthy = false, 1),
-        ("no vision", |bed| bed.encoders[1].vision = false, 1),
-        ("of the open class", |bed| bed.facts[1] = pushing(1), 1),
-        (
-            "no encoder of its end",
-            |bed| {
-                bed.encoders.truncate(1);
-                bed.facts.truncate(1);
-                bed.prefill_classes[1] = 0;
-            },
-            1,
-        ),
-    ];
-    for (why, spoil, read) in spoils {
-        let mut bed = two_classes();
-        bed.prefills[0] = stalled(bed.prefills[0]);
-        spoil(&mut bed);
-        let [encoders, decodes, prefills] = walks(&bed, [&open; 3]);
-        assert_eq!(encoders.len(), bed.encoders.len(), "{why}");
-        assert_eq!((decodes.len(), prefills.len()), (2 * read, read), "{why}");
-    }
-}
-
 #[cfg(feature = "in-process")]
 #[test]
-fn a_side_shadow_reads_what_the_widened_pass_read() {
-    let read = |bed: &Bed| {
+fn no_side_shadow_is_asked_beside_a_second_run() {
+    let asked = |bed: &Bed| {
         let mut scratch = Scratch::new();
         let decision = bed.decide_in(&engine(), &mut scratch);
-        assert_eq!(pair_of(&decision), (1, 1));
         let cx = Constraints::default();
-        scratch.beside_encode_pair(bed.pools(), (&cx, &cx), |pools, (cx, decode_cx), _| {
-            let places = cx.places.map(<[u32]>::to_vec);
-            let ahead = pools.widened.map(<[u32]>::to_vec);
-            (places, decode_cx.places.is_some(), ahead)
-        })
+        let sides = scratch.beside_encode_pair((&cx, &cx), |_, _, _| ());
+        (pair_of(&decision), sides.is_some())
     };
     let mut bed = two_classes();
+    assert_eq!(asked(&bed), ((0, 0), true), "the pass ran once");
     bed.prefills[0] = stalled(bed.prefills[0]);
-    assert_eq!(
-        read(&bed),
-        Some((None, false, Some(vec![0]))),
-        "every class is open"
-    );
-    bed.prefills.push(row(2, Role::Prefill, 2, 0));
-    bed.prefill_classes.push(0);
-    assert_eq!(read(&bed), Some((Some(vec![0, 1]), false, Some(vec![0]))));
-    bed.prefills[1] = overloaded(bed.prefills[1]);
-    bed.encoders.swap(0, 1);
-    bed.encoders[0].position = 0;
-    bed.encoders[1].position = 1;
-    assert_eq!(
-        read(&bed),
-        Some((Some(vec![1]), false, None)),
-        "not widened"
-    );
+    assert_eq!(asked(&bed), ((1, 1), false), "the second answer stands");
+    bed.prefills[1] = stalled(bed.prefills[1]);
+    assert_eq!(asked(&bed), ((0, 0), false), "the first answer stands");
 }
 
 #[derive(Debug)]
@@ -559,39 +548,31 @@ fn an_encoder_is_asked_past_its_veto_only_in_a_class_with_none_open() {
     };
     let engine = counting(None);
     let mut bed = two_classes();
-    let noted = "two rows read, one of them past its veto too, one offered";
-    assert_eq!(rows(&bed, &engine), 4, "{noted}");
-    bed.encoders.push(overloaded(row(2, Role::Encode, 0, 0)));
-    bed.facts.push(pushing(2));
-    assert_eq!(rows(&bed, &engine), 5, "one answer notes the whole class");
+    assert_eq!(rows(&bed, &engine), 3, "two rows read, one offered");
+    let spoils: [fn(&mut Bed); 4] = [
+        |bed| bed.decodes = bed.decodes.iter().copied().map(stalled).collect(),
+        |bed| bed.encoders[1].health.healthy = false,
+        |bed| bed.facts[1] = pushing(1),
+        |bed| bed.encoders[1] = row(1, Role::Encode, 0, 0),
+    ];
     bed.prefills[0] = stalled(bed.prefills[0]);
-    let widened = "both of the class past their veto as they are offered";
-    assert_eq!(rows(&bed, &engine), 8, "{widened}");
-    bed.encoders.truncate(2);
-    bed.facts.truncate(2);
-    bed.facts[1] = pushing(1);
-    assert_eq!(rows(&bed, &engine), 3, "behind an open one of its class");
-    bed.facts[1] = pushing(2);
-    bed.encoders[1] = row(1, Role::Encode, 0, 0);
-    assert_eq!(rows(&bed, &engine), 3, "every class is open");
-    bed.encoders[1].health.healthy = false;
-    assert_eq!(rows(&bed, &engine), 3, "closed by its health");
-    bed.encoders[1].health.healthy = true;
-    let refusing = counting(Some(bed.encoders[1].id));
-    assert_eq!(rows(&bed, &refusing), 3, "closed by another filter");
+    assert_eq!(rows(&bed, &engine), 5, "one read again, and offered");
+    for (at, spoil) in spoils.into_iter().enumerate() {
+        let mut bed = two_classes();
+        bed.prefills[0] = stalled(bed.prefills[0]);
+        spoil(&mut bed);
+        assert_eq!(
+            rows(&bed, &engine),
+            3,
+            "spoil {at}: nothing better can come"
+        );
+    }
 
-    // A caller that lifted the veto itself has had the overloaded encoder asked past it.
     let mut bed = two_classes();
     bed.prefills[0] = stalled(bed.prefills[0]);
-    let (facts, open) = (bed.asked().0, Constraints::default());
-    let lifted = Constraints {
-        overload_lifted: true,
-        ..Constraints::default()
-    };
-    asked.store(0, Ordering::Relaxed);
-    let sides = [&open, &open, &lifted];
-    decide_under(&bed, &refusing, &facts, bed.pools(), sides);
-    assert_eq!(asked.load(Ordering::Relaxed), 3, "lifted by the caller");
+    bed.encoders[1].health.overloaded = false;
+    let refusing = counting(Some(bed.encoders[1].id));
+    assert_eq!(rows(&bed, &refusing), 3, "another filter keeps it out");
 
     // The veto is lifted already where it left no encoder open.
     let mut bed = two_classes();
