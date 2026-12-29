@@ -24,14 +24,14 @@ use openai_protocol::{
 };
 use smg::{
     config::types::{ManualAssignmentMode, PolicyConfig, RoutingKeyOverrideConfig},
-    kv_events::{
-        event_monitor::{bench_support::IndexFeed, KvEventMonitor},
-        index_backend::KvIndex,
-    },
     observability::metrics::{start_prometheus, PrometheusConfig},
     policies::{
         cost::{build, CandidateInputs, RequestInputs, POLICY_NAMES},
         hash_ring::HashRing,
+        kv_index::{
+            event_monitor::{bench_support::IndexFeed, KvEventMonitor},
+            index_backend::KvIndex,
+        },
         CacheAwareConfig, CacheAwarePolicy, ConsistentHashingPolicy, LeastLoadPolicy,
         LoadBalancingPolicy, ManualPolicy, NamedList, PassthroughPolicy, PolicyRegistry,
         PowerOfTwoPolicy, PrefixHashConfig, PrefixHashPolicy, RandomPolicy, RoundRobinPolicy,
