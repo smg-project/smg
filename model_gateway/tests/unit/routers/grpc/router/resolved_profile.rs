@@ -196,6 +196,77 @@ async fn a_worker_named_apart_from_its_checkpoint_keeps_the_vendors_fields() {
 }
 
 #[tokio::test]
+async fn the_parser_judges_a_live_alias_as_the_route_does() {
+    let user = json!([{"role": "user", "content": "hi"}]);
+    let orphan = json!([{"role": "tool", "tool_call_id": "one", "content": "ok"}]);
+    for (model, alias, name, value, code) in [
+        (
+            "judged/Kimi-K3",
+            "judged/kimi-k2-prod",
+            "temperature",
+            json!(0.3),
+            Some("temperature_not_allowed"),
+        ),
+        (
+            "judged/Kimi-K2",
+            "judged/kimi-k3",
+            "temperature",
+            json!(0.3),
+            None,
+        ),
+        (
+            "judged/glm-5.3",
+            "judged/fast",
+            "thinking",
+            json!({"type": "disabled"}),
+            Some("thinking_disabled_not_supported"),
+        ),
+        (
+            "judged/deepseek-v4-pro",
+            "judged/glm-5.3-prod",
+            "messages",
+            orphan,
+            Some("tool_message_without_tool_calls"),
+        ),
+    ] {
+        let ctx = grpc_ctx(regular_routing_mode()).await;
+        let card = ModelCard::new(model).with_alias(alias);
+        serve(&ctx, &Seen::default(), card).await;
+        let router = GrpcRouter::new(&ctx, Mode::Regular).expect("regular router");
+        let mut body = json!({"model": alias, "messages": user});
+        body[name] = value;
+        let chat: ChatCompletionRequest =
+            serde_json::from_value(body.clone()).expect("a chat request");
+        let tenant = TenantRequestMeta::new(TenantKey::new("test-tenant"));
+        let routed = router
+            .route_chat(None, &tenant, Arc::new(chat), alias)
+            .await;
+
+        let told = ServedModel {
+            checkpoints: [ProviderProfile::checkpoint_release(Some(model), None)].into(),
+            aliases: [alias.to_owned()].into(),
+        };
+        ProviderProfile::set_served_model(model, &told);
+        let request = http::Request::builder()
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(body.to_string()))
+            .expect("an http request");
+        let parsed = ValidatedJson::<ChatCompletionRequest>::from_request(request, &()).await;
+        match code {
+            Some(code) => {
+                assert_chat_error(routed, code).await;
+                let refused = parsed.err().expect("the parser refuses too");
+                assert_chat_error(refused, code).await;
+            }
+            None => {
+                assert_eq!(routed.status(), StatusCode::OK, "{alias} of {model}");
+                assert!(parsed.is_ok(), "{alias} of {model}");
+            }
+        }
+    }
+}
+
+#[tokio::test]
 async fn an_alias_of_an_alias_is_dispatched_as_its_served_name_alone_reads() {
     const FAST: &str = "alias-chain/fast";
     const PROD: &str = "alias-chain/prod";

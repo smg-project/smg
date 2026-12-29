@@ -186,7 +186,6 @@ fn map_chat_efforts(req: &mut ChatCompletionRequest, level: fn(&str) -> Option<&
 enum Registered {
     /// An alias: the served model id it resolves to, that model's profile for a
     /// one-step lookup and whether to use the alias itself for version checks.
-    /// Between two K3-family names the target sets the version.
     Alias {
         served: Arc<str>,
         profile: ProviderProfile,
@@ -722,7 +721,7 @@ impl ProviderProfile {
     /// Version checks read an opaque model through its vendor names and a cross-vendor
     /// alias through its target. A same-vendor alias keeps its own name at ingress unless
     /// both names are in the K3 family, in which case the target sets the version. A K2
-    /// alias does not become K3 until the self-hosted route confirms a live K3 target.
+    /// alias does not become K3 until a live K3 target is recorded or the route confirms one.
     pub fn register_model_aliases<'a>(aliases: impl IntoIterator<Item = (&'a str, &'a str)>) {
         Self::register_aliases_in(&REGISTRY, aliases);
     }
@@ -829,24 +828,20 @@ impl ProviderProfile {
                 }) => (contract, contract_names),
                 None => (None, Vec::new()),
             };
+            let own = Self::from_model_segments(alias);
+            let use_target_version =
+                profile == Self::Kimi && kimi::is_k3_name(alias) && kimi::is_k3_name(canonical);
             map.insert(
                 (*alias).to_string(),
                 Registered::Alias {
                     served: Arc::from(*canonical),
                     profile,
-                    own_contract: profile.keeps_own_version(alias, kimi::is_k3_name(canonical)),
+                    own_contract: own.is_vendor_contract() && own == profile && !use_target_version,
                     contract,
                     contract_names,
                 },
             );
         }
-    }
-
-    /// Whether `alias` of a model under this profile keeps the version its own name tells.
-    fn keeps_own_version(self, alias: &str, target_is_k3: bool) -> bool {
-        self.is_vendor_contract()
-            && Self::from_model_segments(alias) == self
-            && !(target_is_k3 && kimi::is_k3_name(alias))
     }
 
     /// Whether this is a vendor's contract (Kimi, MiniMax, z.ai, DeepSeek)

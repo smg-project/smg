@@ -2,7 +2,7 @@
 //! does not tell it, and the model behind an alias of a model card.
 
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeSet, HashMap},
     sync::{Arc, OnceLock, RwLock},
 };
 
@@ -85,28 +85,64 @@ impl ProviderProfile {
     }
 
     /// Record what the workers of `model` tell of it, in place of what they told before; an empty
-    /// `told` forgets the model. The checkpoints decide the contract only where neither the
-    /// model's own name nor a configured alias ([`Self::register_model_aliases`]) does.
+    /// `told` forgets the model. A version in the model's own name or in a configured alias
+    /// ([`Self::register_model_aliases`]) comes before the checkpoints. An alias has the model's
+    /// contract, and its own name's version only where the model's is not known.
     pub fn set_served_model(model: &str, told: &ServedModel) {
         Self::set_served_model_in(&REGISTRY, model, told);
     }
 
     fn set_served_model_in(entries: &OnceLock<RwLock<Names>>, model: &str, told: &ServedModel) {
-        let own = Self::from_model_segments(model);
-        let configured = entries.get().and_then(|names| {
-            let names = names.read().unwrap_or_else(|e| e.into_inner());
-            names.configured.get(model)?.served_contract()
-        });
-        let loaded = told.vendor().filter(|vendor| {
-            let versioned = Self::release_named(model).contains(|c: char| c.is_ascii_digit());
-            let own_decides = own.is_vendor_contract() && (own != *vendor || versioned);
-            configured.is_none() && !own_decides
-        });
-        let profile = configured.or(loaded).unwrap_or(own);
-        let is_k3 = match loaded {
-            Some(_) => told.checkpoints.iter().all(|name| kimi::is_k3_name(name)),
-            None => kimi::is_k3_name(model),
+        let recorded = match entries.get() {
+            None => Self::recorded(&HashMap::new(), model, told),
+            Some(names) => {
+                let names = names.read().unwrap_or_else(|e| e.into_inner());
+                Self::recorded(&names.configured, model, told)
+            }
         };
+        if recorded.is_empty() && entries.get().is_none() {
+            return;
+        }
+        let names = entries.get_or_init(RwLock::default);
+        let served = &mut names.write().unwrap_or_else(|e| e.into_inner()).served;
+        served.retain(|name, held| {
+            let names_model =
+                matches!(held, Registered::Alias { served, .. } if **served == *model);
+            name != model && !names_model
+        });
+        served.extend(recorded);
+    }
+
+    /// The entries of `model` and its aliases, without an alias that already reads as its model.
+    fn recorded(
+        configured: &HashMap<String, Registered>,
+        model: &str,
+        told: &ServedModel,
+    ) -> Vec<(String, Registered)> {
+        let versioned = |release: &&str| release.contains(|c: char| c.is_ascii_digit());
+        let contract = configured
+            .get(model)
+            .and_then(|held| Some((held.served_contract()?, held.served_contract_names())));
+        // What the names it is configured under say of the model, else what its own says.
+        let (said, named): (_, BTreeSet<_>) = match contract {
+            Some((profile, names)) => (
+                profile,
+                names.iter().map(|name| Self::release_named(name)).collect(),
+            ),
+            None => (
+                Self::from_model_segments(model),
+                [Self::release_named(model)].into(),
+            ),
+        };
+        let decided = named.iter().any(versioned);
+        let vendor = told.vendor();
+        let loaded =
+            vendor.filter(|vendor| !decided && (!said.is_vendor_contract() || said == *vendor));
+        let (profile, releases) = match loaded {
+            Some(vendor) => (vendor, &told.checkpoints),
+            None => (said, &named),
+        };
+        let known = releases.len() == 1 && releases.iter().all(versioned);
 
         let mut recorded = Vec::new();
         if let Some(profile) = loaded {
@@ -124,11 +160,21 @@ impl ProviderProfile {
                     vendor_names: vendor_names.collect(),
                 },
             ));
+        } else if !decided && vendor.is_none() && told.checkpoints.len() > 1 {
+            tracing::warn!(
+                model,
+                checkpoints = ?told.checkpoints,
+                "requests for this model follow no checkpoint's rules: its workers loaded models \
+                 of several vendors, or one does not tell what it loaded"
+            );
         }
         for alias in &told.aliases {
             let named = Self::from_model_segments(alias);
-            // On a model of no known vendor, an alias that names one keeps its own reading.
-            if !profile.is_vendor_contract() && (named == profile || named.is_vendor_contract()) {
+            let own_contract = named == profile && profile.is_vendor_contract() && !known;
+            let alike = own_contract || *releases == BTreeSet::from([Self::release_named(alias)]);
+            // A name can give a vendor's rules to a model of no known vendor.
+            let gives = named.is_vendor_contract() && !profile.is_vendor_contract();
+            if !configured.contains_key(alias) && (gives || (named == profile && alike)) {
                 continue;
             }
             recorded.push((
@@ -136,23 +182,13 @@ impl ProviderProfile {
                 Registered::Alias {
                     served: Arc::from(model),
                     profile,
-                    own_contract: profile.keeps_own_version(alias, is_k3),
+                    own_contract,
                     contract: None,
                     contract_names: Vec::new(),
                 },
             ));
         }
-        if recorded.is_empty() && entries.get().is_none() {
-            return;
-        }
-        let names = entries.get_or_init(RwLock::default);
-        let served = &mut names.write().unwrap_or_else(|e| e.into_inner()).served;
-        served.retain(|name, held| {
-            let names_model =
-                matches!(held, Registered::Alias { served, .. } if **served == *model);
-            name != model && !names_model
-        });
-        served.extend(recorded);
+        recorded
     }
 }
 
@@ -303,13 +339,18 @@ mod tests {
     #[test]
     fn a_release_in_the_name_and_a_configured_alias_come_before_the_checkpoint() {
         const CONFIGURED: &str = "served-order/foo";
-        ProviderProfile::register_model_aliases([("served-order/MiniMax-M3", CONFIGURED)]);
+        const FAMILY: &str = "served-order/bar";
+        ProviderProfile::register_model_aliases([
+            ("served-order/MiniMax-M3", CONFIGURED),
+            ("served-order/kimi-fast", FAMILY),
+        ]);
         ProviderProfile::set_served_model(CONFIGURED, &told(["kimi-k3"], []));
         assert_eq!(
             ProviderProfile::for_model(CONFIGURED),
             ProviderProfile::Minimax
         );
         for (model, checkpoint, follows) in [
+            (FAMILY, "kimi-k3", true),
             ("served-order/kimi-prod-2", "kimi-k3", true),
             ("served-order/kimi-k2-prod", "kimi-k3", false),
             ("served-order/minimax-prod-2", "minimax-m3.1-flash", true),
@@ -341,7 +382,49 @@ mod tests {
     }
 
     #[test]
-    fn an_alias_named_for_its_models_vendor_keeps_its_own_version() {
+    fn an_alias_has_the_version_of_a_model_whose_release_is_known() {
+        const REDIRECTED: &str = "served-known/kimi-k3";
+        const CONFIGURED: &str = "served-known/kimi-k3.1";
+        const PROD: &str = "served-known/prod";
+        ProviderProfile::register_model_aliases([
+            (REDIRECTED, "served-known/deepseek-v4-pro"),
+            (CONFIGURED, PROD),
+        ]);
+        let cold = json!({"temperature": 0.3});
+        let medium = json!({"thinking": {"type": "enabled", "effort": "medium"}});
+        let refused = |code: &str| Some(code.to_owned());
+        for (model, checkpoint, alias, fields, code) in [
+            ("served-known/Kimi-K2", "kimi-k2", REDIRECTED, &cold, None),
+            (
+                PROD,
+                "kimi-k3.1",
+                "served-known/kimi-k3-prod",
+                &medium,
+                None,
+            ),
+            (
+                "served-known/foo",
+                "kimi-k3",
+                "served-known/kimi-prod",
+                &cold,
+                refused("temperature_not_allowed"),
+            ),
+            (
+                "served-known/bar",
+                "kimi-k3",
+                "served-known/kimi-k2-prod",
+                &cold,
+                refused("temperature_not_allowed"),
+            ),
+        ] {
+            ProviderProfile::set_served_model(model, &told([checkpoint], [alias]));
+            assert_eq!(ProviderProfile::for_model(alias), ProviderProfile::Kimi);
+            assert_eq!(refusal_code(alias, fields), code, "{alias} of {model}");
+        }
+    }
+
+    #[test]
+    fn an_alias_keeps_its_own_version_where_the_release_of_its_model_is_not_known() {
         const PROD: &str = "served-version/prod";
         const FLASH: &str = "served-version/glm-5.3-flash";
         const OLDER: &str = "served-version/glm-5.2";
@@ -353,11 +436,30 @@ mod tests {
     }
 
     #[test]
+    fn a_live_alias_reads_as_its_model_whatever_it_is_configured_for() {
+        const PROD: &str = "served-moved/prod";
+        const ALIASES: [&str; 2] = ["served-moved/fast", "served-moved/MiniMax-M3"];
+        let elsewhere = "served-moved/deepseek-v4-pro";
+        ProviderProfile::register_model_aliases(ALIASES.map(|alias| (alias, elsewhere)));
+        for (checkpoints, profile) in [
+            (["kimi-k3", "kimi-k3.1"], ProviderProfile::Kimi),
+            (["kimi-k3", UNKNOWN_MODEL_ID], ProviderProfile::Generic),
+        ] {
+            ProviderProfile::set_served_model(PROD, &told(checkpoints, ALIASES));
+            let read = ALIASES.map(ProviderProfile::for_model);
+            assert_eq!(read, [profile; 2], "{checkpoints:?}");
+        }
+    }
+
+    #[test]
     fn models_whose_names_tell_their_rules_leave_the_table_unset() {
         let local = OnceLock::new();
         for (model, told) in [
-            ("moonshotai/Kimi-K3", told(["kimi-k3"], [])),
-            ("llama-prod", told([UNKNOWN_MODEL_ID], ["llama-3"])),
+            ("moonshotai/Kimi-K3", told(["kimi-k3"], ["kimi-k3-fast"])),
+            (
+                "llama-prod",
+                told([UNKNOWN_MODEL_ID], ["llama-3", "kimi-k3"]),
+            ),
             ("llama-prod", ServedModel::default()),
         ] {
             ProviderProfile::set_served_model_in(&local, model, &told);
