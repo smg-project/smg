@@ -1169,7 +1169,7 @@
       "additionalProperties": false
     },
     "KvPressureParams": {
-      "description": "The KV limits of the affinity stages. Where the candidate `prefix-affinity`\nwould prefer for a request is past one, load decides that request;\n`warmup-slice` passes over such a candidate. The stage orders nothing\nitself. All `kv-pressure` entries of a profile write the same limits;\nlimits that are off (1 and above) count as the same.",
+      "description": "The KV limits of the affinity stages. Where a candidate that `prefix-affinity`\nwould prefer for a request is past one, load decides that request;\n`warmup-slice` passes over such a candidate. The stage orders nothing\nitself. All `kv-pressure` entries of a profile write the same limits;\nlimits that are off (1 and above) count as the same.",
       "type": "object",
       "properties": {
         "weight": {

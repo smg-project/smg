@@ -223,7 +223,7 @@ impl PrefixAffinityParams {
     }
 }
 
-/// The KV limits of the affinity stages. Where the candidate `prefix-affinity`
+/// The KV limits of the affinity stages. Where a candidate that `prefix-affinity`
 /// would prefer for a request is past one, load decides that request;
 /// `warmup-slice` passes over such a candidate. The stage orders nothing
 /// itself. All `kv-pressure` entries of a profile write the same limits;
