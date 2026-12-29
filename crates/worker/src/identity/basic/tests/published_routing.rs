@@ -20,7 +20,7 @@ const HOOK_MID_COUNT_MOVE: u8 = 10;
 const HOOK_AFTER_COUNT_MOVE: u8 = 11;
 const HOOK_AFTER_CLEAR: u8 = 12;
 
-struct StopOnDrop<'a>(&'a AtomicBool);
+pub(super) struct StopOnDrop<'a>(pub(super) &'a AtomicBool);
 impl Drop for StopOnDrop<'_> {
     fn drop(&mut self) {
         self.0.store(true, Ordering::Release);

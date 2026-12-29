@@ -128,9 +128,10 @@ pub(crate) fn selection_shed_with(model_id: &str, block: Option<&RefusalBlock>) 
 pub fn all_vetoed(candidates: &[Arc<dyn Worker>]) -> bool {
     let mut ready = candidates
         .iter()
-        .filter(|w| routable_but_for_veto(w.as_ref()))
+        .map(|w| live_routing_state(w.as_ref()))
+        .filter(|state| state.healthy && state.can_execute)
         .peekable();
-    ready.peek().is_some() && ready.all(|w| w.is_overloaded() || w.stall_reason().is_some())
+    ready.peek().is_some() && ready.all(|state| state.overloaded || state.stalled)
 }
 
 /// Whether `worker` is kept out of selection by the overload thresholds alone: over them, and
@@ -155,7 +156,9 @@ pub(crate) enum VetoRead {
 }
 
 pub(crate) fn live_routing_state(worker: &dyn Worker) -> RoutingState {
-    if let Some(basic) = worker.as_any().downcast_ref::<BasicWorker>() {
+    // Not `as_any`: a wrapper answers for itself, not for the worker in it.
+    let object: &dyn std::any::Any = worker;
+    if let Some(basic) = object.downcast_ref::<BasicWorker>() {
         return basic.live_routing_state();
     }
     if !(worker.is_healthy() && worker.circuit_breaker_can_execute()) {

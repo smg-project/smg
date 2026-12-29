@@ -181,7 +181,7 @@ impl StallReason {
 }
 
 const STALL_REASON_MASK: u8 = 0x7f;
-/// An uncommitted `Unreachable` in `stall`, set only inside `note_contact_failure` (under
+/// An uncommitted `Unreachable` in the stall byte, set only inside `note_contact_failure` (under
 /// `unreachable_since_ms` and `publish_lock`). `stall_reason()` masks it; a contact path tests it
 /// after moving the epoch, then waits on `liveness_lock` for that failure to commit or roll back.
 const STALL_PROVISIONAL_UNREACHABLE_BIT: u8 = 0x80;
@@ -970,13 +970,13 @@ pub struct WorkerRuntime {
     worker_routing_key_load: WorkerRoutingKeyLoad,
     revision: AtomicU64,
     drained_at: AtomicU64,
-    /// Serializes liveness's moves of `stall` and `engine_stalled`. Taken inside the load
+    /// Serializes liveness's moves of the veto and `engine_stalled`. Taken inside the load
     /// monitor's reports lock, the registry's mutation lock, and the collector's slot lock,
     /// outside `publish_lock` and `prefill`.
     liveness_lock: Mutex<()>,
     liveness_signalled: AtomicBool,
     /// Series table index plus one (0 = none yet), with `BREAKER_OPEN_BIT` when the breaker is open
-    /// and `STALE_BIT` when a retired instance marked it.
+    /// and `STALE_BIT` when a retired instance or a publish without a quiet moment marked it.
     published_state: AtomicU8,
     /// Held from the read of the facts to the last gauge write: racing publishes would otherwise
     /// leave two series at 1, or a stale code over a fresh one.
@@ -2492,15 +2492,16 @@ impl WorkerRuntime {
     }
 
     /// The facts, and what `allows` answered while they stood. A move in between asks once more, and
-    /// a second one answers `false`: a worker that does not hold still is out.
+    /// after a second one there is no answer: a worker that does not hold still is out.
     #[inline(always)]
-    pub(super) fn facts_with(self: &Arc<Self>, allows: impl Fn() -> bool) -> (Facts, bool) {
+    pub(super) fn facts_with(self: &Arc<Self>, allows: impl Fn() -> bool) -> (Facts, Option<bool>) {
         let (mut facts, mut allowed) = (self.facts(), allows());
-        if self.facts() != facts {
+        let mut stood = self.facts() == facts;
+        if !stood {
             (facts, allowed) = (self.facts(), allows());
-            allowed &= self.facts() == facts;
+            stood = self.facts() == facts;
         }
-        (facts, allowed)
+        (facts, stood.then_some(allowed))
     }
 
     /// Stores one fact and counts the move in one step; returns the byte before. A store that

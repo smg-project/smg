@@ -35,7 +35,7 @@ use smg_worker::{
         error::WorkerResult,
     },
     load::state::{one_rank_load, TestFeed},
-    runtime::{RoutingState, StallReason},
+    runtime::{ReadinessObserverGuard, RoutingState, StallReason, WorkerReadinessObserver},
     test_support::no_health_check,
 };
 use tracing_subscriber::Layer;
@@ -1818,9 +1818,8 @@ fn a_filtered_single_placement_steers_to_its_only_admitted_worker() {
 struct VetoLiftsAfterARead {
     worker: BasicWorker,
     reads_left: Mutex<usize>,
-    lift: fn(&BasicWorker),
-    /// Whether it stands for its worker where a caller asks for the kind.
-    as_basic: bool,
+    /// The status it answers with in place of its worker's.
+    own_status: Option<WorkerStatus>,
 }
 
 impl VetoLiftsAfterARead {
@@ -1838,10 +1837,7 @@ impl VetoLiftsAfterARead {
         Arc::new(Self {
             worker,
             reads_left: Mutex::new(reads),
-            lift: |worker| {
-                worker.set_overloaded(false);
-            },
-            as_basic: false,
+            own_status: None,
         })
     }
 
@@ -1852,7 +1848,7 @@ impl VetoLiftsAfterARead {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if *left == 1 {
-            (self.lift)(&self.worker);
+            self.worker.set_overloaded(false);
         }
         *left = left.saturating_sub(1);
         seen
@@ -1862,10 +1858,7 @@ impl VetoLiftsAfterARead {
 #[async_trait::async_trait]
 impl Worker for VetoLiftsAfterARead {
     fn as_any(&self) -> &dyn std::any::Any {
-        if self.as_basic {
-            return &self.worker;
-        }
-        self
+        &self.worker
     }
     fn url(&self) -> &str {
         self.worker.url()
@@ -1880,7 +1873,7 @@ impl Worker for VetoLiftsAfterARead {
         self.worker.connection_mode()
     }
     fn status(&self) -> WorkerStatus {
-        self.worker.status()
+        self.own_status.unwrap_or_else(|| self.worker.status())
     }
     fn set_status(&self, status: WorkerStatus) {
         self.worker.set_status(status);
@@ -1953,30 +1946,113 @@ impl Worker for VetoLiftsAfterARead {
     }
 }
 
-/// Which read is taken, not a race: asking the parts of this worker one by one would change it.
-#[test]
-fn the_live_read_asks_a_basic_worker_for_one_state_and_not_for_its_parts() {
-    let worker = BasicWorkerBuilder::new("http://w:1")
+/// Drains the worker, and then lifts the overload that kept it out, once it is told that the
+/// breaker went on trial: in the middle of the read that asked the breaker (#14808).
+#[derive(Debug)]
+struct DrainsAsTheBreakerIsAsked(Arc<BasicWorker>);
+
+impl WorkerReadinessObserver for DrainsAsTheBreakerIsAsked {
+    fn on_readiness_changed(&self) {
+        if self.0.status() == WorkerStatus::Ready {
+            self.0.set_status(WorkerStatus::Draining);
+            self.0.set_overloaded(false);
+        }
+    }
+}
+
+fn drains_as_its_breaker_is_asked(url: &str) -> (Arc<dyn Worker>, ReadinessObserverGuard) {
+    let worker = BasicWorkerBuilder::new(url)
         .model(ModelCard::new(MODEL))
+        .worker_type(WorkerType::Prefill)
+        .connection_mode(ConnectionMode::Grpc)
+        .runtime_type(RuntimeType::Vllm)
+        .health_config(no_health_check())
+        .circuit_breaker_config(CircuitBreakerConfig {
+            failure_threshold: 1,
+            timeout_duration: Duration::ZERO,
+            ..CircuitBreakerConfig::default()
+        })
         .build();
     worker.set_status(WorkerStatus::Ready);
-    assert!(worker.set_stall(Some(StallReason::Wedged)));
-    let pool: [Arc<dyn Worker>; 1] = [Arc::new(VetoLiftsAfterARead {
-        worker,
-        reads_left: Mutex::new(1),
-        lift: |worker| {
-            worker.set_status(WorkerStatus::Draining);
-            assert!(worker.set_stall(None));
-        },
-        as_basic: true,
-    })];
+    worker.set_overloaded(true);
+    worker.record_circuit_breaker_outcome(false);
+    let worker = Arc::new(worker);
+    let runtime = worker.runtime_state().expect("a basic worker has one");
+    let observer = Arc::new(DrainsAsTheBreakerIsAsked(Arc::clone(&worker)));
+    (worker, runtime.register_readiness_observer(observer))
+}
+
+fn pairs_among(prefill: [Arc<dyn Worker>; 2], policies: &PolicyRegistry) -> PdPairIndex {
+    let decode = pd_worker("grpc://d:1", WorkerType::Decode, None);
+    decode.set_status(WorkerStatus::Ready);
+    let decode: [Arc<dyn Worker>; 1] = [Arc::new(decode)];
+    let mode = policies.pd_pairing_mode();
+    PdPairIndex::build(prefill.into(), decode.into(), PdWire::Grpc, mode)
+}
+
+fn prefill_over_vetoes(pairs: &PdPairIndex) -> Option<String> {
+    let inputs = PlacementInputs::default();
+    let registry = WorkerRegistry::new();
+    let pool = &pairs.prefill;
+    let pair = relaxed_pair(&registry, MODEL, pairs, None, None, &inputs, pool)?;
+    Some(pair.ok()?.prefill.url().to_owned())
+}
+
+#[test]
+fn a_veto_miss_takes_no_worker_that_is_out_at_every_moment() {
+    for read in [overload::VetoRead::Published, overload::VetoRead::Live] {
+        let (worker, _told) = drains_as_its_breaker_is_asked("grpc://p:1");
+        let pool = [worker];
+        let outcome =
+            overload::evaluate_veto_miss(&pool, MODEL, STAGE_SELECTION, false, false, false, read);
+        assert!(
+            matches!(outcome, overload::VetoOutcome::Unavailable),
+            "{outcome:?}"
+        );
+        assert_eq!(pool[0].status(), WorkerStatus::Draining, "it was raced");
+    }
+}
+
+/// Read by its parts, the first prefill is ready and has no veto, so the second would not serve.
+#[test]
+fn a_worker_that_is_out_at_every_moment_does_not_keep_a_pair_from_going_over_vetoes() {
+    let policies = PolicyRegistry::new(PolicyConfig::RoundRobin);
+    let (drains, _told) = drains_as_its_breaker_is_asked("grpc://p:1");
+    let wedged = pd_worker("grpc://p:2", WorkerType::Prefill, None);
+    wedged.set_status(WorkerStatus::Ready);
+    wedged.set_stall(Some(StallReason::Wedged));
+    let pairs = pairs_among([Arc::clone(&drains), Arc::new(wedged)], &policies);
+    let taken = prefill_over_vetoes(&pairs);
+    assert_eq!(drains.status(), WorkerStatus::Draining, "it was raced");
+    assert_eq!(taken.as_deref(), Some("grpc://p:2"));
+}
+
+#[test]
+fn a_wrapper_that_drains_is_not_taken_for_the_ready_worker_in_it() {
+    let policies = PolicyRegistry::new(PolicyConfig::RoundRobin);
+    let overloaded = |url: &str, own_status| {
+        let worker = pd_worker(url, WorkerType::Prefill, None);
+        worker.set_status(WorkerStatus::Ready);
+        worker.set_overloaded(true);
+        VetoLiftsAfterARead {
+            worker,
+            reads_left: Mutex::new(0),
+            own_status,
+        }
+    };
+    let drains: Arc<dyn Worker> = Arc::new(overloaded("grpc://p:1", Some(WorkerStatus::Draining)));
+    let busier: Arc<dyn Worker> = Arc::new(overloaded("grpc://p:2", None));
+    busier.increment_load();
     let live = overload::VetoRead::Live;
+    let alone = [Arc::clone(&drains)];
     let outcome =
-        overload::evaluate_veto_miss(&pool, MODEL, STAGE_SELECTION, false, false, false, live);
+        overload::evaluate_veto_miss(&alone, MODEL, STAGE_SELECTION, false, false, false, live);
     assert!(
-        matches!(outcome, overload::VetoOutcome::Steered(_)),
+        matches!(outcome, overload::VetoOutcome::Unavailable),
         "{outcome:?}"
     );
+    let pairs = pairs_among([drains, busier], &policies);
+    assert_eq!(prefill_over_vetoes(&pairs).as_deref(), Some("grpc://p:2"));
 }
 
 #[test]
@@ -3012,10 +3088,7 @@ fn early_role_logs_use_snapshot_lengths_and_the_shared_throttle() {
             let tracked = Arc::new(VetoLiftsAfterARead {
                 worker,
                 reads_left: Mutex::new(0),
-                lift: |worker| {
-                    worker.set_overloaded(false);
-                },
-                as_basic: false,
+                own_status: None,
             });
             registry.register(tracked.clone()).expect("prefill");
             workers.push(tracked);

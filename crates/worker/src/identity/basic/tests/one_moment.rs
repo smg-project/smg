@@ -6,8 +6,11 @@ use std::{
     sync::atomic::AtomicUsize,
 };
 
-use super::*;
-use crate::runtime::{tests::PROVISIONAL_STALL_HOOK, RoutingState, AVAILABLE_CODE, SUMMARY_HOOK};
+use super::{published_routing::StopOnDrop, *};
+use crate::runtime::{
+    tests::PROVISIONAL_STALL_HOOK, PublishedRouting, RoutingState, AVAILABLE_CODE, STALE_BIT,
+    SUMMARY_HOOK,
+};
 
 const FACTS_READ: u8 = 18;
 const BREAKER_ASKED: u8 = 19;
@@ -241,6 +244,41 @@ fn a_publish_that_is_raced_tells_no_available_worker() {
     }
 }
 
+#[test]
+fn a_publish_that_finds_no_quiet_moment_is_stale_and_names_no_open_breaker() {
+    let recorder = PrometheusBuilder::new().build_recorder();
+    let handle = recorder.handle();
+    let _recorded = metrics::set_default_local_recorder(&recorder);
+    let worker = ready(NEVER);
+    WEDGED.0(&worker);
+    let rt = worker.runtime.load_full();
+    let wedged = rt.published_state();
+    // One move in each of the publish's two rounds. The breaker is closed throughout.
+    let moves: [(u8, Change); 3] = [
+        (FACTS_READ, |w| assert!(w.runtime.load().set_stall(None))),
+        (FACTS_READ, |_| {}),
+        (FACTS_READ, |w| {
+            assert!(w.runtime.load().set_overloaded(true));
+        }),
+    ];
+    let script = Script {
+        in_publish: true,
+        ..script(&worker, 1, &moves)
+    };
+    let (available, ran, _) = raced(script, |w| {
+        w.publish_state();
+        w.published_available()
+    });
+    assert_eq!((available, ran), (false, 3));
+    assert_eq!(rt.published_state(), wedged | STALE_BIT);
+    let rendered = handle.render();
+    assert!(!rendered.contains("circuit_open"), "{rendered}");
+
+    let state = worker.routing_state();
+    assert!(state.overloaded && state.can_execute, "{state:?}");
+    assert_eq!(rt.published_routing(), PublishedRouting::Overloaded);
+}
+
 /// A failed contact that a newer contact takes back. No read may see it, before, amid or after.
 fn failure_taken_back(worker: &BasicWorker) {
     let rt = worker.runtime.load_full();
@@ -338,6 +376,8 @@ fn threads_that_read_a_worker_out_for_changing_reasons_never_let_it_in() {
         let let_in = READS.map(|_| AtomicUsize::new(0));
         let published = AtomicUsize::new(0);
         thread::scope(|scope| {
+            // Also when a change of the worker fails its assertion: the threads end and it shows.
+            let _stop = StopOnDrop(&stop);
             for _ in 0..3 {
                 scope.spawn(|| {
                     SUMMARY_HOOK.set(Some(pause));
@@ -366,7 +406,6 @@ fn threads_that_read_a_worker_out_for_changing_reasons_never_let_it_in() {
                 reasons[(turn + 1) % 3].0(&worker);
                 reasons[turn % 3].1(&worker);
             }
-            stop.store(true, Ordering::Relaxed);
         });
         let let_in = let_in.map(AtomicUsize::into_inner);
         let told = (let_in, published.into_inner());

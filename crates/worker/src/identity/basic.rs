@@ -1416,7 +1416,7 @@ impl BasicWorker {
         let (facts, can_execute) = rt.facts_with(|| asks() && self.breaker_allows(rt));
         RoutingState {
             healthy: facts.status() == WorkerStatus::Ready,
-            can_execute,
+            can_execute: can_execute == Some(true),
             load: rt.load(),
             processed: rt.processed_requests(),
             overloaded: facts.overloaded(),
@@ -1441,17 +1441,19 @@ impl BasicWorker {
     }
 
     fn publish_state_locked(&self, rt: &Arc<WorkerRuntime>, forget_previous: bool) -> bool {
+        let stale = |p: u8| (p & STALE_BIT == 0).then_some(p | STALE_BIT);
         if self.superseded.load(Ordering::Acquire) {
-            return rt
-                .update_published_state_raw(|p| (p & STALE_BIT == 0).then_some(p | STALE_BIT), None)
-                .1;
+            return rt.update_published_state_raw(stale, None).1;
         }
         if forget_previous {
             let _ = rt.update_published_state_raw(|p| (p != 0).then_some(0), None);
         }
         // An `available` code answers a read alone, so it too must be of one moment.
         let closed = || self.circuit_breaker.load().peek_state() != CircuitState::Open;
-        let (facts, closed) = rt.facts_with(closed);
+        let (facts, Some(closed)) = rt.facts_with(closed) else {
+            // The writer that moved them publishes next, or the next read does.
+            return rt.update_published_state_raw(stale, None).1;
+        };
         let (status, stall, circuit_open) = (facts.status(), facts.stall(), !closed);
         let index = routing_state_series(status, facts.overloaded(), stall, circuit_open);
         let series = index as u8 + 1;
