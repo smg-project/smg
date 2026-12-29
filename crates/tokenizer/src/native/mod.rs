@@ -422,6 +422,7 @@ struct Walks {
     chain_block_words: usize,
     chain_block_non_words: usize,
     chain_as_words: usize,
+    chain_as_ascii: usize,
     chain_as_non_words: usize,
     folded_compares: [usize; Walks::COUNT],
 }
@@ -454,6 +455,7 @@ impl Walks {
         chain_block_words: 0,
         chain_block_non_words: 0,
         chain_as_words: 0,
+        chain_as_ascii: 0,
         chain_as_non_words: 0,
         folded_compares: [0; Self::COUNT],
     };
@@ -509,10 +511,13 @@ impl Walks {
         });
     }
 
-    fn count_chain_as(words: bool) {
+    fn count_chain_as(words: bool, ascii: bool) {
         Self::update(|walks| {
             if words {
                 walks.chain_as_words += 1;
+                if ascii {
+                    walks.chain_as_ascii += 1;
+                }
             } else {
                 walks.chain_as_non_words += 1;
             }
@@ -3904,6 +3909,7 @@ impl NativeEncoder {
                     chain.pieces_other(
                         text,
                         words,
+                        cache.unit_ascii,
                         #[inline(always)]
                         move |start, end| {
                             if let Err(declined) = self.tokenize_piece_in_place_split(

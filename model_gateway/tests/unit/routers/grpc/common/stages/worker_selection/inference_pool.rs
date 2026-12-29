@@ -15,9 +15,9 @@ use super::{
     *,
 };
 use crate::{
-    config::types::PolicyConfig,
     middleware::TenantRequestMeta,
     routers::{
+        common::placement::tests::placing,
         error::extract_error_code_from_response,
         grpc::backend_client::BasicWorkerBuilder,
         inference_pool::{InferencePoolScope, PoolTlsContext},
@@ -97,7 +97,7 @@ async fn regular_grpc_selection_restricts_to_scoped_inference_pool_and_fails_clo
 #[tokio::test]
 async fn grpc_pd_and_epd_modes_reject_inference_pool_scope_with_503() {
     let registry = Arc::new(WorkerRegistry::new());
-    let policies = Arc::new(PolicyRegistry::new(PolicyConfig::RoundRobin));
+    let policies = Arc::new(placing("round_robin"));
     let scope = Arc::new(InferencePoolScope::new(
         InferencePoolKey::new("ml", "pool-a").unwrap(),
         None,
