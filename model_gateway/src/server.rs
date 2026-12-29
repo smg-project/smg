@@ -4297,8 +4297,10 @@ mod tests {
             let source = source.to_str().unwrap();
             let config = ServerConfig::minimal(RouterConfig {
                 model_path: Some(source.to_owned()),
+                enable_igw: true,
                 ..RouterConfig::default()
             });
+            ConfigValidator::validate(&config.router_config).unwrap();
             let context = AppContext::from_config(config.router_config.clone(), 10, None, None);
             let context = Arc::new(context.await.unwrap());
             start_workflow_engines(&context, &config).await.unwrap();
