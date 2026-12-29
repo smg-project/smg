@@ -760,15 +760,25 @@ pub(crate) fn ensure_selection_supports_media_refs(
         return Ok(());
     }
     let taken = |scheme: &str| stated.clone().all(|stated| stated.takes(scheme));
-    // The client names the schemes, as many as it likes: none is kept, and the first refusal ends it.
+    // A scheme is asked for once, and only a taken one is kept: a request can send more schemes than
+    // the workers state, and an encoder stands in the list once for each of its images.
+    let mut passed: Vec<String> = Vec::new();
     let mut schemes = plan.parts().iter().filter_map(part_scheme);
-    let Some(scheme) = schemes.find(|scheme| !taken(scheme)) else {
-        return Ok(());
+    let refused = loop {
+        match schemes.next() {
+            None => return Ok(()),
+            Some(scheme) if passed.contains(&scheme) => {}
+            Some(scheme) if taken(&scheme) => passed.push(scheme),
+            Some(scheme) => break scheme,
+        }
     };
     let mut accepted: BTreeSet<_> = stated.clone().flat_map(MediaRefSchemes::stated).collect();
     accepted.retain(|scheme| taken(scheme));
     let accepted = Vec::from_iter(accepted).join(",");
-    Err(MmRefsError::SchemeNotAccepted { scheme, accepted })
+    Err(MmRefsError::SchemeNotAccepted {
+        scheme: refused,
+        accepted,
+    })
 }
 
 fn part_scheme(part: &MediaContentPart) -> Option<String> {

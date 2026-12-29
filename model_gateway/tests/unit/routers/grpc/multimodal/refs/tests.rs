@@ -1,9 +1,12 @@
-use std::sync::Arc;
+use std::sync::{
+    atomic::{AtomicUsize, Ordering},
+    Arc,
+};
 
 use openai_protocol::model_card::ModelCard;
 use smg_worker::{
     identity::basic::{ConnectionMode, WorkerType, NIXL_CONNECTOR},
-    test_support::no_health_check,
+    test_support::{counting_url_and_metadata_reads, no_health_check},
 };
 
 use super::*;
@@ -2795,6 +2798,33 @@ fn a_refusal_names_the_first_refused_scheme_and_what_every_worker_sent_the_url_f
     ] {
         assert_eq!(refusal(schemes, urls), expected, "{schemes:?} for {urls:?}");
     }
+}
+
+#[test]
+fn the_reads_of_an_encoder_with_every_image_grow_as_the_images_do() {
+    let reads_for = |images: usize| {
+        let reads = Arc::new(AtomicUsize::new(0));
+        let encoder = fetching("grpc://127.0.0.1:9623", "http,https");
+        let encoder = counting_url_and_metadata_reads(encoder, Arc::default(), Arc::clone(&reads));
+        let assigned = (0..images).map(|item_index| EncodeWorkerAssignment {
+            item_index,
+            worker: Arc::clone(&encoder),
+        });
+        let selection = WorkerSelection::Disaggregated {
+            encode_assignments: Some(assigned.collect()),
+            prefill: fetching("grpc://127.0.0.1:9624", "https"),
+            decode: fetching("grpc://127.0.0.1:9625", "https").into(),
+            runtime_type: RuntimeType::Vllm,
+        };
+        let url = |at: usize| ["https://a/1.png", "http://a/1.png"][at % 2];
+        let plan = plan((0..images).map(|at| image_url(url(at))).collect());
+        let answer =
+            ensure_selection_supports_media_refs(&selection, &plan, PipelinePin::Any, false);
+        assert_eq!(answer, Ok(()));
+        reads.load(Ordering::Relaxed)
+    };
+    let grown = |from: usize| reads_for(2 * from) - reads_for(from);
+    assert_eq!(grown(64), 8 * grown(8));
 }
 
 #[cfg(all(
