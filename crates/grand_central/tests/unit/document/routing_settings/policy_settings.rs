@@ -100,7 +100,7 @@ fn a_cache_aware_setting_lands_in_the_stage_that_reads_it() {
             overlap_decay: 0.5,
             selection_temperature: 0.05,
             cache_index: IndexKind::Hash,
-            cache_ttl_secs: 300,
+            cache_ttl_secs: Some(300),
             cache_boundaries: vec![512, 2048],
             selection_policy: None,
             selection_accounting_ttl_ms: 200,
@@ -296,7 +296,7 @@ fn a_hash_index_the_configuration_never_sweeps_keeps_its_size() {
         document.index.get("*"),
         Some(&IndexSpec {
             kind: IndexKind::Hash,
-            ttl_s: 180,
+            ttl_s: None,
             max_size: 67_108_864,
             sweep_s: u32::MAX,
             peer_reads: None,
@@ -337,6 +337,6 @@ fn an_index_the_configuration_never_sweeps_is_never_trimmed() {
     };
     assert_eq!(
         refusal(&sides).1,
-        r#"["tree",180,67108864,0] and ["tree",180,67108864,60]"#
+        r#"["tree",null,67108864,0] and ["tree",null,67108864,60]"#
     );
 }

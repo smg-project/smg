@@ -325,7 +325,7 @@ fn a_profile_that_reads_no_sent_prefix_is_lent_no_map() {
     document.view.boundaries = vec![BLOCK];
     let index = IndexSpec {
         kind: IndexKind::Hash,
-        ttl_s: 60,
+        ttl_s: Some(60),
         ..IndexSpec::default()
     };
     document.index.insert("*".into(), index);

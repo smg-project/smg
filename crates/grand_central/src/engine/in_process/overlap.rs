@@ -1406,7 +1406,7 @@ impl Table {
             table.placed = Some(Placed {
                 map,
                 boundaries: spec.boundaries().iter().map(tokens).collect(),
-                ttl: Duration::from_secs(u64::from(settings.ttl_s)),
+                ttl: Duration::from_secs(u64::from(settings.ttl_seconds())),
             });
             table.by_address = kept.by_address(workers);
         }
