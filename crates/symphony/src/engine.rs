@@ -21,7 +21,6 @@ use crate::{
     markers::{Piece, Scanned, Scanner},
     parser::{ParseError, Parser},
     pythonic,
-    quoted::MARK,
     shape::{self, Values},
     tagged,
     tokens::Ledger,
@@ -1649,10 +1648,7 @@ impl Engine {
                     self.given_ids.insert(id.clone());
                 }
                 self.calls += 1;
-                if !self.declared.tools().is_empty()
-                    && !self.declares(name)
-                    && !(name.contains(MARK) && self.declares(&name.replace(MARK, "")))
-                {
+                if !self.declared.tools().is_empty() && !self.declares(name) {
                     let unknown = Event::Malformed {
                         text: self.tokens.text(""),
                         why: MalformedReason::UnknownTool,

@@ -8,7 +8,6 @@ use serde_json::Value;
 
 use crate::{
     json::{PartialJson, Prefix},
-    quoted::MARK,
     tagged::assembler::push_escaped,
 };
 
@@ -558,7 +557,6 @@ impl Literal<'_> {
             }
         }
         self.at += 1;
-        self.out.push('"');
         let mut value = String::new();
         loop {
             let rest = &self.text[self.at..];
@@ -618,15 +616,7 @@ impl Literal<'_> {
                         self.at += 6;
                         code = 0x10000 + ((code - 0xd800) << 10) + (low - 0xdc00);
                     }
-                    let c = char::from_u32(code)?;
-                    if c == MARK {
-                        // It stays escaped, or `Quoted` would take it for a mark of its own.
-                        push_escaped(&mut self.out, &value);
-                        value.clear();
-                        self.out.push_str("\\ufdd0");
-                    } else {
-                        value.push(c);
-                    }
+                    value.push(char::from_u32(code)?);
                 }
                 '\\' | '\'' | '"' => value.push(escaped),
                 '/' if self.double_quoted == DoubleQuoted::JsonSlash && quote == b'"' => {
@@ -648,8 +638,7 @@ impl Literal<'_> {
                 }
             }
         }
-        push_escaped(&mut self.out, &value);
-        self.out.push('"');
+        self.out.push_str(&string(&value));
         Some(())
     }
 

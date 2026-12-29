@@ -3127,15 +3127,3 @@ fn the_lifecycle_is_one_prompt_then_deltas_then_one_end() {
             .expect("a delta first is fine: the prompt is optional");
     }
 }
-
-#[test]
-fn a_character_an_argument_escapes_stays_beside_a_tag_it_quotes() {
-    // The escaped character is the one a quoted tag is marked with.
-    let call = "<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"f\">\n\
-                <｜DSML｜ parameter name=\"x\" string=\"false\">['\"a\\uFDD0b', '</think>']\
-                </｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>";
-    let said = said_by_token(call, |at| at != 7).expect("read");
-    let arguments: serde_json::Value = serde_json::from_str(&said.arguments[0].1).expect("JSON");
-    let value = serde_json::json!(["\"a\u{FDD0}b", "</think>"]);
-    assert_eq!(arguments, serde_json::json!({ "x": value }));
-}

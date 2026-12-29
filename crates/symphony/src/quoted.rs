@@ -6,8 +6,8 @@ use std::{borrow::Cow, ops::Range};
 
 use crate::{engine::event_text, event::Event};
 
-/// A Unicode noncharacter, for a program's own use; one the model writes unescaped is lost.
-pub(crate) const MARK: char = '\u{FDD0}';
+/// A Unicode noncharacter, for a program's own use; one the model writes itself is lost.
+const MARK: char = '\u{FDD0}';
 
 #[derive(Clone, Debug, Default)]
 pub struct Quoted {
