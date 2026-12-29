@@ -130,4 +130,8 @@ impl Room for LoadLimits {
         let list = self.put_out_list()?;
         list.take_owed().then_some(self)
     }
+
+    fn limits(&self) -> Option<&LoadLimits> {
+        Some(self)
+    }
 }

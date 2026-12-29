@@ -175,6 +175,42 @@ fn a_ticket_filed_so_tells_its_room_of_its_turns_take_up() {
 }
 
 #[test]
+fn a_first_ticket_kept_from_its_look_by_a_starved_one_looks_once_that_one_left() {
+    let entry = BandTerms {
+        bands: (-100, -100),
+        queue_timeout_ms: 10_000,
+        starvation_threshold_ms: 500,
+        queue_size: 8,
+        queue_order: QueueOrder::Fifo,
+        limit_percent: 100,
+    };
+    let spec = full(BandEntries::of([entry]));
+    let (tickets, now) = (Tickets::default(), Instant::now());
+    let low = held(tickets.admit(&asked(-100, 1), spec.pool(), &spec, now));
+    let starved = now + Duration::from_millis(500);
+    sought(&tickets, &asked(-10, 2), &spec, starved);
+    tickets.woken(&spec, starved);
+    assert!(seekers(&spec).is_empty(), "the low ticket is starved");
+    assert!(tickets.give_up(low, &spec, starved));
+    tickets.woken(&spec, starved);
+    assert_eq!(seekers(&spec), [-10]);
+}
+
+#[test]
+fn a_first_ticket_that_found_no_lower_request_at_its_filing_looks_once_one_is_listed() {
+    let spec = full(BandEntries::NONE);
+    let (tickets, now) = (Tickets::default(), Instant::now());
+    spec.pool().sought.set((false, false));
+    sought(&tickets, &asked(-10, 1), &spec, now);
+    tickets.woken(&spec, now);
+    assert!(seekers(&spec).is_empty(), "no lower request is listed");
+    spec.pool().sought.set((false, true));
+    tickets.woken(&spec, now);
+    tickets.woken(&spec, now);
+    assert_eq!(seekers(&spec), [-10]);
+}
+
+#[test]
 fn a_starved_turn_tells_the_room_nothing() {
     let entry = BandTerms {
         bands: (-100, -100),
@@ -210,8 +246,8 @@ fn a_turn_taken_up_with_nothing_booked_tells_the_room_nothing() {
 }
 
 #[test]
-fn starved_ahead_and_fits_behind_promotions_keep_next_waiter_unarmed() {
-    // starved_ahead promotes a non-starved waiter behind a starved head without arming it.
+fn a_waiter_promoted_by_starved_ahead_or_fits_behind_looks_once() {
+    // starved_ahead promotes a non-starved waiter behind a starved head.
     let entries = BandEntries::of([
         BandTerms {
             bands: (-10, -1),
@@ -250,13 +286,10 @@ fn starved_ahead_and_fits_behind_promotions_keep_next_waiter_unarmed() {
     let _h3 = held(tickets.admit(&asked(-5, 3), spec.pool(), &spec, starved));
     spec.pool().free.set(0);
     tickets.wake_deferred_orders(&spec, starved);
-    assert_eq!(
-        seekers(&spec),
-        [-5],
-        "starved_ahead promotion must leave the promoted waiter unarmed"
-    );
+    tickets.woken(&spec, starved);
+    assert_eq!(seekers(&spec), [-5, -5], "the promoted waiter looks once");
 
-    // fits_behind (first-fit) promotes a lower-band waiter via defer_order without arming it.
+    // fits_behind (first-fit) promotes a lower-band waiter via defer_order.
     let ff_entries = BandEntries::of([
         BandTerms {
             bands: (-5, -1),
@@ -314,15 +347,16 @@ fn starved_ahead_and_fits_behind_promotions_keep_next_waiter_unarmed() {
     );
     ff_spec.pool().free.set(0);
     tickets_ff.wake_deferred_orders(&ff_spec, now);
+    tickets_ff.woken(&ff_spec, now);
     assert_eq!(
         seekers(&ff_spec),
-        [-1],
-        "fits_behind promotion must leave the promoted waiter unarmed"
+        [-1, -8],
+        "the promoted waiter looks once"
     );
 }
 
 #[test]
-fn higher_band_cancel_leaves_lower_waiter_unarmed() {
+fn a_lower_waiter_looks_once_after_a_higher_heads_cancel() {
     let entries = BandEntries::of([
         BandTerms {
             bands: (-5, -1),
@@ -361,11 +395,8 @@ fn higher_band_cancel_leaves_lower_waiter_unarmed() {
     assert_eq!(seekers(&spec), [-1]);
 
     assert!(tickets.give_up(hi, &spec, now));
-    assert_eq!(
-        seekers(&spec),
-        [-1],
-        "canceling a higher-band head must leave the lower-band waiter unarmed"
-    );
+    tickets.woken(&spec, now);
+    assert_eq!(seekers(&spec), [-1, -8]);
 }
 
 #[test]

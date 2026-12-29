@@ -4285,6 +4285,159 @@ async fn canceling_or_expiring_head_leaves_promoted_waiter_unarmed_for_pending_v
 }
 
 #[tokio::test]
+async fn a_waiter_puts_a_request_out_when_a_head_that_put_nobody_out_leaves() {
+    use crate::engine::in_process::tickets::Waited;
+
+    let queues = json!([
+        { "priority": -1, "size": 8, "timeout_ms": 1000 },
+        { "priority": -5, "size": 8, "timeout_ms": 60_000, "can_preempt": true },
+        { "priority": -11, "size": 8, "timeout_ms": 60_000, "preemptible": "before_first_byte" },
+    ]);
+    for leaves in ["cancel", "timeout", "another worker"] {
+        let document = holding(stock("round_robin"), 1, one_per_worker(), 8);
+        let engine = hosted(&queued(document, queues.clone()));
+        let members = PublishedList::new(pool(3));
+        let [(mut v0, w0), (mut v1, w1)] = two_listed(engine, &members);
+        let mut other = single_on(engine, &members, 2, -5, None).expect("room on w2");
+        v0.sent(Side::Single);
+        v1.sent(Side::Single);
+        other.sent(Side::Single);
+        let ask = |band| request(band, 0, None, WorkerLists::Single(members.lent()));
+        let Err(Unplaced::Held(head)) = engine.place(&ask(-1)) else {
+            panic!("the head must wait");
+        };
+        let Err(Unplaced::Held(next)) = engine.place(&ask(-5)) else {
+            panic!("the next must wait");
+        };
+        assert!(put_out(&w0).is_none(), "the head has no right");
+        assert!(put_out(&w1).is_none(), "the next waits behind it");
+
+        let doc = engine.in_force();
+        let mut other = Some(other);
+        match leaves {
+            "cancel" => assert!(engine.tickets.give_up(head.id, &*doc, Instant::now())),
+            "timeout" => {
+                let at = Instant::now() + Duration::from_secs(2);
+                let waited = engine.tickets.waited(head.id, &*doc, at);
+                assert!(matches!(waited, Waited::Hint(_)));
+            }
+            _ => {
+                other.take();
+                assert_eq!(engine.turn(head).await, Turn::Now);
+            }
+        }
+        // A new list holds a promoted look for its first second.
+        engine.sweep(Instant::now() + Duration::from_secs(2));
+        assert!(
+            put_out(&w1).is_some(),
+            "{leaves}: the next puts victim 1 out"
+        );
+        assert!(put_out(&w0).is_none(), "{leaves}: one request for one");
+        drop((v1, w1));
+        assert_eq!(engine.turn(next).await, Turn::Now, "{leaves}");
+        assert_eq!(counted_out(engine), Some(1), "{leaves}");
+        drop((v0, w0, other));
+    }
+}
+
+#[tokio::test]
+async fn a_waiter_puts_a_request_out_where_the_look_ahead_of_it_found_nobody() {
+    let load_limits =
+        json!({ "single": [{ "limit": 100, "metrics": [{ "name": "sent.tokens" }] }] });
+    let queues = json!([
+        {
+            "priority": -1, "size": 8, "timeout_ms": 10_000, "order": "first-fit",
+            "can_preempt": true,
+        },
+        { "priority": -11, "size": 8, "timeout_ms": 10_000, "preemptible": "before_first_byte" },
+    ]);
+    let document = holding(stock("round_robin"), 1, load_limits, 8);
+    let engine = hosted(&queued(document, queues));
+    let members = PublishedList::new(pool(1));
+    let ids = [7_u32; 100];
+    let place = |priority: i32, tokens: usize| {
+        let prompt = Prompt {
+            tokens: Some(&ids[..tokens]),
+            ..Prompt::NONE
+        };
+        let lists = WorkerLists::Single(members.lent());
+        let ask = PlaceRequest {
+            prompt,
+            ..request(priority, 0, None, lists)
+        };
+        engine.place(&ask).map(Placement::kept)
+    };
+    let mut stays = place(-5, 60).expect("room");
+    stays.sent(Side::Single);
+    let (victim, wait) = engine.preemptible(|| place(-100, 40));
+    let (mut victim, wait) = (victim.expect("room"), wait.expect("listed"));
+    victim.sent(Side::Single);
+
+    let Err(Unplaced::Held(large)) = place(-5, 90) else {
+        panic!("the large request must wait");
+    };
+    let Err(Unplaced::Held(small)) = place(-5, 30) else {
+        panic!("the small request must wait");
+    };
+    assert!(put_out(&wait).is_none(), "its end leaves 40 tokens for 90");
+
+    let doc = engine.in_force();
+    let later = Instant::now() + Duration::from_secs(1);
+    assert!(engine.tickets.give_up(large.id, &*doc, later));
+    assert!(put_out(&wait).is_some(), "its end leaves 40 tokens for 30");
+    drop((victim, wait));
+    assert_eq!(engine.turn(small).await, Turn::Now);
+    drop(stays);
+}
+
+/// The first head puts victim 2 out and gives up, so that room is on its way to the waiter. A
+/// higher request puts victim 1 out and takes whichever room comes first.
+#[tokio::test]
+async fn a_waiter_whose_room_is_on_its_way_puts_nobody_out_behind_a_higher_heads_turn() {
+    let queues = json!([
+        { "priority": -1, "size": 8, "timeout_ms": 10_000, "can_preempt": true },
+        { "priority": -5, "size": 8, "timeout_ms": 10_000, "can_preempt": true },
+        { "priority": -11, "size": 8, "timeout_ms": 10_000, "preemptible": "before_first_byte" },
+    ]);
+    for (first, second) in [(2, 1), (1, 2)] {
+        let document = holding(stock("round_robin"), 1, one_per_worker(), 8);
+        let engine = hosted(&queued(document, queues.clone()));
+        let members = PublishedList::new(pool(3));
+        let mut victims = [0, 1, 2].map(|at| {
+            let (placed, wait) = engine.preemptible(|| single_on(engine, &members, at, -100, None));
+            let mut placed = placed.expect("room");
+            placed.sent(Side::Single);
+            (Some(placed), wait.expect("listed"))
+        });
+        let ask = |band| request(band, 0, None, WorkerLists::Single(members.lent()));
+        let Err(Unplaced::Held(gone)) = engine.place(&ask(-5)) else {
+            panic!("the first head must wait");
+        };
+        let Err(Unplaced::Held(waiter)) = engine.place(&ask(-5)) else {
+            panic!("the waiter must wait");
+        };
+        assert!(put_out(&victims[2].1).is_some());
+        let doc = engine.in_force();
+        assert!(engine.tickets.give_up(gone.id, &*doc, Instant::now()));
+        let Err(Unplaced::Held(higher)) = engine.place(&ask(-1)) else {
+            panic!("the higher request must wait");
+        };
+        assert!(put_out(&victims[1].1).is_some());
+
+        victims[first].0.take();
+        assert_eq!(engine.turn(higher).await, Turn::Now);
+        assert!(
+            put_out(&victims[0].1).is_none(),
+            "victim {first} ends first: the other room is on its way to the waiter"
+        );
+        victims[second].0.take();
+        assert_eq!(engine.turn(waiter).await, Turn::Now);
+        assert_eq!(counted_out(engine), Some(2), "two waiters, two put out");
+        drop(victims);
+    }
+}
+
+#[tokio::test]
 async fn ineligible_promoted_tickets_are_never_armed_by_handed_room() {
     use crate::engine::in_process::tickets::{Admitted, Asked as TicketAsked};
 

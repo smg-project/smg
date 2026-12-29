@@ -106,9 +106,12 @@ impl LoadLimits {
 
     /// Says whether a ticket of the admission waits for the model: the
     /// word a request of a held band reads first ([`Self::open`]).
+    /// A room still owed when an order starts to wait went to a request that took no ticket.
     pub(crate) fn waits(&self, any: bool) {
         if any {
-            self.latch.fetch_or(WAITS, SeqCst);
+            if self.latch.fetch_or(WAITS, SeqCst) & WAITS == 0 {
+                self.put_out_list().inspect(|list| list.forgive());
+            }
         } else {
             self.latch.fetch_and(!WAITS, SeqCst);
         }

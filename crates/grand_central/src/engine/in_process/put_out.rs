@@ -443,6 +443,7 @@ impl Loaded<'_, '_> {
                     return;
                 }
                 tickets.tries.put_out();
+                list.expects();
                 if let Some(by) = listed.named_by() {
                     room.count_put_out(listed.band(), by);
                 }

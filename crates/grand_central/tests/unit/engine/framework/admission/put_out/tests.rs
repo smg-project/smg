@@ -388,6 +388,20 @@ fn a_room_that_is_owed_is_taken_once_and_forgiven_whole() {
     assert!(!list.take_owed(), "no ticket waits: nothing is owed more");
 }
 
+#[test]
+fn a_forgiven_room_comes_no_more_and_one_on_its_way_still_does() {
+    let (list, now) = (list(), Instant::now());
+    list.expects();
+    list.expects();
+    list.owe();
+    list.forgive();
+    assert!(list.comes(now), "one of the two is not owed yet");
+    list.handed();
+    assert!(!list.comes(now));
+    list.handed();
+    assert!(!list.comes(now), "the count stops at zero");
+}
+
 #[cfg(feature = "controller")]
 #[test]
 fn a_lease_that_one_arrival_named_is_put_out_by_no_other() {

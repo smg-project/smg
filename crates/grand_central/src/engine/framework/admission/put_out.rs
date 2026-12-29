@@ -12,7 +12,7 @@ use std::{
         Arc, OnceLock, Weak,
     },
     task::{Context, Poll, Waker},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use parking_lot::{Mutex, MutexGuard};
@@ -35,6 +35,9 @@ const CLASSES: usize = BandEntries::MOST;
 pub(crate) const REACH: usize = 32;
 
 pub(crate) const RULES: usize = 6;
+
+/// A gateway that puts a named request out ends its lease within a round trip.
+const NAMED_FOR: Duration = Duration::from_secs(1);
 
 const TAKEN: u8 = 0;
 const SENT: u8 = 1;
@@ -432,8 +435,23 @@ pub(crate) struct List {
     over: i32,
     listings: AtomicU64,
     owed: AtomicU32,
+    owed_at: Mutex<Option<Instant>>,
+    /// Looks under way, and rooms sure to come: of a request put out here, or of a named lease that
+    /// ended with no byte. A room leaves the count when a ticket takes it or [`Self::forgive`] runs.
+    coming: AtomicU32,
+    named_at: Mutex<Option<Instant>>,
     shards: [Shard; SHARDS],
     model: Box<str>,
+}
+
+/// One look counted by [`List::expects`]; its drop takes the count back unless a room is sure to
+/// come of it.
+struct Look<'a>(&'a List);
+
+impl Drop for Look<'_> {
+    fn drop(&mut self) {
+        self.0.came(1);
+    }
 }
 
 impl List {
@@ -450,6 +468,9 @@ impl List {
             over,
             listings: AtomicU64::new(0),
             owed: AtomicU32::new(0),
+            owed_at: Mutex::new(None),
+            coming: AtomicU32::new(0),
+            named_at: Mutex::new(Some(Instant::now())),
             shards: Default::default(),
             model: model.into(),
         }))
@@ -679,6 +700,7 @@ impl List {
 
     pub(crate) fn owe(&self) {
         self.owed.fetch_add(1, Relaxed);
+        self.owed_at.lock().get_or_insert_with(Instant::now);
     }
 
     pub(crate) fn take_owed(&self) -> bool {
@@ -686,10 +708,38 @@ impl List {
         self.owed.try_update(Relaxed, Relaxed, less).is_ok()
     }
 
-    fn forgive(&self) {
+    pub(super) fn forgive(&self) {
         if self.owed.load(Relaxed) != 0 {
-            self.owed.store(0, Relaxed);
+            self.came(self.owed.swap(0, Relaxed));
+            *self.owed_at.lock() = None;
         }
+    }
+
+    pub(crate) fn expects(&self) {
+        self.coming.fetch_add(1, SeqCst);
+    }
+
+    /// Whether the order's first ticket has a room to wait for. A name, a room owed and a new list
+    /// hold a look for [`NAMED_FOR`] only: a name is answered only by its lease's end, no check
+    /// could hand that room on, and a room on its way under a replaced list may come to this one.
+    pub(crate) fn comes(&self, now: Instant) -> bool {
+        let named = |at| now.saturating_duration_since(at) < NAMED_FOR;
+        let lapsed = self.owed_at.lock().is_some_and(|at| !named(at));
+        let owed = if lapsed { self.owed.load(Relaxed) } else { 0 };
+        self.coming.load(SeqCst) > owed || self.named_at.lock().is_some_and(named)
+    }
+
+    pub(crate) fn handed(&self) {
+        self.came(1);
+        *self.named_at.lock() = None;
+        self.owed_at
+            .lock()
+            .take_if(|_| self.owed.load(Relaxed) == 0);
+    }
+
+    fn came(&self, rooms: u32) {
+        let less = |coming: u32| Some(coming.saturating_sub(rooms));
+        let _ = self.coming.try_update(SeqCst, SeqCst, less);
     }
 
     pub(super) fn sweep(&self) {
@@ -1020,6 +1070,7 @@ impl LoadLimits {
         let Some(list) = self.outs.as_deref() else {
             return PutOut::None;
         };
+        let look = Look(list);
         let Some(floor) = self.hold.entries.right_of(band) else {
             return PutOut::None;
         };
@@ -1071,7 +1122,10 @@ impl LoadLimits {
             };
         };
         if out.named.is_none() {
+            std::mem::forget(look);
             self.counts.put_out(out.band, band);
+        } else {
+            *list.named_at.lock() = Some(Instant::now());
         }
         PutOut::Evicted(out.band)
     }

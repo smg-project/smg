@@ -1016,7 +1016,16 @@ Decision 57 gave the block these three parts.
 - **The choice** is a request that has sent nothing, then the lowest queue's, then the one placed last, among 32 looked at.
   Inside a queue the number of a request's band plays no part.
 
-- An arrival looks once: right behind its ticket's filing when it stands first in its order, or when a victim's handed room takes the ticket ahead of it and puts it first.
+- **An arrival looks once**: right behind its ticket's filing when it stands first in its order and a lower request is listed.
+  Otherwise it looks at a later check, once both hold, however the tickets ahead of it left.
+  A later look waits while a room is on its way from a request put out earlier: the ticket would take that room itself.
+
+- **A room is on its way** from the look that put a request out until a ticket takes the room.
+  A room owed to the order counts for one second: no check could hand it on, and it may never come, as where its worker is not ready.
+  Under a limit that reads `load.` metrics a room can wait for the next report, so a ticket left first can put one more request out after that second.
+  A new count, of a pushed document or of a model's room made anew, holds every later look back for its first second: a room on its way under the old document may still come.
+  Under a controller a name may come behind the request's first byte, and no gateway says so.
+  So a name alone holds the next look back for one second at most, and no longer than to the next room handed on.
 
 - The 32 are read from the lowest queue up and from the newest, and a request that left meanwhile counts among them.
   An arrival tries one request: where its first byte or its end comes first, nobody is put out.
@@ -1058,13 +1067,14 @@ Decision 57 gave the block these three parts.
   Each periodic check offers it again, every 100 ms while a ticket waits, and a room that no ticket waits for is forgiven.
 
 - **One ticket puts out one request, and one wait can put out more.**
-  A ticket looks once, at its filing or when a handed room puts it first.
-  Where it gives up before the room went on, the next arrival that stands first looks too, and can put a second request out.
+  A ticket looks once, at its filing or when it comes to stand first.
+  Where it gives up before the room went on, the ticket behind it waits for that room and puts nobody out, for one second at most where the room is owed or only named.
+  An arrival that stands first at its filing looks all the same, and can put a second request out.
 
 - **A request can be put out for nothing.**
   Under load limits of `sent.` metrics alone, a request whose send a report already let go frees no room at its end.
   The arrival that put it out waits on.
-  A waiter left first by a head that gave up while its victim was still ending can also put out a further request when a higher-band arrival ahead of it takes a handed room, whether the earlier head's victim's or its own.
+  Under a controller, a waiter left first by a head that gave up while its named request was still ending can put out a further request when a higher-band arrival ahead of it takes a handed room.
 
 - A request put out whose worker the load limit counts no more frees no room.
   Such a worker is not ready, or it holds no report, or it left the list.

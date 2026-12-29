@@ -30,12 +30,11 @@ pub(super) fn granting(
 }
 
 pub(super) fn granting_at(
-    mut document: PolicySpec,
+    document: PolicySpec,
     load_limits: serde_json::Value,
     right: bool,
     generation: u64,
 ) -> AppliedSpec {
-    document.generation = generation;
     let queues = if right {
         serde_json::json!([
             {
@@ -49,6 +48,16 @@ pub(super) fn granting_at(
     } else {
         serde_json::json!([{ "priority": -1, "size": 8, "timeout_ms": 1000 }])
     };
+    queued_at(document, load_limits, queues, generation)
+}
+
+fn queued_at(
+    mut document: PolicySpec,
+    load_limits: serde_json::Value,
+    queues: serde_json::Value,
+    generation: u64,
+) -> AppliedSpec {
+    document.generation = generation;
     let written = serde_json::json!({
         "load_limits": load_limits,
         "scheduler": {
@@ -231,6 +240,121 @@ fn a_named_lease_that_ends_behind_its_first_byte_leaves_no_room_owed() {
     assert_eq!(turns.take(), [ticket], "one worker has room again");
     pass(store);
     assert!(turns.take().is_empty());
+}
+
+/// Three workers of one slot each, busy with requests that an arrival may put out. Tickets outlast
+/// the second that a name holds the next look back.
+fn three_busy() -> (Bed, Hand, [Lease; 3]) {
+    let queues = serde_json::json!([
+        { "priority": -1, "size": 8, "timeout_ms": 60_000, "can_preempt": true },
+        { "priority": -11, "size": 8, "timeout_ms": 60_000, "preemptible": "before_first_byte" },
+    ]);
+    let limit = serde_json::json!({ "limit": 1, "metrics": [{ "name": "sent.requests" }] });
+    let document = PolicySpec::preset("round_robin").expect("a preset of this build");
+    let limits = serde_json::json!({ "single": [limit] });
+    let bed = bed_of(queued_at(document, limits, queues, 1));
+    member(&bed.0, &bed.1, 2);
+    let hand = open(&bed.0, GATEWAY);
+    let sent = [1, 2, 3].map(|id| {
+        let lease = leased(&bed, id);
+        send(&bed, &hand, &lease);
+        lease
+    });
+    (bed, hand, sent)
+}
+
+fn waits(bed: &Bed, id: u8) -> u64 {
+    ticket_of(&answered(bed, arrival(id, None), OTHER, false))
+}
+
+fn gives_up(bed: &Bed, ticket: u64) {
+    lifecycle::ticket_given_up(&bed.0, OTHER, ticket, ReleaseReason::ClientGone);
+}
+
+/// The first name goes to a lease that has sent its first byte: its answer streams on, and the
+/// controller hears nothing.
+#[test]
+fn a_named_lease_that_streams_on_stops_no_later_waiter() {
+    let (bed, hand, sent) = three_busy();
+    let session = session_of(&bed.0, GATEWAY);
+    let first = waits(&bed, 4);
+    assert_eq!(session.take_named(), [sent[2].id.0]);
+    gives_up(&bed, first);
+    let second = waits(&bed, 5);
+    let _third = waits(&bed, 6);
+    assert_eq!(session.take_named(), [sent[1].id.0]);
+
+    completed(&bed.0, &hand, &ended_with_no_byte(&sent[1])).expect("the frame reads");
+    assert_eq!(turned(&bed.0, OTHER), [second]);
+    assert_eq!(
+        session.take_named(),
+        [sent[0].id.0],
+        "the third stands first by the room that was handed on"
+    );
+}
+
+#[test]
+fn a_waiter_names_a_lease_a_second_after_the_name_of_a_head_that_gave_up() {
+    let (bed, _hand, sent) = three_busy();
+    let session = session_of(&bed.0, GATEWAY);
+    let first = waits(&bed, 4);
+    let _second = waits(&bed, 5);
+    assert_eq!(session.take_named(), [sent[2].id.0]);
+    gives_up(&bed, first);
+    pass(&bed.0);
+    assert!(session.take_named().is_empty(), "that room may still come");
+
+    let later = Instant::now() + Duration::from_secs(1);
+    bed.0.with_snapshot(|world| world.applied().sweep(later));
+    assert_eq!(session.take_named(), [sent[1].id.0]);
+}
+
+#[test]
+fn a_waiter_names_a_lease_a_second_after_the_room_of_an_ended_lease_was_owed() {
+    let (bed, hand, sent) = three_busy();
+    let (store, objects) = (&bed.0, &bed.1);
+    let session = session_of(store, GATEWAY);
+    let first = waits(&bed, 4);
+    let second = waits(&bed, 5);
+    assert_eq!(session.take_named(), [sent[2].id.0]);
+    stand(objects, store, sent[2].booked, WorkerStatus::NotReady);
+    completed(store, &hand, &ended_with_no_byte(&sent[2])).expect("the frame reads");
+    gives_up(&bed, first);
+    let later = Instant::now() + Duration::from_secs(1);
+    store.with_snapshot(|world| world.applied().sweep(later));
+    assert_eq!(
+        session.take_named(),
+        [sent[1].id.0],
+        "no worker takes that room"
+    );
+
+    stand(objects, store, sent[2].booked, WorkerStatus::Ready);
+    pass(store);
+    assert_eq!(turned(store, OTHER), [second]);
+    assert!(session.take_named().is_empty());
+}
+
+#[test]
+fn a_room_that_a_request_without_a_ticket_took_stops_no_later_waiter() {
+    let (bed, hand, sent) = three_busy();
+    let session = session_of(&bed.0, GATEWAY);
+    let first = waits(&bed, 4);
+    assert_eq!(session.take_named(), [sent[2].id.0]);
+    gives_up(&bed, first);
+    completed(&bed.0, &hand, &ended_with_no_byte(&sent[2])).expect("the frame reads");
+    let passes = leased(&bed, 5);
+    send(&bed, &hand, &passes);
+
+    let second = waits(&bed, 6);
+    let _third = waits(&bed, 7);
+    assert_eq!(session.take_named(), [passes.id.0]);
+    completed(&bed.0, &hand, &ended_with_no_byte(&passes)).expect("the frame reads");
+    assert_eq!(turned(&bed.0, OTHER), [second]);
+    assert_eq!(
+        session.take_named(),
+        [sent[1].id.0],
+        "the room of the first name went to the request that passed"
+    );
 }
 
 #[test]
