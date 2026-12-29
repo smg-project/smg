@@ -2,13 +2,16 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+#[cfg(feature = "in-process")]
+use smg_worker::identity::basic::Worker;
+
 use super::{Build, BuildFor, NamedBuilds};
 #[cfg(doc)]
 use crate::document::spec::KeySourceSpec;
 #[cfg(feature = "in-process")]
 use crate::document::spec::{
-    index_matching, BindingSpec, IndexSpec, NamedPlugin, Override, PeerReadSpec, ProfileNames,
-    ProfileSpec, ScoreSpec, ScoreStage, ShadowSpec, SignalSpec,
+    index_matching, selector, BindingSpec, CopySpec, IndexSpec, NamedPlugin, Override,
+    PeerReadSpec, ProfileNames, ProfileSpec, ScoreSpec, ScoreStage, ShadowSpec, SignalSpec,
 };
 #[cfg(feature = "in-process")]
 use crate::engine::{sticky_sessions::SessionTable, Refusals};
@@ -87,6 +90,8 @@ pub struct AppliedSpec {
     signal_columns: Arc<[SignalColumn]>,
     #[cfg(feature = "in-process")]
     refusals: Arc<Refusals>,
+    #[cfg(feature = "in-process")]
+    copied: Vec<(u32, CopySpec)>,
 }
 
 impl AppliedSpec {
@@ -207,6 +212,8 @@ impl AppliedSpec {
             key_sources,
             #[cfg(feature = "in-process")]
             refusals: Arc::new(Refusals::of(document)),
+            #[cfg(feature = "in-process")]
+            copied: document.copied_bindings(),
         }
     }
 
@@ -294,6 +301,8 @@ impl AppliedSpec {
             overload_switch: OverloadSwitch::On,
             #[cfg(feature = "in-process")]
             refusals: Arc::default(),
+            #[cfg(feature = "in-process")]
+            copied: Vec::new(),
         }
     }
 
@@ -414,6 +423,28 @@ impl AppliedSpec {
     #[inline]
     pub(crate) const fn view_block_size(&self) -> Option<u32> {
         self.built_from.view.block_size
+    }
+
+    /// The binding whose `shadow` gets copies of `model`'s requests, by its place, and the share.
+    #[cfg(feature = "in-process")]
+    pub(crate) fn copied_under(&self, model: &str) -> Option<(u32, u8)> {
+        let at = self.engine.binding_position(model, Phase::Single)?;
+        let mut copied = self.copied.iter();
+        copied.find_map(|(copied, shadow)| (*copied == at).then_some((at, shadow.percent)))
+    }
+
+    /// Whether `worker` is of a set that a `shadow` names.
+    #[cfg(feature = "in-process")]
+    pub(crate) fn gets_copies(&self, worker: &dyn Worker) -> bool {
+        let held = &worker.metadata().spec.labels;
+        let met = |label: &String| {
+            let (key, value) = selector(label);
+            held.get(key)
+                .is_some_and(|held| value.is_none_or(|value| value == held))
+        };
+        self.copied
+            .iter()
+            .any(|(_, shadow)| shadow.labels.iter().all(met))
     }
 
     /// The peer reads of `model`'s index settings, or the default where they write none.

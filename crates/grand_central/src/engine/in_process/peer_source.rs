@@ -57,7 +57,7 @@ impl InProcess {
         if tokens.len() < least as usize {
             return None;
         }
-        let group = group_of(reads, reader)?;
+        let group = group_of(spec, reads, reader)?;
         let index = self.affinity.index(registered)?;
         // Read ahead of the numbers, so one that is taken back meanwhile is found stale.
         let reused = index.numbers_reused();
@@ -101,7 +101,7 @@ impl InProcess {
         let readable = |number: u32| {
             let address = rows.address(number).filter(|&at| at != reader.url())?;
             let holder = worker_at(address)?;
-            let stays = is_up(&*holder) && group_of(reads, &*holder).as_ref() == Some(&group);
+            let stays = is_up(&*holder) && group_of(spec, reads, &*holder).as_ref() == Some(&group);
             let peer = holder.metadata().peer_prefix.as_ref()?;
             stays.then(|| Arc::clone(&peer.endpoint))
         };

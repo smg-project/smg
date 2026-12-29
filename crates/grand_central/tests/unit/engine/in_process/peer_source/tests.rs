@@ -118,6 +118,15 @@ impl Bed {
     fn over(index: Index, peer_reads: Option<PeerReadSpec>, holds: &[Holds]) -> Self {
         let mut document = PolicySpec::preset("passthrough").expect("a built-in preset");
         document.generation = 1;
+        Self::under(document, index, peer_reads, holds)
+    }
+
+    fn under(
+        mut document: PolicySpec,
+        index: Index,
+        peer_reads: Option<PeerReadSpec>,
+        holds: &[Holds],
+    ) -> Self {
         let settings = IndexSpec {
             peer_reads,
             ..IndexSpec::default()
@@ -132,13 +141,8 @@ impl Bed {
             ..IndexSpec::default()
         };
         document.index.insert(SECOND.into(), settings);
-        let catalog = StageRegistry::builtin().naming_peers();
-        let spec = AppliedSpec::validate_in(&document, &catalog, &[]).expect("it validates");
-        let engine = InProcess::new(spec);
         let index = Arc::new(index);
-        engine
-            .affinity
-            .set_indexes(Arc::new(Lends(Arc::clone(&index))));
+        let engine = Self::engine(&document, &index);
         let spec = &engine.in_force().spec;
         let workers = holds.iter().map(|held| {
             let worker = Self::worker(&index, spec, held);
@@ -149,6 +153,28 @@ impl Bed {
             engine,
             index,
             workers,
+        }
+    }
+
+    fn engine(document: &PolicySpec, index: &Arc<Index>) -> InProcess {
+        let catalog = StageRegistry::builtin()
+            .naming_peers()
+            .holding_labels()
+            .sending_copies();
+        let spec = AppliedSpec::validate_in(document, &catalog, &[]).expect("it validates");
+        let engine = InProcess::new(spec);
+        engine
+            .affinity
+            .set_indexes(Arc::new(Lends(Arc::clone(index))));
+        engine
+    }
+
+    /// An engine under `document` over this bed's own index and workers, joined as they are.
+    fn beside(&self, document: &PolicySpec) -> Self {
+        Self {
+            engine: Self::engine(document, &self.index),
+            index: Arc::clone(&self.index),
+            workers: self.workers.clone(),
         }
     }
 
@@ -311,6 +337,56 @@ fn a_domain_label_keeps_a_read_among_workers_of_one_value() {
 }
 
 #[test]
+fn no_worker_reads_across_the_sides_of_a_shadow() {
+    let text = r#"{"apiVersion":"smg.policy/v1","generation":1,
+        "view":{"labels":["lane=live","lane=trial"]},
+        "profiles":{"live":{"pick":"random"}},
+        "bindings":[{"labels":["lane=live"],"profile":"live","shadow":{"labels":["lane=trial"]}}]}"#;
+    let shadowed: PolicySpec = serde_json::from_str(text).expect("a policy document");
+    let copies = shadowed.for_copies().expect("a binding has a shadow");
+    let holds = |live: u32, trial: u32| {
+        [
+            Holds("reader", 0, &[("lane", "live")]),
+            Holds("live", live, &[("lane", "live")]),
+            Holds("trial", trial, &[("lane", "trial")]),
+            Holds("trial-reader", 0, &[("lane", "trial")]),
+        ]
+    };
+    // Whichever side holds more, whichever engine is asked, and whichever joined the workers.
+    for (live, trial) in [(40, 60), (60, 40)] {
+        let holds = holds(live, trial);
+        let own = Bed::under(shadowed.clone(), Index::default(), None, &holds);
+        let second = Bed::under(copies.clone(), Index::default(), None, &holds);
+        let beds = [
+            ("the live engine", &own),
+            ("the copies' over the same index", &own.beside(&copies)),
+            ("the copies' alone", &second),
+            ("the live over the copies' index", &second.beside(&shadowed)),
+        ];
+        for (engine, bed) in beds {
+            let read = bed.peer_for("reader", &prompt());
+            assert_eq!(
+                read,
+                named("live:7100", live),
+                "{engine}, {live} and {trial}"
+            );
+            let read = bed.peer_for("trial-reader", &prompt());
+            assert_eq!(
+                read,
+                named("trial:7100", trial),
+                "{engine}, {live} and {trial}"
+            );
+        }
+    }
+
+    // The labels of a document with no `shadow` part no peers.
+    let mut plain = shadowed;
+    plain.bindings[0].shadow = None;
+    let bed = Bed::under(plain, Index::default(), None, &holds(40, 60));
+    assert_eq!(bed.peer_for("reader", &prompt()), named("trial:7100", 60));
+}
+
+#[test]
 fn deeper_holders_of_another_group_hide_no_peer() {
     let reads = PeerReadSpec {
         domain_label: Some("rack".to_owned()),
@@ -353,6 +429,7 @@ fn a_worker_reads_in_a_group_for_each_way_its_models_tell_peers_apart() {
             identity,
             inference_pool,
             domain,
+            copies: false,
         }
     });
     assert_eq!(spec.peer_groups(&*in_rack), [plain.clone(), racked.clone()]);

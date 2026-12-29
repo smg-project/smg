@@ -15,12 +15,14 @@ use smg_worker::{
 use super::overlap::{set, unset, NUMBERS};
 use crate::document::spec::{AppliedSpec, PeerReadSpec};
 
-/// Workers that read from each other: one identity, one `InferencePool`, one value of the label.
+/// Workers that read from each other: one identity, one `InferencePool`, one value of the label and
+/// one side of a `shadow`.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct PeerGroup {
     pub(super) identity: Arc<str>,
     pub(super) inference_pool: Option<String>,
     pub(super) domain: Option<(String, String)>,
+    pub(super) copies: bool,
 }
 
 /// The groups of an index's workers, each a set of the index's numbers.
@@ -106,7 +108,7 @@ impl AppliedSpec {
     pub fn peer_groups(&self, worker: &dyn Worker) -> Vec<PeerGroup> {
         let mut groups = Vec::new();
         let mut add = |model: &str| {
-            let group = group_of(self.peer_reads_for(model), worker);
+            let group = group_of(self, self.peer_reads_for(model), worker);
             if let Some(group) = group.filter(|group| !groups.contains(group)) {
                 groups.push(group);
             }
@@ -130,7 +132,11 @@ pub(super) fn is_up(worker: &dyn Worker) -> bool {
 
 /// `None` where `worker` states no peer endpoint or lacks the domain's label, and where reads are
 /// off. The workers of an `InferencePool` read from each other alone, as its requests stay in it.
-pub(super) fn group_of(reads: &PeerReadSpec, worker: &dyn Worker) -> Option<PeerGroup> {
+pub(super) fn group_of(
+    document: &AppliedSpec,
+    reads: &PeerReadSpec,
+    worker: &dyn Worker,
+) -> Option<PeerGroup> {
     let (peer, spec) = (&worker.metadata().peer_prefix, &worker.metadata().spec);
     let peer = peer.as_ref().filter(|_| reads.enabled)?;
     let domain = match &reads.domain_label {
@@ -142,6 +148,7 @@ pub(super) fn group_of(reads: &PeerReadSpec, worker: &dyn Worker) -> Option<Peer
         identity: Arc::clone(&peer.identity),
         inference_pool: pooled.and_then(|key| spec.labels.get(key)).cloned(),
         domain,
+        copies: document.gets_copies(worker),
     })
 }
 
