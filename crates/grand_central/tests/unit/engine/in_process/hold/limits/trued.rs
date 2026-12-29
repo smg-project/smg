@@ -268,6 +268,8 @@ async fn a_put_back_of_a_ticket_that_waited_across_a_push_is_given_nothing_back(
 
 #[tokio::test]
 async fn a_request_put_out_at_its_good_end_is_trued_up_once() {
+    use crate::engine::in_process::tickets::tests::at_the_file;
+
     #[derive(Clone, Copy, Debug, PartialEq)]
     enum Host {
         EndsFirst,
@@ -283,13 +285,15 @@ async fn a_request_put_out_at_its_good_end_is_trued_up_once() {
     ];
     let played = hosts
         .into_iter()
-        .flat_map(|host| [(host, (5, 5)), (host, (30, 10))]);
-    for (host, (tokens_in, tokens_out)) in played {
+        .flat_map(|host| [(host, (5, 5)), (host, (30, 10))])
+        .flat_map(|(host, end)| [(host, end, false), (host, end, true)]);
+    for (host, (tokens_in, tokens_out), swept) in played {
         // The two other requests cost ten tokens. The 30-token charge tests refunds and overruns.
         let once = 10.0 + f64::from(tokens_in + tokens_out);
         let load_limits =
             json!({ "single": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }] });
         let engine = hosted(&putting_out(sixty(stock("round_robin"), load_limits, 4)));
+        freeze(engine);
         let members = PublishedList::new(pool(2));
         let place = |priority: i32, body_tokens: u32, ticket: Option<Ticket>| {
             let request = PlaceRequest {
@@ -337,6 +341,34 @@ async fn a_request_put_out_at_its_good_end_is_trued_up_once() {
 
         engine.sweep(Instant::now());
         assert_eq!(turn.await, Turn::Now);
+        let back = if swept {
+            let mut sends = Vec::new();
+            for worker in members.workers().iter() {
+                let admits = |candidate: &dyn Worker| candidate.url() == worker.url();
+                let unqueued = PlaceRequest {
+                    admits: Some(&admits),
+                    ..request(0, 0, None, WorkerLists::Single(members.lent()))
+                };
+                for _ in 0..2 {
+                    let mut send = engine.place(&unqueued).expect("no queue holds it").kept();
+                    send.sent(Side::Single);
+                    sends.push(send);
+                }
+            }
+            at_the_file(move || engine.sweep(Instant::now() + DISPATCH_TTL));
+            let (waits, _) = place(-100, 30, Some(back));
+            let Err(Unplaced::Held(next)) = waits.map(|_| ()) else {
+                panic!("the workers took other sends since its turn came: {host:?}");
+            };
+            assert_ne!(next.id, back.id, "the sweep took its ticket: {host:?}");
+            spent(engine, stands);
+            drop(sends);
+            engine.sweep(Instant::now());
+            assert_eq!(engine.turn(next).await, Turn::Now);
+            next
+        } else {
+            back
+        };
         let (again, _) = place(-100, 30, Some(back));
         let mut again = again.expect("its turn came");
         again.sent(Side::Single);
