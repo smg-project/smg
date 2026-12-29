@@ -539,13 +539,13 @@ fn an_unlisted_pools_one_turn_takes_its_ticket_out_of_the_order_by_size() {
 
     spec.pool().unlisted.set(true);
     wake(&tickets, ADMISSION, MODEL, spec.pool(), now);
-    assert_eq!(stands(&tickets, first), Some(Wait::Now), "by arrival");
-    assert_eq!(stands(&tickets, small), None, "one turn a pass");
-    assert!(!none_by_size(&tickets), "the small one waits by size");
+    assert_eq!(stands(&tickets, small), Some(Wait::Now), "by arrival");
+    assert_eq!(stands(&tickets, first), None, "one turn a pass");
+    assert!(!none_by_size(&tickets), "the large one waits by size");
 
     spec.pool().unlisted.set(true);
     wake(&tickets, ADMISSION, MODEL, spec.pool(), now);
-    assert_eq!(stands(&tickets, small), Some(Wait::Now));
+    assert_eq!(stands(&tickets, first), Some(Wait::Now));
     assert!(none_by_size(&tickets), "both left the order by size");
 }
 

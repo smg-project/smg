@@ -965,23 +965,23 @@ async fn a_ticket_of_a_load_limit_of_whole_tokens_books_its_whole_prompt_under_t
     let [first, second, third] = [(); 3].map(|()| waits(place(None)));
 
     // The later spec keeps the admission, and its load limit reads the tokens
-    // left to prefill. One ticket's turn has the list asked, with nothing
-    // booked: the two others take theirs by the later load limit, one for
-    // each worker that has room.
+    // left to prefill. The last ticket's turn has the list asked: the two
+    // others take theirs by the later load limit, one for each worker that
+    // has room, and the last waits on.
     let next = validated(&holding(stock("round_robin"), 2, load_limits(), 8));
     engine.apply(next).expect("a number above the standing");
     engine.sweep(Instant::now());
-    assert_eq!(engine.turn(first).await, Turn::Now);
-    let asked = place(Some(first)).expect("its turn came");
-    drop((fitted, asked));
-    engine.sweep(Instant::now());
+    assert_eq!(engine.turn(third).await, Turn::Now);
+    assert_eq!(waits(place(Some(third))).id, third.id);
+    engine.give_up(third, ReleaseReason::ClientGone);
+    drop(fitted);
     assert_eq!(
-        engine.turn(second).await,
+        engine.turn(first).await,
         Turn::Now,
         "by the later load limit"
     );
     assert_eq!(
-        engine.turn(third).await,
+        engine.turn(second).await,
         Turn::Now,
         "by the later load limit"
     );
@@ -992,7 +992,7 @@ async fn a_ticket_of_a_load_limit_of_whole_tokens_books_its_whole_prompt_under_t
         "two turns are out, and no worker holds a part yet"
     );
 
-    let mut sent = place(Some(second)).expect("its turn came");
+    let mut sent = place(Some(first)).expect("its turn came");
     assert_eq!(
         (held(engine), stood(engine).1),
         ((vec![whole], 1), 1),
@@ -1000,7 +1000,7 @@ async fn a_ticket_of_a_load_limit_of_whole_tokens_books_its_whole_prompt_under_t
     );
     sent.sent(Side::Single);
     assert_eq!(held(engine), (vec![whole], 0), "the send counts that part");
-    let given_up = place(Some(third)).expect("its turn came");
+    let given_up = place(Some(second)).expect("its turn came");
     assert_eq!(held(engine), (vec![2.0 * whole], 1));
     drop(given_up);
     assert_eq!(held(engine), (vec![whole], 0), "the send alone is left");

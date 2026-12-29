@@ -912,6 +912,8 @@ pub(crate) enum TicketState {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum TurnBooking {
     None,
+    /// Nothing is booked yet: no list stands. The request asks the next one, and is judged then.
+    Asks,
     Room(u64),
     Aged(u64),
 }
@@ -919,7 +921,7 @@ enum TurnBooking {
 impl TurnBooking {
     const fn room(self) -> Option<u64> {
         match self {
-            Self::None => None,
+            Self::None | Self::Asks => None,
             Self::Room(on) | Self::Aged(on) => Some(on),
         }
     }
@@ -1290,9 +1292,11 @@ impl File {
         passes: bool,
         now: Instant,
     ) {
-        let unstaffed = room.unstaffed();
-        let unlisted = !unstaffed && !order.is_empty() && room.unlisted();
-        if passes && !unstaffed && !unlisted && !order.is_empty() {
+        let free = room.unstaffed();
+        if !free && !order.is_empty() && room.unlisted() {
+            return Self::last_asks(tickets, told, (order, waiting), room, now);
+        }
+        if passes && !free && !order.is_empty() {
             let waiting = (&mut *order, &mut *waiting);
             if Self::starved::<true>(tickets, told, waiting, room, now) {
                 return;
@@ -1300,13 +1304,11 @@ impl File {
         }
         if order.keeps_aside() {
             let waiting = (&mut *order, &mut *waiting);
-            return Self::turns_aside(tickets, told, waiting, room, (unstaffed, unlisted), now);
+            return Self::turns_aside(tickets, told, waiting, room, free, now);
         }
         while let Some(&(_, id)) = order.first() {
-            let mut turned = false;
             let mut filed = tickets.get_mut(&id);
             if let Some(ticket) = filed.as_deref_mut() {
-                let free = unstaffed || unlisted;
                 let booked = !free && room.book(ticket.part, ticket.pools, Some(ticket.band));
                 if !free && !booked {
                     break;
@@ -1318,14 +1320,31 @@ impl File {
                 };
                 ticket.turn(now, booked);
                 Self::tell(told, ticket, id);
-                turned = true;
             }
             // No rings or by-size order here: tested before the loop.
             order.leave_first_unsized(filed.as_deref());
             *waiting = waiting.saturating_sub(1);
-            if unlisted && turned {
-                break;
-            }
+        }
+        room.waits(!order.is_empty());
+    }
+
+    /// The last ticket asks: the join of its list wakes the order ahead of its judgment, so the
+    /// room that list brings goes to the tickets ahead of it first.
+    #[cold]
+    #[inline(never)]
+    fn last_asks(
+        tickets: &mut FxHashMap<u64, Ticket>,
+        told: &mut Told,
+        (order, waiting): (&mut Order, &mut u32),
+        room: &dyn Room,
+        now: Instant,
+    ) {
+        let last = order.last(|id| tickets.contains_key(&id));
+        if let Some((key, ticket)) = last.and_then(|key| Some((key, tickets.get_mut(&key.1)?))) {
+            ticket.turn(now, TurnBooking::Asks);
+            Self::tell(told, ticket, key.1);
+            order.leave(&key, ticket);
+            *waiting = waiting.saturating_sub(1);
         }
         room.waits(!order.is_empty());
     }
@@ -1337,12 +1356,10 @@ impl File {
         told: &mut Told,
         (order, waiting): (&mut Order, &mut u32),
         room: &dyn Room,
-        (unstaffed, unlisted): (bool, bool),
+        free: bool,
         now: Instant,
     ) {
-        let free = unstaffed || unlisted;
         while let Some(&(_, id)) = order.first() {
-            let mut turned = false;
             let mut filed = tickets.get_mut(&id);
             if let Some(ticket) = filed.as_deref_mut() {
                 let booked = !free && room.book(ticket.part, ticket.pools, Some(ticket.band));
@@ -1356,13 +1373,9 @@ impl File {
                 };
                 ticket.turn(now, booked);
                 Self::tell(told, ticket, id);
-                turned = true;
             }
             order.leave_first(filed.as_deref());
             *waiting = waiting.saturating_sub(1);
-            if unlisted && turned {
-                break;
-            }
         }
         room.waits(!order.is_empty());
     }
@@ -2457,6 +2470,7 @@ impl File {
     ) -> Option<(u64, u64)> {
         let (admission, model) = (Arc::clone(&ticket.admission), Arc::clone(&ticket.model));
         let (part, pools, band) = (ticket.part, ticket.pools, ticket.band);
+        let booked = ticket.booked_room().is_some();
         (ticket.stands, ticket.seek) = (Stands::Waiting, Seek::Idle);
         if ticket.counts == Counts::Aged {
             (ticket.counts, ticket.starved) = (Counts::End, false);
@@ -2509,7 +2523,7 @@ impl File {
         file.tickets.insert(id, ticket);
         room.waits(true);
         let under = rooms.number();
-        let owned = if room.needs_unobservable_refresh() {
+        let owned = if booked && room.needs_unobservable_refresh() {
             rooms
                 .room(&admission, &model, pools)
                 .filter(|r| r.number() == room.number() && rooms.needs_unobservable_refresh(r))
@@ -2521,7 +2535,7 @@ impl File {
             if rooms.number() != locked.under {
                 return None;
             }
-        } else {
+        } else if booked {
             room.unbook_quiet(part, pools);
         }
         locked.wake(
@@ -2820,18 +2834,27 @@ impl Tickets {
                     // The turn's booking goes to the request only if it is on the request's own
                     // room.
                     let on = room.number();
+                    let asks = plan
+                        && named
+                        && matches!(ticket.stands, Stands::Turned(_, TurnBooking::Asks));
                     let booked = match ticket.stands {
                         Stands::Turned(_, TurnBooking::Room(of)) if of == on => Some(false),
                         Stands::Turned(_, TurnBooking::Aged(of)) if of == on => Some(true),
+                        // The wake of the order serves those that wait ahead of it.
+                        _ if asks && !file.order_has_waiting(&ticket.admission, &ticket.model) => {
+                            let booked = room.book(ticket.part, ticket.pools, Some(ticket.band));
+                            booked.then_some(false)
+                        }
                         _ => None,
                     };
-                    if let (Some(at), Some(aged)) = (turned_at, booked) {
-                        let check_band = (!aged).then_some(ticket.band);
+                    if asks || turned_at.and(booked).is_some() {
+                        let check_band = (booked != Some(true)).then_some(ticket.band);
+                        let stands = || asks || room.turn_stands(ticket.pools, check_band);
                         if named
                             && !file.closed
                             && asked.holds
                             && !room.unstaffed()
-                            && !room.turn_stands(ticket.pools, check_band)
+                            && !(booked.is_some() && stands())
                         {
                             let left = ticket.waiter.deadline.saturating_duration_since(now);
                             let max_wait_micros =
@@ -2839,7 +2862,7 @@ impl Tickets {
                             if max_wait_micros != 0 {
                                 let terms = room.terms();
                                 let entries = room.entries();
-                                let (full, band_alone) = if put_back(id) {
+                                let (full, band_alone) = if asks || put_back(id) {
                                     (false, false)
                                 } else {
                                     let held = locked.held.get(&*ticket.admission);
@@ -2894,6 +2917,8 @@ impl Tickets {
                                 );
                             }
                         }
+                    }
+                    if let (Some(at), Some(aged)) = (turned_at, booked) {
                         ticket.taken_up(room, now, asked.seed);
                         let booked = Some((ticket.part, ticket.pools));
                         let model = Arc::clone(&ticket.model);

@@ -388,6 +388,11 @@ impl Order {
         self.arrivals.first()
     }
 
+    /// The last ticket of the order that `waits`, by its key.
+    pub(super) fn last(&self, waits: impl Fn(u64) -> bool) -> Option<Key> {
+        self.arrivals.iter().rev().copied().find(|key| waits(key.1))
+    }
+
     #[inline(always)]
     pub(super) fn first_behind(&self, band: i32, behind: Option<&Key>) -> Option<&Key> {
         let first = self.arrivals.first().filter(|at| at.0 == Reverse(band));

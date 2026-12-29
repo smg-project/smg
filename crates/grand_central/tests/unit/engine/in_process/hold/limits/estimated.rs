@@ -497,8 +497,9 @@ async fn a_turn_behind_a_push_gives_back_a_whole_uncached_charge_and_no_estimate
         ..good(tokens_cached)
     };
     let turns = [
-        (estimated, &entry, 1_000, [2.0 * whole, whole]),
+        // The last ticket's turn has the later spec's list asked.
         (cold, &cold_entry, 200, [whole + 800.0, whole + 200.0]),
+        (estimated, &entry, 1_000, [whole + 800.0, whole + 200.0]),
     ];
     for (ticket, entry, cached, spent) in turns {
         engine.sweep(Instant::now());

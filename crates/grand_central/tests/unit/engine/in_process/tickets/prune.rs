@@ -819,7 +819,7 @@ fn active_list_booking_waiting_or_turned_ticket_pins_room_until_drained() {
     drop(p_c);
     drop(list_c);
 
-    // First sweep clears worker membership, wakes t2 via UNLISTED, leaving t1 turned and t3 waiting.
+    // First sweep clears worker membership, wakes t3 via UNLISTED, leaving t1 turned and t2 waiting.
     engine.sweep(Instant::now());
     assert_eq!(
         admitted.published_room(0, "m-tickets").map(|r| r.number()),
@@ -827,9 +827,9 @@ fn active_list_booking_waiting_or_turned_ticket_pins_room_until_drained() {
         "room with turned and waiting tickets must survive list drop and sweep"
     );
 
-    // Giving up t1 and t2 leaves only waiting ticket t3 (WAITS set, turns_out == 0, no list).
+    // Giving up t1 and t3 leaves only waiting ticket t2 (WAITS set, turns_out == 0, no list).
     engine.give_up(t1, ReleaseReason::Abandoned);
-    engine.give_up(t2, ReleaseReason::Abandoned);
+    engine.give_up(t3, ReleaseReason::Abandoned);
     engine.admitted_swept(Instant::now());
     assert_eq!(
         admitted.published_room(0, "m-tickets").map(|r| r.number()),
@@ -837,8 +837,8 @@ fn active_list_booking_waiting_or_turned_ticket_pins_room_until_drained() {
         "waiting ticket alone must pin room across admitted_swept"
     );
 
-    // Giving up t3 drains the room; the next sweep retires it completely.
-    engine.give_up(t3, ReleaseReason::Abandoned);
+    // Giving up t2 drains the room; the next sweep retires it completely.
+    engine.give_up(t2, ReleaseReason::Abandoned);
     engine.sweep(Instant::now());
     assert_eq!(admitted.retained_rooms(), (0, 0, 0));
     assert!(admitted.published_room(0, "m-tickets").is_none());

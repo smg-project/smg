@@ -212,7 +212,7 @@ async fn a_put_back_of_a_ticket_that_waited_across_a_push_is_given_nothing_back(
         engine.preemptible(|| engine.place(&request))
     };
     let fitted: Vec<_> = (0..2).map(|_| place(-100, 5, None)).collect();
-    let [opens, ticket] = [5, 20].map(|body_tokens| {
+    let [ticket, opens] = [20, 5].map(|body_tokens| {
         let (waits, _) = place(-100, body_tokens, None);
         let Err(Unplaced::Held(ticket)) = waits.map(|_| ()) else {
             panic!("the load limit is full: the request takes a ticket");
@@ -224,14 +224,12 @@ async fn a_put_back_of_a_ticket_that_waited_across_a_push_is_given_nothing_back(
     assert_ne!(Rooms::number(&*engine.in_force()), issued_under);
     drop(fitted);
 
-    // The new load limits count no workers until a request asks for a list. The first turn
-    // therefore books nothing and leaves no listing. Its request lets the next turn book room.
+    // The new load limits count no workers until a request asks for a list. The last ticket's
+    // turn has it asked, and the one ahead books room there first.
     engine.sweep(Instant::now());
     assert_eq!(engine.turn(opens).await, Turn::Now);
-    let (opened, unlisted) = place(-100, 5, Some(opens));
-    assert!(unlisted.is_none(), "a turn with nothing booked");
-    drop(opened.expect("its turn came"));
-    engine.sweep(Instant::now());
+    let (opened, _) = place(-100, 5, Some(opens));
+    drop(opened.expect("the second worker has room"));
     assert_eq!(engine.turn(ticket).await, Turn::Now);
     let (turned, turned_wait) = place(-100, 20, Some(ticket));
     let turned = turned.expect("its turn came");
@@ -1441,4 +1439,42 @@ async fn a_turn_that_waits_again_is_refunded_once_by_its_next_turn() {
         placed.ended(Side::Single, good(5, 5));
         spent_at(engine, 0, 0, 40.0);
     }
+}
+
+#[tokio::test]
+async fn a_request_that_asks_the_next_list_and_waits_on_is_charged_once() {
+    let limits = json!([{ "by": "admission", "tokens_per_minute": 600, "mode": "enforce" }]);
+    let engine = hosted(&with_limits(1, limits));
+    freeze(engine);
+    let workers = pool(1);
+    let place = |body_tokens: u32, ticket: Option<Ticket>, list: &PublishedList| {
+        let request = PlaceRequest {
+            body_tokens,
+            ..request(-100, 0, ticket, WorkerLists::Single(list.lent()))
+        };
+        engine.place(&request).map(|placed| placed.kept())
+    };
+    let list = PublishedList::new(Arc::clone(&workers));
+    let mut sends = place(5, None, &list).expect("room");
+    sends.sent(Side::Single);
+    let Err(Unplaced::Held(ticket)) = place(20, None, &list) else {
+        panic!("the worker is full");
+    };
+    spent_at(engine, 0, 0, 25.0);
+
+    drop(list);
+    let list = PublishedList::new(workers);
+    engine.sweep(Instant::now());
+    assert_eq!(engine.turn(ticket).await, Turn::Now);
+    let Err(Unplaced::Held(again)) = place(20, Some(ticket), &list) else {
+        panic!("the worker is full still");
+    };
+    assert_eq!(again.id, ticket.id);
+    spent_at(engine, 0, 0, 25.0);
+
+    sends.ended(Side::Single, good(5, 5));
+    engine.sweep(Instant::now());
+    assert_eq!(engine.turn(ticket).await, Turn::Now);
+    place(20, Some(ticket), &list).expect("its turn booked room");
+    spent_at(engine, 0, 0, 30.0);
 }

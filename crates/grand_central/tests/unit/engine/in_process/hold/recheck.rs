@@ -195,7 +195,7 @@ async fn an_early_check_and_an_upkeep_due_together_behind_a_reload_give_one_turn
     task.abort();
 }
 
-/// Such a turn books nothing, so it can go over the load limit.
+/// Such a turn books nothing: its request is judged once it brought the next list.
 #[tokio::test(start_paused = true)]
 async fn where_no_list_stands_only_the_upkeep_gives_the_turn_that_asks_one() {
     for reload in [true, false] {
