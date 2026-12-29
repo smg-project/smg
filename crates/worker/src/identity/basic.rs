@@ -1416,6 +1416,29 @@ impl BasicWorker {
         running
     }
 
+    /// The rare road of a routing read, for a published `code` that is stale or holds a cooldown:
+    /// publishes a stale one again, and returns whether a cooldown runs.
+    #[cold]
+    #[inline(never)]
+    fn doubted(&self, rt: &Arc<WorkerRuntime>, code: u8) -> bool {
+        if code & STALE_BIT != 0 {
+            self.publish_state_under(rt, false, None);
+        }
+        self.cooling_down(rt)
+    }
+
+    #[inline(always)]
+    fn live_routing_state(&self, rt: &Arc<WorkerRuntime>) -> RoutingState {
+        RoutingState {
+            healthy: rt.status() == WorkerStatus::Ready,
+            can_execute: self.breaker_allows(rt),
+            load: rt.load(),
+            processed: rt.processed_requests(),
+            overloaded: rt.is_overloaded(),
+            stalled: rt.stall_reason().is_some(),
+        }
+    }
+
     /// Returns `true` when this starts a cooldown, `false` when it extends one.
     pub(crate) fn start_transport_cooldown(&self, rt: &Arc<WorkerRuntime>) -> bool {
         let in_flight = rt.begin_routing_mutation();
@@ -2200,11 +2223,10 @@ impl Worker for BasicWorker {
         if code == AVAILABLE_CODE {
             return true;
         }
-        if code & STALE_BIT != 0 {
-            self.publish_state_under(&rt, false, None);
+        if code & (STALE_BIT | COOLDOWN_BIT) != 0 && self.doubted(&rt, code) {
+            return false;
         }
-        !self.cooling_down(&rt)
-            && rt.status() == WorkerStatus::Ready
+        rt.status() == WorkerStatus::Ready
             && !rt.is_overloaded()
             && rt.stall_reason().is_none()
             && self.breaker_allows(&rt)
@@ -2212,10 +2234,10 @@ impl Worker for BasicWorker {
 
     fn is_healthy_and_eligible(&self) -> bool {
         let rt = self.runtime.load();
-        if rt.published_state() & COOLDOWN_BIT != 0 && self.cooling_down(&rt) {
-            return false;
-        }
-        rt.status() == WorkerStatus::Ready && !rt.is_overloaded() && rt.stall_reason().is_none()
+        rt.status() == WorkerStatus::Ready
+            && !rt.is_overloaded()
+            && rt.stall_reason().is_none()
+            && !(rt.published_state() & COOLDOWN_BIT != 0 && self.cooling_down(&rt))
     }
 
     fn completion_sink(&self) -> Option<Arc<dyn RequestCompletionSink>> {
@@ -2247,17 +2269,13 @@ impl Worker for BasicWorker {
                 stalled: false,
             };
         }
-        if code & STALE_BIT != 0 {
-            self.publish_state_under(&rt, false, None);
+        if code & (STALE_BIT | COOLDOWN_BIT) != 0 && self.doubted(&rt, code) {
+            return RoutingState {
+                stalled: true,
+                ..self.live_routing_state(&rt)
+            };
         }
-        RoutingState {
-            healthy: rt.status() == WorkerStatus::Ready,
-            can_execute: self.breaker_allows(&rt),
-            load: rt.load(),
-            processed: rt.processed_requests(),
-            overloaded: rt.is_overloaded(),
-            stalled: self.cooling_down(&rt) || rt.stall_reason().is_some(),
-        }
+        self.live_routing_state(&rt)
     }
 
     fn published_available(&self) -> bool {

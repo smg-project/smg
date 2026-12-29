@@ -1,6 +1,6 @@
 use std::{
     sync::{mpsc, Arc},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use parking_lot::Mutex;
@@ -22,6 +22,8 @@ use crate::{
 
 const COOLDOWN: Duration = Duration::from_millis(2_500);
 const MOMENT: Duration = Duration::from_millis(1);
+/// The wait for a thread that may be deadlocked; a busy machine can keep a sound one waiting.
+const STUCK: Duration = Duration::from_secs(60);
 
 fn built(url: &str, engine: RuntimeType, breaker_failures: u32) -> Arc<dyn Worker> {
     let worker = BasicWorkerBuilder::new(url)
@@ -218,21 +220,32 @@ async fn a_replacement_keeps_the_cooldown_of_its_own_engine_alone() {
 fn a_failure_that_races_another_engines_replacement_leaves_it_in() {
     let old = ready("grpc://engine:1");
     let new = built("grpc://engine:1", RuntimeType::Vllm, 3);
-    let (replaced, done) = mpsc::channel();
+    let (replaced, replacement) = mpsc::channel();
+    let (failed, failure) = mpsc::channel();
     // Between the check that the failure is of the current engine and its cooldown, the
     // replacement puts itself in place and then goes as far as it can.
     let (rt, before, after) = (runtime(&old), Arc::clone(&old), Arc::clone(&new));
     assert!(rt.liveness_guard.load().is_none());
-    LIVENESS_GUARD_HOOK.set(Some(Box::new(move || {
+    let race = move || {
         thread::spawn(move || replaced.send(after.inherit_shared_state_from(before.as_ref())));
+        let began = Instant::now();
         while rt.liveness_guard.load().is_none() {
+            let waited = began.elapsed();
+            assert!(waited < STUCK, "the replacement is not in place");
             thread::yield_now();
         }
         thread::sleep(Duration::from_millis(200));
-    })));
-    fail(&old);
-    assert!(LIVENESS_GUARD_HOOK.take().is_none(), "the failure raced");
-    assert!(done.recv().expect("the replacement ends"));
+    };
+    // On a thread of its own: two sides that wait for each other's lock fail the test, not hang it.
+    thread::spawn(move || {
+        LIVENESS_GUARD_HOOK.set(Some(Box::new(race)));
+        fail(&old);
+        failed.send(LIVENESS_GUARD_HOOK.take().is_none())
+    });
+    let raced = failure.recv_timeout(2 * STUCK);
+    assert_eq!(raced, Ok(true), "the failure raced and ended");
+    let taken_over = replacement.recv_timeout(STUCK);
+    assert_eq!(taken_over, Ok(true), "the replacement ended");
     assert_eq!(reads(&new), [true; 3]);
 }
 
