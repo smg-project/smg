@@ -112,6 +112,8 @@ An SMG gateway asks a gRPC worker for them where the running spec reads cache ev
 A standalone service follows the same rule for a worker that it discovered itself, and asks a registered worker where its [`RegisterWorker`](service.md#the-calls) call sets `WorkerSpec.signals.events`.
 [`prefix-affinity`](stages.md#prefix-affinity) has the stage's full rules.
 
+For SGLang workers that keep prefixes in host memory too, see [Start settings for SGLang](../../../grpc_servicer/README.md#start-settings-for-sglang).
+
 ### `prefix-affinity`'s settings
 
 | Setting | Default | What it does |

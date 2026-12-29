@@ -97,9 +97,10 @@ fn glm54_and_glm_loop_map_efforts_force_thinking_and_apply_flash_sampling() {
             let req = normalized(model, json!({"reasoning_effort": alias}));
             assert_eq!(req.reasoning_effort.as_deref(), Some(mapped), "{model}");
             assert!(req.validate().is_ok(), "{model} {alias}");
-            assert!(
+            assert_eq!(
                 zai.validate_responses_reasoning_effort(model, None, alias)
-                    .is_ok(),
+                    .ok(),
+                Some(mapped),
                 "{model} responses {alias}"
             );
             assert_eq!(
