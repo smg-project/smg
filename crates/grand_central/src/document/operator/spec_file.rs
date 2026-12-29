@@ -248,7 +248,8 @@ enum Look {
 /// standby's log since a lead last looked.
 #[derive(Default)]
 struct Unread {
-    leader: Option<(Leading, String)>,
+    /// With the count of takes for a lead alone, whose takes all read alike.
+    leader: Option<(Leading, Option<u64>, String)>,
     standby: Option<String>,
 }
 
@@ -569,7 +570,8 @@ impl SpecFile {
                 return Look::Unread(failed);
             };
             unread.standby = None;
-            let told = (leading, error.clone());
+            let take = (leading == Leading::Alone).then_some(takes);
+            let told = (leading, take, error.clone());
             if unread.leader.as_ref() == Some(&told) {
                 return Look::Unread(failed);
             }

@@ -1097,7 +1097,7 @@ A host that embeds the store takes the same door with the crate's `operator` fea
 - A path that cannot be looked up, as on a stale network mount, counts as a file that cannot be read, until a look finds it.
   What was known of the file stands meanwhile: the same file found again is no change, a missing one is.
 
-- A volume that is mounted anew counts as a change, for the file can stand there under another device number.
+- A file that a volume mounted anew shows under another device number counts as a change.
   So does an empty mount point, which has no file.
 
 - A leader's snapshot always states its standing generation number to a standby sending `x-smg-snapshot-generation` set to `1`, even at generation 0 or with no document held.

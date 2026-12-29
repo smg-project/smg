@@ -538,6 +538,33 @@ fn a_refused_file_under_a_lease_of_its_own_is_told_again_at_each_take() {
 }
 
 #[test]
+fn a_look_that_fails_under_a_lease_of_its_own_is_told_once_at_each_take() {
+    for found in [false, true] {
+        let bed = bed(LEAST_LOAD.as_bytes());
+        let mut file = bed.start();
+        let mut fails = || {
+            let looked = |path: &Path| {
+                if found {
+                    look(path)
+                } else {
+                    Seen::LookupFailed("a stale handle".to_owned())
+                }
+            };
+            file.poll_reading(looked, failing(NO_DESCRIPTOR))
+        };
+        assert_eq!(fails(), Look::Settling);
+        for told in 1..=3 {
+            for _ in 0..2 {
+                let failed = fails();
+                assert!(matches!(failed, Look::Unread(_)), "{found}: {failed:?}");
+                assert_eq!(bed.rejected(), told, "found: {found}");
+            }
+            bed.generations.at_take();
+        }
+    }
+}
+
+#[test]
 fn a_generation_that_enters_under_a_standbys_pass_leaves_the_file_stood() {
     thread_local! {
         static DOOR: RefCell<Option<Arc<Generations>>> = const { RefCell::new(None) };
