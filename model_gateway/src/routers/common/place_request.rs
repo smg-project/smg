@@ -3,6 +3,7 @@
 
 use std::{
     borrow::Cow,
+    collections::HashSet,
     sync::{
         atomic::{AtomicU8, Ordering},
         Arc,
@@ -21,7 +22,7 @@ use smg_grand_central::{
 };
 use smg_worker::{
     identity::basic::{Worker, WorkerType},
-    registry::{RoutingPool, RoutingSnapshot},
+    registry::{url_fingerprint, RoutingPool, RoutingSnapshot},
 };
 use tracing::warn;
 
@@ -204,12 +205,63 @@ pub(crate) fn tried_ids(
     ids: &mut TriedIds,
 ) {
     ids.clear();
-    for (at, engine) in tried.iter().enumerate() {
-        if tried[..at].contains(engine) {
+    if tried.len() <= 8 {
+        for (at, engine) in tried.iter().enumerate() {
+            if tried[..at].contains(engine) {
+                continue;
+            }
+            let ranks = snapshot.ranks_at(pool, engine).iter();
+            ids.extend(ranks.map(|worker| worker_id(worker.as_ref())));
+        }
+        return;
+    }
+    let mut seen: HashSet<&str> = HashSet::with_capacity(tried.len());
+    for engine in tried {
+        if seen.insert(engine.as_str()) {
+            let ranks = snapshot.ranks_at(pool, engine).iter();
+            ids.extend(ranks.map(|worker| worker_id(worker.as_ref())));
+        }
+    }
+}
+
+/// Append exact worker `url` IDs from `pool` via the prebuilt fingerprint index (O(1) per URL).
+pub(crate) fn extend_tried_urls(
+    snapshot: &RoutingSnapshot,
+    pool: RoutingPool,
+    tried_urls: &[String],
+    ids: &mut TriedIds,
+) {
+    if tried_urls.is_empty() {
+        return;
+    }
+    let Some(index) = snapshot.pool_member_index(pool) else {
+        return;
+    };
+    let workers = snapshot.pool(pool);
+    let mut seen_urls: Option<HashSet<&str>> =
+        (tried_urls.len() > 8).then(|| HashSet::with_capacity(tried_urls.len()));
+    let mut seen_ids: Option<HashSet<WorkerId>> =
+        (tried_urls.len() > 8 || ids.len() > 8).then(|| ids.iter().copied().collect());
+    for (at, url) in tried_urls.iter().enumerate() {
+        let duplicate = match seen_urls.as_mut() {
+            Some(seen) => !seen.insert(url.as_str()),
+            None => tried_urls[..at].contains(url),
+        };
+        if duplicate {
             continue;
         }
-        let ranks = snapshot.ranks_at(pool, engine).iter();
-        ids.extend(ranks.map(|worker| worker_id(worker.as_ref())));
+        if let Some(worker) = index.worker_by_url_fingerprint(workers, url_fingerprint(url)) {
+            if worker.url() == url {
+                let id = worker_id(worker.as_ref());
+                let fresh = match seen_ids.as_mut() {
+                    Some(seen) => seen.insert(id),
+                    None => !ids.contains(&id),
+                };
+                if fresh {
+                    ids.push(id);
+                }
+            }
+        }
     }
 }
 
@@ -281,7 +333,15 @@ pub(crate) fn place_request<'a>(
     request.prompt.entry = Some(inputs);
     request.headers = headers;
     request.request_id = inputs.rid;
-    request.attempt = u8::try_from(inputs.tried.len()).unwrap_or(u8::MAX);
+    request.attempt = u8::try_from(
+        inputs
+            .tried
+            .len()
+            .saturating_add(inputs.tried_urls.len())
+            .saturating_add(inputs.tried_ids.len())
+            .saturating_add(inputs.tried_engines.len()),
+    )
+    .unwrap_or(u8::MAX);
     request.asked_again = inputs.asked_again;
     request.tried = tried;
     request.admits = inputs
@@ -375,6 +435,9 @@ mod tests {
             prefill_image_prefix: None,
             candidate_filter: Some(&filter),
             tried: &engines,
+            tried_urls: &[],
+            tried_ids: &[],
+            tried_engines: &[],
             hold: None,
             asked_again: false,
             missed: None,
@@ -914,6 +977,18 @@ mod tests {
         let gone = ["http://gone:1".to_owned()];
         tried_ids(&snapshot, RoutingPool::HttpRegular, &gone, &mut ids);
         assert!(ids.is_empty());
+        let mut many: Vec<String> = (0..10).map(|i| format!("http://gone-{i}:1")).collect();
+        many.push("http://b:1".to_owned());
+        many.push("http://b:1".to_owned());
+        tried_ids(&snapshot, RoutingPool::HttpRegular, &many, &mut ids);
+        assert_eq!(ids, [id(0), id(1)], "hash path deduplicates > 8 entries");
+        let many_urls: Vec<String> = (0..10)
+            .map(|i| format!("http://gone-{i}:1"))
+            .chain(std::iter::repeat_n(ranks[0].url().to_owned(), 2))
+            .collect();
+        ids.clear();
+        extend_tried_urls(&snapshot, RoutingPool::HttpRegular, &many_urls, &mut ids);
+        assert_eq!(ids, [id(0)], "url hash path deduplicates > 8 entries");
         assert_eq!(reads.load(Ordering::Relaxed), 0, "unrelated workers read");
     }
 
