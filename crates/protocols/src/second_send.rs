@@ -19,7 +19,8 @@ const PLAIN: &str = "
     choice: type=|auto|any|tool|none name disable_parallel_tool_use; format: type=|text|json_object;
     format: type=|json_schema json_schema=schema; schema: name description strict schema=any;
     usage: include_usage continuous_usage_stats include_obfuscation; config: effort format=output;
-    mode: budget_tokens display effort clear_thinking type=|enabled|disabled|adaptive|between_tools;
+    mode: budget_tokens display effort keep clear_thinking
+        type=|enabled|disabled|adaptive|between_tools;
     template: enable_thinking thinking thinking_effort reasoning_effort; edits: edits=edit;
     output: type=|json_schema schema=any; edit: type=|clear_thinking_20251015 keep;
     safeguard: type=|dangerous_tool_use classifier_context=classifier; classifier: v;

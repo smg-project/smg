@@ -1683,6 +1683,11 @@ fn text_with_sampling_and_tools_that_the_client_runs_is_harmless() {
         [
             ("chat", json!({ "thinking": { "effort": "high" } })),
             (
+                "chat",
+                json!({ "thinking": { "type": "enabled", "keep": "all" } }),
+            ),
+            ("chat", json!({ "thinking": { "keep": "all" } })),
+            (
                 "messages",
                 json!({ "thinking": { "type": "between_tools" } }),
             ),
