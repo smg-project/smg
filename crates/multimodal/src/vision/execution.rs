@@ -356,6 +356,16 @@ pub(crate) fn scopes_entered() -> usize {
 pub(crate) static POOL_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[cfg(test)]
+pub(crate) fn free_workers() -> usize {
+    match parallelism() {
+        Parallelism::Inline => 0,
+        Parallelism::Pool(threads) => threads
+            .get()
+            .saturating_sub(BUSY_TASKS.load(Ordering::Relaxed)),
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

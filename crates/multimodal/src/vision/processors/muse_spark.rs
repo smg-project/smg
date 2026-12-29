@@ -768,6 +768,8 @@ impl MuseSparkVisionProcessor {
             Some((_, writer)) => {
                 let tasks =
                     execution::task_count(dst.len(), plan.grid_h * plan.grid_w, 32).min(max_tasks);
+                #[cfg(test)]
+                tests::one_pass_wire_probe::record_tasks(tasks);
                 patchify_image_wire(frame, plan, settings, writer, &mut heap_rgb, dst, tasks);
             }
             None => patchify_group(&[frame], plan, settings, dst),
@@ -1047,6 +1049,7 @@ mod tests {
 
         thread_local! {
             static CALLS: Cell<usize> = const { Cell::new(0) };
+            static LAST_TASKS: Cell<usize> = const { Cell::new(0) };
             #[cfg(target_arch = "x86_64")]
             static POOLED_RESIZES: Cell<usize> = const { Cell::new(0) };
         }
@@ -1057,6 +1060,14 @@ mod tests {
 
         pub(crate) fn count() -> usize {
             CALLS.with(Cell::get)
+        }
+
+        pub(crate) fn record_tasks(tasks: usize) {
+            LAST_TASKS.with(|c| c.set(tasks));
+        }
+
+        pub(crate) fn last_tasks() -> usize {
+            LAST_TASKS.with(Cell::get)
         }
 
         #[cfg(target_arch = "x86_64")]
@@ -2878,18 +2889,54 @@ mod tests {
             "patch-17 preprocess_wire case must reach the split floor: {}",
             want_17_split.len()
         );
-        let one_pass_before = one_pass_wire_probe::count();
-        let wire_17 = proc_17
-            .preprocess_wire(&[&img_17_split], EncoderDtype::BFloat16)
-            .unwrap()
-            .unwrap()
-            .encoder_input
-            .write_as(EncoderDtype::BFloat16);
-        assert_eq!(
-            one_pass_wire_probe::count() - one_pass_before,
-            1,
-            "p17_heap preprocess_wire: one-pass road"
+        use std::{
+            thread,
+            time::{Duration, Instant},
+        };
+        let _pool_guard = execution::POOL_TESTS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let has_pool_workers = matches!(
+            execution::parallelism(),
+            execution::Parallelism::Pool(threads) if threads.get() >= 2
         );
+        let (wire_17, recorded_tasks) = {
+            let mut last = (Vec::new(), 0usize);
+            for _ in 0..20 {
+                if has_pool_workers {
+                    let deadline = Instant::now() + Duration::from_secs(5);
+                    while execution::free_workers() < 2 && Instant::now() < deadline {
+                        thread::sleep(Duration::from_millis(1));
+                    }
+                }
+                let one_pass_before = one_pass_wire_probe::count();
+                one_pass_wire_probe::record_tasks(0);
+                let out = proc_17
+                    .preprocess_wire(&[&img_17_split], EncoderDtype::BFloat16)
+                    .unwrap()
+                    .unwrap()
+                    .encoder_input
+                    .write_as(EncoderDtype::BFloat16);
+                assert_eq!(
+                    one_pass_wire_probe::count() - one_pass_before,
+                    1,
+                    "p17_heap preprocess_wire: one-pass road"
+                );
+                let tasks = one_pass_wire_probe::last_tasks();
+                last = (out, tasks);
+                if !has_pool_workers || tasks > 1 {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(1));
+            }
+            last
+        };
+        if has_pool_workers {
+            assert!(
+                recorded_tasks > 1,
+                "patch-17 preprocess_wire above 2 MiB floor must split across workers, got tasks={recorded_tasks}"
+            );
+        }
         assert_same_bytes(&wire_17, &want_17_split, "p17_heap preprocess_wire");
     }
 
