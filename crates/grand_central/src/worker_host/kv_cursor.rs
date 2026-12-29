@@ -118,6 +118,11 @@ impl RankCursor {
         self.fresh = false;
     }
 
+    /// Call it before each batch: a rank that has no place yet starts degraded where `partial`.
+    pub fn starts(&mut self, partial: bool) {
+        self.degraded |= partial && self.applied.is_none();
+    }
+
     /// Marks a new connection; call it before the connection's first batch.
     pub fn reconnected(&mut self) {
         self.fresh = true;

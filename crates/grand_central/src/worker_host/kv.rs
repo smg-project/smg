@@ -18,7 +18,7 @@ use rustc_hash::{FxBuildHasher, FxHashMap};
 #[cfg(test)]
 use smg_worker::kv_events::apply::apply_counted;
 use smg_worker::{
-    common_proto::{kv_cache_event::Data, KvEventBatch},
+    common_proto::{kv_cache_event::Data, KvCacheEvent, KvEventBatch},
     identity::basic::Worker,
     kv_events::{
         apply::{
@@ -310,6 +310,34 @@ struct Feed {
     /// until then. Steady-state stores skip the `sizes`, `feeds` and `tables` locks on it.
     learned_size: AtomicU64,
     has_other_ranks: AtomicBool,
+    /// The ranks that the relay knows only in part, each with the publisher it said so of. A lane
+    /// that begins behind that chunk lacks the same blocks.
+    partial: Mutex<FxHashMap<u16, u64>>,
+}
+
+/// Whether the index applies the event as a clear.
+fn empties(event: &KvCacheEvent) -> bool {
+    let Some(Data::Cleared(cleared)) = &event.data else {
+        return false;
+    };
+    let owner = cleared.ownership.as_deref();
+    GroupsShown::default().admit(None, None, false, None, owner) == ApplyAdmission::Main
+}
+
+impl Feed {
+    /// Called for each batch, whether or not a row stands for its rank.
+    fn hears(&self, rank: u16, facts: BatchFacts, batch: &KvEventBatch) {
+        let publisher = facts.publisher_incarnation;
+        let mut partial = self.partial.lock();
+        if facts.snapshot.is_some_and(|chunk| chunk.unknown_before) {
+            partial.insert(rank, publisher);
+        } else if let Some(&said_by) = partial.get(&rank) {
+            let anew = facts.snapshot.is_some() || facts.sequence <= 1 || publisher != said_by;
+            if anew || batch.events.iter().any(empties) {
+                partial.remove(&rank);
+            }
+        }
+    }
 }
 
 impl KvAdapter {
@@ -642,6 +670,7 @@ impl KvAdapter {
             generation,
             learned_size: AtomicU64::new(0),
             has_other_ranks: AtomicBool::new(has_other_ranks),
+            partial: Mutex::default(),
         };
         feeds.insert(row, Arc::new(feed));
         self.feeds_view.store(Arc::new(feeds.clone()));
@@ -726,21 +755,14 @@ impl KvAdapter {
         for event in &batch.events {
             match &event.data {
                 Some(Data::Stored(_)) => stores = true,
-                Some(Data::Cleared(cleared)) => {
-                    clears_cache |= GroupsShown::default().admit(
-                        None,
-                        None,
-                        false,
-                        None,
-                        cleared.ownership.as_deref(),
-                    ) == ApplyAdmission::Main;
-                }
+                Some(Data::Cleared(_)) => clears_cache |= empties(event),
                 _ => {}
             }
         }
         let facts = AdmitFacts {
             batch: facts,
             clears_cache,
+            partial: feed.partial.lock().contains_key(&rank),
         };
         let mut record = None;
         let mut stats = None;
@@ -870,11 +892,12 @@ impl KvEventSink for KvAdapter {
         facts: BatchFacts,
         batch: &KvEventBatch,
     ) -> BatchOutcome {
-        let Some(row) = self.routed(id, rank) else {
-            return BatchOutcome::Skipped;
-        };
         let feeds = self.feeds_view.load();
         let Some(feed) = feeds.get(&id).filter(|feed| self.stands(feed)) else {
+            return BatchOutcome::Skipped;
+        };
+        feed.hears(rank, facts, batch);
+        let Some(row) = self.routed(id, rank) else {
             return BatchOutcome::Skipped;
         };
         let written = self.written_view.load();

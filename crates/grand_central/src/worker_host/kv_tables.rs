@@ -137,6 +137,7 @@ impl Drop for Lent<'_> {
 pub(super) struct AdmitFacts {
     pub(super) batch: BatchFacts,
     pub(super) clears_cache: bool,
+    pub(super) partial: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -620,6 +621,7 @@ impl KvTables {
         let facts = AdmitFacts {
             batch: facts,
             clears_cache: facts.clears,
+            partial: false,
         };
         self.admit_noted_cached(id, rank, &mut None, facts, body).0
     }
@@ -636,6 +638,7 @@ impl KvTables {
         let facts = AdmitFacts {
             batch: facts,
             clears_cache: facts.clears,
+            partial: false,
         };
         self.admit_noted_cached(id, rank, cached, facts, body).0
     }
@@ -702,6 +705,7 @@ impl KvTables {
             return (BatchOutcome::Skipped, AdmitNote::default());
         };
         *heard = true;
+        cursor.starts(facts.partial);
         let note = match admitted_with(cursor, held, facts.batch, facts.clears_cache) {
             Ok(note) => note,
             Err(outcome) => return (outcome, AdmitNote::default()),

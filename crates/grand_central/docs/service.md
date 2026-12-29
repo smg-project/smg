@@ -1473,7 +1473,7 @@ The spec slice includes retained generations with a store.
   Its `workers` are the rows that publish cache events: a rank of a data-parallel engine is a row.
   An index holds 1,024 rows, and a row stated past that is in no count.
 
-- A row heard from is live, or it is resyncing: a replay was asked whose batches have not arrived, or a gap left its set partial.
+- A row heard from is live, or it is resyncing: its replay has not arrived, or a gap or partial relay snapshot left its set partial.
   A row not heard from yet is in neither count.
   A row that a resync started over reads live until its next batch.
 

@@ -32,6 +32,7 @@ fn asked(store: &Kept, id: WorkerId, rank: u16) -> (BatchOutcome, AdmitNote) {
     let facts = AdmitFacts {
         batch: batch(1),
         clears_cache: false,
+        partial: false,
     };
     store
         .kv()

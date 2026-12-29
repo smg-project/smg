@@ -5,7 +5,7 @@ pub(super) const UPPER: &str = "http://a:8000#1";
 const BESIDE: &str = "http://a:8000#0";
 
 pub(super) const OTHER: &str = "http://b:8000";
-const AGAIN: &str = "http://a:8000#1-again";
+pub(super) const AGAIN: &str = "http://a:8000#1-again";
 const THIRD: &str = "http://a:8000#2";
 const FOURTH: &str = "http://b:8000#1";
 const FIFTH: &str = "http://b:8000#2";
@@ -27,7 +27,7 @@ pub(super) fn rank_facts(key: &str, engine: &str, dp_rank: u16) -> WorkerFacts {
 }
 
 pub(super) struct Ranked {
-    store: Arc<MemoryStore>,
+    pub(super) store: Arc<MemoryStore>,
     pub(super) tables: Arc<KvTables>,
     pub(super) host: KvHost<Members>,
     pub(super) sink: Arc<KvAdapter>,
