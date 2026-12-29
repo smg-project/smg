@@ -193,6 +193,18 @@ async fn an_event_past_the_bound_goes_out_as_it_comes() {
     assert_eq!(status.code(), Code::Ok, "{status}");
     assert_eq!(messages.len(), 2);
     assert_eq!(messages[0].data, long);
+
+    // The rest of a comment is a comment, whatever it looks like.
+    let comment = [&b":"[..], &long].concat();
+    let rest = b"data: [DONE]\n\ndata: {\"error\":\"lost\"}\n\n";
+    let chunks = [Bytes::from(comment), Bytes::from_static(rest)];
+    let route = post(move || async move {
+        let chunks = stream::iter(chunks.map(Ok::<_, Infallible>));
+        ([(header::CONTENT_TYPE, EVENTS)], Body::from_stream(chunks))
+    });
+    let (_, messages, status) = answer(&mut client(route, &[]), chat("{}")).await;
+    assert_eq!((status.code(), status.message()), (Code::Internal, "lost"));
+    assert_eq!(messages[1].data, &rest[..]);
 }
 
 #[tokio::test]
@@ -340,6 +352,16 @@ async fn a_stream_ends_with_its_last_event_whatever_its_body_does_then() {
         (&[ONE, DONE, COMMENT, ONE][..], &[ONE, DONE][..], Code::Ok),
         (&[ONE, LOST, DONE], &[ONE, LOST], Code::Internal),
         (&[COMMENT, ONE, DONE], &[COMMENT, ONE, DONE], Code::Ok),
+        (
+            &["data: 1\r\r", "data: [DONE]\r\r", ONE],
+            &["data: 1\r\r", "data: [DONE]\r\r"],
+            Code::Ok,
+        ),
+        (
+            &["\u{feff}data: [DONE]\n\n", ONE],
+            &["\u{feff}data: [DONE]\n\n"],
+            Code::Ok,
+        ),
     ] {
         let whole: &'static str = events.concat().leak();
         for chunks in [events.to_vec(), vec![whole]] {

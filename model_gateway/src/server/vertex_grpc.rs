@@ -31,7 +31,7 @@ use serde_json::{
     json,
     value::{RawValue, Value},
 };
-use smg_external_router::sse::SseDecoder;
+use smg_external_router::sse::parse_block;
 use tokio::time::{timeout_at, Instant};
 use tonic::{
     codec::{Codec, CompressionEncoding, EncodeBody, SingleMessageCompressionOverride, Streaming},
@@ -47,7 +47,7 @@ use crate::{
     middleware::sse_keepalive::names_event_stream,
     routers::common::{
         snapshot::WorkerRegistry,
-        sse_rechunk::{DELIMITER_OVERLAP, MAX_FRAME_BYTES},
+        sse_rechunk::{find_frame_end, DELIMITER_OVERLAP, MAX_FRAME_BYTES},
     },
 };
 
@@ -180,6 +180,7 @@ impl Vertex {
                 held: BytesMut::new(),
                 deadline,
                 failed: None,
+                continued: false,
                 closing: false,
                 ended: false,
             };
@@ -317,6 +318,8 @@ struct Events {
     held: BytesMut,
     deadline: Option<Instant>,
     failed: Option<Status>,
+    /// What is read next begins within an event of which a part is out.
+    continued: bool,
     /// The last event is out: `[DONE]`, or an error.
     closing: bool,
     ended: bool,
@@ -353,7 +356,10 @@ impl Events {
     /// The route's body ends by itself after its last event. One that a worker holds open does not
     /// hold the call, which has no other way to tell its client that the answer is complete.
     fn message(&mut self, mut events: Bytes) -> HttpBody {
-        if let Some((length, failed)) = last_event(&events) {
+        let ends = [&b"\n\n"[..], b"\r\n\r\n", b"\r\r"];
+        let whole = ends.iter().any(|end| events.ends_with(end));
+        let continued = std::mem::replace(&mut self.continued, !whole);
+        if let Some((length, failed)) = last_event(&events, continued) {
             events.truncate(length);
             self.failed = failed;
             self.closing = true;
@@ -374,9 +380,8 @@ impl Events {
         }
         let from = self.held.len().saturating_sub(DELIMITER_OVERLAP);
         self.held.extend_from_slice(&chunk);
-        let end =
-            |mark: &[u8]| memmem::rfind(&self.held[from..], mark).map(|at| from + at + mark.len());
-        let ready = match end(b"\n\n").max(end(b"\r\n\r\n")) {
+        let end = |from: usize| find_frame_end(&self.held, from).map(|(at, mark)| at + mark);
+        let ready = match std::iter::successors(end(from), |ended| end(*ended)).last() {
             Some(ended) => ended,
             None if self.held.len() > MAX_FRAME_BYTES => self.held.len(),
             None => 0,
@@ -431,19 +436,23 @@ fn refusal(http: StatusCode, headers: HeaderMap, body: &[u8]) -> Status {
 }
 
 /// The length of `events` up to the end of a stream's last one, `[DONE]` or an error, and the status
-/// of that error.
-fn last_event(events: &[u8]) -> Option<(usize, Option<Status>)> {
+/// of that error. The first of them is no whole event where it is `continued`.
+fn last_event(events: &[u8], continued: bool) -> Option<(usize, Option<Status>)> {
     let named = |mark: &[u8]| memmem::find(events, mark).is_some();
     if !named(b"[DONE]") && !named(b"\"error\"") {
         return None;
     }
-    let mut decoder = SseDecoder::with_max_size(events.len());
-    decoder.push(events).ok()?;
-    while let Some(event) = decoder.next_frame().or_else(|| decoder.flush()) {
-        let Ok(event) = event else {
+    let mut length = 0;
+    while length < events.len() {
+        let start = length;
+        length = find_frame_end(events, start).map_or(events.len(), |(at, mark)| at + mark);
+        let event = std::str::from_utf8(&events[start..length]).ok();
+        let event = event.filter(|_| start > 0 || !continued);
+        // A stream may begin with a byte order mark.
+        let event = event.and_then(|event| parse_block(event.trim_start_matches('\u{feff}')));
+        let Some(event) = event else {
             continue;
         };
-        let length = events.len() - decoder.buffered_len();
         if event.is_done() {
             return Some((length, None));
         }
