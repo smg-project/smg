@@ -801,6 +801,10 @@ impl<H: KvEventHost> KvEventCollector<H> {
                     let s = self.start();
                     Self::retire_or_defer(&mut handles, &s, worker, Some(old), &mut retired);
                 }
+                let rejoins = desired_kind == Some(SubscriptionKind::Loads)
+                    && old == slot_key
+                    && matches!(handles.get(old), Some(Slot::Removing(_)));
+                let rejoin = rejoins.then(|| handles.rejoin_next(old, worker, &model_id));
                 drop(handles);
                 if desired_kind.is_some() || matches!(left, Settled::Stop(_)) {
                     let msg = match (desired_kind.is_some(), same_kind.is_some()) {
@@ -812,6 +816,7 @@ impl<H: KvEventHost> KvEventCollector<H> {
                     info!(worker_url = %Endpoint::redacted_str(&url), "{msg}");
                 }
                 self.finish_removal(old, left).await;
+                drop(rejoin);
                 continue;
             }
             let Some(kind) = desired_kind else {
@@ -1805,6 +1810,13 @@ impl<H: KvEventHost> KvEventCollector<H> {
         }
         // Before the respawn: `Self::roster` retains any unheld filed member still alive.
         drop((held._retained, held.pending_upgrade));
+        // Ahead of the respawn, so that no worker misses its stream's connection and first records.
+        for rejoin in handles.take_rejoining(key).iter().filter_map(Weak::upgrade) {
+            let (worker, model_id) = &*rejoin;
+            if Self::still_held(start, worker) {
+                handles.join(key, worker, model_id.clone(), SubscriptionKind::Loads);
+            }
+        }
         Self::spawn_slot_task(handles, start, key);
         Self::notify_model_left(handles, start, &held.model_id, held.kind);
         Self::complete_retiring(handles, start, held.retiring);

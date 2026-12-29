@@ -43,10 +43,14 @@ pub(super) type MemberConn = (Arc<dyn Worker>, Arc<AtomicBool>);
 pub(super) type DrainedSlot<T> = (String, T, Vec<MemberConn>, bool);
 type DrainingMember = (usize, Weak<dyn Worker>, Arc<AtomicBool>);
 type Wanted = (SubscriptionKind, Arc<dyn Worker>, String);
+pub(super) type Rejoin = (Arc<dyn Worker>, String);
 
 struct EngineSlot<T> {
     members: HashMap<String, Member>,
     task: Option<T>,
+    /// Who joins for loads as the slot's next stream starts. The call that moves the worker holds
+    /// the entry, so a dropped call joins nothing.
+    rejoining: Vec<Weak<Rejoin>>,
 }
 
 impl<T> Default for EngineSlot<T> {
@@ -54,6 +58,7 @@ impl<T> Default for EngineSlot<T> {
         Self {
             members: HashMap::new(),
             task: None,
+            rejoining: Vec::new(),
         }
     }
 }
@@ -370,6 +375,23 @@ impl<T> Slots<T> {
         }
         self.waiting_count -= usize::from(old.as_ref().is_some_and(|m| m.waiting_for_place));
         old
+    }
+
+    pub(super) fn rejoin_next(
+        &mut self,
+        key: &str,
+        worker: &Arc<dyn Worker>,
+        model_id: &str,
+    ) -> Option<Arc<Rejoin>> {
+        let slot = self.engines.get_mut(key)?;
+        let rejoin = Arc::new((Arc::clone(worker), model_id.to_string()));
+        slot.rejoining.push(Arc::downgrade(&rejoin));
+        Some(rejoin)
+    }
+
+    pub(super) fn take_rejoining(&mut self, key: &str) -> Vec<Weak<Rejoin>> {
+        let slot = self.engines.get_mut(key);
+        slot.map_or_else(Vec::new, |s| std::mem::take(&mut s.rejoining))
     }
 
     pub(super) fn member(&self, key: &str, url: &str) -> Option<&Member> {

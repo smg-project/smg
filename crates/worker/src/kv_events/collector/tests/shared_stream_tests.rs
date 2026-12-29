@@ -6953,6 +6953,68 @@ impl PushedLoadSink for LoadAndConnectSink {
     }
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_carrier_that_switches_to_loads_is_reached_from_the_next_streams_connection_on() {
+    use std::{future::Future, pin::pin, task::Context};
+
+    for (base, replaced) in [
+        ("grpc://shared-switch.invalid:9020", false),
+        ("grpc://shared-switch-new.invalid:9020", true),
+    ] {
+        let cached = vec![Ok(load_of(0, 77)), Ok(load_of(1, 88))];
+        let engine = ScriptedEngine::new(Script::Split {
+            events: Box::new(Script::StreamOpen(vec![Ok(load_of(1, 1))])),
+            loads: Box::new(Script::StreamOpen(cached)),
+        });
+        let collector = new_collector();
+        let sink = Arc::new(LoadAndConnectSink::default());
+        collector.set_load_sink(&sink);
+        let [carrier, sibling] = [0, 1].map(|rank| engine.rank_worker(base, rank, 4));
+        let seeded = [
+            (&carrier, SubscriptionKind::Events),
+            (&sibling, SubscriptionKind::Loads),
+        ];
+        seed_shared_slot(&collector, base, &seeded).await;
+        let delivered = |record| sink.records.lock().contains(&record);
+        sink.wait_for("the events stream delivers", || {
+            delivered((object(&sibling), 1, 1))
+        })
+        .await;
+
+        sink.clear();
+        let moved = if replaced {
+            engine.rank_worker(base, 0, 4)
+        } else {
+            Arc::clone(&carrier)
+        };
+        let to_loads = |_: &Arc<dyn Worker>| Some(SubscriptionKind::Loads);
+        let mut switch = pin!(collector.reconcile_worker(&moved, to_loads));
+        let mut cx = Context::from_waker(futures::task::noop_waker_ref());
+        assert!(switch.as_mut().poll(&mut cx).is_pending());
+        sink.wait_for("the loads stream delivers its cached records", || {
+            delivered((object(&sibling), 1, 88))
+        })
+        .await;
+        let connected = sink.connected.lock().clone();
+        assert!(
+            connected.contains(&object(&moved)),
+            "replaced={replaced}: the loads stream told the switching rank that it connected"
+        );
+        assert!(
+            delivered((object(&moved), 0, 77)),
+            "replaced={replaced}: the switching rank got the first record the engine had for it"
+        );
+        switch.await;
+        assert_eq!(
+            reach(&collector, base).await,
+            objects([&moved, &sibling]),
+            "the switch filed the rank once"
+        );
+        assert_eq!(engine.calls().len(), 2, "one stream after the switch");
+        collector.stop().await;
+    }
+}
+
 #[traced_test]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn restarting_a_shared_loads_rank_keeps_its_connection_and_first_record() {
