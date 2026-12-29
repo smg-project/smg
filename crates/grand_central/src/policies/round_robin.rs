@@ -180,6 +180,53 @@ impl RoundRobin {
             }
         }
     }
+
+    /// Atomically reads `key`'s cursor, runs `next(cur) -> (value, step)`, and advances by `step`
+    /// so bounded draws and fallback scans share one rotation cursor.
+    pub(crate) fn advance_to<T>(&self, key: u64, next: impl Fn(u64) -> (T, u64)) -> T {
+        let (index, tag) = Self::bucket_of(key);
+        let ways = &self.buckets[index].ways;
+        loop {
+            let mut empty = None;
+            for way in ways {
+                let mut word = way.load(Ordering::Relaxed);
+                while word & !POSITION_MASK == tag {
+                    let cur = word & POSITION_MASK;
+                    let (value, step) = next(cur);
+                    match way.compare_exchange_weak(
+                        word,
+                        tag | (cur.wrapping_add(step) & POSITION_MASK),
+                        Ordering::Relaxed,
+                        Ordering::Relaxed,
+                    ) {
+                        Ok(_) => return value,
+                        Err(actual) => word = actual,
+                    }
+                }
+                if word == EMPTY_SLOT && empty.is_none() {
+                    empty = Some((way, word));
+                }
+            }
+            let claim = self.claims.fetch_add(1, Ordering::Relaxed);
+            let start = Self::start_of(claim);
+            let (value, step) = next(start);
+            let (way, word) = empty.unwrap_or_else(|| {
+                let way = &ways[(claim as usize) % WAYS];
+                (way, way.load(Ordering::Relaxed))
+            });
+            if way
+                .compare_exchange(
+                    word,
+                    tag | (start.wrapping_add(step) & POSITION_MASK),
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                )
+                .is_ok()
+            {
+                return value;
+            }
+        }
+    }
 }
 
 impl Lifecycle for RoundRobin {}

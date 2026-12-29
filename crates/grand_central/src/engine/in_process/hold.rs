@@ -1016,6 +1016,7 @@ pub(super) fn single<'a>(
 
 fn holders_share(
     own: Loaded<'_, '_>,
+    members: &PoolMembers,
     facts: &RequestFacts<'_>,
     cx: &Constraints<'_>,
     owed: bool,
@@ -1027,7 +1028,10 @@ fn holders_share(
             .profile_reads_affinity(facts.model, facts.phase);
     reads.then(|| {
         let blocks = facts.blocks(spec.block_size());
-        overlap::deepest(facts.feed(), cx.places, blocks).share()
+        let excluded = cx
+            .hard_excluded
+            .map(|hard| (hard, members.records(spec, &own.clock).fixed()));
+        overlap::deepest(facts.feed(), cx.places, excluded, blocks).share()
     })
 }
 
@@ -1172,7 +1176,7 @@ fn single_sized<'a>(
     let mut taken = None;
     let stepped = single::SteppedBy(|facts: &RequestFacts<'_>, cx: &Constraints<'_>| {
         once(&mut taken, || {
-            let share = holders_share(own, facts, cx, owing.is_some());
+            let share = holders_share(own, members, facts, cx, owing.is_some());
             match (owing, load_limits) {
                 (None, Some(load_limits)) => {
                     load_limited_step(own, load_limits, facts, late, asker, now, share)

@@ -992,7 +992,7 @@ impl Engine {
         self.seat_flags & super::ESTIMATES != 0
     }
 
-    #[cfg(any(feature = "follower", feature = "controller"))]
+    #[cfg(feature = "in-process")]
     pub(crate) fn estimate_takers<'a, 'f>(
         &'a self,
         facts: &'f RequestFacts<'f>,
@@ -1029,6 +1029,15 @@ impl Engine {
                 };
                 Some(at)
             })
+    }
+
+    #[cfg(feature = "in-process")]
+    pub(crate) fn binding_has_uncached_gate(&self, at: usize, prompt_size: u32) -> bool {
+        self.by_model
+            .as_deref()
+            .and_then(|by_model| by_model.asked.get(at))
+            .and_then(|asks| asks.uncached)
+            .is_some_and(|(least, most)| !(least == 0 && most >= prompt_size))
     }
 
     #[cfg(any(feature = "follower", feature = "controller"))]

@@ -19,7 +19,7 @@ use crate::{
         decision_engine::DecisionRefused,
         framework::{Canary, EncodeItems, NumberHolds, ShedOver},
         in_process::{call::ASKS, lists::LentList, request::WorkerRule, Loaded},
-        view::Phase,
+        view::{contains_sorted_u32, Candidate, Phase},
         Demands, EncodeLists, PairLists, WorkerLists,
     },
     tracking::Placement,
@@ -199,19 +199,62 @@ pub(super) fn single<'a>(
         return super::single(engine, request, Some(list), &mut call);
     };
     // The read may fill the list's cell, so it runs under the engine's catch.
+    let has_native_hard = request.demands.native_realtime
+        && (!request.tried.is_empty() || !request.tried_engines.is_empty());
     let mut meeting = Vec::new();
-    let narrowed = !request.demands.is_none()
-        && engine
+    let mut excluded_places = Vec::new();
+    let mut excluded_engines = Vec::new();
+    let mut fixed_engines: Option<&[Candidate]> = None;
+    let narrowed = if !request.demands.is_none() || has_native_hard {
+        engine
             .caught(|| {
                 let records = engine.members_of(list).records(spec, &engine.clock);
-                let unmet = records.meeting(request.demands, None, &mut meeting);
-                Ok(unmet.is_some())
+                if has_native_hard {
+                    for &id in request.tried {
+                        if let Some(place) = records.place_of(id) {
+                            excluded_places.push(place);
+                        }
+                    }
+                    if excluded_places.len() > 1 {
+                        excluded_places.sort_unstable();
+                        excluded_places.dedup();
+                    }
+                    for &id in request.tried_engines {
+                        if let Some(engine_idx) = records.engine_index_of(id) {
+                            excluded_engines.push(engine_idx);
+                        }
+                    }
+                    if excluded_engines.len() > 1 {
+                        excluded_engines.sort_unstable();
+                        excluded_engines.dedup();
+                    }
+                    if !excluded_engines.is_empty() {
+                        fixed_engines = Some(records.fixed());
+                    }
+                }
+                if request.demands.is_none() || records.all_meet(request.demands) {
+                    Ok(false)
+                } else {
+                    Ok(records
+                        .meeting(request.demands, None, &mut meeting)
+                        .is_some())
+                }
             })
-            .map_err(Unplaced::Refused)?;
+            .map_err(Unplaced::Refused)?
+    } else {
+        false
+    };
     let mut meets = meeting.iter().copied().peekable();
+    let mut skip_places = excluded_places.iter().copied().peekable();
     let place = match reached(&list.workers[..], named, |place, worker| {
         let met = !narrowed || meets.next_if_eq(&place).is_some();
-        met && worker.is_available() && admitted(request, worker)
+        let skipped = skip_places.next_if_eq(&place).is_some()
+            || fixed_engines.is_some_and(|fixed| {
+                fixed
+                    .get(place as usize)
+                    .is_some_and(|row| contains_sorted_u32(&excluded_engines, row.engine))
+            });
+        met && !skipped && worker.is_available() && admitted(request, worker)
     }) {
         Reached::NoneToCount => {
             call.unkeyed = true;

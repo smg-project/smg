@@ -688,6 +688,115 @@ fn a_served_send_to_a_holder_counts_the_prompt_left_to_prefill_under_the_credit(
 }
 
 #[test]
+fn a_native_hard_exclusion_keeps_prefix_credit_and_named_worker_enforcement() {
+    use smg_worker::realtime::{
+        NativeRealtimeCapabilities, RealtimeAudioEncoding, RealtimeAudioFormat, RealtimeOperation,
+        RealtimeSessionLimits, RealtimeTurnDetection, REALTIME_NATIVE_CAPABILITIES_LABEL,
+        REALTIME_PROTOCOL_VERSION,
+    };
+
+    let pcm16k = RealtimeAudioFormat {
+        encoding: RealtimeAudioEncoding::PcmS16le,
+        sample_rate_hz: 16_000,
+        channels: 1,
+    };
+    let encoded = NativeRealtimeCapabilities {
+        protocol_version: REALTIME_PROTOCOL_VERSION,
+        min_protocol_version: REALTIME_PROTOCOL_VERSION,
+        max_protocol_version: REALTIME_PROTOCOL_VERSION,
+        engine: "vllm".to_owned(),
+        model_id: BOOKED.to_owned(),
+        model_revision: String::new(),
+        operations: vec![RealtimeOperation::Transcription],
+        supported_input_formats: vec![pcm16k],
+        native_input_format: pcm16k,
+        supported_turn_detection: vec![RealtimeTurnDetection::Manual],
+        max_sessions: 4,
+        data_parallel_size: 1,
+        available_dp_ranks: vec![0],
+        limits: RealtimeSessionLimits::default(),
+        emits_provisional_partials: false,
+        supports_language_hint: false,
+        supports_prompt_hint: false,
+        emits_pre_commit_partials: false,
+        segment_duration_ms: None,
+    }
+    .encode_label()
+    .expect("valid native capabilities");
+
+    let store = Arc::new(MemoryStore::new());
+    let workers = WorkerObjects::new(Arc::clone(&store));
+    store.lend_cache_indexes(workers.cache_indexes());
+    let (objects, tables) = (workers.holder(), workers.kv_tables());
+    store
+        .apply(crediting(true))
+        .expect("above the unbound start");
+    let make_worker = |key: &str| {
+        let mut facts = WorkerFacts {
+            key: key.to_owned(),
+            engine: key.to_owned(),
+            incarnation: 1,
+            wire_modes: WireModes::GRPC,
+            models: vec![BOOKED.to_owned()],
+            dp_size: 1,
+            signals: Signals {
+                events: true,
+                ..Signals::default()
+            },
+            ..WorkerFacts::default()
+        };
+        facts.labels.insert(
+            REALTIME_NATIVE_CAPABILITIES_LABEL.to_owned(),
+            encoded.clone(),
+        );
+        written_ready(&store, &objects, facts)
+    };
+    let cached = make_worker("grpc://events-cached:50051");
+    let other = make_worker("grpc://events-other:50051");
+    let head: Vec<u64> = (1..=256).collect();
+    assert_eq!(
+        stored_chain(&tables, cached, 1, &head),
+        BatchOutcome::Applied
+    );
+    MemoryStore::set_term(&store, 1);
+    let now = Instant::now();
+    let _hand = open(&store, GATEWAY);
+    let mut frame = frame_for(BOOKED, 1, 1);
+    frame.demands = Some(proto::Demands {
+        native_realtime: true,
+        ..proto::Demands::default()
+    });
+    frame.tried_engines = vec![other.0];
+    frame.named_worker = Some(0);
+    let facts = frame.facts.as_mut().expect("the case's frame has facts");
+    facts.block_hashes = (1..=512).collect();
+    facts.hash_kind = proto::HashKind::Token.into();
+    facts.prompt_tokens = 512 * 16;
+    let request = Checked::new(frame).expect("named native frame with tried_engines passes");
+    let taken = taken_at(&request, GATEWAY, (now, now), None);
+    let (mut frames, own) = (FrameBuffers::default(), Part::default());
+    let loads = Arc::new(LoadSnapshot::default());
+    let (stated, lease) = store.deciding(|world| {
+        let decided = decide(&store, world, &objects, &taken, &mut frames, &loads, &own);
+        let (decision, booked) = decided.expect("the engine decides");
+        let stated = decision.pick().expect("a pick over a ready list").overlap();
+        let filed = issue(&store, world, &objects, &taken, 1, &decision, booked);
+        (stated, filed.expect("files").expect("lease"))
+    });
+    assert_eq!(lease.booked, cached, "picks unexcluded cached holder");
+    assert_eq!(
+        (stated.blocks, stated.of, stated.source),
+        (256, 512, OverlapSource::Index),
+        "hard exclusion must preserve prefix affinity lookup"
+    );
+    assert_eq!(
+        sent_tokens(&store, cached),
+        4_096,
+        "uncached credit still deducts the 256 cached blocks"
+    );
+}
+
+#[test]
 fn a_served_dispatch_behind_its_picks_first_target_counts_whole_under_the_credit() {
     let store = Arc::new(MemoryStore::new());
     let objects = holder(&store);
@@ -1425,4 +1534,155 @@ fn a_controller_accepts_a_canary_that_reads_a_ring_by_a_place_of_its_own_over_an
             );
         }
     }
+}
+
+#[test]
+fn stale_tried_engines_at_attempt_zero_takes_no_round_robin_turn() {
+    use smg_worker::realtime::{
+        NativeRealtimeCapabilities, RealtimeAudioEncoding, RealtimeAudioFormat, RealtimeOperation,
+        RealtimeSessionLimits, RealtimeTurnDetection, REALTIME_NATIVE_CAPABILITIES_LABEL,
+        REALTIME_PROTOCOL_VERSION,
+    };
+
+    let store = Arc::new(MemoryStore::new());
+    let objects = holder(&store);
+    store
+        .apply(preset("round_robin", 1))
+        .expect("above the unbound start");
+    let pcm16k = RealtimeAudioFormat {
+        encoding: RealtimeAudioEncoding::PcmS16le,
+        sample_rate_hz: 16_000,
+        channels: 1,
+    };
+    let encoded = NativeRealtimeCapabilities {
+        protocol_version: REALTIME_PROTOCOL_VERSION,
+        min_protocol_version: REALTIME_PROTOCOL_VERSION,
+        max_protocol_version: REALTIME_PROTOCOL_VERSION,
+        engine: "vllm".to_owned(),
+        model_id: BOOKED.to_owned(),
+        model_revision: String::new(),
+        operations: vec![RealtimeOperation::Transcription],
+        supported_input_formats: vec![pcm16k],
+        native_input_format: pcm16k,
+        supported_turn_detection: vec![RealtimeTurnDetection::Manual],
+        max_sessions: 4,
+        data_parallel_size: 1,
+        available_dp_ranks: vec![0],
+        limits: RealtimeSessionLimits::default(),
+        emits_provisional_partials: false,
+        supports_language_hint: false,
+        supports_prompt_hint: false,
+        emits_pre_commit_partials: false,
+        segment_duration_ms: None,
+    }
+    .encode_label()
+    .expect("encode caps");
+    let workers: Vec<WorkerId> = (0..40)
+        .map(|i| {
+            let key = format!("grpc://stale-rr-{i:02}:50051");
+            let mut facts = WorkerFacts {
+                key: key.clone(),
+                engine: key,
+                incarnation: 1,
+                wire_modes: WireModes::GRPC,
+                models: vec![BOOKED.to_owned()],
+                dp_size: 1,
+                ..WorkerFacts::default()
+            };
+            facts.labels.insert(
+                REALTIME_NATIVE_CAPABILITIES_LABEL.to_owned(),
+                encoded.clone(),
+            );
+            written_ready(&store, &objects, facts)
+        })
+        .collect();
+    MemoryStore::set_term(&store, 1);
+    let now = Instant::now();
+    let _hand = open(&store, GATEWAY);
+    let (mut frames, own) = (FrameBuffers::default(), Part::default());
+    let loads = Arc::new(LoadSnapshot::default());
+    let mut seq = 1_u8;
+    let mut run_frame = |stale: bool| {
+        let mut frame = frame_for(BOOKED, seq, u64::from(seq));
+        seq += 1;
+        if stale {
+            frame.demands = Some(proto::Demands {
+                native_realtime: true,
+                ..proto::Demands::default()
+            });
+            frame.tried_engines = vec![0xDEAD_BEEF_CAFE_0001];
+        }
+        let request = Checked::new(frame).expect("valid frame");
+        let taken = taken_at(&request, GATEWAY, (now, now), None);
+        store.deciding(|world| {
+            let (decision, _) = decide(&store, world, &objects, &taken, &mut frames, &loads, &own)
+                .expect("decides");
+            decision
+                .pick()
+                .expect("pick")
+                .targets
+                .first()
+                .expect("t")
+                .id
+        })
+    };
+    let mut firsts = Vec::new();
+    for _ in 0..8 {
+        firsts.push(run_frame(false));
+        let _ = run_frame(true);
+    }
+    let start = workers
+        .iter()
+        .position(|&id| id == firsts[0])
+        .expect("in pool");
+    let expected: Vec<WorkerId> = (0..8)
+        .map(|i| workers[(start + i) % workers.len()])
+        .collect();
+    assert_eq!(firsts, expected);
+
+    // Exact native retries with identical surviving workers share one round-robin rotation even
+    // when one carries an extra departed or duplicate worker ID in `tried`.
+    let mut run_exact = |tried: Vec<u64>| {
+        let mut frame = frame_for(BOOKED, seq, u64::from(seq));
+        seq += 1;
+        let facts = frame.facts.as_mut().expect("facts");
+        facts.attempt = 1;
+        facts.tried = tried;
+        frame.demands = Some(proto::Demands {
+            native_realtime: true,
+            ..proto::Demands::default()
+        });
+        let request = Checked::new(frame).expect("valid frame");
+        let taken = taken_at(&request, GATEWAY, (now, now), None);
+        store.deciding(|world| {
+            let (decision, _) = decide(&store, world, &objects, &taken, &mut frames, &loads, &own)
+                .expect("decides");
+            decision
+                .pick()
+                .expect("pick")
+                .targets
+                .first()
+                .expect("t")
+                .id
+        })
+    };
+    let base_tried = vec![workers[9].0, workers[10].0, workers[11].0];
+    let mut with_departed = base_tried.clone();
+    with_departed.push(workers[9].0);
+    with_departed.push(0xDEAD_BEEF_CAFE_0002);
+    let pick_a = run_exact(base_tried);
+    let pick_b = run_exact(with_departed);
+    let mut next = (workers
+        .iter()
+        .position(|&id| id == pick_a)
+        .expect("pick_a in pool")
+        + 1)
+        % workers.len();
+    while (9..=11).contains(&next) {
+        next = (next + 1) % workers.len();
+    }
+    assert_eq!(
+        pick_b, workers[next],
+        "departed or duplicate exact IDs must not split round-robin retry rotation"
+    );
 }

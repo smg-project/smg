@@ -577,7 +577,7 @@ async fn session(
         leases_restored,
         pins_restored,
         vetoes_restored: u32::try_from(vetoes_restored).unwrap_or(u32::MAX),
-        supports_tried_engines: false,
+        supports_tried_engines: true,
     };
     let (mut sizes_told, mut total, mut bytes) = (0, 0, welcome.encoded_len());
     if let Some(tables) = shared.objects.kv_tables() {

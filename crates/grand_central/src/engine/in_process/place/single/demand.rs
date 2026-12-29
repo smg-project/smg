@@ -26,7 +26,7 @@ pub(super) fn demanding<'a, 'l>(
     list: Option<LentList<'l>>,
     call: &mut Call<'l>,
 ) -> Result<Placement<'a>, Unplaced> {
-    let first = request.attempt == 0 && request.tried.is_empty();
+    let first = !request.is_retry();
     let runtime = Demands {
         runtime: request.demands.runtime,
         ..Demands::default()

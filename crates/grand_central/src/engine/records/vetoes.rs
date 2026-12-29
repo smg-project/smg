@@ -3,7 +3,7 @@
 
 use crate::engine::{
     framework::Engine,
-    view::{Candidate, Constraints, Phase},
+    view::{Candidate, Constraints, HardExclusions, MaskDigest, Phase, RequestFacts},
 };
 
 /// Call only for standing vetoes, with all rows written for this decision in its thread's buffer. A
@@ -37,6 +37,37 @@ pub(crate) fn written<'a>(
         held: &[],
         ..*cx
     }
+}
+
+/// Preserves the `stalled` digest on `HardExclusions` after [`written`] clears `cx.stalled` onto
+/// rows, so `hard_retry_turn_key` hashes it only when the selected profile checks `Healthy`.
+#[cold]
+#[inline(never)]
+pub(super) fn preserve_hard<'b, 'a: 'b>(
+    engine: &Engine,
+    facts: &RequestFacts<'_>,
+    fixed: &[Candidate],
+    cx: &Constraints<'a>,
+    slot: &'b mut HardExclusions<'a>,
+) -> Option<&'b HardExclusions<'a>> {
+    let hard = cx.hard_excluded?;
+    if !engine.needs_hard_retry_digest_for(
+        facts.model,
+        facts.phase,
+        || *facts,
+        |req| req.held_tokens,
+    ) {
+        return cx.hard_excluded;
+    }
+    let digest = hard
+        .stalled_digest
+        .unwrap_or_else(|| MaskDigest::from_admitted(fixed, cx.stalled, *hard));
+    *slot = HardExclusions {
+        stalled_digest: Some(digest),
+        written_stalled: true,
+        ..*hard
+    };
+    Some(slot)
 }
 
 #[cfg(test)]

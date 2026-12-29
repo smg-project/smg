@@ -1431,6 +1431,167 @@ fn selection_class_records_tree_and_event_branches_and_outcomes() {
     assert_eq!(class_of(&rr), None);
 }
 
+#[test]
+fn deepest_ignores_hard_excluded_holders_in_named_and_column_feeds() {
+    let fixed = [
+        Candidate {
+            position: 0,
+            engine: 10,
+            ..Candidate::default()
+        },
+        Candidate {
+            position: 1,
+            engine: 20,
+            ..Candidate::default()
+        },
+    ];
+    let holders = [
+        AffinityHolder {
+            row: 0,
+            overlap_blocks: 256,
+            predicted_blocks: 0,
+        },
+        AffinityHolder {
+            row: 1,
+            overlap_blocks: 64,
+            predicted_blocks: 0,
+        },
+    ];
+    let column = [
+        AffinityFacts {
+            overlap_blocks: 256,
+            ..AffinityFacts::default()
+        },
+        AffinityFacts {
+            overlap_blocks: 64,
+            ..AffinityFacts::default()
+        },
+    ];
+    let tree_holders = [AffinityHolder {
+        row: 0,
+        overlap_blocks: 256,
+        predicted_blocks: 0,
+    }];
+    let named = Feed::Named(AffinityRows {
+        holders: &holders,
+        ..AffinityRows::default()
+    });
+    let tree = Feed::Named(AffinityRows {
+        holders: &tree_holders,
+        tree: Some(TreeMatch::new(4_096, 8_192)),
+        ..AffinityRows::default()
+    });
+    let col = Feed::Column(&column);
+    for hard in [
+        HardExclusions {
+            places: &[0],
+            engines: &[],
+            stalled_digest: None,
+            written_stalled: false,
+        },
+        HardExclusions {
+            places: &[],
+            engines: &[10],
+            stalled_digest: None,
+            written_stalled: false,
+        },
+    ] {
+        let excl = Some((&hard, fixed.as_slice()));
+        for places in [None, Some([0, 1].as_slice())] {
+            assert_eq!(deepest(named, places, excl, 512).blocks, 64);
+            assert_eq!(deepest(col, places, excl, 512).blocks, 64);
+            assert_eq!(deepest(tree, places, excl, 512), Overlap::NONE);
+        }
+
+        // `Column::note_direct` filters while populating, ignoring zero, empty, and excluded rows.
+        let all_filter = ColumnFilter {
+            eligible: Eligible::All,
+            excluded: excl,
+        };
+        let mut noted = Column::default();
+        noted.note_direct(0, 256, &all_filter);
+        noted.note_direct(1, 0, &all_filter);
+        noted.note_direct(1, 64, &all_filter);
+        noted.note_direct(2, 32, &all_filter);
+        assert_eq!(noted.deepest(), 64);
+        let mask = [0b01_u64];
+        let bits_filter = ColumnFilter {
+            eligible: Eligible::Bits(&mask),
+            excluded: excl,
+        };
+        let mut masked = Column::default();
+        masked.note_direct(0, 256, &bits_filter);
+        masked.note_direct(1, 64, &bits_filter);
+        assert_eq!(masked.deepest(), 0);
+        let places_filter = ColumnFilter {
+            eligible: Eligible::Places(&[1]),
+            excluded: None,
+        };
+        let mut by_places = Column::default();
+        by_places.note_direct(0, 256, &places_filter);
+        by_places.note_direct(1, 64, &places_filter);
+        assert_eq!(by_places.deepest(), 64);
+        let empty_filter = ColumnFilter {
+            eligible: Eligible::Places(&[]),
+            excluded: excl,
+        };
+        let mut skipped = Column::default();
+        skipped.note_direct(1, 64, &empty_filter);
+        assert_eq!(skipped.deepest(), 0);
+
+        // `with_noted_column` hits only when `rows`, `places`, and `excluded` match.
+        let cached = NotedColumn {
+            key: noted_key(&column, None, excl),
+            blocks: 123,
+        };
+        let (matched, mismatch_places, mismatch_excl, cleared) =
+            with_noted_column(Some(cached), || {
+                (
+                    deepest(col, None, excl, 512).blocks,
+                    deepest(col, Some(&[1]), excl, 512).blocks,
+                    deepest(col, None, None, 512).blocks,
+                    with_noted_column(None, || deepest(col, None, excl, 512).blocks),
+                )
+            });
+        assert_eq!(
+            (matched, mismatch_places, mismatch_excl, cleared),
+            (123, 64, 256, 64)
+        );
+    }
+
+    // Direct `Feed::Column` skips `fixed` lookups for zero-overlap rows.
+    let mut sparse = vec![AffinityFacts::default(); 512];
+    sparse[0].overlap_blocks = 256;
+    sparse[1].overlap_blocks = 64;
+    let hard = HardExclusions {
+        places: &[],
+        engines: &[10],
+        stalled_digest: None,
+        written_stalled: false,
+    };
+    assert_eq!(
+        deepest(
+            Feed::Column(&sparse),
+            None,
+            Some((&hard, fixed.as_slice())),
+            512
+        )
+        .blocks,
+        64
+    );
+    // Unsorted `places` slice still yields the deepest admitted entry without binary-searching it.
+    assert_eq!(
+        deepest(
+            Feed::Column(&sparse),
+            Some(&[1, 0]),
+            Some((&hard, fixed.as_slice())),
+            512
+        )
+        .blocks,
+        64
+    );
+}
+
 impl Affinity {
     #[cfg(feature = "controller")]
     pub(crate) fn flushed_models_len(&self) -> usize {

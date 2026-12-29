@@ -596,6 +596,74 @@ fn a_pick_of_two_writes_the_records_of_the_two_workers_it_draws() {
     assert_eq!(decision.pick().expect("a pick").targets.len(), 2);
     assert_eq!(written.get(), 2, "two records of 512");
 
+    // Hard exclusions keep bounded power-of-two probes on a warm 512-worker pool.
+    use crate::engine::view::HardExclusions;
+    let first_pos = decision
+        .pick()
+        .expect("a pick")
+        .targets
+        .first()
+        .expect("t")
+        .position;
+    let first_engine = pool.fixed()[first_pos as usize].engine;
+    let excl_places = [first_pos];
+    let excl_engines = [first_engine];
+    for hard in [
+        HardExclusions {
+            places: &excl_places,
+            engines: &[],
+            stalled_digest: None,
+            written_stalled: false,
+        },
+        HardExclusions {
+            places: &[],
+            engines: &excl_engines,
+            stalled_digest: None,
+            written_stalled: false,
+        },
+    ] {
+        let excluded_cx = Constraints {
+            hard_excluded: Some(&hard),
+            ..Constraints::default()
+        };
+        // Warm thread-local buffer once.
+        let mut warm_facts = single();
+        warm_facts.now_micros = live.now_micros();
+        let _ = decide(
+            spec.engine(),
+            &pool,
+            &workers,
+            &live,
+            &mut warm_facts,
+            &Constraints::default(),
+        );
+        for seed in 0_u64..16 {
+            let mut retry_facts = single();
+            retry_facts.seed = seed;
+            retry_facts.now_micros = live.now_micros();
+            RECORDS_WRITTEN.with(|w| w.set(0));
+            let picked = decide(
+                spec.engine(),
+                &pool,
+                &workers,
+                &live,
+                &mut retry_facts,
+                &excluded_cx,
+            );
+            let reads = RECORDS_WRITTEN.with(Cell::get);
+            assert_eq!(
+                reads, 2,
+                "bounded probe with hard exclusion read {reads} of 512"
+            );
+            let chosen = picked.pick().expect("a pick");
+            assert_eq!(chosen.targets.len(), 2);
+            assert!(
+                chosen.targets.iter().all(|t| t.position != first_pos),
+                "excluded worker must never be returned"
+            );
+        }
+    }
+
     let few = fleet(DRAW_FROM - 1);
     let pool = PoolRecords::new(&few, &spec, &clock);
     let unsaid = pool.facts(&live, false);
@@ -1812,4 +1880,1102 @@ fn plain_draw_through_pool_records_writes_an_overlapping_holder_and_warming_row_
             }
         }
     }
+}
+
+#[test]
+fn scoped_plugin_sees_fresh_excluded_row_on_consecutive_decision() {
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    use crate::{
+        document::spec::Needs,
+        engine::{
+            framework::{Binding, DecisionScope, Filter, Plan, Profile},
+            view::HardExclusions,
+        },
+        stages::{lifecycle::Lifecycle, pickers::Best},
+    };
+
+    #[derive(Debug)]
+    struct Observed(Arc<AtomicU32>);
+
+    impl Lifecycle for Observed {}
+
+    impl DecisionScope for Observed {
+        fn open(&self, _: &RequestFacts<'_>, candidates: &[Candidate], _: &PoolFacts<'_>) {
+            self.0.store(candidates[0].in_flight, Ordering::SeqCst);
+        }
+
+        fn close(&self) {}
+    }
+
+    impl Filter for Observed {
+        fn name(&self) -> &'static str {
+            "observed"
+        }
+
+        fn keep(&self, _: &RequestFacts<'_>, _: &Candidate, _: &Constraints<'_>) -> bool {
+            true
+        }
+
+        fn scope(&self) -> Option<&dyn DecisionScope> {
+            Some(self)
+        }
+    }
+
+    let seen = Arc::new(AtomicU32::new(u32::MAX));
+    let engine = Engine::new(
+        vec![
+            Profile {
+                name: "scoped".to_owned(),
+                filters: vec![Box::new(Observed(Arc::clone(&seen)))],
+                scorers: Vec::new(),
+                picker: Box::new(Best),
+            },
+            Profile {
+                name: "plain".to_owned(),
+                filters: Vec::new(),
+                scorers: Vec::new(),
+                picker: Box::new(Best),
+            },
+        ],
+        vec![
+            Binding {
+                model: "other".into(),
+                plan: Plan::Single,
+                profile: 0,
+                decode_profile: None,
+                shadow: None,
+                decode_shadow: None,
+                sessions: None,
+            },
+            Binding {
+                model: "*".into(),
+                plan: Plan::Single,
+                profile: 1,
+                decode_profile: None,
+                shadow: None,
+                decode_shadow: None,
+                sessions: None,
+            },
+        ],
+        1,
+        Needs::default(),
+    );
+    let (spec, clock) = (applied("least_load"), DecisionClock::new());
+    let workers = fleet(4);
+    let pool = PoolRecords::new(&workers, &spec, &clock);
+    for _ in 0..5 {
+        workers[0].increment_load();
+    }
+    let live = Live::at(&engine, &clock, Instant::now(), None, None);
+    let mut facts = single();
+    facts.model = "other";
+    facts.now_micros = live.now_micros();
+    let _ = decide(
+        &engine,
+        &pool,
+        &workers,
+        &live,
+        &mut facts,
+        &Constraints::default(),
+    );
+    assert_eq!(seen.load(Ordering::SeqCst), 5);
+
+    for _ in 0..5 {
+        workers[0].decrement_load();
+    }
+    let hard = HardExclusions {
+        places: &[0],
+        engines: &[],
+        stalled_digest: None,
+        written_stalled: false,
+    };
+    let cx = Constraints {
+        hard_excluded: Some(&hard),
+        ..Constraints::default()
+    };
+    let picked = decide(&engine, &pool, &workers, &live, &mut facts, &cx);
+    assert_eq!(
+        seen.load(Ordering::SeqCst),
+        0,
+        "scoped plugin must not observe stale in_flight on excluded row"
+    );
+    assert!(
+        picked
+            .pick()
+            .expect("a pick")
+            .targets
+            .iter()
+            .all(|t| t.position != 0),
+        "excluded worker 0 must not be picked"
+    );
+
+    // Narrowed `places` on a scoped hard-excluded retry must still refresh rows outside `places`.
+    for _ in 0..3 {
+        workers[0].increment_load();
+    }
+    let _ = decide(
+        &engine,
+        &pool,
+        &workers,
+        &live,
+        &mut facts,
+        &Constraints::default(),
+    );
+    assert_eq!(seen.load(Ordering::SeqCst), 3);
+    for _ in 0..3 {
+        workers[0].decrement_load();
+    }
+    let narrowed_cx = Constraints {
+        places: Some(&[1]),
+        hard_excluded: Some(&hard),
+        ..Constraints::default()
+    };
+    let narrowed_pick = decide(&engine, &pool, &workers, &live, &mut facts, &narrowed_cx);
+    assert_eq!(
+        seen.load(Ordering::SeqCst),
+        0,
+        "scoped plugin must not observe stale in_flight outside narrowed places"
+    );
+    assert_eq!(
+        narrowed_pick
+            .pick()
+            .expect("a pick")
+            .targets
+            .first()
+            .expect("t")
+            .position,
+        1
+    );
+
+    // An unscoped model on the same engine stays on `write_admitted` and skips excluded rows.
+    let mut unscoped = single();
+    unscoped.model = "plain";
+    unscoped.now_micros = live.now_micros();
+    let held_cx = Constraints {
+        places: Some(&[0, 1]),
+        hard_excluded: Some(&hard),
+        ..Constraints::default()
+    };
+    RECORDS_WRITTEN.with(|w| w.set(0));
+    let plain_pick = decide(&engine, &pool, &workers, &live, &mut unscoped, &held_cx);
+    assert_eq!(
+        plain_pick
+            .pick()
+            .expect("a pick")
+            .targets
+            .first()
+            .expect("t")
+            .position,
+        1
+    );
+    assert_eq!(
+        RECORDS_WRITTEN.with(Cell::get),
+        1,
+        "unrelated scoped model must not force full refresh of excluded rows"
+    );
+}
+
+#[test]
+fn power_of_two_hard_exclusion_exhaustion_reads_sole_survivor_once() {
+    use crate::{
+        document::spec::Needs,
+        engine::{
+            framework::{Binding, DecisionScope, Filter, Plan, Profile},
+            view::HardExclusions,
+        },
+        policies::power_of_two::PowerOfTwo,
+        stages::lifecycle::Lifecycle,
+    };
+
+    #[derive(Debug)]
+    struct NoopScope;
+    impl Lifecycle for NoopScope {}
+    impl DecisionScope for NoopScope {
+        fn open(&self, _: &RequestFacts<'_>, _: &[Candidate], _: &PoolFacts<'_>) {}
+        fn close(&self) {}
+    }
+    impl Filter for NoopScope {
+        fn name(&self) -> &'static str {
+            "noop-scope"
+        }
+        fn keep(&self, _: &RequestFacts<'_>, _: &Candidate, _: &Constraints<'_>) -> bool {
+            true
+        }
+        fn scope(&self) -> Option<&dyn DecisionScope> {
+            Some(self)
+        }
+    }
+
+    let (spec, clock) = (applied("power_of_two"), DecisionClock::new());
+    let workers = fleet(16);
+    let pool = PoolRecords::new(&workers, &spec, &clock);
+    let live = Live::at(spec.engine(), &clock, Instant::now(), None, None);
+    let excluded: Vec<u32> = (0..15).collect();
+    let hard = HardExclusions {
+        places: &excluded,
+        engines: &[],
+        stalled_digest: None,
+        written_stalled: false,
+    };
+    let cx = Constraints {
+        hard_excluded: Some(&hard),
+        ..Constraints::default()
+    };
+    for seed in 0..8 {
+        let mut facts = single();
+        facts.seed = seed;
+        facts.now_micros = live.now_micros();
+        RECORDS_WRITTEN.with(|w| w.set(0));
+        let picked = decide(spec.engine(), &pool, &workers, &live, &mut facts, &cx);
+        assert_eq!(
+            picked
+                .pick()
+                .expect("a pick")
+                .targets
+                .first()
+                .expect("t")
+                .position,
+            15,
+            "seed {seed}"
+        );
+        assert_eq!(
+            RECORDS_WRITTEN.with(Cell::get),
+            1,
+            "seed {seed}: must read only the sole surviving worker once"
+        );
+    }
+
+    // A drawable power-of-two primary with a scoped shadow enters fallback refreshing excluded rows
+    // for the shadow scope without rereading the sole survivor.
+    use crate::stages::pickers::Best;
+    let scoped = Engine::new(
+        vec![
+            Profile {
+                name: "p".to_owned(),
+                filters: Vec::new(),
+                scorers: Vec::new(),
+                picker: Box::new(PowerOfTwo),
+            },
+            Profile {
+                name: "shadow".to_owned(),
+                filters: vec![Box::new(NoopScope)],
+                scorers: Vec::new(),
+                picker: Box::new(Best),
+            },
+        ],
+        vec![Binding {
+            model: "*".into(),
+            plan: Plan::Single,
+            profile: 0,
+            decode_profile: None,
+            shadow: Some(1),
+            decode_shadow: None,
+            sessions: None,
+        }],
+        1,
+        Needs::default(),
+    );
+    let scoped_live = Live::at(&scoped, &clock, Instant::now(), None, None);
+    let mut facts = single();
+    facts.seed = 0;
+    facts.now_micros = scoped_live.now_micros();
+    assert!(
+        scoped.reads_for(facts.model, facts.phase).1,
+        "scoped shadow must mark the primary model scoped"
+    );
+    let unsaid = pool.facts(&scoped_live, false);
+    let drawn = scoped
+        .drawn_for(&facts, &unsaid, pool.len())
+        .expect("power-of-two primary draws with a scoped shadow");
+    let reads = Cell::new(0_usize);
+    let mut write = |fixed: &Candidate, row: &mut Candidate| {
+        reads.set(reads.get() + 1);
+        *row = *fixed;
+        scoped_live.write::<false>(&workers[fixed.position as usize], row);
+    };
+    let mut rows = vec![Candidate::default(); pool.len()];
+    let picked = scoped.decide_drawn::<false>(
+        drawn,
+        &facts,
+        &unsaid,
+        pool.fixed(),
+        &mut rows,
+        &mut write,
+        &cx,
+        &mut Scratch::default(),
+    );
+    assert_eq!(
+        picked
+            .pick()
+            .expect("a pick")
+            .targets
+            .first()
+            .expect("t")
+            .position,
+        15
+    );
+    assert_eq!(reads.get(), 16, "each worker written at most once");
+}
+
+#[test]
+fn round_robin_hard_exclusion_preserves_pool_turn_and_bounds_reads() {
+    use crate::engine::{decision::MAX_TARGETS, view::HardExclusions};
+
+    for canary in [false, true] {
+        for size in [4, DRAW_FROM, 64] {
+            for by_engine in [false, true] {
+                for attempt in [0, 1] {
+                    let spec = if canary {
+                        let doc = PolicySpec::preset("round_robin").expect("a built-in preset");
+                        let own = doc
+                            .profiles
+                            .get("round_robin")
+                            .expect("preset profile")
+                            .clone();
+                        applied_of(with_second(doc, own, Some(100)))
+                    } else {
+                        applied("round_robin")
+                    };
+                    let clock = DecisionClock::new();
+                    let workers = fleet(size);
+                    let pool = PoolRecords::new(&workers, &spec, &clock);
+                    let live = Live::at(spec.engine(), &clock, Instant::now(), None, None);
+                    let engine_id = [pool.fixed()[0].engine];
+                    let hard = if by_engine {
+                        HardExclusions {
+                            places: &[],
+                            engines: &engine_id,
+                            stalled_digest: None,
+                            written_stalled: false,
+                        }
+                    } else {
+                        HardExclusions {
+                            places: &[0],
+                            engines: &[],
+                            stalled_digest: None,
+                            written_stalled: false,
+                        }
+                    };
+                    let excl_cx = Constraints {
+                        hard_excluded: Some(&hard),
+                        ..Constraints::default()
+                    };
+                    let run = |facts: &mut RequestFacts<'_>, cx: &Constraints<'_>| {
+                        if canary {
+                            decide_by_canary(spec.engine(), &pool, &workers, &live, facts, cx)
+                        } else {
+                            decide(spec.engine(), &pool, &workers, &live, facts, cx)
+                        }
+                    };
+                    let iters = size - 1;
+                    let mut firsts = Vec::with_capacity(iters);
+                    let mut counts = vec![0_usize; size];
+                    for i in 0..iters {
+                        let mut plain = single();
+                        plain.attempt = 0;
+                        plain.seed = i as u64 + 1;
+                        plain.now_micros = live.now_micros();
+                        let pick = run(&mut plain, &Constraints::default());
+                        firsts.push(
+                            pick.pick()
+                                .expect("a pick")
+                                .targets
+                                .first()
+                                .expect("t")
+                                .position as usize,
+                        );
+
+                        let mut retry = single();
+                        retry.attempt = attempt;
+                        retry.seed = i as u64 + 1;
+                        retry.now_micros = live.now_micros();
+                        RECORDS_WRITTEN.with(|w| w.set(0));
+                        let rpick = run(&mut retry, &excl_cx);
+                        let written = RECORDS_WRITTEN.with(Cell::get);
+                        let label = format!(
+                            "canary={canary} size={size} by_engine={by_engine} attempt={attempt} iter={i}"
+                        );
+                        if size >= DRAW_FROM {
+                            assert!(
+                                rpick.trace().drew_first(),
+                                "{label}: must stay on draw path"
+                            );
+                            assert!(
+                                written as usize <= MAX_TARGETS,
+                                "{label}: read {written} workers, expected <= {MAX_TARGETS}"
+                            );
+                        }
+                        let pos = rpick
+                            .pick()
+                            .expect("a pick")
+                            .targets
+                            .first()
+                            .expect("t")
+                            .position as usize;
+                        assert_ne!(pos, 0, "{label}: excluded worker 0 picked");
+                        counts[pos] += 1;
+                    }
+                    for w in firsts.windows(2) {
+                        assert_eq!(
+                            w[1],
+                            (w[0] + 1) % size,
+                            "canary={canary} size={size} by_engine={by_engine} attempt={attempt}: retry moved pool turn"
+                        );
+                    }
+                    assert_eq!(counts[0], 0);
+                    assert!(
+                        counts[1..].iter().all(|&c| c == 1),
+                        "canary={canary} size={size} by_engine={by_engine} attempt={attempt}: retries must rotate evenly: {counts:?}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn round_robin_hard_exclusion_wraparound_shares_one_cursor() {
+    use crate::engine::view::HardExclusions;
+
+    let size = 16;
+    for canary in [false, true] {
+        for excluded_end in [9, 12] {
+            for by_engine in [false, true] {
+                let spec = if canary {
+                    let doc = PolicySpec::preset("round_robin").expect("a built-in preset");
+                    let own = doc
+                        .profiles
+                        .get("round_robin")
+                        .expect("preset profile")
+                        .clone();
+                    applied_of(with_second(doc, own, Some(100)))
+                } else {
+                    applied("round_robin")
+                };
+                let clock = DecisionClock::new();
+                let workers = fleet(size);
+                let pool = PoolRecords::new(&workers, &spec, &clock);
+                let live = Live::at(spec.engine(), &clock, Instant::now(), None, None);
+                let places: Vec<u32> = (0..excluded_end as u32).collect();
+                let mut engines: Vec<u32> =
+                    (0..excluded_end).map(|i| pool.fixed()[i].engine).collect();
+                engines.sort_unstable();
+                engines.dedup();
+                let hard = if by_engine {
+                    HardExclusions {
+                        places: &[],
+                        engines: &engines,
+                        stalled_digest: None,
+                        written_stalled: false,
+                    }
+                } else {
+                    HardExclusions {
+                        places: &places,
+                        engines: &[],
+                        stalled_digest: None,
+                        written_stalled: false,
+                    }
+                };
+                let excl_cx = Constraints {
+                    hard_excluded: Some(&hard),
+                    ..Constraints::default()
+                };
+                let survivors = size - excluded_end;
+                let mut picks = Vec::with_capacity(survivors * 3);
+                let mut firsts = Vec::with_capacity(survivors * 3);
+                for i in 0..(survivors * 3) {
+                    let mut plain = single();
+                    plain.seed = i as u64 + 1;
+                    plain.now_micros = live.now_micros();
+                    let pp = if canary {
+                        decide_by_canary(
+                            spec.engine(),
+                            &pool,
+                            &workers,
+                            &live,
+                            &mut plain,
+                            &Constraints::default(),
+                        )
+                    } else {
+                        decide(
+                            spec.engine(),
+                            &pool,
+                            &workers,
+                            &live,
+                            &mut plain,
+                            &Constraints::default(),
+                        )
+                    };
+                    firsts.push(
+                        pp.pick()
+                            .expect("a pick")
+                            .targets
+                            .first()
+                            .expect("t")
+                            .position as usize,
+                    );
+
+                    let mut retry = single();
+                    retry.seed = i as u64 + 1;
+                    retry.now_micros = live.now_micros();
+                    let rp = if canary {
+                        decide_by_canary(
+                            spec.engine(),
+                            &pool,
+                            &workers,
+                            &live,
+                            &mut retry,
+                            &excl_cx,
+                        )
+                    } else {
+                        decide(spec.engine(), &pool, &workers, &live, &mut retry, &excl_cx)
+                    };
+                    let pos = rp
+                        .pick()
+                        .expect("a pick")
+                        .targets
+                        .first()
+                        .expect("t")
+                        .position as usize;
+                    assert!(
+                        (excluded_end..size).contains(&pos),
+                        "canary={canary} excluded_end={excluded_end} by_engine={by_engine}: bad pick {pos}"
+                    );
+                    picks.push(pos);
+                }
+                for w in firsts.windows(2) {
+                    assert_eq!(w[1], (w[0] + 1) % size);
+                }
+                for w in picks.windows(2) {
+                    let expected = excluded_end + ((w[0] - excluded_end + 1) % survivors);
+                    assert_eq!(
+                        w[1], expected,
+                        "canary={canary} excluded_end={excluded_end} by_engine={by_engine}: picks={picks:?}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn custom_turn_taking_picker_keeps_whole_pass_under_hard_exclusions() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use crate::{
+        document::spec::Needs,
+        engine::{
+            decision::{Target, Targets},
+            framework::{Binding, Picker, Plan, Profile, TieBand},
+            view::HardExclusions,
+        },
+        stages::lifecycle::Lifecycle,
+    };
+
+    #[derive(Debug)]
+    struct LastSurvivor(Arc<AtomicUsize>);
+
+    impl Lifecycle for LastSurvivor {}
+
+    impl Picker for LastSurvivor {
+        fn name(&self) -> &'static str {
+            "round-robin"
+        }
+
+        fn draws_first(&self) -> bool {
+            true
+        }
+
+        fn takes_turns(&self) -> bool {
+            true
+        }
+
+        fn pick(
+            &self,
+            _: &RequestFacts<'_>,
+            candidates: &[Candidate],
+            kept: &[u32],
+            _: &[f32],
+            _: TieBand,
+            out: &mut Targets,
+        ) {
+            self.0.store(kept.len(), Ordering::SeqCst);
+            if let Some(&last) = kept.last() {
+                out.push(Target::of(&candidates[last as usize]));
+            }
+        }
+    }
+
+    let seen_len = Arc::new(AtomicUsize::new(0));
+    let engine = Engine::new(
+        vec![Profile {
+            name: "p".to_owned(),
+            filters: Vec::new(),
+            scorers: Vec::new(),
+            picker: Box::new(LastSurvivor(Arc::clone(&seen_len))),
+        }],
+        vec![Binding {
+            model: "*".into(),
+            plan: Plan::Single,
+            profile: 0,
+            decode_profile: None,
+            shadow: None,
+            decode_shadow: None,
+            sessions: None,
+        }],
+        1,
+        Needs::default(),
+    );
+    let (spec, clock) = (applied("least_load"), DecisionClock::new());
+    let workers = fleet(16);
+    let pool = PoolRecords::new(&workers, &spec, &clock);
+    let live = Live::at(&engine, &clock, Instant::now(), None, None);
+    let hard = HardExclusions {
+        places: &[15],
+        engines: &[],
+        stalled_digest: None,
+        written_stalled: false,
+    };
+    let cx = Constraints {
+        hard_excluded: Some(&hard),
+        ..Constraints::default()
+    };
+
+    let mut facts = single();
+    facts.now_micros = live.now_micros();
+    let unsaid = pool.facts(&live, false);
+    assert!(
+        engine.drawn_for(&facts, &unsaid, workers.len()).is_some(),
+        "non-catalog round-robin must enter the written draw path"
+    );
+    let pick = decide(&engine, &pool, &workers, &live, &mut facts, &cx);
+    assert_eq!(seen_len.load(Ordering::SeqCst), 15);
+    assert_eq!(
+        pick.pick()
+            .expect("a pick")
+            .targets
+            .first()
+            .expect("t")
+            .position,
+        14
+    );
+
+    seen_len.store(0, Ordering::SeqCst);
+    let mut rows = vec![Candidate::default(); workers.len()];
+    let (whole_rows, pool_facts) = pool.write(&workers, &live, &mut rows);
+    let direct = engine.decide_hard(
+        &facts,
+        &pool_facts,
+        whole_rows,
+        &cx,
+        &mut Scratch::default(),
+    );
+    assert_eq!(seen_len.load(Ordering::SeqCst), 15);
+    assert_eq!(
+        direct
+            .pick()
+            .expect("a pick")
+            .targets
+            .first()
+            .expect("t")
+            .position,
+        14
+    );
+}
+
+#[test]
+fn round_robin_hard_exclusion_soft_filter_fallback_visits_every_survivor() {
+    use crate::engine::view::HardExclusions;
+
+    let size = 16;
+    let doc_json = r#"{
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "profiles": {
+            "rr": {
+                "filter": [
+                    "healthy",
+                    { "has-room": { "used": { "candidate.in_flight": 1 }, "capacity_per_worker": 1 } }
+                ],
+                "pick": "round-robin"
+            }
+        },
+        "bindings": [{ "profile": "rr" }]
+    }"#;
+    for canary in [false, true] {
+        let doc: PolicySpec = serde_json::from_str(doc_json).expect("valid policy");
+        let spec = if canary {
+            let own = doc.profiles.get("rr").expect("profile").clone();
+            applied_of(with_second(doc, own, Some(100)))
+        } else {
+            applied_of(doc)
+        };
+        let clock = DecisionClock::new();
+        let workers = fleet(size);
+        for worker in &workers {
+            worker.increment_load();
+            worker.increment_load();
+        }
+        let pool = PoolRecords::new(&workers, &spec, &clock);
+        let live = Live::at(spec.engine(), &clock, Instant::now(), None, None);
+        let hard = HardExclusions {
+            places: &[0, 1],
+            engines: &[],
+            stalled_digest: None,
+            written_stalled: false,
+        };
+        let cx = Constraints {
+            hard_excluded: Some(&hard),
+            ..Constraints::default()
+        };
+        let survivors = size - 2;
+        let mut picks = Vec::with_capacity(survivors * 2);
+        for i in 0..(survivors * 2) {
+            let mut facts = single();
+            facts.seed = i as u64 + 1;
+            facts.now_micros = live.now_micros();
+            let decision = if canary {
+                decide_by_canary(spec.engine(), &pool, &workers, &live, &mut facts, &cx)
+            } else {
+                decide(spec.engine(), &pool, &workers, &live, &mut facts, &cx)
+            };
+            picks.push(
+                decision
+                    .pick()
+                    .expect("a pick")
+                    .targets
+                    .first()
+                    .expect("t")
+                    .position as usize,
+            );
+        }
+        for w in picks.windows(2) {
+            let expected = 2 + ((w[0] - 2 + 1) % survivors);
+            assert_eq!(w[1], expected, "canary={canary}: picks={picks:?}");
+        }
+    }
+}
+
+#[test]
+fn round_robin_hard_exclusion_separates_gateway_veto_sets() {
+    use crate::engine::view::HardExclusions;
+
+    let (spec, clock) = (applied("round_robin"), DecisionClock::new());
+    let workers = fleet(16);
+    let pool = PoolRecords::new(&workers, &spec, &clock);
+    let live = Live::at(spec.engine(), &clock, Instant::now(), None, None);
+    let hard = HardExclusions {
+        places: &[0],
+        engines: &[],
+        stalled_digest: None,
+        written_stalled: false,
+    };
+    let stalled_a: Vec<u32> = (1..16).filter(|p| !matches!(p, 1 | 5)).collect();
+    let stalled_b: Vec<u32> = (1..16).filter(|p| !matches!(p, 7 | 11)).collect();
+    let mut stalled_c = vec![0];
+    stalled_c.extend_from_slice(&stalled_a);
+    let cx_a = Constraints {
+        stalled: &stalled_a,
+        hard_excluded: Some(&hard),
+        ..Constraints::default()
+    };
+    let cx_b = Constraints {
+        stalled: &stalled_b,
+        hard_excluded: Some(&hard),
+        ..Constraints::default()
+    };
+    let cx_c = Constraints {
+        stalled: &stalled_c,
+        hard_excluded: Some(&hard),
+        ..Constraints::default()
+    };
+    let mut picks_a = Vec::new();
+    let mut picks_b = Vec::new();
+    for _ in 0..8 {
+        let mut fa = single();
+        fa.now_micros = live.now_micros();
+        picks_a.push(
+            decide(spec.engine(), &pool, &workers, &live, &mut fa, &cx_a)
+                .pick()
+                .expect("a")
+                .targets
+                .first()
+                .expect("t")
+                .position,
+        );
+        let mut fb = single();
+        fb.now_micros = live.now_micros();
+        picks_b.push(
+            decide(spec.engine(), &pool, &workers, &live, &mut fb, &cx_b)
+                .pick()
+                .expect("b")
+                .targets
+                .first()
+                .expect("t")
+                .position,
+        );
+    }
+    assert!(picks_a.iter().all(|&p| p == 1 || p == 5), "{picks_a:?}");
+    assert!(picks_b.iter().all(|&p| p == 7 || p == 11), "{picks_b:?}");
+    assert!(picks_a.windows(2).all(|w| w[0] != w[1]), "{picks_a:?}");
+    assert!(picks_b.windows(2).all(|w| w[0] != w[1]), "{picks_b:?}");
+
+    // Identical effective veto sets (differing only on already hard-excluded row 0) share a cursor.
+    let mut picks_ac = Vec::new();
+    for _ in 0..4 {
+        for cx in [&cx_a, &cx_c] {
+            let mut f = single();
+            f.now_micros = live.now_micros();
+            picks_ac.push(
+                decide(spec.engine(), &pool, &workers, &live, &mut f, cx)
+                    .pick()
+                    .expect("ac")
+                    .targets
+                    .first()
+                    .expect("t")
+                    .position,
+            );
+        }
+    }
+    assert!(picks_ac.windows(2).all(|w| w[0] != w[1]), "{picks_ac:?}");
+
+    // Differing `held` with identical `stalled` leaves the same survivors and must share a cursor.
+    let cx_held = Constraints {
+        stalled: &stalled_a,
+        held: &[2],
+        hard_excluded: Some(&hard),
+        ..Constraints::default()
+    };
+    let mut picks_held = Vec::new();
+    for _ in 0..4 {
+        for cx in [&cx_a, &cx_held] {
+            let mut f = single();
+            f.now_micros = live.now_micros();
+            picks_held.push(
+                decide(spec.engine(), &pool, &workers, &live, &mut f, cx)
+                    .pick()
+                    .expect("held")
+                    .targets
+                    .first()
+                    .expect("t")
+                    .position,
+            );
+        }
+    }
+    assert!(
+        picks_held.iter().all(|&p| p == 1 || p == 5) && picks_held.windows(2).all(|w| w[0] != w[1]),
+        "differing held with identical stalled must share cursor: {picks_held:?}"
+    );
+}
+
+#[test]
+fn round_robin_hard_exclusion_shares_cursor_across_keep_from_variants() {
+    use crate::engine::view::HardExclusions;
+
+    let base = applied("round_robin");
+    let mut a = applied("round_robin");
+    let mut b = applied("round_robin");
+    a.keep_from(&base);
+    b.keep_from(&base);
+    let clock = DecisionClock::new();
+    let workers = fleet(16);
+    let pool = PoolRecords::new(&workers, &base, &clock);
+    let live = Live::at(base.engine(), &clock, Instant::now(), None, None);
+    let hard = HardExclusions {
+        places: &[0],
+        engines: &[],
+        stalled_digest: None,
+        written_stalled: false,
+    };
+    let cx = Constraints {
+        hard_excluded: Some(&hard),
+        ..Constraints::default()
+    };
+    let mut picks = Vec::new();
+    for _ in 0..4 {
+        for spec in [&a, &b] {
+            let mut f = single();
+            f.now_micros = live.now_micros();
+            picks.push(
+                decide(spec.engine(), &pool, &workers, &live, &mut f, &cx)
+                    .pick()
+                    .expect("pick")
+                    .targets
+                    .first()
+                    .expect("t")
+                    .position as usize,
+            );
+        }
+    }
+    for w in picks.windows(2) {
+        let expected = 1 + ((w[0] - 1 + 1) % 15);
+        assert_eq!(w[1], expected, "variants must share cursor: {picks:?}");
+    }
+}
+
+#[test]
+fn round_robin_hard_exclusion_separates_request_dependent_capacity_limits() {
+    use std::collections::BTreeSet;
+
+    use crate::{
+        document::{PolicySpec, API_VERSION},
+        engine::view::HardExclusions,
+    };
+
+    let yaml = format!(
+        "apiVersion: {API_VERSION}
+profiles:
+  rr_limits:
+    filter:
+      - healthy
+      - has-capacity:
+          limits:
+            - limit: 10
+              metrics:
+                - name: candidate.in_flight
+                - name: request.max_output_tokens
+    pick: round-robin
+bindings:
+  - match: {{ model: \"*\" }}
+    profile: rr_limits
+"
+    );
+    let doc: PolicySpec = serde_yaml::from_str(&yaml).expect("limits spec parses");
+    let spec = applied_of(doc);
+    let clock = DecisionClock::new();
+    let workers = fleet(16);
+    for worker in &workers[8..16] {
+        for _ in 0..5 {
+            worker.increment_load();
+        }
+    }
+    let pool = PoolRecords::new(&workers, &spec, &clock);
+    let live = Live::at(spec.engine(), &clock, Instant::now(), None, None);
+    let hard = HardExclusions {
+        places: &[0],
+        engines: &[],
+        stalled_digest: None,
+        written_stalled: false,
+    };
+    let cx = Constraints {
+        hard_excluded: Some(&hard),
+        ..Constraints::default()
+    };
+    let mut small_picks = BTreeSet::new();
+    for _ in 0..16 {
+        for max_out in [1u32, 6] {
+            let mut f = single();
+            f.now_micros = live.now_micros();
+            f.max_output_tokens = max_out;
+            let pos = decide(spec.engine(), &pool, &workers, &live, &mut f, &cx)
+                .pick()
+                .expect("pick")
+                .targets
+                .first()
+                .expect("t")
+                .position as usize;
+            if max_out == 1 {
+                small_picks.insert(pos);
+            } else {
+                assert!(
+                    (1..8).contains(&pos),
+                    "large output ask must avoid loaded rows 8..16, got {pos}"
+                );
+            }
+        }
+    }
+    for row in 1..16 {
+        assert!(
+            small_picks.contains(&row),
+            "small output ask starved row {row}; visited {small_picks:?}"
+        );
+    }
+}
+
+#[test]
+fn round_robin_hard_exclusion_with_capacity_limits_skips_stalled_without_fallback() {
+    use std::cell::Cell;
+
+    use crate::{
+        document::{PolicySpec, API_VERSION},
+        engine::{
+            framework::DRAWN_FALLBACK_SCANS,
+            view::{HardExclusions, Phase},
+        },
+    };
+
+    let make = |with_healthy: bool| {
+        let healthy = if with_healthy {
+            "      - healthy\n"
+        } else {
+            ""
+        };
+        let yaml = format!(
+            "apiVersion: {API_VERSION}
+profiles:
+  rr_limits:
+    filter:
+{healthy}      - has-capacity:
+          limits:
+            - limit: 10
+              metrics:
+                - name: candidate.in_flight
+                - name: request.max_output_tokens
+    pick: round-robin
+bindings:
+  - match: {{ model: \"*\" }}
+    profile: rr_limits
+"
+        );
+        let doc: PolicySpec = serde_yaml::from_str(&yaml).expect("limits spec parses");
+        applied_of(doc)
+    };
+
+    let spec = make(true);
+    let no_healthy = make(false);
+    assert!(spec
+        .engine()
+        .needs_hard_retry_digest_for("m", Phase::Single, single, |_| 0));
+    assert!(!no_healthy
+        .engine()
+        .needs_hard_retry_digest_for("m", Phase::Single, single, |_| 0));
+
+    let clock = DecisionClock::new();
+    let workers = fleet(512);
+    let pool = PoolRecords::new(&workers, &spec, &clock);
+    let live = Live::at(spec.engine(), &clock, Instant::now(), None, None);
+    let hard = HardExclusions {
+        places: &[0],
+        engines: &[],
+        stalled_digest: None,
+        written_stalled: false,
+    };
+    let cx = Constraints {
+        hard_excluded: Some(&hard),
+        stalled: &[57],
+        ..Constraints::default()
+    };
+    DRAWN_FALLBACK_SCANS.with(|s| s.set(0));
+    for _ in 0..512 {
+        let mut f = single();
+        f.now_micros = live.now_micros();
+        f.max_output_tokens = 1;
+        let picked = decide(spec.engine(), &pool, &workers, &live, &mut f, &cx)
+            .pick()
+            .expect("pick")
+            .targets
+            .first()
+            .expect("t")
+            .position;
+        assert!(
+            picked != 0 && picked != 57,
+            "must skip excluded 0 and stalled 57, got {picked}"
+        );
+    }
+    assert_eq!(
+        DRAWN_FALLBACK_SCANS.with(Cell::get),
+        0,
+        "stalled row 57 must be skipped in draw_turns_hard without triggering fallback scans"
+    );
 }

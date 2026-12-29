@@ -1542,7 +1542,7 @@ fn scorerless_best_matches_push_alike_with_shadows_canaries_and_filters() {
                     );
 
                     let mut cscratch = Scratch::new();
-                    let by_canary = canaried.decide_as::<false, TAKEN>(
+                    let by_canary = canaried.decide_as::<false, TAKEN, true>(
                         &facts,
                         &PoolFacts::default(),
                         &pool,

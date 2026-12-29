@@ -240,13 +240,14 @@ fn the_operations_that_write_kept_rows_write_behind_the_rows_that_stand() {
     assert_eq!(buf.kept, [7, 2], "rows behind the row that stood");
     buf.keep_among(&[5, 6, 9], |row| row != 6);
     assert_eq!(buf.kept, [7, 2, 5, 9], "the rows kept among three");
-    buf.open(3, &Constraints::default());
+    let rows = [Candidate::default(); 3];
+    buf.open(&rows, &Constraints::default());
     assert_eq!(buf.kept, [7, 2, 5, 9, 0, 1, 2], "every row of a pool");
     let held = Constraints {
         places: Some(&[1, 3]),
         ..Constraints::default()
     };
-    buf.open(3, &held);
+    buf.open(&rows, &held);
     assert_eq!(
         buf.kept,
         [7, 2, 5, 9, 0, 1, 2, 1],

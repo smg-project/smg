@@ -150,6 +150,15 @@ impl Kept {
         let kept = self.0.iter();
         kept.filter_map(move |&(place, ends)| ends.standing(place, now))
     }
+
+    pub(crate) fn standing_with_end(
+        &self,
+        now: Instant,
+    ) -> impl Iterator<Item = (u32, Instant)> + '_ {
+        self.0
+            .iter()
+            .filter_map(move |&(place, ends)| (ends.until > now).then_some((place, ends.until)))
+    }
 }
 
 #[cfg(feature = "controller")]
