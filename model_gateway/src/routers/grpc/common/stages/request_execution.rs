@@ -1903,6 +1903,9 @@ async fn await_prepared_prefill(
                 };
                 (failure, Some(error))
             }
+            Err(error) if is_prefill_silence(&error) && tokio::time::Instant::now() >= deadline => {
+                return Ok(Err(encode_verdict(limits.expired())));
+            }
             result => return Ok(result),
         },
         failure = encode_dispatch_failed(Some(&mut race.watch)) => (failure, None),
@@ -4264,6 +4267,9 @@ pub(crate) mod tests {
             layout: at,
             request: None,
         };
+        let silent = || fails_now(PREFILL_SILENCE_MESSAGE);
+        let early = await_prepared_prefill(silent(), &mut race, local).await;
+        assert!(matches!(early, Ok(Err(s)) if is_prefill_silence(&s)));
         let timeout =
             EncodeDispatchFailure::Status(Box::new(tonic::Status::deadline_exceeded("ack")));
         // Preserve a definitive prefill error, whichever timer wins the race.
@@ -4275,12 +4281,14 @@ pub(crate) mod tests {
                     .await;
             assert!(matches!(result, Ok(Ok(Err(s))) if s.code() == tonic::Code::NotFound));
             for (deadline, code) in [(local, "prepared_input"), (limits, "call_upstream_timeout")] {
-                let Ok(Err(status)) =
-                    await_prepared_prefill(never_answers(), &mut race, deadline).await
-                else {
-                    panic!("expected layout timeout")
-                };
-                assert_encode_timeout(&workers, &status, code);
+                for prefill in [never_answers(), silent()] {
+                    let Ok(Err(status)) =
+                        await_prepared_prefill(prefill, &mut race, deadline).await
+                    else {
+                        panic!("expected layout timeout")
+                    };
+                    assert_encode_timeout(&workers, &status, code);
+                }
             }
         }
         let (layout, rx) = oneshot::channel();
