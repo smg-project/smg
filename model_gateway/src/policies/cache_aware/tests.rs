@@ -2388,7 +2388,9 @@ fn without_a_ttl_a_repaired_prompt_is_evicted_by_its_last_use_and_relayed_no_you
         tenants: tenants(),
     };
 
-    repair(TreeKind::String, text("fresh"), 0);
+    // A peer reports 1 s or more, so this gateway has to be up for that long.
+    std::thread::sleep(Duration::from_millis(1_100));
+    repair(TreeKind::String, text("fresh"), 1);
     policy.trees.evict_string_trees(one_prompt, |_, _| {});
     let left: Vec<String> = tree.iter_entries().map(|(path, _)| path).collect();
     assert!(left.contains(&"fresh".to_string()), "{left:?}");
