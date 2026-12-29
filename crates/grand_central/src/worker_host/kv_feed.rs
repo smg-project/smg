@@ -26,7 +26,7 @@ type Changes = BTreeMap<(Option<usize>, String), Change>;
 #[derive(Default)]
 struct Waiting {
     changes: HashMap<String, Changes>,
-    /// Engines with a new change, or whose task ended.
+    /// Engines with a first change, or whose task ended.
     ready: Vec<String>,
 }
 
@@ -174,13 +174,16 @@ impl<G: Generation> KvFeed<G> {
             return;
         }
         let engine = worker.base_url().to_owned();
-        let changes = waiting.changes.entry(engine.clone()).or_default();
+        // An engine that has changes is in `ready` already, or its running task puts it there.
+        let changes = waiting.changes.entry(engine).or_insert_with_key(|engine| {
+            waiting.ready.push(engine.clone());
+            Changes::new()
+        });
         let place = (worker.dp_rank(), worker.url().to_owned());
         let ask = changes
             .get(&place)
             .map_or(ask, |before| before.ask.max(ask));
         changes.insert(place, Change { id, worker, ask });
-        waiting.ready.push(engine);
     }
 
     fn reconcile(

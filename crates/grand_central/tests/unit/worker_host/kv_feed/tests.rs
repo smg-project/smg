@@ -8,6 +8,7 @@ use kv_index::{
     salt::{content_hash_with_seed, namespace_seed},
     ContentHash,
 };
+use openai_protocol::worker::ConnectionMode;
 use parking_lot::Mutex;
 use smg_worker::{
     common_proto::{
@@ -144,6 +145,30 @@ fn a_reset_that_waits_outlives_later_changes_of_its_worker() {
         .collect();
     assert_eq!(changes.len(), 1, "one change waits for one worker");
     assert!(changes[0].ask == Ask::Reset);
+}
+
+#[test]
+fn a_pass_over_an_engines_ranks_queues_the_engine_once() {
+    const ENGINE: &str = "grpc://127.0.0.1:1";
+    let registry = Arc::new(WorkerRegistry::<Members>::new());
+    for rank in 0..4 {
+        let worker = <BasicWorkerBuilder>::new(ENGINE)
+            .dp_config(rank, 4)
+            .connection_mode(ConnectionMode::Grpc)
+            .build();
+        registry.register(Arc::new(worker)).expect("the rank");
+    }
+    let feed = KvFeed::new(Arc::new(Objects::new(registry)));
+    let mut waiting = Waiting::default();
+    let mut told = HashSet::new();
+    feed.reconcile(&mut told, &mut JoinSet::new(), &mut waiting);
+    feed.reconcile_signals(&mut told, &mut waiting);
+    assert_eq!(waiting.ready, [ENGINE]);
+    assert_eq!(
+        waiting.changes[ENGINE].len(),
+        4,
+        "a change waits for each rank"
+    );
 }
 
 pub(super) fn block_tokens(id: u32) -> [u32; BLOCK_SIZE as usize] {
