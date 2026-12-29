@@ -22,7 +22,7 @@ use serde::{Deserialize, Serialize};
 use smg_grpc_client::{tokenizer_bundle, tokenizer_bundle::StreamBundle};
 use smg_worker::{
     identity::basic::{is_tls_policy_current, ConnectionMode, RuntimeType, Worker},
-    registry::WorkerId,
+    registry::{worker_model_ids, WorkerId},
     worker::{EngineDial, WorkerStatus},
 };
 use tokio::sync::mpsc;
@@ -35,6 +35,7 @@ use wfaas::{
 use super::{
     data::{require_app_context, TokenizerWorkflowData},
     tokenizer_shares::{self, FilesRead},
+    worker_events::tokenizer_candidate,
 };
 use crate::{
     app_context::AppContext,
@@ -1073,6 +1074,11 @@ impl StepExecutor<TokenizerWorkflowData> for LoadTokenizerStep {
             }
         );
 
+        // A load given up as superseded, or cut short, may have left its config under this ID.
+        app_context.multimodal_config_registry.remove(&config.id);
+        let mut next = None;
+        let found = &mut next;
+
         let id = config.id.clone();
         let name = config.name.clone();
         let source = config.source.clone();
@@ -1091,7 +1097,11 @@ impl StepExecutor<TokenizerWorkflowData> for LoadTokenizerStep {
                 let name = name.clone();
                 let id = id.clone();
                 async move {
-                    let tokenizer = load_tokenizer(
+                    *found = superseding_candidate(&app_context, config).await;
+                    if found.is_some() {
+                        return Err("superseded".to_owned());
+                    }
+                    let loaded = load_tokenizer(
                         &app_context,
                         &id,
                         &name,
@@ -1100,7 +1110,13 @@ impl StepExecutor<TokenizerWorkflowData> for LoadTokenizerStep {
                         cache_cfg,
                         attempt,
                     )
-                    .await?;
+                    .await;
+                    // The registry publishes what this returns without waiting again.
+                    *found = superseding_candidate(&app_context, config).await;
+                    if found.is_some() {
+                        return Err("superseded".to_owned());
+                    }
+                    let tokenizer = loaded?;
                     // Record ownership under the per-name lock before publication so readers
                     // can identify worker-loaded entries as soon as they appear.
                     if for_worker {
@@ -1127,6 +1143,15 @@ impl StepExecutor<TokenizerWorkflowData> for LoadTokenizerStep {
                 Ok(StepResult::Success)
             }
             Err(e) => {
+                if let Some(next) = next {
+                    info!(
+                        "No worker of '{name}' names tokenizer {source} with chat template {:?} any more; loading {} with {:?}",
+                        config.chat_template_path, next.0, next.1
+                    );
+                    let config = &mut context.data.config;
+                    (config.source, config.chat_template_path) = next;
+                    return self.execute(context).await;
+                }
                 error!("Failed to load tokenizer '{}': {}", name, e);
                 Err(WorkflowError::StepFailed {
                     step_id: StepId::new("load_tokenizer"),
@@ -1220,6 +1245,41 @@ async fn load_tokenizer(
     };
 
     Ok(with_optional_cache(base_tokenizer, cache_cfg))
+}
+
+/// What a worker's load takes instead of its own source and chat template: the first a live
+/// worker of the model names, once at least one names any and none names the load's own.
+async fn superseding_candidate(
+    app_context: &AppContext,
+    config: &TokenizerConfigRequest,
+) -> Option<TokenizerCandidate> {
+    if !config.for_worker {
+        return None;
+    }
+    let workers = &app_context.worker_registry;
+    let mut first = None;
+    let listed = workers.get_canonical_by_model(&config.name);
+    for id in listed.iter().filter_map(|w| workers.get_id_by_url(w.url())) {
+        let mut standing = workers.get(&id);
+        while let Some(worker) = standing.filter(|w| {
+            w.connection_mode().uses_grpc_pipeline() && worker_model_ids(w).contains(&config.name)
+        }) {
+            let (labels, cards) = (&worker.metadata().spec.labels, worker.models());
+            let (source, template) =
+                tokenizer_candidate(app_context, &id, labels, &cards, &config.name).await;
+            // That may have waited for the disk: a worker replaced meanwhile is read again.
+            standing = workers.get(&id);
+            if !standing.as_ref().is_some_and(|w| Arc::ptr_eq(w, &worker)) {
+                continue;
+            }
+            if source.as_ref() == Some(&config.source) && template == config.chat_template_path {
+                return None;
+            }
+            first = first.or_else(|| source.map(|source| (source, template)));
+            break;
+        }
+    }
+    first
 }
 
 enum PreloadedMultimodal {

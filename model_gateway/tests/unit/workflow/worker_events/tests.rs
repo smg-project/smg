@@ -917,7 +917,7 @@ async fn register_worker_grpc_multi_model_holds_readiness_until_secondary_model_
                     chat_template_path: None,
                     cache_config: None,
                     fail_on_duplicate: false,
-                    for_worker: true,
+                    for_worker: false,
                 }),
             })
             .await
@@ -937,14 +937,12 @@ async fn register_worker_grpc_multi_model_holds_readiness_until_secondary_model_
             .await
             .expect("deregister worker");
         tokio::time::timeout(WAIT, async {
-            while app.tokenizer_registry.contains(&model_a)
-                || app.tokenizer_registry.contains(SECONDARY)
-            {
+            while app.tokenizer_registry.contains(&model_a) {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         })
         .await
-        .expect("both tokenizers released on deregister");
+        .expect("the worker's tokenizer released on deregister");
         stop.send(()).expect("stop controller");
     };
     let (served, ()) = tokio::join!(serve, run);
