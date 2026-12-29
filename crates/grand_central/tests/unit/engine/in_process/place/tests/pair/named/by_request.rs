@@ -85,6 +85,9 @@ fn a_pairs_number_is_read_under_either_binding_its_request_takes() {
 #[test]
 fn the_sides_that_read_the_number_are_those_of_the_requests_binding() {
     let engine = keyed(&sized("consistent_hashing", "round_robin"));
+    let header = |name: &str| (name == TARGET).then_some(&b"1"[..]);
+    let either = engine.spec().numbered_sides(MODEL, b"", header);
+    assert_eq!(either, [true; 2], "a side that some binding holds");
     let lists = Lists::of(3, 3);
     let key = (MANUAL_SESSION_HEADER, "talk-1");
     let six = |tokens: &'static [u32], carried: &[(&str, &str)]| {

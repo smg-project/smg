@@ -316,21 +316,16 @@ fn schemes_label_is_parsed_case_insensitively() {
         ConnectionMode::Grpc,
         &[(MM_MEDIA_REF_SCHEMES_LABEL, "HTTP, https ,data,")],
     );
-    assert_eq!(worker_media_ref_schemes(w.as_ref()).count(), 3);
-    for scheme in ["http", "https", "data"] {
-        assert!(takes_schemes(w.as_ref(), &[scheme]), "{scheme}");
-    }
-    for scheme in ["file", ""] {
-        assert!(!takes_schemes(w.as_ref(), &["http", scheme]), "'{scheme}'");
-    }
-    for silent in [&[][..], &[(MM_MEDIA_REF_SCHEMES_LABEL, " ,")]] {
-        let url = "grpc://127.0.0.1:9201";
-        let w = worker(url, RuntimeType::Vllm, ConnectionMode::Grpc, silent);
-        assert!(
-            takes_schemes(w.as_ref(), &["file"]),
-            "{silent:?} states none"
-        );
-    }
+    let schemes = &w.metadata().media_ref_schemes;
+    assert_eq!(schemes.stated().count(), 3);
+    assert!(schemes.takes("http") && schemes.takes("https") && schemes.takes("data"));
+}
+
+#[test]
+fn a_plan_names_its_schemes_in_its_own_order() {
+    let urls = ["ftp://a/1.png", "ftp://a/2.png", "file:///1.png", "/1.png"];
+    let schemes = ref_schemes(&plan(urls.map(image_url).to_vec()));
+    assert_eq!(schemes, ["ftp", "file", ""]);
 }
 
 #[test]

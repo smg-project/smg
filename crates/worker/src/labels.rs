@@ -106,6 +106,35 @@ pub const MM_ITEM_HINTS_LABEL: &str = "mm_item_hints";
 /// `true` where the worker applies a reference's image detail (`MediaRef.detail`).
 pub const MM_ITEM_DETAIL_LABEL: &str = "mm_item_detail";
 
+/// Comma-separated: the URL schemes a worker fetches a media reference by.
+pub const MM_MEDIA_REF_SCHEMES_LABEL: &str = "mm_media_ref_schemes";
+
+/// The schemes a worker states under [`MM_MEDIA_REF_SCHEMES_LABEL`], in lower case and in order.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MediaRefSchemes(Box<[Box<str>]>);
+
+impl MediaRefSchemes {
+    #[cfg(feature = "runtime")]
+    pub(crate) fn of(spec: &WorkerSpec) -> Self {
+        use std::collections::BTreeSet;
+
+        let listed = spec.labels.get(MM_MEDIA_REF_SCHEMES_LABEL);
+        let listed = listed.map_or("", String::as_str).to_ascii_lowercase();
+        let stated = listed.split(',').map(str::trim);
+        let stated: BTreeSet<_> = stated.filter(|scheme| !scheme.is_empty()).collect();
+        Self(stated.into_iter().map(Box::from).collect())
+    }
+
+    /// Asked in lower case. A worker that states no scheme refuses none.
+    pub fn takes(&self, scheme: &str) -> bool {
+        self.0.is_empty() || self.0.iter().any(|stated| **stated == *scheme)
+    }
+
+    pub fn stated(&self) -> impl Iterator<Item = &str> {
+        self.0.iter().map(AsRef::as_ref)
+    }
+}
+
 /// The [`MM_PROCESSOR_LABEL`] value of a worker that runs the gateway's own media pipeline in place
 /// of the engine's processor.
 pub const GATEWAY_PIPELINE_PROCESSOR: &str = "smg";
@@ -314,6 +343,31 @@ mod tests {
                 (processes, pipeline),
                 "{runtime:?} on {wire:?} under {says:?}"
             );
+        }
+    }
+
+    #[cfg(feature = "runtime")]
+    #[test]
+    fn a_workers_url_schemes_are_read_once_and_whole() {
+        let rows = [
+            (None, &[][..]),
+            (Some(""), &[]),
+            (Some(" , ,"), &[]),
+            (Some("https"), &["https"]),
+            (Some(" HTTPS, ,File ,https"), &["file", "https"]),
+        ];
+        for (says, stated) in rows {
+            let mut built = <BasicWorkerBuilder>::new("grpc://worker:9000");
+            if let Some(says) = says {
+                built = built.label("mm_media_ref_schemes", says);
+            }
+            let worker = built.build();
+            let schemes = &worker.metadata().media_ref_schemes;
+            assert_eq!(schemes.stated().collect::<Vec<_>>(), stated, "{says:?}");
+            for scheme in ["https", "file", "ftp", ""] {
+                let taken = stated.is_empty() || stated.contains(&scheme);
+                assert_eq!(schemes.takes(scheme), taken, "'{scheme}' under {says:?}");
+            }
         }
     }
 

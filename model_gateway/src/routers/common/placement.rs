@@ -130,21 +130,20 @@ pub(crate) fn strict_target(policy: &dyn LoadBalancingPolicy, headers: Option<&H
         && header_utils::extract_target_worker(headers).is_some()
 }
 
-/// Whether a pair's request names a worker by a number, which counts those that the filter leaves.
-pub(crate) fn names_pair_worker(
+/// The sides of a pair, prefill and decode, whose worker the request names by a number. The number
+/// counts the workers that the candidate filter leaves.
+pub(crate) fn numbered_sides(
     policies: &PolicyRegistry,
     model_id: &str,
     headers: Option<&HeaderMap>,
-) -> bool {
+) -> [bool; 2] {
     let Some(engine) = policies.engine() else {
-        return strict_target(policies.get_prefill_policy().as_ref(), headers)
-            || strict_target(policies.get_decode_policy().as_ref(), headers);
+        let sides = [policies.get_prefill_policy(), policies.get_decode_policy()];
+        return sides.map(|side| strict_target(side.as_ref(), headers));
     };
-    let spec = engine.spec();
-    let named = spec.names_target() && header_utils::extract_target_worker(headers).is_some();
     let header = |name: &str| headers?.get(name).map(HeaderValue::as_bytes);
-    let sources = spec.key_sources_for(model_id, Phase::Prefill);
-    sources.map_or(named, |own| own.target(header).is_some())
+    let profile = named_profile(engine, headers);
+    engine.spec().numbered_sides(model_id, profile, header)
 }
 
 pub(crate) fn admission_prefilters(
@@ -4368,8 +4367,17 @@ fn pair_pass(
     let partner_open = |d: &Arc<dyn Worker>, runtime: Option<RuntimeType>| {
         eligible(d, lift_decode) && runtime.is_none_or(|r| d.metadata().spec.runtime_type == r)
     };
+    // Most prefills hand off to the same decodes: the last answer stands for the next prefill.
+    let last = [(); 2].map(|()| std::cell::Cell::new(None));
     let can_pair_on = |i: usize, runtime: Option<RuntimeType>| {
-        pairs.partners[i].iter().any(|d| partner_open(d, runtime))
+        let (partners, last) = (&pairs.partners[i], &last[usize::from(runtime.is_some())]);
+        let part = partners.len() < pairs.decode_pool.len();
+        let list = (part.then(|| partners.as_ptr()), runtime);
+        let known = last.get().filter(|(asked, _)| *asked == list);
+        let walk = || partners.iter().any(|d| partner_open(d, runtime));
+        let open = known.map_or_else(walk, |(_, open)| open);
+        last.set(Some((list, open)));
+        open
     };
     if !pairs.prefill.iter().any(&prefill_eligible) {
         let admitted = admitted_pool(&pairs.prefill, wire, inputs);

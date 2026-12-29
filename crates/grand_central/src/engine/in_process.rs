@@ -1449,6 +1449,32 @@ impl SpecHandle {
     pub fn not_alone(&self) -> Option<NotAlone<'_>> {
         self.0.spec.engine().not_alone()
     }
+
+    /// The sides of a pair, prefill and decode, whose worker the request's number holds under a
+    /// binding that can take the model's requests. `profile` is the name the request gives its own.
+    #[must_use]
+    pub fn numbered_sides<'a>(
+        &self,
+        model: &str,
+        profile: &[u8],
+        header: impl Fn(&str) -> Option<&'a [u8]>,
+    ) -> [bool; 2] {
+        let bindings = self.0.spec.engine();
+        let found = bindings.binding_position(model, Phase::Prefill);
+        let takers = bindings.taker_places(model, Phase::Prefill);
+        let takers = takers.filter_map(|at| u32::try_from(at).ok());
+        let mut held = [false; 2];
+        for at in found.into_iter().chain(takers.filter(|_| found.is_none())) {
+            let named = self.0.named(at, profile).ok().flatten();
+            let spec = &named.and_then(|(named, _)| named).unwrap_or(&self.0).spec;
+            let sources = spec.key_sources_at(at);
+            if sources.is_some_and(|own| own.target(&header).is_some()) {
+                let sides = spec.engine().names_worker_at(at);
+                held = [held[0] || sides[0], held[1] || sides[1]];
+            }
+        }
+        held
+    }
 }
 
 impl InProcess {

@@ -3,6 +3,7 @@ use std::sync::{Arc, OnceLock};
 use smg_grand_central::engine::{LentList, PairSide, PartnerClasses, PublishedList};
 use smg_worker::{
     identity::basic::Worker,
+    labels,
     pd::pairing::{PairingMismatch, PdPairing, PdPairingMode},
     registry::RoutingSnapshot,
     runtime::PoolRoutingSummary,
@@ -77,16 +78,49 @@ pub(crate) struct PdPairIndex {
     pub prefill: Arc<[Arc<dyn Worker>]>,
     /// Compatible decodes in pool order, parallel to `prefill`. Equal descriptors share a list.
     pub partners: Vec<Arc<[Arc<dyn Worker>]>>,
+    /// The prefills by their descriptor, with the decodes they hand off to.
+    pub handoffs: Vec<(Vec<Arc<dyn Worker>>, Workers)>,
     /// Set when both pools have workers and no pair is compatible.
     pub refusal: Option<PairingRefusal>,
     generation: Arc<RoutingSnapshot>,
     published: OnceLock<Published>,
+    media: OnceLock<Vec<[Arc<dyn Worker>; 2]>>,
 }
 
 #[derive(Debug)]
 struct Published {
     lists: [PublishedList; 2],
     classes: PartnerClasses,
+}
+
+/// All that a rule given to [`PdPairIndex::media_pair`] may read of a worker.
+fn media_statement(worker: &Arc<dyn Worker>) -> impl PartialEq + '_ {
+    let facts: [fn(&dyn Worker) -> bool; 5] = [
+        labels::accepts_media_refs,
+        labels::runs_gateway_pipeline,
+        labels::worker_applies_hints,
+        labels::worker_takes_item_detail,
+        labels::worker_language_model_only,
+    ];
+    let (stated, facts) = (worker.metadata(), facts.map(|fact| fact(worker.as_ref())));
+    let (spec, schemes) = (&stated.spec, &stated.media_ref_schemes);
+    (spec.runtime_type, &spec.kv_connector, facts, schemes)
+}
+
+/// The first of each group that states the same.
+fn stating_apart<'a, const N: usize>(
+    groups: impl Iterator<Item = [&'a Arc<dyn Worker>; N]>,
+) -> Vec<[&'a Arc<dyn Worker>; N]> {
+    groups.fold(Vec::new(), |mut apart: Vec<[_; N]>, group| {
+        let stated = group.map(media_statement);
+        if apart
+            .iter()
+            .all(|other| other.map(media_statement) != stated)
+        {
+            apart.push(group);
+        }
+        apart
+    })
 }
 
 impl PdPairIndex {
@@ -144,6 +178,14 @@ impl PdPairIndex {
                 partners.push(list);
             }
         }
+        let mut handoffs: Vec<(Vec<Arc<dyn Worker>>, Workers)> = Vec::new();
+        for (worker, list) in prefill.iter().zip(&partners) {
+            let mut known = handoffs.iter_mut();
+            match known.find(|(alike, _)| alike[0].pd_pairing() == worker.pd_pairing()) {
+                Some((alike, _)) => alike.push(Arc::clone(worker)),
+                None => handoffs.push((vec![Arc::clone(worker)], Arc::clone(list))),
+            }
+        }
         let refusal = (prefill.is_empty() && !prefill_pool.is_empty() && !decode_pool.is_empty())
             .then(|| PairingRefusal {
                 prefill: pairing_keys(&prefill_pool),
@@ -160,9 +202,11 @@ impl PdPairIndex {
                 prefill.into()
             },
             partners,
+            handoffs,
             refusal,
             generation,
             published: OnceLock::new(),
+            media: OnceLock::new(),
         }
     }
 
@@ -210,6 +254,26 @@ impl PdPairIndex {
         ([prefill.lent(), decode.lent()], &published.classes)
     }
 
+    /// A pair that `takes` accepts, whatever its workers' health. It is asked of one pair for
+    /// each distinct [`media_statement`] of both sides, found once an index.
+    pub(crate) fn media_pair(
+        &self,
+        takes: &dyn Fn(&dyn Worker, &dyn Worker) -> bool,
+    ) -> Option<&[Arc<dyn Worker>; 2]> {
+        let classes = self.media.get_or_init(|| {
+            let pairs = self.handoffs.iter().flat_map(|(prefills, decodes)| {
+                let decodes = stating_apart(decodes.iter().map(|decode| [decode]));
+                let prefills = stating_apart(prefills.iter().map(|prefill| [prefill]));
+                let decodes = move |[p]: [_; 1]| decodes.clone().into_iter().map(move |[d]| [p, d]);
+                prefills.into_iter().flat_map(decodes)
+            });
+            let apart = stating_apart(pairs).into_iter();
+            apart.map(|pair| pair.map(Arc::clone)).collect()
+        });
+        let mut classes = classes.iter();
+        classes.find(|[prefill, decode]| takes(prefill.as_ref(), decode.as_ref()))
+    }
+
     /// Checks compatibility alone, regardless of worker availability.
     pub(crate) fn can_pair(&self) -> bool {
         !self.prefill.is_empty()
@@ -224,9 +288,11 @@ impl PdPairIndex {
             decode_pool: Arc::from([]),
             prefill: Arc::from([]),
             partners: Vec::new(),
+            handoffs: Vec::new(),
             refusal: None,
             generation: Arc::new(RoutingSnapshot::of(Arc::from([]))),
             published: OnceLock::new(),
+            media: OnceLock::new(),
         }
     }
 }
@@ -361,6 +427,115 @@ mod tests {
         )]);
         let index = PdPairIndex::build(prefill, decode, PdWire::Grpc, PdPairingMode::Lenient);
         assert!(Arc::ptr_eq(&index.partners[0], &index.partners[1]));
+    }
+
+    #[test]
+    fn a_rule_about_media_is_asked_of_one_pair_for_each_statement() {
+        let fleet = |side: &str, role: WorkerType| -> Workers {
+            let stating = |at: usize| -> Arc<dyn Worker> {
+                let connector = ["NixlConnector", "MooncakeConnector"][at % 2];
+                let schemes = if at == 63 { "https,file" } else { "https" };
+                let url = format!("grpc://{side}:{at}");
+                let made = BasicWorkerBuilder::new(url)
+                    .model(ModelCard::new("m"))
+                    .worker_type(role)
+                    .connection_mode(ConnectionMode::Grpc)
+                    .runtime_type(RuntimeType::Vllm)
+                    .kv_connector(connector)
+                    .label("mm_processor", "inprocess")
+                    .label("mm_media_ref_schemes", schemes)
+                    .health_config(no_health_check());
+                Arc::new(made.build())
+            };
+            (0..64).map(stating).collect()
+        };
+        let index = PdPairIndex::build(
+            fleet("p", WorkerType::Prefill),
+            fleet("d", WorkerType::Decode),
+            PdWire::Grpc,
+            PdPairingMode::Lenient,
+        );
+        let asks = |scheme: &str| {
+            let asked = std::cell::Cell::new(0);
+            let pair = index.media_pair(&|prefill, decode| {
+                asked.set(asked.get() + 1);
+                let takes = |w: &dyn Worker| w.metadata().media_ref_schemes.takes(scheme);
+                takes(prefill) && takes(decode)
+            });
+            (pair.map(|pair| urls(pair).join(" ")), asked.get())
+        };
+        let (pair, asked) = asks("file");
+        assert_eq!(pair.as_deref(), Some("grpc://p:63 grpc://d:63"));
+        // The side of one connector states two things, that of the other one: five pairs stand for
+        // the 2,048 there are.
+        assert_eq!(asked, 5);
+        let (pair, asked) = asks("ftp");
+        assert_eq!((pair, asked), (None, 5));
+        assert!(PdPairIndex::empty(PdWire::Grpc)
+            .media_pair(&|_, _| true)
+            .is_none());
+    }
+
+    #[test]
+    fn each_fact_a_rule_about_media_reads_keeps_two_pairs_apart() {
+        type Labels = &'static [(&'static str, &'static str)];
+        type Rule = fn(&dyn Worker) -> bool;
+        const IN_PROCESS: (&str, &str) = ("mm_processor", "inprocess");
+        const NO_ENCODER: (&str, &str) = ("supports_vision", "false");
+        const NIXL: (&str, &str) = ("kv_connector", "NixlConnector");
+        let one_scheme: Rule = |w| w.metadata().media_ref_schemes.stated().count() == 1;
+        let sglang: Rule = |w| w.metadata().spec.runtime_type == RuntimeType::Sglang;
+        // Each row's two pairs differ in the one fact its rule reads.
+        let rows: [(Rule, Labels, Labels); 8] = [
+            (labels::accepts_media_refs, &[], &[IN_PROCESS]),
+            (
+                labels::runs_gateway_pipeline,
+                &[IN_PROCESS],
+                &[("mm_processor", "smg")],
+            ),
+            (
+                labels::worker_applies_hints,
+                &[],
+                &[("mm_item_hints", "true")],
+            ),
+            (
+                labels::worker_takes_item_detail,
+                &[],
+                &[("mm_item_detail", "true")],
+            ),
+            (labels::worker_language_model_only, &[], &[NO_ENCODER]),
+            (
+                labels::worker_takes_stripped_refs_side,
+                &[NO_ENCODER],
+                &[NO_ENCODER, NIXL],
+            ),
+            (sglang, &[], &[("runtime", "sglang")]),
+            (one_scheme, &[], &[("mm_media_ref_schemes", "file")]),
+        ];
+        for (at, (rule, first, second)) in rows.into_iter().enumerate() {
+            let stating = |role: WorkerType, pair: usize, stated: Labels| -> Arc<dyn Worker> {
+                let made = BasicWorkerBuilder::new(format!("grpc://{role}:{pair}"))
+                    .model(ModelCard::new("m"))
+                    .worker_type(role)
+                    .connection_mode(ConnectionMode::Grpc)
+                    .runtime_type(RuntimeType::Vllm)
+                    .health_config(no_health_check());
+                let made = stated.iter().fold(made, |made, (key, value)| match *key {
+                    "kv_connector" => made.kv_connector(*value),
+                    "runtime" => made.runtime_type(RuntimeType::Sglang),
+                    _ => made.label(*key, *value),
+                });
+                Arc::new(made.build())
+            };
+            let side = |role| -> Workers {
+                Arc::from([stating(role, 0, first), stating(role, 1, second)])
+            };
+            let (prefill, decode) = (side(WorkerType::Prefill), side(WorkerType::Decode));
+            let index = PdPairIndex::build(prefill, decode, PdWire::Grpc, PdPairingMode::Lenient);
+            let first = index.media_pair(&|p, d| !rule(p) && !rule(d)).is_some();
+            let second = index.media_pair(&|p, d| rule(p) && rule(d)).is_some();
+            assert_eq!((first, second), (true, true), "row {at}");
+        }
     }
 
     #[test]

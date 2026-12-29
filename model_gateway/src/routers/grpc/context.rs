@@ -297,7 +297,7 @@ pub(crate) struct RoutingSnapshot {
     pub cache_partition: CachePartitionDemand,
     pub runtime_pin: Option<WireConstraint>,
     pub compiled_reading: bool,
-    /// The URL schemes of the request's media references, each once.
+    /// The URL schemes of the media a prefill-decode pair is sent; empty in every other mode.
     pub ref_schemes: Vec<String>,
 }
 

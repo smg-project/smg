@@ -14,12 +14,12 @@ use llm_multimodal::{
 };
 use openai_protocol::worker::MmProcessingMode;
 use smg_grpc_client::{common_proto as common, vllm_proto as vllm, MediaItemHints};
-#[cfg(test)]
-pub(crate) use smg_worker::labels::MM_PROCESSOR_LABEL;
 pub(crate) use smg_worker::labels::{
     worker_applies_detail, worker_applies_hints, worker_takes_item_detail,
     GATEWAY_PIPELINE_PROCESSOR, MM_ITEM_DETAIL_LABEL, MM_ITEM_HINTS_LABEL,
 };
+#[cfg(test)]
+pub(crate) use smg_worker::labels::{MM_MEDIA_REF_SCHEMES_LABEL, MM_PROCESSOR_LABEL};
 use smg_worker::{
     identity::basic::{RuntimeType, Worker, WorkerType},
     labels::{self, SUPPORTS_VISION_LABEL},
@@ -51,8 +51,6 @@ use crate::{
     },
 };
 
-/// Worker label carrying accepted URL schemes (`GetServerInfo.mm_media_ref_schemes`).
-pub(crate) const MM_MEDIA_REF_SCHEMES_LABEL: &str = "mm_media_ref_schemes";
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum MmProcessing {
     Router,
@@ -452,29 +450,11 @@ pub(crate) fn models_without_media_processing(
         .collect()
 }
 
-fn worker_media_ref_schemes(worker: &dyn Worker) -> impl Iterator<Item = &str> + Clone {
-    worker
-        .metadata()
-        .spec
-        .labels
-        .get(MM_MEDIA_REF_SCHEMES_LABEL)
-        .into_iter()
-        .flat_map(|value| value.split(','))
-        .map(str::trim)
-        .filter(|scheme| !scheme.is_empty())
-}
-
-/// A worker that states no schemes refuses none.
-pub(crate) fn takes_schemes(worker: &dyn Worker, schemes: &[impl AsRef<str>]) -> bool {
-    let stated = worker_media_ref_schemes(worker);
-    let states = |scheme: &str| stated.clone().any(|own| own.eq_ignore_ascii_case(scheme));
-    stated.clone().next().is_none() || schemes.iter().all(|scheme| states(scheme.as_ref()))
-}
-
-/// Each URL scheme of the plan's references once.
+/// The URL schemes of the plan's references in its order, with no two alike in a row.
 pub(crate) fn ref_schemes(plan: &MediaPlan) -> Vec<String> {
-    let schemes: BTreeSet<_> = plan.parts().iter().filter_map(part_scheme).collect();
-    schemes.into_iter().collect()
+    let mut schemes: Vec<_> = plan.parts().iter().filter_map(part_scheme).collect();
+    schemes.dedup();
+    schemes
 }
 
 fn ensure_worker_expandable(
@@ -782,15 +762,39 @@ pub(crate) fn ensure_selection_supports_media_refs(
             return Err(MmRefsError::PipelineTakesNoAudio);
         }
     }
-    let taken = |scheme: &String| workers.iter().all(|w| takes_schemes(*w, &[scheme]));
-    let mut schemes = plan.parts().iter().filter_map(part_scheme);
-    let Some(scheme) = schemes.find(|scheme| !taken(scheme)) else {
+    schemes_taken(&workers, &ref_schemes(plan))
+}
+
+/// Refuses the first scheme that one of `workers` does not take.
+pub(crate) fn schemes_taken(
+    workers: &[&dyn Worker],
+    schemes: &[String],
+) -> Result<(), MmRefsError> {
+    let mut accepted: Option<HashSet<&str>> = None;
+    for worker in workers {
+        let schemes: HashSet<_> = worker.metadata().media_ref_schemes.stated().collect();
+        if schemes.is_empty() {
+            continue;
+        }
+        accepted = Some(match accepted {
+            Some(current) => current.intersection(&schemes).copied().collect(),
+            None => schemes,
+        });
+    }
+    let Some(accepted) = accepted else {
         return Ok(());
     };
-    let stated = workers.iter().copied().flat_map(worker_media_ref_schemes);
-    let accepted: BTreeSet<_> = stated.map(str::to_ascii_lowercase).filter(taken).collect();
-    let accepted = Vec::from_iter(accepted).join(",");
-    Err(MmRefsError::SchemeNotAccepted { scheme, accepted })
+    for scheme in schemes {
+        if !accepted.contains(scheme.as_str()) {
+            let mut accepted: Vec<_> = accepted.into_iter().collect();
+            accepted.sort_unstable();
+            return Err(MmRefsError::SchemeNotAccepted {
+                scheme: scheme.clone(),
+                accepted: accepted.join(","),
+            });
+        }
+    }
+    Ok(())
 }
 
 fn part_scheme(part: &MediaContentPart) -> Option<String> {

@@ -2,7 +2,7 @@ use super::{
     super::target::{missed_on, names_target, Counted, MISSED, TARGET},
     *,
 };
-use crate::engine::DecodeRefused;
+use crate::{document::spec::Override, engine::DecodeRefused};
 
 mod by_request;
 mod decode_alone;
@@ -169,6 +169,53 @@ fn a_side_is_held_where_its_profile_is_the_plain_ring() {
     assert!(!unnamed.spec().names_target());
     let (_, reads) = six(unnamed);
     assert_eq!(reads, never, "no read under a document that names none");
+}
+
+#[test]
+fn a_host_reads_which_sides_a_number_holds() {
+    let sides = |engine: &'static InProcess, profile: &[u8], number: Option<&'static str>| {
+        let header = |name: &str| number.filter(|_| name == TARGET).map(str::as_bytes);
+        engine.spec().numbered_sides(MODEL, profile, header)
+    };
+    let (ring, turns) = ("consistent_hashing", "round_robin");
+    for (prefill, decode) in [(ring, ring), (ring, turns), (turns, ring), (turns, turns)] {
+        let engine = stock(prefill, decode);
+        let held = [prefill == ring, decode == ring];
+        for number in ["1", "+1", "one"] {
+            assert_eq!(
+                sides(engine, b"", Some(number)),
+                held,
+                "{prefill}, {decode}"
+            );
+        }
+        assert_eq!(sides(engine, b"", None), [false; 2], "no number");
+    }
+
+    let mut document = PolicySpec::pair_presets(turns, turns).expect("presets");
+    document.generation = 1;
+    names_target(&mut document);
+    assert_eq!(
+        sides(hosted(engine_of(&document)), b"", Some("1")),
+        [false; 2]
+    );
+
+    let rings = PolicySpec::pair_presets(ring, ring).expect("presets");
+    let on_a_ring = rings.profiles["prefill"].clone();
+    document.profiles.insert("ringed".to_owned(), on_a_ring);
+    document.bindings[0].profile_override = Override::Allowed;
+    let catalog = StageRegistry::builtin().naming_profiles();
+    let applied = AppliedSpec::validate_in(&document, &catalog, &[]);
+    let engine = hosted(InProcess::new(applied.expect("the document validates")));
+    assert_eq!(
+        sides(engine, b"", Some("1")),
+        [false; 2],
+        "the binding's own"
+    );
+    assert_eq!(
+        sides(engine, b"ringed", Some("1")),
+        [true; 2],
+        "the named one"
+    );
 }
 
 #[test]

@@ -545,40 +545,32 @@ fn file_request(app: &AppContext, budget: u32, reads_grids: bool) -> RequestCont
 }
 
 #[tokio::test]
-async fn a_controller_is_asked_for_a_decode_with_an_encoder_where_no_pair_fetches_the_url() {
+async fn a_controller_is_not_asked_for_a_url_that_no_pair_fetches() {
     let spec = PolicySpec::pair_presets("round_robin", "round_robin").expect("a pair");
     let pushed = spec.digest().expect("the spec's digest");
     let served = served_under(spec).await;
-    let labels = |vision, window| {
-        [
-            ("mm_processor", "inprocess"),
-            ("mm_media_ref_schemes", "https"),
-            ("supports_vision", vision),
-            ("context_length", window),
-        ]
-    };
-    for (url, role, vision, window) in [
-        ("grpc://127.0.0.1:8541", WorkerType::Prefill, "true", 64),
-        ("grpc://127.0.0.1:8542", WorkerType::Decode, "true", 4),
-        ("grpc://127.0.0.1:8543", WorkerType::Decode, "false", 64),
+    let labels = [
+        ("mm_processor", "inprocess"),
+        ("mm_media_ref_schemes", "https"),
+    ];
+    for (url, role) in [
+        ("grpc://127.0.0.1:8541", WorkerType::Prefill),
+        ("grpc://127.0.0.1:8542", WorkerType::Decode),
     ] {
-        let labels = labels(vision, if window == 4 { "4" } else { "64" });
         let connector = Some("NixlConnector");
-        let worker = windowed_worker_on(url, MODEL, role, &labels, connector, Some(window));
+        let worker = windowed_worker_on(url, MODEL, role, &labels, connector, Some(64));
         served.tell(worker.as_ref());
     }
     let mode = WorkerSelectionMode::PrefillDecode;
-    let (app, stage) = stage_under(&served, RouterConfig::default(), pushed, 3, mode).await;
-    // The one decode with an encoder is too narrow, so the refusal is the controller's own. Asked
-    // for any decode, it would answer with the wide one.
-    let too_long = (
-        StatusCode::BAD_REQUEST,
-        "context_length_exceeded".to_owned(),
-    );
-    refused_once(&served, &app, "context-window", &too_long, || {
-        turned(&stage, file_request(&app, 6, true))
-    })
-    .await;
+    let (app, stage) = stage_under(&served, RouterConfig::default(), pushed, 2, mode).await;
+    placed_by_controller(&stage, || reference_request(&app, 4)).await;
+    let before = decisions(&served.page().await);
+    for _ in 0..4 {
+        let answer = turned(&stage, file_request(&app, 4, true)).await;
+        let code = "media_ref_scheme_not_accepted".to_owned();
+        assert_eq!(answer, Err((StatusCode::BAD_REQUEST, code)));
+    }
+    assert_eq!(decisions(&served.page().await), before, "no ask");
     served.stopped().await;
 }
 
