@@ -2073,7 +2073,10 @@ impl Loaded<'_, '_> {
                 });
                 match hold::pair(self, facts, sides, None, Some(asker), loads, now) {
                     hold::Step::Go => None,
-                    hold::Step::Answer(decision) => return Err(decision),
+                    hold::Step::Answer(decision) => {
+                        hold::ticket_keeps(self, &decision, word.unwrap_or_default());
+                        return Err(decision);
+                    }
                     hold::Step::Booked(booking) => Some(booking),
                 }
             }

@@ -406,7 +406,7 @@ Its answers may hold 400,000 tokens.
   When the request ends, that estimate affects the correction to the cached and uncached budgets alone.
 
 - **A retry is given nothing back**, in any counter: its end only takes what the request used beyond the size it states.
-  So it is for a ticket's turn behind a pushed spec, and for a later decision of a turn's call.
+  So it is for a later decision of a turn's call.
 
 - **So it is for an ask made again inside one attempt.**
   In an SMG gateway the one such request that is trued up is a pair that waited for a prefill slot, under the prefill admission.
@@ -470,7 +470,15 @@ Its answers may hold 400,000 tokens.
 
 - **A spec pushed under a request.**
   A request sent under an earlier spec is not trued up: it pays the size it stated, as its decision split it, whatever its end.
-  Its retry is given nothing back, and neither is a held request that takes its turn behind the push.
+  Its retry is given nothing back.
+
+- **A held request that takes its turn behind a push** gets its unused tokens back on each limit that charged it and whose counter the push carried over.
+  A new token budget on a limit counts as added, whatever the limit's other budgets do.
+
+- **Such a turn gets nothing back** on a limit that the push added or replaced, for another tenant or size, or under a controller's later term.
+  So it is on every limit if an ask of it was charged with a cached part, or if it was put out and queued again.
+
+- **The ticket keeps the charge**, for one more take of the ticket file's lock where the request is held.
 
 ### The kinds at the end
 

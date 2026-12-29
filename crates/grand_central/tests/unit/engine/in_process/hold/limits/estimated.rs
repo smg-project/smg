@@ -25,7 +25,7 @@ use crate::{
     },
     stages::registry::StageRegistry,
     tracking::{
-        lease::{Outcome, ReleaseReason, TransportClass},
+        lease::{Outcome, ReleaseReason, TransportClass, DISPATCH_TTL},
         Placement,
     },
 };
@@ -119,6 +119,12 @@ fn inputs(engine: &InProcess) -> [f64; 2] {
     let spent = |amount| limit.spent_of(0, amount);
     [LimitAmount::UncachedTokens, LimitAmount::CachedTokens]
         .map(|amount| spent(amount).expect("a limit by admission that states a kind"))
+}
+
+fn freeze_refill(engine: &InProcess) {
+    let document = engine.in_force();
+    let admitted = document.spec.engine().admitted();
+    admitted.expect("an admission is on").limits_of(0)[0].freeze_refill();
 }
 
 #[track_caller]
@@ -363,6 +369,7 @@ fn held_under_a_full_load_limit(
         json!({ "single": [{ "limit": 1.5, "metrics": [{ "name": "sent.requests" }] }] });
     let document = holding(stock("cache_aware"), 1, load_limits, 8);
     let engine = lent(&limited_by(document, &by_kind(12_000)));
+    freeze_refill(engine);
     let whole = f64::from(PROMPT);
     let warm = engine.place(&stating(0, None, members, entry));
     let mut warm = warm.expect("a placement");
@@ -458,6 +465,244 @@ async fn a_turn_under_a_pushed_profile_that_names_no_holder_ends_by_what_its_tic
     placed.sent(Side::Single);
     placed.ended(Side::Single, good(PROMPT));
     stand(engine, whole, whole);
+}
+
+#[tokio::test]
+async fn a_turn_behind_a_push_gives_back_a_whole_uncached_charge_and_no_estimated_one() {
+    let list = pool(2);
+    let members = PublishedList::new(Arc::clone(&list));
+    let tokens = prompt(0);
+    let entry = Entry::of(&tokens);
+    let (engine, estimated, fitted) = held_under_a_full_load_limit(&members, &entry);
+    let whole = f64::from(PROMPT);
+    assert_eq!(inputs(engine), [whole, whole]);
+    let cold_tokens = prompt(1_000_000);
+    let cold_entry = Entry::of(&cold_tokens);
+    let waits = engine.place(&stating(-100, None, &members, &cold_entry));
+    let Err(Unplaced::Held(cold)) = waits.map(|_| ()) else {
+        panic!("the load limit is full");
+    };
+    assert_eq!(inputs(engine), [2.0 * whole, whole], "no worker holds it");
+
+    let load_limits =
+        json!({ "single": [{ "limit": 1.5, "metrics": [{ "name": "sent.requests" }] }] });
+    let document = holding(stock("cache_aware"), 1, load_limits, 8);
+    let mut next = limited_by(document, &by_kind(12_000));
+    next.generation = 2;
+    engine.apply(validated(&next)).expect("gen 2");
+    drop(fitted);
+
+    let short = |tokens_cached: u32| Outcome {
+        tokens_in: 1_000,
+        ..good(tokens_cached)
+    };
+    let turns = [
+        (estimated, &entry, 1_000, [2.0 * whole, whole]),
+        (cold, &cold_entry, 200, [whole + 800.0, whole + 200.0]),
+    ];
+    for (ticket, entry, cached, spent) in turns {
+        engine.sweep(Instant::now());
+        assert_eq!(engine.turn(ticket).await, Turn::Now);
+        let placed = engine.place(&stating(-100, Some(ticket), &members, entry));
+        let mut placed = placed.expect("its turn came");
+        placed.sent(Side::Single);
+        placed.ended(Side::Single, short(cached));
+        assert_eq!(inputs(engine), spent);
+    }
+}
+
+#[tokio::test]
+async fn a_ticket_asked_again_with_an_estimate_gives_nothing_back_behind_a_push() {
+    let members = PublishedList::new(pool(2));
+    let tokens = prompt(0);
+    let entry = Entry::of(&tokens);
+    let (engine, ahead, fitted) = held_under_a_full_load_limit(&members, &entry);
+    engine.give_up(ahead, ReleaseReason::ClientGone);
+    let whole = f64::from(PROMPT);
+    let later_tokens = prompt(1_000_000);
+    let later = Entry::of(&later_tokens);
+    let ask = |ticket| engine.place(&stating(-100, ticket, &members, &later));
+    let Err(Unplaced::Held(ticket)) = ask(None).map(|_| ()) else {
+        panic!("the load limit is full");
+    };
+    assert_eq!(inputs(engine), [2.0 * whole, whole], "no worker holds it");
+
+    let small = PlaceRequest {
+        body_tokens: 10,
+        ..stating(0, None, &members, &later)
+    };
+    let mut warm = engine.place(&small).expect("no queue holds it");
+    warm.sent(Side::Single);
+    let ten = Outcome {
+        tokens_in: 10,
+        ..good(0)
+    };
+    warm.ended(Side::Single, ten);
+    drop(warm);
+    let Err(Unplaced::Held(again)) = ask(Some(ticket)).map(|_| ()) else {
+        panic!("the load limit is full");
+    };
+    assert_eq!(again.id, ticket.id, "it keeps its ticket");
+    let charged = [2.0 * whole + 10.0, 2.0 * whole];
+    assert_eq!(inputs(engine), charged, "its second ask took an estimate");
+
+    let load_limits =
+        json!({ "single": [{ "limit": 1.5, "metrics": [{ "name": "sent.requests" }] }] });
+    let document = holding(stock("cache_aware"), 1, load_limits, 8);
+    let kinds = json!({
+        "by": "admission",
+        "uncached_tokens_per_minute": 24_000,
+        "cached_tokens_per_minute": 24_000,
+        "mode": "enforce"
+    });
+    let mut limits = by_kind(24_000);
+    limits.as_array_mut().expect("a list").push(kinds);
+    let mut next = limited_by(document, &limits);
+    next.generation = 2;
+    engine.apply(validated(&next)).expect("gen 2");
+    let added = || {
+        let document = engine.in_force();
+        let admitted = document.spec.engine().admitted();
+        let limit = &admitted.expect("an admission is on").limits_of(0)[1];
+        [LimitAmount::UncachedTokens, LimitAmount::CachedTokens]
+            .map(|amount| limit.spent_of(0, amount).expect("a kind"))
+    };
+    {
+        let document = engine.in_force();
+        let admitted = document.spec.engine().admitted();
+        admitted.expect("an admission is on").limits_of(0)[1].freeze_refill();
+    }
+    let small = PlaceRequest {
+        body_tokens: 1_000,
+        ..stating(0, None, &members, &later)
+    };
+    let _other = engine.place(&small).expect("no queue holds it");
+    let charged = [charged[0], charged[1] + 1_000.0];
+    assert_eq!([inputs(engine), added()], [charged, [0.0, 1_000.0]]);
+    drop(fitted);
+    engine.sweep(Instant::now());
+    assert_eq!(engine.turn(ticket).await, Turn::Now);
+    let mut placed = ask(Some(ticket)).expect("its turn came");
+    placed.sent(Side::Single);
+    let short = Outcome {
+        tokens_in: 1_000,
+        ..good(0)
+    };
+    placed.ended(Side::Single, short);
+    // The whole estimate counts as uncached at an end that names no cached token: 4,096 - 3,096.
+    assert_eq!(
+        [inputs(engine), added()],
+        [[charged[0] + 1_000.0, charged[1]], [1_000.0, 1_000.0]]
+    );
+}
+
+/// Fills the workers with sends that no queue holds, so a ticket at its turn is held once more.
+fn refilled(engine: &'static InProcess, members: &PublishedList) -> Vec<Placement<'static>> {
+    let mut sends = Vec::new();
+    for worker in members.workers().iter() {
+        let admits = |candidate: &dyn Worker| candidate.url() == worker.url();
+        let bare = PlaceRequest {
+            admits: Some(&admits),
+            ..request(0, 0, None, WorkerLists::Single(members.lent()))
+        };
+        for _ in 0..2 {
+            let mut send = engine.place(&bare).expect("no queue holds it").kept();
+            send.sent(Side::Single);
+            sends.push(send);
+        }
+    }
+    sends
+}
+
+#[tokio::test]
+async fn a_turn_that_waits_again_with_a_smaller_body_leaves_its_tickets_estimate() {
+    let members = PublishedList::new(pool(2));
+    let tokens = prompt(0);
+    let entry = Entry::of(&tokens);
+    let (engine, ticket, fitted) = held_under_a_full_load_limit(&members, &entry);
+    let whole = f64::from(PROMPT);
+    drop(fitted);
+    engine.sweep(Instant::now());
+    assert_eq!(engine.turn(ticket).await, Turn::Now);
+
+    let sends = refilled(engine, &members);
+    let smaller = PlaceRequest {
+        body_tokens: 1_000,
+        ..stating(-100, Some(ticket), &members, &entry)
+    };
+    let Err(Unplaced::Held(again)) = engine.place(&smaller).map(|_| ()) else {
+        panic!("the workers took other sends since its turn came");
+    };
+    assert_eq!(again.id, ticket.id, "it keeps its ticket");
+    assert_eq!(inputs(engine), [whole, whole], "and is charged once");
+
+    drop(sends);
+    engine.sweep(Instant::now());
+    assert_eq!(engine.turn(ticket).await, Turn::Now);
+    let placed = engine.place(&stating(-100, Some(ticket), &members, &entry));
+    let mut placed = placed.expect("its second turn came");
+    placed.sent(Side::Single);
+    placed.ended(Side::Single, good(PROMPT));
+    assert_eq!(inputs(engine), [whole, whole], "the estimate was right");
+}
+
+#[tokio::test]
+async fn a_ticket_swept_inside_its_turns_decision_hands_no_estimate_to_the_next_one() {
+    use crate::engine::in_process::tickets::tests::at_the_file;
+
+    let members = PublishedList::new(pool(2));
+    let tokens = prompt(0);
+    let entry = Entry::of(&tokens);
+    let (engine, ticket, fitted) = held_under_a_full_load_limit(&members, &entry);
+    let whole = f64::from(PROMPT);
+    drop(fitted);
+    engine.sweep(Instant::now());
+    assert_eq!(engine.turn(ticket).await, Turn::Now);
+
+    let load_limits =
+        json!({ "single": [{ "limit": 1.5, "metrics": [{ "name": "sent.requests" }] }] });
+    let document = holding(stock("cache_aware"), 1, load_limits, 8);
+    let mut limits = by_kind(12_000);
+    let added = by_kind(24_000)[0].clone();
+    limits.as_array_mut().expect("a list").push(added);
+    let mut next = limited_by(document, &limits);
+    next.generation = 2;
+    engine.apply(validated(&next)).expect("gen 2");
+    let document = engine.in_force();
+    let admitted = document.spec.engine().admitted();
+    let added = &admitted.expect("an admission is on").limits_of(0)[1];
+    added.freeze_refill();
+    let spent = || {
+        [LimitAmount::UncachedTokens, LimitAmount::CachedTokens]
+            .map(|amount| added.spent_of(0, amount).expect("a kind"))
+    };
+    let small = PlaceRequest {
+        body_tokens: 1_000,
+        ..stating(0, None, &members, &entry)
+    };
+    let mut other = engine.place(&small).expect("no queue holds it");
+    other.sent(Side::Single);
+    let charged = [[whole, whole + 1_000.0], [0.0, 1_000.0]];
+    assert_eq!([inputs(engine), spent()], charged);
+
+    let sends = refilled(engine, &members);
+    at_the_file(move || engine.sweep(Instant::now() + DISPATCH_TTL));
+    let waits = engine.place(&stating(-100, Some(ticket), &members, &entry));
+    let Err(Unplaced::Held(next)) = waits.map(|_| ()) else {
+        panic!("the workers took other sends since its turn came");
+    };
+    assert_ne!(next.id, ticket.id, "the sweep took its ticket");
+    let paid = "the look-up found its turn ahead of the sweep";
+    assert_eq!([inputs(engine), spent()], charged, "{paid}");
+
+    drop(sends);
+    engine.sweep(Instant::now());
+    assert_eq!(engine.turn(next).await, Turn::Now);
+    let placed = engine.place(&stating(-100, Some(next), &members, &entry));
+    let mut placed = placed.expect("its turn came");
+    placed.sent(Side::Single);
+    placed.ended(Side::Single, good(0));
+    assert_eq!([inputs(engine), spent()], charged, "it gives nothing back");
 }
 
 #[test]

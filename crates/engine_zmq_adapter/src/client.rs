@@ -46,13 +46,12 @@ use tokio::{sync::watch, time::Instant};
 #[cfg(unix)]
 use crate::sockets::{is_leftover_handshake_socket, unlink_stale_socket};
 use crate::{
-    abort_status::engine_abort_status,
     eos::EosTokenIds,
     pin_yield::PinYieldNote,
     sglang::{
         aggregate_control, cache_partition_fields_arg, constraint_ref as sglang_constraint_ref,
         control_outcome, encode_media_refs, fan_out_sglang_requests, room_residue_rank,
-        send_answer_tag_as_schema as sglang_send_answer_tag_as_schema,
+        scheduler_abort_status, send_answer_tag_as_schema as sglang_send_answer_tag_as_schema,
         translate_embed_request_sglang, translate_request_sglang, RankPlacement, SglangConnection,
         SglangGenerateStream, SglangProfileStart,
     },
@@ -1743,7 +1742,7 @@ impl ZmqEngineClient {
                         .as_deref()
                         .unwrap_or("no reason reported")
                 );
-                return Err(engine_abort_status(output.finish_status, message));
+                return Err(scheduler_abort_status(&output, message));
             }
             let embedding = output.embedding.unwrap_or_default();
             return Ok(sglang_proto::EmbedResponse {

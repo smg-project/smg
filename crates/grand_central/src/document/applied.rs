@@ -589,6 +589,9 @@ impl AppliedSpec {
     pub(crate) fn hold_under(&mut self, number: u64, base: u64) {
         self.held_under = number;
         self.held_base = base;
+        if let Some(admitted) = self.engine.admitted() {
+            admitted.held_under(base);
+        }
     }
 
     #[cfg(feature = "in-process")]

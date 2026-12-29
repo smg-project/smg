@@ -146,8 +146,13 @@ This holds there in this build:
   It knows so at a later decision of the request's first call.
   So it is at the first decision of a ticket's turn, under the spec that issued its ticket.
 
+- Behind a pushed spec, it knows so for each limit that charged the ticket and that the push carried over.
+
 - A retry is given no tokens back, and pays what it used beyond the size it states.
-  So do a ticket's turn behind a pushed spec and an ask that states `PlaceRequest::asked_again`.
+  So does an ask that states `PlaceRequest::asked_again`.
+
+- So does a ticket's turn behind a pushed spec where an ask of it was charged with a cached part.
+  So does the turn of a request that was put out and queued again.
 
 - A request that no limit of tokens charges is placed and leased as under a spec that states none.
   Its binding names no admission, or one whose limits count no token.

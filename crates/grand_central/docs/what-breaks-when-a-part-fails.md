@@ -362,6 +362,7 @@ A plugin named in a live profile and in a compare profile has one breaker, so th
 | The gateway's start | The gateway does not start, and says which field is wrong. |
 | The gateway's spec file (`--policy-spec`), read again | The running spec stays. The gateway logs a warning that begins `an edit of the policy spec file is refused`, with the error, and adds 1 to `smg_policy_spec_apply_total{result="rejected"}`. |
 | The controller's spec file (`--spec-file`), read again | The running spec stays. The controller logs a warning, `policy spec rejected: the running generation stays`, with the error, and adds 1 to `smg_policy_spec_apply_total{result="rejected"}`. |
+| The controller's spec file on a standby, read again | Nothing is applied or counted. The standby logs one warning for each state of the file, and `smg_grand_central_spec_file_fault` reads 1 until a reading passes. |
 | A spec applied by a call (`ApplyPolicySpec`) | The running spec stays; the answer gives the first issue, with its field path where it has one. |
 | A spec the controller sends to a gateway | That gateway keeps its old spec, while the controller decides under the new one. The list below says how to see it. |
 

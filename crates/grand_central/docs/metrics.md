@@ -92,7 +92,7 @@ Up to 32 scrapes can wait.
 Further scrapes receive HTTP 503 until a place opens.
 
 The admin `/metrics` endpoint exports the following series.
-A spec source adds the three spec series.
+A spec source adds the four spec series.
 
 | Metric | What it measures |
 |---|---|
@@ -117,6 +117,7 @@ A spec source adds the three spec series.
 | `smg_policy_spec_generation` | Standing spec generation, as a gauge's float: exact up to 2^53. |
 | `smg_policy_spec_apply_total` | Applies by `result` (`applied` or `rejected`). |
 | `smg_grand_central_spec_file_differs` | 1 while this replica's standby is synced, no restore without a generation stands, and its spec file differs from the generation it runs: another digest or `generation` line. 0 otherwise. |
+| `smg_grand_central_spec_file_fault` | 1 from a failed or refused reading of this replica's spec file until one passes. A refusal for its `generation` line alone reads 0. |
 | `smg_grand_central_decide_busy_total` | Busy answers by wire `reason`. |
 | `smg_grand_central_decide_no_decision_total` | Unspecified Busy by `cause` (`fault`, `pair_side`, `prompt_text`, `decider_gone`, `lease_ids_spent`, `document_awaited`, or `no_member`). `no_member`: a side issued on a worker whose slot neither the decision's world nor the store's lookup names. |
 | `smg_grand_central_decide_hashes_cut_total` | Requests that reached a decision with a hash list longer than the generation reads. |
@@ -874,7 +875,7 @@ The program whose engine judged the request writes it: a controller for what it 
 
 An encoders' load limit with no list that holds a worker gets a warning of its own: it closes nothing.
 
-A restate says each turn once: at a load report, at a change of a pool's lists and at the upkeep's pass.
+A restate says each turn once: at a load report, at a change of a pool's lists and at the periodic check.
 Each line carries `room`, a number that changes whenever a model's load limit is retired and created again.
 Where a warned load limit retires with no list naming its model, an INFO line (`is retired`) closes the warning.
 
