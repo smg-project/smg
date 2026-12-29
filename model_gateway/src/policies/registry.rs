@@ -273,7 +273,7 @@ pub struct PolicyRegistry {
 pub struct EngineHost {
     text_needs: Arc<AtomicU8>,
 
-    /// Serializes `text_needs` / `pair_text_needs` refreshes and spans `put_pushed`'s `engine.apply`
+    /// Serializes `text_needs` / `pair_text_needs` refreshes and spans a push's and a label's apply
     /// so a concurrent refresh cannot put back the standing spec's bits ahead of the apply.
     text_needs_refresh: Arc<Mutex<()>>,
 
@@ -841,6 +841,14 @@ impl PolicyRegistry {
     }
 }
 
+/// Joins what `spec` reads ahead of its apply, so that spec meets no request built meanwhile
+/// without its text, or without its tenant, which would take the cap of `"*"`.
+fn join_needs([text, pairs]: [&AtomicU8; 2], callers: &Callers, spec: &AppliedSpec) {
+    callers.read_spec_too(spec);
+    pairs.fetch_or(TextNeeds::of_pairs(spec.engine()).0, Ordering::AcqRel);
+    text.fetch_or(TextNeeds::of_spec(spec).0, Ordering::AcqRel);
+}
+
 impl EngineHost {
     #[inline]
     pub(crate) fn engine(&self) -> Option<&'static InProcess> {
@@ -919,13 +927,8 @@ impl EngineHost {
         let applied = {
             // Spans the apply: a refresh in between would put back the standing spec's bits.
             let _one_at_a_time = self.text_needs_refresh.lock();
-            // Joins what the next spec reads of a caller ahead of the put, so a request built meanwhile
-            // is not met by the new spec without its tenant, which would take the cap of `"*"`.
-            self.callers.read_spec_too(&spec);
-            self.pair_text_needs
-                .fetch_or(TextNeeds::of_pairs(spec.engine()).0, Ordering::AcqRel);
-            self.text_needs
-                .fetch_or(TextNeeds::of_spec(&spec).0, Ordering::AcqRel);
+            let needs: [&AtomicU8; 2] = [&self.text_needs, &self.pair_text_needs];
+            join_needs(needs, &self.callers, &spec);
             #[cfg(test)]
             tests::on_put_pushed_step(engine, self, false);
             let applied = engine.apply(spec);
@@ -975,9 +978,15 @@ impl EngineHost {
     /// force. The maker is handed with the cell of the lent trees, which
     /// follow each of those specs.
     pub(crate) fn set_respec(&self, respec: labels::Respec, workers: Arc<WorkerRegistry>) {
+        let [text, pairs] = [&self.text_needs, &self.pair_text_needs].map(Arc::clone);
+        let callers = Arc::clone(&self.callers);
+        let joining = move |labels: &_, generation| {
+            let made = respec(labels, generation);
+            made.inspect(|(_, spec)| join_needs([&text, &pairs], &callers, spec))
+        };
         self.labels
             .host()
-            .set_respec(respec, workers, Arc::clone(&self.lent_trees));
+            .set_respec(Box::new(joining), workers, Arc::clone(&self.lent_trees));
     }
 
     pub(crate) fn label_places(&self, model_id: &str, hint: &str) -> Option<bool> {
@@ -1479,19 +1488,28 @@ impl EngineHost {
     }
 
     pub(crate) fn on_worker_added(&self, model_id: &str, hint: Option<&str>) {
-        let Some(engine) = self.label_engine() else {
-            return;
-        };
-        if self.labels.registered(engine, model_id, hint) {
-            self.read_spec_again(engine);
-        }
+        self.relabelled(|labels, engine| labels.registered(engine, model_id, hint));
     }
 
     pub(crate) fn on_model_unserved(&self, model_id: &str) {
+        self.relabelled(|labels, engine| labels.unserved(engine, model_id));
+    }
+
+    /// `change` says whether a new spec took effect; the maker of that spec has joined its needs.
+    fn relabelled(&self, change: impl FnOnce(&labels::Labels, &InProcess) -> bool) {
         let Some(engine) = self.label_engine() else {
             return;
         };
-        if self.labels.unserved(engine, model_id) {
+        let applied = {
+            // Spans the apply, as in `put_pushed`.
+            let _one_at_a_time = self.text_needs_refresh.lock();
+            let applied = change(&self.labels, engine);
+            let active = engine.spec();
+            self.callers.set_flags(&active);
+            self.store_engine_text_needs(&active);
+            applied
+        };
+        if applied {
             self.read_spec_again(engine);
         }
     }
@@ -5298,6 +5316,91 @@ mod tests {
             "interleaved refreshes must not disturb put_pushed's joined or applied bits"
         );
         assert_eq!(flags(), (true, true, true));
+    }
+
+    #[test]
+    fn a_labels_spec_has_its_text_needs_published_before_apply_and_restored_on_stale() {
+        use smg_grand_central::document::PolicySpec;
+        use tracing_subscriber::{layer::Context, Layer};
+
+        use crate::{
+            observability::logging::test_support::test_subscriber,
+            routers::common::placement::tests::engine_on,
+        };
+
+        type Step = (u64, bool, bool);
+
+        /// The label's host logs one line between the apply and what the gateway does behind it.
+        struct Outcomes(PolicyRegistry, Arc<Mutex<Vec<Step>>>);
+
+        impl<S: tracing::Subscriber> Layer<S> for Outcomes {
+            fn on_event(&self, event: &tracing::Event<'_>, _: Context<'_, S>) {
+                let Self(reg, steps) = self;
+                if event.metadata().target() == "smg::engine_host::labels" {
+                    steps.lock().push((
+                        reg.engine().expect("engine set").spec().generation(),
+                        reg.any_policy_needs_request_text(None),
+                        reg.text_needs_refresh.try_lock().is_none(),
+                    ));
+                }
+            }
+        }
+
+        let config = RouterConfig::default();
+        let stages = config.stage_table(None);
+        let build = move |preset: &str, generation| {
+            let mut document = PolicySpec::preset(preset).expect("a built-in preset");
+            document.generation = generation;
+            let spec = config.hosted_policy(&document, &stages);
+            (document, spec.expect("a valid policy spec"))
+        };
+        let reg = PolicyRegistry::for_engine(
+            PolicyConfig::RoundRobin,
+            RoutingKeyOverrideConfig::default(),
+        );
+        engine_on(&reg, build("round_robin", 1).1);
+        let engine = reg.engine().expect("engine set");
+        let overtaken = Arc::new(AtomicBool::new(false));
+        let overtakes = Arc::clone(&overtaken);
+        let respec: labels::Respec = Box::new(move |labels, generation| {
+            let preset = labels.values().next();
+            let made = build(preset.map_or("round_robin", String::as_str), generation);
+            if overtakes.load(Ordering::Relaxed) {
+                let ahead = build("round_robin", generation + 1).1;
+                engine.apply(ahead).expect("a later generation");
+            }
+            Ok(made)
+        });
+        reg.set_respec(respec, Arc::new(WorkerRegistry::new()));
+        let steps = Arc::default();
+        let _subscriber = test_subscriber(Outcomes(reg.clone(), Arc::clone(&steps)));
+        let told = || std::mem::take(&mut *steps.lock());
+        let reads = || reg.any_policy_needs_request_text(None);
+        assert!(!reads());
+
+        reg.on_worker_added("m", Some("cache_aware"));
+        assert_eq!(told(), [(2, true, true)], "ahead of a spec that reads text");
+        assert!(reads());
+
+        reg.on_model_unserved("m");
+        assert_eq!(
+            told(),
+            [(3, true, true)],
+            "until the spec that reads it is gone"
+        );
+        assert!(!reads());
+
+        overtaken.store(true, Ordering::Relaxed);
+        reg.on_worker_added("m", Some("cache_aware"));
+        assert_eq!(
+            told(),
+            [(5, true, true)],
+            "ahead of an apply that is refused"
+        );
+        assert!(
+            !reads(),
+            "a refused spec leaves the needs of the one in force"
+        );
     }
 
     #[test]
