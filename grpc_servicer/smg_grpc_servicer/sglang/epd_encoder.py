@@ -249,17 +249,50 @@ def _evicted_with_cache(encoder, missing_keys):
     return evicted
 
 
-def _pin_cached_embeddings(encoder, item_keys_hex, *, pin_keys=None):
+def _get_validated_cache_entry(cache, key, *, can_pin, expected_rows):
+    """Look up ``key`` in ``cache`` and validate row count without leaking an eviction pin."""
+    if isinstance(cache, PerItemEmbeddingCache):
+        return cache.get(key, pin=can_pin, expected_rows=expected_rows)
+    val = cache.get(key, pin=True) if can_pin else cache.get(key)
+    if val is None or expected_rows is None:
+        return val
+    try:
+        shape = getattr(val, "shape", None)
+        valid = bool(shape) and int(shape[0]) == expected_rows
+    except BaseException:
+        if can_pin:
+            cache.unpin_keys((key,))
+        raise
+    if not valid:
+        if can_pin:
+            cache.unpin_keys((key,))
+        logger.warning(
+            "Item-cache entry %s has %s rows but the item needs %d; ignoring hit",
+            key.hex()[:16] if isinstance(key, (bytes, bytearray)) else key,
+            (shape[0] if shape else 0) if shape is not None else None,
+            expected_rows,
+        )
+        return None
+    return val
+
+
+def _pin_cached_embeddings(encoder, item_keys_hex, *, pin_keys=None, expected_token_counts=None):
     """Pin cached host embeddings for ``item_keys_hex``, or return evicted keys on any miss."""
     cache = _active_item_cache(encoder)
     if cache is None or not item_keys_hex:
         return None, _evicted_with_cache(encoder, item_keys_hex)
     can_pin = pin_keys is not None and callable(getattr(cache, "unpin_keys", None))
+    check_rows = (
+        expected_token_counts
+        if isinstance(expected_token_counts, list)
+        and len(expected_token_counts) == len(item_keys_hex)
+        else None
+    )
     pinned = []
     missing = []
     acquired = []
     try:
-        for key_hex in item_keys_hex:
+        for idx, key_hex in enumerate(item_keys_hex):
             if not isinstance(key_hex, str):
                 missing.append(key_hex)
                 continue
@@ -268,7 +301,14 @@ def _pin_cached_embeddings(encoder, item_keys_hex, *, pin_keys=None):
             except ValueError:
                 missing.append(key_hex)
                 continue
-            tensor = cache.get(key_bytes, pin=True) if can_pin else cache.get(key_bytes)
+            expected_rows = (
+                check_rows[idx]
+                if check_rows is not None and type(check_rows[idx]) is int and check_rows[idx] > 0
+                else None
+            )
+            tensor = _get_validated_cache_entry(
+                cache, key_bytes, can_pin=can_pin, expected_rows=expected_rows
+            )
             if tensor is None:
                 missing.append(key_hex)
             else:
@@ -287,7 +327,7 @@ def _pin_cached_embeddings(encoder, item_keys_hex, *, pin_keys=None):
                 acquired.clear()
             evicted = [k for k in missing if isinstance(k, str)]
             evicted.extend(cache.drain_evictions())
-            return None, evicted
+            return None, list(dict.fromkeys(evicted))
         if acquired:
             pin_keys.extend(acquired)
             acquired.clear()
@@ -1520,6 +1560,7 @@ _TP_CACHE_FALLBACK = 0
 _TP_CACHE_MANAGED = 1
 _TP_CACHE_ERROR = 2
 _TP_CPU_SYNC_UNSET = object()
+_INFLIGHT_D2H_WAIT_SECONDS = 0.05
 
 
 def _is_dist_initialized(torch_mod):
@@ -1718,10 +1759,28 @@ def _resolve_prestage_target(encoder, ctx, preproc, item_count, keep_on_gpu):
     )
 
 
-def _prepare_rank0_cache_plan(
+def _dedup_miss_indices(keys, token_counts, miss_indices):
+    """Map each unique miss representative index to all batch indices sharing its identity."""
+    groups = {}
+    first_by_identity = {}
+    for idx in miss_indices:
+        identity = (keys[idx], token_counts[idx])
+        rep = first_by_identity.get(identity)
+        if rep is None:
+            first_by_identity[identity] = idx
+            groups[idx] = [idx]
+        else:
+            groups[rep].append(idx)
+    return groups
+
+
+async def _prepare_rank0_cache_plan(
     encoder, ctx, preproc, token_counts, smg_keys, pinned_embs, has_cache_hit, protected_keys
 ):
-    """Resolve rank-0 cache hits and misses, returning ``(mode, cache, keys, items, misses)``."""
+    """Resolve rank-0 hits and misses, returning ``(mode, cache, keys, items, miss_groups)``.
+
+    ``miss_groups`` maps each unique miss's first index to all indices with its key and token count.
+    """
     rank0_cache_error = getattr(preproc, "_smg_rank0_cache_error", None)
     if rank0_cache_error is not None:
         raise ValueError(rank0_cache_error)
@@ -1750,37 +1809,68 @@ def _prepare_rank0_cache_plan(
                 raise ValueError("partial-pixel cache-hit batch is missing valid per-item keys")
             return _TP_CACHE_FALLBACK, cache, None, None, None
 
-        reserve_cpu = getattr(encoder, "_smg_reserve_cpu_bytes", None)
-        can_pin = (
-            reserve_cpu is not None
-            and cache is not None
-            and callable(getattr(cache, "unpin_keys", None))
-        )
-
-        def _lookup_cached(key):
-            val = cache.get(key, pin=True) if can_pin else cache.get(key)
-            if val is not None and can_pin:
-                try:
-                    protected_keys.append(key)
-                except BaseException:
-                    cache.unpin_keys((key,))
-                    raise
-            return val
-
         if pinned_embs is not None:
             if len(pinned_embs) != len(keys):
                 raise ValueError("partial-pixel cache-hit batch pinned embeddings length mismatch")
             cached_items = list(pinned_embs)
-            if cache is not None:
-                for idx, existing in enumerate(cached_items):
-                    if existing is None:
-                        cached_items[idx] = _lookup_cached(keys[idx])
         elif has_cache_hit:
             raise ValueError("partial-pixel cache-hit batch is missing pinned embeddings")
         elif cache is not None:
-            cached_items = [_lookup_cached(key) for key in keys]
+            cached_items = [None] * len(keys)
         else:
             return _TP_CACHE_FALLBACK, cache, None, None, None
+
+        resolved_hits = {
+            (keys[idx], token_counts[idx]): existing
+            for idx, existing in enumerate(cached_items)
+            if existing is not None
+        }
+        if resolved_hits:
+            for idx, existing in enumerate(cached_items):
+                if existing is None:
+                    reused = resolved_hits.get((keys[idx], token_counts[idx]))
+                    if reused is not None:
+                        cached_items[idx] = reused
+
+        if cache is not None:
+            reserve_cpu = getattr(encoder, "_smg_reserve_cpu_bytes", None)
+            can_pin = reserve_cpu is not None and callable(getattr(cache, "unpin_keys", None))
+
+            def _probe_indices(indices):
+                missed_identities = set()
+                for idx in indices:
+                    if cached_items[idx] is not None:
+                        continue
+                    identity = (keys[idx], token_counts[idx])
+                    if identity in resolved_hits:
+                        cached_items[idx] = resolved_hits[identity]
+                        continue
+                    if identity in missed_identities:
+                        continue
+                    val = _get_validated_cache_entry(
+                        cache, keys[idx], can_pin=can_pin, expected_rows=token_counts[idx]
+                    )
+                    if val is not None:
+                        if can_pin:
+                            try:
+                                protected_keys.append(keys[idx])
+                            except BaseException:
+                                cache.unpin_keys((keys[idx],))
+                                raise
+                        resolved_hits[identity] = val
+                        cached_items[idx] = val
+                    else:
+                        missed_identities.add(identity)
+
+            # Probe and protect resident hits first so an in-flight publish cannot evict a needed
+            # LRU entry before lookup, then await any remaining in-flight D2H keys and re-probe.
+            _probe_indices(range(len(cached_items)))
+            pending_indices = [idx for idx, existing in enumerate(cached_items) if existing is None]
+            wait_fn = getattr(cache, "wait_inflight", None)
+            if pending_indices and callable(wait_fn):
+                pending_keys = [keys[idx] for idx in pending_indices]
+                if await wait_fn(pending_keys, timeout=_INFLIGHT_D2H_WAIT_SECONDS) is not False:
+                    _probe_indices(pending_indices)
 
         miss_indices = [i for i, cached in enumerate(cached_items) if cached is None]
         pixel_item_indices = getattr(preproc, "_smg_pixel_item_indices", None)
@@ -1789,7 +1879,8 @@ def _prepare_rank0_cache_plan(
             or (pixel_item_indices is None and bool(getattr(preproc, "_smg_has_cache_hit", False)))
         ):
             raise ValueError("partial-pixel cache-hit batch is missing pixel slices for misses")
-        return _TP_CACHE_MANAGED, cache, keys, cached_items, miss_indices
+        miss_groups = _dedup_miss_indices(keys, token_counts, miss_indices)
+        return _TP_CACHE_MANAGED, cache, keys, cached_items, miss_groups
     except BaseException:
         if protected_keys and cache is not None:
             cache.unpin_keys(protected_keys)
@@ -1833,7 +1924,7 @@ async def cached_compute_direct_embedding(original, encoder, ctx, *, keep_on_gpu
     try:
         if rank == 0:
             try:
-                mode, cache, keys, cached_items, miss_indices = _prepare_rank0_cache_plan(
+                mode, cache, keys, cached_items, miss_groups = await _prepare_rank0_cache_plan(
                     encoder,
                     ctx,
                     preproc,
@@ -1849,25 +1940,29 @@ async def cached_compute_direct_embedding(original, encoder, ctx, *, keep_on_gpu
                     torch.distributed.broadcast(decision, src=tp_sync[1], group=tp_sync[0])
                 raise
         else:
-            mode, miss_indices = _TP_CACHE_FALLBACK, ()
+            mode, miss_groups = _TP_CACHE_FALLBACK, None
 
         if tp_size > 1:
             if rank == 0:
                 decision[0] = mode
                 if mode == _TP_CACHE_MANAGED:
-                    for idx in miss_indices:
+                    for idx in miss_groups:
                         decision[idx + 1] = 1
             torch.distributed.broadcast(decision, src=tp_sync[1], group=tp_sync[0])
             mode = int(decision[0].item())
             if mode == _TP_CACHE_MANAGED:
-                miss_indices = [i for i in range(n_items) if int(decision[i + 1].item()) != 0]
+                forward_indices = [i for i in range(n_items) if int(decision[i + 1].item()) != 0]
+            else:
+                forward_indices = ()
+        else:
+            forward_indices = list(miss_groups) if miss_groups else ()
 
         if mode == _TP_CACHE_ERROR:
             raise ValueError("rank 0 item cache preparation failed")
         if mode == _TP_CACHE_FALLBACK:
             return await original(encoder, ctx, keep_on_gpu=keep_on_gpu)
 
-        if not miss_indices:
+        if not forward_indices:
             if rank != 0:
                 return None
             hit_count = len(keys)
@@ -1897,7 +1992,7 @@ async def cached_compute_direct_embedding(original, encoder, ctx, *, keep_on_gpu
         pixel_item_indices = getattr(preproc, "_smg_pixel_item_indices", None)
         if pixel_item_indices is not None:
             index_pos = {orig_idx: pos for pos, orig_idx in enumerate(pixel_item_indices)}
-            remapped_miss_indices = [index_pos[i] for i in miss_indices]
+            remapped_forward_indices = [index_pos[i] for i in forward_indices]
             compact_grid = preproc.grid_thw[pixel_item_indices]
             compact_mm_inputs = dict(preproc.mm_inputs)
             compact_mm_inputs["image_grid_thw"] = compact_grid
@@ -1920,23 +2015,23 @@ async def cached_compute_direct_embedding(original, encoder, ctx, *, keep_on_gpu
                 grid_thw=compact_grid,
                 token_counts=[token_counts[i] for i in pixel_item_indices],
             )
-            build_indices = remapped_miss_indices
+            build_indices = remapped_forward_indices
         else:
             build_preproc = preproc
-            build_indices = miss_indices
+            build_indices = forward_indices
 
         mm_items = encoder._build_model_mm_items(
             ctx.mm_feature, build_preproc, build_indices, ctx.modality
         )
-        miss_token_counts = [token_counts[i] for i in miss_indices]
+        forward_token_counts = [token_counts[i] for i in forward_indices]
         forward_start = time.perf_counter()
         with torch.inference_mode():
             miss_embedding = _normalize_feature_output(
-                ctx.get_feature_fn(mm_items), expected_token_counts=miss_token_counts
+                ctx.get_feature_fn(mm_items), expected_token_counts=forward_token_counts
             )
             if rank == 0 and not keep_on_gpu:
                 miss_embedding = miss_embedding.cpu()
-        if miss_embedding.shape[0] != sum(miss_token_counts):
+        if miss_embedding.shape[0] != sum(forward_token_counts):
             if has_cache_hit:
                 raise ValueError(
                     "partial-pixel cache-hit batch miss embedding token count mismatch"
@@ -1947,7 +2042,8 @@ async def cached_compute_direct_embedding(original, encoder, ctx, *, keep_on_gpu
         if rank != 0:
             return None
 
-        hit_count = len(keys) - len(miss_indices)
+        miss_count = sum(len(indices) for indices in miss_groups.values())
+        hit_count = len(keys) - miss_count
         hit_tokens = sum(
             token_counts[i] for i, cached in enumerate(cached_items) if cached is not None
         )
@@ -1987,9 +2083,12 @@ async def cached_compute_direct_embedding(original, encoder, ctx, *, keep_on_gpu
             elif protected_keys:
                 cache.unpin_keys(protected_keys)
                 protected_keys.clear()
-        miss_pairs = list(zip(torch.split(miss_embedding, miss_token_counts, dim=0), miss_indices))
-        for slice_tensor, item_idx in miss_pairs:
-            cached_items[item_idx] = slice_tensor
+        miss_pairs = list(
+            zip(torch.split(miss_embedding, forward_token_counts, dim=0), forward_indices)
+        )
+        for slice_tensor, rep_idx in miss_pairs:
+            for item_idx in miss_groups[rep_idx]:
+                cached_items[item_idx] = slice_tensor
         evictions = _schedule_miss_cache_inserts(
             encoder, cache_for_insert, keys, miss_pairs, target_device, reserve_cpu
         )
@@ -1998,7 +2097,7 @@ async def cached_compute_direct_embedding(original, encoder, ctx, *, keep_on_gpu
             ctx, cache, hit_count, hit_tokens, total_tokens, evictions=evictions
         )
 
-        if not hit_count and not fused_prestage:
+        if not hit_count and not fused_prestage and len(forward_indices) == miss_count:
             return miss_embedding if miss_embedding.is_contiguous() else miss_embedding.contiguous()
         return await _assemble_embedding_slices(
             cached_items,
@@ -2955,7 +3054,10 @@ class NativeEncoder:
                         )
                     else:
                         pinned, evicted = _pin_cached_embeddings(
-                            encoder, item_keys_hex, pin_keys=pin_out
+                            encoder,
+                            item_keys_hex,
+                            pin_keys=pin_out,
+                            expected_token_counts=artifact_v2.get("token_counts"),
                         )
                     if pinned is None:
                         return {"released": True, "cache_miss": True, "cache_evicted": evicted}
@@ -2991,7 +3093,10 @@ class NativeEncoder:
                             "invalid managed partial_cache_hit item_keys",
                         )
                     pinned, evicted = _pin_cached_embeddings(
-                        encoder, item_keys_hex, pin_keys=pin_out
+                        encoder,
+                        item_keys_hex,
+                        pin_keys=pin_out,
+                        expected_token_counts=artifact_v2.get("token_counts"),
                     )
                     if pinned is None:
                         if shm_name is not None:
@@ -3022,20 +3127,23 @@ class NativeEncoder:
             )
             self.abandoned.pop(rid, None)
             self.entries[rid] = entry
-        except MemoryError as exc:
+        except BaseException as exc:
             _release_native_pins(clear_list=True)
             if shm_name is not None and rid not in self.entries:
                 _unlink_shm_best_effort(shm_name)
-            if rid not in self.entries:
+            if (
+                isinstance(exc, Exception)
+                and not isinstance(exc, Rejected)
+                and rid not in self.entries
+            ):
                 try:
                     self._mark_abandoned(rid)
                 except MemoryError:
                     self._wake_waiters(rid, "abandoned")
-            return {"released": True, "error": _err(exc), "resource_exhausted": True}
-        except BaseException:
-            _release_native_pins(clear_list=True)
-            if shm_name is not None and rid not in self.entries:
-                _unlink_shm_best_effort(shm_name)
+                receipt = {"released": True, "error": _err(exc)}
+                if isinstance(exc, MemoryError):
+                    receipt["resource_exhausted"] = True
+                return receipt
             raise
         error = None
         resource_exhausted = False
