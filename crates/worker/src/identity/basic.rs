@@ -1449,6 +1449,7 @@ impl BasicWorker {
     ///
     /// Revalidates breaker ownership against `rt.is_active_breaker` under `publish_lock` so only
     /// the live breaker publishes recovery without marking `STALE_BIT`.
+    #[cfg(test)]
     pub(crate) fn probe_due_breaker(&self) -> crate::runtime::DueBreakerProbe {
         let rt = self.runtime.load();
         let breaker = self.circuit_breaker.load_full();
@@ -1606,6 +1607,7 @@ impl BasicWorker {
             {
                 let _publish = shared_runtime.publish_lock();
                 other.superseded.store(true, Ordering::Release);
+                shared_runtime.clear_active_worker();
                 shared_runtime.set_active_breaker(existing_cb);
             }
             self.runtime.store(Arc::clone(&shared_runtime));

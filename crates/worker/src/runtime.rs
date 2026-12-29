@@ -117,6 +117,14 @@ struct OverflowWakeState {
 
 static OVERFLOW_WAKES: OnceLock<OverflowWakeState> = OnceLock::new();
 
+#[cfg(test)]
+thread_local! {
+    static TEST_OVERFLOW_WAKES: std::cell::Cell<Option<&'static OverflowWakeState>> =
+        const { std::cell::Cell::new(None) };
+    static TEST_OVERFLOW_SPAWN_FAIL_BUDGET: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+}
+
 fn new_overflow_wake_state() -> OverflowWakeState {
     OverflowWakeState {
         queue: Mutex::new(OverflowWakeQueue {
@@ -130,6 +138,14 @@ fn new_overflow_wake_state() -> OverflowWakeState {
 }
 
 fn overflow_wake_state() -> &'static OverflowWakeState {
+    #[cfg(test)]
+    if let Some(state) = TEST_OVERFLOW_WAKES
+        .try_with(std::cell::Cell::get)
+        .ok()
+        .flatten()
+    {
+        return state;
+    }
     OVERFLOW_WAKES.get_or_init(new_overflow_wake_state)
 }
 
@@ -485,6 +501,25 @@ fn try_start_overflow_wake_worker_with(
 
 fn try_start_overflow_wake_worker(state: &'static OverflowWakeState) {
     try_start_overflow_wake_worker_with(state, || {
+        #[cfg(test)]
+        {
+            let failed = TEST_OVERFLOW_SPAWN_FAIL_BUDGET
+                .try_with(|budget| {
+                    let cur = budget.get();
+                    if cur > 0 {
+                        budget.set(cur - 1);
+                        true
+                    } else {
+                        false
+                    }
+                })
+                .unwrap_or(false);
+            if failed {
+                return Err(std::io::Error::other(
+                    "injected overflow wake spawn failure",
+                ));
+            }
+        }
         Builder::new()
             .name("smg-avail-wake-retry".into())
             .spawn(move || run_overflow_wake_thread(state))
@@ -495,30 +530,19 @@ fn retry_unspawned_overflow_wakes_on(state: &'static OverflowWakeState) {
     if !state.has_unspawned.load(Ordering::Acquire) || std::thread::panicking() {
         return;
     }
-    if let Ok(handle) = Handle::try_current() {
-        let mut drained = Vec::new();
-        {
-            let mut queue = state.queue.lock();
-            if queue.worker_running {
-                state.has_unspawned.store(false, Ordering::Release);
-                return;
-            }
-            while let Some((waker, agg)) = queue.pending.pop_front() {
-                let key = (Arc::as_ptr(&waker).addr(), Arc::as_ptr(&agg).addr());
-                queue.present.remove(&key);
-                drained.push((waker, agg));
-            }
-            state.has_unspawned.store(false, Ordering::Release);
-        }
-        for (waker, agg) in drained {
-            spawn_tokio_continuation(&handle, waker, agg);
-        }
-        return;
-    }
     try_start_overflow_wake_worker(state);
 }
 
 fn retry_unspawned_overflow_wakes() {
+    #[cfg(test)]
+    if let Some(state) = TEST_OVERFLOW_WAKES
+        .try_with(std::cell::Cell::get)
+        .ok()
+        .flatten()
+    {
+        retry_unspawned_overflow_wakes_on(state);
+        return;
+    }
     if let Some(state) = OVERFLOW_WAKES.get() {
         retry_unspawned_overflow_wakes_on(state);
     }
@@ -790,23 +814,30 @@ impl Drop for AvailableWakeDefer {
             return;
         }
         self.drained = true;
-        let drain_tls = if self.tls_active {
+        let (avail_zero, drain_tls) = if self.tls_active {
             DEFERRED_AVAILABLE_WAKES
                 .try_with(|c| {
                     let mut s = c.borrow_mut();
                     s.0 = s.0.saturating_sub(1);
-                    if s.0 == 0 && !s.1.is_empty() {
-                        s.0 = 1;
-                        true
+                    if s.0 == 0 {
+                        if s.1.is_empty() {
+                            (true, false)
+                        } else {
+                            s.0 = 1;
+                            (true, true)
+                        }
                     } else {
-                        false
+                        (false, false)
                     }
                 })
-                .unwrap_or(false)
+                .unwrap_or((false, false))
         } else {
-            false
+            (false, false)
         };
         if !drain_tls && self.fallback.is_empty() {
+            if avail_zero || !self.tls_active {
+                retry_unspawned_overflow_wakes();
+            }
             return;
         }
         drain_deferred_available_wakes(&mut self.fallback, drain_tls, self.isolate_panics);
@@ -869,6 +900,9 @@ impl Drop for ReadinessNotifyDefer {
             || (avail_zero && avail_non_empty)
             || !fallback.is_empty();
         if !any_work {
+            if avail_zero || !self.avail.tls_active {
+                retry_unspawned_overflow_wakes();
+            }
             return;
         }
         let drain_readiness = readiness_zero
@@ -949,6 +983,9 @@ impl Drop for ReadinessNotifyDefer {
             }
         }
         drop(guard);
+        if avail_zero || !self.avail.tls_active {
+            retry_unspawned_overflow_wakes();
+        }
         finish_notification_panic(first_panic, isolate);
     }
 }
@@ -1742,7 +1779,13 @@ struct GateEntry {
     counted_in_flight: usize,
 }
 
-type MemberTarget = (Weak<dyn Worker>, Weak<WorkerRuntime>);
+#[derive(Clone)]
+struct MemberTarget {
+    worker: Weak<dyn Worker>,
+    runtime: Weak<WorkerRuntime>,
+    breaker: Weak<CircuitBreaker>,
+}
+
 type SummaryMember = (usize, MemberTarget);
 type OpenBreakerEntry = (u64, Option<MemberTarget>);
 
@@ -1755,7 +1798,7 @@ struct SummaryGates {
     avail: isize,
     overloaded: isize,
     stalled: isize,
-    // Sorted `(rt_addr, (weak_worker, weak_runtime))` populated by `from_workers_gated` for probing.
+    // Sorted `(rt_addr, MemberTarget)` populated by `from_workers_gated` for due-breaker probing.
     members: Box<[SummaryMember]>,
     open_breakers: BTreeSet<(u64, usize)>,
     open_breaker_by_rt: BTreeMap<usize, OpenBreakerEntry>,
@@ -1770,10 +1813,7 @@ impl SummaryGates {
         self.members
             .binary_search_by_key(&rt_addr, |&(addr, _)| addr)
             .ok()
-            .map(|idx| {
-                let (worker, runtime) = &self.members[idx].1;
-                (Weak::clone(worker), Weak::clone(runtime))
-            })
+            .map(|idx| self.members[idx].1.clone())
     }
 }
 
@@ -2201,8 +2241,8 @@ impl PoolRoutingSummary {
                     .get(&rt_addr)
                     .and_then(|(_, target)| target.as_ref())
                 {
-                    Some((worker, runtime)) => {
-                        out.push((until, rt_addr, (Weak::clone(worker), Weak::clone(runtime))));
+                    Some(target) => {
+                        out.push((until, rt_addr, target.clone()));
                     }
                     None => dead.push((until, rt_addr)),
                 }
@@ -2234,31 +2274,45 @@ impl PoolRoutingSummary {
         }
         let track = transitioned.is_some();
         let mut results = Vec::with_capacity(out.len());
-        for (until, rt_addr, (weak_worker, weak_rt)) in out.drain(..) {
+        let mut unprobeable = false;
+        for (until, rt_addr, target) in out.drain(..) {
             if self.seq.load(Ordering::Acquire) & INVALIDATED_BIT != 0 {
                 return None;
             }
-            let (alive, moved, worker) = match weak_worker.upgrade() {
-                Some(worker) => {
-                    if let Some(basic) = (&*worker as &dyn Any).downcast_ref::<BasicWorker>() {
-                        match basic.probe_due_breaker() {
+            let (alive, moved, worker) = match (target.runtime.upgrade(), target.breaker.upgrade())
+            {
+                (Some(rt), Some(cb)) => {
+                    if rt.is_active_breaker(&cb) {
+                        let report = if track {
+                            let live = rt.active_worker(&cb).or_else(|| {
+                                target.worker.upgrade().filter(|w| {
+                                    (&**w as &dyn Any)
+                                        .downcast_ref::<BasicWorker>()
+                                        .is_some_and(|b| {
+                                            !b.superseded.load(Ordering::Acquire)
+                                                && Arc::ptr_eq(&rt, &b.runtime.load())
+                                                && Arc::ptr_eq(&cb, &b.circuit_breaker.load_full())
+                                        })
+                                })
+                            });
+                            let Some(live) = live else {
+                                unprobeable = true;
+                                break;
+                            };
+                            Some(live)
+                        } else {
+                            None
+                        };
+                        match rt.probe_breaker(&cb) {
                             DueBreakerProbe::Superseded => (false, false, None),
-                            DueBreakerProbe::StillOpen => (true, false, track.then_some(worker)),
-                            DueBreakerProbe::Recovered => (true, true, track.then_some(worker)),
+                            DueBreakerProbe::StillOpen => (true, false, report),
+                            DueBreakerProbe::Recovered => (true, true, report),
                         }
                     } else {
-                        let moved = worker.circuit_breaker_can_execute();
-                        (true, moved, track.then_some(worker))
+                        (false, false, None)
                     }
                 }
-                None => match weak_rt.upgrade() {
-                    Some(rt) => match rt.probe_active_breaker() {
-                        DueBreakerProbe::Superseded => (false, false, None),
-                        DueBreakerProbe::StillOpen => (true, false, None),
-                        DueBreakerProbe::Recovered => (true, true, None),
-                    },
-                    None => (false, false, None),
-                },
+                _ => (false, false, None),
             };
             results.push(ProbeResult {
                 until,
@@ -2317,6 +2371,9 @@ impl PoolRoutingSummary {
                 .is_some_and(|&(ms, _)| ms <= now)
         };
         drop(results);
+        if unprobeable {
+            return None;
+        }
         Some(still_due)
     }
 
@@ -2597,10 +2654,19 @@ impl PoolRoutingSummary {
         let members = if gated {
             let mut list: Vec<SummaryMember> = Vec::with_capacity(workers.len());
             for worker in workers {
-                let runtime = basic_of(worker)?.runtime.load();
+                let basic = basic_of(worker)?;
+                let runtime = basic.runtime.load();
+                let breaker = basic.circuit_breaker.load_full();
+                if !runtime.is_active_breaker(&breaker) {
+                    return None;
+                }
                 list.push((
                     Arc::as_ptr(&runtime).addr(),
-                    (Arc::downgrade(worker), Arc::downgrade(&runtime)),
+                    MemberTarget {
+                        worker: Arc::downgrade(worker),
+                        runtime: Arc::downgrade(&runtime),
+                        breaker: Arc::downgrade(&breaker),
+                    },
                 ));
             }
             list.sort_unstable_by_key(|&(addr, _)| addr);
@@ -3296,6 +3362,7 @@ pub struct WorkerRuntime {
     has_pending_available_wakes: AtomicBool,
     pending_available_wakes: Mutex<WakeBatch>,
     active_breaker: ArcSwapOption<CircuitBreaker>,
+    active_worker: Mutex<Option<Weak<dyn Worker>>>,
     /// Fast-path flag paired with `pending_summaries` so uncontended unlocks skip `ArcSwap::load`.
     has_pending_summaries: AtomicBool,
     routing_summaries: Mutex<RoutingSummaries>,
@@ -3988,6 +4055,7 @@ impl WorkerRuntime {
             has_pending_available_wakes: AtomicBool::new(false),
             pending_available_wakes: Mutex::new(WakeBatch::default()),
             active_breaker: ArcSwapOption::empty(),
+            active_worker: Mutex::new(None),
             has_pending_summaries: AtomicBool::new(false),
             routing_summaries: Mutex::new(RoutingSummaries {
                 published_ready: Some(initial_status == WorkerStatus::Ready),
@@ -4352,6 +4420,38 @@ impl WorkerRuntime {
 
     pub(crate) fn clear_active_breaker(&self) {
         self.active_breaker.store(None);
+        *self.active_worker.lock() = None;
+    }
+
+    pub(crate) fn set_active_worker(self: &Arc<Self>, worker: &Arc<dyn Worker>) {
+        let valid = (&**worker as &dyn Any)
+            .downcast_ref::<BasicWorker>()
+            .is_some_and(|basic| {
+                !basic.superseded.load(Ordering::Acquire)
+                    && Arc::ptr_eq(self, &basic.runtime.load())
+                    && self.is_active_breaker(&basic.circuit_breaker.load_full())
+            });
+        *self.active_worker.lock() = valid.then(|| Arc::downgrade(worker));
+    }
+
+    pub(crate) fn clear_active_worker(&self) {
+        *self.active_worker.lock() = None;
+    }
+
+    pub(crate) fn active_worker(
+        self: &Arc<Self>,
+        breaker: &Arc<CircuitBreaker>,
+    ) -> Option<Arc<dyn Worker>> {
+        let worker = self.active_worker.lock().as_ref().and_then(Weak::upgrade)?;
+        let valid = (&*worker as &dyn Any)
+            .downcast_ref::<BasicWorker>()
+            .is_some_and(|basic| {
+                !basic.superseded.load(Ordering::Acquire)
+                    && Arc::ptr_eq(self, &basic.runtime.load())
+                    && Arc::ptr_eq(&basic.circuit_breaker.load_full(), breaker)
+                    && self.is_active_breaker(breaker)
+            });
+        valid.then_some(worker)
     }
 
     pub(crate) fn is_active_breaker(&self, breaker: &Arc<CircuitBreaker>) -> bool {
@@ -4447,13 +4547,6 @@ impl WorkerRuntime {
         } else {
             DueBreakerProbe::Recovered
         }
-    }
-
-    fn probe_active_breaker(self: &Arc<Self>) -> DueBreakerProbe {
-        let Some(breaker) = self.active_breaker.load_full() else {
-            return DueBreakerProbe::Superseded;
-        };
-        self.probe_breaker(&breaker)
     }
 
     fn take_pending_available_wakes(&self) -> WakeBatch {
@@ -9692,5 +9785,350 @@ pub(crate) mod tests {
         rx.recv_timeout(Duration::from_secs(5))
             .expect("preserved overflow wake must be delivered once spawn retry succeeds");
         assert!(waker.hits.load(Ordering::SeqCst) >= 1);
+    }
+
+    #[test]
+    fn wrapper_around_saved_clone_after_config_change_revokes_active_breaker() {
+        use crate::{
+            health::circuit_breaker::CircuitBreakerConfig,
+            registry::{RoutingSnapshot, WorkerRegistry},
+            test_support::{without_overload_setter, BasicWorkerBuilder},
+        };
+
+        let cb_a = CircuitBreakerConfig {
+            failure_threshold: 1,
+            success_threshold: 1,
+            timeout_duration: Duration::ZERO,
+            window_duration: Duration::from_secs(60),
+        };
+        let cb_b = CircuitBreakerConfig {
+            failure_threshold: 2,
+            success_threshold: 1,
+            timeout_duration: Duration::ZERO,
+            window_duration: Duration::from_secs(60),
+        };
+        let old_basic = Arc::new(
+            BasicWorkerBuilder::new("grpc://wrap-saved:30066")
+                .circuit_breaker_config(cb_a)
+                .status(WorkerStatus::Ready)
+                .build(),
+        );
+        let saved_clone: Arc<dyn Worker> = Arc::new((*old_basic).clone());
+        let reg = WorkerRegistry::<RoutingSnapshot>::new();
+        let id = reg
+            .register(Arc::<BasicWorker>::clone(&old_basic))
+            .expect("register");
+
+        let next_basic = Arc::new(
+            BasicWorkerBuilder::new("grpc://wrap-saved:30066")
+                .circuit_breaker_config(cb_b)
+                .status(WorkerStatus::Ready)
+                .build(),
+        );
+        let next_worker: Arc<dyn Worker> = Arc::<BasicWorker>::clone(&next_basic);
+        assert!(reg.replace(&id, Arc::clone(&next_worker)));
+        next_basic.record_outcome(500);
+        next_basic.record_outcome(500);
+        assert!(next_basic
+            .runtime_state()
+            .expect("rt")
+            .is_published_breaker_open());
+
+        let retained =
+            PoolRoutingSummary::from_workers_gated(&[Arc::clone(&next_worker)]).expect("gated");
+        assert!(reg.replace(&id, without_overload_setter(saved_clone)));
+
+        assert!(retained.try_snapshot().is_none());
+        assert_eq!(next_basic.probe_due_breaker(), DueBreakerProbe::Superseded);
+        assert_eq!(
+            retained.probe_due_breakers(MAX_SYNC_BREAKER_PROBES),
+            BreakerProbeOutcome::Unprobeable
+        );
+        assert!(PoolRoutingSummary::from_workers_gated(&[next_worker]).is_none());
+    }
+
+    #[test]
+    fn dropped_handle_summary_cannot_probe_different_config_replacement_breaker() {
+        use crate::{
+            health::circuit_breaker::CircuitBreakerConfig,
+            registry::{RoutingSnapshot, WorkerRegistry},
+            test_support::BasicWorkerBuilder,
+        };
+
+        let cb_fast = CircuitBreakerConfig {
+            failure_threshold: 1,
+            success_threshold: 1,
+            timeout_duration: Duration::ZERO,
+            window_duration: Duration::from_secs(60),
+        };
+        let cb_other = CircuitBreakerConfig {
+            failure_threshold: 2,
+            success_threshold: 1,
+            timeout_duration: Duration::from_secs(60),
+            window_duration: Duration::from_secs(60),
+        };
+        let old_fast = Arc::new(
+            BasicWorkerBuilder::new("grpc://drop-race:30067")
+                .circuit_breaker_config(cb_fast.clone())
+                .status(WorkerStatus::Ready)
+                .build(),
+        );
+        old_fast.record_outcome(500);
+        let rt = old_fast.runtime_state().expect("rt");
+        assert!(rt.is_published_breaker_open());
+
+        let reg = WorkerRegistry::<RoutingSnapshot>::new();
+        let old_dyn: Arc<dyn Worker> = Arc::<BasicWorker>::clone(&old_fast);
+        let id = reg.register(Arc::clone(&old_dyn)).expect("register");
+        let summary = PoolRoutingSummary::from_workers_gated(&[Arc::clone(&old_dyn)]).expect("sum");
+        let agg = Arc::new(AvailableAggregate::default());
+        assert!(summary.set_available_gate(&agg, 1, true));
+
+        let mid_fast = Arc::new(
+            BasicWorkerBuilder::new("grpc://drop-race:30067")
+                .circuit_breaker_config(cb_fast)
+                .status(WorkerStatus::Ready)
+                .build(),
+        );
+        assert!(reg.replace(&id, Arc::<BasicWorker>::clone(&mid_fast)));
+        drop(old_dyn);
+        drop(old_fast);
+
+        let new_closed = Arc::new(
+            BasicWorkerBuilder::new("grpc://drop-race:30067")
+                .circuit_breaker_config(cb_other)
+                .status(WorkerStatus::Ready)
+                .build(),
+        );
+        // Simulate different-config swap installing its closed breaker before invalidating summaries.
+        {
+            let _publish = rt.publish_lock();
+            mid_fast.superseded.store(true, Ordering::Release);
+            rt.clear_active_worker();
+            rt.set_active_breaker(new_closed.circuit_breaker.load_full());
+        }
+
+        let _ = summary.probe_due_breakers(MAX_SYNC_BREAKER_PROBES);
+        assert!(rt.is_published_breaker_open());
+        assert_eq!(agg.try_read_with_sequence().expect("agg").available, 0);
+    }
+
+    #[test]
+    fn probe_due_breakers_reporting_after_dropped_handle_reports_successor_or_unprobeable() {
+        use crate::{
+            health::circuit_breaker::CircuitBreakerConfig,
+            registry::{RoutingSnapshot, WorkerRegistry},
+            test_support::BasicWorkerBuilder,
+        };
+
+        let cb_fast = CircuitBreakerConfig {
+            failure_threshold: 1,
+            success_threshold: 1,
+            timeout_duration: Duration::ZERO,
+            window_duration: Duration::from_secs(60),
+        };
+        let old_fast = Arc::new(
+            BasicWorkerBuilder::new("grpc://report-succ:30068")
+                .circuit_breaker_config(cb_fast.clone())
+                .status(WorkerStatus::Ready)
+                .build(),
+        );
+        old_fast.record_outcome(500);
+        let reg = WorkerRegistry::<RoutingSnapshot>::new();
+        let old_dyn: Arc<dyn Worker> = Arc::<BasicWorker>::clone(&old_fast);
+        let id = reg.register(Arc::clone(&old_dyn)).expect("register");
+        let summary = PoolRoutingSummary::from_workers_gated(&[Arc::clone(&old_dyn)]).expect("sum");
+
+        let new_fast: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("grpc://report-succ:30068")
+                .circuit_breaker_config(cb_fast.clone())
+                .status(WorkerStatus::Ready)
+                .build(),
+        );
+        assert!(reg.replace(&id, Arc::clone(&new_fast)));
+        drop(old_dyn);
+        drop(old_fast);
+
+        let mut transitioned = Vec::new();
+        assert_eq!(
+            summary.probe_due_breakers_reporting(MAX_SYNC_BREAKER_PROBES, &mut transitioned),
+            BreakerProbeOutcome::Drained
+        );
+        assert_eq!(transitioned.len(), 1);
+        assert!(Arc::ptr_eq(&transitioned[0], &new_fast));
+        assert!(summary.try_snapshot().expect("snap").any_available());
+
+        // Without a registered successor handle, reporting mode must fail closed before probing.
+        let old_unreg: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("grpc://report-unreg:30069")
+                .circuit_breaker_config(cb_fast.clone())
+                .status(WorkerStatus::Ready)
+                .build(),
+        );
+        old_unreg.record_outcome(500);
+        let summary2 =
+            PoolRoutingSummary::from_workers_gated(&[Arc::clone(&old_unreg)]).expect("sum2");
+        let new_unreg: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("grpc://report-unreg:30069")
+                .circuit_breaker_config(cb_fast)
+                .status(WorkerStatus::Ready)
+                .build(),
+        );
+        assert!(new_unreg.inherit_shared_state_from(old_unreg.as_ref()));
+        drop(old_unreg);
+
+        let mut transitioned2 = Vec::new();
+        assert_eq!(
+            summary2.probe_due_breakers_reporting(MAX_SYNC_BREAKER_PROBES, &mut transitioned2),
+            BreakerProbeOutcome::Unprobeable
+        );
+        assert!(transitioned2.is_empty());
+        assert!(new_unreg
+            .runtime_state()
+            .expect("rt")
+            .is_published_breaker_open());
+    }
+
+    #[test]
+    fn real_overflow_spawn_failure_survives_unpolled_tokio_and_recovers_on_status_publish() {
+        use std::sync::mpsc;
+
+        use crate::test_support::BasicWorkerBuilder;
+
+        struct OverflowTestGuard;
+        impl Drop for OverflowTestGuard {
+            fn drop(&mut self) {
+                let _ = TEST_OVERFLOW_WAKES.try_with(|c| c.set(None));
+                let _ = TEST_OVERFLOW_SPAWN_FAIL_BUDGET.try_with(|c| c.set(0));
+            }
+        }
+
+        #[derive(Debug)]
+        struct NonTokioOverflowWaker {
+            rt_other: Arc<WorkerRuntime>,
+            agg: Arc<AvailableAggregate>,
+            remaining: AtomicUsize,
+            clean_tx: Mutex<Option<mpsc::Sender<()>>>,
+        }
+        impl AvailableWaker for NonTokioOverflowWaker {
+            fn wake_available(&self) {
+                if self
+                    .remaining
+                    .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                    .is_ok()
+                {
+                    let rt = Arc::clone(&self.rt_other);
+                    thread::spawn(move || {
+                        let _g = rt.begin_routing_mutation();
+                    })
+                    .join()
+                    .expect("join mutator");
+                    return;
+                }
+                if self.agg.try_read_with_sequence().is_some() {
+                    if let Some(tx) = self.clean_tx.lock().take() {
+                        let _ = tx.send(());
+                    }
+                }
+            }
+        }
+
+        static STATE1: OnceLock<OverflowWakeState> = OnceLock::new();
+        let state1 = STATE1.get_or_init(new_overflow_wake_state);
+        let other_worker = BasicWorkerBuilder::new("grpc://ov-other:30072")
+            .status(WorkerStatus::Ready)
+            .build();
+        let _guard = OverflowTestGuard;
+        TEST_OVERFLOW_WAKES.with(|c| c.set(Some(state1)));
+        TEST_OVERFLOW_SPAWN_FAIL_BUDGET.with(|c| c.set(usize::MAX));
+
+        let rt_a = Arc::new(WorkerRuntime::new(
+            "grpc://ov-real-a:30070",
+            WorkerStatus::NotReady,
+        ));
+        rt_a.update_published_state_raw(|_| Some(PENDING_CODE), Some(false));
+        let rt_b = Arc::new(WorkerRuntime::new(
+            "grpc://ov-real-b:30071",
+            WorkerStatus::Ready,
+        ));
+        rt_b.update_published_state_raw(|_| Some(AVAILABLE_CODE), Some(true));
+        let make = |r: &Arc<WorkerRuntime>| {
+            let s = PoolRoutingSummary::new_empty(
+                1,
+                DecodeMembers::from_workers(&[]),
+                true,
+                Box::default(),
+            );
+            let mut i = [0usize; SUMMARY_BUCKETS];
+            if let Some((st, _)) = r.attach_routing_summary(&s) {
+                i[st as usize] += 1;
+            }
+            s.finish_initial(i, &[]);
+            s
+        };
+        let sum_a = make(&rt_a);
+        let sum_b = make(&rt_b);
+        let agg = Arc::new(AvailableAggregate::default());
+        assert!(sum_a.set_available_gate(&agg, 1, true));
+        assert!(sum_b.set_available_gate(&agg, 2, true));
+
+        let (clean_tx, clean_rx) = mpsc::channel();
+        let waker = Arc::new(NonTokioOverflowWaker {
+            rt_other: Arc::clone(&rt_b),
+            agg: Arc::clone(&agg),
+            remaining: AtomicUsize::new(usize::from(MAX_SYNC_WAKE_RETRIES) + 2),
+            clean_tx: Mutex::new(Some(clean_tx)),
+        });
+        let dyn_waker: Arc<dyn AvailableWaker> = Arc::<NonTokioOverflowWaker>::clone(&waker);
+        assert!(sum_a.add_available_waker(&dyn_waker));
+
+        // 1. Trigger real overflow; OS-thread spawn fails and preserves the wake.
+        rt_a.update_published_state_raw(|_| Some(AVAILABLE_CODE), Some(true));
+        assert!(state1.has_unspawned.load(Ordering::Acquire));
+        assert_eq!(state1.queue.lock().pending.len(), 1);
+
+        // 2. Entering an unpolled current_thread Tokio runtime must not hijack global native wakes.
+        let unpolled = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("rt");
+        {
+            let _enter = unpolled.enter();
+            other_worker.set_status(WorkerStatus::NotReady);
+        }
+        drop(unpolled);
+        assert!(state1.has_unspawned.load(Ordering::Acquire));
+        assert_eq!(state1.queue.lock().pending.len(), 1);
+
+        // 3. Subsequent normal worker status publish retries via ReadinessNotifyDefer::drop.
+        TEST_OVERFLOW_SPAWN_FAIL_BUDGET.with(|c| c.set(0));
+        other_worker.set_status(WorkerStatus::Ready);
+        clean_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("ReadinessNotifyDefer::drop must retry and deliver preserved overflow wake");
+
+        // 4. Empty AvailableWakeDefer::drop early-return path also retries preserved wakes.
+        #[derive(Debug)]
+        struct SimpleTxWaker(Mutex<Option<mpsc::Sender<()>>>);
+        impl AvailableWaker for SimpleTxWaker {
+            fn wake_available(&self) {
+                if let Some(tx) = self.0.lock().take() {
+                    let _ = tx.send(());
+                }
+            }
+        }
+        static STATE2: OnceLock<OverflowWakeState> = OnceLock::new();
+        let state2 = STATE2.get_or_init(new_overflow_wake_state);
+        TEST_OVERFLOW_WAKES.with(|c| c.set(Some(state2)));
+        TEST_OVERFLOW_SPAWN_FAIL_BUDGET.with(|c| c.set(usize::MAX));
+        let (tx2, rx2) = mpsc::channel();
+        let w2: Arc<dyn AvailableWaker> = Arc::new(SimpleTxWaker(Mutex::new(Some(tx2))));
+        let agg2 = Arc::new(AvailableAggregate::default());
+        assert!(enqueue_overflow_wake_on(state2, w2, agg2));
+        try_start_overflow_wake_worker(state2);
+        assert!(state2.has_unspawned.load(Ordering::Acquire));
+        TEST_OVERFLOW_SPAWN_FAIL_BUDGET.with(|c| c.set(0));
+        drop(defer_available_wakes());
+        rx2.recv_timeout(Duration::from_secs(5))
+            .expect("empty AvailableWakeDefer::drop must retry preserved overflow wake");
     }
 }

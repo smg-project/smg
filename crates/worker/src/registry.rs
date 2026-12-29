@@ -2206,16 +2206,24 @@ impl<G: Generation> WorkerRegistry<G> {
         let mut promote_to_ready = false;
         let prepare = || {
             if !new_worker.inherit_shared_state_from(&*old_worker) {
+                use std::any::Any;
+
+                use crate::identity::basic::BasicWorker;
+
                 tracing::warn!(
                     worker_id = %worker_id.as_str(),
                     worker_url = old_worker.redacted_url(),
                     "replace() did not preserve shared mutable worker state"
                 );
-                let same_runtime = match (old_worker.runtime_state(), new_worker.runtime_state()) {
-                    (Some(old_rt), Some(new_rt)) => Arc::ptr_eq(&old_rt, &new_rt),
-                    _ => false,
-                };
-                if !same_runtime {
+                let preserves_active_breaker = old_worker
+                    .runtime_state()
+                    .zip((&*new_worker as &dyn Any).downcast_ref::<BasicWorker>())
+                    .is_some_and(|(old_rt, new_basic)| {
+                        !new_basic.superseded.load(Ordering::Acquire)
+                            && Arc::ptr_eq(&old_rt, &new_basic.runtime.load())
+                            && old_rt.is_active_breaker(&new_basic.circuit_breaker.load_full())
+                    });
+                if !preserves_active_breaker {
                     if let Some(old_rt) = old_worker.runtime_state() {
                         {
                             let _publish = old_rt.publish_lock();
@@ -2224,6 +2232,9 @@ impl<G: Generation> WorkerRegistry<G> {
                         old_rt.invalidate_routing_summaries();
                     }
                 }
+            }
+            if let Some(rt) = new_worker.runtime_state() {
+                rt.set_active_worker(&new_worker);
             }
             let reset_probes = || {
                 if let Some(state) = new_worker.runtime_state() {
@@ -3251,6 +3262,9 @@ impl<G: Generation> WorkerRegistry<G> {
         // builds then, and a still-retired address hands out no-op ones.
         Metrics::worker_registered(worker.url());
         let left = self.workers.insert(worker_id.clone(), Arc::clone(&worker));
+        if let Some(rt) = worker.runtime_state() {
+            rt.set_active_worker(&worker);
+        }
         drop(edge);
         self.forget_emptied_overload_counts(empty);
         if let Some(old) = &left {
