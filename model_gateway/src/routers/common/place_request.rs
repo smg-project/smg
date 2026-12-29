@@ -28,10 +28,10 @@ use tracing::warn;
 use super::placement::{PipelinePin, PlacementInputs, Stated, WireConstraint};
 use crate::{
     config::RouterConfig,
-    middleware::{auth::AuthConfig, request_id, scheduler::policy::ServingTenants},
+    middleware::{auth::AuthConfig, request_id},
     policies::{keyed_prefill_tokens, CacheNamespace, PolicyRegistry},
     routers::grpc::multimodal,
-    tenant::RouteRequestMeta,
+    tenant::{RouteRequestMeta, ServingTenants},
 };
 
 #[derive(Default)]

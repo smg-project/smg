@@ -58,8 +58,7 @@ pub(crate) use super::place_request::stating;
 use crate::{
     config::policy_document::extend_refusal_headers,
     middleware::{
-        scheduler::HEADER_X_SMG_PREEMPTED, shutdown_notice::shutting_down, sse_keepalive,
-        ReportedRefusal,
+        shutdown_notice::shutting_down, sse_keepalive, ReportedRefusal, HEADER_X_SMG_PREEMPTED,
     },
     observability::{
         cache_trace,
