@@ -203,6 +203,7 @@ where
                                 }
                             }
                             Some(Err(e)) => {
+                                source.cool_down_if_disconnected(&e);
                                 let mut tail = mode.finish();
                                 if let Some(observer) = usage.as_mut() {
                                     tail = observer.behind(tail);
