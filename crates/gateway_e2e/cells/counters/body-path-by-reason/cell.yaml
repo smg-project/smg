@@ -1,6 +1,5 @@
-shows: With retries off, each request is counted once on the body path, a placed one streamed as a pure forward and one with no worker buffered as such.
+shows: With retries off the gateway counts each upload once, including a Chat request buffered for validation and an unplaceable request.
 
-# One attempt a request: the gateway streams each body unread.
 gateway:
   args: [--retry-max-retries, "1"]
 
@@ -11,11 +10,18 @@ workers:
     args: [--context-length, "32768"]
 
 script:
-  - send: { as: placed, count: 5 }
-  - send: { as: nowhere, count: 2, headers: { x-pin: long } }
+  - send: { as: placed, count: 5, path: /v1/completions, body: { model: mock-model, prompt: hello, max_tokens: 4 } }
+  - send:
+      as: nowhere
+      count: 2
+      headers: { x-pin: long }
+      path: /v1/completions
+      body: { model: mock-model, prompt: hello, max_tokens: 4 }
+  - send: { as: chat }
 
 expect:
   - answers: { of: placed, status: 200, in_turn: true }
+  - answers: { of: chat, status: 200 }
   - answers: { of: nowhere, status: 503, code: no_available_workers }
   - metric:
       name: smg_router_request_body_path_total
@@ -25,10 +31,14 @@ expect:
       name: smg_router_request_body_path_total
       labels: { path: buffered, reason: no_available_worker }
       is: 2
-  # Seven requests, seven counts: none counted on both paths.
   - metric:
       name: smg_router_request_body_path_total
-      is: 7
+      labels: { path: buffered, reason: chat_validation }
+      is: 1
+  # Each upload counts once, including the handback to the chat handler.
+  - metric:
+      name: smg_router_request_body_path_total
+      is: 8
   - metric:
       name: smg_worker_selection_total
-      is: 5
+      is: 6
