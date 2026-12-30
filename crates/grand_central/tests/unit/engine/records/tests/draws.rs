@@ -3648,3 +3648,74 @@ fn hard_retry_stale_out_of_bounds_place_does_not_panic() {
         );
     }
 }
+
+#[test]
+fn session_keyed_hard_excluded_retries_stay_o1_as_fleet_grows() {
+    use std::cell::Cell;
+
+    use crate::{
+        document::spec::PolicySpec,
+        engine::{
+            framework::{DRAWN_FALLBACK_SCANS, HARD_CANDIDATE_READS},
+            view::{HardExclusions, Identity},
+        },
+        policies::round_robin::SET_KEY_READS,
+    };
+
+    let json = serde_json::json!({
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "view": {
+            "routing_key": { "sources": [{ "header": "x-session-id" }] }
+        },
+        "profiles": {
+            "rr": { "filter": ["healthy"], "pick": "round-robin" }
+        },
+        "sessions": {
+            "sticky": { "ttl_s": 10, "sweep_s": 10 }
+        },
+        "bindings": [{
+            "match": { "model": "*" },
+            "profile": "rr",
+            "sessions": "sticky"
+        }]
+    });
+    let doc: PolicySpec = serde_json::from_value(json).expect("policy");
+    let spec = AppliedSpec::validate(&doc).expect("valid");
+    let clock = DecisionClock::new();
+    for size in [16usize, 64, 256] {
+        let workers = fleet(size);
+        let pool = PoolRecords::new(&workers, &spec, &clock);
+        let live = Live::at(spec.engine(), &clock, Instant::now(), None, None);
+        let hard = HardExclusions {
+            places: &[0],
+            ..HardExclusions::default()
+        };
+        let cx = Constraints {
+            hard_excluded: Some(&hard),
+            ..Constraints::default()
+        };
+        let mut f = single();
+        f.session_key = Identity::plain("sess-1");
+        f.now_micros = live.now_micros();
+        RECORDS_WRITTEN.with(|w| w.set(0));
+        DRAWN_FALLBACK_SCANS.with(|s| s.set(0));
+        SET_KEY_READS.with(|r| r.set(0));
+        HARD_CANDIDATE_READS.with(|r| r.set(0));
+        let picked = decide(spec.engine(), &pool, &workers, &live, &mut f, &cx)
+            .pick()
+            .expect("pick")
+            .targets
+            .first()
+            .expect("t")
+            .position;
+        assert_ne!(picked, 0, "size={size} must exclude row 0");
+        assert!(
+            RECORDS_WRITTEN.with(Cell::get) <= 4,
+            "session-keyed hard retry size={size} must not scan the pool"
+        );
+        assert_eq!(SET_KEY_READS.with(Cell::get), 0);
+        assert!(HARD_CANDIDATE_READS.with(Cell::get) <= 10);
+        assert_eq!(DRAWN_FALLBACK_SCANS.with(Cell::get), 0);
+    }
+}

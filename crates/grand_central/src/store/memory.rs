@@ -985,11 +985,12 @@ impl MemoryStore {
         &self,
         gateway: GatewayId,
         id: WorkerId,
+        dp_rank: u16,
         until: Option<Instant>,
         hold: Option<Instant>,
     ) {
         let mut loads = self.loads.lock();
-        let world = loads.writer.veto(gateway, id, until, hold);
+        let world = loads.writer.veto(gateway, id, dp_rank, until, hold);
         self.show(&mut loads.writer, world);
     }
 
@@ -1086,6 +1087,7 @@ enum Row {
     Kept(Box<WorkerRow>),
     Handed {
         revision: u64,
+        dp_rank: u16,
         health: (WorkerStatus, bool),
         #[cfg(feature = "controller")]
         first_clear: bool,
@@ -1111,11 +1113,15 @@ impl Row {
             (Self::Kept(kept), Door::Bare) => **kept = row,
             (
                 Self::Handed {
-                    revision, health, ..
+                    revision,
+                    dp_rank,
+                    health,
+                    ..
                 },
                 Door::Handed,
             ) => {
                 *revision = row.revision;
+                *dp_rank = row.facts.dp_rank;
                 *health = (row.status, row.overloaded);
             }
             (entry, _) => *entry = Self::laid(row, door),
@@ -1125,9 +1131,17 @@ impl Row {
     fn handed(row: &WorkerRow) -> Self {
         Self::Handed {
             revision: row.revision,
+            dp_rank: row.facts.dp_rank,
             health: (row.status, row.overloaded),
             #[cfg(feature = "controller")]
             first_clear: false,
+        }
+    }
+
+    fn dp_rank(&self) -> u16 {
+        match self {
+            Self::Kept(row) => row.facts.dp_rank,
+            Self::Handed { dp_rank, .. } => *dp_rank,
         }
     }
 
@@ -1703,17 +1717,18 @@ impl MemoryStore {
                 // Under the workers lock, taken before the health lock by every writer: a veto
                 // landing after the worker's removal would re-create its entry for good.
                 let workers = self.workers.lock();
-                if !workers.rows.contains_key(&id) {
+                let Some(row) = workers.rows.get(&id) else {
                     return;
-                }
+                };
+                let dp_rank = row.dp_rank();
                 let mut health = self.health.lock();
                 health.vetoes.insert((gateway, id), until);
-                self.show_veto(gateway, id, Some(until), Some(until));
+                self.show_veto(gateway, id, dp_rank, Some(until), Some(until));
             }
             None => {
                 let mut health = self.health.lock();
                 health.vetoes.remove(&(gateway, id));
-                self.show_veto(gateway, id, None, None);
+                self.show_veto(gateway, id, 0, None, None);
             }
         }
     }
@@ -1743,15 +1758,16 @@ impl MemoryStore {
         }
         match until {
             Some(until) => {
-                if !workers.rows.contains_key(&id) {
+                let Some(row) = workers.rows.get(&id) else {
                     return VetoWrite::NoRow;
-                }
+                };
+                let dp_rank = row.dp_rank();
                 health.vetoes.insert((gateway, id), until);
-                self.show_veto(gateway, id, Some(until), hold);
+                self.show_veto(gateway, id, dp_rank, Some(until), hold);
             }
             None => {
                 health.vetoes.remove(&(gateway, id));
-                self.show_veto(gateway, id, None, None);
+                self.show_veto(gateway, id, 0, None, None);
             }
         }
         VetoWrite::Written

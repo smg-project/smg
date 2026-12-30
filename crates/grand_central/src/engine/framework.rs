@@ -4675,7 +4675,7 @@ fn hard_retry_turn_key(
     let projected = cx.places.map(|p| valid_places(candidates.len(), p));
     // Pin candidate order in O(1) via the snapshot's order key so permuted lists with the same
     // worker set cannot collide on slot-indexed retry cursors.
-    if let Some(order_key) = pool.whole_key {
+    if let Some(order_key) = pool.order_key {
         key.write_u8(1);
         key.write_u64(order_key);
     } else {
@@ -5266,12 +5266,21 @@ impl Engine {
             any_turns |= *turns;
         }
         if any_turns {
+            use crate::stages::filters::filters_represented_by_retry_key;
+
             if self.hard_retry_turns.is_empty() {
                 self.hard_retry_turns = vec![None; self.profiles.len()].into_boxed_slice();
             }
-            for (retry, &turns) in self.hard_retry_turns.iter_mut().zip(&self.set_turns) {
-                if turns {
+            for ((retry, &turns), profile) in self
+                .hard_retry_turns
+                .iter_mut()
+                .zip(&self.set_turns)
+                .zip(&self.profiles)
+            {
+                if turns && filters_represented_by_retry_key(&profile.filters) {
                     retry.get_or_insert_with(|| Arc::new(OnceLock::new()));
+                } else {
+                    *retry = None;
                 }
             }
         }
@@ -5410,6 +5419,13 @@ pub(crate) struct Drawn {
 impl Drawn {
     pub(crate) const fn claims(self) -> bool {
         self.claims
+    }
+
+    pub(crate) const fn without_claims(self) -> Self {
+        Self {
+            claims: false,
+            ..self
+        }
     }
 }
 
@@ -8946,7 +8962,7 @@ impl HardRetryNeeds {
 impl Engine {
     #[cfg(feature = "in-process")]
     fn profile_hard_retry_needs(&self, at: usize, implicit_healthy: bool) -> HardRetryNeeds {
-        let turn_key = self.set_turns.get(at).copied().unwrap_or(false);
+        let turn_key = self.hard_retry_turns.get(at).is_some_and(Option::is_some);
         let stalled_digest = turn_key
             && (implicit_healthy
                 || u16::try_from(at)

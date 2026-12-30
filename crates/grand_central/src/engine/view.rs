@@ -1958,11 +1958,13 @@ impl MaskDigest {
         sum: 0,
     };
 
-    /// Mixes full 64-bit `WorkerId` and 16-bit `dp_rank` independently so `(1, 0)` and
-    /// `((1 << 48) | 1, 1)` stay distinct.
+    /// Mixes full 64-bit `WorkerId` and 16-bit `dp_rank` asymmetrically so distinct `(id, rank)`
+    /// pairs cannot cancel across XOR or bit-shift overlaps.
     #[inline]
     pub(crate) fn member_key(id: WorkerId, dp_rank: u16) -> u64 {
-        mix_u64(mix_u64(id.0) ^ mix_u64(u64::from(dp_rank) ^ 0x517C_C1B7_2722_0A95))
+        let h = mix_u64(id.0);
+        let r = mix_u64(u64::from(dp_rank).wrapping_add(0x517C_C1B7_2722_0A95));
+        mix_u64(h.rotate_left(29).wrapping_add(r ^ 0x9E37_79B9_7F4A_7C15))
     }
 
     #[inline]
@@ -2214,6 +2216,8 @@ impl MaskDigest {
                 None => (place as usize) < len,
             }
         };
+        #[cfg(feature = "in-process")]
+        let bound_engines = hard.engine_slots.filter(|slots| slots.matches(projected));
         let mut prev_e = None;
         for &engine in hard.engines {
             if prev_e == Some(engine) {
@@ -2223,13 +2227,20 @@ impl MaskDigest {
             if single_rank {
                 if in_domain(engine) {
                     if let Some(row) = candidates.get(engine as usize) {
+                        super::framework::count_hard_candidate_read();
                         digest.add_row(row);
                     }
                 }
             } else {
+                #[cfg(feature = "in-process")]
+                if let Some(slots) = bound_engines {
+                    digest.add_digest(slots.index.digest_of(engine));
+                    continue;
+                }
                 for &row_pos in engines.rows(engine as usize) {
                     if in_domain(row_pos) {
                         if let Some(row) = candidates.get(row_pos as usize) {
+                            super::framework::count_hard_candidate_read();
                             digest.add_row(row);
                         }
                     }
@@ -2245,6 +2256,7 @@ impl MaskDigest {
             let Some(row) = candidates.get(place as usize) else {
                 continue;
             };
+            super::framework::count_hard_candidate_read();
             let by_engine = if hard.engines.is_empty() {
                 false
             } else if single_rank {
@@ -2817,7 +2829,7 @@ pub struct PoolFacts<'a> {
     /// iff `candidates[i].id == id`; `None` when duplicate ids exist.
     pub(crate) places: Option<&'a FxHashMap<WorkerId, u32>>,
     /// Order-sensitive worker-member identity (`MaskDigest::ordered_all`) of the full candidate list.
-    pub(crate) whole_key: Option<u64>,
+    pub(crate) order_key: Option<u64>,
 }
 
 #[cfg(test)]

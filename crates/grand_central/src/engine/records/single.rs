@@ -548,20 +548,30 @@ fn decide_as<const ASKED: bool, const RETRY: bool, const AGAIN: bool>(
             scratch.forget_draw();
             return Decision::again();
         }
-        if let Some(drawn) = drawn.filter(|drawn| !drawn.claims()) {
-            // Hard exclusions draw in O(1) over both whole pools and `cx.places` subsets.
-            if cx.places.is_none()
-                || (cx.has_hard_exclusions() && engine.can_draw_hard_places(drawn, pool.len(), cx))
-            {
-                return pool.draw::<AGAIN>(
-                    engine, drawn, workers, live, facts, &unsaid, cx, rows, scratch,
-                );
-            }
-            if engine.folds(drawn) {
-                return pool.held::<ASKED>(engine, workers, live, facts, cx, buffers);
-            }
-        } else if let Some(drawn) = drawn {
-            if !cx.is_restricted() {
+        if let Some(drawn) = drawn {
+            if !drawn.claims() {
+                // Hard exclusions draw in O(1) over both whole pools and `cx.places` subsets.
+                if cx.places.is_none()
+                    || (cx.has_hard_exclusions()
+                        && engine.can_draw_hard_places(drawn, pool.len(), cx))
+                {
+                    return pool.draw::<AGAIN>(
+                        engine, drawn, workers, live, facts, &unsaid, cx, rows, scratch,
+                    );
+                }
+                if engine.folds(drawn) {
+                    return pool.held::<ASKED>(engine, workers, live, facts, cx, buffers);
+                }
+            } else if cx.has_hard_exclusions() {
+                // Session-keyed profiles cannot claim under hard exclusions; draw in O(1) instead
+                // of falling back to a full-pool pass.
+                let unclaiming = drawn.without_claims();
+                if cx.places.is_none() || engine.can_draw_hard_places(unclaiming, pool.len(), cx) {
+                    return pool.draw::<AGAIN>(
+                        engine, unclaiming, workers, live, facts, &unsaid, cx, rows, scratch,
+                    );
+                }
+            } else if !cx.is_restricted() {
                 if let Some(decision) = pool.claim(
                     engine, drawn, workers, live, facts, &unsaid, cx, rows, scratch,
                 ) {
@@ -618,7 +628,7 @@ fn by_canary_as<const VETOED: bool>(
 ) -> Decision {
     with_buffers(move |buffers: &mut Buffers| {
         let (rows, scratch) = buffers.ready::<false>(live);
-        if !VETOED && pool.len() >= DRAW_FROM {
+        if (!VETOED || cx.has_hard_exclusions()) && pool.len() >= DRAW_FROM {
             let mut enriched_hard = HardExclusions::default();
             let enriched_cx;
             let cx = if cx.has_hard_exclusions() {
@@ -654,7 +664,13 @@ fn by_canary_as<const VETOED: bool>(
                 } else {
                     facts
                 };
-                if !drawn.claims() {
+                let draw_hard = !drawn.claims() || cx.has_hard_exclusions();
+                if draw_hard {
+                    let drawn = if cx.has_hard_exclusions() {
+                        drawn.without_claims()
+                    } else {
+                        drawn
+                    };
                     if cx.places.is_none()
                         || (cx.has_hard_exclusions()
                             && engine.can_draw_hard_places(drawn, pool.len(), cx))

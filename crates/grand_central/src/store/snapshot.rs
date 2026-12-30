@@ -13,6 +13,8 @@ const UNKNOWN_MODEL_ID: &str = "unknown";
 
 #[cfg(feature = "in-process")]
 use crate::engine::in_process::Loaded;
+#[cfg(feature = "controller")]
+use crate::engine::view::MaskDigest;
 use crate::{
     document::spec::AppliedSpec,
     engine::view::WorkerId,
@@ -57,11 +59,60 @@ impl VetoEnds {
 const _: () =
     assert!(size_of::<(WorkerId, VetoEnds)>() <= 40 && size_of::<(u32, VetoEnds)>() <= 40);
 
+/// Expiry-ordered worker-name suffix digests published with a gateway's veto run outside the
+/// decision path so exact-rank retries read standing totals in O(log V) without candidate scans.
+#[cfg(feature = "controller")]
+#[derive(Debug)]
+pub(crate) struct ExpiryTotals {
+    by_expiry: Box<[(Instant, u64)]>,
+    suffix: Box<[MaskDigest]>,
+    expiry_rank: Box<[u32]>,
+}
+
+#[cfg(feature = "controller")]
+impl ExpiryTotals {
+    fn build(vetoes: &[(WorkerId, VetoEnds)], keys: &[u64]) -> Arc<Self> {
+        let len = vetoes.len();
+        let mut ordered: Vec<(Instant, usize, u64)> = vetoes
+            .iter()
+            .enumerate()
+            .zip(keys.iter().copied())
+            .map(|((idx, &(_, ends)), key)| (ends.until, idx, key))
+            .collect();
+        ordered.sort_unstable_by_key(|&(until, _, _)| until);
+        let mut expiry_rank = vec![0u32; len];
+        let mut by_expiry = Vec::with_capacity(len);
+        for (rank, &(until, idx, key)) in ordered.iter().enumerate() {
+            expiry_rank[idx] = rank as u32;
+            by_expiry.push((until, key));
+        }
+        let mut suffix = vec![MaskDigest::EMPTY; len + 1];
+        let mut acc = MaskDigest::EMPTY;
+        for i in (0..len).rev() {
+            acc.add_key(by_expiry[i].1);
+            suffix[i] = acc;
+        }
+        Arc::new(Self {
+            by_expiry: by_expiry.into_boxed_slice(),
+            suffix: suffix.into_boxed_slice(),
+            expiry_rank: expiry_rank.into_boxed_slice(),
+        })
+    }
+
+    #[inline]
+    fn digest_at(&self, now: Instant) -> MaskDigest {
+        let idx = self.by_expiry.partition_point(|&(until, _)| until <= now);
+        self.suffix.get(idx).copied().unwrap_or(MaskDigest::EMPTY)
+    }
+}
+
 /// Never empty; shared by every world until that gateway's next write.
 #[derive(Clone, Debug)]
 struct GatewayRun {
     gateway: GatewayId,
     vetoes: Arc<[(WorkerId, VetoEnds)]>,
+    #[cfg(feature = "controller")]
+    expiry: Arc<ExpiryTotals>,
 }
 
 #[cfg_attr(
@@ -73,7 +124,7 @@ struct GatewayRun {
 )]
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct GatewayVetoes<'a> {
-    run: Option<&'a Arc<[(WorkerId, VetoEnds)]>>,
+    run: Option<&'a GatewayRun>,
 }
 
 #[cfg_attr(
@@ -107,7 +158,7 @@ const SEARCHED: usize = 16;
 )]
 impl<'a> GatewayVetoes<'a> {
     fn vetoes(self) -> &'a [(WorkerId, VetoEnds)] {
-        self.run.map_or(&[], |run| &run[..])
+        self.run.map_or(&[], |run| &run.vetoes[..])
     }
 
     pub(crate) fn standing_among(
@@ -137,17 +188,114 @@ impl PinnedRun {
 }
 
 #[cfg(feature = "controller")]
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) struct Kept(Box<[(u32, VetoEnds)]>);
+#[derive(Debug)]
+enum KeptTotals {
+    Whole(Arc<ExpiryTotals>),
+    Subset {
+        by_expiry: Box<[Instant]>,
+        suffix: Box<[MaskDigest]>,
+    },
+}
+
+#[cfg(feature = "controller")]
+impl KeptTotals {
+    fn empty() -> Self {
+        Self::Subset {
+            by_expiry: Box::default(),
+            suffix: Box::from([MaskDigest::EMPTY]),
+        }
+    }
+
+    fn subset(expiry: &ExpiryTotals, kept: &[(u32, VetoEnds, u32)]) -> Self {
+        if kept.is_empty() {
+            return Self::empty();
+        }
+        let total_vetoes = expiry.by_expiry.len();
+        let mut ordered: Vec<(Instant, u64)> = Vec::with_capacity(kept.len());
+        if kept.len() <= 64 {
+            let mut ranked: Vec<(u32, Instant, u64)> = kept
+                .iter()
+                .map(|&(_, _, vi)| {
+                    let rank = expiry.expiry_rank[vi as usize];
+                    let (until, key) = expiry.by_expiry[rank as usize];
+                    (rank, until, key)
+                })
+                .collect();
+            ranked.sort_unstable_by_key(|&(rank, _, _)| rank);
+            ordered.extend(ranked.into_iter().map(|(_, until, key)| (until, key)));
+        } else {
+            let mut present = vec![false; total_vetoes];
+            for &(_, _, vi) in kept {
+                present[expiry.expiry_rank[vi as usize] as usize] = true;
+            }
+            for (keep, &(until, key)) in present.into_iter().zip(expiry.by_expiry.iter()) {
+                if keep {
+                    ordered.push((until, key));
+                }
+            }
+        }
+        let len = ordered.len();
+        let mut suffix = vec![MaskDigest::EMPTY; len + 1];
+        let mut acc = MaskDigest::EMPTY;
+        for i in (0..len).rev() {
+            acc.add_key(ordered[i].1);
+            suffix[i] = acc;
+        }
+        let by_expiry: Box<[Instant]> = ordered.into_iter().map(|(until, _)| until).collect();
+        Self::Subset {
+            by_expiry,
+            suffix: suffix.into_boxed_slice(),
+        }
+    }
+
+    #[inline]
+    fn digest_at(&self, now: Instant) -> MaskDigest {
+        match self {
+            Self::Whole(expiry) => expiry.digest_at(now),
+            Self::Subset { by_expiry, suffix } => {
+                let idx = by_expiry.partition_point(|&until| until <= now);
+                suffix.get(idx).copied().unwrap_or(MaskDigest::EMPTY)
+            }
+        }
+    }
+}
+
+#[cfg(feature = "controller")]
+#[derive(Debug)]
+struct KeptInner {
+    entries: Box<[(u32, VetoEnds)]>,
+    totals: KeptTotals,
+}
+
+#[cfg(feature = "controller")]
+#[derive(Debug)]
+pub(crate) struct Kept(Box<KeptInner>);
+
+#[cfg(feature = "controller")]
+impl PartialEq for Kept {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.entries == other.0.entries
+    }
+}
+
+#[cfg(feature = "controller")]
+impl Eq for Kept {}
 
 #[cfg(feature = "controller")]
 impl Kept {
+    fn empty() -> Self {
+        Self(Box::new(KeptInner {
+            entries: Box::default(),
+            totals: KeptTotals::empty(),
+        }))
+    }
+
     pub(crate) fn len(&self) -> usize {
-        self.0.len()
+        self.0.entries.len()
     }
 
     pub(crate) fn standing(&self, now: Instant) -> impl Iterator<Item = StandingVeto> + '_ {
-        let kept = self.0.iter();
+        let kept = self.0.entries.iter();
         kept.filter_map(move |&(place, ends)| ends.standing(place, now))
     }
 
@@ -156,8 +304,15 @@ impl Kept {
         now: Instant,
     ) -> impl Iterator<Item = (u32, Instant)> + '_ {
         self.0
+            .entries
             .iter()
             .filter_map(move |&(place, ends)| (ends.until > now).then_some((place, ends.until)))
+    }
+
+    /// Standing worker-name digest at `now` in O(log V) without touching candidate records.
+    #[inline]
+    pub(crate) fn total_digest_at(&self, now: Instant) -> MaskDigest {
+        self.0.totals.digest_at(now)
     }
 }
 
@@ -174,11 +329,11 @@ impl GatewayVetoes<'_> {
     /// The address of this publication's run, 0 where the gateway holds no veto. It names the run
     /// while something holds it ([`PinnedRun`]); it reads one word and moves no count.
     pub(crate) fn address(self) -> usize {
-        self.run.map_or(0, |run| Arc::as_ptr(run).addr())
+        self.run.map_or(0, |run| Arc::as_ptr(&run.vetoes).addr())
     }
 
     pub(crate) fn pinned(self) -> Option<PinnedRun> {
-        self.run.map(|run| PinnedRun(Arc::clone(run)))
+        self.run.map(|run| PinnedRun(Arc::clone(&run.vetoes)))
     }
 
     /// Read at an instant it equals the subset of what `standing_among` hands that `takes` keeps,
@@ -188,12 +343,26 @@ impl GatewayVetoes<'_> {
         listed: &[(WorkerId, u32)],
         takes: impl Fn(u32) -> bool,
     ) -> Kept {
-        let mut kept = Vec::new();
-        let handed = |ends: &VetoEnds, place| takes(place).then_some((place, *ends));
+        let Some(run) = self.run else {
+            return Kept::empty();
+        };
+        let mut kept: Vec<(u32, VetoEnds, u32)> = Vec::new();
+        let handed = |idx: usize, ends: &VetoEnds, place: u32| {
+            takes(place).then_some((place, *ends, idx as u32))
+        };
         let each = |(), veto| kept.push(veto);
-        StandingAmong::joined(self.vetoes(), listed, handed, (), each);
-        kept.sort_unstable_by_key(|&(place, _)| place);
-        Kept(kept.into())
+        StandingAmong::joined_indexed(&run.vetoes, listed, handed, (), each);
+        let totals = if kept.len() == run.vetoes.len() {
+            KeptTotals::Whole(Arc::clone(&run.expiry))
+        } else {
+            KeptTotals::subset(&run.expiry, &kept)
+        };
+        kept.sort_unstable_by_key(|&(place, _, _)| place);
+        let entries: Box<[(u32, VetoEnds)]> = kept
+            .into_iter()
+            .map(|(place, ends, _)| (place, ends))
+            .collect();
+        Kept(Box::new(KeptInner { entries, totals }))
     }
 }
 
@@ -231,16 +400,17 @@ impl StandingAmong<'_> {
 
     /// Out of line, so a read of no veto pays one test and no call.
     #[inline(never)]
-    fn joined<T, A>(
+    fn joined_indexed<T, A>(
         vetoes: &[(WorkerId, VetoEnds)],
         listed: &[(WorkerId, u32)],
-        handed: impl Fn(&VetoEnds, u32) -> Option<T>,
+        handed: impl Fn(usize, &VetoEnds, u32) -> Option<T>,
         init: A,
         mut each: impl FnMut(A, T) -> A,
     ) -> A {
         if listed.len() >= SEARCHED.saturating_mul(vetoes.len()) {
-            let sought = vetoes.iter();
-            let sought = sought.filter_map(|veto| handed(&veto.1, Self::place_of(listed, veto)?));
+            let sought = vetoes.iter().enumerate();
+            let sought = sought
+                .filter_map(|(idx, veto)| handed(idx, &veto.1, Self::place_of(listed, veto)?));
             return sought.fold(init, each);
         }
         let mut left = listed.iter();
@@ -248,7 +418,7 @@ impl StandingAmong<'_> {
             return init;
         };
         let mut read = init;
-        for veto in vetoes {
+        for (idx, veto) in vetoes.iter().enumerate() {
             let id = veto.0;
             if id < next {
                 continue;
@@ -262,11 +432,28 @@ impl StandingAmong<'_> {
                     continue;
                 }
             }
-            if let Some(handed) = handed(&veto.1, place) {
+            if let Some(handed) = handed(idx, &veto.1, place) {
                 read = each(read, handed);
             }
         }
         read
+    }
+
+    #[inline(always)]
+    fn joined<T, A>(
+        vetoes: &[(WorkerId, VetoEnds)],
+        listed: &[(WorkerId, u32)],
+        handed: impl Fn(&VetoEnds, u32) -> Option<T>,
+        init: A,
+        each: impl FnMut(A, T) -> A,
+    ) -> A {
+        Self::joined_indexed(
+            vetoes,
+            listed,
+            |_, ends, place| handed(ends, place),
+            init,
+            each,
+        )
     }
 }
 
@@ -341,79 +528,182 @@ fn run_of(runs: &[GatewayRun], gateway: GatewayId) -> Option<&GatewayRun> {
     run.filter(|run| run.gateway == gateway)
 }
 
+#[derive(Clone, Debug)]
+struct GatewayState {
+    vetoes: Arc<[(WorkerId, VetoEnds)]>,
+    #[cfg(feature = "controller")]
+    keys: Arc<[u64]>,
+    #[cfg(feature = "controller")]
+    expiry: Arc<ExpiryTotals>,
+}
+
+impl GatewayState {
+    fn from_parts(
+        vetoes: Vec<(WorkerId, VetoEnds)>,
+        #[cfg(feature = "controller")] keys: Vec<u64>,
+    ) -> Self {
+        #[cfg(feature = "controller")]
+        let expiry = ExpiryTotals::build(&vetoes, &keys);
+        Self {
+            vetoes: vetoes.into(),
+            #[cfg(feature = "controller")]
+            keys: keys.into(),
+            #[cfg(feature = "controller")]
+            expiry,
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 struct Vetoes {
-    by_gateway: FxHashMap<GatewayId, Arc<[(WorkerId, VetoEnds)]>>,
+    by_gateway: FxHashMap<GatewayId, GatewayState>,
 }
 
 impl Vetoes {
-    fn with(&self, gateway: GatewayId, id: WorkerId, ends: Option<VetoEnds>) -> Option<Self> {
-        let mut list: Vec<(WorkerId, VetoEnds)> = self
-            .by_gateway
-            .get(&gateway)
-            .map(|list| list.to_vec())
+    fn with(
+        &self,
+        gateway: GatewayId,
+        id: WorkerId,
+        dp_rank: u16,
+        ends: Option<VetoEnds>,
+    ) -> Option<Self> {
+        #[cfg(not(feature = "controller"))]
+        let _ = dp_rank;
+        let existing = self.by_gateway.get(&gateway);
+        let mut list: Vec<(WorkerId, VetoEnds)> = existing
+            .map(|state| state.vetoes.to_vec())
             .unwrap_or_default();
+        #[cfg(feature = "controller")]
+        let mut keys: Vec<u64> = existing
+            .map(|state| state.keys.to_vec())
+            .unwrap_or_default();
+        #[cfg(feature = "controller")]
+        let key = MaskDigest::member_key(id, dp_rank);
         match (list.binary_search_by_key(&id, |&(worker, _)| worker), ends) {
-            (Ok(at), Some(ends)) if list[at].1 == ends => return None,
-            (Ok(at), Some(ends)) => list[at].1 = ends,
+            (Ok(at), Some(ends)) if list[at].1 == ends => {
+                #[cfg(feature = "controller")]
+                if keys[at] == key {
+                    return None;
+                } else {
+                    keys[at] = key;
+                }
+                #[cfg(not(feature = "controller"))]
+                return None;
+            }
+            (Ok(at), Some(ends)) => {
+                list[at].1 = ends;
+                #[cfg(feature = "controller")]
+                {
+                    keys[at] = key;
+                }
+            }
             (Ok(at), None) => {
                 list.remove(at);
+                #[cfg(feature = "controller")]
+                {
+                    keys.remove(at);
+                }
             }
-            (Err(at), Some(ends)) => list.insert(at, (id, ends)),
+            (Err(at), Some(ends)) => {
+                list.insert(at, (id, ends));
+                #[cfg(feature = "controller")]
+                {
+                    keys.insert(at, key);
+                }
+            }
             (Err(_), None) => return None,
         }
         let mut by_gateway = self.by_gateway.clone();
         if list.is_empty() {
             by_gateway.remove(&gateway);
         } else {
-            by_gateway.insert(gateway, list.into());
+            #[cfg(feature = "controller")]
+            let state = GatewayState::from_parts(list, keys);
+            #[cfg(not(feature = "controller"))]
+            let state = GatewayState::from_parts(list);
+            by_gateway.insert(gateway, state);
         }
         Some(Self { by_gateway })
     }
 
     fn without(&self, id: WorkerId, at: Instant) -> Option<Self> {
         let stays = |&(worker, ends): &(WorkerId, VetoEnds)| worker != id && ends.until > at;
-        if self.by_gateway.values().all(|list| list.iter().all(stays)) {
+        if self
+            .by_gateway
+            .values()
+            .all(|state| state.vetoes.iter().all(stays))
+        {
             return None;
         }
         let mut by_gateway = FxHashMap::default();
-        for (gateway, list) in &self.by_gateway {
-            if list.iter().all(stays) {
-                by_gateway.insert(*gateway, Arc::clone(list));
+        for (gateway, state) in &self.by_gateway {
+            if state.vetoes.iter().all(stays) {
+                by_gateway.insert(*gateway, state.clone());
                 continue;
             }
-            let kept: Vec<(WorkerId, VetoEnds)> = list.iter().copied().filter(stays).collect();
+            #[cfg(feature = "controller")]
+            let (kept, kept_keys) = {
+                let mut kept = Vec::new();
+                let mut kept_keys = Vec::new();
+                for (idx, &entry) in state.vetoes.iter().enumerate() {
+                    if stays(&entry) {
+                        kept.push(entry);
+                        kept_keys.push(state.keys[idx]);
+                    }
+                }
+                (kept, kept_keys)
+            };
+            #[cfg(not(feature = "controller"))]
+            let kept: Vec<(WorkerId, VetoEnds)> =
+                state.vetoes.iter().copied().filter(stays).collect();
             if !kept.is_empty() {
-                by_gateway.insert(*gateway, kept.into());
+                #[cfg(feature = "controller")]
+                let next = GatewayState::from_parts(kept, kept_keys);
+                #[cfg(not(feature = "controller"))]
+                let next = GatewayState::from_parts(kept);
+                by_gateway.insert(*gateway, next);
             }
         }
         Some(Self { by_gateway })
     }
 
     fn of_members(&self, members: &[WorkerId]) -> Option<Self> {
-        fn kept<'a>(
+        fn kept_indices<'a>(
             list: &'a [(WorkerId, VetoEnds)],
             members: &'a [WorkerId],
-        ) -> impl Iterator<Item = (WorkerId, VetoEnds)> + 'a {
+        ) -> impl Iterator<Item = usize> + 'a {
             let mut at = 0;
-            list.iter().copied().filter(move |&(id, _)| {
+            list.iter().enumerate().filter_map(move |(idx, &(id, _))| {
                 at = seek(members, at, id, |&member| member);
-                members.get(at) == Some(&id)
+                (members.get(at) == Some(&id)).then_some(idx)
             })
         }
-        let whole = |list: &Arc<[(WorkerId, VetoEnds)]>| kept(list, members).count() == list.len();
+        let whole = |state: &GatewayState| {
+            kept_indices(&state.vetoes, members).count() == state.vetoes.len()
+        };
         if self.by_gateway.values().all(whole) {
             return None;
         }
         let mut by_gateway = FxHashMap::default();
-        for (gateway, list) in &self.by_gateway {
-            if whole(list) {
-                by_gateway.insert(*gateway, Arc::clone(list));
+        for (gateway, state) in &self.by_gateway {
+            if whole(state) {
+                by_gateway.insert(*gateway, state.clone());
                 continue;
             }
-            let kept: Vec<(WorkerId, VetoEnds)> = kept(list, members).collect();
+            let mut kept = Vec::new();
+            #[cfg(feature = "controller")]
+            let mut kept_keys = Vec::new();
+            for idx in kept_indices(&state.vetoes, members) {
+                kept.push(state.vetoes[idx]);
+                #[cfg(feature = "controller")]
+                kept_keys.push(state.keys[idx]);
+            }
             if !kept.is_empty() {
-                by_gateway.insert(*gateway, kept.into());
+                #[cfg(feature = "controller")]
+                let next = GatewayState::from_parts(kept, kept_keys);
+                #[cfg(not(feature = "controller"))]
+                let next = GatewayState::from_parts(kept);
+                by_gateway.insert(*gateway, next);
             }
         }
         Some(Self { by_gateway })
@@ -485,7 +775,7 @@ impl StoreSnapshot {
     )]
     pub(crate) fn gateway_vetoes(&self, gateway: GatewayId) -> GatewayVetoes<'_> {
         GatewayVetoes {
-            run: run_of(&self.vetoes, gateway).map(|run| &run.vetoes),
+            run: run_of(&self.vetoes, gateway),
         }
     }
 }
@@ -647,9 +937,11 @@ impl Writer {
             .vetoes
             .by_gateway
             .iter()
-            .map(|(&gateway, vetoes)| GatewayRun {
+            .map(|(&gateway, state)| GatewayRun {
                 gateway,
-                vetoes: Arc::clone(vetoes),
+                vetoes: Arc::clone(&state.vetoes),
+                #[cfg(feature = "controller")]
+                expiry: Arc::clone(&state.expiry),
             })
             .collect();
         runs.sort_unstable_by_key(|run| run.gateway);
@@ -661,11 +953,12 @@ impl Writer {
         &mut self,
         gateway: GatewayId,
         id: WorkerId,
+        dp_rank: u16,
         until: Option<Instant>,
         hold: Option<Instant>,
     ) -> Option<Arc<StoreSnapshot>> {
         let ends = until.map(|until| VetoEnds::new(until, hold));
-        let vetoes = self.vetoes.with(gateway, id, ends)?;
+        let vetoes = self.vetoes.with(gateway, id, dp_rank, ends)?;
         self.vetoes = Arc::new(vetoes);
         self.derive_vetoes();
         Some(self.publish())

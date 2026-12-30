@@ -13,7 +13,10 @@ use rustc_hash::FxHashMap;
 
 use super::wire::Checked;
 use crate::{
-    engine::view::{contains_sorted_u32, Candidate, EngineIndex, MaskDigest, WireModes, WorkerId},
+    engine::{
+        framework::count_hard_candidate_read,
+        view::{contains_sorted_u32, Candidate, EngineIndex, MaskDigest, WireModes, WorkerId},
+    },
     service::protocol::frame_ranges::VETOES_MAX,
     store::{
         snapshot::{GatewayVetoes, Kept, PinnedRun, StandingVeto},
@@ -578,7 +581,9 @@ impl GatewayPlaces {
             None
         };
         let use_cached_index = last_join.is_some() && track.is_some();
-        if !use_cached_index {
+        let use_kept_total =
+            !use_cached_index && matches!(track, Some(StalledTrack::TotalOnly { .. }));
+        if !use_cached_index && !use_kept_total {
             if let Some(StalledTrack::ByEngine {
                 by_engine,
                 places_by_engine,
@@ -595,17 +600,16 @@ impl GatewayPlaces {
                 }
             }
         }
-        let mut digest = MaskDigest::EMPTY;
+        let mut digest = if use_kept_total {
+            kept.total_digest_at(now)
+        } else {
+            MaskDigest::EMPTY
+        };
         for StandingVeto { place, held } in standing {
             self.stalled.push(place);
-            if !use_cached_index {
+            if !use_cached_index && !use_kept_total {
                 match &mut track {
-                    None => {}
-                    Some(StalledTrack::TotalOnly { fixed }) => {
-                        if let Some(row) = fixed.get(place as usize) {
-                            digest.add_row(row);
-                        }
-                    }
+                    None | Some(StalledTrack::TotalOnly { .. }) => {}
                     Some(StalledTrack::ByEngine {
                         fixed,
                         place_engines,
@@ -963,25 +967,46 @@ impl Joins {
         excluded_engines: &[u32],
         now: Instant,
     ) -> Option<MaskDigest> {
-        let index = self.ensure_stalled_index_mut(key, fixed, place_engines, now)?;
-        let mut digest = index.total;
         let single_rank = place_engines.is_empty();
-        if !excluded_engines.is_empty() {
+        // Exact-rank-only and single-rank retries read the expiry-ordered total digest published
+        // with the gateway's veto run in O(log V) without building or sorting a `StalledIndex`.
+        if excluded_engines.is_empty() || single_rank {
+            let join = self.joins.get(&key.named)?;
+            if join.run != key.run || join.of.as_ptr().addr() != key.of {
+                return None;
+            }
+            let mut digest = join.kept.total_digest_at(now);
             if single_rank {
                 for &engine in excluded_engines {
                     if stalled.binary_search(&engine).is_ok() {
                         if let Some(row) = fixed.get(engine as usize) {
+                            count_hard_candidate_read();
                             digest.sub_row(row);
                         }
                     }
                 }
-            } else {
-                let by_engine = index.ensure_by_engine();
-                for &engine in excluded_engines {
-                    if let Some(&part) = by_engine.get(&engine) {
-                        digest.sub_digest(part);
+            }
+            if !digest.is_empty() {
+                for &place in excluded_places {
+                    let engine = place_engines.get(place as usize).copied().unwrap_or(place);
+                    if !contains_sorted_u32(excluded_engines, engine)
+                        && stalled.binary_search(&place).is_ok()
+                    {
+                        if let Some(row) = fixed.get(place as usize) {
+                            count_hard_candidate_read();
+                            digest.sub_row(row);
+                        }
                     }
                 }
+            }
+            return Some(digest);
+        }
+        let index = self.ensure_stalled_index_mut(key, fixed, place_engines, now)?;
+        let mut digest = index.total;
+        let by_engine = index.ensure_by_engine();
+        for &engine in excluded_engines {
+            if let Some(&part) = by_engine.get(&engine) {
+                digest.sub_digest(part);
             }
         }
         if !digest.is_empty() {
@@ -991,6 +1016,7 @@ impl Joins {
                     && stalled.binary_search(&place).is_ok()
                 {
                     if let Some(row) = fixed.get(place as usize) {
+                        count_hard_candidate_read();
                         digest.sub_row(row);
                     }
                 }

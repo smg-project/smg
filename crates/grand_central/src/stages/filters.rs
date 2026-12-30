@@ -696,6 +696,24 @@ pub(crate) fn reads_running_window(filter: &dyn Filter) -> bool {
     limits.is_some_and(|limits| limits.0.iter().any(window))
 }
 
+/// Whether every filter in `filters` is a built-in stage whose request-dependent behavior is
+/// represented by `hard_retry_turn_key` (excluding plugin or custom filters whose per-request
+/// survivor masks cannot be captured before filtering).
+pub(crate) fn filters_represented_by_retry_key(filters: &[Box<dyn Filter>]) -> bool {
+    filters.iter().all(|filter| {
+        let any = filter.as_ref() as &dyn Any;
+        any.is::<Healthy>()
+            || any.is::<OwnBits>()
+            || any.is::<NotOverloaded>()
+            || any.is::<HasCapacity>()
+            || any.is::<HasRoom>()
+            || any.is::<HasRoomRule>()
+            || any.is::<HasRoomSignals>()
+            || any.is::<HasCapacityLimits>()
+            || any.is::<NotTried>()
+    })
+}
+
 /// Hashes request-dependent capacity/room asks for unfolded profiles so hard-excluded
 /// `RoundRobin` retries with different per-request survivor sets do not share one cursor.
 #[cold]

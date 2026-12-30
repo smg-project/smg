@@ -1581,7 +1581,7 @@ impl PoolRecords {
     }
 
     /// Counts positions belonging to `engine` that are `<= max_place` in O(log dp_size).
-    #[cfg(feature = "controller")]
+    #[cfg(feature = "in-process")]
     #[inline]
     pub(crate) fn count_engine_places_le(&self, engine: u32, max_place: u32) -> usize {
         if self.engine_places.is_empty() {
@@ -1864,7 +1864,7 @@ impl PoolRecords {
             engines: Engines::new(self.number, &self.engine_rows, &self.engine_ends),
             word: live.word,
             places: self.places.by_id(),
-            whole_key: Some(self.order_key),
+            order_key: Some(self.order_key),
         }
     }
 

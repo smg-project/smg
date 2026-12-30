@@ -2,9 +2,7 @@
 //! from 0, in the lent list's order, the workers that meet its hard demands, are available, and the
 //! route's rule takes.
 
-#[cfg(feature = "controller")]
-use std::thread::LocalKey;
-use std::{cell::Cell, convert::Infallible, iter, slice, sync::Arc};
+use std::{cell::Cell, convert::Infallible, iter, slice, sync::Arc, thread::LocalKey};
 
 use smg_worker::identity::basic::Worker;
 
@@ -16,7 +14,8 @@ use crate::{
         decision_engine::DecisionRefused,
         framework::{Canary, EncodeItems, NumberHolds, ShedOver},
         in_process::{call::ASKS, lists::LentList, request::WorkerRule, Loaded},
-        view::{HardExclusions, Phase},
+        records::PoolRecords,
+        view::{EngineIndex, HardExclusions, Phase},
         Demands, EncodeLists, PairLists, WorkerLists,
     },
     tracking::Placement,
@@ -26,8 +25,6 @@ use crate::{
     engine::{
         decision::{Decision, Shed},
         in_process::pair::shed_over,
-        records::PoolRecords,
-        view::EngineIndex,
     },
     service::controller::gateway_places::StalledEngineLookup,
 };
@@ -189,16 +186,13 @@ pub(crate) fn reached(
     reached.map_or(Reached::NoWorker, Reached::Place)
 }
 
-#[cfg(feature = "controller")]
 thread_local! {
     static STANDING_SCRATCH_A: Cell<Vec<u32>> = const { Cell::new(Vec::new()) };
     static STANDING_SCRATCH_B: Cell<Vec<u32>> = const { Cell::new(Vec::new()) };
 }
 
-#[cfg(feature = "controller")]
 struct ScratchBuf(&'static LocalKey<Cell<Vec<u32>>>, Vec<u32>);
 
-#[cfg(feature = "controller")]
 impl ScratchBuf {
     fn take(slot: &'static LocalKey<Cell<Vec<u32>>>) -> Self {
         let mut buf = slot.take();
@@ -207,7 +201,6 @@ impl ScratchBuf {
     }
 }
 
-#[cfg(feature = "controller")]
 impl Drop for ScratchBuf {
     fn drop(&mut self) {
         self.1.clear();
@@ -215,7 +208,7 @@ impl Drop for ScratchBuf {
     }
 }
 
-#[cfg(all(test, feature = "controller"))]
+#[cfg(test)]
 thread_local! {
     pub(crate) static STANDING_ENGINE_READS: Cell<u32> = const { Cell::new(0) };
     pub(crate) static STANDING_RANK_READS: Cell<u32> = const { Cell::new(0) };
@@ -247,6 +240,35 @@ pub(crate) fn reached_standing_with_hint(
     number: Option<u32>,
     stalled: &[u32],
     stalled_engines: Option<StalledEngineLookup<'_>>,
+    hard: Option<&HardExclusions<'_>>,
+    stalled_in_counted: bool,
+) -> Reached {
+    let count_stalled = |engine: u32, max_place: u32| {
+        stalled_engines.map_or(0, |by_eng| by_eng.count_le(engine, max_place))
+    };
+    reached_standing_core(
+        records,
+        counted,
+        proj_engines,
+        number,
+        stalled,
+        stalled_engines.is_some().then_some(&count_stalled),
+        hard,
+        stalled_in_counted,
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "resolves named ordinal over optional projection, composable engine index, and optional stalled-by-engine counter"
+)]
+fn reached_standing_core(
+    records: &PoolRecords,
+    counted: Option<&[u32]>,
+    proj_engines: Option<EngineIndex<'_>>,
+    number: Option<u32>,
+    stalled: &[u32],
+    stalled_engines: Option<&dyn Fn(u32, u32) -> usize>,
     hard: Option<&HardExclusions<'_>>,
     stalled_in_counted: bool,
 ) -> Reached {
@@ -394,7 +416,7 @@ pub(crate) fn reached_standing_with_hint(
                 prev_e = Some(engine);
                 count += records.count_engine_places_le(engine, mid);
                 if let Some(by_eng) = stalled_engines {
-                    count -= by_eng.count_le(engine, mid);
+                    count -= by_eng(engine, mid);
                 }
             }
             if !use_cached_stalled {
@@ -491,7 +513,7 @@ pub(crate) fn reached_standing_with_hint(
                     count += proj.count_places_le(engine, max_place);
                     if !stalled_valid.is_empty() {
                         if let Some(by_eng) = stalled_engines {
-                            count -= by_eng.count_le(engine, max_place);
+                            count -= by_eng(engine, max_place);
                         }
                     }
                 }
@@ -689,50 +711,73 @@ pub(super) fn single<'a>(
     // The read may fill the list's cell, so it runs under the engine's catch.
     let has_native_hard = request.demands.native_realtime
         && (!request.tried.is_empty() || !request.tried_engines.is_empty());
-    let mut meeting = Vec::new();
     let mut excluded_places = Vec::new();
     let mut excluded_engines = Vec::new();
-    let (narrowed, place_engines): (bool, &[u32]) = if !request.demands.is_none() || has_native_hard
-    {
-        engine
-            .caught(|| {
-                let records = engine.members_of(list).records(spec, &engine.clock);
-                if has_native_hard {
-                    records.resolve_hard_exclusions(
-                        request.tried.iter().copied(),
-                        request.tried_engines.iter().copied(),
-                        &mut excluded_places,
-                        &mut excluded_engines,
-                    );
-                }
-                let narrowed = if request.demands.is_none() || records.all_meet(request.demands) {
-                    false
-                } else {
-                    records
-                        .meeting(request.demands, None, &mut meeting)
-                        .is_some()
-                };
-                Ok((narrowed, records.place_engines()))
-            })
-            .map_err(Unplaced::Refused)?
-    } else {
-        (false, &[])
-    };
-    let has_hard = !excluded_places.is_empty() || !excluded_engines.is_empty();
-    let hard = HardExclusions {
-        places: &excluded_places,
-        engines: &excluded_engines,
-        ..HardExclusions::default()
-    };
-    let mut meets = meeting.iter().copied().peekable();
-    let place = match reached(&list.workers[..], named, |place, worker| {
-        let met = !narrowed || meets.next_if_eq(&place).is_some();
-        let allowed = !has_hard || {
-            let eng = place_engines.get(place as usize).copied().unwrap_or(place);
-            hard.admits(place, eng)
-        };
-        met && allowed && worker.is_available() && admitted(request, worker)
-    }) {
+    let place = engine
+        .caught(|| {
+            let records = engine.members_of(list).records(spec, &engine.clock);
+            if has_native_hard {
+                records.resolve_hard_exclusions(
+                    request.tried.iter().copied(),
+                    request.tried_engines.iter().copied(),
+                    &mut excluded_places,
+                    &mut excluded_engines,
+                );
+            }
+            let has_hard = !excluded_places.is_empty() || !excluded_engines.is_empty();
+            let hard = HardExclusions {
+                places: &excluded_places,
+                engines: &excluded_engines,
+                ..HardExclusions::default()
+            };
+            let mut cut_engines = None;
+            let cached_meeting = if !request.demands.is_none() && !records.all_meet(request.demands)
+            {
+                let (unmet, cut) = records.held_to_cached(request.demands);
+                unmet.map(|_| {
+                    cut.map(|(places, _, engines)| {
+                        cut_engines = engines;
+                        places
+                    })
+                })
+            } else {
+                None
+            };
+            let counted = cached_meeting
+                .as_ref()
+                .map(|cut| cut.as_deref().unwrap_or(&[]));
+            let outcome = if records.stands() && request.admits.is_none() {
+                let proj_engines =
+                    cut_engines.or_else(|| counted.and_then(|c| records.hard_places_engines(c)));
+                reached_standing_core(
+                    records,
+                    counted,
+                    proj_engines,
+                    named,
+                    &[],
+                    None,
+                    has_hard.then_some(&hard),
+                    true,
+                )
+            } else {
+                let place_engines = records.place_engines();
+                let mut meets = counted.map(|places| places.iter().copied().peekable());
+                reached(&list.workers[..], named, |place, worker| {
+                    let met = meets
+                        .as_mut()
+                        .is_none_or(|meets| meets.next_if_eq(&place).is_some());
+                    met && worker.is_available()
+                        && admitted(request, worker)
+                        && (!has_hard || {
+                            let eng = place_engines.get(place as usize).copied().unwrap_or(place);
+                            hard.admits(place, eng)
+                        })
+                })
+            };
+            Ok(outcome)
+        })
+        .map_err(Unplaced::Refused)?;
+    let place = match place {
         Reached::NoneToCount => {
             call.unkeyed = true;
             return super::single(engine, request, Some(list), &mut call);
