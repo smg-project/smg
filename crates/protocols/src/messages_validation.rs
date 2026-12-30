@@ -635,6 +635,7 @@ fn validate_tool_pairing(
                 pending_turn = Some((start, turn));
             }
             TurnRole::User => {
+                let mut next_running = Vec::new();
                 let prev = pending_turn.take();
                 let mut pending = prev.map_or(PendingToolUses::None, |(_, assistant_turn)| {
                     PendingToolUses::from_ids(turn_tool_use_ids(assistant_turn))
@@ -656,7 +657,7 @@ fn validate_tool_pairing(
                         // answered id. The first report still needs a matching call.
                         let continuing = running.remove(id);
                         if result.status == Some(crate::messages::ToolResultStatus::Running) {
-                            running.insert(id);
+                            next_running.push(id);
                         }
                         if continuing {
                             continue;
@@ -674,6 +675,7 @@ fn validate_tool_pairing(
                         }
                     }
                 }
+                running.extend(next_running);
                 if let Some((pending_at, assistant_turn)) = prev.filter(|_| pending.is_open()) {
                     return Err(unanswered_tool_uses(
                         pending_at,
@@ -733,7 +735,7 @@ fn validate_stop_sequences(sequences: &[String]) -> Result<(), ValidationError> 
         .try_for_each(|sequence| validate_stop_sequence_len("stop_sequences", sequence))
 }
 
-fn tool_name(tool: &Tool) -> Option<&str> {
+pub(crate) fn tool_name(tool: &Tool) -> Option<&str> {
     match tool {
         Tool::Custom(tool) => Some(&tool.name),
         Tool::ToolSearch(tool) => Some(&tool.name),
@@ -744,7 +746,7 @@ fn tool_name(tool: &Tool) -> Option<&str> {
     }
 }
 
-fn validate_single_tool(index: usize, tool: &Tool) -> Result<(), ValidationError> {
+pub(crate) fn validate_single_tool(index: usize, tool: &Tool) -> Result<(), ValidationError> {
     let Tool::Custom(custom) = tool else {
         return Ok(());
     };

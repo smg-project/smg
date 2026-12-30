@@ -12,7 +12,7 @@ use std::{
 
 use serde::{
     de::{self, value::SeqAccessDeserializer, SeqAccess, Visitor},
-    ser::{SerializeSeq, SerializeStruct},
+    ser::{SerializeMap, SerializeSeq, SerializeStruct},
     Deserialize, Deserializer, Serialize,
 };
 use serde_json::{Map, Value};
@@ -1797,6 +1797,108 @@ impl Tool {
         }
     }
 }
+/// Resolve tool changes for this turn without rewriting the provider's replay history.
+/// Return None when the original tools can be used unchanged.
+pub fn resolve_inline_tools(
+    messages: &[InputMessage],
+    tools: &[Tool],
+) -> Result<Option<Vec<Tool>>, validator::ValidationError> {
+    use crate::messages_validation::{tool_name, validate_single_tool};
+
+    // Keep withdrawn definitions so a later reference can re-enable them.
+    let mut catalog: Option<Vec<(Tool, bool)>> = None;
+    let last_user = messages.iter().rposition(|m| m.role == Role::User);
+    for (index, message) in messages.iter().enumerate() {
+        let InputContent::Blocks(blocks) = &message.content else {
+            continue;
+        };
+        if message.expired(index, last_user) {
+            continue;
+        }
+        for (position, block) in blocks.iter().enumerate() {
+            let (change, enabled) = match block {
+                InputContentBlock::ToolAddition(change) => (change, true),
+                InputContentBlock::ToolRemoval(change) => (change, false),
+                _ => continue,
+            };
+            let malformed = || {
+                invalid(
+                    "invalid_tool_change",
+                    format!("messages.{index}.content.{position}: invalid or undeclared tool"),
+                )
+            };
+            let entries = catalog
+                .get_or_insert_with(|| tools.iter().cloned().map(|tool| (tool, true)).collect());
+            let tool = change.get("tool").ok_or_else(malformed)?;
+            let field = |key: &str| {
+                tool.get(key)
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(malformed)
+            };
+            match field("type")? {
+                "tool_definition" if enabled => {
+                    let definition =
+                        Tool::deserialize(tool.get("definition").ok_or_else(malformed)?)
+                            .map_err(|_| malformed())?;
+                    validate_single_tool(entries.len(), &definition)?;
+                    if let Tool::McpToolset(mcp) = &definition {
+                        if mcp.toolset_type != "mcp_toolset" || mcp.mcp_server_name.is_empty() {
+                            return Err(malformed());
+                        }
+                        entries.retain(|(t, _)| {
+                            !matches!(t, Tool::McpToolset(v) if v.mcp_server_name == mcp.mcp_server_name)
+                        });
+                    } else if let Some(name) = tool_name(&definition) {
+                        if name.is_empty() {
+                            return Err(malformed());
+                        }
+                        entries.retain(|(t, _)| tool_name(t) != Some(name));
+                    }
+                    entries.push((definition, true));
+                }
+                "tool_reference" => {
+                    let name = field("name")?;
+                    let (_, active) = entries
+                        .iter_mut()
+                        .find(|(t, _)| tool_name(t) == Some(name))
+                        .ok_or_else(malformed)?;
+                    *active = enabled;
+                }
+                kind @ ("mcp_tool_reference" | "mcp_toolset_reference") => {
+                    let server = field("server_name")?;
+                    let (set, active) = entries
+                        .iter_mut()
+                        .find_map(|(t, active)| match t {
+                            Tool::McpToolset(set) if set.mcp_server_name == server => {
+                                Some((set, active))
+                            }
+                            _ => None,
+                        })
+                        .ok_or_else(malformed)?;
+                    if kind == "mcp_toolset_reference" {
+                        *active = enabled;
+                    } else {
+                        let name = field("name")?;
+                        set.configs
+                            .get_or_insert_with(HashMap::new)
+                            .entry(name.to_owned())
+                            .or_default()
+                            .enabled = Some(enabled);
+                    }
+                }
+                _ => return Err(malformed()),
+            }
+        }
+    }
+    Ok(catalog.map(|entries| {
+        entries
+            .into_iter()
+            .filter_map(|(tool, enabled)| enabled.then_some(tool))
+            .collect()
+    }))
+}
+
 /// Validate cross-field constraints for Messages API requests.
 fn validate_message_request(req: &CreateMessageRequest) -> Result<(), validator::ValidationError> {
     crate::messages_validation::validate(req)?;
@@ -1818,33 +1920,23 @@ fn validate_message_request(req: &CreateMessageRequest) -> Result<(), validator:
         return Ok(());
     }
 
-    let has_tools = req.tools.as_ref().is_some_and(|tools| !tools.is_empty());
-    // An inline tool definition can supply a tool without a top-level list.
-    // Scan history only if the normal lookup would reject the choice.
-    let inline_tool = |name: Option<&str>| {
-        req.messages.iter().any(|message| {
-            let InputContent::Blocks(blocks) = &message.content else {
-                return false;
-            };
-            blocks.iter().any(|block| {
-                let InputContentBlock::ToolAddition(addition) = block else {
-                    return false;
-                };
-                let Some(tool) = addition.get("tool") else {
-                    return false;
-                };
-                let definition = tool.get("definition").unwrap_or(tool);
-                name.is_none_or(|name| {
-                    definition.get("name").and_then(Value::as_str) == Some(name)
-                        || definition.get("mcp_server_name").is_some()
-                        || definition.get("server_name").is_some()
-                })
-            })
-        })
-    };
+    validate_tool_choice(
+        &req.messages,
+        req.tools.as_deref().unwrap_or_default(),
+        tool_choice,
+    )
+}
+
+fn validate_tool_choice(
+    messages: &[InputMessage],
+    original: &[Tool],
+    tool_choice: &ToolChoice,
+) -> Result<(), validator::ValidationError> {
+    let resolved = resolve_inline_tools(messages, original)?;
+    let tools = resolved.as_deref().unwrap_or(original);
     let requires_tools = !matches!(tool_choice, ToolChoice::None);
 
-    if requires_tools && !has_tools && !inline_tool(None) {
+    if requires_tools && tools.is_empty() {
         return Err(invalid(
             "tool_choice_requires_tools",
             "Invalid value for 'tool_choice': 'tool_choice' is only allowed when 'tools' are specified.",
@@ -1852,12 +1944,7 @@ fn validate_message_request(req: &CreateMessageRequest) -> Result<(), validator:
     }
 
     if let ToolChoice::Tool { name, .. } = tool_choice {
-        let tool_exists = req
-            .tools
-            .as_ref()
-            .is_some_and(|tools| tools.iter().any(|tool| tool.matches_tool_choice_name(name)));
-
-        if !tool_exists && !inline_tool(Some(name)) {
+        if !tools.iter().any(|tool| tool.matches_tool_choice_name(name)) {
             return Err(invalid(
                 "tool_choice_tool_not_found",
                 format!("Invalid value for 'tool_choice': tool '{name}' not found in 'tools'."),
@@ -1966,26 +2053,60 @@ pub enum ClearAt {
     NextUserMessage,
 }
 
-/// A system turn can change effort independently of the request's output format.
-#[serde_with::skip_serializing_none]
-#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
-pub struct MessageOutputConfig {
-    pub effort: Option<String>,
+/// A single input message in a conversation.
+#[derive(Debug, Clone, schemars::JsonSchema)]
+#[schemars(deny_unknown_fields, transform = input_message_schema)]
+pub struct InputMessage {
+    pub role: Role,
+    pub content: InputContent,
+    pub output_config: Option<Box<OutputConfig>>,
+    pub clear_at: Option<ClearAt>,
 }
 
-/// A single input message in a conversation.
-#[serde_with::skip_serializing_none]
-#[derive(Debug, Clone, Serialize, schemars::JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct InputMessage {
-    /// The role of the message sender
-    pub role: Role,
+fn input_message_schema(schema: &mut schemars::Schema) {
+    schema.insert("required".into(), serde_json::json!(["role"]));
+    schema.insert(
+        "oneOf".into(),
+        serde_json::json!([
+            {"properties":{"role":{"const":"system"}}, "anyOf":[
+                {"required":["content"]},
+                {"required":["output_config"], "properties":{"output_config":{
+                    "type":"object","required":["effort"],"properties":{"effort":{"type":"string"}}
+                }}}
+            ]},
+            {"properties":{"role":{"enum":["user","assistant"]}}, "required":["content"],
+             "not":{"anyOf":[{"required":["clear_at"]},{"required":["output_config"]}]}}
+        ]),
+    );
+}
 
-    /// The content of the message
-    pub content: InputContent,
+impl InputMessage {
+    pub fn expired(&self, index: usize, last_user: Option<usize>) -> bool {
+        matches!(self.clear_at, Some(ClearAt::NextUserMessage))
+            && last_user.is_some_and(|last| last > index)
+    }
+}
 
-    pub output_config: Option<Box<MessageOutputConfig>>,
-    pub clear_at: Option<ClearAt>,
+impl Serialize for InputMessage {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let effort_only = self
+            .output_config
+            .as_ref()
+            .is_some_and(|cfg| cfg.effort.is_some())
+            && matches!(&self.content, InputContent::Blocks(blocks) if blocks.is_empty());
+        let mut message = serializer.serialize_map(None)?;
+        message.serialize_entry("role", &self.role)?;
+        if !effort_only {
+            message.serialize_entry("content", &self.content)?;
+        }
+        if let Some(config) = &self.output_config {
+            message.serialize_entry("output_config", config)?;
+        }
+        if let Some(clear_at) = self.clear_at {
+            message.serialize_entry("clear_at", &clear_at)?;
+        }
+        message.end()
+    }
 }
 
 impl<'de> Deserialize<'de> for InputMessage {
@@ -2004,7 +2125,7 @@ impl<'de> Deserialize<'de> for InputMessage {
             role: Role,
             #[serde(default, deserialize_with = "present_content")]
             content: Option<InputContent>,
-            output_config: Option<Box<MessageOutputConfig>>,
+            output_config: Option<Box<OutputConfig>>,
             clear_at: Option<ClearAt>,
         }
 
@@ -3125,12 +3246,8 @@ impl<'de> Deserialize<'de> for ToolUseBlock {
                 let cache_control = seq.next_element()?.ok_or_else(|| {
                     de::Error::invalid_length(3, &"struct ToolUseBlock with 6 elements")
                 })?;
-                let caller = seq.next_element()?.ok_or_else(|| {
-                    de::Error::invalid_length(4, &"struct ToolUseBlock with 6 elements")
-                })?;
-                let toolset_name = seq.next_element()?.ok_or_else(|| {
-                    de::Error::invalid_length(5, &"struct ToolUseBlock with 6 elements")
-                })?;
+                let caller = seq.next_element()?.unwrap_or(None);
+                let toolset_name = seq.next_element()?.unwrap_or(None);
                 Ok(ToolUseBlock {
                     id,
                     name,
@@ -3299,12 +3416,8 @@ impl<'de> Deserialize<'de> for ToolResultBlock {
                 let cache_control = seq.next_element()?.ok_or_else(|| {
                     de::Error::invalid_length(3, &"struct ToolResultBlock with 6 elements")
                 })?;
-                let status = seq.next_element()?.ok_or_else(|| {
-                    de::Error::invalid_length(4, &"struct ToolResultBlock with 6 elements")
-                })?;
-                let toolset_name = seq.next_element()?.ok_or_else(|| {
-                    de::Error::invalid_length(5, &"struct ToolResultBlock with 6 elements")
-                })?;
+                let status = seq.next_element()?.unwrap_or(None);
+                let toolset_name = seq.next_element()?.unwrap_or(None);
                 Ok(ToolResultBlock {
                     tool_use_id,
                     content,
@@ -4054,7 +4167,7 @@ impl ThinkingConfig {
 }
 
 /// How thinking content is returned in API responses: the documented set,
-/// `summarized`, `omitted` and `updates` (the beta value that returns the
+/// `summarized`, `omitted`, `titles` and `updates` (the beta value that returns the
 /// model's progress notes between tool calls). What each value returns from
 /// the gateway is [`ThinkingDisplay::returns_text`]'s to say.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, schemars::JsonSchema)]
@@ -4086,16 +4199,8 @@ impl ThinkingDisplay {
     /// The set as a refusal lists it.
     const EXPECTED: &'static str = "one of `summarized`, `omitted`, `updates`, `titles`";
 
-    /// Whether the thinking blocks of the response carry their text.
-    ///
-    /// `omitted` returns them empty: the block, its `signature` and the
-    /// thinking tokens in `usage` still arrive, the text does not.
-    /// `summarized` and `updates` return the reasoning as the engine wrote
-    /// it, as it arrives: the gateway has no summarizer, and a model served
-    /// through it writes no progress notes apart from its reasoning, so the
-    /// live text is the readable form the one asks for and the update stream
-    /// the other does; returned, the client can send it back, and a template
-    /// that reads the reasoning of the turn's earlier calls then has it.
+    /// Engines return raw reasoning for `summarized` and `updates`. They generate
+    /// no titles, so `titles` and `omitted` keep the signature and usage but hide the text.
     pub fn returns_text(self) -> bool {
         !matches!(self, Self::Omitted | Self::Titles)
     }
@@ -5300,6 +5405,13 @@ fn validate_count_message_tokens_request(
             "thread: count_tokens takes no thread; count the whole conversation, with its system and tools",
         ));
     }
+    if let Some(choice) = &req.tool_choice {
+        validate_tool_choice(
+            &req.messages,
+            req.tools.as_deref().unwrap_or_default(),
+            choice,
+        )?;
+    }
     Ok(())
 }
 
@@ -5797,7 +5909,7 @@ pub struct McpToolDefaultConfig {
 
 /// Per-tool MCP configuration
 #[serde_with::skip_serializing_none]
-#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct McpToolConfig {
     /// Whether this tool is enabled
     pub enabled: Option<bool>,
@@ -6182,7 +6294,7 @@ direct_de!(
         fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<Self::Value, A::Error> { Derive::deserialize(SeqAccessDeserializer::new(seq)) }
         fn visit_map<A: de::MapAccess<'de>>(self, mut m: A) -> Result<Self::Value, A::Error> {
             use crate::kind_read::{Checked, Held, Hold, KEY as Key}; use ToolSearchToolResultContent as C;
-            none_seed!(OptCc -> Option<CacheControl>, Some(None), { fn visit_seq<A: SeqAccess<'de>>(self, mut s: A) -> Result<Self::Value, A::Error> { let ok = match s.next_element_seed(Hold)? { Some(Held::U64(0)) => true, Some(Held::Str(st)) => st == "ephemeral", _ => false }; let extra = s.next_element_seed(Checked)?.is_some(); if extra { while s.next_element_seed(Checked)?.is_some() {} } Ok((ok && !extra).then_some(Some(CacheControl::Ephemeral { ttl: None }))) } fn visit_map<A: de::MapAccess<'de>>(self, mut m: A) -> Result<Self::Value, A::Error> { let (mut ok, mut seen, mut seen_ttl, mut ttl) = (false, false, false, None); while let Some(k) = m.next_key_seed(Key)? { if k == "type" { if seen { m.next_value::<de::IgnoredAny>()?; ok = false; } else { seen = true; let v = m.next_value_seed(Hold)?; ok = matches!(&v, Held::U64(0)) || matches!(&v, Held::Str(st) if st == "ephemeral"); } } else if k == "ttl" { if seen_ttl { m.next_value::<de::IgnoredAny>()?; ok = false; } else { seen_ttl = true; match m.next_value_seed(Hold)? { Held::Null => ttl = None, Held::Str(st) if st == "5m" => ttl = Some(CacheTtl::FiveMinutes), Held::Str(st) if st == "1h" => ttl = Some(CacheTtl::OneHour), _ => ok = false } } } else { m.next_value::<de::IgnoredAny>()?; } } Ok(ok.then_some(Some(CacheControl::Ephemeral { ttl }))) } });
+            none_seed!(OptCc -> Option<CacheControl>, Some(None), { fn visit_seq<A: SeqAccess<'de>>(self, mut s: A) -> Result<Self::Value, A::Error> { let ok = match s.next_element_seed(Hold)? { Some(Held::U64(0)) => true, Some(Held::Str(st)) => st == "ephemeral", _ => false }; let extra = s.next_element_seed(Checked)?.is_some(); if extra { while s.next_element_seed(Checked)?.is_some() {} } Ok((ok && !extra).then_some(Some(CacheControl::Ephemeral { ttl: None }))) } fn visit_map<A: de::MapAccess<'de>>(self, mut m: A) -> Result<Self::Value, A::Error> { let (mut ok, mut seen, mut seen_ttl, mut ttl) = (true, false, false, None); while let Some(k) = m.next_key_seed(Key)? { if k == "type" { if seen { m.next_value::<de::IgnoredAny>()?; ok = false; } else { seen = true; let v = m.next_value_seed(Hold)?; ok &= matches!(&v, Held::U64(0)) || matches!(&v, Held::Str(st) if st == "ephemeral"); } } else if k == "ttl" { if seen_ttl { m.next_value::<de::IgnoredAny>()?; ok = false; } else { seen_ttl = true; match m.next_value_seed(Hold)? { Held::Null => ttl = None, Held::Str(st) if st == "5m" => ttl = Some(CacheTtl::FiveMinutes), Held::Str(st) if st == "1h" => ttl = Some(CacheTtl::OneHour), _ => ok = false } } } else { m.next_value::<de::IgnoredAny>()?; } } Ok((ok && seen).then_some(Some(CacheControl::Ephemeral { ttl }))) } });
             none_seed!(OptRef -> ToolReferenceBlock, None, { fn visit_seq<A: SeqAccess<'de>>(self, mut s: A) -> Result<Self::Value, A::Error> { let drain = |s: &mut A| -> Result<Option<ToolReferenceBlock>, A::Error> { while s.next_element_seed(Checked)?.is_some() {} Ok(None) }; let (Some(Held::Str(bt)), Some(Held::Str(tn))) = (s.next_element_seed(Hold)?, s.next_element_seed(Hold)?) else { return drain(&mut s); }; let description = match s.next_element_seed(Hold)? { Some(Held::Null) => None, Some(Held::Str(v)) => Some(v.into_owned()), _ => return drain(&mut s) }; let Some(Some(cache_control)) = s.next_element_seed(OptCc)? else { return drain(&mut s); }; if s.next_element_seed(Checked)?.is_some() { return drain(&mut s); } Ok(Some(ToolReferenceBlock { block_type: bt.into_owned(), tool_name: tn.into_owned(), description, cache_control })) } fn visit_map<A: de::MapAccess<'de>>(self, mut m: A) -> Result<Self::Value, A::Error> { let (mut bt, mut tn, mut desc, mut cc) = (None, None, None, None); while let Some(k) = m.next_key_seed(Key)? { match k.as_ref() { "type" => direct_de!(@hold m, bt), "tool_name" => direct_de!(@hold m, tn), "description" => direct_de!(@hold m, desc), "cache_control" => if cc.is_some() { m.next_value::<de::IgnoredAny>()?; cc = Some(None); } else { cc = Some(m.next_value_seed(OptCc)?); }, _ => { m.next_value::<de::IgnoredAny>()?; } } } let (Some(Some(Held::Str(bt))), Some(Some(Held::Str(tn)))) = (bt, tn) else { return Ok(None); }; let description = match desc { None | Some(Some(Held::Null)) => None, Some(Some(Held::Str(v))) => Some(v.into_owned()), _ => return Ok(None) }; let cache_control = match cc { None => None, Some(Some(v)) => v, Some(None) => return Ok(None) }; Ok(Some(ToolReferenceBlock { block_type: bt.into_owned(), tool_name: tn.into_owned(), description, cache_control })) } });
             none_seed!(MaybeRefs -> Vec<ToolReferenceBlock>, None, { fn visit_map<A: de::MapAccess<'de>>(self, m: A) -> Result<Self::Value, A::Error> { Checked.visit_map(m).map(|()| None) } fn visit_seq<A: SeqAccess<'de>>(self, mut s: A) -> Result<Self::Value, A::Error> { let mut items = Vec::with_capacity(s.size_hint().unwrap_or(0).min(1024 * 1024 / size_of::<ToolReferenceBlock>().max(1))); while let Some(item) = s.next_element_seed(OptRef)? { let Some(b) = item else { while s.next_element_seed(Checked)?.is_some() {} return Ok(None); }; if items.is_empty() { items.reserve_exact(1); } items.push(b); } items.shrink_to_fit(); Ok(Some(items)) } });
             let (mut kind, mut refs, mut code, mut msg) = (None, None::<Option<Vec<ToolReferenceBlock>>>, None, None); while let Some(k) = m.next_key_seed(Key)? { match k.as_ref() { "type" if kind.is_none() => kind = Some(m.next_value()?), "type" => return Err(de::Error::duplicate_field("type")), "tool_references" => if refs.is_some() { m.next_value::<de::IgnoredAny>()?; refs = Some(None); } else { refs = Some(m.next_value_seed(MaybeRefs)?); }, "error_code" => direct_de!(@hold m, code), "error_message" => direct_de!(@hold m, msg), _ => { m.next_value::<de::IgnoredAny>()?; } } }

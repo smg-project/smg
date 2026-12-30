@@ -679,6 +679,11 @@ impl GrpcRouter {
         let model_id_cloned = canonical.as_deref().unwrap_or(model_id).to_owned();
         // The handler's `Arc` is the only handle here, so this borrows the request in place.
         let canonical_body = Arc::make_mut(&mut body);
+        message_utils::apply_inline_settings(
+            &mut canonical_body.messages,
+            &mut canonical_body.output_config,
+            &mut canonical_body.tools,
+        )?;
         let local = canonical_body.max_tokens == 0;
         let messages = &canonical_body.messages;
         if let Err(refusal) = Self::settle_messages_effort(
@@ -722,6 +727,11 @@ impl GrpcRouter {
         let canonical = self.worker_registry.resolve_model_alias(model_id);
         let canonical = canonical.as_deref();
         canonical.unwrap_or(model_id).clone_into(&mut body.model);
+        message_utils::apply_inline_settings(
+            &mut body.messages,
+            &mut body.output_config,
+            &mut body.tools,
+        )?;
         Self::settle_messages_effort(&mut body.output_config, model_id, canonical, || {
             self.check_local_messages_scope(tenant_meta, &body.model)
         })?;

@@ -2609,3 +2609,93 @@ fn messages_thinking_repair_keeps_other_native_renderers_unchanged() {
         rendered.text
     );
 }
+
+#[test]
+fn inline_settings_apply_before_prompt_rendering() {
+    let mut request:CreateMessageRequest = serde_json::from_value(json!({
+        "model":"m","max_tokens":64,"output_config":{"effort":"low"},
+        "messages":[
+            {"role":"user","content":"old"},
+            {"role":"system","clear_at":"next_user_message","content":"temporary","output_config":{"effort":"high"}},
+            {"role":"user","content":"new"},
+            {"role":"system","output_config":{"effort":"max"}},
+            {"role":"system","content":[{"type":"tool_addition","tool":{"type":"tool_definition","definition":{"name":"lookup","input_schema":{"type":"object"}}}}]}
+        ],
+        "tool_choice":{"type":"tool","name":"lookup"}
+    })).unwrap();
+    let mut count: CountMessageTokensRequest =
+        serde_json::from_value(serde_json::to_value(&request).unwrap()).unwrap();
+    apply_inline_settings(
+        &mut request.messages,
+        &mut request.output_config,
+        &mut request.tools,
+    )
+    .unwrap();
+    apply_inline_settings(
+        &mut count.messages,
+        &mut count.output_config,
+        &mut count.tools,
+    )
+    .unwrap();
+    assert_eq!(request.reasoning_effort(), Some("max"));
+    assert_eq!(
+        count.output_config.as_ref().unwrap().effort.as_deref(),
+        Some("max")
+    );
+    assert_eq!(request.messages.len(), 2);
+    assert_eq!(
+        serde_json::to_value(&request.messages).unwrap(),
+        serde_json::to_value(&count.messages).unwrap()
+    );
+    assert_eq!(request.chat_tools().len(), 1);
+    assert_eq!(
+        serde_json::to_value(request.chat_tools()).unwrap(),
+        serde_json::to_value(count.chat_tools()).unwrap()
+    );
+}
+
+#[test]
+fn provider_blocks_are_named_and_running_results_are_marked() {
+    for (kind, block) in [
+        (
+            "compaction",
+            json!({"type":"compaction","content":"summary"}),
+        ),
+        ("fallback", json!({"type":"fallback","from":{},"to":{}})),
+        (
+            "mcp_tool_listing",
+            json!({"type":"mcp_tool_listing","tools":[]}),
+        ),
+        (
+            "advisor_tool_result",
+            json!({"type":"advisor_tool_result","tool_use_id":"t","content":{}}),
+        ),
+        (
+            "browser_state",
+            json!({"type":"tool_result","tool_use_id":"t","content":[{"type":"browser_state","tabs":[]}]}),
+        ),
+    ] {
+        let messages: Vec<InputMessage> =
+            serde_json::from_value(json!([{"role":"user","content":[block]}])).unwrap();
+        let error = process_message_content_format(
+            &messages,
+            ChatTemplateContentFormat::String,
+            None,
+            MediaPartOrder::MediaFirst,
+        )
+        .unwrap_err();
+        assert!(
+            error.is_refusal() && error.to_string().contains(kind),
+            "{error}"
+        );
+    }
+    let messages:Vec<InputMessage> = serde_json::from_value(json!([{"role":"user","content":[{"type":"tool_result","tool_use_id":"t","status":"running","content":"partial"}]}])).unwrap();
+    let rendered = process_message_content_format(
+        &messages,
+        ChatTemplateContentFormat::String,
+        None,
+        MediaPartOrder::MediaFirst,
+    )
+    .unwrap();
+    assert_eq!(rendered[0]["content"], "[tool status: running]\npartial");
+}

@@ -177,6 +177,25 @@ pub(crate) fn inject_mcp_tools_into_request(
     }
 }
 
+pub(crate) fn has_foreign_toolsets(request: &CreateMessageRequest) -> bool {
+    request
+        .tools
+        .iter()
+        .flatten()
+        .any(|tool| matches!(tool, Tool::BuiltinToolset(_)))
+        || request.messages.iter().any(|message| {
+            let InputContent::Blocks(blocks) = &message.content else {
+                return false;
+            };
+            blocks.iter().any(|block| {
+                matches!(
+                    block,
+                    InputContentBlock::ToolAddition(_) | InputContentBlock::ToolRemoval(_)
+                )
+            })
+        })
+}
+
 /// Rewrites replayed mcp_tool_use/mcp_tool_result blocks into plain tool_use/tool_result pairs: the
 /// upstream runs no MCP and refuses a result inside an assistant turn.
 fn plain_tool_pairs(messages: &mut Vec<InputMessage>) {
@@ -187,6 +206,11 @@ fn plain_tool_pairs(messages: &mut Vec<InputMessage>) {
     for message in messages.drain(..) {
         match message.content {
             InputContent::Blocks(blocks) if blocks.iter().any(is_mcp_block) => {
+                let mut blocks = blocks;
+                blocks.retain(|block| !matches!(block, InputContentBlock::McpToolListing(_)));
+                if blocks.is_empty() {
+                    continue;
+                }
                 if matches!(message.role, Role::Assistant) {
                     split_assistant_turn(blocks, &mut plain);
                 } else {
@@ -214,7 +238,9 @@ fn plain_tool_pairs(messages: &mut Vec<InputMessage>) {
 fn is_mcp_block(block: &InputContentBlock) -> bool {
     matches!(
         block,
-        InputContentBlock::McpToolUse(_) | InputContentBlock::McpToolResult(_)
+        InputContentBlock::McpToolUse(_)
+            | InputContentBlock::McpToolResult(_)
+            | InputContentBlock::McpToolListing(_)
     )
 }
 

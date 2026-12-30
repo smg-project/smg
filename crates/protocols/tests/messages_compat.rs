@@ -52,7 +52,12 @@ fn inline_system_effort_is_independent_of_request_effort() {
     body["messages"][1] = json!({"role": "system", "output_config": {"effort": "max"}});
     let written = round_trip(&body);
     assert!(written.get("output_config").is_none());
-    assert_eq!(written["messages"][1]["content"], json!([]));
+    assert!(written["messages"][1].get("content").is_none());
+    body["messages"][1]["output_config"] = json!({"effort":2, "beta_option":true});
+    assert_eq!(
+        round_trip(&body)["messages"][1]["output_config"],
+        json!({"effort":"2","beta_option":true})
+    );
     assert_eq!(written["messages"][1]["output_config"]["effort"], "max");
     for bad in [
         json!({"role": "system", "output_config": {}}),
@@ -175,6 +180,17 @@ fn running_tool_results_can_continue_until_completion() {
         ]
     });
     assert_eq!(round_trip(&body)["messages"], body["messages"]);
+    for status in ["running", "completed"] {
+        let mut repeated = body.clone();
+        repeated["messages"][2]["content"]
+            .as_array_mut()
+            .expect("array")
+            .push(
+                json!({"type":"tool_result","tool_use_id":"t","status":status,"content":"again"}),
+            );
+        let request: CreateMessageRequest = serde_json::from_value(repeated).expect("request");
+        assert!(request.validate().is_err());
+    }
     for status in ["completed", "failed"] {
         body["messages"][2]["content"][0]["status"] = json!(status);
         let request: CreateMessageRequest =
@@ -203,6 +219,36 @@ fn inline_tool_choice_uses_the_declared_definition() {
             }
         ]
     });
+    assert_eq!(round_trip(&body)["messages"], body["messages"]);
+    for tool in [
+        Value::Null,
+        json!({"server_name":null}),
+        json!({"type":"tool_definition","definition":{"name":"lookup"}}),
+    ] {
+        let mut bad = body.clone();
+        bad["messages"][1]["content"][0]["tool"] = tool;
+        let request: CreateMessageRequest = serde_json::from_value(bad).expect("request");
+        assert!(request.validate().is_err());
+    }
+    let mut expired = body.clone();
+    expired["messages"][1]["clear_at"] = json!("next_user_message");
+    expired["messages"]
+        .as_array_mut()
+        .expect("array")
+        .push(json!({"role":"user","content":"again"}));
+    let request: CreateMessageRequest = serde_json::from_value(expired).expect("request");
+    assert!(request.validate().is_err());
+    let reference = json!({"type":"tool_reference","name":"lookup"});
+    body["messages"][1]["content"]
+        .as_array_mut()
+        .expect("array")
+        .push(json!({"type":"tool_removal","tool":reference}));
+    let request: CreateMessageRequest = serde_json::from_value(body.clone()).expect("request");
+    assert!(request.validate().is_err());
+    body["messages"][1]["content"]
+        .as_array_mut()
+        .expect("array")
+        .push(json!({"type":"tool_addition","tool":reference}));
     assert_eq!(round_trip(&body)["messages"], body["messages"]);
     body["tool_choice"]["name"] = json!("missing");
     let request: CreateMessageRequest = serde_json::from_value(body).expect("deserialize request");
@@ -278,4 +324,48 @@ fn enabled_thinking_allows_optional_budget_tokens() {
     });
     let written = round_trip(&body);
     assert_eq!(written["thinking"], body["thinking"]);
+}
+
+#[test]
+fn older_positional_tools_and_effort_only_schema() {
+    use openai_protocol::messages::{InputMessage, ToolResultBlock, ToolUseBlock};
+    let call: ToolUseBlock = serde_json::from_str(r#"["t","fn",null,null]"#).expect("old tool use");
+    let result: ToolResultBlock =
+        serde_json::from_str(r#"["t","ok",false,null]"#).expect("old tool result");
+    assert!(call.caller.is_none() && call.toolset_name.is_none());
+    assert!(result.status.is_none() && result.toolset_name.is_none());
+    let schema = serde_json::to_value(schemars::schema_for!(InputMessage)).expect("schema");
+    assert_eq!(schema["required"], json!(["role"]));
+    assert_eq!(
+        schema["oneOf"][0]["anyOf"][1]["properties"]["output_config"]["required"],
+        json!(["effort"])
+    );
+    assert_eq!(schema["oneOf"][1]["required"], json!(["content"]));
+}
+
+#[test]
+fn reference_cache_ttl_is_independent_of_key_order() {
+    use openai_protocol::messages::{CacheControl, InputContentBlock};
+    for cache in [
+        r#"{"ttl":"2h","type":"ephemeral"}"#,
+        r#"{"type":"ephemeral","ttl":"2h"}"#,
+        r#"{"ttl":"5m","ttl":"1h","type":"ephemeral"}"#,
+        r#"{"ttl":"1h","type":"ephemeral"}"#,
+        r#"{"type":"ephemeral","ttl":"1h"}"#,
+    ] {
+        let raw = r#"{"type":"tool_search_tool_result","tool_use_id":"t","content":{"type":"tool_search_tool_search_result","tool_references":[{"type":"tool_reference","tool_name":"f","cache_control":CACHE}]}}"#.replace("CACHE",cache);
+        let direct = serde_json::from_str::<InputContentBlock>(&raw);
+        assert_eq!(
+            direct.is_ok(),
+            serde_json::from_str::<CacheControl>(cache).is_ok(),
+            "{cache}"
+        );
+        if let Ok(block) = direct {
+            assert_eq!(
+                serde_json::to_value(block).expect("write block")["content"]["tool_references"][0]
+                    ["cache_control"]["ttl"],
+                "1h"
+            );
+        }
+    }
 }
