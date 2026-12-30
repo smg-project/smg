@@ -983,23 +983,40 @@ async fn a_late_failure_on_a_retired_http_transport_does_not_cool_the_replacemen
     pass(COOLDOWN).await;
     assert_eq!(reads(&same), [true; 3]);
 
-    // InferencePool policy guards: metadata-only rebuild (`carrying`) preserves the guard and
-    // adopts the slot so an in-flight failure cools the rebuilt worker; rotated or distinct guards
-    // get a fresh slot.
+    // InferencePool policy guards: metadata-only rebuild (`carrying`) preserves a live guard and
+    // initialized client and adopts the slot so an in-flight failure cools the rebuilt worker;
+    // rotated or distinct guards get a fresh slot.
+    use std::collections::{HashMap, HashSet};
+
     use crate::{
-        connection::backend_tls::{PoolBackendTlsRegistry, PoolTlsPolicyGuard},
+        connection::backend_tls::{
+            BackendTlsPolicyConfig, PoolBackendTlsRegistry, PoolTlsPolicyGuard,
+        },
         inference_pool::InferencePoolKey,
     };
     let reg_a = Arc::new(PoolBackendTlsRegistry::new());
     let reg_b = Arc::new(PoolBackendTlsRegistry::new());
     let pool_a = InferencePoolKey::new("ml", "pool-a").expect("pool a");
     let pool_b = InferencePoolKey::new("ml", "pool-b").expect("pool b");
-    let digest_a = [1u8; 32];
+    let policy_a = Arc::new(BackendTlsPolicyConfig {
+        ca_certificates: Vec::new(),
+        use_well_known_roots: true,
+        sni_hostname: Some("pool-a.internal".to_owned()),
+        subject_alt_names: Vec::new(),
+        client_identity: None,
+    });
+    let digest_a = policy_a.digest();
     let digest_b = [2u8; 32];
-    let guarded = |guard: Option<PoolTlsPolicyGuard>| {
+    reg_a.replace_snapshot(HashMap::from([(pool_a.clone(), policy_a)]), HashSet::new());
+
+    let ready_client = Arc::new(http_client_builder().build().expect("ready client"));
+    let guarded = |guard: Option<PoolTlsPolicyGuard>, client: Option<Arc<reqwest::Client>>| {
         let mut b = BasicWorkerBuilder::new(URL)
             .connection_mode(ConnectionMode::Http)
             .health_config(no_health_check());
+        if let Some(c) = client {
+            b = b.http_client(c);
+        }
         if let Some(g) = guard {
             b = b.http_client_policy_guard(g);
         }
@@ -1007,16 +1024,37 @@ async fn a_late_failure_on_a_retired_http_transport_does_not_cool_the_replacemen
         w.set_status(WorkerStatus::Ready);
         Arc::new(w) as Arc<dyn Worker>
     };
-    let ip_old = guarded(Some(PoolTlsPolicyGuard::new(
-        Arc::clone(&reg_a),
-        pool_a.clone(),
-        digest_a,
-    )));
+    let ip_old = guarded(
+        Some(PoolTlsPolicyGuard::new(
+            Arc::clone(&reg_a),
+            pool_a.clone(),
+            digest_a,
+        )),
+        Some(Arc::clone(&ready_client)),
+    );
+    assert!(
+        ip_old
+            .as_any()
+            .downcast_ref::<BasicWorker>()
+            .expect("basic")
+            .http_client_policy_guard()
+            .expect("guard")
+            .is_current(),
+        "seeded policy guard must be current"
+    );
     let ip_patched = BasicWorkerBuilder::carrying(&ip_old)
         .label("refresh", "1")
         .build();
     ip_patched.set_status(WorkerStatus::Ready);
+    assert!(ip_patched
+        .http_client_policy_guard()
+        .expect("carried guard")
+        .is_current());
     let ip_patched = replaced(&ip_old, Arc::new(ip_patched) as Arc<dyn Worker>);
+    assert!(
+        Arc::ptr_eq(&ip_old.http_client(), &ip_patched.http_client()),
+        "carrying must preserve the initialized InferencePool client"
+    );
     assert!(
         shares_slot(&ip_patched, &ip_old),
         "InferencePool metadata PATCH adopts slot"
@@ -1064,12 +1102,18 @@ async fn a_late_failure_on_a_retired_http_transport_does_not_cool_the_replacemen
         ),
         ("guard dropped", None),
     ] {
-        let before = guarded(Some(PoolTlsPolicyGuard::new(
-            Arc::clone(&reg_a),
-            pool_a.clone(),
-            digest_a,
-        )));
-        let after = replaced(&before, guarded(next_guard));
+        let before = guarded(
+            Some(PoolTlsPolicyGuard::new(
+                Arc::clone(&reg_a),
+                pool_a.clone(),
+                digest_a,
+            )),
+            Some(Arc::clone(&ready_client)),
+        );
+        let after = replaced(
+            &before,
+            guarded(next_guard, Some(Arc::clone(&ready_client))),
+        );
         assert!(!shares_slot(&after, &before), "{name}: fresh slot");
         fail(&before);
         assert_eq!(reads(&after), [true; 3], "{name}: late failure ignored");
