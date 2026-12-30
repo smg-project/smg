@@ -495,8 +495,13 @@ pub fn resolve_model_id<'a>(
 /// Upper bound on `LABEL_0..LABEL_{n-1}` entries synthesized from a `num_labels` label.
 pub const MAX_SYNTHETIC_CLASS_LABELS: u32 = 4_096;
 
-fn synthetic_label_cap(cards: usize) -> u32 {
-    u32::try_from(cards).map_or(0, |count| MAX_SYNTHETIC_CLASS_LABELS / count.max(1))
+// Bits for `warn_once`: 1 = window labels, 2 = id2label_json, 4 = num_labels.
+fn warn_once<'a>(warn: Option<&mut (&'a str, u8)>, bit: u8) -> Option<&'a str> {
+    let (worker, seen) = warn?;
+    (*seen & bit == 0).then(|| {
+        *seen |= bit;
+        *worker
+    })
 }
 
 /// The card a worker is registered with: the spec's card for `model_id` completed from the labels,
@@ -508,9 +513,8 @@ pub fn build_model_card(
     model_aliases: &HashMap<String, String>,
 ) -> ModelCard {
     let name = config.redacted_url();
-    let own = config.models.find(model_id);
-    let cap = MAX_SYNTHETIC_CLASS_LABELS;
-    build_model_card_inner(own, model_id, labels, model_aliases, Some(&name), cap)
+    let (own, mut warn) = (config.models.find(model_id), (name.as_str(), 0));
+    build_model_card_inner(own, model_id, labels, model_aliases, Some(&mut warn), 1)
 }
 
 /// As [`build_model_card`], without logging skipped labels.
@@ -521,8 +525,7 @@ pub fn build_model_card_quiet(
     model_aliases: &HashMap<String, String>,
 ) -> ModelCard {
     let own = config.models.find(model_id);
-    let cap = MAX_SYNTHETIC_CLASS_LABELS;
-    build_model_card_inner(own, model_id, labels, model_aliases, None, cap)
+    build_model_card_inner(own, model_id, labels, model_aliases, None, 1)
 }
 
 fn build_worker_models(
@@ -533,32 +536,26 @@ fn build_worker_models(
 ) -> (crate::worker::WorkerModels, Vec<ExplicitCardFields>) {
     let name = config.redacted_url();
     let cards = config.models.all();
-    let matched = cards.iter().position(|c| c.id == model_id).or_else(|| {
-        cards
-            .iter()
-            .position(|c| c.aliases.iter().any(|a| a == model_id))
-    });
+    let matched = cards
+        .iter()
+        .position(|c| c.id == model_id)
+        .or_else(|| cards.iter().position(|c| c.matches(model_id)));
     let primary = matched.map(|i| &cards[i]);
     let rest = cards
         .iter()
         .enumerate()
         .skip(1)
-        .filter(|&(i, _)| Some(i) != matched)
-        .map(|(_, c)| c);
-    let cap = synthetic_label_cap(1 + rest.clone().count());
-    // Every card reads the same labels: warn of a skipped one once, for the primary.
-    let (models, explicit): (Vec<_>, Vec<_>) =
-        std::iter::once((primary, model_id, Some(name.as_str())))
-            .chain(rest.map(|c| (Some(c), c.id.as_str(), None)))
-            .map(|(own, id, w)| {
-                let card = build_model_card_inner(own, id, labels, model_aliases, w, cap);
-                let fields = own.map_or(
-                    ExplicitCardFields::empty(),
-                    ExplicitCardFields::from_operator_card,
-                );
-                (card, fields)
-            })
-            .unzip();
+        .filter(|&(i, _)| Some(i) != matched);
+    use ExplicitCardFields as F;
+    let (count, mut warn) = (1 + rest.clone().count(), (name.as_str(), 0));
+    let (models, explicit): (Vec<_>, Vec<_>) = std::iter::once((primary, model_id))
+        .chain(rest.map(|(_, c)| (Some(c), c.id.as_str())))
+        .map(|(own, id)| {
+            let w = Some(&mut warn);
+            let card = build_model_card_inner(own, id, labels, model_aliases, w, count);
+            (card, own.map_or(F::empty(), F::from_operator_card))
+        })
+        .unzip();
     (models.into(), explicit)
 }
 
@@ -567,10 +564,10 @@ fn build_model_card_inner(
     model_id: &str,
     labels: &HashMap<String, String>,
     model_aliases: &HashMap<String, String>,
-    worker: Option<&str>,
-    cap: u32,
+    warn: Option<&mut (&str, u8)>,
+    cards: usize,
 ) -> ModelCard {
-    let mut card = card_from_labels(operator_card, model_id, labels, worker, cap);
+    let mut card = card_from_labels(operator_card, model_id, labels, warn, cards);
 
     // Attach each new alias once. The map names an alias once, so only the card's own
     // aliases (searched here) can repeat one.
@@ -594,8 +591,8 @@ pub fn model_card_for_labels(
     labels_before: &HashMap<String, String>,
     labels_now: &HashMap<String, String>,
 ) -> (ModelCard, Vec<&'static str>) {
-    let (empty, cap) = (ExplicitCardFields::empty(), MAX_SYNTHETIC_CLASS_LABELS);
-    card_for_labels(card, labels_before, labels_now, empty, cap)
+    let empty = ExplicitCardFields::empty();
+    card_for_labels(card, labels_before, labels_now, empty, 1)
 }
 
 fn card_for_labels(
@@ -603,11 +600,11 @@ fn card_for_labels(
     labels_before: &HashMap<String, String>,
     labels_now: &HashMap<String, String>,
     explicit: ExplicitCardFields,
-    cap: u32,
+    cards: usize,
 ) -> (ModelCard, Vec<&'static str>) {
     use ExplicitCardFields as F;
-    let before = card_from_labels(None, &card.id, labels_before, None, cap);
-    let now = card_from_labels(None, &card.id, labels_now, None, cap);
+    let before = card_from_labels(None, &card.id, labels_before, None, cards);
+    let now = card_from_labels(None, &card.id, labels_now, None, cards);
     let mut next = card.clone();
     let mut changed = Vec::new();
     if explicit.contains(F::MODEL_TYPE) {
@@ -672,24 +669,22 @@ fn card_for_labels(
     (next, changed)
 }
 
-/// As [`model_card_for_labels`], keeping fields registration took from the operator's card.
+/// As [`model_card_for_labels`], keeping fields from the operator's card at `index`.
 pub fn card_for_worker_labels(
     worker: &dyn Worker,
+    index: usize,
     card: &ModelCard,
     before: &HashMap<String, String>,
     now: &HashMap<String, String>,
 ) -> (ModelCard, Vec<&'static str>) {
     let cards = worker.metadata().spec.models.all();
-    let cap = synthetic_label_cap(cards.len());
     let explicit = worker
         .as_any()
         .downcast_ref::<BasicWorker>()
-        .and_then(|w| {
-            let index = cards.iter().position(|own| own.id == card.id)?;
-            w.explicit_card_fields.get(index).copied()
-        })
+        .filter(|_| cards.get(index).is_some_and(|own| own.id == card.id))
+        .and_then(|w| w.explicit_card_fields.get(index).copied())
         .unwrap_or_else(ExplicitCardFields::empty);
-    card_for_labels(card, before, now, explicit, cap)
+    card_for_labels(card, before, now, explicit, cards.len())
 }
 
 fn has_vision_label(labels: &HashMap<String, String>) -> bool {
@@ -723,8 +718,8 @@ fn card_from_labels(
     operator_card: Option<&ModelCard>,
     model_id: &str,
     labels: &HashMap<String, String>,
-    worker: Option<&str>,
-    synthetic_label_cap: u32,
+    mut warn: Option<&mut (&str, u8)>,
+    cards: usize,
 ) -> ModelCard {
     let user_provided = operator_card.is_some();
     let mut card = operator_card
@@ -749,8 +744,10 @@ fn card_from_labels(
     } else if card.num_labels > 0 {
         if let Some(id2label) = compatible_id2label(labels, card.num_labels) {
             card.id2label = id2label;
-        } else if let Some(worker) =
-            worker.filter(|_| labels.get("id2label_json").is_some_and(|s| !s.is_empty()))
+        } else if let Some(worker) = labels
+            .get("id2label_json")
+            .filter(|s| !s.is_empty())
+            .and_then(|_| warn_once(warn.as_deref_mut(), 2))
         {
             warn!(
                 %worker,
@@ -758,12 +755,12 @@ fn card_from_labels(
                 "skipped an id2label_json label that does not name classes 0..num_labels"
             );
         }
-    } else if let Some(id2label) = class_labels(labels, worker, synthetic_label_cap) {
+    } else if let Some(id2label) = class_labels(labels, warn.as_deref_mut(), cards) {
         card = card.with_id2label(id2label);
     }
 
     if card.context_length.is_none() {
-        card.context_length = first_count(labels, &CONTEXT_WINDOW_LABELS, worker);
+        card.context_length = first_count(labels, &CONTEXT_WINDOW_LABELS, warn_once(warn, 1));
     }
 
     if card.tokenizer_path.is_none() {
@@ -799,24 +796,31 @@ fn card_from_labels(
 
 fn class_labels(
     labels: &HashMap<String, String>,
-    worker: Option<&str>,
-    synthetic_label_cap: u32,
+    mut warn: Option<&mut (&str, u8)>,
+    cards: usize,
 ) -> Option<HashMap<u32, String>> {
     if let Some(json) = labels.get("id2label_json").filter(|s| !s.is_empty()) {
         if let Some(id2label) = parse_id2label_json(json) {
             return Some(id2label);
         }
-        warn_skipped_class_label(worker, "id2label_json", json);
+        warn_skipped_class_label(warn_once(warn.as_deref_mut(), 2), "id2label_json", json);
     }
     let raw = labels.get("num_labels").filter(|s| !s.is_empty())?;
     if let Some(n) = raw
         .parse::<u32>()
         .ok()
-        .filter(|&n| n > 0 && n <= synthetic_label_cap)
+        .filter(|&n| n > 0 && n <= MAX_SYNTHETIC_CLASS_LABELS)
     {
-        return Some((0..n).map(|i| (i, format!("LABEL_{i}"))).collect());
+        if u64::from(n).saturating_mul(cards.max(1) as u64) <= u64::from(MAX_SYNTHETIC_CLASS_LABELS)
+        {
+            return Some((0..n).map(|i| (i, format!("LABEL_{i}"))).collect());
+        }
+        if let Some(worker) = warn_once(warn, 4) {
+            warn!(%worker, num_labels = n, cards, "num_labels exceeds worker synthetic class-label budget; leaving classes unnamed");
+        }
+        return None;
     }
-    warn_skipped_class_label(worker, "num_labels", raw);
+    warn_skipped_class_label(warn_once(warn, 4), "num_labels", raw);
     None
 }
 

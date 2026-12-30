@@ -2504,20 +2504,87 @@ async fn a_label_refresh_updates_every_card_of_a_multi_model_worker_while_keepin
         .register(Arc::clone(&worker))
         .unwrap();
 
-    for (window, parser, expected_b_window, expected_a_parser) in [
-        ("8192", "steptml", 8192, "steptml"),
-        ("16384", "json", 16384, "json"),
-    ] {
-        let current = app_ctx.worker_registry.get_by_url(url).unwrap();
-        let fresh = labels_of(&[("context_length", window), ("tool_parser", parser)]);
-        let mut refresh = make_refresh_context(Arc::clone(&app_ctx), current, fresh);
-        step_succeeds(UpdateWorkerPropertiesStep.execute(&mut refresh).await);
-        let rebuilt = app_ctx.worker_registry.get_by_url(url).unwrap();
-        let cards = rebuilt.models();
-        assert_eq!(cards.len(), 2);
-        assert_eq!(cards[0].context_length, Some(4096));
-        assert_eq!(cards[0].tool_parser.as_deref(), Some(expected_a_parser));
-        assert_eq!(cards[1].context_length, Some(expected_b_window));
-        assert_eq!(cards[1].tool_parser.as_deref(), Some("qwen3"));
-    }
+    // Rebuild on an unrelated label first so the next refresh proves explicit fields survived.
+    let unrelated = labels_of(&[
+        ("context_length", "4096"),
+        ("tool_parser", "qwen3"),
+        ("tier", "warm"),
+    ]);
+    let mut refresh = make_refresh_context(Arc::clone(&app_ctx), worker, unrelated);
+    step_succeeds(UpdateWorkerPropertiesStep.execute(&mut refresh).await);
+    let rebuilt = app_ctx.worker_registry.get_by_url(url).unwrap();
+    assert_eq!(
+        rebuilt
+            .metadata()
+            .spec
+            .labels
+            .get("tier")
+            .map(String::as_str),
+        Some("warm")
+    );
+
+    let fresh = labels_of(&[
+        ("context_length", "8192"),
+        ("tool_parser", "steptml"),
+        ("tier", "warm"),
+    ]);
+    let mut refresh = make_refresh_context(Arc::clone(&app_ctx), rebuilt, fresh);
+    step_succeeds(UpdateWorkerPropertiesStep.execute(&mut refresh).await);
+    let rebuilt = app_ctx.worker_registry.get_by_url(url).unwrap();
+    let cards = rebuilt.models();
+    assert_eq!(cards.len(), 2);
+    assert_eq!(cards[0].context_length, Some(4096));
+    assert_eq!(cards[0].tool_parser.as_deref(), Some("steptml"));
+    assert_eq!(cards[1].context_length, Some(8192));
+    assert_eq!(cards[1].tool_parser.as_deref(), Some("qwen3"));
+}
+
+#[tokio::test]
+async fn a_label_refresh_tracks_explicit_fields_by_card_index_for_duplicate_ids() {
+    use smg_worker::workflow::{CreateLocalWorkerStep, WorkerKind};
+
+    use crate::workflow::{data::WorkerRegistrationMode, steps::create_worker_workflow_data};
+
+    let url = "http://dup-id-refresh:8000";
+    let app_ctx = make_app_context(&[]);
+    let mut spec = WorkerSpec::new(url);
+    spec.models = WorkerModels::from(vec![
+        ModelCard::new("m"),
+        ModelCard::new("m").with_context_length(4096),
+    ]);
+    let mut data = create_worker_workflow_data(
+        spec,
+        WorkerRegistrationMode::Upsert,
+        Arc::clone(&app_ctx),
+        WorkerJobAsker::Api,
+    );
+    data.worker_kind = Some(WorkerKind::Local);
+    data.connection_mode = Some(ConnectionMode::Http);
+    data.http_client_handle = Some(Arc::new(http_client()));
+    data.discovered_labels = labels_of(&[("context_length", "4096")]);
+    let mut registration = WorkflowContext::new(WorkflowInstanceId::new(), data);
+    assert_eq!(
+        CreateLocalWorkerStep
+            .execute(&mut registration)
+            .await
+            .unwrap(),
+        StepResult::Success
+    );
+    let worker = Arc::clone(&registration.data.actual_workers.as_ref().unwrap()[0]);
+    app_ctx
+        .worker_registry
+        .register(Arc::clone(&worker))
+        .unwrap();
+
+    let mut refresh = make_refresh_context(
+        Arc::clone(&app_ctx),
+        worker,
+        labels_of(&[("context_length", "8192")]),
+    );
+    step_succeeds(UpdateWorkerPropertiesStep.execute(&mut refresh).await);
+    let rebuilt = app_ctx.worker_registry.get_by_url(url).unwrap();
+    let cards = rebuilt.models();
+    assert_eq!(cards.len(), 2);
+    assert_eq!(cards[0].context_length, Some(8192));
+    assert_eq!(cards[1].context_length, Some(4096));
 }

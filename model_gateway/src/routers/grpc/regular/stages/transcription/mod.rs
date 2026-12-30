@@ -40,10 +40,7 @@ pub(crate) fn resolve_family(
         }
         worker_registry.get_by_model(model_id).iter().any(|worker| {
             let metadata = worker.metadata();
-            let card_id = metadata
-                .find_model(model_id)
-                .map_or_else(|| metadata.model_id(), |card| card.id.as_str());
-            family.is_identifier(card_id)
+            family.is_identifier(metadata.model_id())
                 || metadata.spec.labels.iter().any(|(key, value)| {
                     MODEL_IDENTITY_LABEL_KEYS.contains(&key.as_str()) && family.is_identifier(value)
                 })

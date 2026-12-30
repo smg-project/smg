@@ -374,20 +374,16 @@ fn models_for_labels(
     if spec.runtime_type == RuntimeType::External || spec.models.is_wildcard() {
         return (spec.models.clone(), Vec::new());
     }
-    let mut changed = Vec::new();
-    let cards = spec
-        .models
-        .iter()
-        .map(|card| {
-            let (next, fields) = card_for_worker_labels(worker, card, labels_before, labels_now);
-            for field in fields {
-                if !changed.contains(&field) {
-                    changed.push(field);
-                }
+    let (mut cards, mut changed) = (Vec::with_capacity(spec.models.all().len()), Vec::new());
+    for (i, card) in spec.models.iter().enumerate() {
+        let (next, fields) = card_for_worker_labels(worker, i, card, labels_before, labels_now);
+        cards.push(next);
+        for f in fields {
+            if !changed.contains(&f) {
+                changed.push(f);
             }
-            next
-        })
-        .collect::<Vec<_>>();
+        }
+    }
     (cards.into(), changed)
 }
 

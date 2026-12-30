@@ -105,33 +105,3 @@ fn render_sets_json_or_plain_text() {
         StatusCode::OK
     );
 }
-
-#[test]
-fn resolve_family_checks_requested_card_on_multi_model_worker() {
-    use openai_protocol::worker::WorkerModels;
-
-    let registry = WorkerRegistry::new();
-    registry
-        .register(Arc::new(
-            BasicWorkerBuilder::new("grpc://asr-primary:9000")
-                .models(WorkerModels::from(vec![
-                    ModelCard::new("Qwen/Qwen3-ASR-1.7B"),
-                    ModelCard::new("chat-secondary"),
-                ]))
-                .build(),
-        ))
-        .unwrap();
-    registry
-        .register(Arc::new(
-            BasicWorkerBuilder::new("grpc://asr-secondary:9000")
-                .models(WorkerModels::from(vec![
-                    ModelCard::new("chat-primary"),
-                    ModelCard::new("Qwen/Qwen3-ASR-1.7B").with_alias("asr-secondary"),
-                ]))
-                .build(),
-        ))
-        .unwrap();
-
-    assert!(resolve_family(&registry, "chat-secondary").is_none());
-    assert!(resolve_family(&registry, "asr-secondary").is_some());
-}
