@@ -542,8 +542,7 @@ fn local_flags_and_preset_keep_no_priority_table_while_controller_load_limits_do
 }
 
 #[test]
-fn a_gateway_takes_a_shadow_where_its_http_router_serves_single_workers_and_no_controller_decides()
-{
+fn a_gateway_takes_a_shadow_where_a_router_serves_single_workers_and_no_controller_decides() {
     let text = r#"{"apiVersion":"smg.policy/v1","view":{"labels":["lane=live","lane=trial"]},
                    "profiles":{"p":{"pick":"random"}},
                    "bindings":[{"labels":["lane=live"],"profile":"p",
@@ -559,14 +558,21 @@ fn a_gateway_takes_a_shadow_where_its_http_router_serves_single_workers_and_no_c
         prefill_policy: None,
         decode_policy: None,
     };
-    let (http, grpc) = (ConnectionMode::Http, ConnectionMode::Grpc);
+    let (http, grpc, zmq) = (
+        ConnectionMode::Http,
+        ConnectionMode::Grpc,
+        ConnectionMode::Zmq,
+    );
     for (mode, connection, igw, address, takes) in [
         (None, http, false, false, true),
         (None, http, false, true, false),
-        (None, grpc, false, false, false),
+        (None, grpc, false, false, true),
+        (None, grpc, false, true, false),
+        (None, zmq, false, false, true),
         (None, grpc, true, false, true),
         (None, grpc, true, true, false),
         (Some(pairs()), http, false, false, false),
+        (Some(pairs()), grpc, false, false, false),
         (Some(pairs()), http, true, false, true),
     ] {
         let mut config = gateway(false, false);

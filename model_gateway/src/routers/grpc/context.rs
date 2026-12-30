@@ -9,6 +9,7 @@ use llm_tokenizer::{stop::StopSequenceDecoder, traits::Tokenizer, TokenizerRegis
 use openai_protocol::{
     chat::{ChatCompletionRequest, ChatCompletionResponse},
     classify::{ClassifyRequest, ClassifyResponse},
+    common::{GenerationRequest, SecondSend},
     completion::{CompletionRequest, CompletionResponse},
     decisions::{DecisionResponse, DecisionsRequest},
     embedding::{EmbeddingRequest, EmbeddingResponse},
@@ -16,6 +17,7 @@ use openai_protocol::{
     messages::{CreateMessageRequest, Message},
     profile::ProviderProfile,
     transcription::{AudioFile, TranscriptionRequest},
+    UNKNOWN_MODEL_ID,
 };
 use smg_grpc_client::{vllm_proto as vllm, RequestDeadline};
 use smg_worker::identity::basic::{RuntimeType, Worker, WorkerLoadGuard};
@@ -165,6 +167,23 @@ impl RequestType {
             Self::Decisions(_) | Self::Transcription { .. } => None,
         }
     }
+
+    pub(crate) fn copy_ok(&self, resolved: Option<&str>) -> bool {
+        fn ok<T: GenerationRequest>(r: &T, resolved: Option<&str>) -> bool {
+            let named = |m: &str| !m.is_empty() && m != UNKNOWN_MODEL_ID;
+            match resolved {
+                Some(id) => named(id) && r.get_model().is_some_and(named),
+                None => r.second_send() == SecondSend::Harmless,
+            }
+        }
+        match self {
+            Self::Chat(r) => ok(&**r, resolved),
+            Self::Generate(r) => ok(&**r, resolved),
+            Self::Completion(r) => ok(&**r, resolved),
+            Self::Messages(r) => ok(&**r, resolved),
+            _ => false,
+        }
+    }
 }
 
 impl std::fmt::Display for RequestType {
@@ -302,7 +321,7 @@ pub(crate) struct RoutingSnapshot {
 pub(crate) use crate::routers::common::placement::{PipelinePin, WireConstraint};
 
 impl WireConstraint {
-    fn of(
+    pub(crate) fn of(
         workers: &WorkerSelection,
         requires_media_refs: bool,
         pipeline: PipelinePin,

@@ -1364,8 +1364,8 @@ impl Router {
             let live = policies.engine().filter(|_| inputs.tried.is_empty());
             let binding = live.and_then(|live| {
                 let ask = |request: &PlaceRequest<'_>| live.copied_under(request);
-                let workers = &self.worker_registry;
-                placement::with_copy_request(live, workers, policies, served, &inputs, stated, ask)
+                let (workers, to) = (&self.worker_registry, (served, None));
+                placement::with_copy_request(live, workers, policies, to, &inputs, stated, ask)
             });
             let Some(binding) = binding else {
                 return;
@@ -1387,6 +1387,7 @@ impl Router {
                             route: attempt.route,
                             headers: inputs.headers.cloned().unwrap_or_default(),
                             body: body.clone(),
+                            grpc: None,
                             routing: RoutingDerivatives {
                                 tokens: inputs.tokens.map(<[u32]>::to_vec),
                                 text: inputs.text.map(str::to_owned),

@@ -381,7 +381,9 @@ impl GrpcRouter {
 
         let model_id_cloned = self.resolve_canonical_model_id(&resolved_model_id);
         let mut canonical_body = body;
-        canonical_body.model = model_id_cloned.clone();
+        if canonical_body.model != UNKNOWN_MODEL_ID && !canonical_body.model.is_empty() {
+            canonical_body.model = model_id_cloned.clone();
+        }
 
         self.execute_reserved(
             model_id_cloned,
@@ -709,7 +711,11 @@ impl GrpcRouter {
         canonical_body.model.clone_from(&model_id_cloned);
         // The request's own `tools` reads `None` from here on; the tools, and whether they were
         // set, travel beside the request in `MessagesTools`.
-        let tools = MessagesTools::take_from(canonical_body);
+        let tools = if self.messages_pipeline.has_copies() {
+            MessagesTools::from(&*canonical_body)
+        } else {
+            MessagesTools::take_from(canonical_body)
+        };
         Ok((body, model_id_cloned, tools))
     }
 

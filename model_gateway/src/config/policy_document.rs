@@ -244,10 +244,9 @@ impl RouterConfig {
             effective_max_concurrent_requests(self.max_concurrent_requests)
         };
         let stages = Self::hosted_stages(own).stating_tenants().naming_profiles();
-        // The HTTP router for single workers, alone or beside others, sends the copies of a `shadow`.
-        let alone = matches!(self.mode, RoutingMode::Regular { .. });
-        let http = self.enable_igw || alone && self.connection_mode == ConnectionMode::Http;
-        let stages = if http && self.grand_central_address.is_none() {
+        // The routers for single workers, alone or beside others, send the copies of a `shadow`.
+        let single = self.enable_igw || matches!(self.mode, RoutingMode::Regular { .. });
+        let stages = if single && self.grand_central_address.is_none() {
             stages.sending_copies()
         } else {
             stages

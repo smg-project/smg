@@ -273,7 +273,12 @@ fn an_edit_that_adds_a_shadow_on_a_gateway_that_sends_no_copies_says_so() {
     runtime.block_on(async {
         let file = spec_file("routing.yaml", LIVE_ALONE);
         let settings = RouterConfig {
-            connection_mode: ConnectionMode::Grpc,
+            mode: crate::config::RoutingMode::PrefillDecode {
+                prefill_urls: Vec::new(),
+                decode_urls: Vec::new(),
+                prefill_policy: None,
+                decode_policy: None,
+            },
             ..RouterConfig::default()
         };
         let start = AppContext::from_config(config_with(&file.path, settings), 60, None, None);

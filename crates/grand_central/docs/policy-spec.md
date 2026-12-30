@@ -2735,9 +2735,9 @@ bindings:
 bindings[0].shadow: sending a request's copy to other workers is not in this build
 ```
 
-An SMG gateway sends the copies of requests that its HTTP router places on single workers.
+An SMG gateway sends the copies of requests that it places on single workers, over HTTP or over gRPC.
 The words above are what a program that sends none answers.
-That is a gateway under a controller, one whose only router serves gRPC workers, pairs or a provider, and the standalone controller.
+That is a gateway under a controller, one whose only router serves pairs or a provider, and the standalone controller.
 A program that embeds the engine can send copies too: [The embedding page](embedding.md#keys-and-compare-profiles-a-hosts-calls) says how.
 
 With `--api-key`, a worker that the gateway's flags or its discovery name is registered with that key, which is the one that clients send.
@@ -2773,7 +2773,8 @@ To keep it from such a worker, register the worker by `POST /workers` with a key
   A copy past either bound is dropped at once, before its request is judged.
 
 - The copy's answer is read to its end and thrown away, also where the client has left.
-  It is cut at the time limit of the gateway's requests, `--request-timeout-secs`.
+  Over HTTP it ends at `--request-timeout-secs`.
+  Over gRPC it ends at `--grpc-request-timeout-secs`, or after 30 minutes when that flag is 0.
 
 - The copy counts for no rate limit, no tenant and no series of the live requests.
   Its worker's own load, breaker and request count hold it.
@@ -2787,7 +2788,11 @@ To keep it from such a worker, register the worker by `POST /workers` with a key
 
 **Which requests get a copy.**
 
-- **Text alone:** chat, `/v1/messages`, completions and `/generate` (naming a model) over HTTP, with text or token ids, sampling, and a response format.
+- **Text alone:** chat, `/v1/messages`, single-prompt completions and `/generate` (naming a model) over HTTP or gRPC, with text or token ids, sampling, and a response format.
+  Over gRPC, each plain turn of `/v1/responses` goes through the chat path and is copied too.
+
+- Over gRPC, both sets must run the same engine type and transport.
+  A copy whose second set runs another engine counts as `other_engine`.
 
 - **Tools that the client runs:** a chat tool of the type `function`, and a tool of `/v1/messages` that is `custom` or has no type.
   Their calls and their results as text go along.
@@ -2809,13 +2814,13 @@ To keep it from such a worker, register the worker by `POST /workers` with a key
 - A request whose body names no model or resolves to `unknown`, as a `/generate` without `model`, gets none, and counts as `unjudged`.
   Copying a model-less request where one model is served is tracked in #14988.
 
-- Embeddings, rerank, classify, Responses, decisions, `/v1/systemone` and token counts get none, and neither does a request of an `InferencePool`.
+- Embeddings, rerank, classify, HTTP Responses, decisions, `/v1/systemone`, multi-prompt gRPC batches and token counts get none, and neither does a request of an `InferencePool`.
   Each is counted.
 
-- gRPC requests, realtime sessions and audio uploads get none, and are not counted yet.
-  Nor is a body over `--max-buffered-request-bytes`, which the gateway passes on unread.
+- Realtime sessions and audio uploads get none, and are not counted yet.
+  Nor is an HTTP body over `--max-buffered-request-bytes`, which the gateway passes on unread.
 
-- Under a `shadow` the gateway reads every smaller body whole before it sends it, also where no retries are configured.
+- Over HTTP, under a `shadow` the gateway reads every smaller body whole before it sends it, also where no retries are configured.
   `smg_router_request_body_path_total` counts both kinds of body as it does under retries: `retryable` and `retry_forfeited`.
 
 **When something changes.**

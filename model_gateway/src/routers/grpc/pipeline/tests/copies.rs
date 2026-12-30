@@ -1,0 +1,707 @@
+use std::collections::{HashMap, HashSet};
+
+use openai_protocol::UNKNOWN_MODEL_ID;
+use serde_json::{json, Value};
+use smg_grand_central::{
+    document::{AppliedSpec, PolicySpec},
+    engine::{InProcess, Members, WorkerData},
+    stages::StageRegistry,
+};
+use smg_worker::{
+    connection::backend_tls::{PoolBackendTlsRegistry, PoolTlsPolicyGuard},
+    health::resilience::ResolvedResilience,
+    inference_pool::InferencePoolKey,
+};
+
+use super::*;
+use crate::{
+    config::PolicyConfig,
+    observability::metrics::test_support::render_with_recorder,
+    routers::common::copies::{
+        tests::{free, hold},
+        Copies,
+    },
+};
+
+struct Harness {
+    registry: Arc<WorkerRegistry>,
+    deps: PipelineDeps,
+    comps: Arc<SharedComponents>,
+    copies: &'static Copies,
+    live_port: u16,
+    trial_port: u16,
+}
+
+async fn setup_with(
+    bindings: Value,
+    live: GatedScheduler,
+    trial: GatedScheduler,
+    timeout: Duration,
+) -> Harness {
+    let registry = Arc::new(WorkerRegistry::new());
+    let (live_port, trial_port) = (spawn_stub(live).await, spawn_stub(trial).await);
+    reg(&registry, live_port, RuntimeType::TokenSpeed, "live");
+    reg(&registry, trial_port, RuntimeType::TokenSpeed, "trial");
+    let doc: PolicySpec = serde_json::from_value(json!({
+        "apiVersion": "smg.policy/v1",
+        "view": { "labels": ["lane=live", "lane=trial"] },
+        "profiles": { "p": { "filter": ["healthy"], "pick": "round-robin" } },
+        "bindings": bindings
+    }))
+    .expect("shadow spec");
+    let stages = StageRegistry::builtin().holding_labels().sending_copies();
+    let spec = |d| AppliedSpec::validate_in(d, &stages, &[]).expect("valid");
+    let members = Arc::clone(&registry) as Arc<dyn Members>;
+    let (engine, task) = InProcess::start(spec(&doc), WorkerData::of(members, None, None));
+    #[expect(clippy::disallowed_methods, reason = "test engine ends with runtime")]
+    tokio::spawn(task);
+    let policies = Arc::new(PolicyRegistry::new(PolicyConfig::RoundRobin));
+    policies.set_engine(engine);
+    let copied = doc.for_copies().expect("copies doc");
+    let c = Copies::start(&copied, spec(&copied), Arc::clone(&registry), None, None);
+    let copies = *policies.copies.get_or_init(|| Box::leak(Box::new(c)));
+    let deps = PipelineDeps::new(
+        Arc::clone(&registry),
+        policies,
+        None,
+        None,
+        Duration::from_secs(60),
+    )
+    .with_request_timeout(timeout);
+    let comps = components(Arc::clone(&registry)).await;
+    Harness {
+        registry,
+        deps,
+        comps,
+        copies,
+        live_port,
+        trial_port,
+    }
+}
+
+async fn setup(live: GatedScheduler, trial: GatedScheduler, timeout: Duration) -> Harness {
+    let bindings = json!([{ "labels": ["lane=live"], "profile": "p",
+        "shadow": { "labels": ["lane=trial"], "percent": 100 } }]);
+    setup_with(bindings, live, trial, timeout).await
+}
+
+fn worker_builder(port: u16, rt: RuntimeType, lane: &str) -> BasicWorkerBuilder {
+    BasicWorkerBuilder::new(format!("grpc://127.0.0.1:{port}"))
+        .worker_type(WorkerType::Regular)
+        .connection_mode(ConnectionMode::Grpc)
+        .runtime_type(rt)
+        .model(ModelCard::new(MODEL))
+        .health_config(HealthCheckConfig {
+            disable_health_check: true,
+            ..Default::default()
+        })
+        .label("lane", lane)
+}
+
+fn reg(reg: &WorkerRegistry, port: u16, rt: RuntimeType, lane: &str) {
+    reg.register_or_replace(Arc::new(worker_builder(port, rt, lane).build()));
+}
+
+fn one_failure_opens() -> CircuitBreakerConfig {
+    CircuitBreakerConfig {
+        failure_threshold: 1,
+        ..CircuitBreakerConfig::DEFAULT
+    }
+}
+
+fn under_old_tls(b: BasicWorkerBuilder) -> BasicWorker {
+    let pool = InferencePoolKey::new("ml", "pool").expect("pool");
+    let reg = Arc::new(PoolBackendTlsRegistry::new());
+    let guard = PoolTlsPolicyGuard::plaintext(Arc::clone(&reg), pool);
+    reg.replace_snapshot(HashMap::new(), HashSet::new());
+    b.http_client_policy_guard(guard).build()
+}
+
+fn page_of<F: Future<Output = ()>>(run: F) -> String {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("rt");
+    render_with_recorder(|| rt.block_on(run))
+}
+
+async fn until(what: &str, holds: impl Fn() -> bool) {
+    for _ in 0..1_000 {
+        if holds() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    panic!("never held: {what}");
+}
+
+fn dropped(page: &str) -> Vec<&str> {
+    let mut rows: Vec<_> = page
+        .lines()
+        .filter(|l| l.starts_with("smg_mirror_dropped_total{"))
+        .collect();
+    rows.sort_unstable();
+    rows
+}
+
+fn dropped_at(binding: u32, reason: &str, count: u32) -> String {
+    format!(r#"smg_mirror_dropped_total{{binding="{binding}",reason="{reason}"}} {count}"#)
+}
+
+fn dropped_as(reason: &str, count: u32) -> String {
+    dropped_at(0, reason, count)
+}
+
+fn plain_chat() -> Value {
+    json!({ "model": MODEL, "messages": [{ "role": "user", "content": "hello" }], "max_tokens": 4 })
+}
+
+async fn chat_with(
+    h: &Harness,
+    headers: Option<http::HeaderMap>,
+    body: Value,
+    retry: Option<&RetryConfig>,
+) -> http::StatusCode {
+    let p = RequestPipeline::build(Endpoint::Chat, Mode::Regular, &h.deps).expect("chat");
+    let req: Arc<ChatCompletionRequest> = Arc::new(serde_json::from_value(body).expect("chat"));
+    let model = req.model.clone();
+    let prov = ProviderProfile::for_model(&model);
+    p.execute_chat(
+        req,
+        None,
+        headers,
+        model,
+        prov,
+        Arc::clone(&h.comps),
+        None,
+        None,
+        retry,
+    )
+    .await
+    .status()
+}
+
+async fn messages(h: &Harness, body: Value) -> http::StatusCode {
+    let p = RequestPipeline::build(Endpoint::Messages, Mode::Regular, &h.deps).expect("msg");
+    let req: Arc<CreateMessageRequest> = Arc::new(serde_json::from_value(body).expect("msg"));
+    let tools = MessagesTools::from(&*req);
+    p.execute_messages(
+        req,
+        tools,
+        None,
+        MODEL.into(),
+        Arc::clone(&h.comps),
+        None,
+        None,
+        None,
+    )
+    .await
+    .status()
+}
+
+async fn completion(h: &Harness, body: Value) -> http::StatusCode {
+    let p = RequestPipeline::build(Endpoint::Completion, Mode::Regular, &h.deps).expect("comp");
+    let req: Arc<CompletionRequest> = Arc::new(serde_json::from_value(body).expect("comp"));
+    p.execute_completion(
+        req,
+        None,
+        MODEL.into(),
+        Arc::clone(&h.comps),
+        None,
+        None,
+        None,
+    )
+    .await
+    .status()
+}
+
+async fn generate_as(h: &Harness, model_id: &str, body: Value) -> http::StatusCode {
+    let p = RequestPipeline::build(Endpoint::Chat, Mode::Regular, &h.deps).expect("gen");
+    let req: Arc<GenerateRequest> = Arc::new(serde_json::from_value(body).expect("gen"));
+    p.execute_generate(
+        req,
+        None,
+        model_id.into(),
+        Arc::clone(&h.comps),
+        None,
+        None,
+        None,
+    )
+    .await
+    .status()
+}
+
+#[test]
+fn plain_grpc_requests_are_copied_without_waiting_on_a_slow_or_failing_trial_set() {
+    let page = page_of(async {
+        let (live, trial) = (GatedScheduler::default(), GatedScheduler::default());
+        let h = setup(live.clone(), trial.clone(), Duration::from_secs(10)).await;
+        assert_eq!(
+            chat_with(&h, None, plain_chat(), None).await,
+            http::StatusCode::OK
+        );
+        let msg = json!({ "model": MODEL, "max_tokens": 4, "messages": [{ "role": "user", "content": "hi" }] });
+        assert_eq!(messages(&h, msg).await, http::StatusCode::OK);
+        let comp = json!({ "model": MODEL, "prompt": "hi", "max_tokens": 4 });
+        assert_eq!(completion(&h, comp).await, http::StatusCode::OK);
+        assert_eq!(
+            generate_as(&h, MODEL, json!({ "model": MODEL, "text": "hi" })).await,
+            http::StatusCode::OK
+        );
+        until("four copies done", || {
+            trial.started.load(Ordering::SeqCst) == 4 && free(h.copies) == (1024, 64 << 20)
+        })
+        .await;
+        assert_eq!(live.started.load(Ordering::SeqCst), 4);
+    });
+    assert!(dropped(&page).is_empty(), "{page}");
+    let picks: u64 = page
+        .lines()
+        .filter(|l| l.starts_with("smg_worker_selection_total{"))
+        .filter_map(|l| l.split_whitespace().last()?.parse::<u64>().ok())
+        .sum();
+    assert_eq!(picks, 4, "{page}");
+
+    for (fail_always, hold_after_first) in [(true, false), (false, true)] {
+        let page = page_of(async {
+            let trial = GatedScheduler {
+                fail_always,
+                hold_after_first,
+                ..Default::default()
+            };
+            let h = setup(
+                GatedScheduler::default(),
+                trial.clone(),
+                Duration::from_millis(120),
+            )
+            .await;
+            if hold_after_first {
+                let res = ResolvedResilience {
+                    retryable_status_codes: HashSet::from([504]),
+                    ..ResolvedResilience::default()
+                };
+                let timed = worker_builder(h.trial_port, RuntimeType::TokenSpeed, "trial")
+                    .resilience(res)
+                    .circuit_breaker_config(one_failure_opens())
+                    .build();
+                h.registry.register_or_replace(Arc::new(timed));
+            }
+            assert_eq!(
+                chat_with(&h, None, plain_chat(), None).await,
+                http::StatusCode::OK
+            );
+            until("failed copy released", || {
+                free(h.copies) == (1024, 64 << 20)
+            })
+            .await;
+            if hold_after_first {
+                until("hung copy aborted", || {
+                    !trial
+                        .aborted_request_ids
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .is_empty()
+                })
+                .await;
+                let url = format!("grpc://127.0.0.1:{}", h.trial_port);
+                assert!(!h.registry.get_by_url(&url).expect("trial").is_available());
+            }
+        });
+        assert_eq!(dropped(&page), [dropped_as("send_failed", 1)]);
+    }
+}
+
+#[test]
+fn a_grpc_retry_sends_no_second_copy() {
+    let page = page_of(async {
+        let live = GatedScheduler {
+            fail_first: true,
+            ..Default::default()
+        };
+        let trial = GatedScheduler::default();
+        let h = setup(live.clone(), trial.clone(), Duration::from_secs(10)).await;
+        let retry = fast_retry_config(2);
+        assert_eq!(
+            chat_with(&h, None, plain_chat(), Some(&retry)).await,
+            http::StatusCode::OK
+        );
+        until("copy done", || free(h.copies) == (1024, 64 << 20)).await;
+        assert_eq!(
+            (
+                live.started.load(Ordering::SeqCst),
+                trial.started.load(Ordering::SeqCst)
+            ),
+            (2, 1)
+        );
+    });
+    assert!(dropped(&page).is_empty(), "{page}");
+}
+
+#[test]
+fn no_grpc_copy_goes_to_a_worker_that_moved_to_the_live_side() {
+    let page = page_of(async {
+        let trial = GatedScheduler {
+            hold_after_first: true,
+            ..Default::default()
+        };
+        let h = setup(
+            GatedScheduler::default(),
+            trial.clone(),
+            Duration::from_secs(30),
+        )
+        .await;
+        assert_eq!(
+            chat_with(&h, None, plain_chat(), None).await,
+            http::StatusCode::OK
+        );
+        until("trial started", || {
+            trial.started.load(Ordering::SeqCst) == 1
+        })
+        .await;
+        reg(&h.registry, h.trial_port, RuntimeType::TokenSpeed, "live");
+        until("running copy aborted", || {
+            free(h.copies) == (1024, 64 << 20)
+                && !trial
+                    .aborted_request_ids
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .is_empty()
+        })
+        .await;
+        assert_eq!(
+            chat_with(&h, None, plain_chat(), None).await,
+            http::StatusCode::OK
+        );
+        until("second copy dropped", || free(h.copies) == (1024, 64 << 20)).await;
+        assert_eq!(trial.started.load(Ordering::SeqCst), 1);
+    });
+    assert_eq!(
+        dropped(&page),
+        [dropped_as("no_worker", 1), dropped_as("worker_changed", 1)]
+    );
+
+    let page = page_of(async {
+        let gate = Arc::new(AtomicBool::new(false));
+        let trial = GatedScheduler {
+            call_gate: Some(Arc::clone(&gate)),
+            fail_always: true,
+            ..Default::default()
+        };
+        let h = setup(
+            GatedScheduler::default(),
+            trial.clone(),
+            Duration::from_secs(10),
+        )
+        .await;
+        let with_brk = |lane| {
+            worker_builder(h.trial_port, RuntimeType::TokenSpeed, lane)
+                .circuit_breaker_config(one_failure_opens())
+                .build()
+        };
+        h.registry.register_or_replace(Arc::new(with_brk("trial")));
+        assert_eq!(
+            chat_with(&h, None, plain_chat(), None).await,
+            http::StatusCode::OK
+        );
+        until("trial started", || {
+            trial.started.load(Ordering::SeqCst) == 1
+        })
+        .await;
+        h.registry.register_or_replace(Arc::new(with_brk("live")));
+        gate.store(true, Ordering::SeqCst);
+        until("copy ended", || free(h.copies) == (1024, 64 << 20)).await;
+        let url = format!("grpc://127.0.0.1:{}", h.trial_port);
+        assert!(h.registry.get_by_url(&url).expect("live").is_available());
+    });
+    assert_eq!(dropped(&page), [dropped_as("worker_changed", 1)]);
+}
+
+#[test]
+fn unjudged_grpc_requests_and_other_engine_trials_are_counted() {
+    let page = page_of(async {
+        let bindings = json!([
+            { "match": { "model": MODEL }, "labels": ["lane=live"], "profile": "p",
+              "shadow": { "labels": ["lane=trial"], "percent": 100 } },
+            { "match": { "model": "*" }, "labels": ["lane=live"], "profile": "p",
+              "shadow": { "labels": ["lane=trial"], "percent": 100 } }
+        ]);
+        let trial = GatedScheduler::default();
+        let h = setup_with(
+            bindings,
+            GatedScheduler::default(),
+            trial.clone(),
+            Duration::from_secs(10),
+        )
+        .await;
+        let mcp = json!({ "model": MODEL, "max_tokens": 4, "messages": [{ "role": "user", "content": "hi" }],
+            "mcp_servers": [{ "type": "url", "name": "mail", "url": "https://mcp.example", "authorization_token": "secret" }] });
+        assert_eq!(messages(&h, mcp).await, http::StatusCode::OK);
+        let search = json!({ "model": MODEL, "max_tokens": 4, "messages": [{ "role": "user", "content": "hi" }],
+            "tools": [{ "type": "web_search_20250305", "name": "web_search" }] });
+        assert_eq!(messages(&h, search).await, http::StatusCode::OK);
+        let mut extra = plain_chat();
+        extra["x_custom"] = json!("secret");
+        assert_eq!(chat_with(&h, None, extra, None).await, http::StatusCode::OK);
+        let mut unknown_chat = plain_chat();
+        unknown_chat["model"] = json!(UNKNOWN_MODEL_ID);
+        h.comps
+            .tokenizer_registry
+            .load("unknown-tok", UNKNOWN_MODEL_ID, "test", || async {
+                Ok(Arc::new(MockTokenizer::new()) as Arc<dyn Tokenizer>)
+            })
+            .await
+            .expect("unknown tokenizer");
+        assert_eq!(
+            chat_with(&h, None, unknown_chat, None).await,
+            http::StatusCode::OK
+        );
+        assert!(!RequestType::Chat(Arc::new(
+            serde_json::from_value(one_pixel_image_chat()).expect("mm")
+        ))
+        .copy_ok(None));
+        let batch = json!({ "model": MODEL, "prompt": ["a", "b"], "max_tokens": 4 });
+        assert_eq!(completion(&h, batch).await, http::StatusCode::OK);
+        assert_eq!(
+            generate_as(&h, MODEL, json!({ "text": "hi" })).await,
+            http::StatusCode::OK
+        );
+        assert_eq!(
+            generate_as(&h, UNKNOWN_MODEL_ID, json!({ "text": "hi" })).await,
+            http::StatusCode::OK
+        );
+        // Body names alias "a", resolved model_id is UNKNOWN_MODEL_ID -> must count unjudged.
+        assert_eq!(
+            generate_as(&h, UNKNOWN_MODEL_ID, json!({ "model": "a", "text": "hi" })).await,
+            http::StatusCode::OK
+        );
+        assert_eq!(trial.started.load(Ordering::SeqCst), 0);
+
+        reg(&h.registry, h.trial_port, RuntimeType::Vllm, "trial");
+        assert_eq!(
+            chat_with(&h, None, plain_chat(), None).await,
+            http::StatusCode::OK
+        );
+        until("other_engine dropped", || {
+            free(h.copies) == (1024, 64 << 20)
+        })
+        .await;
+        assert_eq!(trial.started.load(Ordering::SeqCst), 0);
+    });
+    assert_eq!(
+        dropped(&page),
+        [
+            dropped_at(0, "other_engine", 1),
+            dropped_at(0, "unjudged", 5),
+            dropped_at(1, "unjudged", 3),
+        ]
+    );
+}
+
+#[test]
+fn a_grpc_copy_past_either_bound_is_dropped_at_once() {
+    let page = page_of(async {
+        let trial = GatedScheduler::default();
+        let h = setup(
+            GatedScheduler::default(),
+            trial.clone(),
+            Duration::from_secs(10),
+        )
+        .await;
+        let mut unjudged = plain_chat();
+        unjudged["x_custom"] = json!("secret");
+        let held_places = hold(h.copies, 1024, 0);
+        assert_eq!(
+            chat_with(&h, None, unjudged.clone(), None).await,
+            http::StatusCode::OK
+        );
+        drop(held_places);
+        let held_bytes = hold(h.copies, 0, 64 << 20);
+        assert_eq!(
+            chat_with(&h, None, unjudged, None).await,
+            http::StatusCode::OK
+        );
+        drop(held_bytes);
+
+        let long = "a".repeat(64 << 10);
+        let mut large = http::HeaderMap::new();
+        large.insert("x-long", http::HeaderValue::from_str(&long).expect("hdr"));
+        let mut with_rid = plain_chat();
+        with_rid["rid"] = json!(long);
+        for (headers, body) in [(Some(large), plain_chat()), (None, with_rid)] {
+            let full = hold(h.copies, 0, (64 << 20) - (32 << 10));
+            assert_eq!(
+                chat_with(&h, headers, body, None).await,
+                http::StatusCode::OK
+            );
+            drop(full);
+        }
+        assert_eq!(trial.started.load(Ordering::SeqCst), 0);
+        assert_eq!(free(h.copies), (1024, 64 << 20));
+    });
+    assert_eq!(
+        dropped(&page),
+        [dropped_as("too_many", 1), dropped_as("too_many_bytes", 3)]
+    );
+}
+
+#[test]
+fn a_grpc_worker_under_an_old_tls_policy_starts_no_copy_and_gets_none() {
+    let page = page_of(async {
+        let trial = GatedScheduler::default();
+        let h = setup(
+            GatedScheduler::default(),
+            trial.clone(),
+            Duration::from_secs(10),
+        )
+        .await;
+        let stale = under_old_tls(worker_builder(h.live_port, RuntimeType::TokenSpeed, "live"));
+        h.registry.register_or_replace(Arc::new(stale));
+        assert_ne!(
+            chat_with(&h, None, plain_chat(), None).await,
+            http::StatusCode::OK
+        );
+        until("no copy in flight", || free(h.copies) == (1024, 64 << 20)).await;
+        assert_eq!(trial.started.load(Ordering::SeqCst), 0);
+    });
+    assert!(dropped(&page).is_empty(), "{page}");
+
+    let page = page_of(async {
+        let trial = GatedScheduler::default();
+        let h = setup(
+            GatedScheduler::default(),
+            trial.clone(),
+            Duration::from_secs(10),
+        )
+        .await;
+        let stale = under_old_tls(worker_builder(
+            h.trial_port,
+            RuntimeType::TokenSpeed,
+            "trial",
+        ));
+        h.registry.register_or_replace(Arc::new(stale));
+        assert_eq!(
+            chat_with(&h, None, plain_chat(), None).await,
+            http::StatusCode::OK
+        );
+        until("stale_tls dropped", || free(h.copies) == (1024, 64 << 20)).await;
+        assert_eq!(trial.started.load(Ordering::SeqCst), 0);
+    });
+    assert_eq!(dropped(&page), [dropped_as("stale_tls", 1)]);
+}
+
+#[test]
+fn grpc_router_keeps_body_model_and_messages_tools_out_of_copies() {
+    use crate::{
+        app_context::AppContext,
+        config::RouterConfig,
+        middleware::TenantRequestMeta,
+        routers::{grpc::router::GrpcRouter, RouterTrait},
+    };
+
+    let page = page_of(async {
+        let (live, trial) = (GatedScheduler::default(), GatedScheduler::default());
+        let (lp, tp) = (
+            spawn_stub(live.clone()).await,
+            spawn_stub(trial.clone()).await,
+        );
+        let doc: PolicySpec = serde_json::from_value(json!({
+            "apiVersion": "smg.policy/v1",
+            "view": { "labels": ["lane=live", "lane=trial"] },
+            "profiles": { "p": { "filter": ["healthy"], "pick": "round-robin" } },
+            "bindings": [{ "labels": ["lane=live"], "profile": "p",
+                "shadow": { "labels": ["lane=trial"], "percent": 100 } }]
+        }))
+        .expect("shadow spec");
+        let cfg = RouterConfig {
+            grand_central: true,
+            connection_mode: ConnectionMode::Grpc,
+            policy_spec: Some(doc),
+            ..RouterConfig::default()
+        };
+        let ctx = Arc::new(
+            Box::pin(AppContext::from_config(cfg, 60, None, None))
+                .await
+                .expect("app context"),
+        );
+        reg(&ctx.worker_registry, lp, RuntimeType::TokenSpeed, "live");
+        reg(&ctx.worker_registry, tp, RuntimeType::TokenSpeed, "trial");
+        ctx.tokenizer_registry
+            .load("tok", MODEL, "test", || async {
+                Ok(Arc::new(MockTokenizer::new()) as Arc<dyn Tokenizer>)
+            })
+            .await
+            .expect("tok");
+        let router = GrpcRouter::new(&ctx, Mode::Regular).expect("grpc router");
+        let tenant = TenantRequestMeta::new(TenantKey::new("test-tenant"));
+        let no_model =
+            || serde_json::from_value::<GenerateRequest>(json!({ "text": "hi" })).expect("gen");
+        // Both direct single-model defaulting and IGW-resolved model_id keep body.model unknown.
+        assert_eq!(
+            router
+                .route_generate(None, &tenant, no_model(), UNKNOWN_MODEL_ID)
+                .await
+                .status(),
+            http::StatusCode::OK
+        );
+        assert_eq!(
+            router
+                .route_generate(None, &tenant, no_model(), MODEL)
+                .await
+                .status(),
+            http::StatusCode::OK
+        );
+        // Server tools stay on CreateMessageRequest for second_send when shadow copies are active.
+        let search: CreateMessageRequest = serde_json::from_value(json!({
+            "model": MODEL, "max_tokens": 4, "messages": [{ "role": "user", "content": "hi" }],
+            "tools": [{ "type": "web_search_20250305", "name": "web_search" }]
+        }))
+        .expect("msg");
+        assert_eq!(
+            router
+                .route_messages(None, &tenant, Arc::new(search), MODEL)
+                .await
+                .status(),
+            http::StatusCode::OK
+        );
+        // Alias "a" resolving to canonical UNKNOWN_MODEL_ID gets no copy.
+        let alias_live = GatedScheduler::default();
+        let alp = spawn_stub(alias_live.clone()).await;
+        let alias_w = BasicWorkerBuilder::new(format!("grpc://127.0.0.1:{alp}"))
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Grpc)
+            .runtime_type(RuntimeType::TokenSpeed)
+            .models(vec![ModelCard::new(UNKNOWN_MODEL_ID).with_alias("a")])
+            .health_config(HealthCheckConfig {
+                disable_health_check: true,
+                ..Default::default()
+            })
+            .label("lane", "live")
+            .build();
+        ctx.worker_registry.register_or_replace(Arc::new(alias_w));
+        ctx.tokenizer_registry
+            .load("unk-tok", UNKNOWN_MODEL_ID, "test", || async {
+                Ok(Arc::new(MockTokenizer::new()) as Arc<dyn Tokenizer>)
+            })
+            .await
+            .expect("unk tok");
+        let aliased: GenerateRequest =
+            serde_json::from_value(json!({ "model": "a", "text": "hi" })).expect("gen");
+        assert_eq!(
+            router
+                .route_generate(None, &tenant, aliased, "a")
+                .await
+                .status(),
+            http::StatusCode::OK
+        );
+        let copies = ctx.policy_registry.copies.get().expect("copies");
+        until("no copy in flight", || free(copies) == (1024, 64 << 20)).await;
+        assert_eq!(
+            (
+                live.started.load(Ordering::SeqCst) + alias_live.started.load(Ordering::SeqCst),
+                trial.started.load(Ordering::SeqCst)
+            ),
+            (4, 0)
+        );
+    });
+    assert_eq!(dropped(&page), [dropped_as("unjudged", 4)]);
+}

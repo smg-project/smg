@@ -633,6 +633,7 @@ A copy that was sent counts in `smg_worker_requests_total` of the worker that go
 | `too_many` | 1,024 copies were in flight. |
 | `too_many_bytes` | The bodies, prompts, headers and request ids that the copies hold would pass 64 MiB. |
 | `no_worker` | No worker of the `shadow` can take a request. |
+| `other_engine` | Over gRPC, no worker of the `shadow` runs the same engine type and transport. |
 | `refused` | The profile refused the copy, or the request names a live worker. |
 | `stale_tls` | The worker's client was built under an `InferencePool`'s `BackendTLSPolicy` that has since been rotated or removed. |
 | `send_failed` | The worker did not answer, or its answer broke off or passed the time limit. |

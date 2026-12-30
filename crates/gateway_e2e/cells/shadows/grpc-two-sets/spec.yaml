@@ -1,0 +1,19 @@
+# A worker's context length is its label: 65536 is the live set, 32768 the
+# set that gets the copies.
+apiVersion: smg.policy/v1
+view:
+  labels: [max_context_length=65536, max_context_length=32768]
+profiles:
+  current: { filter: [healthy], pick: round-robin }
+admissions:
+  rpm:
+    rate_limits:
+      - by: admission
+        requests_per_minute: 8
+        mode: enforce
+bindings:
+  - match: { model: "*" }
+    labels: [max_context_length=65536]
+    profile: current
+    admission: rpm
+    shadow: { labels: [max_context_length=32768], percent: 100 }

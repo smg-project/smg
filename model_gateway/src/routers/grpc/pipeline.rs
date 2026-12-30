@@ -358,6 +358,11 @@ impl RequestPipeline {
         self.request_timeout
     }
 
+    pub(crate) fn has_copies(&self) -> bool {
+        let policies = self.stages.worker_selection.policy_registry();
+        policies.copies.get().is_some()
+    }
+
     #[cfg(test)]
     pub(crate) fn grouped_dp_sticky(&self) -> GroupedDpSticky {
         self.grouped_dp_sticky
@@ -699,6 +704,10 @@ impl RequestPipeline {
                 spec,
                 stamp,
             } = build;
+            let policies = self.stages.worker_selection.policy_registry();
+            if let Some(copies) = policies.copies.get() {
+                let _ = copies.copy_grpc(policies, &ctx, &plan, self.request_timeout);
+            }
 
             let model_id = ctx.input.model_id.clone();
             let mut dctx = match ctx.into_dispatch() {

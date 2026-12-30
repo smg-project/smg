@@ -12,7 +12,7 @@ Read [How a decision works](how-a-decision-works.md) first, and [the policy spec
 | A compare profile | No: it is only counted. | How often the new profile would pick what the live one picked. | The gateway, and the controller. |
 | A canary | Yes, a share of them. | How the new profile does on real traffic. | The gateway, and the controller. |
 | An audit | No: it is only counted. | How a whole new spec's profiles agree with the running ones. | Only with a controller. |
-| A shadow | No: a second set of workers gets copies, and their answers are thrown away. | How another engine version, other flags or other hardware do on the same requests, by those workers' own metrics. | Only the gateway, over HTTP, with no controller: [A shadow](policy-spec.md#a-shadow). |
+| A shadow | No: a second set of workers gets copies, and their answers are thrown away. | How another engine version, other flags or other hardware do on the same requests, by those workers' own metrics. | Only the gateway, over HTTP or gRPC, with no controller: [A shadow](policy-spec.md#a-shadow). |
 | A dry run | No. | Whether the spec would be accepted. | At the controller with [`DRY_RUN`](#check-and-apply-a-spec-at-the-controller), or in the gateway alone with [`--check-policy-spec`](#in-the-gateway-alone). |
 
 The *controller* is the standalone Grand Central service that gateways ask in remote mode.
