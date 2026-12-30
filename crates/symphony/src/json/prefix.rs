@@ -164,6 +164,24 @@ impl Prefix {
         self.ended
     }
 
+    /// The bytes read so far, short of a refusal; the next bytes to feed start here.
+    pub(crate) fn judged(&self) -> usize {
+        self.at
+    }
+
+    /// Whether everything read is strictly valid JSON with no raw control character in a string,
+    /// and stands in a string's plain text, not inside an escape; a refused prefix answers no.
+    pub(crate) fn in_strict_string(&self) -> bool {
+        self.controls.is_empty()
+            && matches!(
+                self.token,
+                Token::Str {
+                    state: Str::Text,
+                    ..
+                }
+            )
+    }
+
     /// True also for a number or a literal whole at the end of the bytes (`12`, `null`), which more
     /// bytes could still extend or refuse.
     pub fn whole(&self) -> bool {

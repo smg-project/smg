@@ -66,6 +66,7 @@ mod policy_explain;
 pub mod posture;
 mod rate_limit_document;
 pub(crate) mod tls;
+pub mod vertex_grpc;
 
 #[cfg(feature = "gateway-api")]
 use smg_service_discovery::DiscoveryHost;
@@ -1753,6 +1754,10 @@ pub fn build_apps(
         )
         .with_state(Arc::clone(&app_state))
     };
+    let finish_data = |app: Router<Arc<AppState>>| {
+        let workers = Arc::clone(&app_state.context.worker_registry);
+        vertex_grpc::mount(finish(app), workers, max_payload_size)
+    };
     if admin_listener {
         // The public `/loads` stays with the data routes: a gateway registered as a worker is
         // polled there by its parent's monitor.
@@ -1762,11 +1767,11 @@ pub fn build_apps(
             .route("/health", get(health));
         Ok(GatewayApps {
             admin: Some(finish(control_plane.merge(probes))),
-            data: finish(data),
+            data: finish_data(data),
         })
     } else {
         Ok(GatewayApps {
-            data: finish(data.merge(control_plane)),
+            data: finish_data(data.merge(control_plane)),
             admin: None,
         })
     }

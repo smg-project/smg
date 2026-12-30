@@ -1020,6 +1020,12 @@ rendezvous, so there is none to read. The encode role stays the gRPC wire's.
   completion alone (`prompt_tokens`, no output, `stop`), ahead of the script
   and of either engine mode, and advertises `disaggregation_mode: prefill`
   (in its server args on the gRPC wires, in `/server_info` on the HTTP wire).
+  On HTTP `POST /generate`, that completion uses the native shape (`text: ""`,
+  `output_ids: []`, `meta_info`, followed by `[DONE]` when streamed) rather
+  than an OpenAI chat object (known limits: no first sampled token or `length`
+  finish, no `meta_info.input_token_logprobs` under `return_logprob`, no KV
+  transfer parameters, and under an armed `finish=error` a bare `error` string
+  as `meta_info.finish_reason`, where SGLang writes a `{"type": ...}` object).
   With `--bootstrap-base-port <port>`, worker `i` also binds `port + i`,
   where a decode partner's engine would rendezvous for the KV handoff: it
   accepts and closes each connection (the gateway probes the port once the
