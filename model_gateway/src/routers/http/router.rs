@@ -1379,7 +1379,11 @@ impl Router {
             let reason = match attempt.scope {
                 Some(_) => "inference_pool",
                 None if worker.mutates_request() => "worker_edit",
-                None if served == UNKNOWN_MODEL_ID => "unjudged",
+                None if served == UNKNOWN_MODEL_ID
+                    || attempt.canonical_model == Some(UNKNOWN_MODEL_ID) =>
+                {
+                    "unjudged"
+                }
                 None => {
                     let head = inputs.headers.into_iter().flatten();
                     let head = head.map(|(name, value)| name.as_str().len() + value.len());

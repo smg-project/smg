@@ -27,6 +27,11 @@ script:
         name: smg_worker_requests_total
         labels: { worker: "${trial}" }
         is: 3
+  - until:
+      metric:
+        name: smg_worker_requests_active
+        labels: { worker: "${trial}" }
+        is: 0
 
 expect:
   - answers: { of: streamed, status: 200, worker: { live: 2 } }
