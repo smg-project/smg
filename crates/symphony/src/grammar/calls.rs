@@ -1,13 +1,11 @@
 //! What the tag-based call syntaxes share: the calls in the table's block or as tags of their
 //! own, and the arguments a tool's schema asks for as pairs of the syntax's own tags.
 
-use std::collections::HashMap;
-
 use serde_json::Value;
 
 use super::{
     block_of,
-    schema::{self, shape, Definitions},
+    schema::{self, shape, WordHolders},
     CallMarkers, Count, Grammar, Tag, WayIn,
 };
 
@@ -50,17 +48,14 @@ pub(super) fn arguments(
     argument: impl Fn(Grammar, Grammar) -> Grammar,
     any: impl FnOnce() -> Grammar,
 ) -> Grammar {
-    let mut seen = HashMap::new();
+    let holders = WordHolders::of(parameters, ends.next_open);
     schema::arguments(
         parameters,
         |key, property, definitions| {
             let value = shape(property, definitions, || {
-                ends.value_text(property, definitions, &mut seen)
+                ends.value_text(property, &holders)
             })
-            .map_or_else(
-                || ends.value_text(property, definitions, &mut seen),
-                |(_, value)| value,
-            );
+            .map_or_else(|| ends.value_text(property, &holders), |(_, value)| value);
             argument(Grammar::ConstString(key.to_string()), value)
         },
         || Grammar::Star(Box::new(any())),
@@ -81,13 +76,8 @@ impl Ends<'_> {
         self.until(&[self.close, self.next_open])
     }
 
-    pub(super) fn value_text(
-        &self,
-        property: &Value,
-        definitions: Definitions<'_>,
-        seen: &mut HashMap<*const Value, bool>,
-    ) -> Grammar {
-        if schema::mentions_word(property, definitions, self.next_open, seen) {
+    pub(super) fn value_text(&self, property: &Value, holders: &WordHolders<'_>) -> Grammar {
+        if holders.contains(property) {
             self.until(&[self.close])
         } else {
             self.text()

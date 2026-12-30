@@ -1,17 +1,14 @@
 //! Parameters named by an attribute, written from the table's own tags in the family's spelling
 //! ([`Tags`]): MiniMax M2's, MiniCPM5's, dots3's and DSML's.
 
-use std::{
-    collections::{HashMap, HashSet},
-    sync::Arc,
-};
+use std::{collections::HashSet, sync::Arc};
 
 use openai_protocol::common::Tool;
 use serde_json::Value;
 
 use super::{
     calls::{self, Ends},
-    schema::{self, kind, Definitions},
+    schema::{self, kind, Definitions, WordHolders},
     values::{Kind, Root, Source},
     Block, CallMarkers, Count, Grammar, Tag,
 };
@@ -150,11 +147,11 @@ fn string_attribute_calls(
         .map(|tool| {
             let parameters = tool.function.parameters_schema();
             let arguments = if tool.function.strict == Some(true) {
-                let mut seen = HashMap::new();
+                let holders = WordHolders::of(parameters, ends.next_open);
                 let held = |key: &str, property: &Value, definitions: Definitions<'_>| {
-                    let value = held_value(Root(parameters), property, definitions, || {
-                        ends.value_text(property, definitions, &mut seen)
-                    });
+                    let text = ends.value_text(property, &holders);
+                    let value =
+                        held_value(Root(parameters), property, definitions, || text.clone());
                     value.map_or_else(nothing, |value| {
                         parameter(format!("{}{key}\" string=\"", tags.parameter_open), value)
                     })
@@ -207,7 +204,7 @@ fn held_value(
     root: Root<'_>,
     property: &Value,
     definitions: Definitions<'_>,
-    mut text: impl FnMut() -> Grammar,
+    text: impl Fn() -> Grammar,
 ) -> Option<Grammar> {
     let declared = kind(property, definitions);
     let resolves = definitions.pointers_resolve(property);
@@ -930,8 +927,9 @@ mod tests {
                 "ref_const": {"$ref": "#/$defs/S", "const": "<｜DSML｜note>"},
                 "allof_const": {"$ref": "#/$defs/AllOf", "const": "<｜DSML｜note>"},
                 "allof_mixed": {"$ref": "#/$defs/AllOf", "enum": ["<｜DSML｜note>", 42]},
+                "copy": {"$ref": "#/properties/ref_const"},
             },
-            "required": ["city", "ref_const", "allof_const", "allof_mixed"],
+            "required": ["city", "ref_const", "allof_const", "allof_mixed", "copy"],
             "additionalProperties": false,
         });
         for format in [
@@ -942,7 +940,7 @@ mod tests {
             let tags = invokes(&format, &[strict_tool("check", schema.clone())]);
             let elements = tags[0]["content"]["elements"]
                 .as_array()
-                .expect("four params");
+                .expect("five params");
             let excludes_of = |i: usize| -> Vec<&str> {
                 elements[i]["content"]["elements"][1]["excludes"]
                     .as_array()
@@ -956,7 +954,12 @@ mod tests {
                 "{} city",
                 format.name()
             );
-            for (idx, name) in [(1, "ref_const"), (2, "allof_const"), (3, "allof_mixed")] {
+            for (idx, name) in [
+                (1, "ref_const"),
+                (2, "allof_const"),
+                (3, "allof_mixed"),
+                (4, "copy"),
+            ] {
                 let ex = excludes_of(idx);
                 assert!(!ex.contains(&"<｜DSML｜"), "{} {name}", format.name());
                 assert!(
@@ -966,6 +969,137 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn wide_plain_unions_and_deep_chains_stay_linear_and_keep_exclusions() {
+        let branches: Vec<Value> = (0..4_096).map(|_| value!({"type": "string"})).collect();
+        let wide_schema = value!({
+            "type": "object",
+            "properties": {"p": {"anyOf": branches}},
+            "required": ["p"],
+            "additionalProperties": false,
+        });
+
+        super::schema::WORD_VISITS.with(|v| v.set(0));
+        let mm_payload = formats::minimax_m2()
+            .grammar(&[strict_tool("wide", wide_schema.clone())], true, false)
+            .expect("minimax grammar")
+            .payload();
+        let mm_visits = super::schema::WORD_VISITS.with(|v| v.get());
+        assert!(mm_visits <= 4_200, "minimax wide union visits: {mm_visits}");
+        let mm_excludes: Vec<&str> = mm_payload["format"]["elements"][1]["tags"][0]["content"]
+            ["elements"][0]["elements"][3]["excludes"]
+            .as_array()
+            .expect("any_text excludes")
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert!(
+            mm_excludes.contains(&"<parameter"),
+            "4,096 plain branches on minimax_m2 must still exclude <parameter"
+        );
+
+        super::schema::WORD_VISITS.with(|v| v.set(0));
+        let dsml_tags = invokes(
+            &formats::deepseek_v4_1(),
+            &[strict_tool("wide", wide_schema)],
+        );
+        let dsml_visits = super::schema::WORD_VISITS.with(|v| v.get());
+        assert!(
+            dsml_visits <= 4_200,
+            "strict DSML 4,096-branch union must stay linear: {dsml_visits}"
+        );
+        let dsml_excludes: Vec<&str> = dsml_tags[0]["content"]["elements"][0]["content"]
+            ["elements"][1]["elements"][0]["excludes"]
+            .as_array()
+            .expect("any_text excludes")
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert!(
+            dsml_excludes.contains(&"<｜DSML｜"),
+            "4,096 plain branches on strict DSML must still exclude <｜DSML｜"
+        );
+
+        let mut chain_defs = serde_json::Map::new();
+        for i in 0..=4_097 {
+            let next = if i == 4_097 {
+                value!({"type": "string"})
+            } else {
+                value!({"$ref": format!("#/$defs/N{}", i + 1)})
+            };
+            chain_defs.insert(format!("N{i}"), next);
+        }
+        let mut chain_props = serde_json::Map::new();
+        for i in 0..2_000 {
+            chain_props.insert(format!("p{i}"), value!({"$ref": "#/$defs/N0"}));
+        }
+        let chain_tool = strict_tool(
+            "chain",
+            value!({"type": "object", "$defs": chain_defs, "properties": chain_props}),
+        );
+        super::schema::WORD_VISITS.with(|v| v.set(0));
+        let chain_payload = formats::minimax_m2()
+            .grammar(&[chain_tool], true, false)
+            .expect("chain grammar")
+            .payload();
+        let chain_visits = super::schema::WORD_VISITS.with(|v| v.get());
+        assert!(chain_visits <= 7_000, "D1 visits: {chain_visits}");
+        let chain_excludes: Vec<&str> = chain_payload["format"]["elements"][1]["tags"][0]
+            ["content"]["elements"][0]["content"]["elements"][3]["excludes"]
+            .as_array()
+            .expect("any_text excludes")
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert!(
+            chain_excludes.contains(&"<parameter"),
+            "D1 plain ref chain must still exclude <parameter"
+        );
+
+        let mut dead_defs = serde_json::Map::new();
+        dead_defs.insert("Word".to_string(), value!({"const": "i<parameter_count"}));
+        for i in 0..=3_000 {
+            let next = if i == 3_000 {
+                value!({"type": "string"})
+            } else {
+                value!({"$ref": format!("#/$defs/D{}", i + 1)})
+            };
+            dead_defs.insert(format!("D{i}"), next);
+        }
+        let mut dead_props = serde_json::Map::new();
+        dead_props.insert("sibling".to_string(), value!({"type": "string"}));
+        for i in 0..2_000 {
+            dead_props.insert(
+                format!("p{i}"),
+                value!({"anyOf": [{"$ref": "#/$defs/Word"}, {"$ref": "#/$defs/D0"}]}),
+            );
+        }
+        let dead_tool = strict_tool(
+            "dead",
+            value!({"type": "object", "$defs": dead_defs, "properties": dead_props}),
+        );
+        super::schema::WORD_VISITS.with(|v| v.set(0));
+        let dead_payload = formats::minimax_m2()
+            .grammar(&[dead_tool], true, false)
+            .expect("D2 grammar")
+            .payload();
+        let dead_visits = super::schema::WORD_VISITS.with(|v| v.get());
+        assert!(dead_visits <= 28_000, "D2 visits: {dead_visits}");
+        let dead_elems = dead_payload["format"]["elements"][1]["tags"][0]["content"]["elements"]
+            .as_array()
+            .expect("D2 params");
+        let dead_ex = |i: usize| -> Vec<&str> {
+            dead_elems[i]["content"]["elements"][3]["excludes"]
+                .as_array()
+                .expect("any_text excludes")
+                .iter()
+                .filter_map(Value::as_str)
+                .collect()
+        };
+        assert!(dead_ex(0).contains(&"<parameter"), "D2 sibling excludes");
+        assert!(!dead_ex(1).contains(&"<parameter"), "D2 p0 omits");
     }
 
     #[test]
