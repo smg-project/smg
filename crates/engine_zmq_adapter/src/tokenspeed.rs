@@ -2384,6 +2384,8 @@ pub(crate) mod tests {
                 fn exit(&self, _: &span::Id) {}
             }
 
+            // Keep a second live dispatcher so tracing-core cannot cache the warn!
+            // callsite as disabled on another parallel test thread.
             let _second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::new());
             tracing::subscriber::with_default(Capture(std::sync::Arc::clone(&events)), || {
                 RankIndices::of(&[

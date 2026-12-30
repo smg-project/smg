@@ -4580,8 +4580,10 @@ mod tests {
                 connect_to_frontend(&hs, peers[1].0.clone(), ready(peers[1].1)),
             );
             let client = client.expect("connect");
+            let mut updates = client.load_updates();
             let mut engines = [first.expect("first peer"), second.expect("second peer")];
             for (engine, (_, _, wire_index, running)) in engines.iter_mut().zip(peers) {
+                updates.borrow_and_update();
                 let batch = BatchTokenIDOutSlim {
                     engine_index: *wire_index,
                     num_running: *running,
@@ -4592,6 +4594,14 @@ mod tests {
                     .send_output(vec![bytes::Bytes::from(encode_msgpack(&batch).unwrap())])
                     .await
                     .unwrap();
+                tokio::time::timeout(Duration::from_secs(2), updates.changed())
+                    .await
+                    .unwrap_or_else(|_| {
+                        panic!(
+                            "{label}: wire_index {wire_index} load report did not wake load_updates"
+                        )
+                    })
+                    .expect("load_updates channel stays open");
             }
             tokio::time::timeout(Duration::from_secs(5), async {
                 while !client.get_loads_by_rank().lists_every_rank() {

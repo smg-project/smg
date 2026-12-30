@@ -2528,7 +2528,8 @@ impl<P: EngineProtocol> Client<P> {
 }
 
 impl Client<TokenSpeedProtocol> {
-    /// As [`Self::new`], admitting output-batch accounting only for `keys`.
+    /// As [`Self::new`], storing load, KV-transfer and cache-hit reports (and waking
+    /// [`Self::load_updates`]) only for `keys`; request cleanup still follows the engine index.
     pub fn with_load_keys(transport: ConnectedTransport, keys: HashSet<u32>) -> Self {
         Self::build(transport, Some(keys))
     }
@@ -2745,9 +2746,10 @@ impl<P: EngineProtocol> Dispatcher<P> {
             .engines
             .iter()
             .any(|engine| engine.engine_id.engine_index() == Some(batch.engine_index));
+        let keys = inner.admitted_load_keys.as_ref();
+        let admitted = keys.map_or(held, |k| k.contains(&batch.engine_index));
         if batch.load.is_some() || kv_transfer.is_some() || cache_hits.is_some() {
-            let keys = inner.admitted_load_keys.as_ref();
-            if keys.map_or(held, |k| k.contains(&batch.engine_index)) {
+            if admitted {
                 let mut routing = inner.routing.lock();
                 if routing.closed {
                     drop(routing);
@@ -2839,7 +2841,7 @@ impl<P: EngineProtocol> Dispatcher<P> {
         registry.work_resumes(now);
         let next = registry.next_tick(now);
         drop(registry);
-        if held && raw_counts.is_some() {
+        if admitted && raw_counts.is_some() {
             inner.load_changed.send_replace(());
         }
         inner.loads_moved();

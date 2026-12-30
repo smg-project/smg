@@ -5135,7 +5135,20 @@ async fn partial_load_keys_still_release_finished_generation_requests() {
     e1.send_output(vec![Bytes::from(encode_msgpack(&done).unwrap())])
         .await
         .unwrap();
-    while stream.receiver.recv().await.is_some() {}
+    let output = tokio::time::timeout(TIMEOUT, stream.next())
+        .await
+        .expect("terminal output arrives")
+        .expect("stream yields output")
+        .expect("terminal output succeeds");
+    assert!(output.finished());
+    assert_eq!(output.output_ids, vec![42]);
+    assert!(
+        tokio::time::timeout(TIMEOUT, stream.next())
+            .await
+            .expect("stream closes")
+            .is_none(),
+        "stream must end cleanly after terminal output"
+    );
     assert!(
         !client.inner.routing.lock().has_inflight("req-1"),
         "omitting index 1 from load keys must not leak its completed generation requests"
