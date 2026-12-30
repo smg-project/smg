@@ -2342,6 +2342,16 @@ fn a_closed_empty_tool_takes_no_arguments_and_an_open_one_stays_free() {
         accepts(&m3_open_tag, m3_open_keys),
         "minimax_m3 non-ident keys"
     );
+    for ws in ['\u{3000}', '\u{0085}'] {
+        let bad_key = format!(
+            "<tool_call>\n]<]minimax[>[<invoke name=\"ping\">]<]minimax[>[<a{ws}b>1]<]minimax[>[</a{ws}b>]<]minimax[>[</invoke>\n]<]minimax[>[</tool_call>"
+        );
+        assert!(
+            !accepts(&m3_open_tag, &bad_key),
+            "minimax_m3 rejects U+{:04X} in key",
+            ws as u32
+        );
+    }
     let mut m3_parser = Engine::new(T::MinimaxM3.format(), Declared::of(&opens[0]));
     let m3_ev = replay_after(
         &mut m3_parser as &mut dyn Parser,
