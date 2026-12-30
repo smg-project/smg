@@ -110,7 +110,7 @@ pub async fn connect_with(
             port(TokenSpeedSchedulerClient::connect_with(base_url, traces(), dial).await)
         }
         RuntimeType::Unspecified | RuntimeType::Generic | RuntimeType::External => Err(
-            EngineConnectError::refused(format!("Unknown runtime type: {runtime}")),
+            EngineConnectError::not_dialed(format!("Unknown runtime type: {runtime}")),
         ),
     }
 }
@@ -128,7 +128,7 @@ fn client_for(runtime: RuntimeType) -> Result<Build, EngineConnectError> {
             Ok(|c, t| Arc::new(TokenSpeedSchedulerClient::from_channel(c, t)))
         }
         RuntimeType::Unspecified | RuntimeType::Generic | RuntimeType::External => Err(
-            EngineConnectError::refused(format!("Unknown runtime type: {runtime}")),
+            EngineConnectError::not_dialed(format!("Unknown runtime type: {runtime}")),
         ),
     }
 }

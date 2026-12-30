@@ -5099,7 +5099,11 @@ async fn an_http_dp_engine_falls_back_past_a_rank_builder_error() {
 #[tokio::test]
 async fn a_grpc_dp_engine_falls_back_past_a_rank_with_unsupported_runtime() {
     #[derive(Debug)]
-    struct RuntimeCheckingConnector(FlushedEngine);
+    struct RuntimeCheckingConnector {
+        engine: FlushedEngine,
+        unsupported_calls: AtomicUsize,
+    }
+
     #[async_trait]
     impl EngineConnector for RuntimeCheckingConnector {
         async fn connect_grpc(
@@ -5108,10 +5112,13 @@ async fn a_grpc_dp_engine_falls_back_past_a_rank_with_unsupported_runtime() {
             runtime: RuntimeType,
         ) -> Result<Arc<dyn EngineConnection>, EngineConnectError> {
             match runtime {
-                RuntimeType::Sglang => Ok(Arc::new(self.0.clone())),
-                other => Err(EngineConnectError::refused(format!(
-                    "Unknown runtime type: {other}"
-                ))),
+                RuntimeType::Sglang => Ok(Arc::new(self.engine.clone())),
+                other => {
+                    self.unsupported_calls.fetch_add(1, Ordering::SeqCst);
+                    Err(EngineConnectError::not_dialed(format!(
+                        "Unknown runtime type: {other}"
+                    )))
+                }
             }
         }
         async fn connect_zmq(&self, link: ZmqLink) -> Result<Arc<dyn EngineConnection>, String> {
@@ -5123,13 +5130,21 @@ async fn a_grpc_dp_engine_falls_back_past_a_rank_with_unsupported_runtime() {
     }
 
     let engine = FlushedEngine::default();
-    let connector = Arc::new(RuntimeCheckingConnector(engine.clone())) as Arc<dyn EngineConnector>;
+    let rt_connector = Arc::new(RuntimeCheckingConnector {
+        engine: engine.clone(),
+        unsupported_calls: AtomicUsize::new(0),
+    });
+    let connector = Arc::clone(&rt_connector) as Arc<dyn EngineConnector>;
     let registry = WorkerRegistry::new();
-    for (rank, runtime) in [(0, RuntimeType::Unspecified), (1, RuntimeType::Sglang)] {
+    for (rank, runtime) in [
+        (0, RuntimeType::Unspecified),
+        (1, RuntimeType::Unspecified),
+        (2, RuntimeType::Sglang),
+    ] {
         let worker = BasicWorkerBuilder::new("grpc://rt-mismatch:9000")
             .connection_mode(ConnectionMode::Grpc)
             .runtime_type(runtime)
-            .dp_config(rank, 2)
+            .dp_config(rank, 3)
             .engine_connector(Arc::clone(&connector))
             .build();
         registry.register(Arc::new(worker)).unwrap();
@@ -5137,14 +5152,23 @@ async fn a_grpc_dp_engine_falls_back_past_a_rank_with_unsupported_runtime() {
 
     let (result, mut flushed) = WorkerManager::flush_cache_all_with_keys(&registry).await;
     assert_eq!(
+        rt_connector.unsupported_calls.load(Ordering::SeqCst),
+        1,
+        "duplicate connector-originated NotDialed ranks must be deduplicated"
+    );
+    assert_eq!(
         engine.flushes(),
         1,
-        "unsupported runtime on rank 0 must fall back to rank 1"
+        "unsupported runtime on ranks 0 and 1 must fall back to rank 2"
     );
     flushed.sort();
     assert_eq!(
         flushed,
-        ["grpc://rt-mismatch:9000@0", "grpc://rt-mismatch:9000@1"]
+        [
+            "grpc://rt-mismatch:9000@0",
+            "grpc://rt-mismatch:9000@1",
+            "grpc://rt-mismatch:9000@2"
+        ]
     );
     assert!(result.failed.is_empty(), "{:?}", result.failed);
 }
@@ -5234,7 +5258,7 @@ async fn an_uninitialized_grpc_dp_engine_deduplicates_auth_failures_by_connector
             _base_url: &str,
             _runtime: RuntimeType,
         ) -> Result<Arc<dyn EngineConnection>, EngineConnectError> {
-            Err(EngineConnectError::refused("connect_grpc_with expected"))
+            Err(EngineConnectError::not_dialed("connect_grpc_with expected"))
         }
 
         async fn connect_grpc_with(
@@ -8078,7 +8102,7 @@ async fn a_grpc_dp_engine_profiles_once_across_ranks_and_falls_back_on_auth_or_p
             _base_url: &str,
             _runtime: RuntimeType,
         ) -> Result<Arc<dyn EngineConnection>, EngineConnectError> {
-            Err(EngineConnectError::refused("connect_grpc_with expected"))
+            Err(EngineConnectError::not_dialed("connect_grpc_with expected"))
         }
 
         async fn connect_grpc_with(
@@ -8220,7 +8244,7 @@ async fn a_grpc_dp_engine_profile_falls_back_when_connector_rejects_stale_api_ke
             _base_url: &str,
             _runtime: RuntimeType,
         ) -> Result<Arc<dyn EngineConnection>, EngineConnectError> {
-            Err(EngineConnectError::refused("connect_grpc_with expected"))
+            Err(EngineConnectError::not_dialed("connect_grpc_with expected"))
         }
 
         async fn connect_grpc_with(
@@ -8332,7 +8356,7 @@ async fn a_grpc_dp_engine_reuses_transport_connect_failure_across_distinct_api_k
             _base_url: &str,
             _runtime: RuntimeType,
         ) -> Result<Arc<dyn EngineConnection>, EngineConnectError> {
-            Err(EngineConnectError::refused("connect_grpc_with expected"))
+            Err(EngineConnectError::not_dialed("connect_grpc_with expected"))
         }
 
         async fn connect_grpc_with(

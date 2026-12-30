@@ -677,8 +677,9 @@ async fn engine_port_from_channel_wraps_supported_runtimes() {
         let err = engine_port::from_channel(channel, unsupported)
             .err()
             .expect("unsupported runtime should fail");
+        use smg_worker::worker::EngineConnectError;
         assert!(
-            err.is_refused() && err.reason().contains("Unknown runtime type"),
+            matches!(&err, EngineConnectError::NotDialed(msg) if msg.contains("Unknown runtime type")),
             "unexpected error for {unsupported}: {err:?}"
         );
     }

@@ -685,7 +685,7 @@ impl Fronted {
     }
 
     /// The back as it stands: `None` until it is made, and `Some(None)`
-    /// for an engine that does not speak the gateway's wire or is refused before any dial.
+    /// for an engine that does not speak the gateway's wire.
     fn standing(&self) -> Option<Option<Arc<BackendClient>>> {
         match &self.back {
             Back::Handed(client) => Some(Some(Arc::clone(client))),
@@ -697,11 +697,11 @@ impl Fronted {
     /// the engine's address and asked its health once ([`asked`]). An
     /// engine that speaks the wire keeps the client. One that does not is
     /// kept too, as `None`, and is not dialed again: so is a runtime the
-    /// client has no wire for or an address it refuses before any dial. A connect
+    /// client has no wire for, which is known ahead of any dial. A connect
     /// that fails, or an ask the channel itself ends, is the error, also of
     /// the calls queued behind it ([`FailedConnects`]): nothing is kept, and
     /// the next call tries again.
-    async fn make(&self) -> Result<Option<Arc<BackendClient>>, String> {
+    async fn make(&self) -> Result<Option<Arc<BackendClient>>, EngineConnectError> {
         let Back::Made {
             base_url,
             runtime,
@@ -714,8 +714,11 @@ impl Fronted {
         };
         let failed_before = failed.count();
         let made = client.get_or_try_init(|| async {
+            if let Some(Err(reason)) = dial.policy_guard().map(|guard| guard.check()) {
+                return Err(EngineConnectError::not_dialed(reason));
+            }
             if let Some(reason) = failed.since(failed_before) {
-                return Err(reason);
+                return Err(EngineConnectError::Failed(reason));
             }
             let url = Endpoint::redacted_str(base_url);
             if !GrpcClient::has_wire(*runtime) {
@@ -724,11 +727,10 @@ impl Fronted {
             }
             let stock = match connect_stock_grpc(base_url, *runtime, dial).await {
                 Ok(stock) => stock,
-                Err(EngineConnectError::Refused(reason)) => {
-                    tracing::warn!(worker_url = %url, %reason, "The gateway's client cannot dial the engine behind a host's connection");
-                    return Ok(None);
+                Err(err @ EngineConnectError::NotDialed(_)) => return Err(err),
+                Err(EngineConnectError::Failed(reason)) => {
+                    return Err(EngineConnectError::Failed(failed.record(reason)));
                 }
-                Err(EngineConnectError::Failed(reason)) => return Err(failed.record(reason)),
             };
             match asked(stock.health_check()).await {
                 Asked::Speaks => {
@@ -739,7 +741,8 @@ impl Fronted {
                     tracing::warn!(worker_url = %url, %runtime, "The engine behind a host's connection does not speak the gateway's wire");
                     Ok(None)
                 }
-                Asked::Lost(reason) => Err(failed.record(reason)),
+                Asked::PolicyRefused(reason) => Err(EngineConnectError::not_dialed(reason)),
+                Asked::Lost(reason) => Err(EngineConnectError::Failed(failed.record(reason))),
             }
         });
         made.await.cloned()
@@ -758,6 +761,7 @@ const ASK_BOUND: Duration = Duration::from_secs(CLASSIFY_PROBE_TIMEOUT_SECS);
 enum Asked {
     Speaks,
     NoWire,
+    PolicyRefused(&'static str),
     Lost(String),
 }
 
@@ -765,6 +769,9 @@ enum Asked {
 /// an ask still pending at the bound reads as an engine that speaks the wire.
 async fn asked<T>(ask: impl Future<Output = Result<T, tonic::Status>>) -> Asked {
     match tokio::time::timeout(ASK_BOUND, ask).await {
+        Ok(Err(status)) if let Some(r) = smg_grpc_client::channel::policy_refusal(&status) => {
+            Asked::PolicyRefused(r)
+        }
         Ok(Err(status)) if status.is_no_answer() => {
             let reason = status.client_message();
             Asked::Lost(format!("the engine's health call got no answer: {reason}"))
@@ -960,7 +967,11 @@ async fn made(worker: &dyn Worker, fronted: &Fronted) -> WorkerResult<Arc<Backen
     match Box::pin(fronted.make()).await {
         Ok(Some(client)) => Ok(client),
         Ok(None) => Err(not_the_gateways(worker)),
-        Err(reason) => Err(WorkerError::ConnectionFailed {
+        Err(EngineConnectError::NotDialed(reason)) => Err(WorkerError::refused_connect(
+            worker.url(),
+            format!("the gateway's client behind the host's connection: {reason}"),
+        )),
+        Err(EngineConnectError::Failed(reason)) => Err(WorkerError::ConnectionFailed {
             url: worker.url().to_string(),
             reason: format!("the gateway's client behind the host's connection: {reason}"),
         }),
@@ -1140,8 +1151,8 @@ pub(crate) fn record_sglang_encode_outcome(
 /// Dispatch one SGLang `Encode` RPC to `worker` and record its circuit-breaker outcome (through
 /// `charges`) and worker error metric once the call resolves.
 ///
-/// Refused connects ([`WorkerError::is_refused_connect`]) and wrong backend types do not charge
-/// the worker's breaker or error counter; a dropped future leaves the worker uncharged as well.
+/// Only failed dials ([`WorkerError::ConnectionFailed`]) charge the breaker or error counter;
+/// refused connects, wrong backend types, and dropped futures leave the worker uncharged.
 pub(crate) async fn send_sglang_encode_rpc(
     worker: &dyn Worker,
     request: sglang_encoder::EncodeRequest,
@@ -1160,7 +1171,7 @@ pub(crate) async fn send_sglang_encode_rpc(
         }
         Err(err) => {
             let outcome = Err(EncodeDispatchFailure::Transport(err.to_string()));
-            if !err.is_refused_connect() {
+            if matches!(err, WorkerError::ConnectionFailed { .. }) {
                 record_sglang_encode_outcome(worker, &outcome, charges);
             }
             return outcome;
@@ -1900,7 +1911,11 @@ pub(crate) mod tests {
             ),
             ("no TLS settings", stock(&tls, speed), true),
             ("no TLS behind a front", Arc::new(hosted(&tls, speed)), true),
-            ("no TLS on back behind TLS-capable front", tls_front, true),
+            (
+                "no TLS on back behind TLS-capable front",
+                Arc::clone(&tls_front),
+                true,
+            ),
             ("schemeless origin", stock("worker:8080", speed), true),
             ("no wire", stock(&plain, RuntimeType::Generic), true),
             ("no connector", bare, true),
@@ -1912,15 +1927,29 @@ pub(crate) mod tests {
                     .err()
                     .expect("nothing listens");
                 assert_eq!(
-                    error.is_refused_connect(),
+                    matches!(error, WorkerError::ConnectRefused { .. }),
                     refused,
-                    "{case}, ask {ask}: {error}"
+                    "{case}, ask {ask}: {error:?}"
                 );
                 let text = error.to_string();
                 let shown = format!("Connection failed for worker {}: ", worker.url());
                 assert!(text.starts_with(&shown), "{case}: {text}");
             }
         }
+        // A pre-dial refusal on a fronted back must preserve its real cause and not poison the
+        // cached cell as `NotTheGateways`.
+        let again = get_backend_client(tls_front.as_ref())
+            .await
+            .err()
+            .expect("missing TLS");
+        assert!(
+            matches!(&again, WorkerError::ConnectRefused { reason, .. } if reason.contains("TLS config required")),
+            "{again:?}"
+        );
+        assert!(
+            matches!(backend_client_if_initialized(tls_front.as_ref()), Ok(None)),
+            "a local refusal must leave the back uninitialized, not NotTheGateways"
+        );
     }
 
     #[test]
@@ -1980,6 +2009,15 @@ pub(crate) mod tests {
         assert_eq!(answer(own).await, Asked::Speaks);
         let no_wire = tonic::Status::unimplemented("no such service");
         assert_eq!(answer(no_wire).await, Asked::NoWire);
+        use smg_worker::{
+            connection::http_client::STALE_POOL_TLS_POLICY, worker::GrpcPolicyRefusal,
+        };
+        let mut policy = tonic::Status::unavailable(STALE_POOL_TLS_POLICY);
+        policy.set_source(Arc::new(GrpcPolicyRefusal(STALE_POOL_TLS_POLICY)));
+        assert_eq!(
+            answer(policy).await,
+            Asked::PolicyRefused(STALE_POOL_TLS_POLICY)
+        );
 
         let Err(refused) = smg_grpc_client::connect_channel("grpc://127.0.0.1:1").await else {
             panic!("nothing listens on port 1");
@@ -1997,6 +2035,53 @@ pub(crate) mod tests {
                 "{lost:?}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn a_fronted_back_that_meets_a_stale_tls_policy_returns_a_refusal_without_charging() {
+        use std::collections::HashSet;
+
+        use smg_worker::{
+            connection::{
+                backend_tls::{PoolBackendTlsRegistry, PoolTlsPolicyGuard},
+                http_client::STALE_POOL_TLS_POLICY,
+            },
+            inference_pool::InferencePoolKey,
+        };
+
+        let (url, engine) = mock_engine("m").await;
+        let url = url.replacen("http://", "grpc://", 1);
+        let pool_key = InferencePoolKey::new("ml", "fronted-pool").unwrap();
+        let tls_registry = Arc::new(PoolBackendTlsRegistry::new());
+        tls_registry.replace_snapshot(HashMap::new(), HashSet::from([pool_key.clone()]));
+        let guard = PoolTlsPolicyGuard::plaintext(Arc::clone(&tls_registry), pool_key);
+        let worker = BasicWorkerBuilder::new(&url)
+            .connection_mode(ConnectionMode::Grpc)
+            .runtime_type(RuntimeType::TokenSpeed)
+            .health_config(no_health_check())
+            .engine_connector(Fronting::around(Arc::new(Hosts)))
+            .http_client_policy_guard(guard)
+            .build();
+        let connection = worker.engine_connection().await.unwrap().unwrap();
+        let fronted = connection.downcast_arc::<Fronted>().expect("fronted");
+
+        // Revoke plaintext permission after the front is handed out, before `Fronted::make` runs:
+        // `made` must return `ConnectRefused` without recording a failed dial or caching `None`.
+        tls_registry.replace_snapshot(HashMap::new(), HashSet::new());
+        let err = made(&worker, &fronted)
+            .await
+            .err()
+            .expect("revoked plaintext policy must refuse the back");
+        assert!(
+            matches!(&err, WorkerError::ConnectRefused { reason, .. } if reason.contains(STALE_POOL_TLS_POLICY)),
+            "{err:?}"
+        );
+        assert!(fronted.standing().is_none());
+        let Back::Made { failed, .. } = &fronted.back else {
+            panic!("expected lazy back");
+        };
+        assert_eq!(failed.count(), 0);
+        engine.abort();
     }
 
     #[tokio::test(start_paused = true)]
@@ -2058,7 +2143,7 @@ pub(crate) mod tests {
             runtime: RuntimeType,
         ) -> Result<Arc<dyn EngineConnection>, EngineConnectError> {
             let stock = BackendConnector.connect_grpc(base_url, runtime).await?;
-            Fronted::over(Arc::new(NoEngine), stock).map_err(EngineConnectError::refused)
+            Fronted::over(Arc::new(NoEngine), stock).map_err(EngineConnectError::not_dialed)
         }
 
         async fn connect_zmq(&self, link: ZmqLink) -> Result<Arc<dyn EngineConnection>, String> {

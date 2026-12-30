@@ -447,7 +447,7 @@ async fn a_superseded_grpc_probe_stops_registration_even_when_the_call_fails() {
             use crate::worker::EngineConnectError;
             // Only the last runtime can report that the policy changed.
             if self.remaining.fetch_sub(1, Ordering::SeqCst) > 1 {
-                return Err(EngineConnectError::refused("another runtime"));
+                return Err(EngineConnectError::not_dialed("another runtime"));
             }
             if matches!(self.revoke, Revoke::Connect | Revoke::ConnectFailure) {
                 self.registry.replace(HashMap::new());

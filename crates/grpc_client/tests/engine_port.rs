@@ -239,7 +239,7 @@ async fn a_runtime_with_no_grpc_family_is_refused_by_name() {
         RuntimeType::Generic,
         RuntimeType::External,
     ] {
-        let expected = EngineConnectError::Refused(format!("Unknown runtime type: {runtime}"));
+        let expected = EngineConnectError::NotDialed(format!("Unknown runtime type: {runtime}"));
         assert_eq!(
             engine_port::connect(&url, runtime).await.err(),
             Some(expected.clone())
@@ -263,13 +263,19 @@ async fn a_runtime_with_no_grpc_family_is_refused_by_name() {
         .await
         .err()
         .expect("grpcs without TLS settings");
-    assert!(no_tls.is_refused(), "{no_tls:?}");
+    assert!(
+        matches!(no_tls, EngineConnectError::NotDialed(_)),
+        "{no_tls:?}"
+    );
     let schemeless = plain
         .connect_grpc_with("worker:8080", RuntimeType::Vllm, &dial)
         .await
         .err()
         .expect("schemeless origin");
-    assert!(schemeless.is_refused(), "{schemeless:?}");
+    assert!(
+        matches!(schemeless, EngineConnectError::NotDialed(_)),
+        "{schemeless:?}"
+    );
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
     let dead_addr = listener.local_addr().expect("addr");
     let _held = (
@@ -282,7 +288,10 @@ async fn a_runtime_with_no_grpc_family_is_refused_by_name() {
         .await
         .err()
         .expect("dead port");
-    assert!(!failed.is_refused(), "{failed:?}");
+    assert!(
+        matches!(failed, EngineConnectError::Failed(_)),
+        "{failed:?}"
+    );
     assert!(lock(&seen.calls).is_empty());
 }
 

@@ -1263,28 +1263,18 @@ impl std::error::Error for GrpcPolicyRefusal {}
 pub enum EngineConnectError {
     /// Refused locally before any dial: invalid address, missing TLS settings, unsupported
     /// runtime, invalid key, or a host's own pre-dial check.
-    Refused(String),
+    NotDialed(String),
     /// A dial was attempted and failed: connection refused, timeout, TLS handshake, or transport.
     Failed(String),
 }
 
 impl EngineConnectError {
-    pub fn refused(reason: impl std::fmt::Display) -> Self {
-        Self::Refused(reason.to_string())
+    pub fn not_dialed(reason: impl std::fmt::Display) -> Self {
+        Self::NotDialed(reason.to_string())
     }
 
     pub fn failed(reason: impl std::fmt::Display) -> Self {
         Self::Failed(reason.to_string())
-    }
-
-    pub fn is_refused(&self) -> bool {
-        matches!(self, Self::Refused(_))
-    }
-
-    pub fn reason(&self) -> &str {
-        match self {
-            Self::Refused(reason) | Self::Failed(reason) => reason,
-        }
     }
 
     /// Unwraps an [`EngineConnectError`] carried inside a boxed error, or classifies any other
@@ -1299,7 +1289,9 @@ impl EngineConnectError {
 
 impl std::fmt::Display for EngineConnectError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.reason())
+        match self {
+            Self::NotDialed(reason) | Self::Failed(reason) => f.write_str(reason),
+        }
     }
 }
 

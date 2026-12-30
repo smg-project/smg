@@ -2554,7 +2554,9 @@ impl WorkerManager {
             {
                 Ok(c) => c,
                 Err(e) => {
-                    if let WorkerError::ConnectionFailed { ref reason, .. } = e {
+                    if let WorkerError::ConnectionFailed { ref reason, .. }
+                    | WorkerError::ConnectRefused { ref reason, .. } = e
+                    {
                         if was_uninitialized
                             && reason.starts_with(GRPC_CONNECT_FAILED)
                             && !reason.contains(NO_ENGINE_CONNECTOR)

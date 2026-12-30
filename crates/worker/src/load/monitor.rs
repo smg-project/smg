@@ -5082,7 +5082,7 @@ mod native_loads_tests {
             _runtime: RuntimeType,
         ) -> Result<Arc<dyn EngineConnection>, crate::worker::EngineConnectError> {
             use crate::worker::EngineConnectError;
-            Err(EngineConnectError::refused(
+            Err(EngineConnectError::not_dialed(
                 "an HTTP worker connects no engine",
             ))
         }

@@ -290,7 +290,7 @@ async fn workers_built_or_rebuilt_by_the_gateway_carry_the_host_connector() {
     // request path refuses it by name, and dials nothing.
     assert!(matches!(
         get_backend_client(rebuilt.as_ref()).await,
-        Err(WorkerError::OperationFailed { reason, .. })
+        Err(WorkerError::ConnectRefused { reason, .. })
             if reason == "its engine connection is not the gateway's backend client"
     ));
 }

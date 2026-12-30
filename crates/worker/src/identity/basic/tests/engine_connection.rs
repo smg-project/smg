@@ -163,8 +163,7 @@ async fn a_grpc_worker_built_without_a_connector_refuses_its_connect() {
     assert!(
         matches!(
             &refusal,
-            WorkerError::OperationFailed { reason, .. }
-                if refusal.is_refused_connect() && reason.contains(NO_ENGINE_CONNECTOR)
+            WorkerError::ConnectRefused { reason, .. } if reason.contains(NO_ENGINE_CONNECTOR)
         ),
         "{refusal}"
     );
@@ -239,7 +238,7 @@ impl EngineConnector for RefusesFirst {
         _: &str,
         _: RuntimeType,
     ) -> Result<Arc<dyn EngineConnection>, EngineConnectError> {
-        Err(EngineConnectError::refused("the worker hands its dial"))
+        Err(EngineConnectError::not_dialed("the worker hands its dial"))
     }
 
     async fn connect_grpc_with(
@@ -249,7 +248,7 @@ impl EngineConnector for RefusesFirst {
         _: &EngineDial,
     ) -> Result<Arc<dyn EngineConnection>, EngineConnectError> {
         if self.0.fetch_add(1, Ordering::SeqCst) == 0 {
-            return Err(EngineConnectError::refused("no TLS settings"));
+            return Err(EngineConnectError::not_dialed("no TLS settings"));
         }
         Err(EngineConnectError::failed("connection refused"))
     }
@@ -273,9 +272,8 @@ async fn a_connect_refused_without_a_dial_is_told_from_one_that_failed() {
     assert!(
         matches!(
             &refused,
-            WorkerError::OperationFailed { reason, .. }
-                if refused.is_refused_connect()
-                    && *reason == format!("{GRPC_CONNECT_FAILED}no TLS settings")
+            WorkerError::ConnectRefused { reason, .. }
+                if *reason == format!("{GRPC_CONNECT_FAILED}no TLS settings")
         ),
         "{refused:?}"
     );
@@ -284,8 +282,7 @@ async fn a_connect_refused_without_a_dial_is_told_from_one_that_failed() {
         matches!(
             &failed,
             WorkerError::ConnectionFailed { reason, .. }
-                if !failed.is_refused_connect()
-                    && *reason == format!("{GRPC_CONNECT_FAILED}connection refused")
+                if *reason == format!("{GRPC_CONNECT_FAILED}connection refused")
         ),
         "{failed:?}"
     );
@@ -299,11 +296,58 @@ async fn a_connect_refused_without_a_dial_is_told_from_one_that_failed() {
         matches!(
             &after_probe,
             WorkerError::ConnectionFailed { reason, .. }
-                if !after_probe.is_refused_connect()
-                    && *reason == format!("{GRPC_CONNECT_FAILED}connection refused")
+                if *reason == format!("{GRPC_CONNECT_FAILED}connection refused")
         ),
         "a refused probe must not mask a later dial failure: {after_probe:?}"
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn concurrent_refused_connects_do_not_poison_queued_callers() {
+    #[derive(Debug, Default)]
+    struct SlowRefusal(AtomicUsize);
+
+    #[async_trait]
+    impl EngineConnector for SlowRefusal {
+        async fn connect_grpc(
+            &self,
+            _: &str,
+            _: RuntimeType,
+        ) -> Result<Arc<dyn EngineConnection>, EngineConnectError> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            Err(EngineConnectError::not_dialed("no TLS settings"))
+        }
+
+        async fn connect_zmq(&self, _: ZmqLink) -> Result<Arc<dyn EngineConnection>, String> {
+            Err("a gRPC connector".to_string())
+        }
+
+        async fn dial_grpc(&self, _: &str, _: Duration) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    let connector = Arc::new(SlowRefusal::default());
+    let worker = grpc_worker()
+        .engine_connector(Arc::clone(&connector) as Arc<dyn EngineConnector>)
+        .build();
+    let (first, second, third) = tokio::join!(
+        worker.engine_connection(),
+        worker.engine_connection(),
+        worker.engine_connection(),
+    );
+    for result in [first, second, third] {
+        let err = result.err().expect("refused");
+        assert!(
+            matches!(
+                &err,
+                WorkerError::ConnectRefused { reason, .. } if reason.contains("no TLS settings")
+            ),
+            "queued callers behind a NotDialed error must stay ConnectRefused: {err:?}"
+        );
+    }
+    assert_eq!(connector.0.load(Ordering::SeqCst), 3);
 }
 
 #[tokio::test]
@@ -488,8 +532,7 @@ async fn grpc_engine_connection_fails_closed_when_pool_tls_guard_turns_stale_dur
     assert!(
         matches!(
             &first_err,
-            WorkerError::OperationFailed { reason, .. }
-                if first_err.is_refused_connect() && reason == STALE_POOL_TLS_POLICY
+            WorkerError::ConnectRefused { reason, .. } if reason == STALE_POOL_TLS_POLICY
         ),
         "expected STALE_POOL_TLS_POLICY, got {first_err:?}"
     );
@@ -507,8 +550,7 @@ async fn grpc_engine_connection_fails_closed_when_pool_tls_guard_turns_stale_dur
     assert!(
         matches!(
             &second_err,
-            WorkerError::OperationFailed { reason, .. }
-                if second_err.is_refused_connect() && reason == STALE_POOL_TLS_POLICY
+            WorkerError::ConnectRefused { reason, .. } if reason == STALE_POOL_TLS_POLICY
         ),
         "expected STALE_POOL_TLS_POLICY, got {second_err:?}"
     );

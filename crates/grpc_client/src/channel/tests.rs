@@ -806,7 +806,10 @@ async fn a_connect_error_marks_a_refusal_only_when_nothing_was_dialed() {
         let connected = super::connect_channel_with(endpoint, DEFAULT_CONNECT_TIMEOUT, &dial).await;
         let failure = connected.err().expect("nothing listens there");
         assert_eq!(
-            EngineConnectError::from_boxed(failure).is_refused(),
+            matches!(
+                EngineConnectError::from_boxed(failure),
+                EngineConnectError::NotDialed(_)
+            ),
             is_refusal,
             "{endpoint}"
         );

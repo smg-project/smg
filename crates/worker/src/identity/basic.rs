@@ -2440,7 +2440,7 @@ impl Worker for BasicWorker {
                                         .connect_grpc_with(self.metadata.base_url(), runtime, &dial)
                                         .await
                                 }
-                                None => Err(EngineConnectError::refused(NO_ENGINE_CONNECTOR)),
+                                None => Err(EngineConnectError::not_dialed(NO_ENGINE_CONNECTOR)),
                             };
                             if !self.http_client.is_policy_current() {
                                 return Err(stale_err());
@@ -2460,12 +2460,12 @@ impl Worker for BasicWorker {
                                         e
                                     );
                                     match e {
-                                        EngineConnectError::Refused(reason) => {
+                                        EngineConnectError::NotDialed(reason) => {
                                             Err(refused(&format!("{GRPC_CONNECT_FAILED}{reason}")))
                                         }
-                                        EngineConnectError::Failed(reason) => {
-                                            Err(failure(&self.engine_connection.failed.record(reason)))
-                                        }
+                                        EngineConnectError::Failed(reason) => Err(failure(
+                                            &self.engine_connection.failed.record(reason),
+                                        )),
                                     }
                                 }
                             }

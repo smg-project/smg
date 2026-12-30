@@ -1,7 +1,10 @@
 use std::sync::Arc;
 
-use axum::response::Response;
-use smg_worker::identity::basic::{ConnectionMode, Worker};
+use axum::{http::StatusCode, response::Response};
+use smg_worker::identity::{
+    basic::{ConnectionMode, ConnectionModeExt, Worker, WorkerTypeExt},
+    error::WorkerError,
+};
 use tracing::error;
 
 use crate::routers::{
@@ -10,7 +13,6 @@ use crate::routers::{
     grpc::{
         backend_client::{get_backend_client, BackendClient},
         context::{ClientSelection, WorkerSelection},
-        utils::stream_failure::UpstreamClass,
     },
 };
 
@@ -67,6 +69,8 @@ pub(crate) async fn acquire_clients(
 async fn get_backend_client_from_worker(
     worker: &Arc<dyn Worker>,
 ) -> Result<BackendClient, Response> {
+    use crate::observability::metrics::{metrics_labels, Metrics};
+
     let client_arc = get_backend_client(worker.as_ref())
         .await
         .map_err(|e| {
@@ -76,13 +80,18 @@ async fn get_backend_client_from_worker(
                 "Failed to get backend client from worker"
             );
             let code = "get_backend_client_failed";
-            if *worker.connection_mode() != ConnectionMode::Grpc || e.is_refused_connect() {
+            if *worker.connection_mode() != ConnectionMode::Grpc
+                || !matches!(e, WorkerError::ConnectionFailed { .. })
+            {
                 return error::internal_error(code, format!("Failed to get backend client: {e}"));
             }
-            let failed_redial = tonic::Status::unavailable("");
-            UpstreamClass::account_collected_failure(worker.as_ref(), &failed_redial);
+            Metrics::record_worker_error(
+                worker.worker_type().as_metric_label(),
+                worker.connection_mode().as_metric_label(),
+                metrics_labels::ERROR_BACKEND,
+            );
             let mut failure = error::service_unavailable(code, "Failed to connect to the worker");
-            mark_pending_charge(&mut failure, worker, 503);
+            mark_pending_charge(&mut failure, worker, StatusCode::BAD_GATEWAY.as_u16());
             failure
         })?
         .ok_or_else(|| {

@@ -2091,28 +2091,51 @@ async fn a_pool_of_open_breakers_ends_the_retry_window_at_once() {
 
 #[test]
 fn a_failed_first_connect_is_a_503_that_charges_the_worker_and_its_error_metric() {
-    use smg_worker::test_support::{without_runtime_state, RefusedAddress};
+    use smg_worker::{
+        health::resilience::ResolvedResilience,
+        test_support::{without_runtime_state, RefusedAddress},
+    };
     use WorkerType::{Decode, Prefill, Regular};
 
     let rt = current_thread_runtime();
-    for (mode, dead_type, role_label, live_side, wrap_unobservable) in [
-        (Mode::Regular, Regular, "regular", None, false),
-        (Mode::Regular, Regular, "regular", None, true),
-        (Mode::PrefillDecode, Prefill, "prefill", Some(Decode), false),
-        (Mode::PrefillDecode, Decode, "decode", Some(Prefill), false),
+    for (mode, dead_type, role_label, live_side, wrap_unobservable, cap_503) in [
+        (Mode::Regular, Regular, "regular", None, false, false),
+        (Mode::Regular, Regular, "regular", None, true, false),
+        (Mode::Regular, Regular, "regular", None, false, true),
+        (
+            Mode::PrefillDecode,
+            Prefill,
+            "prefill",
+            Some(Decode),
+            false,
+            false,
+        ),
+        (
+            Mode::PrefillDecode,
+            Decode,
+            "decode",
+            Some(Prefill),
+            false,
+            false,
+        ),
     ] {
         let recorder = PrometheusBuilder::new().build_recorder();
         metrics::with_local_recorder(&recorder, || {
             rt.block_on(async {
                 let address = RefusedAddress::reserve();
                 let registry = Arc::new(WorkerRegistry::new());
-                let dead: Arc<dyn Worker> = if wrap_unobservable {
+                let dead: Arc<dyn Worker> = if wrap_unobservable || cap_503 {
+                    let mut resilience = ResolvedResilience::default();
+                    if cap_503 {
+                        resilience.capacity_status_codes = [503].into_iter().collect();
+                    }
                     let inner: Arc<dyn Worker> = Arc::new(
                         BasicWorkerBuilder::new(format!("grpc://127.0.0.1:{}", address.port()))
                             .worker_type(dead_type)
                             .connection_mode(ConnectionMode::Grpc)
                             .runtime_type(RuntimeType::TokenSpeed)
                             .model(ModelCard::new(MODEL))
+                            .resilience(resilience)
                             .circuit_breaker_config(CircuitBreakerConfig {
                                 failure_threshold: 2,
                                 success_threshold: 1,
@@ -2125,9 +2148,13 @@ fn a_failed_first_connect_is_a_503_that_charges_the_worker_and_its_error_metric(
                             })
                             .build(),
                     );
-                    let wrapped = without_runtime_state(inner);
-                    registry.register(Arc::clone(&wrapped)).expect("register");
-                    wrapped
+                    let worker = if wrap_unobservable {
+                        without_runtime_state(inner)
+                    } else {
+                        inner
+                    };
+                    registry.register(Arc::clone(&worker)).expect("register");
+                    worker
                 } else {
                     register_side_with_breaker(&registry, address.port(), dead_type, 2)
                 };
@@ -2323,9 +2350,17 @@ async fn a_failed_connect_behind_the_build_is_a_503_charged_once_per_request() {
 
 #[test]
 fn a_connect_the_gateway_refuses_itself_is_no_failure_of_the_worker() {
+    use std::any::Any;
+
     use smg_worker::{
         connection::engine::{EngineConnectError, EngineConnection, EngineConnector, ZmqLink},
+        health::resilience::ResolvedResilience,
+        identity::{
+            basic::WorkerMetadata,
+            error::{WorkerError, WorkerResult},
+        },
         test_support::NoEngine,
+        worker::WorkerStatus,
     };
 
     use crate::routers::grpc::backend_client::{
@@ -2376,7 +2411,92 @@ fn a_connect_the_gateway_refuses_itself_is_no_failure_of_the_worker() {
             .circuit_breaker_config(cb.clone())
             .health_config(no_hc.clone())
     };
-    let cases: [(&str, Arc<dyn Worker>); 6] = [
+    #[derive(Debug)]
+    struct FixedConnectErrorWorker {
+        inner: Arc<dyn Worker>,
+        make_err: fn(&str) -> WorkerError,
+    }
+
+    #[async_trait::async_trait]
+    impl Worker for FixedConnectErrorWorker {
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+        fn url(&self) -> &str {
+            self.inner.url()
+        }
+        fn api_key(&self) -> Option<&String> {
+            self.inner.api_key()
+        }
+        fn worker_type(&self) -> &WorkerType {
+            self.inner.worker_type()
+        }
+        fn connection_mode(&self) -> &ConnectionMode {
+            self.inner.connection_mode()
+        }
+        fn status(&self) -> WorkerStatus {
+            self.inner.status()
+        }
+        fn set_status(&self, status: WorkerStatus) {
+            self.inner.set_status(status);
+        }
+        fn load(&self) -> usize {
+            self.inner.load()
+        }
+        fn increment_load(&self) {
+            self.inner.increment_load();
+        }
+        fn decrement_load(&self) {
+            self.inner.decrement_load();
+        }
+        fn routing_key_load(&self) -> usize {
+            self.inner.routing_key_load()
+        }
+        fn routing_key_inflight(&self, routing_key: &str) -> usize {
+            self.inner.routing_key_inflight(routing_key)
+        }
+        fn increment_routing_key_load(&self, routing_key: &str) {
+            self.inner.increment_routing_key_load(routing_key);
+        }
+        fn decrement_routing_key_load(&self, routing_key: &str) {
+            self.inner.decrement_routing_key_load(routing_key);
+        }
+        fn processed_requests(&self) -> usize {
+            self.inner.processed_requests()
+        }
+        fn increment_processed(&self) {
+            self.inner.increment_processed();
+        }
+        fn metadata(&self) -> &WorkerMetadata {
+            self.inner.metadata()
+        }
+        fn circuit_breaker_state(&self) -> CircuitState {
+            self.inner.circuit_breaker_state()
+        }
+        fn circuit_breaker_can_execute(&self) -> bool {
+            self.inner.circuit_breaker_can_execute()
+        }
+        fn record_circuit_breaker_outcome(&self, success: bool) {
+            self.inner.record_circuit_breaker_outcome(success);
+        }
+        fn resilience(&self) -> &ResolvedResilience {
+            self.inner.resilience()
+        }
+        fn http_client(&self) -> Arc<reqwest::Client> {
+            self.inner.http_client()
+        }
+        fn http_client_handle_if_initialized(&self) -> Option<Arc<reqwest::Client>> {
+            self.inner.http_client_handle_if_initialized()
+        }
+        async fn check_health_async(&self) -> WorkerResult<()> {
+            self.inner.check_health_async().await
+        }
+        async fn engine_connection(&self) -> WorkerResult<Option<Arc<dyn EngineConnection>>> {
+            Err((self.make_err)(self.inner.url()))
+        }
+    }
+
+    let cases: [(&str, Arc<dyn Worker>); 8] = [
         (
             "a key that no header takes",
             Arc::new(
@@ -2413,6 +2533,30 @@ fn a_connect_the_gateway_refuses_itself_is_no_failure_of_the_worker() {
                 cb.clone(),
                 no_hc.clone(),
             ),
+        ),
+        (
+            "a custom worker returning InvalidConfiguration",
+            Arc::new(FixedConnectErrorWorker {
+                inner: Arc::new(
+                    base(format!("grpc://127.0.0.1:{port}"), RuntimeType::TokenSpeed).build(),
+                ),
+                make_err: |_| WorkerError::InvalidConfiguration {
+                    message: "bad worker setup".to_string(),
+                },
+            }),
+        ),
+        (
+            "a custom worker returning OperationFailed",
+            Arc::new(FixedConnectErrorWorker {
+                inner: Arc::new(
+                    base(format!("grpc://127.0.0.1:{port}"), RuntimeType::TokenSpeed).build(),
+                ),
+                make_err: |url| WorkerError::OperationFailed {
+                    url: url.to_string(),
+                    operation: "Connection".to_string(),
+                    reason: "not a dial failure".to_string(),
+                },
+            }),
         ),
     ];
     for (refusal, worker) in cases {

@@ -58,7 +58,7 @@ fn engine_connector_defaults_to_no_tls() {
             _: &str,
             _: RuntimeType,
         ) -> Result<Arc<dyn EngineConnection>, EngineConnectError> {
-            Err(EngineConnectError::refused("unused"))
+            Err(EngineConnectError::not_dialed("unused"))
         }
 
         async fn connect_zmq(&self, _: ZmqLink) -> Result<Arc<dyn EngineConnection>, String> {
