@@ -2804,6 +2804,7 @@ async fn a_partial_group_registration_removes_only_its_acquired_rank_and_keeps_f
     use wfaas::{FunctionStep, StepDefinition, StepResult, WorkflowContext, WorkflowDefinition};
 
     use crate::{
+        admin::worker_service::WorkerServiceError,
         app_context::testing::live_app_context,
         routers::grpc::backend_client::BasicWorkerBuilder,
         workflow::{
@@ -2812,144 +2813,173 @@ async fn a_partial_group_registration_removes_only_its_acquired_rank_and_keeps_f
         },
     };
 
-    let context = live_app_context();
-    let queue = context.worker_job_queue.get().expect("the queue");
-    let registry = &context.worker_registry;
-    let engines = workflow_engines(&context).expect("the engines");
-    let base = "http://10.0.0.24:8000";
-    let make_rank = |rank| -> Arc<dyn Worker> {
-        Arc::new(
-            BasicWorkerBuilder::new("http://10.0.0.24:8000")
-                .dp_config(rank, 2)
-                .build(),
-        )
-    };
+    for cancel in [true, false] {
+        let context = live_app_context();
+        let queue = context.worker_job_queue.get().expect("the queue");
+        let registry = &context.worker_registry;
+        let engines = workflow_engines(&context).expect("the engines");
+        let base = "http://10.0.0.24:8000";
+        let make_rank = |rank| -> Arc<dyn Worker> {
+            Arc::new(
+                BasicWorkerBuilder::new("http://10.0.0.24:8000")
+                    .dp_config(rank, 2)
+                    .build(),
+            )
+        };
 
-    // Two-rank batch: another owner (e.g. mesh import) claims rank 1 right after rank 0 lands
-    // inside write_batch, so RegisterWorkersStep fails mid-batch on rank 1.
-    let prepare_step = FunctionStep::new(move |run: &mut WorkflowContext<WorkerWorkflowData>| {
-        run.data.actual_workers = Some(vec![make_rank(0), make_rank(1)]);
-        Box::pin(async { Ok(StepResult::Success) })
-    });
-    engines
-        .worker_registration
-        .register_workflow(
-            WorkflowDefinition::new("worker_registration", "Two-rank partial batch failure")
-                .add_step(
-                    StepDefinition::new(
-                        "prepare_workers",
-                        "Prepare two ranks",
-                        Arc::new(prepare_step),
-                    )
-                    .with_retry(single_attempt()),
-                )
-                .add_step(
-                    StepDefinition::new(
-                        "register_workers",
-                        "Register two ranks",
-                        Arc::new(RegisterWorkersStep),
-                    )
-                    .with_retry(single_attempt())
-                    .depends_on(&["prepare_workers"]),
-                ),
-        )
-        .unwrap();
-
-    let removal_started = Arc::new(Notify::new());
-    let removal_release = Arc::new(Notify::new());
-    let pause_removal = {
-        let removal_started = Arc::clone(&removal_started);
-        let removal_release = Arc::clone(&removal_release);
-        FunctionStep::new(
-            move |_run: &mut WorkflowContext<WorkerRemovalWorkflowData>| {
-                let removal_started = Arc::clone(&removal_started);
-                let removal_release = Arc::clone(&removal_release);
-                Box::pin(async move {
-                    removal_started.notify_one();
-                    removal_release.notified().await;
-                    Ok(StepResult::Success)
-                })
-            },
-        )
-    };
-    engines
-        .worker_removal
-        .register_workflow(
-            WorkflowDefinition::new("worker_removal", "Pause during cleanup removal")
-                .add_step(
-                    StepDefinition::new("pause_removal", "Pause removal", Arc::new(pause_removal))
+        // Two-rank batch: another owner (e.g. mesh import) claims rank 1 right after rank 0 lands
+        // inside write_batch, so RegisterWorkersStep fails mid-batch on rank 1.
+        let prepare_step =
+            FunctionStep::new(move |run: &mut WorkflowContext<WorkerWorkflowData>| {
+                run.data.actual_workers = Some(vec![make_rank(0), make_rank(1)]);
+                Box::pin(async { Ok(StepResult::Success) })
+            });
+        engines
+            .worker_registration
+            .register_workflow(
+                WorkflowDefinition::new("worker_registration", "Two-rank partial batch failure")
+                    .add_step(
+                        StepDefinition::new(
+                            "prepare_workers",
+                            "Prepare two ranks",
+                            Arc::new(prepare_step),
+                        )
                         .with_retry(single_attempt()),
-                )
-                .add_step(
-                    StepDefinition::new(
-                        "find_workers_to_remove",
-                        "Find workers to remove",
-                        Arc::new(FindWorkersToRemoveStep),
                     )
-                    .with_retry(single_attempt())
-                    .depends_on(&["pause_removal"]),
-                )
-                .add_step(
-                    StepDefinition::new(
-                        "remove_from_worker_registry",
-                        "Remove workers from registry",
-                        Arc::new(RemoveFromWorkerRegistryStep),
-                    )
-                    .with_retry(single_attempt())
-                    .depends_on(&["find_workers_to_remove"]),
-                ),
-        )
-        .unwrap();
+                    .add_step(
+                        StepDefinition::new(
+                            "register_workers",
+                            "Register two ranks",
+                            Arc::new(RegisterWorkersStep),
+                        )
+                        .with_retry(single_attempt())
+                        .depends_on(&["prepare_workers"]),
+                    ),
+            )
+            .unwrap();
 
-    let foreign_claimed = Arc::new(AtomicBool::new(false));
-    {
-        let registry = Arc::clone(registry);
-        let foreign_claimed = Arc::clone(&foreign_claimed);
-        registration_hold::on_after_register(&format!("{base}@0"), move || {
-            registry
-                .register(make_rank(1))
-                .expect("foreign owner claims rank 1 after precheck");
-            foreign_claimed.store(true, Ordering::Relaxed);
-        });
+        let removal_started = Arc::new(Notify::new());
+        let removal_release = Arc::new(Notify::new());
+        let paused_once = Arc::new(AtomicBool::new(false));
+        let pause_removal = {
+            let removal_started = Arc::clone(&removal_started);
+            let removal_release = Arc::clone(&removal_release);
+            let paused_once = Arc::clone(&paused_once);
+            FunctionStep::new(
+                move |_run: &mut WorkflowContext<WorkerRemovalWorkflowData>| {
+                    let removal_started = Arc::clone(&removal_started);
+                    let removal_release = Arc::clone(&removal_release);
+                    let paused_once = Arc::clone(&paused_once);
+                    Box::pin(async move {
+                        if !paused_once.swap(true, Ordering::Relaxed) {
+                            removal_started.notify_one();
+                            removal_release.notified().await;
+                        }
+                        Ok(StepResult::Success)
+                    })
+                },
+            )
+        };
+        engines
+            .worker_removal
+            .register_workflow(
+                WorkflowDefinition::new("worker_removal", "Pause during cleanup removal")
+                    .add_step(
+                        StepDefinition::new(
+                            "pause_removal",
+                            "Pause removal",
+                            Arc::new(pause_removal),
+                        )
+                        .with_retry(single_attempt()),
+                    )
+                    .add_step(
+                        StepDefinition::new(
+                            "find_workers_to_remove",
+                            "Find workers to remove",
+                            Arc::new(FindWorkersToRemoveStep),
+                        )
+                        .with_retry(single_attempt())
+                        .depends_on(&["pause_removal"]),
+                    )
+                    .add_step(
+                        StepDefinition::new(
+                            "remove_from_worker_registry",
+                            "Remove workers from registry",
+                            Arc::new(RemoveFromWorkerRegistryStep),
+                        )
+                        .with_retry(single_attempt())
+                        .depends_on(&["find_workers_to_remove"]),
+                    ),
+            )
+            .unwrap();
+
+        let hold = cancel.then(|| registration_hold::place(&format!("{base}@0")));
+        let foreign_claimed = Arc::new(AtomicBool::new(false));
+        {
+            let registry = Arc::clone(registry);
+            let foreign_claimed = Arc::clone(&foreign_claimed);
+            registration_hold::on_after_register(&format!("{base}@0"), move || {
+                registry
+                    .register(make_rank(1))
+                    .expect("foreign owner claims rank 1 after precheck");
+                foreign_claimed.store(true, Ordering::Relaxed);
+            });
+        }
+
+        let post = add_worker(base, WorkerRegistrationMode::CreateOnly);
+        assert!(queue.claim_if_idle(&post), "cancel={cancel}");
+        let id = registry.reserve_id_for_url(base);
+        queue.submit_claimed(post).await.expect("POST submitted");
+        if let Some(hold) = hold {
+            tokio::time::timeout(Duration::from_secs(30), hold.reached.notified())
+                .await
+                .expect("registration reaches hold before write_batch");
+            let deleted = context.worker_service.delete_worker(id.as_str()).await;
+            assert!(deleted.is_ok(), "{deleted:?}");
+            hold.release.notify_one();
+        }
+        tokio::time::timeout(Duration::from_secs(30), removal_started.notified())
+            .await
+            .expect("cleanup removal starts after partial batch failure");
+        assert!(
+            foreign_claimed.load(Ordering::Relaxed),
+            "cancel={cancel}: foreign owner claimed rank 1 during write_batch"
+        );
+
+        // While cleanup removal is in flight, GET /workers/{id} still reports the failed POST
+        // (and 404 when cancelled by DELETE), never RemoveWorker processing.
+        let shown = context.worker_service.get_worker(id.as_str());
+        if cancel {
+            let err = shown.err();
+            assert!(
+                matches!(err, Some(WorkerServiceError::NotFound { .. })),
+                "cancelled registration answers 404 during cleanup: {err:?}"
+            );
+        } else {
+            let status = shown
+                .expect("GET reports failed registration during cleanup")
+                .0
+                .job_status
+                .expect("failed status under id");
+            assert_eq!(status.job_type, Job::REGISTRATION_TYPE);
+            assert_eq!(status.status, "failed");
+        }
+
+        // Rebuild acquired rank 0 before FindWorkersToRemoveStep: it still leaves, rank 1 stays.
+        let r0 = registry.get_id_by_url(&format!("{base}@0")).unwrap();
+        let r1_foreign = registry.get_id_by_url(&format!("{base}@1")).unwrap();
+        assert!(registry.replace_claiming_local(&r0, make_rank(0), 0));
+
+        removal_release.notify_one();
+        wait_for_the_jobs_at(&context, base).await;
+        assert_eq!(
+            standing_at(&context, base),
+            vec![format!("{base}@1")],
+            "cancel={cancel}: unowned rank 1 stays while rebuilt acquired rank 0 leaves"
+        );
+        assert!(registry.get(&r1_foreign).is_some());
+        assert_eq!(registry.get_url_by_id(&id), None);
     }
-
-    let post = add_worker(base, WorkerRegistrationMode::CreateOnly);
-    assert!(queue.claim_if_idle(&post));
-    let id = registry.reserve_id_for_url(base);
-    queue.submit_claimed(post).await.expect("POST submitted");
-    tokio::time::timeout(Duration::from_secs(30), removal_started.notified())
-        .await
-        .expect("cleanup removal starts after partial batch failure");
-    assert!(
-        foreign_claimed.load(Ordering::Relaxed),
-        "foreign owner claimed rank 1 during write_batch"
-    );
-
-    // While cleanup removal is in flight, GET /workers/{id} still reports the failed POST.
-    let status = context
-        .worker_service
-        .get_worker(id.as_str())
-        .expect("GET reports failed registration during cleanup")
-        .0
-        .job_status
-        .expect("failed status under id");
-    assert_eq!(status.job_type, Job::REGISTRATION_TYPE);
-    assert_eq!(status.status, "failed");
-
-    // Rebuild acquired rank 0 before FindWorkersToRemoveStep: it still leaves, rank 1 stays.
-    let r0 = registry.get_id_by_url(&format!("{base}@0")).unwrap();
-    let r1_foreign = registry.get_id_by_url(&format!("{base}@1")).unwrap();
-    assert!(registry.replace_claiming_local(&r0, make_rank(0), 0));
-
-    removal_release.notify_one();
-    wait_for_the_jobs_at(&context, base).await;
-    assert_eq!(
-        standing_at(&context, base),
-        vec![format!("{base}@1")],
-        "unowned rank 1 stays while rebuilt acquired rank 0 leaves"
-    );
-    assert!(registry.get(&r1_foreign).is_some());
-    assert_eq!(registry.get_url_by_id(&id), None);
 }
 
 #[tokio::test]

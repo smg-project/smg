@@ -22,8 +22,8 @@ pub enum Pin {
     Held { id: WorkerId, revision: u64 },
 }
 
-/// Read the removal's pin for a URL. A held revision still needs to be checked
-/// at the drain, since the worker can move after the pin was read.
+/// Read the removal's pin for a URL. A revision the request pinned still needs to be checked at
+/// the drain, since the worker can move after the pin was read.
 pub fn pin<G: Generation>(
     registry: &WorkerRegistry<G>,
     pins: Option<&HashMap<String, Option<u64>>>,

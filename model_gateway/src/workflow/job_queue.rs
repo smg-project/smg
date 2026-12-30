@@ -675,9 +675,9 @@ impl JobHost for AppContext {
                         if state.status == WorkflowStatus::Cancelled {
                             run.ended_by_delete.store(true, Ordering::Relaxed);
                         }
-                        // Only ids this registration acquired leave (at any revision under those
-                        // ids); a worker claimed under a fresh id stays, and the step record alone
-                        // can be read before its end.
+                        // A POST's acquired ids leave at any revision, a discovery run's workers
+                        // only at the revision registered. A worker claimed under a fresh id
+                        // stays, and the step record alone can be read before its end.
                         let entries = registered_entries(&context.worker_registry, &state);
                         Err(if entries.is_empty() {
                             if registered_in(&state) {
