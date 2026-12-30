@@ -11055,7 +11055,6 @@ fn which_walks_ask_by_the_folded_forms() {
         let counted = Walks::counted();
         for (walk, name) in [
             (Walks::NONE, "a walk not tagged"),
-            (Walks::CASED_BLOCKS, "the cased block walk"),
             (Walks::CASED_ASKED_AHEAD, "the cased walk that asks ahead"),
         ] {
             assert_eq!(
@@ -11074,6 +11073,7 @@ fn which_walks_ask_by_the_folded_forms() {
         for walk in 0..Walks::COUNT {
             total.units[walk] += counted.units[walk];
             total.folded_reads[walk] += counted.folded_reads[walk];
+            total.in_window_reads[walk] += counted.in_window_reads[walk];
             total.split_reads[walk] += counted.split_reads[walk];
             total.folded_compares[walk] += counted.folded_compares[walk];
         }
@@ -11086,6 +11086,7 @@ fn which_walks_ask_by_the_folded_forms() {
     for (walk, name) in [
         (Walks::SINGLE_STAGE, "encode_single_stage"),
         (Walks::UNCASED_BLOCKS, "the uncased block walk"),
+        (Walks::CASED_BLOCKS, "the cased block walk"),
         (Walks::CHAIN, "the chain"),
     ] {
         assert!(
@@ -11095,6 +11096,13 @@ fn which_walks_ask_by_the_folded_forms() {
         );
     }
     assert!(
+        total.in_window_reads[Walks::CASED_BLOCKS] > 0
+            && total.in_window_reads[Walks::UNCASED_BLOCKS] == 0
+            && total.folded_reads[Walks::CASED_BLOCKS]
+                == total.in_window_reads[Walks::CASED_BLOCKS],
+        "only cased blocks take in_window and never at_folded on misses: {total:?}"
+    );
+    assert!(
         total.folded_reads[Walks::UNCASED_ASKED_AHEAD] > 0,
         "the uncased walk that asks ahead reads by the folded form: {total:?}"
     );
@@ -11103,6 +11111,227 @@ fn which_walks_ask_by_the_folded_forms() {
             assert_eq!(
                 total.split_reads[walk], 0,
                 "only the chain walk takes in_window_split (walk {walk}): {total:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn single_stage_blocks_in_place_tail_edge_long_words_and_declined() {
+    let mut state = 0x5C0F_E000_0000_1257u64;
+    let cased_shape = Shape {
+        name: "cased-blocks-inplace",
+        normalizer: Normalizer::None,
+        pre_tokenizers: vec![
+            split(CASED, SplitDelimiterBehavior::Isolated, false),
+            byte_level(false),
+        ],
+        ignore_merges: false,
+        special: &["<|endoftext|>"],
+        added: &[],
+        stripped: &[],
+    };
+    let uncased_shape = shapes()
+        .into_iter()
+        .find(|s| s.name == "cl100k-ignore-merges")
+        .expect("cl100k shape");
+    let prefix = "Alpha beta Gamma delta 12345 foo/bar don't stop. ".repeat(14);
+    assert!(prefix.len() >= block::MIN_BYTES);
+
+    for (walk, shape) in [
+        (Walks::CASED_BLOCKS, &cased_shape),
+        (Walks::UNCASED_BLOCKS, &uncased_shape),
+    ] {
+        let tok = tokenizer_of(shape, &mut state);
+        let nat = seeded(&tok);
+        let check = |label: &str, text: &str| -> Walks {
+            let want = tok.encode(text, false).expect("ref").get_ids().to_vec();
+            let mut last = Walks::NONE_YET;
+            for pass in 0..2 {
+                Walks::reset();
+                let got = nat
+                    .encode_with(Some(tok.get_model()), text, false, false)
+                    .expect("native");
+                assert_eq!(got, want, "{} {label} pass={pass}", shape.name);
+                let w = Walks::counted();
+                assert!(
+                    w.units[walk] > 0
+                        && w.folded_reads[walk] > 0
+                        && (walk != Walks::CASED_BLOCKS
+                            || w.folded_reads[walk] == w.in_window_reads[walk]),
+                    "{} {label} must use block walk without folded misses: {w:?}",
+                    shape.name
+                );
+                last = w;
+            }
+            last
+        };
+        // Every single-piece length 1..=48 ending at every offset 0..=20 from the unit's end.
+        let letters = "abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuv";
+        let pad = " 12345678901234567890";
+        for len in 1..=48 {
+            for off in 0..=20 {
+                let text = format!("{prefix}\n{}{}", &letters[..len], &pad[..off]);
+                let w = check(&format!("tail_len{len}_off{off}"), &text);
+                if walk == Walks::CASED_BLOCKS {
+                    assert_eq!(
+                        w.in_window_longs[walk],
+                        usize::from(len > SHORT_PIECE_MAX_BYTES),
+                        "len={len} off={off} must stay one piece across the 15/16-byte split"
+                    );
+                    if off == 0 && len == SHORT_PIECE_MAX_BYTES {
+                        assert_eq!(
+                            w.in_window_edges[walk], 1,
+                            "15-byte piece at off=0 must cross the tail-edge arm"
+                        );
+                    }
+                    if off == 1 && len == SHORT_PIECE_MAX_BYTES {
+                        assert_eq!(
+                            w.in_window_edges[walk], 1,
+                            "15-byte piece at off=1 stays in-window; only the pad hits tail-edge"
+                        );
+                    }
+                    if off == 0 && len == SHORT_PIECE_MAX_BYTES + 1 {
+                        assert_eq!(
+                            w.in_window_edges[walk], 0,
+                            "16-byte piece at off=0 must take the long arm, not the tail-edge arm"
+                        );
+                    }
+                }
+            }
+        }
+        // Mixed case, non-ASCII scripts, and a >4-token short piece hitting the spill table.
+        for (label, tail) in [
+            ("mixed_case", " Hello hello HELLO HeLLo World world WORLD!"),
+            (
+                "non_ascii",
+                " שלום עולם العربية 한국어 日本語 😀👍🏽 TailWord",
+            ),
+            (
+                "spill_short_piece",
+                " qzxvjwkp qzxvjwkp qzxvjwkp trailing words here",
+            ),
+        ] {
+            check(label, &format!("{prefix}{tail}"));
+            if label == "spill_short_piece" && walk == Walks::CASED_BLOCKS {
+                assert!(
+                    nat.thread_piece_cache().borrow().packed.spill_len() > 0,
+                    "spill_short_piece must populate the spill table"
+                );
+            }
+        }
+        // Fixed-seed sweep around block edges and mixed lengths.
+        let frags = [
+            "Hello ",
+            "hello ",
+            "CamelCaseWord ",
+            "supercalifragilisticexpialidocious ",
+            "12345 ",
+            "a/b/c ",
+            "don't ",
+            "caf\u{e9} ",
+            "שלום ",
+            "한국어 ",
+            "\n  ",
+        ];
+        for i in 0..80 {
+            let mut s = prefix.clone();
+            for _ in 0..(4 + (pseudo_random(&mut state) % 16) as usize) {
+                s.push_str(frags[(pseudo_random(&mut state) as usize) % frags.len()]);
+            }
+            check(&format!("seeded_{i}"), &s);
+        }
+    }
+
+    // Cold unseeded cased encode must populate `packed` via the vacancy without re-probing.
+    let cold_tok = tokenizer_of(&cased_shape, &mut state);
+    let cold_nat = NativeEncoder::from_tokenizer(&cold_tok).expect("native");
+    let cold_sample = format!(
+        "{prefix} Hello hello HELLO qzxvjwkp qzxvjwkp {}",
+        "a".repeat(20)
+    );
+    let cold_want = cold_tok
+        .encode(cold_sample.as_str(), false)
+        .expect("ref")
+        .get_ids()
+        .to_vec();
+    let cold_got = cold_nat
+        .encode_with(Some(cold_tok.get_model()), &cold_sample, false, false)
+        .expect("native");
+    assert_eq!(cold_got, cold_want, "unseeded cold cased encode parity");
+    {
+        let cache = cold_nat.thread_piece_cache().borrow();
+        assert_eq!(
+            cache.packed.len(),
+            17,
+            "unseeded cold cased encode must populate packed via vacancy"
+        );
+        assert_eq!(
+            cache.packed.probed_inserts, 0,
+            "unseeded cold cased encode must reuse vacancy without re-inserting"
+        );
+        assert_eq!(
+            cache.packed.probe_count(),
+            0,
+            "unseeded cold cased encode must reuse vacancy without re-probing"
+        );
+    }
+
+    // Declined piece (missing 0x7F) on in-window, tail-edge, and >16-byte long pieces.
+    let table = bytes_char();
+    let mut vocab = Vocab::default();
+    for ch in table.iter().filter(|&&c| c != table[0x7F]) {
+        let id = vocab.len() as u32;
+        vocab.insert(ch.to_string(), id);
+    }
+    let mut bpe = BPE::builder()
+        .vocab_and_merges(vocab, Merges::new())
+        .build()
+        .expect("bpe");
+    bpe.unk_token = Some("<unk>".to_owned());
+    let mut declined_tok = tokenizer_of(&cased_shape, &mut state);
+    declined_tok.with_model(bpe);
+    let declined_nat = NativeEncoder::from_tokenizer(&declined_tok).expect("native");
+    for (label, sample, want_longs, want_edge) in [
+        (
+            "in_window",
+            format!("{prefix} bad\u{7F} trailing words here"),
+            0,
+            None,
+        ),
+        ("tail_edge", format!("{prefix} bad\u{7F}"), 0, Some(true)),
+        (
+            "long_word",
+            format!("{prefix} x\u{7F}{}", "a".repeat(20)),
+            1,
+            Some(false),
+        ),
+    ] {
+        Walks::reset();
+        let mut out = Vec::new();
+        assert_eq!(
+            declined_nat.open_piece_session(sample.len()).encode_into(
+                Some(declined_tok.get_model()),
+                &sample,
+                false,
+                true,
+                &mut out,
+            ),
+            Err(Fallback::PieceDeclined),
+            "{label} must report PieceDeclined"
+        );
+        assert!(out.is_empty(), "{label} must push no ids on PieceDeclined");
+        let w = Walks::counted();
+        assert_eq!(
+            w.in_window_longs[Walks::CASED_BLOCKS],
+            want_longs,
+            "{label} long-arm count mismatch: {w:?}"
+        );
+        if let Some(edge) = want_edge {
+            assert_eq!(
+                w.in_window_edges[Walks::CASED_BLOCKS] > 0,
+                edge,
+                "{label} tail-edge arm mismatch: {w:?}"
             );
         }
     }
