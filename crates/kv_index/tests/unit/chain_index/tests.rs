@@ -6016,39 +6016,55 @@ fn concurrent_lookups_see_a_lone_holder_move_between_a_prefix_and_the_run() {
     let step = AtomicUsize::new(0);
     let gone = AtomicBool::new(false);
     std::thread::scope(|scope| {
+        // Built before spawning so a panic while starting a reader still stops earlier ones.
+        let mover_gone = Gone(&gone);
         let readers = [(); 2].map(|()| {
             let (index, chain, step, gone) = (&index, &chain, &step, &gone);
             scope.spawn(move || {
                 let (mut seen, mut overlaps) = ([0usize; 5], 0usize);
+                let mut bad = None;
                 while overlaps < OVERLAPS && !gone.load(Ordering::Relaxed) {
                     let before = step.load(Ordering::Acquire);
-                    let mut score = 0;
+                    let (mut full_hits, mut full_depth) = (0usize, 0u32);
+                    let (mut mover_hits, mut mover_depth) = (0usize, 0u32);
+                    let mut stray = false;
                     index.score_into(
                         chain,
                         |hash| hash.0,
                         false,
                         |worker, depth| {
                             if worker == mover {
-                                score = depth;
+                                mover_hits += 1;
+                                mover_depth = depth;
+                            } else if worker == full {
+                                full_hits += 1;
+                                full_depth = depth;
+                            } else {
+                                stray = true;
                             }
                         },
                     );
                     fence(Ordering::Acquire);
-                    let after = step.load(Ordering::Relaxed);
-                    seen[score as usize] += 1;
-                    if score != 2 && score != 4 {
+                    let after = step.load(Ordering::Acquire);
+                    if stray
+                        || full_hits != 1
+                        || full_depth != 4
+                        || mover_hits != 1
+                        || (mover_depth != 2 && mover_depth != 4)
+                    {
+                        bad = Some((mover_hits, mover_depth, full_hits, full_depth, stray));
+                        gone.store(true, Ordering::Relaxed);
                         break;
                     }
-                    // Only once both places were seen: the mover may sleep on its way.
+                    seen[mover_depth as usize] += 1;
+                    // Wait until both states appeared so a stalled writer cannot end the loop early.
                     if seen[2] > 0 && seen[4] > 0 && (before % 2 == 1 || before != after) {
                         overlaps += 1;
                     }
                 }
-                (seen, overlaps)
+                (bad, overlaps)
             })
         });
-        // The readers leave with the mover, also where one of its assertions fails.
-        let mover_gone = Gone(&gone);
         while readers.iter().any(|reader| !reader.is_finished()) {
             assert!(is_inline_partial(partials.load(Ordering::Relaxed)));
             step.fetch_add(1, Ordering::AcqRel);
@@ -6060,9 +6076,14 @@ fn concurrent_lookups_see_a_lone_holder_move_between_a_prefix_and_the_run() {
             index.apply_removed(mover, &tail, &mut map);
         }
         drop(mover_gone);
-        for reader in readers {
-            let (seen, overlaps) = reader.join().expect("reader");
-            assert_eq!(seen[0] + seen[1] + seen[3], 0, "scores seen: {seen:?}");
+        let results = readers.map(|reader| reader.join().expect("reader"));
+        for (bad, _) in results {
+            assert_eq!(
+                bad, None,
+                "bad lookup (mover_hits, mover_depth, full_hits, full_depth, stray)"
+            );
+        }
+        for (_, overlaps) in results {
             assert_eq!(overlaps, OVERLAPS);
         }
     });
