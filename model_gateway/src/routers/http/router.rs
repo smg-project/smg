@@ -1326,8 +1326,7 @@ impl Router {
         ) {
             Ok(body) => {
                 let outbound = self.outbound_for(worker.as_ref(), upstream_route, attempt.scope);
-                let copies = self.policy_registry.copies.get().filter(|c| c.is_active());
-                if let (Some(copies), Ok(_)) = (copies, &outbound) {
+                if let (Some(copies), Ok(_)) = (self.policy_registry.copies.get(), &outbound) {
                     self.copy_attempt(copies, attempt, served, placed, &body);
                 }
                 lease.release_dispatch();
@@ -1361,14 +1360,17 @@ impl Router {
     ) {
         let policies = &self.policy_registry;
         let (worker, issued) = (placed.worker(), placement::issued_session_header(placed));
-        let with_issued = issued.map(|placement::IssuedHeader(k, v)| {
+        let with_issued = issued.as_ref().map(|placement::IssuedHeader(k, v)| {
             let mut h = attempt.headers.cloned().unwrap_or_default();
-            h.insert(k, v);
+            h.insert(k.clone(), v.clone());
             h
         });
         Self::with_attempt_inputs(attempt, Reask::Fresh, |inputs, request| {
-            let headers = with_issued.as_ref().or(inputs.headers);
-            let copy_in = PlacementInputs { headers, ..inputs };
+            let placed_headers = with_issued.as_ref().or(inputs.headers);
+            let copy_in = PlacementInputs {
+                headers: placed_headers,
+                ..inputs
+            };
             let stated = placement::Stated::of_limit(request.max_output_tokens());
             let live = policies.engine().filter(|_| inputs.tried.is_empty());
             let binding = live.and_then(|live| {
@@ -1385,16 +1387,20 @@ impl Router {
                 (None, None | Some(UNKNOWN_MODEL_ID)) => "unjudged",
                 (None, _) if attempt.model_id == UNKNOWN_MODEL_ID => "unjudged",
                 (None, _) => {
-                    let head = headers.into_iter().flatten();
+                    let head = inputs.headers.into_iter().flatten();
                     let head = head.map(|(name, value)| name.as_str().len() + value.len());
+                    let issued_len = issued.as_ref().map_or(0, |placement::IssuedHeader(k, v)| {
+                        k.as_str().len() + v.len()
+                    });
                     let text = inputs.text.map_or(0, str::len) + inputs.rid.map_or(0, str::len);
-                    let held = body.len() + head.sum::<usize>() + text;
+                    let held = body.len() + head.sum::<usize>() + issued_len + text;
                     let held = held + inputs.tokens.map_or(0, size_of_val);
                     return copies.send(binding, held, policies, || {
                         (request.second_send() == SecondSend::Harmless).then(|| RequestCopy {
                             model: served.to_owned(),
                             route: attempt.route,
-                            headers: headers.cloned().unwrap_or_default(),
+                            headers: inputs.headers.cloned().unwrap_or_default(),
+                            issued_session: issued,
                             body: body.clone(),
                             routing: RoutingDerivatives {
                                 tokens: inputs.tokens.map(<[u32]>::to_vec),
@@ -3377,7 +3383,7 @@ impl Router {
             // The model sits inside the unread body, so any per-model retry override that still
             // allows retries counts as retries-enabled.
             // A `shadow`'s copy needs the whole body, as a retry does.
-            retries_enabled: self.policy_registry.copies_active()
+            retries_enabled: self.policy_registry.copies.get().is_some()
                 || self.retry_config.max_retries > 1
                 || self
                     .worker_registry

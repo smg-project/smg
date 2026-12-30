@@ -1577,10 +1577,6 @@ impl EngineHost {
             copies.clear_cache(worker_urls);
         }
     }
-
-    pub(crate) fn copies_active(&self) -> bool {
-        self.copies.get().is_some_and(|c| c.is_active())
-    }
 }
 
 impl PolicyRegistry {

@@ -2753,7 +2753,7 @@ To keep it from such a worker, register the worker by `POST /workers` with a key
   Each request without a key is drawn by chance.
 
 - The copies are placed by the binding's own profile and sessions rule, with session pins of their own.
-  A session id the gateway issues for the live request reaches the copy too.
+  A session id the gateway issues for the live request reaches the copy's placement too.
   They are under no admission.
 
 - A copy is placed by its request's headers.
@@ -2821,14 +2821,17 @@ To keep it from such a worker, register the worker by `POST /workers` with a key
 
 **When something changes.**
 
-- A live edit of a `shadow` takes force with no restart.
-  You can add one, take it out, swap the two sets, or change its `labels`, `percent`, profile, sessions rule, `view` or `index`.
-  An edit of `percent` alone, or of what no copy is placed by, leaves running copies alone.
+- A live edit of `percent` takes force at the next request.
+  So does an edit of what no copy is placed by: the live `labels`, an admission, a tenant, or another binding with its profile.
 
-- An edit that changes what copies are placed by, or takes a `shadow` out, pauses new copies across the swap.
-  It closes running copies at once, with no outcome on their workers' breakers, and counts each as `worker_changed`.
+- A gateway reads the rest at its start: restart it to take such an edit.
+  It refuses an edit that adds a `shadow`, takes one out or changes its `labels`.
+
+- It also refuses one that changes the binding's `match`, profile or sessions rule, or a part that all bindings share, as the `view` or the `index`.
 
 - A flush of a worker's cache clears its prefixes from the copies' own record of sent prompts too.
+
+- To swap the two sets, take the `shadow` out on every gateway first, and then write the new one.
 
 - A worker registered again with other labels gets no new copy, and the copies it runs end within about a second, with no outcome on its breaker.
   Drain a live worker before you give it the labels of the `shadow`: its live requests may still run there.

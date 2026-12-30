@@ -755,7 +755,7 @@ fn placed_by_engine<'k, const COUNTED: bool>(
     let says = |placed: Result<Placed, SingleMiss>, issued: &IssuedSession<'_>| {
         placed.map(|placed| placed.issuing(issued))
     };
-    with_single_request::<false, _>(
+    with_single_request::<false, true, _>(
         engine, model_id, snapshot, pool, ring, wire, inputs, stated, places, says,
     )
 }
@@ -777,7 +777,7 @@ fn place_named<'a>(
     clippy::too_many_arguments,
     reason = "the placement's own arguments, and the engine whose word says who is lent a value"
 )]
-fn with_single_request<const REALTIME: bool, R>(
+fn with_single_request<const REALTIME: bool, const ISSUE: bool, R>(
     engine: &InProcess,
     model_id: &str,
     snapshot: &ModelWorkerSnapshot,
@@ -824,7 +824,7 @@ fn with_single_request<const REALTIME: bool, R>(
         request.paid_admission = Some(&paid);
     }
     request.ticket = inputs.hold.and_then(RequestHold::stated);
-    let answer = if !REALTIME && engine.issues_session_ids() {
+    let answer = if ISSUE && !REALTIME && engine.issues_session_ids() {
         let own_id = request.explain_id_header.unwrap_or_default();
         let issued = IssuedSession::over(request.headers, own_id);
         request.issued_session = Some(&issued);
@@ -999,7 +999,7 @@ pub(crate) fn with_copy_request<R>(
     let pool = RoutingPool::HttpRegular;
     let ring = ModelRing::of(engine, policies, model_id, &list, &[Phase::Single]);
     let (ring, ask) = (ring.lent(), |request: &mut PlaceRequest<'_>| ask(request));
-    with_single_request::<false, _>(
+    with_single_request::<false, false, _>(
         engine, model_id, &list, pool, ring, None, inputs, stated, ask, no_id,
     )
 }
@@ -1340,7 +1340,7 @@ fn single_ask<'k, const REALTIME: bool>(
         paid_admission_kept: None,
         ..*inputs
     };
-    let ask = with_single_request::<REALTIME, _>(
+    let ask = with_single_request::<REALTIME, true, _>(
         engine,
         model_id,
         snapshot,

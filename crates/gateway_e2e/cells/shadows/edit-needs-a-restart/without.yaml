@@ -1,4 +1,5 @@
-# Starts with no shadow: 65536 is the live set.
+# A worker's context length is its label: 65536 is the live set, 32768 the
+# set that gets the copies.
 apiVersion: smg.policy/v1
 view:
   labels: [max_model_len=65536, max_model_len=32768]

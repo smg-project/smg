@@ -472,6 +472,7 @@ fn copy_for(model: &str) -> RequestCopy {
         model: model.to_owned(),
         route: "/v1/chat/completions",
         headers: HeaderMap::new(),
+        issued_session: None,
         body: Bytes::from_static(b"{}"),
         routing: RoutingDerivatives::default(),
         rid: None,
@@ -1099,121 +1100,6 @@ fn a_gateway_that_sends_copies_reads_a_body_it_could_pass_on() {
 }
 
 #[test]
-fn a_live_edit_adds_swaps_and_removes_a_shadow_without_a_restart() {
-    let write_spec = |dir: &std::path::Path, path: &std::path::Path, text: &str| {
-        let tmp = dir.join("next.yaml");
-        std::fs::write(&tmp, text).expect("write spec");
-        std::fs::rename(&tmp, path).expect("replace spec");
-    };
-    let doc_yaml = |live: &str, shadow: Option<(&str, u8)>| -> String {
-        let extra = match shadow {
-            Some((s, p)) => format!("    shadow: {{ labels: [lane={s}], percent: {p} }}\n"),
-            None => String::new(),
-        };
-        format!(
-            "apiVersion: smg.policy/v1\nview:\n  labels: [lane=live, lane=trial]\nprofiles:\n  p:\n    filter: [healthy]\n    pick: round-robin\nbindings:\n  - labels: [lane={live}]\n    profile: p\n{extra}"
-        )
-    };
-    let page = page_of(async {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let path = dir.path().join("routing.yaml");
-        let initial_yaml = doc_yaml("live", None);
-        std::fs::write(&path, &initial_yaml).expect("write initial");
-        let initial: PolicySpec = serde_yaml::from_str(&initial_yaml).expect("initial spec");
-        let config = RouterConfig {
-            grand_central: true,
-            policy_spec: Some(initial),
-            policy_spec_path: Some(path.display().to_string()),
-            ..RouterConfig::default()
-        };
-        let ctx = Arc::new(
-            Box::pin(AppContext::from_config(config, 60, None, None))
-                .await
-                .expect("app context"),
-        );
-        let (live, trial) = (stub(Does::Answers).await, stub(Does::FailsLate).await);
-        ctx.worker_registry
-            .register_or_replace(Arc::new(worker(&live.url, "live")));
-        ctx.worker_registry.register_or_replace(Arc::new(
-            built(&trial.url, "trial")
-                .circuit_breaker_config(one_failure_opens())
-                .build(),
-        ));
-        let mut router = Router::new(&ctx).await.expect("http router");
-        router.retry_config.max_retries = 1;
-        router.max_buffered_request_bytes = 64;
-        let engine = ctx.policy_registry.engine().expect("engine");
-
-        // Starts with no shadow: no copies engine yet, no request copied.
-        assert!(ctx.policy_registry.copies.get().is_none());
-        assert_eq!(
-            chat(&router, &HeaderMap::new()).await.status(),
-            StatusCode::OK
-        );
-        assert_eq!((live.seen(), trial.seen()), (1, 0));
-
-        // Live edit adds a shadow: Copies starts lazily and sends copies.
-        write_spec(dir.path(), &path, &doc_yaml("live", Some(("trial", 100))));
-        until("shadow added", || ctx.policy_registry.copies_active()).await;
-        let copies = copies_of(&router);
-        assert_eq!(
-            chat(&router, &HeaderMap::new()).await.status(),
-            StatusCode::OK
-        );
-        until("copy in flight on trial", || trial.seen() == 1).await;
-
-        // Percent-only edit keeps the same copies document and leaves the running copy alone.
-        let gen_before = engine.spec().generation();
-        write_spec(dir.path(), &path, &doc_yaml("live", Some(("trial", 50))));
-        until("percent edit applied", || {
-            engine.spec().generation() > gen_before
-        })
-        .await;
-        assert_eq!(trial.closed.load(Ordering::SeqCst), 0);
-
-        // Swapping live <-> trial aborts the running copy at once and moves no breaker on trial.
-        let gen_before = engine.spec().generation();
-        write_spec(dir.path(), &path, &doc_yaml("trial", Some(("live", 100))));
-        until("swapped edit applied", || {
-            engine.spec().generation() > gen_before
-        })
-        .await;
-        until("running copy closed on swap", || {
-            trial.closed.load(Ordering::SeqCst) == 1 && free(copies).0 == 1024
-        })
-        .await;
-        trial.gate.notify_one();
-        assert!(
-            ctx.worker_registry
-                .get_by_url(&trial.url)
-                .expect("trial worker")
-                .is_available(),
-            "aborted copy must not trip newly-live worker breaker"
-        );
-
-        // Swapping back to a live-only spec deactivates copies and stops buffering bodies for shadow.
-        let gen_before = engine.spec().generation();
-        write_spec(dir.path(), &path, &doc_yaml("live", None));
-        until("shadow removed", || {
-            engine.spec().generation() > gen_before && !ctx.policy_registry.copies_active()
-        })
-        .await;
-        let mut hdr = HeaderMap::new();
-        hdr.insert(CONTENT_LENGTH, HeaderValue::from_static("64"));
-        assert!(matches!(
-            router.request_body_path(&hdr, false),
-            BodyPath::Stream(_)
-        ));
-        assert_eq!(
-            chat(&router, &HeaderMap::new()).await.status(),
-            StatusCode::OK
-        );
-        assert_eq!((live.seen(), trial.seen()), (3, 1));
-    });
-    assert_eq!(dropped(&page), [dropped_as("worker_changed", 1)]);
-}
-
-#[test]
 fn a_cache_flush_clears_the_copies_sent_prefixes() {
     drop(page_of(async {
         let (live, trial) = (stub(Does::Answers).await, stub(Does::Answers).await);
@@ -1327,4 +1213,118 @@ fn a_gateway_issued_session_id_reaches_the_copy_and_keeps_the_session_pinned() {
         drop(hold_b);
         assert_eq!((trial_a.seen(), trial_b.seen()), (0, 2));
     }));
+}
+
+#[test]
+fn issued_session_stays_in_placement_and_x_smg_request_id_stays_targetable() {
+    use smg_worker::identity::basic::WorkerLoadGuard;
+
+    // Issuing under a protocol header (anthropic-version) pins the copy without forwarding the
+    // synthetic 32-hex value to the trial worker.
+    drop(page_of(async {
+        let (live, trial_a, trial_b) = (
+            stub(Does::Answers).await,
+            stub(Does::Answers).await,
+            stub(Does::Answers).await,
+        );
+        let written = json!({
+            "apiVersion": "smg.policy/v1",
+            "view": {
+                "headers": ["anthropic-version"],
+                "routing_key": { "sources": [{ "header": "anthropic-version" }] },
+                "labels": ["lane=live", "lane=trial"]
+            },
+            "profiles": {
+                "p": { "filter": ["healthy"], "score": ["least-requests"], "pick": "best" }
+            },
+            "sessions": { "sticky": { "issue_session_id": true } },
+            "bindings": [{
+                "labels": ["lane=live"],
+                "profile": "p",
+                "sessions": "sticky",
+                "shadow": { "labels": ["lane=trial"], "percent": 100 }
+            }]
+        });
+        let doc: PolicySpec = serde_json::from_value(written).expect("proto hdr spec");
+        let router = router_under(
+            &doc,
+            vec![
+                worker(&live.url, "live"),
+                worker(&trial_a.url, "trial"),
+                worker(&trial_b.url, "trial"),
+            ],
+        );
+        let wa = router.worker_registry.get_by_url(&trial_a.url).expect("a");
+        let wb = router.worker_registry.get_by_url(&trial_b.url).expect("b");
+        let hold_a = WorkerLoadGuard::with_key(Arc::clone(&wa), None);
+        let mut first_headers = HeaderMap::new();
+        first_headers.insert(&OWN_REQUEST_ID, HeaderValue::from_static("talk-proto"));
+        let first = chat(&router, &first_headers).await;
+        assert_eq!(first.status(), StatusCode::OK);
+        let issued = first
+            .headers()
+            .get("anthropic-version")
+            .expect("issued under anthropic-version")
+            .clone();
+        until("first copy on trial_b", || {
+            trial_b.seen() == 1 && free(copies_of(&router)).0 == 1024
+        })
+        .await;
+        drop(hold_a);
+        assert!(
+            trial_b.seen.lock()[0].get("anthropic-version").is_none(),
+            "synthetic issued session id must not leak into outbound protocol headers"
+        );
+        let hold_b = WorkerLoadGuard::with_key(Arc::clone(&wb), None);
+        let mut follow = HeaderMap::new();
+        follow.insert("anthropic-version", issued);
+        assert_eq!(chat(&router, &follow).await.status(), StatusCode::OK);
+        until("follow-up pinned on trial_b", || {
+            trial_a.seen() + trial_b.seen() == 2 && free(copies_of(&router)).0 == 1024
+        })
+        .await;
+        drop(hold_b);
+        assert_eq!((trial_a.seen(), trial_b.seen()), (0, 2));
+    }));
+
+    // With neither explain.sample nor issue_session_id, x-smg-request-id is a normal client
+    // header: using it as target: true keeps a targeted live worker out of copies (refused).
+    let page = page_of(async {
+        let (live, trial) = (stub(Does::Answers).await, stub(Does::Answers).await);
+        let written = json!({
+            "apiVersion": "smg.policy/v1",
+            "view": {
+                "headers": [OWN_REQUEST_ID.as_str(), SESSION],
+                "routing_key": {
+                    "sources": [
+                        { "header": OWN_REQUEST_ID.as_str(), "target": true },
+                        { "header": SESSION }
+                    ]
+                },
+                "labels": ["lane=live", "lane=trial"]
+            },
+            "profiles": {
+                "p": { "filter": ["healthy"], "score": ["consistent-hash"], "pick": "best" }
+            },
+            "bindings": [{
+                "labels": ["lane=live"],
+                "profile": "p",
+                "shadow": { "labels": ["lane=trial"], "percent": 100 }
+            }]
+        });
+        let doc: PolicySpec = serde_json::from_value(written).expect("target spec");
+        let router = router_under(
+            &doc,
+            vec![worker(&live.url, "live"), worker(&trial.url, "trial")],
+        );
+        let mut hdr = HeaderMap::new();
+        hdr.insert(&OWN_REQUEST_ID, HeaderValue::from_static("0"));
+        assert_eq!(chat(&router, &hdr).await.status(), StatusCode::OK);
+        until("targeted copy settled", || {
+            free(copies_of(&router)).0 == 1024
+        })
+        .await;
+        assert_eq!((live.seen(), trial.seen()), (1, 0));
+    });
+    assert_eq!(dropped(&page), [dropped_as("refused", 1)]);
 }
