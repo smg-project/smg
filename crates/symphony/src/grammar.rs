@@ -4335,6 +4335,65 @@ mod tests {
     }
 
     #[test]
+    fn a_forced_call_on_lfm2_5_single_quoted_admits_the_thought_the_model_opens() {
+        let tools = weather_tools();
+        let format = formats::lfm2_5_single_quoted();
+        let tag = |format: &Format, at_least_one, thought_closed, one_call, start| {
+            format
+                .grammar_for(
+                    &tools,
+                    Options {
+                        at_least_one,
+                        reasoning_open: false,
+                        thought_closed,
+                        one_call,
+                        start,
+                    },
+                )
+                .expect("a tag")
+                .payload()
+        };
+        let thought = value!({"type": "optional", "content": {
+            "type": "tag",
+            "begin": "<think>",
+            "content": {"type": "any_text", "excludes": ["<think>", "</think>"]},
+            "end": "</think>",
+        }});
+        let gated = tag(&format, true, false, false, GrammarStart::AfterReasoning);
+        assert_eq!(gated["format"]["type"], "triggered_tags");
+        for start in [
+            GrammarStart::FirstToken,
+            GrammarStart::Unknown,
+            GrammarStart::Either,
+        ] {
+            assert_eq!(
+                tag(&format, true, false, false, start)["format"],
+                value!({"type": "sequence", "elements": [thought, gated["format"]]}),
+                "{start:?}"
+            );
+        }
+        let named = tag(&format, true, false, true, GrammarStart::FirstToken);
+        assert_eq!(named["format"]["elements"][0], thought);
+        assert_eq!(named["format"]["elements"][1]["stop_after_first"], true);
+        assert_eq!(
+            tag(&format, true, true, false, GrammarStart::FirstToken)["format"],
+            gated["format"]
+        );
+        assert_eq!(
+            tag(&format, false, false, false, GrammarStart::FirstToken)["format"]["type"],
+            "triggered_tags"
+        );
+        for other in [formats::lfm2_5(), formats::lfm2_5_quoted()] {
+            assert_eq!(
+                tag(&other, true, false, false, GrammarStart::FirstToken)["format"]["type"],
+                "triggered_tags",
+                "{}",
+                other.name()
+            );
+        }
+    }
+
+    #[test]
     fn a_thought_the_model_may_write_first_is_admitted_before_a_forced_call() {
         let tools = weather_tools();
         let closed = formats::minimax_m3()
@@ -4619,16 +4678,16 @@ mod tests {
                     };
                     let (closed, unmarked) = (tag(true), tag(false));
                     let cell = format!("{name}, {start:?}, forced {at_least_one}, {one_call}");
-                    if left.is_some() && at_least_one {
+                    let admits_thought = left.is_some()
+                        || (format.may_think_before_calls()
+                            && start != GrammarStart::AfterReasoning);
+                    if admits_thought && at_least_one {
                         let (closed, unmarked) = (closed.expect(&cell), unmarked.expect(&cell));
-                        assert_eq!(
-                            unmarked["format"]["elements"][0]["type"], "optional",
-                            "{cell}"
-                        );
-                        assert_eq!(
-                            closed["format"], unmarked["format"]["elements"][1],
-                            "{cell}"
-                        );
+                        let elements = unmarked["format"]["elements"]
+                            .as_array()
+                            .expect("thought before calls");
+                        assert_eq!(elements[0]["type"], "optional", "{cell}");
+                        assert_eq!(elements.last(), Some(&closed["format"]), "{cell}");
                     } else if after.is_empty() {
                         assert_eq!(closed, unmarked, "{cell}");
                     }

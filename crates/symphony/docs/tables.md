@@ -910,7 +910,9 @@ tool declares, a value that ends in a backslash closes at its quote, a single qu
 a backslash is the model's own escaped quote unless the value's end follows it, and a value
 written bare, a double-quoted string included, reads as Python's. The structural tag of a forced
 call writes a string between single quotes as it is, an option that holds a single quote as a
-Python string between double quotes, and every other value as the `lfm2.5_quoted` table's does.
+Python string between double quotes, and every other value as the `lfm2.5_quoted` table's does;
+on a prompt that opens no thought, a forced call admits an optional `<think>…</think>` first
+because the template has no thinking toggle.
 
 ## Sarashina (`sarashina`)
 

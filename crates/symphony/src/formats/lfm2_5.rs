@@ -19,7 +19,7 @@ pub fn lfm2_5_quoted() -> Format {
 /// [`lfm2_5`] for a template that writes a string argument between single quotes as it is, with no
 /// escape: its calls in `Values::QuotedStrings` with the single quote.
 pub fn lfm2_5_single_quoted() -> Format {
-    table("lfm2.5_single_quoted", Dialect::LFM2_5_SINGLE_QUOTED)
+    table("lfm2.5_single_quoted", Dialect::LFM2_5_SINGLE_QUOTED).admits_thought_before_calls()
 }
 
 fn table(name: &str, dialect: Dialect) -> Format {
