@@ -532,27 +532,10 @@ impl List {
         // An arrival must see the first send's counts as soon as it can name the lease.
         sent(&listed);
         let mut classes = shard.listed.lock();
-        let mut of_class = classes.get_mut(class)?;
+        let of_class = classes.get_mut(class)?;
         let stand = usize::try_from(live.load(Relaxed)).unwrap_or(usize::MAX);
-        while of_class.len() > stand.saturating_mul(2) {
-            let mut dead = of_class.extract_if(.., |kept| !kept.stands());
-            let Some(head) = dead.next() else { break };
-            let batch = [Some(head), dead.next(), dead.next(), dead.next()];
-            drop(dead);
-            drop(classes);
-            let mut first = None;
-            for item in batch.into_iter().flatten() {
-                super::keep_first(&mut first, || drop(item));
-            }
-            if let Some(panic) = first {
-                if std::thread::panicking() {
-                    super::release(panic);
-                    return None;
-                }
-                std::panic::resume_unwind(panic);
-            }
-            classes = shard.listed.lock();
-            of_class = classes.get_mut(class)?;
+        if of_class.len() > stand.saturating_mul(2) {
+            of_class.retain(|kept| kept.stands());
         }
         of_class.push(Arc::clone(&listed));
         live.fetch_add(1, Relaxed);
