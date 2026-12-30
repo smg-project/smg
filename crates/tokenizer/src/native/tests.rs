@@ -4333,8 +4333,7 @@ fn serial_stream_merged_fast_matches_materialized_on_edges_handover_declined_and
     };
     let streamed = |enc: &NativeEncoder,
                     model: Option<&ModelWrapper>,
-                    text: &str,
-                    at_start: bool|
+                    text: &str|
      -> Result<Vec<u32>, Fallback> {
         let merged = enc.merged_fast.as_ref().expect("merged_fast");
         let mut ids = Vec::new();
@@ -4344,7 +4343,6 @@ fn serial_stream_merged_fast_matches_materialized_on_edges_handover_declined_and
             merged,
             text,
             text.len() >= WORD_SCAN_MIN_BYTES,
-            at_start,
             &mut ids,
             &mut cache,
         )?;
@@ -4352,12 +4350,25 @@ fn serial_stream_merged_fast_matches_materialized_on_edges_handover_declined_and
     };
 
     // 1. BPE merged_fast: edges, consecutive added, handover boundaries, waiting tail, framed.
-    let (hf_bpe, enc_bpe) = byte_level_two_set_tokenizer(
+    let (mut hf_bpe, _) = byte_level_two_set_tokenizer(
         "null",
-        &["<r>", "<r_long_padding_token_1234567890>"],
+        &["<bos>", "<eos>", "<r>", "<r_long_padding_token_1234567890>"],
         &["<n>"],
     );
+    let bos_id = hf_bpe.token_to_id("<bos>").expect("<bos> id");
+    let eos_id = hf_bpe.token_to_id("<eos>").expect("<eos> id");
+    assert_ne!(bos_id, eos_id);
+    hf_bpe.with_post_processor(Some(PostProcessorWrapper::Template(template(
+        "<bos> $A <eos>",
+        vec![
+            SpecialToken::from(("<bos>".to_owned(), bos_id)),
+            SpecialToken::from(("<eos>".to_owned(), eos_id)),
+        ],
+    ))));
+    let enc_bpe = NativeEncoder::from_tokenizer(&hf_bpe).expect("framed merged_fast encoder");
     assert!(enc_bpe.merged_fast.is_some());
+    assert_eq!(enc_bpe.frame.before, vec![bos_id]);
+    assert_eq!(enc_bpe.frame.after, vec![eos_id]);
     let miss_lim = usize::from(fast_added::HANDOVER_MISS_LIMIT);
     let miss_long = format!("<r{}>", "q".repeat(28));
     let mut bpe_cases: Vec<String> = vec![
@@ -4406,22 +4417,28 @@ fn serial_stream_merged_fast_matches_materialized_on_edges_handover_declined_and
         bpe_cases.push(s);
     }
     for text in &bpe_cases {
-        for at_start in [true, false] {
-            let got = streamed(&enc_bpe, Some(hf_bpe.get_model()), text, at_start).unwrap();
-            let want = materialized(&enc_bpe, Some(hf_bpe.get_model()), text, at_start).unwrap();
-            assert_eq!(got, want, "bpe mismatch at_start={at_start} text={text:?}");
-        }
-        for framed in [false, true] {
-            let got = enc_bpe
-                .encode_with(Some(hf_bpe.get_model()), text, false, framed)
-                .unwrap();
-            let want = hf_bpe
-                .encode(text.as_str(), framed)
-                .unwrap()
-                .get_ids()
-                .to_vec();
-            assert_eq!(got, want, "framed={framed} text={text:?}");
-        }
+        let got = streamed(&enc_bpe, Some(hf_bpe.get_model()), text).unwrap();
+        let want = materialized(&enc_bpe, Some(hf_bpe.get_model()), text, true).unwrap();
+        assert_eq!(got, want, "bpe mismatch text={text:?}");
+        let unframed = enc_bpe
+            .encode_with(Some(hf_bpe.get_model()), text, false, false)
+            .unwrap();
+        let framed = enc_bpe
+            .encode_with(Some(hf_bpe.get_model()), text, false, true)
+            .unwrap();
+        assert_eq!(
+            unframed,
+            hf_bpe.encode(text.as_str(), false).unwrap().get_ids(),
+            "framed=false text={text:?}"
+        );
+        assert_eq!(
+            framed,
+            hf_bpe.encode(text.as_str(), true).unwrap().get_ids(),
+            "framed=true text={text:?}"
+        );
+        assert_ne!(framed, unframed, "non-empty frame must change ids");
+        assert_eq!(framed.first().copied(), Some(bos_id));
+        assert_eq!(framed.last().copied(), Some(eos_id));
     }
 
     // 1b. Seeded waiting misses require `answer_rest` before return (text tail, added tail, cold).
@@ -4456,85 +4473,7 @@ fn serial_stream_merged_fast_matches_materialized_on_edges_handover_declined_and
         .to_vec();
     assert_eq!(cold_got, cold_want, "cold waiting tail before added token");
 
-    // 2. SentencePiece marker_before (PrependScheme::First and Always): at_first & prev_added.
-    for scheme in [PrependScheme::First, PrependScheme::Always] {
-        let mut state = 0x5C0F_E000_0000_0042u64;
-        let sp_shape = SentencepieceShape {
-            name: "sp-stream-merged-fast",
-            replace: false,
-            sequence: false,
-            split: false,
-            metaspace: Some(scheme),
-            prepend: false,
-            bos: false,
-            tab_byte_token: true,
-        };
-        let mut sp_tok = sentencepiece_tokenizer(&sp_shape, &mut state);
-        sp_tok
-            .add_special_tokens([
-                AddedToken::from("<s0>", true),
-                AddedToken::from("<s1>", true),
-            ])
-            .unwrap();
-        sp_tok
-            .add_tokens([AddedToken::from("<n0>", false).normalized(true)])
-            .unwrap();
-        let mut sp_enc = seeded(&sp_tok);
-        let sp_raw = [
-            Added::plain("<s0>".into(), sp_tok.token_to_id("<s0>").unwrap()),
-            Added::plain("<s1>".into(), sp_tok.token_to_id("<s1>").unwrap()),
-        ];
-        let sp_norm = [Added::plain(
-            "<n0>".into(),
-            sp_tok.token_to_id("<n0>").unwrap(),
-        )];
-        sp_enc.merged_fast = MergedFast::try_build(Normalizer::None, &sp_raw, &sp_norm);
-        sp_enc.raw_added = AddedSlot::automaton_of(&sp_raw).unwrap();
-        sp_enc.normalized_added = AddedSlot::automaton_of(&sp_norm).unwrap();
-        assert!(sp_enc.merged_fast.is_some());
-        let mut sp_cases: Vec<String> = vec![
-            String::new(),
-            "hello world".into(),
-            " hello world ".into(),
-            "<s0>hello".into(),
-            "<s0><s1>hello".into(),
-            "hello<s0>".into(),
-            "<s0> hello <s1> world ".into(),
-            format!("{}<s0>hello", "<x".repeat(miss_lim)),
-            format!("<s0>{}hello", "<x".repeat(miss_lim)),
-        ];
-        let sp_atoms = [
-            "a", " ", "hello", "<s0>", "<s1>", "<n0>", "<x", "<<", "é", "中", "😀",
-        ];
-        for _ in 0..128 {
-            let mut s = String::new();
-            for _ in 0..=((rng % 24) as usize) {
-                rng ^= rng << 13;
-                rng ^= rng >> 7;
-                rng ^= rng << 17;
-                s.push_str(sp_atoms[(rng as usize) % sp_atoms.len()]);
-            }
-            sp_cases.push(s);
-        }
-        for text in &sp_cases {
-            for at_start in [true, false] {
-                let got = streamed(&sp_enc, Some(sp_tok.get_model()), text, at_start).unwrap();
-                let want = materialized(&sp_enc, Some(sp_tok.get_model()), text, at_start).unwrap();
-                assert_eq!(got, want, "sp {scheme:?} at_start={at_start} text={text:?}");
-            }
-            let got = sp_enc
-                .encode_with(Some(sp_tok.get_model()), text, false, false)
-                .unwrap();
-            let want = sp_tok
-                .encode(text.as_str(), false)
-                .unwrap()
-                .get_ids()
-                .to_vec();
-            assert_eq!(got, want, "sp {scheme:?} encode_with text={text:?}");
-        }
-    }
-
-    // 3. Fallback::PieceDeclined rolls back ids (including prior added ids) and clears waiting.
+    // 2. Fallback::PieceDeclined matches materialized path on all 3 exits; next call starts clean.
     let mut decl_tok = byte_level_tokenizer_without_0x7f(Some("<unk>"), true, &["<r>"]);
     decl_tok
         .add_tokens([AddedToken::from("<n>", false).normalized(true)])
@@ -4551,7 +4490,7 @@ fn serial_stream_merged_fast_matches_materialized_on_edges_handover_declined_and
         "<r>xy ab !!!!!!!!!!!!!!!!!!!!\x7F".to_string(),
     ];
     for sample in &declined_samples {
-        let mut s_ids = vec![999u32];
+        let mut s_ids = Vec::new();
         let mut s_cache = decl_enc.piece_cache_for_text(sample.len());
         let share = s_cache.share;
         s_cache.clear_short(share);
@@ -4560,19 +4499,13 @@ fn serial_stream_merged_fast_matches_materialized_on_edges_handover_declined_and
             decl_merged,
             sample,
             false,
-            true,
             &mut s_ids,
             &mut s_cache,
         );
         assert_eq!(s_err, Err(Fallback::PieceDeclined), "stream {sample:?}");
-        assert_eq!(s_ids, vec![999u32], "stream rollback {sample:?}");
-        assert!(
-            s_cache.waiting.is_empty(),
-            "stream waiting clear {sample:?}"
-        );
         drop(s_cache);
 
-        let mut m_ids = vec![999u32];
+        let mut m_ids = Vec::new();
         let mut m_mapped = String::new();
         let units = decl_enc.units(sample, false, true);
         let mut m_cache = decl_enc.piece_cache_for_text(sample.len());
@@ -4585,7 +4518,6 @@ fn serial_stream_merged_fast_matches_materialized_on_edges_handover_declined_and
             &mut m_ids,
             &mut m_cache,
         );
-        m_cache.waiting.clear();
         assert_eq!(m_err, Err(Fallback::PieceDeclined), "mat {sample:?}");
         drop(m_cache);
         assert_eq!(
@@ -4593,9 +4525,15 @@ fn serial_stream_merged_fast_matches_materialized_on_edges_handover_declined_and
             Err(Fallback::PieceDeclined),
             "encode_with error matches {sample:?}"
         );
+        let clean = "<r>xy ab<n>";
+        assert_eq!(
+            decl_enc.encode_with(None, clean, false, false).unwrap(),
+            decl_tok.encode(clean, false).unwrap().get_ids(),
+            "next call after decline clears waiting via piece_cache_for_call"
+        );
     }
 
-    // 4. Registries (inside, last_long, threads, waiting) across 5 scenarios + 8 threads.
+    // 3. Registries (inside, last_long, threads, waiting) across 5 scenarios + 8 threads.
     let (hf_reg, mut enc_reg) = byte_level_two_set_tokenizer("null", &["<r>"], &["<n>"]);
     enc_reg.processors = 1;
     let reg_scenarios = [
@@ -4649,36 +4587,46 @@ fn serial_stream_merged_fast_matches_materialized_on_edges_handover_declined_and
         0,
         "declined releases inside"
     );
-    assert!(decl_enc.thread_piece_cache().borrow().waiting.is_empty());
+    assert_eq!(
+        decl_enc
+            .encode_with(None, "<r>xy ab<n>", false, false)
+            .unwrap(),
+        decl_tok.encode("<r>xy ab<n>", false).unwrap().get_ids()
+    );
 
     let enc_ref = &enc_reg;
     let hf_ref = &hf_reg;
     let barrier = std::sync::Barrier::new(8);
     let bar_ref = &barrier;
-    std::thread::scope(|scope| {
+    let results = std::thread::scope(|scope| {
         let mut handles = Vec::new();
         for t in 0..8usize {
             let s = format!("<r>thread {t} hello<n>world");
             let want = hf_ref.encode(s.as_str(), false).unwrap().get_ids().to_vec();
             handles.push(scope.spawn(move || {
                 bar_ref.wait();
-                let got = enc_ref
-                    .encode_with(Some(hf_ref.get_model()), &s, false, false)
-                    .unwrap();
-                assert_eq!(got, want);
+                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    enc_ref.encode_with(Some(hf_ref.get_model()), &s, false, false)
+                }));
+                // Keep all 8 workers alive until each has registered: `thread_local` reuses
+                // exited thread IDs, which would let a peer skip `threads.fetch_add`.
                 bar_ref.wait();
-                assert_eq!(
-                    enc_ref.threads.load(Ordering::Relaxed),
-                    9,
-                    "main + 8 concurrent threads registered"
-                );
-                bar_ref.wait();
+                let seen_threads = enc_ref.threads.load(Ordering::Relaxed);
+                (t, outcome, seen_threads, want)
             }));
         }
-        for h in handles {
-            h.join().unwrap();
-        }
+        handles
+            .into_iter()
+            .map(|h| h.join().unwrap())
+            .collect::<Vec<_>>()
     });
+    for (t, outcome, seen_threads, want) in results {
+        let got = outcome
+            .unwrap_or_else(|_| panic!("worker {t} panicked inside encode_with"))
+            .unwrap_or_else(|e| panic!("worker {t} encode_with err: {e:?}"));
+        assert_eq!(got, want, "worker {t} ids");
+        assert_eq!(seen_threads, 9, "worker {t} concurrent threads registered");
+    }
     assert_eq!(
         enc_reg.inside.load(Ordering::Relaxed),
         0,
@@ -4689,23 +4637,6 @@ fn serial_stream_merged_fast_matches_materialized_on_edges_handover_declined_and
         9,
         "main + 8 threads registered"
     );
-
-    let long_text = &reg_scenarios[0].1;
-    let par_got = enc_reg
-        .encode_with(Some(hf_reg.get_model()), long_text, true, false)
-        .unwrap();
-    let ser_got = enc_reg
-        .encode_with(Some(hf_reg.get_model()), long_text, false, false)
-        .unwrap();
-    assert_eq!(par_got, ser_got, "parallel road matches streamed serial");
-    let (hf_nfc, enc_nfc) = byte_level_two_set_tokenizer(r#"{"type":"NFC"}"#, &["<r>"], &["<n>"]);
-    let gapped = "e\u{0301}<r>hello<n>";
-    assert_eq!(
-        enc_nfc
-            .encode_with(Some(hf_nfc.get_model()), gapped, false, false)
-            .unwrap(),
-        hf_nfc.encode(gapped, false).unwrap().get_ids()
-    );
 }
 
 #[test]
@@ -4715,6 +4646,7 @@ fn serial_stream_dispatch_guards_all_conditions() {
     // (4) added-token entry (`encode_with`, not `encode_plain`).
     let long_cuttable = "<r>hello world <n>foo bar ".repeat((PARALLEL_MIN_BYTES / 26) + 16);
     assert!(long_cuttable.len() >= PARALLEL_MIN_BYTES);
+    let tag_dense = "<r>a<n>b".repeat(INLINE_UNITS);
 
     #[derive(Clone, Copy)]
     enum Mode {
@@ -4737,14 +4669,27 @@ fn serial_stream_dispatch_guards_all_conditions() {
             rayon::current_thread_index().is_none(),
             "{label}: test thread must not be a rayon pool worker"
         );
+        MERGED_FAST_SERIAL_CALLS.with(|n| n.set(0));
+        UNITS_MATERIALIZED.with(|n| n.set(0));
         match mode {
             Mode::AllTrueSerial => {
                 let (hf, enc) = byte_level_two_set_tokenizer("null", &["<r>"], &["<n>"]);
                 assert!(enc.merged_fast.is_some());
                 assert_eq!(enc.normalizer, Normalizer::None);
+                assert!(enc.chars.is_none());
                 let got = enc
                     .encode_with(Some(hf.get_model()), &long_cuttable, false, false)
                     .unwrap();
+                assert_eq!(
+                    MERGED_FAST_SERIAL_CALLS.with(Cell::get),
+                    1,
+                    "{label}: must enter encode_units_merged_fast"
+                );
+                assert_eq!(
+                    UNITS_MATERIALIZED.with(Cell::get),
+                    0,
+                    "{label}: must not materialize Units"
+                );
                 assert!(
                     enc.piece_cache.get().is_some(),
                     "{label}: serial streamed path must register caller cache"
@@ -4756,6 +4701,24 @@ fn serial_stream_dispatch_guards_all_conditions() {
                     hf.encode(long_cuttable.as_str(), false).unwrap().get_ids(),
                     "{label}: ids"
                 );
+                let dense_got = enc
+                    .encode_with(Some(hf.get_model()), &tag_dense, false, false)
+                    .unwrap();
+                assert_eq!(
+                    MERGED_FAST_SERIAL_CALLS.with(Cell::get),
+                    2,
+                    "{label}: tag-dense input (> INLINE_UNITS) must stream"
+                );
+                assert_eq!(
+                    UNITS_MATERIALIZED.with(Cell::get),
+                    0,
+                    "{label}: tag-dense input (> INLINE_UNITS) must not materialize Units"
+                );
+                assert_eq!(
+                    dense_got,
+                    hf.encode(tag_dense.as_str(), false).unwrap().get_ids(),
+                    "{label}: tag-dense ids"
+                );
             }
             Mode::NegParallel => {
                 let (hf, enc) = byte_level_two_set_tokenizer("null", &["<r>"], &["<n>"]);
@@ -4763,6 +4726,11 @@ fn serial_stream_dispatch_guards_all_conditions() {
                 let got = enc
                     .encode_with(Some(hf.get_model()), &long_cuttable, true, false)
                     .unwrap();
+                assert_eq!(
+                    MERGED_FAST_SERIAL_CALLS.with(Cell::get),
+                    0,
+                    "{label}: parallel must not enter encode_units_merged_fast"
+                );
                 assert!(
                     enc.piece_cache.get().is_none(),
                     "{label}: parallel path must not run streamed serial on caller thread"
@@ -4790,6 +4758,11 @@ fn serial_stream_dispatch_guards_all_conditions() {
                     .encode_with(Some(hf.get_model()), sample, false, false)
                     .unwrap();
                 assert_eq!(
+                    MERGED_FAST_SERIAL_CALLS.with(Cell::get),
+                    0,
+                    "{label}: no merged_fast must not enter encode_units_merged_fast"
+                );
+                assert_eq!(
                     got,
                     hf.encode(sample, false).unwrap().get_ids(),
                     "{label}: ids"
@@ -4805,6 +4778,11 @@ fn serial_stream_dispatch_guards_all_conditions() {
                     .encode_with(Some(hf.get_model()), gapped, false, false)
                     .unwrap();
                 assert_eq!(
+                    MERGED_FAST_SERIAL_CALLS.with(Cell::get),
+                    0,
+                    "{label}: gapped NFC must not enter encode_units_merged_fast"
+                );
+                assert_eq!(
                     got,
                     hf.encode(gapped, false).unwrap().get_ids(),
                     "{label}: gapped NFC ids"
@@ -4817,6 +4795,11 @@ fn serial_stream_dispatch_guards_all_conditions() {
                 let plain = enc
                     .encode_plain(Some(hf.get_model()), sample, true)
                     .unwrap();
+                assert_eq!(
+                    MERGED_FAST_SERIAL_CALLS.with(Cell::get),
+                    0,
+                    "{label}: encode_plain must not enter encode_units_merged_fast"
+                );
                 let added = enc
                     .encode_with(Some(hf.get_model()), sample, false, false)
                     .unwrap();

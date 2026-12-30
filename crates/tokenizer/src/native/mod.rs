@@ -435,6 +435,8 @@ thread_local! {
     static WALKS: Cell<Walks> = const { Cell::new(Walks::NONE_YET) };
     static CASED_ASCII_UNITS: Cell<usize> = const { Cell::new(0) };
     static CASED_GENERAL_UNITS: Cell<usize> = const { Cell::new(0) };
+    static MERGED_FAST_SERIAL_CALLS: Cell<usize> = const { Cell::new(0) };
+    static UNITS_MATERIALIZED: Cell<usize> = const { Cell::new(0) };
 }
 
 #[cfg(test)]
@@ -3323,6 +3325,7 @@ impl NativeEncoder {
         if !parallel {
             if let Some(merged) = &self.merged_fast {
                 debug_assert_eq!(self.normalizer, Normalizer::None);
+                debug_assert!(self.chars.is_none());
                 return self.encode_units_merged_fast(model, merged, text, add_special_tokens);
             }
         }
@@ -3354,6 +3357,8 @@ impl NativeEncoder {
         text: &str,
         framed: bool,
     ) -> Result<Vec<u32>, Fallback> {
+        #[cfg(test)]
+        MERGED_FAST_SERIAL_CALLS.with(|n| n.set(n.get() + 1));
         let words = text.len() >= WORD_SCAN_MIN_BYTES;
         let (before, after): (&[u32], &[u32]) = if framed {
             (&self.frame.before, &self.frame.after)
@@ -3364,79 +3369,49 @@ impl NativeEncoder {
         ids.extend_from_slice(before);
         let mut cache = self.piece_cache_for_text(text.len());
         let _inside = self.enter_serial_read_back(text.len(), &mut cache);
-        self.encode_serial_merged_fast(model, merged, text, words, true, &mut ids, &mut cache)?;
+        self.encode_serial_merged_fast(model, merged, text, words, &mut ids, &mut cache)?;
         ids.extend_from_slice(after);
         Ok(ids)
     }
 
     #[inline(always)]
-    #[expect(clippy::too_many_arguments)]
     fn encode_serial_merged_fast(
         &self,
         model: Option<&ModelWrapper>,
         merged: &MergedFast,
         text: &str,
         words: bool,
-        at_start: bool,
         ids: &mut Vec<u32>,
         cache: &mut PieceCache,
     ) -> Result<(), Fallback> {
-        let saved_len = ids.len();
         let mut mapped = String::new();
         let mut state = FastState::default();
         let mut cursor = 0usize;
-        let mut at_first = true;
         while let Some((range, index)) = merged.fast.next_match(text, &mut state) {
             if range.start > cursor {
-                let marker = self
-                    .chars
-                    .as_ref()
-                    .is_some_and(|chars| chars.prepends(true, at_first && at_start));
                 let unit = Segment::Text(&text[cursor..range.start]);
-                if let Err(declined) =
-                    self.encode_unit(model, &unit, marker, words, &mut mapped, ids, cache)
-                {
-                    cache.waiting.clear();
-                    ids.truncate(saved_len);
-                    return Err(declined);
-                }
+                self.encode_unit(model, &unit, false, words, &mut mapped, ids, cache)?;
             }
             ids.push(merged.ids[index]);
-            at_first = false;
             cursor = range.end;
         }
         if state.handed_over && cursor < text.len() {
             // `FastAdded::next_match` ruled out every token start in `cursor..state.at`.
             let mut tail = Units::new();
             self.push_two_set_from(&text[cursor..], state.at - cursor, false, &mut tail);
-            let result = self.encode_serial(
+            return self.encode_serial(
                 model,
                 tail.as_slice(),
                 words,
-                at_first && at_start,
+                false,
                 &mut mapped,
                 ids,
                 cache,
             );
-            if result.is_err() {
-                cache.waiting.clear();
-                ids.truncate(saved_len);
-            }
-            return result;
         }
         if cursor < text.len() {
-            let marker = self
-                .chars
-                .as_ref()
-                .is_some_and(|chars| chars.prepends(true, at_first && at_start));
             let unit = Segment::Text(&text[cursor..]);
-            if let Err(declined) =
-                self.encode_unit(model, &unit, marker, words, &mut mapped, ids, cache)
-            {
-                cache.waiting.clear();
-                ids.truncate(saved_len);
-                return Err(declined);
-            }
+            self.encode_unit(model, &unit, false, words, &mut mapped, ids, cache)?;
         }
         self.answer_rest(ids, cache);
         Ok(())
@@ -3458,6 +3433,8 @@ impl NativeEncoder {
             Some(gaps) => self.units_of(gaps, parallel, added),
             None => self.units(text, parallel, added),
         };
+        #[cfg(test)]
+        UNITS_MATERIALIZED.with(|n| n.set(n.get() + 1));
         let units = units.as_slice();
         let (before, after): (&[u32], &[u32]) = if framed {
             (&self.frame.before, &self.frame.after)
