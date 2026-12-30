@@ -152,6 +152,7 @@ class _VertexChatBehavior:
             # One event a message, which its blank line ends; a keepalive is a comment alone.
             assert event.endswith("\n\n") and "\n\n" not in event[:-2], repr(event)
             if not all(line.startswith(":") for line in event[:-2].split("\n")):
+                assert event.startswith("data:"), repr(event)
                 events.append(event.strip())
         assert events[-1] == "data: [DONE]" == messages[-1][1].decode().strip()
         chunks = [json.loads(event.removeprefix("data:")) for event in events[:-1]]
