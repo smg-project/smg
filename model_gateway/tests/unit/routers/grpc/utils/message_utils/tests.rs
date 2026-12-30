@@ -1673,6 +1673,37 @@ fn jinja(template: &str) -> llm_tokenizer::TiktokenTokenizer {
 }
 
 #[test]
+fn several_tool_uses_reach_a_template_that_refuses_them_as_one_message_a_call() {
+    let tokenizer = jinja(chat_utils::ONE_CALL_TEMPLATE);
+    let request: CreateMessageRequest = serde_json::from_value(json!({
+        "model": "m",
+        "max_tokens": 1,
+        "messages": [
+            {"role": "user", "content": "hi"},
+            {"role": "assistant", "content": [
+                {"type": "tool_use", "id": "a", "name": "f", "input": {}},
+                {"type": "tool_use", "id": "b", "name": "g", "input": {}}
+            ]},
+            {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "a", "content": "of f"},
+                {"type": "tool_result", "tool_use_id": "b", "content": "of g"}
+            ]}
+        ]
+    }))
+    .unwrap();
+    let (processed, _) = process_messages(
+        &request,
+        &tokenizer,
+        None,
+        None,
+        MediaPartOrder::MediaFirst,
+        ProviderProfile::Generic,
+    )
+    .unwrap();
+    assert_eq!(processed.text, "<user>hi<call>f<tool>of f<call>g<tool>of g");
+}
+
+#[test]
 fn trailing_text_with_tool_use_is_a_closed_turn() {
     let request = ending_with(json!({"role": "assistant", "content": [
         {"type": "text", "text": "Sure"},

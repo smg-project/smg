@@ -6611,6 +6611,7 @@ pub struct ChatTemplateState {
     /// Whether the template writes a history tool call's `arguments` as the
     /// text the request sent (see [`Self::raw_tool_call_arguments`]).
     raw_tool_call_arguments: bool,
+    one_call_a_message: bool,
     /// The `tool_use` template of a configuration that names its templates
     /// (see [`ConfigChatTemplates`]), rendered in place of the default one
     /// when the request declares tools, as the engine's chat utils render.
@@ -6696,6 +6697,7 @@ impl ChatTemplateState {
             developer_role_supported,
             root_role_supported,
             raw_tool_call_arguments: false,
+            one_call_a_message: false,
             tool_use: None,
             output_len: RenderedLength::default(),
             processor: None,
@@ -6915,6 +6917,7 @@ impl ChatTemplateState {
             developer_role_supported: true,
             root_role_supported: true,
             raw_tool_call_arguments: false,
+            one_call_a_message: false,
             tool_use: None,
             output_len: RenderedLength::default(),
             processor: None,
@@ -7526,6 +7529,7 @@ impl ChatTemplateState {
             developer_role_supported: self.developer_role_supported,
             root_role_supported: self.root_role_supported,
             raw_tool_call_arguments: self.raw_tool_call_arguments,
+            one_call_a_message: self.one_call_a_message,
             tool_use: None,
             output_len: RenderedLength::default(),
             processor: None,
@@ -8064,6 +8068,44 @@ impl ChatTemplateState {
         renders(serde_json::json!("{\"probe\": 1}")) && !renders(serde_json::json!({"probe": 1}))
     }
 
+    /// See `RendererCapabilities::one_call_a_message`.
+    pub(crate) fn one_call_a_message(&self) -> bool {
+        self.tool_use.as_deref().unwrap_or(self).one_call_a_message
+    }
+
+    /// Whether two calls render as two messages and not as one.
+    fn refuses_several_calls(&self) -> bool {
+        let arguments = serde_json::json!({"probe": 1});
+        let arguments = if self.raw_tool_call_arguments {
+            arguments.to_string().into()
+        } else {
+            arguments
+        };
+        let renders = |turns: &[&[&str]]| {
+            let mut messages = vec![serde_json::json!({"role": "user", "content": "probe"})];
+            for ids in turns {
+                let calls: Vec<_> = ids
+                    .iter()
+                    .map(|id| {
+                        serde_json::json!({"id": id, "type": "function",
+                            "function": {"name": id, "arguments": arguments}})
+                    })
+                    .collect();
+                messages.push(
+                    serde_json::json!({"role": "assistant", "content": "", "tool_calls": calls}),
+                );
+                messages.extend(ids.iter().map(
+                    |id| serde_json::json!({"role": "tool", "tool_call_id": id, "content": "probe"}),
+                ));
+            }
+            self.apply(&messages, ChatTemplateParams::default()).is_ok()
+        };
+        // Mistral's templates take ids of nine letters and digits alone.
+        self.env.is_some()
+            && renders(&[&["callprob1"], &["callprob2"]])
+            && !renders(&[&["callprob1", "callprob2"]])
+    }
+
     /// Decide the thinking switch's default by the template's behaviour, not
     /// its source: one bare user turn with the generation prompt, rendered
     /// with the switch absent, on and off, at one instant (a template may
@@ -8210,6 +8252,7 @@ impl ChatTemplateState {
     /// [`Self::rendered_prefill_opens_think_block`]).
     fn settle_by_behaviour(&mut self, boolean_toggle: ThinkingToggle) {
         self.raw_tool_call_arguments = self.writes_tool_call_arguments_as_text();
+        self.one_call_a_message = self.refuses_several_calls();
         self.enable_thinking_alias = false;
         self.thinking_mode_words = false;
         if let Some(rendered) = self.rendered_thinking_key(boolean_toggle) {

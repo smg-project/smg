@@ -1386,8 +1386,31 @@ pub(crate) struct CallTurns {
     /// every template is handed.
     pub(crate) thought_key: Option<&'static str>,
     /// Whether the template writes the first call of a message and no other
-    /// (`Format::one_call_a_message`).
+    /// (`Format::one_call_a_message`), or refuses the others.
     pub(crate) one_call_a_message: bool,
+}
+
+impl CallTurns {
+    /// The table's answers with the loaded template's own.
+    pub(crate) fn with_template(mut self, tokenizer: &dyn Tokenizer) -> Self {
+        self.one_call_a_message |= tokenizer.renderer_capabilities().one_call_a_message;
+        self
+    }
+}
+
+/// Whether one message a call would misplace something: the text of a turn the request continues,
+/// which must come last, or the media of a tool result, listed in the order of the request.
+fn split_misplaces(request: &ChatCompletionRequest) -> bool {
+    let several = |message: &ChatMessage| matches!(message, ChatMessage::Assistant { tool_calls: Some(calls), .. } if calls.len() > 1);
+    let holds_media = |message: &ChatMessage| {
+        matches!(
+            message,
+            ChatMessage::Tool { content: MessageContent::Parts(parts), .. }
+                if parts.iter().any(|part| media_part_type(part).is_some())
+        )
+    };
+    request.continues_final_assistant() && request.messages.last().is_some_and(several)
+        || request.messages.iter().any(holds_media)
 }
 
 type SplitIndexMap = Option<Vec<Option<usize>>>;
@@ -2595,7 +2618,10 @@ fn prepare_chat_template(
         content_format,
         placeholder_tokens,
         media_order,
-        call_turns,
+        &|| match call_turns() {
+            turns if split_misplaces(request) => turns,
+            turns => turns.with_template(tokenizer),
+        },
         message_index_map,
         anchors,
     )?;
@@ -2890,7 +2916,7 @@ pub(crate) fn parse_finish_reason(
 }
 
 #[cfg(test)]
-pub(crate) use tests::{prompt_ids, tekken_with_string_template, PERMIT_CASES};
+pub(crate) use tests::{prompt_ids, tekken_with_string_template, ONE_CALL_TEMPLATE, PERMIT_CASES};
 
 #[cfg(test)]
 #[path = "../../../../tests/unit/routers/grpc/utils/chat_utils/tests.rs"]

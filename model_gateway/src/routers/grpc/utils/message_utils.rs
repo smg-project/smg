@@ -168,7 +168,7 @@ fn process_messages_prompt(
         content_format,
         placeholder_tokens,
         media_order,
-        call_turns,
+        &|| call_turns().with_template(tokenizer),
         needs_object,
         &mut anchors,
     )?;

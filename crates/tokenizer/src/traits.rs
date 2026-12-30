@@ -141,6 +141,9 @@ pub struct RendererCapabilities {
     /// Whether the renderer ordinarily takes arguments as written. A named
     /// pair reports the `tool_use` template's answer here.
     pub raw_tool_call_arguments: bool,
+    /// The template refuses an assistant message of several tool calls and takes one message a
+    /// call, each followed by its result. A named pair reports the `tool_use` template's answer.
+    pub one_call_a_message: bool,
     /// [`ToolCallArgumentsPolicies::normalization`] combines the renderer's raw
     /// argument flag with the selected template's object requirement.
     pub tool_call_arguments_policies: ToolCallArgumentsPolicies,

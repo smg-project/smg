@@ -266,6 +266,7 @@ impl RendererProfile {
         thinking_mode_words: false,
         native_assistant_continuation: false,
         raw_tool_call_arguments: false,
+        one_call_a_message: false,
         tool_call_arguments_policies: ToolCallArgumentsPolicies::uniform(
             ToolCallArgumentsPolicy::StrictJson,
         ),
@@ -378,6 +379,7 @@ impl TemplateAnswers<'_> {
             || RendererCapabilities {
                 media_handling,
                 raw_tool_call_arguments: self.template.raw_tool_call_arguments(),
+                one_call_a_message: self.template.one_call_a_message(),
                 tool_call_arguments_policies,
                 enable_thinking_alias: self.template.takes_enable_thinking_alias(),
                 thinking_mode_words: self.template.takes_thinking_mode_words(),
