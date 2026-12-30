@@ -2,11 +2,11 @@ name: PR Test (SMG)
 
 on:
   schedule:
-    # Run full coverage on main every 6h instead of per-push, staggered off
-    # :00/:30 peaks and nightly-pd (09:45, 22:35).
+    # Run full coverage (including GPU and E2E lanes) on main every 6h,
+    # staggered off :00/:30 peaks and nightly-pd (09:45, 22:35).
     - cron: '11 5,11,17,23 * * *'
   push:
-    branches: [ release/** ]
+    branches: [ main, release/** ]
     paths-ignore:
       - "*.md"
   pull_request:
@@ -23,19 +23,23 @@ on:
 permissions:
   contents: read
 
-# One group per pull request, one per release branch (release/*), one for the
-# scheduled main sweep, and one per manual run. A newer push cancels the
-# superseded run of its pull request (keep the pull request form in sync with
-# cancel-pr-workflows.yml) or of its release branch: a release branch tests its
-# HEAD rather than holding a single slot behind a waiting job. Scheduled main
-# runs use their own group with cancel-in-progress: false so the 6-hour full
-# sweep (every shard, GPU lane, and main cache save) runs to completion. A
-# manual run (workflow_dispatch) has a group of its own: no push cancels it
-# and it cancels no push, so an intermediate commit or the model benchmarks run
-# to their end.
+# One group per pull request, one for pushes to main, one per release branch
+# (release/*), one for the scheduled main sweep, and one per manual run. A newer
+# push cancels the superseded run of its pull request (keep the pull request
+# form in sync with cancel-pr-workflows.yml) or of its release branch: a release
+# branch tests its HEAD rather than holding a single slot behind a waiting job.
+# Pushes to main run CPU checks only (every Rust shard and the CPU lint/build
+# jobs, no GPU or E2E lane) in their own group (`gateway-tests-main`) with
+# cancel-in-progress: false, so at most one run is active and one waits and a
+# stuck GPU lane on the schedule cannot block push coverage. Scheduled main runs
+# keep their own group (`gateway-tests-schedule-main`) with
+# cancel-in-progress: false so the 6-hour full sweep (every shard, GPU lane, and
+# main cache save) runs to completion. A manual run (workflow_dispatch) has a
+# group of its own: no push cancels it and it cancels no push, so an
+# intermediate commit or the model benchmarks run to their end.
 concurrency:
   group: gateway-tests-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.event_name == 'workflow_dispatch' && format('manual-{0}', github.run_id) || github.event_name == 'schedule' && 'schedule-main' || github.ref_name }}
-  cancel-in-progress: ${{ github.event_name != 'schedule' }}
+  cancel-in-progress: ${{ github.event_name != 'schedule' && (github.event_name != 'push' || github.ref_name != 'main') }}
 
 env:
   GENAI_BENCH_IMAGE: ghcr.io/moirai-internal/genai-bench:0.0.4
@@ -450,7 +454,7 @@ jobs:
 
   # One job per shard of scripts/ci_rust_tests.sh that a pull request can
   # affect: detect-changes maps its rust-* path filters to the shard table and
-  # emits the matrix (every shard on schedule, release push, or dispatch). The build
+  # emits the matrix (every shard on push, schedule, or dispatch). The build
   # and the test run are separate steps so the test timeout bounds the tests:
   # with nothing restored from the Rust cache, a gateway shard compiles the
   # workspace's test profile up to the gateway first.
@@ -936,7 +940,7 @@ jobs:
       card-tier-from: ${{ steps.version-only.outputs.card-tier-from }}
       rust-ci: ${{ steps.filter.outputs.rust-ci }}
       # The rust-tests matrix: the shards of scripts/ci_rust_tests.sh a pull
-      # request can affect (every shard on schedule, release push, or dispatch); '[]' skips the job.
+      # request can affect (every shard on push, schedule, or dispatch); '[]' skips the job.
       rust-shards: ${{ steps.rust-shards.outputs.rust-shards }}
       dependencies: ${{ steps.filter.outputs.dependencies }}
       gateway-cells: ${{ steps.filter.outputs.gateway-cells }}
@@ -957,6 +961,7 @@ jobs:
       # Resolution must stay tolerant so detect-changes can gate other lanes.
       - name: Resolve TokenSpeed CI image
         id: tokenspeed-image
+        if: github.event_name != 'push' || github.ref_name != 'main'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
@@ -981,7 +986,8 @@ jobs:
       - uses: dorny/paths-filter@v4
         id: filter
         # Path filtering only selects subsets for pull requests: every non-PR
-        # run (schedule, release push, dispatch) keeps every shard and lane.
+        # run (push, schedule, dispatch) keeps every Rust shard (and every E2E
+        # lane except pushes to main, which are CPU-only).
         # Skipping it there also avoids enumerating the entire shallow checkout
         # via `git log -n 1` when `before` is absent (schedule, dispatch).
         if: github.event_name == 'pull_request'
@@ -1213,10 +1219,11 @@ jobs:
       # sources (scripts/ci_comments_only.py; a doc comment counts only in a file where
       # no macro reads it) builds the binaries its base built. On a pull request the
       # lanes on GPU runners (the card tier) skip. The vendor lanes run on CPU and keep
-      # what the tier table gives them, as for a docs-only change. On a push the card
-      # tier is inherited by the version-only rule alone (the next step reads this
-      # verdict): from a base whose own run outside a pull request passed; with no such
-      # run every lane runs, since this run then stands for the commits before it too.
+      # what the tier table gives them, as for a docs-only change. On a release push
+      # the card tier is inherited by the version-only rule alone (the next step reads
+      # this verdict): from a base whose own full-matrix run passed; with no such run
+      # every lane runs, since this run then stands for the commits before it too.
+      # Pushes to main skip every GPU and E2E lane directly.
       # The guards are the version-only step's.
       - name: Classify a comment-only change
         id: comment-only
@@ -1246,15 +1253,17 @@ jobs:
       # tested code path as the commit it was made on had it. When that commit's own push
       # or dispatch run of this workflow passed, the lanes on GPU runners (the card tier)
       # are inherited from it, on a push as on a pull request, and the host rows run as
-      # the tier table says. A pull request's run stands for nothing: it can pass with the
-      # card lanes skipped (the docs-only or comment-only shortcut); a push, schedule, or
-      # dispatch run keeps every lane, or inherits it by this very rule one commit
-      # earlier. The commit is the pull request's base, or the tip a push replaced; a
+      # the tier table says. A pull request's run or a CPU-only push to main stands for
+      # nothing: the former can pass with the card lanes skipped (the docs-only or
+      # comment-only shortcut), and the latter skips every E2E lane; a release push,
+      # schedule, or dispatch run keeps every lane, or inherits it by this very rule one
+      # commit earlier. The commit is the pull request's base, or the tip a push replaced; a
       # schedule, manual run, new branch, or commit with no such run keeps every lane.
       # release.sh check reads the same classifier when it takes the parent's run for
       # such a head. A comment-only push (the step above) inherits by this rule too.
       - name: Classify a version-only change
         id: version-only
+        if: github.event_name != 'push' || github.ref_name != 'main'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           # The label ci:full: every lane and nothing inherited, decided here so the
@@ -1272,11 +1281,12 @@ jobs:
           elif ! git fetch --quiet --depth=1 origin "$BASE"; then
             echo "cannot fetch $BASE: every lane"
           elif [ "$COMMENT_ONLY_PUSH" = "true" ] || python3 scripts/ci_version_only.py "$BASE" HEAD; then
-            # the newest passed run of the base outside a pull request: a pull request's run can
-            # pass with the card lanes skipped, a push, schedule, or dispatch run never does.
+            # the newest passed full-matrix run of the base: a pull request's run or a CPU-only
+            # push to main can pass with the card lanes skipped, while a release push, schedule,
+            # or dispatch run keeps every lane (or inherits it by this rule).
             # gh prints an error reply's body, so only a read that succeeded is looked at.
             if ! run=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/pr-test-rust.yml/runs?head_sha=$BASE&per_page=20" \
-                    --jq '[.workflow_runs[] | select(.conclusion == "success" and .event != "pull_request")][0].html_url // empty'); then
+                    --jq '[.workflow_runs[] | select(.conclusion == "success" and .event != "pull_request" and (.event != "push" or .head_branch != "main"))][0].html_url // empty'); then
               echo "cannot read the runs of $BASE: every lane"
             elif [ -n "$run" ]; then
               from=$BASE
@@ -1295,14 +1305,16 @@ jobs:
       # reusable job `enabled` per row, read from the same outputs (the
       # representative engine's row from chat-one-engine, the other rows from
       # chat-completions). The step runs when the filter failed too:
-      # its outputs then skip nothing, so a push still runs every lane, and a
-      # pull request runs none through the lanes' own condition on this job's
-      # result.
+      # its outputs then skip nothing, so a release push, schedule, or dispatch
+      # still runs every lane (pushes to main skip every E2E lane via their own
+      # job condition), and a pull request runs none through the lanes' own
+      # condition on this job's result.
       - name: Decide the e2e lanes
         id: lanes
         if: always()
         env:
           PULL_REQUEST: ${{ github.event_name == 'pull_request' }}
+          MAIN_PUSH: ${{ github.event_name == 'push' && github.ref_name == 'main' }}
           # The label `ci:full` runs every lane whatever the paths say. It is read
           # from the event, so a pull request labelled after its last push takes
           # it on the next push (or on a close and reopen).
@@ -1319,6 +1331,7 @@ jobs:
 
           env = os.environ
           pull_request = env.get("PULL_REQUEST") == "true"
+          main_push = env.get("MAIN_PUSH") == "true"
           # The label: every lane, and no docs-only shortcut (the version-only one
           # yields to the label in its own step, so its output is read as it is).
           force_full = pull_request and env.get("FORCE_FULL") == "true"
@@ -1377,8 +1390,9 @@ jobs:
           # The tier table: the lanes a changed path can reach. The first row a path
           # matches decides; a path no row matches reaches every lane, so a new path
           # runs the whole matrix until a row places it. `**` spans directories, `*`
-          # one segment of a path. A pull request runs the union over its files; non-PR
-          # runs keep every lane.
+          # one segment of a path. A pull request runs the union over its files; release
+          # pushes, schedules, and manual runs keep every lane; pushes to main skip every
+          # E2E lane.
           TIERS = [
               # documentation, licences, assets, lint and format configuration
               ("**/*.md",                                        NONE),
@@ -1603,7 +1617,9 @@ jobs:
               return " ".join(area for area in AREAS if area in areas) or "none"
 
           files = json.loads(env["CHANGED_FILES"]) if env.get("CHANGED_FILES") else None
-          if not pull_request:
+          if main_push:
+              reached, why = set(), "push to main (CPU checks only)"
+          elif not pull_request:
               reached, why = set(AREAS), "not a pull request"
           elif force_full:
               reached, why = set(AREAS), "the label ci:full"
@@ -1674,6 +1690,7 @@ jobs:
     if: >-
       always()
       && !cancelled()
+      && (github.event_name != 'push' || github.ref_name != 'main')
       && needs.build-wheel.result == 'success'
       && (github.event_name != 'pull_request' || needs.detect-changes.result == 'success')
       && needs.detect-changes.outputs.skip-chat-one-engine != 'true'
@@ -1739,6 +1756,7 @@ jobs:
     if: >-
       always()
       && !cancelled()
+      && (github.event_name != 'push' || github.ref_name != 'main')
       && vars.SMG_RUN_AMD_LEGS == 'true'
       && needs.build-wheel.result == 'success'
       && (github.event_name != 'pull_request'
@@ -1785,6 +1803,7 @@ jobs:
     if: >-
       always()
       && !cancelled()
+      && (github.event_name != 'push' || github.ref_name != 'main')
       && needs.build-wheel.result == 'success'
       && (github.event_name != 'pull_request' || needs.detect-changes.result == 'success')
       && needs.detect-changes.outputs.skip-chat-one-engine != 'true'
@@ -1834,6 +1853,7 @@ jobs:
     if: >-
       always()
       && !cancelled()
+      && (github.event_name != 'push' || github.ref_name != 'main')
       && needs.build-wheel.result == 'success'
       && (github.event_name != 'pull_request' || needs.detect-changes.result == 'success')
       && needs.detect-changes.outputs.skip-chat-completions != 'true'
@@ -1855,6 +1875,7 @@ jobs:
     if: >-
       always()
       && !cancelled()
+      && (github.event_name != 'push' || github.ref_name != 'main')
       && needs.build-wheel.result == 'success'
       && (github.event_name != 'pull_request' || needs.detect-changes.result == 'success')
       && needs.detect-changes.outputs.skip-chat-completions != 'true'
@@ -1903,6 +1924,7 @@ jobs:
     if: >-
       always()
       && !cancelled()
+      && (github.event_name != 'push' || github.ref_name != 'main')
       && needs.build-wheel.result == 'success'
       && (github.event_name != 'pull_request' || needs.detect-changes.result == 'success')
       && needs.detect-changes.outputs.skip-chat-completions != 'true'
@@ -1950,6 +1972,7 @@ jobs:
     if: >-
       always()
       && !cancelled()
+      && (github.event_name != 'push' || github.ref_name != 'main')
       && needs.build-wheel.result == 'success'
       && (github.event_name != 'pull_request' || needs.detect-changes.result == 'success')
       && needs.detect-changes.outputs.skip-completions != 'true'
@@ -1979,6 +2002,7 @@ jobs:
     if: >-
       always()
       && !cancelled()
+      && (github.event_name != 'push' || github.ref_name != 'main')
       && needs.build-wheel.result == 'success'
       && (github.event_name != 'pull_request' || needs.detect-changes.result == 'success')
       && needs.detect-changes.outputs.skip-embeddings != 'true'
@@ -2008,6 +2032,7 @@ jobs:
     if: >-
       always()
       && !cancelled()
+      && (github.event_name != 'push' || github.ref_name != 'main')
       && needs.build-wheel.result == 'success'
       && (github.event_name != 'pull_request' || needs.detect-changes.result == 'success')
       && needs.detect-changes.outputs.skip-realtime != 'true'
@@ -2030,6 +2055,7 @@ jobs:
     if: >-
       always()
       && !cancelled()
+      && (github.event_name != 'push' || github.ref_name != 'main')
       && needs.build-wheel.result == 'success'
       && (github.event_name != 'pull_request' || needs.detect-changes.result == 'success')
       && needs.detect-changes.outputs.skip-chat-one-engine != 'true'
@@ -2066,6 +2092,7 @@ jobs:
     if: >-
       always()
       && !cancelled()
+      && (github.event_name != 'push' || github.ref_name != 'main')
       && needs.build-wheel.result == 'success'
       && (github.event_name != 'pull_request' || needs.detect-changes.result == 'success')
       && needs.detect-changes.outputs.skip-agentic != 'true'
@@ -2087,6 +2114,7 @@ jobs:
     if: >-
       always()
       && !cancelled()
+      && (github.event_name != 'push' || github.ref_name != 'main')
       && needs.e2e-1gpu-gateway.result == 'success'
       && (github.event_name != 'pull_request' || needs.detect-changes.result == 'success')
       && needs.detect-changes.outputs.skip-chat-completions != 'true'
@@ -2150,6 +2178,7 @@ jobs:
     if: >-
       always()
       && !cancelled()
+      && (github.event_name != 'push' || github.ref_name != 'main')
       && needs.e2e-1gpu-chat-mm-worker.result == 'success'
       && (github.event_name != 'pull_request' || needs.detect-changes.result == 'success')
       && needs.detect-changes.outputs.skip-chat-completions != 'true'
@@ -2178,6 +2207,7 @@ jobs:
     if: >-
       always()
       && !cancelled()
+      && (github.event_name != 'push' || github.ref_name != 'main')
       && needs.e2e-1gpu-chat.result == 'success'
       && (github.event_name != 'pull_request' || needs.detect-changes.result == 'success')
       && needs.detect-changes.outputs.skip-chat-completions != 'true'
@@ -2210,6 +2240,7 @@ jobs:
     if: >-
       always()
       && !cancelled()
+      && (github.event_name != 'push' || github.ref_name != 'main')
       && needs.e2e-1gpu-gateway.result == 'success'
       && (github.event_name != 'pull_request' || needs.detect-changes.result == 'success')
       && needs.detect-changes.outputs.skip-chat-completions != 'true'
@@ -2231,6 +2262,7 @@ jobs:
     if: >-
       always()
       && !cancelled()
+      && (github.event_name != 'push' || github.ref_name != 'main')
       && needs.e2e-1gpu-chat.result == 'success'
       && (github.event_name != 'pull_request' || needs.detect-changes.result == 'success')
       && needs.detect-changes.outputs.skip-chat-completions != 'true'
@@ -2258,6 +2290,7 @@ jobs:
     if: >-
       always()
       && !cancelled()
+      && (github.event_name != 'push' || github.ref_name != 'main')
       && needs.e2e-1gpu-gateway.result == 'success'
       && (github.event_name != 'pull_request' || needs.detect-changes.result == 'success')
       && needs.detect-changes.outputs.skip-chat-completions != 'true'
@@ -2341,6 +2374,7 @@ jobs:
     if: >-
       always()
       && !cancelled()
+      && (github.event_name != 'push' || github.ref_name != 'main')
       && needs.build-wheel.result == 'success'
       && (github.event_name != 'pull_request' || needs.detect-changes.result == 'success')
       && needs.detect-changes.outputs.docs-only != 'true'
@@ -2520,6 +2554,7 @@ jobs:
     if: >-
       always()
       && !cancelled()
+      && (github.event_name != 'push' || github.ref_name != 'main')
       && needs.detect-changes.result == 'success'
       && (
         github.event_name != 'pull_request'
@@ -2597,6 +2632,7 @@ jobs:
     if: >-
       always()
       && !cancelled()
+      && (github.event_name != 'push' || github.ref_name != 'main')
       && needs.build-wheel.result == 'success'
       && (github.event_name != 'pull_request' || needs.detect-changes.result == 'success')
       && needs.detect-changes.outputs.skip-vendor != 'true'
@@ -2765,8 +2801,9 @@ jobs:
           bad='^(failure|cancelled)$'
           # detect-changes selects the lanes: when it fails or is cancelled, the
           # Rust lint and test jobs and the benchmarks skip on every event, and
-          # every e2e lane skips on a pull request (on a push the e2e lanes, the
-          # EPD lane included, run on its empty outputs); a skipped job passes this
+          # every e2e lane skips on a pull request or a push to main (on a
+          # release push, schedule or dispatch the e2e lanes, the EPD lane
+          # included, run on its empty outputs); a skipped job passes this
           # check, so its own result gates here.
           if [[ "${{ needs.detect-changes.result }}" =~ $bad || \
                 "${{ needs.pre-commit.result }}" =~ $bad || \

@@ -36,6 +36,7 @@ pub struct WorkerSelector<'a> {
 pub use smg_external_router::worker::SelectWorkerRequest;
 
 const MODEL_REFRESH_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_REFRESH_PAGES: usize = 64;
 
 /// Callers hold the shared prewarm refresh for its duration, so results do not outlive requests and
 /// a waiting caller can take over when the initiator disconnects.
@@ -377,51 +378,107 @@ async fn refresh_worker_models(
     worker: &Arc<dyn Worker>,
     auth_header: Option<&HeaderValue>,
 ) -> Result<(), ()> {
+    use rustc_hash::FxHashSet;
+    use serde_json::Value;
+
     let Ok(client) = try_http_client(worker.as_ref()) else {
         return Err(());
     };
     let url = worker.endpoint_url("/v1/models");
-    let mut backend_req = client.get(&url);
-
+    let shown = Endpoint::redacted_str(&url);
     let worker_auth = auth_header.cloned().or_else(|| {
         worker
             .api_key()
             .and_then(|k| HeaderValue::from_str(&format!("Bearer {k}")).ok())
     });
-    if let Some(ref auth) = worker_auth {
-        backend_req = apply_provider_headers(backend_req, &url, Some(auth));
-    }
+    let (mut all_cards, mut seen_ids, mut seen_cursors) =
+        (Vec::new(), FxHashSet::default(), FxHashSet::default());
+    let mut after_id: Option<String> = None;
 
+    let fail = |after_id: Option<&str>, why: &str| {
+        tracing::warn!(after_id, "Model refresh from {shown}: {why}");
+        Err(())
+    };
+    for _ in 0..MAX_REFRESH_PAGES {
+        let cursor_log = after_id.as_deref();
+        let json = fetch_models_page(&client, &url, worker_auth.as_ref(), cursor_log).await?;
+        let Some(data) = json.get("data").and_then(Value::as_array) else {
+            return fail(cursor_log, "missing data");
+        };
+        let page_cards = ListModelsResponse::parse_upstream(&json, None);
+        let has_more = match json.get("has_more") {
+            None | Some(Value::Null) if after_id.is_none() => false,
+            Some(Value::Bool(more)) => *more,
+            _ => return fail(cursor_log, "invalid has_more"),
+        };
+        let readable = data.len() == page_cards.len();
+        if !readable && (has_more || after_id.is_some()) {
+            return fail(cursor_log, "unreadable entries");
+        }
+        let next = has_more.then(|| {
+            json.get("last_id")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .or_else(|| page_cards.last().map(|c| c.id.as_str()))
+                .map(str::to_owned)
+        });
+        all_cards.extend(
+            page_cards
+                .into_iter()
+                .filter(|c| seen_ids.insert(c.id.clone())),
+        );
+        if !has_more {
+            if !all_cards.is_empty() {
+                let model_cards = preserve_card_metadata(worker.as_ref(), all_cards);
+                tracing::info!(
+                    "Model refresh: found {} models from {shown}",
+                    model_cards.len()
+                );
+                registry.refresh_models(worker, model_cards);
+            }
+            return if readable {
+                Ok(())
+            } else {
+                fail(None, "unreadable entries")
+            };
+        }
+        let Some(cursor) = next.flatten().filter(|c| seen_cursors.insert(c.clone())) else {
+            return fail(cursor_log, "no new cursor");
+        };
+        after_id = Some(cursor);
+    }
+    fail(after_id.as_deref(), "exceeded page cap")
+}
+
+async fn fetch_models_page(
+    client: &reqwest::Client,
+    url: &str,
+    auth: Option<&HeaderValue>,
+    after_id: Option<&str>,
+) -> Result<serde_json::Value, ()> {
+    let mut parsed = url::Url::parse(url).map_err(|_| {
+        tracing::warn!(
+            after_id,
+            "Invalid model refresh URL {}",
+            Endpoint::redacted_str(url)
+        );
+    })?;
+    if let Some(cursor) = after_id {
+        parsed.query_pairs_mut().append_pair("after_id", cursor);
+    }
+    let mut backend_req = client.get(parsed.as_str());
+    if let Some(auth) = auth {
+        backend_req = apply_provider_headers(backend_req, url, Some(auth));
+    }
     match backend_req.send().await {
         Ok(response) if response.status().is_success() => {
             match response.json::<serde_json::Value>().await {
-                Ok(json) => {
-                    let data = json
-                        .get("data")
-                        .and_then(serde_json::Value::as_array)
-                        .ok_or(())?;
-                    let model_cards = ListModelsResponse::parse_upstream(&json, None);
-
-                    let complete = data.len() == model_cards.len();
-                    if !model_cards.is_empty() {
-                        let model_cards = preserve_card_metadata(worker.as_ref(), model_cards);
-                        tracing::info!(
-                            "Model refresh: found {} models from {}",
-                            model_cards.len(),
-                            Endpoint::redacted_str(&url)
-                        );
-                        registry.refresh_models(worker, model_cards);
-                    }
-                    if complete {
-                        Ok(())
-                    } else {
-                        Err(())
-                    }
-                }
+                Ok(json) => Ok(json),
                 Err(e) => {
                     tracing::warn!(
+                        after_id,
                         "Failed to parse models response from {}: {}",
-                        Endpoint::redacted_str(&url),
+                        Endpoint::redacted_str(url),
                         e.without_url()
                     );
                     Err(())
@@ -430,16 +487,18 @@ async fn refresh_worker_models(
         }
         Ok(response) => {
             tracing::debug!(
+                after_id,
                 "Model refresh returned non-success status {} from {}",
                 response.status(),
-                Endpoint::redacted_str(&url)
+                Endpoint::redacted_str(url)
             );
             Err(())
         }
         Err(e) => {
             tracing::warn!(
+                after_id,
                 "Failed to fetch models from backend {}: {}",
-                Endpoint::redacted_str(&url),
+                Endpoint::redacted_str(url),
                 e.without_url()
             );
             Err(())
@@ -3751,6 +3810,367 @@ mod tests {
             .expect("multi-model proxy must remain selectable via fleet snapshot");
         assert_eq!(linear_hit.url(), "http://127.0.0.1:18225");
         assert_eq!(effective_calls.load(Ordering::Relaxed), CARDS);
+    }
+
+    #[tokio::test]
+    async fn paginated_model_refresh_collects_all_pages_and_keeps_declared_aliases_and_providers() {
+        use std::sync::Mutex;
+
+        use axum::{
+            extract::Query,
+            http::{header::AUTHORIZATION, HeaderMap, StatusCode},
+            routing::get,
+            Json, Router,
+        };
+
+        let seen = Arc::new(Mutex::new(Vec::<(Option<String>, Vec<String>)>::new()));
+        let recorded = Arc::clone(&seen);
+        let app = Router::new().route(
+            "/v1/models",
+            get(
+                move |headers: HeaderMap, Query(params): Query<std::collections::HashMap<String, String>>| {
+                    let recorded = Arc::clone(&recorded);
+                    async move {
+                        let cursor = params.get("after_id").cloned();
+                        recorded
+                            .lock()
+                            .expect("seen lock")
+                            .push((cursor.clone(), recorded_credentials(&headers)));
+                        match cursor.as_deref() {
+                            None => Ok(Json(serde_json::json!({
+                                "data": [{"id": "claude-p1-only"}, {"id": "claude-a"}],
+                                "has_more": true,
+                                "last_id": "claude-a"
+                            }))),
+                            Some("claude-a") => Ok(Json(serde_json::json!({
+                                "data": [
+                                    {"id": "claude-a"},
+                                    {"id": "claude-b"},
+                                    {"id": "claude-new"}
+                                ],
+                                "has_more": false,
+                                "last_id": "claude-new"
+                            }))),
+                            _ => Err(StatusCode::BAD_REQUEST),
+                        }
+                    }
+                },
+            ),
+        );
+        let (addr, server) = spawn_stub_server(app).await;
+        let url = format!("http://{addr}");
+        let spec: WorkerSpec = serde_json::from_value(serde_json::json!({
+            "url": url,
+            "runtime_type": "external",
+            "models": [
+                {"id": "claude-a", "aliases": ["alias-p1"], "provider": "anthropic"},
+                {"id": "claude-b", "aliases": ["alias-p2"], "provider": "anthropic"},
+                {"id": "retired-model", "aliases": ["alias-retired"], "provider": "anthropic"}
+            ],
+        }))
+        .expect("proxy spec");
+        let registry = WorkerRegistry::new();
+        registry
+            .register(Arc::new(
+                BasicWorkerBuilder::from_spec(spec)
+                    .health_config(no_health_check())
+                    .build(),
+            ))
+            .expect("register");
+
+        let selector = WorkerSelector::new(&registry);
+        let mut headers = HeaderMap::new();
+        headers.insert(AUTHORIZATION, HeaderValue::from_static("Bearer caller-key"));
+        let found = selector
+            .select_worker(&SelectWorkerRequest {
+                model_id: "claude-new",
+                headers: Some(&headers),
+                router: Some(known::ANTHROPIC),
+                ..Default::default()
+            })
+            .await
+            .expect("page-2 model found after paginated refresh");
+        assert_eq!(found.url(), url);
+
+        let listed_ids: Vec<String> = found.models().into_iter().map(|c| c.id).collect();
+        assert_eq!(
+            listed_ids,
+            ["claude-p1-only", "claude-a", "claude-b", "claude-new"]
+        );
+        for (model, expected) in [
+            ("claude-p1-only", Some(ProviderType::Anthropic)),
+            ("alias-p1", Some(ProviderType::Anthropic)),
+            ("claude-b", Some(ProviderType::Anthropic)),
+            ("alias-p2", Some(ProviderType::Anthropic)),
+        ] {
+            let picked = selector
+                .select_worker(&SelectWorkerRequest {
+                    model_id: model,
+                    router: Some(known::ANTHROPIC),
+                    ..Default::default()
+                })
+                .await
+                .unwrap_or_else(|_| panic!("{model} must survive paginated refresh"));
+            assert_eq!(picked.url(), url, "{model}");
+            assert_eq!(
+                picked.effective_provider_for_model(model),
+                expected,
+                "{model}"
+            );
+        }
+
+        assert_eq!(
+            *seen.lock().expect("seen lock"),
+            [
+                (None, vec!["authorization=Bearer caller-key".to_owned()]),
+                (
+                    Some("claude-a".to_owned()),
+                    vec!["authorization=Bearer caller-key".to_owned()]
+                ),
+            ]
+        );
+
+        let retired = selector
+            .select_worker(&SelectWorkerRequest {
+                model_id: "alias-retired",
+                router: Some(known::ANTHROPIC),
+                ..Default::default()
+            })
+            .await
+            .expect_err("retired alias absent from all pages must not survive");
+        server.abort();
+        assert_eq!(retired.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn truncated_paginated_refresh_leaves_declared_cards_and_aliases_intact() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use axum::{extract::Query, http::StatusCode, routing::get, Json, Router};
+
+        let mut bad = Vec::new();
+        for (case, expected_hits) in [
+            ("page2-500", 2),
+            ("looping-cursor", 2),
+            ("missing-cursor", 1),
+            ("page-cap", MAX_REFRESH_PAGES),
+            ("bad-has-more", 1),
+            ("missing-has-more-on-page2", 2),
+            ("null-has-more-on-page2", 2),
+            ("malformed-entry-on-page2", 2),
+        ] {
+            let hits = Arc::new(AtomicUsize::new(0));
+            let counted = Arc::clone(&hits);
+            let app = Router::new().route(
+                "/v1/models",
+                get(
+                    move |Query(params): Query<std::collections::HashMap<String, String>>| {
+                        let counted = Arc::clone(&counted);
+                        async move {
+                            counted.fetch_add(1, Ordering::SeqCst);
+                            let cursor = params.get("after_id").map(String::as_str);
+                            let p1 = || {
+                                Ok(Json(serde_json::json!({
+                                    "data": [{"id": "claude-a"}],
+                                    "has_more": true,
+                                    "last_id": "claude-a"
+                                })))
+                            };
+                            match (case, cursor) {
+                                ("page2-500", None) => p1(),
+                                ("page2-500", Some(_)) => Err(StatusCode::INTERNAL_SERVER_ERROR),
+                                ("looping-cursor", _) => Ok(Json(serde_json::json!({
+                                    "data": [{"id": "claude-a"}],
+                                    "has_more": true,
+                                    "last_id": "stuck"
+                                }))),
+                                ("missing-cursor", _) => Ok(Json(serde_json::json!({
+                                    "data": [],
+                                    "has_more": true
+                                }))),
+                                ("page-cap", c) => Ok(Json(serde_json::json!({
+                                    "data": [{"id": "claude-a"}],
+                                    "has_more": true,
+                                    "last_id": format!("{}x", c.unwrap_or_default())
+                                }))),
+                                ("bad-has-more", _) => Ok(Json(serde_json::json!({
+                                    "data": [{"id": "claude-a"}],
+                                    "has_more": "true"
+                                }))),
+                                ("missing-has-more-on-page2", None) => p1(),
+                                ("missing-has-more-on-page2", Some(_)) => {
+                                    Ok(Json(serde_json::json!({
+                                        "data": [{"id": "claude-c"}]
+                                    })))
+                                }
+                                ("null-has-more-on-page2", None) => p1(),
+                                ("null-has-more-on-page2", Some(_)) => {
+                                    Ok(Json(serde_json::json!({
+                                        "data": [{"id": "claude-c"}],
+                                        "has_more": null
+                                    })))
+                                }
+                                ("malformed-entry-on-page2", None) => p1(),
+                                ("malformed-entry-on-page2", Some(_)) => {
+                                    Ok(Json(serde_json::json!({
+                                        "data": [{}],
+                                        "has_more": false
+                                    })))
+                                }
+                                _ => Err(StatusCode::BAD_REQUEST),
+                            }
+                        }
+                    },
+                ),
+            );
+            let (addr, server) = spawn_stub_server(app).await;
+            let url = format!("http://{addr}");
+            let spec: WorkerSpec = serde_json::from_value(serde_json::json!({
+                "url": url,
+                "runtime_type": "external",
+                "models": [
+                    {"id": "claude-b", "aliases": ["fast-b"], "provider": "anthropic"}
+                ],
+            }))
+            .expect("proxy spec");
+            let registry = WorkerRegistry::new();
+            registry
+                .register(Arc::new(
+                    BasicWorkerBuilder::from_spec(spec)
+                        .health_config(no_health_check())
+                        .build(),
+                ))
+                .expect("register");
+            let selector = WorkerSelector::new(&registry);
+
+            let refusal = selector
+                .select_worker(&SelectWorkerRequest {
+                    model_id: "missing-model",
+                    router: Some(known::ANTHROPIC),
+                    ..Default::default()
+                })
+                .await
+                .expect_err("truncated refresh must fail closed");
+            let actual_hits = hits.load(Ordering::SeqCst);
+            if actual_hits != expected_hits {
+                bad.push((case, format!("hits {actual_hits} != {expected_hits}")));
+            }
+            if status_and_code(&refusal) != INVENTORY_UNAVAILABLE {
+                bad.push((case, format!("status {:?}", status_and_code(&refusal))));
+            }
+            for model in ["claude-b", "fast-b"] {
+                match selector
+                    .select_worker(&SelectWorkerRequest {
+                        model_id: model,
+                        router: Some(known::ANTHROPIC),
+                        ..Default::default()
+                    })
+                    .await
+                {
+                    Ok(kept) if kept.url() == url => {}
+                    other => bad.push((
+                        case,
+                        format!("{model}: {:?}", other.map(|w| w.url().to_owned())),
+                    )),
+                }
+            }
+            server.abort();
+        }
+        assert_eq!(bad, Vec::<(&str, String)>::new());
+    }
+
+    #[tokio::test]
+    async fn unreadable_entry_warning_logs_the_malformed_pages_cursor() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use axum::{extract::Query, http::StatusCode, routing::get, Json, Router};
+
+        use crate::observability::logging::test_support::every_line;
+
+        for (malformed_page, expect_cursor) in [(1usize, false), (2usize, true)] {
+            let hits = Arc::new(AtomicUsize::new(0));
+            let counted = Arc::clone(&hits);
+            let app = Router::new().route(
+                "/v1/models",
+                get(
+                    move |Query(params): Query<std::collections::HashMap<String, String>>| {
+                        let counted = Arc::clone(&counted);
+                        async move {
+                            counted.fetch_add(1, Ordering::SeqCst);
+                            match (malformed_page, params.get("after_id").map(String::as_str)) {
+                                (1, None) => Ok(Json(serde_json::json!({
+                                    "data": [{"id": "claude-a"}, {}],
+                                    "has_more": true,
+                                    "last_id": "claude-a"
+                                }))),
+                                (1, Some("claude-a")) => Ok(Json(serde_json::json!({
+                                    "data": [{"id": "claude-b"}],
+                                    "has_more": false
+                                }))),
+                                (2, None) => Ok(Json(serde_json::json!({
+                                    "data": [{"id": "claude-a"}],
+                                    "has_more": true,
+                                    "last_id": "claude-a"
+                                }))),
+                                (2, Some("claude-a")) => Ok(Json(serde_json::json!({
+                                    "data": [{}],
+                                    "has_more": false
+                                }))),
+                                _ => Err(StatusCode::BAD_REQUEST),
+                            }
+                        }
+                    },
+                ),
+            );
+            let (addr, server) = spawn_stub_server(app).await;
+            let proxy =
+                external_spec_worker(&format!("http://{addr}"), "anthropic", "declared", None);
+            let registry = WorkerRegistry::new();
+            registry.register(Arc::clone(&proxy)).expect("register");
+            let logs = every_line();
+
+            let result = refresh_worker_models(&registry, &proxy, None).await;
+            server.abort();
+            assert!(result.is_err(), "page {malformed_page}");
+            assert_eq!(
+                hits.load(Ordering::SeqCst),
+                malformed_page,
+                "page {malformed_page}: must stop as soon as an unreadable entry is seen"
+            );
+            logs.assert(|lines| {
+                let matching: Vec<_> = lines
+                    .iter()
+                    .copied()
+                    .filter(|line| line.contains("unreadable entries"))
+                    .collect();
+                if matching.len() != 1 {
+                    return Err(format!(
+                        "page {malformed_page}: expected 1 line, got {matching:?}"
+                    ));
+                }
+                let line = matching[0];
+                if line.split_whitespace().nth(1) != Some("WARN") {
+                    return Err(format!(
+                        "page {malformed_page}: expected WARN, got {line:?}"
+                    ));
+                }
+                let has_after_id = line.contains("after_id=");
+                let has_cursor = line
+                    .split_whitespace()
+                    .any(|tok| tok == "after_id=claude-a" || tok == r#"after_id="claude-a""#);
+                if expect_cursor && !has_cursor {
+                    return Err(format!(
+                        "page {malformed_page}: missing after_id=claude-a in {line:?}"
+                    ));
+                }
+                if !expect_cursor && has_after_id {
+                    return Err(format!(
+                        "page {malformed_page}: unexpected after_id in {line:?}"
+                    ));
+                }
+                Ok(())
+            });
+        }
     }
 
     #[cfg(feature = "provider-openai")]
