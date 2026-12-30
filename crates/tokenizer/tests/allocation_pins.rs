@@ -873,9 +873,7 @@ fn renders_of(tokenizer: &dyn Tokenizer) -> (usize, usize) {
 /// The render of an OpenAI-format template wraps every string content as a
 /// one-item part list first. On a borrowed slice that is a copy of every
 /// message; on a vector the caller hands over it happens in place, the
-/// prompt the same. Today: 169 calls against 94 for the seven messages of
-/// a two-turn tool conversation, after a warm-up render; a copy added to
-/// either path moves its count.
+/// prompt the same.
 #[test]
 fn an_owned_render_of_an_openai_format_template_wraps_in_place_and_copies_no_message() {
     let (_dir, tokenizer) = parts_template_tokenizer();
@@ -887,7 +885,7 @@ fn an_owned_render_of_an_openai_format_template_wraps_in_place_and_copies_no_mes
     let (borrowed_calls, owned_calls) = renders_of(&tokenizer);
     assert_eq!(
         (borrowed_calls, owned_calls),
-        (169, 94),
+        (159, 84),
         "allocation calls of the borrowed and the owned render of seven messages"
     );
 }
@@ -896,9 +894,7 @@ fn an_owned_render_of_an_openai_format_template_wraps_in_place_and_copies_no_mes
 /// A borrowed slice is converted whole into maps of the template engine,
 /// every field of every message; a vector the caller hands over goes to the
 /// template as it stands, each message an object that owns its JSON and
-/// converts a field when the template reads it. Today: 63 calls against 47 for
-/// the seven messages of a two-turn tool conversation, after a warm-up
-/// render.
+/// converts a field when the template reads it.
 #[test]
 fn an_owned_render_of_a_string_format_template_converts_only_the_fields_read() {
     let (_dir, tokenizer) = tokenizer_of_template(STRING_TEMPLATE);
@@ -910,14 +906,13 @@ fn an_owned_render_of_a_string_format_template_converts_only_the_fields_read() {
     let (borrowed_calls, owned_calls) = renders_of(&tokenizer);
     assert_eq!(
         (borrowed_calls, owned_calls),
-        (63, 47),
+        (56, 43),
         "allocation calls of the borrowed and the owned render of seven messages"
     );
 }
 
 /// The gateway renders through the cached wrapper, whose owned entry must
 /// reach the renderer's for the in-place wrap to hold on the serving path.
-/// Today: 169 calls against 94 through the wrapper, as through the renderer.
 #[test]
 fn the_cached_wrappers_owned_render_wraps_in_place_as_the_renderers_does() {
     let (_dir, tokenizer) = parts_template_tokenizer();
@@ -933,8 +928,45 @@ fn the_cached_wrappers_owned_render_wraps_in_place_as_the_renderers_does() {
     let (borrowed_calls, owned_calls) = renders_of(&cached);
     assert_eq!(
         (borrowed_calls, owned_calls),
-        (169, 94),
+        (159, 84),
         "allocation calls of the borrowed and the owned render through the cached wrapper"
+    );
+}
+
+#[test]
+fn owned_static_pair_messages_stay_inline_in_compact_maps() {
+    use serde_json::json;
+
+    let (_dir, tok) = parts_template_tokenizer();
+    let build = || -> Vec<serde_json::Value> {
+        (0..20)
+            .map(|i| {
+                json!({
+                    "role": if i % 2 == 0 { "user" } else { "assistant" },
+                    "content": [{ "type": "text", "text": "x".repeat(300) }]
+                })
+            })
+            .collect()
+    };
+    let _ = tok
+        .apply_chat_template_with_encoding_owned(build(), ChatTemplateParams::default(), None)
+        .expect("warm");
+    let msgs = build();
+    let before_bytes = bytes();
+    let (out, owned_calls) = allocations_during(|| {
+        tok.apply_chat_template_with_encoding_owned(msgs, ChatTemplateParams::default(), None)
+            .expect("owned 20-turn parts")
+    });
+    let owned_bytes = bytes() - before_bytes;
+    assert!(out.text.len() > 6_000);
+    // 20 messages x (OwnedMap(Pair) + SmallSeq + OwnedMap(Pair) + Arc<str>) + VM/output overhead.
+    assert_eq!(
+        owned_calls, 251,
+        "20-turn owned multipart render must stay inline without Vec/Box wrapper churn"
+    );
+    assert_eq!(
+        owned_bytes, 59_206,
+        "20-turn owned multipart render must use compact OwnedMap instead of lazy OwnedMessage"
     );
 }
 
@@ -1202,7 +1234,7 @@ fn tiktoken_owned_parts_render_skips_message_clone() {
     assert_eq!(c_out.text, b_out.text);
     assert_eq!(
         (b_calls, o_calls, c_calls),
-        (472, 351, 351),
+        (432, 311, 311),
         "allocation calls of borrowed, owned, and unmarked _and_controls Tiktoken parts render"
     );
 
@@ -1223,7 +1255,7 @@ fn tiktoken_owned_parts_render_skips_message_clone() {
     assert_eq!(so_out.text, sb_out.text);
     assert_eq!(
         (sb_calls, so_calls),
-        (92, 71),
+        (72, 71),
         "allocation calls of borrowed and owned Tiktoken string render of 20 messages"
     );
 
@@ -1305,6 +1337,12 @@ fn wide_owned_message_uses_lazy_on_huggingface_and_hashed_on_tiktoken() {
             .apply_chat_template_with_encoding_owned(hf_msg_3, ChatTemplateParams::default(), None)
             .expect("hf 3")
     });
+    let hf_msg_5 = make_msg(5, false);
+    let (_, hf_5) = allocations_during(|| {
+        hf_tok
+            .apply_chat_template_with_encoding_owned(hf_msg_5, ChatTemplateParams::default(), None)
+            .expect("hf 5")
+    });
     let hf_msg_17 = make_msg(17, false);
     let (hf_17_out, hf_17) = allocations_during(|| {
         hf_tok
@@ -1313,8 +1351,13 @@ fn wide_owned_message_uses_lazy_on_huggingface_and_hashed_on_tiktoken() {
     });
     assert_eq!(hf_17_out.text, hf_3_out.text);
     assert_eq!(
-        hf_17, hf_3,
-        "HuggingFace owned entry must keep 17-field messages lazy ({hf_17} vs {hf_3})"
+        hf_3 + 1,
+        hf_5,
+        "3-field inline saves boxed slots vs 5-field"
+    );
+    assert_eq!(
+        hf_17, hf_5,
+        "HuggingFace owned entry must keep 17-field messages lazy ({hf_17} vs {hf_5})"
     );
 
     let dir_str = tempfile::tempdir().expect("tempdir");
@@ -1338,6 +1381,12 @@ fn wide_owned_message_uses_lazy_on_huggingface_and_hashed_on_tiktoken() {
             .apply_chat_template_with_encoding_owned(tik_msg_3, ChatTemplateParams::default(), None)
             .expect("tik 3")
     });
+    let tik_msg_5 = make_msg(5, false);
+    let (_, tik_5) = allocations_during(|| {
+        tik_str
+            .apply_chat_template_with_encoding_owned(tik_msg_5, ChatTemplateParams::default(), None)
+            .expect("tik 5")
+    });
     let tik_msg_16 = make_msg(16, false);
     let (tik_16_out, tik_16) = allocations_during(|| {
         tik_str
@@ -1360,8 +1409,13 @@ fn wide_owned_message_uses_lazy_on_huggingface_and_hashed_on_tiktoken() {
     });
     assert_eq!(tik_16_out.text, tik_17_out.text);
     assert_eq!(
-        tik_16, tik_3,
-        "Tiktoken owned entry must stay lazy at 16 fields ({tik_16} vs {tik_3})"
+        tik_3 + 1,
+        tik_5,
+        "3-field inline saves boxed slots vs 5-field"
+    );
+    assert_eq!(
+        tik_16, tik_5,
+        "Tiktoken owned entry must stay lazy at 16 fields ({tik_16} vs {tik_5})"
     );
     assert!(
         tik_17 >= tik_16 + 15,
@@ -1391,8 +1445,8 @@ fn wide_owned_message_uses_lazy_on_huggingface_and_hashed_on_tiktoken() {
     });
     assert_eq!(ctrl_16_out.text, ctrl_17_out.text);
     assert_eq!(
-        ctrl_16, tik_3,
-        "unmarked Tiktoken _and_controls must stay lazy at 16 fields ({ctrl_16} vs {tik_3})"
+        ctrl_16, tik_5,
+        "unmarked Tiktoken _and_controls must stay lazy at 16 fields ({ctrl_16} vs {tik_5})"
     );
     assert!(
         ctrl_17 >= ctrl_16 + 15,
@@ -1415,15 +1469,15 @@ fn wide_owned_message_uses_lazy_on_huggingface_and_hashed_on_tiktoken() {
             None,
         )
         .expect("warm tik parts");
-    let p_str_msg_3 = make_msg(3, false);
-    let (_, p_str_3) = allocations_during(|| {
+    let p_str_msg_5 = make_msg(5, false);
+    let (_, p_str_5) = allocations_during(|| {
         tik_parts
             .apply_chat_template_with_encoding_owned(
-                p_str_msg_3,
+                p_str_msg_5,
                 ChatTemplateParams::default(),
                 None,
             )
-            .expect("parts str 3")
+            .expect("parts str 5")
     });
     let p_str_msg_17 = make_msg(17, false);
     let (p_str_17_out, p_str_17) = allocations_during(|| {
@@ -1457,8 +1511,8 @@ fn wide_owned_message_uses_lazy_on_huggingface_and_hashed_on_tiktoken() {
     });
     assert_eq!(p_str_17_out.text, p_arr_17_out.text);
     assert_eq!(
-        p_str_17, p_str_3,
-        "rewritten Tiktoken parts render must stay lazy at 17 fields ({p_str_17} vs {p_str_3})"
+        p_str_17, p_str_5,
+        "rewritten Tiktoken parts render must stay lazy at 17 fields ({p_str_17} vs {p_str_5})"
     );
     assert!(
         p_arr_17 >= p_arr_16 + 15,
@@ -1750,7 +1804,7 @@ fn marked_tiktoken_mark_stripped_wide_message_stays_lazy() {
     assert_eq!(spanned_17_out.text, spanned_16_out.text);
     assert_eq!(
         (spanned_3, spanned_16, spanned_17),
-        (22, 21, 21),
+        (21, 21, 21),
         "spanned 3/16/17-field marked Tiktoken renders must stay lazy"
     );
     let spanned_ids = match spanned_17_out.encoding {
@@ -2615,7 +2669,7 @@ fn marked_jinja_owned_entry_skips_message_clone() {
     assert_eq!(o_out.text, b_out.text);
     assert_eq!(
         (b_calls, o_calls),
-        (475, 354),
+        (435, 314),
         "allocation calls of borrowed and owned marked parts-format Jinja render of 20 messages"
     );
 }

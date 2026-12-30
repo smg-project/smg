@@ -5744,10 +5744,7 @@ fn render_chat_template(
             let input_bytes = estimate_messages_bytes(&messages);
             render_values_sized(
                 env,
-                messages
-                    .into_iter()
-                    .map(|m| OwnedMessage::value(m, wide))
-                    .collect(),
+                seq_from_iter(messages.into_iter().map(|m| OwnedMessage::value(m, wide))),
                 params,
                 output_len,
                 input_bytes,
@@ -5818,7 +5815,7 @@ fn render_messages<'a>(
     }
     render_values_sized(
         env,
-        values,
+        seq_from_iter(values.into_iter()),
         params,
         output_len,
         RENDERED_INPUT_CAP - remaining,
@@ -5843,27 +5840,289 @@ pub(crate) enum WideOwnedMessage {
     Hashed,
 }
 
+/// Maximum length of a JSON array stored inline in [`SmallSeq`] without a `Vec` allocation.
+const OWNED_SEQ_INLINE_MAX: usize = 2;
+
+/// Maximum entry count of an [`OwnedMap`] stored inline without a boxed slice.
+const OWNED_MAP_INLINE_MAX: usize = 2;
+
+enum SmallSeq {
+    Empty,
+    One(Value),
+    Two([Value; OWNED_SEQ_INLINE_MAX]),
+}
+
+impl SmallSeq {
+    #[inline]
+    fn as_slice(&self) -> &[Value] {
+        match self {
+            Self::Empty => &[],
+            Self::One(v) => std::slice::from_ref(v),
+            Self::Two(pair) => pair.as_slice(),
+        }
+    }
+}
+
+impl std::fmt::Debug for SmallSeq {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_list().entries(self.as_slice()).finish()
+    }
+}
+
+impl Object for SmallSeq {
+    fn repr(self: &Arc<Self>) -> ObjectRepr {
+        ObjectRepr::Seq
+    }
+
+    fn get_value(self: &Arc<Self>, key: &Value) -> Option<Value> {
+        self.as_slice().get(key.as_usize()?).cloned()
+    }
+
+    fn enumerate(self: &Arc<Self>) -> Enumerator {
+        Enumerator::Seq(self.as_slice().len())
+    }
+
+    fn enumerator_len(self: &Arc<Self>) -> Option<usize> {
+        Some(self.as_slice().len())
+    }
+}
+
+#[inline(never)]
+fn empty_seq() -> Value {
+    static EMPTY: OnceLock<Value> = OnceLock::new();
+    EMPTY
+        .get_or_init(|| Value::from_object(SmallSeq::Empty))
+        .clone()
+}
+
+#[inline(never)]
+fn small_seq_one(v: Value) -> Value {
+    Value::from_object(SmallSeq::One(v))
+}
+
+#[inline(never)]
+fn small_seq_two(a: Value, b: Value) -> Value {
+    Value::from_object(SmallSeq::Two([a, b]))
+}
+
+fn seq_from_iter(mut iter: impl ExactSizeIterator<Item = Value>) -> Value {
+    match iter.len() {
+        0 => empty_seq(),
+        1 => match iter.next() {
+            Some(v) => small_seq_one(v),
+            None => empty_seq(),
+        },
+        OWNED_SEQ_INLINE_MAX => match (iter.next(), iter.next()) {
+            (Some(a), Some(b)) => small_seq_two(a, b),
+            (Some(a), None) => small_seq_one(a),
+            _ => empty_seq(),
+        },
+        _ => Value::from_object(iter.collect::<Vec<Value>>()),
+    }
+}
+
+fn static_pair_keys(k0: &str, k1: &str) -> Option<(&'static str, &'static str)> {
+    const PAIRS: [(&str, &str); 6] = [
+        ("role", "content"),
+        ("content", "role"),
+        ("type", "text"),
+        ("text", "type"),
+        ("name", "arguments"),
+        ("arguments", "name"),
+    ];
+    PAIRS.into_iter().find(|&(a, b)| a == k0 && b == k1)
+}
+
+enum OwnedMapEntries {
+    Pair(&'static str, Value, &'static str, Value),
+    Inline {
+        len: u8,
+        entries: [(Value, Value); OWNED_MAP_INLINE_MAX],
+    },
+    Boxed(Box<[(Value, Value)]>),
+}
+
 /// Compact JSON object preserving insertion order without hashing.
-struct OwnedMap(Box<[(Value, Value)]>);
+struct OwnedMap(OwnedMapEntries);
+
+struct OwnedMapIter<'a> {
+    map: &'a OwnedMap,
+    front: usize,
+    back: usize,
+}
+
+impl Iterator for OwnedMapIter<'_> {
+    type Item = (Value, Value);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.front >= self.back {
+            return None;
+        }
+        let idx = self.front;
+        self.front += 1;
+        self.map.pair_at(idx)
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let n = self.back - self.front;
+        (n, Some(n))
+    }
+}
+
+impl DoubleEndedIterator for OwnedMapIter<'_> {
+    fn next_back(&mut self) -> Option<Self::Item> {
+        if self.front >= self.back {
+            return None;
+        }
+        self.back -= 1;
+        self.map.pair_at(self.back)
+    }
+}
 
 impl OwnedMap {
+    #[inline]
+    fn len(&self) -> usize {
+        match &self.0 {
+            OwnedMapEntries::Pair(..) => 2,
+            OwnedMapEntries::Inline { len, .. } => usize::from(*len),
+            OwnedMapEntries::Boxed(boxed) => boxed.len(),
+        }
+    }
+
+    fn pair_at(&self, idx: usize) -> Option<(Value, Value)> {
+        match &self.0 {
+            OwnedMapEntries::Pair(k0, v0, k1, v1) => match idx {
+                0 => Some((Value::from(*k0), v0.clone())),
+                1 => Some((Value::from(*k1), v1.clone())),
+                _ => None,
+            },
+            OwnedMapEntries::Inline { len, entries } => entries
+                .get(..usize::from(*len))
+                .and_then(|s| s.get(idx))
+                .map(|(k, v)| (k.clone(), v.clone())),
+            OwnedMapEntries::Boxed(boxed) => boxed.get(idx).map(|(k, v)| (k.clone(), v.clone())),
+        }
+    }
+
+    fn iter_pairs(&self) -> OwnedMapIter<'_> {
+        OwnedMapIter {
+            map: self,
+            front: 0,
+            back: self.len(),
+        }
+    }
+
+    #[cfg(test)]
+    fn is_inline(&self) -> bool {
+        matches!(
+            self.0,
+            OwnedMapEntries::Inline { .. } | OwnedMapEntries::Pair(..)
+        )
+    }
+
+    #[cfg(test)]
+    fn is_static_pair(&self) -> bool {
+        matches!(self.0, OwnedMapEntries::Pair(..))
+    }
+
+    #[inline(never)]
+    fn empty() -> Value {
+        static EMPTY: OnceLock<Value> = OnceLock::new();
+        EMPTY
+            .get_or_init(|| {
+                Value::from_object(Self(OwnedMapEntries::Inline {
+                    len: 0,
+                    entries: [const { (Value::UNDEFINED, Value::UNDEFINED) }; OWNED_MAP_INLINE_MAX],
+                }))
+            })
+            .clone()
+    }
+
+    #[inline(never)]
+    fn from_static_pair(k0: &'static str, v0: Value, k1: &'static str, v1: Value) -> Value {
+        Value::from_object(Self(OwnedMapEntries::Pair(k0, v0, k1, v1)))
+    }
+
+    #[inline(never)]
+    fn from_pair(k0: Value, v0: Value, k1: Value, v1: Value) -> Value {
+        Value::from_object(Self(OwnedMapEntries::Inline {
+            len: 2,
+            entries: [(k0, v0), (k1, v1)],
+        }))
+    }
+
+    #[inline(never)]
+    fn from_one(k0: Value, v0: Value) -> Value {
+        Value::from_object(Self(OwnedMapEntries::Inline {
+            len: 1,
+            entries: [(k0, v0), (Value::UNDEFINED, Value::UNDEFINED)],
+        }))
+    }
+
+    #[inline(never)]
+    fn from_boxed(entries: Vec<(Value, Value)>) -> Value {
+        Value::from_object(Self(OwnedMapEntries::Boxed(entries.into_boxed_slice())))
+    }
+
+    #[inline]
+    fn try_from_static_pair(map: &serde_json::Map<String, JsonValue>) -> Option<Value> {
+        if map.len() != 2 {
+            return None;
+        }
+        let mut it = map.iter();
+        let ((k0, v0), (k1, v1)) = (it.next()?, it.next()?);
+        let (sk0, sk1) = static_pair_keys(k0, k1)?;
+        Some(Self::from_static_pair(
+            sk0,
+            json_to_value(v0),
+            sk1,
+            json_to_value(v1),
+        ))
+    }
+
+    #[inline(never)]
     fn from_map(map: &serde_json::Map<String, JsonValue>) -> Value {
-        if map.len() > OWNED_MAP_LINEAR_MAX {
+        let len = map.len();
+        if len > OWNED_MAP_LINEAR_MAX {
             return Value::from_serialize(map);
         }
-        let mut entries = Vec::with_capacity(map.len());
-        for (k, v) in map {
-            entries.push((Value::from(k.as_str()), json_to_value(v)));
+        let mut it = map.iter();
+        match len {
+            0 => Self::empty(),
+            1 => match it.next() {
+                Some((k0, v0)) => Self::from_one(Value::from(k0.as_str()), json_to_value(v0)),
+                None => Self::empty(),
+            },
+            OWNED_MAP_INLINE_MAX => {
+                if let Some(pair) = Self::try_from_static_pair(map) {
+                    pair
+                } else if let (Some((k0, v0)), Some((k1, v1))) = (it.next(), it.next()) {
+                    Self::from_pair(
+                        Value::from(k0.as_str()),
+                        json_to_value(v0),
+                        Value::from(k1.as_str()),
+                        json_to_value(v1),
+                    )
+                } else {
+                    Self::empty()
+                }
+            }
+            _ => {
+                let mut entries = Vec::with_capacity(len);
+                for (k, v) in it {
+                    entries.push((Value::from(k.as_str()), json_to_value(v)));
+                }
+                Self::from_boxed(entries)
+            }
         }
-        Value::from_object(Self(entries.into_boxed_slice()))
     }
 }
 
 impl std::fmt::Debug for OwnedMap {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let mut map = f.debug_map();
-        for (k, v) in &self.0 {
-            map.entry(k, v);
+        for (k, v) in self.iter_pairs() {
+            map.entry(&k, &v);
         }
         map.finish()
     }
@@ -5896,7 +6155,20 @@ impl Object for OwnedMap {
     }
 
     fn get_value_by_str(self: &Arc<Self>, key: &str) -> Option<Value> {
-        self.0
+        let slice = match &self.0 {
+            OwnedMapEntries::Pair(k0, v0, k1, v1) => {
+                return if key == *k0 {
+                    Some(v0.clone())
+                } else if key == *k1 {
+                    Some(v1.clone())
+                } else {
+                    None
+                };
+            }
+            OwnedMapEntries::Inline { len, entries } => &entries[..usize::from(*len)],
+            OwnedMapEntries::Boxed(boxed) => boxed,
+        };
+        slice
             .iter()
             .find_map(|(k, v)| (k.as_str() == Some(key)).then(|| v.clone()))
     }
@@ -5918,7 +6190,7 @@ impl Object for OwnedMap {
                     let () = minijinja::value::from_args(args)?;
                 }
                 Ok(Value::make_object_iterable(Arc::clone(self), |m| {
-                    Box::new(m.0.iter().map(|(k, v)| Value::from([k.clone(), v.clone()])))
+                    Box::new(m.iter_pairs().map(|(k, v)| Value::from([k, v])))
                 }))
             }
             _ => Err(MinijinjaError::from(ErrorKind::UnknownMethod)),
@@ -5926,13 +6198,11 @@ impl Object for OwnedMap {
     }
 
     fn enumerate(self: &Arc<Self>) -> Enumerator {
-        self.mapped_rev_key_value_enumerator(|this| {
-            Box::new(this.0.iter().map(|(k, v)| (k.clone(), v.clone())))
-        })
+        self.mapped_rev_key_value_enumerator(|this| Box::new(this.iter_pairs()))
     }
 
     fn enumerator_len(self: &Arc<Self>) -> Option<usize> {
-        Some(self.0.len())
+        Some(self.len())
     }
 }
 
@@ -5953,22 +6223,20 @@ fn json_to_value(json: &JsonValue) -> Value {
         JsonValue::Bool(b) => Value::from(*b),
         JsonValue::Number(n) => json_number_to_value(n),
         JsonValue::String(text) => Value::from(text.as_str()),
-        JsonValue::Array(items) => {
-            Value::from_object(items.iter().map(json_to_value).collect::<Vec<Value>>())
-        }
+        JsonValue::Array(items) => seq_from_iter(items.iter().map(json_to_value)),
         JsonValue::Object(map) => OwnedMap::from_map(map),
     }
 }
 
 /// Maximum field count of a message whose lazy value slots live inline in
-/// [`OwnedMessage`] (`[OnceLock<Value>; 2]`) rather than in its boxed slice.
-const OWNED_MESSAGE_INLINE_MAX: usize = 2;
+/// [`OwnedMessage`] (`[OnceLock<Value>; 4]`) rather than in its boxed slice.
+const OWNED_MESSAGE_INLINE_MAX: usize = 4;
 
 /// One chat message handed to the template as a map that owns its JSON and
-/// converts a field at its first read, so a message the caller hands over
-/// is not copied into a map of the template engine: a template reads two or
-/// three fields of a message and the rest is never converted. It reads as
-/// the converted map does: the same keys in the same order, the same values.
+/// converts fields lazily on first read, except 2-key static-pair messages
+/// (`role`/`content`, `type`/`text`, `name`/`arguments`), which
+/// [`OwnedMessage::value`] converts eagerly into [`OwnedMap`] and bypasses
+/// `OwnedMessage::field`. Both paths expose the same keys, order, and values.
 struct OwnedMessage<S = Box<[OnceLock<Value>]>> {
     fields: serde_json::Map<String, JsonValue>,
     values: S,
@@ -5982,9 +6250,15 @@ thread_local! {
 }
 
 impl OwnedMessage {
+    /// Converts a caller-owned JSON message; 2-key static-pair objects return
+    /// an eager [`OwnedMap`] and never reach `OwnedMessage::field`.
+    #[inline(never)]
     fn value(message: JsonValue, wide: WideOwnedMessage) -> Value {
         match message {
             JsonValue::Object(fields) if fields.len() <= OWNED_MESSAGE_INLINE_MAX => {
+                if let Some(pair) = OwnedMap::try_from_static_pair(&fields) {
+                    return pair;
+                }
                 #[cfg(test)]
                 OWNED_MESSAGE_INLINE_CALLS.with(|c| c.set(c.get() + 1));
                 Value::from_object(OwnedMessage::new(
@@ -6108,12 +6382,18 @@ fn render_values(
     params: ChatTemplateParams,
     output_len: &RenderedLength,
 ) -> Result<(String, bool)> {
-    render_values_sized(env, minijinja_messages, params, output_len, 0)
+    render_values_sized(
+        env,
+        seq_from_iter(minijinja_messages.into_iter()),
+        params,
+        output_len,
+        0,
+    )
 }
 
 fn render_values_sized(
     env: &Environment<'_>,
-    minijinja_messages: Vec<Value>,
+    messages_value: Value,
     params: ChatTemplateParams,
     output_len: &RenderedLength,
     input_bytes: usize,
@@ -6155,7 +6435,7 @@ fn render_values_sized(
     // names are read first, a caller's kwargs for a name left undefined or
     // not set, as the merge of two maps read them.
     let ctx = Value::from_object(RenderContext {
-        messages: Value::from_object(minijinja_messages),
+        messages: messages_value,
         add_generation_prompt: Value::from(params.add_generation_prompt),
         now: params.now,
         strftime_now: OnceLock::new(),

@@ -1681,13 +1681,35 @@ fn owned_message_inline_converts_fields_lazily() {
         "{% for m in messages %}{{ m.role }}:{% endfor %}".to_owned(),
     ))
     .unwrap();
+    let inline4_msg = OwnedMessage::value(
+        json!({ "role": "assistant", "content": "x", "name": "a", "never_read": { "nested": [1, 2, 3] } }),
+        WideOwnedMessage::Lazy,
+    );
+    let inline4 = inline4_msg
+        .downcast_object_ref::<OwnedMessage<[OnceLock<Value>; OWNED_MESSAGE_INLINE_MAX]>>()
+        .expect("four-field message uses inline OwnedMessage");
+    let (out, _) = render_values(
+        role_only.env.as_ref().unwrap(),
+        vec![inline4_msg.clone()],
+        ChatTemplateParams::default(),
+        &role_only.output_len,
+    )
+    .unwrap();
+    assert_eq!(out, "assistant:");
+    assert_eq!(
+        inline4.values.iter().filter(|c| c.get().is_some()).count(),
+        1,
+        "only the read role field of a 4-field inline OwnedMessage converts"
+    );
+    assert!(inline4.values[3].get().is_none());
+
     let boxed_msg = OwnedMessage::value(
-        json!({ "role": "assistant", "content": "x", "never_read": { "nested": [1, 2, 3] } }),
+        json!({ "role": "assistant", "content": "x", "name": "a", "id": "1", "never_read": { "nested": [1, 2, 3] } }),
         WideOwnedMessage::Lazy,
     );
     let boxed = boxed_msg
         .downcast_object_ref::<OwnedMessage>()
-        .expect("three-field message uses boxed OwnedMessage");
+        .expect("five-field message uses boxed OwnedMessage");
     let (out, _) = render_values(
         role_only.env.as_ref().unwrap(),
         vec![boxed_msg.clone()],
@@ -1703,13 +1725,13 @@ fn owned_message_inline_converts_fields_lazily() {
             .filter(|cell| cell.get().is_some())
             .count(),
         1,
-        "only the read role field of a 3-field OwnedMessage converts"
+        "only the read role field of a 5-field boxed OwnedMessage converts"
     );
     assert!(
-        boxed.values[2].get().is_none(),
-        "unread third field must remain unconverted"
+        boxed.values[4].get().is_none(),
+        "unread fifth field must remain unconverted"
     );
-    let too_many: serde_json::Map<String, serde_json::Value> = (0..3)
+    let too_many: serde_json::Map<String, serde_json::Value> = (0..=OWNED_MESSAGE_INLINE_MAX)
         .map(|i| (format!("k{i}"), serde_json::json!(i)))
         .collect();
     assert!(
@@ -1722,6 +1744,447 @@ fn owned_message_inline_converts_fields_lazily() {
         .is_err(),
         "OwnedMessage::new must reject slot storage shorter than fields"
     );
+}
+
+#[test]
+fn owned_move_bounds_static_pairs_and_engine_observables() {
+    use serde_json::json;
+
+    // 1. Sequence bounds: 0 (singleton), 1, 2 -> SmallSeq; 3 -> Vec<Value>.
+    let s0_a = json_to_value(&json!([]));
+    let s0_b = json_to_value(&json!([]));
+    assert!(std::ptr::eq(
+        s0_a.downcast_object_ref::<SmallSeq>().unwrap(),
+        s0_b.downcast_object_ref::<SmallSeq>().unwrap(),
+    ));
+    assert!(json_to_value(&json!([1]))
+        .downcast_object_ref::<SmallSeq>()
+        .is_some());
+    assert!(json_to_value(&json!([1, 2]))
+        .downcast_object_ref::<SmallSeq>()
+        .is_some());
+    let s3 = json_to_value(&json!([1, 2, 3]));
+    assert!(s3.downcast_object_ref::<SmallSeq>().is_none());
+    assert!(s3.downcast_object_ref::<Vec<Value>>().is_some());
+
+    // 2. Map bounds: 0 (singleton), 1..=2 inline OwnedMap, 3 boxed OwnedMap, 17 hashed.
+    let m0_a = json_to_value(&json!({}));
+    let m0_b = json_to_value(&json!({}));
+    assert!(m0_a.downcast_object_ref::<OwnedMap>().unwrap().is_inline());
+    assert!(std::ptr::eq(
+        m0_a.downcast_object_ref::<OwnedMap>().unwrap(),
+        m0_b.downcast_object_ref::<OwnedMap>().unwrap(),
+    ));
+    for n in 1..=OWNED_MAP_INLINE_MAX {
+        let map: serde_json::Map<String, JsonValue> =
+            (0..n).map(|i| (format!("k{i}"), json!(i))).collect();
+        let v = json_to_value(&JsonValue::Object(map));
+        assert!(
+            v.downcast_object_ref::<OwnedMap>()
+                .expect("inline OwnedMap")
+                .is_inline(),
+            "map len={n} must be inline"
+        );
+    }
+    let mut non_static_pair = serde_json::Map::new();
+    non_static_pair.insert("zeta".into(), json!(1));
+    non_static_pair.insert("alpha".into(), json!(2));
+    let expected_order: Vec<String> = non_static_pair.keys().cloned().collect();
+    let v_non_static = json_to_value(&JsonValue::Object(non_static_pair));
+    assert!(v_non_static
+        .downcast_object_ref::<OwnedMap>()
+        .is_some_and(OwnedMap::is_inline));
+    let actual_order: Vec<String> = v_non_static
+        .try_iter()
+        .unwrap()
+        .map(|k| k.as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(actual_order, expected_order);
+    let map_over: serde_json::Map<String, JsonValue> = (0..=OWNED_MAP_INLINE_MAX)
+        .map(|i| (format!("k{i}"), json!(i)))
+        .collect();
+    let m_over = json_to_value(&JsonValue::Object(map_over));
+    assert!(!m_over
+        .downcast_object_ref::<OwnedMap>()
+        .expect("boxed OwnedMap above inline bound")
+        .is_inline());
+
+    // 3. Two-key fast-path messages: all 3 pairs in both orders, and 3rd key exits fast path.
+    for (k0, k1) in [
+        ("role", "content"),
+        ("content", "role"),
+        ("type", "text"),
+        ("text", "type"),
+        ("name", "arguments"),
+        ("arguments", "name"),
+    ] {
+        let mut pair = serde_json::Map::new();
+        pair.insert(k0.into(), json!("first_v"));
+        pair.insert(k1.into(), json!("second_v_past_twenty_two_bytes"));
+        let v_map = json_to_value(&JsonValue::Object(pair.clone()));
+        assert!(
+            v_map
+                .downcast_object_ref::<OwnedMap>()
+                .is_some_and(OwnedMap::is_static_pair),
+            "({k0}, {k1}) must use static pair OwnedMap"
+        );
+        let keys: Vec<String> = v_map
+            .try_iter()
+            .unwrap()
+            .map(|k| k.as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(keys, vec![k0, k1], "({k0}, {k1}) key order");
+        assert_eq!(v_map.get_attr(k0).unwrap().as_str(), Some("first_v"));
+        assert_eq!(
+            v_map.get_attr(k1).unwrap().as_str(),
+            Some("second_v_past_twenty_two_bytes")
+        );
+        let v_msg = OwnedMessage::value(JsonValue::Object(pair.clone()), WideOwnedMessage::Lazy);
+        assert!(v_msg
+            .downcast_object_ref::<OwnedMap>()
+            .is_some_and(OwnedMap::is_static_pair));
+
+        pair.insert("extra".into(), json!(true));
+        let v3_map = json_to_value(&JsonValue::Object(pair.clone()));
+        assert!(!v3_map
+            .downcast_object_ref::<OwnedMap>()
+            .unwrap()
+            .is_static_pair());
+        assert!(!v3_map
+            .downcast_object_ref::<OwnedMap>()
+            .unwrap()
+            .is_inline());
+        let v3_msg = OwnedMessage::value(JsonValue::Object(pair), WideOwnedMessage::Lazy);
+        assert!(v3_msg.downcast_object_ref::<OwnedMap>().is_none());
+        assert!(v3_msg
+            .downcast_object_ref::<OwnedMessage<[OnceLock<Value>; OWNED_MESSAGE_INLINE_MAX]>>()
+            .is_some());
+    }
+
+    // Two-key non-static-pair fallback stays inline OwnedMessage; non-string
+    // content on static-pair messages stays OwnedMap(Pair) with exact values.
+    let non_static_msg = OwnedMessage::value(
+        json!({"role": "assistant", "tool_calls": []}),
+        WideOwnedMessage::Lazy,
+    );
+    assert!(non_static_msg.downcast_object_ref::<OwnedMap>().is_none());
+    assert!(non_static_msg
+        .downcast_object_ref::<OwnedMessage<[OnceLock<Value>; OWNED_MESSAGE_INLINE_MAX]>>()
+        .is_some());
+    let non_static_keys: Vec<String> = non_static_msg
+        .try_iter()
+        .unwrap()
+        .map(|k| k.as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(non_static_keys, vec!["role", "tool_calls"]);
+    assert_eq!(
+        non_static_msg.get_attr("role").unwrap().as_str(),
+        Some("assistant")
+    );
+    assert_eq!(
+        non_static_msg.get_attr("tool_calls").unwrap().len(),
+        Some(0)
+    );
+
+    for content in [json!(null), json!(42), json!({"k": [1, 2]})] {
+        let raw = json!({"role": "user", "content": content});
+        let expected = Value::from_serialize(&raw);
+        let got = OwnedMessage::value(raw, WideOwnedMessage::Lazy);
+        assert!(got
+            .downcast_object_ref::<OwnedMap>()
+            .is_some_and(OwnedMap::is_static_pair));
+        assert_eq!(got, expected);
+        assert_eq!(
+            got.get_attr("content").unwrap(),
+            expected.get_attr("content").unwrap()
+        );
+    }
+
+    // Pin process-wide singleton layout sizes (2x OnceLock<Value> + Arc<SmallSeq> + Arc<OwnedMap>).
+    assert_eq!(size_of::<OnceLock<Value>>(), 32);
+    assert_eq!(size_of::<SmallSeq>(), 48);
+    assert_eq!(size_of::<OwnedMap>(), 104);
+
+    // 4. All engine observables through build_environment, pinned against
+    // literal outputs recorded on main plus Value::from_serialize.
+    let s22 = "a".repeat(22);
+    let s23 = "b".repeat(23);
+    let probe_tpl = "\
+K={{ v is mapping }}/{{ v is sequence }}/{{ v is iterable }}/{{ v is string }}/{{ v is number }}/{{ v is boolean }}/{{ v is none }}|\
+P={{ v }}|\
+L={{ v|length if (v is mapping or v is sequence or v is string) else -1 }}|\
+E={{ v == ref_v }}/{{ v != ref_v }}|\
+J={{ v|tojson }}/{{ v|tojson(sort_keys=true) }}|\
+{% if v is mapping %}\
+O={% for k in v %}{{ k }}={{ v[k] }},{% endfor %}|\
+R={% for k in v|reverse %}{{ k }},{% endfor %}|\
+I={% for k, x in v.items() %}{{ k }}:{{ x }},{% endfor %}|\
+A={{ v.role is defined }}/{{ v['role'] is defined }}/{{ v.missing is undefined }}/{{ v['missing'] is undefined }}|\
+N={{ 1 in v }}/{{ v[1] is undefined }}|\
+G={{ v.get('missing') is none }}/{{ v.get('missing', 'd') }}/{{ 'role' in v }}/{{ 'missing' in v }}\
+{% elif v is sequence %}\
+O={% for x in v %}{{ x }},{% endfor %}|\
+R={% for x in v|reverse %}{{ x }},{% endfor %}|\
+X={{ v[0] if v|length > 0 else '' }}/{{ v[-1] if v|length > 0 else '' }}/{{ v[1:]|tojson }}/{{ 1 in v }}|\
+B={{ v['0'] is undefined }}/{{ v[-99] is undefined }}/{{ v[99] is undefined }}\
+{% endif %}";
+    let env = build_environment(probe_tpl.to_owned()).unwrap();
+    let tmpl = env.get_template("chat").unwrap();
+
+    let mut rev_pair = serde_json::Map::new();
+    rev_pair.insert("content".into(), json!([{"text": s23, "type": "text"}]));
+    rev_pair.insert("role".into(), json!("user"));
+    let mut four_ord = serde_json::Map::new();
+    four_ord.insert("z".into(), json!(null));
+    four_ord.insert("a".into(), json!(i64::MIN));
+    four_ord.insert("m".into(), json!(u64::MAX));
+    four_ord.insert("b".into(), json!(s22));
+    let mut five_ord = four_ord.clone();
+    five_ord.insert("u".into(), json!("日本語\u{1f600}"));
+
+    let cases: [(JsonValue, &str); 11] = [
+        (
+            json!([]),
+            "K=False/True/True/False/False/False/False|P=[]|L=0|E=True/False|J=[]/[]|O=|R=|X=//[]/False|B=True/True/True",
+        ),
+        (
+            json!([1]),
+            "K=False/True/True/False/False/False/False|P=[1]|L=1|E=True/False|J=[1]/[1]|O=1,|R=1,|X=1/1/[]/True|B=True/True/True",
+        ),
+        (
+            json!([1, "two"]),
+            "K=False/True/True/False/False/False/False|P=[1, 'two']|L=2|E=True/False|J=[1, \"two\"]/[1, \"two\"]|O=1,two,|R=two,1,|X=1/two/[\"two\"]/True|B=True/True/True",
+        ),
+        (
+            json!([1, 2, 3, 4, 5]),
+            "K=False/True/True/False/False/False/False|P=[1, 2, 3, 4, 5]|L=5|E=True/False|J=[1, 2, 3, 4, 5]/[1, 2, 3, 4, 5]|O=1,2,3,4,5,|R=5,4,3,2,1,|X=1/5/[2, 3, 4, 5]/True|B=True/True/True",
+        ),
+        (
+            json!({}),
+            "K=True/False/True/False/False/False/False|P={}|L=0|E=True/False|J={}/{}|O=|R=|I=|A=False/False/True/True|N=False/True|G=True/d/False/False",
+        ),
+        (
+            json!({"only": ""}),
+            "K=True/False/True/False/False/False/False|P={'only': ''}|L=1|E=True/False|J={\"only\": \"\"}/{\"only\": \"\"}|O=only=,|R=only,|I=only:,|A=False/False/True/True|N=False/True|G=True/d/False/False",
+        ),
+        (
+            json!({"role": "user", "content": [{"type": "text", "text": s22}]}),
+            "K=True/False/True/False/False/False/False|P={'role': 'user', 'content': [{'type': 'text', 'text': 'aaaaaaaaaaaaaaaaaaaaaa'}]}|L=2|E=True/False|J={\"role\": \"user\", \"content\": [{\"type\": \"text\", \"text\": \"aaaaaaaaaaaaaaaaaaaaaa\"}]}/{\"content\": [{\"text\": \"aaaaaaaaaaaaaaaaaaaaaa\", \"type\": \"text\"}], \"role\": \"user\"}|O=role=user,content=[{'type': 'text', 'text': 'aaaaaaaaaaaaaaaaaaaaaa'}],|R=role,content,|I=role:user,content:[{'type': 'text', 'text': 'aaaaaaaaaaaaaaaaaaaaaa'}],|A=True/True/True/True|N=False/True|G=True/d/True/False",
+        ),
+        (
+            JsonValue::Object(rev_pair),
+            "K=True/False/True/False/False/False/False|P={'content': [{'text': 'bbbbbbbbbbbbbbbbbbbbbbb', 'type': 'text'}], 'role': 'user'}|L=2|E=True/False|J={\"content\": [{\"text\": \"bbbbbbbbbbbbbbbbbbbbbbb\", \"type\": \"text\"}], \"role\": \"user\"}/{\"content\": [{\"text\": \"bbbbbbbbbbbbbbbbbbbbbbb\", \"type\": \"text\"}], \"role\": \"user\"}|O=content=[{'text': 'bbbbbbbbbbbbbbbbbbbbbbb', 'type': 'text'}],role=user,|R=content,role,|I=content:[{'text': 'bbbbbbbbbbbbbbbbbbbbbbb', 'type': 'text'}],role:user,|A=True/True/True/True|N=False/True|G=True/d/True/False",
+        ),
+        (
+            json!({"name": "fn_x", "arguments": {"p": 1.5, "n": -1, "ok": false}}),
+            "K=True/False/True/False/False/False/False|P={'name': 'fn_x', 'arguments': {'p': 1.5, 'n': -1, 'ok': False}}|L=2|E=True/False|J={\"name\": \"fn_x\", \"arguments\": {\"p\": 1.5, \"n\": -1, \"ok\": false}}/{\"arguments\": {\"n\": -1, \"ok\": false, \"p\": 1.5}, \"name\": \"fn_x\"}|O=name=fn_x,arguments={'p': 1.5, 'n': -1, 'ok': False},|R=name,arguments,|I=name:fn_x,arguments:{'p': 1.5, 'n': -1, 'ok': False},|A=False/False/True/True|N=False/True|G=True/d/False/False",
+        ),
+        (
+            JsonValue::Object(four_ord),
+            "K=True/False/True/False/False/False/False|P={'z': None, 'a': -9223372036854775808, 'm': 18446744073709551615, 'b': 'aaaaaaaaaaaaaaaaaaaaaa'}|L=4|E=True/False|J={\"z\": null, \"a\": -9223372036854775808, \"m\": 18446744073709551615, \"b\": \"aaaaaaaaaaaaaaaaaaaaaa\"}/{\"a\": -9223372036854775808, \"b\": \"aaaaaaaaaaaaaaaaaaaaaa\", \"m\": 18446744073709551615, \"z\": null}|O=z=None,a=-9223372036854775808,m=18446744073709551615,b=aaaaaaaaaaaaaaaaaaaaaa,|R=z,a,m,b,|I=z:None,a:-9223372036854775808,m:18446744073709551615,b:aaaaaaaaaaaaaaaaaaaaaa,|A=False/False/True/True|N=False/True|G=True/d/False/False",
+        ),
+        (
+            JsonValue::Object(five_ord),
+            "K=True/False/True/False/False/False/False|P={'z': None, 'a': -9223372036854775808, 'm': 18446744073709551615, 'b': 'aaaaaaaaaaaaaaaaaaaaaa', 'u': '日本語😀'}|L=5|E=True/False|J={\"z\": null, \"a\": -9223372036854775808, \"m\": 18446744073709551615, \"b\": \"aaaaaaaaaaaaaaaaaaaaaa\", \"u\": \"日本語😀\"}/{\"a\": -9223372036854775808, \"b\": \"aaaaaaaaaaaaaaaaaaaaaa\", \"m\": 18446744073709551615, \"u\": \"日本語😀\", \"z\": null}|O=z=None,a=-9223372036854775808,m=18446744073709551615,b=aaaaaaaaaaaaaaaaaaaaaa,u=日本語😀,|R=z,a,m,b,u,|I=z:None,a:-9223372036854775808,m:18446744073709551615,b:aaaaaaaaaaaaaaaaaaaaaa,u:日本語😀,|A=False/False/True/True|N=False/True|G=True/d/False/False",
+        ),
+    ];
+    for (idx, (raw, expected_literal)) in cases.into_iter().enumerate() {
+        let ref_v = Value::from_serialize(&raw);
+        for (label, got_v) in [
+            ("borrowed", json_to_value(&raw)),
+            ("msg", OwnedMessage::value(raw, WideOwnedMessage::Lazy)),
+        ] {
+            let got = tmpl
+                .render(minijinja::context!(v => got_v.clone(), ref_v => ref_v.clone()))
+                .unwrap();
+            let want = tmpl
+                .render(minijinja::context!(v => ref_v.clone(), ref_v => ref_v.clone()))
+                .unwrap();
+            assert_eq!(
+                got, expected_literal,
+                "case {idx} ({label}) literal mismatch"
+            );
+            assert_eq!(got, want, "case {idx} ({label}) observable mismatch");
+            assert_eq!(
+                format!("{got_v:?}"),
+                format!("{ref_v:?}"),
+                "case {idx} ({label}) Debug mismatch"
+            );
+        }
+    }
+
+    // Method-name key collisions, cross-carrier OwnedMap(Pair) == OwnedMessage,
+    // |unique (Hash), and |sort (Ord) pinned to literal recorded from main.
+    let extra_tpl = "\
+C4={{ col.items }}/{{ col['items'] }}/{{ col.keys }}/{{ col.values }}/{{ col.get }}/{{ col.items()|list|tojson }}/{{ col.get('items') }}|\
+C2={{ col2.items }}/{{ col2['get'] }}/{{ col2.items()|list|tojson }}/{{ col2.get('get') }}|\
+EQ={{ pair_v == msg_v }}/{{ pair_v == ref_v }}|\
+U={{ dup_maps|unique|tojson }}/{{ dup_seqs|unique|tojson }}|\
+S={{ sort_maps|sort|tojson }}/{{ sort_seqs|sort|tojson }}";
+    let env2 = build_environment(extra_tpl.to_owned()).unwrap();
+    let tmpl2 = env2.get_template("chat").unwrap();
+    let col = json_to_value(&json!({"items": 1, "keys": 2, "values": 3, "get": 4}));
+    let col2 = json_to_value(&json!({"items": "iv", "get": "gv"}));
+    let mut pair_fields = serde_json::Map::new();
+    pair_fields.insert("role".into(), json!("user"));
+    pair_fields.insert("content".into(), json!("hi"));
+    let pair_raw = JsonValue::Object(pair_fields.clone());
+    let pair_v = json_to_value(&pair_raw);
+    let msg_v = Value::from_object(OwnedMessage::new(
+        pair_fields,
+        [const { OnceLock::new() }; OWNED_MESSAGE_INLINE_MAX],
+    ));
+    let ref_v = Value::from_serialize(&pair_raw);
+    let dup_maps = json_to_value(&json!([
+        {"role": "user", "content": "a"},
+        {"role": "user", "content": "a"},
+        {"role": "assistant", "content": "b"},
+        {"k": 1},
+        {"k": 1}
+    ]));
+    let dup_seqs = json_to_value(&json!([[1, 2], [1, 2], [1], [], []]));
+    let sort_maps = json_to_value(&json!([
+        {"role": "user", "content": "z"},
+        {"role": "assistant", "content": "a"},
+        {"role": "user", "content": "a"}
+    ]));
+    let sort_seqs = json_to_value(&json!([[2, 1], [1], [1, 2], []]));
+    let got_extra = tmpl2
+        .render(minijinja::context!(
+            col => col,
+            col2 => col2,
+            pair_v => pair_v,
+            msg_v => msg_v,
+            ref_v => ref_v,
+            dup_maps => dup_maps,
+            dup_seqs => dup_seqs,
+            sort_maps => sort_maps,
+            sort_seqs => sort_seqs
+        ))
+        .unwrap();
+    assert_eq!(
+        got_extra,
+        "C4=1/1/2/3/4/[[\"items\", 1], [\"keys\", 2], [\"values\", 3], [\"get\", 4]]/1|C2=iv/gv/[[\"items\", \"iv\"], [\"get\", \"gv\"]]/gv|EQ=True/True|U=[{\"role\": \"user\", \"content\": \"a\"}, {\"role\": \"assistant\", \"content\": \"b\"}, {\"k\": 1}]/[[1, 2], [1], []]|S=[{\"role\": \"assistant\", \"content\": \"a\"}, {\"role\": \"user\", \"content\": \"a\"}, {\"role\": \"user\", \"content\": \"z\"}]/[[], [1], [1, 2], [2, 1]]"
+    );
+}
+
+#[test]
+fn owned_static_pair_rejects_case_whitespace_and_cross_pair_near_misses() {
+    let probe_tpl = "\
+R={{ v.role is defined }}/{{ v['role'] is defined }}|\
+C={{ v.content is defined }}/{{ v['content'] is defined }}|\
+T={{ v.type is defined }}/{{ v.text is defined }}|\
+N={{ v.name is defined }}/{{ v.arguments is defined }}|\
+K={% for k in v %}{{ k }}={{ v[k] }},{% endfor %}|\
+P={{ v }}|J={{ v|tojson }}";
+    let env = build_environment(probe_tpl.to_owned()).unwrap();
+    let tmpl = env.get_template("chat").unwrap();
+
+    // Case-folded, whitespace-padded, prefixed, and cross-pair near-misses
+    // pinned against exact literals recorded on base through build_environment.
+    let near_misses: [(&str, &str, &str); 13] = [
+        (
+            "Role",
+            "Content",
+            "R=False/False|C=False/False|T=False/False|N=False/False|K=Role=v0,Content=v1,|P={'Role': 'v0', 'Content': 'v1'}|J={\"Role\": \"v0\", \"Content\": \"v1\"}",
+        ),
+        (
+            "Content",
+            "Role",
+            "R=False/False|C=False/False|T=False/False|N=False/False|K=Content=v0,Role=v1,|P={'Content': 'v0', 'Role': 'v1'}|J={\"Content\": \"v0\", \"Role\": \"v1\"}",
+        ),
+        (
+            "role",
+            "Content",
+            "R=True/True|C=False/False|T=False/False|N=False/False|K=role=v0,Content=v1,|P={'role': 'v0', 'Content': 'v1'}|J={\"role\": \"v0\", \"Content\": \"v1\"}",
+        ),
+        (
+            "Type",
+            "Text",
+            "R=False/False|C=False/False|T=False/False|N=False/False|K=Type=v0,Text=v1,|P={'Type': 'v0', 'Text': 'v1'}|J={\"Type\": \"v0\", \"Text\": \"v1\"}",
+        ),
+        (
+            "Text",
+            "Type",
+            "R=False/False|C=False/False|T=False/False|N=False/False|K=Text=v0,Type=v1,|P={'Text': 'v0', 'Type': 'v1'}|J={\"Text\": \"v0\", \"Type\": \"v1\"}",
+        ),
+        (
+            "Name",
+            "Arguments",
+            "R=False/False|C=False/False|T=False/False|N=False/False|K=Name=v0,Arguments=v1,|P={'Name': 'v0', 'Arguments': 'v1'}|J={\"Name\": \"v0\", \"Arguments\": \"v1\"}",
+        ),
+        (
+            "Arguments",
+            "Name",
+            "R=False/False|C=False/False|T=False/False|N=False/False|K=Arguments=v0,Name=v1,|P={'Arguments': 'v0', 'Name': 'v1'}|J={\"Arguments\": \"v0\", \"Name\": \"v1\"}",
+        ),
+        (
+            "role ",
+            "content",
+            "R=False/False|C=True/True|T=False/False|N=False/False|K=role =v0,content=v1,|P={'role ': 'v0', 'content': 'v1'}|J={\"role \": \"v0\", \"content\": \"v1\"}",
+        ),
+        (
+            "role",
+            " content",
+            "R=True/True|C=False/False|T=False/False|N=False/False|K=role=v0, content=v1,|P={'role': 'v0', ' content': 'v1'}|J={\"role\": \"v0\", \" content\": \"v1\"}",
+        ),
+        (
+            "role_id",
+            "content_extra",
+            "R=False/False|C=False/False|T=False/False|N=False/False|K=role_id=v0,content_extra=v1,|P={'role_id': 'v0', 'content_extra': 'v1'}|J={\"role_id\": \"v0\", \"content_extra\": \"v1\"}",
+        ),
+        (
+            "role",
+            "text",
+            "R=True/True|C=False/False|T=False/True|N=False/False|K=role=v0,text=v1,|P={'role': 'v0', 'text': 'v1'}|J={\"role\": \"v0\", \"text\": \"v1\"}",
+        ),
+        (
+            "type",
+            "content",
+            "R=False/False|C=True/True|T=True/False|N=False/False|K=type=v0,content=v1,|P={'type': 'v0', 'content': 'v1'}|J={\"type\": \"v0\", \"content\": \"v1\"}",
+        ),
+        (
+            "name",
+            "role",
+            "R=True/True|C=False/False|T=False/False|N=True/False|K=name=v0,role=v1,|P={'name': 'v0', 'role': 'v1'}|J={\"name\": \"v0\", \"role\": \"v1\"}",
+        ),
+    ];
+
+    for (k0, k1, expected_literal) in near_misses {
+        let mut map = serde_json::Map::new();
+        map.insert(k0.into(), JsonValue::String("v0".into()));
+        map.insert(k1.into(), JsonValue::String("v1".into()));
+        let raw = JsonValue::Object(map);
+
+        let v_map = json_to_value(&raw);
+        let om = v_map
+            .downcast_object_ref::<OwnedMap>()
+            .expect("2-key near-miss must use inline OwnedMap");
+        assert!(
+            !om.is_static_pair(),
+            "({k0:?}, {k1:?}) must not match static_pair_keys via json_to_value"
+        );
+        assert!(om.is_inline());
+
+        let v_msg = OwnedMessage::value(raw.clone(), WideOwnedMessage::Lazy);
+        assert!(
+            v_msg.downcast_object_ref::<OwnedMap>().is_none(),
+            "({k0:?}, {k1:?}) must not take OwnedMap static-pair path in OwnedMessage::value"
+        );
+        assert!(v_msg
+            .downcast_object_ref::<OwnedMessage<[OnceLock<Value>; OWNED_MESSAGE_INLINE_MAX]>>()
+            .is_some());
+
+        let ref_v = Value::from_serialize(&raw);
+        for (label, got_v) in [("borrowed", v_map), ("msg", v_msg)] {
+            let got = tmpl.render(minijinja::context!(v => got_v)).unwrap();
+            let want = tmpl
+                .render(minijinja::context!(v => ref_v.clone()))
+                .unwrap();
+            assert_eq!(got, expected_literal, "({k0:?}, {k1:?}) {label} literal");
+            assert_eq!(got, want, "({k0:?}, {k1:?}) {label} from_serialize");
+        }
+    }
 }
 
 #[test]
@@ -1958,7 +2421,7 @@ fn prepared_tools_and_wide_owned_messages_match_across_thresholds() {
                 )
                 .unwrap()
                 .0;
-            if !over_cap && width > 2 {
+            if !over_cap && width > OWNED_MESSAGE_INLINE_MAX {
                 assert_eq!(
                     TOJSON_HIT_CALLS.with(std::cell::Cell::get) - bor_hits_before,
                     2,
