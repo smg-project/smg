@@ -3099,13 +3099,15 @@ fn relaxed_pair(
     if !overload::all_vetoed(failed_pool) || (shedding && overload::all_overloaded(failed_pool)) {
         return None;
     }
-    let eligible = |w: &Arc<dyn Worker>| {
-        w.is_healthy()
-            && w.circuit_breaker_can_execute()
+    let eligible = |w: &Arc<dyn Worker>, takes: &dyn Fn(_) -> bool| {
+        let state = overload::live_routing_state(w.as_ref());
+        state.healthy
+            && state.can_execute
             && WireConstraint::admits(wire, w.as_ref())
             && inputs
                 .candidate_filter
                 .is_none_or(|accepts| accepts(w.as_ref()))
+            && takes(state)
     };
     let mut rng = rand::rng();
     let mut search = |routable: &dyn Fn(&Arc<dyn Worker>) -> bool| {
@@ -3139,12 +3141,12 @@ fn relaxed_pair(
         best
     };
     let overloaded_first = (!shedding)
-        .then(|| search(&|w| eligible(w) && w.stall_reason().is_none()))
+        .then(|| search(&|w| eligible(w, &|state| !state.stalled)))
         .flatten();
     let ((prefill, decode), branch) = match overloaded_first {
         Some(pair) => (pair, BRANCH_ALL_OVERLOADED_FALLBACK),
         None => (
-            search(&|w| eligible(w) && !(shedding && w.is_overloaded()))?,
+            search(&|w| eligible(w, &|state| !(shedding && state.overloaded)))?,
             BRANCH_ALL_STALLED_FALLBACK,
         ),
     };

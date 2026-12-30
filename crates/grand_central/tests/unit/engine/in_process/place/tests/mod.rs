@@ -7,6 +7,7 @@ mod binding_labels;
 mod by_answer;
 mod drawn;
 mod encode;
+mod estimated;
 mod first_ask;
 mod followed_pin;
 mod issued;

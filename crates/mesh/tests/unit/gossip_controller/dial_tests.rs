@@ -11,7 +11,7 @@ use std::{
 use parking_lot::RwLock;
 use tokio::{
     net::TcpSocket,
-    sync::{oneshot, Mutex},
+    sync::{oneshot, watch, Mutex},
 };
 
 use super::{
@@ -509,6 +509,511 @@ async fn a_successful_first_join_still_dials_a_second_unheld_join_peer() {
     assert!(join.unprobed.is_empty(), "{:?}", join.unprobed);
     assert_eq!(held(&b_table), ["A", "B", "D"]);
     assert_eq!(held(&d_table), ["A", "B", "D"]);
+}
+
+/// Gives `node` one join peer name whose lookups end as `answers` in turn, the last one for good;
+/// `None` is a failed lookup. Returns the count of lookups.
+fn with_lookups(
+    node: GossipController,
+    answers: Vec<Option<Vec<SocketAddr>>>,
+) -> (GossipController, Arc<AtomicUsize>) {
+    let count = Arc::new(AtomicUsize::new(0));
+    let lookups = Arc::clone(&count);
+    let mut node = node.with_init_peer_names(vec!["smg:39527".into()]);
+    node.look_up = Box::new(move |_| {
+        let nth = lookups.fetch_add(1, Ordering::Relaxed);
+        let answer = answers[nth.min(answers.len() - 1)].clone();
+        let answer = answer.ok_or_else(|| anyhow::anyhow!("no such name"));
+        Box::pin(std::future::ready(answer))
+    });
+    (node, count)
+}
+
+/// Runs the node's loop until `scenario` has ended.
+async fn run_beside(node: GossipController, scenario: impl std::future::Future<Output = ()>) {
+    let (_stop, signal) = watch::channel(false);
+    tokio::select! {
+        _ = node.event_loop(signal) => panic!("the loop ended without a stop"),
+        () = scenario => {}
+    }
+}
+
+async fn holds(table: &ClusterState, name: &str, limit: u64) {
+    use crate::tests::test_utils::wait_for;
+
+    let limit = Duration::from_secs(limit);
+    wait_for(|| table.read().contains_key(name), limit, name).await;
+}
+
+#[tokio::test]
+async fn a_name_that_joined_is_looked_up_again_and_its_failed_address_retried() {
+    use crate::tests::test_utils::wait_for;
+
+    let (_, _, a_addr) = serving_member("A", Vec::new()).await;
+    let d_socket = non_listening_socket();
+    let d_addr = d_socket.local_addr().expect("D's address");
+    let (b, b_table, _) = serving_member("B", Vec::new()).await;
+    let answers = vec![Some(vec![a_addr]), Some(vec![a_addr, d_addr])];
+    let (b, lookups) = with_lookups(b, answers);
+    run_beside(b, async {
+        holds(&b_table, "A", 15).await;
+        let limit = Duration::from_secs(15);
+        wait_for(|| lookups.load(Ordering::Relaxed) > 1, limit, "D is found").await;
+        let listener = d_socket.listen(128).expect("D starts listening");
+        let _d = serve_on_listener("D", listener, Vec::new()).await;
+        holds(&b_table, "D", 15).await;
+        assert!(b_table.read().contains_key("A"));
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_failed_lookup_and_an_empty_answer_are_no_join() {
+    let (_, _, a_addr) = serving_member("A", Vec::new()).await;
+    let (_, _, c_addr) = serving_member("C", Vec::new()).await;
+    let (b, b_table, _) = serving_member("B", Vec::new()).await;
+    b_table.write().insert("C".into(), at("C", c_addr.port()));
+    let (b, _) = with_lookups(b, vec![None, Some(Vec::new()), Some(vec![a_addr])]);
+    run_beside(b, holds(&b_table, "A", 15)).await;
+}
+
+#[tokio::test]
+async fn an_address_given_as_a_name_joins_and_leaves_the_rounds_to_the_members() {
+    use crate::tests::test_utils::wait_for;
+
+    let (_, _, a_addr) = serving_member("A", Vec::new()).await;
+    let dead = non_listening_socket();
+    let dead_addr = dead.local_addr().expect("C's address");
+    let (b, b_table, _) = serving_member("B", Vec::new()).await;
+    b_table
+        .write()
+        .insert("C".into(), at("C", dead_addr.port()));
+    let b = b.with_init_peer_names(vec![a_addr.to_string()]);
+    run_beside(b, async {
+        holds(&b_table, "A", 15).await;
+        let gone = || b_table.read()["C"].status == NodeStatus::Down as i32;
+        wait_for(gone, Duration::from_secs(20), "C is probed").await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_stop_ends_the_dials_by_name_while_a_round_still_dials() {
+    let silent = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("a port");
+    let silent_addr = silent.local_addr().expect("bound");
+    let (_, a_table, a_addr) = serving_member("A", Vec::new()).await;
+    let (b, _, _) = serving_member("B", vec![silent_addr]).await;
+    let mut b = b.with_init_peer_names(vec!["smg:39527".into()]);
+    let (stop, signal) = watch::channel(false);
+    let stopped = signal.clone();
+    b.look_up = Box::new(move |_| {
+        let found = stopped.borrow().then_some(a_addr);
+        Box::pin(std::future::ready(Ok(found.into_iter().collect())))
+    });
+    let scenario = async {
+        let round_dial = silent.accept().await.expect("the round's dial");
+        stop.send(true).expect("the loop listens");
+        // Two lookups are due while the round waits: 1 s and 3 s after the start.
+        tokio::time::sleep(Duration::from_secs(4)).await;
+        drop(round_dial);
+        drop(silent);
+    };
+    let (ended, ()) = tokio::join!(b.event_loop(signal), scenario);
+    ended.expect("a clean stop");
+    assert!(!a_table.read().contains_key("B"), "dialed after the stop");
+}
+
+#[tokio::test]
+async fn neither_a_silent_address_nor_a_silent_dns_server_holds_up_a_join() {
+    // The kernel takes the connect; nobody answers it.
+    let silent = std::net::TcpListener::bind("127.0.0.1:0").expect("a port");
+    let silent_addr = silent.local_addr().expect("bound");
+    let (_, _, a_addr) = serving_member("A", Vec::new()).await;
+    let (b, b_table, _) = serving_member("B", Vec::new()).await;
+    let (b, _) = with_lookups(b, vec![Some(vec![silent_addr, a_addr])]);
+    run_beside(b, holds(&b_table, "A", 8)).await;
+
+    let (mut c, c_table, _) = serving_member("C", vec![a_addr]).await;
+    c = c.with_init_peer_names(vec!["smg:39527".into()]);
+    c.look_up = Box::new(|_| Box::pin(std::future::pending()));
+    run_beside(c, holds(&c_table, "A", 8)).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_first_count_waits_for_the_first_lookup_of_each_name() {
+    let (mut b, _, _) = controller_with_peer(node("nobody"));
+    b.state.write().clear();
+    b.init_peers.clear();
+    b = b.with_init_peer_names(vec!["gone:39527".into(), "slow:39527".into()]);
+    b.look_up = Box::new(|name| {
+        Box::pin(async move {
+            if name.starts_with("slow") {
+                tokio::time::sleep(Duration::from_secs(6)).await;
+            }
+            Err(anyhow::anyhow!("no such name"))
+        })
+    });
+    let sought = Arc::clone(&b.peers_sought);
+    run_beside(b, async {
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        assert!(!sought.load(Ordering::Acquire), "one lookup has not ended");
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        assert!(sought.load(Ordering::Acquire), "both have failed once");
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_dial_by_name_skips_a_held_address_and_opens_no_stream() {
+    let silent = std::net::TcpListener::bind("127.0.0.1:0").expect("a port");
+    let c_addr = silent.local_addr().expect("bound");
+    let (_, _, b_addr) = serving_member("B", Vec::new()).await;
+    let (a, a_table, _) = serving_member("A", Vec::new()).await;
+    a_table.write().insert("C".into(), at("C", c_addr.port()));
+    let skipped = a.introduce("smg:39527", c_addr);
+    tokio::time::timeout(Duration::from_secs(2), skipped)
+        .await
+        .expect("C is held, and not dialed");
+
+    assert!(a.should_initiate_connection("B"));
+    a.introduce("smg:39527", b_addr).await;
+    assert!(a_table.read().contains_key("B"));
+    assert!(
+        a.sync_connections.lock().await.is_empty(),
+        "a second dialer"
+    );
+}
+
+async fn serve_headers_then_stall(
+    listener: tokio::net::TcpListener,
+    headers_sent: oneshot::Sender<()>,
+    cancelled: oneshot::Sender<tokio::time::Instant>,
+) -> Result<(), String> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let (mut stream, _) = listener
+        .accept()
+        .await
+        .map_err(|e| format!("accept: {e}"))?;
+    let mut preface = [0u8; 24];
+    stream
+        .read_exact(&mut preface)
+        .await
+        .map_err(|e| format!("preface: {e}"))?;
+    stream
+        .write_all(&[0, 0, 0, 4, 0, 0, 0, 0, 0])
+        .await
+        .map_err(|e| format!("settings: {e}"))?;
+    let mut headers_sent = Some(headers_sent);
+    let mut cancelled = Some(cancelled);
+    let mut ping_stream = None;
+    let mut frame = [0u8; 9];
+    loop {
+        if let Err(e) = stream.read_exact(&mut frame).await {
+            if cancelled.is_some() {
+                return Err(format!("client disconnected before cancelling stream: {e}"));
+            }
+            break;
+        }
+        let len =
+            (usize::from(frame[0]) << 16) | (usize::from(frame[1]) << 8) | usize::from(frame[2]);
+        let mut payload = vec![0u8; len];
+        if let Err(e) = stream.read_exact(&mut payload).await {
+            if cancelled.is_some() {
+                return Err(format!("client disconnected mid-frame: {e}"));
+            }
+            break;
+        }
+        let sid = [frame[5] & 0x7f, frame[6], frame[7], frame[8]];
+        match (frame[3], frame[4]) {
+            (4, flags) if flags & 1 == 0 => {
+                if let Err(e) = stream.write_all(&[0, 0, 0, 4, 1, 0, 0, 0, 0]).await {
+                    if cancelled.is_some() {
+                        return Err(format!("settings ack: {e}"));
+                    }
+                    break;
+                }
+            }
+            (6, flags) if flags & 1 == 0 && payload.len() == 8 => {
+                if let Err(e) = stream.write_all(&[0, 0, 8, 6, 1, 0, 0, 0, 0]).await {
+                    if cancelled.is_some() {
+                        return Err(format!("ping ack header: {e}"));
+                    }
+                    break;
+                }
+                if let Err(e) = stream.write_all(&payload).await {
+                    if cancelled.is_some() {
+                        return Err(format!("ping ack payload: {e}"));
+                    }
+                    break;
+                }
+            }
+            (1, _) => {
+                if ping_stream.is_some() {
+                    return Err("client sent a second request to the stalled peer".into());
+                }
+                ping_stream = Some(sid);
+                let hpack = b"\x88\x0f\x10\x10application/grpc";
+                let resp = [
+                    0,
+                    0,
+                    u8::try_from(hpack.len()).expect("header length"),
+                    1,
+                    4,
+                    sid[0],
+                    sid[1],
+                    sid[2],
+                    sid[3],
+                ];
+                stream
+                    .write_all(&resp)
+                    .await
+                    .map_err(|e| format!("response headers: {e}"))?;
+                stream
+                    .write_all(hpack)
+                    .await
+                    .map_err(|e| format!("response hpack: {e}"))?;
+                if let Some(tx) = headers_sent.take() {
+                    let _ = tx.send(());
+                }
+            }
+            (3, _) if ping_stream == Some(sid) => {
+                if let Some(tx) = cancelled.take() {
+                    let _ = tx.send(tokio::time::Instant::now());
+                }
+            }
+            (7, _) if cancelled.is_some() => {
+                return Err("client sent GOAWAY before cancelling stream".into());
+            }
+            _ => {}
+        }
+    }
+    std::future::pending::<()>().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_stalled_named_ping_times_out_and_allows_the_next_lookup() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("a port");
+    let stalled_addr = listener.local_addr().expect("bound");
+    let (_, _, a_addr) = serving_member("A", Vec::new()).await;
+    let (b, b_table, _) = serving_member("B", Vec::new()).await;
+    let (membership_tx, mut membership_rx) = watch::channel(0u64);
+    let mut b = b
+        .with_membership_watch(Arc::new(membership_tx))
+        .with_init_peer_names(vec!["smg:39527".into()]);
+    let lookups = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&lookups);
+    let (started_tx, started_rx) = oneshot::channel();
+    let started = parking_lot::Mutex::new(Some(started_tx));
+    b.look_up = Box::new(move |_| {
+        let nth = count.fetch_add(1, Ordering::Relaxed);
+        if nth == 0 {
+            if let Some(tx) = started.lock().take() {
+                let _ = tx.send(tokio::time::Instant::now());
+            }
+            Box::pin(std::future::ready(Ok(vec![stalled_addr])))
+        } else {
+            Box::pin(std::future::ready(Ok(vec![a_addr])))
+        }
+    });
+    let sought = Arc::clone(&b.peers_sought);
+    let (headers_tx, headers_rx) = oneshot::channel();
+    let (cancelled_tx, cancelled_rx) = oneshot::channel();
+    run_beside(b, async {
+        tokio::select! {
+            ended = serve_headers_then_stall(listener, headers_tx, cancelled_tx) => {
+                panic!("stalled peer stopped unexpectedly: {ended:?}");
+            }
+            () = async {
+                let first_started = tokio::time::timeout(Duration::from_secs(5), started_rx)
+                    .await
+                    .expect("first lookup ran")
+                    .expect("started instant");
+                let deadline = first_started + super::PING_TIMEOUT;
+                let cancel_slack = Duration::from_secs(2);
+                let cancel_deadline = deadline + cancel_slack;
+                let retry_deadline = deadline + Duration::from_secs(5);
+                tokio::time::timeout_at(cancel_deadline, headers_rx)
+                    .await
+                    .expect("the stalled peer sent response headers")
+                    .expect("headers signal");
+                let before_timeout = deadline - Duration::from_millis(500);
+                let notified = tokio::time::timeout_at(before_timeout, membership_rx.changed())
+                    .await
+                    .is_ok();
+                let sought_now = sought.load(Ordering::Acquire);
+                let lookups_now = lookups.load(Ordering::Relaxed);
+                if tokio::time::Instant::now() < deadline {
+                    assert!(!notified, "first attempt notified before PING_TIMEOUT");
+                    assert!(!sought_now, "sought before PING_TIMEOUT");
+                    assert_eq!(lookups_now, 1, "retried before PING_TIMEOUT");
+                }
+                let cancelled_at = tokio::time::timeout_at(cancel_deadline, cancelled_rx)
+                    .await
+                    .expect("the stalled ping cancelled within PING_TIMEOUT plus slack")
+                    .expect("cancel instant");
+                let elapsed = cancelled_at.saturating_duration_since(first_started);
+                assert!(
+                    elapsed >= super::PING_TIMEOUT && elapsed <= super::PING_TIMEOUT + cancel_slack,
+                    "cancelled after {elapsed:?}, expected {:?}..={:?}",
+                    super::PING_TIMEOUT,
+                    super::PING_TIMEOUT + cancel_slack
+                );
+                tokio::time::timeout_at(retry_deadline, async {
+                    while !b_table.read().contains_key("A") {
+                        membership_rx.changed().await.expect("watch stays open");
+                    }
+                })
+                .await
+                .expect("next lookup joined A before the retry deadline");
+            } => {}
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn the_last_name_finishing_during_a_literal_retry_sets_peers_sought_once() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("a port");
+    let literal_addr = listener.local_addr().expect("bound");
+    let (mut b, _, _) = serving_member("B", vec![literal_addr]).await;
+    let (membership_tx, mut membership_rx) = watch::channel(0u64);
+    b = b
+        .with_membership_watch(Arc::new(membership_tx))
+        .with_init_peer_names(vec!["slow:39527".into()]);
+    let (release_tx, release_rx) = oneshot::channel::<()>();
+    let release = parking_lot::Mutex::new(Some(release_rx));
+    b.look_up = Box::new(move |_| {
+        let wait = release.lock().take();
+        Box::pin(async move {
+            if let Some(wait) = wait {
+                let _ = wait.await;
+            }
+            Err(anyhow::anyhow!("no such name"))
+        })
+    });
+    let sought = Arc::clone(&b.peers_sought);
+    let (stop, signal) = watch::channel(false);
+    let scenario = async {
+        let (first, _) = tokio::time::timeout(Duration::from_secs(5), listener.accept())
+            .await
+            .expect("the literal peer's first dial")
+            .expect("accept first dial");
+        drop(first);
+        let retry = tokio::time::timeout(Duration::from_secs(5), listener.accept())
+            .await
+            .expect("the literal peer's retry dial")
+            .expect("accept retry dial");
+        assert!(!sought.load(Ordering::Acquire), "the name has not ended");
+        assert_eq!(*membership_rx.borrow(), 0);
+        release_tx.send(()).expect("release the name lookup");
+        tokio::time::timeout(Duration::from_secs(2), membership_rx.changed())
+            .await
+            .expect("peers_sought notified while the retry is still blocked")
+            .expect("watch stays open");
+        assert!(sought.load(Ordering::Acquire));
+        assert_eq!(*membership_rx.borrow(), 1);
+        stop.send(true).expect("the loop listens");
+        drop(retry);
+        drop(listener);
+    };
+    let (ended, ()) = tokio::join!(b.event_loop(signal), scenario);
+    ended.expect("a clean stop");
+    assert_eq!(*membership_rx.borrow(), 1, "notified only once");
+
+    let silent = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("a port");
+    let silent_addr = silent.local_addr().expect("bound");
+    let (mut c, _, _) = serving_member("C", vec![silent_addr]).await;
+    let (c_tx, mut c_rx) = watch::channel(0u64);
+    c = c
+        .with_membership_watch(Arc::new(c_tx))
+        .with_init_peer_names(vec!["fast:39527".into()]);
+    let calls = AtomicUsize::new(0);
+    let (second_tx, second_rx) = oneshot::channel::<()>();
+    let second = parking_lot::Mutex::new(Some(second_tx));
+    c.look_up = Box::new(move |_| {
+        if calls.fetch_add(1, Ordering::Relaxed) == 1 {
+            if let Some(tx) = second.lock().take() {
+                let _ = tx.send(());
+            }
+        }
+        Box::pin(std::future::ready(Err(anyhow::anyhow!("no such name"))))
+    });
+    let c_sought = Arc::clone(&c.peers_sought);
+    run_beside(c, async {
+        let first_dial = tokio::time::timeout(Duration::from_secs(5), silent.accept())
+            .await
+            .expect("the literal peer's first dial")
+            .expect("accept first dial");
+        tokio::time::timeout(Duration::from_secs(5), second_rx)
+            .await
+            .expect("the name finished its first attempt and started its retry")
+            .expect("second lookup signal");
+        assert!(
+            !c_sought.load(Ordering::Acquire),
+            "literal peer's first dial has not ended"
+        );
+        assert_eq!(*c_rx.borrow(), 0);
+        drop(first_dial);
+        drop(silent);
+        tokio::time::timeout(Duration::from_secs(5), c_rx.changed())
+            .await
+            .expect("peers_sought notified after the first dial ended")
+            .expect("watch stays open");
+        assert!(c_sought.load(Ordering::Acquire));
+        assert_eq!(*c_rx.borrow(), 1);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_stop_drops_an_in_flight_lookup_while_a_round_still_dials() {
+    let silent = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("a port");
+    let silent_addr = silent.local_addr().expect("bound");
+    let (b, _, _) = serving_member("B", vec![silent_addr]).await;
+    let mut b = b.with_init_peer_names(vec!["smg:39527".into()]);
+    let (started_tx, started_rx) = oneshot::channel();
+    let (dropped_tx, dropped_rx) = oneshot::channel::<()>();
+    let gate = parking_lot::Mutex::new(Some((started_tx, dropped_tx)));
+    b.look_up = Box::new(move |_| {
+        let pair = gate.lock().take();
+        Box::pin(async move {
+            let Some((started_tx, _drop_guard)) = pair else {
+                return Ok(Vec::new());
+            };
+            let _ = started_tx.send(());
+            std::future::pending().await
+        })
+    });
+    let (stop, signal) = watch::channel(false);
+    let scenario = async {
+        started_rx.await.expect("the lookup started");
+        let round_dial = silent.accept().await.expect("the round's dial");
+        stop.send(true).expect("the loop listens");
+        tokio::time::timeout(Duration::from_secs(1), dropped_rx)
+            .await
+            .expect("the in-flight lookup is dropped at the stop")
+            .expect_err("the drop guard closed its sender");
+        drop(round_dial);
+        drop(silent);
+    };
+    let (ended, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(b.event_loop(signal), scenario)
+    })
+    .await
+    .expect("the loop stopped after the round's dial ended");
+    ended.expect("a clean stop");
 }
 
 #[tokio::test]
