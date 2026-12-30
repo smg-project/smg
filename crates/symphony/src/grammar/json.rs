@@ -54,7 +54,7 @@ pub(super) fn calls(
 }
 
 /// Wider than the parser under the marker's trigger: a marker outside a message's header is
-/// writable and reads as that message's text, so it satisfies `at_least_one` and yields no call.
+/// writable and satisfies `at_least_one`, yet yields no call (between messages, malformed bytes).
 /// With `named`, the tool's name stands before the marker, as the template writes a call.
 pub(super) fn named_tags(
     format: &Format,

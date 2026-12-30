@@ -45,6 +45,7 @@ fn spec(display: Option<&str>) -> MessagesResponseSpec {
         opener: None,
         forced_ids: None,
         json_answer: false,
+        json_calls: false,
         span: Span::none(),
         marked: None,
     };

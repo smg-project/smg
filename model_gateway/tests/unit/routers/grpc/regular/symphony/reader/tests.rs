@@ -80,6 +80,7 @@ fn read_pieces(
         opener: None,
         forced_ids: None,
         json_answer: false,
+        json_calls: false,
         span: Span::none(),
         marked: Some(Arc::default()),
     };
@@ -186,6 +187,7 @@ fn a_thought_ahead_of_a_json_answer_is_content_on_a_prompt_that_closed_the_thoug
                 opener: None,
                 forced_ids: None,
                 json_answer,
+                json_calls: false,
                 span: Span::none(),
                 marked: Some(Arc::default()),
             };
@@ -2239,6 +2241,7 @@ fn a_json_answers_quoted_marker_spelling_is_the_answers_text_under_the_assignmen
             opener: None,
             forced_ids: None,
             json_answer,
+            json_calls: false,
             span: Span::none(),
             marked: Some(Arc::default()),
         };
@@ -2276,6 +2279,7 @@ fn a_reader_gives_a_json_answer_bare_when_the_model_said_its_kind_again() {
         opener: None,
         forced_ids: None,
         json_answer: false,
+        json_calls: false,
         span: Span::none(),
         marked: Some(Arc::default()),
     };
@@ -2349,6 +2353,7 @@ fn a_string_value_a_calls_closing_marker_finds_open_is_delivered_whole_under_too
         opener: None,
         forced_ids: None,
         json_answer: false,
+        json_calls: false,
         span: Span::none(),
         marked: Some(Arc::default()),
     };
@@ -2412,6 +2417,7 @@ fn a_reader_ends_once() {
         opener: None,
         forced_ids: None,
         json_answer: false,
+        json_calls: false,
         span: Span::none(),
         marked: Some(Arc::default()),
     };
@@ -2549,6 +2555,7 @@ fn a_token_the_decoder_refuses_fails_the_output_and_counts_it_once() {
         opener: None,
         forced_ids: None,
         json_answer: false,
+        json_calls: false,
         span: Span::none(),
         marked: Some(Arc::default()),
     };
@@ -2648,6 +2655,7 @@ fn a_reader_limited_to_one_call_drops_the_calls_after_the_first() {
         opener: None,
         forced_ids: None,
         json_answer: false,
+        json_calls: false,
         span: Span::none(),
         marked: Some(Arc::default()),
     };
@@ -2681,6 +2689,7 @@ fn the_tally_counts_the_bytes_a_later_step_merged_into_an_earlier_event() {
         opener: None,
         forced_ids: None,
         json_answer: false,
+        json_calls: false,
         span: Span::none(),
         marked: Some(Arc::default()),
     };
@@ -2733,6 +2742,7 @@ fn a_bare_answer_the_json_table_reads_as_a_call_comes_back_as_its_text() {
         opener: None,
         forced_ids: None,
         json_answer: false,
+        json_calls: false,
         span: Span::none(),
         marked: Some(Arc::default()),
     };
@@ -2769,6 +2779,7 @@ fn a_call_the_request_forbade_is_dropped_whole_and_counted() {
         opener: None,
         forced_ids: None,
         json_answer: false,
+        json_calls: false,
         span: Span::none(),
         marked: Some(Arc::default()),
     };
@@ -2824,6 +2835,7 @@ fn a_call_the_request_forbade_is_dropped_whole_and_counted() {
         opener: None,
         forced_ids: None,
         json_answer: false,
+        json_calls: false,
         span: Span::none(),
         marked: Some(Arc::default()),
         ..assignment
@@ -2898,6 +2910,7 @@ fn read_scraped(format: Format, prompt: &str, output: &str) -> (Vec<Event<'stati
             opener: None,
             forced_ids: None,
             json_answer: false,
+            json_calls: false,
             span: Span::none(),
             marked: Some(Arc::default()),
         };
@@ -3091,6 +3104,7 @@ async fn a_whole_output_read_in_chunks_reads_as_the_one_read_in_one_piece() {
         opener: None,
         forced_ids: None,
         json_answer: false,
+        json_calls: false,
         span: Span::none(),
         marked: Some(Arc::default()),
     };
@@ -3181,4 +3195,92 @@ async fn a_whole_output_read_in_chunks_reads_as_the_one_read_in_one_piece() {
         turns.load(Ordering::Relaxed) > 0,
         "the read of a long output held the thread to its end"
     );
+}
+
+#[test]
+fn a_forced_inkling_tag_preserves_a_quoted_close_marker_without_response_format() {
+    use symphony::adapt;
+
+    let prompt = "<|message_model|><|content_thinking|>";
+    let req = request(json!({
+        "model": "acme/inkling",
+        "tool_choice": {"type": "function", "function": {"name": "lookup"}},
+        "tools": [{"type": "function", "function": {
+            "name": "lookup",
+            "parameters": {"type": "object", "properties": {"q": {"type": "string"}}, "required": ["q"]},
+        }}],
+    }));
+    let tools = req.effective_tool_list();
+    let assignment = assign_for(
+        Reading(Table::Inkling.shared(), false),
+        Asks::Chat(&req),
+        None,
+        prompt,
+        ProviderProfile::Generic,
+        || GrammarStart::FirstToken,
+    );
+    assert!(assignment.json_calls);
+    assert!(!assignment.json_answer);
+
+    let output = concat!(
+        r#"plan "unclosed<|end_message|>"#,
+        "<|message_model|>lookup<|content_invoke_tool_json|>",
+        r#"{"name":"lookup","args":{"q":"a<|end_message|>b"}}<|end_message|>"#
+    );
+    for streamed in [false, true] {
+        let mut out = Events::new();
+        let mut reader =
+            Reader::new(&assignment, Arc::from(tools.clone()), &mut out).expect("reader");
+        if streamed {
+            for (at, ch) in output.char_indices() {
+                let piece = &output[at..at + ch.len_utf8()];
+                reader
+                    .feed(
+                        Input::Delta {
+                            token_ids: &[],
+                            text: piece,
+                            spans: &[],
+                        },
+                        &mut out,
+                    )
+                    .expect("feed");
+            }
+        } else {
+            reader
+                .feed(
+                    Input::Delta {
+                        token_ids: &[],
+                        text: output,
+                        spans: &[],
+                    },
+                    &mut out,
+                )
+                .expect("feed");
+        }
+        reader
+            .feed(
+                Input::End {
+                    finish: EngineFinish::Stop,
+                },
+                &mut out,
+            )
+            .expect("end");
+        let drained = out.into_owned().drain();
+        let msg = adapt::chat::message(0, &drained).message;
+        let got: Vec<(String, String)> = msg
+            .tool_calls
+            .unwrap_or_default()
+            .into_iter()
+            .map(|c| (c.function.name, c.function.arguments.unwrap_or_default()))
+            .collect();
+        assert_eq!(msg.reasoning_content.as_deref(), Some(r#"plan "unclosed"#));
+        assert_eq!(
+            got,
+            [(
+                "lookup".to_string(),
+                r#"{"q":"a<|end_message|>b"}"#.to_string()
+            )],
+            "streamed={streamed}"
+        );
+    }
 }

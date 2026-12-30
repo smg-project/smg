@@ -67,6 +67,7 @@ pub struct Engine {
     region: Region,
     scratch: Events<'static>,
     json_answer: bool,
+    json_calls_quoted: bool,
     past_the_end: bool,
     passed_the_stop: bool,
     stop_tail: String,
@@ -436,6 +437,7 @@ impl Engine {
             region: Region::default(),
             scratch: Events::new(),
             json_answer: false,
+            json_calls_quoted: false,
             past_the_end: false,
             passed_the_stop: false,
             stop_tail: String::new(),
@@ -456,6 +458,14 @@ impl Engine {
     #[must_use]
     pub fn reads_json_answer(mut self) -> Self {
         self.json_answer = true;
+        self.reads_json_calls()
+    }
+
+    /// The engine for a request whose JSON calls are constrained by a grammar: inside a call's
+    /// JSON strings the table's markers are argument text, while plain content stays unaffected.
+    #[must_use]
+    pub fn reads_json_calls(mut self) -> Self {
+        self.json_calls_quoted = true;
         // A table whose output starts inside a call opened it in `new`: told now.
         if self.json_syntax() {
             if let Some(call) = &mut self.call {
@@ -488,7 +498,7 @@ impl Engine {
     }
 
     fn quoted(&mut self) -> bool {
-        if !self.json_answer {
+        if !self.json_answer && !self.json_calls_quoted {
             return false;
         }
         self.quote_handed();
@@ -498,10 +508,11 @@ impl Engine {
     fn in_json(&self) -> bool {
         match self.emits() {
             Emits::Content => {
-                !self.format.is_framing(self.state)
+                self.json_answer
+                    && !self.format.is_framing(self.state)
                     && (!self.format.is_remade(self.state) || self.format.hands_on_json(self.state))
             }
-            Emits::Arguments => self.json_syntax(),
+            Emits::Arguments => self.json_calls_quoted && self.json_syntax(),
             Emits::Reasoning | Emits::Wrapper => false,
         }
     }
@@ -564,6 +575,7 @@ impl Engine {
             region: self.region.clone(),
             scratch: Events::new(),
             json_answer: self.json_answer,
+            json_calls_quoted: self.json_calls_quoted,
             past_the_end: self.past_the_end,
             passed_the_stop: self.passed_the_stop,
             stop_tail: self.stop_tail.clone(),
@@ -900,7 +912,7 @@ impl Engine {
         {
             if let Some(quoted) = quoted_before {
                 self.scan_extra_stop_unquoted(&text, quoted);
-            } else if !self.quoted() {
+            } else if !(self.json_answer && self.quoted()) {
                 let _ = self.scan_extra_stop(&text);
             }
         }
@@ -922,7 +934,7 @@ impl Engine {
                 self.show(text, out);
             }
             Emits::Arguments => {
-                let in_json = self.json_answer && self.json_syntax();
+                let in_json = self.json_calls_quoted && self.json_syntax();
                 let Some(call) = &mut self.call else {
                     // An arguments state always has a call open; kept as content, not lost.
                     out.push_content(self.tokens.text(text));
@@ -1541,7 +1553,7 @@ impl Engine {
             self.format.value_reader(),
             &self.declared,
         );
-        if self.json_answer && json_calls(syntax.as_ref()) {
+        if self.json_calls_quoted && json_calls(syntax.as_ref()) {
             call.track_value();
         }
         if self.declared.calls_start_at_name() {

@@ -1280,44 +1280,56 @@ mod tests {
 
     #[test]
     fn a_forced_call_under_the_schema_keeps_the_special_tokens_the_table_reads() {
-        let components = pool("inkling", Some("first_token"));
+        let outlines = pool_of(
+            ModelCard::new(SERVED).with_reasoning_parser("inkling"),
+            &[
+                (WorkerGrammarStart::LABEL, "first_token"),
+                (utils::TagVocabulary::LABEL, utils::TagVocabulary::OUTLINES),
+            ],
+        );
+        let xgrammar = pool("inkling", Some("first_token"));
         let tokenizer = hiding(&["<|content_thinking|>", "<|end_message|>"]);
-        for separate_reasoning in [true, false] {
-            let chat = forced(separate_reasoning);
-            let ctx = RequestContext::for_chat(
-                Arc::clone(&chat),
-                None,
-                SERVED.into(),
-                Arc::clone(&components),
-            );
+        for (components, expect_schema, kind) in [
+            (&outlines, true, "outlines"),
+            (&xgrammar, false, "xgrammar"),
+        ] {
+            for separate_reasoning in [true, false] {
+                let chat = forced(separate_reasoning);
+                let ctx = RequestContext::for_chat(
+                    Arc::clone(&chat),
+                    None,
+                    SERVED.into(),
+                    Arc::clone(components),
+                );
 
-            let tools = chat.tools.clone().unwrap_or_default();
-            let prepared = prepare(
-                &ctx,
-                Asks::Chat(&chat),
-                &tools,
-                None,
-                THINKING,
-                false,
-                &tokenizer,
-                "test",
-            )
-            .map_err(|response| response.status())
-            .expect("nothing refused");
-            let table = match &prepared.reading {
-                Some(Reading(format, _)) => Some(format.name()),
-                _ => None,
-            };
-            assert_eq!(table, Some("inkling"), "the table the card names reads");
-            assert!(
-                prepared.json_schema,
-                "the forced-call schema, not a tag: {:?}",
-                prepared.constraint
-            );
-            assert!(
-                prepared.keeps_special_tokens,
-                "separate_reasoning {separate_reasoning}"
-            );
+                let tools = chat.tools.clone().unwrap_or_default();
+                let prepared = prepare(
+                    &ctx,
+                    Asks::Chat(&chat),
+                    &tools,
+                    None,
+                    THINKING,
+                    false,
+                    &tokenizer,
+                    "test",
+                )
+                .map_err(|response| response.status())
+                .expect("nothing refused");
+                let table = match &prepared.reading {
+                    Some(Reading(format, _)) => Some(format.name()),
+                    _ => None,
+                };
+                assert_eq!(table, Some("inkling"), "the table the card names reads");
+                assert_eq!(
+                    prepared.json_schema, expect_schema,
+                    "{kind}: {:?}",
+                    prepared.constraint
+                );
+                assert!(
+                    prepared.keeps_special_tokens,
+                    "{kind}, separate_reasoning {separate_reasoning}"
+                );
+            }
         }
     }
 
@@ -2265,12 +2277,21 @@ mod tests {
             format!("{:?}", prepared.constraint)
         };
 
+        let outlines = || {
+            pool_of(
+                ModelCard::new(SERVED).with_reasoning_parser("inkling"),
+                &[
+                    (WorkerGrammarStart::LABEL, "first_token"),
+                    (utils::TagVocabulary::LABEL, utils::TagVocabulary::OUTLINES),
+                ],
+            )
+        };
         assert!(forced_calls(&tools).is_none());
-        let unkept = asked(&pool("inkling", Some("first_token")));
+        let unkept = asked(&outlines());
 
         prepare_tools(&tools).expect("prepared");
         let calls = forced_calls(&tools).expect("the template's preparation kept the set");
-        let components = pool("inkling", Some("first_token"));
+        let components = outlines();
         for request in ["the first request", "the next"] {
             assert_eq!(asked(&components), unkept, "{request}");
             assert!(
@@ -2278,6 +2299,77 @@ mod tests {
                 "{request}: no tag of the table to keep"
             );
         }
+    }
+
+    #[test]
+    fn an_inkling_first_token_forced_call_caches_its_tag_and_enables_call_quote_tracking() {
+        use crate::routers::grpc::utils::{forced_calls, prepare_tools, PREPARED_TOOLS_SERIAL};
+
+        let _serial = PREPARED_TOOLS_SERIAL
+            .lock()
+            .expect("the table's tests run one at a time");
+        let tokenizer = hiding(&["<|content_thinking|>", "<|end_message|>"]);
+        let chat: Arc<ChatCompletionRequest> = Arc::new(
+            serde_json::from_value(json!({
+                "model": SERVED, "messages": [{"role": "user", "content": "hi"}],
+                "separate_reasoning": true,
+                "tool_choice": {"type": "function", "function": {"name": "inkling_quoted_lookup"}},
+                "tools": [
+                    {"type": "function", "function": {"name": "inkling_quoted_lookup",
+                        "parameters": {"type": "object", "properties": {"q": {"type": "string"}},
+                                       "required": ["q"]}}},
+                ],
+            }))
+            .expect("chat request"),
+        );
+        let tools = chat.tools.clone().unwrap_or_default();
+        prepare_tools(&tools).expect("prepared");
+        let calls = forced_calls(&tools).expect("prepared set");
+
+        let components = pool("inkling", Some("first_token"));
+        let mut ctx = RequestContext::for_chat(
+            Arc::clone(&chat),
+            None,
+            SERVED.into(),
+            Arc::clone(&components),
+        );
+        let prepared = prepare(
+            &ctx,
+            Asks::Chat(&chat),
+            &tools,
+            Some(&calls),
+            THINKING,
+            false,
+            &tokenizer,
+            "test",
+        )
+        .map_err(|response| response.status())
+        .expect("nothing refused");
+        assert!(!prepared.json_schema, "xgrammar uses the structural tag");
+        assert_eq!(calls.kept().len(), 1, "xgrammar caches the forced tag");
+
+        let decided = decide(
+            &mut ctx,
+            Asks::Chat(&chat),
+            &tools,
+            THINKING,
+            prepared.constraint,
+            |_| Auto {
+                request: AutoRequest::Chat(Arc::clone(&chat), ProviderProfile::Generic),
+                reasoning_open: true,
+                thought_closed: false,
+            },
+        )
+        .map_err(|response| response.status())
+        .expect("decided");
+        assert!(
+            decided.assignment.json_calls,
+            "forced tag enables call quote tracking"
+        );
+        assert!(
+            !decided.assignment.json_answer,
+            "no json response_format asked"
+        );
     }
 
     #[test]

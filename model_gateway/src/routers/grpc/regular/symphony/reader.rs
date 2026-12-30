@@ -38,6 +38,7 @@ pub(crate) struct Assignment {
     pub opener: Option<u8>,
     pub forced_ids: Option<(CallIdFamily, usize)>,
     pub json_answer: bool,
+    pub json_calls: bool,
     pub span: Span,
     pub marked: Option<Arc<AtomicBool>>,
 }
@@ -53,6 +54,7 @@ impl Assignment {
             opener: None,
             forced_ids: None,
             json_answer: false,
+            json_calls: false,
             span: Span::none(),
             marked: None,
         }
@@ -85,6 +87,7 @@ pub(super) fn assignment(
         opener: None,
         forced_ids,
         json_answer: false,
+        json_calls: false,
         span,
         marked,
     }
@@ -277,9 +280,11 @@ pub(crate) fn assign_for(
         },
         Some(ForcedStart::AfterTheReplay) | None => (prompt, None),
     };
+    let json_calls = !schema_alone && asks.choice().is_some_and(|choice| choice.forces_call());
     Assignment {
         opener,
         json_answer: asks.json_answer(),
+        json_calls,
         ..assignment(
             format,
             asks.model(),
@@ -451,6 +456,8 @@ impl Reader {
         let mut engine = Engine::shared(Arc::clone(&assignment.format), declared);
         if assignment.json_answer {
             engine = engine.reads_json_answer();
+        } else if assignment.json_calls {
+            engine = engine.reads_json_calls();
         }
         if assignment.past_the_end {
             engine = engine.past_the_end();
