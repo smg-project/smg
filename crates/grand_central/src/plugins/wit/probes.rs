@@ -181,12 +181,12 @@ pub(crate) fn all() -> Vec<Probe> {
             budget_micros, headers, media, seed, block_size, prompt_chars, prompt_bytes, now_micros,
             session_counted, affinity, named,
             model_fingerprint, signal_cells, client_key, ring, ring_positions,
-            decode_ring_positions, session_key_from_rid, held_tokens, decode_kv,
+            decode_ring_positions, session_key_from_rid, held_tokens, decode_kv, estimates,
         } host [
             prompt_chars, prompt_bytes, now_micros,
             session_counted,
             affinity, named, model_fingerprint, signal_cells, client_key, ring, ring_positions,
-            decode_ring_positions, session_key_from_rid, held_tokens, decode_kv
+            decode_ring_positions, session_key_from_rid, held_tokens, decode_kv, estimates
         ],
         &request),
         probe!("zone-capacity", before [], ZoneCapacity { zone, healthy, total } host [], &zone),
