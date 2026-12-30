@@ -18,6 +18,9 @@ const LITERALS: &str = r"-?[0-9]+(\.[0-9]+)?([eE][-+]?[0-9]+)?|true|false";
 const KEY_STAR: &str = r"[^:,{}\[\]<]*";
 const KEY: &str = r"[^:,{}\[\]<]+";
 const PATTERN_KEY: &str = r"[^:,{}\[\]<\s]+";
+const SPACES: &str = "\t\n\u{b}\u{c}\r \u{85}\u{a0}\u{1680}\u{2000}\u{2001}\u{2002}\u{2003}\
+    \u{2004}\u{2005}\u{2006}\u{2007}\u{2008}\u{2009}\u{200a}\u{2028}\u{2029}\u{202f}\
+    \u{205f}\u{3000}";
 const MAX_PATTERN_DEPTH: usize = 32;
 const APPLICATORS: [&str; 7] = [
     "allOf",
@@ -51,6 +54,8 @@ struct Walk {
     used_open: usize,
     used_map: bool,
     flat_maps: bool,
+    used_list: bool,
+    flat_lists: bool,
     in_tag: bool,
     #[cfg(test)]
     calls: usize,
@@ -67,6 +72,8 @@ impl Walk {
             used_open: 0,
             used_map: false,
             flat_maps: false,
+            used_list: false,
+            flat_lists: false,
             in_tag: false,
             #[cfg(test)]
             calls: 0,
@@ -126,8 +133,9 @@ impl Ends<'_> {
         let mut sorted: Vec<(&String, &Value)> = properties.iter().collect();
         sorted.sort_by_cached_key(|(key, _)| key.to_lowercase());
         let flags: Vec<bool> = sorted.iter().map(|(key, _)| required.holds(key)).collect();
-        let (before_values, outer_map) = (walk.values, walk.used_map);
+        let (before_values, outer_map, outer_list) = (walk.values, walk.used_map, walk.used_list);
         walk.used_map = false;
+        walk.used_list = false;
         let check = |pairs: &[Grammar]| {
             let weights: Vec<(usize, bool)> = pairs
                 .iter()
@@ -154,25 +162,33 @@ impl Ends<'_> {
             },
             check,
         );
-        if pairs.is_none() && walk.used_map && !walk.flat_maps {
-            let saved_open = walk.open;
+        let retry = |walk: &mut Walk, flat_maps: bool, flat_lists: bool| {
+            let (saved_maps, saved_lists) = (walk.flat_maps, walk.flat_lists);
             walk.values = before_values;
-            walk.open = 0;
-            walk.flat_maps = true;
-            let flat: Vec<Grammar> = sorted
-                .iter()
-                .map(|(key, property)| {
+            walk.flat_maps |= flat_maps;
+            walk.flat_lists |= flat_lists;
+            let retried = fit_slots(
+                &sorted,
+                walk,
+                |(key, property), walk| {
                     Grammar::Sequence(vec![
                         Grammar::ConstString(format!("{key}:")),
                         self.value(property, definitions, walk),
                     ])
-                })
-                .collect();
-            walk.flat_maps = false;
-            walk.open = saved_open;
-            pairs = check(&flat);
+                },
+                check,
+            );
+            (walk.flat_maps, walk.flat_lists) = (saved_maps, saved_lists);
+            retried
+        };
+        if pairs.is_none() && walk.used_map && !walk.flat_maps {
+            pairs = retry(walk, true, false);
+        }
+        if pairs.is_none() && walk.used_list && !walk.flat_lists {
+            pairs = retry(walk, true, true);
         }
         walk.used_map |= outer_map;
+        walk.used_list |= outer_list;
         pairs.unwrap_or_else(|| any_pairs(self.open_value(walk)))
     }
 
@@ -230,7 +246,7 @@ impl Ends<'_> {
                     definitions,
                     DEPTH,
                     &mut VALUES.clone(),
-                    &mut Vec::new(),
+                    &mut target.map(|t| t as *const Value).into_iter().collect(),
                 ) {
                     any_pairs(self.open_value(walk))
                 } else {
@@ -259,8 +275,9 @@ impl Ends<'_> {
         walk: &mut Walk,
     ) -> Grammar {
         if walk.flat_maps {
-            return any_pairs(self.any_value(0, walk.in_tag));
+            return any_pairs(self.open_value(walk));
         }
+        let saved_values = walk.values;
         let map = fit_slots(
             rules,
             walk,
@@ -296,6 +313,7 @@ impl Ends<'_> {
             walk.used_map = true;
             grammar
         } else {
+            walk.values = saved_values;
             any_pairs(self.open_value(walk))
         }
     }
@@ -413,9 +431,29 @@ impl Ends<'_> {
         let target = definitions.target_of(schema);
         let was = walk.in_tag;
         walk.in_tag = true;
-        let item = match keyword(schema, target, "items") {
-            Some(items) if items.is_object() => self.value(items, definitions, walk),
-            _ => self.open_value(walk),
+        let item = if walk.flat_lists {
+            self.open_value(walk)
+        } else if let Some(items) =
+            keyword(schema, target, "items").filter(|items| items.is_object())
+        {
+            let saved_values = walk.values;
+            let fitted = fit_slots(
+                &[items],
+                walk,
+                |items, walk| self.value(items, definitions, walk),
+                |built| (2 * built[0].nodes() + 6 <= NODES).then(|| built[0].clone()),
+            );
+            if let Some(built) = fitted {
+                if built.nodes() > 4 {
+                    walk.used_list = true;
+                }
+                built
+            } else {
+                walk.values = saved_values;
+                self.open_value(walk)
+            }
+        } else {
+            self.open_value(walk)
         };
         walk.in_tag = was;
         Grammar::Tag(Tag::new(
@@ -553,16 +591,19 @@ fn pattern_key(pattern: &str) -> String {
         let (suf, body) = rest
             .strip_suffix('$')
             .map_or((KEY_STAR, rest), |body| ("", body));
-        if body.is_empty() || !safe_key_body(body) {
+        if body.is_empty() || body.starts_with(' ') || body.ends_with(' ') || !safe_key_body(body) {
             return PATTERN_KEY.to_string();
         }
-        if nullable_key_body(body) {
+        if blank_key_body(body) {
             if !pre.is_empty() || !suf.is_empty() {
                 return PATTERN_KEY.to_string();
             }
             let Some(nonempty) = nonempty_key_body(body) else {
                 return PATTERN_KEY.to_string();
             };
+            if blank_key_body(&nonempty) {
+                return PATTERN_KEY.to_string();
+            }
             out.push(nonempty);
         } else {
             out.push(format!("{pre}{body}{suf}"));
@@ -572,7 +613,7 @@ fn pattern_key(pattern: &str) -> String {
 }
 
 fn nonempty_key_body(body: &str) -> Option<String> {
-    if !nullable_key_body(body) {
+    if !blank_key_body(body) {
         return Some(body.to_string());
     }
     let bytes = body.as_bytes();
@@ -612,7 +653,7 @@ fn nonempty_key_body(body: &str) -> Option<String> {
         _ => body.chars().next()?.len_utf8(),
     };
     let (atom, quant) = (&body[..atom_end], &body[atom_end..]);
-    let base = if atom.starts_with('(') && nullable_key_body(atom) {
+    let base = if atom.starts_with('(') && blank_key_body(atom) {
         let inner = &atom[1..atom.len() - 1];
         let parts: Vec<String> = split_key_branches(inner)?
             .into_iter()
@@ -656,21 +697,21 @@ fn nonempty_object<'a>(
         .find(|map| !map.is_empty())
 }
 
-fn nullable_key_body(body: &str) -> bool {
+fn blank_key_body(body: &str) -> bool {
     let mut at = 0;
-    nullable_alt(body, &mut at)
+    blank_alt(body, &mut at)
 }
 
-fn nullable_alt(body: &str, at: &mut usize) -> bool {
-    let mut any = nullable_seq(body, at);
+fn blank_alt(body: &str, at: &mut usize) -> bool {
+    let mut any = blank_seq(body, at);
     while body.as_bytes().get(*at) == Some(&b'|') {
         *at += 1;
-        any |= nullable_seq(body, at);
+        any |= blank_seq(body, at);
     }
     any
 }
 
-fn nullable_seq(body: &str, at: &mut usize) -> bool {
+fn blank_seq(body: &str, at: &mut usize) -> bool {
     let bytes = body.as_bytes();
     let mut all = true;
     while let Some(&b) = bytes.get(*at) {
@@ -683,7 +724,7 @@ fn nullable_seq(body: &str, at: &mut usize) -> bool {
                 if bytes.get(*at..*at + 2) == Some(b"?:") {
                     *at += 2;
                 }
-                let inner = nullable_alt(body, at);
+                let inner = blank_alt(body, at);
                 if bytes.get(*at) == Some(&b')') {
                     *at += 1;
                 }
@@ -707,7 +748,7 @@ fn nullable_seq(body: &str, at: &mut usize) -> bool {
             }
             _ => {
                 *at += body[*at..].chars().next().map_or(1, char::len_utf8);
-                false
+                b == b' '
             }
         };
         match bytes.get(*at) {
@@ -751,26 +792,30 @@ fn applicators_declare_members(
     budget: &mut usize,
     seen: &mut Vec<*const Value>,
 ) -> bool {
-    let Some(next) = depth.checked_sub(1) else {
-        return true;
-    };
-    let mut declares = |sub: &Value| schema_declares_members(sub, definitions, next, budget, seen);
-    for name in APPLICATORS {
-        let Some(val) = keyword(schema, target, name) else {
-            continue;
-        };
-        let found = match name {
-            "allOf" | "anyOf" | "oneOf" => val
-                .as_array()
-                .is_some_and(|items| items.iter().any(&mut declares)),
-            "if" | "then" | "else" => declares(val),
-            "dependentSchemas" => val
-                .as_object()
-                .is_some_and(|map| map.values().any(&mut declares)),
-            _ => false,
-        };
-        if found {
+    let mut declares = |sub: &Value| {
+        let Some(next) = depth.checked_sub(1) else {
             return true;
+        };
+        schema_declares_members(sub, definitions, next, budget, seen)
+    };
+    for node in [Some(schema), target].into_iter().flatten() {
+        for name in APPLICATORS {
+            let Some(val) = node.get(name) else {
+                continue;
+            };
+            let found = match name {
+                "allOf" | "anyOf" | "oneOf" => val
+                    .as_array()
+                    .is_some_and(|items| items.iter().any(&mut declares)),
+                "if" | "then" | "else" => declares(val),
+                "dependentSchemas" => val
+                    .as_object()
+                    .is_some_and(|map| map.values().any(&mut declares)),
+                _ => false,
+            };
+            if found {
+                return true;
+            }
         }
     }
     false
@@ -793,14 +838,20 @@ fn schema_declares_members(
     {
         return true;
     }
-    if let Some(target) = target {
-        let ptr: *const Value = target;
+    let active = target.filter(|t| {
+        let ptr: *const Value = *t;
         if seen.contains(&ptr) {
-            return false;
+            false
+        } else {
+            seen.push(ptr);
+            true
         }
-        seen.push(ptr);
+    });
+    let found = applicators_declare_members(schema, active, definitions, depth, budget, seen);
+    if active.is_some() {
+        seen.pop();
     }
-    applicators_declare_members(schema, target, definitions, depth, budget, seen)
+    found
 }
 
 fn split_key_branches(pattern: &str) -> Option<Vec<&str>> {
@@ -846,8 +897,10 @@ fn safe_key_body(body: &str) -> bool {
     const DELIMS: &str = ":,{}[]<";
     let is_forbidden = |c: char| DELIMS.contains(c) || c.is_whitespace();
     let has_forbidden = |lo: char, hi: char| {
-        DELIMS.chars().any(|d| (lo..=hi).contains(&d))
-            || (lo <= '\u{3000}' && (lo..=hi.min('\u{3000}')).any(char::is_whitespace))
+        DELIMS
+            .chars()
+            .chain(SPACES.chars())
+            .any(|d| (lo..=hi).contains(&d))
     };
     let (mut in_class, mut class_item, mut has_atom) = (false, false, false);
     let mut chars = body.chars().peekable();
@@ -865,7 +918,9 @@ fn safe_key_body(body: &str) -> bool {
                     return false;
                 };
                 if matches!(esc, 'd' | 'w') {
-                    if chars.peek() == Some(&'-') {
+                    // A `-` before `]` is literal (`[\w-]`); `\w` cannot start a range.
+                    let mut ahead = chars.clone();
+                    if ahead.next() == Some('-') && ahead.next() != Some(']') {
                         return false;
                     }
                     class_item = true;
@@ -922,7 +977,7 @@ fn safe_key_body(body: &str) -> bool {
             has_atom = true;
             continue;
         }
-        if c.is_whitespace() {
+        if c.is_whitespace() && c != ' ' {
             return false;
         }
         match c {
@@ -2217,5 +2272,306 @@ mod tests {
             "patternProperties": mk_pat(227),
         });
         assert!(build(&fit_227).to_json().to_string().contains("k226"));
+    }
+
+    #[test]
+    fn list_budget_map_values_applicator_boundaries_and_key_patterns_hold() {
+        let ends = Ends {
+            call_exits: &[],
+            spelling: Spelling::GEMMA4,
+        };
+        let build =
+            |schema: &Value| ends.members(schema, Definitions::of(schema), &mut Walk::new());
+        let str_arr_obj = |count: usize| -> Value {
+            let props: serde_json::Map<String, Value> = (0..count)
+                .map(|i| {
+                    (
+                        format!("k{i:02}"),
+                        value!({"type": "array", "items": {"type": "string"}}),
+                    )
+                })
+                .collect();
+            value!({"type": "object", "properties": props})
+        };
+
+        let direct_list = value!({"type": "array", "items": str_arr_obj(20)});
+        assert!(
+            ends.value(
+                &direct_list,
+                Definitions::of(&direct_list),
+                &mut Walk::new()
+            )
+            .nodes()
+                <= NODES
+        );
+
+        let rows20 = value!({
+            "type": "object",
+            "required": ["rows", "small"],
+            "properties": {
+                "rows": {"type": "array", "items": str_arr_obj(20)},
+                "small": {
+                    "type": "array",
+                    "items": {"type": "object", "properties": {"id": {"type": "integer"}}},
+                },
+            },
+        });
+        let rows20_g = build(&rows20);
+        assert!(rows20_g.nodes() <= NODES, "nodes={}", rows20_g.nodes());
+        let rows20_json = rows20_g.to_json();
+        assert_eq!(rows20_json["elements"][0]["elements"][0]["value"], "rows:");
+        assert!(rows20_json.to_string().contains("\"begin\":\"{\""));
+        assert!(rows20_json.to_string().contains("\"id:\""));
+
+        let two_lists = value!({
+            "type": "object",
+            "required": ["a", "b"],
+            "properties": {
+                "a": {"type": "array", "items": str_arr_obj(16)},
+                "b": {"type": "array", "items": str_arr_obj(16)},
+            },
+        });
+        let two_lists_g = build(&two_lists);
+        assert!(
+            two_lists_g.nodes() <= NODES,
+            "nodes={}",
+            two_lists_g.nodes()
+        );
+        let two_lists_json = two_lists_g.to_json();
+        assert_eq!(two_lists_json["elements"][0]["elements"][0]["value"], "a:");
+        assert_eq!(
+            two_lists_json["elements"][1]["elements"][1]["elements"][0]["value"],
+            "b:"
+        );
+
+        let mut b_props = serde_json::Map::new();
+        for i in 0..21 {
+            let ty = if i == 9 { "boolean" } else { "string" };
+            b_props.insert(format!("k{i:02}"), value!({"type": ty}));
+        }
+        let map_and_list = value!({
+            "type": "object",
+            "required": ["m", "pad", "rows"],
+            "properties": {
+                "m": {
+                    "type": "object",
+                    "patternProperties": {
+                        "^n$": true,
+                        "^big$": {"type": "object", "properties": b_props},
+                    },
+                },
+                "pad": {
+                    "type": "object",
+                    "properties": {
+                        "p0": {"type": "string"},
+                        "p1": {"type": "string"},
+                        "p2": {"type": "string"},
+                        "p3": {"type": "string"},
+                        "p4": {"type": "string"},
+                    },
+                },
+                "rows": {"type": "array", "items": str_arr_obj(16)},
+            },
+        });
+        let ml_g = build(&map_and_list);
+        assert!(ml_g.nodes() <= NODES, "nodes={}", ml_g.nodes());
+        let ml_json = ml_g.to_json();
+        assert_eq!(ml_json["elements"][0]["elements"][0]["value"], "m:");
+        assert_eq!(
+            ml_json["elements"][2]["elements"][1]["elements"][0]["value"],
+            "rows:"
+        );
+
+        let list_then_obj = value!({
+            "type": "object",
+            "required": ["a", "b"],
+            "properties": {
+                "a": {"type": "array", "items": str_arr_obj(20)},
+                "b": {"type": "object", "additionalProperties": false},
+            },
+        });
+        let mut tight = Walk {
+            values: 25,
+            ..Walk::new()
+        };
+        let lto_json = ends
+            .members(&list_then_obj, Definitions::of(&list_then_obj), &mut tight)
+            .to_json();
+        assert_eq!(
+            lto_json["elements"][1]["elements"][1]["elements"][1],
+            value!({"type": "sequence", "elements": [
+                {"type": "const_string", "value": "{"},
+                {"type": "const_string", "value": ""},
+                {"type": "const_string", "value": "}"},
+            ]})
+        );
+
+        let mut a_pats = serde_json::Map::new();
+        for i in 0..128 {
+            a_pats.insert(format!("^t{i:03}$"), value!(true));
+        }
+        for i in 0..255 {
+            a_pats.insert(format!("^s{i:03}$"), value!({"type": ["string", "null"]}));
+        }
+        let map_then_obj = value!({
+            "type": "object",
+            "required": ["a", "b"],
+            "properties": {
+                "a": {
+                    "type": "object",
+                    "additionalProperties": {},
+                    "patternProperties": a_pats,
+                },
+                "b": {"type": "object", "additionalProperties": false},
+            },
+        });
+        let mut walk = Walk::new();
+        let mto_json = ends
+            .members(&map_then_obj, Definitions::of(&map_then_obj), &mut walk)
+            .to_json();
+        assert!(walk.work < WORK);
+        assert_eq!(
+            mto_json["elements"][1]["elements"][1]["elements"][1],
+            value!({"type": "sequence", "elements": [
+                {"type": "const_string", "value": "{"},
+                {"type": "const_string", "value": ""},
+                {"type": "const_string", "value": "}"},
+            ]})
+        );
+
+        let nest_allof = |mut leaf: Value, depth: usize| -> Value {
+            for _ in 1..depth {
+                leaf = value!({"allOf": [leaf]});
+            }
+            value!({
+                "type": "object",
+                "additionalProperties": false,
+                "allOf": [leaf],
+            })
+        };
+        let empty_const = value!({"type": "const_string", "value": ""});
+        assert_eq!(build(&nest_allof(value!({}), 8)).to_json(), empty_const);
+        assert_eq!(
+            build(&nest_allof(value!({"allOf": []}), 8)).to_json(),
+            empty_const
+        );
+        let decl_x = value!({"properties": {"x": {"type": "integer"}}});
+        assert_ne!(build(&nest_allof(decl_x.clone(), 8)).to_json(), empty_const);
+        assert_ne!(build(&nest_allof(decl_x, 9)).to_json(), empty_const);
+        assert_ne!(build(&nest_allof(value!({}), 9)).to_json(), empty_const);
+
+        let ref_plain = value!({"$ref": "#/$defs/T"});
+        let ref_with_x = value!({"$ref": "#/$defs/T", "allOf": [{"properties": {"x": {}}}]});
+        for order in [
+            value!([ref_plain, ref_with_x]),
+            value!([ref_with_x, ref_plain]),
+        ] {
+            let shared = value!({
+                "$defs": {"T": {}},
+                "type": "object",
+                "additionalProperties": false,
+                "allOf": order,
+            });
+            assert_ne!(build(&shared).to_json(), empty_const);
+        }
+        let cyc_sibling = value!({
+            "$defs": {
+                "Self": {"allOf": [{"$ref": "#/$defs/Self", "allOf": [{"properties": {"x": {}}}]}]},
+            },
+            "type": "object",
+            "additionalProperties": false,
+            "allOf": [{"$ref": "#/$defs/Self"}],
+        });
+        assert_ne!(build(&cyc_sibling).to_json(), empty_const);
+        let sibling_noop_beside_ref = value!({
+            "$defs": {"T": {"allOf": [{"properties": {"x": {}}}]}},
+            "type": "object",
+            "additionalProperties": false,
+            "allOf": [{"$ref": "#/$defs/T", "allOf": [{}]}],
+        });
+        assert_ne!(build(&sibling_noop_beside_ref).to_json(), empty_const);
+        let mut chain5 = value!({});
+        for _ in 0..5 {
+            chain5 = value!({"allOf": [chain5]});
+        }
+        let mut deep_ref = value!({"$ref": "#/$defs/C5"});
+        for _ in 0..4 {
+            deep_ref = value!({"allOf": [deep_ref]});
+        }
+        let shallow_then_deep = value!({
+            "$defs": {"C5": chain5},
+            "type": "object",
+            "additionalProperties": false,
+            "allOf": [{"$ref": "#/$defs/C5"}, deep_ref],
+        });
+        assert_ne!(build(&shallow_then_deep).to_json(), empty_const);
+        let mut str30_and_list: serde_json::Map<String, Value> = (0..30)
+            .map(|i| (format!("s{i:02}"), value!({"type": "string"})))
+            .collect();
+        str30_and_list.insert(
+            "tags".to_string(),
+            value!({"type": "array", "items": {"type": "string"}}),
+        );
+        let scalar_list_obj = value!({"type": "object", "properties": str30_and_list});
+        let mut no_retry = Walk::new();
+        ends.members(
+            &scalar_list_obj,
+            Definitions::of(&scalar_list_obj),
+            &mut no_retry,
+        );
+        assert_eq!(no_retry.calls, 32);
+
+        let mut cyc8_defs = serde_json::Map::new();
+        for i in 0..DEPTH {
+            let next = (i + 1) % DEPTH;
+            cyc8_defs.insert(
+                format!("S{i}"),
+                value!({"allOf": [{"$ref": format!("#/$defs/S{next}")}]}),
+            );
+        }
+        let root_cyc = value!({
+            "$defs": cyc8_defs,
+            "$ref": "#/$defs/S0",
+            "type": "object",
+            "additionalProperties": false,
+        });
+        assert_eq!(build(&root_cyc).to_json(), empty_const);
+
+        let all_ws: String = ('\0'..=char::MAX).filter(|c| c.is_whitespace()).collect();
+        assert_eq!(all_ws, SPACES);
+        assert_eq!(SPACES.chars().count(), 25);
+
+        for (raw, expected) in [
+            (r"^[\w-]+$", r"[\w-]+"),
+            (r"^[\d-]+$", r"[\d-]+"),
+            (r"^x-[\w-]+$", r"x-[\w-]+"),
+            (r"^[\w-]*$", r"[\w-]+"),
+            (r"^[\d-a]+$", PATTERN_KEY),
+            (r"^[\w--]+$", PATTERN_KEY),
+            (r"^[\w-", PATTERN_KEY),
+            ("^first name$", "first name"),
+            ("^first ?name$", "first ?name"),
+            ("^first  name$", "first  name"),
+            ("^(first name)*$", "(first name)+"),
+            ("first name", &format!("{KEY_STAR}first name{KEY_STAR}")),
+            ("^ +$", PATTERN_KEY),
+            ("^ ?$", PATTERN_KEY),
+            ("^ *$", PATTERN_KEY),
+            ("^ a$", PATTERN_KEY),
+            ("^a $", PATTERN_KEY),
+            ("^a? b?$", PATTERN_KEY),
+            ("^(a| )+$", PATTERN_KEY),
+            ("^(a| )?$", PATTERN_KEY),
+            ("^(a| +)+$", PATTERN_KEY),
+            ("^first\tname$", PATTERN_KEY),
+            ("^first\u{a0}name$", PATTERN_KEY),
+            ("^[a-z ]+$", PATTERN_KEY),
+            ("^[¡-ᙿ]+$", "[¡-ᙿ]+"),
+            ("^[\u{9f}-¡]+$", PATTERN_KEY),
+            ("^[ᙿ-\u{1681}]+$", PATTERN_KEY),
+            ("^[\u{1f}-!]+$", PATTERN_KEY),
+        ] {
+            assert_eq!(pattern_key(raw), expected, "{raw}");
+        }
     }
 }
