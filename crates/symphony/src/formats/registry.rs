@@ -12,10 +12,10 @@ use rustc_hash::FxBuildHasher;
 
 use super::{
     beam, command, deepseek_v3, deepseek_v3_1, deepseek_v3_2, deepseek_v4, deepseek_v4_1, dots3,
-    ergo, function_gemma, gemma4, glm, glm4, gpt_oss, hy4, hy_v3, inkling, inkling2, iquest, json,
-    k2_horizon, kimi, kimi_k2, kimi_k3, lfm2_5, lfm2_5_quoted, lfm2_5_single_quoted, ling, llama4,
-    llama_nemotron, longcat, minicpm5, minimax_m2, minimax_m3, mistral, mistral_v13, muse_spark,
-    olmo3, plain, qwen2_5, qwen3, ripple, seed_oss, step5, steptml, xlam, zaya,
+    ergo, function_gemma, gemma4, glm, glm4, glm_loop, gpt_oss, hy4, hy_v3, inkling, inkling2,
+    iquest, json, k2_horizon, kimi, kimi_k2, kimi_k3, lfm2_5, lfm2_5_quoted, lfm2_5_single_quoted,
+    ling, llama4, llama_nemotron, longcat, minicpm5, minimax_m2, minimax_m3, mistral, mistral_v13,
+    muse_spark, olmo3, plain, qwen2_5, qwen3, ripple, seed_oss, step5, steptml, xlam, zaya,
 };
 use crate::{
     format::{CallSyntax, Format},
@@ -100,6 +100,7 @@ tables! {
     Zaya => "zaya", zaya;
     Step5 => "step5", step5;
     Beam => "beam", beam;
+    GlmLoop => "glm_loop", glm_loop;
 }
 
 /// The rows stand at the tables' discriminants, so a table reads its own by `self as usize`.
@@ -414,6 +415,31 @@ mod tests {
             "a legacy parser's name is no table"
         );
         assert_eq!(Table::exactly_named(""), None);
+    }
+
+    #[test]
+    fn glm_loop_resolves_by_name_and_does_not_mark_cards() {
+        for name in [
+            "zai-org/GLM-5.4",
+            "RadixArk/GLM-5.4-NVFP4",
+            "/models/glm-5.4-nvfp4/",
+        ] {
+            assert_eq!(table_for(name), Some(Table::GlmLoop), "{name}");
+            assert_eq!(
+                for_model(name).unwrap().turn_opener(),
+                Some("<|assistant|>")
+            );
+        }
+        assert_eq!(Table::named("glm_loop"), Some(Table::GlmLoop));
+        assert_eq!(
+            table_for_card(
+                &["GlmLoopForConditionalGeneration"],
+                Some("glm_loop"),
+                "alias"
+            ),
+            None
+        );
+        assert_eq!(table_for("GLM-5.40"), None);
     }
 
     #[test]

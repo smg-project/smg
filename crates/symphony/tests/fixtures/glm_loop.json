@@ -1,0 +1,108 @@
+{
+  "source": "SGLang fd4db84028, OpenAIServingChat, glm45 reasoning + glm47 tool parsers",
+  "tools": [
+    {
+      "type": "function",
+      "function": {
+        "name": "search",
+        "description": "查询",
+        "parameters": {
+          "type": "object",
+          "properties": {"city": {"type": "string"}, "count": {"type": "integer"}},
+          "required": ["city"]
+        },
+        "strict": false
+      }
+    },
+    {
+      "type": "function",
+      "function": {
+        "name": "date",
+        "description": "日期",
+        "parameters": {"type": "object", "properties": {}}
+      }
+    }
+  ],
+  "cases": [
+    {
+      "name": "required",
+      "choice": "required",
+      "output": "</think><tool_call>date</tool_call>",
+      "finish": "stop",
+      "endings": ["closed"],
+      "reasoning": "",
+      "content": "",
+      "calls": [["date", "{}"]]
+    },
+    {
+      "name": "named",
+      "choice": {"type": "function", "function": {"name": "search"}},
+      "output": "</think><tool_call>search<arg_key>city</arg_key><arg_value>北京</arg_value><arg_key>count</arg_key><arg_value>3</arg_value></tool_call>",
+      "finish": "stop",
+      "endings": ["closed"],
+      "reasoning": "",
+      "content": "",
+      "calls": [["search", "{\"city\": \"北京\", \"count\": 3}"]]
+    },
+    {
+      "name": "split-tag",
+      "choice": "auto",
+      "output": "</think>answer<tool_call>search<arg_key>city</arg_key><arg_value>北京</arg_value><arg_key>count</arg_key><arg_value>3</arg_value></tool_call>",
+      "finish": "stop",
+      "endings": ["closed"],
+      "reasoning": "",
+      "content": "answer",
+      "calls": [["search", "{\"city\": \"北京\", \"count\": 3}"]]
+    },
+    {
+      "name": "eof",
+      "choice": "auto",
+      "output": "</think><tool_call>search<arg_key>city</arg_key><arg_value>北京</arg_value><arg_key>count</arg_key><arg_value>3</arg_value>",
+      "finish": "length",
+      "endings": ["cut"],
+      "reasoning": "",
+      "content": "",
+      "calls": [["search", "{\"city\": \"北京\", \"count\": 3"]]
+    },
+    {
+      "name": "eof-stop",
+      "choice": "auto",
+      "output": "</think><tool_call>search<arg_key>city</arg_key><arg_value>北京</arg_value><arg_key>count</arg_key><arg_value>3</arg_value>",
+      "finish": "stop",
+      "endings": ["stop"],
+      "reasoning": "",
+      "content": "",
+      "calls": [["search", "{\"city\": \"北京\", \"count\": 3"]]
+    },
+    {
+      "name": "reasoning",
+      "choice": "auto",
+      "output": "thinking</think><tool_call>date</tool_call>",
+      "finish": "stop",
+      "endings": ["closed"],
+      "reasoning": "thinking",
+      "content": "",
+      "calls": [["date", "{}"]]
+    },
+    {
+      "name": "multi",
+      "choice": "auto",
+      "output": "</think><tool_call>date</tool_call><tool_call>search<arg_key>city</arg_key><arg_value>北京</arg_value><arg_key>count</arg_key><arg_value>3</arg_value></tool_call>",
+      "finish": "stop",
+      "endings": ["closed", "closed"],
+      "reasoning": "",
+      "content": "",
+      "calls": [["date", "{}"], ["search", "{\"city\": \"北京\", \"count\": 3}"]]
+    },
+    {
+      "name": "implicit-think-end",
+      "choice": "auto",
+      "output": "thinking<tool_call>date</tool_call>",
+      "finish": "stop",
+      "endings": ["closed"],
+      "reasoning": "thinking",
+      "content": "",
+      "calls": [["date", "{}"]]
+    }
+  ]
+}

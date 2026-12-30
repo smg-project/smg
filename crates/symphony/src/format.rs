@@ -303,6 +303,7 @@ pub struct Format {
     engine_stops: Vec<(String, u32)>,
     values: Values,
     thinks_first: bool,
+    unprompted_starts_in_thought: bool,
     addressed_messages: bool,
     close_ends_every_message: bool,
     reads_undeclared_calls: bool,
@@ -329,6 +330,14 @@ struct Terminal {
     frames_messages: bool,
 }
 
+/// What the parser does when the model stops before the call's closing tag.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AtStop {
+    Recover,
+    Close,
+    Cut,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct State {
     name: String,
@@ -336,7 +345,7 @@ struct State {
     framing: bool,
     trimmed: bool,
     kept: bool,
-    closes_at_stop: bool,
+    at_stop: AtStop,
     remade: bool,
     json_handed: bool,
 }
@@ -403,6 +412,7 @@ impl Format {
             engine_stops: Vec::new(),
             values: Values::Inferred,
             thinks_first: false,
+            unprompted_starts_in_thought: false,
             addressed_messages: false,
             close_ends_every_message: false,
             reads_undeclared_calls: false,
@@ -472,7 +482,7 @@ impl Format {
             framing: false,
             trimmed: false,
             kept: false,
-            closes_at_stop: false,
+            at_stop: AtStop::Recover,
             remade: false,
             json_handed: false,
         });
@@ -583,7 +593,24 @@ impl Format {
     #[must_use]
     pub fn closes_at_stop(mut self, state: &str) -> Self {
         let state = self.state_named(state);
-        self.states[state].closes_at_stop = true;
+        self.states[state].at_stop = AtStop::Close;
+        self
+    }
+
+    /// A stop inside `state`'s open call ends the call as a cut would: its arguments stay a JSON
+    /// prefix, and its end still says `CallEnd::Stop`.
+    #[must_use]
+    pub(crate) fn cuts_at_stop(mut self, state: &str) -> Self {
+        let state = self.state_named(state);
+        self.states[state].at_stop = AtStop::Cut;
+        self
+    }
+
+    /// For [`Self::unprompted`] alone: a text whose first marker leaves the thought, and leads
+    /// into none, began inside the thought, though another row reads that marker in the answer.
+    #[must_use]
+    pub(crate) fn unprompted_thought_on_exit(mut self) -> Self {
+        self.unprompted_starts_in_thought = true;
         self
     }
 
@@ -943,6 +970,7 @@ impl Format {
             }
         }
         self.thinks_first = false;
+        self.unprompted_starts_in_thought = false;
         self.layout = None;
         self
     }
@@ -982,7 +1010,7 @@ impl Format {
         for (index, state) in self.states.iter_mut().enumerate() {
             if demoted[index] {
                 state.emits = Emits::Content;
-                state.closes_at_stop = false;
+                state.at_stop = AtStop::Recover;
                 state.remade = true;
             }
         }
@@ -1041,7 +1069,7 @@ impl Format {
             framing: false,
             trimmed: false,
             kept: false,
-            closes_at_stop: false,
+            at_stop: AtStop::Recover,
             remade: false,
             json_handed: false,
         }];
@@ -1093,6 +1121,7 @@ impl Format {
             ForcedCall::List => CallSyntax::ForcedList,
         });
         self.call_id = CallId::Minted;
+        self.unprompted_starts_in_thought = false;
         self.layout = None;
         self
     }
@@ -1515,11 +1544,17 @@ impl Format {
                 if !rows().any(|row| row.from == start || thinks(row.from) || thinks(row.to)) {
                     continue;
                 }
-                let thought = rows().next().map_or(start, |row| row.from);
-                if !thinks(thought) || !rows().all(|row| row.from == thought && !thinks(row.to)) {
+                let thought = rows()
+                    .find(|row| thinks(row.from) && !thinks(row.to))
+                    .map(|row| row.from);
+                let starts_in_thought = thought.is_some_and(|thought| {
+                    rows().all(|row| row.from == thought && !thinks(row.to))
+                        || (self.unprompted_starts_in_thought && !rows().any(|row| thinks(row.to)))
+                });
+                if !starts_in_thought {
                     return opener.to_string();
                 }
-                let inside = self.replay_into(thought);
+                let inside = thought.and_then(|thought| self.replay_into(thought));
                 return inside.unwrap_or_else(|| opener.to_string());
             }
             if part.is_empty() {
@@ -1772,7 +1807,11 @@ impl Format {
     }
 
     pub(crate) fn stop_closes(&self, index: usize) -> bool {
-        self.states[index].closes_at_stop
+        self.states[index].at_stop == AtStop::Close
+    }
+
+    pub(crate) fn stop_cuts(&self, index: usize) -> bool {
+        self.states[index].at_stop == AtStop::Cut
     }
 
     pub(crate) fn is_framing(&self, index: usize) -> bool {
@@ -1905,7 +1944,7 @@ impl Format {
         if let Some(state) = self
             .states
             .iter()
-            .find(|state| state.closes_at_stop && state.emits != Emits::Arguments)
+            .find(|state| state.at_stop != AtStop::Recover && state.emits != Emits::Arguments)
         {
             return Err(format!(
                 "format {}: a stop closes state {:?}, which holds no call",

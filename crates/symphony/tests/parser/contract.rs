@@ -123,6 +123,10 @@ fn glm() -> Box<dyn Parser> {
     Box::new(Engine::new(Table::Glm.format(), keyed_tools()))
 }
 
+fn glm_loop() -> Box<dyn Parser> {
+    Box::new(Engine::new(Table::GlmLoop.format(), keyed_tools()))
+}
+
 fn glm_closed_at_stop() -> Box<dyn Parser> {
     Box::new(Engine::new(
         formats::glm().closes_at_stop("call"),
@@ -874,6 +878,12 @@ const FORMATS: &[Subject] = &[
         new: glm,
         outputs: GLM_OUTPUTS,
         table: Some(Table::Glm),
+    },
+    Subject {
+        name: "glm_loop",
+        new: glm_loop,
+        outputs: GLM_OUTPUTS,
+        table: Some(Table::GlmLoop),
     },
     Subject {
         name: "glm, closed at stop",
@@ -2815,6 +2825,7 @@ const CALLS_WITHOUT_ARGUMENTS: &[(&str, &str)] = &[
     ("longcat", "<longcat_tool_call>get_weather\n</longcat_tool_call>"),
     ("ling", "<tool_call>get_weather\n</tool_call>"),
     ("glm", "<tool_call>get_weather</tool_call>"),
+    ("glm_loop", "<tool_call>get_weather</tool_call>"),
     ("glm4", "<tool_call>get_weather\n</tool_call>"),
     ("iquest", "<iquest_tool_call>get_weather</iquest_tool_call>"),
     (

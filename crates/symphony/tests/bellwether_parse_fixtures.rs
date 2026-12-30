@@ -459,6 +459,7 @@ const MODELS: &[(&str, GenerationPrompt)] = &[
     ("glm-5.1", GenerationPrompt::OpensTheThought),
     ("glm-5.2", GenerationPrompt::OpensTheThought),
     ("glm-5.3", GenerationPrompt::AlwaysOpensTheThought),
+    ("glm-5.4", GenerationPrompt::AlwaysOpensTheThought),
     ("minimax-m2.5", GenerationPrompt::AlwaysOpensTheThought),
     ("d1-3b", GenerationPrompt::ModelDecides),
     ("devstral-2-123b-instruct-2512", GenerationPrompt::Plain),
@@ -656,6 +657,7 @@ impl Recorded for Table {
             | Self::Ergo
             | Self::Beam
             | Self::Sarashina
+            | Self::GlmLoop
             | Self::Plain => &[],
             Self::Ling | Self::Glm | Self::Glm4 => KNOWN_TAGGED_DIFFERENCES,
             Self::IQuest

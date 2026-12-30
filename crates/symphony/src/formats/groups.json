@@ -105,6 +105,7 @@
   {"model": "zai-org/GLM-5.2", "also": [], "table": "glm", "opener": null, "after": null},
   {"model": "zai-org/GLM-5.3", "also": ["GLM-5.3-BF16"], "table": "glm", "opener": null, "after": null},
   {"model": "zai-org/GLM-5.3-Flash", "also": ["GLM-5.3-Flash-BF16"], "table": "glm", "opener": null, "after": null},
+  {"model": "zai-org/GLM-5.4", "also": ["RadixArk/GLM-5.4-NVFP4"], "table": "glm_loop", "opener": null, "after": null},
   {"model": "autotrust/GLM5.3-Flash-E192-DGX-Spark", "also": [], "table": "glm", "opener": null, "after": null},
   {"model": "zai-org/Glyph", "also": [], "table": "glm4", "opener": null, "after": null},
   {"model": "ibm-research/granite-4.0-h-3b-ar", "also": [], "table": "qwen2.5", "opener": "<|start_of_role|>assistant<|end_of_role|>", "after": null},

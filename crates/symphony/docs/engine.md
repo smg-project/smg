@@ -149,7 +149,10 @@ is a later step).
   ending, beside its closing terminal and a cut. A table can say that the stop closes the call in
   a state (`Format::closes_at_stop`), for a family whose last call ends with a stop token the stop
   decoder hides: a stream that stops there ends the call as its closing terminal would, with no
-  bytes. Without the row a syntax whose JSON is the model's own (JSON, Python, Gemma's tokens, a
+  bytes. A table can instead leave an open call's arguments as an incomplete JSON prefix at the
+  stop (`Format::cuts_at_stop`, for a tagged syntax whose upstream reader never synthesizes a
+  missing closing tag), while still reporting `CallEnd::Stop`. Without the row a syntax whose JSON
+  is the model's own (JSON, Python, Gemma's tokens, a
   call given as data) ends a call the stop found open as a cut ends it, since the model closed
   neither; the tagged syntaxes, whose JSON the assembler writes for values the model wrote as
   text between tags, end it as the marker would and close a string still open, with one
