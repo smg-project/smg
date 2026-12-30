@@ -150,6 +150,12 @@ pub trait RequestMaker {
         let _ = position;
         true
     }
+
+    /// Precomputed identity for [`Constraints::stalled`] built for the active list snapshot.
+    #[cfg(feature = "in-process")]
+    fn stalled_mask(&self) -> Option<&super::records::StalledMask> {
+        None
+    }
 }
 
 impl RequestMaker for Request<'_> {

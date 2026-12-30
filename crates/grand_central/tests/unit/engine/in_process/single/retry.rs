@@ -518,3 +518,175 @@ fn decide_under_with_stalls_separates_round_robin_cursors() {
     assert_eq!(seen_a, BTreeSet::from([1, 2]));
     assert_eq!(seen_b, BTreeSet::from([8, 9]));
 }
+
+#[test]
+fn decide_under_multi_kind_native_retries_reuse_cached_subset_keys() {
+    use std::cell::Cell;
+
+    use crate::{
+        engine::{
+            demands::Demands,
+            framework::{DRAWN_FALLBACK_SCANS, HARD_CANDIDATE_READS},
+            records::RECORDS_WRITTEN,
+        },
+        policies::round_robin::SET_KEY_READS,
+    };
+
+    let engine = preset("round_robin");
+    for size in [18usize, 66, 258] {
+        let list = pool(size);
+        let facts: Box<[FixedFacts]> = (0..size)
+            .map(|i| {
+                let mut fact = FixedFacts::default();
+                match i % 3 {
+                    0 => {
+                        fact.vision = true;
+                        fact.demands.support.native_realtime = true;
+                    }
+                    1 => {
+                        fact.vision = false;
+                        fact.demands.support.native_realtime = true;
+                    }
+                    _ => {}
+                }
+                fact
+            })
+            .collect();
+        let members = PublishedList::stating(Arc::clone(&list), facts);
+        let tried = [worker_id(list[0].as_ref())];
+        let run_once = || {
+            let mut req = request();
+            req.facts.attempt = 1;
+            req.facts.tried = &tried;
+            req.constraints.demands = Demands {
+                native_realtime: true,
+                ..Demands::default()
+            };
+            let asks = Asks::of(req, Some(&members));
+            let decided = engine
+                .decide_under(GatewayId::LOCAL, &asks, Instant::now())
+                .expect("decides");
+            decided
+                .whole()
+                .expect("whole")
+                .0
+                .decision
+                .pick()
+                .expect("pick")
+                .targets
+                .first()
+                .expect("target")
+                .position
+        };
+        // First retry populates the multi-kind cut cache; subsequent retries stay O(1).
+        let _ = run_once();
+        SET_KEY_READS.with(|r| r.set(0));
+        HARD_CANDIDATE_READS.with(|r| r.set(0));
+        RECORDS_WRITTEN.with(|w| w.set(0));
+        DRAWN_FALLBACK_SCANS.with(|s| s.set(0));
+        let picked = run_once();
+        assert_ne!(picked, 0);
+        assert_ne!(picked % 3, 2);
+        assert_eq!(SET_KEY_READS.with(Cell::get), 0, "size={size}");
+        assert!(HARD_CANDIDATE_READS.with(Cell::get) <= 10, "size={size}");
+        assert!(RECORDS_WRITTEN.with(Cell::get) <= 4, "size={size}");
+        assert_eq!(DRAWN_FALLBACK_SCANS.with(Cell::get), 0, "size={size}");
+    }
+}
+
+#[test]
+fn decide_under_stalled_mask_stays_o1_as_vetoed_fleet_grows() {
+    use std::cell::Cell;
+
+    use crate::engine::{
+        demands::Demands,
+        framework::{DRAWN_FALLBACK_SCANS, HARD_CANDIDATE_READS},
+        records::{StalledMask, RECORDS_WRITTEN},
+    };
+
+    struct MaskedAsks<'a> {
+        request: Request<'a>,
+        members: &'a PublishedList,
+        mask: &'a StalledMask,
+    }
+
+    impl RequestMaker for MaskedAsks<'_> {
+        fn model(&self) -> &str {
+            self.request.facts.model
+        }
+
+        fn make<'w>(&'w self, _: &'w AppliedSpec) -> Request<'w> {
+            self.request
+        }
+
+        fn stalled_mask(&self) -> Option<&StalledMask> {
+            Some(self.mask)
+        }
+    }
+
+    impl LendsLists for MaskedAsks<'_> {
+        fn workers(&self) -> WorkerLists<'_> {
+            WorkerLists::Single(self.members.lent())
+        }
+    }
+
+    let engine = preset("round_robin");
+    let mut masked_reads = Vec::new();
+    for size in [16usize, 64, 256] {
+        let list = pool(size);
+        let mut fact = FixedFacts::default();
+        fact.demands.support.native_realtime = true;
+        let members =
+            PublishedList::stating(Arc::clone(&list), vec![fact; list.len()].into_boxed_slice());
+        // Half the fleet is stalled (every odd index).
+        let stalled: Vec<u32> = (1..size as u32).step_by(2).collect();
+        let mask = engine
+            .stalled_mask(members.lent(), &stalled)
+            .expect("stalled mask builds");
+        let tried = [worker_id(list[0].as_ref())];
+        HARD_CANDIDATE_READS.with(|r| r.set(0));
+        RECORDS_WRITTEN.with(|w| w.set(0));
+        DRAWN_FALLBACK_SCANS.with(|s| s.set(0));
+        let mut req = request();
+        req.facts.attempt = 1;
+        req.facts.tried = &tried;
+        req.constraints.stalled = mask.stalled();
+        req.constraints.demands = Demands {
+            native_realtime: true,
+            ..Demands::default()
+        };
+        let asks = MaskedAsks {
+            request: req,
+            members: &members,
+            mask: &mask,
+        };
+        let decided = engine
+            .decide_under(GatewayId::LOCAL, &asks, Instant::now())
+            .expect("decides");
+        let picked = decided
+            .whole()
+            .expect("whole")
+            .0
+            .decision
+            .pick()
+            .expect("pick")
+            .targets
+            .first()
+            .expect("target")
+            .position;
+        assert_ne!(picked, 0);
+        assert_eq!(picked % 2, 0, "must avoid odd stalled workers");
+        let cand_reads = HARD_CANDIDATE_READS.with(Cell::get);
+        masked_reads.push(cand_reads);
+        assert!(
+            cand_reads <= 14,
+            "size={size} read {cand_reads} candidates (expected O(1) with StalledMask)"
+        );
+        assert!(RECORDS_WRITTEN.with(Cell::get) <= 8, "size={size}");
+        assert_eq!(DRAWN_FALLBACK_SCANS.with(Cell::get), 0, "size={size}");
+    }
+    assert!(
+        masked_reads[1] <= masked_reads[0] && masked_reads[2] <= masked_reads[0],
+        "candidate reads must not grow from size=16 to size=256: {masked_reads:?}"
+    );
+}

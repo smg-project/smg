@@ -154,8 +154,7 @@ fn stalled_digest_caches_multi_rank_index_skips_exact_only_and_expires() {
                 HardExclusions {
                     places: excl_places,
                     engines: excl_engines,
-                    stalled_digest: None,
-                    written_stalled: false,
+                    ..HardExclusions::default()
                 },
             );
             assert_eq!(got, want);

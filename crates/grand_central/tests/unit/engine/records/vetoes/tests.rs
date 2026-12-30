@@ -449,9 +449,7 @@ fn hard_retry_written_vetoes_isolate_stalled_and_share_held_for_canary_and_shado
     let check_sequence = |label: &str, mut run: Box<dyn FnMut(&Constraints<'_>) -> u32>| {
         let hard = HardExclusions {
             places: &[0],
-            engines: &[],
-            stalled_digest: None,
-            written_stalled: false,
+            ..HardExclusions::default()
         };
         let stalled_a: Vec<u32> = (1..16).filter(|p| !matches!(p, 1 | 5)).collect();
         let stalled_b: Vec<u32> = (1..16).filter(|p| !matches!(p, 7 | 11)).collect();
@@ -606,9 +604,7 @@ fn hard_retry_written_vetoes_isolate_stalled_and_share_held_for_canary_and_shado
     let nt_engine = nt_spec.engine();
     let hard = HardExclusions {
         places: &[0],
-        engines: &[],
-        stalled_digest: None,
-        written_stalled: false,
+        ..HardExclusions::default()
     };
     let stalled_a: Vec<u32> = (1..16).filter(|p| !matches!(p, 1 | 5)).collect();
     let stalled_b: Vec<u32> = (1..16).filter(|p| !matches!(p, 7 | 11)).collect();

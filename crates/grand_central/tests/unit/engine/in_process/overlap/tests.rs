@@ -1485,15 +1485,11 @@ fn deepest_ignores_hard_excluded_holders_in_named_and_column_feeds() {
     for hard in [
         HardExclusions {
             places: &[0],
-            engines: &[],
-            stalled_digest: None,
-            written_stalled: false,
+            ..HardExclusions::default()
         },
         HardExclusions {
-            places: &[],
             engines: &[10],
-            stalled_digest: None,
-            written_stalled: false,
+            ..HardExclusions::default()
         },
     ] {
         let excl = Some((&hard, fixed.as_slice()));
@@ -1564,10 +1560,8 @@ fn deepest_ignores_hard_excluded_holders_in_named_and_column_feeds() {
     sparse[0].overlap_blocks = 256;
     sparse[1].overlap_blocks = 64;
     let hard = HardExclusions {
-        places: &[],
         engines: &[10],
-        stalled_digest: None,
-        written_stalled: false,
+        ..HardExclusions::default()
     };
     assert_eq!(
         deepest(

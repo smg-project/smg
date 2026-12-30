@@ -612,12 +612,14 @@ fn a_pick_of_two_writes_the_records_of_the_two_workers_it_draws() {
         HardExclusions {
             places: &excl_places,
             engines: &[],
+            places_key: None,
             stalled_digest: None,
             written_stalled: false,
         },
         HardExclusions {
             places: &[],
             engines: &excl_engines,
+            places_key: None,
             stalled_digest: None,
             written_stalled: false,
         },
@@ -1987,6 +1989,7 @@ fn scoped_plugin_sees_fresh_excluded_row_on_consecutive_decision() {
     let hard = HardExclusions {
         places: &[0],
         engines: &[],
+        places_key: None,
         stalled_digest: None,
         written_stalled: false,
     };
@@ -2115,6 +2118,7 @@ fn power_of_two_hard_exclusion_exhaustion_reads_sole_survivor_once() {
     let hard = HardExclusions {
         places: &excluded,
         engines: &[],
+        places_key: None,
         stalled_digest: None,
         written_stalled: false,
     };
@@ -2246,6 +2250,7 @@ fn round_robin_hard_exclusion_preserves_pool_turn_and_bounds_reads() {
                         HardExclusions {
                             places: &[],
                             engines: &engine_id,
+                            places_key: None,
                             stalled_digest: None,
                             written_stalled: false,
                         }
@@ -2253,6 +2258,7 @@ fn round_robin_hard_exclusion_preserves_pool_turn_and_bounds_reads() {
                         HardExclusions {
                             places: &[0],
                             engines: &[],
+                            places_key: None,
                             stalled_digest: None,
                             written_stalled: false,
                         }
@@ -2366,6 +2372,7 @@ fn round_robin_hard_exclusion_wraparound_shares_one_cursor() {
                     HardExclusions {
                         places: &[],
                         engines: &engines,
+                        places_key: None,
                         stalled_digest: None,
                         written_stalled: false,
                     }
@@ -2373,6 +2380,7 @@ fn round_robin_hard_exclusion_wraparound_shares_one_cursor() {
                     HardExclusions {
                         places: &places,
                         engines: &[],
+                        places_key: None,
                         stalled_digest: None,
                         written_stalled: false,
                     }
@@ -2534,6 +2542,7 @@ fn custom_turn_taking_picker_keeps_whole_pass_under_hard_exclusions() {
     let hard = HardExclusions {
         places: &[15],
         engines: &[],
+        places_key: None,
         stalled_digest: None,
         written_stalled: false,
     };
@@ -2622,6 +2631,7 @@ fn round_robin_hard_exclusion_soft_filter_fallback_visits_every_survivor() {
         let hard = HardExclusions {
             places: &[0, 1],
             engines: &[],
+            places_key: None,
             stalled_digest: None,
             written_stalled: false,
         };
@@ -2668,6 +2678,7 @@ fn round_robin_hard_exclusion_separates_gateway_veto_sets() {
     let hard = HardExclusions {
         places: &[0],
         engines: &[],
+        places_key: None,
         stalled_digest: None,
         written_stalled: false,
     };
@@ -2785,6 +2796,7 @@ fn round_robin_hard_exclusion_shares_cursor_across_keep_from_variants() {
     let hard = HardExclusions {
         places: &[0],
         engines: &[],
+        places_key: None,
         stalled_digest: None,
         written_stalled: false,
     };
@@ -2855,6 +2867,7 @@ bindings:
     let hard = HardExclusions {
         places: &[0],
         engines: &[],
+        places_key: None,
         stalled_digest: None,
         written_stalled: false,
     };
@@ -2948,6 +2961,7 @@ bindings:
     let hard = HardExclusions {
         places: &[0],
         engines: &[],
+        places_key: None,
         stalled_digest: None,
         written_stalled: false,
     };
@@ -2991,6 +3005,7 @@ fn hard_retry_turn_key_ignores_unrelated_pool_builds_and_separates_equal_sized_l
     let hard = HardExclusions {
         places: &[0],
         engines: &[],
+        places_key: None,
         stalled_digest: None,
         written_stalled: false,
     };
@@ -3068,66 +3083,41 @@ fn hard_excluded_retries_stay_o1_as_fleet_grows_for_whole_and_mixed_places() {
             let workers = fleet(size);
             let pool = PoolRecords::new(&workers, &spec, &clock);
             let live = Live::at(spec.engine(), &clock, Instant::now(), None, None);
-            let even_places: Vec<u32> = (0..size as u32).step_by(2).collect();
-            let even_published = pool.publish_places(&even_places);
             let hard = HardExclusions {
                 places: &[0],
-                engines: &[],
-                stalled_digest: None,
-                written_stalled: false,
+                ..HardExclusions::default()
             };
-            for places in [None, Some(even_published.as_slice())] {
-                let cx = Constraints {
-                    places,
-                    hard_excluded: Some(&hard),
-                    ..Constraints::default()
-                };
-                let mut f = single();
-                f.seed = 42;
-                f.now_micros = live.now_micros();
-                RECORDS_WRITTEN.with(|w| w.set(0));
-                DRAWN_FALLBACK_SCANS.with(|s| s.set(0));
-                SET_KEY_READS.with(|r| r.set(0));
-                HARD_CANDIDATE_READS.with(|r| r.set(0));
-                let picked = decide(spec.engine(), &pool, &workers, &live, &mut f, &cx)
-                    .pick()
-                    .expect("pick")
-                    .targets
-                    .first()
-                    .expect("t")
-                    .position;
-                assert_ne!(picked, 0, "{preset_name} size={size} must exclude row 0");
-                if let Some(p) = places {
-                    assert!(
-                        p.binary_search(&picked).is_ok(),
-                        "{preset_name} size={size} picked {picked} outside cx.places"
-                    );
-                }
-                let reads = RECORDS_WRITTEN.with(Cell::get);
-                assert!(
-                    reads <= max_reads,
-                    "{preset_name} size={size} places={} read {reads} workers (limit {max_reads})",
-                    places.is_some()
-                );
-                assert_eq!(
-                    SET_KEY_READS.with(Cell::get),
-                    0,
-                    "{preset_name} size={size} places={} must reuse published subset key",
-                    places.is_some()
-                );
-                let cand_reads = HARD_CANDIDATE_READS.with(Cell::get);
-                assert!(
-                    cand_reads <= max_cand_reads,
-                    "{preset_name} size={size} places={} inspected {cand_reads} candidates (limit {max_cand_reads})",
-                    places.is_some()
-                );
-                assert_eq!(
-                    DRAWN_FALLBACK_SCANS.with(Cell::get),
-                    0,
-                    "{preset_name} size={size} places={} must not trigger fallback scan",
-                    places.is_some()
-                );
-            }
+            let cx = Constraints {
+                hard_excluded: Some(&hard),
+                ..Constraints::default()
+            };
+            let mut f = single();
+            f.seed = 42;
+            f.now_micros = live.now_micros();
+            RECORDS_WRITTEN.with(|w| w.set(0));
+            DRAWN_FALLBACK_SCANS.with(|s| s.set(0));
+            SET_KEY_READS.with(|r| r.set(0));
+            HARD_CANDIDATE_READS.with(|r| r.set(0));
+            let picked = decide(spec.engine(), &pool, &workers, &live, &mut f, &cx)
+                .pick()
+                .expect("pick")
+                .targets
+                .first()
+                .expect("t")
+                .position;
+            assert_ne!(picked, 0, "{preset_name} size={size} must exclude row 0");
+            let reads = RECORDS_WRITTEN.with(Cell::get);
+            assert!(
+                reads <= max_reads,
+                "{preset_name} size={size} read {reads} workers (limit {max_reads})"
+            );
+            assert_eq!(SET_KEY_READS.with(Cell::get), 0);
+            let cand_reads = HARD_CANDIDATE_READS.with(Cell::get);
+            assert!(
+                cand_reads <= max_cand_reads,
+                "{preset_name} size={size} inspected {cand_reads} candidates (limit {max_cand_reads})"
+            );
+            assert_eq!(DRAWN_FALLBACK_SCANS.with(Cell::get), 0);
         }
     }
 
@@ -3159,19 +3149,17 @@ fn hard_excluded_retries_stay_o1_as_fleet_grows_for_whole_and_mixed_places() {
         });
         let live = Live::at(spec.engine(), &clock, Instant::now(), None, None);
         // Prime the multi-kind cut once per membership, then assert warm retries stay O(1).
-        let (_, primed) = pool.held_to(rt_demand);
+        let (_, primed) = pool.held_to_cached(rt_demand);
         let _ = primed;
         let hard = HardExclusions {
             places: &[0],
-            engines: &[],
-            stalled_digest: None,
-            written_stalled: false,
+            ..HardExclusions::default()
         };
         SET_KEY_READS.with(|r| r.set(0));
         HARD_CANDIDATE_READS.with(|r| r.set(0));
         RECORDS_WRITTEN.with(|w| w.set(0));
         DRAWN_FALLBACK_SCANS.with(|s| s.set(0));
-        let (_, cut) = pool.held_to(rt_demand);
+        let (_, cut) = pool.held_to_cached(rt_demand);
         let cut = cut.expect("two kinds satisfy native_realtime");
         let cx = Constraints {
             places: Some(&cut),
@@ -3191,6 +3179,213 @@ fn hard_excluded_retries_stay_o1_as_fleet_grows_for_whole_and_mixed_places() {
         assert_ne!(picked % 3, 2);
         assert_eq!(SET_KEY_READS.with(Cell::get), 0);
         assert!(HARD_CANDIDATE_READS.with(Cell::get) <= 10);
+        assert!(RECORDS_WRITTEN.with(Cell::get) <= 4);
+        assert_eq!(DRAWN_FALLBACK_SCANS.with(Cell::get), 0);
+    }
+}
+
+#[test]
+fn hard_retry_projected_key_framing_does_not_collide_singleton_vs_off_projection_dp() {
+    use std::collections::BTreeSet;
+
+    use crate::engine::view::HardExclusions;
+
+    let (spec, clock) = (applied("round_robin"), DecisionClock::new());
+    let mk = |url: &str| -> Arc<dyn Worker> {
+        let w: Arc<dyn Worker> = Arc::new(
+            smg_worker::test_support::BasicWorkerBuilder::new(url)
+                .worker_type(WorkerType::Regular)
+                .build(),
+        );
+        w.set_status(WorkerStatus::Ready);
+        w
+    };
+    let (a, b, c, d) = (
+        mk("http://frame-a:8000"),
+        mk("http://frame-b:8000"),
+        mk("http://frame-c:8000"),
+        mk("http://frame-d:8000"),
+    );
+
+    // Pool 1: singleton workers `[A, B, C, D, pad...]`, projection `[0, 1, 2, 3]`,
+    // excludes exact slot 0 (`A`) and engine 2 (`C`) -> survivors `{B, D}`.
+    let mut pool1_workers = vec![
+        Arc::clone(&a),
+        Arc::clone(&b),
+        Arc::clone(&c),
+        Arc::clone(&d),
+    ];
+    for i in 0..12 {
+        pool1_workers.push(mk(&format!("http://frame-p1-pad-{i}:8000")));
+    }
+    let pool1 = PoolRecords::new(&pool1_workers, &spec, &clock);
+
+    // Pool 2: same projected `[A, B, C, D]` plus an off-projection DP group so `engines` is
+    // non-empty; excludes exact slots 0, 1 (`A, B`) and engine 2 (`C`) -> survivor `{D}`.
+    let mut pool2_workers = vec![
+        Arc::clone(&a),
+        Arc::clone(&b),
+        Arc::clone(&c),
+        Arc::clone(&d),
+    ];
+    for rank in 0..4usize {
+        let w: Arc<dyn Worker> = Arc::new(
+            smg_worker::test_support::BasicWorkerBuilder::new("http://frame-p2-dp:8000")
+                .worker_type(WorkerType::Regular)
+                .dp_config(rank, 4)
+                .status(WorkerStatus::Ready)
+                .build(),
+        );
+        pool2_workers.push(w);
+    }
+    for i in 0..8 {
+        pool2_workers.push(mk(&format!("http://frame-p2-pad-{i}:8000")));
+    }
+    let pool2 = PoolRecords::new(&pool2_workers, &spec, &clock);
+    assert!(pool1.fixed()[2].engine == 2 && !pool1.has_ranks());
+    assert!(pool2.fixed()[2].engine == 2 && pool2.has_ranks());
+
+    let proj = [0u32, 1, 2, 3];
+    let hard1 = HardExclusions {
+        places: &[0],
+        engines: &[2],
+        ..HardExclusions::default()
+    };
+    let hard2 = HardExclusions {
+        places: &[0, 1],
+        engines: &[2],
+        ..HardExclusions::default()
+    };
+    let live = Live::at(spec.engine(), &clock, Instant::now(), None, None);
+    let mut seen1 = BTreeSet::new();
+    for _ in 0..6 {
+        let cx1 = Constraints {
+            places: Some(&proj),
+            hard_excluded: Some(&hard1),
+            ..Constraints::default()
+        };
+        let mut f1 = single();
+        f1.now_micros = live.now_micros();
+        let p1 = decide(spec.engine(), &pool1, &pool1_workers, &live, &mut f1, &cx1)
+            .pick()
+            .expect("pick 1")
+            .targets
+            .first()
+            .expect("t")
+            .position;
+        seen1.insert(p1);
+
+        let cx2 = Constraints {
+            places: Some(&proj),
+            hard_excluded: Some(&hard2),
+            ..Constraints::default()
+        };
+        let mut f2 = single();
+        f2.now_micros = live.now_micros();
+        let p2 = decide(spec.engine(), &pool2, &pool2_workers, &live, &mut f2, &cx2)
+            .pick()
+            .expect("pick 2")
+            .targets
+            .first()
+            .expect("t")
+            .position;
+        assert_eq!(p2, 3);
+    }
+    assert_eq!(
+        seen1,
+        BTreeSet::from([1, 3]),
+        "pool 1 must rotate across both B and D without colliding with pool 2"
+    );
+}
+
+#[test]
+fn hard_retry_projected_dp_engine_exclusion_stays_o1_as_dp_size_grows() {
+    use std::cell::Cell;
+
+    use crate::{
+        engine::{
+            demands::Demands,
+            framework::{DRAWN_FALLBACK_SCANS, HARD_CANDIDATE_READS},
+            view::{FixedFacts, HardExclusions},
+        },
+        policies::round_robin::SET_KEY_READS,
+    };
+
+    let (spec, clock) = (applied("round_robin"), DecisionClock::new());
+    let rt_demand = Demands {
+        native_realtime: true,
+        ..Demands::default()
+    };
+    for dp_size in [8usize, 64, 256] {
+        let mut workers: Vec<Arc<dyn Worker>> = Vec::new();
+        for group in 0..3usize {
+            let base = format!("http://dp-scale-{dp_size}-g{group}:8000");
+            for rank in 0..dp_size {
+                let w: Arc<dyn Worker> = Arc::new(
+                    smg_worker::test_support::BasicWorkerBuilder::new(base.clone())
+                        .worker_type(WorkerType::Regular)
+                        .dp_config(rank, dp_size)
+                        .status(WorkerStatus::Ready)
+                        .build(),
+                );
+                workers.push(w);
+            }
+        }
+        // Group 0 and Group 1 satisfy native_realtime (2 distinct kinds); Group 2 is off-projection.
+        let mut idx = 0usize;
+        let pool = PoolRecords::with_fixed_facts(&workers, &spec, &clock, |_| {
+            let group = idx / dp_size;
+            idx += 1;
+            let mut fact = FixedFacts::default();
+            match group {
+                0 => {
+                    fact.vision = true;
+                    fact.demands.support.native_realtime = true;
+                }
+                1 => {
+                    fact.vision = false;
+                    fact.demands.support.native_realtime = true;
+                }
+                _ => {}
+            }
+            fact
+        });
+        let (_, primed) = pool.held_to_cached(rt_demand);
+        let _ = primed;
+        let live = Live::at(spec.engine(), &clock, Instant::now(), None, None);
+        // Exclude the off-projection DP engine (group 2) AND verify O(1) candidate reads.
+        let off_engine = pool.fixed()[2 * dp_size].engine;
+        let hard = HardExclusions {
+            engines: &[off_engine],
+            ..HardExclusions::default()
+        };
+        SET_KEY_READS.with(|r| r.set(0));
+        HARD_CANDIDATE_READS.with(|r| r.set(0));
+        RECORDS_WRITTEN.with(|w| w.set(0));
+        DRAWN_FALLBACK_SCANS.with(|s| s.set(0));
+        let (_, cut) = pool.held_to_cached(rt_demand);
+        let cut = cut.expect("groups 0 and 1 satisfy native_realtime");
+        let cx = Constraints {
+            places: Some(&cut),
+            hard_excluded: Some(&hard),
+            ..Constraints::default()
+        };
+        let mut f = single();
+        f.now_micros = live.now_micros();
+        let picked = decide(spec.engine(), &pool, &workers, &live, &mut f, &cx)
+            .pick()
+            .expect("pick")
+            .targets
+            .first()
+            .expect("t")
+            .position;
+        assert!((picked as usize) < 2 * dp_size);
+        assert_eq!(SET_KEY_READS.with(Cell::get), 0);
+        assert!(
+            HARD_CANDIDATE_READS.with(Cell::get) <= 10,
+            "dp_size={dp_size} inspected {} candidates",
+            HARD_CANDIDATE_READS.with(Cell::get)
+        );
         assert!(RECORDS_WRITTEN.with(Cell::get) <= 4);
         assert_eq!(DRAWN_FALLBACK_SCANS.with(Cell::get), 0);
     }
@@ -3237,8 +3432,8 @@ fn hard_retry_projected_exclusions_do_not_collide_across_reindexed_pools() {
     }
     let pool_a = PoolRecords::new(&pool_a_workers, &spec, &clock);
     let pool_b = PoolRecords::new(&pool_b_workers, &spec, &clock);
-    let places_a = pool_a.publish_places(&[1, 2, 3]);
-    let places_b = pool_b.publish_places(&[0, 1, 2]);
+    let places_a = [1u32, 2, 3];
+    let places_b = [0u32, 1, 2];
     let live = Live::at(spec.engine(), &clock, Instant::now(), None, None);
 
     // Same projected membership `[A, B, C]` and same absolute index `1` exclude `A` vs `B`.
@@ -3247,6 +3442,7 @@ fn hard_retry_projected_exclusions_do_not_collide_across_reindexed_pools() {
             HardExclusions {
                 places: &[],
                 engines: &[1],
+                places_key: None,
                 stalled_digest: None,
                 written_stalled: false,
             }
@@ -3254,6 +3450,7 @@ fn hard_retry_projected_exclusions_do_not_collide_across_reindexed_pools() {
             HardExclusions {
                 places: &[1],
                 engines: &[],
+                places_key: None,
                 stalled_digest: None,
                 written_stalled: false,
             }
@@ -3332,10 +3529,11 @@ fn hard_retry_small_subset_power_of_two_draws_uniformly() {
     let workers = fleet(16);
     let pool = PoolRecords::new(&workers, &spec, &clock);
     let live = Live::at(spec.engine(), &clock, Instant::now(), None, None);
-    let subset = pool.publish_places(&[0, 1, 2, 3, 4, 5]);
+    let subset = [0u32, 1, 2, 3, 4, 5];
     let hard = HardExclusions {
         places: &[0, 2],
         engines: &[],
+        places_key: None,
         stalled_digest: None,
         written_stalled: false,
     };
@@ -3387,6 +3585,7 @@ fn hard_retry_stale_out_of_bounds_place_does_not_panic() {
         let hard = HardExclusions {
             places: &[1],
             engines: &[],
+            places_key: None,
             stalled_digest: None,
             written_stalled: false,
         };

@@ -193,8 +193,8 @@ pub(crate) fn all() -> Vec<Probe> {
         probe!("zone-capacity", before [], ZoneCapacity { zone, healthy, total } host [], &zone),
         probe!("pool", before [], PoolFacts {
             pool_size, membership_epoch, ring_epoch, regime, generation, zones, reach,
-            reported, engines, word, places, whole_key, places_key,
-        } host [reach, reported, engines, word, places, whole_key, places_key], &pool),
+            reported, engines, word, places, whole_key, places_key, engines_key,
+        } host [reach, reported, engines, word, places, whole_key, places_key, engines_key], &pool),
         // The lease's session crosses as `session-key`, the name both contracts still spell and a
         // gateway's client reads.
         probe!("lease", before [], Lease {

@@ -307,8 +307,13 @@ impl PoolRecords {
             _ => buffers.write_whole(self, workers, live),
         };
         if pool_facts.places_key.is_none() {
-            pool_facts.places_key = cx.places.and_then(|p| self.key_at(p));
+            pool_facts.places_key = cx.places.and_then(|p| {
+                cx.hard_excluded
+                    .and_then(|hard| hard.key_for(p))
+                    .or_else(|| self.hard_places_key(p))
+            });
         }
+        pool_facts.engines_key = Some(self.engines_key());
         self.pass::<ASKED, true>(engine, facts, &pool_facts, rows, cx, scratch)
     }
 
@@ -491,7 +496,11 @@ fn decide_as<const ASKED: bool, const RETRY: bool, const AGAIN: bool>(
     // own copy of it, one more write a decision.
     let decide = move |buffers: &mut Buffers| {
         let (rows, scratch) = buffers.ready::<true>(live);
-        let unsaid = pool.facts_for(live, false, cx.places);
+        let unsaid = if cx.has_hard_exclusions() {
+            pool.facts_hard(live, false, cx)
+        } else {
+            pool.facts(live, false)
+        };
         // Under the draw floor, a draw is asked only where no filter refuses a row (else its pick
         // may differ from the pass's), of no session key and no list with ranks.
         let drawn = if RETRY {
@@ -590,7 +599,11 @@ fn by_canary_as<const VETOED: bool>(
     with_buffers(move |buffers: &mut Buffers| {
         let (rows, scratch) = buffers.ready::<false>(live);
         if !VETOED && pool.len() >= DRAW_FROM {
-            let unsaid = pool.facts_for(live, false, cx.places);
+            let unsaid = if cx.has_hard_exclusions() {
+                pool.facts_hard(live, false, cx)
+            } else {
+                pool.facts(live, false)
+            };
             if let Some((drawn, unnamed)) =
                 engine.drawn_for_canary_with(facts, &unsaid, pool.len(), cx.has_hard_exclusions())
             {
@@ -695,8 +708,13 @@ fn by_canary_hard<const VETOED: bool>(
         _ => buffers.write_whole(pool, workers, live),
     };
     if pool_facts.places_key.is_none() {
-        pool_facts.places_key = cx.places.and_then(|p| pool.key_at(p));
+        pool_facts.places_key = cx.places.and_then(|p| {
+            cx.hard_excluded
+                .and_then(|hard| hard.key_for(p))
+                .or_else(|| pool.hard_places_key(p))
+        });
     }
+    pool_facts.engines_key = Some(pool.engines_key());
     if engine.turns_a_set() {
         pool.say_whole(rows, scratch);
     }

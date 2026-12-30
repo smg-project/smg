@@ -46,8 +46,9 @@ use super::{
     demands::{DemandFacts, Demands, LeastStated, UnmetDemand},
     framework::{Engine, Scratch},
     view::{
-        Candidate, DecodeKv, Engines, FixedFacts, Health, LoadRow, OverloadRegime, Phase,
-        PoolFacts, Role, WireModes, WorkerId, LOAD_REPORT_CLOCK_HISTORY_MS,
+        contains_sorted_u32, Candidate, Constraints, DecodeKv, Engines, FixedFacts, Health,
+        LoadRow, MaskDigest, OverloadRegime, Phase, PoolFacts, Role, WireModes, WorkerId,
+        LOAD_REPORT_CLOCK_HISTORY_MS,
     },
 };
 use crate::{
@@ -774,25 +775,67 @@ fn cuts_of(fixed: &[Candidate], masks: Vec<u64>) -> Box<[Cut]> {
 
 type Held = Guard<Option<Arc<Reported>>>;
 
-const MAX_PUBLISHED_PLACES: usize = 64;
-
-/// Ordered subset of a [`PoolRecords`] list whose rotation identity was published once and can be
-/// reused in O(1) across retries without rescanning candidates.
+/// Precomputed identity of a gateway's standing veto mask (`Constraints::stalled`) for one
+/// worker-list snapshot, letting hard-excluded retries adjust the mask digest in O(k).
 #[derive(Clone, Debug)]
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "constructed for published subset identities")
-)]
-pub(crate) struct PublishedPlaces(Arc<[u32]>);
+pub struct StalledMask {
+    serial: NonZeroU64,
+    stalled: Box<[u32]>,
+    total: MaskDigest,
+    by_engine: FxHashMap<u32, MaskDigest>,
+}
 
-impl PublishedPlaces {
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "borrowed by callers supplying published subsets")
-    )]
+impl StalledMask {
+    /// Sorted, deduplicated row positions covered by this mask; pass to `Constraints::stalled`.
     #[inline]
-    pub(crate) fn as_slice(&self) -> &[u32] {
-        &self.0
+    #[must_use]
+    pub fn stalled(&self) -> &[u32] {
+        &self.stalled
+    }
+
+    #[inline]
+    pub(crate) fn matches(&self, serial: NonZeroU64, stalled: &[u32]) -> bool {
+        self.serial == serial
+            && ptr::eq(self.stalled.as_ptr(), stalled.as_ptr())
+            && self.stalled.len() == stalled.len()
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn digest_excluding(
+        &self,
+        place_engines: &[u32],
+        excluded_places: &[u32],
+        excluded_engines: &[u32],
+    ) -> MaskDigest {
+        let mut digest = self.total;
+        let single_rank = place_engines.is_empty();
+        for &engine in excluded_engines {
+            if single_rank {
+                if self.stalled.binary_search(&engine).is_ok() {
+                    digest.sub(engine);
+                }
+            } else if let Some(&part) = self.by_engine.get(&engine) {
+                digest.sub_digest(part);
+            }
+        }
+        if !digest.is_empty() {
+            for &place in excluded_places {
+                let by_engine = if excluded_engines.is_empty() {
+                    false
+                } else if single_rank {
+                    contains_sorted_u32(excluded_engines, place)
+                } else {
+                    place_engines
+                        .get(place as usize)
+                        .is_some_and(|engine| contains_sorted_u32(excluded_engines, *engine))
+                };
+                if !by_engine && self.stalled.binary_search(&place).is_ok() {
+                    digest.sub(place);
+                }
+            }
+        }
+        digest
     }
 }
 
@@ -808,12 +851,12 @@ pub struct PoolRecords {
     kinds: Option<Kinds>,
     places: Places,
     carrying: Box<[Cut]>,
-    published_places: ArcSwapOption<Vec<(Arc<[u32]>, u64)>>,
-    publish_lock: Mutex<()>,
     engine_rows: Box<[u32]>,
-    engine_ends: Box<[u32]>,
     #[cfg(feature = "controller")]
+    engine_places: Box<[u32]>,
+    engine_ends: Box<[u32]>,
     place_engines: Box<[u32]>,
+    engines_key: u64,
     number: u32,
     generation: u64,
     signals: Arc<[SignalColumn]>,
@@ -914,10 +957,39 @@ impl PoolRecords {
         let places = Places::of(&ids);
         let (engine_rows, engine_ends) = engines_of(workers, &mut fixed);
         #[cfg(feature = "controller")]
+        let engine_places: Box<[u32]> = if engine_rows.is_empty() {
+            Box::default()
+        } else {
+            let mut by_pos = engine_rows.clone();
+            let mut start = 0usize;
+            for &end in &engine_ends {
+                let end = end as usize;
+                if let Some(slice) = by_pos.get_mut(start..end) {
+                    slice.sort_unstable();
+                }
+                start = end;
+            }
+            by_pos
+        };
         let place_engines: Box<[u32]> = if engine_rows.is_empty() {
             Box::default()
         } else {
             fixed.iter().map(|row| row.engine).collect()
+        };
+        let engines_key = {
+            use std::hash::Hasher;
+
+            let mut hasher = rustc_hash::FxHasher::default();
+            hasher.write_u64(0x656e_6769_6e65_736b);
+            hasher.write_usize(fixed.len());
+            hasher.write_usize(engine_ends.len());
+            for row in &fixed {
+                hasher.write_u32(row.position);
+                hasher.write_u32(row.engine);
+                hasher.write_u64(row.id.0);
+                hasher.write_u16(row.dp_rank);
+            }
+            hasher.finish()
         };
         let masks = spec.engine().label_masks();
         let carrying = if masks.is_empty() {
@@ -958,12 +1030,12 @@ impl PoolRecords {
             kinds,
             places,
             carrying,
-            published_places: ArcSwapOption::empty(),
-            publish_lock: Mutex::new(()),
             engine_rows,
-            engine_ends,
             #[cfg(feature = "controller")]
+            engine_places,
+            engine_ends,
             place_engines,
+            engines_key,
             number: number as u32,
             generation: spec.generation(),
             signals: if spec.needs().signal_cells {
@@ -1181,84 +1253,74 @@ impl PoolRecords {
         }
     }
 
-    /// Expands `hard.places` and `hard.engines` into sorted, deduplicated row positions within
-    /// `self.fixed.len()` without reading per-worker metadata.
-    #[cfg(feature = "in-process")]
-    pub(crate) fn expand_hard_excluded_places(
-        &self,
-        hard: super::view::HardExclusions<'_>,
-        out: &mut Vec<u32>,
-    ) {
-        out.clear();
+    /// Unique serial of this built list snapshot.
+    #[inline]
+    pub(crate) fn serial(&self) -> NonZeroU64 {
+        self.serial
+    }
+
+    /// Published engine-layout identity of this list snapshot for O(k) hard-retry keying.
+    #[inline]
+    pub(crate) fn engines_key(&self) -> u64 {
+        self.engines_key
+    }
+
+    /// Precomputes a snapshot-bound [`StalledMask`] for `stalled` positions in this list so
+    /// hard-excluded retries avoid linearly scanning vetoed candidates.
+    #[must_use]
+    pub fn stalled_mask(&self, stalled: &[u32]) -> StalledMask {
         let len = self.fixed.len();
-        out.extend(hard.places.iter().copied().filter(|&p| (p as usize) < len));
-        if !hard.engines.is_empty() {
-            if self.engine_rows.is_empty() {
-                out.extend(hard.engines.iter().copied().filter(|&e| (e as usize) < len));
-            } else {
-                let engines = Engines::new(self.number, &self.engine_rows, &self.engine_ends);
-                for &engine in hard.engines {
-                    out.extend(
-                        engines
-                            .rows(engine as usize)
-                            .iter()
-                            .copied()
-                            .filter(|&p| (p as usize) < len),
-                    );
+        let mut normalized: Vec<u32> = stalled
+            .iter()
+            .copied()
+            .filter(|&p| (p as usize) < len)
+            .collect();
+        if !normalized.is_sorted() {
+            normalized.sort_unstable();
+        }
+        normalized.dedup();
+        let mut total = MaskDigest::EMPTY;
+        let mut by_engine: FxHashMap<u32, MaskDigest> = FxHashMap::default();
+        let multi_rank = !self.place_engines.is_empty();
+        for &place in &normalized {
+            total.add(place);
+            if multi_rank {
+                if let Some(&engine) = self.place_engines.get(place as usize) {
+                    by_engine.entry(engine).or_default().add(place);
                 }
             }
         }
-        if out.len() > 1 {
-            out.sort_unstable();
-            out.dedup();
+        StalledMask {
+            serial: self.serial,
+            stalled: normalized.into(),
+            total,
+            by_engine,
         }
     }
 
-    /// Publishes an ascending subset of valid places with a cached rotation key for O(1) reuse.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "publishes arbitrary ordered subsets for O(1) retry keying"
-        )
-    )]
-    pub(crate) fn publish_places(&self, places: &[u32]) -> PublishedPlaces {
-        let valid_len = places.partition_point(|&p| (p as usize) < self.fixed.len());
-        let valid = &places[..valid_len];
-        if let Some(existing) = self.published_places.load().as_deref() {
-            if let Some((slice, _)) = existing.iter().find(|(slice, _)| slice.as_ref() == valid) {
-                return PublishedPlaces(Arc::clone(slice));
-            }
+    /// Counts positions belonging to `engine` that are `<= max_place` in O(log dp_size).
+    #[cfg(feature = "controller")]
+    #[inline]
+    pub(crate) fn count_engine_places_le(&self, engine: u32, max_place: u32) -> usize {
+        if self.engine_places.is_empty() {
+            usize::from((engine as usize) < self.fixed.len() && engine <= max_place)
+        } else {
+            let idx = engine as usize;
+            let start = idx
+                .checked_sub(1)
+                .and_then(|before| self.engine_ends.get(before).copied())
+                .unwrap_or(0) as usize;
+            let Some(&end) = self.engine_ends.get(idx) else {
+                return 0;
+            };
+            self.engine_places
+                .get(start..end as usize)
+                .map_or(0, |places| places.partition_point(|&p| p <= max_place))
         }
-        let _guard = self.publish_lock.lock();
-        let existing = self.published_places.load();
-        if let Some(entries) = existing.as_deref() {
-            if let Some((slice, _)) = entries.iter().find(|(slice, _)| slice.as_ref() == valid) {
-                return PublishedPlaces(Arc::clone(slice));
-            }
-            if entries.len() >= MAX_PUBLISHED_PLACES {
-                return PublishedPlaces(Arc::from(valid));
-            }
-        }
-        let key = RoundRobin::set_key(&self.fixed, valid);
-        let slice: Arc<[u32]> = Arc::from(valid);
-        let mut next = existing
-            .as_deref()
-            .map(|entries| {
-                entries
-                    .iter()
-                    .map(|(s, k)| (Arc::clone(s), *k))
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default();
-        next.push((Arc::clone(&slice), key));
-        self.published_places.store(Some(Arc::new(next)));
-        PublishedPlaces(slice)
     }
 
     /// Packed engine index per row in a multi-rank pool, or empty when every worker is single-rank
     /// (where each row's engine index equals its row position).
-    #[cfg(feature = "controller")]
     #[inline]
     pub(crate) fn place_engines(&self) -> &[u32] {
         &self.place_engines
@@ -1306,7 +1368,7 @@ impl PoolRecords {
             let places = (!kept.is_empty()).then_some(HeldPlaces::Own(kept));
             return (unmet, places);
         };
-        let (unmet, places) = kinds.held_to(demands, |cut| RoundRobin::set_key(&self.fixed, cut));
+        let (unmet, places) = kinds.held_to(demands);
         debug_assert!(
             self.rows_keep(demands, None, places.as_deref().unwrap_or_default(), unmet),
             "a list's kinds lend the places its rows keep, and answer as they do"
@@ -1314,8 +1376,43 @@ impl PoolRecords {
         (unmet, places)
     }
 
+    /// Like [`Self::held_to`], caching multi-kind cuts and keys for hard-excluded retries.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn held_to_cached(
+        &self,
+        demands: Demands,
+    ) -> (Option<UnmetDemand>, Option<HeldPlaces<'_>>) {
+        let Some(kinds) = &self.kinds else {
+            let mut kept = Vec::with_capacity(self.fixed.len());
+            let unmet = self.judged_by_row(demands, None, &mut kept);
+            let places = (!kept.is_empty()).then_some(HeldPlaces::Own(kept));
+            return (unmet, places);
+        };
+        let (unmet, places) =
+            kinds.held_to_cached(demands, |cut| RoundRobin::set_key(&self.fixed, cut));
+        debug_assert!(
+            unmet.is_none()
+                || self.rows_keep(demands, None, places.as_deref().unwrap_or_default(), unmet),
+            "a list's kinds lend the places its rows keep, and answer as they do"
+        );
+        (unmet, places)
+    }
+
     #[inline]
     pub(crate) fn key_at(&self, places: &[u32]) -> Option<u64> {
+        let key = self.kinds.as_ref()?.key_at(places)?;
+        debug_assert_eq!(
+            key,
+            RoundRobin::set_key(&self.fixed, places),
+            "the key kept of a kind is the key of the set of its rows"
+        );
+        Some(key)
+    }
+
+    /// Cached rotation key lookup used only on hard-excluded retry paths.
+    #[inline]
+    pub(crate) fn hard_places_key(&self, places: &[u32]) -> Option<u64> {
         if places.is_empty() {
             return Some(RoundRobin::KEY_OF_NONE);
         }
@@ -1325,22 +1422,19 @@ impl PoolRecords {
         {
             return Some(self.whole_key);
         }
-        if let Some(key) = self.kinds.as_ref().and_then(|kinds| kinds.key_at(places)) {
+        if let Some(key) = self
+            .kinds
+            .as_ref()
+            .and_then(|kinds| kinds.hard_key_at(places))
+        {
             return Some(key);
         }
-        if let Some(cut) = self.carrying.iter().find(|cut| {
-            ptr::eq(cut.places.as_ptr(), places.as_ptr()) && cut.places.len() == places.len()
-        }) {
-            return Some(cut.key);
-        }
-        if let Some(published) = self.published_places.load().as_deref() {
-            if let Some((_, key)) = published.iter().find(|(slice, _)| {
-                ptr::eq(slice.as_ptr(), places.as_ptr()) && slice.len() == places.len()
-            }) {
-                return Some(*key);
-            }
-        }
-        None
+        self.carrying
+            .iter()
+            .find(|cut| {
+                ptr::eq(cut.places.as_ptr(), places.as_ptr()) && cut.places.len() == places.len()
+            })
+            .map(|cut| cut.key)
     }
 
     fn rows_keep(
@@ -1449,15 +1543,6 @@ impl PoolRecords {
     }
 
     pub(crate) fn facts<'a>(&'a self, live: &Live<'a>, reported: bool) -> PoolFacts<'a> {
-        self.facts_for(live, reported, None)
-    }
-
-    pub(crate) fn facts_for<'a>(
-        &'a self,
-        live: &Live<'a>,
-        reported: bool,
-        places: Option<&[u32]>,
-    ) -> PoolFacts<'a> {
         PoolFacts {
             pool_size: self.fixed.len() as u32,
             membership_epoch: live.clock.membership_epoch(),
@@ -1471,7 +1556,26 @@ impl PoolRecords {
             word: live.word,
             places: self.places.by_id(),
             whole_key: Some(self.whole_key),
-            places_key: places.and_then(|p| self.key_at(p)),
+            places_key: None,
+            engines_key: None,
+        }
+    }
+
+    pub(crate) fn facts_hard<'a>(
+        &'a self,
+        live: &Live<'a>,
+        reported: bool,
+        cx: &Constraints<'_>,
+    ) -> PoolFacts<'a> {
+        let places_key = cx.places.and_then(|p| {
+            cx.hard_excluded
+                .and_then(|hard| hard.key_for(p))
+                .or_else(|| self.hard_places_key(p))
+        });
+        PoolFacts {
+            places_key,
+            engines_key: Some(self.engines_key),
+            ..self.facts(live, reported)
         }
     }
 
@@ -1826,14 +1930,7 @@ impl PoolRecords {
             "the records are those of the list they are written from"
         );
         if places.len().saturating_mul(Self::HELD_PART) > workers.len() {
-            let (rows, facts) = self.write_over::<true, false>(workers, live, rows, stands);
-            return (
-                rows,
-                PoolFacts {
-                    places_key: self.key_at(places),
-                    ..facts
-                },
-            );
+            return self.write_over::<true, false>(workers, live, rows, stands);
         }
         let source = match live.loads {
             Some(loads) => self
@@ -1855,16 +1952,7 @@ impl PoolRecords {
             {
                 reported
             }
-            _ => {
-                let (rows, facts) = self.write_over::<true, false>(workers, live, rows, stands);
-                return (
-                    rows,
-                    PoolFacts {
-                        places_key: self.key_at(places),
-                        ..facts
-                    },
-                );
-            }
+            _ => return self.write_over::<true, false>(workers, live, rows, stands),
         };
         // Whether a place's report is stamped its age: asked once, ahead of
         // the places, and under a snapshot alone. Rows that stand under
@@ -1898,10 +1986,7 @@ impl PoolRecords {
                 }
             }
         }
-        (
-            rows.as_mut_slice(),
-            self.facts_for(live, reported, Some(places)),
-        )
+        (rows.as_mut_slice(), self.facts(live, reported))
     }
 
     /// The claim is never waited for: a decision that finds it taken converts nothing and writes

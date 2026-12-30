@@ -108,7 +108,15 @@ fn decide_as<const APART: bool, const FOUND: bool>(
                 );
             }
         }
-        let (rows, pool_facts, scratch) = buffers.write_whole(pool, workers, live);
+        let (rows, mut pool_facts, scratch) = buffers.write_whole(pool, workers, live);
+        if cx.has_hard_exclusions() {
+            pool_facts.places_key = cx.places.and_then(|p| {
+                cx.hard_excluded
+                    .and_then(|hard| hard.key_for(p))
+                    .or_else(|| pool.hard_places_key(p))
+            });
+            pool_facts.engines_key = Some(pool.engines_key());
+        }
         if engine.turns_a_set() {
             pool.say_whole(rows, scratch);
         }

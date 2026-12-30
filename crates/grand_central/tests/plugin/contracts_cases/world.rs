@@ -89,6 +89,7 @@ fn wit_mirrors() -> Vec<WitMirror> {
                 "places",
                 "whole_key",
                 "places_key",
+                "engines_key",
             ],
             before: &[],
             beside: &[],

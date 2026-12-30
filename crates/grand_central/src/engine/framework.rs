@@ -4603,7 +4603,7 @@ thread_local! {
 }
 
 #[inline(always)]
-fn count_hard_candidate_read() {
+pub(crate) fn count_hard_candidate_read() {
     #[cfg(test)]
     HARD_CANDIDATE_READS.with(|reads| reads.set(reads.get().saturating_add(1)));
 }
@@ -4638,8 +4638,11 @@ fn hard_retry_turn_key(
     key.write_u8(u8::from(turnless));
     key.write_u8(u8::from(cx.overload_lifted));
     if facts.model_fingerprint == ModelFingerprint::NONE {
+        key.write_u8(0);
+        key.write_usize(facts.model.len());
         key.write(facts.model.as_bytes());
     } else {
+        key.write_u8(1);
         key.write_u64(facts.model_fingerprint.get());
     }
     key.write_u8(facts.phase as u8);
@@ -4661,47 +4664,39 @@ fn hard_retry_turn_key(
     match projected {
         Some(places) => {
             key.write_u8(1);
-            let mut place_count = 0usize;
+            // Prefix-free encoding (`1 + slot` per element, `0` terminator) prevents framing collisions.
             for &place in hard.places {
                 if let Ok(slot) = places.binary_search(&place) {
+                    key.write_u8(1);
                     key.write_usize(slot);
-                    place_count += 1;
                 }
             }
-            key.write_usize(place_count);
-            let mut engine_count = 0usize;
-            if pool.engines.is_empty() {
-                key.write_u8(2);
+            key.write_u8(0);
+            if hard.engines.is_empty() {
+                key.write_u8(0);
+            } else if let Some(engines_key) = pool.engines_key {
+                key.write_u8(1);
+                key.write_u64(engines_key);
+                key.write_usize(hard.engines.len());
                 for &engine in hard.engines {
-                    let row = candidates.get(engine as usize);
-                    if row.is_some() {
-                        count_hard_candidate_read();
-                    }
-                    if row.is_some_and(|c| c.engine == engine) {
-                        if let Ok(slot) = places.binary_search(&engine) {
-                            key.write_u8(1);
-                            key.write_usize(slot);
-                            engine_count += 1;
-                        }
-                    } else {
-                        key.write_u8(2);
-                        key.write_u32(engine);
-                        key.write_u64(pool.whole_key.unwrap_or(pool.membership_epoch));
-                        engine_count += 1;
-                    }
+                    key.write_u32(engine);
                 }
             } else {
-                key.write_u8(1);
+                key.write_u8(2);
+                key.write_u64(pool.whole_key.unwrap_or(pool.membership_epoch));
+                key.write_usize(pool.engines.len());
+                key.write_usize(hard.engines.len());
                 for &engine in hard.engines {
-                    for &row in pool.engines.rows(engine as usize) {
-                        if let Ok(slot) = places.binary_search(&row) {
-                            key.write_usize(slot);
-                            engine_count += 1;
-                        }
-                    }
+                    key.write_u32(engine);
+                    let first = pool
+                        .engines
+                        .rows(engine as usize)
+                        .first()
+                        .copied()
+                        .unwrap_or(u32::MAX);
+                    key.write_u32(first);
                 }
             }
-            key.write_usize(engine_count);
         }
         None => {
             key.write_u8(0);
@@ -4716,17 +4711,22 @@ fn hard_retry_turn_key(
         }
     }
     let stalled = if !has_healthy || (cx.stalled.is_empty() && !hard.written_stalled) {
+        key.write_u8(0);
         MaskDigest::EMPTY
     } else if let Some(digest) = hard.stalled_digest {
         if projected.is_some() && digest != MaskDigest::EMPTY {
             // Precomputed digests fold absolute pool indices; bind them to the pool identity.
-            key.write_u8(3);
+            key.write_u8(2);
             key.write_u64(pool.whole_key.unwrap_or(pool.membership_epoch));
+        } else {
+            key.write_u8(1);
         }
         digest
     } else if let Some(places) = projected {
+        key.write_u8(3);
         MaskDigest::from_admitted_places(candidates, places, cx.stalled, *hard)
     } else {
+        key.write_u8(4);
         MaskDigest::from_admitted(candidates, cx.stalled, *hard)
     };
     key.write_u32(stalled.count);

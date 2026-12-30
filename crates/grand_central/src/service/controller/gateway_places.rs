@@ -4,7 +4,9 @@
 use std::{
     cmp::Reverse,
     collections::hash_map::Entry,
-    mem, ptr,
+    mem,
+    num::NonZeroU64,
+    ptr,
     sync::{Arc, Weak},
     time::Instant,
 };
@@ -13,7 +15,11 @@ use rustc_hash::FxHashMap;
 
 use super::wire::Checked;
 use crate::{
-    engine::view::{contains_sorted_u32, MaskDigest, WireModes, WorkerId},
+    engine::{
+        records::PoolRecords,
+        view::{contains_sorted_u32, MaskDigest, WireModes, WorkerId},
+    },
+    policies::round_robin::RoundRobin,
     service::protocol::frame_ranges::VETOES_MAX,
     store::{
         snapshot::{GatewayVetoes, Kept, PinnedRun, StandingVeto},
@@ -402,6 +408,15 @@ type Named = (GatewayId, usize);
 /// weak hold keep from reuse.
 type StalledIndexes = FxHashMap<Named, (usize, usize, StalledIndex)>;
 
+type PlacesKeyId = (NonZeroU64, GatewayId, u8);
+
+#[derive(Debug, Default)]
+struct PlacesKeys {
+    entries: FxHashMap<PlacesKeyId, u64>,
+    keys: Vec<PlacesKeyId>,
+    let_go: u64,
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct Joins {
     joins: FxHashMap<Named, Join>,
@@ -409,6 +424,7 @@ pub(crate) struct Joins {
     runs: FxHashMap<usize, Hold>,
     // Kept outside `Join` so `(Named, Join)` stays within its 48-byte memory bound.
     stalled_indexes: Option<Box<StalledIndexes>>,
+    places_keys: Option<Box<PlacesKeys>>,
     let_go: u64,
     vetoes: usize,
     most: Most,
@@ -448,11 +464,10 @@ impl StalledIndex {
         let mut by_engine: FxHashMap<u32, MaskDigest> = FxHashMap::default();
         let mut expiring = Vec::new();
         for (place, until) in kept.standing_with_end(now) {
-            if let Some(&engine) = place_engines.get(place as usize) {
-                total.add(place);
-                by_engine.entry(engine).or_default().add(place);
-                expiring.push((until, place, engine));
-            }
+            let engine = place_engines.get(place as usize).copied().unwrap_or(place);
+            total.add(place);
+            by_engine.entry(engine).or_default().add(place);
+            expiring.push((until, place, engine));
         }
         expiring.sort_unstable_by_key(|a| Reverse(a.0));
         Self {
@@ -593,6 +608,35 @@ impl Joins {
             || self.vetoes + comes + made.len() > most + goes
     }
 
+    /// Returns the cached `RoundRobin::set_key` for a narrowed gateway projection on this list
+    /// snapshot (`records.serial()`), computing it at most once per `(serial, gateway, wires)`.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn places_key(
+        &mut self,
+        records: &PoolRecords,
+        asking: Asking,
+        places: &[u32],
+    ) -> u64 {
+        let id = (
+            records.serial(),
+            asking.gateway,
+            asking.wires.map_or(u8::MAX, |w| w.bits()),
+        );
+        let cache = self.places_keys.get_or_insert_with(Box::default);
+        if let Some(&cached) = cache.entries.get(&id) {
+            return cached;
+        }
+        let computed = RoundRobin::set_key(records.fixed(), places);
+        if cache.entries.len() >= JOINS && !cache.keys.is_empty() {
+            let at = stride_pick(&mut cache.let_go, cache.keys.len());
+            cache.entries.remove(&cache.keys.swap_remove(at));
+        }
+        cache.keys.push(id);
+        cache.entries.insert(id, computed);
+        computed
+    }
+
     /// Digest of standing `stalled` rows admitted by `excluded_places`/`excluded_engines`,
     /// reading packed `place_engines` from the generation-scoped cached index once per join.
     #[cold]
@@ -636,12 +680,11 @@ impl Joins {
         }
         if !digest.is_empty() {
             for &place in excluded_places {
-                if let Some(&engine) = place_engines.get(place as usize) {
-                    if !contains_sorted_u32(excluded_engines, engine)
-                        && stalled.binary_search(&place).is_ok()
-                    {
-                        digest.sub(place);
-                    }
+                let engine = place_engines.get(place as usize).copied().unwrap_or(place);
+                if !contains_sorted_u32(excluded_engines, engine)
+                    && stalled.binary_search(&place).is_ok()
+                {
+                    digest.sub(place);
                 }
             }
         }

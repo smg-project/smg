@@ -41,8 +41,8 @@ use crate::{
         },
         records::PoolRecords,
         view::{
-            contains_sorted_u32, HardExclusions, Identity, MaskDigest, Phase, RequestFacts, Role,
-            Session, WorkerId,
+            contains_sorted_u32, HardExclusions, Identity, KeyedPlaces, MaskDigest, Phase,
+            RequestFacts, Role, Session, WorkerId,
         },
         EncodeLists, LentList, PairLists,
     },
@@ -446,6 +446,10 @@ fn decide_at(
                             resolve_native_exclusions(
                                 records,
                                 joins,
+                                asking,
+                                held.places.filter(|_| {
+                                    named_honored.is_none() && spec.engine().turns_a_set()
+                                }),
                                 now,
                                 held.stalled,
                                 stalled_digest,
@@ -849,12 +853,14 @@ fn taken_of_digest<'a, 'b>(
 #[cold]
 #[expect(
     clippy::too_many_arguments,
-    reason = "resolves compact tried place/engine ids and subtracts pre-accumulated engine digests"
+    reason = "resolves compact tried place/engine ids and cached projection/veto keys against the pool records"
 )]
 #[inline(never)]
 fn resolve_native_exclusions<'a>(
     records: &PoolRecords,
     joins: &mut Joins,
+    asking: Asking,
+    held_places: Option<&[u32]>,
     now: Instant,
     stalled: &[u32],
     stalled_digest: Option<StalledDigest>,
@@ -876,13 +882,19 @@ fn resolve_native_exclusions<'a>(
     if places.is_empty() && engines.is_empty() && tried.is_empty() && tried_engines.is_empty() {
         return None;
     }
+    let places_key = held_places.map(|slice| {
+        let key = records
+            .hard_places_key(slice)
+            .unwrap_or_else(|| joins.places_key(records, asking, slice));
+        KeyedPlaces::new(slice, key)
+    });
     let stalled_digest = stalled_digest.map(|tracked| {
         if stalled.is_empty() {
             return MaskDigest::EMPTY;
         }
         let place_engines = records.place_engines();
         let digest = match tracked {
-            StalledDigest::Cached(key) if !engines.is_empty() => joins
+            StalledDigest::Cached(key) => joins
                 .stalled_digest_excluding(key, place_engines, stalled, places, engines, now)
                 .unwrap_or_else(|| {
                     MaskDigest::from_admitted(
@@ -891,23 +903,12 @@ fn resolve_native_exclusions<'a>(
                         HardExclusions {
                             places,
                             engines,
+                            places_key: None,
                             stalled_digest: None,
                             written_stalled: false,
                         },
                     )
                 }),
-            StalledDigest::Cached(_) => {
-                let mut digest = MaskDigest::EMPTY;
-                for &place in stalled {
-                    digest.add(place);
-                }
-                for &place in places.iter() {
-                    if stalled.binary_search(&place).is_ok() {
-                        digest.sub(place);
-                    }
-                }
-                digest
-            }
             StalledDigest::Inline(mut digest) => {
                 let single_rank = place_engines.is_empty();
                 for &engine in engines.iter() {
@@ -940,14 +941,16 @@ fn resolve_native_exclusions<'a>(
                 digest
             }
         };
+        #[cfg(debug_assertions)]
         debug_assert_eq!(
             digest,
-            MaskDigest::from_admitted(
+            MaskDigest::from_admitted_unchecked(
                 records.fixed(),
                 stalled,
                 HardExclusions {
                     places,
                     engines,
+                    places_key: None,
                     stalled_digest: None,
                     written_stalled: false,
                 },
@@ -959,6 +962,7 @@ fn resolve_native_exclusions<'a>(
     Some(HardExclusions {
         places,
         engines,
+        places_key,
         stalled_digest,
         written_stalled: false,
     })
@@ -1060,30 +1064,24 @@ fn decide_named(
     } else {
         held.places
     };
-    let mut expanded = Vec::new();
-    let excluded: &[u32] = match hard_excluded {
-        Some(hard) if !hard.engines.is_empty() => {
-            records.expand_hard_excluded_places(*hard, &mut expanded);
-            &expanded
-        }
-        Some(hard) => hard.places,
-        None => &[],
-    };
     let reached = if records.stands() {
-        named_worker::reached_standing(workers.len(), counted, Some(number), held.stalled, excluded)
+        named_worker::reached_standing(records, counted, Some(number), held.stalled, hard_excluded)
     } else {
-        // Ascending slices run in lockstep with the list without touching per-worker fixed rows.
-        let upper_bound = counted.map_or(workers.len(), <[u32]>::len);
+        let hard = hard_excluded.copied().unwrap_or_default();
+        let has_hard = hard_excluded.is_some();
+        let place_engines = records.place_engines();
         let mut may = counted.map(|places| places.iter().copied().peekable());
         let mut stalls = held.stalled.iter().copied().peekable();
-        let mut skips = excluded.iter().copied().peekable();
-        named_worker::reached_bounded(workers, upper_bound, Some(number), |place, worker| {
+        named_worker::reached(workers, Some(number), |place, worker| {
             let taken = may
                 .as_mut()
                 .is_none_or(|may| may.next_if_eq(&place).is_some());
             let stalled = stalls.next_if_eq(&place).is_some();
-            let skipped = skips.next_if_eq(&place).is_some();
-            taken && !stalled && !skipped && worker.is_available()
+            let allowed = !has_hard || {
+                let eng = place_engines.get(place as usize).copied().unwrap_or(place);
+                hard.admits(place, eng)
+            };
+            taken && !stalled && allowed && worker.is_available()
         })
     };
     match reached {

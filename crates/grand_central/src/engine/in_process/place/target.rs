@@ -11,6 +11,7 @@ use super::{super::request::shown, admitted, hold_to_rule, Call, Made, PlaceRequ
 use crate::engine::{
     decision::{Decision, Shed},
     in_process::pair::shed_over,
+    records::PoolRecords,
 };
 use crate::{
     document::spec::AppliedSpec,
@@ -166,19 +167,8 @@ pub(crate) enum Reached {
 
 /// `None` is a text that is no number. `takes` is asked of each worker in turn as far as the worker
 /// the number reaches, and of none behind it.
-#[cfg(test)]
 pub(crate) fn reached(
     workers: &[Arc<dyn Worker>],
-    number: Option<u32>,
-    takes: impl FnMut(u32, &dyn Worker) -> bool,
-) -> Reached {
-    reached_bounded(workers, workers.len(), number, takes)
-}
-
-/// Like [`reached`], stopping after the first eligible worker whenever `number >= upper_bound`.
-pub(crate) fn reached_bounded(
-    workers: &[Arc<dyn Worker>],
-    upper_bound: usize,
     number: Option<u32>,
     mut takes: impl FnMut(u32, &dyn Worker) -> bool,
 ) -> Reached {
@@ -188,30 +178,25 @@ pub(crate) fn reached_bounded(
     let Some(first) = taking.next() else {
         return Reached::NoneToCount;
     };
-    let Some(number) = number else {
-        return Reached::NoWorker;
-    };
-    if (number as usize) >= upper_bound {
-        return Reached::NoWorker;
-    }
-    if number == 0 {
-        return Reached::Place(first);
-    }
-    taking
-        .nth((number - 1) as usize)
-        .map_or(Reached::NoWorker, Reached::Place)
+    let mut taking = iter::once(first).chain(taking);
+    let reached = number.and_then(|number| taking.nth(number as usize));
+    reached.map_or(Reached::NoWorker, Reached::Place)
 }
 
-/// Resolves a named ordinal in O((|stalled| + |excluded|) log |counted|) when every worker in the
-/// snapshot is available (`PoolRecords::stands()`), without touching per-worker metadata.
+/// Resolves a named ordinal without reading per-worker metadata when every worker in `records` is
+/// available (`PoolRecords::stands()`), using published per-engine rank indexes instead of
+/// expanding DP groups on the request path.
 #[cfg(feature = "controller")]
 pub(crate) fn reached_standing(
-    len: usize,
+    records: &PoolRecords,
     counted: Option<&[u32]>,
     number: Option<u32>,
     stalled: &[u32],
-    excluded: &[u32],
+    hard: Option<&HardExclusions<'_>>,
 ) -> Reached {
+    use crate::engine::view::contains_sorted_u32;
+
+    let len = records.len();
     let valid = counted.map(|places| {
         let end = places.partition_point(|&p| (p as usize) < len);
         &places[..end]
@@ -220,67 +205,177 @@ pub(crate) fn reached_standing(
     if total == 0 {
         return Reached::NoneToCount;
     }
-    let (mut si, mut ei) = (0usize, 0usize);
-    let mut last: Option<u32> = None;
-    let mut skipped = 0usize;
-    let mut target = number.map(u64::from);
-    while let Some(pos) = match (stalled.get(si).copied(), excluded.get(ei).copied()) {
-        (Some(s), Some(e)) if s < e => {
-            si += 1;
-            Some(s)
-        }
-        (Some(s), Some(e)) if e < s => {
-            ei += 1;
-            Some(e)
-        }
-        (Some(s), Some(_)) => {
-            si += 1;
-            ei += 1;
-            Some(s)
-        }
-        (Some(s), None) => {
-            si += 1;
-            Some(s)
-        }
-        (None, Some(e)) => {
-            ei += 1;
-            Some(e)
-        }
-        (None, None) => None,
-    } {
-        if (pos as usize) >= len {
-            break;
-        }
-        if last == Some(pos) {
-            continue;
-        }
-        last = Some(pos);
-        let slot = match valid {
-            Some(places) => match places.binary_search(&pos) {
-                Ok(slot) => slot as u64,
-                Err(_) => continue,
-            },
-            None => u64::from(pos),
+    let hard = hard.copied().unwrap_or_default();
+    let place_engines = records.place_engines();
+    let engine_of = |place: u32| place_engines.get(place as usize).copied().unwrap_or(place);
+
+    // Whole-pool binary search resolves any ordinal in O((|engines| log D + |places| + |stalled|) log N).
+    if valid.is_none() && stalled.len() <= 32 {
+        let excluded_le = |mid: u32| -> usize {
+            let mut count = 0usize;
+            let mut prev_e = None;
+            for &engine in hard.engines {
+                if prev_e == Some(engine) {
+                    continue;
+                }
+                prev_e = Some(engine);
+                count += records.count_engine_places_le(engine, mid);
+            }
+            let mut prev_p = None;
+            for &place in hard.places {
+                if place > mid || (place as usize) >= len {
+                    break;
+                }
+                if prev_p == Some(place) {
+                    continue;
+                }
+                prev_p = Some(place);
+                if hard.engines.is_empty() || !contains_sorted_u32(hard.engines, engine_of(place)) {
+                    count += 1;
+                }
+            }
+            let mut prev_s = None;
+            for &place in stalled {
+                if place > mid || (place as usize) >= len {
+                    break;
+                }
+                if prev_s == Some(place) {
+                    continue;
+                }
+                prev_s = Some(place);
+                if hard.admits(place, engine_of(place)) {
+                    count += 1;
+                }
+            }
+            count
         };
-        skipped += 1;
-        if let Some(t) = &mut target {
-            if slot <= *t {
-                *t += 1;
+        let eligible_total = len - excluded_le((len - 1) as u32);
+        if eligible_total == 0 {
+            return Reached::NoneToCount;
+        }
+        let Some(target) = number
+            .and_then(|n| (n as usize).checked_add(1))
+            .filter(|&t| t <= eligible_total)
+        else {
+            return Reached::NoWorker;
+        };
+        let (mut lo, mut hi) = (0usize, len - 1);
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if (mid + 1) - excluded_le(mid as u32) >= target {
+                hi = mid;
+            } else {
+                lo = mid + 1;
+            }
+        }
+        return Reached::Place(lo as u32);
+    }
+
+    if hard.engines.is_empty() {
+        let (mut si, mut ei) = (0usize, 0usize);
+        let mut last: Option<u32> = None;
+        let mut skipped = 0usize;
+        let mut target = number.map(u64::from);
+        while let Some(pos) = match (stalled.get(si).copied(), hard.places.get(ei).copied()) {
+            (Some(s), Some(e)) if s < e => {
+                si += 1;
+                Some(s)
+            }
+            (Some(s), Some(e)) if e < s => {
+                ei += 1;
+                Some(e)
+            }
+            (Some(s), Some(_)) => {
+                si += 1;
+                ei += 1;
+                Some(s)
+            }
+            (Some(s), None) => {
+                si += 1;
+                Some(s)
+            }
+            (None, Some(e)) => {
+                ei += 1;
+                Some(e)
+            }
+            (None, None) => None,
+        } {
+            if (pos as usize) >= len {
+                break;
+            }
+            if last == Some(pos) {
+                continue;
+            }
+            last = Some(pos);
+            let slot = match valid {
+                Some(places) => match places.binary_search(&pos) {
+                    Ok(slot) => slot as u64,
+                    Err(_) => continue,
+                },
+                None => u64::from(pos),
+            };
+            skipped += 1;
+            if let Some(t) = &mut target {
+                if slot <= *t {
+                    *t += 1;
+                }
+            }
+        }
+        if skipped >= total {
+            return Reached::NoneToCount;
+        }
+        return match target {
+            Some(t) if t < total as u64 => {
+                let place = match valid {
+                    Some(places) => places[t as usize],
+                    None => t as u32,
+                };
+                Reached::Place(place)
+            }
+            _ => Reached::NoWorker,
+        };
+    }
+
+    let mut stalls = stalled.iter().copied().peekable();
+    let mut seen = 0usize;
+    let out_of_range = number.is_none_or(|n| (n as usize) >= total);
+    let wanted = number.map(|n| n as usize);
+    let mut visit = |place: u32| -> Option<Reached> {
+        while stalls.peek().is_some_and(|&s| s < place) {
+            stalls.next();
+        }
+        if stalls.next_if_eq(&place).is_some() || !hard.admits(place, engine_of(place)) {
+            return None;
+        }
+        if seen == 0 && out_of_range {
+            return Some(Reached::NoWorker);
+        }
+        if wanted == Some(seen) {
+            return Some(Reached::Place(place));
+        }
+        seen += 1;
+        None
+    };
+    match valid {
+        Some(places) => {
+            for &place in places {
+                if let Some(found) = visit(place) {
+                    return found;
+                }
+            }
+        }
+        None => {
+            for place in 0..len as u32 {
+                if let Some(found) = visit(place) {
+                    return found;
+                }
             }
         }
     }
-    if skipped >= total {
-        return Reached::NoneToCount;
-    }
-    match target {
-        Some(t) if t < total as u64 => {
-            let place = match valid {
-                Some(places) => places[t as usize],
-                None => t as u32,
-            };
-            Reached::Place(place)
-        }
-        _ => Reached::NoWorker,
+    if seen == 0 {
+        Reached::NoneToCount
+    } else {
+        Reached::NoWorker
     }
 }
 
@@ -304,55 +399,50 @@ pub(super) fn single<'a>(
     let has_native_hard = request.demands.native_realtime
         && (!request.tried.is_empty() || !request.tried_engines.is_empty());
     let mut meeting = Vec::new();
-    let mut skip_places_buf = Vec::new();
-    let narrowed = if !request.demands.is_none() || has_native_hard {
+    let mut excluded_places = Vec::new();
+    let mut excluded_engines = Vec::new();
+    let (narrowed, place_engines): (bool, &[u32]) = if !request.demands.is_none() || has_native_hard
+    {
         engine
             .caught(|| {
                 let records = engine.members_of(list).records(spec, &engine.clock);
                 if has_native_hard {
-                    let mut excluded_places = Vec::new();
-                    let mut excluded_engines = Vec::new();
                     records.resolve_hard_exclusions(
                         request.tried.iter().copied(),
                         request.tried_engines.iter().copied(),
                         &mut excluded_places,
                         &mut excluded_engines,
                     );
-                    if !excluded_places.is_empty() || !excluded_engines.is_empty() {
-                        records.expand_hard_excluded_places(
-                            HardExclusions {
-                                places: &excluded_places,
-                                engines: &excluded_engines,
-                                stalled_digest: None,
-                                written_stalled: false,
-                            },
-                            &mut skip_places_buf,
-                        );
-                    }
                 }
-                if request.demands.is_none() || records.all_meet(request.demands) {
-                    Ok(false)
+                let narrowed = if request.demands.is_none() || records.all_meet(request.demands) {
+                    false
                 } else {
-                    Ok(records
+                    records
                         .meeting(request.demands, None, &mut meeting)
-                        .is_some())
-                }
+                        .is_some()
+                };
+                Ok((narrowed, records.place_engines()))
             })
             .map_err(Unplaced::Refused)?
     } else {
-        false
+        (false, &[])
     };
-    let upper_bound = if narrowed {
-        meeting.len()
-    } else {
-        list.workers.len()
+    let has_hard = !excluded_places.is_empty() || !excluded_engines.is_empty();
+    let hard = HardExclusions {
+        places: &excluded_places,
+        engines: &excluded_engines,
+        places_key: None,
+        stalled_digest: None,
+        written_stalled: false,
     };
     let mut meets = meeting.iter().copied().peekable();
-    let mut skip_places = skip_places_buf.iter().copied().peekable();
-    let place = match reached_bounded(&list.workers[..], upper_bound, named, |place, worker| {
+    let place = match reached(&list.workers[..], named, |place, worker| {
         let met = !narrowed || meets.next_if_eq(&place).is_some();
-        let skipped = skip_places.next_if_eq(&place).is_some();
-        met && !skipped && worker.is_available() && admitted(request, worker)
+        let allowed = !has_hard || {
+            let eng = place_engines.get(place as usize).copied().unwrap_or(place);
+            hard.admits(place, eng)
+        };
+        met && allowed && worker.is_available() && admitted(request, worker)
     }) {
         Reached::NoneToCount => {
             call.unkeyed = true;

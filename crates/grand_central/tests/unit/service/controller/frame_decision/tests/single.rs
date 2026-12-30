@@ -1686,3 +1686,126 @@ fn stale_tried_engines_at_attempt_zero_takes_no_round_robin_turn() {
         "departed or duplicate exact IDs must not split round-robin retry rotation"
     );
 }
+
+#[test]
+fn controller_narrowed_gateway_projection_reuses_cached_places_key_across_retries() {
+    use std::cell::Cell;
+
+    use smg_worker::realtime::{
+        NativeRealtimeCapabilities, RealtimeAudioEncoding, RealtimeAudioFormat, RealtimeOperation,
+        RealtimeSessionLimits, RealtimeTurnDetection, REALTIME_NATIVE_CAPABILITIES_LABEL,
+        REALTIME_PROTOCOL_VERSION,
+    };
+
+    use crate::{
+        engine::framework::{DRAWN_FALLBACK_SCANS, HARD_CANDIDATE_READS},
+        policies::round_robin::SET_KEY_READS,
+        store::Reachability,
+    };
+
+    let pcm16k = RealtimeAudioFormat {
+        encoding: RealtimeAudioEncoding::PcmS16le,
+        sample_rate_hz: 16_000,
+        channels: 1,
+    };
+    let encoded = NativeRealtimeCapabilities {
+        protocol_version: REALTIME_PROTOCOL_VERSION,
+        min_protocol_version: REALTIME_PROTOCOL_VERSION,
+        max_protocol_version: REALTIME_PROTOCOL_VERSION,
+        engine: "vllm".to_owned(),
+        model_id: BOOKED.to_owned(),
+        model_revision: String::new(),
+        operations: vec![RealtimeOperation::Transcription],
+        supported_input_formats: vec![pcm16k],
+        native_input_format: pcm16k,
+        supported_turn_detection: vec![RealtimeTurnDetection::Manual],
+        max_sessions: 4,
+        data_parallel_size: 1,
+        available_dp_ranks: vec![0],
+        limits: RealtimeSessionLimits::default(),
+        emits_provisional_partials: false,
+        supports_language_hint: false,
+        supports_prompt_hint: false,
+        emits_pre_commit_partials: false,
+        segment_duration_ms: None,
+    }
+    .encode_label()
+    .expect("encode caps");
+
+    let other_gateway = GatewayId(GATEWAY.0 + 1);
+    for size in [18usize, 66, 258] {
+        let store = Arc::new(MemoryStore::new());
+        let objects = holder(&store);
+        store
+            .apply(preset("round_robin", 1))
+            .expect("above the unbound start");
+        let mut reachable = Vec::new();
+        for i in 0..size {
+            let key = format!("grpc://proj-{size}-{i:03}:50051");
+            let mut facts = WorkerFacts {
+                key: key.clone(),
+                engine: key,
+                incarnation: 1,
+                wire_modes: WireModes::GRPC,
+                models: vec![BOOKED.to_owned()],
+                dp_size: 1,
+                reachable_from: if i % 3 == 2 {
+                    Reachability::Gateway(other_gateway)
+                } else {
+                    Reachability::Any
+                },
+                ..WorkerFacts::default()
+            };
+            facts.labels.insert(
+                REALTIME_NATIVE_CAPABILITIES_LABEL.to_owned(),
+                encoded.clone(),
+            );
+            let id = written_ready(&store, &objects, facts);
+            if i % 3 != 2 {
+                reachable.push(id);
+            }
+        }
+        MemoryStore::set_term(&store, 1);
+        let now = Instant::now();
+        let _hand = open(&store, GATEWAY);
+        let (mut frames, own) = (FrameBuffers::default(), Part::default());
+        let loads = Arc::new(LoadSnapshot::default());
+        let mut seq = 1u8;
+        let mut run_retry = || {
+            let mut frame = frame_for(BOOKED, seq, u64::from(seq));
+            seq = seq.wrapping_add(1);
+            let facts = frame.facts.as_mut().expect("facts");
+            facts.attempt = 1;
+            facts.tried = vec![reachable[0].0];
+            frame.demands = Some(proto::Demands {
+                native_realtime: true,
+                ..proto::Demands::default()
+            });
+            let request = Checked::new(frame).expect("valid frame");
+            let taken = taken_at(&request, GATEWAY, (now, now), None);
+            store.deciding(|world| {
+                let (decision, _) =
+                    decide(&store, world, &objects, &taken, &mut frames, &loads, &own)
+                        .expect("decides");
+                decision
+                    .pick()
+                    .expect("pick")
+                    .targets
+                    .first()
+                    .expect("target")
+                    .id
+            })
+        };
+        // First retry caches the narrowed projection key in `Joins`; warm retries do zero scans.
+        let _ = run_retry();
+        SET_KEY_READS.with(|r| r.set(0));
+        HARD_CANDIDATE_READS.with(|r| r.set(0));
+        DRAWN_FALLBACK_SCANS.with(|s| s.set(0));
+        let picked = run_retry();
+        assert_ne!(picked, reachable[0]);
+        assert!(reachable.contains(&picked));
+        assert_eq!(SET_KEY_READS.with(Cell::get), 0, "size={size}");
+        assert!(HARD_CANDIDATE_READS.with(Cell::get) <= 10, "size={size}");
+        assert_eq!(DRAWN_FALLBACK_SCANS.with(Cell::get), 0, "size={size}");
+    }
+}

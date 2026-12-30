@@ -767,17 +767,25 @@ fn the_number_passes_over_a_worker_that_takes_no_media_by_reference() {
 }
 
 #[test]
-fn reached_standing_matches_reached_and_skips_out_of_range_scans() {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
+fn reached_standing_matches_reached_for_single_and_dp_pools() {
     use smg_worker::{
         identity::basic::Worker, test_support::BasicWorkerBuilder, worker::WorkerStatus,
     };
 
-    use crate::engine::in_process::named_worker::{
-        reached, reached_bounded, reached_standing, Reached,
+    use crate::{
+        document::{AppliedSpec, PolicySpec},
+        engine::{
+            in_process::named_worker::{reached, reached_standing},
+            records::{DecisionClock, PoolRecords},
+            view::HardExclusions,
+        },
     };
 
+    let spec = AppliedSpec::validate(&PolicySpec::preset("round_robin").expect("preset"))
+        .expect("valid spec");
+    let clock = DecisionClock::new();
+
+    // Single-rank pool: verify all combinations of counted, stalled, and hard place exclusions.
     let workers: Vec<Arc<dyn Worker>> = (0..16)
         .map(|i| {
             let w: Arc<dyn Worker> = Arc::new(
@@ -788,6 +796,7 @@ fn reached_standing_matches_reached_and_skips_out_of_range_scans() {
             w
         })
         .collect();
+    let records = PoolRecords::new(&workers, &spec, &clock);
 
     let counted_cases: [Option<&[u32]>; 3] = [None, Some(&[1, 3, 5, 7, 9, 11]), Some(&[2, 4, 99])];
     let stalled_cases: [&[u32]; 3] = [
@@ -809,6 +818,10 @@ fn reached_standing_matches_reached_and_skips_out_of_range_scans() {
     for counted in counted_cases {
         for stalled in stalled_cases {
             for excluded in excluded_cases {
+                let hard = HardExclusions {
+                    places: excluded,
+                    ..HardExclusions::default()
+                };
                 for number in numbers {
                     let expected = {
                         let mut may = counted.map(|p| p.iter().copied().peekable());
@@ -821,7 +834,7 @@ fn reached_standing_matches_reached_and_skips_out_of_range_scans() {
                             taken && !is_stalled && !is_excluded && worker.is_available()
                         })
                     };
-                    let got = reached_standing(workers.len(), counted, number, stalled, excluded);
+                    let got = reached_standing(&records, counted, number, stalled, Some(&hard));
                     assert_eq!(
                         got, expected,
                         "counted={counted:?} stalled={stalled:?} excluded={excluded:?} number={number:?}"
@@ -831,12 +844,57 @@ fn reached_standing_matches_reached_and_skips_out_of_range_scans() {
         }
     }
 
-    // Out-of-range ordinals on non-standing fallback stop after confirming one eligible worker.
-    let checks = AtomicUsize::new(0);
-    let out = reached_bounded(&workers, workers.len(), Some(10_000), |_, _| {
-        checks.fetch_add(1, Ordering::Relaxed);
-        true
-    });
-    assert_eq!(out, Reached::NoWorker);
-    assert_eq!(checks.load(Ordering::Relaxed), 1);
+    // Multi-rank DP pools: binary-search and fallback paths must match `reached` without expanding ranks.
+    for dp_size in [4usize, 32] {
+        let mut dp_workers: Vec<Arc<dyn Worker>> = Vec::new();
+        for group in 0..3usize {
+            let base = format!("http://named-dp-{dp_size}-g{group}:8000");
+            for rank in 0..dp_size {
+                let w: Arc<dyn Worker> = Arc::new(
+                    BasicWorkerBuilder::new(base.clone())
+                        .dp_config(rank, dp_size)
+                        .status(WorkerStatus::Ready)
+                        .build(),
+                );
+                dp_workers.push(w);
+            }
+        }
+        let dp_records = PoolRecords::new(&dp_workers, &spec, &clock);
+        let place_engines = dp_records.place_engines();
+        let every_even: Vec<u32> = (0..dp_workers.len() as u32).step_by(2).collect();
+        let large_stalled: Vec<u32> = (0..dp_workers.len() as u32).step_by(3).collect();
+        type Case<'a> = (Option<&'a [u32]>, &'a [u32], &'a [u32], &'a [u32]);
+        let cases: [Case<'_>; 4] = [
+            (None, &[], &[], &[0]),
+            (None, &[0, dp_size as u32], &[dp_size as u32 + 1], &[0, 2]),
+            (Some(&every_even), &[0, 2], &[4], &[1]),
+            (None, &large_stalled, &[1], &[0]),
+        ];
+        for (counted, stalled, places, engines) in cases {
+            let hard = HardExclusions {
+                places,
+                engines,
+                ..HardExclusions::default()
+            };
+            for number in [None, Some(0), Some(1), Some(dp_size as u32), Some(10_000)] {
+                let expected = {
+                    let mut may = counted.map(|p| p.iter().copied().peekable());
+                    let mut st = stalled.iter().copied().peekable();
+                    reached(&dp_workers, number, |place, worker| {
+                        let taken = may.as_mut().is_none_or(|m| m.next_if_eq(&place).is_some());
+                        let is_stalled = st.next_if_eq(&place).is_some();
+                        let eng = place_engines.get(place as usize).copied().unwrap_or(place);
+                        taken && !is_stalled && hard.admits(place, eng) && worker.is_available()
+                    })
+                };
+                let got = reached_standing(&dp_records, counted, number, stalled, Some(&hard));
+                assert_eq!(
+                    got, expected,
+                    "dp_size={dp_size} counted={} stalled_len={} places={places:?} engines={engines:?} number={number:?}",
+                    counted.is_some(),
+                    stalled.len(),
+                );
+            }
+        }
+    }
 }

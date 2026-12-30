@@ -142,10 +142,31 @@ impl Kinds {
     pub(super) fn held_to(
         &self,
         demands: Demands,
-        key_of: impl FnOnce(&[u32]) -> u64,
     ) -> (Option<UnmetDemand>, Option<HeldPlaces<'_>>) {
         let (meet, unmet) = self.judged(demands);
         if meet == 0 {
+            return (unmet, None);
+        }
+        if meet.is_power_of_two() {
+            let alone = self.places_of(meet.trailing_zeros() as usize);
+            debug_assert!(!alone.is_empty(), "each kind holds a row");
+            return (unmet, Some(HeldPlaces::Lent(alone)));
+        }
+        let mut kept = Vec::with_capacity(self.of_row.len());
+        self.keep_several(meet, &mut kept);
+        (unmet, Some(HeldPlaces::Own(kept)))
+    }
+
+    /// Like [`Self::held_to`], caching multi-kind cuts with their rotation key for hard retries.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn held_to_cached(
+        &self,
+        demands: Demands,
+        key_of: impl FnOnce(&[u32]) -> u64,
+    ) -> (Option<UnmetDemand>, Option<HeldPlaces<'_>>) {
+        let (meet, unmet) = self.judged(demands);
+        if meet == 0 || unmet.is_none() {
             return (unmet, None);
         }
         if meet.is_power_of_two() {
@@ -157,11 +178,15 @@ impl Kinds {
             if let Some(cut) = cached.iter().find(|cut| cut.meet == meet) {
                 return (unmet, Some(HeldPlaces::Shared(Arc::clone(&cut.places))));
             }
+            if cached.len() >= MAX_MULTI_CUTS {
+                let mut kept = Vec::with_capacity(self.of_row.len());
+                self.keep_several(meet, &mut kept);
+                return (unmet, Some(HeldPlaces::Own(kept)));
+            }
         }
         let mut kept = Vec::with_capacity(self.of_row.len());
         self.keep_several(meet, &mut kept);
-        let places = self.cache_multi(meet, kept, key_of);
-        (unmet, Some(HeldPlaces::Shared(places)))
+        (unmet, Some(self.cache_multi(meet, kept, key_of)))
     }
 
     #[cold]
@@ -171,15 +196,15 @@ impl Kinds {
         meet: u64,
         kept: Vec<u32>,
         key_of: impl FnOnce(&[u32]) -> u64,
-    ) -> Arc<[u32]> {
+    ) -> HeldPlaces<'_> {
         let _guard = self.multi_lock.lock();
         let existing = self.multi.load();
         if let Some(cached) = existing.as_deref() {
             if let Some(cut) = cached.iter().find(|cut| cut.meet == meet) {
-                return Arc::clone(&cut.places);
+                return HeldPlaces::Shared(Arc::clone(&cut.places));
             }
             if cached.len() >= MAX_MULTI_CUTS {
-                return Arc::from(kept);
+                return HeldPlaces::Own(kept);
             }
         }
         let key = key_of(&kept);
@@ -202,7 +227,7 @@ impl Kinds {
             key,
         });
         self.multi.store(Some(Arc::new(next)));
-        places
+        HeldPlaces::Shared(places)
     }
 
     #[inline(always)]
@@ -225,9 +250,21 @@ impl Kinds {
         kept.extend(met.map(|(place, _)| place));
     }
 
-    /// Returns the cached key for one kind's full cut or a published multi-kind cut.
+    /// Returns the key only for all rows of exactly one kind in list order; other slices must match
+    /// in full even when their lengths agree.
     #[inline]
     pub(super) fn key_at(&self, places: &[u32]) -> Option<u64> {
+        let kind = usize::from(*self.of_row.get(*places.first()? as usize)?);
+        let own = self.places_of(kind);
+        if !std::ptr::eq(own, places) && own != places {
+            return None;
+        }
+        self.keys.get(kind).copied()
+    }
+
+    /// Returns the cached key for one kind's full cut or a cached multi-kind cut.
+    #[inline]
+    pub(super) fn hard_key_at(&self, places: &[u32]) -> Option<u64> {
         let kind = usize::from(*self.of_row.get(*places.first()? as usize)?);
         let own = self.places_of(kind);
         if std::ptr::eq(own, places) {

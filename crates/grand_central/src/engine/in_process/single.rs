@@ -21,7 +21,7 @@ use crate::{
         demands::UnmetDemand,
         framework::{undecided, AloneAsks, Engine, PoolWord, RowTest},
         lease_events,
-        records::{self, DecisionClock, PoolRecords},
+        records::{self, DecisionClock, HeldPlaces, PoolRecords},
         sticky_sessions::SessionVerdict,
         view::{
             AffinityHolder, Constraints, HardExclusions, MaskDigest, Phase, RequestFacts, Role,
@@ -740,14 +740,25 @@ fn decide_lent_hard(
         &mut places,
         &mut engines,
     );
-    let hard = (!places.is_empty()
+    let has_hard = !places.is_empty()
         || !engines.is_empty()
         || !request.facts.tried.is_empty()
-        || !tried_engines.is_empty())
-    .then_some(HardExclusions {
+        || !tried_engines.is_empty();
+    let stalled_digest = if !has_hard {
+        None
+    } else if cx.stalled.is_empty() {
+        Some(MaskDigest::EMPTY)
+    } else {
+        maker
+            .stalled_mask()
+            .filter(|mask| mask.matches(records.serial(), cx.stalled))
+            .map(|mask| mask.digest_excluding(records.place_engines(), &places, &engines))
+    };
+    let hard = has_hard.then_some(HardExclusions {
         places: &places,
         engines: &engines,
-        stalled_digest: cx.stalled.is_empty().then_some(MaskDigest::EMPTY),
+        places_key: None,
+        stalled_digest,
         written_stalled: false,
     });
     let next_cx = if hard.is_some() {
@@ -794,6 +805,7 @@ fn decide_lent_inner<const CHECK_HARD: bool>(
     }
     let records = members.records(spec, &own.clock);
     let mut meeting = None;
+    let mut held_cut = None;
     let narrowed;
     let cx = if cx.demands.is_none() {
         &cx
@@ -806,7 +818,13 @@ fn decide_lent_inner<const CHECK_HARD: bool>(
                 );
             }
         }
-        match held(records, cx, request.facts.phase, &mut meeting) {
+        match held(
+            records,
+            cx,
+            request.facts.phase,
+            &mut meeting,
+            &mut held_cut,
+        ) {
             Ok(held) => {
                 narrowed = held;
                 &narrowed
@@ -1286,27 +1304,39 @@ fn retried(
 /// put it back.
 #[inline(never)]
 fn held<'a>(
-    records: &PoolRecords,
+    records: &'a PoolRecords,
     cx: Constraints<'a>,
     phase: Phase,
     meeting: &'a mut Option<Vec<u32>>,
+    held_cut: &'a mut Option<HeldPlaces<'a>>,
 ) -> Result<Constraints<'a>, UnmetDemand> {
     let demands = cx.demands.held_by(phase.role());
     let cx = Constraints { demands, ..cx };
     if demands.is_none() {
         return Ok(cx);
     }
-    held_taking(records, cx, meeting)
+    held_taking(records, cx, meeting, held_cut)
 }
 
 #[inline(never)]
 fn held_taking<'a>(
-    records: &PoolRecords,
+    records: &'a PoolRecords,
     cx: Constraints<'a>,
     meeting: &'a mut Option<Vec<u32>>,
+    held_cut: &'a mut Option<HeldPlaces<'a>>,
 ) -> Result<Constraints<'a>, UnmetDemand> {
     if records.all_meet(cx.demands) {
         return Ok(cx);
+    }
+    if cx.has_hard_exclusions() && cx.places.is_none() {
+        return match records.held_to_cached(cx.demands) {
+            (None, _) => Ok(cx),
+            (Some(_), Some(places)) => Ok(Constraints {
+                places: Some(held_cut.insert(places)),
+                ..cx
+            }),
+            (Some(unmet), None) => Err(unmet),
+        };
     }
     walked_in(records, cx, meeting.insert(MEETING.take()))
 }
@@ -1319,7 +1349,9 @@ fn left_nobody(
     meeting: Option<Vec<u32>>,
     unmet: UnmetDemand,
 ) -> Decision {
-    MEETING.set(meeting.unwrap_or_default());
+    if let Some(meeting) = meeting {
+        MEETING.set(meeting);
+    }
     shed(own, request, ShedReason::NoEndpoints, unmet.stage())
 }
 

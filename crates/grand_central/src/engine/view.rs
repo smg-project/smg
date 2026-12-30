@@ -1967,7 +1967,7 @@ impl MaskDigest {
         self.sum = self.sum.wrapping_add(mixed);
     }
 
-    #[cfg(feature = "controller")]
+    #[cfg(feature = "in-process")]
     #[inline]
     pub(crate) fn sub(&mut self, place: u32) {
         let mixed = mix_place(place);
@@ -1976,7 +1976,7 @@ impl MaskDigest {
         self.sum = self.sum.wrapping_sub(mixed);
     }
 
-    #[cfg(feature = "controller")]
+    #[cfg(feature = "in-process")]
     #[inline]
     pub(crate) fn sub_digest(&mut self, other: Self) {
         self.count = self.count.wrapping_sub(other.count);
@@ -1984,13 +1984,31 @@ impl MaskDigest {
         self.sum = self.sum.wrapping_sub(other.sum);
     }
 
-    #[cfg(feature = "controller")]
+    #[cfg(feature = "in-process")]
     #[inline]
     pub(crate) const fn is_empty(self) -> bool {
         self.count == 0
     }
 
     pub(crate) fn from_admitted(
+        candidates: &[Candidate],
+        slice: &[u32],
+        hard: HardExclusions<'_>,
+    ) -> Self {
+        let mut digest = Self::EMPTY;
+        for &place in slice {
+            if let Some(row) = candidates.get(place as usize) {
+                super::framework::count_hard_candidate_read();
+                if hard.admits(row.position, row.engine) {
+                    digest.add(place);
+                }
+            }
+        }
+        digest
+    }
+
+    #[cfg(all(debug_assertions, feature = "controller"))]
+    pub(crate) fn from_admitted_unchecked(
         candidates: &[Candidate],
         slice: &[u32],
         hard: HardExclusions<'_>,
@@ -2018,14 +2036,41 @@ impl MaskDigest {
             let Ok(slot) = valid_places.binary_search(&place) else {
                 continue;
             };
-            if candidates
-                .get(place as usize)
-                .is_some_and(|row| hard.admits(row.position, row.engine))
-            {
-                digest.add(slot as u32);
+            if let Some(row) = candidates.get(place as usize) {
+                super::framework::count_hard_candidate_read();
+                if hard.admits(row.position, row.engine) {
+                    digest.add(slot as u32);
+                }
             }
         }
         digest
+    }
+}
+
+/// Cached rotation key bound to one exact borrowed `places` slice by address and length.
+#[cfg(feature = "in-process")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct KeyedPlaces {
+    ptr: usize,
+    len: usize,
+    key: u64,
+}
+
+#[cfg(feature = "in-process")]
+impl KeyedPlaces {
+    #[cfg(feature = "controller")]
+    #[inline]
+    pub(crate) fn new(places: &[u32], key: u64) -> Self {
+        Self {
+            ptr: places.as_ptr().addr(),
+            len: places.len(),
+            key,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn key_for(self, places: &[u32]) -> Option<u64> {
+        (self.ptr == places.as_ptr().addr() && self.len == places.len()).then_some(self.key)
     }
 }
 
@@ -2034,6 +2079,8 @@ impl MaskDigest {
 pub(crate) struct HardExclusions<'a> {
     pub(crate) places: &'a [u32],
     pub(crate) engines: &'a [u32],
+    #[cfg(feature = "in-process")]
+    pub(crate) places_key: Option<KeyedPlaces>,
     pub(crate) stalled_digest: Option<MaskDigest>,
     pub(crate) written_stalled: bool,
 }
@@ -2052,6 +2099,12 @@ impl HardExclusions<'_> {
     pub(crate) fn admits(self, at: u32, engine: u32) -> bool {
         (self.places.is_empty() || !contains_sorted_u32(self.places, at))
             && (self.engines.is_empty() || !contains_sorted_u32(self.engines, engine))
+    }
+
+    #[cfg(feature = "in-process")]
+    #[inline]
+    pub(crate) fn key_for(self, places: &[u32]) -> Option<u64> {
+        self.places_key.and_then(|kp| kp.key_for(places))
     }
 }
 
@@ -2231,6 +2284,8 @@ pub struct PoolFacts<'a> {
     pub(crate) whole_key: Option<u64>,
     /// Precomputed ordered identity (`RoundRobin::set_key`) for the active `Constraints::places`.
     pub(crate) places_key: Option<u64>,
+    /// Published engine-layout identity (`PoolRecords::engines_key`) for O(k) hard-retry keying.
+    pub(crate) engines_key: Option<u64>,
 }
 
 #[cfg(test)]
