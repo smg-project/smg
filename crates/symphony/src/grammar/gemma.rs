@@ -9,12 +9,15 @@ use serde_json::Value;
 use super::{
     repeated,
     schema::{joined, joined_nodes, keyword, shape, Definitions, Required, NODES},
+    values::compiles,
     CallMarkers, Count, Grammar, Tag,
 };
 use crate::gemma::Spelling;
 
 const LITERALS: &str = r"-?[0-9]+(\.[0-9]+)?([eE][-+]?[0-9]+)?|true|false";
+const KEY_STAR: &str = r"[^:,{}\[\]<]*";
 const KEY: &str = r"[^:,{}\[\]<]+";
+const APPLICATORS: [&str; 5] = ["allOf", "if", "then", "else", "dependentSchemas"];
 /// The walk recurses once per level on the request's thread: [`VALUES`] levels of distinct
 /// definitions can overflow a two-megabyte debug stack.
 const DEPTH: usize = 8;
@@ -23,17 +26,17 @@ const TYPES: [&str; 7] = [
 ];
 /// Nested container levels admitted inside an open object, open list or untyped parameter.
 const OPEN_DEPTH: usize = 2;
-/// How many values a tag spells before the rest give way to a string or a bare literal: the walk
-/// down a schema is depth first and eager, so this bounds its work whatever the schema's shape.
+/// How many values a kept tag spells before the rest give way to a string or a bare literal;
+/// [`WORK`] bounds total visits across open-depth retries without draining this budget.
 const VALUES: usize = 256;
+const WORK: usize = VALUES * 2;
 
 struct Walk {
     expanding: Vec<String>,
     depth: usize,
     values: usize,
+    work: usize,
     open: usize,
-    /// Deepest open level written in the current value or member try; a retry skips slots at or
-    /// below the next depth and stops when none wrote above depth 0.
     used_open: usize,
     #[cfg(test)]
     calls: usize,
@@ -45,6 +48,7 @@ impl Walk {
             expanding: Vec::new(),
             depth: DEPTH,
             values: VALUES,
+            work: WORK,
             open: OPEN_DEPTH,
             used_open: 0,
             #[cfg(test)]
@@ -87,9 +91,9 @@ struct Ends<'a> {
 impl Ends<'_> {
     /// Sorted ignoring case, as the template's `dictsort` does. Past [`NODES`] (estimated before
     /// [`joined`] copies the pairs) any member that wrote an open value above the next level is
-    /// written again a level shallower, still within the tag's [`VALUES`] budget; the object takes
-    /// any pairs only when no level fits. Without named members, a closed object is empty and a
-    /// map follows its value schemas within [`NODES`].
+    /// written again a level shallower, restoring its [`VALUES`] spend; the object takes any pairs
+    /// only when no level fits. Without named members, a closed object is empty and a map follows
+    /// its key patterns and `additionalProperties` within [`NODES`].
     fn members(&self, schema: &Value, definitions: Definitions<'_>, walk: &mut Walk) -> Grammar {
         let target = definitions.target_of(schema);
         let properties = keyword(schema, target, "properties")
@@ -134,9 +138,6 @@ impl Ends<'_> {
         pairs.unwrap_or_else(|| any_pairs(self.open_value(walk)))
     }
 
-    /// Without `properties`: a closed object with no patterned keys is empty; otherwise the pair
-    /// value unions any `patternProperties` schemas with `additionalProperties` (xgrammar regexes
-    /// cannot complement arbitrary patterns), falling back locally past [`NODES`].
     fn unlisted_members(
         &self,
         schema: &Value,
@@ -144,56 +145,77 @@ impl Ends<'_> {
         definitions: Definitions<'_>,
         walk: &mut Walk,
     ) -> Grammar {
-        let mut schemas = Vec::new();
+        let mut rules: Vec<(String, Option<&Value>)> = Vec::new();
         if let Some(patterns) =
             keyword(schema, target, "patternProperties").and_then(Value::as_object)
         {
-            for value in patterns.values() {
+            for (pattern, value) in patterns {
                 if value.is_object() {
-                    schemas.push(value);
+                    rules.push((pattern_key(pattern), Some(value)));
                 } else if value == &Value::Bool(true) {
-                    return any_pairs(self.open_value(walk));
+                    rules.push((pattern_key(pattern), None));
                 }
             }
         }
         match keyword(schema, target, "additionalProperties") {
             Some(Value::Bool(false)) => {
-                if schemas.is_empty() {
-                    Grammar::ConstString(String::new())
+                if !rules.is_empty() {
+                    self.map_members(&rules, definitions, walk)
+                } else if APPLICATORS
+                    .iter()
+                    .any(|name| keyword(schema, target, name).is_some())
+                {
+                    any_pairs(self.open_value(walk))
                 } else {
-                    self.map_members(&schemas, definitions, walk)
+                    Grammar::ConstString(String::new())
                 }
             }
             Some(values) if values.is_object() => {
-                schemas.push(values);
-                self.map_members(&schemas, definitions, walk)
+                rules.push((KEY.to_string(), Some(values)));
+                self.map_members(&rules, definitions, walk)
             }
-            _ => any_pairs(self.open_value(walk)),
+            _ => {
+                if rules.is_empty() {
+                    any_pairs(self.open_value(walk))
+                } else {
+                    rules.push((KEY.to_string(), None));
+                    self.map_members(&rules, definitions, walk)
+                }
+            }
         }
     }
 
     fn map_members(
         &self,
-        schemas: &[&Value],
+        rules: &[(String, Option<&Value>)],
         definitions: Definitions<'_>,
         walk: &mut Walk,
     ) -> Grammar {
         let map = fit_slots(
-            schemas,
+            rules,
             walk,
-            |schema, walk| self.value(schema, definitions, walk),
-            |values| {
-                let nodes = match values.len() {
-                    1 => values[0].nodes(),
-                    _ => 1 + values.iter().map(Grammar::nodes).sum::<usize>(),
+            |(key, schema), walk| {
+                let value = match schema {
+                    Some(schema) => self.value(schema, definitions, walk),
+                    None => self.open_value(walk),
                 };
-                // `any_pairs` duplicates its value via `repeated`: 2 * (value + 3) + 5.
-                (2 * nodes + 11 <= NODES).then(|| {
-                    let value = match values.len() {
-                        1 => values[0].clone(),
-                        _ => Grammar::Or(values.to_vec()),
+                Grammar::Sequence(vec![
+                    Grammar::Regex(key.clone()),
+                    Grammar::ConstString(":".to_string()),
+                    value,
+                ])
+            },
+            |pairs| {
+                let nodes = match pairs.len() {
+                    1 => pairs[0].nodes(),
+                    _ => 1 + pairs.iter().map(Grammar::nodes).sum::<usize>(),
+                };
+                (2 * nodes + 5 <= NODES).then(|| {
+                    let one = match pairs.len() {
+                        1 => pairs[0].clone(),
+                        _ => Grammar::Or(pairs.to_vec()),
                     };
-                    any_pairs(value)
+                    Grammar::Optional(Box::new(repeated(one, ",")))
                 })
             },
         );
@@ -205,15 +227,16 @@ impl Ends<'_> {
         {
             walk.calls += 1;
         }
+        walk.work = walk.work.saturating_sub(1);
         let (Some(depth), Some(values)) = (walk.depth.checked_sub(1), walk.values.checked_sub(1))
         else {
-            return self.any_value(0);
+            return self.any_value(0, false);
         };
         walk.values = values;
         let pointer = schema.get("$ref").and_then(Value::as_str);
         if let Some(pointer) = pointer {
             if walk.expanding.iter().any(|seen| seen == pointer) {
-                return self.any_value(0);
+                return self.any_value(0, false);
             }
             walk.expanding.push(pointer.to_string());
         }
@@ -325,28 +348,46 @@ impl Ends<'_> {
         ])
     }
 
+    fn string_tag(&self) -> Grammar {
+        let token = self.spelling.string;
+        Grammar::Tag(Tag::new(
+            token.to_string(),
+            Grammar::AnyText {
+                excludes: self.excluding(&[token]),
+            },
+            token.to_string(),
+        ))
+    }
+
     fn literal(&self) -> String {
         format!("{LITERALS}|{}", self.spelling.null)
     }
 
     fn open_value(&self, walk: &mut Walk) -> Grammar {
         walk.used_open = walk.used_open.max(walk.open);
-        self.any_value(walk.open)
+        self.any_value(walk.open, false)
     }
 
-    fn any_value(&self, depth: usize) -> Grammar {
-        let mut choices = vec![self.string(), Grammar::Regex(self.literal())];
+    /// Containers are written as `Tag` so xgrammar 0.1.33 accepts repeated items before `}` / `]`;
+    /// strings inside them are `Tag` too so `}` and `]` stay allowed inside string text.
+    fn any_value(&self, depth: usize, in_tag: bool) -> Grammar {
+        let string = if in_tag {
+            self.string_tag()
+        } else {
+            self.string()
+        };
+        let mut choices = vec![string, Grammar::Regex(self.literal())];
         if let Some(below) = depth.checked_sub(1) {
-            choices.push(Grammar::Sequence(vec![
-                Grammar::ConstString("{".to_string()),
-                any_pairs(self.any_value(below)),
-                Grammar::ConstString("}".to_string()),
-            ]));
-            choices.push(Grammar::Sequence(vec![
-                Grammar::ConstString("[".to_string()),
-                Grammar::Optional(Box::new(repeated(self.any_value(below), ","))),
-                Grammar::ConstString("]".to_string()),
-            ]));
+            choices.push(Grammar::Tag(Tag::new(
+                "{".to_string(),
+                any_pairs(self.any_value(below, true)),
+                "}".to_string(),
+            )));
+            choices.push(Grammar::Tag(Tag::new(
+                "[".to_string(),
+                Grammar::Optional(Box::new(repeated(self.any_value(below, true), ","))),
+                "]".to_string(),
+            )));
         }
         Grammar::Or(choices)
     }
@@ -360,8 +401,6 @@ impl Ends<'_> {
     }
 }
 
-/// Builds `items` at `walk.open`, then retries only the slots whose open depth exceeded the next
-/// shallower level until `fits` passes or no slot wrote above depth 0.
 fn fit_slots<T>(
     items: &[T],
     walk: &mut Walk,
@@ -371,10 +410,13 @@ fn fit_slots<T>(
     let (open, outer_used) = (walk.open, walk.used_open);
     let mut grammars = Vec::with_capacity(items.len());
     let mut used = Vec::with_capacity(items.len());
+    let mut spent = Vec::with_capacity(items.len());
     for item in items {
+        let before = walk.values;
         walk.used_open = 0;
         grammars.push(build(item, walk));
         used.push(walk.used_open);
+        spent.push(before.saturating_sub(walk.values));
     }
     let mut depth = open;
     loop {
@@ -387,19 +429,158 @@ fn fit_slots<T>(
         let Some(shallower) = next.checked_sub(1) else {
             break;
         };
-        depth = shallower;
+        depth = if walk.work == 0 { 0 } else { shallower };
         walk.open = depth;
         for (index, item) in items.iter().enumerate() {
             if used[index] > depth {
+                walk.values += spent[index];
+                let before = walk.values;
                 walk.used_open = 0;
                 grammars[index] = build(item, walk);
                 used[index] = walk.used_open;
+                spent[index] = before.saturating_sub(walk.values);
             }
         }
     }
     walk.open = open;
     walk.used_open = outer_used;
     None
+}
+
+/// Translates a delimiter-safe JSON Schema key pattern into a full-match Gemma key regex;
+/// uncompiled or delimiter-matching patterns fall back to [`KEY`].
+fn pattern_key(pattern: &str) -> String {
+    if !compiles(pattern) {
+        return KEY.to_string();
+    }
+    let Some(branches) = split_key_branches(pattern) else {
+        return KEY.to_string();
+    };
+    let mut out = Vec::with_capacity(branches.len());
+    for branch in branches {
+        let (pre, rest) = branch
+            .strip_prefix('^')
+            .map_or((KEY_STAR, branch), |rest| ("", rest));
+        let (suf, body) = rest
+            .strip_suffix('$')
+            .map_or((KEY_STAR, rest), |body| ("", body));
+        if body.is_empty() || !safe_key_body(body) {
+            return KEY.to_string();
+        }
+        out.push(format!("{pre}{body}{suf}"));
+    }
+    out.join("|")
+}
+
+fn split_key_branches(pattern: &str) -> Option<Vec<&str>> {
+    let mut branches = Vec::new();
+    let mut start = 0;
+    let mut depth = 0usize;
+    let mut in_class = false;
+    let mut chars = pattern.char_indices();
+    while let Some((at, c)) = chars.next() {
+        if c == '\\' {
+            chars.next()?;
+            continue;
+        }
+        if in_class {
+            if c == ']' {
+                in_class = false;
+            }
+            continue;
+        }
+        match c {
+            '[' => in_class = true,
+            '(' => depth += 1,
+            ')' => depth = depth.checked_sub(1)?,
+            '|' if depth == 0 => {
+                branches.push(&pattern[start..at]);
+                start = at + 1;
+            }
+            _ => {}
+        }
+    }
+    (!in_class && depth == 0).then(|| {
+        branches.push(&pattern[start..]);
+        branches
+    })
+}
+
+fn safe_key_body(body: &str) -> bool {
+    const DELIMS: &str = ":,{}[]<";
+    let (mut in_class, mut class_item, mut has_atom) = (false, false, false);
+    let mut chars = body.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            let Some(esc) = chars.next() else {
+                return false;
+            };
+            if DELIMS.contains(esc) || matches!(esc, 's' | 'S' | 'D' | 'W') {
+                return false;
+            }
+            if in_class {
+                class_item = true;
+            } else {
+                has_atom = true;
+            }
+            continue;
+        }
+        if in_class {
+            if c == ']' {
+                if !class_item {
+                    return false;
+                }
+                (in_class, has_atom) = (false, true);
+            } else if DELIMS.contains(c) {
+                return false;
+            } else if chars.peek() == Some(&'-') {
+                chars.next();
+                match chars.next() {
+                    Some(']') => (in_class, has_atom) = (false, true),
+                    Some(end) if end >= c && !DELIMS.chars().any(|d| (c..=end).contains(&d)) => {
+                        class_item = true;
+                    }
+                    _ => return false,
+                }
+            } else {
+                class_item = true;
+            }
+            continue;
+        }
+        match c {
+            '[' if chars.peek() != Some(&'^') => (in_class, class_item) = (true, false),
+            '{' if has_atom => {
+                let mut raw = String::new();
+                loop {
+                    match chars.next() {
+                        Some('}') => break,
+                        Some(ch) if ch.is_ascii_digit() || ch == ',' => raw.push(ch),
+                        _ => return false,
+                    }
+                }
+                let ok = match raw.split_once(',') {
+                    Some((lo, "")) => lo.parse::<u32>().is_ok(),
+                    Some((lo, hi)) => match (lo.parse::<u32>(), hi.parse::<u32>()) {
+                        (Ok(lo), Ok(hi)) => lo <= hi,
+                        _ => false,
+                    },
+                    None => raw.parse::<u32>().is_ok(),
+                };
+                if !ok {
+                    return false;
+                }
+                has_atom = false;
+            }
+            '*' | '+' | '?' if has_atom => has_atom = false,
+            '(' | '|' => has_atom = false,
+            ')' => has_atom = true,
+            '[' | '{' | '*' | '+' | '?' | '.' | '^' | '$' | ':' | ',' | '}' | ']' | '<' => {
+                return false;
+            }
+            _ => has_atom = true,
+        }
+    }
+    true
 }
 
 fn any_pairs(value: Grammar) -> Grammar {
@@ -448,12 +629,26 @@ mod tests {
     }
 
     fn untyped_with(string: &Value, null: &str, depth: usize) -> Value {
+        untyped_in(string, null, depth, false)
+    }
+
+    fn untyped_in(string: &Value, null: &str, depth: usize, in_tag: bool) -> Value {
+        let leaf = if in_tag {
+            value!({
+                "type": "tag",
+                "begin": string["elements"][0]["value"],
+                "content": string["elements"][1],
+                "end": string["elements"][2]["value"],
+            })
+        } else {
+            string.clone()
+        };
         let mut choices = vec![
-            string.clone(),
+            leaf,
             value!({"type": "regex", "pattern": format!("{LITERALS}|{null}")}),
         ];
         if let Some(below) = depth.checked_sub(1) {
-            let item = untyped_with(string, null, below);
+            let item = untyped_in(string, null, below, true);
             let pair = value!({"type": "sequence", "elements": [
                 {"type": "regex", "pattern": KEY},
                 {"type": "const_string", "value": ":"},
@@ -465,16 +660,8 @@ mod tests {
                     {"type": "star", "content": then(one)},
                 ]}})
             };
-            choices.push(value!({"type": "sequence", "elements": [
-                {"type": "const_string", "value": "{"},
-                list(pair),
-                {"type": "const_string", "value": "}"},
-            ]}));
-            choices.push(value!({"type": "sequence", "elements": [
-                {"type": "const_string", "value": "["},
-                list(item),
-                {"type": "const_string", "value": "]"},
-            ]}));
+            choices.push(value!({"type": "tag", "begin": "{", "content": list(pair), "end": "}"}));
+            choices.push(value!({"type": "tag", "begin": "[", "content": list(item), "end": "]"}));
         }
         value!({"type": "or", "elements": choices})
     }
@@ -992,7 +1179,7 @@ mod tests {
         for (schema, name, fits) in [
             (&http, "url:", 1),
             (&rows, "a:", 1),
-            (&object(8, &open), "k07:", 0),
+            (&object(9, &open), "k08:", 0),
         ] {
             let grammar = members(schema, OPEN_DEPTH);
             let written = serde_json::to_string(&grammar.to_json()).expect("JSON");
@@ -1022,11 +1209,11 @@ mod tests {
         let map = value!({"type": "object", "additionalProperties": {
             "type": ["string", "number", "boolean", "null"],
         }});
-        let written = members(&map, OPEN_DEPTH).to_json().to_string();
-        assert!(!written.contains(r#""value":"[""#) && !written.contains(r#""value":"{""#));
+        let map_json = members(&map, OPEN_DEPTH).to_json();
+        assert_eq!(map_json["content"]["elements"][0]["type"], "sequence");
+        let written = map_json.to_string();
+        assert!(!written.contains(r#""begin":"[""#) && !written.contains(r#""begin":"{""#));
 
-        // Nested maps (and maps alternating with lists) around a 29-string object stay bounded,
-        // and a required map keeps its name.
         let strings29 = object(29, &value!({"type": "string"}));
         let mut nested = strings29.clone();
         for _ in 0..7 {
@@ -1054,33 +1241,85 @@ mod tests {
             any_pairs()
         );
 
-        // Patterned keys keep their own value schema alongside `additionalProperties`.
-        let patterned = value!({
+        let pat_arr = value!({
             "type": "object",
-            "patternProperties": {"^n$": {"type": "integer"}},
+            "patternProperties": {"^n$": {"type": "array"}},
             "additionalProperties": {"type": "boolean"},
         });
-        let pat_written = members(&patterned, OPEN_DEPTH).to_json().to_string();
-        assert!(pat_written.contains(r#""type":"integer""#), "{pat_written}");
-        assert!(pat_written.contains(r#""value":"true""#), "{pat_written}");
-        assert!(!pat_written.contains(r#""value":"[""#), "{pat_written}");
+        let pat_json = members(&pat_arr, OPEN_DEPTH).to_json();
+        let pat_alts = pat_json["content"]["elements"][0]["elements"]
+            .as_array()
+            .expect("two pair rules");
+        assert_eq!(pat_alts[0]["elements"][0]["pattern"], "n");
+        assert_eq!(pat_alts[1]["elements"][0]["pattern"], KEY);
+        assert_eq!(pat_alts[1]["elements"][2]["elements"][0]["value"], "true");
         let pat_closed = value!({
             "type": "object",
             "patternProperties": {"^n$": {"type": "integer"}},
             "additionalProperties": false,
         });
-        assert!(members(&pat_closed, OPEN_DEPTH)
-            .to_json()
-            .to_string()
-            .contains(r#""type":"integer""#));
-        let pat_open = value!({
+        let pat_closed_json = members(&pat_closed, OPEN_DEPTH).to_json();
+        assert_eq!(
+            pat_closed_json["content"]["elements"][0]["elements"][0]["pattern"],
+            "n"
+        );
+        let pat_true = value!({
             "type": "object",
             "patternProperties": {"^a": true},
-            "additionalProperties": {"type": "boolean"},
+            "additionalProperties": {"type": "array"},
         });
-        assert_eq!(members(&pat_open, OPEN_DEPTH).to_json(), any_pairs());
+        let pat_empty = value!({
+            "type": "object",
+            "patternProperties": {"^a": {}},
+            "additionalProperties": {"type": "array"},
+        });
+        assert_eq!(
+            members(&pat_true, OPEN_DEPTH),
+            members(&pat_empty, OPEN_DEPTH)
+        );
+        let pat_default = value!({
+            "type": "object",
+            "patternProperties": {"^n$": {"type": "array"}},
+        });
+        assert_eq!(
+            members(&pat_default, OPEN_DEPTH).to_json()["content"]["elements"][0]["elements"][0]
+                ["elements"][0]["pattern"],
+            "n"
+        );
+        for (raw, expected) in [
+            ("^n$", "n"),
+            ("^a", &format!("a{KEY_STAR}")),
+            ("_id$", &format!("{KEY_STAR}_id")),
+            ("num", &format!("{KEY_STAR}num{KEY_STAR}")),
+            ("^a|b$", &format!("a{KEY_STAR}|{KEY_STAR}b")),
+            ("^[a-z0-9_-]+$", "[a-z0-9_-]+"),
+            (r"^x_\d{1,3}$", r"x_\d{1,3}"),
+            ("(?!bad)", KEY),
+            ("^.*$", KEY),
+            ("^a:b$", KEY),
+            ("[^a]", KEY),
+            ("^[0-Z]+$", KEY),
+            ("^[a:b]$", KEY),
+            ("^[a-", KEY),
+            ("^(a", KEY),
+            ("^a)", KEY),
+            ("^a^b$", KEY),
+            ("^$", KEY),
+            (r"^a\s$", KEY),
+            (r"^a\:$", KEY),
+            ("^a{1,2,3}$", KEY),
+            ("^a{}$", KEY),
+            ("^[z-a]$", KEY),
+            (r"^[a-\:]$", KEY),
+            ("^[]$", KEY),
+            ("^*a$", KEY),
+            ("^a**$", KEY),
+            ("^{1}$", KEY),
+            ("^a{3,1}$", KEY),
+        ] {
+            assert_eq!(pattern_key(raw), expected, "{raw}");
+        }
 
-        // An explicitly closed empty object inside a map admits no members.
         let closed_items = value!({
             "type": "object",
             "additionalProperties": {
@@ -1096,10 +1335,119 @@ mod tests {
         ]})
         .to_string();
         assert!(closed_written.contains(&empty_object), "{closed_written}");
+        for applicator in APPLICATORS {
+            let mut map = serde_json::Map::new();
+            map.insert("type".to_string(), value!("object"));
+            map.insert(applicator.to_string(), value!([]));
+            map.insert("additionalProperties".to_string(), value!(false));
+            assert_eq!(
+                members(&Value::Object(map), OPEN_DEPTH).to_json(),
+                any_pairs(),
+                "{applicator}"
+            );
+        }
 
-        // Objects without open values are walked once, retries rebuild only open slots, and nested
-        // open objects stay within the value budget instead of multiplying.
+        // Every open-value site must record its depth so an enclosing object shrinks instead of
+        // dropping its required key.
         let past = object(30, &value!({"type": "string"}));
+        let pat_true_only = value!({
+            "type": "object",
+            "patternProperties": {"^a": true},
+            "additionalProperties": false,
+        });
+        let map_over = value!({"type": "object", "additionalProperties": strings29});
+        let mixed_union = value!({"anyOf": [
+            {},
+            {"type": "object", "properties": {"x": {"type": "string"}}},
+        ]});
+        for (count, shape) in [
+            (5, past.clone()),
+            (5, pat_true_only),
+            (5, map_over),
+            (7, value!({"type": []})),
+            (7, value!({"anyOf": []})),
+            (7, value!({})),
+            (5, value!({"type": "array"})),
+            (7, mixed_union),
+        ] {
+            let mut props: serde_json::Map<String, Value> = (0..count)
+                .map(|at| (format!("a{at}"), shape.clone()))
+                .collect();
+            props.insert("z_name".to_string(), value!({"type": "string"}));
+            let parent = value!({"type": "object", "required": ["z_name"], "properties": props});
+            let written = members(&parent, OPEN_DEPTH).to_json().to_string();
+            assert!(written.contains("\"z_name:\""), "{shape}: {written}");
+        }
+
+        // Retries restore spent values so mid-size schemas never starve later properties.
+        let mut req86_props = serde_json::Map::new();
+        let mut req86_names = Vec::new();
+        for i in 0..86 {
+            let k = format!("p{i:02}");
+            req86_props.insert(k.clone(), open.clone());
+            req86_names.push(k);
+        }
+        let req86 = value!({"type": "object", "required": req86_names, "properties": req86_props});
+        assert_eq!(members(&req86, OPEN_DEPTH), members(&req86, 0));
+        let mut child_props = serde_json::Map::new();
+        let mut child_req = Vec::new();
+        for i in 0..15 {
+            let k = format!("s{i:02}");
+            child_props.insert(k.clone(), value!({"type": "string"}));
+            child_req.push(k);
+        }
+        for i in 0..8 {
+            child_props.insert(format!("z{i}"), open.clone());
+        }
+        let child = value!({"type": "object", "required": child_req, "properties": child_props});
+        let four = value!({
+            "type": "object",
+            "required": ["a", "b", "c", "d"],
+            "properties": {"a": child, "b": child, "c": child, "d": child},
+        });
+        assert_eq!(members(&four, OPEN_DEPTH), members(&four, 1));
+        let five = value!({
+            "type": "object",
+            "required": ["a", "b", "c", "d", "e"],
+            "properties": {"a": child, "b": child, "c": child, "d": child, "e": child},
+        });
+        assert_eq!(members(&five, OPEN_DEPTH), members(&five, 0));
+        // 251-value schema with a retrying sibling: retrying `z_cfg` must not starve `z_nested`.
+        let mut s_props = serde_json::Map::new();
+        let mut s_req = Vec::new();
+        let mut r23_props = serde_json::Map::new();
+        let mut r23_names = Vec::new();
+        for j in 0..23 {
+            let name = format!("f{j:02}");
+            r23_props.insert(name.clone(), value!({"type": "string"}));
+            r23_names.push(name);
+        }
+        let r23 = value!({"type": "object", "required": r23_names, "properties": r23_props});
+        for i in 0..10 {
+            let k = format!("s{i:02}");
+            s_props.insert(k.clone(), r23.clone());
+            s_req.push(k);
+        }
+        let mut z_props: serde_json::Map<String, Value> =
+            (0..6).map(|at| (format!("a{at}"), open.clone())).collect();
+        z_props.insert("host".to_string(), value!({"type": "string"}));
+        z_props.insert(
+            "z_nested".to_string(),
+            value!({
+                "type": "object",
+                "required": ["id"],
+                "properties": {"id": {"type": "integer"}, "extra": open},
+            }),
+        );
+        s_props.insert(
+            "z_cfg".to_string(),
+            value!({"type": "object", "required": ["host", "z_nested"], "properties": z_props}),
+        );
+        s_req.push("z_cfg".to_string());
+        let starve = value!({"type": "object", "required": s_req, "properties": s_props});
+        let starve_written = members(&starve, OPEN_DEPTH).to_json().to_string();
+        assert!(starve_written.contains("\"id:\""), "{starve_written}");
+
         let mut walk = Walk::new();
         ends.members(&past, Definitions::of(&past), &mut walk);
         assert_eq!(walk.calls, 30);
@@ -1116,8 +1464,8 @@ mod tests {
         }
         let mut walk = Walk::new();
         let chain_grammar = ends.members(&chain, Definitions::of(&chain), &mut walk);
-        assert!(chain_grammar.nodes() <= NODES);
-        assert!(walk.calls <= 400, "walked {} values", walk.calls);
+        assert_eq!(chain_grammar, members(&chain, 0));
+        assert!(walk.calls < 800, "walked {} values", walk.calls);
     }
 
     #[test]
