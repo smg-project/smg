@@ -406,17 +406,9 @@ pub struct LoadRow {
     /// milliseconds, if it holds waiting tokens and no count of requests; `0` for any other report
     /// (host-only).
     pub(crate) lone_estimate_lead_ms: u8,
-    /// Whole unread prompt tokens above a non-zero report sequence byte (host-only).
-    pub(crate) unread: Option<std::num::NonZeroU32>,
 }
 
 impl LoadRow {
-    /// Prompt tokens of requests at this worker with no first output yet, when stated.
-    #[must_use]
-    pub fn unread_prompt_tokens(&self) -> Option<u32> {
-        self.unread.map(|w| w.get() >> 8)
-    }
-
     /// Backend queue work only where the report covers the worker, not where a partial
     /// report merely happened to contain an idle rank.
     pub(crate) fn complete_queue_tokens(&self) -> Option<u32> {
@@ -889,7 +881,7 @@ impl AffinityHolder {
 }
 
 /// One candidate row: a worker, or one DP rank of a data-parallel worker:
-/// what every decision reads. Its fields take 127 bytes, and the row is
+/// what every decision reads. Its fields take 123 bytes, and the row is
 /// aligned to a 64-byte cache line: 128 bytes in memory, every row on a
 /// line's start.
 ///

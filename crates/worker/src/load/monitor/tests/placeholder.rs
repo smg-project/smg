@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
     load::{monitor::PUSHED_ONE_WAY_MARGIN, state::LoadUpdate},
-    runtime::{PoolRoutingSummary, WorkerRuntime},
+    runtime::WorkerRuntime,
     test_support::no_health_check,
 };
 
@@ -1154,30 +1154,89 @@ fn counted_worker(received: Instant) -> (Arc<WorkerMonitor>, Arc<dyn Worker>, Ar
 }
 
 #[tokio::test]
-async fn a_pushed_count_of_unread_prompts_advances_its_sequence_and_clears_on_multi_rank() {
+async fn a_pushed_count_of_unread_prompts_preserves_full_u32_and_clears_on_multi_rank() {
     let received = Instant::now() + Duration::from_secs(1);
     let (monitor, worker, state) = counted_worker(received);
-    let first = state.unread().expect("a count");
-    assert_eq!(first.get() >> 8, 9_000);
-    assert_ne!(first.get() & 0xFF, 0);
-    let next = common::EngineLoad {
-        dp_rank_count: Some(1),
-        dp_rank_mask: Some(0b1),
-        prefill_pending_tokens: Some(4_000),
-        ..Default::default()
-    };
-    monitor.apply_pushed_load(&worker, 0, &next, received + Duration::from_millis(1));
-    let second = state.unread().expect("a second count");
-    assert_eq!(second.get() >> 8, 4_000);
-    assert_ne!(second.get() & 0xFF, first.get() & 0xFF);
+    let (tokens1, seq1) = state.unread().expect("a count");
+    assert_eq!(tokens1, 9_000);
+    assert_ne!(seq1, 0);
+    // Counts above 24 bits (common.proto uint32) must not clamp.
+    for (at, large) in [(1, 20_000_000_u32), (2, u32::MAX)] {
+        let next = common::EngineLoad {
+            dp_rank_count: Some(1),
+            dp_rank_mask: Some(0b1),
+            prefill_pending_tokens: Some(large),
+            ..Default::default()
+        };
+        monitor.apply_pushed_load(&worker, 0, &next, received + Duration::from_millis(at));
+        let (tokens, seq) = state.unread().expect("a full-width count");
+        assert_eq!(tokens, large);
+        assert_ne!(seq, 0);
+    }
     let multi = common::EngineLoad {
         dp_rank_count: Some(2),
         dp_rank_mask: Some(0b11),
         prefill_pending_tokens: Some(9_000),
         ..Default::default()
     };
-    monitor.apply_pushed_load(&worker, 0, &multi, received + Duration::from_millis(2));
+    monitor.apply_pushed_load(&worker, 0, &multi, received + Duration::from_millis(3));
     assert_eq!(state.unread(), None, "a servicer of two ranks");
+}
+
+#[tokio::test]
+async fn non_regular_workers_do_not_state_unread_prompt_counts() {
+    let t0 = Instant::now() + Duration::from_secs(1);
+    let (registry, monitor) = build_monitor();
+    let record = common::EngineLoad {
+        dp_rank_count: Some(1),
+        dp_rank_mask: Some(0b1),
+        prefill_pending_tokens: Some(12_000),
+        ..Default::default()
+    };
+    for (idx, kind) in [WorkerType::Prefill, WorkerType::Decode, WorkerType::Encode]
+        .into_iter()
+        .enumerate()
+    {
+        let worker: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new(format!("grpc://role-{idx}.invalid:50051"))
+                .worker_type(kind)
+                .connection_mode(ConnectionMode::Grpc)
+                .model(ModelCard::new("m"))
+                .health_config(no_health_check())
+                .build(),
+        );
+        worker.set_status(WorkerStatus::Ready);
+        registry.register(Arc::clone(&worker)).expect("register");
+        monitor.apply_pushed_load(&worker, 0, &record, t0);
+        assert_eq!(
+            worker.runtime_state().unwrap().unread(),
+            None,
+            "{kind:?} must not state unread tokens"
+        );
+    }
+    let reg = worker_with_mode("grpc://role-swap.invalid:50051", "m", ConnectionMode::Grpc);
+    registry.register(Arc::clone(&reg)).expect("register");
+    monitor.apply_pushed_load(&reg, 0, &record, t0);
+    assert_eq!(
+        reg.runtime_state().unwrap().unread().map(|(t, _)| t),
+        Some(12_000)
+    );
+    let prefill: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("grpc://role-swap.invalid:50051")
+            .worker_type(WorkerType::Prefill)
+            .connection_mode(ConnectionMode::Grpc)
+            .model(ModelCard::new("m"))
+            .health_config(no_health_check())
+            .build(),
+    );
+    prefill.set_status(WorkerStatus::Ready);
+    registry.register_or_replace(Arc::clone(&prefill));
+    monitor.apply_pushed_load(&prefill, 0, &record, t0 + Duration::from_millis(1));
+    assert_eq!(
+        prefill.runtime_state().unwrap().unread(),
+        None,
+        "replacing Regular with Prefill clears inherited unread count"
+    );
 }
 
 #[tokio::test]
@@ -1201,14 +1260,13 @@ async fn a_poll_answer_of_several_ranks_forgets_the_count_of_one() {
 }
 
 #[tokio::test]
-async fn a_singleton_placeholder_poll_preserves_unread_while_remap_and_monitor_stop_clear_it() {
+async fn placeholder_poll_preserves_singleton_while_multi_rank_placeholder_remap_evict_and_stop_clear(
+) {
     let t0 = Instant::now() + Duration::from_secs(1);
     let (registry, monitor) = build_monitor();
     let worker = worker_with_mode("grpc://ph-unread.invalid:50051", "m", ConnectionMode::Grpc);
     registry.register(Arc::clone(&worker)).expect("register");
     let state = worker.runtime_state().expect("a runtime");
-    let summary = PoolRoutingSummary::from_workers(std::slice::from_ref(&worker)).expect("summary");
-    assert_eq!(summary.unread_count(), Some(0));
 
     // A singleton placeholder push (dp_rank_count = 0, mask = 1) states unread tokens.
     let ph_push = common::EngineLoad {
@@ -1218,11 +1276,9 @@ async fn a_singleton_placeholder_poll_preserves_unread_while_remap_and_monitor_s
         ..Default::default()
     };
     monitor.apply_pushed_load(&worker, 0, &ph_push, t0);
-    assert_eq!(state.unread().map(|w| w.get() >> 8), Some(6_000));
-    assert_eq!(summary.unread_count(), Some(1));
+    assert_eq!(state.unread().map(|(t, _)| t), Some(6_000));
 
-    // Poll answer holding only that placeholder gets floored to dp_rank_count = 2 by floor_rank_count;
-    // the valid singleton placeholder's unread count must survive.
+    // Singleton placeholder poll (dp_rank_count = 1, floored to 2 by floor_rank_count) keeps count.
     let ph_poll = WorkerLoadResponse {
         dp_rank_count: 1,
         loads: vec![SchedulerLoadSnapshot {
@@ -1234,12 +1290,36 @@ async fn a_singleton_placeholder_poll_preserves_unread_while_remap_and_monitor_s
     };
     publish_poll_at(&monitor, &worker, t0 + Duration::from_millis(10), ph_poll);
     assert_eq!(
-        state.unread().map(|w| w.get() >> 8),
+        state.unread().map(|(t, _)| t),
         Some(6_000),
         "singleton placeholder floored to width 2 must keep its unread count"
     );
 
-    // An authoritative [0] -> [1] remap drops rank 0 even though width stays 1, clearing unread.
+    // Partial poll explicitly advertising dp_rank_count = 2 with only rank 0's placeholder clears.
+    let multi_ph_poll = WorkerLoadResponse {
+        dp_rank_count: 2,
+        loads: vec![SchedulerLoadSnapshot {
+            dp_rank: 0,
+            is_placeholder: true,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    publish_poll_at(
+        &monitor,
+        &worker,
+        t0 + Duration::from_millis(15),
+        multi_ph_poll,
+    );
+    assert_eq!(
+        state.unread(),
+        None,
+        "partial placeholder poll advertising two ranks must clear singleton unread"
+    );
+
+    // Authoritative [0] -> [1] remap drops rank 0 even though width stays 1, clearing unread.
+    monitor.apply_pushed_load(&worker, 0, &ph_push, t0 + Duration::from_millis(18));
+    assert_eq!(state.unread().map(|(t, _)| t), Some(6_000));
     let remap_poll = WorkerLoadResponse {
         dp_rank_count: 1,
         loads: vec![SchedulerLoadSnapshot {
@@ -1256,14 +1336,42 @@ async fn a_singleton_placeholder_poll_preserves_unread_while_remap_and_monitor_s
         remap_poll,
     );
     assert_eq!(state.unread(), None, "rank 0 departed on [0] -> [1] remap");
-    assert_eq!(summary.unread_count(), Some(0));
 
-    // Monitor stop (controller losing leadership) clears unread and decrements the summary.
-    monitor.apply_pushed_load(&worker, 0, &ph_push, t0 + Duration::from_millis(30));
-    assert_eq!(summary.unread_count(), Some(1));
+    // Evicting the pushed file (e.g. worker turns NotReady) clears unread.
+    monitor.apply_pushed_load(&worker, 0, &ph_push, t0 + Duration::from_millis(25));
+    assert_eq!(state.unread().map(|(t, _)| t), Some(6_000));
+    monitor.evict_worker_loads(&worker);
+    assert_eq!(state.unread(), None, "evicting pushed loads clears unread");
+
+    let next = worker_with_mode("grpc://ph-unread.invalid:50051", "m", ConnectionMode::Grpc);
+    registry.register_or_replace(Arc::clone(&next));
+    monitor.apply_pushed_load(&next, 0, &ph_push, t0 + Duration::from_millis(26));
+    assert_eq!(state.unread().map(|(t, _)| t), Some(6_000));
+    let stale_multi = WorkerLoadResponse {
+        dp_rank_count: 2,
+        loads: vec![SchedulerLoadSnapshot {
+            dp_rank: 0,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    publish_poll_at(
+        &monitor,
+        &worker,
+        t0 + Duration::from_millis(27),
+        stale_multi,
+    );
+    assert_eq!(
+        state.unread().map(|(t, _)| t),
+        Some(6_000),
+        "stale handle's multi-rank poll must not clear successor's unread"
+    );
+
+    // Monitor stop (controller losing leadership) clears unread.
+    monitor.apply_pushed_load(&next, 0, &ph_push, t0 + Duration::from_millis(30));
+    assert_eq!(state.unread().map(|(t, _)| t), Some(6_000));
     monitor.stop().await;
     assert_eq!(state.unread(), None, "monitor stop clears unread");
-    assert_eq!(summary.unread_count(), Some(0));
 }
 
 #[tokio::test]

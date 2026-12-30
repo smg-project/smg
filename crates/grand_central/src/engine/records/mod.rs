@@ -1369,7 +1369,6 @@ impl PoolRecords {
             source: Some(serial),
             keyed,
             sessions: live.row.sessions(),
-            unread: self.has_unread(),
         };
         if keep && kept.stands == of && kept.rows.len() == workers.len() {
             return KeptPrep::Standing(reported);
@@ -1381,34 +1380,6 @@ impl PoolRecords {
         KeptPrep::Copied(reported)
     }
 
-    #[inline(always)]
-    fn has_unread(&self) -> bool {
-        self.summary
-            .as_ref()
-            .map_or(!self.fixed.is_empty(), |s| s.unread_count() != Some(0))
-    }
-    #[inline(always)]
-    fn stamp_if(&self, on: bool, at: usize, w: &Arc<dyn Worker>, row: &mut Candidate) {
-        if on {
-            self.write_unread(at, w, row);
-        }
-    }
-    #[cold]
-    fn write_unread(&self, at: usize, w: &Arc<dyn Worker>, row: &mut Candidate) {
-        if let Some(load) = row.load.as_mut().filter(|_| row.role == Role::Single) {
-            load.unread = self.states.get(at).map_or_else(
-                || w.runtime_state().and_then(|s| s.unread()),
-                |s| s.unread(),
-            );
-        }
-    }
-    #[cold]
-    fn stamp_all(&self, rows: &mut [Candidate], workers: &[Arc<dyn Worker>]) {
-        for (at, (r, w)) in rows.iter_mut().zip(workers).enumerate() {
-            self.write_unread(at, w, r);
-        }
-    }
-
     /// Writes live health, counts, and age over [`Self::prepare_kept`] rows, keeping stamped fields.
     #[cfg(feature = "in-process")]
     #[inline(always)]
@@ -1418,7 +1389,7 @@ impl PoolRecords {
         kept: &'a mut KeptRows,
         prep: KeptPrep,
     ) -> (&'a mut [Candidate], bool) {
-        if let (false, KeptPrep::Standing(reported)) = (self.has_unread(), prep) {
+        if let KeptPrep::Standing(reported) = prep {
             if live.rest && kept.rested && (live.loads.is_none() || !live.stamps()) {
                 return (kept.rows.as_mut_slice(), reported);
             }
@@ -1475,9 +1446,6 @@ impl PoolRecords {
                 }),
             }
         }
-        if self.has_unread() {
-            self.stamp_all(rows, workers);
-        }
         (rows.as_mut_slice(), reported)
     }
 
@@ -1515,13 +1483,11 @@ impl PoolRecords {
             "the records are those of the list they are written from"
         );
         let counted = if REST { None } else { self.counted() };
-        let unread = self.has_unread();
         // A row at rest carries the copy's counts whatever the request counts: its word names none.
         let of = |source| Standing {
             source: Some(source),
             keyed: !REST && live.counted_key.is_some(),
             sessions: !REST && live.row.sessions(),
-            unread,
         };
         let reported = match live.loads {
             Some(loads) => {
@@ -1546,9 +1512,6 @@ impl PoolRecords {
                                 workers, live, rows, stands, counted, reported, of,
                             );
                         }
-                        if unread {
-                            self.stamp_all(rows, workers);
-                        }
                         reported.all
                     }
                     None => {
@@ -1564,7 +1527,6 @@ impl PoolRecords {
                                 Some(state) => live.write_counted(state, worker, &mut row),
                                 None => live.write::<REST>(worker, &mut row),
                             };
-                            self.stamp_if(unread, fixed.position as usize, worker, &mut row);
                             row
                         }));
                         all
@@ -1689,12 +1651,10 @@ impl PoolRecords {
                 .map(|reported| (reported.serial, reported.all)),
             None => Some((self.serial, self.fixed.is_empty())),
         };
-        let unread = self.has_unread();
         let standing = |source| Standing {
             source: Some(source),
             keyed: live.counted_key.is_some(),
             sessions: live.row.sessions(),
-            unread,
         };
         let reported = match source {
             Some((source, reported))
@@ -1721,7 +1681,6 @@ impl PoolRecords {
                     if stamps {
                         live.stamp(row);
                     }
-                    self.stamp_if(unread, at, worker, row);
                 }
             }
             None => {
@@ -1734,7 +1693,6 @@ impl PoolRecords {
                     if stamps {
                         live.stamp(row);
                     }
-                    self.stamp_if(unread, at, worker, row);
                 }
             }
         }
@@ -1911,7 +1869,6 @@ impl PoolRecords {
                 }
             }
         }
-        self.stamp_if(self.has_unread(), at, worker, &mut row);
         Some(row)
     }
 
@@ -2049,7 +2006,6 @@ struct Singly<'a> {
     has_reported: Cell<bool>,
     use_runtime: bool,
     simple: bool,
-    unread: bool,
 }
 
 impl<'a> Singly<'a> {
@@ -2113,13 +2069,12 @@ impl<'a> Singly<'a> {
             has_reported,
             use_runtime,
             simple: !live.counts_sessions() && live.verdicts.is_none(),
-            unread: records.has_unread(),
         }
     }
 
     #[inline(always)]
     fn held_simple_rows(&self) -> Option<&[Candidate]> {
-        if !self.live.rest && self.simple && !self.live.stamps() && !self.unread {
+        if !self.live.rest && self.simple && !self.live.stamps() {
             self.held
                 .as_deref()
                 .and_then(|held| held.as_deref())
@@ -2168,7 +2123,6 @@ impl<'a> Singly<'a> {
             && !self.live.row.window()
             && self.handles.len() == self.workers.len()
             && origin != i64::MIN
-            && !self.unread
         {
             self.scored_table.map(|table| (table, origin))
         } else {
@@ -2412,7 +2366,6 @@ impl<'a> Singly<'a> {
             *row = *reported;
             self.write_live::<REST>(at, worker, row);
             self.live.age(row);
-            self.records.stamp_if(self.unread, at, worker, row);
         } else {
             *row = *fixed;
             self.write_live::<REST>(at, worker, row);
@@ -2459,7 +2412,6 @@ impl<'a> Singly<'a> {
             } else {
                 self.apply_slow_report(worker, row);
             }
-            self.records.stamp_if(self.unread, at, worker, row);
         }
     }
 }
@@ -2509,7 +2461,6 @@ struct Standing {
     /// handed zero in both, which only the copy puts back.
     keyed: bool,
     sessions: bool,
-    unread: bool,
 }
 
 #[cfg(feature = "in-process")]

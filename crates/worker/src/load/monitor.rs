@@ -1631,9 +1631,6 @@ impl<G: Generation> WorkerMonitor<G> {
                 .then_some(observe_at)
                 .filter(|&obs| obs != sampled_at);
             stated.alone = alone;
-            if let Some(s) = &runtime {
-                s.state_unread(0, record.prefill_pending().filter(|_| alone));
-            }
             stated.verification = RankVerification::from_push(advertised);
             if file.pusher.dp_rank().is_none() {
                 file.coverage.observed |= rank_bit(dp_rank);
@@ -1680,6 +1677,13 @@ impl<G: Generation> WorkerMonitor<G> {
             record.reports_every_step(),
             record.prefill_pending(),
         );
+        if let Some(s) = &runtime {
+            let unread = record
+                .prefill_pending()
+                .filter(|_| alone)
+                .map(|t| u32::try_from(t).unwrap_or(u32::MAX));
+            liveness::on_pushed_unread(worker, s, unread);
+        }
         // A record feeds the DP-rank token cache nothing: its one reader is the HTTP pair router's
         // rank pick, and an HTTP worker pushes no records.
         if !file.queued {
@@ -2072,8 +2076,13 @@ impl<G: Generation> WorkerMonitor<G> {
         }
         let retained = file.report.loads.len();
         let departed = retained < on_file;
-        if let Some(s) = file.pusher.runtime_state().filter(|_| departed) {
-            s.state_unread(0, None);
+        if departed
+            || retained > 1
+            || (!stale_version && (width.polled > 1 || load.loads.len() > 1))
+        {
+            if let Some(s) = file.pusher.runtime_state() {
+                s.state_unread(0, None);
+            }
         }
         if file.pusher.dp_rank().is_none() {
             let ranks = if same_members {
@@ -2290,11 +2299,6 @@ impl<G: Generation> WorkerMonitor<G> {
                 if load.current_ranks().next().is_none() {
                     outcomes.push((worker, LoadOutcome::Empty));
                     continue;
-                }
-                let multi = load.loads.len() > 1
-                    || (load.dp_rank_count > 1 && !load.loads[0].is_placeholder);
-                if let Some(s) = worker.runtime_state().filter(|_| multi) {
-                    s.state_unread(0, None);
                 }
                 let load = Arc::new(load);
                 let mut report =
@@ -2943,6 +2947,9 @@ impl<G: Generation> WorkerMonitor<G> {
                 if let Some(file) = report {
                     self.unqueue(&file);
                     evicted_push = true;
+                    if let Some(s) = worker.runtime_state() {
+                        s.state_unread(0, None);
+                    }
                 }
             }
             if !self.worker_registry.is_current_handle(worker) {
@@ -13760,6 +13767,9 @@ mod native_loads_tests {
         let record = EngineLoad {
             running_requests: 1,
             load_only: true,
+            dp_rank_count: Some(1),
+            dp_rank_mask: Some(1),
+            prefill_pending_tokens: Some(9_000),
             ..Default::default()
         };
         let push = |worker: &Arc<dyn Worker>| {
@@ -13767,12 +13777,15 @@ mod native_loads_tests {
         };
         let marked =
             |worker: &Arc<dyn Worker>| worker.runtime_state().unwrap().pushes_load_records();
+        let unread =
+            |worker: &Arc<dyn Worker>| worker.runtime_state().unwrap().unread().map(|(t, _)| t);
         let replaced_by = |url: &str, runtime: RuntimeType| {
             let old = reg_worker(&registry, url, |b| {
                 grpc(b).runtime_type(RuntimeType::Sglang)
             });
             push(&old);
             assert!(marked(&old), "{url}: a registered worker's record marks it");
+            assert_eq!(unread(&old), Some(9_000));
             let new: Arc<dyn Worker> = Arc::new(
                 grpc(BasicWorkerBuilder::new(url))
                     .runtime_type(runtime)
@@ -13789,6 +13802,11 @@ mod native_loads_tests {
         assert!(
             !marked(&new),
             "a replaced worker's record is not its replacement's"
+        );
+        assert_eq!(
+            unread(&new),
+            None,
+            "a replaced engine's late push must not restore unread tokens on a different engine"
         );
         std::thread::sleep(Duration::from_millis(5));
         liveness::sweep_with(
@@ -13809,12 +13827,18 @@ mod native_loads_tests {
         assert!(registry.is_current_handle(&old));
         push(&old);
         assert!(!marked(&new), "another engine's record before the swap");
+        assert_eq!(
+            unread(&new),
+            None,
+            "another engine's late push before registry swap must not write unread"
+        );
 
         // The same engine, whose replacement was added without a stream.
         let (old, new) = replaced_by("grpc://late-streamless.invalid:1", RuntimeType::Sglang);
         registry.register_or_replace(Arc::clone(&new));
         assert!(marked(&new), "the same engine's mark stays across the swap");
         monitor.retire_pushed_loads(&new);
+        assert_eq!(unread(&new), None, "retiring pushed loads clears unread");
         push(&old);
         assert!(
             !marked(&new),
@@ -13822,6 +13846,7 @@ mod native_loads_tests {
         );
         push(&new);
         assert!(marked(&new), "the replacement's own record marks it");
+        assert_eq!(unread(&new), Some(9_000));
     }
 
     #[tokio::test(start_paused = true)]

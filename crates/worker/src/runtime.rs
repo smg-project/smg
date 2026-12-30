@@ -6,7 +6,6 @@ use std::{
     collections::{BTreeMap, VecDeque},
     fmt,
     marker::PhantomData,
-    num::NonZeroU32,
     sync::{
         atomic::{
             fence, AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering,
@@ -500,8 +499,6 @@ impl DecodeMembers {
 /// decrement `counts[before]` before incrementing `counts[after]`; decrement `seq`.
 /// `RoutingMutationGuard` adds `EPOCH_STEP + 1` before storing any fact and subtracts `1` after
 /// publication (`mark_pending` applies active guards to summaries attaching mid-mutation).
-const UNREAD_INIT_BIT: usize = 1 << (usize::BITS - 1);
-
 #[derive(Debug)]
 pub struct PoolRoutingSummary {
     len: usize,
@@ -509,7 +506,6 @@ pub struct PoolRoutingSummary {
     seq: AtomicU64,
     pending_init: AtomicUsize,
     decode_members: DecodeMembers,
-    unread: AtomicUsize,
 }
 
 impl PoolRoutingSummary {
@@ -520,14 +516,7 @@ impl PoolRoutingSummary {
             seq: AtomicU64::new(if len == 0 { 0 } else { EPOCH_STEP + 1 }),
             pending_init: AtomicUsize::new(usize::from(len != 0)),
             decode_members,
-            unread: AtomicUsize::new(if len == 0 { 0 } else { UNREAD_INIT_BIT }),
         })
-    }
-
-    #[inline(always)]
-    pub fn unread_count(&self) -> Option<usize> {
-        let w = self.unread.load(Ordering::Acquire);
-        (w & UNREAD_INIT_BIT == 0).then_some(w)
     }
 
     /// Precomputed membership signature over the worker handle incarnations in this published pool,
@@ -539,7 +528,6 @@ impl PoolRoutingSummary {
 
     fn complete_init_step(&self) {
         if self.pending_init.fetch_sub(1, Ordering::AcqRel) == 1 {
-            self.unread.fetch_and(!UNREAD_INIT_BIT, Ordering::Release);
             self.seq.fetch_sub(1, Ordering::Release);
         }
     }
@@ -976,8 +964,16 @@ impl LoadTimeline {
     }
 }
 
+const UNREAD_STATED_BIT: u64 = 1 << 39;
+static UNREAD_WORKERS: AtomicUsize = AtomicUsize::new(0);
 static NEXT_UNREAD_STREAM: AtomicU32 = AtomicU32::new(1);
 thread_local! { static UNREAD_STREAM: std::cell::Cell<u32> = const { std::cell::Cell::new(0) }; }
+
+/// Whether any regular worker runtime in this process currently states an unread prompt count.
+#[inline(always)]
+pub fn any_unread_workers() -> bool {
+    UNREAD_WORKERS.load(Ordering::Acquire) != 0
+}
 pub(crate) fn next_unread_stream() -> u32 {
     (NEXT_UNREAD_STREAM.fetch_add(2, Ordering::Relaxed) & 0xFF_FFFF) | 1
 }
@@ -2050,14 +2046,10 @@ impl WorkerRuntime {
             return;
         };
         let state = classify_summary_bucket(self.published_state.load(Ordering::Relaxed));
-        let has_unread = self.unread.load(Ordering::Relaxed) & 0xFFFF_FFFF != 0;
         loop {
             if let Some(summary) = node.observer.upgrade() {
                 let _ = summaries.push(&summary);
                 summary.counts[state as usize].fetch_add(1, Ordering::AcqRel);
-                if has_unread {
-                    summary.unread.fetch_add(1, Ordering::AcqRel);
-                }
                 summary.complete_init_step();
             }
             let Some(next) = node.next.as_ref().cloned() else {
@@ -2088,9 +2080,6 @@ impl WorkerRuntime {
         if let Some(mut guard) = self.routing_summaries.try_lock() {
             let replaced = guard.push(summary);
             let code = self.published_state.load(Ordering::Relaxed);
-            if self.unread.load(Ordering::Relaxed) & 0xFFFF_FFFF != 0 {
-                summary.unread.fetch_add(1, Ordering::AcqRel);
-            }
             self.unlock_and_drain(guard);
             drop(replaced);
             return Some(classify_summary_bucket(code));
@@ -2409,6 +2398,7 @@ impl WorkerRuntime {
         }
         self.pushed_loads.store(false, Ordering::Relaxed);
         self.engine_stalled.store(false, Ordering::Relaxed);
+        self.state_unread(0, None);
         true
     }
 
@@ -3259,55 +3249,55 @@ impl WorkerRuntime {
         self.processed_counter.fetch_add(1, Ordering::Relaxed);
     }
 
-    fn set_unread(&self, only: Option<u64>, next: Option<(u32, u64)>) {
-        if next.is_none() && self.unread.load(Ordering::Acquire) & 0xFFFF_FFFF == 0 {
-            return;
-        }
-        let mut s = self.routing_summaries.lock();
-        let cur = self.unread.load(Ordering::Relaxed);
-        let (was, want) = (cur & 0xFFFF_FFFF != 0, next.is_some());
-        let w = match next {
+    fn update_unread(&self, only_gen: Option<u64>, next: Option<(u32, u32)>) {
+        let step = |cur: u64| match next {
             Some((g, t)) => {
-                u64::from(g & 0xFF_FFFF) << 40
-                    | u64::from(((cur >> 32) as u8).wrapping_add(1).max(1)) << 32
-                    | (t.min(0xFF_FFFF) + 1)
+                let seq = ((((cur >> 32) & 0x7F) as u8).wrapping_add(1) & 0x7F).max(1);
+                Some(
+                    u64::from(g & 0xFF_FFFF) << 40
+                        | UNREAD_STATED_BIT
+                        | u64::from(seq) << 32
+                        | u64::from(t),
+                )
             }
-            None if was && only.is_none_or(|g| cur >> 40 == g) => cur & !0xFFFF_FFFF,
-            None => return self.unlock_and_drain(s),
+            None => (cur & UNREAD_STATED_BIT != 0 && only_gen.is_none_or(|g| cur >> 40 == g))
+                .then_some(cur & !(UNREAD_STATED_BIT | 0xFFFF_FFFF)),
         };
-        self.unread.store(w, Ordering::Release);
-        if was != want {
-            let hit = |(w, wt): &(Weak<PoolRoutingSummary>, usize)| {
-                let d = if want { *wt } else { wt.wrapping_neg() };
-                w.upgrade()
-                    .inspect(|p| _ = p.unread.fetch_add(d, Ordering::AcqRel))
-                    .is_some()
-            };
-            for e in &mut s.inline {
-                if e.as_ref().is_some_and(|x| !hit(x)) {
-                    *e = None;
-                }
+        if let Ok(prev) = self
+            .unread
+            .try_update(Ordering::Release, Ordering::Relaxed, step)
+        {
+            if (prev & UNREAD_STATED_BIT != 0) != next.is_some() {
+                let d = if next.is_some() { 1 } else { usize::MAX };
+                UNREAD_WORKERS.fetch_add(d, Ordering::AcqRel);
             }
-            s.overflow.retain(hit);
         }
-        self.unlock_and_drain(s);
     }
-    pub fn state_unread(&self, stream_gen: u32, stated: Option<u64>) {
+
+    /// Records or clears a one-rank worker's full-width `u32` unread prompt tokens, tagged by
+    /// `stream_gen` (`0` uses the active stream's generation on this thread; outside a stream, `0`).
+    pub fn state_unread(&self, stream_gen: u32, stated: Option<u32>) {
         let g = if stream_gen != 0 {
             stream_gen
         } else {
             UNREAD_STREAM.with(std::cell::Cell::get)
         };
-        self.set_unread(None, stated.map(|t| (g, t)));
+        self.update_unread(None, stated.map(|t| (g, t)));
     }
+
+    /// Clears the unread count only if it was written under `stream_gen`.
     pub fn forget_unread_of(&self, stream_gen: u32) {
-        self.set_unread(Some(u64::from(stream_gen & 0xFF_FFFF)), None);
+        self.update_unread(Some(u64::from(stream_gen & 0xFF_FFFF)), None);
     }
-    pub fn unread(&self) -> Option<NonZeroU32> {
+
+    /// Returns `(prefill_pending_tokens, report_seq)` (full `u32` wire count and `1..=127`
+    /// sequence) when this worker currently states an unread prompt count.
+    #[inline(always)]
+    pub fn unread(&self) -> Option<(u32, u8)> {
         let w = self.unread.load(Ordering::Acquire);
-        let t = (w & 0xFFFF_FFFF).checked_sub(1)?;
-        NonZeroU32::new(((t as u32) << 8) | (((w >> 32) & 0xFF) as u32))
+        (w & UNREAD_STATED_BIT != 0).then_some((w as u32, ((w >> 32) & 0x7F) as u8))
     }
+
     pub fn is_overloaded(&self) -> bool {
         self.facts().overloaded()
     }
@@ -3356,6 +3346,14 @@ impl WorkerRuntime {
         // invalidates a node pushed concurrently, or `from_workers` sees the caller's `superseded`.
         fence(Ordering::SeqCst);
         self.touch_summaries(0, true);
+    }
+}
+
+impl Drop for WorkerRuntime {
+    fn drop(&mut self) {
+        if *self.unread.get_mut() & UNREAD_STATED_BIT != 0 {
+            UNREAD_WORKERS.fetch_sub(1, Ordering::AcqRel);
+        }
     }
 }
 

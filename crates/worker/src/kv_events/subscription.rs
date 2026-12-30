@@ -1317,6 +1317,18 @@ impl Rounds {
         let on_load = |b: &KvEventBatch, l: &EngineLoad, r, s| {
             let _s = enter_unread_stream(last.1);
             if let Some(roster) = Self::forward_record(sub, b, l, r, s) {
+                if let Some(prev) = last.0.as_ref().filter(|p| !Arc::ptr_eq(p, &roster)) {
+                    for rt in prev.all().iter().filter_map(|w| w.runtime_state()) {
+                        let kept = roster
+                            .all()
+                            .iter()
+                            .filter_map(|w| w.runtime_state())
+                            .any(|cur| Arc::ptr_eq(&cur, &rt));
+                        if !kept {
+                            rt.forget_unread_of(last.1);
+                        }
+                    }
+                }
                 last.0 = Some(roster);
             }
         };
