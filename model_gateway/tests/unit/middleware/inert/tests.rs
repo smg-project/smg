@@ -9,7 +9,6 @@ use tower::ServiceExt;
 
 use super::*;
 
-/// A layer whose service refuses every request, for the active arm.
 #[derive(Clone)]
 struct Refuse;
 

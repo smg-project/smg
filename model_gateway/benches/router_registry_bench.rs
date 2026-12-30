@@ -4,7 +4,6 @@ use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion};
 use smg::routers::{common::snapshot::WorkerRegistry, grpc::backend_client::BasicWorkerBuilder};
 use smg_worker::{health::circuit_breaker::CircuitBreakerConfig, identity::basic::WorkerType};
 
-// Helper to populate registry
 fn setup_registry(count: usize) -> Arc<WorkerRegistry> {
     let registry = Arc::new(WorkerRegistry::new());
 
@@ -32,18 +31,15 @@ fn setup_registry(count: usize) -> Arc<WorkerRegistry> {
 fn bench_optimizations(c: &mut Criterion) {
     let mut group = c.benchmark_group("Registry Optimizations");
 
-    // We test with 5000 workers to simulate high load
     let size = 5000;
     let registry = setup_registry(size);
 
-    //  The OLD method (Slow: Allocates vector + Clones ARCs)
     group.bench_function(BenchmarkId::new("Old: get_all()", size), |b| {
         b.iter(|| {
             black_box(registry.get_all());
         });
     });
 
-    //  The NEW method (Fast: O(1) Lookup, Zero Allocation)
     group.bench_function(
         BenchmarkId::new("New: get_worker_distribution()", size),
         |b| {

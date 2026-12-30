@@ -1,9 +1,6 @@
-//! The Python built-ins transformers applies to model output, reproduced
-//! exactly (Python 3.12): `str.strip()`, `int()`, `float()`, truthiness and
-//! `json.loads`. serde_json's parser is not used for `json.loads`: it rounds
-//! some floats differently (the workspace does not enable `float_roundtrip`),
-//! turns integers beyond u64 into floats, stops 128 levels deep, and rejects
-//! `NaN`, `Infinity` and lone surrogates, which Python accepts.
+//! The Python 3.12 built-ins transformers applies to model output, reproduced exactly. serde_json's
+//! parser differs from `json.loads` in float rounding, big integers, depth, NaN and lone
+//! surrogates.
 
 use std::cell::Cell;
 
@@ -13,19 +10,12 @@ use crate::error::Taint;
 
 thread_local! {
     static OTHER_PLACEHOLDERS: Cell<bool> = const { Cell::new(false) };
-    /// A JSON key holding a stand-in was given twice where the text also
-    /// holds one of its characters.
     static KEY_CLASH: Cell<bool> = const { Cell::new(false) };
 }
 
-/// `compute`'s value, and why it holds a value JSON cannot hold, if it still
-/// does. A placeholder can be dropped on the way (by a transform that does not
-/// use it, or a key given twice), so a marked value is computed again with
-/// other placeholders; one no placeholder reached comes out the same, keys in
-/// the same order (`Map`'s `==` ignores the order). The mark stays where a
-/// JSON key with a lone surrogate's stand-in may have met the same text as a
-/// real key. The flags this sets are thread-local: `compute` must run to its
-/// end on this thread, without calling this again.
+/// A tainted value is computed again with other placeholders; the taint is dropped only where both
+/// serialize the same. The flags this sets are thread-local: `compute` must run to its end on this
+/// thread, without calling this again.
 pub(crate) fn unless_unreached<E>(
     compute: impl Fn() -> Result<(Value, Taint), E>,
 ) -> Result<(Value, Taint), E> {
@@ -46,8 +36,7 @@ fn other_placeholders() -> bool {
     OTHER_PLACEHOLDERS.get()
 }
 
-/// The first of the private-use characters that stand in for the 2,048 lone
-/// surrogates, one each.
+/// The first of the private-use characters that stand in for the 2,048 lone surrogates, one each.
 fn stand_in_base() -> u32 {
     if other_placeholders() {
         0x10_0000
@@ -66,12 +55,10 @@ pub(crate) fn is_space(c: char) -> bool {
     c.is_whitespace() || ('\u{1c}'..='\u{1f}').contains(&c)
 }
 
-/// `str.strip()`.
 pub(crate) fn strip(s: &str) -> &str {
     s.trim_matches(is_space)
 }
 
-/// `bool(value)`.
 pub(crate) fn truthy(value: &Value) -> bool {
     match value {
         Value::Null => false,
@@ -83,7 +70,6 @@ pub(crate) fn truthy(value: &Value) -> bool {
     }
 }
 
-/// `value == 1` (true for 1, 1.0 and True).
 pub(crate) fn equals_one(value: &Value) -> bool {
     match value {
         Value::Bool(b) => *b,
@@ -92,7 +78,6 @@ pub(crate) fn equals_one(value: &Value) -> bool {
     }
 }
 
-/// `type(value).__name__`, for messages.
 pub(crate) fn type_name(value: &Value) -> &'static str {
     match value {
         Value::Null => "NoneType",
@@ -117,7 +102,6 @@ const DIGIT_ZEROS: [u32; 68] = [
     0x1fbf0,
 ];
 
-/// The ASCII digit for a Unicode decimal digit.
 fn ascii_digit(c: char) -> Option<char> {
     let c = u32::from(c);
     let i = DIGIT_ZEROS.partition_point(|&zero| zero <= c);
@@ -125,8 +109,7 @@ fn ascii_digit(c: char) -> Option<char> {
     (digit < 10).then(|| char::from_digit(digit, 10))?
 }
 
-/// What `int()` and `float()` parse: the text without surrounding whitespace
-/// (White_Space, unlike `strip()`), with decimal digits made ASCII.
+/// The text without surrounding White_Space (unlike `strip()`), with decimal digits made ASCII.
 fn numeric_ascii(s: &str) -> Option<String> {
     s.trim_matches(char::is_whitespace)
         .chars()
@@ -140,7 +123,6 @@ fn numeric_ascii(s: &str) -> Option<String> {
         .collect()
 }
 
-/// ASCII digits, with single underscores between them (PEP 515).
 fn is_digits(s: &str) -> bool {
     s.split('_')
         .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
@@ -149,7 +131,6 @@ fn is_digits(s: &str) -> bool {
 /// Python 3.12 refuses to convert integer strings longer than this.
 const MAX_STR_DIGITS: usize = 4300;
 
-/// An integer as JSON, or a placeholder (with the reason) when it does not fit.
 pub(crate) fn int_value(negative: bool, digits: &str) -> (Value, Taint) {
     let magnitude = digits.trim_start_matches('0');
     let value = match magnitude.parse::<u64>() {
@@ -181,7 +162,6 @@ pub(crate) fn int(s: &str) -> Option<(Value, Taint)> {
     (digits.len() <= MAX_STR_DIGITS).then(|| int_value(negative, &digits))
 }
 
-/// `float(s)`, or `None` where Python raises `ValueError`.
 pub(crate) fn float(s: &str) -> Option<f64> {
     let s = numeric_ascii(s)?;
     let body = s
@@ -208,7 +188,6 @@ pub(crate) fn float(s: &str) -> Option<f64> {
     s.replace('_', "").parse().ok()
 }
 
-/// A float as JSON, or a placeholder (with the reason) for NaN and infinities.
 pub(crate) fn float_value(f: f64) -> (Value, Taint) {
     match serde_json::Number::from_f64(f) {
         Some(n) => (Value::Number(n), None),
@@ -219,19 +198,13 @@ pub(crate) fn float_value(f: f64) -> (Value, Taint) {
     }
 }
 
-/// Why `json.loads` failed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum JsonError {
-    /// `json.JSONDecodeError`.
     Decode,
-    /// A plain `ValueError`: an integer longer than 4,300 digits.
     Digits,
-    /// Nested [`JSON_DEPTH_LIMIT`] deep; Python raises `RecursionError` only
-    /// near its C recursion limit.
     Recursion,
 }
 
-/// The nesting depth at which `json_loads` stops.
 pub(crate) const JSON_DEPTH_LIMIT: usize = 512;
 
 /// `json.loads(s)`. A value JSON cannot hold is replaced by a placeholder of
@@ -263,9 +236,7 @@ struct Json<'a> {
     s: &'a str,
     i: usize,
     taint: Taint,
-    /// A stand-in character that is not a lone surrogate's was read.
     stand_in_text: bool,
-    /// An object key holding a stand-in character was given twice.
     stand_in_key_twice: bool,
 }
 
@@ -417,8 +388,7 @@ impl Json<'_> {
         }
     }
 
-    /// `\uXXXX`, joined with a following low surrogate escape; a lone
-    /// surrogate becomes its stand-in and taints the value.
+    /// A lone surrogate becomes its stand-in and taints the value.
     fn unicode_escape(&mut self) -> Result<char, JsonError> {
         let unit = self.hex4()?;
         if (0xd800..0xdc00).contains(&unit) && self.s[self.i..].starts_with("\\u") {

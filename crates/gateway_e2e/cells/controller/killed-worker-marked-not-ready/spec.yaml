@@ -1,0 +1,9 @@
+# Round-robin over healthy workers, and no admission.
+apiVersion: smg.policy/v1
+profiles:
+  default:
+    filter: [healthy]
+    pick: round-robin
+bindings:
+  - match: { model: "*" }
+    profile: default

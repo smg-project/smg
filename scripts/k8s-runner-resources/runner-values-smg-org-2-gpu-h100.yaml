@@ -1,0 +1,5 @@
+githubConfigUrl: https://github.com/smg-project
+runnerGroup: smg-cpu
+runnerScaleSetName: smg-org-2-gpu-h100
+minRunners: 0
+maxRunners: 8

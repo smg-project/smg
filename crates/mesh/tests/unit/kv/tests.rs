@@ -29,10 +29,6 @@ fn test_configure_crdt_prefix() {
 
 #[test]
 fn test_configs_prefix_auto_registered() {
-    // The `config:` prefix is always registered at construction;
-    // gateway code must not have to call configure_crdt_prefix for
-    // it, and a redundant call would panic per the one-configure-
-    // per-prefix rule.
     let kv = MeshKV::new("test-node".to_string());
     assert!(kv.is_prefix_configured("config:"));
     let configs = kv.configs();
@@ -54,10 +50,6 @@ fn test_configs_put_get_round_trip() {
 #[test]
 #[should_panic(expected = "already configured")]
 fn test_configure_config_prefix_twice_panics() {
-    // Application code must not try to reconfigure `config:` — the
-    // auto-registration at MeshKV::new() already owns the slot.
-    // This guards against accidental reconfiguration that would
-    // replace the merge strategy or subscriber capacity.
     let kv = MeshKV::new("test-node".to_string());
     kv.configure_crdt_prefix("config:", MergeStrategy::LastWriterWins);
 }
@@ -183,7 +175,6 @@ async fn test_crdt_subscribe_delete() {
     ns.put("worker:7", b"healthy".to_vec());
     ns.delete("worker:7");
 
-    // First event: put
     let (key, value) = tokio::time::timeout(Duration::from_millis(100), sub.receiver.recv())
         .await
         .expect("timeout")
@@ -191,7 +182,6 @@ async fn test_crdt_subscribe_delete() {
     assert_eq!(key, "worker:7");
     assert!(value.is_some());
 
-    // Second event: delete
     let (key, value) = tokio::time::timeout(Duration::from_millis(100), sub.receiver.recv())
         .await
         .expect("timeout")
@@ -221,7 +211,6 @@ fn test_targeted_backpressure_drops_oldest() {
         total_bytes <= 20,
         "buffer should be within limit, got {total_bytes}"
     );
-    // Oldest entry (m1) should have been dropped, keeping m2 and m3.
     assert_eq!(drained.len(), 2);
     assert_eq!(drained[0].1, "tree:page:m2");
     assert_eq!(drained[1].1, "tree:page:m3");
@@ -246,7 +235,6 @@ fn test_drain_targeted_buffer() {
     assert_eq!(entries[0].0, "peer-A");
     assert_eq!(entries[1].0, "peer-B");
 
-    // Buffer should be empty after drain.
     let entries2 = ns.drain_targeted_buffer();
     assert!(entries2.is_empty());
 }
@@ -268,7 +256,6 @@ fn test_collect_round_batch() {
     assert_eq!(batch.targeted_entries.len(), 1);
     assert_eq!(batch.targeted_entries[0].0, "peer-A");
 
-    // Second collect should be empty (buffers drained).
     let batch2 = kv.collect_round_batch();
     assert!(batch2.targeted_entries.is_empty());
 }
@@ -310,4 +297,96 @@ fn test_duplicate_drain_registration_panics() {
 
     let _h1 = ns.register_drain(Box::new(Vec::new));
     let _h2 = ns.register_drain(Box::new(Vec::new)); // panics
+}
+
+#[tokio::test]
+async fn test_subscribe_with_sender_delivers_remote_peer_id() {
+    let kv = MeshKV::new("router-1".to_string());
+    let ns = kv.configure_stream_prefix(
+        "td:",
+        StreamConfig {
+            max_buffer_bytes: 2048,
+            routing: StreamRouting::Broadcast,
+        },
+    );
+    assert_eq!(ns.max_buffer_bytes(), 2048);
+
+    let mut plain = ns.subscribe("");
+    let mut with_sender = ns.subscribe_with_sender("");
+    let dropped_sub = ns.subscribe_with_sender("");
+    drop(dropped_sub);
+
+    let peer_arc: Arc<str> = Arc::from("router-0");
+    kv.notify_subscribers_from(
+        Some(&peer_arc),
+        "td:m1",
+        Some(vec![Bytes::from_static(b"p1")]),
+    );
+    kv.notify_subscribers_from(None, "td:m2", Some(vec![Bytes::from_static(b"p2")]));
+
+    let (k1, v1) = plain.receiver.try_recv().expect("plain event 1");
+    assert_eq!(k1, "td:m1");
+    assert_eq!(v1, Some(vec![Bytes::from_static(b"p1")]));
+    let (k2, _) = plain.receiver.try_recv().expect("plain event 2");
+    assert_eq!(k2, "td:m2");
+
+    let (peer1, pk1, pv1) = with_sender.receiver.try_recv().expect("peer event 1");
+    let peer1_arc = peer1.expect("remote peer name");
+    assert_eq!(peer1_arc.as_ref(), "router-0");
+    assert!(
+        Arc::ptr_eq(&peer1_arc, &peer_arc),
+        "queued event must share the sender Arc<str> instead of cloning a new String"
+    );
+    assert_eq!(pk1, "td:m1");
+    assert_eq!(pv1, Some(vec![Bytes::from_static(b"p1")]));
+
+    let (peer2, pk2, _) = with_sender.receiver.try_recv().expect("peer event 2");
+    assert_eq!(peer2, None);
+    assert_eq!(pk2, "td:m2");
+
+    assert_eq!(
+        kv.subscriber_registry
+            .subscribers
+            .get("td:")
+            .map(|v| v.len()),
+        Some(2),
+        "closed subscription sender must be pruned on notify"
+    );
+}
+
+#[test]
+fn test_register_prunes_closed_subscribers_and_empty_buckets_before_notify() {
+    let kv = MeshKV::new("router-1".to_string());
+    let ns = kv.configure_stream_prefix(
+        "td:",
+        StreamConfig {
+            max_buffer_bytes: 2048,
+            routing: StreamRouting::Broadcast,
+        },
+    );
+
+    let stale_plain = ns.subscribe("stale-a");
+    drop(stale_plain);
+    let live_a = ns.subscribe("live-a");
+    assert!(
+        !kv.subscriber_registry
+            .subscribers
+            .contains_key("td:stale-a"),
+        "plain register must prune empty closed prefix buckets before notify"
+    );
+    assert!(kv.subscriber_registry.subscribers.contains_key("td:live-a"));
+
+    let stale_peer = ns.subscribe_with_sender("stale-b");
+    drop(stale_peer);
+    let live_b = ns.subscribe_with_sender("live-b");
+    assert!(
+        !kv.subscriber_registry
+            .subscribers
+            .contains_key("td:stale-b"),
+        "peer register must prune empty closed prefix buckets before notify"
+    );
+    assert!(kv.subscriber_registry.subscribers.contains_key("td:live-b"));
+    assert_eq!(kv.subscriber_registry.subscribers.len(), 2);
+
+    drop((live_a, live_b));
 }

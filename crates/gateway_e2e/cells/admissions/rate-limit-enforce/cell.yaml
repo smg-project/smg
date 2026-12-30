@@ -1,0 +1,45 @@
+shows: An enforced budget of requests a minute passes its amount, then refuses with 429 policy_rate_limit_exceeded and a Retry-After of the wait for the next request's refill.
+
+workers:
+  - name: a
+
+script:
+  - mark: start
+  - send: { as: within, count: 2 }
+  - send: { as: over, count: 3 }
+
+expect:
+  - answers:
+      of: within
+      status: 200
+      worker: { a: 2 }
+  # rate-limit-tenants.md: the bucket "starts full" and "refills evenly,
+  # the whole amount in a minute", so one request every 30 seconds; and
+  # `Retry-After` "is the wait until every limit that refused has room for
+  # the request, rounded up to a whole second": 30 less the seconds since
+  # the budget's first use.
+  - answers:
+      of: over
+      status: 429
+      code: policy_rate_limit_exceeded
+      headers:
+        retry-after: { min: 30, max: 30, less_seconds_since: start }
+  - answers:
+      of: over
+      status: 429
+      headers:
+        retry-after: { min: 1 }
+  - received: { a: 2 }
+  - metric:
+      name: smg_policy_admission_rate_limit_requests_total
+      labels: { admission: rpm, result: passed }
+      is: 2
+  - metric:
+      name: smg_policy_admission_rate_limit_requests_total
+      labels: { admission: rpm, result: refused, amount: requests }
+      is: 3
+  # No request to the gateway stays open, so it reads every body whole.
+  - metric:
+      name: smg_router_request_body_path_total
+      labels: { path: buffered }
+      is: 5

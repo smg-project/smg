@@ -1,0 +1,28 @@
+shows: Under a session cap of one each request of a key whose gRPC worker carries one of its requests moves to the next worker, so three in flight take three workers.
+
+workers:
+  # Each answers a request after a minute: every request stays in flight
+  # for the cell's whole length.
+  - name: a
+    wire: grpc
+    args: [--gen-ms, "60000"]
+  - name: b
+    wire: grpc
+    args: [--gen-ms, "60000"]
+  - name: c
+    wire: grpc
+    args: [--gen-ms, "60000"]
+
+script:
+  # Each request is still in flight when the next comes. Under a cap of 2
+  # the second would follow the pin to its worker.
+  - send: { as: first, open: true, headers: { x-session-id: talk-1 } }
+  - send: { as: second, open: true, headers: { x-session-id: talk-1 } }
+  - send: { as: third, open: true, headers: { x-session-id: talk-1 } }
+
+expect:
+  - received: { a: 1, b: 1, c: 1 }
+  # One key, one entry, wherever its pin moved.
+  - metric:
+      name: smg_manual_policy_cache_entries
+      is: 1

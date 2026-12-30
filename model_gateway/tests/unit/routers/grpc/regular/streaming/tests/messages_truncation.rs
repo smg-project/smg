@@ -1,9 +1,5 @@
-//! The stop reason of an engine `length` finish on the Messages paths. The
-//! engines report the request's budget and the model's window alike as
-//! `length`; the gateway tells them apart from the counts
-//! (`MessagesResponseSpec::length_stop_reason`) on the stream, on the whole
-//! answer, and under Symphony's reader, whose own stop reason is the
-//! engine's finish.
+//! The engines report the request's budget and the model's window alike as `length`; the gateway
+//! tells them apart from the counts.
 
 use serde_json::Value;
 use smg_grpc_client::vllm_engine::{proto, proto::generate_response::Response as GenerationEvent};
@@ -19,8 +15,6 @@ use super::{
 };
 use crate::routers::grpc::spec::MessagesResponseSpec;
 
-/// A `length` finish of `output` as the engine reports it: its ids, its count
-/// and the prompt's count as the engine held it.
 fn length_finish(prompt_tokens: u32, output: &str) -> proto::GenerateResponse {
     let mut done = complete(0, "length");
     if let Some(GenerationEvent::Complete(complete)) = done.response.as_mut() {
@@ -31,18 +25,15 @@ fn length_finish(prompt_tokens: u32, output: &str) -> proto::GenerateResponse {
     done
 }
 
-/// A plain spec of `max_tokens` with the worker's window and a rendered
-/// count two short of the engine's `prompt_tokens`: the window is judged on
-/// the engine's count, as media expanded on the worker would require.
 fn spec(max_tokens: u32, prompt_tokens: u32, context_window: Option<u32>) -> MessagesResponseSpec {
     let mut spec = messages_spec(false);
     spec.max_tokens = max_tokens;
+    // Two short of the engine's count, so a window judged on the rendered count fails a case.
     spec.prompt_tokens = prompt_tokens.saturating_sub(2);
     spec.context_window = context_window;
     spec
 }
 
-/// The `message_delta` stop reason of a stream's events.
 fn streamed_stop_reason(events: &[Value]) -> String {
     let delta = events
         .iter()
@@ -54,8 +45,6 @@ fn streamed_stop_reason(events: &[Value]) -> String {
         .to_string()
 }
 
-/// The stream's stop reason for a three-token answer the engine cut at
-/// `length`, holding a prompt of `prompt_tokens`.
 async fn stream_cut_at_length(spec: MessagesResponseSpec, prompt_tokens: u32) -> String {
     let (stream, server) = scripted_stream(
         vec![chunk(0, "abc"), length_finish(prompt_tokens, "abc")],
@@ -81,8 +70,6 @@ async fn stream_cut_at_length(spec: MessagesResponseSpec, prompt_tokens: u32) ->
     streamed_stop_reason(&events)
 }
 
-/// The whole answer's stop reason for the same cut, read by the older parsers
-/// or by Symphony's reader (the spec's assignment decides).
 async fn whole_answer_cut_at_length(spec: MessagesResponseSpec, prompt_tokens: u32) -> String {
     let (stream, server) = scripted_stream(vec![length_finish(prompt_tokens, "abc")], "0").await;
     let tokenizer: Arc<dyn Tokenizer> = Arc::new(CharacterTokenizer::default());
@@ -107,9 +94,6 @@ async fn whole_answer_cut_at_length(spec: MessagesResponseSpec, prompt_tokens: u
         .to_string()
 }
 
-/// The cases: the budget used whole is `max_tokens`; a cut short of the
-/// budget, or one that fills the worker's window with the prompt, is
-/// `model_context_window_exceeded`.
 fn cases() -> [(&'static str, u32, u32, Option<u32>, &'static str); 4] {
     [
         (
@@ -162,8 +146,6 @@ async fn a_length_finish_reads_the_budget_against_the_window_on_the_whole_answer
     }
 }
 
-/// Symphony's reader reports the engine's `length` as `max_tokens`; the whole
-/// answer reads it against the budget and the window like the other paths.
 #[tokio::test]
 async fn symphony_s_length_finish_reads_the_budget_against_the_window_on_the_whole_answer() {
     for (name, max_tokens, prompt_tokens, window, expected) in cases() {
@@ -176,8 +158,6 @@ async fn symphony_s_length_finish_reads_the_budget_against_the_window_on_the_who
     }
 }
 
-/// The same under Symphony on the stream: the `Finish` event's `max_tokens`
-/// is read against the budget and the window before the `message_delta`.
 #[tokio::test]
 async fn symphony_s_length_finish_reads_the_budget_against_the_window_on_the_stream() {
     for (name, max_tokens, prompt_tokens, window, expected) in cases() {

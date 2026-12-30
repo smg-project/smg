@@ -16,8 +16,7 @@ use crate::{
     },
 };
 
-/// The anchors the family's chat template writes once per item, answered
-/// when the tokenizer cannot name the id the thinker config gives under
+/// Fallback anchors when the tokenizer cannot name the id the thinker config gives under
 /// `image_token_index`, `video_token_index` or `audio_token_index`.
 const IMAGE_TOKEN: &str = "<|IMAGE|>";
 const VIDEO_TOKEN: &str = "<|VIDEO|>";
@@ -34,10 +33,6 @@ impl ModelProcessorSpec for Qwen25OmniSpec {
         metadata.config_model_type() == Some("qwen2_5_omni")
     }
 
-    /// The three anchors are the single tokens the serving engine's prompt
-    /// updates expand, so a worker can expand each itself. Images and video
-    /// are prepared here on the Qwen2-VL processor; audio has no processor
-    /// here, so its replacements are refused and it stays the worker's.
     fn hooks(&self, modality: Modality) -> Option<ModalityHooks> {
         Some(match modality {
             Modality::Image => ModalityHooks {
@@ -94,9 +89,6 @@ impl ModelProcessorSpec for Qwen25OmniSpec {
         self.placeholder_token_id_for(metadata, Modality::Image)
     }
 
-    /// No per-request count of the family's own, as for `qwen3_omni`: the
-    /// three stay declared without a bound, so the engine's advertised limit,
-    /// else the deployment's, is the one a request meets.
     fn modality_limits(
         &self,
         _metadata: &ModelMetadata,
@@ -108,11 +100,8 @@ impl ModelProcessorSpec for Qwen25OmniSpec {
         ]))
     }
 
-    /// The checkpoint ships one `preprocessor_config.json`, the image
-    /// processor's, with the image pixel bounds. The family's composite
-    /// processor hands its video processor a size of its own at call time
-    /// (128 to 768 merged patches of 28 x 28 pixels per frame) over what that
-    /// processor read from the file, so a clip is sized within those bounds.
+    /// Given only the image processor's config, the family's composite processor hands its video
+    /// processor its own size (128 to 768 merged patches of 28 x 28 pixels per frame).
     fn vision_processor(
         &self,
         _model_config: &Value,
@@ -143,7 +132,6 @@ impl ModelProcessorSpec for Qwen25OmniSpec {
         Ok(Box::new(processor))
     }
 
-    /// The Qwen2-VL line's video loader, as for `qwen3_omni`.
     fn video_frame_sampling(&self) -> FrameSampling {
         loader_frame_sampling()
     }
@@ -158,7 +146,6 @@ impl ModelProcessorSpec for Qwen25OmniSpec {
 }
 
 impl Qwen25OmniSpec {
-    /// One anchor an item, repeated once a merged patch of its grid.
     fn replacements(
         metadata: &ModelMetadata,
         preprocessed: &PreprocessedEncoderInputs,
@@ -203,9 +190,6 @@ mod tests {
         ])
     }
 
-    /// The family is found by its model type alone, under any served name,
-    /// and reads its three anchors from the thinker config; each may be
-    /// expanded by a worker.
     #[test]
     fn the_omni_model_type_resolves_to_its_spec_and_thinker_anchors() {
         let tokenizer = omni_tokenizer();
@@ -255,10 +239,6 @@ mod tests {
         );
     }
 
-    /// An image takes the bounds of the one config; a clip takes the per-frame
-    /// bounds the composite processor hands its video processor: two
-    /// 1000 x 800 frames are one temporal group of a 48 x 60 grid, 720
-    /// tokens, where the image bounds would give 58 x 72, 1,044 tokens.
     #[test]
     fn a_clip_is_sized_by_the_video_bounds_and_an_image_by_the_config() {
         let config = PreProcessorConfig {
@@ -289,8 +269,6 @@ mod tests {
         assert_eq!(inputs.feature_token_counts, vec![720]);
     }
 
-    /// Audio is declared for the worker and has no processor here: its
-    /// replacements are refused and no audio processor is built.
     #[test]
     fn audio_is_left_to_the_worker() {
         let tokenizer = omni_tokenizer();

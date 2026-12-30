@@ -422,10 +422,8 @@ Called from the router Deployment template.
 {{- else }}
 {{/* Use K8s service discovery to find other router pods by label.
      Each router pod is annotated with the mesh port so peers can connect.
-     This avoids the SocketAddr limitation that prevents DNS hostnames
-     in --mesh-peer-urls. The router selector names the release, as the
-     worker selector does, so another release's routers in the namespace
-     are not taken for peers. */}}
+     The router selector names the release, as the worker selector does, so
+     another release's routers in the namespace are not taken for peers. */}}
 - "--service-discovery"
 - "--selector"
 - "app.kubernetes.io/instance={{ .Release.Name }}"
@@ -1102,16 +1100,12 @@ it off every replica is a controller of its own, and two would each lead
 alone: the render refuses them. The count is compared as a reader of the
 rendered manifest takes it: a text that reads there as a number above one
 (2e0, or a 2 after a blank) is refused as that number is. It is written as
-the values hold it: a null stays the API's default. Beside a spec store the
-refusal says one way out, not two: a store takes no election.
+the values hold it: a null stays the API's default.
 */}}
 {{- define "smg.grandCentralReplicas" -}}
 {{- $replicas := .Values.grandCentral.replicas -}}
 {{- $read := include "smg.grandCentralReplicaCount" . -}}
 {{- if and (gt (int $read) 1) (not (include "smg.grandCentralElection" .)) -}}
-{{- if include "smg.grandCentralSpecStore" . -}}
-{{- fail (printf "grandCentral.replicas is %v beside grandCentral.specStoreClaim: each replica would lead alone, and a spec store holds one controller's generations. Keep one replica" $replicas) -}}
-{{- end -}}
 {{- fail (printf "grandCentral.replicas is %v with grandCentral.election.enabled off: each replica would lead alone. Turn the election on, or keep one replica" $replicas) -}}
 {{- end -}}
 {{- $replicas -}}
@@ -1163,6 +1157,20 @@ comparer can hold: any other tag takes the default.
 {{- end }}
 
 {{/*
+Grand Central retired values -- refuses grandCentral.specStoreClaim when
+non-empty even with grandCentral.enabled off, so an upgrade carrying a claim
+sees the migration guidance instead of a generic schema error. Empty string
+and null pass so helm upgrade --reuse-values from charts 1.16.0-1.17.1
+succeeds. Renders nothing.
+*/}}
+{{- define "smg.validateGrandCentral" -}}
+{{- $claim := (.Values.grandCentral).specStoreClaim -}}
+{{- if not (or (kindIs "invalid" $claim) (and (kindIs "string" $claim) (eq $claim ""))) -}}
+{{- fail "grandCentral.specStoreClaim was removed: migrate the enforced base policy from the claim into grandCentral.spec (where the controller and gateway images are 1.19 or later, write the binding key shadow as compare: an image tag kept by --reuse-values refuses it; if the last stored write was an audit, also rename reserved audit/ profiles and the references to them first, since --spec-file rejects audit/ profiles) and leave grandCentral.specStoreClaim empty" -}}
+{{- end -}}
+{{- end -}}
+
+{{/*
 Grand Central spec document -- grandCentral.spec as the bytes of the
 file the controller reads. The controller refuses a start that names no
 source of its spec, so values that hold no document are refused here, by
@@ -1185,37 +1193,6 @@ line is the document's own.
 {{- end }}
 
 {{/*
-Grand Central spec store -- the claim named in
-grandCentral.specStoreClaim, and empty when none is named: the
-controller then runs the document of grandCentral.spec from its file. A
-store is the other source of the controller's spec. The controller is
-passed --spec-store on the claim's mount: it starts on the newest
-generation on file, and writes each generation an operator applies there.
-What the controller refuses at start beside a store is refused here, in
-its reasons: a document in grandCentral.spec, since a start names one
-source of its spec, and the election, since a standby does not follow an
-applied generation yet and the controller takes no store beside a lease
-another replica can take. More than one replica is refused where the count
-is judged. A value that is no text is refused as written, where the
-schema's check is skipped.
-*/}}
-{{- define "smg.grandCentralSpecStore" -}}
-{{- $claim := (.Values.grandCentral).specStoreClaim -}}
-{{- if not (or (kindIs "invalid" $claim) (kindIs "string" $claim)) -}}
-{{- fail (printf "grandCentral.specStoreClaim is %s: the name of a PersistentVolumeClaim, as text" (toJson $claim)) -}}
-{{- end -}}
-{{- if $claim -}}
-{{- if (.Values.grandCentral).spec -}}
-{{- fail (printf "grandCentral.specStoreClaim names %s and grandCentral.spec holds a document: the controller refuses a start that names two sources of its policy spec. Set grandCentral.spec to null and upgrade with --reset-then-reuse-values or --reset-values, which drops the release's other overrides: give them again (an empty map does not clear a reused document, and under --reuse-values a null does not either), or leave the claim unnamed" $claim) -}}
-{{- end -}}
-{{- if include "smg.grandCentralElection" . -}}
-{{- fail (printf "grandCentral.specStoreClaim names %s with grandCentral.election.enabled on: another replica can take the controller's lease, and a standby does not follow an applied generation in this build. Turn the election off, or keep the spec document" $claim) -}}
-{{- end -}}
-{{- $claim -}}
-{{- end -}}
-{{- end }}
-
-{{/*
 Grand Central CLI arguments -- every argument is a flag of
 smg-grand-central, each from a value. The controller's id is not here:
 the flag reads HOSTNAME, the pod's name. What the controller refuses at
@@ -1231,9 +1208,7 @@ rolls no pod. With the election on the Lease is named,
 and the pod's own address, which the kubelet writes in place of $(POD_IP):
 the holder of the Lease is named by an address the others can dial. The
 spec file named is the one the Deployment mounts the document as: the one
-key of the document's ConfigMap, under the mount's directory. Where a spec
-store's claim is named the store's directory is passed in the file's
-place: the claim's mount.
+key of the document's ConfigMap, under the mount's directory.
 */}}
 {{- define "smg.grandCentralArgs" -}}
 {{- $controller := .Values.grandCentral -}}
@@ -1305,51 +1280,41 @@ place: the claim's mount.
 - "--advertise-address"
 - "$(POD_IP)"
 {{- end }}
-{{- if include "smg.grandCentralSpecStore" . }}
-- "--spec-store"
-- "/var/lib/smg/spec"
-{{- else }}
 - "--spec-file"
 - "/etc/smg/policy-spec/spec.yaml"
-{{- end }}
 {{- range $controller.extraArgs }}
 - {{ . | quote }}
 {{- end }}
 {{- end }}
 
 {{/*
-Grand Central replication as told -- "true" when the controller's
-arguments name the replication listener among those that take identities as
-told; empty when they do not. A replica that does not lead follows its
-leader only where they do. The arguments are read whole, as the controller
-reads them: grandCentral.identityAsTold and an --identity-as-told flag
-of grandCentral.extraArgs name alike. The flag's value is the next
-argument or stands behind an equals sign, one name or several between
-commas.
+Read the pod's arguments so identityAsTold and extraArgs count alike.
 */}}
-{{- define "smg.grandCentralReplicationAsTold" -}}
+{{- define "smg.grandCentralReplicationWarning" -}}
 {{- $told := list -}}
 {{- $value := false -}}
+{{- $tls := false -}}
+{{- $clientCA := false -}}
 {{- range $argument := include "smg.grandCentralArgs" . | fromYamlArray -}}
 {{- if $value -}}
 {{- $told = concat $told (splitList "," $argument) -}}
 {{- else if hasPrefix "--identity-as-told=" $argument -}}
 {{- $told = concat $told (splitList "," (trimPrefix "--identity-as-told=" $argument)) -}}
+{{- else if or (eq $argument "--tls-cert") (hasPrefix "--tls-cert=" $argument) -}}
+{{- $tls = true -}}
+{{- else if or (eq $argument "--replication-client-ca") (hasPrefix "--replication-client-ca=" $argument) -}}
+{{- $clientCA = true -}}
 {{- end -}}
 {{- $value = eq $argument "--identity-as-told" -}}
 {{- end -}}
-{{- if has "replication" $told -}}true{{- end -}}
-{{- end }}
-
-{{/*
-Grand Central TLS -- "true" when the controller's arguments hand its
-gRPC listeners a server certificate (--tls-cert, its value the next
-argument or behind an equals sign); empty when they do not. A standby's
-dial has no credential yet, so a replica whose replication listener serves
-TLS follows no leader.
-*/}}
-{{- define "smg.grandCentralServesTls" -}}
-{{- range $argument := include "smg.grandCentralArgs" . | fromYamlArray -}}
-{{- if or (eq $argument "--tls-cert") (hasPrefix "--tls-cert=" $argument) -}}true{{- end -}}
+{{- $stated := has "replication" $told -}}
+{{- $remove := "remove replication from grandCentral.identityAsTold and --identity-as-told in grandCentral.extraArgs" -}}
+{{- if and $clientCA $stated -}}
+{{- fail (printf "To use --replication-client-ca, %s" $remove) -}}
+{{- else if and $tls (not $clientCA) -}}
+TLS replication needs --replication-client-ca
+{{- if $stated }}. To add it, {{ $remove }}{{ end -}}
+{{- else if and (not $tls) (not $stated) -}}
+grandCentral.identityAsTold does not name replication
 {{- end -}}
 {{- end }}

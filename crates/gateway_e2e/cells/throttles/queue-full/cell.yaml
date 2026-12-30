@@ -1,0 +1,41 @@
+shows: Under a limit of one request in flight and a queue of two, the one request past the queue is refused at once with 429 admission_queue_full.
+
+gateway:
+  args: [--max-concurrent-requests, "1", --queue-size, "2", --queue-timeout-secs, "30"]
+
+workers:
+  # Each answer comes 2 seconds after its request arrives.
+  - name: a
+    args: [--gen-ms, "2000"]
+
+script:
+  - send: { as: holding, open: true }
+  # Two take the queue's places; the third finds it full.
+  - send: { as: contenders, count: 3, at_once: true }
+
+expect:
+  - answers:
+      of: contenders
+      status: { 200: 2, 429: 1 }
+      worker: { a: 2 }
+  - answers:
+      of: contenders
+      only: 429
+      status: 429
+      code: admission_queue_full
+      headers:
+        retry-after: "2"
+      took_ms: { max: 1000 }
+  # Each queued request waits for `holding` at the least, then runs its
+  # own 2 seconds.
+  - answers:
+      of: contenders
+      only: 200
+      status: 200
+      took_ms: { min: 3000, max: 8000 }
+  - received: { a: 3 }
+  - metric:
+      name: smg_admission_queue_rejected_total
+      labels: { reason: full }
+      is: 1
+  - metric: { name: smg_admission_inflight, is: 0 }

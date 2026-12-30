@@ -37,7 +37,8 @@ pub(super) fn tools() -> Vec<Tool> {
 }
 
 /// Every registry table's forced tag, `auto` tag and JSON answer, for both bounds on the calls
-/// and every start: the grammars the gateway sends.
+/// and every start, and from the first token with the thought the model opens: the grammars the
+/// gateway sends.
 pub(super) fn every_grammar() -> Vec<(String, Grammar)> {
     let tools = tools();
     let schema = Arc::new(json!({"type": "object", "properties": {"answer": {"type": "string"}}}));
@@ -65,6 +66,14 @@ pub(super) fn every_grammar() -> Vec<(String, Grammar)> {
                     if let Some(grammar) = format.grammar_for(&tools, options) {
                         grammars.push((format!("{} calls {options:?}", table.name()), grammar));
                     }
+                    if reasoning_open && start == GrammarStart::FirstToken {
+                        if let Some(grammar) = format.grammar_opening_the_thought(&tools, options) {
+                            grammars.push((
+                                format!("{} calls the model opens {options:?}", table.name()),
+                                grammar,
+                            ));
+                        }
+                    }
                 }
             }
             for reasoning_open in [false, true] {
@@ -73,6 +82,11 @@ pub(super) fn every_grammar() -> Vec<(String, Grammar)> {
                         format!("{} answer open={reasoning_open} {start:?}", table.name()),
                         grammar,
                     ));
+                }
+            }
+            if start == GrammarStart::FirstToken {
+                if let Some(grammar) = format.answer_grammar_opening_the_thought(&schema, start) {
+                    grammars.push((format!("{} answer the model opens", table.name()), grammar));
                 }
             }
         }
@@ -106,11 +120,6 @@ fn xgrammar_spelling_is_the_structural_tag_byte_for_byte() {
     }
 }
 
-/// The outlines backend builds a regular expression from one JSON schema and nothing wider: a
-/// schema alone, in the plain JSON style and with no excluded words, is spelled as its text (the
-/// whitespace bound left to the backend); a schema the template's text leads or follows, a tag, a
-/// schema in an XML style or one with excluded words is refused by the backend's name. Over the
-/// registry, the answers an engine starts at the schema spell and every call grammar is refused.
 #[test]
 fn outlines_takes_a_json_schema_alone_and_refuses_the_rest() {
     let backend = GrammarBackend::Outlines;

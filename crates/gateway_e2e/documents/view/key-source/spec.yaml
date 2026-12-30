@@ -1,0 +1,5 @@
+apiVersion: smg.policy/v1
+profiles: { main: { pick: round-robin } }
+view:
+  routing_key:
+    sources: [{ header: x-session, rid: true }]

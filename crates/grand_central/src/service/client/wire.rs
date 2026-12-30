@@ -1,24 +1,26 @@
-//! The host's side of the decide and lifecycle wire. An ask carries the
-//! request's facts and constraints, and the answer supplies the targets and
-//! the dispatch span. The controller supplies the view used to decide and
-//! writes the reports it receives.
-
 use std::{
     iter::successors,
     time::{Duration, Instant},
 };
 
+use http::{HeaderName, HeaderValue, StatusCode};
+use parking_lot::Mutex;
+use tracing::warn;
+
 use crate::{
+    document::spec::RefusalSpec,
     engine::{
         decision::{
             Decision, LiftedVeto, LimitAmount, Pair, Pick, Queue, Shed, ShedReason, Survivors,
-            Target, Targets, Trace, ADMISSION, ADMISSION_LIMIT, BINDING, CONTROLLER, DECODE_LATER,
-            MAX_TARGETS, PROFILE_OVERRIDE, TARGET_WORKER, TRACE_TOP,
+            Target, Targets, Trace, ADMISSION, ADMISSION_CLOSED, ADMISSION_LIMIT,
+            ADMISSION_PREEMPTED, BINDING, CONTROLLER, DECODE_LATER, MAX_TARGETS, PROFILE_OVERRIDE,
+            TARGET_WORKER, TRACE_TOP,
         },
         decision_engine::{DecideOutcome, Leased, Request},
         demands::{Demands, References, UnmetDemand},
         framework::{EncodeItems, EncodePlaced},
         view::{HashKind, Identity, Phase, RequestFacts, Session, WorkerId},
+        RefusalBlock,
     },
     service::{
         client::MAX_HASHES,
@@ -34,26 +36,9 @@ use crate::{
     tracking::lease::{self, Lease, LeaseId, LeaseKind, ReleaseReason, Said, Side},
 };
 
-/// A request as the wire carries it, and the block hashes left out of the
-/// copy. The controller builds the view it decides over.
-///
-/// The list is copied no further than one frame can hold. The link cuts a
-/// frame to its size from the list's tail, so a longer copy would wait in
-/// the link's queue for nothing. The link counts the hashes left out with
-/// its own cut.
-///
-/// The request's places on the ring its host lent cross as it states them
-/// (`RequestFacts.ring_positions`), the first 64 of a longer list: the
-/// field's range. The ring itself crosses in no frame.
-///
-/// `named` is what the spec's target source answered for the request
-/// ([`KeySources::target`](crate::document::KeySources::target)): the
-/// number the request names its worker by, `Some(None)` for a text that is
-/// no number, and `None` for a request that names no worker. The frame
-/// states the number (`DecideRequest.named_worker`), and a text that is no
-/// number as the widest one: neither reaches a worker of any list. A
-/// request that names none states nothing, as the frame of a host older
-/// than the field does.
+/// Returns the frame and the omitted block hash count. Invalid worker text (`Some(None)`) goes as
+/// `u32::MAX`, which reaches no worker. Ring positions must be a routing value's own position or
+/// its heads' positions, deepest first.
 pub(crate) fn request(
     request: &Request<'_>,
     named: Option<Option<u32>>,
@@ -69,9 +54,7 @@ pub(crate) fn request(
             priority: facts.priority,
             streaming: facts.streaming,
             max_output_tokens: facts.max_output_tokens,
-            // A frame states one count: a request of text alone states
-            // its text's bytes over four, the number a frame stated before
-            // a request told its sizes apart.
+            // The wire has one prompt count. For text alone, use bytes divided by four.
             prompt_tokens: facts.prompt_size(),
             block_hashes: facts.block_hashes[..held].to_vec(),
             hash_kind: match facts.hash_kind {
@@ -109,10 +92,6 @@ pub(crate) fn request(
             block_size: facts.block_size,
             client_key: facts.client_key,
             session_key_from_rid: facts.session_key_from_rid,
-            // The places the request states, as many as a frame carries.
-            // What makes the request states them where the frame is to
-            // carry them: a value's own place, one entry, or the places
-            // of its heads, the deepest head's first.
             ring_positions: {
                 let places = facts.ring_positions;
                 places[..places.len().min(MAX_RING_POSITIONS)].to_vec()
@@ -125,37 +104,26 @@ pub(crate) fn request(
             subset_hint: constraints.subset_hint,
         }),
         again: false,
-        // A frame made here alone asks both sides at once. The placing call
-        // and a handle's own ask state a later decode over it, where their
-        // request does and the link's frames state the word.
+        // Pairs default to both sides at once. Placement and handle calls can set
+        // `decode_later` only if requested and supported by the link.
         decode_later: false,
         decode_of: None,
-        // An encode request's frame states its items ([`encode_request`]).
         encode: None,
         named_worker: named.map(|number| number.unwrap_or(u32::MAX)),
         demands: stated_demands(constraints.demands),
-        // A frame made here alone names no profile. The placing call states
-        // the name its request names over it, on a session that reads one.
         named_profile: Vec::new(),
-        // The placing call states the ticket its request hands back.
         ticket: None,
-        // A frame made here alone states no size of its body. The placing
-        // call states its request's own over it, and a handle's own ask
-        // holds none to state.
         body_tokens: 0,
-        // The placing call says whether its host holds requests. A
-        // handle's own ask says no: no call of a handle files a ticket.
+        // Handle calls never file tickets.
         holds_requests: false,
+        canary_ring_positions: Vec::new(),
     };
     (asked, facts.block_hashes.len() - held)
 }
 
-/// A request's hard demands as its frame states them
-/// (`DecideRequest.demands`). A request that demands nothing states no
-/// message, as the frame of a host older than the field does.
+/// Omit empty demands to match hosts without this field.
 fn stated_demands(demands: Demands) -> Option<proto::Demands> {
-    // Every part by its name: one the engine's type gains stops the build
-    // here, so no demand stays behind unsent.
+    // Destructure exhaustively so a new demand cannot silently go unsent.
     let Demands {
         runtime,
         vision,
@@ -164,47 +132,38 @@ fn stated_demands(demands: Demands) -> Option<proto::Demands> {
         output_window,
         decoding,
         realtime,
+        cache_salt,
+        extra_key,
+        prefill_vision,
+        references_unless_stripped,
+        media_hints,
+        media_detail,
     } = demands;
+    let wire = |references| match references {
+        References::None => proto::demands::References::None,
+        References::Any => proto::demands::References::Any,
+        References::Caller => proto::demands::References::Caller,
+        References::Worker => proto::demands::References::Worker,
+    };
     (!demands.is_none()).then(|| proto::Demands {
         runtime,
         vision,
-        references: match references {
-            References::None => proto::demands::References::None,
-            References::Any => proto::demands::References::Any,
-            References::Caller => proto::demands::References::Caller,
-            References::Worker => proto::demands::References::Worker,
-        }
-        .into(),
+        references: wire(references).into(),
         input_window,
         output_window,
         decoding: u32::from(decoding),
         realtime,
+        cache_salt,
+        extra_key,
+        prefill_vision,
+        references_unless_stripped: wire(references_unless_stripped).into(),
+        media_hints,
+        media_detail,
     })
 }
 
-/// An encode request as the wire carries it: its pair's one request, with
-/// its `items` stated (`DecideRequest.encode`), and the block hashes left
-/// out of the copy ([`request`]).
-///
-/// `request` is the request as the door in process takes it, at the
-/// prefill phase. The frame states the encode phase, where the contract
-/// reads items. A session key in its hash form crosses as the session's
-/// value under that phase: the controller reads the key back under the
-/// phase the facts state and decides at the prefill phase, so both doors
-/// hold one session. The one formula makes the value
-/// ([`RequestFacts::session`]), on the facts as the frame states them.
-///
-/// Each item's key crosses by the rule of a frame's key, with the key's
-/// own fingerprint as its hash form. A key that is none keeps its place,
-/// as an identity with no form: the answer's encoders stand in the keys'
-/// order. The items' one key crosses by the same rule where the host
-/// states it. One that is none is stated with no form too: it still says
-/// that the items are taken as one, and its form is only what that one
-/// placement is placed by.
-///
-/// `named` is the number the request names its worker by, as [`request`]
-/// takes it. The frame states the one number for its pair's two sides: no
-/// encoder takes a number.
+/// An absent item key keeps its slot as an identity without a form so encoder order matches key
+/// order.
 pub(crate) fn encode_request(
     request: &Request<'_>,
     items: EncodeItems<'_>,
@@ -235,27 +194,22 @@ pub(crate) fn encode_request(
     (asked, left_out)
 }
 
-/// The hash form carries a tenant's fingerprint or the value of a session
-/// within its model and phase.
 fn identity(key: Identity<'_>, hash: impl FnOnce() -> u64) -> Option<proto::Identity> {
     form(key, hash).map(|form| proto::Identity { form: Some(form) })
 }
 
-/// The form a key crosses in; none for the absent key.
 fn form(key: Identity<'_>, hash: impl FnOnce() -> u64) -> Option<Form> {
     if key.is_none() {
         return None;
     }
-    // The controller reads an empty text as no key, and the door in process
-    // reads it as a key. So the empty key crosses as its hash, and the two
-    // doors decide alike.
+    // Hash empty text because the controller treats it as absent but the local engine
+    // treats it as a key.
     Some(match key.plain {
         Some(plain) if !plain.is_empty() => Form::Plain(plain.to_owned()),
         _ => Form::Hash(hash()),
     })
 }
 
-/// Why an answer cannot be read, and where in the answer it failed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 #[error("{path}: {why}")]
 pub(crate) struct Unread {
@@ -271,29 +225,8 @@ fn narrow<T: TryFrom<u32>>(number: u32, path: &'static str) -> Result<T, Unread>
     T::try_from(number).map_err(|_| unread(path, "out of range"))
 }
 
-/// The stage a shed keeps off the wire. A demand's stage stays by its
-/// name, as the door in process names it, since a host answers by it: a
-/// window that holds too little is the request's fault and none of the
-/// pool's. So do six names of the engine's own that a host answers by,
-/// which no stage of a document bears. One is the name a request is
-/// declined under where no binding takes it ([`BINDING`]): a host answers
-/// that no retry changes it. Another is the name a request that names its
-/// worker is shed under where that worker cannot take it
-/// ([`TARGET_WORKER`]): a host answers a shed under it as a decline,
-/// whatever its reason. The third is the name an encode request that states
-/// the later decode is declined under ([`DECODE_LATER`]): a host asks such
-/// a request again with no such word. The fourth is the name an admission
-/// sheds under at its cap ([`ADMISSION`]): a host answers it with the
-/// shed's retry hint. The fifth is the name a request is
-/// declined under where it names a profile its binding cannot take
-/// ([`PROFILE_OVERRIDE`]): a host answers it as its own engine's decline of
-/// that name. The last is the name a request is shed under where a limit
-/// of its admission refuses it ([`ADMISSION_LIMIT`]): a host answers that
-/// its caller is over a rate limit, with the shed's retry hint. Any other
-/// stage is named by the controller's own document, and reads
-/// `controller`. `wires` and `vision` also name the controller's own shed
-/// of a gateway's reach and of an encode request's media, as they do in
-/// process: a frame that states no demand reads them by name too.
+/// Keep demand stages and the names reserved to the engine so hosts respond as in process. Other
+/// stages read as `controller`.
 fn emptied_by(stage: &str) -> &'static str {
     successors(Some(UnmetDemand::Runtime), |demand| behind(*demand))
         .map(UnmetDemand::stage)
@@ -302,6 +235,8 @@ fn emptied_by(stage: &str) -> &'static str {
             TARGET_WORKER,
             DECODE_LATER,
             ADMISSION,
+            ADMISSION_CLOSED,
+            ADMISSION_PREEMPTED,
             PROFILE_OVERRIDE,
             ADMISSION_LIMIT,
         ])
@@ -309,49 +244,37 @@ fn emptied_by(stage: &str) -> &'static str {
         .unwrap_or(CONTROLLER)
 }
 
-/// The demand a host answers for behind `demand`, and none behind the
-/// last. Every demand by its name: one the engine's type gains stops the
-/// build here, so its stage is kept too.
+/// Match exhaustively so adding a demand forces a check of its wire stage.
 const fn behind(demand: UnmetDemand) -> Option<UnmetDemand> {
     match demand {
         UnmetDemand::Runtime => Some(UnmetDemand::Vision),
         UnmetDemand::Vision => Some(UnmetDemand::References),
         UnmetDemand::References => Some(UnmetDemand::Pipeline),
-        UnmetDemand::Pipeline => Some(UnmetDemand::Window),
+        UnmetDemand::Pipeline => Some(UnmetDemand::CachePartition),
+        UnmetDemand::CachePartition => Some(UnmetDemand::Window),
         UnmetDemand::Window => Some(UnmetDemand::Decoding),
         UnmetDemand::Decoding => Some(UnmetDemand::Realtime),
         UnmetDemand::Realtime => None,
     }
 }
 
-/// What the frame an answer is read for asked of a pair's decode. The
-/// leases a pick carries follow from it, so the answer is read with it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Asks {
-    /// Both sides at once: a pair's pick carries its two leases.
     Whole,
-    /// The decode later (`DecideRequest.decode_later`): a pair's pick may
-    /// carry the prefill's lease alone, and its decode then stands chosen.
-    /// A controller that predates the word issues both sides.
+    /// With `decode_later`, a paired pick may carry the prefill lease alone or both leases.
+    /// Controllers that predate the field issue both.
     Later,
-    /// The decode side of the lease under this id
-    /// (`DecideRequest.decode_of`): a pick carries that side's one lease.
+    /// A `decode_of` pick must carry only the decode lease with this id.
     DecodeOf(u64),
 }
 
-/// The controller's decision as the door's own record, told at `now`.
-/// A pair gives the handle a prefill and a decode to report, under the
-/// one id and dispatch span the door keeps in its prefill lease.
-///
-/// The answer is read for a frame that asked `asks` of its pair's decode,
-/// with whether that decode stands chosen: the pick came under the
-/// prefill's lease alone. A pick under any other count of leases than its
-/// frame asked for cannot be read.
+/// A pick with the wrong lease count is unreadable. The flag is true only for a prefill lease
+/// alone, when decode is chosen but unbooked.
 pub(crate) fn decided_asking(
     told: &proto::Decision,
     now: Instant,
     asks: Asks,
-) -> Result<(DecideOutcome, bool), Unread> {
+) -> Result<(DecideOutcome, bool, Option<RefusalBlock>), Unread> {
     let trace = told
         .trace
         .as_ref()
@@ -384,6 +307,14 @@ pub(crate) fn decided_asking(
             trace,
         }),
     };
+    let refusal = told.refusal.as_deref().and_then(|block| {
+        let why = "only a shed or queue carries a refusal block";
+        let res = match decision {
+            Decision::Pick(_) => Err(unread("refusal", why)),
+            _ => refusal_block(block),
+        };
+        res.map_err(|e| warn_bad_refusal(now, e)).ok()
+    });
     let (lease, later) = match decision.pick() {
         Some(pick) => pick_lease(&told.leases, &pick.targets, now, asks)?,
         None if told.leases.is_empty() => (None, false),
@@ -395,23 +326,52 @@ pub(crate) fn decided_asking(
         lease,
         decode_session: Session::NONE,
     };
-    Ok((decided, later))
+    Ok((decided, later, refusal))
 }
 
-/// Where an encode request's answer puts its items, read onto `placed`,
-/// the host's room, emptied first: the encoder of each placed key in the
-/// keys' order, as the engine's entry writes them in process
-/// ([`EncodePlaced::encoders`]). Only a pick places items: beside any
-/// other decision `placed` stays empty and `told` is not read.
-///
-/// By the contract the encoders are one where the answer says `one`, else
-/// one a key or one a chunk of keys ([`EncodePlaced::runs`]): no more than
-/// the keys. An encoder names no pair. An answer that says otherwise
-/// cannot be read. Neither can one that says `one` to a request that
-/// stated no key for its items as one, or that stated no item: the one key
-/// is placed in the stead of items alone. Nor can a pick of a request with
-/// keys that names no encoders: its host could send no item. `placed` is
-/// left empty then.
+fn warn_bad_refusal(now: Instant, bad: Unread) {
+    static WARNED_AT: Mutex<Option<Instant>> = Mutex::new(None);
+    let mut last = WARNED_AT.lock();
+    if last.is_some_and(|at| now.saturating_duration_since(at) < Duration::from_secs(60)) {
+        return;
+    }
+    *last = Some(now);
+    drop(last);
+    warn!(path = bad.path, why = bad.why, "bad refusal block");
+}
+
+pub(crate) fn refusal_block(told: &proto::RefusalBlock) -> Result<RefusalBlock, Unread> {
+    let code: u16 = narrow(told.status, "refusal.status")?;
+    let ok = (RefusalSpec::LEAST_STATUS..=RefusalSpec::MOST_STATUS).contains(&code);
+    let status = ok.then(|| StatusCode::from_u16(code).ok()).flatten();
+    let status = status.ok_or_else(|| unread("refusal.status", "status out of range"))?;
+    if told.headers.len() > RefusalSpec::MOST_HEADERS {
+        return Err(unread("refusal.headers", "too many headers"));
+    }
+    let (mut bytes, mut headers) = (0usize, Vec::with_capacity(told.headers.len()));
+    for e in &told.headers {
+        let ok_n = RefusalSpec::is_header_name(&e.name)
+            && !RefusalSpec::KEPT_HEADERS.contains(&e.name.as_str());
+        let name = ok_n
+            .then(|| HeaderName::from_bytes(e.name.as_bytes()).ok())
+            .flatten();
+        let name = name.ok_or_else(|| unread("refusal.headers.name", "invalid header name"))?;
+        let ok_v = RefusalSpec::is_header_value(&e.value);
+        let value = ok_v.then(|| HeaderValue::from_str(&e.value).ok()).flatten();
+        let value = value.ok_or_else(|| unread("refusal.headers.value", "invalid header value"))?;
+        bytes = bytes.saturating_add(e.name.len().saturating_add(e.value.len()));
+        if bytes > RefusalSpec::MOST_BYTES {
+            return Err(unread("refusal.headers", "headers exceed byte limit"));
+        }
+        headers.push((name, value));
+    }
+    headers.sort_by(|(a, _), (b, _)| a.as_str().cmp(b.as_str()));
+    if headers.windows(2).any(|p| p[0].0 == p[1].0) {
+        return Err(unread("refusal.headers.name", "duplicate header name"));
+    }
+    Ok(RefusalBlock::from_parts(status, headers.into_boxed_slice()))
+}
+
 pub(crate) fn placed(
     told: Option<&proto::EncodePlaced>,
     decision: &Decision,
@@ -431,8 +391,12 @@ pub(crate) fn placed(
     if told.one && (items.one.is_none() || items.keys.is_empty()) {
         return Err(unread("encode.one", "the request stated no items as one"));
     }
-    // The one key's encoder alone, else an encoder a key at most: an
-    // answer by chunks names fewer, and none names no encoder for a key.
+    if told.overload_lifted && items.keys.is_empty() {
+        return Err(unread(
+            "encode.overload_lifted",
+            "the request stated no items",
+        ));
+    }
     let (named, keys) = (told.encoders.len(), items.keys.len());
     let fits = if told.one {
         named == 1
@@ -442,7 +406,7 @@ pub(crate) fn placed(
     if !fits {
         return Err(unread("encode.encoders", "encoder count out of range"));
     }
-    let room = placed.room(told.one);
+    let room = placed.room(told.one, told.overload_lifted);
     let read = told
         .encoders
         .iter()
@@ -453,8 +417,6 @@ pub(crate) fn placed(
     read
 }
 
-/// One key's encoder as an answer names it: its worker and its rank. Its
-/// row in the encode pool stays with the controller.
 fn encoder(told: &proto::Target) -> Result<Target, Unread> {
     if told.pair.is_some() {
         return Err(unread("encode.encoders.pair", "an encoder names no pair"));
@@ -496,9 +458,6 @@ fn targets(told: &[proto::Target]) -> Result<Targets, Unread> {
     Ok(targets)
 }
 
-/// Checks the leases a pick carries before keeping its own side's record,
-/// with whether a pair's decode stands chosen. A decode call's pick keeps
-/// the decode side's record, which comes under the id the call named.
 fn pick_lease(
     told: &[proto::Lease],
     targets: &Targets,
@@ -602,12 +561,7 @@ fn shed_reason(number: i32) -> Result<ShedReason, Unread> {
     }
 }
 
-/// The amount a shed names, or the one an answer states beside its
-/// decision (`Decision.would_refuse`: a rate limit under `count-only` had no
-/// room for it at the controller, and the request went on), where its
-/// sender wrote one that this build knows. A sender older than the field
-/// writes none. An amount of a newer sender reads as none too: the shed
-/// stands, and its answer says no word of an amount.
+/// Missing or unknown amounts read as `None` without invalidating a shed.
 pub(crate) fn limit_amount(number: i32) -> Option<LimitAmount> {
     match proto::LimitAmount::try_from(number) {
         Ok(proto::LimitAmount::Requests) => Some(LimitAmount::Requests),
@@ -615,6 +569,7 @@ pub(crate) fn limit_amount(number: i32) -> Option<LimitAmount> {
         Ok(proto::LimitAmount::OutputTokens) => Some(LimitAmount::OutputTokens),
         Ok(proto::LimitAmount::UncachedTokens) => Some(LimitAmount::UncachedTokens),
         Ok(proto::LimitAmount::CachedTokens) => Some(LimitAmount::CachedTokens),
+        Ok(proto::LimitAmount::InputTokens) => Some(LimitAmount::InputTokens),
         Ok(proto::LimitAmount::Unspecified) | Err(_) => None,
     }
 }
@@ -638,9 +593,8 @@ fn trace(told: &proto::Trace) -> Result<Trace, Unread> {
         Ok(proto::LiftedVeto::Liveness) => LiftedVeto::Liveness,
         Err(_) => return Err(unread("trace.lifted", "unknown veto")),
     };
-    // The mark is read first: ahead of every profile the position on the
-    // wire stays zero. The writer sends neither the mark over a position
-    // nor the mark's own number as a position, so both are refused.
+    // Before any profile, the writer sets no_profile with position zero.
+    // The local NO_PROFILE sentinel is never a wire position.
     let profile = match (
         told.no_profile,
         narrow::<u16>(told.profile, "trace.profile")?,
@@ -662,8 +616,7 @@ fn trace(told: &proto::Trace) -> Result<Trace, Unread> {
     })
 }
 
-/// What a host says of a lease, as the session's frame. An unnamed side
-/// releases a whole pair. A single's release names its one side.
+/// For a pair, omitting the side releases both. A single's release names its side.
 pub(crate) fn frame(lease: LeaseId, side: Side, said: Said) -> Frame {
     match said {
         Said::Dispatched(dispatch, _) => Frame::Dispatched(proto::Dispatched {
@@ -686,9 +639,6 @@ pub(crate) fn frame(lease: LeaseId, side: Side, said: Said) -> Frame {
     }
 }
 
-/// A host's word that it gives the ticket of number `ticket` up, by
-/// `reason`, as the session's frame. A ticket holds no lease, so the frame
-/// names no side.
 pub(crate) fn ticket_released(ticket: u64, reason: ReleaseReason) -> Frame {
     Frame::Released(proto::Released {
         what: Some(What::Ticket(ticket)),

@@ -1,17 +1,10 @@
-//! [`RateLimitManager`]: the facade routers/middleware call into.
-//!
-//! Built once at startup from the optional `--tenant-rate-limit-config`
-//! YAML. `Ok(None)` when disabled; `Err` when enabled but the YAML is
-//! invalid (or there is no Tokio runtime for the in-memory backend's idle
-//! sweep) — callers must fail startup on `Err`, not run unlimited.
-
 use std::sync::Arc;
 
 use tracing::info;
-use uuid::Uuid;
 
 use super::{
-    backend::{RateLimitBackend, ReserveOutcome, ReserveRequest, UsageSettlement},
+    backend::{RateLimitBackend, ReserveOutcome, ReserveRequest},
+    backend_in_use::Backend,
     config::RateLimitYaml,
     document::{PolicyChanges, PolicySummary},
     local_backend::{LocalRateLimitBackend, PolicyReplacement},
@@ -24,113 +17,44 @@ use crate::{
     tenant::is_header_tenant_key,
 };
 
-/// Outcome of [`RateLimitManager::reserve`] — bundles admission with the
-/// handle, since every admitted caller needs one immediately.
-/// [`ReserveOutcome`] is the lighter backend-trait-level result.
+/// The answer to a reservation: admitted with the handle that settles it, or denied with the
+/// seconds to wait before a retry.
 pub enum Reservation {
     Admitted(Arc<SharedReservationHandle>),
     Denied { retry_after_secs: u64 },
 }
 
-/// The backend a manager and its handles call. The in-memory one is called
-/// by static dispatch: none of its calls waits, so a reservation taken and
-/// settled on it builds no boxed future. Any other implementation of the
-/// [`RateLimitBackend`] contract is called through the trait object.
-#[derive(Clone)]
-pub(crate) enum Backend {
-    Local(Arc<LocalRateLimitBackend>),
-    Dyn(Arc<dyn RateLimitBackend>),
-}
-
-impl Backend {
-    pub(crate) async fn reserve(&self, request: ReserveRequest<'_>) -> ReserveOutcome {
-        match self {
-            Self::Local(backend) => backend.reserve_now(request),
-            Self::Dyn(backend) => backend.reserve(request).await,
-        }
-    }
-
-    pub(crate) async fn settle_success(&self, request_charge_id: Uuid, usage: UsageSettlement) {
-        match self {
-            Self::Local(backend) => backend.settle_success_now(request_charge_id, usage),
-            Self::Dyn(backend) => backend.settle_success(request_charge_id, usage).await,
-        }
-    }
-
-    pub(crate) async fn close_reserved_only(&self, request_charge_id: Uuid) {
-        match self {
-            Self::Local(backend) => backend.close_reserved_only_now(request_charge_id),
-            Self::Dyn(backend) => backend.close_reserved_only(request_charge_id).await,
-        }
-    }
-
-    pub(crate) async fn abandon(&self, request_charge_id: Uuid) {
-        match self {
-            Self::Local(backend) => backend.abandon_now(request_charge_id),
-            Self::Dyn(backend) => backend.abandon(request_charge_id).await,
-        }
-    }
-}
-
-impl From<Arc<dyn RateLimitBackend>> for Backend {
-    fn from(backend: Arc<dyn RateLimitBackend>) -> Self {
-        Self::Dyn(backend)
-    }
-}
-
-/// Call [`Self::reserve`] once per logical request, before any internal
-/// retry loop, and resolve the returned handle exactly once at the end.
-/// Each call builds an independent handle, so calling it again mid-retry
-/// risks one handle abandoning a reservation another still intends to
-/// settle.
+/// Call [`Self::reserve`] once per logical request before any retry loop and resolve the handle
+/// once; a second admission for the same charge ID could abandon the reservation before the
+/// first settles.
 pub struct RateLimitManager {
     backend: Backend,
-    /// The policy document in force with its revision: the start's file,
-    /// then each document [`Self::replace_document`] applied. `None` for a
-    /// manager over a backend of its own, which took no document.
     document: Option<AdminDocument<RateLimitYaml>>,
-    /// Whether `header:` tenant keys can match a request, as the start
-    /// checked its file; a replacement document is held to the same rule.
     trusts_tenant_header: bool,
 }
 
-/// What [`RateLimitManager::replace_document`] did.
 #[derive(Debug)]
 pub struct DocumentOutcome {
-    /// The revision in force after the call: the new one when applied, the
-    /// live one a dry run was checked against.
     pub revision: Arc<Applied<RateLimitYaml>>,
-    /// `false` for a dry run: nothing was swapped and the revision stands.
+    /// `false` for a dry run.
     pub applied: bool,
-    /// The shape of the document given.
     pub summary: PolicySummary,
-    /// What it changes against the revision it was checked against.
     pub changes: PolicyChanges,
     /// What the application did to the live buckets; `None` for a dry run.
     pub buckets: Option<PolicyReplacement>,
 }
 
-/// Why [`RateLimitManager::replace_document`] refused.
 #[derive(Debug)]
 pub enum DocumentRefusal {
-    /// The manager took no document: it runs over a backend of its own.
     NoDocument,
-    /// The document fails the checks the start applies to its file; the
-    /// message says where.
     Invalid(String),
-    /// The ETag given is not the live revision's, carried here.
     Stale(Arc<Applied<RateLimitYaml>>),
-    /// The backend in use takes no new policy while running.
     BackendFixed(String),
-    /// The document has no JSON form to hash; nothing was applied.
     Record(serde_json::Error),
 }
 
 impl RateLimitManager {
-    /// A manager over `backend`, an implementation of the
-    /// [`RateLimitBackend`] contract other than the in-memory one (a
-    /// test's, an external one's); [`Self::from_config`] builds the
-    /// in-memory one.
+    /// A manager over a custom `backend`, with no policy document.
     pub fn new(backend: Arc<dyn RateLimitBackend>) -> Self {
         Self {
             backend: Backend::Dyn(backend),
@@ -139,6 +63,8 @@ impl RateLimitManager {
         }
     }
 
+    /// `None` when tenant rate limiting is off, else a manager over the local backend; an error
+    /// when the document fails to load or compile.
     pub fn from_config(rc: &RouterConfig) -> Result<Option<Arc<Self>>, String> {
         if !rc.tenant_rate_limit_enabled {
             return Ok(None);
@@ -163,18 +89,13 @@ impl RateLimitManager {
         })
     }
 
-    /// The policy document in force with its revision and ETag; `None` for
-    /// a manager over a backend of its own, which took no document.
+    /// Live document with its revision and ETag, or `None` for [`Self::new`].
     pub fn document(&self) -> Option<Arc<Applied<RateLimitYaml>>> {
         self.document.as_ref().map(AdminDocument::load)
     }
 
-    /// `document` checked as the start checks its file, compiled and, unless
-    /// `dry_run`, put in force as the next revision under `principal`; the
-    /// live buckets follow the backend's `replace_policy` rule. `expected_etag`
-    /// is the ETag of the revision the caller read: a write against a
-    /// revision another writer replaced is refused with the live one. One
-    /// writer at a time runs from the check to the swap.
+    /// Replaces the live document, or on a dry run only reports the changes; refused as stale
+    /// unless `expected_etag` is the live revision's ETag.
     pub fn replace_document(
         &self,
         expected_etag: &str,
@@ -218,13 +139,8 @@ impl RateLimitManager {
         })
     }
 
-    /// Puts `policy` in force on the in-memory backend (its
-    /// `replace_policy`). The caller holds the document the set was compiled
-    /// from to the start's checks (a `header:` tenant key needs the trusted
-    /// tenant header), since a compiled set carries no such rule. A backend
-    /// behind the trait object takes no new policy while running: `Err`
-    /// says so. [`Self::replace_document`] alone calls it: a policy put in
-    /// force past the document would leave the revision and its ETag behind.
+    /// Only [`Self::replace_document`] may call this or the revision and ETag could lag the policy.
+    /// Compilation skips `header_keys_reachable`.
     fn replace_policy(&self, policy: CompiledPolicySet) -> Result<PolicyReplacement, String> {
         match &self.backend {
             Backend::Local(backend) => Ok(backend.replace_policy(policy)),
@@ -245,10 +161,7 @@ impl RateLimitManager {
     }
 }
 
-/// `header:` tenant keys match a request only when the tenant header is
-/// trusted; `tenant_resolution` never builds that key form otherwise, so a
-/// policy naming one would never apply. The start checks its file by this
-/// rule and a replacement document is held to it too.
+/// Serving requests produce `header:` keys only with a trusted header.
 fn header_keys_reachable(yaml: &RateLimitYaml, trusts_tenant_header: bool) -> Result<(), String> {
     if trusts_tenant_header {
         return Ok(());

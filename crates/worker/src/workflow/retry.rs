@@ -1,5 +1,3 @@
-//! The retry policies the worker workflows give their steps.
-
 use std::time::Duration;
 
 use wfaas::{BackoffStrategy, RetryPolicy};

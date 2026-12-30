@@ -1,6 +1,3 @@
-//! The cases of an encode request's decision over three lists of worker
-//! objects.
-
 use std::{
     collections::BTreeMap,
     sync::atomic::{AtomicUsize, Ordering},
@@ -54,8 +51,6 @@ mod signals;
 mod trees;
 mod vetoes;
 
-/// A host's reads of its own admission, as two tests of a place: whether
-/// the prefill there has capacity, then whether the decode there has a room.
 #[derive(Debug)]
 struct Gates(fn(usize) -> bool, fn(usize) -> bool);
 
@@ -69,29 +64,6 @@ impl PairAdmission for Gates {
     }
 }
 
-/// A host's three lists of ready workers as it publishes them, each with
-/// its cell: the prefills (list `0`), the decodes (`1`), the encoders (`2`). Every
-/// prefill pairs with every decode and every gate is open, until a case
-/// says otherwise, under the stock encode document.
-/// `loads` is the snapshot of load reports the host hands with a decision.
-/// `images` says the request states an image, and `video` a video.
-/// `excluded` are the workers
-/// the host says it just failed to reach. `places` are the places of the
-/// prefill list and of the decode list the host holds the request to, and
-/// `encoder_places` those of the encoder list.
-/// `vetoes` are the places of each of the two its standing vetoes mask, and
-/// those of them a hold stands on. `encoder_vetoes` are the same two of the
-/// encoder list. `own` is a mask the request states itself: its stalled
-/// places, and those a hold stands on. `tried` are the workers a retry says
-/// its failed attempts were sent to, and `seed` is the request's seed.
-///
-/// `prompt` is the request's prompt as its host hashed it, where a case
-/// states one.
-///
-/// `asked` takes the place of each encoder a decision asks its caller of,
-/// where a case counts those questions: that caller answers yes to each.
-///
-/// `demands` are the hard demands the request states.
 struct Host {
     engine: InProcess,
     lists: [PublishedList; 3],
@@ -113,12 +85,10 @@ struct Host {
     demands: Demands,
 }
 
-/// Where the worker at `place` of a host's list `list` answers.
 fn url(list: usize, place: usize) -> String {
     format!("http://list-{list}-worker-{place}:8000")
 }
 
-/// What an encoder of `class` states: no push, no references.
 fn of(class: u32) -> EncoderFacts {
     EncoderFacts {
         class,
@@ -126,14 +96,11 @@ fn of(class: u32) -> EncoderFacts {
     }
 }
 
-/// The stock encode document: `power_of_two` on each of the three sides.
 fn stock() -> PolicySpec {
     let preset = "power_of_two";
     PolicySpec::epd_presets(preset, preset, preset).expect("the presets")
 }
 
-/// Load reports of the first two workers of each of the three lists: the
-/// worker at place `short` of each reports the shorter queue.
 fn queues(short: usize) -> Vec<(String, WorkerLoadResponse)> {
     let report = |list: usize, place: usize| {
         let queued = if place == short { 0 } else { 90_000 };
@@ -143,18 +110,15 @@ fn queues(short: usize) -> Vec<(String, WorkerLoadResponse)> {
     reports.collect()
 }
 
-/// A snapshot of those reports, as a host hands one with a decision.
 fn reports(short: usize) -> Arc<LoadSnapshot> {
     LoadSnapshot::from_loads_for_test(queues(short))
 }
 
-/// The place of the decode a decision pairs its prefill with.
 fn decode_of(decision: &Decision) -> Option<usize> {
     let pair = decision.pick().and_then(|pick| pick.targets.first()?.pair);
     pair.map(|pair| pair.decode_position as usize)
 }
 
-/// The stage a decision sheds under for want of a worker.
 fn gap(decision: &Decision) -> Option<&'static str> {
     match decision {
         Decision::Shed(shed) if shed.reason == ShedReason::NoEndpoints => Some(shed.emptied_by),
@@ -162,7 +126,6 @@ fn gap(decision: &Decision) -> Option<&'static str> {
     }
 }
 
-/// The name a decision is declined under.
 fn declined_under(decision: &Decision) -> Option<&'static str> {
     match decision {
         Decision::Shed(shed) if shed.reason == ShedReason::PolicyDeclined => Some(shed.emptied_by),
@@ -176,20 +139,22 @@ impl Host {
         Self::under(spec, prefills, decodes, encoders)
     }
 
-    /// [`Self::of`], under a document of the case's own.
     fn under(spec: AppliedSpec, prefills: usize, decodes: usize, encoders: usize) -> Self {
         let engine = InProcess::new(spec);
         let counts = [prefills, decodes, encoders];
-        // The host says of its workers that the first encoder takes images.
         let sees = url(2, 0);
         let lists = [0, 1, 2].map(|list| {
             let ready = |place| ready_worker(&url(list, place), "model-a");
-            let workers = (0..counts[list]).map(ready).collect();
-            let facts_of = |worker: &Arc<dyn Worker>| FixedFacts {
-                vision: worker.url() == sees,
-                ..FixedFacts::default()
-            };
-            PublishedList::with_facts(workers, facts_of)
+            let workers: Arc<[Arc<dyn Worker>]> = (0..counts[list]).map(ready).collect();
+            let facts = workers
+                .iter()
+                .map(|worker| FixedFacts {
+                    vision: worker.url() == sees,
+                    ..FixedFacts::default()
+                })
+                .collect();
+            let summary = smg_worker::runtime::PoolRoutingSummary::from_workers(&workers);
+            PublishedList::stating_with_summary(workers, facts, summary)
         });
         let all: Vec<u32> = (0..decodes as u32).collect();
         let partners = PartnerClasses::number(decodes, (0..prefills).map(|_| all.as_slice()));
@@ -215,32 +180,30 @@ impl Host {
         }
     }
 
-    /// The worker at `place` of list `list`.
     fn worker(&self, list: usize, place: usize) -> &Arc<dyn Worker> {
         &self.lists[list].workers()[place]
     }
 
-    /// The host says of the decode at `place` alone that it takes images.
     fn says_the_decode_takes_images(&mut self, place: usize) {
         let (decodes, sees) = (Arc::clone(self.lists[1].workers()), url(1, place));
-        let facts_of = |worker: &Arc<dyn Worker>| FixedFacts {
-            vision: worker.url() == sees,
-            ..FixedFacts::default()
-        };
-        self.lists[1] = PublishedList::with_facts(decodes, facts_of);
+        let facts = decodes
+            .iter()
+            .map(|worker| FixedFacts {
+                vision: worker.url() == sees,
+                ..FixedFacts::default()
+            })
+            .collect();
+        let summary = smg_worker::runtime::PoolRoutingSummary::from_workers(&decodes);
+        self.lists[1] = PublishedList::stating_with_summary(decodes, facts, summary);
     }
 
-    /// The host says `facts` of each worker of list `list`, by the
-    /// worker's place.
     fn says(&mut self, list: usize, facts: impl Fn(usize) -> FixedFacts) {
         let workers = Arc::clone(self.lists[list].workers());
-        let mut places = 0..;
-        let facts_of = |_: &Arc<dyn Worker>| facts(places.next().unwrap_or_default());
-        self.lists[list] = PublishedList::with_facts(workers, facts_of);
+        let facts = (0..workers.len()).map(facts).collect();
+        let summary = smg_worker::runtime::PoolRoutingSummary::from_workers(&workers);
+        self.lists[list] = PublishedList::stating_with_summary(workers, facts, summary);
     }
 
-    /// The host's three lists, with what it says of its encoders and of its
-    /// prefills.
     fn lists<'a>(&'a self, said: (&'a [EncoderFacts], &'a [u32])) -> EncodeLists<'a> {
         let [prefill, decode, encoders] = &self.lists;
         let pair = PairLists {
@@ -263,13 +226,13 @@ impl Host {
             encoders_held: &self.encoder_vetoes[1],
             facts: said.0,
             prefill_classes: said.1,
+            prepared_input: said
+                .0
+                .iter()
+                .any(|of| of.handoff == EncodeHandoff::PreparedInput),
         }
     }
 
-    /// The host's request as the engine's entries take it: made at the
-    /// prefill phase over the three lists, held to no wire, its decode
-    /// sent with its prefill, with the snapshot the host hands, the image
-    /// and the video it states, and its hard demands.
     fn asks<'a>(&'a self, said: (&'a [EncoderFacts], &'a [u32])) -> Asks<'a> {
         Asks {
             lists: WorkerLists::Encode(self.lists(said)),
@@ -283,7 +246,6 @@ impl Host {
         }
     }
 
-    /// [`Self::asks`], over the pair's two lists alone.
     fn asks_as_a_pair<'a>(&'a self, said: (&'a [EncoderFacts], &'a [u32])) -> Asks<'a> {
         Asks {
             lists: WorkerLists::Pair(self.lists(said).pair),
@@ -291,11 +253,6 @@ impl Host {
         }
     }
 
-    /// One decision over the lists as they stand now, for a request of one
-    /// item a key that states the subset hint `hint`. `said` is what the
-    /// host says of its encoders and of its prefills. With the decision
-    /// come the places of its prefill and of each key's encoder: a target
-    /// names its worker by its place in its list and by its own id.
     fn decide(
         &self,
         said: (&[EncoderFacts], &[u32]),
@@ -341,8 +298,6 @@ impl Host {
         let loads = self.loads.as_ref();
         let decision = match &self.asked {
             None => lists.decide(engine, loads, now, &mut request, items, placed),
-            // A case that counts the questions of the encoders answers them
-            // itself, through the entry that takes its caller's answers.
             Some(asked) => {
                 let own = engine.loaded();
                 let noted = |place| {
@@ -365,6 +320,7 @@ impl Host {
                     noted,
                     SessionCountedUnder::default,
                     None,
+                    AskFlags::NONE,
                     NoStep,
                     &mut decision,
                 );
@@ -388,14 +344,9 @@ impl Host {
     }
 }
 
-/// The pair is picked where an encoder is ready, and each key's encoder is
-/// one of the class the chosen prefill names, as the three lists' workers
-/// stand at the call. What the host says of an encoder and of a prefill is
-/// read by the worker's place in its list.
 #[test]
 fn an_encode_request_is_decided_over_the_hosts_three_lists_as_they_stand_at_the_call() {
     let host = Host::of(2, 2, 3);
-    // Encoders 0 and 1 hand to prefill 0, encoder 2 to prefill 1.
     let said = (&[of(1), of(1), of(2)][..], &[1, 2][..]);
     let keys = [Identity::plain("item-a"), Identity::plain("item-b")];
     let mut placed = EncodePlaced::new();
@@ -404,31 +355,23 @@ fn an_encode_request_is_decided_over_the_hosts_three_lists_as_they_stand_at_the_
     let class = said.1[prefill.expect("a pick")];
     assert_eq!(encoders.len(), 2);
     assert!(encoders.iter().all(|&at| said.0[at].class == class));
-    // A prefill that stopped being ready leaves the other, and its class's
-    // one encoder, the last of the list, takes both keys.
     host.worker(0, 0).set_status(WorkerStatus::NotReady);
     let (_, prefill, encoders) = decide();
     assert_eq!((prefill, encoders), (Some(1), vec![2, 2]));
-    // That encoder stops too: the pair is picked where an encoder is ready.
     host.worker(0, 0).set_status(WorkerStatus::Ready);
     host.worker(2, 2).set_status(WorkerStatus::NotReady);
     let (_, prefill, encoders) = decide();
     assert_eq!(prefill, Some(0));
     assert!(encoders.iter().all(|&at| at < 2), "{encoders:?}");
-    // No encoder is ready: shed under the encode side's stage, no key placed.
     host.worker(2, 0).set_status(WorkerStatus::NotReady);
     host.worker(2, 1).set_status(WorkerStatus::NotReady);
     let (decision, _, encoders) = decide();
     assert_eq!((gap(&decision), encoders.len()), (Some("encoders"), 0));
-    // A ready encoder and no decode at all: the shed is the pair's.
     let (alone, said) = (Host::of(1, 0, 1), (&[of(1)][..], &[1][..]));
     let (decision, ..) = alone.decide(said, &keys, None, &mut placed);
     assert_eq!(gap(&decision), Some("partnered"));
 }
 
-/// The records of the three lists read the load reports their host hands
-/// with the decision: the stock document takes the shorter queue of each
-/// list, whichever worker reports it.
 #[test]
 fn the_three_lists_records_read_the_load_reports_their_host_hands() {
     let mut host = Host::of(2, 2, 2);
@@ -441,28 +384,17 @@ fn the_three_lists_records_read_the_load_reports_their_host_hands() {
         assert_eq!((prefill, encoders), (Some(short), vec![short]));
         assert_eq!(decode_of(&decision), Some(short));
     }
-    // A request that states an image takes the encoder its host says takes
-    // images, whichever reports the shorter queue.
     host.images = true;
     let (_, _, encoders) = host.decide(said, &keys, None, &mut placed);
     assert_eq!(encoders, vec![0]);
 }
 
-/// A prompt of four whole blocks as its host hashes it under `engine`'s
-/// document, its tokens counted from `first`.
 fn prompt(engine: &InProcess, first: u32) -> PromptHashes {
     let tokens: Vec<u32> = (first..first + 64).collect();
     let seeds = HashSeeds::PLAIN;
     PromptHashes::under_document(&engine.spec(), Some(16), Some(&tokens), None, seeds)
 }
 
-/// Under `cache_aware` on the pair's two sides, a prompt sent to an encode
-/// request's pair goes to that pair again under any draw: each side reads
-/// its own list's column of who was sent the prompt, and its pick is
-/// written behind the decision, as a pair's first decision does. The lists
-/// are of two sizes, and the engine admits two of the four prefills: a
-/// column's entries stay beside the rows admitted. Prompts nobody was sent
-/// are placed by their draws, on more than one pair.
 #[test]
 fn a_prompt_sent_to_an_encode_requests_pair_goes_to_that_pair_again() {
     use std::collections::BTreeSet;
@@ -471,8 +403,6 @@ fn a_prompt_sent_to_an_encode_requests_pair_goes_to_that_pair_again() {
     let document = PolicySpec::epd_presets("power_of_two", aware, aware).expect("the presets");
     let spec = AppliedSpec::validate(&document).expect("a valid document");
     let mut host = Host::under(spec, 4, 3, 2);
-    // The second encoder is not ready, so the prefills of its class, the
-    // second and the fourth, are not admitted.
     let said = (&[of(1), of(2)][..], &[1, 2, 1, 2][..]);
     host.worker(2, 1).set_status(WorkerStatus::NotReady);
     let keys = [Identity::plain("item")];
@@ -500,17 +430,12 @@ fn a_prompt_sent_to_an_encode_requests_pair_goes_to_that_pair_again() {
     );
 }
 
-/// A decision that writes where its prompt went asks its caller of an
-/// encoder once, however many of the request's items it placed there: two
-/// items on the one encoder that is ready are one question, of that
-/// encoder's place.
 #[test]
 fn an_encoder_two_items_are_placed_on_is_asked_of_once() {
     let aware = "cache_aware";
     let document = PolicySpec::epd_presets("power_of_two", aware, aware).expect("the presets");
     let spec = AppliedSpec::validate(&document).expect("a valid document");
     let mut host = Host::under(spec, 2, 2, 2);
-    // The first encoder is not ready: both items take the second.
     host.worker(2, 0).set_status(WorkerStatus::NotReady);
     host.prompt = Some(prompt(&host.engine, 1_000));
     host.asked = Some(Mutex::default());
@@ -523,47 +448,27 @@ fn an_encoder_two_items_are_placed_on_is_asked_of_once() {
     assert_eq!(*asked.lock(), [1]);
 }
 
-/// A request whose media is video alone asks vision of its encoder as one
-/// that states an image does: its item goes to the encoder its host says
-/// takes images, whichever reports the shorter queue, and where the host
-/// says it of no encoder the request is refused under the vision gap.
-///
-/// The classic router asks vision for any pixel item, an image or a video
-/// (`is_pixel_modality` and `request_needs_vision`,
-/// `model_gateway/src/routers/grpc/multimodal/capability.rs:325-344` on
-/// main d6517a4fe), and holds each encoder to it
-/// (`model_gateway/src/routers/grpc/common/stages/worker_selection.rs:1530`).
 #[test]
 fn a_request_of_video_alone_takes_the_encoder_that_takes_images() {
     let mut host = Host::of(2, 2, 2);
     let said = (&[of(1), of(1)][..], &[1, 1][..]);
     let keys = [Identity::plain("item")];
     let mut placed = EncodePlaced::new();
-    // The second encoder reports the shorter queue, and the host says of
-    // the first alone that it takes images.
     host.loads = Some(reports(1));
     let (_, _, encoders) = host.decide(said, &keys, None, &mut placed);
     assert_eq!(encoders, vec![1], "no pixel: the shorter queue");
     host.video = true;
     let (_, _, encoders) = host.decide(said, &keys, None, &mut placed);
     assert_eq!(encoders, vec![0], "a video: the encoder that takes images");
-    // The host says of no encoder that it takes images.
     let encoders = Arc::clone(host.lists[2].workers());
     host.lists[2] = PublishedList::with_facts(encoders, |_| FixedFacts::default());
     let (decision, _, encoders) = host.decide(said, &keys, None, &mut placed);
     assert_eq!((gap(&decision), encoders.len()), (Some("encode-vision"), 0));
 }
 
-/// An encode request's pair is made among first partners while one is
-/// ready, as a pair's own request is: the entry hands the pair's decision
-/// the first partners its host numbered
-/// ([`PartnerClasses::number_first`]). The stock document takes the shorter
-/// queue of each list, and the pair that goes first is taken past it.
 #[test]
 fn an_encode_requests_pair_is_made_among_its_first_partners() {
     let mut host = Host::of(2, 2, 2);
-    // Each prefill has an encoder of its own class, and the first worker
-    // of each list reports the shorter queue.
     let said = (&[of(1), of(2)][..], &[1, 2][..]);
     let keys = [Identity::plain("item")];
     let mut placed = EncodePlaced::new();
@@ -571,8 +476,6 @@ fn an_encode_requests_pair_is_made_among_its_first_partners() {
     let (decision, prefill, encoders) = host.decide(said, &keys, None, &mut placed);
     assert_eq!((prefill, encoders), (Some(0), vec![0]));
     assert_eq!(decode_of(&decision), Some(0));
-    // Both prefills pair with both decodes, and prefill 1 with decode 1
-    // first.
     let both: &[u32] = &[0, 1];
     host.partners = PartnerClasses::number_first(2, [(both, &[][..]), (both, &[1][..])]);
     let (decision, prefill, encoders) = host.decide(said, &keys, None, &mut placed);
@@ -580,9 +483,6 @@ fn an_encode_requests_pair_is_made_among_its_first_partners() {
     assert_eq!(decode_of(&decision), Some(1));
 }
 
-/// A pair's lists are narrowed by no subset hint: the pair's own decision
-/// sheds a request that states one, and what an earlier decision placed is
-/// emptied.
 #[test]
 fn a_request_that_states_a_subset_hint_is_shed_as_its_pair_and_places_no_key() {
     let host = Host::of(1, 1, 1);
@@ -595,11 +495,6 @@ fn a_request_that_states_a_subset_hint_is_shed_as_its_pair_and_places_no_key() {
     assert_eq!((gap(&decision), encoders.len()), (Some(SUBSET_HINT), 0));
 }
 
-/// The encoders' cell is asked where an encoder's rows are read, and by no
-/// answer that reads none. A request its pair alone answers and one with
-/// no item that its wires decline each leave the cell of a list no
-/// decision read empty: neither pays the fill of a list it does not read.
-/// The first decision over the three lists fills it.
 #[test]
 fn an_answer_that_reads_no_encoder_fills_no_encoders_cell() {
     let said = (&[of(1)][..], &[1][..]);
@@ -609,8 +504,6 @@ fn an_answer_that_reads_no_encoder_fills_no_encoders_cell() {
     let (decision, _, _) = host.decide(said, &keys, Some(0), &mut placed);
     assert_eq!(gap(&decision), Some(SUBSET_HINT));
     assert!(!host.lists[2].filled(), "the pair's answer read no encoder");
-    // The prefills' first worker is dialed over gRPC, and the request
-    // states HTTP and no item.
     let (mut wired, _) = hearing(2, 2, 2);
     wired.lists[0] = first_dialed_over_grpc(&wired, 0);
     let of_two = (&[of(1), of(1)][..], &[1, 1][..]);
@@ -631,14 +524,6 @@ fn an_answer_that_reads_no_encoder_fills_no_encoders_cell() {
     assert!(host.lists[2].filled(), "the decision read the encoders");
 }
 
-/// An encode request's pair is decided among the places its host states
-/// for each of its two lists, as a pair's own decision is
-/// ([`PairLists::decide`]), and each item's encoder is one at the encoders'
-/// places. The worker at place 0 of each list reports the shorter queue, so
-/// a list held to no place answers there, and a list held to its second
-/// worker answers with that one. A request that states places of its own is
-/// declined under the places' name still: one set of places holds no three
-/// lists.
 #[test]
 fn an_encode_request_is_decided_among_the_places_of_each_of_its_lists() {
     let mut host = Host::of(2, 2, 2);
@@ -660,7 +545,6 @@ fn an_encode_request_is_decided_among_the_places_of_each_of_its_lists() {
         let answered = (at, decode_of(&decision), encoders);
         assert_eq!(answered, (Some(prefill), Some(decode), vec![encoder]));
     }
-    // The request's own places name no one of the three lists.
     (host.places, host.encoder_places) = ([None, None], None);
     let lists = host.lists(said);
     let mut request = Request {
@@ -685,7 +569,6 @@ fn an_encode_request_is_decided_among_the_places_of_each_of_its_lists() {
     assert!(placed.encoders().is_empty(), "no key stays placed");
 }
 
-/// What a worker on `runtime` states beside its list, and no more.
 fn on(runtime: u32) -> FixedFacts {
     FixedFacts {
         demands: DemandFacts {
@@ -696,26 +579,15 @@ fn on(runtime: u32) -> FixedFacts {
     }
 }
 
-/// An encoder as a case of the demands states it, once. What its host says
-/// of it beside its list ([`Self::fixed`]) and of its handoff
-/// ([`Self::facts`]) are both read from this, so the two say one thing of
-/// its references.
 #[derive(Clone, Copy)]
 struct Enc {
-    /// The runtime it is on.
     runtime: u32,
-    /// It takes images.
     vision: bool,
-    /// It processes media by reference: by its caller's pipeline
-    /// (`Some(true)`), or by its own.
     references: Option<bool>,
-    /// It pushes, with its role. Else it is a rendezvous encoder.
     pushes: bool,
 }
 
 impl Enc {
-    /// A rendezvous encoder on `runtime` that takes no image and processes
-    /// no reference.
     const fn on(runtime: u32) -> Self {
         Self {
             runtime,
@@ -725,7 +597,6 @@ impl Enc {
         }
     }
 
-    /// The same encoder, taking images.
     const fn seeing(self) -> Self {
         Self {
             vision: true,
@@ -733,7 +604,6 @@ impl Enc {
         }
     }
 
-    /// The same encoder, pushing with its role.
     const fn pushing(self) -> Self {
         Self {
             pushes: true,
@@ -741,8 +611,6 @@ impl Enc {
         }
     }
 
-    /// The same encoder, processing media by reference: by its caller's
-    /// pipeline where `callers`, else by its own.
     const fn processing(self, callers: bool) -> Self {
         Self {
             references: Some(callers),
@@ -750,7 +618,6 @@ impl Enc {
         }
     }
 
-    /// What its host says of it beside its list.
     fn fixed(self) -> FixedFacts {
         FixedFacts {
             vision: self.vision,
@@ -764,7 +631,6 @@ impl Enc {
         }
     }
 
-    /// What its host says of its handoff: an encoder of class 1.
     fn facts(self) -> EncoderFacts {
         EncoderFacts {
             handoff: if self.pushes {
@@ -778,12 +644,8 @@ impl Enc {
     }
 }
 
-/// A fleet for a case of the demands, and what its host says of each
-/// encoder's handoff.
 type Fleet = (Host, [EncoderFacts; 2]);
 
-/// One prefill and one decode, on the two runtimes given, and two encoders
-/// as stated.
 fn fleet((prefill, decode): (u32, u32), encoders: [Enc; 2]) -> Fleet {
     let mut host = Host::of(1, 1, 2);
     host.says(0, |_| on(prefill));
@@ -792,10 +654,6 @@ fn fleet((prefill, decode): (u32, u32), encoders: [Enc; 2]) -> Fleet {
     (host, encoders.map(Enc::facts))
 }
 
-/// What a first encode request of one item is answered over a fleet's
-/// lists: the place of its item's encoder, or the stage it is shed under
-/// for want of a worker. `image` says it holds an image, `reference` that
-/// its item is a reference, and `demands` are the hard demands it states.
 fn answered(
     (host, said): &Fleet,
     (image, reference): (bool, bool),
@@ -840,36 +698,15 @@ fn answered(
     }
 }
 
-/// A retry of an encode request is decided among the places of each list
-/// on its wire, where its decode must take images. The first decode is on
-/// the wire and takes no image, the second takes images off the wire, and
-/// the third takes images on it: the retry's decode is the third. The
-/// engine admits the decodes that take images and numbers the places with
-/// them, so the place of the first decode opens no other.
-///
-/// The classic router decides a retry of an encode request as its pair
-/// alone, held to the wire of the plan it kept
-/// (`model_gateway/src/routers/grpc/common/stages/worker_selection.rs:773-782`
-/// and `:867-902` on main c0019b84c). It asks the decode's vision there
-/// again where the encoders push (`:886-895`), and keeps the decode to the
-/// workers on that wire that take images while a pair on the wire has one
-/// (`:2431-2438`). Where the wire's decodes take none it hands the decode
-/// pool as it is, and its dispatch refuses the side (`:2403-2407`). The
-/// engine names that retry `places`. The name tells it from a retry whose
-/// wire holds no decode, which is shed as its pair alone is.
 #[test]
 fn a_retry_of_an_encode_request_takes_a_decode_on_its_wire_that_takes_images() {
     let mut host = Host::of(2, 3, 1);
-    // The host says of the second and the third decode that they take
-    // images.
     let (decodes, blind) = (Arc::clone(host.lists[1].workers()), url(1, 0));
     host.lists[1] = PublishedList::with_facts(decodes, |worker| FixedFacts {
         vision: worker.url() != blind,
         ..FixedFacts::default()
     });
     let said = (&[of(1)][..], &[1, 1][..]);
-    // No item: the first dispatch sent the encode jobs. The decode is held
-    // to the ones that take images still.
     let retried = EncodeItems {
         decode_images: true,
         ..EncodeItems::default()
@@ -891,17 +728,12 @@ fn a_retry_of_an_encode_request_takes_a_decode_on_its_wire_that_takes_images() {
         assert!(placed.encoders().is_empty(), "a retry places no item");
         (gap(&decision), decode_of(&decision))
     };
-    // The wire holds the first and the third decode, and both prefills.
     host.places = [Some(vec![0, 1]), Some(vec![0, 2])];
     assert_eq!(decode_under(&host), (None, Some(2)));
-    // It holds the first and the second.
     host.places = [Some(vec![0, 1]), Some(vec![0, 1])];
     assert_eq!(decode_under(&host), (None, Some(1)));
-    // It holds the first alone: the request is held off every decode that
-    // takes images, and no gap of the membership says so.
     host.places = [Some(vec![0, 1]), Some(vec![0])];
     assert_eq!(decode_under(&host), (Some("places"), None));
-    // It holds no decode: the retry is shed as its pair alone is.
     host.places = [Some(vec![0, 1]), Some(Vec::new())];
     let pair = host.lists(said).pair;
     let alone = gap(&pair.decide(&host.engine, None, now, &mut asked(), None));
@@ -909,10 +741,6 @@ fn a_retry_of_an_encode_request_takes_a_decode_on_its_wire_that_takes_images() {
     assert_eq!(decode_under(&host), (alone, None));
 }
 
-/// A list's places that name no worker leave the request no worker of that
-/// list. With every worker of the list admitted the pair's own pass reads
-/// them, so the request is shed as its pair alone is shed
-/// ([`PairLists::decide`]), and no key is placed.
 #[test]
 fn places_that_name_no_worker_shed_an_encode_request_as_they_shed_its_pair() {
     let mut host = Host::of(2, 2, 1);
@@ -955,13 +783,8 @@ fn places_that_name_no_worker_shed_an_encode_request_as_they_shed_its_pair() {
     }
 }
 
-/// The masks and the holds a stage of the encode profile was handed in its
-/// constraints, each pair once, in the order it first met them.
 type Handed = Arc<Mutex<Vec<(Vec<u32>, Vec<u32>)>>>;
 
-/// A filter of a host's own build that keeps every row and notes the mask
-/// and the hold its constraints state, and whether a row it was handed
-/// carries a veto's bit of its own.
 #[derive(Debug)]
 struct ReadsVetoes(Handed, Arc<Mutex<bool>>);
 
@@ -981,9 +804,6 @@ impl Filter for ReadsVetoes {
     }
 }
 
-/// A host of one prefill and one decode under the stock encode document
-/// whose encode profile holds the filter `filter` of the host's own build:
-/// in its stock filters' stead where `alone`, and behind them else.
 fn filtering(filter: &'static str, alone: bool, catalog: &StageRegistry, encoders: usize) -> Host {
     let mut document = stock();
     let encode = document.profiles.get_mut("encode");
@@ -997,9 +817,6 @@ fn filtering(filter: &'static str, alone: bool, catalog: &StageRegistry, encoder
     Host::under(spec.expect("a valid document"), 1, 1, encoders)
 }
 
-/// A filter of a host's own build that opens a scope over the rows it is
-/// handed, as a plugin's stage does, counts the scopes opened and keeps
-/// every row.
 #[derive(Debug)]
 struct ShownRows(Arc<Mutex<u32>>);
 
@@ -1025,9 +842,6 @@ impl DecisionScope for ShownRows {
     fn close(&self) {}
 }
 
-/// A host whose three lists are each two data-parallel engines of two
-/// ranks, engine after engine: the worker at `place` of a list is a rank of
-/// that list's engine `place / 2`.
 fn ranked() -> Host {
     let mut host = Host::of(4, 4, 4);
     let types = [WorkerType::Prefill, WorkerType::Decode, WorkerType::Encode];
@@ -1048,13 +862,6 @@ fn ranked() -> Host {
     host
 }
 
-/// An encode request's retry leaves every rank of the engines it tried,
-/// each of its three lists by its own engines, as a pair's retry does over
-/// its two. A tried prefill takes its engine's other rank out of the
-/// prefills and leaves the decodes and the encoders as they were. A tried
-/// decode and a tried encoder do the same on their lists, and the three
-/// together move all three. Named the tried rank alone, each list kept its
-/// engine's other rank.
 #[test]
 fn an_encode_requests_retry_leaves_every_rank_of_the_engines_it_tried() {
     use std::collections::BTreeSet;
@@ -1062,12 +869,9 @@ fn an_encode_requests_retry_leaves_every_rank_of_the_engines_it_tried() {
     let mut host = ranked();
     let said = (&[of(1), of(1), of(1), of(1)][..], &[1, 1, 1, 1][..]);
     let keys = [Identity::plain("item")];
-    // One rank of the first engine of each list.
     let rank = |list: usize, place: usize| worker_id(host.worker(list, place).as_ref());
     let (prefill, decode, encoder) = (rank(0, 1), rank(1, 0), rank(2, 1));
     let mut placed = EncodePlaced::new();
-    // The engines a retry's prefill, decode and encoder stand on, over the
-    // draws of the three lists.
     let mut landed = |tried: &[WorkerId]| {
         let mut on = [BTreeSet::new(), BTreeSet::new(), BTreeSet::new()];
         host.tried = tried.to_vec();
@@ -1105,18 +909,12 @@ fn an_encode_requests_retry_leaves_every_rank_of_the_engines_it_tried() {
     );
 }
 
-/// The workers an encode request's retry is decided to have tried stand in
-/// the calling thread's own list, as a single request's do. A first
-/// attempt takes no list, and neither does a retry over workers that each
-/// stand alone. A retry over ranks grows the list once and hands it back
-/// behind its decision: the retries behind it allocate nothing for it.
 #[test]
 fn an_encode_requests_retry_hands_the_threads_list_back() {
     let mut host = ranked();
     let said = (&[of(1), of(1), of(1), of(1)][..], &[1, 1, 1, 1][..]);
     let keys = [Identity::plain("item")];
     let mut placed = EncodePlaced::new();
-    // Where the thread's list stands and what it holds room for.
     let kept = || {
         let list = single::TRIED.take();
         let stands = (list.as_ptr(), list.capacity());
@@ -1141,20 +939,9 @@ fn an_encode_requests_retry_hands_the_threads_list_back() {
     assert_eq!(kept(), grown, "the list is kept as it grew");
 }
 
-/// The pair's records take their pair classes and their host's admission
-/// by each worker's place in its own list, and the engine's call takes the
-/// table of the classes that pair: a decode is its prefill's partner though
-/// another reports the shorter queue, and a prefill its host says is at its
-/// limit steps aside. The classic router picks an encode request's pair so
-/// (`model_gateway/src/routers/grpc/common/stages/worker_selection.rs:2217-2229`
-/// on main ddd8a44cb): it draws the decode from its prefill's partners
-/// (`model_gateway/src/routers/common/placement.rs:1551-1553`) and, under
-/// its prefill admission, takes a prefill at its limit out before its
-/// policy picks (`:1470-1473`).
 #[test]
 fn the_pair_is_one_its_hosts_classes_pair_and_a_prefill_at_its_limit_steps_aside() {
     let mut host = Host::of(2, 2, 2);
-    // Prefill 0 pairs with decode 1 alone, and prefill 1 with decode 0.
     host.partners = PartnerClasses::number(2, [&[1u32][..], &[0][..]]);
     host.loads = Some(reports(0));
     let said = (&[of(1), of(1)][..], &[1, 1][..]);
@@ -1167,8 +954,6 @@ fn the_pair_is_one_its_hosts_classes_pair_and_a_prefill_at_its_limit_steps_aside
     assert_eq!((prefill, decode_of(&decision)), (Some(1), Some(0)));
 }
 
-/// A decision asked while this thread's buffers are lent, as a stage asks
-/// one from inside its own, takes buffers of its own and answers the same.
 #[test]
 fn a_decision_asked_inside_a_decision_takes_buffers_of_its_own() {
     let host = Host::of(1, 1, 1);
@@ -1182,9 +967,6 @@ fn a_decision_asked_inside_a_decision_takes_buffers_of_its_own() {
     assert_eq!((prefill, encoders), (Some(0), vec![0]));
 }
 
-/// The engine's call is shown the prefill list's pool facts, as a pair's
-/// first decision is: a stage of the prefill profile that opens a scope
-/// reads the prefill list's size beside its rows, and never the decodes'.
 #[test]
 fn the_engines_call_is_shown_the_prefill_lists_pool_facts() {
     #[derive(Debug)]
@@ -1226,14 +1008,13 @@ fn the_engines_call_is_shown_the_prefill_lists_pool_facts() {
     filters.push("shown-pool".into());
     let digest = document.digest().expect("a digest");
     let spec = AppliedSpec::validate_digested(&document, digest, &catalog, &[]);
-    // One prefill and two decodes: the two lists' sizes differ.
+    // One prefill and two decodes: the lists' sizes differ, so a read of the decodes' shows.
     let host = Host::under(spec.expect("a valid document"), 1, 2, 1);
     let said = (&[of(1)][..], &[1][..]);
     let keys = [Identity::plain("item")];
     let mut placed = EncodePlaced::new();
     let (_, prefill, encoders) = host.decide(said, &keys, None, &mut placed);
     assert_eq!((prefill, encoders), (Some(0), vec![0]));
-    // The pool's size as its facts say it, and the rows read.
     let shown = shown.lock();
     assert!(
         !shown.is_empty() && shown.iter().all(|&seen| seen == (1, 1)),
@@ -1241,11 +1022,6 @@ fn the_engines_call_is_shown_the_prefill_lists_pool_facts() {
     );
 }
 
-/// A host's request as the engine's entries take it: made at `phase` over
-/// `lists`, held to `wires`, with whether its decode is sent `later`,
-/// whether it states an image (`images`) or a video (`video`), the hard
-/// `demands` it states, and the snapshot of `loads` its host gives it,
-/// where it gives one.
 struct Asks<'a> {
     lists: WorkerLists<'a>,
     phase: Phase,
@@ -1295,11 +1071,8 @@ impl LendsLists for Asks<'_> {
     }
 }
 
-/// [`Asks`] under a session key, of a host that counts the key's requests
-/// on a worker's object under the name it states.
 struct Keyed<'a>(Asks<'a>, SessionCountedUnder);
 
-/// The key of [`Keyed`]'s request, in the clear.
 const TALK: &str = "talk-1";
 
 impl RequestMaker for Keyed<'_> {
@@ -1328,12 +1101,8 @@ impl LendsLists for Keyed<'_> {
     }
 }
 
-/// The count of its key's requests each row carried into a stage, with the
-/// phase the stage decided for.
 type Counts = Arc<Mutex<Vec<(Phase, u16)>>>;
 
-/// A filter of a host's own build that keeps every row and notes the count
-/// of the request's key it carries.
 #[derive(Debug)]
 struct ReadsCounts(Counts);
 
@@ -1348,31 +1117,6 @@ impl Filter for ReadsCounts {
     }
 }
 
-/// Under a capped sessions rule each side of an encode request's pair reads
-/// the count of its key's requests on a worker's object, as a pair's own
-/// decision does. It reads it under the name the request's maker states for
-/// that side's session. A maker that says nothing is of a host whose own
-/// guard counts: the key's text names both sides. A maker of a host that
-/// counts by the decisions it holds says the session's number, and each
-/// side keeps a session of its own.
-///
-/// An encoder's row carries no count under any of those names: an item goes
-/// by its side's policy, whatever the request's key.
-///
-/// The entry of a host that files a pick's lease itself hands its maker's
-/// word too ([`Loaded::decide_encode_without_lease`]). Each side reads its
-/// count under the name that maker states, and an encoder's row carries
-/// none.
-///
-/// Where the document's one sessions rule states no cap, the document
-/// reads no count, and no row carries one, whatever its worker holds,
-/// under either entry.
-///
-/// The classic gateway's sticky map reads the count for the role it pins,
-/// under the key's own text, and never for an encoder (`select_sticky` in
-/// `model_gateway/src/policies/registry.rs`; an item's policy is asked
-/// directly, `assign_encode_workers` in
-/// `model_gateway/src/routers/grpc/common/stages/worker_selection.rs`).
 #[test]
 fn an_encode_requests_sides_read_their_keys_count_and_its_encoders_none() {
     let counts = Counts::default();
@@ -1390,8 +1134,7 @@ fn an_encode_requests_sides_read_their_keys_count_and_its_encoders_none() {
     let ruled = PolicySpec::preset("manual").expect("a built-in preset");
     document.set_rule(0, ruled.rule(0).cloned());
     document.view.headers.push("x-smg-routing-key".to_owned());
-    // The rule's cap under the reads below: two, and 65535 under the last
-    // two, which is how a document states no cap.
+    // A cap of 65535 is how a document states no cap.
     let cap = std::cell::Cell::new(2);
     let spec = || {
         let mut document = document.clone();
@@ -1402,7 +1145,6 @@ fn an_encode_requests_sides_read_their_keys_count_and_its_encoders_none() {
         spec.expect("a rule under the three-sided plan")
     };
 
-    // The name of each side's session under each word of a maker.
     let name = |word: SessionCountedUnder, phase| {
         let facts = RequestFacts {
             session_key: Identity::plain(TALK),
@@ -1425,12 +1167,6 @@ fn an_encode_requests_sides_read_their_keys_count_and_its_encoders_none() {
         keys: &keys,
         ..EncodeItems::default()
     };
-    // The first prefill holds two requests under the first name of `held`
-    // and the first decode two under the second. The first encoder holds
-    // two under each of them and under the key's own text. What each
-    // side's stage then read on its rows, the largest. `leased` names the
-    // entry: the one that issues the pick's lease, or the one of a host
-    // that files it itself.
     let read = |word: SessionCountedUnder, held: [&str; 2], leased: bool| {
         let host = Host::under(spec(), 2, 2, 2);
         let counted = |list: usize, name: &str| {
@@ -1482,11 +1218,7 @@ fn an_encode_requests_sides_read_their_keys_count_and_its_encoders_none() {
         neither,
         "no held decision's count"
     );
-    // Each side under its own session's number: the other side's is no
-    // count of its key.
     assert_eq!(read(number, [decode, prefill], true), neither, "crossed");
-    // The entry of a host that files a pick's lease itself reads the same
-    // counts, under the name its maker states and under no other.
     assert_eq!(read(text, [TALK; 2], false), both, "unleased, a guard's");
     assert_eq!(
         read(number, [prefill, decode], false),
@@ -1498,18 +1230,13 @@ fn an_encode_requests_sides_read_their_keys_count_and_its_encoders_none() {
         neither,
         "unleased, no held decision's count"
     );
-    // The document's one rule states no cap now, and the document reads
-    // no count: no row of either side carries one, under either entry.
     cap.set(u16::MAX);
     assert_eq!(read(text, [TALK; 2], true), neither, "no cap");
     assert_eq!(read(text, [TALK; 2], false), neither, "unleased, no cap");
 }
 
-/// The side of each issue a stage heard.
 type Heard = Arc<Mutex<Vec<Side>>>;
 
-/// A picker that picks as [`Best`] and keeps the side of each issue it
-/// hears.
 #[derive(Debug)]
 struct Hears(Heard);
 
@@ -1541,10 +1268,6 @@ impl Picker for Hears {
     }
 }
 
-/// A host under the stock encode document whose encode side picks through
-/// a stage that keeps the issues it hears, and those issues. The engine
-/// tells a word to the stages of every profile that name it, and this
-/// stage names each: it hears them all.
 fn hearing(prefills: usize, decodes: usize, encoders: usize) -> (Host, Heard) {
     let heard = Heard::default();
     let kept = Arc::clone(&heard);
@@ -1561,13 +1284,11 @@ fn hearing(prefills: usize, decodes: usize, encoders: usize) -> (Host, Heard) {
     (host, heard)
 }
 
-/// The places of the pair a decision's first target names.
 fn pair_of(decision: &Decision) -> Option<(usize, usize)> {
     let first = decision.pick()?.targets.first()?;
     Some((first.position as usize, decode_of(decision)?))
 }
 
-/// A ready worker of list `list` at `place` that is dialed over gRPC.
 fn over_grpc(list: usize, place: usize) -> Arc<dyn Worker> {
     let dialed = <BasicWorkerBuilder>::new(format!("grpc://list-{list}-worker-{place}:9000"))
         .worker_type(WorkerType::Regular)
@@ -1579,17 +1300,12 @@ fn over_grpc(list: usize, place: usize) -> Arc<dyn Worker> {
     Arc::new(dialed)
 }
 
-/// `host`'s list `list` with its first worker dialed over gRPC, as the
-/// host publishes a list: its other worker stays.
 fn first_dialed_over_grpc(host: &Host, list: usize) -> PublishedList {
     let stays = Arc::clone(host.worker(list, 1));
     let workers: Arc<[Arc<dyn Worker>]> = Arc::new([over_grpc(list, 0), stays]);
     PublishedList::new(workers)
 }
 
-/// The decode of `first`, a pair's first decision whose decode is sent
-/// later, asked again of `host`'s engine over the lists `asks` hands, a
-/// millisecond behind `now`.
 fn decode_again(
     host: &Host,
     asks: &impl LendsLists,
@@ -1617,11 +1333,6 @@ fn decode_again(
     decode.expect("a decision")
 }
 
-/// Three lists through the engine's other entries are the pair's two: a
-/// request that states no item is decided as its pair, and so is its decode
-/// asked again, with a lease and without one. A maker of another phase, of
-/// a pair's two lists or of none asks the encode entries for a side on its
-/// own, and no key stays placed.
 #[test]
 fn three_lists_are_the_pairs_two_for_the_other_entries_and_other_lists_are_refused() {
     let (pairs, threes) = (Host::of(2, 2, 1), Host::of(2, 2, 1));
@@ -1633,15 +1344,11 @@ fn three_lists_are_the_pairs_two_for_the_other_entries_and_other_lists_are_refus
         decided.expect("a whole decision").0
     };
     for _ in 0..3 {
-        // Two engines made alike, one handed the pair's two lists, one the
-        // three.
         let pair = whole(&pairs, &pairs.asks_as_a_pair(said));
         let three = whole(&threes, &threes.asks(said));
         assert!(three.lease.is_some() && pair_of(&three.decision).is_some());
         assert_eq!(pair_of(&three.decision), pair_of(&pair.decision));
     }
-    // The decode asked again, behind a first decision whose decode is sent
-    // later: each engine decides it over the lists it was handed.
     let again = |host: &Host, asks: &Asks<'_>| {
         let decode = decode_again(host, asks, whole(host, asks), now);
         assert!(decode.lease.is_some(), "the decode is issued");
@@ -1656,8 +1363,6 @@ fn three_lists_are_the_pairs_two_for_the_other_entries_and_other_lists_are_refus
         ..threes.asks(said)
     };
     assert_eq!(again(&threes, &three), again(&pairs, &two));
-    // The two entries that issue nothing answer alike: a request with no
-    // item, then its decode again behind the target that decision named.
     let unleased = |host: &Host, asks: &Asks<'_>| {
         let first = host.engine.decide_without_lease(asks, now);
         let (first, _) = first.expect("a decision");
@@ -1670,7 +1375,6 @@ fn three_lists_are_the_pairs_two_for_the_other_entries_and_other_lists_are_refus
     let (of_two, of_three) = (unleased(&pairs, &two), unleased(&threes, &three));
     assert!(of_three.0.is_some() && of_three.1.is_some());
     assert_eq!(of_three, of_two);
-    // The encode entries take the three lists at the prefill phase alone.
     let keys = [Identity::plain("item")];
     let items = EncodeItems {
         keys: &keys,
@@ -1698,7 +1402,6 @@ fn three_lists_are_the_pairs_two_for_the_other_entries_and_other_lists_are_refus
         },
     ];
     for other in &others {
-        // A key placed by a decision is gone behind a refusal.
         let asks = threes.asks(said);
         let decided = entry.decide_encode_at(&asks, items, &mut placed, || now);
         assert!(decided.is_ok() && placed.encoders().len() == 1);
@@ -1710,9 +1413,6 @@ fn three_lists_are_the_pairs_two_for_the_other_entries_and_other_lists_are_refus
     }
 }
 
-/// Equal item keys share an encoder under consistent hashing.
-/// Different keys reach both encoders.
-/// Excluding the first choice sends both copies to the other encoder.
 #[test]
 fn equal_keys_are_placed_on_one_encoder() {
     use std::collections::BTreeSet;
@@ -1763,8 +1463,6 @@ fn equal_keys_are_placed_on_one_encoder() {
     );
 }
 
-/// The build records the encode picker's need for text.
-/// Two requests place their items without asking the picker for its needs again.
 #[test]
 fn an_encode_profiles_stage_is_asked_what_it_needs_at_the_build_alone() {
     use std::sync::atomic::AtomicBool;
@@ -1850,13 +1548,6 @@ fn an_encode_profiles_stage_is_asked_what_it_needs_at_the_build_alone() {
     assert_eq!(host.engine.faults(), 0);
 }
 
-/// Under a document of three sides whose encode side scores, a pair with
-/// no item rests its two lists and an encode request of the same model
-/// does not: two words over the same two lists
-/// ([`Engine::rows_stand_under`](crate::engine::framework::Engine)).
-/// No row a decision wrote at rest stands for one that reads its workers.
-/// An encode request decided on the same thread behind such a pair reads
-/// every worker object, and its rows carry the counts.
 #[test]
 fn an_encode_request_behind_a_pair_at_rest_reads_every_worker_object() {
     let side = "round_robin";
@@ -1864,15 +1555,12 @@ fn an_encode_request_behind_a_pair_at_rest_reads_every_worker_object() {
     let document = document.expect("the presets");
     let spec = AppliedSpec::validate(&document).expect("a valid document");
     let host = Host::under(spec, 2, 2, 2);
-    // What a worker object alone knows: a request in flight a list.
     for list in 0..3 {
         host.worker(list, 0).increment_load();
     }
     let said = (&[of(1), of(1)][..], &[1, 1][..]);
     let keys = [Identity::plain("item-a")];
     let mut placed = EncodePlaced::new();
-    // The requests in flight the thread's last decision wrote into its
-    // rows, a list: none where no worker object was read.
     let counts_read = || {
         BUFFERS.with_borrow(|buffers| {
             let read = |rows: &[Candidate]| rows.iter().map(|row| row.in_flight).sum::<u32>();

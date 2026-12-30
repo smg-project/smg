@@ -1,7 +1,9 @@
 use openai_protocol::{common::CachePartition, worker::WorkerStatus};
+use smg_grand_central::document::{AppliedSpec, PolicySpec};
 use smg_worker::labels::{CACHE_PARTITION_FIELDS_LABEL, SUPPORTS_VISION_LABEL};
 
 use super::*;
+use crate::routers::common::placement::tests::{engine_on, engine_registry, placing};
 
 fn grpc_worker(
     port: u16,
@@ -36,7 +38,6 @@ fn registry_of(workers: &[Arc<dyn Worker>]) -> Arc<WorkerRegistry> {
     registry
 }
 
-/// A generate request with the given partition fields.
 fn partitioned(registry: &Arc<WorkerRegistry>, fields: serde_json::Value) -> RequestContext {
     let mut body = serde_json::json!({"model": "test-model", "text": "hi"});
     for (key, value) in fields.as_object().unwrap() {
@@ -46,15 +47,18 @@ fn partitioned(registry: &Arc<WorkerRegistry>, fields: serde_json::Value) -> Req
 }
 
 fn stage(registry: &Arc<WorkerRegistry>, mode: WorkerSelectionMode) -> WorkerSelectionStage {
-    WorkerSelectionStage::new(
-        Arc::clone(registry),
-        Arc::new(PolicyRegistry::new(PolicyConfig::RoundRobin)),
-        mode,
-        None,
-    )
+    let policies = if mode == WorkerSelectionMode::EncodePrefillDecode {
+        let policies = engine_registry();
+        let document = PolicySpec::epd_presets("round_robin", "round_robin", "round_robin");
+        let spec = AppliedSpec::validate(&document.expect("the three sides' presets"));
+        engine_on(&policies, spec.expect("a valid document"));
+        policies
+    } else {
+        placing("round_robin")
+    };
+    WorkerSelectionStage::new(Arc::clone(registry), Arc::new(policies), mode, None)
 }
 
-/// The URLs of the workers that build or run the selected request.
 fn selected(workers: &WorkerSelection) -> Vec<String> {
     match workers {
         WorkerSelection::Single { worker } => vec![worker.url().to_string()],
@@ -110,7 +114,6 @@ async fn a_salted_request_goes_only_to_workers_that_apply_its_fields() {
             assert!(takers.contains(&url.as_str()), "{fields} went to {url}");
             seen.insert(url);
 
-            // A retry keeps the rule: it never moves to a worker that drops a field.
             let mut dispatch = Box::new(ctx).into_dispatch().unwrap();
             stage
                 .reselect(&mut dispatch, &retained_plan(&[1, 2, 3]))
@@ -163,13 +166,11 @@ async fn a_regular_pool_that_drops_a_field_refuses_the_request() {
         ),
     ]);
     let stage = stage(&registry, WorkerSelectionMode::Regular);
-    // vLLM has no extra key: no worker of the pool applies it.
     let mut ctx = partitioned(&registry, serde_json::json!({"extra_key": "k"}));
     let (status, code) = refusal_code(stage.execute(&mut ctx).await.unwrap_err()).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert_eq!(code, "cache_partition_not_supported");
 
-    // A request without a field still goes to any worker.
     let mut ctx = partitioned(&registry, serde_json::json!({"cache_salt": ""}));
     stage.execute(&mut ctx).await.unwrap();
 }
@@ -236,8 +237,6 @@ async fn a_disaggregated_request_needs_a_pair_whose_sides_both_apply_its_fields(
     }
 }
 
-/// Under Grand Central the engine places the request, and the same rule
-/// holds: it places it only on workers that list its fields.
 #[tokio::test]
 async fn under_grand_central_a_salted_request_goes_only_to_workers_that_apply_it() {
     use crate::{
@@ -245,8 +244,6 @@ async fn under_grand_central_a_salted_request_goes_only_to_workers_that_apply_it
         routers::common::placement::tests::{hearing_engine_on, hearing_pairs_on},
     };
 
-    // The engine runs under a document: one profile for a single worker,
-    // the stock pair presets for a pair.
     let engine_stage = |registry: &Arc<WorkerRegistry>, mode| {
         let policies = PolicyRegistry::for_engine(
             PolicyConfig::RoundRobin,
@@ -310,9 +307,6 @@ async fn under_grand_central_a_salted_request_goes_only_to_workers_that_apply_it
     }
 }
 
-/// A PD pair must meet the vision demand and the fields together. One
-/// prefill worker has the encoder. The other prefill worker lists the salt.
-/// No pair takes a salted image request, so the answer is 400, not 503.
 #[tokio::test]
 async fn a_pd_pair_needs_a_prefill_with_the_encoder_and_the_fields() {
     let model_id = "test-model";
@@ -339,10 +333,9 @@ async fn a_pd_pair_needs_a_prefill_with_the_encoder_and_the_fields() {
             &[(CACHE_PARTITION_FIELDS_LABEL, "cache_salt")],
         ),
     ]);
-    let stage = round_robin_pd_stage(Arc::clone(&registry));
+    let stage = stage(&registry, WorkerSelectionMode::PrefillDecode);
     let pick =
         |demand| stage.select_pd_pair(model_id, PlacementInputs::default(), None, None, demand);
-    // Each demand alone finds a pair.
     assert!(pick(PairDemands::new(true, false)).is_ok());
     assert!(pick(PairDemands::new(false, false).with_partition(salt())).is_ok());
 
@@ -361,8 +354,6 @@ async fn a_pd_pair_needs_a_prefill_with_the_encoder_and_the_fields() {
     assert_eq!(code, "cache_partition_not_supported");
 }
 
-/// The same rule holds for an EPD pair on its decode side. One decode
-/// worker has vision. The other decode worker lists the salt.
 #[test]
 fn an_epd_pair_needs_a_decode_with_vision_and_the_fields() {
     let model_id = "test-model";
@@ -406,13 +397,10 @@ fn an_epd_pair_needs_a_decode_with_vision_and_the_fields() {
             None,
         )
     };
-    // The decode side needs vision: no pair has it with the salt.
     assert!(matches!(
         pick(MediaDemands::NONE, true),
         Err(EpdSelectionFailure::CachePartitionUnsupported(_))
     ));
-    // Media references only prefer vision: the pair that lists the salt
-    // takes the request.
     let refs = MediaDemands {
         media_refs: true,
         vision: true,
@@ -427,16 +415,15 @@ fn an_epd_pair_needs_a_decode_with_vision_and_the_fields() {
     assert_eq!(decode.url(), applying_decode.url());
 }
 
-/// The decode asked again behind its prefill, under Grand Central. The
-/// first decode lists the salt and goes down. The other decode is ready and
-/// holds a client. It does not list the salt. Gives the URL of the decode
-/// that the request moved to, if it moved.
 #[expect(
     clippy::disallowed_methods,
     reason = "test listener task; it ends with the test's runtime"
 )]
 async fn decode_asked_again(partition: CachePartitionDemand) -> Option<String> {
-    use crate::routers::{common::placement::tests::hearing_pairs_on, grpc::client::GrpcClient};
+    use crate::routers::{
+        common::placement::tests::{engine_registry, hearing_pairs_on},
+        grpc::client::GrpcClient,
+    };
 
     let model_id = "test-model";
     // A loopback listener stands in for the second decode's engine: the
@@ -480,7 +467,7 @@ async fn decode_asked_again(partition: CachePartitionDemand) -> Option<String> {
             Some(BackendClient::Grpc(client)),
         ),
     ]);
-    let policies = PolicyRegistry::new(PolicyConfig::RoundRobin);
+    let policies = engine_registry();
     hearing_pairs_on(&policies, true);
     let stage = WorkerSelectionStage::new(
         Arc::clone(&registry),
@@ -513,6 +500,8 @@ async fn decode_asked_again(partition: CachePartitionDemand) -> Option<String> {
         decode_needs_vision: false,
         language_model_reads_grids: true,
         cache_partition: partition,
+        runtime_pin: None,
+        compiled_reading: false,
     };
     let ledger = AttemptLedger::default();
     let request = RequestAgain {
@@ -520,6 +509,7 @@ async fn decode_asked_again(partition: CachePartitionDemand) -> Option<String> {
         routing: &routing,
         headers: None,
         tokens: &[1, 2, 3],
+        prefill_prompt_tokens: 0,
         wire: grpc_wire(RuntimeType::Vllm),
         tried: &[],
         ledger: &ledger,
@@ -545,9 +535,6 @@ async fn a_decode_asked_again_moves_only_to_a_decode_that_lists_the_fields() {
     );
 }
 
-/// A pair that lacks the fields is a fact of membership. An encoder that is
-/// down is not. So with the encoder down, a salted request that no pair takes
-/// still gets the 400, and a request without a field gets the 503.
 #[test]
 fn an_epd_pair_gap_is_judged_before_the_encoder_health() {
     let model_id = "test-model";
@@ -589,8 +576,6 @@ fn an_epd_pair_gap_is_judged_before_the_encoder_health() {
     ));
 }
 
-/// A vLLM worker fit for an EPD set on the EC connector `connector`, with the
-/// cache partition fields `fields`. `vision` says whether it has an encoder.
 fn ec_worker(
     port: u16,
     role: WorkerType,
@@ -624,10 +609,6 @@ fn ec_worker(
     Arc::new(builder.build())
 }
 
-/// The pair gap counts only the pairs that the encoder can feed. Here the pair
-/// that lists the salt cannot take the encoder's output, and the pair that can
-/// lacks the salt. With the encoder down, the salted request still gets the
-/// 400.
 #[test]
 fn an_epd_pair_gap_counts_only_the_pairs_that_the_encoder_feeds() {
     let encoder = ec_worker(9701, WorkerType::Encode, "ECCPUConnector", None, true);
@@ -665,7 +646,6 @@ fn an_epd_pair_gap_counts_only_the_pairs_that_the_encoder_feeds() {
             None,
         )
     };
-    // With the encoder ready, the later gate refuses the salted request.
     assert!(matches!(
         pick(salt()),
         Err(EpdSelectionFailure::CachePartitionUnsupported(_))
@@ -675,16 +655,12 @@ fn an_epd_pair_gap_counts_only_the_pairs_that_the_encoder_feeds() {
         pick(CachePartitionDemand::default()),
         Err(EpdSelectionFailure::Unavailable)
     ));
-    // With the encoder down, the answer stays the same 400.
     assert!(matches!(
         pick(salt()),
         Err(EpdSelectionFailure::CachePartitionUnsupported(_))
     ));
 }
 
-/// The pair gap also counts the decode vision that the request needs. One
-/// decode lists the salt but has no vision. The other has vision but lacks
-/// the salt. With the encoder down, the salted request still gets the 400.
 #[test]
 fn an_epd_pair_gap_counts_the_decode_vision_that_the_request_needs() {
     let encoder = ec_worker(9711, WorkerType::Encode, "ECCPUConnector", None, true);
@@ -737,9 +713,6 @@ fn an_epd_pair_gap_counts_the_decode_vision_that_the_request_needs() {
     ));
 }
 
-/// With no encoder registered, as when service discovery drops a restarting
-/// encoder, a salted request that no pair takes still gets the 400. A request
-/// without a field gets the 503.
 #[test]
 fn an_epd_pair_gap_is_judged_with_no_encoder_registered() {
     let model_id = "test-model";
@@ -776,12 +749,7 @@ fn an_epd_pair_gap_is_judged_with_no_encoder_registered() {
     ));
 }
 
-/// Under Grand Central the engine places an EPD request with items: the pair
-/// and each item's encoder. The engine holds the pair to the same fields. One
-/// decode lists the salt and one does not. The salted request goes only to
-/// the decode that lists it. With no such decode, the answer is the 400.
-#[test]
-fn under_grand_central_an_epd_request_goes_only_to_a_pair_that_applies_it() {
+fn an_epd_request_goes_only_to_a_pair_that_applies_it(engine: bool) {
     let fleet = |listed: bool| {
         registry_of(&[
             ec_worker(9731, WorkerType::Encode, "ECCPUConnector", None, true),
@@ -812,52 +780,55 @@ fn under_grand_central_an_epd_request_goes_only_to_a_pair_that_applies_it() {
         image_fanout: false,
         partition: salt(),
     };
-    for engine in [false, true] {
-        let stage = |registry| {
-            WorkerSelectionStage::new(
-                registry,
-                Arc::new(epd_policies(None, engine, false)),
-                WorkerSelectionMode::EncodePrefillDecode,
-                None,
-            )
-        };
-        let pick = |stage: &WorkerSelectionStage| {
-            stage.select_encode_prefill_decode_workers(
-                "test-model",
-                PlacementInputs::default(),
-                &[vec![1]],
-                demand,
-                None,
-            )
-        };
-        let listed = stage(fleet(true));
-        for call in 0..6 {
-            let (encoders, prefill, decode, _) = pick(&listed)
-                .unwrap_or_else(|_| panic!("a pair applies the salt, engine {engine}"));
-            assert_eq!(encoders.len(), 1, "engine {engine}, call {call}");
-            assert_eq!(
-                (prefill.url(), decode.url()),
-                ("grpc://127.0.0.1:9732", "grpc://127.0.0.1:9734"),
-                "engine {engine}, call {call}"
-            );
-        }
-        let unlisted = stage(fleet(false));
-        assert!(
-            matches!(
-                pick(&unlisted),
-                Err(EpdSelectionFailure::CachePartitionUnsupported(_))
-            ),
-            "engine {engine}"
+    let stage = |registry| {
+        WorkerSelectionStage::new(
+            registry,
+            Arc::new(epd_policies(None, engine, false)),
+            WorkerSelectionMode::EncodePrefillDecode,
+            None,
+        )
+    };
+    let pick = |stage: &WorkerSelectionStage| {
+        stage.select_encode_prefill_decode_workers(
+            "test-model",
+            PlacementInputs::default(),
+            &[vec![1]],
+            demand,
+            None,
+        )
+    };
+    let listed = stage(fleet(true));
+    for call in 0..6 {
+        let (encoders, prefill, decode, _) =
+            pick(&listed).unwrap_or_else(|_| panic!("a pair applies the salt"));
+        assert_eq!(encoders.len(), 1, "call {call}");
+        assert_eq!(
+            (prefill.url(), decode.url()),
+            ("grpc://127.0.0.1:9732", "grpc://127.0.0.1:9734"),
+            "call {call}"
         );
     }
+    let unlisted = stage(fleet(false));
+    assert!(matches!(
+        pick(&unlisted),
+        Err(EpdSelectionFailure::CachePartitionUnsupported(_))
+    ));
 }
 
-/// The pairs that six first selections of a salted one-image references
-/// request place on the PD pool `registry`, as sorted pairs of URLs.
+#[test]
+fn under_grand_central_an_epd_request_goes_only_to_a_pair_that_applies_it() {
+    an_epd_request_goes_only_to_a_pair_that_applies_it(true);
+}
+
+#[test]
+fn classic_an_epd_request_goes_only_to_a_pair_that_applies_it() {
+    an_epd_request_goes_only_to_a_pair_that_applies_it(false);
+}
+
 async fn salted_refs_pairs(
     registry: &Arc<WorkerRegistry>,
 ) -> Result<Vec<(String, String)>, Response> {
-    let stage = round_robin_pd_stage(Arc::clone(registry));
+    let stage = stage(registry, WorkerSelectionMode::PrefillDecode);
     let mut seen = Vec::new();
     for _ in 0..6 {
         let body = serde_json::json!({
@@ -882,12 +853,6 @@ async fn salted_refs_pairs(
     Ok(seen)
 }
 
-/// A stripped references side falls back to a language-model-only decode
-/// only on a prefill that returns the media identity. Only a fallback pair
-/// that applies the request's fields counts. Here the prefill on NIXL lacks
-/// the salt, so no fallback pair takes the salted request. The pool is then
-/// used as it is, as with no prefill on NIXL: the request goes to the pair
-/// that applies the salt, and the dispatch names the gap.
 #[tokio::test]
 async fn a_stripped_refs_fallback_counts_only_the_pairs_that_apply_the_fields() {
     let salt_label = (CACHE_PARTITION_FIELDS_LABEL, "cache_salt");

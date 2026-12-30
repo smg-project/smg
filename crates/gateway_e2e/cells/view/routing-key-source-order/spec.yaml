@@ -1,0 +1,15 @@
+# Two sources of the key, read in order: x-first, then x-second.
+apiVersion: smg.policy/v1
+view:
+  routing_key:
+    sources: [{ header: x-first }, { header: x-second }]
+profiles:
+  rr:
+    pick: round-robin
+sessions:
+  # The key comes from view.routing_key, so the rule names no header.
+  pin: {}
+bindings:
+  - match: { model: "*" }
+    profile: rr
+    sessions: pin

@@ -7,8 +7,6 @@ fn reply(success: bool, message: &str) -> RankReply {
     }
 }
 
-/// Every rank must succeed; a failure names the failing ranks' distinct
-/// words, never a succeeding rank's.
 #[test]
 fn the_answer_succeeds_only_when_every_rank_did() {
     let (status, body) = route_answer(&[reply(true, ""), reply(true, "")]);

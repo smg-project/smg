@@ -5,8 +5,7 @@ fn digest(hex_text: &str) -> Digest32 {
     hex(hex_text).try_into().expect("32 bytes")
 }
 
-// SGLang vectors published with the router's hash tests
-// (experimental/sgl-router/src/state/kv_events/hash.rs).
+// The SGLang router's published vectors (`experimental/sgl-router/src/state/kv_events/hash.rs`).
 #[test]
 fn sglang_reproduces_the_published_vectors() {
     let ints = |tokens: &[u32], page| -> Vec<i64> {
@@ -33,8 +32,6 @@ fn sglang_reproduces_the_published_vectors() {
     assert!(sglang_chain(&[1, 2, 3, 4], 0, None).is_empty());
 }
 
-// Derived with hashlib from the algorithm above (vectors file in the
-// branch notes): salted and bigram chains.
 #[test]
 fn sglang_salted_and_bigram_chains() {
     let seed = sglang_salt_seed("tenant-a");
@@ -56,13 +53,11 @@ fn sglang_salted_and_bigram_chains() {
         plain[1].0,
         digest("4ebfa8a1f3c341517621838c6e1b9aa350307e3f00b3cbd1a07ef740f54396d6")
     );
-    // Bigram page (1,2) (2,3) (3,4) (4,5): both words of every pair.
     let bigram = sglang_page(None, &[1, 2, 2, 3, 3, 4, 4, 5]);
     assert_eq!(sglang_event_int(&bigram), -638950109823820341);
 }
 
-// vLLM vectors: `hash_block_tokens` with `sha256_cbor` from the checkout
-// at 0c16eee3f1, run under cbor2 with PYTHONHASHSEED unset.
+// vLLM's `hash_block_tokens` with `sha256_cbor` at 0c16eee3f1, under cbor2, PYTHONHASHSEED unset.
 #[test]
 fn vllm_reproduces_the_reference_run() {
     assert_eq!(
@@ -153,8 +148,6 @@ fn vllm_reproduces_the_reference_run() {
     assert_eq!(g, digest(VECTOR_G));
 }
 
-// The CBOR bytes `cbor2.dumps(value, canonical=True)` produced for the
-// same inputs.
 #[test]
 fn cbor_matches_cbor2_canonical_bytes() {
     let mut seed = Vec::new();
@@ -181,7 +174,6 @@ fn cbor_matches_cbor2_canonical_bytes() {
     }
     assert_eq!(ints, hex(CBOR_INTS));
 
-    // `[NONE, [1, 2, 3, 4], null]` and block D's input.
     let mut a_input = Vec::new();
     cbor::array(&mut a_input, 3);
     cbor::bytes(&mut a_input, &vllm_none_hash());

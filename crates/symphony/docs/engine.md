@@ -1,8 +1,25 @@
 # Notes on the engine
 
-`src/engine.rs` runs any table: its module doc says what the engine is and how it accounts for every
-byte. These are the decisions it makes for every format, the questions it leaves open, and how the
-prompt decides where an output starts.
+`src/engine.rs` runs any table. These are how it accounts for every byte, the decisions it makes for
+every format, the questions it leaves open, and how the prompt decides where an output starts.
+
+## Where each byte goes
+
+Every byte of the output lands in exactly one event:
+
+- a terminal that moves the engine, and one the table ignores: `Dropped { Wrapper }`;
+- the whitespace between a call and the terminal that closes it: `Dropped { Wrapper }`, except
+  between two runs of other text there, where it is the model's and leaves in the second run's
+  `Malformed` event;
+- any other text there: `Malformed`, run by run, so where the chunks were cut changes nothing;
+- the whitespace a content stay begins with: `Dropped { Whitespace }` when no text follows it in the
+  stay, unless the table keeps the state's text as written;
+- the rest: content, reasoning, or the call's events, except the text of a state the template
+  discards (`Dropped { Wrapper }`) and the whitespace at the ends of a stay the table trims
+  (`Dropped { Whitespace }`), both [below](#what-a-table-read-from-a-response-template-adds).
+
+Under a JSON answer (`Engine::reads_json_answer`) a terminal inside one of the answer's strings is the
+answer's text, not a marker.
 
 ## The engine
 
@@ -169,7 +186,11 @@ is a later step).
 - A table can say that the template discards the text of a state (`Format::framing`): Hugging
   Face's null sink, the space around a response template's fields. Every byte of text there, a
   terminal with no row from the state and what the scanner held at the end included, is
-  `Dropped { Wrapper }` at every finish; the state's rows still move the engine.
+  `Dropped { Wrapper }` at every finish; the state's rows still move the engine. The exception is
+  an output that runs on past the model's stop (`Engine::past_the_end`, for `ignore_eos`): after
+  the first text of `Format::stop_tokens`, the text of such a state is `Content`. The stop is
+  matched as text, whichever tokens spell it. Only a string of a JSON answer hides it: a stop
+  spelled in a call's arguments counts.
 - A terminal with no row from the state is the state's text, as the model wrote it (dropped where
   the template discards the state's text). Where that text is the table's own content, a
   `Malformed { MarkerOutOfPlace }` event of no bytes stands before it, so a reader counts a frame
@@ -233,6 +254,45 @@ the state that anchor names, and not at all when the prompt holds none. A table 
 state moves the engine as any terminal does, and anything else starts the turn in the start state,
 where it is read; the first piece is the replay's first, or the output's when the prompt left
 nothing to replay.
+
+## A request's stop strings
+
+An engine given a request's stop strings (`Engine::stopping_at`, `StopStrings`) ends its output
+at them itself, and its driver's decoder matches none. The strings are matched in front of the
+scan, on the bytes the engine has not read yet (`engine/stops.rs`).
+
+- **Outside a thought** a byte that may begin a stop is not read until the bytes after it decide.
+  At a match the engine reads what the stop leaves (the text before a hidden stop, through a
+  visible one) and nothing after it. A call the stop falls in therefore ends as a cut call does
+  and is never completed, and the finish is `Other("stop")`.
+- **Inside a thought** the stops rest: the thought's bytes go to the engine as they come, its
+  close among them. They rest for a table that bounds its thoughts by one opener and one close,
+  where no stop holds either marker (`StopStrings::rest_in_thoughts`), and count everywhere
+  otherwise. `StopStrings::new` takes the model's table before a request's variant is made of it;
+  the engine given the stops may run a variant.
+- **The opener.** A stop counts in an opener that is text, such as one written in a call's
+  arguments, and never runs into one that opens a thought. The engine says which an opener is
+  before it reads it, from where it stands: text moves it to no other state, so its state and the
+  table's rows for the opener answer (`Format::thought_opens_from`). A copy of the engine reads
+  ahead instead in two cases, since only reading says where the engine will stand. One is bytes
+  a stop still holds that end a marker themselves (a stop such as `><`, held at the last byte of
+  a call's closing tag). The other is a table whose state cannot say what an opener is: one with
+  a row for the opener that depends on the text before it, a turn that starts in a state of its
+  own, a forced call's variant, or another marker that ends as the opener begins.
+- **Tokens.** A token's bytes held for a stop are counted at the token that releases them. A stop
+  counts only where the token that brought its last byte comes after the first `min_tokens`
+  (`StopStrings::after`). `Engine::tokens_resolved` says how many tokens are resolved: the
+  tokens after the first one whose bytes may still begin an opener are not.
+- **The end.** `Input::End` first reads what is held as the output's end, where a stop may still
+  end it. A driver calls `Engine::settle_stops` earlier to learn how the output ended
+  (`Engine::stopped_at`) before it names the finish, or to feed text no stop applies to, such as
+  a stop token's own.
+
+A hidden stop's own bytes and the output after a stop are not read, so they reach no event: the
+rule that every byte lands in one event holds for the bytes the engine reads.
+
+An engine given no stop strings pays one test of a field a delta. With them, a delta that holds
+none of the bytes a stop, the opener or the close begins with is read as before.
 
 ## The shape of a step's events
 

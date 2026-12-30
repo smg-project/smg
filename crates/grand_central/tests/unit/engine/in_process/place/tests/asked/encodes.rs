@@ -1,18 +1,5 @@
-//! Cases of an encode request under a controller: the encoders its answer
-//! names, its encode out, an encoder that does not hold, a column of
-//! another length, and a request that names its worker.
-
 use super::*;
 
-/// An encode request's items go to the encoders the answer names beside
-/// its pair, in the keys' order, each the host's own object in its encoder
-/// list. The frame is the pair's one ask: it states the items, at the
-/// encode phase. An answer by chunks names fewer encoders than keys, and
-/// each takes a chunk of the items ([`EncodePlaced::runs`]): the host says
-/// its encoders hand a prepared input on. Items that are references go as
-/// one to an encoder the host says pushes and processes references itself.
-/// Three lists with no item stated are asked as their pair, and their
-/// placement names no encoder.
 #[tokio::test(start_paused = true)]
 async fn an_encode_requests_items_go_to_the_encoders_the_answer_names() {
     let mut peer = Peer::new(4);
@@ -57,8 +44,6 @@ async fn an_encode_requests_items_go_to_the_encoders_the_answer_names() {
     assert!(!placement.encoders.one() && placement.owes_events());
     drop(placement);
 
-    // An answer by chunks: one encoder that hands a prepared input on takes
-    // both items, and not as one.
     let prepared = EncoderFacts {
         handoff: EncodeHandoff::PreparedInput,
         ..HANDS
@@ -77,7 +62,6 @@ async fn an_encode_requests_items_go_to_the_encoders_the_answer_names() {
     assert!(Arc::ptr_eq(&encoders[0], pair.encoder(0).1));
     drop(placement);
 
-    // References taken as one, on an encoder that pushes and processes them.
     let pushing = EncoderFacts {
         handoff: EncodeHandoff::Push,
         references: true,
@@ -117,15 +101,6 @@ async fn an_encode_requests_items_go_to_the_encoders_the_answer_names() {
     assert!(placement.encoders.workers().is_empty());
 }
 
-/// An encode request placed by its controller's answer says the
-/// controller the encode side's dispatch where the answer is taken: once,
-/// under the pair's lease and the index of the target taken, and ahead of
-/// every word of the pair. Its items go out from there, and the
-/// controller's file keeps the pair's lease while the encode runs. The
-/// handle owes what it owed: the prefill's send is the next word, and a
-/// placement let go unsent says the pair's release. Three lists with no
-/// item stated say no such word, and neither does a pair's request: the
-/// prefill's send is the first word of each.
 #[tokio::test(start_paused = true)]
 async fn an_encode_request_placed_by_its_answer_says_its_encode_out() {
     let keys = [Identity::NONE; 2];
@@ -141,9 +116,7 @@ async fn an_encode_request_placed_by_its_answer_says_its_encode_out() {
         (said.lease_id, said.target_index, side)
     };
 
-    // Sent: the encode's word, then the prefill's own. The pick's second
-    // target is the one that holds: its first names a decode's row for its
-    // prefill.
+    // The first target names a decode row for prefill, so dispatch must use the second index.
     let mut peer = Peer::new(2);
     peer.read_hello().await;
     let pair = PairHost::with_encoders(2, 2, &peer);
@@ -169,8 +142,6 @@ async fn an_encode_request_placed_by_its_answer_says_its_encode_out() {
     assert_eq!(sent, (LEASE, 1, proto::Side::Prefill));
     drop(placement);
 
-    // Let go unsent: the encode's word, then the pair's release. The
-    // handle still owed the prefill's dispatch.
     let mut peer = Peer::new(2);
     peer.read_hello().await;
     let pair = PairHost::with_encoders(2, 2, &peer);
@@ -191,8 +162,6 @@ async fn an_encode_request_placed_by_its_answer_says_its_encode_out() {
     drop(placement);
     assert_eq!(report(&mut peer).await, released_whole(Reason::Abandoned));
 
-    // Three lists with no item stated, and a pair's two: no encode goes
-    // out, and the prefill's send is the first word.
     let mut peer = Peer::new(2);
     peer.read_hello().await;
     let pair = PairHost::with_encoders(2, 2, &peer);
@@ -224,16 +193,6 @@ async fn an_encode_request_placed_by_its_answer_says_its_encode_out() {
     }
 }
 
-/// Behind an encoder that does not hold no target is taken: the answer is
-/// given up whole and the host's engine decides. What the host states
-/// beside its encoders crosses in no frame, and is read of the encoders
-/// the answer names: one outside the places the request may take, one a
-/// veto of the host masks, one of another class than the pair's prefill,
-/// one that states no end, one outside the encoder list, one that does not
-/// process the references of items that are references, one that does not
-/// push for items placed as one, and one that is not ready hold for
-/// nothing. Neither does an answer of fewer encoders than keys whose
-/// encoder hands no prepared input on.
 #[tokio::test(start_paused = true)]
 async fn behind_an_encoder_that_does_not_hold_no_target_is_taken() {
     let mut peer = Peer::new(9);
@@ -263,8 +222,6 @@ async fn behind_an_encoder_that_does_not_hold_no_target_is_taken() {
         one: Some(Identity::NONE),
         ..items
     };
-    // Each ask, under an id of its own: the lists as the host states them,
-    // the items, and where the answer puts them.
     let asks = [
         (
             EncodeLists {
@@ -307,7 +264,6 @@ async fn behind_an_encoder_that_does_not_hold_no_target_is_taken() {
         (open, references, both.clone()),
         (open, as_one, Some(placed_on(&[second], true))),
         (open, items, Some(placed_on(&[first], false))),
-        // The last ask: its second encoder is not ready from here on.
         (open, items, both.clone()),
     ];
     let ids = [
@@ -337,19 +293,6 @@ async fn behind_an_encoder_that_does_not_hold_no_target_is_taken() {
     assert!(silent(&mut peer));
 }
 
-/// Facts or classes of another length than their list are the host's
-/// mistake: its own engine declines a request with items for them, under
-/// the column's name. Under a controller the host reads that decline word
-/// for word, and its controller is asked nothing: facts longer than the
-/// encoder list and shorter than it, classes longer than the prefill list
-/// and shorter than it. The call does not ask such a request, and states
-/// no cause. Where a column turns so across the wait, the answer is given
-/// up, whatever it says: a pick, whose lease is released once as a commit
-/// that failed, a shed and a queue. The call that says a word says that
-/// no target held behind the pick, and none behind a refusal: the engine's
-/// decline is that request's answer. Columns that fit are placed by the
-/// answer, and so is a request whose items state no key, which reads
-/// neither column: the host's own engine places both.
 #[tokio::test(start_paused = true)]
 async fn a_column_of_another_length_is_declined_as_the_hosts_engine_declines_it() {
     let mut peer = Peer::new(5);
@@ -409,8 +352,6 @@ async fn a_column_of_another_length_is_declined_as_the_hosts_engine_declines_it(
         assert!(silent(&mut peer), "ask {id:?}");
     }
 
-    // Asked over columns that fit, and stated again beside one that does
-    // not: each answer is given up for the engine's decline.
     let fits = stated("\u{5}", open, items);
     let turned = stated("\u{5}", facts(&[HANDS; 3]), items);
     let own = host.engine.place(&turned).err();
@@ -443,7 +384,6 @@ async fn a_column_of_another_length_is_declined_as_the_hosts_engine_declines_it(
         let (_, asked) = host.asked_beside(&mut peer, &fits, told, None).await;
         let (placed, gave_up) = asked.place_saying(&turned);
         assert_eq!(placed.err(), own, "behind a shed or a queue");
-        // The engine's own decline is such a request's answer.
         assert_eq!(gave_up, None, "a refusal given up says no word");
     }
     assert!(silent(&mut peer), "one release: the pick's");
@@ -465,14 +405,9 @@ async fn a_column_of_another_length_is_declined_as_the_hosts_engine_declines_it(
     assert!(placement.encoders.workers().is_empty());
 }
 
-/// An encode request with items that names its worker is not asked: no
-/// frame of the encode phase states the number, and the host's engine
-/// holds the request's pair to that worker. Both sides of the pair here
-/// are the plain ring, which reads the number. Three lists with no item
-/// are asked as their pair, whose frame states the number.
 #[tokio::test(start_paused = true)]
-async fn an_encode_request_that_names_its_worker_is_the_hosts_to_decide() {
-    let mut peer = Peer::new(1);
+async fn an_encode_request_that_names_its_worker_is_asked_with_its_number() {
+    let mut peer = Peer::new(6);
     peer.read_hello().await;
     let ring = "consistent_hashing";
     let document = PolicySpec::epd_presets("round_robin", ring, ring).expect("the presets");
@@ -480,47 +415,82 @@ async fn an_encode_request_that_names_its_worker_is_the_hosts_to_decide() {
     let host = &pair.host;
     let lists = pair.lists(&Open);
     let three = EncodeLists::of(lists, pair.encoders.lent(), &[HANDS; 2], &[1, 1]);
-    let headers = [(target::TARGET, "1")];
-    let keys = [Identity::NONE];
+    let mixed = [
+        Identity::plain("img-0"),
+        Identity::NONE,
+        Identity::hashed(7),
+    ];
     let items = EncodeItems {
-        keys: &keys,
+        keys: &mixed,
         ..EncodeItems::default()
     };
-    let naming = |encode| PlaceRequest {
-        headers: &headers,
+    let request = |id, headers, encode| PlaceRequest {
+        request_id: Some(id),
+        headers,
         encode,
         ..PlaceRequest::of(MODEL, WorkerLists::Encode(three))
     };
-    let with_items = PlaceRequest {
-        request_id: Some(ID),
-        ..naming(Some(items))
-    };
-    let asked = host.ask(&with_items).await;
-    let unsent = poll(pin!(peer.requests.next())).is_pending();
-    assert!(
-        unsent,
-        "an encode request that names its worker is not asked"
-    );
-    let placed =
-        |placed: Placement<'_>| (placed.profile.to_owned(), placed.worker.url().to_owned());
-    let own = host.engine.place(&with_items).map(placed);
-    assert_eq!(asked.place(&with_items).map(placed), own);
-    assert!(silent(&mut peer));
 
-    let no_item = PlaceRequest {
-        request_id: Some(ID),
-        ..naming(None)
-    };
-    let sent = host.frame(&mut peer, &no_item);
+    let target_one = [(target::TARGET, "1")];
+    let with_items = request("\u{1}", &target_one, Some(items));
+    let told = pairs_of(&[pair.rows(1)]);
+    let beside = Some(placed_on(
+        &[pair.encoder(0).0, pair.encoder(1).0, pair.encoder(0).0],
+        false,
+    ));
+    let (sent, asked) = host
+        .asked_beside(&mut peer, &with_items, told, beside)
+        .await;
+    assert_eq!(sent.named_worker, Some(1));
+    let encoded = sent.encode.expect("an encode request's items");
+    let forms: Vec<bool> = encoded.keys.iter().map(|key| key.form.is_some()).collect();
+    assert_eq!(forms, [true, false, true], "mixed keyed and unkeyed items");
+    let placement = asked.place(&with_items).expect("a controller placement");
+    assert_eq!(placement.profile, "controller");
+    let (worker, decode) = pair.workers(1);
+    assert!(Arc::ptr_eq(&placement.worker, worker));
+    assert!(Arc::ptr_eq(
+        placement.decode.as_ref().expect("a pair's decode"),
+        decode
+    ));
+    let encoders = placement.encoders.workers();
+    assert_eq!(encoders.len(), 3);
+    assert!(Arc::ptr_eq(&encoders[0], pair.encoder(0).1));
+    assert!(Arc::ptr_eq(&encoders[1], pair.encoder(1).1));
+    assert!(Arc::ptr_eq(&encoders[2], pair.encoder(0).1));
+    assert!(matches!(
+        report(&mut peer).await,
+        Frame::Dispatched(said) if said.side == i32::from(proto::Side::Encode)
+    ));
+    drop(placement);
+    assert_eq!(report(&mut peer).await, released_whole(Reason::Abandoned));
+
+    let bad_target = [(target::TARGET, "one")];
+    let bad = request("\u{2}", &bad_target, Some(items));
+    let shed = Answer::Decision(proto::Decision {
+        outcome: Some(Told::Shed(proto::Shed {
+            reason: proto::ShedReason::NoEndpoints.into(),
+            emptied_by: TARGET_WORKER.to_owned(),
+            retry_after_secs: 1,
+            ..proto::Shed::default()
+        })),
+        ..proto::Decision::default()
+    });
+    let (sent, asked) = host.asked_beside(&mut peer, &bad, shed, None).await;
+    assert_eq!(
+        (sent.named_worker, sent.encode.is_some()),
+        (Some(u32::MAX), true)
+    );
+    assert_eq!(asked.place(&bad).err(), Some(target::MISSED));
+
+    let empty_target = [(target::TARGET, "")];
+    let sent = host.frame(&mut peer, &request("\u{3}", &empty_target, Some(items)));
+    assert_eq!((sent.named_worker, sent.encode.is_some()), (None, true));
+
+    let sent = host.frame(&mut peer, &request("\u{4}", &target_one, None));
     assert_eq!((sent.named_worker, sent.encode.is_none()), (Some(1), true));
 }
 
-/// An encode request with items whose number no side of its pair reads
-/// is asked, and its frame states the number as the request carries it.
-/// Under the stock rotation on every side, with the target source in the
-/// view, the header is carried for nothing under this host's document.
-/// The frame holds the request's items and the number: its controller
-/// judges the number by the document it decides the frame under.
 #[tokio::test(start_paused = true)]
 async fn an_encode_request_whose_number_no_side_reads_is_asked() {
     let mut peer = Peer::new(1);
@@ -546,4 +516,150 @@ async fn an_encode_request_whose_number_no_side_reads_is_asked() {
     };
     let sent = host.frame(&mut peer, &with_items);
     assert_eq!((sent.named_worker, sent.encode.is_some()), (Some(1), true));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_named_encode_retry_resolves_tried_rows_without_scanning_the_pools() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use smg_worker::{
+        registry::{Generation, RoutingPool, RoutingSnapshot},
+        test_support::counting_url_reads,
+    };
+
+    use crate::engine::Role;
+
+    const COUNT: usize = 32;
+    let mut peer = Peer::new(8);
+    peer.read_hello().await;
+    let ring = "consistent_hashing";
+    let document = PolicySpec::epd_presets("round_robin", ring, ring).expect("the presets");
+    let host = Host::stating(engine_of(&document), COUNT * 3, &peer, |at, stated| {
+        stated.wire_modes = WireModes::GRPC;
+        stated.role = match at / COUNT {
+            0 => Role::Prefill,
+            1 => Role::Decode,
+            _ => Role::Encode,
+        };
+    });
+    let url_reads = Arc::new(AtomicUsize::new(0));
+    let wrapped: Arc<[Arc<dyn Worker>]> = host
+        .workers
+        .iter()
+        .map(|worker| counting_url_reads(Arc::clone(worker), Arc::clone(&url_reads)))
+        .collect();
+    let snapshot = RoutingSnapshot::of(Arc::clone(&wrapped));
+    let narrowed_snapshot = RoutingSnapshot::of(wrapped[..17].iter().cloned().collect());
+    url_reads.store(0, Ordering::Relaxed);
+    let published = |snap: &RoutingSnapshot, pool: RoutingPool| {
+        PublishedList::with_facts(Arc::clone(snap.pool(pool)), |_| FixedFacts::default())
+            .with_member_index(snap.pool_member_index(pool).cloned())
+    };
+    let prefills = published(&snapshot, RoutingPool::GrpcPrefill);
+    let decodes = published(&snapshot, RoutingPool::GrpcDecode);
+    let encoders = published(&snapshot, RoutingPool::GrpcEncode);
+    let narrowed_prefills = published(&narrowed_snapshot, RoutingPool::GrpcPrefill);
+    assert_eq!(prefills.workers().len(), COUNT);
+    assert_eq!(decodes.workers().len(), COUNT);
+    assert_eq!(encoders.workers().len(), COUNT);
+    assert_eq!(narrowed_prefills.workers().len(), 17);
+    assert_eq!(
+        url_reads.load(Ordering::Relaxed),
+        0,
+        "publishing lists reads no worker URLs"
+    );
+    let own: Vec<[u32; 1]> = (0..).take(COUNT).map(|place| [place]).collect();
+    let pair_classes = PartnerClasses::number(COUNT, own.iter().map(|own| &own[..]));
+    let facts = [HANDS; COUNT];
+    let classes = [1u32; COUNT];
+    let headers = [(target::TARGET, "1")];
+    let keys = [Identity::NONE];
+    let items = EncodeItems {
+        keys: &keys,
+        ..EncodeItems::default()
+    };
+
+    let three = EncodeLists::of(
+        PairLists::of(prefills.lent(), decodes.lent(), &pair_classes, &Open),
+        encoders.lent(),
+        &facts,
+        &classes,
+    );
+    let first = PlaceRequest {
+        request_id: Some("\u{0}"),
+        headers: &headers,
+        encode: Some(items),
+        ..PlaceRequest::of(MODEL, WorkerLists::Encode(three))
+    };
+    let sent = host.frame(&mut peer, &first);
+    assert_eq!((sent.named_worker, sent.encode.is_some()), (Some(1), true));
+    assert_eq!(
+        url_reads.load(Ordering::Relaxed),
+        0,
+        "first attempt with empty tried reads no worker URLs"
+    );
+
+    let tried = [worker_id(host.workers[17].as_ref())];
+    let retry = PlaceRequest {
+        request_id: Some("\u{1}"),
+        headers: &headers,
+        attempt: 1,
+        tried: &tried,
+        encode: Some(items),
+        ..PlaceRequest::of(MODEL, WorkerLists::Encode(three))
+    };
+    let sent = host.frame(&mut peer, &retry);
+    let sent_facts = sent.facts.expect("the request's facts");
+    assert_eq!((sent.named_worker, sent.encode.is_some()), (Some(1), true));
+    assert_eq!(sent_facts.tried, [host.rows[17].0]);
+    assert!(
+        url_reads.load(Ordering::Relaxed) <= tried.len(),
+        "resolving one tried worker across {} pooled workers read {} URLs",
+        COUNT * 3,
+        url_reads.load(Ordering::Relaxed)
+    );
+
+    let unknown = [WorkerId(5)];
+    url_reads.store(0, Ordering::Relaxed);
+    let missing = PlaceRequest {
+        request_id: Some("\u{2}"),
+        tried: &unknown,
+        ..retry
+    };
+    let sent = host.frame(&mut peer, &missing);
+    assert!(sent.facts.expect("the request's facts").tried.is_empty());
+    assert_eq!(
+        url_reads.load(Ordering::Relaxed),
+        0,
+        "an unknown tried id scans no pool"
+    );
+
+    let narrowed_classes = PartnerClasses::number(COUNT, own[..17].iter().map(|own| &own[..]));
+    let narrowed = EncodeLists::of(
+        PairLists::of(
+            narrowed_prefills.lent(),
+            decodes.lent(),
+            &narrowed_classes,
+            &Open,
+        ),
+        encoders.lent(),
+        &facts,
+        &classes[..17],
+    );
+    url_reads.store(0, Ordering::Relaxed);
+    let outside = PlaceRequest {
+        request_id: Some("\u{3}"),
+        headers: &headers,
+        attempt: 1,
+        tried: &tried,
+        encode: Some(items),
+        ..PlaceRequest::of(MODEL, WorkerLists::Encode(narrowed))
+    };
+    let sent = host.frame(&mut peer, &outside);
+    assert!(sent.facts.expect("the request's facts").tried.is_empty());
+    assert_eq!(
+        url_reads.load(Ordering::Relaxed),
+        0,
+        "a tried worker outside the request's lists is omitted without scanning"
+    );
 }

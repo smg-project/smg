@@ -1,0 +1,56 @@
+shows: Under a bare prefix-affinity scorer a repeated long prompt follows the worker that took it first, though another worker is less loaded.
+
+workers:
+  - name: a
+  - name: b
+  - name: c
+
+# Mock workers send no cache events: prefix affinity reads the gateway's
+# record of the prompts it sent.
+script:
+  # The first ask goes to `a`, the one worker not busy.
+  - state_load: { worker: b, load: { num_running_reqs: 1, num_waiting_reqs: 4, num_waiting_uncached_tokens: 64000 } }
+  - state_load: { worker: c, load: { num_running_reqs: 1, num_waiting_reqs: 30, num_waiting_uncached_tokens: 480000 } }
+  - until:
+      report_read: { worker: b, running: 1, waiting: 4 }
+  - until:
+      report_read: { worker: c, running: 1, waiting: 30 }
+  - until:
+      report_read: { worker: a, running: 0, waiting: 0 }
+  - send:
+      as: first
+      body:
+        model: mock-model
+        max_tokens: 1
+        messages: [{ role: user, content: "A walking group plans a day on the coast path. They start at the harbour at eight, walk north past the lighthouse and the old lifeboat station, and stop for lunch at the village with the stone bridge. In the afternoon they follow the cliff top to the bay, where a bus takes them back to the harbour. The group has twelve walkers, two of them new to long walks, and one dog. The forecast gives light rain in the morning and sun after noon, with a fresh wind from the west. The tide is low at eleven and high at five. The path above the bay is closed for repairs between two and four. Each walker carries water, lunch and a coat. The leader carries a map, a first aid kit and the bus times. Plan the day hour by hour, say where the group should rest, and say what to do if the two new walkers tire before the bay." }]
+  # Now `b` is the one worker not busy. `a` stands between `b` and `c`, so
+  # its load scores above zero: with two workers a full match at weight one
+  # would only tie least load's one.
+  - state_load: { worker: a, load: { num_running_reqs: 1, num_waiting_reqs: 4, num_waiting_uncached_tokens: 64000 } }
+  - state_load: { worker: b, load: { num_running_reqs: 0, num_waiting_reqs: 0, num_waiting_uncached_tokens: 0 } }
+  - until:
+      report_read: { worker: a, running: 1, waiting: 4 }
+  - until:
+      report_read: { worker: b, running: 0, waiting: 0 }
+  - send:
+      as: repeat
+      count: 3
+      body:
+        model: mock-model
+        max_tokens: 1
+        messages: [{ role: user, content: "A walking group plans a day on the coast path. They start at the harbour at eight, walk north past the lighthouse and the old lifeboat station, and stop for lunch at the village with the stone bridge. In the afternoon they follow the cliff top to the bay, where a bus takes them back to the harbour. The group has twelve walkers, two of them new to long walks, and one dog. The forecast gives light rain in the morning and sun after noon, with a fresh wind from the west. The tide is low at eleven and high at five. The path above the bay is closed for repairs between two and four. Each walker carries water, lunch and a coat. The leader carries a map, a first aid kit and the bus times. Plan the day hour by hour, say where the group should rest, and say what to do if the two new walkers tire before the bay." }]
+  # A prompt no worker holds goes by load alone.
+  - send:
+      as: other
+      count: 3
+      body:
+        model: mock-model
+        max_tokens: 1
+        messages: [{ role: user, content: "A baker opens a shop on the corner of the market square. She bakes bread before dawn, cakes by mid morning and pies for the lunch crowd. Two ovens run all day, and a third is lit on Saturdays for the market. Flour comes on Mondays, butter and eggs every other day, and fruit from the farm up the valley when it is in season. She has one helper in the week and two at the weekend. Rent is due on the first of the month, and the bank wants a plan for the next two years before it lends her the money for a fourth oven. Write that plan, month by month, and say which goods pay for the oven first, and what she should stop baking if the flour price doubles." }]
+
+expect:
+  - answers: { of: first, status: 200, worker: { a: 1 } }
+  # Least load alone would send the repeats to `b`.
+  - answers: { of: repeat, status: 200, worker: { a: 3 } }
+  - answers: { of: other, status: 200, worker: { b: 3 } }
+  - received: { a: 4, b: 3, c: 0 }

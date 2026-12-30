@@ -1,5 +1,3 @@
-//! Request events for observability and monitoring.
-//!
 //! Events use DEBUG level when OTEL is disabled, INFO when enabled.
 
 use tracing::{debug, event, Level};
@@ -16,8 +14,7 @@ pub trait Event {
     fn emit(&self);
 }
 
-/// Event emitted when a prefill-decode request pair is sent. The URLs are
-/// the workers' rendered ones (`Worker::redacted_url`): a userinfo masked.
+/// The URLs are the workers' rendered ones (`Worker::redacted_url`): a userinfo masked.
 #[derive(Debug, Clone, Copy)]
 pub struct RequestPDSentEvent<'a> {
     pub prefill_url: &'a str,
@@ -44,8 +41,7 @@ impl Event for RequestPDSentEvent<'_> {
     }
 }
 
-/// Event emitted when a request is sent to a worker. The URL is the
-/// worker's rendered one (`Worker::redacted_url`): a userinfo masked.
+/// The URL is the worker's rendered one (`Worker::redacted_url`): a userinfo masked.
 #[derive(Debug, Clone, Copy)]
 pub struct RequestSentEvent<'a> {
     pub url: &'a str,
@@ -62,7 +58,7 @@ impl Event for RequestSentEvent<'_> {
     }
 }
 
-/// Event emitted when concurrent requests are received.
+/// Event a router emits once it has the worker's response to a request.
 #[derive(Debug, Clone, Copy)]
 pub struct RequestReceivedEvent;
 

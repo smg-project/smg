@@ -1,7 +1,3 @@
-//! Per-worker engine overrides on the HTTP wire: the worker an override names
-//! reports its own KV pool in `/v1/loads`, and a worker it does not name
-//! reports the fleet's.
-
 use std::{
     sync::Arc,
     time::{Duration, Instant},
@@ -14,8 +10,6 @@ use tokio::net::TcpListener;
 
 mod common;
 
-/// Serve one realistic HTTP worker with `worker_kv_tokens` naming
-/// `named(port)`, and read its `/v1/loads` capacity.
 async fn pool_of(named: impl Fn(u16) -> String) -> anyhow::Result<Value> {
     let listener = TcpListener::bind("127.0.0.1:0")
         .await

@@ -1,0 +1,135 @@
+shows: A lower-priority queue with limit_percent 50 holds at half a worker's limit while a higher-priority queue with limit_percent 100 admits up to the full limit and holds above it.
+
+workers:
+  # One decode pass every 250 ms: a request of N output tokens runs N passes.
+  - name: a
+    args: [--engine, realistic, --timing, linear, --decode-base-ms, "250", --decode-per-req-ms, "0"]
+
+script:
+  # Until the load limit counts the worker: see the README (#11676).
+  - send:
+      as: prime
+      headers: { x-smg-priority: bulk }
+      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: hello }] }
+  - until:
+      metric:
+        name: smg_policy_admission_load_limit_workers
+        labels: { admission: gate }
+        is: 1
+  - until:
+      metric:
+        name: smg_policy_admission_load_limit_use_ratio
+        labels: { admission: gate }
+        is: 0
+  # Two long default-band requests fill the worker to 2 of 4 (50%, 14 s).
+  - send:
+      as: low
+      count: 2
+      open: true
+      body: { model: mock-model, max_tokens: 56, messages: [{ role: user, content: hello }] }
+  - until:
+      report_read: { worker: a, running: 2 }
+  # Two interactive requests (limit_percent 100) still pass up to 4 of 4 (4 s).
+  - send:
+      as: high
+      count: 2
+      open: true
+      headers: { x-smg-priority: interactive }
+      body: { model: mock-model, max_tokens: 16, messages: [{ role: user, content: hello }] }
+  - until:
+      report_read: { worker: a, running: 4 }
+  # Default-band and interactive requests arriving at 4 of 4 are both held.
+  - send:
+      as: low_waits
+      open: true
+      held: true
+      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: hello }] }
+  - until:
+      metric: { name: smg_policy_admission_held, labels: { admission: gate }, is: 1 }
+  - send:
+      as: high_waits
+      open: true
+      held: true
+      headers: { x-smg-priority: interactive }
+      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: hello }] }
+  - until:
+      metric: { name: smg_policy_admission_held, labels: { admission: gate }, is: 2 }
+  # When `high` ends, load drops from 4 to 2 (50%): `high_waits` takes its turn
+  # while `low_waits` stays held at limit_percent 50.
+  - until:
+      metric:
+        name: smg_policy_admission_tickets_total
+        labels: { admission: gate, band: "100", end: turn }
+        is: 1
+      within_ms: 10000
+  - until:
+      metric: { name: smg_policy_admission_held, labels: { admission: gate }, is: 1 }
+      within_ms: 2000
+  # Both `high` and `high_waits` have ended: only the two `low` requests remain at 50% load.
+  - until:
+      metric:
+        name: smg_http_responses_total
+        labels: { path: /v1/chat/completions, status_code: "200", error_code: "" }
+        is: 4
+  - until:
+      report_read: { worker: a, running: 2 }
+  - until:
+      metric:
+        name: smg_policy_admission_load_limit_use_ratio
+        labels: { admission: gate }
+        is: 0.5
+  # Another interactive request still passes at 50% load past held `low_waits`.
+  - send:
+      as: high_over_half
+      headers: { x-smg-priority: interactive }
+      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: hello }] }
+  - until:
+      metric: { name: smg_policy_admission_held, labels: { admission: gate }, is: 1 }
+      within_ms: 500
+  - until:
+      metric:
+        name: smg_policy_admission_tickets_total
+        labels: { admission: gate, band: "0", end: turn }
+        is: 0
+      within_ms: 500
+  # When `low` ends, load drops below 50% and `low_waits` takes its turn.
+  - until:
+      metric:
+        name: smg_policy_admission_tickets_total
+        labels: { admission: gate, band: "0", end: turn }
+        is: 1
+      within_ms: 20000
+  - until:
+      metric:
+        name: smg_http_responses_total
+        labels: { path: /v1/chat/completions, status_code: "200", error_code: "" }
+        is: 8
+  - until:
+      metric: { name: smg_router_request_body_path_total, labels: { path: streamed }, is: 8 }
+  - until:
+      metric: { name: smg_policy_admission_held, labels: { admission: gate }, is: 0 }
+
+expect:
+  - answers:
+      of: prime
+      status: 200
+  - answers:
+      of: high_over_half
+      status: 200
+      ended_before: low
+  - metric:
+      name: smg_policy_admission_requests_total
+      labels: { admission: gate, band: "100", result: passed }
+      is: 3
+  - metric:
+      name: smg_policy_admission_requests_total
+      labels: { admission: gate, band: "100", result: held }
+      is: 1
+  - metric:
+      name: smg_policy_admission_requests_total
+      labels: { admission: gate, band: "0", result: passed }
+      is: 2
+  - metric:
+      name: smg_policy_admission_requests_total
+      labels: { admission: gate, band: "0", result: held }
+      is: 1

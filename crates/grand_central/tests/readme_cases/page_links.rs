@@ -1,11 +1,5 @@
-//! The case of the pages' links: the paths and the headings they name, and
-//! the reading of a heading's anchor and of a link's target on short texts.
-
 use super::*;
 
-/// The anchors of a page's headings, as the forge makes them: the heading
-/// in lower case, its marks dropped, a dash for each space, and a number
-/// behind a name that stands again.
 fn anchors(page: &str) -> Vec<String> {
     let mut names: Vec<String> = Vec::new();
     let mut anchors: Vec<String> = Vec::new();
@@ -37,8 +31,6 @@ fn anchors(page: &str) -> Vec<String> {
     anchors
 }
 
-/// The targets of a page's links, each with its line: what stands between
-/// `](` and the next `)`, outside the fenced blocks and the code spans.
 fn links(page: &str) -> Vec<(usize, String)> {
     let mut links = Vec::new();
     let mut fenced = false;
@@ -50,8 +42,6 @@ fn links(page: &str) -> Vec<(usize, String)> {
         if fenced {
             continue;
         }
-        // A code span is no text: every second part of a line cut at its
-        // backticks.
         let text = line.split('`').step_by(2).collect::<Vec<_>>().join(" ");
         links.extend(
             text.split("](")
@@ -63,9 +53,6 @@ fn links(page: &str) -> Vec<(usize, String)> {
     links
 }
 
-/// The links of the page at `path` that lead nowhere, each with its line: a
-/// path the checkout does not hold, or a heading its page does not hold. A
-/// link to another site is not followed.
 fn dead_links(path: &Path) -> Vec<String> {
     let Ok(page) = fs::read_to_string(path) else {
         return vec![format!("{}: the page is not readable", path.display())];
@@ -115,8 +102,6 @@ fn every_link_of_a_page_resolves_heading_and_all() {
             dead.join("\n")
         );
     }
-    // No other walk reads the design's pages, so their links are held here
-    // too. A name of the list that `docs/` does not hold is refused first.
     for (name, path) in design() {
         assert!(
             path.is_file(),
@@ -129,8 +114,6 @@ fn every_link_of_a_page_resolves_heading_and_all() {
             dead.join("\n")
         );
     }
-    // The reading itself, on short texts: a heading's anchor and a link's
-    // target are what the forge makes of them.
     assert_eq!(
         anchors("# One\n## Two words\n```\n# no heading\n```\n## Two words\n### 9.3 The `options` **[partly]**"),
         ["one", "two-words", "two-words-1", "93-the-options-partly"],
@@ -141,4 +124,63 @@ fn every_link_of_a_page_resolves_heading_and_all() {
         [(1, "a.md#b".to_owned()), (5, "#e".to_owned())],
         "a link's target"
     );
+}
+
+#[test]
+fn each_dry_run_links_to_how_its_host_applies_a_change() {
+    let page = include_str!("../../docs/try-a-change-safely.md");
+    let location = page
+        .lines()
+        .find(|line| line.starts_with("| A dry run |"))
+        .and_then(|row| row.split('|').nth(4))
+        .expect("the dry run has a 'Where it runs' cell");
+    let cases = [
+        (
+            "--check-policy-spec",
+            "## In the gateway alone",
+            "exits without starting the gateway",
+            [
+                "watches its `--policy-spec` file",
+                "and applies accepted edits without a restart",
+                "about a second",
+                "30 seconds",
+                "keeps the running spec",
+                "run-in-the-gateway.md#edit-the-file-while-the-gateway-runs",
+            ],
+        ),
+        (
+            "DRY_RUN",
+            "## Check and apply a spec at the controller",
+            "changes nothing",
+            [
+                "requires `--spec-file`",
+                "refuses `--spec-store`",
+                "leader returns `UNIMPLEMENTED`",
+                "`ENFORCE`",
+                "`AUDIT`",
+                "`RollbackPolicySpec`",
+            ],
+        ),
+    ];
+    let mut missing = Vec::new();
+    for (check, heading, effect, live) in cases {
+        let anchor = anchors(heading).pop().expect("one heading");
+        let link = format!("[`{check}`](#{anchor})");
+        if !location.contains(&link) {
+            missing.push(link);
+        }
+        let (_, rest) = page.split_once(heading).expect("the linked heading");
+        let section = rest.split("\n## ").next().expect("the linked section");
+        let blocks = prose(section);
+        let dry_run = [check, effect];
+        for rule in [dry_run.as_slice(), live.as_slice()] {
+            if !blocks
+                .iter()
+                .any(|block| rule.iter().all(|part| block.text.contains(*part)))
+            {
+                missing.push(format!("{rule:?} together under {heading}"));
+            }
+        }
+    }
+    assert!(missing.is_empty(), "missing from the page: {missing:?}");
 }

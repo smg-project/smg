@@ -3,8 +3,6 @@ use smg_data_connector::{OracleConfig, PostgresConfig, RedisConfig};
 use super::*;
 use crate::config::{RoutingMode, TenantApiKeyEntry};
 
-/// Every serialized field of `RouterConfig`, read from its definition:
-/// the `pub` fields of the struct that serde does not skip.
 fn serialized_fields() -> Vec<String> {
     let source = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/config/types.rs"));
     let start = source
@@ -58,7 +56,6 @@ fn every_serialized_field_is_classified() {
     );
 }
 
-/// A configuration with a secret in every place one can be.
 fn configuration_with_every_secret() -> RouterConfig {
     let mut config = RouterConfig {
         mode: RoutingMode::PrefillDecode {

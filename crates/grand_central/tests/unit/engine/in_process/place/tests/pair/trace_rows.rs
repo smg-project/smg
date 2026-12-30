@@ -1,10 +1,5 @@
-//! The best rows of the trace of a pair's first decision: who reads them,
-//! and that none is named where nobody does.
-
 use super::*;
 
-/// The count of best rows of each trace the debug text of a placement
-/// prints, in the text's order.
 pub(in super::super) fn best_rows(text: &str) -> Vec<&str> {
     let word = "top_len: ";
     let counts = text.match_indices(word).map(|(at, _)| {
@@ -15,15 +10,6 @@ pub(in super::super) fn best_rows(text: &str) -> Vec<&str> {
     counts.collect()
 }
 
-/// A pair's first decision kept behind a placement, which hands out no
-/// trace, names no best row where no stage of the document takes its issue
-/// and the document keeps no sample: the debug text of the placement names
-/// none. A caller that is handed a pair's decision reads them, right
-/// behind such a placement too, and the placement behind that names none
-/// again. A stage that takes the issue is handed them, and so is the
-/// record of a document that keeps a sample. A pair's trace is its prefill
-/// side's: the decode side's pick stands under it and names none of its
-/// own.
 #[test]
 fn a_pairs_trace_names_its_best_rows_for_whoever_can_read_them() {
     let lists = Lists::of(4, 4);
@@ -32,15 +18,11 @@ fn a_pairs_trace_names_its_best_rows_for_whoever_can_read_them() {
         request_id: Some("pair-1"),
         ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes, &Open)))
     };
-    // The debug text of a placement prints the decision its lease keeps.
-    // Each document here takes a word of a pair's lease: `least_load` the
-    // dispatch alone, `bucket` the issue too.
     let kept = |engine: &'static InProcess| {
         let placement = engine.place(&request).expect("a placement");
         assert!(placement.owes_events(), "a lease keeps the decision");
         format!("{placement:?}")
     };
-    // The best rows of a decision its caller is handed.
     let handed = |engine: &'static InProcess| {
         let handed = engine.decide_at(&Made::new(engine, &request, &[]), Instant::now);
         let handed = handed
@@ -59,15 +41,12 @@ fn a_pairs_trace_names_its_best_rows_for_whoever_can_read_them() {
     assert_eq!(best_rows(&kept(scores)), ["0"], "nobody reads them");
     assert_eq!(handed(scores), 3, "a caller reads them");
     assert_eq!(best_rows(&kept(scores)), ["0"], "none again behind it");
-    // `bucket` takes the issue. `least-load` orders the rows beside it.
     let books = under("bucket", |document| {
         for profile in document.profiles.values_mut() {
             profile.score.push("least-load".into());
         }
     });
     assert_eq!(best_rows(&kept(books)), ["3"], "a stage is handed them");
-    // A document that keeps a sample keeps a placement's decision as it
-    // stands: the record names them.
     let sampled = under("least_load", |document| document.explain.sample = 1);
     assert_eq!(best_rows(&kept(sampled)), ["3"], "a sample is kept of them");
     let record = sampled.explained(b"pair-1").expect("the decision is kept");
@@ -75,18 +54,10 @@ fn a_pairs_trace_names_its_best_rows_for_whoever_can_read_them() {
     assert_eq!(pick.trace.top_len, 3, "the record names them");
 }
 
-/// No other public reader of a placement answers differently where its
-/// trace names no best row: the debug text alone tells the two apart. One
-/// pair is placed under two documents, over lists whose loads leave one
-/// worker a side with no request. Nobody reads the best rows under the
-/// first document, and the second keeps a sample of them. The two
-/// placements name the same workers by `id` and `decode_id`, and they
-/// answer `decode_chosen` and `owes_events` alike.
 #[test]
 fn a_placement_answers_its_readers_alike_where_its_trace_names_no_best_row() {
     let placed = |sampled: bool| {
         let lists = Lists::of(4, 4);
-        // The last worker of each list holds no request.
         for list in [&lists.prefills, &lists.decodes] {
             for worker in list.iter().take(3) {
                 worker.increment_load();

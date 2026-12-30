@@ -29,10 +29,6 @@ use crate::{
     routers::error::extract_error_code_from_response,
 };
 
-/// The layer over two handlers: `/read` reads its body and answers its
-/// length, 413 `limit` when the limit cut the read and 400 for any
-/// other failed read, counting its runs in `reads`; `/text-413` answers
-/// a plain-text 413 of its own (an upstream's page relayed as it is).
 fn app(limit: usize, reads: Arc<AtomicUsize>) -> Router {
     Router::new()
         .route(
@@ -83,8 +79,6 @@ fn chunked(uri: &str, frames: &[&'static [u8]]) -> Request {
         .unwrap()
 }
 
-/// A declared length over the limit is refused with the gateway's
-/// envelope and code before the handler runs.
 #[tokio::test]
 async fn a_declared_length_over_the_limit_is_refused_before_the_handler() {
     let reads = Arc::new(AtomicUsize::new(0));
@@ -103,9 +97,6 @@ async fn a_declared_length_over_the_limit_is_refused_before_the_handler() {
     assert_eq!(reads.load(Ordering::SeqCst), 0, "the handler never ran");
 }
 
-/// A body that crosses the limit without declaring its length fails the
-/// handler's read with the limit's error, where the extractors and the
-/// relays look for it.
 #[tokio::test]
 async fn a_body_that_crosses_the_limit_fails_the_read_with_the_limit_error() {
     let reads = Arc::new(AtomicUsize::new(0));
@@ -118,8 +109,6 @@ async fn a_body_that_crosses_the_limit_fails_the_read_with_the_limit_error() {
     assert_eq!(reads.load(Ordering::SeqCst), 1);
 }
 
-/// A body within the limit, declared or chunked, reaches the handler
-/// whole.
 #[tokio::test]
 async fn a_body_within_the_limit_reaches_the_handler_whole() {
     let reads = Arc::new(AtomicUsize::new(0));
@@ -137,8 +126,6 @@ async fn a_body_within_the_limit_reaches_the_handler_whole() {
     assert_eq!(reads.load(Ordering::SeqCst), 2);
 }
 
-/// The response side is not the layer's business: a handler's own 413,
-/// plain text and all, leaves as the handler made it.
 #[tokio::test]
 async fn the_response_leaves_as_the_handler_made_it() {
     let response = app(16, Arc::default())

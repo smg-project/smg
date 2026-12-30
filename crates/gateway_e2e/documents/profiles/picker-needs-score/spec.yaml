@@ -1,0 +1,4 @@
+apiVersion: smg.policy/v1
+profiles:
+  main:
+    pick: power-of-two

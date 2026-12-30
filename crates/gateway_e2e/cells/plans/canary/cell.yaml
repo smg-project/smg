@@ -1,0 +1,48 @@
+shows: A canary by a header places the requests that carry the header's value, and the binding's own profile places every other request.
+
+workers:
+  - name: a
+  - name: b
+
+script:
+  # Counts of 2, 4 and 8: a canary that took the wrong requests would move
+  # a total.
+  - send:
+      as: canary
+      count: 2
+      headers: { x-canary: "on" }
+  # A value not listed, and no header at all: both stay with stable.
+  - send:
+      as: other-value
+      count: 4
+      headers: { x-canary: "off" }
+  - send: { as: bare, count: 8 }
+
+expect:
+  # Round robin splits the canary; passthrough keeps the rest on one worker.
+  - answers:
+      of: canary
+      status: 200
+      worker: { a: 1, b: 1 }
+  - answers:
+      of: other-value
+      status: 200
+      one_worker: true
+  - answers:
+      of: bare
+      status: 200
+      one_worker: true
+  # The gateway counts each request under the profile that decided it.
+  - metric:
+      name: smg_worker_selection_total
+      labels: { policy: next }
+      is: 2
+  - metric:
+      name: smg_worker_selection_total
+      labels: { policy: stable }
+      is: 12
+  # No request to the gateway stays open, so it reads every body whole.
+  - metric:
+      name: smg_router_request_body_path_total
+      labels: { path: buffered }
+      is: 14

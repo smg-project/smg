@@ -1,16 +1,3 @@
-//! Prometheus metrics for the priority scheduler.
-//!
-//! Split to match design §9: this module holds the **operational** counters
-//! and the queue-wait histogram (recorded on the admission / queue paths),
-//! plus the **capacity / autoscaling** gauge setters. The gauges are
-//! point-in-time state (inflight, queue depth, utilization, capacity
-//! pressure) refreshed by the scheduler's sampler task, so the hot
-//! admission path only does cheap counter increments.
-//!
-//! All names carry the `smg_` prefix to match the rest of the gateway's
-//! metrics. Class/outcome labels are `&'static str` (no per-request
-//! allocation).
-
 use std::{sync::Arc, time::Duration};
 
 use metrics::{counter, describe_counter, describe_gauge, describe_histogram, gauge, histogram};
@@ -24,7 +11,6 @@ const CLAMP_TOTAL: &str = "smg_scheduler_clamp_total";
 const UNKNOWN_PRIORITY_TOTAL: &str = "smg_scheduler_unknown_priority_value_total";
 const STARVATION_PROMOTION_TOTAL: &str = "smg_scheduler_starvation_promotion_total";
 
-// Capacity / autoscaling gauges, refreshed by the sampler task.
 const INFLIGHT: &str = "smg_scheduler_inflight";
 const QUEUE_DEPTH: &str = "smg_scheduler_queue_depth";
 const UTILIZATION: &str = "smg_scheduler_utilization";
@@ -33,19 +19,15 @@ const CLASS_CAPACITY_PRESSURE: &str = "smg_scheduler_class_capacity_pressure";
 
 /// `outcome` label values for [`record_admit`].
 pub mod outcome {
-    /// Admitted (fast path or after queueing — not distinguished).
+    /// A request admitted, at once or after queueing.
     pub const ADMITTED: &str = "admitted";
-    /// Per-class queue was at its limit.
     pub const REJECTED_QUEUE_FULL: &str = "rejected_queue_full";
-    /// Queued waiter aged past `queue_timeout`.
     pub const REJECTED_QUEUE_TIMEOUT: &str = "rejected_queue_timeout";
-    /// The request was admitted but then preempted before producing a byte.
     pub const PREEMPTED: &str = "preempted";
-    /// The caller's client disconnected before admission completed.
     pub const CLIENT_CANCELLED: &str = "client_cancelled";
 }
 
-/// Register descriptions. Called once from `observability::metrics::init_metrics`.
+/// Registers the descriptions of the scheduler's metrics.
 pub fn describe() {
     describe_counter!(
         ADMIT_TOTAL,
@@ -84,17 +66,16 @@ pub fn describe() {
     );
 }
 
-/// Record the outcome of an admission attempt for `class`.
 pub fn record_admit(class: Class, outcome: &'static str) {
     counter!(ADMIT_TOTAL, "class" => class.as_str(), "outcome" => outcome).increment(1);
 }
 
-/// Record the time a request waited in a class queue.
 pub fn record_queue_wait(class: Class, wait: Duration) {
     histogram!(QUEUE_WAIT_SECONDS, "class" => class.as_str()).record(wait.as_secs_f64());
 }
 
-/// Record a successful preemption.
+/// Counts a preemption of a `victim_class` request by a `by_class` one, even when the preemptor
+/// gets no slot.
 pub fn record_preemption(victim_class: Class, by_class: Class) {
     counter!(
         PREEMPTION_TOTAL,
@@ -104,11 +85,7 @@ pub fn record_preemption(victim_class: Class, by_class: Class) {
     .increment(1);
 }
 
-/// Record a priority clamp (only when the effective class is below the
-/// requested class). `tenant` is the key as the scheduler's bounded label
-/// set interned it (`SchedulerState::tenant_labels`, sized from
-/// `tenant_metric_top_n`): the keys are client-chosen, so a tenant past the
-/// cap counts under `other` rather than minting a series of its own.
+/// Count only `effective < requested`. Pass a label interned by `SchedulerState::tenant_labels`.
 pub fn record_clamp(requested: Class, effective: Class, tenant: Arc<str>) {
     counter!(
         CLAMP_TOTAL,
@@ -119,40 +96,32 @@ pub fn record_clamp(requested: Class, effective: Class, tenant: Arc<str>) {
     .increment(1);
 }
 
-/// Record an unrecognized priority header value under the tenant that sent
-/// it, the actionable dimension (it tells ops which tenant is mis-setting
-/// the priority header). `tenant` is the scheduler's bounded label, as for
-/// [`record_clamp`]: a tenant past the cap counts under `other`.
+/// Counts a request whose priority header names no class, under the bounded tenant label
+/// [`record_clamp`] takes.
 pub fn record_unknown_priority(tenant: Arc<str>) {
     counter!(UNKNOWN_PRIORITY_TOTAL, "tenant" => tenant).increment(1);
 }
 
-/// Record a starvation-override promotion.
 pub fn record_starvation_promotion(class: Class) {
     counter!(STARVATION_PROMOTION_TOTAL, "class" => class.as_str()).increment(1);
 }
 
-/// Set the in-flight gauge for a class (sampler).
 pub fn set_inflight(class: Class, count: u16) {
     gauge!(INFLIGHT, "class" => class.as_str()).set(f64::from(count));
 }
 
-/// Set the queue-depth gauge for a class (sampler).
 pub fn set_queue_depth(class: Class, depth: usize) {
     gauge!(QUEUE_DEPTH, "class" => class.as_str()).set(depth as f64);
 }
 
-/// Set the overall utilization gauge: total in-flight / capacity (sampler).
 pub fn set_utilization(utilization: f64) {
     gauge!(UTILIZATION).set(utilization);
 }
 
-/// Set the queue-size-limit gauge for a class (sampler).
 pub fn set_queue_size_limit(class: Class, limit: usize) {
     gauge!(QUEUE_SIZE_LIMIT, "class" => class.as_str()).set(limit as f64);
 }
 
-/// Set the normalized capacity-pressure gauge for a class (sampler).
 pub fn set_class_capacity_pressure(class: Class, pressure: f64) {
     gauge!(CLASS_CAPACITY_PRESSURE, "class" => class.as_str()).set(pressure);
 }

@@ -1,0 +1,13 @@
+# The stated queue at three times the weight of the count in flight. Each
+# scorer normalizes its costs over the workers, and the picker takes the
+# greatest sum.
+apiVersion: smg.policy/v1
+profiles:
+  default:
+    score:
+      - least-cost:
+          terms: { load.queued: 1 }
+          unreported: missing-as-zero
+          weight: 3
+      - least-requests
+    pick: best

@@ -20,8 +20,15 @@ flips, so the first-time costs are paid while nothing is routed here:
   down to one runs once. Not on an engine that runs prefill alone
   (:attr:`WarmupInputs.prefill_only`: the prefill side of a disaggregated
   pair, whose decode steps are its peer's): there the staircase would warm
-  nothing and only hold a window's worth of transfers and their KV at once,
-  and such an engine's plan is one request (below);
+  nothing and only hold a window's worth of transfers and their KV at once.
+  When :attr:`WarmupInputs.prefill_only_step` is off, such an engine keeps to
+  one small stand-in request per rank so releases that retain stand-in KV stay
+  bounded. When on, it runs the prefill ladder without the staircase.
+- optional repetition-penalty steps (when :attr:`WarmupInputs.repetition_penalty`
+  is set) right after the decode staircase, and on a minimal
+  :attr:`WarmupInputs.prefill_only` plan carried on its single stand-in request,
+  so the engine compiles its scaling-penalty path before the ladder can hit the
+  budget;
 - the **prefill ladder**: one request per prefill length class the admission
   step admits (every :data:`PREFILL_CLASS_TOKENS`-token class up to the
   step's token budget at the ``full`` level; the engine tuners' coarser
@@ -29,6 +36,8 @@ flips, so the first-time costs are paid while nothing is routed here:
   the step itself;
 - **odd variants**: lengths off the compilers' alignment (one above a
   bucket), which specialise separately;
+- optional multi-sequence prefill batches and an input-logprob request on
+  each rank, including on single engines and decode workers that request them;
 - a **second pass** over the bucket grid, whose timings show what the first
   pass paid;
 - the **chunk remainders**, when the engine module asks for them
@@ -71,6 +80,7 @@ import concurrent.futures
 import contextlib
 import dataclasses
 import logging
+import math
 import random
 import secrets
 import time
@@ -116,9 +126,21 @@ REQUEST_TIMEOUT_SECS = 600.0
 #: clamps it: the engine gets a second to answer the shape before the request
 #: counts as failed and the pass ends on the budget.
 REQUEST_TIMEOUT_FLOOR_SECS = 1.0
+#: How long the flush lets SGLang and vLLM become idle first: a flush without a
+#: wait is refused while the last blocks are still copied to a host cache.
+FLUSH_IDLE_WAIT_SECS = 5.0
 #: The running window the staircase assumes when the engine's configuration
 #: does not state one (the engines' common default).
 DEFAULT_WINDOW = 128
+#: Concurrent sequences in a multi-sequence prefill warm-up batch: covers
+#: multi-sequence kernels (``B > 1``) and batch-shape specialisations without
+#: running a decode staircase.
+PREFILL_BATCH_SEQS = 4
+#: Prompt lengths for multi-sequence prefill batches: one 64-token-aligned
+#: length and one unaligned length above 64 so both chunk-aligned and
+#: checkpoint-writing linear-attention paths compile for ``B > 1``.
+PREFILL_BATCH_ALIGNED_TOKENS = 64
+PREFILL_BATCH_UNALIGNED_TOKENS = 65
 
 
 # ---------------------------------------------------------------------------
@@ -227,17 +249,7 @@ class WarmupInputs:
     #: disaggregated pair: every request carries it, so the side warms up
     #: without its peer. ``None`` for a single engine.
     lone_leg_bootstrap: str | None = None
-    #: Whether this engine runs prefill alone: the prefill side of a
-    #: disaggregated pair, whose decode steps run on its peer. No running
-    #: batch of its own ever decodes here, and every warm-up request it
-    #: takes is a stand-in transfer whose slots an engine release has been
-    #: seen not to give back: a ladder of them, one at a time, ran a
-    #: side's pool dry before its top. So such an engine's plan is one request
-    #: of the smallest shape per rank (the first forward and the transfer
-    #: path are paid before the health flips; nothing more is held), plus
-    #: the media step's one request per rank when the engine module asks
-    #: for one, and the length classes are paid by the first request of
-    #: each during serving, as the engine's own warm-up leaves them.
+    #: The prefill side of a disaggregated pair skips the decode staircase.
     prefill_only: bool = False
     #: Whether the plan carries one request with one media item through the
     #: engine's media path (after the second pass, before the chunk
@@ -245,6 +257,21 @@ class WarmupInputs:
     #: request pays a first-use cost no text request reaches, and its wire
     #: builds that request.
     media_leg: bool = False
+    #: Run the ladder on a prefill-only worker. Otherwise limit retained
+    #: stand-in KV to one small request per rank plus any media request.
+    prefill_only_step: bool = False
+    #: Whether the plan appends multi-sequence prefill batch steps (``B > 1``,
+    #: aligned and unaligned when ``limit`` allows) to warm multi-sequence
+    #: prefill kernels independently of the decode staircase.
+    prefill_batch_warmup: bool = False
+    #: Whether the plan appends one short ``return_logprob=True`` prefill step
+    #: per rank to warm the engine's log-normalizer kernel and eager logprob
+    #: tail (omitted on a minimal :attr:`prefill_only` plan when
+    #: :attr:`prefill_only_step` is off).
+    logprob_warmup: bool = False
+    #: Non-neutral repetition penalty in ``(0, 2]`` to warm the engine's
+    #: compiled scaling-penalty path before SERVING (``None`` skips it).
+    repetition_penalty: float | None = None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -270,6 +297,11 @@ class WarmupRequest:
     #: prompt around it (its own token ids), so :attr:`prompt_tokens` and
     #: :attr:`token_ids` are not what reaches the engine for this one.
     media: bool = False
+    #: Whether the request asks for input/output logprobs so the engine warms
+    #: its logprob path (for example its row logsumexp kernel) before SERVING.
+    return_logprob: bool = False
+    #: Repetition penalty carried on this request (``1.0`` = neutral).
+    repetition_penalty: float = 1.0
 
     @property
     def token_ids(self) -> tuple[int, ...]:
@@ -333,7 +365,7 @@ class WarmupPlan:
                 if self.inputs.lone_leg_bootstrap
                 else ""
             )
-            + (", one request: this engine runs prefill alone" if self.inputs.prefill_only else "")
+            + (", this engine runs prefill alone" if self.inputs.prefill_only else "")
         )
 
 
@@ -412,6 +444,17 @@ def draw_nonce() -> str:
     return secrets.token_hex(4)
 
 
+def normalize_repetition_penalty(value: Any) -> float | None:
+    """Return a finite non-neutral repetition penalty in ``(0, 2]``, else ``None``."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    if isinstance(value, int):
+        return float(value) if 0 < value <= 2 and value != 1 else None
+    if not math.isfinite(value) or not (0.0 < value <= 2.0) or value == 1.0:
+        return None
+    return float(value)
+
+
 class _Requests:
     """The requests of one plan, numbered: the ordinal seeds the token ids,
     and ``nonce`` marks the ids as this process's own."""
@@ -433,6 +476,8 @@ class _Requests:
         max_tokens: int,
         rank: int | None = None,
         media: bool = False,
+        return_logprob: bool = False,
+        repetition_penalty: float = 1.0,
     ) -> WarmupRequest:
         ordinal = self._next
         self._next += 1
@@ -451,7 +496,66 @@ class _Requests:
             data_parallel_rank=rank,
             lone_leg_bootstrap=self._lone_leg_bootstrap,
             media=media,
+            return_logprob=return_logprob,
+            repetition_penalty=repetition_penalty,
         )
+
+
+def _prefill_step(
+    requests: _Requests,
+    ranks: tuple[int | None, ...],
+    length: int,
+    *,
+    count: int = 1,
+    max_tokens: int = 1,
+    logprob: bool = False,
+    repetition_penalty: float = 1.0,
+) -> WarmupStep:
+    """Submit a batch of short prefill requests on each rank."""
+    shape = f"batch {count}x{length}" if count > 1 else str(length)
+    tags = []
+    if logprob:
+        tags.append("logprob")
+    if repetition_penalty != 1.0:
+        tags.append("repetition penalty")
+    suffix = f" ({', '.join(tags)})" if tags else ""
+    return WarmupStep(
+        name=f"prefill {shape} tokens{suffix}",
+        kind="prefill",
+        requests=tuple(
+            requests.one(
+                length,
+                max_tokens,
+                rank,
+                return_logprob=logprob,
+                repetition_penalty=repetition_penalty,
+            )
+            for rank in ranks
+            for _ in range(count)
+        ),
+    )
+
+
+def _prefill_batch_shapes(window: int, limit: int) -> tuple[tuple[int, int], ...]:
+    """``(batch_size, prompt_tokens)`` pairs for multi-sequence prefill warm-up.
+
+    Targets one 64-token-aligned batch and one unaligned batch above 64 so
+    multi-sequence prefill kernels (``B > 1``) compile both with and without
+    linear-attention state checkpoints, clamped so ``batch_size <= window`` and
+    ``batch_size * prompt_tokens <= limit``. Falls back to one short batch when
+    ``limit`` cannot hold two 64-token prompts, or none when ``window < 2`` or
+    ``limit < 2``.
+    """
+    if window < 2 or limit < 2:
+        return ()
+    lengths = (PREFILL_BATCH_ALIGNED_TOKENS, PREFILL_BATCH_UNALIGNED_TOKENS)
+    if limit < 2 * PREFILL_BATCH_ALIGNED_TOKENS:
+        lengths = (min(STAIRCASE_PROMPT_TOKENS, limit // 2),)
+    return tuple(
+        (min(PREFILL_BATCH_SEQS, window, limit // length), length)
+        for length in lengths
+        if 2 * length <= limit
+    )
 
 
 def _media_step(requests: _Requests, ranks: tuple[int | None, ...]) -> WarmupStep:
@@ -470,8 +574,10 @@ def plan_warmup(
     inputs: WarmupInputs, level: str = DEFAULT_LEVEL, nonce: str | None = None
 ) -> WarmupPlan:
     """The steps for ``inputs`` at ``level``, in the order they run: the
-    decode staircase first (cheap, and every ramp's first shapes), then the
-    prefill shapes by length, the odd variants, the second pass, the media
+    decode staircase first (cheap, and every ramp's first shapes), optional
+    repetition-penalty steps (so compiled scaling-penalty kernels warm before
+    the ladder can exhaust the budget), then the prefill shapes by length, the
+    odd variants, optional batches and logprobs, the second pass, the media
     request when the inputs ask for one, and, when
     the inputs ask for every prefill length, the chunk remainders in
     :func:`spread_order` at the ``full`` level (the ``fast`` level keeps the
@@ -483,9 +589,13 @@ def plan_warmup(
     (``inputs.data_parallel_size`` above one) the staircase runs once per
     rank and every prefill shape goes to every rank at once, each request
     pinned to its rank. An engine that runs prefill alone
-    (``inputs.prefill_only``) gets neither the staircase nor the ladder: its
-    plan is one request of the smallest shape per rank, and the media step
-    when the inputs ask for one. ``nonce`` (:func:`draw_nonce`) marks every
+    (``inputs.prefill_only``) always skips the decode staircase: when
+    ``inputs.prefill_only_step`` is off, its plan keeps to one request of the
+    smallest shape per rank (carrying ``inputs.repetition_penalty`` when set,
+    clamped to the admission step) plus the media step
+    when asked for; when ``inputs.prefill_only_step`` is on, it runs the
+    same ladder as a single engine. ``nonce``
+    (:func:`draw_nonce`) marks every
     request id as this process's own, the mark the servicer constructed with
     it admits while it holds readiness."""
     if level not in LEVELS:
@@ -509,40 +619,63 @@ def plan_warmup(
         tuple(range(inputs.data_parallel_size)) if inputs.data_parallel_size > 1 else (None,)
     )
 
-    if inputs.prefill_only:
-        # An engine that runs prefill alone: one stand-in request of the
-        # smallest shape per rank (an engine release that gave no stand-in's
-        # slots back ran a side's pool dry under a ladder of them), and the
-        # media step when asked for: the media path's first use is its own,
-        # and one more request per rank.
-        steps.append(
-            WarmupStep(
-                name="one request on the prefill side",
-                kind="prefill",
-                requests=tuple(requests.one(STAIRCASE_PROMPT_TOKENS, 1, rank) for rank in ranks),
-            )
-        )
+    small = min(STAIRCASE_PROMPT_TOKENS, limit)
+    penalty = normalize_repetition_penalty(inputs.repetition_penalty)
+    if inputs.prefill_only and not inputs.prefill_only_step:
+        steps.append(_prefill_step(requests, ranks, small, repetition_penalty=penalty or 1.0))
         if inputs.media_leg:
             steps.append(_media_step(requests, ranks))
         return WarmupPlan(level, inputs, tuple(steps))
 
-    # The decode staircase: as many requests as fit the window and one
-    # admission step of short prompts, asking for 2..N+1 output tokens (the
-    # first token comes out of the prefill step; the decode batch holds the
-    # requests still generating after it).
-    count = min(window, inputs.max_num_batched_tokens // STAIRCASE_PROMPT_TOKENS)
-    count = min(count, max(context - 1 - reserve - STAIRCASE_PROMPT_TOKENS, 0))
-    for rank in ranks if count >= 1 else ():
-        on_rank = f" on rank {rank}" if rank is not None else ""
+    if not inputs.prefill_only:
+        # The decode staircase: as many requests as fit the window and one
+        # admission step of short prompts, asking for 2..N+1 output tokens (the
+        # first token comes out of the prefill step; the decode batch holds the
+        # requests still generating after it).
+        count = min(window, inputs.max_num_batched_tokens // STAIRCASE_PROMPT_TOKENS)
+        count = min(count, max(context - 1 - reserve - STAIRCASE_PROMPT_TOKENS, 0))
+        for rank in ranks if count >= 1 else ():
+            on_rank = f" on rank {rank}" if rank is not None else ""
+            steps.append(
+                WarmupStep(
+                    name=f"decode batch {count} down to 1 ({count} requests{on_rank})",
+                    kind="decode",
+                    requests=tuple(
+                        requests.one(STAIRCASE_PROMPT_TOKENS, index + 2, rank)
+                        for index in range(count)
+                    ),
+                )
+            )
+
+    if penalty is not None:
+        # Regular and decode workers ask for 2 output tokens when context
+        # allows so the decode-step penalty accumulation path warms too.
+        def _penalty_max_tokens(prompt_len: int) -> int:
+            if inputs.prefill_only:
+                return 1
+            return 2 if prompt_len + 2 <= context - reserve else 1
+
         steps.append(
-            WarmupStep(
-                name=f"decode batch {count} down to 1 ({count} requests{on_rank})",
-                kind="decode",
-                requests=tuple(
-                    requests.one(STAIRCASE_PROMPT_TOKENS, index + 2, rank) for index in range(count)
-                ),
+            _prefill_step(
+                requests,
+                ranks,
+                small,
+                max_tokens=_penalty_max_tokens(small),
+                repetition_penalty=penalty,
             )
         )
+        if inputs.prefill_batch_warmup and window >= 2 and limit >= 2:
+            batch_len = min(small, limit // 2)
+            steps.append(
+                _prefill_step(
+                    requests,
+                    ranks,
+                    batch_len,
+                    count=2,
+                    max_tokens=_penalty_max_tokens(batch_len),
+                    repetition_penalty=penalty,
+                )
+            )
 
     grid = hybrid_buckets(limit)
     if level == LEVEL_FULL:
@@ -552,13 +685,12 @@ def plan_warmup(
     lengths |= {size for size in inputs.capture_sizes if 1 <= size <= limit}
     lengths |= set(odd_variants(sorted(grid), limit))
     for length in sorted(lengths):
-        steps.append(
-            WarmupStep(
-                name=f"prefill {length} tokens",
-                kind="prefill",
-                requests=tuple(requests.one(length, 1, rank) for rank in ranks),
-            )
-        )
+        steps.append(_prefill_step(requests, ranks, length))
+    if inputs.prefill_batch_warmup:
+        for batch_count, batch_length in _prefill_batch_shapes(window, limit):
+            steps.append(_prefill_step(requests, ranks, batch_length, count=batch_count))
+    if inputs.logprob_warmup:
+        steps.append(_prefill_step(requests, ranks, small, logprob=True))
     for length in grid:
         steps.append(
             WarmupStep(

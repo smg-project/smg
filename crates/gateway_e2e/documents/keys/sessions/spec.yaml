@@ -1,0 +1,9 @@
+apiVersion: smg.policy/v1
+profiles: { main: { pick: round-robin } }
+view: { headers: [x-team], routing_key: { sources: [{ header: x-team }] } }
+sessions:
+  sticky:
+    ttl: 60
+bindings:
+  - profile: main
+    sessions: sticky

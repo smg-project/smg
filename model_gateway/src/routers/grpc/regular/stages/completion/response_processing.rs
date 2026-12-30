@@ -1,12 +1,3 @@
-//! Completion response processing stage
-//!
-//! Stage 7 for the `/v1/completions` pipeline
-//!
-//! - For streaming: builds the reading of the engine's answer and returns the SSE response
-//!   whose body drives it (early exit)
-//! - For non-streaming: collects the backend response, converts it to
-//!   `CompletionResponse`, and stores it as `FinalResponse::Completion`.
-
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -25,7 +16,6 @@ use crate::{
 
 const FUNCTION: &str = "CompletionResponseProcessingStage::process";
 
-/// Completion response processing stage
 pub(crate) struct CompletionResponseProcessingStage {
     processor: processor::ResponseProcessor,
     streaming_processor: Arc<streaming::StreamingProcessor>,
@@ -87,7 +77,6 @@ impl ProcessStage for CompletionResponseProcessingStage {
             return Ok(Some(response));
         }
 
-        // Non-streaming path
         let stop_decoder = stage_output(ctx.response.stop_decoder.as_mut(), FUNCTION)?;
 
         let response = self

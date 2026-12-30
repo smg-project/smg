@@ -1,0 +1,12 @@
+# Prefix affinity read from the record of the prompts sent alone, weighed over least load.
+apiVersion: smg.policy/v1
+profiles:
+  cache:
+    filter: [healthy]
+    score:
+      - prefix-affinity: { weight: 4, source: predictor }
+      - least-load
+    pick: best
+bindings:
+  - match: { model: "*" }
+    profile: cache

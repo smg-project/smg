@@ -1,27 +1,27 @@
-//! Allocation pins of the chain index: a stored event hands its hashes to the arena where they
-//! lie. An event builds no list of its hashes on the heap, and a leaf that outgrows its array
-//! moves to a larger one with no copy of the run on the heap.
-
 #![expect(unsafe_code, reason = "a global allocator that counts allocations")]
 
 use std::{
     alloc::{GlobalAlloc, Layout, System},
     cell::Cell,
+    hash::BuildHasher,
+    sync::{Mutex, MutexGuard, PoisonError},
 };
 
-use kv_index::{ChainBlockMap, ChainIndex, ContentHash, SequenceHash, StoredBlock};
+use kv_index::{
+    ChainBlockMap, ChainIndex, ContentHash, SequenceHash, StoredBlock, TokenTree, Tree,
+};
 
-/// An allocation of at least this many bytes is counted as a large one.
+const MATCHED_TENANTS_CAP: usize = 8;
+
 const LARGE: usize = 1024;
 
 thread_local! {
     static CALLS: Cell<u64> = const { Cell::new(0) };
     static LARGE_CALLS: Cell<u64> = const { Cell::new(0) };
     static BYTES: Cell<u64> = const { Cell::new(0) };
+    static RUNS_ALONE: Cell<bool> = const { Cell::new(false) };
 }
 
-/// Counts the allocation calls of the calling thread and the bytes they ask for; a growth in
-/// place counts as a call of its whole new size.
 struct Counting;
 
 // SAFETY: every call is handed to the system allocator unchanged; the counters are plain
@@ -57,11 +57,36 @@ unsafe impl GlobalAlloc for Counting {
 #[global_allocator]
 static GLOBAL: Counting = Counting;
 
-/// The allocation calls of `work` on this thread: all of them, and the large ones.
+/// Every test holds one from its first line on, so no two run at once. All trees intern tenants in
+/// one process-wide map, and a thread that has to wait for one of its locks may allocate the lock
+/// library's parking table: inside a count, that looks like an allocation of the code under test.
+struct Alone(#[expect(dead_code, reason = "held until the test ends")] MutexGuard<'static, ()>);
+
+fn alone() -> Alone {
+    static TURN: Mutex<()> = Mutex::new(());
+    let turn = TURN.lock().unwrap_or_else(PoisonError::into_inner);
+    RUNS_ALONE.set(true);
+    Alone(turn)
+}
+
+impl Drop for Alone {
+    fn drop(&mut self) {
+        RUNS_ALONE.set(false);
+    }
+}
+
 fn counted(work: impl FnOnce()) -> (u64, u64) {
+    assert!(RUNS_ALONE.get(), "a count in a test without `alone()`");
     let before = (CALLS.get(), LARGE_CALLS.get());
     work();
     (CALLS.get() - before.0, LARGE_CALLS.get() - before.1)
+}
+
+fn counted_bytes(work: impl FnOnce()) -> (u64, u64) {
+    assert!(RUNS_ALONE.get(), "a count in a test without `alone()`");
+    let before = (CALLS.get(), BYTES.get());
+    work();
+    (CALLS.get() - before.0, BYTES.get() - before.1)
 }
 
 fn mix(mut word: u64) -> u64 {
@@ -71,7 +96,6 @@ fn mix(mut word: u64) -> u64 {
     word
 }
 
-/// `len` blocks of the chain `stream`, from the position `from`.
 fn blocks(stream: u64, from: usize, len: usize) -> Vec<StoredBlock> {
     (from..from + len)
         .map(|position| {
@@ -84,14 +108,13 @@ fn blocks(stream: u64, from: usize, len: usize) -> Vec<StoredBlock> {
         .collect()
 }
 
-/// The fewest allocation calls of one of `events`, each handed to `store`. The fewest is the
-/// cost of the event itself: an event that also grows a table or the block map asks for more.
 fn fewest_calls(events: &[Vec<StoredBlock>], mut store: impl FnMut(&[StoredBlock])) -> Option<u64> {
     events.iter().map(|event| counted(|| store(event)).0).min()
 }
 
 #[test]
 fn an_event_that_opens_a_chain_builds_no_list_of_its_hashes() {
+    let _alone = alone();
     let fewest = [1, 16, 256].map(|len| {
         let index = ChainIndex::new();
         let worker = index.intern_worker("http://w1:8000").unwrap();
@@ -110,13 +133,12 @@ fn an_event_that_opens_a_chain_builds_no_list_of_its_hashes() {
 
 #[test]
 fn an_event_that_continues_a_shared_run_builds_no_list_of_its_hashes() {
+    let _alone = alone();
     let fewest = [1, 16, 256].map(|len| {
         let index = ChainIndex::new();
         let worker = index.intern_worker("http://w1:8000").unwrap();
         let other = index.intern_worker("http://w2:8000").unwrap();
         let (mut map, mut other_map) = (ChainBlockMap::new(), ChainBlockMap::new());
-        // Two workers hold each trunk, so the first blocks one of them stores behind its end
-        // open a run of their own.
         let trunks: Vec<_> = (0..64).map(|stream| blocks(stream, 0, 32)).collect();
         for trunk in &trunks {
             index.apply_stored(worker, trunk, None, &mut map).unwrap();
@@ -148,12 +170,12 @@ fn an_event_that_continues_a_shared_run_builds_no_list_of_its_hashes() {
 
 #[test]
 fn a_leaf_grown_block_by_block_moves_with_no_copy_on_the_heap() {
+    let _alone = alone();
     const EVENTS: usize = 4096;
     let index = ChainIndex::new();
     let worker = index.intern_worker("http://w1:8000").unwrap();
     let chain = blocks(0, 0, EVENTS + 1);
     let mut map = ChainBlockMap::new();
-    // The first block stands before the count: it opens the chain and the arena.
     index
         .apply_stored(worker, &chain[..1], None, &mut map)
         .unwrap();
@@ -165,24 +187,665 @@ fn a_leaf_grown_block_by_block_moves_with_no_copy_on_the_heap() {
                 .unwrap();
         }
     });
-    // An append that built its two lists asked three times an event; a move that copied the
-    // run through the heap asked for two large lists at every eighth of its length.
     assert!(
         calls < 2 * EVENTS as u64 && large < 16,
         "{EVENTS} appends of one block asked the heap {calls} times, {large} of them for {LARGE} bytes or more"
     );
 }
 
-/// A new index lays out the chunk of its root and the block of the run directory that holds it,
-/// not a slot for each of the 65,536 chunks it may make (40 bytes a slot, 2.5 MiB an index).
 #[test]
 fn a_new_index_lays_out_no_slot_for_every_chunk_it_may_make() {
-    let before = BYTES.get();
-    let index = ChainIndex::new();
-    let made = BYTES.get() - before;
-    drop(index);
+    let _alone = alone();
+    let (_, made) = counted_bytes(|| drop(ChainIndex::new()));
     assert!(
         made < 2 << 20,
         "a new index asked the heap for {made} bytes"
+    );
+}
+
+/// `find_matches` allocates its score map once across dense, multi-word, early-exit, partial,
+/// and run-boundary-drop lookups while `score_into` and pre-sized `deepest_into` allocate nothing.
+#[test]
+fn a_lookup_sizes_its_score_map_once() {
+    let _alone = alone();
+    const EVERY: [u64; 16] = [u64::MAX; 16];
+    let chain = blocks(0, 0, 88);
+    let request: Vec<ContentHash> = chain.iter().map(|block| block.content_hash).collect();
+
+    for holders in [1usize, 2, 3, 4, 20, 64, 512] {
+        let index = ChainIndex::with_max_workers(1024);
+        for w in 0..holders {
+            let worker = index.intern_worker(&format!("http://w{w}:8000")).unwrap();
+            index
+                .apply_stored(worker, &chain, None, &mut ChainBlockMap::new())
+                .unwrap();
+        }
+        let mut kept = Vec::with_capacity(holders);
+        let warm = index.find_matches(&request, false);
+        assert_eq!(warm.scores.len(), holders);
+        assert!(warm.scores.values().all(|&score| score == 88));
+        let map_calls = counted(|| drop(index.find_matches(&request, false))).0;
+        let early_calls = counted(|| drop(index.find_matches(&request, true))).0;
+        let report_calls = counted(|| {
+            index.score_into(&request, |content| content.0, false, |_, _| {});
+        })
+        .0;
+        let deepest_calls = counted(|| {
+            index.deepest_into(
+                &request,
+                |content| content.0,
+                &EVERY,
+                holders,
+                |under| under - 1,
+                &mut kept,
+            );
+        })
+        .0;
+        assert_eq!(
+            (map_calls, early_calls, report_calls, deepest_calls),
+            (1, 1, 0, 0),
+            "{holders} holders asked the heap (find_matches, early_exit, score_into, deepest_into)"
+        );
+    }
+
+    let split_words = ChainIndex::with_max_workers(1024);
+    let mut ids = Vec::with_capacity(74);
+    for w in 0..74 {
+        ids.push(
+            split_words
+                .intern_worker(&format!("http://w{w}:8000"))
+                .unwrap(),
+        );
+    }
+    for w in (0..10).chain(64..74) {
+        split_words
+            .apply_stored(ids[w], &chain, None, &mut ChainBlockMap::new())
+            .unwrap();
+    }
+    let split_res = split_words.find_matches(&request, false);
+    assert_eq!(split_res.scores.len(), 20);
+    for w in (0..10).chain(64..74) {
+        assert_eq!(split_res.scores.get(&ids[w]), Some(&88));
+    }
+    assert_eq!(
+        counted(|| drop(split_words.find_matches(&request, false))).0,
+        1
+    );
+    assert_eq!(counted(|| drop(split_words.find_matches(&[], false))).0, 0);
+    assert_eq!(
+        counted(|| drop(split_words.find_matches(&[ContentHash(0xBAD)], false))).0,
+        0
+    );
+
+    let lone_then_dense = ChainIndex::with_max_workers(1024);
+    let mut sparse_ids = Vec::with_capacity(193);
+    for w in 0..193 {
+        sparse_ids.push(
+            lone_then_dense
+                .intern_worker(&format!("http://s{w}:8000"))
+                .unwrap(),
+        );
+    }
+    for w in std::iter::once(0).chain(64..74) {
+        lone_then_dense
+            .apply_stored(sparse_ids[w], &chain, None, &mut ChainBlockMap::new())
+            .unwrap();
+    }
+    let sparse_res = lone_then_dense.find_matches(&request, false);
+    assert_eq!(sparse_res.scores.len(), 11);
+    for w in std::iter::once(0).chain(64..74) {
+        assert_eq!(sparse_res.scores.get(&sparse_ids[w]), Some(&88));
+    }
+    assert_eq!(
+        counted(|| drop(lone_then_dense.find_matches(&request, false))).0,
+        1
+    );
+    assert_eq!(
+        counted(|| drop(lone_then_dense.find_matches(&request, true))).0,
+        1
+    );
+
+    let one_per_word_chain = blocks(1, 0, 16);
+    let one_per_word_req: Vec<ContentHash> = one_per_word_chain
+        .iter()
+        .map(|block| block.content_hash)
+        .collect();
+    for w in [0usize, 64, 128, 192] {
+        lone_then_dense
+            .apply_stored(
+                sparse_ids[w],
+                &one_per_word_chain,
+                None,
+                &mut ChainBlockMap::new(),
+            )
+            .unwrap();
+    }
+    assert_eq!(
+        lone_then_dense
+            .find_matches(&one_per_word_req, false)
+            .scores
+            .len(),
+        4
+    );
+    assert_eq!(
+        counted(|| drop(lone_then_dense.find_matches(&one_per_word_req, false))).0,
+        1
+    );
+
+    let forked = ChainIndex::with_max_workers(1024);
+    let mut shallow_ids = Vec::with_capacity(20);
+    for w in 0..20 {
+        let worker = forked.intern_worker(&format!("http://p{w}:8000")).unwrap();
+        forked
+            .apply_stored(worker, &chain[..8], None, &mut ChainBlockMap::new())
+            .unwrap();
+        shallow_ids.push(worker);
+    }
+    let mut deep_ids = Vec::with_capacity(20);
+    for w in 0..20 {
+        let worker = forked.intern_worker(&format!("http://d{w}:8000")).unwrap();
+        forked
+            .apply_stored(worker, &chain[..16], None, &mut ChainBlockMap::new())
+            .unwrap();
+        deep_ids.push(worker);
+    }
+    let forked_res = forked.find_matches(&request[..16], false);
+    assert_eq!(forked_res.scores.len(), 40);
+    for worker in &shallow_ids {
+        assert_eq!(forked_res.scores.get(worker), Some(&8));
+    }
+    for worker in &deep_ids {
+        assert_eq!(forked_res.scores.get(worker), Some(&16));
+    }
+    assert_eq!(
+        counted(|| drop(forked.find_matches(&request[..16], false))).0,
+        1
+    );
+
+    let partials = ChainIndex::with_max_workers(1024);
+    let full = partials.intern_worker("http://full:8000").unwrap();
+    let mut full_map = ChainBlockMap::new();
+    partials
+        .apply_stored(full, &chain[..16], None, &mut full_map)
+        .unwrap();
+    let mut partial_ids = Vec::with_capacity(10);
+    for w in 0..3 {
+        let worker = partials
+            .intern_worker(&format!("http://part{w}:8000"))
+            .unwrap();
+        partials
+            .apply_stored(worker, &chain[..8], None, &mut ChainBlockMap::new())
+            .unwrap();
+        partial_ids.push(worker);
+    }
+    let partial_four = partials.find_matches(&request[..16], false);
+    assert_eq!(partial_four.scores.len(), 4);
+    assert_eq!(partial_four.scores.get(&full), Some(&16));
+    for worker in &partial_ids {
+        assert_eq!(partial_four.scores.get(worker), Some(&8));
+    }
+    assert_eq!(
+        counted(|| drop(partials.find_matches(&request[..16], false))).0,
+        1
+    );
+    assert_eq!(
+        counted(|| drop(partials.find_matches(&request[..16], true))).0,
+        1
+    );
+
+    let full_seq: Vec<SequenceHash> = chain[..16].iter().map(|b| b.seq_hash).collect();
+    let w3 = partials.intern_worker("http://part3:8000").unwrap();
+    partials
+        .apply_stored(w3, &chain[..8], None, &mut ChainBlockMap::new())
+        .unwrap();
+    partial_ids.push(w3);
+    partials.apply_removed(full, &full_seq, &mut full_map);
+    let only_four = partials.find_matches(&request[..16], false);
+    assert_eq!(only_four.scores.len(), 4);
+    for worker in &partial_ids {
+        assert_eq!(only_four.scores.get(worker), Some(&8));
+    }
+    assert_eq!(
+        counted(|| drop(partials.find_matches(&request[..16], false))).0,
+        1
+    );
+
+    for w in 4..10 {
+        let worker = partials
+            .intern_worker(&format!("http://part{w}:8000"))
+            .unwrap();
+        partials
+            .apply_stored(worker, &chain[..8], None, &mut ChainBlockMap::new())
+            .unwrap();
+        partial_ids.push(worker);
+    }
+    let only_ten = partials.find_matches(&request[..16], false);
+    assert_eq!(only_ten.scores.len(), 10);
+    for worker in &partial_ids {
+        assert_eq!(only_ten.scores.get(worker), Some(&8));
+    }
+    assert_eq!(
+        counted(|| drop(partials.find_matches(&request[..16], false))).0,
+        1
+    );
+    assert_eq!(
+        counted(|| drop(partials.find_matches(&request[..16], true))).0,
+        1
+    );
+}
+
+#[test]
+fn a_token_tree_fused_hit_allocates_no_map_shard_guards() {
+    let _alone = alone();
+    let tree = TokenTree::new();
+    let shared: Vec<u32> = (0..64).collect();
+    let mut leaf = shared.clone();
+    leaf.extend(100..116);
+    for i in 0..(MATCHED_TENANTS_CAP + 4) {
+        tree.insert_tokens(&shared, &format!("http://tok-pin-{i}:8000"));
+    }
+    let owner = "http://tok-pin-0:8000";
+    tree.insert_tokens(&leaf, owner);
+    let _ = tree.match_and_insert_with(&leaf, |_| Some(owner));
+    let _ = tree.match_and_insert_with(&shared, |_| Some(owner));
+
+    let single = counted(|| {
+        let res = tree.match_and_insert_with(&leaf, |_| Some(owner));
+        assert_eq!(res.matched_tenants.len(), 1);
+    })
+    .0;
+    let capped = counted(|| {
+        let res = tree.match_and_insert_with(&shared, |_| Some(owner));
+        assert_eq!(res.matched_tenants.len(), MATCHED_TENANTS_CAP);
+    })
+    .0;
+    assert!(
+        single <= 2 && capped <= 2,
+        "token fused hit asked the heap ({single}, {capped}) times, expected <= 2"
+    );
+
+    let cached_root = tree.match_prefix_with_counts(&[]).tenant;
+    tree.remove_tenant_all(&cached_root);
+    let stale_root = counted(|| {
+        let res = tree.match_prefix_with_counts(&[]);
+        assert_ne!(res.tenant, cached_root);
+    })
+    .0;
+    assert_eq!(
+        stale_root, 0,
+        "token stale cached root owner asked the heap {stale_root} times, expected 0"
+    );
+}
+
+#[test]
+fn a_token_tree_multi_owner_internal_eviction_allocates_one_holder_buffer() {
+    let _alone = alone();
+    let owners = 128usize;
+    let prefix: Vec<u32> = (0..16).collect();
+    let child: Vec<u32> = (0..32).collect();
+    let setup = |with_child: bool| {
+        let tree = TokenTree::new();
+        for i in 0..owners {
+            tree.insert_tokens(&prefix, &format!("http://evict-pin-{i}:8000"));
+        }
+        if with_child {
+            tree.insert_tokens(&child, "http://evict-pin-0:8000");
+        }
+        tree
+    };
+
+    let leaf_tree = setup(false);
+    let leaf_target = leaf_tree.total_token_size() - 1;
+    let (_, leaf_large) = counted(|| leaf_tree.evict_tenant_by_size(leaf_target));
+
+    let internal_tree = setup(true);
+    let internal_target = internal_tree.total_token_size() - 1;
+    let (_, internal_large) = counted(|| internal_tree.evict_tenant_by_size(internal_target));
+    assert_eq!(
+        internal_large, leaf_large,
+        "128-owner internal eviction made {internal_large} large allocs vs {leaf_large} for leaf"
+    );
+
+    let demote_tree = setup(false);
+    for i in 1..owners {
+        demote_tree.remove_tenant_all(&format!("http://evict-pin-{i}:8000").into());
+    }
+    let (demoted_calls, demoted_large) = counted(|| {
+        let res = demote_tree.match_prefix_with_counts(&prefix);
+        assert_eq!(res.matched_tenants.len(), 1);
+        assert_eq!(res.matched_tenants[0].as_ref(), "http://evict-pin-0:8000");
+    });
+    assert!(
+        demoted_calls <= 1 && demoted_large == 0,
+        "demoted singleton node asked the heap ({demoted_calls} calls, {demoted_large} large)"
+    );
+}
+
+#[test]
+fn removing_many_unknown_hashes_stays_bounded_by_map() {
+    let _alone = alone();
+    const UNKNOWN: usize = 65_536;
+    let index = ChainIndex::new();
+    let worker = index.intern_worker("http://w1:8000").unwrap();
+    let mut map = ChainBlockMap::new();
+    let unknown: Vec<SequenceHash> = (0..UNKNOWN as u64)
+        .map(|i| SequenceHash(mix((1u64 << 48) + i + 1)))
+        .collect();
+
+    let (calls, bytes) = counted_bytes(|| index.apply_removed(worker, &unknown, &mut map));
+    assert_eq!(
+        (calls, bytes),
+        (0, 0),
+        "removing {UNKNOWN} unknown hashes from an empty map allocated {calls} times ({bytes} bytes)"
+    );
+
+    let small = blocks(100, 0, 4);
+    index.apply_stored(worker, &small, None, &mut map).unwrap();
+    let (calls, bytes) = counted_bytes(|| index.apply_removed(worker, &unknown, &mut map));
+    assert!(
+        bytes <= 4 * 8,
+        "removing {UNKNOWN} unknown hashes from a 4-block map allocated {bytes} bytes ({calls} calls)"
+    );
+    assert_eq!(map.len(), 4);
+
+    let large = blocks(101, 0, 2_048);
+    index.apply_stored(worker, &large, None, &mut map).unwrap();
+    let (calls, bytes) = counted_bytes(|| index.apply_removed(worker, &unknown, &mut map));
+    assert!(
+        calls <= 1 && bytes <= 2_052 * 8,
+        "removing {UNKNOWN} unknown hashes from a 2052-block map allocated {bytes} bytes ({calls} calls)"
+    );
+    let (small_calls, small_bytes) =
+        counted_bytes(|| index.apply_removed(worker, &unknown[..4], &mut map));
+    assert!(
+        small_calls <= 1 && small_bytes <= 4 * 8,
+        "removing 4 unknown hashes from a 2052-block map allocated {small_bytes} bytes ({small_calls} calls)"
+    );
+    assert_eq!(map.len(), 2_052);
+}
+
+#[test]
+fn removing_few_held_blocks_in_a_large_batch_stays_bounded() {
+    let _alone = alone();
+    const TOTAL: usize = 65_536;
+    let index = ChainIndex::new();
+    let worker = index.intern_worker("http://w1:8000").unwrap();
+    let mut map = ChainBlockMap::new();
+    let held = blocks(200, 0, 4);
+    index.apply_stored(worker, &held, None, &mut map).unwrap();
+
+    let mut batch: Vec<SequenceHash> = (0..TOTAL as u64)
+        .map(|i| SequenceHash(mix((2u64 << 48) + i + 1)))
+        .collect();
+    batch[100] = held[1].seq_hash;
+    batch[TOTAL - 1] = held[3].seq_hash;
+
+    let (calls, bytes) = counted_bytes(|| index.apply_removed(worker, &batch, &mut map));
+    assert!(
+        bytes < 1024,
+        "removing 2 held blocks in a {TOTAL}-hash batch allocated {bytes} bytes ({calls} calls)"
+    );
+    assert_eq!(map.len(), 2);
+    assert_eq!(index.worker_block_count(worker), 2);
+    assert!(index.is_held(&map, held[0].seq_hash));
+    assert!(!index.is_held(&map, held[1].seq_hash));
+    assert!(index.is_held(&map, held[2].seq_hash));
+    assert!(!index.is_held(&map, held[3].seq_hash));
+}
+
+#[test]
+fn a_string_tree_fused_hit_allocates_no_map_shard_guards() {
+    let _alone = alone();
+    let tree = Tree::new();
+    let shared = "system prompt shared across tenants ";
+    let leaf = format!("{shared}unique turn suffix");
+    for i in 0..(MATCHED_TENANTS_CAP + 4) {
+        tree.insert_text(shared, &format!("http://str-pin-{i}:8000"));
+    }
+    let owner = "http://str-pin-0:8000";
+    tree.insert_text(&leaf, owner);
+    let _ = tree.match_and_insert_with(&leaf, |_| Some(owner));
+    let _ = tree.match_and_insert_with(shared, |_| Some(owner));
+
+    let single = counted(|| {
+        let res = tree.match_and_insert_with(&leaf, |_| Some(owner));
+        assert_eq!(res.matched_tenants.len(), 1);
+    })
+    .0;
+    let capped = counted(|| {
+        let res = tree.match_and_insert_with(shared, |_| Some(owner));
+        assert_eq!(res.matched_tenants.len(), MATCHED_TENANTS_CAP);
+    })
+    .0;
+    assert!(
+        single <= 3 && capped <= 3,
+        "string fused hit asked the heap ({single}, {capped}) times, expected <= 3"
+    );
+
+    let cached = tree.match_prefix_with_counts(shared).tenant;
+    tree.remove_tenant_all(&cached);
+    let stale_hit = counted(|| {
+        let res = tree.match_prefix_with_counts(shared);
+        assert_ne!(res.tenant, cached);
+        assert_eq!(res.matched_tenants.len(), MATCHED_TENANTS_CAP);
+    })
+    .0;
+    let cached_root = tree.match_prefix_with_counts("").tenant;
+    tree.remove_tenant_all(&cached_root);
+    let stale_root = counted(|| {
+        let res = tree.match_prefix_with_counts("");
+        assert_ne!(res.tenant, cached_root);
+    })
+    .0;
+    assert!(
+        stale_hit <= 1 && stale_root == 0,
+        "string stale cached owner asked the heap ({stale_hit}, {stale_root}) times, expected (<= 1, 0)"
+    );
+}
+
+#[test]
+fn a_string_tree_multi_owner_split_allocates_only_the_cloned_tenant_map() {
+    let _alone = alone();
+    let setup = |owners: usize, prefix: &str| {
+        let tree = Tree::new();
+        let edge = format!("{prefix}-shared-edge-tail-a");
+        for i in 0..owners {
+            tree.insert_text(&edge, &format!("http://split-pin-{i}:8000"));
+        }
+        tree
+    };
+
+    let single_tree = setup(1, "s");
+    let split_s = "s-shared-edge-tail-b";
+    let (single_calls, single_large) =
+        counted(|| single_tree.insert_text(split_s, "http://split-pin-0:8000"));
+
+    let owners = 64usize;
+    let multi_tree = setup(owners, "m");
+    let before_owner = multi_tree.get_used_size_per_tenant()["http://split-pin-1:8000"];
+    let split_m = "m-shared-edge-tail-b";
+    let (multi_calls, multi_large) =
+        counted(|| multi_tree.insert_text(split_m, "http://split-pin-0:8000"));
+
+    assert_eq!(
+        multi_calls,
+        single_calls + 1,
+        "64-owner split asked the heap {multi_calls} times vs {single_calls} for 1 owner (expected +1 for cloned map only)"
+    );
+    assert_eq!(
+        multi_large,
+        single_large + 1,
+        "64-owner split made {multi_large} large allocs vs {single_large} for 1 owner (expected +1 for cloned map only)"
+    );
+    let after_multi = multi_tree.get_used_size_per_tenant();
+    assert_eq!(after_multi.len(), owners);
+    assert!(after_multi["http://split-pin-1:8000"] > before_owner);
+
+    let merge_local = setup(owners, "g");
+    let before_merge_owner = merge_local.get_used_size_per_tenant()["http://split-pin-1:8000"];
+    let merge_remote = Tree::new();
+    merge_remote.insert_text("g-shared-edge-tail-b", "http://split-pin-0:8000");
+    let (_, merge_large) = counted(|| merge_local.merge_tree(&merge_remote));
+    assert_eq!(
+        merge_large, 1,
+        "64-owner merge split made {merge_large} large allocs, expected 1 for cloned map only"
+    );
+    let after_merge = merge_local.get_used_size_per_tenant();
+    assert_eq!(after_merge.len(), owners);
+    assert!(after_merge["http://split-pin-1:8000"] > before_merge_owner);
+}
+
+#[test]
+fn a_repair_snapshot_allocates_one_holder_buffer_per_multi_owner_node() {
+    let _alone = alone();
+    let owners = 1_024usize;
+    let prefix: Vec<u32> = (0..16).collect();
+    let hash = kv_index::hash_token_path(&prefix);
+    let tree = TokenTree::new();
+    for i in 0..owners {
+        tree.insert_tokens_with_hash(&prefix, &format!("http://repair-pin-{i}:8000"), hash);
+    }
+
+    let (_, ebh_large) = counted(|| {
+        let entry = tree.entry_by_hash(hash).expect("hashed entry");
+        assert_eq!(entry.1.len(), owners);
+    });
+    assert_eq!(
+        ebh_large, 1,
+        "1,024-owner entry_by_hash made {ebh_large} large allocs, expected 1 holder buffer"
+    );
+
+    let (_, iter_large) = counted(|| {
+        let entries: Vec<_> = tree.iter_entries().collect();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[1].1.len(), owners);
+    });
+    assert_eq!(
+        iter_large, 2,
+        "1,024-owner iter_entries (root + leaf) made {iter_large} large allocs, expected 2 (1/node)"
+    );
+
+    let stree = Tree::new();
+    for i in 0..owners {
+        stree.insert_text(
+            "shared-repair-prefix",
+            &format!("http://repair-pin-{i}:8000"),
+        );
+    }
+    let (_, str_iter_large) = counted(|| {
+        let entries: Vec<_> = stree.iter_entries().collect();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[1].1.len(), owners);
+    });
+    assert_eq!(
+        str_iter_large, 2,
+        "1,024-owner StringTree iter_entries made {str_iter_large} large allocs, expected 2 (1/node)"
+    );
+}
+
+#[test]
+fn a_sparse_node_tenants_table_shrinks_without_threshold_thrashing() {
+    let _alone = alone();
+    let spread: Vec<String> = (0..64)
+        .map(|i| format!("http://hyst-pin-{i}:8000"))
+        .collect();
+    // Hashes that agree in the low 7 bits probe one run of slots in every table up to 128 buckets,
+    // so a removal inside the run leaves a tombstone.
+    let clustered: Vec<String> = (0..)
+        .map(|i| format!("http://hyst-cluster-{i}:8000"))
+        .filter(|name| rustc_hash::FxBuildHasher.hash_one(name) & 0x7f == 0)
+        .take(64)
+        .collect();
+    for names in [spread, clustered] {
+        assert_table_resizes_once_per_swing(&names);
+    }
+}
+
+fn assert_table_resizes_once_per_swing(names: &[String]) {
+    let prefix: Vec<u32> = (1000..1016).collect();
+    let keep: Vec<u32> = (2000..2016).collect();
+    let tids: Vec<std::sync::Arc<str>> = names
+        .iter()
+        .map(|name| std::sync::Arc::from(name.as_str()))
+        .collect();
+    let warm = TokenTree::new();
+    for name in names {
+        warm.insert_tokens(&keep, name);
+    }
+    drop(warm);
+
+    let measure_band = |init_peak: usize, low: usize, high: usize| -> (u64, u64, u64, u64) {
+        let tree = TokenTree::new();
+        for name in names {
+            tree.insert_tokens(&keep, name);
+        }
+        for name in &names[..init_peak] {
+            tree.insert_tokens(&prefix, name);
+            tree.insert_tokens(&keep, name);
+        }
+        for tid in &tids[low..init_peak] {
+            tree.evict_tenant(tid, 16);
+        }
+
+        let (base_ins, base_ins_large) = counted(|| {
+            tree.insert_tokens(&prefix, &names[low]);
+            tree.insert_tokens(&keep, &names[low]);
+        });
+        let (base_evict, base_evict_large) = counted(|| tree.evict_tenant(&tids[low], 16));
+        assert_eq!(
+            (base_ins, base_ins_large, base_evict_large),
+            (0, 0, 0),
+            "single {low}<->{} step made unexpected allocs",
+            low + 1
+        );
+
+        let (boundary_calls, boundary_large) = counted(|| {
+            for _ in 0..32 {
+                tree.insert_tokens(&prefix, &names[low]);
+                tree.insert_tokens(&keep, &names[low]);
+                tree.evict_tenant(&tids[low], 16);
+            }
+        });
+        assert_eq!(
+            (boundary_calls, boundary_large),
+            (32 * base_evict, 0),
+            "alternating {low}<->{} at shrink threshold made extra table allocs",
+            low + 1
+        );
+
+        let (grow_calls, grow_large) = counted(|| {
+            for name in &names[low..high] {
+                tree.insert_tokens(&prefix, name);
+                tree.insert_tokens(&keep, name);
+            }
+        });
+        let (evict_calls, evict_large) = counted(|| {
+            for tid in &tids[low..high] {
+                tree.evict_tenant(tid, 16);
+            }
+        });
+        let steps = (high - low) as u64;
+        let steady = steps * base_evict;
+        assert!(evict_calls >= steady, "evictions fell below steady state");
+        (grow_calls, evict_calls - steady, grow_large, evict_large)
+    };
+
+    // The smallest shrink band (6 -> 15 -> 6, cap 14 <-> 28, 18 steps) is the worst oscillation:
+    // the smallest table pays a grow and a shrink (2 allocs, both < 1 KiB) in the fewest steps
+    // (0.1111/step); 13 -> 29 -> 13 (32 steps) and 27 -> 57 -> 27 (60 steps) spread 2 over more.
+    assert_eq!(
+        measure_band(16, 6, 15),
+        (1, 1, 0, 0),
+        "6->15->6 swing must make exactly 1 grow (<1 KiB) + 1 shrink (<1 KiB) table alloc"
+    );
+    assert_eq!(
+        measure_band(30, 13, 29),
+        (1, 1, 1, 0),
+        "13->29->13 swing must make exactly 1 grow (>=1 KiB) + 1 shrink (<1 KiB) table alloc"
+    );
+    assert_eq!(
+        measure_band(58, 27, 57),
+        (1, 1, 1, 1),
+        "27->57->27 swing must make exactly 1 grow (>=1 KiB) + 1 shrink (>=1 KiB) table alloc"
     );
 }
