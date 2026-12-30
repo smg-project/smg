@@ -187,20 +187,21 @@ fn external_worker(spec: Value) -> Arc<dyn Worker> {
     )
 }
 
-#[tokio::test]
-async fn a_callers_credential_reaches_the_providers_of_its_api_family_alone() {
+async fn assert_api_family_isolation(anthropic_spec: Value) {
     let (unnamed_url, seen_by_unnamed) = recording_provider("open").await;
     let (anthropic_url, seen_by_anthropic) = recording_provider("claude").await;
+    let mut anthropic_spec = anthropic_spec;
+    anthropic_spec["url"] = anthropic_url.into();
     let registry = WorkerRegistry::new();
-    registry.register(external_worker(serde_json::json!({
-        "url": unnamed_url,
-        "runtime_type": "external",
-    })));
-    registry.register(external_worker(serde_json::json!({
-        "url": anthropic_url,
-        "runtime_type": "external",
-        "provider": "anthropic",
-    })));
+    let unnamed_id = registry
+        .register(external_worker(serde_json::json!({
+            "url": unnamed_url,
+            "runtime_type": "external",
+        })))
+        .expect("unnamed registered");
+    let anthropic_id = registry
+        .register(external_worker(anthropic_spec))
+        .expect("anthropic registered");
     let client = http_client();
     let gateway_auth = AuthConfig::with_tenant_keys(None, &[]);
 
@@ -209,131 +210,111 @@ async fn a_callers_credential_reaches_the_providers_of_its_api_family_alone() {
         header::AUTHORIZATION,
         HeaderValue::from_static("Bearer key-for-one-provider"),
     );
-    let listed = json_of(
-        list_models_with(
-            &registry,
-            &client,
-            &gateway_auth,
-            &openai_style,
-            None,
-            rid(),
-        )
-        .await,
-    )
-    .await;
-    assert_eq!(listed_ids(&listed), ["open-model"], "{listed}");
-    assert_eq!(
-        *seen_by_unnamed.lock().unwrap(),
-        ["authorization=Bearer key-for-one-provider"],
-        "the OpenAI-compatible upstream is asked with the caller's credential"
-    );
-    assert!(
-        seen_by_anthropic.lock().unwrap().is_empty(),
-        "an OpenAI-style credential reached the Anthropic upstream: {:?}",
-        seen_by_anthropic.lock().unwrap()
-    );
-
     let mut messages_style = HeaderMap::new();
     messages_style.insert("anthropic-version", HeaderValue::from_static("2023-06-01"));
     messages_style.insert(
         "x-api-key",
         HeaderValue::from_static("key-for-one-provider"),
     );
-    let listed = json_of(
-        list_models_with(
-            &registry,
-            &client,
-            &gateway_auth,
-            &messages_style,
-            None,
-            rid(),
-        )
-        .await,
+
+    // Only the Anthropic upstream is healthy: an OpenAI-style key must get 503 with zero calls.
+    registry.transition_status(&unnamed_id, WorkerStatus::NotReady);
+    let openai_only_mismatched = list_models_with(
+        &registry,
+        &client,
+        &gateway_auth,
+        &openai_style,
+        None,
+        rid(),
+    )
+    .await
+    .status();
+    let anthropic_seen_on_openai = seen_by_anthropic.lock().unwrap().clone();
+
+    // Only the unnamed upstream is healthy: a Messages-style key must get 503 with zero calls.
+    registry.transition_status(&unnamed_id, WorkerStatus::Ready);
+    registry.transition_status(&anthropic_id, WorkerStatus::NotReady);
+    let messages_only_mismatched = list_models_with(
+        &registry,
+        &client,
+        &gateway_auth,
+        &messages_style,
+        None,
+        rid(),
+    )
+    .await
+    .status();
+    let unnamed_seen_on_messages = seen_by_unnamed.lock().unwrap().clone();
+
+    assert_eq!(
+        (
+            openai_only_mismatched,
+            anthropic_seen_on_openai,
+            messages_only_mismatched,
+            unnamed_seen_on_messages,
+        ),
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Vec::<String>::new(),
+            StatusCode::SERVICE_UNAVAILABLE,
+            Vec::<String>::new(),
+        ),
+        "a mismatched proxy alone must answer 503 and record zero requests for each API family"
+    );
+
+    // With both healthy, each API family reaches its own upstream with the caller's credential.
+    registry.transition_status(&anthropic_id, WorkerStatus::Ready);
+    let response = list_models_with(
+        &registry,
+        &client,
+        &gateway_auth,
+        &openai_style,
+        None,
+        rid(),
     )
     .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let listed = json_of(response).await;
+    assert_eq!(listed_ids(&listed), ["open-model"], "{listed}");
+    assert_eq!(
+        *seen_by_unnamed.lock().unwrap(),
+        ["authorization=Bearer key-for-one-provider"]
+    );
+
+    let response = list_models_with(
+        &registry,
+        &client,
+        &gateway_auth,
+        &messages_style,
+        None,
+        rid(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let listed = json_of(response).await;
     assert_eq!(listed_ids(&listed), ["claude-model"], "{listed}");
     assert_eq!(
         *seen_by_anthropic.lock().unwrap(),
-        ["authorization=Bearer key-for-one-provider"],
-        "the Anthropic upstream is asked with the caller's credential"
-    );
-    assert_eq!(
-        seen_by_unnamed.lock().unwrap().len(),
-        1,
-        "a Messages-style credential reached the OpenAI-compatible upstream: {:?}",
-        seen_by_unnamed.lock().unwrap()
+        ["authorization=Bearer key-for-one-provider"]
     );
 }
 
 #[tokio::test]
-async fn a_callers_credential_for_models_does_not_reach_a_proxy_declared_for_another_provider() {
-    let (unnamed_url, seen_by_unnamed) = recording_provider("open").await;
-    let (claude_proxy_url, seen_by_claude_proxy) = recording_provider("claude").await;
-    let registry = WorkerRegistry::new();
-    registry.register(external_worker(serde_json::json!({
-        "url": unnamed_url,
+async fn a_callers_credential_reaches_the_providers_of_its_api_family_alone() {
+    assert_api_family_isolation(serde_json::json!({
         "runtime_type": "external",
-    })));
-    registry.register(external_worker(serde_json::json!({
-        "url": claude_proxy_url,
+        "provider": "anthropic",
+    }))
+    .await;
+}
+
+#[tokio::test]
+async fn a_callers_credential_for_models_does_not_reach_a_proxy_declared_for_another_provider() {
+    assert_api_family_isolation(serde_json::json!({
         "runtime_type": "external",
         "models": [{"id": "proxied-claude", "provider": "anthropic"}],
-    })));
-    let client = http_client();
-    let gateway_auth = AuthConfig::with_tenant_keys(None, &[]);
-
-    let mut openai_style = HeaderMap::new();
-    openai_style.insert(
-        header::AUTHORIZATION,
-        HeaderValue::from_static("Bearer openai-caller-key"),
-    );
-    let listed = json_of(
-        list_models_with(
-            &registry,
-            &client,
-            &gateway_auth,
-            &openai_style,
-            None,
-            rid(),
-        )
-        .await,
-    )
+    }))
     .await;
-    assert_eq!(listed_ids(&listed), ["open-model"], "{listed}");
-    assert_eq!(
-        *seen_by_unnamed.lock().unwrap(),
-        ["authorization=Bearer openai-caller-key"]
-    );
-    assert!(
-        seen_by_claude_proxy.lock().unwrap().is_empty(),
-        "an OpenAI-style key reached the Anthropic-declared proxy: {:?}",
-        seen_by_claude_proxy.lock().unwrap()
-    );
-
-    let mut messages_style = HeaderMap::new();
-    messages_style.insert("anthropic-version", HeaderValue::from_static("2023-06-01"));
-    messages_style.insert(
-        "x-api-key",
-        HeaderValue::from_static("anthropic-caller-key"),
-    );
-    let listed = json_of(
-        list_models_with(
-            &registry,
-            &client,
-            &gateway_auth,
-            &messages_style,
-            None,
-            rid(),
-        )
-        .await,
-    )
-    .await;
-    assert_eq!(listed_ids(&listed), ["claude-model"], "{listed}");
-    assert_eq!(
-        *seen_by_claude_proxy.lock().unwrap(),
-        ["authorization=Bearer anthropic-caller-key"]
-    );
-    assert_eq!(seen_by_unnamed.lock().unwrap().len(), 1);
 }
 
 #[tokio::test]
