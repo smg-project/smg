@@ -1,5 +1,19 @@
-use openai_protocol::common::{CompletionTokensDetails, PromptTokenUsageInfo, Usage, UsageInfo};
-use serde::{de, ser, Deserialize, Serialize};
+use openai_protocol::{
+    chat::ChatCompletionRequest,
+    classify::ClassifyRequest,
+    common::{
+        CompletionTokensDetails, GenerationRequest, PromptTokenUsageInfo, SecondSend, Usage,
+        UsageInfo,
+    },
+    completion::CompletionRequest,
+    embedding::EmbeddingRequest,
+    generate::GenerateRequest,
+    messages::{CountMessageTokensRequest, CreateMessageRequest},
+    rerank::RerankRequest,
+    responses::ResponsesRequest,
+};
+use serde::{de, de::DeserializeOwned, ser, Deserialize, Serialize};
+use serde_json::{json, Value};
 
 fn expected_object(entries: &[(&str, String)]) -> String {
     let mut out = String::from("{");
@@ -1531,8 +1545,7 @@ fn tool_and_function_parameters_deserialize_parity_with_serde_value() {
         serde_json::from_str::<Value>(r#"{"$serde_json::private::RawValue":"[]"}"#)
             .is_ok_and(|v| v.is_array());
     let chat_raw = r#"{"model":"m","messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function","function":{"name":"f","parameters":{"$serde_json::private::RawValue":"[]"}}}]}"#;
-    let chat_req: openai_protocol::chat::ChatCompletionRequest =
-        serde_json::from_str(chat_raw).unwrap();
+    let chat_req: ChatCompletionRequest = serde_json::from_str(chat_raw).unwrap();
     if raw_value_enabled {
         assert!(
             validator::Validate::validate(&chat_req).is_err(),
@@ -1541,4 +1554,710 @@ fn tool_and_function_parameters_deserialize_parity_with_serde_value() {
     } else {
         assert!(validator::Validate::validate(&chat_req).is_ok());
     }
+}
+
+/// A request of text of each kind, where the text holds the names and the address of a tool server.
+#[expect(clippy::unwrap_used, reason = "test helper")]
+fn text_request(kind: &str, more: &Value) -> Value {
+    let words = r#""mcp_servers": [{ "url": "https://mcp.example" }]"#;
+    let turns = json!([{ "role": "user", "content": words }]);
+    let mut body = match kind {
+        "messages" => json!({ "model": "m", "max_tokens": 8, "messages": turns }),
+        "chat" | "count tokens" => json!({ "model": "m", "messages": turns }),
+        "completion" => json!({ "model": "m", "prompt": words }),
+        "generate" => json!({ "model": "m", "text": words }),
+        "rerank" => json!({ "model": "m", "query": words, "documents": [words] }),
+        _ => json!({ "model": "m", "input": words }),
+    };
+    let fields = body.as_object_mut().unwrap();
+    fields.extend(more.as_object().unwrap().clone());
+    body
+}
+
+/// What a second send of `body` would do, and the body that is sent. `None` where it is refused.
+fn judged(kind: &str, body: &Value) -> Option<(SecondSend, Value)> {
+    fn asked<T>(body: &Value) -> Option<(SecondSend, Value)>
+    where
+        T: DeserializeOwned + Serialize + GenerationRequest,
+    {
+        let request: T = serde_json::from_value(body.clone()).ok()?;
+        Some((request.second_send(), serde_json::to_value(&request).ok()?))
+    }
+    match kind {
+        "messages" => asked::<CreateMessageRequest>(body),
+        "chat" => asked::<ChatCompletionRequest>(body),
+        "completion" => asked::<CompletionRequest>(body),
+        "generate" => asked::<GenerateRequest>(body),
+        "embedding" => asked::<EmbeddingRequest>(body),
+        "classify" => asked::<ClassifyRequest>(body),
+        "rerank" => asked::<RerankRequest>(body),
+        "responses" => asked::<ResponsesRequest>(body),
+        _ => asked::<CountMessageTokensRequest>(body),
+    }
+}
+
+/// Each row is a kind of request and what is written over its request of text.
+fn assert_second_sends(
+    expected: SecondSend,
+    rows: impl IntoIterator<Item = (&'static str, Value)>,
+) {
+    let answered = rows.into_iter().map(|(kind, more)| {
+        let answer = judged(kind, &text_request(kind, &more)).map(|(answer, _)| answer);
+        (answer != Some(expected)).then(|| format!("{kind}: {more}: {answer:?}"))
+    });
+    let wrong: Vec<_> = answered.flatten().collect();
+    assert!(wrong.is_empty(), "not {expected:?}:\n{}", wrong.join("\n"));
+}
+
+/// The next request of a coding agent over Messages, with what it sends each time.
+fn agents_messages_request() -> Value {
+    json!({
+        "model": "m",
+        "max_tokens": 32000,
+        "stream": true,
+        "system": [
+            { "type": "text", "text": "You are a coding agent." },
+            { "type": "text", "text": "Tool rules.", "cache_control": { "type": "ephemeral" } }
+        ],
+        "messages": [
+            { "role": "user", "content": [{ "type": "text", "text": "List the files." }] },
+            { "role": "system", "content": [{ "type": "text", "text": "Workspace notes." }] },
+            { "role": "assistant", "content": [
+                { "type": "thinking", "thinking": "I should look.", "signature": "s" },
+                { "type": "tool_use", "id": "toolu_1", "name": "Bash",
+                    "input": { "command": "ls", "env": { "url": "https://files.example" } } }
+            ] },
+            { "role": "user", "content": [
+                { "type": "tool_result", "tool_use_id": "toolu_1", "is_error": false,
+                    "content": [{ "type": "text", "text": "main.rs" }],
+                    "cache_control": { "type": "ephemeral" } }
+            ] }
+        ],
+        "tools": [
+            { "name": "Bash", "description": "Runs a command.", "eager_input_streaming": true,
+                "input_schema": { "type": "object", "properties": { "command": { "type": "string" } } } },
+            { "type": "custom", "name": "Read", "strict": true, "input_schema": { "type": "object" },
+                "cache_control": { "type": "ephemeral" } }
+        ],
+        "tool_choice": { "type": "auto", "disable_parallel_tool_use": true },
+        "metadata": { "user_id": "{\"device_id\":\"d\",\"session_id\":\"s\"}" },
+        "thinking": { "type": "adaptive", "display": "updates" },
+        "context_management": { "edits": [{ "type": "clear_thinking_20251015", "keep": "all" }] },
+        "safeguards": [{ "type": "dangerous_tool_use", "classifier_context": { "v": 1 } }],
+        "output_config": { "effort": "high" }
+    })
+}
+
+fn agents_chat_request() -> Value {
+    json!({
+        "model": "m",
+        "stream": true,
+        "stream_options": { "include_usage": true },
+        "messages": [
+            { "role": "system", "content": "You are a coding agent." },
+            { "role": "user", "content": [{ "type": "text", "text": "List the files." }] },
+            { "role": "assistant", "content": null, "reasoning_content": "I should look.",
+                "tool_calls": [{ "id": "call_1", "type": "function",
+                    "function": { "name": "bash", "arguments": "{\"command\":\"ls\"}" } }] },
+            { "role": "tool", "tool_call_id": "call_1", "content": "main.rs" }
+        ],
+        "tools": [{ "type": "function", "function": { "name": "bash", "description": "Runs a command.",
+            "strict": true, "parameters": { "type": "object", "properties": {} } } }],
+        "tool_choice": { "type": "function", "function": { "name": "bash" } },
+        "parallel_tool_calls": true,
+        "reasoning_effort": "high",
+        "chat_template_kwargs": { "enable_thinking": true },
+        "response_format": { "type": "json_schema", "json_schema": { "name": "answer", "strict": true,
+            "schema": { "type": "object" } } },
+        "prompt_cache_key": "session-1",
+        "user": "u"
+    })
+}
+
+#[test]
+fn text_with_sampling_and_tools_that_the_client_runs_is_harmless() {
+    let sampling = json!({ "temperature": 0.5, "top_p": 0.9, "seed": 7, "stop": ["a", "b"], "n": 1,
+        "frequency_penalty": 0.1, "max_tokens": 8 });
+    assert_second_sends(
+        SecondSend::Harmless,
+        [
+            ("chat", json!({ "thinking": { "effort": "high" } })),
+            (
+                "chat",
+                json!({ "thinking": { "type": "enabled", "keep": "all" } }),
+            ),
+            ("chat", json!({ "thinking": { "keep": "all" } })),
+            (
+                "messages",
+                json!({ "thinking": { "type": "between_tools" } }),
+            ),
+            ("messages", json!({})),
+            (
+                "messages",
+                json!({ "system": "s", "stop_sequences": ["a"], "top_k": 4 }),
+            ),
+            (
+                "messages",
+                json!({ "thinking": { "type": "enabled", "budget_tokens": 1024 } }),
+            ),
+            (
+                "messages",
+                json!({ "output_config": { "format": { "type": "json_schema", "schema": {} } } }),
+            ),
+            ("chat", sampling.clone()),
+            (
+                "chat",
+                json!({ "logprobs": true, "top_logprobs": 2, "response_format": { "type": "json_object" } }),
+            ),
+            (
+                "chat",
+                json!({ "cache_salt": "tenant", "priority": 1, "x_new": null, "container": null }),
+            ),
+            ("completion", sampling),
+            (
+                "completion",
+                json!({ "prompt": ["a", "b"], "echo": true, "suffix": "c" }),
+            ),
+            (
+                "completion",
+                json!({ "prompt": [[1, 2], [3]], "background": false }),
+            ),
+            ("generate", json!({})),
+            (
+                "generate",
+                json!({ "text": null, "input_ids": [[1, 2], [3]], "return_logprob": true }),
+            ),
+            (
+                "generate",
+                json!({ "sampling_params": { "temperature": 0, "max_new_tokens": 8, "stop": "a" } }),
+            ),
+        ],
+    );
+    for (kind, body) in [
+        ("messages", agents_messages_request()),
+        ("chat", agents_chat_request()),
+    ] {
+        let answer = judged(kind, &body).map(|(answer, _)| answer);
+        assert_eq!(answer, Some(SecondSend::Harmless), "{kind}");
+    }
+}
+
+/// All that both agents send, as fields that a completions request passes on unread. So each
+/// object of it is judged as it was written, with no type that reads it first.
+#[expect(clippy::unwrap_used, reason = "test helper")]
+fn passed_on_request() -> Value {
+    let mut body = text_request("completion", &agents_chat_request());
+    let fields = body.as_object_mut().unwrap();
+    for (name, mut value) in agents_messages_request().as_object().unwrap().clone() {
+        match (fields.get_mut(&name), value.as_array_mut()) {
+            (Some(Value::Array(own)), Some(more)) => own.append(more),
+            (Some(_), _) => {}
+            (None, _) => drop(fields.insert(name, value)),
+        }
+    }
+    let format = json!({ "type": "json_schema", "schema": { "type": "object" } });
+    fields.insert(
+        "output_config".to_owned(),
+        json!({ "effort": "high", "format": format }),
+    );
+    fields.insert("sampling_params".to_owned(), json!({ "temperature": 0 }));
+    body
+}
+
+/// The path of each object of `value` but for those in which anything may stand.
+fn objects(value: &Value, at: &str, found: &mut Vec<String>) {
+    let free = ["/input", "/input_schema", "/parameters", "/schema"];
+    match value {
+        _ if free.iter().any(|free| at.ends_with(free)) => {}
+        Value::Object(fields) => {
+            found.push(at.to_owned());
+            for (name, value) in fields {
+                objects(value, &format!("{at}/{name}"), found);
+            }
+        }
+        Value::Array(items) => {
+            for (i, item) in items.iter().enumerate() {
+                objects(item, &format!("{at}/{i}"), found);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Writes a field into one object after the other of a request that is plain without it: one of
+/// no list, and those in which anything may stand elsewhere.
+#[test]
+fn a_field_that_its_place_does_not_list_is_unjudged_wherever_it_is_sent() {
+    let generate = json!({ "sampling_params": { "temperature": 0 } });
+    let values = [
+        json!(1),
+        json!(true),
+        json!([]),
+        json!({ "authorization": "t" }),
+    ];
+    for (kind, body, at_least) in [
+        ("messages", agents_messages_request(), 8),
+        ("chat", agents_chat_request(), 4),
+        ("completion", passed_on_request(), 40),
+        ("generate", text_request("generate", &generate), 1),
+    ] {
+        let plain = judged(kind, &body).map(|(answer, _)| answer);
+        assert_eq!(plain, Some(SecondSend::Harmless), "{kind}");
+        let mut places = Vec::new();
+        objects(&body, "", &mut places);
+        let mut sent_in = std::collections::BTreeSet::new();
+        for at in &places {
+            for name in ["x_new", "input", "input_schema", "parameters", "schema"] {
+                let place = body.pointer(at).unwrap();
+                for value in values.iter().filter(|_| place.get(name).is_none()) {
+                    let mut written = body.clone();
+                    written.pointer_mut(at).unwrap()[name] = value.clone();
+                    let Some((answer, sent)) = judged(kind, &written) else {
+                        continue;
+                    };
+                    // A type that does not know the field may leave it out.
+                    if sent
+                        .pointer(at)
+                        .is_some_and(|own| own.get(name) == Some(value))
+                    {
+                        assert_eq!(answer, SecondSend::Unjudged, "{kind}: `{name}` in `{at}`");
+                        sent_in.insert(at);
+                    }
+                }
+            }
+        }
+        assert!(
+            sent_in.len() >= at_least,
+            "{kind}: sent in {sent_in:?} alone of {places:?}"
+        );
+    }
+}
+
+/// Takes the kind of one object after the other away, or writes another one.
+#[test]
+fn an_object_whose_kind_is_missing_or_another_is_unjudged() {
+    let body = passed_on_request();
+    let mut places = Vec::new();
+    objects(&body, "", &mut places);
+    let mut tried = 0;
+    for at in &places {
+        let Some(kind) = body.pointer(at).unwrap().get("type") else {
+            continue;
+        };
+        tried += 1;
+        for other in [
+            Some(json!([kind])),
+            Some(json!([])),
+            Some(json!("web_search")),
+            Some(json!(1)),
+            Some(json!(null)),
+            None,
+        ] {
+            // The kinds that their API lets a client leave out.
+            if (kind == "custom" || at == "/thinking") && other.as_ref().is_none_or(Value::is_null)
+            {
+                continue;
+            }
+            let mut written = body.clone();
+            let place = written.pointer_mut(at).unwrap().as_object_mut().unwrap();
+            match &other {
+                Some(other) => drop(place.insert("type".to_owned(), other.clone())),
+                None => drop(place.remove("type")),
+            }
+            let answer = judged("completion", &written).map(|(answer, _)| answer);
+            assert_eq!(
+                answer,
+                Some(SecondSend::Unjudged),
+                "`{at}` with the type {other:?}"
+            );
+        }
+    }
+    assert!(tried >= 15, "{tried} objects with a kind");
+}
+
+/// The five values that are not looked at, each in its own place and in one beside it.
+#[test]
+fn a_value_that_is_not_looked_at_is_plain_in_its_own_place_alone() {
+    let open = json!({ "authorization": "t", "any": [{ "url": "https://files.example" }] });
+    let turn = |part: Value| json!({ "messages": [{ "role": "user", "content": [part] }] });
+    let tool = |tool: Value| json!({ "tools": [tool] });
+    let answer = |format: Value| json!({ "response_format": format });
+    let call = json!({ "type": "tool_use", "id": "t", "name": "f", "input": open });
+    let result = json!({ "type": "tool_result", "tool_use_id": "t", "input": open });
+    let pairs = [
+        (turn(call), turn(result)),
+        (
+            tool(json!({ "name": "f", "input_schema": open })),
+            tool(json!({ "name": "f", "schema": open })),
+        ),
+        (
+            tool(json!({ "type": "function", "function": { "name": "f", "parameters": open } })),
+            tool(json!({ "type": "function", "function": { "name": "f" }, "parameters": open })),
+        ),
+        (
+            answer(
+                json!({ "type": "json_schema", "json_schema": { "name": "a", "schema": open } }),
+            ),
+            answer(json!({ "type": "json_schema", "schema": open })),
+        ),
+        (
+            json!({ "output_config": { "format": { "type": "json_schema", "schema": open } } }),
+            json!({ "output_config": { "schema": open } }),
+        ),
+    ];
+    // A completions request passes all of it on as it was written.
+    for (own, beside) in pairs {
+        assert_second_sends(SecondSend::Harmless, [("completion", own)]);
+        assert_second_sends(SecondSend::Unjudged, [("completion", beside)]);
+    }
+}
+
+#[test]
+fn a_shape_of_one_place_is_unjudged_in_another() {
+    let turn = |part: Value| json!({ "messages": [{ "role": "user", "content": [part] }] });
+    let free = json!({ "authorization": "t" });
+    assert_second_sends(
+        SecondSend::Unjudged,
+        [
+            ("chat", turn(json!({ "input": free }))),
+            ("chat", turn(json!({ "type": ["tool_use"], "input": free }))),
+            (
+                "completion",
+                turn(json!({ "type": "text", "text": "x", "input": free })),
+            ),
+            (
+                "completion",
+                json!({ "tool_choice": { "type": "web_search" } }),
+            ),
+            (
+                "completion",
+                json!({ "tool_choice": { "type": "mcp", "name": "mail" } }),
+            ),
+            ("completion", json!({ "tool_choice": "web_search" })),
+            ("completion", json!({ "tool_choice": ["auto"] })),
+            (
+                "completion",
+                json!({ "tool_choice": { "type": "function",
+                "function": { "name": "f", "parameters": free } } }),
+            ),
+            ("messages", json!({ "output_config": { "schema": free } })),
+            (
+                "completion",
+                json!({ "response_format": { "type": "text", "schema": free } }),
+            ),
+            (
+                "completion",
+                json!({ "sampling_params": { "messages": [] } }),
+            ),
+            (
+                "completion",
+                json!({ "chat_template_kwargs": { "authorization": "t" } }),
+            ),
+            ("completion", json!({ "background": [] })),
+            ("completion", json!({ "background": "off" })),
+            ("completion", json!({ "tool_choice": "" })),
+            ("completion", turn(json!({ "type": "", "input": free }))),
+            ("chat", json!({ "background": [false] })),
+            ("chat", turn(json!({ "type": ["text"], "text": "q" }))),
+            ("completion", json!({ "background": [false] })),
+            ("completion", json!({ "background": true })),
+        ],
+    );
+}
+
+/// Each typed field alone, with an ordinary value. One that is added later is not on the list, so
+/// it is `Unjudged` until somebody writes it into the table and here.
+#[test]
+fn a_typed_field_is_unjudged_until_it_is_listed() {
+    fn fields<T: schemars::JsonSchema>() -> Vec<String> {
+        let schema = serde_json::to_value(schemars::schema_for!(T)).unwrap();
+        schema["properties"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .cloned()
+            .collect()
+    }
+    let shaped = agents_messages_request();
+    let shaped_chat = agents_chat_request();
+    let anything = [
+        json!(true),
+        json!(false),
+        json!(1),
+        json!("a"),
+        json!(["a"]),
+        json!([1]),
+        json!({ "a": "b" }),
+        json!({ "a": 1 }),
+        json!({ "type": "enabled" }),
+        json!({ "type": "create" }),
+        json!([{ "name": "a" }]),
+        json!([{ "name": "a", "type": "url", "url": "https://a.example" }]),
+        json!({ "type": "json_schema", "schema": {} }),
+        json!({ "user_id": "u" }),
+        json!({ "effort": "low" }),
+        json!({ "include_usage": true }),
+        json!({ "temperature": 0 }),
+        json!("auto"),
+        json!({ "name": "a" }),
+    ];
+    for (kind, fields, plain) in [
+        ("messages", fields::<CreateMessageRequest>(), "max_tokens messages metadata model \
+            output_config rid stop_sequences stream system temperature \
+            thinking tool_choice tools top_k top_p"),
+        ("chat", fields::<ChatCompletionRequest>(), "chat_template_kwargs frequency_penalty \
+            ignore_eos logprobs max_completion_tokens max_tokens messages metadata min_p min_tokens \
+            model n parallel_tool_calls presence_penalty prompt_cache_key reasoning_effort \
+            repetition_penalty response_format rid seed skip_special_tokens stop stop_token_ids \
+            stream stream_options temperature thinking tool_choice tools top_k top_logprobs top_p"),
+        ("completion", fields::<CompletionRequest>(), "echo frequency_penalty ignore_eos logprobs \
+            max_tokens min_p min_tokens model n presence_penalty prompt repetition_penalty rid seed \
+            skip_special_tokens stop stop_token_ids stream stream_options suffix temperature top_k \
+            top_p user"),
+        ("generate", fields::<GenerateRequest>(), "extra_key input_ids log_metrics model no_logs \
+            priority return_bytes return_entropy return_logprob return_text_in_logprobs rid \
+            sampling_params stream text top_logprobs_num"),
+    ] {
+        let (mut harmless, mut untried) = (Vec::new(), Vec::new());
+        for name in fields {
+            // An ordinary value is one that the type takes and that is sent.
+            let own = [shaped.get(&name), shaped_chat.get(&name)].into_iter().flatten();
+            let mut answers = own.chain(&anything).filter_map(|value| {
+                let (answer, sent) = judged(kind, &text_request(kind, &json!({ &name: value })))?;
+                (!sent[&name].is_null()).then_some(answer)
+            });
+            match answers.next() {
+                Some(SecondSend::Harmless) => harmless.push(name),
+                Some(_) => {}
+                None => untried.push(name),
+            }
+        }
+        assert!(untried.is_empty(), "{kind}: write an ordinary value for {untried:?}");
+        harmless.sort();
+        assert_eq!(harmless.join(" "), plain, "{kind}");
+    }
+}
+
+#[test]
+fn a_credential_in_a_map_inside_the_request_is_unjudged() {
+    let tools = json!([{ "type": "mcp", "server_label": "mail", "server_url": "https://mcp.example",
+        "authorization": "t" }]);
+    assert_second_sends(
+        SecondSend::Unjudged,
+        [
+            (
+                "generate",
+                json!({ "sampling_params": { "custom_params": { "tools": tools } } }),
+            ),
+            (
+                "chat",
+                json!({ "stream": true, "stream_options": { "tools": tools } }),
+            ),
+            (
+                "completion",
+                json!({ "stream": true, "stream_options": { "tools": tools } }),
+            ),
+            ("messages", json!({ "output_config": { "tools": tools } })),
+            ("completion", json!({ "tools": tools })),
+            ("generate", json!({ "tools": tools })),
+        ],
+    );
+}
+
+#[test]
+fn a_member_without_a_kind_that_holds_a_number_or_a_flag_is_unjudged() {
+    let turn = |part: Value| json!({ "messages": [{ "role": "user", "content": [part] }] });
+    assert_second_sends(
+        SecondSend::Unjudged,
+        [
+            (
+                "embedding",
+                json!({ "input": [{ "text": "q", "store": true }] }),
+            ),
+            (
+                "classify",
+                json!({ "input": [{ "text": "q", "store": 1 }] }),
+            ),
+            ("chat", turn(json!({ "text": "q", "store": true }))),
+            ("chat", turn(json!({ "text": "q", "store": 1 }))),
+        ],
+    );
+}
+
+#[test]
+fn a_tool_of_the_kind_of_a_block_is_unjudged() {
+    let kinds = [
+        "tool_use",
+        "tool_result",
+        "text",
+        "thinking",
+        "function",
+        "mcp_toolset",
+    ];
+    let rows = kinds.map(|kind| {
+        (
+            "messages",
+            json!({ "tools": [{ "type": kind, "name": "lookup" }] }),
+        )
+    });
+    assert_second_sends(SecondSend::Unjudged, rows);
+}
+
+#[test]
+fn everything_else_is_unjudged() {
+    let turn = |part: Value| json!({ "messages": [{ "role": "user", "content": [part] }] });
+    let image = |source: Value| turn(json!({ "type": "image", "source": source }));
+    let picture = |url: &str| turn(json!({ "type": "image_url", "image_url": { "url": url } }));
+    let tools = |tool: Value| json!({ "tools": [{ "name": "f", "input_schema": { "type": "object" } }, tool] });
+    let remote = json!({ "type": "url", "url": "https://files.example/a?signature=s" });
+    let held = json!({ "type": "base64", "media_type": "image/png", "data": "AA==" });
+    let none = json!({});
+    assert_second_sends(
+        SecondSend::Unjudged,
+        [
+            // Kinds of requests that nobody judged.
+            ("embedding", none.clone()),
+            ("classify", none.clone()),
+            ("rerank", none.clone()),
+            ("responses", none.clone()),
+            ("count tokens", none),
+            // Media, wherever it is held.
+            ("messages", image(remote.clone())),
+            ("messages", image(held.clone())),
+            (
+                "messages",
+                image(json!({ "type": "file", "file_id": "file_1" })),
+            ),
+            (
+                "messages",
+                turn(json!({ "type": "document", "source": remote })),
+            ),
+            (
+                "messages",
+                turn(json!({ "type": "document", "source": { "type": "text",
+                "media_type": "text/plain", "data": "x" } })),
+            ),
+            (
+                "messages",
+                turn(json!({ "type": "tool_result", "tool_use_id": "t",
+                "content": [{ "type": "image", "source": held }] })),
+            ),
+            ("chat", picture("https://files.example/a?signature=s")),
+            ("chat", picture("data:image/png;base64,AA==")),
+            (
+                "chat",
+                turn(
+                    json!({ "type": "input_audio", "input_audio": { "data": "AA==", "format": "wav" } }),
+                ),
+            ),
+            (
+                "chat",
+                turn(json!({ "type": "file", "file": { "file_id": "file_1" } })),
+            ),
+            (
+                "generate",
+                json!({ "image_data": "https://files.example/a" }),
+            ),
+            (
+                "generate",
+                json!({ "audio_data": ["data:audio/wav;base64,AA=="] }),
+            ),
+            // Tools that the server runs, or that somebody else describes.
+            (
+                "messages",
+                tools(json!({ "type": "web_search_20250305", "name": "web_search" })),
+            ),
+            (
+                "messages",
+                tools(json!({ "type": "bash_20250124", "name": "bash" })),
+            ),
+            (
+                "messages",
+                tools(json!({ "type": "mcp_toolset", "mcp_server_name": "mail" })),
+            ),
+            (
+                "messages",
+                tools(
+                    json!({ "name": "g", "input_schema": { "type": "object" }, "defer_loading": true }),
+                ),
+            ),
+            (
+                "messages",
+                turn(
+                    json!({ "type": "server_tool_use", "id": "srvtoolu_1", "name": "web_search",
+                "input": {} }),
+                ),
+            ),
+            (
+                "messages",
+                json!({ "mcp_servers": [{ "type": "url", "name": "mail",
+                "url": "https://mcp.example", "authorization_token": "t" }] }),
+            ),
+            ("messages", json!({ "container": "container_1" })),
+            (
+                "messages",
+                json!({ "context_management": { "edits": [{ "type": "compact_20260112" }] } }),
+            ),
+            (
+                "chat",
+                json!({ "tools": [{ "type": "builtin_function", "function": { "name": "f" } }] }),
+            ),
+            (
+                "chat",
+                json!({ "messages": [{ "role": "system", "content": "x",
+                "tools": [{ "type": "function", "function": { "name": "f" } }] }] }),
+            ),
+            (
+                "chat",
+                json!({ "tool_choice": { "type": "allowed_tools", "mode": "auto",
+                "tools": [{ "type": "mcp", "server_label": "mail" }] } }),
+            ),
+            ("chat", json!({ "web_search_options": {} })),
+            ("completion", json!({ "tools": "https://mcp.example" })),
+            ("completion", json!({ "tools": ["web_search"] })),
+            // What one server holds, or an engine hands to another.
+            (
+                "messages",
+                json!({ "thread": { "type": "continue", "previous_message_id": "msg_1" } }),
+            ),
+            ("messages", json!({ "thread": { "type": "create" } })),
+            (
+                "chat",
+                json!({ "messages": [{ "role": "assistant", "content": null, "audio": { "id": "audio_1" } }] }),
+            ),
+            ("chat", json!({ "session_params": { "id": "s" } })),
+            ("chat", json!({ "lora_path": "adapter" })),
+            (
+                "chat",
+                json!({ "kv_transfer_params": { "remote_host": "10.0.0.1" } }),
+            ),
+            ("chat", json!({ "store": true })),
+            ("generate", json!({ "background": true })),
+            ("generate", json!({ "conversation_id": "c" })),
+            (
+                "generate",
+                json!({ "bootstrap_host": "10.0.0.1", "bootstrap_room": 7 }),
+            ),
+            ("generate", json!({ "custom_logit_processor": "code" })),
+            // Fields that keep whatever the client wrote.
+            (
+                "chat",
+                json!({ "response_format": { "type": "structural_tag",
+ "format": { "type": "triggered_tags", "triggers": ["<f="], "tags": [] } } }),
+            ),
+            (
+                "chat",
+                json!({ "chat_template_kwargs": { "documents": [{ "url": "https://files.example" }] } }),
+            ),
+            (
+                "messages",
+                json!({ "thinking": { "type": "between_tools", "x_new": 1 } }),
+            ),
+        ],
+    );
+
+    let escaped = r#"{ "model": "m", "max_tokens": 8, "messages": [], "mcp_\u0073ervers":
+        [{ "name": "mail", "url": "https://mcp.example" }] }"#;
+    let request: CreateMessageRequest = serde_json::from_str(escaped).unwrap();
+    assert_eq!(request.second_send(), SecondSend::Unjudged);
 }

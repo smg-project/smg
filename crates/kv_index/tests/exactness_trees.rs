@@ -807,7 +807,7 @@ mod use_order {
         thread,
     };
 
-    use kv_index::{RadixTree, StringTree, TenantId, TokenTree};
+    use kv_index::{MatchResult, RadixTree, StringTree, TenantId, TokenTree};
 
     use super::string_clock;
 
@@ -815,7 +815,6 @@ mod use_order {
     /// draws a multiple of 8 from the clock that all requests share. With one other draw before
     /// each, all of a leaf's matches can draw odd epochs, and it goes first however often it matches.
     const STRING_MATCHES_KEEP_THE_ORDER: bool = false;
-    const TOKEN_MATCHES_KEEP_THE_ORDER: bool = true;
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     enum Step {
@@ -851,6 +850,10 @@ mod use_order {
     /// How many sequences of up to four `STEPS` the order decides, without matches and with them.
     /// The trees keep more than it asks, so nothing else shows a case `ordered` loses or gains.
     const DECIDED: [usize; 2] = [10_805, 11_929];
+
+    /// The requests held in turn, and how many of the 1,000 rounds of each it decides, likewise.
+    const HELD: [Step; 4] = [Hit(0), Hit(1), HitElsewhere, MissElsewhere];
+    const DECIDED_BESIDE: [[usize; 4]; 2] = [[348, 330, 669, 669], [384, 356, 739, 739]];
 
     type Nested = (Step, Option<Step>);
 
@@ -916,8 +919,15 @@ mod use_order {
             })
     }
 
+    /// The leaf that the order puts last, if it decides.
+    fn last_used(log: &[Done], matches_count: bool) -> Option<usize> {
+        (0..2).find(|&leaf| ordered(log, 1 - leaf, leaf, matches_count))
+    }
+
     /// What the trait of both trees leaves out.
     trait Uses: RadixTree<Key: Sync> {
+        const MATCHES_KEEP_THE_ORDER: bool;
+
         /// A fused request, a hit on the whole key or a miss, that calls `inside` before its insert.
         fn fused(&self, key: &Self::Key, tenant: &str, hit: bool, inside: &dyn Fn());
         fn lookup(&self, key: &Self::Key, tenant: &str);
@@ -926,6 +936,8 @@ mod use_order {
     }
 
     impl Uses for StringTree {
+        const MATCHES_KEEP_THE_ORDER: bool = STRING_MATCHES_KEEP_THE_ORDER;
+
         fn fused(&self, key: &str, tenant: &str, hit: bool, inside: &dyn Fn()) {
             self.match_and_insert_with(key, |found| {
                 let whole = found.input_char_count;
@@ -949,6 +961,8 @@ mod use_order {
     }
 
     impl Uses for TokenTree {
+        const MATCHES_KEEP_THE_ORDER: bool = true;
+
         fn fused(&self, key: &[u32], tenant: &str, hit: bool, inside: &dyn Fn()) {
             self.match_and_insert_with(key, |found| {
                 let whole = found.input_token_count;
@@ -1009,7 +1023,10 @@ mod use_order {
                 Insert(leaf) => tree.insert(self.leaves[leaf], "owner"),
                 Hit(leaf) => tree.fused(self.leaves[leaf], "owner", true, inside),
                 Lookup(leaf) => tree.lookup(self.leaves[leaf], "owner"),
-                Match(leaf) => assert!(tree.prefix_match(self.leaves[leaf]).is_some()),
+                Match(leaf) => {
+                    let found = tree.prefix_match_with_counts(self.leaves[leaf]);
+                    assert_eq!(found.matched_count(), found.input_count());
+                }
                 InsertElsewhere => tree.insert(self.elsewhere, "other"),
                 HitElsewhere => tree.fused(self.elsewhere, "other", true, inside),
                 MissElsewhere => tree.fused(self.elsewhere, "other", false, inside),
@@ -1023,19 +1040,20 @@ mod use_order {
             }
         }
 
-        /// Evicts one of the two leaves; true if the log ordered them.
-        fn check(self, log: &[Done], matches_count: bool) -> bool {
+        /// Evicts one of the two leaves; true if the order holds with matches too.
+        fn check(self, log: &[Done]) -> bool {
             let owner = TenantId::from("owner");
             self.tree.evict(&owner, self.tree.tenant_size(&owner) / 2);
             let left = self
                 .leaves
                 .map(|key| self.tree.prefix_match(key).as_ref() == Some(&owner));
             assert_ne!(left[0], left[1], "one leaf goes: {log:?}");
-            let newer = (0..2).find(|&leaf| ordered(log, 1 - leaf, leaf, matches_count));
-            if let Some(newer) = newer {
-                assert!(left[newer], "leaf {newer} was used last: {log:?}");
-            }
-            newer.is_some()
+            let stays = |matches_count| last_used(log, matches_count).is_none_or(|leaf| left[leaf]);
+            assert!(
+                stays(T::MATCHES_KEEP_THE_ORDER),
+                "the leaf used last went: {log:?}"
+            );
+            stays(true)
         }
     }
 
@@ -1044,8 +1062,6 @@ mod use_order {
         tree: impl Fn() -> T,
         spare: &[&T::Key],
         keys: [&T::Key; 3],
-        matches_count: bool,
-        expected: usize,
     ) {
         for (steps, decided) in REQUESTS {
             let (world, mut log) = World::new(tree(), spare, keys);
@@ -1055,9 +1071,11 @@ mod use_order {
                 log.extend(within.take());
                 log.push(done);
             }
-            assert_eq!(world.check(&log, matches_count), decided, "{log:?}");
+            let decides = last_used(&log, T::MATCHES_KEEP_THE_ORDER).is_some();
+            assert_eq!(decides, decided, "{log:?}");
+            world.check(&log);
         }
-        let mut decided = 0;
+        let (mut decided, mut matches_keep_it) = (0, true);
         for length in 0..=4 {
             for code in 0..STEPS.len().pow(length) {
                 let (world, mut log) = World::new(tree(), spare, keys);
@@ -1069,10 +1087,16 @@ mod use_order {
                     assert_eq!(shrank, done.step == EvictElsewhere, "{done:?}");
                     done
                 }));
-                decided += usize::from(world.check(&log, matches_count));
+                decided += usize::from(last_used(&log, T::MATCHES_KEEP_THE_ORDER).is_some());
+                matches_keep_it &= world.check(&log);
             }
         }
-        assert_eq!(decided, expected);
+        assert_eq!(decided, DECIDED[usize::from(T::MATCHES_KEEP_THE_ORDER)]);
+        assert_eq!(
+            matches_keep_it,
+            T::MATCHES_KEEP_THE_ORDER,
+            "do matches keep the order?"
+        );
     }
 
     /// One thread stops inside a fused request, a hit or a miss, while another takes three steps, and
@@ -1081,25 +1105,22 @@ mod use_order {
         tree: impl Fn() -> T,
         spare: &[&T::Key],
         keys: [&T::Key; 3],
-        matches_count: bool,
     ) {
-        let mut decided = 0;
+        let mut decided = [0; HELD.len()];
         for round in 0..4_000 {
             let (world, mut log) = World::new(tree(), spare, keys);
-            // Beside a request for a third leaf, the order also decides about the uses inside it.
-            let fused = [Hit(0), Hit(1), HitElsewhere, MissElsewhere][round % 4];
+            let fused = HELD[round % HELD.len()];
             if fused == HitElsewhere {
                 log.push(world.run(InsertElsewhere));
             }
             let (entered, inside) = mpsc::channel();
             let (release, released) = mpsc::channel::<()>();
-            thread::scope(|scope| {
+            let held = thread::scope(|scope| {
                 let world = &world;
                 let held = scope.spawn(move || {
                     world.run_with(fused, &|| {
-                        entered.send(()).expect("the other thread is gone");
-                        // Nothing is ever sent. This returns when the other thread drops its sender:
-                        // before its fourth step, or as it unwinds.
+                        let _ = entered.send(());
+                        // Nothing is ever sent: this returns when the other thread drops its sender.
                         let _ = released.recv();
                     })
                 });
@@ -1111,7 +1132,7 @@ mod use_order {
                     if place == 3 {
                         drop(release.take());
                     }
-                    let pick = round / 4 * 7_919 / STEPS.len().pow(place) % STEPS.len();
+                    let pick = round / HELD.len() * 7_919 / STEPS.len().pow(place) % STEPS.len();
                     log.push(world.run(STEPS[pick]));
                 }
                 let held = held.join().expect("the held request panicked");
@@ -1120,11 +1141,23 @@ mod use_order {
                     third.returned < held.returned,
                     "round {round}, hold too short: {log:?}"
                 );
-                log.push(held);
+                held
             });
-            decided += usize::from(world.check(&log, matches_count));
+            // What the order decides if the request returns last, it decides whenever it returns.
+            log.push(Done {
+                returned: u64::MAX,
+                ..held
+            });
+            decided[round % HELD.len()] +=
+                usize::from(last_used(&log, T::MATCHES_KEEP_THE_ORDER).is_some());
+            log.pop();
+            log.push(held);
+            world.check(&log);
         }
-        assert!(decided > 1_000, "the order decides only {decided} rounds");
+        assert_eq!(
+            decided,
+            DECIDED_BESIDE[usize::from(T::MATCHES_KEEP_THE_ORDER)]
+        );
     }
 
     const SPARE: [&str; 6] = [
@@ -1143,48 +1176,26 @@ mod use_order {
     #[test]
     fn string_tree_eviction_keeps_the_order_of_every_short_sequence() {
         let _clock = string_clock();
-        check_every_short_sequence(
-            StringTree::new,
-            &SPARE,
-            TEXTS,
-            STRING_MATCHES_KEEP_THE_ORDER,
-            DECIDED[usize::from(STRING_MATCHES_KEEP_THE_ORDER)],
-        );
+        check_every_short_sequence(StringTree::new, &SPARE, TEXTS);
     }
 
     #[test]
     fn token_tree_eviction_keeps_the_order_of_every_short_sequence() {
         with_pages(|spare, keys| {
-            check_every_short_sequence(
-                TokenTree::new,
-                spare,
-                keys,
-                TOKEN_MATCHES_KEEP_THE_ORDER,
-                DECIDED[1],
-            );
+            check_every_short_sequence(TokenTree::new, spare, keys);
         });
     }
 
     #[test]
     fn string_tree_eviction_keeps_the_order_beside_a_held_request() {
         let _clock = string_clock();
-        check_uses_beside_a_held_request(
-            StringTree::new,
-            &SPARE,
-            TEXTS,
-            STRING_MATCHES_KEEP_THE_ORDER,
-        );
+        check_uses_beside_a_held_request(StringTree::new, &SPARE, TEXTS);
     }
 
     #[test]
     fn token_tree_eviction_keeps_the_order_beside_a_held_request() {
         with_pages(|spare, keys| {
-            check_uses_beside_a_held_request(
-                TokenTree::new,
-                spare,
-                keys,
-                TOKEN_MATCHES_KEEP_THE_ORDER,
-            );
+            check_uses_beside_a_held_request(TokenTree::new, spare, keys);
         });
     }
 

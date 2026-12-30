@@ -8388,6 +8388,22 @@ mod tests {
         assert_eq!(load_err.code(), Code::Unavailable, "{load_err:?}");
         assert_eq!(load_err.message(), "engine is not alive");
 
+        // The gateway takes a status without a source as the engine's own, not its connection's.
+        let port = smg_grpc_client::VllmEngineClient::connect(&format!("grpc://{}", srv.address()))
+            .await
+            .expect("the servicer still takes connections");
+        let refused = match port.subscribe_load_records().await {
+            Ok(mut stream) => stream.message().await.expect_err("a dead engine's stream"),
+            Err(status) => status,
+        };
+        assert_eq!(refused.code(), Code::Unavailable, "{refused:?}");
+        for answered in [&load_err, &refused] {
+            assert!(
+                std::error::Error::source(answered).is_none(),
+                "{answered:?}"
+            );
+        }
+
         let later_gen = srv
             .client
             .generate(gen_req("after-dead"))
