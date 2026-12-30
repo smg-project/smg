@@ -1582,7 +1582,7 @@ impl Format {
             .as_ref()
             .map(|block| self.ways_into(block.state))
             .unwrap_or_default();
-        let closes = self.closes_the_lead_writes(options);
+        let closes = self.closes_no_way_in_writes(options);
         if closes.is_empty() {
             return ways;
         }
@@ -1598,18 +1598,14 @@ impl Format {
         behind
     }
 
-    /// The closes of the thought the lead of the calls' tag writes itself, behind its text: those
-    /// of a call the request owes on a prompt that left the thought open, unless the engine starts
-    /// after its reasoning parser. None on any other request: a turn that owes no call keeps the
-    /// close among the triggers of its tags.
-    fn closes_the_lead_writes(&self, options: Options) -> Vec<&str> {
-        let led = options.at_least_one
-            && options.reasoning_open
-            && matches!(
-                options.start,
-                GrammarStart::FirstToken | GrammarStart::Unknown | GrammarStart::Either
-            );
-        if !led {
+    /// The closes of the thought no way into the block writes before a call the request owes: on a
+    /// prompt that left the thought open, the lead writes them itself, behind its text, unless the
+    /// engine starts after its reasoning parser; on one that left none open, no thought stands
+    /// open there: the tag offers none, or its lead writes the close. A turn that owes no call
+    /// keeps the close among the triggers of its tags.
+    fn closes_no_way_in_writes(&self, options: Options) -> Vec<&str> {
+        let gated = options.reasoning_open && options.start == GrammarStart::AfterReasoning;
+        if !options.at_least_one || gated {
             return Vec::new();
         }
         self.state_emitting(Emits::Reasoning)
