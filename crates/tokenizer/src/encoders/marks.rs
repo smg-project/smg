@@ -941,6 +941,106 @@ fn mark_content_spans(text: &str, spans: &[ControlSpan], controls: Option<&Added
     out
 }
 
+fn has_control_match(v: &Value, controls: &AddedTokens) -> bool {
+    match v {
+        Value::String(s) => controls.ranges(s).next().is_some(),
+        Value::Array(a) => a.iter().any(|x| has_control_match(x, controls)),
+        Value::Object(o) => o.values().any(|x| has_control_match(x, controls)),
+        _ => false,
+    }
+}
+
+fn perturb_in_place(v: &mut Value, controls: &AddedTokens) {
+    match v {
+        Value::String(s) => {
+            let (mut out, mut at) = (String::new(), 0);
+            for r in controls.ranges(s) {
+                out.push_str(&s[at..r.start]);
+                out.extend(s[r.clone()].chars().map(|_| START));
+                at = r.end;
+            }
+            if at > 0 {
+                out.push_str(&s[at..]);
+                *s = out;
+            }
+        }
+        Value::Array(a) => a.iter_mut().for_each(|x| perturb_in_place(x, controls)),
+        Value::Object(o) => o.values_mut().for_each(|x| perturb_in_place(x, controls)),
+        _ => {}
+    }
+}
+
+/// Returns perturbed message values for Render 2, or `None` with zero allocations when clean.
+pub(crate) fn perturb_messages(messages: &[Value], controls: &AddedTokens) -> Option<Vec<Value>> {
+    if !messages.iter().any(|v| has_control_match(v, controls)) {
+        return None;
+    }
+    let mut out = messages.to_vec();
+    out.iter_mut().for_each(|v| perturb_in_place(v, controls));
+    Some(out)
+}
+
+/// Aligns Render 1 (`text`) against Render 2 (`probe`) up to `prefix_start` and builds segments
+/// with full-match masked replay; returns `None` on divergence or if no untrusted match remains.
+pub(crate) fn provenance_segments(
+    text: &str,
+    probe: &str,
+    prefix_start: usize,
+    controls: &AddedTokens,
+) -> Option<(Vec<PromptSegment>, Box<str>)> {
+    let (mut untrusted, mut pi): (Vec<Range<usize>>, _) = (Vec::new(), probe.chars());
+    for (off, tc) in text[..prefix_start].char_indices() {
+        let pc = pi.next()?;
+        if tc != pc {
+            if pc != START {
+                return None;
+            }
+            let end = off + tc.len_utf8();
+            match untrusted.last_mut().filter(|r| r.end == off) {
+                Some(last) => last.end = end,
+                None => untrusted.push(off..end),
+            }
+        }
+    }
+    if pi.next().is_some() {
+        return None;
+    }
+    if prefix_start < text.len() {
+        untrusted.push(prefix_start..text.len());
+    }
+    let (mut segs, mut replay) = (Vec::new(), String::with_capacity(text.len()));
+    let (mut seg_at, mut rep_at, mut ui, mut masked) = (0, 0, 0, false);
+    for r in controls.ranges(text) {
+        while untrusted.get(ui).is_some_and(|u| u.end <= r.start) {
+            ui += 1;
+        }
+        if untrusted.get(ui).is_some_and(|u| u.start < r.end) {
+            replay.push_str(&text[rep_at..r.start]);
+            replay.extend(
+                text[r.clone()]
+                    .chars()
+                    .map(|c| if c == ' ' { '_' } else { ' ' }),
+            );
+            (rep_at, masked) = (r.end, true);
+        } else {
+            if seg_at < r.start {
+                segs.push(PromptSegment::text(&text[seg_at..r.start]));
+            }
+            segs.push(PromptSegment::control(&text[r.clone()]));
+            replay.push_str(&text[rep_at..r.end]);
+            (seg_at, rep_at) = (r.end, r.end);
+        }
+    }
+    if !masked {
+        return None;
+    }
+    if seg_at < text.len() {
+        segs.push(PromptSegment::text(&text[seg_at..]));
+    }
+    replay.push_str(&text[rep_at..]);
+    Some((segs, replay.into_boxed_str()))
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;

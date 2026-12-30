@@ -183,7 +183,7 @@ pub enum PromptEncoding {
 }
 
 impl PromptEncoding {
-    /// Take the parser's view of the final turn when the flat text would replay
+    /// Take the parser's view of the prompt (or final turn) when flat text would replay
     /// literal spellings as control tokens. The model still receives the original IDs.
     pub fn take_replay(&mut self) -> Option<Box<str>> {
         match self {
