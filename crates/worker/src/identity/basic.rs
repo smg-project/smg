@@ -1597,16 +1597,21 @@ impl BasicWorker {
         self.adopt_backend_client_from(other);
         // Ahead of the publish, which goes by the breaker of the guard.
         self.attach_liveness_guard(true);
-        self.publish_state();
+        let _liveness = shared_runtime.liveness_lock();
+        let in_flight = shared_runtime.begin_routing_mutation();
         if !same_engine {
-            let _liveness = shared_runtime.liveness_lock();
             shared_runtime.forget_load_records();
             shared_runtime.note_engine_stall(false);
             shared_runtime.replace_activity(self.engine_activity.load_full());
-            let in_flight = shared_runtime.begin_routing_mutation();
-            shared_runtime.clear_transport_cooldown();
-            self.publish_state_with(Some(in_flight));
         }
+        // A cooldown is of the connection that failed.
+        if !self
+            .engine_connection
+            .slot_ptr_eq(&other.engine_connection.slot_weak())
+        {
+            shared_runtime.clear_transport_cooldown();
+        }
+        self.publish_state_with(Some(in_flight));
     }
 
     /// Adopt the replaced worker's backend-client cell so a same-URL

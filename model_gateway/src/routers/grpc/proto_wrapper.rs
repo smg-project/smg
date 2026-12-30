@@ -1188,7 +1188,7 @@ impl TrackedStream {
             _ => self.output = None,
         }
         if let Some(Err(status)) = item {
-            cool_down_if_disconnected(&self.worker, status);
+            cool_down_if_disconnected(Some(&self.worker), status);
         }
     }
 }

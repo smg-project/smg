@@ -1586,7 +1586,7 @@ pub(super) async fn execute_single(
 
     let stream = result.map_err(|e| {
         if let Some(worker) = workers.single() {
-            cool_down_if_disconnected(worker, &e);
+            cool_down_if_disconnected(Some(worker), &e);
             UpstreamClass::account_dispatch_failure(
                 worker.worker_type().as_metric_label(),
                 worker.connection_mode().as_metric_label(),
@@ -1730,11 +1730,7 @@ async fn execute_embed(
         }
         client
             .embed(request, counts.next().unwrap_or_default())
-            .inspect_err(move |status| {
-                if let Some(worker) = worker {
-                    cool_down_if_disconnected(worker, status);
-                }
-            })
+            .inspect_err(move |status| cool_down_if_disconnected(worker, status))
     });
     let answers = if calls.len() <= MAX_IN_FLIGHT_EMBED_CALLS {
         join_all(calls).await

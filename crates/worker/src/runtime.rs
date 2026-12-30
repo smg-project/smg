@@ -171,12 +171,11 @@ impl StallReason {
         }
     }
 
-    /// `Unreachable` also for a transport cooldown alone.
     const fn from_u8(value: u8) -> Option<Self> {
         match value {
             0 => None,
-            v if v & Self::Wedged as u8 != 0 => Some(Self::Wedged),
-            _ => Some(Self::Unreachable),
+            1 => Some(Self::Unreachable),
+            _ => Some(Self::Wedged),
         }
     }
 }
@@ -186,16 +185,15 @@ const STALL_REASON_MASK: u8 = 0x7f;
 /// `unreachable_since_ms` and `publish_lock`). `stall_reason()` masks it; a contact path tests it
 /// after moving the epoch, then waits on `liveness_lock` for that failure to commit or roll back.
 const STALL_PROVISIONAL_UNREACHABLE_BIT: u8 = 0x80;
-/// A transport cooldown, independent of the liveness veto beside it in the stall byte.
-const STALL_COOLDOWN_BIT: u8 = 0x40;
 
 /// The places of a worker's [`Facts`] in their word, a byte each. The bits above count their moves.
 const STATUS: u32 = 0;
 const OVERLOADED: u32 = 8;
 const STALL: u32 = 16;
-const MOVE: u64 = 1 << 24;
+const COOLDOWN: u32 = 24;
+const MOVE: u64 = 1 << 32;
 
-/// A worker's status, overload flag and liveness veto as they stood at one moment.
+/// A worker's status, overload flag, liveness veto and cooldown as they stood at one moment.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct Facts(u64);
 
@@ -208,36 +206,11 @@ impl Facts {
         (self.0 >> OVERLOADED) as u8 != 0
     }
 
+    /// `Unreachable` while a transport cooldown stands, over a wedge too; else the liveness veto.
     pub(super) const fn stall(self) -> Option<StallReason> {
-        StallReason::from_u8((self.0 >> STALL) as u8)
-    }
-
-    /// Whether the worker is ready and has no veto but maybe its breaker's.
-    pub(super) fn eligible(self) -> bool {
-        self.status() == WorkerStatus::Ready && !self.overloaded() && self.stall().is_none()
-    }
-}
-
-/// The places of a worker's [`Facts`] in their word, a byte each. The bits above count their moves.
-const STATUS: u32 = 0;
-const OVERLOADED: u32 = 8;
-const STALL: u32 = 16;
-const MOVE: u64 = 1 << 24;
-
-/// A worker's status, overload flag and liveness veto as they stood at one moment.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) struct Facts(u64);
-
-impl Facts {
-    pub(super) fn status(self) -> WorkerStatus {
-        WorkerStatus::from_u8((self.0 >> STATUS) as u8)
-    }
-
-    pub(super) const fn overloaded(self) -> bool {
-        (self.0 >> OVERLOADED) as u8 != 0
-    }
-
-    pub(super) const fn stall(self) -> Option<StallReason> {
+        if (self.0 >> COOLDOWN) as u8 != 0 {
+            return Some(StallReason::Unreachable);
+        }
         StallReason::from_u8((self.0 >> STALL) as u8)
     }
 
@@ -1014,8 +987,8 @@ pub struct WorkerRuntime {
     worker_routing_key_load: WorkerRoutingKeyLoad,
     revision: AtomicU64,
     drained_at: AtomicU64,
-    /// When the cooldown ends, in [`super::health::liveness::now_ms`] milliseconds; 0 while it has no
-    /// timer. Moved under `unreachable_since_ms`.
+    /// When the transport cooldown ends, in [`super::health::liveness::now_ms`] milliseconds; 0 while
+    /// none stands. Moves with the fact, under `liveness_lock`.
     cooldown_until_ms: AtomicU64,
     /// Serializes liveness's moves of the veto and `engine_stalled`. Taken inside the load
     /// monitor's reports lock, the registry's mutation lock, and the collector's slot lock,
@@ -1851,7 +1824,7 @@ impl WorkerRuntime {
         // Hold `publish_lock` across the provisional check and commit while keeping the provisional
         // bit private from lock-free `stall_reason()` readers.
         let _publish = self.publish_lock.lock();
-        let prev_raw = (self.facts().0 >> STALL) as u8;
+        let prev_raw = prev.map_or(0, |r| r as u8);
         self.move_fact(STALL, prev_raw | STALL_PROVISIONAL_UNREACHABLE_BIT);
         fence(Ordering::SeqCst);
         #[cfg(test)]
@@ -1911,22 +1884,21 @@ impl WorkerRuntime {
 
     /// [`Self::stall_reason`] without the cooldown: what the liveness rules set and end.
     pub(crate) fn liveness_veto(&self) -> Option<StallReason> {
-        StallReason::from_u8((self.facts().0 >> STALL) as u8 & !STALL_COOLDOWN_BIT)
+        StallReason::from_u8((self.facts().0 >> STALL) as u8)
     }
 
     pub(crate) fn unreachable_or_provisional(&self) -> bool {
-        let raw = (self.facts.load(Ordering::Acquire) >> STALL) as u8 & !STALL_COOLDOWN_BIT;
+        let raw = (self.facts.load(Ordering::Acquire) >> STALL) as u8;
         raw & STALL_PROVISIONAL_UNREACHABLE_BIT != 0
             || StallReason::from_u8(raw & STALL_REASON_MASK) == Some(StallReason::Unreachable)
     }
 
     pub(crate) fn has_stall_or_provisional(&self) -> bool {
-        (self.facts.load(Ordering::Acquire) >> STALL) as u8 & !STALL_COOLDOWN_BIT != 0
+        (self.facts.load(Ordering::Acquire) >> STALL) as u8 != 0
     }
 
     fn set_stall_locked(&self, since: &mut u64, reason: Option<StallReason>) -> bool {
-        let cooling = (self.facts().0 >> STALL) as u8 & STALL_COOLDOWN_BIT;
-        let next = cooling | reason.map_or(0, |r| r as u8);
+        let next = reason.map_or(0, |r| r as u8);
         if self.move_fact(STALL, next) & STALL_REASON_MASK == next {
             return false;
         }
@@ -1941,34 +1913,29 @@ impl WorkerRuntime {
         self.set_stall_locked(&mut self.unreachable_since_ms.lock(), reason)
     }
 
-    /// Returns whether this starts a cooldown, and whether the cooldown has no timer yet.
-    pub(crate) fn extend_transport_cooldown(&self) -> (bool, bool) {
-        let _stall = self.unreachable_since_ms.lock();
+    /// Under [`Self::liveness_lock`], as the two below. `true` when this starts a cooldown, which then
+    /// needs a timer.
+    pub(crate) fn extend_transport_cooldown(&self) -> bool {
         let until = super::health::liveness::now_ms() + super::health::liveness::COOLDOWN_MS;
-        let timed = self.cooldown_until_ms.swap(until, Ordering::Relaxed) != 0;
-        let raw = (self.facts().0 >> STALL) as u8;
-        let before = self.move_fact(STALL, raw | STALL_COOLDOWN_BIT);
-        (before & STALL_COOLDOWN_BIT == 0, !timed)
+        self.cooldown_until_ms.store(until, Ordering::Relaxed);
+        self.move_fact(COOLDOWN, 1) == 0
     }
 
-    /// For the cooldown's timer: the time left, or `None` once this has ended the cooldown. A newer
-    /// failure has moved the end or finds no timer, so it is never lost. `cut` ends it at once.
+    /// The time left, which a newer failure has moved, or `None` once this has ended the cooldown.
+    /// `cut` ends it at once.
     pub(crate) fn end_transport_cooldown(&self, cut: bool) -> Option<Duration> {
-        let _stall = self.unreachable_since_ms.lock();
         let until = self.cooldown_until_ms.load(Ordering::Relaxed);
         let left = until.saturating_sub(super::health::liveness::now_ms());
         if left > 0 && !cut {
             return Some(Duration::from_millis(left));
         }
-        self.cooldown_until_ms.store(0, Ordering::Relaxed);
-        self.move_fact(STALL, (self.facts().0 >> STALL) as u8 & !STALL_COOLDOWN_BIT);
+        self.clear_transport_cooldown();
         None
     }
 
-    /// For another engine at the same place. The timer runs on, for a failure of that engine.
     pub(crate) fn clear_transport_cooldown(&self) {
-        let _stall = self.unreachable_since_ms.lock();
-        self.move_fact(STALL, (self.facts().0 >> STALL) as u8 & !STALL_COOLDOWN_BIT);
+        self.cooldown_until_ms.store(0, Ordering::Relaxed);
+        self.move_fact(COOLDOWN, 0);
     }
 
     /// Returns `true` when no signal was waiting, which is when the caller sends one.

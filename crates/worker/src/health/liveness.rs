@@ -766,9 +766,10 @@ pub(crate) fn on_sibling_refused(worker: &Arc<dyn Worker>) {
 
 /// Whether the worker has an unresolved primary transport failure or `Unreachable` veto.
 pub(crate) fn needs_recovery(worker: &Arc<dyn Worker>) -> bool {
-    let state = worker.runtime_state();
-    stall_reason_of(worker, state.as_deref()) == Some(StallReason::Unreachable)
-        || state.is_some_and(|state| state.transport_failure_pending())
+    stall_reason_of(worker, worker.runtime_state().as_deref()) == Some(StallReason::Unreachable)
+        || worker
+            .runtime_state()
+            .is_some_and(|state| state.transport_failure_pending())
 }
 
 fn with_live_worker(
@@ -899,31 +900,39 @@ pub fn on_request_transport_failure(worker: &Arc<dyn Worker>, cause: &'static st
     let (Some(rt), Ok(tokio)) = (worker.runtime_state(), Handle::try_current()) else {
         return;
     };
-    // Held from the check of the failed engine to the write: a replacement by another engine puts
-    // itself in place, then clears the cooldown under this lock.
+    let mut started = false;
+    move_cooldown(&rt, worker, || {
+        started = rt.extend_transport_cooldown();
+        started
+    });
+    if started {
+        warn!(
+            worker_url = %worker.redacted_url(),
+            cause,
+            "Worker out of routing after a request failed with its transport"
+        );
+        // Outside the lock: a runtime that is shut down drops the timer at once, which takes it.
+        tokio.spawn(CooldownTimer(Some((Arc::clone(worker), rt))).run());
+    }
+}
+
+/// Runs `moves` and publishes when it says so, if `worker` still speaks for the connection that a
+/// cooldown is of. A replacement with a connection of its own puts itself in place and then clears
+/// the cooldown, under the lock that this holds from the check to the publish.
+fn move_cooldown(rt: &Arc<WorkerRuntime>, worker: &Arc<dyn Worker>, moves: impl FnOnce() -> bool) {
     let _liveness = rt.liveness_lock();
-    with_live_worker(&rt, worker, true, |target| {
-        let basic = target.as_any().downcast_ref::<BasicWorker>();
-        let Some(basic) = basic else { return };
+    with_live_worker(rt, worker, true, |target| {
         let _in_flight = rt.begin_routing_mutation();
-        let (started, untimed) = rt.extend_transport_cooldown();
-        basic.notify_stall_changed();
-        if untimed {
-            tokio.spawn(CooldownTimer(Arc::clone(worker), Some(Arc::clone(&rt))).run());
-        }
-        if started {
-            warn!(
-                worker_url = %target.redacted_url(),
-                cause,
-                "Worker out of routing after a request failed with its transport"
-            );
+        let basic = target.as_any().downcast_ref::<BasicWorker>();
+        if let Some(basic) = basic.filter(|_| moves()) {
+            basic.notify_stall_changed();
         }
     });
 }
 
-/// The one timer of a worker's cooldown, with the runtime state while the cooldown runs. Dropped
-/// with its Tokio runtime, it ends the cooldown early: nobody else would.
-struct CooldownTimer(Arc<dyn Worker>, Option<Arc<WorkerRuntime>>);
+/// The timer of a cooldown, empty once it has no more work. Dropped with its Tokio runtime, it ends
+/// the cooldown early: nobody else would.
+struct CooldownTimer(Option<(Arc<dyn Worker>, Arc<WorkerRuntime>)>);
 
 impl CooldownTimer {
     async fn run(mut self) {
@@ -933,14 +942,14 @@ impl CooldownTimer {
     }
 
     fn end(&mut self, cut: bool) -> Option<Duration> {
-        let rt = self.1.as_ref()?;
-        let _in_flight = rt.begin_routing_mutation();
-        let left = rt.end_transport_cooldown(cut);
+        let (worker, rt) = self.0.as_ref()?;
+        let mut left = None;
+        move_cooldown(rt, worker, || {
+            left = rt.end_transport_cooldown(cut);
+            left.is_none()
+        });
         if left.is_none() {
-            self.1 = None;
-            // A handle that was replaced meanwhile marks the state stale; the next read publishes it.
-            let basic = self.0.as_any().downcast_ref::<BasicWorker>();
-            basic.inspect(|basic| basic.notify_stall_changed());
+            self.0 = None;
         }
         left
     }

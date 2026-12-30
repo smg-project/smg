@@ -12,13 +12,13 @@ use crate::{
     health::{
         circuit_breaker::{CircuitBreakerConfig, CircuitState},
         liveness::{
-            now_ms, on_contact, on_contact_failed, on_probe_passed, on_request_transport_failure,
-            on_token_progress_at, sweep,
+            needs_recovery, now_ms, on_contact, on_contact_failed, on_probe_passed,
+            on_request_transport_failure, on_token_progress_at, sweep,
         },
     },
     runtime::{
         PoolRoutingSummary, PublishedRouting, WorkerReadinessObserver, WorkerRuntime,
-        AVAILABLE_CODE, STALE_BIT, SUMMARY_HOOK,
+        AVAILABLE_CODE, SUMMARY_HOOK,
     },
     test_support::{no_health_check, BasicWorkerBuilder},
     worker::WorkerStatus,
@@ -61,6 +61,12 @@ fn end(worker: &Arc<dyn Worker>) {
     assert_eq!(runtime(worker).end_transport_cooldown(true), None);
     let basic = worker.as_any().downcast_ref::<BasicWorker>();
     basic.expect("a basic worker").notify_stall_changed();
+}
+
+fn replaced(old: &Arc<dyn Worker>, new: Arc<dyn Worker>) -> Arc<dyn Worker> {
+    assert!(new.inherit_shared_state_from(old.as_ref()));
+    old.abort_background_tasks();
+    new
 }
 
 /// Lets `time` pass, and what is due then run.
@@ -158,26 +164,68 @@ async fn a_newer_failure_moves_the_end_also_as_the_timer_is_due() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn one_timer_serves_many_failures_and_the_engine_that_replaces_theirs() {
+async fn one_timer_serves_many_failures_and_an_engine_that_replaces_theirs_gets_its_own() {
     let timers = || Handle::current().metrics().num_alive_tasks();
     let old = ready("grpc://engine:1");
     for _ in 0..50 {
         fail(&old);
         advance(MOMENT).await;
     }
+    let same = replaced(&old, ready("grpc://engine:1"));
+    fail(&same);
     assert_eq!(timers(), 1);
-    let new = built("grpc://engine:1", RuntimeType::Vllm, 3);
-    assert!(new.inherit_shared_state_from(old.as_ref()));
-    old.abort_background_tasks();
+    let new = replaced(&same, built("grpc://engine:1", RuntimeType::Vllm, 3));
     assert_eq!(reads(&new), [true; 3]);
     pass(COOLDOWN / 2).await;
     fail(&new);
-    assert_eq!(timers(), 1);
+    assert_eq!(timers(), 2, "the first has nothing left to end");
     pass(COOLDOWN - MOMENT).await;
+    assert_eq!(timers(), 1);
     assert_eq!(reads(&new), [false; 3], "from its own failure on");
     pass(MOMENT).await;
     assert_eq!(reads(&new), [true; 3]);
     assert_eq!(timers(), 0);
+}
+
+/// Nothing reads the workers here: a routing read would publish the end that the timer left out.
+#[tokio::test(start_paused = true)]
+async fn the_end_of_a_cooldown_shows_whoever_replaced_its_worker() {
+    // The one that `current_state` looks for.
+    const URL: &str = "http://worker:8000";
+    const OUT: &str = "excluded/unreachable";
+    const IN: &str = "available/none";
+    let rekeyed = BasicWorkerBuilder::new(URL)
+        .connection_mode(ConnectionMode::Grpc)
+        .runtime_type(RuntimeType::Sglang)
+        .health_config(no_health_check())
+        .api_key("another key")
+        .build();
+    for (name, new, takes_over) in [
+        ("the same", ready(URL), true),
+        ("another breaker", built(URL, RuntimeType::Sglang, 5), true),
+        ("another key", Arc::new(rekeyed) as Arc<dyn Worker>, false),
+        ("another engine", built(URL, RuntimeType::Vllm, 3), false),
+    ] {
+        let recorder = PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let _recorded = metrics::set_default_local_recorder(&recorder);
+        let shown = || current_state(&handle.render());
+        let old = ready(URL);
+        fail(&old);
+        assert_eq!(shown(), OUT, "{name}");
+        let new = replaced(&old, new);
+        let meanwhile = if takes_over { OUT } else { IN };
+        assert_eq!(shown(), meanwhile, "{name}, replaced");
+        fail(&old);
+        pass(COOLDOWN - MOMENT).await;
+        assert_eq!(shown(), meanwhile, "{name}, a late failure of the old one");
+        pass(MOMENT).await;
+        assert_eq!(shown(), IN, "{name}, at the end");
+        fail(&new);
+        assert_eq!(shown(), OUT, "{name}, its own failure");
+        pass(COOLDOWN).await;
+        assert_eq!(shown(), IN, "{name}, at the end of its own");
+    }
 }
 
 #[tokio::test(start_paused = true)]
@@ -190,7 +238,7 @@ async fn the_timer_of_a_removed_worker_publishes_nothing_and_lets_go_of_it() {
     let removed = Arc::downgrade(&worker);
     drop(worker);
     pass(COOLDOWN).await;
-    assert_eq!(rt.published_state(), before | STALE_BIT);
+    assert_eq!(rt.published_state(), before);
     assert!(removed.upgrade().is_none());
 }
 
@@ -228,8 +276,13 @@ async fn only_the_timer_ends_a_cooldown_and_only_a_contact_the_veto_beside_it() 
     let worker = ready("grpc://engine:1");
     let rt = runtime(&worker);
     let unreachable = Some(StallReason::Unreachable);
-    type Heard = fn(&Arc<dyn Worker>);
-    let each: [Heard; 4] = [
+    fail(&worker);
+    assert!(
+        !needs_recovery(&worker),
+        "no load poll for a cooldown alone"
+    );
+    pass(COOLDOWN).await;
+    let each: [Change; 4] = [
         on_contact,
         on_probe_passed,
         |worker| on_token_progress_at(worker, now_ms()),
@@ -259,150 +312,158 @@ async fn only_the_timer_ends_a_cooldown_and_only_a_contact_the_veto_beside_it() 
     assert_eq!(reads(&worker), [true; 3]);
 }
 
-const BEFORE_STALL_READ: u8 = 18;
-const BEFORE_BREAKER_MOVE: u8 = 16;
-const AFTER_STATE_STORE: u8 = 9;
-
-/// Runs `f` with `change` in its middle: once, as `f` first passes `point`.
-fn raced<T>(point: u8, change: impl FnOnce() + 'static, f: impl FnOnce() -> T) -> T {
-    type Change = (u8, Box<dyn FnOnce()>);
-    std::thread_local! {
-        static MEANWHILE: RefCell<Option<Change>> = const { RefCell::new(None) };
-    }
-    struct Unhook;
-    impl Drop for Unhook {
-        fn drop(&mut self) {
-            SUMMARY_HOOK.set(None);
-        }
-    }
-    MEANWHILE.set(Some((point, Box::new(change))));
-    let _unhook = Unhook;
-    SUMMARY_HOOK.set(Some(|at| {
-        let due = MEANWHILE.with_borrow_mut(|change| change.take_if(|(point, _)| *point == at));
-        if let Some((_, change)) = due {
-            change();
-        }
-    }));
-    let answer = f();
-    assert!(MEANWHILE.take().is_none(), "nothing passed point {point}");
-    answer
-}
-
 type Change = fn(&Arc<dyn Worker>);
 
-/// Open, and due to go on trial at the next read that asks it.
-fn with_a_due_breaker() -> Arc<dyn Worker> {
-    let worker = BasicWorkerBuilder::new("grpc://engine:1")
-        .connection_mode(ConnectionMode::Grpc)
-        .health_config(no_health_check())
-        .circuit_breaker_config(CircuitBreakerConfig {
-            failure_threshold: 1,
-            timeout_duration: Duration::ZERO,
-            ..CircuitBreakerConfig::default()
-        })
-        .build();
-    worker.set_status(WorkerStatus::Ready);
-    worker.record_circuit_breaker_outcome(false);
-    Arc::new(worker)
-}
-
-/// A read asks one fact after the other, so an order of two changes within it can let in a worker
-/// that was out throughout, whichever veto it is (#14808). A cooldown adds no order of its own.
-#[tokio::test]
-async fn a_cooldown_that_begins_or_ends_within_a_read_answers_as_a_wedge_does() {
-    let cooldown: [Change; 2] = [fail, end];
-    let wedge: [Change; 2] = [
-        |worker| assert!(worker.set_stall(Some(StallReason::Wedged))),
-        |worker| assert!(worker.set_stall(None)),
-    ];
-    let others: [Change; 3] = [
-        |worker| worker.set_status(WorkerStatus::Draining),
-        |worker| worker.set_status(WorkerStatus::NotReady),
-        |worker| assert!(worker.set_overloaded(true)),
-    ];
-    for (name, read) in EACH {
-        for (place, other) in others.into_iter().enumerate() {
-            let [cooling, wedged] = [cooldown, wedge].map(|[begin, end]| {
-                let worker = ready("grpc://engine:1");
-                begin(&worker);
-                let raced_by = Arc::clone(&worker);
-                let change = move || [other, end].into_iter().for_each(|f| f(&raced_by));
-                raced(BEFORE_STALL_READ, change, || read(worker.as_ref()))
-            });
-            assert_eq!(cooling, wedged, "{name}, then {place}");
+/// Runs `read` with `change` in its middle: as it passes `point`, after `skipped` such passes. `None`
+/// when it passes there less often. A publish holds a lock that the change takes, so none counts.
+fn raced(
+    worker: &Arc<dyn Worker>,
+    (point, skipped): (u8, usize),
+    change: Change,
+    read: Read,
+) -> Option<bool> {
+    type Due = (Arc<dyn Worker>, u8, usize, Change);
+    std::thread_local! {
+        static DUE: RefCell<Option<Due>> = const { RefCell::new(None) };
+    }
+    fn step(at: u8) {
+        let due = DUE.with_borrow_mut(|due| {
+            let (worker, point, skipped, _) = due.as_mut()?;
+            if *point != at || runtime(worker).publishing() {
+                return None;
+            }
+            if *skipped > 0 {
+                *skipped -= 1;
+                return None;
+            }
+            due.take()
+        });
+        if let Some((worker, _, _, change)) = due {
+            change(&worker);
         }
     }
-    for (name, read) in [EACH[0], EACH[2]] {
-        let [cooling, wedged] = [cooldown, wedge].map(|[begin, _]| {
-            let worker = with_a_due_breaker();
-            let raced_by = Arc::clone(&worker);
-            let change = move || begin(&raced_by);
-            raced(BEFORE_BREAKER_MOVE, change, || read(worker.as_ref()))
-        });
-        assert_eq!(cooling, wedged, "{name}, as its breaker goes on trial");
-    }
+    DUE.set(Some((Arc::clone(worker), point, skipped, change)));
+    SUMMARY_HOOK.set(Some(step));
+    let admitted = read(worker.as_ref());
+    SUMMARY_HOOK.set(None);
+    DUE.take().is_none().then_some(admitted)
 }
 
-/// One load of one word sees the wedge, both, or the cooldown.
+/// Each worker here is out at every moment of the read, for a reason that changes in its middle.
 #[tokio::test]
-async fn a_wedge_that_ends_under_a_new_cooldown_lets_no_read_in() {
+async fn no_read_lets_in_a_worker_that_a_cooldown_and_another_veto_kept_out_throughout() {
+    const FACTS_READ: u8 = 18;
+    const BREAKER_DUE: u8 = 16;
     let lifted: Read = |w| w.routing_state().eligible_ignoring_overload();
-    for (name, read, overloaded) in [
-        ("is_available", EACH[0].1, false),
-        ("is_healthy_and_eligible", EACH[1].1, false),
-        ("routing_state", EACH[2].1, false),
-        ("overload lifted", lifted, true),
-    ] {
-        let worker = ready("grpc://engine:1");
-        worker.set_overloaded(overloaded);
-        worker.set_stall(Some(StallReason::Wedged));
-        let other = Arc::clone(&worker);
-        let change = move || {
-            fail(&other);
-            other.set_stall(None);
-        };
-        let admitted = raced(BEFORE_STALL_READ, change, || read(worker.as_ref()));
-        assert!(!admitted, "{name}");
+    // Its name, what keeps it out before, where it changes, how, and the read that does not ask.
+    let orders: [(&str, Change, u8, Change, &str); 6] = [
+        (
+            "cooling, then draining",
+            fail,
+            FACTS_READ,
+            |w| {
+                w.set_status(WorkerStatus::Draining);
+                end(w);
+            },
+            "",
+        ),
+        (
+            "cooling, then not ready",
+            fail,
+            FACTS_READ,
+            |w| {
+                w.set_status(WorkerStatus::NotReady);
+                end(w);
+            },
+            "",
+        ),
+        (
+            "cooling, then overloaded",
+            fail,
+            FACTS_READ,
+            |w| {
+                assert!(w.set_overloaded(true));
+                end(w);
+            },
+            "overload lifted",
+        ),
+        (
+            "wedged, then cooling",
+            |w| assert!(w.set_stall(Some(StallReason::Wedged))),
+            FACTS_READ,
+            |w| {
+                fail(w);
+                w.set_stall(None);
+            },
+            "",
+        ),
+        (
+            "overloaded, then cooling",
+            |w| assert!(w.set_overloaded(true)),
+            FACTS_READ,
+            |w| {
+                fail(w);
+                assert!(w.set_overloaded(false));
+            },
+            "overload lifted",
+        ),
+        (
+            "its breaker due for a trial, then cooling",
+            |w| w.record_circuit_breaker_outcome(false),
+            BREAKER_DUE,
+            fail,
+            "is_healthy_and_eligible",
+        ),
+    ];
+    let mut let_in = Vec::new();
+    for (order, out, point, change, not_for) in orders {
+        for (name, read) in EACH.into_iter().chain([("overload lifted", lifted)]) {
+            for skipped in (0..).take_while(|_| name != not_for) {
+                let worker: Arc<dyn Worker> = Arc::new(
+                    BasicWorkerBuilder::new("grpc://engine:1")
+                        .connection_mode(ConnectionMode::Grpc)
+                        .health_config(no_health_check())
+                        .circuit_breaker_config(CircuitBreakerConfig {
+                            failure_threshold: 1,
+                            timeout_duration: Duration::ZERO,
+                            ..CircuitBreakerConfig::default()
+                        })
+                        .build(),
+                );
+                worker.set_status(WorkerStatus::Ready);
+                out(&worker);
+                let Some(admitted) = raced(&worker, (point, skipped), change, read) else {
+                    assert!(skipped > 0, "{order}: {name} was not raced");
+                    break;
+                };
+                if admitted {
+                    let_in.push((order, name, skipped));
+                }
+            }
+        }
     }
+    assert!(let_in.is_empty(), "let in: {let_in:#?}");
 }
 
-#[tokio::test]
-async fn a_failure_ahead_of_the_end_of_another_veto_is_seen_by_the_same_routing_state() {
-    for lifted in [false, true] {
-        let worker = with_a_due_breaker();
-        worker.set_overloaded(lifted);
-        let other = Arc::clone(&worker);
-        let state = raced(
-            BEFORE_BREAKER_MOVE,
-            move || fail(&other),
-            || worker.routing_state(),
-        );
-        assert!(state.can_execute && state.stalled, "{state:?}");
-    }
-
-    let worker = ready("grpc://engine:1");
-    worker.set_overloaded(true);
-    let other = Arc::clone(&worker);
-    let change = move || {
-        fail(&other);
-        other.set_overloaded(false);
-    };
-    let state = raced(BEFORE_STALL_READ, change, || worker.routing_state());
-    assert!(state.stalled, "{state:?}");
-}
-
+/// The timer holds the lock from its look at the time to its publish.
 #[tokio::test(start_paused = true)]
-async fn a_failure_during_the_timers_publish_keeps_the_worker_out() {
+async fn a_failure_that_meets_the_end_of_a_cooldown_waits_and_starts_another() {
     let worker = ready("grpc://engine:1");
-    let _summary = PoolRoutingSummary::from_workers(std::slice::from_ref(&worker));
     fail(&worker);
-    // The failure moves the end and sets the bit behind the timer's look at the facts, and waits
-    // for its publish.
-    let failing = runtime(&worker);
-    let change = move || assert_eq!(failing.extend_transport_cooldown(), (true, true));
-    raced(AFTER_STATE_STORE, change, || end(&worker));
-    let basic = worker.as_any().downcast_ref::<BasicWorker>();
-    basic.expect("a basic worker").publish_state();
+    let rt = runtime(&worker);
+    let (failed, failure) = mpsc::channel();
+    let (tokio, other) = (Handle::current(), Arc::clone(&worker));
+    let timer = rt.liveness_lock();
+    thread::spawn(move || {
+        let _entered = tokio.enter();
+        fail(&other);
+        failed.send(())
+    });
+    let early = failure.recv_timeout(Duration::from_millis(100));
+    assert!(early.is_err(), "it did not wait");
+    end(&worker);
+    drop(timer);
+    assert_eq!(failure.recv_timeout(STUCK), Ok(()));
     assert_eq!(reads(&worker), [false; 3]);
     pass(COOLDOWN).await;
     assert_eq!(reads(&worker), [true; 3]);
@@ -422,9 +483,16 @@ async fn a_cooldown_leaves_a_wedge_the_breaker_and_the_status_as_they_were() {
     failing.record_circuit_breaker_outcome(false);
     failing.record_circuit_breaker_outcome(false);
     let all = [&wedged, &open, &draining, &overloaded, &failing];
+    let late = ready("grpc://wedged-late:1");
+    fail(&late);
+    late.set_stall(Some(StallReason::Wedged));
 
     let before = all.map(|worker| runtime(worker).published_state());
     all.into_iter().for_each(fail);
+    let unreachable = Some(StallReason::Unreachable);
+    assert!(all
+        .iter()
+        .all(|worker| worker.stall_reason() == unreachable));
     assert!(all.iter().all(|worker| worker.routing_state().stalled));
     assert!(all.iter().all(|worker| !worker.is_available()));
     assert!(!open.routing_state().can_execute);
@@ -436,6 +504,11 @@ async fn a_cooldown_leaves_a_wedge_the_breaker_and_the_status_as_they_were() {
     assert_eq!(all.map(|worker| runtime(worker).published_state()), before);
 
     assert_eq!(wedged.stall_reason(), Some(StallReason::Wedged));
+    assert_eq!(late.stall_reason(), Some(StallReason::Wedged));
+    assert_eq!(
+        runtime(&late).published_state(),
+        runtime(&wedged).published_state()
+    );
     assert_eq!(open.circuit_breaker_state(), CircuitState::Open);
     assert_eq!(draining.status(), WorkerStatus::Draining);
     assert!(overloaded.is_overloaded());
@@ -452,17 +525,13 @@ async fn a_replacement_keeps_the_cooldown_of_its_own_engine_alone() {
     let url = "grpc://engine:1";
     let old = ready(url);
     fail(&old);
-    let same = ready(url);
-    assert!(same.inherit_shared_state_from(old.as_ref()));
-    old.abort_background_tasks();
+    let same = replaced(&old, ready(url));
     assert_eq!(reads(&same), [false; 3]);
     pass(COOLDOWN).await;
     assert_eq!(reads(&same), [true; 3], "through the retired handle");
 
     fail(&same);
-    let other = built(url, RuntimeType::Vllm, 3);
-    assert!(other.inherit_shared_state_from(same.as_ref()));
-    same.abort_background_tasks();
+    let other = replaced(&same, built(url, RuntimeType::Vllm, 3));
     assert_eq!(reads(&other), [true; 3], "another engine answers there");
     fail(&same);
     assert_eq!(
@@ -515,7 +584,7 @@ fn a_fact_not_yet_published_already_ends_a_workers_eligibility() {
         |rt| rt.set_status(WorkerStatus::Draining),
         |rt| assert!(rt.set_overloaded(true)),
         |rt| assert!(rt.set_stall(Some(StallReason::Wedged))),
-        |rt| assert_eq!(rt.extend_transport_cooldown(), (true, true)),
+        |rt| assert!(rt.extend_transport_cooldown()),
     ];
     for (place, store) in facts.into_iter().enumerate() {
         let worker = ready("grpc://engine:1");
@@ -529,9 +598,7 @@ fn a_fact_not_yet_published_already_ends_a_workers_eligibility() {
 #[tokio::test(start_paused = true)]
 async fn a_failure_through_a_replaced_handle_of_the_same_engine_counts() {
     let old = ready("grpc://engine:1");
-    let new = ready("grpc://engine:1");
-    assert!(new.inherit_shared_state_from(old.as_ref()));
-    old.abort_background_tasks();
+    let new = replaced(&old, ready("grpc://engine:1"));
     fail(&old);
     assert_eq!(reads(&new), [false; 3]);
     pass(COOLDOWN).await;
@@ -545,9 +612,7 @@ async fn a_failure_on_a_connection_the_replacement_did_not_take_over_does_not_co
         .connection_mode(ConnectionMode::Grpc)
         .runtime_type(RuntimeType::Sglang)
         .health_config(no_health_check());
-    let rekeyed: Arc<dyn Worker> = Arc::new(builder.api_key("another key").build());
-    assert!(rekeyed.inherit_shared_state_from(old.as_ref()));
-    old.abort_background_tasks();
+    let rekeyed = replaced(&old, Arc::new(builder.api_key("another key").build()));
     fail(&old);
     assert_eq!(reads(&rekeyed), [true; 3]);
     fail(&rekeyed);
