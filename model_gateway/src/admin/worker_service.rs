@@ -40,6 +40,7 @@ use crate::{
     },
     workflow::{
         job_queue::{add_worker_in_flight, cancel_registration},
+        steps::local::workers_owned_by_id,
         Job, JobQueue, WorkerRegistrationMode,
     },
 };
@@ -778,7 +779,7 @@ impl WorkerService {
         let url = existing.url().to_string();
         let shown_url = existing.redacted_url();
         validate_spec(&config)?;
-        self.check_key_for(&url, Some(&existing), config.api_key.as_deref())?;
+        self.check_key_for(&url, &worker_id, config.api_key.as_deref())?;
         Self::require_provider_router(&config)?;
 
         if existing.is_dp_aware() {
@@ -881,7 +882,10 @@ impl WorkerService {
             let worker_url = worker.url().to_string();
             let mut worker_info = worker_to_info(&worker);
             worker_info.id = worker_id.as_str().to_string();
-            if let Some(status) = job_queue.get_status(&worker_url) {
+            let url_s = job_queue
+                .get_status(&worker_url)
+                .filter(|s| s.job_type != "UpdateWorker");
+            if let Some(status) = job_queue.get_status(worker_id.as_str()).or(url_s) {
                 worker_info.job_status = Some(status);
             }
             return Ok(GetWorkerResponse(worker_info));
@@ -901,7 +905,7 @@ impl WorkerService {
             if !own && job_queue.has_registration_in_flight(worker_url) {
                 return Some(JobStatus::pending(Job::REGISTRATION_TYPE, worker_url));
             }
-            status
+            status.filter(|status| status.job_type != "UpdateWorker")
         });
         let failed = || {
             job_queue
@@ -919,13 +923,14 @@ impl WorkerService {
         // The read of the group's id answers with the least ready rank, so a client polling it
         // reads healthy once every rank is.
         let group = url.and_then(|url| {
-            find_workers_by_url(&self.worker_registry, &url)
+            workers_owned_by_id(&self.worker_registry, &worker_id, &url)
                 .iter()
                 .map(worker_to_info)
                 .min_by_key(|rank| rank.is_healthy)
         });
         if let Some(mut worker_info) = group {
             worker_info.id = worker_id.as_str().to_string();
+            worker_info.job_status = job_queue.get_status(worker_id.as_str());
             return Ok(GetWorkerResponse(worker_info));
         }
 
@@ -1009,20 +1014,19 @@ impl WorkerService {
     fn check_key_for(
         &self,
         url: &str,
-        worker: Option<&Arc<dyn Worker>>,
+        id: &WorkerId,
         key: Option<&str>,
     ) -> Result<(), WorkerServiceError> {
         let Some(key) = key else {
             return Ok(());
         };
         check_worker_key(url, None, !key.is_empty())
-            .and_then(|()| match worker {
-                Some(worker) => BasicWorkerBuilder::check_replacement_key(worker.as_ref(), key),
-                None => find_workers_by_url(&self.worker_registry, url)
+            .and_then(|()| {
+                workers_owned_by_id(&self.worker_registry, id, url)
                     .iter()
                     .try_for_each(|worker| {
                         BasicWorkerBuilder::check_replacement_key(worker.as_ref(), key)
-                    }),
+                    })
             })
             .map_err(|why| bad_request(why.to_owned()))
     }
@@ -1041,14 +1045,9 @@ impl WorkerService {
             .ok_or_else(|| WorkerServiceError::NotFound {
                 worker_id: worker_id_raw.to_string(),
             })?;
-        let worker = self.worker_registry.get(&worker_id);
-        if worker.is_none()
-            && self
-                .worker_registry
-                .get_id_by_url_or_reservation(&url)
-                .as_ref()
-                != Some(&worker_id)
-        {
+        let reg = &self.worker_registry;
+        let worker = reg.get(&worker_id);
+        if worker.is_none() && reg.get_id_by_url_or_reservation(&url).as_ref() != Some(&worker_id) {
             return Err(WorkerServiceError::NotFound {
                 worker_id: worker_id_raw.to_string(),
             });
@@ -1062,7 +1061,7 @@ impl WorkerService {
         update
             .check_grpc_key(&url)
             .map_err(|why| bad_request(why.to_owned()))?;
-        self.check_key_for(&url, worker.as_ref(), update.api_key.as_deref())?;
+        self.check_key_for(&url, &worker_id, update.api_key.as_deref())?;
         if let (Some(labels), Some(worker)) = (&update.labels, &worker) {
             validate_merged_labels(&worker.metadata().spec.labels, labels)?;
         }

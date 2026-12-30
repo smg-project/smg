@@ -488,25 +488,68 @@ async fn a_patch_of_a_completed_data_parallel_group_by_its_post_id_reaches_every
     }
 }
 
-#[tokio::test]
-async fn a_stale_patch_does_not_mutate_a_replacement_worker_at_the_same_url() {
-    use std::time::Duration;
+use smg_worker::jobs::queue::JobOutcomeError;
 
+fn assert_stale_patch_failed(outcome: Result<String, JobOutcomeError>, label: &str) {
+    match outcome {
+        Err(JobOutcomeError::Failed(msg)) => assert!(
+            msg.contains("replaced or removed since this update was queued"),
+            "{label}: {msg}"
+        ),
+        other => panic!("{label}: expected stale-target Failed error, got {other:?}"),
+    }
+}
+
+struct PatchHarness {
+    registry: Arc<WorkerRegistry>,
+    rec_ctx: Arc<AppContext>,
+    live_ctx: Arc<AppContext>,
+    live: Arc<JobQueue>,
+    next: Box<dyn FnMut() -> Option<Job>>,
+}
+
+fn patch_test_harness() -> PatchHarness {
     use crate::workflow::WorkflowEngines;
 
     let registry = Arc::new(WorkerRegistry::new());
     let router_config = RouterConfig::default();
-    let context = app_context_for_tests(router_config.clone(), Arc::clone(&registry));
-    context
+    let rec_ctx = app_context_for_tests(router_config.clone(), Arc::clone(&registry));
+    let (recording, next) = QueueTest::recording(&rec_ctx);
+    rec_ctx
+        .worker_job_queue
+        .set(recording)
+        .expect("recording queue set once");
+
+    let live_ctx = app_context_for_tests(router_config.clone(), Arc::clone(&registry));
+    live_ctx
         .workflow_engines
         .set(WorkflowEngines::new(&router_config))
         .expect("engines set once");
-    let (recording, mut next) = QueueTest::recording(&context);
-    context
+    let live = JobQueue::new(JobQueueConfig::default(), Arc::downgrade(&live_ctx));
+    live_ctx
         .worker_job_queue
-        .set(recording)
-        .expect("queue set once");
-    let live = JobQueue::new(JobQueueConfig::default(), Arc::downgrade(&context));
+        .set(Arc::clone(&live))
+        .expect("live queue set once");
+    PatchHarness {
+        registry,
+        rec_ctx,
+        live_ctx,
+        live,
+        next: Box::new(next),
+    }
+}
+
+#[tokio::test]
+async fn a_stale_patch_does_not_mutate_a_replacement_worker_at_the_same_url() {
+    use std::time::Duration;
+
+    let PatchHarness {
+        registry,
+        rec_ctx,
+        live_ctx,
+        live,
+        mut next,
+    } = patch_test_harness();
 
     let url = "http://10.0.0.8:8000";
     let worker_a = BasicWorkerBuilder::new(url)
@@ -519,7 +562,7 @@ async fn a_stale_patch_does_not_mutate_a_replacement_worker_at_the_same_url() {
     let patch: WorkerUpdateRequest =
         serde_json::from_value(json!({"priority": 9, "labels": {"owner": "stale"}}))
             .expect("patch");
-    context
+    rec_ctx
         .worker_service
         .update_worker(id_a.as_str(), patch)
         .await
@@ -535,11 +578,9 @@ async fn a_stale_patch_does_not_mutate_a_replacement_worker_at_the_same_url() {
         .build();
     let id_b = registry.register(Arc::new(worker_b)).expect("register B");
 
-    assert!(
-        live.submit_and_wait(job, Duration::from_secs(10))
-            .await
-            .is_err(),
-        "stale PATCH(A) must not succeed against replacement B"
+    assert_stale_patch_failed(
+        live.submit_and_wait(job, Duration::from_secs(10)).await,
+        "stale PATCH(A) against replacement B",
     );
     let held_b = registry.get(&id_b).expect("B still registered");
     assert_eq!(held_b.priority(), 2);
@@ -552,6 +593,18 @@ async fn a_stale_patch_does_not_mutate_a_replacement_worker_at_the_same_url() {
             .map(String::as_str),
         Some("b")
     );
+    assert!(live.get_status(url).is_none());
+    assert!(live.get_status(id_a.as_str()).is_some());
+    let read_b = live_ctx
+        .worker_service
+        .get_worker(id_b.as_str())
+        .expect("GET replacement B")
+        .0;
+    assert!(read_b.job_status.is_none());
+    assert!(matches!(
+        live_ctx.worker_service.get_worker(id_a.as_str()),
+        Err(WorkerServiceError::NotFound { .. })
+    ));
 
     let dp_url = "http://10.0.0.9:8000";
     let group_p = registry.reserve_id_for_url(dp_url);
@@ -568,7 +621,7 @@ async fn a_stale_patch_does_not_mutate_a_replacement_worker_at_the_same_url() {
         .collect();
     let dp_patch: WorkerUpdateRequest =
         serde_json::from_value(json!({"labels": {"group": "stale"}})).expect("patch");
-    context
+    rec_ctx
         .worker_service
         .update_worker(group_p.as_str(), dp_patch)
         .await
@@ -579,7 +632,7 @@ async fn a_stale_patch_does_not_mutate_a_replacement_worker_at_the_same_url() {
         registry.remove(&rank_id).expect("remove P rank");
     }
     registry.release_reservation_if_id(dp_url, &group_p);
-    let _group_q = registry.reserve_id_for_url(dp_url);
+    let group_q = registry.reserve_id_for_url(dp_url);
     let q_ranks: Vec<_> = (0..2)
         .map(|rank| {
             let w = BasicWorkerBuilder::new(dp_url)
@@ -592,19 +645,105 @@ async fn a_stale_patch_does_not_mutate_a_replacement_worker_at_the_same_url() {
         })
         .collect();
 
-    assert!(
-        live.submit_and_wait(dp_job, Duration::from_secs(10))
-            .await
-            .is_err(),
-        "stale DP group PATCH(P) must not succeed against replacement group Q"
+    assert_stale_patch_failed(
+        live.submit_and_wait(dp_job, Duration::from_secs(10)).await,
+        "stale DP PATCH(P) against replacement Q",
     );
-    for rank_id in q_ranks {
-        let held = registry.get(&rank_id).expect("Q rank registered");
+    for rank_id in &q_ranks {
+        let held = registry.get(rank_id).expect("Q rank registered");
         assert_eq!(
             held.metadata().spec.labels.get("group").map(String::as_str),
             Some("q")
         );
     }
+    assert!(live.get_status(dp_url).is_none());
+    let read_q = live_ctx
+        .worker_service
+        .get_worker(group_q.as_str())
+        .expect("GET replacement group Q")
+        .0;
+    assert!(read_q.job_status.is_none());
+    assert!(matches!(
+        live_ctx.worker_service.get_worker(group_p.as_str()),
+        Err(WorkerServiceError::NotFound { .. })
+    ));
+
+    // Removing P2's ranks individually leaves P2's base reservation intact; a new group Q2
+    // registered with a trailing slash shares the normalized endpoint with its own reservation.
+    let p2_url = "http://10.0.0.10:8000";
+    let q2_url = "http://10.0.0.10:8000/";
+    let group_p2 = registry.reserve_id_for_url(p2_url);
+    let p2_ranks: Vec<_> = (0..2)
+        .map(|rank| {
+            let w = BasicWorkerBuilder::new(p2_url)
+                .worker_type(WorkerType::Regular)
+                .model(ModelCard::new("served"))
+                .dp_config(rank, 2)
+                .label("group", "p2")
+                .build();
+            registry.register(Arc::new(w)).expect("register P2 rank")
+        })
+        .collect();
+    let p2_patch: WorkerUpdateRequest =
+        serde_json::from_value(json!({"labels": {"group": "stale-p2"}})).expect("patch");
+    rec_ctx
+        .worker_service
+        .update_worker(group_p2.as_str(), p2_patch)
+        .await
+        .expect("queued");
+    let p2_job = next().expect("recorded P2 job");
+
+    // Partial group: removing one rank still lets a live PATCH update the remaining rank.
+    registry.remove(&p2_ranks[0]).expect("remove P2 rank 0");
+    let partial_patch: WorkerUpdateRequest =
+        serde_json::from_value(json!({"priority": 4})).expect("patch");
+    rec_ctx
+        .worker_service
+        .update_worker(group_p2.as_str(), partial_patch)
+        .await
+        .expect("queued");
+    live.submit_and_wait(next().expect("partial job"), Duration::from_secs(10))
+        .await
+        .expect("partial DP group PATCH updates remaining rank");
+    assert_eq!(registry.get(&p2_ranks[1]).expect("rank 1").priority(), 4);
+
+    // Removing the last rank leaves P2's base reservation standing while Q2 registers at q2_url.
+    registry.remove(&p2_ranks[1]).expect("remove P2 rank 1");
+    let group_q2 = registry.reserve_id_for_url(q2_url);
+    let q2_ranks: Vec<_> = (0..2)
+        .map(|rank| {
+            let w = BasicWorkerBuilder::new(q2_url)
+                .worker_type(WorkerType::Regular)
+                .model(ModelCard::new("served"))
+                .dp_config(rank, 2)
+                .label("group", "q2")
+                .build();
+            registry.register(Arc::new(w)).expect("register Q2 rank")
+        })
+        .collect();
+
+    assert_stale_patch_failed(
+        live.submit_and_wait(p2_job, Duration::from_secs(10)).await,
+        "stale DP PATCH(P2) against trailing-slash Q2",
+    );
+    for rank_id in &q2_ranks {
+        let held = registry.get(rank_id).expect("Q2 rank");
+        assert_eq!(
+            held.metadata().spec.labels.get("group").map(String::as_str),
+            Some("q2")
+        );
+    }
+    assert!(live_ctx
+        .worker_service
+        .get_worker(group_q2.as_str())
+        .expect("GET Q2")
+        .0
+        .job_status
+        .is_none());
+    assert!(matches!(
+        live_ctx.worker_service.get_worker(group_p2.as_str()),
+        Err(WorkerServiceError::NotFound { .. })
+    ));
 }
 
 #[tokio::test]
@@ -613,21 +752,13 @@ async fn a_stale_patch_does_not_mutate_a_replacement_zmq_rank_group() {
 
     use smg_worker::test_support::connected_zmq_group;
 
-    use crate::workflow::WorkflowEngines;
-
-    let registry = Arc::new(WorkerRegistry::new());
-    let router_config = RouterConfig::default();
-    let context = app_context_for_tests(router_config.clone(), Arc::clone(&registry));
-    context
-        .workflow_engines
-        .set(WorkflowEngines::new(&router_config))
-        .expect("engines set once");
-    let (recording, mut next) = QueueTest::recording(&context);
-    context
-        .worker_job_queue
-        .set(recording)
-        .expect("queue set once");
-    let live = JobQueue::new(JobQueueConfig::default(), Arc::downgrade(&context));
+    let PatchHarness {
+        registry,
+        rec_ctx,
+        live_ctx,
+        live,
+        mut next,
+    } = patch_test_harness();
 
     let url = "ipc:///tmp/stale-patch-zmq-group";
     let source_p = connected_zmq_group(url, 2);
@@ -641,7 +772,7 @@ async fn a_stale_patch_does_not_mutate_a_replacement_zmq_rank_group() {
 
     let live_patch: WorkerUpdateRequest =
         serde_json::from_value(json!({"priority": 3})).expect("patch");
-    context
+    rec_ctx
         .worker_service
         .update_worker(id_p.as_str(), live_patch)
         .await
@@ -655,7 +786,7 @@ async fn a_stale_patch_does_not_mutate_a_replacement_zmq_rank_group() {
 
     let stale_patch: WorkerUpdateRequest =
         serde_json::from_value(json!({"priority": 9})).expect("patch");
-    context
+    rec_ctx
         .worker_service
         .update_worker(id_p.as_str(), stale_patch)
         .await
@@ -675,15 +806,112 @@ async fn a_stale_patch_does_not_mutate_a_replacement_zmq_rank_group() {
         .expand_connected_zmq_ranks(&id_q, source_q.revision(), &source_q)
         .expect("expand Q");
 
-    assert!(
+    assert_stale_patch_failed(
         live.submit_and_wait(stale_job, Duration::from_secs(10))
-            .await
-            .is_err(),
-        "stale ZMQ PATCH(P) must not succeed against replacement group Q"
+            .await,
+        "stale ZMQ PATCH(P) against replacement Q",
     );
     for (rank_id, _) in &q_ranks {
         assert_ne!(registry.get(rank_id).expect("Q rank").priority(), 9);
     }
+    assert!(live.get_status(url).is_none());
+    assert!(live_ctx
+        .worker_service
+        .get_worker(id_q.as_str())
+        .expect("GET replacement ZMQ group Q")
+        .0
+        .job_status
+        .is_none());
+    assert!(matches!(
+        live_ctx.worker_service.get_worker(id_p.as_str()),
+        Err(WorkerServiceError::NotFound { .. })
+    ));
+}
+
+#[tokio::test]
+async fn a_live_patch_by_id_updates_only_its_own_worker_despite_coexisting_registrations() {
+    use std::time::Duration;
+
+    let PatchHarness {
+        registry,
+        rec_ctx,
+        live_ctx,
+        live,
+        mut next,
+    } = patch_test_harness();
+
+    let base_url = "http://10.0.0.11:8000";
+    let plain_a = BasicWorkerBuilder::new(base_url)
+        .worker_type(WorkerType::Regular)
+        .model(ModelCard::new("served"))
+        .priority(1)
+        .label("who", "plain")
+        .build();
+    let id_a = registry.register(Arc::new(plain_a)).expect("register A");
+    let mesh_rank = BasicWorkerBuilder::new(base_url)
+        .worker_type(WorkerType::Regular)
+        .model(ModelCard::new("served"))
+        .dp_config(0, 2)
+        .priority(5)
+        .label("who", "mesh-rank")
+        .build();
+    let id_r0 = registry.register(Arc::new(mesh_rank)).expect("register R0");
+
+    let patch_a: WorkerUpdateRequest =
+        serde_json::from_value(json!({"priority": 7})).expect("patch");
+    rec_ctx
+        .worker_service
+        .update_worker(id_a.as_str(), patch_a)
+        .await
+        .expect("queued");
+    live.submit_and_wait(next().expect("job A"), Duration::from_secs(10))
+        .await
+        .expect("PATCH(A) succeeds despite coexisting rank");
+    assert_eq!(registry.get(&id_a).expect("A").priority(), 7);
+    assert_eq!(registry.get(&id_r0).expect("R0 untouched").priority(), 5);
+
+    let patch_r0: WorkerUpdateRequest =
+        serde_json::from_value(json!({"priority": 8})).expect("patch");
+    rec_ctx
+        .worker_service
+        .update_worker(id_r0.as_str(), patch_r0)
+        .await
+        .expect("queued");
+    live.submit_and_wait(next().expect("job R0"), Duration::from_secs(10))
+        .await
+        .expect("PATCH(R0) updates only R0");
+    assert_eq!(registry.get(&id_r0).expect("R0").priority(), 8);
+    assert_eq!(registry.get(&id_a).expect("A untouched").priority(), 7);
+
+    let stale_r0_patch: WorkerUpdateRequest =
+        serde_json::from_value(json!({"priority": 9})).expect("patch");
+    rec_ctx
+        .worker_service
+        .update_worker(id_r0.as_str(), stale_r0_patch)
+        .await
+        .expect("queued");
+    let stale_r0 = next().expect("stale R0 job");
+    registry.remove(&id_r0).expect("remove R0");
+    let repl_r0 = BasicWorkerBuilder::new(base_url)
+        .worker_type(WorkerType::Regular)
+        .model(ModelCard::new("served"))
+        .dp_config(0, 2)
+        .priority(2)
+        .build();
+    let id_r0_prime = registry.register(Arc::new(repl_r0)).expect("register R0'");
+    assert_stale_patch_failed(
+        live.submit_and_wait(stale_r0, Duration::from_secs(10))
+            .await,
+        "stale PATCH(R0) against replacement R0'",
+    );
+    assert_eq!(registry.get(&id_r0_prime).expect("R0'").priority(), 2);
+    assert!(live_ctx
+        .worker_service
+        .get_worker(id_r0_prime.as_str())
+        .expect("GET R0'")
+        .0
+        .job_status
+        .is_none());
 }
 
 #[tokio::test]

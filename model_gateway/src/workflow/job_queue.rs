@@ -164,6 +164,13 @@ impl QueueJob for Job {
         self.worker_url()
     }
 
+    fn status_key(&self) -> Option<&str> {
+        match self {
+            Self::UpdateWorker { worker_id, .. } => worker_id.as_deref(),
+            _ => None,
+        }
+    }
+
     fn shown_key(job_type: &str, key: &str) -> String {
         Self::shown_worker(job_type, key)
     }
