@@ -183,7 +183,7 @@ Pass `--spec-file` on every start.
 - A shard of `--decide-shards` answers `Busy` (`queue_depth`) when its 1,024-job queue is full, or when backlog reaches half the request's remaining budget at measured decision time.
   The gateway then decides the request, or holds it and asks again.
 
-- Past 128 jobs in the shard that half is at most 2.5 ms, and a request that repeats an unanswered ask (`again`) is refused only by a full queue.
+- Past 128 jobs in the shard that half is at most 2.5 ms, and a live request that repeats an unanswered ask (`again`) is refused only by a full queue.
 
 - `RUST_LOG` can set the log filter.
 
@@ -933,7 +933,7 @@ It builds the protocol and the clients, and no part of the controller.
 - An ask takes one credit and waits for its own answer inside its budget.
   With no credit left an ask does not wait for one: it is refused at once.
 
-- An ask the link sends again says so (`DecideRequest.again`), once, where a session's end left its id with no answer read.
+- A live ask the link sends again says so (`DecideRequest.again`), once, where a session's end left its id with no answer read.
   The controller then ends what the unread answer issued, unless it answers the ask busy before it decides it.
 
 - `Link::veto` says the host's veto of a kind on a worker for a length, about 71 minutes at most.
@@ -1173,6 +1173,8 @@ The call takes no principal.
 
 - Pairing `mirror` with another phase, `decode_later`, `decode_of`, `encode`, `named_profile` or `ticket` is out of range, and `again` on a mirror ask reaches no live lease.
   The controller still refuses `shadow` in its policy spec and declines a valid `mirror` ask under `binding` without touching live counters.
+
+- `Link` adds `again` to no mirror ask: a session's end keeps no mirror ask's id, and a live ask sent again under the same id still says it.
 
 **A request's end.**
 A `Completed` frame on `Session` ends the side of the lease it names.

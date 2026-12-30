@@ -511,7 +511,7 @@ Two rules keep one lease standing for one request.
   No gateway could use them.
 
 - **A request asked again.**
-  A gateway whose stream ended sends each unanswered request again and marks it `again` (`DecideRequest.again` in [`contracts`](../contracts)).
+  A gateway whose stream ended sends each unanswered live request again and marks it `again` (`DecideRequest.again` in [`contracts`](../contracts)).
   The controller ends the lease of the earlier ask at once, where it still waits for a dispatch, and decides the request anew.
 
 What a gateway must hold to:
