@@ -114,6 +114,7 @@ pub(crate) fn output_counts(name: &str) -> Arc<OutputCounts> {
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .entry(name.to_string())
+        .and_modify(|counts| *counts = Arc::default())
         .or_default()
         .clone()
 }
@@ -12996,7 +12997,8 @@ mod tests {
             }
         }
         let req_id = parked_req.expect("delayed fault must land after a park within 8 waves");
-        let (parks_before, wakes_before, wave_before) = output_counts("zmq:4770").waves();
+        let (parks_before, wakes_before, wave_before) =
+            rank_output_counts("zmq:4770").expect("counts").waves();
         assert!(parks_before >= 1, "rank 0 must have parked before stop");
         assert_eq!(
             parks_before, wakes_before,
@@ -13024,9 +13026,44 @@ mod tests {
             res.expect("clean stop");
         }
         assert_eq!(
-            output_counts("zmq:4770").waves(),
+            rank_output_counts("zmq:4770").expect("counts").waves(),
             (parks_before, wakes_before + 1, wave_before),
             "self-armed drain step counts as one wake and exits after pushing the last queued batch"
         );
+
+        // A second cohort reusing the exact same rank indices starts with fresh counters and
+        // returns to rest (parks == wakes) after serving a prompt.
+        let dir2 = tempfile::tempdir().expect("tempdir2");
+        let ep2 = |name: &str| format!("ipc://{}", dir2.path().join(name).display());
+        let (hs2, in2, out2) = (ep2("hs.sock"), ep2("in.sock"), ep2("out.sock"));
+        let mut cfg2 = linear_cfg(false, 0.0);
+        cfg2.zmq_count = 2;
+        cfg2.zmq_start_index = 4_770;
+        cfg2.zmq_step_ms = 5;
+        cfg2.zmq_lockstep = true;
+        let (stop2, stop2_rx) = watch::channel(false);
+        let mut workers2 = JoinSet::new();
+        for rank in cohort_until(&Arc::new(cfg2), &hs2, || {
+            let mut rx = stop2_rx.clone();
+            async move {
+                let _ = rx.wait_for(|done| *done).await;
+            }
+        }) {
+            workers2.spawn(rank);
+        }
+        let transport2 = connect_handshake(&hs2, 2, &in2, &out2, Duration::from_secs(10))
+            .await
+            .expect("second cohort handshake");
+        let client2 = EngineCoreClient::new(transport2);
+        assert_eq!(prompt(&client2, "reused-index", 4_770).await, 4);
+        for name in ["zmq:4770", "zmq:4771"] {
+            let (parks, wakes, _) = at_rest(name, 1).await;
+            assert_eq!(parks, wakes, "{name} must reach rest with fresh counters");
+        }
+        drop(client2);
+        let _ = stop2.send(true);
+        while let Some(res) = within(workers2.join_next(), "drain second cohort").await {
+            res.expect("clean stop of second cohort");
+        }
     }
 }
