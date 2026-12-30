@@ -2813,7 +2813,11 @@ To keep it from such a worker, register the worker by `POST /workers` with a key
   Each is counted.
 
 - gRPC requests, realtime sessions and audio uploads get none, and are not counted yet.
-  Nor is a body over `--max-buffered-request-bytes`, which the gateway passes on unread.
+  Bodies that the gateway can forward unread also skip shadowing above `--max-buffered-request-bytes`.
+  The gateway reads plain and gzip Chat JSON to validate the thinking budget before forwarding it.
+  Each such upload can use up to `--max-payload-size` bytes of body storage.
+  Multiply that size by the number of concurrent uploads and allow extra memory for parsing and serialization.
+  Set a positive `--max-concurrent-requests` to limit concurrency.
 
 - Under a `shadow` the gateway reads every smaller body whole before it sends it, also where no retries are configured.
   `smg_router_request_body_path_total` counts both kinds of body as it does under retries: `retryable` and `retry_forfeited`.
