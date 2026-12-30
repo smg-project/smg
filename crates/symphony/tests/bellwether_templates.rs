@@ -1594,7 +1594,7 @@ const ONE_BLOCK_OF: &[(&str, &str, [&str; 3])] = &[
 ];
 
 #[test]
-fn a_required_tag_of_a_table_that_says_its_text_between_calls_takes_words_after_the_calls_and_no_call_after_them(
+fn a_required_tag_of_a_table_that_says_its_text_between_calls_takes_words_after_closed_calls_only_and_no_call_after_them(
 ) {
     let tools: [Tool; 1] = [serde_json::from_value(json!({
         "type": "function",
@@ -1637,6 +1637,7 @@ fn a_required_tag_of_a_table_that_says_its_text_between_calls_takes_words_after_
             )
             .unwrap_or_else(|| panic!("{name}: no tag"));
         let one_call_per_block = open.is_empty();
+        let takes_words = one_call_per_block && name != "mistral_v13";
         let apart = if one_call_per_block { between } else { "" };
         let one = format!("{open}{call}{close}");
         let closed_first = !one_call_per_block
@@ -1660,7 +1661,7 @@ fn a_required_tag_of_a_table_that_says_its_text_between_calls_takes_words_after_
             (format!("{one}{apart}{one}"), true, "two tags"),
             (
                 format!("{one}{apart}Done."),
-                one_call_per_block,
+                takes_words,
                 "words after the calls",
             ),
             (

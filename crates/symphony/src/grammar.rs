@@ -605,9 +605,9 @@ impl Count<'_> {
         tags: Vec<Tag>,
         may_end_in_words: bool,
     ) -> Grammar {
-        // Several required calls in a table that says what its template writes between calls:
-        // one-call-a-block tables may end in words that hold no trigger; one-block tables stay
-        // closed to words after the block.
+        // Closed one-call-a-block tables may end in trigger-free words (curbing repeat loops);
+        // one-block tables (where trailing text held made-up results, no loops) and markerless
+        // `mistral_v13` (which flags text after `}` malformed) stay closed.
         if let (true, false, Some(between)) = (self.at_least_one, self.one, self.between) {
             let calls = if between.is_empty() {
                 self.separated(tags)
@@ -2945,19 +2945,16 @@ mod tests {
         };
         assert_eq!(
             payload,
-            value!({"format": {"type": "sequence", "elements": [
-                {
-                    "type": "tags_with_separator",
-                    "tags": [
-                        per_tool("get_weather", &schema),
-                        per_tool("lookup", &schema),
-                        per_tool("ping", &value!({})),
-                    ],
-                    "separator": "",
-                    "at_least_one": true,
-                },
-                {"type": "optional", "content": {"type": "any_text", "excludes": ["[TOOL_CALLS]"]}},
-            ]}})
+            value!({"format": {
+                "type": "tags_with_separator",
+                "tags": [
+                    per_tool("get_weather", &schema),
+                    per_tool("lookup", &schema),
+                    per_tool("ping", &value!({})),
+                ],
+                "separator": "",
+                "at_least_one": true,
+            }})
         );
         let open = formats::mistral_v13()
             .grammar(&tools, true, true)

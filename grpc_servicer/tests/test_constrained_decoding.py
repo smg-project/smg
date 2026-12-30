@@ -209,12 +209,22 @@ def test_structural_tag_vocabulary_applies_to_the_backends_that_run_xgrammar():
     # backend the launcher could not resolve (the engines default to xgrammar
     # where one runs); another backend has a vocabulary of its own, and
     # `none` enforces nothing: nothing is said for them.
-    for backend in ("xgrammar", " XGrammar ", "auto", ""):
+    for backend in ("xgrammar", " XGrammar ", "xgrammar:disable-any-whitespace", "auto", ""):
         assert cd.structural_tag_vocabulary(backend, "0.1.32") == "older", backend
+        assert cd.structural_tag_vocabulary(backend, "0.1.33") == "older", backend
+        assert cd.structural_tag_vocabulary(backend, "0.1.34") == "", backend
         current = "xgrammar-0.2.7" if backend else ""
         assert cd.structural_tag_vocabulary(backend, "0.2.7") == current, backend
-    for backend in ("none", "llguidance", "guidance", "outlines", "lm-format-enforcer"):
+    for backend in (
+        "none",
+        "llguidance",
+        "guidance",
+        "guidance:disable-any-whitespace",
+        "outlines",
+        "lm-format-enforcer",
+    ):
         assert cd.structural_tag_vocabulary(backend, "0.1.32") == "", backend
+        assert cd.structural_tag_vocabulary(backend, "0.1.33") == "", backend
 
 
 def test_structural_tag_vocabulary_reads_the_installed_xgrammar_from_its_metadata(monkeypatch):

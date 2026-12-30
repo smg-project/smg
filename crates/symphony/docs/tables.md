@@ -36,7 +36,7 @@ things are Qwen3's own:
 - Between two calls the Qwen3 and Qwen 3.5 templates write one newline
   (`</tool_call>\n<tool_call>`), which the table's layout carries too (`between_calls`): the tag
   of a required turn that may hold several calls takes the calls, that newline after each once,
-  twice or not at all, and no other text (`grammar`). A group's `after` does not replace it. The
+  twice or not at all, and then optional words holding no call opener (`grammar`). A group's `after` does not replace it. The
   NVIDIA Nemotron 3 groups' templates write the same one newline; the LFM3 templates and d1-2B's
   write two (`</tool_call>\n\n<tool_call>`), and Step 3.5 Flash's and Step 5 Preview's write
   nothing (`</tool_call><tool_call>`): the tag takes both, since the newline may stand twice or
@@ -1095,7 +1095,7 @@ newlines around the thought and before the calls reach the reasoning and content
 
 A forced call's structural tag is each call as a tag its opener triggers, the parameter tags with
 nothing between them (`grammar`); where several calls are required, the calls repeat with the
-newline between them, which the table's layout says, and no other text. The table carries its template's two newlines after the thought's
+newline between them, which the table's layout says, and optional words holding no call opener may follow. The table carries its template's two newlines after the thought's
 close (`</think>\n\n` before the content or the first call) as its thought layout, so a forced call
 written where the close left the engine begins with them and not with `<function name="`; a prompt
 with thinking switched off has written them itself, and the tag owes none. The table's row out of

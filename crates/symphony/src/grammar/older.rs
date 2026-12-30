@@ -5,8 +5,8 @@
 use super::{Bound, Grammar, Tag};
 
 impl Grammar {
-    /// The same language as a grammar without `optional`, `plus` and `star`, which an older grammar
-    /// compiler refuses.
+    /// The grammar without `optional`, `plus`, `star` or words after an unlimited element, which
+    /// xgrammar before 0.1.34 refuses.
     #[must_use]
     pub fn in_older_vocabulary(self) -> Grammar {
         older(self, &[], true)

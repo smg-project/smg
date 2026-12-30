@@ -251,7 +251,7 @@ def structural_tag_vocabulary(grammar_backend: str, xgrammar_version: str | None
     that does not parse, and a backend with a vocabulary of its own or none
     (``llguidance``, ``outlines``, ``none``), so nothing is said and the Router
     keeps the current spelling."""
-    backend = str(grammar_backend or "").strip().lower()
+    backend = str(grammar_backend or "").strip().lower().split(":", 1)[0]
     if backend not in _XGRAMMAR_BACKENDS:
         return ""
     version = installed_xgrammar_version() if xgrammar_version is None else xgrammar_version

@@ -372,7 +372,7 @@ def test_a_metrics_port_under_the_python_servicer_is_refused(monkeypatch):
 
 def test_server_facts_carry_the_structural_tag_vocabulary_of_an_older_xgrammar(monkeypatch):
     # The xgrammar installed beside the engine predates the structural-tag
-    # nodes the Router writes (0.1.33 is the first release with them): the
+    # forms the Router writes (0.1.34 is the first release with all of them): the
     # fact says so under `guided_decoding_backend: xgrammar`; no backend (the
     # engine enforces no grammar) or another backend says nothing, and
     # 0.2.7 or later says `xgrammar-0.2.7`.
