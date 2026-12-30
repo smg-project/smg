@@ -429,24 +429,27 @@ struct Undecided {
 #[derive(Default)]
 struct FoldedLead {
     prompt_begun: bool,
+    continuing: bool,
     begun: bool,
     held: Option<Text<'static>>,
+    continued: Option<Text<'static>>,
+    pending: Vec<Event<'static>>,
 }
 
 impl FoldedLead {
     fn for_assignment(assignment: &Assignment) -> Self {
         Self {
             prompt_begun: prompt_thought_begun(&assignment.format, &assignment.prompt),
-            begun: false,
-            held: None,
+            ..Self::default()
         }
     }
 
     fn hold(&mut self, text: Text<'_>) {
-        match &mut self.held {
-            Some(held) => append_text(held, text),
-            None => self.held = Some(text.into_owned()),
-        }
+        hold_option(&mut self.held, text);
+    }
+
+    fn hold_continued(&mut self, text: Text<'_>) {
+        hold_option(&mut self.continued, text);
     }
 
     fn take_with<'d>(&mut self, text: Text<'d>) -> Text<'d> {
@@ -457,6 +460,13 @@ impl FoldedLead {
             }
             None => text,
         }
+    }
+}
+
+fn hold_option(slot: &mut Option<Text<'static>>, text: Text<'_>) {
+    match slot {
+        Some(held) => append_text(held, text),
+        None => *slot = Some(text.into_owned()),
     }
 }
 
@@ -833,6 +843,15 @@ impl Reader {
             for idx in 0..fresh.len() {
                 match &mut fresh[idx] {
                     Event::Reasoning(text)
+                        if fold.continuing && text.text.chars().all(is_strip_space) =>
+                    {
+                        fold.hold_continued(std::mem::take(text));
+                        fresh[idx] = Event::Dropped {
+                            text: Text::default(),
+                            why: DropReason::Wrapper,
+                        };
+                    }
+                    Event::Reasoning(text)
                         if !fold.begun && text.text.chars().all(is_strip_space) =>
                     {
                         fold.hold(std::mem::take(text));
@@ -842,13 +861,21 @@ impl Reader {
                         };
                     }
                     Event::Reasoning(text) => {
+                        let was_continuing = fold.continuing;
                         fold.begun = true;
-                        let content = fold.take_with(std::mem::take(text));
+                        fold.continuing = false;
+                        let mut content = fold.take_with(std::mem::take(text));
+                        if was_continuing {
+                            if let Some(mut cont) = fold.continued.take() {
+                                append_text(&mut cont, content);
+                                content = cont;
+                            }
+                        }
                         fresh[idx] = Event::Content(content);
                     }
                     Event::ReasoningStart => {
                         if is_prompt {
-                            fold.begun = fold.prompt_begun;
+                            fold.continuing = fold.prompt_begun;
                         }
                         fresh[idx] = Event::Dropped {
                             text: Text::default(),
@@ -857,6 +884,7 @@ impl Reader {
                     }
                     Event::ReasoningEnd => {
                         fold.begun = false;
+                        fold.continuing = false;
                         match fold.held.take() {
                             Some(held) => {
                                 fresh[idx] = Event::Dropped {
@@ -963,8 +991,51 @@ impl Reader {
         if self.first_call_only {
             symphony::event::first_call_only(fresh);
         }
+        if let Some(fold) = &mut self.fold {
+            if fold.continued.is_some() {
+                let mut substantive = false;
+                let mut finished = false;
+                for event in &out.as_slice()[before..] {
+                    match event {
+                        Event::Content(_)
+                        | Event::Reasoning(_)
+                        | Event::Malformed { .. }
+                        | Event::ToolCallStart { .. }
+                        | Event::ToolCallArguments { .. }
+                        | Event::ToolCallEnd { .. } => substantive = true,
+                        Event::Finish { .. } => finished = true,
+                        Event::Dropped { .. } | Event::ReasoningStart | Event::ReasoningEnd => {}
+                    }
+                }
+                if !substantive && !finished {
+                    fold.pending
+                        .extend(take_fresh(out, before).into_iter().map(Event::into_owned));
+                    return Ok(());
+                }
+                if let Some(cont) = fold.continued.take() {
+                    let head = if substantive {
+                        Event::Content(cont)
+                    } else {
+                        Event::Dropped {
+                            text: cont,
+                            why: DropReason::Whitespace,
+                        }
+                    };
+                    self.tally.see(&head, false);
+                    let pending = std::mem::take(&mut fold.pending);
+                    let tail = take_fresh(out, before);
+                    out.push(head);
+                    for event in pending {
+                        out.push(event);
+                    }
+                    for event in tail {
+                        out.push(event);
+                    }
+                }
+            }
+        }
         if !self.shown {
-            for event in fresh.iter() {
+            for event in &out.as_slice()[before..] {
                 match event {
                     Event::Dropped {
                         text,
@@ -1077,6 +1148,13 @@ impl ForbiddenCalls {
                             };
                             false
                         }
+                        Event::Dropped {
+                            why: why @ DropReason::Whitespace,
+                            ..
+                        } if self.dropping.is_some() => {
+                            *why = DropReason::ForbiddenCall;
+                            false
+                        }
                         Event::ToolCallArguments { index, .. } => {
                             let forbidden = self.dropping == Some(*index);
                             if !forbidden {
@@ -1123,6 +1201,15 @@ struct Framing {
     text: std::ops::Range<usize>,
     at: usize,
     marker: bool,
+}
+
+fn take_fresh<'d>(out: &mut Events<'d>, before: usize) -> Vec<Event<'d>> {
+    let mut all = out.drain();
+    let tail = all.split_off(before);
+    for event in all {
+        out.push(event);
+    }
+    tail
 }
 
 fn release_before_the_finish(released: String, out: &mut Events<'_>) {

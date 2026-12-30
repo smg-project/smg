@@ -3721,10 +3721,13 @@ fn harmony_folded_reasoning_holds_leading_whitespace_like_content() {
         }
     }
 
-    // tool_choice: "none" + blank folded thought + forbidden call still releases "\n" once as empty.
+    // tool_choice: "none" + forbidden call with leading "\t" inside arguments never leaks "\t"
+    // into chat content, with or without a blank folded thought and for both separate_reasoning modes.
     let forbidden_call = "<|channel|>analysis<|message|>\n<|end|><|start|>assistant\
          <|channel|>commentary to=functions.lookup <|constrain|>json<|message|>\
-         {\"q\": \"Paris\"}<|call|>";
+         \t{\"q\": \"Paris\"}<|call|>";
+    let forbidden_call_bare = "<|channel|>commentary to=functions.lookup <|constrain|>json\
+         <|message|>\t{\"q\": \"Paris\"}<|call|>";
     for streamed in [false, true] {
         let scrape = rendered(|| {
             let evs = run(
@@ -3747,6 +3750,13 @@ fn harmony_folded_reasoning_holds_leading_whitespace_like_content() {
             let msg = message(0, &evs).message;
             assert_eq!(msg.content, None, "streamed={streamed}");
             assert!(msg.tool_calls.is_none(), "streamed={streamed}");
+            let mut dropped_only = Events::new();
+            for event in evs {
+                if !matches!(event, Event::Content(_)) {
+                    dropped_only.push(event);
+                }
+            }
+            assert_eq!(dropped_only.text(), forbidden_call, "streamed={streamed}");
         });
         let empty = line_with(
             &scrape,
@@ -3764,14 +3774,55 @@ fn harmony_folded_reasoning_holds_leading_whitespace_like_content() {
             .is_none(),
             "streamed={streamed} recorded clean on forbidden blank answer"
         );
+
+        let scrape_sep = rendered(|| {
+            let evs = run(
+                formats::gpt_oss(),
+                json!({"separate_reasoning": true, "tools": declared, "tool_choice": "none"}),
+                forbidden_call_bare,
+                streamed,
+            );
+            assert!(
+                content_events(&evs).0.is_empty(),
+                "separate_reasoning=true streamed={streamed} leaked call whitespace: {evs:?}"
+            );
+            let msg = message(0, &evs).message;
+            assert_eq!(msg.content, None, "streamed={streamed}");
+            assert!(msg.tool_calls.is_none(), "streamed={streamed}");
+            let mut gathered = Events::new();
+            for event in &evs {
+                gathered.push(event.clone());
+            }
+            assert_eq!(gathered.text(), forbidden_call_bare, "streamed={streamed}");
+            assert!(
+                evs.iter().any(|e| matches!(
+                    e,
+                    Event::Dropped {
+                        text,
+                        why: DropReason::ForbiddenCall
+                    } if text.text == "\t"
+                )),
+                "call-internal whitespace must be reclassified as ForbiddenCall"
+            );
+        });
+        let empty_sep = line_with(
+            &scrape_sep,
+            "smg_symphony_outputs_total",
+            &["table=\"gpt_oss\"", "outcome=\"empty\""],
+        )
+        .expect("empty outcome counter");
+        assert!(
+            empty_sep.ends_with(" 1"),
+            "streamed={streamed}: {empty_sep}"
+        );
     }
 
-    // Prompt-begun thought preserves trailing whitespace ("\nOK"), while an open empty or
-    // whitespace-only prompt thought still holds leading whitespace ("OK"), and a later blank
-    // thought does not inherit prompt_begun.
-    let run_with_prompt =
-        |table: Format, prompt_text: &str, sep: bool, output: &str, streamed: bool| {
-            let req = request(json!({"separate_reasoning": sep}));
+    // Prompt-begun thought preserves trailing whitespace ("\nOK") when substantive output follows
+    // while releasing "\n\t" once with outcome="empty" on whitespace-only generation, keeping
+    // Events::text() verbatim across both whole and 1-char streamed reads.
+    let run_with_prompt_req =
+        |table: Format, prompt_text: &str, body: Value, output: &str, streamed: bool| {
+            let req = request(body);
             let assignment = assign_for(
                 Reading(Arc::new(table), false),
                 Asks::Chat(&req),
@@ -3782,7 +3833,8 @@ fn harmony_folded_reasoning_holds_leading_whitespace_like_content() {
             );
             let mut all = Vec::new();
             let mut events = Events::new();
-            let mut reader = Reader::new(&assignment, Arc::from([]), &mut events).expect("reader");
+            let mut reader = Reader::new(&assignment, req.tools.unwrap_or_default(), &mut events)
+                .expect("reader");
             all.extend(events.into_owned().drain());
             let tokenizer: Arc<dyn Tokenizer> = Arc::new(Refusing::default());
             let mut decoder = StopSequenceDecoder::new(
@@ -3813,27 +3865,200 @@ fn harmony_folded_reasoning_holds_leading_whitespace_like_content() {
                 .end(EngineFinish::Stop, who(), &mut end)
                 .expect("end");
             all.extend(end.into_owned().drain());
+            assert_eq!(reader.tally.at(), output.len());
             all
+        };
+    let run_with_prompt =
+        |table: Format, prompt_text: &str, sep: bool, output: &str, streamed: bool| {
+            run_with_prompt_req(
+                table,
+                prompt_text,
+                json!({"separate_reasoning": sep}),
+                output,
+                streamed,
+            )
         };
     let begun_prompt = format!("{PROMPT}<|channel|>analysis<|message|>Plan");
     let empty_prompt = format!("{PROMPT}<|channel|>analysis<|message|>");
     let ws_prompt = format!("{PROMPT}<|channel|>analysis<|message|>\n  ");
     let continued = "\n<|end|><|start|>assistant<|channel|>final<|message|>OK";
+    let continued_blank = "\n<|end|><|start|>assistant<|channel|>final<|message|>\t";
+    let continued_three_blank =
+        "\n<|end|><|start|>assistant<|channel|>analysis<|message|>\r<|end|><|start|>assistant\
+         <|channel|>final<|message|>\t";
+    let continued_second_thought =
+        "\n<|end|><|start|>assistant<|channel|>analysis<|message|>Second";
+    let continued_same_thought = " \nMore. <|end|><|start|>assistant<|channel|>final<|message|>OK";
     let continued_with_second_blank =
         "\n<|end|><|start|>assistant<|channel|>analysis<|message|>\t<|end|><|start|>assistant\
          <|channel|>final<|message|>OK";
     for (name, table) in [("gpt_oss", formats::gpt_oss()), ("beam", formats::beam())] {
+        let label = format!("table=\"{name}\"");
         for streamed in [false, true] {
             let split = run_with_prompt(table.clone(), &begun_prompt, true, continued, streamed);
             let split_msg = message(0, &split).message;
             assert_eq!(split_msg.reasoning_content.as_deref(), Some("\n"), "{name}");
             assert_eq!(split_msg.content.as_deref(), Some("OK"), "{name}");
 
-            let kept = run_with_prompt(table.clone(), &begun_prompt, false, continued, streamed);
+            let scrape_ok = rendered(|| {
+                let kept =
+                    run_with_prompt(table.clone(), &begun_prompt, false, continued, streamed);
+                assert_eq!(
+                    message(0, &kept).message.content.as_deref(),
+                    Some("\nOK"),
+                    "{name} streamed={streamed} dropped trailing whitespace of prompt-begun thought"
+                );
+                let mut gathered = Events::new();
+                for event in kept {
+                    gathered.push(event);
+                }
+                assert_eq!(
+                    gathered.text(),
+                    continued,
+                    "{name} streamed={streamed} broke Events::text() on begun_prompt + OK"
+                );
+            });
+            assert!(
+                line_with(
+                    &scrape_ok,
+                    "smg_symphony_outputs_total",
+                    &[&label, "outcome=\"clean\""],
+                )
+                .is_some_and(|line| line.ends_with(" 1")),
+                "{name} streamed={streamed}: {scrape_ok}"
+            );
+
+            let scrape_blank = rendered(|| {
+                let blank = run_with_prompt(
+                    table.clone(),
+                    &begun_prompt,
+                    false,
+                    continued_blank,
+                    streamed,
+                );
+                assert_eq!(
+                    content_events(&blank).0,
+                    vec!["\n\t"],
+                    "{name} streamed={streamed}"
+                );
+                let sse: Vec<Option<String>> = blank
+                    .iter()
+                    .filter_map(|e| delta_without_role(0, e))
+                    .map(|c| c.delta.content)
+                    .collect();
+                assert_eq!(
+                    sse,
+                    vec![Some("\n\t".to_string()), None],
+                    "{name} streamed={streamed}"
+                );
+                assert_eq!(
+                    message(0, &blank).message.content,
+                    None,
+                    "{name} streamed={streamed}"
+                );
+                let mut dropped_only = Events::new();
+                for event in blank {
+                    if !matches!(event, Event::Content(_)) {
+                        dropped_only.push(event);
+                    }
+                }
+                assert_eq!(
+                    dropped_only.text(),
+                    continued_blank,
+                    "{name} streamed={streamed} broke verbatim Events::text() on blank begun_prompt"
+                );
+            });
+            assert!(
+                line_with(
+                    &scrape_blank,
+                    "smg_symphony_outputs_total",
+                    &[&label, "outcome=\"empty\""],
+                )
+                .is_some_and(|line| line.ends_with(" 1")),
+                "{name} streamed={streamed}: {scrape_blank}"
+            );
+            assert!(
+                line_with(
+                    &scrape_blank,
+                    "smg_symphony_outputs_total",
+                    &[&label, "outcome=\"clean\""],
+                )
+                .is_none(),
+                "{name} streamed={streamed} recorded clean on blank begun_prompt"
+            );
+
+            let three_blank = run_with_prompt(
+                table.clone(),
+                &begun_prompt,
+                false,
+                continued_three_blank,
+                streamed,
+            );
             assert_eq!(
-                message(0, &kept).message.content.as_deref(),
-                Some("\nOK"),
-                "{name} streamed={streamed} dropped trailing whitespace of prompt-begun thought"
+                content_events(&three_blank).0,
+                vec!["\n\r\t"],
+                "{name} streamed={streamed}"
+            );
+
+            let cut_blank = run_with_prompt(table.clone(), &begun_prompt, false, "\n", streamed);
+            assert_eq!(
+                content_events(&cut_blank).0,
+                vec!["\n"],
+                "{name} streamed={streamed}"
+            );
+
+            let second_thought = run_with_prompt(
+                table.clone(),
+                &begun_prompt,
+                false,
+                continued_second_thought,
+                streamed,
+            );
+            assert_eq!(
+                message(0, &second_thought).message.content.as_deref(),
+                Some("\nSecond"),
+                "{name} streamed={streamed}"
+            );
+            let mut gathered = Events::new();
+            for event in second_thought {
+                gathered.push(event);
+            }
+            assert_eq!(
+                gathered.text(),
+                continued_second_thought,
+                "{name} streamed={streamed} broke Events::text() across thought close"
+            );
+
+            let same_thought = run_with_prompt(
+                table.clone(),
+                &begun_prompt,
+                false,
+                continued_same_thought,
+                streamed,
+            );
+            if streamed {
+                let first = same_thought
+                    .iter()
+                    .find_map(|e| match e {
+                        Event::Content(t) => Some((t.text.as_ref(), t.tokens)),
+                        _ => None,
+                    })
+                    .expect("first content");
+                assert_eq!(first, (" \nM", Some(3)), "{name}");
+            }
+            assert_eq!(
+                message(0, &same_thought).message.content.as_deref(),
+                Some(" \nMore. OK"),
+                "{name} streamed={streamed}"
+            );
+            let mut gathered = Events::new();
+            for event in same_thought {
+                gathered.push(event);
+            }
+            assert_eq!(
+                gathered.text(),
+                continued_same_thought,
+                "{name} streamed={streamed}"
             );
 
             let second = run_with_prompt(
@@ -3848,6 +4073,15 @@ fn harmony_folded_reasoning_holds_leading_whitespace_like_content() {
                 Some("\nOK"),
                 "{name} streamed={streamed} inherited prompt_begun into second thought"
             );
+            let mut gathered = Events::new();
+            for event in second {
+                gathered.push(event);
+            }
+            assert_eq!(
+                gathered.text(),
+                continued_with_second_blank,
+                "{name} streamed={streamed}"
+            );
 
             for (kind, p) in [("empty", &empty_prompt), ("ws", &ws_prompt)] {
                 let open = run_with_prompt(table.clone(), p, false, continued, streamed);
@@ -3858,5 +4092,56 @@ fn harmony_folded_reasoning_holds_leading_whitespace_like_content() {
                 );
             }
         }
+    }
+
+    // Prompt-begun "\n" followed by a forbidden call with call-internal "\t" releases only "\n" as
+    // empty, while an allowed call keeps "\n" as content and preserves verbatim Events::text().
+    let begun_call = "\n<|end|><|start|>assistant\
+         <|channel|>commentary to=functions.lookup <|constrain|>json<|message|>\
+         \t{\"q\": \"Paris\"}<|call|>";
+    for streamed in [false, true] {
+        let allowed = run_with_prompt_req(
+            formats::gpt_oss(),
+            &begun_prompt,
+            json!({"separate_reasoning": false, "tools": declared}),
+            begun_call,
+            streamed,
+        );
+        assert_eq!(
+            content_events(&allowed).0,
+            vec!["\n"],
+            "streamed={streamed}"
+        );
+        let allowed_msg = message(0, &allowed).message;
+        assert_eq!(allowed_msg.content, None, "streamed={streamed}");
+        assert_eq!(allowed_msg.tool_calls.unwrap_or_default().len(), 1);
+        let mut gathered = Events::new();
+        for event in allowed {
+            gathered.push(event);
+        }
+        assert_eq!(gathered.text(), begun_call, "streamed={streamed}");
+
+        let scrape = rendered(|| {
+            let evs = run_with_prompt_req(
+                formats::gpt_oss(),
+                &begun_prompt,
+                json!({"separate_reasoning": false, "tools": declared, "tool_choice": "none"}),
+                begun_call,
+                streamed,
+            );
+            assert_eq!(content_events(&evs).0, vec!["\n"], "streamed={streamed}");
+            let msg = message(0, &evs).message;
+            assert_eq!(msg.content, None, "streamed={streamed}");
+            assert!(msg.tool_calls.is_none(), "streamed={streamed}");
+        });
+        assert!(
+            line_with(
+                &scrape,
+                "smg_symphony_outputs_total",
+                &["table=\"gpt_oss\"", "outcome=\"empty\""],
+            )
+            .is_some_and(|line| line.ends_with(" 1")),
+            "streamed={streamed}: {scrape}"
+        );
     }
 }
