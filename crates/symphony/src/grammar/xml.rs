@@ -20,8 +20,9 @@ const BOOLEAN_WORDS: [&str; 4] = ["true", "false", "True", "False"];
 const ITEM: &str = "item";
 const DEPTH: usize = 16;
 /// Positive complement of Unicode `White_Space` and `<`, `>`, `/`: xgrammar <= 0.2.7 rejects
-/// non-ASCII codepoints inside `[^...]`, and `\s` omits U+3000 (<= 0.2.8) and U+0085 (<= 0.2.9).
-const TAG_NAME: &str = r"[\x00-\x08\x0E-\x1F!-.0-;=?-\x7F\x80-\x84\x86-\x9F\u00A1-\u167F\u1681-\u1FFF\u200B-\u2027\u202A-\u202E\u2030-\u205E\u2060-\u2FFF\u3001-\uD7FF\uE000-\uFFFF\U00010000-\U0010FFFF]+";
+/// non-ASCII codepoints inside `[^...]`, drops U+1000-U+167F and U+D000-U+D7FF across lead bytes,
+/// and `\s` omits U+3000 (<= 0.2.8) and U+0085 (<= 0.2.9).
+const TAG_NAME: &str = r"[\x00-\x08\x0E-\x1F!-.0-;=?-\x7F\x80-\x84\x86-\x9F\u00A1-\u0FFF\u1000-\u167F\u1681-\u1FFF\u200B-\u2027\u202A-\u202E\u2030-\u205E\u2060-\u2FFF\u3001-\uCFFF\uD000-\uD7FF\uE000-\uFFFF\U00010000-\U0010FFFF]+";
 /// An acyclic schema unfolds as k^d elements, which the depth cap alone does not bound; past this
 /// per-invoke budget, the values still to write are any text.
 const NODES: usize = 1024;
@@ -491,11 +492,11 @@ mod tests {
             "begin": format!("{SEP}<invoke name=\"ping\">"),
             "content": {"type": "star", "content": {"type": "sequence", "elements": [
                 {"type": "const_string", "value": format!("{SEP}<")},
-                {"type": "regex", "pattern": r"[\x00-\x08\x0E-\x1F!-.0-;=?-\x7F\x80-\x84\x86-\x9F\u00A1-\u167F\u1681-\u1FFF\u200B-\u2027\u202A-\u202E\u2030-\u205E\u2060-\u2FFF\u3001-\uD7FF\uE000-\uFFFF\U00010000-\U0010FFFF]+"},
+                {"type": "regex", "pattern": r"[\x00-\x08\x0E-\x1F!-.0-;=?-\x7F\x80-\x84\x86-\x9F\u00A1-\u0FFF\u1000-\u167F\u1681-\u1FFF\u200B-\u2027\u202A-\u202E\u2030-\u205E\u2060-\u2FFF\u3001-\uCFFF\uD000-\uD7FF\uE000-\uFFFF\U00010000-\U0010FFFF]+"},
                 {"type": "const_string", "value": ">"},
                 {"type": "any_text", "excludes": ["<"]},
                 {"type": "const_string", "value": format!("{SEP}</")},
-                {"type": "regex", "pattern": r"[\x00-\x08\x0E-\x1F!-.0-;=?-\x7F\x80-\x84\x86-\x9F\u00A1-\u167F\u1681-\u1FFF\u200B-\u2027\u202A-\u202E\u2030-\u205E\u2060-\u2FFF\u3001-\uD7FF\uE000-\uFFFF\U00010000-\U0010FFFF]+"},
+                {"type": "regex", "pattern": r"[\x00-\x08\x0E-\x1F!-.0-;=?-\x7F\x80-\x84\x86-\x9F\u00A1-\u0FFF\u1000-\u167F\u1681-\u1FFF\u200B-\u2027\u202A-\u202E\u2030-\u205E\u2060-\u2FFF\u3001-\uCFFF\uD000-\uD7FF\uE000-\uFFFF\U00010000-\U0010FFFF]+"},
                 {"type": "const_string", "value": ">"},
             ]}},
             "end": format!("{SEP}</invoke>\n"),

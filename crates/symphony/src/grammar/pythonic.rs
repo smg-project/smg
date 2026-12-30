@@ -148,21 +148,26 @@ fn calls_joined(dialect: Dialect, tools: &[&Tool], count: Count<'_>, between: &s
 }
 
 fn call(name: &str, parameters: &Value, values: Values) -> Grammar {
-    Grammar::Sequence(vec![
-        Grammar::ConstString(format!("{name}(")),
-        arguments(parameters, values),
-        Grammar::ConstString(")".to_string()),
-    ])
+    match known_arguments(parameters, values) {
+        Some(known) => Grammar::Sequence(vec![
+            Grammar::ConstString(format!("{name}(")),
+            known,
+            Grammar::ConstString(")".to_string()),
+        ]),
+        None => Grammar::Tag(Tag::new(format!("{name}("), any_arguments(values), ")")),
+    }
 }
 
-fn arguments(parameters: &Value, values: Values) -> Grammar {
-    pairs(parameters, values, Keys::Keyword).unwrap_or_else(|| {
-        if is_closed_empty_root(parameters, Definitions::of(parameters)) {
-            Grammar::ConstString(String::new())
-        } else {
-            any_arguments(values)
-        }
+fn known_arguments(parameters: &Value, values: Values) -> Option<Grammar> {
+    pairs(parameters, values, Keys::Keyword).or_else(|| {
+        is_closed_empty_root(parameters, Definitions::of(parameters))
+            .then(|| Grammar::ConstString(String::new()))
     })
+}
+
+#[cfg(test)]
+fn arguments(parameters: &Value, values: Values) -> Grammar {
+    known_arguments(parameters, values).unwrap_or_else(|| any_arguments(values))
 }
 
 fn pairs(parameters: &Value, values: Values, keys: Keys) -> Option<Grammar> {
@@ -567,17 +572,18 @@ mod tests {
                 {"type": "json_schema", "json_schema": {"type": "object"}},
             ]},
         ]});
-        let ping = value!({"type": "sequence", "elements": [
-            {"type": "const_string", "value": "ping("},
-            {"type": "optional", "content": {"type": "sequence", "elements": [
+        let ping = value!({
+            "type": "tag",
+            "begin": "ping(",
+            "content": {"type": "optional", "content": {"type": "sequence", "elements": [
                 pair,
                 {"type": "star", "content": {"type": "sequence", "elements": [
                     {"type": "const_string", "value": ", "},
                     pair,
                 ]}},
             ]}},
-            {"type": "const_string", "value": ")"},
-        ]});
+            "end": ")",
+        });
         let one_call = value!({"type": "or", "elements": [weather, ping]});
         assert_eq!(
             payload,

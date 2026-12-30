@@ -2324,11 +2324,28 @@ fn a_closed_empty_tool_takes_no_arguments_and_an_open_one_stays_free() {
         .format()
         .grammar_for(&opens[0], opts)
         .expect("a tag");
-    assert!(accepts(
-        &lfm_tag,
-        "<|tool_call_start|>[ping(x=True)]<|tool_call_end|>"
-    ));
-    let m3_open_keys = "<tool_call>\n]<]minimax[>[<invoke name=\"ping\">]<]minimax[>[<max-results>5]<]minimax[>[</max-results>]<]minimax[>[<$filter>a]<]minimax[>[</$filter>]<]minimax[>[</invoke>\n]<]minimax[>[</tool_call>";
+    assert!(
+        accepts(
+            &lfm_tag,
+            "<|tool_call_start|>[ping(x=True)]<|tool_call_end|>"
+        ) && accepts(
+            &lfm_tag,
+            "<|tool_call_start|>[ping(a='x)y', b=\"z)w\")]<|tool_call_end|>"
+        ),
+        "lfm2.5 open arguments allow closing paren inside strings"
+    );
+    let olmo_tag = T::Olmo3
+        .format()
+        .grammar_for(&opens[0], opts)
+        .expect("a tag");
+    assert!(
+        accepts(
+            &olmo_tag,
+            "<function_calls>ping(a=\"x)y\")</function_calls>"
+        ),
+        "olmo3 open arguments allow closing paren inside strings"
+    );
+    let m3_open_keys = "<tool_call>\n]<]minimax[>[<invoke name=\"ping\">]<]minimax[>[<max-results>5]<]minimax[>[</max-results>]<]minimax[>[<$filter>a]<]minimax[>[</$filter>]<]minimax[>[<\u{1000}\u{167F}키워드中文🔥>1]<]minimax[>[</\u{1000}\u{167F}키워드中文🔥>]<]minimax[>[</invoke>\n]<]minimax[>[</tool_call>";
     let m3_open_tag = T::MinimaxM3
         .format()
         .grammar_for(&opens[0], opts)
@@ -2367,7 +2384,7 @@ fn a_closed_empty_tool_takes_no_arguments_and_an_open_one_stays_free() {
         .expect("args");
     assert_eq!(
         serde_json::from_str::<Value>(&m3_args).expect("json"),
-        json!({"max-results": 5, "$filter": "a"})
+        json!({"max-results": 5, "$filter": "a", "\u{1000}\u{167F}키워드中文🔥": 1})
     );
     let nested = mk(Some(json!({
         "type": "object",
