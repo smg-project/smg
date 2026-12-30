@@ -46,7 +46,8 @@ use crate::{
     },
     service::{
         client::{
-            fit, hello, numbered, reads_demands, reads_names, Answer, Error, Stub, VetoRefused,
+            fit, hello, numbered, reads_demands, reads_mirror, reads_names, Answer, Error, Stub,
+            VetoRefused,
         },
         proto::{
             busy, completed, controller_frame, decide_answer, decision, gateway_frame,
@@ -1042,6 +1043,10 @@ impl Shared {
         if !reads_demands(protocol) && request.decode_of.is_some() {
             return Err(DecisionUnavailable::Unsent(Error::OutOfRange("decode_of")));
         }
+        // A controller below protocol 4 ignores `mirror` and would place the copy on the live side.
+        if !reads_mirror(protocol) && request.mirror {
+            return Err(DecisionUnavailable::Unsent(Error::OutOfRange("mirror")));
+        }
         // Never drop whole-engine exclusions silently after a reconnect to an older controller.
         if !state.welcome.supports_tried_engines && !request.tried_engines.is_empty() {
             return Err(DecisionUnavailable::Unsent(Error::OutOfRange(
@@ -1058,7 +1063,8 @@ impl Shared {
             return Err(DecisionUnavailable::NoCredit);
         }
         let id = Id::of(request.request_id.as_slice());
-        let again = state.unanswered.contains(&id);
+        let mirror = request.mirror;
+        let again = !mirror && state.unanswered.contains(&id);
         if again && !request.again {
             request.again = true;
             // The frame was fitted without the word; its two bytes can push it over the size, which
@@ -1084,6 +1090,7 @@ impl Shared {
                 deadline,
                 answer: Some(sender),
                 answered: false,
+                mirror,
             },
         );
         state.cut += cut;

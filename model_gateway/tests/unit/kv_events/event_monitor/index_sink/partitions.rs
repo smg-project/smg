@@ -275,7 +275,7 @@ impl EngineConnector for PartitionEngine {
         &self,
         _base_url: &str,
         _runtime: RuntimeType,
-    ) -> Result<Arc<dyn EngineConnection>, String> {
+    ) -> Result<Arc<dyn EngineConnection>, smg_worker::worker::EngineConnectError> {
         Ok(Arc::new(self.clone()))
     }
 

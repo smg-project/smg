@@ -48,7 +48,7 @@ impl Probe {
         let (frames, sent) = mpsc::channel(1);
         let mut hello = proto::Hello::default();
         OPERATOR.clone_into(&mut hello.gateway_id);
-        (hello.protocol_min, hello.protocol_max) = (2, 2);
+        (hello.protocol_min, hello.protocol_max) = (3, 3);
         let mut first = proto::GatewayFrame::default();
         first.frame = Some(gateway_frame::Frame::Hello(hello));
         frames.send(first).await.expect("an open session");
