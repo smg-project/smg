@@ -286,10 +286,6 @@ async fn assert_api_family_isolation(anthropic_spec: Value) {
     assert_eq!(response.status(), StatusCode::OK);
     let listed = json_of(response).await;
     assert_eq!(listed_ids(&listed), ["open-model"], "{listed}");
-    assert_eq!(
-        *seen_by_unnamed.lock().unwrap(),
-        ["authorization=Bearer openai-caller-key"]
-    );
 
     let response = list_models_with(
         &registry,
@@ -303,6 +299,11 @@ async fn assert_api_family_isolation(anthropic_spec: Value) {
     assert_eq!(response.status(), StatusCode::OK);
     let listed = json_of(response).await;
     assert_eq!(listed_ids(&listed), ["claude-model"], "{listed}");
+    // Check both mocks' complete request logs after both requests finish.
+    assert_eq!(
+        *seen_by_unnamed.lock().unwrap(),
+        ["authorization=Bearer openai-caller-key"]
+    );
     assert_eq!(
         *seen_by_anthropic.lock().unwrap(),
         ["authorization=Bearer anthropic-caller-key"]
