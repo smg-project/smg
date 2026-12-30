@@ -1821,6 +1821,7 @@ pub fn resolve_inline_tools(
 
     // Retain inactive definitions for later references and preserve prompt order.
     let mut catalog: Option<indexmap::IndexMap<Key, (Tool, bool)>> = None;
+    let mut changed = false;
     // A past temporary definition can satisfy references within its own turn.
     // Only its name is needed, never its schema or caller permissions.
     let mut temporary = HashSet::new();
@@ -1878,7 +1879,6 @@ pub fn resolve_inline_tools(
                         temporary.insert(id);
                         continue;
                     }
-                    temporary.remove(&id);
                     (id, Some(definition), None)
                 }
                 "tool_reference" => (Key::Named(field("name")?.to_owned()), None, None),
@@ -1892,9 +1892,6 @@ pub fn resolve_inline_tools(
                 ),
                 _ => return Err(malformed()),
             };
-            if expired || temporary.contains(&id) {
-                continue;
-            }
             let entries = catalog.get_or_insert_with(|| {
                 tools
                     .iter()
@@ -1904,9 +1901,18 @@ pub fn resolve_inline_tools(
             });
             if let Some(definition) = definition {
                 entries.insert(id, (definition, true));
+                changed = true;
                 continue;
             }
-            let (target, active) = entries.get_mut(&id).ok_or_else(malformed)?;
+            let (target, active) = match entries.get_mut(&id) {
+                Some(entry) => entry,
+                None if temporary.contains(&id) => continue,
+                None => return Err(malformed()),
+            };
+            if expired {
+                continue;
+            }
+            changed = true;
             if let (Some(name), Tool::McpToolset(set)) = (member, target) {
                 set.configs
                     .get_or_insert_with(HashMap::new)
@@ -1918,7 +1924,7 @@ pub fn resolve_inline_tools(
             }
         }
     }
-    Ok(catalog.map(|entries| {
+    Ok(catalog.filter(|_| changed).map(|entries| {
         entries
             .into_values()
             .filter_map(|(tool, enabled)| enabled.then_some(tool))

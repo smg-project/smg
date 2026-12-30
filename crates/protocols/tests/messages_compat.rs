@@ -270,10 +270,15 @@ fn inline_tool_choice_uses_the_declared_definition() {
     assert_eq!(round_trip(&history)["messages"], history["messages"]);
     for target in [
         json!({"type":"tool_reference","name":"unknown"}),
-        json!({"type":"mcp_tool_reference","server_name":"missing"}),
+        json!({"type":"mcp_tool_reference","server_name":"missing","name":"lookup"}),
+        json!({"type":"mcp_tool_reference","server_name":"srv"}),
     ] {
         let mut bad = history.clone();
+        bad["tools"] = json!([{"type":"mcp_toolset","mcp_server_name":"srv"}]);
+        bad["mcp_servers"] = json!([{"type":"url","name":"srv","url":"https://example.com/mcp"}]);
         bad["messages"][2]["content"][0]["tool"] = target;
+        let count: CountMessageTokensRequest = serde_json::from_value(bad.clone()).expect("count");
+        assert!(count.validate().is_err());
         let request: CreateMessageRequest = serde_json::from_value(bad).expect("request");
         assert!(request.validate().is_err());
     }
@@ -294,6 +299,37 @@ fn inline_tool_choice_uses_the_declared_definition() {
     body["tool_choice"]["name"] = json!("missing");
     let request: CreateMessageRequest = serde_json::from_value(body).expect("deserialize request");
     assert!(request.validate().is_err());
+}
+
+#[test]
+fn a_permanent_removal_survives_a_temporary_redefinition() {
+    let tool = json!({"name":"lookup","input_schema":{"type":"object"}});
+    let definition =
+        json!({"type":"tool_addition","tool":{"type":"tool_definition","definition":tool}});
+    let mut body = json!({
+        "model":"m","max_tokens":64,"tools":[tool],
+        "tool_choice":{"type":"tool","name":"lookup"},
+        "messages":[
+            {"role":"user","content":"q1"},
+            {"role":"system","clear_at":"next_user_message","content":[definition]},
+            {"role":"system","content":[{"type":"tool_removal","tool":{"type":"tool_reference","name":"lookup"}}]},
+            {"role":"assistant","content":"ok"},
+            {"role":"user","content":"q2"}
+        ]
+    });
+    for inline in [false, true] {
+        if inline {
+            body.as_object_mut().expect("request").remove("tools");
+            body["messages"]
+                .as_array_mut()
+                .expect("messages")
+                .insert(1, json!({"role":"system","content":[definition]}));
+        }
+        let request: CreateMessageRequest = serde_json::from_value(body.clone()).expect("request");
+        let count: CountMessageTokensRequest = serde_json::from_value(body.clone()).expect("count");
+        assert!(request.validate().is_err());
+        assert!(count.validate().is_err());
+    }
 }
 
 #[test]

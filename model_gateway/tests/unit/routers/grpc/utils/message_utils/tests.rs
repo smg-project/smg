@@ -2658,19 +2658,21 @@ fn inline_settings_apply_before_prompt_rendering() {
 }
 
 #[test]
-fn a_prepared_tool_list_cannot_override_an_inline_removal() {
-    let request: CreateMessageRequest = serde_json::from_value(json!({
-        "model":"m","max_tokens":64,"tools":[{"name":"lookup","input_schema":{"type":"object"}}],
-        "messages":[{"role":"user","content":"q"},{"role":"system","content":[
-            {"type":"tool_removal","tool":{"type":"tool_reference","name":"lookup"}}
-        ]}]
-    }))
-    .unwrap();
+fn standalone_rendering_refuses_unresolved_inline_controls() {
     let tokenizer = llm_tokenizer::MockTokenizer::new().with_json_chat_template();
-    assert!(matches!(
-        process_messages_with_encoding(&request, &tokenizer, Some(&request.chat_tools())),
-        Err(error) if error.contains("Inline controls")
-    ));
+    for control in [
+        json!({"role":"system","output_config":{"effort":"high"}}),
+        json!({"role":"system","content":[{"type":"tool_removal","tool":{"type":"tool_reference","name":"lookup"}}]}),
+    ] {
+        let request: CreateMessageRequest = serde_json::from_value(json!({
+            "model":"m","max_tokens":64,"tools":[{"name":"lookup","input_schema":{"type":"object"}}],
+            "messages":[{"role":"user","content":"q"},control]
+        })).unwrap();
+        assert!(matches!(
+            process_messages_with_encoding(&request, &tokenizer, Some(&request.chat_tools())),
+            Err(error) if error.contains("Inline controls")
+        ));
+    }
 }
 
 #[test]
