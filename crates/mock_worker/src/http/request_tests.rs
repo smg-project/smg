@@ -56,7 +56,7 @@ async fn normal_json_and_drained_sse_responses_dispatch_no_engine_abort() {
             HeaderMap::new(),
             Bytes::new(),
             async move |_, _, request| {
-                request.track_engine("live-on-engine".to_string());
+                request.track_engine("live-on-engine".to_string(), false);
                 if sse {
                     let body = Body::from_stream(stream::iter([Ok::<_, io::Error>(
                         Bytes::from_static(b"data: ok\n\ndata: [DONE]\n\n"),
