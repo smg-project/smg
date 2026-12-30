@@ -226,7 +226,11 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
 
     /// Set labels for worker identification.
     pub fn labels(mut self, labels: HashMap<String, String>) -> Self {
+        // The declared-provider mark stays as this spec has it, whatever the map says.
+        let mark = self.spec.labels.remove_entry(DECLARED_PROVIDER_LABEL);
         self.spec.labels = labels;
+        self.spec.labels.remove(DECLARED_PROVIDER_LABEL);
+        self.spec.labels.extend(mark);
         self
     }
 
@@ -1345,6 +1349,17 @@ mod tests {
             Some(ProviderType::XAI)
         );
         assert_eq!(carried(vec![ModelCard::new("local")]), None);
+
+        let relabeled = |labels: &[(&str, &str)]| {
+            let labels = labels.iter().map(|(k, v)| (k.to_string(), v.to_string()));
+            let again = BasicWorkerBuilder::carrying(&proxy)
+                .labels(labels.collect())
+                .build();
+            again.registered_provider().cloned()
+        };
+        let anthropic = Some(ProviderType::Anthropic);
+        assert_eq!(relabeled(&[("env", "prod")]), anthropic);
+        assert_eq!(relabeled(&[(DECLARED_PROVIDER_LABEL, "openai")]), anthropic);
     }
 
     #[test]

@@ -256,7 +256,9 @@ fn validate_merged_labels(
 }
 
 fn validate_labels(labels: &HashMap<String, String>) -> Result<(), WorkerServiceError> {
-    if labels.len() > MAX_WORKER_LABELS {
+    // The gateway's own mark, which a spec read back carries, is not the client's to count.
+    if labels.len() > MAX_WORKER_LABELS + usize::from(labels.contains_key(DECLARED_PROVIDER_LABEL))
+    {
         return Err(bad_request(format!(
             "{} labels; at most {MAX_WORKER_LABELS} are accepted",
             labels.len()
@@ -279,12 +281,6 @@ fn validate_labels(labels: &HashMap<String, String>) -> Result<(), WorkerService
             return Err(bad_request(format!(
                 "label '{key}' is under '{DISCOVERY_LABEL_PREFIX}', a prefix reserved for \
                  worker discovery"
-            )));
-        }
-        // The gateway's own record of whose keys may reach the worker.
-        if key == DECLARED_PROVIDER_LABEL {
-            return Err(bad_request(format!(
-                "label '{key}' is reserved for the gateway"
             )));
         }
         if value.len() > MAX_LABEL_VALUE_BYTES || has_control_character(value) {

@@ -1085,7 +1085,7 @@ async fn update_worker_over_the_cap_takes_a_rewrite_through_the_endpoint() {
 }
 
 #[tokio::test]
-async fn a_reserved_label_is_refused_on_post_put_and_patch() {
+async fn a_label_under_the_discovery_prefix_is_refused_on_post_put_and_patch() {
     let registry = Arc::new(WorkerRegistry::new());
     register_worker(&registry, "grpc://10.0.0.8:8000", Some("m"));
     let id = registry.reserve_id_for_url("grpc://10.0.0.8:8000");
@@ -1094,7 +1094,7 @@ async fn a_reserved_label_is_refused_on_post_put_and_patch() {
         assert!(
             matches!(&err, WorkerServiceError::BadRequest { message }
                 if message.contains(&format!("'{key}'"))
-                    && message.contains("reserved for")),
+                    && message.contains("reserved for worker discovery")),
             "{key}: {err}"
         );
     };
@@ -1103,7 +1103,6 @@ async fn a_reserved_label_is_refused_on_post_put_and_patch() {
         "smg.ai/discovery-id",
         "smg.ai/discovery-spec-hash",
         "smg.ai/discovery-anything",
-        "smg.ai/declared-provider",
     ] {
         let labels = json!({ key: "file" });
         let post: WorkerSpec =
@@ -1145,6 +1144,64 @@ async fn a_reserved_label_is_refused_on_post_put_and_patch() {
             .expect_err("queue is uninitialized"),
         WorkerServiceError::QueueNotInitialized
     ));
+}
+
+#[cfg(feature = "provider-anthropic")]
+#[tokio::test]
+async fn the_labels_a_read_of_a_discovered_proxy_shows_are_taken_by_put_and_patch() {
+    use openai_protocol::worker::{ProviderType, WorkerModels};
+    use smg_worker::{identity::basic::RuntimeType, labels::DECLARED_PROVIDER_LABEL};
+
+    let (_context, _queue, registry, service) = service_that_runs_no_job(10);
+    let card = ModelCard::new("claude-x").with_provider(ProviderType::Anthropic);
+    let declared = WorkerModels::from(vec![card.clone()]);
+    let mut read = Vec::new();
+    for url in [
+        "http://10.0.0.20:8000",
+        "http://10.0.0.21:8000",
+        "http://10.0.0.22:8000",
+    ] {
+        let proxy = BasicWorkerBuilder::new(url)
+            .runtime_type(RuntimeType::External)
+            .models(vec![card.clone()])
+            .discovered_models(true)
+            .declared_models(&declared)
+            .build();
+        let id = registry.register(Arc::new(proxy)).expect("registered");
+        read.push(service.get_worker(id.as_str()).expect("a read").0);
+    }
+    let shown = read[0].spec.labels.get(DECLARED_PROVIDER_LABEL);
+    assert_eq!(shown.map(String::as_str), Some("anthropic"));
+
+    let sent = |labels| serde_json::from_value(json!({ "labels": labels })).expect("an update");
+    let answers = [
+        service
+            .replace_worker(&read[0].id, (*read[0].spec).clone())
+            .await,
+        service
+            .update_worker(&read[1].id, sent(json!(read[1].spec.labels)))
+            .await,
+        service
+            .update_worker(
+                &read[2].id,
+                sent(json!({ DECLARED_PROVIDER_LABEL: "openai" })),
+            )
+            .await,
+    ];
+    for (asked, answer) in ["GET then PUT", "GET then PATCH", "a client's own mark"]
+        .iter()
+        .zip(answers)
+    {
+        assert!(
+            answer.is_ok(),
+            "{asked}: {}",
+            answer.err().map(|err| err.to_string()).unwrap_or_default()
+        );
+    }
+    for info in &read {
+        let worker = registry.get_by_url(&info.spec.url).expect("registered");
+        assert_eq!(worker.registered_provider(), Some(&ProviderType::Anthropic));
+    }
 }
 
 #[tokio::test]

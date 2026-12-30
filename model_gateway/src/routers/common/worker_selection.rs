@@ -2871,7 +2871,7 @@ mod tests {
             routing::get,
             Json,
         };
-        use smg_worker::jobs::WorkerJobAsker;
+        use smg_worker::{jobs::WorkerJobAsker, labels::DECLARED_PROVIDER_LABEL};
         use wfaas::{StepExecutor, StepResult, WorkflowContext, WorkflowInstanceId};
 
         use crate::{
@@ -2926,7 +2926,9 @@ mod tests {
             assert_eq!(done, StepResult::Success);
         }
         if patched {
-            let update = serde_json::from_value(serde_json::json!({"priority": 25}));
+            let labels = serde_json::json!({ DECLARED_PROVIDER_LABEL: "" });
+            let update =
+                serde_json::from_value(serde_json::json!({"priority": 25, "labels": labels}));
             let data = create_worker_update_workflow_data(
                 url.clone(),
                 update.expect("priority update"),
