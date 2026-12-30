@@ -1558,7 +1558,9 @@ impl SplitTaps {
         }
         let pairs = longest.max(1).next_multiple_of(step) / 2;
         if interleave {
-            let mut lo = vec![0_i32; count * 2 * pairs];
+            let Some(mut lo) = zeroed_i32(count * 2 * pairs, refused) else {
+                return Self::default();
+            };
             for (dst, taps) in lo.chunks_exact_mut(2 * pairs).zip(outputs) {
                 for (slot, pair) in dst.as_chunks_mut::<2>().0.iter_mut().zip(taps.chunks(2)) {
                     let (hi0, lo0) = split_tap(pair[0]);
