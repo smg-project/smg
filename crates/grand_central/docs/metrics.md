@@ -636,10 +636,10 @@ Both sides are recorded only for streamed requests whose copy was sent.
 When the live client leaves before its first send ends, the copy is cut too, and both sides count `cut` with no time.
 That holds even where the copy finished first.
 A copy cut by a worker change counts `cut` on `shadow` and `worker_changed` in `smg_mirror_dropped_total`.
-Non-streamed (collected) requests are still copied and cut with the client, but are not recorded in these three series (#ISSUE_COLLECTED_ANSWERS).
+Non-streamed (collected) requests are still copied and cut with the client, but are not recorded in these three series (#15050).
 
 `smg_mirror_dropped_total{binding,reason}` counts copies the gateway did not send or ended early from a worker error or replacement.
-Client disconnects are not counted here: one after send counts `cut` above, and one before send is not counted.
+Client disconnects are not counted here: one after a streamed copy was sent counts `cut` above, and any other is not counted.
 A copy that was sent counts in `smg_worker_requests_total` of the worker that got it.
 
 | `reason` | What happened |

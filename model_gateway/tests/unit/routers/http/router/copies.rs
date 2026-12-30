@@ -995,6 +995,46 @@ fn a_large_collected_answer_holds_no_whole_body_in_memory() {
     assert!(dropped(&page).is_empty(), "{page}");
     assert!(mirror_rows(&page, "smg_mirror_answers_total{").is_empty());
     drop(server);
+
+    // Smaller marked JSON batch: cumulative allocation through completion stays bounded too, so
+    // transient per-answer parsing cannot hide behind a pre-tail retained-bytes snapshot.
+    let mut marked = String::with_capacity((1 << 20) + 64);
+    marked.push_str(r#"[{"error":"x"}"#);
+    for _ in 0..340_000 {
+        marked.push_str(",{}");
+    }
+    marked.push(']');
+    let mut server = GatedCollectedServer::start(marked.into_bytes(), Vec::new());
+    server.release();
+    let allocated = parking_lot::Mutex::new(None);
+    let page = page_of(async {
+        let live = stub(Does::AnswersJson).await;
+        let router = two_sets(&live, &server.url);
+        let req: ChatCompletionRequest = serde_json::from_value(json!({
+            "model": "m",
+            "stream": false,
+            "messages": [{ "role": "user", "content": "hello" }],
+        }))
+        .expect("a chat request");
+        let before = thread_allocated_bytes();
+        let answer = router.route_chat(None, &tenant(), Arc::new(req), "m").await;
+        assert_eq!(answer.status(), StatusCode::OK);
+        until("copy freed", || {
+            free(copies_of(&router)) == (1024, 64 << 20)
+        })
+        .await;
+        let after = thread_allocated_bytes();
+        *allocated.lock() = before.zip(after).map(|(b, a)| a.saturating_sub(b));
+    });
+    if let Some(bytes) = allocated.into_inner() {
+        assert!(
+            bytes < 16 << 20,
+            "draining a 1 MiB marked batch must not transiently parse it ({bytes} B allocated)"
+        );
+    }
+    assert!(dropped(&page).is_empty(), "{page}");
+    assert!(mirror_rows(&page, "smg_mirror_answers_total{").is_empty());
+    drop(server);
 }
 
 #[derive(Debug, Default)]
