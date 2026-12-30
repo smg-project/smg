@@ -730,6 +730,8 @@ impl ZmqEngineClient {
             .into());
         };
 
+        let handshake_config = handshake_config.into();
+        let vllm_layout = handshake_config.vllm_layout;
         let transport = connect_handshake(
             handshake_address,
             handshake_config,
@@ -810,7 +812,10 @@ impl ZmqEngineClient {
         };
         let xgrammar_before_0_2_7 = xgrammar_before_0_2_7(dialect, &transport.engines);
         let backend = match dialect {
-            ZmqDialect::Vllm => ZmqBackend::Vllm(Arc::new(EngineCoreClient::new(transport))),
+            ZmqDialect::Vllm => ZmqBackend::Vllm(Arc::new(EngineCoreClient::with_layout(
+                transport,
+                vllm_layout,
+            ))),
             ZmqDialect::TokenSpeed => ZmqBackend::TokenSpeed(Arc::new(
                 TokenSpeedClient::with_load_keys(transport, tokenspeed.ranks.load_keys()),
             )),

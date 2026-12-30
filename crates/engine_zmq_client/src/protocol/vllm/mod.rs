@@ -98,6 +98,16 @@ pub enum VllmLayout {
 }
 
 impl VllmLayout {
+    /// The layout by the name the launcher gives it; `None` for a name this client does not know.
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "token_list" => Some(Self::TokenList),
+            "token_array" => Some(Self::TokenArray),
+            "packed_logprobs" => Some(Self::PackedLogprobs),
+            _ => None,
+        }
+    }
+
     const NEWEST_READ: (u32, u32) = (0, 36);
 
     /// `None` for a version that names no release (a source tree reports `dev`).

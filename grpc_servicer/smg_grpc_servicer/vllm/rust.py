@@ -52,7 +52,8 @@ import logging
 import multiprocessing
 import os
 from collections.abc import Iterable, Mapping
-from typing import Any
+from types import UnionType
+from typing import Any, Union, get_args, get_origin
 
 from smg_grpc_servicer.config_view import positive_int
 from smg_grpc_servicer.hostport import (
@@ -1126,6 +1127,30 @@ _DP_RENDEZVOUS_OPTIONAL = (
 )
 
 
+def engine_layout() -> str | None:
+    """How the installed vLLM frames prompt ids and sample logprobs on the
+    engine socket, read off its own message types: a build without release tags
+    reports a version that names the wrong layout, and its engine then cannot
+    decode a prompt. ``None`` when the types say neither: the servicer goes by
+    the version."""
+    try:
+        import numpy as np
+        from vllm.v1.engine import EngineCoreOutputs, EngineCoreRequest
+
+        prompt = inspect.get_annotations(EngineCoreRequest)["prompt_token_ids"]
+        packs_logprobs = "packed_logprobs" in inspect.get_annotations(EngineCoreOutputs)
+    except Exception as error:  # noqa: BLE001 -- the version still names a layout
+        logger.warning("Cannot read the engine's message types (%s); going by its version", error)
+        return None
+    arms = get_args(prompt) if get_origin(prompt) in (Union, UnionType) else (prompt,)
+    if np.ndarray in (get_origin(arm) or arm for arm in arms):
+        return "packed_logprobs" if packs_logprobs else "token_array"
+    if list in (get_origin(arm) or arm for arm in arms):
+        return "token_list"
+    logger.warning("The engine takes its prompt ids as %r; going by its version", prompt)
+    return None
+
+
 def _binding_takes(server_class: str, keyword: str) -> bool:
     """Whether the installed ``smg.servicer`` binding's ``server_class``
     constructor takes ``keyword``: a binding older than this package may not."""
@@ -1361,11 +1386,15 @@ class VllmLauncher(RustLauncher):
             if self.encoder_budget
             else "none (item sizes are left to the engine)",
         )
-        return model_info_from_config(
+        facts = model_info_from_config(
             self.vllm_config,
             log_stats=None if disable_log_stats is None else not disable_log_stats,
             encoder_budget=self.encoder_budget,
         )
+        layout = engine_layout()
+        if layout is not None and _binding_takes(self.server_class, "engine_layout"):
+            facts["engine_layout"] = layout
+        return facts
 
     def tokenizer_dir(self, args: argparse.Namespace) -> str | None:
         model = EngineConfigView(self.vllm_config).model

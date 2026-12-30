@@ -26,6 +26,7 @@ use crate::{
         handshake::{
             EngineCoreReadyResponse, HandshakeAddresses, HandshakeInitMessage, ReadyMessage,
         },
+        vllm::VllmLayout,
         EngineBatch, EngineProtocol,
     },
     startup::{StartupBudget, StartupClock},
@@ -202,6 +203,9 @@ pub struct HandshakeConfig {
     pub engine_count: EngineCount,
     /// Empty for same-host or independent-DP launches.
     pub parallel_config: BTreeMap<String, crate::codec::OpaqueValue>,
+    /// The layout the launcher read off the vLLM engine it started, used in place of the one its
+    /// version names. Not sent to the engine.
+    pub vllm_layout: Option<VllmLayout>,
 }
 
 impl<T: Into<EngineCount>> From<T> for HandshakeConfig {
@@ -209,6 +213,7 @@ impl<T: Into<EngineCount>> From<T> for HandshakeConfig {
         Self {
             engine_count: count.into(),
             parallel_config: BTreeMap::new(),
+            vllm_layout: None,
         }
     }
 }
@@ -1014,6 +1019,7 @@ mod tests {
         let config = HandshakeConfig {
             engine_count: EngineCount::Exactly(2),
             parallel_config: parallel_config.clone(),
+            vllm_layout: None,
         };
         let engines = async {
             let first = hello(&handshake, EngineId::from_engine_index(0)).await?;

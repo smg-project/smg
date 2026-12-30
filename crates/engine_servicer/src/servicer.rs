@@ -557,6 +557,7 @@ impl Server {
                     handshake_address,
                     engine_count,
                     parallel_config: Default::default(),
+                    vllm_layout: None,
                     startup_timeout: engine_startup_timeout,
                     startup_ceiling: engine_startup_ceiling,
                     silence,

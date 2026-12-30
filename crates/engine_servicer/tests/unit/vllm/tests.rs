@@ -286,12 +286,22 @@ async fn started(
     config: VllmServicerConfig,
     tokenizer: Option<Arc<dyn Tokenizer>>,
 ) -> Harness {
+    started_with(dir, handshake, config, tokenizer, ready_response()).await
+}
+
+async fn started_with(
+    dir: tempfile::TempDir,
+    handshake: String,
+    config: VllmServicerConfig,
+    tokenizer: Option<Arc<dyn Tokenizer>>,
+    ready: EngineCoreReadyResponse,
+) -> Harness {
     let server = match tokenizer {
         Some(tokenizer) => VllmServicerServer::start_with_tokenizer(config, tokenizer),
         None => VllmServicerServer::start(config),
     }
     .expect("servicer starts");
-    let engine = connect_to_frontend(&handshake, EngineId::from_engine_index(0), ready_response())
+    let engine = connect_to_frontend(&handshake, EngineId::from_engine_index(0), ready)
         .await
         .expect("mock engine handshake");
     wait_until(|| server.engine_ready()).await;
@@ -734,6 +744,51 @@ async fn health_gates_on_the_engine_link_and_the_drain_flag() {
 
     server.stop(Duration::from_secs(5)).expect("clean stop");
     assert!(!server.running());
+}
+
+/// The prompt is the second field of the positional add-request: a list of ids, or the
+/// `(dtype, shape, data)` triple an engine that decodes an array takes.
+#[tokio::test]
+async fn the_launchers_layout_frames_the_prompt_over_the_reported_version() {
+    for (known, version, dtype) in [
+        (Some(VllmLayout::TokenArray), "dev", true),
+        (
+            Some(VllmLayout::PackedLogprobs),
+            "0.8.3.dev381+g0123abcde",
+            true,
+        ),
+        (Some(VllmLayout::TokenList), "0.34.0", false),
+        (None, "0.34.0", true),
+        (None, "dev", false),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let handshake = handshake_address(dir.path());
+        let model = VllmModelInfo {
+            engine_layout: known,
+            ..model_info()
+        };
+        let config = config(dir.path(), &handshake, model);
+        let ready = EngineCoreReadyResponse {
+            vllm_version: version.to_string(),
+            ..default_ready_response()
+        };
+        let mut h = started_with(dir, handshake, config, None, ready).await;
+        let _stream = h
+            .client
+            .generate(generate_request("layout", true, Vec::new()))
+            .await
+            .expect("generate");
+        let frames = h.engine_in.recv_frames().await.expect("add frames");
+        let rmpv::Value::Array(fields) =
+            rmpv::decode::read_value(&mut &frames[1][..]).expect("add payload")
+        else {
+            panic!("the add-request is positional");
+        };
+        let prompt = fields[1].as_array().expect("a prompt");
+        assert_eq!(prompt.len(), 3, "{known:?} {version}");
+        assert_eq!(prompt[0].is_str(), dtype, "{known:?} {version}: {prompt:?}");
+        h.server.stop(Duration::from_secs(5)).expect("clean stop");
+    }
 }
 
 #[tokio::test]

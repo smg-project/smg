@@ -6,7 +6,9 @@ use std::{
 };
 
 use engine_zmq_adapter::{connect_with_eos, EosTokenIds, Handshake, ZmqEngineClient};
-use engine_zmq_client::{EngineId, EngineLiveness, LoadSignal, StartupBudget};
+use engine_zmq_client::{
+    protocol::vllm::VllmLayout, EngineId, EngineLiveness, LoadSignal, StartupBudget,
+};
 use llm_tokenizer::traits::Tokenizer;
 use openai_protocol::worker::RuntimeType;
 use tokio::sync::watch;
@@ -49,6 +51,7 @@ pub(crate) struct ConnectInputs {
     pub(crate) engine_count: usize,
     pub(crate) parallel_config:
         std::collections::BTreeMap<String, engine_zmq_client::codec::OpaqueValue>,
+    pub(crate) vllm_layout: Option<VllmLayout>,
     pub(crate) startup_timeout: Duration,
     pub(crate) startup_ceiling: Option<Duration>,
     pub(crate) silence: SilenceBounds,
@@ -71,6 +74,7 @@ pub(crate) async fn connect_engine(
         handshake_address,
         engine_count,
         parallel_config,
+        vllm_layout,
         startup_timeout,
         startup_ceiling,
         silence,
@@ -98,6 +102,7 @@ pub(crate) async fn connect_engine(
         engine_zmq_client::HandshakeConfig {
             engine_count: engine_count.into(),
             parallel_config,
+            vllm_layout,
         },
         eos,
         StartupBudget {
