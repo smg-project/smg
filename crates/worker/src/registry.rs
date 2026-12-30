@@ -3920,6 +3920,8 @@ impl<G: Generation> WorkerRegistry<G> {
         // by the outgoing fleet's entry after the swap.
         let published = update.changed.then(|| self.external_urls_update.lock());
         let previous = self.global_routing_snapshot.swap(Arc::new(next));
+        #[cfg(test)]
+        generation_tests::run_after_fleet_swap_hook();
         if let Some(published) = published {
             self.list_external_urls(published);
         }

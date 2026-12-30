@@ -27,6 +27,14 @@ thread_local! {
     static STANDING: Cell<usize> = const { Cell::new(0) };
     static WATCHED: RefCell<Option<Watched>> = const { RefCell::new(None) };
     static FELL_LOCKED: Cell<usize> = const { Cell::new(0) };
+    static AFTER_FLEET_SWAP_HOOK: RefCell<Option<Box<dyn FnOnce()>>> =
+        const { RefCell::new(None) };
+}
+
+pub(super) fn run_after_fleet_swap_hook() {
+    if let Some(hook) = AFTER_FLEET_SWAP_HOOK.with(|cell| cell.borrow_mut().take()) {
+        hook();
+    }
 }
 
 #[derive(Debug)]
@@ -2211,7 +2219,7 @@ fn external_readiness_generation_returns_none_while_multiple_writers_are_in_flig
 
 #[test]
 fn healthy_external_urls_follow_the_fleet_and_readiness_and_read_no_worker() {
-    use std::{sync::atomic::AtomicU8, thread, time::Duration};
+    use std::{sync::atomic::AtomicU8, thread};
 
     use crate::{
         test_support::{
@@ -2287,8 +2295,8 @@ fn healthy_external_urls_follow_the_fleet_and_readiness_and_read_no_worker() {
         [NAMED, BY_URL, "https://eu.anthropic.com"]
     );
 
-    // A batch replaces a worker that is not ready by one of another provider at its URL: the
-    // fleet is swapped only under the lock that a readiness update takes.
+    // A batch replaces a worker that is not ready by one of another provider at its URL: right
+    // behind the swap of the fleet, the publication holds the lock that a readiness update takes.
     turn(WorkerStatus::NotReady);
     let mut spec = WorkerSpec::new(NAMED);
     spec.runtime_type = RuntimeType::External;
@@ -2301,20 +2309,28 @@ fn healthy_external_urls_follow_the_fleet_and_readiness_and_read_no_worker() {
         let fleet = registry.global_generation();
         fleet.members().iter().any(|w| Arc::ptr_eq(w, &unnamed))
     };
-    let replace = || registry.register_or_replace(Arc::clone(&unnamed));
-    let swapped = thread::scope(|threads| {
-        let held = registry.external_urls_update.lock();
-        let replacing = threads.spawn(|| registry.batch_membership_atomic(2, replace));
-        let swapped = (0..100).any(|_| {
-            thread::sleep(Duration::from_millis(2));
-            published()
+    thread::scope(|threads| {
+        let (reached, at_swap) = mpsc::channel();
+        let (resume, resumed) = mpsc::channel();
+        let pause = move || {
+            let _ = reached.send(());
+            let _ = resumed.recv();
+        };
+        let replacing = threads.spawn(|| {
+            registry.batch_membership_atomic(2, || {
+                registry.register_or_replace(Arc::clone(&unnamed));
+                AFTER_FLEET_SWAP_HOOK.set(Some(Box::new(pause)));
+            });
         });
-        drop(held);
+        at_swap.recv().expect("the batch publishes the fleet");
+        assert!(published());
+        assert!(
+            registry.external_urls_update.try_lock().is_none(),
+            "the lists' lock is free behind the swap of the fleet"
+        );
+        resume.send(()).expect("the batch goes on");
         replacing.join().expect("replaced");
-        swapped
     });
-    assert!(!swapped, "the fleet was swapped under the lists' lock");
-    assert!(published());
     assert_eq!(urls(None), ["http://proxy:8000"]);
     turn(WorkerStatus::Ready);
     assert_eq!(urls(anthropic), [BY_URL, "https://eu.anthropic.com"]);
