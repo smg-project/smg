@@ -450,19 +450,12 @@ impl Gateway {
             .worker_registry
             .get_routing_snapshot(model_id.unwrap_or(UNKNOWN_MODEL_ID));
         if let Some(model) = model_id {
-            let provider = snapshot
-                .pool(RoutingPool::External)
-                .first()
-                .map(|external| external.effective_provider_for_model(model))
-                .or_else(|| {
-                    self.worker_registry
-                        .global_generation()
-                        .routing()
-                        .external_provider_for_model(model)
-                        .map(|p| p.cloned())
-                });
-            if let Some(provider) = provider {
-                let router = self.external_router_for(provider.as_ref());
+            if let Some(external) = snapshot.pool(RoutingPool::External).first() {
+                let fleet = self.worker_registry.global_generation();
+                let router = match fleet.routing().published_external_provider(model) {
+                    Some(provider) => self.external_router_for(provider),
+                    None => self.external_router_for(external.provider_for_model(model)),
+                };
                 if router.is_none() {
                     warn!(model = %model, "No provider router compiled in for this model's external worker");
                 }

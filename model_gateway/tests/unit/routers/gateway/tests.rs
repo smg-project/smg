@@ -1938,6 +1938,8 @@ fn select_router_for_model_follows_set_models_provider_overrides_and_fallback() 
         let mut gateway = Gateway::new(Arc::clone(&registry));
         gateway.enable_igw = true;
         let gateway = Arc::new(gateway);
+        // Mount HTTP_REGULAR first so it is the distinct default router ("stub"), not OpenAI.
+        gateway.register_router(router_ids::HTTP_REGULAR, Arc::new(StubRouter));
         gateway.register_router(
             router_ids::HTTP_OPENAI,
             Arc::new(NamedMessagesRouter("openai")),
@@ -1949,24 +1951,24 @@ fn select_router_for_model_follows_set_models_provider_overrides_and_fallback() 
         (registry, gateway)
     };
 
-    // Case 1: wildcard external proxy learns an Anthropic card via refresh_models, then clears.
+    // Case 1: unknown model and wildcard external proxy stay on the default router ("stub").
     let (registry, gateway) = mount();
+    assert_eq!(router_name(&gateway, "unknown-model"), Some("stub"));
     let wildcard: Arc<dyn Worker> = Arc::new(
         BasicWorkerBuilder::new("http://wildcard:8000")
             .runtime_type(RuntimeType::External)
             .build(),
     );
     registry.register(Arc::clone(&wildcard)).expect("register");
-    assert_eq!(router_name(&gateway, "claude-x"), Some("openai"));
+    assert_eq!(router_name(&gateway, "claude-x"), Some("stub"));
     registry.refresh_models(
         &wildcard,
         vec![ModelCard::new("claude-x").with_provider(ProviderType::Anthropic)],
     );
-    assert_eq!(router_name(&gateway, "claude-x"), Some("anthropic"));
-    registry.refresh_models(&wildcard, vec![]);
-    assert_eq!(router_name(&gateway, "claude-x"), Some("openai"));
+    assert_eq!(router_name(&gateway, "claude-x"), Some("stub"));
 
-    // Case 2: untagged spec card gets an Anthropic provider override, then clears back to None.
+    // Case 2: untagged spec card selects OpenAI (not default), switches to Anthropic on refresh,
+    // and falls back to OpenAI when active cards are cleared.
     let (registry, gateway) = mount();
     let untagged: Arc<dyn Worker> = Arc::new(
         BasicWorkerBuilder::new("http://untagged:8000")
@@ -2005,4 +2007,168 @@ fn select_router_for_model_follows_set_models_provider_overrides_and_fallback() 
     assert_eq!(router_name(&gateway, "proxied"), Some("anthropic"));
     registry.refresh_models(&default_openai, vec![]);
     assert_eq!(router_name(&gateway, "proxied"), Some("openai"));
+}
+
+#[test]
+fn select_router_for_model_keeps_self_hosted_models_off_external_routers() {
+    use openai_protocol::worker::ProviderType;
+    use smg_worker::identity::basic::Worker;
+
+    let mount = || {
+        let registry = Arc::new(WorkerRegistry::new());
+        let mut gateway = Gateway::new(Arc::clone(&registry));
+        gateway.enable_igw = true;
+        let gateway = Arc::new(gateway);
+        gateway.register_router(router_ids::HTTP_REGULAR, Arc::new(StubRouter));
+        gateway.register_router(
+            router_ids::HTTP_OPENAI,
+            Arc::new(NamedMessagesRouter("openai")),
+        );
+        gateway.register_router(
+            router_ids::HTTP_ANTHROPIC,
+            Arc::new(NamedMessagesRouter("anthropic")),
+        );
+        (registry, gateway)
+    };
+
+    // Wildcard proxy's refreshed catalogue listing a self-hosted model ID must not steal traffic.
+    let (registry, gateway) = mount();
+    let local: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("http://local:8000")
+            .connection_mode(ConnectionMode::Http)
+            .model(ModelCard::new("local-llama"))
+            .build(),
+    );
+    let wildcard: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("http://proxy:8000")
+            .runtime_type(RuntimeType::External)
+            .build(),
+    );
+    registry.register(local).expect("register local");
+    registry
+        .register(Arc::clone(&wildcard))
+        .expect("register wildcard");
+    registry.refresh_models(
+        &wildcard,
+        vec![ModelCard::new("local-llama").with_provider(ProviderType::Anthropic)],
+    );
+    assert_eq!(
+        gateway
+            .select_router_for_model(Some("local-llama"))
+            .map(|r| r.router_type()),
+        Some("stub"),
+        "wildcard proxy catalogue must not divert a self-hosted model"
+    );
+
+    // External card advertising a self-hosted model ID as an alias must not steal traffic either.
+    let (registry, gateway) = mount();
+    let local: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("http://local-2:8000")
+            .connection_mode(ConnectionMode::Http)
+            .model(ModelCard::new("foo"))
+            .build(),
+    );
+    let aliasing: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("http://proxy-2:8000")
+            .runtime_type(RuntimeType::External)
+            .model(
+                ModelCard::new("bar")
+                    .with_alias("foo")
+                    .with_provider(ProviderType::Anthropic),
+            )
+            .build(),
+    );
+    registry.register(local).expect("register local");
+    registry.register(aliasing).expect("register aliasing");
+    assert_eq!(
+        gateway
+            .select_router_for_model(Some("foo"))
+            .map(|r| r.router_type()),
+        Some("stub"),
+        "rejected external alias must not divert a self-hosted model"
+    );
+}
+
+#[test]
+fn select_router_for_model_waits_for_fleet_publication_during_refresh_models() {
+    use std::{sync::mpsc, thread, time::Duration};
+
+    use openai_protocol::worker::{ProviderType, WorkerSpec};
+    use smg_worker::identity::basic::Worker;
+
+    let registry = Arc::new(WorkerRegistry::new());
+    let mut gateway = Gateway::new(Arc::clone(&registry));
+    gateway.enable_igw = true;
+    let gateway = Arc::new(gateway);
+    gateway.register_router(router_ids::HTTP_REGULAR, Arc::new(StubRouter));
+    gateway.register_router(
+        router_ids::HTTP_OPENAI,
+        Arc::new(NamedMessagesRouter("openai")),
+    );
+    gateway.register_router(
+        router_ids::HTTP_ANTHROPIC,
+        Arc::new(NamedMessagesRouter("anthropic")),
+    );
+
+    let mut openai_spec = WorkerSpec::new("http://openai-proxy:8000");
+    openai_spec.runtime_type = RuntimeType::External;
+    openai_spec.provider = Some(ProviderType::OpenAI);
+    let openai_worker: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::from_spec(openai_spec)
+            .model(ModelCard::new("shared"))
+            .build(),
+    );
+    let mut gemini_spec = WorkerSpec::new("http://gemini-proxy:8000");
+    gemini_spec.runtime_type = RuntimeType::External;
+    gemini_spec.provider = Some(ProviderType::Gemini);
+    let gemini_worker: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::from_spec(gemini_spec)
+            .model(ModelCard::new("gemini-pro"))
+            .build(),
+    );
+    registry
+        .register(Arc::clone(&openai_worker))
+        .expect("register openai");
+    registry.register(gemini_worker).expect("register gemini");
+
+    let (reached, at_pause) = mpsc::channel();
+    let (resume, paused) = mpsc::channel();
+    registry.pause_after_card_write(reached, paused);
+
+    let refreshing = {
+        let registry = Arc::clone(&registry);
+        let worker = Arc::clone(&openai_worker);
+        thread::spawn(move || {
+            registry.refresh_models(
+                &worker,
+                vec![ModelCard::new("shared").with_provider(ProviderType::Anthropic)],
+            )
+        })
+    };
+
+    at_pause
+        .recv_timeout(Duration::from_secs(10))
+        .expect("refresh pauses right after set_models and before fleet publication");
+    assert_eq!(
+        openai_worker.effective_provider_for_model("shared"),
+        Some(ProviderType::Anthropic),
+        "live active card is already Anthropic before fleet publication"
+    );
+    assert_eq!(
+        gateway
+            .select_router_for_model(Some("shared"))
+            .map(|r| r.router_type()),
+        Some("openai"),
+        "router dispatch must stay on the published OpenAI provider until the fleet publishes"
+    );
+
+    resume.send(()).expect("release fleet publication");
+    assert!(refreshing.join().expect("refresh finishes"));
+    assert_eq!(
+        gateway
+            .select_router_for_model(Some("shared"))
+            .map(|r| r.router_type()),
+        Some("anthropic"),
+        "router dispatch switches to Anthropic once the fleet publishes"
+    );
 }
