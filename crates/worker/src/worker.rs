@@ -722,9 +722,9 @@ impl ConstrainedDecoding {
 /// takes, from its `structural_tag_vocabulary` label: the current one unless
 /// the label says `older`, for an xgrammar before 0.1.34 (0.1.33 added
 /// `optional`, `plus`, `star` and `token`; 0.1.34 allows an unlimited element
-/// before a sequence's end). Tags go to such a worker spelled without those
-/// nodes or words after an unlimited element; a worker without the label gets
-/// the tag as the table built it.
+/// before a sequence's end). Tags go to such a worker spelled without
+/// `optional`, `plus`, `star` or words after an unlimited element (a `token`
+/// node stays as derived); a worker without the label gets the tag as built.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum TagVocabulary {
     /// Every node the tables use.
