@@ -1,0 +1,46 @@
+shows: A request that brings no key is answered with a session id derived from its request id, and the requests that bring that id back follow its pin.
+
+workers:
+  # One decode pass every 100 ms: a request of N output tokens runs N passes.
+  # Each serves its own context length: the label a binding pins `x-pin` requests by.
+  - name: a
+    args: [--context-length, "65536", --engine, realistic, --timing, linear, --decode-base-ms, "100", --decode-per-req-ms, "0"]
+  - name: b
+    args: [--context-length, "32768", --engine, realistic, --timing, linear, --decode-base-ms, "100", --decode-per-req-ms, "0"]
+
+script:
+  # One in flight on `a`: the keyless request goes to `b`.
+  - send:
+      as: held-a
+      open: true
+      headers: { x-pin: a }
+      body: { model: mock-model, max_tokens: 6000, messages: [{ role: user, content: hello }] }
+  - send:
+      as: issued
+      headers: { x-request-id: talk-1 }
+      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: hello }] }
+  # Two in flight on `b`: the scorer alone would pick `a`.
+  - send:
+      as: held-b
+      count: 2
+      open: true
+      headers: { x-pin: b }
+      body: { model: mock-model, max_tokens: 6000, messages: [{ role: user, content: hello }] }
+  # The id the gateway derives from the request id `talk-1`.
+  - send:
+      as: back
+      count: 3
+      headers: { x-session-id: 2f71dd44c957e00d25919300e5b72a1c }
+      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: hello }] }
+
+expect:
+  - answers:
+      of: issued
+      status: 200
+      worker: { b: 1 }
+      headers:
+        x-session-id: "2f71dd44c957e00d25919300e5b72a1c"
+  - answers: { of: back, status: 200, worker: { b: 3 } }
+  - metric:
+      name: smg_manual_policy_cache_entries
+      is: 1

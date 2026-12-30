@@ -1,0 +1,17 @@
+# The profile picks the worker with the fewest requests in flight through
+# the gateway, among those under the load limit of 8 waiting requests.
+apiVersion: smg.policy/v1
+admissions:
+  worker_load:
+    load_limits:
+      single:
+        - { limit: 8, metrics: [{ name: load.queued }] }
+profiles:
+  default:
+    filter: [healthy, not-overloaded]
+    score: [least-requests]
+    pick: best
+bindings:
+  - match: { model: "*" }
+    profile: default
+    admission: worker_load

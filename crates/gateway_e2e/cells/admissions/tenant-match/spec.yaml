@@ -1,0 +1,15 @@
+# Requests of the tenant gold use the profile listed; every other request
+# uses rest. A tenant the header names has the id `header:<value>`.
+apiVersion: smg.policy/v1
+tenants:
+  "header:gold": {}
+profiles:
+  listed:
+    pick: round-robin
+  rest:
+    pick: round-robin
+bindings:
+  - match: { model: "*", tenant: "header:gold" }
+    profile: listed
+  - match: { model: "*" }
+    profile: rest

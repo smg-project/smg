@@ -1,11 +1,4 @@
-//! Reads a fuzzer input (a crash artifact, a corpus unit) the way a target does and prints the
-//! case: the table, the prompt's tail, the output as a Rust string literal, the delta plan and the
-//! finish, then runs the checks and prints what they say. The decoded case is what a report
-//! carries; `cargo +nightly run --release --example explain -- <target> <file>`. With
-//! `--output`, the file is an output alone, read as a seed of the target's table would be (in
-//! pieces of about a token, with a stop): the way to try a shape by hand. With `--events`, the
-//! events of the whole replay and of the replay in pieces are printed before the checks, one per
-//! line: the streams a reader sees, and where the two part.
+//! Run: `cargo +nightly run --release --example explain -- <target> <file>`.
 
 use std::{env, fs, process::ExitCode};
 

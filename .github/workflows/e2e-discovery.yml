@@ -34,7 +34,7 @@ on:
       - crates/worker/src/workflow.rs
       - crates/worker/src/worker.rs
       - crates/mock_worker/**
-      - model_gateway/tests/discovery/k8s_discovery_test.rs
+      - model_gateway/integration/tests/discovery/k8s_discovery_test.rs
       - e2e_test/discovery/**
       - .github/workflows/e2e-discovery.yml
   schedule:
@@ -51,6 +51,14 @@ on:
 permissions:
   contents: read
 
+# One group per pull request: a newer push cancels the run of the commit it
+# replaced, and cancel-pr-workflows.yml cancels the run when the pull request
+# closes (keep the group's pull request form in sync with it). A scheduled or
+# manual run has a group of its own and runs to its end.
+concurrency:
+  group: e2e-discovery-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || format('run-{0}', github.run_id) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   build:
     runs-on: ${{ inputs.runner || 'ubuntu-24.04' }}
@@ -58,8 +66,13 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
+      # No Rust cache: this workflow builds the dev profile without vendored
+      # OpenSSL, so sharing setup-rust's default rust-cache key would restore
+      # build-wheel's incompatible ci-profile entry on PRs and race it on main.
       - name: Setup Rust
         uses: ./.github/actions/setup-rust
+        with:
+          cache: 'false'
 
       - name: Build smg and mock-worker
         run: |

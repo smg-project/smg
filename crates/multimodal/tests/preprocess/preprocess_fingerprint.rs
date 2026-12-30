@@ -1,7 +1,3 @@
-//! Bit-identity guard for the full Qwen3-VL preprocess (resize + normalize +
-//! patchify). Pins the EXACT f32 encoder_input bytes. Any perf change to those
-//! stages (parallelization) MUST keep these identical to preserve vLLM/PIL
-//! parity (accuracy).
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -18,7 +14,6 @@ use llm_multimodal::{
 
 use super::make_seeded_image;
 
-/// The binary's seeded pattern at seed 0: what the fingerprints below were taken on.
 fn make(w: u32, h: u32) -> DynamicImage {
     make_seeded_image(w, h, 0)
 }
@@ -47,10 +42,7 @@ fn fnv1a_f32(data: &[f32]) -> u64 {
 
 const CASES: &[(u32, u32)] = &[(560, 420), (840, 560), (1280, 960)];
 
-// Captured under serial normalize/patchify with the torchvision resize kernel of the
-// reference processors (`tests/preprocess/qwen_preprocess_golden.rs` pins that kernel) and their
-// fused normalization (`tests/preprocess/qwen_pixel_norm_golden.rs` pins that arithmetic);
-// PARALLELIZATION MUST NOT CHANGE THESE.
+// Captured under serial normalize/patchify; parallelization must not change these.
 const EXPECTED: &[u64] = &[0x776d46f52782791d, 0x12257fb9b357d2d1, 0xcfe5dc6b41292ea5];
 
 fn fingerprint(w: u32, h: u32) -> (u64, usize) {

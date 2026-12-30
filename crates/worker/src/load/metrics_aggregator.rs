@@ -10,15 +10,8 @@ pub struct MetricPack {
 type PrometheusExposition = MetricsExposition<PrometheusType, PrometheusValue>;
 type PrometheusFamily = MetricFamily<PrometheusType, PrometheusValue>;
 
-/// Aggregate Prometheus metrics scraped from multiple sources into a unified one.
-///
-/// `openmetrics_parser`'s Prometheus grammar requires metric names to start with
-/// a lowercase letter followed by `[a-z0-9_]`, while the Prometheus text format
-/// allows colons, and engines prefix their metrics with one
-/// (the engine's name and a colon). Colons are swapped for
-/// an escape sequence before parsing and restored in the
-/// rendered output, so `/engine_metrics` exposes the exact metric names, HELP
-/// text, and label values the engines exported.
+/// `openmetrics_parser` rejects colons in metric names, which engines use as a prefix, so colons
+/// are escaped before parsing and restored in the output.
 pub fn aggregate_metrics(metric_packs: Vec<MetricPack>) -> anyhow::Result<String> {
     let colon_escape = unused_colon_escape(&metric_packs);
     let mut expositions = vec![];
@@ -45,11 +38,8 @@ pub fn aggregate_metrics(metric_packs: Vec<MetricPack>) -> anyhow::Result<String
     Ok(text)
 }
 
-/// The escape that stands in for `:` while parsing: `xsmgcolon{n}z` for the
-/// first `n` that occurs nowhere in the input. A literal escape can itself
-/// occur in a valid metric name, HELP text, or label, and picking an unused
-/// one keeps restoring colons from rewriting it. Only the first character is
-/// `x`, so adjacent escapes cannot combine into a false match.
+/// Picks an escape absent from the input so restoring colons cannot rewrite a literal one; only the
+/// first character is `x`, so adjacent escapes cannot combine.
 fn unused_colon_escape(metric_packs: &[MetricPack]) -> String {
     let mut n = 0u64;
     loop {
@@ -95,16 +85,11 @@ fn merge_exposition(
 }
 
 fn merge_family(a: PrometheusFamily, b: PrometheusFamily) -> anyhow::Result<PrometheusFamily> {
-    // When label schemas differ (e.g., prefill vs decode workers with different DP
-    // configs), pad missing labels with empty strings so both families share the
-    // same label set before merging.
     let (a, b) = align_labels(a, b);
     a.with_samples(b.into_iter_samples())
         .map_err(|e| anyhow::anyhow!("failed to merge samples: {e:?}"))
 }
 
-/// Ensure two families have identical label sets by padding missing labels with `""`.
-/// Returns both families unchanged if labels already match.
 fn align_labels(a: PrometheusFamily, b: PrometheusFamily) -> (PrometheusFamily, PrometheusFamily) {
     let a_names = a.get_label_names();
     let b_names = b.get_label_names();
@@ -126,7 +111,6 @@ fn align_labels(a: PrometheusFamily, b: PrometheusFamily) -> (PrometheusFamily, 
         }
     };
 
-    // Clone names before moving families into pad()
     let a_names = a_names.to_vec();
     let b_names = b_names.to_vec();
     (pad(a, &b_names), pad(b, &a_names))

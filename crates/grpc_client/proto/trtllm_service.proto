@@ -516,6 +516,10 @@ message GetLoadsResponse {
 
   // Per-DP-rank load metrics.
   repeated SchedulerLoad loads = 4;
+
+  // True when `dp_rank_count` states the servicer's managed rank width over
+  // real snapshots rather than a legacy `len(loads)` or placeholder rows.
+  bool dp_rank_count_verified = 5;
 }
 
 // One rank's load, field for field the vLLM service's SchedulerLoad so the
@@ -538,6 +542,9 @@ message SchedulerLoad {
   int32 num_waiting_uncached_tokens = 12;
   // Computed input tokens per active prefill second; absent if unknown or stale.
   optional double prefill_throughput = 13;
+  // True only for a rank the servicer zero-filled before its first snapshot.
+  // Older servicers omit this field. An idle reading alone implies nothing.
+  bool is_placeholder = 25;
 }
 
 // ============================================================================
@@ -578,12 +585,12 @@ message GetServerInfoResponse {
   // backend takes: "older" when the xgrammar installed beside the engine
   // predates the `optional`, `plus`, `star` and `token` nodes (0.1.33 is the
   // first release with them) and refuses a tag that carries one at compile
-  // time; "" for a current one, another backend, or a servicer that does not
-  // say. Flattened into the `structural_tag_vocabulary` worker label, by
-  // which the router spells such a worker's structural tags without
-  // `optional`, `plus` and `star`, the same language; a `token` node stays as
-  // derived, so a table that writes single-token markers still meets the
-  // older compiler's refusal.
+  // time; "xgrammar-0.2.7" from that release on; "" for one in between, another
+  // backend, or a servicer that does not say. Flattened into the
+  // `structural_tag_vocabulary` worker label, by which the router spells
+  // such a worker's structural tags without `optional`, `plus` and `star`,
+  // the same language; a `token` node stays as derived, so a table that
+  // writes single-token markers still meets the older compiler's refusal.
   string structural_tag_vocabulary = 7;
 
   // Where the engine starts applying a request's grammar (structured outputs)

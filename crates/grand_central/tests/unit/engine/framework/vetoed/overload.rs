@@ -1,35 +1,679 @@
-//! The rule for one list whose every worker is over its thresholds: the
-//! steer, the binding's word that sheds, and what the rule leaves alone.
-
 use super::*;
+use crate::document::spec::{FilterStage, HasCapacityParams};
 
-/// Every preset whose stages this build carries steers a pool that is
-/// over its thresholds on every worker to the fewest requests in flight,
-/// whatever its own stages would pick, and names the next fewest as
-/// alternates.
 #[test]
-fn a_pool_over_on_every_worker_goes_to_the_fewest_in_flight_under_every_preset() {
+fn an_overloaded_pool_uses_round_robin() {
     let pool = [over(0, 3), over(1, 1), over(2, 2)];
-    for preset in [
-        "random",
-        "round_robin",
-        "passthrough",
-        "power_of_two",
-        "least_load",
-    ] {
-        let engine = engine_of(preset, false);
-        for seed in 1..=8 {
+    let engine = engine_of("round_robin", false);
+    let mut firsts: Vec<u32> = (1..=3)
+        .map(|seed| {
             let decision = decide(&engine, &facts(seed), &pool);
-            assert_eq!(order(&decision), vec![1, 2, 0], "{preset}, seed {seed}");
             let pick = decision.pick().expect("a pick");
-            assert_eq!(pick.trace.survivors.get(), Some(3), "{preset}");
-            assert_eq!(pick.session_verdict, SessionVerdict::None, "{preset}");
+            assert_eq!(pick.trace.lifted, LiftedVeto::Overload);
+            assert_eq!(pick.trace.survivors.get(), Some(3));
+            assert_eq!(pick.session_verdict, SessionVerdict::None);
+            order(&decision)[0]
+        })
+        .collect();
+    firsts.sort_unstable();
+    assert_eq!(firsts, [0, 1, 2]);
+}
+
+#[test]
+fn an_overloaded_pool_uses_its_own_scores() {
+    let pool = [over(0, 3), over(1, 1), over(2, 2)];
+    let mut spec = PolicySpec::preset("round_robin").expect("the preset's form");
+    for profile in spec.profiles.values_mut() {
+        profile.score = vec!["least-requests".into()];
+        profile.pick = PickSpec::Name("best".into());
+    }
+    let engine = spec.validate().expect("the document builds");
+    for seed in 1..=4 {
+        let decision = decide(&engine, &facts(seed), &pool);
+        assert_eq!(order(&decision)[0], 1, "seed {seed}");
+    }
+}
+
+#[test]
+fn a_profile_that_refuses_sheds_a_pool_over_on_every_worker() {
+    let mut pool = [over(0, 3), over(1, 1)];
+    for row in &mut pool {
+        row.has_capacity = true;
+    }
+    let refusing = |refuse: Option<bool>| {
+        let mut spec = PolicySpec::preset("round_robin").expect("the preset's form");
+        let capacity = HasCapacityParams {
+            refuse_when_all_overloaded: refuse,
+            ..HasCapacityParams::default()
+        };
+        for profile in spec.profiles.values_mut() {
+            profile.filter = vec![
+                "healthy".into(),
+                FilterStage::HasCapacity(capacity.clone()).into(),
+            ];
+        }
+        spec.validate().expect("the document builds")
+    };
+    assert_eq!(
+        shed_of(&decide(&refusing(Some(true)), &facts(1), &pool)),
+        (ShedReason::Saturated, "not-overloaded")
+    );
+    for word in [None, Some(false)] {
+        let decision = decide(&refusing(word), &facts(1), &pool);
+        assert_eq!(decision.trace().lifted, LiftedVeto::Overload, "{word:?}");
+    }
+}
+
+#[test]
+fn a_document_with_no_binding_takes_its_profiles_refusal() {
+    let mut pool = [over(0, 3), over(1, 1)];
+    for row in &mut pool {
+        row.has_capacity = true;
+    }
+    let mut spec = PolicySpec::preset("round_robin").expect("the preset's form");
+    spec.bindings.clear();
+    let capacity = HasCapacityParams {
+        refuse_when_all_overloaded: Some(true),
+        ..HasCapacityParams::default()
+    };
+    for profile in spec.profiles.values_mut() {
+        profile.filter = vec![
+            "healthy".into(),
+            FilterStage::HasCapacity(capacity.clone()).into(),
+        ];
+    }
+    let engine = spec.validate().expect("the document builds");
+    assert_eq!(
+        shed_of(&decide(&engine, &facts(1), &pool)),
+        (ShedReason::Saturated, "not-overloaded")
+    );
+}
+
+fn check_overloaded(decision: &Decision, sheds: bool, binding: &str) {
+    assert_eq!(decision.pick().is_none(), sheds, "{binding}");
+    if sheds {
+        assert_eq!(shed_of(decision), (ShedReason::Saturated, "not-overloaded"));
+    } else {
+        assert_eq!(decision.trace().lifted, LiftedVeto::Overload);
+    }
+}
+
+#[test]
+fn a_shadow_uses_the_overload_rule_it_would_have_if_promoted() {
+    let mut row = over(0, 1);
+    row.has_capacity = true;
+    let (pool, cx) = (PoolFacts::default(), Constraints::default());
+    for (binding, live_sheds, shadow_sheds) in [
+        ("profile: bare, compare: refuse", false, true),
+        ("profile: refuse, compare: bare", true, false),
+        ("profile: steer, compare: refuse", false, true),
+        ("profile: refuse, compare: steer", true, false),
+        ("profile: bare, compare: steer", false, false),
+        (
+            "profile: bare, compare: other, canary: { profile: refuse, percent: 5 }",
+            true,
+            true,
+        ),
+        (
+            "profile: other, compare: bare, overload: { shed_when_all_vetoed: true }",
+            true,
+            true,
+        ),
+    ] {
+        let check = |spec: &PolicySpec, req: RequestFacts<'_>| {
+            let engine = spec.validate().expect(binding);
+            let scratch = &mut Scratch::new();
+            let live = engine.decide_keeping(&req, &pool, &[row], &cx, scratch);
+            let shadow = engine
+                .shadow(&req, &pool, &[row], &cx, scratch)
+                .expect("the shadow runs");
+            check_overloaded(&live, live_sheds, binding);
+            check_overloaded(&shadow, shadow_sheds, binding);
+        };
+        let mut spec = capacity_spec(binding);
+        check(&spec, facts(1));
+        for profile in spec.profiles.values_mut() {
+            profile.score = vec!["consistent-hash".into()];
+            profile.pick = PickSpec::Name("best".into());
+        }
+        check(&spec, keyed("k1"));
+    }
+}
+
+#[test]
+fn conflicting_explicit_refusals_fail_at_load_in_each_binding() {
+    for binding in [
+        "profile: refuse, canary: { profile: steer, percent: 5 }",
+        "plan: pd-pair, profile: { prefill: steer, decode: refuse }",
+        "plan: epd, profile: { prefill: bare, decode: refuse, encode: steer }",
+        "plan: pd-pair, profile: { prefill: bare, decode: other }, \
+         compare: { prefill: steer, decode: refuse }",
+        "plan: pd-pair, profile: { prefill: bare, decode: refuse }, compare: { prefill: steer }",
+        "plan: epd, profile: { prefill: bare, decode: other, encode: refuse }, \
+         compare: { prefill: steer }",
+        "profile: bare, compare: refuse, canary: { profile: steer, percent: 5 }",
+        "profile: other, compare: steer, overload: { shed_when_all_vetoed: true }",
+    ] {
+        let error = capacity_spec(binding).validate().expect_err(binding);
+        assert_eq!(
+            error.field_path(),
+            "profiles.steer.filter[1].has-capacity.refuse_when_all_overloaded",
+            "{binding}"
+        );
+    }
+}
+
+#[test]
+fn a_later_decode_cannot_change_its_pairs_overload_rule() {
+    let catalog = StageRegistry::builtin().following_first_decisions();
+    let canary = ", canary: { profile: { decode: refuse }, percent: 5 }";
+    for (plan, first, extra, later, shared, agrees) in [
+        ("pd-pair", "refuse", "", "bare", true, false),
+        ("pd-pair", "steer", "", "refuse", true, false),
+        ("pd-pair", "bare", canary, "bare", true, false),
+        ("pd-pair", "bare", canary, "refuse", true, true),
+        ("pd-pair", "steer", "", "bare", true, true),
+        ("pd-pair", "refuse", "", "bare", false, true),
+        ("epd", "bare", "", "refuse", true, false),
+        ("epd", "refuse", "", "refuse", true, true),
+    ] {
+        let side = if plan == "epd" { "encode" } else { "decode" };
+        let pair = |profile: &str| {
+            let decode = if plan == "epd" { ", decode: bare" } else { "" };
+            format!("plan: {plan}, profile: {{ prefill: bare, {side}: {profile}{decode} }}")
+        };
+        let model = if shared { "m" } else { "other" };
+        let mut spec = capacity_spec("profile: bare");
+        let bindings = format!(
+            "- {{ match: {{ model: m, prompt_tokens: {{ min: 8 }} }}, {}{extra} }}\n\
+             - {{ match: {{ model: {model} }}, {} }}",
+            pair(first),
+            pair(later)
+        );
+        spec.bindings = serde_yaml::from_str(&bindings).expect("two bindings");
+        let checked = spec.validate_in(&catalog, &[]).err();
+        let applied = AppliedSpec::validate_in(&spec, &catalog, &[]).err();
+        for result in [checked, applied] {
+            let path = result.as_ref().map(|error| error.field_path());
+            assert_eq!(
+                path.as_deref(),
+                (!agrees).then_some("bindings[1].profile"),
+                "{bindings}: {result:?}"
+            );
         }
     }
 }
 
-/// Under the binding's word the same pool is shed as saturated, by the
-/// overload filter's name.
+#[cfg(feature = "in-process")]
+#[test]
+fn pairs_share_the_rule_after_allowed_overrides_are_resolved() {
+    let catalog = StageRegistry::builtin().naming_profiles();
+    for (second, agrees) in [("bare", false), ("refuse", true)] {
+        let mut spec = capacity_spec(&format!(
+            "plan: pd-pair, profile: {{ prefill: bare, decode: {second} }}"
+        ));
+        spec.profiles.remove("steer");
+        let first = "{ match: { model: m, prompt_tokens: { min: 8 } }, plan: pd-pair, \
+                     profile: { prefill: bare, decode: bare }, override: allowed }";
+        spec.bindings
+            .insert(0, serde_yaml::from_str(first).expect("a pair"));
+        let built = AppliedSpec::validate_in(&spec, &catalog, &[]);
+        if agrees {
+            let mut applied = built.expect("both bindings refuse");
+            assert!(applied
+                .take_named()
+                .iter()
+                .any(|entry| entry.name.as_ref() == "refuse"));
+        } else {
+            assert_eq!(
+                built.expect_err("two different rules").field_path(),
+                "bindings[1].profile"
+            );
+        }
+    }
+}
+
+#[cfg(feature = "in-process")]
+#[test]
+fn a_binding_shares_its_refusal_with_the_profiles_a_request_can_name() {
+    let naming = StageRegistry::builtin().naming_profiles();
+    let spec = capacity_spec("profile: bare, override: allowed");
+    let conflict = spec
+        .validate_in(&naming, &[])
+        .expect_err("opposite settings");
+    assert_eq!(
+        conflict.field_path(),
+        "profiles.steer.filter[1].has-capacity.refuse_when_all_overloaded"
+    );
+    let mut row = over(0, 1);
+    row.has_capacity = true;
+    let (req, pool, cx) = (facts(1), PoolFacts::default(), Constraints::default());
+    for (binding, count, sheds, shadow_sheds) in [
+        ("profile: bare, override: allowed", 3, true, None),
+        ("profile: refuse, override: allowed", 3, true, None),
+        (
+            "profile: bare, override: allowed, compare: refuse",
+            2,
+            false,
+            Some(true),
+        ),
+        (
+            "profile: refuse, override: allowed, compare: bare",
+            2,
+            true,
+            Some(false),
+        ),
+    ] {
+        let mut spec = capacity_spec(binding);
+        spec.profiles.remove("steer");
+        let mut applied = AppliedSpec::validate_in(&spec, &naming, &[]).expect("one setting");
+        let named = applied.take_named();
+        assert_eq!(named.len(), count, "{binding}");
+        for profile in named {
+            let engine = profile.spec.as_ref().unwrap_or(&applied).engine();
+            let scratch = &mut Scratch::new();
+            let decision = engine.decide_keeping(&req, &pool, &[row], &cx, scratch);
+            check_overloaded(&decision, sheds, binding);
+            let shadow = engine.shadow(&req, &pool, &[row], &cx, scratch);
+            assert_eq!(shadow.is_some(), shadow_sheds.is_some(), "{binding}");
+            if let Some((shadow, sheds)) = shadow.zip(shadow_sheds) {
+                check_overloaded(&shadow, sheds, binding);
+            }
+        }
+    }
+}
+
+#[cfg(feature = "in-process")]
+fn check_promotion(engine: &Engine, shadow_sheds: bool, case: &str) {
+    let mut row = over(0, 1);
+    row.has_capacity = true;
+    let (req, pool, cx) = (facts(1), PoolFacts::default(), Constraints::default());
+    let scratch = &mut Scratch::new();
+    let live = engine.decide_keeping(&req, &pool, &[row], &cx, scratch);
+    let shadow = engine
+        .shadow(&req, &pool, &[row], &cx, scratch)
+        .expect(case);
+    check_overloaded(&live, true, case);
+    check_overloaded(&shadow, shadow_sheds, case);
+}
+
+#[cfg(feature = "in-process")]
+#[test]
+fn a_shadow_counts_the_overrides_left_after_promotion() {
+    let catalog = StageRegistry::builtin().naming_profiles();
+    for (other, retained) in [
+        ("profile: other", false),
+        ("profile: refuse", true),
+        (
+            "profile: other, canary: { profile: refuse, percent: 5 }",
+            true,
+        ),
+    ] {
+        for shadow in ["bare", "steer"] {
+            let mut spec = capacity_spec(&format!(
+                "profile: refuse, compare: {shadow}, override: allowed"
+            ));
+            if shadow == "bare" {
+                spec.profiles.remove("steer");
+            }
+            let binding = format!("{{ match: {{ model: legacy }}, {other} }}");
+            spec.bindings
+                .insert(0, serde_yaml::from_str(&binding).expect("another binding"));
+            let built = spec.validate_in(&catalog, &[]);
+            if retained && shadow == "steer" {
+                assert_eq!(
+                    built.expect_err(other).field_path(),
+                    "profiles.refuse.filter[1].has-capacity.refuse_when_all_overloaded"
+                );
+                continue;
+            }
+            check_promotion(&built.expect(other), retained, other);
+        }
+    }
+}
+
+#[cfg(feature = "in-process")]
+#[test]
+fn the_one_judgment_of_an_override_decides_both_its_installation_and_the_binding_rule() {
+    use crate::document::spec::{ProfileNames, SpecError};
+
+    for (accepts, digested) in [(false, false), (true, false), (false, true), (true, true)] {
+        let checks = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::clone(&checks);
+        let catalog = StageRegistry::builtin()
+            .naming_profiles()
+            .judged_by(move |doc| {
+                let profile = &doc.bindings[0].profile;
+                if matches!(profile, Some(ProfileNames::One(name)) if name == "refuse") {
+                    let first = seen.fetch_add(1, Ordering::Relaxed) == 0;
+                    if first != accepts {
+                        return Err(SpecError::Kind("refused override".into()));
+                    }
+                }
+                Ok(())
+            });
+        let mut spec = capacity_spec("profile: bare, override: allowed");
+        spec.profiles.remove("steer");
+        let mut applied = if digested {
+            let digest = spec.digest().expect("the submitted revision");
+            AppliedSpec::validate_digested(&spec, digest, &catalog, &[])
+        } else {
+            AppliedSpec::validate_in(&spec, &catalog, &[])
+        }
+        .expect("valid binding");
+        let mut row = over(0, 1);
+        row.has_capacity = true;
+        let named = applied.take_named();
+        assert_eq!(checks.load(Ordering::Relaxed), 1);
+        assert_eq!(named.len(), 2 + usize::from(accepts));
+        assert_eq!(named.iter().any(|n| n.name.as_ref() == "refuse"), accepts);
+        for name in named {
+            let engine = name.spec.as_ref().unwrap_or(&applied).engine();
+            check_overloaded(&decide(engine, &facts(1), &[row]), accepts, &name.name);
+        }
+    }
+}
+
+#[cfg(all(
+    feature = "in-process",
+    feature = "operator",
+    any(target_os = "linux", target_os = "macos")
+))]
+#[test]
+fn an_audit_uses_only_overrides_present_in_the_audited_revision() {
+    use crate::{
+        document::operator::{spec_store::SpecStore, DocumentManager, Format},
+        store::MemoryStore,
+    };
+
+    let revision = |profile: &str, spare: bool, legacy: Option<&str>| {
+        let mut spec = capacity_spec("profile: chat, override: allowed");
+        spec.generation = 0;
+        let examples = std::mem::take(&mut spec.profiles);
+        spec.profiles
+            .insert("chat".into(), examples[profile].clone());
+        if spare {
+            spec.profiles
+                .insert("spare".into(), examples["refuse"].clone());
+        }
+        if let Some(name) = legacy {
+            let binding = format!("{{ match: {{ model: legacy }}, profile: {name} }}");
+            spec.bindings
+                .insert(0, serde_yaml::from_str(&binding).expect("a second binding"));
+        }
+        serde_yaml::to_string(&spec)
+            .expect("a revision")
+            .into_bytes()
+    };
+    let dir = tempfile::tempdir().expect("a spec directory");
+    let store = Arc::new(MemoryStore::new());
+    let catalog = Arc::new(StageRegistry::builtin().naming_profiles());
+    let manager = DocumentManager::new(Arc::clone(&store), Arc::clone(&catalog), Vec::new());
+    let files = SpecStore::open(dir.path().to_owned()).expect("a spec store");
+    manager
+        .bind_store(files, || false)
+        .expect("the store binds");
+    let enforce = |live| {
+        manager
+            .enforce("", live, Format::Yaml)
+            .expect("no guard")
+            .ran
+            .expect("standing revision");
+    };
+    let check = |profile: &str, spare, legacy: Option<&str>, expected: &[&str]| {
+        let audit = manager
+            .audit("", revision(profile, spare, legacy), Format::Yaml)
+            .expect("no guard")
+            .ran;
+        if profile == "steer" && spare {
+            assert_eq!(
+                audit.expect_err("conflicting overrides").field_path(),
+                "profiles.spare.filter[1].has-capacity.refuse_when_all_overloaded"
+            );
+            return;
+        }
+        audit.expect("the two revisions validate independently");
+        check_promotion(store.snapshot().spec().engine(), spare, profile);
+        let held = manager.document(0).expect("the composed revision");
+        let spec = held.format.read(&held.document).expect("a saved audit");
+        let mut applied = AppliedSpec::validate_in(&spec, &catalog, &[]).expect("a reload");
+        check_promotion(applied.engine(), spare, profile);
+        let named = applied.take_named();
+        let live: Vec<_> = named.iter().map(|entry| entry.name.as_ref()).collect();
+        assert_eq!(live, expected, "only standing names are public");
+    };
+    let both = &["chat", "spare"];
+    enforce(revision("bare", true, None));
+    for profile in ["steer", "other"] {
+        for spare in [false, true] {
+            check(profile, spare, None, both);
+        }
+    }
+    for had_spare in [false, true] {
+        let expected: &[&str] = if had_spare { both } else { &["chat"] };
+        enforce(revision("refuse", had_spare, Some("chat")));
+        check("bare", true, Some("spare"), expected);
+        check("bare", false, Some("chat"), expected);
+    }
+}
+
+#[cfg(feature = "in-process")]
+#[test]
+fn an_audit_resolves_overrides_among_the_profiles_of_each_revision() {
+    let catalog = StageRegistry::builtin().naming_profiles();
+    let mut row = over(0, 1);
+    row.has_capacity = true;
+    let (pool, cx) = (PoolFacts::default(), Constraints::default());
+    let same = ["chat", "batch"];
+    let renamed = ["new-chat", "new-batch"];
+    let still_bound = "- {match: {model: legacy}, profile: chat}\n";
+    for (live, audit, names, unchanged, [live_sheds, shadow_sheds]) in [
+        (
+            ["refuse", "refuse"],
+            ["bare", "bare"],
+            same,
+            "",
+            [true, false],
+        ),
+        (
+            ["bare", "bare"],
+            ["refuse", "other"],
+            same,
+            "",
+            [false, true],
+        ),
+        (
+            ["bare", "refuse"],
+            ["steer", "bare"],
+            same,
+            "",
+            [true, false],
+        ),
+        (
+            ["refuse", "refuse"],
+            ["bare", "bare"],
+            renamed,
+            "",
+            [true, false],
+        ),
+        (
+            ["refuse", "refuse"],
+            ["bare", "bare"],
+            renamed,
+            still_bound,
+            [true, true],
+        ),
+    ] {
+        let mut spec = capacity_spec("profile: bare");
+        let profiles = std::mem::take(&mut spec.profiles);
+        for (i, name) in ["chat", "batch"].into_iter().enumerate() {
+            spec.profiles.insert(name.into(), profiles[live[i]].clone());
+            spec.profiles
+                .insert(format!("audit/{}", names[i]), profiles[audit[i]].clone());
+        }
+        let [chat, batch] = names;
+        spec.bindings = serde_yaml::from_str(&format!(
+            "{unchanged}- {{match: {{model: chat}}, profile: chat, compare: audit/{chat}, override: allowed}}\n\
+             - {{match: {{model: '*'}}, profile: batch, compare: audit/{batch}, override: allowed}}"
+        ))
+        .expect("two bindings with audited profiles");
+        let engine = spec.validate_in(&catalog, &[]).expect("valid revisions");
+        for model in ["chat", "batch"] {
+            let req = RequestFacts { model, ..facts(1) };
+            let scratch = &mut Scratch::new();
+            let live = engine.decide_keeping(&req, &pool, &[row], &cx, scratch);
+            let shadow = engine
+                .shadow(&req, &pool, &[row], &cx, scratch)
+                .expect("an audit");
+            check_overloaded(&live, live_sheds, model);
+            check_overloaded(&shadow, shadow_sheds, model);
+        }
+    }
+}
+
+#[cfg(all(
+    feature = "in-process",
+    feature = "operator",
+    any(target_os = "linux", target_os = "macos")
+))]
+#[test]
+fn an_audits_shadow_takes_each_bindings_rule_from_the_audited_revision() {
+    use crate::{
+        document::{
+            operator::{spec_store::SpecStore, DocumentManager, Format},
+            spec::{ProfileNames, SpecError},
+        },
+        engine::framework::vetoed::AllVetoed,
+        store::MemoryStore,
+    };
+
+    let profile =
+        |capacity: &str, pick: &str| format!("{{ filter: [healthy, {capacity}], pick: {pick} }}");
+    let says = |refuses| format!("{{has-capacity: {{refuse_when_all_overloaded: {refuses}}}}}");
+    let bare = profile("has-capacity", "round-robin");
+    let random = profile("has-capacity", "random");
+    let refuse = profile(&says(true), "round-robin");
+    let steer = profile(&says(false), "round-robin");
+    let manual_refuse = profile(&says(true), "manual");
+    let manual_steer = profile(&says(false), "manual");
+    let revision = |profiles: &[(&str, &String)], [legacy, prefill]: [&str; 2]| {
+        let profiles: String = profiles
+            .iter()
+            .map(|(name, profile)| format!("  {name}: {profile}\n"))
+            .collect();
+        format!(
+            "apiVersion: smg.policy/v1\ngeneration: 0\nview: {{ headers: [x-session-id], routing_key: {{ sources: [{{ header: x-session-id }}] }} }}\n\
+             sessions:\n  sticky: {{ sides: [prefill] }}\n\
+             profiles:\n{profiles}bindings:\n  - {{ match: {{ model: legacy }}, profile: {legacy} }}\n  \
+             - {{ match: {{ model: \"*\" }}, plan: pd-pair, sessions: sticky, override: allowed, \
+             profile: {{ prefill: {prefill}, decode: dec }} }}\n"
+        )
+    };
+    let dir = tempfile::tempdir().expect("a spec directory");
+    let store = Arc::new(MemoryStore::new());
+    let catalog = StageRegistry::builtin()
+        .naming_profiles()
+        .judged_by(|document| {
+            let bound = document
+                .bindings
+                .iter()
+                .flat_map(|binding| &binding.profile);
+            match bound
+                .flat_map(ProfileNames::names)
+                .find(|name| name.starts_with("audit/"))
+            {
+                Some(name) => Err(SpecError::Kind(format!("{name} bound live"))),
+                None => Ok(()),
+            }
+        });
+    let catalog = Arc::new(catalog);
+    let manager = DocumentManager::new(Arc::clone(&store), Arc::clone(&catalog), Vec::new());
+    let files = SpecStore::open(dir.path().to_owned()).expect("a spec store");
+    manager
+        .bind_store(files, || false)
+        .expect("the store binds");
+    let live_rules = |engine: &Engine| -> Vec<AllVetoed> {
+        engine.bindings.iter().map(|entry| entry.vetoed).collect()
+    };
+    let rule = |sheds| {
+        if sheds {
+            AllVetoed::Shed
+        } else {
+            AllVetoed::Steer
+        }
+    };
+    let renaming = |renamed, dec, shared| [("renamed", renamed), ("dec", dec), ("shared", shared)];
+    let (renames, stops) = (["shared", "renamed"], ["shared", "stop"]);
+    for (standing, held, audited, audits, sheds) in [
+        (
+            &[("shared", &bare), ("dec", &bare)][..],
+            ["shared"; 2],
+            &renaming(&bare, &steer, &manual_refuse)[..],
+            renames,
+            [true, false],
+        ),
+        (
+            &[("shared", &bare), ("dec", &bare)][..],
+            ["shared"; 2],
+            &renaming(&bare, &random, &refuse)[..],
+            renames,
+            [true, true],
+        ),
+        (
+            &[("shared", &refuse), ("dec", &bare)][..],
+            ["shared"; 2],
+            &renaming(&refuse, &random, &manual_steer)[..],
+            renames,
+            [false, true],
+        ),
+        (
+            &[("shared", &bare), ("dec", &bare), ("spare", &refuse)][..],
+            ["shared"; 2],
+            &renaming(&bare, &steer, &random)[..],
+            renames,
+            [false, false],
+        ),
+        (
+            &[("shared", &bare), ("dec", &bare), ("stop", &refuse)][..],
+            stops,
+            &[
+                ("kept", &bare),
+                ("shared", &random),
+                ("dec", &bare),
+                ("stop", &refuse),
+            ][..],
+            ["kept", "shared"],
+            [false, true],
+        ),
+        (
+            &[("shared", &bare), ("dec", &bare), ("stop", &refuse)][..],
+            stops,
+            &[("shared", &bare), ("dec", &bare), ("stop", &refuse)][..],
+            ["shared"; 2],
+            [false, true],
+        ),
+    ] {
+        manager
+            .enforce("", revision(standing, held).into_bytes(), Format::Yaml)
+            .expect("no guard")
+            .ran
+            .expect("the standing revision");
+        let audited = revision(audited, audits);
+        let alone: PolicySpec = serde_yaml::from_str(&audited).expect("a revision");
+        let lives = live_rules(&alone.validate_in(&catalog, &[]).expect("a valid revision"));
+        manager
+            .audit("", audited.clone().into_bytes(), Format::Yaml)
+            .expect("no guard")
+            .ran
+            .expect(&audited);
+        let composed = store.snapshot();
+        let shadow_rules = composed.spec().engine().shadow_rules.iter();
+        let shadows: Vec<_> = shadow_rules.map(|rule| rule.1).collect();
+        assert_eq!(shadows, lives, "{audited}");
+        assert_eq!(shadows, sheds.map(rule), "{audited}");
+    }
+}
+
 #[test]
 fn the_same_pool_is_shed_as_saturated_under_the_bindings_word() {
     let pool = [over(0, 3), over(1, 1), over(2, 2)];
@@ -43,15 +687,276 @@ fn the_same_pool_is_shed_as_saturated_under_the_bindings_word() {
     }
 }
 
-/// A hard filter listed behind the overload filter does not hide an
-/// all-vetoed pool: the one worker with a free slot is over its
-/// thresholds and the free worker has no slot, so the later filter empties
-/// the pass, and the request still goes to the usable worker. The answer
-/// is the same with the two filters listed the other way round. Where no
-/// worker has a slot, lifting the veto gains nothing and the shed names
-/// the filter that says why, also when the veto itself emptied the first
-/// pass. A binding that sheds answers at the stage that emptied its
-/// pass, as before.
+#[test]
+fn a_single_encode_item_requires_a_compatible_slot_to_report_overload() {
+    let engine =
+        capacity_spec("plan: epd, profile: { prefill: bare, decode: bare, encode: refuse }")
+            .validate()
+            .expect("an encode profile that refuses overload");
+    let item = RequestFacts {
+        phase: Phase::Encode,
+        ..facts(1)
+    };
+    for (compatible, slot, healthy, stalled, reason, stage) in [
+        (
+            true,
+            true,
+            true,
+            false,
+            ShedReason::Saturated,
+            "not-overloaded",
+        ),
+        (
+            true,
+            true,
+            true,
+            true,
+            ShedReason::Saturated,
+            "not-overloaded",
+        ),
+        (
+            true,
+            false,
+            true,
+            false,
+            ShedReason::NoEndpoints,
+            "has-capacity",
+        ),
+        (true, true, false, false, ShedReason::NoEndpoints, "healthy"),
+        (
+            false,
+            true,
+            true,
+            false,
+            ShedReason::NoEndpoints,
+            "ec-compatible",
+        ),
+    ] {
+        let mut encoder = over(0, 1);
+        encoder.ec_compatible = compatible;
+        encoder.has_capacity = slot;
+        encoder.health.healthy = healthy;
+        encoder.health.stalled = stalled;
+        assert_eq!(
+            shed_of(&decide(&engine, &item, &[encoder])),
+            (reason, stage)
+        );
+    }
+}
+
+#[test]
+fn the_fold_and_the_stages_apply_only_the_declared_filters() {
+    use crate::engine::framework::FOLD_LEAD;
+
+    for (filters, checks_health) in [
+        (&["not-overloaded"][..], false),
+        (&["not-overloaded", "has-capacity"][..], false),
+        (&["has-capacity", "not-overloaded"][..], false),
+        (&["healthy", "not-overloaded"][..], true),
+        (&["not-overloaded", "healthy"][..], true),
+    ] {
+        let engine = engine_filtering(filters, true);
+        for free in [0, FOLD_LEAD] {
+            let mut pool: Vec<_> = (0..=FOLD_LEAD as u32).map(|i| over(i, 0)).collect();
+            pool[free].has_capacity = true;
+            pool[free].health.overloaded = false;
+            pool[free].health.breaker_open = true;
+            let decision = decide(&engine, &facts(1), &pool);
+            if checks_health {
+                assert_eq!(
+                    shed_of(&decision),
+                    (ShedReason::Saturated, "not-overloaded"),
+                    "{filters:?}, free at {free}"
+                );
+            } else {
+                let picked = decision.pick().and_then(|pick| pick.targets.first());
+                assert_eq!(
+                    picked.map(|target| target.position),
+                    Some(pool[free].position),
+                    "{filters:?}, free at {free}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn holds_at_a_few_places_survive_the_liveness_pass() {
+    let mut pool: Vec<_> = (0..512).map(|i| over(i, 0)).collect();
+    pool[511].health.overloaded = false;
+    let first = &[0][..];
+    let last = &[511][..];
+    let both = &[0, 511][..];
+    let unavailable = Some((ShedReason::NoEndpoints, "healthy"));
+    let saturated = Some((ShedReason::Saturated, "not-overloaded"));
+    for filters in [["not-overloaded", "healthy"], ["healthy", "not-overloaded"]] {
+        let engine = engine_filtering(&filters, true);
+        let mut scratch = Scratch::new();
+        for (places, stalled, held, shed) in [
+            (last, last, last, unavailable),
+            (first, first, first, unavailable),
+            (both, last, last, saturated),
+            (both, both, last, saturated),
+            (both, last, &[][..], None),
+            (both, both, &[][..], None),
+        ] {
+            let cx = Constraints {
+                stalled,
+                held,
+                places: Some(places),
+                ..Constraints::default()
+            };
+            let decision =
+                engine.decide(&facts(1), &PoolFacts::default(), &pool, &cx, &mut scratch);
+            if let Some(expected) = shed {
+                assert_eq!(shed_of(&decision), expected, "{filters:?}, {cx:?}");
+            } else {
+                assert_eq!(order(&decision), last, "{filters:?}, {cx:?}");
+                assert_eq!(decision.trace().lifted, LiftedVeto::Liveness);
+            }
+        }
+    }
+}
+
+const HARD_FILTER_ORDERS: [[&str; 3]; 6] = [
+    ["healthy", "not-overloaded", "has-capacity"],
+    ["healthy", "has-capacity", "not-overloaded"],
+    ["not-overloaded", "healthy", "has-capacity"],
+    ["not-overloaded", "has-capacity", "healthy"],
+    ["has-capacity", "healthy", "not-overloaded"],
+    ["has-capacity", "not-overloaded", "healthy"],
+];
+
+#[test]
+fn strict_capacity_names_overload_in_every_filter_order() {
+    for filters in HARD_FILTER_ORDERS {
+        let engine = engine_filtering(&filters, true);
+        let mut pool = [over(0, 4), over(1, 1)];
+        assert_eq!(
+            shed_of(&decide(&engine, &facts(1), &pool)),
+            (ShedReason::NoEndpoints, "has-capacity"),
+            "{filters:?}"
+        );
+        for row in &mut pool {
+            row.has_capacity = true;
+        }
+        assert_eq!(
+            shed_of(&decide(&engine, &facts(1), &pool)),
+            (ShedReason::Saturated, "not-overloaded"),
+            "{filters:?}"
+        );
+        pool[1].health.stalled = true;
+        for room in [true, false] {
+            pool[0].has_capacity = room;
+            pool[1].health.overloaded = true;
+            assert_eq!(
+                shed_of(&decide(&engine, &facts(1), &pool)),
+                (ShedReason::Saturated, "not-overloaded"),
+                "{filters:?}, capacity on first={room}"
+            );
+            pool[1].health.overloaded = false;
+            let live = decide(&engine, &facts(1), &pool);
+            assert_eq!(order(&live), [1], "{filters:?}, capacity on first={room}");
+            assert_eq!(live.trace().lifted, LiftedVeto::Liveness);
+        }
+    }
+}
+
+#[derive(Debug)]
+struct FirstOnly;
+
+impl Filter for FirstOnly {
+    fn name(&self) -> &'static str {
+        "first-only"
+    }
+
+    fn keep(&self, _: &RequestFacts<'_>, row: &Candidate, _: &Constraints<'_>) -> bool {
+        row.position == 0
+    }
+}
+
+#[test]
+fn a_shed_is_saturated_only_where_the_overload_veto_alone_refuses_every_worker() {
+    let free = |position| {
+        let mut row = over(position, 0);
+        row.health.overloaded = false;
+        row
+    };
+    let blocked = |mut row: Candidate| {
+        row.health.breaker_open = true;
+        row
+    };
+    let doubted = |mut row: Candidate| {
+        row.health.stalled = true;
+        row
+    };
+    let unavailable = Some(ShedReason::NoEndpoints);
+    let saturated = Some(ShedReason::Saturated);
+    // Row 0 is the one row the host's filter keeps; `None` is the liveness pick of it.
+    let cases = [
+        ([blocked(free(0)), over(1, 0)], unavailable),
+        ([blocked(over(0, 0)), over(1, 0)], unavailable),
+        ([over(0, 0), blocked(free(1))], saturated),
+        ([doubted(over(0, 0)), free(1)], saturated),
+        ([doubted(free(0)), over(1, 0)], None),
+    ];
+    let orders = [
+        [0, 1, 2],
+        [0, 2, 1],
+        [1, 0, 2],
+        [1, 2, 0],
+        [2, 0, 1],
+        [2, 1, 0],
+    ];
+    let listed_again = orders.map(|[first, second, third]| vec![first, second, third, 0]);
+    for stages in orders.map(Vec::from).into_iter().chain(listed_again) {
+        let filters: Vec<Box<dyn Filter>> = stages
+            .iter()
+            .map(|stage| -> Box<dyn Filter> {
+                match stage {
+                    0 => Box::new(NotOverloaded),
+                    1 => Box::new(FirstOnly),
+                    _ => Box::new(Healthy),
+                }
+            })
+            .collect();
+        let names: Vec<_> = filters.iter().map(|filter| filter.name()).collect();
+        let profile = Profile {
+            name: "host".into(),
+            filters,
+            scorers: vec![],
+            picker: Box::new(Best),
+        };
+        let binding = Binding {
+            model: "*".into(),
+            plan: Plan::Single,
+            profile: 0,
+            decode_profile: None,
+            shadow: None,
+            decode_shadow: None,
+            sessions: None,
+        };
+        let mut engine = Engine::new(vec![profile], vec![binding], 1, Needs::default());
+        engine.shed_when_all_vetoed(0);
+        for (pool, expected) in &cases {
+            let decision = decide(&engine, &facts(1), pool);
+            match expected {
+                Some(reason) => {
+                    let (shed, stage) = shed_of(&decision);
+                    assert_eq!(shed, *reason, "{names:?}, {pool:?}");
+                    if shed == ShedReason::Saturated {
+                        assert_eq!(stage, "not-overloaded", "{names:?}");
+                    }
+                }
+                None => {
+                    assert_eq!(order(&decision), [0], "{names:?}");
+                    assert_eq!(decision.trace().lifted, LiftedVeto::Liveness);
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn a_hard_filter_behind_the_veto_does_not_hide_an_all_vetoed_pool() {
     let mut pool = [over(0, 4), over(1, 0)];
@@ -62,27 +967,23 @@ fn a_hard_filter_behind_the_veto_does_not_hide_an_all_vetoed_pool() {
     for filters in [behind, ahead] {
         let decision = decide(&engine_filtering(&filters, false), &facts(1), &pool);
         assert_eq!(order(&decision), vec![0], "{filters:?}");
-    }
-    assert_eq!(
-        shed_of(&decide(&engine_filtering(&behind, true), &facts(1), &pool)),
-        (ShedReason::NoEndpoints, "has-capacity")
-    );
-    assert_eq!(
-        shed_of(&decide(&engine_filtering(&ahead, true), &facts(1), &pool)),
-        (ShedReason::Saturated, "not-overloaded")
-    );
-    pool[0].has_capacity = false;
-    for filters in [behind, ahead] {
-        let decision = decide(&engine_filtering(&filters, false), &facts(1), &pool);
+        let decision = decide(&engine_filtering(&filters, true), &facts(1), &pool);
         assert_eq!(
             shed_of(&decision),
-            (ShedReason::NoEndpoints, "has-capacity"),
-            "{filters:?}"
+            (ShedReason::Saturated, "not-overloaded")
         );
     }
-    // Every worker over its thresholds and none with a slot: the veto
-    // empties the first pass, the later filter empties the second, and
-    // the shed names that filter, not the veto.
+    pool[0].has_capacity = false;
+    for filters in [behind, ahead] {
+        for strict in [true, false] {
+            let decision = decide(&engine_filtering(&filters, strict), &facts(1), &pool);
+            assert_eq!(
+                shed_of(&decision),
+                (ShedReason::NoEndpoints, "has-capacity"),
+                "{filters:?}"
+            );
+        }
+    }
     pool[1].health.overloaded = true;
     assert_eq!(
         shed_of(&decide(&engine_filtering(&behind, false), &facts(1), &pool)),
@@ -90,22 +991,8 @@ fn a_hard_filter_behind_the_veto_does_not_hide_an_all_vetoed_pool() {
     );
 }
 
-/// The law the example above is one instance of: the overload veto is the
-/// one filter that steps aside, so the pool is what the hard filters keep
-/// less the vetoed, or what the hard filters keep when that leaves
-/// nobody. Under every order of three hard filters (one of them the
-/// veto) the steer is the same two workers, fewest in flight first; and
-/// with one usable worker under its thresholds every order picks it.
 #[test]
 fn the_pick_is_the_same_under_every_order_of_the_hard_filters() {
-    let orders = [
-        ["healthy", "not-overloaded", "has-capacity"],
-        ["healthy", "has-capacity", "not-overloaded"],
-        ["not-overloaded", "healthy", "has-capacity"],
-        ["not-overloaded", "has-capacity", "healthy"],
-        ["has-capacity", "healthy", "not-overloaded"],
-        ["has-capacity", "not-overloaded", "healthy"],
-    ];
     // Usable and over its thresholds: rows 0 and 3. Row 1 is free with no
     // slot; row 2 is free with a slot and draining.
     let mut pool = [over(0, 4), over(1, 0), over(2, 0), over(3, 6)];
@@ -115,7 +1002,7 @@ fn the_pick_is_the_same_under_every_order_of_the_hard_filters() {
     pool[2].has_capacity = true;
     pool[2].health.draining = true;
     pool[3].has_capacity = true;
-    for hard in orders {
+    for hard in HARD_FILTER_ORDERS {
         let filters = [hard[0], hard[1], hard[2], "not-tried"];
         let engine = engine_filtering(&filters, false);
         for seed in 1..=4 {
@@ -123,20 +1010,17 @@ fn the_pick_is_the_same_under_every_order_of_the_hard_filters() {
             assert_eq!(order(&decision), vec![0, 3], "{hard:?}, seed {seed}");
         }
     }
-    // Row 1 gains a slot: one usable worker under its thresholds.
     pool[1].has_capacity = true;
-    for hard in orders {
+    for hard in HARD_FILTER_ORDERS {
         let filters = [hard[0], hard[1], hard[2], "not-tried"];
         let decision = decide(&engine_filtering(&filters, false), &facts(1), &pool);
         assert_eq!(order(&decision), vec![1], "{hard:?}");
     }
 }
 
-/// Equal counts are one tie, drawn by the decision's seed over the tied
-/// rows alone: a row that holds more is never drawn.
 #[test]
 fn a_tie_is_drawn_by_the_seed_over_the_tied_rows_alone() {
-    let engine = engine_of("round_robin", false);
+    let engine = by_load(false);
     let pool = [over(0, 2), over(1, 2), over(2, 5)];
     let mut firsts = [0u32; 3];
     for seed in 1..=600 {
@@ -147,10 +1031,6 @@ fn a_tie_is_drawn_by_the_seed_over_the_tied_rows_alone() {
     assert!(firsts[0] > 200 && firsts[1] > 200, "{firsts:?}");
 }
 
-/// A worker that is down, draining or behind an open breaker is not
-/// usable: it is never the steer, however few requests it holds. A
-/// doubted worker is the last to be taken, once no worker over its
-/// thresholds alone is left.
 #[test]
 fn a_worker_another_veto_refuses_is_never_the_steer() {
     let engine = engine_of("least_load", false);
@@ -160,10 +1040,8 @@ fn a_worker_another_veto_refuses_is_never_the_steer() {
     pool[2].health.stalled = true;
     pool[3].health.breaker_open = true;
     assert_eq!(order(&decide(&engine, &facts(1), &pool)), vec![4]);
-    // With no worker over its thresholds alone the doubted one is taken.
     pool[4].health.healthy = false;
     assert_eq!(order(&decide(&engine, &facts(1), &pool)), vec![2]);
-    // With no usable row left the stage that refused them names the shed.
     pool[2].health.healthy = false;
     assert_eq!(
         shed_of(&decide(&engine, &facts(1), &pool)),
@@ -171,8 +1049,6 @@ fn a_worker_another_veto_refuses_is_never_the_steer() {
     );
 }
 
-/// A worker under its thresholds takes the request by the profile's own
-/// stages: the rule runs only when the overload filter leaves nobody.
 #[test]
 fn a_worker_under_its_thresholds_keeps_the_profiles_own_pick() {
     let engine = engine_of("passthrough", false);
@@ -181,11 +1057,9 @@ fn a_worker_under_its_thresholds_keeps_the_profiles_own_pick() {
     assert_eq!(order(&decide(&engine, &facts(1), &pool))[0], 1);
 }
 
-/// The retry's tried list does not narrow the steer: a worker an earlier
-/// attempt tried is taken again when it holds the fewest requests.
 #[test]
 fn a_tried_worker_is_taken_again_when_it_holds_the_fewest() {
-    let engine = engine_of("round_robin", false);
+    let engine = by_load(false);
     let pool = [over(0, 3), over(1, 1), over(2, 2)];
     let tried = [WorkerId(101)];
     let retry = RequestFacts {
@@ -196,12 +1070,9 @@ fn a_tried_worker_is_taken_again_when_it_holds_the_fewest() {
     assert_eq!(order(&decide(&engine, &retry, &pool)), vec![1, 2, 0]);
 }
 
-/// The host's list of workers it just failed to reach stays in the
-/// lifted pass: the steer passes over such a worker while another usable
-/// one stands, whatever it holds, and takes it as the last resort.
 #[test]
 fn a_worker_the_host_failed_to_reach_is_the_steers_last_resort() {
-    let engine = engine_of("round_robin", false);
+    let engine = by_load(false);
     let pool = [over(0, 3), over(1, 1), over(2, 2)];
     let steer = |unreachable: &[WorkerId]| {
         let cx = Constraints {
@@ -223,10 +1094,6 @@ fn a_worker_the_host_failed_to_reach_is_the_steers_last_resort() {
     assert_eq!(steer(&every), vec![1, 2, 0]);
 }
 
-/// Under every preset a retry is steered past the workers its host
-/// failed to reach: three attempts over a pool over on every worker
-/// take its three workers by their requests in flight, and each pick
-/// says the lifted veto.
 #[test]
 fn a_retry_leaves_the_workers_the_host_failed_to_reach() {
     let pool = [over(0, 3), over(1, 1), over(2, 2)];
@@ -270,40 +1137,36 @@ fn a_retry_leaves_the_workers_the_host_failed_to_reach() {
         }
         read.push((preset, firsts));
     }
+    for (_, firsts) in &mut read {
+        firsts.sort_unstable();
+    }
     assert!(
-        read.iter().all(|(_, firsts)| firsts == &[1, 2, 0]),
+        read.iter().all(|(_, firsts)| firsts == &[0, 1, 2]),
         "{read:?}"
     );
 }
 
-/// A steered pick says the veto the rule lifted, the mark a host counts
-/// such picks from. A pick the profile's own stages made says
-/// none, and so does the shed of a binding that sheds.
 #[test]
 fn a_steered_pick_says_the_veto_it_lifted() {
-    let engine = engine_of("round_robin", false);
+    let engine = by_load(false);
     let steered = decide(&engine, &facts(1), &[over(0, 3), over(1, 1)]);
     assert_eq!(steered.trace().lifted, LiftedVeto::Overload);
     let mut under = over(1, 1);
     under.health.overloaded = false;
     let kept = decide(&engine, &facts(1), &[over(0, 3), under]);
     assert_eq!(kept.trace().lifted, LiftedVeto::None);
-    let shedding = engine_of("round_robin", true);
+    let shedding = by_load(true);
     let shed = decide(&shedding, &facts(1), &[over(0, 3), over(1, 1)]);
     assert_eq!(shed.trace().lifted, LiftedVeto::None);
 }
 
-/// A binding the engine does not hold cannot be told to shed: the index
-/// is the validator's own, and a debug build refuses any other.
 #[test]
 #[cfg_attr(debug_assertions, should_panic(expected = "is not built"))]
 fn a_binding_the_engine_does_not_hold_is_refused_in_a_debug_build() {
-    let mut engine = engine_of("round_robin", false);
+    let mut engine = by_load(false);
     engine.shed_when_all_vetoed(7);
 }
 
-/// A host's lift puts the decision outside the veto: the filter keeps
-/// every row and the profile's own stages pick.
 #[test]
 fn a_hosts_lift_keeps_the_profiles_own_pick() {
     let engine = engine_of("passthrough", false);
@@ -322,14 +1185,9 @@ fn a_hosts_lift_keeps_the_profiles_own_pick() {
     assert_eq!(order(&decision)[0], 0, "the first survivor, as listed");
 }
 
-/// A pool a picker draws from ends in the same rule. The rows the draw
-/// names are refused as every other row is, the whole pass keeps nobody
-/// either, and the binding's word answers: the fewest in flight, or the
-/// shed.
 #[test]
 fn a_pool_a_picker_draws_from_ends_in_the_same_rule() {
     let rows = u32::try_from(DRAW_FROM).expect("a small count") + 4;
-    // The fewest requests in flight stand on the last row.
     let pool: Vec<Candidate> = (0..rows).map(|at| over(at, rows - at)).collect();
     for preset in [
         "random",
@@ -342,12 +1200,8 @@ fn a_pool_a_picker_draws_from_ends_in_the_same_rule() {
         let shedding = engine_of(preset, true);
         for seed in 1..=8 {
             let steered = decide(&steering, &facts(seed), &pool);
-            assert_eq!(
-                order(&steered).first(),
-                Some(&(rows - 1)),
-                "{preset}, seed {seed}"
-            );
             let pick = steered.pick().expect("a pick");
+            assert_eq!(pick.trace.lifted, LiftedVeto::Overload, "{preset}");
             assert_eq!(pick.trace.survivors.get(), Some(rows), "{preset}");
             assert_eq!(
                 shed_of(&decide(&shedding, &facts(seed), &pool)),
@@ -358,16 +1212,9 @@ fn a_pool_a_picker_draws_from_ends_in_the_same_rule() {
     }
 }
 
-/// A request that names rows ends in the same rule. Under a picker the
-/// rows named join, the draw is asked for such a request: the rows it
-/// names are refused as every other row is, the whole pass keeps nobody
-/// either, and the binding's word answers: the fewest in flight, which
-/// no name stands on, or the shed.
 #[test]
 fn a_request_that_names_rows_ends_in_the_same_rule() {
     let rows = u32::try_from(DRAW_FROM).expect("a small count") + 4;
-    // The fewest requests in flight stand on the last row; the host
-    // names two others.
     let pool: Vec<Candidate> = (0..rows).map(|at| over(at, rows - at)).collect();
     static HASHES: [u64; 16] = [0; 16];
     let holders = [
@@ -395,8 +1242,8 @@ fn a_request_that_names_rows_ends_in_the_same_rule() {
             ..facts(seed)
         };
         let steered = decide(&steering, &naming, &pool);
-        assert_eq!(order(&steered).first(), Some(&(rows - 1)), "seed {seed}");
         let pick = steered.pick().expect("a pick");
+        assert_eq!(pick.trace.lifted, LiftedVeto::Overload, "seed {seed}");
         assert_eq!(pick.trace.survivors.get(), Some(rows), "seed {seed}");
         assert_eq!(
             shed_of(&decide(&shedding, &naming, &pool)),
@@ -406,11 +1253,6 @@ fn a_request_that_names_rows_ends_in_the_same_rule() {
     }
 }
 
-/// The word is the binding's and not the profile's: two bindings that
-/// share one profile answer each by its own, over a pool the whole pass
-/// decides and over one a picker draws from. The binding that sheds
-/// stands first and then second, so the place the validator names for
-/// it is read.
 #[test]
 fn two_bindings_of_one_profile_answer_each_by_its_own_word() {
     let sheds = || {
@@ -438,15 +1280,14 @@ fn two_bindings_of_one_profile_answer_each_by_its_own_word() {
             ("named", "m")
         };
         for rows in [3, drawn] {
-            // The fewest requests in flight stand on the last row.
             let pool: Vec<Candidate> = (0..rows).map(|at| over(at, rows - at)).collect();
             let steered = RequestFacts {
                 model: steers,
                 ..facts(1)
             };
             assert_eq!(
-                order(&decide(&engine, &steered, &pool)).first(),
-                Some(&(rows - 1)),
+                decide(&engine, &steered, &pool).trace().lifted,
+                LiftedVeto::Overload,
                 "{rows} rows, the shedding binding first: {shedding_first}"
             );
             let shed = RequestFacts {
@@ -462,23 +1303,16 @@ fn two_bindings_of_one_profile_answer_each_by_its_own_word() {
     }
 }
 
-/// A shed the veto had no part in is not filtered a second time: a pool
-/// emptied before the veto ran, a decision whose host lifted the veto
-/// itself and a pool with no row over its thresholds cost the one pass
-/// they cost without the rule. A pool with one row over its thresholds
-/// is filtered again, and sheds at the stage behind the veto.
 #[test]
 fn a_shed_the_veto_had_no_part_in_costs_one_pass() {
     let counted = |veto_first: bool| counted(Box::new(NotOverloaded), veto_first);
     let pool = [over(0, 1), over(1, 2)];
-    // Listed ahead of the veto: the veto never ran.
     let (engine, asked) = counted(false);
     assert_eq!(
         shed_of(&decide(&engine, &facts(1), &pool)),
         (ShedReason::NoEndpoints, "refuses")
     );
     assert_eq!(asked.load(Ordering::Relaxed), pool.len());
-    // Listed behind it, under a host's lift: the veto was off already.
     let (engine, asked) = counted(true);
     let lifted = Constraints {
         overload_lifted: true,
@@ -493,8 +1327,6 @@ fn a_shed_the_veto_had_no_part_in_costs_one_pass() {
     );
     assert_eq!(shed_of(&decision), (ShedReason::NoEndpoints, "refuses"));
     assert_eq!(asked.load(Ordering::Relaxed), pool.len());
-    // Listed behind it, with nobody over its thresholds: the veto ran
-    // and refused no row.
     let (engine, asked) = counted(true);
     let mut under = pool;
     for worker in &mut under {
@@ -505,8 +1337,6 @@ fn a_shed_the_veto_had_no_part_in_costs_one_pass() {
         (ShedReason::NoEndpoints, "refuses")
     );
     assert_eq!(asked.load(Ordering::Relaxed), under.len());
-    // One row over its thresholds: the veto refused it, so the lifted
-    // pass asks the filter behind the veto about both rows.
     let (engine, asked) = counted(true);
     let mut mixed = under;
     mixed[0].health.overloaded = true;
@@ -517,8 +1347,6 @@ fn a_shed_the_veto_had_no_part_in_costs_one_pass() {
     assert_eq!(asked.load(Ordering::Relaxed), 1 + mixed.len());
 }
 
-/// The by-assignment path (a picker that leaves the placement to its
-/// rule, a request with no key) is steered as the plain path is.
 #[test]
 fn a_request_placed_by_assignment_is_steered_too() {
     let pool = [over(0, 3), over(1, 1), over(2, 2)];
@@ -526,9 +1354,6 @@ fn a_request_placed_by_assignment_is_steered_too() {
     assert_eq!(order(&decision), vec![1, 2, 0]);
 }
 
-/// The keyed path: a key whose pool is over on every worker goes to the
-/// fewest in flight and the steer pins nothing, so the key's pin stands
-/// for the decision after the pool recovers.
 #[test]
 fn a_keyed_request_is_steered_and_the_steer_pins_nothing() {
     let engine = engine_of("manual", false);
@@ -568,10 +1393,8 @@ fn a_keyed_request_is_steered_and_the_steer_pins_nothing() {
     assert_eq!(place(&pool, 3_000).0, home, "the pin stands");
 }
 
-/// An encode item of the `epd` plan is steered behind the plan's own
-/// rules: an encoder the pair cannot use is not usable.
 #[test]
-fn an_encode_item_is_steered_among_the_encoders_the_plan_admits() {
+fn an_encode_item_rotates_only_among_the_encoders_the_plan_admits() {
     let engine = PolicySpec::epd_presets("round_robin", "round_robin", "round_robin")
         .expect("the presets' form")
         .validate()
@@ -583,5 +1406,137 @@ fn an_encode_item_is_steered_among_the_encoders_the_plan_admits() {
         phase: Phase::Encode,
         ..facts(1)
     };
-    assert_eq!(order(&decide(&engine, &item, &pool)), vec![2, 1]);
+    let mut cycle = [1, 2].map(|seed| {
+        let decision = decide(&engine, &RequestFacts { seed, ..item }, &pool);
+        assert_eq!(decision.trace().lifted, LiftedVeto::Overload);
+        order(&decision)
+    });
+    cycle.sort_unstable();
+    assert_eq!(cycle, [vec![1, 2], vec![2, 1]]);
+}
+
+#[test]
+fn has_capacity_limits_governs_pairs_and_prefix_affinity_without_bypass() {
+    use crate::engine::{framework::PairPools, view::Role};
+
+    let build_pair = |refuse: bool| {
+        let yaml = format!(
+            "apiVersion: smg.policy/v1
+profiles:
+  prefill:
+    filter:
+      - healthy
+      - has-capacity:
+          limits:
+            - limit: 2
+              metrics: [{{ name: candidate.in_flight }}]
+          refuse_when_all_overloaded: {refuse}
+    score: [prefix-affinity]
+    pick: best
+  decode:
+    filter:
+      - healthy
+      - has-capacity:
+          limits:
+            - limit: 3
+              metrics: [{{ name: candidate.in_flight }}]
+          refuse_when_all_overloaded: {refuse}
+    score: [least-requests]
+    pick: best
+bindings:
+  - match: {{ model: \"*\" }}
+    plan: pd-pair
+    profile:
+      prefill: prefill
+      decode: decode
+"
+        );
+        let spec: PolicySpec = serde_yaml::from_str(&yaml).expect("pair spec parses");
+        spec.validate().expect("pair spec validates")
+    };
+    let make_row = |pos: u32, in_flight: u32, role: Role| Candidate {
+        position: pos,
+        id: WorkerId(200 + u64::from(pos)),
+        role,
+        pair_class: 1,
+        in_flight,
+        health: Health {
+            healthy: true,
+            ..Health::default()
+        },
+        has_capacity: true,
+        has_room: true,
+        ..Candidate::default()
+    };
+    let pool = PoolFacts {
+        pool_size: 2,
+        ..PoolFacts::default()
+    };
+    let cx = Constraints::default();
+
+    let steer = build_pair(false);
+    let shed = build_pair(true);
+
+    // Even with prefix-affinity on prefill, explicit has-capacity.limits is not bypassed.
+    let prefills_one_free = [make_row(0, 2, Role::Prefill), make_row(1, 0, Role::Prefill)];
+    let decodes_free = [make_row(0, 0, Role::Decode)];
+    let pools = PairPools::of(&prefills_one_free, &decodes_free);
+    let decision = steer.decide_pair(&facts(1), &pool, pools, &cx, &cx, &mut Scratch::new());
+    let pick = decision.pick().expect("free prefill picked");
+    assert_eq!(pick.targets.first().expect("p").position, 1);
+    assert_eq!(pick.trace.lifted, LiftedVeto::None);
+
+    // All prefills at limit -> steer falls back with Overload lift; shed refuses as Saturated.
+    let prefills_full = [make_row(0, 2, Role::Prefill), make_row(1, 3, Role::Prefill)];
+    let pools = PairPools::of(&prefills_full, &decodes_free);
+    let decision = steer.decide_pair(&facts(1), &pool, pools, &cx, &cx, &mut Scratch::new());
+    let steered = decision.pick().expect("steered pair");
+    assert_eq!(steered.trace.lifted, LiftedVeto::Overload);
+    let refused = shed.decide_pair(&facts(1), &pool, pools, &cx, &cx, &mut Scratch::new());
+    let Decision::Shed(shed_prefill) = refused else {
+        panic!("expected prefill shed");
+    };
+    assert_eq!(shed_prefill.reason, ShedReason::Saturated);
+    assert_eq!(shed_prefill.side, Some(PairSide::Prefill));
+
+    // Free prefill, all decodes at limit -> shed refuses on Decode side as Saturated.
+    let decodes_full = [make_row(0, 3, Role::Decode)];
+    let pools = PairPools::of(&prefills_one_free, &decodes_full);
+    let refused = shed.decide_pair(&facts(1), &pool, pools, &cx, &cx, &mut Scratch::new());
+    let Decision::Shed(shed_decode) = refused else {
+        panic!("expected decode shed");
+    };
+    assert_eq!(shed_decode.reason, ShedReason::Saturated);
+    assert_eq!(shed_decode.side, Some(PairSide::Decode));
+    assert_eq!(shed_decode.trace.profile, 0);
+}
+
+#[cfg(feature = "in-process")]
+#[test]
+fn applied_spec_reads_output_limit_from_has_capacity_limits() {
+    use crate::document::AppliedSpec;
+
+    let yaml = "apiVersion: smg.policy/v1
+profiles:
+  default:
+    filter:
+      - healthy
+      - has-capacity:
+          limits:
+            - limit: 1000
+              metrics:
+                - name: load.running
+                  multiplier: 100
+                - name: request.max_output_tokens
+          refuse_when_all_overloaded: true
+    pick: round-robin
+bindings:
+  - match: { model: \"*\" }
+    profile: default
+";
+    let doc: PolicySpec = serde_yaml::from_str(yaml).expect("parses");
+    let applied = AppliedSpec::validate_in(&doc, &StageRegistry::builtin(), &[])
+        .expect("applied spec builds");
+    assert!(applied.reads_output_limit());
+    assert!(applied.overload_without_load_limits(&doc).is_empty());
 }

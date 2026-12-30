@@ -1,5 +1,3 @@
-//! Provider abstractions for vendor-specific API transformations.
-
 mod anthropic;
 mod gemini;
 mod openai;

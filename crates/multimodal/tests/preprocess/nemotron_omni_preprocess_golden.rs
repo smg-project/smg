@@ -1,16 +1,3 @@
-//! Nemotron-H Omni image, video and audio preprocessing against a torch
-//! re-implementation of vLLM's.
-//!
-//! The golden fixture is produced by
-//! `crates/multimodal/scripts/generate_nemotron_omni_preprocess_golden.py`,
-//! which re-implements vLLM's dynamic-resolution image tiler, its video frame
-//! sizing and `ParakeetExtractor` with torch on inputs this test rebuilds:
-//! seeded or fixture images and frames, and synthetic tones.
-//! Grids, clip frames and token counts must match exactly; values are checked
-//! at sampled positions and through their sums, within tolerances that cover
-//! the float resize order and the pure-Rust FFT. The fixture holds pixels
-//! packed (`(patches, 3 * 16 * 16)` rows); the reference-layout processor's
-//! rows carry the same values in the same order.
 #![allow(clippy::expect_used, clippy::panic)]
 #![expect(clippy::print_stdout, reason = "integration tests: diagnostic output")]
 
@@ -30,11 +17,8 @@ use serde::Deserialize;
 
 use super::make_seeded_image;
 
-/// Normalized pixels: the float resize differs from torch's only in summation order (~1e-6).
 const IMAGE_TOL: f64 = 1e-5;
-/// Log-mel features: pure-Rust `rustfft` against the torch STFT.
 const AUDIO_TOL: f64 = 2e-3;
-/// The checkpoint's patch side, in pixels.
 const PATCH: usize = 16;
 
 const GOLDEN: &str = include_str!("../fixtures/golden/nemotron_omni_preprocess.json");
@@ -98,7 +82,6 @@ struct AudioCase {
     summary: Summary,
 }
 
-/// The generator's `audio_pcm`.
 fn audio_pcm(seconds: f64, gain: f64) -> Vec<f32> {
     let n = (seconds * 16000.0).round() as usize;
     (0..n)
@@ -137,7 +120,6 @@ fn compare(name: &str, values: &[f32], summary: &Summary, tol: f64) {
     );
 }
 
-/// A per-item size the gateway cuts `encoder_input` by; each case is one item.
 fn assert_per_item(name: &str, out: &PreprocessedEncoderInputs, key: &str, expected: usize) {
     match out.model_specific.get(key) {
         Some(ModelSpecificValue::IntTensor { data, .. }) => {
@@ -193,7 +175,6 @@ fn images_match_the_reference_tiler() {
             IMAGE_TOL,
         );
 
-        // The reference layout holds the same patches as `(patches, 3 * p * p)`.
         let out = reference.preprocess(&[&image]).expect("image preprocesses");
         assert_eq!(
             out.feature_token_counts,
@@ -275,7 +256,6 @@ fn video_frames_match_the_reference_sizing() {
             IMAGE_TOL,
         );
 
-        // The reference layout holds the same frames as `(frames, 3, H, W)`.
         let sampling = VideoSamplingInfo {
             source_fps: 2.0,
             frame_indices: (0..refs.len()).collect(),
@@ -345,7 +325,6 @@ fn audio_matches_the_reference_extractor() {
     }
 }
 
-/// The reference-layout processor for the checkpoint geometry the fixture was generated for.
 fn reference_processor() -> NemotronOmniProcessor {
     NemotronOmniProcessor::reference(
         NemotronGeometry::from_model_config(&serde_json::json!({
@@ -363,8 +342,7 @@ fn reference_processor() -> NemotronOmniProcessor {
     )
 }
 
-/// `(n, 3, H, W)` pixels as the engine's `DynamicResolutionImageTiler.stack`
-/// packs them: `c (py yy) (px xx) -> (py px) (c yy xx)` per image.
+/// Packs `(n, 3, H, W)` pixels as `c (py yy) (px xx) -> (py px) (c yy xx)` per image.
 fn packed(values: &[f32], shape: &[usize]) -> Vec<f32> {
     let &[n, c, h, w] = shape else {
         panic!("NCHW pixels, got {shape:?}")

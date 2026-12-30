@@ -1,87 +1,57 @@
-//! The registry and job queue a discovery pass reads.
-
 use std::{
     collections::{HashMap, HashSet},
     sync::{Arc, OnceLock},
 };
 
 use parking_lot::Mutex;
-use smg_service_discovery::DiscoveryHost;
+use smg_service_discovery::{DiscoveryHost, DISCOVERY_ID_LABEL};
 use smg_worker::{
     identity::{
         basic::Worker,
         endpoint::{Endpoint, EndpointKey},
     },
     jobs::WorkerJobs,
-    registry::{WorkerId, WorkerOrigin, WorkerRegistry},
+    registry::{WorkerId, WorkerOrigin},
     worker::WorkerSpec,
 };
 
 use super::flags::Credential;
-use crate::worker_host::Members;
+use crate::{
+    store::Registrant,
+    worker_host::{Members, Objects, DISCOVERY},
+};
 
-/// The addresses owed a registration again. A worker that comes back into
-/// service may be another engine process at its address, with other cards
-/// and labels. The health loop asks the queue for a label refresh there,
-/// and the queue owes the address of a row this replica's discovery made
-/// ([`Jobs`](super::jobs::Jobs)).
-///
-/// The host leaves an owed worker out of one pass's list
-/// ([`Host::workers`]). A pass registers each address its source publishes
-/// and the host does not list, and a registration is an upsert: it dials
-/// the worker, reads its cards and labels as the first registration did,
-/// and writes the row in place. So the one registration road runs again,
-/// with the spec the source publishes now.
-///
-/// A pass asks no registration of an address that a job holds in the
-/// queue, and the refresh job holds the address it owes until it ends. So
-/// an address stays owed while a job holds it, and is owed to the first
-/// pass that finds it free, and to that pass alone. Where the source lists
-/// the worker no more, that pass leaves it and the next takes it out as
-/// any other. The addresses stand in this replica's memory: a leader that
-/// changes before the pass owes none, and the worker's next return asks
-/// again.
-///
-/// The registration such a pass asks is the read behind a return: the
-/// queue's host notes it where the job begins ([`Self::answer`]) and
-/// confirms its read.
+/// A worker returning to service may be a new process with different cards and labels; a label
+/// refresh marks its endpoint so a pass re-registers it.
 #[derive(Default)]
 pub(crate) struct Owed(Mutex<Marks>);
 
-/// What [`Owed`] holds.
 #[derive(Default)]
 struct Marks {
-    /// The addresses a refresh owes, each beside the form a pass asks its
-    /// registration under.
-    owed: HashMap<EndpointKey, String>,
-    /// The addresses a pass left out of its list, until a registration of
-    /// each begins.
+    owed: HashMap<EndpointKey, (String, Option<String>)>,
     asked: HashSet<EndpointKey>,
 }
 
 impl Owed {
-    /// Owes the worker at `url` a registration again, each rank of its
-    /// engine with it: a pass matches a worker by its endpoint. An address
-    /// the shared parser refuses is owed none, as a pass matches none.
-    pub(super) fn owe(&self, url: &str) -> bool {
+    pub(super) fn owe(&self, url: &str, id: Option<&str>) -> bool {
         let Ok((endpoint, _)) = Endpoint::parse_with_rank(url) else {
             return false;
         };
         let mut marks = self.0.lock();
-        marks.owed.insert(endpoint.key(), endpoint.render());
+        marks
+            .owed
+            .insert(endpoint.key(), (endpoint.render(), id.map(str::to_owned)));
         true
     }
 
-    /// The addresses owed that `held` does not hold, taken: one pass reads
-    /// them, and each is asked from then on ([`Self::answer`]). `held` is
-    /// asked each address in the form a pass asks its registration under,
-    /// and an address it holds stays owed.
+    /// Stands in for a pass in tests, taking every unheld mark regardless of discovery id.
+    #[cfg(test)]
     pub(super) fn take_free(&self, held: impl Fn(&str) -> bool) -> HashSet<EndpointKey> {
         let mut marks = self.0.lock();
         let free: HashSet<EndpointKey> = marks
             .owed
             .iter()
-            .filter(|(_, form)| !held(form))
+            .filter(|(_, (form, _))| !held(form))
             .map(|(endpoint, _)| endpoint.clone())
             .collect();
         marks.owed.retain(|endpoint, _| !free.contains(endpoint));
@@ -89,80 +59,137 @@ impl Owed {
         free
     }
 
-    /// Whether a pass left the worker at `url` out of its list and no
-    /// registration of the address began since, taken: the registration
-    /// that begins now is the read behind the worker's return.
+    /// Consumes a refresh mark for the worker standing under `id` once its address is free: a mark
+    /// owed under another id is dropped, and a matching mark whose address a job holds stays owed.
+    fn take_one(&self, key: &EndpointKey, id: &str, held: impl Fn(&str) -> bool) -> bool {
+        let mut marks = self.0.lock();
+        let Some((form, owed)) = marks.owed.get(key) else {
+            return false;
+        };
+        let same = owed.as_deref().is_none_or(|owed| owed == id);
+        if same && held(form) {
+            return false;
+        }
+        marks.owed.remove(key);
+        if same {
+            marks.asked.insert(key.clone());
+        }
+        same
+    }
+
+    /// Drops marks with no matching discovery row, confirmed under the holder's turn.
+    pub(super) fn retain_standing(&self, objects: &Objects<Members>) {
+        self.retain_in_scope(objects, None);
+    }
+
+    /// Drops `url`'s mark if no matching discovery row stands at its endpoint or ranks.
+    pub(super) fn retain_standing_for(&self, objects: &Objects<Members>, url: &str) {
+        self.retain_in_scope(objects, Some(url));
+    }
+
+    fn retain_in_scope(&self, objects: &Objects<Members>, only: Option<&str>) {
+        let wanted: HashSet<EndpointKey> = match only {
+            None => {
+                let m = self.0.lock();
+                m.owed.keys().chain(&m.asked).cloned().collect()
+            }
+            Some(url) => {
+                let Ok((ep, _)) = Endpoint::parse_with_rank(url) else {
+                    return;
+                };
+                let key = ep.key();
+                let m = self.0.lock();
+                if !(m.owed.contains_key(&key) || m.asked.contains(&key)) {
+                    return;
+                }
+                HashSet::from([key])
+            }
+        };
+        if wanted.is_empty() {
+            return;
+        }
+        let visit = |live: &mut HashMap<EndpointKey, Vec<Option<String>>>,
+                     key: &EndpointKey,
+                     w: &dyn Worker| {
+            let id = w.metadata().spec.labels.get(DISCOVERY_ID_LABEL).cloned();
+            live.entry(key.clone()).or_default().push(id);
+        };
+        objects.with_discovery_workers(&wanted, HashMap::new(), visit, |live| {
+            let mut marks = self.0.lock();
+            for key in &wanted {
+                let live_ids = live.get(key);
+                if live_ids.is_none() {
+                    marks.asked.remove(key);
+                }
+                let stale = marks
+                    .owed
+                    .get(key)
+                    .is_some_and(|(_, o)| !live_ids.is_some_and(|i| o.is_none() || i.contains(o)));
+                if stale {
+                    marks.owed.remove(key);
+                }
+            }
+        });
+    }
+
     pub(super) fn answer(&self, url: &str) -> bool {
         let endpoint = Endpoint::parse_with_rank(url);
         endpoint.is_ok_and(|(endpoint, _)| self.0.lock().asked.remove(&endpoint.key()))
     }
 }
 
-/// The controller as a host of worker discovery.
 pub(crate) struct Host {
-    registry: Arc<WorkerRegistry<Members>>,
+    objects: Arc<Objects<Members>>,
     credential: Option<Credential>,
     jobs: OnceLock<Arc<dyn WorkerJobs>>,
     owed: Arc<Owed>,
 }
 
 impl Host {
-    pub(crate) fn new(
-        registry: Arc<WorkerRegistry<Members>>,
-        credential: Option<Credential>,
-    ) -> Self {
+    pub(crate) fn new(objects: Arc<Objects<Members>>, credential: Option<Credential>) -> Self {
         Self {
-            registry,
+            objects,
             credential,
             jobs: OnceLock::new(),
             owed: Arc::default(),
         }
     }
 
-    /// The addresses owed a registration again: the queue's host owes
-    /// them, and a pass reads them here.
     pub(super) fn owed(&self) -> Arc<Owed> {
         Arc::clone(&self.owed)
     }
 
-    /// The host's job queue, once it stands.
     pub(super) fn queue(&self) -> Option<Arc<dyn WorkerJobs>> {
         self.jobs.get().cloned()
     }
 
-    /// Hands the host its job queue. A queue that stands is kept, and a
-    /// second call returns `false`.
+    /// A second call returns `false` and keeps the original queue.
     pub(crate) fn set_jobs(&self, jobs: Arc<dyn WorkerJobs>) -> bool {
         self.jobs.set(jobs).is_ok()
     }
 }
 
 impl DiscoveryHost for Host {
-    /// Every worker the registry holds, less the ones owed a registration
-    /// again ([`Owed`]): the pass that reads this list registers them anew.
-    /// A worker whose address a job holds is listed as it stands and stays
-    /// owed: the pass would ask no registration of it. With no queue a pass
-    /// asks nothing, and nothing owed is spent.
     fn workers(&self) -> Vec<(WorkerId, Arc<dyn Worker>)> {
-        let mut workers = self.registry.get_all_with_ids();
-        let Some(jobs) = self.queue() else {
-            return workers;
-        };
-        let owed = self.owed.take_free(|asked| jobs.job_in_flight(asked));
-        if !owed.is_empty() {
-            workers.retain(|(_, worker)| {
-                let endpoint = Endpoint::parse_with_rank(worker.url());
-                !endpoint.is_ok_and(|(endpoint, _)| owed.contains(&endpoint.key()))
-            });
-        }
+        let mut workers = self.objects.registry().get_all_with_ids();
+        workers.retain(|(id, _)| {
+            self.objects.remainder(id).is_some_and(
+                |row| matches!(&row.maker, Registrant::Provider(by) if by.provider() == DISCOVERY),
+            )
+        });
+        self.owed.retain_standing(&self.objects);
         workers
     }
 
-    fn origin_of(&self, worker_id: &WorkerId) -> Option<WorkerOrigin> {
-        self.registry.origin_of(worker_id)
+    fn take_refresh(&self, key: &EndpointKey, id: &str) -> bool {
+        self.queue()
+            .is_some_and(|jobs| self.owed.take_one(key, id, |url| jobs.job_in_flight(url)))
     }
 
-    /// The registration queue supplies the budget of connection attempts.
+    fn origin_of(&self, worker_id: &WorkerId) -> Option<WorkerOrigin> {
+        self.objects.registry().origin_of(worker_id)
+    }
+
     fn stamp(&self, spec: &mut WorkerSpec) {
         spec.api_key = self.credential.as_ref().map(|key| key.value().to_owned());
     }

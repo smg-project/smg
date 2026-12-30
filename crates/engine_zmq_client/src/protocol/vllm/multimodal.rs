@@ -1,9 +1,6 @@
 // Ported from the Apache-2.0 reference `vllm-engine-core-client`
 // (vllm-project/vllm): protocol/multimodal.rs.
 
-//! Multimodal inputs on the engine's wire: the feature specs, placeholder ranges and
-//! keyword-argument items a request carries.
-
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
@@ -12,30 +9,20 @@ use serde_tuple::{Deserialize_tuple, Serialize_tuple};
 use crate::codec::tensor::{TensorFields, WireArrayData, WireTensor};
 
 /// Multimodal feature payload carried at `EngineCoreRequest.mm_features`.
-///
-/// Python: `list[MultiModalFeatureSpec] | None` (`vllm/v1/engine/__init__.py`).
 pub type MmFeatures = Vec<MmFeatureSpec>;
 
-/// A single multimodal input with its processed data and metadata. A request
-/// containing multiple multimodal items carries one `MmFeatureSpec` per item.
-///
-/// Python: `MultiModalFeatureSpec` (`vllm/multimodal/inputs.py`), a dataclass —
-/// encodes as a string-keyed msgpack map.
+/// A dataclass in Python, so msgspec encodes it as a string-keyed map.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MmFeatureSpec {
-    /// Processed multimodal data for this item. `None` only when the engine's
-    /// receiver cache already holds `identifier` — an external frontend that
+    /// `None` only when the engine's receiver cache already holds `identifier`; a frontend that
     /// does not mirror that cache protocol must always send the full data.
     pub data: Option<MmKwargsItem>,
 
-    /// The input modality, e.g. `"image"`, `"audio"`, `"video"`.
     pub modality: String,
 
     /// The hash for caching encoder outputs (with LoRA prefix if applicable).
     pub identifier: String,
 
-    /// The location of the `modality` tokens corresponding to this item in
-    /// the prompt.
     pub mm_position: PlaceholderRange,
 
     /// The hash for caching processor outputs (without LoRA prefix).
@@ -57,15 +44,10 @@ impl TensorFields for MmFeatureSpec {
 }
 
 /// Placeholder location information for one multimodal item.
-///
-/// Python: `PlaceholderRange` (`vllm/multimodal/inputs.py`), a dataclass —
-/// encodes as a string-keyed msgpack map.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PlaceholderRange {
-    /// The start index of the placeholder in the prompt.
     pub offset: usize,
 
-    /// The length of the placeholder.
     pub length: usize,
 
     /// A boolean mask of shape `(length,)` indicating which positions between
@@ -74,23 +56,15 @@ pub struct PlaceholderRange {
     pub is_embed: Option<WireTensor>,
 }
 
-/// Processed keyword arguments for a single multimodal item, keyed by model
-/// kwarg name (e.g. `pixel_values`).
-///
-/// Python: `MultiModalKwargsItem` (`vllm/multimodal/inputs.py`) — encoded by
-/// the serializer hooks as a string-keyed map.
+/// Processed keyword arguments for a single multimodal item, keyed by model kwarg name (e.g.
+/// `pixel_values`).
 pub type MmKwargsItem = BTreeMap<String, MmFieldElem>;
 
 /// One processed keyword argument of a `MmKwargsItem`.
-///
-/// Python: `MultiModalFieldElem` (`vllm/multimodal/inputs.py`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MmFieldElem {
-    /// The keyword argument value passed to the model. `None` only when the
-    /// item is cached engine-side (see [`MmFeatureSpec::data`]).
     pub data: Option<MmKwargValue>,
 
-    /// How this field's values combine with other items' for batching.
     pub field: MmField,
 }
 
@@ -115,7 +89,6 @@ impl TensorFields for MmFieldElem {
 }
 
 impl TensorFields for MmKwargValue {
-    /// Nested lists are descended in order; scalars carry no tensor.
     fn for_each_tensor(&self, visit: &mut dyn FnMut(&WireArrayData)) {
         match self {
             Self::Tensor(tensor) => tensor.for_each_tensor(visit),
@@ -133,11 +106,8 @@ impl TensorFields for MmKwargValue {
     }
 }
 
-/// How to interpret tensor data belonging to a keyword argument.
-///
-/// Wire form is a 2-tuple `(factory_name, kwargs_map)` with factory names
-/// `"batched"`, `"flat"`, `"shared"` — the serializer's
-/// `MMF_CLASS_TO_FACTORY` encoding.
+/// Wire form is a 2-tuple `(factory_name, kwargs_map)` with factory names `"batched"`, `"flat"`,
+/// `"shared"`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "MmFieldWire", into = "MmFieldWire")]
 pub enum MmField {
@@ -150,8 +120,6 @@ pub enum MmField {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MmBatchedField {
-    /// If `true`, this field is excluded from being moved to the accelerator
-    /// when multimodal items are grouped and batched.
     pub keep_on_cpu: bool,
 }
 
@@ -159,15 +127,10 @@ pub struct MmBatchedField {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MmFlatField {
-    /// For each multimodal item, a slice (`dim=0`) or a tuple of slices
-    /// (`dim>0`) that extracts the data corresponding to it.
     pub slices: Vec<MmSlice>,
 
-    /// The dimension to extract data from, default 0.
     pub dim: i32,
 
-    /// If `true`, this field is excluded from being moved to the accelerator
-    /// when multimodal items are grouped and batched.
     pub keep_on_cpu: bool,
 }
 
@@ -177,8 +140,6 @@ pub struct MmFlatField {
 pub struct MmSharedField {
     pub batch_size: usize,
 
-    /// If `true`, this field is excluded from being moved to the accelerator
-    /// when multimodal items are grouped and batched.
     pub keep_on_cpu: bool,
 }
 
@@ -340,8 +301,6 @@ mod tests {
             );
         }
 
-        // The tensor payload must reach the wire as the 3-tuple
-        // (dtype, shape, ext-3 raw view).
         let data = entries
             .iter()
             .find(|(k, _)| k.as_str() == Some("data"))

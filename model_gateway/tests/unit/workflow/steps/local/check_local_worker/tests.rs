@@ -86,10 +86,6 @@ fn the_media_warning_reads_each_new_workers_labels() {
     assert!(logs.contain("worker reports a vision encoder but no worker-side media processor"));
 }
 
-/// The parser-override warning skips the worker itself when it is replaced
-/// at an address registered with a trailing slash: the registry's key keeps
-/// the slash, the join base does not. Another address with the other
-/// override is still warned about.
 #[test]
 fn the_parser_override_warning_skips_the_worker_replaced_at_a_slashed_address() {
     use crate::observability::logging::test_support::every_line;
@@ -114,9 +110,6 @@ fn the_parser_override_warning_skips_the_worker_replaced_at_a_slashed_address() 
     assert!(logs.contain("conflicting parser"));
 }
 
-/// A gRPC worker's registration resolves the table whose failure
-/// classes are published at zero: the registry's table for an unlabeled worker of a model it
-/// knows, and another table for a worker whose labels name one. An HTTP worker (the pipeline that reads with Symphony never serves it) resolve none.
 #[test]
 fn a_workers_registration_resolves_the_table_whose_failure_classes_are_published() {
     let known = ModelCard::new("Qwen/Qwen3-8B");
@@ -129,16 +122,11 @@ fn a_workers_registration_resolves_the_table_whose_failure_classes_are_published
         "an HTTP worker publishes no table"
     );
     assert_eq!(table(&known, ConnectionMode::Grpc), Some("qwen3"));
-    // A later worker of the model whose labels name another table brings
-    // that table's series: requests count under it from then on.
     let mut labeled = known.clone();
     labeled.tool_parser = Some("kimi_k2".to_string());
     assert_eq!(table(&labeled, ConnectionMode::Zmq), Some("kimi_k2"));
 }
 
-/// A card that marks a table (`symphony::formats::table_for_card`) resolves that table at the
-/// registration of a gRPC or ZMQ worker, by each of its facts alone and whatever parser its
-/// labels name; an HTTP worker resolves none, as for every model.
 #[test]
 fn the_table_the_cards_mark_is_resolved_at_the_registration_of_a_grpc_or_zmq_worker_alone() {
     let table = |card: &ModelCard, connection_mode| {
@@ -164,9 +152,6 @@ fn the_table_the_cards_mark_is_resolved_at_the_registration_of_a_grpc_or_zmq_wor
     }
 }
 
-/// A card that marks a table is read by that table ahead of the flags and the registry, so the
-/// registration of its worker says nothing of the registry's table over the flags, also under a
-/// served name the registry knows.
 #[test]
 fn the_table_the_cards_mark_leaves_nothing_to_say_of_the_registrys_table_over_the_flags() {
     let flags = Names {
@@ -184,11 +169,6 @@ fn the_table_the_cards_mark_leaves_nothing_to_say_of_the_registrys_table_over_th
     );
 }
 
-/// A card that marks a table is read by that table ahead of every parser name, so the
-/// registration of a gRPC or ZMQ worker says which names are not asked for the model: the
-/// worker's own at every worker that carries them, the gateway's flags once per model. Names that
-/// select the marked table, a card that marks none, an HTTP worker
-/// say nothing.
 #[test]
 fn the_table_the_cards_mark_says_the_names_it_reads_over_at_registration() {
     let said = |card: &ModelCard, connection_mode, flags: &Names, registry: &WorkerRegistry| {
@@ -206,7 +186,6 @@ fn the_table_the_cards_mark_says_the_names_it_reads_over_at_registration() {
     let marked = ModelCard::new("openai/gpt-oss-20b");
     assert_eq!(said(&marked, grpc, &none, &registry), None);
 
-    // The marked table takes precedence over both labels on gRPC and ZMQ workers.
     for (tool, reasoning) in [
         (Some("plain"), None),
         (Some("steptml"), None),
@@ -244,8 +223,6 @@ fn the_table_the_cards_mark_says_the_names_it_reads_over_at_registration() {
         );
     }
 
-    // The gateway's flags, which every model shares: said while no worker of the model is
-    // registered, both names of them.
     let flags = Names {
         table: None,
         tool: Some("json".to_string()),
@@ -259,7 +236,6 @@ fn the_table_the_cards_mark_says_the_names_it_reads_over_at_registration() {
         "{message}"
     );
 
-    // The marked table's own name loses nothing, in the flags or on the card.
     let own = Names {
         table: None,
         tool: Some("gpt_oss".to_string()),
@@ -270,12 +246,10 @@ fn the_table_the_cards_mark_says_the_names_it_reads_over_at_registration() {
     own_label.tool_parser = Some("gpt_oss".to_string());
     assert_eq!(said(&own_label, grpc, &none, &registry), None);
 
-    // A card that marks no table says nothing, whatever names stand.
     let mut unmarked = ModelCard::new("stepfun-ai/Step-3.5-Flash");
     unmarked.tool_parser = Some("plain".to_string());
     assert_eq!(said(&unmarked, grpc, &flags, &registry), None);
 
-    // The model's later workers: the flags are not said again, a worker's own names are.
     registry
         .register(Arc::new(
             BasicWorkerBuilder::new("grpc://a:1")
@@ -298,10 +272,6 @@ fn the_table_the_cards_mark_says_the_names_it_reads_over_at_registration() {
     );
 }
 
-/// The model's mark is the walk's: the card in hand or the card of a registered worker of the
-/// model. A worker whose own card marks nothing is read by the table a registered worker's card
-/// marks, and the registration that brings the model's first mark says the flags and the names
-/// the registered workers carry.
 #[test]
 fn the_table_the_cards_mark_is_the_models_at_registration() {
     let said = |card: &ModelCard, flags: &Names, registry: &WorkerRegistry| {
@@ -316,7 +286,6 @@ fn the_table_the_cards_mark_is_the_models_at_registration() {
     unmarked.tool_parser = Some("plain".to_string());
     let marked = ModelCard::new("served").with_hf_model_type("gpt_oss");
 
-    // An unmarked worker with a label registers first: nothing reads over its names yet.
     let registry = WorkerRegistry::new();
     assert_eq!(said(&unmarked, &flags, &registry), None);
     registry
@@ -326,8 +295,6 @@ fn the_table_the_cards_mark_is_the_models_at_registration() {
                 .build(),
         ))
         .expect("register");
-    // The worker whose card brings the model's first mark says the flags and the label of the
-    // worker already registered.
     let first_mark = said(&marked, &flags, &registry).expect("the first mark is said");
     assert!(
         first_mark.contains("the gateway's --tool-call-parser 'json'")
@@ -335,8 +302,6 @@ fn the_table_the_cards_mark_is_the_models_at_registration() {
         "{first_mark}"
     );
 
-    // A marked worker registers first and an unmarked worker with a label joins: its own names
-    // are said, the flags are not said again.
     let registry = WorkerRegistry::new();
     registry
         .register(Arc::new(
@@ -352,11 +317,6 @@ fn the_table_the_cards_mark_is_the_models_at_registration() {
     );
 }
 
-/// The table a worker's registration resolves is published by the registration step, once the
-/// worker is in the registry: a gRPC worker of a model the registry
-/// knows resolves the registry's table in the check step, a registration the registration
-/// step refuses leaves no series behind, and an accepted one leaves the table's failure classes
-/// at zero.
 #[tokio::test]
 async fn a_refused_registration_publishes_no_table_and_an_accepted_one_its_failure_classes() {
     use crate::workflow::steps::RegisterWorkersStep;
@@ -372,7 +332,6 @@ async fn a_refused_registration_publishes_no_table_and_an_accepted_one_its_failu
         )
     };
 
-    // The replacement of a worker the registry no longer holds is refused.
     let refused = WorkerRegistrationMode::ReplaceById {
         worker_id: "worker-gone".to_string(),
         expected_revision: 0,
@@ -420,8 +379,6 @@ async fn a_refused_registration_publishes_no_table_and_an_accepted_one_its_failu
     );
 }
 
-/// A registration context for a gRPC worker of `model` at a loopback URL
-/// under `app_context`'s configuration.
 fn grpc_worker_context(
     model: &str,
     registration_mode: WorkerRegistrationMode,
@@ -441,12 +398,6 @@ fn grpc_worker_context(
     WorkflowContext::new(WorkflowInstanceId::new(), data)
 }
 
-/// The registration of a model's first worker whose labels select
-/// no reader (none, or a reasoning name no table answers to) says that the registry's table
-/// reads the model, not the table a `--reasoning-parser` set alone names, naming both; the
-/// model's next worker, a worker whose labels select a reader, a model the registry does not
-/// know, flags that read first (a tool-call name), flags that name the registry's own table or
-/// nothing, say nothing.
 #[test]
 fn the_registrys_table_over_the_flags_is_said_once_per_model_at_registration() {
     let flags = Names {
@@ -460,8 +411,6 @@ fn the_registrys_table_over_the_flags_is_said_once_per_model_at_registration() {
         registry_reads_over_the_flags(card, url, flags, registry)
     };
 
-    // The worker is named through the mask: a credential in its address
-    // is in no message (the helper masks, so no caller can forget).
     let first = said(&known, "grpc://user:secret@a:1", &flags, &registry)
         .expect("the model's first worker says so");
     assert!(
@@ -514,7 +463,6 @@ fn the_registrys_table_over_the_flags_is_said_once_per_model_at_registration() {
         None,
         "the registry's own table"
     );
-    // A tool-call name puts the flags before the registry: nothing is set aside.
     let tool_named = Names {
         table: None,
         tool: Some("mistral_v13".to_string()),
@@ -525,8 +473,6 @@ fn the_registrys_table_over_the_flags_is_said_once_per_model_at_registration() {
         None,
         "flags that read first"
     );
-    // ... and the table the registration publishes is the flags', not the registry's; for a
-    // reasoning name alone, the registry's.
     assert_eq!(
         symphony_table_of(&known, ConnectionMode::Grpc, &tool_named, &[]),
         Some("mistral_v13")
@@ -535,7 +481,6 @@ fn the_registrys_table_over_the_flags_is_said_once_per_model_at_registration() {
         symphony_table_of(&known, ConnectionMode::Grpc, &flags, &[]),
         Some("qwen3")
     );
-    // A worker reasoning selector takes precedence over the fleet setting.
     let mut labeled = known.clone();
     labeled.reasoning_parser = Some("olmo3".to_string());
     assert!(said(&labeled, "grpc://a:1", &flags, &fresh).is_none());
@@ -546,11 +491,6 @@ fn the_registrys_table_over_the_flags_is_said_once_per_model_at_registration() {
     );
 }
 
-/// The registration of the first gRPC worker of a model that only a
-/// `--model-alias` gives a table says which alias gives which table, and a second message
-/// names every other alias of the model that names another table. The model's next worker, a
-/// parser flag, a parser label, an HTTP worker, a model none of whose aliases the registry
-/// knows say nothing.
 #[test]
 fn the_alias_that_gives_a_models_table_is_said_once_per_model_at_registration() {
     use crate::routers::grpc::regular::symphony::read_by_alias;
@@ -628,7 +568,6 @@ fn app_context_with(router_config: RouterConfig) -> Arc<AppContext> {
     app_context_for_tests(router_config, Arc::new(WorkerRegistry::new()))
 }
 
-/// A registration context for a disaggregated worker at a loopback URL.
 fn worker_context(
     worker_type: WorkerType,
     bootstrap_port: Option<u16>,
@@ -643,8 +582,6 @@ fn worker_context(
     )
 }
 
-/// A registration context for a disaggregated worker of `runtime` on
-/// `kv_connector`, at a loopback URL.
 fn worker_context_on(
     worker_type: WorkerType,
     bootstrap_port: Option<u16>,
@@ -675,8 +612,6 @@ fn worker_context_on(
     WorkflowContext::new(WorkflowInstanceId::new(), data)
 }
 
-/// The probe's count once it lands: the probe runs off the path, within
-/// its own timeout.
 async fn wait_for_probe_count(handle: &metrics_exporter_prometheus::PrometheusHandle) -> String {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     loop {
@@ -695,10 +630,6 @@ async fn wait_for_probe_count(handle: &metrics_exporter_prometheus::PrometheusHa
     }
 }
 
-/// This step builds a prefill worker with the bootstrap port and host its
-/// spec carries and probes nothing: the port is probed once the worker is
-/// registered (the register step), so a workflow that fails between the
-/// two is not reported as a registered worker with a dead port.
 #[tokio::test]
 async fn a_prefill_workers_bootstrap_port_is_probed_once_the_worker_is_registered() {
     use crate::workflow::steps::RegisterWorkersStep;
@@ -721,7 +652,6 @@ async fn a_prefill_workers_bootstrap_port_is_probed_once_the_worker_is_registere
     let worker = Arc::clone(&ctx.data.actual_workers.as_ref().unwrap()[0]);
     assert_eq!(worker.bootstrap_port(), Some(closed_port));
     assert_eq!(worker.bootstrap_host(), "127.0.0.1");
-    // Built, not registered: nothing is probed yet.
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert!(
         !handle.render().contains("smg_pd_rendezvous_failures_total"),
@@ -742,10 +672,6 @@ async fn a_prefill_workers_bootstrap_port_is_probed_once_the_worker_is_registere
     );
 }
 
-/// A worker whose registration the register step refuses never joined the
-/// registry, so its port is not probed and no probe failure is counted
-/// for it; a decode worker without a bootstrap port is not probed either,
-/// since no partner is handed a port for it.
 #[tokio::test]
 async fn a_worker_the_registry_refuses_or_a_decode_worker_without_a_bootstrap_port_is_not_probed() {
     use crate::workflow::steps::RegisterWorkersStep;
@@ -756,7 +682,6 @@ async fn a_worker_the_registry_refuses_or_a_decode_worker_without_a_bootstrap_po
     let handle = recorder.handle();
     let _guard = metrics::set_default_local_recorder(&recorder);
 
-    // The replacement of a worker the registry no longer holds is refused.
     let refused = WorkerRegistrationMode::ReplaceById {
         worker_id: "worker-gone".to_string(),
         expected_revision: 0,
@@ -786,9 +711,6 @@ async fn a_worker_the_registry_refuses_or_a_decode_worker_without_a_bootstrap_po
     );
 }
 
-/// Whether something on this host answers on the default bootstrap port:
-/// the tests of a worker registered without a port cannot tell a probe that
-/// found a listener there from one that never ran, so they stand down.
 fn something_listens_on_the_default_bootstrap_port() -> bool {
     use std::net::{SocketAddr, TcpStream};
 
@@ -796,11 +718,6 @@ fn something_listens_on_the_default_bootstrap_port() -> bool {
     TcpStream::connect_timeout(&address, Duration::from_millis(500)).is_ok()
 }
 
-/// A prefill worker registered without a bootstrap port (a `POST /workers`
-/// without the field, a discovered pod without the annotation) is handed
-/// the default port on the request path, so the default port is what is
-/// probed for it: with nothing listening there, the failed probe is
-/// counted once the worker is registered, like a registered port's.
 #[tokio::test]
 async fn a_prefill_worker_registered_without_a_bootstrap_port_is_probed_on_the_default_port() {
     use crate::workflow::steps::RegisterWorkersStep;
@@ -836,9 +753,6 @@ async fn a_prefill_worker_registered_without_a_bootstrap_port_is_probed_on_the_d
     );
 }
 
-/// A prefill worker on a KV store registered with the bootstrap port the
-/// rendezvous recipe carries: no partner is ever handed it, so nothing is
-/// probed and no probe failure is counted once the worker is registered.
 #[tokio::test]
 async fn a_store_prefill_workers_registered_bootstrap_port_is_not_probed() {
     use crate::workflow::steps::RegisterWorkersStep;
@@ -884,8 +798,6 @@ async fn a_store_prefill_workers_registered_bootstrap_port_is_not_probed() {
     );
 }
 
-/// The text the registration of a worker that reports `labels` fails
-/// with.
 async fn failure_of_a_worker_reporting(labels: &[(&str, &str)]) -> String {
     use wfaas::WorkflowInstanceId;
 
@@ -911,9 +823,6 @@ async fn failure_of_a_worker_reporting(labels: &[(&str, &str)]) -> String {
         .to_string()
 }
 
-/// A model id the worker itself reports is refused like one a request
-/// carries: the registration fails with the door's sentence, which does
-/// not repeat the id.
 #[tokio::test]
 async fn a_reported_model_id_with_a_control_character_fails_the_registration() {
     assert_eq!(
@@ -922,7 +831,6 @@ async fn a_reported_model_id_with_a_control_character_fails_the_registration() {
     );
 }
 
-/// A tool parser name the worker reports is refused the same way.
 #[tokio::test]
 async fn a_reported_tool_parser_with_a_control_character_fails_the_registration() {
     assert_eq!(
@@ -935,7 +843,6 @@ async fn a_reported_tool_parser_with_a_control_character_fails_the_registration(
     );
 }
 
-/// A reasoning parser name the worker reports is refused the same way.
 #[tokio::test]
 async fn a_reported_reasoning_parser_with_a_control_character_fails_the_registration() {
     assert_eq!(
@@ -948,9 +855,6 @@ async fn a_reported_reasoning_parser_with_a_control_character_fails_the_registra
     );
 }
 
-/// The check refuses a replacement behind its build. The build wrote no
-/// series, so each series of the worker that serves the address reads as
-/// it stood: healthy, and on HTTP/2.
 #[tokio::test]
 async fn a_replacement_the_check_refuses_leaves_the_live_workers_series_as_they_stood() {
     let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
@@ -1017,14 +921,11 @@ fn zmq_worker(url: &str, handshake_override: Option<&str>) -> Arc<dyn Worker> {
 
 #[test]
 fn zmq_handshake_collision_is_rejected_at_registration() {
-    // Two ipc paths hashing to the same derived port would leave the second
-    // worker's handshake bind failing forever with a bare transport error.
     let registry = WorkerRegistry::new();
     let first = "ipc:///tmp/smg-zmq/a.ipc";
     let handshake = zmq_handshake_address(first, None).expect("derived handshake address");
     registry.register(zmq_worker(first, None)).unwrap();
 
-    // Same derived address reached through an explicit override.
     let err = validate_zmq_handshake_address(
         &registry,
         "ipc:///tmp/smg-zmq/b.ipc",
@@ -1035,8 +936,6 @@ fn zmq_handshake_collision_is_rejected_at_registration() {
     assert!(err.contains(&handshake), "message was: {err}");
     assert!(err.contains(first), "message was: {err}");
 
-    // A distinct path derives a distinct address; re-registering the same
-    // URL (update path) is not a collision with itself.
     validate_zmq_handshake_address(
         &registry,
         "ipc:///tmp/smg-zmq/b.ipc",
@@ -1052,9 +951,6 @@ fn zmq_handshake_collision_is_rejected_at_registration() {
 
 #[test]
 fn malformed_zmq_handshake_address_is_rejected_at_registration() {
-    // A handshake address that can never bind must fail here, with the
-    // reason named — not silently register a worker whose every connect
-    // attempt dies on a bare transport error.
     let registry = WorkerRegistry::new();
 
     // The engine dials a TCP handshake, so an ipc:// override is unusable.
@@ -1071,13 +967,11 @@ fn malformed_zmq_handshake_address_is_rejected_at_registration() {
         "message was: {err}"
     );
 
-    // A ZMQ worker whose base URL is not an ipc:// path derives nothing.
     let err =
         validate_zmq_handshake_address(&registry, "http://worker:8080", None, ConnectionMode::Zmq)
             .expect_err("a non-ipc:// ZMQ base URL must be rejected");
     assert!(err.contains("ipc://"), "message was: {err}");
 
-    // A well-formed tcp:// override on an ipc:// base is the supported form.
     validate_zmq_handshake_address(
         &registry,
         "ipc:///tmp/smg-zmq/a.ipc",
@@ -1086,8 +980,6 @@ fn malformed_zmq_handshake_address_is_rejected_at_registration() {
     )
     .expect("a tcp:// override must be accepted");
 
-    // A peer that reached the registry with an unusable address is skipped,
-    // not inherited: it cannot claim a handshake address to collide with.
     registry
         .register(zmq_worker("http://peer:8080", None))
         .expect("registering the malformed peer");
@@ -1113,7 +1005,6 @@ fn parser_override_labels_flow_into_card() {
     assert_eq!(card.tool_parser.as_deref(), Some("json"));
     assert_eq!(card.reasoning_parser.as_deref(), Some("mistral"));
 
-    // Empty label values are treated as unset.
     let labels = HashMap::from([("tool_parser".to_string(), String::new())]);
     let card = build_model_card("m", &spec, &labels, &HashMap::new());
     assert_eq!(card.tool_parser, None);
@@ -1121,8 +1012,6 @@ fn parser_override_labels_flow_into_card() {
 
 #[test]
 fn explicit_card_parser_wins_over_labels() {
-    // A user-provided WorkerSpec card keeps its parser fields; labels
-    // only fill gaps (same precedence as tokenizer_path).
     let mut spec = WorkerSpec::new("http://worker:8080");
     spec.models = openai_protocol::worker::WorkerModels::Single(Box::new(
         ModelCard::new("m").with_tool_parser("steptml"),
@@ -1134,17 +1023,12 @@ fn explicit_card_parser_wins_over_labels() {
 
     let card = build_model_card("m", &spec, &labels, &HashMap::new());
     assert_eq!(card.tool_parser.as_deref(), Some("steptml"));
-    // The explicit card left reasoning unset — the label fills it.
     assert_eq!(card.reasoning_parser.as_deref(), Some("mistral"));
 }
 
-/// An engine's own reasoning parser rides in its own label
-/// (`engine_reasoning_parser`), not in `reasoning_parser`, the per-model
-/// parser override registration validates against the gateway's registry:
-/// the engine's parser names are the engine's (`openai_gptoss`, `kimi_k2`),
-/// which the gateway may not have, and a shared name must not outrank the
-/// configured `--reasoning-parser`. Such a worker registers, its card
-/// carries no override, and its grammar start reads as advertised.
+/// An engine's own reasoning parser rides in `engine_reasoning_parser`, not `reasoning_parser`: the
+/// engine's names may not exist in the gateway, and a shared name must not outrank
+/// `--reasoning-parser`.
 #[test]
 fn an_engines_advertised_reasoning_parser_is_not_a_parser_override() {
     use openai_protocol::worker::GrammarStart;
@@ -1194,11 +1078,9 @@ fn worker_overrides_accept_a_symphony_table_for_both_channels() {
 
 #[test]
 fn unknown_parser_override_fails_validation() {
-    // No overrides → nothing to validate.
     let card = ModelCard::new("m");
     assert!(validate_parser_overrides(&card, "http://w:1").is_ok());
 
-    // Known tool parser passes; unknown names fail loudly.
     let card = ModelCard::new("m").with_tool_parser("json");
     assert!(validate_parser_overrides(&card, "http://w:1").is_ok());
 
@@ -1212,8 +1094,6 @@ fn unknown_parser_override_fails_validation() {
         }
     }
 
-    // The refusal names the worker through the mask: a credential in its
-    // address is in no refusal (the helper masks, so no caller can forget).
     let card = ModelCard::new("m").with_tool_parser("definitely-not-a-parser");
     let err = validate_parser_overrides(&card, "http://user:secret@w:1")
         .expect_err("unknown tool parser must fail registration");

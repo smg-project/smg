@@ -8,8 +8,6 @@ use super::{
 };
 use crate::plugins::shared::breaker::Latency;
 
-/// Whether a tick ended the call; a tick that lets it run asks for the
-/// next one.
 fn ended(tick: wasmtime::Result<UpdateDeadline>) -> bool {
     match tick {
         Ok(UpdateDeadline::Continue(1)) => false,
@@ -21,7 +19,6 @@ fn ended(tick: wasmtime::Result<UpdateDeadline>) -> bool {
     }
 }
 
-/// Keeps the calling thread on the CPU for `micros` of its own clock.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn burn(micros: u64) {
     let from = thread_cpu_micros().expect("a thread clock");
@@ -30,11 +27,6 @@ fn burn(micros: u64) {
     }
 }
 
-/// A tick ends a call on the CPU its thread had since a reading, never
-/// on the wall clock: a thread that slept past the bound (the host held
-/// it) runs on, and the same thread once it has burned the bound is
-/// ended. With no reading of the start the first tick takes one and ends
-/// nothing; with one, no stand-in is taken.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn a_tick_ends_a_call_on_the_cpu_its_thread_had_since_a_reading() {
@@ -82,9 +74,6 @@ fn a_tick_ends_a_call_on_the_cpu_its_thread_had_since_a_reading() {
     );
 }
 
-/// A call nothing watches ends at its deadline on the wall clock: an
-/// `init`, and every call on a host with no thread clock, which takes
-/// the same arm.
 #[test]
 fn a_tick_ends_a_call_nothing_watches() {
     assert!(ended(tick(&mut Watch::default())), "an init's watch");
@@ -97,11 +86,6 @@ fn a_tick_ends_a_call_nothing_watches() {
     assert!(ended(tick(&mut unwatched)), "whatever its bound");
 }
 
-/// A watched call with no reading of its start meets its next tick,
-/// which takes one. A call whose start was read meets the tick its
-/// deadline on the wall clock falls on and none before it, like a call
-/// nothing watches: a reading never ends a call the wall clock would let
-/// run.
 #[test]
 fn a_start_reading_meets_no_tick_before_the_wall_clocks_deadline() {
     assert_eq!(
@@ -128,18 +112,8 @@ fn a_start_reading_meets_no_tick_before_the_wall_clocks_deadline() {
     }
 }
 
-/// The judgement of a call at its end is a function of its readings and
-/// of how it ended: the wall time, the reading at its start or none, the
-/// reading at its end, its fuel and the bound. Every branch, each at its
-/// boundary, and the calls that read the clock again: every call whose
-/// start was read, but one that is not late and whose fuel covers the
-/// time it took. With no reading a call is sampled at its charge and
-/// spends its fuel (its charge on a host with no thread clock); a
-/// reading gives it one time, late or not.
 #[test]
 fn a_late_call_is_judged_once_on_its_readings() {
-    // A bound that is no whole number of ticks, and the wall time that
-    // makes its call late: the bound in whole ticks.
     const BOUND: u64 = 1_500;
     const LATE: u64 = 2 * EPOCH_TICK_MICROS;
     const START: u64 = 100;
@@ -159,10 +133,6 @@ fn a_late_call_is_judged_once_on_its_readings() {
         watched: false,
         ..read
     };
-    // The case; the watch; the CPU clock at the end; the wall time; the
-    // fuel in microseconds; how the call ended; the own time (its
-    // sample, its spend), the verdict and whether the clock was read
-    // again.
     let rows = [
         (
             "past its bound, a microsecond short of late, read: no stall, and no time but its fuel",
@@ -401,21 +371,13 @@ fn a_late_call_is_judged_once_on_its_readings() {
     }
 }
 
-/// The engine the host asks for keeps no state for concurrent calls and
-/// admits no component that needs it, in every build. The runtime's
-/// switch defaults to on wherever its async component support is
-/// compiled in, which any crate of a build can ask for: there this case
-/// is red without the switch's line. A build without that support passes
-/// with or without the line.
+/// Any crate can enable Wasmtime's async component support, which turns concurrency on by default.
 #[test]
 fn the_runtime_keeps_no_state_for_concurrent_calls() {
-    // An engine as the runtime builds its own: a config, then the
-    // host's settings.
     let mut config = wasmtime::Config::new();
     super::runtime::configure(&mut config);
     let engine = wasmtime::Engine::new(&config).expect("an engine");
-    // The least component that needs the support: one export lifted the
-    // async way.
+    // Without async support this test passes even if the host omits its explicit setting.
     let needs_it = wat::parse_str(
         r#"(component
                 (core module $m
@@ -455,35 +417,24 @@ fn an_interface_name_yields_its_version_and_nothing_else_matches() {
     assert_eq!(import_version("smg:policy/host", "smg:policy/host"), None);
 }
 
-/// A sample is uncovered where it is past a mark of the ring that its
-/// low end is short of: each mark at its edge, in the ring's own unit.
+/// Compare the two estimates in the ring's units, even for frames shorter than 1,000 us.
 #[test]
 fn a_sample_past_a_mark_its_low_end_is_short_of_is_uncovered() {
-    // A sample, its low end and the frame, and whether no reading
-    // covers the sample.
     let table = [
-        // At half the frame the high end is past no mark.
         (500, 0, 1_000, false),
-        // Past half the frame by the high end alone.
         (501, 0, 1_000, true),
         (501, 500, 1_000, true),
-        // Past half the frame by both ends, and short of the frame by
-        // both.
         (501, 501, 1_000, false),
         (1_000, 501, 1_000, false),
-        // Past the frame by the high end alone, whatever half says.
         (1_001, 0, 1_000, true),
         (1_001, 501, 1_000, true),
         (1_001, 1_000, 1_000, true),
-        // Past the frame by both ends.
         (1_001, 1_001, 1_000, false),
         (9_000, 1_001, 1_000, false),
-        // The share is the ring's: a frame that is no thousand.
         (700, 5, 400, true),
         (200, 5, 400, false),
         (201, 5, 400, true),
         (2, 1, 3, true),
-        // No frame, no sample.
         (700, 5, 0, false),
     ];
     for (micros, low_micros, frame_micros, uncovered) in table {
@@ -495,15 +446,8 @@ fn a_sample_past_a_mark_its_low_end_is_short_of_is_uncovered() {
     }
 }
 
-/// A parted sample, past the half mark at its high end alone, arms a
-/// ring nothing armed and is counted unread. The same sample of a
-/// decision in which the bound ended a call as the plugin's own arms the
-/// ring all the same and is not counted: at its bound a call is the
-/// plugin's.
 #[test]
 fn a_parted_sample_is_unread_unless_the_bound_ended_a_call_of_its_decision() {
-    // Six tenths of the frame by the time the calls took, a tenth by
-    // their fuel.
     let (micros, low_micros, frame_micros) = (600, 100, 1_000);
     assert!(ThreadRing::uncovered(micros, low_micros, frame_micros));
     let mut ring = ThreadRing::new();
@@ -525,17 +469,12 @@ fn a_parted_sample_is_unread_unless_the_bound_ended_a_call_of_its_decision() {
         "the bound ended a call: the sample is the plugin's, never unread"
     );
     assert!(ring.armed(), "and the ring is armed all the same");
-    // Recorded like any other: sixty-four of them are a slow window.
     let last = (1..Latency::EVERY)
         .map(|_| ring.take(micros, low_micros, frame_micros, true))
         .last();
     assert_eq!(last, Some((false, true)));
 }
 
-/// An armed ring stays armed for its own length in samples and no
-/// longer: through the sample of the decision that armed it and the 127
-/// after it, so the next sample a late call can leave unread overwrites
-/// the first one's. A decision that records nothing does not count.
 #[test]
 fn an_armed_ring_stays_armed_for_its_length_in_samples() {
     let mut ring = ThreadRing::new();
@@ -558,23 +497,215 @@ fn an_armed_ring_stays_armed_for_its_length_in_samples() {
     assert!(!ring.armed(), "the arm fell with the ring's length");
 }
 
-/// One slow sample a window is never its p99. A ring armed by each late
-/// call no reading covers takes such a sample once a length at most, so
-/// those samples alone never read slow.
 #[test]
 fn one_unread_sample_a_ring_length_never_reads_slow() {
     let mut ring = ThreadRing::new();
     let mut tripped = false;
     for round in 0..4 {
         assert!(!ring.armed(), "round {round}: the last arm has fallen");
-        // The unread call's decision: its sample is the time the call
-        // took, five hundred times its budget. It arms the ring.
+        // The ring ignores a single outlier for p99.
         ring.arm();
         tripped |= ring.record(50_000, 100);
-        // Armed, a late call is read: its sample is the plugin's own.
         for _ in 1..Latency::SAMPLES {
             tripped |= ring.record(10, 100);
         }
     }
     assert!(!tripped, "one slow sample in every window of the ring");
+}
+
+#[test]
+fn wasm_plugin_name_bounds_refuse_before_compile_without_leaking_failed_loads() {
+    use std::sync::Arc;
+
+    use super::{LoadError, Plugin, PluginSpec, Runtime};
+    use crate::{
+        names::{intern_plugin, tests::with_plugin_cap, MAX_PLUGIN_NAME_BYTES},
+        plugins::shared::OpenDecisions,
+    };
+
+    let runtime = Arc::new(Runtime::new(&OpenDecisions::new()).expect("wasm runtime"));
+    let ((), held) = with_plugin_cap(2, || {
+        let oversized = "w".repeat(MAX_PLUGIN_NAME_BYTES + 1);
+        let err = Plugin::load(
+            &runtime,
+            PluginSpec::new(oversized.clone(), b"not-wasm".to_vec()),
+        )
+        .expect_err("oversized name refused");
+        assert!(
+            matches!(&err, LoadError::Name { name, reason } if *name == oversized && reason.contains("256")),
+            "expected LoadError::Name before compile, got: {err}"
+        );
+
+        for i in 0..4 {
+            let err = Plugin::load(
+                &runtime,
+                PluginSpec::new(format!("bad-wasm-{i}"), b"not-wasm".to_vec()),
+            )
+            .expect_err("invalid wasm refused");
+            assert!(matches!(err, LoadError::Compile { .. }), "{err}");
+        }
+
+        assert!(intern_plugin("wasm-0").is_ok());
+        assert!(intern_plugin("wasm-1").is_ok());
+
+        let err = Plugin::load(
+            &runtime,
+            PluginSpec::new("wasm-overflow", b"not-wasm".to_vec()),
+        )
+        .expect_err("over-cap name refused");
+        assert!(
+            matches!(&err, LoadError::Name { name, reason } if name == "wasm-overflow" && reason.contains("2 distinct plugin names")),
+            "expected cap refusal before compile, got: {err}"
+        );
+
+        let err = Plugin::load(&runtime, PluginSpec::new("wasm-0", b"not-wasm".to_vec()))
+            .expect_err("admitted name reaches compile check");
+        assert!(
+            matches!(err, LoadError::Compile { .. }),
+            "returning admitted name must pass cap check: {err}"
+        );
+    });
+    assert_eq!(
+        held, 2,
+        "failed compiles and refused names must consume no slots"
+    );
+}
+
+fn load_unheld(
+    runtime: &std::sync::Arc<super::Runtime>,
+    spec: super::PluginSpec,
+) -> Result<std::sync::Arc<super::Plugin>, super::LoadError> {
+    use std::time::{Duration, Instant};
+
+    const INIT_FRAME: Duration = Duration::from_micros(super::INIT_FRAME_MICROS as u64);
+    const TRIES: u32 = 3;
+
+    let mut loads = 0;
+    loop {
+        let (wall, cpu) = (Instant::now(), thread_cpu_micros());
+        let load = super::Plugin::load(runtime, spec.clone());
+        loads += 1;
+        let off_cpu = match (cpu, thread_cpu_micros()) {
+            (Some(start), Some(end)) => wall
+                .elapsed()
+                .saturating_sub(Duration::from_micros(end.saturating_sub(start))),
+            _ => Duration::ZERO,
+        };
+        let held = matches!(
+            &load,
+            Err(super::LoadError::Trap { reason, .. }) if reason.ends_with("wasm trap: interrupt")
+        ) && off_cpu >= INIT_FRAME / 2;
+        if !held || loads == TRIES {
+            return load;
+        }
+    }
+}
+
+#[test]
+fn failed_wasm_plugin_instantiate_consumes_no_name_slot() {
+    use std::{path::PathBuf, sync::Arc};
+
+    use wit_component::{ComponentEncoder, StringEncoding};
+    use wit_parser::Resolve;
+
+    use super::{LoadError, Plugin, PluginSpec, Runtime};
+    use crate::{names::tests::with_plugin_cap, plugins::shared::OpenDecisions};
+
+    let mut resolve = Resolve::new();
+    let (package, _) = resolve
+        .push_path(
+            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("contracts")
+                .join("smg-policy.wit"),
+        )
+        .expect("committed WIT resolves");
+    let world = resolve
+        .select_world(&[package], Some("policy"))
+        .expect("policy world exists");
+    let mut module = wat::parse_str(
+        r#"(module
+          (import "smg:policy/host@1.3.0" "log" (func $log (param i32 i32 i32)))
+          (memory (export "memory") 1)
+          (data (i32.const 16) "refused")
+          (func (export "cabi_realloc") (param i32 i32 i32 i32) (result i32)
+            (i32.const 128))
+          (func (export "smg:policy/plugin@1.3.0#init") (param $ptr i32) (param $len i32) (result i32)
+            (call $log (i32.const 2) (i32.const 16) (i32.const 7))
+            (if (i32.gt_u (local.get $len) (i32.const 0))
+              (then
+                (if (i32.eq (i32.load8_u (local.get $ptr)) (i32.const 1))
+                  (then
+                    (i32.store8 (i32.const 64) (i32.const 1))
+                    (i32.store (i32.const 68) (i32.const 16))
+                    (i32.store (i32.const 72) (i32.const 7))
+                    (return (i32.const 64))))
+                (if (i32.eq (i32.load8_u (local.get $ptr)) (i32.const 2))
+                  (then unreachable))))
+            (i32.store8 (i32.const 64) (i32.const 0))
+            (i32.const 64))
+          (func (export "smg:policy/plugin@1.3.0#[constructor]decision") (param i32) (result i32) unreachable)
+          (func (export "smg:policy/plugin@1.3.0#[method]decision.filter") (param i32) (result i32) unreachable)
+          (func (export "smg:policy/plugin@1.3.0#[method]decision.score") (param i32) (result i32) unreachable)
+          (func (export "smg:policy/plugin@1.3.0#[method]decision.pick") (param i32 i32 i32) (result i32) unreachable)
+          (func (export "smg:policy/plugin@1.3.0#observe") (param i32 i64 i64 i64 i32 i64 i64 i32 i64 i64 i32 i64 i32 i32 i32 i32) unreachable)
+          (func (export "smg:policy/plugin@1.3.0#[dtor]decision") (param i32)))"#,
+    )
+    .expect("guest WAT assembles");
+    wit_component::embed_component_metadata(&mut module, &resolve, world, StringEncoding::UTF8)
+        .expect("world embeds");
+    let component = ComponentEncoder::default()
+        .module(&module)
+        .expect("module matches world")
+        .validate(true)
+        .encode()
+        .expect("component encodes");
+
+    let runtime = Arc::new(Runtime::new(&OpenDecisions::new()).expect("wasm runtime"));
+    let ((), held) = with_plugin_cap(2, || {
+        for i in 0..3 {
+            let mut spec = PluginSpec::new(format!("wasm-init-err-{i}"), component.clone());
+            spec.config = vec![1];
+            let err = load_unheld(&runtime, spec).expect_err("init error refused");
+            assert_eq!(
+                err,
+                LoadError::Init {
+                    name: format!("wasm-init-err-{i}"),
+                    reason: "refused".to_owned(),
+                }
+            );
+        }
+        for i in 0..3 {
+            let mut spec = PluginSpec::new(format!("wasm-init-trap-{i}"), component.clone());
+            spec.config = vec![2];
+            let err = load_unheld(&runtime, spec).expect_err("init trap refused");
+            assert!(
+                matches!(
+                    &err,
+                    LoadError::Trap { name, reason }
+                        if *name == format!("wasm-init-trap-{i}") && reason.contains("unreachable")
+                ),
+                "expected unreachable Trap with exact plugin name, got: {err}"
+            );
+        }
+
+        let good_a = load_unheld(&runtime, PluginSpec::new("wasm-good-a", component.clone()))
+            .expect("first good plugin loads");
+        assert_eq!(good_a.name(), "wasm-good-a");
+        let good_b = load_unheld(&runtime, PluginSpec::new("wasm-good-b", component.clone()))
+            .expect("second good plugin loads");
+        assert_eq!(good_b.name(), "wasm-good-b");
+        let reload_a = load_unheld(&runtime, PluginSpec::new("wasm-good-a", component.clone()))
+            .expect("reloading admitted plugin reuses slot");
+        assert_eq!(reload_a.name(), "wasm-good-a");
+        let overflow = Plugin::load(&runtime, PluginSpec::new("wasm-good-c", component))
+            .expect_err("new plugin beyond cap refused");
+        assert!(
+            matches!(&overflow, LoadError::Name { name, reason } if name == "wasm-good-c" && reason.contains("2 distinct plugin names")),
+            "expected cap refusal after two successful loads, got: {overflow}"
+        );
+    });
+    assert_eq!(
+        held, 2,
+        "only the two successful plugin loads may occupy slots"
+    );
 }

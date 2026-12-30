@@ -16,6 +16,7 @@ from pathlib import Path
 
 import grpc
 import torch
+from google.protobuf.unknown_fields import UnknownFieldSet
 from smg_grpc_proto import vllm_engine_pb2, vllm_engine_pb2_grpc
 from smg_grpc_proto.generated import common_pb2
 from transformers import BatchFeature
@@ -37,11 +38,17 @@ from smg_grpc_servicer.constrained_decoding import (
     VLLM_SCHEMA_BACKENDS,
     answer_schema_in_place_of_tag,
     answer_schema_the_engine_judges,
-    structural_tag_vocabulary,
     warn_not_a_refusal,
 )
 from smg_grpc_servicer.kv_relay import Engine, relay
-from smg_grpc_servicer.load_record import engine_load_from
+from smg_grpc_servicer.load_record import (
+    LoadSource,
+    SnapshotLoadSource,
+    dp_rank_mask,
+    engine_load_from,
+    stamp_dp_ranks,
+    stream_load_records,
+)
 from smg_grpc_servicer.tokenizer_bundle import tokenizer_bundle, tokenizer_chunks
 from smg_grpc_servicer.trace_context import trace_headers
 from smg_grpc_servicer.vllm import attach_vllm_logging, settle_logging
@@ -52,6 +59,8 @@ from smg_grpc_servicer.vllm.errors import (
     GracefulHTTPError,
     VLLMClientError,
     grpc_code_for,
+    grpc_refusal_message,
+    grpc_trailer_for,
 )
 from smg_grpc_servicer.vllm.kv_events import (
     rank_sources_for,
@@ -93,8 +102,15 @@ from smg_grpc_servicer.vllm.model_info import (
     model_facts,
     server_facts,
     supports_thinking_token_budget,
+    tag_vocabulary,
 )
-from smg_grpc_servicer.vllm.scheduler_loads import build_loads_response, managed_ranks
+from smg_grpc_servicer.vllm.ready_capacity import install_ready_capacity_hook
+from smg_grpc_servicer.vllm.scheduler_loads import (
+    build_loads_response,
+    load_record_lookup,
+    managed_ranks,
+    supports_load_records,
+)
 from smg_grpc_servicer.vllm.warmup import WARMUP_ENV, start_engine_warmup
 
 from .mm_keys import (
@@ -108,6 +124,7 @@ from .mm_keys import (
 )
 
 install_launcher_switch()
+install_ready_capacity_hook()
 
 logger = init_logger(__name__)
 attach_vllm_logging()
@@ -124,24 +141,36 @@ try:
     )
 except Exception:  # pragma: no cover - a release without it still starts
     _XGRAMMAR_VALIDATES = None
-# The engine's own validation of a request under each backend that compiles
-# no structural tag, by the name the engine pins it with: a release whose
-# validation refuses the tag raises by it, one whose validation names no tag
-# returns; empty on a release that has none.
-try:
-    from vllm.v1.structured_output.backend_lm_format_enforcer import (
-        validate_structured_output_request_lm_format_enforcer as _LM_FORMAT_ENFORCER_VALIDATES,
-    )
-    from vllm.v1.structured_output.backend_outlines import (
-        validate_structured_output_request_outlines as _OUTLINES_VALIDATES,
-    )
 
-    _TAGLESS_BACKEND_VALIDATES = {
-        "outlines": _OUTLINES_VALIDATES,
-        "lm-format-enforcer": _LM_FORMAT_ENFORCER_VALIDATES,
-    }
-except Exception:  # pragma: no cover - a release without them still starts
-    _TAGLESS_BACKEND_VALIDATES = {}
+
+def _tagless_backend_validates() -> dict:
+    """The engine's own validation of a request under each backend that
+    compiles no structural tag, by the name the engine pins it with: a release
+    whose validation refuses the tag raises by it, one whose validation names
+    no tag returns. Each backend is looked up on its own, since a release may
+    ship one without the other (vLLM 0.35 has outlines but no
+    lm-format-enforcer)."""
+    validates = {}
+    try:
+        from vllm.v1.structured_output.backend_outlines import (
+            validate_structured_output_request_outlines,
+        )
+
+        validates["outlines"] = validate_structured_output_request_outlines
+    except Exception:  # pragma: no cover - a release without it still starts
+        pass
+    try:
+        from vllm.v1.structured_output.backend_lm_format_enforcer import (
+            validate_structured_output_request_lm_format_enforcer,
+        )
+
+        validates["lm-format-enforcer"] = validate_structured_output_request_lm_format_enforcer
+    except Exception:  # pragma: no cover - a release without it still starts
+        pass
+    return validates
+
+
+_TAGLESS_BACKEND_VALIDATES = _tagless_backend_validates()
 
 
 def _valid_cpu_ec_handle(handle) -> bool:
@@ -738,6 +767,8 @@ class VllmEngineServicer(vllm_engine_pb2_grpc.VllmEngineServicer):
                         getattr(output, "num_cached_tokens", 0) or 0,
                         rank=rank_of(output.outputs[0].index if output.outputs else 0),
                     )
+                    if num_logprobs:
+                        await context.send_initial_metadata((("smg-vllm-ranked-logprobs", "1"),))
                 for completion in output.outputs:
                     self._loads.generated(len(completion.token_ids), rank=rank_of(completion.index))
                 if (
@@ -816,14 +847,21 @@ class VllmEngineServicer(vllm_engine_pb2_grpc.VllmEngineServicer):
             # after the hand-over reaches here through the engine's own abort,
             # which answers it; an EngineGenerateError that wraps a ValueError
             # could come from either side and stays without the notice.
+            # A failed compile came from the engine core, which held the request.
+            trailer = grpc_trailer_for(e)
             refused = (
                 isinstance(e, (VLLMClientError, GracefulHTTPError, ValueError))
                 and not engine_started
+                and not trailer
             )
             await self._notify_kv_transfer_rejected(
                 request_id, kv_transfer_params, handed_to_engine and not refused
             )
-            await context.abort(code, str(e))
+            # A grammar the engine core failed to compile is refused under the constraint trailer.
+            if trailer:
+                await context.abort(code, grpc_refusal_message(e), trailing_metadata=trailer)
+            else:
+                await context.abort(code, str(e))
         finally:
             if handed_to_engine:
                 self._loads.finished(request_id)
@@ -1133,12 +1171,11 @@ class VllmEngineServicer(vllm_engine_pb2_grpc.VllmEngineServicer):
         if "cache_partition_fields" in info.DESCRIPTOR.fields_by_name:
             info.cache_partition_fields = "cache_salt"
         # The vocabulary of structural-tag nodes the engine's grammar backend
-        # takes, as the Rust launcher reports it: the Router spells an older
-        # xgrammar's structural tags in the older vocabulary.
+        # takes. Unlike the Rust servicer, this one does not pin xgrammar, so it
+        # reports only an older one under `auto`.
         if "structural_tag_vocabulary" in info.DESCRIPTOR.fields_by_name:
-            view = EngineConfigView(self.engine.vllm_config)
-            info.structural_tag_vocabulary = structural_tag_vocabulary(
-                str(view.structured_outputs.backend or "auto")
+            info.structural_tag_vocabulary = tag_vocabulary(
+                self.engine.vllm_config, pins_xgrammar=False
             )
         ec_config = getattr(self.engine.vllm_config, "ec_transfer_config", None)
         if "supports_ec_transfer" in info.DESCRIPTOR.fields_by_name:
@@ -1197,7 +1234,16 @@ class VllmEngineServicer(vllm_engine_pb2_grpc.VllmEngineServicer):
         )
         if not response.loads:
             return None
-        return engine_load_from(response.loads[0], queued_token_work=self._loads is not None)
+        record = engine_load_from(response.loads[0], queued_token_work=self._loads is not None)
+        stamp_dp_ranks(record, ranks, dp_rank_mask(ranks))
+        return record
+
+    def _load_snapshot(self) -> LoadSource:
+        """Read every managed rank's scheduler stats once and convert lazily per rank."""
+        return load_record_lookup(self.engine, trackers=self._loads)
+
+    def _load_source(self) -> LoadSource:
+        return SnapshotLoadSource(self._load_record, self._load_snapshot)
 
     async def GetTokenizer(
         self,
@@ -1496,9 +1542,14 @@ class VllmEngineServicer(vllm_engine_pb2_grpc.VllmEngineServicer):
         # Create SamplingParams
         # output_kind=DELTA: Return only new tokens in each chunk (for streaming)
         budget_args = {}
-        if "thinking_token_budget" in params.DESCRIPTOR.fields_by_name and params.HasField(
-            "thinking_token_budget"
-        ):
+        if "thinking_token_budget" not in params.DESCRIPTOR.fields_by_name:
+            # Older stubs retain an explicit uint32 budget as unknown field 29 (varint).
+            if any(
+                field.field_number == 29 and field.wire_type == 0
+                for field in UnknownFieldSet(params)
+            ):
+                raise ValueError("installed smg-grpc-proto cannot read thinking_token_budget")
+        elif params.HasField("thinking_token_budget"):
             if not self._supports_thinking_token_budget:
                 raise ValueError(
                     "thinking_token_budget is unsupported by the configured vLLM sampler"
@@ -1564,7 +1615,7 @@ class VllmEngineServicer(vllm_engine_pb2_grpc.VllmEngineServicer):
         Args:
             logprobs: vLLM logprobs (list of dict[int, Logprob])
             token_ids: Token IDs for each position
-            num_top_logprobs: Number of top logprobs to include
+            num_top_logprobs: Ranked count. The dict also includes the sample if it fell outside.
 
         Returns:
             OutputLogProbs proto or None
@@ -1580,9 +1631,23 @@ class VllmEngineServicer(vllm_engine_pb2_grpc.VllmEngineServicer):
                 proto.token_ids.append(token_id)
 
                 if num_top_logprobs:
-                    proto.top_logprobs.append(
-                        VllmEngineServicer._build_top_logprobs(logprob_entry, num_top_logprobs)
+                    top = vllm_engine_pb2.TopLogProbs()
+                    # A tied sample outside the ranked list can share a rank with a candidate.
+                    ranked = sorted(
+                        (lp.rank, tid == token_id, tid, lp.logprob)
+                        for tid, lp in logprob_entry.items()
+                        if lp.rank is not None
                     )
+                    last_rank = 0
+                    for rank, _, tid, value in ranked:
+                        if 0 < num_top_logprobs < rank:
+                            break
+                        if rank == last_rank:
+                            continue
+                        top.token_ids.append(tid)
+                        top.values.append(value)
+                        last_rank = rank
+                    proto.top_logprobs.append(top)
 
         return proto if proto.token_ids else None
 
@@ -1819,7 +1884,23 @@ class VllmEngineServicer(vllm_engine_pb2_grpc.VllmEngineServicer):
         context: grpc.aio.ServicerContext,
     ) -> AsyncIterator[common_pb2.KvEventBatch]:
         """Relay vLLM's ZMQ KV cache events, every DP rank's publisher, as one
-        gRPC stream (see ``smg_grpc_servicer.kv_relay``)."""
+        gRPC stream (see ``smg_grpc_servicer.kv_relay``), or stream load
+        records alone when ``request.loads_only`` is set."""
+        if request.loads_only:
+            if not supports_load_records(self.engine):
+                await context.abort(
+                    grpc.StatusCode.UNIMPLEMENTED,
+                    "Load records unavailable: vLLM scheduler statistics are disabled "
+                    "or incompatible",
+                )
+                return
+            async for proto_batch in stream_load_records(
+                self._load_source(),
+                context,
+                ranks=lambda: managed_ranks(self.engine),
+            ):
+                yield proto_batch
+            return
         if self._kv_events_config is None:
             await context.abort(
                 grpc.StatusCode.UNIMPLEMENTED,
@@ -1827,6 +1908,7 @@ class VllmEngineServicer(vllm_engine_pb2_grpc.VllmEngineServicer):
                 "--kv-events-config "
                 '\'{"enable_kv_cache_events": true, "publisher": "zmq"}\'',
             )
+            return
 
         config = self._kv_events_config
         async for proto_batch in relay(
@@ -1836,6 +1918,8 @@ class VllmEngineServicer(vllm_engine_pb2_grpc.VllmEngineServicer):
             context,
             topic=str(getattr(config, "topic", "") or ""),
             hwm=getattr(config, "hwm", None),
-            load_source=self._load_record,
+            load_source=self._load_source(),
+            load_records_before_first_batch=request.load_records_before_first_batch,
+            requested_incarnation=getattr(request, "publisher_incarnation", 0),
         ):
             yield proto_batch

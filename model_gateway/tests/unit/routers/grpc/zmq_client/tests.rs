@@ -18,8 +18,6 @@ fn eos_backstop_folds_into_vllm_requests() {
     assert_eq!(req.sampling_params.unwrap().stop_token_ids, vec![999]);
 }
 
-/// The variant match is the only gate on the fold: a TokenSpeed request
-/// (whose scheduler stops at EOS itself) is left untouched.
 #[test]
 fn eos_backstop_leaves_tokenspeed_requests_untouched() {
     let tokenizer: Arc<dyn Tokenizer> = Arc::new(MockTokenizer::new());
@@ -37,9 +35,6 @@ fn eos_backstop_leaves_tokenspeed_requests_untouched() {
     assert_eq!(req.sampling_params.unwrap().stop_token_ids, vec![7]);
 }
 
-/// A group's window comes with the width its ranks share it by; a lone
-/// engine's window is its own, and an engine that declares none gives no
-/// window label.
 #[test]
 fn a_tokenspeed_link_reports_its_running_window_and_the_ranks_that_share_it() {
     assert_eq!(
@@ -56,26 +51,30 @@ fn a_tokenspeed_link_reports_its_running_window_and_the_ranks_that_share_it() {
     assert!(tokenspeed_running_window(0, 16).is_empty());
 }
 
-/// A rank worker's record holds its share of the running window. A link
-/// that reports the window replaces the share with the group's; one that
-/// reports none leaves no share behind to be divided again.
 #[test]
-fn a_refresh_drops_the_running_window_its_link_no_longer_reports() {
-    let record = HashMap::from([
-        ("max_num_seqs".to_string(), "16".to_string()),
-        ("attn_dp_size".to_string(), "16".to_string()),
-        ("default_temperature".to_string(), "0.6".to_string()),
-    ]);
-    assert_eq!(
-        refreshed_labels(&record, tokenspeed_running_window(256, 16)),
+fn a_refresh_drops_what_its_link_no_longer_reports() {
+    let peer = |endpoint: &str| {
+        tokenspeed_peer_prefix(Some((vec![endpoint.to_string()], "0a1b".to_string())))
+    };
+    let kept = HashMap::from([("default_temperature".to_string(), "0.6".to_string())]);
+    let with = |labels: [HashMap<String, String>; 2]| {
+        let mut all = kept.clone();
+        all.extend(labels.into_iter().flatten());
+        all
+    };
+    let record = with([
         HashMap::from([
-            ("max_num_seqs".to_string(), "256".to_string()),
+            ("max_num_seqs".to_string(), "16".to_string()),
             ("attn_dp_size".to_string(), "16".to_string()),
-            ("default_temperature".to_string(), "0.6".to_string()),
-        ])
-    );
+        ]),
+        peer("10.0.0.5:7100"),
+    ]);
+    let window = || tokenspeed_running_window(256, 16);
     assert_eq!(
-        refreshed_labels(&record, tokenspeed_running_window(0, 16)),
-        HashMap::from([("default_temperature".to_string(), "0.6".to_string())])
+        refreshed_labels(&record, window()),
+        with([window(), HashMap::new()])
     );
+    let moved = with([window(), peer("10.0.0.6:7100")]);
+    assert_eq!(refreshed_labels(&record, moved.clone()), moved);
+    assert_eq!(refreshed_labels(&record, HashMap::new()), kept);
 }

@@ -1,11 +1,5 @@
-//! Stages, the building blocks of a policy: filters, scorers and pickers, and
-//! the registry that finds one by its name.
-//!
-//! The fence of retired workers is here too: the stages of
-//! `consistent_hashing` and `bucket` each hold one.
-//!
-//! A stateful scorer or picker hears what became of its decisions through
-//! [`Lifecycle`], which the engine's `Scorer` and `Picker` traits extend.
+//! Stages, the building blocks of a policy: filters, scorers and pickers, and the registry that
+//! finds one by its name.
 
 pub(crate) mod cost_terms;
 pub(crate) mod filters;
@@ -16,7 +10,7 @@ pub(crate) mod retired_workers;
 pub(crate) mod scorers;
 
 pub use filters::{HasCapacity, HasRoom, Healthy, NotOverloaded, NotTried};
-pub use lifecycle::Lifecycle;
+pub use lifecycle::{Forwarding, Lifecycle};
 pub use pickers::{Best, BestWithTemperature, CountFirst, SampledBest};
 pub use registry::{Callers, StageBuild, StageError, StageKind, StageRegistry, StageRegistryError};
 pub use retired_workers::RETIRED_WORKER_TTL;

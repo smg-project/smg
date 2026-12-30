@@ -1,11 +1,8 @@
-//! The cases of a policy spec that matches by a request's caller, as this
-//! gateway's start checks it: the tenant keys and the priority ranges it
-//! takes, and each one it refuses, by field, value and reason.
+use smg_grand_central::document::{CanarySpec, ProfileNames};
 
 use super::*;
+use crate::observability::logging::test_support::traced_lines_assert;
 
-/// A spec whose first binding matches by `matcher`, the fields of a JSON
-/// object, ahead of a binding that takes every request.
 fn matching(matcher: &str) -> PolicySpec {
     let text = format!(
         r#"{{"apiVersion":"smg.policy/v1","generation":1,
@@ -13,11 +10,13 @@ fn matching(matcher: &str) -> PolicySpec {
             "bindings":[{{"match":{{"model":"*",{matcher}}},"profile":"p"}},
                         {{"match":{{"model":"*"}},"profile":"p"}}]}}"#
     );
-    serde_json::from_str(&text).expect("a policy spec")
+    let mut spec: PolicySpec = serde_json::from_str(&text).expect("a policy spec");
+    if let Some(tenant) = &spec.bindings[0].matcher.tenant {
+        spec.tenants.entry(tenant.clone()).or_default();
+    }
+    spec
 }
 
-/// A gateway's settings with its priority scheduler on or off, and its
-/// tenant header trusted or not.
 fn gateway(scheduler: bool, trusts_header: bool) -> RouterConfig {
     let mut config = RouterConfig {
         priority_scheduler_enabled: scheduler,
@@ -27,14 +26,11 @@ fn gateway(scheduler: bool, trusts_header: bool) -> RouterConfig {
     config
 }
 
-/// What the start answers `spec` under `config`, over the gateway's own
-/// catalog ([`RouterConfig::stage_table`]).
 fn hosted(config: &RouterConfig, spec: &PolicySpec) -> Result<(), SpecError> {
     let stages = config.stage_table(None);
     config.hosted_policy(spec, &stages).map(|_| ())
 }
 
-/// The refusal of the first binding's `field` at `value` for `reason`.
 fn refused(field: &str, value: &str, reason: &'static str) -> Result<(), SpecError> {
     Err(SpecError::BadField {
         path: format!("bindings[0].match.{field}"),
@@ -43,10 +39,6 @@ fn refused(field: &str, value: &str, reason: &'static str) -> Result<(), SpecErr
     })
 }
 
-/// A gateway takes a `match.tenant` that is a key its own check resolves a
-/// request to: an authenticated caller's, an address's and the anonymous
-/// one, with its scheduler on or off, and a tenant header's while that
-/// header is trusted.
 #[test]
 fn a_spec_matches_by_a_tenant_key_this_gateway_resolves() {
     for scheduler in [false, true] {
@@ -60,10 +52,6 @@ fn a_spec_matches_by_a_tenant_key_this_gateway_resolves() {
     assert_eq!(hosted(&gateway(false, true), &spec), Ok(()));
 }
 
-/// A `match.tenant` no request resolves to is refused at the start, by
-/// the field's path, its value and the reason: a text that is no tenant
-/// key, and a `header:` key while the tenant header is not trusted. The
-/// refusal reads as one sentence.
 #[test]
 fn a_tenant_no_request_resolves_to_is_refused_by_its_path() {
     for key in ["acme", "auth:", "ip:not-an-address", "tenant:acme"] {
@@ -82,15 +70,8 @@ fn a_tenant_no_request_resolves_to_is_refused_by_its_path() {
     assert!(said.starts_with(begins), "{said}");
 }
 
-/// A `match.priority` is taken where the range holds a class's band, by
-/// the numbers the plugin contract names: bulk is -100, default 0,
-/// interactive 100 and system 200. A range that holds none of the four is
-/// refused, by the field's path, its value and the reason: one under the
-/// lowest band, one over the highest and one between two. Each answer is
-/// the same with the priority scheduler on and off: the gateway states a
-/// request's band either way.
 #[test]
-fn a_priority_match_is_taken_over_a_class_band_with_the_scheduler_on_or_off() {
+fn a_priority_match_is_taken_across_any_valid_range_with_the_scheduler_on_or_off() {
     for scheduler in [true, false] {
         let config = gateway(scheduler, false);
         for range in [
@@ -99,26 +80,18 @@ fn a_priority_match_is_taken_over_a_class_band_with_the_scheduler_on_or_off() {
             r#"{"min":200,"max":900}"#,
             r#"{"min":-700,"max":-100}"#,
             r#"{"min":100,"max":100}"#,
-        ] {
-            let spec = matching(&format!(r#""priority":{range}"#));
-            assert_eq!(hosted(&config, &spec), Ok(()), "{range}, {scheduler}");
-        }
-        for range in [
             r#"{"min":201}"#,
             r#"{"max":-101}"#,
             r#"{"min":1,"max":99}"#,
             r#"{"min":-99,"max":-1}"#,
+            r#"{"min":25,"max":25}"#,
         ] {
             let spec = matching(&format!(r#""priority":{range}"#));
-            let answer = hosted(&config, &spec);
-            let refusal = refused("priority", range, NO_BAND_IN_RANGE);
-            assert_eq!(answer, refusal, "{range}, {scheduler}");
+            assert_eq!(hosted(&config, &spec), Ok(()), "{range}, {scheduler}");
         }
     }
 }
 
-/// A spec whose one binding names a canary by `tenants`, the ids of a JSON
-/// list.
 fn canary_of(tenants: &str) -> PolicySpec {
     let text = format!(
         r#"{{"apiVersion":"smg.policy/v1","generation":1,
@@ -127,16 +100,14 @@ fn canary_of(tenants: &str) -> PolicySpec {
             "bindings":[{{"match":{{"model":"*"}},"profile":"live",
                           "canary":{{"profile":"next","tenants":{tenants}}}}}]}}"#
     );
-    serde_json::from_str(&text).expect("a policy spec")
+    let mut spec: PolicySpec = serde_json::from_str(&text).expect("a policy spec");
+    let canary = spec.bindings[0].canary.as_ref().expect("a canary");
+    for tenant in &canary.tenants {
+        spec.tenants.entry(tenant.clone()).or_default();
+    }
+    spec
 }
 
-/// A canary by `tenants` is checked as a `match.tenant` is. Over this
-/// gateway's catalog the start takes one whose ids are tenant keys, and
-/// the gateway states a request's tenant under it: the engine says the
-/// spec reads the tenant, and a route's reader hands the key's
-/// fingerprint. An id no request resolves to is refused by the canary's
-/// own path, by the two rules of a `match.tenant`. Over the stock table,
-/// which says no tenant is stated, the crate's check refuses the field.
 #[test]
 fn a_canary_by_tenants_is_held_to_the_keys_this_gateway_resolves() {
     use crate::{
@@ -153,7 +124,7 @@ fn a_canary_by_tenants_is_held_to_the_keys_this_gateway_resolves() {
     let callers = Callers::default();
     callers.read_spec(&taken);
     let acme = RouteRequestMeta::new(TenantKey::new("auth:acme"));
-    let stated = callers.states(Stated::nothing(), None, Some(&acme));
+    let stated = callers.states(Stated::nothing(), Some(&acme));
     let fingerprint = smg_grand_central::engine::fingerprint(b"auth:acme");
     assert_eq!(stated.tenant, fingerprint);
 
@@ -179,28 +150,25 @@ fn a_canary_by_tenants_is_held_to_the_keys_this_gateway_resolves() {
     );
 }
 
-/// `spec`, whose one binding places a pair, with a canary on its decode
-/// side that takes the pairs `by` names: the fields of a JSON object.
 fn decode_canary(mut spec: PolicySpec, by: &str) -> PolicySpec {
     spec.generation = 1;
     let mut next = spec.profiles["decode"].clone();
     next.pick = "random".into();
     spec.profiles.insert("next".to_owned(), next);
-    let canary = format!(r#"{{"profiles":{{"decode":"next"}},{by}}}"#);
-    spec.bindings[0].canary = Some(serde_json::from_str(&canary).expect("a canary"));
+    let canary = format!(r#"{{"profile":{{"decode":"next"}},{by}}}"#);
+    let canary: CanarySpec = serde_json::from_str(&canary).expect("a canary");
+    for tenant in &canary.tenants {
+        spec.tenants.entry(tenant.clone()).or_default();
+    }
+    spec.bindings[0].canary = Some(canary);
     spec
 }
 
-/// A spec whose one binding places a pair under `pd-pair`, with a canary
-/// on its decode side ([`decode_canary`]).
 fn pair_canary(by: &str) -> PolicySpec {
     let spec = PolicySpec::pair_presets("round_robin", "round_robin");
     decode_canary(spec.expect("presets"), by)
 }
 
-/// A spec whose one binding places an encode request under `epd`, with a
-/// canary on its pair's decode side ([`decode_canary`]). Its view lists
-/// the header `x-canary`.
 fn epd_canary(by: &str) -> PolicySpec {
     let spec = PolicySpec::epd_presets("round_robin", "round_robin", "round_robin");
     let mut spec = decode_canary(spec.expect("presets"), by);
@@ -208,12 +176,6 @@ fn epd_canary(by: &str) -> PolicySpec {
     spec
 }
 
-/// A pair's canary by `tenants` is checked as a single binding's is: this
-/// gateway's pair routes state their request's caller too. The start takes
-/// one whose ids are tenant keys, as it takes a pair's canary by a share,
-/// and the engine says the spec reads the tenant. An id no request
-/// resolves to is refused by the canary's own path, by the two rules of a
-/// `match.tenant`.
 #[test]
 fn a_pairs_canary_by_tenants_is_held_to_the_keys_this_gateway_resolves() {
     let config = gateway(false, false);
@@ -239,13 +201,6 @@ fn a_pairs_canary_by_tenants_is_held_to_the_keys_this_gateway_resolves() {
     }
 }
 
-/// An `epd` binding's canary by a share and one by a header are taken at
-/// the start: this gateway's catalog says the word, and neither reads a
-/// caller. One by `tenants` is checked as a pair's is: this gateway's
-/// encode route states its request's caller too. The start takes one whose
-/// ids are tenant keys, and the engine says the spec reads the tenant. An
-/// id no request resolves to is refused by the canary's own path, by the
-/// two rules of a `match.tenant`.
 #[test]
 fn an_epd_canary_is_taken_by_a_share_a_header_or_tenant_keys() {
     let config = gateway(false, false);
@@ -272,13 +227,12 @@ fn an_epd_canary_is_taken_by_a_share_a_header_or_tenant_keys() {
         assert_eq!(hosted(&config, &by_ids), refusal, "{ids}");
     }
 
-    // A fault of the document's own check is answered under such a canary
-    // as under every other.
     let mut stray = by_keys;
     let canary = stray.bindings[0].canary.as_mut().expect("the canary");
-    canary
-        .profiles
-        .insert("decode".to_owned(), "nope".to_owned());
+    let ProfileNames::Sides(sides) = &mut canary.profile else {
+        panic!("a pair's canary names its profiles by side");
+    };
+    sides.insert("decode".to_owned(), "nope".to_owned());
     let answer = hosted(&config, &stray);
     assert!(
         matches!(answer, Err(SpecError::UnknownProfileAt { .. })),
@@ -286,11 +240,6 @@ fn an_epd_canary_is_taken_by_a_share_a_header_or_tenant_keys() {
     );
 }
 
-/// A spec that matches by no caller is checked as it was: over the stock
-/// table and over this gateway's catalog alike, with the scheduler on or
-/// off. The catalog says the gateway states a tenant and a band either
-/// way: over it the crate's own check takes a tenant match and a priority
-/// match.
 #[test]
 fn the_catalog_says_what_this_gateway_states_of_a_caller() {
     let by_size = matching(r#""prompt_tokens":{"min":8}"#);
@@ -304,7 +253,8 @@ fn the_catalog_says_what_this_gateway_states_of_a_caller() {
         assert_eq!(hosted(&config, &by_size), Ok(()));
         let stock = StageRegistry::builtin();
         assert!(config.hosted_policy(&by_size, &stock).is_ok());
-        assert!(!checked(&by_tenant, &stock) && !checked(&by_band, &stock));
+        assert!(!checked(&by_tenant, &stock));
+        assert!(checked(&by_band, &stock));
 
         let catalog = config.stage_table(None);
         assert!(checked(&by_tenant, &catalog));
@@ -312,9 +262,6 @@ fn the_catalog_says_what_this_gateway_states_of_a_caller() {
     }
 }
 
-/// A `match.priority` whose `min` is above its `max` holds no band either.
-/// The gateway's answer leaves it to the document's own check, which names
-/// the bound that is wrong.
 #[test]
 fn an_inverted_priority_range_is_refused_by_the_documents_own_check() {
     for (range, min) in [
@@ -331,9 +278,6 @@ fn an_inverted_priority_range_is_refused_by_the_documents_own_check() {
     }
 }
 
-/// A judge the host's own table brings stays, ahead of what the gateway's
-/// table says: a spec the host refuses is refused in the host's words, and
-/// one it takes still meets the gateway's check of a caller.
 #[test]
 fn a_hosts_own_judge_is_asked_ahead_of_the_gateways() {
     let hosts = |spec: &PolicySpec| match spec.generation {
@@ -361,11 +305,6 @@ fn a_hosts_own_judge_is_asked_ahead_of_the_gateways() {
     );
 }
 
-/// A gateway's spec can hold a pair's plan beside a binding that matches
-/// by a tenant, and a pair's own binding can match by one: a pair's
-/// request states its caller as a single request does. The gateway's check
-/// of a caller reads a pair's binding too: a tenant no request resolves to
-/// is refused there, by the field's path.
 #[test]
 fn a_pairs_plan_stands_beside_a_single_binding_that_matches_by_a_tenant() {
     let spec = |pairs: &str| -> PolicySpec {
@@ -375,9 +314,15 @@ fn a_pairs_plan_stands_beside_a_single_binding_that_matches_by_a_tenant() {
                 "bindings":[{{"match":{{"model":"chat-*","tenant":"auth:acme"}},"profile":"p"}},
                             {{"match":{{"model":"chat-*"}},"profile":"p"}},
                             {{"match":{{"model":"pair-*"{pairs}}},"plan":"pd-pair",
-                              "profiles":{{"prefill":"p","decode":"p"}}}}]}}"#
+                              "profile":{{"prefill":"p","decode":"p"}}}}]}}"#
         );
-        serde_json::from_str(&text).expect("a policy spec")
+        let mut spec: PolicySpec = serde_json::from_str(&text).expect("a policy spec");
+        for binding in &spec.bindings {
+            if let Some(tenant) = &binding.matcher.tenant {
+                spec.tenants.entry(tenant.clone()).or_default();
+            }
+        }
+        spec
     };
     let config = gateway(false, false);
     assert_eq!(hosted(&config, &spec("")), Ok(()));
@@ -390,4 +335,265 @@ fn a_pairs_plan_stands_beside_a_single_binding_that_matches_by_a_tenant() {
     };
     let unresolved = hosted(&config, &spec(r#","tenant":"acme""#));
     assert_eq!(unresolved, Err(refusal));
+}
+
+fn built(config: &RouterConfig) -> PolicySpec {
+    let built = config.policy_document().expect("the settings' spec");
+    let in_force = config.policy_document_in_force();
+    assert_eq!(in_force.as_ref(), Ok(&built), "the spec in force");
+    built
+}
+
+#[test]
+fn a_gateway_at_its_schedulers_defaults_builds_a_spec_with_no_cap() {
+    assert!(built(&RouterConfig::default()).tenants.is_empty());
+}
+
+#[test]
+fn a_default_max_class_of_the_scheduler_is_the_built_specs_cap_for_every_tenant() {
+    for (class, number) in [("interactive", 100), ("system", 200), ("bulk", -100)] {
+        let config = RouterConfig {
+            priority_scheduler_default_max_class: class.to_owned(),
+            ..RouterConfig::default()
+        };
+        let spec = built(&config);
+        assert_eq!(spec.tenants.len(), 1, "{class}");
+        assert_eq!(spec.tenants["*"].max_priority, Some(number), "{class}");
+        assert_eq!(hosted(&config, &spec), Ok(()), "{class}");
+    }
+}
+
+#[test]
+fn a_tenant_of_the_schedulers_file_is_an_entry_of_the_built_spec() {
+    let file = tempfile::NamedTempFile::new().expect("a scheduler file");
+    let text = "tenant_policies:\n  \"auth:acme\":\n    max_class: interactive\n  \"header:team\":\n    max_class: system\n";
+    std::fs::write(file.path(), text).expect("the file's text");
+    let config = RouterConfig {
+        priority_scheduler_config: Some(file.path().display().to_string()),
+        ..RouterConfig::default()
+    };
+    let spec = built(&config);
+    assert_eq!(spec.tenants.keys().collect::<Vec<_>>(), ["auth:acme"]);
+    assert_eq!(spec.tenants["auth:acme"].max_priority, Some(100));
+    assert_eq!(hosted(&config, &spec), Ok(()));
+
+    let mut trusting = config.clone();
+    trusting.tenant_resolution.trust_tenant_header = true;
+    let spec = built(&trusting);
+    assert_eq!(spec.tenants.len(), 2);
+    assert_eq!(spec.tenants["header:team"].max_priority, Some(200));
+    assert_eq!(hosted(&trusting, &spec), Ok(()));
+}
+
+#[test]
+#[tracing_test::traced_test]
+fn a_failed_read_of_the_schedulers_settings_leaves_the_built_spec_without_a_cap() {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let gone = dir.path().join("priority-scheduler.yaml");
+    let config = RouterConfig {
+        priority_scheduler_config: Some(gone.display().to_string()),
+        priority_scheduler_default_max_class: "interactive".to_owned(),
+        ..RouterConfig::default()
+    };
+    let spec = config.policy_document().expect("the settings' spec");
+    assert!(spec.tenants.is_empty());
+    traced_lines_assert(|lines: &[&str]| {
+        let said = "the spec built from the routing settings takes no priority cap";
+        let warnings = lines
+            .iter()
+            .filter(|line| line.contains(said))
+            .collect::<Vec<_>>();
+        match warnings.as_slice() {
+            [line] if line.contains("priority_scheduler_config") => Ok(()),
+            _ => Err(format!(
+                "expected one warning naming the field, got {warnings:?}"
+            )),
+        }
+    });
+}
+
+impl RouterConfig {
+    pub(crate) fn hosted_policy_with_labels(
+        &self,
+        labels: &BTreeMap<String, String>,
+        generation: u64,
+        stages: &StageRegistry,
+    ) -> Result<(PolicySpec, AppliedSpec), String> {
+        let caps = self.scheduler_caps();
+        self.hosted_policy_with_caps(labels, generation, stages, caps.as_ref())
+    }
+}
+
+#[test]
+fn a_rebuilt_spec_holds_the_caps_that_its_maker_read() {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let file = dir.path().join("priority-scheduler.yaml");
+    let text = "tenant_policies:\n  \"auth:acme\":\n    max_class: bulk\n";
+    std::fs::write(&file, text).expect("the file's text");
+    let config = RouterConfig {
+        priority_scheduler_config: Some(file.display().to_string()),
+        ..RouterConfig::default()
+    };
+    let caps = config.scheduler_caps();
+    std::fs::remove_file(&file).expect("the file goes");
+    let labels = BTreeMap::from([("llama".to_owned(), "round_robin".to_owned())]);
+    let stock = config.stage_table(None);
+    let rebuilt = config.hosted_policy_with_caps(&labels, 7, &stock, caps.as_ref());
+    let (document, _) = rebuilt.expect("the labelled spec");
+    assert_eq!(document.tenants["auth:acme"].max_priority, Some(-100));
+    let rebuilt = config.hosted_policy_with_caps(&labels, 8, &stock, None);
+    let (document, _) = rebuilt.expect("the labelled spec");
+    assert!(document.tenants.is_empty());
+}
+
+#[test]
+fn a_configuration_takes_the_spec_it_printed_beside_its_own_settings() {
+    let config = RouterConfig {
+        policy: PolicyConfig::RoundRobin,
+        priority_scheduler_default_max_class: "interactive".to_owned(),
+        ..RouterConfig::default()
+    };
+    let printed = config.policy_document().expect("the settings' spec");
+    assert_eq!(printed.tenants["*"].max_priority, Some(100));
+    let fed = RouterConfig {
+        policy_spec: Some(printed.clone()),
+        ..config.clone()
+    };
+    let in_force = fed.policy_document_in_force().expect("the same document");
+    assert_eq!(in_force.tenants, printed.tenants);
+    assert_eq!(in_force.profiles, printed.profiles);
+
+    let mut other = printed;
+    other
+        .tenants
+        .entry("*".to_owned())
+        .or_default()
+        .max_priority = Some(50);
+    let fed = RouterConfig {
+        policy_spec: Some(other),
+        ..config
+    };
+    let refused = fed
+        .policy_document_in_force()
+        .expect_err("another document");
+    assert!(refused.to_string().contains("tenants"), "{refused}");
+}
+
+#[test]
+fn a_spec_rebuilt_for_a_workers_label_keeps_the_schedulers_caps() {
+    let config = RouterConfig {
+        priority_scheduler_default_max_class: "bulk".to_owned(),
+        ..RouterConfig::default()
+    };
+    let labels = BTreeMap::from([("llama".to_owned(), "round_robin".to_owned())]);
+    let stock = config.stage_table(None);
+    let rebuilt = config.hosted_policy_with_labels(&labels, 7, &stock);
+    let (document, _) = rebuilt.expect("the labelled spec");
+    assert_eq!(document.tenants["*"].max_priority, Some(-100));
+    let said = config.policy_document_with_labels(&labels);
+    let mut said = said.expect("the settings' spec with labels");
+    said.generation = 7;
+    assert_eq!(document, said);
+}
+
+#[test]
+#[tracing_test::traced_test]
+fn local_flags_and_preset_keep_no_priority_table_while_controller_load_limits_do() {
+    use smg_grand_central::engine::InProcess;
+
+    let mut local = RouterConfig::default();
+    local.tenant_resolution.tenant_header_name = "x-smg-priority".to_owned();
+    let local_stages = local.stage_table(None);
+
+    let flags = local.policy_document().expect("flags document");
+    let preset = PolicySpec::preset("round_robin").expect("preset");
+    for spec in [&flags, &preset] {
+        let taken = local
+            .hosted_policy(spec, &local_stages)
+            .expect("no priority table, so x-smg-priority stays free for tenants");
+        InProcess::warn_of_start(&taken);
+    }
+    assert!(
+        !logs_contain("view.priority"),
+        "neither the flags document nor round_robin warns of unclaimed priorities"
+    );
+    let taken = local
+        .hosted_policy(&preset, &local_stages)
+        .expect("preset validates");
+    assert_eq!(taken.engine().asks_of_callers(), (false, false));
+
+    let mut remote = RouterConfig {
+        grand_central_address: Some("127.0.0.1:9".to_owned()),
+        ..RouterConfig::default()
+    };
+    remote.tenant_resolution.tenant_header_name = "x-smg-priority".to_owned();
+    let remote_stages = remote.stage_table(None);
+    remote
+        .hosted_policy(&preset, &remote_stages)
+        .expect("plain preset builds no table even under a controller");
+    assert_eq!(
+        remote.hosted_policy(&flags, &remote_stages).err(),
+        Some(SpecError::DeniedHeader {
+            path: "view.priority.header".to_owned(),
+            name: "x-smg-priority".to_owned(),
+        }),
+        "controller-backed load-limited spec builds the priority table"
+    );
+}
+
+#[test]
+fn a_gateway_takes_a_shadow_where_its_http_router_serves_single_workers_and_no_controller_decides()
+{
+    let text = r#"{"apiVersion":"smg.policy/v1","view":{"labels":["lane=live","lane=trial"]},
+                   "profiles":{"p":{"pick":"random"}},
+                   "bindings":[{"labels":["lane=live"],"profile":"p",
+                                "shadow":{"labels":["lane=trial"]}}]}"#;
+    let document: PolicySpec = serde_json::from_str(text).expect("a policy spec");
+    let refused = SpecError::NotInBuild {
+        path: "bindings[0].shadow".to_owned(),
+        what: "sending a request's copy to other workers",
+    };
+    let pairs = || RoutingMode::PrefillDecode {
+        prefill_urls: Vec::new(),
+        decode_urls: Vec::new(),
+        prefill_policy: None,
+        decode_policy: None,
+    };
+    let (http, grpc) = (ConnectionMode::Http, ConnectionMode::Grpc);
+    for (mode, connection, igw, address, takes) in [
+        (None, http, false, false, true),
+        (None, http, false, true, false),
+        (None, grpc, false, false, false),
+        (None, grpc, true, false, true),
+        (None, grpc, true, true, false),
+        (Some(pairs()), http, false, false, false),
+        (Some(pairs()), http, true, false, true),
+    ] {
+        let mut config = gateway(false, false);
+        let case = format!("{mode:?} {connection:?} {igw} {address}");
+        config.mode = mode.unwrap_or(config.mode);
+        config.connection_mode = connection;
+        config.enable_igw = igw;
+        config.grand_central_address = address.then(|| "http://127.0.0.1:50051".to_owned());
+        // Whatever a host's own catalog says.
+        for own in [None, Some(StageRegistry::builtin().sending_copies())] {
+            let hosted = config.hosted_policy(&document, &config.stage_table(own));
+            let expected = (!takes).then_some(&refused);
+            assert_eq!(hosted.err().as_ref(), expected, "{case}");
+        }
+    }
+}
+
+#[test]
+fn a_gateway_under_a_controller_takes_peer_reads_from_no_catalog() {
+    let text = r#"{"apiVersion":"smg.policy/v1","index":{"*":{"peer_reads":{}}},
+                   "profiles":{"p":{"pick":"random"}}}"#;
+    let document: PolicySpec = serde_json::from_str(text).expect("a policy spec");
+    let mut config = gateway(false, false);
+    for (address, takes) in [(None, true), (Some("http://127.0.0.1:50051"), false)] {
+        config.grand_central_address = address.map(str::to_owned);
+        let own = StageRegistry::builtin().naming_peers();
+        let hosted = config.hosted_policy(&document, &config.stage_table(Some(own)));
+        assert_eq!(hosted.is_ok(), takes, "{address:?}");
+    }
 }

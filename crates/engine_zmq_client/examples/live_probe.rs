@@ -1,20 +1,6 @@
-// Live wire-validation probe: play the SMG frontend against a real headless
-// vLLM EngineCore over ZMQ. Binds the handshake/input/output sockets, drives the
-// handshake, submits one tokenized generate request, and prints the streamed
-// token ids.
-//
-// Usage:
-//   live_probe <handshake_addr> <input_ipc> <output_ipc> [tok1 tok2 ...]
-//
-// Then launch the engine so it dials <handshake_addr>:
-//   vllm serve <model> --headless --data-parallel-size 1 \
-//     --data-parallel-size-local 1 \
-//     --data-parallel-address 127.0.0.1 --data-parallel-rpc-port <port> \
-//     --enforce-eager
+// Plays the SMG frontend against a headless vLLM EngineCore; launch `vllm serve <model> --headless`
+// with `--data-parallel-rpc-port` so it dials <handshake_addr>.
 
-// This is a dev-only CLI probe, not library code: printing to stderr, `expect`
-// on argument/handshake errors, and `process::exit` on failure are all
-// appropriate here and intentionally exempt from the workspace restriction lints.
 #![expect(
     clippy::print_stderr,
     clippy::expect_used,
@@ -46,8 +32,7 @@ async fn main() {
         tokens
     };
 
-    // Model load + KV profiling happen between INIT and READY, so allow a long
-    // handshake window.
+    // Model load and KV profiling happen between INIT and READY, so allow a long handshake window.
     let timeout = Duration::from_secs(600);
 
     eprintln!("[probe] binding sockets; waiting for engine to connect on {handshake}");

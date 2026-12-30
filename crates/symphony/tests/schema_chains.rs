@@ -1,8 +1,6 @@
-//! A tool's schema may chain its definitions, each referring to the next, as long as a request
-//! body lets it. The grammar of a forced call to such a tool, and the reading of a call's
-//! argument against its schema, must hold on a thread of Rust's default stack, a runtime
-//! worker's, and read as the same tool with a chain of one. Each case runs again in a child
-//! process, since a stack overflow aborts the process instead of failing the case.
+//! A tool's schema may chain its definitions; the grammar and argument reading must hold on a
+//! thread of Rust's default stack, and each case runs in a child process since a stack overflow
+//! aborts the process.
 #![expect(clippy::expect_used)]
 
 use std::process::Command;
@@ -11,18 +9,12 @@ use openai_protocol::common::{Function, Tool};
 use serde_json::{json, Map, Value};
 use symphony::{formats::Table, Declared, Engine, Event, Events, Grammar, Input, Parser};
 
-/// The variable that tells a child which case to run.
 const CHILD: &str = "SYMPHONY_SCHEMA_CHAINS_CHILD";
-/// The definitions on the long chain.
 const ENTRIES: usize = 400;
-/// How deep each definition holds its reference to the next, inside the nesting a request body
-/// allows.
+/// Within the nesting a request body allows, so a request could carry this chain.
 const NEST: usize = 120;
-/// The stack of a runtime worker, Rust's default for a thread.
 const STACK: usize = 2 * 1024 * 1024;
 
-/// A tool whose one parameter refers to the first of `entries` definitions, each holding its
-/// reference to the next `NEST` levels deep in `wrap`, the last holding `last` there.
 fn chained(entries: usize, wrap: impl Fn(Value) -> Value, last: &Value) -> Tool {
     let mut defs = Map::new();
     for k in 0..entries {
@@ -53,9 +45,6 @@ fn chained(entries: usize, wrap: impl Fn(Value) -> Value, last: &Value) -> Tool 
     }
 }
 
-/// The grammar of a forced call to a tool whose chain ends in a pointer at nothing, its parameter
-/// naming `integer` beside its pointer: every pointer is checked before the parameter's value is
-/// shaped, so the value is text where one names nothing, and an integer only where all resolve.
 fn forced_grammar(entries: usize) -> Option<Grammar> {
     let mut tool = chained(
         entries,
@@ -68,9 +57,6 @@ fn forced_grammar(entries: usize) -> Option<Grammar> {
     symphony::formats::minimax_m2().grammar(&[tool], true, false)
 }
 
-/// The arguments a tagged call gives, its argument `150` read against a chain of one-member
-/// unions that ends in a string: the string `"150"` where the chain is read to its end, the
-/// number where the reading gives up.
 fn tagged_call(entries: usize) -> String {
     let tool = chained(
         entries,
@@ -114,7 +100,6 @@ fn on_small_stack(work: impl FnOnce() + Send + 'static) {
         .expect("the work returns");
 }
 
-/// Runs `case` in a child process of this binary and holds that it passed.
 fn in_child(case: &str, work: impl FnOnce()) {
     if std::env::var_os(CHILD).is_some() {
         work();

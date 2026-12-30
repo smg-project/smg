@@ -1,6 +1,7 @@
 """Adapt SGLang module moves and scheduler layouts at the engine boundary."""
 
 import importlib
+import logging
 from collections.abc import Callable
 from typing import Any
 
@@ -196,3 +197,211 @@ def redact_engine_secrets(server_args: dict[str, Any]) -> dict[str, Any]:
     except ImportError:
         return {k: v for k, v in server_args.items() if k not in _DECLARED_SECRETS}
     return redact_server_args_secrets(server_args)
+
+
+def kv_events_supports_bind() -> bool:
+    """Whether the installed SGLang ``KVEventsConfig`` honors an explicit ``bind`` flag.
+
+    SGLang v0.5.21 has no ``bind`` field (Pydantic silently drops unknown keys
+    and ``ZmqEventPublisher`` connects instead of binding concrete endpoints);
+    v0.5.23+ added ``bind: Optional[bool]``. Returns ``False`` when SGLang is
+    absent or predates the field so concrete PUB endpoints are never assumed to
+    bind.
+    """
+    try:
+        from sglang.srt.disaggregation.kv_events import KVEventsConfig
+    except ImportError:
+        return False
+    fields = getattr(KVEventsConfig, "model_fields", None)
+    if fields is not None:
+        return "bind" in fields
+    legacy_fields = getattr(KVEventsConfig, "__fields__", None)
+    return legacy_fields is not None and "bind" in legacy_fields
+
+
+def parse_kv_bind(raw: Any) -> bool | None:
+    """Parse ``KVEventsConfig.bind`` matching Pydantic bool coercion."""
+    if isinstance(raw, bool):
+        return raw
+    if isinstance(raw, int | float) and raw in (0, 1):
+        return bool(raw)
+    if isinstance(raw, str):
+        norm = raw.lower()
+        if norm in ("true", "t", "1", "yes", "y", "on"):
+            return True
+        if norm in ("false", "f", "0", "no", "n", "off"):
+            return False
+    return None
+
+
+def resolved_server_args(server_args: Any) -> Any:
+    """Return SGLang's resolved view of ``server_args`` when installed.
+
+    Only falls back to ``server_args`` when the resolver module is absent
+    (older SGLang releases); errors raised by an installed resolver propagate.
+    """
+    try:
+        from sglang.srt.arg_groups.model_override_base import resolved_view
+    except ImportError:
+        return server_args
+    return resolved_view(server_args)
+
+
+def resolve_server_args(server_args: Any) -> None:
+    """Run SGLang's idempotent ``resolve_once()`` when present and not yet finished."""
+    if getattr(server_args, "_resolution_finished", False):
+        return
+    resolve_once = getattr(server_args, "resolve_once", None)
+    if callable(resolve_once):
+        resolve_once()
+
+
+def resolve_auto_parsers(server_args: Any) -> None:
+    """Detect an ``auto`` reasoning or tool-call parser before publishing, as
+    SGLang's own launcher does; a scheduler takes an unresolved ``auto`` as a
+    parser name and fails to start. A parser already resolved is left alone."""
+    resolved = resolved_server_args(server_args)
+    if "auto" not in (
+        getattr(resolved, "reasoning_parser", None),
+        getattr(resolved, "tool_call_parser", None),
+    ):
+        return
+    from sglang.srt.parser.template_detection import resolve_auto_parsers as detect
+
+    detect(server_args)
+
+
+_OVERRIDES_MODULES = frozenset(
+    {
+        "sglang",
+        "sglang.srt",
+        "sglang.srt.arg_groups",
+        "sglang.srt.arg_groups.overrides",
+    }
+)
+_RUNTIME_CONTEXT_MODULES = frozenset(
+    {
+        "sglang",
+        "sglang.srt",
+        "sglang.srt.runtime_context",
+    }
+)
+
+
+def _is_published(server_args: Any) -> bool:
+    """Return whether ``server_args`` is already published in SGLang's runtime context."""
+    try:
+        module = importlib.import_module("sglang.srt.runtime_context")
+    except ModuleNotFoundError as exc:
+        if exc.name in _RUNTIME_CONTEXT_MODULES:
+            return False
+        raise
+    get_context = getattr(module, "get_context", None)
+    if get_context is None:
+        return False
+    try:
+        return get_context().server_args is server_args
+    except ValueError:
+        return False
+
+
+def declare_server_args(server_args: Any, source: str, **fields: Any) -> bool:
+    """Record resolved overrides on SGLang's sealed ``ServerArgs`` when installed.
+
+    Returns ``False`` when the override API is absent (older SGLang releases)
+    or ``server_args`` is already published; errors from an installed resolver
+    propagate.
+    """
+    try:
+        module = importlib.import_module("sglang.srt.arg_groups.overrides")
+    except ModuleNotFoundError as exc:
+        if exc.name in _OVERRIDES_MODULES:
+            return False
+        raise
+    declare_resolution = getattr(module, "declare_resolution", None)
+    if declare_resolution is None:
+        return False
+    try:
+        declare_resolution(server_args, source, **fields)
+    except ValueError:
+        if _is_published(server_args):
+            return False
+        raise
+    return True
+
+
+_FAKE_CONN_MODULES = frozenset(
+    {
+        "sglang",
+        "sglang.srt",
+        "sglang.srt.disaggregation",
+        "sglang.srt.disaggregation.fake",
+        "sglang.srt.disaggregation.fake.conn",
+    }
+)
+_PREFILL_DISAGG_MODULES = frozenset(
+    {
+        "sglang",
+        "sglang.srt",
+        "sglang.srt.disaggregation",
+        "sglang.srt.disaggregation.prefill",
+    }
+)
+
+
+def standin_kv_freed() -> bool:
+    """Only enable the ladder if stand-in prefill requests send an empty final chunk.
+
+    A sender that has ``should_send_kv_chunk`` decides it. Without that predicate, a
+    prefill mixin with ``send_kv`` and no ``send_kv_chunk`` always sends the last chunk.
+    """
+    log = logging.getLogger(__name__)
+    try:
+        try:
+            fake_mod = importlib.import_module("sglang.srt.disaggregation.fake.conn")
+        except ModuleNotFoundError as error:
+            if error.name in _FAKE_CONN_MODULES:
+                log.debug("SGLang stand-in KV probe unavailable: %r", error)
+                return False
+            raise
+
+        sender_cls = getattr(fake_mod, "FakeKVSender", None)
+        if sender_cls is None:
+            log.debug("SGLang stand-in KV probe unavailable: FakeKVSender missing")
+            return False
+
+        if hasattr(sender_cls, "should_send_kv_chunk"):
+            try:
+                # The predicate needs no live transfer. Bind it once so a signature
+                # mismatch cannot shift last_chunk into the num_pages argument.
+                sender = sender_cls.__new__(sender_cls)
+                return sender.should_send_kv_chunk(0, True) is True
+            except (AttributeError, TypeError) as error:
+                log.debug("SGLang stand-in KV probe unavailable: %r", error)
+                return False
+
+        if not (
+            callable(getattr(sender_cls, "send", None))
+            and callable(getattr(sender_cls, "poll", None))
+        ):
+            return False
+
+        try:
+            prefill_mod = importlib.import_module("sglang.srt.disaggregation.prefill")
+        except ModuleNotFoundError as error:
+            if error.name in _PREFILL_DISAGG_MODULES:
+                log.debug("SGLang stand-in KV probe unavailable: %r", error)
+                return False
+            raise
+
+        mixin = getattr(prefill_mod, "SchedulerDisaggregationPrefillMixin", None)
+        if mixin is None:
+            log.debug(
+                "SGLang stand-in KV probe unavailable: SchedulerDisaggregationPrefillMixin missing"
+            )
+            return False
+
+        return callable(getattr(mixin, "send_kv", None)) and not hasattr(mixin, "send_kv_chunk")
+    except Exception:
+        log.warning("SGLang stand-in KV probe failed, using minimal prefill warm-up", exc_info=True)
+        return False

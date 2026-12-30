@@ -1,10 +1,8 @@
-//! A worker's load bookkeeping on the request path: the routing-key load
-//! (how many distinct sticky keys are in flight on the worker, and how many
-//! requests each) and the RAII guard that holds a request's load, keyed or
-//! not, until the request ends.
+//! A worker's load bookkeeping on the request path: the routing-key load and the RAII guard that
+//! holds a request's load until the request ends.
 
 use std::{
-    any::Any,
+    any::{Any, TypeId},
     fmt,
     sync::{
         atomic::{AtomicUsize, Ordering},
@@ -20,7 +18,6 @@ use crate::{
 };
 
 pub struct WorkerRoutingKeyLoad {
-    /// The handles of the gauge it sets; they carry the worker URL.
     metrics: WorkerHandles,
     /// Built by the first keyed request: the map takes four shards a CPU up
     /// front, and a worker that serves no sticky session never reads it.
@@ -52,9 +49,8 @@ impl WorkerRoutingKeyLoad {
     }
 
     pub fn increment(&self, routing_key: &str) {
-        // A key already in flight, the common case of a sticky session, is
-        // bumped in place; the map's own copy of the key is built only for
-        // the key's first request, after the lookup has let its shard go.
+        // A key already in flight is bumped in place; the map's copy of the key is built only for
+        // its first request, after the lookup has let its shard go.
         let keys = self.active_routing_keys.get_or_init(dashmap::DashMap::new);
         match keys.get_mut(routing_key) {
             Some(mut count) => *count += 1,
@@ -72,10 +68,6 @@ impl WorkerRoutingKeyLoad {
     }
 
     pub fn decrement(&self, routing_key: &str) {
-        // One pass over the key's shard, with nothing built for the lookup:
-        // the count moves in place and the key leaves the map with its last
-        // request. What the count was is kept for the warnings, which are
-        // written once the shard is released.
         let mut before = None;
         let removed = self.active_routing_keys.get().and_then(|keys| {
             keys.remove_if_mut(routing_key, |_, count| {
@@ -122,24 +114,165 @@ impl fmt::Debug for WorkerRoutingKeyLoad {
     }
 }
 
-/// RAII guard for worker load management
-///
-/// Automatically decrements worker load when dropped. A streaming handler
-/// returns at once and keeps producing from a task, so it hands the guard
-/// to the response body's own stream (the routers' guarded stream), which drops it
-/// when the body is dropped: at the stream's end or the client's disconnect.
-///
-/// A guard can keep one value of its maker's to the request's end
-/// ([`WorkerLoadGuard::keeping`]). The guard never reads it: it hands it
-/// back to its maker's question ([`WorkerLoadGuard::kept`]) and lets it go
-/// where the guard is dropped, behind the worker's load.
+/// [`Self::before_release`] runs immediately before the guard decrements the worker's in-flight
+/// load, while `Drop` runs after the decrement.
+pub trait GuardKept: Any + Send + Sync {
+    /// Exposes the kept value for downcasting via [`WorkerLoadGuard::kept`].
+    fn as_any(&self) -> &(dyn Any + Send + Sync);
+
+    /// Looks up a payload of concrete type `type_id` across this value or any chained payloads
+    /// ([`WorkerLoadGuard::kept_ref`]).
+    fn find_any(&self, type_id: TypeId) -> Option<&(dyn Any + Send + Sync)> {
+        let any = self.as_any();
+        (any.type_id() == type_id).then_some(any)
+    }
+
+    /// Visits every payload of concrete type `type_id` across this value and any chained payloads
+    /// from newest to oldest, stopping and returning `true` on the first match accepted by `visit`.
+    #[doc(hidden)]
+    fn visit_any(
+        &self,
+        type_id: TypeId,
+        visit: &mut dyn FnMut(&(dyn Any + Send + Sync)) -> bool,
+    ) -> bool {
+        let any = self.as_any();
+        any.type_id() == type_id && visit(any)
+    }
+
+    /// Runs at the guard's drop, before the load decrement (see the trait).
+    fn before_release(&mut self) {}
+
+    /// `decrement` must be invoked exactly once.
+    #[doc(hidden)]
+    fn release_with(&mut self, decrement: &mut dyn FnMut()) {
+        self.before_release();
+        decrement();
+    }
+
+    /// Whether this leaf is a [`PlainKept`] wrapper from [`WorkerLoadGuard::keeping`].
+    #[doc(hidden)]
+    fn is_plain(&self) -> bool {
+        false
+    }
+
+    /// Returns the plain payload attached via [`WorkerLoadGuard::keeping`] if present in this value
+    /// or chain.
+    #[doc(hidden)]
+    fn plain_any(&self) -> Option<&(dyn Any + Send + Sync)> {
+        None
+    }
+
+    /// Puts `next` in place of this node, or of a chain's head, when that is a [`PlainKept`];
+    /// allocates nothing and returns whether it did.
+    #[doc(hidden)]
+    fn replace_head_plain(&mut self, _next: &mut Option<Box<dyn Any + Send + Sync>>) -> bool {
+        false
+    }
+
+    /// Returns `Some(surviving)` when this node itself collapses to one child.
+    #[doc(hidden)]
+    fn unlink_plain(&mut self) -> Option<Box<dyn GuardKept>> {
+        None
+    }
+}
+
+struct EmptyKept;
+
+impl GuardKept for EmptyKept {
+    fn as_any(&self) -> &(dyn Any + Send + Sync) {
+        self
+    }
+}
+
+struct PlainKept(Box<dyn Any + Send + Sync>);
+
+impl GuardKept for PlainKept {
+    fn as_any(&self) -> &(dyn Any + Send + Sync) {
+        self.0.as_ref()
+    }
+
+    fn is_plain(&self) -> bool {
+        true
+    }
+
+    fn plain_any(&self) -> Option<&(dyn Any + Send + Sync)> {
+        Some(self.0.as_ref())
+    }
+
+    fn replace_head_plain(&mut self, next: &mut Option<Box<dyn Any + Send + Sync>>) -> bool {
+        let Some(replacement) = next.take() else {
+            return false;
+        };
+        self.0 = replacement;
+        true
+    }
+}
+
+struct ChainedKept {
+    head: Box<dyn GuardKept>,
+    tail: Box<dyn GuardKept>,
+}
+
+impl GuardKept for ChainedKept {
+    fn as_any(&self) -> &(dyn Any + Send + Sync) {
+        self.head.as_any()
+    }
+
+    fn find_any(&self, type_id: TypeId) -> Option<&(dyn Any + Send + Sync)> {
+        self.head
+            .find_any(type_id)
+            .or_else(|| self.tail.find_any(type_id))
+    }
+
+    fn visit_any(
+        &self,
+        type_id: TypeId,
+        visit: &mut dyn FnMut(&(dyn Any + Send + Sync)) -> bool,
+    ) -> bool {
+        self.head.visit_any(type_id, visit) || self.tail.visit_any(type_id, visit)
+    }
+
+    fn before_release(&mut self) {
+        self.head.before_release();
+        self.tail.before_release();
+    }
+
+    fn release_with(&mut self, decrement: &mut dyn FnMut()) {
+        self.head
+            .release_with(&mut || self.tail.release_with(decrement));
+    }
+
+    fn plain_any(&self) -> Option<&(dyn Any + Send + Sync)> {
+        self.head.plain_any().or_else(|| self.tail.plain_any())
+    }
+
+    fn replace_head_plain(&mut self, next: &mut Option<Box<dyn Any + Send + Sync>>) -> bool {
+        self.head.replace_head_plain(next)
+    }
+
+    fn unlink_plain(&mut self) -> Option<Box<dyn GuardKept>> {
+        if self.head.is_plain() {
+            return Some(std::mem::replace(&mut self.tail, Box::new(EmptyKept)));
+        }
+        if self.tail.is_plain() {
+            return Some(std::mem::replace(&mut self.head, Box::new(EmptyKept)));
+        }
+        if let Some(collapsed) = self.head.unlink_plain() {
+            self.head = collapsed;
+        } else if let Some(collapsed) = self.tail.unlink_plain() {
+            self.tail = collapsed;
+        }
+        None
+    }
+}
+
+/// RAII guard that decrements the worker's load when dropped; a streaming handler hands it to the
+/// response body's stream, which drops it at the stream's end or client disconnect.
 pub struct WorkerLoadGuard {
     worker: Arc<dyn Worker>,
     routing_key: Option<String>,
-    /// What the guard's maker left with it ([`Self::keeping`]). The last
-    /// field: it is dropped behind the load's release and the worker's
-    /// handle.
-    kept: Option<Box<dyn Any + Send + Sync>>,
+    /// The last field: dropped behind the load's release and the worker's handle.
+    kept: Option<Box<dyn GuardKept>>,
 }
 
 impl WorkerLoadGuard {
@@ -149,9 +282,6 @@ impl WorkerLoadGuard {
         Self::with_owned_key(worker, routing_key.map(String::from))
     }
 
-    /// The guard's one copy of the key, made by the constructor that resolved
-    /// it; the worker's keyed-load bookkeeping borrows it from here on.
-    // Always in line: on every request's path, and the call cost more than the body.
     #[inline(always)]
     fn with_owned_key(worker: Arc<dyn Worker>, routing_key: Option<String>) -> Self {
         worker.increment_load();
@@ -172,10 +302,7 @@ impl WorkerLoadGuard {
         ))
     }
 
-    /// Acquire another load guard for the same worker and routing key.
-    ///
-    /// This is explicit instead of implementing `Clone` because replication
-    /// increments externally visible worker load.
+    /// Explicit instead of `Clone` because replication increments externally visible worker load.
     pub fn replicate(&self) -> Self {
         self.worker.increment_load();
         if let Some(ref key) = self.routing_key {
@@ -189,19 +316,14 @@ impl WorkerLoadGuard {
         }
     }
 
-    /// A load guard on `worker` under this guard's routing key: for a
-    /// request that moves to another worker behind its guard. It raises
-    /// `worker`'s load. This guard stands until it is dropped.
+    /// A load guard on `worker` under this guard's routing key: for a request that moves to another
+    /// worker behind its guard.
     pub fn onto(&self, worker: Arc<dyn Worker>) -> Self {
         Self::with_owned_key(worker, self.routing_key.clone())
     }
 
-    /// This guard, counted under `routing_key` from here on: for a request
-    /// whose key is known only behind the guard's making. The worker and
-    /// its load stand, and what the guard keeps stays with it. The key's
-    /// count is raised before the count of the key the guard held is
-    /// lowered, so the request is at no instant counted under no key. A
-    /// guard that holds `routing_key` already is handed back as it is.
+    /// The new key's count is raised before the held key's is lowered, so the request is at no
+    /// instant counted under no key.
     #[must_use]
     pub fn under_key(mut self, routing_key: &str) -> Self {
         if self.routing_key.as_deref() == Some(routing_key) {
@@ -226,37 +348,80 @@ impl WorkerLoadGuard {
         }
     }
 
-    /// This guard, keeping `kept` until the guard is dropped: a value whose
-    /// own drop tells the guard's maker that the request ended. The guard
-    /// never reads it. It is let go behind the worker's load, which the
-    /// guard's drop lowers first. A guard made of this one
-    /// ([`Self::replicate`], [`Self::onto`]) keeps nothing.
+    /// Replacing a previous plain payload drops it immediately but keeps any release hook; a guard
+    /// made of this one ([`Self::replicate`], [`Self::onto`]) keeps nothing.
     #[must_use]
     pub fn keeping(mut self, kept: Box<dyn Any + Send + Sync>) -> Self {
-        self.kept = Some(kept);
+        if let Some(existing) = self.kept.as_mut() {
+            let mut next = Some(kept);
+            if existing.replace_head_plain(&mut next) {
+                return self;
+            }
+            let Some(kept) = next else {
+                return self;
+            };
+            if let Some(collapsed) = existing.unlink_plain() {
+                *existing = collapsed;
+            }
+            return self.keeping_with_release(Box::new(PlainKept(kept)));
+        }
+        self.kept = Some(Box::new(PlainKept(kept)));
         self
     }
 
-    /// What the guard keeps for its maker ([`Self::keeping`]), for that
-    /// maker to find again while the guard stands. The guard still reads
-    /// nothing of it. `None` for a guard that keeps nothing.
+    /// Like [`Self::keeping`], and calls `kept`'s [`GuardKept::before_release`] just before the
+    /// guard lowers the worker's in-flight load.
+    #[must_use]
+    pub fn keeping_with_release(mut self, kept: Box<dyn GuardKept>) -> Self {
+        self.kept = Some(match self.kept.take() {
+            Some(tail) => Box::new(ChainedKept { head: kept, tail }),
+            None => kept,
+        });
+        self
+    }
+
+    /// Prefers the plain payload from [`Self::keeping`] so release hooks do not shadow a host's
+    /// payload, else the newest [`Self::keeping_with_release`] payload.
     #[inline]
     #[must_use]
     pub fn kept(&self) -> Option<&(dyn Any + Send + Sync)> {
-        self.kept.as_deref()
+        let kept = self.kept.as_deref()?;
+        Some(kept.plain_any().unwrap_or_else(|| kept.as_any()))
     }
 
-    /// Whether this guard counts `worker`'s load: the same worker object.
+    /// Finds the most recently attached kept payload of type `T` across any chained payloads on
+    /// this guard.
+    #[inline]
+    #[must_use]
+    pub fn kept_ref<T: Any + Send + Sync>(&self) -> Option<&T> {
+        self.kept
+            .as_deref()?
+            .find_any(TypeId::of::<T>())?
+            .downcast_ref::<T>()
+    }
+
+    /// Returns whether any kept payload of type `T` across the chain on this guard satisfies
+    /// `pred`.
+    #[inline]
+    #[must_use]
+    pub fn has_kept<T: Any + Send + Sync>(&self, mut pred: impl FnMut(&T) -> bool) -> bool {
+        let Some(kept) = self.kept.as_deref() else {
+            return false;
+        };
+        kept.visit_any(TypeId::of::<T>(), &mut |any| {
+            any.downcast_ref::<T>().is_some_and(&mut pred)
+        })
+    }
+
+    /// Whether this guard counts the load of `worker`: this very worker object, not another at
+    /// its URL.
     #[must_use]
     pub fn counts(&self, worker: &Arc<dyn Worker>) -> bool {
         Arc::ptr_eq(&self.worker, worker)
     }
 
-    /// The routing key this guard's count stands under on its worker, as
-    /// the guard holds it now ([`Self::under_key`] moves it). `None` for a
-    /// guard that counts under no key. A caller that reads that key's count
-    /// on the worker asks it, to tell whether the count holds the guard's
-    /// own request.
+    /// The routing key this guard's count stands under on its worker, as the guard holds it now
+    /// ([`Self::under_key`] moves it).
     #[must_use]
     pub fn routing_key(&self) -> Option<&str> {
         self.routing_key.as_deref()
@@ -264,15 +429,26 @@ impl WorkerLoadGuard {
 }
 
 impl Drop for WorkerLoadGuard {
-    // Always in line: on every request's path, and the call cost more than the body.
     #[inline(always)]
     fn drop(&mut self) {
-        self.worker.decrement_load();
+        if let Some(kept) = self.kept.as_mut() {
+            let worker = &self.worker;
+            let mut decremented = false;
+            kept.release_with(&mut || {
+                if !decremented {
+                    decremented = true;
+                    worker.decrement_load();
+                }
+            });
+            if !decremented {
+                worker.decrement_load();
+            }
+        } else {
+            self.worker.decrement_load();
+        }
         if let Some(ref key) = self.routing_key {
             self.worker.decrement_routing_key_load(key);
         }
-        // Every request path releases its worker load here, so this is where
-        // policies learn that the request ended, whatever the outcome.
         if let Some(sink) = self.worker.completion_sink() {
             sink.request_completed(self.worker.as_ref());
         }
@@ -394,8 +570,6 @@ mod tests {
         let load = WorkerRoutingKeyLoad::new("http://test:8000");
         load.increment("held");
 
-        // Eight threads count four shared keys in and out, so a key's
-        // first request races another's and a removal races a re-insert.
         thread::scope(|scope| {
             for thread_index in 0..8 {
                 let load = &load;
@@ -510,7 +684,6 @@ mod tests {
         assert_eq!(worker.load(), 0);
     }
 
-    /// Records which worker URLs reported a completion.
     #[derive(Debug, Default)]
     struct CompletionSpy(std::sync::Mutex<Vec<String>>);
 
@@ -551,13 +724,11 @@ mod tests {
             "each held load reports once"
         );
 
-        // Without a sink the guard is exactly what it was.
         worker.set_completion_sink(None);
         drop(WorkerLoadGuard::with_key(Arc::clone(&worker), None));
         assert_eq!(spy.0.lock().unwrap().len(), 2);
     }
 
-    /// Writes down, where it is dropped, its worker's load plus one hundred.
     struct LoadAtDrop(Arc<dyn Worker>, Arc<AtomicUsize>);
 
     impl Drop for LoadAtDrop {
@@ -566,9 +737,149 @@ mod tests {
         }
     }
 
-    /// A guard keeps what its maker left with it until the guard is dropped,
-    /// and lets it go behind the worker's load: the value reads a load the
-    /// guard no longer holds. A guard made of that one keeps nothing.
+    struct LoadAcrossRelease(Arc<dyn Worker>, Arc<AtomicUsize>, Arc<AtomicUsize>);
+
+    impl GuardKept for LoadAcrossRelease {
+        fn as_any(&self) -> &(dyn Any + Send + Sync) {
+            self
+        }
+
+        fn before_release(&mut self) {
+            self.1.store(self.0.load() + 100, Ordering::Relaxed);
+        }
+    }
+
+    impl Drop for LoadAcrossRelease {
+        fn drop(&mut self) {
+            self.2.store(self.0.load() + 100, Ordering::Relaxed);
+        }
+    }
+
+    #[test]
+    fn a_guard_notifies_before_release_ahead_of_its_load_decrement() {
+        let worker: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("http://w1:8000")
+                .worker_type(WorkerType::Regular)
+                .build(),
+        );
+        let before = Arc::new(AtomicUsize::new(0));
+        let after = Arc::new(AtomicUsize::new(0));
+        let kept = LoadAcrossRelease(Arc::clone(&worker), Arc::clone(&before), Arc::clone(&after));
+        let guard = WorkerLoadGuard::with_key(Arc::clone(&worker), None)
+            .keeping_with_release(Box::new(kept));
+        assert_eq!(worker.load(), 1);
+        drop(guard);
+        assert_eq!(
+            before.load(Ordering::Relaxed),
+            101,
+            "ahead of the decrement"
+        );
+        assert_eq!(after.load(Ordering::Relaxed), 100, "behind the decrement");
+    }
+
+    #[test]
+    fn keeping_still_accepts_arbitrary_any_payloads_and_keeps_guard_size_unchanged() {
+        #[cfg(target_pointer_width = "64")]
+        assert_eq!(size_of::<WorkerLoadGuard>(), 56);
+
+        let worker: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("http://w1:8000")
+                .worker_type(WorkerType::Regular)
+                .build(),
+        );
+        let before = Arc::new(AtomicUsize::new(0));
+        let after = Arc::new(AtomicUsize::new(0));
+        let hook = LoadAcrossRelease(Arc::clone(&worker), Arc::clone(&before), Arc::clone(&after));
+        let guard = WorkerLoadGuard::with_key(Arc::clone(&worker), None)
+            .keeping(Box::new(String::from("tag")))
+            .keeping_with_release(Box::new(hook));
+        assert_eq!(
+            guard
+                .kept()
+                .and_then(|v| v.downcast_ref::<String>())
+                .map(String::as_str),
+            Some("tag"),
+            "attaching a release hook must not shadow a host plain payload in kept()"
+        );
+        assert_eq!(guard.kept_ref::<String>().map(String::as_str), Some("tag"));
+        drop(guard);
+        assert_eq!(before.load(Ordering::Relaxed), 101);
+        assert_eq!(after.load(Ordering::Relaxed), 100);
+
+        before.store(0, Ordering::Relaxed);
+        after.store(0, Ordering::Relaxed);
+        let hook2 = LoadAcrossRelease(Arc::clone(&worker), Arc::clone(&before), Arc::clone(&after));
+        let guard2 = WorkerLoadGuard::with_key(Arc::clone(&worker), None)
+            .keeping_with_release(Box::new(hook2))
+            .keeping(Box::new(String::from("after")));
+        assert_eq!(
+            guard2
+                .kept()
+                .and_then(|v| v.downcast_ref::<String>())
+                .map(String::as_str),
+            Some("after")
+        );
+        assert_eq!(
+            guard2.kept_ref::<String>().map(String::as_str),
+            Some("after")
+        );
+        drop(guard2);
+        assert_eq!(before.load(Ordering::Relaxed), 101);
+        assert_eq!(after.load(Ordering::Relaxed), 100);
+
+        use std::sync::atomic::AtomicBool;
+
+        struct DropFlag(Arc<AtomicBool>);
+        impl Drop for DropFlag {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Relaxed);
+            }
+        }
+        struct TagHook(u32, Arc<AtomicUsize>);
+        impl GuardKept for TagHook {
+            fn as_any(&self) -> &(dyn Any + Send + Sync) {
+                self
+            }
+
+            fn before_release(&mut self) {
+                self.1.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        let dropped = Arc::new(AtomicBool::new(false));
+        let releases = Arc::new(AtomicUsize::new(0));
+        let guard3 = WorkerLoadGuard::with_key(Arc::clone(&worker), None)
+            .keeping(Box::new(DropFlag(Arc::clone(&dropped))))
+            .keeping_with_release(Box::new(TagHook(1, Arc::clone(&releases))))
+            .keeping_with_release(Box::new(TagHook(2, Arc::clone(&releases))));
+        assert!(!dropped.load(Ordering::Relaxed));
+        assert_eq!(guard3.kept_ref::<TagHook>().map(|h| h.0), Some(2));
+        let guard3 = guard3.keeping(Box::new(String::from("replaced")));
+        assert!(
+            dropped.load(Ordering::Relaxed),
+            "replacing a plain payload must drop the old plain payload immediately"
+        );
+        assert_eq!(
+            guard3
+                .kept()
+                .and_then(|v| v.downcast_ref::<String>())
+                .map(String::as_str),
+            Some("replaced")
+        );
+        assert_eq!(
+            guard3.kept_ref::<TagHook>().map(|h| h.0),
+            Some(2),
+            "replacing a plain payload must preserve newest-match release hook order"
+        );
+        assert!(
+            guard3.has_kept::<TagHook>(|h| h.0 == 1),
+            "has_kept must search older chained hooks of the same type"
+        );
+        assert!(guard3.has_kept::<TagHook>(|h| h.0 == 2));
+        assert!(!guard3.has_kept::<TagHook>(|h| h.0 == 3));
+        drop(guard3);
+        assert_eq!(releases.load(Ordering::Relaxed), 2);
+    }
+
     #[test]
     fn a_guard_lets_what_it_keeps_go_behind_its_load() {
         let worker: Arc<dyn Worker> = Arc::new(
@@ -588,11 +899,6 @@ mod tests {
         assert_eq!((worker.load(), seen.load(Ordering::Relaxed)), (0, 0));
     }
 
-    /// A guard counts under another key from the call on: the worker's load
-    /// stands, the key the guard held is counted no more, the new key is
-    /// counted to the guard's drop, and what the guard keeps stays with it.
-    /// A guard under that key already is handed back as it is, and a guard
-    /// with no key takes one the same way.
     #[test]
     fn a_guard_counts_under_another_key_from_the_call_on() {
         let worker: Arc<dyn Worker> = Arc::new(

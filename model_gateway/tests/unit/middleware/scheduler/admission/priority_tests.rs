@@ -1,62 +1,54 @@
-//! The class admission resolves a request to, beside the class a placement
-//! states of the same request to Grand Central: one answer.
 use std::sync::Arc;
 
 use smg_external_router::metrics::BoundedLabels;
 
 use super::*;
-use crate::middleware::scheduler::{
-    PriorityScheduler, SchedulerSettings, StaticTenantPolicyResolver,
+use crate::{
+    config::types::RouterConfig,
+    middleware::{
+        body_timeout::RequestBodyTimeouts,
+        scheduler::{PriorityScheduler, SchedulerSettings, StaticTenantPolicyResolver},
+    },
 };
 
-/// [`Class::admitted`] answers the class admission resolves a request to,
-/// for each word a priority header carries and with none, under each of
-/// the four classes as the tenant's highest: the same two steps. A
-/// placement's band is read off the first, so a binding that matches by a
-/// band takes the requests admission runs in it.
+fn refused_body() -> RequestBodyTimeouts {
+    RequestBodyTimeouts::from_config(&RouterConfig::default())
+}
+
 #[test]
-fn the_class_a_placement_states_is_the_class_admission_resolves() {
+fn admission_resolves_the_headers_class_under_the_tenants_highest() {
     let settings = SchedulerSettings::from_cli_and_yaml(true, Class::Default, 32, None).unwrap();
-    let headers = [
-        None,
-        Some("system"),
-        Some("Interactive"),
-        Some(" default "),
-        Some("bulk"),
-        Some("urgent"),
-        Some(""),
-    ];
     let tenant = TenantKey::new("auth:acme");
-    for max_class in Class::ALL {
+    for (header, max_class, admitted) in [
+        (None, Class::System, Class::Default),
+        (None, Class::Bulk, Class::Bulk),
+        (Some("system"), Class::System, Class::System),
+        (Some("system"), Class::Default, Class::Default),
+        (Some(" Interactive "), Class::System, Class::Interactive),
+        (Some("bulk"), Class::Interactive, Class::Bulk),
+        (Some("urgent"), Class::System, Class::Default),
+        (Some(""), Class::System, Class::Default),
+    ] {
         let state = SchedulerState {
             scheduler: PriorityScheduler::new(&settings, 256).unwrap(),
             resolver: Arc::new(StaticTenantPolicyResolver::with_default(max_class)),
             rate_limiter: None,
             tenant_labels: BoundedLabels::new(4),
+            refused_body: refused_body(),
         };
-        for header in headers {
-            let mut request = Request::builder();
-            if let Some(word) = header {
-                request = request.header(PRIORITY_HEADER, word);
-            }
-            let request = request.body(Body::empty()).unwrap();
-            let resolved = resolve_priority(&request, &state, &tenant);
-            assert_eq!(
-                Class::admitted(header, max_class),
-                resolved.effective,
-                "{header:?} under {max_class:?}"
-            );
+        let mut request = Request::builder();
+        if let Some(word) = header {
+            request = request.header(PRIORITY_HEADER, word);
         }
+        let request = request.body(Body::empty()).unwrap();
+        let resolved = resolve_priority(&request, &state, &tenant);
+        assert_eq!(
+            resolved.effective, admitted,
+            "{header:?} under {max_class:?}"
+        );
     }
 }
 
-/// The 503 of a request that an arrival of the policy spec put out counts
-/// as `preempted` in the scheduler's admit bucket. With the priority
-/// scheduler on, a request of the default class is admitted, and its
-/// handler answers what the placement's watch answers for a request that
-/// was put out: the 503 that bears `X-SMG-Preempted`. The admission layer
-/// reads that header: it counts the request once under `preempted`, and
-/// not under `admitted`.
 #[test]
 fn a_request_the_policy_spec_put_out_counts_as_preempted_in_the_admit_bucket() {
     use std::num::NonZeroU16;
@@ -74,6 +66,7 @@ fn a_request_the_policy_spec_put_out_counts_as_preempted_in_the_admit_bucket() {
         resolver: Arc::new(StaticTenantPolicyResolver::with_default(Class::Default)),
         rate_limiter: None,
         tenant_labels: BoundedLabels::new(4),
+        refused_body: refused_body(),
     });
     let put_out = || async { placement::preempted(Some(NonZeroU16::MIN)) };
     let app = Router::new()
@@ -97,4 +90,54 @@ fn a_request_the_policy_spec_put_out_counts_as_preempted_in_the_admit_bucket() {
     assert!(rendered.contains(preempted), "{rendered}");
     let admitted = "smg_scheduler_admit_total{class=\"default\",outcome=\"admitted\"}";
     assert!(!rendered.contains(admitted), "{rendered}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_refused_request_is_answered_after_its_body() {
+    use std::{convert::Infallible, time::Duration};
+
+    use axum::{middleware::from_fn_with_state, routing::post, Router};
+    use bytes::Bytes;
+    use futures::{stream, FutureExt};
+    use tower::ServiceExt;
+
+    use crate::middleware::TokenBucket;
+
+    let settings = SchedulerSettings::from_cli_and_yaml(true, Class::Default, 32, None).unwrap();
+    let queue_timeout =
+        Duration::from_secs(settings.class_config(Class::Default).queue_timeout_secs);
+    let empty = Arc::new(TokenBucket::new(1, 0));
+    empty.try_take(1.0).unwrap();
+    // The rate limit refuses at once; a scheduler without slots refuses after the queue timeout.
+    for (rate_limiter, slots, waited, status) in [
+        (
+            Some(empty),
+            256,
+            Duration::ZERO,
+            StatusCode::TOO_MANY_REQUESTS,
+        ),
+        (None, 0, queue_timeout, StatusCode::SERVICE_UNAVAILABLE),
+    ] {
+        let state = Arc::new(SchedulerState {
+            scheduler: PriorityScheduler::new(&settings, slots).unwrap(),
+            resolver: Arc::new(StaticTenantPolicyResolver::with_default(Class::Default)),
+            rate_limiter,
+            tenant_labels: BoundedLabels::new(4),
+            refused_body: refused_body(),
+        });
+        let app = Router::new()
+            .route("/v1/chat/completions", post(|| async {}))
+            .layer(from_fn_with_state(state, priority_admission_middleware));
+        let upload = async {
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            Ok::<_, Infallible>(Bytes::from_static(b"{}"))
+        };
+        let request = Request::post("/v1/chat/completions")
+            .body(Body::from_stream(stream::once(upload)))
+            .unwrap();
+        let started = tokio::time::Instant::now();
+        let answer = app.oneshot(request).map(Result::unwrap).await;
+        assert_eq!(answer.status(), status);
+        assert_eq!(started.elapsed(), waited + Duration::from_secs(3));
+    }
 }

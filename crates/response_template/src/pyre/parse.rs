@@ -37,11 +37,9 @@ const VERSION1: u32 = 1 << 12;
 const WORD: u32 = 1 << 13;
 const VERBOSE: u32 = 1 << 14;
 
-/// Flags whose inline use reads the whole pattern again with them.
 const GLOBAL_FLAGS: u32 = VERSION0 | VERSION1 | BESTMATCH | ENHANCEMATCH | POSIX | REVERSE;
 const ALL_ENCODINGS: u32 = ASCII | LOCALE | UNICODE;
 
-/// `REGEX_FLAGS`: the letters of inline flags (`V0` and `V1` take two).
 fn flag_bit(name: &str) -> Option<u32> {
     Some(match name {
         "a" => ASCII,
@@ -63,11 +61,8 @@ fn flag_bit(name: &str) -> Option<u32> {
     })
 }
 
-/// Inline flags that change what a pattern matches when turned on: case
-/// folding, multiline anchors, Unicode word boundaries, ASCII or locale
-/// classes, and the global matching modes. `s` changes it only when turned
-/// off (transformers turns it on). `f` alone, `u`, `x` and `V0` change nothing
-/// a match returns (`x` changes how the pattern reads, which the reader does).
+/// `s` changes a match only when turned off (transformers turns it on); `f` alone, `u`, `x` and
+/// `V0` change nothing a match returns.
 const MEANINGFUL: [(u32, char); 9] = [
     (IGNORECASE, 'i'),
     (MULTILINE, 'm'),
@@ -80,45 +75,33 @@ const MEANINGFUL: [(u32, char); 9] = [
     (REVERSE, 'r'),
 ];
 
-/// The deepest nesting of groups read. The reader, and every walk over a
-/// tree, recurses once per level; a template from a model's
+/// Every walk over a tree recurses once per level; a template from a model's
 /// `tokenizer_config.json` must not be able to overflow the stack.
 const MAX_GROUP_DEPTH: usize = 100;
 
-/// The group names a lookup finds by a walk of the list. The names behind
-/// them stand in a map, so that no lookup walks more names than these.
+/// Group names past these stand in a map, so that no lookup walks more names than these.
 pub(crate) const WALKED_NAMES: usize = 16;
 
 #[cfg(test)]
 thread_local! {
-    /// The steps the reader took to find group names, one a name of the list
-    /// it compared and one a search of the map: for a test to count.
     pub(crate) static NAME_STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    /// The characters the reader passed to read group names, and one for
-    /// each place of a table it made for them: for a test to count.
     pub(crate) static NAME_CHARS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    /// The searches the reader made for a group number that holds no name, one
-    /// a new group name: for a test to count.
     pub(crate) static NUMBER_STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// One step of a name lookup, counted in tests alone.
 fn name_step() {
     #[cfg(test)]
     NAME_STEPS.with(|steps| steps.set(steps.get() + 1));
 }
 
-/// The 14 POSIX class names, as `standardise_name` writes them.
 const POSIX_NAMES: [&str; 14] = [
     "ALNUM", "ALPHA", "ASCII", "BLANK", "CNTRL", "DIGIT", "GRAPH", "LOWER", "PRINT", "PUNCT",
     "SPACE", "UPPER", "WORD", "XDIGIT",
 ];
 
-/// Why a pattern was not read.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ReadError {
-    /// The `regex` module rejects the pattern too (its message, without the
-    /// position).
+    /// The `regex` module rejects the pattern too (its message, without the position).
     Syntax(String),
     /// A construct the reader does not read, which the module may accept.
     NotRead(&'static str),
@@ -139,20 +122,17 @@ fn syntax<T>(message: impl Into<String>) -> Read<T> {
     Err(ReadError::Syntax(message.into()))
 }
 
-/// A pattern as the `regex` module reads it.
 #[derive(Debug, Clone)]
 pub(crate) struct Regex {
     pub(crate) node: Node,
     /// Named groups and their numbers, in the order the module lists them
     /// (`pattern.groupindex`); a name used twice names one group.
     pub(crate) names: Vec<(String, usize)>,
-    /// The number of capturing groups.
     pub(crate) groups: usize,
-    /// Per group number (0 is the whole match): whether a match can leave the
-    /// group unset.
+    /// Per group number (0 is the whole match): whether a match can leave the group unset.
     pub(crate) optional: Vec<bool>,
-    /// The inline flags that change what the pattern matches, as letters
-    /// (`i`, `m`, ...; `-s` when `s` is turned off); empty when there are none.
+    /// The inline flags that change a match, as letters (`i`, `m`, ...; `-s` when `s` is turned
+    /// off); empty when there are none.
     pub(crate) flags: String,
 }
 
@@ -175,19 +155,15 @@ impl Regex {
         }
     }
 
-    /// The names of the named groups.
     pub(crate) fn group_names(&self) -> impl Iterator<Item = &str> {
         self.names.iter().map(|(name, _)| name.as_str())
     }
 }
 
-/// `_UnscopedFlagSet`: read the pattern again with these global flags.
 struct Restart(u32);
 
-/// A result of reading, or a restart with new global flags.
 type Step<T> = Result<Read<T>, Restart>;
 
-/// What a name or number left for the end of reading refers to (`fix_groups`).
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Reference {
     Backref,
@@ -195,15 +171,12 @@ enum Reference {
     Condition,
 }
 
-/// What an escape reads as: a character by its code point (a surrogate can
-/// bound a range in a class), or another node.
+/// A surrogate code point can bound a range in a class.
 enum Escaped {
     Char(u32),
     Node(Node),
 }
 
-/// `Source` and `Info` of `_regex_core.py`: the pattern, the position, and
-/// what reading found so far.
 struct Reader {
     chars: Vec<char>,
     pos: usize,
@@ -211,26 +184,16 @@ struct Reader {
     flags: u32,
     global_flags: u32,
     group_count: usize,
-    /// `group_index`: name to number, in the order names are first used.
     group_index: Vec<(String, usize)>,
-    /// The pairs of `group_index` behind its first `WALKED_NAMES`, by name.
     group_by_name: BTreeMap<String, usize>,
-    /// The group numbers that hold a name, as runs of neighbours: the first
-    /// number of a run to its last.
     named_runs: BTreeMap<usize, usize>,
     open_groups: Vec<usize>,
     open_group_count: HashMap<usize, usize>,
-    /// Names and numbers to resolve at the end. A backreference's node holds
-    /// its index here until then.
+    /// A backreference's node holds its index here until the end.
     references: Vec<(Reference, String)>,
     flags_used: String,
     depth: usize,
-    /// Per kind of name scan (plain, verbose): for each place, whether a
-    /// name that goes on there holds a character outside ASCII. Made at the
-    /// second name that is refused.
     outside_ascii: [Option<Vec<bool>>; 2],
-    /// Per kind of name scan: whether a name was refused; the first is read
-    /// on to its closing mark.
     name_refused: [bool; 2],
 }
 
@@ -256,7 +219,6 @@ impl Reader {
         }
     }
 
-    /// From `at`, past whitespace and comments when `ignore`.
     fn skip(&self, mut at: usize, ignore: bool) -> usize {
         if ignore {
             while let Some(&c) = self.chars.get(at) {
@@ -275,7 +237,6 @@ impl Reader {
         at
     }
 
-    /// `source.get(override_ignore)`; `None` at the end.
     fn get_with(&mut self, override_ignore: bool) -> Option<char> {
         let at = self.skip(self.pos, self.ignore_space && !override_ignore);
         let c = self.chars.get(at).copied();
@@ -293,7 +254,6 @@ impl Reader {
             .copied()
     }
 
-    /// `source.match(s)`: each character after whitespace when verbose.
     fn eat(&mut self, s: &str) -> bool {
         let mut at = self.pos;
         for c in s.chars() {
@@ -315,8 +275,6 @@ impl Reader {
         }
     }
 
-    /// `source.get_while(test)`; verbose patterns skip whitespace and
-    /// comments unless `keep_spaces`.
     fn get_while(&mut self, test: impl Fn(char) -> bool, keep_spaces: bool) -> String {
         let ignore = self.ignore_space && !keep_spaces;
         let mut out = String::new();
@@ -345,7 +303,6 @@ impl Reader {
         self.skip(self.pos, self.ignore_space) >= self.chars.len()
     }
 
-    /// Note the flags that change what the pattern matches.
     fn use_flags(&mut self, on: u32, off: u32) {
         for &(bit, letter) in &MEANINGFUL {
             if on & bit != 0 && !self.flags_used.contains(letter) {
@@ -365,7 +322,6 @@ impl Reader {
         Ok(())
     }
 
-    /// `_parse_pattern`: alternatives.
     fn pattern(&mut self) -> Step<Node> {
         let mut branches = match self.sequence()? {
             Ok(node) => vec![node],
@@ -432,11 +388,6 @@ impl Reader {
         }))
     }
 
-    /// A `?`, `*`, `+` or `{` in a sequence: a quantifier of the item before
-    /// it (applied, and a `None` item pushed after it), a fuzzy constraint
-    /// (dropped when it allows no error, else wrapped around the item
-    /// before it), or, for a `{` that starts neither, the character itself.
-    /// `None` when the sequence gets no new item.
     fn quantified(&mut self, c: char, items: &mut Vec<Option<Node>>) -> Read<Option<Node>> {
         if let Some((min, max)) = self.quantifier(c)? {
             self.apply_quantifier(items, min, max)?;
@@ -444,7 +395,6 @@ impl Reader {
             return Ok(None);
         }
         match self.fuzzy(c)? {
-            // A setting that allows no error is dropped.
             Some(false) => Ok(None),
             Some(true) => match items.pop() {
                 Some(Some(node)) => {
@@ -458,7 +408,6 @@ impl Reader {
         }
     }
 
-    /// `apply_quantifier`, once the counts are read.
     fn apply_quantifier(
         &mut self,
         items: &mut Vec<Option<Node>>,
@@ -498,8 +447,6 @@ impl Reader {
         Ok(())
     }
 
-    /// `parse_quantifier`: the counts of `?`, `*`, `+` or `{m,n}`; `None` when
-    /// a `{` starts no counted repeat.
     fn quantifier(&mut self, c: char) -> Read<Option<(u32, Option<u32>)>> {
         Ok(match c {
             '?' => Some((0, Some(1))),
@@ -509,7 +456,6 @@ impl Reader {
         })
     }
 
-    /// `parse_limited_quantifier`, after `{`.
     fn limited_quantifier(&mut self) -> Read<Option<(u32, Option<u32>)>> {
         let saved = self.pos;
         let first = self.digits();
@@ -543,8 +489,6 @@ impl Reader {
         Ok(Some((min, max)))
     }
 
-    /// `parse_fuzzy`, after `{`: whether the setting allows errors, or `None`
-    /// when this `{` starts no fuzzy setting (it is then a literal).
     fn fuzzy(&mut self, c: char) -> Read<Option<bool>> {
         if c != '{' {
             return Ok(None);
@@ -574,7 +518,6 @@ impl Reader {
         if !self.eat("}") {
             return syntax("expected }");
         }
-        // `is_actually_fuzzy`.
         let none = Some((0, Some(0)));
         let fuzzy = constraints.e != none
             && (constraints.s, constraints.i, constraints.d) != (none, none, none);
@@ -586,7 +529,6 @@ impl Reader {
         Ok(Some(fuzzy))
     }
 
-    /// `parse_fuzzy_item`.
     fn fuzzy_item(&mut self, constraints: &mut Constraints) -> Result<(), Fuzzy> {
         let saved = self.pos;
         match self.cost_constraint(constraints) {
@@ -598,7 +540,6 @@ impl Reader {
         }
     }
 
-    /// `parse_cost_constraint`.
     fn cost_constraint(&mut self, constraints: &mut Constraints) -> Result<(), Fuzzy> {
         let saved = self.pos;
         match self.get() {
@@ -644,14 +585,12 @@ impl Reader {
         }
     }
 
-    /// `parse_cost_limit`.
     fn cost_limit(&mut self) -> Result<i64, Fuzzy> {
         self.digits()
             .parse::<i64>()
             .map_err(|_| Fuzzy::error("bad fuzzy cost limit"))
     }
 
-    /// `parse_fuzzy_compare`: inclusive, exclusive, or no comparison.
     fn fuzzy_compare(&mut self) -> Option<bool> {
         if self.eat("<=") {
             Some(true)
@@ -662,7 +601,6 @@ impl Reader {
         }
     }
 
-    /// `parse_cost_equation`.
     fn cost_equation(&mut self, constraints: &mut Constraints) -> Result<(), Fuzzy> {
         if constraints.cost {
             return Err(Fuzzy::error("more than one cost equation"));
@@ -689,7 +627,6 @@ impl Reader {
         Ok(())
     }
 
-    /// `parse_cost_term`: a coefficient (always digits) and `d`, `i` or `s`.
     fn cost_term(&mut self, terms: &mut String) -> Result<(), Fuzzy> {
         self.digits();
         let Some(c @ ('d' | 'i' | 's')) = self.get() else {
@@ -702,9 +639,7 @@ impl Reader {
         Ok(())
     }
 
-    /// `parse_fuzzy_test`: a character, `.`, an escape or a class; whether it
-    /// is a character or a set (an escape can also be an assertion or a
-    /// backreference). The module never resolves a backreference here.
+    /// The module never resolves a backreference here.
     fn fuzzy_test(&mut self) -> Read<bool> {
         match self.get() {
             Some('\\') => {
@@ -725,8 +660,6 @@ impl Reader {
         }
     }
 
-    /// `parse_paren`, after `(`: a group, an assertion or an extension; `None`
-    /// for inline flags and comments.
     fn paren(&mut self) -> Step<Option<Node>> {
         let saved = self.pos;
         let c = self.get_with(true);
@@ -787,7 +720,6 @@ impl Reader {
         self.capture(None)
     }
 
-    /// A capturing group after its opening (and name).
     fn capture(&mut self, name: Option<String>) -> Step<Option<Node>> {
         let group = match self.open_group(name.as_deref()) {
             Ok(group) => group,
@@ -803,7 +735,6 @@ impl Reader {
         Ok(inner.map(|inner| Some(Node::Group(Some(group), Box::new(inner)))))
     }
 
-    /// A group's body and its `)`, with the flags restored after it.
     fn scoped(&mut self, body: impl FnOnce(&mut Self) -> Step<Node>) -> Step<Node> {
         if let Err(e) = self.enter() {
             return Ok(Err(e));
@@ -819,7 +750,6 @@ impl Reader {
         Ok(inner)
     }
 
-    /// `Info.open_group`.
     fn open_group(&mut self, name: Option<&str>) -> Read<usize> {
         let known = name.and_then(|name| self.group_number(name));
         let group = match known {
@@ -829,9 +759,8 @@ impl Reader {
                 if let Some(name) = name {
                     #[cfg(test)]
                     NUMBER_STEPS.with(|steps| steps.set(steps.get() + 1));
-                    // The count moves past the numbers that hold a name by
-                    // their run: a branch-reset group sets it back for every
-                    // branch, and a walk would pass each of them again.
+                    // The count moves past named numbers by their run: a branch-reset group sets it
+                    // back for every branch, and a walk would pass each of them again.
                     let from = self.group_count;
                     let (first, number) = match self.named_runs.range(..=from).next_back() {
                         Some((&first, &last)) if last + 1 >= from => (first, from.max(last + 1)),
@@ -871,7 +800,6 @@ impl Reader {
             })
     }
 
-    /// `Info.is_open_group` (version 0).
     fn is_open_group(&self, name: &str) -> bool {
         let group = if name.bytes().all(|b| b.is_ascii_digit()) {
             name.parse::<usize>().ok()
@@ -881,14 +809,8 @@ impl Reader {
         group.is_some_and(|g| self.open_groups.contains(&g))
     }
 
-    /// `parse_name`. Names outside ASCII are not read: Python's
-    /// `str.isidentifier` and `str.isdigit` would need Unicode tables.
-    ///
-    /// The scan ends at the first character no name holds. Where that is not
-    /// the closing mark the name is refused whatever stands behind it: the
-    /// first such name is read on to the closing mark for its refusal and
-    /// every later one finds it in `outside_ascii`, so the refused names of a
-    /// pattern read a number of characters bound by its length.
+    /// Names outside ASCII are not read: Python's `str.isidentifier` and `str.isdigit` would need
+    /// Unicode tables.
     fn name(&mut self, allow_numeric: bool) -> Read<String> {
         let ignore = self.ignore_space;
         #[cfg(test)]
@@ -938,9 +860,6 @@ impl Reader {
         }
     }
 
-    /// Whether the scan of `parse_name` passes a character outside ASCII from
-    /// `from` before it ends at a closing mark or at the end of the pattern:
-    /// what `names_outside_ascii` answers for one place.
     fn name_outside_ascii(&self, from: usize, ignore: bool) -> bool {
         let mut at = self.skip(from, ignore);
         while let Some(&c) = self.chars.get(at) {
@@ -954,25 +873,21 @@ impl Reader {
         self.chars.get(at).is_some_and(|c| !c.is_ascii())
     }
 
-    /// A name or number resolved at the end; returns its index.
     fn reference(&mut self, kind: Reference, name: String) -> usize {
         self.references.push((kind, name));
         self.references.len() - 1
     }
 
-    /// `make_ref_group`: the node holds the reference's index until `finish`.
     fn backref(&mut self, name: String) -> Node {
         Node::Backref(self.reference(Reference::Backref, name))
     }
 
-    /// `parse_call_group` and `parse_call_named_group`, after the name.
     fn call(&mut self, group: String) -> Read<Option<Node>> {
         self.expect(")")?;
         self.reference(Reference::Call, group);
         Ok(Some(Node::Other(Other::GroupCall, Vec::new())))
     }
 
-    /// `parse_rel_call_group`, after `(?+` or `(?-`.
     fn relative_call(&mut self, forward: bool) -> Read<Option<Node>> {
         let digits = self.digits();
         if digits.is_empty() {
@@ -990,7 +905,6 @@ impl Reader {
         }
     }
 
-    /// `parse_extension`, after `(?P`.
     fn extension(&mut self) -> Step<Option<Node>> {
         let saved = self.pos;
         match self.get() {
@@ -1010,7 +924,6 @@ impl Reader {
         }
     }
 
-    /// `(?P=name)`, after `=`.
     fn named_backref(&mut self) -> Read<Option<Node>> {
         let name = self.name(true)?;
         self.expect(")")?;
@@ -1020,7 +933,6 @@ impl Reader {
         Ok(Some(self.backref(name)))
     }
 
-    /// `parse_comment`, after `(?#`.
     fn comment(&mut self) -> Read<()> {
         loop {
             let saved = self.pos;
@@ -1038,7 +950,6 @@ impl Reader {
         self.expect(")")
     }
 
-    /// `parse_lookaround`.
     fn lookaround(&mut self, behind: bool, positive: bool) -> Step<Option<Node>> {
         let inner = self.scoped(Self::pattern)?;
         Ok(inner.map(|inner| {
@@ -1050,14 +961,11 @@ impl Reader {
         }))
     }
 
-    /// `parse_atomic`.
     fn atomic(&mut self) -> Step<Option<Node>> {
         let inner = self.scoped(Self::pattern)?;
         Ok(inner.map(|inner| Some(Node::Other(Other::Atomic, vec![inner]))))
     }
 
-    /// `parse_common`, after `(?|`: alternatives whose groups are numbered
-    /// from the same number.
     fn branch_reset(&mut self) -> Step<Option<Node>> {
         if let Err(e) = self.enter() {
             return Ok(Err(e));
@@ -1088,7 +996,6 @@ impl Reader {
         })))
     }
 
-    /// `parse_conditional`, after `(?(`.
     fn conditional(&mut self) -> Step<Option<Node>> {
         let saved_flags = self.flags;
         let saved = self.pos;
@@ -1149,7 +1056,6 @@ impl Reader {
         Ok(Ok(Some(Node::Other(Other::Conditional, vec![yes, no]))))
     }
 
-    /// The `yes|no` sequences of a conditional, and its `)`.
     fn branches(&mut self) -> Step<(Node, Node)> {
         if let Err(e) = self.enter() {
             return Ok(Err(e));
@@ -1170,7 +1076,6 @@ impl Reader {
         Ok(self.expect(")").map(|()| (yes, no)))
     }
 
-    /// `parse_flags_subpattern`: inline flags, or a group with scoped flags.
     fn flags_subpattern(&mut self) -> Step<Option<Node>> {
         let (on, off) = match self.inline_flags() {
             Ok(flags) => flags,
@@ -1189,7 +1094,6 @@ impl Reader {
         let on = on & !GLOBAL_FLAGS;
         self.use_flags(on, off);
         if self.eat(":") {
-            // `parse_subpattern`.
             let saved_flags = self.flags;
             self.flags = (self.flags | on) & !off;
             if self.flags & ALL_ENCODINGS != 0 {
@@ -1202,7 +1106,6 @@ impl Reader {
             return Ok(inner.map(|inner| Some(Node::Group(None, Box::new(inner)))));
         }
         if self.eat(")") {
-            // `parse_positional_flags`.
             self.flags = (self.flags | on) & !off;
             self.ignore_space = self.flags & VERBOSE != 0;
             return Ok(Ok(None));
@@ -1210,7 +1113,6 @@ impl Reader {
         Ok(syntax("unknown extension"))
     }
 
-    /// `parse_flags`: the flags turned on and off.
     fn inline_flags(&mut self) -> Read<(u32, u32)> {
         let on = self.flag_set();
         if !self.eat("-") {
@@ -1222,7 +1124,6 @@ impl Reader {
         }
     }
 
-    /// `parse_flag_set`.
     fn flag_set(&mut self) -> u32 {
         let mut flags = 0;
         loop {
@@ -1244,7 +1145,6 @@ impl Reader {
         }
     }
 
-    /// `parse_escape`, after `\`.
     fn escape(&mut self, in_set: bool) -> Read<Escaped> {
         let saved_ignore = self.ignore_space;
         self.ignore_space = false;
@@ -1261,10 +1161,8 @@ impl Reader {
             'U' => self.hex_escape('U', 8),
             'g' if !in_set => {
                 let saved = self.pos;
-                // A reference the module rejects is a literal `g`. A name
-                // outside ASCII is not read: Python's `str.isidentifier` and
-                // `str.isdigit` decide whether the module reads it as a
-                // reference, as a literal, or rejects the pattern.
+                // A reference the module rejects is a literal `g`; a name outside ASCII is not
+                // read.
                 match self.group_ref() {
                     Ok(backref) => node(backref),
                     Err(not_read @ ReadError::NotRead(_)) => Err(not_read),
@@ -1318,7 +1216,6 @@ impl Reader {
         }
     }
 
-    /// `parse_numeric_escape`: octal, or a backreference by number.
     fn numeric_escape(&mut self, c: char, in_set: bool) -> Read<Escaped> {
         if in_set || c == '0' {
             return self.octal_escape(c);
@@ -1342,7 +1239,6 @@ impl Reader {
         Ok(Escaped::Node(self.backref(digits)))
     }
 
-    /// `parse_octal_escape`: up to three octal digits.
     fn octal_escape(&mut self, first: char) -> Read<Escaped> {
         let mut digits = first.to_string();
         let mut saved = self.pos;
@@ -1363,7 +1259,6 @@ impl Reader {
         }
     }
 
-    /// `parse_hex_escape`.
     fn hex_escape(&mut self, escape: char, len: usize) -> Read<Escaped> {
         let mut digits = String::new();
         for _ in 0..len {
@@ -1378,7 +1273,6 @@ impl Reader {
         }
     }
 
-    /// `parse_group_ref`, after `\g`.
     fn group_ref(&mut self) -> Read<Node> {
         self.expect("<")?;
         let name = self.name(true)?;
@@ -1389,8 +1283,6 @@ impl Reader {
         Ok(self.backref(name))
     }
 
-    /// `parse_named_char`, after `\N`: a named character is not read (its
-    /// name needs the Unicode character database); else a literal `N`.
     fn named_char(&mut self) -> Read<Escaped> {
         let saved = self.pos;
         if self.eat("{") {
@@ -1403,9 +1295,6 @@ impl Reader {
         Ok(Escaped::Char(u32::from('N')))
     }
 
-    /// `parse_property`, after `\p` or `\P`: `\pL` and the other one-letter
-    /// categories; a property in braces is not read (its name needs the
-    /// module's property tables); else a literal `p` or `P`.
     fn property(&mut self, positive: bool) -> Read<Escaped> {
         let saved = self.pos;
         let letter = if positive { 'p' } else { 'P' };
@@ -1427,7 +1316,6 @@ impl Reader {
         Ok(Escaped::Char(u32::from(letter)))
     }
 
-    /// `parse_property_name`: an optional `name:` or `name=` qualifier and a name.
     fn property_name(&mut self) -> (Option<String>, String) {
         let part = |c: char| c.is_ascii_alphanumeric() || " &_-.".contains(c);
         let name = self.get_while(part, false);
@@ -1449,7 +1337,6 @@ impl Reader {
         named
     }
 
-    /// `parse_set`, after `[` (version 0: no nested sets or set operations).
     fn set(&mut self) -> Read<Node> {
         let saved_ignore = self.ignore_space;
         self.ignore_space = false;
@@ -1461,7 +1348,6 @@ impl Reader {
     fn set_body(&mut self) -> Read<Node> {
         let negated = self.eat("^");
         let mut class = Class::default();
-        // `parse_set_imp_union`: one member, then members up to `]`.
         self.set_member(&mut class)?;
         loop {
             let saved = self.pos;
@@ -1477,7 +1363,6 @@ impl Reader {
         Ok(Node::One(class.into_set(negated)))
     }
 
-    /// `parse_set_member`: an item, or a range of two characters.
     fn set_member(&mut self, class: &mut Class) -> Read<()> {
         let start = self.set_item()?;
         let SetItem::Char(lo) = start else {
@@ -1505,18 +1390,16 @@ impl Reader {
         if lo > hi {
             return syntax("bad character range");
         }
-        class.ranges.push((lo, hi));
+        class.add_range(lo, hi);
         Ok(())
     }
 
-    /// `parse_set_item`: an escape, a POSIX class or one character.
     fn set_item(&mut self) -> Read<SetItem> {
         if self.eat("\\") {
             return Ok(match self.escape(true)? {
                 Escaped::Char(c) => SetItem::Char(c),
                 Escaped::Node(Node::One(Set::Escape(e))) => SetItem::Escape(e),
                 Escaped::Node(Node::One(Set::Property(p))) => SetItem::Property(p),
-                // In a set an escape is a character, a class or a property.
                 Escaped::Node(_) => return syntax("bad escape in a set"),
             });
         }
@@ -1533,15 +1416,12 @@ impl Reader {
         }
     }
 
-    /// `parse_posix_class`, after `[:`: the class, or `None` when this is no
-    /// POSIX class (the `[` is then a literal). Only the POSIX names are read.
     fn posix_class(&mut self) -> Read<Option<String>> {
         let negated = self.eat("^");
         let (qualifier, name) = self.property_name();
         if !self.eat(":]") {
             return Ok(None);
         }
-        // `standardise_name`.
         let standard = name
             .chars()
             .filter(|c| !"_- ".contains(*c))
@@ -1556,8 +1436,6 @@ impl Reader {
         Ok(Some(format!("[:{caret}{}:]", standard.to_lowercase())))
     }
 
-    /// Resolve names and numbers, and check what only the whole pattern
-    /// shows (`fix_groups` and the end of `_compile`).
     fn finish(self, mut node: Node) -> Read<Regex> {
         if !self.at_end() {
             return syntax("unbalanced parenthesis");
@@ -1614,8 +1492,6 @@ impl Reader {
     }
 }
 
-/// Put the group numbers into the backreferences, which hold the index of
-/// their name or number until the whole pattern is read.
 fn resolve(node: &mut Node, numbers: &[usize]) {
     match node {
         Node::Backref(group) => *group = numbers.get(*group).copied().unwrap_or(0),
@@ -1629,8 +1505,6 @@ fn resolve(node: &mut Node, numbers: &[usize]) {
     }
 }
 
-/// Mark the groups a match can leave unset: those in an alternative, an
-/// optional repeat, a lookaround, or a construct of another kind.
 fn mark_optional(node: &Node, optional: bool, out: &mut [bool]) {
     match node {
         Node::Group(group, inner) => {
@@ -1649,9 +1523,6 @@ fn mark_optional(node: &Node, optional: bool, out: &mut [bool]) {
     }
 }
 
-/// For each place of a pattern, whether the scan of `parse_name` would pass
-/// a character outside ASCII from there before it ends at a closing mark or
-/// at the end of the pattern; `ignore` as in `Reader::skip`.
 fn names_outside_ascii(chars: &[char], ignore: bool) -> Vec<bool> {
     let mut outside = vec![false; chars.len() + 1];
     #[cfg(test)]
@@ -1678,8 +1549,7 @@ fn is_octal_digit(c: char) -> bool {
     ('0'..='7').contains(&c)
 }
 
-/// A character by its code point. A lone surrogate (`\ud800`) is a character
-/// no text of this crate holds, so it matches nothing.
+/// A lone surrogate (`\ud800`) is a character no text of this crate holds, so it matches nothing.
 fn code_point(value: u32) -> Set {
     match char::from_u32(value) {
         Some(c) => Set::Char(c),
@@ -1687,15 +1557,12 @@ fn code_point(value: u32) -> Set {
     }
 }
 
-/// One item of a class.
 enum SetItem {
-    /// A character by its code point; a surrogate can bound a range.
     Char(u32),
     Escape(Escape),
     Property(Box<str>),
 }
 
-/// The members of a class as they are read.
 #[derive(Default)]
 struct Class {
     ranges: Vec<(u32, u32)>,
@@ -1716,10 +1583,12 @@ impl Class {
         }
     }
 
-    /// The class, without the surrogate code points no text holds. A class
-    /// with a class escape and its complement (`[\s\S]`, also `[^\d\D]`) is
-    /// any character: the module's `SetUnion.optimise` makes it `AnyAll`,
-    /// and drops the negation with it.
+    fn add_range(&mut self, lo: u32, hi: u32) {
+        self.ranges.push((lo, hi));
+    }
+
+    /// A class with a class escape and its complement is any character: the module's
+    /// `SetUnion.optimise` makes it `AnyAll` and drops the negation.
     fn into_set(self, negated: bool) -> Set {
         let complement = |e: &Escape| match e {
             Escape::Word => Escape::NotWord,
@@ -1762,8 +1631,6 @@ impl Class {
     }
 }
 
-/// The constraints of a fuzzy setting read so far: `e`, `s`, `i`, `d` and a
-/// cost equation.
 #[derive(Default)]
 struct Constraints {
     e: Option<(i64, Option<i64>)>,
@@ -1784,7 +1651,6 @@ impl Constraints {
         }
     }
 
-    /// `parse_constraint`: one of `d`, `e`, `i`, `s`, not given before.
     fn check(&mut self, c: char) -> Result<(), Fuzzy> {
         match self.slot(c) {
             Some(slot) if slot.is_none() => Ok(()),
@@ -1799,8 +1665,6 @@ impl Constraints {
     }
 }
 
-/// While reading a fuzzy setting: `ParseError` (this `{` starts none) or a
-/// module error.
 enum Fuzzy {
     NotFuzzy,
     Error(ReadError),

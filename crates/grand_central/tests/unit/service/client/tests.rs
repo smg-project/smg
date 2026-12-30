@@ -28,25 +28,23 @@ use tonic::{
     Code, Request, Status, Streaming,
 };
 
-// The watcher's cases alone read `key_of` from here: a build that holds the
-// controller runs them.
 #[cfg(feature = "controller")]
 pub(crate) use super::link::tests::key_of;
 pub(crate) use super::link::tests::{poll, Peer};
 use super::{
     blocking, controller_frame, decide_answer, fit, gateway_frame, hello, numbered, Answer, Busy,
     Client, ControllerFrame, Decide, DecideAnswer, DecideRequest, Decision, Error, GatewayFrame,
-    GrandCentralClient, Principal, Session, Stub, Welcome, ANSWER_WAIT, MAX_FRAME, MAX_REQUEST_ID,
-    PRINCIPAL_ENTRY, PROTOCOL_FLOOR, PROTOCOL_VERSION,
+    GrandCentralClient, Link, Principal, Session, Stub, Welcome, ANSWER_WAIT, MAX_FRAME,
+    MAX_REQUEST_ID, PRINCIPAL_ENTRY, PROTOCOL_FLOOR, PROTOCOL_VERSION,
 };
 use crate::service::proto::{
-    busy, Completed, Credit, Dispatched, EncodePlaced, LeaderInfo, LeaderRequest, NotLeader,
-    Released, RequestFacts, Target, VetoAssertion,
+    busy, Completed, Credit, Dispatched, EncodePlaced, HashKind, LeaderInfo, LeaderRequest,
+    ModelHashing, NotLeader, Released, RequestFacts, Target, VetoAssertion,
 };
 
-/// The bound a case gives a wait it wants ended.
+pub(super) mod h2_windows;
+
 const SHORT: Duration = Duration::from_millis(300);
-/// The room a case gives the client to end a wait by its own bound.
 const ROOM: Duration = Duration::from_secs(10);
 
 #[test]
@@ -97,12 +95,10 @@ fn the_hello_is_the_first_frame_and_states_the_floor_twice() {
         (hello.protocol_min, hello.protocol_max),
         (PROTOCOL_FLOOR, PROTOCOL_VERSION)
     );
-    // The list goes whole, and the count is its length.
+    assert!(!hello.reads_counts, "{hello:?}");
     assert_eq!((hello.veto_count, hello.vetoes), (1, standing));
 }
 
-/// A peer that answers each call with gRPC headers and `body`, for as
-/// long as the case holds its task.
 async fn answering(
     body: fn() -> Body,
 ) -> (SocketAddr, JoinSet<Result<(), tonic::transport::Error>>) {
@@ -125,26 +121,19 @@ async fn answering(
     (address, serving)
 }
 
-/// An answer of headers and no frame.
 fn headers_alone() -> Body {
     Body::from_stream(pending::<Result<Bytes, Infallible>>())
 }
 
-/// An answer of headers and one message of no bytes (its flag and its
-/// length: five zeros) that never ends.
 fn one_message() -> Body {
     let message = once(Ok::<_, Infallible>(Bytes::from_static(&[0; 5])));
     Body::from_stream(message.chain(pending()))
 }
 
-/// An answer of headers and one frame, a welcome under `term`, that
-/// never ends.
 fn welcome_under(term: u64) -> Body {
     one_frame(term, controller_frame::Frame::Welcome(Welcome::default()))
 }
 
-/// An answer of headers and one frame, a `NotLeader` under `term` that
-/// names a leader, that never ends.
 fn not_leader_under(term: u64) -> Body {
     let named = NotLeader {
         leader_address: "http://127.0.0.1:9".to_owned(),
@@ -153,12 +142,10 @@ fn not_leader_under(term: u64) -> Body {
     one_frame(term, controller_frame::Frame::NotLeader(named))
 }
 
-/// An answer of headers and one frame under `term` that never ends.
 fn one_frame(term: u64, frame: controller_frame::Frame) -> Body {
     frames(vec![under(term, Some(frame))])
 }
 
-/// A frame under `term` that carries `frame`.
 fn under(term: u64, frame: Option<controller_frame::Frame>) -> ControllerFrame {
     ControllerFrame {
         term,
@@ -167,7 +154,6 @@ fn under(term: u64, frame: Option<controller_frame::Frame>) -> ControllerFrame {
     }
 }
 
-/// An answer of headers and `frames` in turn, that never ends.
 fn frames(frames: Vec<ControllerFrame>) -> Body {
     let messages = frames.into_iter().map(|frame| {
         // A message on the wire: its flag, its length, its bytes.
@@ -180,7 +166,6 @@ fn frames(frames: Vec<ControllerFrame>) -> Body {
     Body::from_stream(iter(messages).chain(pending()))
 }
 
-/// A welcome and a `NotLeader`, as frames.
 fn welcome() -> controller_frame::Frame {
     controller_frame::Frame::Welcome(Welcome::default())
 }
@@ -189,8 +174,6 @@ fn not_leader() -> controller_frame::Frame {
     controller_frame::Frame::NotLeader(NotLeader::default())
 }
 
-/// A peer that takes each connection and answers nothing, for as long
-/// as the case holds its task.
 async fn mute() -> (SocketAddr, JoinSet<()>) {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
         .await
@@ -206,7 +189,6 @@ async fn mute() -> (SocketAddr, JoinSet<()>) {
     (address, serving)
 }
 
-/// Whether `ended` is the client's own bound of `wait` run out on `what`.
 fn ran_out<T>(ended: &Result<T, Error>, what: &str, wait: Duration) -> bool {
     matches!(
         ended,
@@ -214,7 +196,6 @@ fn ran_out<T>(ended: &Result<T, Error>, what: &str, wait: Duration) -> bool {
     )
 }
 
-/// The gateway's stub over a dial of `address`.
 async fn stub(address: SocketAddr) -> Stub {
     let channel = Endpoint::from_shared(format!("http://{address}"))
         .expect("a URI")
@@ -225,8 +206,6 @@ async fn stub(address: SocketAddr) -> Stub {
     GrandCentralClient::with_interceptor(channel, principal)
 }
 
-/// The session's open against a peer whose answer stalls: the client's
-/// own bound ends it and names the welcome.
 async fn stalled_open(address: SocketAddr, ends: &'static str) {
     let mut stub = stub(address).await;
     let opened = timeout(ROOM, Session::open(&mut stub, "gateway-1", 0, SHORT))
@@ -238,8 +217,6 @@ async fn stalled_open(address: SocketAddr, ends: &'static str) {
     );
 }
 
-/// The client's connect against a peer whose `Leader` answer stalls: the
-/// client's own bound ends it and names the ask.
 async fn stalled_ask(address: SocketAddr, ends: &'static str) {
     let endpoint = Endpoint::from_shared(format!("http://{address}")).expect("a URI");
     let asked = timeout(ROOM, Client::connect_within(endpoint, "gateway-1", SHORT))
@@ -248,7 +225,6 @@ async fn stalled_ask(address: SocketAddr, ends: &'static str) {
     assert!(ran_out(&asked, "the Leader ask", SHORT), "{asked:?}");
 }
 
-/// The `Leader` call of a peer that answers each ask with `answer`.
 #[derive(Clone, Copy)]
 struct Leads(fn() -> LeaderInfo);
 
@@ -261,8 +237,6 @@ impl UnaryService<LeaderRequest> for Leads {
     }
 }
 
-/// A peer that answers each call with `answer`, for as long as the case
-/// holds its task.
 async fn leading(
     answer: fn() -> LeaderInfo,
 ) -> (SocketAddr, JoinSet<Result<(), tonic::transport::Error>>) {
@@ -429,7 +403,7 @@ async fn a_welcome_under_the_floors_own_term_opens_the_session() {
     let (address, _serving) = answering(|| welcome_under(7)).await;
     let mut stub = stub(address).await;
     let opened = Session::open(&mut stub, "gateway-1", 7, ROOM).await;
-    assert!(matches!(opened, Ok((_, 7))), "{opened:?}");
+    assert!(matches!(opened, Ok((_, _, 7))), "{opened:?}");
 }
 
 #[tokio::test]
@@ -437,13 +411,11 @@ async fn a_welcome_under_a_term_above_the_floor_opens_the_session() {
     let (address, _serving) = answering(|| welcome_under(8)).await;
     let mut stub = stub(address).await;
     let opened = Session::open(&mut stub, "gateway-1", 7, ROOM).await;
-    assert!(matches!(opened, Ok((_, 8))), "{opened:?}");
+    assert!(matches!(opened, Ok((_, _, 8))), "{opened:?}");
 }
 
 #[test]
 fn a_blocking_connect_that_fails_does_not_wait_for_a_lookup_it_started() {
-    // The dial starts a blocking task, as a connector's name lookup is
-    // one, and never ends. The task runs until the case lets it go.
     let (release, held) = mpsc::channel::<()>();
     let (told, ended) = mpsc::channel();
     let connecting = std::thread::spawn(move || {
@@ -467,8 +439,6 @@ fn a_blocking_connect_that_fails_does_not_wait_for_a_lookup_it_started() {
 
 #[test]
 fn the_blocking_plain_form_ends_a_stalled_ask_at_the_named_bound() {
-    // The peer's runtime is the case's own: the blocking client brings
-    // its own, from a thread that runs none.
     let peers = tokio::runtime::Runtime::new().expect("a runtime");
     let (address, _serving) = peers.block_on(answering(headers_alone));
     let (told, asked) = mpsc::channel();
@@ -514,7 +484,7 @@ async fn a_frame_after_the_welcome_below_the_floor_is_refused() {
     })
     .await;
     let mut stub = stub(address).await;
-    let (mut session, _) = Session::open(&mut stub, "gateway-1", 7, ROOM)
+    let (mut session, ..) = Session::open(&mut stub, "gateway-1", 7, ROOM)
         .await
         .expect("the welcome opens the session");
     let mut floor = 7;
@@ -535,7 +505,7 @@ async fn a_frame_after_the_welcome_raises_the_floor_and_an_open_session_ends_the
     })
     .await;
     let mut stub = stub(address).await;
-    let (mut session, _) = Session::open(&mut stub, "gateway-1", 7, ROOM)
+    let (mut session, ..) = Session::open(&mut stub, "gateway-1", 7, ROOM)
         .await
         .expect("the welcome opens the session");
     let mut floor = 7;
@@ -550,12 +520,10 @@ async fn a_frame_after_the_welcome_raises_the_floor_and_an_open_session_ends_the
 async fn a_report_into_a_session_whose_peer_stopped_reading_ends_at_its_bound() {
     let (address, _serving) = answering(|| welcome_under(0)).await;
     let mut stub = stub(address).await;
-    let (mut session, _) = Session::open(&mut stub, "gateway-1", 0, ROOM)
+    let (mut session, ..) = Session::open(&mut stub, "gateway-1", 0, ROOM)
         .await
         .expect("the welcome opens the session");
     let mut floor = 0;
-    // The peer reads no frame: the stream's window fills, then the
-    // session's queue, and a report waits for room.
     let waited: Result<(), Error> = timeout(ROOM * 2, async {
         loop {
             let report = gateway_frame::Frame::Completed(Completed {
@@ -575,8 +543,6 @@ async fn a_report_into_a_session_whose_peer_stopped_reading_ends_at_its_bound() 
     assert!(ran_out(&waited, "the session's queue", SHORT), "{waited:?}");
 }
 
-/// The session call of a peer that answers a welcome and then ends the
-/// stream as `end` says: clean, or with the status.
 struct Ends(fn() -> Result<(), Status>);
 
 impl StreamingService<GatewayFrame> for Ends {
@@ -591,9 +557,6 @@ impl StreamingService<GatewayFrame> for Ends {
     }
 }
 
-/// A peer that answers each call with a welcome and then ends the
-/// stream as a controller does, its status in the trailers, for as long
-/// as the case holds its task.
 async fn ending(
     end: fn() -> Result<(), Status>,
 ) -> (SocketAddr, JoinSet<Result<(), tonic::transport::Error>>) {
@@ -616,8 +579,6 @@ async fn ending(
     (address, serving)
 }
 
-/// A peer that answers each call with a welcome and keeps the frames
-/// the call sends, for as long as the case holds its task.
 async fn keeping() -> (
     SocketAddr,
     JoinSet<Result<(), tonic::transport::Error>>,
@@ -630,7 +591,6 @@ async fn keeping() -> (
     let (keep, kept) = unbounded_channel();
     let (call, mut calls) = unbounded_channel::<Body>();
     let answer = Router::new().fallback(move |request: axum::extract::Request| {
-        // The call's frames are read by the peer's own task.
         let _ = call.send(request.into_body());
         async {
             Response::builder()
@@ -651,7 +611,6 @@ async fn keeping() -> (
             let mut bytes = Vec::new();
             while let Some(Ok(chunk)) = sent.next().await {
                 bytes.extend(chunk);
-                // A message on the wire: its flag, its length, its bytes.
                 while let Some(length) = bytes.get(1..5) {
                     let length = u32::from_be_bytes(length.try_into().expect("four bytes"));
                     let end = 5 + usize::try_from(length).expect("a short frame");
@@ -674,7 +633,7 @@ async fn an_ended_sessions_status_is_told_again_at_each_ask() {
     let (address, _serving) =
         ending(|| Err(Status::invalid_argument("the frame reads wrong"))).await;
     let mut stub = stub(address).await;
-    let (mut session, _) = Session::open(&mut stub, "gateway-1", 0, ROOM)
+    let (mut session, ..) = Session::open(&mut stub, "gateway-1", 0, ROOM)
         .await
         .expect("the welcome opens the session");
     let mut floor = 0;
@@ -689,9 +648,6 @@ async fn an_ended_sessions_status_is_told_again_at_each_ask() {
             "{ask} reads the status the stream ended with: {ended:?}"
         );
     }
-    // A report made straight after tells the same status and takes no
-    // number, whether or not the connection has dropped the ended
-    // call's request yet.
     let report = gateway_frame::Frame::Released(Released::default());
     let reported = session.send(&mut floor, report, ROOM).await;
     assert!(
@@ -705,7 +661,7 @@ async fn an_ended_sessions_status_is_told_again_at_each_ask() {
 async fn a_clean_end_is_told_as_an_ok_status_at_each_ask() {
     let (address, _serving) = ending(|| Ok(())).await;
     let mut stub = stub(address).await;
-    let (mut session, _) = Session::open(&mut stub, "gateway-1", 0, ROOM)
+    let (mut session, ..) = Session::open(&mut stub, "gateway-1", 0, ROOM)
         .await
         .expect("the welcome opens the session");
     let mut floor = 0;
@@ -725,10 +681,27 @@ async fn a_clean_end_is_told_as_an_ok_status_at_each_ask() {
 }
 
 #[tokio::test]
+async fn the_reference_client_sends_no_digest_for_settings_it_does_not_know() {
+    let (address, _serving, mut kept) = keeping().await;
+    let mut stub = stub(address).await;
+    let (_session, ..) = Session::open(&mut stub, "gateway-1", 0, ROOM)
+        .await
+        .expect("the welcome opens the session");
+    let first = timeout(ROOM, kept.recv())
+        .await
+        .expect("the peer reads the hello")
+        .expect("the session stands");
+    let Some(gateway_frame::Frame::Hello(hello)) = first.frame else {
+        panic!("the first frame must be a hello");
+    };
+    assert!(hello.settings_digest.is_empty());
+}
+
+#[tokio::test]
 async fn each_report_is_numbered_after_the_last_and_states_the_floor_of_its_minute() {
     let (address, _serving, mut kept) = keeping().await;
     let mut stub = stub(address).await;
-    let (mut session, _) = Session::open(&mut stub, "gateway-1", 0, ROOM)
+    let (mut session, ..) = Session::open(&mut stub, "gateway-1", 0, ROOM)
         .await
         .expect("the welcome opens the session");
     for mut floor in [0, 0, 9] {
@@ -757,13 +730,9 @@ async fn each_report_is_numbered_after_the_last_and_states_the_floor_of_its_minu
 async fn a_report_after_a_kept_end_is_refused_while_the_queue_still_takes_frames() {
     let (address, _serving, mut kept) = keeping().await;
     let mut stub = stub(address).await;
-    let (mut session, _) = Session::open(&mut stub, "gateway-1", 0, ROOM)
+    let (mut session, ..) = Session::open(&mut stub, "gateway-1", 0, ROOM)
         .await
         .expect("the welcome opens the session");
-    // The minute after the end is read and before the connection drops
-    // the ended call's request: the status is kept and the queue still
-    // takes frames. This peer never ends the stream, so the case keeps
-    // the status itself: an error's, then a clean end's.
     let mut floor = 0;
     let ends = [
         (
@@ -782,8 +751,6 @@ async fn a_report_after_a_kept_end_is_refused_while_the_queue_still_takes_frames
         );
         assert_eq!(session.seq, 1, "a refused report takes no number");
     }
-    // The peer's own read: with the end taken back, the next report is
-    // the first frame to reach it after the hello.
     session.ended = None;
     let report = gateway_frame::Frame::Dispatched(Dispatched::default());
     session
@@ -810,10 +777,132 @@ async fn a_report_after_a_kept_end_is_refused_while_the_queue_still_takes_frames
     );
 }
 
+#[tokio::test]
+async fn a_report_reads_the_frames_that_came_behind_the_welcome() {
+    let (address, _serving) = answering(|| {
+        frames(vec![
+            under(7, Some(welcome())),
+            under(8, None),
+            under(9, None),
+        ])
+    })
+    .await;
+    let mut stub = stub(address).await;
+    let (mut session, ..) = Session::open(&mut stub, "gateway-1", 7, ROOM)
+        .await
+        .expect("the welcome opens the session");
+    let mut floor = 7;
+    timeout(ROOM, async {
+        while floor < 9 {
+            let report = gateway_frame::Frame::Dispatched(Dispatched::default());
+            session
+                .send(&mut floor, report, ROOM)
+                .await
+                .expect("the report is queued");
+            sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("a report reads the frames behind the welcome");
+    assert!(session.ended.is_none(), "the stream stands");
+}
+
+#[tokio::test]
+async fn a_report_that_reads_a_frame_below_the_floor_is_not_queued() {
+    let (address, _serving) = answering(|| {
+        frames(vec![
+            under(7, Some(welcome())),
+            under(6, Some(not_leader())),
+        ])
+    })
+    .await;
+    let mut stub = stub(address).await;
+    let (mut session, ..) = Session::open(&mut stub, "gateway-1", 7, ROOM)
+        .await
+        .expect("the welcome opens the session");
+    let mut floor = 7;
+    let (refused, before) = timeout(ROOM, async {
+        loop {
+            let report = gateway_frame::Frame::Dispatched(Dispatched::default());
+            let before = session.seq;
+            if let Err(refused) = session.send(&mut floor, report, ROOM).await {
+                return (refused, before);
+            }
+            sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("a report reads the frame behind the welcome");
+    assert!(
+        matches!(refused, Error::BelowFloor { term: 6, floor: 7 }),
+        "{refused:?}"
+    );
+    assert_eq!(session.seq, before, "a refused report takes no number");
+}
+
+fn leads_under_four() -> LeaderInfo {
+    LeaderInfo {
+        term: 4,
+        ..LeaderInfo::default()
+    }
+}
+
+async fn refusing_decide() -> (SocketAddr, JoinSet<Result<(), tonic::transport::Error>>) {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .expect("a listener");
+    let address = listener.local_addr().expect("its address");
+    let answer = Router::new().fallback(|request: axum::extract::Request| async move {
+        let call = request.uri().path().rsplit('/').next().map(str::to_owned);
+        let grpc = Response::builder().header("content-type", "application/grpc");
+        match call.as_deref() {
+            Some("Leader") => {
+                let codec = tonic_prost::ProstCodec::<LeaderInfo, LeaderRequest>::default();
+                Grpc::new(codec)
+                    .unary(Leads(leads_under_four), request)
+                    .await
+                    .map(Body::new)
+            }
+            Some("Session") => {
+                let first = ControllerFrame {
+                    gateways: Some(4),
+                    ..under(4, Some(welcome()))
+                };
+                grpc.body(frames(vec![first])).expect("a response")
+            }
+            // `RESOURCE_EXHAUSTED`, in an answer of headers alone.
+            _ => grpc
+                .header("grpc-status", "8")
+                .body(Body::empty())
+                .expect("a response"),
+        }
+    });
+    let mut serving = JoinSet::new();
+    serving.spawn(
+        Server::builder()
+            .add_routes(Routes::from(answer))
+            .serve_with_incoming(TcpIncoming::from(listener)),
+    );
+    (address, serving)
+}
+
+#[tokio::test]
+async fn a_link_keeps_the_count_of_a_welcome_whose_decide_stream_is_refused() {
+    let (address, _serving) = refusing_decide().await;
+    let endpoint = Endpoint::from_shared(format!("http://{address}")).expect("a URI");
+    let link = Link::idle();
+    let dialed = link.redial(endpoint, "gateway-1").await;
+    assert!(
+        matches!(&dialed, Err(Error::Status(status)) if status.code() == Code::ResourceExhausted),
+        "{dialed:?}"
+    );
+    assert!(!link.stands(), "no session started");
+    assert_eq!(*link.gateways().borrow(), 4, "the welcome's count");
+    assert_eq!(link.term_floor(), 4, "under the welcome's term");
+}
+
 #[test]
 fn the_blocking_runtimes_drop_does_not_wait_for_a_task_it_still_runs() {
-    // A blocking task stands for a name lookup a connector started: it
-    // runs until the case lets it go.
     let (release, held) = mpsc::channel::<()>();
     let (told, dropped) = mpsc::channel();
     let dropping = std::thread::spawn(move || {
@@ -836,17 +925,10 @@ fn the_blocking_runtimes_drop_does_not_wait_for_a_task_it_still_runs() {
         .expect("the case took the drop's end");
 }
 
-/// How a scripted decide stream goes on after its frames: it stays
-/// open (`None`), ends clean, or ends with the status.
 type End = Option<Result<(), Status>>;
 
-/// A decide stream's script: its frames, then its end.
 type Script = fn() -> (Vec<DecideAnswer>, End);
 
-/// The decide call of a peer that answers its script's frames in turn,
-/// whatever the call sends, and goes on as the script's end says. With
-/// a drip it goes on instead with a credit of one ask each drip, for as
-/// long as the call stands.
 #[derive(Clone, Copy)]
 struct Decides(Script, Option<Duration>);
 
@@ -873,14 +955,10 @@ impl StreamingService<DecideRequest> for Decides {
     }
 }
 
-/// A peer that answers each call as `script` says, for as long as the
-/// case holds its task.
 async fn deciding(script: Script) -> (SocketAddr, JoinSet<Result<(), tonic::transport::Error>>) {
     peer(Decides(script, None)).await
 }
 
-/// A peer that answers each call as [`Decides`] does, for as long as
-/// the case holds its task.
 async fn peer(decides: Decides) -> (SocketAddr, JoinSet<Result<(), tonic::transport::Error>>) {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
         .await
@@ -901,7 +979,6 @@ async fn peer(decides: Decides) -> (SocketAddr, JoinSet<Result<(), tonic::transp
     (address, serving)
 }
 
-/// An answer frame under `term` that names the ask `id`.
 fn told(term: u64, id: &[u8], answer: impl Into<Option<decide_answer::Answer>>) -> DecideAnswer {
     DecideAnswer {
         request_id: id.to_vec(),
@@ -911,7 +988,6 @@ fn told(term: u64, id: &[u8], answer: impl Into<Option<decide_answer::Answer>>) 
     }
 }
 
-/// A decision that states nothing, and a credit of `window`, as answers.
 fn decision() -> decide_answer::Answer {
     decide_answer::Answer::Decision(Decision::default())
 }
@@ -920,7 +996,6 @@ fn credit(window: u32) -> decide_answer::Answer {
     decide_answer::Answer::Credit(Credit { window })
 }
 
-/// An ask named `id` that states nothing else.
 fn ask(id: &[u8]) -> DecideRequest {
     DecideRequest {
         request_id: id.to_vec(),
@@ -928,8 +1003,6 @@ fn ask(id: &[u8]) -> DecideRequest {
     }
 }
 
-/// A decide stream with `window` asks of credit over a dial of
-/// `address`, and the stub that holds its channel.
 async fn stream(address: SocketAddr, window: u32) -> (Decide, Stub) {
     let mut stub = stub(address).await;
     let stream = Decide::open(&mut stub, window, ROOM)
@@ -938,7 +1011,6 @@ async fn stream(address: SocketAddr, window: u32) -> (Decide, Stub) {
     (stream, stub)
 }
 
-/// One ask on `stream`, queued and answered as the client's call does.
 async fn asked(stream: &mut Decide, floor: &mut u64, id: &[u8]) -> Result<Answer, Error> {
     stream.send(floor, ask(id), ROOM).await?;
     stream.answer(floor, id, ROOM).await
@@ -975,9 +1047,6 @@ async fn a_credit_on_the_way_to_an_answer_adds_its_window() {
     assert_eq!(floor, 1, "a frame's term raises the floor");
 }
 
-/// The frame of an encode request's pick says where its items go
-/// beside the decision (`DecideAnswer.encode`): the answer hands it
-/// as the frame carried it, the encoders in their order.
 #[tokio::test]
 async fn an_answer_hands_where_an_encode_requests_items_go() {
     fn placed() -> EncodePlaced {
@@ -988,6 +1057,7 @@ async fn an_answer_hands_where_an_encode_requests_items_go() {
         EncodePlaced {
             encoders: vec![encoder(9), encoder(4)],
             one: false,
+            overload_lifted: true,
         }
     }
     let (address, _serving) = deciding(|| {
@@ -1027,8 +1097,6 @@ async fn credit_the_stream_already_holds_is_read_at_the_door() {
     let (address, _serving) = deciding(|| (vec![told(0, b"", credit(2))], None)).await;
     let (mut stream, _stub) = stream(address, 0).await;
     let mut floor = 0;
-    // The frame is on its way: an ask is refused until it has come, and
-    // the first ask after that reads it with no wait.
     let queued = timeout(ROOM, async {
         loop {
             match stream.send(&mut floor, ask(b"a"), SHORT).await {
@@ -1140,8 +1208,6 @@ async fn an_ask_on_a_stream_that_ended_tells_the_status_it_ended_with() {
     for (script, code) in scripts {
         let (address, _serving) = deciding(script).await;
         let (mut stream, _stub) = stream(address, 1).await;
-        // The ask's send tells the end, or its answer does: whether the
-        // connection has dropped the ended call's queue yet is its own.
         let answer = asked(&mut stream, &mut 0, b"a").await;
         assert!(
             matches!(&answer, Err(Error::Status(status)) if status.code() == code),
@@ -1208,8 +1274,6 @@ async fn a_decide_call_nothing_answers_ends_its_open_at_the_bound() {
 async fn an_ask_into_a_stream_whose_peer_stopped_reading_ends_at_its_bound() {
     let (address, _serving) = answering(headers_alone).await;
     let (mut stream, _stub) = stream(address, u32::MAX).await;
-    // The peer reads no frame: the stream's window fills, then the
-    // queue's one place, and an ask waits for room.
     let waited: Result<(), Error> = timeout(ROOM * 2, async {
         loop {
             let ask = sized(1, 4_000, MAX_FRAME);
@@ -1224,9 +1288,6 @@ async fn an_ask_into_a_stream_whose_peer_stopped_reading_ends_at_its_bound() {
     );
 }
 
-/// An ask named by `id` bytes that holds `hashes` block hashes, counted
-/// from zero, and is `size` bytes as encoded: its model's name is as
-/// long as the rest.
 pub(crate) fn sized(id: usize, hashes: usize, size: usize) -> DecideRequest {
     let mut request = DecideRequest {
         request_id: vec![7; id],
@@ -1252,7 +1313,6 @@ pub(crate) fn sized(id: usize, hashes: usize, size: usize) -> DecideRequest {
     panic!("no ask of {hashes} hashes is {size} bytes as encoded");
 }
 
-/// The block hashes `request` holds.
 fn hashes(request: &DecideRequest) -> &[u64] {
     request
         .facts
@@ -1293,9 +1353,8 @@ fn a_frame_at_the_bound_keeps_its_hashes_and_one_past_it_loses_its_last() {
 
 #[test]
 fn a_cut_that_shortens_the_lists_length_takes_one_hash_fewer() {
-    // 2,048 hashes are 16,384 bytes, the least a length of three bytes
-    // counts: with one hash fewer the length is written in two, so one
-    // hash pays for nine bytes over.
+    // 2,048 hashes are 16,384 bytes, the least a three-byte length counts; with one hash fewer the
+    // length takes two bytes, so one hash pays for nine bytes over.
     let mut request = sized(1, 2_048, MAX_FRAME + 9);
     let fitted = fit(&mut request).expect("hashes to cut");
     assert_eq!(fitted, 1, "one hash pays for nine bytes over");
@@ -1315,16 +1374,13 @@ fn a_frame_past_the_bound_with_no_hash_left_is_the_callers_error() {
     }
 }
 
-/// A client whose session a welcoming peer opened, with `stream` as its
-/// decide stream between asks and `wait` as its bound, and the
-/// welcoming peer's task.
 async fn holding(
     stream: Decide,
     wait: Duration,
 ) -> (Client, JoinSet<Result<(), tonic::transport::Error>>) {
     let (address, serving) = answering(|| welcome_under(0)).await;
     let mut stub = stub(address).await;
-    let (session, _) = Session::open(&mut stub, "gateway-1", 0, ROOM)
+    let (session, welcome, _) = Session::open(&mut stub, "gateway-1", 0, ROOM)
         .await
         .expect("the welcome opens the session");
     let client = Client {
@@ -1332,6 +1388,7 @@ async fn holding(
         stub,
         wait,
         session,
+        welcome,
         decide: Some(stream),
         floor: 0,
         cut: 0,
@@ -1347,7 +1404,6 @@ async fn an_ask_the_door_refuses_keeps_the_stream_and_one_that_fails_drops_it() 
 
     let unnamed = client.decide(ask(b"")).await;
     assert!(matches!(unnamed, Err(Error::RequestId(0))), "{unnamed:?}");
-    // One hash over the bound: the door cuts it, then finds no credit.
     let refused = client.decide(sized(1, 4_000, MAX_FRAME + 1)).await;
     assert!(matches!(refused, Err(Error::NoCredit)), "{refused:?}");
     assert_eq!(client.hashes_cut(), 0, "no cut frame was queued");
@@ -1357,7 +1413,6 @@ async fn an_ask_the_door_refuses_keeps_the_stream_and_one_that_fails_drops_it() 
         .expect("an ask the door refused leaves the stream where it stood");
     stream.credit = 1;
 
-    // Queued now, and the peer answers nothing: the bound ends the ask.
     let waited = timeout(ROOM, client.decide(sized(1, 4_000, MAX_FRAME + 1)))
         .await
         .expect("the client's own bound ends the ask");
@@ -1371,8 +1426,6 @@ async fn an_ask_the_door_refuses_keeps_the_stream_and_one_that_fails_drops_it() 
 
 #[tokio::test]
 async fn a_second_ask_rides_the_stream_the_first_left_and_its_credit() {
-    // Each stream of this peer answers `a` and then `b`: on a stream of
-    // its own the ask `b` would read an answer that is not its own.
     let (address, _serving) = deciding(|| {
         let answers = vec![told(0, b"a", decision()), told(0, b"b", decision())];
         (answers, None)
@@ -1411,8 +1464,6 @@ async fn an_end_the_door_finds_is_told_and_drops_the_stream() {
         let (address, _serving) = deciding(script).await;
         let (stream, _stub) = stream(address, 0).await;
         let (mut client, _welcoming) = holding(stream, ROOM).await;
-        // The end is on its way: an ask finds no credit until it has
-        // come, and the first ask after that is told it.
         let found = timeout(ROOM, async {
             loop {
                 match client.decide(ask(b"a")).await {
@@ -1439,11 +1490,9 @@ async fn a_new_stream_opens_at_the_welcomes_window_and_its_answer_raises_the_cli
     let (address, _serving) = deciding(|| (vec![told(4, b"a", decision())], None)).await;
     let (stream, stub) = stream(address, 0).await;
     let (mut client, _welcoming) = holding(stream, ROOM).await;
-    // The next ask opens the client's own stream over the deciding
-    // peer, at the window its welcome states.
     client.stub = stub;
     client.decide = None;
-    client.session.welcome.decide_window = 3;
+    client.welcome.decide_window = 3;
 
     let answer = client.decide(ask(b"a")).await;
     assert!(matches!(answer, Ok(Answer::Decision(..))), "{answer:?}");
@@ -1461,9 +1510,6 @@ async fn a_new_stream_opens_at_the_welcomes_window_and_its_answer_raises_the_cli
 
 #[tokio::test]
 async fn a_trickle_of_credit_frames_does_not_outlast_the_answers_bound() {
-    // A credit frame each sixth of the bound and no answer: each frame
-    // comes well inside the bound, and the wait for the answer still
-    // ends at it.
     let (address, _serving) = peer(Decides(|| (Vec::new(), None), Some(SHORT / 6))).await;
     let (mut stream, _stub) = stream(address, 1).await;
     let mut floor = 0;
@@ -1492,11 +1538,100 @@ async fn a_frame_below_the_floor_on_the_way_to_a_streams_end_is_refused() {
     })
     .await
     .expect("the connection drops an ended call's queue");
-    // The queue is closed and the stream still holds a frame under the
-    // term 1: the read for the end takes the floor's check too.
     let refused = stream.send(&mut 2, ask(b"a"), ROOM).await;
     assert!(
         matches!(refused, Err(Error::BelowFloor { term: 1, floor: 2 })),
         "a frame below the floor is refused on the way to a stream's end: {refused:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_failed_decide_open_still_applies_and_clears_welcome_hashing() {
+    struct FixedLeader(LeaderInfo);
+    impl UnaryService<LeaderRequest> for FixedLeader {
+        type Response = LeaderInfo;
+        type Future = Ready<Result<tonic::Response<Self::Response>, Status>>;
+
+        fn call(&mut self, _request: Request<LeaderRequest>) -> Self::Future {
+            ready(Ok(tonic::Response::new(self.0.clone())))
+        }
+    }
+
+    async fn serve(
+        term: u64,
+        hashing: Vec<ModelHashing>,
+    ) -> (Endpoint, JoinSet<Result<(), tonic::transport::Error>>) {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("a listener");
+        let address = listener.local_addr().expect("its address");
+        let answer = Router::new().fallback(move |request: axum::extract::Request| {
+            let hashing = hashing.clone();
+            async move {
+                match request.uri().path().rsplit('/').next() {
+                    Some("Leader") => {
+                        let info = LeaderInfo {
+                            term,
+                            protocol_max: PROTOCOL_VERSION,
+                            ..LeaderInfo::default()
+                        };
+                        Grpc::new(tonic_prost::ProstCodec::<LeaderInfo, LeaderRequest>::default())
+                            .unary(FixedLeader(info), request)
+                            .await
+                            .map(Body::new)
+                    }
+                    Some("Session") => {
+                        let welcome = Welcome {
+                            hashing,
+                            ..Welcome::default()
+                        };
+                        Response::builder()
+                            .header("content-type", "application/grpc")
+                            .body(one_frame(term, controller_frame::Frame::Welcome(welcome)))
+                            .expect("a response")
+                    }
+                    _ => Status::unavailable("decide refused").into_http::<Body>(),
+                }
+            }
+        });
+        let mut serving = JoinSet::new();
+        serving.spawn(
+            Server::builder()
+                .add_routes(Routes::from(answer))
+                .serve_with_incoming(TcpIncoming::from(listener)),
+        );
+        let endpoint = Endpoint::from_shared(format!("http://{address}")).expect("a URI");
+        (endpoint, serving)
+    }
+
+    let sized = |block_size| {
+        vec![ModelHashing {
+            model: "model-a".to_owned(),
+            block_size,
+            kind: HashKind::Token.into(),
+            seed_rule: String::new(),
+        }]
+    };
+    let peer = Peer::hashing(1, sized(256));
+    let link = peer.link.clone();
+    assert_eq!(link.hashing_block_size("model-a"), Some(256));
+
+    let (updated, _serving1) = serve(10, sized(64)).await;
+    let err = link.redial(updated, "gateway-1").await;
+    assert!(err.is_err(), "decide open should fail: {err:?}");
+    assert!(!link.stands());
+    assert_eq!(
+        link.hashing_block_size("model-a"),
+        Some(64),
+        "accepted Welcome.hashing must stand even if Decide fails to open"
+    );
+
+    let (cleared, _serving2) = serve(11, Vec::new()).await;
+    let err = link.redial(cleared, "gateway-1").await;
+    assert!(err.is_err(), "decide open should fail: {err:?}");
+    assert_eq!(
+        link.hashing_block_size("model-a"),
+        None,
+        "an empty Welcome.hashing must clear obsolete sizes even if Decide fails to open"
     );
 }

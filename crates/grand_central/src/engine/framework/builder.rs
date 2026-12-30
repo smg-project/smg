@@ -1,14 +1,4 @@
-//! What a document's build gathers for the engine it makes
-//! ([`EngineBuilder`], started by [`Engine::builder`]), and the engine made
-//! of it ([`Engine::built`]).
-//!
-//! A build states two things once, where it starts: the age limit of load
-//! reports and the number of the stage table its stages are made over.
-//! Nothing changes either after. The reading of a report that the build
-//! hands its stages is made of the builder's limit, and the engine checks a
-//! report's age by the same one. A profile is appended with the count of
-//! sends its stages asked for, so the list of counts and each profile's
-//! place in it are made together.
+//! [`Engine::builder`] fixes the stage table number at the start of a build.
 
 use std::sync::Arc;
 
@@ -18,33 +8,37 @@ use crate::{
     tracking::dispatch_credit::{DispatchCredit, SentSettings},
 };
 
-/// The profiles of a document's build in the document's order, with what
-/// the engine keeps beside them: the counts of sends their stages read,
-/// the age limit of load reports and the number of the stage table.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SentOf {
+    None(bool),
+    Credit(usize, bool),
+}
+
+const _: () = assert!(size_of::<SentOf>() == size_of::<Option<usize>>());
+
+impl SentOf {
+    pub(super) const fn credit(self) -> Option<usize> {
+        match self {
+            Self::Credit(at, _) => Some(at),
+            Self::None(_) => None,
+        }
+    }
+}
+
 pub(crate) struct EngineBuilder {
     profiles: Vec<Profile>,
-    /// The view's `max_report_age_ms`, as the build started under it.
-    max_report_age_ms: Option<u64>,
-    /// One count for each two send settings a profile's stages asked
-    /// under, in the order the profiles were appended.
     sent_credits: Vec<Arc<DispatchCredit>>,
-    /// Beside each profile, the place in `sent_credits` of the count its
-    /// stages read, where one of them asked for it.
-    sent_of: Vec<Option<usize>>,
-    /// The number of the stage table that makes the stages.
+    sent_of: Vec<SentOf>,
     #[cfg(feature = "in-process")]
     stage_table: u64,
 }
 
 impl EngineBuilder {
-    fn new(max_report_age_ms: Option<u64>, stage_table: u64) -> Self {
-        // An engine keeps its table's number under the in-process front
-        // alone.
+    fn new(stage_table: u64) -> Self {
         #[cfg(not(feature = "in-process"))]
         let _ = stage_table;
         Self {
             profiles: Vec::new(),
-            max_report_age_ms,
             sent_credits: Vec::new(),
             sent_of: Vec::new(),
             #[cfg(feature = "in-process")]
@@ -52,25 +46,13 @@ impl EngineBuilder {
         }
     }
 
-    /// The age limit of load reports the build started under: the reading
-    /// of a report that its stages are handed is made of it.
-    pub(crate) fn max_report_age_ms(&self) -> Option<u64> {
-        self.max_report_age_ms
-    }
-
-    /// The count of sends that an earlier profile's stages asked for under
-    /// `settings`. A later profile under the same two settings reads that
-    /// one: the engine tells every count each send it counts, so two counts
-    /// under one pair of settings would be told the same sends.
+    /// Reuse the count for matching settings. The engine reports each counted send to
+    /// every count, so separate counts for the same settings would duplicate the work.
     pub(crate) fn sent_under(&self, settings: SentSettings) -> Option<Arc<DispatchCredit>> {
         let mut counts = self.sent_credits.iter();
         counts.find(|count| count.settings == settings).cloned()
     }
 
-    /// The count of sends under `settings` for a reader that is no stage of
-    /// a profile, an admission's load limit: the count an earlier
-    /// reader asked for under the same two ([`Self::sent_under`]), or a new
-    /// one, which the engine then tells each send as it tells every count.
     #[cfg(feature = "in-process")]
     pub(crate) fn count_sent(&mut self, settings: SentSettings) -> Arc<DispatchCredit> {
         let count = self.sent_under(settings);
@@ -81,15 +63,11 @@ impl EngineBuilder {
         })
     }
 
-    /// How many profiles the build holds: the place the next one takes.
     pub(crate) fn len(&self) -> usize {
         self.profiles.len()
     }
 
-    /// Appends `profile`, whose stages read the count `asked` where one of
-    /// them asked its build for it. A count stands once in the list, under
-    /// the first profile that asked for it.
-    pub(crate) fn push(&mut self, profile: Profile, asked: Option<Arc<DispatchCredit>>) {
+    pub(crate) fn push(&mut self, p: Profile, asked: Option<Arc<DispatchCredit>>, sizes: bool) {
         let read = asked.map(|asked| {
             let listed = |count: &Arc<DispatchCredit>| Arc::ptr_eq(count, &asked);
             match self.sent_credits.iter().position(listed) {
@@ -100,42 +78,45 @@ impl EngineBuilder {
                 }
             }
         });
-        self.sent_of.push(read);
-        self.profiles.push(profile);
+        self.sent_of
+            .push(read.map_or(SentOf::None(sizes), |a| SentOf::Credit(a, sizes)));
+        self.profiles.push(p);
     }
 }
 
 impl Engine {
-    /// Starts a document's build of its engine: under the age limit
-    /// `max_report_age_ms` of load reports, over the stage table of the
-    /// number `stage_table`. A build is told both here, once.
-    pub(crate) fn builder(max_report_age_ms: Option<u64>, stage_table: u64) -> EngineBuilder {
-        EngineBuilder::new(max_report_age_ms, stage_table)
+    pub(crate) fn builder(stage_table: u64) -> EngineBuilder {
+        EngineBuilder::new(stage_table)
     }
 
-    /// The engine of what a document's build gathered, under `bindings`:
-    /// [`Engine::new`] over the build's profiles, with the counts of sends
-    /// their stages read, the build's age limit of load reports and the
-    /// number of its stage table. A decision by rank checks a report's age
-    /// by that limit, and no call changes it after: an engine made in code
-    /// ([`Engine::new`]) checks none. The build's pickers are its stage
-    /// table's, and the engine is told so here
-    /// ([`Engine::made_by_a_catalog`]): one made in code is not. Its
-    /// scorers are that table's too: the profiles whose scorers a single
-    /// request's place leaves unasked are said here
-    /// ([`Engine::leave_unasked`]). Whether a decision stamps the age of
-    /// each row's report is said here as well
-    /// ([`Engine::reads_report_age`]): nothing reads one over the stock
-    /// stage table, whose number is zero. A stage of a host's own and a
-    /// plugin each give their table another number.
+    /// In process, the stock table (zero) has no reader of per-row report ages, so rows need no age
+    /// stamp; host stages and plugins use nonzero numbers.
     pub(crate) fn built(
         build: EngineBuilder,
         bindings: Vec<Binding>,
         generation: u64,
         needs: Needs,
     ) -> Self {
+        use crate::tracking::lease::EventSet;
         let mut engine = Self::new(build.profiles, bindings, generation, needs);
-        engine.max_report_age_ms = build.max_report_age_ms;
+        for (named, &sent) in engine.named_by.iter_mut().zip(&build.sent_of) {
+            named.sizes_sends = matches!(sent, SentOf::None(true) | SentOf::Credit(_, true));
+        }
+        if engine.stages_hear.intersects(EventSet::LEASE) {
+            let mut ids = Vec::new();
+            for p in &engine.profiles {
+                p.sized_plugins(&mut |id| {
+                    if !ids.contains(&id) {
+                        ids.push(id);
+                    }
+                });
+            }
+            for (p, n) in engine.profiles.iter().zip(&mut engine.named_by) {
+                for f in p.filters.iter().filter(|_| !ids.is_empty()) {
+                    f.plugins_of(&mut |id, s| n.sizes_sends |= s && ids.contains(&id));
+                }
+            }
+        }
         engine.sent_credits = build.sent_credits;
         engine.count_sends();
         engine.made_by_a_catalog();

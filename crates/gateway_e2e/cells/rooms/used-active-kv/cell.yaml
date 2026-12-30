@@ -1,0 +1,23 @@
+shows: A has-room rule on active KV usage passes over the worker stated at 720 active thousandths, though both hold 750 in all.
+
+workers:
+  - name: a
+  - name: b
+
+script:
+  # Both hold 750 thousandths of KV, so a rule on whole KV usage would find
+  # no room and keep both. Of a's, 100 are active; of b's, 720.
+  - state_load: { worker: a, load: { num_running_reqs: 1, token_usage: 0.75, active_token_usage: 0.1 } }
+  - state_load: { worker: b, load: { num_running_reqs: 2, token_usage: 0.75, active_token_usage: 0.72 } }
+  - until:
+      report_read: { worker: a, running: 1 }
+  - until:
+      report_read: { worker: b, running: 2 }
+  - send: { as: burst, count: 6 }
+
+expect:
+  - answers:
+      of: burst
+      status: 200
+      worker: { a: 6 }
+  - received: { a: 6, b: 0 }

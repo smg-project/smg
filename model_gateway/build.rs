@@ -2,12 +2,10 @@ use std::{path::PathBuf, process::Command};
 
 const DEFAULT_VERSION: &str = "0.0.0";
 const DEFAULT_PROJECT_NAME: &str = "smg";
-/// Set (non-empty) by a pipeline that builds consecutive commits in one warm
-/// target directory (a local or self-hosted one; the repository's CI checks out
-/// fresh): the baked version then follows the checked-out commit.
+/// Set (non-empty) by a local or self-hosted pipeline that builds consecutive commits in one warm
+/// target directory (the repository's CI checks out fresh): the baked version follows HEAD.
 const VERSION_FOLLOWS_HEAD: &str = "SMG_VERSION_FOLLOWS_HEAD";
 
-/// Set a compile-time environment variable with the SMG_ prefix
 macro_rules! set_env {
     ($name:expr, $value:expr) => {
         println!("cargo:rustc-env=SMG_{}={}", $name, $value);
@@ -15,19 +13,8 @@ macro_rules! set_env {
 }
 
 fn main() {
-    // Rebuild triggers: the manifest, and, when a pipeline asks for it, the git
-    // files whose change means the checkout may be at another commit. Cargo
-    // re-runs a build script only when a declared trigger changes; with the
-    // manifest alone the git values below are cached for the life of a target
-    // directory, and every later build in it carries the first commit's label.
-    // A re-run recompiles this crate, which bakes the values with `env!`, so the
-    // git triggers are opt-in: a local or self-hosted pipeline that keeps its
-    // target between commits sets `SMG_VERSION_FOLLOWS_HEAD` (the repository's
-    // CI jobs check out fresh and restore no workspace-crate artifacts, so the
-    // manifest trigger already covers them); a developer's checkout keeps the
-    // one-bake behaviour, where a `git stash`, a bare `git reset --hard` or a
-    // checkout of the current branch (each moves the HEAD reflog) would
-    // otherwise recompile the gateway's lib, bin and test targets.
+    // The git rebuild triggers are opt-in: a `git stash` or `git reset --hard` moves the HEAD
+    // reflog and would recompile the gateway's targets.
     println!("cargo:rerun-if-changed=Cargo.toml");
     println!("cargo:rerun-if-env-changed={VERSION_FOLLOWS_HEAD}");
     if std::env::var_os(VERSION_FOLLOWS_HEAD).is_some_and(|value| !value.is_empty()) {
@@ -36,7 +23,6 @@ fn main() {
         }
     }
 
-    // Set version info environment variables
     let version = read_cargo_version().unwrap_or_else(|_| DEFAULT_VERSION.to_string());
     let target = std::env::var("TARGET").unwrap_or_else(|_| get_rustc_host().unwrap_or_default());
     let profile = std::env::var("PROFILE").unwrap_or_default();
@@ -78,22 +64,8 @@ fn main() {
     );
 }
 
-/// The files that change when HEAD comes to name another commit (declared
-/// under `SMG_VERSION_FOLLOWS_HEAD` only: the HEAD reflog also moves on a
-/// `git stash`, a bare `git reset --hard` and a checkout of the current
-/// branch, each a gateway recompile for no commit change), resolved
-/// with `git rev-parse --git-path` so a worktree's `.git` file and its common
-/// directory are handled: `HEAD` (a detached checkout, a branch switch), the
-/// branch's loose ref file (a commit on it) or `packed-refs` while the ref is
-/// packed, the HEAD reflog (every move of HEAD, which also covers a packed
-/// ref that becomes loose again on the next commit), and the reftable table
-/// list on that backend. Only files that exist are returned: cargo treats a
-/// missing trigger as always stale and would re-run the script on every
-/// build. The index and the working tree are not watched (`git status`
-/// rewrites the index, which would re-run the script on every build too), so
-/// the dirty flag is as fresh as the last re-run. Outside a git checkout (a
-/// crate tarball, a source archive) the list is empty and the values fall
-/// back as before.
+/// Only existing files: cargo treats a missing trigger as always stale. Index and working tree are
+/// unwatched, so the dirty flag is as fresh as the last re-run.
 fn git_state_files() -> Vec<PathBuf> {
     let mut files = Vec::new();
     let Some(head) = git_path("HEAD") else {
@@ -111,7 +83,6 @@ fn git_state_files() -> Vec<PathBuf> {
     files
 }
 
-/// `git rev-parse --git-path <name>` as an absolute path, when the file exists.
 fn git_path(name: &str) -> Option<PathBuf> {
     let path = run_cmd("git", &["rev-parse", "--git-path", name])?;
     std::fs::canonicalize(path).ok()
