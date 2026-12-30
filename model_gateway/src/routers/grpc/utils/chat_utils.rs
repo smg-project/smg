@@ -1391,34 +1391,43 @@ pub(crate) struct CallTurns {
 }
 
 /// Whether `msgs` has a multi-call turn safe to split (no continued multi-call turn, tool media,
-/// or non-tool message ahead of a turn's tool results).
+/// or nonadjacent tool result of a multi-call turn).
 pub(crate) fn can_split_by_template(msgs: &[Value], anchors: &[ControlSpan], cont: bool) -> bool {
     let is_media = |p: &Value| {
         p["type"]
             .as_str()
             .is_some_and(|t| modality_for_chat_part(t).is_some())
     };
-    let (mut several, mut behind, mut non_tool) = (false, false, false);
+    let (mut several, mut adjacent, mut open, mut detached) =
+        (false, false, HashSet::new(), HashSet::new());
     for (i, v) in msgs.iter().enumerate() {
-        match v["role"].as_str() {
-            Some("assistant") => {
-                behind = v["tool_calls"].as_array().is_some_and(|c| c.len() > 1);
-                several |= behind;
-                non_tool = false;
+        if v["role"] == "tool" {
+            let id = v["tool_call_id"].as_str();
+            if id.is_some_and(|id| detached.contains(id)) {
+                return false;
             }
-            Some("tool") if behind => {
+            if adjacent {
                 let media = v["content"]
                     .as_array()
                     .is_some_and(|ps| ps.iter().any(is_media));
-                if non_tool || media || anchors.iter().any(|s| s.message == i) {
+                if media || anchors.iter().any(|s| s.message == i) {
                     return false;
                 }
+                if let Some(id) = id {
+                    open.remove(id);
+                }
             }
-            _ if behind => non_tool = true,
-            _ => {}
+            continue;
         }
+        detached.extend(open.drain());
+        let calls = (v["role"] == "assistant")
+            .then(|| v["tool_calls"].as_array().filter(|c| c.len() > 1))
+            .flatten();
+        adjacent = calls.is_some();
+        several |= adjacent;
+        open.extend(calls.into_iter().flatten().filter_map(|c| c["id"].as_str()));
     }
-    several && !(cont && behind && msgs.last().is_some_and(|v| v["role"] == "assistant"))
+    several && !(cont && adjacent && msgs.last().is_some_and(|v| v["role"] == "assistant"))
 }
 
 type SplitIndexMap = Option<Vec<Option<usize>>>;
@@ -2630,7 +2639,7 @@ fn prepare_chat_template(
         message_index_map,
         anchors,
     )?;
-    if tokenizer.one_call_a_message(has_tools)
+    if tokenizer.one_call_a_message(request.tools.as_deref().map(<[_]>::len))
         && can_split_by_template(&messages, anchors, request.continues_final_assistant())
     {
         (messages, split_index_map) =

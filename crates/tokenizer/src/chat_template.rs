@@ -6611,8 +6611,8 @@ pub struct ChatTemplateState {
     /// Whether the template writes a history tool call's `arguments` as the
     /// text the request sent (see [`Self::raw_tool_call_arguments`]).
     raw_tool_call_arguments: bool,
-    /// Refuses several calls in one message (`[without, with]` tools; [`Self::refuses_several_calls`]).
-    one_call_a_message: [bool; 2],
+    /// Refuses several calls in one message (`[absent, empty, nonempty]` tools; [`Self::refuses_several_calls`]).
+    one_call_a_message: [bool; 3],
     /// The `tool_use` template of a configuration that names its templates
     /// (see [`ConfigChatTemplates`]), rendered in place of the default one
     /// when the request declares tools, as the engine's chat utils render.
@@ -6698,7 +6698,7 @@ impl ChatTemplateState {
             developer_role_supported,
             root_role_supported,
             raw_tool_call_arguments: false,
-            one_call_a_message: [false; 2],
+            one_call_a_message: [false; 3],
             tool_use: None,
             output_len: RenderedLength::default(),
             processor: None,
@@ -6918,7 +6918,7 @@ impl ChatTemplateState {
             developer_role_supported: true,
             root_role_supported: true,
             raw_tool_call_arguments: false,
-            one_call_a_message: [false; 2],
+            one_call_a_message: [false; 3],
             tool_use: None,
             output_len: RenderedLength::default(),
             processor: None,
@@ -8069,15 +8069,17 @@ impl ChatTemplateState {
         renders(serde_json::json!("{\"probe\": 1}")) && !renders(serde_json::json!({"probe": 1}))
     }
 
-    /// Whether the template selected for `has_tools` takes one call a message.
-    pub(crate) fn one_call_a_message(&self, has_tools: bool) -> bool {
-        self.template_for_tools(has_tools).one_call_a_message[usize::from(has_tools)]
+    /// Whether the template selected for `tools` takes one call a message.
+    pub(crate) fn one_call_a_message(&self, tools: Option<usize>) -> bool {
+        let slot = tools.map_or(0, |n| 1 + usize::from(n > 0));
+        self.template_for_tools(tools.is_some()).one_call_a_message[slot]
     }
 
-    /// Whether two calls render as two messages and fail as one with a refusal, without/with tools.
-    fn refuses_several_calls(&self) -> [bool; 2] {
+    /// Whether two calls render as two messages and fail as one with a refusal, for absent, empty,
+    /// and nonempty tool declarations.
+    fn refuses_several_calls(&self) -> [bool; 3] {
         if self.env.is_none() {
-            return [false; 2];
+            return [false; 3];
         }
         let args = if self.raw_tool_call_arguments {
             serde_json::json!("{\"probe\": 1}")
@@ -8104,7 +8106,7 @@ impl ChatTemplateState {
             };
             self.apply(m, params)
         };
-        [None, Some(tools.as_slice())].map(|t| {
+        [None, Some(&[][..]), Some(tools.as_slice())].map(|t| {
             run(&split, t).is_ok()
                 && run(&grouped, t).is_err_and(|e| TemplateRefusal::is(&e))
                 && run(&grouped[..3], t).is_err_and(|e| TemplateRefusal::is(&e))

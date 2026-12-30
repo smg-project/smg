@@ -972,9 +972,9 @@ pub trait Tokenizer: Encoder + Decoder {
         self.chat_template_content_format()
     }
 
-    /// Whether the template selected for `has_tools` refuses several calls in one message.
-    fn one_call_a_message(&self, has_tools: bool) -> bool {
-        let _ = has_tools;
+    /// Whether the template selected for `tools` (`None`, `Some(0)`, or `Some(n)`) refuses several calls in one message.
+    fn one_call_a_message(&self, tools: Option<usize>) -> bool {
+        let _ = tools;
         false
     }
 

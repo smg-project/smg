@@ -1733,28 +1733,7 @@ fn several_tool_uses_reach_a_template_that_refuses_them_as_one_message_a_call() 
     .unwrap_err()
     .to_string();
     assert!(refusal.contains("single tool-calls at once"), "{refusal}");
-    // An image in an earlier single-call result does not block a later text-only multi-call turn.
-    assert_eq!(
-        render(
-            &tokenizer,
-            json!([
-                {"role": "user", "content": "hi"},
-                {"role": "assistant", "content": [{"type": "tool_use", "id": "x", "name": "e", "input": {}}]},
-                {"role": "user", "content": [
-                    {"type": "tool_result", "tool_use_id": "x", "content": [image]}
-                ]},
-                two_calls,
-                {"role": "user", "content": [
-                    {"type": "tool_result", "tool_use_id": "b", "content": "of g"},
-                    {"type": "tool_result", "tool_use_id": "a", "content": "of f"}
-                ]}
-            ]),
-            None,
-        )
-        .unwrap(),
-        "<user>hi<call>e<user><image><tool><call>f<tool>of f<call>g<tool>of g"
-    );
-    // Splitting follows the request's own declared tools.
+    // Splitting follows the request's own declared tools (absent, empty, or nonempty).
     let tools_only = jinja(
         "{% for m in messages %}{% if m.tool_calls %}\
          {% if tools and m.tool_calls | length != 1 %}{{ raise_exception('single tool-calls at once') }}{% endif %}\
@@ -1778,8 +1757,50 @@ fn several_tool_uses_reach_a_template_that_refuses_them_as_one_message_a_call() 
         "<user>hi<call>fg<tool>of g<tool>of f"
     );
     assert_eq!(
+        render(&tools_only, history.clone(), Some(&[])).unwrap(),
+        "<user>hi<call>fg<tool>of g<tool>of f"
+    );
+    assert_eq!(
         render(&tools_only, history, Some(&declared)).unwrap(),
         "<user>hi<call>f<tool>of f<call>g<tool>of g"
+    );
+    // An intervening assistant message detaches the turn's results as well, so it stays whole.
+    let detached = render(
+        &tokenizer,
+        json!([
+            {"role": "user", "content": "hi"},
+            two_calls,
+            {"role": "assistant", "content": "Let me check that."},
+            {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "b", "content": [image, {"type": "text", "text": "of g"}]},
+                {"type": "tool_result", "tool_use_id": "a", "content": "of f"}
+            ]}
+        ]),
+        None,
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(detached.contains("single tool-calls at once"), "{detached}");
+    // An image in an earlier single-call result does not block a later text-only multi-call turn.
+    assert_eq!(
+        render(
+            &tokenizer,
+            json!([
+                {"role": "user", "content": "hi"},
+                {"role": "assistant", "content": [{"type": "tool_use", "id": "x", "name": "e", "input": {}}]},
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "x", "content": [image]}
+                ]},
+                two_calls,
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "b", "content": "of g"},
+                    {"type": "tool_result", "tool_use_id": "a", "content": "of f"}
+                ]}
+            ]),
+            None,
+        )
+        .unwrap(),
+        "<user>hi<call>e<user><image><tool><call>f<tool>of f<call>g<tool>of g"
     );
 }
 

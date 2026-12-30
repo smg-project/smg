@@ -4646,8 +4646,8 @@ impl TokenizerTrait for HuggingFaceTokenizer {
         self.template_answers().content_format_for_tools(has_tools)
     }
 
-    fn one_call_a_message(&self, has_tools: bool) -> bool {
-        self.template_answers().one_call_a_message(has_tools)
+    fn one_call_a_message(&self, tools: Option<usize>) -> bool {
+        self.template_answers().one_call_a_message(tools)
     }
 
     fn rendered_message_order(&self, roles: &[&str], tools: Option<usize>) -> Option<Vec<usize>> {

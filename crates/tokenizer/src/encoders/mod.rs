@@ -307,10 +307,10 @@ impl TemplateAnswers<'_> {
             .unwrap_or_else(|| self.template.content_format_for_tools(has_tools))
     }
 
-    pub(crate) fn one_call_a_message(&self, has_tools: bool) -> bool {
+    pub(crate) fn one_call_a_message(&self, tools: Option<usize>) -> bool {
         self.profile.is_none()
             && self.template.python_chat_renderer().is_none()
-            && self.template.one_call_a_message(has_tools)
+            && self.template.one_call_a_message(tools)
     }
 
     pub(crate) fn thinking_toggle(&self) -> ThinkingToggle {

@@ -2732,6 +2732,19 @@ fn a_turn_of_several_calls_reaches_a_template_that_refuses_it_as_one_message_a_c
     );
     let refusal = refused.unwrap_err();
     assert!(refusal.contains("single tool-calls at once"), "{refusal}");
+    // An intervening assistant message detaches a multi-call turn's results, so it stays whole.
+    let detached = render(
+        json!([
+            user,
+            turn(None),
+            {"role": "assistant", "content": "Let me check."},
+            result("b", json!([image])),
+            of_f
+        ]),
+        false,
+    )
+    .unwrap_err();
+    assert!(detached.contains("single tool-calls at once"), "{detached}");
     let one_call = json!({"role": "assistant", "content": null, "tool_calls": [call("x", "e")]});
     assert_eq!(
         render(
@@ -2767,6 +2780,10 @@ fn a_turn_of_several_calls_reaches_a_template_that_refuses_it_as_one_message_a_c
     };
     assert_eq!(
         with_tools(None).unwrap(),
+        "<user>hi<call>fg<tool>of g<tool>of f"
+    );
+    assert_eq!(
+        with_tools(Some(json!([]))).unwrap(),
         "<user>hi<call>fg<tool>of g<tool>of f"
     );
     let declared =
