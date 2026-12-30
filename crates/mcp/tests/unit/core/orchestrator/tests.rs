@@ -3609,34 +3609,48 @@ async fn configured_static_servers_track_unconnected_and_retrying_labels() {
 async fn connect_static_server_listing_failure_sanitizes_url_shaped_name() {
     let server = DynamicListServer::start(ListToolsOutcome::Error("catalog unavailable"));
     let secret_name = format!("http://user:s3cr3t@{}/mcp?api_key=tok123", server.addr);
-    let orchestrator = McpOrchestrator::new_test();
     let logs = LogCapture::default();
     let _guard = logs.install();
 
-    orchestrator
-        .connect_static_server(&streamable(&secret_name, &server.url))
-        .await
-        .expect("static server connects even when tool listing fails");
+    for (name, expected_label) in [
+        (secret_name.as_str(), "unnamed"),
+        ("user:s3cr3t@docs.internal", "unnamed"),
+        (
+            "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ1c2VyIn0.s3cr3t-sig_0123456789abcdef",
+            "unnamed",
+        ),
+        ("docs.internal", "docs.internal"),
+        ("context7.com", "context7.com"),
+        ("1mcp", "1mcp"),
+    ] {
+        let orchestrator = McpOrchestrator::new_test();
+        logs.clear();
 
-    assert!(orchestrator.has_static_server(&secret_name));
-    let warnings: Vec<_> = logs
-        .smg_mcp_events()
-        .into_iter()
-        .filter_map(|(level, message)| (level == tracing::Level::WARN).then_some(message))
-        .collect();
-    assert_eq!(warnings.len(), 1, "unexpected warnings: {warnings:?}");
-    assert!(
-        warnings[0].starts_with("Failed to list tools from 'unnamed': "),
-        "unexpected warning: {}",
-        warnings[0]
-    );
-    assert!(
-        !warnings[0].contains("s3cr3t")
-            && !warnings[0].contains("tok123")
-            && !warnings[0].contains("api_key"),
-        "warning leaked credential: {}",
-        warnings[0]
-    );
+        orchestrator
+            .connect_static_server(&streamable(name, &server.url))
+            .await
+            .expect("static server connects even when tool listing fails");
+
+        assert!(orchestrator.has_static_server(name));
+        let warnings: Vec<_> = logs
+            .smg_mcp_events()
+            .into_iter()
+            .filter_map(|(level, message)| (level == tracing::Level::WARN).then_some(message))
+            .collect();
+        assert_eq!(warnings.len(), 1, "unexpected warnings: {warnings:?}");
+        assert!(
+            warnings[0].starts_with(&format!("Failed to list tools from '{expected_label}': ")),
+            "unexpected warning: {}",
+            warnings[0]
+        );
+        assert!(
+            !warnings[0].contains("s3cr3t")
+                && !warnings[0].contains("tok123")
+                && !warnings[0].contains("api_key"),
+            "warning leaked credential: {}",
+            warnings[0]
+        );
+    }
 }
 
 #[test]

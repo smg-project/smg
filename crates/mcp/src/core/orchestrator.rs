@@ -541,11 +541,14 @@ fn sse_unsupported(server_name: &str) -> McpError {
     ))
 }
 
-/// The name a caller gave a server, if it is a plain identifier as the Responses API asks of a
-/// `server_label`. Anything else may hold a credential and reads `unnamed`.
+// Short enough to reject dotted bearer tokens such as JWTs while keeping host-like server names.
+const MAX_PRINTABLE_LABEL_LEN: usize = 64;
+
+/// A server name when it is at most `MAX_PRINTABLE_LABEL_LEN` ASCII letters, digits, `.`, `-`,
+/// and `_` (holding no credential or request address). Anything else reads `unnamed`.
 pub fn printable_label(label: &str) -> &str {
-    let plain = |c: char| c.is_ascii_alphanumeric() || c == '-' || c == '_';
-    if label.starts_with(|c: char| c.is_ascii_alphabetic()) && label.chars().all(plain) {
+    let plain = |c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_');
+    if !label.is_empty() && label.len() <= MAX_PRINTABLE_LABEL_LEN && label.chars().all(plain) {
         label
     } else {
         "unnamed"
