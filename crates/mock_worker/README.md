@@ -1083,8 +1083,13 @@ rendezvous, so there is none to read. The encode role stays the gRPC wire's.
   selects what an HTTP prefill worker returns on a `/v1/chat/completions` or
   `/v1/completions` hand-off request carrying
   `kv_transfer_params.do_remote_decode: true` without a non-null
-  `bootstrap_room`: one token (`"x"`), `finish_reason: "length"`, usage
-  `prompt_tokens + 1`, and top-level `kv_transfer_params` for NIXL (port 5600)
+  `bootstrap_room` (one token `"x"`, `finish_reason: "length"`, usage
+  `prompt_tokens + 1`, and top-level `kv_transfer_params`) and what a vLLM gRPC
+  prefill worker returns on `GenerateComplete` for a request carrying a
+  `kv_transfer_params_json` object with `do_remote_decode: true` (populating
+  `kv_transfer_params_json` with `remote_prefill_cached_tokens` set to the
+  answer's `cached_tokens`, and mirroring legacy `kv_transfer_params` when
+  `remote_host` is non-empty and `remote_port` is in 1–65535): NIXL (port 5600)
   or MoRI-IO (ports `moriio_handshake_port` / `moriio_notify_port` resolved
   from `POST /admin/info/{port}` passing over non-port values, then
   `--server-arg` validated at startup as a port in 1–65535 with whitespace
@@ -1098,10 +1103,12 @@ rendezvous, so there is none to read. The encode role stays the gRPC wire's.
   completion batches into `usage.prompt_tokens` and NIXL `remote_num_tokens`
   while still serving one choice, keeps `bootstrap_room`
   prefill answers as zero-token `"stop"` (including when `kv_transfer_params`
-  is also present), and does not yet emit `kv_transfer_params` on gRPC or ZMQ
-  prefill workers (so advertising a non-Mooncake connector on a vLLM gRPC
-  prefill worker sends a parameterless decode that the mock gRPC decode worker
-  refuses).
+  is also present), keeps vLLM gRPC prefill answers at 0 output tokens and
+  `"stop"` (the gateway's sequential PD path ignores those fields and reads
+  `cached_tokens` and `kv_transfer_params_json`), emits MoRI-IO parameters on
+  vLLM gRPC as the engine does even though the gateway refuses MoRI-IO on gRPC
+  with HTTP 501 (so no gateway gRPC test reaches it), omits NIXL push mode,
+  and does not yet emit `kv_transfer_params` on ZMQ prefill ranks.
 
 No KV moves between the two: the decode side has the prompt. One process
 gives the role to its HTTP workers alone or to its gRPC workers and ZMQ ranks
