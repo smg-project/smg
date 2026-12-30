@@ -39,6 +39,7 @@ const PLAIN: &[&str] = &[
     "stream_body_stall_timeout_secs",
     "header_read_timeout_secs",
     "idle_connection_timeout_secs",
+    "http2_connection_window_bytes",
     "max_connections",
     "enable_responses_websocket",
     "admin_max_connections",

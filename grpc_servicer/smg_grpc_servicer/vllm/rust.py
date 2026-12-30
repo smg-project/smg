@@ -55,7 +55,6 @@ from collections.abc import Iterable, Mapping
 from typing import Any
 
 from smg_grpc_servicer.config_view import positive_int
-from smg_grpc_servicer.constrained_decoding import structural_tag_vocabulary
 from smg_grpc_servicer.hostport import (
     host_flags as _host_flags,
 )
@@ -103,6 +102,7 @@ from smg_grpc_servicer.vllm.model_info import (
     mm_item_limits,
     model_facts,
     server_facts,
+    tag_vocabulary,
 )
 from smg_grpc_servicer.vllm.warmup import WARMUP_ENV, warmup_inputs_from_config, warmup_wire
 
@@ -142,11 +142,9 @@ def model_info_from_config(
     """`VllmGrpcServer` keyword arguments from vLLM's own config: the facts
     both servicers advertise (`model_facts`, `server_facts`), plus the inputs
     only the Rust servicer needs up front because no Python runs on its
-    request path. ``log_stats`` is whether the engine cores are started with
-    their scheduler statistics on (``--disable-log-stats`` not given): such
-    an engine's wire reports every scheduler step, which the servicer's
-    pushed load records say from the first record; ``None`` leaves the
-    servicer to classify the wire by what it shows. ``encoder_budget`` is the
+    request path. The binding's ``log_stats`` tells the load tracker whether
+    the engine reports every scheduler step, including for tracing alone.
+    ``None`` lets it infer that from the wire. ``encoder_budget`` is the
     engine's encoder budget when the caller derived it already
     (:func:`~smg_grpc_servicer.vllm.model_info.mm_encoder_budget`); ``None``
     derives it here."""
@@ -157,6 +155,14 @@ def model_info_from_config(
     # servicer's GetServerInfo; the Rust servicer derives it from `model_dtype`
     # itself, by the same rule, and its binding takes no such keyword.
     facts.pop("multimodal_encoder_dtype", None)
+    if view.otlp_traces_endpoint is not None:
+        if _binding_takes(VllmLauncher.server_class, "otlp_traces_endpoint"):
+            facts["otlp_traces_endpoint"] = view.otlp_traces_endpoint
+        else:
+            logger.warning(
+                "The installed smg binding does not support otlp_traces_endpoint. "
+                "Upgrade smg to enable vLLM request tracing."
+            )
     # KV-event publishing, as the Python servicer resolves it: only vLLM's ZMQ
     # publisher can be relayed; anything else leaves SubscribeKvEvents off.
     events = view.kv_events
@@ -188,10 +194,7 @@ def model_info_from_config(
         ),
         "engine_reasoning_parser": engine_reasoning_parser(vllm_config),
         "constrained_decoding_start": constrained_decoding_start(vllm_config),
-        # The vocabulary of structural-tag nodes that backend takes, when the
-        # xgrammar installed beside the engine predates the current one: the
-        # Router spells such a worker's structural tags in the older vocabulary.
-        "structural_tag_vocabulary": structural_tag_vocabulary(structured_outputs_backend),
+        "structural_tag_vocabulary": tag_vocabulary(vllm_config, pins_xgrammar=True),
         # Whether a Mooncake connector runs in the engine at all, off the raw
         # `kv_transfer_config` (the top-level connector or any child a wrapper
         # lists): the servicer withholds a PD decode side's KV-transfer rejection
@@ -205,7 +208,7 @@ def model_info_from_config(
         # servicer reads it; the Rust servicer refuses a request that names a
         # connector when none runs.
         **ec_transfer_facts(vllm_config),
-        "log_stats": log_stats,
+        "log_stats": view.collect_stats(log_stats),
     }
 
 
@@ -1224,8 +1227,6 @@ def launch_engine_cores(
     launch = view.launch
     # vLLM 0.35 renamed the manager's `log_stats` to `collect_stats`
     # (vllm-project/vllm#68674); the value goes under the name this vLLM takes.
-    # Unlike 0.35's `run_headless`, an OTLP traces endpoint does not turn the
-    # stats on: the Rust servicer exports no traces that would read them.
     stats_keyword = (
         "collect_stats"
         if "collect_stats" in inspect.signature(CoreEngineProcManager).parameters
@@ -1239,7 +1240,7 @@ def launch_engine_cores(
         local_client=False,
         handshake_address=get_tcp_uri(launch.master_ip, launch.rpc_port),
         executor_class=Executor.get_class(vllm_config),
-        **{stats_keyword: not engine_args.disable_log_stats},
+        **{stats_keyword: view.collect_stats(not engine_args.disable_log_stats)},
     )
     # The engine's own request-drain budget bounds the shutdown when one is
     # configured; otherwise the manager's best-effort grace applies.
@@ -1349,8 +1350,6 @@ class VllmLauncher(RustLauncher):
         self.vllm_config = engine_args.create_engine_config(
             usage_context=UsageContext.OPENAI_API_SERVER
         )
-        # The engine cores collect their statistics unless `disable_log_stats`
-        # (`launch_engine_cores`); the servicer is told the same.
         disable_log_stats = getattr(engine_args, "disable_log_stats", None)
         # The engine's encoder budget, derived once here (vLLM's helper builds
         # the largest item the model's processor can produce): the servicer

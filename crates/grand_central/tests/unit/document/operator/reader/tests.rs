@@ -567,24 +567,73 @@ fn a_sessions_rule_that_writes_sticky_header_or_headers_is_told_view_routing_key
 }
 
 #[test]
+fn a_shadow_in_its_old_form_is_told_compare() {
+    const TOLD: &str = "`shadow` names the workers that get a copy of each request, as \
+        `shadow: { labels: [lane=trial] }`: to compare a second profile's decisions alone, write \
+        this value under `compare`";
+    let single = r#""profile":"live","#;
+    let pair = r#""plan":"pd-pair","profile":{"prefill":"live","decode":"live"},"#;
+    let both = r#""profile":"live","compare":"next","#;
+    for (live, value, side) in [
+        (single, r#""next""#, ""),
+        (pair, r#"{"prefill":"next","decode":"next"}"#, ".prefill"),
+        (pair, r#"{"decode":"next"}"#, ".decode"),
+        (both, r#""next""#, ""),
+        (single, r#""lane=trial""#, ""),
+    ] {
+        let document = |key: &str| {
+            format!(
+                r#"{{"apiVersion":"smg.policy/v1","profiles":{{"live":{{"pick":"random"}},"next":{{"pick":"round-robin"}}}},"bindings":[{{"match":{{"model":"other"}},"profile":"live"}},{{{live}"{key}":{value}}}]}}"#
+            )
+        };
+        // JSON is YAML too, so one text is read under both names.
+        for format in [Format::Yaml, Format::Json] {
+            let refused = refusal(format, document("shadow").as_bytes());
+            let at = format!("bindings[1].shadow{side}: {TOLD}");
+            assert_eq!(
+                refused,
+                format!("not a policy spec in {}: {at}", format.as_str())
+            );
+            if live == both || value.contains('=') {
+                continue;
+            }
+            let read = format.read(document("compare").as_bytes());
+            let read = read.unwrap_or_else(|refused| panic!("{value}: {refused}"));
+            assert!(read.bindings[1].compare.is_some(), "{value}");
+            assert_eq!(read.validate().err(), None, "{value}");
+        }
+    }
+}
+
+#[test]
 fn an_admission_that_writes_the_old_word_of_its_mode_is_told_the_modes_words() {
     let old = ["log", "only"].join("-");
     let yaml = format!(
-        "apiVersion: smg.policy/v1\nprofiles:\n  default: {{pick: random}}\nadmissions:\n  batch:\n    scheduler:\n      mode: {old}\n"
+        "apiVersion: smg.policy/v1\nprofiles:\n  default: {{pick: random}}\nadmissions:\n  batch:\n    rate_limits:\n      - requests_per_minute: 60\n        mode: {old}\n"
     );
     let refused = refusal(Format::Yaml, yaml.as_bytes());
     let begins = format!(
-        "not a policy spec in yaml: admissions.batch.scheduler.mode: unknown variant `{old}`"
+        "not a policy spec in yaml: admissions.batch.rate_limits[0].mode: unknown variant `{old}`"
     );
     assert!(
         refused.starts_with(&begins) && refused.contains("`count-only`"),
         "{refused}"
     );
+    for mode in ["count-only", "enforce"] {
+        let yaml = format!(
+            "apiVersion: smg.policy/v1\nprofiles:\n  default: {{pick: random}}\nadmissions:\n  batch:\n    scheduler:\n      mode: {mode}\n"
+        );
+        let refused = refusal(Format::Yaml, yaml.as_bytes());
+        assert_eq!(
+            refused,
+            "not a policy spec in yaml: admissions.batch.scheduler.mode: the key `mode` was removed: a written `scheduler` always enforces"
+        );
+    }
 }
 
 #[test]
 fn a_block_with_nothing_under_it_reads_as_the_key_left_out() {
-    const BLOCKS: [&str; 5] = ["overload", "sessions", "shadow", "canary", "admission"];
+    const BLOCKS: [&str; 5] = ["overload", "sessions", "compare", "canary", "admission"];
     let yaml = |more: &str| {
         format!(
             "apiVersion: smg.policy/v1\nprofiles:\n  default: {{pick: random}}\n\

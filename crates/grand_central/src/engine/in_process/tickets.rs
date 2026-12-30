@@ -19,14 +19,17 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use tokio::sync::Notify;
 use tracing::info;
 
-pub(super) use self::charged_here::{clear_taken_cached, pop_taken, push_taken};
+pub(super) use self::{
+    charged_here::{clear_taken_cached, pop_taken, push_taken},
+    found::UNCHARGED,
+};
 /// Ticket removed by [`Tickets::admit_with_aged`]: optional booked-turn `(model, aged)`, ID, and `Paid` record.
 pub(crate) type TakenTicket = (Option<(Arc<str>, bool)>, u64, Paid);
 use self::{
     best_fit::BestFit,
     charged_here::{ChargedHere, Paid},
     first_fit::FirstFit,
-    order::{Asks, Chooses, Key, Look, Move, Order, Starved},
+    order::{Asks, Chooses, Key, Look, Move, Order, Starved, REACH},
     smallest_first::SmallestFirst,
     spare_waiters::SpareWaiters,
     tenant_fair::TenantFair,
@@ -41,9 +44,11 @@ use crate::{
             admission::{
                 booked::Measure,
                 put_out::{Carried, PutOut},
-                BandEntries, BandTerms, FirstPass, LoadLimits, Part, TicketEnd, DECODES,
+                BandEntries, BandTerms, DeferredPayloads, FirstPass, LoadDefer, LoadLimits, Part,
+                TicketEnd, DECODES,
             },
             contained,
+            limits::Charged,
         },
         view::Phase,
     },
@@ -78,12 +83,17 @@ pub(crate) trait Room {
     fn book(&self, part: Part, pools: u8, band: Option<i32>) -> bool;
     /// No default: a default `false` would silently turn `first-fit` into `fifo`.
     fn candidate(&self, part: Part, pools: u8, band: i32) -> bool;
+    /// Whether a returning booked turn still sees an open worker beyond the other turns out.
+    fn turn_stands(&self, pools: u8, band: Option<i32>) -> bool;
     fn measure(&self, band: i32) -> Measure;
     /// Whether an arrival of `band` passes now: a worker of each pool has room beyond the
     /// turns out. It takes no turn. Before the first host count it can spend the one pass.
     fn arrives(&self, part: Part, pools: u8, band: i32) -> bool;
     /// Ends a turn taken by [`Self::book`].
     fn unbook(&self, part: Part, pools: u8);
+    fn unbook_quiet(&self, part: Part, pools: u8) {
+        self.unbook(part, pools);
+    }
     /// Keeps the latch and room capacity closed across an unobservable
     /// `candidate.in_flight` turn release until the post-unbook refresh completes.
     /// Returns `true` when paired [`Self::end_unbook_hold`] must run.
@@ -93,6 +103,9 @@ pub(crate) trait Room {
     fn end_unbook_hold(&self) {}
     fn mark_unobservable_stale(&self) {}
     fn unbooking_closed(&self) -> bool {
+        false
+    }
+    fn needs_unobservable_refresh(&self) -> bool {
         false
     }
     fn unstaffed(&self) -> bool;
@@ -106,15 +119,8 @@ pub(crate) trait Room {
         &BandEntries::NONE
     }
     fn ended(&self, band: i32, end: TicketEnd, waited: Duration);
-    /// Evicts only under an entry that gives `band` the right; returns whether one was evicted.
-    fn put_out(&self, part: Part, pools: u8, band: i32) -> bool;
-    fn put_out_checked(&self, part: Part, pools: u8, band: i32) -> PutOut {
-        if self.put_out(part, pools, band) {
-            PutOut::Evicted(0)
-        } else {
-            PutOut::None
-        }
-    }
+    /// Only an off-path caller may enable the open-pool scan.
+    fn put_out_checked(&self, part: Part, pools: u8, band: i32, scan_open: bool) -> PutOut;
     /// Read without the file's lock: whether the request may be listed for eviction at its turn,
     /// and whether a listed request exists that it may evict.
     fn sought(&self, band: i32) -> (bool, bool);
@@ -136,6 +142,10 @@ impl<P: Deref<Target: Room>> Room for P {
         (**self).candidate(part, pools, band)
     }
 
+    fn turn_stands(&self, pools: u8, band: Option<i32>) -> bool {
+        (**self).turn_stands(pools, band)
+    }
+
     fn arrives(&self, part: Part, pools: u8, band: i32) -> bool {
         (**self).arrives(part, pools, band)
     }
@@ -146,6 +156,10 @@ impl<P: Deref<Target: Room>> Room for P {
 
     fn unbook(&self, part: Part, pools: u8) {
         (**self).unbook(part, pools);
+    }
+
+    fn unbook_quiet(&self, part: Part, pools: u8) {
+        (**self).unbook_quiet(part, pools);
     }
 
     fn begin_unbook_hold(&self) -> bool {
@@ -162,6 +176,10 @@ impl<P: Deref<Target: Room>> Room for P {
 
     fn unbooking_closed(&self) -> bool {
         (**self).unbooking_closed()
+    }
+
+    fn needs_unobservable_refresh(&self) -> bool {
+        (**self).needs_unobservable_refresh()
     }
 
     fn unstaffed(&self) -> bool {
@@ -192,12 +210,8 @@ impl<P: Deref<Target: Room>> Room for P {
         (**self).ended(band, end, waited);
     }
 
-    fn put_out(&self, part: Part, pools: u8, band: i32) -> bool {
-        (**self).put_out(part, pools, band)
-    }
-
-    fn put_out_checked(&self, part: Part, pools: u8, band: i32) -> PutOut {
-        (**self).put_out_checked(part, pools, band)
+    fn put_out_checked(&self, part: Part, pools: u8, band: i32, scan_open: bool) -> PutOut {
+        (**self).put_out_checked(part, pools, band, scan_open)
     }
 
     fn sought(&self, band: i32) -> (bool, bool) {
@@ -235,6 +249,10 @@ impl Room for Handed<'_> {
         self.left.get() && Room::candidate(self.room, part, pools, band)
     }
 
+    fn turn_stands(&self, pools: u8, band: Option<i32>) -> bool {
+        Room::turn_stands(self.room, pools, band)
+    }
+
     fn arrives(&self, part: Part, pools: u8, band: i32) -> bool {
         self.left.get() && Room::arrives(self.room, part, pools, band)
     }
@@ -245,6 +263,10 @@ impl Room for Handed<'_> {
 
     fn unbook(&self, part: Part, pools: u8) {
         Room::unbook(self.room, part, pools);
+    }
+
+    fn unbook_quiet(&self, part: Part, pools: u8) {
+        Room::unbook_quiet(self.room, part, pools);
     }
 
     fn begin_unbook_hold(&self) -> bool {
@@ -261,6 +283,10 @@ impl Room for Handed<'_> {
 
     fn unbooking_closed(&self) -> bool {
         Room::unbooking_closed(self.room)
+    }
+
+    fn needs_unobservable_refresh(&self) -> bool {
+        Room::needs_unobservable_refresh(self.room)
     }
 
     fn unstaffed(&self) -> bool {
@@ -291,8 +317,8 @@ impl Room for Handed<'_> {
         self.room.ended(band, end, waited);
     }
 
-    fn put_out(&self, _: Part, _: u8, _: i32) -> bool {
-        false
+    fn put_out_checked(&self, _: Part, _: u8, _: i32, _: bool) -> PutOut {
+        PutOut::None
     }
 
     fn sought(&self, _: i32) -> (bool, bool) {
@@ -317,6 +343,9 @@ pub(crate) trait Rooms {
     }
     fn refresh_unobservable(&self, _room: &Self::Room<'_>) {}
     fn refresh_unobservable_limits(&self, _room: &LoadLimits) {}
+    fn reads_in_flight(&self) -> bool {
+        false
+    }
 
     fn number(&self) -> u64;
 
@@ -655,6 +684,7 @@ impl Turned {
 enum WakeOne {
     Waiter(Arc<Waiter>),
     Turned(Arc<Turned>),
+    Orders(Arc<Notify>),
 }
 
 impl WakeOne {
@@ -662,6 +692,7 @@ impl WakeOne {
         match self {
             Self::Waiter(waiter) => waiter.wake.notify_one(),
             Self::Turned(turned) => turned.wake.notify_one(),
+            Self::Orders(orders) => orders.notify_one(),
         }
     }
 }
@@ -760,10 +791,54 @@ impl Drop for Wakes {
     }
 }
 
+/// Bounds retained `Arc` keys across `File::unfile` between wakes; >64 falls back to a full scan.
+const OWED_ORDERS_CAP: usize = 64;
+type OwedOrders = FxHashSet<(Arc<str>, Arc<str>)>;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WakeOrders {
+    Reported,
+    Woken,
+    Deferred,
+    All,
+}
+
+impl WakeOrders {
+    fn off_path(self) -> bool {
+        matches!(self, Self::Deferred | Self::All)
+    }
+}
+
 #[derive(Debug, Default)]
 struct Told {
     gateways: FxHashMap<GatewayId, Arc<Turned>>,
     wakes: Wakes,
+    orders: Arc<Notify>,
+    owed: OwedOrders,
+    owed_all: bool,
+}
+
+impl Told {
+    fn defer_order(&mut self, order: &Order, tickets: &FxHashMap<u64, Ticket>) {
+        if let Some(t) = order.first().and_then(|(_, id)| tickets.get(id)) {
+            self.defer_ticket(t);
+        }
+    }
+
+    fn defer_ticket(&mut self, t: &Ticket) {
+        let key = (Arc::clone(&t.admission), Arc::clone(&t.model));
+        if !self.owed_all && self.owed.insert(key) && self.owed.len() > OWED_ORDERS_CAP {
+            self.owed = OwedOrders::default();
+            self.owed_all = true;
+        }
+        self.wakes.push(WakeOne::Orders(Arc::clone(&self.orders)));
+    }
+
+    fn take_deferred(&mut self) -> Option<OwedOrders> {
+        let all = std::mem::replace(&mut self.owed_all, false);
+        let owed = std::mem::take(&mut self.owed);
+        (!all).then_some(owed)
+    }
 }
 
 impl Deref for Told {
@@ -782,18 +857,19 @@ impl DerefMut for Told {
 }
 
 #[derive(Debug, Default)]
-struct FileMutex(Mutex<File>);
+struct FileMutex(Mutex<File>, AtomicBool);
 
 impl FileMutex {
     #[inline(always)]
     fn lock(&self) -> FileLock<'_> {
-        FileLock(self.0.lock(), Wakes::default())
+        FileLock(self.0.lock(), Wakes::default(), &self.1)
     }
 }
 
 /// Releases `File` before dropping `Wakes` so wakers never execute under `Tickets::file`.
+/// Its drop says in the flag whether a ticket waits; `unlocked` leaves the flag to that drop.
 #[derive(Debug)]
-struct FileLock<'a>(MutexGuard<'a, File>, Wakes);
+struct FileLock<'a>(MutexGuard<'a, File>, Wakes, &'a AtomicBool);
 
 impl FileLock<'_> {
     fn into_wakes(mut self) -> Wakes {
@@ -830,6 +906,7 @@ impl Drop for FileLock<'_> {
         if !self.0.turned.wakes.is_empty() {
             self.1.append(std::mem::take(&mut self.0.turned.wakes));
         }
+        self.2.store(!self.0.held.is_empty(), Ordering::Relaxed);
     }
 }
 
@@ -884,12 +961,20 @@ impl Counts {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Seek {
+    /// Fresh eligible waiter not yet attempted, re-queued stale turn (`waiter.taken`), or any
+    /// ticket under a non-preempting spec.
     Idle,
-    /// An arrival or deferred recheck holds the exclusive right to attempt one
-    /// eviction for this ticket outside the file lock.
+    /// A restated ticket can reuse a previous leader's ID but must not inherit its seek.
+    Ineligible,
+    /// Holds or spent its one eviction attempt.
     Claimed,
+    /// Armed for one eviction at the head after an unbook hold, a handoff or a deferred pool scan.
     Deferred,
 }
+
+/// What a ticket at its turn says of its request's charge: the spec that charged it, the part
+/// charged as cached, `false` if it states [`UNCHARGED`], and the first charge.
+pub(crate) type TurnCharge = (u64, u32, bool, Charged);
 
 /// A candidate deferred preemption check collected under [`File`] without
 /// consuming [`Seek::Deferred`]; each entry is revalidated and claimed under
@@ -907,6 +992,7 @@ struct Ticket {
     gateway: GatewayId,
     stands: Stands,
     issued: Instant,
+    ordered: Instant,
     under: u64,
     filed_under: u64,
     /// One byte: a larger record grows every entry of the file's map.
@@ -916,6 +1002,9 @@ struct Ticket {
     /// Index count ahead of the binding; [`Self::charged_cached`] is the limits' share in the decision.
     held_tokens: u32,
     charged_cached: u32,
+    /// The first charge, for its turn behind a pushed spec. [`Charged::NONE`] for a put-back and
+    /// beside a [`Self::charged_cached`]: their turn there is given nothing back.
+    charged: Charged,
     waiter: Arc<Waiter>,
 }
 
@@ -990,11 +1079,12 @@ impl Ticket {
     fn taken_up_else(&self, room: &(impl Room + ?Sized), until: Instant, seed: u64) {
         self.ended_else(room, TicketEnd::Turn, until);
         if self.counts == Counts::Listed {
+            let charged = self.filed_under != UNCHARGED;
             let carried = Carried {
                 seed,
                 waited: self.waited(until),
                 held_tokens: self.held_tokens,
-                under: Some(self.under),
+                under: Some(if charged { self.under } else { UNCHARGED }),
             };
             room.took_turn(self.part, self.pools, self.stated, carried);
         }
@@ -1178,7 +1268,7 @@ impl File {
         admission: &str,
         model: &str,
         room: &dyn Room,
-        ages: bool,
+        passes: bool,
         lent: u64,
         now: Instant,
     ) {
@@ -1196,7 +1286,7 @@ impl File {
             &mut self.turned,
             (order, &mut held.waiting),
             room,
-            ages,
+            passes,
             now,
         );
         if order.is_empty() && Self::drop_empty_order(held, &mut self.spare_held, model) {
@@ -1209,12 +1299,12 @@ impl File {
         told: &mut Told,
         (order, waiting): (&mut Order, &mut u32),
         room: &dyn Room,
-        ages: bool,
+        passes: bool,
         now: Instant,
     ) {
         let unstaffed = room.unstaffed();
         let unlisted = !unstaffed && !order.is_empty() && room.unlisted();
-        if ages && !unstaffed && !unlisted && !order.is_empty() {
+        if passes && !unstaffed && !unlisted && !order.is_empty() {
             let waiting = (&mut *order, &mut *waiting);
             if Self::starved::<true>(tickets, told, waiting, room, now) {
                 return;
@@ -1294,16 +1384,27 @@ impl File {
     fn starved<const TURN: bool>(
         tickets: &mut FxHashMap<u64, Ticket>,
         turned: &mut Told,
-        (order, waiting): (&mut Order, &mut u32),
+        waiting: (&mut Order, &mut u32),
         room: &dyn Room,
         now: Instant,
+    ) -> bool {
+        Self::starved_for::<TURN>((tickets, turned), waiting, (room, now), None)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn starved_for<const TURN: bool>(
+        (tickets, turned): (&mut FxHashMap<u64, Ticket>, &mut Told),
+        (order, waiting): (&mut Order, &mut u32),
+        (room, now): (&dyn Room, Instant),
+        arrival_band: Option<i32>,
     ) -> bool {
         let entries = room.entries();
         if TURN && entries.walks() {
             Self::fits_ahead(tickets, turned, (order, waiting), room, now);
             return false;
         }
-        let mut went = true;
+        let mut went = entries.ages();
         while went {
             went = entries.ageing().any(|entry| {
                 let (lowest, highest) = entry.bands;
@@ -1314,15 +1415,46 @@ impl File {
                     }
                     first => first.filter(|&(Reverse(band), _)| band >= lowest),
                 };
+                let sf = entry.queue_order == QueueOrder::SmallestFirst;
                 let Some((band, id)) = first else {
+                    if let Some(bs) = order.by_size_mut().filter(|_| sf) {
+                        bs.set_interleave(highest, 0);
+                    }
                     return false;
                 };
-                let Some(ticket) = tickets.get_mut(&id) else {
+                let Some(ticket) = tickets.get(&id) else {
                     return false;
                 };
                 let threshold = Duration::from_millis(entry.starvation_threshold_ms.into());
-                let starved = Starved::of((band.0, now, threshold)).at(ticket.issued);
-                if !starved || !room.book(ticket.part, ticket.pools, None) {
+                let starved = Starved::of((band.0, now, threshold));
+                if !starved.at(ticket.issued) {
+                    let until = Duration::from_millis(entry.passed_until_ms().into());
+                    if sf && now.saturating_duration_since(ticket.ordered) < until {
+                        if let Some(bs) = order.by_size_mut() {
+                            bs.set_interleave(band.0, 0);
+                        }
+                    }
+                    return false;
+                }
+                let by_size_head = sf
+                    && !put_back(id)
+                    && order
+                        .by_size()
+                        .is_some_and(|bs| bs.holds(band, ticket.part, id));
+                if by_size_head {
+                    let higher = order.first().is_some_and(|&(Reverse(top), _)| top > band.0)
+                        || arrival_band.is_some_and(|ab| ab > band.0);
+                    let head = (band, smallest_first::size(ticket.part));
+                    let pair = (&mut *order, &mut *waiting);
+                    let aged = higher.then_some(starved);
+                    if Self::interleave_smallest((tickets, turned), pair, (room, now), head, aged) {
+                        return true;
+                    }
+                }
+                let Some(ticket) = tickets.get_mut(&id) else {
+                    return false;
+                };
+                if !room.book(ticket.part, ticket.pools, None) {
                     return false;
                 }
                 ticket.counts = Counts::Aged;
@@ -1331,12 +1463,77 @@ impl File {
                 Self::tell(turned, ticket, id);
                 order.leave(&(band, id), ticket);
                 *waiting = waiting.saturating_sub(1);
+                if by_size_head {
+                    if let Some(bs) = order.by_size_mut() {
+                        bs.credit_interleave(band.0);
+                    }
+                }
                 true
             });
         }
         if TURN && entries.every_turn() {
-            Self::turns_ahead(tickets, turned, (&mut *order, waiting), room, now);
+            Self::turns_ahead(tickets, turned, (&mut *order, waiting), room, now, None);
             room.waits(!order.is_empty());
+            return true;
+        }
+        false
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn interleave_smallest(
+        (tickets, turned): (&mut FxHashMap<u64, Ticket>, &mut Told),
+        (order, waiting): (&mut Order, &mut u32),
+        (room, now): (&dyn Room, Instant),
+        (band, head_size): (Reverse<i32>, u32),
+        aged_only: Option<Starved>,
+    ) -> bool {
+        let Some(bs) = order.by_size().filter(|bs| bs.interleave_left(band.0) > 0) else {
+            return false;
+        };
+        let mut reach = [0_u64; REACH];
+        let held = bs.read_smaller(band.0, head_size, &mut reach);
+        let mut too_large: Option<(Part, u8)> = None;
+        let mut refused: Option<u8> = None;
+        for &id in reach.iter().take(held) {
+            let Some(ticket) = tickets.get_mut(&id) else {
+                continue;
+            };
+            if aged_only.is_some_and(|starved| !starved.at(ticket.issued)) {
+                continue;
+            }
+            if aged_only.is_none() {
+                let stated = Some((ticket.part, ticket.pools));
+                if stated == too_large {
+                    continue;
+                }
+                if !room.candidate(ticket.part, ticket.pools, band.0) {
+                    too_large = stated;
+                    continue;
+                }
+            } else if refused == Some(ticket.pools) {
+                continue;
+            }
+            let book_band = aged_only.is_none().then_some(band.0);
+            if !room.book(ticket.part, ticket.pools, book_band) {
+                if aged_only.is_some() {
+                    refused = Some(ticket.pools);
+                }
+                continue;
+            }
+            let booking = if aged_only.is_some() {
+                (ticket.counts, ticket.starved) = (Counts::Aged, true);
+                TurnBooking::Aged(room.number())
+            } else {
+                TurnBooking::Room(room.number())
+            };
+            ticket.turn(now, booking);
+            Self::tell(turned, ticket, id);
+            order.leave(&(band, id), ticket);
+            *waiting = waiting.saturating_sub(1);
+            if let Some(bs) = order.by_size_mut() {
+                bs.spend_interleave(band.0);
+            }
             return true;
         }
         false
@@ -1348,7 +1545,7 @@ impl File {
         &mut self,
         asked: &Asked<'_>,
         room: &dyn Room,
-        (lent, cap): (u64, u16),
+        (lent, cap, band): (u64, u16, i32),
         now: Instant,
         own: Option<&BandTerms>,
     ) -> (OfEntry, bool, Option<(Reverse<i32>, u64)>) {
@@ -1359,8 +1556,13 @@ impl File {
         let mut emptied = false;
         if let Some(order) = held.orders.get_mut(asked.model) {
             if lent == self.under {
+                let before = held.waiting;
+                let files = (&mut self.tickets, &mut self.turned);
                 let waiting = (&mut *order, &mut held.waiting);
-                Self::starved::<false>(&mut self.tickets, &mut self.turned, waiting, room, now);
+                Self::starved_for::<false>(files, waiting, (room, now), Some(band));
+                if held.waiting != before && !order.is_empty() {
+                    self.turned.defer_order(order, &self.tickets);
+                }
             }
             first = order.first().copied();
             emptied = first.is_none();
@@ -1444,19 +1646,6 @@ impl File {
             .is_some_and(|ticket| ticket.stands == Stands::Waiting)
     }
 
-    #[cold]
-    #[inline(never)]
-    fn defer_seek(&mut self, id: u64) -> bool {
-        let Some(ticket) = self.tickets.get_mut(&id) else {
-            return false;
-        };
-        if ticket.stands != Stands::Waiting || ticket.seek != Seek::Claimed {
-            return false;
-        }
-        ticket.seek = Seek::Deferred;
-        true
-    }
-
     /// Sets [`Seek::Claimed`] only when it returns `Some`; on every `None` the ticket keeps
     /// [`Seek::Deferred`] for a later wake to collect.
     #[cold]
@@ -1471,11 +1660,13 @@ impl File {
         if lent != self.under {
             return None;
         }
+        let now = tokio::time::Instant::now().into_std().max(now);
         let (admission, model, band, part, pools, stated) = {
             let ticket = self.tickets.get(&id)?;
             if ticket.stands != Stands::Waiting
                 || ticket.under != self.under
                 || ticket.seek != Seek::Deferred
+                || now >= ticket.waiter.deadline
             {
                 return None;
             }
@@ -1525,6 +1716,7 @@ impl File {
         if ticket.seek != Seek::Deferred
             || ticket.stands != Stands::Waiting
             || ticket.under != under
+            || now >= ticket.waiter.deadline
             || room.unbooking_closed()
             || !room.sought(ticket.stated).1
             || Self::order_has_starved(tickets, order, room.entries(), now)
@@ -1550,8 +1742,52 @@ impl File {
         Self::deferred_from_order(&self.tickets, order, room, self.under, now)
     }
 
-    /// Every entry whose order walks by arrival ([`BandEntries::walks`]) has a starvation
-    /// threshold (the spec validator requires one).
+    #[cold]
+    #[inline(never)]
+    fn arm_promoted(
+        tickets: &mut FxHashMap<u64, Ticket>,
+        order: &Order,
+        prev: Option<Key>,
+        under: u64,
+    ) {
+        let Some(&head) = order.first() else {
+            return;
+        };
+        if Some(head) == prev {
+            return;
+        }
+        if let Some(ticket) = tickets.get_mut(&head.1) {
+            if ticket.stands == Stands::Waiting
+                && ticket.under == under
+                && ticket.seek == Seek::Idle
+                && !ticket.waiter.taken.load(Ordering::Acquire)
+            {
+                ticket.seek = Seek::Deferred;
+            }
+        }
+    }
+
+    fn head_of(&self, admission: &str, model: &str) -> Option<Key> {
+        self.held
+            .get(admission)
+            .and_then(|held| held.orders.get(model))
+            .and_then(|order| order.first().copied())
+    }
+
+    fn arm_promoted_for(&mut self, admission: &str, model: &str, prev: Option<Key>, lent: u64) {
+        if lent != self.under {
+            return;
+        }
+        let Some(order) = self
+            .held
+            .get(admission)
+            .and_then(|held| held.orders.get(model))
+        else {
+            return;
+        };
+        Self::arm_promoted(&mut self.tickets, order, prev, self.under);
+    }
+
     #[cold]
     #[inline(never)]
     fn fits_ahead(
@@ -1561,7 +1797,9 @@ impl File {
         room: &dyn Room,
         now: Instant,
     ) {
-        Self::starved::<false>(tickets, turned, (&mut *order, &mut *waiting), room, now);
+        if room.entries().ages() {
+            Self::starved::<false>(tickets, turned, (&mut *order, &mut *waiting), room, now);
+        }
         while let Some(&(_, id)) = order.first() {
             let Some(ticket) = tickets.get_mut(&id) else {
                 break;
@@ -1589,19 +1827,44 @@ impl File {
         (order, waiting): (&mut Order, &mut u32),
         room: &dyn Room,
         now: Instant,
+        only: Option<i32>,
     ) {
         let entries = room.entries();
         let mut passed = None;
+        let mut held_back = None;
         while let Some(&(Reverse(band), id)) = order.first() {
-            let by = entries.order_of(band).0;
+            if only.is_some_and(|of| of != band) {
+                return;
+            }
+            let (by, until) = entries.order_of(band);
             let every = BandTerms::every_turn(by);
-            if every && passed != Some(band) && !put_back(id) {
-                passed = Some(band);
+            if every && passed != Some(band) && held_back != Some(id) && !put_back(id) {
                 if order.len() > 1 {
-                    Self::chosen(tickets, turned, (&mut *order, &mut *waiting), room, now);
+                    let waiting = (&mut *order, &mut *waiting);
+                    if Self::chosen(tickets, turned, waiting, room, now) {
+                        passed = Some(band);
+                    } else {
+                        held_back = order.first().map(|at| at.1);
+                    }
                     // The pass may have given the first ticket its turn.
                     continue;
                 }
+                if by == QueueOrder::SmallestFirst
+                    && order
+                        .by_size()
+                        .is_some_and(|bs| bs.interleave_left(band) > 0)
+                {
+                    let asks = (band, now, Duration::from_millis(until.into()));
+                    if tickets
+                        .get(&id)
+                        .is_some_and(|t| !Self::sf_head_aged(t, entries, asks))
+                    {
+                        if let Some(bs) = order.by_size_mut() {
+                            bs.set_interleave(band, 0);
+                        }
+                    }
+                }
+                passed = Some(band);
             }
             let Some(ticket) = tickets.get_mut(&id) else {
                 order.leave_first(None);
@@ -1614,12 +1877,25 @@ impl File {
                 }
                 break;
             }
+            let credit_sf = by == QueueOrder::SmallestFirst
+                && held_back == Some(id)
+                && !put_back(id)
+                && order
+                    .by_size()
+                    .is_some_and(|bs| bs.holds(Reverse(band), ticket.part, id));
             ticket.turn(now, TurnBooking::Room(room.number()));
             Self::tell(turned, ticket, id);
             order.leave_first(Some(ticket));
             *waiting = waiting.saturating_sub(1);
+            if credit_sf {
+                if let Some(bs) = order.by_size_mut() {
+                    bs.credit_interleave(band);
+                }
+            }
         }
-        if order.len() > 1 {
+        if order.len() > 1
+            && only.is_none_or(|of| order.first().is_some_and(|at| at.0 == Reverse(of)))
+        {
             Self::chosen(tickets, turned, (order, waiting), room, now);
         }
     }
@@ -1632,26 +1908,40 @@ impl File {
         waiting: (&mut Order, &mut u32),
         room: &dyn Room,
         now: Instant,
-    ) {
+    ) -> bool {
         let Some(&(Reverse(band), id)) = waiting.0.first() else {
-            return;
+            return false;
         };
         if put_back(id) {
-            return;
+            return false;
         }
-        let (by, threshold) = room.entries().order_of(band);
-        let asks = (band, now, Duration::from_millis(threshold.into()));
+        let (by, until) = room.entries().order_of(band);
+        let asks = (band, now, Duration::from_millis(until.into()));
         match by {
             QueueOrder::FirstFit => Self::pass::<FirstFit>(tickets, turned, waiting, room, asks),
             QueueOrder::BestFit => Self::pass::<BestFit>(tickets, turned, waiting, room, asks),
-            QueueOrder::Fifo => {}
-            QueueOrder::SmallestFirst => {
-                Self::pass_by_size(tickets, turned, waiting, room, asks);
-            }
+            QueueOrder::Fifo => false,
+            QueueOrder::SmallestFirst => Self::pass_by_size(tickets, turned, waiting, room, asks),
             QueueOrder::TenantFair => {
-                Self::pass::<TenantFair>(tickets, turned, waiting, room, asks);
+                Self::pass::<TenantFair>(tickets, turned, waiting, room, asks)
             }
         }
+    }
+
+    fn sf_head_aged(ticket: &Ticket, entries: &BandEntries, (band, now, until): Asks) -> bool {
+        if now.saturating_duration_since(ticket.ordered) >= until {
+            return true;
+        }
+        entries.ages()
+            && entries.of_band(band).is_some_and(|e| {
+                e.starvation_threshold_ms != 0
+                    && Starved::of((
+                        band,
+                        now,
+                        Duration::from_millis(e.starvation_threshold_ms.into()),
+                    ))
+                    .at(ticket.issued)
+            })
     }
 
     #[inline(never)]
@@ -1661,11 +1951,31 @@ impl File {
         waiting: (&mut Order, &mut u32),
         room: &dyn Room,
         asks: Asks,
-    ) {
-        if !waiting.0.first_by_size(tickets) {
-            return;
+    ) -> bool {
+        let (band, now, _) = asks;
+        let head = waiting.0.first().copied().and_then(|(hb, id)| {
+            let t = tickets.get(&id)?;
+            let aged = hb == Reverse(band) && Self::sf_head_aged(t, room.entries(), asks);
+            aged.then_some((hb, id, t.part))
+        });
+        if let Some((hb, id, part)) = head {
+            let sized = waiting.0.by_size().is_some_and(|bs| bs.holds(hb, part, id));
+            let key = (hb, smallest_first::size(part));
+            while sized
+                && Self::interleave_smallest(
+                    (tickets, turned),
+                    (&mut *waiting.0, &mut *waiting.1),
+                    (room, now),
+                    key,
+                    None,
+                )
+            {}
+            return false;
         }
-        Self::pass::<SmallestFirst>(tickets, turned, waiting, room, asks);
+        if let Some(bs) = waiting.0.by_size_mut() {
+            bs.set_interleave(band, 0);
+        }
+        Self::pass::<SmallestFirst>(tickets, turned, waiting, room, asks)
     }
 
     #[inline(always)]
@@ -1675,14 +1985,17 @@ impl File {
         (order, waiting): (&mut Order, &mut u32),
         room: &dyn Room,
         asks: Asks,
-    ) {
-        let (band, now, threshold) = asks;
-        if C::EVERY_TURN {
-            let first = order.first().and_then(|at| tickets.get(&at.1));
-            let starved = |first: &Ticket| now.saturating_duration_since(first.issued) >= threshold;
-            if first.is_some_and(starved) {
-                return;
-            }
+    ) -> bool {
+        let (band, now, until) = asks;
+        let first_waited = |order: &Order, tickets: &FxHashMap<u64, Ticket>| {
+            let first = order.first().filter(|at| at.0 == Reverse(band));
+            let first = first.and_then(|at| tickets.get(&at.1));
+            first.is_some_and(|t| now.saturating_duration_since(t.ordered) >= until)
+        };
+        if (C::EVERY_TURN && first_waited(order, tickets))
+            || C::held_back(order, tickets, band, None)
+        {
+            return false;
         }
         let mut by = C::start(order, band);
         loop {
@@ -1703,7 +2016,11 @@ impl File {
                 *waiting = waiting.saturating_sub(1);
             }
             by.went(order, at, booked);
+            if booked && C::held_back(order, tickets, band, Some(&at)) {
+                return false;
+            }
         }
+        !(C::EVERY_TURN && first_waited(order, tickets))
     }
 
     #[cold]
@@ -1720,11 +2037,14 @@ impl File {
         if by == QueueOrder::TenantFair {
             let held = self.held.get_mut(asked.admission);
             if let Some(order) = held.and_then(|held| held.orders.get_mut(asked.model)) {
-                order.join_line(
-                    &(Reverse(band), id),
-                    asked.tenant,
-                    &mut self.spare_held.rings,
-                );
+                let key = (Reverse(band), id);
+                let ahead = order.lined_ahead(&key).and_then(|id| self.tickets.get(&id));
+                if let Some(later) = ahead.map(|t| t.ordered).filter(|&at| at > now) {
+                    if let Some(ticket) = self.tickets.get_mut(&id) {
+                        ticket.ordered = later;
+                    }
+                }
+                order.join_line(&key, asked.tenant, &mut self.spare_held.rings);
             }
         } else if by == QueueOrder::SmallestFirst {
             self.files_by_size((id, band), asked, now);
@@ -1751,8 +2071,28 @@ impl File {
         let Some(order) = held.orders.get_mut(asked.model) else {
             return;
         };
+        if order.first().is_none_or(|at| at.0 != Reverse(band)) {
+            return;
+        }
+        // Only this pass moves `held.waiting` under the file lock; stay inside `band`.
+        let before = held.waiting;
         let waiting = (&mut *order, &mut held.waiting);
-        Self::chosen(&mut self.tickets, &mut self.turned, waiting, room, now);
+        if !Self::chosen(&mut self.tickets, &mut self.turned, waiting, room, now)
+            && held.waiting != before
+        {
+            let waiting = (&mut *order, &mut held.waiting);
+            Self::turns_ahead(
+                &mut self.tickets,
+                &mut self.turned,
+                waiting,
+                room,
+                now,
+                Some(band),
+            );
+        }
+        if held.waiting != before && order.first().is_some_and(|at| at.0 != Reverse(band)) {
+            self.turned.defer_order(order, &self.tickets);
+        }
         let emptied = order.is_empty();
         room.waits(!emptied);
         if emptied && Self::drop_empty_order(held, &mut self.spare_held, asked.model) {
@@ -1761,7 +2101,7 @@ impl File {
     }
 
     /// Two requests read their clocks before taking the lock, so a later number may carry an
-    /// earlier instant; the new ticket's issue is raised to the one just ahead of it.
+    /// earlier instant; the new ticket's ordering instant is raised to the one just ahead of it.
     #[inline(never)]
     fn files_by_size(&mut self, (id, band): (u64, i32), asked: &Asked<'_>, now: Instant) {
         let held = self.held.get_mut(asked.admission);
@@ -1773,9 +2113,9 @@ impl File {
             order.sized(key, asked.part, &mut self.spare_held.by_size);
         }
         let ahead = order.ahead_of(&key).and_then(|at| self.tickets.get(&at.1));
-        if let Some(later) = ahead.map(|ticket| ticket.issued).filter(|&at| at > now) {
+        if let Some(later) = ahead.map(|ticket| ticket.ordered).filter(|&at| at > now) {
             if let Some(ticket) = self.tickets.get_mut(&id) {
-                ticket.issued = later;
+                ticket.ordered = later;
             }
         }
     }
@@ -1786,19 +2126,16 @@ impl File {
         if rooms.number() != self.under {
             return;
         }
-        self.each_order(rooms, |tickets, _, (order, _), room| {
+        self.each_order((rooms, None), |tickets, _, (order, _), room| {
             let entries = room.as_ref().map(Room::entries);
-            let says = entries.is_some_and(|entries| {
-                let by_size = |entry: &BandTerms| entry.queue_order == QueueOrder::SmallestFirst;
-                entries.ageing().any(by_size)
-            });
+            let says = entries.is_some_and(BandEntries::by_size);
             if !says && !order.keeps_by_size() {
                 return;
             }
             let by_size = |band| {
                 entries.is_some_and(|entries| entries.order_of(band).0 == QueueOrder::SmallestFirst)
             };
-            let record = |id| tickets.get(&id).map(|ticket| (ticket.part, ticket.issued));
+            let record = |id| tickets.get(&id).map(|ticket| (ticket.part, ticket.ordered));
             order.sized_again(by_size, record);
         });
     }
@@ -1908,12 +2245,12 @@ impl File {
         now: Instant,
     ) -> Option<DeferredSeek<R::Room<'a>>> {
         let room = Self::release_ticket((tickets, file), (ticket, emptied), ended, rooms)?;
-        let ages = room.entries().ages();
+        let passes = room.entries().passes();
         file.wake(
             &ticket.admission,
             &ticket.model,
             &room,
-            ages,
+            passes,
             rooms.number(),
             now,
         );
@@ -1955,6 +2292,7 @@ impl File {
         file.shrink_empty_held();
         file.spare_held.clear();
         file.turned.drain().for_each(|(_, turned)| turned.clear());
+        let _ = file.turned.take_deferred();
         let taken = std::mem::take(&mut file.tickets).into_values();
         let gone = taken.map(|t| ((TicketEnd::Client, now), t));
         drain_left((tickets, file), gone, (rooms, now));
@@ -1962,7 +2300,7 @@ impl File {
 
     fn each_order<'a, R: Rooms>(
         &mut self,
-        rooms: &'a R,
+        (rooms, only): (&'a R, Option<&OwedOrders>),
         mut each: impl FnMut(
             &mut FxHashMap<u64, Ticket>,
             &mut Told,
@@ -1970,6 +2308,23 @@ impl File {
             Option<R::Room<'a>>,
         ),
     ) {
+        if let Some(only) = only {
+            for (adm, model) in only {
+                let Some(held) = self.held.get_mut(adm) else {
+                    continue;
+                };
+                let Some(order) = held.orders.get_mut(model) else {
+                    continue;
+                };
+                let Some(first) = order.first().and_then(|(_, id)| self.tickets.get(id)) else {
+                    continue;
+                };
+                let room = rooms.room(adm, model, first.pools);
+                let waiting = (order, &mut held.waiting);
+                each(&mut self.tickets, &mut self.turned, waiting, room);
+            }
+            return;
+        }
         for (admission, held) in &mut self.held {
             for (model, order) in &mut held.orders {
                 let Some(first) = order.first().and_then(|(_, id)| self.tickets.get(id)) else {
@@ -2011,16 +2366,31 @@ impl File {
         locked: &mut FileLock<'_>,
         rooms: &'a R,
         now: Instant,
-        refresh: bool,
+        wake: WakeOrders,
     ) -> Vec<DeferredSeek<R::Room<'a>>> {
         let mut deferred = Vec::new();
         if rooms.number() != locked.under {
             return deferred;
         }
+        let refresh = wake != WakeOrders::Woken;
+        let only = if wake == WakeOrders::Deferred {
+            let only = locked.turned.take_deferred();
+            if only.as_ref().is_some_and(FxHashSet::is_empty) {
+                return deferred;
+            }
+            only
+        } else {
+            // A report can run inline. Leave pending scans for the notified upkeep task.
+            if wake.off_path() {
+                let _ = locked.turned.take_deferred();
+            }
+            None
+        };
         let under = locked.under;
         let mut emptied = false;
         let mut to_refresh = Vec::new();
-        locked.each_order(rooms, |tickets, told, (order, waiting), room| {
+        let scan = (rooms, only.as_ref());
+        locked.each_order(scan, |tickets, told, (order, waiting), room| {
             if let Some(room) = room {
                 if refresh && rooms.needs_unobservable_refresh(&room) {
                     if let Some(t) = order.first().and_then(|(_, id)| tickets.get(id)) {
@@ -2028,11 +2398,15 @@ impl File {
                     }
                     return;
                 }
-                Self::hand_owed_of(&room, |handed, ages| {
-                    Self::wake_order(tickets, told, (order, waiting), handed, ages, now);
+                Self::hand_owed_of(&room, |handed, passes| {
+                    let prev = order.first().copied();
+                    Self::wake_order(tickets, told, (order, waiting), handed, passes, now);
+                    if !handed.left.get() {
+                        Self::arm_promoted(tickets, order, prev, under);
+                    }
                 });
-                let ages = room.entries().ages();
-                Self::wake_order(tickets, told, (order, waiting), &room, ages, now);
+                let passes = room.entries().passes();
+                Self::wake_order(tickets, told, (order, waiting), &room, passes, now);
                 if let Some(id) = Self::deferred_from_order(tickets, order, &room, under, now) {
                     deferred.push(DeferredSeek(id, under, room));
                 }
@@ -2055,14 +2429,112 @@ impl File {
                 return Vec::new();
             }
             for (adm, model, room) in to_refresh {
-                let owed = |h: &Handed<'_>, a| locked.wake(&adm, &model, h, a, under, now);
+                let owed = |h: &Handed<'_>, a| {
+                    let prev = locked.head_of(&adm, &model);
+                    locked.wake(&adm, &model, h, a, under, now);
+                    if !h.left.get() {
+                        locked.arm_promoted_for(&adm, &model, prev, under);
+                    }
+                };
                 Self::hand_owed_of(&room, owed);
-                locked.wake(&adm, &model, &room, room.entries().ages(), under, now);
+                locked.wake(&adm, &model, &room, room.entries().passes(), under, now);
                 let id = locked.deferred_for(&adm, &model, &room, under, now);
                 deferred.extend(id.map(|id| DeferredSeek(id, under, room)));
             }
         }
         deferred
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn waits_again<R: Rooms>(
+        locked: &mut FileLock<'_>,
+        (id, mut ticket): (u64, Ticket),
+        asked: &Asked<'_>,
+        room: &dyn Room,
+        rooms: &R,
+        now: Instant,
+    ) -> Option<(u64, u64)> {
+        let (admission, model) = (Arc::clone(&ticket.admission), Arc::clone(&ticket.model));
+        let (part, pools, band) = (ticket.part, ticket.pools, ticket.band);
+        (ticket.stands, ticket.seek) = (Stands::Waiting, Seek::Idle);
+        if ticket.counts == Counts::Aged {
+            (ticket.counts, ticket.starved) = (Counts::End, false);
+        }
+        let file = &mut **locked;
+        let fresh = Waiter {
+            end: AtomicU32::new(0),
+            wake: Notify::new(),
+            deadline: ticket.waiter.deadline,
+            seed: ticket.waiter.seed,
+            terms: ticket.waiter.terms,
+            taken: AtomicBool::new(true),
+        };
+        if let Some(slot) = Arc::get_mut(&mut ticket.waiter) {
+            *slot = fresh;
+        } else {
+            ticket.waiter = file.spare_waiters.take(fresh);
+        }
+        let held = file
+            .held
+            .entry(Arc::clone(&admission))
+            .or_insert_with(|| Held {
+                waiting: 0,
+                oversized: false,
+                orders: file.spare_held.orders.take().unwrap_or_default(),
+            });
+        held.waiting += 1;
+        let mut new_order = false;
+        let order = held.orders.entry(Arc::clone(&model)).or_insert_with(|| {
+            new_order = true;
+            Order::from_arrivals(file.spare_held.arrivals.take().unwrap_or_default())
+        });
+        let key = (Reverse(band), id);
+        order.join(
+            key,
+            &Asked {
+                band: ticket.stated,
+                ..*asked
+            },
+        );
+        let by = room.entries().order_of(band).0;
+        order.rejoin(
+            key,
+            &ticket,
+            (asked.tenant, by),
+            &file.tickets,
+            &mut file.spare_held,
+        );
+        held.oversized |= new_order && held.orders.capacity() > SPARE_ORDERS_CAP;
+        file.tickets.insert(id, ticket);
+        room.waits(true);
+        let under = rooms.number();
+        let owned = if room.needs_unobservable_refresh() {
+            rooms
+                .room(&admission, &model, pools)
+                .filter(|r| r.number() == room.number() && rooms.needs_unobservable_refresh(r))
+        } else {
+            None
+        };
+        if let Some(owned) = owned {
+            release_left((locked, rooms), &owned, (part, pools), (true, None));
+            if rooms.number() != locked.under {
+                return None;
+            }
+        } else {
+            room.unbook_quiet(part, pools);
+        }
+        locked.wake(
+            &admission,
+            &model,
+            room,
+            room.entries().passes(),
+            under,
+            now,
+        );
+        locked
+            .deferred_for(&admission, &model, room, under, now)
+            .map(|seek_id| (seek_id, under))
     }
 
     fn hand_owed_of(room: &impl Room, mut wake: impl FnMut(&Handed<'_>, bool)) {
@@ -2071,7 +2543,7 @@ impl File {
                 room: owing,
                 left: Cell::new(true),
             };
-            wake(&handed, owing.hold().entries.ages());
+            wake(&handed, owing.hold().entries.passes());
             if handed.left.get() {
                 if let Some(list) = owing.put_out_list() {
                     list.owe();
@@ -2113,7 +2585,7 @@ impl Tries {
         self.untold.fetch_add(1, Ordering::Relaxed);
     }
 
-    fn read(&self) -> [u64; 4] {
+    pub(super) fn read(&self) -> [u64; 4] {
         let read = |count: &AtomicU64| count.load(Ordering::Relaxed);
         [&self.sent, &self.put_out, &self.lost, &self.untold].map(read)
     }
@@ -2172,6 +2644,14 @@ impl Tickets {
         self.file.lock().first.clone()
     }
 
+    pub(super) fn any_waits(&self) -> bool {
+        self.file.1.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn orders_wake(&self) -> Arc<Notify> {
+        Arc::clone(&self.file.lock().turned.orders)
+    }
+
     pub(crate) fn under(rooms: &impl Rooms) -> Self {
         let file = File {
             under: rooms.number(),
@@ -2179,7 +2659,7 @@ impl Tickets {
             ..File::default()
         };
         Self {
-            file: FileMutex(Mutex::new(file)),
+            file: FileMutex(Mutex::new(file), AtomicBool::default()),
             #[cfg(feature = "follower")]
             asked: asked::AskedTickets::default(),
             #[cfg(feature = "controller")]
@@ -2241,11 +2721,12 @@ impl Tickets {
         rooms: &impl Rooms,
         now: Instant,
     ) -> Admitted {
-        self.admit_with_aged(asked, room, rooms, now).0
+        self.admit_with_aged(asked, room, rooms, now, None).0
     }
 
     /// [`Self::admit`], also returning the removed ticket's booked-turn `(model, aged)` (if any),
     /// ID, and `Paid` record (`Counts::Nothing`) to restore into [`ChargedHere`] on unwind.
+    /// `charge` is that of a request which this ask did not charge, for a ticket filed here.
     #[inline(never)]
     pub(crate) fn admit_with_aged(
         &self,
@@ -2253,6 +2734,37 @@ impl Tickets {
         room: &dyn Room,
         rooms: &impl Rooms,
         now: Instant,
+        charge: Option<TurnCharge>,
+    ) -> (Admitted, Option<TakenTicket>) {
+        if rooms.reads_in_flight() {
+            return self.admit_with_aged_deferred(asked, room, rooms, now, charge);
+        }
+        self.admit_with_aged_inner(asked, room, rooms, now, charge)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn admit_with_aged_deferred(
+        &self,
+        asked: &Asked<'_>,
+        room: &dyn Room,
+        rooms: &impl Rooms,
+        now: Instant,
+        charge: Option<TurnCharge>,
+    ) -> (Admitted, Option<TakenTicket>) {
+        let mut payloads = DeferredPayloads::default();
+        let _load_defer = LoadDefer::enter(&mut payloads);
+        self.admit_with_aged_inner(asked, room, rooms, now, charge)
+    }
+
+    #[inline(never)]
+    fn admit_with_aged_inner(
+        &self,
+        asked: &Asked<'_>,
+        room: &dyn Room,
+        rooms: &impl Rooms,
+        now: Instant,
+        charge: Option<TurnCharge>,
     ) -> (Admitted, Option<TakenTicket>) {
         #[cfg(test)]
         tests::run_at_the_file();
@@ -2297,7 +2809,7 @@ impl Tickets {
                 );
             }
             // Its own at its turn, or a ticket that is not its own.
-            Some((id, plan, ..)) => {
+            Some((id, plan, named, ..)) => {
                 if let Some((ticket, emptied)) = file.leave(id) {
                     // A granted ticket is the request's if model and pools match. The
                     // request had its turn: no admission holds it again, whichever one the
@@ -2315,6 +2827,74 @@ impl Tickets {
                         _ => None,
                     };
                     if let (Some(at), Some(aged)) = (turned_at, booked) {
+                        let check_band = (!aged).then_some(ticket.band);
+                        if named
+                            && !file.closed
+                            && asked.holds
+                            && !room.unstaffed()
+                            && !room.turn_stands(ticket.pools, check_band)
+                        {
+                            let left = ticket.waiter.deadline.saturating_duration_since(now);
+                            let max_wait_micros =
+                                u32::try_from(left.as_micros()).unwrap_or(u32::MAX);
+                            if max_wait_micros != 0 {
+                                let terms = room.terms();
+                                let entries = room.entries();
+                                let (full, band_alone) = if put_back(id) {
+                                    (false, false)
+                                } else {
+                                    let held = locked.held.get(&*ticket.admission);
+                                    let adm = held
+                                        .is_some_and(|h| h.waiting >= u32::from(terms.queue_size));
+                                    let band = !entries.plain()
+                                        && matches!(
+                                            Held::of_entry(held, entries.of_band(ticket.band)),
+                                            OfEntry::Full
+                                        );
+                                    (adm || band, !adm && band)
+                                };
+                                if full {
+                                    let deferred = File::left(
+                                        (self, &mut locked),
+                                        (&ticket, emptied),
+                                        (TicketEnd::Client, now),
+                                        rooms,
+                                        now,
+                                    );
+                                    locked.spare_waiters.keep(ticket.waiter);
+                                    drop(locked);
+                                    self.seek_deferred(deferred, now);
+                                    return (
+                                        Admitted::Full {
+                                            retry_after_secs: terms.hint(asked.seed),
+                                            band_alone,
+                                            returned: true,
+                                        },
+                                        None,
+                                    );
+                                }
+                                let deferred = File::waits_again(
+                                    &mut locked,
+                                    (id, ticket),
+                                    asked,
+                                    room,
+                                    rooms,
+                                    now,
+                                );
+                                drop(locked);
+                                if let Some((seek_id, lent)) = deferred {
+                                    self.seek_deferred_on(seek_id, lent, room, now);
+                                }
+                                return (
+                                    Admitted::Held {
+                                        id,
+                                        max_wait_micros,
+                                        filed: false,
+                                    },
+                                    None,
+                                );
+                            }
+                        }
                         ticket.taken_up(room, now, asked.seed);
                         let booked = Some((ticket.part, ticket.pools));
                         let model = Arc::clone(&ticket.model);
@@ -2385,7 +2965,7 @@ impl Tickets {
                             (Arc::clone(admission), Arc::clone(model))
                         });
                     (on_file, order_on_file) = (None, None);
-                    let lent = (rooms.number(), terms.queue_size);
+                    let lent = (rooms.number(), terms.queue_size, band);
                     let (of_entry, filled, heads) = file.starved_ahead(asked, room, lent, now, own);
                     (full, first) = (filled, heads);
                     of_entry
@@ -2450,19 +3030,31 @@ impl Tickets {
                 };
                 (admission, model)
             });
-            let (under, filed_under, charged_cached, held_tokens, starved) =
+            let (under, filed_under, charged_cached, charged, held_tokens, starved) =
                 paid.take().map_or_else(
                     || {
                         let under = rooms.number();
                         let (gateway, stated) = (asked.gateway, asked.ticket);
-                        let word = found::filed_under(gateway, stated, under, asked.minted_under);
-                        (under, word, 0, asked.held_tokens, false)
+                        let minted = asked.minted_under;
+                        let (under, word, cached, charged) = match charge {
+                            Some((under, cached, true, first)) => (under, minted, cached, first),
+                            Some((under, cached, false, _)) => {
+                                (under, UNCHARGED, cached, Charged::NONE)
+                            }
+                            None => {
+                                let (word, charged) =
+                                    found::filed_under(gateway, stated, under, minted);
+                                (under, word, 0, charged)
+                            }
+                        };
+                        (under, word, cached, charged, asked.held_tokens, false)
                     },
                     |paid| {
                         (
                             paid.under,
                             paid.filed_under,
                             paid.cached,
+                            paid.charged.only(*paid.admission == *asked.admission),
                             paid.held_tokens,
                             paid.starved(),
                         )
@@ -2499,6 +3091,16 @@ impl Tickets {
                 terms,
                 taken: AtomicBool::new(false),
             });
+            let seek = if entries.puts_out()
+                && (back
+                    || put_back(id)
+                    || asked.ticket.is_some()
+                    || entries.right_of(asked.band).is_none())
+            {
+                Seek::Ineligible
+            } else {
+                Seek::Idle
+            };
             file.tickets.insert(
                 id,
                 Ticket {
@@ -2511,13 +3113,15 @@ impl Tickets {
                     gateway: asked.gateway,
                     stands: Stands::Waiting,
                     issued: now,
+                    ordered: now,
                     under,
                     filed_under,
                     counts: Counts::End,
                     starved,
-                    seek: Seek::Idle,
+                    seek,
                     held_tokens,
                     charged_cached,
+                    charged,
                     waiter,
                 },
             );
@@ -2628,7 +3232,7 @@ impl Tickets {
             .lock()
             .seeks(id, (listed, looks), room.entries(), now);
         if let Some((lent, seeker)) = seeker {
-            self.seek_with(id, lent, room, seeker, now);
+            self.seek_with(id, lent, room, seeker, now, false);
         }
     }
 
@@ -2652,10 +3256,11 @@ impl Tickets {
         room: &dyn Room,
         mut seeker: (Part, u8, i32),
         now: Instant,
+        scan_open: bool,
     ) {
         loop {
             let (part, pools, band) = seeker;
-            match room.put_out_checked(part, pools, band) {
+            let notify_upkeep = match room.put_out_checked(part, pools, band, scan_open) {
                 PutOut::Evicted(_) => {
                     #[cfg(feature = "controller")]
                     if let Some((gateway, lease)) = put_out::take_named() {
@@ -2666,39 +3271,52 @@ impl Tickets {
                     return;
                 }
                 PutOut::None => return,
-                PutOut::Deferred => {
-                    #[cfg(test)]
-                    tests::run_at_the_seek_deferred();
-                    let mut file = self.file.lock();
-                    if !file.defer_seek(id) {
-                        return;
-                    }
-                    if room.unbooking_closed() {
-                        return;
-                    }
-                    let Some(next) = file.claim_deferred_seek(id, lent, room, now) else {
-                        return;
-                    };
-                    seeker = next;
-                }
+                PutOut::OffPath => true,
+                PutOut::Deferred => false,
+            };
+            #[cfg(test)]
+            tests::run_at_the_seek_deferred();
+            let mut locked = self.file.lock();
+            let file = &mut *locked;
+            if file.under != lent {
+                return;
             }
+            let Some(ticket) = file.tickets.get_mut(&id) else {
+                return;
+            };
+            if ticket.stands != Stands::Waiting || ticket.seek != Seek::Claimed {
+                return;
+            }
+            ticket.seek = Seek::Deferred;
+            if notify_upkeep {
+                file.turned.defer_ticket(ticket);
+                return;
+            }
+            let Some(next) = file.claim_deferred_seek(id, lent, room, now) else {
+                return;
+            };
+            seeker = next;
+        }
+    }
+
+    fn seek_deferred_on(&self, id: u64, lent: u64, room: &dyn Room, now: Instant) {
+        let seeker = self.file.lock().claim_deferred_seek(id, lent, room, now);
+        if let Some(seeker) = seeker {
+            self.seek_with(id, lent, room, seeker, now, false);
         }
     }
 
     pub(super) fn seek_deferred<R: Room>(&self, deferred: Option<DeferredSeek<R>>, now: Instant) {
         if let Some(DeferredSeek(id, lent, room)) = deferred {
-            let seeker = self.file.lock().claim_deferred_seek(id, lent, &room, now);
-            if let Some(seeker) = seeker {
-                self.seek_with(id, lent, &room, seeker, now);
-            }
+            self.seek_deferred_on(id, lent, &room, now);
         }
     }
 
-    fn seek_all<R: Room>(&self, deferred: Vec<DeferredSeek<R>>, now: Instant) {
+    fn seek_all<R: Room>(&self, deferred: Vec<DeferredSeek<R>>, now: Instant, scan_open: bool) {
         for DeferredSeek(id, lent, room) in deferred {
             let seeker = self.file.lock().claim_deferred_seek(id, lent, &room, now);
             if let Some(seeker) = seeker {
-                self.seek_with(id, lent, &room, seeker, now);
+                self.seek_with(id, lent, &room, seeker, now, scan_open);
             }
         }
     }
@@ -2722,12 +3340,17 @@ impl Tickets {
             room,
             left: Cell::new(true),
         };
-        let ages = room.hold().entries.ages();
-        file.wake(room.name(), model, &handed, ages, rooms.number(), now);
+        let prev = file.head_of(room.name(), model);
+        let passes = room.hold().entries.passes();
+        file.wake(room.name(), model, &handed, passes, rooms.number(), now);
+        let taken = !handed.left.get();
+        if taken {
+            file.arm_promoted_for(room.name(), model, prev, rooms.number());
+        }
         let deferred = file
             .deferred_for(room.name(), model, &lent, rooms.number(), now)
             .map(|id| DeferredSeek(id, rooms.number(), lent));
-        (!handed.left.get(), deferred, file.into_wakes())
+        (taken, deferred, file.into_wakes())
     }
 
     #[cold]
@@ -2792,7 +3415,10 @@ impl Tickets {
             let Some(ticket) = file.tickets.get_mut(&id) else {
                 return;
             };
-            ticket.under = charged_under;
+            (ticket.under, ticket.charged) = (charged_under, Charged::NONE);
+            if charged_under == UNCHARGED {
+                ticket.filed_under = UNCHARGED;
+            }
             if in_force < file.under {
                 return;
             }
@@ -2828,8 +3454,8 @@ impl Tickets {
                     let deferred = booked.and_then(|(room, part, pools)| {
                         release_left((&mut locked, rooms), &room, (part, pools), (true, None));
                         let file = &mut *locked;
-                        let ages = room.entries().ages();
-                        file.wake(admission, back.model, &room, ages, in_force, now);
+                        let passes = room.entries().passes();
+                        file.wake(admission, back.model, &room, passes, in_force, now);
                         file.deferred_for(admission, back.model, &room, in_force, now)
                             .map(|id| DeferredSeek(id, in_force, room))
                     });
@@ -2844,11 +3470,15 @@ impl Tickets {
                         }
                     }
                     let file = &mut *locked;
-                    File::hand_owed_of(lent, |handed, ages| {
-                        file.wake(admission, back.model, handed, ages, in_force, now);
+                    File::hand_owed_of(lent, |handed, passes| {
+                        let prev = file.head_of(admission, back.model);
+                        file.wake(admission, back.model, handed, passes, in_force, now);
+                        if !handed.left.get() {
+                            file.arm_promoted_for(admission, back.model, prev, in_force);
+                        }
                     });
-                    let ages = lent.hold().entries.ages();
-                    file.wake(admission, back.model, lent, ages, in_force, now);
+                    let passes = lent.hold().entries.passes();
+                    file.wake(admission, back.model, lent, passes, in_force, now);
                     let deferred_lent = file
                         .deferred_for(admission, back.model, lent, in_force, now)
                         .map(|id| DeferredSeek(id, in_force, lent));
@@ -2885,8 +3515,9 @@ impl Tickets {
                 }
                 fence(Ordering::Acquire);
                 match ticket.stands {
-                    Stands::Waiting => true,
-                    Stands::Turned(..) => !ticket.waiter.taken.load(Ordering::Acquire),
+                    Stands::Waiting | Stands::Turned(..) => {
+                        !ticket.waiter.taken.load(Ordering::Acquire)
+                    }
                     Stands::Closed => false,
                 }
             };
@@ -2962,29 +3593,61 @@ impl Tickets {
         self.turned_under(id, model, pools).is_some()
     }
 
-    /// The number of the spec that charged the request. After a spec change the end only charges
-    /// use beyond the request's size and gives nothing back: a limit may have started to count
-    /// tokens since the charge.
+    /// The number of the spec that charged the request. After a spec change the end gives back only
+    /// by the ticket's record of that charge: a limit may have started to count tokens since.
     pub(crate) fn turned_under(&self, id: u64, model: &str, pools: u8) -> Option<u64> {
-        self.turned_charged(id, model, pools)
-            .map(|(under, _)| under)
+        self.turned_charged(id, "", model, pools)
+            .map(|(under, ..)| under)
     }
 
-    pub(crate) fn turned_charged(&self, id: u64, model: &str, pools: u8) -> Option<(u64, u32)> {
+    pub(crate) fn turned_charged(
+        &self,
+        id: u64,
+        admission: &str,
+        model: &str,
+        pools: u8,
+    ) -> Option<TurnCharge> {
         let file = self.file.lock();
         let Some(ticket) = file.tickets.get(&id) else {
-            return file.charged_here.turned_charged(id, model, pools);
+            return file
+                .charged_here
+                .turned_charged(id, admission, model, pools);
         };
         let own = matches!(ticket.stands, Stands::Turned(..))
             && *ticket.model == *model
             && ticket.pools == pools;
-        own.then_some((ticket.under, ticket.charged_cached))
+        let charged = ticket.filed_under != UNCHARGED;
+        let first = ticket.charged.only(*ticket.admission == *admission);
+        own.then_some((ticket.under, ticket.charged_cached, charged, first))
+    }
+
+    /// Leaves the charge of a held request with its ticket. The first one stays whole for a turn
+    /// behind a pushed spec, unless it or a later ask's has a cached part: that part stands alone.
+    /// A word made again charged nothing, so the ticket keeps what it has.
+    #[cold]
+    pub(crate) fn charged(&self, id: u64, word: Charged) {
+        if !word.is_first() {
+            return;
+        }
+        let cached = word.cached();
+        if cached != 0 {
+            self.charged_cached(id, cached);
+        } else if !put_back(id) {
+            let mut file = self.file.lock();
+            let ticket = file.tickets.get_mut(&id);
+            if let Some(ticket) = ticket.filter(|t| t.charged_cached == 0 && !t.charged.any()) {
+                ticket.charged = word;
+            }
+        }
     }
 
     pub(crate) fn charged_cached(&self, id: u64, cached: u32) {
         let mut file = self.file.lock();
         if let Some(ticket) = file.tickets.get_mut(&id) {
             ticket.charged_cached = cached;
+            if cached != 0 {
+                ticket.charged = Charged::NONE;
+            }
         }
     }
 
@@ -3015,7 +3678,7 @@ impl Tickets {
         admission: &str,
         model: &str,
         pools: u8,
-    ) -> Option<(u64, u64)> {
+    ) -> Option<(u64, u64, Charged)> {
         let file = self.file.lock();
         let Some(ticket) = file.tickets.get(&id) else {
             let own = file
@@ -3030,8 +3693,9 @@ impl Tickets {
             Stands::Waiting => *ticket.admission == *admission,
             Stands::Closed => false,
         };
-        let own = (ticket.gateway == gateway && plan && stands)
-            .then_some((ticket.under, ticket.filed_under));
+        let first = ticket.charged.only(*ticket.admission == *admission);
+        let owns = ticket.gateway == gateway && plan && stands;
+        let own = owns.then_some((ticket.under, ticket.filed_under, first));
         found::keep(gateway, id, own);
         own
     }
@@ -3138,7 +3802,7 @@ impl Tickets {
             file.charged_here.release_all(gateway, rooms, now);
             File::leave_as_given_up((self, &mut file), (gone, Some(gateway)), rooms, now)
         };
-        self.seek_all(deferred, now);
+        self.seek_all(deferred, now, true);
         true
     }
 
@@ -3164,7 +3828,7 @@ impl Tickets {
             file.charged_here.release_all(gateway, rooms, now);
             File::leave_as_given_up((self, &mut file), (gone, None), rooms, now)
         };
-        self.seek_all(deferred, now);
+        self.seek_all(deferred, now, true);
         true
     }
 
@@ -3250,12 +3914,13 @@ impl Tickets {
                 ended += 1;
             }
         }
-        file.each_order(rooms, |_, _, _, room| {
+        file.each_order((rooms, None), |_, _, _, room| {
             if let Some(room) = room {
                 room.waits(false);
             }
         });
         file.held.clear();
+        let _ = file.turned.take_deferred();
         file.shrink_empty_held();
         file.spare_held.clear();
         first.then_some(ended)
@@ -3271,7 +3936,7 @@ impl Tickets {
     /// still queues its stated band for its model; the new load limits then decide its turn.
     /// If the spec gives the band another queue, a waiting ticket is refiled there by its
     /// arrival ([`Order::refiled`]). The new load limits count no worker until a request asks
-    /// for the model's list, so one such ticket per pass gets its turn with nothing booked, and
+    /// for the model's list, so one such ticket per upkeep gets its turn with nothing booked, and
     /// its request asks for the list ([`Room::unlisted`]). Any other waiting ticket gets its
     /// turn at once, with nothing booked: the new spec decides its request without holding it.
     /// A turn booked under the old spec keeps naming the old room, so its booking is never
@@ -3346,31 +4011,36 @@ impl Tickets {
         }
         file.charged_here.applied(rooms, now);
         file.sized_again(rooms);
-        let _ = File::wake_all(locked, rooms, now, true);
+        let _ = File::wake_all(locked, rooms, now, WakeOrders::All);
         let file = &mut **locked;
         file.shrink_empty_held();
         file.spare_held.clear();
     }
 
     pub(crate) fn reported(&self, rooms: &impl Rooms, now: Instant) {
-        self.wake_orders(rooms, now, true);
+        self.wake_orders(rooms, now, WakeOrders::Reported);
     }
 
     pub(crate) fn woken(&self, rooms: &impl Rooms, now: Instant) {
-        self.wake_orders(rooms, now, false);
+        self.wake_orders(rooms, now, WakeOrders::Woken);
     }
 
-    fn wake_orders(&self, rooms: &impl Rooms, now: Instant, refresh: bool) {
+    pub(crate) fn wake_deferred_orders(&self, rooms: &impl Rooms, now: Instant) {
+        self.wake_orders(rooms, now, WakeOrders::Deferred);
+    }
+
+    fn wake_orders(&self, rooms: &impl Rooms, now: Instant, wake: WakeOrders) {
         #[cfg(test)]
         tests::run_at_the_file();
         let deferred = {
             let mut file = self.file.lock();
             if file.tickets.is_empty() {
+                let _ = file.turned.take_deferred();
                 return;
             }
-            File::wake_all(&mut file, rooms, now, refresh)
+            File::wake_all(&mut file, rooms, now, wake)
         };
-        self.seek_all(deferred, now);
+        self.seek_all(deferred, now, wake.off_path());
     }
 
     /// Wakes only `room`'s order for `model` when `rooms` is still the spec in force.
@@ -3400,8 +4070,8 @@ impl Tickets {
                 room.waits(false);
                 return;
             }
-            let ages = room.entries().ages();
-            file.wake(admission, model, &**room, ages, under, at);
+            let passes = room.entries().passes();
+            file.wake(admission, model, &**room, passes, under, at);
             file.deferred_for(admission, model, &**room, under, at)
                 .map(|id| DeferredSeek(id, under, Arc::clone(room)))
         };
@@ -3439,7 +4109,7 @@ impl Tickets {
                 ((end, ticket.waiter.deadline), ticket)
             });
             let mut deferred = drain_left((self, &mut file), gone, (rooms, now));
-            for seek in File::wake_all(&mut file, rooms, now, true) {
+            for seek in File::wake_all(&mut file, rooms, now, WakeOrders::All) {
                 if !deferred
                     .iter()
                     .any(|DeferredSeek(d_id, _, _)| *d_id == seek.0)
@@ -3454,7 +4124,7 @@ impl Tickets {
             }
             deferred
         };
-        self.seek_all(deferred, now);
+        self.seek_all(deferred, now, true);
     }
 
     pub(crate) fn waiting(&self) -> Vec<(Arc<str>, u32)> {
@@ -3604,6 +4274,13 @@ impl Rooms for InForce {
         }
     }
 
+    fn reads_in_flight(&self) -> bool {
+        self.spec
+            .engine()
+            .admitted()
+            .is_some_and(|admitted| admitted.reads_in_flight())
+    }
+
     fn number(&self) -> u64 {
         // A request that names its profile is decided under a spec of its own number,
         // held beside the one in force: the file reads both as that one.
@@ -3750,6 +4427,7 @@ impl InProcess {
     pub(crate) fn lead_taken(&self, led: u64) {
         let now = Instant::now();
         until_taken(|| self.tickets.lead_taken(&*self.in_force(), led, now));
+        self.affinity.keep(&[]);
     }
 
     /// Drops held tickets on leadership loss while keeping charges and blocking late

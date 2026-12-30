@@ -448,14 +448,16 @@ impl Reader {
             Some(name) => Declared::shared(tools).forcing(name.clone()),
             None => Declared::shared(tools),
         };
-        let engine = Engine::shared(Arc::clone(&assignment.format), declared);
+        let mut engine = Engine::shared(Arc::clone(&assignment.format), declared);
+        if assignment.json_answer {
+            engine = engine.reads_json_answer();
+        }
+        if assignment.past_the_end {
+            engine = engine.past_the_end();
+        }
         let mut reader = Self {
             table: assignment.table(),
-            engine: if assignment.json_answer {
-                engine.reads_json_answer()
-            } else {
-                engine
-            },
+            engine,
             tally: Tally::new(assignment.past_the_end),
             last_token: None,
             read: 0,

@@ -187,7 +187,7 @@ fn refused_ahead(document: &PolicySpec, first: SingleFirst) {
 fn a_pair_over_a_budget_in_enforce_is_shed_ahead_of_its_two_sides() {
     let limits = json!([
         { "by": "admission", "requests_per_minute": 2, "mode": "enforce" },
-        { "by": "tenant", "tokens_per_minute": 3, "mode": "enforce" },
+        { "by": "tenant", "tokens_per_minute": 8, "mode": "enforce" },
     ]);
     let presets = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
     let engine = hosted(&limiting(presets, 1, limits));
@@ -195,7 +195,7 @@ fn a_pair_over_a_budget_in_enforce_is_shed_ahead_of_its_two_sides() {
     let decodes = side("decode", WorkerType::Decode, 2);
     let published = [&prefills, &decodes].map(|list| PublishedList::new(Arc::clone(list)));
     let classes = PartnerClasses::number(2, [&[0_u32, 1][..], &[0, 1][..]]);
-    let place = |tenant: Option<&'static str>, attempt: u8| {
+    let place_sized = |tenant: Option<&'static str>, attempt: u8, body_tokens: u32| {
         let lists = PairLists {
             prefill: published[0].lent(),
             decode: published[1].lent(),
@@ -208,15 +208,17 @@ fn a_pair_over_a_budget_in_enforce_is_shed_ahead_of_its_two_sides() {
             decode_stalled: &[],
             decode_held: &[],
         };
-        let request = asked(tenant, attempt, WorkerLists::Pair(lists));
+        let mut request = asked(tenant, attempt, WorkerLists::Pair(lists));
+        request.body_tokens = body_tokens;
         engine.place(&request).map(drop)
     };
+    let place = |tenant, attempt| place_sized(tenant, attempt, 4);
     assert_eq!(place(None, 0), Ok(()));
     assert_eq!(place(None, 0), Ok(()));
     assert_eq!(
         limits_of(engine),
         [([2, 0, 0, 0, 0], 1), ([0, 0, 0, 2, 0], 0)],
-        "one charge a pair, and no tenant to count it under"
+        "one charge a pair, counted on the shared no-tenant fallback budget"
     );
     let Err(Unplaced::Shed {
         reason,
@@ -235,16 +237,16 @@ fn a_pair_over_a_budget_in_enforce_is_shed_ahead_of_its_two_sides() {
         (1..=30).contains(&retry_after_secs),
         "{retry_after_secs} seconds"
     );
-    assert_eq!(place(Some("a"), 0), Err(shed(0)));
+    assert_eq!(place_sized(Some("a"), 0, 9), Err(shed(0)));
     assert_eq!(
         limits_of(engine),
-        [([2, 2, 0, 0, 0], 1), ([0, 1, 0, 2, 0], 0)],
+        [([2, 2, 0, 0, 0], 1), ([0, 2, 0, 2, 0], 0)],
         "refused pairs charge nothing, and a refused tenant keeps no counter"
     );
     assert_eq!(place(Some("a"), 1), Ok(()));
     assert_eq!(
         limits_of(engine),
-        [([2, 2, 0, 0, 0], 1), ([0, 1, 0, 2, 0], 0)]
+        [([2, 2, 0, 0, 0], 1), ([0, 2, 0, 2, 0], 0)]
     );
 }
 

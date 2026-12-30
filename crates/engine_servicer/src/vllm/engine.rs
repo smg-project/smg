@@ -57,6 +57,10 @@ pub(super) async fn connect_engine(state: Arc<State>, inputs: ConnectInputs) {
             // (`info::log_engine_stats`): keep the samples from the first
             // batch on.
             client.keep_kv_transfer();
+            // Only a metrics scrape takes them (`Shared::take_cache_hits`).
+            if state.shared.metrics.enabled() {
+                client.keep_cache_hits();
+            }
             // Over `tcp://` (multi-node DP), each node reports its own per-rank publisher address
             // and topic at handshake, so the relay is installed here. On same-host `ipc://`, the
             // boot relay (rank `r` on `base_port + r`) stays unless it misses a managed rank.

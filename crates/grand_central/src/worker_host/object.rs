@@ -7,7 +7,7 @@ use smg_worker::{
         ConnectionMode, HealthCheckConfig, OverloadUpdate, WorkerSpec,
         WorkerStatus as ObjectStatus, WorkerType,
     },
-    workflow::build_model_card,
+    workflow::{build_model_card, build_model_card_quiet, MAX_SYNTHETIC_CLASS_LABELS},
 };
 
 use crate::{
@@ -21,11 +21,15 @@ pub(super) const KV_ENGINE_ID_LABEL: &str = "kv_engine_id";
 
 /// Start at the row's status without host aliases, credentials or an engine connector.
 pub fn object(row: &WorkerRow) -> Arc<dyn Worker> {
-    Arc::new(builder(row, &HashMap::new()).build())
+    Arc::new(builder(row, &HashMap::new(), true).build())
 }
 
 /// Destructure exhaustively so every new row fact requires a mapping decision.
-pub(super) fn builder(row: &WorkerRow, aliases: &HashMap<String, String>) -> BasicWorkerBuilder {
+pub(super) fn builder(
+    row: &WorkerRow,
+    aliases: &HashMap<String, String>,
+    warn_labels: bool,
+) -> BasicWorkerBuilder {
     let WorkerFacts {
         key,
         engine: _,
@@ -84,7 +88,14 @@ pub(super) fn builder(row: &WorkerRow, aliases: &HashMap<String, String>) -> Bas
         let labels = card_labels(&spec.labels, models.len());
         models
             .iter()
-            .map(|model| build_model_card(model, &spec, &labels, aliases))
+            .enumerate()
+            .map(|(index, model)| {
+                if warn_labels && index == 0 {
+                    build_model_card(model, &spec, &labels, aliases)
+                } else {
+                    build_model_card_quiet(model, &spec, &labels, aliases)
+                }
+            })
             .collect::<Vec<_>>()
     };
     spec.models = cards.into();
@@ -109,10 +120,10 @@ pub(super) fn builder(row: &WorkerRow, aliases: &HashMap<String, String>) -> Bas
         .status(status(row.status))
 }
 
-const CLASS_LABELS_A_ROW: u64 = 4_096;
+const CLASS_LABELS_A_ROW: u64 = MAX_SYNTHETIC_CLASS_LABELS as u64;
 
-/// Without nonempty `id2label_json` the worker conversion expands `num_labels` entries per card
-/// unbounded, so omit invalid or excessive counts from card construction alone.
+/// Without valid `id2label_json` the worker conversion caps one card at `MAX_SYNTHETIC_CLASS_LABELS`;
+/// enforce the shared budget across all cards in a row by omitting invalid or excessive counts.
 fn card_labels(labels: &HashMap<String, String>, cards: usize) -> Cow<'_, HashMap<String, String>> {
     let Some(count) = labels.get("num_labels") else {
         return Cow::Borrowed(labels);
@@ -129,9 +140,13 @@ fn card_labels(labels: &HashMap<String, String>, cards: usize) -> Cow<'_, HashMa
     Cow::Owned(held)
 }
 
-pub(super) fn unchecked(row: &WorkerRow, aliases: &HashMap<String, String>) -> BasicWorkerBuilder {
+pub(super) fn unchecked(
+    row: &WorkerRow,
+    aliases: &HashMap<String, String>,
+    warn_labels: bool,
+) -> BasicWorkerBuilder {
     let facts = &row.facts;
-    builder(row, aliases).health_config(HealthCheckConfig {
+    builder(row, aliases, warn_labels).health_config(HealthCheckConfig {
         disable_health_check: true,
         ..checks(&facts.health, facts.drain_settle_secs)
     })

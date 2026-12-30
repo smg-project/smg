@@ -52,16 +52,9 @@ use crate::{
 
 const MODEL: &str = "m";
 const WORKER_URL: &str = "grpc://127.0.0.1:41001";
-const RECONNECT_FLOOR: Duration = Duration::from_millis(100);
+const RECONNECT_INITIAL_STEP: Duration = Duration::from_millis(100);
+const RECONNECT_FLOOR: Duration = Duration::from_millis(50);
 const RECONNECT_CAP: Duration = Duration::from_secs(5);
-const EXPECTED_DOUBLING_GAPS: [Duration; 6] = [
-    Duration::from_millis(100),
-    Duration::from_millis(200),
-    Duration::from_millis(400),
-    Duration::from_millis(800),
-    Duration::from_millis(1_600),
-    Duration::from_millis(3_200),
-];
 const WAIT_BOUND: Duration = Duration::from_secs(120);
 
 type BatchTx = mpsc::UnboundedSender<Result<KvEventBatch, Status>>;
@@ -80,6 +73,7 @@ enum EngineResponse {
 
 struct PendingSubscribe {
     start_seq: u64,
+    publisher_incarnation: u64,
     reply: oneshot::Sender<EngineResponse>,
 }
 
@@ -154,12 +148,13 @@ impl ServerStreamingService<SubscribeKvEventsRequest> for Answer {
     fn call(&mut self, request: Request<SubscribeKvEventsRequest>) -> Self::Future {
         let engine = self.0.clone();
         Box::pin(async move {
-            let start_seq = request.into_inner().start_sequence_number;
+            let req = request.into_inner();
             let (reply_tx, reply_rx) = oneshot::channel();
             if engine
                 .subscribes
                 .send(PendingSubscribe {
-                    start_seq,
+                    start_seq: req.start_sequence_number,
+                    publisher_incarnation: req.publisher_incarnation,
                     reply: reply_tx,
                 })
                 .is_err()
@@ -214,8 +209,17 @@ impl EngineConnection for FakeEngine {
     }
 
     async fn subscribe_kv_events(&self, start_seq: u64) -> Result<Streaming<KvEventBatch>, Status> {
+        self.subscribe_kv_events_at(start_seq, 0).await
+    }
+
+    async fn subscribe_kv_events_at(
+        &self,
+        start_seq: u64,
+        publisher_incarnation: u64,
+    ) -> Result<Streaming<KvEventBatch>, Status> {
         self.subscribe(SubscribeKvEventsRequest {
             start_sequence_number: start_seq,
+            publisher_incarnation,
             ..Default::default()
         })
         .await
@@ -246,6 +250,7 @@ impl EngineConnector for FakeEngine {
 }
 
 struct PartitionBed {
+    store: MemoryStore,
     tables: Arc<KvTables>,
     objects: Arc<Objects<Members>>,
     indexes: EventIndexes<Members>,
@@ -291,6 +296,7 @@ impl PartitionBed {
         Some((
             feed,
             Self {
+                store,
                 tables,
                 objects,
                 indexes,
@@ -305,6 +311,22 @@ impl PartitionBed {
             .await
             .map_err(|_| "collector did not subscribe within virtual wait bound")?
             .ok_or("subscribe channel closed unexpectedly")
+    }
+
+    fn move_row(&self, url: &str) {
+        let mut cut = self.objects.checkpoint(&self.store);
+        for row in cut.rows.iter_mut().filter(|row| row.id == self.row) {
+            url.clone_into(&mut row.facts.key);
+            url.clone_into(&mut row.facts.engine);
+        }
+        assert!(self.objects.watch_from(&self.store, cut));
+    }
+
+    async fn tell(&self, feed: &KvFeed<Members>, url: &str) -> Option<()> {
+        let registry = self.objects.registry();
+        let (id, worker) = (registry.get_id_by_url(url)?, registry.get_by_url(url)?);
+        feed.tell(&id, &worker).await;
+        Some(())
     }
 
     async fn wait_applied(&self, expected_seq: u64) {
@@ -440,6 +462,23 @@ fn backoff_gaps(partition_start: Instant, calls: &[SubscribeCall]) -> Vec<Durati
         .collect()
 }
 
+fn assert_jittered_backoff(gaps: &[Duration], min_attempts: usize, max_attempts: usize) {
+    assert!(
+        (min_attempts..=max_attempts).contains(&gaps.len()),
+        "expected {min_attempts}..={max_attempts} reconnect attempts, got {}: {gaps:?}",
+        gaps.len()
+    );
+    let mut step = RECONNECT_INITIAL_STEP;
+    for (index, &gap) in gaps.iter().enumerate() {
+        let floor = step / 2;
+        assert!(
+            gap >= floor && gap <= step,
+            "reconnect gap {index} ({gap:?}) outside [{floor:?}, {step:?}]: {gaps:?}"
+        );
+        step = step.saturating_mul(2).min(RECONNECT_CAP);
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn five_second_partition_recovers_replayed_blocks_without_phantoms_or_degradation() {
     let recorder = PrometheusBuilder::new().build_recorder();
@@ -496,7 +535,7 @@ async fn five_second_partition_recovers_replayed_blocks_without_phantoms_or_degr
             let now = Instant::now();
             assert!(
                 now.duration_since(prev) >= RECONNECT_FLOOR,
-                "reconnect attempt violated 100ms backoff floor: {:?}",
+                "reconnect attempt violated 50ms backoff floor: {:?}",
                 now.duration_since(prev)
             );
             prev = now;
@@ -513,7 +552,7 @@ async fn five_second_partition_recovers_replayed_blocks_without_phantoms_or_degr
 
         assert!(reconnects.iter().all(|call| call.start_seq == 3));
         let gaps = backoff_gaps(partition_start, &reconnects);
-        assert_eq!(gaps, EXPECTED_DOUBLING_GAPS);
+        assert_jittered_backoff(&gaps, 6, 7);
 
         send_and_mirror(
             &tx2,
@@ -620,7 +659,7 @@ async fn sixty_second_partition_resyncs_expired_cursor_from_degraded_partial_to_
             let now = Instant::now();
             assert!(
                 now.duration_since(prev) >= RECONNECT_FLOOR,
-                "partition reconnect violated 100ms backoff floor: {:?}",
+                "partition reconnect violated 50ms backoff floor: {:?}",
                 now.duration_since(prev)
             );
             prev = now;
@@ -645,9 +684,7 @@ async fn sixty_second_partition_resyncs_expired_cursor_from_degraded_partial_to_
         );
         assert!(partition_attempts.iter().all(|call| call.start_seq == 3));
         let gaps = backoff_gaps(partition_start, &partition_attempts);
-        let mut expected_gaps = EXPECTED_DOUBLING_GAPS.to_vec();
-        expected_gaps.extend([RECONNECT_CAP; 11]);
-        assert_eq!(gaps, expected_gaps);
+        assert_jittered_backoff(&gaps, 17, 29);
 
         // OutOfRange resync clears pre-partition blocks synchronously before the zero-cursor stream opens.
         reference.apply_cleared(0);
@@ -842,4 +879,196 @@ async fn sixty_second_partition_resyncs_expired_cursor_from_degraded_partial_to_
     };
 
     tokio::join!(biased; feed.run(stopped), driver);
+}
+
+#[tokio::test(start_paused = true)]
+async fn publisher_incarnation_resumes_on_match_and_clears_old_life_on_restart() {
+    let (feed, mut bed) = PartitionBed::new().expect("partition bed");
+    let (stop, stopped) = watch::channel(false);
+
+    let driver = async {
+        // Life 1 (incarnation 101): store blocks 1..=3 across seq 1..=3.
+        let sub1 = bed.next_subscribe().await.expect("initial subscribe");
+        assert_eq!((sub1.start_seq, sub1.publisher_incarnation), (0, 0));
+        let tx1 = sub1.open_stream();
+        for seq in 1..=3_u64 {
+            tx1.send(Ok(KvEventBatch {
+                publisher_incarnation: 101,
+                ..live_batch(
+                    seq,
+                    vec![stored_event(None, vec![kv_block(seq as i64, seq as u32)])],
+                )
+            }))
+            .expect("send life 1 batch");
+        }
+        bed.wait_applied(3).await;
+        assert_eq!(bed.tables.indexed_blocks(bed.row, 0), 3);
+
+        // Drop stream without restart: reconnect echoes (3, 101) and resumes incrementally at 4.
+        tx1.send(Err(Status::unavailable("blip"))).expect("drop");
+        drop(tx1);
+        tokio::time::advance(RECONNECT_CAP).await;
+
+        let sub2 = bed.next_subscribe().await.expect("same-life reconnect");
+        assert_eq!((sub2.start_seq, sub2.publisher_incarnation), (3, 101));
+        let tx2 = sub2.open_stream();
+        tx2.send(Ok(KvEventBatch {
+            publisher_incarnation: 101,
+            ..live_batch(4, vec![stored_event(None, vec![kv_block(4, 4)])])
+        }))
+        .expect("send resumed batch 4");
+        bed.wait_applied(4).await;
+        assert_eq!(bed.tables.indexed_blocks(bed.row, 0), 4);
+        assert_eq!(bed.tables.resyncs(ResyncReason::OutOfRange), 0);
+        assert_eq!(bed.tables.resyncs(ResyncReason::PublisherRestart), 0);
+
+        // In-place restart (incarnation 202, already past cursor 4): server rejects (4, 101)
+        // with OUT_OF_RANGE, collector clears all old-life blocks and resubscribes from (0, 0).
+        tx2.send(Err(Status::unavailable("restarted in place")))
+            .expect("drop for restart");
+        drop(tx2);
+        tokio::time::advance(RECONNECT_CAP).await;
+
+        let sub3 = bed.next_subscribe().await.expect("post-restart reconnect");
+        assert_eq!((sub3.start_seq, sub3.publisher_incarnation), (4, 101));
+        sub3.refuse(Status::out_of_range("publisher incarnation mismatch"));
+
+        let sub4 = bed.next_subscribe().await.expect("resubscribe from zero");
+        assert_eq!((sub4.start_seq, sub4.publisher_incarnation), (0, 0));
+        assert_eq!(
+            bed.tables.indexed_blocks(bed.row, 0),
+            0,
+            "old-life blocks cleared before new-life snapshot arrives"
+        );
+        let tx4 = sub4.open_stream();
+        tx4.send(Ok(KvEventBatch {
+            publisher_incarnation: 202,
+            ..snapshot_batch(
+                10,
+                KvSnapshotChunk {
+                    index: 0,
+                    count: 1,
+                    blocks: 1,
+                    unknown_before: 0,
+                },
+                vec![stored_event(None, vec![kv_block(200, 200)])],
+            )
+        }))
+        .expect("send life 2 snapshot");
+        bed.wait_applied(10).await;
+        assert_eq!(bed.tables.indexed_blocks(bed.row, 0), 1);
+        for old in 1..=4_u32 {
+            assert_eq!(bed.routing_depth(&[content_hash(old).0]), 0);
+        }
+        assert_eq!(bed.routing_depth(&[content_hash(200).0]), 1);
+
+        // Even if a server sends a contiguous batch of a third incarnation (303) without rejecting
+        // first, RankCursor clears old blocks on incarnation mismatch.
+        tx4.send(Ok(KvEventBatch {
+            publisher_incarnation: 303,
+            ..live_batch(11, vec![stored_event(None, vec![kv_block(300, 300)])])
+        }))
+        .expect("send life 3 batch");
+        bed.wait_applied(11).await;
+        assert_eq!(bed.tables.indexed_blocks(bed.row, 0), 1);
+        assert_eq!(bed.routing_depth(&[content_hash(200).0]), 0);
+        assert_eq!(bed.routing_depth(&[content_hash(300).0]), 1);
+        assert_eq!(bed.tables.resyncs(ResyncReason::PublisherRestart), 1);
+        assert_eq!(
+            bed.tables.cursor(bed.row, 0),
+            Some(KvCursor {
+                applied: 11,
+                publisher_incarnation: 303,
+                replay_pending: false,
+                degraded: false,
+            })
+        );
+
+        stop.send_replace(true);
+        drop(tx4);
+    };
+
+    tokio::join!(biased; feed.run(stopped), driver);
+}
+
+const MOVED_URL: &str = "grpc://127.0.0.1:41002";
+
+#[tokio::test(start_paused = true)]
+async fn an_engine_that_moves_inside_a_snapshot_is_asked_for_a_whole_one() {
+    let (feed, mut bed) = PartitionBed::new().expect("partition bed");
+    let sent = |index: u32| {
+        let chunk = KvSnapshotChunk {
+            index,
+            count: 2,
+            blocks: 2,
+            unknown_before: 0,
+        };
+        let stored = stored_event(None, vec![kv_block(i64::from(index) + 1, index + 1)]);
+        Ok(snapshot_batch(9 + u64::from(index), chunk, vec![stored]))
+    };
+
+    bed.tell(&feed, WORKER_URL).await.expect("the worker");
+    let first = bed.next_subscribe().await.expect("the first stream");
+    let old = first.open_stream();
+    old.send(sent(0)).expect("send");
+    bed.wait_applied(9).await;
+
+    // The move empties the row; the old stream's last chunk is the first batch it gets.
+    bed.move_row(MOVED_URL);
+    old.send(sent(1)).expect("send");
+    bed.wait_applied(10).await;
+    bed.assert_lane_state(10, 1, false);
+
+    bed.tell(&feed, MOVED_URL).await.expect("the moved worker");
+    let second = bed.next_subscribe().await.expect("the second stream");
+    assert_eq!((second.start_seq, second.publisher_incarnation), (0, 0));
+    let new = second.open_stream();
+    new.send(sent(0)).expect("send");
+    new.send(sent(1)).expect("send");
+    bed.wait_applied(10).await;
+    bed.assert_lane_state(10, 2, false);
+    feed.collector().stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_engine_that_moved_keeps_its_new_streams_blocks_when_its_old_stream_fails() {
+    let (feed, mut bed) = PartitionBed::new().expect("partition bed");
+    let chunk = KvSnapshotChunk {
+        index: 0,
+        count: 1,
+        blocks: 2,
+        unknown_before: 0,
+    };
+    let stored = |id: u32| stored_event(None, vec![kv_block(i64::from(id), id)]);
+
+    bed.tell(&feed, WORKER_URL).await.expect("the worker");
+    let first = bed.next_subscribe().await.expect("the first stream");
+    let old = first.open_stream();
+    old.send(Ok(live_batch(1, vec![stored(1)]))).expect("send");
+    bed.wait_applied(1).await;
+
+    bed.move_row(MOVED_URL);
+    // A feed that reconciles opens the new address before it ends the old one.
+    bed.tell(&feed, MOVED_URL).await.expect("the moved worker");
+    let refused = bed.next_subscribe().await.expect("the second stream");
+    refused.refuse(Status::out_of_range("another publisher"));
+    let second = bed.next_subscribe().await.expect("the second stream again");
+    assert_eq!(second.start_seq, 0);
+    let new = second.open_stream();
+    let sent = snapshot_batch(10, chunk, vec![stored(2), stored(3)]);
+    new.send(Ok(sent)).expect("send");
+    bed.wait_applied(10).await;
+    bed.assert_lane_state(10, 2, false);
+
+    old.send(Err(Status::data_loss("fell behind")))
+        .expect("send");
+    let again = bed.next_subscribe().await.expect("the old stream again");
+    assert_eq!((again.start_seq, again.publisher_incarnation), (0, 0));
+    let old = again.open_stream();
+    old.send(Ok(live_batch(11, vec![stored(4)]))).expect("send");
+    new.send(Ok(live_batch(11, vec![stored(5)]))).expect("send");
+    bed.wait_applied(11).await;
+    bed.assert_lane_state(11, 3, false);
+    assert_eq!(bed.tables.overlaps(MODEL, &[content_hash(4).0]), Vec::new());
+    feed.collector().stop().await;
 }

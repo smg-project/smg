@@ -1436,7 +1436,9 @@ mod in_process {
 
     #[test]
     fn publishing_with_a_routing_summary_allocates_nothing() {
-        use smg_grand_central::engine::PublishedList;
+        use smg_grand_central::engine::{FixedFacts, PublishedList};
+        #[cfg(feature = "follower")]
+        use smg_worker::registry::PoolMemberIndex;
         use smg_worker::runtime::PoolRoutingSummary;
 
         for n in [8, 64, 512] {
@@ -1444,11 +1446,114 @@ mod in_process {
                 .map(|i| ready_worker(&format!("http://w{i}:8000"), MODEL))
                 .collect();
             let summary = PoolRoutingSummary::from_workers(&workers).expect("basic workers");
-            let (list, calls) =
-                allocations_during(|| PublishedList::with_summary(workers, Some(summary)));
+            let (list, calls) = allocations_during(|| {
+                PublishedList::with_summary(Arc::clone(&workers), Some(Arc::clone(&summary)))
+            });
             assert_eq!(calls, 0, "publishing {n} workers");
             assert_eq!(list.workers().len(), n);
+
+            let facts: Box<[FixedFacts]> = vec![FixedFacts::default(); n].into_boxed_slice();
+            let (stated, calls) = allocations_during(|| {
+                PublishedList::stating_with_summary(
+                    Arc::clone(&workers),
+                    facts,
+                    Some(Arc::clone(&summary)),
+                )
+            });
+            assert_eq!(calls, 0, "publishing stated {n} workers");
+            assert_eq!(stated.workers().len(), n);
+
+            #[cfg(feature = "follower")]
+            {
+                let index = PoolMemberIndex::from_workers(&workers);
+                let facts: Box<[FixedFacts]> = vec![FixedFacts::default(); n].into_boxed_slice();
+                let (indexed, calls) = allocations_during(|| {
+                    PublishedList::stating_with_summary(workers, facts, Some(summary))
+                        .with_member_index(Some(index))
+                });
+                assert_eq!(calls, 0, "publishing stated {n} workers with member index");
+                assert_eq!(indexed.workers().len(), n);
+                let (pos, pos_calls) = allocations_during(|| {
+                    indexed
+                        .member_index()
+                        .expect("member index")
+                        .position_of(indexed.workers(), &indexed.workers()[n - 1])
+                });
+                assert_eq!(pos, Some(n - 1));
+                assert_eq!(
+                    pos_calls, 0,
+                    "first position_of on {n} indexed workers allocates nothing"
+                );
+            }
         }
+    }
+
+    #[test]
+    fn a_new_list_without_admission_allocates_no_liveness_token() {
+        use smg_grand_central::engine::PublishedList;
+        use smg_worker::runtime::PoolRoutingSummary;
+
+        let (one, two) = (engine_of(None), engine_of(None));
+        let workers = ready_list(8);
+        let summary = PoolRoutingSummary::from_workers(&workers).expect("basic workers");
+        let warm = PublishedList::with_summary(Arc::clone(&workers), Some(Arc::clone(&summary)));
+        let warm_req = PlaceRequest::of(MODEL, WorkerLists::Single(warm.lent()));
+        assert!(one.place(&warm_req).is_ok());
+        assert!(two.place(&warm_req).is_ok());
+
+        // Empty list: no liveness token is allocated on the first or chained Made entry.
+        let empty: Arc<[Arc<dyn Worker>]> = Arc::from([]);
+        let warm_empty = PublishedList::new(Arc::clone(&empty));
+        let warm_empty_req = PlaceRequest::of(MODEL, WorkerLists::Single(warm_empty.lent()));
+        let _ = one.place(&warm_empty_req);
+        let _ = two.place(&warm_empty_req);
+
+        let empty_list = PublishedList::new(Arc::clone(&empty));
+        let empty_req = PlaceRequest::of(MODEL, WorkerLists::Single(empty_list.lent()));
+        let freed_e1 = frees();
+        let (_, allocs_e1) = allocations_during(|| one.place(&empty_req));
+        let frees_e1 = frees() - freed_e1;
+        let freed_e2 = frees();
+        let (_, allocs_e2) = allocations_during(|| two.place(&empty_req));
+        let frees_e2 = frees() - freed_e2;
+        assert_eq!(
+            allocs_e1 - frees_e1,
+            2,
+            "empty unadmitted list must not allocate a liveness token (allocs={allocs_e1}, frees={frees_e1})"
+        );
+        assert_eq!(
+            allocs_e2 - frees_e2,
+            2,
+            "chained empty unadmitted list must not allocate a liveness token (allocs={allocs_e2}, frees={frees_e2})"
+        );
+        assert_eq!(
+            frees_e2, frees_e1,
+            "chaining a second Made entry on an empty list must not allocate and drop a token"
+        );
+
+        // 8-worker list matching `list-new/8`: no liveness token on first or chained Made entry.
+        let list = PublishedList::with_summary(Arc::clone(&workers), Some(Arc::clone(&summary)));
+        let req = PlaceRequest::of(MODEL, WorkerLists::Single(list.lent()));
+        let freed_first = frees();
+        let (picked_first, allocs_first) = allocations_during(|| one.place(&req));
+        let frees_first = frees() - freed_first;
+        assert!(picked_first.is_ok());
+
+        let freed_chained = frees();
+        let (picked_chained, allocs_chained) = allocations_during(|| two.place(&req));
+        let frees_chained = frees() - freed_chained;
+        assert!(picked_chained.is_ok());
+
+        assert_eq!(
+            frees_chained, frees_first,
+            "chaining a second Made entry must not allocate and drop a throwaway liveness token \
+             (first_allocs={allocs_first}, chained_allocs={allocs_chained})"
+        );
+        assert_eq!(
+            allocs_first - frees_first,
+            allocs_chained - frees_chained,
+            "first and chained unadmitted Made entries must retain the same live allocations"
+        );
     }
 
     #[cfg(feature = "follower")]
@@ -1490,6 +1595,200 @@ mod in_process {
             "a classic pick owing its count: one box"
         );
         assert_eq!(rows[3], rows[2], "a count adds nothing to a box");
+    }
+
+    #[cfg(all(feature = "follower", feature = "controller"))]
+    #[test]
+    fn decode_placed_on_current_handle_allocates_nothing() {
+        use std::{
+            net::{Ipv4Addr, SocketAddr},
+            sync::mpsc,
+            thread,
+        };
+
+        use smg_grand_central::{
+            document::DecodePick,
+            engine::{PublishedList, Role},
+            service::{
+                client::Link,
+                controller::{Config, Controller, Listener, Scope, State},
+            },
+            store::{MemoryStore, Registrant, WorkerFacts},
+            worker_host::{Members, Objects},
+        };
+        use smg_worker::{registry::WorkerRegistry, runtime::PoolRoutingSummary};
+        use tokio::{runtime, sync::oneshot};
+        use tonic::transport::Endpoint;
+
+        #[derive(Debug)]
+        struct Open;
+        impl PairAdmission for Open {
+            fn has_capacity(&self, _: usize) -> bool {
+                true
+            }
+            fn has_room(&self, _: usize) -> bool {
+                true
+            }
+        }
+
+        let make_spec = || {
+            let mut doc =
+                PolicySpec::pair_presets("round_robin", "round_robin").expect("pair preset");
+            doc.generation = 1;
+            doc.plans.pd_pair.decode = DecodePick::AfterPrefill;
+            AppliedSpec::validate(&doc).expect("spec validates")
+        };
+        let roles = [Role::Prefill, Role::Prefill, Role::Decode, Role::Decode];
+        let loopback = || SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
+
+        let fill = move |objects: &Objects<Members>, store: &MemoryStore| {
+            for (at, role) in roles.iter().enumerate() {
+                let key = format!("http://decode-pin-{at}.fleet:8000");
+                let facts = WorkerFacts {
+                    key: key.clone(),
+                    engine: key,
+                    incarnation: 1,
+                    role: *role,
+                    models: vec![MODEL.to_owned()],
+                    dp_size: 1,
+                    ..WorkerFacts::default()
+                };
+                let id = objects
+                    .upsert(store, facts, Registrant::Control)
+                    .expect("upsert")
+                    .id();
+                let rev = objects.read_row(id).expect("row").revision;
+                objects.connect_row(store, id, rev);
+            }
+        };
+
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let server_spec = make_spec();
+        let server_thread = thread::spawn(move || {
+            let rt = runtime::Builder::new_multi_thread()
+                .worker_threads(1)
+                .enable_all()
+                .build()
+                .expect("server rt");
+            rt.block_on(async move {
+                let listener = |name: &str, scope| {
+                    Listener::of(name.to_owned(), loopback(), vec![scope], None)
+                };
+                let listeners = vec![
+                    listener("gateway", Scope::Gateway),
+                    listener("control", Scope::Control),
+                    listener("replication", Scope::Replication),
+                ];
+                let mut config =
+                    Config::of("alloc-pin-controller".to_owned(), listeners, loopback());
+                config.shutdown_settle = Duration::from_millis(10);
+                config.load_poll_interval = Duration::from_secs(3_600);
+                let mut controller = Controller::bind(config).await.expect("bind");
+                controller
+                    .identity_as_told("gateway")
+                    .expect("gateway listener");
+                let store = controller.store();
+                store.apply(server_spec).expect("apply spec");
+                fill(&controller.workers(), &store);
+                let addr = controller
+                    .addresses()
+                    .of(Scope::Gateway)
+                    .expect("gateway addr");
+                let mut readiness = controller.readiness();
+                let (stop_tx, stop_rx) = oneshot::channel::<()>();
+                let serving = controller.serve(async {
+                    let _ = stop_rx.await;
+                });
+                let leads = async {
+                    assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
+                    ready_tx.send((addr, stop_tx)).expect("send addr");
+                };
+                let (served, ()) = tokio::join!(serving, leads);
+                served.expect("clean stop");
+            });
+        });
+        let (addr, stop_tx) = ready_rx.recv().expect("controller ready");
+
+        let dials = runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .expect("client rt");
+        let link = dials.block_on(async {
+            let endpoint = Endpoint::from_shared(format!("http://{addr}")).expect("endpoint");
+            Link::connect(endpoint, "alloc-pin-gateway")
+                .await
+                .expect("link connected")
+        });
+
+        let store = MemoryStore::new();
+        let objects: Objects<Members> = Objects::new(Arc::new(WorkerRegistry::new()));
+        fill(&objects, &store);
+        let engine: &'static InProcess = Box::leak(Box::new(InProcess::new(make_spec())));
+
+        let all = objects.registry().get_all();
+        let prefills: Arc<[Arc<dyn Worker>]> = all
+            .iter()
+            .filter(|w| *w.worker_type() == WorkerType::Prefill)
+            .cloned()
+            .collect();
+        let decodes: Arc<[Arc<dyn Worker>]> = all
+            .iter()
+            .filter(|w| *w.worker_type() == WorkerType::Decode)
+            .cloned()
+            .collect();
+        let prefills = PublishedList::with_summary(
+            Arc::clone(&prefills),
+            PoolRoutingSummary::from_workers(&prefills),
+        );
+        let decodes = PublishedList::with_summary(
+            Arc::clone(&decodes),
+            PoolRoutingSummary::from_workers(&decodes),
+        );
+        let every = [0u32, 1];
+        let classes = PartnerClasses::number(2, [&every[..], &every[..]]);
+        let wait = Duration::from_secs(10);
+        let ok = || Outcome::reported(200, TransportClass::Ok);
+
+        let mut measured = Vec::new();
+        for round in 0..8 {
+            let lists = PairLists::of(prefills.lent(), decodes.lent(), &classes, &Open);
+            let mut request = PlaceRequest::of(MODEL, WorkerLists::Pair(lists));
+            request.decode_again = true;
+            let asked = engine.place_asked(&link, &objects, &request, wait);
+            let placement = dials
+                .block_on(asked)
+                .place(&request)
+                .expect("pair placement");
+            let (mut prefill, decode) = placement.kept().sides();
+            let mut decode = decode.expect("decode side");
+            prefill.sent();
+            let until = Instant::now() + wait;
+            loop {
+                let asked = dials.block_on(decode.decode_asked(&objects, &request, wait));
+                let (res, allocs) = allocations_during(|| decode.decode_placed(asked, &request));
+                if res.is_ok() {
+                    if round >= 4 {
+                        measured.push(allocs);
+                    }
+                    break;
+                }
+                assert!(Instant::now() < until, "controller accepted decode_asked");
+            }
+            decode.sent();
+            prefill.side_end().reported(ok());
+            decode.side_end().reported(ok());
+        }
+
+        drop(stop_tx);
+        dials.block_on(link.closed());
+        server_thread.join().expect("server exited");
+        assert!(!measured.is_empty(), "measured decode_placed rounds");
+        assert_eq!(
+            measured,
+            vec![0; measured.len()],
+            "decode_placed on current handle must not allocate"
+        );
     }
 
     #[test]
@@ -1758,6 +2057,75 @@ mod in_process {
             );
         }
 
+        use smg_grand_central::engine::DecisionEngine as _;
+        let mut pinned_cache = PolicySpec::preset("manual").expect("a preset of this build");
+        let cache_aware = PolicySpec::preset("cache_aware").expect("a preset of this build");
+        pinned_cache.profiles = cache_aware.profiles;
+        pinned_cache.bindings[0].profile = Some("cache_aware".into());
+        let pinned_cache = engine_under(pinned_cache, "pinned_cache", None);
+        let cache_list = ready_list(8);
+        let cache_cell = ListCell::default();
+        let cache_lent = LentList::of(&cache_list, &cache_cell);
+        let tokens: Vec<u32> = (0..64).collect();
+        let hashes = pinned_cache.prompt_hashes(
+            MODEL,
+            Some(&tokens),
+            None,
+            smg_grand_central::engine::HashSeeds::PLAIN,
+        );
+        struct KeyedAsks<'a> {
+            request: smg_grand_central::engine::Request<'a>,
+            members: LentList<'a>,
+        }
+        impl smg_grand_central::engine::RequestMaker for KeyedAsks<'_> {
+            fn model(&self) -> &str {
+                MODEL
+            }
+            fn make<'w>(&'w self, _: &'w AppliedSpec) -> smg_grand_central::engine::Request<'w> {
+                self.request
+            }
+        }
+        impl smg_grand_central::engine::LendsLists for KeyedAsks<'_> {
+            fn workers(&self) -> WorkerLists<'_> {
+                WorkerLists::Single(self.members)
+            }
+        }
+        let mut pinned_facts = RequestFacts::default();
+        pinned_facts.model = MODEL;
+        pinned_facts.session_key = smg_grand_central::engine::Identity::plain("pin-1");
+        hashes.write_to(&mut pinned_facts);
+        let asks = KeyedAsks {
+            request: smg_grand_central::engine::Request::of(b"req", pinned_facts),
+            members: cache_lent,
+        };
+        let now = Instant::now();
+        let serve_pinned = || {
+            let mut guard = smg_grand_central::tracking::DecisionGuard::decide_under(
+                pinned_cache,
+                smg_grand_central::store::GatewayId::LOCAL,
+                &asks,
+                now,
+            )
+            .expect("a decision");
+            let target = guard.take(0).expect("a target");
+            guard.dispatched(now);
+            let mut out = ok();
+            out.served = target.id;
+            guard.completed(&out, now);
+        };
+        for _ in 0..=SENDS_KEPT {
+            serve_pinned();
+        }
+        for _ in 0..64 {
+            let freed = frees();
+            let ((), allocations) = allocations_during(serve_pinned);
+            assert_eq!(
+                (allocations, frees() - freed),
+                (0, 0),
+                "keyed cache_aware pin (decide_behind): steady-state must allocate nothing"
+            );
+        }
+
         let document = PolicySpec::preset("power_of_two").expect("a preset of this build");
         let engine = engine_under(document, "power_of_two", None);
         let list = ready_list(1);
@@ -1866,6 +2234,44 @@ mod in_process {
             (classic_allocs + OWED_SEND, classic_allocs + OWED_SEND),
             "thread-local slot stays warm after concurrent burst"
         );
+    }
+
+    #[test]
+    fn a_power_of_two_placement_under_the_default_overload_limits_allocates_as_classic_does() {
+        use smg_grand_central::{
+            document::{PolicySettings, RoutingSettings},
+            tracking::Placed,
+        };
+
+        let settings = RoutingSettings {
+            policy: PolicySettings::of_label("power_of_two").expect("a policy"),
+            ..RoutingSettings::default()
+        };
+        let mut document = settings.policy_document().expect("the settings' document");
+        document.generation = 1;
+        assert!(!document.admissions.is_empty(), "the protection is on");
+        let engine = engine_under(document, "power_of_two", None);
+        let list = ready_list(2);
+        let cell = ListCell::default();
+        let lent = LentList::of(&list, &cell);
+        let request = PlaceRequest::of(MODEL, WorkerLists::Single(lent));
+        let classic = || drop(Placed::from(Arc::clone(&list[0])).guard(None));
+        let placed = || {
+            let placement = engine.place(&request).expect("a worker of the list");
+            let placed = Placed::try_from(placement).expect("a single placement");
+            drop(placed.guard(None));
+        };
+        for _ in 0..3 * SENDS_KEPT {
+            placed();
+        }
+        classic();
+        let ((), of_classic) = allocations_during(classic);
+        for _ in 0..256 {
+            let freed = frees();
+            let ((), allocations) = allocations_during(placed);
+            let counted = (allocations, frees() - freed);
+            assert_eq!(counted, (of_classic, of_classic), "no lease and no end");
+        }
     }
 
     #[test]
@@ -2057,6 +2463,60 @@ mod in_process {
         let document = PolicySpec::pair_presets("round_robin", "round_robin");
         let engine = engine_under(document.expect("the pair presets"), "decode", None);
         assert_eq!(pairs(engine, true), 0, "a pair that holds no lease");
+    }
+
+    #[test]
+    fn a_steady_ticket_give_up_allocates_nothing_across_room_tiers() {
+        use serde_json::json;
+        use smg_grand_central::{document::Admission, engine::Unplaced};
+
+        let mut document = PolicySpec::preset("round_robin").expect("preset");
+        let admission: Admission = serde_json::from_value(json!({
+            "load_limits": { "single": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }] },
+            "scheduler": {
+                "retry_after_s": { "min": 1, "max": 2 },
+                "queues": [{ "priority": -1, "size": 8, "timeout_ms": 1000 }],
+            },
+        }))
+        .expect("admission");
+        document.admissions.insert("batch".to_owned(), admission);
+        document.bindings[0].admission = Some("batch".to_owned());
+        let catalog = StageRegistry::builtin().holding_requests();
+        let spec = AppliedSpec::validate_in(&document, &catalog, &[]).expect("validates");
+        let engine: &'static InProcess = Box::leak(Box::new(InProcess::new(spec)));
+
+        let mut pools = Vec::new();
+        for target in [1usize, 4, 12] {
+            while pools.len() < target {
+                let idx = pools.len();
+                let model = format!("alloc-room-{idx}");
+                let list: Arc<[Arc<dyn Worker>]> =
+                    Arc::from([ready_worker(&format!("http://alloc-w{idx}:8000"), &model)]);
+                pools.push((model, list, ListCell::default()));
+            }
+            for (model, list, cell) in &pools {
+                let mut req =
+                    PlaceRequest::of(model, WorkerLists::Single(LentList::of(list, cell)));
+                req.priority = -100;
+                let filled = engine.place(&req).expect("first fills limit");
+                for round in 0..4 {
+                    let ticket = match engine.place(&req) {
+                        Err(Unplaced::Held(t)) => t,
+                        other => panic!("expected held ticket for {model}, got {other:?}"),
+                    };
+                    let ((), allocations) = allocations_during(|| {
+                        engine.give_up(ticket, ReleaseReason::Abandoned);
+                    });
+                    if round > 0 {
+                        assert_eq!(
+                            allocations, 0,
+                            "steady give_up for {model} with {target} rooms allocated"
+                        );
+                    }
+                }
+                drop(filled);
+            }
+        }
     }
 }
 
@@ -2279,6 +2739,87 @@ mod pair_derivations {
 }
 
 #[test]
+fn has_capacity_limits_decision_after_the_first_allocates_nothing() {
+    let build = |refuse: bool| {
+        let doc: PolicySpec = serde_json::from_value(serde_json::json!({
+            "apiVersion": "smg.policy/v1",
+            "generation": 1,
+            "profiles": {
+                "limited": {
+                    "filter": [
+                        "healthy",
+                        {
+                            "has-capacity": {
+                                "limits": [
+                                    {
+                                        "limit": 1000,
+                                        "headroom_percent": 10,
+                                        "metrics": [
+                                            { "name": "candidate.in_flight", "multiplier": 10 },
+                                            { "name": "load.running", "multiplier": 50 },
+                                            { "name": "request.prompt_tokens" },
+                                            { "name": "request.max_output_tokens" }
+                                        ]
+                                    }
+                                ],
+                                "refuse_when_all_overloaded": refuse
+                            }
+                        }
+                    ],
+                    "score": ["least-requests"],
+                    "pick": "best"
+                }
+            },
+            "bindings": [{ "match": { "model": "*" }, "profile": "limited" }]
+        }))
+        .expect("has-capacity.limits spec parses");
+        doc.validate().expect("has-capacity.limits spec validates")
+    };
+    let steer = build(false);
+    let shed = build(true);
+    let n = 512u32;
+    let view = fleet(n);
+    let pool = pool(n);
+    let cx = Constraints::default();
+    let mut scratch = Scratch::new();
+
+    let mut req = facts(1);
+    req.prompt_tokens = 100;
+    req.max_output_tokens = 50;
+    assert!(steer
+        .decide(&req, &pool, &view, &cx, &mut scratch)
+        .pick()
+        .is_some());
+    let (decision, allocations) =
+        allocations_during(|| steer.decide(&req, &pool, &view, &cx, &mut scratch));
+    assert!(decision.pick().is_some());
+    assert_eq!(allocations, 0, "has-capacity.limits normal pick allocated");
+
+    let mut over = facts(2);
+    over.prompt_tokens = 2000;
+    assert!(steer
+        .decide(&over, &pool, &view, &cx, &mut scratch)
+        .pick()
+        .is_some());
+    let (steered, allocations) =
+        allocations_during(|| steer.decide(&over, &pool, &view, &cx, &mut scratch));
+    assert_eq!(steered.trace().lifted, LiftedVeto::Overload);
+    assert_eq!(
+        allocations, 0,
+        "has-capacity.limits steer fallback allocated"
+    );
+
+    assert!(shed
+        .decide(&over, &pool, &view, &cx, &mut scratch)
+        .pick()
+        .is_none());
+    let (refused, allocations) =
+        allocations_during(|| shed.decide(&over, &pool, &view, &cx, &mut scratch));
+    assert!(refused.pick().is_none());
+    assert_eq!(allocations, 0, "has-capacity.limits shed allocated");
+}
+
+#[test]
 fn a_session_affinity_decision_after_the_first_allocates_nothing() {
     let doc: PolicySpec = serde_json::from_value(serde_json::json!({
         "apiVersion": "smg.policy/v1",
@@ -2353,4 +2894,141 @@ fn a_session_affinity_decision_after_the_first_allocates_nothing() {
         Some(1)
     );
     assert_eq!(allocations, 0, "a session-affinity decision allocated");
+}
+
+#[cfg(feature = "in-process")]
+#[tokio::test]
+async fn placeholder_has_room_after_the_first_decision_allocates_nothing() {
+    use std::sync::Arc;
+
+    use smg_grand_central::engine::{
+        decide as decide_pool, worker_id, DecisionClock, Live, PoolRecords,
+    };
+    use smg_worker::{
+        common_proto::EngineLoad,
+        identity::basic::Worker,
+        test_support::{BasicWorkerBuilder, LoadReaders, WorkerMonitor, WorkerRegistry},
+        worker::{ConnectionMode, RuntimeType, WorkerStatus},
+    };
+
+    let registry = Arc::new(WorkerRegistry::new());
+    let make = |url: &str| {
+        let w: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new(url)
+                .connection_mode(ConnectionMode::Grpc)
+                .runtime_type(RuntimeType::Vllm)
+                .build(),
+        );
+        w.set_status(WorkerStatus::Ready);
+        registry.register(Arc::clone(&w)).expect("register");
+        w
+    };
+    let a = make("grpc://alloc-hr-a.invalid:50051");
+    let b = make("grpc://alloc-hr-b.invalid:50051");
+    b.increment_load();
+    b.increment_load();
+    let workers = [Arc::clone(&a), Arc::clone(&b)];
+    let clock = DecisionClock::new();
+    let t0 = Instant::now() + Duration::from_secs(5);
+    let t_send = t0 + Duration::from_millis(95);
+    let t_ph = t0 + Duration::from_millis(100);
+    let t_after = t0 + Duration::from_millis(105);
+    let now = t0 + Duration::from_millis(110);
+
+    let monitor = Arc::new(WorkerMonitor::new(
+        Arc::clone(&registry),
+        Arc::new(LoadReaders::Aware),
+        1,
+        false,
+        false,
+    ));
+    let estimate = EngineLoad {
+        waiting_uncached_tokens: Some(4_000),
+        dp_rank_count: Some(0),
+        dp_rank_mask: Some(0b1),
+        ..EngineLoad::default()
+    };
+    let idle = EngineLoad {
+        dp_rank_count: Some(1),
+        ..EngineLoad::default()
+    };
+    monitor.apply_pushed_load(&a, 0, &estimate, t_ph);
+    monitor.apply_pushed_load(&b, 0, &idle, t_ph);
+    monitor.flush_pushed_for_test();
+    let loads = monitor.load_snapshot();
+
+    let doc: PolicySpec = serde_json::from_value(serde_json::json!({
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "profiles": {
+            "p": {
+                "filter": [
+                    "healthy",
+                    {
+                        "has-room": {
+                            "used": {
+                                "load.waiting_uncached_tokens": 1.0,
+                                "sent.tokens": 1.0
+                            },
+                            "capacity_per_worker": 5_000.0
+                        }
+                    }
+                ],
+                "score": ["least-requests"],
+                "pick": "best"
+            }
+        },
+        "bindings": [{ "match": { "model": "*" }, "profile": "p" }]
+    }))
+    .expect("parse");
+    let spec = AppliedSpec::validate(&doc).expect("valid");
+    let records = PoolRecords::new(&workers, &spec, &clock);
+    let mut lease = Lease::default();
+    lease.issued_micros = clock.micros(t_send);
+    lease.tokens = 4_000;
+    let mut target = Target::default();
+    target.id = worker_id(a.as_ref());
+    spec.engine()
+        .on_dispatched(&lease, &target, Side::Single, 0);
+    a.increment_load();
+
+    let cx = Constraints::default();
+    let live = Live::at(spec.engine(), &clock, now, Some(&loads), None);
+    let mut warm = RequestFacts::default();
+    let first = decide_pool(spec.engine(), &records, &workers, &live, &mut warm, &cx);
+    assert_eq!(
+        first
+            .pick()
+            .and_then(|p| p.targets.first())
+            .map(|t| t.position),
+        Some(0)
+    );
+
+    let mut run = RequestFacts::default();
+    let (dec, allocs) =
+        allocations_during(|| decide_pool(spec.engine(), &records, &workers, &live, &mut run, &cx));
+    assert_eq!(
+        dec.pick()
+            .and_then(|p| p.targets.first())
+            .map(|t| t.position),
+        Some(0)
+    );
+    assert_eq!(allocs, 0, "placeholder has-room O(1) path allocated");
+
+    lease.issued_micros = clock.micros(t_after);
+    lease.tokens = 500;
+    spec.engine()
+        .on_dispatched(&lease, &target, Side::Single, 0);
+    let mut run_scan = RequestFacts::default();
+    let (dec_scan, allocs_scan) = allocations_during(|| {
+        decide_pool(spec.engine(), &records, &workers, &live, &mut run_scan, &cx)
+    });
+    assert_eq!(
+        dec_scan
+            .pick()
+            .and_then(|p| p.targets.first())
+            .map(|t| t.position),
+        Some(0)
+    );
+    assert_eq!(allocs_scan, 0, "placeholder has-room O(n) path allocated");
 }

@@ -24,8 +24,8 @@ use super::{
     limits::{self, Charged},
     member_among, reaches,
     worker::one,
-    Admitted, Engine, Hold, LoadLimitRule, LoadLimits, Part, Senders, Since, WorkerLoad,
-    BEFORE_COUNT, REVISION, UNLISTED, WAITS,
+    Admitted, DeferredPayloads, Engine, Hold, LoadDefer, LoadLimitRule, LoadLimits, Part, Senders,
+    Since, WorkerLoad, BEFORE_COUNT, REVISION, UNLISTED, WAITS,
 };
 use crate::{
     engine::{
@@ -52,8 +52,14 @@ impl FirstPass {
     }
 
     pub(crate) fn finish(&self, by: u64, taken: bool) {
-        let next = if taken { Self::USED } else { 0 };
-        let _ = self.0.compare_exchange(by, next, SeqCst, SeqCst);
+        if self.0.load(SeqCst) == by {
+            let next = if taken { Self::USED } else { 0 };
+            let _ = self.0.compare_exchange(by, next, SeqCst, SeqCst);
+        }
+    }
+
+    pub(super) fn reserved_by(&self, number: u64) -> bool {
+        self.0.load(SeqCst) == number
     }
 }
 
@@ -93,7 +99,7 @@ impl LoadLimits {
     }
 
     pub(crate) fn took_first_turn(&self) {
-        if self.before_count() {
+        if self.hold.follows() {
             self.first.finish(self.number, true);
         }
     }
@@ -125,8 +131,8 @@ impl LoadLimits {
     /// at all: a ticket that waits across a pushed document stands on
     /// the later document's load limits, which no request was judged over.
     /// Such a pool's load limits count no worker, and a request alone asks a
-    /// list. The word is taken at its read, and the next whole pass of
-    /// the load limits says it again while it holds: the file of tickets gives
+    /// list. The word is taken at its read, and the next upkeep
+    /// says it again while it holds: the file of tickets gives
     /// one ticket its turn by it, whose request has the list asked.
     ///
     /// The word is a pair's two pools': a load limit of the encoders
@@ -194,6 +200,27 @@ impl LoadLimits {
         stands
     }
 
+    /// Like [`Self::book`] without adding a turn for the caller: checks `turns_out`, then
+    /// `unbooking_closed`, then `free`, in the same `SeqCst` order as `book`.
+    #[inline(never)]
+    pub(crate) fn turn_stands(&self, pools: u8, level: usize) -> bool {
+        let enforced = self.enforced_queue_pools();
+        let on = pools & enforced & (FIRST | DECODES);
+        self.pools.iter().enumerate().all(|(pool, room)| {
+            let bit = 1 << pool;
+            if enforced & bit == 0 {
+                return true;
+            }
+            let others = room
+                .turns_out
+                .load(SeqCst)
+                .saturating_sub(u32::from(on & bit != 0));
+            !self.unbooking_closed()
+                && i64::from(room.free.get(level).map_or(0, |free| free.load(SeqCst)))
+                    > i64::from(others)
+        })
+    }
+
     #[inline(never)]
     pub(crate) fn candidate(&self, part: impl Booked) -> bool {
         if self.waiting_for_count() {
@@ -227,7 +254,7 @@ impl LoadLimits {
 
     /// [`Self::unbook`] without setting the shared `owes` flag. Returns whether a turn was released.
     pub(crate) fn unbook_quiet(&self, pools: u8) -> bool {
-        if self.before_count() {
+        if self.hold.follows() {
             self.first.finish(self.number, false);
         }
         let on = pools & self.enforced_queue_pools() & (FIRST | DECODES);
@@ -254,20 +281,27 @@ impl LoadLimits {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Measure {
     pub(crate) room: f64,
+    pub(crate) request_room: f64,
     pub(crate) whole: f64,
     pub(crate) request: f64,
     pub(crate) token: f64,
     pub(crate) uncached: f64,
+    pub(crate) request_terms: super::RequestTerms,
     pub(crate) pool: u8,
 }
 
 impl Measure {
     pub(crate) const NONE: Self = Self {
         room: 0.0,
+        request_room: f64::INFINITY,
         whole: 0.0,
         request: 0.0,
         token: 0.0,
         uncached: 0.0,
+        request_terms: super::RequestTerms {
+            prompt: 0.0,
+            output: 0.0,
+        },
         pool: 0,
     };
 
@@ -282,23 +316,35 @@ impl Measure {
 
     #[inline(always)]
     pub(crate) fn full(&self) -> bool {
-        self.pool != 0 && self.room <= 0.0
+        self.pool != 0 && (self.room <= 0.0 || self.request_room <= 0.0)
     }
 
     /// None where the part cannot fit there; a part within a rounding of either bound leaves none
     /// where it fits.
     #[inline(always)]
     pub(crate) fn left_by(&self, part: Part, pools: u8) -> Option<f64> {
+        let mut req_left = f64::INFINITY;
         let asked = if pools & self.pool == 0 {
+            req_left = self.request_room;
             0.0
         } else {
-            let Part { tokens, uncached } = Left(part).whole();
-            let whole = self.request + f64::from(tokens) * self.token;
-            whole + f64::from(uncached) * self.uncached
+            let p = Left(part).whole();
+            let req = self.request_terms.load_of(part.tokens, p.output);
+            if req >= self.request_room {
+                return None;
+            }
+            if req > 0.0 {
+                req_left = self.request_room - req;
+            }
+            let whole = self.request + f64::from(p.tokens) * self.token;
+            whole + f64::from(p.uncached) * self.uncached
         };
+        if self.room.is_infinite() {
+            return Some(req_left.min(self.request_room));
+        }
         let left = self.room - asked;
         if left >= 0.0 && asked <= self.whole {
-            return Some(left);
+            return Some(left.min(req_left));
         }
         let rounding = Self::ROUNDING * (self.whole + asked);
         (-left <= rounding || asked > self.whole - rounding).then_some(0.0)
@@ -317,15 +363,23 @@ pub(crate) trait Booked: Copy {
 impl LoadLimits {
     /// Checks `part` against `load` on a steady restate turn; where `rejudge`, asks an in-flight
     /// restate to recheck on exit and retries if it already finished.
+    #[inline(always)]
     fn takes(
         &self,
         load: &WorkerLoad,
         pool: usize,
         (level, part): (usize, Part),
         rejudge: bool,
+        plain: Option<u64>,
     ) -> bool {
+        #[cfg(test)]
+        if !rejudge {
+            tests::visited_for_preemption();
+        }
         let turn = load.restating.load(SeqCst);
-        if !has_room(load.over.load(SeqCst) & self.queue_rules, level) {
+        let over = load.over.load(SeqCst);
+        let word = plain.map_or_else(|| self.usable_word(over), |mask| over & mask);
+        if !has_room(word, level) {
             return false;
         }
         if turn & 1 != 0 {
@@ -350,12 +404,25 @@ impl LoadLimits {
         let counted = self.counted(pool, part);
         let mut rules = self.readings(load);
         rules.all(|(rule, stated)| {
-            if rule.pool != pool || !rule.reads_sends() {
+            if rule.pool != pool {
+                return true;
+            }
+            let counts_request = rule.reads_request() && !self.counts_nothing(rule);
+            if counts_request && !rule.room_for(level, stated, (part.tokens, part.output)) {
+                return false;
+            }
+            if !rule.reads_sends() {
                 return true;
             }
             let (held, cap) = stated.read();
             let (held, added) = rule.live(load, turn, held, stated);
             let marks = rule.marks(&self.hold.entries, level, cap);
+            if counts_request
+                && rule.request_terms.load_of(part.tokens, part.output)
+                    >= self.room_of(marks.0, held, added)
+            {
+                return false;
+            }
             let asked = rule.added(counted);
             if fits(asked, cap, 0.0) {
                 fits(held.0 + added + asked, marks.0, 0.0)
@@ -375,7 +442,7 @@ impl LoadLimits {
         mut turn: u32,
     ) -> bool {
         loop {
-            if !has_room(load.over.load(SeqCst) & self.queue_rules, level) {
+            if !has_room(self.usable_word(load.over.load(SeqCst)), level) {
                 return false;
             }
             if turn & 1 != 0 {
@@ -406,9 +473,19 @@ impl LoadLimits {
     fn room_on(&self, level: usize, at: usize, rule: &LoadLimitRule) -> Option<(f64, Measure)> {
         let members = self.pools.get(rule.pool)?.sizing.as_ref()?.members();
         let mut whole = f64::INFINITY;
-        let mut best = None;
+        let mut best: Option<(f64, f64, f64, f64)> = None;
+        let mut keep = |s: f64, q: f64, m: f64| {
+            let t = s.min(q);
+            best = Some(best.map_or((s, q, t, m), |(a, b, most, at)| {
+                let (most, at) = if t > most { (t, m) } else { (most, at) };
+                (a.max(s), b.max(q), most, at)
+            }));
+        };
+        let plain = (self.request_rules == 0).then_some(self.queue_rules);
         for member in members.iter() {
-            if !has_room(member.over.load(SeqCst) & self.queue_rules, level) {
+            let over = member.over.load(SeqCst);
+            let word = plain.map_or_else(|| self.usable_word(over), |mask| over & mask);
+            if !has_room(word, level) {
                 continue;
             }
             let turn = member.restating.load(SeqCst);
@@ -418,6 +495,19 @@ impl LoadLimits {
                 return None;
             }
             let mark = self.hold.entries.ceiling_of(level, cap);
+            let req = if rule.reads_request() {
+                stated.room(level)
+            } else {
+                f64::INFINITY
+            };
+            if !rule.reads_sends() {
+                if req == f64::INFINITY {
+                    return None;
+                }
+                whole = whole.min(cap);
+                keep(f64::INFINITY, req, mark);
+                continue;
+            }
             let ((used, _), added) = rule.live(member, turn, held, stated);
             let load = used + added;
             let room = if reaches(load, mark, 0.0) {
@@ -426,20 +516,22 @@ impl LoadLimits {
                 mark - load
             };
             whole = whole.min(cap);
-            if best.is_none_or(|(most, _)| room > most) {
-                best = Some((room, mark));
-            }
+            keep(room, req, mark);
         }
-        let (room, mark) = best?;
+        let Some((room, request_room, most, mark)) = best else {
+            return Some((f64::NEG_INFINITY, Measure::FULL));
+        };
         let measure = Measure {
             room,
+            request_room,
             whole,
             request: rule.terms.sent_requests + rule.terms.in_flight,
             token: rule.terms.sent_tokens,
             uncached: rule.uncached,
+            request_terms: rule.request_terms,
             pool: 1 << rule.pool,
         };
-        Some((room / mark, measure))
+        Some((most / mark, measure))
     }
 
     #[inline(never)]
@@ -447,11 +539,12 @@ impl LoadLimits {
         if self.waiting_for_count() || self.closed() & crossed_for(level) != 0 {
             return Measure::FULL;
         }
-        let rules = self
-            .rules
-            .iter()
-            .enumerate()
-            .filter(|(_, rule)| rule.reads_sends());
+        let enforced = self.enforced_queue_pools();
+        let rules = self.rules.iter().enumerate().filter(|(_, rule)| {
+            enforced & (1 << rule.pool) != 0
+                && !self.counts_nothing(rule)
+                && (rule.reads_sends() || rule.reads_request())
+        });
         let measures = rules.filter_map(|(at, rule)| self.room_on(level, at, rule));
         let tightest = measures.min_by(|a, b| a.0.total_cmp(&b.0));
         tightest.map_or(Measure::NONE, |(_, measure)| measure)
@@ -470,10 +563,11 @@ impl LoadLimits {
         let Some(sizing) = self.pools.get(pool).and_then(|room| room.sizing.as_deref()) else {
             return true;
         };
+        let plain = (self.request_rules == 0).then_some(self.queue_rules);
         sizing
             .members()
             .iter()
-            .any(|member| self.takes(member, pool, asked, rejudge))
+            .any(|member| self.takes(member, pool, asked, rejudge, plain))
     }
 }
 
@@ -492,9 +586,11 @@ pub(crate) struct Left(pub(crate) Part);
 impl Booked for Left {
     #[inline(always)]
     fn whole(self) -> Part {
-        let Part { tokens, uncached } = self.0;
-        let uncached = if uncached == 0 { tokens } else { uncached };
-        Part { tokens, uncached }
+        let mut p = self.0;
+        if p.uncached == 0 {
+            p.uncached = p.tokens;
+        }
+        p
     }
 }
 
@@ -763,6 +859,19 @@ pub(crate) fn key(decision: &Decision, lease: &Lease) -> Option<Key> {
     })
 }
 
+#[cfg(feature = "controller")]
+#[derive(Debug)]
+pub(crate) struct KeptOffer(Weak<LoadLimits>, Part, u8, i32);
+
+#[cfg(feature = "controller")]
+impl Drop for KeptOffer {
+    fn drop(&mut self) {
+        if let Some(room) = self.0.upgrade() {
+            room.unremember_offer();
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 struct Standing {
     booked: FxHashMap<Key, Booking>,
@@ -912,6 +1021,39 @@ impl Admitted {
     }
 
     #[cfg(feature = "controller")]
+    pub(crate) fn kept_offer(&self, lease: u64) -> Option<KeptOffer> {
+        let s = self.bookings.of(Key::Lease(lease)).lock();
+        let OfLease::Offered {
+            room,
+            part,
+            pools,
+            band,
+            ..
+        } = s.outs.get(&lease)?
+        else {
+            return None;
+        };
+        room.remember_offer();
+        Some(KeptOffer(Arc::downgrade(room), *part, *pools, *band))
+    }
+
+    #[cfg(feature = "controller")]
+    pub(crate) fn restore_offer(&self, lease: u64, offer: KeptOffer, ended: Option<Side>) {
+        if let Some(room) = offer.0.upgrade() {
+            self.keep_out(
+                lease,
+                OfLease::Offered {
+                    room,
+                    part: offer.1,
+                    pools: offer.2,
+                    band: offer.3,
+                    ended,
+                },
+            );
+        }
+    }
+
+    #[cfg(feature = "controller")]
     pub(crate) fn take_out(&self, lease: u64) -> Option<OfLease> {
         let mut standing = self.bookings.of(Key::Lease(lease)).lock();
         if standing.outs.is_empty() {
@@ -923,10 +1065,24 @@ impl Admitted {
     #[cfg(feature = "controller")]
     pub(crate) fn ended_side(&self, lease: u64, side: Side) {
         let mut standing = self.bookings.of(Key::Lease(lease)).lock();
-        match standing.outs.get_mut(&lease) {
-            Some(OfLease::Listed { room, listed }) => room.sent_listed(listed, side, None),
-            Some(OfLease::Offered { ended, .. }) => *ended = Some(side),
-            None => {}
+        if standing.outs.is_empty() {
+            return;
+        }
+        let Entry::Occupied(mut entry) = standing.outs.entry(lease) else {
+            return;
+        };
+        match entry.get_mut() {
+            OfLease::Listed { room, listed } => {
+                room.sent_listed(listed, side, None);
+            }
+            OfLease::Offered { ended, .. } if matches!(side, Side::Prefill | Side::Decode) => {
+                if ended.is_some_and(|first| first != side) {
+                    entry.remove();
+                } else {
+                    *ended = Some(side);
+                }
+            }
+            OfLease::Offered { .. } => {}
         }
     }
 
@@ -963,6 +1119,26 @@ impl Admitted {
         pools: u8,
         picked: &Target,
     ) -> bool {
+        if self.reads_in_flight {
+            return self.record_deferred(key, load_limits, part, pools, picked);
+        }
+        let mut standing = self.bookings.of(key).lock();
+        standing.record(key, || self.put_on(load_limits, part, pools, picked))
+    }
+
+    /// Only admissions with `candidate.in_flight` rules can invoke `Worker::load()` inside `put_on`.
+    #[cold]
+    #[inline(never)]
+    fn record_deferred(
+        &self,
+        key: Key,
+        load_limits: &Arc<LoadLimits>,
+        part: Part,
+        pools: u8,
+        picked: &Target,
+    ) -> bool {
+        let mut payloads = DeferredPayloads::default();
+        let _load_defer = LoadDefer::enter(&mut payloads);
         let mut standing = self.bookings.of(key).lock();
         standing.record(key, || self.put_on(load_limits, part, pools, picked))
     }
@@ -1238,6 +1414,32 @@ impl Admitted {
         (load_limits, part, pools, picked): (&Arc<LoadLimits>, Part, u8, &Target),
         charged: Charged,
     ) -> (bool, bool) {
+        if self.reads_in_flight {
+            return self.record_charged_deferred(key, (load_limits, part, pools, picked), charged);
+        }
+        self.record_charged_locked(key, (load_limits, part, pools, picked), charged)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn record_charged_deferred(
+        &self,
+        key: Key,
+        (load_limits, part, pools, picked): (&Arc<LoadLimits>, Part, u8, &Target),
+        charged: Charged,
+    ) -> (bool, bool) {
+        let mut payloads = DeferredPayloads::default();
+        let _load_defer = LoadDefer::enter(&mut payloads);
+        self.record_charged_locked(key, (load_limits, part, pools, picked), charged)
+    }
+
+    #[inline(always)]
+    fn record_charged_locked(
+        &self,
+        key: Key,
+        (load_limits, part, pools, picked): (&Arc<LoadLimits>, Part, u8, &Target),
+        charged: Charged,
+    ) -> (bool, bool) {
         let mut kept = self.bookings.of(key).lock();
         let booked = kept.record(key, || self.put_on(load_limits, part, pools, picked));
         let stored = if charged.any() {
@@ -1375,14 +1577,19 @@ impl Admitted {
             out.or_else(|| kept.asked.remove(&key))
         };
         match taken {
-            Some(charged) if outcome.class == TransportClass::Ok => {
+            Some(charged)
+                if outcome.class == TransportClass::Ok
+                    || outcome.tokens_in != 0
+                    || outcome.tokens_out != 0 =>
+            {
                 let (limits, by_kind) = self.trued_at(charged.admission());
                 let counts = limits::EndCounts {
                     tokens_in: outcome.tokens_in,
                     tokens_out: outcome.tokens_out,
                     tokens_cached: outcome.tokens_cached,
                 };
-                limits::true_up(limits, by_kind, charged, counts, now);
+                let unclean = outcome.class != TransportClass::Ok;
+                limits::true_up(limits, by_kind, charged, counts, unclean, now);
             }
             Some(charged) => self.untrued(charged, now),
             None => {}

@@ -188,6 +188,7 @@ fn a_controller_host_books_no_turn_on_a_pool_it_cannot_count() {
     let part = Part {
         tokens: 1,
         uncached: 0,
+        output: 0,
     };
     assert!(room.load_limits.book(part, FIRST | DECODES));
     assert!(
@@ -390,12 +391,13 @@ fn a_worker_with_no_window_is_no_measure_and_every_part_fits_it() {
     let mut turns = |room: &Room| {
         let mut turns = Vec::new();
         room.load_limits
-            .edges(&mut said, |_, edge| turns.push(edge));
+            .edges(&mut said, |_| false, |_, edge| turns.push(edge));
         turns
     };
     let of = |tokens| Part {
         tokens,
         uncached: 0,
+        output: 0,
     };
     let large = of(u32::MAX);
     room.staffed(&stating(&room, &[(0, 4, 4), (1, 3, 6)], start), start);

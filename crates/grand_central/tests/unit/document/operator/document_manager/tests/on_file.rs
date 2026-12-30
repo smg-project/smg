@@ -3,9 +3,12 @@ use std::os::unix::fs::symlink;
 use std::{collections::BTreeSet, sync::mpsc};
 
 use super::*;
-use crate::document::operator::spec_store::{
-    tests::{name_of, names},
-    LINK_NOT_FOLLOWED, NOT_A_FILE, RETAINED,
+use crate::{
+    document::operator::spec_store::{
+        tests::{name_of, names},
+        LINK_NOT_FOLLOWED, NOT_A_FILE, RETAINED,
+    },
+    tests::logs::subscribe,
 };
 
 const UNKNOWN_FILTER: &str =
@@ -235,7 +238,8 @@ fn bound_logging(dir: &Path) -> (Arc<MemoryStore>, DocumentManager, String) {
         .with_writer(move || writer.clone())
         .finish();
     let (store, generations) = generations();
-    tracing::subscriber::with_default(subscriber, || bind(&generations, dir));
+    let _kept = subscribe(subscriber);
+    bind(&generations, dir);
     let log = String::from_utf8(lines.0.lock().clone()).expect("a log in UTF-8");
     (store, generations, log)
 }

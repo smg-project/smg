@@ -818,3 +818,49 @@ async fn the_vllm_rank_check_stops_on_revocation_during_connect_or_get_loads() {
         assert_eq!(load_calls.load(Ordering::SeqCst), calls);
     }
 }
+
+#[tokio::test]
+async fn keyed_grpcs_vllm_fallback_width_honors_connector_tls() {
+    use crate::identity::metadata::{KEYED_GRPC_NEEDS_EXPLICIT_TLS_URL, KEYED_GRPC_NEEDS_TLS};
+
+    let loads = serde_json::from_value(loads_of(&[0, 1])).unwrap();
+    let endpoint = Arc::new(ScriptedAnswers::answering_loads(loads));
+    let dial = EngineDial::for_key(Some("secret"));
+
+    let tls_connector = ScriptedConnector::default()
+        .with_tls()
+        .with_engine(RuntimeType::Vllm, Arc::clone(&endpoint));
+    let tls_host = ProbingHost::new(false, tls_connector);
+    assert_eq!(
+        vllm_fallback_width(tls_host.as_ref(), "grpcs://worker-a:9000", 2, &dial).await,
+        Ok(Some(2))
+    );
+    assert_eq!(
+        tls_host.grpc_dials(),
+        [(
+            "grpcs://worker-a:9000".to_owned(),
+            Some("secret".to_owned())
+        )]
+    );
+
+    let plain_connector =
+        ScriptedConnector::default().with_engine(RuntimeType::Vllm, Arc::clone(&endpoint));
+    let plain_host = ProbingHost::new(false, plain_connector);
+    let plain_err = vllm_fallback_width(plain_host.as_ref(), "grpcs://worker-a:9000", 2, &dial)
+        .await
+        .expect_err("plaintext connector refuses keyed grpcs://");
+    assert_eq!(plain_err, KEYED_GRPC_NEEDS_TLS);
+    assert_eq!(plain_host.connects(), 0);
+
+    let upper_host = ProbingHost::new(
+        false,
+        ScriptedConnector::default()
+            .with_tls()
+            .with_engine(RuntimeType::Vllm, endpoint),
+    );
+    let upper_err = vllm_fallback_width(upper_host.as_ref(), "GRPCS://worker-a:9000", 2, &dial)
+        .await
+        .expect_err("uppercase GRPCS:// is refused even with TLS");
+    assert_eq!(upper_err, KEYED_GRPC_NEEDS_EXPLICIT_TLS_URL);
+    assert_eq!(upper_host.connects(), 0);
+}

@@ -147,7 +147,9 @@ async fn worker_maps_template_arguments() {
 #[tokio::test]
 async fn python_signature_enables_native_assistant_continuation() {
     use crate::{
-        chat_template::ChatTemplateState, encoders::TemplateAnswers, traits::MediaHandling,
+        chat_template::ChatTemplateState,
+        encoders::TemplateAnswers,
+        traits::{MediaHandling, ToolCallArgumentsPolicies},
     };
 
     let renderer = PythonChatRenderer::load_with_script(Path::new("."), CHILD, TIMING)
@@ -159,6 +161,9 @@ async fn python_signature_enables_native_assistant_continuation() {
         template: &template,
         profile: None,
     };
-    let capabilities = answers.renderer_capabilities(MediaHandling::Preprocess);
+    let capabilities = answers.renderer_capabilities(
+        MediaHandling::Preprocess,
+        ToolCallArgumentsPolicies::default(),
+    );
     assert!(capabilities.native_assistant_continuation);
 }

@@ -211,11 +211,11 @@ fn holding_encode_stage() -> (WorkerSelectionStage, Arc<WorkerRegistry>) {
                     "metrics":[{"name":"sent.requests"}]
                 }]
             },
-            "scheduler":{"mode":"enforce","retry_after_s":{"min":3,"max":3},
+            "scheduler":{"retry_after_s":{"min":3,"max":3},
                 "queues":[{"priority":0,"size":4,"timeout_ms":60000}]}}},
         "bindings":[{"match":{"model":"*"},"plan":"epd",
             "profile":{"encode":"p","prefill":"p","decode":"p"},
-            "shadow":{"prefill":"twin","decode":"twin"},"admission":"batch"}]}"#;
+            "compare":{"prefill":"twin","decode":"twin"},"admission":"batch"}]}"#;
     let document: PolicySpec = serde_json::from_str(text).expect("a policy spec");
     let config = RouterConfig::default();
     let spec = config.hosted_policy(&document, &config.stage_table(None));

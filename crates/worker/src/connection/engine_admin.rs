@@ -29,7 +29,7 @@ pub(crate) async fn admin_http_post_classified(
     client: &reqwest::Client,
     url: String,
     api_key: Option<&String>,
-    body: Option<serde_json::Value>,
+    body: Option<&serde_json::Value>,
     operation: &str,
     timeout: Duration,
 ) -> Result<(), AdminHttpPostError> {
@@ -38,7 +38,7 @@ pub(crate) async fn admin_http_post_classified(
         req = req.bearer_auth(key);
     }
     if let Some(body) = body {
-        req = req.json(&body);
+        req = req.json(body);
     }
     match req.send().await {
         Ok(resp) if resp.status().is_success() => Ok(()),
@@ -73,7 +73,7 @@ pub(crate) async fn admin_http_post(
     operation: &str,
     timeout: Duration,
 ) -> WorkerResult<()> {
-    admin_http_post_classified(client, url, api_key, body, operation, timeout)
+    admin_http_post_classified(client, url, api_key, body.as_ref(), operation, timeout)
         .await
         .map_err(|e| match e {
             AdminHttpPostError::RankLocal(err) | AdminHttpPostError::Terminal(err) => err,

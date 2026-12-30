@@ -42,7 +42,7 @@ use crate::{
     document::operator::SerialTurn,
     engine::{
         explain::shadow::{ShadowCount, ShadowsRead, POLICY_SHADOW_DECISIONS_HELP},
-        POLICY_FAULTS_HELP, POLICY_FAULT_KINDS,
+        CacheAwareBranch, SelectionOutcome, POLICY_FAULTS_HELP, POLICY_FAULT_KINDS,
     },
     store::{MemoryStore, StoreStats},
     worker_host::{Members, Objects},
@@ -73,7 +73,7 @@ pub(crate) const LOAD_VALUES_DROPPED_TOTAL: &str = "smg_grand_central_load_value
 pub(crate) const SPEC_GENERATION: &str = "smg_policy_spec_generation";
 pub(crate) const SPEC_APPLY_TOTAL: &str = "smg_policy_spec_apply_total";
 pub(crate) const SPEC_FILE_DIFFERS: &str = "smg_grand_central_spec_file_differs";
-pub(crate) const SPEC_STORE_REFUSED: &str = "smg_grand_central_spec_store_refused";
+pub(crate) const SPEC_FILE_FAULT: &str = "smg_grand_central_spec_file_fault";
 pub(crate) const DECIDE_BUSY_TOTAL: &str = "smg_grand_central_decide_busy_total";
 pub(crate) const DECIDE_NO_DECISION_TOTAL: &str = "smg_grand_central_decide_no_decision_total";
 pub(crate) const DECIDE_HASHES_CUT_TOTAL: &str = "smg_grand_central_decide_hashes_cut_total";
@@ -86,6 +86,8 @@ pub(crate) const DECIDE_BUDGET_OUTLASTED_TOTAL: &str =
     "smg_grand_central_decide_budget_outlasted_total";
 pub(crate) const DECIDE_SECONDS: &str = "smg_grand_central_decide_seconds";
 pub(crate) const CACHE_AWARE_MATCH_RATIO: &str = "smg_cache_aware_match_ratio";
+pub(crate) const CACHE_AWARE_POLICY_BRANCH_TOTAL: &str = "smg_cache_aware_policy_branch_total";
+pub(crate) const SELECTION_DECISIONS_TOTAL: &str = "smg_selection_decisions_total";
 pub(crate) const MEMBERS_OUTSIDE_LIST: &str = "smg_grand_central_members_outside_list";
 pub(crate) const OVERLOAD_FLIPS_TOTAL: &str = "smg_grand_central_overload_flips_total";
 pub(crate) const LIFECYCLE_FAULTS_TOTAL: &str = "smg_grand_central_lifecycle_faults_total";
@@ -94,7 +96,7 @@ pub(crate) const LIFECYCLE_FAULTS_TOTAL: &str = "smg_grand_central_lifecycle_fau
 pub(crate) const POLICY_FAULTS_TOTAL: &str = "smg_policy_faults_total";
 /// A scrape adds what each count grew by; one read under another policy document is added whole, as
 /// a document starts its counts at zero.
-pub(crate) const POLICY_SHADOW_DECISIONS_TOTAL: &str = "smg_policy_shadow_decisions_total";
+pub(crate) const POLICY_SHADOW_DECISIONS_TOTAL: &str = "smg_policy_compare_decisions_total";
 pub(crate) const WORKER_HEALTH_CHECKS_TOTAL: &str = "smg_worker_health_checks_total";
 pub(crate) const ENGINE_RUNNING_REQUESTS: &str = "smg_engine_running_requests";
 pub(crate) const ENGINE_WAITING_REQUESTS: &str = "smg_engine_waiting_requests";
@@ -111,6 +113,8 @@ pub(crate) const KV_EVENT_RESYNCS_TOTAL: &str = "smg_kv_event_resyncs_total";
 pub(crate) const KV_EVENT_GAPS_TOTAL: &str = "smg_kv_event_gaps_total";
 pub(crate) const KV_EVENT_MISSED_BATCHES_TOTAL: &str = "smg_kv_event_missed_batches_total";
 pub(crate) const KV_EVENT_STREAM_ERRORS_TOTAL: &str = "smg_kv_event_stream_errors_total";
+pub(crate) const KV_EVENT_SUBSCRIPTION_FAILURES_TOTAL: &str =
+    "smg_kv_event_subscription_failures_total";
 pub(crate) const KV_EVENT_DEGRADED_RANKS: &str = "smg_kv_event_degraded_ranks";
 pub(crate) const KV_EVENTS_UNAVAILABLE: &str = "smg_kv_events_unavailable";
 
@@ -297,7 +301,7 @@ impl HeldKv {
             ),
             (
                 KV_EVENT_DEGRADED_RANKS,
-                "KV event ranks whose index may be stale after an unreplayed gap, by worker",
+                "KV event ranks whose index may be stale after an unreplayed gap or a partial relay snapshot, or, on the controller, whose row the model's KV index refused, by worker",
             ),
             (
                 KV_EVENTS_UNAVAILABLE,
@@ -310,11 +314,11 @@ impl HeldKv {
         let counters = [
             (
                 KV_EVENT_BATCHES_TOTAL,
-                "KV event batches by worker and disposition (applied, stale, snapshot, load_only, other_rank, not_indexed: a batch of events on a stream opened for load records alone, or one whose rank fits no rank)",
+                "KV event batches by worker and disposition (applied, stale, snapshot, load_only, other_rank, not_indexed: a batch of events on a stream opened for load records alone, one whose rank fits no rank, or, on the controller, one for a row the model's KV index refused)",
             ),
             (
                 KV_EVENT_RESYNCS_TOTAL,
-                "KV event rank resyncs by worker and reason (out_of_range, data_loss, publisher_restart, gap_cleared, snapshot)",
+                "KV event rank resyncs by worker and reason (out_of_range, data_loss, publisher_restart, gap_cleared, snapshot, member_joined)",
             ),
             (
                 KV_EVENT_GAPS_TOTAL,
@@ -327,6 +331,10 @@ impl HeldKv {
             (
                 KV_EVENT_STREAM_ERRORS_TOTAL,
                 "KV event streams that failed after connecting, by worker and error (the gRPC status code: out_of_range, unavailable, data_loss, ...)",
+            ),
+            (
+                KV_EVENT_SUBSCRIPTION_FAILURES_TOTAL,
+                "KV event subscription failures by worker and reason: a failed task (panic, join_error) or a row the model's KV index refused (intern_failed); a refused retry counts again",
             ),
         ];
         for (name, description) in counters {
@@ -343,7 +351,7 @@ impl HeldKv {
                 .register_counter(&Key::from_parts(name, labels), &metadata)
                 .absolute(value);
         };
-        let lanes = self.objects.kv_tables().map(|tables| {
+        let rows = self.objects.kv_tables().map(|tables| {
             let mut entries = BTreeMap::<Label, usize>::new();
             for (model, count) in tables.index_entries() {
                 let label = literal_label("model", intern_model_label(&model));
@@ -352,15 +360,21 @@ impl HeldKv {
             for (model, count) in entries {
                 set_gauge(KV_INDEX_ENTRIES, vec![model], count as f64);
             }
-            tables.lane_metrics()
+            // The refusals first: a row that takes a lane between the reads shows its lane.
+            let refused = tables.refused_rows();
+            (tables.lane_metrics(), refused)
         });
         for (id, worker) in self.objects.registry().get_all_with_ids() {
-            let lane = lanes.as_ref().and_then(|lanes| {
-                let standing = self.objects.standing_of(&id, &worker)?;
-                lanes.get(&standing.row).copied()
+            let of_row = rows.as_ref().and_then(|(lanes, refused)| {
+                let row = self.objects.standing_of(&id, &worker)?.row;
+                let (stands, refusals) = refused.get(&row).copied().unwrap_or_default();
+                let lane = lanes.get(&row).copied();
+                let lane = lane.or_else(|| stands.then_some((0, true)));
+                Some((lane, refusals))
             });
+            let (lane, refusals) = of_row.unwrap_or_default();
             let totals = worker.runtime_state().and_then(|rt| rt.kv_event_totals());
-            if lane.is_none() && totals.is_none() {
+            if lane.is_none() && refusals == 0 && totals.is_none() {
                 continue;
             }
             let address = worker_label(&id, worker.as_ref());
@@ -370,6 +384,16 @@ impl HeldKv {
                     KV_EVENT_DEGRADED_RANKS,
                     vec![address.clone()],
                     f64::from(u8::from(degraded)),
+                );
+            }
+            if refusals > 0 {
+                set_counter(
+                    KV_EVENT_SUBSCRIPTION_FAILURES_TOTAL,
+                    vec![
+                        address.clone(),
+                        Label::from_static_parts("reason", "intern_failed"),
+                    ],
+                    refusals,
                 );
             }
             let Some(totals) = totals else {
@@ -406,6 +430,18 @@ impl HeldKv {
                         count,
                     );
                 }
+            }
+            // Seeded for parity with `init_kv_event_counters`: nothing here resyncs in place (the
+            // controller's sink has no `take_resync`) and `KvEventTotals` has no slot to count it.
+            if seeded {
+                set_counter(
+                    KV_EVENT_RESYNCS_TOTAL,
+                    vec![
+                        address.clone(),
+                        Label::from_static_parts("reason", "member_joined"),
+                    ],
+                    0,
+                );
             }
             for (outcome, count) in KvGapOutcome::ALL.into_iter().zip(totals.gaps) {
                 if count > 0 || seeded {
@@ -484,7 +520,7 @@ struct SpecSeries {
     applied: Counter,
     rejected: Counter,
     file_differs: Gauge,
-    store_refused: Gauge,
+    file_fault: Gauge,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -860,9 +896,9 @@ impl Metrics {
                 "1 while this replica's standby is synced, no restore that stated no generation stands, and its spec file would not stand as the generation it runs (another digest or generation line), 0 otherwise".into(),
             );
             self.recorder.describe_gauge(
-                KeyName::from_const_str(SPEC_STORE_REFUSED),
+                KeyName::from_const_str(SPEC_FILE_FAULT),
                 None,
-                "Generations on file above the one the controller runs: ones its start refused, until a write runs above them".into(),
+                "1 from a failed or refused reading of this replica's spec file until one passes, 0 otherwise: a refusal for its generation line alone reads 0".into(),
             );
             let result = |result: &'static str| {
                 self.recorder.register_counter(
@@ -879,9 +915,9 @@ impl Metrics {
                 file_differs: self
                     .recorder
                     .register_gauge(&Key::from_name(SPEC_FILE_DIFFERS), &metadata),
-                store_refused: self
+                file_fault: self
                     .recorder
-                    .register_gauge(&Key::from_name(SPEC_STORE_REFUSED), &metadata),
+                    .register_gauge(&Key::from_name(SPEC_FILE_FAULT), &metadata),
                 generations,
             }
         });
@@ -955,16 +991,18 @@ impl Metrics {
             spec.generation.set(spec.generations.generation() as f64);
             spec.applied.absolute(counts.applied);
             spec.rejected.absolute(counts.rejected);
-            let differs = spec.generations.file_differs(sample.synced);
+            // A reading between the two may move the file: a fault then hides a difference.
+            let fault = spec.generations.file_faulted();
+            let differs = !fault && spec.generations.file_differs(sample.synced);
             spec.file_differs.set(if differs { 1.0 } else { 0.0 });
-            spec.store_refused
-                .set(spec.generations.refused_above_standing() as f64);
+            spec.file_fault.set(if fault { 1.0 } else { 0.0 });
         }
         self.observe_decides(decides);
         self.observe_store(store().into(), sample.leads, &mut one);
         let mut page = self.handle.render();
         write_decide_seconds(decides, &mut page);
         write_match_ratio(decides, &mut page);
+        write_selection_series(decides, &mut page);
         if let Some(held) = self.held_loads.get() {
             held.render(&mut page, sample.leads);
         }
@@ -1149,6 +1187,41 @@ fn write_match_ratio(counts: &DecideStats, page: &mut String) {
     let sum = scaled as f64 / MATCH_RATIO_SCALE as f64;
     let _ = writeln!(page, "{name}_sum{{selection=\"engine\"}} {sum}");
     let _ = writeln!(page, "{name}_count{{selection=\"engine\"}} {under}");
+}
+
+fn write_selection_series(counts: &DecideStats, page: &mut String) {
+    let branches = counts.selection_branches();
+    if branches.iter().any(|&count| count != 0) {
+        let name = CACHE_AWARE_POLICY_BRANCH_TOTAL;
+        let help =
+            "Cache-aware selection branch of the policy engine's picks under selection=\"engine\"";
+        let _ = writeln!(page, "\n# HELP {name} {help}\n# TYPE {name} counter");
+        for (branch, count) in CacheAwareBranch::ALL.into_iter().zip(branches) {
+            if count != 0 {
+                let branch = branch.as_str();
+                let _ = writeln!(
+                    page,
+                    "{name}{{selection=\"engine\",branch=\"{branch}\"}} {count}"
+                );
+            }
+        }
+    }
+    let outcomes = counts.selection_outcomes();
+    if outcomes.iter().any(|&count| count != 0) {
+        let name = SELECTION_DECISIONS_TOTAL;
+        let help =
+            "Cache-aware picks of the policy engine by prefix outcome under selection=\"engine\"";
+        let _ = writeln!(page, "\n# HELP {name} {help}\n# TYPE {name} counter");
+        for (outcome, count) in SelectionOutcome::ALL.into_iter().zip(outcomes) {
+            if count != 0 {
+                let outcome = outcome.as_str();
+                let _ = writeln!(
+                    page,
+                    "{name}{{selection=\"engine\",outcome=\"{outcome}\"}} {count}"
+                );
+            }
+        }
+    }
 }
 
 #[cfg(test)]

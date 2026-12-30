@@ -9,10 +9,11 @@ import logging
 import math
 import mmap
 import os
+import struct
 import sys
 import threading
 import time
-from collections import OrderedDict
+from collections import OrderedDict  # noqa: F401
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from http import HTTPStatus
@@ -21,6 +22,61 @@ from urllib.parse import urlsplit
 
 import grpc
 
+# Re-exported: callers and tests reach the item cache through this module.
+from .epd_item_cache import (  # noqa: F401
+    _D2H_BOUNCE_BYTES,
+    _DEFAULT_ITEM_CACHE_MB,
+    _SGLANG_CACHE_MB_ENV,
+    ITEM_CACHE_MB_ENV,
+    PerItemEmbeddingCache,
+    _distinct_host_tensor_bytes,
+    _encoder_item_cache_budget_bytes,
+    _item_cache_budget_bytes,
+    _parse_non_negative_int_env,
+    _resolve_inflight_future,
+    _tensor_is_pinned,
+    _tensor_storage_info,
+    _wake_inflight_waiters,
+)
+
+# Re-exported: callers and tests reach the staging pool through this module.
+from .epd_staging_pool import (  # noqa: F401
+    _DEFAULT_MOONCAKE_POOL_MB,
+    _MIN_AUTO_MOONCAKE_POOL_FREE_BYTES,
+    _PINNED_FAILED_SLABS,
+    _PINNED_FAILED_SLABS_LOCK,
+    _PINNED_UNCONFIRMED_COPY_REFS,
+    _PINNED_UNCONFIRMED_COPY_REFS_LOCK,
+    _STAGING_POOL_MAX_QUERY_RETRIES,
+    _STAGING_POOL_POLL_INTERVAL_SECONDS,
+    _STAGING_POOL_QUERY_RETRY_WINDOW_SECONDS,
+    _STAGING_POOL_WARN_INTERVAL_SECONDS,
+    _UNCONFIRMED_RID_TYPES,
+    MOONCAKE_POOL_MB_ENV,
+    MooncakeStagingPool,
+    _available_device_memory_bytes,
+    _drain_device_copy,
+    _get_device_module,
+    _install_mooncake_staging_pool,
+    _mooncake_staging_pool_bytes,
+    _pin_unconfirmed_copy_refs,
+    _prepare_device_sync,
+    _PrestagedBatch,
+    _PrestagedLeaseHolder,
+    _query_device_event,
+    _resolve_encoder_device,
+    _rollback_staging_slot,
+    _StagingSlotLease,
+)
+from .epd_video_inflight import (
+    _get_ephemeral_video_store,
+    _is_allocation_oom,
+    _prefix_mm_cache_enabled,
+    _register_ephemeral_video_interest,
+    _retain_ephemeral_video_slices,
+    _slice_video_preproc_for_forward,
+)
+
 logger = logging.getLogger(__name__)
 
 ARTIFACT_KEY = "__smg_rust_encoder_artifact_v1"
@@ -28,10 +84,62 @@ ARTIFACT_V2_KEY = "__smg_rust_encoder_artifact_v2"
 _EPD_SHM_PREFIX = "smg-epd-"
 _EPD_SHM_DIR = "/dev/shm"
 MAX_RECEIVER_HTTP_BODY_BYTES = 256 * 1024
+_MAX_CONCURRENT_METRICS_SCRAPES = 2
 MAX_ABANDONED_RIDS = 4096
 ABANDONED_TTL_SECONDS = 125.0
-_DEFAULT_ITEM_CACHE_MB = 16384
-ITEM_CACHE_MB_ENV = "SMG_SGLANG_ENCODER_ITEM_CACHE_MB"
+
+
+@contextmanager
+def _encoder_trace_span(rid, modality, trace_headers):
+    """Join the caller's W3C trace for one native encode when OpenTelemetry is configured."""
+    if not isinstance(trace_headers, dict) or not trace_headers:
+        yield
+        return
+    span_cm = None
+    try:
+        from smg_grpc_servicer.trace_context import skip_request_trace
+
+        if not skip_request_trace(trace_headers):
+            from opentelemetry import propagate, trace
+
+            provider = trace.get_tracer_provider()
+            noop_types = tuple(
+                cls
+                for name in ("NoOpTracerProvider", "ProxyTracerProvider")
+                if isinstance(cls := getattr(trace, name, None), type)
+            )
+            if not (noop_types and isinstance(provider, noop_types)):
+                parent = propagate.extract(trace_headers)
+                tracer = trace.get_tracer(__name__)
+                candidate = tracer.start_as_current_span(
+                    "sglang.encoder.execute",
+                    context=parent,
+                    kind=trace.SpanKind.SERVER,
+                    attributes={"sglang.req_id": rid, "sglang.modality": modality},
+                )
+                candidate.__enter__()
+                span_cm = candidate
+    except Exception:
+        logger.debug("encoder trace: skipping span setup for %s", rid, exc_info=True)
+        span_cm = None
+    if span_cm is None:
+        yield
+        return
+    exc_info = (None, None, None)
+    try:
+        yield
+    except BaseException:
+        exc_info = sys.exc_info()
+        raise
+    finally:
+        try:
+            span_cm.__exit__(*exc_info)
+        except Exception:
+            logger.debug("encoder trace: ignoring span close error for %s", rid, exc_info=True)
+        finally:
+            del exc_info, span_cm
+
+
 _ROUTES = {
     "scheduler_receive_meta_data": "metadata",
     "scheduler_receive_url": "register",
@@ -107,6 +215,138 @@ def _extract_artifact_v2(request):
     return None
 
 
+def _validate_partial_indices(hit_indices, miss_indices, item_count):
+    """Validate that hit and miss index lists are strictly increasing and partition 0..item_count."""
+    if (
+        not isinstance(hit_indices, list)
+        or not isinstance(miss_indices, list)
+        or not hit_indices
+        or not miss_indices
+        or len(hit_indices) + len(miss_indices) != item_count
+    ):
+        raise ValueError("invalid managed partial_cache_hit index layout")
+    seen = set()
+    for seq in (hit_indices, miss_indices):
+        prev = -1
+        for idx in seq:
+            if type(idx) is not int or idx <= prev or idx >= item_count or idx in seen:
+                raise ValueError("invalid managed partial_cache_hit index layout")
+            seen.add(idx)
+            prev = idx
+
+
+def _active_item_cache(encoder):
+    """Return the active rank-0 per-item embedding cache for ``encoder``, or ``None``."""
+    if getattr(encoder, "rank", 0) != 0:
+        return None
+    budget_bytes = _encoder_item_cache_budget_bytes(encoder)
+    if budget_bytes <= 0:
+        return None
+    tp_size = _resolve_encoder_tp_size(encoder)
+    if tp_size > 1 and _resolve_tp_cpu_sync(encoder, tp_size) is None:
+        return None
+    return getattr(encoder, "_smg_item_cache", None)
+
+
+def _evicted_with_cache(encoder, missing_keys):
+    """Combine missing key strings with any pending evictions drained from the active cache."""
+    evicted = [k for k in missing_keys if isinstance(k, str)]
+    cache = _active_item_cache(encoder)
+    if cache is not None:
+        evicted.extend(cache.drain_evictions())
+    return evicted
+
+
+def _get_validated_cache_entry(cache, key, *, can_pin, expected_rows):
+    """Look up ``key`` in ``cache`` and validate row count without leaking an eviction pin."""
+    if isinstance(cache, PerItemEmbeddingCache):
+        return cache.get(key, pin=can_pin, expected_rows=expected_rows)
+    val = cache.get(key, pin=True) if can_pin else cache.get(key)
+    if val is None or expected_rows is None:
+        return val
+    try:
+        shape = getattr(val, "shape", None)
+        valid = bool(shape) and int(shape[0]) == expected_rows
+    except BaseException:
+        if can_pin:
+            cache.unpin_keys((key,))
+        raise
+    if not valid:
+        if can_pin:
+            cache.unpin_keys((key,))
+        logger.warning(
+            "Item-cache entry %s has %s rows but the item needs %d; ignoring hit",
+            key.hex()[:16] if isinstance(key, (bytes, bytearray)) else key,
+            (shape[0] if shape else 0) if shape is not None else None,
+            expected_rows,
+        )
+        return None
+    return val
+
+
+def _pin_cached_embeddings(encoder, item_keys_hex, *, pin_keys=None, expected_token_counts=None):
+    """Pin cached host embeddings for ``item_keys_hex``, or return evicted keys on any miss."""
+    cache = _active_item_cache(encoder)
+    if cache is None or not item_keys_hex:
+        return None, _evicted_with_cache(encoder, item_keys_hex)
+    can_pin = pin_keys is not None and callable(getattr(cache, "unpin_keys", None))
+    check_rows = (
+        expected_token_counts
+        if isinstance(expected_token_counts, list)
+        and len(expected_token_counts) == len(item_keys_hex)
+        else None
+    )
+    pinned = []
+    missing = []
+    acquired = []
+    try:
+        for idx, key_hex in enumerate(item_keys_hex):
+            if not isinstance(key_hex, str):
+                missing.append(key_hex)
+                continue
+            try:
+                key_bytes = bytes.fromhex(key_hex)
+            except ValueError:
+                missing.append(key_hex)
+                continue
+            expected_rows = (
+                check_rows[idx]
+                if check_rows is not None and type(check_rows[idx]) is int and check_rows[idx] > 0
+                else None
+            )
+            tensor = _get_validated_cache_entry(
+                cache, key_bytes, can_pin=can_pin, expected_rows=expected_rows
+            )
+            if tensor is None:
+                missing.append(key_hex)
+            else:
+                try:
+                    pinned.append(tensor)
+                    if can_pin:
+                        acquired.append(key_bytes)
+                except BaseException:
+                    if can_pin:
+                        cache.unpin_keys((key_bytes,))
+                    raise
+        if missing:
+            pinned.clear()
+            if acquired:
+                cache.unpin_keys(acquired)
+                acquired.clear()
+            evicted = [k for k in missing if isinstance(k, str)]
+            evicted.extend(cache.drain_evictions())
+            return None, list(dict.fromkeys(evicted))
+        if acquired:
+            pin_keys.extend(acquired)
+            acquired.clear()
+        return pinned, None
+    except BaseException:
+        pinned.clear()
+        if acquired:
+            cache.unpin_keys(acquired)
+        raise
+
+
 def _validate_shm_path(name):
     """Validate an EPD `/dev/shm` segment name and return its full path."""
     if (
@@ -147,8 +387,50 @@ def _open_shm_mmap(name, nbytes):
         os.close(fd)
 
 
+def _validate_video_timestamps(raw_timestamps, grid_rows):
+    """Validate per-video temporal-group timestamps against ``video_grid_thw`` rows."""
+    if not isinstance(raw_timestamps, list) or len(raw_timestamps) != len(grid_rows):
+        raise ValueError("invalid Rust video_timestamps layout")
+    validated = []
+    for clip_timestamps, row in zip(raw_timestamps, grid_rows):
+        grid_t = int(row[0])
+        if grid_t <= 0:
+            raise ValueError("invalid Rust video_timestamps temporal length")
+        if clip_timestamps is None:
+            validated.append(None)
+            continue
+        if not isinstance(clip_timestamps, list) or len(clip_timestamps) != grid_t:
+            raise ValueError("invalid Rust video_timestamps temporal length")
+        normalized = []
+        for ts in clip_timestamps:
+            if isinstance(ts, bool) or not isinstance(ts, (int, float)) or not math.isfinite(ts):
+                raise ValueError("invalid Rust video_timestamps value")
+            normalized.append(float(ts))
+        validated.append(normalized)
+    return validated
+
+
+def _update_hasher_video_timestamps(hasher, video_timestamps, *, present=False):
+    """Mix optional per-video float64 timestamps into an item identity digest."""
+    if not present and video_timestamps is None:
+        return
+    if video_timestamps is None:
+        hasher.update(b"vts-none\0")
+        return
+    packed = struct.pack(f"<{len(video_timestamps)}d", *video_timestamps)
+    hasher.update(b"vts\0")
+    hasher.update(len(packed).to_bytes(4, "little"))
+    hasher.update(packed)
+
+
 def _derive_item_key_from_rust_hash(
-    stable_ns, modality_name, rust_hash_hex, grid_row, second_per_grid=None
+    stable_ns,
+    modality_name,
+    rust_hash_hex,
+    grid_row,
+    second_per_grid=None,
+    video_timestamps=None,
+    video_timestamps_present=False,
 ):
     """Derive a deterministic 32-byte item key from Rust's raw-content BLAKE3 hash (<1 us)."""
     import torch
@@ -168,7 +450,157 @@ def _derive_item_key_from_rust_hash(
         hasher.update(spg_bytes)
     else:
         hasher.update(b"\x00\x00\x00\x00")
+    _update_hasher_video_timestamps(hasher, video_timestamps, present=video_timestamps_present)
     return hasher.digest()
+
+
+def _derive_compact_batch_keys(ns, mod, hashes, grids, spg=None, vts=None):
+    """Derive 32-byte item keys for every item in one compact Rust batch."""
+    n, has_ts = len(grids), vts is not None
+    keys = []
+    for i, (h, r) in enumerate(zip(hashes, grids)):
+        s = None if spg is None else (spg[i : i + 1] if len(spg) == n else spg)
+        keys.append(
+            _derive_item_key_from_rust_hash(ns, mod, h, r, s, vts[i] if has_ts else None, has_ts)
+        )
+    return keys
+
+
+_DEEPSEEK_V41_VISION_ATTRS = (
+    "vision_n_layers",
+    "vision_dim",
+    "vision_n_heads",
+    "vision_inter_dim",
+    "vision_patch_size",
+    "vision_rope_theta",
+    "vision_downsample_ratio",
+    "vision_max_n_token",
+    "vision_min_pixels",
+    "vision_max_wh_ratio",
+)
+
+
+def _import_encoder_preprocess_output():
+    """Import SGLang's ``EncoderPreprocessOutput`` container for per-item encoder inputs."""
+    try:
+        from sglang.srt.multimodal.encoder_preprocessing import EncoderPreprocessOutput
+
+        return EncoderPreprocessOutput
+    except ImportError:
+        pass
+    try:
+        from sglang.srt.disaggregation.encoder import preprocessor as preproc_mod
+
+        cls = getattr(preproc_mod, "EncoderPreprocessOutput", None)
+        if cls is not None:
+            return cls
+    except ImportError:
+        pass
+    raise ValueError("managed deepseek_v41 encoder requires SGLang EncoderPreprocessOutput")
+
+
+def _validate_deepseek_v41_batch(pixel, grid_rows, token_counts, v41_vision=None):
+    """Validate one DeepSeek-V4.1 4D patch batch against its grid rows and token counts."""
+    from .config_view import v41_image_tokens, v41_patch_row_values
+
+    if (
+        pixel.ndim != 4
+        or pixel.shape[1] != 3
+        or pixel.shape[2] <= 0
+        or pixel.shape[2] != pixel.shape[3]
+    ):
+        raise ValueError(f"invalid DeepSeek-V4.1 patch tensor shape {list(pixel.shape)}")
+    if len(grid_rows) != len(token_counts):
+        raise ValueError("DeepSeek-V4.1 token counts do not match grid items")
+    if v41_vision is not None:
+        patch_size, downsample_ratio = v41_vision
+        row_values = math.prod(pixel.shape[1:])
+        expected_row_values = v41_patch_row_values(patch_size)
+        if row_values != expected_row_values:
+            raise ValueError(
+                f"DeepSeek-V4.1 patch row holds {row_values} values, expected {expected_row_values}"
+            )
+    else:
+        downsample_ratio = None
+
+    offset = 0
+    total_rows = int(pixel.shape[0])
+    validated = []
+    for row, token_count in zip(grid_rows, token_counts):
+        if len(row) != 3 or any(type(v) is not int for v in row):
+            raise ValueError(f"invalid DeepSeek-V4.1 grid row: {row!r}")
+        t_dim, n_vit_h, n_vit_w = row[0], row[1], row[2]
+        if t_dim != 1 or n_vit_h <= 0 or n_vit_w <= 0:
+            raise ValueError(f"invalid DeepSeek-V4.1 grid row: [{t_dim}, {n_vit_h}, {n_vit_w}]")
+        if downsample_ratio is not None:
+            expected_tokens = v41_image_tokens(n_vit_h, n_vit_w, downsample_ratio)
+            if int(token_count) != expected_tokens:
+                raise ValueError(
+                    f"DeepSeek-V4.1 token count {int(token_count)} disagrees with grid "
+                    f"{n_vit_h}x{n_vit_w} ({expected_tokens} tokens)"
+                )
+        patches = n_vit_h * n_vit_w
+        if offset + patches > total_rows:
+            raise ValueError("DeepSeek-V4.1 patch tensor truncated relative to grid_thw")
+        validated.append((n_vit_h, n_vit_w, offset, offset + patches))
+        offset += patches
+    if offset != total_rows:
+        raise ValueError(
+            f"DeepSeek-V4.1 patch rows ({total_rows}) disagree with grid_thw total ({offset})"
+        )
+    return validated
+
+
+def _build_deepseek_v41_mm_items(pixel, grid_rows, token_counts, modality, v41_vision=None):
+    """Slice a batched DeepSeek-V4.1 4D patch tensor into per-image ``MultimodalDataItem``s."""
+    from .prepared_input import _import_mm_item_types
+
+    validated = _validate_deepseek_v41_batch(pixel, grid_rows, token_counts, v41_vision)
+    MultimodalDataItem, _ = _import_mm_item_types()
+    return [
+        MultimodalDataItem(
+            modality=modality,
+            feature=pixel[start:end],
+            model_specific_data={"n_vit_h": n_vit_h, "n_vit_w": n_vit_w},
+        )
+        for n_vit_h, n_vit_w, start, end in validated
+    ]
+
+
+def _normalize_feature_output(output, expected_token_counts=None):
+    """Normalize a 2D tensor or sequence of per-item tensors into one 2D tensor."""
+    import torch
+
+    tensor_cls = getattr(torch, "Tensor", None)
+
+    def _to_2d(value):
+        if tensor_cls is not None and not isinstance(value, tensor_cls):
+            raise ValueError("encoder get_feature_fn must return non-scalar tensors")
+        shape = getattr(value, "shape", None)
+        if shape is None or len(shape) == 0:
+            raise ValueError("encoder get_feature_fn must return non-scalar tensors")
+        if len(shape) != 2:
+            return value.reshape(-1, shape[-1])
+        return value
+
+    if isinstance(output, (list, tuple)):
+        if not output:
+            raise ValueError("encoder get_feature_fn returned an empty embedding sequence")
+        normalized = [_to_2d(elem) for elem in output]
+        if expected_token_counts is not None:
+            if len(normalized) != len(expected_token_counts):
+                raise ValueError(
+                    "encoder get_feature_fn returned "
+                    f"{len(normalized)} tensors for {len(expected_token_counts)} items"
+                )
+            for idx, (elem, expected) in enumerate(zip(normalized, expected_token_counts)):
+                if elem.shape[0] != expected:
+                    raise ValueError(
+                        f"encoder get_feature_fn item {idx} returned {elem.shape[0]} rows, "
+                        f"expected {expected}"
+                    )
+        return normalized[0] if len(normalized) == 1 else torch.cat(normalized, dim=0)
+    return _to_2d(output)
 
 
 def _build_stable_identity_namespace(encoder, processor_contract):
@@ -190,6 +622,14 @@ def _build_stable_identity_namespace(encoder, processor_contract):
             vision_cfg = {k: v for k, v in vars(vision_cfg).items() if not k.startswith("_")}
         vision_cfg.pop("_name_or_path", None)
         vision_cfg.pop("model_path", None)
+    elif model_type == "deepseek_v41" and hf_config is not None:
+        flattened = {
+            attr: getattr(hf_config, attr)
+            for attr in _DEEPSEEK_V41_VISION_ATTRS
+            if hasattr(hf_config, attr)
+        }
+        if flattened:
+            vision_cfg = flattened
     payload = json.dumps(
         {
             "v": "smg-epd-item-id-v1",
@@ -206,7 +646,15 @@ def _build_stable_identity_namespace(encoder, processor_contract):
     return hashlib.sha256(payload).digest()
 
 
-def _hash_materialized_item(stable_ns, modality_name, pixel_slice, grid_row, second_per_grid=None):
+def _hash_materialized_item(
+    stable_ns,
+    modality_name,
+    pixel_slice,
+    grid_row,
+    second_per_grid=None,
+    video_timestamps=None,
+    video_timestamps_present=False,
+):
     """Compute a deterministic 32-byte content digest from preprocessed item features."""
     import torch
 
@@ -227,17 +675,27 @@ def _hash_materialized_item(stable_ns, modality_name, pixel_slice, grid_row, sec
         hasher.update(spg_bytes)
     else:
         hasher.update(b"\x00\x00\x00\x00")
+    _update_hasher_video_timestamps(hasher, video_timestamps, present=video_timestamps_present)
     hasher.update(memoryview(flat.view(torch.uint8).numpy()))
     return hasher.digest()
 
 
-def _hash_batch_items(stable_ns, modality, pixel, grid_rows, get_num_patches, spg_tensor=None):
+def _hash_batch_items(
+    stable_ns,
+    modality,
+    pixel,
+    grid_rows,
+    get_num_patches,
+    spg_tensor=None,
+    video_timestamps=None,
+):
     """Hash every item slice in a materialized batch; return None if shapes mismatch."""
     if pixel.ndim == 0:
         return None
     total_patches = int(pixel.shape[0])
     offset = 0
     keys = []
+    vts_present = video_timestamps is not None
     for row_idx, row in enumerate(grid_rows):
         patches = int(get_num_patches(row, modality))
         if patches <= 0 or offset + patches > total_patches:
@@ -249,9 +707,16 @@ def _hash_batch_items(stable_ns, modality, pixel, grid_rows, get_num_patches, sp
                 if len(spg_tensor) == len(grid_rows)
                 else spg_tensor
             )
+        item_ts = video_timestamps[row_idx] if vts_present else None
         keys.append(
             _hash_materialized_item(
-                stable_ns, modality.name, pixel[offset : offset + patches], row, item_spg
+                stable_ns,
+                modality.name,
+                pixel[offset : offset + patches],
+                row,
+                item_spg,
+                item_ts,
+                vts_present,
             )
         )
         offset += patches
@@ -268,8 +733,13 @@ class RustPreprocessorBridge:
         *,
         stable_identity_ns=None,
         identity_sink=None,
+        pinned_embeddings_source=None,
+        rank=0,
         tp_size=1,
         item_cache_enabled=None,
+        model_type=None,
+        v41_vision=None,
+        v41_output_cls=None,
     ):
         """Wrap SGLang's encoder preprocessor to consume immutable Rust-produced artifacts."""
         self.original = original
@@ -280,20 +750,52 @@ class RustPreprocessorBridge:
             else hashlib.sha256(b"smg-epd-item-id-v1:default").digest()
         )
         self.identity_sink = identity_sink
+        self.pinned_embeddings_source = pinned_embeddings_source
+        self.rank = int(rank)
         self.tp_size = max(1, int(tp_size))
+        self.model_type = model_type
+        self.v41_vision = v41_vision
+        self._v41_output_cls = (
+            v41_output_cls
+            if v41_output_cls is not None or model_type != "deepseek_v41"
+            else _import_encoder_preprocess_output()
+        )
         self._item_cache_enabled = (
             bool(item_cache_enabled)
             if item_cache_enabled is not None
-            else (self.tp_size == 1 and _item_cache_budget_bytes() > 0)
+            else (self.rank == 0 and self.tp_size == 1 and _item_cache_budget_bytes() > 0)
         )
 
+    def _resolve_pinned_hits(self, art_v2, req_id, expected_count, kind):
+        """Return ``(pinned_list, rank0_error)`` on rank 0, or ``(None, None)`` on followers."""
+        if self.rank != 0:
+            return None, None
+        req_pinned = art_v2.get("pinned_embeddings")
+        if (
+            req_pinned is None
+            and isinstance(req_id, str)
+            and req_id
+            and self.pinned_embeddings_source is not None
+        ):
+            req_pinned = self.pinned_embeddings_source.get(req_id)
+        if not isinstance(req_pinned, list) or len(req_pinned) != expected_count:
+            err = f"invalid managed {kind} artifact layout"
+            if self.tp_size == 1:
+                raise ValueError(err)
+            return None, err
+        return req_pinned, None
+
     def supports_modality(self, modality):
-        """Return True only for IMAGE and VIDEO modalities supported by managed EPD."""
+        """Return True only for modalities supported by managed EPD for the served model."""
+        if self.model_type == "deepseek_v41":
+            return modality.name == "IMAGE"
         return modality.name in ("IMAGE", "VIDEO")
 
     def get_num_patches(self, grid, modality):
         """Delegate patch-count calculation to the native preprocessor for supported modalities."""
         if not self.supports_modality(modality):
+            if self.model_type == "deepseek_v41" and modality.name == "VIDEO":
+                raise ValueError("managed DeepSeek-V4.1 encoder supports image modality only")
             raise ValueError("managed encoder supports image and video artifacts only")
         return self.original.get_num_patches(grid, modality)
 
@@ -330,6 +832,8 @@ class RustPreprocessorBridge:
         from sglang.srt.disaggregation.encoder.preprocessor import EncoderPreprocessResult
 
         if not self.supports_modality(modality):
+            if self.model_type == "deepseek_v41" and modality.name == "VIDEO":
+                raise ValueError("managed DeepSeek-V4.1 encoder supports image modality only")
             raise ValueError("managed encoder refuses non-image/video preprocessing")
         is_video = modality.name == "VIDEO"
         feature_key = "pixel_values_videos" if is_video else "pixel_values"
@@ -340,16 +844,28 @@ class RustPreprocessorBridge:
             else (lambda row, _mod: int(row[0]) * int(row[1]) * int(row[2]))
         )
         need_legacy_keys = self.identity_sink is not None or self._item_cache_enabled
+        is_deepseek_v41 = self.model_type == "deepseek_v41"
         pixels, grids, counts, items_per_req, second_per_grids, all_keys = [], [], [], [], [], []
+        video_timestamps_all = []
+        v41_items = []
+        v41_grid_rows = []
+        v41_token_counts = []
         pinned_embs = []
         pixel_item_indices = []
+        batch_rids = []
         has_cache_hit = False
+        rank0_cache_error = None
         has_second_per_grid = None
+        has_video_timestamps = None
         all_keys_valid = True
         total_item_offset = 0
         sg = None
 
         for request in requests:
+            if isinstance(request, dict):
+                batch_req_id = request.get("req_id")
+                if isinstance(batch_req_id, str) and batch_req_id:
+                    batch_rids.append(batch_req_id)
             art_v2 = _extract_artifact_v2(request)
             if art_v2 is not None:
                 kind = art_v2.get("kind")
@@ -359,24 +875,30 @@ class RustPreprocessorBridge:
                     item_keys_hex = art_v2.get("item_keys") or []
                     grid_rows = art_v2.get("grid_thw") or []
                     token_counts = art_v2.get("token_counts") or []
-                    req_pinned = art_v2.get("pinned_embeddings") or []
                     item_count = len(grid_rows)
                     if (
                         item_count != len(request["mm_items"])
                         or len(item_keys_hex) != item_count
                         or len(token_counts) != item_count
-                        or len(req_pinned) != item_count
                     ):
                         raise ValueError("invalid managed cache_hit artifact layout")
+                    req_id = request.get("req_id")
+                    req_pinned, pinned_err = self._resolve_pinned_hits(
+                        art_v2, req_id, item_count, "cache_hit"
+                    )
+                    if pinned_err is not None and rank0_cache_error is None:
+                        rank0_cache_error = pinned_err
                     grid = torch.tensor(grid_rows, dtype=torch.int64)
                     if grid.ndim != 2 or grid.shape[1] != 3:
                         raise ValueError("invalid Rust media grid")
                     req_keys = [bytes.fromhex(k) for k in item_keys_hex]
                     grids.append(grid)
                     counts.extend(int(c) for c in token_counts)
-                    pinned_embs.extend(req_pinned)
+                    if req_pinned is not None:
+                        pinned_embs.extend(req_pinned)
+                    elif self.rank == 0:
+                        pinned_embs.extend([None] * item_count)
                     items_per_req.append(item_count)
-                    req_id = request.get("req_id")
                     if isinstance(req_id, str) and req_id and self.identity_sink is not None:
                         self.identity_sink[req_id] = list(item_keys_hex)
                     all_keys.extend(req_keys)
@@ -384,8 +906,51 @@ class RustPreprocessorBridge:
                     total_item_offset += item_count
                     continue
 
-                if kind != "compact":
+                if kind not in ("compact", "partial_cache_hit"):
                     raise ValueError(f"unsupported managed artifact_v2 kind: {kind!r}")
+
+                is_partial_hit = kind == "partial_cache_hit"
+                expected_items = len(request["mm_items"])
+                hit_indices = None
+                miss_indices = None
+                hit_grid_rows = None
+                hit_token_counts = None
+                hit_pinned = None
+                hit_keys = None
+                if is_partial_hit:
+                    if is_video:
+                        raise ValueError("partial_cache_hit artifact is supported for images only")
+                    hit_indices = art_v2.get("hit_indices")
+                    miss_indices = art_v2.get("miss_indices")
+                    _validate_partial_indices(hit_indices, miss_indices, expected_items)
+                    hit_keys_hex = art_v2.get("item_keys") or []
+                    hit_grid_rows = art_v2.get("grid_thw") or []
+                    hit_token_counts = art_v2.get("token_counts") or []
+                    hit_count = len(hit_indices)
+                    if (
+                        len(hit_keys_hex) != hit_count
+                        or len(hit_grid_rows) != hit_count
+                        or len(hit_token_counts) != hit_count
+                        or any(not isinstance(k, str) for k in hit_keys_hex)
+                        or any(type(c) is not int or c <= 0 for c in hit_token_counts)
+                        or any(
+                            not isinstance(row, (list, tuple)) or len(row) != 3
+                            for row in hit_grid_rows
+                        )
+                    ):
+                        raise ValueError("invalid managed partial_cache_hit artifact layout")
+                    hit_pinned, pinned_err = self._resolve_pinned_hits(
+                        art_v2, request.get("req_id"), hit_count, "partial_cache_hit"
+                    )
+                    if pinned_err is not None and rank0_cache_error is None:
+                        rank0_cache_error = pinned_err
+                    hit_grid = torch.tensor(hit_grid_rows, dtype=torch.int64)
+                    if hit_grid.ndim != 2 or hit_grid.shape[1] != 3:
+                        raise ValueError("invalid Rust media grid")
+                    hit_keys = [bytes.fromhex(k) for k in hit_keys_hex]
+                    expected_compact_items = len(miss_indices)
+                else:
+                    expected_compact_items = expected_items
 
                 batches = art_v2.get("batches") or []
                 if not batches:
@@ -406,6 +971,9 @@ class RustPreprocessorBridge:
                     copy_pixels = True
 
                 item_count = 0
+                req_counts = []
+                req_grid_rows = []
+                req_grids = []
                 req_keys = []
                 req_keys_valid = True
                 for batch in batches:
@@ -422,12 +990,21 @@ class RustPreprocessorBridge:
                     if grid.dtype != torch.int64 or grid.ndim != 2 or grid.shape[1] != 3:
                         raise ValueError("invalid Rust media grid")
                     spg_tensor = None
+                    batch_video_timestamps = None
+                    raw_video_timestamps = batch.get("video_timestamps")
                     if is_video:
                         batch_spg = batch.get("second_per_grid_ts")
                         batch_has_spg = batch_spg is not None
+                        batch_has_vts = raw_video_timestamps is not None
+                        if batch_has_spg and batch_has_vts:
+                            raise ValueError("conflicting Rust video timing metadata")
                         if has_second_per_grid is None:
                             has_second_per_grid = batch_has_spg
                         elif batch_has_spg != has_second_per_grid:
+                            raise ValueError("inconsistent Rust video timing metadata")
+                        if has_video_timestamps is None:
+                            has_video_timestamps = batch_has_vts
+                        elif batch_has_vts != has_video_timestamps:
                             raise ValueError("inconsistent Rust video timing metadata")
                         if batch_has_spg:
                             spg_shape = batch.get("second_per_grid_shape") or [len(batch_spg)]
@@ -435,30 +1012,35 @@ class RustPreprocessorBridge:
                                 spg_shape
                             )
                             second_per_grids.append(spg_tensor)
-                    counts.extend(
-                        self._batch_token_counts_from_lengths(
-                            batch["placeholder_lengths"], grid, modality, is_video
-                        )
+                        if batch_has_vts:
+                            batch_video_timestamps = _validate_video_timestamps(
+                                raw_video_timestamps, grid_rows
+                            )
+                            video_timestamps_all.extend(batch_video_timestamps)
+                    elif raw_video_timestamps is not None:
+                        raise ValueError("video_timestamps metadata is supported for videos only")
+                    batch_counts = self._batch_token_counts_from_lengths(
+                        batch["placeholder_lengths"], grid, modality, is_video
                     )
+                    req_counts.extend(batch_counts)
+                    if is_deepseek_v41:
+                        _validate_deepseek_v41_batch(
+                            pixel, grid_rows, batch_counts, self.v41_vision
+                        )
+                        v41_grid_rows.extend(grid_rows)
+                        v41_token_counts.extend(batch_counts)
                     item_hashes = batch.get("item_hashes") or []
                     if req_keys_valid and len(item_hashes) == len(grid_rows):
-                        for row_idx, (rust_hash, row) in enumerate(zip(item_hashes, grid_rows)):
-                            item_spg = None
-                            if spg_tensor is not None:
-                                item_spg = (
-                                    spg_tensor[row_idx : row_idx + 1]
-                                    if len(spg_tensor) == len(grid_rows)
-                                    else spg_tensor
-                                )
-                            req_keys.append(
-                                _derive_item_key_from_rust_hash(
-                                    self.stable_identity_ns,
-                                    modality.name,
-                                    rust_hash,
-                                    row,
-                                    item_spg,
-                                )
+                        req_keys.extend(
+                            _derive_compact_batch_keys(
+                                self.stable_identity_ns,
+                                modality.name,
+                                item_hashes,
+                                grid_rows,
+                                spg_tensor,
+                                batch_video_timestamps,
                             )
+                        )
                     elif req_keys_valid and need_legacy_keys:
                         batch_keys = _hash_batch_items(
                             self.stable_identity_ns,
@@ -467,6 +1049,7 @@ class RustPreprocessorBridge:
                             grid_rows,
                             get_patches,
                             spg_tensor,
+                            batch_video_timestamps,
                         )
                         if batch_keys is None:
                             req_keys_valid = False
@@ -475,21 +1058,67 @@ class RustPreprocessorBridge:
                     else:
                         req_keys_valid = False
                     pixels.append(pixel)
-                    grids.append(grid)
+                    req_grids.append(grid)
+                    if is_partial_hit:
+                        req_grid_rows.extend(grid_rows)
                     item_count += len(grid)
-                if item_count != len(request["mm_items"]):
+                if item_count != expected_compact_items:
                     raise ValueError("Rust artifact lost a media occurrence")
-                items_per_req.append(item_count)
-                pinned_embs.extend([None] * item_count)
-                pixel_item_indices.extend(range(total_item_offset, total_item_offset + item_count))
-                total_item_offset += item_count
-                if req_keys_valid and len(req_keys) == item_count:
-                    req_id = request.get("req_id")
-                    if isinstance(req_id, str) and req_id and self.identity_sink is not None:
-                        self.identity_sink[req_id] = [key.hex() for key in req_keys]
-                    all_keys.extend(req_keys)
+                if is_partial_hit:
+                    full_grid_rows = [None] * expected_items
+                    full_counts = [0] * expected_items
+                    full_pinned = [None] * expected_items if hit_pinned is not None else None
+                    full_keys = (
+                        [None] * expected_items
+                        if (req_keys_valid and len(req_keys) == item_count)
+                        else None
+                    )
+                    for pos, orig_idx in enumerate(hit_indices):
+                        full_grid_rows[orig_idx] = hit_grid_rows[pos]
+                        full_counts[orig_idx] = int(hit_token_counts[pos])
+                        if full_pinned is not None:
+                            full_pinned[orig_idx] = hit_pinned[pos]
+                        if full_keys is not None:
+                            full_keys[orig_idx] = hit_keys[pos]
+                    for pos, orig_idx in enumerate(miss_indices):
+                        full_grid_rows[orig_idx] = req_grid_rows[pos]
+                        full_counts[orig_idx] = req_counts[pos]
+                        if full_keys is not None:
+                            full_keys[orig_idx] = req_keys[pos]
+                    grids.append(torch.tensor(full_grid_rows, dtype=torch.int64))
+                    counts.extend(full_counts)
+                    if full_pinned is not None:
+                        pinned_embs.extend(full_pinned)
+                    elif self.rank == 0:
+                        pinned_embs.extend([None] * expected_items)
+                    pixel_item_indices.extend(total_item_offset + idx for idx in miss_indices)
+                    items_per_req.append(expected_items)
+                    has_cache_hit = True
+                    total_item_offset += expected_items
+                    if full_keys is not None:
+                        req_id = request.get("req_id")
+                        if isinstance(req_id, str) and req_id and self.identity_sink is not None:
+                            self.identity_sink[req_id] = [key.hex() for key in full_keys]
+                        all_keys.extend(full_keys)
+                    else:
+                        all_keys_valid = False
                 else:
-                    all_keys_valid = False
+                    grids.extend(req_grids)
+                    counts.extend(req_counts)
+                    items_per_req.append(item_count)
+                    if self.rank == 0:
+                        pinned_embs.extend([None] * item_count)
+                    pixel_item_indices.extend(
+                        range(total_item_offset, total_item_offset + item_count)
+                    )
+                    total_item_offset += item_count
+                    if req_keys_valid and len(req_keys) == item_count:
+                        req_id = request.get("req_id")
+                        if isinstance(req_id, str) and req_id and self.identity_sink is not None:
+                            self.identity_sink[req_id] = [key.hex() for key in req_keys]
+                        all_keys.extend(req_keys)
+                    else:
+                        all_keys_valid = False
                 continue
 
             # Legacy protobuf artifact path (retained for backward compatibility and unit tests).
@@ -523,10 +1152,20 @@ class RustPreprocessorBridge:
                         has_second_per_grid = batch_has_spg
                     elif batch_has_spg != has_second_per_grid:
                         raise ValueError("inconsistent Rust video timing metadata")
+                    if has_video_timestamps is None:
+                        has_video_timestamps = False
+                    elif has_video_timestamps:
+                        raise ValueError("inconsistent Rust video timing metadata")
                     if batch_has_spg:
                         spg_tensor = _tensor(batch.model_specific_tensors["video_second_per_grid"])
                         second_per_grids.append(spg_tensor)
-                counts.extend(self._batch_token_counts(batch, grid, modality, is_video))
+                batch_counts = self._batch_token_counts(batch, grid, modality, is_video)
+                counts.extend(batch_counts)
+                if is_deepseek_v41:
+                    grid_list = grid.tolist()
+                    _validate_deepseek_v41_batch(pixel, grid_list, batch_counts, self.v41_vision)
+                    v41_grid_rows.extend(grid_list)
+                    v41_token_counts.extend(batch_counts)
                 if req_keys_valid:
                     batch_keys = _hash_batch_items(
                         self.stable_identity_ns,
@@ -546,7 +1185,8 @@ class RustPreprocessorBridge:
             if item_count != len(request["mm_items"]):
                 raise ValueError("Rust artifact lost a media occurrence")
             items_per_req.append(item_count)
-            pinned_embs.extend([None] * item_count)
+            if self.rank == 0:
+                pinned_embs.extend([None] * item_count)
             pixel_item_indices.extend(range(total_item_offset, total_item_offset + item_count))
             total_item_offset += item_count
             if req_keys_valid and len(req_keys) == item_count:
@@ -558,8 +1198,14 @@ class RustPreprocessorBridge:
                 all_keys_valid = False
 
         grid = grids[0] if len(grids) == 1 else torch.cat(grids, dim=0)
-        if pixels:
+        has_pixels = bool(pixels)
+        if has_pixels:
             pixel_tensor = pixels[0] if len(pixels) == 1 else torch.cat(pixels, dim=0)
+            pixels.clear()
+            if is_deepseek_v41 and v41_grid_rows:
+                v41_items = _build_deepseek_v41_mm_items(
+                    pixel_tensor, v41_grid_rows, v41_token_counts, modality, self.v41_vision
+                )
         else:
             pixel_tensor = torch.empty((0,), dtype=torch.bfloat16)
         mm_inputs = {feature_key: pixel_tensor, grid_key: grid}
@@ -569,69 +1215,35 @@ class RustPreprocessorBridge:
                 if len(second_per_grids) == 1
                 else torch.cat(second_per_grids, dim=0)
             )
+        if video_timestamps_all:
+            mm_inputs["video_timestamps"] = video_timestamps_all
+        if v41_items and not has_cache_hit:
+            mm_inputs = self._v41_output_cls(mm_inputs, mm_items=v41_items)
         result = EncoderPreprocessResult(mm_inputs=mm_inputs, grid_thw=grid, token_counts=counts)
+        if batch_rids:
+            result._smg_batch_rids = tuple(batch_rids)
         if all_keys_valid and len(all_keys) == len(counts):
             result._smg_item_keys = all_keys
         if has_cache_hit:
-            if not all_keys_valid or len(all_keys) != len(counts):
-                raise ValueError("cannot fuse cache-hit requests with items lacking valid keys")
-            result._smg_pinned_embeddings = pinned_embs
-            if pixels:
+            if self.rank == 0:
+                if rank0_cache_error is None and (
+                    not all_keys_valid or len(all_keys) != len(counts)
+                ):
+                    err = "cannot fuse cache-hit requests with items lacking valid keys"
+                    if self.tp_size == 1:
+                        raise ValueError(err)
+                    rank0_cache_error = err
+                if rank0_cache_error is not None:
+                    result._smg_rank0_cache_error = rank0_cache_error
+                else:
+                    result._smg_pinned_embeddings = pinned_embs
+            result._smg_has_cache_hit = True
+            if has_pixels:
                 result._smg_pixel_item_indices = pixel_item_indices
+                if v41_items:
+                    result._smg_pixel_mm_items = v41_items
+                    result._smg_v41_output_cls = self._v41_output_cls
         return result, items_per_req
-
-
-_SGLANG_CACHE_MB_ENV = "SGLANG_VLM_CACHE_SIZE_MB"
-
-
-def _parse_non_negative_int_env(env_name, raw):
-    """Parse a non-negative integer MB env var, rejecting negative or non-integer values."""
-    try:
-        value = int(raw)
-    except ValueError as exc:
-        raise ValueError(f"{env_name} must be a non-negative integer, got {raw!r}") from exc
-    if value < 0:
-        raise ValueError(f"{env_name} must be a non-negative integer, got {raw!r}")
-    return value
-
-
-def _item_cache_budget_bytes():
-    """Return configured per-item encoder cache budget in bytes, or 0 when disabled.
-
-    Validates ``SMG_SGLANG_ENCODER_ITEM_CACHE_MB`` strictly when set; when unset, honors
-    ``SGLANG_VLM_CACHE_SIZE_MB`` if set, or derives a container-safe default bounded by
-    1/16 of available container/host RAM (1/8 of the 50% encoder context budget, capped at
-    ``_DEFAULT_ITEM_CACHE_MB``).
-    """
-    raw = os.environ.get(ITEM_CACHE_MB_ENV)
-    if raw is not None:
-        return _parse_non_negative_int_env(ITEM_CACHE_MB_ENV, raw.strip()) * 1024 * 1024
-    sglang_raw = os.environ.get(_SGLANG_CACHE_MB_ENV)
-    if sglang_raw is not None and sglang_raw.strip() != "":
-        return _parse_non_negative_int_env(_SGLANG_CACHE_MB_ENV, sglang_raw.strip()) * 1024 * 1024
-    default_bytes = _DEFAULT_ITEM_CACHE_MB * 1024 * 1024
-    from .epd_launcher import available_memory_bytes
-
-    mem_bytes = available_memory_bytes()
-    if mem_bytes is not None and mem_bytes > 0:
-        return min(default_bytes, mem_bytes // 16)
-    return default_bytes
-
-
-def _encoder_item_cache_budget_bytes(encoder):
-    """Return the startup-resolved per-item cache budget cached on ``encoder``."""
-    cached = getattr(encoder, "_smg_item_cache_budget_bytes", None)
-    if cached is not None:
-        return cached
-    budget = _item_cache_budget_bytes()
-    encoder._smg_item_cache_budget_bytes = budget
-    return budget
-
-
-def _distinct_host_tensor_bytes(tensors):
-    """Count each live CPU tensor once when a request can retain it past eviction."""
-    unique = {id(t): t for t in tensors if t is not None and t.device.type == "cpu"}
-    return sum(t.nbytes for t in unique.values())
 
 
 def native_host_cache_bytes(encoder):
@@ -646,84 +1258,11 @@ def native_host_cache_bytes(encoder):
     return (prefix + pinned) * _resolve_encoder_tp_size(encoder)
 
 
-class PerItemEmbeddingCache:
-    """Thread-safe LRU cache keyed by per-item preprocessed image features."""
-
-    def __init__(self, max_bytes):
-        """Initialize the LRU embedding cache with a byte capacity cap."""
-        self.max_bytes = max(0, int(max_bytes))
-        self.current_bytes = 0
-        self._entries = OrderedDict()
-        self._lock = threading.Lock()
-        self._pending_evictions = []
-        self.hits = 0
-        self.misses = 0
-
-    def __len__(self):
-        """Return the number of cached item embeddings."""
-        with self._lock:
-            return len(self._entries)
-
-    def contains(self, key):
-        """Return whether `key` is currently resident in the cache."""
-        with self._lock:
-            return key in self._entries
-
-    def get(self, key):
-        """Look up a cached item embedding and mark it most-recently used."""
-        with self._lock:
-            entry = self._entries.get(key)
-            if entry is None:
-                self.misses += 1
-                return None
-            self._entries.move_to_end(key)
-            self.hits += 1
-            return entry
-
-    def put(self, key, tensor):
-        """Insert a tensor into the cache, evicting LRU entries as needed, and return eviction count."""
-        if self.max_bytes <= 0:
-            return 0
-        nbytes = int(tensor.numel()) * int(tensor.element_size())
-        if nbytes <= 0 or nbytes > self.max_bytes:
-            return 0
-        evictions = 0
-        with self._lock:
-            prev = self._entries.pop(key, None)
-            if prev is not None:
-                self.current_bytes -= int(prev.numel()) * int(prev.element_size())
-            while self.current_bytes + nbytes > self.max_bytes and self._entries:
-                evicted_key, evicted = self._entries.popitem(last=False)
-                self.current_bytes -= int(evicted.numel()) * int(evicted.element_size())
-                if isinstance(evicted_key, (bytes, bytearray)):
-                    self._pending_evictions.append(evicted_key.hex())
-                evictions += 1
-            self._entries[key] = tensor
-            self.current_bytes += nbytes
-        return evictions
-
-    def drain_evictions(self):
-        """Return and clear hex-encoded keys evicted since the last drain."""
-        with self._lock:
-            if not self._pending_evictions:
-                return []
-            drained = self._pending_evictions
-            self._pending_evictions = []
-            return drained
-
-    def clear(self):
-        """Evict all cached entries and queue their keys for Rust pre-decode cache feedback."""
-        with self._lock:
-            for evicted_key in self._entries:
-                if isinstance(evicted_key, (bytes, bytearray)):
-                    self._pending_evictions.append(evicted_key.hex())
-            self._entries.clear()
-            self.current_bytes = 0
-
-
 def _compute_image_item_keys(encoder, ctx):
     """Compute per-item content keys from preprocessed pixel_values and grid_thw."""
     mm_inputs = ctx.preprocess_result.mm_inputs
+    if getattr(mm_inputs, "mm_items", None) is not None:
+        return None
     if not isinstance(mm_inputs, dict) or set(mm_inputs.keys()) != {
         "pixel_values",
         "image_grid_thw",
@@ -736,7 +1275,7 @@ def _compute_image_item_keys(encoder, ctx):
     if len(grid_rows) != ctx.num_items:
         return None
     pixel_cpu = pixel_values.detach()
-    if pixel_cpu.is_cuda:
+    if pixel_cpu.device.type != "cpu":
         pixel_cpu = pixel_cpu.cpu()
     ns = hashlib.sha256(
         (getattr(encoder, "cache_namespace", "") or "").encode("utf-8", errors="replace")
@@ -756,6 +1295,8 @@ def _record_item_cache_metrics(ctx, cache, hit_count, hit_tokens, total_tokens, 
         metrics_collector.record_cache_tokens(hit_tokens, total_tokens, modality="image")
     if hasattr(metrics_collector, "record_cache_files"):
         metrics_collector.record_cache_files(hit_count, ctx.num_items, modality="image")
+    if cache is not None and callable(getattr(cache, "drain_async_evictions", None)):
+        evictions += cache.drain_async_evictions()
     if evictions > 0 and hasattr(metrics_collector, "inc_cache_evictions"):
         metrics_collector.inc_cache_evictions(modality="image", count=evictions)
     if cache is not None and hasattr(metrics_collector, "set_cache_state"):
@@ -781,6 +1322,703 @@ def _resolve_encoder_tp_size(encoder) -> int:
     return 1
 
 
+async def _sync_and_confirm(event, device_sync, confirmed_box=None, attempted_box=None):
+    """Await device sync off-loop, updating ``confirmed_box[0]`` on completion even when re-raising."""
+    event_sync = getattr(event, "synchronize", None) if event is not None else None
+    sync_fn = (
+        event_sync if callable(event_sync) else (device_sync if callable(device_sync) else None)
+    )
+    if sync_fn is None:
+        return False, False
+    ran, done = [False], [False]
+
+    def _run():
+        ran[0] = True
+        if attempted_box is not None:
+            attempted_box[0] = True
+        sync_fn()
+        done[0] = True
+        if confirmed_box is not None:
+            confirmed_box[0] = True
+
+    try:
+        await run_uninterruptible(None, _run)
+    except asyncio.CancelledError:
+        return done[0], True
+    except RuntimeError:
+        if not ran[0]:
+            _run()
+        raise
+    return done[0], False
+
+
+async def _assemble_embedding_slices(
+    slices,
+    target_device,
+    *,
+    staging_pool=None,
+    req_id=None,
+    items_per_req=None,
+    owner=None,
+    keepalive=None,
+    encoder=None,
+    batch_rids=(),
+):
+    """Assemble ``[t_i, ...]`` slices into one buffer or per-request Mooncake staging slots."""
+    import torch
+
+    first = slices[0]
+    tail_shape, dtype = first.shape[1:], first.dtype
+    row_bytes = math.prod(tail_shape) * int(first.element_size())
+    event = stream = device_sync = None
+    if target_device.type != "cpu":
+        event, stream, device_sync = _prepare_device_sync(target_device)
+    has_fence = target_device.type == "cpu" or event is not None or device_sync is not None
+    pool_ok = (
+        staging_pool is not None
+        and staging_pool.device == target_device
+        and has_fence
+        and hasattr(owner, "__dict__")
+    )
+    groups = []
+    if (
+        pool_ok
+        and items_per_req
+        and len(items_per_req) > 1
+        and len(batch_rids) == len(items_per_req)
+    ):
+        pos = 0
+        for rid, count in zip(batch_rids, items_per_req):
+            req_slices = slices[pos : pos + count]
+            req_tokens = sum(int(t.shape[0]) for t in req_slices)
+            if req_tokens * row_bytes <= 0:
+                groups.clear()
+                break
+            groups.append((rid, req_slices, (req_tokens, *tail_shape), req_tokens * row_bytes))
+            pos += count
+    fused_prestage = bool(groups)
+    if not fused_prestage:
+        total_tokens = sum(int(t.shape[0]) for t in slices)
+        total_nbytes = total_tokens * row_bytes
+        single_ok = (
+            pool_ok
+            and (items_per_req is None or len(items_per_req) == 1)
+            and total_nbytes > 0
+            and isinstance(req_id, str)
+            and bool(req_id)
+        )
+        groups = [
+            (req_id if single_ok else None, slices, (total_tokens, *tail_shape), total_nbytes)
+        ]
+
+    allocs, outs, leases, retained = [], [], [], []
+    alloc = lease = None
+    copy_started = event_recorded = has_async_h2d = has_async_d2d = False
+    confirmed_box, attempted_box = [target_device.type == "cpu"], [False]
+    try:
+        for rid, _, shape, nbytes in groups:
+            alloc = staging_pool.try_alloc(nbytes) if rid is not None else None
+            allocs.append(alloc)
+            cur, alloc = alloc, None
+            outs.append(
+                cur[0].view(dtype).reshape(shape)
+                if cur is not None
+                else torch.empty(shape, dtype=dtype, device=target_device)
+            )
+        copy_started = True
+        with torch.no_grad():
+            for out, (_, req_slices, _, _) in zip(outs, groups):
+                offset, single = 0, len(req_slices) == 1
+                for t in req_slices:
+                    rows = int(t.shape[0])
+                    src = t if t.is_contiguous() else t.contiguous()
+                    is_same = src.device == target_device
+                    nb = (
+                        target_device.type != "cpu"
+                        and has_fence
+                        and (is_same or (src.device.type == "cpu" and _tensor_is_pinned(src)))
+                    )
+                    if nb:
+                        if src is not t:
+                            retained.append(src)
+                        has_async_d2d |= is_same
+                        has_async_h2d |= not is_same
+                    (out if single else out[offset : offset + rows]).copy_(src, non_blocking=nb)
+                    offset += rows
+        any_pool, any_fallback = any(allocs), any(a is None for a in allocs)
+        # Wait off-loop after async H2D (so pinned slices stay alive through DMA),
+        # fused fallback copies (skipping SGLang's full-device sync), non-CUDA async D2D
+        # (including fused pooled slots since epd_plugin only awaits CUDA), and un-fenced slots.
+        need_wait = target_device.type != "cpu" and (
+            has_async_h2d
+            or (any_fallback and fused_prestage)
+            or (has_async_d2d and target_device.type != "cuda" and (any_fallback or fused_prestage))
+            or (any_pool and event is None and device_sync is not None)
+        )
+        if event is not None and (any_pool or need_wait):
+            event.record(stream)
+            event_recorded = True
+        if need_wait:
+            done_ok, cancelled = await _sync_and_confirm(
+                event, device_sync, confirmed_box, attempted_box
+            )
+            if cancelled:
+                raise asyncio.CancelledError
+            if not done_ok:
+                raise RuntimeError("device synchronization did not confirm completion")
+            event = None
+        elif not event_recorded:
+            event = None
+        for out, cur, (rid, _, _, nbytes) in zip(outs, allocs, groups):
+            if cur is not None:
+                lease = staging_pool.acquire_lease(cur[2], event=event)
+                leases.append(lease)
+                cur_lease, lease = lease, None
+                staging_pool.register_prestaged(
+                    out, cur[1], nbytes, cur[2], cur_lease, req_id=rid, owner=owner, event=event
+                )
+        retained.clear()
+        if not fused_prestage:
+            return outs[0]
+        total_shape = (sum(g[2][0] for g in groups), *tail_shape)
+        return _PrestagedBatch(batch_rids, tuple(outs), target_device, total_shape, event)
+    except BaseException:
+        for cur_lease in (*leases, lease):
+            if cur_lease is not None:
+                cur_lease.disarm()
+        if alloc is not None:
+            _rollback_staging_slot(staging_pool, alloc[2], safe=True)
+        rollback_event = None if attempted_box[0] or not event_recorded else event
+        safe = not copy_started or confirmed_box[0]
+        has_device_write = (
+            has_async_h2d or has_async_d2d or (fused_prestage and target_device.type != "cpu")
+        )
+        if not safe and (any(allocs) or has_device_write):
+            safe = _drain_device_copy(event=rollback_event, stream=stream, device_sync=device_sync)
+        for cur in allocs:
+            if cur is not None:
+                _rollback_staging_slot(staging_pool, cur[2], safe=safe)
+        if not safe and has_device_write:
+            _pin_unconfirmed_copy_refs(
+                ([o for o, a in zip(outs, allocs) if a is None], slices, retained, keepalive),
+                encoder=encoder,
+                batch_rids=batch_rids,
+            )
+        raise
+
+
+def _prepare_d2h_copy_stream(encoder, device):
+    """Return ``(device_mod, copy_stream, compute_done)`` for off-loop D2H, or ``None``."""
+    mod = _get_device_module(device) if device.type != "cpu" else None
+    if mod is None or not all(
+        callable(getattr(mod, n, None)) for n in ("Stream", "stream", "Event", "current_stream")
+    ):
+        return None
+    try:
+        streams = vars(encoder).setdefault("_smg_d2h_copy_streams", {})
+        key = (device.type, device.index)
+        copy_stream = streams[key] if key in streams else mod.Stream(device)
+        compute_done = mod.Event()
+        if copy_stream is None or not (
+            callable(getattr(copy_stream, "wait_event", None))
+            or callable(getattr(compute_done, "synchronize", None))
+        ):
+            return None
+        compute_done.record(mod.current_stream(device))
+        streams[key] = copy_stream
+        return mod, copy_stream, compute_done
+    except Exception as exc:
+        logger.warning("Async D2H stream fence failed; falling back to sync copy: %s", _err(exc))
+        return None
+
+
+def _schedule_miss_cache_inserts(encoder, cache, keys, miss_pairs, target_device, reserve_cpu):
+    """Populate ``cache`` from miss slices synchronously on CPU or off-loop on accelerators."""
+    import torch
+
+    if cache is None or cache.max_bytes <= 0:
+        return 0
+    eligible, seen = [], set()
+    for src, item_idx in miss_pairs:
+        key, nbytes = keys[item_idx], int(src.nbytes)
+        if key not in seen and 0 < nbytes <= cache.max_bytes and not cache.contains(key):
+            seen.add(key)
+            eligible.append((key, src, nbytes))
+    if not eligible:
+        return 0
+    d2h = _prepare_d2h_copy_stream(encoder, target_device)
+    if d2h is not None and callable(getattr(cache, "offload_misses", None)):
+        cache.offload_misses(eligible, *d2h, target_device, reserve_cpu)
+        return 0
+    evictions = 0
+    for key, src, nbytes in eligible:
+        try:
+            copy_mem = reserve_cpu(nbytes) if reserve_cpu is not None else None
+        except MemoryError:
+            continue
+        host_copy = src.detach().to(device="cpu", copy=True, memory_format=torch.contiguous_format)
+        evictions += cache.put(key, host_copy)
+        del host_copy, copy_mem
+    return evictions
+
+
+_TP_CACHE_FALLBACK = 0
+_TP_CACHE_MANAGED = 1
+_TP_CACHE_ERROR = 2
+_TP_CPU_SYNC_UNSET = object()
+_INFLIGHT_D2H_WAIT_SECONDS = 0.05
+
+
+def _is_dist_initialized(torch_mod):
+    """Return True when ``torch.distributed`` is initialized."""
+    dist = getattr(torch_mod, "distributed", None)
+    is_init = getattr(dist, "is_initialized", None)
+    return bool(callable(is_init) and is_init())
+
+
+def _resolve_tp_cpu_sync(encoder, tp_size=None):
+    """Return ``(cpu_group, src_rank)`` for TP > 1 CPU collective sync, or ``None``."""
+    size = _resolve_encoder_tp_size(encoder) if tp_size is None else tp_size
+    if size <= 1:
+        return None
+    cached = getattr(encoder, "_smg_tp_cpu_sync", _TP_CPU_SYNC_UNSET)
+    if cached is not _TP_CPU_SYNC_UNSET:
+        return cached
+    try:
+        import torch
+    except ImportError:
+        return None
+    tp_group = getattr(encoder, "_smg_tp_group", None)
+    if tp_group is None:
+        import importlib
+
+        for module_name, getter_name in (
+            ("sglang.srt.runtime_context", "get_parallel"),
+            ("sglang.srt.distributed.parallel_state", "get_tp_group"),
+        ):
+            try:
+                mod = importlib.import_module(module_name)
+            except ModuleNotFoundError as exc:
+                if exc.name and (module_name == exc.name or module_name.startswith(f"{exc.name}.")):
+                    continue
+                raise
+            getter = getattr(mod, getter_name, None)
+            if not callable(getter):
+                continue
+            obj = getter()
+            tp_group = getattr(obj, "tp_group", None) if getter_name == "get_parallel" else obj
+            if tp_group is not None:
+                break
+    if tp_group is None:
+        return None
+    cpu_group = getattr(tp_group, "cpu_group", None)
+    world_size = getattr(tp_group, "world_size", None)
+    if cpu_group is None or (isinstance(world_size, int) and world_size != size):
+        return None
+    if not callable(getattr(getattr(torch, "distributed", None), "broadcast", None)):
+        return None
+    ranks = getattr(tp_group, "ranks", None)
+    src_rank = int(ranks[0]) if ranks else 0
+    return cpu_group, src_rank
+
+
+def _negotiate_tp_item_cache(encoder, rank, tp_size):
+    """Agree across TP ranks at startup on collective availability and cache activation."""
+    try:
+        import torch
+    except ImportError:
+        return None, 0
+    dist = getattr(torch, "distributed", None)
+    all_gather_obj = getattr(dist, "all_gather_object", None)
+    get_ws = getattr(dist, "get_world_size", None)
+    dist_ready = (
+        _is_dist_initialized(torch)
+        and callable(all_gather_obj)
+        and callable(get_ws)
+        and get_ws() == tp_size
+    )
+    if not dist_ready:
+        if rank == 0:
+            logger.info(
+                "Disabling managed per-item embedding cache for tp_size=%d: "
+                "distributed startup sync is unavailable",
+                tp_size,
+            )
+        return None, 0
+
+    get_backend = getattr(dist, "get_backend", None)
+    default_is_gloo = callable(get_backend) and get_backend() == "gloo"
+    new_group = getattr(dist, "new_group", None)
+    is_gloo_avail = getattr(dist, "is_gloo_available", None)
+    gloo_available = default_is_gloo or (
+        callable(new_group) and (not callable(is_gloo_avail) or bool(is_gloo_avail()))
+    )
+    if not gloo_available:
+        if rank == 0:
+            logger.info(
+                "Disabling managed per-item embedding cache for tp_size=%d: "
+                "Gloo backend is unavailable for TP startup sync",
+                tp_size,
+            )
+        return None, 0
+
+    tp_sync = None
+    local_exc = None
+    budget_bytes = 0
+    try:
+        try:
+            tp_sync = _resolve_tp_cpu_sync(encoder, tp_size)
+        except BaseException as exc:
+            local_exc = exc
+        has_sync = tp_sync is not None and local_exc is None
+        if rank == 0 and has_sync:
+            try:
+                budget_bytes = _item_cache_budget_bytes()
+            except BaseException as exc:
+                local_exc = exc
+        want_cache = budget_bytes > 0 and local_exc is None
+        states = [None] * tp_size
+        local_state = (int(rank), bool(has_sync), bool(want_cache), local_exc is not None)
+        destroy_pg = getattr(dist, "destroy_process_group", None)
+        startup_group = None if default_is_gloo else new_group(backend="gloo")
+        try:
+            if startup_group is not None:
+                all_gather_obj(states, local_state, group=startup_group)
+            else:
+                all_gather_obj(states, local_state)
+        finally:
+            if startup_group is not None and callable(destroy_pg):
+                try:
+                    destroy_pg(startup_group)
+                except Exception:
+                    logger.debug("Failed to destroy temporary TP startup Gloo group", exc_info=True)
+        if any(isinstance(s, tuple) and len(s) == 4 and s[3] for s in states):
+            if local_exc is not None:
+                raise local_exc
+            raise RuntimeError("TP item cache initialization failed on peer rank")
+        all_have_sync = all(isinstance(s, tuple) and len(s) == 4 and s[1] for s in states)
+        any_have_sync = any(isinstance(s, tuple) and len(s) == 4 and s[1] for s in states)
+        rank0_wants = any(
+            isinstance(s, tuple) and len(s) == 4 and s[0] == 0 and s[2] for s in states
+        )
+        if not all_have_sync:
+            if rank == 0:
+                if any_have_sync:
+                    logger.warning(
+                        "Disabling managed per-item embedding cache for tp_size=%d: "
+                        "TP CPU sync group is not available on all ranks",
+                        tp_size,
+                    )
+                else:
+                    logger.info(
+                        "Disabling managed per-item embedding cache for tp_size=%d: "
+                        "TP CPU sync group is unavailable",
+                        tp_size,
+                    )
+            return None, 0
+        if not rank0_wants:
+            return None, 0
+        return tp_sync, budget_bytes
+    finally:
+        local_exc = None
+
+
+def _resolve_prestage_target(encoder, ctx, preproc, item_count, keep_on_gpu):
+    """Return ``(active_pool, fused_prestage, prestage_rids, batch_rids, req_id, items_per_req)``."""
+    staging_pool = getattr(encoder, "_smg_mooncake_staging_pool", None)
+    items_per_req = getattr(ctx, "items_per_req", None)
+    req_id = getattr(ctx, "req_id", None)
+    raw_batch_rids = getattr(preproc, "_smg_batch_rids", None)
+    if raw_batch_rids:
+        batch_rids = tuple(r for r in raw_batch_rids if isinstance(r, str) and r)
+    elif isinstance(req_id, str) and req_id:
+        batch_rids = (req_id,)
+    else:
+        batch_rids = ()
+    cand = ()
+    if (
+        keep_on_gpu
+        and staging_pool is not None
+        and not getattr(ctx, "use_global_cache", False)
+        and items_per_req
+    ):
+        if len(items_per_req) == 1 and isinstance(req_id, str) and req_id:
+            cand = (req_id,)
+        elif (
+            getattr(encoder, "_smg_fused_prestaging_enabled", False)
+            and len(items_per_req) > 1
+            and len(batch_rids) == len(items_per_req) == len(set(batch_rids))
+            and all(type(n) is int and n > 0 for n in items_per_req)
+            and sum(items_per_req) == item_count
+        ):
+            cand = batch_rids
+    prestage_rids = (
+        cand if cand and not any(staging_pool.has_prestaged(rid) for rid in cand) else ()
+    )
+    return (
+        staging_pool if prestage_rids else None,
+        len(prestage_rids) > 1,
+        prestage_rids,
+        batch_rids,
+        req_id,
+        items_per_req,
+    )
+
+
+def _dedup_miss_indices(keys, token_counts, miss_indices):
+    """Map each unique miss representative index to all batch indices sharing its identity."""
+    groups = {}
+    first_by_identity = {}
+    for idx in miss_indices:
+        identity = (keys[idx], token_counts[idx])
+        rep = first_by_identity.get(identity)
+        if rep is None:
+            first_by_identity[identity] = idx
+            groups[idx] = [idx]
+        else:
+            groups[rep].append(idx)
+    return groups
+
+
+async def _prepare_rank0_cache_plan(
+    encoder, ctx, preproc, token_counts, smg_keys, pinned_embs, has_cache_hit, protected_keys
+):
+    """Resolve rank-0 hits and misses, returning ``(mode, cache, keys, items, miss_groups)``.
+
+    ``miss_groups`` maps each unique miss's first index to all indices with its key and token count.
+    """
+    rank0_cache_error = getattr(preproc, "_smg_rank0_cache_error", None)
+    if rank0_cache_error is not None:
+        raise ValueError(rank0_cache_error)
+    has_smg_keys = smg_keys is not None or has_cache_hit
+    if getattr(encoder, "_has_native_item_cache", False) and not has_smg_keys:
+        return _TP_CACHE_FALLBACK, None, None, None, None
+
+    budget_bytes = _encoder_item_cache_budget_bytes(encoder)
+    if budget_bytes <= 0 and pinned_embs is None:
+        if has_cache_hit:
+            raise ValueError("partial-pixel cache-hit batch is missing pinned embeddings")
+        return _TP_CACHE_FALLBACK, None, None, None, None
+
+    cache = None
+    try:
+        if budget_bytes > 0:
+            cache = getattr(encoder, "_smg_item_cache", None)
+            if cache is None or cache.max_bytes != budget_bytes:
+                if callable(getattr(cache, "close", None)):
+                    cache.close(wait=False)
+                cache = encoder._smg_item_cache = PerItemEmbeddingCache(budget_bytes)
+
+        keys = smg_keys if smg_keys is not None else _compute_image_item_keys(encoder, ctx)
+        if keys is None or len(keys) != len(token_counts):
+            if has_cache_hit:
+                raise ValueError("partial-pixel cache-hit batch is missing valid per-item keys")
+            return _TP_CACHE_FALLBACK, cache, None, None, None
+
+        if pinned_embs is not None:
+            if len(pinned_embs) != len(keys):
+                raise ValueError("partial-pixel cache-hit batch pinned embeddings length mismatch")
+            cached_items = list(pinned_embs)
+        elif has_cache_hit:
+            raise ValueError("partial-pixel cache-hit batch is missing pinned embeddings")
+        elif cache is not None:
+            cached_items = [None] * len(keys)
+        else:
+            return _TP_CACHE_FALLBACK, cache, None, None, None
+
+        resolved_hits = {
+            (keys[idx], token_counts[idx]): existing
+            for idx, existing in enumerate(cached_items)
+            if existing is not None
+        }
+        if resolved_hits:
+            for idx, existing in enumerate(cached_items):
+                if existing is None:
+                    reused = resolved_hits.get((keys[idx], token_counts[idx]))
+                    if reused is not None:
+                        cached_items[idx] = reused
+
+        if cache is not None:
+            reserve_cpu = getattr(encoder, "_smg_reserve_cpu_bytes", None)
+            can_pin = reserve_cpu is not None and callable(getattr(cache, "unpin_keys", None))
+
+            def _probe_indices(indices):
+                missed_identities = set()
+                for idx in indices:
+                    if cached_items[idx] is not None:
+                        continue
+                    identity = (keys[idx], token_counts[idx])
+                    if identity in resolved_hits:
+                        cached_items[idx] = resolved_hits[identity]
+                        continue
+                    if identity in missed_identities:
+                        continue
+                    val = _get_validated_cache_entry(
+                        cache, keys[idx], can_pin=can_pin, expected_rows=token_counts[idx]
+                    )
+                    if val is not None:
+                        if can_pin:
+                            try:
+                                protected_keys.append(keys[idx])
+                            except BaseException:
+                                cache.unpin_keys((keys[idx],))
+                                raise
+                        resolved_hits[identity] = val
+                        cached_items[idx] = val
+                    else:
+                        missed_identities.add(identity)
+
+            # Probe and protect resident hits first so an in-flight publish cannot evict a needed
+            # LRU entry before lookup, then await any remaining in-flight D2H keys and re-probe.
+            _probe_indices(range(len(cached_items)))
+            pending_indices = [idx for idx, existing in enumerate(cached_items) if existing is None]
+            wait_fn = getattr(cache, "wait_inflight", None)
+            if pending_indices and callable(wait_fn):
+                pending_keys = [keys[idx] for idx in pending_indices]
+                if await wait_fn(pending_keys, timeout=_INFLIGHT_D2H_WAIT_SECONDS) is not False:
+                    _probe_indices(pending_indices)
+
+        miss_indices = [i for i, cached in enumerate(cached_items) if cached is None]
+        pixel_item_indices = getattr(preproc, "_smg_pixel_item_indices", None)
+        if miss_indices and (
+            (pixel_item_indices is not None and not set(miss_indices).issubset(pixel_item_indices))
+            or (pixel_item_indices is None and bool(getattr(preproc, "_smg_has_cache_hit", False)))
+        ):
+            raise ValueError("partial-pixel cache-hit batch is missing pixel slices for misses")
+        miss_groups = _dedup_miss_indices(keys, token_counts, miss_indices)
+        return _TP_CACHE_MANAGED, cache, keys, cached_items, miss_groups
+    except BaseException:
+        if protected_keys and cache is not None:
+            cache.unpin_keys(protected_keys)
+            protected_keys.clear()
+        raise
+
+
+async def _dedup_compute_video_embedding(original, encoder, ctx, *, keep_on_gpu=False):
+    """Reuse ephemeral GPU video embeddings across overlapping TP=1 bursts and intra-request dupes."""
+    import torch
+
+    preproc, store = ctx.preprocess_result, _get_ephemeral_video_store(encoder)
+    rids = getattr(preproc, "_smg_batch_rids", None) or ((ctx.req_id,) if ctx.req_id else ())
+    try:
+        counts = [int(c) for c in preproc.token_counts]
+        n, keys = len(counts), getattr(preproc, "_smg_item_keys", None)
+        if (
+            _resolve_encoder_tp_size(encoder) != 1
+            or len(getattr(ctx, "items_per_req", None) or ()) != 1
+            or not (0 < n == ctx.num_items)
+            or (not keep_on_gpu and n <= 1)
+            or not (keys and len(keys) == n)
+            or _slice_video_preproc_for_forward(preproc, None, n) is None
+            or (not keep_on_gpu and _prefix_mm_cache_enabled(encoder))
+        ):
+            if store is not None and rids:
+                store.release(*rids)
+                rids = ()
+            return await original(encoder, ctx, keep_on_gpu=keep_on_gpu)
+
+        dev = _resolve_encoder_device(encoder) if keep_on_gpu else torch.device("cpu")
+        use_store = store is not None and keep_on_gpu and dev.type != "cpu"
+        hit_items = [
+            store.get(keys[i], expected_rows=counts[i], device=dev) if use_store else None
+            for i in range(n)
+        ]
+        hit_keys = {keys[i] for i, h in enumerate(hit_items) if h is not None}
+        miss_groups = _dedup_miss_indices(
+            keys, counts, [i for i, h in enumerate(hit_items) if h is None]
+        )
+        fwd = list(miss_groups)
+        if not fwd:
+            try:
+                with torch.no_grad():
+                    return hit_items[0].clone() if n == 1 else torch.cat(hit_items, dim=0)
+            except BaseException as exc:
+                if not _is_allocation_oom(exc):
+                    raise
+                logger.warning("Ephemeral GPU video hit copy failed (%s); recomputing", str(exc))
+                store.evict(*hit_keys)
+                hit_items, hit_keys = [None] * n, set()
+                miss_groups = _dedup_miss_indices(keys, counts, range(n))
+                fwd = list(miss_groups)
+        if not hit_keys and len(fwd) >= n and not use_store:
+            return await original(encoder, ctx, keep_on_gpu=keep_on_gpu)
+        bp = _slice_video_preproc_for_forward(preproc, fwd, n)
+        mm_items = (
+            encoder._build_model_mm_items(ctx.mm_feature, bp, fwd, ctx.modality) if bp else None
+        )
+        if not isinstance(mm_items, (list, tuple)) or not mm_items:
+            hit_items = mm_items = bp = None
+            if store is not None and rids:
+                store.release(*rids)
+                rids = ()
+            return await original(encoder, ctx, keep_on_gpu=keep_on_gpu)
+
+        fwd_tokens, t0 = [counts[i] for i in fwd], time.perf_counter()
+        try:
+            with torch.inference_mode():
+                emb = _normalize_feature_output(
+                    ctx.get_feature_fn(mm_items), expected_token_counts=fwd_tokens
+                )
+                emb = emb if keep_on_gpu else emb.cpu()
+        finally:
+            mm_items = bp = None
+        shape = getattr(emb, "shape", None)
+        if not shape or int(shape[0]) != sum(fwd_tokens):
+            got = int(shape[0]) if shape else "shapeless"
+            msg = "Video dedup forward returned %s rows for %d tokens of %d/%d videos; recomputing"
+            logger.warning(msg, got, sum(fwd_tokens), len(fwd), n)
+            hit_items = emb = None
+            if store is not None and rids:
+                store.release(*rids)
+                rids = ()
+            return await original(encoder, ctx, keep_on_gpu=keep_on_gpu)
+
+        srv = sys.modules.get("sglang.srt.disaggregation.encoder.server")
+        collector = getattr(srv, "encoder_metrics_collector", None) if srv else None
+        if collector is not None and not ctx.is_health_check:
+            collector.observe_model_forward(time.perf_counter() - t0, modality="video")
+
+        emb = emb if emb.is_contiguous() else emb.contiguous()
+        slices = (emb,) if len(fwd) == 1 else torch.split(emb, fwd_tokens, dim=0)
+        for slc, rep_idx in zip(slices, fwd):
+            for item_idx in miss_groups[rep_idx]:
+                hit_items[item_idx] = slc
+
+        # Allocate the current request's required output before admitting speculative peer clones.
+        retry_original = False
+        if not hit_keys and len(fwd) == n:
+            result = emb
+        else:
+            try:
+                with torch.no_grad():
+                    result = torch.cat(hit_items, dim=0)
+            except BaseException as exc:
+                if not _is_allocation_oom(exc):
+                    raise
+                logger.warning("Ephemeral GPU video concat failed (%s); recomputing", str(exc))
+                if store is not None and hit_keys:
+                    store.evict(*hit_keys)
+                if store is not None and rids:
+                    store.release(*rids)
+                    rids = ()
+                retry_original = True
+        if retry_original:
+            # Exit the except block first so exc.__traceback__ drops hit_items/emb frames before retry.
+            hit_items = slices = slc = emb = None
+            return await original(encoder, ctx, keep_on_gpu=keep_on_gpu)
+        # Drop consumed hits and release this request's interest before reserving peer clones.
+        hit_items = None
+        if store is not None and rids:
+            store.release(*rids)
+            rids = ()
+        if use_store and emb.device.type != "cpu":
+            await _retain_ephemeral_video_slices(store, keys, slices, fwd, (), emb.device)
+        return result
+    finally:
+        if store is not None and rids:
+            store.release(*rids)
+
+
 async def cached_compute_direct_embedding(original, encoder, ctx, *, keep_on_gpu=False):
     """Cache per-item image embeddings across turns and fused multi-request batches."""
     import torch
@@ -788,146 +2026,229 @@ async def cached_compute_direct_embedding(original, encoder, ctx, *, keep_on_gpu
     preproc = ctx.preprocess_result
     smg_keys = getattr(preproc, "_smg_item_keys", None)
     pinned_embs = getattr(preproc, "_smg_pinned_embeddings", None)
-    has_smg_keys = smg_keys is not None or pinned_embs is not None
+    has_cache_hit = bool(getattr(preproc, "_smg_has_cache_hit", False)) or pinned_embs is not None
+    tp_size = _resolve_encoder_tp_size(encoder)
 
-    if (
-        (getattr(encoder, "_has_native_item_cache", False) and not has_smg_keys)
-        or ctx.is_health_check
-        or getattr(ctx.modality, "name", "") != "IMAGE"
-        or _resolve_encoder_tp_size(encoder) != 1
-        or ctx.num_items <= 0
-    ):
+    if ctx.is_health_check or ctx.num_items <= 0:
         return await original(encoder, ctx, keep_on_gpu=keep_on_gpu)
-
-    budget_bytes = _encoder_item_cache_budget_bytes(encoder)
-    if budget_bytes <= 0 and pinned_embs is None:
-        return await original(encoder, ctx, keep_on_gpu=keep_on_gpu)
-
-    cache = None
-    if budget_bytes > 0:
-        cache = getattr(encoder, "_smg_item_cache", None)
-        if cache is None or cache.max_bytes != budget_bytes:
-            cache = encoder._smg_item_cache = PerItemEmbeddingCache(budget_bytes)
-
-    keys = smg_keys if smg_keys is not None else _compute_image_item_keys(encoder, ctx)
-    if keys is None or len(keys) != len(preproc.token_counts):
-        if pinned_embs is not None:
-            raise ValueError("partial-pixel cache-hit batch is missing valid per-item keys")
+    modality_name = getattr(ctx.modality, "name", "")
+    if modality_name == "VIDEO":
+        return await _dedup_compute_video_embedding(original, encoder, ctx, keep_on_gpu=keep_on_gpu)
+    if modality_name != "IMAGE":
         return await original(encoder, ctx, keep_on_gpu=keep_on_gpu)
 
     token_counts = [int(c) for c in preproc.token_counts]
-    if pinned_embs is not None:
-        if len(pinned_embs) != len(keys):
-            raise ValueError("partial-pixel cache-hit batch pinned embeddings length mismatch")
-        cached_items = list(pinned_embs)
-        if cache is not None:
-            for idx, existing in enumerate(cached_items):
-                if existing is None:
-                    cached_items[idx] = cache.get(keys[idx])
-    elif cache is not None:
-        cached_items = [cache.get(key) for key in keys]
-    else:
+    n_items = len(token_counts)
+    if n_items <= 0:
         return await original(encoder, ctx, keep_on_gpu=keep_on_gpu)
 
-    miss_indices = [i for i, cached in enumerate(cached_items) if cached is None]
-    hit_count = len(keys) - len(miss_indices)
-    hit_tokens = sum(token_counts[i] for i, cached in enumerate(cached_items) if cached is not None)
-    total_tokens = sum(token_counts)
+    tp_sync = None
+    if tp_size > 1:
+        tp_sync = _resolve_tp_cpu_sync(encoder, tp_size)
+        if tp_sync is None:
+            if has_cache_hit:
+                raise ValueError("partial-pixel cache-hit batch requires TP CPU sync group")
+            return await original(encoder, ctx, keep_on_gpu=keep_on_gpu)
 
-    if not miss_indices:
-        if keep_on_gpu:
-            model_dev = (
-                next((p.device for p in encoder.model.parameters()), torch.device("cuda"))
-                if hasattr(encoder, "model")
-                else torch.device("cuda")
-            )
-            out_slices = [
-                t if t.is_cuda else t.to(device=model_dev, non_blocking=False) for t in cached_items
-            ]
+    rank = getattr(encoder, "rank", 0) if tp_size > 1 else 0
+    cache = None
+    keys = None
+    cached_items = None
+    protected_keys = []
+    decision = torch.zeros(n_items + 1, dtype=torch.uint8) if tp_size > 1 else None
+
+    try:
+        if rank == 0:
+            try:
+                mode, cache, keys, cached_items, miss_groups = await _prepare_rank0_cache_plan(
+                    encoder,
+                    ctx,
+                    preproc,
+                    token_counts,
+                    smg_keys,
+                    pinned_embs,
+                    has_cache_hit,
+                    protected_keys,
+                )
+            except BaseException:
+                if tp_size > 1:
+                    decision[0] = _TP_CACHE_ERROR
+                    torch.distributed.broadcast(decision, src=tp_sync[1], group=tp_sync[0])
+                raise
         else:
-            out_slices = [t.cpu() if t.is_cuda else t for t in cached_items]
-        _record_item_cache_metrics(ctx, cache, hit_count, hit_tokens, total_tokens)
-        return out_slices[0].clone() if len(out_slices) == 1 else torch.cat(out_slices, dim=0)
+            mode, miss_groups = _TP_CACHE_FALLBACK, None
 
-    pixel_item_indices = getattr(preproc, "_smg_pixel_item_indices", None)
-    if pixel_item_indices is not None:
-        index_pos = {orig_idx: pos for pos, orig_idx in enumerate(pixel_item_indices)}
-        remapped_miss_indices = [index_pos[i] for i in miss_indices]
-        compact_grid = preproc.grid_thw[pixel_item_indices]
-        compact_mm_inputs = dict(preproc.mm_inputs)
-        compact_mm_inputs["image_grid_thw"] = compact_grid
-        build_preproc = SimpleNamespace(
-            mm_inputs=compact_mm_inputs,
-            grid_thw=compact_grid,
-            token_counts=[token_counts[i] for i in pixel_item_indices],
-        )
-        build_indices = remapped_miss_indices
-    else:
-        build_preproc = preproc
-        build_indices = miss_indices
+        if tp_size > 1:
+            if rank == 0:
+                decision[0] = mode
+                if mode == _TP_CACHE_MANAGED:
+                    for idx in miss_groups:
+                        decision[idx + 1] = 1
+            torch.distributed.broadcast(decision, src=tp_sync[1], group=tp_sync[0])
+            mode = int(decision[0].item())
+            if mode == _TP_CACHE_MANAGED:
+                forward_indices = [i for i in range(n_items) if int(decision[i + 1].item()) != 0]
+            else:
+                forward_indices = ()
+        else:
+            forward_indices = list(miss_groups) if miss_groups else ()
 
-    mm_items = encoder._build_model_mm_items(
-        ctx.mm_feature, build_preproc, build_indices, ctx.modality
-    )
-    forward_start = time.perf_counter()
-    with torch.inference_mode():
-        miss_embedding = ctx.get_feature_fn(mm_items)
-        if not keep_on_gpu:
-            miss_embedding = miss_embedding.cpu()
-    if len(miss_embedding.shape) != 2:
-        miss_embedding = miss_embedding.reshape(-1, miss_embedding.shape[-1])
-    if miss_embedding.shape[0] != sum(token_counts[i] for i in miss_indices):
-        if pinned_embs is not None:
-            raise ValueError("partial-pixel cache-hit batch miss embedding token count mismatch")
-        return await original(encoder, ctx, keep_on_gpu=keep_on_gpu)
+        if mode == _TP_CACHE_ERROR:
+            raise ValueError("rank 0 item cache preparation failed")
+        if mode == _TP_CACHE_FALLBACK:
+            return await original(encoder, ctx, keep_on_gpu=keep_on_gpu)
 
-    srv_mod = sys.modules.get("sglang.srt.disaggregation.encoder.server")
-    metrics_collector = getattr(srv_mod, "encoder_metrics_collector", None) if srv_mod else None
-    if metrics_collector is not None and not ctx.is_health_check:
-        metrics_collector.observe_model_forward(
-            time.perf_counter() - forward_start, modality="image"
-        )
-
-    target_device = miss_embedding.device
-    evictions = 0
-    reserve_cpu = getattr(encoder, "_smg_reserve_cpu_bytes", None)
-    cache_for_insert = cache
-    if reserve_cpu is not None and cache is not None and hit_count:
-        # ID hits pinned by NativeEntry already have an owner reservation.
-        pinned_ids = {id(t) for t in pinned_embs or ()}
-        hit_bytes = _distinct_host_tensor_bytes(t for t in cached_items if id(t) not in pinned_ids)
-        if hit_bytes:
-            try:
-                # Keep the charge through assembly even after a later put evicts the hit.
-                _cache_hits_memory = reserve_cpu(hit_bytes)
-            except MemoryError:
-                # Serve from the resident cache and avoid evicting its currently used entries.
-                cache_for_insert = None
-    for slice_tensor, item_idx in zip(
-        torch.split(miss_embedding, [token_counts[i] for i in miss_indices], dim=0),
-        miss_indices,
-    ):
-        cached_items[item_idx] = slice_tensor
-        if cache_for_insert is not None and 0 < slice_tensor.nbytes <= cache_for_insert.max_bytes:
-            try:
-                # The new host copy can coexist with a full resident cache until put evicts.
-                copy_memory = reserve_cpu(slice_tensor.nbytes) if reserve_cpu is not None else None
-            except MemoryError:
-                continue
-            host_copy = slice_tensor.detach().to(
-                device="cpu", copy=True, memory_format=torch.contiguous_format
+        if not forward_indices:
+            if rank != 0:
+                return None
+            hit_count = len(keys)
+            total_tokens = sum(token_counts)
+            active_pool, fused_prestage, prestage_rids, batch_rids, req_id, items_per_req = (
+                _resolve_prestage_target(encoder, ctx, preproc, len(cached_items), keep_on_gpu)
             )
-            evictions += cache_for_insert.put(keys[item_idx], host_copy)
-            del host_copy, copy_memory
+            target_device = _resolve_encoder_device(encoder) if keep_on_gpu else torch.device("cpu")
+            result = await _assemble_embedding_slices(
+                cached_items,
+                target_device,
+                staging_pool=active_pool,
+                req_id=req_id,
+                items_per_req=items_per_req if fused_prestage else None,
+                owner=preproc,
+                encoder=encoder,
+                batch_rids=batch_rids,
+            )
+            try:
+                _record_item_cache_metrics(ctx, cache, hit_count, total_tokens, total_tokens)
+            except BaseException:
+                for rid in prestage_rids:
+                    active_pool.discard_prestaged(rid)
+                raise
+            return result
 
-    _record_item_cache_metrics(ctx, cache, hit_count, hit_tokens, total_tokens, evictions=evictions)
+        pixel_item_indices = getattr(preproc, "_smg_pixel_item_indices", None)
+        if pixel_item_indices is not None:
+            index_pos = {orig_idx: pos for pos, orig_idx in enumerate(pixel_item_indices)}
+            remapped_forward_indices = [index_pos[i] for i in forward_indices]
+            compact_grid = preproc.grid_thw[pixel_item_indices]
+            compact_mm_inputs = dict(preproc.mm_inputs)
+            compact_mm_inputs["image_grid_thw"] = compact_grid
+            pixel_mm_items = getattr(preproc, "_smg_pixel_mm_items", None)
+            if pixel_mm_items is None:
+                pixel_mm_items = getattr(preproc.mm_inputs, "mm_items", None)
+            if pixel_mm_items is not None:
+                if len(pixel_mm_items) != len(compact_grid):
+                    raise ValueError(
+                        "partial-pixel cache-hit batch per-item metadata length mismatch"
+                    )
+                output_cls = (
+                    getattr(preproc, "_smg_v41_output_cls", None)
+                    or getattr(getattr(encoder, "preprocessor", None), "_v41_output_cls", None)
+                    or _import_encoder_preprocess_output()
+                )
+                compact_mm_inputs = output_cls(compact_mm_inputs, mm_items=pixel_mm_items)
+            build_preproc = SimpleNamespace(
+                mm_inputs=compact_mm_inputs,
+                grid_thw=compact_grid,
+                token_counts=[token_counts[i] for i in pixel_item_indices],
+            )
+            build_indices = remapped_forward_indices
+        else:
+            build_preproc = preproc
+            build_indices = forward_indices
 
-    assembled = [
-        t if t.device == target_device else t.to(device=target_device) for t in cached_items
-    ]
-    if len(assembled) == 1:
-        return assembled[0] if 0 in miss_indices else assembled[0].clone()
-    return torch.cat(assembled, dim=0)
+        mm_items = encoder._build_model_mm_items(
+            ctx.mm_feature, build_preproc, build_indices, ctx.modality
+        )
+        forward_token_counts = [token_counts[i] for i in forward_indices]
+        forward_start = time.perf_counter()
+        with torch.inference_mode():
+            miss_embedding = _normalize_feature_output(
+                ctx.get_feature_fn(mm_items), expected_token_counts=forward_token_counts
+            )
+            if rank == 0 and not keep_on_gpu:
+                miss_embedding = miss_embedding.cpu()
+        if miss_embedding.shape[0] != sum(forward_token_counts):
+            if has_cache_hit:
+                raise ValueError(
+                    "partial-pixel cache-hit batch miss embedding token count mismatch"
+                )
+            if tp_size > 1:
+                raise ValueError("TP miss embedding token count mismatch")
+            return await original(encoder, ctx, keep_on_gpu=keep_on_gpu)
+        if rank != 0:
+            return None
+
+        miss_count = sum(len(indices) for indices in miss_groups.values())
+        hit_count = len(keys) - miss_count
+        hit_tokens = sum(
+            token_counts[i] for i, cached in enumerate(cached_items) if cached is not None
+        )
+        total_tokens = sum(token_counts)
+        active_pool, fused_prestage, _, batch_rids, req_id, items_per_req = (
+            _resolve_prestage_target(encoder, ctx, preproc, len(cached_items), keep_on_gpu)
+        )
+
+        srv_mod = sys.modules.get("sglang.srt.disaggregation.encoder.server")
+        metrics_collector = getattr(srv_mod, "encoder_metrics_collector", None) if srv_mod else None
+        if metrics_collector is not None and not ctx.is_health_check:
+            metrics_collector.observe_model_forward(
+                time.perf_counter() - forward_start, modality="image"
+            )
+
+        target_device = miss_embedding.device
+        reserve_cpu = getattr(encoder, "_smg_reserve_cpu_bytes", None)
+        evictions = 0
+        cache_for_insert = cache
+        _cache_hits_memory = None
+        if reserve_cpu is not None and cache is not None and hit_count:
+            # ID hits pinned by NativeEntry already have an owner reservation.
+            pinned_ids = {id(t) for t in pinned_embs or ()}
+            hit_bytes = _distinct_host_tensor_bytes(
+                t for t in cached_items if id(t) not in pinned_ids
+            )
+            if hit_bytes:
+                try:
+                    # Keep the charge through assembly even after a later put evicts the hit.
+                    _cache_hits_memory = reserve_cpu(hit_bytes)
+                    if protected_keys:
+                        cache.unpin_keys(protected_keys)
+                        protected_keys.clear()
+                except MemoryError:
+                    # Serve from the resident cache while keeping active hit keys pinned from eviction.
+                    cache_for_insert = None
+            elif protected_keys:
+                cache.unpin_keys(protected_keys)
+                protected_keys.clear()
+        miss_pairs = list(
+            zip(torch.split(miss_embedding, forward_token_counts, dim=0), forward_indices)
+        )
+        for slice_tensor, rep_idx in miss_pairs:
+            for item_idx in miss_groups[rep_idx]:
+                cached_items[item_idx] = slice_tensor
+        evictions = _schedule_miss_cache_inserts(
+            encoder, cache_for_insert, keys, miss_pairs, target_device, reserve_cpu
+        )
+
+        _record_item_cache_metrics(
+            ctx, cache, hit_count, hit_tokens, total_tokens, evictions=evictions
+        )
+
+        if not hit_count and not fused_prestage and len(forward_indices) == miss_count:
+            return miss_embedding if miss_embedding.is_contiguous() else miss_embedding.contiguous()
+        return await _assemble_embedding_slices(
+            cached_items,
+            target_device,
+            staging_pool=active_pool,
+            req_id=req_id,
+            items_per_req=items_per_req if fused_prestage else None,
+            owner=preproc,
+            keepalive=_cache_hits_memory,
+            encoder=encoder,
+            batch_rids=batch_rids,
+        )
+    finally:
+        if protected_keys and cache is not None:
+            cache.unpin_keys(protected_keys)
 
 
 def _tensor_from_buffer(source_buf, dtype_name, shape, *, offset=0, nbytes=None, copy=True):
@@ -976,30 +2297,71 @@ def install_bridge(encoder, processor_contract, max_artifact_bytes):
     if not processor_contract or max_artifact_bytes <= 0:
         raise ValueError("managed Rust processor requires a contract and byte limit")
     tp_size = _resolve_encoder_tp_size(encoder)
+    rank = getattr(encoder, "rank", 0)
     encoder._smg_tp_size = tp_size
+    tp_sync = None
     budget_bytes = 0
     if tp_size == 1:
         # Unify per-item embedding cache with Rust pre-decode index so SGLang's native cache
         # never allocates a second buffer or re-hashes unpacked pixel tensors.
         if getattr(encoder, "_item_embedding_cache", None) is not None:
             encoder._item_embedding_cache = None
-        budget_bytes = _item_cache_budget_bytes()
-        if budget_bytes > 0 and getattr(encoder, "_smg_item_cache", None) is None:
-            encoder._smg_item_cache = PerItemEmbeddingCache(budget_bytes)
+        if rank == 0:
+            budget_bytes = _item_cache_budget_bytes()
+            if budget_bytes > 0 and getattr(encoder, "_smg_item_cache", None) is None:
+                encoder._smg_item_cache = PerItemEmbeddingCache(budget_bytes)
+    else:
+        tp_sync, budget_bytes = _negotiate_tp_item_cache(encoder, rank, tp_size)
+        if tp_sync is not None:
+            if getattr(encoder, "_item_embedding_cache", None) is not None:
+                encoder._item_embedding_cache = None
+            if rank == 0 and budget_bytes > 0 and getattr(encoder, "_smg_item_cache", None) is None:
+                encoder._smg_item_cache = PerItemEmbeddingCache(budget_bytes)
     encoder._smg_item_cache_budget_bytes = budget_bytes
-    sink = {} if getattr(encoder, "rank", 0) == 0 else None
-    if sink is not None:
+    if tp_size > 1:
+        encoder._smg_tp_cpu_sync = tp_sync
+    sink = {} if rank == 0 else None
+    pinned_source = {} if rank == 0 else None
+    if rank == 0:
         encoder._smg_req_item_identities = sink
+        encoder._smg_req_pinned_embeddings = pinned_source
+        if not hasattr(encoder, "_smg_unconfirmed_all"):
+            encoder._smg_unconfirmed_all = False
+        if not hasattr(encoder, "_smg_unconfirmed_fallback_rids"):
+            encoder._smg_unconfirmed_fallback_rids = None
+        if not isinstance(getattr(encoder, "_smg_unconfirmed_rids", None), set):
+            encoder._smg_unconfirmed_rids = set()
+    hf_config = getattr(getattr(encoder, "model_config", None), "hf_config", None)
+    model_type = getattr(encoder, "model_type", None) or getattr(hf_config, "model_type", None)
+    from .config_view import v41_vision
+
+    vision_geom = v41_vision(hf_config) if hf_config is not None else None
+    v41_output_cls = None
+    if model_type == "deepseek_v41":
+        if vision_geom is None:
+            raise ValueError(
+                "managed DeepSeek-V4.1 encoder requires positive vision_patch_size and "
+                "vision_downsample_ratio on the served model config"
+            )
+        v41_output_cls = _import_encoder_preprocess_output()
     encoder.preprocessor = RustPreprocessorBridge(
         encoder.preprocessor,
         max_artifact_bytes,
         stable_identity_ns=_build_stable_identity_namespace(encoder, processor_contract),
         identity_sink=sink,
+        pinned_embeddings_source=pinned_source,
+        rank=rank,
         tp_size=tp_size,
         item_cache_enabled=budget_bytes > 0,
+        model_type=model_type,
+        v41_vision=vision_geom,
+        v41_output_cls=v41_output_cls,
     )
     if tp_size > 1 and encoder.rank != 0:
         _release_follower_inputs(encoder)
+    if rank == 0 and tp_size == 1:
+        _get_ephemeral_video_store(encoder, create=True)
+    _install_mooncake_staging_pool(encoder)
     if hasattr(encoder, "cache_namespace"):
         encoder.cache_namespace = (
             "sha256:"
@@ -1076,6 +2438,7 @@ def launch_runtime(server_args, max_active):
         raise ValueError("managed E currently requires one host and one native DP unit")
     if max_active <= 0:
         raise ValueError("managed E requires a finite native queue")
+    _item_cache_budget_bytes()
     publish(server_args, role="encoder")
     original_target = runtime.launch_encoder
     runtime.launch_encoder = launch_managed_rank
@@ -1166,6 +2529,9 @@ async def _release_rank0_request(
                 raise AttributeError("encoder missing release_request hook")
         else:
             await release(rid)
+        staging_pool = getattr(encoder, "_smg_mooncake_staging_pool", None)
+        if staging_pool is not None:
+            staging_pool.discard_prestaged(rid)
         if not clear_abandoned_on_error:
             clear_abandoned = getattr(encoder, "clear_abandoned_request", None)
             if not callable(clear_abandoned):
@@ -1181,6 +2547,9 @@ async def _release_rank0_request(
         identities_map = getattr(encoder, "_smg_req_item_identities", None)
         if isinstance(identities_map, dict):
             req_identities = identities_map.pop(rid, None)
+        pinned_map = getattr(encoder, "_smg_req_pinned_embeddings", None)
+        if isinstance(pinned_map, dict):
+            pinned_map.pop(rid, None)
     return req_identities
 
 
@@ -1733,14 +3102,15 @@ class NativeEncoder:
             with entry.retain(cancelling=True):
                 await self.backend.encoder.abandon_request(rid)
 
-    def _reserve_cpu_staging(self, modality, tokens, artifact):
+    def _reserve_cpu_staging(self, modality, tokens, artifact, pinned=None):
         """Account for host staging output; Mooncake's GPU allocation stays native."""
         encoder = self.backend.encoder
         if self.reserve_cpu is None:
             return None
-        pinned = artifact.get("pinned_embeddings", ()) if isinstance(artifact, dict) else ()
+        if pinned is None and isinstance(artifact, dict):
+            pinned = artifact.get("pinned_embeddings", ())
         # A pinned host cache hit can outlive eviction of its entry.
-        host_bytes = _distinct_host_tensor_bytes(pinned)
+        host_bytes = _distinct_host_tensor_bytes(pinned or ())
         if encoder.transfer_backend != "mooncake":
             size = tokens * encoder._embedding_dims[modality] * encoder._element_size
             # One fused tensor per TP rank plus an independently held rank-zero slice.
@@ -1781,106 +3151,218 @@ class NativeEncoder:
 
         artifact_v2 = command.get("artifact_v2")
         shm_name = None
-        if isinstance(artifact_v2, dict):
-            kind = artifact_v2.get("kind")
-            if kind == "cache_hit":
-                item_keys_hex = artifact_v2.get("item_keys") or []
-                budget_bytes = _encoder_item_cache_budget_bytes(self.backend.encoder)
-                cache = (
-                    getattr(self.backend.encoder, "_smg_item_cache", None)
-                    if budget_bytes > 0 and _resolve_encoder_tp_size(self.backend.encoder) == 1
-                    else None
-                )
-                pinned = []
-                missing = []
-                cache_miss = False
-                if cache is None or item_count <= 0 or len(item_keys_hex) != item_count:
-                    missing = list(item_keys_hex)
-                    cache_miss = True
-                else:
-                    for key_hex in item_keys_hex:
-                        try:
-                            key_bytes = bytes.fromhex(key_hex)
-                        except (TypeError, ValueError):
-                            missing.append(key_hex)
-                            cache_miss = True
-                            continue
-                        tensor = cache.get(key_bytes)
-                        if tensor is None:
-                            missing.append(key_hex)
-                            cache_miss = True
-                        else:
-                            pinned.append(tensor)
-                if cache_miss:
-                    evicted = list(missing)
-                    if cache is not None:
-                        evicted.extend(cache.drain_evictions())
-                    return {"released": True, "cache_miss": True, "cache_evicted": evicted}
-                artifact_v2 = {**artifact_v2, "pinned_embeddings": pinned}
-            elif kind == "compact":
-                shm_name = artifact_v2.get("shm_name")
-                if shm_name is None:
-                    artifact_v2 = {**artifact_v2, "inline_pixels": artifact}
+        encoder = self.backend.encoder
+        use_side_pinned = _resolve_encoder_tp_size(encoder) > 1
+        pinned_map = getattr(encoder, "_smg_req_pinned_embeddings", None)
+        if use_side_pinned and not isinstance(pinned_map, dict):
+            pinned_map = {}
+            encoder._smg_req_pinned_embeddings = pinned_map
+        native_pin_keys = []
+        native_pin_cache = _active_item_cache(encoder)
+        pinned = None
+        first_item = None
 
-        entry = NativeEntry(
-            time.monotonic() + remaining,
-            rid,
-            prefill_host=command["prefill_host"],
-            part_idx=part_idx,
-            shm_name=shm_name,
-        )
-        self.abandoned.pop(rid, None)
-        self.entries[rid] = entry
-        self._wake_waiters(rid, "registered")
+        def _release_native_pins(*, drop_refs=False, clear_list=False):
+            nonlocal artifact_v2, pinned, first_item
+            if (drop_refs or clear_list) and use_side_pinned and isinstance(pinned_map, dict):
+                pinned_map.pop(rid, None)
+            if clear_list:
+                if isinstance(artifact_v2, dict):
+                    artifact_v2.pop("pinned_embeddings", None)
+                if isinstance(pinned, list):
+                    pinned.clear()
+            if drop_refs or clear_list:
+                artifact_v2 = None
+                pinned = None
+                first_item = None
+            if native_pin_keys and native_pin_cache is not None:
+                native_pin_cache.unpin_keys(native_pin_keys)
+                native_pin_keys.clear()
+
+        try:
+            if isinstance(artifact_v2, dict):
+                kind = artifact_v2.get("kind")
+                pin_out = native_pin_keys if self.reserve_cpu is not None else None
+                if kind == "cache_hit":
+                    item_keys_hex = artifact_v2.get("item_keys") or []
+                    if item_count <= 0 or len(item_keys_hex) != item_count:
+                        pinned, evicted = (
+                            None,
+                            _evicted_with_cache(encoder, item_keys_hex),
+                        )
+                    else:
+                        pinned, evicted = _pin_cached_embeddings(
+                            encoder,
+                            item_keys_hex,
+                            pin_keys=pin_out,
+                            expected_token_counts=artifact_v2.get("token_counts"),
+                        )
+                    if pinned is None:
+                        return {"released": True, "cache_miss": True, "cache_evicted": evicted}
+                    if not use_side_pinned:
+                        artifact_v2 = {**artifact_v2, "pinned_embeddings": pinned}
+                    elif "pinned_embeddings" in artifact_v2:
+                        artifact_v2 = {
+                            k: v for k, v in artifact_v2.items() if k != "pinned_embeddings"
+                        }
+                elif kind == "partial_cache_hit":
+                    shm_name = artifact_v2.get("shm_name")
+                    if modality_str.lower() != "image":
+                        if shm_name is not None:
+                            _unlink_shm_best_effort(shm_name)
+                        raise Rejected(
+                            grpc.StatusCode.INVALID_ARGUMENT,
+                            "partial_cache_hit artifact is supported for images only",
+                        )
+                    hit_indices = artifact_v2.get("hit_indices")
+                    miss_indices = artifact_v2.get("miss_indices")
+                    item_keys_hex = artifact_v2.get("item_keys") or []
+                    try:
+                        _validate_partial_indices(hit_indices, miss_indices, item_count)
+                    except ValueError as exc:
+                        if shm_name is not None:
+                            _unlink_shm_best_effort(shm_name)
+                        raise Rejected(grpc.StatusCode.INVALID_ARGUMENT, str(exc)) from exc
+                    if len(item_keys_hex) != len(hit_indices):
+                        if shm_name is not None:
+                            _unlink_shm_best_effort(shm_name)
+                        raise Rejected(
+                            grpc.StatusCode.INVALID_ARGUMENT,
+                            "invalid managed partial_cache_hit item_keys",
+                        )
+                    pinned, evicted = _pin_cached_embeddings(
+                        encoder,
+                        item_keys_hex,
+                        pin_keys=pin_out,
+                        expected_token_counts=artifact_v2.get("token_counts"),
+                    )
+                    if pinned is None:
+                        if shm_name is not None:
+                            _unlink_shm_best_effort(shm_name)
+                        return {"released": True, "cache_miss": True, "cache_evicted": evicted}
+                    if not use_side_pinned:
+                        artifact_v2 = {**artifact_v2, "pinned_embeddings": pinned}
+                        if shm_name is None:
+                            artifact_v2["inline_pixels"] = artifact
+                    else:
+                        if "pinned_embeddings" in artifact_v2:
+                            artifact_v2 = {
+                                k: v for k, v in artifact_v2.items() if k != "pinned_embeddings"
+                            }
+                        if shm_name is None:
+                            artifact_v2 = {**artifact_v2, "inline_pixels": artifact}
+                elif kind == "compact":
+                    shm_name = artifact_v2.get("shm_name")
+                    if shm_name is None:
+                        artifact_v2 = {**artifact_v2, "inline_pixels": artifact}
+
+            entry = NativeEntry(
+                time.monotonic() + remaining,
+                rid,
+                prefill_host=command["prefill_host"],
+                part_idx=part_idx,
+                shm_name=shm_name,
+            )
+            self.abandoned.pop(rid, None)
+            self.entries[rid] = entry
+        except BaseException as exc:
+            _release_native_pins(clear_list=True)
+            if shm_name is not None and rid not in self.entries:
+                _unlink_shm_best_effort(shm_name)
+            if (
+                isinstance(exc, Exception)
+                and not isinstance(exc, Rejected)
+                and rid not in self.entries
+            ):
+                try:
+                    self._mark_abandoned(rid)
+                except MemoryError:
+                    self._wake_waiters(rid, "abandoned")
+                receipt = {"released": True, "error": _err(exc)}
+                if isinstance(exc, MemoryError):
+                    receipt["resource_exhausted"] = True
+                return receipt
+            raise
         error = None
         resource_exhausted = False
         try:
-            tokens = command["embedding_tokens"]
-            require(type(tokens) is int and tokens > 0, "invalid embedding token count")
-            require(type(item_count) is int and item_count > 0, "invalid native item count")
-            entry.staging_memory = self._reserve_cpu_staging(modality, tokens, artifact_v2)
-            first_item = (
-                {ARTIFACT_V2_KEY: artifact_v2}
-                if isinstance(artifact_v2, dict)
-                else {ARTIFACT_KEY: artifact}
-            )
-            native = {
-                "req_id": rid,
-                "num_parts": num_parts,
-                "part_idx": part_idx,
-                "modality": modality_str,
-                "mm_items": [first_item, *([None] * (item_count - 1))],
-            }
-            send_sockets = getattr(self.backend, "send_sockets", None)
-            pipeline_kwargs = {"send_sockets": send_sockets} if send_sockets is not None else {}
-            with entry.retain():
-                try:
-                    await execute_encode_pipeline(
-                        self.backend.encoder, self.submitter, native, **pipeline_kwargs
+            try:
+                self._wake_waiters(rid, "registered")
+                with _encoder_trace_span(rid, modality_str, command.get("trace_headers")):
+                    try:
+                        tokens = command["embedding_tokens"]
+                        require(type(tokens) is int and tokens > 0, "invalid embedding token count")
+                        require(
+                            type(item_count) is int and item_count > 0, "invalid native item count"
+                        )
+                        entry.staging_memory = self._reserve_cpu_staging(
+                            modality, tokens, artifact_v2, pinned=pinned
+                        )
+                        _release_native_pins()
+                    except BaseException:
+                        _release_native_pins(clear_list=True)
+                        raise
+                    first_item = (
+                        {ARTIFACT_V2_KEY: artifact_v2}
+                        if isinstance(artifact_v2, dict)
+                        else {ARTIFACT_KEY: artifact}
                     )
-                finally:
-                    # A native scheduler may retain its last PendingRequest while idle.
-                    native.pop("mm_items", None)
-            if self.backend.encoder.transfer_backend == "mooncake":
-                try:
-                    await self._receiver_control(
-                        entry,
-                        asyncio.wait_for(
-                            entry.delivered.wait(),
-                            max(0, entry.deadline - time.monotonic()),
-                        ),
+                    native = {
+                        "req_id": rid,
+                        "num_parts": num_parts,
+                        "part_idx": part_idx,
+                        "modality": modality_str,
+                        "mm_items": [first_item, *([None] * (item_count - 1))],
+                    }
+                    send_sockets = getattr(self.backend, "send_sockets", None)
+                    pipeline_kwargs = (
+                        {"send_sockets": send_sockets} if send_sockets is not None else {}
                     )
-                except asyncio.TimeoutError as exc:  # noqa: UP041 - Python 3.10
-                    raise Rejected(
-                        grpc.StatusCode.DEADLINE_EXCEEDED,
-                        f"native embedding delivery expired for {rid}",
-                    ) from exc
-            require(not entry.abort_requested, "native operation cancelled")
+                    with entry.retain():
+                        video_store = video_rid = None
+                        try:
+                            if modality_str.lower() == "video":
+                                mod_name = getattr(modality, "name", modality_str.upper())
+                                video_store, video_rid = _register_ephemeral_video_interest(
+                                    encoder, mod_name, artifact_v2, item_count, rid
+                                )
+                            if use_side_pinned and pinned is not None:
+                                pinned_map[rid] = pinned
+                            await execute_encode_pipeline(
+                                encoder, self.submitter, native, **pipeline_kwargs
+                            )
+                        finally:
+                            if video_store is not None and video_rid is not None:
+                                video_store.release(video_rid)
+                            # A native scheduler may retain its last PendingRequest while idle.
+                            native.pop("mm_items", None)
+                            if use_side_pinned and isinstance(pinned_map, dict):
+                                pinned_map.pop(rid, None)
+                    if self.backend.encoder.transfer_backend == "mooncake":
+                        try:
+                            await self._receiver_control(
+                                entry,
+                                asyncio.wait_for(
+                                    entry.delivered.wait(),
+                                    max(0, entry.deadline - time.monotonic()),
+                                ),
+                            )
+                        except asyncio.TimeoutError as exc:  # noqa: UP041 - Python 3.10
+                            raise Rejected(
+                                grpc.StatusCode.DEADLINE_EXCEEDED,
+                                f"native embedding delivery expired for {rid}",
+                            ) from exc
+                    require(not entry.abort_requested, "native operation cancelled")
+            except BaseException:
+                if native_pin_keys:
+                    _release_native_pins(clear_list=True)
+                raise
         except (Exception, asyncio.CancelledError) as exc:
             resource_exhausted = (
                 isinstance(exc, Rejected) and exc.code == grpc.StatusCode.RESOURCE_EXHAUSTED
             )
             error = _err(exc)
+        _release_native_pins(drop_refs=True)
         receipt = await self._finish(entry, error)
         if resource_exhausted and receipt["released"]:
             receipt["resource_exhausted"] = True
@@ -1919,16 +3401,70 @@ class NativeEncoder:
             if entry.shm_name is not None:
                 _unlink_shm_best_effort(entry.shm_name)
                 entry.shm_name = None
-        cache = getattr(self.backend.encoder, "_smg_item_cache", None)
-        if cache is not None:
-            cache_evicted = cache.drain_evictions() or None
-            if error is None and req_identities and cache.max_bytes > 0:
-                resident = [k if cache.contains(bytes.fromhex(k)) else None for k in req_identities]
-                if any(resident):
-                    cache_resident = resident
+        encoder = self.backend.encoder
+        unconfirmed_all = getattr(encoder, "_smg_unconfirmed_all", False)
+        unconfirmed_rids = getattr(encoder, "_smg_unconfirmed_rids", None)
+        fallback_rids = getattr(encoder, "_smg_unconfirmed_fallback_rids", None)
+        in_fallback = (
+            rid == fallback_rids
+            if isinstance(fallback_rids, str)
+            else (fallback_rids is not None and rid in fallback_rids)
+        )
+        if (
+            unconfirmed_all
+            or (isinstance(unconfirmed_rids, set) and rid in unconfirmed_rids)
+            or in_fallback
+        ):
+            if isinstance(unconfirmed_rids, set):
+                unconfirmed_rids.discard(rid)
+            if entry.staging_memory is not None:
+                _pin_unconfirmed_copy_refs(
+                    entry.staging_memory, reason="unconfirmed request release"
+                )
+            entry.sends.clear()
+            entry.staging_memory = None
+            del self.entries[rid]
+            return {
+                "released": False,
+                "error": error or "unconfirmed device copy during embedding assembly",
+            }
         entry.sends.clear()
         entry.staging_memory = None
-        del self.entries[rid]
+        cache = getattr(encoder, "_smg_item_cache", None)
+        try:
+            if cache is not None:
+                track = error is None and bool(req_identities) and cache.max_bytes > 0
+                req_key_bytes = [bytes.fromhex(k) for k in req_identities] if track else None
+                if track:
+                    wait_fn = getattr(cache, "wait_inflight", None)
+                    if callable(wait_fn):
+                        deadline = getattr(entry, "deadline", None)
+                        budget = (
+                            0.25
+                            if deadline is None
+                            else min(0.25, deadline - time.monotonic() - 0.25)
+                        )
+                        if budget > 0:
+                            await wait_fn(req_key_bytes, timeout=budget)
+                snapshot_fn = getattr(cache, "snapshot_feedback", None)
+                if callable(snapshot_fn):
+                    evicted, res_flags = snapshot_fn(req_key_bytes)
+                    cache_evicted = evicted or None
+                    if res_flags and any(res_flags):
+                        cache_resident = [
+                            k if ok else None for k, ok in zip(req_identities, res_flags)
+                        ]
+                else:
+                    cache_evicted = cache.drain_evictions() or None
+                    if track:
+                        resident = [
+                            k if cache.contains(kb) else None
+                            for k, kb in zip(req_identities, req_key_bytes)
+                        ]
+                        if any(resident):
+                            cache_resident = resident
+        finally:
+            self.entries.pop(rid, None)
         receipt = {"released": True, "error": error}
         if cache_resident is not None:
             receipt["cache_resident"] = cache_resident
@@ -1939,12 +3475,16 @@ class NativeEncoder:
     def close(self):
         """Mark the encoder shutting down and wake all pending receiver waiters."""
         self.closed = True
+        if (
+            store := _get_ephemeral_video_store(getattr(self.backend, "encoder", None))
+        ) is not None:
+            store.clear()
         for rid in list(self.waiters):
             self._wake_waiters(rid, "closed")
         self.waiters.clear()
 
     async def dispatch(self, command, artifact):
-        """Route one IPC command from Rust (`execute`, `cancel`, or `forget`)."""
+        """Route one IPC command from Rust (`execute`, `cancel`, `forget`, or `ping`)."""
         operation = command["operation"]
         if operation == "execute":
             return await self.execute(command, artifact)
@@ -1954,11 +3494,52 @@ class NativeEncoder:
         if operation == "forget":
             self.forget(command["rid"])
             return None
+        if operation == "ping":
+            return {"pong": True}
         raise ValueError("unknown native encoder operation")
 
 
+def _encoder_metrics_enabled(config):
+    """Return True when native encoder metrics were initialized or enabled in config."""
+    explicit = config.get("enable_metrics")
+    if explicit is not None:
+        return bool(explicit)
+    srv_mod = sys.modules.get("sglang.srt.disaggregation.encoder.server")
+    return getattr(srv_mod, "encoder_metrics_collector", None) is not None
+
+
+def _render_encoder_metrics():
+    """Serialize encoder Prometheus metrics off the asyncio event loop.
+
+    Lazy-imports ``prometheus_client`` so importing this module never pins
+    Prometheus storage mode before SGLang sets ``PROMETHEUS_MULTIPROC_DIR``.
+    """
+    try:
+        from prometheus_client import (
+            CONTENT_TYPE_LATEST,
+            REGISTRY,
+            CollectorRegistry,
+            generate_latest,
+            multiprocess,
+        )
+    except ModuleNotFoundError as exc:
+        if exc.name == "prometheus_client":
+            return None, None
+        raise
+
+    multiproc_dir = os.environ.get("PROMETHEUS_MULTIPROC_DIR") or os.environ.get(
+        "prometheus_multiproc_dir"
+    )
+    if multiproc_dir:
+        registry = CollectorRegistry()
+        multiprocess.MultiProcessCollector(registry)
+    else:
+        registry = REGISTRY
+    return generate_latest(registry), CONTENT_TYPE_LATEST
+
+
 async def _start_http_facade(owner, config):
-    """Serve P->E receiver HTTP routes directly on the native asyncio loop."""
+    """Serve P->E receiver HTTP routes and optional Prometheus ``/metrics`` on the native loop."""
     from aiohttp import web
 
     host, port_str = config["http_listen"].rsplit(":", 1)
@@ -2001,6 +3582,64 @@ async def _start_http_facade(owner, config):
 
     app = web.Application(client_max_size=max_body + 1024)
     app.router.add_post("/{route}", handle_route)
+    if _encoder_metrics_enabled(config):
+        metrics_slots = threading.BoundedSemaphore(_MAX_CONCURRENT_METRICS_SCRAPES)
+
+        def _finish_scrape(fut):
+            try:
+                if not fut.cancelled():
+                    fut.exception()
+            finally:
+                metrics_slots.release()
+
+        async def handle_metrics(_request):
+            if not metrics_slots.acquire(blocking=False):
+                return web.Response(
+                    text="metrics scrape capacity full\n",
+                    status=429,
+                    headers={"Retry-After": "1"},
+                )
+            loop = asyncio.get_running_loop()
+            loop_thread = threading.get_ident()
+            gate = threading.Event()
+            aborted = False
+
+            def _run_scrape():
+                if threading.get_ident() != loop_thread:
+                    gate.wait()
+                if aborted:
+                    return (500, None, None)
+                try:
+                    body, content_type = _render_encoder_metrics()
+                except (ValueError, OSError) as exc:
+                    logger.warning("Failed to collect encoder metrics: %s", str(exc))
+                    return (503, None, None)
+                except Exception as exc:
+                    logger.warning("Failed to render encoder metrics: %s", exc, exc_info=exc)
+                    return (500, None, None)
+                if body is None:
+                    return (501, None, None)
+                return (200, body, content_type)
+
+            try:
+                scrape_future = loop.run_in_executor(None, _run_scrape)
+            except BaseException:
+                aborted = True
+                gate.set()
+                metrics_slots.release()
+                raise
+            scrape_future.add_done_callback(_finish_scrape)
+            gate.set()
+            status, body, content_type = await asyncio.shield(scrape_future)
+            if status == 200:
+                return web.Response(body=body, headers={"Content-Type": content_type})
+            if status == 501:
+                return web.Response(text="prometheus_client is not installed\n", status=501)
+            if status == 503:
+                return web.Response(text="encoder metrics unavailable\n", status=503)
+            return web.Response(text="failed to render encoder metrics\n", status=500)
+
+        app.router.add_get("/metrics", handle_metrics)
     runner = web.AppRunner(app, access_log=None)
     await runner.setup()
     await web.TCPSite(runner, host, int(port_str)).start()
@@ -2063,7 +3702,7 @@ async def serve_native(config, backend, reserve_cpu=None):
 
     try:
         # Signal Rust readiness only after HTTP facade is listening and both IPC sockets are connected.
-        await publish({"ready": True})
+        await publish({"ready": True, "heartbeat": True})
         while True:
             frames = await commands.recv_multipart()
             if not 1 <= len(frames) <= 2 or len(frames[0]) > config["max_control_bytes"]:
@@ -2104,6 +3743,25 @@ async def serve_native(config, backend, reserve_cpu=None):
                     await asyncio.wait_for(runner.cleanup(), timeout=max(0.05, remaining()))
                 except asyncio.TimeoutError:  # noqa: UP041 - Python 3.10
                     pass
-            commands.close()
-            events.close()
-            context.term()
+            item_cache = getattr(backend.encoder, "_smg_item_cache", None)
+            staging_pool = getattr(backend.encoder, "_smg_mooncake_staging_pool", None)
+            try:
+                if (store := _get_ephemeral_video_store(backend.encoder)) is not None:
+                    store.clear()
+                if callable(getattr(item_cache, "close", None)):
+                    try:
+                        closed_ok = item_cache.close(wait=True, timeout=min(0.25, remaining()))
+                    except TypeError:
+                        closed_ok = item_cache.close(wait=False)
+                    if closed_ok is False:
+                        logger.warning(
+                            "Item-cache D2H worker did not finish within shutdown timeout"
+                        )
+            finally:
+                try:
+                    if staging_pool is not None:
+                        staging_pool.close()
+                finally:
+                    commands.close()
+                    events.close()
+                    context.term()

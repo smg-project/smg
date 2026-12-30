@@ -1,5 +1,5 @@
 use super::{
-    super::{DecisionScope, Picker, Scorer, TieBand, WeightedScorer, PICKS_BY_NO_SCORE},
+    super::{DecisionScope, Picker, Scorer, SentOf, TieBand, WeightedScorer, PICKS_BY_NO_SCORE},
     *,
 };
 use crate::{
@@ -39,7 +39,7 @@ fn profile_of(name: &str) -> ProfileSpec {
 fn shadowed_by(live: &str, twin: &str) -> PolicySpec {
     let mut document = preset(live);
     document.profiles.insert("twin".into(), profile_of(twin));
-    document.bindings[0].shadow = Some(ShadowSpec::Profile("twin".into()));
+    document.bindings[0].compare = Some(ShadowSpec::Profile("twin".into()));
     document
 }
 
@@ -57,7 +57,7 @@ fn a_place_whose_binding_names_a_shadow_is_not_one_picks() {
     let mut document = shadowed_by("round_robin", "random");
     let mut plain = document.bindings[0].clone();
     plain.matcher.model = "alpha-*".to_owned();
-    plain.shadow = None;
+    plain.compare = None;
     let pattern = document.bindings[0].matcher.model.clone();
     document.bindings.insert(0, plain);
     let engine = engine_of(&document);
@@ -78,7 +78,7 @@ fn a_place_whose_binding_names_a_shadow_is_not_one_picks() {
         in_the_way,
     };
     assert_eq!(engine.not_alone(), Some(named));
-    assert_eq!(in_the_way.to_string(), "the binding's shadow");
+    assert_eq!(in_the_way.to_string(), "the binding's compare profile");
 
     let unshadowed = engine.place_for("alpha-1", Phase::Single);
     assert!(matches!(unshadowed, Place::Alone(_)), "{unshadowed:?}");
@@ -187,7 +187,7 @@ fn a_pairs_place_is_not_one_picks_on_the_side_that_names_a_shadow() {
     let twin = document.profiles["decode"].clone();
     document.profiles.insert("twin".into(), twin);
     let sides = [("decode".to_owned(), "twin".to_owned())];
-    document.bindings[0].shadow = Some(ShadowSpec::Sides(sides.into()));
+    document.bindings[0].compare = Some(ShadowSpec::Sides(sides.into()));
     let (plain, engine) = (engine_of(&pair), engine_of(&document));
 
     let before = plain.place_for(MODEL, Phase::Decode);
@@ -421,7 +421,7 @@ fn no_ruled_place_that_asks_more_is_one_picks() {
     shadowed
         .profiles
         .insert("twin".into(), profile_of("random"));
-    shadowed.bindings[0].shadow = Some(ShadowSpec::Profile("twin".into()));
+    shadowed.bindings[0].compare = Some(ShadowSpec::Profile("twin".into()));
     let mut canaried = ruled_by("round_robin", delegate);
     canaried
         .profiles
@@ -758,7 +758,7 @@ fn a_document_says_whether_each_single_place_is_drawn_but_for_its_match() {
         }
     }
     turned.extend(asking_more(&sized(preset("power_of_two"))));
-    let holding = taking();
+    let holding = taking().holding_requests();
     for (what, document) in &turned {
         let taken = document.validate_in(&holding, &[]);
         let engine = taken.unwrap_or_else(|refused| panic!("{what}: {refused:?}"));
@@ -898,7 +898,7 @@ fn asking_more(document: &PolicySpec) -> Vec<(String, PolicySpec)> {
         let mut shadowed = document.clone();
         let twin = profile_of("random");
         shadowed.profiles.insert("twin".into(), twin);
-        shadowed.bindings[at].shadow = Some(ShadowSpec::Profile("twin".into()));
+        shadowed.bindings[at].compare = Some(ShadowSpec::Profile("twin".into()));
         turned.push((format!("a shadow on binding {at}"), shadowed));
         let mut canaried = document.clone();
         let next = profile_of("random");
@@ -1021,7 +1021,7 @@ fn a_document_says_whether_one_pick_decides_each_single_place_but_for_its_match(
         }
     }
     turned.extend(asking_more(&sized(preset("round_robin"))));
-    let holding = taking();
+    let holding = taking().holding_requests();
     for (what, document) in &turned {
         let taken = document.validate_in(&holding, &[]);
         let engine = taken.unwrap_or_else(|refused| panic!("{what}: {refused:?}"));
@@ -1258,10 +1258,10 @@ fn a_name_is_read_only_where_the_builder_says_whose_the_stages_are() {
     assert_eq!(engine.place_for(MODEL, Phase::Single), named);
 
     // A send counter prevents skipping the profile's scorers even if their names match.
-    engine.leave_unasked(&[Some(0)]);
+    engine.leave_unasked(&[SentOf::Credit(0, false)]);
     assert_eq!(engine.place_for(MODEL, Phase::Single), named);
 
-    engine.leave_unasked(&[None]);
+    engine.leave_unasked(&[SentOf::None(false)]);
     let place = engine.place_for(MODEL, Phase::Single);
     assert!(matches!(place, Place::Alone(_)), "{place:?}");
 }
@@ -1424,7 +1424,7 @@ fn a_scorer_of_the_listed_name_that_says_one_word_more_stays_asked() {
         profile.scorers = vec![WeightedScorer::of(Box::new(Says(word)), 1.0)];
         let binding = Binding::of("*".to_owned(), 0);
         let mut engine = Engine::new(vec![profile], vec![binding], 1, Needs::default());
-        engine.leave_unasked(&[None]);
+        engine.leave_unasked(&[SentOf::None(false)]);
         let place = engine.place_for(MODEL, Phase::Single);
         assert!(!matches!(place, Place::Alone(_)), "{word}: {place:?}");
     }

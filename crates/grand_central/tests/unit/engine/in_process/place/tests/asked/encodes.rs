@@ -406,8 +406,8 @@ async fn a_column_of_another_length_is_declined_as_the_hosts_engine_declines_it(
 }
 
 #[tokio::test(start_paused = true)]
-async fn an_encode_request_that_names_its_worker_is_the_hosts_to_decide() {
-    let mut peer = Peer::new(1);
+async fn an_encode_request_that_names_its_worker_is_asked_with_its_number() {
+    let mut peer = Peer::new(6);
     peer.read_hello().await;
     let ring = "consistent_hashing";
     let document = PolicySpec::epd_presets("round_robin", ring, ring).expect("the presets");
@@ -415,38 +415,79 @@ async fn an_encode_request_that_names_its_worker_is_the_hosts_to_decide() {
     let host = &pair.host;
     let lists = pair.lists(&Open);
     let three = EncodeLists::of(lists, pair.encoders.lent(), &[HANDS; 2], &[1, 1]);
-    let headers = [(target::TARGET, "1")];
-    let keys = [Identity::NONE];
+    let mixed = [
+        Identity::plain("img-0"),
+        Identity::NONE,
+        Identity::hashed(7),
+    ];
     let items = EncodeItems {
-        keys: &keys,
+        keys: &mixed,
         ..EncodeItems::default()
     };
-    let naming = |encode| PlaceRequest {
-        headers: &headers,
+    let request = |id, headers, encode| PlaceRequest {
+        request_id: Some(id),
+        headers,
         encode,
         ..PlaceRequest::of(MODEL, WorkerLists::Encode(three))
     };
-    let with_items = PlaceRequest {
-        request_id: Some(ID),
-        ..naming(Some(items))
-    };
-    let asked = host.ask(&with_items).await;
-    let unsent = poll(pin!(peer.requests.next())).is_pending();
-    assert!(
-        unsent,
-        "an encode request that names its worker is not asked"
-    );
-    let placed =
-        |placed: Placement<'_>| (placed.profile.to_owned(), placed.worker.url().to_owned());
-    let own = host.engine.place(&with_items).map(placed);
-    assert_eq!(asked.place(&with_items).map(placed), own);
-    assert!(silent(&mut peer));
 
-    let no_item = PlaceRequest {
-        request_id: Some(ID),
-        ..naming(None)
-    };
-    let sent = host.frame(&mut peer, &no_item);
+    let target_one = [(target::TARGET, "1")];
+    let with_items = request("\u{1}", &target_one, Some(items));
+    let told = pairs_of(&[pair.rows(1)]);
+    let beside = Some(placed_on(
+        &[pair.encoder(0).0, pair.encoder(1).0, pair.encoder(0).0],
+        false,
+    ));
+    let (sent, asked) = host
+        .asked_beside(&mut peer, &with_items, told, beside)
+        .await;
+    assert_eq!(sent.named_worker, Some(1));
+    let encoded = sent.encode.expect("an encode request's items");
+    let forms: Vec<bool> = encoded.keys.iter().map(|key| key.form.is_some()).collect();
+    assert_eq!(forms, [true, false, true], "mixed keyed and unkeyed items");
+    let placement = asked.place(&with_items).expect("a controller placement");
+    assert_eq!(placement.profile, "controller");
+    let (worker, decode) = pair.workers(1);
+    assert!(Arc::ptr_eq(&placement.worker, worker));
+    assert!(Arc::ptr_eq(
+        placement.decode.as_ref().expect("a pair's decode"),
+        decode
+    ));
+    let encoders = placement.encoders.workers();
+    assert_eq!(encoders.len(), 3);
+    assert!(Arc::ptr_eq(&encoders[0], pair.encoder(0).1));
+    assert!(Arc::ptr_eq(&encoders[1], pair.encoder(1).1));
+    assert!(Arc::ptr_eq(&encoders[2], pair.encoder(0).1));
+    assert!(matches!(
+        report(&mut peer).await,
+        Frame::Dispatched(said) if said.side == i32::from(proto::Side::Encode)
+    ));
+    drop(placement);
+    assert_eq!(report(&mut peer).await, released_whole(Reason::Abandoned));
+
+    let bad_target = [(target::TARGET, "one")];
+    let bad = request("\u{2}", &bad_target, Some(items));
+    let shed = Answer::Decision(proto::Decision {
+        outcome: Some(Told::Shed(proto::Shed {
+            reason: proto::ShedReason::NoEndpoints.into(),
+            emptied_by: TARGET_WORKER.to_owned(),
+            retry_after_secs: 1,
+            ..proto::Shed::default()
+        })),
+        ..proto::Decision::default()
+    });
+    let (sent, asked) = host.asked_beside(&mut peer, &bad, shed, None).await;
+    assert_eq!(
+        (sent.named_worker, sent.encode.is_some()),
+        (Some(u32::MAX), true)
+    );
+    assert_eq!(asked.place(&bad).err(), Some(target::MISSED));
+
+    let empty_target = [(target::TARGET, "")];
+    let sent = host.frame(&mut peer, &request("\u{3}", &empty_target, Some(items)));
+    assert_eq!((sent.named_worker, sent.encode.is_some()), (None, true));
+
+    let sent = host.frame(&mut peer, &request("\u{4}", &target_one, None));
     assert_eq!((sent.named_worker, sent.encode.is_none()), (Some(1), true));
 }
 
@@ -475,4 +516,150 @@ async fn an_encode_request_whose_number_no_side_reads_is_asked() {
     };
     let sent = host.frame(&mut peer, &with_items);
     assert_eq!((sent.named_worker, sent.encode.is_some()), (Some(1), true));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_named_encode_retry_resolves_tried_rows_without_scanning_the_pools() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use smg_worker::{
+        registry::{Generation, RoutingPool, RoutingSnapshot},
+        test_support::counting_url_reads,
+    };
+
+    use crate::engine::Role;
+
+    const COUNT: usize = 32;
+    let mut peer = Peer::new(8);
+    peer.read_hello().await;
+    let ring = "consistent_hashing";
+    let document = PolicySpec::epd_presets("round_robin", ring, ring).expect("the presets");
+    let host = Host::stating(engine_of(&document), COUNT * 3, &peer, |at, stated| {
+        stated.wire_modes = WireModes::GRPC;
+        stated.role = match at / COUNT {
+            0 => Role::Prefill,
+            1 => Role::Decode,
+            _ => Role::Encode,
+        };
+    });
+    let url_reads = Arc::new(AtomicUsize::new(0));
+    let wrapped: Arc<[Arc<dyn Worker>]> = host
+        .workers
+        .iter()
+        .map(|worker| counting_url_reads(Arc::clone(worker), Arc::clone(&url_reads)))
+        .collect();
+    let snapshot = RoutingSnapshot::of(Arc::clone(&wrapped));
+    let narrowed_snapshot = RoutingSnapshot::of(wrapped[..17].iter().cloned().collect());
+    url_reads.store(0, Ordering::Relaxed);
+    let published = |snap: &RoutingSnapshot, pool: RoutingPool| {
+        PublishedList::with_facts(Arc::clone(snap.pool(pool)), |_| FixedFacts::default())
+            .with_member_index(snap.pool_member_index(pool).cloned())
+    };
+    let prefills = published(&snapshot, RoutingPool::GrpcPrefill);
+    let decodes = published(&snapshot, RoutingPool::GrpcDecode);
+    let encoders = published(&snapshot, RoutingPool::GrpcEncode);
+    let narrowed_prefills = published(&narrowed_snapshot, RoutingPool::GrpcPrefill);
+    assert_eq!(prefills.workers().len(), COUNT);
+    assert_eq!(decodes.workers().len(), COUNT);
+    assert_eq!(encoders.workers().len(), COUNT);
+    assert_eq!(narrowed_prefills.workers().len(), 17);
+    assert_eq!(
+        url_reads.load(Ordering::Relaxed),
+        0,
+        "publishing lists reads no worker URLs"
+    );
+    let own: Vec<[u32; 1]> = (0..).take(COUNT).map(|place| [place]).collect();
+    let pair_classes = PartnerClasses::number(COUNT, own.iter().map(|own| &own[..]));
+    let facts = [HANDS; COUNT];
+    let classes = [1u32; COUNT];
+    let headers = [(target::TARGET, "1")];
+    let keys = [Identity::NONE];
+    let items = EncodeItems {
+        keys: &keys,
+        ..EncodeItems::default()
+    };
+
+    let three = EncodeLists::of(
+        PairLists::of(prefills.lent(), decodes.lent(), &pair_classes, &Open),
+        encoders.lent(),
+        &facts,
+        &classes,
+    );
+    let first = PlaceRequest {
+        request_id: Some("\u{0}"),
+        headers: &headers,
+        encode: Some(items),
+        ..PlaceRequest::of(MODEL, WorkerLists::Encode(three))
+    };
+    let sent = host.frame(&mut peer, &first);
+    assert_eq!((sent.named_worker, sent.encode.is_some()), (Some(1), true));
+    assert_eq!(
+        url_reads.load(Ordering::Relaxed),
+        0,
+        "first attempt with empty tried reads no worker URLs"
+    );
+
+    let tried = [worker_id(host.workers[17].as_ref())];
+    let retry = PlaceRequest {
+        request_id: Some("\u{1}"),
+        headers: &headers,
+        attempt: 1,
+        tried: &tried,
+        encode: Some(items),
+        ..PlaceRequest::of(MODEL, WorkerLists::Encode(three))
+    };
+    let sent = host.frame(&mut peer, &retry);
+    let sent_facts = sent.facts.expect("the request's facts");
+    assert_eq!((sent.named_worker, sent.encode.is_some()), (Some(1), true));
+    assert_eq!(sent_facts.tried, [host.rows[17].0]);
+    assert!(
+        url_reads.load(Ordering::Relaxed) <= tried.len(),
+        "resolving one tried worker across {} pooled workers read {} URLs",
+        COUNT * 3,
+        url_reads.load(Ordering::Relaxed)
+    );
+
+    let unknown = [WorkerId(5)];
+    url_reads.store(0, Ordering::Relaxed);
+    let missing = PlaceRequest {
+        request_id: Some("\u{2}"),
+        tried: &unknown,
+        ..retry
+    };
+    let sent = host.frame(&mut peer, &missing);
+    assert!(sent.facts.expect("the request's facts").tried.is_empty());
+    assert_eq!(
+        url_reads.load(Ordering::Relaxed),
+        0,
+        "an unknown tried id scans no pool"
+    );
+
+    let narrowed_classes = PartnerClasses::number(COUNT, own[..17].iter().map(|own| &own[..]));
+    let narrowed = EncodeLists::of(
+        PairLists::of(
+            narrowed_prefills.lent(),
+            decodes.lent(),
+            &narrowed_classes,
+            &Open,
+        ),
+        encoders.lent(),
+        &facts,
+        &classes[..17],
+    );
+    url_reads.store(0, Ordering::Relaxed);
+    let outside = PlaceRequest {
+        request_id: Some("\u{3}"),
+        headers: &headers,
+        attempt: 1,
+        tried: &tried,
+        encode: Some(items),
+        ..PlaceRequest::of(MODEL, WorkerLists::Encode(narrowed))
+    };
+    let sent = host.frame(&mut peer, &outside);
+    assert!(sent.facts.expect("the request's facts").tried.is_empty());
+    assert_eq!(
+        url_reads.load(Ordering::Relaxed),
+        0,
+        "a tried worker outside the request's lists is omitted without scanning"
+    );
 }

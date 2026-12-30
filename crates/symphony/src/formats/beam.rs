@@ -278,4 +278,36 @@ mod tests {
         assert_eq!(layout().check(&format), Ok(()));
         assert_eq!(format.layout(), Some(&layout()));
     }
+
+    #[test]
+    fn past_the_end_emits_framing_text_after_nonterminal_return() {
+        let prompt = "<|start|>user<|message|>Hi<|end|><|start|>assistant";
+        for pieces in [
+            vec!["<|channel|>final<|message|>OK<|end|><|return|>tail"],
+            vec!["<|channel|>final<|message|>OK<|end|><|ret", "urn|>tail"],
+            vec![
+                "<|channel|>analysis<|message|>Plan<|end|><|start|>assistant",
+                "<|channel|>final<|message|>OK<|end|><|ret",
+                "urn|>tail",
+            ],
+        ] {
+            let mut engine = Engine::new(beam(), Declared::default()).past_the_end();
+            let events = drive(&mut engine, prompt, &pieces);
+            let message = adapt::chat::message(0, &events).message;
+            assert_eq!(
+                message.content.as_deref(),
+                Some("OKtail"),
+                "same/split return: {pieces:?}"
+            );
+        }
+
+        let mut engine = Engine::new(beam(), Declared::default()).past_the_end();
+        let events = drive(
+            &mut engine,
+            prompt,
+            &["<|channel|>final<|message|>OK<|ret", "urn|><|end|>tail"],
+        );
+        let message = adapt::chat::message(0, &events).message;
+        assert_eq!(message.content.as_deref(), Some("OK<|return|>tail"));
+    }
 }

@@ -6,8 +6,12 @@ use std::{
     time::{Duration, Instant},
 };
 
+use openai_protocol::model_card::ModelCard;
 use smg_worker::{
-    health::circuit_breaker::{CircuitBreakerConfig, CircuitState},
+    health::{
+        circuit_breaker::{CircuitBreakerConfig, CircuitState},
+        overload::OverloadThresholds,
+    },
     identity::basic::Worker,
     kv_events::port::BatchOutcome,
     load::inflight::WorkerLoadGuard,
@@ -24,8 +28,8 @@ use super::{
 };
 use crate::{
     engine::view::Role,
-    store::{Signals, WorkerFacts, WorkerStatus},
-    worker_host::{KvTables, Members},
+    store::{GatewayId, Reachability, Signals, WorkerFacts, WorkerStatus},
+    worker_host::{kv_tables::INDEX_WORKERS, KvTables, Members},
 };
 
 type Lay = fn(&Objects<Members>, &MemoryStore, StoreCheckpoint) -> bool;
@@ -910,13 +914,42 @@ fn a_cut_that_names_an_id_twice_lays_its_last_row_alone() {
             ..first
         };
         cut.rows.push(again.clone());
-        assert!(lay(&standby.objects, &standby.store, cut), "{name}");
+        assert!(lay(&standby.objects, &standby.store, cut.clone()), "{name}");
         let registry = standby.objects.registry();
         assert!(registry.get_by_url(A).is_none(), "{name}: the first row");
         let object = standby.object(B).expect("the last row's object");
-        assert_eq!(standby.objects.row_of(&object), Some(again), "{name}");
+        assert_eq!(
+            standby.objects.row_of(&object),
+            Some(again.clone()),
+            "{name}"
+        );
         assert_eq!(registry.len(), 1, "{name}: one object an id");
         assert_eq!(standby.objects.object(id), Some(object), "{name}");
+
+        let replay = StoreCheckpoint {
+            at: Position {
+                seq: cut.at.seq + 1,
+                term: cut.at.term,
+            },
+            epoch: cut.epoch + 1,
+            rows: cut.rows,
+        };
+        assert!(
+            lay(&standby.objects, &standby.store, replay),
+            "{name}: replay"
+        );
+        assert!(
+            registry.get_by_url(A).is_none(),
+            "{name}: replay keeps A absent"
+        );
+        let object = standby.object(B).expect("replay keeps B");
+        assert_eq!(
+            standby.objects.row_of(&object),
+            Some(again),
+            "{name}: replay"
+        );
+        assert_eq!(registry.len(), 1, "{name}: replay keeps one object");
+        assert_eq!(standby.objects.object(id), Some(object), "{name}: replay");
         let left = MembershipChange::Removed { id };
         assert!(hand(&standby, 1, left, None), "{name}: the removal");
         assert!(registry.is_empty(), "{name}: no object with no row");
@@ -1499,6 +1532,174 @@ fn a_cut_laid_whole_leaves_a_lane_for_each_row_that_asks_for_events() {
     }
 }
 
+/// Takes `count` lanes of the model of `like` for rows that no cut names.
+fn fill(tables: &KvTables, like: &WorkerRow, count: usize) {
+    for id in (0..=u64::MAX).rev().take(count) {
+        let id = WorkerId(id);
+        let row = WorkerRow { id, ..like.clone() };
+        assert!(tables.member(&row).is_none(), "the index has room");
+    }
+}
+
+#[test]
+fn a_cut_frees_each_lane_that_it_ends_before_a_row_takes_one() {
+    type Change = fn(&mut WorkerRow);
+    let changes: [(&str, Change); 4] = [
+        ("events turned off", |row| row.facts.signals.events = false),
+        ("another model", |row| {
+            row.facts.models = vec!["other".to_owned()];
+        }),
+        ("a row that another gateway dials", |row| {
+            row.facts.reachable_from = Reachability::Gateway(GatewayId(7));
+        }),
+        ("a new id, and events turned off", |row| {
+            row.id = WorkerId(row.id.0 ^ 0x5a5a_5a5a);
+            row.facts.signals.events = false;
+        }),
+    ];
+    for ((name, change), (way, lay)) in changes.into_iter().flat_map(|c| LAYS.map(|l| (c, l))) {
+        let (leader, standby, tables) = tabled();
+        standby.objects.follow_as(GatewayId(8));
+        let first = ["http://a:8000", "http://b:8000"];
+        for key in first {
+            leader.upsert(asking(key, false));
+        }
+        leader.upsert(asking("http://z:8000", true));
+        let mut cut = leader.objects.checkpoint(&leader.store);
+        assert!(lay(&standby.objects, &standby.store, cut.clone()));
+        fill(&tables, &cut.rows[2], INDEX_WORKERS - 2);
+        assert_eq!(tables.lanes(), INDEX_WORKERS - 1, "{way}: {name}");
+
+        for row in &mut cut.rows {
+            row.revision += 1;
+            if first.contains(&row.facts.key.as_str()) {
+                row.facts.signals.events = true;
+            } else {
+                change(row);
+            }
+        }
+        let asks = [cut.rows[0].id, cut.rows[1].id];
+        assert!(lay(&standby.objects, &standby.store, cut));
+        let lanes = asks.map(|id| tables.holds_lane(id, 0));
+        assert_eq!(lanes, [true, true], "{way}: {name}");
+        #[cfg(feature = "controller")]
+        assert!(tables.refused_rows().is_empty(), "{way}: {name}");
+    }
+}
+
+#[test]
+fn a_cut_that_builds_a_row_again_keeps_its_lane_and_its_blocks() {
+    for (way, lay) in LAYS {
+        let (leader, standby, tables) = tabled();
+        leader.upsert(asking(A, true));
+        let mut cut = leader.objects.checkpoint(&leader.store);
+        assert!(lay(&standby.objects, &standby.store, cut.clone()), "{way}");
+        let id = cut.rows[0].id;
+        let heard = stored_chain(&tables, id, 1, &[1]);
+        assert_eq!(heard, BatchOutcome::Applied, "{way}");
+        let stood = standby.objects.object_of(id).expect("the row's object");
+
+        cut.rows[0].revision += 1;
+        assert!(lay(&standby.objects, &standby.store, cut), "{way}");
+        let built = standby.objects.object_of(id).expect("the row's object");
+        assert!(!Arc::ptr_eq(&stood, &built), "{way}: built again");
+        assert_eq!(tables.indexed_blocks(id, 0), 1, "{way}: the block");
+    }
+}
+
+/// [`tabled`], with a standby that judges overload by thresholds of its own.
+fn judging() -> (Replica, Replica, Arc<KvTables>) {
+    let (leader, mut standby, tables) = tabled();
+    let defaults = OverloadThresholds {
+        waiting_requests: Some(8),
+        token_usage: Some(0.8),
+    };
+    let objects = Objects::new(Arc::new(WorkerRegistry::new()));
+    let objects = objects.with_kv_tables(Arc::clone(&tables));
+    standby.objects = objects.with_overload_thresholds(defaults);
+    (leader, standby, tables)
+}
+
+/// Has the row serve `model`, as a card refresh does; its record keeps the model it named.
+fn serve(standby: &Replica, id: WorkerId, model: &str) {
+    let object = standby.objects.object_of(id).expect("the row's object");
+    let registry = standby.objects.registry();
+    assert!(registry.refresh_models(&object, vec![ModelCard::new(model)]));
+}
+
+#[test]
+fn a_cut_gives_a_row_that_it_does_not_build_again_the_lane_it_names() {
+    for (way, lay) in LAYS {
+        let (leader, standby, tables) = judging();
+        leader.upsert(WorkerFacts {
+            models: vec!["m".to_owned()],
+            ..asking(A, true)
+        });
+        let cut = leader.objects.checkpoint(&leader.store);
+        let (objects, store) = (&standby.objects, &standby.store);
+        assert!(lay(objects, store, cut.clone()), "{way}");
+        let id = cut.rows[0].id;
+        serve(&standby, id, "late");
+        assert_eq!(objects.state_overload_switch(store, false, &|| true), 1);
+        serve(&standby, id, "m");
+        let lane = |model| tables.holds_lane_of(id, Some(model), 0);
+        assert_eq!(lane("late"), Some(true), "{way}: under the refreshed model");
+        let stood = objects.object_of(id).expect("the row's object");
+
+        assert!(lay(objects, store, cut), "{way}: the same cut");
+        let stands = objects.object_of(id).expect("the row's object");
+        assert!(Arc::ptr_eq(&stood, &stands), "{way}: not built again");
+        assert_eq!(lane("m"), Some(true), "{way}: under the model it names");
+        let heard = stored_chain(&tables, id, 1, &[1]);
+        assert_eq!(heard, BatchOutcome::Applied, "{way}");
+        assert_eq!(tables.indexed_blocks(id, 0), 1, "{way}: the block");
+    }
+}
+
+/// A card refresh and then an overload switch leave a row's lane under a model that its record
+/// does not name.
+#[test]
+fn a_cut_frees_a_lane_by_the_model_it_stands_under() {
+    const Z: &str = "http://z:8000";
+    let served = |key: &str, model: &str, events| WorkerFacts {
+        models: vec![model.to_owned()],
+        ..asking(key, events)
+    };
+    for (stated, kept) in [("late", true), ("m", false)] {
+        for (way, lay) in LAYS {
+            let (leader, standby, tables) = judging();
+            leader.upsert(served(A, "late", false));
+            leader.upsert(served(Z, "m", true));
+            let mut cut = leader.objects.checkpoint(&leader.store);
+            let (objects, store) = (&standby.objects, &standby.store);
+            assert!(lay(objects, store, cut.clone()), "{way}: {stated}");
+            let at = |key: &str| cut.rows.iter().position(|row| row.facts.key == key);
+            let (first, moved) = (at(A).expect("a row"), at(Z).expect("a row"));
+            let (first_id, id) = (cut.rows[first].id, cut.rows[moved].id);
+
+            serve(&standby, id, "late");
+            assert!(objects.state_overload_switch(store, false, &|| true) > 0);
+            let heard = stored_chain(&tables, id, 1, &[1]);
+            assert_eq!(heard, BatchOutcome::Applied, "{way}: {stated}");
+            let mut late = cut.rows[moved].clone();
+            late.facts.models = vec!["late".to_owned()];
+            fill(&tables, &late, INDEX_WORKERS - 1);
+            let recorded = objects.row_before(id).expect("the row").facts.models;
+            assert_eq!(recorded, ["m"], "the record keeps the first model");
+
+            cut.rows[moved].revision += 1;
+            cut.rows[moved].facts.models = vec![stated.to_owned()];
+            cut.rows[first].revision += 1;
+            cut.rows[first].facts.signals.events = !kept;
+            assert!(lay(objects, store, cut), "{way}: {stated}");
+            let blocks = tables.indexed_blocks(id, 0);
+            let lanes = [first_id, id].map(|id| tables.holds_lane(id, 0));
+            let wanted = (usize::from(kept), [!kept, true]);
+            assert_eq!((blocks, lanes), wanted, "{way}: {stated}");
+        }
+    }
+}
+
 #[test]
 fn a_follower_of_a_recovery_reads_the_new_engine_id_ahead_of_the_ready_status() {
     use smg_worker::health::port::{HealthSink, ProbeAnswer};
@@ -2021,4 +2222,91 @@ fn a_resumed_relabel_keeps_an_open_circuit_breaker_open_while_installing_veto() 
         CircuitState::Open,
         "resumed relabel must not synthesize a Pending->Ready transition that readmits an open breaker"
     );
+}
+
+#[cfg(feature = "controller")]
+#[test]
+fn single_address_move_in_reconcile_publishes_atomically() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    for (name, lay) in LAYS {
+        let leader = Replica::new();
+        leader.upsert(facts(1, "gold"));
+        leader.upsert(WorkerFacts {
+            key: B.to_owned(),
+            engine: B.to_owned(),
+            ..facts(1, "gold")
+        });
+        let base_cut = leader.objects.checkpoint(&leader.store);
+
+        let standby = Arc::new(Replica::new());
+        assert!(
+            lay(&standby.objects, &standby.store, base_cut.clone()),
+            "{name}"
+        );
+        let moved_row = base_cut
+            .rows
+            .iter()
+            .find(|r| r.facts.key == B)
+            .expect("row B")
+            .clone();
+        let moved_id = moved_row.id;
+        let old_b = standby.objects.object_of(moved_id).expect("old B");
+        let keep_a = standby
+            .objects
+            .object_of(
+                base_cut
+                    .rows
+                    .iter()
+                    .find(|r| r.facts.key == A)
+                    .expect("row A")
+                    .id,
+            )
+            .expect("keep A");
+
+        let moved_url = "http://moved-worker:8080";
+        let mut next_rows = base_cut.rows.clone();
+        for row in &mut next_rows {
+            if row.id == moved_id {
+                row.revision += 1;
+                row.facts.key = moved_url.to_owned();
+                row.facts.engine = moved_url.to_owned();
+            }
+        }
+        let move_cut = StoreCheckpoint {
+            at: Position {
+                seq: base_cut.at.seq + 1,
+                term: base_cut.at.term,
+            },
+            epoch: base_cut.epoch + 1,
+            rows: next_rows,
+        };
+
+        let hook_ran = Arc::new(AtomicBool::new(false));
+        let hook_ran_copy = Arc::clone(&hook_ran);
+        let standby_in_hook = Arc::clone(&standby);
+        let keep_a_copy = Arc::clone(&keep_a);
+        let old_b_copy = Arc::clone(&old_b);
+        let _hook = Objects::<Members>::on_after_end_for_test(move |ended_id| {
+            if ended_id != moved_id {
+                return;
+            }
+            hook_ran_copy.store(true, Ordering::SeqCst);
+            let fleet = standby_in_hook.objects.registry().global_generation();
+            assert_eq!(
+                fleet.members().len(),
+                2,
+                "{name}: address move must not publish an intermediate fleet missing the moved worker"
+            );
+            assert!(fleet.members().iter().any(|w| Arc::ptr_eq(w, &keep_a_copy)));
+            assert!(fleet.members().iter().any(|w| Arc::ptr_eq(w, &old_b_copy)));
+        });
+
+        assert!(lay(&standby.objects, &standby.store, move_cut), "{name}");
+        assert!(hook_ran.load(Ordering::SeqCst), "{name}: end hook must run");
+        let after = standby.objects.registry().global_generation();
+        assert_eq!(after.members().len(), 2, "{name}: final fleet");
+        assert!(after.members().iter().any(|w| w.url() == A));
+        assert!(after.members().iter().any(|w| w.url() == moved_url));
+    }
 }

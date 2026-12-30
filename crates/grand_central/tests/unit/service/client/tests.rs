@@ -42,6 +42,8 @@ use crate::service::proto::{
     ModelHashing, NotLeader, Released, RequestFacts, Target, VetoAssertion,
 };
 
+pub(super) mod h2_windows;
+
 const SHORT: Duration = Duration::from_millis(300);
 const ROOM: Duration = Duration::from_secs(10);
 
@@ -1055,6 +1057,7 @@ async fn an_answer_hands_where_an_encode_requests_items_go() {
         EncodePlaced {
             encoders: vec![encoder(9), encoder(4)],
             one: false,
+            overload_lifted: true,
         }
     }
     let (address, _serving) = deciding(|| {

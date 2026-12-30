@@ -29,6 +29,7 @@ mod tests {
             workers::worker_objects::WorkerObjects, Controller,
         },
         store::{MemoryStore, Registrant, Signals, WorkerFacts, WorkerStatus},
+        tests::shutdown,
         worker_host::{
             tests::HolderDoor, KvFeed, KvTables, Members, MembershipWriter as _, Objects,
             Precondition,
@@ -563,9 +564,7 @@ mod tests {
         let applied = AppliedSpec::validate(&spec).expect("the preset validates");
         store.apply(applied).expect("the first generation");
         let (stop, stopped) = oneshot::channel();
-        let serve = Box::pin(controller.serve(async {
-            let _ = stopped.await;
-        }));
+        let serve = Box::pin(controller.serve(shutdown::requested(stopped)));
         let case = async {
             let ready = |facts: WorkerFacts| {
                 let written = objects.upsert(&store, facts, Registrant::Control);
@@ -698,9 +697,7 @@ mod tests {
         let (store, objects) = (controller.store(), controller.workers.holder());
         let readiness = controller.readiness();
         let (stop, stopped) = oneshot::channel();
-        let serve = Box::pin(controller.serve(async {
-            let _ = stopped.await;
-        }));
+        let serve = Box::pin(controller.serve(shutdown::requested(stopped)));
         let case = async {
             // The worker is laid after the take: a quiet stream's first records come within its
             // first seconds, and a standby drops them.

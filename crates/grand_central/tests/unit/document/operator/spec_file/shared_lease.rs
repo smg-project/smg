@@ -1,4 +1,7 @@
-use super::*;
+use super::{
+    standby_unread::{debug_lines, faulted},
+    *,
+};
 
 pub(super) fn bed_under(document: &[u8], fence: Arc<Fence>) -> Bed {
     bed_of(document, AppliedSpec::validate_digested, Some(fence))
@@ -67,7 +70,7 @@ fn follow_at(door: &Generations, documents: &[&str]) {
             .apply(document.as_bytes().to_vec(), Format::Yaml);
         applied.expect("a document that runs");
     }
-    let told = leader.generations.standing_sent().expect("it stands");
+    let told = leader.generations.standing_sent();
     let following = door.following(&told);
     following
         .and_then(|following| following.land(None))
@@ -340,6 +343,73 @@ fn a_read_behind_a_take_applies_the_bytes_its_look_read() {
     );
     assert_eq!(bed.answered().2, bound_to(1).as_bytes());
     assert_eq!(reads.get(), 2, "one read a look");
+}
+
+#[test]
+fn a_fault_of_a_moving_file_stands_until_a_look_has_judged_what_came_to_rest() {
+    let (bed, mut file, mut elector) = standby(LEAST_LOAD.as_bytes());
+    elector.tick(Instant::now()).expect("a take");
+    assert_eq!(file.poll(), Look::Same);
+    for nth in 0..RESTLESS_LOOKS {
+        let _ = file.poll_looking(|_| Seen::Unreadable(format!("moved {nth}")));
+    }
+    assert_eq!((bed.generations.file_faulted(), bed.rejected()), (true, 1));
+
+    replace(&bed.path, b"{ no policy");
+    assert_eq!(file.poll(), Look::Settling);
+    let mut looks = 0;
+    let retaken = file.poll_looking(|path| {
+        looks += 1;
+        if looks == 2 {
+            assert!(elector.release().expect("a release"), "it held the lease");
+            elector.tick(Instant::now()).expect("a second take");
+        }
+        look(path)
+    });
+    assert_eq!(retaken, Look::Waits(1));
+    assert!(bed.generations.file_faulted(), "nobody has read it yet");
+    assert!(settle(&mut file).is_err());
+    assert!(bed.generations.file_faulted(), "it does not pass");
+    replace(&bed.path, RANDOM.as_bytes());
+    assert_eq!(settle(&mut file), Ok(ApplyOutcome::Generation(2)));
+    assert!(!bed.generations.file_faulted());
+}
+
+#[test]
+fn a_fault_of_a_moving_file_ends_with_a_pass_whose_lead_is_lost_before_it_runs() {
+    thread_local! {
+        static LEAD: RefCell<Option<Elector>> = const { RefCell::new(None) };
+    }
+    const MOVES: &str = "policy spec file moves at each look of a standby";
+    fn lost_under(
+        document: &PolicySpec,
+        digest: Digest,
+        catalog: &StageRegistry,
+        denied_headers: &[&str],
+    ) -> Result<AppliedSpec, SpecError> {
+        if let Some(mut elector) = LEAD.with(|lead| lead.borrow_mut().take()) {
+            assert!(elector.release().expect("a release"), "it held the lease");
+        }
+        AppliedSpec::validate_digested(document, digest, catalog, denied_headers)
+    }
+    let (bed, mut file, mut elector) = standby_validating(LEAST_LOAD.as_bytes(), lost_under);
+    let (lines, _kept) = debug_lines();
+    let moves = |file: &mut SpecFile, run: &str| {
+        for nth in 0..RESTLESS_LOOKS {
+            let _ = file.poll_looking(|_| Seen::Unreadable(format!("{run} {nth}")));
+        }
+    };
+    moves(&mut file, "first");
+    assert_eq!(faulted(&bed, &lines, MOVES), (1, true));
+    elector.tick(Instant::now()).expect("a take");
+    replace(&bed.path, RANDOM.as_bytes());
+    assert_eq!(file.poll(), Look::Restless);
+    LEAD.with(|lead| *lead.borrow_mut() = Some(elector));
+    assert_eq!(file.poll(), Look::Waits(1));
+    assert_eq!(faulted(&bed, &lines, MOVES), (1, false), "it passed");
+    assert_eq!(bed.generation(), 1);
+    moves(&mut file, "second");
+    assert_eq!(faulted(&bed, &lines, MOVES), (2, true), "it moves again");
 }
 
 #[test]

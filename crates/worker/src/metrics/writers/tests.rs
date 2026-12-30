@@ -1400,3 +1400,37 @@ fn pd_role_label_reuses_known_roles_and_does_not_intern_unknown_ones() {
     assert_eq!(&*first, unknown);
     assert!(!is_interned(unknown));
 }
+
+#[test]
+fn init_kv_event_series_describes_and_seeds_member_joined_at_zero() {
+    let rendered = render_with_recorder(|| {
+        describe_series();
+        Metrics::init_kv_event_series("grpc://w:1");
+    });
+
+    assert!(
+        rendered.lines().any(|line| {
+            line.starts_with("# HELP smg_kv_event_resyncs_total ") && line.contains("member_joined")
+        }),
+        "HELP text must list member_joined; rendered:\n{rendered}"
+    );
+    for reason in [
+        "out_of_range",
+        "data_loss",
+        "publisher_restart",
+        "gap_cleared",
+        "snapshot",
+        "member_joined",
+    ] {
+        let reason_label = format!("reason=\"{reason}\"");
+        assert!(
+            rendered.lines().any(|line| {
+                line.starts_with("smg_kv_event_resyncs_total{")
+                    && line.contains("worker=\"grpc://w:1\"")
+                    && line.contains(&reason_label)
+                    && line.ends_with(" 0")
+            }),
+            "missing zero-seeded smg_kv_event_resyncs_total for {reason}; rendered:\n{rendered}"
+        );
+    }
+}

@@ -30,7 +30,7 @@ const CUT_THEN_REQUESTS: &str = "\
     smg_policy_tenant_priority_cut_total 0\n\
     # HELP smg_policy_admission_requests_total Requests of a held band by their first answer.\n";
 
-/// When enabled, `batch` uses the default `count-only` mode for all negative priorities.
+/// When enabled, `batch` holds all negative priorities.
 /// Its limit is two sends per worker.
 fn engine(admitting: bool) -> &'static InProcess {
     let mut document = PolicySpec::preset("round_robin").expect("a built-in preset");
@@ -46,26 +46,25 @@ fn engine(admitting: bool) -> &'static InProcess {
         document.admissions.insert("batch".to_owned(), admission);
         document.bindings[0].admission = Some("batch".to_owned());
     }
-    let catalog = StageRegistry::builtin();
+    let catalog = StageRegistry::builtin().holding_requests();
     let applied = AppliedSpec::validate_in(&document, &catalog, &[]);
     Box::leak(Box::new(InProcess::new(
         applied.expect("the document validates"),
     )))
 }
 
-fn admitted_under(number: u64, mode: &str) -> AppliedSpec {
+fn admitted_under(number: u64) -> AppliedSpec {
     let every = json!([{ "priority": -1, "size": 8, "timeout_ms": 1000 }]);
-    banded_under(number, mode, every)
+    banded_under(number, every)
 }
 
 /// These queues cover all negative priorities and share eight slots.
 /// The load limit allows one send per worker.
-fn banded_under(number: u64, mode: &str, queues: Value) -> AppliedSpec {
+fn banded_under(number: u64, queues: Value) -> AppliedSpec {
     let mut document = PolicySpec::preset("round_robin").expect("a built-in preset");
     let written = json!({
         "load_limits": { "single": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }] },
         "scheduler": {
-            "mode": mode,
             "retry_after_s": { "min": 1, "max": 2 },
             "size": 8,
             "queues": queues,
@@ -81,7 +80,7 @@ fn banded_under(number: u64, mode: &str, queues: Value) -> AppliedSpec {
 }
 
 fn holding() -> &'static InProcess {
-    Box::leak(Box::new(InProcess::new(admitted_under(1, "enforce"))))
+    Box::leak(Box::new(InProcess::new(admitted_under(1))))
 }
 
 fn appended(engine: &InProcess) -> String {
@@ -183,8 +182,7 @@ async fn a_keepers_word_dates_the_two_gauges_of_its_controller() {
 
 #[test]
 fn the_gauge_of_hosts_reads_the_count_stated_last() {
-    let engine: &'static InProcess =
-        Box::leak(Box::new(InProcess::new(admitted_under(1, "count-only"))));
+    let engine: &'static InProcess = Box::leak(Box::new(InProcess::new(admitted_under(1))));
     let row = |engine: &InProcess| {
         let told = appended(engine);
         assert_eq!(told.matches("# TYPE smg_policy_hosts gauge").count(), 1);
@@ -206,15 +204,14 @@ fn the_gauge_of_hosts_reads_the_count_stated_last() {
         engine.set_hosts(NonZeroU32::new(hosts).expect("a count above zero"));
         assert_eq!(row(engine), format!("smg_policy_hosts {hosts}"));
     }
-    let next = engine.apply(admitted_under(2, "count-only"));
+    let next = engine.apply(admitted_under(2));
     next.expect("a number above the standing one");
     assert_eq!(row(engine), "smg_policy_hosts 12");
 }
 
 #[test]
 fn an_apply_moves_the_gauge_and_a_refused_one_counts_a_refusal_alone() {
-    let engine: &'static InProcess =
-        Box::leak(Box::new(InProcess::new(admitted_under(3, "count-only"))));
+    let engine: &'static InProcess = Box::leak(Box::new(InProcess::new(admitted_under(3))));
     let shows = |rows: [String; 3]| {
         let told = appended(engine);
         for row in &rows {
@@ -224,13 +221,13 @@ fn an_apply_moves_the_gauge_and_a_refused_one_counts_a_refusal_alone() {
     };
     shows(spec_rows(3, 1, 0));
 
-    let next = engine.apply(admitted_under(7, "count-only"));
+    let next = engine.apply(admitted_under(7));
     next.expect("a number above the standing one");
     shows(spec_rows(7, 2, 0));
 
-    let again = engine.apply(admitted_under(7, "enforce"));
+    let again = engine.apply(admitted_under(7));
     again.expect_err("the standing number again");
-    let under = engine.apply(admitted_under(5, "enforce"));
+    let under = engine.apply(admitted_under(5));
     under.expect_err("a number under the standing one");
     let told = shows(spec_rows(7, 2, 2));
 
@@ -249,7 +246,7 @@ fn an_admission_that_is_on_shows_its_rows_ahead_of_any_request() {
     assert!(told.starts_with(CUT_THEN_REQUESTS), "{told}");
     for row in [
         r#"smg_policy_admission_requests_total{admission="batch",band="-100",result="passed"} 0"#,
-        r#"smg_policy_admission_requests_total{admission="batch",band="other",result="would-hold"} 0"#,
+        r#"smg_policy_admission_requests_total{admission="batch",band="other",result="held"} 0"#,
         r#"smg_policy_admission_tickets_total{admission="batch",band="-100",end="turn"} 0"#,
         r#"smg_policy_admission_held{admission="batch"} 0"#,
         r#"smg_policy_admission_wait_seconds_count{admission="batch"} 0"#,
@@ -361,7 +358,7 @@ async fn a_page_shows_a_starved_tickets_turn_as_aged() {
         },
         { "priority": -1, "size": 8, "timeout_ms": 1000 },
     ]);
-    let ageing = banded_under(1, "enforce", queues);
+    let ageing = banded_under(1, queues);
     let engine: &'static InProcess = Box::leak(Box::new(InProcess::new(ageing)));
     let list: Arc<[Arc<dyn Worker>]> = (0..2).map(|at| ready_worker(&url(at), MODEL)).collect();
     let members = PublishedList::new(list);
@@ -408,7 +405,7 @@ async fn a_page_shows_a_starved_tickets_turn_as_aged() {
 }
 
 #[test]
-fn a_push_to_count_only_shows_the_ticket_it_frees_as_a_turn() {
+fn a_push_dropping_the_scheduler_shows_the_ticket_it_frees_as_a_turn() {
     let engine = holding();
     let list: Arc<[Arc<dyn Worker>]> = (0..2).map(|at| ready_worker(&url(at), MODEL)).collect();
     let members = PublishedList::new(list);
@@ -425,15 +422,26 @@ fn a_push_to_count_only_shows_the_ticket_it_frees_as_a_turn() {
     let held = r#"smg_policy_admission_held{admission="batch"}"#;
     assert_eq!(times(&appended(engine), &format!("{held} 1")), 1);
 
-    let logged = admitted_under(2, "count-only");
-    engine.apply(logged).expect("a number above the standing");
+    let mut document = PolicySpec::preset("round_robin").expect("a built-in preset");
+    let written = json!({
+        "load_limits": { "single": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }] },
+    });
+    let admission: Admission = serde_json::from_value(written).expect("a well-formed one");
+    document.generation = 2;
+    document.admissions.insert("batch".to_owned(), admission);
+    document.bindings[0].admission = Some("batch".to_owned());
+    let catalog = StageRegistry::builtin().holding_requests();
+    let unscheduled =
+        AppliedSpec::validate_in(&document, &catalog, &[]).expect("the document validates");
+    engine
+        .apply(unscheduled)
+        .expect("a number above the standing");
     let told = appended(engine);
     let labels = r#"{admission="batch",band="-100","#;
     for row in [
         format!("{held} 0"),
         format!(r#"smg_policy_admission_tickets_total{labels}end="turn"}} 1"#),
         r#"smg_policy_admission_wait_seconds_count{admission="batch"} 1"#.to_owned(),
-        format!(r#"smg_policy_admission_requests_total{labels}result="would-hold"}} 0"#),
     ] {
         assert_eq!(times(&told, &row), 1, "{row}: {told}");
     }

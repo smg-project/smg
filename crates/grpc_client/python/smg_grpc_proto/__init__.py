@@ -20,6 +20,8 @@ _GENERATED_MODULES = {
     "trtllm_service_pb2_grpc",
     "mlx_engine_pb2",
     "mlx_engine_pb2_grpc",
+    "realtime_pb2",
+    "realtime_pb2_grpc",
 }
 
 __all__ = sorted(_GENERATED_MODULES)

@@ -10,12 +10,15 @@ use std::{
 use std::{
     sync::OnceLock,
     thread::{self, ThreadId},
+    time::Instant,
 };
 
 use parking_lot::Mutex;
 #[cfg(feature = "controller")]
 use parking_lot::RwLock;
 
+#[cfg(feature = "controller")]
+use crate::service::elector::{Fence, Take};
 use crate::{
     engine::view::WorkerId,
     store::{Journal, MembershipChange, Position, WorkerRow, WorkerStatus},
@@ -74,13 +77,25 @@ pub enum NotLeading {
 }
 
 /// What one reader of the watched kinds keeps between its reads ([`Log::read_if_moved`]): the state
-/// its last read reached the end of, or none.
+/// its last read reached the end of, or none, and the restart its first read saw. A read after a
+/// restart is [`LogPositionLost`], even from a place the new history holds.
 #[derive(Debug, Default)]
-pub struct ReadStamp(Option<u64>);
+pub struct ReadStamp(Option<u64>, Option<u64>);
+
+#[cfg(feature = "controller")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum JoinPlace {
+    Held(Position),
+    Missing,
+    OtherTake,
+    Unvouched,
+}
 
 struct Kept {
     events: VecDeque<Entry>,
     floor: Position,
+    #[cfg(feature = "controller")]
+    takes: Vec<(u64, Take)>,
     #[cfg(feature = "controller")]
     since: u64,
     /// Last copy or policy since limits first applied or a snapshot's cut, even if removed before
@@ -96,6 +111,8 @@ impl Kept {
         Self {
             events: VecDeque::with_capacity(capacity),
             floor: Position::default(),
+            #[cfg(feature = "controller")]
+            takes: Vec::new(),
             #[cfg(feature = "controller")]
             since: 0,
             #[cfg(feature = "controller")]
@@ -140,10 +157,25 @@ impl Kept {
         }
     }
 
+    #[cfg(feature = "controller")]
+    fn take_for(&self, term: u64) -> Option<&Take> {
+        self.takes.iter().rfind(|(t, _)| *t == term).map(|(_, k)| k)
+    }
+
+    #[cfg(feature = "controller")]
+    fn note_take(&mut self, term: u64, take: Take) {
+        let ok = term != 0 && term >= self.floor.term && !take.holder.is_empty() && take.stamp != 0;
+        if ok && self.take_for(term).is_none() {
+            self.takes.push((term, take));
+        }
+    }
+
     fn push(&mut self, capacity: usize, entry: Entry) {
         if self.events.len() >= capacity {
             if let Some(gone) = self.events.pop_front() {
                 self.floor = gone.at;
+                #[cfg(feature = "controller")]
+                self.takes.retain(|(term, _)| *term >= self.floor.term);
             }
         }
         self.events.push_back(entry);
@@ -154,6 +186,7 @@ impl Kept {
         self.floor = at;
         #[cfg(feature = "controller")]
         {
+            self.takes.clear();
             self.since = at.seq;
             self.spending = None;
             self.limited = None;
@@ -204,6 +237,17 @@ struct Ring {
     adopting: Option<Position>,
     /// Wrapping count: a guard gives up the pending place only while its own was the last.
     adoptions: u32,
+    landed: Option<u32>,
+    restarts: u64,
+    /// Term reused by a same-term restart from another or unverified take (see [`Log::holds`]).
+    reused: u64,
+    #[cfg(feature = "controller")]
+    retired: u64,
+    #[cfg(feature = "controller")]
+    fence: Option<Arc<Fence>>,
+    /// The thread in the membership door's turn, and whether the lease refused it a write there.
+    #[cfg(feature = "controller")]
+    writer: Option<(ThreadId, bool)>,
     leads: bool,
     alone: bool,
     /// The highest number taken under no term; later ones are past it ([`Ring::fresh`]) even after
@@ -241,6 +285,12 @@ impl Ring {
         self.head = at;
         self.first = at;
         self.unnamed = self.unnamed.max(first);
+    }
+
+    #[cfg(feature = "controller")]
+    fn lease_held(&self, term: u64) -> bool {
+        let open = |fence: &Arc<Fence>| fence.leader_term(Instant::now()) == Some(term);
+        self.fence.as_ref().is_none_or(open)
     }
 }
 
@@ -303,6 +353,15 @@ impl Log {
                 head: Position::default(),
                 adopting: None,
                 adoptions: 0,
+                landed: None,
+                restarts: 0,
+                reused: 0,
+                #[cfg(feature = "controller")]
+                retired: 0,
+                #[cfg(feature = "controller")]
+                fence: None,
+                #[cfg(feature = "controller")]
+                writer: None,
                 leads: false,
                 alone: false,
                 unnamed: 0,
@@ -357,6 +416,11 @@ impl Log {
     #[cfg(feature = "controller")]
     pub(crate) fn track_limits(&self, has_limits: impl Fn(u64) -> bool + Send + Sync + 'static) {
         let _ = self.has_limits.set(Box::new(has_limits));
+    }
+
+    #[cfg(feature = "controller")]
+    pub(crate) fn fenced_by(&self, fence: Arc<Fence>) {
+        self.ring.lock().fence = Some(fence);
     }
 
     #[cfg(feature = "controller")]
@@ -415,16 +479,32 @@ impl Log {
         }
     }
 
+    #[cfg(feature = "controller")]
+    pub(crate) fn start_turn(&self) {
+        self.ring.lock().writer = Some((thread::current().id(), false));
+    }
+
+    #[cfg(feature = "controller")]
+    pub(crate) fn admits(&self, term: u64) -> bool {
+        let ring = self.ring.lock();
+        let refused = ring.writer.is_some_and(|(_, refused)| refused);
+        self.leads_in(&ring, term).is_ok() && ring.lease_held(term) && !refused
+    }
+
     /// Whether a reader that another store's history left at `at` can continue here: the log holds
     /// that position under that term and retains every event after it.
+    /// False under a term reused by a different or unverified take's restart; reads still work.
     pub fn holds(&self, at: Position) -> bool {
-        (at.term != 0 || at.seq == 0) && self.ring.lock().continues(at)
+        let r = self.ring.lock();
+        (at == Position::default() || (at.term != 0 && r.reused != at.term)) && r.continues(at)
     }
 
     #[cfg(feature = "controller")]
     pub(crate) fn behind(&self, at: Position) -> bool {
-        let head = self.ring.lock().head;
+        let ring = self.ring.lock();
+        let head = ring.head;
         at.term != 0
+            && at.term != ring.reused
             && at.term >= head.term
             && at
                 .seq
@@ -448,11 +528,12 @@ impl Log {
         at_most: usize,
         out: &mut Vec<Entry>,
     ) -> Result<(), LogPositionLost> {
-        self.batch(after, at_most, out)?;
+        self.batch(after, &mut None, at_most, out)?;
         Ok(())
     }
 
     /// [`Log::read`] for a reader that comes back whether or not the log moved (a watch's stream).
+    /// The first read pins the restart on `stamp`; a later restart yields [`LogPositionLost`].
     pub fn read_if_moved(
         &self,
         stamp: &mut ReadStamp,
@@ -464,19 +545,23 @@ impl Log {
             out.clear();
             return Ok(());
         }
-        stamp.0 = self.batch(after, at_most, out)?;
+        stamp.0 = self.batch(after, &mut stamp.1, at_most, out)?;
         Ok(())
     }
 
     fn batch(
         &self,
         after: Position,
+        restarts: &mut Option<u64>,
         at_most: usize,
         out: &mut Vec<Entry>,
     ) -> Result<Option<u64>, LogPositionLost> {
         out.clear();
         let at_most = at_most.min(Self::BATCH);
         let ring = self.ring.lock();
+        if *restarts.get_or_insert(ring.restarts) != ring.restarts {
+            return Err(LogPositionLost);
+        }
         let Some(mut events) = ring.after(after) else {
             return Err(LogPositionLost);
         };
@@ -507,6 +592,17 @@ impl Log {
         );
         let mut ring = self.ring.lock();
         if under.is_some_and(|term| self.leads_in(&ring, term).is_err()) {
+            return false;
+        }
+        // Nothing sends a refused connect signal or a veto's end again: they ask the term alone.
+        #[cfg(feature = "controller")]
+        if under.is_some_and(|term| !ring.lease_held(term))
+            && !matches!(&event, Event::Status { from, to, .. }
+                if from == to || *to != WorkerStatus::Draining)
+        {
+            if let Some((writer, refused)) = &mut ring.writer {
+                *refused |= *writer == thread::current().id();
+            }
             return false;
         }
         let held = ring.adopting.take();
@@ -547,6 +643,7 @@ impl Log {
             }
         }
         self.append(&mut ring, at, event);
+        ring.landed = lands.map(|_| ring.adoptions);
         true
     }
 
@@ -577,6 +674,7 @@ impl Log {
 
     fn append(&self, ring: &mut Ring, at: Position, event: Event) {
         ring.head = at;
+        ring.landed = None;
         let entry = Entry { at, event };
         #[cfg(feature = "controller")]
         ring.watched.record_spending(&entry, |generation| {
@@ -637,7 +735,7 @@ impl Log {
     #[cfg(feature = "controller")]
     pub(crate) fn finish_before_take(&self, led: u64, finish: impl FnOnce() -> bool) -> bool {
         let _guard = self.promotion.read();
-        self.led.load(Ordering::Relaxed) == led && finish()
+        self.led.load(Ordering::Relaxed) == led && self.leads(led).is_err() && finish()
     }
 
     /// A take between restoring the rows and installing the counters wins.
@@ -699,12 +797,117 @@ impl Log {
         if at.term == 0 || at.term < term || (ring.leads && at.term == term) {
             return Err(LogPositionLost);
         }
+        #[cfg(feature = "controller")]
+        let take = RESTORE_TAKE.with(|s| match s.borrow().as_ref() {
+            Some((l, t, n)) if std::ptr::eq(*l, self) && *n == at.term => Some(t.clone()),
+            _ => None,
+        });
+        #[cfg(feature = "controller")]
+        let same = ring.retired != term
+            && at.seq >= ring.head.seq
+            && matches!((ring.watched.take_for(term), &take), (Some(w), Some(s)) if w == s);
+        #[cfg(not(feature = "controller"))]
+        let same = false;
+        if at.term == term && !same {
+            ring.reused = term;
+        }
         ring.watched.restart(at);
+        #[cfg(feature = "controller")]
+        if let Some(take) = take {
+            ring.watched.note_take(at.term, take);
+        }
         ring.head = at;
         ring.adopting = None;
+        ring.landed = None;
+        ring.restarts = ring.restarts.wrapping_add(1);
         self.follow(&mut ring, at);
         self.moved(&ring);
         Ok(())
+    }
+}
+
+#[cfg(feature = "controller")]
+thread_local! {
+    static RESTORE_TAKE: std::cell::RefCell<Option<(*const Log, Take, u64)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(feature = "controller")]
+impl Log {
+    pub(crate) const fn stamp_at(restarts: u64) -> ReadStamp {
+        ReadStamp(None, Some(restarts))
+    }
+
+    /// `f` must restart this log on the calling thread: only there does the restart see `by` (the
+    /// take and the term it acquired), and a restart without it counts as unverified.
+    pub(crate) fn restoring_as<R>(&self, by: Option<&(Take, u64)>, f: impl FnOnce() -> R) -> R {
+        struct Reset(Option<(*const Log, Take, u64)>);
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                RESTORE_TAKE.with(|s| s.replace(self.0.take()));
+            }
+        }
+        let next = by.map(|(t, n)| (std::ptr::from_ref(self), t.clone(), *n));
+        let _reset = Reset(RESTORE_TAKE.with(|s| s.replace(next)));
+        f()
+    }
+
+    pub(crate) fn note_take(&self, term: u64, floor: Option<Position>, followed: bool, take: Take) {
+        let mut ring = self.ring.lock();
+        let ok = !followed || self.leads_in(&ring, term).is_err();
+        if ok && floor.is_none_or(|at| ring.watched.floor == at) {
+            ring.watched.note_take(term, take);
+        }
+    }
+
+    pub(crate) fn retire_lead(&self, term: u64, closed: impl FnOnce() -> bool) -> bool {
+        let mut ring = self.ring.lock();
+        let retired = self.leads_in(&ring, term).is_ok() && closed();
+        if retired {
+            (ring.leads, ring.retired) = (false, term);
+        }
+        retired
+    }
+
+    pub(crate) fn retired_lead(&self, term: u64) -> bool {
+        let ring = self.ring.lock();
+        term != 0 && ring.retired == term && self.leads_in(&ring, term).is_err()
+    }
+
+    pub(crate) fn head_and_restarts(&self) -> (Position, u64) {
+        let ring = self.ring.lock();
+        (ring.head, ring.restarts)
+    }
+
+    pub(crate) fn cut_at<T>(&self, cut: impl Fn() -> T) -> (u64, Arc<T>) {
+        loop {
+            let before = self.ring.lock().restarts;
+            let made = cut();
+            if self.ring.lock().restarts == before {
+                return (before, Arc::new(made));
+            }
+        }
+    }
+
+    pub(crate) fn place_with_take(&self) -> (Position, Option<Take>) {
+        let ring = self.ring.lock();
+        if ring.watched.floor == ring.first && ring.head == ring.first {
+            return (Position::default(), None);
+        }
+        (ring.head, ring.watched.take_for(ring.head.term).cloned())
+    }
+
+    pub(crate) fn join_at(&self, at: Position, t: u64, led: &Take, by: Option<&Take>) -> JoinPlace {
+        use JoinPlace::{Held, Missing, OtherTake, Unvouched};
+        let ring = self.ring.lock();
+        let own = || (at.term == t && self.leads_in(&ring, t).is_ok()).then_some(led);
+        match (ring.watched.take_for(at.term).or_else(own), by) {
+            _ if at == Position::default() && ring.watched.floor == ring.first => Held(ring.first),
+            _ if at.term == 0 || !ring.continues(at) => Missing,
+            (Some(w), Some(s)) if w == s => Held(at),
+            (Some(_), Some(_)) => OtherTake,
+            _ => Unvouched,
+        }
     }
 }
 
@@ -721,7 +924,8 @@ pub struct AdoptionGuard<'a> {
 impl AdoptionGuard<'_> {
     /// Whether the applier's write landed: the head is the adopted position.
     pub fn landed(&self) -> bool {
-        self.log.head() == self.at
+        let ring = self.log.ring.lock();
+        ring.head == self.at && ring.landed == Some(self.nth)
     }
 
     /// Applies a leader's event that writes nothing to this store, the first position of a term:
@@ -750,6 +954,7 @@ impl AdoptionGuard<'_> {
         }
         self.log.follow(&mut ring, at);
         self.log.append(&mut ring, at, event);
+        ring.landed = Some(self.nth);
         drop(ring);
         self.log.tell();
         true

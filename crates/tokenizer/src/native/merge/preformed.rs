@@ -5,7 +5,10 @@
 
 use rustc_hash::{FxHashMap, FxHashSet};
 
-use super::{Merge, MergeTable};
+use super::{
+    super::{bit, set_bit},
+    Merge, MergeTable,
+};
 
 const ID_BITS: u32 = 22;
 /// Fragment rules the entry's high bits can index; a character needing one more is declined.
@@ -373,15 +376,6 @@ fn fragment_eq(a: &[u8], b: &[u8]) -> bool {
 #[inline(always)]
 fn bigram_bit(key: u64, bits: usize) -> usize {
     (key.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32) as usize & (bits - 1)
-}
-
-#[inline(always)]
-fn bit(set: &[u64; 4], byte: u8) -> bool {
-    set[usize::from(byte >> 6)] >> (byte & 63) & 1 != 0
-}
-
-fn set_bit(set: &mut [u64; 4], byte: u8) {
-    set[usize::from(byte >> 6)] |= 1 << (byte & 63);
 }
 
 #[inline(always)]

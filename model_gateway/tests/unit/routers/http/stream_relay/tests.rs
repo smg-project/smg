@@ -20,7 +20,7 @@ use smg_worker::{
     identity::basic::{Worker, WorkerLoadGuard},
     test_support::RefusedAddress,
 };
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use tokio_stream::wrappers::ReceiverStream;
 
 use super::{
@@ -39,6 +39,7 @@ use crate::{
         },
         grpc::{backend_client::BasicWorkerBuilder, wire::Wire},
         http::{
+            answer_times::AnswerTimes,
             stream_failure::RelaySource,
             usage::{CachedPart, TenantUsageTarget},
         },
@@ -800,6 +801,24 @@ fn a_classic_streams_tenant_reading_is_recorded_as_before() {
         !rendered.contains("tenant=\"team-cut\",model=\"m\",endpoint=\"chat\",token_type="),
         "a cut stream mints no tokens:\n{rendered}"
     );
+    let router_errors: Vec<&str> = rendered
+        .lines()
+        .filter(|line| line.starts_with("smg_router_request_errors_total{"))
+        .collect();
+    assert_eq!(
+        router_errors.len(),
+        1,
+        "unwatched cut stream must record its router error directly:\n{rendered}"
+    );
+    assert!(
+        router_errors[0].contains(r#"error_type="backend_error""#),
+        "{router_errors:?}"
+    );
+    assert!(
+        router_errors[0].contains(r#"reason="transport_disconnect""#),
+        "{router_errors:?}"
+    );
+    assert!(router_errors[0].ends_with(" 1"), "{router_errors:?}");
 }
 
 #[test]
@@ -921,4 +940,112 @@ async fn an_event_an_asked_stream_left_open_goes_on_at_its_end() {
         error_event.starts_with(b"\n\ndata: {\"error\":"),
         "{error_event:?}"
     );
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Ends {
+    Well,
+    Cut,
+    HookLast,
+    ClientLeaves,
+}
+
+/// Of the first token, of the time per token and of the whole time.
+type Counts = [Option<u64>; 3];
+type Case<'a> = (StatusCode, &'a [&'static [u8]], Ends, Counts);
+
+fn times_recorded(status: StatusCode, chunks: &[&'static [u8]], ends: Ends) -> Counts {
+    let route = "/v1/chat/completions";
+    let rendered = rendered_by(async {
+        let mut sent: Vec<Result<Bytes, reqwest::Error>> = chunks
+            .iter()
+            .map(|chunk| Ok(Bytes::from_static(chunk)))
+            .collect();
+        if ends == Ends::Cut {
+            sent.push(Err(upstream_error().await));
+        }
+        let never = stream::pending().take(usize::from(ends != Ends::Well && ends != Ends::Cut));
+        let mode = if ends == Ends::HookLast {
+            ChunkMode::Hook(Box::new(|bytes: Bytes| ChunkStep {
+                last: bytes.as_ref() == b"data: [DONE]\n\n",
+                rest: Vec::new(),
+                bytes,
+            }))
+        } else {
+            ChunkMode::Plain
+        };
+        let target = TenantUsageTarget::new(Arc::from("team"), "m", route, "chat");
+        let worker: Arc<dyn Worker> =
+            Arc::new(BasicWorkerBuilder::new("http://127.0.0.1:1").build());
+        let (gone, relay_ended) = oneshot::channel::<()>();
+        let upstream = stream::iter(sent).chain(never).map(move |chunk| {
+            let _held_by_the_relay = &gone;
+            chunk
+        });
+        let mut source = RelaySource::new("m", route, Arc::clone(&worker));
+        source.times = AnswerTimes::sent_now(route, false);
+        let response = relay_streaming_body(
+            upstream,
+            Relay {
+                status,
+                upstream_sse: true,
+                source,
+                guard: WorkerLoadGuard::with_key(worker, None),
+                end: RequestEnd::default(),
+                headers: HeaderMap::new(),
+                mode,
+                usage: Some(StreamUsageObserver::new(target)),
+            },
+        );
+        let mut body = response.into_body();
+        if ends == Ends::ClientLeaves {
+            body.frame().await.expect("a frame").expect("the text");
+            drop(body);
+        } else {
+            drop(frames_of(body).await);
+        }
+        drop(relay_ended.await);
+    });
+    assert!(!rendered.contains("smg_router_tokens_total"), "{rendered}");
+    let labels = r#"{router_type="http",backend_type="regular",model="m",endpoint="chat"} "#;
+    ["ttft", "tpot", "generation_duration"].map(|series| {
+        let line = format!("smg_router_{series}_seconds_count{labels}");
+        let count = rendered.lines().find_map(|read| read.strip_prefix(&line))?;
+        Some(count.parse().expect("a count"))
+    })
+}
+
+#[test]
+fn an_answer_that_ended_well_has_its_times_recorded_and_no_other() {
+    const ROLE: &[u8] = b"data: {\"choices\":[{\"delta\":{\"role\":\"assistant\"}}]}\n\n";
+    const ERROR: &[u8] = b"data: {\"error\":{\"message\":\"out of memory\"}}\n\n";
+    const TOO_MANY: &[u8] = b"data: {\"choices\":[],\"usage\":{\"prompt_tokens\":7,\
+        \"completion_tokens\":4294967297}}\n\n";
+    let [text, usage, done] = USAGE_STREAM;
+    let (one, none) = (Some(1), None);
+    let ok = StatusCode::OK;
+    let cases: [Case<'_>; 9] = [
+        (ok, &[ROLE, text, usage, done], Ends::Well, [one, one, one]),
+        (ok, &[ROLE, text, done], Ends::Well, [one, none, one]),
+        (
+            ok,
+            &[ROLE, text, TOO_MANY, done],
+            Ends::Well,
+            [one, none, one],
+        ),
+        (ok, &[ROLE, usage, done], Ends::Well, [none, none, one]),
+        (ok, &[text, usage, done], Ends::HookLast, [one, one, one]),
+        (ok, &[text, usage], Ends::Cut, [none; 3]),
+        (ok, &[text], Ends::ClientLeaves, [none; 3]),
+        (ok, &[ROLE, ERROR, done], Ends::Well, [none; 3]),
+        (
+            StatusCode::BAD_REQUEST,
+            &[text, done],
+            Ends::Well,
+            [none; 3],
+        ),
+    ];
+    for (at, (status, chunks, ends, expected)) in cases.into_iter().enumerate() {
+        assert_eq!(times_recorded(status, chunks, ends), expected, "case {at}");
+    }
 }

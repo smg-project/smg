@@ -113,7 +113,7 @@ def test_an_encode_worker_takes_the_vllm_wire_and_a_bootstrap_port(monkeypatch):
     )
     assert _flag(cmd, "--bootstrap-base-port") == "31901", "the port the gateway is told of"
     # A class's own wire comes after the role's, as for every pool: the mock
-    # takes the last, and refuses the encode role on a wire without one.
+    # takes the last, and every mock gRPC wire serves the encode role.
     stated = _worker(
         ConnectionMode.GRPC,
         worker_type=WorkerType.ENCODE,
@@ -122,10 +122,10 @@ def test_an_encode_worker_takes_the_vllm_wire_and_a_bootstrap_port(monkeypatch):
     assert _last_flag(stated, "--grpc-wire") == "sglang"
 
 
-@pytest.mark.parametrize("wire", ["vllm", "tokenspeed"])
-def test_an_encode_worker_speaks_the_lanes_wire_when_it_has_an_encoder(monkeypatch, wire):
-    # One runtime per fleet: the encode worker takes the lane's wire, not a
-    # vLLM worker beside TokenSpeed prefill and decode workers.
+@pytest.mark.parametrize("wire", MOCK_WIRES)
+def test_an_encode_worker_speaks_the_lanes_wire(monkeypatch, wire):
+    # One runtime per fleet: the encode worker takes the lane's wire across all
+    # mock gRPC scheduler protos (vLLM, TokenSpeed, SGLang).
     monkeypatch.setenv(ENV_MOCK_WIRE, wire)
     cmd = _worker(ConnectionMode.GRPC, worker_type=WorkerType.ENCODE)._build_cmd()
     flags = [cmd[i + 1] for i, flag in enumerate(cmd) if flag == "--grpc-wire"]
@@ -133,10 +133,8 @@ def test_an_encode_worker_speaks_the_lanes_wire_when_it_has_an_encoder(monkeypat
     assert _flag(cmd, "--worker-type") == "encode"
 
 
-def test_an_encode_worker_on_the_sglang_lane_is_refused_unless_the_class_names_a_wire(monkeypatch):
+def test_a_class_s_wire_overrides_the_lanes_wire_on_an_encode_worker(monkeypatch):
     monkeypatch.setenv(ENV_MOCK_WIRE, "sglang")
-    with pytest.raises(ValueError, match="E2E_MOCK_WIRE=sglang"):
-        _worker(ConnectionMode.GRPC, worker_type=WorkerType.ENCODE)._build_cmd()
     stated = _worker(
         ConnectionMode.GRPC,
         worker_type=WorkerType.ENCODE,
@@ -159,7 +157,7 @@ def test_the_prefill_and_decode_roles_reach_the_http_command_with_the_bootstrap_
 
 
 def test_a_role_on_another_wire_is_refused():
-    # The ZMQ workers take no role; the encode role is the gRPC vLLM wire's.
+    # The ZMQ workers take no role; the encode role is a gRPC worker's.
     with pytest.raises(ValueError, match="HTTP or gRPC workers"):
         _worker(ConnectionMode.ZMQ, worker_type=WorkerType.DECODE)._build_cmd()
     with pytest.raises(ValueError, match="gRPC worker"):

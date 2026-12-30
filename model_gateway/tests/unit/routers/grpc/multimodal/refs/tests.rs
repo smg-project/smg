@@ -1,9 +1,12 @@
-use std::sync::Arc;
+use std::sync::{
+    atomic::{AtomicUsize, Ordering},
+    Arc,
+};
 
 use openai_protocol::model_card::ModelCard;
 use smg_worker::{
     identity::basic::{ConnectionMode, WorkerType, NIXL_CONNECTOR},
-    test_support::no_health_check,
+    test_support::{counting_url_and_metadata_reads, no_health_check},
 };
 
 use super::*;
@@ -316,9 +319,9 @@ fn schemes_label_is_parsed_case_insensitively() {
         ConnectionMode::Grpc,
         &[(MM_MEDIA_REF_SCHEMES_LABEL, "HTTP, https ,data,")],
     );
-    let schemes = worker_media_ref_schemes(w.as_ref());
-    assert_eq!(schemes.len(), 3);
-    assert!(schemes.contains("http") && schemes.contains("https") && schemes.contains("data"));
+    let schemes = &w.metadata().media_ref_schemes;
+    assert_eq!(schemes.stated().count(), 3);
+    assert!(schemes.takes("http") && schemes.takes("https") && schemes.takes("data"));
 }
 
 #[test]
@@ -2744,6 +2747,107 @@ fn selection_check_requires_every_worker_and_scheme() {
             .code(),
         "media_ref_scheme_not_accepted"
     );
+}
+
+fn fetching(url: &str, schemes: &str) -> Arc<dyn Worker> {
+    worker(
+        url,
+        RuntimeType::Vllm,
+        ConnectionMode::Grpc,
+        &[
+            (MM_PROCESSOR_LABEL, "inprocess"),
+            (MM_MEDIA_REF_SCHEMES_LABEL, schemes),
+        ],
+    )
+}
+
+#[test]
+fn a_refusal_names_the_first_refused_scheme_and_what_every_worker_sent_the_url_fetches() {
+    let refusal = |schemes: [&str; 2], urls: &[&str]| {
+        let pair = WorkerSelection::Disaggregated {
+            encode_assignments: None,
+            prefill: fetching("grpc://127.0.0.1:9620", schemes[0]),
+            decode: fetching("grpc://127.0.0.1:9621", schemes[1]).into(),
+            runtime_type: RuntimeType::Vllm,
+        };
+        let plan = plan(urls.iter().map(|url| image_url(url)).collect());
+        match ensure_selection_supports_media_refs(&pair, &plan, PipelinePin::Any, false) {
+            Err(MmRefsError::SchemeNotAccepted { scheme, accepted }) => Some((scheme, accepted)),
+            answer => {
+                assert_eq!(answer, Ok(()), "{schemes:?} for {urls:?}");
+                None
+            }
+        }
+    };
+    let (web, file, ftp) = ("https://a/1.png", "file:///1.png", "ftp://a/1.png");
+    let named = |scheme: &str, accepted: &str| Some((scheme.to_owned(), accepted.to_owned()));
+    let unlike = ["https,file", "http,https,ftp"];
+    for (schemes, urls, expected) in [
+        (unlike, &[web, web][..], None),
+        (unlike, &[file][..], named("file", "https")),
+        (unlike, &[web, ftp, web, file], named("ftp", "https")),
+        (["https", "file"], &[web], named("https", "")),
+        (["", "https"], &[file], named("file", "https")),
+        ([" HTTPS, ,File ", "file,https,file"], &[web, file], None),
+        (
+            [" HTTPS, ,File ", "file,https,file"],
+            &["/1.png"],
+            named("", "file,https"),
+        ),
+        (["", " , "], &[web, file, ftp], None),
+    ] {
+        assert_eq!(refusal(schemes, urls), expected, "{schemes:?} for {urls:?}");
+    }
+}
+
+#[test]
+fn the_reads_of_an_encoder_with_every_image_grow_as_the_images_do() {
+    let reads_for = |images: usize| {
+        let reads = Arc::new(AtomicUsize::new(0));
+        let encoder = fetching("grpc://127.0.0.1:9623", "http,https");
+        let encoder = counting_url_and_metadata_reads(encoder, Arc::default(), Arc::clone(&reads));
+        let assigned = (0..images).map(|item_index| EncodeWorkerAssignment {
+            item_index,
+            worker: Arc::clone(&encoder),
+        });
+        let selection = WorkerSelection::Disaggregated {
+            encode_assignments: Some(assigned.collect()),
+            prefill: fetching("grpc://127.0.0.1:9624", "https"),
+            decode: fetching("grpc://127.0.0.1:9625", "https").into(),
+            runtime_type: RuntimeType::Vllm,
+        };
+        let url = |at: usize| ["https://a/1.png", "http://a/1.png"][at % 2];
+        let plan = plan((0..images).map(|at| image_url(url(at))).collect());
+        let answer =
+            ensure_selection_supports_media_refs(&selection, &plan, PipelinePin::Any, false);
+        assert_eq!(answer, Ok(()));
+        reads.load(Ordering::Relaxed)
+    };
+    let grown = |from: usize| reads_for(2 * from) - reads_for(from);
+    assert_eq!(grown(64), 8 * grown(8));
+}
+
+#[cfg(all(
+    feature = "jemalloc-stats",
+    not(target_env = "msvc"),
+    not(target_env = "musl")
+))]
+#[test]
+fn a_check_that_refuses_nothing_copies_none_of_the_schemes_a_worker_states() {
+    let plan = plan(vec![image_url("https://a/1.png"), base64_image("AAAA")]);
+    let many: Vec<String> = (0..200).map(|at| format!("scheme-{at}")).collect();
+    let bytes = |schemes: &str| {
+        let single = WorkerSelection::Single {
+            worker: fetching("grpc://127.0.0.1:9622", schemes).into(),
+        };
+        bytes_allocated_during(|| {
+            let answer =
+                ensure_selection_supports_media_refs(&single, &plan, PipelinePin::Any, false);
+            assert_eq!(answer, Ok(()));
+        })
+    };
+    let few = bytes("https,data");
+    assert_eq!(bytes(&format!("{},https,data", many.join(","))), few);
 }
 
 fn pipeline_worker(url: &str) -> Arc<dyn Worker> {

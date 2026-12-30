@@ -15,10 +15,22 @@ use crate::{
         overload::OverloadThresholds,
     },
     identity::metadata::DecodingLabels,
+    labels::MediaRefSchemes,
     runtime::CIRCUIT_OPEN_CODE,
     test_support::{no_health_check, BasicWorkerBuilder, RefusedAddress},
     worker::{HealthCheckConfig, WorkerSpec},
 };
+
+std::thread_local! {
+    pub(crate) static LIVENESS_GUARD_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+pub(super) fn fire_liveness_guard_hook() {
+    if let Some(hook) = LIVENESS_GUARD_HOOK.with(|slot| slot.borrow_mut().take()) {
+        hook();
+    }
+}
 
 fn cb_state_gauge(rendered: &str) -> Option<f64> {
     rendered
@@ -582,6 +594,178 @@ fn test_is_realtime_capable_false_on_non_true_value() {
         .labels(labels)
         .build();
     assert!(!worker.is_realtime_capable());
+}
+
+#[test]
+fn test_native_grpc_realtime_is_distinct_from_http_relay() {
+    use crate::{
+        realtime::{
+            NativeRealtimeCapabilities, RealtimeAudioEncoding, RealtimeAudioFormat,
+            RealtimeOperation, RealtimeSessionLimits, RealtimeTransportKind, RealtimeTurnDetection,
+            REALTIME_NATIVE_CAPABILITIES_LABEL, REALTIME_PROTOCOL_VERSION,
+        },
+        test_support::BasicWorkerBuilder,
+    };
+
+    let pcm16k = RealtimeAudioFormat {
+        encoding: RealtimeAudioEncoding::PcmS16le,
+        sample_rate_hz: 16_000,
+        channels: 1,
+    };
+    let caps = NativeRealtimeCapabilities {
+        protocol_version: REALTIME_PROTOCOL_VERSION,
+        min_protocol_version: 1,
+        max_protocol_version: 1,
+        engine: "vllm".to_string(),
+        model_id: "Qwen/Qwen3-ASR-1.7B".to_string(),
+        model_revision: String::new(),
+        operations: vec![RealtimeOperation::Transcription],
+        supported_input_formats: vec![pcm16k],
+        native_input_format: pcm16k,
+        supported_turn_detection: vec![RealtimeTurnDetection::Manual],
+        max_sessions: 2,
+        data_parallel_size: 1,
+        available_dp_ranks: vec![0],
+        limits: RealtimeSessionLimits::default(),
+        emits_provisional_partials: false,
+        supports_language_hint: false,
+        supports_prompt_hint: false,
+        emits_pre_commit_partials: true,
+        segment_duration_ms: Some(5_000),
+    };
+    let encoded = caps.encode_label().unwrap();
+
+    // HTTP worker with legacy `realtime=true` is a relay, never native gRPC.
+    let http_relay = BasicWorkerBuilder::new("http://w:9000")
+        .labels(HashMap::from([(
+            "realtime".to_string(),
+            "true".to_string(),
+        )]))
+        .build();
+    assert!(http_relay.is_realtime_capable());
+    assert!(!http_relay.is_native_realtime_capable());
+    assert_eq!(
+        http_relay.realtime_transport_kind(),
+        Some(RealtimeTransportKind::HttpRelay)
+    );
+
+    // HTTP worker stamped with native label is still ignored for native gRPC.
+    let http_spoof = BasicWorkerBuilder::new("http://w:9001")
+        .labels(HashMap::from([(
+            REALTIME_NATIVE_CAPABILITIES_LABEL.to_string(),
+            encoded.clone(),
+        )]))
+        .build();
+    assert!(!http_spoof.is_native_realtime_capable());
+    assert_eq!(http_spoof.realtime_transport_kind(), None);
+
+    // gRPC worker with legacy `realtime=true` alone is neither relay nor native.
+    let grpc_legacy = BasicWorkerBuilder::new("grpc://w:50051")
+        .connection_mode(ConnectionMode::Grpc)
+        .labels(HashMap::from([(
+            "realtime".to_string(),
+            "true".to_string(),
+        )]))
+        .build();
+    assert!(!grpc_legacy.is_native_realtime_capable());
+    assert_eq!(grpc_legacy.realtime_transport_kind(), None);
+
+    // gRPC worker with validated native capabilities is NativeGrpc.
+    let grpc_native = BasicWorkerBuilder::new("grpc://w:50052")
+        .connection_mode(ConnectionMode::Grpc)
+        .labels(HashMap::from([(
+            REALTIME_NATIVE_CAPABILITIES_LABEL.to_string(),
+            encoded,
+        )]))
+        .build();
+    assert!(grpc_native.is_native_realtime_capable());
+    let first_ptr = grpc_native
+        .native_realtime_capabilities()
+        .expect("cached capabilities");
+    let second_ptr = grpc_native
+        .native_realtime_capabilities()
+        .expect("cached capabilities");
+    assert!(std::ptr::eq(first_ptr, second_ptr));
+    assert_eq!(
+        grpc_native.realtime_transport_kind(),
+        Some(RealtimeTransportKind::NativeGrpc)
+    );
+
+    // Invalid label on gRPC worker yields None.
+    let grpc_bad = BasicWorkerBuilder::new("grpc://w:50053")
+        .connection_mode(ConnectionMode::Grpc)
+        .labels(HashMap::from([(
+            REALTIME_NATIVE_CAPABILITIES_LABEL.to_string(),
+            "{not-json".to_string(),
+        )]))
+        .build();
+    assert!(grpc_bad.native_realtime_capabilities().is_none());
+    assert!(!grpc_bad.is_native_realtime_capable());
+
+    // v2-only worker is not eligible for a v1 gateway.
+    let mut v2 = caps.clone();
+    v2.protocol_version = 2;
+    v2.min_protocol_version = 2;
+    v2.max_protocol_version = 2;
+    let grpc_v2 = BasicWorkerBuilder::new("grpc://w:50054")
+        .connection_mode(ConnectionMode::Grpc)
+        .labels(HashMap::from([(
+            REALTIME_NATIVE_CAPABILITIES_LABEL.to_string(),
+            v2.encode_label().unwrap(),
+        )]))
+        .build();
+    assert!(grpc_v2.native_realtime_capabilities().is_some());
+    assert!(!grpc_v2.is_native_realtime_capable());
+
+    // Pinned DP rank must appear in available_dp_ranks (empty implies [0]).
+    let mut rank0_only = caps.clone();
+    rank0_only.data_parallel_size = 2;
+    rank0_only.available_dp_ranks = vec![0];
+    let mut empty_ranks = caps;
+    empty_ranks.data_parallel_size = 2;
+    empty_ranks.available_dp_ranks.clear();
+    let mut both_ranks = empty_ranks.clone();
+    both_ranks.available_dp_ranks = vec![0, 1];
+
+    let rank1_excluded = BasicWorkerBuilder::new("grpc://w:50055")
+        .connection_mode(ConnectionMode::Grpc)
+        .dp_config(1, 2)
+        .labels(HashMap::from([(
+            REALTIME_NATIVE_CAPABILITIES_LABEL.to_string(),
+            rank0_only.encode_label().unwrap(),
+        )]))
+        .build();
+    assert!(!rank1_excluded.is_native_realtime_capable());
+
+    let rank1_empty = BasicWorkerBuilder::new("grpc://w:50056")
+        .connection_mode(ConnectionMode::Grpc)
+        .dp_config(1, 2)
+        .labels(HashMap::from([(
+            REALTIME_NATIVE_CAPABILITIES_LABEL.to_string(),
+            empty_ranks.encode_label().unwrap(),
+        )]))
+        .build();
+    assert!(!rank1_empty.is_native_realtime_capable());
+
+    let rank0_empty = BasicWorkerBuilder::new("grpc://w:50057")
+        .connection_mode(ConnectionMode::Grpc)
+        .dp_config(0, 2)
+        .labels(HashMap::from([(
+            REALTIME_NATIVE_CAPABILITIES_LABEL.to_string(),
+            empty_ranks.encode_label().unwrap(),
+        )]))
+        .build();
+    assert!(rank0_empty.is_native_realtime_capable());
+
+    let rank1_included = BasicWorkerBuilder::new("grpc://w:50058")
+        .connection_mode(ConnectionMode::Grpc)
+        .dp_config(1, 2)
+        .labels(HashMap::from([(
+            REALTIME_NATIVE_CAPABILITIES_LABEL.to_string(),
+            both_ranks.encode_label().unwrap(),
+        )]))
+        .build();
+    assert!(rank1_included.is_native_realtime_capable());
 }
 
 #[test]
@@ -1318,12 +1502,18 @@ async fn test_mixed_worker_types() {
 
 #[test]
 fn test_worker_metadata_empty_models_accepts_all() {
+    use crate::identity::metadata::SpecCardIndex;
+
+    let spec = Arc::new(WorkerSpec::new("http://test:8080"));
     let metadata = WorkerMetadata {
-        pd_pairing: PdPairing::derive(&WorkerSpec::new("http://test:8080")),
-        spec: Arc::new(WorkerSpec::new("http://test:8080")),
+        pd_pairing: PdPairing::derive(&spec),
+        spec_card_index: SpecCardIndex::for_spec(&spec),
+        spec,
         redacted_url: "http://test:8080".to_string(),
         decoding: DecodingLabels::default(),
         running_window: None,
+        peer_prefix: None,
+        media_ref_schemes: MediaRefSchemes::default(),
         bootstrap_port: None,
         health_config: HealthCheckConfig::default(),
         health_endpoint: "/health".to_string(),
@@ -1342,6 +1532,7 @@ fn test_worker_metadata_empty_models_accepts_all() {
 #[test]
 fn test_worker_metadata_find_model() {
     use super::ModelCard;
+    use crate::identity::metadata::SpecCardIndex;
 
     let model1 = ModelCard::new("meta-llama/Llama-3.1-8B")
         .with_alias("llama-3.1-8b")
@@ -1350,12 +1541,16 @@ fn test_worker_metadata_find_model() {
 
     let mut spec = WorkerSpec::new("http://test:8080");
     spec.models = WorkerModels::from(vec![model1, model2]);
+    let spec = Arc::new(spec);
     let metadata = WorkerMetadata {
         pd_pairing: PdPairing::derive(&spec),
-        spec: Arc::new(spec),
+        spec_card_index: SpecCardIndex::for_spec(&spec),
+        spec,
         redacted_url: "http://test:8080".to_string(),
         decoding: DecodingLabels::default(),
         running_window: None,
+        peer_prefix: None,
+        media_ref_schemes: MediaRefSchemes::default(),
         bootstrap_port: None,
         health_config: HealthCheckConfig::default(),
         health_endpoint: "/health".to_string(),
@@ -2604,6 +2799,9 @@ fn test_basic_worker_card_index_prefers_canonical_id_and_tracks_set_models() {
     assert_eq!(worker.context_length("b"), Some(4096));
     assert_eq!(worker.context_length("missing"), Some(1024));
     assert!(worker.models_override().is_wildcard());
+    assert_eq!(worker.canonical_model_id("b").as_deref(), Some("b"));
+    assert_eq!(worker.canonical_model_id("shared").as_deref(), Some("a"));
+    assert_eq!(worker.canonical_model_id("missing"), None);
 
     worker.set_models(vec![
         ModelCard::new("a")
@@ -2626,6 +2824,8 @@ fn test_basic_worker_card_index_prefers_canonical_id_and_tracks_set_models() {
     assert_eq!(cloned.context_length("missing"), Some(2048));
     assert!(cloned.supports_model("b"));
     assert!(!cloned.supports_model("shared"));
+    assert_eq!(cloned.canonical_model_id("b").as_deref(), Some("b"));
+    assert_eq!(cloned.canonical_model_id("shared"), None);
     assert_eq!(
         cloned.known_card_provider("b"),
         Some(Some(ProviderType::Gemini))
@@ -2635,6 +2835,7 @@ fn test_basic_worker_card_index_prefers_canonical_id_and_tracks_set_models() {
     assert!(cloned.models_override().is_wildcard());
     assert_eq!(cloned.context_length("b"), Some(4096));
     assert!(cloned.supports_model("shared"));
+    assert_eq!(cloned.canonical_model_id("shared").as_deref(), Some("a"));
     assert_eq!(
         cloned.known_card_provider("b"),
         Some(Some(ProviderType::Anthropic))
@@ -2747,4 +2948,376 @@ fn test_basic_worker_single_card_fast_path_with_and_without_aliases() {
     assert!(single_in_multi.supports_model("solo"));
     assert!(!single_in_multi.supports_model("other"));
     assert_eq!(single_in_multi.context_length("solo"), Some(2048));
+}
+
+#[test]
+fn effective_provider_for_model_reads_active_overrides_aliases_and_falls_back_to_spec() {
+    use crate::worker::ProviderType;
+
+    let assert_effective = |w: &BasicWorker, id: &str, expected: Option<ProviderType>| {
+        let actual = w.effective_provider_for_model(id);
+        assert_eq!(actual, expected, "effective provider mismatch for {id}");
+        assert_eq!(
+            actual,
+            w.known_card_provider(id)
+                .flatten()
+                .or_else(|| w.default_provider().cloned()),
+            "effective_provider_for_model diverged from known_card_provider for {id}"
+        );
+    };
+
+    let mut spec = WorkerSpec::new("http://proxy:8011");
+    spec.provider = Some(ProviderType::Gemini);
+    spec.models = WorkerModels::from(vec![
+        ModelCard::new("spec-none"),
+        ModelCard::new("spec-oai")
+            .with_alias("spec-oai-alias")
+            .with_provider(ProviderType::OpenAI),
+    ]);
+    let worker = BasicWorkerBuilder::from_spec(spec).build();
+    let cloned = worker.clone();
+
+    assert_effective(&worker, "spec-oai", Some(ProviderType::OpenAI));
+    assert_effective(&worker, "spec-oai-alias", Some(ProviderType::OpenAI));
+    assert_effective(&worker, "spec-none", Some(ProviderType::Gemini));
+    assert_effective(&worker, "unseen", Some(ProviderType::Gemini));
+
+    worker.set_models(vec![
+        ModelCard::new("spec-none")
+            .with_alias("spec-none-alias")
+            .with_provider(ProviderType::Anthropic),
+        ModelCard::new("spec-oai").with_provider(ProviderType::XAI),
+        ModelCard::new("added")
+            .with_alias("added-alias")
+            .with_provider(ProviderType::OpenAI),
+    ]);
+
+    assert_effective(&cloned, "spec-none", Some(ProviderType::Anthropic));
+    assert_effective(&cloned, "spec-none-alias", Some(ProviderType::Anthropic));
+    assert_effective(&cloned, "spec-oai", Some(ProviderType::XAI));
+    assert_effective(&cloned, "spec-oai-alias", Some(ProviderType::OpenAI));
+    assert_effective(&cloned, "added", Some(ProviderType::OpenAI));
+    assert_effective(&cloned, "added-alias", Some(ProviderType::OpenAI));
+    assert_effective(&cloned, "unseen", Some(ProviderType::Gemini));
+    assert_eq!(
+        cloned.provider_for_model("spec-none"),
+        Some(&ProviderType::Gemini)
+    );
+
+    worker.set_models(vec![ModelCard::new("spec-oai")]);
+    assert_effective(&cloned, "spec-oai", Some(ProviderType::OpenAI));
+
+    worker.set_models(vec![
+        ModelCard::new("solo").with_provider(ProviderType::Anthropic)
+    ]);
+    assert_effective(&cloned, "solo", Some(ProviderType::Anthropic));
+    assert_effective(&cloned, "unseen", Some(ProviderType::Gemini));
+
+    worker.set_models(vec![]);
+    assert_effective(&cloned, "spec-none", Some(ProviderType::Gemini));
+    assert_effective(&cloned, "spec-none-alias", Some(ProviderType::Gemini));
+    assert_effective(&cloned, "spec-oai", Some(ProviderType::OpenAI));
+    assert_effective(&cloned, "added", Some(ProviderType::Gemini));
+
+    let wildcard = BasicWorkerBuilder::new("http://proxy:8012").build();
+    assert_effective(&wildcard, "discovered", None);
+
+    wildcard.set_models(vec![
+        ModelCard::new("discovered").with_provider(ProviderType::Anthropic)
+    ]);
+    assert_effective(&wildcard, "discovered", Some(ProviderType::Anthropic));
+    assert_effective(&wildcard, "other", None);
+
+    wildcard.set_models(vec![
+        ModelCard::new("a")
+            .with_alias("b")
+            .with_alias("shared")
+            .with_provider(ProviderType::OpenAI),
+        ModelCard::new("b").with_provider(ProviderType::Anthropic),
+    ]);
+    assert_effective(&wildcard, "b", Some(ProviderType::Anthropic));
+    assert_effective(&wildcard, "shared", Some(ProviderType::OpenAI));
+
+    wildcard.set_models(vec![
+        ModelCard::new("a")
+            .with_alias("b")
+            .with_provider(ProviderType::OpenAI),
+        ModelCard::new("b"),
+    ]);
+    assert_effective(&wildcard, "b", None);
+
+    wildcard.set_models(vec![]);
+    assert_effective(&wildcard, "discovered", None);
+    assert_effective(&wildcard, "a", None);
+}
+
+#[test]
+fn worker_trait_default_effective_provider_reads_known_card_then_default_in_one_lookup() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use crate::{test_support::without_runtime_state, worker::ProviderType};
+
+    #[derive(Debug)]
+    struct KnownCardWrapper {
+        inner: BasicWorker,
+        fallback_provider: Option<ProviderType>,
+        known_card_calls: AtomicUsize,
+        provider_for_model_calls: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl Worker for KnownCardWrapper {
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+        fn url(&self) -> &str {
+            self.inner.url()
+        }
+        fn api_key(&self) -> Option<&String> {
+            self.inner.api_key()
+        }
+        fn worker_type(&self) -> &WorkerType {
+            self.inner.worker_type()
+        }
+        fn connection_mode(&self) -> &ConnectionMode {
+            self.inner.connection_mode()
+        }
+        fn status(&self) -> WorkerStatus {
+            self.inner.status()
+        }
+        fn set_status(&self, status: WorkerStatus) {
+            self.inner.set_status(status);
+        }
+        fn load(&self) -> usize {
+            self.inner.load()
+        }
+        fn increment_load(&self) {
+            self.inner.increment_load();
+        }
+        fn decrement_load(&self) {
+            self.inner.decrement_load();
+        }
+        fn routing_key_load(&self) -> usize {
+            self.inner.routing_key_load()
+        }
+        fn routing_key_inflight(&self, key: &str) -> usize {
+            self.inner.routing_key_inflight(key)
+        }
+        fn increment_routing_key_load(&self, key: &str) {
+            self.inner.increment_routing_key_load(key);
+        }
+        fn decrement_routing_key_load(&self, key: &str) {
+            self.inner.decrement_routing_key_load(key);
+        }
+        fn processed_requests(&self) -> usize {
+            self.inner.processed_requests()
+        }
+        fn increment_processed(&self) {
+            self.inner.increment_processed();
+        }
+        fn metadata(&self) -> &WorkerMetadata {
+            self.inner.metadata()
+        }
+        fn circuit_breaker_state(&self) -> CircuitState {
+            self.inner.circuit_breaker_state()
+        }
+        fn circuit_breaker_can_execute(&self) -> bool {
+            self.inner.circuit_breaker_can_execute()
+        }
+        fn record_circuit_breaker_outcome(&self, success: bool) {
+            self.inner.record_circuit_breaker_outcome(success);
+        }
+        fn resilience(&self) -> &ResolvedResilience {
+            self.inner.resilience()
+        }
+        fn http_client(&self) -> Arc<reqwest::Client> {
+            self.inner.http_client()
+        }
+        fn http_client_handle_if_initialized(&self) -> Option<Arc<reqwest::Client>> {
+            self.inner.http_client_handle_if_initialized()
+        }
+        fn default_provider(&self) -> Option<&ProviderType> {
+            self.inner
+                .default_provider()
+                .or(self.fallback_provider.as_ref())
+        }
+        fn known_card_provider(&self, model_id: &str) -> Option<Option<ProviderType>> {
+            self.known_card_calls.fetch_add(1, Ordering::Relaxed);
+            self.inner.known_card_provider(model_id)
+        }
+        fn provider_for_model(&self, model_id: &str) -> Option<&ProviderType> {
+            self.provider_for_model_calls
+                .fetch_add(1, Ordering::Relaxed);
+            self.inner.provider_for_model(model_id)
+        }
+        async fn check_health_async(&self) -> WorkerResult<()> {
+            self.inner.check_health_async().await
+        }
+        async fn engine_connection(&self) -> WorkerResult<Option<Arc<dyn EngineConnection>>> {
+            self.inner.engine_connection().await
+        }
+    }
+
+    let inner = BasicWorkerBuilder::new("http://proxy:8013")
+        .models(WorkerModels::from(vec![
+            ModelCard::new("spec-only"),
+            ModelCard::new("providerless"),
+        ]))
+        .build();
+    inner.set_models(vec![
+        ModelCard::new("spec-only").with_provider(ProviderType::Anthropic),
+        ModelCard::new("providerless"),
+    ]);
+    let wrapper = KnownCardWrapper {
+        inner,
+        fallback_provider: Some(ProviderType::XAI),
+        known_card_calls: AtomicUsize::new(0),
+        provider_for_model_calls: AtomicUsize::new(0),
+    };
+
+    assert_eq!(
+        wrapper.effective_provider_for_model("spec-only"),
+        Some(ProviderType::Anthropic)
+    );
+    assert_eq!(
+        wrapper.effective_provider_for_model("providerless"),
+        Some(ProviderType::XAI)
+    );
+    assert_eq!(
+        wrapper.effective_provider_for_model("unlisted"),
+        Some(ProviderType::XAI)
+    );
+    assert_eq!(wrapper.known_card_calls.load(Ordering::Relaxed), 3);
+    assert_eq!(
+        wrapper.provider_for_model_calls.load(Ordering::Relaxed),
+        0,
+        "default effective_provider_for_model must not re-scan via provider_for_model"
+    );
+
+    let mut plain_spec = WorkerSpec::new("http://proxy:8014");
+    plain_spec.provider = Some(ProviderType::Gemini);
+    plain_spec.models = WorkerModels::from(vec![
+        ModelCard::new("tagged").with_provider(ProviderType::OpenAI),
+        ModelCard::new("untagged"),
+    ]);
+    let plain_wrapper =
+        without_runtime_state(Arc::new(BasicWorkerBuilder::from_spec(plain_spec).build()));
+    assert_eq!(
+        plain_wrapper.effective_provider_for_model("tagged"),
+        Some(ProviderType::OpenAI)
+    );
+    assert_eq!(
+        plain_wrapper.effective_provider_for_model("untagged"),
+        Some(ProviderType::Gemini)
+    );
+    assert_eq!(
+        plain_wrapper.effective_provider_for_model("unknown"),
+        Some(ProviderType::Gemini)
+    );
+}
+
+#[test]
+fn worker_trait_default_effective_provider_is_o1_on_aliases_and_misses() {
+    use std::cell::Cell;
+
+    use crate::{
+        test_support::without_runtime_state,
+        worker::{ProviderType, WORKER_MODELS_FIND_SCANS},
+    };
+
+    fn count_scans<T>(f: impl FnOnce() -> T) -> (T, usize) {
+        let before = WORKER_MODELS_FIND_SCANS.with(Cell::get);
+        let out = f();
+        let after = WORKER_MODELS_FIND_SCANS.with(Cell::get);
+        (out, after - before)
+    }
+
+    let cards: Vec<ModelCard> = (0..64)
+        .map(|i| match i {
+            0 => ModelCard::new("model-0")
+                .with_alias("model-1")
+                .with_provider(ProviderType::OpenAI),
+            1 => ModelCard::new("model-1").with_provider(ProviderType::XAI),
+            63 => ModelCard::new("model-63")
+                .with_alias("model-63-alias")
+                .with_provider(ProviderType::Anthropic)
+                .with_context_length(8192),
+            _ => ModelCard::new(format!("model-{i}")).with_alias(format!("model-{i}-alias")),
+        })
+        .collect();
+
+    let mut spec = WorkerSpec::new("http://proxy:8015");
+    spec.provider = Some(ProviderType::Gemini);
+    spec.models = WorkerModels::from(cards);
+    let basic = BasicWorkerBuilder::from_spec(spec).build();
+
+    // Confirm the counter observes a direct linear scan so zero-scan assertions cannot pass vacuously.
+    let (direct, direct_scans) =
+        count_scans(|| basic.metadata().spec.models.find("model-63-alias"));
+    assert_eq!(direct.map(|c| c.id.as_str()), Some("model-63"));
+    assert_eq!(direct_scans, 64);
+
+    let wrapper = without_runtime_state(Arc::new(basic));
+
+    let (alias_provider, alias_scans) =
+        count_scans(|| wrapper.effective_provider_for_model("model-63-alias"));
+    assert_eq!(alias_provider, Some(ProviderType::Anthropic));
+    assert_eq!(
+        alias_scans, 0,
+        "default effective_provider_for_model must not linearly scan spec cards on alias"
+    );
+
+    let (miss_provider, miss_scans) =
+        count_scans(|| wrapper.effective_provider_for_model("missing-model"));
+    assert_eq!(miss_provider, Some(ProviderType::Gemini));
+    assert_eq!(
+        miss_scans, 0,
+        "default effective_provider_for_model must not linearly scan spec cards on miss"
+    );
+
+    let (canonical_provider, canonical_scans) =
+        count_scans(|| wrapper.effective_provider_for_model("model-1"));
+    assert_eq!(canonical_provider, Some(ProviderType::XAI));
+    assert_eq!(canonical_scans, 0);
+
+    let (known_alias, known_alias_scans) =
+        count_scans(|| wrapper.known_card_provider("model-63-alias"));
+    assert_eq!(known_alias, Some(Some(ProviderType::Anthropic)));
+    assert_eq!(known_alias_scans, 0);
+
+    let (known_miss, known_miss_scans) =
+        count_scans(|| wrapper.known_card_provider("missing-model"));
+    assert_eq!(known_miss, None);
+    assert_eq!(known_miss_scans, 0);
+
+    let (spec_provider, spec_scans) = count_scans(|| wrapper.provider_for_model("model-63-alias"));
+    assert_eq!(spec_provider, Some(&ProviderType::Anthropic));
+    assert_eq!(spec_scans, 0);
+
+    let (supported, support_scans) = count_scans(|| wrapper.supports_model("model-63-alias"));
+    assert!(supported);
+    assert_eq!(support_scans, 0);
+
+    let (unsupported, unsupport_scans) = count_scans(|| wrapper.supports_model("missing-model"));
+    assert!(!unsupported);
+    assert_eq!(unsupport_scans, 0);
+
+    let (ctx_len, ctx_scans) = count_scans(|| wrapper.context_length("model-63-alias"));
+    assert_eq!(ctx_len, Some(8192));
+    assert_eq!(ctx_scans, 0);
+
+    let mut replaced = wrapper.metadata().clone();
+    let mut replacement_spec = WorkerSpec::new("http://proxy:8015");
+    replacement_spec.models = WorkerModels::from(vec![
+        ModelCard::new("fresh-a").with_provider(ProviderType::XAI),
+        ModelCard::new("fresh-b")
+            .with_alias("fresh-b-alias")
+            .with_provider(ProviderType::OpenAI),
+    ]);
+    replaced.spec = Arc::new(replacement_spec);
+    assert_eq!(replaced.find_model("model-63-alias"), None);
+    assert_eq!(
+        replaced.provider_for_model("fresh-b-alias"),
+        Some(&ProviderType::OpenAI)
+    );
 }

@@ -1060,7 +1060,7 @@ fn a_controller_takes_a_match_by_the_estimate_on_a_single_binding_over_any_catal
     let shaped = |held: bool, rest: &str, fallback: &str| {
         let admissions = r#""admissions": { "batch": {
             "load_limits": { "single": [{ "limit": 2, "metrics": [{ "name": "sent.requests" }] }] },
-            "scheduler": { "mode": "enforce", "retry_after_s": { "min": 1, "max": 2 },
+            "scheduler": { "retry_after_s": { "min": 1, "max": 2 },
               "queues": [{ "priority": -1, "size": 8, "timeout_ms": 1000 }] } } },"#;
         let admissions = if held { admissions } else { "" };
         let text = format!(
@@ -1088,29 +1088,18 @@ fn a_controller_takes_a_match_by_the_estimate_on_a_single_binding_over_any_catal
         (true, r#""profile": "cold", "admission": "batch""#, warm),
         (false, pair, pair),
         (false, epd, epd),
-    ];
-    let named_what =
-        "a profile that a request names where its estimated uncached tokens choose its binding";
-    let refused = [
+        (false, r#""profile": "cold", "override": "allowed""#, warm),
         (
-            r#""profile": "cold", "override": "allowed""#,
-            warm,
-            "bindings[0].override",
-            named_what,
-        ),
-        (
+            false,
             r#""plan": "pd-pair", "profile": { "prefill": "cold", "decode": "warm" }, "override": "allowed""#,
             pair,
-            "bindings[0].override",
-            named_what,
         ),
         (
+            false,
             r#""plan": "epd",
                "profile": { "encode": "cold", "prefill": "warm", "decode": "warm" },
                "override": "allowed""#,
             epd,
-            "bindings[0].override",
-            named_what,
         ),
     ];
     for handed in [StageRegistry::builtin(), says()] {
@@ -1118,13 +1107,6 @@ fn a_controller_takes_a_match_by_the_estimate_on_a_single_binding_over_any_catal
         for (held, rest, fallback) in taken {
             let checked = shaped(held, rest, fallback).validate_in(&served, &[]);
             assert!(checked.is_ok(), "{rest}: {:?}", checked.err());
-        }
-        for (rest, fallback, at, lacks) in refused {
-            let told = match shaped(false, rest, fallback).validate_in(&served, &[]) {
-                Err(SpecError::NotInBuild { path, what }) => (path, what),
-                other => panic!("{rest}: not refused as lacking: {:?}", other.err()),
-            };
-            assert_eq!(told, (at.to_owned(), lacks), "{rest}");
         }
     }
 }
@@ -1328,12 +1310,7 @@ fn a_controller_holds_an_estimates_binding_to_the_frame_of_no_binding() {
     assert_eq!(checked("", least, numbered, "", fallback), Ok(()));
 
     let named = r#", { "match": { "model": "m" }, "profile": "warm", "override": "allowed" }"#;
-    let name =
-        "a profile that a request names where its estimated uncached tokens choose its binding";
-    assert_eq!(
-        checked("", least, "", "", named),
-        told("bindings[1].override", name)
-    );
+    assert_eq!(checked("", least, "", "", named), Ok(()));
 
     let epd_alone: PolicySpec = serde_json::from_str(
         r#"{
@@ -1384,7 +1361,7 @@ fn a_controller_says_no_word_of_a_lent_ring_over_any_catalog() {
 }
 
 #[test]
-fn a_controller_refuses_a_canary_that_reads_a_ring_by_a_place_of_its_own_over_any_catalog() {
+fn a_controller_accepts_a_canary_that_reads_a_ring_by_a_place_of_its_own_over_any_catalog() {
     let refused_in = |catalog: &StageRegistry, live: &str, canary: &str, depth: Option<u32>| {
         let mut document = PolicySpec::preset(live).expect("a built-in preset");
         let other = PolicySpec::preset(canary).expect("a built-in preset");
@@ -1420,14 +1397,19 @@ fn a_controller_refuses_a_canary_that_reads_a_ring_by_a_place_of_its_own_over_an
         (("prefix_hash", "prefix_hash", Some(16)), "prefix_hash"),
     ];
     let stock = StageRegistry::builtin();
+    let lender = StageRegistry::builtin().lending_rings();
     for ((live, canary, depth), _) in shapes {
         assert_eq!(
             refused_in(&stock, live, canary, depth),
             None,
             "{canary} behind {live}"
         );
+        assert_eq!(
+            refused_in(&lender, live, canary, depth),
+            apart,
+            "lender refuses {canary} behind {live}"
+        );
     }
-    let lender = StageRegistry::builtin().lending_rings();
     let by_calls = StageRegistry::builtin()
         .lending_rings()
         .asking_by_placing_calls();
@@ -1435,7 +1417,7 @@ fn a_controller_refuses_a_canary_that_reads_a_ring_by_a_place_of_its_own_over_an
         let served = Controller::served_catalog(handed);
         for ((live, canary, depth), beside) in shapes {
             let shape = format!("{canary} behind {live}, {depth:?}");
-            assert_eq!(refused_in(&served, live, canary, depth), apart, "{shape}");
+            assert_eq!(refused_in(&served, live, canary, depth), None, "{shape}");
             assert_eq!(
                 refused_in(&served, live, beside, None),
                 None,

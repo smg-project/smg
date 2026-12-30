@@ -84,7 +84,7 @@ async fn a_request_the_hosts_document_does_not_hold_is_decided_by_the_host() {
 
 #[tokio::test(start_paused = true)]
 async fn the_hosts_own_ticket_reads_a_band_cut_to_its_tenants_highest() {
-    let mut document = admitting("enforce");
+    let mut document = admitting();
     let highest = TenantSpec {
         max_priority: Some(TOP),
         ..TenantSpec::default()
@@ -119,19 +119,8 @@ async fn the_hosts_own_ticket_reads_a_band_cut_to_its_tenants_highest() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_first_ask_under_a_count_only_admission_is_decided_by_the_host() {
-    let mut peer = Peer::speaking(8, 3);
-    peer.read_hello().await;
-    let host = Host::of(holds(admitting("count-only")), 2, &peer);
-    let request = host.request();
-    let placed = unanswered(&host, &mut peer, &request).await;
-    let placement = placed.expect("the host's engine decides");
-    assert!(host.decided_itself(&placement));
-}
-
-#[tokio::test(start_paused = true)]
 async fn a_first_ask_of_a_model_whose_bindings_differ_is_decided_by_the_host() {
-    let mut document = admitting("enforce");
+    let mut document = admitting();
     let mut above = document.bindings[0].clone();
     above.admission = None;
     above.matcher.priority = Some(Bounds {
@@ -151,7 +140,7 @@ async fn a_first_ask_of_a_model_whose_bindings_differ_is_decided_by_the_host() {
 #[tokio::test(start_paused = true)]
 async fn a_first_ask_whose_conditional_bindings_all_name_one_admission_waits_on_the_hosts_own_ticket(
 ) {
-    let mut document = admitting("enforce");
+    let mut document = admitting();
     let mut short = document.bindings[0].clone();
     short.matcher.prompt_tokens = Some(Bounds {
         min: None,
@@ -177,23 +166,28 @@ async fn a_first_ask_whose_conditional_bindings_all_name_one_admission_waits_on_
 
 #[test]
 fn the_word_on_the_hosts_own_ticket_follows_the_document_in_force() {
+    let unscheduled = || {
+        let mut doc = admitting();
+        doc.admissions.get_mut("batch").expect("batch").scheduler = None;
+        doc
+    };
     let engine = holding(true);
-    assert!(engine.holds_own(), "an admission under enforce");
+    assert!(engine.holds_own(), "a written scheduler enforces");
     assert!(!holding(false).holds_own(), "no admission");
-    assert!(!holds(admitting("count-only")).holds_own(), "count-only");
-    let mut stock = admitting("count-only");
+    assert!(!holds(unscheduled()).holds_own(), "unscheduled load limit");
+    let mut stock = unscheduled();
     stock.generation = 1;
     let catalog = StageRegistry::builtin();
     let stock = AppliedSpec::validate_in(&stock, &catalog, &[]);
     let stock = InProcess::new(stock.expect("the document validates"));
     assert!(!stock.holds_own(), "a host that holds no request");
-    let mut next = admitting("count-only");
+    let mut next = unscheduled();
     next.generation = 2;
     let catalog = StageRegistry::builtin().holding_requests();
     let next = AppliedSpec::validate_in(&next, &catalog, &[]);
     let applied = engine.apply(next.expect("the document validates"));
     applied.expect("a number above the standing one");
-    assert!(!engine.holds_own(), "behind a document under count-only");
+    assert!(!engine.holds_own(), "behind an unscheduled document");
 }
 
 #[tokio::test(start_paused = true)]
@@ -244,7 +238,7 @@ async fn a_controllers_answer_takes_the_place_of_the_hosts_own_ticket() {
 async fn the_hosts_own_ticket_asks_again_and_takes_a_late_answer() {
     let mut peer = Peer::speaking(8, 3);
     peer.read_hello().await;
-    let host = Host::of(holding(true), 2, &peer);
+    let host = Host::of(kept_asks::holding_for(30_000), 2, &peer);
     let request = host.request();
     let busy = Answer::Busy(proto::Busy {
         retry_after_micros: 500_000,
@@ -252,14 +246,15 @@ async fn the_hosts_own_ticket_asks_again_and_takes_a_late_answer() {
     });
     let (sent, asked) = host.asked_beside(&mut peer, &request, busy, None).await;
     assert_eq!(sent.ticket, None);
+    let told = Instant::now();
     let own = kept_by(asked.place(&request));
+    let filed = Instant::now();
     assert_ne!(own.id & LeaseId::OWN, 0, "a number of the host's own");
-    let began = tokio::time::Instant::now();
-    assert_eq!(host.engine.turn(own).await, Turn::Now, "it asks again");
-    let (waited, longest) = (began.elapsed(), Duration::from_secs(1));
+    let (turned, retry) = (turned_at(&host, own).await, Duration::from_millis(500));
     assert!(
-        (WAIT..longest).contains(&waited),
-        "the retry time: {waited:?}"
+        (told + retry..=filed + retry + TICK).contains(&turned),
+        "the retry time: {:?}",
+        turned.saturating_duration_since(told)
     );
 
     let again = PlaceRequest {
@@ -275,10 +270,7 @@ async fn the_hosts_own_ticket_asks_again_and_takes_a_late_answer() {
     let sent = peer.requests.next().await.expect("the ask went out");
     assert_eq!(sent.ticket, None, "the host's own ticket crosses no wire");
     let stated = budget(&sent);
-    assert!(
-        stated > WAIT && stated <= longest,
-        "the ticket's: {stated:?}"
-    );
+    assert!(stated > WAIT && stated <= LEFT, "the ticket's: {stated:?}");
     tokio::time::advance(2 * WAIT).await;
     assert!(poll(ask.as_mut()).is_pending(), "behind its host's wait");
     let told = pick_of(&[host.rows[1]]);
@@ -359,7 +351,7 @@ async fn the_hosts_own_ticket_takes_no_place_among_the_tickets_let_go() {
 async fn a_limits_refusal_under_a_number_of_the_mint_names_its_amount_in_the_hosts_cell() {
     let mut peer = Peer::speaking(8, 3);
     peer.read_hello().await;
-    let mut limited = admitting("enforce");
+    let mut limited = admitting();
     let limit = json!([{ "by": "admission", "requests_per_minute": 1, "mode": "enforce" }]);
     let batch = limited.admissions.get_mut("batch").expect("the admission");
     batch.rate_limits = serde_json::from_value(limit).expect("a limit");

@@ -357,7 +357,7 @@ async fn a_queued_pairs_decode_decided_again_keeps_exact_held_tokens_across_a_bl
     let mut document = cold_prompts_document(1, true);
     let admission: Admission = serde_json::from_str(
         r#"{"load_limits":{"prefill":[{"limit":1,"metrics":[{"name":"sent.requests"}]}]},
-            "scheduler":{"mode":"enforce","retry_after_s":{"min":1,"max":2},
+            "scheduler":{"retry_after_s":{"min":1,"max":2},
               "queues":[{"priority":-1,"size":1,"timeout_ms":1000}]}}"#,
     )
     .expect("a well-formed admission");

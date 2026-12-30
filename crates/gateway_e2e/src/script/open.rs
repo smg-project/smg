@@ -66,17 +66,17 @@ const EVENT_OVER: &str = "an event over 64 KiB";
 const FIELD_KEPT: usize = 5;
 const ANSWER_KEPT: usize = 4 * 1024 * 1024;
 const FAILED_REASONS: [&str; 3] = ["abort", "error", "failed"];
-const LAST_EVENTS: [(&str, Last); 4] = [
+pub(crate) const LAST_EVENTS: [(&str, Last); 4] = [
     (CHAT, Last::Done),
     ("/v1/completions", Last::Done),
     ("/generate", Last::Done),
     ("/v1/messages", Last::OfType("message_stop")),
 ];
-const DONE: &str = "[DONE]";
+pub(crate) const DONE: &str = "[DONE]";
 const BOM: &[u8] = b"\xEF\xBB\xBF";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Last {
+pub(crate) enum Last {
     Done,
     OfType(&'static str),
 }
@@ -255,7 +255,7 @@ async fn read_body(
 }
 
 #[derive(Debug, Default)]
-struct Events {
+pub(crate) struct Events {
     bom: usize,
     past_bom: bool,
     field: Vec<u8>,
@@ -275,7 +275,7 @@ enum Line {
 }
 
 impl Events {
-    fn read(&mut self, byte: u8) -> Result<Option<Vec<u8>>, &'static str> {
+    pub(crate) fn read(&mut self, byte: u8) -> Result<Option<Vec<u8>>, &'static str> {
         if !self.past_bom {
             if BOM.get(self.bom) == Some(&byte) {
                 self.bom += 1;
@@ -352,12 +352,12 @@ impl Events {
         Ok(())
     }
 
-    fn begun(&self) -> bool {
+    pub(crate) fn begun(&self) -> bool {
         self.begun || !self.field.is_empty() || (!self.past_bom && self.bom > 0)
     }
 }
 
-fn fails(answer: &Value) -> bool {
+pub(crate) fn fails(answer: &Value) -> bool {
     let failed = |choice: &Value| {
         let reason = choice["finish_reason"].as_str();
         reason.is_some_and(|reason| FAILED_REASONS.contains(&reason))

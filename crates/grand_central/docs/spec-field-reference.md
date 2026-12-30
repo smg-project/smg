@@ -75,9 +75,18 @@ It then applies the [tenant's cap](policy-spec.md#tenants).
 | Field | Type | Bounds | Default | Meaning |
 |---|---|---|---|---|
 | `kind` | string | `tree` or `hash` | `tree` | Radix trees over the prefixes seen, or the record of sent prefixes keyed at `view.boundaries`. |
-| `ttl_s` | integer | 1 or above | `180` | Under `hash`, how many seconds a placement lives in a map that a host lends; the crate's own record never expires one. |
+| `ttl_s` | integer | 1 or above | `86400` under `tree`, `180` under `hash` | Seconds without use after which a lent map (`hash`) drops a placement or a lent tree (`tree`) a prefix; `4294967295` never drops a prefix. The crate's own record never expires. |
 | `max_size` | integer | 1 or above | `67108864` | A tree's size bound, summed over its workers: tokens, or for text the characters plus 1024 a node. For the record of sent prefixes, divide it by the block size. |
 | `sweep_s` | integer | 1 or above | `120` | The seconds between sweeps; `4294967295` starts no sweep. |
+| `peer_reads` | map | See below; refused under a host that names no peer | The defaults below | How a request names the worker that its own worker reads a cached prefix from. |
+
+### `index.<pattern>.peer_reads`
+
+| Field | Type | Bounds | Default | Meaning |
+|---|---|---|---|---|
+| `enabled` | boolean | | `true` | Whether a request names a peer. |
+| `min_tokens` | integer | 1 or above | `2048` | The fewest tokens a peer must hold past the worker's own share of the prompt. |
+| `domain_label` | string | Not empty | Unset | A worker label: a request names only a peer with its worker's own value. The workers of an `InferencePool` read from each other alone. |
 
 ## `signals.<name>`
 
@@ -107,7 +116,8 @@ It then applies the [tenant's cap](policy-spec.md#tenants).
 
 | Field | Type | Bounds | Default | Meaning |
 |---|---|---|---|---|
-| `refuse_when_all_overloaded` | boolean | Explicit values must agree within each [live or shadow decision](stages.md#when-every-worker-is-overloaded) and with a block that sheds | unset | Answer 503 (or `refusal.status`) when load limits close every worker. Unset inherits the binding's rule. With `false` the profile picks among them. |
+| `limits` | list of limits | At most 6 limits; each has `limit`, `metrics`, optional `headroom_percent` (0 to 99); no `reopen_at_percent` or `sent.*` | `[]` | Stateless per-worker limits for this filter alone. Empty falls back to admission limits or built-in defaults. |
+| `refuse_when_all_overloaded` | boolean | Explicit values must agree within each [live or compare profile decision](stages.md#when-every-worker-is-overloaded) and with a block that sheds | unset | Answer 503 (or `refusal.status`) when load limits close every worker. Unset inherits the binding's rule. With `false` the profile picks among them. |
 | `refusal` | map | See [below](#refusal); multiple explicit blocks in one profile must agree | Status 503 and no header | How a request refused on overload is answered. |
 
 ### `has-room` with a rule
@@ -157,8 +167,8 @@ Every scorer has a `weight` setting: a number above 0, `1` by default.
 | `prefix-affinity` | `spill.prefix_margin_tokens` | integer | 0 or above | `0` | Raises a holder's margin to one request for every N tokens of its match, N being this setting; 0 does not count the match. |
 | `prefix-affinity` | `spill.uncached_credit` | boolean | | `false` | Whether a request sent to a holder adds only the part of its prompt outside the match to the sent tokens. |
 | `prefix-affinity` | `proportional` | boolean | | `false` | Scores non-leading holders by `0.5 + 0.5 * matched / best`, or `0.5 + 0.5 * stands / lead` under `decay`. Refused when `temperature > 0`. |
-| `kv-pressure` | `spread` | number | Above 0; 1 or above is off | `1` | The KV-use spread above which load wins over affinity. |
-| `kv-pressure` | `ceiling` | number | Above 0; 1 or above is off | `1` | The KV use of the hottest worker at which load wins over affinity. |
+| `kv-pressure` | `spread` | number | Above 0; 1 or above is off | `1` | A worker's KV use above the coldest worker's. Load decides a request whose preferred holder is past it. |
+| `kv-pressure` | `ceiling` | number | Above 0; 1 or above is off | `1` | A worker's KV use. Load decides a request whose preferred holder is past it. |
 | `warmup-slice` | `secs` | integer | 0 or above; 0 is off | `60` | How long after it joins a worker counts as young, in seconds, unless its index grows by `blocks` blocks first. |
 | `warmup-slice` | `share` | number | 0 to 1 | `0.25` | The share of misses offered to young or thin workers. |
 | `warmup-slice` | `blocks` | integer | 0 or above | `1024` | The index growth that ends a worker's youth, and the median index size from which the thin-cache rule applies, in blocks. |
@@ -222,7 +232,7 @@ Limits that read only reports or signals steer placement without holding request
 |---|---|---|---|---|
 | `limit` | number, `signal.<name>` or `load.max_running` | A number from 1e-12 to 1e12 | Required | The most for one worker, in the units of `metrics`. A signal's value above 0 reads from 1e-12 to 1e12. `load.max_running` reads each worker's own running window. |
 | `metrics` | list of metrics | At least one | Required | A worker's load, measured against the limit. A `sent.` metric leaves out each send whose request ended, where its host tells that end and no `sent_ttl_ms` is set. |
-| `metrics[].name` | string | A `load.` or `sent.` name, `candidate.in_flight` (`single` or `prefill`), or `signal.<name>`. No `request.` or other `candidate.` name. No name twice | Required | The worker value this metric reads. |
+| `metrics[].name` | string | A `load.` or `sent.` name, `candidate.in_flight` (`single` or `prefill`), `signal.<name>`, `request.prompt_tokens` or `request.max_output_tokens`. No other `request.` or `candidate.` name. No name twice in one load limit | Required | The worker or request value this metric reads. |
 | `metrics[].multiplier` | number | Above 0, at most 1e15 | `1` | What one unit of the value counts. |
 | `headroom_percent` | number | A whole number, 0 to 99 | `0` | The percent of the limit kept free: what is left is the worker's ceiling. |
 | `reopen_at_percent` | number | A whole number, 1 to 100 | `90` | The percent of its ceiling at which an overloaded worker has capacity again. |
@@ -252,7 +262,6 @@ Requests that arrive at the same instant are each checked before any of them is 
 
 | Field | Type | Bounds | Default | Meaning |
 |---|---|---|---|---|
-| `mode` | string | `count-only` or `enforce` | `count-only` | Whether the scheduler holds requests, or only judges and counts. |
 | `retry_after_s` | map of `min` and `max` | Each 1 to 65535, `min` at or under `max` | Required | The range a refusal's retry hint is drawn from, in seconds. |
 | `size` | integer | 1 to 65535 | The sum of the queues' sizes, 65535 at the most | The most requests held at one time over all the queues: in one gateway, or at a controller for all its gateways. |
 | `queues` | list of queues | 1 to 8 | Required | A request's priority picks its queue. A request above the highest queue priority never waits, unless the top queue leaves `priority` out. |
@@ -267,7 +276,7 @@ Requests that arrive at the same instant are each checked before any of them is 
 | `timeout_ms` | integer | 1 to 3599999 | Required | The longest that a request of the queue's bands waits. |
 | `limit_percent` | integer | 1 to 100; at most the `limit_percent` of the queue above | `100` | The percent of each worker's ceiling under which a request of the queue's bands passes, but for a starved ticket. |
 | `starvation_threshold_ms` | integer | 1 to under the queue's `timeout_ms` | Unset: no ageing | The age at which the first waiting request of the queue's bands is tried ahead of every higher band, by each worker's whole ceiling. |
-| `order` | string | `fifo`, `first-fit`, `best-fit`, `smallest-first` or `tenant-fair`; each but `fifo` needs `starvation_threshold_ms` | `fifo` | Selects the first request, the earliest fit on one worker, the tightest fit on one worker, the smallest request, or the next tenant's earliest request. |
+| `order` | string | `fifo`, `first-fit`, `best-fit`, `smallest-first` or `tenant-fair` | `fifo` | Selects the first request, the earliest fit on one worker, the tightest fit on one worker, the smallest request, or the next tenant's earliest request. |
 | `can_preempt` | boolean | `true` only where a queue under the queue writes `preemptible: before_first_byte` or `always` | `false` | Whether a request of the queue's bands that would wait evicts one placed request of a lower queue, as far as that queue's `preemptible` reaches. |
 | `preemptible` | string | `never`, `before_first_byte` or `always`; without effect where no queue over the queue writes `can_preempt: true` | `never` | How far an eviction reaches into the queue's requests. One whose client received nothing waits again, first among those of its queue. Under `always` any other ends with an error. |
 
@@ -352,7 +361,7 @@ The reader refuses `enabled` on an admission as an unknown field.
 
 | Old word | Type | Bounds | Written now |
 |---|---|---|---|
-| `admissions.<name>.mode` | null | A value is refused | `scheduler.mode` |
+| `admissions.<name>.mode` | null | A value is refused | Removed: a written `scheduler` always enforces. |
 | `admissions.<name>.priority` | null | A value is refused | Each queue's own `priority`: a queue that states none takes every band alone, and beside `priority: 100` holds 101 and up. |
 | `admissions.<name>.queue_size` | null | A value is refused | A queue's `size`, and that queue's `priority: -1` where the admission wrote no `priority`; the cap over all queues is `scheduler.size`. |
 | `admissions.<name>.queue_timeout_ms` | null | A value is refused | A queue's `timeout_ms`, in the queue that takes the `size`. |
@@ -411,7 +420,8 @@ A request may always ask for less.
 | `labels` | list of strings | Unique, listed in `view.labels` | `[]`: no restriction | The binding's workers must carry every label. |
 | `overload` | map | See below | Unset | The binding's settings for the overload check. |
 | `sessions` | string | The name of a rule under `sessions` | Unset | The sticky rule the binding follows. |
-| `shadow` | string, or a map of side to profile name | | Unset | A second profile that decides next to the live one, and is only counted. |
+| `compare` | string, or a map of side to profile name | | Unset | A second profile that decides next to the live one, and is only counted. |
+| `shadow` | map | See below | Unset | The workers that get a copy of the binding's requests, on a host that sends copies. |
 | `canary` | map | See below | Unset | A second profile that decides a share of the requests. |
 | `override` | string | `allowed` or `locked` | `locked` | Whether a request may name the profile that decides it. |
 | `admission` | string | A name in `admissions` | Unset | The admission the binding's requests are under. |
@@ -438,6 +448,15 @@ A request may always ask for less.
 | `shed_when_all_vetoed` | boolean | | `false` | Whether to refuse with 503 when every usable worker is over its thresholds, instead of falling back. |
 
 A block with `enabled` or `shed_when_all_vetoed` true is refused where a profile that can decide the binding's requests does not list `not-overloaded`.
+
+### `bindings[].shadow`
+
+| Field | Type | Bounds | Default | Meaning |
+|---|---|---|---|---|
+| `labels` | list of strings | One or more; unique, listed in `view.labels`, one value of a key | Required | The workers that get the copies carry every label. |
+| `percent` | integer | 1 to 100 | `100` | The percent of routing keys, and of requests with no key, that are copied. |
+
+[A shadow](policy-spec.md#a-shadow) says what it is refused beside.
 
 ### `bindings[].canary`
 

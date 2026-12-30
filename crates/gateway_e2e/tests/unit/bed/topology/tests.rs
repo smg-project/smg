@@ -157,3 +157,32 @@ fn a_pair_topology_gives_each_prefill_a_bootstrap_port_and_each_decode_none() {
         "too few free ports"
     );
 }
+
+#[test]
+fn an_epd_topology_gives_each_encode_and_prefill_a_bootstrap_port_and_each_decode_none() {
+    let cell = stating(
+        "workers: [\
+         { name: e1, wire: grpc, role: encode }, \
+         { name: p1, wire: grpc, role: prefill }, \
+         { name: d1, wire: grpc, role: decode }, \
+         { name: e2, wire: grpc, role: encode, joins: later }]",
+    );
+    // 1 gateway (2) + 2 encodes (2*3) + 1 prefill (3) + 1 decode (2) = 13 ports.
+    assert_eq!(Topology::ports(&cell), 13);
+    let numbers: Vec<u16> = (7000..7013).collect();
+    let topology = Topology::of(&cell, &numbers).unwrap();
+    assert_eq!(topology.workers.len(), 3);
+    assert_eq!(topology.workers[0].ports, (7002, 7003));
+    assert_eq!(topology.workers[0].bootstrap_port, Some(7004));
+    assert_eq!(topology.workers[1].ports, (7005, 7006));
+    assert_eq!(topology.workers[1].bootstrap_port, Some(7007));
+    assert_eq!(topology.workers[2].ports, (7008, 7009));
+    assert_eq!(topology.workers[2].bootstrap_port, None);
+    assert_eq!(topology.later.len(), 1);
+    assert_eq!(topology.later[0].ports, (7010, 7011));
+    assert_eq!(topology.later[0].bootstrap_port, Some(7012));
+    assert_eq!(
+        Topology::of(&cell, &numbers[..12]).unwrap_err().to_string(),
+        "too few free ports"
+    );
+}

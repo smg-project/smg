@@ -3,17 +3,17 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use rustc_hash::{FxHashMap, FxHashSet};
+use rustc_hash::FxHashMap;
 
 use crate::block::{chain_prefix_hash, ApplyError, ContentHash, SequenceHash, StoredBlock};
 
 /// One worker's blocks, indexed two ways: by the engine hash (how removals name them) and by
 /// `(position, content hash)` (how lookups find them), each position holding every prefix hash
-/// that reaches it.
+/// that reaches it with the number of engine hashes that name it there.
 #[derive(Default, Clone)]
 struct WorkerBlocks {
     by_engine_hash: FxHashMap<SequenceHash, (usize, ContentHash, SequenceHash)>,
-    by_position: FxHashMap<(usize, ContentHash), FxHashSet<SequenceHash>>,
+    by_position: FxHashMap<(usize, ContentHash), FxHashMap<SequenceHash, usize>>,
 }
 
 impl WorkerBlocks {
@@ -26,34 +26,40 @@ impl WorkerBlocks {
     ) {
         // A hash stored again at another place (a store without its parent, then the whole
         // chain) is held at the new place only, as the production indexers hold it.
-        if let Some(old) = self
+        match self
             .by_engine_hash
             .insert(engine_hash, (position, content, prefix))
         {
-            if old != (position, content, prefix) {
-                let (old_position, old_content, old_prefix) = old;
-                if let Some(prefixes) = self.by_position.get_mut(&(old_position, old_content)) {
-                    prefixes.remove(&old_prefix);
-                    if prefixes.is_empty() {
-                        self.by_position.remove(&(old_position, old_content));
-                    }
-                }
+            Some(old) if old == (position, content, prefix) => return,
+            Some((old_position, old_content, old_prefix)) => {
+                self.release(old_position, old_content, old_prefix);
             }
+            None => {}
         }
-        self.by_position
+        *self
+            .by_position
             .entry((position, content))
             .or_default()
-            .insert(prefix);
+            .entry(prefix)
+            .or_default() += 1;
     }
 
     fn remove(&mut self, engine_hash: SequenceHash) {
         let Some((position, content, prefix)) = self.by_engine_hash.remove(&engine_hash) else {
             return;
         };
-        // Another block of this worker may reach the same (position, content) through the same
-        // chain only with the same engine hash, so the prefix goes with this block.
+        self.release(position, content, prefix);
+    }
+
+    /// Drops one engine hash's hold on a place; removes the place when its last hash goes.
+    fn release(&mut self, position: usize, content: ContentHash, prefix: SequenceHash) {
         if let Some(prefixes) = self.by_position.get_mut(&(position, content)) {
-            prefixes.remove(&prefix);
+            if let Some(names) = prefixes.get_mut(&prefix) {
+                *names -= 1;
+                if *names == 0 {
+                    prefixes.remove(&prefix);
+                }
+            }
             if prefixes.is_empty() {
                 self.by_position.remove(&(position, content));
             }
@@ -63,7 +69,7 @@ impl WorkerBlocks {
     fn holds(&self, position: usize, content: ContentHash, prefix: SequenceHash) -> bool {
         self.by_position
             .get(&(position, content))
-            .is_some_and(|prefixes| prefixes.contains(&prefix))
+            .is_some_and(|prefixes| prefixes.contains_key(&prefix))
     }
 }
 

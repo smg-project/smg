@@ -33,7 +33,6 @@ use crate::{
         DEFAULT_DRAIN_SETTLE_SECS, DEFAULT_GRAND_CENTRAL_ANSWER_WAIT_MS,
         DEFAULT_HEALTH_CHECK_INTERVAL_SECS, DEFAULT_HEALTH_CHECK_TIMEOUT_SECS,
         DEFAULT_HEALTH_FAILURE_THRESHOLD, DEFAULT_HEALTH_SUCCESS_THRESHOLD,
-        DEFAULT_ZMQ_STARTUP_TIMEOUT_SECS,
     },
     observability::log_format::TextFields,
     secrets::SecretFiles,
@@ -106,7 +105,7 @@ fn write_flag_value<V: ValueEnum + std::fmt::Debug>(
 Shepherd Model Gateway - Rust-based inference gateway
 
 Usage:
-  smg spec [OPTIONS] <COMMAND>     Manage a Grand Central controller's policy
+  smg spec [OPTIONS] <COMMAND>     Read or preview a Grand Central controller's policy
   smg launch [OPTIONS]             Launch gateway (short command)
   amg launch [OPTIONS]             Launch gateway (alternative)
   shepherd-model-gateway launch [OPTIONS] Launch gateway (full name)
@@ -363,10 +362,10 @@ struct RoutingArgs {
     /// engine and sees nothing from it beside the wire, so this alone must
     /// cover the engine's whole init between its HELLO and its READY (weights,
     /// KV-cache profiling, graph capture). An engine says HELLO once and READY
-    /// once: a bound shorter than its init strands it, so err on the generous
-    /// side. --worker-startup-timeout-secs bounds registration, not this.
-    #[arg(long, default_value_t = DEFAULT_ZMQ_STARTUP_TIMEOUT_SECS, help_heading = "Worker Configuration")]
-    zmq_startup_timeout_secs: u64,
+    /// once: a shorter bound strands it, so err generously. --worker-startup-timeout-secs bounds
+    /// registration, not this. Defaults to 3600; refused beside --grand-central-address.
+    #[arg(long, help_heading = "Worker Configuration")]
+    zmq_startup_timeout_secs: Option<u64>,
 
     /// Speak HTTP/2 to workers via prior knowledge (h2c on cleartext) on all
     /// engine-directed connections — request dispatch and health/probe traffic
@@ -464,25 +463,25 @@ struct RoutingArgs {
     #[arg(long, default_value_t = 5, help_heading = "Routing Policy")]
     bucket_adjust_interval_secs: usize,
 
-    /// Abandon cache affinity for expected-wait routing when the KV-usage spread
-    /// (hottest minus coldest backend, 0.0-1.0) exceeds this — catches
-    /// long-context KV imbalance that request counts miss. Backend must
-    /// report token_usage. Finite and > 0.0; >= 1.0 disables it.
+    /// KV-usage spread limit of cache_aware (0.0-1.0): how far the hottest backend may stand above the
+    /// coldest. Past it, classic routing places every request by expected wait. Under --grand-central on
+    /// load places only a request whose preferred prefix holder is past it, and warm-up skips such a
+    /// backend. Backend must report token_usage. Finite and > 0.0; >= 1.0 disables it.
     #[arg(long, default_value_t = 1.0, help_heading = "Routing Policy")]
     balance_token_usage_threshold: f32,
 
-    /// Safety valve for critically-saturated engines: when the hottest
-    /// backend's KV utilization (0.0-1.0) exceeds this, shed load off it
-    /// regardless of spread. Best set high (e.g. 0.9). Finite and > 0.0;
-    /// >= 1.0 disables it.
+    /// KV-utilization ceiling of cache_aware (0.0-1.0). When the hottest backend exceeds it, classic
+    /// routing places every request by expected wait. Under --grand-central on load places only a request
+    /// whose preferred prefix holder exceeds it, and warm-up skips such a backend. Best set high (e.g.
+    /// 0.9). Backend must report token_usage. Finite and > 0.0; >= 1.0 disables it.
     #[arg(long, default_value_t = 1.0, help_heading = "Routing Policy")]
     overload_token_usage_threshold: f32,
 
     /// Worker overload protection is on by default. Steer away from workers at or above
     /// --worker-overload-waiting-requests or --worker-overload-token-usage.
     /// Under --grand-central each threshold becomes a load limit for every role.
-    /// Local registration drops worker overrides. A worker regains capacity as
-    /// soon as its load falls below both limits. If all workers are overloaded, the profile
+    /// Local registration drops worker overrides. A worker that reaches a limit stays
+    /// overloaded until its load falls to 90% of it. If all workers are overloaded, the profile
     /// picks one unless --worker-overload-shed asks for a 503.
     /// Classic routing checks each report against the gateway thresholds with
     /// per-signal WorkerSpec overrides. Without shedding it falls back to the
@@ -584,10 +583,12 @@ struct RoutingArgs {
     #[arg(long, default_value = "tree", value_parser = ["tree", "hash"], help_heading = "Routing Policy")]
     cache_index: String,
 
-    /// Seconds a cache-affinity placement stays routable; should
-    /// approximate serving-engine cache retention
-    #[arg(long, default_value_t = 180, value_parser = clap::value_parser!(u64).range(1..), help_heading = "Routing Policy")]
-    cache_ttl_secs: u64,
+    /// Seconds an unused cache-affinity placement, or prompt prefix in the
+    /// routing trees, stays in memory. Default: 180 for --cache-index hash,
+    /// near serving-engine cache retention, and 86400 for the trees. Applied
+    /// every --eviction-interval; a prefix a mesh peer sends keeps its idle time
+    #[arg(long, value_parser = clap::value_parser!(u64).range(1..), help_heading = "Routing Policy")]
+    cache_ttl_secs: Option<u64>,
 
     /// How long an unused sticky routing key stays pinned: keys idle beyond
     /// this many seconds are evicted from the manual-policy / sticky-session
@@ -765,8 +766,8 @@ struct RoutingArgs {
     /// answer in time or no target it can send to. A request that an
     /// admission of the policy spec holds waits on a ticket where no answer
     /// comes, and the gateway asks again. Needs --grand-central on and
-    /// Linux or macOS, and is refused beside worker URLs, a discovery
-    /// provider or a mesh
+    /// Linux or macOS; refused beside worker URLs, ZMQ settings, a
+    /// discovery provider or a mesh
     #[arg(long, value_name = "HOST:PORT[,...]", help_heading = "Routing Policy")]
     grand_central_address: Option<String>,
 
@@ -1493,6 +1494,12 @@ struct ServingArgs {
     #[arg(long, default_value_t = 90, help_heading = "Request Handling")]
     idle_connection_timeout_secs: u64,
 
+    /// Initial HTTP/2 receive window in bytes shared by all streams on each
+    /// data connection (65535..=2147483647). Hyper currently defaults to 1 MiB
+    /// per connection and per stream. Larger windows can buffer more request data
+    #[arg(long, help_heading = "Request Handling")]
+    http2_connection_window_bytes: Option<u32>,
+
     /// Most client connections the data listener (--port) holds open at
     /// once, counted from accept to close (idle keep-alive connections,
     /// connections inside a TLS handshake and upgraded connections included).
@@ -1775,14 +1782,14 @@ struct ModelArgs {
     #[arg(long, value_enum, alias = "runtime", help_heading = "Backend")]
     backend: Option<Backend>,
 
-    /// History storage backend
+    /// History storage backend. With `none`, the Messages route keeps no message threads either
     #[arg(long, default_value = "memory", value_parser = ["memory", "none", "oracle", "postgres", "redis"], help_heading = "Backend")]
     history_backend: String,
 
     /// Most stored responses the memory history backend keeps; the oldest go
     /// first, on every write (a stored response takes about 12 KB). The
     /// Messages thread store keeps that many turns under every history
-    /// backend, the oldest evicted first.
+    /// backend but `none`, the oldest evicted first.
     #[arg(long, default_value_t = 10_000, help_heading = "Backend")]
     history_memory_max_responses: usize,
 
@@ -1797,7 +1804,7 @@ struct ModelArgs {
     /// conversation is kept that long after its last use (created, read or
     /// updated); a background response still running is not dropped by a
     /// count bound. The Messages thread store keeps a turn that long after it
-    /// was written, under every history backend.
+    /// was written, under every history backend but `none`.
     #[arg(long, default_value_t = 86_400, help_heading = "Backend")]
     history_memory_retention_secs: u64,
 
@@ -3881,6 +3888,17 @@ mod tests {
         assert_eq!(defaults.idle_connection_timeout_secs, 90);
     }
 
+    /// Both the default and explicit HTTP/2 window reach the data listeners.
+    #[test]
+    fn http2_connection_window_flows_into_router_config() {
+        let defaults = cli_args_from(&[]).to_router_config(vec![], vec![]).unwrap();
+        assert_eq!(defaults.http2_connection_window_bytes, None);
+        let config = cli_args_from(&["--http2-connection-window-bytes", "8388608"])
+            .to_router_config(vec![], vec![])
+            .unwrap();
+        assert_eq!(config.http2_connection_window_bytes, Some(8 * 1024 * 1024));
+    }
+
     /// The connection limit is a router setting and must flow into
     /// `RouterConfig`; without the flag there is no bound.
     #[test]
@@ -5044,7 +5062,7 @@ mod tests {
                 ..
             } => {
                 assert_eq!(*cache_index, CacheIndexKind::Hash);
-                assert_eq!(*cache_ttl_secs, 60);
+                assert_eq!(*cache_ttl_secs, Some(60));
                 assert_eq!(*cache_boundaries, vec![2048, 8192]);
             }
             other => panic!("expected cache_aware policy, got {other:?}"),
@@ -5067,7 +5085,7 @@ mod tests {
                 ..
             } => {
                 assert_eq!(*cache_index, CacheIndexKind::Tree);
-                assert_eq!(*cache_ttl_secs, 180);
+                assert_eq!(*cache_ttl_secs, None);
                 assert!(cache_boundaries.is_empty());
             }
             other => panic!("expected cache_aware policy, got {other:?}"),

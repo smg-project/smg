@@ -123,6 +123,59 @@ impl<G: Generation> Objects<G> {
             each(id, laid.object.as_ref());
         }
     }
+    #[cfg(feature = "controller")]
+    pub(crate) fn arm_drains(&self, term: u64, due: impl Fn(Option<u32>) -> Option<Instant>) {
+        let (_turn, _booking) = (self.turn.lock(), self.idle.booking.write());
+        let held = self.held.read();
+        let rows = held.objects.iter().filter_map(|(&id, (_, l))| {
+            let ok = l.object.status() == ObjectStatus::Draining
+                && l.remainder.maker == crate::store::Registrant::Control;
+            ok.then(|| (id, due(l.remainder.drain_settle_secs), l.count.0.load() > 0))
+        });
+        let rows: Vec<_> = rows.collect();
+        drop(held);
+        self.idle.arm(term, rows);
+    }
+
+    /// Resolves `urls` (or all standing workers) filtered by `model`, returning `(urls, ids)`.
+    #[cfg(feature = "controller")]
+    pub(crate) fn flush_targets(
+        &self,
+        urls: &[String],
+        model: Option<&str>,
+    ) -> (Vec<String>, Vec<WorkerId>) {
+        use rustc_hash::FxHashSet;
+        use smg_worker::registry::worker_model_ids;
+        let serves = |w| model.is_none_or(|m| worker_model_ids(w).iter().any(|id| id == m));
+        if urls.is_empty() {
+            let held = self.held.read();
+            return held
+                .objects
+                .iter()
+                .filter(|(_, (_, l))| serves(&l.object))
+                .map(|(&id, (_, l))| (l.object.url().to_owned(), id))
+                .unzip();
+        }
+        let mut seen = FxHashSet::default();
+        let found: Vec<_> = urls
+            .iter()
+            .filter(|u| seen.insert(u.as_str()))
+            .map(|u| (u.as_str(), self.registry.get_id_by_url_or_reservation(u)))
+            .collect();
+        let held = self.held.read();
+        let (mut seen_ids, mut out, mut ids) = (FxHashSet::default(), Vec::new(), Vec::new());
+        for (url, oid) in found {
+            match oid.and_then(|id| held.rows.get(&id)) {
+                Some(l) if serves(&l.object) && seen_ids.insert(l.remainder.standing.row) => {
+                    ids.push(l.remainder.standing.row);
+                    out.push(l.object.url().to_owned());
+                }
+                Some(_) => {}
+                None => out.push(url.to_owned()),
+            }
+        }
+        (out, ids)
+    }
 
     /// Runs `after` under the holder's turn with `acc` populated from standing discovery rows
     /// (under each canonical key of `endpoints`, ranks included) after dropping `held`.

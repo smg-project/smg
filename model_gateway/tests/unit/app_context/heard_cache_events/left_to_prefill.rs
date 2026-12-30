@@ -12,7 +12,7 @@ const JUDGED: &str = "smg_policy_admission_requests_total{";
 
 const PASSED: &[&str] = &[r#"admission="batch""#, r#"result="passed""#];
 
-const WOULD_HOLD: &[&str] = &[r#"admission="batch""#, r#"result="would-hold""#];
+const HELD_RESULT: &[&str] = &[r#"admission="batch""#, r#"result="held""#];
 
 /// Keep sends counted across cache events by delaying report credit for a minute.
 fn sizing_by_the_tokens_left() -> PolicySpec {
@@ -24,8 +24,8 @@ fn sizing_by_the_tokens_left() -> PolicySpec {
                 "pick":"best","sent_report_delay_ms":60000}}}},
             "admissions":{{"batch":{{
                 "load_limits":{{"single":[{{"limit":{ROOM},"metrics":[{{"name":"sent.uncached_tokens"}}]}}]}},
-                "scheduler":{{"mode":"count-only","retry_after_s":{{"min":3,"max":3}},
-                    "queues":[{{"priority":0,"size":8,"timeout_ms":60000}}]}}}}}},
+                "scheduler":{{"retry_after_s":{{"min":3,"max":3}},
+                    "queues":[{{"priority":0,"size":8,"timeout_ms":100}}]}}}}}},
             "bindings":[{{"match":{{"model":"*"}},"profile":"p","admission":"batch"}}]}}"#
     );
     serde_json::from_str(&text).expect("a policy spec")
@@ -61,7 +61,25 @@ impl Heard {
 
     async fn judged(&self) -> (u64, u64) {
         let passed = self.counted(JUDGED, PASSED).await;
-        (passed, self.counted(JUDGED, WOULD_HOLD).await)
+        (passed, self.counted(JUDGED, HELD_RESULT).await)
+    }
+
+    async fn generated_allowing_hold(&self, prompt: &[u32]) {
+        let written = serde_json::json!({ "model": MODEL, "input_ids": prompt });
+        let generation: GenerateRequest =
+            serde_json::from_value(written).expect("a generate request");
+        let tenant = RouteRequestMeta::new(TenantKey::new("auth:acme"));
+        let answer = self
+            .router
+            .route_generate(None, &tenant, generation, MODEL)
+            .await;
+        let status = answer.status();
+        let read = axum::body::to_bytes(answer.into_body(), usize::MAX).await;
+        read.expect("the answer is read to its end");
+        assert!(
+            matches!(status, StatusCode::OK | StatusCode::TOO_MANY_REQUESTS),
+            "unexpected status {status}"
+        );
     }
 
     /// If the gateway decides locally, the kept generation may lack a controller lease or the next
@@ -73,7 +91,7 @@ impl Heard {
         let leased = tokio::time::timeout(Duration::from_secs(2), leased).await;
         leased.ok()?;
         let (passed, held) = self.judged().await;
-        self.generated(&held_then(number)).await;
+        self.generated_allowing_hold(&held_then(number)).await;
         match self.judged().await {
             now if now == (passed + 1, held) => Some(true),
             now if now == (passed, held + 1) => Some(false),

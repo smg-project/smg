@@ -15,14 +15,12 @@ use super::{
 };
 use crate::{
     config::RouterConfig,
-    middleware::TenantRequestMeta,
-    policies::{
-        kv_index::{
-            event_monitor::{bench_support::IndexFeed, KvEventMonitor},
-            index_backend::KvIndex,
-        },
-        EngineCaches,
+    kv_events::{
+        event_monitor::{bench_support::IndexFeed, KvEventMonitor},
+        index_backend::KvIndex,
     },
+    middleware::TenantRequestMeta,
+    policies::EngineCaches,
     routers::{
         common::{
             place_request::callers::{asking, Said, OWN_TENANT},
@@ -356,7 +354,7 @@ fn shadowed_stage() -> (WorkerSelectionStage, Arc<WorkerRegistry>) {
         "bindings":[{"match":{"model":"*"},
             "plan":"pd-pair","profile":{"prefill":"first","decode":"second"},
             "sessions":"sticky",
-            "shadow":{"prefill":"twin","decode":"twin"}}]}"#;
+            "compare":{"prefill":"twin","decode":"twin"}}]}"#;
     host(&stage, text);
     (stage, registry)
 }
@@ -387,7 +385,7 @@ fn shadowed_by_size_stage(named: [bool; 2]) -> (WorkerSelectionStage, Arc<Worker
     register_pd_workers(&registry, MODEL, 2);
     let stage = round_robin_pd_stage(Arc::clone(&registry));
     let sides = |named: bool| {
-        let shadow = r#","shadow":{"prefill":"twin","decode":"twin"}"#;
+        let shadow = r#","compare":{"prefill":"twin","decode":"twin"}"#;
         let shadow = if named { shadow } else { "" };
         format!(r#""plan":"pd-pair","profile":{{"prefill":"first","decode":"second"}}{shadow}"#)
     };

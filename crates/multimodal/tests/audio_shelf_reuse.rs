@@ -1,5 +1,5 @@
 //! Runs in its own process so no concurrent `--lib` test can race the process-wide `F32_SHELF`,
-//! and declares the counting allocator for Nemotron shelf allocation pins.
+//! and declares the counting allocator for audio shelf allocation pins.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod common;
@@ -10,7 +10,8 @@ use bytes::Bytes;
 use common::counting_alloc::{counted, refuse, Counting};
 use llm_multimodal::{
     audio::{
-        AudioPreProcessor, DecodedAudio, NemotronTranscribeAudioProcessor, ParakeetAudioProcessor,
+        AudioPreProcessor, DecodedAudio, MuseSparkAudioProcessor, NemotronTranscribeAudioProcessor,
+        ParakeetAudioProcessor,
     },
     buffer_pool,
     encoder_inputs::{EncoderDtype, EncoderInput},
@@ -574,5 +575,157 @@ fn nemotron_transcribe_single_resampled_clip_allocates_no_second_waveform_buffer
             "rate={rate}: exactly one shelf buffer must stay parked"
         );
         assert_eq!(buffer_pool::trim_if_quiet(), 0, "rate={rate}: shelf empty");
+    }
+}
+
+#[test]
+fn muse_spark_shelf_direct_resample_reuses_poisoned_lease_and_bounds_memory() {
+    let _guard = SHELF_GUARD.lock().unwrap_or_else(PoisonError::into_inner);
+    clear_shelf();
+
+    let processor = MuseSparkAudioProcessor::default();
+    // Output lengths are right-padded to whole `samples_per_token` (1,920) tokens:
+    // 30 s -> 720,000 = 375 * 1,920; 15 s -> ceil(360,000 / 1,920) * 1,920 = 360,960.
+    for (rate, secs, unpadded_len, expected_len) in [
+        (16_000_usize, 30_usize, 720_000_usize, 720_000_usize),
+        (44_100, 15, 360_000, 360_960),
+        (48_000, 30, 720_000, 720_000),
+        (8_000, 15, 360_000, 360_960),
+    ] {
+        clear_shelf();
+        let expected_bytes = expected_len * size_of::<f32>();
+        let clip = DecodedAudio {
+            samples: (0..rate * secs)
+                .map(|i| (i as f32 * 0.013).sin() * 0.4)
+                .collect(),
+            sample_rate: rate,
+        };
+
+        let fresh_bits: Vec<u32> = std::thread::scope(|s| {
+            s.spawn(|| {
+                processor
+                    .preprocess_decoded(std::slice::from_ref(&clip))
+                    .expect("fresh")
+                    .encoder_input
+                    .as_f32()
+                    .iter()
+                    .map(|v| v.to_bits())
+                    .collect()
+            })
+            .join()
+            .expect("fresh thread")
+        });
+        assert_eq!(fresh_bits.len(), expected_len, "rate={rate}: len");
+
+        let dirty_ptr = plant_poisoned_on_shelf(expected_len);
+        let (out, count) = std::thread::scope(|s| {
+            s.spawn(|| {
+                counted(|| {
+                    processor
+                        .preprocess_decoded(std::slice::from_ref(&clip))
+                        .expect("warm 30 s clip")
+                })
+            })
+            .join()
+            .expect("counted thread")
+        });
+        let arr = out.encoder_input.as_f32();
+        let slice = arr.as_slice().expect("contiguous");
+        assert_eq!(
+            slice.len(),
+            expected_len,
+            "rate={rate}: warm output length must include right padding"
+        );
+        assert_eq!(
+            slice.as_ptr() as usize,
+            dirty_ptr,
+            "rate={rate}: must write straight into poisoned shelf lease"
+        );
+        assert!(
+            slice
+                .iter()
+                .zip(&fresh_bits)
+                .all(|(v, &want)| v.to_bits() == want),
+            "rate={rate}: poisoned lease output differs from fresh"
+        );
+        assert!(
+            slice[unpadded_len..].iter().all(|v| v.to_bits() == 0),
+            "rate={rate}: right-padding tail must overwrite poison with zero"
+        );
+        assert!(
+            count.bytes < expected_bytes / 2,
+            "rate={rate}: warm request allocated {} B (must not allocate output buffer): {count:?}",
+            count.bytes
+        );
+
+        std::thread::scope(|s| {
+            s.spawn(move || {
+                drop(
+                    out.encoder_input
+                        .into_wire_bytes_as(EncoderDtype::Float32)
+                        .expect("wire"),
+                );
+            })
+            .join()
+            .expect("drop thread");
+        });
+        assert_eq!(buffer_pool::trim_if_quiet(), 0, "rate={rate}: first tick");
+        assert_eq!(
+            buffer_pool::trim_if_quiet(),
+            expected_bytes,
+            "rate={rate}: exactly one shelf buffer parked"
+        );
+        assert_eq!(buffer_pool::trim_if_quiet(), 0, "rate={rate}: drained");
+    }
+
+    let burst_secs = 15_usize;
+    let burst_bytes = 360_960 * size_of::<f32>();
+    let clip_16k = DecodedAudio {
+        samples: (0..16_000 * burst_secs)
+            .map(|i| (i as f32 * 0.011).sin() * 0.35)
+            .collect(),
+        sample_rate: 16_000,
+    };
+    for burst in [1_usize, 4, 16] {
+        clear_shelf();
+        let outputs: Vec<_> = (0..burst)
+            .map(|_| {
+                std::thread::scope(|s| {
+                    s.spawn(|| {
+                        processor
+                            .preprocess_decoded(std::slice::from_ref(&clip_16k))
+                            .expect("burst")
+                    })
+                    .join()
+                    .expect("burst thread")
+                })
+            })
+            .collect();
+        for out in outputs {
+            std::thread::scope(|s| {
+                s.spawn(move || {
+                    drop(
+                        out.encoder_input
+                            .into_wire_bytes_as(EncoderDtype::Float32)
+                            .expect("wire"),
+                    );
+                })
+                .join()
+                .expect("drop thread");
+            });
+        }
+        assert_eq!(buffer_pool::trim_if_quiet(), 0, "burst={burst}: tick 1");
+        let freed = buffer_pool::trim_if_quiet();
+        assert_eq!(
+            freed,
+            burst * burst_bytes,
+            "burst={burst}: expected exact burst parking"
+        );
+        assert!(
+            freed <= buffer_pool::BOUND,
+            "burst={burst}: held {freed} > existing shelf bound {}",
+            buffer_pool::BOUND
+        );
+        assert_eq!(buffer_pool::trim_if_quiet(), 0, "burst={burst}: drained");
     }
 }

@@ -1,12 +1,12 @@
 use std::{any::Any, sync::Arc};
 
 use crate::{
-    document::spec::Needs,
+    document::spec::{Needs, LOAD_LIMIT_MAX, LOAD_LIMIT_MIN, MAX_ADMISSION_LOAD_LIMITS},
     engine::{
-        framework::Filter,
+        framework::{retain_healthy_rows, Filter},
         id_set::IdSets,
         masks::AscendingMask,
-        view::{Candidate, Constraints, LoadRow, Phase, RequestFacts},
+        view::{Candidate, Constraints, Phase, RequestFacts},
     },
     load::signals::{SignalColumn, SignalSums, SignalTerm},
     stages::cost_terms::{Coefficients, CostTerm},
@@ -249,14 +249,14 @@ impl HasRoomRule {
             + f64::from(facts.prompt_size()) * self.request_tokens
     }
 
-    /// Whether a row has room, by its report as `load` hands it and its
-    /// sends as `sent` counts them: the requests and their tokens, stated
-    /// or estimated ([`DispatchCreditPass::counts`]), or `None` where the
-    /// rule reads no count. The sum runs in name order: the count in
-    /// flight, the report's fields, the request's part as `asked`
-    /// ([`Self::asked`]), the sends. `within` says whether that sum is
-    /// within the row's bound: the rule's own test, or the signal form's
-    /// behind its signals.
+    /// Whether a row has room, by its report and its sends as `sent`
+    /// counts them: the requests and their tokens, stated or estimated
+    /// ([`DispatchCreditPass::counts`]), or `None` where the rule reads
+    /// no count. The sum runs in name order: the count in flight, the
+    /// report's fields, the request's part as `asked` ([`Self::asked`]),
+    /// the sends. `within` says whether that sum is within the row's
+    /// bound: the rule's own test, or the signal form's behind its
+    /// signals.
     ///
     /// [`DispatchCreditPass::counts`]: crate::tracking::dispatch_credit::DispatchCreditPass::counts
     #[inline(always)]
@@ -265,7 +265,6 @@ impl HasRoomRule {
         asked: f64,
         facts: &RequestFacts<'_>,
         row: &Candidate,
-        load: Option<&LoadRow>,
         sent: impl FnOnce() -> Option<DispatchCounts>,
         within: impl FnOnce(f64) -> bool,
     ) -> bool {
@@ -274,7 +273,7 @@ impl HasRoomRule {
             used += f64::from(facts.in_flight(row)) * self.terms.in_flight;
         }
         if self.loads {
-            let Some(sum) = load.and_then(|report| {
+            let Some(sum) = row.load.as_ref().and_then(|report| {
                 self.terms
                     .add_report::<RESIDENT, WAITING, KV_OR_RUNNING>(used, report, true)
             }) else {
@@ -289,16 +288,51 @@ impl HasRoomRule {
         within(used)
     }
 
-    /// One row's word, by the report `load` hands and the row's sends as
-    /// the count holds them now. `within` closes the sum
-    /// ([`Self::fits_with`]).
+    /// [`Self::fits_with`], where a token that both an estimate of the row's only rank and the sends
+    /// hold is priced once. That only lowers the sum, so a row that fits is not asked again.
+    #[inline(always)]
+    fn fits<const RESIDENT: bool, const WAITING: bool, const KV_OR_RUNNING: bool>(
+        &self,
+        asked: f64,
+        facts: &RequestFacts<'_>,
+        row: &Candidate,
+        sent: impl FnOnce() -> Option<DispatchCounts>,
+        within: impl Fn(f64) -> bool,
+    ) -> bool {
+        let fits =
+            self.fits_with::<RESIDENT, WAITING, KV_OR_RUNNING>(asked, facts, row, sent, &within);
+        #[cfg(feature = "in-process")]
+        if let (false, true, Some(sent)) = (fits, WAITING, &self.sent) {
+            if (row.load.as_ref()).is_some_and(|load| load.lone_estimate_lead_ms != 0) {
+                return self.fits_once::<RESIDENT, KV_OR_RUNNING>(asked, facts, *row, sent, within);
+            }
+        }
+        fits
+    }
+
+    #[cfg(feature = "in-process")]
+    #[cold]
+    #[inline(never)]
+    fn fits_once<const RESIDENT: bool, const KV_OR_RUNNING: bool>(
+        &self,
+        asked: f64,
+        facts: &RequestFacts<'_>,
+        mut row: Candidate,
+        sent: &DispatchCredit,
+        within: impl FnOnce(f64) -> bool,
+    ) -> bool {
+        let sent = sent.pass(facts).reconciled(&mut row, &self.terms);
+        self.fits_with::<RESIDENT, true, KV_OR_RUNNING>(asked, facts, &row, || Some(sent), within)
+    }
+
+    /// One row's word, by its report and sends as the count holds them now.
+    /// `within` closes the sum ([`Self::fits_with`]).
     #[inline(always)]
     fn keep_row<const RESIDENT: bool, const WAITING: bool, const KV_OR_RUNNING: bool>(
         &self,
         facts: &RequestFacts<'_>,
         row: &Candidate,
-        load: Option<&LoadRow>,
-        within: impl FnOnce(f64) -> bool,
+        within: impl Fn(f64) -> bool,
     ) -> bool {
         // Mapped straight into the `Option`, this closure hands the pair back through memory,
         // costing instructions for each row drawn.
@@ -308,18 +342,13 @@ impl HasRoomRule {
                 .map_or_else(DispatchCounts::default, |sent| sent.pass(facts).counts(row))
         };
         let asked = self.asked(facts);
-        self.fits_with::<RESIDENT, WAITING, KV_OR_RUNNING>(
+        self.fits::<RESIDENT, WAITING, KV_OR_RUNNING>(
             asked,
             facts,
             row,
-            load,
             || self.sent.is_some().then(sent),
             within,
         )
-    }
-
-    fn keep_with(&self, facts: &RequestFacts<'_>, row: &Candidate, load: Option<&LoadRow>) -> bool {
-        by_names!(self, keep_row(facts, row, load, |used| used <= self.bound))
     }
 
     #[inline(always)]
@@ -328,7 +357,6 @@ impl HasRoomRule {
         facts: &RequestFacts<'_>,
         candidates: &[Candidate],
         kept: &mut Vec<u32>,
-        load: impl Fn(&Candidate) -> Option<&LoadRow>,
         within: impl Fn(&Candidate, f64) -> bool,
     ) {
         // A count that holds no row's entry adds nothing to any sum, each
@@ -343,7 +371,6 @@ impl HasRoomRule {
                 facts,
                 candidates,
                 kept,
-                load,
                 |row| Some(sends.counts(row)),
                 within,
             ),
@@ -351,7 +378,6 @@ impl HasRoomRule {
                 facts,
                 candidates,
                 kept,
-                load,
                 |_| None,
                 within,
             ),
@@ -364,7 +390,6 @@ impl HasRoomRule {
         facts: &RequestFacts<'_>,
         candidates: &[Candidate],
         kept: &mut Vec<u32>,
-        load: impl Fn(&Candidate) -> Option<&LoadRow>,
         sent: impl Fn(&Candidate) -> Option<DispatchCounts>,
         within: impl Fn(&Candidate, f64) -> bool,
     ) {
@@ -373,11 +398,10 @@ impl HasRoomRule {
         for at in 0..kept.len() {
             let i = kept[at];
             let row = &candidates[i as usize];
-            let fits = self.fits_with::<RESIDENT, WAITING, KV_OR_RUNNING>(
+            let fits = self.fits::<RESIDENT, WAITING, KV_OR_RUNNING>(
                 asked,
                 facts,
                 row,
-                load(row),
                 || sent(row),
                 |used| within(row, used),
             );
@@ -387,17 +411,37 @@ impl HasRoomRule {
         kept.truncate(held);
     }
 
-    fn retain_with(
+    #[inline(always)]
+    fn rows_healthy<const RESIDENT: bool, const WAITING: bool, const KV_OR_RUNNING: bool>(
         &self,
         facts: &RequestFacts<'_>,
         candidates: &[Candidate],
-        kept: &mut Vec<u32>,
-        load: impl Fn(&Candidate) -> Option<&LoadRow>,
-    ) {
-        by_names!(
-            self,
-            rows(facts, candidates, kept, load, |_, used| used <= self.bound)
-        );
+        cx: &Constraints<'_>,
+        bufs: (&mut Vec<u32>, &mut Vec<u32>),
+        within: impl Fn(&Candidate, f64) -> bool,
+    ) -> bool {
+        let asked = self.asked(facts);
+        retain_healthy_rows(
+            bufs.0,
+            Some(bufs.1),
+            candidates,
+            cx,
+            || {
+                self.sent
+                    .as_ref()
+                    .map(|sent| sent.pass(facts))
+                    .filter(|sends| sends.holds_any())
+            },
+            |sends, row| {
+                self.fits::<RESIDENT, WAITING, KV_OR_RUNNING>(
+                    asked,
+                    facts,
+                    row,
+                    || sends.as_ref().map(|s| s.counts(row)),
+                    |used| within(row, used),
+                )
+            },
+        )
     }
 }
 
@@ -428,7 +472,7 @@ impl Filter for HasRoomRule {
     }
 
     fn keep(&self, facts: &RequestFacts<'_>, c: &Candidate, _: &Constraints<'_>) -> bool {
-        self.keep_with(facts, c, c.load.as_ref())
+        by_names!(self, keep_row(facts, c, |used| used <= self.bound))
     }
 
     fn retain(
@@ -438,7 +482,10 @@ impl Filter for HasRoomRule {
         _: &Constraints<'_>,
         kept: &mut Vec<u32>,
     ) {
-        self.retain_with(facts, candidates, kept, |row| row.load.as_ref());
+        by_names!(
+            self,
+            rows(facts, candidates, kept, |_, used| used <= self.bound)
+        );
     }
 }
 
@@ -472,43 +519,6 @@ impl HasRoomSignals {
             None => used <= self.rule.bound,
         }
     }
-
-    fn keep_with(&self, facts: &RequestFacts<'_>, row: &Candidate, load: Option<&LoadRow>) -> bool {
-        by_names!(
-            self.rule,
-            keep_row(facts, row, load, |mut used| {
-                for (signal, coefficient) in &self.signals {
-                    let Some(value) = signal.read(facts, row) else {
-                        return false;
-                    };
-                    used += value * coefficient;
-                }
-                self.within(used, |capacity| capacity.read(facts, row))
-            })
-        )
-    }
-
-    fn retain_with(
-        &self,
-        facts: &RequestFacts<'_>,
-        candidates: &[Candidate],
-        kept: &mut Vec<u32>,
-        load: impl Fn(&Candidate) -> Option<&LoadRow>,
-    ) {
-        let sums = SignalSums::new(facts, &self.signals);
-        let capacity_oldest = self
-            .capacity
-            .as_ref()
-            .map_or(0, |capacity| capacity.oldest(facts));
-        by_names!(
-            self.rule,
-            rows(facts, candidates, kept, load, |row, used| {
-                let cells = sums.row(row);
-                let (used, whole) = sums.add(used, cells);
-                whole && self.within(used, |capacity| capacity.among(cells?, capacity_oldest))
-            })
-        );
-    }
 }
 
 impl Filter for HasRoomSignals {
@@ -536,7 +546,18 @@ impl Filter for HasRoomSignals {
     }
 
     fn keep(&self, facts: &RequestFacts<'_>, c: &Candidate, _: &Constraints<'_>) -> bool {
-        self.keep_with(facts, c, c.load.as_ref())
+        by_names!(
+            self.rule,
+            keep_row(facts, c, |mut used| {
+                for (signal, coefficient) in &self.signals {
+                    let Some(value) = signal.read(facts, c) else {
+                        return false;
+                    };
+                    used += value * coefficient;
+                }
+                self.within(used, |capacity| capacity.read(facts, c))
+            })
+        )
     }
 
     fn retain(
@@ -546,7 +567,181 @@ impl Filter for HasRoomSignals {
         _: &Constraints<'_>,
         kept: &mut Vec<u32>,
     ) {
-        self.retain_with(facts, candidates, kept, |row| row.load.as_ref());
+        let sums = SignalSums::new(facts, &self.signals);
+        let capacity_oldest = self
+            .capacity
+            .as_ref()
+            .map_or(0, |capacity| capacity.oldest(facts));
+        by_names!(
+            self.rule,
+            rows(facts, candidates, kept, |row, used| {
+                let cells = sums.row(row);
+                let (used, whole) = sums.add(used, cells);
+                whole && self.within(used, |capacity| capacity.among(cells?, capacity_oldest))
+            })
+        );
+    }
+}
+
+pub(crate) fn retain_has_room_with_healthy(
+    filter: &dyn Filter,
+    facts: &RequestFacts<'_>,
+    candidates: &[Candidate],
+    cx: &Constraints<'_>,
+    bufs: (&mut Vec<u32>, &mut Vec<u32>),
+) -> Option<bool> {
+    let any = filter as &dyn Any;
+    let (rule, sig) = if let Some(r) = any.downcast_ref::<HasRoomRule>() {
+        (r, None)
+    } else {
+        let s = any.downcast_ref::<HasRoomSignals>()?;
+        (&s.rule, Some(s))
+    };
+    let sums = sig.map(|s| SignalSums::new(facts, &s.signals));
+    let oldest = sig
+        .and_then(|s| s.capacity.as_ref())
+        .map_or(0, |c| c.oldest(facts));
+    let within = |row: &Candidate, used: f64| match (sig, &sums) {
+        (Some(s), Some(sums)) => {
+            let cells = sums.row(row);
+            let (used, whole) = sums.add(used, cells);
+            whole && s.within(used, |c| c.among(cells?, oldest))
+        }
+        _ => used <= rule.bound,
+    };
+    Some(by_names!(
+        rule,
+        rows_healthy(facts, candidates, cx, bufs, within)
+    ))
+}
+
+const UNDER_SLACK: f64 = 1.0 - 4096.0 * f64::EPSILON;
+
+pub(crate) fn percent_of(value: f64, percent: u8) -> f64 {
+    match percent {
+        100 => value,
+        p => value * f64::from(p) / 100.0,
+    }
+}
+
+#[derive(Debug)]
+pub(crate) enum CapacityTarget {
+    Fixed(f64),
+    Signal { column: SignalColumn, rest: u8 },
+    RunningWindow { rest: u8 },
+}
+
+#[derive(Debug)]
+pub(crate) struct CapacityRule {
+    pub(crate) terms: Coefficients,
+    pub(crate) request_tokens: f64,
+    pub(crate) output_tokens: f64,
+    pub(crate) signals: Box<[SignalTerm]>,
+    pub(crate) target: CapacityTarget,
+    pub(crate) loads: bool,
+}
+
+impl CapacityRule {
+    fn reads_signals(&self) -> bool {
+        !self.signals.is_empty() || matches!(self.target, CapacityTarget::Signal { .. })
+    }
+
+    #[inline(always)]
+    fn asked(&self, facts: &RequestFacts<'_>) -> f64 {
+        f64::from(facts.max_output_tokens) * self.output_tokens
+            + f64::from(facts.prompt_size()) * self.request_tokens
+    }
+
+    #[inline(always)]
+    fn fits(&self, asked: f64, facts: &RequestFacts<'_>, row: &Candidate) -> Option<bool> {
+        let mut used = f64::from(facts.in_flight(row)) * self.terms.in_flight + asked;
+        if let Some(report) = row.load.as_ref().filter(|_| self.loads) {
+            used += self.terms.report_sum(report)?;
+        }
+        let cells = facts.signal_cells.filter(|_| self.reads_signals());
+        let cells = cells.and_then(|c| c.row(row.position));
+        let has_sig = row.load.is_some() || cells.is_some_and(|c| c.iter().any(|x| !x.is_none()));
+        if !self.signals.is_empty() && has_sig {
+            let cells = cells?;
+            for (sig, coeff) in &self.signals {
+                used += sig.among(cells, sig.oldest(facts))?.max(0.0) * coeff;
+            }
+        }
+        let bound = match &self.target {
+            CapacityTarget::Fixed(b) => *b,
+            CapacityTarget::Signal { .. } if !has_sig => return Some(true),
+            CapacityTarget::Signal { column, rest } => {
+                let c = column.among(cells?, column.oldest(facts))?;
+                (c > 0.0).then(|| percent_of(c.clamp(LOAD_LIMIT_MIN, LOAD_LIMIT_MAX), *rest))?
+            }
+            CapacityTarget::RunningWindow { rest } => {
+                let w = row.load.as_ref().map(|r| r.max_running).filter(|&w| w > 0);
+                match w.unwrap_or(row.running_window) {
+                    0 => return Some(true),
+                    w => percent_of(f64::from(w), *rest),
+                }
+            }
+        };
+        Some(used < bound * UNDER_SLACK)
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct HasCapacityLimits(pub(crate) Box<[CapacityRule]>);
+
+#[cfg(feature = "in-process")]
+pub(crate) fn reads_running_window(filter: &dyn Filter) -> bool {
+    let limits = (filter as &dyn Any).downcast_ref::<HasCapacityLimits>();
+    let window = |r: &CapacityRule| matches!(r.target, CapacityTarget::RunningWindow { .. });
+    limits.is_some_and(|limits| limits.0.iter().any(window))
+}
+
+impl Filter for HasCapacityLimits {
+    fn name(&self) -> &'static str {
+        HasCapacity.name()
+    }
+    fn refuses_by_reports(&self) -> bool {
+        self.0.iter().any(|r| r.terms.in_flight != 0.0)
+    }
+    fn row_wise(&self) -> bool {
+        true
+    }
+    fn needs(&self) -> Needs {
+        let mut n = Needs::default();
+        for r in &self.0 {
+            n.loads |= r.loads || matches!(r.target, CapacityTarget::RunningWindow { .. });
+            n.prompt_size |= r.request_tokens != 0.0;
+            n.signal_cells |= r.reads_signals();
+        }
+        n
+    }
+    fn keep(&self, f: &RequestFacts<'_>, c: &Candidate, cx: &Constraints<'_>) -> bool {
+        cx.overload_lifted
+            || self
+                .0
+                .iter()
+                .all(|r| r.fits(r.asked(f), f, c) == Some(true))
+    }
+    fn retain(
+        &self,
+        facts: &RequestFacts<'_>,
+        rows: &[Candidate],
+        cx: &Constraints<'_>,
+        kept: &mut Vec<u32>,
+    ) {
+        if cx.overload_lifted {
+            return;
+        }
+        let mut asked = [0.0; MAX_ADMISSION_LOAD_LIMITS];
+        for (slot, r) in asked.iter_mut().zip(&self.0) {
+            *slot = r.asked(facts);
+        }
+        kept.retain(|&i| {
+            self.0.iter().enumerate().all(|(k, r)| {
+                let a = asked.get(k).copied().unwrap_or_else(|| r.asked(facts));
+                r.fits(a, facts, &rows[i as usize]) == Some(true)
+            })
+        });
     }
 }
 
@@ -637,6 +832,14 @@ impl RowTests {
 
     pub(crate) const fn with(self, other: Self) -> Self {
         Self(self.0 | other.0)
+    }
+
+    pub(crate) const fn has_healthy(self) -> bool {
+        self.0 & Self::HEALTHY != 0
+    }
+
+    pub(crate) const fn with_healthy(self) -> Self {
+        Self(self.0 | Self::HEALTHY)
     }
 
     pub(crate) const fn hard(self) -> Self {

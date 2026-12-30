@@ -26,7 +26,7 @@ use std::{
 };
 
 use crate::{
-    chat::{thinking_from_reasoning_effort, ChatCompletionRequest, ChatMessage},
+    chat::{thinking_from_reasoning_effort, ChatCompletionRequest, ChatMessage, ThinkingType},
     common::{invalid, Tool, ToolChoice},
     ext::{
         kimi::{KimiAssistantExt, KimiDeveloperExt, KimiSystemExt, KimiUserExt},
@@ -34,24 +34,163 @@ use crate::{
     },
 };
 
+#[derive(Clone, Copy, Debug)]
+enum EffortAlias {
+    OpenAi(crate::responses::ReasoningEffort),
+    Ultra,
+}
+
+impl EffortAlias {
+    fn restore(self, effort: &mut String) {
+        let original = match self {
+            Self::OpenAi(tier) => tier.as_str(),
+            Self::Ultra => "ultra",
+        };
+        original.clone_into(effort);
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum ThinkingBeforeProjection {
+    NoKwargs,
+    Missing,
+    Null,
+}
+
+/// Values a profile changed or resolved before dispatch.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ChatProfileRewrites {
+    flash_sampling: Option<(Option<f32>, Option<f32>, Option<i32>)>,
+    reasoning_effort: Option<EffortAlias>,
+    thinking_effort: Option<EffortAlias>,
+    adaptive: bool,
+    projected_thinking: Option<ThinkingBeforeProjection>,
+    tool_references: Option<bool>,
+}
+
+impl ChatProfileRewrites {
+    fn restore_sampling(
+        self,
+        req: &mut ChatCompletionRequest,
+        k3: bool,
+    ) -> Result<(), validator::ValidationError> {
+        let Some(sampling) = self.flash_sampling else {
+            return Ok(());
+        };
+        (req.temperature, req.top_p, req.top_k) = sampling;
+        if let Some(k) = req.top_k {
+            crate::sampling_params::validate_top_k_value(k)
+                .map_err(|e| crate::common::on_field(e, "top_k"))?;
+        }
+        // Ingress checked Flash's overrides, not these values. K3 applies its own stricter
+        // temperature and nucleus bounds below and keeps its vendor-specific error codes.
+        if !k3 {
+            if let Some(p) = req.top_p {
+                crate::sampling_params::validate_top_p_value(p)
+                    .map_err(|e| crate::common::on_field(e, "top_p"))?;
+            }
+            if let Some(t) = req
+                .temperature
+                .filter(|&t| !crate::chat::is_valid_temperature(t))
+            {
+                let code = if t < 0.0 {
+                    "decimal_below_min_value"
+                } else {
+                    "decimal_above_max_value"
+                };
+                return Err(crate::common::invalid_at(
+                    "temperature",
+                    code,
+                    "temperature must be between 0 and 2",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn restore_thinking(self, req: &mut ChatCompletionRequest) {
+        if let (Some(before), Some(kwargs)) =
+            (self.projected_thinking, &mut req.chat_template_kwargs)
+        {
+            match before {
+                ThinkingBeforeProjection::Null => {
+                    if let Some(value) = kwargs.get_mut("thinking") {
+                        *value = serde_json::Value::Null;
+                    }
+                }
+                ThinkingBeforeProjection::NoKwargs | ThinkingBeforeProjection::Missing => {
+                    kwargs.remove("thinking");
+                    if matches!(before, ThinkingBeforeProjection::NoKwargs) && kwargs.is_empty() {
+                        req.chat_template_kwargs = None;
+                    }
+                }
+            }
+        }
+        if let (Some(alias), Some(effort)) = (self.reasoning_effort, &mut req.reasoning_effort) {
+            alias.restore(effort);
+        }
+        if let Some(thinking) = &mut req.thinking {
+            if let (Some(alias), Some(effort)) = (self.thinking_effort, &mut thinking.effort) {
+                alias.restore(effort);
+            }
+            if self.adaptive {
+                thinking.r#type = Some(ThinkingType::Adaptive);
+            }
+        }
+    }
+}
+
+fn map_chat_efforts(req: &mut ChatCompletionRequest, level: fn(&str) -> Option<&'static str>) {
+    let rewrite = |effort: &mut String| {
+        let mapped = level(effort)?;
+        if mapped == effort {
+            return None;
+        }
+        let original = match effort.as_str() {
+            "ultra" => Some(EffortAlias::Ultra),
+            name => crate::responses::ReasoningEffort::parse(name).map(EffortAlias::OpenAi),
+        };
+        debug_assert!(original.is_some(), "unrecorded effort alias: {effort}");
+        mapped.clone_into(effort);
+        original
+    };
+    if let Some(original) = req.reasoning_effort.as_mut().and_then(rewrite) {
+        req.profile_rewrites
+            .get_or_insert_default()
+            .reasoning_effort
+            .get_or_insert(original);
+    }
+    if let Some(original) = req
+        .thinking
+        .as_mut()
+        .and_then(|t| t.effort.as_mut())
+        .and_then(rewrite)
+    {
+        req.profile_rewrites
+            .get_or_insert_default()
+            .thinking_effort
+            .get_or_insert(original);
+    }
+}
+
 /// What the configured model aliases record for a name. An alias is resolved
 /// into the request's model id before the response side reads it, so the
 /// served name has to select the profile its vendor-named alias does, or a
 /// request that entered under the vendor name loses the profile half-way; and
 /// a profile's reading of a version from the model name (Kimi K3, the Z.ai
-/// GLM-5.3 series) goes through the same record ([`served_under`]), so a
+/// GLM-5.3 and GLM-5.4 series) goes through the same record ([`served_under`]), so a
 /// request under an opaque alias of a versioned model is read as that model.
 enum Registered {
     /// A configured alias: the served model id it resolves to, that model's
-    /// profile, recorded so a request under the alias finds it in one step,
-    /// and whether the alias's own name names the vendor whose contract it
-    /// resolves to (such an alias is read as its own name, the way a request
-    /// naming it always was; an opaque alias, and one vendor's name for
-    /// another vendor's model, are read as the served model).
+    /// profile for a one-step lookup and whether to use the alias itself for
+    /// version checks. Between two K3-family names the target sets the version.
     Alias {
         served: Arc<str>,
         profile: ProviderProfile,
         own_contract: bool,
+        /// Contract this name carries as a served model from its own aliases.
+        contract: Option<ProviderProfile>,
+        contract_names: Vec<Arc<str>>,
     },
     /// A served model whose own name selects no vendor contract and which
     /// takes one from the vendor-named aliases it is served under: the
@@ -64,6 +203,23 @@ enum Registered {
         profile: ProviderProfile,
         vendor_names: Vec<Arc<str>>,
     },
+}
+
+impl Registered {
+    /// The contract the name takes as a model a worker serves under it.
+    fn served_contract(&self) -> Option<ProviderProfile> {
+        match self {
+            Self::Alias { contract, .. } => *contract,
+            Self::Contract { profile, .. } => Some(*profile),
+        }
+    }
+
+    fn served_contract_names(&self) -> &[Arc<str>] {
+        match self {
+            Self::Alias { contract_names, .. } => contract_names,
+            Self::Contract { vendor_names, .. } => vendor_names,
+        }
+    }
 }
 
 /// The registered names, recorded once at startup from the configured model
@@ -99,18 +255,45 @@ fn for_model_registered(
     registered.unwrap_or_else(|| ProviderProfile::from_model_segments(model))
 }
 
-/// Whether `model` is served under a name that satisfies `names`. A name
-/// the table does not know, and an alias whose own name names the vendor it
-/// resolves to, are read as they are: a request naming them is read the way
-/// it always was. Any other alias (an opaque name, or one vendor's name for
-/// another vendor's model) is read as the served model it resolves to, and
-/// an opaque served model as the vendor-named aliases it is served under,
-/// all of which have to agree. A profile reads a version from the model name through
-/// this, so a request under an opaque alias of a versioned model is read as
-/// that model, and a served model under one version's names as that version
-/// whichever of its names the request carries.
+/// Whether `model` is served under a name that satisfies `names`. An alias naming its
+/// vendor keeps its own name unless both names are in the K3 family. Otherwise use
+/// the target's name, or its vendor aliases for an opaque name where they agree.
 fn served_under(model: &str, names: impl Fn(&str) -> bool) -> bool {
     served_under_in(&REGISTRY, model, names)
+}
+
+fn with_contract_names<R>(
+    entries: &OnceLock<RwLock<HashMap<String, Registered>>>,
+    model: &str,
+    single: impl FnOnce(&str) -> R,
+    all_vendor: impl FnOnce(&[Arc<str>]) -> R,
+) -> R {
+    let Some(lock) = entries.get() else {
+        return single(model);
+    };
+    let registry = lock.read().unwrap_or_else(|e| e.into_inner());
+    match registry.get(model) {
+        None
+        | Some(Registered::Alias {
+            own_contract: true, ..
+        }) => single(model),
+        Some(Registered::Alias { served, .. }) => match registry.get(served.as_ref()) {
+            Some(Registered::Contract { vendor_names, .. }) => all_vendor(vendor_names),
+            _ => single(served),
+        },
+        Some(Registered::Contract { vendor_names, .. }) => all_vendor(vendor_names),
+    }
+}
+
+/// Evaluate `N` name predicates against the names that carry `model`'s contract under one
+/// registry read lock.
+fn served_under_each<const N: usize>(model: &str, predicates: [fn(&str) -> bool; N]) -> [bool; N] {
+    with_contract_names(
+        &REGISTRY,
+        model,
+        |name| predicates.map(|p| p(name)),
+        |vendor_names| predicates.map(|p| vendor_names.iter().all(|name| p(name))),
+    )
 }
 
 fn served_under_in(
@@ -118,22 +301,31 @@ fn served_under_in(
     model: &str,
     names: impl Fn(&str) -> bool,
 ) -> bool {
-    let Some(lock) = entries.get() else {
-        return names(model);
-    };
-    let registry = lock.read().unwrap_or_else(|e| e.into_inner());
-    let agree = |vendor_names: &[Arc<str>]| vendor_names.iter().all(|name| names(name));
-    match registry.get(model) {
-        None
-        | Some(Registered::Alias {
-            own_contract: true, ..
-        }) => names(model),
-        Some(Registered::Alias { served, .. }) => match registry.get(served.as_ref()) {
-            Some(Registered::Contract { vendor_names, .. }) => agree(vendor_names),
-            _ => names(served),
-        },
-        Some(Registered::Contract { vendor_names, .. }) => agree(vendor_names),
+    with_contract_names(
+        entries,
+        model,
+        |name| names(name),
+        |vendor_names| vendor_names.iter().all(|name| names(name)),
+    )
+}
+
+/// The live model's own registered names, never its outbound alias. They can decide a
+/// version only when all identify the same family; mixed names keep the request's reading.
+fn served_series(model: &str, family: fn(&str) -> bool, matches: fn(&str) -> bool) -> Option<bool> {
+    if family(model) {
+        return Some(matches(model));
     }
+    let registry = REGISTRY.get()?.read().unwrap_or_else(|e| e.into_inner());
+    let names = registry.get(model)?.served_contract_names();
+    if names.is_empty() || !names.iter().all(|name| family(name)) {
+        return None;
+    }
+    let first = matches(names.first()?);
+    names
+        .iter()
+        .skip(1)
+        .all(|name| matches(name) == first)
+        .then_some(first)
 }
 
 /// Provider dialect for a request, selected from the model id.
@@ -234,11 +426,190 @@ impl ProviderProfile {
         for_model_in(&REGISTRY, model)
     }
 
-    /// Whether a model id selects the GLM-5.3-Flash Chat Completions
-    /// tool-reference syntax. Opaque model names can inherit the Flash contract
+    /// With no alias, keep the requested profile. For a live alias, use the served model's
+    /// contract without following an outbound mapping on that name. A literal vendor alias
+    /// can supply the contract only when the served model has none of its own and ingress
+    /// recognized that same vendor.
+    pub fn for_resolved_model(requested: &str, canonical: Option<&str>) -> Self {
+        let Some(served) = canonical else {
+            return Self::for_model(requested);
+        };
+        let own = Self::for_served_model(served);
+        if own.is_vendor_contract() {
+            return own;
+        }
+        let literal = Self::from_model_segments(requested);
+        if literal.is_vendor_contract() && Self::for_model(requested) == literal {
+            literal
+        } else {
+            own
+        }
+    }
+
+    /// Map a Responses `reasoning.effort` for a converted Chat prompt under this profile. A value
+    /// that [`Self::validate_responses_reasoning_effort`] refuses comes back as sent.
+    pub fn responses_reasoning_effort<'a>(
+        self,
+        requested: &str,
+        canonical: Option<&str>,
+        effort: &'a str,
+    ) -> &'a str {
+        self.validate_responses_reasoning_effort(requested, canonical, effort)
+            .unwrap_or(effort)
+    }
+
+    /// The level a converted Chat prompt takes for a Responses `reasoning.effort`, or its refusal.
+    ///
+    /// GLM-5.3 and GLM-5.4 cannot switch thinking off and refuse `none`, as Chat does.
+    pub fn validate_responses_reasoning_effort<'a>(
+        self,
+        requested: &str,
+        canonical: Option<&str>,
+        effort: &'a str,
+    ) -> Result<&'a str, validator::ValidationError> {
+        if self == Self::Zai
+            && self.is_resolved_series(requested, canonical, zai::is_forced_thinking_name)
+        {
+            return zai::glm53_level(effort).ok_or_else(zai::invalid_responses_effort);
+        }
+        Ok(effort)
+    }
+
+    /// Recheck `tool_choice`. Live aliases recover original thinking inputs and non-Flash
+    /// sampling. DeepSeek projects thinking; Kimi and MiniMax default to streaming usage.
+    /// K3 checks sampling, `n`, thinking and strict tools. GLM checks thinking and fills
+    /// defaults; GLM-5.3/5.4 map efforts and Flash/GLM-5.4 apply `do_sample`, zero `top_p`,
+    /// and tool-reference rules. Stripped message extensions cannot be recovered.
+    pub fn prepare_resolved_chat(
+        self,
+        req: &mut ChatCompletionRequest,
+        requested: &str,
+        canonical: Option<&str>,
+    ) -> Result<(), validator::ValidationError> {
+        if let Some(tool_choice) = &req.tool_choice {
+            crate::chat::validate_tool_choice(req, self, tool_choice)?;
+        }
+        let flash =
+            self == Self::Zai && self.is_resolved_series(requested, canonical, zai::is_flash_name);
+        let k3 =
+            self == Self::Kimi && self.is_resolved_series(requested, canonical, kimi::is_k3_name);
+        let routed = canonical.is_some();
+        if let Some(original) = req.profile_rewrites.take() {
+            if !flash {
+                original.restore_sampling(req, k3)?;
+            }
+            if routed || k3 || self == Self::Zai {
+                original.restore_thinking(req);
+            }
+        }
+        if matches!(self, Self::Kimi | Self::Minimax) {
+            default_stream_usage(req);
+        }
+        match self {
+            Self::DeepSeek if routed => {
+                deepseek::normalize_thinking(req);
+                validate_deepseek_chat(req)
+            }
+            Self::Minimax if routed => validate_minimax_chat(req),
+            Self::Zai => {
+                let forced_thinking = flash
+                    || self.is_resolved_series(requested, canonical, zai::is_forced_thinking_name);
+                if (req.temperature.is_none() || req.top_p.is_none())
+                    && (forced_thinking
+                        || self.is_resolved_series(
+                            requested,
+                            canonical,
+                            zai::uses_sampling_defaults,
+                        ))
+                {
+                    zai::apply_sampling_defaults(req);
+                }
+                if flash {
+                    zai::apply_flash_sampling(req);
+                    zai::validate_flash_sampling(req)?;
+                }
+                zai::validate_thinking(req, forced_thinking)?;
+                if routed {
+                    zai::validate_tools_and_content(req)?;
+                }
+                if forced_thinking {
+                    zai::map_glm53_efforts(req);
+                }
+                zai::project_clear_thinking(req);
+                req.profile_rewrites.get_or_insert_default().tool_references = Some(flash);
+                Ok(())
+            }
+            Self::Kimi if k3 => {
+                kimi::apply_k3_defaults(req);
+                kimi::validate_k3(req, || {
+                    self.is_resolved_series(requested, canonical, kimi::is_k31_name)
+                })
+            }
+            _ => Ok(()),
+        }
+    }
+
+    fn is_resolved_series(
+        self,
+        requested: &str,
+        canonical: Option<&str>,
+        matches: fn(&str) -> bool,
+    ) -> bool {
+        // Only a live target can impose K3 rules on a K2 name or GLM-5.3 rules on a GLM-5.2
+        // name. A K3.1 alias cannot give K3 a fourth effort level, nor can an alias grant Flash.
+        let family = match self {
+            // A K2 directory cannot cancel a K3 checkpoint. On opaque targets only
+            // unanimous K3 names can decide the minor version.
+            Self::Kimi
+                if canonical.is_some_and(|id| kimi::is_k2_name(id) && !kimi::is_k3_name(id)) =>
+            {
+                return false
+            }
+            Self::Kimi => kimi::is_k3_name,
+            Self::Zai => zai::is_versioned_glm_name,
+            _ => return false,
+        };
+        let Some(served) = canonical else {
+            // A direct version wins only at dispatch: a route can refuse what ingress
+            // accepted but cannot undo an earlier refusal. Opaque ids retain alias inference.
+            return if family(requested) {
+                matches(requested)
+            } else {
+                served_under(requested, matches)
+            };
+        };
+        served_series(served, family, matches)
+            .unwrap_or_else(|| Self::from_model_segments(requested) == self && matches(requested))
+    }
+
+    fn for_served_model(model: &str) -> Self {
+        let Some(lock) = REGISTRY.get() else {
+            return Self::from_model_segments(model);
+        };
+        let contract = lock
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(model)
+            .and_then(Registered::served_contract);
+        contract.unwrap_or_else(|| Self::from_model_segments(model))
+    }
+
+    /// Whether a model id selects the GLM-5.3-Flash or GLM-5.4 Chat Completions
+    /// tool-reference syntax. Opaque model names can inherit the contract
     /// through the registered aliases.
     pub fn supports_chat_tool_references(self, model: &str) -> bool {
-        self == Self::Zai && zai::is_glm53_flash(model)
+        self == Self::Zai && zai::uses_flash_contract(model)
+    }
+
+    /// Whether a chat request allows Flash or GLM-5.4 tool references, honoring the
+    /// resolved decision from [`Self::prepare_resolved_chat`] before falling back to `req.model`.
+    pub fn supports_chat_tool_references_for(self, req: &ChatCompletionRequest) -> bool {
+        if self != Self::Zai {
+            return false;
+        }
+        req.profile_rewrites
+            .and_then(|rewrites| rewrites.tool_references)
+            .unwrap_or_else(|| self.supports_chat_tool_references(&req.model))
     }
 
     /// MiniMax-M3.1-Flash permits small text deltas at the start of a chat stream.
@@ -342,13 +713,10 @@ impl ProviderProfile {
     /// profile, a request naming such an alias is judged as the self-hosted
     /// model it reaches, not under the public API's rules.
     ///
-    /// The record also keeps which names carry a model's contract (the
-    /// vendor-named aliases of a served model whose own name selects none),
-    /// so a profile that reads a version from the model name reads an
-    /// opaque name as the vendor names behind it (`served_under`); an
-    /// alias named for the vendor it resolves to is read as its own name,
-    /// as it always was, and one vendor's name for another vendor's model
-    /// as that model.
+    /// Version checks read an opaque model through its vendor names and a cross-vendor
+    /// alias through its target. A same-vendor alias keeps its own name at ingress unless
+    /// both names are in the K3 family, in which case the target sets the version. A K2
+    /// alias does not become K3 until the self-hosted route confirms a live K3 target.
     pub fn register_model_aliases<'a>(aliases: impl IntoIterator<Item = (&'a str, &'a str)>) {
         Self::register_aliases_in(&REGISTRY, aliases);
     }
@@ -411,9 +779,20 @@ impl ProviderProfile {
                         vendor_names.push(Arc::from(*alias));
                     }
                 }
-                // An alias of an alias names no served model: it binds
-                // nothing.
-                Some(Registered::Alias { .. }) => {}
+                // The name is a configured alias too: keep its contract beside the alias.
+                Some(Registered::Alias {
+                    contract,
+                    contract_names,
+                    ..
+                }) => {
+                    let existing = *contract.get_or_insert(profile);
+                    if existing != profile {
+                        tracing::warn!(canonical, alias, kept = ?existing, ignored = ?profile,
+                            "model alias names a different vendor than an earlier alias of the same served model");
+                    } else if !contract_names.iter().any(|name| name.as_ref() == *alias) {
+                        contract_names.push(Arc::from(*alias));
+                    }
+                }
                 None => {
                     map.insert(
                         (*canonical).to_string(),
@@ -425,23 +804,36 @@ impl ProviderProfile {
                 }
             }
         }
-        // ... then every alias resolves to its served model's profile.
+        // ... then every alias resolves to its served model's profile, as
+        // `for_served_model` reads it: an alias of that name is not followed.
         for (alias, canonical) in aliases {
-            let profile = match map.get(*canonical) {
-                Some(Registered::Alias { profile, .. } | Registered::Contract { profile, .. }) => {
-                    *profile
-                }
-                None => Self::from_model_segments(canonical),
+            let profile = map
+                .get(*canonical)
+                .and_then(Registered::served_contract)
+                .unwrap_or_else(|| Self::from_model_segments(canonical));
+            let (contract, contract_names) = match map.remove(*alias) {
+                Some(Registered::Contract {
+                    profile,
+                    vendor_names,
+                }) => (Some(profile), vendor_names),
+                Some(Registered::Alias {
+                    contract,
+                    contract_names,
+                    ..
+                }) => (contract, contract_names),
+                None => (None, Vec::new()),
             };
-            // The alias's own name carries the contract only when it names
-            // the vendor the alias resolves to.
             let own = Self::from_model_segments(alias);
+            let use_target_version =
+                profile == Self::Kimi && kimi::is_k3_name(alias) && kimi::is_k3_name(canonical);
             map.insert(
                 (*alias).to_string(),
                 Registered::Alias {
                     served: Arc::from(*canonical),
                     profile,
-                    own_contract: own.is_vendor_contract() && own == profile,
+                    own_contract: own.is_vendor_contract() && own == profile && !use_target_version,
+                    contract,
+                    contract_names,
                 },
             );
         }
@@ -782,6 +1174,17 @@ fn drop_foreign_chat_extensions(
     }
 }
 
+/// MiniMax ends every stream with a usage chunk. Kimi's verifier (KVV `tests/prompt_tokens`)
+/// reads usage even when `stream_options` is absent. Both honor an explicit opt-out.
+fn default_stream_usage(req: &mut ChatCompletionRequest) {
+    if req.stream {
+        req.stream_options
+            .get_or_insert_default()
+            .include_usage
+            .get_or_insert(true);
+    }
+}
+
 #[inline(never)]
 fn normalize_kimi_chat(req: &mut ChatCompletionRequest) {
     let () = ALL_CHAT_EXTENSIONS_ARE_KIMI;
@@ -797,7 +1200,7 @@ fn normalize_deepseek_chat(req: &mut ChatCompletionRequest) {
 #[inline(never)]
 fn normalize_minimax_chat(req: &mut ChatCompletionRequest) {
     minimax::normalize_chat(req);
-    minimax::apply_defaults(req);
+    default_stream_usage(req);
     strip_foreign_chat_extensions(req, ProviderProfile::Minimax);
 }
 
@@ -1244,6 +1647,313 @@ mod tests {
     use super::*;
 
     #[test]
+    fn original_values_survive_normalization_but_are_not_wire_fields() {
+        let mut req: ChatCompletionRequest = serde_json::from_value(serde_json::json!({
+            "model": "preserve-input/glm-5.3-flash",
+            "messages": [{"role": "user", "content": "hi"}],
+            "temperature": 0.6, "top_p": 0.95, "do_sample": false,
+        }))
+        .expect("chat request");
+        ProviderProfile::Zai.normalize_chat(&mut req);
+        ProviderProfile::Zai.normalize_chat(&mut req);
+        let wire = serde_json::to_value(&req).expect("serialize chat");
+        assert!(wire.get("profile_rewrites").is_none());
+        assert_eq!(wire["top_p"], 1.0);
+        ProviderProfile::Kimi
+            .prepare_resolved_chat(
+                &mut req,
+                "preserve-input/glm-5.3-flash",
+                Some("preserve-input/kimi-k3"),
+            )
+            .expect("valid K3 sampling");
+        assert_eq!(
+            (req.temperature, req.top_p, req.top_k),
+            (Some(0.6), Some(0.95), None)
+        );
+        assert_eq!(
+            (req.n, req.frequency_penalty, req.presence_penalty),
+            (Some(1), Some(0.0), Some(0.0))
+        );
+        let mut supplied = wire;
+        supplied["profile_rewrites"] = serde_json::json!({"adaptive":true});
+        let parsed: ChatCompletionRequest = serde_json::from_value(supplied).expect("chat request");
+        assert!(parsed.profile_rewrites.is_none());
+    }
+
+    #[test]
+    fn a_flash_alias_does_not_replace_the_live_models_sampling_defaults() {
+        const ALIAS: &str = "restore-defaults/glm-5.3-flash";
+        for (target, expected) in [
+            ("restore-defaults/glm-5.2", (Some(1.0), Some(0.95))),
+            ("restore-defaults/glm-4.5", (None, None)),
+            ("restore-defaults/kimi-k2", (None, None)),
+        ] {
+            let mut req: ChatCompletionRequest = serde_json::from_value(serde_json::json!({
+                "model": ALIAS, "messages":[{"role":"user", "content":"hi"}], "do_sample":false
+            }))
+            .expect("chat");
+            ProviderProfile::Zai.normalize_chat(&mut req);
+            let profile = ProviderProfile::for_resolved_model(ALIAS, Some(target));
+            profile
+                .prepare_resolved_chat(&mut req, ALIAS, Some(target))
+                .expect("valid sampling");
+            assert_eq!((req.temperature, req.top_p), expected, "{target}");
+            assert_eq!(req.top_k, None);
+        }
+    }
+
+    #[test]
+    fn a_resolved_series_reads_thinking_before_deepseek_aliases_it() {
+        let model = "preserve-thinking/deepseek-v4-pro";
+        for (target, fields, code) in [
+            (
+                "kimi-k3",
+                serde_json::json!({"thinking":{"type":"adaptive"}}),
+                "thinking_type_not_supported",
+            ),
+            (
+                "kimi-k3",
+                serde_json::json!({"thinking":{"effort":"medium"}}),
+                "thinking_effort_invalid",
+            ),
+            (
+                "glm-5.3",
+                serde_json::json!({"reasoning_effort":"ultra"}),
+                "reasoning_effort_not_allowed",
+            ),
+        ] {
+            let mut body = fields;
+            body["model"] = serde_json::json!(model);
+            body["messages"] = serde_json::json!([{"role":"user", "content":"hi"}]);
+            let mut req: ChatCompletionRequest =
+                serde_json::from_value(body).expect("chat request");
+            ProviderProfile::DeepSeek.normalize_chat(&mut req);
+            let profile = ProviderProfile::for_resolved_model(model, Some(target));
+            let err = profile
+                .prepare_resolved_chat(&mut req, model, Some(target))
+                .expect_err("original input is invalid for the resolved series");
+            assert_eq!(err.code, code);
+        }
+    }
+
+    #[test]
+    fn prepare_resolved_chat_enforces_glm54_rules_under_live_aliases() {
+        use serde_json::json;
+        const ALIAS: &str = "opaque-live-alias";
+        const LOOP_CHECKPOINT: &str = "opaque-live-glm-loop-checkpoint";
+        const SHADOWED_PROD: &str = "shadowed-glm54-ref/prod";
+        ProviderProfile::register_model_aliases([
+            ("glm_loop-live-vendor-alias", LOOP_CHECKPOINT),
+            (SHADOWED_PROD, "shadowed-glm54-ref/glm-5.4"),
+        ]);
+        let zai = ProviderProfile::Zai;
+        let chat = |model: &str, mut fields: serde_json::Value| -> ChatCompletionRequest {
+            fields["model"] = json!(model);
+            fields["messages"] = json!([{"role": "user", "content": "hi"}]);
+            serde_json::from_value(fields).expect("chat request")
+        };
+
+        for target in [
+            "zai-org/GLM-5.4",
+            "zai-org/GLM-5.4-FP8",
+            "org/GLM_LOOP",
+            LOOP_CHECKPOINT,
+        ] {
+            assert_eq!(
+                ProviderProfile::for_resolved_model(ALIAS, Some(target)),
+                zai,
+                "{target}"
+            );
+
+            let ok_cases = [
+                (json!({}), (Some(1.0), Some(0.95), None)),
+                (
+                    json!({"do_sample": false, "temperature": 0.7, "top_p": 0.8}),
+                    (Some(0.0), Some(1.0), Some(1)),
+                ),
+            ];
+            for (fields, expected) in ok_cases {
+                let mut req = chat(ALIAS, fields);
+                zai.prepare_resolved_chat(&mut req, ALIAS, Some(target))
+                    .expect("valid GLM-5.4");
+                assert_eq!(
+                    (req.temperature, req.top_p, req.top_k),
+                    expected,
+                    "{target}"
+                );
+                assert!(zai.supports_chat_tool_references_for(&req), "{target}");
+            }
+
+            for (effort, mapped) in [
+                ("minimal", "low"),
+                ("medium", "high"),
+                ("xhigh", "max"),
+                ("low", "low"),
+                ("high", "high"),
+                ("max", "max"),
+            ] {
+                let mut req = chat(
+                    ALIAS,
+                    json!({
+                        "reasoning_effort": effort,
+                        "thinking": {"type": "enabled", "effort": effort}
+                    }),
+                );
+                zai.prepare_resolved_chat(&mut req, ALIAS, Some(target))
+                    .expect("valid GLM-5.4 effort");
+                assert_eq!(req.reasoning_effort.as_deref(), Some(mapped), "{target}");
+                assert_eq!(
+                    req.thinking.as_ref().and_then(|t| t.effort.as_deref()),
+                    Some(mapped),
+                    "{target}"
+                );
+                assert_eq!(
+                    zai.responses_reasoning_effort(target, None, effort),
+                    mapped,
+                    "{target}"
+                );
+                assert_eq!(
+                    zai.responses_reasoning_effort(ALIAS, Some(target), effort),
+                    mapped,
+                    "resolved {target}"
+                );
+                assert_eq!(
+                    zai.validate_responses_reasoning_effort(target, None, effort)
+                        .ok(),
+                    Some(mapped),
+                    "{target} {effort}"
+                );
+                assert_eq!(
+                    zai.validate_responses_reasoning_effort(ALIAS, Some(target), effort)
+                        .ok(),
+                    Some(mapped),
+                    "resolved {target} {effort}"
+                );
+            }
+
+            let direct_err = zai
+                .validate_responses_reasoning_effort(target, None, "none")
+                .expect_err("direct GLM-5.4 Responses effort none must fail");
+            assert_eq!(direct_err.code, "reasoning_effort_not_allowed", "{target}");
+            let resolved_err = zai
+                .validate_responses_reasoning_effort(ALIAS, Some(target), "none")
+                .expect_err("aliased GLM-5.4 Responses effort none must fail");
+            assert_eq!(
+                resolved_err.code, "reasoning_effort_not_allowed",
+                "resolved {target}"
+            );
+
+            let bad_cases = [
+                (
+                    json!({"thinking": {"type": "disabled"}}),
+                    "thinking_disabled_not_supported",
+                ),
+                (
+                    json!({"thinking": {"type": "adaptive"}}),
+                    "thinking_type_not_supported",
+                ),
+                (json!({"temperature": 1.2}), "temperature_out_of_range"),
+                (json!({"do_sample": "false"}), "invalid_flash_boolean"),
+                (
+                    json!({"reasoning_effort": "none"}),
+                    "reasoning_effort_not_allowed",
+                ),
+                (
+                    json!({"thinking": {"type": "enabled", "effort": "none"}}),
+                    "reasoning_effort_not_allowed",
+                ),
+            ];
+            for (fields, expected_code) in bad_cases {
+                let mut req = chat(ALIAS, fields);
+                let err = zai
+                    .prepare_resolved_chat(&mut req, ALIAS, Some(target))
+                    .expect_err("invalid");
+                assert_eq!(err.code, expected_code, "{target}");
+            }
+
+            let mut clear_req = chat(
+                ALIAS,
+                json!({"thinking": {"type": "enabled", "clear_thinking": false}}),
+            );
+            zai.prepare_resolved_chat(&mut clear_req, ALIAS, Some(target))
+                .expect("valid clear_thinking");
+            assert_eq!(
+                clear_req.chat_template_kwargs.as_ref().unwrap()["clear_thinking"],
+                json!(false),
+                "{target}"
+            );
+            let mut explicit_kwarg = chat(
+                ALIAS,
+                json!({
+                    "thinking": {"type": "enabled", "clear_thinking": true},
+                    "chat_template_kwargs": {"clear_thinking": false}
+                }),
+            );
+            zai.prepare_resolved_chat(&mut explicit_kwarg, ALIAS, Some(target))
+                .expect("explicit kwarg wins");
+            assert_eq!(
+                explicit_kwarg.chat_template_kwargs.as_ref().unwrap()["clear_thinking"],
+                json!(false),
+                "{target}"
+            );
+        }
+
+        for direct in ["zai-org/GLM-5.4", "org/GLM_LOOP"] {
+            let mut req = chat(direct, json!({"reasoning_effort": "medium"}));
+            zai.prepare_resolved_chat(&mut req, direct, None)
+                .expect("direct GLM-5.4");
+            assert_eq!(req.reasoning_effort.as_deref(), Some("high"), "{direct}");
+            assert_eq!((req.temperature, req.top_p), (Some(1.0), Some(0.95)));
+            assert!(zai.supports_chat_tool_references_for(&req), "{direct}");
+        }
+
+        let mut card_alias = chat("glm-5.4", json!({}));
+        zai.prepare_resolved_chat(&mut card_alias, "glm-5.4", Some("opaque-card-target"))
+            .expect("card alias");
+        card_alias.model = "opaque-card-target".to_string();
+        assert!(zai.supports_chat_tool_references_for(&card_alias));
+        let card_err = zai
+            .validate_responses_reasoning_effort("glm-5.4", Some("opaque-card-target"), "none")
+            .expect_err("GLM-5.4 card alias must reject Responses effort none");
+        assert_eq!(card_err.code, "reasoning_effort_not_allowed");
+
+        let mut shadowed = chat("glm-5.2", json!({}));
+        zai.prepare_resolved_chat(&mut shadowed, "glm-5.2", Some(SHADOWED_PROD))
+            .expect("shadowed glm-5.2");
+        shadowed.model = SHADOWED_PROD.to_string();
+        assert!(zai.supports_chat_tool_references(SHADOWED_PROD));
+        assert!(!zai.supports_chat_tool_references_for(&shadowed));
+        assert!(zai
+            .validate_responses_reasoning_effort("glm-5.2", Some(SHADOWED_PROD), "none")
+            .is_ok());
+        for model in ["zai-org/GLM-5.3", "zai-org/GLM-5.3-Flash"] {
+            let err = zai
+                .validate_responses_reasoning_effort(model, None, "none")
+                .expect_err("GLM-5.3 must reject Responses effort none");
+            assert_eq!(err.code, "reasoning_effort_not_allowed", "{model}");
+            assert_eq!(zai.responses_reasoning_effort(model, None, "none"), "none");
+        }
+
+        let mut req = chat("restore-defaults/glm-5.4", json!({"do_sample": false}));
+        zai.normalize_chat(&mut req);
+        assert_eq!(
+            (req.temperature, req.top_p, req.top_k),
+            (Some(0.0), Some(1.0), Some(1))
+        );
+        zai.prepare_resolved_chat(
+            &mut req,
+            "restore-defaults/glm-5.4",
+            Some("restore-defaults/glm-5.2"),
+        )
+        .expect("valid GLM-5.2 sampling");
+        assert_eq!(
+            (req.temperature, req.top_p, req.top_k),
+            (Some(1.0), Some(0.95), None)
+        );
+        assert!(!zai.supports_chat_tool_references_for(&req));
+    }
+
+    #[test]
     fn only_the_kimi_profile_exposes_message_declared_tools() {
         let request = |model: &str| -> ChatCompletionRequest {
             serde_json::from_value(serde_json::json!({
@@ -1428,6 +2138,468 @@ mod tests {
                 "{model}"
             );
         }
+    }
+
+    #[test]
+    fn a_served_model_that_is_also_an_alias_keeps_its_contract_in_either_order() {
+        // Names unique to this test: the alias table is process-wide.
+        for (vendor_name, served, failover, vendor_name_first) in [
+            (
+                "first-order/deepseek-v4-pro",
+                "served-registered-behind-its-vendor-name",
+                "failover-of-the-first-order",
+                true,
+            ),
+            (
+                "second-order/deepseek-v4-pro",
+                "served-registered-ahead-of-its-vendor-name",
+                "failover-of-the-second-order",
+                false,
+            ),
+        ] {
+            let (vendor_alias, own_alias) = ((vendor_name, served), (served, failover));
+            ProviderProfile::register_model_aliases(if vendor_name_first {
+                [vendor_alias, own_alias]
+            } else {
+                [own_alias, vendor_alias]
+            });
+            assert_eq!(
+                ProviderProfile::for_model(vendor_name),
+                ProviderProfile::DeepSeek,
+                "{vendor_name}"
+            );
+            // The served name keeps the contract beside its own alias, which
+            // a request that names it still follows.
+            assert_eq!(
+                ProviderProfile::for_served_model(served),
+                ProviderProfile::DeepSeek,
+                "{served}"
+            );
+            assert_eq!(
+                ProviderProfile::for_model(served),
+                ProviderProfile::Generic,
+                "{served}"
+            );
+        }
+        // The same across two calls, the served name's own alias recorded
+        // by the earlier one.
+        const SERVED: &str = "served-recorded-by-an-earlier-call";
+        const VENDOR_NAME: &str = "later-call/deepseek-v4-pro";
+        ProviderProfile::register_model_aliases([(SERVED, "failover-of-the-earlier-call")]);
+        ProviderProfile::register_model_aliases([(VENDOR_NAME, SERVED)]);
+        assert_eq!(
+            ProviderProfile::for_model(VENDOR_NAME),
+            ProviderProfile::DeepSeek
+        );
+        assert_eq!(
+            ProviderProfile::for_served_model(SERVED),
+            ProviderProfile::DeepSeek
+        );
+    }
+
+    /// The configuration's map hands a set of aliases over in an order that changes from start
+    /// to start: each name reads the same in every order.
+    #[test]
+    fn a_set_of_aliases_reads_the_same_in_every_order_it_is_recorded_in() {
+        use ProviderProfile::{DeepSeek, Generic, Minimax};
+        fn orders(of: usize) -> Vec<Vec<usize>> {
+            if of == 0 {
+                return vec![Vec::new()];
+            }
+            let shorter = orders(of - 1).into_iter();
+            shorter
+                .flat_map(|order| {
+                    (0..of).map(move |at| {
+                        let mut longer = order.clone();
+                        longer.insert(at, of - 1);
+                        longer
+                    })
+                })
+                .collect()
+        }
+        struct AliasSet<'a> {
+            aliases: &'a [(&'a str, &'a str)],
+            readings: &'a [(&'a str, ProviderProfile)],
+        }
+        let sets = [
+            AliasSet {
+                aliases: &[("fast", "prod"), ("prod", "MiniMax-M3")],
+                readings: &[("fast", Generic), ("prod", Minimax)],
+            },
+            AliasSet {
+                aliases: &[
+                    ("fast", "deepseek-v4-pro"),
+                    ("deepseek-v4-pro", "MiniMax-M3"),
+                ],
+                readings: &[("fast", DeepSeek), ("deepseek-v4-pro", Minimax)],
+            },
+            AliasSet {
+                aliases: &[
+                    ("vendor/MiniMax-M3", "prod"),
+                    ("prod", "backup"),
+                    ("fast", "prod"),
+                    ("faster", "fast"),
+                ],
+                readings: &[
+                    ("vendor/MiniMax-M3", Minimax),
+                    ("prod", Generic),
+                    ("fast", Minimax),
+                    ("faster", Generic),
+                ],
+            },
+        ];
+        let mut differ = Vec::new();
+        for (set, case) in sets.into_iter().enumerate() {
+            for (nth, order) in orders(case.aliases.len()).into_iter().enumerate() {
+                // A prefix unique to this order: the alias table is process-wide.
+                let name = |name: &str| format!("every-order-{set}-{nth}/{name}");
+                let recorded: Vec<(String, String)> = order
+                    .iter()
+                    .map(|&at| (name(case.aliases[at].0), name(case.aliases[at].1)))
+                    .collect();
+                ProviderProfile::register_model_aliases(
+                    recorded
+                        .iter()
+                        .map(|(alias, served)| (alias.as_str(), served.as_str())),
+                );
+                let read: Vec<_> = case
+                    .readings
+                    .iter()
+                    .map(|(alias, _)| (*alias, ProviderProfile::for_model(&name(alias))))
+                    .collect();
+                if read != *case.readings {
+                    differ.push(format!("set {set} in the order {order:?}: {read:?}"));
+                }
+            }
+        }
+        assert!(differ.is_empty(), "{differ:#?}");
+    }
+
+    #[test]
+    fn a_served_model_keeps_its_own_profile_beside_a_configured_alias_of_its_name() {
+        const SERVED: &str = "gpt-5.4-served-beside-an-alias-of-its-name";
+        const OPAQUE: &str = "/models/opaque-under-a-deepseek-name";
+        const VENDOR_NAME: &str = "served-rule/deepseek-v4-pro";
+        ProviderProfile::register_model_aliases([
+            (SERVED, "deepseek-v4-pro"),
+            (VENDOR_NAME, OPAQUE),
+        ]);
+        assert_eq!(
+            ProviderProfile::for_model(SERVED),
+            ProviderProfile::DeepSeek
+        );
+        assert_eq!(
+            ProviderProfile::for_served_model(SERVED),
+            ProviderProfile::OpenAi
+        );
+        assert_eq!(
+            ProviderProfile::for_served_model(OPAQUE),
+            ProviderProfile::DeepSeek
+        );
+        assert_eq!(
+            ProviderProfile::from_model_segments(SERVED),
+            ProviderProfile::OpenAi
+        );
+        assert_eq!(
+            ProviderProfile::from_model_segments(OPAQUE),
+            ProviderProfile::Generic
+        );
+        assert_eq!(
+            ProviderProfile::from_model_segments(VENDOR_NAME),
+            ProviderProfile::DeepSeek
+        );
+        assert_eq!(
+            ProviderProfile::for_served_model("/models/unregistered-checkpoint"),
+            ProviderProfile::Generic
+        );
+    }
+
+    #[test]
+    fn an_alias_binds_a_vendors_contract_and_no_other_profile() {
+        for (profile, binds) in [
+            (ProviderProfile::Kimi, true),
+            (ProviderProfile::Minimax, true),
+            (ProviderProfile::Zai, true),
+            (ProviderProfile::DeepSeek, true),
+            (ProviderProfile::OpenAi, false),
+            (ProviderProfile::Generic, false),
+        ] {
+            assert_eq!(profile.is_vendor_contract(), binds, "{profile:?}");
+        }
+    }
+
+    #[test]
+    fn an_alias_reads_as_a_configured_alias_of_the_same_names_does() {
+        use ProviderProfile::{DeepSeek, Generic, Kimi, OpenAi};
+        let aliases = [
+            ("alias-rule/fast", "deepseek-v4-pro", DeepSeek),
+            (
+                "gpt-4o-alias-rule",
+                "deepseek-ai/DeepSeek-V4.1-Flash",
+                DeepSeek,
+            ),
+            (
+                "glm-5.3-alias-rule",
+                "alias-rule/deepseek-v4-flash",
+                DeepSeek,
+            ),
+            (
+                "alias-rule/deepseek-v4-pro",
+                "/models/alias-rule-opaque",
+                DeepSeek,
+            ),
+            ("alias-rule/kimi-k3", "gpt-5.4-alias-rule", Kimi),
+            ("gpt-4o-alias-rule-two", "/models/alias-rule-local", Generic),
+            ("alias-rule/opaque", "gpt-5.4-alias-rule-two", OpenAi),
+        ];
+        let resolve = || {
+            aliases
+                .map(|(alias, served, _)| ProviderProfile::for_resolved_model(alias, Some(served)))
+        };
+        let resolved = resolve();
+        assert_eq!(resolved, aliases.map(|(.., profile)| profile));
+
+        ProviderProfile::register_model_aliases(aliases.map(|(alias, served, _)| (alias, served)));
+        let validated = aliases.map(|(alias, ..)| ProviderProfile::for_model(alias));
+        assert_eq!(resolved, validated);
+        assert_eq!(resolve(), validated);
+    }
+
+    #[test]
+    fn a_name_that_is_no_alias_reads_as_request_validation_reads_it() {
+        use ProviderProfile::{DeepSeek, OpenAi};
+        const SERVED: &str = "gpt-5.4-profile-rule-beside-an-alias";
+        ProviderProfile::register_model_aliases([(SERVED, "deepseek-v4-pro")]);
+        let names = [
+            SERVED,
+            "profile-rule/deepseek-v4-pro",
+            "gpt-5.4-profile-rule",
+        ];
+        let routed = names.map(|name| ProviderProfile::for_resolved_model(name, None));
+        assert_eq!(routed, [DeepSeek, DeepSeek, OpenAi]);
+        assert_eq!(routed, names.map(ProviderProfile::for_model));
+    }
+
+    #[test]
+    fn a_live_target_uses_its_own_contract_instead_of_an_outbound_alias() {
+        use ProviderProfile::{DeepSeek, Generic, Kimi, Minimax, OpenAi};
+        ProviderProfile::register_model_aliases([
+            ("route-rule/prod", "route-rule/MiniMax-M3"),
+            ("route-rule/fast", "route-rule/prod"),
+            ("route-rule-two/fast", "route-rule-two/prod"),
+            ("route-rule-two/prod", "route-rule-two/MiniMax-M3"),
+            ("route-rule/deepseek-v4-pro", "route-rule/MiniMax-M3"),
+            ("route-rule/shadowed", "route-rule/kimi-k3"),
+            ("route-rule/inactive-fast", "route-rule/MiniMax-M3"),
+            ("route-rule/inactive/kimi-k3", "route-rule/MiniMax-M3"),
+            ("route-rule/contract/deepseek-v4-pro", "route-rule/bound"),
+            ("route-rule/bound", "route-rule/MiniMax-M3"),
+        ]);
+        let rows = [
+            (
+                "route-rule/fast",
+                "route-rule/prod",
+                Generic,
+                Minimax,
+                Generic,
+            ),
+            (
+                "route-rule-two/fast",
+                "route-rule-two/prod",
+                Generic,
+                Minimax,
+                Generic,
+            ),
+            (
+                "route-rule/MiniMax-card",
+                "route-rule/deepseek-v4-pro",
+                Minimax,
+                Minimax,
+                DeepSeek,
+            ),
+            (
+                "route-rule/card",
+                "route-rule/deepseek-v4-pro",
+                Generic,
+                Minimax,
+                DeepSeek,
+            ),
+            (
+                "route-rule/kimi-card",
+                "route-rule/shadowed",
+                Kimi,
+                Kimi,
+                Kimi,
+            ),
+            (
+                "route-rule/card",
+                "route-rule/shadowed",
+                Generic,
+                Kimi,
+                Generic,
+            ),
+            (
+                "route-rule/inactive-fast",
+                "route-rule/gpt-4o",
+                Minimax,
+                OpenAi,
+                OpenAi,
+            ),
+            (
+                "route-rule/inactive/kimi-k3",
+                "route-rule/gpt-4o",
+                Minimax,
+                OpenAi,
+                OpenAi,
+            ),
+            (
+                "route-rule/card/kimi-k3",
+                "route-rule/prod",
+                Kimi,
+                Minimax,
+                Kimi,
+            ),
+            (
+                "route-rule/card/kimi-k3",
+                "route-rule/bound",
+                Kimi,
+                Minimax,
+                DeepSeek,
+            ),
+            (
+                "route-rule/card/kimi-k3",
+                "route-rule/deepseek-v4-pro",
+                Kimi,
+                Minimax,
+                DeepSeek,
+            ),
+        ];
+        let read = rows.map(|(alias, served, ..)| {
+            (
+                ProviderProfile::for_model(alias),
+                ProviderProfile::for_model(served),
+                ProviderProfile::for_resolved_model(alias, Some(served)),
+            )
+        });
+        assert_eq!(
+            read,
+            rows.map(|(.., alias, served, route)| (alias, served, route))
+        );
+    }
+
+    #[test]
+    fn responses_reasoning_effort_maps_glm53_levels_under_aliases() {
+        ProviderProfile::register_model_aliases([
+            ("resp-glm/prod", "resp-glm/MiniMax-M3"),
+            ("resp-glm/shadow-53", "zai-org/GLM-5.3"),
+            ("resp-glm-52a/fast", "resp-glm-52a/prod"),
+            ("resp-glm-52a/glm-5.2", "resp-glm-52a/prod"),
+            ("resp-glm-52a/prod", "resp-glm-52a/glm-5.3"),
+            ("resp-glm-52b/prod", "resp-glm-52b/glm-5.3"),
+            ("resp-glm-52b/glm-5.2", "resp-glm-52b/prod"),
+            ("resp-glm-52b/fast", "resp-glm-52b/prod"),
+            ("resp-glm-53/fast", "resp-glm-53/prod"),
+            ("resp-glm-53/glm-5.3", "resp-glm-53/prod"),
+            ("resp-glm-53/prod", "resp-glm-53/glm-5.2"),
+        ]);
+        for (profile, requested, canonical, effort, expected) in [
+            (
+                ProviderProfile::Zai,
+                "resp-glm/glm-5.3",
+                Some("resp-glm/prod"),
+                "minimal",
+                "low",
+            ),
+            (
+                ProviderProfile::Zai,
+                "resp-glm/glm-5.3",
+                Some("resp-glm/prod"),
+                "medium",
+                "high",
+            ),
+            (
+                ProviderProfile::Zai,
+                "resp-glm/glm-5.3",
+                Some("resp-glm/prod"),
+                "xhigh",
+                "max",
+            ),
+            (
+                ProviderProfile::Zai,
+                "resp-glm/fast",
+                Some("zai-org/GLM-5.3"),
+                "minimal",
+                "low",
+            ),
+            (
+                ProviderProfile::Zai,
+                "resp-glm/glm-4.5",
+                Some("resp-glm/shadow-53"),
+                "minimal",
+                "minimal",
+            ),
+            (
+                ProviderProfile::Zai,
+                "resp-glm-52a/fast",
+                Some("resp-glm-52a/prod"),
+                "minimal",
+                "minimal",
+            ),
+            (
+                ProviderProfile::Zai,
+                "resp-glm-52b/fast",
+                Some("resp-glm-52b/prod"),
+                "minimal",
+                "minimal",
+            ),
+            (
+                ProviderProfile::Zai,
+                "resp-glm-53/fast",
+                Some("resp-glm-53/prod"),
+                "minimal",
+                "low",
+            ),
+            (
+                ProviderProfile::Generic,
+                "resp-glm/prod",
+                None,
+                "minimal",
+                "minimal",
+            ),
+        ] {
+            assert_eq!(
+                profile.responses_reasoning_effort(requested, canonical, effort),
+                expected,
+                "{requested} -> {canonical:?} ({effort})"
+            );
+        }
+    }
+
+    #[test]
+    fn served_under_does_not_inherit_contract_names_from_an_aliased_target() {
+        use validator::Validate;
+        ProviderProfile::register_model_aliases([
+            ("chat-glm52/fast", "chat-glm52/prod"),
+            ("chat-glm52/glm-5.3", "chat-glm52/prod"),
+            ("chat-glm52/prod", "chat-glm52/backup"),
+            ("flash-leak/prod", "flash-leak/backup"),
+            ("flash-leak/glm-5.3-flash", "flash-leak/backup"),
+            ("flash-leak/backup", "flash-leak/spare"),
+            ("active-53/fast", "active-53/prod"),
+            ("active-53/glm-5.3", "active-53/prod"),
+            ("active-flash/fast", "active-flash/prod"),
+            ("active-flash/glm-5.3-flash", "active-flash/prod"),
+        ]);
+        let inactive_chat: ChatCompletionRequest = serde_json::from_value(serde_json::json!({
+            "model": "chat-glm52/fast",
+            "messages": [{"role": "user", "content": "hi"}],
+            "thinking": {"type": "disabled"}
+        }))
+        .expect("chat request");
+        assert!(inactive_chat.validate().is_ok());
+        assert!(!ProviderProfile::Zai.supports_chat_tool_references("flash-leak/prod"));
+        assert!(served_under("active-53/fast", zai::is_glm53_name));
+        assert!(ProviderProfile::Zai.supports_chat_tool_references("active-flash/fast"));
     }
 
     #[test]

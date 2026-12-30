@@ -45,6 +45,10 @@ pub async fn post_json(client: &Client, url: &str, body: &Value) -> Result<Strin
     answer_text("POST", url, with_json(client.post(url), body)).await
 }
 
+pub async fn post_empty(client: &Client, url: &str) -> Result<String> {
+    answer_text("POST", url, client.post(url)).await
+}
+
 pub async fn delete(client: &Client, url: &str) -> Result<String> {
     answer_text("DELETE", url, client.delete(url)).await
 }

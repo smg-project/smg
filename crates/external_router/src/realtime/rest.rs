@@ -135,8 +135,8 @@ pub async fn forward_realtime_rest(
 
 /// The upstream's answer for the client: a success as it came, status, body
 /// and content type; a refusal through [`upstream_body::answer_error`]
-/// (the body bounded, the provider's account identifiers removed, its words
-/// in the log at warn).
+/// (the body bounded, the provider's account identifiers removed, its type
+/// and code in the log at warn, its words at debug).
 pub async fn proxy_response(resp: reqwest::Response, model: &str) -> Response {
     let status = resp.status();
     if !status.is_success() {

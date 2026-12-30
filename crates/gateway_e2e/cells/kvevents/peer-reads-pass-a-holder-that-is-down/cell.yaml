@@ -1,0 +1,71 @@
+shows: A request names no peer whose health check fails, but the next deepest holder that is up. A holder that is up again is named again.
+
+gateway:
+  # A probe of each worker every second: by the gateway's defaults three
+  # that fail in a row turn a worker unhealthy, and two that pass turn it back.
+  args: [--health-check-interval-secs, "1"]
+
+workers:
+  - name: a
+    wire: grpc
+    args:
+      - --engine
+      - realistic
+      - --context-length
+      - "65536"
+      - --server-arg
+      - 'peer_prefix_identity=0a'
+      - --server-arg
+      - 'peer_prefix_endpoints=["a:7100"]'
+  - name: b
+    wire: grpc
+    args:
+      - --engine
+      - realistic
+      - --context-length
+      - "49152"
+      - --server-arg
+      - 'peer_prefix_identity=0a'
+      - --server-arg
+      - 'peer_prefix_endpoints=["b:7101"]'
+  - name: c
+    wire: grpc
+    args:
+      - --engine
+      - realistic
+      - --server-arg
+      - 'peer_prefix_identity=0a'
+      - --server-arg
+      - 'peer_prefix_endpoints=["c:7102"]'
+
+script:
+  # 8000 tokens are 500 whole blocks of 16, and 3000 are 187.
+  - send: { as: prime, headers: { x-pin: a }, prompt_tokens: 8000 }
+  - until:
+      metric: { name: smg_kv_event_blocks_total, labels: { worker: "${a}", op: stored }, min: 500 }
+  - send: { as: prime-less, prompt_tokens: 3000 }
+  - until:
+      metric: { name: smg_kv_event_blocks_total, labels: { worker: "${c}", op: stored }, min: 187 }
+  - mark: primed
+  - health: { worker: a, serving: false }
+  - until:
+      metric: { name: smg_worker_state, labels: { worker: "${a}", state: excluded, reason: not_ready }, is: 1 }
+  # Only `c` is left to name, for 2992 tokens.
+  - send: { as: read, headers: { x-pin: b }, prompt_tokens: 8000 }
+  - health: { worker: b, serving: false }
+  - health: { worker: a, serving: true }
+  - until:
+      metric: { name: smg_worker_state, labels: { worker: "${b}", state: excluded, reason: not_ready }, is: 1 }
+  - until:
+      metric: { name: smg_worker_state, labels: { worker: "${a}", state: available, reason: none }, is: 1 }
+  # `a` holds 313 blocks more than `c`, and `b` is down.
+  - send: { as: read-again, prompt_tokens: 8000 }
+
+expect:
+  - answers: { of: prime, status: 200, worker: { a: 1 } }
+  - answers: { of: prime-less, status: 200, worker: { c: 1 } }
+  - answers: { of: read, status: 200, worker: { b: 1 } }
+  - answers: { of: read-again, status: 200, worker: { c: 1 } }
+  - received: { a: 1, b: 1, c: 2 }
+  - metric: { name: smg_peer_prefix_sources_total, since: primed, rose: 2 }
+  - metric: { name: smg_peer_prefix_source_tokens_total, since: primed, rose: 8000 }

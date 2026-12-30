@@ -71,4 +71,5 @@ fn engine_connector_defaults_to_no_tls() {
     }
 
     assert!(!Plain.supports_tls());
+    assert!(!Plain.is_key_independent_connect_failure("no connection to 127.0.0.1:9000 within 10s"));
 }

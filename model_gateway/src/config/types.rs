@@ -8,7 +8,7 @@ use serde::{de, Deserialize, Deserializer, Serialize};
 pub use smg_data_connector::{
     HistoryBackend, MemoryConfig, OracleConfig, PostgresConfig, RedisConfig, SchemaConfig,
 };
-use smg_grand_central::document::PolicySpec;
+use smg_grand_central::document::{IndexKind, PolicySpec};
 use smg_service_discovery::Roles;
 pub use smg_service_discovery::{
     deserialize_discovery, ConsulDiscoveryConfig, DiscoveryConfig, FileDiscoveryConfig,
@@ -171,6 +171,9 @@ pub struct RouterConfig {
     /// connections until the client closes them.
     #[serde(default = "default_idle_connection_timeout_secs")]
     pub idle_connection_timeout_secs: u64,
+    /// HTTP/2 receive credit shared by all streams on a data connection. Omit for Hyper's default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub http2_connection_window_bytes: Option<u32>,
     /// Most client connections the data listener holds open at once, counted
     /// from accept to close (idle keep-alive connections, connections inside
     /// a TLS handshake and upgraded connections included). A connection
@@ -637,7 +640,7 @@ pub struct RouterConfig {
     /// the most stored responses and conversation items it keeps and how long
     /// it keeps a record; unset = the defaults (10,000 responses, 100,000
     /// items, one day). The Messages route's thread store, in memory under
-    /// every backend, keeps at most `max_responses` turns for the same
+    /// every backend but `none`, keeps at most `max_responses` turns for the same
     /// retention.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memory: Option<MemoryConfig>,
@@ -1305,6 +1308,45 @@ impl RoutingMode {
         }
     }
 
+    pub fn urls(&self) -> impl Iterator<Item = &str> {
+        let (first, second, third) = match self {
+            RoutingMode::Regular { worker_urls }
+            | RoutingMode::OpenAI { worker_urls }
+            | RoutingMode::Anthropic { worker_urls }
+            | RoutingMode::Gemini { worker_urls } => (&[][..], &[][..], worker_urls.as_slice()),
+            RoutingMode::PrefillDecode {
+                prefill_urls,
+                decode_urls,
+                ..
+            } => (&[][..], prefill_urls.as_slice(), decode_urls.as_slice()),
+            RoutingMode::EncodePrefillDecode {
+                encode_urls,
+                prefill_urls,
+                decode_urls,
+                ..
+            } => (
+                encode_urls.as_slice(),
+                prefill_urls.as_slice(),
+                decode_urls.as_slice(),
+            ),
+        };
+        first
+            .iter()
+            .chain(second)
+            .map(|(url, _)| url.as_str())
+            .chain(third.iter().map(String::as_str))
+    }
+
+    /// The first URL declaring gRPC or ZMQ, in `urls` order, picks the transport; HTTP otherwise.
+    pub fn connection_mode(&self) -> ConnectionMode {
+        self.urls()
+            .find_map(|url| match ConnectionMode::from_url(url) {
+                mode @ (Some(ConnectionMode::Zmq) | Some(ConnectionMode::Grpc)) => mode,
+                _ => None,
+            })
+            .unwrap_or(ConnectionMode::Http)
+    }
+
     /// Get the effective prefill policy for PD mode
     /// Falls back to the main policy if no specific prefill policy is set
     pub fn get_prefill_policy<'a>(&'a self, main_policy: &'a PolicyConfig) -> &'a PolicyConfig {
@@ -1491,6 +1533,17 @@ pub enum CacheIndexKind {
     Hash,
 }
 
+impl CacheIndexKind {
+    /// The `cache_ttl_secs` of a policy that states none.
+    pub fn default_ttl_secs(self) -> u64 {
+        let kind = match self {
+            Self::Tree => IndexKind::Tree,
+            Self::Hash => IndexKind::Hash,
+        };
+        u64::from(kind.default_ttl_seconds())
+    }
+}
+
 /// What `power_of_two` compares its candidates by.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, Default, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -1612,10 +1665,10 @@ pub enum PolicyConfig {
         /// placement map over `cache_boundaries` heads).
         #[serde(default)]
         cache_index: CacheIndexKind,
-        /// Seconds a cache-affinity placement stays routable; should
-        /// approximate serving-engine cache retention.
-        #[serde(default = "default_cache_ttl_secs")]
-        cache_ttl_secs: u64,
+        /// Seconds an unused placement, or a prompt prefix in the trees, stays
+        /// routable; `None` takes [`CacheIndexKind::default_ttl_secs`].
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cache_ttl_secs: Option<u64>,
         /// Boundary token positions for the hash index (copied from the
         /// shared `cache_boundaries` config).
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1758,10 +1811,6 @@ fn default_selection_temperature() -> f32 {
     0.0
 }
 
-fn default_cache_ttl_secs() -> u64 {
-    180
-}
-
 fn default_prefix_token_count() -> usize {
     256
 }
@@ -1885,7 +1934,7 @@ impl PolicyConfig {
             overlap_decay: default_overlap_decay(),
             selection_temperature: default_selection_temperature(),
             cache_index: CacheIndexKind::default(),
-            cache_ttl_secs: default_cache_ttl_secs(),
+            cache_ttl_secs: None,
             cache_boundaries: Vec::new(),
             selection_policy: None,
             selection_accounting_ttl_ms: 0,
@@ -2090,6 +2139,7 @@ impl Default for RouterConfig {
             stream_body_stall_timeout_secs: default_stream_body_stall_timeout_secs(),
             header_read_timeout_secs: default_header_read_timeout_secs(),
             idle_connection_timeout_secs: default_idle_connection_timeout_secs(),
+            http2_connection_window_bytes: None,
             max_connections: 0,
             enable_responses_websocket: false,
             admin_max_connections: 0,
@@ -2922,6 +2972,30 @@ mod tests {
         assert_eq!(with.idle_connection_timeout_secs, 0);
     }
 
+    /// Older configurations inherit the default. Both protocol limits are inclusive.
+    #[test]
+    fn http2_connection_window_defaults_and_bounds() {
+        let json = serde_json::to_value(RouterConfig::default()).unwrap();
+        assert!(json.get("http2_connection_window_bytes").is_none());
+        let config: RouterConfig = serde_json::from_value(json).unwrap();
+        assert_eq!(config.http2_connection_window_bytes, None);
+        for bytes in [65_535, 2_147_483_647] {
+            RouterConfig::builder()
+                .regular_mode(vec![])
+                .http2_connection_window_bytes(Some(bytes))
+                .build()
+                .unwrap();
+        }
+        for bytes in [65_534, 2_147_483_648] {
+            let err = RouterConfig::builder()
+                .regular_mode(vec![])
+                .http2_connection_window_bytes(Some(bytes))
+                .build()
+                .unwrap_err();
+            assert!(err.to_string().contains("http2_connection_window_bytes"));
+        }
+    }
+
     #[test]
     fn test_max_connections_serde_default_and_roundtrip() {
         let mut json: serde_json::Value = serde_json::to_value(RouterConfig::default()).unwrap();
@@ -3252,6 +3326,37 @@ mod tests {
     }
 
     #[test]
+    fn test_routing_mode_connection_mode() {
+        let http_regular = RoutingMode::Regular {
+            worker_urls: vec!["http://worker1:8000".to_string()],
+        };
+        assert_eq!(http_regular.connection_mode(), ConnectionMode::Http);
+
+        let grpc_then_zmq = RoutingMode::EncodePrefillDecode {
+            encode_urls: vec![("grpc://encode:50051".to_string(), None)],
+            prefill_urls: vec![("ipc:///tmp/prefill.ipc".to_string(), None)],
+            decode_urls: vec!["http://decode:8001".to_string()],
+            encode_policy: None,
+            prefill_policy: None,
+            decode_policy: None,
+        };
+        assert_eq!(grpc_then_zmq.connection_mode(), ConnectionMode::Grpc);
+
+        let zmq_pd = RoutingMode::PrefillDecode {
+            prefill_urls: vec![("http://prefill:8000".to_string(), None)],
+            decode_urls: vec!["tcp://127.0.0.1:5555".to_string()],
+            prefill_policy: None,
+            decode_policy: None,
+        };
+        assert_eq!(zmq_pd.connection_mode(), ConnectionMode::Zmq);
+
+        let provider_http = RoutingMode::OpenAI {
+            worker_urls: vec!["https://provider.example".to_string()],
+        };
+        assert_eq!(provider_http.connection_mode(), ConnectionMode::Http);
+    }
+
+    #[test]
     fn test_routing_mode_serialization() {
         let regular = RoutingMode::Regular {
             worker_urls: vec!["http://worker1".to_string()],
@@ -3468,7 +3573,9 @@ mod tests {
                 ..
             } => {
                 assert_eq!(cache_index, CacheIndexKind::Tree);
-                assert_eq!(cache_ttl_secs, 180);
+                assert_eq!(cache_ttl_secs, None);
+                assert_eq!(CacheIndexKind::Tree.default_ttl_secs(), 86_400);
+                assert_eq!(CacheIndexKind::Hash.default_ttl_secs(), 180);
                 assert!(cache_boundaries.is_empty());
             }
             _ => panic!("Expected CacheAware"),
@@ -3501,7 +3608,7 @@ mod tests {
                 ..
             } => {
                 assert_eq!(cache_index, CacheIndexKind::Hash);
-                assert_eq!(cache_ttl_secs, 90);
+                assert_eq!(cache_ttl_secs, Some(90));
                 assert_eq!(cache_boundaries, vec![2048, 8192]);
             }
             _ => panic!("Expected CacheAware"),

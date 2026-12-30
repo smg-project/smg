@@ -19,10 +19,11 @@ use crate::{
                 connector_mode_for_worker, is_moriio_worker, mooncake_decode_params,
                 mooncake_prefill_params, KvConnectorMode, NIXL_PREFILL_KV_PARAMS,
             },
-            pd_failure::{PdSide, SidePhase},
+            pd_failure::{deregistered_decode_response, PdSide, SidePhase},
             placement::{self, CountAtSend, Placed},
-            prefill_admission::PrefillLoadGuard,
+            prefill_load::PrefillLoadGuard,
             retry::mark_non_retryable,
+            snapshot::WorkerRegistry,
         },
         error,
         grpc::{
@@ -49,7 +50,9 @@ use crate::{
             utils::{
                 account_pd_side_failure, mark_error_reason,
                 stream_failure::UpstreamClass,
-                tonic_ext::{is_receive_bound_refusal, is_the_engines_own_report, TonicStatusExt},
+                tonic_ext::{
+                    is_receive_bound_refusal, is_the_engines_own_report, LogStatus, TonicStatusExt,
+                },
             },
         },
     },
@@ -635,6 +638,7 @@ pub(crate) async fn execute_sequential_pd(
     ledger: &AttemptLedger,
     behind: Option<DecodeBehindPrefill<'_>>,
     batch_dispatched_at: Option<Instant>,
+    worker_registry: &WorkerRegistry,
 ) -> Result<ExecutionResult, Response> {
     let runtime = workers
         .disaggregated_runtime_type()
@@ -729,6 +733,11 @@ pub(crate) async fn execute_sequential_pd(
         guards = Some(held);
     }
     sides.workers = workers;
+    if let Some(decode) = workers.decode_worker() {
+        if !worker_registry.is_current_handle(decode) {
+            return Err(deregistered_decode_response(decode.as_ref()));
+        }
+    }
     // Moved whole: a harvest taken apart where it stands stays in this future beside its parts.
     let PrefillHarvest {
         stream: prefill_stream,
@@ -926,15 +935,16 @@ pub(crate) async fn sequential_prefill_side(
                     &e,
                 );
                 account_pd_side_failure(metrics_labels::WORKER_PREFILL, &e);
+                debug!(function = "execute_sequential_pd", error = %e, "Worker failure text");
                 if let Some(response) = e.constraint_refusal_response() {
                     warn!(
                         function = "execute_sequential_pd",
-                        error = %e,
+                        error = %LogStatus(&e),
                         "Prefill stream: the worker refused the request's constraint"
                     );
                     return Err(response);
                 }
-                error!(function = "execute_sequential_pd", error = %e, "Prefill stream error");
+                error!(function = "execute_sequential_pd", error = %LogStatus(&e), "Prefill stream error");
                 let mut response =
                     PdSide::Prefill.answer(SidePhase::Stream, e.http_status(), e.message());
                 // An answer above the receive bound is as large from any
@@ -2323,3 +2333,7 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "../../../tests/unit/routers/grpc/sequential_pd/deregistered_decode.rs"]
+mod deregistered_decode;

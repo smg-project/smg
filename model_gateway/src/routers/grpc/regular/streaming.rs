@@ -35,11 +35,13 @@ use super::{
     symphony::{engine_finish, finished, reasoning_text_tokens, telemetry::Who, Delta, Reader},
 };
 use crate::{
-    observability::metrics::{metrics_labels, LocalStopAbort, Metrics, StreamingMetricsParams},
-    policies::selection_tag::PickClass,
+    observability::{
+        metrics::{metrics_labels, LocalStopAbort, Metrics, StreamingMetricsParams},
+        selection_tag::PickClass,
+    },
     rate_limit::SharedReservationHandle,
     routers::{
-        common::{prefill_admission::PrefillLoadGuard, sse::SseSender, sse_rechunk},
+        common::{prefill_load::PrefillLoadGuard, sse::SseSender, sse_rechunk},
         grpc::{
             common::{
                 response_collection::{drain_prefill, StreamedAnswer},
@@ -3387,6 +3389,10 @@ impl<'a> ChatStream<'a> {
             .count() as u32
     }
 
+    fn closed_every_choice(&self) -> bool {
+        self.closed_choices() >= self.spec.expected_choices
+    }
+
     fn counts(&self) -> TokenCounts {
         let choices = &self.choices;
         TokenCounts {
@@ -3411,7 +3417,12 @@ impl<'a> ChatStream<'a> {
         }
     }
 
+    /// Final aggregate usage for the stream. Returns `None` when the stream ended before every
+    /// expected choice closed, matching `settle_and_record`.
     fn final_usage(&self) -> Option<Usage> {
+        if !self.closed_every_choice() {
+            return None;
+        }
         self.shape.reports_usage.then(|| {
             chat_usage(
                 self.counts().usage(),
@@ -3432,7 +3443,6 @@ impl<'a> ChatStream<'a> {
         final_usage: Option<&Usage>,
         usage: Option<&Usage>,
     ) -> Result<(), utils::StreamFailure> {
-        let complete_usage = self.closed_choices() >= self.spec.expected_choices;
         let finished = self
             .choices
             .iter()
@@ -3457,12 +3467,9 @@ impl<'a> ChatStream<'a> {
 
             let matched_stop_value = choice.matched_stop.clone();
 
-            let finish_usage =
-                if complete_usage && self.shape.final_usage_on.carries(position, finished) {
-                    final_usage
-                } else {
-                    usage
-                };
+            let finish_usage = final_usage
+                .filter(|_| self.shape.final_usage_on.carries(position, finished))
+                .or(usage);
             let finish_choice = ChatStreamChoice {
                 finish_reason: Some(final_finish_reason),
                 matched_stop: matched_stop_value,
@@ -3503,11 +3510,10 @@ impl<'a> ChatStream<'a> {
         if let Some(handle) = reservation {
             // A clean EOF that didn't close every expected choice has only partial usage; keep the
             // reserved amount as final instead.
-            let expected_choices = self.spec.expected_choices;
-            if self.closed_choices() < expected_choices {
-                handle.close_reserved_only().await;
-            } else {
+            if self.closed_every_choice() {
                 handle.settle_success(counts.settlement()).await;
+            } else {
+                handle.close_reserved_only().await;
             }
         }
         if client_left {

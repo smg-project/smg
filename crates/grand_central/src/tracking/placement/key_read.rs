@@ -1,5 +1,5 @@
 use crate::{
-    document::KeySource,
+    document::SessionSource,
     engine::{decision::Decision, SessionVerdict},
 };
 
@@ -17,10 +17,10 @@ impl KeyRead {
     pub const REQUEST_ID: Self = Self(2);
 
     #[must_use]
-    pub(crate) const fn of(source: KeySource<'_>) -> Self {
+    pub(crate) const fn of(source: SessionSource) -> Self {
         match source {
-            KeySource::Header(_) => Self::HEADER,
-            KeySource::Rid => Self::REQUEST_ID,
+            SessionSource::Header(_) => Self::HEADER,
+            SessionSource::Rid => Self::REQUEST_ID,
         }
     }
 }

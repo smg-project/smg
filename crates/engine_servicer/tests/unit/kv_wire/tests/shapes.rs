@@ -1127,12 +1127,9 @@ fn apply_stored(indexer: &mut ReferenceIndexer, worker: u32, stored: &KvBlocksSt
         })
         .collect();
     let parent = stored.parent_block_hash.map(SequenceHash::from);
-    if let Err(ApplyError::WorkerNotTracked | ApplyError::ParentBlockNotFound) =
-        indexer.apply_stored(worker, &converted, parent)
-    {
-        indexer
-            .apply_stored(worker, &converted, None)
-            .expect("a parentless store applies");
+    match indexer.apply_stored(worker, &converted, parent) {
+        Ok(()) | Err(ApplyError::WorkerNotTracked | ApplyError::ParentBlockNotFound) => {}
+        Err(err) => panic!("unexpected reference index error: {err}"),
     }
 }
 

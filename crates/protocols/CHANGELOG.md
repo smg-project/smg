@@ -6,6 +6,21 @@ All notable changes to `openai-protocol` are recorded here, newest first.
 
 ### Changed
 
+- Chat requests for a Kimi K3.1 model such as `moonshotai/Kimi-K3.1-Pro` now accept
+  `thinking.effort: "medium"` on every route. Kimi K3 still takes `low`, `high` or `max`.
+  Between two configured K3-family names the target determines the version. A K2 name
+  configured for K3 still gets K2 validation at ingress. On gRPC and the regular and
+  prefill/decode HTTP routers, a live K3 checkpoint behind that name applies K3 defaults
+  and checks; an inactive mapping does not. An opaque checkpoint can still take its
+  version from its card alias. A direct version wins at dispatch only: if ingress already
+  refused `medium` for a K3.1 name mapped to K3, the route cannot undo that decision.
+  A normalized LoRA adapter uses the live base's contract, not its inactive mapping.
+- Buffered Chat on both self-hosted HTTP routers now checks aliases against the same live
+  target as gRPC before dispatch, including forced tool choices and GLM-5.3 and Kimi K3
+  sampling and thinking. Both HTTP routes map the effort aliases `minimal`, `medium`,
+  `xhigh` and `ultra` to `low`, `high`, `high` and `max` for a live DeepSeek target,
+  not for another worker whose id is also configured as an alias of DeepSeek. External
+  routing and raw request streaming are unchanged.
 - A GLM-5.3-Flash chat request's `max_tokens` or `max_completion_tokens` above 131,072 is no
   longer refused under `max_tokens_out_of_range`: 131,072 is z.ai's hosted API maximum, a limit
   of that service rather than of the model, whose window is 1,048,576 tokens. A self-hosted
@@ -46,6 +61,40 @@ All notable changes to `openai-protocol` are recorded here, newest first.
 
 ### Added
 
+- Z.AI profile support for GLM-5.4 (`glm-5.4` / `glm_loop`), matching GLM-5.3-Flash sampling
+  defaults, `temperature` in `[0, 1]`, `do_sample` boolean validation, `tool_reference` content
+  parts, forced thinking (refusing `thinking.type: disabled`), and three-tier effort mapping
+  (`minimal`/`medium`/`xhigh` -> `low`/`high`/`max`, refusing `none`) across Chat and gRPC
+  Responses. Adds `ProviderProfile::supports_chat_tool_references_for`, which honors the resolved
+  Flash / GLM-5.4 decision recorded by `prepare_resolved_chat` across worker-card aliases before
+  falling back to `supports_chat_tool_references`, and
+  `ProviderProfile::validate_responses_reasoning_effort` for gRPC Responses effort validation.
+  It returns the level the model takes, or refuses `none`, for GLM-5.3 too: the model cannot
+  switch thinking off, and its template read the value as its deepest level.
+- `ProviderProfile::for_resolved_model`, `ProviderProfile::responses_reasoning_effort`,
+  `ProviderProfile::prepare_resolved_chat`, and (under `axum`)
+  `validated::validation_error_response`. The first selects the profile a route applies given a
+  requested model name and its one alias resolution, keeping the vendor-contract binding rule
+  beside `ProviderProfile::register_model_aliases`. The second maps a Responses
+  `reasoning.effort` for a converted Chat prompt under the resolved model (GLM-5.3 levels). The
+  third rechecks `tool_choice` before Chat dispatch. GLM-5.3 fills sampling defaults, checks
+  thinking and maps efforts. Flash also applies `do_sample` and zero `top_p` overrides and checks
+  effective sampling. Kimi K3 fills defaults and checks sampling, `n`, thinking and strict tools
+  against the original inputs, including the temperature bounds before rounding tolerance.
+  A live GLM-5.3 target maps efforts in Chat and gRPC Responses even under `glm-prod` or
+  `glm-5.2`. Chat refuses disabled thinking and `none` on that target. Non-Flash targets
+  restore sampling values replaced by Flash and check them before dispatch; in particular,
+  `top_p: 0` is not a valid non-Flash sampling value. K3 rules also apply when an opaque
+  target's registered vendor names all identify K3. DeepSeek uses the same thinking toggle
+  precedence on a card alias as on the model itself. Live aliases of any provider recover
+  thinking inputs replaced at ingress, including an effort mapped by a different vendor.
+  The resolved target checks these values, including after LoRA base selection. GLM-4.6,
+  GLM-4.7 and GLM-5.x apply their documented sampling defaults. Kimi and MiniMax streams
+  include usage unless the client opts out.
+  The fourth formats a validation error as `ValidatedJson` does.
+- `ChatCompletionRequest.profile_rewrites` keeps values changed at ingress so a worker card
+  resolving to a different contract does not validate the rewritten values as client input.
+  This field is not on the wire. Full Rust struct literals must set `profile_rewrites: None`.
 - Set `GenerateRequest.return_prompt_token_ids` to `true` to receive the full prompt sent to
   the worker in `GenerateResponse.prompt_token_ids` on each collected answer. The flag defaults
   to `false` and is serialized only when true. The response omits the ids unless requested.
@@ -75,7 +124,8 @@ All notable changes to `openai-protocol` are recorded here, newest first.
   kind), 32 markers a request at most, each made from a digest of the part's reference that reads
   1,024 bytes at most. `CreateMessageRequest` and `CountMessageTokensRequest` state the same for
   images, documents, container uploads, images and documents nested in tool and MCP tool results,
-  and web-fetch result documents. The gateway's HTTP routes key chat and Messages requests on it.
+  and web-fetch result documents. `DecisionsRequest` states the same for `input_image` parts. The
+  gateway's HTTP routes key chat, Messages and Decisions requests on it.
 - `into_chat_tools` and the by-value `From<CustomTool> for Tool` and `From<InputSchema> for Value`:
   a caller that owns a Messages request's tools converts them into chat tools without copying the
   schemas (the properties and the additional fields move in); the by-reference forms stay for a
@@ -222,6 +272,14 @@ All notable changes to `openai-protocol` are recorded here, newest first.
 
 ### Fixed
 
+- A served model whose name is also a configured alias keeps the contract its vendor-named
+  aliases give it, and such an alias selects that contract, whatever order the aliases are
+  recorded in. With `deepseek-v4-pro=prod` and `prod=backup` configured, `deepseek-v4-pro`
+  selected the DeepSeek profile or the default one by the order of the two.
+- An alias of a name that is a configured alias itself reads that name as a served model,
+  whatever order the aliases are recorded in: the worker registry resolves an alias one step.
+  With `fast=prod` and `prod=MiniMax-M3` configured, `fast` selected the MiniMax profile or the
+  default one by the order of the two. It selects the default one.
 - A function declared as a member of a Responses namespace is held to the two rules a top-level
   function is held to. `parameters` that are not a JSON object are refused (`400`, `error.code`
   `invalid_type`, `Invalid type for 'tools[0].tools[1].parameters': expected an object, but got a

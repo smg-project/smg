@@ -1,10 +1,14 @@
 [package]
 name = "engine-servicer"
-version = "3.0.0"
+version = "4.0.0"
 edition = "2021"
 description = "Rust gRPC servicers for inference engines: the engine's own proto, served over the same-host ZMQ wire"
 license = "Apache-2.0"
 repository = "https://github.com/smg-project/smg"
+
+[features]
+default = []
+test-util = ["smg-grpc-client/test-util"]
 
 [dependencies]
 engine-zmq-adapter.workspace = true
@@ -12,6 +16,9 @@ engine-zmq-client.workspace = true
 smg-grpc-client.workspace = true
 llm-tokenizer.workspace = true
 openai-protocol.workspace = true
+opentelemetry = { version = "0.32", default-features = false, features = ["trace"] }
+opentelemetry_sdk = { version = "0.32", default-features = false, features = ["trace"] }
+opentelemetry-otlp = { version = "0.32", default-features = false, features = ["trace", "grpc-tonic", "http-proto", "reqwest-blocking-client"] }
 # The `/metrics` endpoint: the gateway's recorder and exposition, on this
 # crate's own recorder instance.
 metrics = "0.24.6"
@@ -49,10 +56,12 @@ zip = "9.0"
 zeromq.workspace = true
 
 [dev-dependencies]
+base64 = "0.23"
 engine-zmq-client = { workspace = true, features = ["mock-engine"] }
 criterion = { version = "0.8", features = ["html_reports"] }
 # The normalized KV-event streams' round trip into the gateway's reference index.
 kv-index.workspace = true
+opentelemetry_sdk = { version = "0.32", default-features = false, features = ["testing"] }
 # The engines' KV-event wire shapes, built in code for the normalizer tests.
 rmpv.workspace = true
 portpicker = "0.1"
@@ -71,6 +80,14 @@ harness = false
 [[bench]]
 name = "engine_hash"
 harness = false
+
+[[bench]]
+name = "kv_event_stream"
+harness = false
+
+[[test]]
+name = "in_process_servicer"
+required-features = ["test-util"]
 
 [lints]
 workspace = true

@@ -89,12 +89,13 @@ const PREFILL: (Side, u64) = (Side::Prefill, 9);
 const DECODE: (Side, u64) = (Side::Decode, 10);
 
 fn held_pairs(link: &Link, count: u64) {
+    let mut retired = Marks::default();
     let mut state = link.shared.state();
     for lease in 1..=count {
         let request = Id::of(&lease.to_be_bytes());
         let (lease, own, decode) =
             Held::of(&pair(lease, &[70], &[80], true), &request).expect("a pair's sides");
-        state.enter(lease, own, decode);
+        state.enter(lease, own, decode, &mut retired);
     }
 }
 
@@ -278,6 +279,7 @@ fn a_decode_never_dispatched_stays_while_its_prefill_is_listed() {
             .collect::<Vec<_>>()
     };
     {
+        let mut retired = Marks::default();
         let mut state = link.shared.state();
         for lease in 1..=3 {
             state.decodes.get_mut(&lease).expect("the decode").side.made = lapsed;
@@ -286,7 +288,7 @@ fn a_decode_never_dispatched_stays_while_its_prefill_is_listed() {
             state.leases.get_mut(&lease).expect("the prefill").sent = Some(0);
         }
         state.leases.get_mut(&2).expect("the prefill").made = lapsed;
-        state.left(Some((3, Side::Prefill)));
+        state.left(Some((3, Side::Prefill)), &mut retired);
     }
     let stays = [(1, Side::Prefill), (1, Side::Decode)];
     assert_eq!(sides(&link), [&stays[..], &[(3, Side::Decode)]].concat());

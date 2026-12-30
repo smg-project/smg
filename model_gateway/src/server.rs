@@ -17,6 +17,7 @@ use axum::{
     routing::{delete, get, post, Route},
     Json, Router,
 };
+use hyper_util::server::conn::auto::Builder as AutoHttpBuilder;
 use llm_tokenizer::TokenizerRegistry;
 use metrics_exporter_prometheus::PrometheusHandle;
 use openai_protocol::{
@@ -775,19 +776,70 @@ async fn flush_cache(State(state): State<Arc<AppState>>, _req: Request) -> Respo
         WorkerManager::flush_cache_all_with_keys(&state.context.worker_registry).await;
     let cleanup = (!flushed.is_empty()).then(|| {
         let policies = Arc::clone(&state.context.policy_registry);
-        tokio::task::spawn_blocking(move || policies.clear_cache_for_workers(&flushed))
+        let urls = flushed.clone();
+        tokio::task::spawn_blocking(move || policies.clear_cache_for_workers(&urls))
     });
-    finish_flush_cache(result, cleanup).await
+    finish_flush_cache(Some(&state), result, &flushed, cleanup).await
+}
+
+async fn flush_controller_cache(state: &AppState, flushed: &[String]) -> Result<bool, String> {
+    use prost::encoding::string::encoded_len;
+    use smg_grand_central::service::{client as gc_client, proto::FlushWorkerCacheRequest};
+    let Some(under) = state.context.policy_registry.controller() else {
+        if state.context.router_config.grand_central_address.is_some() {
+            return Err("remote Grand Central controller link is unavailable".to_owned());
+        }
+        return Ok(false);
+    };
+    let mut i = 0;
+    while i < flushed.len() {
+        let (start, mut bytes) = (i, 0usize);
+        while i < flushed.len() && i - start < gc_client::MAX_FLUSH_WORKERS {
+            let n = encoded_len(1, &flushed[i]);
+            if i > start && bytes.saturating_add(n) > 2 * 1024 * 1024 {
+                break;
+            }
+            bytes = bytes.saturating_add(n);
+            i += 1;
+        }
+        let mut req = FlushWorkerCacheRequest::default();
+        req.worker_urls = flushed[start..i].to_vec();
+        let res = under.link.flush_worker_cache(req, gc_client::ANSWER_WAIT);
+        match res.await {
+            Ok(_) => {}
+            Err(gc_client::Error::Status(s)) if s.code() == tonic::Code::Unimplemented => {
+                warn!(status = %s, "Remote Grand Central controller does not implement FlushWorkerCache; controller prefix caches may remain stale");
+                return Ok(true);
+            }
+            Err(e) => return Err(format!("controller cache flush failed: {e}")),
+        }
+    }
+    Ok(false)
 }
 
 async fn finish_flush_cache(
+    state: Option<&AppState>,
     result: smg_worker::worker::FlushCacheResult,
+    flushed: &[String],
     cleanup: Option<tokio::task::JoinHandle<()>>,
 ) -> Response {
-    if let Some(handle) = cleanup {
-        if let Err(error) = handle.await {
+    let controller = match state.filter(|_| !flushed.is_empty()) {
+        Some(s) => flush_controller_cache(s, flushed).await,
+        None => Ok(false),
+    };
+    let local = match cleanup {
+        Some(h) => h.await.err().map(|e| e.to_string()),
+        None => None,
+    };
+    let unsupported = matches!(controller, Ok(true));
+    let err = match (local, controller.err()) {
+        (Some(l), Some(r)) => Some(format!("{l}; {r}")),
+        (l, r) => l.or(r),
+    };
+    if err.is_some() || unsupported {
+        if let Some(error) = err {
             error!(%error, "Failed to clear policy caches after flush_cache");
-            let body = serde_json::json!({
+            let mut body = serde_json::json!({
                 "status": "error",
                 "message": format!("{}; gateway cache cleanup failed: {error}", result.message),
                 "cache_cleanup_error": error.to_string(),
@@ -803,8 +855,17 @@ async fn finish_flush_cache(
                     .map(|(worker, err)| serde_json::json!({"worker": worker, "error": err}))
                     .collect::<Vec<_>>(),
             });
+            if unsupported {
+                body["controller_cache"] = "unsupported".into();
+            }
             return (StatusCode::INTERNAL_SERVER_ERROR, Json(body)).into_response();
         }
+        let (parts, body) = result.into_response().into_parts();
+        let raw = axum::body::to_bytes(body, usize::MAX).await;
+        let mut json = serde_json::from_slice::<serde_json::Value>(&raw.unwrap_or_default())
+            .unwrap_or_default();
+        json["controller_cache"] = "unsupported".into();
+        return (parts.status, Json(json)).into_response();
     }
     result.into_response()
 }
@@ -814,7 +875,7 @@ pub async fn finish_flush_cache_for_test(
     result: smg_worker::worker::FlushCacheResult,
     cleanup: Option<tokio::task::JoinHandle<()>>,
 ) -> Response {
-    finish_flush_cache(result, cleanup).await
+    finish_flush_cache(None, result, &[], cleanup).await
 }
 
 async fn start_profile(
@@ -1235,7 +1296,7 @@ where
     }
 }
 
-type Serving = Pin<Box<dyn Future<Output = std::io::Result<()>> + Send>>;
+pub(crate) type Serving = Pin<Box<dyn Future<Output = std::io::Result<()>> + Send>>;
 
 /// The routers of one start: the data plane's and, with an admin listener, the control plane's.
 pub struct GatewayApps {
@@ -1511,19 +1572,19 @@ pub fn build_apps(
 
     // No WASM middleware: its OnRequest phase buffers the whole body up to `max_body_size` (10MB
     // default), and audio uploads exceed that.
+    let upload_body =
+        middleware::RequestBodyTimeouts::from_config(&app_state.context.router_config).stall_only();
     let multipart_upload_routes = Router::new()
         .route("/v1/audio/transcriptions", post(v1_audio_transcriptions))
         .route_layer(
             tower::ServiceBuilder::new()
                 .layer(InertLayer(serving_auth_layer.clone()))
                 .layer(tenant_resolution_state.layer())
+                // A refusal reads the rest of an upload under this route's bounds.
+                .layer(Extension(upload_body))
                 .layer(InertLayer(priority_admission))
                 .layer(InertLayer(legacy_limit))
-                .layer(
-                    middleware::RequestBodyTimeouts::from_config(&app_state.context.router_config)
-                        .stall_only()
-                        .layer(),
-                ),
+                .layer(upload_body.layer()),
         );
 
     // Each route names its builder at its own call: the control plane's route list is checked
@@ -2262,6 +2323,13 @@ enum ListenerServeMode {
     },
 }
 
+/// Leave Hyper's connection and stream defaults intact unless a connection override is set.
+pub(crate) fn configure_http2_window<E>(builder: &mut AutoHttpBuilder<E>, bytes: Option<u32>) {
+    if let Some(bytes) = bytes {
+        builder.http2().initial_connection_window_size(bytes);
+    }
+}
+
 fn serve_listeners(
     listeners: BoundListeners,
     apps: GatewayApps,
@@ -2294,6 +2362,13 @@ fn serve_listeners(
         "HTTP connection limit on the data listener (0 = unlimited; the admin listener has a bound \
          of its own, the probe listener none)"
     );
+    let http2_connection_window_bytes = router_config.http2_connection_window_bytes;
+    if let Some(bytes) = http2_connection_window_bytes {
+        info!(
+            http2_connection_window_bytes = bytes,
+            "HTTP/2 connection receive window on data listeners"
+        );
+    }
     let admission_limit = effective_max_concurrent_requests(router_config.max_concurrent_requests);
     if let Some(admission_limit) =
         admission_limit.filter(|limit| max_connections > 0 && max_connections < *limit)
@@ -2331,6 +2406,7 @@ fn serve_listeners(
                     router: admin_app,
                     tls_state,
                     timeouts: connection_timeouts,
+                    http2_connection_window_bytes: None,
                     listener: BoundedListener::Admin,
                     max_connections: admin_max_connections,
                     handle: admin_handle,
@@ -2371,6 +2447,7 @@ fn serve_listeners(
                 router: app,
                 tls_state,
                 timeouts: connection_timeouts,
+                http2_connection_window_bytes,
                 listener: BoundedListener::Data,
                 max_connections,
                 handle,
@@ -2378,8 +2455,10 @@ fn serve_listeners(
         }
         ListenerServeMode::Http(handle) => {
             let app = app.into_make_service_with_connect_info::<std::net::SocketAddr>();
+            let mut server = axum_server::from_tcp(listener)?;
+            configure_http2_window(server.http_builder(), http2_connection_window_bytes);
             Box::pin(
-                axum_server::from_tcp(listener)?
+                server
                     .acceptor(ConnectionLimitAcceptor::new(
                         http_acceptor(connection_timeouts),
                         BoundedListener::Data,

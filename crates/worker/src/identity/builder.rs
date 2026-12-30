@@ -11,7 +11,7 @@ use super::{
         WorkerType, ZmqRankDiscovery,
     },
     endpoint::Endpoint,
-    metadata::{resolved_bootstrap_port, DecodingLabels, WorkerKeyCheck},
+    metadata::{resolved_bootstrap_port, DecodingLabels, SpecCardIndex, WorkerKeyCheck},
     running_window::running_window,
 };
 use crate::{
@@ -28,6 +28,7 @@ use crate::{
         resilience::{ResolvedResilience, StatusTables},
     },
     identity::basic::Worker,
+    labels::{MediaRefSchemes, PeerPrefix},
     metrics::writers::WorkerHandles,
     model_card::ModelCard,
     pd::{pairing::PdPairing, prepared_input::PreparedInputCapability},
@@ -73,6 +74,7 @@ pub struct BasicWorkerBuilder<D = NoConnector> {
     connect_signal_tx: Option<mpsc::UnboundedSender<WorkerSignal>>,
     overload_defaults: OverloadThresholds,
     discovered_labels: HashMap<String, String>,
+    discovered_models: bool,
     /// Card fields set by hand at registration; carried by `carrying`, cleared by `from_spec` and
     /// by `models`/`model` when the model id or shape changes. Set after `.model(...)`/`.models(...)`.
     #[cfg(feature = "workflow")]
@@ -109,6 +111,7 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
             connect_signal_tx: None,
             overload_defaults: OverloadThresholds::default(),
             discovered_labels: HashMap::new(),
+            discovered_models: false,
             #[cfg(feature = "workflow")]
             explicit_card_fields: ExplicitCardFields::empty(),
         }
@@ -120,7 +123,16 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
         let default = WorkerKeyCheck::default();
         let previous = worker.as_any().downcast_ref::<BasicWorker>();
         let policy = previous.map_or(&default, |worker| &worker.key_check);
-        policy.check(&worker.metadata().spec, *worker.connection_mode(), key)
+        let supports_tls = worker
+            .engine_connector()
+            .or_else(D::default_connector)
+            .is_some_and(|connector| connector.supports_tls());
+        policy.check_with_tls(
+            &worker.metadata().spec,
+            *worker.connection_mode(),
+            key,
+            supports_tls,
+        )
     }
 
     /// A builder holding a live worker's spec, resolved settings, HTTP client and current status,
@@ -139,6 +151,7 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
             .overload_defaults(metadata.overload)
             .zmq_startup_timeout(metadata.zmq_startup_timeout)
             .status(worker.status());
+        builder.discovered_models = metadata.has_discovered_models();
         if let Some(previous) = worker.as_any().downcast_ref::<BasicWorker>() {
             builder.key_check = previous.key_check.clone();
             builder = builder.circuit_breaker_config(previous.circuit_breaker_config());
@@ -389,6 +402,7 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
 
     /// Set models this worker can serve. A change of model id or shape clears
     /// `explicit_card_fields`, so callers must set `explicit_card_fields` after `.models(...)`.
+    /// A change of the cards also clears `discovered_models`.
     pub fn models(mut self, models: impl Into<WorkerModels>) -> Self {
         let models = models.into();
         #[cfg(feature = "workflow")]
@@ -397,6 +411,9 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
             (WorkerModels::Single(prev), WorkerModels::Single(next)) if prev.id == next.id
         ) {
             self.explicit_card_fields = ExplicitCardFields::empty();
+        }
+        if self.spec.models.all() != models.all() {
+            self.discovered_models = false;
         }
         self.spec.models = models;
         self
@@ -407,6 +424,12 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
     /// `.model(...)`.
     pub fn model(self, model: ModelCard) -> Self {
         self.models(WorkerModels::Single(Box::new(model)))
+    }
+
+    /// Mark the spec's models as upstream-discovered so refresh skips restoring dated variants.
+    pub fn discovered_models(mut self, discovered: bool) -> Self {
+        self.discovered_models = discovered;
+        self
     }
 
     /// Make the worker data-parallel rank `rank` of `size`, its URL becoming that rank's URL.
@@ -431,7 +454,12 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
 
         use tokio::sync::OnceCell;
 
-        self.key_check.validate(&mut self.spec);
+        let candidate_connector = self.engine_connector.or_else(D::default_connector);
+        let supports_tls = candidate_connector
+            .as_deref()
+            .is_some_and(EngineConnector::supports_tls);
+        self.key_check
+            .validate_with_tls(&mut self.spec, supports_tls);
 
         // An ipc:// ZMQ worker has no host, so bootstrap_host is not derived for it; host:port
         // parsing would warn and default to localhost.
@@ -444,14 +472,17 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
             .unwrap_or_else(|| self.spec.health.apply_to(&HealthCheckConfig::default()));
 
         let redacted_url = self.spec.redacted_url();
-        let metadata = WorkerMetadata {
+        let mut metadata = WorkerMetadata {
             overload: OverloadThresholds::resolve(&self.spec.overload, self.overload_defaults),
             pd_pairing: PdPairing::derive(&self.spec),
             running_window: running_window(&self.spec.labels, &redacted_url),
+            peer_prefix: PeerPrefix::of(&self.spec),
+            media_ref_schemes: MediaRefSchemes::of(&self.spec),
             bootstrap_port: resolved_bootstrap_port(&self.spec, &redacted_url),
             redacted_url,
             decoding: DecodingLabels::of(&self.spec),
             spec: Arc::new(self.spec),
+            spec_card_index: SpecCardIndex::default(),
             health_config,
             health_endpoint: self.health_endpoint,
             zmq_startup_timeout: self
@@ -461,9 +492,11 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
             http2: self.http2,
             discovered_labels: Arc::new(self.discovered_labels),
         };
+        metadata.spec_card_index =
+            SpecCardIndex::for_spec(&metadata.spec).with_discovered(self.discovered_models);
 
         let engine_connector = if self.key_check.result().is_ok() {
-            self.engine_connector.or_else(D::default_connector)
+            candidate_connector
         } else {
             self.engine_connection = None;
             self.shared_engine_connection = None;
@@ -506,6 +539,32 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
         let metric_handles = Arc::new(WorkerHandles::new(metadata.spec.url.as_str()));
         let card_index = Arc::new(CardIndex::from_spec(metadata.spec.models.all()));
 
+        let runtime = Arc::new(WorkerRuntime::new(&metadata.spec.url, initial_status));
+        let engine_activity = ArcSwap::from(runtime.engine_activity());
+        let load_key = runtime.load_key().clone();
+        let native_realtime_capabilities = if metadata.spec.connection_mode == ConnectionMode::Grpc
+        {
+            metadata
+                .spec
+                .labels
+                .get(crate::realtime::REALTIME_NATIVE_CAPABILITIES_LABEL)
+                .and_then(|raw| {
+                    match crate::realtime::NativeRealtimeCapabilities::decode_label(raw) {
+                        Ok(caps) => Some(Arc::new(caps)),
+                        Err(error) => {
+                            tracing::warn!(
+                                url = %metadata.redacted_url,
+                                %error,
+                                "Ignoring invalid native realtime capabilities label"
+                            );
+                            None
+                        }
+                    }
+                })
+        } else {
+            None
+        };
+
         BasicWorker {
             grpc_dial: Default::default(),
             key_check: self.key_check,
@@ -514,12 +573,14 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
                 metadata.spec.kv_engine_id.clone().map(Arc::new),
             )),
             kv_engine_id_unconfirmed: Arc::new(AtomicBool::new(false)),
-            runtime: ArcSwap::from_pointee(WorkerRuntime::new(&metadata.spec.url, initial_status)),
+            runtime: ArcSwap::from(runtime),
+            engine_activity,
             circuit_breaker: ArcSwap::from_pointee(CircuitBreaker::with_config_and_label(
                 self.circuit_breaker_config,
                 metadata.spec.url.clone(),
             )),
             prepared_input: PreparedInputCapability::of(&metadata.spec.labels).map(Arc::new),
+            native_realtime_capabilities,
             metadata,
             engine_connection,
             engine_connector,
@@ -527,6 +588,7 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
             zmq_connect_started: Arc::new(AtomicBool::new(false)),
             zmq_connect_abort: Arc::new(ArcSwapOption::empty()),
             superseded: AtomicBool::new(false),
+            liveness_retired: Arc::new(AtomicBool::new(false)),
             reported_window: Default::default(),
             connect_signal_tx: self.connect_signal_tx,
             card_index,
@@ -536,6 +598,7 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
             resilience,
             completion_sink: Arc::new(std::sync::RwLock::new(None)),
             metric_handles,
+            load_key,
             #[cfg(feature = "workflow")]
             explicit_card_fields: self.explicit_card_fields,
         }
@@ -1228,5 +1291,38 @@ mod tests {
             .connection_mode(ConnectionMode::Zmq)
             .build();
         assert_eq!(tcp.base_url(), "tcp://127.0.0.1:5555/");
+    }
+
+    #[test]
+    fn carrying_models_preserves_discovered_models_only_when_cards_unchanged() {
+        let cards = vec![
+            ModelCard::new("gpt-4o").with_alias("gpt-4o-2024-08-06"),
+            ModelCard::new("gpt-4o-mini"),
+        ];
+        let discovered: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("http://external-discovered:8000")
+                .runtime_type(RuntimeType::External)
+                .models(cards.clone())
+                .discovered_models(true)
+                .build(),
+        );
+        assert!(discovered.metadata().has_discovered_models());
+
+        let unchanged = BasicWorkerBuilder::carrying(&discovered)
+            .priority(20)
+            .models(cards)
+            .build();
+        assert!(
+            unchanged.metadata().has_discovered_models(),
+            "rebuilding with identical cards must preserve discovered_models"
+        );
+
+        let changed = BasicWorkerBuilder::carrying(&discovered)
+            .models(vec![ModelCard::new("gpt-4o")])
+            .build();
+        assert!(
+            !changed.metadata().has_discovered_models(),
+            "replacing cards must clear discovered_models"
+        );
     }
 }

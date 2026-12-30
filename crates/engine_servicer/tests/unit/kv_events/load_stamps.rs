@@ -1,0 +1,666 @@
+use super::*;
+
+const LIVE: &str = "inproc://stamps-live";
+const REPLAY: &str = "inproc://stamps-replay";
+
+/// An engine whose records state how long ago it last made progress.
+struct SilentFor(Mutex<tokio::time::Instant>);
+
+impl SilentFor {
+    fn silence_ms(&self) -> u32 {
+        let since = self.0.lock().expect("lock").elapsed();
+        u32::try_from(since.as_millis()).expect("a short silence")
+    }
+}
+
+impl LoadSource for SilentFor {
+    fn load(&self, _dp_rank: Option<i32>) -> Option<common::EngineLoad> {
+        Some(common::EngineLoad {
+            running_requests: 1,
+            engine_silence_ms: Some(self.silence_ms()),
+            engine_reports_steps: Some(true),
+            ..Default::default()
+        })
+    }
+
+    fn note_engine_progress(&self) {
+        *self.0.lock().expect("lock") = tokio::time::Instant::now();
+    }
+}
+
+/// [`MpscZmqTransport`] whose replays the test feeds, in the order they are asked for.
+struct FedTransport {
+    inner: MpscZmqTransport,
+    replays: Mutex<VecDeque<FrameRx>>,
+}
+
+impl ZmqFrameTransport for FedTransport {
+    fn subscribe(
+        &self,
+        endpoint: &str,
+        topic: &str,
+    ) -> BoxFuture<'_, Result<Box<dyn SubFrameStream>, Status>> {
+        self.inner.subscribe(endpoint, topic)
+    }
+
+    fn open_replay(
+        &self,
+        _endpoint: &str,
+        _from: u64,
+    ) -> BoxFuture<'_, Result<Box<dyn ReplayFrameStream>, String>> {
+        let rx = self.replays.lock().expect("lock").pop_front();
+        Box::pin(async move {
+            let rx = rx.ok_or("no replay left")?;
+            Ok(Box::new(MpscReplayStream { rx }) as Box<dyn ReplayFrameStream>)
+        })
+    }
+}
+
+struct StampLab {
+    relay: Arc<KvEventRelay>,
+    engine: Arc<SilentFor>,
+    live: FrameTx,
+    gap_replay: FrameTx,
+    stream: BoxStream<common::KvEventBatch>,
+}
+
+impl StampLab {
+    /// A subscriber that has read batch 0 of a relay whose next replay waits for the test.
+    async fn start(live_channel: usize) -> Self {
+        let (start_replay, start_rx) = mpsc::unbounded_channel();
+        start_replay.send(Ok(vllm_end_marker())).expect("open");
+        let (gap_replay, gap_rx) = mpsc::unbounded_channel();
+        let transport = FedTransport {
+            inner: MpscZmqTransport::default(),
+            replays: Mutex::new(VecDeque::from([start_rx, gap_rx])),
+        };
+        let live = transport.inner.add_live_channel(LIVE);
+        let source = RankSource {
+            rank: 0,
+            endpoint: LIVE.into(),
+            replay_endpoint: Some(REPLAY.into()),
+            topic: None,
+        };
+        let mut cfg = RelayConfig::from_sources(vec![source], "kv");
+        cfg.history_batches = 128;
+        cfg.history_bytes = 1 << 20;
+        let channel = LIVE_CHANNEL_FOR_TEST.with(|cell| cell.replace(live_channel));
+        let relay = KvEventRelay::with_transport(cfg, None, Arc::new(transport));
+        LIVE_CHANNEL_FOR_TEST.with(|cell| cell.set(channel));
+        let engine = Arc::new(SilentFor(Mutex::new(tokio::time::Instant::now())));
+        assert!(relay
+            .load_source
+            .set(Arc::clone(&engine) as Arc<dyn LoadSource>));
+        relay.start();
+        yield_settled().await;
+        publish(&live, 0..=0);
+        // A subscriber of an empty relay would have it ask for a replay again.
+        yield_until("batch 0 relayed", || relay.counts().relayed == 1).await;
+        let mut lab = Self {
+            stream: relay
+                .subscribe(common::SubscribeKvEventsRequest::default())
+                .expect("subscribe"),
+            relay,
+            engine,
+            live,
+            gap_replay,
+        };
+        let first = lab.next().await;
+        assert_eq!(
+            (first.sequence_number, stated_silence(&first)),
+            (0, Some(0))
+        );
+        lab
+    }
+
+    fn answer_gap(&self, sequences: RangeInclusive<u64>) {
+        let payload = wire_batch_payload(1.0, serde_json::json!([]));
+        for sequence in sequences {
+            self.gap_replay
+                .send(Ok(vllm_replay_frame(sequence, &payload)))
+                .expect("the replay is open");
+        }
+    }
+
+    async fn next(&mut self) -> common::KvEventBatch {
+        read(&mut self.stream).await
+    }
+
+    /// Reads for `time`, in which only `load_only` records may come, each true when it is read;
+    /// returns how long after the start each came and the silence it states.
+    async fn records_for(&mut self, time: Duration) -> Vec<(Duration, u32)> {
+        let start = tokio::time::Instant::now();
+        let mut records = Vec::new();
+        while let Ok(batch) = tokio::time::timeout_at(start + time, self.next()).await {
+            assert!(load_only_marker(&batch), "{batch:?}");
+            let stated = stated_silence(&batch).expect("a silence");
+            assert_eq!(stated, self.engine.silence_ms());
+            records.push((start.elapsed(), stated));
+        }
+        records
+    }
+}
+
+fn publish(live: &FrameTx, sequences: RangeInclusive<u64>) {
+    let payload = wire_batch_payload(1.0, serde_json::json!([]));
+    for sequence in sequences {
+        live.send(Ok(live_frame(b"kv", sequence, &payload)))
+            .expect("the relay reads");
+    }
+}
+
+fn stated_silence(batch: &common::KvEventBatch) -> Option<u32> {
+    batch.load.as_ref()?.engine_silence_ms
+}
+
+#[tokio::test(start_paused = true)]
+async fn load_records_state_the_engines_silence_during_a_slow_replay_and_after_its_burst() {
+    let mut lab = StampLab::start(LIVE_CHANNEL).await;
+    let quiet = lab.records_for(Duration::from_millis(2_500)).await;
+    assert_eq!(quiet.last().map(|&(_, stated)| stated / 1_000), Some(2));
+
+    // 10 shows the gap; its replay answers after 4.5 s, longer than the gateway's 3 s allowance.
+    for live in [10..=10, 11..=11, 12..=111] {
+        publish(&lab.live, live);
+        let records = lab.records_for(Duration::from_millis(1_500)).await;
+        let (first_after, first) = records[0];
+        assert!(
+            first_after <= DEFAULT_LOAD_TICK && first < 1_000,
+            "{records:?}"
+        );
+        assert!(
+            records.iter().all(|&(_, stated)| stated < 1_600),
+            "{records:?}"
+        );
+    }
+    assert_eq!(lab.relay.counts().relayed, 1, "the replay still runs");
+
+    lab.answer_gap(1..=9);
+    let answered = tokio::time::Instant::now();
+    let mut stamped = Vec::new();
+    for sequence in 1..=111 {
+        let batch = lab.next().await;
+        assert!(!load_only_marker(&batch));
+        assert_eq!(batch.sequence_number, sequence);
+        assert_eq!(batch.replayed, sequence <= 9);
+        stamped.extend(stated_silence(&batch).map(|stated| (sequence, stated)));
+    }
+    assert_eq!(answered.elapsed(), Duration::ZERO, "one burst");
+    assert_eq!(stamped, [(1, 1_500)], "one stamp for the burst");
+
+    let refresh = lab.next().await;
+    assert_eq!(answered.elapsed(), STAMP_MAX_GAP);
+    assert!(load_only_marker(&refresh) && !refresh.replayed);
+    assert_eq!(
+        (refresh.sequence_number, stated_silence(&refresh)),
+        (111, Some(1_520)),
+        "relaying held batches is not the engine's progress"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_slow_subscriber_gets_each_batch_of_the_burst_after_a_replay_once() {
+    // Too small a channel makes it lag and refill; the full one hands it each live batch.
+    for (live_channel, lags) in [(4, true), (LIVE_CHANNEL, false)] {
+        let mut lab = StampLab::start(live_channel).await;
+        publish(&lab.live, 10..=60);
+        yield_settled().await;
+        let read_live = tokio::time::Instant::now();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        lab.answer_gap(1..=9);
+        yield_until("burst relayed", || lab.relay.counts().relayed == 61).await;
+
+        let mut next = 1;
+        let mut record_times = Vec::new();
+        let mut unstamped = 0;
+        let drained = timeout(Duration::from_secs(10), async {
+            while next <= 60 {
+                let batch = lab.next().await;
+                if let Some(stated) = stated_silence(&batch) {
+                    assert_eq!(
+                        u128::from(stated),
+                        read_live.elapsed().as_millis(),
+                        "progress is a live batch read, not one relayed after the replay"
+                    );
+                    record_times.push(tokio::time::Instant::now());
+                }
+                if !load_only_marker(&batch) {
+                    assert_eq!(batch.sequence_number, next);
+                    assert_eq!(batch.replayed, next <= 9, "batch {next}");
+                    unstamped += u32::from(batch.load.is_none());
+                    next += 1;
+                }
+                tokio::time::advance(Duration::from_millis(7)).await;
+            }
+        })
+        .await;
+        assert!(drained.is_ok(), "timed out waiting for batch {next}");
+        assert_eq!(lab.relay.counts().subscribers_lagged >= 1, lags);
+        assert!(unstamped > 30, "{unstamped}");
+        assert!(record_times
+            .windows(2)
+            .all(|pair| pair[1] - pair[0] >= STAMP_CHANGE_FLOOR));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn publisher_incarnation_rides_every_stamped_suppressed_and_load_only_path() {
+    struct ToggleLoads {
+        available: AtomicBool,
+        running: AtomicU64,
+    }
+    impl LoadSource for ToggleLoads {
+        fn load(&self, _dp_rank: Option<i32>) -> Option<common::EngineLoad> {
+            if !self.available.load(Ordering::Relaxed) {
+                return None;
+            }
+            let running = u32::try_from(self.running.load(Ordering::Relaxed)).ok()?;
+            Some(common::EngineLoad {
+                running_requests: running,
+                max_total_num_tokens: Some(4_096),
+                ..Default::default()
+            })
+        }
+    }
+
+    let loads = Arc::new(ToggleLoads {
+        available: AtomicBool::new(true),
+        running: AtomicU64::new(3),
+    });
+    let relay = KvEventRelay::new(RelayConfig {
+        sources: vec![
+            RankSource {
+                rank: 0,
+                endpoint: "tcp://127.0.0.1:1".to_string(),
+                replay_endpoint: None,
+                topic: None,
+            },
+            RankSource {
+                rank: 1,
+                endpoint: "tcp://127.0.0.1:2".to_string(),
+                replay_endpoint: None,
+                topic: None,
+            },
+        ],
+        topic: "kv".to_string(),
+        history_batches: 16,
+        history_bytes: 1 << 20,
+        replay_timeout: Duration::from_secs(1),
+        replay_idle: Duration::from_millis(50),
+        load_tick: Duration::from_millis(100),
+        heartbeat_interval: Duration::from_millis(500),
+        heartbeat_backoff: Duration::from_secs(2),
+    });
+    const INC: u64 = 0xDEAD_BEEF_CAFE_1234;
+    let (tx, rx) = broadcast::channel(32);
+    let t0 = tokio::time::Instant::now();
+    let (source, source_installed) = load_slot(Some(Arc::clone(&loads) as Arc<dyn LoadSource>));
+    let mut sub = Subscriber {
+        snapshot: SnapshotPhase::None,
+        replay: VecDeque::new(),
+        refilled: false,
+        pending_live: None,
+        rx,
+        generation: 0,
+        incarnation: INC,
+        sent: BTreeMap::new(),
+        ranks: vec![0, 1],
+        shared: Arc::clone(&relay.shared),
+        endpoint: "test".to_string(),
+        done: false,
+        source,
+        source_installed,
+        engine_closed: None,
+        engine_closed_checked: true,
+        records_before_first_batch: true,
+        load_tick: Duration::from_millis(100),
+        heartbeat_interval: Duration::from_millis(500),
+        heartbeat_backoff: Duration::from_secs(2),
+        clocks: vec![RankClock::new(), RankClock::new()],
+        subscribed_at: t0,
+        next_tick: Some(t0 + Duration::from_millis(100)),
+        tick_sleep: None,
+        due: VecDeque::new(),
+        prefer_live: false,
+        sample: 0,
+        last_telemetry_at: BTreeMap::new(),
+        yield_before_next: false,
+        has_unstamped_buffered: false,
+    };
+    let send = |rank: i32, seq: u64| {
+        let batch = common::KvEventBatch {
+            sequence_number: seq,
+            dp_rank: Some(rank),
+            ..Default::default()
+        };
+        let _ = tx.send(Live::Batch(Arc::new(LiveBatch::new(batch, 1))));
+    };
+
+    let pre0 = next_batch(&mut sub).await;
+    let pre1 = next_batch(&mut sub).await;
+    for (rank, batch) in [(0, &pre0), (1, &pre1)] {
+        assert_eq!((batch.dp_rank, batch.sequence_number), (Some(rank), 0));
+        assert!(load_only_marker(batch));
+        assert!(batch.events.is_empty());
+        assert!(batch.snapshot.is_none());
+        assert_eq!(batch.publisher_incarnation, INC);
+    }
+
+    tokio::time::advance(Duration::from_millis(4)).await;
+    send(0, 1);
+    let skipped = next_batch(&mut sub).await;
+    assert_eq!((skipped.dp_rank, skipped.sequence_number), (Some(0), 1));
+    assert!(skipped.load.is_none());
+    assert_eq!(skipped.publisher_incarnation, INC);
+
+    tokio::time::advance(Duration::from_millis(8)).await;
+    send(0, 2);
+    let unchanged = next_batch(&mut sub).await;
+    assert_eq!((unchanged.dp_rank, unchanged.sequence_number), (Some(0), 2));
+    assert!(unchanged.load.is_none());
+    assert_eq!(unchanged.publisher_incarnation, INC);
+
+    loads.running.store(7, Ordering::Relaxed);
+    tokio::time::advance(Duration::from_millis(2)).await;
+    send(0, 3);
+    let stamped = next_batch(&mut sub).await;
+    assert_eq!((stamped.dp_rank, stamped.sequence_number), (Some(0), 3));
+    assert!(!load_only_marker(&stamped));
+    assert_eq!(record_of(&stamped).running_requests, 7);
+    assert_eq!(stamped.publisher_incarnation, INC);
+
+    tokio::time::advance(Duration::from_millis(3)).await;
+    send(0, 4);
+    let suppressed = next_batch(&mut sub).await;
+    assert!(suppressed.load.is_none());
+    assert_eq!(suppressed.publisher_incarnation, INC);
+
+    loads.running.store(9, Ordering::Relaxed);
+    tokio::time::advance(Duration::from_millis(22)).await;
+    send(1, 1);
+    let preempted_refresh = next_batch(&mut sub).await;
+    assert_eq!(
+        (preempted_refresh.dp_rank, preempted_refresh.sequence_number),
+        (Some(0), 4)
+    );
+    assert!(load_only_marker(&preempted_refresh));
+    assert!(preempted_refresh.events.is_empty());
+    assert_eq!(record_of(&preempted_refresh).running_requests, 9);
+    assert_eq!(preempted_refresh.publisher_incarnation, INC);
+
+    let rank1_stamped = next_batch(&mut sub).await;
+    assert_eq!(
+        (rank1_stamped.dp_rank, rank1_stamped.sequence_number),
+        (Some(1), 1)
+    );
+    assert!(!load_only_marker(&rank1_stamped));
+    assert_eq!(rank1_stamped.publisher_incarnation, INC);
+
+    tokio::time::advance(Duration::from_millis(3)).await;
+    send(0, 5);
+    let tail_suppressed = next_batch(&mut sub).await;
+    assert!(tail_suppressed.load.is_none());
+    assert_eq!(tail_suppressed.publisher_incarnation, INC);
+
+    loads.running.store(11, Ordering::Relaxed);
+    let tick_refresh = next_batch(&mut sub).await;
+    assert_eq!(
+        (tick_refresh.dp_rank, tick_refresh.sequence_number),
+        (Some(0), 5)
+    );
+    assert!(load_only_marker(&tick_refresh));
+    assert_eq!(record_of(&tick_refresh).running_requests, 11);
+    assert_eq!(tick_refresh.publisher_incarnation, INC);
+
+    loads.available.store(false, Ordering::Relaxed);
+    tokio::time::advance(Duration::from_millis(25)).await;
+    send(0, 6);
+    let no_sample = next_batch(&mut sub).await;
+    assert_eq!((no_sample.dp_rank, no_sample.sequence_number), (Some(0), 6));
+    assert!(no_sample.load.is_none());
+    assert_eq!(no_sample.publisher_incarnation, INC);
+
+    loads.available.store(true, Ordering::Relaxed);
+    let rank1_change = next_batch(&mut sub).await;
+    assert_eq!(
+        (rank1_change.dp_rank, rank1_change.sequence_number),
+        (Some(1), 1)
+    );
+    assert!(load_only_marker(&rank1_change));
+    assert_eq!(rank1_change.publisher_incarnation, INC);
+
+    let rank0_beat = next_batch(&mut sub).await;
+    assert_eq!(
+        (rank0_beat.dp_rank, rank0_beat.sequence_number),
+        (Some(0), 6)
+    );
+    assert!(load_only_marker(&rank0_beat));
+    assert_eq!(rank0_beat.publisher_incarnation, INC);
+
+    let (tx_bare, rx_bare) = broadcast::channel(4);
+    let (bare_source, bare_installed) = load_slot(None);
+    let mut bare = Subscriber {
+        snapshot: SnapshotPhase::None,
+        replay: VecDeque::new(),
+        refilled: false,
+        pending_live: None,
+        rx: rx_bare,
+        generation: 0,
+        incarnation: INC,
+        sent: BTreeMap::new(),
+        ranks: vec![0],
+        shared: Arc::clone(&relay.shared),
+        endpoint: "test".to_string(),
+        done: false,
+        source: bare_source,
+        source_installed: bare_installed,
+        engine_closed: None,
+        engine_closed_checked: true,
+        records_before_first_batch: false,
+        load_tick: Duration::from_millis(100),
+        heartbeat_interval: Duration::from_millis(500),
+        heartbeat_backoff: Duration::from_secs(2),
+        clocks: vec![RankClock::new()],
+        subscribed_at: tokio::time::Instant::now(),
+        next_tick: None,
+        tick_sleep: None,
+        due: VecDeque::new(),
+        prefer_live: false,
+        sample: 0,
+        last_telemetry_at: BTreeMap::new(),
+        yield_before_next: false,
+        has_unstamped_buffered: false,
+    };
+    let _ = tx_bare.send(Live::Batch(Arc::new(LiveBatch::new(
+        common::KvEventBatch {
+            sequence_number: 1,
+            dp_rank: Some(0),
+            ..Default::default()
+        },
+        1,
+    ))));
+    let no_source = next_batch(&mut bare).await;
+    assert_eq!(no_source.sequence_number, 1);
+    assert!(no_source.load.is_none());
+    assert_eq!(no_source.publisher_incarnation, INC);
+}
+
+#[tokio::test]
+async fn load_sourced_resume_restart_and_multichunk_snapshot_preserve_incarnation() {
+    async fn read_refresh(stream: &mut BoxStream<common::KvEventBatch>) -> common::KvEventBatch {
+        timeout(Duration::from_millis(50), stream.next())
+            .await
+            .expect("trailing refresh arrived before first load tick")
+            .expect("stream open")
+            .expect("refresh batch")
+    }
+
+    let lab = rank_lab(
+        1,
+        16,
+        [
+            Duration::from_millis(100),
+            Duration::from_secs(5),
+            Duration::from_secs(10),
+        ],
+    )
+    .await;
+    let snap_lab = rank_lab(
+        1,
+        2,
+        [
+            Duration::from_millis(100),
+            Duration::from_secs(5),
+            Duration::from_secs(10),
+        ],
+    )
+    .await;
+    tokio::time::pause();
+
+    let loads = StubLoads::new(3, 1);
+    lab.relay
+        .set_load_source(Arc::clone(&loads) as Arc<dyn LoadSource>);
+    lab.relay.start();
+    let inc1 = lab.relay.incarnation();
+    assert_ne!(inc1, 0);
+    lab.relay.preload((0..=5).map(|seq| common::KvEventBatch {
+        sequence_number: seq,
+        dp_rank: Some(0),
+        ..Default::default()
+    }));
+
+    let mut initial = lab.subscribe(0).expect("initial history");
+    for expected in 0..=5 {
+        let batch = read(&mut initial).await;
+        assert_eq!(batch.sequence_number, expected);
+        assert_eq!(batch.publisher_incarnation, inc1);
+        assert_eq!(batch.load.is_some(), expected == 0);
+    }
+    let initial_refresh = read_refresh(&mut initial).await;
+    assert!(load_only_marker(&initial_refresh));
+    assert_eq!(initial_refresh.sequence_number, 5);
+    assert_eq!(initial_refresh.publisher_incarnation, inc1);
+
+    let mut resumed = lab
+        .relay
+        .subscribe(common::SubscribeKvEventsRequest {
+            start_sequence_number: 2,
+            publisher_incarnation: inc1,
+            ..Default::default()
+        })
+        .expect("matching incarnation resumes");
+    for expected in 3..=5 {
+        let batch = read(&mut resumed).await;
+        assert_eq!(batch.sequence_number, expected);
+        assert_eq!(batch.publisher_incarnation, inc1);
+        assert_eq!(batch.load.is_some(), expected == 3);
+    }
+    let resumed_refresh = read_refresh(&mut resumed).await;
+    assert!(load_only_marker(&resumed_refresh));
+    assert_eq!(resumed_refresh.sequence_number, 5);
+    assert_eq!(resumed_refresh.publisher_incarnation, inc1);
+
+    let generation = lab.relay.shared.restart_rank(0, Some(0));
+    let _ = lab.relay.live.send(Live::Restart { generation });
+    let inc_after = lab.relay.incarnation();
+    assert_ne!(inc_after, inc1);
+    let restart_err = read_error(&mut initial).await;
+    assert_eq!(restart_err.code(), tonic::Code::DataLoss);
+
+    lab.relay.preload((0..=2).map(|seq| common::KvEventBatch {
+        sequence_number: seq,
+        dp_rank: Some(0),
+        ..Default::default()
+    }));
+    let stale = refused(lab.relay.subscribe(common::SubscribeKvEventsRequest {
+        start_sequence_number: 1,
+        publisher_incarnation: inc1,
+        ..Default::default()
+    }));
+    assert_eq!(stale.code(), tonic::Code::OutOfRange);
+    assert!(stale.message().contains("publisher incarnation"));
+    let mut fresh = lab.subscribe(0).expect("fresh after restart");
+    for expected in 0..=2 {
+        let batch = read(&mut fresh).await;
+        assert_eq!(batch.sequence_number, expected);
+        assert_eq!(batch.publisher_incarnation, inc_after);
+        if expected == 0 {
+            assert_eq!(record_of(&batch).max_total_num_tokens, Some(4_096));
+        } else {
+            assert!(batch.load.is_none());
+        }
+    }
+
+    snap_lab.relay.set_load_source(StubLoads::new(6, 2));
+    snap_lab.relay.start();
+    let inc2 = snap_lab.relay.incarnation();
+    assert_ne!(inc2, 0);
+    assert_ne!(inc2, inc1);
+    assert_ne!(inc2, inc_after);
+    let total_blocks = i64::try_from(CHUNK_BLOCKS + 128).expect("block count fits i64");
+    let mid = total_blocks / 2;
+    let stored_batch = |seq: u64, range: RangeInclusive<i64>| common::KvEventBatch {
+        sequence_number: seq,
+        dp_rank: Some(0),
+        events: vec![common::KvCacheEvent {
+            event_id: seq,
+            data: Some(kv_cache_event::Data::Stored(common::KvBlocksStored {
+                blocks: range
+                    .map(|block_hash| common::KvBlock {
+                        block_hash,
+                        block_size: 16,
+                        ..Default::default()
+                    })
+                    .collect(),
+                ..Default::default()
+            })),
+        }],
+        ..Default::default()
+    };
+    snap_lab.relay.preload([
+        stored_batch(0, 1..=1),
+        stored_batch(1, 2..=mid),
+        stored_batch(2, (mid + 1)..=total_blocks),
+        common::KvEventBatch {
+            sequence_number: 3,
+            dp_rank: Some(0),
+            ..Default::default()
+        },
+    ]);
+
+    let mut snap = snap_lab.subscribe(0).expect("multi-chunk snapshot");
+    const MAX_SNAPSHOT_CHUNKS: u32 = 16;
+    let mut expected_count = None;
+    let mut chunks = Vec::new();
+    loop {
+        let batch = read(&mut snap).await;
+        assert_eq!(batch.publisher_incarnation, inc2);
+        assert!(!load_only_marker(&batch));
+        let marker = batch.snapshot.expect("snapshot chunk");
+        let count = *expected_count.get_or_insert(marker.count);
+        assert!((2..=MAX_SNAPSHOT_CHUNKS).contains(&count));
+        assert_eq!(marker.count, count);
+        let index = u32::try_from(chunks.len()).expect("chunk index fits u32");
+        assert_eq!(marker.index, index);
+        let last = index + 1 == count;
+        chunks.push(batch);
+        if last {
+            break;
+        }
+    }
+    assert!(chunks.len() >= 2);
+    assert!(chunks[0].load.is_some());
+    assert!(chunks[1..].iter().all(|chunk| chunk.load.is_none()));
+    let chunk_count = u64::try_from(chunks.len()).expect("chunk count fits u64");
+    for (idx, chunk) in chunks.iter().enumerate() {
+        let expected_seq = 3u64
+            .saturating_sub(chunk_count - 1)
+            .saturating_add(u64::try_from(idx).expect("idx fits u64"));
+        assert_eq!(chunk.sequence_number, expected_seq);
+        assert_eq!(chunk.publisher_incarnation, inc2);
+    }
+    let snap_refresh = read_refresh(&mut snap).await;
+    assert!(load_only_marker(&snap_refresh));
+    assert_eq!(snap_refresh.sequence_number, 3);
+    assert_eq!(snap_refresh.publisher_incarnation, inc2);
+}

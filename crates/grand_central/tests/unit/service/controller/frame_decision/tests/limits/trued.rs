@@ -94,6 +94,15 @@ fn spent_of(store: &MemoryStore, tenant: u64) -> f64 {
     })
 }
 
+/// Stops the refill ahead of a limit's first charge, so a test reads exact balances.
+fn freeze(store: &MemoryStore) {
+    store.with_snapshot(|world| {
+        let admitted = world.spec().engine().admitted();
+        let limits = admitted.expect("an admission is on").limits_of(0);
+        limits.iter().for_each(|limit| limit.freeze_refill());
+    });
+}
+
 fn kept(store: &MemoryStore) -> usize {
     store.with_snapshot(|world| {
         let admitted = world.spec().engine().admitted();
@@ -174,7 +183,7 @@ fn a_long_answer_leaves_a_debt_that_refuses_the_next_frame() {
 }
 
 #[test]
-fn an_end_that_is_not_good_and_a_release_keep_the_charge_and_take_the_word() {
+fn an_uncounted_unclean_end_and_a_release_keep_the_charge_and_take_the_word() {
     let after = |says: &dyn Fn(&MemoryStore, &Hand, &Lease)| {
         let bed = bed(&sixty());
         let store = &bed.0;
@@ -189,13 +198,13 @@ fn an_end_that_is_not_good_and_a_release_keep_the_charge_and_take_the_word() {
         say_sent(store, hand, lease);
         let end = proto::Completed {
             status: 500,
-            ..ending(lease, Class::ServerError, (10, 5))
+            ..ending(lease, Class::ServerError, (0, 0))
         };
         say_ended(store, hand, &end);
     });
     let cancelled = after(&|store, hand, lease| {
         say_sent(store, hand, lease);
-        say_ended(store, hand, &ending(lease, Class::Cancelled, (10, 5)));
+        say_ended(store, hand, &ending(lease, Class::Cancelled, (0, 0)));
     });
     let given_up = after(&|store, hand, lease| say_given_up(store, hand, lease));
     let given_up_sent = after(&|store, hand, lease| {
@@ -264,7 +273,6 @@ fn holding(generation: u64) -> PolicySpec {
     let admission = json!({
         "load_limits": { "single": [{ "limit": 1.0, "metrics": [{ "name": "sent.requests" }] }] },
         "scheduler": {
-            "mode": "enforce",
             "retry_after_s": { "min": 1, "max": 2 },
             "queues": [{ "priority": -1, "size": 8, "timeout_ms": 1000 }],
         },
@@ -341,10 +349,10 @@ fn a_tickets_turn_settles_under_the_spec_that_issued_its_ticket() {
 
     let ([_, at_turn, spent], [.., at_filing, at_end]) = turned(true, [1, 1], None, (10, 5));
     about(at_turn, 40.0);
-    about(spent, 40.0);
+    about(spent, 15.0);
     let ([.., beyond], _) = turned(true, [1, 1], None, (40, 30));
     about(beyond, 70.0);
-    assert_eq!([at_filing, at_end], [1, 0], "the word that takes alone");
+    assert_eq!([at_filing, at_end], [1, 0], "the carried-over word");
 }
 
 #[test]
@@ -358,9 +366,11 @@ fn a_tickets_turn_gives_back_only_under_the_term_that_charged_it() {
         ([2, 2], older, (10, 5), 15.0),
         ([2, 3], older, (10, 5), 40.0),
     ] {
-        let ([charged, _, at_end], _) = turned(false, terms, stated, counts);
-        about(charged, 40.0);
-        about(at_end, spent);
+        for pushed in [false, true] {
+            let ([charged, _, at_end], _) = turned(pushed, terms, stated, counts);
+            about(charged, 40.0);
+            about(at_end, spent);
+        }
     }
 }
 
@@ -479,13 +489,17 @@ fn a_limit_by_tenant_corrects_its_tenants_counter_alone() {
     let one = kept(store);
     about(spent("acme"), 15.0);
     about(spent("zeta"), 40.0);
-    let _of_no_tenant = leased(&bed, asking(3, 40), GATEWAY);
+    let of_no_tenant = leased(&bed, asking(3, 40), GATEWAY);
     let unnamed = kept(store);
     assert_eq!(
         [both, one, unnamed],
-        [2, 1, 1],
-        "a word a tenant's frame, and none for a frame of no tenant"
+        [2, 1, 2],
+        "a word a tenant's frame, and one for a frame of no tenant"
     );
+    say_ended(store, &hand, &good(&of_no_tenant, 10, 5));
+    about(spent_of(store, 0), 15.0);
+    about(spent("acme"), 15.0);
+    about(spent("zeta"), 40.0);
 }
 
 #[test]
@@ -599,8 +613,8 @@ fn a_frame_that_faults_ahead_of_its_filing_leaves_no_word_for_the_next() {
     let (decision, _unfiled) = decided.expect("the engine decides");
     assert!(decision.pick().is_some(), "{decision:?}");
     faulted();
-    // Use a tenantless frame so a leaked record cannot hide behind a fresh one.
-    let _of_no_tenant = leased(&bed, asking(3, 40), GATEWAY);
+    // Use an uncharged retry so a leaked record cannot hide behind a fresh one.
+    let _uncharged = leased(&bed, sized(frame_for(MODEL, 3, 3), 0, 1), GATEWAY);
     assert_eq!(kept(store), 0, "the fault took the word");
     about(spent_of(store, fingerprint(b"acme")), 40.0);
 }
@@ -717,4 +731,118 @@ fn a_controllers_completed_send_wakes_a_waiting_ticket_without_a_sweep() {
         say_sent(store, &hand, &lease);
         say_ended(store, &hand, &good(&lease, 0, 0));
     }
+}
+
+#[test]
+fn a_controllers_ticket_across_a_push_refunds_carried_limits_and_not_replaced_ones() {
+    let bed = bed_of(&holding(1));
+    let store = &bed.0;
+    freeze(store);
+    store.set_term(1);
+    let hand = open(store, GATEWAY);
+    let fitted = [1, 2].map(|id| leased_under(&bed, held_frame(id, 0, None), GATEWAY, 1));
+    let Decision::Queue(queue) = filed_under(&bed, held_frame(3, 40, None), GATEWAY, 1).0 else {
+        panic!("the load limit is full");
+    };
+    let next_admission = json!({
+        "load_limits": { "single": [{ "limit": 1.0, "metrics": [{ "name": "sent.requests" }] }] },
+        "scheduler": {
+            "retry_after_s": { "min": 1, "max": 2 },
+            "queues": [{ "priority": -1, "size": 8, "timeout_ms": 1000 }],
+        },
+        "rate_limits": [
+            { "by": "admission", "tokens_per_minute": 120, "mode": "enforce" },
+            { "by": "admission", "tokens_per_minute": 120, "mode": "enforce" }
+        ]
+    });
+    store
+        .apply(served_spec(&admitting(false, 2, &next_admission)))
+        .expect("gen 2");
+    freeze(store);
+    let _other = leased_under(&bed, asking(4, 30), GATEWAY, 1);
+    for lease in &fitted {
+        say_given_up(store, &hand, lease);
+    }
+    store.with_snapshot(|world| world.applied().sweep(Instant::now()));
+    let lease = leased_under(&bed, held_frame(3, 40, Some(queue.ticket)), GATEWAY, 1);
+    say_ended(store, &hand, &good(&lease, 10, 5));
+    let [carried, added] = store.with_snapshot(|world| {
+        let limits = world
+            .spec()
+            .engine()
+            .admitted()
+            .expect("admitted")
+            .limits_of(0);
+        [
+            limits[0].spent(0).expect("carried"),
+            limits[1].spent(0).expect("added"),
+        ]
+    });
+    assert_eq!([carried, added], [45.0, 30.0]);
+
+    let replaced_bed = bed_of(&holding(1));
+    let store2 = &replaced_bed.0;
+    store2.set_term(1);
+    let hand2 = open(store2, GATEWAY);
+    let fitted2 = [1, 2].map(|id| leased_under(&replaced_bed, held_frame(id, 0, None), GATEWAY, 1));
+    let Decision::Queue(q2) = filed_under(&replaced_bed, held_frame(3, 40, None), GATEWAY, 1).0
+    else {
+        panic!("the load limit is full");
+    };
+    let replaced_adm = json!({
+        "load_limits": { "single": [{ "limit": 1.0, "metrics": [{ "name": "sent.requests" }] }] },
+        "scheduler": {
+            "retry_after_s": { "min": 1, "max": 2 },
+            "queues": [{ "priority": -1, "size": 8, "timeout_ms": 1000 }],
+        },
+        "rate_limits": [{ "by": "tenant", "tokens_per_minute": 60, "mode": "enforce" }]
+    });
+    store2
+        .apply(served_spec(&admitting(false, 2, &replaced_adm)))
+        .expect("gen 2");
+    let alpha = Some(proto::Identity {
+        form: Some(proto::identity::Form::Hash(fingerprint(b"alpha"))),
+    });
+    let mut of_a = asking(4, 40);
+    of_a.facts.as_mut().expect("facts").tenant = alpha.clone();
+    let _other2 = leased_under(&replaced_bed, of_a, GATEWAY, 1);
+    for lease in &fitted2 {
+        say_given_up(store2, &hand2, lease);
+    }
+    store2.with_snapshot(|world| world.applied().sweep(Instant::now()));
+    let mut turn_a = held_frame(3, 40, Some(q2.ticket));
+    turn_a.facts.as_mut().expect("facts").tenant = alpha;
+    let lease2 = leased_under(&replaced_bed, turn_a, GATEWAY, 1);
+    say_ended(store2, &hand2, &good(&lease2, 10, 5));
+    // A tenant's refill cannot be stopped ahead of its first charge; a refund is 25 tokens.
+    about(spent_of(store2, fingerprint(b"alpha")), 40.0);
+}
+
+#[test]
+fn cancelled_and_failed_frames_carrying_counts_true_up_at_the_controller() {
+    let run = |class: Class, status: u32, counts: (u32, u32)| {
+        let bed = bed(&sixty());
+        let store = &bed.0;
+        let hand = open(store, GATEWAY);
+        let lease = leased(&bed, asking(1, 40), GATEWAY);
+        say_sent(store, &hand, &lease);
+        let frame = proto::Completed {
+            status,
+            ..ending(&lease, class, counts)
+        };
+        say_ended(store, &hand, &frame);
+        stands(store)
+    };
+    let (spent, left) = run(Class::Cancelled, 0, (40, 12));
+    about(spent, 52.0);
+    assert_eq!(left, 0);
+    let (spent, left) = run(Class::ServerError, 500, (10, 5));
+    about(spent, 45.0);
+    assert_eq!(left, 0);
+    let (spent, left) = run(Class::ServerError, 500, (55, 8));
+    about(spent, 63.0);
+    assert_eq!(left, 0);
+    let (spent, left) = run(Class::Cancelled, 0, (0, 0));
+    about(spent, 40.0);
+    assert_eq!(left, 0);
 }

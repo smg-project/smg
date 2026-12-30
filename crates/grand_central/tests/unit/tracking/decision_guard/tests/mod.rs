@@ -546,6 +546,7 @@ mod linked {
             })),
             trace: None,
             would_refuse: 0,
+            refusal: None,
         }
     }
 
@@ -1077,6 +1078,7 @@ mod linked {
         proto::EncodePlaced {
             encoders: vec![encoder(9), encoder(4)],
             one: false,
+            overload_lifted: false,
         }
     }
 
@@ -1120,7 +1122,7 @@ mod linked {
             ..EncodeItems::default()
         };
         let mut placed = EncodePlaced::new();
-        placed.room(true).extend([Target::default(); 3]);
+        placed.room(true, true).extend([Target::default(); 3]);
         let asked = (Phase::Prefill, items);
         let beside = Some(two_encoders());
         let (sent, handle) = encode_answered(&mut peer, asked, &mut placed, paired(), beside).await;
@@ -1141,7 +1143,7 @@ mod linked {
             ..Target::default()
         };
         assert_eq!(placed.encoders(), [named(9), named(4)]);
-        assert!(!placed.one());
+        assert!(!placed.one() && !placed.overload_lifted());
     }
 
     #[tokio::test(start_paused = true)]
@@ -1165,7 +1167,7 @@ mod linked {
             ask.facts.phase = phase;
             ask.constraints.demands = demands;
             let mut placed = EncodePlaced::new();
-            placed.room(true).push(Target::default());
+            placed.room(true, true).push(Target::default());
             let answer = timeout(
                 PATIENCE,
                 pin!(DecisionGuard::<&InProcess>::asked_encode(

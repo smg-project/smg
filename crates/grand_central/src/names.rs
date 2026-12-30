@@ -2,6 +2,7 @@
 
 #[cfg(feature = "in-process")]
 use std::{collections::HashMap, num::NonZeroU16, sync::PoisonError};
+#[cfg(any(feature = "in-process", feature = "wasm", feature = "controller"))]
 use std::{
     collections::HashSet,
     sync::{Mutex, OnceLock},
@@ -25,20 +26,67 @@ pub const PRESETS: [&str; 10] = [
 /// a controller's shed under a stage `service::client::wire::emptied_by` does not keep.
 pub(crate) const CONTROLLER: &str = "controller";
 
-/// A trace, a shed and a metric's label carry `&'static str` names, so a name read from a document
-/// is leaked here once per distinct name.
-pub(crate) fn intern(name: &str) -> &'static str {
+#[cfg(any(feature = "wasm", feature = "controller"))]
+pub(crate) const MAX_INTERNED_PLUGINS: usize = 1024;
+#[cfg(any(feature = "wasm", feature = "controller"))]
+pub(crate) const MAX_PLUGIN_NAME_BYTES: usize = 256;
+
+#[cfg(any(feature = "wasm", feature = "controller"))]
+fn check_plugin_len(name: &str) -> Result<(), String> {
+    let len = name.len();
+    (len <= MAX_PLUGIN_NAME_BYTES).then_some(()).ok_or_else(|| {
+        format!("plugin name is {len} bytes, over the {MAX_PLUGIN_NAME_BYTES}-byte limit")
+    })
+}
+
+#[cfg(any(feature = "wasm", feature = "controller"))]
+fn plugin_names<R>(f: impl FnOnce(&mut HashSet<&'static str>, usize) -> R) -> R {
+    #[cfg(test)]
+    let f = match tests::with_plugin_table(f) {
+        Ok(out) => return out,
+        Err(f) => f,
+    };
     static NAMES: OnceLock<Mutex<HashSet<&'static str>>> = OnceLock::new();
     let names = NAMES.get_or_init(|| Mutex::new(HashSet::new()));
     let mut guard = names
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if let Some(known) = guard.get(name) {
-        return known;
+    f(&mut guard, MAX_INTERNED_PLUGINS)
+}
+
+#[cfg(any(feature = "wasm", feature = "controller"))]
+pub(crate) fn check_plugin_name(name: &str) -> Result<(), String> {
+    check_plugin_len(name)?;
+    plugin_names(|names, cap| {
+        (names.len() < cap || names.contains(name))
+            .then_some(())
+            .ok_or_else(|| format!("the process already holds {cap} distinct plugin names"))
+    })
+}
+
+/// Entries are never released, so a loader interns a name only once its load has succeeded.
+#[cfg(any(feature = "wasm", feature = "controller"))]
+pub(crate) fn intern_plugin(name: &str) -> Result<&'static str, String> {
+    check_plugin_len(name)?;
+    plugin_names(|names, cap| intern_plugin_among(names, name, cap))
+}
+
+#[cfg(any(feature = "wasm", feature = "controller"))]
+fn intern_plugin_among(
+    names: &mut HashSet<&'static str>,
+    name: &str,
+    cap: usize,
+) -> Result<&'static str, String> {
+    check_plugin_len(name)?;
+    if let Some(&known) = names.get(name) {
+        return Ok(known);
     }
+    (names.len() < cap)
+        .then_some(())
+        .ok_or_else(|| format!("the process already holds {cap} distinct plugin names"))?;
     let leaked: &'static str = Box::leak(name.to_owned().into_boxed_str());
-    guard.insert(leaked);
-    leaked
+    names.insert(leaked);
+    Ok(leaked)
 }
 
 #[cfg(feature = "in-process")]

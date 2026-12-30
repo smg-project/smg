@@ -28,9 +28,10 @@ use tonic::{
 };
 
 use super::{
-    named_leader, next_delay, opens_at_once, replaced, with_sources, ClientIdentity, DialError,
-    Error, LinkKeeper, PemFile, Tls, WatchPositionLost, WorkerFollowerSettings, FIRST_RETRY,
-    REDIRECTS,
+    endpoint_failed, named_leader, next_delay, opens_at_once, replaced, short_dial_timeout,
+    with_sources, Addresses, ClientIdentity, DialError, Error, LinkKeeper, PemFile, Tls,
+    WatchPositionLost, WorkerFollowerSettings, FAILED_COOLDOWN, FIRST_RETRY, MAX_FAILED,
+    MULTI_DIAL_WAIT, REDIRECTS,
 };
 use crate::{
     document::{
@@ -42,7 +43,7 @@ use crate::{
     },
     engine::view::WorkerId,
     service::{
-        client::DecisionUnavailable,
+        client::{DecisionUnavailable, ANSWER_WAIT},
         controller::{
             config::tests::valid, tls::install_crypto_provider, workers::worker_wire, Controller,
             Scope, State, PRINCIPAL_ENTRY,
@@ -54,7 +55,7 @@ use crate::{
     },
     stages::StageRegistry,
     store::{MemoryStore, Position, Reachability, WorkerFacts, WorkerStatus},
-    tests::logs::CapturedLogs,
+    tests::{logs::CapturedLogs, shutdown},
     worker_host::{tests::stand, Members, Objects},
 };
 
@@ -193,9 +194,7 @@ impl Serving {
             )]
             let task = tokio::spawn(async move {
                 controller
-                    .serve(async {
-                        let _ = stopped.await;
-                    })
+                    .serve(shutdown::requested(stopped))
                     .await
                     .unwrap();
             });
@@ -1423,7 +1422,7 @@ async fn an_mtls_keeper_omits_as_told_header_and_refuses_non_mtls_welcome() {
     };
     let link = super::Link::idle();
     let err = dial
-        .redial(&link, &dial.address)
+        .redial(&link, &dial.address, ANSWER_WAIT)
         .await
         .expect_err("welcome with no principal must be refused on an mTLS-configured link");
     assert!(
@@ -1439,7 +1438,7 @@ async fn an_mtls_keeper_omits_as_told_header_and_refuses_non_mtls_welcome() {
     );
 
     let err = dial
-        .redial(&link, &dial.address)
+        .redial(&link, &dial.address, ANSWER_WAIT)
         .await
         .expect_err("AsTold welcome must be refused on an mTLS-configured link");
     assert!(
@@ -1456,7 +1455,7 @@ async fn an_mtls_keeper_omits_as_told_header_and_refuses_non_mtls_welcome() {
     );
 
     let err = dial
-        .redial(&link, &dial.address)
+        .redial(&link, &dial.address, ANSWER_WAIT)
         .await
         .expect_err("mismatched mTLS subject must be refused");
     assert!(
@@ -1472,7 +1471,7 @@ async fn an_mtls_keeper_omits_as_told_header_and_refuses_non_mtls_welcome() {
         "link must not activate after mismatched mTLS subject"
     );
 
-    dial.redial(&link, &dial.address)
+    dial.redial(&link, &dial.address, ANSWER_WAIT)
         .await
         .expect("matching Method::Mtls welcome succeeds");
     time::sleep(Duration::from_millis(20)).await;
@@ -1523,9 +1522,7 @@ async fn an_mtls_replaced_session_warning_names_the_certificate_subject() {
     )]
     let task = tokio::spawn(async move {
         controller
-            .serve(async {
-                let _ = stopped.await;
-            })
+            .serve(shutdown::requested(stopped))
             .await
             .unwrap();
     });
@@ -1561,4 +1558,455 @@ async fn an_mtls_replaced_session_warning_names_the_certificate_subject() {
     second.stop().await;
     stop.send(()).unwrap();
     time::timeout(WAIT, task).await.unwrap().unwrap();
+}
+
+#[test]
+fn endpoint_failed_separates_unreachable_errors_from_clean_and_reachable_answers() {
+    let status = |status: Status| DialError::from(Error::Status(Box::new(status)));
+    let session = |status: Status| DialError::Session(Arc::new(Error::Status(Box::new(status))));
+    assert!(endpoint_failed(&DialError::from(Error::NoAnswer {
+        what: "the dial",
+        wait: ANSWER_WAIT,
+    })));
+    assert!(endpoint_failed(&DialError::from(Error::NoAnswer {
+        what: "the Leader ask",
+        wait: ANSWER_WAIT,
+    })));
+    assert!(!endpoint_failed(&DialError::from(Error::NoAnswer {
+        what: "the session's welcome",
+        wait: ANSWER_WAIT,
+    })));
+    assert!(!endpoint_failed(&DialError::from(Error::NoAnswer {
+        what: "the decide stream's open",
+        wait: ANSWER_WAIT,
+    })));
+    for code in [
+        Status::unavailable("gone"),
+        Status::unknown("broken pipe"),
+        Status::deadline_exceeded("timeout"),
+        Status::internal("h2 reset"),
+        Status::cancelled("dropped"),
+    ] {
+        assert!(endpoint_failed(&status(code.clone())), "{code:?}");
+        assert!(
+            !endpoint_failed(&session(code)),
+            "session end after welcome must not mark endpoint failed"
+        );
+    }
+    assert!(!endpoint_failed(&status(Status::ok("clean"))));
+    assert!(!endpoint_failed(&session(Status::ok("clean"))));
+    assert!(!endpoint_failed(&status(Status::aborted(SESSION_REPLACED))));
+    assert!(!endpoint_failed(&status(Status::failed_precondition(
+        "not leading"
+    ))));
+    assert!(!endpoint_failed(&DialError::from(Error::NotLeader(
+        "b:30100".to_owned()
+    ))));
+    assert!(!endpoint_failed(&DialError::from(Error::BelowFloor {
+        term: 1,
+        floor: 2,
+    })));
+    assert!(!endpoint_failed(&DialError::File {
+        setting: "--tls-ca-cert",
+        path: "ca.pem".to_owned(),
+        source: std::io::Error::new(std::io::ErrorKind::NotFound, "missing"),
+    }));
+}
+
+#[test]
+fn addresses_skip_recently_failed_peers_bound_entries_and_recover_when_all_fail() {
+    let t0 = time::Instant::now();
+    let mut ring = Addresses::of("a:1,b:2,c:3");
+    assert_eq!(ring.next(t0), Some(("a:1", MULTI_DIAL_WAIT)));
+    ring.record_failure("a:1", t0, false);
+    assert!(ring.is_failed("a:1", t0 + Duration::from_secs(1)));
+    assert!(!ring.is_failed("a:1", t0 + FAILED_COOLDOWN));
+    assert_eq!(
+        ring.next(t0 + Duration::from_millis(250)),
+        Some(("b:2", MULTI_DIAL_WAIT))
+    );
+    assert_eq!(
+        ring.next(t0 + Duration::from_millis(500)),
+        Some(("c:3", MULTI_DIAL_WAIT))
+    );
+    assert_eq!(
+        ring.next(t0 + Duration::from_millis(750)),
+        Some(("b:2", MULTI_DIAL_WAIT)),
+        "a:1 skipped while in cooldown"
+    );
+    ring.record_failure("b:2", t0 + Duration::from_millis(750), false);
+    assert_eq!(
+        ring.next(t0 + Duration::from_millis(900)),
+        Some(("c:3", ANSWER_WAIT)),
+        "last non-failed peer with no healthy alternate keeps ANSWER_WAIT"
+    );
+    ring.record_failure("c:3", t0 + Duration::from_secs(1), false);
+    assert_eq!(
+        ring.next(t0 + Duration::from_millis(1_250)),
+        Some(("a:1", ANSWER_WAIT)),
+        "falls back to normal rotation with ANSWER_WAIT when all configured peers failed"
+    );
+    ring.clear_failure("b:2");
+    assert_eq!(
+        ring.next(t0 + Duration::from_millis(1_500)),
+        Some(("b:2", ANSWER_WAIT))
+    );
+    ring.clear_failures();
+    assert!(!ring.is_failed("a:1", t0 + Duration::from_millis(1_500)));
+
+    for i in 0..(MAX_FAILED + 4) {
+        ring.record_failure(
+            &format!("peer-{i}:1"),
+            t0 + Duration::from_millis(i as u64),
+            false,
+        );
+    }
+    assert!(ring.failed.len() <= MAX_FAILED);
+    assert!(!ring.is_failed("peer-0:1", t0 + Duration::from_millis(100)));
+    assert!(ring.is_failed(
+        &format!("peer-{}:1", MAX_FAILED + 3),
+        t0 + Duration::from_millis(100)
+    ));
+
+    let mut same = Addresses::of("a:1,a:1");
+    assert_eq!(same.next(t0), Some(("a:1", ANSWER_WAIT)));
+    let mut eq_v6 = Addresses::of("[2001:0db8::1]:30100,[2001:db8::1]:30100");
+    assert_eq!(eq_v6.next(t0), Some(("[2001:0db8::1]:30100", ANSWER_WAIT)));
+    let mut distinct = Addresses::of("a:1,b:2");
+    assert_eq!(distinct.next(t0), Some(("a:1", MULTI_DIAL_WAIT)));
+}
+
+#[tokio::test(start_paused = true)]
+async fn multi_endpoint_redial_bounds_connect_time_while_single_keeps_answer_wait() {
+    install_crypto_provider();
+    let dir = tempfile::tempdir().unwrap();
+    let ca_path = dir.path().join("ca.pem");
+    let authority = Authority::mint("controller-ca");
+    std::fs::write(&ca_path, &authority.pem).unwrap();
+    let tls = Tls::of(
+        PemFile::of("--tls-ca-cert", ca_path.display().to_string()),
+        None,
+    );
+    let silent = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let hung = silent.local_addr().unwrap();
+    let peer = SocketAddr::from((Ipv4Addr::LOCALHOST, hung.port().wrapping_add(1).max(1)));
+
+    let single = WorkerFollowerSettings::of(hung.to_string(), Some(tls.clone()), "gw".to_owned());
+    let (single_addr, single_wait) = Addresses::of(&single.address)
+        .next(time::Instant::now())
+        .unwrap();
+    let single_err = single
+        .redial(&super::Link::idle(), single_addr, single_wait)
+        .await;
+    assert!(
+        matches!(
+            single_err,
+            Err(DialError::Client(Error::NoAnswer {
+                what: "the dial",
+                wait,
+            })) if wait == ANSWER_WAIT
+        ),
+        "single-endpoint dial keeps ANSWER_WAIT: {single_err:?}"
+    );
+
+    let multi = WorkerFollowerSettings::of(format!("{hung},{peer}"), Some(tls), "gw".to_owned());
+    let (multi_addr, multi_wait) = Addresses::of(&multi.address)
+        .next(time::Instant::now())
+        .unwrap();
+    let multi_err = multi
+        .redial(&super::Link::idle(), multi_addr, multi_wait)
+        .await;
+    assert!(
+        matches!(
+            multi_err,
+            Err(DialError::Client(Error::NoAnswer {
+                what: "the dial",
+                wait,
+            })) if wait == MULTI_DIAL_WAIT
+        ),
+        "multi-endpoint dial bounds connect timeout to MULTI_DIAL_WAIT: {multi_err:?}"
+    );
+}
+
+#[test]
+fn addresses_normalize_equivalent_ipv6_and_case_spellings() {
+    let t0 = time::Instant::now();
+    let mut ring = Addresses::of("[2001:0db8::1]:30100,127.0.0.1:30101");
+    ring.record_failure("[2001:0db8::1]:30100", t0, false);
+    assert!(
+        ring.is_failed("[2001:db8::1]:30100", t0 + Duration::from_secs(1)),
+        "canonical IPv6 redirect matches non-canonical configured spelling"
+    );
+    assert!(
+        ring.is_failed("[2001:0DB8:0:0::1]:030100", t0 + Duration::from_secs(1)),
+        "uppercase IPv6 hex and leading-zero port match the same key"
+    );
+    ring.clear_failure("[2001:db8::1]:30100");
+    assert!(!ring.is_failed("[2001:0db8::1]:30100", t0 + Duration::from_secs(1)));
+
+    ring.record_failure("[2001:db8::1]:30100", t0, false);
+    assert_eq!(
+        ring.next(t0 + Duration::from_millis(250)),
+        Some(("127.0.0.1:30101", ANSWER_WAIT)),
+        "recording failure under canonical IPv6 skips non-canonical configured entry"
+    );
+
+    ring.record_failure("GC-A.Internal:30100", t0, false);
+    assert!(ring.is_failed("gc-a.internal:30100", t0 + Duration::from_secs(1)));
+    assert!(ring.is_failed("gc-a.internal:030100", t0 + Duration::from_secs(1)));
+}
+
+#[test]
+fn addresses_upgrade_short_dial_timeout_peer_to_answer_wait_until_cleared() {
+    assert!(short_dial_timeout(&DialError::from(Error::NoAnswer {
+        what: "the dial",
+        wait: MULTI_DIAL_WAIT,
+    })));
+    assert!(!short_dial_timeout(&DialError::from(Error::NoAnswer {
+        what: "the dial",
+        wait: ANSWER_WAIT,
+    })));
+    assert!(!short_dial_timeout(&DialError::from(Error::NoAnswer {
+        what: "the Leader ask",
+        wait: MULTI_DIAL_WAIT,
+    })));
+    assert!(!short_dial_timeout(&DialError::from(Error::Status(
+        Box::new(Status::unavailable("gone"))
+    ))));
+
+    let t0 = time::Instant::now();
+    let mut ring = Addresses::of("a:1,b:2");
+    assert_eq!(ring.next(t0), Some(("a:1", MULTI_DIAL_WAIT)));
+    ring.record_failure("a:1", t0, true);
+    assert_eq!(
+        ring.next(t0 + Duration::from_secs(1)),
+        Some(("b:2", ANSWER_WAIT)),
+        "a:1 is skipped during cooldown"
+    );
+    let t1 = t0 + FAILED_COOLDOWN;
+    assert_eq!(
+        ring.next(t1),
+        Some(("a:1", ANSWER_WAIT)),
+        "next rotation pick after short-dial timeout gets ANSWER_WAIT even with healthy peer"
+    );
+    ring.record_failure("a:1", t1, false);
+    let t2 = t1 + FAILED_COOLDOWN;
+    assert_eq!(
+        ring.next(t2),
+        Some(("b:2", MULTI_DIAL_WAIT)),
+        "healthy peer keeps MULTI_DIAL_WAIT"
+    );
+    assert_eq!(
+        ring.next(t2),
+        Some(("a:1", MULTI_DIAL_WAIT)),
+        "non-short failure resets slow flag back to MULTI_DIAL_WAIT"
+    );
+
+    let mut three = Addresses::of("a:1,b:2,c:3");
+    assert_eq!(three.next(t0), Some(("a:1", MULTI_DIAL_WAIT)));
+    three.record_failure("a:1", t0, true);
+    assert_eq!(
+        three.next(t0 + Duration::from_secs(1)),
+        Some(("b:2", MULTI_DIAL_WAIT)),
+        "healthy peer retains MULTI_DIAL_WAIT while slow peer cools and another peer is eligible"
+    );
+    assert_eq!(
+        three.next(t0 + Duration::from_secs(1)),
+        Some(("c:3", MULTI_DIAL_WAIT)),
+        "third healthy peer retains MULTI_DIAL_WAIT while slow peer cools"
+    );
+    assert_eq!(
+        three.next(t1),
+        Some(("a:1", ANSWER_WAIT)),
+        "slow peer keeps ANSWER_WAIT after cooldown while healthy peers remain"
+    );
+    assert_eq!(
+        three.next(t1),
+        Some(("b:2", MULTI_DIAL_WAIT)),
+        "healthy peer unaffected while slow peer remains marked slow"
+    );
+    assert_eq!(
+        three.next(t1),
+        Some(("c:3", MULTI_DIAL_WAIT)),
+        "third healthy peer unaffected while slow peer remains marked slow"
+    );
+
+    ring.record_failure("a:1", t2, true);
+    ring.clear_failure("a:1");
+    assert_eq!(ring.next(t2), Some(("b:2", MULTI_DIAL_WAIT)));
+    assert_eq!(
+        ring.next(t2),
+        Some(("a:1", MULTI_DIAL_WAIT)),
+        "clear_failure resets slow flag"
+    );
+
+    ring.record_failure("a:1", t2, true);
+    ring.clear_failures();
+    assert_eq!(ring.next(t2), Some(("b:2", MULTI_DIAL_WAIT)));
+    assert_eq!(
+        ring.next(t2),
+        Some(("a:1", MULTI_DIAL_WAIT)),
+        "clear_failures resets slow flag"
+    );
+
+    let mut v6 = Addresses::of("[2001:0db8::1]:30100,127.0.0.1:30101");
+    assert_eq!(v6.next(t0), Some(("[2001:0db8::1]:30100", MULTI_DIAL_WAIT)));
+    v6.record_failure("[2001:0db8::1]:30100", t0, true);
+    assert_eq!(
+        v6.next(t0 + Duration::from_secs(1)),
+        Some(("127.0.0.1:30101", ANSWER_WAIT))
+    );
+    assert_eq!(
+        v6.next(t1),
+        Some(("[2001:0db8::1]:30100", ANSWER_WAIT)),
+        "IPv6 peer keeps ANSWER_WAIT after cooldown"
+    );
+    v6.clear_failure("[2001:db8::1]:30100");
+    assert_eq!(v6.next(t1), Some(("127.0.0.1:30101", MULTI_DIAL_WAIT)));
+    assert_eq!(
+        v6.next(t1),
+        Some(("[2001:0db8::1]:30100", MULTI_DIAL_WAIT)),
+        "canonical IPv6 clear resets non-canonical configured peer"
+    );
+}
+
+#[tokio::test]
+async fn redirect_dial_on_multi_endpoint_list_keeps_answer_wait() {
+    install_crypto_provider();
+    let dir = tempfile::tempdir().unwrap();
+    let ca_path = dir.path().join("ca.pem");
+    let authority = Authority::mint("controller-ca");
+    std::fs::write(&ca_path, &authority.pem).unwrap();
+    let (server, server_key) = authority.issue("controller");
+    let server_tls = ServerTlsConfig::new().identity(Identity::from_pem(server, server_key));
+
+    let silent = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let hung = silent.local_addr().unwrap();
+    let standby_socket = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let standby = standby_socket.local_addr().unwrap();
+    let routes = Router::new().fallback(move |request: HttpRequest| async move {
+        if request.uri().path().ends_with("/Leader") {
+            return grpc([leads()], "0");
+        }
+        assert!(request.uri().path().ends_with("/Session"));
+        grpc([not_leader(hung)], "9")
+    });
+    let mut served = Served::new();
+    served.spawn(
+        Server::builder()
+            .tls_config(server_tls)
+            .unwrap()
+            .add_routes(Routes::from(routes))
+            .serve_with_incoming(TcpIncoming::from(standby_socket).with_nodelay(Some(true))),
+    );
+
+    let tls = Tls::of(
+        PemFile::of("--tls-ca-cert", ca_path.display().to_string()),
+        None,
+    );
+    let logs = CapturedLogs::start();
+    let dial = WorkerFollowerSettings::of(format!("{standby},{hung}"), Some(tls), "gw".to_owned());
+    let (keeper, _) = keeping(dial, &Arc::new(MemoryStore::new()));
+
+    let _held = time::timeout(WAIT, silent.accept()).await.unwrap().unwrap();
+    time::pause();
+    let expected = format!("no answer within {ANSWER_WAIT:?}: the dial");
+    let mut found = None;
+    for _ in 0..20 {
+        time::advance(Duration::from_millis(500)).await;
+        for _ in 0..5 {
+            tokio::task::yield_now().await;
+        }
+        if let Some(line) = logs
+            .text()
+            .lines()
+            .find(|line| line.contains(&hung.to_string()) && line.contains("no answer within"))
+        {
+            found = Some(line.to_owned());
+            break;
+        }
+    }
+    keeper.stop().await;
+    let line = found.expect("redirect dial timed out and logged retry warning");
+    assert!(
+        line.contains(&expected),
+        "redirect dial must keep ANSWER_WAIT ({ANSWER_WAIT:?}): {line}"
+    );
+}
+
+#[tokio::test]
+async fn rotation_without_healthy_alternate_keeps_answer_wait() {
+    install_crypto_provider();
+    let dir = tempfile::tempdir().unwrap();
+    let ca_path = dir.path().join("ca.pem");
+    let authority = Authority::mint("controller-ca");
+    std::fs::write(&ca_path, &authority.pem).unwrap();
+    let tls = Tls::of(
+        PemFile::of("--tls-ca-cert", ca_path.display().to_string()),
+        None,
+    );
+    let hung = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let dead = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let hung_addr = hung.local_addr().unwrap();
+    let dead_addr = dead.local_addr().unwrap();
+
+    let logs = CapturedLogs::start();
+    let dial = WorkerFollowerSettings::of(
+        format!("{hung_addr},{dead_addr}"),
+        Some(tls),
+        "gw".to_owned(),
+    );
+    let (keeper, _) = keeping(dial, &Arc::new(MemoryStore::new()));
+
+    let timeout_lines = || {
+        logs.text()
+            .lines()
+            .filter(|line| line.contains("no answer within"))
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    };
+
+    let _first = time::timeout(WAIT, hung.accept()).await.unwrap().unwrap();
+    time::pause();
+    for _ in 0..20 {
+        if !timeout_lines().is_empty() {
+            break;
+        }
+        time::advance(Duration::from_millis(500)).await;
+        for _ in 0..5 {
+            tokio::task::yield_now().await;
+        }
+    }
+    time::resume();
+
+    let closed = time::timeout(WAIT, dead.accept()).await.unwrap().unwrap();
+    drop(closed);
+
+    let _fallback = time::timeout(WAIT, hung.accept()).await.unwrap().unwrap();
+    time::pause();
+    for _ in 0..20 {
+        if timeout_lines().len() >= 2 {
+            break;
+        }
+        time::advance(Duration::from_millis(500)).await;
+        for _ in 0..5 {
+            tokio::task::yield_now().await;
+        }
+    }
+    keeper.stop().await;
+
+    let lines = timeout_lines();
+    assert!(lines.len() >= 2, "expected two dial timeouts: {lines:?}");
+    assert!(
+        lines[0].contains(&hung_addr.to_string())
+            && lines[0].contains(&format!("no answer within {MULTI_DIAL_WAIT:?}: the dial")),
+        "first rotation pick with healthy alternate uses MULTI_DIAL_WAIT: {}",
+        lines[0]
+    );
+    assert!(
+        lines[1].contains(&hung_addr.to_string())
+            && lines[1].contains(&format!("no answer within {ANSWER_WAIT:?}: the dial")),
+        "all-in-cooldown fallback keeps ANSWER_WAIT: {}",
+        lines[1]
+    );
 }

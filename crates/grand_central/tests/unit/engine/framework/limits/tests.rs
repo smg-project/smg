@@ -72,6 +72,31 @@ impl Limit {
         self.unsaid(|cause| said.push(cause));
         said
     }
+
+    #[cfg(feature = "controller")]
+    pub(crate) fn hold_plain_shard(&self, index: usize) -> impl Sized + '_ {
+        let Slot::Plain(Counters::Tenants(tenants)) = &self.state().counters else {
+            panic!("plain tenant limit");
+        };
+        tenants.hold_shard(index)
+    }
+
+    #[cfg(feature = "controller")]
+    pub(crate) fn set_plain_over_bound(&self, key: u64, at: Option<u64>) {
+        let Slot::Plain(Counters::Tenants(tenants)) = &self.state().counters else {
+            panic!("plain tenant limit");
+        };
+        tenants.set_over_bound(key, at);
+    }
+
+    #[cfg(feature = "controller")]
+    pub(crate) fn dirty_is_reset(&self) -> bool {
+        match &self.state().counters {
+            Slot::Plain(Counters::Tenants(t)) => t.dirty_is_reset(),
+            Slot::ByKind(Counters::Tenants(t)) => t.dirty_is_reset(),
+            _ => false,
+        }
+    }
 }
 
 impl<const N: usize> Counters<N> {
@@ -218,13 +243,14 @@ fn each_tenant_has_a_counter_of_its_own() {
 }
 
 #[test]
-fn a_request_that_states_no_tenant_passes_a_limit_by_tenant_uncounted() {
+fn a_request_that_states_no_tenant_shares_a_fallback_budget_under_a_limit_by_tenant() {
     let by_tenant = Limit::new(RateLimitBy::Tenant, Some(1), None, 1.0);
-    for _ in 0..3 {
-        assert_eq!(by_tenant.charge(NOBODY, 0, 0, |_| ()), Answer::NoTenant);
-    }
-    assert_eq!(by_tenant.held(), 0, "no counter is kept for it");
-    assert_eq!(by_tenant.counted("no-tenant"), 3);
+    assert_eq!(by_tenant.charge(NOBODY, 0, 0, |_| ()), Answer::NoTenant);
+    assert_eq!(by_tenant.charge(NOBODY, 0, 0, |_| ()), Answer::WouldRefuse);
+    assert_eq!(by_tenant.charge(NOBODY, 0, 0, |_| ()), Answer::WouldRefuse);
+    assert_eq!(by_tenant.held(), 0, "no tracked tenant slot is taken");
+    assert_eq!(by_tenant.counted("no-tenant"), 1);
+    assert_eq!(by_tenant.counted("would-refuse"), 2);
     let by_admission = Limit::new(RateLimitBy::Admission, Some(1), None, 1.0);
     assert_eq!(
         by_admission.charge(NOBODY, 0, 0, |_| ()),
@@ -239,7 +265,7 @@ fn a_request_that_states_no_tenant_passes_a_limit_by_tenant_uncounted() {
 }
 
 #[test]
-fn a_limit_counts_tenants_to_its_bound_and_a_new_one_past_it_passes_uncounted() {
+fn a_limit_counts_tenants_to_its_bound_and_overflow_tenants_share_a_fallback_budget() {
     let limit = Limit::new(RateLimitBy::Tenant, Some(1), None, 1.0);
     for number in 0..TENANTS as u64 {
         assert_eq!(
@@ -249,10 +275,16 @@ fn a_limit_counts_tenants_to_its_bound_and_a_new_one_past_it_passes_uncounted() 
     }
     assert_eq!(limit.held(), TENANTS);
     let new = tenant(TENANTS as u64);
+    let newer = tenant(TENANTS as u64 + 1);
     assert_eq!(
         limit.charge(new, 0, MINUTE, |_| ()),
         Answer::PastBound,
-        "the table is full"
+        "the table is full: first overflow request takes the shared fallback budget"
+    );
+    assert_eq!(
+        limit.charge(newer, 0, MINUTE, |_| ()),
+        Answer::WouldRefuse,
+        "the shared overflow fallback budget is spent"
     );
     assert_eq!(
         limit.held(),
@@ -268,6 +300,7 @@ fn a_limit_counts_tenants_to_its_bound_and_a_new_one_past_it_passes_uncounted() 
     assert_eq!(limit.held(), 0);
     assert_eq!(limit.charge(new, 0, 3 * MINUTE, |_| ()), Answer::Passed);
     assert_eq!(limit.counted("past-bound"), 1);
+    assert_eq!(limit.counted("would-refuse"), 2);
 }
 
 #[test]
@@ -416,7 +449,8 @@ fn tenants_that_race_for_the_last_places_never_take_a_table_past_its_bound() {
         "eight threads brought twice the bound of tenants"
     );
     assert_eq!(limit.counted("passed"), TENANTS as u64);
-    assert_eq!(limit.counted("past-bound"), TENANTS as u64);
+    assert_eq!(limit.counted("past-bound"), 1);
+    assert_eq!(limit.counted("would-refuse"), TENANTS as u64 - 1);
 }
 
 #[test]

@@ -1,4 +1,4 @@
-shows: A pd-pair binding's per-side shadow records shadow decisions for both prefill and decode without sending traffic to the shadow's picks.
+shows: A pd-pair binding's per-side compare profile records compare decisions for both prefill and decode without sending traffic to the compare profile's picks.
 
 workers:
   - name: p1
@@ -46,18 +46,18 @@ expect:
       labels: { policy: live_d }
       is: 6
   - metric:
-      name: smg_policy_shadow_decisions_total
+      name: smg_policy_compare_decisions_total
       labels: { binding: "1", side: prefill, kind: agreed }
       is: 3
   - metric:
-      name: smg_policy_shadow_decisions_total
+      name: smg_policy_compare_decisions_total
       labels: { binding: "1", side: prefill, kind: other-target }
       is: 3
   - metric:
-      name: smg_policy_shadow_decisions_total
+      name: smg_policy_compare_decisions_total
       labels: { binding: "1", side: decode, kind: agreed }
       is: 3
   - metric:
-      name: smg_policy_shadow_decisions_total
+      name: smg_policy_compare_decisions_total
       labels: { binding: "1", side: decode, kind: other-target }
       is: 3

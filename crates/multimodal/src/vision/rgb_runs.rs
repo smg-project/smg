@@ -444,7 +444,7 @@ pub(crate) mod avx2 {
 
     #[inline]
     #[target_feature(enable = "avx2")]
-    pub(in crate::vision) fn deinterleave16(run: [u8; 48]) -> [[u8; 16]; 3] {
+    pub(crate) fn deinterleave16(run: [u8; 48]) -> [[u8; 16]; 3] {
         let words: [__m128i; 3] = bytemuck::must_cast(run);
         [
             bytemuck::must_cast(plane16(words, &RED16)),

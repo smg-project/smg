@@ -1,7 +1,7 @@
 use std::fmt::Display;
 
 use axum::{
-    http::{HeaderValue, StatusCode},
+    http::{HeaderMap, HeaderValue, StatusCode},
     response::{IntoResponse, Response},
     Json,
 };
@@ -10,6 +10,7 @@ use regex::Regex;
 use serde::Serialize;
 use serde_json::Value;
 use smg_data_connector::StorageFailure;
+use tracing::{debug, warn};
 
 #[derive(Serialize)]
 struct ErrorResponse<'a> {
@@ -42,6 +43,18 @@ pub fn is_admission_refusal(code: &str) -> bool {
 
 #[derive(Clone)]
 struct GatewayErrorCode(String);
+
+#[derive(Clone, Copy)]
+struct ClientFault;
+
+/// Marks a non-400 error response (such as 424 for an unknown MCP server label) as a client fault.
+pub fn mark_client_fault<B>(response: &mut Response<B>) {
+    response.extensions_mut().insert(ClientFault);
+}
+
+pub fn is_client_fault<B>(response: &Response<B>) -> bool {
+    response.extensions().get::<ClientFault>().is_some()
+}
 
 /// Attach the gateway error code to `response` as a local extension and, when it is a valid header
 /// value, as `X-SMG-Error-Code`.
@@ -172,6 +185,74 @@ static ORG_ID_RE: Lazy<Regex> = Lazy::new(|| {
 )]
 static PROJ_ID_RE: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"(?i)\s*\bproject proj_\S+").expect("static regex pattern is valid"));
+
+/// The error type and code an upstream's error names. Its message may quote the request, so a log
+/// line above DEBUG takes these and never the body.
+pub(crate) fn error_type_and_code(payload: &Value) -> (Option<String>, Option<String>) {
+    const SHOWN: usize = 64;
+    let error = payload.get("error").unwrap_or(payload);
+    let field = |name| match error.get(name)? {
+        Value::String(text) => Some(text.chars().take(SHOWN).collect()),
+        Value::Number(number) => Some(number.to_string()),
+        _ => None,
+    };
+    (field("type"), field("code"))
+}
+
+/// The request field an upstream's error names, without the path below it, which may hold names the
+/// caller chose.
+fn error_param(payload: &Value) -> Option<&str> {
+    let path = payload
+        .get("error")
+        .unwrap_or(payload)
+        .get("param")?
+        .as_str()?;
+    let field = path.split(['.', '[']).next()?;
+    let is_a_field = (1..=64).contains(&field.len())
+        && field.bytes().all(|b| b.is_ascii_lowercase() || b == b'_');
+    is_a_field.then_some(field)
+}
+
+/// The ID a provider gave the request, for its support: OpenAI's header, then Anthropic's.
+pub(crate) fn upstream_request_id(headers: &HeaderMap) -> Option<&str> {
+    ["x-request-id", "request-id"].iter().find_map(|name| {
+        let id = headers.get(*name)?.to_str().ok()?;
+        (1..=SHOWN_BYTES).contains(&id.len()).then_some(id)
+    })
+}
+
+/// A name or an ID that a model or provider wrote, cut to a length a log line can hold.
+#[cfg(any(feature = "anthropic", feature = "openai"))]
+pub(crate) fn shown(text: &str) -> &str {
+    &text[..text.floor_char_boundary(SHOWN_BYTES)]
+}
+
+const SHOWN_BYTES: usize = 128;
+
+/// The most of an upstream's error body that one DEBUG line holds.
+const DEBUG_BODY_BYTES: usize = 8 * 1024;
+
+pub(crate) fn warn_upstream_error(
+    model: &str,
+    status: StatusCode,
+    headers: &HeaderMap,
+    body: &str,
+) {
+    let payload: Value = serde_json::from_str(body).unwrap_or_default();
+    let (error_type, error_code) = error_type_and_code(&payload);
+    warn!(
+        model = %model,
+        status = %status,
+        error_type,
+        error_code,
+        error_param = error_param(&payload),
+        upstream_request_id = upstream_request_id(headers),
+        body_bytes = body.len(),
+        "Upstream error"
+    );
+    let shown = &body[..body.floor_char_boundary(DEBUG_BODY_BYTES)];
+    debug!(model = %model, body = shown, "Upstream error body");
+}
 
 /// Returns the original body if parsing or reserialization fails.
 pub fn sanitize_error_body(body: &str) -> String {

@@ -8,7 +8,7 @@ fn failed_poll(monitor: &WorkerMonitor, worker: &Arc<dyn Worker>) {
         run,
         worker.model_id(),
         members,
-        vec![PollAnswer::new(Instant::now(), None, engine)]
+        vec![PollAnswer::new(Instant::now(), 0, None, engine)]
     ));
 }
 

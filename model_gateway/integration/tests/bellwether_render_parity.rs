@@ -1599,6 +1599,10 @@ fn recorded_with(provenance: &Value) -> String {
         .to_string()
 }
 
+/// The standalone chat template files read beside the vocabulary, each when the checkpoint serves
+/// it. Keep this list identical to the other bellwether harness's because both share the cache.
+const TEMPLATES: [&str; 2] = ["chat_template.jinja", "chat_template.json"];
+
 /// Keep this list and order identical to the tokenizer harness's because both share the cache.
 /// Use the first complete vocabulary, including both files for the paired format. `tekken.json`
 /// comes first, as the loader prefers it to a `tokenizer.json` beside it.
@@ -1609,14 +1613,13 @@ const VOCABULARIES: [&[&str]; 4] = [
     &["vocab.json", "merges.txt"],
 ];
 
-/// Prefer a Hugging Face snapshot at the pinned revision. Otherwise cache downloads under
-/// `.tokenizer_cache/bellwether/<slug>/<revision>/`. A checkpoint may ship a chat template
-/// separately from `tokenizer_config.json`, or a self-contained `tekken.json` with no
-/// `tokenizer_config.json`. Renderer detection uses `config.json` when present.
+/// Cache downloads under `.tokenizer_cache/bellwether/<slug>/<revision>/`. The Hugging Face cache
+/// is not read: it holds only what some loader asked for, so a snapshot can lack a template,
+/// `config.json` or the vocabulary the download would pick, and render differently from it. A
+/// checkpoint may ship a chat template separately from `tokenizer_config.json`, or a self-contained
+/// `tekken.json` with no `tokenizer_config.json`. Renderer detection uses `config.json` when
+/// present.
 fn tokenizer_dir(model: &str, revision: &str, slug: &str) -> Result<PathBuf, String> {
-    if let Some(snapshot) = hf_cache_snapshot(model, revision) {
-        return Ok(snapshot);
-    }
     let dir = PathBuf::from(CACHE_DIR).join(slug).join(revision);
     fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
     let client = smg::server::blocking_http_client();
@@ -1638,22 +1641,16 @@ fn tokenizer_dir(model: &str, revision: &str, slug: &str) -> Result<PathBuf, Str
                 )
             },
         )?;
-        for (file, min_bytes) in [
-            ("chat_template.jinja", 1),
-            ("chat_template.json", 1),
-            ("config.json", 50),
-        ] {
-            download(&client, HUB, model, revision, &dir, file, min_bytes)?;
+        for file in TEMPLATES {
+            download(&client, HUB, model, revision, &dir, file, 1)?;
         }
+        download(&client, HUB, model, revision, &dir, "config.json", 50)?;
         return Ok(dir);
     }
-    for (file, min_bytes) in [
-        ("chat_template.jinja", 1),
-        ("chat_template.json", 1),
-        ("config.json", 50),
-    ] {
-        download(&client, HUB, model, revision, &dir, file, min_bytes)?;
+    for file in TEMPLATES {
+        download(&client, HUB, model, revision, &dir, file, 1)?;
     }
+    download(&client, HUB, model, revision, &dir, "config.json", 50)?;
     let mut vocabulary = None;
     for files in VOCABULARIES {
         let mut whole = true;
@@ -1719,33 +1716,6 @@ fn download(
     fs::rename(&part, &path)
         .map_err(|e| format!("cannot rename {} into place: {e}", part.display()))?;
     Ok(Some(path))
-}
-
-/// Use the `huggingface_hub` cache layout (default `~/.cache/huggingface/hub`).
-/// Assume the snapshot includes any separate chat template the checkpoint ships.
-fn hf_cache_snapshot(model: &str, revision: &str) -> Option<PathBuf> {
-    let hub = std::env::var_os("HF_HUB_CACHE")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HF_HOME").map(|home| PathBuf::from(home).join("hub")))
-        .or_else(|| {
-            std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".cache/huggingface/hub"))
-        })?;
-    snapshot_under(&hub, model, revision)
-}
-
-/// A usable snapshot needs `tokenizer_config.json` and one complete vocabulary. One that holds only
-/// `tekken.json` is not taken: a Mistral loader's cache holds it without `tokenizer_config.json`
-/// even for a checkpoint that serves one, so the download asks the Hub instead.
-fn snapshot_under(hub: &Path, model: &str, revision: &str) -> Option<PathBuf> {
-    let dir = hub
-        .join(format!("models--{}", model.replace('/', "--")))
-        .join("snapshots")
-        .join(revision);
-    (dir.join("tokenizer_config.json").is_file()
-        && VOCABULARIES
-            .iter()
-            .any(|files| files.iter().all(|file| dir.join(file).is_file())))
-    .then_some(dir)
 }
 
 // The run's own checks, on fixture trees the tests below write.
@@ -2009,54 +1979,6 @@ fn sets_without_a_sets_toml_stop_the_run() {
         .err()
         .expect("sets with no sets.toml to check them against should stop the run");
     assert!(error.contains("sets.toml"), "{error}");
-}
-
-#[test]
-fn a_cache_snapshot_with_any_whole_vocabulary_is_the_tokenizer_dir() {
-    let revision = "0123456789abcdef0123456789abcdef01234567";
-    let snapshot = |model: &str, files: &[&str]| -> Vec<(String, String)> {
-        files
-            .iter()
-            .map(|file| {
-                (
-                    format!(
-                        "models--{}/snapshots/{revision}/{file}",
-                        model.replace('/', "--")
-                    ),
-                    String::from("{}"),
-                )
-            })
-            .collect()
-    };
-    let files = [
-        snapshot("org/json", &["tokenizer_config.json", "tokenizer.json"]),
-        snapshot("org/tiktoken", &["tokenizer_config.json", "tiktoken.model"]),
-        snapshot(
-            "org/pair",
-            &["tokenizer_config.json", "vocab.json", "merges.txt"],
-        ),
-        snapshot("org/tekken", &["tekken.json"]),
-        snapshot("org/half-pair", &["tokenizer_config.json", "vocab.json"]),
-        snapshot("org/no-config", &["vocab.json", "merges.txt"]),
-    ]
-    .concat();
-    let files: Vec<(&str, &str)> = files
-        .iter()
-        .map(|(path, contents)| (path.as_str(), contents.as_str()))
-        .collect();
-    let hub = tree(&files).unwrap();
-    for (model, found) in [
-        ("org/json", true),
-        ("org/tiktoken", true),
-        ("org/pair", true),
-        ("org/tekken", false),
-        ("org/half-pair", false),
-        ("org/no-config", false),
-        ("org/absent", false),
-    ] {
-        let snapshot = snapshot_under(hub.path(), model, revision);
-        assert_eq!(snapshot.is_some(), found, "{model}: {snapshot:?}");
-    }
 }
 
 #[test]

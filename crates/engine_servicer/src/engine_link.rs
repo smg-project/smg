@@ -9,6 +9,7 @@ use engine_zmq_adapter::{connect_with_eos, EosTokenIds, Handshake, ZmqEngineClie
 use engine_zmq_client::{EngineId, EngineLiveness, LoadSignal, StartupBudget};
 use llm_tokenizer::traits::Tokenizer;
 use openai_protocol::worker::RuntimeType;
+use tokio::sync::watch;
 use tracing::{error, info, warn};
 
 use crate::{record_error, servicer_config::SilenceBounds, SharedError};
@@ -269,6 +270,10 @@ impl EngineLink {
         if let Some(client) = self.client.get() {
             client.note_progress();
         }
+    }
+
+    pub(crate) fn closed(&self) -> Option<watch::Receiver<bool>> {
+        self.client.get().map(ZmqEngineClient::closed)
     }
 }
 

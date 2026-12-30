@@ -32,7 +32,11 @@ use smg_grpc_client::{
     vllm_proto::{self as vllm, generate_complete::MatchedStop as VllmMatchedStop},
     RequestDeadline,
 };
-use smg_worker::{health::liveness, identity::basic::Worker, runtime::WorkerRuntime};
+use smg_worker::{
+    health::liveness,
+    identity::basic::Worker,
+    runtime::{EngineActivity, WorkerRuntime},
+};
 use tokio::time::error::Elapsed;
 
 use crate::routers::{
@@ -254,6 +258,18 @@ impl ProtoGenerateResponse {
         }
     }
 
+    /// Whether this frame carries neither a chunk nor a terminal completion (for example, a late
+    /// SGLang preprocessing `media_identity` control frame).
+    pub(crate) fn is_control_frame(&self) -> bool {
+        match self {
+            Self::Sglang(resp) => resp.response.is_none(),
+            Self::Vllm(resp) => resp.response.is_none(),
+            Self::Trtllm(resp) => resp.response.is_none(),
+            Self::Mlx(resp) => resp.response.is_none(),
+            Self::TokenSpeed(resp) => resp.response.is_none(),
+        }
+    }
+
     pub(crate) fn carries_output_tokens(&self) -> bool {
         macro_rules! carries {
             ($wire:ident, $response:expr) => {
@@ -310,39 +326,36 @@ impl ProtoGenerateResponse {
         }
     }
 
-    pub(crate) fn complete_counts(&self) -> Option<(u32, u32, u32)> {
-        macro_rules! of_complete {
-            ($wire:ident, $response:expr) => {
-                match &$response.response {
-                    Some($wire::generate_response::Response::Complete(complete)) => Some((
-                        complete.prompt_tokens,
-                        complete.completion_tokens,
-                        complete.cached_tokens,
-                    )),
-                    Some($wire::generate_response::Response::Chunk(_)) | None => None,
+    fn frame_counts(&self) -> Option<FrameCounts> {
+        macro_rules! of_frame {
+            ($wire:ident, $r:expr, $idx:ident, $is_delta:expr) => {
+                match &$r.response {
+                    Some($wire::generate_response::Response::Complete(c)) => Some(FrameCounts {
+                        index: c.$idx,
+                        prompt: c.prompt_tokens,
+                        tokens: c.completion_tokens,
+                        chunk_reported: None,
+                        cached: c.cached_tokens,
+                        is_delta: $is_delta,
+                    }),
+                    Some($wire::generate_response::Response::Chunk(c)) => Some(FrameCounts {
+                        index: c.$idx,
+                        prompt: c.prompt_tokens,
+                        tokens: c.token_ids.len() as u32,
+                        chunk_reported: Some(c.completion_tokens),
+                        cached: c.cached_tokens,
+                        is_delta: $is_delta,
+                    }),
+                    None => None,
                 }
             };
         }
         match self {
-            Self::Sglang(response) => of_complete!(sglang, response),
-            Self::Vllm(response) => of_complete!(vllm, response),
-            Self::Trtllm(response) => of_complete!(trtllm, response),
-            Self::Mlx(response) => of_complete!(mlx, response),
-            Self::TokenSpeed(response) => of_complete!(tokenspeed, response),
-        }
-    }
-
-    /// A `Delta` stream's `Complete` restates the last chunk's tokens; a `Cumulative` stream's
-    /// `Complete` reports the output whole.
-    pub(crate) fn delta_tokens(&self) -> Option<u32> {
-        match self {
-            Self::Vllm(response) => match &response.response {
-                Some(vllm::generate_response::Response::Chunk(chunk)) => {
-                    Some(chunk.token_ids.len() as u32)
-                }
-                Some(vllm::generate_response::Response::Complete(_)) | None => None,
-            },
-            Self::Sglang(_) | Self::Trtllm(_) | Self::Mlx(_) | Self::TokenSpeed(_) => None,
+            Self::Sglang(r) => of_frame!(sglang, r, index, false),
+            Self::Vllm(r) => of_frame!(vllm, r, index, true),
+            Self::Trtllm(r) => of_frame!(trtllm, r, sequence_index, false),
+            Self::Mlx(r) => of_frame!(mlx, r, index, false),
+            Self::TokenSpeed(r) => of_frame!(tokenspeed, r, index, false),
         }
     }
 
@@ -728,7 +741,7 @@ pub enum ProtoStream {
 }
 
 /// Lies under the stream's tracked layer and is the one reader that tells a worker's end from a
-/// client's leaving; a stream dropped before its end tells nothing.
+/// client's leaving; a stream dropped early still flushes counts gathered so far.
 pub struct ReportedStream {
     inner: ProtoStream,
     end: CountedEnd,
@@ -736,13 +749,51 @@ pub struct ReportedStream {
     noted: Option<Arc<AtomicU32>>,
 }
 
+// Validated requests cap `n` at 128; bound the per-choice table against stray backend indices
+// and sum overflow `Complete` frames inline.
+const MAX_REPORTED_CHOICES: usize = 4096;
+
+struct FrameCounts {
+    index: u32,
+    prompt: u32,
+    tokens: u32,
+    chunk_reported: Option<u32>,
+    cached: u32,
+    is_delta: bool,
+}
+
+/// Clean delta ends count chunks (`CompletionTokenTracker` parity); error `Complete` takes max.
+#[derive(Clone, Copy, Default)]
+struct ChoiceTokens {
+    chunk_tokens: Option<u32>,
+    chunk_reported: u32,
+    completed: Option<u32>,
+    error_complete: bool,
+    cached: u32,
+}
+
+impl ChoiceTokens {
+    #[inline(always)]
+    fn output(self, is_delta: bool) -> u32 {
+        match (is_delta, self.chunk_tokens, self.completed) {
+            (true, Some(n), _) if !self.error_complete => n,
+            (true, chunks, c) => chunks.unwrap_or(0).max(c.unwrap_or(0)),
+            (false, _, Some(n)) => n,
+            (false, chunks, None) => chunks.unwrap_or(0).max(self.chunk_reported),
+        }
+    }
+}
+
 #[derive(Default)]
 struct CountedEnd {
     handle: RequestEnd,
     tokens_in: u32,
-    tokens_out: u32,
     tokens_cached: u32,
-    by_chunks: bool,
+    choice0: ChoiceTokens,
+    extra_choices: Vec<ChoiceTokens>,
+    overflow_completed: u32,
+    completed_cached: u32,
+    is_delta: bool,
     side: Side,
     ttft_stated: bool,
     ttft_from: Option<Instant>,
@@ -758,17 +809,72 @@ enum Side {
 
 impl CountedEnd {
     #[inline(always)]
-    fn count(&mut self, prompt: u32, output: u32) {
-        self.tokens_in = self.tokens_in.max(prompt);
-        if !self.by_chunks {
-            self.tokens_out = self.tokens_out.saturating_add(output);
+    fn choice_mut(&mut self, index: u32) -> Option<&mut ChoiceTokens> {
+        if index == 0 {
+            return Some(&mut self.choice0);
+        }
+        let slot = usize::try_from(index - 1)
+            .ok()
+            .filter(|&s| s < MAX_REPORTED_CHOICES - 1)?;
+        if self.extra_choices.len() <= slot {
+            self.extra_choices.resize(slot + 1, ChoiceTokens::default());
+        }
+        self.extra_choices.get_mut(slot)
+    }
+
+    #[inline(always)]
+    fn record_frame(&mut self, f: FrameCounts, err: bool) {
+        self.is_delta = f.is_delta;
+        self.tokens_in = self.tokens_in.max(f.prompt);
+        let update_cached = !err || f.prompt != 0 || f.cached != 0;
+        if f.chunk_reported.is_none() && update_cached {
+            self.completed_cached = self.completed_cached.max(f.cached);
+        }
+        let Some(c) = self.choice_mut(f.index) else {
+            if f.chunk_reported.is_none() {
+                self.overflow_completed = self.overflow_completed.saturating_add(f.tokens);
+            }
+            return;
+        };
+        if let Some(reported) = f.chunk_reported {
+            c.cached = f.cached;
+            c.chunk_tokens = Some(c.chunk_tokens.unwrap_or(0).saturating_add(f.tokens));
+            c.chunk_reported = c.chunk_reported.max(reported);
+        } else {
+            if update_cached {
+                c.cached = 0;
+            }
+            if !err || f.tokens != 0 {
+                c.error_complete |= err;
+                c.completed = Some(if err {
+                    f.tokens
+                        .max(c.chunk_tokens.unwrap_or(0))
+                        .max(c.chunk_reported)
+                } else {
+                    c.completed.unwrap_or(0).saturating_add(f.tokens)
+                });
+            }
         }
     }
 
     #[inline(always)]
-    fn count_chunk(&mut self, delta: u32) {
-        self.by_chunks = true;
-        self.tokens_out = self.tokens_out.saturating_add(delta);
+    fn tokens_out(&self) -> u32 {
+        let first = self.choice0.output(self.is_delta);
+        self.extra_choices
+            .iter()
+            .fold(first, |sum, c| sum.saturating_add(c.output(self.is_delta)))
+            .saturating_add(self.overflow_completed)
+    }
+
+    #[inline(always)]
+    fn tokens_cached(&self) -> u32 {
+        if self.side == Side::Decode {
+            return self.tokens_cached;
+        }
+        let first = self.choice0.cached.max(self.completed_cached);
+        self.extra_choices
+            .iter()
+            .fold(first, |m, c| m.max(c.cached))
     }
 }
 
@@ -781,6 +887,12 @@ impl ReportedStream {
         more_ahead: bool,
     ) {
         match item {
+            Some(Ok(response)) if response.engine_error() => {
+                if let Some(f) = response.frame_counts() {
+                    self.record_frame_of(f, true);
+                }
+                self.ended(Some(Some(&tonic::Status::internal(ENGINE_ERROR_MESSAGE))));
+            }
             Some(Ok(response)) => {
                 if let Some(from) = self.end.ttft_from {
                     if (!self.end.ttft_stated || read_ahead.is_some())
@@ -792,18 +904,21 @@ impl ReportedStream {
                         self.end.ttft_from = None;
                     }
                 }
-                if let Some((prompt, output, cached)) = response.complete_counts() {
-                    if self.end.side != Side::Single {
-                        return self.pair_side_counts(prompt, output, cached);
-                    }
-                    self.end.tokens_cached = self.end.tokens_cached.max(cached);
-                    self.end.count(prompt, output);
-                } else if let Some(delta) = response.delta_tokens() {
-                    self.end.count_chunk(delta);
+                if let Some(f) = response.frame_counts() {
+                    self.record_frame_of(f, false);
                 }
             }
-            Some(Err(status)) => self.ended(Some(status)),
-            None => self.ended(None),
+            Some(Err(status)) => self.ended(Some(Some(status))),
+            None => self.ended(Some(None)),
+        }
+    }
+
+    #[inline(always)]
+    fn record_frame_of(&mut self, f: FrameCounts, err: bool) {
+        if self.end.side != Side::Prefill {
+            self.end.record_frame(f, err);
+        } else if !err || f.prompt != 0 || f.cached != 0 {
+            self.note_prefill_cached(f.index, f.cached, f.chunk_reported.is_none());
         }
     }
 
@@ -820,37 +935,41 @@ impl ReportedStream {
     }
 
     #[inline(always)]
-    fn ended(&mut self, failure: Option<&tonic::Status>) {
+    fn ended(&mut self, report: Option<Option<&tonic::Status>>) {
         if self.end.side != Side::Single {
-            return self.pair_side_ended(failure);
+            return self.pair_side_ended(report);
         }
-        self.tell(failure);
+        self.tell(report);
     }
 
     #[inline(always)]
-    fn tell(&mut self, failure: Option<&tonic::Status>) {
-        let counted = std::mem::take(&mut self.end);
-        let mut end = counted.handle;
+    fn tell(&mut self, report: Option<Option<&tonic::Status>>) {
+        let mut counted = std::mem::take(&mut self.end);
+        let mut end = std::mem::take(&mut counted.handle);
         let shared = self.among.take();
-        if failure.is_none() {
+        let tokens_out = counted.tokens_out();
+        if counted.tokens_in != 0 || tokens_out != 0 {
             // The cached part is held to the prompt this end states: an end that states no prompt
             // states none of it. A part of zero is stated by no call: nobody stated one.
-            let cached = counted.tokens_cached.min(counted.tokens_in);
+            let cached = counted.tokens_cached().min(counted.tokens_in);
             match &shared {
                 Some(shared) => {
-                    shared.add_tokens(counted.tokens_in, counted.tokens_out);
+                    shared.add_tokens(counted.tokens_in, tokens_out);
                     if cached != 0 {
                         shared.add_cached_tokens(cached);
                     }
                 }
                 None => {
-                    end.add_tokens(counted.tokens_in, counted.tokens_out);
+                    end.add_tokens(counted.tokens_in, tokens_out);
                     if cached != 0 {
                         end.add_cached_tokens(cached);
                     }
                 }
             }
         }
+        let Some(failure) = report else {
+            return;
+        };
         if let Some(shared) = shared {
             end = shared.take(failure.is_some());
         }
@@ -863,10 +982,15 @@ impl ReportedStream {
     /// The prefill side notes the cached count at once, as its reader may stop at this frame and
     /// drop the stream unread.
     #[inline(never)]
-    fn pair_side_counts(&mut self, prompt: u32, output: u32, cached: u32) {
-        if self.end.side != Side::Prefill {
-            self.end.count(prompt, output);
-        } else if cached > self.end.tokens_cached {
+    fn note_prefill_cached(&mut self, index: u32, cached: u32, is_complete: bool) {
+        if is_complete {
+            self.end.completed_cached = self.end.completed_cached.max(cached);
+        }
+        if let Some(c) = self.end.choice_mut(index) {
+            c.cached = if is_complete { 0 } else { cached };
+        }
+        let cached = self.end.tokens_cached();
+        if cached != self.end.tokens_cached {
             self.end.tokens_cached = cached;
             if let Some(noted) = &self.noted {
                 noted.store(cached, Ordering::Relaxed);
@@ -877,14 +1001,22 @@ impl ReportedStream {
     /// The prefill side tells no end; the decode side takes up what the prefill side noted in their
     /// shared cell, since a pair's prefill is read ahead of its decode's end.
     #[inline(never)]
-    fn pair_side_ended(&mut self, failure: Option<&tonic::Status>) {
+    fn pair_side_ended(&mut self, report: Option<Option<&tonic::Status>>) {
         if self.end.side == Side::Prefill {
             return;
         }
         if let Some(noted) = &self.noted {
             self.end.tokens_cached = noted.load(Ordering::Relaxed);
         }
-        self.tell(failure);
+        self.tell(report);
+    }
+}
+
+impl Drop for ReportedStream {
+    fn drop(&mut self) {
+        if self.end.side != Side::Prefill && (!self.end.handle.is_empty() || self.among.is_some()) {
+            self.ended(None);
+        }
     }
 }
 
@@ -1006,11 +1138,12 @@ impl PrefillCachedTokens {
 }
 
 /// A [`ProtoStream`] tied to its worker: each response counts as that worker's progress, and the
-/// prompt as pending prefill there until the first response.
+/// prompt stays pending prefill until the first non-control response (`!is_control_frame()`).
 pub struct TrackedStream {
     inner: ProtoStream,
     worker: Arc<dyn Worker>,
     runtime: Option<Arc<WorkerRuntime>>,
+    activity: Option<Arc<EngineActivity>>,
     prefill: Option<PrefillTicket>,
     progress: Option<ProgressTicket>,
     output: Option<OutputTicket>,
@@ -1025,11 +1158,14 @@ pub struct TrackedStream {
 impl TrackedStream {
     fn book(&mut self, item: Option<&Result<ProtoGenerateResponse, tonic::Status>>) {
         match item {
-            Some(Ok(response)) => {
+            Some(Ok(response)) if !response.engine_error() => {
                 let now_ms = liveness::now_ms();
                 match &self.runtime {
                     Some(runtime) => {
-                        liveness::on_token_progress_on(runtime, &self.worker, now_ms);
+                        if let Some(activity) = &self.activity {
+                            activity.note_engine_progress_at(now_ms);
+                        }
+                        liveness::on_token_contact_on(runtime, &self.worker, now_ms);
                     }
                     None => liveness::on_token_progress_at(&self.worker, now_ms),
                 }
@@ -1037,13 +1173,19 @@ impl TrackedStream {
                     self.worker.record_outcome(200);
                 }
                 if self.output.is_none() {
-                    self.output = Some(OutputTicket::open(self.runtime.clone()));
+                    self.output = Some(OutputTicket::open(self.activity.clone()));
                 }
-                if let Some(mut ticket) = self.prefill.take() {
-                    ticket.first_response_at(u64::from(response.cached_tokens()), now_ms);
+                if !response.is_control_frame() {
+                    if let Some(mut ticket) = self.prefill.take() {
+                        ticket.first_response_at(
+                            u64::from(response.cached_tokens()),
+                            response.is_output(),
+                            now_ms,
+                        );
+                    }
                 }
             }
-            Some(Err(_)) | None => self.output = None,
+            _ => self.output = None,
         }
     }
 }
@@ -1060,6 +1202,7 @@ pub enum FirstItem {
 impl FirstItem {
     fn of(item: Option<&Result<ProtoGenerateResponse, tonic::Status>>) -> Self {
         match item {
+            Some(Ok(r)) if r.engine_error() => Self::Failure,
             Some(Ok(_)) => Self::Response,
             Some(Err(_)) => Self::Failure,
             None => Self::End,
@@ -1068,51 +1211,53 @@ impl FirstItem {
 }
 
 struct ProgressTicket {
-    runtime: Option<Arc<WorkerRuntime>>,
+    activity: Option<Arc<EngineActivity>>,
 }
 
 impl ProgressTicket {
-    fn open(runtime: Option<Arc<WorkerRuntime>>, now_ms: u64) -> Self {
-        if let Some(runtime) = &runtime {
-            runtime.note_tracked_started_at(now_ms);
+    fn open(activity: Option<Arc<EngineActivity>>, now_ms: u64) -> Self {
+        if let Some(activity) = &activity {
+            activity.note_tracked_started_at(now_ms);
         }
-        Self { runtime }
+        Self { activity }
     }
 }
 
 impl Drop for ProgressTicket {
     fn drop(&mut self) {
-        if let Some(runtime) = &self.runtime {
-            runtime.note_tracked_ended();
+        if let Some(activity) = &self.activity {
+            activity.note_tracked_ended();
         }
     }
 }
 
 struct OutputTicket {
-    runtime: Option<Arc<WorkerRuntime>>,
+    activity: Option<Arc<EngineActivity>>,
 }
 
 impl OutputTicket {
-    fn open(runtime: Option<Arc<WorkerRuntime>>) -> Self {
-        if let Some(runtime) = &runtime {
-            runtime.note_output_started();
+    fn open(activity: Option<Arc<EngineActivity>>) -> Self {
+        if let Some(activity) = &activity {
+            activity.note_output_started();
         }
-        Self { runtime }
+        Self { activity }
     }
 }
 
 impl Drop for OutputTicket {
     fn drop(&mut self) {
-        if let Some(runtime) = &self.runtime {
-            runtime.note_output_ended();
+        if let Some(activity) = &self.activity {
+            activity.note_output_ended();
         }
     }
 }
 
 pub(crate) struct PrefillTicket {
-    runtime: Option<Arc<WorkerRuntime>>,
+    activity: Option<Arc<EngineActivity>>,
     tokens: u64,
     timed: bool,
+    behind_encode: bool,
+    cold_encoders: Vec<Arc<EngineActivity>>,
     released: bool,
 }
 
@@ -1128,33 +1273,109 @@ impl PrefillTicket {
         prompt_tokens: u64,
         now_ms: u64,
     ) -> Option<Self> {
-        (prompt_tokens > 0).then(|| Self::open(worker.runtime_state(), prompt_tokens, true, now_ms))
+        (prompt_tokens > 0)
+            .then(|| Self::open(worker.engine_activity(), prompt_tokens, true, now_ms))
+    }
+
+    /// Book a prefill side awaiting encode workers, tracking engine-generation cold-start state on
+    /// still-cold workers.
+    pub(crate) fn book_behind_encode<'a>(
+        worker: &Arc<dyn Worker>,
+        encoders: impl IntoIterator<Item = &'a Arc<dyn Worker>>,
+        prompt_tokens: u64,
+    ) -> Option<Self> {
+        Self::book_behind_encode_at(worker, encoders, prompt_tokens, liveness::now_ms())
+    }
+
+    pub(crate) fn book_behind_encode_at<'a>(
+        worker: &Arc<dyn Worker>,
+        encoders: impl IntoIterator<Item = &'a Arc<dyn Worker>>,
+        prompt_tokens: u64,
+        now_ms: u64,
+    ) -> Option<Self> {
+        (prompt_tokens > 0).then(|| {
+            let now_ms = now_ms.max(1);
+            let activity = worker.engine_activity();
+            let behind_encode = activity.as_ref().is_some_and(|act| {
+                act.note_prefill_started_at(prompt_tokens, true, now_ms);
+                let cold = !act.encoded_cold_start_answered();
+                if cold {
+                    act.note_encoded_cold_start_started_at(now_ms);
+                }
+                cold
+            });
+            let mut cold_encoders = Vec::new();
+            for encoder in encoders {
+                let Some(enc_activity) = encoder.engine_activity() else {
+                    continue;
+                };
+                if enc_activity.encoded_cold_start_answered() {
+                    continue;
+                }
+                if activity
+                    .as_ref()
+                    .is_some_and(|prefill| Arc::ptr_eq(prefill, &enc_activity))
+                    || cold_encoders
+                        .iter()
+                        .any(|seen| Arc::ptr_eq(seen, &enc_activity))
+                {
+                    continue;
+                }
+                enc_activity.note_encoded_cold_start_started_at(now_ms);
+                cold_encoders.push(enc_activity);
+            }
+            Self {
+                activity,
+                tokens: prompt_tokens,
+                timed: true,
+                behind_encode,
+                cold_encoders,
+                released: false,
+            }
+        })
     }
 
     fn open(
-        runtime: Option<Arc<WorkerRuntime>>,
+        activity: Option<Arc<EngineActivity>>,
         prompt_tokens: u64,
         timed: bool,
         now_ms: u64,
     ) -> Self {
-        if let Some(runtime) = &runtime {
+        if let Some(activity) = &activity {
             // 0 is the runtime's unset stamp.
-            runtime.note_prefill_started_at(prompt_tokens, timed, now_ms.max(1));
+            activity.note_prefill_started_at(prompt_tokens, timed, now_ms.max(1));
         }
         Self {
-            runtime,
+            activity,
             tokens: prompt_tokens,
             timed,
+            behind_encode: false,
+            cold_encoders: Vec::new(),
             released: false,
         }
     }
 
-    fn first_response_at(&mut self, cached: u64, now_ms: u64) {
+    /// Settle this ticket on the prefill stream's first response that is neither an engine error
+    /// nor a control frame ([`ProtoGenerateResponse::is_control_frame`]); idempotent so an
+    /// ahead-read settlement is not double-counted when the stream later replays that item.
+    pub(crate) fn first_response_at(&mut self, cached: u64, is_output: bool, now_ms: u64) {
         if !self.released {
             self.released = true;
-            if let Some(runtime) = &self.runtime {
+            let now_ms = now_ms.max(1);
+            if let Some(activity) = &self.activity {
                 // 0 is the runtime's unset stamp.
-                runtime.note_prefill_ended_at(self.tokens, self.timed, Some(cached), now_ms.max(1));
+                activity.note_prefill_ended_at(
+                    self.tokens,
+                    self.timed,
+                    is_output.then_some(cached),
+                    now_ms,
+                );
+                if self.behind_encode {
+                    activity.note_encoded_cold_start_ended_at(is_output, now_ms);
+                }
+            }
+            for encoder in &self.cold_encoders {
+                encoder.note_encoded_cold_start_ended_at(is_output, now_ms);
             }
         }
     }
@@ -1163,8 +1384,14 @@ impl PrefillTicket {
 impl Drop for PrefillTicket {
     fn drop(&mut self) {
         if !self.released {
-            if let Some(runtime) = &self.runtime {
-                runtime.note_prefill_ended(self.tokens, self.timed, None);
+            if let Some(activity) = &self.activity {
+                activity.note_prefill_ended(self.tokens, self.timed, None);
+                if self.behind_encode {
+                    activity.note_encoded_cold_start_ended(false);
+                }
+            }
+            for encoder in &self.cold_encoders {
+                encoder.note_encoded_cold_start_ended(false);
             }
         }
     }
@@ -1188,12 +1415,12 @@ impl DispatchBooking {
         dispatched_at: Instant,
     ) -> Self {
         let now_ms = liveness::ms_at(dispatched_at);
-        let runtime = (streaming || prompt_tokens > 0)
-            .then(|| worker.runtime_state())
+        let activity = (streaming || prompt_tokens > 0)
+            .then(|| worker.engine_activity())
             .flatten();
-        let progress = streaming.then(|| ProgressTicket::open(runtime.clone(), now_ms));
+        let progress = streaming.then(|| ProgressTicket::open(activity.clone(), now_ms));
         let prefill = (prompt_tokens > 0)
-            .then(|| PrefillTicket::open(runtime, prompt_tokens, streaming, now_ms));
+            .then(|| PrefillTicket::open(activity, prompt_tokens, streaming, now_ms));
         Self {
             prefill,
             progress,
@@ -1211,12 +1438,12 @@ pub fn dispatch_ticket_life(worker: &Arc<dyn Worker>, prompt_tokens: u64) {
         progress,
         ..
     } = DispatchBooking::book(worker, prompt_tokens, true);
-    let runtime = worker.runtime_state();
-    let output = OutputTicket::open(runtime.clone());
+    let activity = worker.engine_activity();
+    let output = OutputTicket::open(activity.clone());
     if let Some(ticket) = prefill.as_mut() {
-        ticket.first_response_at(0, liveness::now_ms());
+        ticket.first_response_at(0, true, liveness::now_ms());
     }
-    drop((output, prefill, progress, runtime));
+    drop((output, prefill, progress, activity));
 }
 
 #[cfg(test)]
@@ -1255,11 +1482,16 @@ impl ProtoStream {
             progress,
             ttft_from,
         } = booking;
+        let activity = progress
+            .as_ref()
+            .and_then(|ticket| ticket.activity.clone())
+            .or_else(|| worker.engine_activity());
         let runtime = worker.runtime_state();
         Self::Tracked(Box::new(TrackedStream {
             inner: self,
             worker,
             runtime,
+            activity,
             prefill,
             progress,
             output: None,
@@ -1290,10 +1522,12 @@ impl ProtoStream {
         prefill: Option<PrefillTicket>,
     ) -> Self {
         let runtime = worker.runtime_state();
+        let activity = worker.engine_activity();
         Self::Tracked(Box::new(TrackedStream {
             inner: self,
             worker,
             runtime,
+            activity,
             prefill,
             progress: None,
             output: None,
@@ -1345,8 +1579,12 @@ impl ProtoStream {
             let (item, read_ahead) = tracked.inner.next_untracked_timed().await;
             tracked.book(item.as_ref());
             (item, read_ahead)
-        } else {
+        } else if matches!(tracked.inner, Self::Tracked(_)) {
             (self.next().await, None)
+        } else {
+            let item = tracked.inner.next_inner(false).await;
+            tracked.book(item.as_ref());
+            (item, None)
         };
         let first = FirstItem::of(item.as_ref());
         if let Self::Tracked(tracked) = self {
@@ -1370,7 +1608,7 @@ impl ProtoStream {
         &mut self,
     ) -> Option<&Result<ProtoGenerateResponse, tonic::Status>> {
         if !self.holds_item_ahead() {
-            let first = self.next_untracked().await;
+            let first = self.next_inner(false).await;
             let read_at = Instant::now();
             let inner = std::mem::replace(self, Self::Fanout(FanoutStream::new(Vec::new())));
             *self = Self::Ahead(Box::new(AheadStream {
@@ -1383,6 +1621,26 @@ impl ProtoStream {
             return None;
         };
         ahead.first.as_ref()
+    }
+
+    pub(crate) async fn first_failure_ahead(&mut self) -> Option<tonic::Status> {
+        match self.first_item_ahead().await {
+            Some(Err(status)) => Some(status.clone()),
+            Some(Ok(r)) if r.engine_error() => Some(tonic::Status::internal(ENGINE_ERROR_MESSAGE)),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn ahead_response(&self) -> Option<&ProtoGenerateResponse> {
+        let Self::Ahead(ahead) = self else {
+            return None;
+        };
+        match ahead.first.as_ref() {
+            Some(Ok(response)) if !response.engine_error() && !response.is_control_frame() => {
+                Some(response)
+            }
+            _ => None,
+        }
     }
 
     pub(crate) fn holds_item_ahead(&self) -> bool {
@@ -1576,9 +1834,16 @@ impl ProtoStream {
     fn tell_stop(&mut self, counted: &dyn Fn() -> (u32, u32, u32)) {
         if let Some(reported) = self.reported() {
             let (tokens_in, tokens_out, tokens_cached) = counted();
-            (reported.end.tokens_in, reported.end.tokens_out) = (tokens_in, tokens_out);
+            reported.end = CountedEnd {
+                handle: std::mem::take(&mut reported.end.handle),
+                tokens_in,
+                tokens_cached: reported.end.tokens_cached,
+                side: reported.end.side,
+                ..CountedEnd::default()
+            };
+            reported.end.choice0.completed = Some(tokens_out);
             if reported.end.side == Side::Single {
-                reported.end.tokens_cached = tokens_cached;
+                reported.end.completed_cached = tokens_cached;
             }
             reported.met(None, None, false);
         }
@@ -1690,7 +1955,7 @@ impl ProtoStream {
                 let more_ahead = layer.inner.holds_ahead();
                 layer.first_token(from, read_at, more_ahead);
             }
-            return item;
+            return item.map(reject_engine_error);
         }
         let item = if matches!(tracked.inner, Self::Tracked(_)) {
             Box::pin(tracked.inner.next()).await
@@ -1711,11 +1976,8 @@ impl ProtoStream {
             return (first, Some(read_at));
         }
         match self {
-            Self::Fanout(fanout) => {
-                let (item, read_at) = fanout.next_timed().await;
-                (item.map(reject_engine_error), read_at)
-            }
-            _ => (self.next_untracked().await, None),
+            Self::Fanout(fanout) => fanout.next_timed().await,
+            _ => (self.next_inner(false).await, None),
         }
     }
 
@@ -1725,11 +1987,15 @@ impl ProtoStream {
         }
         match self {
             Self::Fanout(fanout) => fanout.next_timed().await,
-            _ => (self.next().await, None),
+            _ => (self.next_inner(false).await, None),
         }
     }
 
     async fn next_untracked(&mut self) -> Option<Result<ProtoGenerateResponse, tonic::Status>> {
+        self.next_inner(true).await
+    }
+
+    async fn next_inner(&mut self, reject: bool) -> FanoutItem {
         let item = match self {
             Self::Sglang(stream) => stream
                 .next()
@@ -1757,14 +2023,29 @@ impl ProtoStream {
                 .next()
                 .await
                 .map(|result| result.map(|r| ProtoGenerateResponse::Vllm(Box::new(r)))),
-            Self::Fanout(stream) => stream.next().await,
+            Self::Fanout(stream) => stream.next_timed().await.0,
+            Self::Tracked(t) if !reject => {
+                if let Some(item) = t.replay.take() {
+                    return item;
+                }
+                let item = Box::pin(t.inner.next_inner(false)).await;
+                t.book(item.as_ref());
+                return item;
+            }
             Self::Tracked(_) | Self::Watched(_) => return Box::pin(self.next()).await,
+            Self::DecodeSide(side) if !reject => {
+                let mut item = Box::pin(side.inner.next_inner(false)).await;
+                if let Some(Ok(r)) = &mut item {
+                    r.restamp_cached_tokens(&side.prefill);
+                }
+                return item;
+            }
             Self::DecodeSide(_) => return Box::pin(self.next()).await,
             Self::Ahead(ahead) => {
                 let first = ahead.first.take();
                 let empty = Self::Fanout(FanoutStream::new(Vec::new()));
                 *self = std::mem::replace(&mut ahead.inner, empty);
-                return first;
+                first
             }
             Self::Reported(reported) => {
                 let (item, read_ahead, more_ahead) = if reported.end.ttft_from.is_some()
@@ -1773,13 +2054,18 @@ impl ProtoStream {
                     let (item, read_ahead) = Box::pin(reported.inner.next_untracked_timed()).await;
                     (item, read_ahead, reported.inner.holds_ahead())
                 } else {
-                    (Box::pin(reported.inner.next_untracked()).await, None, false)
+                    let item = Box::pin(reported.inner.next_inner(false)).await;
+                    (item, None, false)
                 };
                 reported.met(item.as_ref(), read_ahead, more_ahead);
-                return item;
+                return item.map(reject_engine_error);
             }
         };
-        item.map(reject_engine_error)
+        if reject {
+            item.map(reject_engine_error)
+        } else {
+            item
+        }
     }
 
     /// Marks the stream completed, so that dropping it sends the engine no abort (a ZMQ stream
@@ -1852,6 +2138,7 @@ impl ProtoStream {
                     inner,
                     worker,
                     runtime,
+                    activity,
                     prefill,
                     progress,
                     output,
@@ -1864,6 +2151,7 @@ impl ProtoStream {
                     inner: inner.defer_abort_within(bound),
                     worker,
                     runtime,
+                    activity,
                     prefill,
                     progress,
                     output,
@@ -1904,20 +2192,11 @@ impl ProtoStream {
                     request_id,
                 }))
             }
-            Self::Reported(reported) => {
-                let ReportedStream {
-                    inner,
-                    end,
-                    among,
-                    noted,
-                } = *reported;
-                let inner = inner.defer_abort_within(bound);
-                Self::Reported(Box::new(ReportedStream {
-                    inner,
-                    end,
-                    among,
-                    noted,
-                }))
+            Self::Reported(mut reported) => {
+                let empty = Self::Fanout(FanoutStream::new(Vec::new()));
+                let inner = std::mem::replace(&mut reported.inner, empty);
+                reported.inner = inner.defer_abort_within(bound);
+                Self::Reported(reported)
             }
         }
     }

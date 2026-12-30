@@ -2,11 +2,12 @@
 
 use std::{
     borrow::Borrow,
+    collections::HashMap,
     fmt,
     hash::{BuildHasher, BuildHasherDefault, Hash, Hasher},
     ops::Deref,
     sync::{
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicU32, AtomicU64, Ordering},
         Arc, OnceLock,
     },
 };
@@ -19,10 +20,16 @@ use dashmap::{
     DashMap,
 };
 use once_cell::sync::Lazy;
+use parking_lot::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 use rustc_hash::{FxBuildHasher, FxHasher};
 
 /// Interned tenant identifier: `Arc<str>` gives O(1) cloning and pointer-based equality checks.
 pub type TenantId = Arc<str>;
+
+/// Where the access counters start. A lower stamp is a peer's use before this gateway's start, by
+/// the seconds (any `u32`) before it, or, just below, one after it that no eviction pass dates.
+/// 0 marks a node on the way to a prompt, which no use of its own ends at.
+pub(super) const FIRST_STAMP: u64 = 1 << 33;
 
 /// Pool entry for a tenant name; `align(64)` isolates it on its own cache line.
 #[repr(align(64))]
@@ -36,7 +43,7 @@ struct InternedTenant {
 static NEXT_TENANT_SLOT: AtomicU64 = AtomicU64::new(0);
 
 /// Static reference to a pool entry; `Hash` passes through the stored name hash and `Eq` compares
-/// addresses. Valid only in maps using [`TenantHashBuilder`] (`TenantMap`, `SizeMap`).
+/// addresses. Valid only with [`TenantHashBuilder`] (`NodeTenants`, `SizeMap`).
 /// Clone/drop write no refcount; [`From`] clones the handle once when converting to [`TenantId`].
 #[derive(Clone)]
 pub(super) struct TenantKey(&'static InternedTenant);
@@ -140,7 +147,429 @@ impl Hasher for TenantHasher {
 
 pub(super) type TenantHashBuilder = BuildHasherDefault<TenantHasher>;
 
-pub(super) type TenantMap<V> = DashMap<TenantKey, V, TenantHashBuilder>;
+const TENANT_MAP_INITIAL_CAPACITY: usize = 4;
+const TENANT_MAP_MIN_SHRINK_CAPACITY: usize = 14;
+
+pub(super) struct InlineEntry {
+    key: TenantKey,
+    timestamp: AtomicU64,
+}
+
+/// Invariant: `Many` always holds at least two entries (`remove_if` demotes singletons back to
+/// `Inline`), so `is_empty` checks only `Inline(None)`.
+pub(super) enum TenantEntries {
+    Inline(Option<InlineEntry>),
+    Many(HashMap<TenantKey, AtomicU64, TenantHashBuilder>),
+}
+
+impl TenantEntries {
+    #[inline]
+    pub(super) fn get<Q: Hash + Eq + ?Sized>(&self, key: &Q) -> Option<&AtomicU64>
+    where
+        TenantKey: Borrow<Q>,
+    {
+        match self {
+            Self::Inline(Some(entry)) if entry.key.borrow() == key => Some(&entry.timestamp),
+            Self::Inline(_) => None,
+            Self::Many(map) => map.get(key),
+        }
+    }
+
+    fn first(&self) -> Option<(&TenantKey, &AtomicU64)> {
+        match self {
+            Self::Inline(slot) => slot.as_ref().map(|entry| (&entry.key, &entry.timestamp)),
+            Self::Many(map) => map.iter().next(),
+        }
+    }
+
+    fn upsert_locked(
+        &mut self,
+        key: &TenantKey,
+        initial: u64,
+        on_existing: impl FnOnce(&AtomicU64),
+    ) -> bool {
+        if let Some(stamp) = self.get(key) {
+            on_existing(stamp);
+            return false;
+        }
+        let entry = InlineEntry {
+            key: key.clone(),
+            timestamp: AtomicU64::new(initial),
+        };
+        match self {
+            Self::Inline(slot @ None) => *slot = Some(entry),
+            Self::Inline(slot) => {
+                let mut map = HashMap::with_capacity_and_hasher(
+                    TENANT_MAP_INITIAL_CAPACITY,
+                    TenantHashBuilder::default(),
+                );
+                if let Some(existing) = slot.take() {
+                    map.insert(existing.key, existing.timestamp);
+                }
+                map.insert(entry.key, entry.timestamp);
+                *self = Self::Many(map);
+            }
+            Self::Many(map) => {
+                map.insert(entry.key, entry.timestamp);
+            }
+        }
+        true
+    }
+}
+
+pub(super) struct TenantEntry {
+    pub(super) key: TenantKey,
+    pub(super) timestamp: u64,
+}
+
+impl TenantEntry {
+    pub(super) fn key(&self) -> &TenantKey {
+        &self.key
+    }
+
+    pub(super) fn value(&self) -> &u64 {
+        &self.timestamp
+    }
+}
+
+pub(super) type TenantsIter =
+    std::iter::Chain<std::option::IntoIter<TenantEntry>, std::vec::IntoIter<TenantEntry>>;
+
+impl IntoIterator for &NodeTenants {
+    type Item = TenantEntry;
+    type IntoIter = TenantsIter;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+
+/// Per-node tenant stamp map with inline single-tenant storage and shared-lock atomic stamps.
+/// `align(64)` isolates the lock and inline slot from adjacent `Node` fields to avoid false
+/// sharing. All timestamp atomics use `Ordering::Relaxed`: stamps are scalar LRU hints
+/// synchronizing no other memory, while structural transitions are synchronized by `RwLock`.
+#[repr(align(64))]
+pub(super) struct NodeTenants {
+    entries: RwLock<TenantEntries>,
+}
+
+impl Clone for NodeTenants {
+    fn clone(&self) -> Self {
+        let clone_stamp = |stamp: &AtomicU64| AtomicU64::new(stamp.load(Ordering::Relaxed));
+        let entries = match &*self.entries.read() {
+            TenantEntries::Inline(slot) => {
+                TenantEntries::Inline(slot.as_ref().map(|entry| InlineEntry {
+                    key: entry.key.clone(),
+                    timestamp: clone_stamp(&entry.timestamp),
+                }))
+            }
+            TenantEntries::Many(map) => TenantEntries::Many(
+                map.iter()
+                    .map(|(key, stamp)| (key.clone(), clone_stamp(stamp)))
+                    .collect(),
+            ),
+        };
+        Self {
+            entries: RwLock::new(entries),
+        }
+    }
+}
+
+impl NodeTenants {
+    pub(super) fn new() -> Self {
+        Self {
+            entries: RwLock::new(TenantEntries::Inline(None)),
+        }
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        matches!(*self.entries.read(), TenantEntries::Inline(None))
+    }
+
+    #[inline]
+    pub(super) fn contains_key<Q: Hash + Eq + ?Sized>(&self, key: &Q) -> bool
+    where
+        TenantKey: Borrow<Q>,
+    {
+        self.entries.read().get(key).is_some()
+    }
+
+    #[inline]
+    pub(super) fn get<Q: Hash + Eq + ?Sized>(&self, key: &Q) -> Option<u64>
+    where
+        TenantKey: Borrow<Q>,
+    {
+        Some(self.entries.read().get(key)?.load(Ordering::Relaxed))
+    }
+
+    #[inline]
+    pub(super) fn touch_existing(&self, key: &TenantKey, timestamp: u64) -> bool {
+        if let Some(stamp) = self.entries.read().get(key) {
+            stamp.fetch_max(timestamp, Ordering::Relaxed);
+            return true;
+        }
+        false
+    }
+
+    /// [`Self::restamp`] whose first draw is an `epoch` drawn before. Inlines the uncontended case.
+    #[inline(always)]
+    pub(super) fn restamp_drawn(&self, key: &TenantKey, epoch: u64, next: impl Fn() -> u64) {
+        let entries = self.entries.read();
+        let Some(stamp) = entries.get(key) else {
+            return;
+        };
+        let seen = stamp.load(Ordering::Relaxed);
+        #[cfg(test)]
+        tests::touch_order_tests::before_exchange();
+        if seen <= epoch
+            && stamp
+                .compare_exchange(seen, epoch, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+        {
+            return;
+        }
+        drop(entries);
+        self.restamp_contended(key, epoch, next);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn restamp_contended(&self, key: &TenantKey, epoch: u64, next: impl Fn() -> u64) {
+        let mut drawn = Some(epoch);
+        self.restamp(key, || drawn.take().unwrap_or_else(&next));
+    }
+
+    /// Stamps `key` with `next` under the read lock; drops to the write lock only to lower a
+    /// foreign stamp ahead of the local clock. When `seen > draw`, a second `next()` distinguishes
+    /// a foreign stamp (`seen >= second`) from a concurrent local writer (`seen < second`);
+    /// drawing again under `write()` prevents ABA and stale-epoch regressions.
+    /// Every local stamp is older than that draw, so `fetch_min` lowers only a foreign one.
+    pub(super) fn restamp(&self, key: &TenantKey, mut next: impl FnMut() -> u64) {
+        let is_foreign = self.entries.read().get(key).is_some_and(|stamp| {
+            let draw = next();
+            let seen = stamp.fetch_max(draw, Ordering::Relaxed);
+            seen > draw && seen >= next()
+        });
+        if is_foreign {
+            if let Some(stamp) = self.entries.write().get(key) {
+                stamp.fetch_min(next(), Ordering::Relaxed);
+            }
+        }
+    }
+
+    pub(super) fn insert(&self, key: TenantKey, value: u64) -> Option<u64> {
+        let mut previous = None;
+        self.upsert(&key, value, |stamp| {
+            previous = Some(stamp.swap(value, Ordering::Relaxed));
+        });
+        previous
+    }
+
+    #[inline]
+    pub(super) fn upsert_max(&self, key: &TenantKey, timestamp: u64) -> bool {
+        self.upsert(key, timestamp, |stamp| {
+            stamp.fetch_max(timestamp, Ordering::Relaxed);
+        })
+    }
+
+    #[inline]
+    pub(super) fn upsert(
+        &self,
+        key: &TenantKey,
+        initial: u64,
+        on_existing: impl FnOnce(&AtomicU64),
+    ) -> bool {
+        if let Some(stamp) = self.entries.read().get(key) {
+            on_existing(stamp);
+            return false;
+        }
+        self.upsert_slow(key, initial, on_existing)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn upsert_slow(
+        &self,
+        key: &TenantKey,
+        initial: u64,
+        on_existing: impl FnOnce(&AtomicU64),
+    ) -> bool {
+        self.entries
+            .write()
+            .upsert_locked(key, initial, on_existing)
+    }
+
+    pub(super) fn remove<Q: Hash + Eq + ?Sized>(&self, key: &Q) -> Option<(TenantKey, u64)>
+    where
+        TenantKey: Borrow<Q>,
+    {
+        self.remove_if(key, |_, _| true)
+    }
+
+    pub(super) fn remove_if<Q: Hash + Eq + ?Sized>(
+        &self,
+        key: &Q,
+        predicate: impl FnOnce(&TenantKey, &u64) -> bool,
+    ) -> Option<(TenantKey, u64)>
+    where
+        TenantKey: Borrow<Q>,
+    {
+        let mut guard = self.entries.write();
+        let (removed_key, removed_stamp) = match &mut *guard {
+            TenantEntries::Inline(slot) => {
+                let entry = slot.take_if(|entry| {
+                    entry.key.borrow() == key && predicate(&entry.key, entry.timestamp.get_mut())
+                })?;
+                (entry.key, entry.timestamp)
+            }
+            TenantEntries::Many(map) => {
+                let (existing_key, existing_stamp) = map.get_key_value(key)?;
+                if !predicate(existing_key, &existing_stamp.load(Ordering::Relaxed)) {
+                    return None;
+                }
+                let removed = map.remove_entry(key)?;
+                if map.len() == 1 {
+                    let surviving = std::mem::take(map).into_iter().next().map(
+                        |(surviving_key, surviving_stamp)| InlineEntry {
+                            key: surviving_key,
+                            timestamp: surviving_stamp,
+                        },
+                    );
+                    *guard = TenantEntries::Inline(surviving);
+                } else {
+                    // Halves a table under 25% load. `shrink_to` compares bucket counts, whereas
+                    // `capacity()` leaves out the slots that removals turned into tombstones.
+                    map.shrink_to((2 * (map.len() + 1)).max(TENANT_MAP_MIN_SHRINK_CAPACITY));
+                }
+                removed
+            }
+        };
+        Some((removed_key, removed_stamp.into_inner()))
+    }
+
+    pub(super) fn clear(&self) {
+        *self.entries.write() = TenantEntries::Inline(None);
+    }
+
+    #[inline]
+    pub(super) fn matched_tenants(&self) -> Vec<TenantId> {
+        match &*self.entries.read() {
+            TenantEntries::Inline(None) => Vec::new(),
+            TenantEntries::Inline(Some(entry)) => vec![Arc::clone(&entry.key)],
+            TenantEntries::Many(map) => map
+                .keys()
+                .take(MATCHED_TENANTS_CAP)
+                .map(|key| Arc::clone(key))
+                .collect(),
+        }
+    }
+
+    pub(super) fn first_key(&self) -> Option<TenantKey> {
+        self.entries.read().first().map(|(key, _)| key.clone())
+    }
+
+    pub(super) fn touch_first(&self, timestamp: u64) -> Option<TenantKey> {
+        let guard = self.entries.read();
+        let (key, stamp) = guard.first()?;
+        stamp.fetch_max(timestamp, Ordering::Relaxed);
+        Some(key.clone())
+    }
+
+    /// Snapshots all entries while holding the read guard and drops the lock before returning,
+    /// keeping `NodeTenants` a strict leaf lock so callers may probe children or size maps freely.
+    pub(super) fn iter(&self) -> TenantsIter {
+        let snapshot = |key: &TenantKey, stamp: &AtomicU64| TenantEntry {
+            key: key.clone(),
+            timestamp: stamp.load(Ordering::Relaxed),
+        };
+        let (single, many) = match &*self.entries.read() {
+            TenantEntries::Inline(slot) => (
+                slot.as_ref()
+                    .map(|entry| snapshot(&entry.key, &entry.timestamp)),
+                Vec::new(),
+            ),
+            TenantEntries::Many(map) => (
+                None,
+                map.iter()
+                    .map(|(key, stamp)| snapshot(key, stamp))
+                    .collect(),
+            ),
+        };
+        single.into_iter().chain(many)
+    }
+
+    /// Every stamp by tenant name, in one buffer sorted in place after the lock is released.
+    pub(super) fn snapshot_sorted(&self) -> Vec<(TenantId, u64)> {
+        let mut entries = match &*self.entries.read() {
+            TenantEntries::Inline(None) => Vec::new(),
+            TenantEntries::Inline(Some(entry)) => vec![(
+                Arc::clone(&entry.key),
+                entry.timestamp.load(Ordering::Relaxed),
+            )],
+            TenantEntries::Many(map) => map
+                .iter()
+                .map(|(key, stamp)| (Arc::clone(key), stamp.load(Ordering::Relaxed)))
+                .collect(),
+        };
+        entries.sort_unstable_by(|left, right| left.0.cmp(&right.0));
+        entries
+    }
+
+    pub(super) fn for_each_key_mut(&mut self, mut visit: impl FnMut(&TenantKey)) {
+        match self.entries.get_mut() {
+            TenantEntries::Inline(slot) => {
+                if let Some(entry) = slot {
+                    visit(&entry.key);
+                }
+            }
+            TenantEntries::Many(map) => {
+                for key in map.keys() {
+                    visit(key);
+                }
+            }
+        }
+    }
+
+    /// Ensures `key` has a row and returns a read guard. Downgrading the write lock in place keeps
+    /// concurrent `remove_if` calls out while the caller sets `root_tenants`, preventing a stale
+    /// bit from outliving a removed row.
+    pub(super) fn ensure_zero_guard(&self, key: &TenantKey) -> RwLockReadGuard<'_, TenantEntries> {
+        let read = self.entries.read();
+        if read.get(key).is_some() {
+            return read;
+        }
+        drop(read);
+        let mut write = self.entries.write();
+        if write.upsert_locked(key, 0, |_| {}) {
+            #[cfg(test)]
+            TENANT_ROW_WRITES.with(|writes| writes.set(writes.get() + 1));
+        }
+        RwLockWriteGuard::downgrade(write)
+    }
+
+    #[cfg(test)]
+    pub(super) fn read_lock(&self) -> RwLockReadGuard<'_, TenantEntries> {
+        self.entries.read()
+    }
+
+    #[cfg(test)]
+    pub(super) fn write_lock(&self) -> RwLockWriteGuard<'_, TenantEntries> {
+        self.entries.write()
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_write_locked(&self) -> bool {
+        self.entries.try_read().is_none()
+    }
+
+    #[cfg(test)]
+    pub(super) fn capacity(&self) -> usize {
+        match &*self.entries.read() {
+            TenantEntries::Inline(_) => 0,
+            TenantEntries::Many(map) => map.capacity(),
+        }
+    }
+}
 
 /// Size-map key storing [`TenantId`] beside [`TenantKey`] so borrowed lookups compare directly.
 pub(super) struct SizeKey {
@@ -373,12 +802,12 @@ thread_local! {
 }
 
 /// Ensures `tenant` has rows in `root_map` and `counts`, gated by `root_tenants`.
-/// The cold path holds `counts` then `root_map` guards while setting the bit; removals clear the
-/// bit under each map's shard write lock so a set bit cannot outlive a removed row.
+/// Holds `counts` then `root_map`'s read guard while setting the bit; removals clear the bit
+/// under `counts`'s shard write lock or `root_map`'s node write lock so no bit outlives its row.
 #[inline]
 pub(super) fn ensure_root_rows(
     root_tenants: &TenantBitset,
-    root_map: &TenantMap<u64>,
+    root_map: &NodeTenants,
     counts: &SizeMap,
     tenant: &TenantKey,
 ) {
@@ -415,12 +844,12 @@ where
 #[inline(never)]
 fn ensure_root_rows_cold(
     root_tenants: &TenantBitset,
-    root_map: &TenantMap<u64>,
+    root_map: &NodeTenants,
     counts: &SizeMap,
     tenant: &TenantKey,
 ) {
     let _count_guard = ensure_row_guard(counts, tenant);
-    let _root_guard = ensure_row_guard(root_map, tenant);
+    let _root_guard = root_map.ensure_zero_guard(tenant);
     root_tenants.insert(tenant.slot());
 }
 
@@ -434,6 +863,51 @@ pub(super) fn credit_size_row(rows: &SizeMap, tenant: &TenantKey, amount: usize)
     rows.entry(SizeKey::from(TenantKey::clone(tenant)))
         .and_modify(|size| *size += amount)
         .or_insert(amount);
+}
+
+pub(super) const LEAF_EVICTING: u32 = 1 << 31;
+
+#[cold]
+#[inline(never)]
+pub(super) fn lock_leaf_state(state: &AtomicU32, step: impl Fn(u32) -> Option<u32>) -> u32 {
+    let mut spins = 0u32;
+    loop {
+        if let Ok(prev) = state.try_update(Ordering::Acquire, Ordering::Relaxed, &step) {
+            return prev;
+        }
+        if spins < 16 {
+            spins += 1;
+            std::hint::spin_loop();
+        } else {
+            std::thread::yield_now();
+        }
+    }
+}
+
+#[inline]
+pub(super) fn acquire_leaf_state(state: &AtomicU32) {
+    let cas = state.compare_exchange(0, 1, Ordering::Acquire, Ordering::Relaxed);
+    if cas.is_err() {
+        lock_leaf_state(state, |s| (s < !LEAF_EVICTING).then_some(s + 1));
+    }
+}
+
+/// Exclusive leaf-eviction guard; never lock a parent's `children` shard while held.
+pub(super) struct EvictGuard<'a>(&'a AtomicU32);
+impl<'a> EvictGuard<'a> {
+    pub(super) fn lock(state: &'a AtomicU32) -> Self {
+        let prev = lock_leaf_state(state, |s| (s < LEAF_EVICTING).then_some(s | LEAF_EVICTING));
+        let guard = Self(state);
+        if prev != 0 {
+            lock_leaf_state(state, |s| (s == LEAF_EVICTING).then_some(s));
+        }
+        guard
+    }
+}
+impl Drop for EvictGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_and(!LEAF_EVICTING, Ordering::Release);
+    }
 }
 
 /// Prefix match results of both the string-based and the token-based radix tree.

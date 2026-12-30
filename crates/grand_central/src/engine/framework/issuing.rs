@@ -7,7 +7,7 @@ use super::{Engine, StagePlace, Tells};
 use crate::engine::decision_engine::HeldDecision;
 #[cfg(feature = "in-process")]
 use crate::engine::view::Session;
-#[cfg(feature = "controller")]
+#[cfg(feature = "in-process")]
 use crate::tracking::dispatch_credit::DispatchCredit;
 #[cfg(feature = "in-process")]
 use crate::tracking::rank_credit::RankSend;
@@ -142,16 +142,14 @@ impl Engine {
         self.dispatched_held(decode, target, Side::Decode, 0, present, booked);
     }
 
-    /// Any load limit, even a report-only one, sets `ends_sends` so a later push to a send-reading
-    /// limit trusts this engine to have ended every send it counted.
+    /// Under any load limit, even a report-only one, a single counts at its dispatch: released
+    /// unsent, it leaves no credit to a later push's send-reading limit.
     #[cfg(feature = "controller")]
     #[inline]
     pub(crate) fn counts_issued_singles(&self) -> bool {
-        !self.sent_credits.is_empty() && !self.ends_sends()
+        !self.sent_credits.is_empty() && self.seat_flags & super::ADMISSIONS == 0
     }
 
-    /// Each count checks its generation cutoff under the row's lock so a call racing behind a
-    /// load-limit push's sweep records born ended.
     #[cfg(feature = "controller")]
     #[inline]
     pub(crate) fn single_issued(
@@ -161,38 +159,7 @@ impl Engine {
         present: impl Fn() -> bool,
         stated: impl Stated,
     ) {
-        if self.sent_credits.is_empty() {
-            return;
-        }
-        if self.one_whole_count {
-            let count = &self.sent_credits[0];
-            debug_assert!(
-                self.sent_credits.len() == 1 && !count.credits_remainder(),
-                "one count, and it counts every send whole"
-            );
-            count.dispatched_issued(lease, first, Side::Single, present, 0);
-        } else {
-            self.credit_single_issued(lease, first, present, stated);
-        }
-    }
-
-    #[cfg(feature = "controller")]
-    #[inline(never)]
-    fn credit_single_issued(
-        &self,
-        lease: &Lease,
-        first: &Target,
-        present: impl Fn() -> bool,
-        stated: impl Stated,
-    ) {
-        let held = if self.tells == Tells::Holding {
-            stated.holding()
-        } else {
-            0
-        };
-        for credit in &self.sent_credits {
-            credit.dispatched_issued(lease, first, Side::Single, &present, held);
-        }
+        self.dispatched_held(lease, first, Side::Single, 0, present, stated);
     }
 
     #[inline(never)]
@@ -289,6 +256,7 @@ impl Engine {
         let part = super::admission::Part {
             tokens: lease.prompt_size(),
             uncached: 0,
+            output: 0,
         };
         let whole = side == Side::Decode;
         let held = held.filter(|_| admitted.sized());
@@ -384,7 +352,7 @@ impl Engine {
     #[cfg(feature = "in-process")]
     #[inline(always)]
     pub(crate) fn ends_sends(&self) -> bool {
-        self.seat_flags & super::ADMISSIONS != 0
+        !matches!(self.tells, Tells::Whole | Tells::Holding)
     }
 
     #[cfg(feature = "in-process")]
@@ -406,7 +374,7 @@ impl Engine {
 
     /// Profile send counts that track ended requests, paired with this generation's report delay
     /// in microseconds ([`Self::sent_settings`]).
-    #[cfg(feature = "controller")]
+    #[cfg(feature = "in-process")]
     pub(crate) fn counting_ended(&self) -> impl Iterator<Item = (&DispatchCredit, u64)> {
         self.sent_credits
             .iter()
@@ -448,7 +416,7 @@ impl Engine {
                 self.sent_credits.len() == 1 && !first.credits_remainder(),
                 "one count, and it counts every send whole"
             );
-            first.sent(sent, present);
+            first.sent(self.generation, sent, present);
         } else {
             self.credit_sent(sent, present);
         }
@@ -460,11 +428,11 @@ impl Engine {
         let tells = self.tells;
         if tells == Tells::Holding {
             for credit in &self.sent_credits {
-                credit.sent_holding(sent, &present);
+                credit.sent_holding(self.generation, sent, &present);
             }
         } else if tells == Tells::Whole {
             for credit in &self.sent_credits {
-                credit.sent(sent, &present);
+                credit.sent(self.generation, sent, &present);
             }
         } else {
             self.sent_admitted(sent, &present);
@@ -495,6 +463,7 @@ impl Engine {
             let part = super::admission::Part {
                 tokens,
                 uncached: 0,
+                output: 0,
             };
             match held {
                 Some(held) if admitted.sized() => admitted.sent_left(worker, rank, part, held),
@@ -843,7 +812,7 @@ impl Engine {
         }
     }
 
-    pub(crate) fn membership_heard_at(&self, change: &Membership<'_>, now: &dyn Fn() -> u64) {
+    fn membership_sessions(&self, change: &Membership<'_>) {
         match change {
             // The pins of a worker that left stand for the absence's time: its key may be
             // registered again.
@@ -856,7 +825,46 @@ impl Engine {
             Membership::Snapshot(workers) => self.sessions.returned_all(workers),
             _ => {}
         }
+    }
+
+    pub(crate) fn membership_heard_at(&self, change: &Membership<'_>, now: &dyn Fn() -> u64) {
+        self.membership_sessions(change);
         self.membership_stages_at(change, now);
+    }
+
+    #[cfg(feature = "controller")]
+    pub(crate) fn membership_non_keepers_heard_at(
+        &self,
+        change: &Membership<'_>,
+        now: &dyn Fn() -> u64,
+    ) {
+        self.membership_sessions(change);
+        for credit in &self.sent_credits {
+            credit.membership_at(change, now);
+        }
+        if let Some(admitted) = &self.admitted {
+            admitted.membership(change);
+        }
+        for (at, profile) in self.profiles.iter().enumerate() {
+            for (stage, w) in profile.scorers.iter().enumerate() {
+                if !self
+                    .keepers
+                    .contains(&StagePlace::Scorer { profile: at, stage })
+                {
+                    w.scorer.on_membership(change);
+                }
+            }
+            if !self.keepers.contains(&StagePlace::Picker { profile: at }) {
+                profile.picker.on_membership(change);
+            }
+        }
+    }
+
+    #[cfg(feature = "controller")]
+    pub(crate) fn membership_keepers(&self, change: &Membership<'_>) {
+        for keeper in &self.keepers {
+            keeper.stage(&self.profiles).on_membership(change);
+        }
     }
 }
 

@@ -264,6 +264,36 @@ macro_rules! create_message_optional_fields {
             } = req;
         };
 
+        impl CreateMessageRequest {
+            #[inline(always)]
+            pub(crate) fn wire_default() -> Self {
+                Self { model: String::new(), messages: Vec::new(), max_tokens: 0, $( $field: None, )* other: Map::new() }
+            }
+
+            #[cfg(feature = "axum")]
+            #[inline(never)]
+            fn read_fast_optional<'de>(
+                &mut self,
+                field: CreateMessageField,
+                read: &mut fast_json::Cursor<'de>,
+            ) -> Option<()> {
+                if matches!(field, CreateMessageField::Stream) {
+                    return read.opt_bool().map(|v| self.stream = v);
+                }
+                if matches!(field, CreateMessageField::System) {
+                    if let Some(s) = read.0.strip_prefix('"').and_then(|b| read.read_str_body(b)) {
+                        self.system = Some(SystemContent::String(s.to_owned()));
+                        return Some(());
+                    }
+                }
+                match field {
+                    $( CreateMessageField::$variant => write_fresh_field(&mut self.$field, read.resume(fast_json::ROOT_VALUE_DEPTH, fast_json::stream_one)?), )*
+                    _ => return None,
+                }
+                Some(())
+            }
+        }
+
         /// Hand-written `Deserialize` for [`CreateMessageRequest`]: initializes
         /// a heap-free request in a local slot, fills fields in place via a
         /// `Visitor<Value = ()>` with a `u32` bitmask, and inserts unknown
@@ -337,13 +367,7 @@ macro_rules! create_message_optional_fields {
                     }
                 }
 
-                let mut req = CreateMessageRequest {
-                    model: String::new(),
-                    messages: Vec::new(),
-                    max_tokens: 0,
-                    $( $field: None, )*
-                    other: Map::new(),
-                };
+                let mut req = Self::wire_default();
                 let mut has_extra = false;
                 if let Err(err) =
                     deserializer.deserialize_map(CreateMessageRequestVisitor(&mut req, &mut has_extra))
@@ -380,6 +404,658 @@ create_message_optional_fields! {
     Rid => rid,
     OutputConfig => output_config,
     OutputFormat => output_format,
+}
+
+#[cfg(feature = "axum")]
+pub(crate) mod fast_json {
+    use super::*;
+    use crate::{
+        decisions::fast_json::{mark, Cursor as DecCursor},
+        kind_read::Strict,
+        rerank::fast_json::unescape_json_str,
+    };
+
+    // `serde_json` caps nesting at 128 levels; subtract open containers around resumed values.
+    pub(super) const ROOT_VALUE_DEPTH: usize = 127;
+    const ARRAY_ELEM_DEPTH: usize = 126;
+    const BLOCK_ELEM_DEPTH: usize = 124;
+    pub(super) const MAX_RESUME_BYTES: usize = 2048;
+
+    const COLD: u8 = 1;
+    const GIVE_UP: u8 = 2;
+    const NO_DEFER: u8 = 3;
+    const DEFERRED: u8 = 4;
+
+    #[derive(PartialEq, Eq)]
+    enum DepthScan {
+        Ok,
+        TooDeep,
+        TooBig,
+    }
+
+    macro_rules! de_wrap {
+        ($($n:ident($t:ty, $f:expr);)*) => {$(
+            struct $n($t); impl<'de> Deserialize<'de> for $n { fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> { $f(d).map(Self) } }
+        )*};
+    }
+    de_wrap! {
+        InputVal(Value, |d| de::DeserializeSeed::deserialize(InputValueSeed, d));
+        OneBlock(InputContentBlock, crate::kind_read::one);
+        StrictCc(Option<CacheControl>, |d| de::DeserializeSeed::deserialize(Strict(PhantomData), d));
+    }
+
+    #[inline(always)]
+    fn swar_zero(v: u64) -> u64 {
+        v.wrapping_sub(0x0101_0101_0101_0101) & !v & 0x8080_8080_8080_8080
+    }
+
+    #[inline(always)]
+    pub(super) fn stream_one<'de, T: Deserialize<'de>>(slice: &'de str) -> Option<(T, usize)> {
+        let mut stream = serde_json::Deserializer::from_str(slice).into_iter::<T>();
+        Some((stream.next()?.ok()?, stream.byte_offset()))
+    }
+
+    #[inline(always)]
+    fn push_input_message(m: &mut Vec<InputMessage>, msg: InputMessage) {
+        if m.capacity() == 0 {
+            write_fresh_field(m, Vec::with_capacity(4));
+        }
+        m.push(msg);
+    }
+
+    pub(super) struct Cursor<'a>(pub(super) &'a str, usize, u8);
+
+    impl<'a> Cursor<'a> {
+        #[inline(always)]
+        fn skip_ws(&mut self) {
+            if self.0.as_bytes().first().is_some_and(|&b| b <= b' ') {
+                self.0 = self.0.trim_start_matches([' ', '\t', '\n', '\r']);
+            }
+        }
+
+        #[inline(always)]
+        fn sep(&mut self, byte: u8) -> Option<()> {
+            self.skip_ws();
+            self.0 = self.0.strip_prefix(byte as char)?;
+            self.skip_ws();
+            Some(())
+        }
+
+        #[inline(always)]
+        fn next_or_end(&mut self, close: u8) -> Option<bool> {
+            self.skip_ws();
+            if let Some(rest) = self.0.strip_prefix(',') {
+                self.0 = rest;
+                self.skip_ws();
+                return Some(true);
+            }
+            self.0 = self.0.strip_prefix(close as char)?;
+            Some(false)
+        }
+
+        #[inline(always)]
+        pub(super) fn read_str_body(&mut self, rest: &'a str) -> Option<&'a str> {
+            for (i, &b) in rest.as_bytes().iter().take(16).enumerate() {
+                if b == b'"' {
+                    let (s, tail) = rest.split_at(i);
+                    self.0 = tail.strip_prefix('"')?;
+                    return Some(s);
+                }
+                if b == b'\\' || b < 0x20 {
+                    return None;
+                }
+            }
+            (rest.len() > 16).then(|| self.read_str_long(rest, 16))?
+        }
+
+        #[inline(never)]
+        fn read_str_long(&mut self, rest: &'a str, mut off: usize) -> Option<&'a str> {
+            let bytes = rest.as_bytes();
+            #[cfg(target_endian = "little")]
+            for &c in bytes.get(off..)?.as_chunks::<8>().0 {
+                let w = u64::from_le_bytes(c);
+                let ctrl = w.wrapping_sub(0x2020_2020_2020_2020) & !w & 0x8080_8080_8080_8080;
+                let m = ctrl
+                    | swar_zero(w ^ 0x2222_2222_2222_2222)
+                    | swar_zero(w ^ 0x5C5C_5C5C_5C5C_5C5C);
+                if m != 0 {
+                    off += (m.trailing_zeros() >> 3) as usize;
+                    break;
+                }
+                off += 8;
+            }
+            for &b in bytes.get(off..)? {
+                if b == b'"' {
+                    let (s, tail) = rest.split_at(off);
+                    self.0 = tail.strip_prefix('"')?;
+                    return Some(s);
+                }
+                if b == b'\\' || b < 0x20 {
+                    return None;
+                }
+                off += 1;
+            }
+            None
+        }
+
+        #[inline(always)]
+        fn read_u32(&mut self) -> Option<u32> {
+            let bytes = self.0.as_bytes();
+            let &first = bytes.first().filter(|b| b.is_ascii_digit())?;
+            let (mut val, mut i) = (u64::from(first - b'0'), 1usize);
+            while first != b'0' && bytes.get(i).is_some_and(u8::is_ascii_digit) {
+                val = val * 10 + u64::from(bytes[i] - b'0');
+                i += (val <= u64::from(u32::MAX)).then_some(1)?;
+            }
+            (!bytes
+                .get(i)
+                .is_some_and(|&b| b.is_ascii_digit() || matches!(b, b'.' | b'e' | b'E')))
+            .then_some(())?;
+            self.0 = self.0.get(i..)?;
+            u32::try_from(val).ok()
+        }
+
+        fn read_str_owned(&mut self) -> Option<String> {
+            if let Some(s) = self.read_str_body(self.0.strip_prefix('"')?) {
+                return Some(s.to_owned());
+            }
+            let (v, rest) = unescape_json_str(self.0)?;
+            self.0 = rest;
+            Some(v)
+        }
+
+        fn str_field(&mut self, seen: &mut u8, bit: u8, dst: &mut Option<String>) -> Option<()> {
+            mark(seen, bit)
+                .map(|()| *dst = self.read_str_owned())
+                .filter(|()| dst.is_some())
+        }
+
+        fn lit<R>(&mut self, p: &str, v: R) -> Option<R> {
+            self.0 = self.0.strip_prefix(p)?;
+            Some(v)
+        }
+
+        fn read_obj(&mut self, mut f: impl FnMut(&mut Self, &'a str) -> Option<()>) -> Option<()> {
+            loop {
+                let rest = self.0.strip_prefix('"')?;
+                let k = self.read_str_body(rest).or_else(|| self.cold())?;
+                self.sep(b':')?;
+                f(self, k)?;
+                if !self.next_or_end(b'}')? {
+                    return Some(());
+                }
+            }
+        }
+
+        fn read_seq<T>(&mut self, mut one: impl FnMut(&mut Self) -> Option<T>) -> Option<Vec<T>> {
+            self.sep(b'[')?;
+            if self.lit("]", ()).is_some() {
+                return Some(Vec::new());
+            }
+            let a = one(self)?;
+            if !self.next_or_end(b']')? {
+                return Some(vec![a]);
+            }
+            let b = one(self)?;
+            if !self.next_or_end(b']')? {
+                return Some(vec![a, b]);
+            }
+            let mut v = Vec::with_capacity(4);
+            v.extend([a, b]);
+            loop {
+                v.push(one(self)?);
+                if !self.next_or_end(b']')? {
+                    return Some(v);
+                }
+            }
+        }
+
+        fn cold<T>(&mut self) -> Option<T> {
+            self.2 = COLD;
+            None
+        }
+
+        fn opt_cc(&mut self, s: &mut u8, b: u8, d: usize) -> Option<Option<CacheControl>> {
+            mark(s, b)?;
+            self.lit(r#"{"type":"ephemeral"}"#, Some(CacheControl::Ephemeral))
+                .or_else(|| self.lit("null", None))
+                .or_else(|| {
+                    self.2 = NO_DEFER;
+                    self.resume(d, stream_one::<StrictCc>).map(|v| v.0)
+                })
+        }
+
+        fn read_text(&mut self, mut text: Option<String>, d: usize) -> Option<TextBlock> {
+            let (mut s, mut cache_control) = (u8::from(text.is_some()), None);
+            self.read_obj(|c, k| match k {
+                "text" => c.str_field(&mut s, 1, &mut text),
+                "cache_control" => c.opt_cc(&mut s, 2, d).map(|v| cache_control = v),
+                "citations" => {
+                    mark(&mut s, 4).and_then(|()| c.lit("null", ()).or_else(|| c.cold()))
+                }
+                "type" => None,
+                _ => c.cold(),
+            })?;
+            Some(TextBlock {
+                text: text?,
+                cache_control,
+                citations: None,
+            })
+        }
+
+        #[inline(always)]
+        fn compact_text(&mut self, d: usize) -> Option<TextBlock> {
+            self.0 = self.0.strip_prefix(r#"{"type":"text","text":"#)?;
+            self.skip_ws();
+            let text = self.read_str_owned()?;
+            if self.lit("}", ()).is_none() && self.next_or_end(b'}')? {
+                return self.read_text(Some(text), d);
+            }
+            Some(TextBlock {
+                text,
+                cache_control: None,
+                citations: None,
+            })
+        }
+
+        fn read_block_fast(&mut self) -> Option<InputContentBlock> {
+            const CC: usize = BLOCK_ELEM_DEPTH - 1;
+            use InputContentBlock as B;
+            if self.0.starts_with(r#"{"type":"text","text":"#) {
+                return self.compact_text(CC).map(B::Text);
+            }
+            let tag = self
+                .0
+                .strip_prefix(r#"{"type":""#)
+                .and_then(|a| self.read_str_body(a))
+                .filter(|t| matches!(*t, "text" | "tool_use" | "tool_result" | "thinking"))
+                .or_else(|| self.cold())?;
+            self.next_or_end(b'}')?.then_some(())?;
+            match tag {
+                "text" => self.read_text(None, CC).map(B::Text),
+                "tool_use" => {
+                    let (mut s, mut id, mut name, mut input, mut cc) = (0, None, None, None, None);
+                    self.read_obj(|c, k| match k {
+                        "id" => c.str_field(&mut s, 1, &mut id),
+                        "name" => c.str_field(&mut s, 2, &mut name),
+                        "input" => mark(&mut s, 4).and_then(|()| {
+                            let mut d = DecCursor(c.0);
+                            let ok = !matches!(c.0.as_bytes().get(..3), Some(b"{\"$" | b"{\"\\"));
+                            input = ok.then(|| d.value(CC - 1).inspect(|_| c.0 = d.0)).flatten();
+                            if input.is_none() {
+                                c.2 = NO_DEFER;
+                                input = Some(c.resume(CC, stream_one::<InputVal>)?.0);
+                            }
+                            Some(())
+                        }),
+                        "cache_control" => c.opt_cc(&mut s, 8, CC).map(|v| cc = v),
+                        "type" => None,
+                        _ => c.cold(),
+                    })?;
+                    Some(B::ToolUse(ToolUseBlock {
+                        id: id?,
+                        name: name?,
+                        input: input?,
+                        cache_control: cc,
+                    }))
+                }
+                "tool_result" => {
+                    let (mut s, mut uid, mut body, mut e, mut cc) = (0, None, None, None, None);
+                    use ToolResultContent as Tc;
+                    use ToolResultContentBlock::Text as Tb;
+                    self.read_obj(|c, k| match k {
+                        "tool_use_id" => c.str_field(&mut s, 1, &mut uid),
+                        "content" => mark(&mut s, 2).and_then(|()| {
+                            body = match *c.0.as_bytes().first()? {
+                                b'"' => Some(Tc::String(c.read_str_owned()?)),
+                                b'n' => c.lit("null", None)?,
+                                b'[' => {
+                                    let p = c.0;
+                                    let v = c.read_seq(|x| x.compact_text(CC - 2).map(Tb));
+                                    Some(Tc::Blocks(v.or_else(|| {
+                                        c.0 = p;
+                                        c.cold()
+                                    })?))
+                                }
+                                _ => return None,
+                            };
+                            Some(())
+                        }),
+                        "is_error" => mark(&mut s, 4).and_then(|()| c.opt_bool().map(|v| e = v)),
+                        "cache_control" => c.opt_cc(&mut s, 8, CC).map(|v| cc = v),
+                        "type" => None,
+                        _ => c.cold(),
+                    })?;
+                    Some(B::ToolResult(ToolResultBlock {
+                        tool_use_id: uid?,
+                        content: body,
+                        is_error: e,
+                        cache_control: cc,
+                    }))
+                }
+                "thinking" => {
+                    let (mut s, mut thinking, mut sig) = (0, None, None);
+                    self.read_obj(|c, k| match k {
+                        "thinking" => c.str_field(&mut s, 1, &mut thinking),
+                        "signature" => mark(&mut s, 2)
+                            .and_then(|()| {
+                                c.lit("null", String::new()).or_else(|| c.read_str_owned())
+                            })
+                            .map(|v| sig = Some(v)),
+                        "type" => None,
+                        _ => c.cold(),
+                    })?;
+                    Some(B::Thinking(ThinkingBlock {
+                        thinking: thinking?,
+                        signature: sig.unwrap_or_default(),
+                    }))
+                }
+                _ => None,
+            }
+        }
+
+        #[inline(never)]
+        fn finish_blocks_msg(&mut self, role: Role, m: &mut Vec<InputMessage>) -> Option<()> {
+            let first_msg = m.is_empty();
+            let blocks = self.read_seq(|cur| {
+                let start = cur.0;
+                cur.2 = 0;
+                cur.read_block_fast().or_else(|| {
+                    (cur.2 == COLD).then_some(())?;
+                    if first_msg && start.len() > MAX_RESUME_BYTES && start.len() >= cur.1 {
+                        cur.2 = DEFERRED;
+                        return None;
+                    }
+                    (cur.2, cur.0) = (NO_DEFER, start);
+                    cur.resume(BLOCK_ELEM_DEPTH, stream_one::<OneBlock>)
+                        .map(|o| o.0)
+                })
+            });
+            let Some(blocks) = blocks.filter(|_| self.sep(b'}').is_some()) else {
+                if self.2 != DEFERRED {
+                    self.2 = GIVE_UP;
+                }
+                return None;
+            };
+            if m.capacity() == 0 {
+                let c = 4 << (usize::from(self.0.len() >= 256) + usize::from(self.0.len() >= 4096));
+                let cap = if self.0.starts_with(']') { 1 } else { c };
+                write_fresh_field(m, Vec::with_capacity(cap));
+            }
+            let content = InputContent::Blocks(blocks);
+            push_input_message(m, InputMessage { role, content });
+            Some(())
+        }
+
+        #[inline(always)]
+        fn try_plain_input_message(&mut self, messages: &mut Vec<InputMessage>) -> Option<()> {
+            let after = self.0.strip_prefix(r#"{"role":""#)?;
+            let (role, rest) = match *after.as_bytes().first()? {
+                b'u' => (Role::User, after.strip_prefix("user")?),
+                b'a' => (Role::Assistant, after.strip_prefix("assistant")?),
+                b's' => (Role::System, after.strip_prefix("system")?),
+                _ => return None,
+            };
+            let quoted = rest.strip_prefix(r#"","content":"#)?;
+            let Some(body) = quoted.strip_prefix('"') else {
+                self.0 = quoted;
+                return quoted
+                    .starts_with('[')
+                    .then(|| self.finish_blocks_msg(role, messages))?;
+            };
+            let s = if let Some(s) = self.read_str_body(body) {
+                s.to_owned()
+            } else {
+                let (v, r) = unescape_json_str(quoted)?;
+                self.0 = r;
+                v
+            };
+            self.skip_ws();
+            self.0 = self.0.strip_prefix('}')?;
+            let content = InputContent::String(s);
+            push_input_message(messages, InputMessage { role, content });
+            Some(())
+        }
+
+        #[inline(never)]
+        pub(super) fn resume<R>(
+            &mut self,
+            limit: usize,
+            read: impl FnOnce(&'a str) -> Option<(R, usize)>,
+        ) -> Option<R> {
+            let defer = std::mem::take(&mut self.2) != NO_DEFER;
+            let (start, bytes) = (self.0, self.0.as_bytes());
+            let big = bytes.len() > MAX_RESUME_BYTES;
+            let obj = matches!(bytes.first(), Some(b'[' | b'{'));
+            if defer && big && bytes.len() >= self.1 {
+                let scan = if obj && limit == ROOT_VALUE_DEPTH {
+                    exceeds_depth(bytes, limit, true)
+                } else {
+                    DepthScan::TooBig
+                };
+                if scan == DepthScan::TooBig {
+                    self.2 = DEFERRED;
+                }
+                (scan == DepthScan::Ok).then_some(())?;
+            } else if obj && big && exceeds_depth(bytes, limit, false) != DepthScan::Ok {
+                return None;
+            }
+            let _guard = crate::kind_read::enter_direct::<CreateMessageRequest>();
+            let (val, offset) = read(start)?;
+            let slice = bytes.get(..offset)?;
+            (!(obj && !big && offset >= limit * 2)
+                || exceeds_depth(slice, limit, false) == DepthScan::Ok)
+                .then_some(())?;
+            self.0 = start.get(offset..)?;
+            Some(val)
+        }
+
+        pub(super) fn opt_bool(&mut self) -> Option<Option<bool>> {
+            let (n, val) = match self.0.as_bytes() {
+                [b't', b'r', b'u', b'e', ..] => (4, Some(true)),
+                [b'f', b'a', b'l', b's', b'e', ..] => (5, Some(false)),
+                [b'n', b'u', b'l', b'l', ..] => (4, None),
+                _ => return None,
+            };
+            self.0 = self.0.get(n..)?;
+            Some(val)
+        }
+    }
+
+    #[inline(never)]
+    fn exceeds_depth(slice: &[u8], limit: usize, bound: bool) -> DepthScan {
+        let opens = |s: &[u8]| s.iter().map(|&b| u8::from((b | 0x20) == b'{')).sum::<u8>() as usize;
+        let ok = |m: u8, &b: &u8| m.max((b | 0x20).wrapping_sub(0x2B));
+        let q = |s: &[u8]| s.iter().fold(0u8, ok) <= 0x4F;
+        let (chunks, rem) = slice.as_chunks::<224>();
+        if !bound
+            && slice.len() <= MAX_RESUME_BYTES
+            && chunks.iter().map(|c| opens(c)).sum::<usize>() + opens(rem) < limit
+        {
+            return DepthScan::Ok;
+        }
+        let end = [slice.len(), MAX_RESUME_BYTES + 1][usize::from(bound)].min(slice.len());
+        let (mut depth, mut i) = (0usize, 0usize);
+        while let Some(&b) = slice.get(i) {
+            if bound && i > MAX_RESUME_BYTES {
+                return DepthScan::TooBig;
+            }
+            i += 1;
+            match b {
+                b'"' => loop {
+                    let s = slice.get(i..end).unwrap_or(&[]);
+                    if s.len() >= 512 && q(&s[..16]) {
+                        let c = s.as_chunks::<512>().0;
+                        i += c.iter().take_while(|b| q(*b)).count() * 512;
+                    }
+                    #[cfg(target_endian = "little")]
+                    for &c in slice.get(i..end).unwrap_or(&[]).as_chunks::<8>().0 {
+                        let w = u64::from_le_bytes(c);
+                        let m = swar_zero(w ^ 0x2222_2222_2222_2222)
+                            | swar_zero(w ^ 0x5C5C_5C5C_5C5C_5C5C);
+                        if m != 0 {
+                            i += (m.trailing_zeros() >> 3) as usize;
+                            break;
+                        }
+                        i += 8;
+                    }
+                    if bound && i > MAX_RESUME_BYTES {
+                        return DepthScan::TooBig;
+                    }
+                    let Some(&c) = slice.get(i) else {
+                        return DepthScan::Ok;
+                    };
+                    i += 1 + usize::from(c == b'\\');
+                    if c == b'"' {
+                        break;
+                    }
+                },
+                b'{' | b'[' if depth + 1 >= limit => return DepthScan::TooDeep,
+                b'{' | b'[' => depth += 1,
+                b'}' | b']' if depth <= 1 => return DepthScan::Ok,
+                b'}' | b']' => depth -= 1,
+                _ => {}
+            }
+        }
+        DepthScan::Ok
+    }
+
+    #[inline(never)]
+    pub(crate) fn try_deserialize(text: &str, req: &mut CreateMessageRequest) -> Option<bool> {
+        use std::borrow::Cow;
+        const REQUIRED: u32 = CreateMessageField::Model.bit()
+            | CreateMessageField::Messages.bit()
+            | CreateMessageField::MaxTokens.bit();
+
+        let (mut cur, mut seen, mut model_slice) = (Cursor(text, text.len() / 2, 0), 0u32, None);
+        let mark = |seen: &mut u32, f: CreateMessageField| {
+            (*seen & f.bit() == 0).then(|| *seen |= f.bit())
+        };
+        let parsed = (|| -> Option<()> {
+            cur.sep(b'{')?;
+            loop {
+                let key = if let Some(a) = cur.0.strip_prefix(r#""model":"#) {
+                    cur.0 = a;
+                    Cow::Borrowed("model")
+                } else if let Some(a) = cur.0.strip_prefix(r#""max_tokens":"#) {
+                    cur.0 = a;
+                    Cow::Borrowed("max_tokens")
+                } else if let Some(a) = cur.0.strip_prefix(r#""messages":"#) {
+                    cur.0 = a;
+                    Cow::Borrowed("messages")
+                } else {
+                    let ks = cur.0;
+                    let k = match cur.read_str_body(ks.strip_prefix('"')?) {
+                        Some(s) => Cow::Borrowed(s),
+                        None => Cow::Owned(cur.resume(ROOT_VALUE_DEPTH, stream_one)?),
+                    };
+                    cur.sep(b':')?;
+                    k
+                };
+                cur.skip_ws();
+                match key.as_ref() {
+                    "model" => {
+                        mark(&mut seen, CreateMessageField::Model)?;
+                        if let Some(s) = cur.0.strip_prefix('"').and_then(|b| cur.read_str_body(b))
+                        {
+                            model_slice = Some(s);
+                        } else {
+                            let m = cur.resume(ROOT_VALUE_DEPTH, stream_one)?;
+                            write_fresh_field(&mut req.model, m);
+                        }
+                    }
+                    "max_tokens" => {
+                        mark(&mut seen, CreateMessageField::MaxTokens)?;
+                        req.max_tokens = cur.read_u32()?;
+                    }
+                    "messages" => {
+                        mark(&mut seen, CreateMessageField::Messages)?;
+                        let list_start = cur.0;
+                        cur.sep(b'[')?;
+                        if let Some(rest) = cur.0.strip_prefix(']') {
+                            cur.0 = rest;
+                        } else {
+                            loop {
+                                let elem = cur.0;
+                                if cur.try_plain_input_message(&mut req.messages).is_none() {
+                                    if matches!(cur.2, GIVE_UP | DEFERRED) {
+                                        return None;
+                                    }
+                                    if req.messages.is_empty() {
+                                        cur.0 = list_start;
+                                        let msgs = cur.resume(ROOT_VALUE_DEPTH, stream_one)?;
+                                        write_fresh_field(&mut req.messages, msgs);
+                                        break;
+                                    }
+                                    cur.0 = elem;
+                                    let msg = cur.resume(ARRAY_ELEM_DEPTH, stream_one)?;
+                                    push_input_message(&mut req.messages, msg);
+                                }
+                                if !cur.next_or_end(b']')? {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    other => {
+                        if let Some(f) = CreateMessageField::from_str_optional(other) {
+                            mark(&mut seen, f)?;
+                            req.read_fast_optional(f, &mut cur)?;
+                        } else {
+                            let v = cur.resume(ROOT_VALUE_DEPTH, stream_one)?;
+                            req.other.insert(key.into_owned(), v);
+                        }
+                    }
+                }
+                if !cur.next_or_end(b'}')? {
+                    break;
+                }
+            }
+            cur.skip_ws();
+            (cur.0.is_empty() && (seen & REQUIRED) == REQUIRED).then_some(())?;
+            if let Some(m) = model_slice {
+                write_fresh_field(&mut req.model, m.to_owned());
+            }
+            Some(())
+        })();
+        parsed
+            .map(|()| true)
+            .or_else(|| (cur.2 == DEFERRED).then_some(false))
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn cursor_resume_rejects_oversized_over_depth_before_calling_reader() {
+            let tail = format!(
+                "{}\"{}\"{}}}",
+                "[".repeat(ROOT_VALUE_DEPTH),
+                "x".repeat(MAX_RESUME_BYTES + 256),
+                "]".repeat(ROOT_VALUE_DEPTH),
+            );
+            assert!(tail.len() > MAX_RESUME_BYTES);
+            for (state, half) in [(0, tail.len() + 1), (NO_DEFER, tail.len() / 2)] {
+                let mut cur = Cursor(&tail, half, state);
+                let res: Option<()> = cur.resume(ROOT_VALUE_DEPTH, |_| {
+                    panic!("reader must not run when oversized container exceeds depth");
+                });
+                assert!(res.is_none());
+                assert_ne!(cur.2, DEFERRED);
+            }
+        }
+
+        #[test]
+        fn bounded_depth_probe_stops_inside_large_quoted_string() {
+            let big_img = format!(
+                r#"{{"type":"image","source":{{"type":"base64","media_type":"image/png","data":"{}"}}}}"#,
+                "A".repeat(MAX_RESUME_BYTES * 8),
+            );
+            assert!(exceeds_depth(big_img.as_bytes(), BLOCK_ELEM_DEPTH, true) == DepthScan::TooBig);
+            assert!(exceeds_depth(big_img.as_bytes(), BLOCK_ELEM_DEPTH, false) == DepthScan::Ok);
+        }
+    }
 }
 
 struct InlineU32Seed<const SLOT: u8>;
@@ -1305,7 +1981,8 @@ fn read_field<'de, T: Deserialize<'de>, A: de::MapAccess<'de>>(
     Ok(())
 }
 
-#[inline]
+#[cold]
+#[inline(never)]
 fn read_strict_seed<'de, S: de::DeserializeSeed<'de>, A: de::MapAccess<'de>>(
     slot: &mut Option<S::Value>,
     map: &mut A,
@@ -1319,9 +1996,264 @@ fn read_strict_seed<'de, S: de::DeserializeSeed<'de>, A: de::MapAccess<'de>>(
     Ok(())
 }
 
+#[cold]
+#[inline(never)]
+fn read_checked_ignored<'de, A: de::MapAccess<'de>>(map: &mut A) -> Result<(), A::Error> {
+    map.next_value_seed(crate::kind_read::Checked)
+}
+
+#[cold]
+#[inline(never)]
+fn finish_sentinel_input_map<'de, A: de::MapAccess<'de>>(
+    first: String,
+    map: A,
+) -> Result<Value, A::Error> {
+    struct ReplayFirst<A>(Option<String>, A);
+    impl<'de, A: de::MapAccess<'de>> de::MapAccess<'de> for ReplayFirst<A> {
+        type Error = A::Error;
+        fn next_key_seed<K: de::DeserializeSeed<'de>>(
+            &mut self,
+            seed: K,
+        ) -> Result<Option<K::Value>, Self::Error> {
+            if let Some(k) = self.0.take() {
+                seed.deserialize(de::value::StringDeserializer::new(k))
+                    .map(Some)
+            } else {
+                self.1.next_key_seed(seed)
+            }
+        }
+        fn next_value_seed<V: de::DeserializeSeed<'de>>(
+            &mut self,
+            seed: V,
+        ) -> Result<V::Value, Self::Error> {
+            self.1.next_value_seed(seed)
+        }
+    }
+    Value::deserialize(de::value::MapAccessDeserializer::new(ReplayFirst(
+        Some(first),
+        map,
+    )))
+}
+
+#[cold]
+#[inline(never)]
+fn finish_large_input_map<'de, A: de::MapAccess<'de>>(
+    map: &mut A,
+    staged: [(String, Value); 3],
+    k3: String,
+) -> Result<Value, A::Error> {
+    let v3 = map.next_value_seed(InputValueSeed)?;
+    let next = map.next_key::<String>()?;
+    let mut fields = Map::with_capacity(if next.is_some() { 8 } else { 4 });
+    for (k, v) in staged {
+        fields.insert(k, v);
+    }
+    fields.insert(k3, v3);
+    let mut key = match next {
+        Some(k) => k,
+        None => return Ok(Value::Object(fields)),
+    };
+    loop {
+        let value = map.next_value_seed(InputValueSeed)?;
+        fields.insert(key, value);
+        match map.next_key::<String>()? {
+            Some(k) => key = k,
+            None => return Ok(Value::Object(fields)),
+        }
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn finish_input_seq<'de, A: SeqAccess<'de>>(
+    seq: &mut A,
+    v0: Value,
+    v1: Value,
+    v2: Value,
+) -> Result<Value, A::Error> {
+    let mut values = Vec::with_capacity(4);
+    values.extend([v0, v1, v2]);
+    while let Some(v) = seq.next_element_seed(InputValueSeed)? {
+        values.push(v);
+    }
+    Ok(Value::Array(values))
+}
+
+struct InputValueSeed;
+impl<'de> de::DeserializeSeed<'de> for InputValueSeed {
+    type Value = Value;
+    #[inline(always)]
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<Value, D::Error> {
+        d.deserialize_any(self)
+    }
+}
+impl<'de> Visitor<'de> for InputValueSeed {
+    type Value = Value;
+    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str("any valid JSON value")
+    }
+    #[inline(always)]
+    fn visit_bool<E>(self, v: bool) -> Result<Value, E> {
+        Ok(Value::Bool(v))
+    }
+    #[inline(always)]
+    fn visit_i64<E>(self, v: i64) -> Result<Value, E> {
+        Ok(Value::Number(v.into()))
+    }
+    #[inline(always)]
+    fn visit_u64<E>(self, v: u64) -> Result<Value, E> {
+        Ok(Value::Number(v.into()))
+    }
+    #[inline(always)]
+    fn visit_f64<E>(self, v: f64) -> Result<Value, E> {
+        Ok(serde_json::Number::from_f64(v).map_or(Value::Null, Value::Number))
+    }
+    #[inline(always)]
+    fn visit_str<E>(self, v: &str) -> Result<Value, E> {
+        Ok(Value::String(v.to_owned()))
+    }
+    #[inline(always)]
+    fn visit_borrowed_str<E>(self, v: &'de str) -> Result<Value, E> {
+        Ok(Value::String(v.to_owned()))
+    }
+    #[inline(always)]
+    fn visit_string<E>(self, v: String) -> Result<Value, E> {
+        Ok(Value::String(v))
+    }
+    #[inline(always)]
+    fn visit_none<E>(self) -> Result<Value, E> {
+        Ok(Value::Null)
+    }
+    #[inline(always)]
+    fn visit_some<D: Deserializer<'de>>(self, d: D) -> Result<Value, D::Error> {
+        d.deserialize_any(self)
+    }
+    #[inline(always)]
+    fn visit_unit<E>(self) -> Result<Value, E> {
+        Ok(Value::Null)
+    }
+    #[cold]
+    #[inline(never)]
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Value, A::Error> {
+        let Some(v0) = seq.next_element_seed(InputValueSeed)? else {
+            return Ok(Value::Array(Vec::new()));
+        };
+        let Some(v1) = seq.next_element_seed(InputValueSeed)? else {
+            return Ok(Value::Array(vec![v0]));
+        };
+        let Some(v2) = seq.next_element_seed(InputValueSeed)? else {
+            return Ok(Value::Array(vec![v0, v1]));
+        };
+        finish_input_seq(&mut seq, v0, v1, v2)
+    }
+    #[inline]
+    fn visit_map<A: de::MapAccess<'de>>(self, mut map: A) -> Result<Value, A::Error> {
+        let Some(k0) = map.next_key::<String>()? else {
+            return Ok(Value::Object(Map::new()));
+        };
+        if k0.as_bytes().first() == Some(&b'$') {
+            return finish_sentinel_input_map(k0, map);
+        }
+        let v0 = map.next_value_seed(InputValueSeed)?;
+        let Some(k1) = map.next_key::<String>()? else {
+            let mut m = Map::with_capacity(1);
+            m.insert(k0, v0);
+            return Ok(Value::Object(m));
+        };
+        let v1 = map.next_value_seed(InputValueSeed)?;
+        let Some(k2) = map.next_key::<String>()? else {
+            let mut m = Map::with_capacity(2);
+            m.insert(k0, v0);
+            m.insert(k1, v1);
+            return Ok(Value::Object(m));
+        };
+        let v2 = map.next_value_seed(InputValueSeed)?;
+        if let Some(k3) = map.next_key::<String>()? {
+            return finish_large_input_map(&mut map, [(k0, v0), (k1, v1), (k2, v2)], k3);
+        }
+        let mut m = Map::with_capacity(3);
+        m.insert(k0, v0);
+        m.insert(k1, v1);
+        m.insert(k2, v2);
+        Ok(Value::Object(m))
+    }
+}
+
+struct OptToolResultContentSeed;
+impl<'de> de::DeserializeSeed<'de> for OptToolResultContentSeed {
+    type Value = Option<ToolResultContent>;
+    #[inline(always)]
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+        d.deserialize_any(self)
+    }
+}
+impl<'de> Visitor<'de> for OptToolResultContentSeed {
+    type Value = Option<ToolResultContent>;
+    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str("a string or an array of tool result content blocks")
+    }
+    #[inline(always)]
+    fn visit_str<E: de::Error>(self, s: &str) -> Result<Self::Value, E> {
+        Ok(Some(ToolResultContent::String(s.to_owned())))
+    }
+    #[inline(always)]
+    fn visit_borrowed_str<E: de::Error>(self, s: &'de str) -> Result<Self::Value, E> {
+        Ok(Some(ToolResultContent::String(s.to_owned())))
+    }
+    #[inline(always)]
+    fn visit_string<E: de::Error>(self, s: String) -> Result<Self::Value, E> {
+        Ok(Some(ToolResultContent::String(s)))
+    }
+    #[inline(always)]
+    fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+    #[inline(always)]
+    fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+    #[cold]
+    #[inline(never)]
+    fn visit_some<D: Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+        d.deserialize_any(self)
+    }
+    #[cold]
+    #[inline(never)]
+    fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<Self::Value, A::Error> {
+        crate::kind_read::list_nested(crate::kind_read::Strict(SeqAccessDeserializer::new(seq)))
+            .map(|blocks| Some(ToolResultContent::Blocks(blocks)))
+    }
+}
+
 type InputBlocks = Vec<InputContentBlock>;
 type BlockKind = <InputContentBlock as crate::kind_read::ByKind>::Kind;
+type CowStr<'de> = std::borrow::Cow<'de, str>;
 
+#[inline(never)]
+fn alloc_blocks(out: &mut InputBlocks) {
+    std::mem::forget(std::mem::replace(out, Vec::with_capacity(4)));
+}
+
+#[inline(always)]
+fn ensure_blocks_cap(out: &mut InputBlocks) {
+    if out.capacity() == 0 {
+        alloc_blocks(out);
+    }
+}
+
+#[inline(never)]
+fn push_tool_use_val(out: &mut InputBlocks, block: ToolUseBlock) {
+    ensure_blocks_cap(out);
+    out.push(InputContentBlock::ToolUse(block));
+}
+
+#[inline(never)]
+fn push_tool_result_val(out: &mut InputBlocks, block: ToolResultBlock) {
+    ensure_blocks_cap(out);
+    out.push(InputContentBlock::ToolResult(block));
+}
+
+#[cold]
 #[inline(never)]
 fn push_cold_block<'de, A: de::MapAccess<'de>>(
     out: &mut InputBlocks,
@@ -1329,7 +2261,67 @@ fn push_cold_block<'de, A: de::MapAccess<'de>>(
     map: A,
 ) -> Result<(), A::Error> {
     let kind: BlockKind = Deserialize::deserialize(de::value::StrDeserializer::new(tag))?;
+    ensure_blocks_cap(out);
     crate::kind_read::push_fast_rest::<InputContentBlock, _, _>(kind, map, out)
+}
+
+#[derive(Clone, Copy)]
+enum HotBlockTag {
+    Text,
+    ToolUse,
+    ToolResult,
+    Other,
+}
+
+#[inline(always)]
+fn match_hot_tag(v: &str) -> HotBlockTag {
+    match v {
+        "text" => HotBlockTag::Text,
+        "tool_use" => HotBlockTag::ToolUse,
+        "tool_result" => HotBlockTag::ToolResult,
+        _ => HotBlockTag::Other,
+    }
+}
+
+struct BlockTagSeed<'a, 'de>(&'a mut Option<CowStr<'de>>);
+impl<'de> de::DeserializeSeed<'de> for BlockTagSeed<'_, 'de> {
+    type Value = HotBlockTag;
+    #[inline(always)]
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<HotBlockTag, D::Error> {
+        d.deserialize_str(self)
+    }
+}
+impl<'de> Visitor<'de> for BlockTagSeed<'_, 'de> {
+    type Value = HotBlockTag;
+    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str("a string key")
+    }
+    #[inline(always)]
+    fn visit_borrowed_str<E: de::Error>(self, v: &'de str) -> Result<HotBlockTag, E> {
+        let t = match_hot_tag(v);
+        if matches!(t, HotBlockTag::Other) {
+            *self.0 = Some(CowStr::Borrowed(v));
+        }
+        Ok(t)
+    }
+    #[cold]
+    #[inline(never)]
+    fn visit_str<E: de::Error>(self, v: &str) -> Result<HotBlockTag, E> {
+        let t = match_hot_tag(v);
+        if matches!(t, HotBlockTag::Other) {
+            *self.0 = Some(CowStr::Owned(v.to_owned()));
+        }
+        Ok(t)
+    }
+    #[cold]
+    #[inline(never)]
+    fn visit_string<E: de::Error>(self, v: String) -> Result<HotBlockTag, E> {
+        let t = match_hot_tag(&v);
+        if matches!(t, HotBlockTag::Other) {
+            *self.0 = Some(CowStr::Owned(v));
+        }
+        Ok(t)
+    }
 }
 
 struct TaggedKey<S>(S);
@@ -1384,7 +2376,7 @@ impl<'de> Visitor<'de> for PushInputBlock<'_, 'de> {
     }
     #[inline]
     fn visit_map<A: de::MapAccess<'de>>(self, mut m: A) -> Result<(), A::Error> {
-        use crate::kind_read::{Checked, Fitted, KEY};
+        use crate::kind_read::{Fitted, KEY};
         let Some(first) = m.next_key_seed(KEY)? else {
             return Err(block_missing("type"));
         };
@@ -1393,9 +2385,9 @@ impl<'de> Visitor<'de> for PushInputBlock<'_, 'de> {
                 first, self.1, self.0, m,
             );
         }
-        let tag = m.next_value_seed(KEY)?;
-        match tag.as_ref() {
-            "text" => {
+        let mut cold_tag = None;
+        match m.next_value_seed(BlockTagSeed(&mut cold_tag))? {
+            HotBlockTag::Text => {
                 use TextField as Tf;
                 let (mut t, mut cc, mut cit) = (None, None, None);
                 while let Some(f) = m.next_key_seed(TaggedKey(TextKeySeed))? {
@@ -1407,60 +2399,79 @@ impl<'de> Visitor<'de> for PushInputBlock<'_, 'de> {
                         Tf::Citations => {
                             read_strict_seed(&mut cit, &mut m, Fitted(PhantomData), "citations")?;
                         }
-                        Tf::Ignore => m.next_value_seed(Checked)?,
+                        Tf::Ignore => read_checked_ignored(&mut m)?,
                     }
                 }
+                let text = t.ok_or_else(|| block_missing("text"))?;
+                ensure_blocks_cap(self.0);
                 self.0.push(InputContentBlock::Text(TextBlock {
-                    text: t.ok_or_else(|| block_missing("text"))?,
+                    text,
                     cache_control: cc.flatten(),
                     citations: cit.flatten(),
                 }));
             }
-            "tool_use" => {
+            HotBlockTag::ToolUse => {
                 use ToolUseField as Tu;
                 let (mut id, mut name, mut input, mut cc) = (None, None, None, None);
                 while let Some(f) = m.next_key_seed(TaggedKey(ToolUseKeySeed))? {
                     match f {
                         Tu::Id => read_field(&mut id, &mut m, "id")?,
                         Tu::Name => read_field(&mut name, &mut m, "name")?,
-                        Tu::Input => read_field(&mut input, &mut m, "input")?,
+                        Tu::Input => {
+                            if input.is_some() {
+                                return Err(block_dup("input"));
+                            }
+                            input = Some(m.next_value_seed(InputValueSeed)?);
+                        }
                         Tu::CacheControl => {
                             read_strict_seed(&mut cc, &mut m, PhantomData, "cache_control")?;
                         }
-                        Tu::Ignore => m.next_value_seed(Checked)?,
+                        Tu::Ignore => read_checked_ignored(&mut m)?,
                     }
                 }
-                self.0.push(InputContentBlock::ToolUse(ToolUseBlock {
-                    id: id.ok_or_else(|| block_missing("id"))?,
-                    name: name.ok_or_else(|| block_missing("name"))?,
-                    input: input.ok_or_else(|| block_missing("input"))?,
-                    cache_control: cc.flatten(),
-                }));
+                push_tool_use_val(
+                    self.0,
+                    ToolUseBlock {
+                        id: id.ok_or_else(|| block_missing("id"))?,
+                        name: name.ok_or_else(|| block_missing("name"))?,
+                        input: input.ok_or_else(|| block_missing("input"))?,
+                        cache_control: cc.flatten(),
+                    },
+                );
             }
-            "tool_result" => {
+            HotBlockTag::ToolResult => {
                 use ToolResultField as Tr;
                 let (mut uid, mut c, mut err, mut cc) = (None, None, None, None);
                 while let Some(f) = m.next_key_seed(TaggedKey(ToolResultKeySeed))? {
                     match f {
                         Tr::ToolUseId => read_field(&mut uid, &mut m, "tool_use_id")?,
                         Tr::Content => {
-                            read_strict_seed(&mut c, &mut m, PhantomData, "content")?;
+                            if c.is_some() {
+                                return Err(block_dup("content"));
+                            }
+                            c = Some(m.next_value_seed(OptToolResultContentSeed)?);
                         }
                         Tr::IsError => read_field(&mut err, &mut m, "is_error")?,
                         Tr::CacheControl => {
                             read_strict_seed(&mut cc, &mut m, PhantomData, "cache_control")?;
                         }
-                        Tr::Ignore => m.next_value_seed(Checked)?,
+                        Tr::Ignore => read_checked_ignored(&mut m)?,
                     }
                 }
-                self.0.push(InputContentBlock::ToolResult(ToolResultBlock {
-                    tool_use_id: uid.ok_or_else(|| block_missing("tool_use_id"))?,
-                    content: c.flatten(),
-                    is_error: err.flatten(),
-                    cache_control: cc.flatten(),
-                }));
+                push_tool_result_val(
+                    self.0,
+                    ToolResultBlock {
+                        tool_use_id: uid.ok_or_else(|| block_missing("tool_use_id"))?,
+                        content: c.flatten(),
+                        is_error: err.flatten(),
+                        cache_control: cc.flatten(),
+                    },
+                );
             }
-            other => return push_cold_block(self.0, other, m),
+            HotBlockTag::Other => {
+                let other = cold_tag.unwrap_or(CowStr::Borrowed(""));
+                return push_cold_block(self.0, &other, m);
+            }
         }
         Ok(())
     }
@@ -7728,6 +8739,151 @@ mod tests {
         ] {
             let err = serde_json::from_str::<InputContentBlock>(bad).unwrap_err();
             assert!(err.is_syntax(), "{bad}: {err}");
+        }
+    }
+
+    #[cfg(feature = "axum")]
+    #[test]
+    fn direct_input_blocks_matches_derived_wire_and_error_parity() {
+        let wrap = |content: &str| {
+            format!(
+                r#"{{"model":"m","max_tokens":64,"messages":[{{"role":"user","content":{content}}}]}}"#
+            )
+        };
+        let depth_input = |depth: usize| {
+            let (open, close) = ("[".repeat(depth), "]".repeat(depth));
+            wrap(&format!(
+                r#"[{{"type":"tool_use","id":"t1","name":"f","input":{open}{close}}}]"#
+            ))
+        };
+        let valid_cases = [
+            wrap(r#""plain string""#),
+            wrap(r#""escaped\n\"str\" \u0041""#),
+            wrap("[]"),
+            wrap(r#"[{"type":"text","text":"one"}]"#),
+            wrap(
+                r#"[{"type":"text","text":"cc","cache_control":{"type":"ephemeral"},"citations":[],"extra":1}]"#,
+            ),
+            wrap(r#"[{"\u0074ype":"\u0074ext","text":"esc tag"}]"#),
+            wrap(r#"[{"type":"\u0074hinking","thinking":"esc cold","signature":"s"}]"#),
+            wrap(r#"[{"text":"late tag","type":"text"}]"#),
+            wrap(r#"[{"type":"tool_use","id":"t0","name":"f","input":{}}]"#),
+            wrap(r#"[{"type":"tool_use","id":"t1","name":"f","input":{"a":1}}]"#),
+            wrap(r#"[{"type":"tool_use","id":"t2","name":"f","input":{"a":"x","b":true}}]"#),
+            wrap(r#"[{"type":"tool_use","id":"t3","name":"f","input":{"a":1,"b":-2,"c":3.5}}]"#),
+            wrap(
+                r#"[{"type":"tool_use","id":"t4","name":"f","input":{"k0":0,"k1":1,"k2":2,"k3":null}}]"#,
+            ),
+            wrap(
+                r#"[{"type":"tool_use","id":"t5","name":"f","input":{"k0":0,"k1":1,"k2":2,"k3":3,"k4":4,"k5":[0,1,2,3,4]}}]"#,
+            ),
+            wrap(r#"[{"type":"tool_use","id":"td","name":"f","input":{"a":1,"b":2,"a":3}}]"#),
+            wrap(
+                r#"[{"type":"tool_use","id":"td5","name":"f","input":{"k0":0,"k1":1,"k2":2,"k3":3,"k1":99,"k4":4}}]"#,
+            ),
+            wrap(
+                r#"[{"type":"tool_use","id":"te","name":"f","input":{"esc\u005fk":"v\n1","arr0":[],"arr1":[1],"arr2":[1,2]}}]"#,
+            ),
+            wrap(
+                r#"[{"type":"tool_use","id":"tn","name":"f","input":null,"cache_control":null,"extra":[1,true]}]"#,
+            ),
+            wrap(r#"[{"type":"tool_result","tool_use_id":"t1"}]"#),
+            wrap(
+                r#"[{"type":"tool_result","tool_use_id":"t1","content":null,"is_error":null,"cache_control":null}]"#,
+            ),
+            wrap(
+                r#"[{"type":"tool_result","tool_use_id":"t1","content":"18 C and sunny","is_error":false}]"#,
+            ),
+            wrap(
+                r#"[{"type":"tool_result","tool_use_id":"t1","content":"line1\nline2","is_error":true}]"#,
+            ),
+            wrap(
+                r#"[{"type":"tool_result","tool_use_id":"t1","content":[{"type":"text","text":"nested","extra":1}]}]"#,
+            ),
+            wrap(
+                r#"[{"type":"text","text":"1"},{"type":"thinking","thinking":"hmm","signature":"s"},{"type":"tool_use","id":"u","name":"g","input":{"x":1}},{"type":"tool_result","tool_use_id":"u","content":"ok"},{"type":"redacted_thinking","data":"d"}]"#,
+            ),
+            depth_input(122),
+        ];
+        for body in &valid_cases {
+            let derived: CreateMessageRequest =
+                serde_json::from_str(body).expect("derived must accept");
+            let guard = crate::kind_read::enter_direct::<CreateMessageRequest>();
+            let direct: CreateMessageRequest =
+                serde_json::from_str(body).expect("direct must accept");
+            drop(guard);
+            assert_eq!(
+                serde_json::to_string(&direct).expect("serialize direct"),
+                serde_json::to_string(&derived).expect("serialize derived"),
+                "wire mismatch for {body}"
+            );
+        }
+
+        let invalid_cases = [
+            wrap("[{}]"),
+            wrap(r#"[{"type":123}]"#),
+            wrap(r#"[{"type":"unknown","text":"x"}]"#),
+            wrap(r#"[{"type":"text"}]"#),
+            wrap(r#"[{"type":"text","text":"a","text":"b"}]"#),
+            wrap(r#"[{"type":"text","text":"a","type":"text"}]"#),
+            wrap(r#"[{"type":"text","text":"a","cache_control":null,"cache_control":null}]"#),
+            wrap(r#"[{"type":"text","text":"a","citations":null,"citations":null}]"#),
+            wrap(r#"[{"type":"text","text":"a","extra":"\udc00"}]"#),
+            wrap(r#"[{"type":"tool_use","id":"a","name":"f"}]"#),
+            wrap(r#"[{"type":"tool_use","id":"a","name":"f","input":{},"input":{}}]"#),
+            wrap(
+                r#"[{"type":"tool_use","id":"a","name":"f","input":{},"cache_control":null,"cache_control":null}]"#,
+            ),
+            wrap(r#"[{"type":"tool_result"}]"#),
+            wrap(r#"[{"type":"tool_result","tool_use_id":"a","content":123}]"#),
+            wrap(r#"[{"type":"tool_result","tool_use_id":"a","content":{}}]"#),
+            wrap(r#"[{"type":"tool_result","tool_use_id":"a","content":null,"content":"x"}]"#),
+            wrap(r#"[{"type":"tool_result","tool_use_id":"a","is_error":null,"is_error":true}]"#),
+            wrap(
+                r#"[{"type":"tool_result","tool_use_id":"a","content":[{"type":"text","text":"ok","extra":"\udc00"}]}]"#,
+            ),
+            depth_input(126),
+        ];
+        for body in &invalid_cases {
+            let derived = serde_json::from_str::<CreateMessageRequest>(body);
+            let guard = crate::kind_read::enter_direct::<CreateMessageRequest>();
+            let direct = serde_json::from_str::<CreateMessageRequest>(body);
+            drop(guard);
+            assert!(derived.is_err(), "derived should reject {body}");
+            assert!(direct.is_err(), "direct should reject {body}");
+        }
+
+        for input in [
+            r#"{"$serde_json::private::RawValue":"[]"}"#,
+            r#"{"$serde_json::private::RawValue":"not_json"}"#,
+            r#"{"$serde_json::private::RawValue":123}"#,
+            r#"{"$serde_json::private::RawValue":"[1,2]","extra":3}"#,
+            r#"{"a":{"$serde_json::private::RawValue":"[1,2]"}}"#,
+            r#"{"a":1,"$serde_json::private::RawValue":"[]"}"#,
+            r#"{"$serde_json::private::Number":"123"}"#,
+        ] {
+            let body = format!(
+                r#"{{"model":"m","max_tokens":64,"messages":[{{"role":"assistant","content":[{{"type":"tool_use","id":"t1","name":"f","input":{input}}}]}},{{"role":"user","content":[{{"type":"tool_result","tool_use_id":"t1","content":"ok"}}]}}]}}"#
+            );
+            let derived = serde_json::from_str::<CreateMessageRequest>(&body);
+            let guard = crate::kind_read::enter_direct::<CreateMessageRequest>();
+            let direct = serde_json::from_str::<CreateMessageRequest>(&body);
+            drop(guard);
+            match (direct, derived) {
+                (Ok(a), Ok(b)) => {
+                    assert_eq!(
+                        serde_json::to_string(&a).expect("serialize direct"),
+                        serde_json::to_string(&b).expect("serialize derived"),
+                        "sentinel wire mismatch for {input}"
+                    );
+                }
+                (Err(_), Err(_)) => {}
+                (a, b) => panic!(
+                    "sentinel outcome mismatch ({} vs {}) for {input}",
+                    a.is_ok(),
+                    b.is_ok()
+                ),
+            }
         }
     }
 }

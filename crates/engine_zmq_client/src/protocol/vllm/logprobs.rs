@@ -91,7 +91,7 @@ pub(crate) struct WireLogprobs {
     /// Wire array with shape `[num_positions, max_num_logprobs + 1]`.
     pub(crate) logprobs: WireNdArray,
     pub(crate) token_ranks: WireNdArray,
-    /// Scheduler-sliced per-request outputs emit `None`; the decoder rejects any other value.
+    /// The first row of each output in a batch's `packed_logprobs`; `None` in one output's own.
     #[serde(default)]
     pub(crate) cu_num_generated_tokens: Option<Vec<usize>>,
 }
@@ -116,6 +116,12 @@ impl LogprobsFields {
         token_ids: "new_prompt_logprobs_tensors.logprob_token_ids",
         logprobs: "new_prompt_logprobs_tensors.logprobs",
         token_ranks: "new_prompt_logprobs_tensors.token_ranks",
+    };
+    pub(crate) const PACKED_LOGPROBS: Self = Self {
+        payload: "packed_logprobs",
+        token_ids: "packed_logprobs.logprob_token_ids",
+        logprobs: "packed_logprobs.logprobs",
+        token_ranks: "packed_logprobs.token_ranks",
     };
 }
 

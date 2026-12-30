@@ -122,7 +122,8 @@ Otherwise each threshold becomes a load limit for every role in the plan, under 
 
 A ready worker can serve as soon as it joins, including an HTTP worker without a load endpoint.
 The limits use the worker's latest load record at any age.
-The worker regains capacity as soon as its load drops below the limits (`reopen_at_percent: 100`).
+A worker that reaches a limit regains capacity once its load falls to 90 percent of that limit (`reopen_at_percent: 90`).
+Write `reopen_at_percent: 100` in a supplied spec to reopen immediately below the limit.
 
 On local registration or update, the gateway drops worker threshold overrides and logs the worker's address.
 Set the limits in the policy instead.
@@ -134,7 +135,7 @@ Under a controller, the gateway honors that switch for default-judged followed w
 
 The gateway warns if a profile steers with `not-overloaded` or refuses overloaded pools and its role has no load limit.
 The warning names the role and binding, or the profile for an implicit binding.
-A bare `has-capacity` inherits its binding's refusal, including on a shadow's unchanged sides.
+A bare `has-capacity` inherits its binding's refusal, including on a compare profile's unchanged sides.
 Turning protection off without requesting refusal suppresses the missing-limit warning.
 
 On a standalone gateway, `/readiness` ignores overload and `smg_workers_overloaded` reads 0.
@@ -188,7 +189,7 @@ The first line and exit 0 mean that a start of the same command line would take 
 Where a start would refuse the spec, the check prints the start's own `Error:` line, and the exit is 1.
 A line that the command line itself refuses exits 2, as at a start.
 
-The check lists every profile in `profiles` once, in name order, including shadows, canaries and profiles that no binding names.
+The check lists every profile in `profiles` once, in name order, including compare profiles, canaries and profiles that no binding names.
 Each row gives the stage names under `filter`, `score` and `pick` in the order the spec lists them.
 An empty list appears as `[]`.
 Built-in scorers and pickers written with parameters show them in compact JSON.
@@ -359,7 +360,7 @@ It refuses to start on any of these, and names the field:
 | Bindings that differ on `overload.shed_when_all_vetoed` | Its routes read one value of `overload.shed_when_all_vetoed`. |
 | A `match.tenant` that is not of the form `auth:`, `header:`, `ip:` or `anonymous` | No request can have another form. |
 | A `header:` tenant while the trusted tenant header is off (`--trust-tenant-header`) | No request has that form then. |
-| An [admission](glossary.md#holding-requests) in `enforce` together with the gateway's priority scheduler | Only one of the two may hold requests. |
+| An [admission](glossary.md#holding-requests) with a `scheduler` together with the gateway's priority scheduler | Only one of the two may hold requests. |
 | A profile whose name begins with `audit/` | A controller keeps that prefix for the profiles of an [audit](guarantees.md#an-audit). |
 | Any spec, beside `--prefill-max-inflight-requests-per-worker`, `--prefill-queue-size` or `--prefill-queue-timeout-secs` | Under a spec that cap is a load limit of the `prefill` role on `candidate.in_flight`, and a pair waits in the spec's queue: see [With the gateway's own waits](hold-low-priority-requests.md#with-the-gateways-own-waits). |
 
@@ -395,7 +396,7 @@ Some families are new with Grand Central:
 
 | Family | What it counts |
 |---|---|
-| `smg_policy_shadow_decisions_total` | Shadow decisions next to live ones. |
+| `smg_policy_compare_decisions_total` | Compare decisions next to live ones. |
 | `smg_policy_faults_total` | Panics that Grand Central held and counted. |
 | `smg_policy_admission_*` | What a spec's admissions count. |
 | `smg_policy_sheds_total` | Refusals that Grand Central answered, by reason and name. |
@@ -403,6 +404,7 @@ Some families are new with Grand Central:
 | `smg_policy_spec_generation`, `smg_policy_spec_apply_total` | The number of the spec the gateway's own engine runs, and the specs it took or refused. |
 | `smg_policy_hosts` | The count of hosts that an admission's `share: auto` divides by: the gateways its `--router-selector` or, without one, its mesh counts, or its controller's count. It reads 0 with neither. |
 | `smg_policy_session_table_full_total` | Keyed decisions a full session table turned away at lookup. |
+| `smg_peer_prefix_sources_total`, `smg_peer_prefix_source_tokens_total` | The prompts given a peer to [read a cached prefix from](route-by-cache.md#read-a-prefix-from-another-worker), and the tokens the peers held for them. |
 
 Eight families stop, since the built-in policies alone write them.
 Four are the per-policy branch counters of `cache_aware`, `manual`, `consistent_hashing` and `prefix_hash`.

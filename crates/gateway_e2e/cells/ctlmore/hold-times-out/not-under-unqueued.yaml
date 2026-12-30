@@ -1,0 +1,22 @@
+# As spec.yaml, but the queue only holds priority -100: band 0 requests never wait,
+# so no wait runs out.
+apiVersion: smg.policy/v1
+profiles:
+  default:
+    pick: round-robin
+admissions:
+  gate:
+    load_limits:
+      single:
+        - limit: 1
+          metrics: [{ name: load.running }, { name: sent.requests }]
+    scheduler:
+      retry_after_s: { min: 1, max: 5 }
+      queues:
+        - priority: -100
+          size: 10
+          timeout_ms: 2000
+bindings:
+  - match: { model: "*" }
+    profile: default
+    admission: gate

@@ -37,11 +37,12 @@ pub struct PositionFacts {
 }
 
 /// The model families whose M-RoPE position table the adapter computes: Qwen3-Omni by architecture,
-/// Qwen3.5 by architecture and model type.
+/// Qwen3.5 by architecture and model type, GLM-5.4 by model type or architecture.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RuleFamily {
     Qwen35,
     Qwen3Omni,
+    GlmLoop,
 }
 
 const QWEN35_ARCHITECTURES: [&str; 3] = [
@@ -51,6 +52,7 @@ const QWEN35_ARCHITECTURES: [&str; 3] = [
 ];
 const QWEN35_MODEL_TYPES: [&str; 3] = ["qwen3_5", "qwen3_5_moe", "qwen4_exp"];
 const QWEN3_OMNI_ARCHITECTURES: [&str; 1] = ["Qwen3OmniMoeForConditionalGeneration"];
+const GLM_LOOP_ARCHITECTURES: [&str; 1] = ["GlmLoopForConditionalGeneration"];
 
 impl RuleFamily {
     /// The family of a checkpoint's architectures and model type; `None` when no family matches.
@@ -66,6 +68,9 @@ impl RuleFamily {
         if named(&QWEN35_ARCHITECTURES) && QWEN35_MODEL_TYPES.contains(&model_type) {
             return Some(Self::Qwen35);
         }
+        if model_type == "glm_loop" || named(&GLM_LOOP_ARCHITECTURES) {
+            return Some(Self::GlmLoop);
+        }
         None
     }
 
@@ -73,6 +78,12 @@ impl RuleFamily {
     /// missing.
     pub fn rule(self, facts: PositionFacts) -> Option<PositionRule> {
         match self {
+            // The Qwen3.5 layout; video frames reuse the image placeholder.
+            Self::GlmLoop => Some(PositionRule::Qwen35(MropeLayout {
+                spatial_merge_size: facts.spatial_merge_size?,
+                image_token_id: facts.image_token_id?,
+                video_token_id: facts.image_token_id?,
+            })),
             Self::Qwen35 => match (
                 facts.spatial_merge_size,
                 facts.image_token_id,
@@ -110,6 +121,7 @@ impl RuleFamily {
     pub fn needs(self) -> &'static str {
         match self {
             Self::Qwen35 => "spatial_merge_size, image_token_id, video_token_id",
+            Self::GlmLoop => "spatial_merge_size, image_token_id",
             Self::Qwen3Omni => {
                 "thinker_config.vision_config.spatial_merge_size, \
                  thinker_config.position_id_per_seconds, thinker_config.seconds_per_chunk"
@@ -785,6 +797,42 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn glm_loop_images_and_frames_share_one_placeholder() {
+        let rule = RuleFamily::of(&[], "glm_loop")
+            .unwrap()
+            .rule(PositionFacts {
+                spatial_merge_size: Some(2),
+                image_token_id: Some(42),
+                video_token_id: Some(43),
+                ..PositionFacts::default()
+            })
+            .unwrap();
+        let ids = [1, 42, 42, 42, 42, 2, 42, 42, 3];
+        let expected = vec![
+            vec![0, 1, 1, 1, 1, 3, 4, 4, 6],
+            vec![0, 1, 1, 2, 2, 3, 4, 4, 6],
+            vec![0, 1, 2, 1, 2, 3, 4, 5, 6],
+        ];
+        let images = [
+            image(&[[1, 4, 4]], &[(1, 4)]),
+            image(&[[1, 2, 4]], &[(6, 7)]),
+        ];
+        let frames = [
+            video(&[[1, 4, 4]], &[(1, 4)]),
+            video(&[[1, 2, 4]], &[(6, 7)]),
+        ];
+        for specs in [images, frames] {
+            let items: Vec<GridItem<'_>> = specs
+                .iter()
+                .map(|(grid, offsets)| item_of(grid.as_ref(), offsets))
+                .collect();
+            let table = rule.positions(&ids, &items).unwrap();
+            assert_eq!(rows_of(&table), expected);
+            assert_eq!(table.scalar, -2);
+        }
+    }
+
+    #[test]
     fn an_image_grid_lays_out_over_time_height_and_width() {
         let mut ids = vec![10, VISION_START];
         ids.extend(repeated(LAYOUT.image_token_id, 6));
@@ -1039,6 +1087,15 @@ pub(crate) mod tests {
             "qwen3_vl"
         ));
         assert!(!qwen35_lineage(&[], "qwen3_5"));
+        assert_eq!(RuleFamily::of(&[], "glm_loop"), Some(RuleFamily::GlmLoop));
+        assert_eq!(
+            RuleFamily::of(&arch("GlmLoopForConditionalGeneration"), ""),
+            Some(RuleFamily::GlmLoop)
+        );
+        assert!(!qwen35_lineage(
+            &arch("GlmLoopForConditionalGeneration"),
+            ""
+        ));
     }
 
     #[test]

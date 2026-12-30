@@ -200,9 +200,7 @@ async fn a_worker_whose_requests_keep_failing_is_held_back_by_its_breaker() {
         }
     };
     let (served, ()) = tokio::join!(
-        controller.serve(async {
-            let _ = stopped.await;
-        }),
+        controller.serve(crate::shutdown::requested(stopped)),
         async {
             let within = timeout(PATIENCE, probe).await;
             within.expect("the decisions and their reports");

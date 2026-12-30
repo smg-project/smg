@@ -10,7 +10,7 @@ use smg_worker::identity::{
     basic::{ConnectionModeExt, Worker, WorkerTypeExt},
     endpoint::Endpoint,
 };
-use tracing::{error, warn};
+use tracing::{debug, error, warn};
 
 use super::{
     chat_utils::{send_error_sse_with_code, SseSender},
@@ -18,7 +18,7 @@ use super::{
     metrics::error_type_from_status,
     pd_bootstrap::{account_pd_side_failure, dead_rendezvous_of, DeadRendezvous},
     tonic_ext::{
-        is_the_engines_own_report, TonicStatusExt, CONSTRAINT_FAILED_CODE,
+        is_the_engines_own_report, LogStatus, TonicStatusExt, CONSTRAINT_FAILED_CODE,
         UNSUPPORTED_CONSTRAINT_CODE,
     },
 };
@@ -325,6 +325,7 @@ impl StreamSource {
             UpstreamStream::Prefill => (self.prefill.as_ref(), metrics_labels::WORKER_PREFILL),
         };
         let class = UpstreamClass::of(status);
+        debug!(request_id = %self.request_id, error = %status, "Worker failure text");
         let worker_url = worker.map_or("none", |worker| worker.url());
         match rendezvous {
             Some(DeadRendezvous(port)) => warn!(
@@ -343,7 +344,7 @@ impl StreamSource {
                 probe_error = %port.error,
                 "Stream ended by the engine before completion, and the prefill side's bootstrap \
                  port did not accept a connection: the sides could not rendezvous: {}",
-                status.message()
+                LogStatus(status)
             ),
             None => warn!(
                 request_id = %self.request_id,
@@ -355,7 +356,7 @@ impl StreamSource {
                 error_type = class.error_type,
                 reason = class.reason,
                 "Stream ended by the engine before completion: {}",
-                status.message()
+                LogStatus(status)
             ),
         }
         if let (Some(worker), Some(sample)) = (worker, class.breaker_sample) {

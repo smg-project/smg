@@ -1,8 +1,13 @@
+#[cfg(feature = "runtime")]
+use tokio::sync::watch;
+
 /// The header facts of one batch, read by the cursor.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct BatchFacts {
     /// The publisher's sequence number: monotonic per rank, each rank its own counter.
     pub sequence: u64,
+    /// Non-zero publisher incarnation from the batch, or `0` from a legacy servicer.
+    pub publisher_incarnation: u64,
     pub clears: bool,
     pub snapshot: Option<SnapshotChunk>,
 }
@@ -60,8 +65,23 @@ impl ResyncReason {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct KvCursor {
     pub applied: u64,
+    pub publisher_incarnation: u64,
     pub replay_pending: bool,
     pub degraded: bool,
+}
+
+/// Watch returned by [`KvEventSink::take_resync`] for an in-place stream resync.
+#[cfg(feature = "runtime")]
+#[derive(Debug)]
+pub struct ResyncWatch {
+    /// Revision watch; must hold `applied` when nothing is pending (even with no receiver).
+    /// Advancing past `applied` wakes the collector to reconnect; the next call must report
+    /// `resynced`.
+    pub changes: watch::Receiver<u64>,
+    /// Latest resync revision already applied by the sink (a revision, not a sequence number).
+    pub applied: u64,
+    /// `true` when this call applied a pending resync and already reset cursors to `0`.
+    pub resynced: bool,
 }
 
 /// Where KV event batches are admitted and applied.
@@ -90,6 +110,16 @@ pub trait KvEventSink: Send + Sync {
     /// Reset the id's cursors for `reason`: its blocks go with them, and the next stream is taken
     /// from wherever it starts.
     fn resync(&self, id: Self::Id, rank: Option<u16>, reason: ResyncReason);
+
+    /// Applies any pending in-place resync for `id` (the collector runs this on the blocking pool
+    /// and reports no freed places) and returns a watch for future requests. When `resynced` is
+    /// `true`, cursors must already be reset before returning; once `changes` advances past
+    /// `applied`, the next call must report `resynced`. Default `None` opts out silently: wrapper
+    /// sinks must forward this method to preserve late-join resyncs.
+    #[cfg(feature = "runtime")]
+    fn take_resync(&self, _id: Self::Id) -> Option<ResyncWatch> {
+        None
+    }
 
     /// The cursor of one rank, when the rank has been heard from.
     fn cursor(&self, id: Self::Id, rank: u16) -> Option<KvCursor>;

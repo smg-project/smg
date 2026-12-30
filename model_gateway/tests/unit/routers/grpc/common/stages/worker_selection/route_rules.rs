@@ -13,6 +13,52 @@ fn decisions(page: &str) -> u64 {
     )
 }
 
+fn prefill_not_held(page: &str) -> u64 {
+    counted_in(
+        page,
+        "smg_grand_central_decide_busy_total{",
+        &["reason=\"decode_prefill_not_held\""],
+    )
+}
+
+async fn ask_decode_unleased(
+    served: &Served,
+    stage: &WorkerSelectionStage,
+    request: &RequestAgain<'_>,
+    workers: &WorkerSelection,
+    row: WorkerId,
+) {
+    let asking = asking(stage);
+    let chosen = chosen_decode(workers);
+    let mut guards = LoadGuards::behind_prefill(workers, None, 1);
+    let ask = placement::controller_answers_within(WITHIN, async {
+        loop {
+            let before = served.page().await;
+            let wait = stage.ask_decode(&asking, request, chosen);
+            let asked = wait.expect("the decode is due after prefill").await;
+            assert_eq!(served.counted_on(row), 0);
+            guards.map_decode(|ahead| {
+                let (moved, guard) = stage.decode_placed(&asking, request, chosen, ahead, asked);
+                assert!(moved.is_none());
+                guard
+            });
+            let after = served.page().await;
+            let answered = decisions(&after) - decisions(&before);
+            // The prefill's `Dispatched` frame can reach the controller after this ask; placing
+            // the `Busy` answer above frees the decode's turn for the next ask.
+            if answered == 0 && prefill_not_held(&after) > prefill_not_held(&before) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                continue;
+            }
+            assert_eq!(answered, 1, "the controller answered");
+            break;
+        }
+    });
+    tokio::time::timeout(WITHIN, ask)
+        .await
+        .expect("the controller heard the prefill send and answered");
+}
+
 fn refusals(page: &str, name: &str) -> u64 {
     counted_in(
         page,
@@ -147,26 +193,18 @@ async fn a_later_decode_that_lost_the_cache_field_gets_no_lease() {
         partition: routing.cache_partition,
         ..no_item()
     };
-    let (_, held) = the_controller_places_of(&stage, &[], demand, None).await;
+    let (_, held) = placement::controller_answers_within(
+        WITHIN,
+        the_controller_places_of(&stage, &[], demand, None),
+    )
+    .await;
     let (workers, ahead) = turn_of(held);
-    let first = chosen_decode(&workers);
     let _sent = ahead.sent();
     assert_eq!(served.tell(decode(&[]).as_ref()), row);
 
-    let before = decisions(&served.page().await);
-    let asking = asking(&stage);
     let ledger = AttemptLedger::default();
     let request = request_again(&routing, &ledger, wire_of(&workers));
-    let mut guards = LoadGuards::behind_prefill(&workers, None, 1);
-    let wait = stage.ask_decode(&asking, &request, first);
-    let asked = wait.expect("the decode is due after prefill").await;
-    assert_eq!(served.counted_on(row), 0);
-    assert_eq!(decisions(&served.page().await), before + 1);
-    guards.map_decode(|ahead| {
-        let (moved, guard) = stage.decode_placed(&asking, &request, first, ahead, asked);
-        assert!(moved.is_none());
-        guard
-    });
+    ask_decode_unleased(&served, &stage, &request, &workers, row).await;
     served.stopped().await;
 }
 
@@ -216,9 +254,12 @@ async fn a_later_decode_too_narrow_for(
         partition: routing.cache_partition,
         ..no_item()
     };
-    let (_, held) = the_controller_places_of(&stage, &[], demand, None).await;
+    let (_, held) = placement::controller_answers_within(
+        WITHIN,
+        the_controller_places_of(&stage, &[], demand, None),
+    )
+    .await;
     let (workers, ahead) = turn_of(held);
-    let chosen = chosen_decode(&workers);
     let _sent = ahead.sent();
     assert_eq!(served.tell(first(&[]).as_ref()), first_row);
     let narrow = worker("grpc://127.0.0.1:8486", WorkerType::Decode, salt, 4);
@@ -226,29 +267,13 @@ async fn a_later_decode_too_narrow_for(
     joined(&app, 3).await;
     routing.context_requirements = bounds;
 
-    let asking = asking(&stage);
     let ledger = AttemptLedger::default();
     let request = RequestAgain {
         tokens,
         prefill_prompt_tokens,
         ..request_again(&routing, &ledger, wire_of(&workers))
     };
-    let mut guards = LoadGuards::behind_prefill(&workers, None, 1);
-    let before = served.page().await;
-    let wait = stage.ask_decode(&asking, &request, chosen);
-    let asked = wait.expect("the decode is due after prefill").await;
-    let after = served.page().await;
-    assert_eq!(
-        decisions(&after) - decisions(&before),
-        1,
-        "the controller answered"
-    );
-    assert_eq!(served.counted_on(narrow_row), 0);
-    guards.map_decode(|ahead| {
-        let (moved, guard) = stage.decode_placed(&asking, &request, chosen, ahead, asked);
-        assert!(moved.is_none());
-        guard
-    });
+    ask_decode_unleased(&served, &stage, &request, &workers, narrow_row).await;
     served.stopped().await;
 }
 

@@ -92,7 +92,7 @@ fn counted_behind(
     let (standing, _) = watch::channel(ElectionObservation::default());
     let failed = Arc::new(StepFailures::default());
     let store = Arc::new(MemoryStore::new());
-    run_loop(&mut elector, &store, &standing, &words, &failed);
+    run_loop(&mut elector, &store, None, &standing, &words, &failed);
     let unwritten = unwritten.lock().clone();
     (failed, unwritten)
 }

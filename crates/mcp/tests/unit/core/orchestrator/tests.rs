@@ -243,7 +243,9 @@ async fn an_expired_call_maps_to_the_timeout_error() {
     assert!(result.is_err(), "the bound must fire");
 
     let mapped = McpOrchestrator::map_call_result("srv", "order", 7, result);
-    assert!(matches!(mapped, Err(McpError::CallTimeout { secs: 7, .. })));
+    assert!(
+        matches!(&mapped, Err(e @ McpError::CallTimeout { secs: 7, .. }) if e.kind() == "timeout")
+    );
 }
 
 #[test]
@@ -1099,6 +1101,7 @@ async fn a_dynamic_call_uses_the_connection_its_own_caller_made() {
             output.error_message,
             Some(format!("Tool 'missing' not found on server '{named}'"))
         );
+        assert_eq!(output.error_kind, Some("tool_not_found"));
     }
     let who = ToolExecutionInput {
         tool_name: "who".to_string(),
@@ -1114,8 +1117,10 @@ async fn a_dynamic_call_uses_the_connection_its_own_caller_made() {
     );
 
     servers.remove(1).cancel().await.unwrap();
+    let failed = second.execute_tool(input()).await;
+    assert_eq!(failed.error_kind, Some("server_disconnected"));
     assert_eq!(
-        second.execute_tool(input()).await.error_message.as_deref(),
+        failed.error_message.as_deref(),
         Some("Tool call failed: Server disconnected: tools")
     );
     let write = ToolExecutionInput {
@@ -3521,4 +3526,81 @@ async fn tools_within_times_out_at_bound_and_tags_category() {
         assert_eq!(entries[0].server_key(), "http://fast.example/mcp");
         assert_eq!(entries[0].category, category);
     }
+}
+
+#[tokio::test]
+async fn configured_static_servers_track_unconnected_and_retrying_labels() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind loopback listener");
+    let port = listener.local_addr().expect("listener addr").port();
+    let unreachable = |name: &str| McpServerConfig {
+        name: name.to_string(),
+        transport: McpTransport::Streamable {
+            url: format!("http://127.0.0.1:{port}/mcp"),
+            token: None,
+            headers: HashMap::new(),
+        },
+        proxy: None,
+        required: false,
+        tools: None,
+        builtin_type: None,
+        builtin_tool_name: None,
+        internal: false,
+    };
+    let accept = async {
+        while let Ok((stream, _)) = listener.accept().await {
+            drop(stream);
+        }
+        std::future::pending().await
+    };
+    let config = McpConfig {
+        servers: vec![unreachable("from-config")],
+        ..Default::default()
+    };
+    let orchestrator = tokio::select! {
+        res = McpOrchestrator::new(config) => res,
+        res = accept => res,
+    }
+    .expect("optional failure initializes orchestrator");
+
+    assert!(!orchestrator.has_static_server("from-config"));
+    assert!(orchestrator.has_configured_static_server("from-config"));
+    assert!(!orchestrator.has_configured_static_server("unknown"));
+
+    orchestrator.note_configured_static_servers(["queued".to_string()]);
+    assert!(!orchestrator.has_static_server("queued"));
+    assert!(orchestrator.has_configured_static_server("queued"));
+
+    let retry_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind retry listener");
+    let retry_port = retry_listener.local_addr().expect("retry addr").port();
+    let retry_cfg = McpServerConfig {
+        name: "retrying".to_string(),
+        transport: McpTransport::Streamable {
+            url: format!("http://127.0.0.1:{retry_port}/mcp"),
+            token: None,
+            headers: HashMap::new(),
+        },
+        proxy: None,
+        required: false,
+        tools: None,
+        builtin_type: None,
+        builtin_tool_name: None,
+        internal: false,
+    };
+    let retry_accept = async {
+        while let Ok((stream, _)) = retry_listener.accept().await {
+            drop(stream);
+        }
+        std::future::pending().await
+    };
+    let res = tokio::select! {
+        res = orchestrator.connect_static_server(&retry_cfg) => res,
+        res = retry_accept => res,
+    };
+    assert!(res.is_err());
+    assert!(!orchestrator.has_static_server("retrying"));
+    assert!(orchestrator.has_configured_static_server("retrying"));
 }

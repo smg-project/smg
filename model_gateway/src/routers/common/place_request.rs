@@ -25,13 +25,16 @@ use smg_worker::{
 };
 use tracing::warn;
 
-use super::placement::{PipelinePin, PlacementInputs, Stated, WireConstraint};
+use super::{
+    cache_namespace::{keyed_prefill_tokens, CacheNamespace},
+    placement::{PipelinePin, PlacementInputs, Stated, WireConstraint},
+};
 use crate::{
     config::RouterConfig,
-    middleware::{auth::AuthConfig, request_id, scheduler::policy::ServingTenants},
-    policies::{keyed_prefill_tokens, CacheNamespace, PolicyRegistry},
+    middleware::{auth::AuthConfig, request_id},
+    policies::PolicyRegistry,
     routers::grpc::multimodal,
-    tenant::RouteRequestMeta,
+    tenant::{RouteRequestMeta, ServingTenants},
 };
 
 #[derive(Default)]
@@ -44,6 +47,7 @@ pub(crate) struct Callers {
 impl Callers {
     const TENANTS: u8 = 1;
     const SIZES: u8 = 4;
+    const OUTPUT_LIMIT: u8 = 8;
 
     pub(crate) fn from_config(config: &RouterConfig) -> Self {
         Self {
@@ -75,7 +79,8 @@ impl Callers {
         let (tenants, bands) = spec.engine().asks_of_callers();
         let tenants = if tenants { Self::TENANTS } else { 0 };
         let sizes = if spec.limits_tokens() { Self::SIZES } else { 0 };
-        (tenants | sizes, bands)
+        let output = u8::from(spec.reads_output_limit()) * Self::OUTPUT_LIMIT;
+        (tenants | sizes | output, bands)
     }
 
     fn warn_of_queue_out_of_reach(&self, spec: &AppliedSpec) {
@@ -85,10 +90,9 @@ impl Callers {
             .as_ref()
             .map(|keys| self.tenants.served_by(keys));
         let tenants = in_force.as_ref().unwrap_or(&self.tenants);
-        let (unlisted, keys) = tenants.candidates(None);
         let (band, cut) = spec
             .engine()
-            .queues_out_of_reach(unlisted, keys, |key| tenants.band_for(None, key));
+            .queues_out_of_reach(0, tenants.candidates(), |key| tenants.band_for(key));
         let cut: Vec<&str> = cut.collect();
         if cut.is_empty() {
             return;
@@ -147,7 +151,7 @@ impl Callers {
     ) -> Option<Stated> {
         match self.asked.load(Ordering::Relaxed) {
             0 => Some(stated),
-            asked if asked & Self::SIZES != 0 => None,
+            asked if asked & (Self::SIZES | Self::OUTPUT_LIMIT) != 0 => None,
             asked => Some(Self::read(stated, asked, caller())),
         }
     }
@@ -295,7 +299,7 @@ pub(crate) fn place_request<'a>(
 }
 
 /// The event seed must match worker block hashing.
-fn seeds(namespace: Option<CacheNamespace>) -> HashSeeds {
+pub(crate) fn seeds(namespace: Option<CacheNamespace>) -> HashSeeds {
     namespace.map_or(HashSeeds::PLAIN, |namespace| {
         let mut seeds = HashSeeds::PLAIN;
         seeds.event = namespace.event_seed();
@@ -326,9 +330,13 @@ mod tests {
 
     use super::*;
     use crate::{
-        policies::{CacheAwarePolicy, SelectWorkerInfo, TEXT_MARKER_LEN},
+        policies::{CacheAwarePolicy, SelectWorkerInfo},
         routers::{
-            common::snapshot::test_support::counted, grpc::backend_client::BasicWorkerBuilder,
+            common::{
+                cache_namespace::{PrefillImagePrefix, TEXT_MARKER_LEN},
+                snapshot::test_support::counted,
+            },
+            grpc::backend_client::BasicWorkerBuilder,
         },
     };
 
@@ -376,6 +384,9 @@ mod tests {
             hold: None,
             asked_again: false,
             missed: None,
+            paid_admission: None,
+            paid_admission_kept: None,
+            one_decode_room: false,
         };
         let stated = Stated::of_limit(Some(256)).sized(48);
         let request = place_request(
@@ -682,7 +693,7 @@ mod tests {
         );
 
         let marker = [1 << 30, (1 << 30) + 1, (1 << 30) + 2, (1 << 30) + 3];
-        let image_prefix: crate::policies::PrefillImagePrefix = vec![(4, marker)].into();
+        let image_prefix: PrefillImagePrefix = vec![(4, marker)].into();
         let with_image = PlacementInputs {
             tokens: Some(&tokens),
             prefill_image_prefix: Some(&image_prefix),
@@ -733,7 +744,7 @@ mod tests {
             );
         }
 
-        let oob: crate::policies::PrefillImagePrefix = vec![(tokens.len() - 2, marker)].into();
+        let oob: PrefillImagePrefix = vec![(tokens.len() - 2, marker)].into();
         let oob_inputs = PlacementInputs {
             tokens: Some(&tokens),
             prefill_image_prefix: Some(&oob),

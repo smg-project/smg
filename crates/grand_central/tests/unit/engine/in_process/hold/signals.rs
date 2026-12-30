@@ -1,4 +1,4 @@
-use std::{collections::HashMap, time::Duration};
+use std::{collections::HashMap, future::Future, time::Duration};
 
 use smg_worker::{
     load::state::one_rank_load_reqs_only,
@@ -79,6 +79,60 @@ async fn a_value_that_lands_gives_a_worker_room_again_and_a_ticket_its_turn() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_decode_workers_recovery_hands_out_no_turn_on_a_prefill_value_that_aged_out() {
+    let load_limits = json!({
+        "prefill": [
+            { "limit": 100, "metrics": [{ "name": "sent.requests" }, { "name": "signal.held" }] },
+        ],
+        "decode": [{ "limit": 100, "metrics": [{ "name": "sent.requests" }] }],
+    });
+    let presets = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
+    // `place` reads the real clock: seconds, so that a slow machine ages nothing out.
+    let queues = json!([{ "priority": -1, "size": 1, "timeout_ms": 60_000 }]);
+    let mut document = declaring(queued(holding(presets, 1, load_limits, 1), queues));
+    let signal = json!({ "unit": "tokens", "max_age_ms": 10_000 });
+    let signal = serde_json::from_value(signal).expect("a well-formed signal");
+    document.signals.insert("held".to_owned(), signal);
+    let engine = hosted(&document);
+    let published = [
+        side("prefill", WorkerType::Prefill, 1),
+        side("decode", WorkerType::Decode, 1),
+    ];
+    let [prefill, decode] = [0, 1].map(|at| Arc::clone(&published[at][0]));
+    let sides = Sides {
+        published: published.map(PublishedList::new),
+        classes: PartnerClasses::number(1, [&[0_u32][..]]),
+    };
+    let now = || tokio::time::Instant::now().into_std();
+    let reports = || {
+        let report = stating(&[0.0]).into_values().next().expect("one report");
+        let snapshot = LoadSnapshot::from_loads_for_test(vec![(prefill.url().to_owned(), report)]);
+        engine.reported(&snapshot, now());
+    };
+    let place = || engine.place(&sides.request(false)).map(|_| ());
+    reports();
+    place().expect("both sides are idle");
+    decode.set_status(WorkerStatus::NotReady);
+    engine.upkeep(now());
+    let Err(Unplaced::Held(ticket)) = place() else {
+        panic!("no decode worker is ready");
+    };
+    let mut turn = std::pin::pin!(engine.turn(ticket));
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    assert!(turn.as_mut().poll(&mut cx).is_pending());
+
+    tokio::time::advance(Duration::from_secs(11)).await;
+    decode.set_status(WorkerStatus::Ready);
+    engine.recheck();
+    assert!(turn.as_mut().poll(&mut cx).is_pending());
+    reports();
+    assert!(
+        turn.as_mut().poll(&mut cx).is_ready(),
+        "the decode worker was open: only the prefill's value was missing"
+    );
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_load_limit_of_signals_alone_is_fed_by_the_reports_its_admission_asks() {
     let load_limits = json!({
         "single": [{ "limit": 100, "metrics": [{ "name": "signal.held" }] }],
@@ -122,24 +176,35 @@ async fn a_share_under_one_is_a_part_of_the_room_a_signals_values_leave() {
     publish_reports(engine, &stating(&[80.0, 40.0]));
     let place = || {
         let request = request(-100, 0, None, WorkerLists::Single(members.lent()));
-        engine.place(&request).expect("a placement")
+        engine.place(&request)
     };
-    let passed = [place(), place(), place(), place()];
-    let over = place();
+    let passed = [
+        place().expect("1"),
+        place().expect("2"),
+        place().expect("3"),
+        place().expect("4"),
+    ];
+    let Err(Unplaced::Held(over)) = place() else {
+        panic!("fifth request must hold");
+    };
     assert_eq!(counted(engine, AdmissionResult::Passed), 4);
-    assert_eq!(counted(engine, AdmissionResult::WouldHold), 1);
+    assert_eq!(counted(engine, AdmissionResult::Held), 1);
     assert_eq!(held(engine), (vec![160.0], 4));
     assert_eq!(stood(engine), (vec![vec![90.0, 70.0]], 0));
+    engine.give_up(over, ReleaseReason::ClientGone);
 
     tokio::time::advance(Duration::from_millis(1)).await;
     publish_reports(engine, &stating(&[40.0, 40.0]));
-    let fits = [place(), place()];
-    let over_again = place();
+    let fits = [place().expect("5"), place().expect("6")];
+    let Err(Unplaced::Held(over_again)) = place() else {
+        panic!("seventh request must hold");
+    };
     assert_eq!(counted(engine, AdmissionResult::Passed), 6);
-    assert_eq!(counted(engine, AdmissionResult::WouldHold), 2);
+    assert_eq!(counted(engine, AdmissionResult::Held), 2);
     assert_eq!(held(engine), (vec![140.0], 6));
     assert_eq!(stood(engine), (vec![vec![70.0, 70.0]], 0));
-    drop((passed, over, fits, over_again));
+    engine.give_up(over_again, ReleaseReason::ClientGone);
+    drop((passed, fits));
     assert_eq!(held(engine), (vec![80.0], 0), "the values alone");
 }
 

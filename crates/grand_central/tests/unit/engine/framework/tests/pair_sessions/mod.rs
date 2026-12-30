@@ -661,3 +661,276 @@ fn each_side_of_a_pair_states_who_placed_it_under_the_rules_word() {
         assert_eq!(words(&unkeyed), [stages; 2], "{kept:?}: no key");
     }
 }
+
+#[test]
+fn an_unhealthy_decode_does_not_strand_a_pinned_pair_without_a_healthy_filter() {
+    let unfiltered = || Profile {
+        name: "rr".into(),
+        filters: Vec::new(),
+        scorers: Vec::new(),
+        picker: Box::new(RoundRobin::new()),
+    };
+    let engine = pair_session_engine(vec![unfiltered(), unfiltered()], Assignment::Delegate);
+    let prefills = classed_rows(&[1, 2]);
+    let mut decodes = classed_rows(&[1, 2]);
+    for row in &mut decodes {
+        row.id = WorkerId(200 + u64::from(row.position));
+    }
+    let disjoint = PairTable::new(&[1, 2], &[1, 2]);
+    assert_eq!(disjoint.validate(), Ok(()));
+    let mut scratch = Scratch::new();
+    let facts = pair_request(Some(7));
+    let pools = PairPools {
+        prefills: &prefills,
+        decodes: &decodes,
+        table: disjoint,
+        ..PairPools::default()
+    };
+    let (pinned, _) = pair_placed_in(&engine, &facts, pools, &mut scratch);
+    let (pinned_p, pinned_d) = pinned;
+    assert_eq!(pinned_p, pinned_d, "disjoint classes pin matching pair");
+    let other = 1 - pinned_p;
+    decodes[pinned_d as usize].health.healthy = false;
+    let pools = PairPools {
+        prefills: &prefills,
+        decodes: &decodes,
+        table: disjoint,
+        ..PairPools::default()
+    };
+    let (pool, cx) = (PoolFacts::default(), Constraints::default());
+    let next = engine.decide_pair(&facts, &pool, pools, &cx, &cx, &mut scratch);
+    let pick = next
+        .pick()
+        .expect("dead pinned decode must select viable replacement pair instead of shedding");
+    let first = pick.targets.first().expect("a pair target");
+    let pair = first.pair.expect("decode side");
+    assert_eq!((first.position, pair.decode_position), (other, other));
+    // Decode replay with preferred partner D1 down must fall back to class 2 (D2).
+    for d in &mut decodes {
+        d.health.healthy = true;
+    }
+    decodes[0].health.healthy = false;
+    let fallback_table = PairTable::new(&[2, 3], &[1, 2, 2]);
+    let prefer_class1 = FirstPartners::new(&[1, 1], &[1]);
+    assert_eq!(prefer_class1.within(&fallback_table), Ok(()));
+    let replay_pools = PairPools {
+        prefills: &prefills,
+        decodes: &decodes,
+        table: fallback_table,
+        first: prefer_class1,
+        ..PairPools::default()
+    };
+    let held = (prefills[0].id, prefills[0].position);
+    let replayed = engine.decide_decode(&facts, &pool, replay_pools, held, None, &cx, &mut scratch);
+    let replay_pick = replayed
+        .pick()
+        .expect("decode replay must fall back from dead preferred D1 to live D2");
+    assert_eq!(
+        replay_pick
+            .targets
+            .first()
+            .and_then(|t| t.pair)
+            .map(|p| p.decode_position),
+        Some(1)
+    );
+    // Standing veto mask on D1 behaves identically through the AscendingMask cursor.
+    decodes[0].health.healthy = true;
+    let masked = Constraints {
+        stalled: &[0],
+        held: &[0],
+        ..Constraints::default()
+    };
+    let replay_pools = PairPools {
+        prefills: &prefills,
+        decodes: &decodes,
+        table: fallback_table,
+        first: prefer_class1,
+        ..PairPools::default()
+    };
+    let masked_replay = engine.decide_decode(
+        &facts,
+        &pool,
+        replay_pools,
+        held,
+        None,
+        &masked,
+        &mut scratch,
+    );
+    assert_eq!(
+        masked_replay
+            .pick()
+            .and_then(|p| p.targets.first().and_then(|t| t.pair))
+            .map(|p| p.decode_position),
+        Some(1)
+    );
+}
+
+#[test]
+fn a_dead_prefill_without_a_healthy_filter_is_not_reported_as_prefills_full_and_falls_back_from_first_partners(
+) {
+    let unfiltered = || Profile {
+        name: "rr".into(),
+        filters: Vec::new(),
+        scorers: Vec::new(),
+        picker: Box::new(RoundRobin::new()),
+    };
+    let engine = pair_session_engine(vec![unfiltered(), unfiltered()], Assignment::Delegate);
+    let mut prefills = classed_rows(&[1]);
+    let mut decodes = classed_rows(&[1]);
+    decodes[0].id = WorkerId(200);
+    prefills[0].health.healthy = false;
+    let table = PairTable::new(&[1], &[1]);
+    let pools = PairPools {
+        prefills: &prefills,
+        decodes: &decodes,
+        table,
+        ..PairPools::default()
+    };
+    let (pool, cx) = (PoolFacts::default(), Constraints::default());
+    let facts = pair_request(Some(7));
+    let mut scratch = Scratch::new();
+    let decision = engine.decide_pair(&facts, &pool, pools, &cx, &cx, &mut scratch);
+    assert!(
+        matches!(
+            decision,
+            Decision::Shed(ref s)
+                if s.reason == ShedReason::NoEndpoints && s.emptied_by == "healthy"
+        ),
+        "dead prefill must shed NoEndpoints/healthy, not PrefillsFull; got {decision:?}"
+    );
+    // Dead prefill in preferred class 1 must fall back to live class 2 instead of PrefillsFull.
+    let mut prefills = classed_rows(&[1, 2]);
+    let mut decodes = classed_rows(&[1, 2]);
+    for row in &mut decodes {
+        row.id = WorkerId(200 + u64::from(row.position));
+    }
+    prefills[0].health.healthy = false;
+    let table = PairTable::new(&[1, 2], &[1, 2]);
+    let first = FirstPartners::new(&[1, 1], &[1]);
+    assert_eq!(first.within(&table), Ok(()));
+    let pools = PairPools {
+        prefills: &prefills,
+        decodes: &decodes,
+        table,
+        first,
+        ..PairPools::default()
+    };
+    let fallback = engine.decide_pair(&facts, &pool, pools, &cx, &cx, &mut scratch);
+    let pick = fallback
+        .pick()
+        .expect("dead preferred prefill P1 must fall back to live P2/D2");
+    let target = pick.targets.first().expect("a pair target");
+    assert_eq!(
+        (
+            target.position,
+            target.pair.expect("decode").decode_position
+        ),
+        (1, 1)
+    );
+}
+
+#[test]
+fn a_weighing_prefill_profile_without_healthy_marks_overload_lift_when_only_dead_prefill_is_unloaded(
+) {
+    use crate::{
+        document::spec::PrefixAffinityParams,
+        policies::cache_aware::{Gates, PrefixAffinity},
+        stages::{filters::NotOverloaded, pickers::Best},
+    };
+    let params = PrefixAffinityParams::default();
+    let prefill = Profile {
+        name: "weighing".into(),
+        filters: vec![Box::new(NotOverloaded)],
+        scorers: vec![WeightedScorer {
+            scorer: Box::new(PrefixAffinity::new(
+                &params,
+                Gates::of(Some(&params), None, None),
+            )),
+            weight: 1.0,
+        }],
+        picker: Box::new(Best),
+    };
+    let decode = Profile {
+        name: "rr".into(),
+        filters: Vec::new(),
+        scorers: Vec::new(),
+        picker: Box::new(RoundRobin::new()),
+    };
+    let mut engine = pair_session_engine(vec![prefill, decode], Assignment::Delegate);
+    engine.set_overload_refusal(0, false, false);
+    let mut prefills = classed_rows(&[1, 1]);
+    prefills[0].health.healthy = false;
+    prefills[1].health.overloaded = true;
+    let mut decodes = classed_rows(&[1]);
+    decodes[0].id = WorkerId(200);
+    let table = PairTable::new(&[1], &[1]);
+    let pools = PairPools {
+        prefills: &prefills,
+        decodes: &decodes,
+        table,
+        ..PairPools::default()
+    };
+    let (pool, cx) = (PoolFacts::default(), Constraints::default());
+    let facts = pair_request(Some(7));
+    let mut scratch = Scratch::new();
+    let decision = engine.decide_pair(&facts, &pool, pools, &cx, &cx, &mut scratch);
+    let pick = decision.pick().expect("live overloaded prefill is picked");
+    assert_eq!(pick.targets.first().map(|t| t.position), Some(1));
+    assert_eq!(
+        pick.trace.lifted,
+        LiftedVeto::Overload,
+        "dead non-overloaded prefill must not suppress LiftedVeto::Overload"
+    );
+}
+
+#[test]
+fn decode_replay_under_shed_reaches_doubted_fallback_when_preferred_decode_is_overloaded() {
+    use crate::stages::filters::NotOverloaded;
+    let prefill = Profile {
+        name: "rr-p".into(),
+        filters: Vec::new(),
+        scorers: Vec::new(),
+        picker: Box::new(RoundRobin::new()),
+    };
+    let decode = Profile {
+        name: "rr-d".into(),
+        filters: vec![Box::new(NotOverloaded)],
+        scorers: Vec::new(),
+        picker: Box::new(RoundRobin::new()),
+    };
+    let mut engine = pair_session_engine(vec![prefill, decode], Assignment::Delegate);
+    engine.shed_when_all_vetoed(0);
+    let prefills = classed_rows(&[1]);
+    let mut decodes = classed_rows(&[1, 2]);
+    for row in &mut decodes {
+        row.id = WorkerId(200 + u64::from(row.position));
+    }
+    decodes[0].health.overloaded = true;
+    decodes[1].health.stalled = true;
+    let table = PairTable::new(&[2, 3], &[1, 2, 2]);
+    let first = FirstPartners::new(&[1, 1], &[1]);
+    assert_eq!(first.within(&table), Ok(()));
+    let pools = PairPools {
+        prefills: &prefills,
+        decodes: &decodes,
+        table,
+        first,
+        ..PairPools::default()
+    };
+    let (pool, cx) = (PoolFacts::default(), Constraints::default());
+    let facts = pair_request(Some(7));
+    let held = (prefills[0].id, prefills[0].position);
+    let mut scratch = Scratch::new();
+    let replayed = engine.decide_decode(&facts, &pool, pools, held, None, &cx, &mut scratch);
+    let pick = replayed
+        .pick()
+        .expect("Shed decode replay must reach doubted non-overloaded fallback D2");
+    assert_eq!(
+        pick.targets
+            .first()
+            .and_then(|t| t.pair)
+            .map(|p| p.decode_position),
+        Some(1)
+    );
+    assert_eq!(pick.trace.lifted, LiftedVeto::Liveness);
+}

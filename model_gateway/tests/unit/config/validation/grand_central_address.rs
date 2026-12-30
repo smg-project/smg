@@ -277,6 +277,213 @@ mod followed_here {
         );
         assert_eq!(restored.grand_central_client_key_path.as_deref(), Some(key));
     }
+
+    #[test]
+    fn an_address_stands_beside_no_zmq_configuration() {
+        let cases = [
+            (
+                "connection_mode = zmq",
+                RouterConfig {
+                    connection_mode: ConnectionMode::Zmq,
+                    ..under(ADDRESS)
+                },
+            ),
+            (
+                "ipc:// or tcp:// worker URL",
+                RouterConfig {
+                    connection_mode: ConnectionMode::Zmq,
+                    mode: RoutingMode::Regular {
+                        worker_urls: vec!["ipc:///tmp/smg-zmq/engine.ipc".to_owned()],
+                    },
+                    ..under(ADDRESS)
+                },
+            ),
+            (
+                "ipc:// or tcp:// worker URL",
+                RouterConfig {
+                    mode: RoutingMode::Regular {
+                        worker_urls: vec!["tcp://127.0.0.1:5555".to_owned()],
+                    },
+                    ..under(ADDRESS)
+                },
+            ),
+            (
+                "ipc:// or tcp:// worker URL",
+                RouterConfig {
+                    connection_mode: ConnectionMode::Grpc,
+                    mode: RoutingMode::Regular {
+                        worker_urls: vec![
+                            "grpc://worker:50051".to_owned(),
+                            "ipc:///tmp/smg-zmq/engine.ipc".to_owned(),
+                        ],
+                    },
+                    ..under(ADDRESS)
+                },
+            ),
+            (
+                "ipc:// or tcp:// worker URL",
+                RouterConfig {
+                    mode: RoutingMode::PrefillDecode {
+                        prefill_urls: vec![("ipc:///tmp/smg-zmq/prefill.ipc".to_owned(), None)],
+                        decode_urls: vec!["http://decode:8000".to_owned()],
+                        prefill_policy: None,
+                        decode_policy: None,
+                    },
+                    ..under(ADDRESS)
+                },
+            ),
+            (
+                "ipc:// or tcp:// worker URL",
+                RouterConfig {
+                    mode: RoutingMode::PrefillDecode {
+                        prefill_urls: vec![("http://prefill:8000".to_owned(), None)],
+                        decode_urls: vec!["tcp://127.0.0.1:5556".to_owned()],
+                        prefill_policy: None,
+                        decode_policy: None,
+                    },
+                    ..under(ADDRESS)
+                },
+            ),
+            (
+                "ipc:// or tcp:// worker URL",
+                RouterConfig {
+                    mode: RoutingMode::EncodePrefillDecode {
+                        encode_urls: vec![("ipc:///tmp/smg-zmq/encode.ipc".to_owned(), None)],
+                        prefill_urls: vec![],
+                        decode_urls: vec![],
+                        encode_policy: None,
+                        prefill_policy: None,
+                        decode_policy: None,
+                    },
+                    ..under(ADDRESS)
+                },
+            ),
+            (
+                "ipc:// or tcp:// worker URL",
+                RouterConfig {
+                    mode: RoutingMode::EncodePrefillDecode {
+                        encode_urls: vec![],
+                        prefill_urls: vec![("tcp://127.0.0.1:5557".to_owned(), None)],
+                        decode_urls: vec![],
+                        encode_policy: None,
+                        prefill_policy: None,
+                        decode_policy: None,
+                    },
+                    ..under(ADDRESS)
+                },
+            ),
+            (
+                "ipc:// or tcp:// worker URL",
+                RouterConfig {
+                    mode: RoutingMode::EncodePrefillDecode {
+                        encode_urls: vec![],
+                        prefill_urls: vec![],
+                        decode_urls: vec!["ipc:///tmp/smg-zmq/decode.ipc".to_owned()],
+                        encode_policy: None,
+                        prefill_policy: None,
+                        decode_policy: None,
+                    },
+                    ..under(ADDRESS)
+                },
+            ),
+            (
+                "ipc:// or tcp:// worker URL",
+                RouterConfig {
+                    enable_igw: true,
+                    mode: RoutingMode::OpenAI {
+                        worker_urls: vec!["ipc:///tmp/smg-zmq/igw.ipc".to_owned()],
+                    },
+                    ..under(ADDRESS)
+                },
+            ),
+            (
+                "--zmq-engine-count",
+                RouterConfig {
+                    zmq_engine_count: Some(2),
+                    ..under(ADDRESS)
+                },
+            ),
+            (
+                "--decode-zmq-engine-count",
+                RouterConfig {
+                    decode_zmq_engine_count: Some(2),
+                    ..under(ADDRESS)
+                },
+            ),
+            (
+                "--zmq-startup-timeout-secs",
+                RouterConfig {
+                    zmq_startup_timeout_secs: 600,
+                    ..under(ADDRESS)
+                },
+            ),
+        ];
+
+        for (expected, config) in cases {
+            let reason = refusal(&config);
+            assert!(
+                reason.contains("ZMQ")
+                    && reason.contains(expected)
+                    && reason.contains("--grand-central-address"),
+                "{expected}: {reason}"
+            );
+            let routing = ConfigValidator::validate_routing(&config)
+                .expect_err("routing validation refuses ZMQ under a controller")
+                .to_string();
+            let whole = ConfigValidator::validate(&config)
+                .expect_err("full validation refuses ZMQ under a controller")
+                .to_string();
+            assert_eq!(whole, routing, "{expected}");
+            assert!(whole.contains(&reason), "{expected}: {whole}");
+        }
+
+        let http_worker = refusal(&RouterConfig {
+            mode: listed(),
+            ..under(ADDRESS)
+        });
+        assert!(!http_worker.contains("ZMQ"), "{http_worker}");
+    }
+
+    #[test]
+    fn in_process_grand_central_still_accepts_zmq_configuration() {
+        let config = RouterConfig {
+            grand_central: true,
+            connection_mode: ConnectionMode::Zmq,
+            mode: RoutingMode::Regular {
+                worker_urls: vec!["ipc:///tmp/smg-zmq/engine.ipc".to_owned()],
+            },
+            zmq_engine_count: Some(2),
+            decode_zmq_engine_count: Some(4),
+            zmq_startup_timeout_secs: 600,
+            ..RouterConfig::default()
+        };
+        ConfigValidator::validate(&config)
+            .expect("in-process Grand Central accepts ZMQ worker configuration");
+    }
+
+    #[test]
+    fn builder_refuses_explicit_default_zmq_startup_timeout_beside_controller() {
+        let omitted = RouterConfig::builder()
+            .grand_central(true)
+            .maybe_grand_central_address(Some(ADDRESS))
+            .build()
+            .expect("omitted zmq_startup_timeout_secs passes");
+        assert_eq!(omitted.zmq_startup_timeout_secs, 3600);
+
+        let explicit = RouterConfig::builder()
+            .grand_central(true)
+            .maybe_grand_central_address(Some(ADDRESS))
+            .zmq_startup_timeout_secs(3600)
+            .build()
+            .expect_err("explicit 3600 beside controller address must be refused")
+            .to_string();
+        assert!(
+            explicit.contains("grand_central_address")
+                && explicit.contains("ZMQ")
+                && explicit.contains("--zmq-startup-timeout-secs"),
+            "{explicit}"
+        );
+    }
 }
 
 #[test]
