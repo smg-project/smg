@@ -146,19 +146,29 @@ async fn giving_up_unlinks_the_media_of_a_call_refused_on_its_stream() {
 /// The prefill's call is still held when the decode is refused: its worker has yet to read.
 #[tokio::test]
 async fn a_failed_decode_leaves_the_media_to_the_prefill() {
+    let (answer, refuse) = (Arc::new(AtomicBool::new(false)), Arc::default());
     let held = GatedScheduler {
-        gate_rpc: true,
+        call_gate: Some(Arc::clone(&answer)),
         ..Default::default()
     };
-    let released = Arc::clone(&held.released);
     let refusing = GatedScheduler {
+        call_gate: Some(Arc::clone(&refuse)),
         fail_always: true,
         ..Default::default()
     };
+    let prefill_started = Arc::clone(&held.started);
     let workers = vec![(WorkerType::Prefill, held), (WorkerType::Decode, refusing)];
-    let outcome = complete_with_staged_media(Mode::PrefillDecode, workers, 2).await;
-    released.store(true, Ordering::SeqCst);
+    let (outcome, ()) = tokio::join!(
+        complete_with_staged_media(Mode::PrefillDecode, workers, 2),
+        async {
+            while prefill_started.load(Ordering::SeqCst) == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            refuse.store(true, Ordering::SeqCst);
+        }
+    );
     assert_eq!(outcome.attempts, 1, "the media is not sent again");
     assert!(outcome.status.is_server_error(), "{}", outcome.status);
-    assert_eq!(outcome.left_behind, 1, "the prefill can still read it");
+    assert_eq!(outcome.left_behind, 1, "the held prefill can still read it");
+    answer.store(true, Ordering::SeqCst);
 }
