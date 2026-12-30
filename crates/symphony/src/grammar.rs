@@ -571,6 +571,15 @@ struct Count<'a> {
 }
 
 impl Count<'_> {
+    /// One outer block when a call is owed: several calls go inside the block, and the turn ends
+    /// when that block closes (`stop_after_first`).
+    fn one_block(self) -> Self {
+        Self {
+            one: self.one || self.at_least_one,
+            ..self
+        }
+    }
+
     fn end(&self, end: impl Into<String>) -> String {
         let mut end = end.into();
         if self.one {
@@ -597,7 +606,8 @@ impl Count<'_> {
 
     fn triggered(&self, triggers: Vec<String>, tags: Vec<Tag>) -> Grammar {
         // Free text after a required call is read as content beside it, so several required
-        // calls take none; only a table that says what its template writes between calls.
+        // calls take none: a table that says what its template writes between calls here, and
+        // one whose calls all go in one block in `one_block`, which ends the tag after it.
         if let (true, false, Some(between)) = (self.at_least_one, self.one, self.between) {
             let calls = if between.is_empty() {
                 self.separated(tags)
@@ -2846,6 +2856,7 @@ mod tests {
                     "end": "</TOOLCALL>",
                 }],
                 "at_least_one": true,
+                "stop_after_first": true,
             }})
         );
         let open = formats::llama_nemotron()
@@ -2894,6 +2905,7 @@ mod tests {
                     "end": "]",
                 }],
                 "at_least_one": true,
+                "stop_after_first": true,
             }})
         );
         let one = formats::mistral()
