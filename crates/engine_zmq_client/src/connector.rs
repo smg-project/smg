@@ -2730,10 +2730,13 @@ impl<P: EngineProtocol> Dispatcher<P> {
         let raw_counts = batch.load.map(|load| (load.num_running, load.num_waiting));
         // Only connected engines own entries in `routing.load`, `kv_transfer`, `cache_hits` and
         // `ranks`, keeping every per-rank map bounded by connected ranks.
-        let held = inner
-            .engines
-            .iter()
-            .any(|engine| engine.engine_id.engine_index() == Some(batch.engine_index));
+        let held = inner.engines.iter().any(|engine| {
+            engine
+                .engine_id
+                .engine_index()
+                .unwrap_or(engine.ready_response.data_parallel_rank)
+                == batch.engine_index
+        });
         if batch.load.is_some() || kv_transfer.is_some() || cache_hits.is_some() {
             if held {
                 let mut routing = inner.routing.lock();

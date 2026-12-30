@@ -575,16 +575,16 @@ impl LogprobColumns {
 /// on the prefill rank of the room's residue, so a mismatch is a silent transfer miss.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct RankIndices {
-    indices: Vec<u32>,
+    indices: Vec<Option<u32>>,
     rank_by_index: std::collections::HashMap<u32, u32>,
     decode: bool,
 }
 
 impl RankIndices {
-    fn from_indices(indices: Vec<u32>, decode: bool) -> Self {
+    fn from_slots(indices: Vec<Option<u32>>, decode: bool) -> Self {
         let mut rank_by_index = std::collections::HashMap::with_capacity(indices.len());
-        for (rank, &index) in indices.iter().enumerate() {
-            if let Ok(rank) = u32::try_from(rank) {
+        for (rank, slot) in indices.iter().enumerate() {
+            if let (Ok(rank), Some(index)) = (u32::try_from(rank), *slot) {
                 rank_by_index.insert(index, rank);
             }
         }
@@ -595,6 +595,10 @@ impl RankIndices {
         }
     }
 
+    fn from_indices(indices: Vec<u32>, decode: bool) -> Self {
+        Self::from_slots(indices.into_iter().map(Some).collect(), decode)
+    }
+
     pub(crate) fn of(engines: &[ConnectedEngine]) -> Self {
         let decode = !engines.is_empty()
             && engines.iter().all(|engine| {
@@ -602,24 +606,26 @@ impl RankIndices {
             });
         let mut declared: Vec<(u32, u32)> = engines
             .iter()
-            .filter_map(|engine| {
-                Some((
-                    engine.ready_response.data_parallel_rank,
-                    engine.engine_id.engine_index()?,
-                ))
+            .map(|engine| {
+                let rank = engine.ready_response.data_parallel_rank;
+                (rank, engine.engine_id.engine_index().unwrap_or(rank))
             })
             .collect();
         declared.sort_unstable();
-        let permutation = declared.len() == engines.len()
-            && declared
-                .iter()
-                .enumerate()
-                .all(|(rank, (declared_rank, _))| u32::try_from(rank) == Ok(*declared_rank));
+        let permutation = declared
+            .iter()
+            .enumerate()
+            .all(|(rank, (declared_rank, _))| u32::try_from(rank) == Ok(*declared_rank));
         if permutation {
-            return Self::from_indices(
-                declared.into_iter().map(|(_, index)| index).collect(),
-                decode,
-            );
+            let mut counts = std::collections::HashMap::with_capacity(declared.len());
+            for &(_, index) in &declared {
+                *counts.entry(index).or_insert(0usize) += 1;
+            }
+            let slots = declared
+                .into_iter()
+                .map(|(_, index)| (counts[&index] == 1).then_some(index))
+                .collect();
+            return Self::from_slots(slots, decode);
         }
         let mut indices: Vec<u32> = engines
             .iter()
@@ -648,7 +654,10 @@ impl RankIndices {
     }
 
     pub(crate) fn index_of(&self, rank: u32) -> Option<u32> {
-        self.indices.get(usize::try_from(rank).ok()?).copied()
+        self.indices
+            .get(usize::try_from(rank).ok()?)
+            .copied()
+            .flatten()
     }
 
     pub(crate) fn rank_of_index(&self, index: u32) -> Option<u32> {
@@ -677,10 +686,15 @@ impl TokenSpeedHandshakes {
         };
         // A room minted for a rank must follow its declared rank even if the ZMQ identities are
         // numbered in a different order.
-        let encoders = if ranks.len() == engines.len() && engines.iter().all(takes_encode) {
+        let encoders = if ranks.len() == engines.len()
+            && engines
+                .iter()
+                .all(|engine| takes_encode(engine) && engine.engine_id.engine_index().is_some())
+        {
             ranks
                 .indices
                 .iter()
+                .flatten()
                 .copied()
                 .map(EngineId::from_engine_index)
                 .collect()
@@ -2242,6 +2256,101 @@ pub(crate) mod tests {
                 "{ranks:?} are not the ranks of two encoders: the order of the identities"
             );
         }
+    }
+
+    #[test]
+    fn rank_indices_and_loads_follow_declared_ranks_with_opaque_identities() {
+        use engine_zmq_client::EngineId;
+        use openai_protocol::worker::SchedulerLoadSnapshot;
+
+        let peer = |engine_id: EngineId, rank: u32| {
+            let mut ready_response = default_ready_response();
+            ready_response.data_parallel_rank = rank;
+            ready_response.request_types = vec![REQUEST_KIND_ENCODE.to_string()];
+            ConnectedEngine {
+                engine_id,
+                ready_response,
+            }
+        };
+        let load_of = |index: u32| {
+            Some(ObservedRankLoad {
+                snapshot: SchedulerLoadSnapshot {
+                    dp_rank: i32::try_from(index).unwrap(),
+                    num_running_reqs: i32::try_from(index).unwrap() * 10 + 1,
+                    ..Default::default()
+                },
+                waiting_uncached_tokens: None,
+            })
+        };
+        let running = |ranks: &RankIndices| -> Vec<(i32, i32)> {
+            loads_by_rank(ranks, load_of)
+                .into_iter()
+                .map(|row| (row.snapshot.dp_rank, row.snapshot.num_running_reqs))
+                .collect()
+        };
+
+        // Mixed group: indexed(4) declares rank 1, opaque enc-b declares rank 0.
+        let mixed = TokenSpeedHandshakes::declared(&[
+            peer(EngineId::from_engine_index(4), 1),
+            peer(EngineId::from(b"enc-b"), 0),
+        ]);
+        assert_eq!(
+            mixed.encoders,
+            [EngineId::from(b"enc-b"), EngineId::from_engine_index(4)]
+        );
+        assert_eq!(
+            (
+                mixed.ranks.len(),
+                mixed.ranks.index_of(0),
+                mixed.ranks.index_of(1),
+                mixed.ranks.rank_of_index(0),
+                mixed.ranks.rank_of_index(4),
+            ),
+            (2, Some(0), Some(4), Some(0), Some(1))
+        );
+        assert_eq!(running(&mixed.ranks), vec![(0, 1), (1, 41)]);
+
+        // All-opaque group: enc-a declares rank 1, enc-b declares rank 0.
+        let opaque = TokenSpeedHandshakes::declared(&[
+            peer(EngineId::from(b"enc-a"), 1),
+            peer(EngineId::from(b"enc-b"), 0),
+        ]);
+        assert_eq!(
+            opaque.encoders,
+            [EngineId::from(b"enc-b"), EngineId::from(b"enc-a")]
+        );
+        assert_eq!(
+            (
+                opaque.ranks.len(),
+                opaque.ranks.index_of(0),
+                opaque.ranks.index_of(1),
+            ),
+            (2, Some(0), Some(1))
+        );
+        assert_eq!(running(&opaque.ranks), vec![(0, 1), (1, 11)]);
+
+        // Colliding wire key: indexed(0) at rank 1 and opaque enc-b at rank 0 both map to 0.
+        let colliding = RankIndices::of(&[
+            peer(EngineId::from_engine_index(0), 1),
+            peer(EngineId::from(b"enc-b"), 0),
+        ]);
+        assert_eq!(
+            (
+                colliding.len(),
+                colliding.index_of(0),
+                colliding.index_of(1),
+                colliding.rank_of_index(0),
+            ),
+            (2, None, None, None)
+        );
+        assert!(running(&colliding).is_empty());
+
+        // Non-permutation opaque group keeps empty fallback.
+        let invalid = RankIndices::of(&[
+            peer(EngineId::from(b"enc-a"), 0),
+            peer(EngineId::from(b"enc-b"), 0),
+        ]);
+        assert_eq!(invalid.len(), 0);
     }
 
     #[test]
