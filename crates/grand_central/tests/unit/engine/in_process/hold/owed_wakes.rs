@@ -12,11 +12,15 @@ use std::{
 use super::*;
 use crate::{
     engine::{
-        framework::admission::booked::{
-            tests::{at_the_crossing, at_the_rejudge, released},
-            DECODES,
+        framework::{
+            admission::booked::{
+                tests::{at_the_crossing, at_the_rejudge, released},
+                DECODES,
+            },
+            Filter,
         },
         records::worker_id,
+        view::Constraints,
     },
     tracking::{Placed, Placement},
 };
@@ -320,6 +324,66 @@ fn drop_on_second_crossing(first: Placement<'static>) {
             drop(drop_it.take());
         });
     });
+}
+
+#[derive(Debug)]
+struct PanicsWhenArmed(Arc<AtomicBool>);
+
+impl Filter for PanicsWhenArmed {
+    fn name(&self) -> &'static str {
+        "panics_when_armed"
+    }
+
+    fn keep(&self, _: &RequestFacts<'_>, _: &Candidate, _: &Constraints<'_>) -> bool {
+        assert!(
+            !self.0.swap(false, SeqCst),
+            "a stage panics on a ticket's turn"
+        );
+        true
+    }
+}
+
+#[tokio::test]
+async fn a_ticket_whose_turn_ends_in_a_stage_panic_wakes_the_next_ticket() {
+    let load_limits =
+        json!({ "single": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }] });
+    let mut document = holding(stock("round_robin"), 1, load_limits, 4);
+    for profile in document.profiles.values_mut() {
+        let named = FilterSpec::Name("panics_when_armed".to_owned());
+        profile.filter.push(named);
+    }
+    let armed = Arc::new(AtomicBool::new(false));
+    let mut catalog = StageRegistry::builtin().holding_requests();
+    let flag = Arc::clone(&armed);
+    let made = move || -> Box<dyn Filter> { Box::new(PanicsWhenArmed(Arc::clone(&flag))) };
+    catalog
+        .filter("panics_when_armed", made)
+        .expect("a free name");
+    let applied = AppliedSpec::validate_in(&document, &catalog, &[]);
+    let engine: &'static InProcess = Box::leak(Box::new(InProcess::new(applied.expect("valid"))));
+    let members = PublishedList::new(pool(1));
+    let place = |ticket| engine.place(&admitted_request(&members, ticket, None));
+    let first = place(None).expect("room for one");
+    let waits = || match place(None).map(|_| ()) {
+        Err(Unplaced::Held(ticket)) => ticket,
+        other => panic!("no room: {other:?}"),
+    };
+    let (second, third) = (waits(), waits());
+    drop(first);
+    engine.sweep(Instant::now());
+    let mut cx = Context::from_waker(Waker::noop());
+    let mut turns: [TurnFut; 2] = [second, third].map(|t| Box::pin(engine.turn(t)) as TurnFut);
+    assert_eq!(turns[0].as_mut().poll(&mut cx), Poll::Ready(Turn::Now));
+    assert_eq!(turns[1].as_mut().poll(&mut cx), Poll::Pending);
+
+    armed.store(true, SeqCst);
+    let faulted = Some(Unplaced::Refused(DecisionRefused::Faulted));
+    assert_eq!(place(Some(second)).err(), faulted);
+    assert_eq!(
+        turns[1].as_mut().poll(&mut cx),
+        Poll::Ready(Turn::Now),
+        "the worker is idle once the panicked turn is back"
+    );
 }
 
 #[tokio::test]

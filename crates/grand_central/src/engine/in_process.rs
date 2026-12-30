@@ -1802,9 +1802,17 @@ impl InProcess {
             Err(payload) => {
                 release(payload);
                 self.held.decisions.fetch_add(1, Ordering::Relaxed);
+                self.wake_after_fault();
                 Err(DecisionRefused::Faulted)
             }
         }
+    }
+
+    /// The unwind gave back the turn its decision booked, which owes a waiting ticket a wake.
+    #[cold]
+    #[inline(never)]
+    fn wake_after_fault(&self) {
+        self.wake_owed_caught(&self.in_force());
     }
 
     /// Set `asking` only during a host rule call. As in [`Made::asks`], its panic must reach the
