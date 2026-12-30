@@ -108,15 +108,15 @@ impl OutputCounts {
 
 static OUTPUT_COUNTS: OnceLock<Mutex<HashMap<String, Arc<OutputCounts>>>> = OnceLock::new();
 
-pub(crate) fn output_counts(name: &str) -> Arc<OutputCounts> {
+/// Registers fresh counters for a newly connected rank, replacing any earlier connection's.
+pub(crate) fn register_output_counts(name: &str) -> Arc<OutputCounts> {
+    let counts = Arc::<OutputCounts>::default();
     OUTPUT_COUNTS
         .get_or_init(|| Mutex::new(HashMap::new()))
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
-        .entry(name.to_string())
-        .and_modify(|counts| *counts = Arc::default())
-        .or_default()
-        .clone()
+        .insert(name.to_string(), counts.clone());
+    counts
 }
 
 pub fn rank_output_counts(name: &str) -> Option<Arc<OutputCounts>> {
@@ -1315,7 +1315,7 @@ async fn run_rank_until_with_kv(
     let (wake_tx, mut wakes) = mpsc::unbounded_channel::<u64>();
     let wake_tx = cfg.zmq_lockstep.then_some(wake_tx);
     let step = (cfg.zmq_step_ms > 0).then(|| Duration::from_millis(cfg.zmq_step_ms));
-    let counts = output_counts(&name);
+    let counts = register_output_counts(&name);
     let read_counts = counts.clone();
     let unfinished = Arc::new(AtomicUsize::new(0));
     let open = OpenRequests::of(engine.is_none());
@@ -13030,9 +13030,14 @@ mod tests {
             (parks_before, wakes_before + 1, wave_before),
             "self-armed drain step counts as one wake and exits after pushing the last queued batch"
         );
+        assert_eq!(
+            rank_output_counts("zmq:4771").expect("counts").waves(),
+            (parks_before, wakes_before, wave_before),
+            "peer rank exited with non-zero balanced counts before reconnect"
+        );
 
-        // A second cohort reusing the exact same rank indices starts with fresh counters and
-        // returns to rest (parks == wakes) after serving a prompt.
+        // A second cohort reusing the exact same rank indices starts with fresh zeroed counters
+        // on both ranks and returns to rest (parks == wakes) after serving a prompt.
         let dir2 = tempfile::tempdir().expect("tempdir2");
         let ep2 = |name: &str| format!("ipc://{}", dir2.path().join(name).display());
         let (hs2, in2, out2) = (ep2("hs.sock"), ep2("in.sock"), ep2("out.sock"));
@@ -13054,6 +13059,22 @@ mod tests {
         let transport2 = connect_handshake(&hs2, 2, &in2, &out2, Duration::from_secs(10))
             .await
             .expect("second cohort handshake");
+        for name in ["zmq:4770", "zmq:4771"] {
+            within(
+                async {
+                    loop {
+                        if rank_output_counts(name)
+                            .is_some_and(|c| c.waves() == (0, 0, 0) && c.read() == (0, 0))
+                        {
+                            return;
+                        }
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                },
+                &format!("{name} resets counters to zero on second connection"),
+            )
+            .await;
+        }
         let client2 = EngineCoreClient::new(transport2);
         assert_eq!(prompt(&client2, "reused-index", 4_770).await, 4);
         for name in ["zmq:4770", "zmq:4771"] {
