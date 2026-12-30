@@ -784,3 +784,283 @@ fn the_lifecycle_reaches_the_plugin_once_per_engine_build() {
     drop(first);
     assert_eq!(dispatch(&later), 4, "and once the first is gone");
 }
+
+#[test]
+fn grpc_plugin_dispatched_only_does_not_size_prefill_sends() {
+    use smg_grand_central::{document::PolicySpec, stages::StageRegistry};
+
+    let served = TestPlugin::serve();
+    let runtime = runtime();
+    let mut sized = Needs::default();
+    sized.prompt_size = true;
+
+    let check = |name: &'static str, observes: EventSet, prefill: &str, decode: &str| {
+        let mut cfg = spec(&served, name);
+        cfg.needs = sized;
+        cfg.observes = observes;
+        let plugin = Plugin::load(&runtime, cfg).expect("the plugin loads");
+        let mut stages = StageRegistry::builtin();
+        stages.plugin(&plugin).expect("a free name");
+        let json = format!(
+            r#"{{"apiVersion":"smg.policy/v1","generation":1,
+                "plugins":{{"{name}":{{}}}},
+                "plans":{{"pd-pair":{{"pairing":"lenient","decode":"with-prefill"}}}},
+                "profiles":{{
+                    "{prefill}":{{"filter":["healthy","{name}"],"pick":"round-robin"}},
+                    "{decode}":{{"filter":["healthy"],"score":["{name}"],"pick":"best"}},
+                    "plain":{{"filter":["healthy"],"pick":"round-robin"}}
+                }},
+                "bindings":[
+                    {{"match":{{"model":"*"}},"plan":"pd-pair","profile":{{"prefill":"{prefill}","decode":"{decode}"}}}},
+                    {{"match":{{"model":"*"}},"profile":"plain"}}
+                ]}}"#
+        );
+        let doc: PolicySpec = serde_json::from_str(&json).expect("valid policy spec");
+        doc.validate_in(&stages, &[])
+            .expect("spec validates")
+            .sizes_prefill_sends()
+    };
+
+    for (prefill, decode) in [("a_prefill", "z_decode"), ("z_prefill", "a_decode")] {
+        for (label, event) in [
+            ("dispatched", EventKind::Dispatched),
+            ("completed", EventKind::Completed),
+            ("released", EventKind::Released),
+        ] {
+            assert!(
+                !check("non-sizing", EventSet::of([event]), prefill, decode),
+                "gRPC plugin subscribed only to {label} ({prefill}, {decode}) receives no prompt size"
+            );
+        }
+        assert!(
+            check("sizing", EventSet::of([EventKind::Issued]), prefill, decode),
+            "gRPC plugin subscribed to Issued ({prefill}, {decode}) receives prompt size"
+        );
+    }
+}
+
+#[test]
+fn grpc_dispatched_only_wrapper_over_issued_and_dispatched_plugin_does_not_size_prefill_sends() {
+    use smg_grand_central::{
+        document::PolicySpec,
+        engine::{Candidate, Decision, RequestFacts, Scorer, TieBand},
+        plugins::grpc::{GrpcFilter, GrpcScorer},
+        stages::{Lifecycle, StageRegistry},
+    };
+
+    #[derive(Debug)]
+    struct MaskWrapper {
+        inner: GrpcScorer,
+        hears: EventSet,
+    }
+
+    impl Lifecycle for MaskWrapper {
+        fn on_decision_issued(&self, lease: &Lease, decision: &Decision) {
+            self.inner.on_decision_issued(lease, decision);
+        }
+
+        fn on_dispatched(&self, lease: &Lease, target: &Target, side: Side, since_micros: u32) {
+            self.inner.on_dispatched(lease, target, side, since_micros);
+        }
+
+        fn hears(&self) -> EventSet {
+            self.hears
+        }
+
+        fn lasting_part(&self) -> Option<&dyn Lifecycle> {
+            self.inner.lasting_part()
+        }
+    }
+
+    impl Scorer for MaskWrapper {
+        fn name(&self) -> &'static str {
+            "mask-wrapper"
+        }
+
+        fn score(
+            &self,
+            facts: &RequestFacts<'_>,
+            candidates: &[Candidate],
+            kept: &[u32],
+            out: &mut [f32],
+        ) -> TieBand {
+            self.inner.score(facts, candidates, kept, out)
+        }
+
+        fn needs(&self) -> Needs {
+            self.inner.needs()
+        }
+    }
+
+    let served = TestPlugin::serve();
+    let runtime = runtime();
+    let mut cfg = spec(&served, "both");
+    cfg.needs.prompt_size = true;
+    cfg.observes = EventSet::of([EventKind::Issued, EventKind::Dispatched]);
+    let plugin = Plugin::load(&runtime, cfg).expect("the plugin loads");
+
+    let check = |hears: EventSet| {
+        let mut stages = StageRegistry::builtin();
+        stages
+            .filter_with("both", {
+                let plugin = Arc::clone(&plugin);
+                move |_| Ok(Box::new(GrpcFilter::new(plugin.bind(), None)))
+            })
+            .expect("a free name");
+        stages
+            .scorer_with("mask-wrapper", {
+                let plugin = Arc::clone(&plugin);
+                move |_| {
+                    Ok(Box::new(MaskWrapper {
+                        inner: GrpcScorer::new(plugin.bind(), None),
+                        hears,
+                    }))
+                }
+            })
+            .expect("a free name");
+        let json = r#"{"apiVersion":"smg.policy/v1","generation":1,
+            "plans":{"pd-pair":{"pairing":"lenient","decode":"with-prefill"}},
+            "profiles":{
+                "a_prefill":{"filter":["healthy","both"],"pick":"round-robin"},
+                "z_decode":{"filter":["healthy"],"score":["mask-wrapper"],"pick":"best"},
+                "plain":{"filter":["healthy"],"pick":"round-robin"}
+            },
+            "bindings":[
+                {"match":{"model":"*"},"plan":"pd-pair","profile":{"prefill":"a_prefill","decode":"z_decode"}},
+                {"match":{"model":"*"},"profile":"plain"}
+            ]}"#;
+        let doc: PolicySpec = serde_json::from_str(json).expect("valid policy spec");
+        doc.validate_in(&stages, &[])
+            .expect("spec validates")
+            .sizes_prefill_sends()
+    };
+
+    assert!(
+        !check(EventSet::of([EventKind::Dispatched])),
+        "Dispatched-only wrapper over gRPC plugin observing Issued+Dispatched carries no prompt size"
+    );
+    assert!(
+        check(EventSet::of([EventKind::Issued])),
+        "Issued wrapper over gRPC plugin observing Issued+Dispatched carries prompt size"
+    );
+}
+
+#[cfg(feature = "in-process")]
+#[test]
+fn grpc_reload_replaces_dispatched_only_fallback_without_sizing_prefill_sends() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use smg_grand_central::{
+        document::{AppliedSpec, PolicySpec},
+        engine::{InProcess, Scorer},
+        plugins::grpc::{GrpcFilter, GrpcScorer},
+        stages::StageRegistry,
+    };
+
+    let served_quiet = TestPlugin::serve();
+    let served_a = TestPlugin::serve();
+    let served_b = TestPlugin::serve();
+    let runtime = runtime();
+
+    let mut cfg_quiet = spec(&served_quiet, "quiet_outer");
+    cfg_quiet.observes = EventSet::NONE;
+    let quiet = Plugin::load(&runtime, cfg_quiet).expect("quiet plugin loads");
+
+    let dispatched = EventSet::of([EventKind::Dispatched]);
+    let mut cfg_a = spec(&served_a, "plugin_a");
+    cfg_a.needs.prompt_size = true;
+    cfg_a.observes = dispatched;
+    let plugin_a = Plugin::load(&runtime, cfg_a).expect("plugin A loads");
+
+    let mut cfg_b = spec(&served_b, "plugin_b");
+    cfg_b.needs.prompt_size = true;
+    cfg_b.observes = dispatched;
+    let plugin_b = Plugin::load(&runtime, cfg_b).expect("plugin B loads");
+
+    let use_b = Arc::new(AtomicBool::new(false));
+    let mut stages = StageRegistry::builtin();
+    stages
+        .filter_with("plugin_a", {
+            let plugin_a = Arc::clone(&plugin_a);
+            move |_| Ok(Box::new(GrpcFilter::new(plugin_a.bind(), None)))
+        })
+        .expect("a free name");
+    stages
+        .filter_with("plugin_b", {
+            let plugin_b = Arc::clone(&plugin_b);
+            move |_| Ok(Box::new(GrpcFilter::new(plugin_b.bind(), None)))
+        })
+        .expect("a free name");
+    stages
+        .scorer_with("quiet_outer", {
+            let quiet = Arc::clone(&quiet);
+            let plugin_a = Arc::clone(&plugin_a);
+            let plugin_b = Arc::clone(&plugin_b);
+            let use_b = Arc::clone(&use_b);
+            move |_| {
+                let fallback: Box<dyn Scorer> = if use_b.load(Ordering::Relaxed) {
+                    Box::new(GrpcScorer::new(plugin_b.bind(), None))
+                } else {
+                    Box::new(GrpcScorer::new(plugin_a.bind(), None))
+                };
+                Ok(Box::new(GrpcScorer::new(quiet.bind(), Some(fallback))))
+            }
+        })
+        .expect("a free name");
+
+    let doc_of = |generation: u64, filter: &str| -> PolicySpec {
+        serde_json::from_str(&format!(
+            r#"{{"apiVersion":"smg.policy/v1","generation":{generation},
+                "plans":{{"pd-pair":{{"pairing":"lenient","decode":"with-prefill"}}}},
+                "profiles":{{
+                    "a_prefill":{{"filter":["healthy","{filter}"],"pick":"round-robin"}},
+                    "z_decode":{{"filter":["healthy"],"score":["quiet_outer"],"pick":"best"}},
+                    "plain":{{"filter":["healthy"],"pick":"round-robin"}}
+                }},
+                "bindings":[
+                    {{"match":{{"model":"*"}},"plan":"pd-pair","profile":{{"prefill":"a_prefill","decode":"z_decode"}}}},
+                    {{"match":{{"model":"*"}},"profile":"plain"}}
+                ]}}"#
+        ))
+        .expect("valid policy spec")
+    };
+
+    let gen1 =
+        AppliedSpec::validate_in(&doc_of(1, "plugin_a"), &stages, &[]).expect("gen 1 validates");
+    let host = InProcess::new(gen1);
+    assert!(
+        !host.spec().engine().sizes_prefill_sends(),
+        "Dispatched-only gRPC fallback A must not size prefill sends"
+    );
+    let mut lease1 = Lease::default();
+    lease1.generation = 1;
+    host.spec()
+        .engine()
+        .on_dispatched(&lease1, &Target::default(), Side::Single, 0);
+    assert_eq!(plugin_a.stats().observed, 1);
+    assert_eq!(plugin_b.stats().observed, 0);
+
+    use_b.store(true, Ordering::Relaxed);
+    let gen2 =
+        AppliedSpec::validate_in(&doc_of(2, "plugin_b"), &stages, &[]).expect("gen 2 validates");
+    host.apply(gen2).expect("gen 2 applies");
+    assert!(
+        !host.spec().engine().sizes_prefill_sends(),
+        "Dispatched-only gRPC fallback B must not size prefill sends"
+    );
+    let mut lease2 = Lease::default();
+    lease2.generation = 2;
+    host.spec()
+        .engine()
+        .on_dispatched(&lease2, &Target::default(), Side::Single, 0);
+    assert_eq!(
+        plugin_a.stats().observed,
+        1,
+        "gen 2 must not retain replaced Dispatched-only gRPC fallback A"
+    );
+    assert_eq!(
+        plugin_b.stats().observed,
+        1,
+        "gen 2 dispatches must reach replacement Dispatched-only gRPC fallback B"
+    );
+}

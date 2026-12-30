@@ -1,8 +1,8 @@
 shows: Under a controller a request held past its queue's timeout is refused with 429 policy_hold_timeout and a Retry-After, reaches no worker, and the controller counts its ticket's end as waited.
 
 not_under:
-  - file: not-under-count-only.yaml
-    why: Under count-only no request is held, so `behind` is placed beside `ahead` and no ticket ends.
+  - file: not-under-unqueued.yaml
+    why: Under a scheduler whose queue only holds priority -100, band 0 is never held, so `behind` is placed beside `ahead` and no ticket ends.
 
 controller: { replicas: [lead] }
 

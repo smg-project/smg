@@ -6,7 +6,7 @@ use tonic::Request;
 use tracing::{debug, warn};
 
 use crate::{
-    channel::Channel,
+    channel::{Channel, ENCODE_CONNS_PER_ENDPOINT},
     framed::{call_with_frames, sglang_frames},
     request_fields::{
         body_format, completion_constraint, logit_bias_by_token_text, plain_constraint,
@@ -79,17 +79,24 @@ impl SglangSchedulerClient {
 
     crate::impl_embed!(proto);
 
-    /// Sends an SGLang `Encode` request over this client's channel, failing with `DeadlineExceeded`
-    /// once `timeout` passes.
+    fn encode_channel(&self) -> Channel {
+        self.channel.next_sibling(ENCODE_CONNS_PER_ENDPOINT)
+    }
+
+    /// Sends an SGLang `Encode` request over a pooled sibling HTTP/2 channel, failing with
+    /// `DeadlineExceeded` once `timeout` passes.
     pub async fn encode_native(
         &self,
         request: crate::sglang_encoder_proto::EncodeRequest,
         timeout: std::time::Duration,
     ) -> Result<(), tonic::Status> {
         let mut request = Request::new(request);
+        if let Err(e) = self.trace_injector.inject(request.metadata_mut()) {
+            warn!("Failed to inject trace context: {}", e);
+        }
         request.set_timeout(timeout);
         let mut client =
-            SglangEncoderClient::new(self.channel.clone()).max_encoding_message_size(usize::MAX);
+            SglangEncoderClient::new(self.encode_channel()).max_encoding_message_size(usize::MAX);
         tokio::time::timeout(timeout, client.encode(request))
             .await
             .map_err(|_| tonic::Status::deadline_exceeded("encoder deadline expired"))??;
@@ -1318,5 +1325,198 @@ mod tests {
         let verified_converted = openai_protocol::worker::WorkerLoadResponse::from(verified);
         assert!(!verified_converted.dp_rank_count_unverified);
         assert_eq!(verified_converted.verified_dp_rank_count(), Some(1));
+    }
+
+    #[tokio::test]
+    async fn encode_native_lazily_pools_four_sibling_connections_while_keeping_control_plane_on_primary(
+    ) {
+        use std::{
+            collections::{HashMap, HashSet},
+            sync::{
+                atomic::{AtomicBool, AtomicUsize, Ordering},
+                Arc, Mutex,
+            },
+            time::Duration,
+        };
+
+        use smg_worker::worker::EngineDial;
+        use tokio::{net::TcpListener, sync::Notify};
+        use tonic::codegen::{http, Bytes};
+
+        use crate::NoopTraceInjector;
+
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback listener");
+        let addr = listener.local_addr().expect("listener address");
+        let next_conn = Arc::new(AtomicUsize::new(0));
+        let paths_by_conn: Arc<Mutex<HashMap<usize, Vec<String>>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let held_encode_conns: Arc<Mutex<HashSet<usize>>> = Arc::new(Mutex::new(HashSet::new()));
+        let hold_encodes = Arc::new(AtomicBool::new(true));
+        let all_four_in_flight = Arc::new(Notify::new());
+        let release_encodes = Arc::new(Notify::new());
+        let conn_tasks = Arc::new(Mutex::new(Vec::new()));
+
+        let server = {
+            let next_conn = Arc::clone(&next_conn);
+            let paths_by_conn = Arc::clone(&paths_by_conn);
+            let held_encode_conns = Arc::clone(&held_encode_conns);
+            let hold_encodes = Arc::clone(&hold_encodes);
+            let all_four_in_flight = Arc::clone(&all_four_in_flight);
+            let release_encodes = Arc::clone(&release_encodes);
+            let conn_tasks = Arc::clone(&conn_tasks);
+            #[expect(clippy::disallowed_methods, reason = "test-only peer, aborted on exit")]
+            tokio::spawn(async move {
+                loop {
+                    let (stream, _) = listener.accept().await.expect("accept");
+                    let conn_id = next_conn.fetch_add(1, Ordering::SeqCst);
+                    let paths = Arc::clone(&paths_by_conn);
+                    let held = Arc::clone(&held_encode_conns);
+                    let hold = Arc::clone(&hold_encodes);
+                    let ready = Arc::clone(&all_four_in_flight);
+                    let release = Arc::clone(&release_encodes);
+                    #[expect(clippy::disallowed_methods, reason = "test-only peer connection")]
+                    let task = tokio::spawn(async move {
+                        let mut conn = h2::server::handshake(stream).await.expect("h2 handshake");
+                        while let Some(Ok((req, mut respond))) = conn.accept().await {
+                            let path = req.uri().path().to_owned();
+                            paths
+                                .lock()
+                                .expect("paths lock")
+                                .entry(conn_id)
+                                .or_default()
+                                .push(path.clone());
+                            let should_hold =
+                                path.ends_with("/Encode") && hold.load(Ordering::Acquire);
+                            if should_hold {
+                                let notified = release.notified();
+                                tokio::pin!(notified);
+                                notified.as_mut().enable();
+                                let count = {
+                                    let mut set = held.lock().expect("held lock");
+                                    set.insert(conn_id);
+                                    set.len()
+                                };
+                                if count == 4 {
+                                    ready.notify_waiters();
+                                }
+                                if hold.load(Ordering::Acquire) {
+                                    notified.await;
+                                }
+                            }
+                            let response = http::Response::builder()
+                                .status(200)
+                                .header("content-type", "application/grpc")
+                                .body(())
+                                .expect("response");
+                            let mut send = respond.send_response(response, false).expect("headers");
+                            send.send_data(Bytes::from_static(&[0, 0, 0, 0, 0]), false)
+                                .expect("body");
+                            let mut trailers = http::HeaderMap::new();
+                            trailers.insert("grpc-status", http::HeaderValue::from_static("0"));
+                            send.send_trailers(trailers).expect("trailers");
+                        }
+                    });
+                    conn_tasks.lock().expect("conn_tasks lock").push(task);
+                }
+            })
+        };
+
+        let client = SglangSchedulerClient::connect_with(
+            &format!("grpc://{addr}"),
+            Arc::new(NoopTraceInjector),
+            &EngineDial::default(),
+        )
+        .await
+        .expect("connect primary channel");
+        let pre_init_clone = client.clone();
+
+        client.health_check().await.expect("health_check #1");
+        pre_init_clone
+            .health_check()
+            .await
+            .expect("health_check #2");
+        assert!(!client.channel().sibling_pool_initialized());
+        assert_eq!(next_conn.load(Ordering::SeqCst), 1);
+
+        let make_req = |idx: usize| crate::sglang_encoder_proto::EncodeRequest {
+            mm_items: vec![format!("https://example.com/img-{idx}.png")],
+            req_id: format!("req-{idx}"),
+            num_parts: 1,
+            part_idx: 0,
+            prefill_host: "127.0.0.1".to_string(),
+            modality: "image".to_string(),
+            ..Default::default()
+        };
+        let timeout = Duration::from_secs(5);
+        let ready = all_four_in_flight.notified();
+        tokio::pin!(ready);
+        ready.as_mut().enable();
+
+        let inflight: Vec<_> = (0..4)
+            .map(|idx| {
+                let target = if idx % 2 == 0 {
+                    client.clone()
+                } else {
+                    pre_init_clone.clone()
+                };
+                #[expect(clippy::disallowed_methods, reason = "test-only concurrent encode")]
+                tokio::spawn(async move { target.encode_native(make_req(idx), timeout).await })
+            })
+            .collect();
+
+        tokio::time::timeout(timeout, ready)
+            .await
+            .expect("four distinct sibling connections accept concurrent encodes");
+        assert_eq!(held_encode_conns.lock().expect("held lock").len(), 4);
+
+        tokio::time::timeout(timeout, client.health_check())
+            .await
+            .expect("primary health_check completes while all four encodes are held")
+            .expect("health_check #3");
+
+        hold_encodes.store(false, Ordering::Release);
+        release_encodes.notify_waiters();
+        for task in inflight {
+            tokio::time::timeout(timeout, task)
+                .await
+                .expect("encode finishes after release")
+                .expect("join")
+                .expect("encode ok");
+        }
+
+        for idx in 4..8 {
+            let target = if idx % 2 == 0 {
+                &client
+            } else {
+                &pre_init_clone
+            };
+            target
+                .encode_native(make_req(idx), timeout)
+                .await
+                .expect("reused sibling encode");
+        }
+        assert!(client.channel().sibling_pool_initialized());
+        assert!(pre_init_clone.channel().sibling_pool_initialized());
+        assert_eq!(next_conn.load(Ordering::SeqCst), 5);
+
+        let recorded = paths_by_conn.lock().expect("paths lock").clone();
+        assert_eq!(recorded.len(), 5);
+        assert_eq!(recorded.get(&0).map(Vec::len), Some(3));
+        assert!(recorded[&0].iter().all(|p| p.ends_with("/HealthCheck")));
+        for sibling_id in 1..=4 {
+            let sibling_paths = &recorded[&sibling_id];
+            assert_eq!(sibling_paths.len(), 2);
+            assert!(sibling_paths.iter().all(|p| p.ends_with("/Encode")));
+        }
+
+        server.abort();
+        let _ = server.await;
+        let tasks = std::mem::take(&mut *conn_tasks.lock().expect("conn_tasks lock"));
+        for task in tasks {
+            task.abort();
+            let _ = task.await;
+        }
     }
 }

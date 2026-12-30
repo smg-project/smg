@@ -17,6 +17,10 @@ use smg_worker::{
         liveness,
     },
     identity::{basic::Worker, builder::BasicWorkerBuilder},
+    kv_events::{
+        port::{BatchFacts, BatchOutcome, KvCursor, KvEventSink, ResyncReason},
+        KvEventCollector, KvEventFeed, KvEventHost, SubscriptionKind,
+    },
     labels::SUPPORTS_VISION_LABEL,
     runtime::StallReason,
     worker::{ConnectionMode, HealthCheckConfig, ProfileOptions, RuntimeType, WorkerType},
@@ -60,6 +64,8 @@ struct Seen {
     /// Every subscription request, in order.
     subscribes: Mutex<Vec<common::SubscribeKvEventsRequest>>,
     sub_replies: Mutex<VecDeque<Vec<Result<common::KvEventBatch, Status>>>>,
+    /// What the next subscription streams, for as long as its sender lives.
+    open_stream: Mutex<Option<mpsc::Receiver<Result<common::KvEventBatch, Status>>>>,
 }
 
 fn lock<T>(held: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -129,6 +135,7 @@ impl Engine {
                     .map_err(|_| Status::internal("the stream's reader is gone"))?;
             }
         }
+        let rx = lock(&self.seen.open_stream).take().unwrap_or(rx);
         lock(&self.seen.subscribes).push(asked);
         Ok(Response::new(ReceiverStream::new(rx)))
     }
@@ -402,12 +409,14 @@ async fn an_event_subscription_asks_for_the_load_records_first() {
                     load_records_before_first_batch: true,
                     loads_only: false,
                     content_hashes_only: false,
+                    publisher_incarnation: 0,
                 },
                 common::SubscribeKvEventsRequest {
                     start_sequence_number: 0,
                     load_records_before_first_batch: true,
                     loads_only: true,
                     content_hashes_only: false,
+                    publisher_incarnation: 0,
                 },
             ];
             assert_eq!(
@@ -1139,6 +1148,151 @@ async fn primary_driver_drop_arms_unreachable_without_kv_errors_and_primary_reco
         "primary reconnect lifting Unreachable must reset the circuit breaker"
     );
     let _ = restarted.stop().await;
+}
+
+/// Load records reach no sink of the host.
+struct NoIndex;
+
+impl KvEventSink for NoIndex {
+    type Batch = common::KvEventBatch;
+    type Id = ();
+
+    fn admit(&self, (): (), _: u16, _: BatchFacts, _: &Self::Batch) -> BatchOutcome {
+        BatchOutcome::Applied
+    }
+
+    fn reconnected(&self, (): ()) {}
+
+    fn resync(&self, (): (), _: Option<u16>, _: ResyncReason) {}
+
+    fn cursor(&self, (): (), _: u16) -> Option<KvCursor> {
+        None
+    }
+
+    fn removed(&self, (): ()) {}
+
+    fn block_size(&self, _: &str) -> Option<u32> {
+        None
+    }
+
+    fn set_block_size(&self, _: &str, _: u32) {}
+}
+
+impl KvEventHost for NoIndex {
+    type Sink = Self;
+    type Ticket = ();
+
+    fn enroll(&self, _: &Arc<dyn Worker>, _: &str) {}
+
+    fn open(&self, (): (), _: &Arc<dyn Worker>, _: &str) -> Option<KvEventFeed<Self>> {
+        None
+    }
+}
+
+/// Forwards each connection to `engine`; the handles end them one by one, in the order they came.
+#[expect(
+    clippy::expect_used,
+    clippy::disallowed_methods,
+    reason = "a relay for one test; it ends with the test's runtime"
+)]
+async fn relay_to(engine: SocketAddr) -> (String, Arc<Mutex<Vec<tokio::task::AbortHandle>>>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("a loopback port");
+    let url = format!("grpc://{}", listener.local_addr().expect("bound address"));
+    let links = Arc::new(Mutex::new(Vec::new()));
+    let held = Arc::clone(&links);
+    tokio::spawn(async move {
+        while let Ok((mut near, _)) = listener.accept().await {
+            let link = tokio::spawn(async move {
+                if let Ok(mut far) = tokio::net::TcpStream::connect(engine).await {
+                    let _ = tokio::io::copy_bidirectional(&mut near, &mut far).await;
+                }
+            });
+            lock(&held).push(link.abort_handle());
+        }
+    });
+    (url, links)
+}
+
+#[tokio::test]
+async fn an_engines_answer_fails_every_rank_and_a_closed_connection_its_own_rank_alone() {
+    for closed in [false, true] {
+        let server = RunningEngine::start(None).await;
+        let (url, links) = relay_to(server.addr).await;
+        let ranks = [0, 1].map(|rank| -> Arc<dyn Worker> {
+            let builder = BasicWorkerBuilder::<NoConnector>::new(url.as_str())
+                .connection_mode(ConnectionMode::Grpc)
+                .runtime_type(RuntimeType::Sglang)
+                .engine_connector(Arc::new(engine_port::GrpcConnector))
+                .health_config(HealthCheckConfig {
+                    disable_health_check: true,
+                    ..Default::default()
+                });
+            Arc::new(builder.dp_config(rank, 2).build())
+        });
+        for rank in &ranks {
+            let conn = rank
+                .engine_connection()
+                .await
+                .expect("connect")
+                .expect("grpc");
+            assert!(conn.health_answer().await.expect("health").healthy);
+        }
+        assert_eq!(lock(&links).len(), 2, "a connection for each rank");
+
+        let (keep, open) = mpsc::channel(1);
+        if closed {
+            *lock(&server.seen.open_stream) = Some(open);
+        } else {
+            let dead = || vec![Err(Status::unavailable("engine is not alive"))];
+            lock(&server.seen.sub_replies).extend([dead(), dead(), dead(), dead()]);
+        }
+        let collector = KvEventCollector::new(Arc::new(NoIndex));
+        for rank in &ranks {
+            collector
+                .on_worker_added(rank, SubscriptionKind::Loads)
+                .await;
+        }
+        let errors = || -> u64 {
+            let totals = ranks.each_ref().map(|rank| {
+                let runtime = rank.runtime_state().expect("runtime");
+                runtime
+                    .kv_event_totals()
+                    .map_or(0, |t| t.stream_errors.iter().sum())
+            });
+            totals.iter().sum()
+        };
+        if closed {
+            // A record that the gateway has read proves that its end of the stream is open.
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            let record = common::KvEventBatch {
+                dp_rank: Some(1),
+                load: Some(common::EngineLoad {
+                    load_only: true,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            keep.send(Ok(record)).await.expect("the stream's reader");
+            let runtime = ranks[1].runtime_state().expect("runtime");
+            let read = || runtime.contact_age() > runtime.latest_contact_age();
+            assert!(wait_for(Duration::from_secs(5), read).await);
+            lock(&links)[0].abort();
+        }
+        assert!(
+            wait_for(Duration::from_secs(5), || errors() > 0).await,
+            "closed={closed}: the stream failed"
+        );
+        let failed = ranks.each_ref().map(|rank| {
+            let runtime = rank.runtime_state().expect("runtime");
+            runtime.transport_failure_pending()
+        });
+        assert_eq!(failed, [true, !closed], "closed={closed}");
+        collector.stop().await;
+        drop(keep);
+        let _ = server.stop().await;
+    }
 }
 
 #[tokio::test]

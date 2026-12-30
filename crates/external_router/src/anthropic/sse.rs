@@ -344,10 +344,13 @@ impl BlockAccumulator {
             } => {
                 let input: Value = serde_json::from_str(input_json).unwrap_or_else(|e| {
                     warn!(
-                        error = %e,
-                        json = %input_json,
+                        json_bytes = input_json.len(),
+                        json_error_class = ?e.classify(),
+                        json_error_line = e.line(),
+                        json_error_column = e.column(),
                         "Failed to parse tool input JSON, using empty object"
                     );
+                    debug!(json = %input_json, "Tool input that does not parse");
                     Value::Object(serde_json::Map::new())
                 });
                 let tool_use = ToolUseBlock {
@@ -383,9 +386,10 @@ impl BlockAccumulator {
                     Ok(block) => (block, None),
                     Err(e) => {
                         warn!(
-                            error = %e,
+                            json_error_class = ?e.classify(),
                             "Failed to deserialize passthrough content block, using empty text"
                         );
+                        debug!(error = %e, "Deserialization error text");
                         (
                             ContentBlock::Text {
                                 text: String::new(),

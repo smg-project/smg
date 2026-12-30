@@ -6,9 +6,10 @@ use std::{
 use crate::{identity::basic::Worker, worker::WorkerLoadResponse};
 
 /// Where a worker's load comes from at a tick. An engine that reports its
-/// load on its KV-event stream is not asked for it again: in gRPC mode the
-/// `GetLoads` poll is the fallback, for servicers that predate the pushed
-/// record, for a stream that is down and for heartbeats that stopped.
+/// load on its KV-event stream is not asked again unless it needs recovery:
+/// in gRPC mode the `GetLoads` poll is the fallback, for servicers that
+/// predate the pushed record, a stream that is down, heartbeats that stopped,
+/// and a gRPC worker whose own connection failed while its pushes stay fresh.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PollMode {
     Poll,
@@ -77,7 +78,7 @@ pub trait LoadSink: Send + Sync {
     fn poll_mode(&self, worker: &Arc<dyn Worker>, now: Instant, interval: Duration) -> PollMode;
 
     /// One engine's answer to the poll asked at `polled_at`, whole: its polled members, at least
-    /// one of which brought a row.
+    /// one of which brought a row. A gRPC rank is polled as an engine of its own, here and below.
     fn report(&self, answer: &[PolledMember<'_>], polled_at: Instant) -> PolledRanks;
 
     /// One engine's answer with no row for any of its polled members, a member whose own fetch

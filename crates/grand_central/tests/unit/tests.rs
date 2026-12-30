@@ -3,8 +3,31 @@ use std::{env, process::Command, thread};
 use super::{fresh_seed, same_seeds_each_run, Draw};
 use crate::engine::fingerprint;
 
-#[cfg(feature = "operator")]
+#[cfg(any(feature = "controller", feature = "follower"))]
+pub(crate) mod h2_windows;
+
+#[cfg(any(feature = "operator", feature = "in-process", feature = "worker-host"))]
 pub(crate) mod logs;
+
+#[cfg(feature = "controller")]
+#[path = "../common/shutdown.rs"]
+pub(crate) mod shutdown;
+
+#[cfg(feature = "in-process")]
+thread_local! {
+    static LABEL_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(feature = "in-process")]
+pub(crate) fn note_label_read() {
+    LABEL_READS.set(LABEL_READS.get() + 1);
+}
+
+/// How many labels of a `shadow` this thread looked up on a worker.
+#[cfg(feature = "in-process")]
+pub(crate) fn label_reads() -> usize {
+    LABEL_READS.get()
+}
 
 #[test]
 fn the_draw_is_deterministic_per_seed_and_stays_below_the_bound() {

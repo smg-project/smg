@@ -301,7 +301,7 @@ impl Credits {
         lease: &Lease,
         target: &Target,
         side: Side,
-        since_decision_micros: u32,
+        since_decision_micros: impl Into<Option<u32>>,
         present: impl FnOnce() -> bool,
         credit: impl FnOnce(&RankCredit, u64, SendSize),
     ) -> RankKey {
@@ -313,8 +313,12 @@ impl Credits {
             }),
             Side::Single | Side::Prefill | Side::Encode => (target.id, target.dp_rank),
         };
-        let dispatched_micros = lease.issued_micros + u64::from(since_decision_micros);
-        let size = || SendSize::of(lease);
+        let since = since_decision_micros.into();
+        let dispatched_micros = lease.issued_micros + u64::from(since.unwrap_or(0));
+        let size = || match since {
+            Some(_) => SendSize::of(lease),
+            None => SendSize::of(lease).early(),
+        };
         self.credit_rank(rank, dispatched_micros, size, present, credit);
         rank
     }

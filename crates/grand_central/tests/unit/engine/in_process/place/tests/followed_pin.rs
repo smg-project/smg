@@ -29,7 +29,7 @@ fn session() -> Session {
     facts.session()
 }
 
-fn held(engine: &InProcess) -> Option<(SessionPins, SessionExpiry)> {
+pub(super) fn held(engine: &InProcess) -> Option<(SessionPins, SessionExpiry)> {
     let spec = engine.standing_spec();
     spec.engine().sessions().held(session())
 }

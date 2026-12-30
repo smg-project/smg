@@ -200,6 +200,22 @@ impl Scanner {
         self.held.is_empty() && !self.may_begin_anywhere(bytes.as_bytes())
     }
 
+    /// Whether a marker ends in `bytes`, read after what is held; nothing is read or changed.
+    /// Written apart from the scan, whose helpers stay the scan's alone.
+    pub fn ends_a_marker(&self, bytes: &str) -> bool {
+        if self.held.is_empty() && bytes.is_empty() {
+            return false;
+        }
+        let mut joined = String::with_capacity(self.held.len() + bytes.len());
+        joined.push_str(&self.held);
+        joined.push_str(bytes);
+        joined.char_indices().any(|(at, _)| {
+            let rest = &joined[at..];
+            let whole = |marker: &String| !marker.is_empty() && rest.starts_with(marker.as_str());
+            self.markers.iter().any(whole)
+        })
+    }
+
     /// Appends the next bytes and gives what is now certain, in order: text that cannot be part of
     /// a marker, and the markers found.
     pub fn feed<'a>(&mut self, bytes: &'a str) -> Scanned<'a> {

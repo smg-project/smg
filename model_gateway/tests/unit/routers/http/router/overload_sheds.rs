@@ -48,6 +48,7 @@ use crate::{
             overload::WORKER_OVERLOAD_PROTECTION_SHED_ERROR_CODE,
             placement::{
                 hold::{engine_under, holding_spec},
+                tests::engine_registry,
                 NO_AVAILABLE_WORKERS_CODE,
             },
         },
@@ -900,10 +901,7 @@ async fn a_streamed_chat_whose_worker_edits_the_body_goes_back_unshed() {
     overload_all(&router);
     // The path was decided before the worker edited the body, as for a
     // worker that joined while the request was placed.
-    let unedited = BodyFacts {
-        aliased: false,
-        mutates: false,
-    };
+    let unedited = BodyFacts { mutates: false };
     let generation = router.worker_registry.global_generation();
     assert_eq!(generation.body_facts(|_| Some(unedited)), Some(unedited));
     let route = "/v1/chat/completions";
@@ -1189,7 +1187,6 @@ async fn a_streamed_igw_request_is_preempted_before_first_byte_for_a_higher_prio
                     "single": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }]
                 },
                 "scheduler": {
-                    "mode": "enforce",
                     "retry_after_s": { "min": 1, "max": 1 },
                     "queues": [
                         { "priority": 0, "size": 4, "timeout_ms": 2000, "preemptible": "before_first_byte" },
@@ -1452,7 +1449,6 @@ async fn an_sse_stream_preempted_after_upstream_200_head_and_before_first_byte_a
                     "single": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }]
                 },
                 "scheduler": {
-                    "mode": "enforce",
                     "retry_after_s": { "min": 1, "max": 1 },
                     "queues": [
                         { "priority": 0, "size": 4, "timeout_ms": 2000, "preemptible": "before_first_byte" },
@@ -1645,7 +1641,6 @@ fn a_preempted_transcription_stream_suppresses_relay_duration() {
                     "single": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }]
                 },
                 "scheduler": {
-                    "mode": "enforce",
                     "retry_after_s": { "min": 1, "max": 1 },
                     "queues": [
                         { "priority": 0, "size": 4, "timeout_ms": 2000, "preemptible": "before_first_byte" },
@@ -1722,7 +1717,7 @@ fn a_preempted_transcription_stream_suppresses_relay_duration() {
                 .register(Arc::clone(&worker))
                 .expect("register worker");
             let relay_worker: Arc<dyn Worker> = Arc::new(worker_of("http://127.0.0.1:10", "m"));
-            let policies = PolicyRegistry::new(PolicyConfig::RoundRobin);
+            let policies = engine_registry();
             policies.set_engine(engine_under(&registry, &document));
 
             let upstream: Rc<RefCell<Option<ChunkTx>>> = Rc::new(RefCell::new(None));
@@ -1803,7 +1798,7 @@ fn a_preempted_transcription_stream_suppresses_relay_duration() {
                 .register(Arc::clone(&worker))
                 .expect("register worker");
             let relay_worker: Arc<dyn Worker> = Arc::new(worker_of("http://127.0.0.1:10", "m"));
-            let policies = PolicyRegistry::new(PolicyConfig::RoundRobin);
+            let policies = engine_registry();
             policies.set_engine(engine_under(&registry, &document));
 
             let upstream: Rc<RefCell<Option<ChunkTx>>> = Rc::new(RefCell::new(None));

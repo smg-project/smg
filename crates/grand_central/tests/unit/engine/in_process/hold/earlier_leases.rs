@@ -980,32 +980,27 @@ fn share_active_installs_registry_for_cross_generation_dispatch_in_enforce_and_c
     let place = || engine.place(&request(-100, 0, None, WorkerLists::Single(members.lent())));
     let earlier = engine.spec();
     let mut first = place().expect("booked under gen 1");
-    let mut count_only = stock("round_robin");
-    count_only.generation = 2;
+    let mut unscheduled = stock("round_robin");
+    unscheduled.generation = 2;
     let admission = serde_json::from_value(json!({
         "share": 1.0,
         "load_limits": { "single": [{ "limit": 2, "metrics": [{ "name": "sent.requests" }] }] },
-        "scheduler": {
-            "mode": "count-only",
-            "retry_after_s": { "min": 1, "max": 2 },
-            "queues": [{ "priority": -1, "size": 8, "timeout_ms": 1000 }],
-        },
     }))
-    .expect("count-only admission");
-    count_only.admissions.insert("batch".to_owned(), admission);
-    count_only.bindings[0].admission = Some("batch".to_owned());
-    engine.apply(validated(&count_only)).expect("applies");
+    .expect("unscheduled admission");
+    unscheduled.admissions.insert("batch".to_owned(), admission);
+    unscheduled.bindings[0].admission = Some("batch".to_owned());
+    engine.apply(validated(&unscheduled)).expect("applies");
     let current = engine.spec();
     let admitted = current.engine().admitted().expect("admitted");
-    assert!(!admitted.holds(), "count-only mode does not hold");
-    assert!(admitted.reads_sends(), "count-only mode reads sends");
-    drop(place().expect("count-only gen 2 staffs its pool"));
+    assert!(!admitted.holds(), "unscheduled load limit does not hold");
+    assert!(admitted.reads_sends(), "unscheduled load limit reads sends");
+    drop(place().expect("unscheduled gen 2 staffs its pool"));
 
     first.sent(Side::Single);
     assert_eq!(
         own(&earlier),
         (vec![0.0], 0),
-        "count-only gen 2 ended gen 1 booking without holds() gate"
+        "unscheduled gen 2 ended gen 1 booking without holds() gate"
     );
     assert_eq!(held(engine), (vec![1.0], 0));
     drop(first);

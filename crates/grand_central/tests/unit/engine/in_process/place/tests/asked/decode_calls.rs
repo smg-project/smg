@@ -1112,3 +1112,87 @@ async fn a_side_its_call_gave_up_holds_its_prefills_end_to_its_send_alone() {
     assert_eq!(end.side, i32::from(proto::Side::Prefill));
     assert!(silent(&mut peer));
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_deferred_decode_answered_after_reconnect_dispatches_on_the_new_session() {
+    use crate::tracking::SessionGone;
+
+    let mut peer = Peer::speaking(1, 2);
+    peer.read_hello().await;
+    let old_session = peer.link.session().expect("initial session");
+    let pair = PairHost::of(later(), 2, 0, &peer).paired_with_all();
+    let (host, request) = (&pair.host, again(&pair));
+    let mut placement = chosen(&pair, &mut peer, &request).await;
+    drop(peer.redial_speaking(2, 2));
+    peer.read_hello().await;
+    let new_session = peer.link.session().expect("reconnected session");
+    assert_ne!(new_session, old_session);
+
+    let ask = placement.decode_asked(&host.objects, &request, WAIT);
+    let told = pairs_under(&[pair.rows(0)], &[proto::Side::Decode]);
+    let (_, asked) = host.answered(&mut peer, ask, told, None).await;
+    placement
+        .decode_placed(asked, &request)
+        .expect("deferred decode placed on new session");
+
+    let answers = PlacedPair::by_engine(placement, Stated::nothing()).expect("two answers");
+    let ahead = answers.decode.ahead(None);
+    let ahead = match answers.decode.try_sent_on_session(ahead, old_session) {
+        Err((guard, gone)) => {
+            assert_eq!(gone, SessionGone::Changed);
+            guard
+        }
+        Ok(_) => panic!("prefill session must not dispatch a reconnected decode"),
+    };
+    assert!(silent(&mut peer), "no dispatch queued on stale session");
+    let Ok(_guard) = answers.decode.try_sent_on_session(ahead, new_session) else {
+        panic!("reconnected answering session must dispatch deferred decode");
+    };
+    let Frame::Dispatched(sent) = report(&mut peer).await else {
+        panic!("expected Dispatched frame for deferred decode");
+    };
+    assert_eq!(sent.side, i32::from(proto::Side::Decode));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_decode_call_still_refuses_a_decode_with_no_room() {
+    #[derive(Debug)]
+    struct WaitingFullDecode;
+
+    impl PairAdmission for WaitingFullDecode {
+        fn has_capacity(&self, _: usize) -> bool {
+            true
+        }
+
+        fn has_room(&self, decode: usize) -> bool {
+            decode != 1
+        }
+
+        fn waits_for_room(&self, _: usize, _: usize) -> bool {
+            true
+        }
+    }
+
+    let mut peer = Peer::speaking(2, 2);
+    peer.read_hello().await;
+    let pair = PairHost::of(later(), 2, 0, &peer).paired_with_all();
+    let host = &pair.host;
+    let initial = again(&pair);
+    let mut placement = chosen(&pair, &mut peer, &initial).await;
+
+    let request = PlaceRequest {
+        decode_again: true,
+        ..PairHost::request(ID, pair.lists(&WaitingFullDecode))
+    };
+    let ask = placement.decode_asked(&host.objects, &request, WAIT);
+    let told = pairs_under(&[(pair.rows(0).0, pair.rows(1).1)], &[proto::Side::Decode]);
+    let (_, asked) = host.answered(&mut peer, ask, told, None).await;
+    let (untaken, word) = placement.decode_placed_saying(asked, &request);
+    assert_eq!(untaken.err(), Some(Unplaced::NoWorkers));
+    assert_eq!(word, Some(GivenUp::NoTargetHeld));
+    assert_eq!(
+        report(&mut peer).await,
+        released_decode(Reason::CommitFailed)
+    );
+    assert!(silent(&mut peer));
+}

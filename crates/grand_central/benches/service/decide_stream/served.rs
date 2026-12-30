@@ -227,10 +227,10 @@ fn fill(store: &MemoryStore, objects: &Objects<Members>, catalog: &StageRegistry
         if shadow == "other" {
             let mut other = document.bindings[0].clone();
             "another-model".clone_into(&mut other.matcher.model);
-            other.shadow = named;
+            other.compare = named;
             document.bindings.insert(0, other);
         } else {
-            document.bindings[0].shadow = named;
+            document.bindings[0].compare = named;
         }
     }
     if shape.road.limited() {
@@ -276,7 +276,6 @@ fn sending(document: &PolicySpec, term: &str) -> PolicySpec {
     let mut written = serde_json::to_value(document).expect("the document serializes");
     let load_limit = serde_json::json!({ "limit": ROOM, "metrics": [{ "name": term }] });
     let scheduler = serde_json::json!({
-        "mode": "enforce",
         "retry_after_s": { "min": 1, "max": 2 },
         "queues": [{ "priority": -1, "size": 8, "timeout_ms": 1000 }],
     });

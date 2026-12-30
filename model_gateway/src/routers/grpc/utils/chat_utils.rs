@@ -19,7 +19,10 @@ use llm_tokenizer::{
         ChatTemplateContentFormat, ChatTemplateParams, IndexedMessageError, PreparedTools,
         TemplateFailure, TemplateRefusal, ThinkingKeyName,
     },
-    traits::{ChatTemplateOutput, Encoding, PromptEncoding, Tokenizer},
+    traits::{
+        ChatTemplateOutput, ControlSpan, Encoding, PromptEncoding, Tokenizer,
+        ToolCallArgumentsPolicy,
+    },
     StopRules, StopSequenceConfig, StopSequenceDecoder,
 };
 use openai_protocol::{
@@ -36,7 +39,10 @@ use tokio::{sync::Semaphore, task::yield_now};
 use tokio_util::task::AbortOnDropHandle;
 use tracing::{debug, error, warn};
 
-use super::prepared_tools::{prepare_tools_with_calls, ForcedCalls};
+use super::{
+    isolation::unfinished,
+    prepared_tools::{prepare_tools_with_calls, ForcedCalls},
+};
 use crate::{
     middleware::ReportedRefusal,
     observability::log_throttle::KeyedLogThrottle,
@@ -423,14 +429,17 @@ where
 
 /// The error a job on the blocking pool that panicked fails with, an
 /// encode's or a render's: one fixed sentence, so nothing the panic said
-/// reaches an answer. The join error, the panic's message with it, stays on
-/// the ERROR line of [`panicked_on_pool`].
+/// reaches an answer.
 const POOL_JOB_PANICKED: &str = "tokenizer task failed: the job panicked";
 
 /// The error of a job on the blocking pool that panicked: the fixed
-/// [`POOL_JOB_PANICKED`], with `failed` on one ERROR line.
+/// [`POOL_JOB_PANICKED`], with one ERROR line and `failed` at DEBUG.
 fn panicked_on_pool(failed: &tokio::task::JoinError) -> &'static str {
-    error!(error = %failed, "A job on the blocking pool panicked");
+    error!(
+        error = unfinished(failed),
+        "A job on the blocking pool panicked"
+    );
+    debug!(error = %failed, "Blocking pool panic text");
     POOL_JOB_PANICKED
 }
 
@@ -683,11 +692,12 @@ pub(crate) async fn encode_prompt_blocking(
     }
 }
 
-/// Hand the template the tool-call arguments of the assistant turns in the
-/// shape the engines hand theirs: an object (what the Transformers docs ask
-/// of a tool-use template). The arguments' JSON text is parsed; an object is
-/// kept; absent arguments are an empty object.
-pub(crate) fn process_tool_call_arguments(messages: &mut [Value]) {
+/// Format assistant tool-call arguments for chat templates: JSON strings are parsed into objects
+/// and missing, null, or blank arguments become `{}` under both policies. Under
+/// [`ToolCallArgumentsPolicy::GlmObjectFallback`], other non-object values are wrapped as
+/// `{"arguments": value}` with a warning so GLM renderers always receive an object. Edits the
+/// template copy only.
+pub(crate) fn process_tool_call_arguments(messages: &mut [Value], policy: ToolCallArgumentsPolicy) {
     for msg in messages {
         // One walk of the turn's few fields finds its role and its tool
         // calls: a keyed lookup hashes its key, and most turns of a
@@ -710,16 +720,94 @@ pub(crate) fn process_tool_call_arguments(messages: &mut [Value]) {
             let Some(function) = call.get_mut("function").and_then(Value::as_object_mut) else {
                 continue;
             };
-            let arguments = match function.get("arguments") {
-                Some(Value::Object(_)) => continue,
-                Some(Value::String(text)) => {
-                    arguments_object(function.get("name").and_then(Value::as_str), text)
+            match policy {
+                ToolCallArgumentsPolicy::GlmObjectFallback => {
+                    let (mut tool, mut arguments) = ("", None);
+                    for (key, value) in function.iter_mut() {
+                        match key.as_str() {
+                            "name" => tool = value.as_str().unwrap_or(""),
+                            "arguments" => arguments = Some(value),
+                            _ => {}
+                        }
+                    }
+                    match arguments {
+                        Some(Value::Object(_)) => {}
+                        Some(arguments @ Value::String(_)) => {
+                            normalize_glm_tool_arguments(tool, arguments);
+                        }
+                        Some(arguments @ Value::Null) => *arguments = json!({}),
+                        Some(other) => {
+                            tracing::warn!(
+                                tool,
+                                "tool call arguments in history are not a JSON object; wrapped \
+                                 under arguments key"
+                            );
+                            *other = wrap_glm_tool_argument(other.take());
+                        }
+                        None => {
+                            function.insert("arguments".to_string(), json!({}));
+                        }
+                    }
                 }
-                _ => json!({}),
-            };
-            function.insert("arguments".to_string(), arguments);
+                ToolCallArgumentsPolicy::StrictJson => {
+                    let arguments = match function.get("arguments") {
+                        Some(Value::Object(_)) => continue,
+                        Some(Value::String(text)) => {
+                            arguments_object(function.get("name").and_then(Value::as_str), text)
+                        }
+                        _ => json!({}),
+                    };
+                    if let Some(existing) = function.get_mut("arguments") {
+                        *existing = arguments;
+                    } else {
+                        function.insert("arguments".to_string(), arguments);
+                    }
+                }
+            }
         }
     }
+}
+
+fn wrap_glm_tool_argument(value: Value) -> Value {
+    Value::Object(serde_json::Map::from_iter([(
+        "arguments".to_owned(),
+        value,
+    )]))
+}
+
+fn normalize_glm_tool_arguments(tool: &str, arguments: &mut Value) {
+    let Value::String(text) = arguments else {
+        return;
+    };
+    if text.trim().is_empty() {
+        *arguments = json!({});
+        return;
+    }
+    let starts_with_brace = text
+        .bytes()
+        .find(|byte| !matches!(byte, b' ' | b'\t' | b'\n' | b'\r'))
+        == Some(b'{');
+    let parsed = starts_with_brace.then(|| serde_json::from_str::<Value>(text));
+    *arguments = match parsed {
+        Some(Ok(object @ Value::Object(_))) => object,
+        Some(Err(error)) => {
+            tracing::warn!(
+                tool,
+                bytes = text.len(),
+                %error,
+                "tool call arguments in history are not valid JSON; wrapped under arguments key"
+            );
+            wrap_glm_tool_argument(Value::String(std::mem::take(text)))
+        }
+        None | Some(Ok(_)) => {
+            tracing::warn!(
+                tool,
+                bytes = text.len(),
+                "tool call arguments in history are not a JSON object; wrapped under arguments key"
+            );
+            wrap_glm_tool_argument(Value::String(std::mem::take(text)))
+        }
+    };
 }
 
 /// The object an `arguments` text holds, read as the engines read it: empty
@@ -890,7 +978,7 @@ fn clamped_effort(effort: &str) -> Option<&'static str> {
     Some(tier.as_str())
 }
 
-/// The thinking preference the prompt is rendered with: the typed toggle,
+/// The thinking preference when no native off effort words apply: the typed toggle,
 /// else the effective effort as the request's provider profile reads it
 /// (`ChatCompletionRequest::template_thinking_for`, with the profile the
 /// preparation stage derived once for the request).
@@ -909,7 +997,31 @@ pub(crate) fn validate_chat_template_content_parts(
     provider: ProviderProfile,
     media: MediaListing,
 ) -> Result<(), String> {
-    validate_chat_parts(&request.messages, Some((request, provider)), media)
+    validate_chat_parts(
+        &request.messages,
+        Some((
+            request.tools.as_deref().unwrap_or_default(),
+            provider.supports_chat_tool_references_for(request),
+        )),
+        media,
+    )
+}
+
+/// Validate content against the canonical model's tool-reference contract, ignoring any
+/// resolved-target override recorded on `request.profile_rewrites`.
+pub(crate) fn validate_canonical_chat_template_content_parts(
+    request: &ChatCompletionRequest,
+    canonical: ProviderProfile,
+    media: MediaListing,
+) -> Result<(), String> {
+    validate_chat_parts(
+        &request.messages,
+        Some((
+            request.tools.as_deref().unwrap_or_default(),
+            canonical.supports_chat_tool_references(&request.model),
+        )),
+        media,
+    )
 }
 
 /// Validate gRPC chat content outside the regular template preparation path:
@@ -948,14 +1060,11 @@ impl MediaListing {
 /// tool references only in a tool message sent to the model template.
 fn validate_chat_parts(
     messages: &[ChatMessage],
-    template_request: Option<(&ChatCompletionRequest, ProviderProfile)>,
+    template_tools: Option<(&[Tool], bool)>,
     media: MediaListing,
 ) -> Result<(), String> {
-    let mut declared = DeclaredFunctions::of(
-        template_request
-            .and_then(|(request, _)| request.tools.as_deref())
-            .unwrap_or_default(),
-    );
+    let mut declared = DeclaredFunctions::of(template_tools.map_or(&[][..], |(tools, _)| tools));
+    let allow_tool_references = template_tools.is_some_and(|(_, allow)| allow);
     for message in messages {
         let content = match message {
             ChatMessage::System { content, .. }
@@ -993,11 +1102,10 @@ fn validate_chat_parts(
                             .get("type")
                             .and_then(Value::as_str)
                             .unwrap_or("<missing>");
-                        if template_request.is_some_and(|(request, provider)| {
-                            type_name == "tool_reference"
-                                && matches!(message, ChatMessage::Tool { .. })
-                                && provider.supports_chat_tool_references(&request.model)
-                        }) {
+                        if allow_tool_references
+                            && type_name == "tool_reference"
+                            && matches!(message, ChatMessage::Tool { .. })
+                        {
                             validate_tool_references(parts, &mut declared)?;
                             break;
                         }
@@ -1282,8 +1390,50 @@ pub(crate) struct CallTurns {
     pub(crate) one_call_a_message: bool,
 }
 
+/// Whether `msgs` has a multi-call turn safe to split: no continued multi-call turn, no media in
+/// its run, every tool in its run names one of its calls, and none lies outside until reissued.
+pub(crate) fn can_split_by_template(msgs: &[Value], anchors: &[ControlSpan], cont: bool) -> bool {
+    let media =
+        |p: &Value| modality_for_chat_part(p["type"].as_str().unwrap_or_default()).is_some();
+    let (mut several, mut current, mut past) = (false, None::<HashSet<&str>>, HashSet::new());
+    for (i, v) in msgs.iter().enumerate() {
+        if v["role"] == "tool" {
+            let id = v["tool_call_id"].as_str();
+            if id.is_some_and(|id| past.contains(id)) {
+                return false;
+            }
+            if let Some(cs) = &current {
+                let parts = v["content"].as_array().map_or(&[][..], Vec::as_slice);
+                if id.is_none_or(|id| !cs.contains(id))
+                    || anchors.iter().any(|s| s.message == i)
+                    || parts.iter().any(media)
+                {
+                    return false;
+                }
+            }
+            continue;
+        }
+        past.extend(current.take().into_iter().flatten());
+        if v["role"] == "assistant" {
+            let calls = v["tool_calls"].as_array().map_or(&[][..], Vec::as_slice);
+            for id in calls.iter().filter_map(|c| c["id"].as_str()) {
+                past.remove(id);
+            }
+            if calls.len() > 1 {
+                several = true;
+                current = Some(calls.iter().filter_map(|c| c["id"].as_str()).collect());
+            }
+        }
+    }
+    several && !(cont && current.is_some() && msgs.last().is_some_and(|v| v["role"] == "assistant"))
+}
+
 type SplitIndexMap = Option<Vec<Option<usize>>>;
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "chat render inputs and table asker"
+)]
 fn process_content_format_keyed(
     messages: &[ChatMessage],
     content_format: ChatTemplateContentFormat,
@@ -1291,6 +1441,8 @@ fn process_content_format_keyed(
     media_order: MediaPartOrder,
     call_turns: &dyn Fn() -> CallTurns,
     message_index_map: Option<&[Option<usize>]>,
+    anchors: &mut Vec<ControlSpan>,
+    keep_empty_tool_calls: bool,
 ) -> Result<(Vec<Value>, SplitIndexMap), PromptError> {
     // The transform below writes a media part without its text under the
     // OpenAI format, and under the string format wherever the template has
@@ -1303,7 +1455,8 @@ fn process_content_format_keyed(
     let mut several_calls = false;
     let values = messages
         .iter()
-        .map(|message| {
+        .enumerate()
+        .map(|(index, message)| {
             let light = drops_media_text
                 .then(|| without_media_text(message))
                 .flatten();
@@ -1365,6 +1518,8 @@ fn process_content_format_keyed(
                             content_format,
                             placeholder_tokens,
                             media_order,
+                            index,
+                            anchors,
                         )?;
                     }
                 }
@@ -1382,6 +1537,11 @@ fn process_content_format_keyed(
                     ..
                 } = message
                 {
+                    if calls.is_empty() && !keep_empty_tool_calls {
+                        // Templates testing `'tool_calls' in m` take `[]` as a call turn;
+                        // renderers whose tool-result order clears on `[]` keep it.
+                        obj.shift_remove("tool_calls");
+                    }
                     several_calls |= calls.len() > 1;
                     let thought_beside_calls = !calls.is_empty()
                         && reasoning
@@ -1405,6 +1565,7 @@ fn process_content_format_keyed(
             values,
             content_format,
             message_index_map,
+            anchors,
         ));
     }
     Ok((values, None))
@@ -1435,28 +1596,34 @@ pub(crate) fn hand_thought_beside_calls(
 /// several calls handed as one message a call, in the order of the calls, for
 /// a template that writes the first call of a message and no other
 /// (`Format::one_call_a_message`). The first message keeps what the turn holds
-/// beside its calls (a thought, a content); each later one holds its call and
-/// the empty content a turn without content is handed. Of the tool messages
-/// that stand right behind the turn, each follows the message of the call it
-/// names; one that names no call of the turn follows them all, in its order.
-/// It reads the values alone, so the chat and the Messages renders share it.
+/// beside its calls; each later one holds its call and empty content. Of the
+/// tool messages right behind the turn, each follows the message of the call
+/// it names; one that names no call of the turn follows them all, in order.
+/// Each of `anchors` must index `values`, and on return indexes the messages
+/// handed back: for a split turn its first, which keeps the content.
 pub(crate) fn one_call_a_message(
     values: Vec<Value>,
     content_format: ChatTemplateContentFormat,
+    anchors: &mut [ControlSpan],
 ) -> Vec<Value> {
-    one_call_a_message_mapped(values, content_format, None).0
+    one_call_a_message_mapped(values, content_format, None, anchors).0
 }
 
 fn one_call_a_message_mapped(
     values: Vec<Value>,
     content_format: ChatTemplateContentFormat,
     orig_map: Option<&[Option<usize>]>,
+    anchors: &mut [ControlSpan],
 ) -> (Vec<Value>, SplitIndexMap) {
     let role_is =
         |value: &Value, role: &str| value.get("role").and_then(Value::as_str) == Some(role);
     let mut split = Vec::with_capacity(values.len() + 1);
     let mut mapped = orig_map.map(|m| Vec::with_capacity(m.len() + 1));
+    let mut first_split = (!anchors.is_empty()).then(|| vec![usize::MAX; values.len()]);
     let mut push = |msg: Value, src_idx: usize| {
+        if let Some(first_split) = &mut first_split {
+            first_split[src_idx] = first_split[src_idx].min(split.len());
+        }
         split.push(msg);
         if let (Some(out), Some(src)) = (&mut mapped, orig_map) {
             out.push(src.get(src_idx).copied().flatten());
@@ -1520,6 +1687,11 @@ fn one_call_a_message_mapped(
             }
         }
     }
+    if let Some(first_split) = first_split {
+        for anchor in anchors {
+            anchor.message = first_split[anchor.message];
+        }
+    }
     (split, mapped)
 }
 
@@ -1559,6 +1731,8 @@ pub(crate) fn process_content_format_with_order(
         media_order,
         &CallTurns::default,
         None,
+        &mut Vec::new(),
+        false,
     )
     .map(|(values, _)| values)
 }
@@ -1574,6 +1748,28 @@ fn hands_no_content(content: Option<&Value>) -> bool {
         Some(Value::Array(parts)) => parts.is_empty(),
         Some(_) => false,
     }
+}
+
+/// Joins the parts of one message for a string template. `true` marks a placeholder the gateway
+/// writes: its place goes to `anchors`, so the renderer tells it from the same text typed by a user.
+pub(crate) fn join_parts(
+    parts: &[(&str, bool)],
+    message: usize,
+    anchors: &mut Vec<ControlSpan>,
+) -> String {
+    let mut text = String::with_capacity(parts.iter().map(|(part, _)| part.len() + 1).sum());
+    for (at, (part, placeholder)) in parts.iter().enumerate() {
+        if at > 0 {
+            text.push('\n');
+        }
+        let start = text.len();
+        text.push_str(part);
+        if *placeholder {
+            let range = start..text.len();
+            anchors.push(ControlSpan { message, range });
+        }
+    }
+    text
 }
 
 /// Transform a single content field based on content format.
@@ -1597,6 +1793,8 @@ fn transform_content_field(
     content_format: ChatTemplateContentFormat,
     placeholder_tokens: Option<&PlaceholderTokens>,
     media_order: MediaPartOrder,
+    message: usize,
+    anchors: &mut Vec<ControlSpan>,
 ) -> Result<(), PromptError> {
     let Value::Array(content_array) = content_value else {
         return Ok(()); // Not multimodal, keep as-is
@@ -1609,9 +1807,9 @@ fn transform_content_field(
             // authored order appends each rendered part as it is encountered.
             // The lists borrow the parts from the message's own values and the
             // template's placeholders; the join copies each part once.
-            let mut media_parts: Vec<&str> = Vec::new();
-            let mut text_parts: Vec<&str> = Vec::new();
-            let mut authored_parts: Vec<&str> = Vec::new();
+            let mut media_parts: Vec<(&str, bool)> = Vec::new();
+            let mut text_parts: Vec<(&str, bool)> = Vec::new();
+            let mut authored_parts: Vec<(&str, bool)> = Vec::new();
             for part in content_array {
                 let Some(obj) = part.as_object() else {
                     continue;
@@ -1622,8 +1820,8 @@ fn transform_content_field(
                     Some(type_name @ ("text" | "refusal")) => {
                         if let Some(t) = obj.get(type_name).and_then(|t| t.as_str()) {
                             match media_order {
-                                MediaPartOrder::MediaFirst => text_parts.push(t),
-                                MediaPartOrder::Authored => authored_parts.push(t),
+                                MediaPartOrder::MediaFirst => text_parts.push((t, false)),
+                                MediaPartOrder::Authored => authored_parts.push((t, false)),
                             }
                         }
                     }
@@ -1645,10 +1843,10 @@ fn transform_content_field(
                         })?;
                         match media_order {
                             MediaPartOrder::MediaFirst => {
-                                media_parts.push(placeholder);
+                                media_parts.push((placeholder, true));
                             }
                             MediaPartOrder::Authored => {
-                                authored_parts.push(placeholder);
+                                authored_parts.push((placeholder, true));
                             }
                         }
                     }
@@ -1656,12 +1854,12 @@ fn transform_content_field(
                 }
             }
 
-            let ordered: Vec<&str> = match media_order {
+            let ordered: Vec<(&str, bool)> = match media_order {
                 MediaPartOrder::MediaFirst => media_parts.into_iter().chain(text_parts).collect(),
                 MediaPartOrder::Authored => authored_parts,
             };
             if !ordered.is_empty() {
-                *content_value = Value::String(ordered.join("\n"));
+                *content_value = Value::String(join_parts(&ordered, message, anchors));
             }
         }
         ChatTemplateContentFormat::OpenAI => {
@@ -1839,6 +2037,19 @@ impl PromptError {
     /// server's class.
     pub fn is_template_failure(&self) -> bool {
         matches!(self, Self::TemplateFailed(_))
+    }
+
+    /// WARN for a refusal, ERROR for any other failure. A template may quote the request in its own
+    /// text, so above DEBUG only the text's length shows.
+    pub(crate) fn log(&self, function: &'static str, failed: &'static str) {
+        let error_bytes = self.to_string().len();
+        if self.is_refusal() {
+            warn!(function, error_bytes, "{failed}");
+        } else {
+            let template_failure = self.is_template_failure();
+            error!(function, error_bytes, template_failure, "{failed}");
+        }
+        debug!(function, error = %self, "Prompt error text");
     }
 
     /// A template render's failure: a template refusal or an `IndexedMessageError`
@@ -2284,6 +2495,7 @@ fn render_or_prepare_chat(
     needs_tool_descriptions: &dyn Fn() -> bool,
     clamps_effort: &dyn Fn() -> bool,
 ) -> Result<ChatRender, PromptError> {
+    let mut anchors = Vec::new();
     let prepared = prepare_chat_template(
         request,
         tokenizer,
@@ -2294,12 +2506,13 @@ fn render_or_prepare_chat(
         call_turns,
         needs_tool_descriptions,
         clamps_effort,
+        &mut anchors,
     )?;
     if tokenizer.python_chat_renderer().is_some() {
         return Ok(ChatRender::Python(prepared));
     }
     prepared
-        .render_sync(tokenizer, placeholder_tokens, message_index_map)
+        .render_sync(tokenizer, placeholder_tokens, message_index_map, &anchors)
         .map(ChatRender::Ready)
 }
 
@@ -2342,6 +2555,7 @@ pub(crate) fn process_chat_messages_with_kept_calls(
     needs_tool_descriptions: &dyn Fn() -> bool,
     clamps_effort: &dyn Fn() -> bool,
 ) -> Result<ChatRenderResult, PromptError> {
+    let mut anchors = Vec::new();
     prepare_chat_template(
         request,
         tokenizer,
@@ -2352,8 +2566,9 @@ pub(crate) fn process_chat_messages_with_kept_calls(
         call_turns,
         needs_tool_descriptions,
         clamps_effort,
+        &mut anchors,
     )?
-    .render_sync(tokenizer, placeholder_tokens, None)
+    .render_sync(tokenizer, placeholder_tokens, None, &anchors)
 }
 
 struct PreparedChat {
@@ -2386,13 +2601,15 @@ impl PreparedChat {
         tokenizer: &dyn Tokenizer,
         placeholder_tokens: Option<&PlaceholderTokens>,
         message_index_map: Option<&[Option<usize>]>,
+        anchors: &[ControlSpan],
     ) -> Result<ChatRenderResult, PromptError> {
         let index_map = self.split_index_map.as_deref().or(message_index_map);
         let rendered = tokenizer
-            .apply_chat_template_with_encoding_owned(
+            .apply_chat_template_with_encoding_and_controls(
                 std::mem::take(&mut self.messages),
                 self.params(),
                 self.assistant_prefix.as_deref(),
+                anchors,
             )
             .map_err(|error| PromptError::of_render_mapped(&error, index_map))?;
         Ok(finish_chat_render(
@@ -2403,6 +2620,7 @@ impl PreparedChat {
     }
 }
 
+/// `anchors` stay out of [`PreparedChat`], which a request's future holds across a Python render.
 #[expect(
     clippy::too_many_arguments,
     reason = "the arguments of the render, and the three askers of the table that reads the model"
@@ -2417,9 +2635,10 @@ fn prepare_chat_template(
     call_turns: &dyn Fn() -> CallTurns,
     needs_tool_descriptions: &dyn Fn() -> bool,
     clamps_effort: &dyn Fn() -> bool,
+    anchors: &mut Vec<ControlSpan>,
 ) -> Result<PreparedChat, PromptError> {
-    let content_format =
-        tokenizer.chat_template_content_format_for_request(request.tools.is_some());
+    let has_tools = request.tools.is_some();
+    let content_format = tokenizer.chat_template_content_format_for_request(has_tools);
     let (mut messages, mut split_index_map) = process_content_format_keyed(
         &request.messages,
         content_format,
@@ -2427,12 +2646,21 @@ fn prepare_chat_template(
         media_order,
         call_turns,
         message_index_map,
+        anchors,
+        tokenizer.keeps_empty_tool_calls(),
     )?;
+    if tokenizer.one_call_a_message(request.tools.as_deref().map(<[_]>::len))
+        && can_split_by_template(&messages, anchors, request.continues_final_assistant())
+    {
+        (messages, split_index_map) =
+            one_call_a_message_mapped(messages, content_format, message_index_map, anchors);
+    }
     let capabilities = tokenizer.renderer_capabilities();
-    // The Transformers contract gives renderers parsed objects for history
-    // arguments. Some native renderers and Jinja templates read the raw string.
-    if !capabilities.raw_tool_call_arguments {
-        process_tool_call_arguments(&mut messages);
+    if let Some(policy) = capabilities
+        .tool_call_arguments_policies
+        .normalization(has_tools, capabilities.raw_tool_call_arguments)
+    {
+        process_tool_call_arguments(&mut messages, policy);
     }
 
     // Supply the empty description where the selected template requires one.
@@ -2507,7 +2735,12 @@ fn prepare_chat_template(
         tools,
         forced_calls: forced_calls.flatten(),
         kwargs,
-        thinking: resolve_template_thinking(request, provider),
+        // Render-side twin of `native_effort_thinking`: native off words own the effort switch.
+        thinking: if tokenizer.native_reasoning_effort_off_values().is_empty() {
+            resolve_template_thinking(request, provider)
+        } else {
+            request.thinking_toggle()
+        },
         add_generation_prompt: if continues {
             !native_continuation
         } else {
@@ -2718,8 +2951,14 @@ pub(crate) fn parse_finish_reason(
 }
 
 #[cfg(test)]
-pub(crate) use tests::PERMIT_CASES;
+pub(crate) use tests::QWEN4_TEMPLATE;
+#[cfg(test)]
+pub(crate) use tests::{prompt_ids, tekken_with_string_template, ONE_CALL_TEMPLATE, PERMIT_CASES};
 
 #[cfg(test)]
 #[path = "../../../../tests/unit/routers/grpc/utils/chat_utils/tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "../../../../tests/unit/routers/grpc/utils/chat_utils/glm_history_tests.rs"]
+mod glm_history_tests;

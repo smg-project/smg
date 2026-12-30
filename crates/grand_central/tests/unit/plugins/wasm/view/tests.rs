@@ -35,10 +35,12 @@ fn candidate_row() -> Candidate {
             report_age_ms: 15,
             source: SignalSource::Relay,
             max_running: 16,
+            lone_estimate_lead_ms: 0,
         }),
         load_sampled_at_micros: 99,
         decode_slot: std::num::NonZeroU32::new(28),
         load_publication: 0,
+        running_window: 0,
         session_hit: true,
         session_in_flight: 19,
         pair_class: 20,
@@ -62,6 +64,7 @@ fn candidate_held() -> AffinityFacts {
         admitted_age_ms: 21,
         indexed_growth: 22,
         indexed_blocks: 26,
+        ..AffinityFacts::default()
     }
 }
 
@@ -519,6 +522,7 @@ fn a_twelve_byte_model_name_puts_the_hashes_at_ninety_six() {
         session_key_from_rid: false,
         held_tokens: 6,
         decode_kv: None,
+        estimates: false,
     };
     let exposure = Exposure {
         tenant: Reveal::Plain,

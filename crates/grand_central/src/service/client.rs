@@ -23,8 +23,11 @@ use crate::service::{
         WatchWorkersRequest, Welcome, WorkerEvent,
     },
     protocol::{
-        frame_ranges::{MAX_FRAME, MAX_REQUEST_ID, VETOES_MAX},
-        PRINCIPAL_ENTRY, PROTOCOL_FLOOR, PROTOCOL_VERSION, WATCH_CAUGHT_UP,
+        frame_ranges::{
+            MAX_FRAME, MAX_REQUEST_ID, MAX_TRIED_ENGINES as WIRE_MAX_TRIED_ENGINES, VETOES_MAX,
+        },
+        HTTP2_CONNECTION_WINDOW, HTTP2_MAX_FRAME_SIZE, HTTP2_STREAM_WINDOW, PRINCIPAL_ENTRY,
+        PROTOCOL_FLOOR, PROTOCOL_VERSION, WATCH_CAUGHT_UP,
     },
 };
 
@@ -32,8 +35,10 @@ mod link;
 mod pushes;
 pub(crate) mod wire;
 
-pub(crate) use link::Kept;
-pub use link::{DecisionUnavailable, Link, SpecPushes};
+#[cfg(test)]
+pub(crate) use link::FRAME_QUEUE;
+pub use link::{DecisionUnavailable, Link, SessionGone, SpecPushes};
+pub(crate) use link::{DeferredClose, Kept};
 pub use pushes::apply_pushes;
 pub(crate) use pushes::PushReader;
 
@@ -44,6 +49,12 @@ const SESSION_QUEUE: usize = 16;
 
 /// The bytes one block hash takes in a frame: a fixed 64 bits of a packed list.
 const HASH: usize = 8;
+
+/// Maximum encoded byte length of one `DecideRequest` frame.
+pub const MAX_DECIDE_FRAME_BYTES: usize = MAX_FRAME;
+
+/// Maximum representative worker IDs carried in `DecideRequest.tried_engines`.
+pub const MAX_TRIED_ENGINES: usize = WIRE_MAX_TRIED_ENGINES;
 
 pub(crate) const MAX_HASHES: usize = MAX_FRAME / HASH;
 
@@ -359,10 +370,11 @@ async fn ask_leader(stub: &mut Stub, wait: Duration) -> Result<LeaderInfo, Error
 async fn dial_leader(
     dial: impl Future<Output = Result<Channel, tonic::transport::Error>>,
     gateway_id: Option<&str>,
+    connect_wait: Duration,
     wait: Duration,
 ) -> Result<(Stub, u64, u32), Error> {
     let p = gateway_id.map(Principal::of).transpose()?;
-    let channel = answered("the dial", wait, dial)
+    let channel = answered("the dial", connect_wait, dial)
         .await?
         .map_err(Error::Connect)?;
     let mut stub = GrandCentralClient::with_interceptor(channel, p.unwrap_or(Principal(None)));
@@ -549,6 +561,9 @@ fn kept_alive(endpoint: Endpoint) -> Endpoint {
         .http2_keep_alive_interval(KEEPALIVE)
         .keep_alive_timeout(ANSWER_WAIT)
         .keep_alive_while_idle(true)
+        .initial_stream_window_size(Some(HTTP2_STREAM_WINDOW))
+        .initial_connection_window_size(Some(HTTP2_CONNECTION_WINDOW))
+        .max_frame_size(Some(HTTP2_MAX_FRAME_SIZE))
 }
 
 fn clean_end() -> Error {
@@ -668,7 +683,7 @@ impl Client {
         gateway_id: &str,
         wait: Duration,
     ) -> Result<Self, Error> {
-        let (mut stub, floor, _) = dial_leader(dial, Some(gateway_id), wait).await?;
+        let (mut stub, floor, _) = dial_leader(dial, Some(gateway_id), wait, wait).await?;
         let (session, welcome, term) = Session::open(&mut stub, gateway_id, floor, wait).await?;
         Ok(Self {
             gateway_id: gateway_id.to_owned(),
@@ -720,6 +735,9 @@ impl Client {
     /// State a hard demand only where [`Client::welcome`] chose protocol 2 or later, as an older
     /// controller would decide among the workers the demand rules out.
     pub async fn decide(&mut self, mut request: DecideRequest) -> Result<Answer, Error> {
+        if !self.welcome.supports_tried_engines && !request.tried_engines.is_empty() {
+            return Err(Error::OutOfRange("tried_engines"));
+        }
         let cut = fit(&mut request)?;
         let wait = self.wait;
         // The stream is the ask's own while it is asked: an ask that ends

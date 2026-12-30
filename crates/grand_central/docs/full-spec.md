@@ -1,7 +1,7 @@
 # The full policy spec in one file
 
 **Main reads this target spec but for the keys and names below; [What changed against the spec on main](#what-changed-against-the-spec-on-main) lists the changes, and main has made some already.**
-**Unread on main: `has-capacity.limits` and `candidate.in_flight` in a `decode` load limit.**
+**Unread on main: `candidate.in_flight` in a `decode` load limit.**
 
 The page shows every key of the target spec at once, as one annotated file.
 Each key is shown with its default, and a comment says what the key is for.
@@ -78,9 +78,13 @@ view:
 index:
   "*":                             # a model pattern: an exact id, prefix*, *suffix or *
     kind: tree                     # tree | hash
-    ttl_s: 180                     # under hash: the seconds that a placement lives
+    ttl_s: 86400                   # the seconds that an unused prefix or placement lives
     max_size: 67108864             # a tree's size bound, summed over its workers
     sweep_s: 120                   # seconds between sweeps
+    peer_reads:                    # how a request names a peer: the worker its own worker reads a cached prefix from
+      enabled: true                # false = no request names one
+      min_tokens: 2048             # the fewest tokens a peer must hold past the worker's own share of the prompt
+      domain_label:                # example: rack; name only a peer with the worker's own value of this label
 
 # ====================================================================================================
 # 4. signals: named values from worker reports
@@ -265,7 +269,11 @@ bindings:                          # read in order, and the first match wins; de
     sessions:                      # the name of a rule of the block sessions; unset = no sticky rule
     labels: []                     # a worker must carry every label to serve the binding's requests; each listed in view.labels
     override: locked               # allowed | locked: may a request name the profile that decides it
-    shadow:                        # a profile's name, or a map by role: it decides beside the live one and is only counted
+    compare:                       # a profile's name, or a map by role: it decides beside the live one and is only counted
+
+    shadow:                        # the workers that get a copy of the binding's requests, on a host that sends copies
+      labels: []                   # a worker must carry every label to get the copies; each listed in view.labels
+      percent: 100                 # the percent of routing keys whose requests are copied; 1 to 100
 
     canary:                        # a second profile that decides a share of the requests
       profile:                     # a profile's name, or a map of role to profile name
@@ -376,8 +384,8 @@ The other scorers and two pickers have the settings below, as on main.
 | `prefix-affinity` | `spill.rel` | `1.5` | The first spill bound: this multiple of the workers' mean of requests in flight. |
 | `prefix-affinity` | `spill.prefix_margin_tokens` | `0` | Raises a holder's margin to one request for every N tokens of its match; 0 does not count the match. |
 | `prefix-affinity` | `spill.uncached_credit` | `false` | Whether a request sent to a holder adds only the part of its prompt outside the match to the sent tokens. |
-| `kv-pressure` | `spread` | `1` | The KV-use spread above which load wins over affinity; 1 or above is off. |
-| `kv-pressure` | `ceiling` | `1` | The KV use of the hottest worker at which load wins over affinity; 1 or above is off. |
+| `kv-pressure` | `spread` | `1` | A worker's KV use above the coldest worker's; load decides a request whose preferred holder is past it; 1 or above is off. |
+| `kv-pressure` | `ceiling` | `1` | A worker's KV use; load decides a request whose preferred holder is past it; 1 or above is off. |
 | `warmup-slice` | `secs` | `60` | How long after it joins a worker counts as young, in seconds; 0 is off. |
 | `warmup-slice` | `share` | `0.25` | The share of misses offered to young or thin workers. |
 | `warmup-slice` | `blocks` | `1024` | The index growth that ends a worker's youth, in blocks. |
@@ -434,7 +442,7 @@ pick:
 
 Under the plan `single` a binding's `profile` is one name.
 Under `pd-pair` it is a map with a profile for `prefill` and for `decode`, and under `epd` for `encode` too.
-A `shadow` and a canary's `profile` are written the same way.
+A `compare` profile and a canary's `profile` are written the same way.
 
 ```text
 bindings:
@@ -446,8 +454,8 @@ bindings:
       decode: decode-live
     admission: batch
     sessions: sticky
-    shadow:                        # prefill, decode or both; a profile that no live decision uses
-      decode: decode-shadow
+    compare:                       # prefill, decode or both; a profile that no live decision uses
+      decode: decode-trial
     canary:
       profile:                     # prefill, decode or both; a role left out keeps the binding's own
         prefill: prefill-next
@@ -472,16 +480,14 @@ No release has shipped that format, so nothing reads the old layout: a spec is r
 |---|---|---|
 | The filter `not-overloaded` | Removed | `has-capacity` asks the question, and its two numbers stay built in: `load.queued` at 8, and KV usage at 800 thousandths. |
 | The filter `has-room`, with `used`, `capacity_per_worker` and `headroom` | Removed | `has-capacity` writes `limits` of its own. |
-| The filter `has-capacity`, with no setting | `has-capacity`, with `limits`, `refuse_when_all_overloaded` and `refusal` | It reads load limits, for each worker by itself. |
+| The filter `has-capacity`, with `refuse_when_all_overloaded` and `refusal` | `has-capacity`, with `limits`, `refuse_when_all_overloaded` and `refusal` | It reads load limits, for each worker by itself. |
 | `admissions.<name>.share` defaults to `auto`. Pushed specs use the controller's count. Local specs count Ready, non-terminating pods under `--router-selector`, otherwise live mesh members by address. With neither, each takes the whole. | `share`, `auto` by default | Under `auto` a gateway takes one part in as many as there are gateways. A number still states the part. |
 | `rate_limits[].shared` or the deprecated `rate_limits[].by` | `rate_limits[].shared` | For one release, a limit can still use `by: tenant` for `shared: false` or `by: admission` for `shared: true`. |
 | `rate_limits[].tenants`, overriding only amounts the limit states | `rate_limits[].tenants` | Named tenants may override any of the six amounts. |
-| `scheduler.mode` | Removed | A scheduler that is written holds requests. |
-| No key: the status of a refusal is fixed | `refusal`, with `status` and `headers`, in a rate limit, in the scheduler and in `has-capacity` | New. |
 | `candidate.in_flight` in `single` and `prefill` alone (`request.prompt_tokens` and `request.max_output_tokens` are read) | `candidate.in_flight` in `decode` too, `request.prompt_tokens` and `request.max_output_tokens` | New names of a metric. |
 | Under a scheduler, each listed non-`encode` role's load limits name a `sent.` name, or `candidate.in_flight` on `single` or `prefill` | Each role's limits name at least one `sent.` name or `candidate.in_flight` | An admission of caps on `candidate.in_flight` alone stands. Every multiplier is above 0. |
 | `scheduler`, optional with load limits (written where requests wait) | `scheduler`, written only where requests wait | Load limits already stand with no scheduler on main. |
-| No key | `queues[].preemptible` | New: how far an eviction reaches into a queue's requests. An evicted request is put back in its queue. `never` where it is not written: main's reach is `before_first_byte`. |
+| `queues[].preemptible`, `never` by default; only an embedded host puts an evicted request back | `queues[].preemptible` | The gateway also puts a request evicted before its first byte back in its queue, and under `always` ends a started stream with an error. |
 | `tenants` | `tenants` | A tenant that a binding, a canary or a rate limit names is listed there. |
 | `bindings[].match.phase` | Removed | A single request passes over a binding of `pd-pair` or `epd`. A spec writes those bindings first. |
 | `bindings[].match.labels` | `bindings[].labels` | Moved out of `match`: labels choose workers, not requests. |

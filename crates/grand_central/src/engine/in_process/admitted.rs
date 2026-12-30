@@ -2,6 +2,7 @@
 //! limits and judged against its load limits, once, at its call's first decision.
 
 use std::{
+    cell::Cell,
     num::NonZeroU32,
     sync::{
         atomic::Ordering::{Acquire, Relaxed, Release},
@@ -22,7 +23,7 @@ use super::{
     pair::{self, PairLists},
     request::PlaceRequest,
     short_eq::eq as str_eq,
-    tickets::{Rooms, TRUED_UP},
+    tickets::{Rooms, TurnCharge, TRUED_UP},
     Asker, InProcess, Loaded, PoolMembers,
 };
 use crate::{
@@ -213,6 +214,22 @@ impl<'d> Loaded<'_, 'd> {
         })
     }
 
+    /// Whether a verdict refuses any worker of the list's room. A list's first ask enters its
+    /// workers and judges them.
+    #[inline(never)]
+    pub(super) fn refuses_one(
+        self,
+        facts: &RequestFacts<'_>,
+        members: &PoolMembers,
+        loads: Option<&Arc<LoadSnapshot>>,
+        now: Instant,
+    ) -> bool {
+        members.admits_ahead(&self.document.spec, facts.model, facts.phase)
+            && self
+                .worker_limits(facts, (&[members], None), loads, now)
+                .is_some_and(|(_, limits)| limits.refuses_one())
+    }
+
     fn worker_limits<'m>(
         self,
         facts: &RequestFacts<'_>,
@@ -279,7 +296,7 @@ impl<'d> Loaded<'_, 'd> {
             }
         }
         if uncached {
-            return self.staff_pools_first((place, now), (pools, encoders), loads);
+            return self.staff_pools_first((place, now), (pools, encoders), (None, loads));
         }
         found
     }
@@ -290,7 +307,10 @@ impl<'d> Loaded<'_, 'd> {
         self,
         (place, now): ((&str, Phase), Instant),
         (pools, encoders): Pools<'m, '_>,
-        loads: Option<&Arc<LoadSnapshot>>,
+        (mut ahead, loads): (
+            Option<&mut admission::DeferredDrops>,
+            Option<&Arc<LoadSnapshot>>,
+        ),
     ) -> Option<(&'m Arc<LoadLimits>, bool)> {
         let spec = &self.document.spec;
         let engine = spec.engine();
@@ -338,6 +358,14 @@ impl<'d> Loaded<'_, 'd> {
             joins[pool] = Some((pool, (&m.workers, Some(m.live()), r.ids(), cut, labels)));
         }
         if joins.iter().any(Option::is_some) {
+            // A pair of which one side counts nobody finds no worker, and gives no room on the other.
+            let mut sides = joins.iter().take(LoadLimits::ENCODERS).flatten();
+            let empty = |(_, (list, .., cut, _)): &admission::PoolJoin<'_>| {
+                cut.map_or(list.is_empty(), <[_]>::is_empty)
+            };
+            if ahead.is_some() && sides.any(empty) {
+                return None;
+            }
             let load_limits = admitted.load_limits(admission, place.0)?;
             let mut wake = StaffWake(self, now, admission::DeferredDrops::default());
             let check = |p: usize| batch[p].load_limits[p].get().is_none();
@@ -348,6 +376,11 @@ impl<'d> Loaded<'_, 'd> {
                 }
                 let _ = batch[p].load_limits[p].set((place.0.into(), word));
             };
+            let judged = admitted.joined_ahead(&load_limits, &joins, (ahead.as_deref_mut(), loads));
+            (0..n).filter(|p| judged & (1 << p) != 0).for_each(commit);
+            if ahead.is_some() {
+                return None;
+            }
             admitted.staffed_into_pools(
                 &load_limits,
                 &joins,
@@ -426,7 +459,7 @@ pub(super) fn pair_keeping<'m>(
 
 /// The hold takes the ticket after this step reads it, so a request that hands its ticket back
 /// ahead of its turn may be charged twice; two requests handing one turned ticket back at once
-/// both pass uncharged.
+/// both pass uncharged, and behind a push the end of each gives back what the one charge left.
 #[cold]
 #[inline(never)]
 pub(super) fn charge(
@@ -439,7 +472,7 @@ pub(super) fn charge(
     now: Instant,
 ) -> Option<Decision> {
     let told = |amount| would_refuse(requested(late), asker, amount);
-    charge_telling(own, facts, body_tokens, pools, late, asker, now, told)
+    charge_telling(own, facts, body_tokens, pools, late, None, asker, now, told)
 }
 
 #[cold]
@@ -457,6 +490,7 @@ pub(super) fn charge_unmade(
         request.body_tokens,
         FIRST,
         None,
+        Some(request),
         None,
         now,
         told,
@@ -466,6 +500,49 @@ pub(super) fn charge_unmade(
 #[inline(always)]
 fn requested<'m, 'a>(late: Option<&'m Made<'_, 'a>>) -> Option<&'m PlaceRequest<'a>> {
     late.map(|made| made.request)
+}
+
+#[inline(always)]
+fn already_paid(request: Option<&PlaceRequest<'_>>, admitted: &Admitted, at: u32) -> bool {
+    let Some(cell) = request.and_then(|req| req.paid_admission) else {
+        return false;
+    };
+    std::hint::cold_path();
+    already_paid_cell(cell, admitted, at)
+}
+
+#[cold]
+#[inline(never)]
+fn already_paid_cell(cell: &Cell<Option<Arc<str>>>, admitted: &Admitted, at: u32) -> bool {
+    let Some(named) = admitted.limited_name_of(at) else {
+        return false;
+    };
+    let paid = cell.take();
+    let matched = paid.as_deref().is_some_and(|paid| str_eq(paid, named));
+    cell.set(paid);
+    matched
+}
+
+#[inline(always)]
+fn record_paid(request: Option<&PlaceRequest<'_>>, own: Loaded<'_, '_>, at: u32) {
+    if let Some(cell) = request.and_then(|req| req.paid_admission) {
+        std::hint::cold_path();
+        record_paid_cell(cell, own, at);
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn record_paid_cell(cell: &Cell<Option<Arc<str>>>, own: Loaded<'_, '_>, at: u32) {
+    if let Some(named) = own
+        .document
+        .spec
+        .engine()
+        .admitted()
+        .and_then(|admitted| admitted.limited_name_of(at))
+    {
+        cell.set(Some(Arc::clone(named)));
+    }
 }
 
 #[cold]
@@ -489,6 +566,7 @@ fn charge_telling(
     body_tokens: u32,
     pools: u8,
     late: Option<&Made<'_, '_>>,
+    unmade: Option<&PlaceRequest<'_>>,
     asker: Option<&Asker>,
     now: Instant,
     told: impl Fn(LimitAmount),
@@ -500,23 +578,27 @@ fn charge_telling(
     let admitted = engine.admitted()?;
     let at = engine.binding_position_of(facts, facts.phase)?;
     let (list, enforces, named) = admitted.limited_of(at)?;
-    let (tickets, model) = (&own.tickets, facts.model);
+    let request = unmade.or_else(|| requested(late));
     let charged = match asker {
-        Some(asker) => asker
-            .ticket
-            .is_some_and(|id| tickets.own_for(id, asker.gateway, named, model, pools)),
-        None => {
-            let carried = late.and_then(Made::ticket);
-            carried.is_some_and(|ticket| tickets.turned_for(ticket.id, model, pools))
-        }
+        Some(asker) => asker.ticket.is_some_and(|id| {
+            let tickets = &own.tickets;
+            tickets.own_for(id, asker.gateway, named, facts.model, pools)
+        }),
+        None => late
+            .and_then(|made| turned_ticket(own, made, (admitted, at), facts, pools))
+            .is_some(),
     };
-    if charged {
+    // Asked second: a paid request's ticket must be read too, for what it was charged.
+    if charged || already_paid(request, admitted, at) {
         return None;
     }
     let (tenant, now_micros) = (facts.tenant.hash, own.clock.micros(now));
     hold::would_refuse_begins(asker);
-    let no_room = limits::judge(list, enforces, tenant, body_tokens, now_micros, told)?;
-    Some(limited_at(own, facts, no_room, late, asker, at))
+    if let Some(no_room) = limits::judge(list, enforces, tenant, body_tokens, now_micros, told) {
+        return Some(limited_at(own, facts, no_room, late, asker, at));
+    }
+    record_paid(request, own, at);
+    None
 }
 
 #[inline(never)]
@@ -533,19 +615,43 @@ pub(super) fn charge_keeping(
     asker: Option<&Asker>,
     now: Instant,
 ) -> Result<Charged, Decision> {
-    let engine = own.document.spec.engine();
-    let listed = engine.admitted().and_then(|admitted| {
-        let at = engine.binding_position_of(facts, facts.phase)?;
-        let (list, enforces, place) = admitted.kept_of(at)?;
-        Some((admitted, at, list, enforces, place))
-    });
-    let Some(listed) = listed else {
+    let Some(listed) = listed_of(own, facts) else {
         return Ok(Charged::NONE);
     };
     charge_at(own, listed, facts, body_tokens, pools, late, asker, now)
 }
 
+/// [`charge_keeping`] for a host that sizes its body here, and only where a limit counts tokens.
+#[expect(
+    clippy::result_large_err,
+    reason = "matched where it is returned: the refusal is the request's decision, and a boxed one would allocate at each refused request"
+)]
+pub(super) fn charge_sizing(
+    own: Loaded<'_, '_>,
+    facts: &RequestFacts<'_>,
+    size: impl FnOnce() -> u32,
+    made: &Made<'_, '_>,
+) -> Result<Charged, Decision> {
+    let Some(listed) = listed_of(own, facts) else {
+        return Ok(Charged::NONE);
+    };
+    let (.., counted) = listed;
+    let tokens = if counted.is_some() { size() } else { 0 };
+    let now = Instant::now();
+    charge_at(own, listed, facts, tokens, FIRST, Some(made), None, now)
+}
+
 type Listed<'d> = (&'d Arc<Admitted>, u32, &'d [Limit], bool, Option<usize>);
+
+/// The rate limits of the binding that takes the request, and the place that counts tokens.
+#[inline(always)]
+fn listed_of<'d>(own: Loaded<'_, 'd>, facts: &RequestFacts<'_>) -> Option<Listed<'d>> {
+    let engine = own.document.spec.engine();
+    let admitted = engine.admitted()?;
+    let at = engine.binding_position_of(facts, facts.phase)?;
+    let (list, enforces, place) = admitted.kept_of(at)?;
+    Some((admitted, at, list, enforces, place))
+}
 
 #[inline(always)]
 #[expect(
@@ -583,44 +689,87 @@ fn charge_at(
         Some(asker) => asker.ticket.and_then(|id| {
             let (.., named) = admitted.limited_of(at)?;
             let (tickets, model) = (&own.tickets, facts.model);
-            let (under, filed_under) = tickets.own_under(id, asker.gateway, named, model, pools)?;
+            let (under, filed_under, first) =
+                tickets.own_under(id, asker.gateway, named, model, pools)?;
             // No refund under a later term: a copy may have replaced the counters that charged it.
-            Some((under, filed_under == asker.minted_under))
+            Some((under, filed_under == asker.minted_under, first))
         }),
-        None => {
-            let carried = late.and_then(Made::ticket);
-            let under =
-                carried.and_then(|ticket| own.tickets.turned_under(ticket.id, facts.model, pools));
-            under.map(|under| (under, true))
-        }
+        None => late.and_then(|made| {
+            let (under, _, charged_here, first) =
+                turned_ticket(own, made, (admitted, at), facts, pools)?;
+            Some((under, charged_here, first))
+        }),
     };
-    if let Some((under, this_term)) = issued {
-        let again = |gives| again(gives && this_term);
-        return Ok(turned(under, Rooms::number(own.document), again));
+    if let Some(issued) = issued {
+        let word = |place| turned(own, issued, list, place, (tenant, body_tokens));
+        return Ok(place.map_or(Charged::NONE, word));
+    }
+    let request = requested(late);
+    if already_paid(request, admitted, at) {
+        if let Some(made) = late {
+            made.mark_uncharged();
+        }
+        return Ok(again(false));
     }
     let now_micros = own.clock.micros(now);
     hold::would_refuse_begins(asker);
-    let told = |amount| would_refuse(requested(late), asker, amount);
+    let told = |amount| would_refuse(request, asker, amount);
     let no_room = match place {
         Some(place) => match limits::judge_marking(list, tenant, body_tokens, now_micros, told) {
-            Ok(charged) => return Ok(Charged::first(list, place, charged, tenant, body_tokens)),
+            Ok(charged) => {
+                record_paid(request, own, at);
+                return Ok(Charged::first(list, place, charged, tenant, body_tokens));
+            }
             Err(no_room) => no_room,
         },
         None => match limits::judge(list, enforces, tenant, body_tokens, now_micros, told) {
-            None => return Ok(Charged::NONE),
+            None => {
+                record_paid(request, own, at);
+                return Ok(Charged::NONE);
+            }
             Some(no_room) => no_room,
         },
     };
     Err(limited_at(own, facts, no_room, late, asker, at))
 }
 
+#[inline(always)]
+fn turned_ticket(
+    own: Loaded<'_, '_>,
+    made: &Made<'_, '_>,
+    (admitted, at): (&Admitted, u32),
+    facts: &RequestFacts<'_>,
+    pools: u8,
+) -> Option<TurnCharge> {
+    // Most requests state no ticket: read nothing else ahead of it.
+    let (ticket, named) = (made.ticket()?, admitted.limited_of(at)?.2);
+    let tickets = &own.tickets;
+    let charge = tickets.turned_charged(ticket.id, named, facts.model, pools);
+    made.turned.set(charge);
+    if matches!(charge, Some((_, _, false, _))) {
+        made.mark_uncharged();
+    }
+    charge
+}
+
 /// A ticket that states [`TRUED_UP`] is a put-back whose charge a good end trued up first; its turn
-/// takes no word, so the request is charged what the trued-up run used.
-fn turned(under: u64, in_force: u64, again: impl FnOnce(bool) -> Charged) -> Charged {
+/// takes no word, so the request is charged what the trued-up run used. Behind a push, `first` says
+/// which limits charged the ticket; a ticket without it is given nothing back.
+fn turned(
+    own: Loaded<'_, '_>,
+    (under, charged_here, first): (u64, bool, Charged),
+    list: &[Limit],
+    place: usize,
+    (tenant, tokens): (u64, u32),
+) -> Charged {
     if under == TRUED_UP {
         return Charged::NONE;
     }
-    again(under == in_force)
+    let same = under == Rooms::number(own.document);
+    if !same && charged_here && first.any() {
+        return Charged::turned(list, place, (under, first), (tenant, tokens));
+    }
+    Charged::again(list, place, tenant, tokens, same && charged_here)
 }
 
 pub(super) enum Looked<'d> {
@@ -658,33 +807,37 @@ pub(super) fn charge_looking<'d>(
     late: Option<&Made<'_, '_>>,
     now: Instant,
 ) -> Result<Looked<'d>, Decision> {
-    let engine = own.document.spec.engine();
-    let listed = engine.admitted().and_then(|admitted| {
-        let at = engine.binding_position_of(facts, facts.phase)?;
-        let (list, enforces, place) = admitted.kept_of(at)?;
-        Some((admitted, at, list, enforces, place))
-    });
-    let Some(listed) = listed else {
+    let Some(listed) = listed_of(own, facts) else {
         return Ok(Looked::Kept(Charged::NONE));
     };
     let (admitted, at, list, enforces, place) = listed;
     let estimated = place.filter(|&place| admitted.estimates_at(place));
+    let engine = own.document.spec.engine();
     let reads = || engine.profile_reads_affinity(facts.model, facts.phase);
     let first = || facts.attempt == 0 && first_ask(late);
     let sized = estimated.filter(|_| body_tokens != 0);
     let tenant = facts.tenant.hash;
     // The part is read ahead of the profile's word: a spec pushed since may have turned the
     // profile, and the part still stands in the cached budget.
-    let turn = sized.zip(late.and_then(Made::ticket)).filter(|_| first());
-    let turn = turn.and_then(|(place, ticket)| {
-        let (under, cached) = own.tickets.turned_charged(ticket.id, facts.model, pools)?;
-        let again = |gives| Charged::again(list, place, tenant, body_tokens, gives);
-        Some(turned(under, Rooms::number(own.document), again).holding(cached))
+    let turn = sized.zip(late).filter(|_| first());
+    let turn = turn.and_then(|(place, made)| {
+        let (under, cached, charged_here, first) =
+            turned_ticket(own, made, (admitted, at), facts, pools)?;
+        let issued = (under, charged_here, first);
+        let word = turned(own, issued, list, place, (tenant, body_tokens));
+        // No estimate stands beside a kept first charge.
+        Some(if cached == 0 {
+            word
+        } else {
+            word.holding(cached)
+        })
     });
     if let Some(word) = turn {
         return Ok(Looked::Kept(word));
     }
-    let Some(place) = sized.filter(|_| reads() && first()) else {
+    let Some(place) =
+        sized.filter(|_| reads() && first() && !already_paid(requested(late), admitted, at))
+    else {
         let word = charge_at(own, listed, facts, body_tokens, pools, late, None, now);
         return word.map(Looked::Kept);
     };
@@ -718,9 +871,11 @@ pub(super) fn charge_owed(
     cached: u32,
 ) -> Result<Charged, Decision> {
     let held = Held::of(owed.body_tokens, cached);
-    let told = |amount| would_refuse(requested(late), None, amount);
+    let request = requested(late);
+    let told = |amount| would_refuse(request, None, amount);
     match limits::judge_estimated(owed.list, owed.tenant, held, owed.now_micros, told) {
         Ok(charged) => {
+            record_paid(request, own, owed.at);
             let (list, tokens) = (owed.list, owed.body_tokens);
             let word = Charged::first(list, owed.place, charged, owed.tenant, tokens);
             Ok(word.holding(held.cached()))
@@ -935,7 +1090,8 @@ impl InProcess {
     }
 
     /// It takes the lock the load limits are restated under: `each` must not ask the engine a
-    /// decision.
+    /// decision. Between two lists of a `single`, `prefill` or `decode` pool, a load limit that
+    /// counts no worker is left out.
     pub fn admission_load_limits(&self, each: impl FnMut(AdmissionLoadLimitUse<'_>)) {
         if let Some(admitted) = self.in_force().spec.engine().admitted() {
             admitted.uses(each);
@@ -952,12 +1108,48 @@ impl InProcess {
         }
     }
 
+    /// Joins the lists that the host hands for each phase that `document` places, for the caller's
+    /// pass. Hold them and the workers they replace past it: a list replaced meanwhile stands there.
+    pub(super) fn join_lists(
+        &self,
+        document: &InForce,
+        now: Instant,
+    ) -> (impl Sized, admission::DeferredDrops) {
+        let (mut held, mut drops) = (Vec::new(), admission::DeferredDrops::default());
+        let engine = document.spec.engine();
+        let Some((lists, admitted)) = self.lists.get().zip(engine.admitted()) else {
+            return (held, drops);
+        };
+        let (own, newest) = (self.under(document), self.loads.newest());
+        let loads = newest.as_deref().map(|kept| &kept.1);
+        for model in admitted.models() {
+            let mut join = |phase, lent: &[LentList<'_>]| {
+                // A `single` plan answers for a pair's phases too, and places no pair.
+                if !engine.plan_places(&model, phase) {
+                    return;
+                }
+                let _joined = self.held(|| {
+                    let pools: Vec<_> = lent.iter().map(|lent| own.members_of(*lent)).collect();
+                    let stand = pools.iter().map(|of| (&of.workers, of.live()));
+                    held.extend(stand.map(|(list, live)| (Arc::clone(list), Arc::clone(live))));
+                    let place = ((&*model, phase), now);
+                    own.staff_pools_first(place, (&pools, None), (Some(&mut drops), loads));
+                });
+            };
+            let _asked = self.held(|| lists.pools_of(&model, &mut join));
+        }
+        (held, drops)
+    }
+
     pub(super) fn admitted_swept(&self, now: Instant) -> admission::DeferredDrops {
         let document = self.in_force();
         self.follow_hosts(&document, now);
         if let Some(admitted) = document.spec.engine().admitted() {
-            let (deferred, faults) = admitted.swept(&self.clock, now);
+            let (_lists, mut joined) = self.join_lists(&document, now);
+            let (mut deferred, faults) = admitted.swept(&self.clock, now);
+            deferred.workers.append(&mut joined.workers);
             self.note_upkeep(faults);
+            admitted.limits_swept(&self.clock, now);
             return deferred;
         }
         admission::DeferredDrops::default()

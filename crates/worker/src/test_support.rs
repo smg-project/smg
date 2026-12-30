@@ -176,15 +176,25 @@ fn close_listener(listener: std::net::TcpListener) {
     let addr = listener.local_addr().expect("the listener's address");
     drop(listener);
     let error = (0..10_000)
-        .find_map(|_| match std::net::TcpStream::connect(addr) {
-            Ok(_) => {
+        .find_map(|_| {
+            let error = final_error(std::net::TcpStream::connect(addr));
+            if error.is_none() {
                 std::thread::sleep(Duration::from_millis(1));
-                None
             }
-            Err(error) => Some(error),
+            error
         })
         .expect("the copy closes within ten seconds");
     assert_eq!(error.kind(), ErrorKind::ConnectionRefused, "{error}");
+}
+
+/// `None` while a copy answers the dial or closes around it, which Linux reports as either kind.
+fn final_error<T>(dialed: std::io::Result<T>) -> Option<std::io::Error> {
+    dialed.err().filter(|error| {
+        !matches!(
+            error.kind(),
+            ErrorKind::ConnectionReset | ErrorKind::BrokenPipe
+        )
+    })
 }
 
 pub fn gone(url: &str) -> Weak<dyn Worker> {
@@ -239,7 +249,7 @@ mod tests {
 
     use tokio::net::TcpSocket;
 
-    use super::{close_listener, RefusedAddress};
+    use super::{close_listener, final_error, RefusedAddress};
 
     #[tokio::test]
     async fn the_address_refuses_connections_and_keeps_its_port() {
@@ -296,6 +306,11 @@ mod tests {
     fn closing_a_listener_waits_out_a_copy_of_it() {
         let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("a listener");
         let addr = listener.local_addr().expect("the listener's address");
+        // Keeps a bind to port zero or without `SO_REUSEADDR` from taking the port.
+        let _held = (
+            std::net::TcpStream::connect(addr).expect("the listener answers"),
+            listener.accept().expect("the listener accepts"),
+        );
         let copy = listener.try_clone().expect("a copy of the listener");
         let child = std::thread::spawn(move || copy.accept().map(drop));
         close_listener(listener);
@@ -305,6 +320,18 @@ mod tests {
             .join()
             .expect("the copy's thread")
             .expect("the copy answers one dial and closes");
+    }
+
+    #[test]
+    fn a_copy_that_answers_or_resets_a_dial_does_not_end_the_dials() {
+        assert!(final_error(Ok(())).is_none());
+        for kind in [ErrorKind::ConnectionReset, ErrorKind::BrokenPipe] {
+            assert!(final_error::<()>(Err(kind.into())).is_none(), "{kind}");
+        }
+        for kind in [ErrorKind::ConnectionRefused, ErrorKind::PermissionDenied] {
+            let error = final_error::<()>(Err(kind.into())).expect("no copy gives this error");
+            assert_eq!(error.kind(), kind);
+        }
     }
 
     #[test]

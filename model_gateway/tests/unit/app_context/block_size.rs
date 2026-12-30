@@ -177,9 +177,7 @@ async fn a_remote_gateway_hashes_with_welcome_hashing() {
         controller.kv_tables(),
     );
     let (stop, stopped) = oneshot::channel::<()>();
-    let served = controller.serve(async {
-        let _ = stopped.await;
-    });
+    let served = controller.serve(controller_shutdown(stopped));
 
     let gateway = async {
         assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
@@ -245,9 +243,7 @@ async fn an_explicit_view_block_size_wins_over_welcome_hashing() {
         controller.kv_tables(),
     );
     let (stop, stopped) = oneshot::channel::<()>();
-    let served = controller.serve(async {
-        let _ = stopped.await;
-    });
+    let served = controller.serve(controller_shutdown(stopped));
 
     let gateway = async {
         assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
@@ -314,9 +310,7 @@ async fn a_remote_gateway_switches_to_block_sizes_pushed_after_welcome() {
         controller.kv_tables(),
     );
     let (stop, stopped) = oneshot::channel::<()>();
-    let served = controller.serve(async {
-        let _ = stopped.await;
-    });
+    let served = controller.serve(controller_shutdown(stopped));
 
     let gateway = async {
         assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));

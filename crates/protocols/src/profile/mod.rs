@@ -57,7 +57,7 @@ enum ThinkingBeforeProjection {
     Null,
 }
 
-/// Values a profile changed before a worker card could resolve the model.
+/// Values a profile changed or resolved before dispatch.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ChatProfileRewrites {
     flash_sampling: Option<(Option<f32>, Option<f32>, Option<i32>)>,
@@ -65,6 +65,7 @@ pub struct ChatProfileRewrites {
     thinking_effort: Option<EffortAlias>,
     adaptive: bool,
     projected_thinking: Option<ThinkingBeforeProjection>,
+    tool_references: Option<bool>,
 }
 
 impl ChatProfileRewrites {
@@ -177,7 +178,7 @@ fn map_chat_efforts(req: &mut ChatCompletionRequest, level: fn(&str) -> Option<&
 /// served name has to select the profile its vendor-named alias does, or a
 /// request that entered under the vendor name loses the profile half-way; and
 /// a profile's reading of a version from the model name (Kimi K3, the Z.ai
-/// GLM-5.3 series) goes through the same record ([`served_under`]), so a
+/// GLM-5.3 and GLM-5.4 series) goes through the same record ([`served_under`]), so a
 /// request under an opaque alias of a versioned model is read as that model.
 enum Registered {
     /// A configured alias: the served model id it resolves to, that model's
@@ -261,27 +262,51 @@ fn served_under(model: &str, names: impl Fn(&str) -> bool) -> bool {
     served_under_in(&REGISTRY, model, names)
 }
 
+fn with_contract_names<R>(
+    entries: &OnceLock<RwLock<HashMap<String, Registered>>>,
+    model: &str,
+    single: impl FnOnce(&str) -> R,
+    all_vendor: impl FnOnce(&[Arc<str>]) -> R,
+) -> R {
+    let Some(lock) = entries.get() else {
+        return single(model);
+    };
+    let registry = lock.read().unwrap_or_else(|e| e.into_inner());
+    match registry.get(model) {
+        None
+        | Some(Registered::Alias {
+            own_contract: true, ..
+        }) => single(model),
+        Some(Registered::Alias { served, .. }) => match registry.get(served.as_ref()) {
+            Some(Registered::Contract { vendor_names, .. }) => all_vendor(vendor_names),
+            _ => single(served),
+        },
+        Some(Registered::Contract { vendor_names, .. }) => all_vendor(vendor_names),
+    }
+}
+
+/// Evaluate `N` name predicates against the names that carry `model`'s contract under one
+/// registry read lock.
+fn served_under_each<const N: usize>(model: &str, predicates: [fn(&str) -> bool; N]) -> [bool; N] {
+    with_contract_names(
+        &REGISTRY,
+        model,
+        |name| predicates.map(|p| p(name)),
+        |vendor_names| predicates.map(|p| vendor_names.iter().all(|name| p(name))),
+    )
+}
+
 fn served_under_in(
     entries: &OnceLock<RwLock<HashMap<String, Registered>>>,
     model: &str,
     names: impl Fn(&str) -> bool,
 ) -> bool {
-    let Some(lock) = entries.get() else {
-        return names(model);
-    };
-    let registry = lock.read().unwrap_or_else(|e| e.into_inner());
-    let agree = |vendor_names: &[Arc<str>]| vendor_names.iter().all(|name| names(name));
-    match registry.get(model) {
-        None
-        | Some(Registered::Alias {
-            own_contract: true, ..
-        }) => names(model),
-        Some(Registered::Alias { served, .. }) => match registry.get(served.as_ref()) {
-            Some(Registered::Contract { vendor_names, .. }) => agree(vendor_names),
-            _ => names(served),
-        },
-        Some(Registered::Contract { vendor_names, .. }) => agree(vendor_names),
-    }
+    with_contract_names(
+        entries,
+        model,
+        |name| names(name),
+        |vendor_names| vendor_names.iter().all(|name| names(name)),
+    )
 }
 
 /// The live model's own registered names, never its outbound alias. They can decide a
@@ -421,24 +446,61 @@ impl ProviderProfile {
         }
     }
 
-    /// Map a Responses `reasoning.effort` for a converted Chat prompt under this profile.
+    /// Map a Responses `reasoning.effort` for a converted Chat prompt under this profile. A value
+    /// that [`Self::validate_responses_reasoning_effort`] refuses comes back as sent.
     pub fn responses_reasoning_effort<'a>(
         self,
         requested: &str,
         canonical: Option<&str>,
         effort: &'a str,
     ) -> &'a str {
-        if self == Self::Zai && self.is_resolved_series(requested, canonical, zai::is_glm53_name) {
-            return zai::glm53_level(effort).unwrap_or(effort);
+        self.validate_responses_reasoning_effort(requested, canonical, effort)
+            .unwrap_or(effort)
+    }
+
+    /// The level a converted Chat prompt takes for a Responses `reasoning.effort`, or its refusal.
+    ///
+    /// GLM-5.3 and GLM-5.4 cannot switch thinking off and refuse `none`, as Chat does.
+    pub fn validate_responses_reasoning_effort<'a>(
+        self,
+        requested: &str,
+        canonical: Option<&str>,
+        effort: &'a str,
+    ) -> Result<&'a str, validator::ValidationError> {
+        self.prompt_effort("reasoning.effort", requested, canonical, effort)
+    }
+
+    /// The level a prompt takes for a Messages `output_config.effort`, or its refusal, by the rule
+    /// of [`Self::validate_responses_reasoning_effort`].
+    pub fn validate_messages_effort<'a>(
+        self,
+        requested: &str,
+        canonical: Option<&str>,
+        effort: &'a str,
+    ) -> Result<&'a str, validator::ValidationError> {
+        self.prompt_effort("output_config.effort", requested, canonical, effort)
+    }
+
+    fn prompt_effort<'a>(
+        self,
+        field: &str,
+        requested: &str,
+        canonical: Option<&str>,
+        effort: &'a str,
+    ) -> Result<&'a str, validator::ValidationError> {
+        if self == Self::Zai
+            && self.is_resolved_series(requested, canonical, zai::is_forced_thinking_name)
+        {
+            return zai::glm53_level(effort).ok_or_else(|| zai::invalid_prompt_effort(field));
         }
-        effort
+        Ok(effort)
     }
 
     /// Recheck `tool_choice`. Live aliases recover original thinking inputs and non-Flash
     /// sampling. DeepSeek projects thinking; Kimi and MiniMax default to streaming usage.
     /// K3 checks sampling, `n`, thinking and strict tools. GLM checks thinking and fills
-    /// documented defaults; GLM-5.3 maps efforts and Flash applies `do_sample` and zero
-    /// `top_p` overrides. Stripped message extensions cannot be recovered.
+    /// defaults; GLM-5.3/5.4 map efforts and Flash/GLM-5.4 apply `do_sample`, zero `top_p`,
+    /// and tool-reference rules. Stripped message extensions cannot be recovered.
     pub fn prepare_resolved_chat(
         self,
         req: &mut ChatCompletionRequest,
@@ -448,8 +510,8 @@ impl ProviderProfile {
         if let Some(tool_choice) = &req.tool_choice {
             crate::chat::validate_tool_choice(req, self, tool_choice)?;
         }
-        let flash = self == Self::Zai
-            && self.is_resolved_series(requested, canonical, zai::is_glm53_flash_name);
+        let flash =
+            self == Self::Zai && self.is_resolved_series(requested, canonical, zai::is_flash_name);
         let k3 =
             self == Self::Kimi && self.is_resolved_series(requested, canonical, kimi::is_k3_name);
         let routed = canonical.is_some();
@@ -471,10 +533,10 @@ impl ProviderProfile {
             }
             Self::Minimax if routed => validate_minimax_chat(req),
             Self::Zai => {
-                let glm53 =
-                    flash || self.is_resolved_series(requested, canonical, zai::is_glm53_name);
+                let forced_thinking = flash
+                    || self.is_resolved_series(requested, canonical, zai::is_forced_thinking_name);
                 if (req.temperature.is_none() || req.top_p.is_none())
-                    && (glm53
+                    && (forced_thinking
                         || self.is_resolved_series(
                             requested,
                             canonical,
@@ -487,13 +549,15 @@ impl ProviderProfile {
                     zai::apply_flash_sampling(req);
                     zai::validate_flash_sampling(req)?;
                 }
-                zai::validate_thinking(req, glm53)?;
+                zai::validate_thinking(req, forced_thinking)?;
                 if routed {
                     zai::validate_tools_and_content(req)?;
                 }
-                if glm53 {
+                if forced_thinking {
                     zai::map_glm53_efforts(req);
                 }
+                zai::project_clear_thinking(req);
+                req.profile_rewrites.get_or_insert_default().tool_references = Some(flash);
                 Ok(())
             }
             Self::Kimi if k3 => {
@@ -551,11 +615,22 @@ impl ProviderProfile {
         contract.unwrap_or_else(|| Self::from_model_segments(model))
     }
 
-    /// Whether a model id selects the GLM-5.3-Flash Chat Completions
-    /// tool-reference syntax. Opaque model names can inherit the Flash contract
+    /// Whether a model id selects the GLM-5.3-Flash or GLM-5.4 Chat Completions
+    /// tool-reference syntax. Opaque model names can inherit the contract
     /// through the registered aliases.
     pub fn supports_chat_tool_references(self, model: &str) -> bool {
-        self == Self::Zai && zai::is_glm53_flash(model)
+        self == Self::Zai && zai::uses_flash_contract(model)
+    }
+
+    /// Whether a chat request allows Flash or GLM-5.4 tool references, honoring the
+    /// resolved decision from [`Self::prepare_resolved_chat`] before falling back to `req.model`.
+    pub fn supports_chat_tool_references_for(self, req: &ChatCompletionRequest) -> bool {
+        if self != Self::Zai {
+            return false;
+        }
+        req.profile_rewrites
+            .and_then(|rewrites| rewrites.tool_references)
+            .unwrap_or_else(|| self.supports_chat_tool_references(&req.model))
     }
 
     /// MiniMax-M3.1-Flash permits small text deltas at the start of a chat stream.
@@ -1680,6 +1755,227 @@ mod tests {
                 .expect_err("original input is invalid for the resolved series");
             assert_eq!(err.code, code);
         }
+    }
+
+    #[test]
+    fn prepare_resolved_chat_enforces_glm54_rules_under_live_aliases() {
+        use serde_json::json;
+        const ALIAS: &str = "opaque-live-alias";
+        const LOOP_CHECKPOINT: &str = "opaque-live-glm-loop-checkpoint";
+        const SHADOWED_PROD: &str = "shadowed-glm54-ref/prod";
+        ProviderProfile::register_model_aliases([
+            ("glm_loop-live-vendor-alias", LOOP_CHECKPOINT),
+            (SHADOWED_PROD, "shadowed-glm54-ref/glm-5.4"),
+        ]);
+        let zai = ProviderProfile::Zai;
+        let chat = |model: &str, mut fields: serde_json::Value| -> ChatCompletionRequest {
+            fields["model"] = json!(model);
+            fields["messages"] = json!([{"role": "user", "content": "hi"}]);
+            serde_json::from_value(fields).expect("chat request")
+        };
+
+        for target in [
+            "zai-org/GLM-5.4",
+            "zai-org/GLM-5.4-FP8",
+            "org/GLM_LOOP",
+            LOOP_CHECKPOINT,
+        ] {
+            assert_eq!(
+                ProviderProfile::for_resolved_model(ALIAS, Some(target)),
+                zai,
+                "{target}"
+            );
+
+            let ok_cases = [
+                (json!({}), (Some(1.0), Some(0.95), None)),
+                (
+                    json!({"do_sample": false, "temperature": 0.7, "top_p": 0.8}),
+                    (Some(0.0), Some(1.0), Some(1)),
+                ),
+            ];
+            for (fields, expected) in ok_cases {
+                let mut req = chat(ALIAS, fields);
+                zai.prepare_resolved_chat(&mut req, ALIAS, Some(target))
+                    .expect("valid GLM-5.4");
+                assert_eq!(
+                    (req.temperature, req.top_p, req.top_k),
+                    expected,
+                    "{target}"
+                );
+                assert!(zai.supports_chat_tool_references_for(&req), "{target}");
+            }
+
+            for (effort, mapped) in [
+                ("minimal", "low"),
+                ("medium", "high"),
+                ("xhigh", "max"),
+                ("low", "low"),
+                ("high", "high"),
+                ("max", "max"),
+            ] {
+                let mut req = chat(
+                    ALIAS,
+                    json!({
+                        "reasoning_effort": effort,
+                        "thinking": {"type": "enabled", "effort": effort}
+                    }),
+                );
+                zai.prepare_resolved_chat(&mut req, ALIAS, Some(target))
+                    .expect("valid GLM-5.4 effort");
+                assert_eq!(req.reasoning_effort.as_deref(), Some(mapped), "{target}");
+                assert_eq!(
+                    req.thinking.as_ref().and_then(|t| t.effort.as_deref()),
+                    Some(mapped),
+                    "{target}"
+                );
+                assert_eq!(
+                    zai.responses_reasoning_effort(target, None, effort),
+                    mapped,
+                    "{target}"
+                );
+                assert_eq!(
+                    zai.responses_reasoning_effort(ALIAS, Some(target), effort),
+                    mapped,
+                    "resolved {target}"
+                );
+                assert_eq!(
+                    zai.validate_responses_reasoning_effort(target, None, effort)
+                        .ok(),
+                    Some(mapped),
+                    "{target} {effort}"
+                );
+                assert_eq!(
+                    zai.validate_responses_reasoning_effort(ALIAS, Some(target), effort)
+                        .ok(),
+                    Some(mapped),
+                    "resolved {target} {effort}"
+                );
+            }
+
+            let direct_err = zai
+                .validate_responses_reasoning_effort(target, None, "none")
+                .expect_err("direct GLM-5.4 Responses effort none must fail");
+            assert_eq!(direct_err.code, "reasoning_effort_not_allowed", "{target}");
+            let resolved_err = zai
+                .validate_responses_reasoning_effort(ALIAS, Some(target), "none")
+                .expect_err("aliased GLM-5.4 Responses effort none must fail");
+            assert_eq!(
+                resolved_err.code, "reasoning_effort_not_allowed",
+                "resolved {target}"
+            );
+
+            let bad_cases = [
+                (
+                    json!({"thinking": {"type": "disabled"}}),
+                    "thinking_disabled_not_supported",
+                ),
+                (
+                    json!({"thinking": {"type": "adaptive"}}),
+                    "thinking_type_not_supported",
+                ),
+                (json!({"temperature": 1.2}), "temperature_out_of_range"),
+                (json!({"do_sample": "false"}), "invalid_flash_boolean"),
+                (
+                    json!({"reasoning_effort": "none"}),
+                    "reasoning_effort_not_allowed",
+                ),
+                (
+                    json!({"thinking": {"type": "enabled", "effort": "none"}}),
+                    "reasoning_effort_not_allowed",
+                ),
+            ];
+            for (fields, expected_code) in bad_cases {
+                let mut req = chat(ALIAS, fields);
+                let err = zai
+                    .prepare_resolved_chat(&mut req, ALIAS, Some(target))
+                    .expect_err("invalid");
+                assert_eq!(err.code, expected_code, "{target}");
+            }
+
+            let mut clear_req = chat(
+                ALIAS,
+                json!({"thinking": {"type": "enabled", "clear_thinking": false}}),
+            );
+            zai.prepare_resolved_chat(&mut clear_req, ALIAS, Some(target))
+                .expect("valid clear_thinking");
+            assert_eq!(
+                clear_req.chat_template_kwargs.as_ref().unwrap()["clear_thinking"],
+                json!(false),
+                "{target}"
+            );
+            let mut explicit_kwarg = chat(
+                ALIAS,
+                json!({
+                    "thinking": {"type": "enabled", "clear_thinking": true},
+                    "chat_template_kwargs": {"clear_thinking": false}
+                }),
+            );
+            zai.prepare_resolved_chat(&mut explicit_kwarg, ALIAS, Some(target))
+                .expect("explicit kwarg wins");
+            assert_eq!(
+                explicit_kwarg.chat_template_kwargs.as_ref().unwrap()["clear_thinking"],
+                json!(false),
+                "{target}"
+            );
+        }
+
+        for direct in ["zai-org/GLM-5.4", "org/GLM_LOOP"] {
+            let mut req = chat(direct, json!({"reasoning_effort": "medium"}));
+            zai.prepare_resolved_chat(&mut req, direct, None)
+                .expect("direct GLM-5.4");
+            assert_eq!(req.reasoning_effort.as_deref(), Some("high"), "{direct}");
+            assert_eq!((req.temperature, req.top_p), (Some(1.0), Some(0.95)));
+            assert!(zai.supports_chat_tool_references_for(&req), "{direct}");
+        }
+
+        let mut card_alias = chat("glm-5.4", json!({}));
+        zai.prepare_resolved_chat(&mut card_alias, "glm-5.4", Some("opaque-card-target"))
+            .expect("card alias");
+        card_alias.model = "opaque-card-target".to_string();
+        assert!(zai.supports_chat_tool_references_for(&card_alias));
+        let card_err = zai
+            .validate_responses_reasoning_effort("glm-5.4", Some("opaque-card-target"), "none")
+            .expect_err("GLM-5.4 card alias must reject Responses effort none");
+        assert_eq!(card_err.code, "reasoning_effort_not_allowed");
+
+        let mut shadowed = chat("glm-5.2", json!({}));
+        zai.prepare_resolved_chat(&mut shadowed, "glm-5.2", Some(SHADOWED_PROD))
+            .expect("shadowed glm-5.2");
+        shadowed.model = SHADOWED_PROD.to_string();
+        assert!(zai.supports_chat_tool_references(SHADOWED_PROD));
+        assert!(!zai.supports_chat_tool_references_for(&shadowed));
+        assert!(zai
+            .validate_responses_reasoning_effort("glm-5.2", Some(SHADOWED_PROD), "none")
+            .is_ok());
+        for model in ["zai-org/GLM-5.3", "zai-org/GLM-5.3-Flash"] {
+            let err = zai
+                .validate_responses_reasoning_effort(model, None, "none")
+                .expect_err("GLM-5.3 must reject Responses effort none");
+            assert_eq!(err.code, "reasoning_effort_not_allowed", "{model}");
+            assert_eq!(zai.responses_reasoning_effort(model, None, "none"), "none");
+            let err = zai
+                .validate_messages_effort(model, None, "none")
+                .expect_err("GLM-5.3 must reject Messages effort none");
+            assert!(err.to_string().contains("output_config.effort"), "{err}");
+        }
+
+        let mut req = chat("restore-defaults/glm-5.4", json!({"do_sample": false}));
+        zai.normalize_chat(&mut req);
+        assert_eq!(
+            (req.temperature, req.top_p, req.top_k),
+            (Some(0.0), Some(1.0), Some(1))
+        );
+        zai.prepare_resolved_chat(
+            &mut req,
+            "restore-defaults/glm-5.4",
+            Some("restore-defaults/glm-5.2"),
+        )
+        .expect("valid GLM-5.2 sampling");
+        assert_eq!(
+            (req.temperature, req.top_p, req.top_k),
+            (Some(1.0), Some(0.95), None)
+        );
+        assert!(!zai.supports_chat_tool_references_for(&req));
     }
 
     #[test]

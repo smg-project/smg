@@ -78,7 +78,7 @@ The [preset constructors](../src/document/spec/presets.rs) build them.
 
 The ring presets and `manual` list their sources under `view.routing_key`.
 The host resolves a key from them and supplies it: a header in a `DecideRequest` alone creates no key.
-[Keys and shadows](embedding.md#keys-and-shadows-a-hosts-calls) has the calls.
+[Keys and compare profiles](embedding.md#keys-and-compare-profiles-a-hosts-calls) has the calls.
 
 ### `random`
 

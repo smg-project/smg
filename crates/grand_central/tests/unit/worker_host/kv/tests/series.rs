@@ -1,6 +1,12 @@
+use std::io;
+
 use metrics_exporter_prometheus::{PrometheusBuilder, PrometheusHandle, PrometheusRecorder};
+use parking_lot::Mutex;
 
 use super::*;
+use crate::{tests::logs::subscribe, worker_host::kv_tables::INDEX_WORKERS};
+
+const AT_THE_LIMIT: &str = "KV index at per-model worker limit";
 
 struct Series {
     recorder: PrometheusRecorder,
@@ -131,6 +137,100 @@ fn a_snapshot_chunk_publishes_no_event_lag() {
             series.read("smg_kv_event_lag_seconds_count", &[]),
             Some(1.0)
         );
+    });
+}
+
+#[test]
+fn a_replayed_batch_publishes_no_event_lag() {
+    const STAMPED_AT: f64 = 1_700_000_000.0;
+
+    let series = Series::new();
+    metrics::with_local_recorder(&series.recorder, || {
+        let f = Fixture::single(Some(BLOCK_SIZE));
+        let (_host, sink) = opened(&f);
+        let mut replayed_batch = wide(1, 32);
+        replayed_batch.timestamp = STAMPED_AT;
+        replayed_batch.replayed = true;
+        assert_eq!(
+            sink.admit(f.row, 0, facts(1), &replayed_batch),
+            BatchOutcome::Applied
+        );
+        assert_eq!(series.read("smg_kv_event_lag_seconds_count", &[]), None);
+        assert_eq!(
+            series.read("smg_kv_event_batches_total", &["disposition=\"applied\""]),
+            Some(1.0)
+        );
+        assert_eq!(
+            series.read("smg_kv_event_blocks_total", &["op=\"stored\""]),
+            Some(1.0)
+        );
+        assert_eq!(series.read("smg_kv_index_blocks", &[]), Some(1.0));
+        assert_eq!(
+            series.read("smg_kv_event_apply_seconds_count", &[]),
+            Some(1.0)
+        );
+
+        let mut live_batch = wide(2, 32);
+        live_batch.timestamp = STAMPED_AT;
+        assert_eq!(
+            sink.admit(f.row, 0, facts(2), &live_batch),
+            BatchOutcome::Applied
+        );
+        assert_eq!(
+            series.read("smg_kv_event_lag_seconds_count", &[]),
+            Some(1.0)
+        );
+        assert_eq!(series.read("smg_kv_index_blocks", &[]), Some(2.0));
+    });
+}
+
+#[test]
+fn a_replayed_batch_of_a_new_publisher_life_clears_the_old_life_and_publishes_no_lag() {
+    const STAMPED_AT: f64 = 1_700_000_000.0;
+
+    let series = Series::new();
+    metrics::with_local_recorder(&series.recorder, || {
+        let f = Fixture::single(Some(BLOCK_SIZE));
+        let (_host, sink) = opened(&f);
+        let life = |sequence, publisher_incarnation| BatchFacts {
+            publisher_incarnation,
+            ..facts(sequence)
+        };
+        assert_eq!(
+            sink.admit(f.row, 0, life(5, 7), &wide(1, 32)),
+            BatchOutcome::Applied
+        );
+
+        let mut replayed_batch = wide(2, 32);
+        replayed_batch.timestamp = STAMPED_AT;
+        replayed_batch.replayed = true;
+        assert_eq!(
+            sink.admit(f.row, 0, life(6, 8), &replayed_batch),
+            BatchOutcome::Applied
+        );
+        let restarts = &["reason=\"publisher_restart\""];
+        assert_eq!(
+            series.read("smg_kv_event_resyncs_total", restarts),
+            Some(1.0)
+        );
+        assert_eq!(
+            series.read("smg_kv_index_blocks", &[]),
+            Some(1.0),
+            "the new life's block: the old life's is gone"
+        );
+        assert_eq!(series.read("smg_kv_event_lag_seconds_count", &[]), None);
+
+        let mut live_batch = wide(3, 32);
+        live_batch.timestamp = STAMPED_AT;
+        assert_eq!(
+            sink.admit(f.row, 0, life(7, 8), &live_batch),
+            BatchOutcome::Applied
+        );
+        assert_eq!(
+            series.read("smg_kv_event_lag_seconds_count", &[]),
+            Some(1.0)
+        );
+        assert_eq!(series.read("smg_kv_index_blocks", &[]), Some(2.0));
     });
 }
 
@@ -617,6 +717,27 @@ fn a_refused_replay_and_restart_count_pending_gap_as_missed_once() {
 }
 
 #[test]
+fn a_late_reset_of_an_older_feed_is_counted_under_neither_address() {
+    use super::ranks::{Ranked, OTHER};
+
+    let series = Series::new();
+    metrics::with_local_recorder(&series.recorder, || {
+        let f = Ranked::new();
+        let upper = f.upper();
+        f.move_engine(upper);
+        let new = f.feed_at(OTHER);
+        let counted = |url| {
+            let reason = &["reason=\"data_loss\""];
+            series.read_for(url, "smg_kv_event_resyncs_total", reason)
+        };
+        f.first.resync(f.lower, None, ResyncReason::DataLoss);
+        assert_eq!((counted(URL), counted(OTHER)), (None, None));
+        new.resync(f.lower, None, ResyncReason::DataLoss);
+        assert_eq!((counted(URL), counted(OTHER)), (None, Some(1.0)));
+    });
+}
+
+#[test]
 fn a_delayed_resync_skips_a_rank_claimed_by_another_stream() {
     use super::ranks::{rank_facts, Ranked, OTHER, UPPER};
 
@@ -818,5 +939,232 @@ fn admit_records_unrecovered_gaps_restarts_and_stale_batches_on_runtime() {
             series.read("smg_kv_event_batches_total", &["disposition=\"stale\""]),
             Some(1.0)
         );
+    });
+}
+
+fn row_facts(key: &str, engine: &str, dp_rank: u16, dp_size: u16) -> WorkerFacts {
+    WorkerFacts {
+        key: key.into(),
+        engine: engine.into(),
+        incarnation: 1,
+        models: vec![MODEL.into()],
+        dp_rank,
+        dp_size,
+        signals: Signals {
+            events: true,
+            ..Signals::default()
+        },
+        ..WorkerFacts::default()
+    }
+}
+
+/// A holder whose one model has `rows` rows with a lane.
+struct Filled {
+    store: MemoryStore,
+    tables: Arc<KvTables>,
+    registry: Arc<WorkerRegistry<Members>>,
+    objects: Arc<Objects<Members>>,
+}
+
+impl Filled {
+    fn new(rows: usize) -> Self {
+        let tables = Arc::new(KvTables::default());
+        let registry = Arc::new(WorkerRegistry::new());
+        let objects = Objects::new(Arc::clone(&registry)).with_kv_tables(Arc::clone(&tables));
+        let filled = Self {
+            store: MemoryStore::new(),
+            tables,
+            registry,
+            objects: Arc::new(objects),
+        };
+        for n in 0..rows {
+            let url = format!("grpc://w{n}:9000");
+            filled.upsert(row_facts(&url, &url, 0, 1));
+        }
+        filled
+    }
+
+    fn upsert(&self, facts: WorkerFacts) -> WorkerId {
+        let change = self
+            .objects
+            .upsert(&self.store, facts, Registrant::Control)
+            .expect("upsert");
+        change.id()
+    }
+}
+
+/// A host's log writer that reads the holder on another thread, so that a lock held over the call
+/// is an answer that does not come rather than a hang.
+#[derive(Clone)]
+struct Host {
+    objects: Arc<Objects<Members>>,
+    answered: Arc<Mutex<Vec<bool>>>,
+    log: Arc<Mutex<Vec<u8>>>,
+}
+
+impl Host {
+    fn read(&self) {
+        let (tell, told) = mpsc::channel();
+        let objects = Arc::clone(&self.objects);
+        std::thread::spawn(move || tell.send(objects.kv_tables().is_some()));
+        let answer = told.recv_timeout(std::time::Duration::from_secs(5));
+        self.answered.lock().push(answer == Ok(true));
+    }
+
+    fn warnings(&self) -> Vec<String> {
+        let log = String::from_utf8(self.log.lock().clone()).expect("utf8 log");
+        let lines = log.lines().filter(|line| line.contains(AT_THE_LIMIT));
+        lines.map(str::to_owned).collect()
+    }
+}
+
+impl io::Write for Host {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if String::from_utf8_lossy(bytes).contains(AT_THE_LIMIT) {
+            self.read();
+        }
+        self.log.lock().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn a_refusal_is_reported_with_the_holder_readable_and_the_userinfo_masked() {
+    // An unranked address whose host is all digits, which a rank suffix looks like.
+    let url = "grpc://pebble@2130706433";
+    let masked = "grpc://***@2130706433";
+
+    let filled = Filled::new(INDEX_WORKERS);
+    let host = Host {
+        objects: Arc::clone(&filled.objects),
+        answered: Arc::default(),
+        log: Arc::default(),
+    };
+    let writer = host.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_writer(move || writer.clone())
+        .finish();
+    let _kept = subscribe(subscriber);
+    let refused = |row: WorkerId| filled.tables.refused_rows().get(&row).copied();
+
+    let over = filled.upsert(row_facts(url, url, 0, 1));
+    assert_eq!(*host.answered.lock(), [true], "the first statement");
+    assert_eq!(refused(over), Some((true, 1)));
+
+    let mut again = row_facts(url, url, 0, 1);
+    again.priority = 1;
+    filled.upsert(again);
+    assert_eq!(*host.answered.lock(), [true], "the same rank and model");
+    assert_eq!(refused(over), Some((true, 2)));
+
+    let mut next = row_facts(url, url, 0, 1);
+    next.incarnation = 2;
+    let next = filled.upsert(next);
+    assert_eq!(*host.answered.lock(), [true; 2], "a replacement");
+    assert_eq!((refused(over), refused(next)), (None, Some((true, 3))));
+
+    let mut row = filled.objects.read_row(next).expect("the row");
+    row.facts.dp_rank = 1;
+    row.facts.dp_size = 2;
+    filled.objects.restate(&row);
+    assert_eq!(*host.answered.lock(), [true; 3], "a restatement in place");
+    assert_eq!(refused(next), Some((true, 4)));
+
+    let warnings = host.warnings();
+    assert_eq!(warnings.len(), 3, "{warnings:?}");
+    for ((row, rank), line) in [(over, 0), (next, 0), (next, 1)].iter().zip(&warnings) {
+        assert!(line.contains(" WARN ") && line.contains(masked), "{line}");
+        assert!(
+            line.contains(&format!(
+                "row_id={} dp_rank={rank} model=\"{MODEL}\" max_workers={INDEX_WORKERS}",
+                row.0
+            )),
+            "{line}"
+        );
+        assert!(!line.contains("pebble"), "{line}");
+    }
+}
+
+#[test]
+fn an_overflowed_worker_and_dp_rank_count_refusals_and_not_indexed_batches() {
+    let series = Series::new();
+    metrics::with_local_recorder(&series.recorder, || {
+        let filled = Filled::new(INDEX_WORKERS - 1);
+        let dp_engine = "grpc://dp:9000";
+        let dp0_url = "grpc://dp:9000@0";
+        let dp1_url = "grpc://dp:9000@1";
+        let dp0_row = filled.upsert(row_facts(dp0_url, dp_engine, 0, 2));
+        let dp1_row = filled.upsert(row_facts(dp1_url, dp_engine, 1, 2));
+        let over_url = "grpc://over:9000";
+        let over_row = filled.upsert(row_facts(over_url, over_url, 0, 1));
+
+        let mut restated = row_facts(over_url, over_url, 0, 1);
+        restated.priority = 1;
+        filled.upsert(restated);
+
+        let host = KvHost::new(Arc::clone(&filled.objects));
+        let over_worker = filled.registry.get_by_url(over_url).expect("over worker");
+        let over_rt = over_worker.runtime_state().expect("over rt");
+        over_rt.init_kv_event_stats(true);
+        let (sink, row) = host
+            .open(host.enroll(&over_worker, MODEL), &over_worker, MODEL)
+            .expect("over feed");
+        assert_eq!(row, over_row);
+        for seq in [1_u32, 2] {
+            assert_eq!(
+                sink.admit(
+                    over_row,
+                    0,
+                    facts(u64::from(seq)),
+                    &wide(i64::from(seq), 32)
+                ),
+                BatchOutcome::Skipped
+            );
+        }
+        let batches = "smg_kv_event_batches_total";
+        let not_indexed = &["disposition=\"not_indexed\""];
+        assert_eq!(series.read_for(over_url, batches, not_indexed), Some(2.0));
+        assert_eq!(
+            over_rt.kv_event_totals().expect("totals").batches
+                [KvBatchDisposition::NotIndexed as usize],
+            2
+        );
+
+        let dp0_worker = filled.registry.get_by_url(dp0_url).expect("dp0 worker");
+        let dp0_rt = dp0_worker.runtime_state().expect("dp0 rt");
+        dp0_rt.init_kv_event_stats(true);
+        let (dp_sink, _) = host
+            .open(host.enroll(&dp0_worker, MODEL), &dp0_worker, MODEL)
+            .expect("dp0 feed");
+        assert_eq!(
+            dp_sink.admit(dp0_row, 0, facts(1), &wide(10, 32)),
+            BatchOutcome::Applied
+        );
+        assert_eq!(
+            dp_sink.admit(dp0_row, 1, facts(1), &wide(11, 32)),
+            BatchOutcome::Skipped
+        );
+        assert_eq!(series.read_for(dp0_url, batches, not_indexed), Some(1.0));
+        assert_eq!(
+            dp0_rt.kv_event_totals().expect("dp0 totals").batches
+                [KvBatchDisposition::NotIndexed as usize],
+            1
+        );
+
+        let lanes = filled.tables.lane_metrics();
+        assert_eq!(lanes.get(&dp0_row), Some(&(1, false)));
+        assert!(!lanes.contains_key(&dp1_row) && !lanes.contains_key(&over_row));
+        let refused = filled.tables.refused_rows();
+        assert_eq!(refused.len(), 2);
+        assert_eq!(refused.get(&dp1_row), Some(&(true, 1)));
+        assert_eq!(refused.get(&over_row), Some(&(true, 2)));
+        // The controller's page reads the counts there, so the process recorder holds no second one.
+        let failures = "smg_kv_event_subscription_failures_total";
+        assert!(!series.handle.render().contains(failures));
     });
 }

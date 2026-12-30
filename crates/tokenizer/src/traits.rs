@@ -19,19 +19,25 @@ use crate::{
 
 pub type TokenIdType = u32;
 
-/// Run it exactly where `encode(&text, false)` would run; a flat encode of the prompt text does not
-/// reproduce these ids, so wrappers must forward `apply_chat_template_with_encoding`.
-#[must_use = "run it where you would encode the prompt text; a flat encode yields different ids"]
-pub struct EncodeJob(Box<dyn FnOnce() -> Result<Encoding> + Send + 'static>);
+/// Run where `encode(&text, false)` would run. Wrappers must forward the job
+/// to preserve control boundaries and any separate parser replay text.
+#[must_use = "run the job where you would encode the prompt text"]
+pub struct EncodeJob {
+    encode: Box<dyn FnOnce() -> Result<Encoding> + Send + 'static>,
+    pub(crate) replay: Option<Box<str>>,
+}
 
 impl EncodeJob {
     pub(crate) fn new(f: impl FnOnce() -> Result<Encoding> + Send + 'static) -> Self {
-        Self(Box::new(f))
+        Self {
+            encode: Box::new(f),
+            replay: None,
+        }
     }
 
     /// Runs the deferred encode and returns the prompt's encoding.
     pub fn run(self) -> Result<Encoding> {
-        (self.0)()
+        (self.encode)()
     }
 }
 
@@ -48,6 +54,55 @@ pub enum MediaHandling {
     Preprocess,
     TemplateText,
     TextOnly,
+}
+
+/// Historical tool-call argument handling before chat-template rendering.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ToolCallArgumentsPolicy {
+    /// Parse JSON object strings and replace non-object or missing arguments with `{}`.
+    #[default]
+    StrictJson,
+    /// Official GLM templates iterate over argument keys. Parse JSON object strings,
+    /// treat missing, null or blank arguments as `{}`, and preserve other non-object
+    /// values as `{"arguments": value}` so the template can render them.
+    GlmObjectFallback,
+}
+
+/// Historical tool-call argument policies keyed by whether a request declares `tools`, matching
+/// the template slot chosen at render time (`default`/`processor` vs named `tool_use`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ToolCallArgumentsPolicies {
+    pub without_tools: ToolCallArgumentsPolicy,
+    pub with_tools: ToolCallArgumentsPolicy,
+}
+
+impl ToolCallArgumentsPolicies {
+    /// Apply the same argument policy to requests with and without `tools`.
+    pub const fn uniform(policy: ToolCallArgumentsPolicy) -> Self {
+        Self {
+            without_tools: policy,
+            with_tools: policy,
+        }
+    }
+
+    /// Return `None` to forward arguments verbatim. Official GLM templates
+    /// always need an object, even beside a `tool_use` template that takes
+    /// raw text. Other slots keep the renderer's existing raw argument rule.
+    pub fn normalization(
+        self,
+        has_tools: bool,
+        raw_tool_call_arguments: bool,
+    ) -> Option<ToolCallArgumentsPolicy> {
+        let policy = if has_tools {
+            self.with_tools
+        } else {
+            self.without_tools
+        };
+        match policy {
+            ToolCallArgumentsPolicy::GlmObjectFallback => Some(policy),
+            ToolCallArgumentsPolicy::StrictJson => (!raw_tool_call_arguments).then_some(policy),
+        }
+    }
 }
 
 /// One message of a chat request as [`Tokenizer::rendered_tool_result_order`] reads it, one per
@@ -83,9 +138,12 @@ pub struct RendererCapabilities {
     /// The renderer continues a trailing assistant message itself; the gateway must keep the
     /// message instead of popping it into a text prefix.
     pub native_assistant_continuation: bool,
-    /// The renderer parses tool-call `arguments` strings itself or writes them as sent; the gateway
-    /// must forward them as written instead of pre-parsing them.
+    /// Whether the renderer ordinarily takes arguments as written. A named
+    /// pair reports the `tool_use` template's answer here.
     pub raw_tool_call_arguments: bool,
+    /// [`ToolCallArgumentsPolicies::normalization`] combines the renderer's raw
+    /// argument flag with the selected template's object requirement.
+    pub tool_call_arguments_policies: ToolCallArgumentsPolicies,
     /// A `system` message after the first renders as bare text with no role marker, so on the
     /// Messages path the gateway renders one past the leading run of system messages as a user turn
     /// at its position.
@@ -119,8 +177,20 @@ impl RendererCapabilities {
 #[derive(Debug)]
 pub enum PromptEncoding {
     FromText,
-    /// Run the job instead of encoding `text` (renderers whose ids are not a function of the text).
+    /// Run the job to preserve token boundaries. If the parser needs the replay
+    /// text, call [`PromptEncoding::take_replay`] first.
     Deferred(EncodeJob),
+}
+
+impl PromptEncoding {
+    /// Take the parser's view of the final turn when the flat text would replay
+    /// literal spellings as control tokens. The model still receives the original IDs.
+    pub fn take_replay(&mut self) -> Option<Box<str>> {
+        match self {
+            Self::FromText => None,
+            Self::Deferred(job) => job.replay.take(),
+        }
+    }
 }
 
 /// The applied chat template: the flat prompt string plus how to encode it.
@@ -176,46 +246,6 @@ pub trait IncrementalDecoder: Send + Sync {
     /// Forget all state, as for a new stream.
     fn reset(&mut self);
 
-    /// Current opaque boundary position inside withheld state (0 when nothing is withheld).
-    fn pending_mark_pos(&self) -> usize {
-        0
-    }
-
-    /// Steps `token_id` into `out`, returning `(appended, prior_bytes)` where `prior_bytes` is the
-    /// byte length of the leading prefix of the newly appended text that belonged strictly to
-    /// earlier tokens. When withheld state flushes, any `(start, end)` mark pairs in `marks` are
-    /// drained and resolved into relative byte ranges in `resolved`.
-    fn step_with_marks_into(
-        &mut self,
-        token_id: TokenIdType,
-        marks: &mut Vec<(usize, usize)>,
-        resolved: &mut Vec<Range<usize>>,
-        out: &mut String,
-    ) -> Result<(bool, usize)> {
-        let appended = self.step_into(token_id, out)?;
-        if appended && !marks.is_empty() {
-            for _ in marks.drain(..) {
-                resolved.push(0..0);
-            }
-        }
-        Ok((appended, 0))
-    }
-
-    /// Finishes into `out`, resolving any remaining withheld `(start, end)` mark pairs in `marks`
-    /// into relative byte ranges in `resolved`.
-    fn finish_with_marks_into(
-        &mut self,
-        marks: &mut Vec<(usize, usize)>,
-        resolved: &mut Vec<Range<usize>>,
-        out: &mut String,
-    ) -> Result<bool> {
-        let had = self.finish_into(out)?;
-        for _ in marks.drain(..) {
-            resolved.push(0..0);
-        }
-        Ok(had)
-    }
-
     /// A decoder using the default may release seed-held text at `finish_into`, so a caller that
     /// may finish without stepping calls `reset()`; on error the decoder is left reset.
     fn seed(&mut self, ids: &[TokenIdType]) -> Result<()> {
@@ -253,27 +283,6 @@ impl DecodeStep {
 pub struct AppendedStep {
     pub appended: bool,
     pub prefix_mismatch: bool,
-}
-
-/// Per-byte dense token ownership for a window flush: `byte_owners[b]` holds the half-open
-/// non-skipped pending-token range for byte `b` of `emitted`, and `pending_dense[k]` maps
-/// pending token boundary `k` (`0..=pending.len()`) to its dense index.
-pub struct WindowOwners {
-    pub byte_owners: Vec<(u32, u32)>,
-    pub pending_dense: Vec<u32>,
-}
-
-/// Inputs to [`Decoder::decode_window_owners`].
-pub struct WindowOwnersQuery<'a> {
-    pub ids: &'a [TokenIdType],
-    pub prefix_index: usize,
-    pub prefix: &'a str,
-    pub emitted: &'a str,
-    pub skip_special_tokens: bool,
-    pub finish: Option<bool>,
-    /// Crate-private pending boundaries queried by `sequence::resolve_window_marks`; outside
-    /// callers always receive exact per-byte ownership.
-    pub(crate) query_boundaries: Option<&'a [usize]>,
 }
 
 pub(crate) fn append_step_text(text: Option<String>, out: &mut String) -> bool {
@@ -862,13 +871,6 @@ pub trait Decoder: Send + Sync {
     fn sequence_decoder(&self, skip_special_tokens: bool) -> Option<Box<dyn IncrementalDecoder>> {
         self.incremental_decoder(skip_special_tokens)
     }
-
-    /// Returns per-byte dense pending-token ownership for `query.emitted` (produced by
-    /// `query.ids[query.prefix_index..]`), or `None` to fall back to prefix-diff resolution.
-    fn decode_window_owners(&self, query: &WindowOwnersQuery<'_>) -> Option<WindowOwners> {
-        let _ = query;
-        None
-    }
 }
 
 /// A model's encoder and decoder together, with its vocabulary, special tokens and chat template.
@@ -970,6 +972,12 @@ pub trait Tokenizer: Encoder + Decoder {
         self.chat_template_content_format()
     }
 
+    /// Whether the template selected for `tools` (`None`, `Some(0)`, or `Some(n)`) refuses several calls in one message.
+    fn one_call_a_message(&self, tools: Option<usize>) -> bool {
+        let _ = tools;
+        false
+    }
+
     /// `None` when the renderer's role rewrites and merge leave the request order. `tools` is
     /// `None` without a tools list and `Some(0)` for an empty one, which picks the with-tools
     /// template; the places of merged messages whose media reach no prompt are left out.
@@ -1027,6 +1035,13 @@ pub trait Tokenizer: Encoder + Decoder {
     /// Whether the Messages API must pass its explicit thinking toggle in the renderer's boolean
     /// kwarg, so that it takes precedence over the renderer's native reasoning effort.
     fn messages_thinking_overrides_effort(&self) -> bool {
+        false
+    }
+
+    /// Whether a caller must hand the renderer an empty `tool_calls` list rather than drop it:
+    /// true where [`Self::rendered_tool_result_order`] resets on an empty `ToolTurn::Calls`
+    /// (DeepSeek V4 and V4.1, whose renderers reset only where the key is present).
+    fn keeps_empty_tool_calls(&self) -> bool {
         false
     }
 

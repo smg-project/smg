@@ -4,7 +4,7 @@ use std::sync::{
 };
 
 use axum::http::{Request, StatusCode, Uri};
-use openai_protocol::worker::WorkerSpec;
+use openai_protocol::worker::{WorkerSpec, WorkerStatus};
 use smg_worker::{
     identity::basic::{Worker, WorkerType},
     test_support::no_health_check,
@@ -145,7 +145,10 @@ async fn a_gateway_credential_never_fans_out_upstream() {
 }
 
 #[expect(clippy::disallowed_methods, reason = "test infrastructure")]
-async fn recording_provider(label: &'static str) -> (String, Arc<Mutex<Vec<String>>>) {
+async fn recording_provider(
+    label: &'static str,
+    expected_credential: Option<&'static str>,
+) -> (String, Arc<Mutex<Vec<String>>>) {
     let seen = Arc::new(Mutex::new(Vec::new()));
     let seen_by_app = seen.clone();
     let app = axum::Router::new().route(
@@ -153,7 +156,7 @@ async fn recording_provider(label: &'static str) -> (String, Arc<Mutex<Vec<Strin
         axum::routing::get(move |headers: HeaderMap| {
             let seen = seen_by_app.clone();
             async move {
-                let credentials: Vec<String> = ["authorization", "x-api-key"]
+                let credentials: Vec<String> = ["authorization", "x-api-key", "x-goog-api-key"]
                     .iter()
                     .filter_map(|name| {
                         headers
@@ -162,11 +165,16 @@ async fn recording_provider(label: &'static str) -> (String, Arc<Mutex<Vec<Strin
                             .map(|value| format!("{name}={value}"))
                     })
                     .collect();
-                seen.lock().unwrap().push(credentials.join(" "));
-                Json(serde_json::json!({
+                let recorded = credentials.join(" ");
+                let accepted = expected_credential.is_none_or(|want| recorded == want);
+                seen.lock().unwrap().push(recorded);
+                if !accepted {
+                    return Err(StatusCode::UNAUTHORIZED);
+                }
+                Ok(Json(serde_json::json!({
                     "object": "list",
                     "data": [{"id": format!("{label}-model"), "object": "model"}]
-                }))
+                })))
             }
         }),
     );
@@ -187,82 +195,137 @@ fn external_worker(spec: Value) -> Arc<dyn Worker> {
     )
 }
 
-#[tokio::test]
-async fn a_callers_credential_reaches_the_providers_of_its_api_family_alone() {
-    let (unnamed_url, seen_by_unnamed) = recording_provider("open").await;
-    let (anthropic_url, seen_by_anthropic) = recording_provider("claude").await;
+async fn assert_api_family_isolation(anthropic_spec: Value) {
+    let (unnamed_url, seen_by_unnamed) =
+        recording_provider("open", Some("authorization=Bearer openai-caller-key")).await;
+    let (anthropic_url, seen_by_anthropic) =
+        recording_provider("claude", Some("authorization=Bearer anthropic-caller-key")).await;
+    let mut anthropic_spec = anthropic_spec;
+    anthropic_spec["url"] = anthropic_url.into();
     let registry = WorkerRegistry::new();
-    registry.register(external_worker(serde_json::json!({
-        "url": unnamed_url,
-        "runtime_type": "external",
-    })));
-    registry.register(external_worker(serde_json::json!({
-        "url": anthropic_url,
-        "runtime_type": "external",
-        "provider": "anthropic",
-    })));
+    let unnamed_id = registry
+        .register(external_worker(serde_json::json!({
+            "url": unnamed_url,
+            "runtime_type": "external",
+        })))
+        .expect("unnamed registered");
+    let anthropic_id = registry
+        .register(external_worker(anthropic_spec))
+        .expect("anthropic registered");
     let client = http_client();
     let gateway_auth = AuthConfig::with_tenant_keys(None, &[]);
 
     let mut openai_style = HeaderMap::new();
     openai_style.insert(
         header::AUTHORIZATION,
-        HeaderValue::from_static("Bearer key-for-one-provider"),
+        HeaderValue::from_static("Bearer openai-caller-key"),
     );
-    let listed = json_of(
-        list_models_with(
-            &registry,
-            &client,
-            &gateway_auth,
-            &openai_style,
-            None,
-            rid(),
-        )
-        .await,
-    )
-    .await;
-    assert_eq!(listed_ids(&listed), ["open-model"], "{listed}");
-    assert_eq!(
-        *seen_by_unnamed.lock().unwrap(),
-        ["authorization=Bearer key-for-one-provider"],
-        "the OpenAI-compatible upstream is asked with the caller's credential"
-    );
-    assert!(
-        seen_by_anthropic.lock().unwrap().is_empty(),
-        "an OpenAI-style credential reached the Anthropic upstream: {:?}",
-        seen_by_anthropic.lock().unwrap()
-    );
-
     let mut messages_style = HeaderMap::new();
     messages_style.insert("anthropic-version", HeaderValue::from_static("2023-06-01"));
     messages_style.insert(
         "x-api-key",
-        HeaderValue::from_static("key-for-one-provider"),
+        HeaderValue::from_static("anthropic-caller-key"),
     );
-    let listed = json_of(
-        list_models_with(
-            &registry,
-            &client,
-            &gateway_auth,
-            &messages_style,
-            None,
-            rid(),
-        )
-        .await,
+
+    // Only the Anthropic upstream is healthy: an OpenAI-style key must get 503 with zero calls.
+    registry.transition_status(&unnamed_id, WorkerStatus::NotReady);
+    let openai_only_mismatched = list_models_with(
+        &registry,
+        &client,
+        &gateway_auth,
+        &openai_style,
+        None,
+        rid(),
+    )
+    .await
+    .status();
+    let anthropic_seen_on_openai = seen_by_anthropic.lock().unwrap().clone();
+
+    // Only the unnamed upstream is healthy: a Messages-style key must get 503 with zero calls.
+    registry.transition_status(&unnamed_id, WorkerStatus::Ready);
+    registry.transition_status(&anthropic_id, WorkerStatus::NotReady);
+    let messages_only_mismatched = list_models_with(
+        &registry,
+        &client,
+        &gateway_auth,
+        &messages_style,
+        None,
+        rid(),
+    )
+    .await
+    .status();
+    let unnamed_seen_on_messages = seen_by_unnamed.lock().unwrap().clone();
+
+    assert_eq!(
+        (
+            openai_only_mismatched,
+            anthropic_seen_on_openai,
+            messages_only_mismatched,
+            unnamed_seen_on_messages,
+        ),
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Vec::<String>::new(),
+            StatusCode::SERVICE_UNAVAILABLE,
+            Vec::<String>::new(),
+        ),
+        "a mismatched proxy alone must answer 503 and record zero requests for each API family"
+    );
+
+    // With both healthy, each API family reaches its own upstream with the caller's credential.
+    registry.transition_status(&anthropic_id, WorkerStatus::Ready);
+    let response = list_models_with(
+        &registry,
+        &client,
+        &gateway_auth,
+        &openai_style,
+        None,
+        rid(),
     )
     .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let listed = json_of(response).await;
+    assert_eq!(listed_ids(&listed), ["open-model"], "{listed}");
+
+    let response = list_models_with(
+        &registry,
+        &client,
+        &gateway_auth,
+        &messages_style,
+        None,
+        rid(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let listed = json_of(response).await;
     assert_eq!(listed_ids(&listed), ["claude-model"], "{listed}");
+    // Check both mocks' complete request logs after both requests finish.
+    assert_eq!(
+        *seen_by_unnamed.lock().unwrap(),
+        ["authorization=Bearer openai-caller-key"]
+    );
     assert_eq!(
         *seen_by_anthropic.lock().unwrap(),
-        ["authorization=Bearer key-for-one-provider"],
-        "the Anthropic upstream is asked with the caller's credential"
+        ["authorization=Bearer anthropic-caller-key"]
     );
-    assert_eq!(
-        seen_by_unnamed.lock().unwrap().len(),
-        1,
-        "a Messages-style credential reached the OpenAI-compatible upstream: {:?}",
-        seen_by_unnamed.lock().unwrap()
-    );
+}
+
+#[tokio::test]
+async fn a_callers_credential_reaches_the_providers_of_its_api_family_alone() {
+    assert_api_family_isolation(serde_json::json!({
+        "runtime_type": "external",
+        "provider": "anthropic",
+    }))
+    .await;
+}
+
+#[tokio::test]
+async fn a_callers_credential_for_models_does_not_reach_a_proxy_declared_for_another_provider() {
+    assert_api_family_isolation(serde_json::json!({
+        "runtime_type": "external",
+        "models": [{"id": "proxied-claude", "provider": "anthropic"}],
+    }))
+    .await;
 }
 
 #[tokio::test]
@@ -1012,6 +1075,41 @@ async fn a_request_for_models_reads_no_worker_whatever_their_count() {
     );
 }
 
+#[tokio::test]
+async fn a_list_for_a_callers_own_key_reads_no_worker_behind_any_change() {
+    let caller = Caller::new();
+    let mut own_key = HeaderMap::new();
+    own_key.insert(header::AUTHORIZATION, "Bearer own-key".parse().unwrap());
+
+    let mut reads_by_size = Vec::new();
+    for replicas in [8, 512] {
+        let reads = Arc::new(AtomicUsize::new(0));
+        let registry = counted_fleet(replicas, &reads, 0);
+        let ask = async || {
+            let before = reads.load(Ordering::Relaxed);
+            let (client, auth) = (&caller.client, &caller.auth);
+            let listed = list_models_with(&registry, client, auth, &own_key, None, rid()).await;
+            assert_eq!(listed.status(), StatusCode::OK);
+            reads.load(Ordering::Relaxed) - before
+        };
+        // Not ready, so no request leaves for the provider.
+        let external = registry.get_id_by_url("https://api.openai.com").unwrap();
+        registry.transition_status(&external, WorkerStatus::NotReady);
+        let behind_a_status = ask().await;
+        register_worker(
+            &registry,
+            "http://late.invalid:8000",
+            vec![ModelCard::new("m")],
+        );
+        reads_by_size.push((replicas, behind_a_status, ask().await));
+    }
+    assert_eq!(
+        reads_by_size,
+        [(8, 0, 0), (512, 0, 0)],
+        "(self-hosted workers, worker reads behind a status change, behind a registration)"
+    );
+}
+
 #[cfg(all(
     feature = "jemalloc-stats",
     not(target_env = "msvc"),
@@ -1338,7 +1436,7 @@ async fn an_unparsed_upstream_list_goes_without_the_clients_url_in_its_line() {
 
     let models = fetch_models_from(
         http_client(),
-        format!("http://127.0.0.1:{port}?token=s3cret"),
+        format!("http://127.0.0.1:{port}?token=s3cret").into(),
         None,
         None,
     )
@@ -1352,7 +1450,7 @@ async fn an_unparsed_upstream_list_goes_without_the_clients_url_in_its_line() {
 
 #[tokio::test]
 async fn external_inventory_opt_in_uses_registration_cards_without_provider_requests() {
-    let (url, seen) = recording_provider("live-provider").await;
+    let (url, seen) = recording_provider("live-provider", None).await;
     let registry = WorkerRegistry::new();
     register_worker(
         &registry,
@@ -1565,7 +1663,7 @@ async fn external_inventory_opt_in_lists_a_card_under_its_workers_provider() {
 
 #[tokio::test]
 async fn external_inventory_opt_in_requires_a_gateway_key_and_valid_boolean() {
-    let (url, seen) = recording_provider("provider").await;
+    let (url, seen) = recording_provider("provider", None).await;
     let registry = WorkerRegistry::new();
     registry.register(external_worker(serde_json::json!({
         "url": url, "runtime_type": "external", "models": [{"id":"operator-model"}]

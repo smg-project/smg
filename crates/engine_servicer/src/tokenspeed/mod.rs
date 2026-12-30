@@ -315,6 +315,7 @@ impl TokenSpeedServicerServer {
                 // router-side families are their measurement.
                 processes_media: false,
                 reports_cache_hits: false,
+                serves_realtime: false,
             },
             config.servicer.metrics_bind_address.is_some(),
         )?;
@@ -353,7 +354,13 @@ impl TokenSpeedServicerServer {
                 ),
                 ENCODER_SERVICE_NAME,
             ),
-            None => (Routes::new(scheduler), SERVICE_NAME),
+            None => (
+                Routes::new(scheduler).add_service(crate::realtime::unsupported_server(
+                    "tokenspeed",
+                    "TokenSpeed",
+                )),
+                SERVICE_NAME,
+            ),
         };
         let connect_state = Arc::clone(&state);
         let server = servicer::Server::start(

@@ -18,6 +18,7 @@ use crate::{
 };
 
 mod by_request;
+mod report_limits;
 mod ruled;
 
 fn stock() -> PolicySpec {
@@ -234,13 +235,19 @@ fn held_over(
     engine: &'static InProcess,
     list: &Arc<[Arc<dyn Worker>]>,
 ) -> (BTreeSet<usize>, BTreeSet<&'static str>) {
+    held_among(engine, &PublishedList::new(Arc::clone(list)))
+}
+
+fn held_among(
+    engine: &'static InProcess,
+    members: &PublishedList,
+) -> (BTreeSet<usize>, BTreeSet<&'static str>) {
     assert_eq!(first_under(engine), SingleFirst::Drawn);
-    let members = PublishedList::new(Arc::clone(list));
     let loaded = engine.loaded();
     let own = loaded.members_of(members.lent());
     let word = own.alone(&loaded.document.spec, MODEL);
     let (profile, _) = word.expect("the list's word");
-    let request = stated(&members, Prompt::NONE);
+    let request = stated(members, Prompt::NONE);
     let call = Call::default();
     let made = Made::asked(loaded, &request, &call);
     let plain = made.plain().expect("a plain request");
@@ -403,11 +410,14 @@ fn a_request_placed_by_its_draw_owes_its_send_and_names_a_worker_that_stands() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_draw_reads_the_loads_the_engines_task_keeps_and_pays_its_look_ups() {
+async fn a_draw_reads_the_loads_the_engines_task_keeps_without_converting() {
     let engine = hosted(engine_of(&stock()));
     assert_eq!(first_under(engine), SingleFirst::Drawn);
     let list = pool(8);
-    let members = PublishedList::new(Arc::clone(&list));
+    let members = PublishedList::with_summary(
+        Arc::clone(&list),
+        smg_worker::runtime::PoolRoutingSummary::from_workers(&list),
+    );
     let reports: HashMap<_, _> = (0..8)
         .map(|at| {
             let queued = if at == 5 { 90_000 } else { 0 };
@@ -431,7 +441,11 @@ async fn a_draw_reads_the_loads_the_engines_task_keeps_and_pays_its_look_ups() {
         let placement = engine.place(&request).expect("a placement");
         assert!(!Arc::ptr_eq(&placement.worker, &list[5]), "turn {turn}");
     }
-    assert_eq!(engine.conversions(members.lent()), 1, "the look-ups paid");
+    assert_eq!(
+        engine.conversions(members.lent()),
+        0,
+        "draws never convert the list"
+    );
     task.abort();
 }
 

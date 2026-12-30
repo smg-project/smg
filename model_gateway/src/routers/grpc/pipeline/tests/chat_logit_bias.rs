@@ -10,7 +10,7 @@ async fn pipeline_over(
     register_worker(&worker_registry, port, WorkerType::Regular);
     let deps = PipelineDeps::new(
         worker_registry.clone(),
-        Arc::new(PolicyRegistry::new(PolicyConfig::Random)),
+        placing_by("random"),
         None,
         None,
         Duration::from_secs(60),

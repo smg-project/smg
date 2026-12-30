@@ -18,8 +18,9 @@ use tracing::debug;
 
 use super::{
     common::{
-        ensure_root_rows, intern_tenant, MatchResult, SizeKey, SizeMap, TenantBitset,
-        TenantHashBuilder, TenantId, TenantKey, TenantMap, MATCHED_TENANTS_CAP,
+        acquire_leaf_state, ensure_root_rows, intern_tenant, EvictGuard, MatchResult, NodeTenants,
+        SizeKey, SizeMap, TenantBitset, TenantEntry, TenantHashBuilder, TenantId, TenantKey,
+        FIRST_STAMP, MATCHED_TENANTS_CAP, MAX_HIT_RETRIES,
     },
     RadixTree,
 };
@@ -570,8 +571,6 @@ impl BranchTracker {
     }
 }
 
-const LEAF_EVICTING: u32 = 1 << 31;
-
 #[cfg(test)]
 type ReplayAfterParentHook = Box<dyn FnMut(&NodeRef)>;
 
@@ -590,33 +589,6 @@ thread_local! {
     static RETRY_ANCESTRY_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static REPLAY_AFTER_PARENT_CHECK: std::cell::RefCell<Option<ReplayAfterParentHook>> =
         const { std::cell::RefCell::new(None) };
-}
-
-#[cold]
-#[inline(never)]
-fn lock_leaf_state(state: &AtomicU32, step: impl Fn(u32) -> Option<u32>) -> u32 {
-    let mut spins = 0u32;
-    loop {
-        if let Ok(prev) = state.try_update(Ordering::Acquire, Ordering::Relaxed, &step) {
-            return prev;
-        }
-        if spins < 16 {
-            spins += 1;
-            std::hint::spin_loop();
-        } else {
-            std::thread::yield_now();
-        }
-    }
-}
-
-#[inline]
-fn acquire_leaf_state(state: &AtomicU32) {
-    if state
-        .compare_exchange(0, 1, Ordering::Acquire, Ordering::Relaxed)
-        .is_err()
-    {
-        lock_leaf_state(state, |s| (s < !LEAF_EVICTING).then_some(s + 1));
-    }
 }
 
 /// Borrowed counterpart to [`ExtendGuard`] for cold replay attach steps.
@@ -699,30 +671,6 @@ impl Drop for ExtendGuard {
     }
 }
 
-/// Lock order: never lock a parent's `children` shard while held (see `ExtendGuard`).
-struct EvictGuard<'a>(&'a Node);
-
-impl<'a> EvictGuard<'a> {
-    fn lock(node: &'a Node) -> Self {
-        let prev = lock_leaf_state(&node.leaf_state, |s| {
-            (s & LEAF_EVICTING == 0).then_some(s | LEAF_EVICTING)
-        });
-        let guard = Self(node);
-        if prev != 0 {
-            lock_leaf_state(&node.leaf_state, |s| (s == LEAF_EVICTING).then_some(s));
-        }
-        guard
-    }
-}
-
-impl Drop for EvictGuard<'_> {
-    fn drop(&mut self) {
-        self.0
-            .leaf_state
-            .fetch_and(!LEAF_EVICTING, Ordering::Release);
-    }
-}
-
 type ChildWitnesses = HashMap<(usize, TenantKey), Vec<Weak<Node>>, FxBuildHasher>;
 
 #[inline]
@@ -784,8 +732,8 @@ fn new_children_map() -> DashMap<TokenPageKey, NodeRef, TokenPageHasherBuilder> 
 }
 
 #[inline]
-fn new_tenant_map() -> TenantMap<u64> {
-    DashMap::with_hasher_and_shard_amount(TenantHashBuilder::default(), NODE_SHARD_COUNT)
+fn new_tenant_map() -> NodeTenants {
+    NodeTenants::new()
 }
 
 /// Result of a prefix match: the tenant to route to, the matched and input token counts and the
@@ -795,6 +743,8 @@ pub struct PrefixMatchResult {
     pub tenant: TenantId,
     pub matched_token_count: usize,
     pub input_token_count: usize,
+    /// At most `MATCHED_TENANTS_CAP` tenants holding the matched prefix; if more hold it,
+    /// `tenant` may lie outside this list. Empty when nothing matched.
     pub matched_tenants: Vec<TenantId>,
 }
 
@@ -813,7 +763,7 @@ impl MatchResult for PrefixMatchResult {
 }
 
 /// Global timestamp counter for LRU ordering
-static GLOBAL_TIMESTAMP: AtomicU64 = AtomicU64::new(0);
+static GLOBAL_TIMESTAMP: AtomicU64 = AtomicU64::new(FIRST_STAMP);
 
 fn next_timestamp() -> u64 {
     GLOBAL_TIMESTAMP.fetch_add(1, Ordering::Relaxed)
@@ -822,7 +772,7 @@ fn next_timestamp() -> u64 {
 struct Node {
     tokens: ParkingLotRwLock<TokenSpan>,
     children: DashMap<TokenPageKey, NodeRef, TokenPageHasherBuilder>,
-    tenant_last_access_time: TenantMap<u64>,
+    tenant_last_access_time: NodeTenants,
     last_tenant: ParkingLotRwLock<Option<TenantKey>>,
     parent: ParkingLotRwLock<Weak<Node>>,
     /// Parent `Arc<Node>` address for lock-free stale-edge checks (compared only, never dereferenced).
@@ -889,10 +839,7 @@ impl Node {
                 TokenPageHasherBuilder::default(),
                 ROOT_SHARD_COUNT,
             ),
-            tenant_last_access_time: DashMap::with_hasher_and_shard_amount(
-                TenantHashBuilder::default(),
-                ROOT_SHARD_COUNT,
-            ),
+            tenant_last_access_time: NodeTenants::new(),
             last_tenant: ParkingLotRwLock::new(None),
             parent: ParkingLotRwLock::new(Weak::new()),
             parent_ptr: AtomicUsize::new(0),
@@ -925,32 +872,37 @@ impl Node {
         }
         drop(guard);
 
-        let tenant = self
-            .tenant_last_access_time
-            .iter()
-            .next()
-            .map(|entry| TenantKey::clone(entry.key()))?;
+        let tenant = self.tenant_last_access_time.first_key()?;
         if let Some(mut guard) = self.last_tenant.try_write() {
             *guard = Some(TenantKey::clone(&tenant));
         }
         Some(tenant)
     }
 
-    fn matched_tenants(&self) -> Vec<TenantId> {
-        self.tenant_last_access_time
-            .iter()
-            .take(MATCHED_TENANTS_CAP)
-            .map(|entry| Arc::clone(entry.key()))
-            .collect()
+    #[inline(always)]
+    fn matched_tenants(&self, named: &mut TenantKey) -> Vec<TenantId> {
+        #[cfg(test)]
+        tests::on_hit_gap(self);
+        self.tenant_last_access_time.tenants_of_hit(named)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn capture_hit_keys(
+        &self,
+        named: &mut TenantKey,
+        out: &mut [Option<TenantKey>; MATCHED_TENANTS_CAP],
+    ) -> usize {
+        #[cfg(test)]
+        tests::on_hit_gap(self);
+        self.tenant_last_access_time.capture_hit_keys(named, out)
     }
 
     #[inline(never)]
     fn touch_existing_tenant(&self, tenant: &TenantKey, ts: u64, track_lfu: bool) -> bool {
-        let Some(mut entry) = self.tenant_last_access_time.get_mut(tenant) else {
+        if !self.tenant_last_access_time.touch_existing(tenant, ts) {
             return false;
-        };
-        *entry = (*entry).max(ts);
-        drop(entry);
+        }
         if track_lfu {
             self.hit_count.fetch_add(1, Ordering::Relaxed);
         }
@@ -969,22 +921,7 @@ impl Node {
             self.hit_count.fetch_add(1, Ordering::Relaxed);
         }
 
-        let newly_attached = if let Some(mut entry) = self.tenant_last_access_time.get_mut(tenant) {
-            *entry = (*entry).max(ts);
-            false
-        } else {
-            match self.tenant_last_access_time.entry(TenantKey::clone(tenant)) {
-                Entry::Occupied(mut entry) => {
-                    let stamp = entry.get_mut();
-                    *stamp = (*stamp).max(ts);
-                    false
-                }
-                Entry::Vacant(entry) => {
-                    entry.insert(ts);
-                    true
-                }
-            }
-        };
+        let newly_attached = self.tenant_last_access_time.upsert_max(tenant, ts);
 
         if ts & 0xF == 0 {
             if let Some(mut guard) = self.last_tenant.try_write() {
@@ -995,27 +932,31 @@ impl Node {
         newly_attached
     }
 
-    /// A returned tenant is always one this call stamped, picked and stamped under the same shard
-    /// guard; `None` when no tenant owns the node, and a match never re-attaches an evicted tenant.
+    /// For a match that ends inside this edge: no stamp, as the unused rest would share it.
+    fn tenant_of_part(&self, track_lfu: bool) -> Option<TenantKey> {
+        #[cfg(test)]
+        tests::on_hit_gap(self);
+        let tenant = self.get_any_tenant()?;
+        if track_lfu {
+            self.hit_count.fetch_add(1, Ordering::Relaxed);
+        }
+        Some(tenant)
+    }
+
+    /// A returned tenant is always one this call stamped, picked and stamped under the same
+    /// `NodeTenants` read guard; `None` when unowned, and a match never re-attaches an evicted
+    /// tenant.
+    #[inline(always)]
     fn touch_any_tenant(&self, ts: u64, track_lfu: bool) -> Option<TenantKey> {
+        #[cfg(test)]
+        tests::on_hit_gap(self);
         let cached = self.last_tenant.read().clone();
         let mut missed = false;
         let tenant = cached
-            .filter(|tenant| {
-                self.tenant_last_access_time
-                    .get_mut(tenant)
-                    .map(|mut stamp| *stamp = ts)
-                    .is_some()
-            })
+            .filter(|tenant| self.tenant_last_access_time.touch_existing(tenant, ts))
             .or_else(|| {
                 missed = true;
-                self.tenant_last_access_time
-                    .iter_mut()
-                    .next()
-                    .map(|mut entry| {
-                        *entry.value_mut() = ts;
-                        TenantKey::clone(entry.key())
-                    })
+                self.tenant_last_access_time.touch_first(ts)
             })?;
         if track_lfu {
             self.hit_count.fetch_add(1, Ordering::Relaxed);
@@ -1055,6 +996,78 @@ struct ReplayStep {
     node: NodeRef,
     stamped: Option<TenantKey>,
     key: TokenPageKey,
+}
+
+struct RetryInsert<'a, 't> {
+    tokens: &'a [TokenId],
+    input_token_count: usize,
+    path_hash: Option<u64>,
+    select: &'a mut dyn FnMut(&PrefixMatchResult) -> Option<&'t str>,
+    credited_path: &'a [ReplayStep],
+    emptied: &'a NodeRef,
+}
+
+enum LfuCredited<'a> {
+    Walk1 {
+        inline: [u64; 16],
+        len: usize,
+        overflow: Vec<u64>,
+    },
+    Retry(&'a mut HashSet<u64, FxBuildHasher>),
+}
+
+impl LfuCredited<'_> {
+    fn walk1() -> Self {
+        Self::Walk1 {
+            inline: [0; 16],
+            len: 0,
+            overflow: Vec::new(),
+        }
+    }
+
+    #[inline(always)]
+    fn contains(&self, creation_time: u64) -> bool {
+        match self {
+            Self::Walk1 { .. } => false,
+            Self::Retry(set) => set.contains(&creation_time),
+        }
+    }
+
+    #[inline(always)]
+    fn record(&mut self, creation_time: u64) {
+        match self {
+            Self::Walk1 {
+                inline,
+                len,
+                overflow,
+            } => match inline.get_mut(*len) {
+                Some(slot) => {
+                    *slot = creation_time;
+                    *len += 1;
+                }
+                None => overflow.push(creation_time),
+            },
+            Self::Retry(set) => {
+                set.insert(creation_time);
+            }
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn into_set(self) -> HashSet<u64, FxBuildHasher> {
+        let mut set = HashSet::with_hasher(FxBuildHasher);
+        if let Self::Walk1 {
+            inline,
+            len,
+            overflow,
+        } = self
+        {
+            set.extend(inline[..len].iter().copied());
+            set.extend(overflow);
+        }
+        set
+    }
 }
 
 enum ReplayOwned {
@@ -1106,9 +1119,7 @@ fn replay_owned_step<'a>(
         let Some(existing) = node.tenant_last_access_time.get(tenant_id) else {
             return ReplayOwned::Missing;
         };
-        let stale = *existing < ts;
-        drop(existing);
-        if stale {
+        if existing < ts {
             return replay_serialized_owned_step(node, expected_parent(), tenant_id, ts, false);
         }
         ReplayOwned::Owned
@@ -1199,14 +1210,15 @@ impl TokenTree {
     }
 
     /// The node takes `path_hash` only when it carries none, so a repair never displaces the hash
-    /// this tree recorded from its own request.
+    /// this tree recorded from its own request. `stamp` is the access's, now for `None`.
     pub fn insert_tokens_with_hash_unless_named(
         &self,
         tokens: &[TokenId],
         tenant: &str,
         path_hash: u64,
+        stamp: Option<u64>,
     ) {
-        self.insert_tokens_hashed(tokens, tenant, Naming::UnlessNamed(path_hash));
+        self.insert_tokens_stamped(tokens, tenant, Naming::UnlessNamed(path_hash), stamp, || {});
     }
 
     /// `false` when no live node carries the hash (evicted or never held); the caller then asks a
@@ -1324,6 +1336,17 @@ impl TokenTree {
     }
 
     fn insert_tokens_hashed(&self, tokens: &[TokenId], tenant: &str, naming: Naming) {
+        self.insert_tokens_stamped(tokens, tenant, naming, None, || {});
+    }
+
+    fn insert_tokens_stamped(
+        &self,
+        tokens: &[TokenId],
+        tenant: &str,
+        naming: Naming,
+        stamp: Option<u64>,
+        before_record: impl FnOnce(),
+    ) {
         let page_size = self.page_size;
         let aligned_len = align_to_page(tokens.len(), page_size);
         if aligned_len == 0 {
@@ -1346,11 +1369,12 @@ impl TokenTree {
             ExtendGuard::unlocked(Arc::clone(&self.root)),
             tokens,
             tenant_id,
-            next_timestamp(),
+            stamp.unwrap_or_else(next_timestamp),
             track_lfu,
             page_size,
         );
 
+        before_record();
         if let Some(end) = ends_at {
             self.record(&end, naming);
         }
@@ -1692,14 +1716,68 @@ impl TokenTree {
             };
         }
         let tokens = &tokens[..aligned_len];
+        let track_lfu = self.eviction_policy == EvictionPolicy::Lfu;
+        let mut walk1 = LfuCredited::walk1();
+        if let Some(result) =
+            self.match_prefix_once::<false>(tokens, input_token_count, track_lfu, &mut walk1)
+        {
+            return result;
+        }
+        let credited = if track_lfu {
+            walk1.into_set()
+        } else {
+            HashSet::with_hasher(FxBuildHasher)
+        };
+        self.match_prefix_retry(tokens, input_token_count, track_lfu, credited)
+    }
 
+    #[cold]
+    #[inline(never)]
+    fn match_prefix_retry(
+        &self,
+        tokens: &[TokenId],
+        input_token_count: usize,
+        track_lfu: bool,
+        mut credited: HashSet<u64, FxBuildHasher>,
+    ) -> PrefixMatchResult {
+        for _ in 0..MAX_HIT_RETRIES {
+            let mut seen = LfuCredited::Retry(&mut credited);
+            if let Some(result) =
+                self.match_prefix_once::<false>(tokens, input_token_count, track_lfu, &mut seen)
+            {
+                return result;
+            }
+            std::hint::spin_loop();
+        }
+        let mut seen = LfuCredited::Retry(&mut credited);
+        self.match_prefix_once::<true>(tokens, input_token_count, track_lfu, &mut seen)
+            .unwrap_or_else(|| PrefixMatchResult {
+                tenant: intern_tenant("empty").into(),
+                matched_token_count: 0,
+                input_token_count,
+                matched_tenants: Vec::new(),
+            })
+    }
+
+    fn match_prefix_once<const CAPTURE: bool>(
+        &self,
+        tokens: &[TokenId],
+        input_token_count: usize,
+        track_lfu: bool,
+        credited: &mut LfuCredited<'_>,
+    ) -> Option<PrefixMatchResult> {
+        let page_size = self.page_size;
         let mut matched_tokens = 0;
         let mut last_tenant: Option<TenantKey> = None;
         let mut last_match_node: Option<NodeRef> = None;
+        let mut last_partial = false;
+        let mut best_keys = [const { None }; MATCHED_TENANTS_CAP];
+        let mut best_len = 0usize;
+        let mut best_matched = 0usize;
+        let mut best_named: Option<TenantKey> = None;
+        let mut best_node: Option<(NodeRef, bool, bool)> = None;
         let mut remaining = tokens;
         let mut current = Arc::clone(&self.root);
-
-        let track_lfu = self.eviction_policy == EvictionPolicy::Lfu;
 
         enum MatchStep {
             Done,
@@ -1740,12 +1818,37 @@ impl TokenTree {
                     if match_len == 0 {
                         MatchStep::Done
                     } else {
-                        let tenant = child.touch_any_tenant(next_timestamp(), track_lfu);
+                        let partial = match_len < child_tokens.len();
+                        let should_lfu = track_lfu && !credited.contains(child.creation_time);
+                        let mut tenant = if partial {
+                            child.tenant_of_part(should_lfu)
+                        } else {
+                            child.touch_any_tenant(next_timestamp(), should_lfu)
+                        };
 
                         if tenant.is_none() {
                             MatchStep::Done
                         } else {
-                            let partial = match_len < child_tokens.len();
+                            if should_lfu {
+                                credited.record(child.creation_time);
+                            }
+                            if CAPTURE {
+                                if let Some(mut named) = tenant.take() {
+                                    let walked = named.clone();
+                                    let mut step_keys = [const { None }; MATCHED_TENANTS_CAP];
+                                    let count = child.capture_hit_keys(&mut named, &mut step_keys);
+                                    if count == 0 {
+                                        break 'probe MatchStep::Done;
+                                    }
+                                    best_keys = step_keys;
+                                    best_len = count;
+                                    best_matched = matched_tokens + match_len;
+                                    best_named = Some(named.clone());
+                                    best_node =
+                                        Some((Arc::clone(&child), named != walked, partial));
+                                    tenant = Some(named);
+                                }
+                            }
                             drop(child_tokens);
                             if partial {
                                 MatchStep::PartialMatch {
@@ -1777,6 +1880,7 @@ impl TokenTree {
                     if let Some(t) = tenant {
                         last_tenant = Some(t);
                         last_match_node = Some(node);
+                        last_partial = true;
                     }
                     break;
                 }
@@ -1796,14 +1900,49 @@ impl TokenTree {
             }
         }
 
-        PrefixMatchResult {
+        if CAPTURE {
+            return Some(match (best_named, best_node) {
+                (Some(named), Some((node, switched, partial))) => {
+                    if !partial && switched {
+                        node.touch_existing_tenant(&named, next_timestamp(), false);
+                    }
+                    let mut matched_tenants = Vec::with_capacity(best_len);
+                    for key in best_keys[..best_len].iter().flatten() {
+                        matched_tenants.push(TenantId::from(key.clone()));
+                    }
+                    PrefixMatchResult {
+                        tenant: named.into(),
+                        matched_token_count: best_matched,
+                        input_token_count,
+                        matched_tenants,
+                    }
+                }
+                _ => PrefixMatchResult {
+                    tenant: intern_tenant("empty").into(),
+                    matched_token_count: 0,
+                    input_token_count,
+                    matched_tenants: Vec::new(),
+                },
+            });
+        }
+
+        let mut matched_tenants = Vec::new();
+        if let (Some(node), Some(named)) = (last_match_node, &mut last_tenant) {
+            let walked = named.clone();
+            matched_tenants = node.matched_tenants(named);
+            if matched_tenants.is_empty() {
+                return None;
+            }
+            if !last_partial && *named != walked {
+                node.touch_existing_tenant(named, next_timestamp(), false);
+            }
+        }
+        Some(PrefixMatchResult {
             tenant: last_tenant.unwrap_or_else(|| intern_tenant("empty")).into(),
             matched_token_count: matched_tokens,
             input_token_count,
-            matched_tenants: last_match_node
-                .map(|node| node.matched_tenants())
-                .unwrap_or_default(),
-        }
+            matched_tenants,
+        })
     }
 
     /// Matches `tokens` and inserts them for `tenant` in one walk down the tree.
@@ -1901,9 +2040,9 @@ impl TokenTree {
         let mut remaining = tokens;
         let mut path: Vec<ReplayStep> = Vec::with_capacity(16);
         let mut current: Option<usize> = None;
-        let mut last_full: Option<usize> = None;
+        // How many steps of the path, from its start, have a tenant.
+        let mut held = 0usize;
         let mut partial: Option<(NodeRef, TenantKey)> = None;
-        let mut match_frozen = false;
 
         enum MatchStep {
             Stop,
@@ -1948,29 +2087,20 @@ impl TokenTree {
                         drop(child_tokens);
                         MatchStep::Stop
                     } else if match_len < child_tokens.len() {
+                        // Under the guard: a split must not come between the match and its tenant.
+                        let tenant = (held == path.len()).then(|| child.tenant_of_part(track_lfu));
                         drop(child_tokens);
-                        if !match_frozen {
-                            if let Some(t) = child.touch_any_tenant(ts, track_lfu) {
-                                matched_tokens += match_len;
-                                partial = Some((child, t));
-                            }
-                            match_frozen = true;
+                        if let Some(t) = tenant.flatten() {
+                            matched_tokens += match_len;
+                            partial = Some((child, t));
                         }
                         MatchStep::Stop
                     } else {
-                        drop(child_tokens);
                         let mut tenant = None;
-                        if !match_frozen {
-                            match child.touch_any_tenant(ts, track_lfu) {
-                                None => {
-                                    match_frozen = true;
-                                }
-                                Some(t) => {
-                                    matched_tokens += match_len;
-                                    tenant = Some(t);
-                                }
-                            }
+                        if held == path.len() {
+                            tenant = child.touch_any_tenant(ts, track_lfu);
                         }
+                        drop(child_tokens);
                         MatchStep::Continue {
                             next: child,
                             advance: match_len,
@@ -1989,7 +2119,8 @@ impl TokenTree {
                     tenant,
                 } => {
                     if tenant.is_some() {
-                        last_full = Some(path.len());
+                        matched_tokens += advance;
+                        held = path.len() + 1;
                     }
                     path.push(ReplayStep {
                         node: next,
@@ -2002,11 +2133,33 @@ impl TokenTree {
             }
         }
 
-        let (matched_key, matched_tenants) = match (&partial, last_full) {
-            (Some((node, t)), _) => (Some(TenantKey::clone(t)), node.matched_tenants()),
-            (None, Some(i)) => (path[i].stamped.clone(), path[i].node.matched_tenants()),
-            (None, None) => (None, Vec::new()),
+        let mut matched_key = None;
+        let mut matched_tenants = Vec::new();
+        let last = match &partial {
+            Some((node, t)) => Some((node, t)),
+            None => path[..held]
+                .last()
+                .and_then(|step| Some((&step.node, step.stamped.as_ref()?))),
         };
+        if let Some((node, t)) = last {
+            let mut named = t.clone();
+            matched_tenants = node.matched_tenants(&mut named);
+            if matched_tenants.is_empty() {
+                let mut retry = RetryInsert {
+                    tokens,
+                    input_token_count,
+                    path_hash,
+                    select,
+                    credited_path: &path[..held],
+                    emptied: node,
+                };
+                return self.retry_match_and_insert(&mut retry, before_record);
+            }
+            if partial.is_none() && named != *t {
+                node.touch_existing_tenant(&named, ts, false);
+            }
+            matched_key = Some(named);
+        }
         let tenant = match &matched_key {
             Some(k) => Arc::clone(k),
             None => intern_tenant("empty").into(),
@@ -2123,6 +2276,30 @@ impl TokenTree {
         result
     }
 
+    #[cold]
+    #[inline(never)]
+    fn retry_match_and_insert<'t>(
+        &self,
+        retry: &mut RetryInsert<'_, 't>,
+        before_record: impl FnOnce(),
+    ) -> PrefixMatchResult {
+        let track_lfu = self.eviction_policy == EvictionPolicy::Lfu;
+        let mut credited = HashSet::with_hasher(FxBuildHasher);
+        if track_lfu {
+            for step in retry.credited_path {
+                credited.insert(step.node.creation_time);
+            }
+            credited.insert(retry.emptied.creation_time);
+        }
+        let result =
+            self.match_prefix_retry(retry.tokens, retry.input_token_count, track_lfu, credited);
+        if let Some(tenant) = (retry.select)(&result) {
+            let naming = retry.path_hash.map_or(Naming::None, Naming::Newest);
+            self.insert_tokens_stamped(retry.tokens, tenant, naming, None, before_record);
+        }
+        result
+    }
+
     /// Cold replay attach: locks `parent`'s leaf guard (verifying it still owns `tenant_id`),
     /// checks the child edge under the shard guard, attaches under `node`'s leaf guard and
     /// `tokens` read guard, and credits newly attached tokens before unlocking.
@@ -2197,7 +2374,7 @@ impl TokenTree {
     }
 
     /// Lower values are evicted first; wrapping u64→i64 casts preserve order since timestamps are
-    /// monotonic counters from 0.
+    /// monotonic counters far below `i64::MAX`.
     fn compute_eviction_priority(&self, node: &Node, last_access_time: u64) -> (i64, u64) {
         match self.eviction_policy {
             EvictionPolicy::Lru => {
@@ -2394,10 +2571,7 @@ impl TokenTree {
             if any_child_has_tenant || Arc::ptr_eq(&node, &self.root) {
                 continue;
             }
-            let stamp = node
-                .tenant_last_access_time
-                .get(tenant_id.as_ref())
-                .map(|ts| *ts);
+            let stamp = node.tenant_last_access_time.get(tenant_id.as_ref());
             if let Some(ts) = stamp {
                 result.push((node, ts));
             }
@@ -2433,22 +2607,24 @@ impl TokenTree {
 
     /// Returns `HasChild` if a child still holds `tenant_id`, `BudgetMet` if `allow_remove`
     /// returned false after locking `tenant_token_count`, else the removed count and parent snapshot.
+    /// The count is zero where the tenant's stamp is not under `before`.
     fn remove_tenant_if_leaf<Q: Hash + Eq + ?Sized>(
         &self,
         node: &NodeRef,
         tenant_id: &Q,
         debit: Debit,
+        before: u64,
         allow_remove: impl FnOnce(usize) -> bool,
     ) -> LeafRemoval<(usize, AncestorLookup)>
     where
         SizeKey: Borrow<Q>,
         TenantKey: Borrow<Q>,
     {
-        let _evict = EvictGuard::lock(node);
+        let _evict = EvictGuard::lock(&node.leaf_state);
         if Self::has_child_with_tenant(node, tenant_id) {
             return LeafRemoval::HasChild;
         }
-        match self.remove_tenant_tokens(node, tenant_id, debit, allow_remove) {
+        match self.remove_tenant_tokens(node, tenant_id, debit, before, allow_remove) {
             Some(removal) => LeafRemoval::Removed(removal),
             None => LeafRemoval::BudgetMet,
         }
@@ -2463,13 +2639,13 @@ impl TokenTree {
         SizeKey: Borrow<Q>,
         TenantKey: Borrow<Q>,
     {
-        let _evict = EvictGuard::lock(node);
+        let _evict = EvictGuard::lock(&node.leaf_state);
         let blockers = Self::collect_tenant_blockers(node, tenant_id);
         if !blockers.is_empty() {
             return Err(blockers);
         }
         Ok(self
-            .remove_tenant_tokens(node, tenant_id, Debit::KeepRoot, |_| true)
+            .remove_tenant_tokens(node, tenant_id, Debit::KeepRoot, u64::MAX, |_| true)
             .unwrap_or((0, AncestorLookup::Root)))
     }
 
@@ -2561,12 +2737,17 @@ impl TokenTree {
         mut after_remove: impl FnMut(),
         mut before_leaf_check: impl FnMut(&NodeRef),
     ) -> LeafRemoval<(usize, AncestorPromotion)> {
-        let (node_tokens, parent_snapshot) =
-            match self.remove_tenant_if_leaf(node, tenant_id.as_ref(), debit, allow_remove) {
-                LeafRemoval::Removed(removal) => removal,
-                LeafRemoval::HasChild => return LeafRemoval::HasChild,
-                LeafRemoval::BudgetMet => return LeafRemoval::BudgetMet,
-            };
+        let (node_tokens, parent_snapshot) = match self.remove_tenant_if_leaf(
+            node,
+            tenant_id.as_ref(),
+            debit,
+            u64::MAX,
+            allow_remove,
+        ) {
+            LeafRemoval::Removed(removal) => removal,
+            LeafRemoval::HasChild => return LeafRemoval::HasChild,
+            LeafRemoval::BudgetMet => return LeafRemoval::BudgetMet,
+        };
         let mut check = |start| {
             self.eligible_tenant_ancestor(
                 start,
@@ -2767,7 +2948,7 @@ impl TokenTree {
                 LeafCheck::UnownedOrDetached
             };
         }
-        match node.tenant_last_access_time.get(tenant).map(|ts| *ts) {
+        match node.tenant_last_access_time.get(tenant) {
             Some(ts) => LeafCheck::Eligible(ts),
             None => LeafCheck::UnownedOrDetached,
         }
@@ -2787,6 +2968,7 @@ impl TokenTree {
         node: &NodeRef,
         tenant_id: &Q,
         debit: Debit,
+        before: u64,
         allow_remove: impl FnOnce(usize) -> bool,
     ) -> Option<(usize, AncestorLookup)>
     where
@@ -2800,37 +2982,60 @@ impl TokenTree {
         if !node.tenant_last_access_time.contains_key(tenant_id) {
             return Some((0, parent_snapshot));
         }
+        let strip = || {
+            let removed = if Arc::ptr_eq(node, &self.root) {
+                self.clear_root_row(tenant_id)
+            } else {
+                node.tenant_last_access_time
+                    .remove_if(tenant_id, |_, stamp| *stamp < before)
+                    .is_some()
+            };
+            if removed {
+                tokens.len()
+            } else {
+                0
+            }
+        };
         // Hold `tenant_token_count` across ownership removal so no concurrent sweep sees the
         // stripped node while its tokens still count toward live budget.
-        let mut count = self.tenant_token_count.get_mut(tenant_id);
-        let cur_count = count.as_deref().copied().unwrap_or(0);
-        if !allow_remove(cur_count) {
-            return None;
-        }
-        // Eviction skips `self.root`, but keep its bit cleared under the shard lock if passed.
-        let removed = if Arc::ptr_eq(node, &self.root) {
-            node.tenant_last_access_time
-                .remove_if(tenant_id, |key, _| {
-                    self.root_tenants.remove(key.slot());
-                    true
-                })
-                .is_some()
-        } else {
-            node.tenant_last_access_time.remove(tenant_id).is_some()
-        };
-        let len = if removed { tokens.len() } else { 0 };
-        drop(tokens);
-        if len > 0 {
-            if let Some(count) = count.as_deref_mut() {
-                let dec = len.min(*count);
+        let mut allow_remove = Some(allow_remove);
+        let mut removed_len = None;
+        self.tenant_token_count
+            .remove_if_mut(tenant_id, |key, count| {
+                if !allow_remove.take().is_some_and(|f| f(*count)) {
+                    return false;
+                }
+                let len = strip();
+                removed_len = Some(len);
+                let dec = match len {
+                    0 => return false,
+                    len => len.min(*count),
+                };
                 *count -= dec;
                 self.total_token_count.fetch_sub(dec, Ordering::Relaxed);
-                if matches!(debit, Debit::ClearRootAtZero) && *count == 0 {
-                    self.clear_root_row(tenant_id);
+                // Only a purge takes the root row before the count reaches zero, so a tenant
+                // already off the root drops its zero row and a live tenant keeps it.
+                if *count == 0 {
+                    let drop_row = match debit {
+                        Debit::ClearRootAtZero => !self.clear_root_row(tenant_id),
+                        Debit::KeepRoot => {
+                            !self.root.tenant_last_access_time.contains_key(tenant_id)
+                        }
+                    };
+                    if drop_row {
+                        self.root_tenants.remove(key.slot());
+                        return true;
+                    }
                 }
+                false
+            });
+        if let Some(allow_remove) = allow_remove {
+            if !allow_remove(0) {
+                return None;
             }
+            removed_len = Some(strip());
         }
-        Some((len, parent_snapshot))
+        removed_len.map(|len| (len, parent_snapshot))
     }
 
     /// Remove empty nodes walking up via parent pointers.
@@ -2851,7 +3056,7 @@ impl TokenTree {
         if !self.is_tenant_leaf(node, tenant_id) {
             return None;
         }
-        let ts = *node.tenant_last_access_time.get(tenant_id.as_ref())?;
+        let ts = node.tenant_last_access_time.get(tenant_id.as_ref())?;
         Some((Arc::clone(node), ts))
     }
 
@@ -2949,20 +3154,23 @@ impl TokenTree {
     #[inline(never)]
     fn restore_root_row(&self, tenant: &TenantKey) {
         let rows = &self.root.tenant_last_access_time;
-        let _root = rows.entry(TenantKey::clone(tenant)).or_insert(0);
+        let _root = rows.ensure_zero_guard(tenant);
         self.root_tenants.insert(tenant.slot());
     }
 
     /// Callers holding a `tenant_token_count` guard match `ensure_root_rows_cold` lock order:
     /// `tenant_token_count` then `root.tenant_last_access_time`.
-    fn clear_root_row<Q: Hash + Eq + ?Sized>(&self, tenant: &Q)
+    fn clear_root_row<Q: Hash + Eq + ?Sized>(&self, tenant: &Q) -> bool
     where
         TenantKey: Borrow<Q>,
     {
-        self.root.tenant_last_access_time.remove_if(tenant, |k, _| {
-            self.root_tenants.remove(k.slot());
-            true
-        });
+        self.root
+            .tenant_last_access_time
+            .remove_if(tenant, |k, _| {
+                self.root_tenants.remove(k.slot());
+                true
+            })
+            .is_some()
     }
 
     #[cfg(test)]
@@ -3401,6 +3609,62 @@ impl TokenTree {
     const MAX_EVICTION_PASSES: usize = 32;
     const MAX_NON_SHRINKING_PASSES: usize = 3;
 
+    /// Takes a stamp that no access gets, as a cutoff for [`Self::evict_idle`].
+    pub fn next_stamp() -> u64 {
+        GLOBAL_TIMESTAMP.fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// As [`crate::Tree::evict_idle`], whatever the eviction policy.
+    pub fn evict_idle(&self, cutoff: u64) {
+        let mut nodes = vec![Arc::clone(&self.root)];
+        let mut next = 0;
+        while let Some(node) = nodes.get(next).cloned() {
+            nodes.extend(node.children.iter().map(|child| Arc::clone(child.value())));
+            next += 1;
+        }
+        // Children first, so one visit settles a node.
+        for node in nodes.iter().skip(1).rev() {
+            let stamps = &node.tenant_last_access_time;
+            let mut idle: HashSet<_, FxBuildHasher> = stamps
+                .iter()
+                .filter(|entry| *entry.value() < cutoff)
+                .map(|entry| TenantKey::clone(entry.key()))
+                .collect();
+            // A match stamps any one tenant of a node, so a branch may be fresher than its prefix.
+            for child in &node.children {
+                if idle.is_empty() {
+                    break;
+                }
+                for entry in &child.value().tenant_last_access_time {
+                    idle.remove(entry.key());
+                }
+            }
+            for tenant in idle {
+                self.remove_tenant_if_leaf(node, &tenant, Debit::ClearRootAtZero, cutoff, |_| true);
+            }
+            self.detach_empty_ancestors(node);
+        }
+        self.hashed.retain(|_, node| node.strong_count() > 0);
+        drop(nodes);
+        self.drop_evicted_tails();
+    }
+
+    /// A prefix split off an edge may view all of it and so keep an evicted rest in memory.
+    fn drop_evicted_tails(&self) {
+        let mut stack = vec![Arc::clone(&self.root)];
+        while let Some(node) = stack.pop() {
+            stack.extend(node.children.iter().map(|child| Arc::clone(child.value())));
+            let has_dead_tail = |span: &TokenSpan| {
+                span.start as usize + span.len() < span.buf.len()
+                    && Arc::strong_count(&span.buf) == 1
+            };
+            if has_dead_tail(&node.tokens.read()) {
+                let mut tokens = node.tokens.write();
+                *tokens = TokenSpan::from_slice(&tokens);
+            }
+        }
+    }
+
     /// Evict cache entries until the tree-wide token total is at or under `max_size`.
     pub fn evict_tenant_by_size(&self, max_size: usize) {
         self.evict_tenant_by_size_inner(max_size, || {});
@@ -3450,14 +3714,17 @@ impl TokenTree {
                     continue;
                 };
                 promoted.remove(&(Arc::as_ptr(&node) as usize, TenantKey::clone(&tenant)));
-                let (node_tokens, _) =
-                    match self.remove_tenant_if_leaf(&node, &tenant, Debit::ClearRootAtZero, |_| {
-                        self.total_token_size() > max_size
-                    }) {
-                        LeafRemoval::Removed(removal) => removal,
-                        LeafRemoval::HasChild => continue,
-                        LeafRemoval::BudgetMet => break,
-                    };
+                let (node_tokens, _) = match self.remove_tenant_if_leaf(
+                    &node,
+                    &tenant,
+                    Debit::ClearRootAtZero,
+                    u64::MAX,
+                    |_| self.total_token_size() > max_size,
+                ) {
+                    LeafRemoval::Removed(removal) => removal,
+                    LeafRemoval::HasChild => continue,
+                    LeafRemoval::BudgetMet => break,
+                };
                 let Some(parent) = (if node_tokens == 0 {
                     match self.nearest_tenant_ancestor(&node, &tenant) {
                         AncestorLookup::Found(parent) => Some(parent),
@@ -3507,7 +3774,7 @@ impl TokenTree {
                 {
                     continue;
                 }
-                if let Some(parent_ts) = parent.tenant_last_access_time.get(&tenant).map(|ts| *ts) {
+                if let Some(parent_ts) = parent.tenant_last_access_time.get(&tenant) {
                     promoted.insert(key);
                     let priority = self.compute_eviction_priority(&parent, parent_ts);
                     leaf_data.push(Some((parent, tenant)));
@@ -3590,11 +3857,7 @@ impl TokenTree {
             } else {
                 // The tenants are named first, so the stamp map's guard ends with the list and no
                 // child is probed under it.
-                let tenants: Vec<(TenantKey, u64)> = node
-                    .tenant_last_access_time
-                    .iter()
-                    .map(|entry| (TenantKey::clone(entry.key()), *entry.value()))
-                    .collect();
+                let tenants = node.tenant_last_access_time.iter();
                 let node_ptr = Arc::as_ptr(&node) as usize;
                 pins.push(Arc::downgrade(&node));
                 for child in children {
@@ -3605,7 +3868,11 @@ impl TokenTree {
                             .push(Arc::downgrade(child));
                     }
                 }
-                for (tenant, ts) in tenants {
+                for TenantEntry {
+                    key: tenant,
+                    timestamp: ts,
+                } in tenants
+                {
                     let key = (node_ptr, tenant);
                     if !witnesses.contains_key(&key) {
                         result.push((Arc::clone(&node), key.1, ts));
@@ -3819,13 +4086,7 @@ impl Iterator for EntriesIter {
 }
 
 fn snapshot_tenants(node: &NodeRef) -> Vec<(TenantId, u64)> {
-    let mut tenants: Vec<(TenantId, u64)> = node
-        .tenant_last_access_time
-        .iter()
-        .map(|entry| (Arc::clone(entry.key()), *entry.value()))
-        .collect();
-    tenants.sort_by(|a, b| a.0.cmp(&b.0));
-    tenants
+    node.tenant_last_access_time.snapshot_sorted()
 }
 
 fn collect_sorted_children(node: &NodeRef) -> Vec<NodeRef> {

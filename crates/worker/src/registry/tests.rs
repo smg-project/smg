@@ -364,6 +364,97 @@ fn a_put_promoting_to_ready_keeps_the_failed_predecessor_unroutable_until_index_
     assert!(registry.get_by_model("old-model").is_empty());
     assert_eq!(registry.get_by_model("new-model").len(), 1);
     assert_eq!(replacement.status(), WorkerStatus::Ready);
+
+    // Repeat the same index-before-Ready ordering check inside `batch_membership_atomic`,
+    // and confirm a replacement whose status moves (Draining) before flush is not promoted.
+    let registry_atomic = Arc::new(WorkerRegistry::new());
+    let old_a: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("http://worker-swap-atomic-a:8080")
+            .worker_type(WorkerType::Regular)
+            .model(ModelCard::new("old-model"))
+            .health_config(no_health_check())
+            .build(),
+    );
+    let old_b: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("http://worker-swap-atomic-b:8080")
+            .worker_type(WorkerType::Regular)
+            .model(ModelCard::new("old-model-b"))
+            .health_config(no_health_check())
+            .build(),
+    );
+    let id_a = registry_atomic.register(Arc::clone(&old_a)).unwrap();
+    let id_b = registry_atomic.register(Arc::clone(&old_b)).unwrap();
+    registry_atomic.transition_status(&id_a, WorkerStatus::Failed);
+    registry_atomic.transition_status(&id_b, WorkerStatus::Failed);
+    let rev_a = old_a.revision();
+    let rev_b = old_b.revision();
+
+    let observed_a = Arc::new(AtomicBool::new(false));
+    let old_indexed_a = Arc::new(AtomicBool::new(true));
+    let new_indexed_a = Arc::new(AtomicBool::new(false));
+    let rep_a: Arc<dyn Worker> = Arc::new(InspectOnReady {
+        inner: Arc::new(
+            BasicWorkerBuilder::new("http://worker-swap-atomic-a:8080")
+                .worker_type(WorkerType::Regular)
+                .model(ModelCard::new("new-model"))
+                .health_config(no_health_check())
+                .build(),
+        ),
+        registry: Arc::clone(&registry_atomic),
+        observed_ready: Arc::clone(&observed_a),
+        old_model_indexed_on_ready: Arc::clone(&old_indexed_a),
+        new_model_indexed_on_ready: Arc::clone(&new_indexed_a),
+    });
+    let rep_b: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("http://worker-swap-atomic-b:8080")
+            .worker_type(WorkerType::Regular)
+            .model(ModelCard::new("new-model-b"))
+            .health_config(no_health_check())
+            .build(),
+    );
+    registry_atomic.batch_membership_atomic(2, || {
+        assert!(registry_atomic.replace_claiming_local_unless_draining(
+            &id_a,
+            Arc::clone(&rep_a),
+            rev_a,
+        ));
+        assert!(
+            !observed_a.load(Ordering::SeqCst),
+            "Ready promotion must wait until atomic batch publication"
+        );
+        assert_eq!(
+            old_a.status(),
+            WorkerStatus::Failed,
+            "failed predecessor must remain unroutable while old-model stays published"
+        );
+        assert!(registry_atomic.replace_claiming_local_unless_draining(
+            &id_b,
+            Arc::clone(&rep_b),
+            rev_b,
+        ));
+        assert_eq!(
+            registry_atomic.transition_status(&id_b, WorkerStatus::Draining),
+            Some((WorkerStatus::Failed, WorkerStatus::Draining))
+        );
+    });
+    assert!(
+        observed_a.load(Ordering::SeqCst),
+        "deferred promotion must run at atomic batch flush"
+    );
+    assert!(
+        !old_indexed_a.load(Ordering::SeqCst),
+        "old-model must be removed from the live index before Ready is written in atomic batch"
+    );
+    assert!(
+        new_indexed_a.load(Ordering::SeqCst),
+        "new-model must be indexed before Ready is written in atomic batch"
+    );
+    assert_eq!(rep_a.status(), WorkerStatus::Ready);
+    assert_eq!(
+        rep_b.status(),
+        WorkerStatus::Draining,
+        "deferred promotion must recheck status and not overwrite Draining"
+    );
 }
 
 #[test]
@@ -5793,6 +5884,80 @@ fn group_summary_stays_aligned_when_generation_build_panics() {
         "remove unwind must keep summary aligned with model_index"
     );
     assert_eq!(registry.indexed_group_keys(&w_ok), vec![key("m-occ")]);
+
+    // Repeat the same panic-alignment invariants inside `batch_membership_atomic`.
+    let atomic_reg = super::WorkerRegistry::<PanickingGen>::new();
+    let w_av = make("http://panic-atomic-vacant:8000", "m-av", Some(2));
+    let w_av2 = make("http://panic-atomic-vacant-2:8000", "m-av", Some(3));
+    let mut av_id = None;
+    let mut av2_id = None;
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        atomic_reg.batch_membership_atomic(2, || {
+            av_id = atomic_reg.register(Arc::clone(&w_av));
+            av2_id = atomic_reg.register(Arc::clone(&w_av2));
+            PANIC_AFTER.set(Some(0));
+        });
+    }));
+    assert!(res.is_err(), "atomic vacant build must unwind");
+    assert!(atomic_reg.get_by_model("m-av").is_empty());
+    assert_eq!(
+        atomic_reg.load_group_summary(&key("m-av")),
+        WorkerGroupSummary::default(),
+        "atomic vacant add unwind must leave summary empty"
+    );
+    assert!(
+        atomic_reg.indexed_group_keys(&w_av).is_empty(),
+        "atomic vacant add unwind must leave reverse index empty"
+    );
+    if let Some(id) = av_id {
+        assert!(atomic_reg.remove(&id).is_some());
+    }
+    assert_eq!(atomic_reg.get_by_model("m-av").len(), 1);
+    assert_eq!(
+        atomic_reg.load_group_summary(&key("m-av")),
+        WorkerGroupSummary {
+            member_count: 1,
+            min_load_monitor_interval_secs: Some(3),
+        },
+        "subsequent write after atomic build panic recovers surviving staged member"
+    );
+    assert!(atomic_reg.indexed_group_keys(&w_av).is_empty());
+    assert_eq!(atomic_reg.indexed_group_keys(&w_av2), vec![key("m-av")]);
+    if let Some(id) = av2_id {
+        assert!(atomic_reg.remove(&id).is_some());
+    }
+    assert!(atomic_reg.get_by_model("m-av").is_empty());
+    assert_eq!(
+        atomic_reg.load_group_summary(&key("m-av")),
+        WorkerGroupSummary::default(),
+        "removing surviving staged worker must leave no phantom summary"
+    );
+
+    let w_aok = make("http://panic-atomic-ok:8000", "m-aocc", Some(10));
+    let id_aok = atomic_reg.register(Arc::clone(&w_aok)).unwrap();
+    let w_afail = make("http://panic-atomic-fail:8000", "m-aocc", Some(2));
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        atomic_reg.batch_membership_atomic(2, || {
+            atomic_reg.register(Arc::clone(&w_afail));
+            atomic_reg.remove(&id_aok);
+            PANIC_AFTER.set(Some(0));
+        });
+    }));
+    assert!(res.is_err(), "atomic occupied build must unwind");
+    assert_eq!(atomic_reg.get_by_model("m-aocc").len(), 1);
+    assert_eq!(
+        atomic_reg.load_group_summary(&key("m-aocc")),
+        WorkerGroupSummary {
+            member_count: 1,
+            min_load_monitor_interval_secs: Some(10),
+        },
+        "atomic occupied unwind must keep summary aligned with model_index"
+    );
+    assert!(
+        atomic_reg.indexed_group_keys(&w_afail).is_empty(),
+        "atomic occupied unwind must not track failed worker"
+    );
+    assert_eq!(atomic_reg.indexed_group_keys(&w_aok), vec![key("m-aocc")]);
 }
 
 #[test]
@@ -6859,4 +7024,1768 @@ fn ranked_dp_bases_track_register_replace_and_remove() {
     assert!(!registry.has_ranked_dp_base(base));
     assert!(registry.ranked_dp_bases.is_empty());
     assert!(registry.remove(&plain_id).is_some());
+}
+
+#[test]
+fn readiness_observer_can_start_atomic_batch_outside_gate() {
+    use std::{
+        sync::{
+            atomic::{AtomicUsize, Ordering},
+            mpsc,
+        },
+        thread,
+        time::Duration,
+    };
+
+    use crate::runtime::WorkerReadinessObserver;
+
+    #[derive(Debug)]
+    struct BatchingObserver {
+        registry: Arc<WorkerRegistry>,
+        calls: AtomicUsize,
+    }
+
+    impl WorkerReadinessObserver for BatchingObserver {
+        fn on_readiness_changed(&self) {
+            let n = self.calls.fetch_add(1, Ordering::SeqCst);
+            if n < 4 {
+                self.registry.batch_membership_atomic(2, || {
+                    let u1 = format!("http://obs-batch-{n}-a:8080");
+                    let u2 = format!("http://obs-batch-{n}-b:8080");
+                    let _ = self.registry.register(Arc::new(
+                        BasicWorkerBuilder::new(&u1)
+                            .model(ModelCard::new("obs-m"))
+                            .health_config(no_health_check())
+                            .build(),
+                    ));
+                    let _ = self.registry.register(Arc::new(
+                        BasicWorkerBuilder::new(&u2)
+                            .model(ModelCard::new("obs-m"))
+                            .health_config(no_health_check())
+                            .build(),
+                    ));
+                });
+            }
+        }
+    }
+
+    let (done_tx, done_rx) = mpsc::channel();
+    let handle = thread::spawn(move || {
+        let registry = Arc::new(WorkerRegistry::new());
+        let observer = Arc::new(BatchingObserver {
+            registry: Arc::clone(&registry),
+            calls: AtomicUsize::new(0),
+        });
+
+        let w_remove: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("http://obs-remove:8080")
+                .model(ModelCard::new("m"))
+                .health_config(no_health_check())
+                .build(),
+        );
+        let id_remove = registry.register(Arc::clone(&w_remove)).expect("reg");
+        let _g1 = w_remove
+            .runtime_state()
+            .expect("rt")
+            .register_readiness_observer(Arc::clone(&observer) as Arc<dyn WorkerReadinessObserver>);
+        assert!(registry.remove(&id_remove).is_some());
+
+        let w_replace: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("http://obs-replace:8080")
+                .model(ModelCard::new("m"))
+                .health_config(no_health_check())
+                .build(),
+        );
+        let id_replace = registry.register(Arc::clone(&w_replace)).expect("reg");
+        let _g2 = w_replace
+            .runtime_state()
+            .expect("rt")
+            .register_readiness_observer(Arc::clone(&observer) as Arc<dyn WorkerReadinessObserver>);
+        let next: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("http://obs-replace:8080")
+                .model(ModelCard::new("m"))
+                .build(),
+        );
+        assert_eq!(
+            registry.register_or_replace_starting_anew(next, false),
+            id_replace
+        );
+
+        let w_reg: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("http://obs-register:8080")
+                .model(ModelCard::new("m"))
+                .health_config(no_health_check())
+                .build(),
+        );
+        let reg_rt = w_reg.runtime_state().expect("rt");
+        reg_rt.set_status(WorkerStatus::Failed);
+        let _g_reg = reg_rt
+            .register_readiness_observer(Arc::clone(&observer) as Arc<dyn WorkerReadinessObserver>);
+        assert!(registry.register(Arc::clone(&w_reg)).is_some());
+
+        let w_batch: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("http://obs-batch-remove:8080")
+                .model(ModelCard::new("m"))
+                .health_config(no_health_check())
+                .build(),
+        );
+        let id_batch = registry.register(Arc::clone(&w_batch)).expect("reg");
+        let _g3 = w_batch
+            .runtime_state()
+            .expect("rt")
+            .register_readiness_observer(Arc::clone(&observer) as Arc<dyn WorkerReadinessObserver>);
+        registry.batch_membership_atomic(2, || {
+            assert!(registry.remove(&id_batch).is_some());
+            assert!(registry
+                .register(Arc::new(
+                    BasicWorkerBuilder::new("http://obs-batch-peer:8080")
+                        .model(ModelCard::new("m"))
+                        .health_config(no_health_check())
+                        .build(),
+                ))
+                .is_some());
+        });
+
+        assert_eq!(observer.calls.load(Ordering::SeqCst), 4);
+        assert_eq!(registry.get_by_model("obs-m").len(), 8);
+        let _ = done_tx.send(());
+    });
+
+    done_rx
+        .recv_timeout(Duration::from_secs(3))
+        .expect("reentrant readiness observer calling batch_membership_atomic must not deadlock");
+    handle.join().expect("worker thread finished");
+}
+
+#[test]
+fn remove_if_condition_can_register_while_atomic_batch_waits() {
+    use std::{sync::mpsc, thread, time::Duration};
+
+    let registry = Arc::new(WorkerRegistry::new());
+    let w_a: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("http://reentrant-read-a:8080")
+            .model(ModelCard::new("m"))
+            .health_config(no_health_check())
+            .build(),
+    );
+    let id_a = registry.register(w_a).expect("register a");
+
+    let (cond_tx, cond_rx) = mpsc::channel();
+    let (batch_go_tx, batch_go_rx) = mpsc::channel();
+    let (done_tx, done_rx) = mpsc::channel();
+
+    let reg1 = Arc::clone(&registry);
+    let id_a_copy = id_a.clone();
+    let t1 = thread::spawn(move || {
+        let removed = reg1.remove_if(&id_a_copy, |_| {
+            let _ = cond_tx.send(());
+            let _ = batch_go_rx.recv_timeout(Duration::from_secs(2));
+            thread::sleep(Duration::from_millis(50));
+            let w_b: Arc<dyn Worker> = Arc::new(
+                BasicWorkerBuilder::new("http://reentrant-read-b:8080")
+                    .model(ModelCard::new("m"))
+                    .health_config(no_health_check())
+                    .build(),
+            );
+            assert!(reg1.register(w_b).is_some());
+            true
+        });
+        assert!(removed.is_some());
+        let _ = done_tx.send(());
+    });
+
+    cond_rx
+        .recv_timeout(Duration::from_secs(3))
+        .expect("remove_if condition entered");
+    let reg2 = Arc::clone(&registry);
+    let (t2_done_tx, t2_done_rx) = mpsc::channel();
+    let t2 = thread::spawn(move || {
+        let _ = batch_go_tx.send(());
+        reg2.batch_membership_atomic(2, || {
+            let w_c: Arc<dyn Worker> = Arc::new(
+                BasicWorkerBuilder::new("http://reentrant-read-c:8080")
+                    .model(ModelCard::new("m"))
+                    .health_config(no_health_check())
+                    .build(),
+            );
+            let w_d: Arc<dyn Worker> = Arc::new(
+                BasicWorkerBuilder::new("http://reentrant-read-d:8080")
+                    .model(ModelCard::new("m"))
+                    .health_config(no_health_check())
+                    .build(),
+            );
+            assert!(reg2.register(w_c).is_some());
+            assert!(reg2.register(w_d).is_some());
+        });
+        let _ = t2_done_tx.send(());
+    });
+
+    done_rx
+        .recv_timeout(Duration::from_secs(3))
+        .expect("nested register inside remove_if must not deadlock behind waiting atomic batch");
+    t2_done_rx
+        .recv_timeout(Duration::from_secs(3))
+        .expect("waiting atomic batch must finish once remove_if returns");
+    t1.join().expect("t1 finished");
+    t2.join().expect("t2 finished");
+}
+
+#[test]
+#[tracing_test::traced_test]
+fn atomic_batch_warns_on_divergent_sampling_defaults() {
+    let registry = WorkerRegistry::new();
+    registry.batch_membership_atomic(2, || {
+        assert!(registry
+            .register(worker_with_sampling_defaults(
+                "grpc://atomic-samp-a:8080",
+                "m-samp",
+                WorkerType::Regular,
+                ConnectionMode::Grpc,
+                Some(r#"{"temperature":0.1}"#),
+            ))
+            .is_some());
+        assert!(registry
+            .register(worker_with_sampling_defaults(
+                "grpc://atomic-samp-b:8080",
+                "m-samp",
+                WorkerType::Regular,
+                ConnectionMode::Grpc,
+                Some(r#"{"temperature":0.9}"#),
+            ))
+            .is_some());
+    });
+
+    logs_assert(|lines: &[&str]| {
+        if lines.iter().any(|line| {
+            line.contains(
+                "Divergent default sampling params reported by workers in the same routing group",
+            )
+        }) {
+            Ok(())
+        } else {
+            Err("missing divergent default sampling params warning for atomic batch".to_string())
+        }
+    });
+}
+
+#[test]
+fn remove_if_condition_rejects_nested_batch_membership_atomic_without_partial_publish() {
+    use std::{
+        panic::{catch_unwind, AssertUnwindSafe},
+        sync::{
+            atomic::{AtomicBool, Ordering},
+            mpsc,
+        },
+        thread,
+        time::Duration,
+    };
+
+    let registry = Arc::new(WorkerRegistry::new());
+    let w_a: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("http://nested-atomic-a:8080")
+            .model(ModelCard::new("m"))
+            .health_config(no_health_check())
+            .build(),
+    );
+    let id_a = registry.register(w_a).expect("register a");
+
+    let (done_tx, done_rx) = mpsc::channel();
+    let saw_b_before_c = Arc::new(AtomicBool::new(false));
+    let saw_flag = Arc::clone(&saw_b_before_c);
+    let reg = Arc::clone(&registry);
+    let id_a_copy = id_a.clone();
+    let handle = thread::spawn(move || {
+        let res = catch_unwind(AssertUnwindSafe(|| {
+            reg.remove_if(&id_a_copy, |_| {
+                reg.batch_membership_atomic(2, || {
+                    let w_b: Arc<dyn Worker> = Arc::new(
+                        BasicWorkerBuilder::new("http://nested-atomic-b:8080")
+                            .model(ModelCard::new("m"))
+                            .health_config(no_health_check())
+                            .build(),
+                    );
+                    let w_c: Arc<dyn Worker> = Arc::new(
+                        BasicWorkerBuilder::new("http://nested-atomic-c:8080")
+                            .model(ModelCard::new("m"))
+                            .health_config(no_health_check())
+                            .build(),
+                    );
+                    assert!(reg.register(w_b).is_some());
+                    if reg
+                        .get_by_model("m")
+                        .iter()
+                        .any(|w| w.url() == "http://nested-atomic-b:8080")
+                    {
+                        saw_flag.store(true, Ordering::SeqCst);
+                    }
+                    assert!(reg.register(w_c).is_some());
+                });
+                true
+            })
+        }));
+        let _ = done_tx.send(res.is_err());
+    });
+
+    let rejected = done_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("remove_if predicate calling batch_membership_atomic must not deadlock");
+    handle.join().expect("remove_if thread finished");
+    assert!(
+        !saw_b_before_c.load(Ordering::SeqCst),
+        "B must never be published before C inside nested batch_membership_atomic"
+    );
+    assert!(
+        rejected,
+        "batch_membership_atomic inside remove_if must reject unsupported nesting before executing writes"
+    );
+    assert!(registry.get(&id_a).is_some(), "A remains registered");
+    assert_eq!(registry.get_by_model("m").len(), 1);
+
+    let saw_inner_b = AtomicBool::new(false);
+    registry.batch_membership_atomic(3, || {
+        let removed = registry.remove_if(&id_a, |_| {
+            registry.batch_membership_atomic(2, || {
+                let w_b: Arc<dyn Worker> = Arc::new(
+                    BasicWorkerBuilder::new("http://nested-atomic-b:8080")
+                        .model(ModelCard::new("m"))
+                        .health_config(no_health_check())
+                        .build(),
+                );
+                let w_c: Arc<dyn Worker> = Arc::new(
+                    BasicWorkerBuilder::new("http://nested-atomic-c:8080")
+                        .model(ModelCard::new("m"))
+                        .health_config(no_health_check())
+                        .build(),
+                );
+                assert!(registry.register(w_b).is_some());
+                if registry
+                    .get_by_model("m")
+                    .iter()
+                    .any(|w| w.url() == "http://nested-atomic-b:8080")
+                {
+                    saw_inner_b.store(true, Ordering::SeqCst);
+                }
+                assert!(registry.register(w_c).is_some());
+            });
+            true
+        });
+        assert!(removed.is_some());
+    });
+    assert!(
+        !saw_inner_b.load(Ordering::SeqCst),
+        "nested batch_membership_atomic inside an outer atomic batch must stay atomic"
+    );
+    assert!(registry.get(&id_a).is_none());
+    assert_eq!(registry.get_by_model("m").len(), 2);
+}
+
+#[test]
+fn deferred_ready_promotion_cancelled_by_intervening_failed_not_ready_failed_cycle() {
+    let registry = WorkerRegistry::new();
+    let old_a: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("http://promo-aba-a:8080")
+            .worker_type(WorkerType::Regular)
+            .model(ModelCard::new("old-a"))
+            .health_config(no_health_check())
+            .build(),
+    );
+    let old_c: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("http://promo-aba-c:8080")
+            .worker_type(WorkerType::Regular)
+            .model(ModelCard::new("old-c"))
+            .health_config(no_health_check())
+            .build(),
+    );
+    let id_a = registry.register(Arc::clone(&old_a)).expect("register a");
+    let id_c = registry.register(Arc::clone(&old_c)).expect("register c");
+    registry.transition_status(&id_a, WorkerStatus::Failed);
+    registry.transition_status(&id_c, WorkerStatus::Failed);
+    let rev_a = old_a.revision();
+    let rev_c = old_c.revision();
+
+    let rep_a: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("http://promo-aba-a:8080")
+            .worker_type(WorkerType::Regular)
+            .model(ModelCard::new("new-a"))
+            .health_config(no_health_check())
+            .build(),
+    );
+    let rep_c: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("http://promo-aba-c:8080")
+            .worker_type(WorkerType::Regular)
+            .model(ModelCard::new("new-c"))
+            .health_config(no_health_check())
+            .build(),
+    );
+
+    registry.batch_membership_atomic(2, || {
+        assert!(registry.replace_claiming_local_unless_draining(&id_a, Arc::clone(&rep_a), rev_a,));
+        assert_eq!(
+            registry.transition_status(&id_a, WorkerStatus::NotReady),
+            Some((WorkerStatus::Failed, WorkerStatus::NotReady))
+        );
+        assert_eq!(
+            registry.transition_status(&id_a, WorkerStatus::Failed),
+            Some((WorkerStatus::NotReady, WorkerStatus::Failed))
+        );
+
+        assert!(registry.replace_claiming_local_unless_draining(&id_c, Arc::clone(&rep_c), rev_c,));
+        rep_c.set_status(WorkerStatus::NotReady);
+        rep_c.set_status(WorkerStatus::Failed);
+    });
+
+    assert_eq!(
+        rep_a.status(),
+        WorkerStatus::Failed,
+        "intervening Failed -> NotReady -> Failed via transition_status must cancel deferred Ready promotion"
+    );
+    assert_eq!(
+        rep_c.status(),
+        WorkerStatus::Failed,
+        "intervening Failed -> NotReady -> Failed via direct set_status must cancel deferred Ready promotion"
+    );
+}
+
+#[test]
+fn concurrent_status_change_never_overtakes_atomic_batch_replaced_event() {
+    use std::{sync::mpsc, thread, time::Duration};
+
+    let registry = Arc::new(WorkerRegistry::new());
+    let old_a: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("http://event-order-a:8080")
+            .worker_type(WorkerType::Regular)
+            .model(ModelCard::new("old-eo-a"))
+            .health_config(no_health_check())
+            .build(),
+    );
+    let old_b: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("http://event-order-b:8080")
+            .worker_type(WorkerType::Regular)
+            .model(ModelCard::new("old-eo-b"))
+            .health_config(no_health_check())
+            .build(),
+    );
+    let id_a = registry.register(Arc::clone(&old_a)).expect("register a");
+    let id_b = registry.register(Arc::clone(&old_b)).expect("register b");
+    registry.transition_status(&id_a, WorkerStatus::Failed);
+    let rev_a = old_a.revision();
+
+    let mut rx = registry.subscribe_events();
+
+    let (reached_tx, reached_rx) = mpsc::channel();
+    let (resume_tx, resume_rx) = mpsc::channel();
+    registry
+        .transition_test_hooks
+        .lock()
+        .before_atomic_event_flush = Some((reached_tx, resume_rx));
+
+    let rep_a: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("http://event-order-a:8080")
+            .worker_type(WorkerType::Regular)
+            .model(ModelCard::new("new-eo-a"))
+            .health_config(no_health_check())
+            .build(),
+    );
+    let rep_b: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("http://event-order-b:8080")
+            .worker_type(WorkerType::Regular)
+            .model(ModelCard::new("new-eo-b"))
+            .health_config(no_health_check())
+            .build(),
+    );
+
+    let batch_reg = Arc::clone(&registry);
+    let id_a_batch = id_a.clone();
+    let id_b_batch = id_b.clone();
+    thread::scope(|scope| {
+        let writer = scope.spawn(move || {
+            batch_reg.batch_membership_atomic(2, || {
+                assert!(batch_reg.replace_claiming_local_unless_draining(
+                    &id_a_batch,
+                    rep_a,
+                    rev_a,
+                ));
+                assert!(batch_reg.replace(&id_b_batch, rep_b));
+            });
+        });
+
+        reached_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("paused before atomic event flush");
+
+        assert_eq!(
+            registry.transition_status(&id_a, WorkerStatus::NotReady),
+            Some((WorkerStatus::Ready, WorkerStatus::NotReady))
+        );
+
+        resume_tx.send(()).expect("resume event flush");
+        writer.join().expect("atomic batch finished");
+    });
+
+    let mut events = Vec::new();
+    while let Ok(ev) = rx.try_recv() {
+        events.push(ev);
+    }
+    let replaced_pos = events
+        .iter()
+        .position(|ev| matches!(ev, WorkerEvent::Replaced { worker_id, .. } if *worker_id == id_a))
+        .expect("Replaced event for id_a must be delivered");
+    let status_pos = events
+        .iter()
+        .position(|ev| {
+            matches!(
+                ev,
+                WorkerEvent::StatusChanged {
+                    worker_id,
+                    old_status: WorkerStatus::Ready,
+                    new_status: WorkerStatus::NotReady,
+                    ..
+                } if *worker_id == id_a
+            )
+        })
+        .expect("StatusChanged event for id_a must be delivered");
+    assert!(
+        replaced_pos < status_pos,
+        "StatusChanged must not overtake Replaced (replaced_pos={replaced_pos}, status_pos={status_pos})"
+    );
+}
+
+#[test]
+fn fleet_build_panic_preserves_pending_ready_promotions_and_worker_events() {
+    use std::cell::Cell;
+
+    thread_local! {
+        static PANIC_AFTER: Cell<Option<usize>> = const { Cell::new(None) };
+    }
+
+    #[derive(Debug)]
+    struct PanickingGen(Arc<[Arc<dyn Worker>]>);
+
+    impl Generation for PanickingGen {
+        fn of(members: Arc<[Arc<dyn Worker>]>) -> Self {
+            if let Some(remaining) = PANIC_AFTER.get() {
+                if remaining == 0 {
+                    PANIC_AFTER.set(None);
+                    panic!("injected fleet generation build failure");
+                }
+                PANIC_AFTER.set(Some(remaining - 1));
+            }
+            Self(members)
+        }
+
+        fn members(&self) -> &Arc<[Arc<dyn Worker>]> {
+            &self.0
+        }
+    }
+
+    let make = |url: &str, model: &str| -> Arc<dyn Worker> {
+        Arc::new(
+            BasicWorkerBuilder::new(url)
+                .worker_type(WorkerType::Regular)
+                .model(ModelCard::new(model))
+                .health_config(no_health_check())
+                .build(),
+        )
+    };
+
+    let registry = super::WorkerRegistry::<PanickingGen>::new();
+    let old_a = make("http://fleet-panic-a:8080", "m-old-a");
+    let old_b = make("http://fleet-panic-b:8080", "m-old-b");
+    let id_a = registry.register(Arc::clone(&old_a)).expect("register a");
+    let id_b = registry.register(Arc::clone(&old_b)).expect("register b");
+    registry.transition_status(&id_a, WorkerStatus::Failed);
+    let rev_a = old_a.revision();
+
+    let mut rx = registry.subscribe_events();
+
+    let rep_a = make("http://fleet-panic-a:8080", "m-new-a");
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        registry.batch_membership_atomic(2, || {
+            assert!(registry.replace_claiming_local_unless_draining(
+                &id_a,
+                Arc::clone(&rep_a),
+                rev_a,
+            ));
+            assert!(registry.remove(&id_b).is_some());
+            PANIC_AFTER.set(Some(1));
+        });
+    }));
+    assert!(res.is_err(), "fleet generation build must unwind");
+    assert_eq!(
+        rep_a.status(),
+        WorkerStatus::Failed,
+        "promotion must not run while fleet publication failed"
+    );
+    assert!(
+        rx.try_recv().is_err(),
+        "events must not deliver before fleet publication succeeds"
+    );
+
+    let w_c = make("http://fleet-panic-c:8080", "m-c");
+    let id_c = registry.register(w_c).expect("register c");
+
+    assert_eq!(
+        rep_a.status(),
+        WorkerStatus::Ready,
+        "deferred Ready promotion must survive a fleet-build panic and apply on subsequent publication"
+    );
+    let mut events = Vec::new();
+    while let Ok(ev) = rx.try_recv() {
+        events.push(ev);
+    }
+    assert!(
+        events
+            .iter()
+            .any(|ev| matches!(ev, WorkerEvent::Replaced { worker_id, .. } if *worker_id == id_a)),
+        "Replaced event for id_a must survive fleet-build panic"
+    );
+    assert!(
+        events
+            .iter()
+            .any(|ev| matches!(ev, WorkerEvent::Removed { worker_id, .. } if *worker_id == id_b)),
+        "Removed event for id_b must survive fleet-build panic"
+    );
+    assert!(
+        events.iter().any(
+            |ev| matches!(ev, WorkerEvent::Registered { worker_id, .. } if *worker_id == id_c)
+        ),
+        "Registered event for id_c must be delivered"
+    );
+}
+
+#[test]
+fn with_current_worker_on_stale_handle_does_not_deadlock_with_atomic_batch() {
+    use std::{sync::mpsc, thread, time::Duration};
+
+    let make = |url: &str, model: &str| -> Arc<dyn Worker> {
+        Arc::new(
+            BasicWorkerBuilder::new(url)
+                .worker_type(WorkerType::Regular)
+                .model(ModelCard::new(model))
+                .health_config(no_health_check())
+                .build(),
+        )
+    };
+
+    let registry = Arc::new(WorkerRegistry::new());
+    let old_a = make("http://stale-deadlock-a:8080", "m-old-a");
+    let id_a = registry.register(Arc::clone(&old_a)).expect("register a");
+    registry.transition_status(&id_a, WorkerStatus::Failed);
+    let rev_a = old_a.revision();
+
+    let (url_b, id_b) = (0usize..)
+        .find_map(|i| {
+            let url = format!("http://stale-deadlock-b-{i}:8080");
+            let id = registry.reserve_id_for_url(&url);
+            let same_shard = {
+                let _pin = registry.workers.get(&id_a);
+                registry.workers.try_entry(id.clone()).is_none()
+            };
+            if same_shard {
+                Some((url, id))
+            } else {
+                registry.release_reservation(&url);
+                None
+            }
+        })
+        .expect("found a worker id on the same shard as id_a");
+
+    let rep_a = make("http://stale-deadlock-a:8080", "m-new-a");
+    let worker_b = make(&url_b, "m-b");
+    let (reached_rx, resume_tx) = registry.arm_before_worker_insert_pause();
+
+    let (batch_done_tx, batch_done_rx) = mpsc::channel();
+    let reg_batch = Arc::clone(&registry);
+    let id_a_batch = id_a.clone();
+    let id_b_batch = id_b.clone();
+    let rep_a_batch = Arc::clone(&rep_a);
+    let batch_handle = thread::spawn(move || {
+        reg_batch.batch_membership_atomic(2, || {
+            assert!(reg_batch.replace_claiming_local_unless_draining(
+                &id_a_batch,
+                rep_a_batch,
+                rev_a,
+            ));
+            assert_eq!(reg_batch.register(worker_b), Some(id_b_batch));
+        });
+        let _ = batch_done_tx.send(());
+    });
+
+    reached_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("atomic batch pauses holding global_routing_update before same-shard insert");
+
+    let (stale_done_tx, stale_done_rx) = mpsc::channel();
+    let reg_stale = Arc::clone(&registry);
+    let old_a_stale = Arc::clone(&old_a);
+    let stale_handle = thread::spawn(move || {
+        let res = reg_stale.with_current_worker(&old_a_stale, || ());
+        let _ = stale_done_tx.send(res);
+    });
+
+    let stale_res = stale_done_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("with_current_worker on stale handle must not block on global_routing_update or deadlock with atomic batch");
+    assert_eq!(stale_res, None);
+
+    resume_tx.send(()).expect("resume atomic batch");
+    batch_done_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("atomic batch finishes without deadlock");
+    stale_handle.join().expect("stale reader thread finished");
+    batch_handle.join().expect("atomic batch thread finished");
+
+    assert_eq!(rep_a.status(), WorkerStatus::Ready);
+    assert!(registry.get(&id_b).is_some());
+}
+
+#[test]
+fn fleet_build_panic_drains_pending_ready_promotions_on_status_transition() {
+    use std::cell::Cell;
+
+    thread_local! {
+        static PANIC_AFTER: Cell<Option<usize>> = const { Cell::new(None) };
+    }
+
+    #[derive(Debug)]
+    struct PanickingGen(Arc<[Arc<dyn Worker>]>);
+
+    impl Generation for PanickingGen {
+        fn of(members: Arc<[Arc<dyn Worker>]>) -> Self {
+            if let Some(remaining) = PANIC_AFTER.get() {
+                if remaining == 0 {
+                    PANIC_AFTER.set(None);
+                    panic!("injected fleet generation build failure");
+                }
+                PANIC_AFTER.set(Some(remaining - 1));
+            }
+            Self(members)
+        }
+
+        fn members(&self) -> &Arc<[Arc<dyn Worker>]> {
+            &self.0
+        }
+    }
+
+    let make = |url: &str, model: &str| -> Arc<dyn Worker> {
+        Arc::new(
+            BasicWorkerBuilder::new(url)
+                .worker_type(WorkerType::Regular)
+                .model(ModelCard::new(model))
+                .health_config(no_health_check())
+                .build(),
+        )
+    };
+
+    let registry = super::WorkerRegistry::<PanickingGen>::new();
+    let old_a = make("http://fleet-panic-status-a:8080", "m-old-a");
+    let old_b = make("http://fleet-panic-status-b:8080", "m-old-b");
+    let id_a = registry.register(Arc::clone(&old_a)).expect("register a");
+    let id_b = registry.register(Arc::clone(&old_b)).expect("register b");
+    registry.transition_status(&id_a, WorkerStatus::Failed);
+    let rev_a = old_a.revision();
+
+    let mut rx = registry.subscribe_events();
+    let rep_a = make("http://fleet-panic-status-a:8080", "m-new-a");
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        registry.batch_membership_atomic(2, || {
+            assert!(registry.replace_claiming_local_unless_draining(
+                &id_a,
+                Arc::clone(&rep_a),
+                rev_a,
+            ));
+            PANIC_AFTER.set(Some(1));
+        });
+    }));
+    assert!(res.is_err(), "fleet generation build must unwind");
+    assert_eq!(rep_a.status(), WorkerStatus::Failed);
+
+    assert_eq!(
+        registry.transition_status(&id_b, WorkerStatus::NotReady),
+        Some((WorkerStatus::Ready, WorkerStatus::NotReady))
+    );
+    assert_eq!(
+        rep_a.status(),
+        WorkerStatus::Ready,
+        "status transition exit must drain deferred Ready promotion after fleet publication"
+    );
+
+    let mut events = Vec::new();
+    while let Ok(ev) = rx.try_recv() {
+        events.push(ev);
+    }
+    let replaced_pos = events
+        .iter()
+        .position(|ev| matches!(ev, WorkerEvent::Replaced { worker_id, .. } if *worker_id == id_a))
+        .expect("Replaced event for id_a must be delivered");
+    let status_pos = events
+        .iter()
+        .position(|ev| {
+            matches!(
+                ev,
+                WorkerEvent::StatusChanged {
+                    worker_id,
+                    old_status: WorkerStatus::Ready,
+                    new_status: WorkerStatus::NotReady,
+                    ..
+                } if *worker_id == id_b
+            )
+        })
+        .expect("StatusChanged event for id_b must be delivered");
+    assert!(replaced_pos < status_pos);
+}
+
+#[test]
+fn remove_missing_reserved_worker_in_atomic_batch_with_pending_promotion_does_not_deadlock() {
+    use std::{sync::mpsc, thread, time::Duration};
+
+    let make = |url: &str, model: &str| -> Arc<dyn Worker> {
+        Arc::new(
+            BasicWorkerBuilder::new(url)
+                .worker_type(WorkerType::Regular)
+                .model(ModelCard::new(model))
+                .health_config(no_health_check())
+                .build(),
+        )
+    };
+
+    let registry = Arc::new(WorkerRegistry::new());
+    let old_a = make("http://missing-rm-a:8080", "m-old-a");
+    let id_a = registry.register(Arc::clone(&old_a)).expect("register a");
+    registry.transition_status(&id_a, WorkerStatus::Failed);
+    let rev_a = old_a.revision();
+
+    let url_b = "http://missing-rm-b:8080";
+    let id_b = registry.reserve_id_for_url(url_b);
+    let rep_a = make("http://missing-rm-a:8080", "m-new-a");
+    let worker_b = make(url_b, "m-b");
+
+    let (done_tx, done_rx) = mpsc::channel();
+    let reg = Arc::clone(&registry);
+    let rep_a_batch = Arc::clone(&rep_a);
+    let id_a_batch = id_a.clone();
+    let id_b_batch = id_b.clone();
+    let handle = thread::spawn(move || {
+        reg.batch_membership_atomic(2, || {
+            assert!(reg.replace_claiming_local_unless_draining(&id_a_batch, rep_a_batch, rev_a));
+            assert!(reg.remove(&id_b_batch).is_none());
+            assert_eq!(reg.register(worker_b), Some(id_b_batch));
+        });
+        let _ = done_tx.send(());
+    });
+
+    done_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("removing missing reserved worker during atomic batch with pending promotion must not deadlock");
+    handle.join().expect("batch thread finished");
+    assert_eq!(rep_a.status(), WorkerStatus::Ready);
+    assert!(registry.get(&id_b).is_some());
+}
+
+#[test]
+fn nested_write_in_with_current_worker_drains_pending_promotion_and_events() {
+    use std::cell::Cell;
+
+    thread_local! {
+        static PANIC_AFTER: Cell<Option<usize>> = const { Cell::new(None) };
+    }
+
+    #[derive(Debug)]
+    struct PanickingGen(Arc<[Arc<dyn Worker>]>);
+
+    impl Generation for PanickingGen {
+        fn of(members: Arc<[Arc<dyn Worker>]>) -> Self {
+            if let Some(remaining) = PANIC_AFTER.get() {
+                if remaining == 0 {
+                    PANIC_AFTER.set(None);
+                    panic!("injected fleet generation build failure");
+                }
+                PANIC_AFTER.set(Some(remaining - 1));
+            }
+            Self(members)
+        }
+
+        fn members(&self) -> &Arc<[Arc<dyn Worker>]> {
+            &self.0
+        }
+    }
+
+    let make = |url: &str, model: &str| -> Arc<dyn Worker> {
+        Arc::new(
+            BasicWorkerBuilder::new(url)
+                .worker_type(WorkerType::Regular)
+                .model(ModelCard::new(model))
+                .health_config(no_health_check())
+                .build(),
+        )
+    };
+
+    let registry = super::WorkerRegistry::<PanickingGen>::new();
+    let old_a = make("http://wcw-drain-a:8080", "m-old-a");
+    let old_b = make("http://wcw-drain-b:8080", "m-old-b");
+    let id_a = registry.register(Arc::clone(&old_a)).expect("register a");
+    let id_b = registry.register(Arc::clone(&old_b)).expect("register b");
+    registry.transition_status(&id_a, WorkerStatus::Failed);
+    let rev_a = old_a.revision();
+
+    let mut rx = registry.subscribe_events();
+    let rep_a = make("http://wcw-drain-a:8080", "m-new-a");
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        registry.batch_membership_atomic(2, || {
+            assert!(registry.replace_claiming_local_unless_draining(
+                &id_a,
+                Arc::clone(&rep_a),
+                rev_a,
+            ));
+            PANIC_AFTER.set(Some(1));
+        });
+    }));
+    assert!(res.is_err(), "fleet generation build must unwind");
+    assert_eq!(rep_a.status(), WorkerStatus::Failed);
+
+    let inner = registry.with_current_worker(&rep_a, || {
+        registry.transition_status(&id_b, WorkerStatus::NotReady)
+    });
+    assert_eq!(
+        inner,
+        Some(Some((WorkerStatus::Ready, WorkerStatus::NotReady)))
+    );
+    assert_eq!(
+        rep_a.status(),
+        WorkerStatus::Ready,
+        "outermost live with_current_worker exit must drain deferred Ready promotion"
+    );
+
+    let mut events = Vec::new();
+    while let Ok(ev) = rx.try_recv() {
+        events.push(ev);
+    }
+    let replaced_pos = events
+        .iter()
+        .position(|ev| matches!(ev, WorkerEvent::Replaced { worker_id, .. } if *worker_id == id_a))
+        .expect("Replaced event for id_a must be delivered");
+    let status_pos = events
+        .iter()
+        .position(|ev| {
+            matches!(
+                ev,
+                WorkerEvent::StatusChanged {
+                    worker_id,
+                    old_status: WorkerStatus::Ready,
+                    new_status: WorkerStatus::NotReady,
+                    ..
+                } if *worker_id == id_b
+            )
+        })
+        .expect("StatusChanged event for id_b must be delivered");
+    assert!(replaced_pos < status_pos);
+}
+
+#[test]
+fn panicking_readiness_observer_does_not_bypass_promotion_drain() {
+    use std::{
+        cell::Cell,
+        panic::{catch_unwind, AssertUnwindSafe},
+    };
+
+    use crate::runtime::WorkerReadinessObserver;
+
+    thread_local! {
+        static PANIC_AFTER: Cell<Option<usize>> = const { Cell::new(None) };
+    }
+
+    #[derive(Debug)]
+    struct PanickingGen(Arc<[Arc<dyn Worker>]>);
+
+    impl Generation for PanickingGen {
+        fn of(members: Arc<[Arc<dyn Worker>]>) -> Self {
+            if let Some(remaining) = PANIC_AFTER.get() {
+                if remaining == 0 {
+                    PANIC_AFTER.set(None);
+                    panic!("injected fleet generation build failure");
+                }
+                PANIC_AFTER.set(Some(remaining - 1));
+            }
+            Self(members)
+        }
+
+        fn members(&self) -> &Arc<[Arc<dyn Worker>]> {
+            &self.0
+        }
+    }
+
+    #[derive(Debug)]
+    struct PanickingObserver;
+
+    impl WorkerReadinessObserver for PanickingObserver {
+        fn on_readiness_changed(&self) {
+            panic!("observer panic on B");
+        }
+    }
+
+    let make = |url: &str, model: &str| -> Arc<dyn Worker> {
+        Arc::new(
+            BasicWorkerBuilder::new(url)
+                .worker_type(WorkerType::Regular)
+                .model(ModelCard::new(model))
+                .health_config(no_health_check())
+                .build(),
+        )
+    };
+
+    let registry = super::WorkerRegistry::<PanickingGen>::new();
+    let old_a = make("http://obs-panic-a:8080", "m-old-a");
+    let old_b = make("http://obs-panic-b:8080", "m-old-b");
+    let id_a = registry.register(Arc::clone(&old_a)).expect("register a");
+    let id_b = registry.register(Arc::clone(&old_b)).expect("register b");
+    registry.transition_status(&id_a, WorkerStatus::Failed);
+    let rev_a = old_a.revision();
+
+    let mut rx = registry.subscribe_events();
+    let rep_a = make("http://obs-panic-a:8080", "m-new-a");
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        registry.batch_membership_atomic(2, || {
+            assert!(registry.replace_claiming_local_unless_draining(
+                &id_a,
+                Arc::clone(&rep_a),
+                rev_a,
+            ));
+            PANIC_AFTER.set(Some(1));
+        });
+    }));
+    assert!(res.is_err(), "fleet generation build must unwind");
+    assert_eq!(rep_a.status(), WorkerStatus::Failed);
+
+    let _obs = old_b
+        .runtime_state()
+        .expect("runtime state")
+        .register_readiness_observer(Arc::new(PanickingObserver));
+
+    let obs_res = catch_unwind(AssertUnwindSafe(|| {
+        registry.transition_status(&id_b, WorkerStatus::NotReady)
+    }));
+    assert!(obs_res.is_err(), "panicking readiness observer must unwind");
+    assert_eq!(
+        rep_a.status(),
+        WorkerStatus::Ready,
+        "deferred Ready promotion must drain before panicking readiness observer unwinds"
+    );
+
+    let mut events = Vec::new();
+    while let Ok(ev) = rx.try_recv() {
+        events.push(ev);
+    }
+    let replaced_pos = events
+        .iter()
+        .position(|ev| matches!(ev, WorkerEvent::Replaced { worker_id, .. } if *worker_id == id_a))
+        .expect("Replaced event for id_a must be delivered before observer panic");
+    let status_pos = events
+        .iter()
+        .position(|ev| {
+            matches!(
+                ev,
+                WorkerEvent::StatusChanged {
+                    worker_id,
+                    old_status: WorkerStatus::Ready,
+                    new_status: WorkerStatus::NotReady,
+                    ..
+                } if *worker_id == id_b
+            )
+        })
+        .expect("StatusChanged event for id_b must be delivered before observer panic");
+    assert!(replaced_pos < status_pos);
+}
+
+#[test]
+fn nested_atomic_batch_inside_with_current_worker_after_fleet_panic_does_not_deadlock() {
+    use std::{
+        cell::Cell,
+        panic::{catch_unwind, AssertUnwindSafe},
+        sync::{
+            atomic::{AtomicBool, Ordering},
+            mpsc,
+        },
+        thread,
+        time::Duration,
+    };
+
+    thread_local! {
+        static PANIC_AFTER: Cell<Option<usize>> = const { Cell::new(None) };
+    }
+
+    #[derive(Debug)]
+    struct PanickingGen(Arc<[Arc<dyn Worker>]>);
+
+    impl Generation for PanickingGen {
+        fn of(members: Arc<[Arc<dyn Worker>]>) -> Self {
+            if let Some(remaining) = PANIC_AFTER.get() {
+                if remaining == 0 {
+                    PANIC_AFTER.set(None);
+                    panic!("injected fleet generation build failure");
+                }
+                PANIC_AFTER.set(Some(remaining - 1));
+            }
+            Self(members)
+        }
+
+        fn members(&self) -> &Arc<[Arc<dyn Worker>]> {
+            &self.0
+        }
+    }
+
+    let make = |url: &str, model: &str| -> Arc<dyn Worker> {
+        Arc::new(
+            BasicWorkerBuilder::new(url)
+                .worker_type(WorkerType::Regular)
+                .model(ModelCard::new(model))
+                .health_config(no_health_check())
+                .build(),
+        )
+    };
+
+    let registry = Arc::new(super::WorkerRegistry::<PanickingGen>::new());
+    let old_a = make("http://wcw-batch-a:8080", "m-old-a");
+    let old_b = make("http://wcw-batch-b:8080", "m-old-b");
+    let id_a = registry.register(Arc::clone(&old_a)).expect("register a");
+    let id_b = registry.register(Arc::clone(&old_b)).expect("register b");
+    registry.transition_status(&id_a, WorkerStatus::Failed);
+    let rev_a = old_a.revision();
+
+    let mut rx = registry.subscribe_events();
+    let rep_a = make("http://wcw-batch-a:8080", "m-new-a");
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        registry.batch_membership_atomic(2, || {
+            assert!(registry.replace_claiming_local_unless_draining(
+                &id_a,
+                Arc::clone(&rep_a),
+                rev_a,
+            ));
+            assert!(registry.remove(&id_b).is_some());
+            PANIC_AFTER.set(Some(1));
+        });
+    }));
+    assert!(res.is_err(), "fleet generation build must unwind");
+    assert_eq!(rep_a.status(), WorkerStatus::Failed);
+
+    let (done_tx, done_rx) = mpsc::channel();
+    let ran_inner = Arc::new(AtomicBool::new(false));
+    let ran_inner_flag = Arc::clone(&ran_inner);
+    let reg = Arc::clone(&registry);
+    let rep_a_thread = Arc::clone(&rep_a);
+    let handle = thread::spawn(move || {
+        let res = catch_unwind(AssertUnwindSafe(|| {
+            reg.with_current_worker(&rep_a_thread, || {
+                reg.batch_membership_atomic(2, || {
+                    ran_inner_flag.store(true, Ordering::SeqCst);
+                });
+            })
+        }));
+        let _ = done_tx.send(res.is_err());
+    });
+
+    let rejected = done_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("nested batch_membership_atomic inside with_current_worker must not deadlock");
+    handle.join().expect("nested batch thread finished");
+    assert!(
+        rejected,
+        "same-registry batch_membership_atomic inside with_current_worker must panic before taking the gate"
+    );
+    assert!(
+        !ran_inner.load(Ordering::SeqCst),
+        "rejected nested atomic batch must not execute its closure"
+    );
+
+    let rev_apply = rep_a.revision();
+    let apply_rejected = catch_unwind(AssertUnwindSafe(|| {
+        registry.apply_if_revision(&id_a, rev_apply, |_| {
+            registry.batch_membership_atomic(2, || {});
+            ((), None)
+        })
+    }))
+    .is_err();
+    assert!(
+        apply_rejected,
+        "same-registry batch_membership_atomic inside apply_if_revision must panic"
+    );
+
+    let ids = registry.batch_membership_atomic(2, || {
+        let w_c = make("http://wcw-batch-c:8080", "m-c");
+        let w_d = make("http://wcw-batch-d:8080", "m-d");
+        let id_c = registry.register(w_c).expect("register c");
+        let id_d = registry.register(w_d).expect("register d");
+        (id_c, id_d)
+    });
+
+    assert_eq!(
+        rep_a.status(),
+        WorkerStatus::Ready,
+        "subsequent outside atomic batch must drain deferred Ready promotion"
+    );
+
+    let mut events = Vec::new();
+    while let Ok(ev) = rx.try_recv() {
+        events.push(ev);
+    }
+    let replaced_pos = events
+        .iter()
+        .position(|ev| matches!(ev, WorkerEvent::Replaced { worker_id, .. } if *worker_id == id_a))
+        .expect("Replaced event for id_a must be delivered");
+    let removed_pos = events
+        .iter()
+        .position(|ev| matches!(ev, WorkerEvent::Removed { worker_id, .. } if *worker_id == id_b))
+        .expect("Removed event for id_b must be delivered");
+    let reg_c_pos = events
+        .iter()
+        .position(
+            |ev| matches!(ev, WorkerEvent::Registered { worker_id, .. } if *worker_id == ids.0),
+        )
+        .expect("Registered event for id_c must be delivered");
+    let reg_d_pos = events
+        .iter()
+        .position(
+            |ev| matches!(ev, WorkerEvent::Registered { worker_id, .. } if *worker_id == ids.1),
+        )
+        .expect("Registered event for id_d must be delivered");
+    assert!(replaced_pos < removed_pos && removed_pos < reg_c_pos && reg_c_pos < reg_d_pos);
+}
+
+#[test]
+fn model_generation_panic_preserves_pending_models_and_flushes_before_promotion() {
+    use std::{
+        cell::Cell,
+        panic::{catch_unwind, AssertUnwindSafe},
+    };
+
+    thread_local! {
+        static PANIC_AFTER: Cell<Option<usize>> = const { Cell::new(None) };
+    }
+
+    #[derive(Debug)]
+    struct PanickingGen(Arc<[Arc<dyn Worker>]>);
+
+    impl Generation for PanickingGen {
+        fn of(members: Arc<[Arc<dyn Worker>]>) -> Self {
+            if let Some(remaining) = PANIC_AFTER.get() {
+                if remaining == 0 {
+                    PANIC_AFTER.set(None);
+                    panic!("injected model generation build failure");
+                }
+                PANIC_AFTER.set(Some(remaining - 1));
+            }
+            Self(members)
+        }
+
+        fn members(&self) -> &Arc<[Arc<dyn Worker>]> {
+            &self.0
+        }
+    }
+
+    let make = |url: &str, model: &str| -> Arc<dyn Worker> {
+        Arc::new(
+            BasicWorkerBuilder::new(url)
+                .worker_type(WorkerType::Regular)
+                .model(ModelCard::new(model))
+                .health_config(no_health_check())
+                .build(),
+        )
+    };
+
+    let registry = super::WorkerRegistry::<PanickingGen>::new();
+    let old_a = make("http://model-panic-a:8080", "m-old-a");
+    let old_b = make("http://model-panic-b:8080", "m-old-b");
+    let id_a = registry.register(Arc::clone(&old_a)).expect("register a");
+    let id_b = registry.register(Arc::clone(&old_b)).expect("register b");
+    registry.transition_status(&id_a, WorkerStatus::Failed);
+    let rev_a = old_a.revision();
+
+    let mut rx = registry.subscribe_events();
+    let rep_a = make("http://model-panic-a:8080", "m-new-a");
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        registry.batch_membership_atomic(2, || {
+            assert!(registry.replace_claiming_local_unless_draining(
+                &id_a,
+                Arc::clone(&rep_a),
+                rev_a,
+            ));
+            PANIC_AFTER.set(Some(0));
+        });
+    }));
+    assert!(res.is_err(), "model generation build must unwind");
+    assert_eq!(rep_a.status(), WorkerStatus::Failed);
+    assert_eq!(old_a.status(), WorkerStatus::Failed);
+    assert_eq!(registry.get_by_model("m-old-a").len(), 1);
+    assert!(registry.get_by_model("m-new-a").is_empty());
+
+    // A second model-generation failure must still keep rep_a Failed until indexes publish.
+    PANIC_AFTER.set(Some(0));
+    let res2 = catch_unwind(AssertUnwindSafe(|| {
+        registry.transition_status(&id_b, WorkerStatus::NotReady)
+    }));
+    assert!(res2.is_err(), "retry model build failure must unwind");
+    assert_eq!(
+        rep_a.status(),
+        WorkerStatus::Failed,
+        "Ready promotion must not run while pending model indexes failed to build"
+    );
+    assert_eq!(registry.get_by_model("m-old-a").len(), 1);
+
+    let inner = registry.with_current_worker(&rep_a, || {
+        registry.transition_status(&id_b, WorkerStatus::Failed)
+    });
+    assert_eq!(
+        inner,
+        Some(Some((WorkerStatus::NotReady, WorkerStatus::Failed)))
+    );
+    assert!(
+        registry.get_by_model("m-old-a").is_empty(),
+        "m-old-a must be removed before promoting shared runtime to Ready"
+    );
+    let new_a_workers = registry.get_by_model("m-new-a");
+    assert_eq!(new_a_workers.len(), 1);
+    assert!(Arc::ptr_eq(&new_a_workers[0], &rep_a));
+    assert_eq!(rep_a.status(), WorkerStatus::Ready);
+
+    let mut events = Vec::new();
+    while let Ok(ev) = rx.try_recv() {
+        events.push(ev);
+    }
+    let replaced_pos = events
+        .iter()
+        .position(|ev| matches!(ev, WorkerEvent::Replaced { worker_id, .. } if *worker_id == id_a))
+        .expect("Replaced event for id_a must be delivered");
+    let status_pos = events
+        .iter()
+        .position(|ev| {
+            matches!(
+                ev,
+                WorkerEvent::StatusChanged {
+                    worker_id,
+                    new_status: WorkerStatus::Failed,
+                    ..
+                } if *worker_id == id_b
+            )
+        })
+        .expect("StatusChanged event for id_b must be delivered");
+    assert!(replaced_pos < status_pos);
+}
+
+#[test]
+fn explicit_same_status_failed_transition_cancels_deferred_ready_promotion() {
+    use std::{
+        cell::Cell,
+        panic::{catch_unwind, AssertUnwindSafe},
+    };
+
+    thread_local! {
+        static PANIC_AFTER: Cell<Option<usize>> = const { Cell::new(None) };
+    }
+
+    #[derive(Debug)]
+    struct PanickingGen(Arc<[Arc<dyn Worker>]>);
+
+    impl Generation for PanickingGen {
+        fn of(members: Arc<[Arc<dyn Worker>]>) -> Self {
+            if let Some(remaining) = PANIC_AFTER.get() {
+                if remaining == 0 {
+                    PANIC_AFTER.set(None);
+                    panic!("injected fleet generation build failure");
+                }
+                PANIC_AFTER.set(Some(remaining - 1));
+            }
+            Self(members)
+        }
+
+        fn members(&self) -> &Arc<[Arc<dyn Worker>]> {
+            &self.0
+        }
+    }
+
+    let make = |url: &str, model: &str| -> Arc<dyn Worker> {
+        Arc::new(
+            BasicWorkerBuilder::new(url)
+                .worker_type(WorkerType::Regular)
+                .model(ModelCard::new(model))
+                .health_config(no_health_check())
+                .build(),
+        )
+    };
+
+    // Case 1: explicit same-status Failed inside an open atomic batch cancels queued promotion.
+    let reg = WorkerRegistry::new();
+    let old_b = make("http://same-status-b:8080", "m-old-b");
+    let id_b = reg.register(Arc::clone(&old_b)).expect("register b");
+    reg.transition_status(&id_b, WorkerStatus::Failed);
+    let rev_b = old_b.revision();
+
+    let mut rx = reg.subscribe_events();
+    let rep_b = make("http://same-status-b:8080", "m-new-b");
+    let w_c = make("http://same-status-c:8080", "m-c");
+    let id_c = reg.batch_membership_atomic(2, || {
+        assert!(reg.replace_claiming_local_unless_draining(&id_b, Arc::clone(&rep_b), rev_b));
+        let id_c = reg.register(w_c).expect("register c");
+        assert_eq!(reg.transition_status(&id_b, WorkerStatus::Failed), None);
+        id_c
+    });
+    assert_eq!(
+        rep_b.status(),
+        WorkerStatus::Failed,
+        "explicit same-status Failed transition in batch must cancel pending Ready promotion"
+    );
+    let mut events = Vec::new();
+    while let Ok(ev) = rx.try_recv() {
+        events.push(ev);
+    }
+    assert!(events
+        .iter()
+        .any(|ev| matches!(ev, WorkerEvent::Replaced { worker_id, .. } if *worker_id == id_b)));
+    assert!(events
+        .iter()
+        .any(|ev| matches!(ev, WorkerEvent::Registered { worker_id, .. } if *worker_id == id_c)));
+
+    // Case 2: explicit same-status Failed while promotion is deferred under with_current_worker.
+    let reg2 = super::WorkerRegistry::<PanickingGen>::new();
+    let w_a = make("http://same-status2-a:8080", "m-a");
+    let old_b2 = make("http://same-status2-b:8080", "m-old-b2");
+    let w_c2 = make("http://same-status2-c:8080", "m-c2");
+    let _id_a = reg2.register(Arc::clone(&w_a)).expect("register a");
+    let id_b2 = reg2.register(Arc::clone(&old_b2)).expect("register b2");
+    let id_c2 = reg2.register(Arc::clone(&w_c2)).expect("register c2");
+    reg2.transition_status(&id_b2, WorkerStatus::Failed);
+    let rev_b2 = old_b2.revision();
+
+    let mut rx2 = reg2.subscribe_events();
+    let rep_b2 = make("http://same-status2-b:8080", "m-new-b2");
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        reg2.batch_membership_atomic(2, || {
+            assert!(reg2.replace_claiming_local_unless_draining(
+                &id_b2,
+                Arc::clone(&rep_b2),
+                rev_b2,
+            ));
+            PANIC_AFTER.set(Some(1));
+        });
+    }));
+    assert!(res.is_err(), "fleet build must unwind");
+
+    let ran = reg2.with_current_worker(&w_a, || {
+        assert_eq!(
+            reg2.transition_status(&id_c2, WorkerStatus::NotReady),
+            Some((WorkerStatus::Ready, WorkerStatus::NotReady))
+        );
+        assert_eq!(reg2.transition_status(&id_b2, WorkerStatus::Failed), None);
+    });
+    assert_eq!(ran, Some(()));
+    assert_eq!(
+        rep_b2.status(),
+        WorkerStatus::Failed,
+        "explicit same-status Failed under outer lock must cancel deferred Ready promotion"
+    );
+
+    let mut events2 = Vec::new();
+    while let Ok(ev) = rx2.try_recv() {
+        events2.push(ev);
+    }
+    let rep_pos = events2
+        .iter()
+        .position(|ev| matches!(ev, WorkerEvent::Replaced { worker_id, .. } if *worker_id == id_b2))
+        .expect("Replaced event for id_b2 must still drain after promotion cancellation");
+    let status_pos = events2
+        .iter()
+        .position(
+            |ev| matches!(ev, WorkerEvent::StatusChanged { worker_id, .. } if *worker_id == id_c2),
+        )
+        .expect("StatusChanged event for id_c2 must still drain");
+    assert!(rep_pos < status_pos);
+}
+
+#[test]
+fn different_registry_atomic_batch_inside_with_current_worker_flushes_immediately() {
+    let make = |url: &str, model: &str| -> Arc<dyn Worker> {
+        Arc::new(
+            BasicWorkerBuilder::new(url)
+                .worker_type(WorkerType::Regular)
+                .model(ModelCard::new(model))
+                .health_config(no_health_check())
+                .build(),
+        )
+    };
+
+    let reg_r = WorkerRegistry::new();
+    let reg_s = WorkerRegistry::new();
+
+    let w_a = make("http://cross-reg-a:8080", "m-a");
+    let _id_a = reg_r.register(Arc::clone(&w_a)).expect("register a in R");
+
+    let old_b = make("http://cross-reg-b:8080", "m-old-b");
+    let id_b = reg_s.register(Arc::clone(&old_b)).expect("register b in S");
+    reg_s.transition_status(&id_b, WorkerStatus::Failed);
+    let rev_b = old_b.revision();
+
+    let mut rx_s = reg_s.subscribe_events();
+    let rep_b = make("http://cross-reg-b:8080", "m-new-b");
+    let w_c = make("http://cross-reg-c:8080", "m-c");
+
+    let id_c = reg_r
+        .with_current_worker(&w_a, || {
+            reg_s.batch_membership_atomic(2, || {
+                assert!(reg_s.replace_claiming_local_unless_draining(
+                    &id_b,
+                    Arc::clone(&rep_b),
+                    rev_b,
+                ));
+                reg_s.register(w_c).expect("register c in S")
+            })
+        })
+        .expect("w_a is current in R");
+
+    assert_eq!(
+        rep_b.status(),
+        WorkerStatus::Ready,
+        "R's mutation lock must not suppress S's promotion flush"
+    );
+
+    let mut events = Vec::new();
+    while let Ok(ev) = rx_s.try_recv() {
+        events.push(ev);
+    }
+    let rep_pos = events
+        .iter()
+        .position(|ev| matches!(ev, WorkerEvent::Replaced { worker_id, .. } if *worker_id == id_b))
+        .expect("Replaced event for S's id_b must be delivered");
+    let reg_pos = events
+        .iter()
+        .position(
+            |ev| matches!(ev, WorkerEvent::Registered { worker_id, .. } if *worker_id == id_c),
+        )
+        .expect("Registered event for S's id_c must be delivered");
+    assert!(rep_pos < reg_pos);
+}
+
+#[test]
+fn unwinding_with_current_worker_callback_drains_committed_promotions_and_events() {
+    use std::{
+        cell::Cell,
+        panic::{catch_unwind, AssertUnwindSafe},
+    };
+
+    thread_local! {
+        static PANIC_AFTER: Cell<Option<usize>> = const { Cell::new(None) };
+    }
+
+    #[derive(Debug)]
+    struct PanickingGen(Arc<[Arc<dyn Worker>]>);
+
+    impl Generation for PanickingGen {
+        fn of(members: Arc<[Arc<dyn Worker>]>) -> Self {
+            if let Some(remaining) = PANIC_AFTER.get() {
+                if remaining == 0 {
+                    PANIC_AFTER.set(None);
+                    panic!("injected fleet generation build failure");
+                }
+                PANIC_AFTER.set(Some(remaining - 1));
+            }
+            Self(members)
+        }
+
+        fn members(&self) -> &Arc<[Arc<dyn Worker>]> {
+            &self.0
+        }
+    }
+
+    let make = |url: &str, model: &str| -> Arc<dyn Worker> {
+        Arc::new(
+            BasicWorkerBuilder::new(url)
+                .worker_type(WorkerType::Regular)
+                .model(ModelCard::new(model))
+                .health_config(no_health_check())
+                .build(),
+        )
+    };
+
+    let registry = super::WorkerRegistry::<PanickingGen>::new();
+    let w_a = make("http://unwind-drain-a:8080", "m-a");
+    let old_b = make("http://unwind-drain-b:8080", "m-old-b");
+    let w_c = make("http://unwind-drain-c:8080", "m-c");
+    let _id_a = registry.register(Arc::clone(&w_a)).expect("register a");
+    let id_b = registry.register(Arc::clone(&old_b)).expect("register b");
+    let id_c = registry.register(Arc::clone(&w_c)).expect("register c");
+    registry.transition_status(&id_b, WorkerStatus::Failed);
+    let rev_b = old_b.revision();
+
+    let mut rx = registry.subscribe_events();
+    let rep_b = make("http://unwind-drain-b:8080", "m-new-b");
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        registry.batch_membership_atomic(2, || {
+            assert!(registry.replace_claiming_local_unless_draining(
+                &id_b,
+                Arc::clone(&rep_b),
+                rev_b,
+            ));
+            PANIC_AFTER.set(Some(1));
+        });
+    }));
+    assert!(res.is_err(), "fleet generation build must unwind");
+    assert_eq!(rep_b.status(), WorkerStatus::Failed);
+
+    let err = catch_unwind(AssertUnwindSafe(|| {
+        registry.with_current_worker(&w_a, || {
+            assert_eq!(
+                registry.transition_status(&id_c, WorkerStatus::NotReady),
+                Some((WorkerStatus::Ready, WorkerStatus::NotReady))
+            );
+            panic!("callback unwind after committed publish");
+        });
+    }))
+    .expect_err("callback panic must propagate");
+    assert_eq!(
+        err.downcast_ref::<&str>(),
+        Some(&"callback unwind after committed publish"),
+        "original panic payload must propagate intact"
+    );
+    assert_eq!(
+        rep_b.status(),
+        WorkerStatus::Ready,
+        "unwinding with_current_worker must still drain committed Ready promotion"
+    );
+
+    let mut events = Vec::new();
+    while let Ok(ev) = rx.try_recv() {
+        events.push(ev);
+    }
+    let rep_pos = events
+        .iter()
+        .position(|ev| matches!(ev, WorkerEvent::Replaced { worker_id, .. } if *worker_id == id_b))
+        .expect("Replaced event for id_b must drain during unwind");
+    let status_pos = events
+        .iter()
+        .position(
+            |ev| matches!(ev, WorkerEvent::StatusChanged { worker_id, .. } if *worker_id == id_c),
+        )
+        .expect("StatusChanged event for id_c must drain during unwind");
+    assert!(rep_pos < status_pos);
+}
+
+#[test]
+fn stale_with_current_worker_drops_rejected_callback_after_unlocking() {
+    use std::{
+        sync::{
+            atomic::{AtomicBool, Ordering},
+            mpsc,
+        },
+        thread,
+        time::Duration,
+    };
+
+    struct ReenteringDrop {
+        registry: Arc<WorkerRegistry>,
+        current: Arc<dyn Worker>,
+        reentered: Arc<AtomicBool>,
+    }
+
+    impl Drop for ReenteringDrop {
+        fn drop(&mut self) {
+            let ran = self
+                .registry
+                .with_current_worker(&self.current, || true)
+                .unwrap_or(false);
+            self.reentered.store(ran, Ordering::SeqCst);
+        }
+    }
+
+    let make = |url: &str| -> Arc<dyn Worker> {
+        Arc::new(
+            BasicWorkerBuilder::new(url)
+                .worker_type(WorkerType::Regular)
+                .model(ModelCard::new("m"))
+                .health_config(no_health_check())
+                .build(),
+        )
+    };
+
+    let registry = Arc::new(WorkerRegistry::new());
+    let old_a = make("http://stale-drop-a:8080");
+    let new_a = make("http://stale-drop-a:8080");
+    let id_a = registry.register(Arc::clone(&old_a)).expect("register a");
+    assert!(registry.replace(&id_a, Arc::clone(&new_a)));
+
+    let reentered = Arc::new(AtomicBool::new(false));
+    let guard = ReenteringDrop {
+        registry: Arc::clone(&registry),
+        current: Arc::clone(&new_a),
+        reentered: Arc::clone(&reentered),
+    };
+    let (done_tx, done_rx) = mpsc::channel();
+    let reg = Arc::clone(&registry);
+    let handle = thread::spawn(move || {
+        let out = reg.with_current_worker(&old_a, move || {
+            let _keep = guard;
+        });
+        let _ = done_tx.send(out);
+    });
+
+    let out = done_rx.recv_timeout(Duration::from_secs(2)).expect(
+        "dropping rejected with_current_worker callback must not deadlock on mutation lock",
+    );
+    handle.join().expect("thread finished");
+    assert_eq!(out, None);
+    assert!(
+        reentered.load(Ordering::SeqCst),
+        "rejected callback capture must drop after releasing mutation lock"
+    );
+}
+
+#[test]
+fn apply_if_revision_none_preserves_and_same_status_cancels_deferred_ready_promotion() {
+    let make = |url: &str, model: &str| -> Arc<dyn Worker> {
+        Arc::new(
+            BasicWorkerBuilder::new(url)
+                .worker_type(WorkerType::Regular)
+                .model(ModelCard::new(model))
+                .health_config(no_health_check())
+                .build(),
+        )
+    };
+
+    let reg = WorkerRegistry::new();
+
+    // Returning None from f leaves a deferred Ready promotion intact.
+    let old_a = make("http://apply-contract-a:8080", "m-old-a");
+    let id_a = reg.register(Arc::clone(&old_a)).expect("register a");
+    reg.transition_status(&id_a, WorkerStatus::Failed);
+    let rev_a = old_a.revision();
+    let rep_a = make("http://apply-contract-a:8080", "m-new-a");
+    let w_b = make("http://apply-contract-b:8080", "m-b");
+    reg.batch_membership_atomic(2, || {
+        assert!(reg.replace_claiming_local_unless_draining(&id_a, Arc::clone(&rep_a), rev_a));
+        assert!(reg.register(w_b).is_some());
+        let outcome = reg.apply_if_revision(&id_a, rep_a.revision(), |_| ("kept", None));
+        assert_eq!(outcome, Some(("kept", None)));
+    });
+    assert_eq!(
+        rep_a.status(),
+        WorkerStatus::Ready,
+        "returning None from apply_if_revision must preserve deferred Ready promotion"
+    );
+
+    // Returning Some of the current status cancels a deferred Ready promotion.
+    let old_c = make("http://apply-contract-c:8080", "m-old-c");
+    let id_c = reg.register(Arc::clone(&old_c)).expect("register c");
+    reg.transition_status(&id_c, WorkerStatus::Failed);
+    let rev_c = old_c.revision();
+    let rep_c = make("http://apply-contract-c:8080", "m-new-c");
+    let w_d = make("http://apply-contract-d:8080", "m-d");
+    reg.batch_membership_atomic(2, || {
+        assert!(reg.replace_claiming_local_unless_draining(&id_c, Arc::clone(&rep_c), rev_c));
+        assert!(reg.register(w_d).is_some());
+        let outcome = reg.apply_if_revision(&id_c, rep_c.revision(), |w| {
+            ("reasserted", Some(w.status()))
+        });
+        assert_eq!(outcome, Some(("reasserted", None)));
+    });
+    assert_eq!(
+        rep_c.status(),
+        WorkerStatus::Failed,
+        "returning Some of the current status from apply_if_revision must cancel deferred Ready promotion"
+    );
 }

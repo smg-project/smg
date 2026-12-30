@@ -61,6 +61,137 @@ const NON_JSON_DATA_PLANE_WRITE_ROUTES: &[(&str, &str)] = &[
     ("POST", "/v1/audio/transcriptions"),
 ];
 
+const DATA_PLANE_PATH_ROUTES: &[(&str, &str)] = &[
+    ("GET", "/v1/models/{*id}"),
+    ("GET", "/v1/responses/{response_id}"),
+    ("POST", "/v1/responses/{response_id}/cancel"),
+    ("DELETE", "/v1/responses/{response_id}"),
+    ("GET", "/v1/responses/{response_id}/input_items"),
+    ("GET", "/v1/conversations/{conversation_id}"),
+    ("POST", "/v1/conversations/{conversation_id}"),
+    ("DELETE", "/v1/conversations/{conversation_id}"),
+    ("GET", "/v1/conversations/{conversation_id}/items"),
+    ("POST", "/v1/conversations/{conversation_id}/items"),
+    ("GET", "/v1/conversations/{conversation_id}/items/{item_id}"),
+    (
+        "DELETE",
+        "/v1/conversations/{conversation_id}/items/{item_id}",
+    ),
+];
+
+struct QueryProbe {
+    method: &'static str,
+    template: &'static str,
+    query: &'static str,
+    code: &'static str,
+    param: Option<&'static str>,
+    emits_header: bool,
+}
+
+const DATA_PLANE_QUERY_ROUTES: &[QueryProbe] = &[
+    QueryProbe {
+        method: "GET",
+        template: "/v1/responses/{response_id}",
+        query: "stream=true",
+        code: "invalid_query_parameter",
+        param: None,
+        emits_header: true,
+    },
+    QueryProbe {
+        method: "GET",
+        template: "/v1/responses/{response_id}/input_items",
+        query: "limit=-1",
+        code: "invalid_query_parameter",
+        param: None,
+        emits_header: true,
+    },
+    QueryProbe {
+        method: "GET",
+        template: "/v1/conversations/{conversation_id}/items",
+        query: "limit=-1",
+        code: "invalid_value",
+        param: Some("limit"),
+        emits_header: true,
+    },
+    QueryProbe {
+        method: "GET",
+        template: "/v1/conversations/{conversation_id}/items/{item_id}",
+        query: "include[]=bogus",
+        code: "invalid_value",
+        param: Some("include[0]"),
+        emits_header: false,
+    },
+    QueryProbe {
+        method: "GET",
+        template: "/v1/models",
+        query: "include_external=bogus",
+        code: "invalid_query_parameter",
+        param: None,
+        emits_header: true,
+    },
+    QueryProbe {
+        method: "GET",
+        template: "/v1/realtime",
+        query: "model=a&model=b",
+        code: "invalid_value",
+        param: None,
+        emits_header: true,
+    },
+    QueryProbe {
+        method: "POST",
+        template: "/v1/realtime/calls",
+        query: "model=a&model=b",
+        code: "invalid_value",
+        param: None,
+        emits_header: true,
+    },
+];
+
+const DATA_PLANE_ADMIN_QUERY_ROUTES: &[(&str, &str, &str)] = &[("GET", "/loads", "origin=bogus")];
+
+struct MultipartProbe {
+    method: &'static str,
+    template: &'static str,
+    query: Option<&'static str>,
+    content_type: &'static str,
+    body: &'static str,
+}
+
+const DATA_PLANE_MULTIPART_ROUTES: &[MultipartProbe] = &[
+    MultipartProbe {
+        method: "POST",
+        template: "/v1/audio/transcriptions",
+        query: None,
+        content_type: "application/json",
+        body: "{bad",
+    },
+    MultipartProbe {
+        method: "POST",
+        template: "/v1/realtime/calls",
+        query: Some("model=test"),
+        content_type: "multipart/form-data",
+        body: "",
+    },
+];
+
+const DATA_PLANE_UNWALKED_ALLOWLIST: &[(&str, &str)] = &[
+    // Bodyless probe and server-info GET routes with no input extractors.
+    ("GET", "/liveness"),
+    ("GET", "/readiness"),
+    ("GET", "/health"),
+    ("GET", "/health_generate"),
+    ("GET", "/engine_metrics"),
+    ("GET", "/get_model_info"),
+    ("GET", "/get_server_info"),
+    // Conditional WebSocket upgrade, mounted only with `enable_responses_websocket`.
+    ("GET", "/v1/responses"),
+];
+
+const GZIP_MALFORMED_JSON: &[u8] = &[
+    0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0xff, 0xab, 0x4e, 0x4a, 0x4c, 0x01, 0x00,
+    0x68, 0x18, 0x10, 0xe0, 0x04, 0x00, 0x00, 0x00,
+];
+
 const SERVER_SOURCE: &str = include_str!("../../../src/server.rs");
 
 #[expect(
@@ -111,13 +242,13 @@ fn without_line_comments(source: &str) -> String {
     clippy::expect_used,
     reason = "test helper: a route call without a quoted path literal is a test bug"
 )]
-fn write_routes_in(region: &str) -> BTreeSet<(String, String)> {
+fn routes_in(region: &str, methods: &[&str]) -> BTreeSet<(String, String)> {
     let mut routes = BTreeSet::new();
     let region = without_line_comments(region);
     for call in region.split(".route(").skip(1) {
         let path = call.split('"').nth(1).expect("a route call names its path");
         let builder = &call[call.find('"').map_or(0, |at| at + path.len() + 2)..];
-        for method in ["post", "put", "patch"] {
+        for &method in methods {
             let registered = builder.match_indices(method).any(|(at, _)| {
                 let before = builder[..at].chars().last();
                 let after = builder[at + method.len()..].chars().next();
@@ -131,18 +262,51 @@ fn write_routes_in(region: &str) -> BTreeSet<(String, String)> {
     routes
 }
 
-fn registered_data_plane_write_routes() -> BTreeSet<(String, String)> {
-    let mut routes = write_routes_in(between(
-        SERVER_SOURCE,
-        "let typed_routes = Router::new()",
-        "let admin_routes = Router::new()",
+fn write_routes_in(region: &str) -> BTreeSet<(String, String)> {
+    routes_in(region, &["post", "put", "patch"])
+}
+
+fn registered_data_plane_routes_for(methods: &[&str]) -> BTreeSet<(String, String)> {
+    let mut routes = routes_in(
+        between(
+            SERVER_SOURCE,
+            "let typed_routes = Router::new()",
+            "let admin_routes = Router::new()",
+        ),
+        methods,
+    );
+    routes.extend(routes_in(
+        between(SERVER_SOURCE, "let data = Router::new()", ";"),
+        methods,
     ));
-    routes.extend(write_routes_in(between(
-        SERVER_SOURCE,
-        "let data = Router::new()",
-        ";",
-    )));
     routes
+}
+
+fn registered_data_plane_write_routes() -> BTreeSet<(String, String)> {
+    registered_data_plane_routes_for(&["post", "put", "patch"])
+}
+
+fn all_data_plane_input_routes() -> BTreeSet<(&'static str, &'static str)> {
+    DATA_PLANE_JSON_ROUTES
+        .iter()
+        .chain(DATA_PLANE_PATH_ROUTES)
+        .copied()
+        .chain(
+            DATA_PLANE_QUERY_ROUTES
+                .iter()
+                .map(|q| (q.method, q.template)),
+        )
+        .chain(
+            DATA_PLANE_ADMIN_QUERY_ROUTES
+                .iter()
+                .map(|&(m, p, _)| (m, p)),
+        )
+        .chain(
+            DATA_PLANE_MULTIPART_ROUTES
+                .iter()
+                .map(|m| (m.method, m.template)),
+        )
+        .collect()
 }
 
 fn data_router_merged_groups() -> Vec<String> {
@@ -162,6 +326,28 @@ fn concrete_path(template: &str) -> String {
     template
         .replace("{conversation_id}", "conv_missing")
         .replace("{response_id}", "resp_missing")
+        .replace("{item_id}", "item_missing")
+        .replace("{*id}", "model_missing")
+}
+
+fn path_slots(template: &str) -> Vec<&str> {
+    template
+        .split('{')
+        .skip(1)
+        .filter_map(|part| part.split('}').next())
+        .map(|slot| slot.strip_prefix('*').unwrap_or(slot))
+        .collect()
+}
+
+fn path_with_bad_slot(template: &str, slot: &str) -> String {
+    let with_bad = template
+        .replace(&format!("{{*{slot}}}"), "%ff")
+        .replace(&format!("{{{slot}}}"), "%ff");
+    assert_ne!(
+        with_bad, template,
+        "slot {slot:?} not found in template {template:?}"
+    );
+    concrete_path(&with_bad)
 }
 
 fn is_messages_route(template: &str) -> bool {
@@ -202,6 +388,91 @@ fn a_commented_write_route_is_ignored_and_quoted_slashes_stay() {
     assert_eq!(
         write_routes_in(region),
         BTreeSet::from([route("PATCH", "/paths//doubled"), route("POST", "/live"),])
+    );
+    assert_eq!(
+        routes_in(region, &["get", "post", "put", "patch", "delete"]),
+        BTreeSet::from([
+            route("DELETE", "/read_only"),
+            route("GET", "/live"),
+            route("GET", "/read_only"),
+            route("PATCH", "/paths//doubled"),
+            route("POST", "/live"),
+        ])
+    );
+}
+
+#[test]
+fn every_data_plane_route_in_server_is_classified() {
+    assert_eq!(
+        data_router_merged_groups(),
+        [
+            "protected_routes",
+            "realtime_routes",
+            "multipart_upload_routes",
+            "public_routes",
+        ],
+        "every group merged into `data` must be defined between the scanned markers"
+    );
+
+    let check_unique = |name: &str, items: &[(&str, &str)]| -> BTreeSet<(String, String)> {
+        let set: BTreeSet<_> = items
+            .iter()
+            .map(|&(m, p)| (m.to_string(), p.to_string()))
+            .collect();
+        assert_eq!(set.len(), items.len(), "{name} contains duplicate entries");
+        set
+    };
+    let path_routes = check_unique("DATA_PLANE_PATH_ROUTES", DATA_PLANE_PATH_ROUTES);
+    let multipart_pairs: Vec<_> = DATA_PLANE_MULTIPART_ROUTES
+        .iter()
+        .map(|m| (m.method, m.template))
+        .collect();
+    check_unique("DATA_PLANE_MULTIPART_ROUTES", &multipart_pairs);
+    let query_pairs: Vec<_> = DATA_PLANE_QUERY_ROUTES
+        .iter()
+        .map(|q| (q.method, q.template))
+        .collect();
+    check_unique("DATA_PLANE_QUERY_ROUTES", &query_pairs);
+    let admin_query_pairs: Vec<_> = DATA_PLANE_ADMIN_QUERY_ROUTES
+        .iter()
+        .map(|&(m, p, _)| (m, p))
+        .collect();
+    check_unique("DATA_PLANE_ADMIN_QUERY_ROUTES", &admin_query_pairs);
+    let allowlist = check_unique(
+        "DATA_PLANE_UNWALKED_ALLOWLIST",
+        DATA_PLANE_UNWALKED_ALLOWLIST,
+    );
+
+    let input_routes: BTreeSet<_> = all_data_plane_input_routes()
+        .into_iter()
+        .map(|(m, p)| (m.to_string(), p.to_string()))
+        .collect();
+    let overlap: Vec<_> = input_routes.intersection(&allowlist).collect();
+    assert!(
+        overlap.is_empty(),
+        "routes listed as both input and unwalked allowlist: {overlap:?}"
+    );
+
+    let registered = registered_data_plane_routes_for(&["get", "post", "put", "patch", "delete"]);
+    let templated: BTreeSet<_> = registered
+        .iter()
+        .filter(|(_, path)| path.contains('{'))
+        .cloned()
+        .collect();
+    assert_eq!(
+        path_routes, templated,
+        "DATA_PLANE_PATH_ROUTES must list exactly the registered routes with a path parameter"
+    );
+    let classified: BTreeSet<_> = input_routes.union(&allowlist).cloned().collect();
+    let unclassified: Vec<_> = registered.difference(&classified).collect();
+    assert!(
+        unclassified.is_empty(),
+        "unclassified data-plane routes in server.rs: {unclassified:?}"
+    );
+    let stale: Vec<_> = classified.difference(&registered).collect();
+    assert!(
+        stale.is_empty(),
+        "stale classified data-plane routes: {stale:?}"
     );
 }
 
@@ -387,16 +658,7 @@ async fn send_raw_probe(
     )
 }
 
-/// Every buffered data-plane JSON-body route holds the five entry-check
-/// refusal classes in its family's JSON error envelope. A declared length
-/// over the limit is refused at the edge before routing; streamed bodies on
-/// streamable routes bypass the extractor.
-#[tokio::test]
-#[expect(
-    clippy::print_stderr,
-    reason = "prints the matrix RESULT summary line when run with --nocapture"
-)]
-async fn every_data_plane_json_route_holds_five_entry_check_refusal_classes_in_the_envelope() {
+async fn small_payload_test_context() -> AppTestContext {
     let mut config = RouterConfig::builder()
         .regular_mode(vec![])
         .random_policy()
@@ -410,7 +672,20 @@ async fn every_data_plane_json_route_holds_five_entry_check_refusal_classes_in_t
         .queue_timeout_secs(60)
         .build_unchecked();
     config.health_check.disable_health_check = true;
-    let ctx = AppTestContext::new_with_config(config, vec![]).await;
+    AppTestContext::new_with_config(config, vec![]).await
+}
+
+/// Every buffered data-plane JSON-body route holds the five entry-check
+/// refusal classes in its family's JSON error envelope. A declared length
+/// over the limit is refused at the edge before routing; streamed bodies on
+/// streamable routes bypass the extractor.
+#[tokio::test]
+#[expect(
+    clippy::print_stderr,
+    reason = "prints the matrix RESULT summary line when run with --nocapture"
+)]
+async fn every_data_plane_json_route_holds_five_entry_check_refusal_classes_in_the_envelope() {
+    let ctx = small_payload_test_context().await;
     let app = ctx.create_app();
 
     let oversized = format!("{{\"model\":\"{}\"}}", "x".repeat(128));
@@ -560,6 +835,178 @@ async fn every_data_plane_json_route_holds_five_entry_check_refusal_classes_in_t
 
     let pct = verified * 100 / total;
     eprintln!("RESULT data_plane_entry_check_matrix_verified={verified}/{total} pct={pct}");
+
+    ctx.shutdown().await;
+}
+
+async fn probe_400(
+    app: &axum::Router,
+    case: &str,
+    request: Request<Body>,
+    expected_code: &str,
+    is_messages: bool,
+    expects_header: bool,
+) -> serde_json::Value {
+    let (status, response_type, _, error_code, body) = send_raw_probe(app, request).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{case}: {body}");
+    assert!(
+        media_type(&response_type).is_some_and(|mt| mt.eq_ignore_ascii_case("application/json")),
+        "{case}: expected application/json, got {response_type:?} ({body})"
+    );
+    if expects_header {
+        assert_eq!(
+            error_code.as_deref(),
+            Some(expected_code),
+            "{case}: expected {HEADER_X_SMG_ERROR_CODE}={expected_code}, got {error_code:?} ({body})"
+        );
+    }
+    assert_eq!(
+        body["error"]["type"], "invalid_request_error",
+        "{case}: {body}"
+    );
+    assert!(body["error"]["message"].is_string(), "{case}: {body}");
+    if is_messages {
+        assert_eq!(body["type"], "error", "{case}: {body}");
+        assert!(body["request_id"].is_string(), "{case}: {body}");
+    } else {
+        assert_eq!(body["error"]["code"], expected_code, "{case}: {body}");
+    }
+    body
+}
+
+/// Every mounted data-plane input route returns a JSON error envelope on
+/// extractor failures across decoded-gzip JSON bodies, `ValidatedPath` slots,
+/// query parsing, control-plane `AdminQuery`, and multipart uploads.
+#[tokio::test]
+#[expect(
+    clippy::print_stderr,
+    reason = "prints the all-input-routes RESULT summary line when run with --nocapture"
+)]
+async fn every_data_plane_input_route_holds_json_error_envelope() {
+    let ctx = small_payload_test_context().await;
+    let app = ctx.create_app();
+    let mut verified_routes = BTreeSet::new();
+
+    for &(method, template) in DATA_PLANE_JSON_ROUTES {
+        let uri = concrete_path(template);
+        let is_messages = is_messages_route(template);
+        let plain_req = Request::builder()
+            .method(method)
+            .uri(&uri)
+            .header(CONTENT_TYPE, "application/json")
+            .body(Body::from("{bad"))
+            .expect("plain probe request builds");
+        let plain_case = format!("{method} {uri} (plain_malformed_json)");
+        let plain_body = probe_400(
+            &app,
+            &plain_case,
+            plain_req,
+            "invalid_json",
+            is_messages,
+            true,
+        )
+        .await;
+        let gzip_req = Request::builder()
+            .method(method)
+            .uri(&uri)
+            .header(CONTENT_TYPE, "application/json")
+            .header(CONTENT_ENCODING, "gzip")
+            .body(Body::from(Bytes::from_static(GZIP_MALFORMED_JSON)))
+            .expect("gzip probe request builds");
+        let gzip_case = format!("{method} {uri} (valid_gzip_malformed_json)");
+        let gzip_body = probe_400(
+            &app,
+            &gzip_case,
+            gzip_req,
+            "invalid_json",
+            is_messages,
+            true,
+        )
+        .await;
+        assert_eq!(
+            gzip_body["error"]["message"], plain_body["error"]["message"],
+            "{gzip_case}: gzip error message diverged from uncompressed malformed JSON"
+        );
+        verified_routes.insert((method, template));
+    }
+
+    for &(method, template) in DATA_PLANE_PATH_ROUTES {
+        let slots = path_slots(template);
+        assert!(!slots.is_empty(), "path route has no slot: {template}");
+        for slot in slots {
+            let uri = path_with_bad_slot(template, slot);
+            let mut b = Request::builder().method(method).uri(&uri);
+            let req_body = if method == "POST" {
+                b = b.header(CONTENT_TYPE, "text/plain");
+                Body::from("{bad")
+            } else {
+                Body::empty()
+            };
+            let req = b.body(req_body).expect("path probe request builds");
+            let case = format!("{method} {uri} (bad_path_slot={slot})");
+            let body = probe_400(&app, &case, req, "invalid_value", false, true).await;
+            assert_eq!(body["error"]["param"], slot, "{case}: {body}");
+        }
+        verified_routes.insert((method, template));
+    }
+
+    for probe in DATA_PLANE_QUERY_ROUTES {
+        let uri = format!("{}?{}", concrete_path(probe.template), probe.query);
+        let req = Request::builder()
+            .method(probe.method)
+            .uri(&uri)
+            .body(Body::empty())
+            .expect("query probe request builds");
+        let case = format!("{} {uri} (bad_query)", probe.method);
+        let body = probe_400(&app, &case, req, probe.code, false, probe.emits_header).await;
+        if let Some(param) = probe.param {
+            assert_eq!(body["error"]["param"], param, "{case}: {body}");
+        }
+        verified_routes.insert((probe.method, probe.template));
+    }
+
+    for &(method, template, query) in DATA_PLANE_ADMIN_QUERY_ROUTES {
+        let uri = format!("{}?{query}", concrete_path(template));
+        let req = Request::builder()
+            .method(method)
+            .uri(&uri)
+            .body(Body::empty())
+            .expect("admin query probe request builds");
+        let case = format!("{method} {uri} (bad_admin_query)");
+        let (status, response_type, _, _, body) = send_raw_probe(&app, req).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{case}: {body}");
+        assert!(
+            media_type(&response_type)
+                .is_some_and(|mt| mt.eq_ignore_ascii_case("application/json")),
+            "{case}: expected application/json, got {response_type:?} ({body})"
+        );
+        assert_eq!(body["code"], "BAD_REQUEST", "{case}: {body}");
+        assert!(body["error"].is_string(), "{case}: {body}");
+        verified_routes.insert((method, template));
+    }
+
+    for probe in DATA_PLANE_MULTIPART_ROUTES {
+        let uri = match probe.query {
+            Some(q) => format!("{}?{q}", concrete_path(probe.template)),
+            None => concrete_path(probe.template),
+        };
+        let req = Request::builder()
+            .method(probe.method)
+            .uri(&uri)
+            .header(CONTENT_TYPE, probe.content_type)
+            .body(Body::from(probe.body))
+            .expect("multipart probe request builds");
+        let case = format!("{} {uri} (bad_multipart)", probe.method);
+        probe_400(&app, &case, req, "invalid_multipart", false, true).await;
+        verified_routes.insert((probe.method, probe.template));
+    }
+
+    let expected_routes = all_data_plane_input_routes();
+    assert_eq!(verified_routes, expected_routes);
+    let verified = verified_routes.len();
+    let total = expected_routes.len();
+    let pct = verified * 100 / total;
+    eprintln!("RESULT data_plane_all_input_routes_verified={verified}/{total} pct={pct}");
 
     ctx.shutdown().await;
 }

@@ -10,7 +10,10 @@ use smg_worker::identity::basic::{Worker, WorkerLoadGuard, WorkerType};
 
 use super::*;
 use crate::routers::{
-    common::prefill_admission::{test_support::select_worker, PrefillAdmission, PrefillLoadGuard},
+    common::{
+        prefill_admission::{test_support::select_worker, PrefillAdmission},
+        prefill_load::PrefillLoadGuard,
+    },
     grpc::{
         backend_client::BasicWorkerBuilder,
         common::response_collection::{drain_prefill, StreamedAnswer},

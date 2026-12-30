@@ -112,7 +112,11 @@ pub fn snapshot(bed: &Bed) -> Result<Snapshot> {
 }
 
 pub fn settled_snapshot(bed: &Bed) -> Result<Snapshot> {
-    snapshot_with(Path::new(PROC), bed, || thread::sleep(STATUS_SETTLE))
+    settled_snapshot_with(bed, thread::sleep)
+}
+
+pub(crate) fn settled_snapshot_with(bed: &Bed, wait: impl FnOnce(Duration)) -> Result<Snapshot> {
+    snapshot_with(Path::new(PROC), bed, || wait(STATUS_SETTLE))
 }
 
 /// Order: the scrape, the clock and the CPU time, `settle`, the memory.

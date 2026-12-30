@@ -1,6 +1,10 @@
-use std::sync::{Arc, LazyLock};
+use std::{
+    collections::HashMap,
+    sync::{Arc, LazyLock},
+};
 
 use dashmap::DashMap;
+use parking_lot::Mutex;
 use tokio::sync::Notify;
 
 pub(crate) struct RegistrationHold {
@@ -8,7 +12,11 @@ pub(crate) struct RegistrationHold {
     pub(crate) release: Notify,
 }
 
+type AfterHook = Box<dyn FnOnce() + Send>;
+
 static HOLDS: LazyLock<DashMap<String, Arc<RegistrationHold>>> = LazyLock::new(DashMap::new);
+static AFTER_REGISTER: LazyLock<Mutex<HashMap<String, AfterHook>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
 
 pub(crate) fn place(url: &str) -> Arc<RegistrationHold> {
     let hold = Arc::new(RegistrationHold {
@@ -25,4 +33,17 @@ pub(crate) async fn honour(url: &str) {
     };
     hold.reached.notify_one();
     hold.release.notified().await;
+}
+
+pub(crate) fn on_after_register(url: &str, hook: impl FnOnce() + Send + 'static) {
+    AFTER_REGISTER
+        .lock()
+        .insert(url.to_string(), Box::new(hook));
+}
+
+pub(crate) fn after_register(url: &str) {
+    let hook = AFTER_REGISTER.lock().remove(url);
+    if let Some(hook) = hook {
+        hook();
+    }
 }

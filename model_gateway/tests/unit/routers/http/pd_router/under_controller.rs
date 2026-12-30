@@ -25,9 +25,10 @@ use super::{
 };
 use crate::{
     app_context::worker_follower_tests::{
-        controller_config, each_side_is_shadowed, gateway_no_controller_answers,
-        placed_without_controller, proven_from_its_first_lead, send_with_controller, shadowed_pair,
-        side_shadows_in, until_one_waits, ANSWER_WAIT_MS, SIDES,
+        controller_config, controller_shutdown, each_side_is_shadowed,
+        gateway_no_controller_answers, placed_without_controller, proven_from_its_first_lead,
+        send_with_controller, shadowed_pair, side_shadows_in, until_one_waits, ANSWER_WAIT_MS,
+        SIDES,
     },
     config::{RouterConfig, RoutingMode},
     middleware::request_id::OWN_REQUEST_ID,
@@ -408,9 +409,7 @@ async fn a_gateway_under_a_controller_asks_it_for_a_pairs_workers() {
     let mut readiness = controller.readiness();
     let (store, holder) = (controller.store(), controller.workers());
     let (stop, stopped) = oneshot::channel::<()>();
-    let served = controller.serve(async {
-        let _ = stopped.await;
-    });
+    let served = controller.serve(controller_shutdown(stopped));
 
     let gateway = async {
         assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
@@ -515,9 +514,7 @@ async fn a_pair_beside_a_request_match_is_placed_by_its_requests_binding_under_a
     let mut readiness = controller.readiness();
     let (store, holder) = (controller.store(), controller.workers());
     let (stop, stopped) = oneshot::channel::<()>();
-    let served = controller.serve(async {
-        let _ = stopped.await;
-    });
+    let served = controller.serve(controller_shutdown(stopped));
 
     let gateway = async {
         assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
@@ -637,9 +634,7 @@ async fn a_pair_is_placed_by_its_band_and_its_prompts_size_under_a_controller() 
     let mut readiness = controller.readiness();
     let (store, holder) = (controller.store(), controller.workers());
     let (stop, stopped) = oneshot::channel::<()>();
-    let served = controller.serve(async {
-        let _ = stopped.await;
-    });
+    let served = controller.serve(controller_shutdown(stopped));
 
     let gateway = async {
         assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
@@ -687,9 +682,7 @@ async fn a_controller_decodes_a_pair_of_the_pair_route_by_the_key_of_its_own_bin
     let mut readiness = controller.readiness();
     let (store, holder) = (controller.store(), controller.workers());
     let (stop, stopped) = oneshot::channel::<()>();
-    let served = controller.serve(async {
-        let _ = stopped.await;
-    });
+    let served = controller.serve(controller_shutdown(stopped));
 
     let gateway = async {
         assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
@@ -815,9 +808,7 @@ async fn each_sides_shadow_of_its_controllers_spec_is_decided_beside_each_http_p
     let mut readiness = controller.readiness();
     let (store, holder) = (controller.store(), controller.workers());
     let (stop, stopped) = oneshot::channel::<()>();
-    let served = controller.serve(async {
-        let _ = stopped.await;
-    });
+    let served = controller.serve(controller_shutdown(stopped));
 
     let gateway = async {
         assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
@@ -856,9 +847,7 @@ async fn a_canary_by_tenants_of_its_controllers_spec_takes_its_tenants_http_pair
     let mut readiness = controller.readiness();
     let (store, holder) = (controller.store(), controller.workers());
     let (stop, stopped) = oneshot::channel::<()>();
-    let served = controller.serve(async {
-        let _ = stopped.await;
-    });
+    let served = controller.serve(controller_shutdown(stopped));
 
     let gateway = async {
         assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
@@ -914,9 +903,7 @@ async fn a_pair_its_controller_refused_takes_no_place_in_the_admission() {
     proven_from_its_first_lead(&controller);
     let mut readiness = controller.readiness();
     let (stop, stopped) = oneshot::channel::<()>();
-    let served = controller.serve(async {
-        let _ = stopped.await;
-    });
+    let served = controller.serve(controller_shutdown(stopped));
 
     let gateway = async {
         assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
@@ -1031,9 +1018,7 @@ async fn pinned_a_pair_of_two_contracts_is_refused_by_the_gateways_own_index_und
     let mut readiness = controller.readiness();
     let (store, holder) = (controller.store(), controller.workers());
     let (stop, stopped) = oneshot::channel::<()>();
-    let served = controller.serve(async {
-        let _ = stopped.await;
-    });
+    let served = controller.serve(controller_shutdown(stopped));
 
     let gateway = async {
         assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
@@ -1104,9 +1089,7 @@ async fn a_pair_its_controller_cannot_partner_is_refused_with_no_word_of_a_contr
     let mut readiness = controller.readiness();
     let (store, holder) = (controller.store(), controller.workers());
     let (stop, stopped) = oneshot::channel::<()>();
-    let served = controller.serve(async {
-        let _ = stopped.await;
-    });
+    let served = controller.serve(controller_shutdown(stopped));
 
     let gateway = async {
         assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
@@ -1168,9 +1151,7 @@ async fn the_controller_hears_the_release_of_a_decode_calls_answer_that_is_not_p
     let mut readiness = controller.readiness();
     let (store, holder) = (controller.store(), controller.workers());
     let (stop, stopped) = oneshot::channel::<()>();
-    let served = controller.serve(async {
-        let _ = stopped.await;
-    });
+    let served = controller.serve(controller_shutdown(stopped));
 
     let gateway = async {
         assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
@@ -1255,9 +1236,7 @@ async fn the_controller_hears_the_words_of_a_decode_that_moves_behind_its_prefil
     let mut readiness = controller.readiness();
     let (store, holder) = (controller.store(), controller.workers());
     let (stop, stopped) = oneshot::channel::<()>();
-    let served = controller.serve(async {
-        let _ = stopped.await;
-    });
+    let served = controller.serve(controller_shutdown(stopped));
 
     let gateway = async {
         assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
@@ -1359,9 +1338,7 @@ async fn a_controllers_pair_asks_its_controller_for_the_decode_again_behind_the_
     let mut readiness = controller.readiness();
     let (store, holder) = (controller.store(), controller.workers());
     let (stop, stopped) = oneshot::channel::<()>();
-    let served = controller.serve(async {
-        let _ = stopped.await;
-    });
+    let served = controller.serve(controller_shutdown(stopped));
 
     let gateway = async {
         assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
@@ -1441,9 +1418,7 @@ async fn a_pair_the_gateways_own_engine_placed_under_a_controller_is_asked_of_th
     let mut readiness = controller.readiness();
     let (store, holder) = (controller.store(), controller.workers());
     let (stop, stopped) = oneshot::channel::<()>();
-    let served = controller.serve(async {
-        let _ = stopped.await;
-    });
+    let served = controller.serve(controller_shutdown(stopped));
 
     let gateway = async {
         assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
@@ -1493,9 +1468,7 @@ async fn two_pairs_of_one_session_at_once_each_ask_their_decode_under_their_own_
     let mut readiness = controller.readiness();
     let (store, holder) = (controller.store(), controller.workers());
     let (stop, stopped) = oneshot::channel::<()>();
-    let served = controller.serve(async {
-        let _ = stopped.await;
-    });
+    let served = controller.serve(controller_shutdown(stopped));
 
     let gateway = async {
         assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
@@ -1590,9 +1563,7 @@ async fn two_pairs_of_one_session_at_once_are_each_asked_under_their_own_id() {
     let mut readiness = controller.readiness();
     let (store, holder) = (controller.store(), controller.workers());
     let (stop, stopped) = oneshot::channel::<()>();
-    let served = controller.serve(async {
-        let _ = stopped.await;
-    });
+    let served = controller.serve(controller_shutdown(stopped));
 
     let gateway = async {
         assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
@@ -1657,9 +1628,7 @@ async fn a_chat_asked_of_a_controller_is_issued_one_session_id_at_both_halves() 
     let mut readiness = controller.readiness();
     let (store, holder) = (controller.store(), controller.workers());
     let (stop, stopped) = oneshot::channel::<()>();
-    let served = controller.serve(async {
-        let _ = stopped.await;
-    });
+    let served = controller.serve(controller_shutdown(stopped));
 
     let gateway = async {
         assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
@@ -1785,9 +1754,7 @@ async fn a_pushed_rule_whose_issued_id_comes_back_under_x_request_id_is_refused(
     let (controller, [address, control], _file) = controller_holding(&document).await;
     let mut readiness = controller.readiness();
     let (stop, stopped) = oneshot::channel::<()>();
-    let served = controller.serve(async {
-        let _ = stopped.await;
-    });
+    let served = controller.serve(controller_shutdown(stopped));
 
     let gateway = async {
         assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
@@ -1812,9 +1779,7 @@ async fn a_pair_its_controller_holds_waits_for_its_turn_and_is_placed() {
     let mut readiness = controller.readiness();
     let (store, holder) = (controller.store(), controller.workers());
     let (stop, stopped) = oneshot::channel::<()>();
-    let served = controller.serve(async {
-        let _ = stopped.await;
-    });
+    let served = controller.serve(controller_shutdown(stopped));
 
     let gateway = async {
         assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
@@ -1851,9 +1816,7 @@ async fn a_gateway_that_starts_again_gives_a_load_limit_back_the_pair_it_left() 
     let mut readiness = controller.readiness();
     let (store, holder) = (controller.store(), controller.workers());
     let (stop, stopped) = oneshot::channel::<()>();
-    let served = controller.serve(async {
-        let _ = stopped.await;
-    });
+    let served = controller.serve(controller_shutdown(stopped));
 
     let gateways = async {
         assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
@@ -1947,9 +1910,7 @@ async fn a_pair_is_charged_once_in_a_limit_its_controller_counts() {
     let mut readiness = controller.readiness();
     let (store, holder) = (controller.store(), controller.workers());
     let (stop, stopped) = oneshot::channel::<()>();
-    let served = controller.serve(async {
-        let _ = stopped.await;
-    });
+    let served = controller.serve(controller_shutdown(stopped));
 
     let gateway = async {
         assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
@@ -2043,9 +2004,7 @@ async fn a_chat_streams_decode_is_asked_for_the_usage_frame_under_a_controllers_
     let mut readiness = controller.readiness();
     let (store, holder) = (controller.store(), controller.workers());
     let (stop, stopped) = oneshot::channel::<()>();
-    let served = controller.serve(async {
-        let _ = stopped.await;
-    });
+    let served = controller.serve(controller_shutdown(stopped));
 
     let gateway = async {
         assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
@@ -2078,6 +2037,497 @@ async fn a_chat_streams_decode_is_asked_for_the_usage_frame_under_a_controllers_
         let prefill_asked = prefill_options(&prefill_sent);
         assert_eq!(prefill_asked, None, "the prefill side is asked nothing");
 
+        stop.send(()).expect("the controller still serves");
+    };
+    let (served, ()) = tokio::join!(served, gateway);
+    served.expect("the controller stops clean");
+}
+
+async fn controller_held(admin: SocketAddr) -> u64 {
+    let client = crate::server::http_client_builder()
+        .no_proxy()
+        .build()
+        .expect("a client");
+    let page = client
+        .get(format!("http://{admin}/metrics"))
+        .send()
+        .await
+        .expect("the admin listener answers")
+        .text()
+        .await
+        .expect("the page's text");
+    page.lines()
+        .filter_map(|row| {
+            let rest = row.strip_prefix("smg_policy_admission_held{")?;
+            let (_, count) = rest.rsplit_once(' ')?;
+            count.parse::<u64>().ok()
+        })
+        .sum()
+}
+
+async fn wait_controller_held(admin: SocketAddr, expected: u64) {
+    let waited = tokio::time::timeout(WITHIN, async {
+        while controller_held(admin).await < expected {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+    assert!(
+        waited.is_ok(),
+        "timed out waiting for controller held >= {expected}; saw {}",
+        controller_held(admin).await
+    );
+}
+
+async fn controller_pair_ready(
+    app: &AppContext,
+    router: &PDRouter,
+    control: SocketAddr,
+    store: &Arc<MemoryStore>,
+    pushed: smg_grand_central::document::Digest,
+) {
+    let (_, took, refused) = answer_at(control).await;
+    assert!(took, "the gateway takes the pushed spec: {refused}");
+    let engine = app.policy_registry.engine().expect("the engine runs");
+    until("the pushed spec in force", || {
+        engine.spec().digest() == Some(pushed)
+    })
+    .await;
+    let gw = gateway_at(control).await;
+    tokio::time::timeout(WITHIN, async {
+        while controllers_pair(router).await.is_none() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the controller can place the pair");
+    until("probe lease released", || store.live(gw) == 0).await;
+}
+
+#[tokio::test]
+async fn controller_http_pair_smallest_first_orders_plain_text_and_routing_tokens() {
+    use super::holds::{smallest_first_pair_spec, tagged_prompt, GatedChats};
+
+    let spec: PolicySpec = serde_json::from_str(smallest_first_pair_spec()).expect("a spec");
+    let pushed = spec.digest().expect("the spec's digest");
+
+    for (label, via_header) in [("plain-text", false), ("routing-tokens-header", true)] {
+        let (controller, [address, control], _file) = controller_holding(&spec).await;
+        let admin = controller.addresses().admin;
+        let mut readiness = controller.readiness();
+        let (store, holder) = (controller.store(), controller.workers());
+        let (stop, stopped) = oneshot::channel::<()>();
+        let served = controller.serve(controller_shutdown(stopped));
+
+        let gateway = async {
+            assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
+            let (prefill, _) = spawn_recording_stub("{}").await;
+            let decode = GatedChats::start(DECODED).await;
+            let (ahead_reached, ahead_release) = decode.hold("ahead");
+            tell_worker(&holder, &store, &prefill, Role::Prefill);
+            tell_worker(&holder, &store, &decode.url, Role::Decode);
+            let (app, router) = gateway_following(address).await;
+            controller_pair_ready(&app, &router, control, &store, pushed).await;
+
+            let (p_ahead, h_ahead) = tagged_prompt("ahead", 4, via_header);
+            let fut_ahead = chat_saying(&router, "test-tenant", h_ahead.as_ref(), MODEL, &p_ahead);
+            tokio::pin!(fut_ahead);
+            tokio::select! {
+                biased;
+                waited = tokio::time::timeout(WITHIN, ahead_reached.notified()) => {
+                    waited.expect("ahead reached decode");
+                }
+                res = &mut fut_ahead => panic!("ahead finished early: {}", res.status()),
+            }
+
+            let (p_large, h_large) = tagged_prompt("large", 32, via_header);
+            let fut_large = chat_saying(&router, "test-tenant", h_large.as_ref(), MODEL, &p_large);
+            tokio::pin!(fut_large);
+            tokio::select! {
+                biased;
+                () = wait_controller_held(admin, 1) => {}
+                res = &mut fut_ahead => panic!("ahead finished early: {}", res.status()),
+                res = &mut fut_large => panic!("large finished before release: {}", res.status()),
+            }
+
+            let (p_small, h_small) = tagged_prompt("small", 4, via_header);
+            let fut_small = chat_saying(&router, "test-tenant", h_small.as_ref(), MODEL, &p_small);
+            tokio::pin!(fut_small);
+            tokio::select! {
+                biased;
+                () = wait_controller_held(admin, 2) => {}
+                res = &mut fut_ahead => panic!("ahead finished early: {}", res.status()),
+                res = &mut fut_large => panic!("large finished early: {}", res.status()),
+                res = &mut fut_small => panic!("small finished early: {}", res.status()),
+            }
+
+            ahead_release.notify_one();
+            let (r_ahead, r_large, r_small) = tokio::join!(fut_ahead, fut_large, fut_small);
+            for res in [r_ahead, r_large, r_small] {
+                assert_eq!(res.status(), StatusCode::OK, "{label}");
+            }
+            assert_eq!(placed_without_controller(&app, &[]), 0, "{label}");
+            assert_eq!(
+                decode.seen(),
+                vec!["ahead", "small", "large"],
+                "controller smallest-first must dispatch small before large ({label})"
+            );
+            stop.send(()).expect("the controller still serves");
+        };
+        let (served, ()) = tokio::join!(served, gateway);
+        served.expect("the controller stops clean");
+    }
+}
+
+#[tokio::test]
+async fn controller_http_pair_first_fit_and_best_fit_order_plain_text_and_routing_tokens() {
+    use super::holds::{fit_pair_spec, tagged_prompt, GatedChats};
+
+    for (label, via_header) in [("plain-text", false), ("routing-tokens-header", true)] {
+        let spec: PolicySpec = serde_json::from_str(&fit_pair_spec("first-fit")).expect("a spec");
+        let pushed = spec.digest().expect("the spec's digest");
+        let (controller, [address, control], _file) = controller_holding(&spec).await;
+        let admin = controller.addresses().admin;
+        let mut readiness = controller.readiness();
+        let (store, holder) = (controller.store(), controller.workers());
+        let (stop, stopped) = oneshot::channel::<()>();
+        let served = controller.serve(controller_shutdown(stopped));
+
+        let gateway = async {
+            assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
+            let (prefill, _) = spawn_recording_stub("{}").await;
+            let decode = GatedChats::start(DECODED).await;
+            let (stays_reached, stays_release) = decode.hold("stays");
+            let (leaves_reached, leaves_release) = decode.hold("leaves");
+            tell_worker(&holder, &store, &prefill, Role::Prefill);
+            tell_worker(&holder, &store, &decode.url, Role::Decode);
+            let (app, router) = gateway_following(address).await;
+            controller_pair_ready(&app, &router, control, &store, pushed).await;
+
+            let (p_s, h_s) = tagged_prompt("stays", 5, via_header);
+            let fut_stays = chat_saying(&router, "test-tenant", h_s.as_ref(), MODEL, &p_s);
+            tokio::pin!(fut_stays);
+            tokio::select! {
+                biased;
+                waited = tokio::time::timeout(WITHIN, stays_reached.notified()) => {
+                    waited.expect("stays reached decode");
+                }
+                res = &mut fut_stays => panic!("stays finished early: {}", res.status()),
+            }
+
+            let (p_l, h_l) = tagged_prompt("leaves", 5, via_header);
+            let fut_leaves = chat_saying(&router, "test-tenant", h_l.as_ref(), MODEL, &p_l);
+            tokio::pin!(fut_leaves);
+            tokio::select! {
+                biased;
+                waited = tokio::time::timeout(WITHIN, leaves_reached.notified()) => {
+                    waited.expect("leaves reached decode");
+                }
+                res = &mut fut_stays => panic!("stays finished early: {}", res.status()),
+                res = &mut fut_leaves => panic!("leaves finished early: {}", res.status()),
+            }
+
+            let (p_big, h_big) = tagged_prompt("too_big", 8, via_header);
+            let fut_big = chat_saying(&router, "test-tenant", h_big.as_ref(), MODEL, &p_big);
+            tokio::pin!(fut_big);
+            tokio::select! {
+                biased;
+                () = wait_controller_held(admin, 1) => {}
+                res = &mut fut_stays => panic!("stays finished early: {}", res.status()),
+                res = &mut fut_leaves => panic!("leaves finished early: {}", res.status()),
+                res = &mut fut_big => panic!("too_big finished early: {}", res.status()),
+            }
+
+            let (p_fits, h_fits) = tagged_prompt("fits", 4, via_header);
+            let fut_fits = chat_saying(&router, "test-tenant", h_fits.as_ref(), MODEL, &p_fits);
+            tokio::pin!(fut_fits);
+            tokio::select! {
+                biased;
+                () = wait_controller_held(admin, 2) => {}
+                res = &mut fut_stays => panic!("stays finished early: {}", res.status()),
+                res = &mut fut_leaves => panic!("leaves finished early: {}", res.status()),
+                res = &mut fut_big => panic!("too_big finished early: {}", res.status()),
+                res = &mut fut_fits => panic!("fits finished early: {}", res.status()),
+            }
+
+            leaves_release.notify_one();
+            let (mut r_leaves, mut r_fits, mut r_big) = (None, None, None);
+            while r_leaves.is_none() || r_fits.is_none() {
+                tokio::select! {
+                    res = &mut fut_leaves, if r_leaves.is_none() => r_leaves = Some(res),
+                    res = &mut fut_fits, if r_fits.is_none() => r_fits = Some(res),
+                    res = &mut fut_big, if r_big.is_none() => r_big = Some(res),
+                    res = &mut fut_stays => panic!("stays finished early: {}", res.status()),
+                }
+            }
+            stays_release.notify_one();
+            let r_stays = fut_stays.await;
+            let r_big = match r_big {
+                Some(res) => res,
+                None => fut_big.await,
+            };
+            for res in [
+                r_stays,
+                r_leaves.expect("leaves"),
+                r_fits.expect("fits"),
+                r_big,
+            ] {
+                assert_eq!(res.status(), StatusCode::OK, "{label}");
+            }
+            assert_eq!(placed_without_controller(&app, &[]), 0, "{label}");
+            assert_eq!(
+                decode.seen(),
+                vec!["stays", "leaves", "fits", "too_big"],
+                "controller first-fit must admit fits before oversized too_big ({label})"
+            );
+            stop.send(()).expect("the controller still serves");
+        };
+        let (served, ()) = tokio::join!(served, gateway);
+        served.expect("the controller stops clean");
+    }
+
+    for (label, via_header) in [("plain-text", false), ("routing-tokens-header", true)] {
+        let spec: PolicySpec = serde_json::from_str(&fit_pair_spec("best-fit")).expect("a spec");
+        let pushed = spec.digest().expect("the spec's digest");
+        let (controller, [address, control], _file) = controller_holding(&spec).await;
+        let admin = controller.addresses().admin;
+        let mut readiness = controller.readiness();
+        let (store, holder) = (controller.store(), controller.workers());
+        let (stop, stopped) = oneshot::channel::<()>();
+        let served = controller.serve(controller_shutdown(stopped));
+
+        let gateway = async {
+            assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
+            let (prefill, _) = spawn_recording_stub("{}").await;
+            let decode = GatedChats::start(DECODED).await;
+            let (stays_reached, stays_release) = decode.hold("stays");
+            let (leaves_reached, leaves_release) = decode.hold("leaves");
+            tell_worker(&holder, &store, &prefill, Role::Prefill);
+            tell_worker(&holder, &store, &decode.url, Role::Decode);
+            let (app, router) = gateway_following(address).await;
+            controller_pair_ready(&app, &router, control, &store, pushed).await;
+
+            let (p_s, h_s) = tagged_prompt("stays", 5, via_header);
+            let fut_stays = chat_saying(&router, "test-tenant", h_s.as_ref(), MODEL, &p_s);
+            tokio::pin!(fut_stays);
+            tokio::select! {
+                biased;
+                waited = tokio::time::timeout(WITHIN, stays_reached.notified()) => {
+                    waited.expect("stays reached decode");
+                }
+                res = &mut fut_stays => panic!("stays finished early: {}", res.status()),
+            }
+
+            let (p_l, h_l) = tagged_prompt("leaves", 5, via_header);
+            let fut_leaves = chat_saying(&router, "test-tenant", h_l.as_ref(), MODEL, &p_l);
+            tokio::pin!(fut_leaves);
+            tokio::select! {
+                biased;
+                waited = tokio::time::timeout(WITHIN, leaves_reached.notified()) => {
+                    waited.expect("leaves reached decode");
+                }
+                res = &mut fut_stays => panic!("stays finished early: {}", res.status()),
+                res = &mut fut_leaves => panic!("leaves finished early: {}", res.status()),
+            }
+
+            let (p_small, h_small) = tagged_prompt("small", 2, via_header);
+            let fut_small = chat_saying(&router, "test-tenant", h_small.as_ref(), MODEL, &p_small);
+            tokio::pin!(fut_small);
+            tokio::select! {
+                biased;
+                () = wait_controller_held(admin, 1) => {}
+                res = &mut fut_stays => panic!("stays finished early: {}", res.status()),
+                res = &mut fut_leaves => panic!("leaves finished early: {}", res.status()),
+                res = &mut fut_small => panic!("small finished early: {}", res.status()),
+            }
+
+            let (p_snug, h_snug) = tagged_prompt("snug", 5, via_header);
+            let fut_snug = chat_saying(&router, "test-tenant", h_snug.as_ref(), MODEL, &p_snug);
+            tokio::pin!(fut_snug);
+            tokio::select! {
+                biased;
+                () = wait_controller_held(admin, 2) => {}
+                res = &mut fut_stays => panic!("stays finished early: {}", res.status()),
+                res = &mut fut_leaves => panic!("leaves finished early: {}", res.status()),
+                res = &mut fut_small => panic!("small finished early: {}", res.status()),
+                res = &mut fut_snug => panic!("snug finished early: {}", res.status()),
+            }
+
+            leaves_release.notify_one();
+            let (mut r_leaves, mut r_snug, mut r_small) = (None, None, None);
+            while r_leaves.is_none() || r_snug.is_none() || r_small.is_none() {
+                tokio::select! {
+                    res = &mut fut_leaves, if r_leaves.is_none() => r_leaves = Some(res),
+                    res = &mut fut_snug, if r_snug.is_none() => r_snug = Some(res),
+                    res = &mut fut_small, if r_small.is_none() => r_small = Some(res),
+                    res = &mut fut_stays => panic!("stays finished early: {}", res.status()),
+                }
+            }
+            stays_release.notify_one();
+            let r_stays = fut_stays.await;
+            for res in [
+                r_stays,
+                r_leaves.expect("leaves"),
+                r_snug.expect("snug"),
+                r_small.expect("small"),
+            ] {
+                assert_eq!(res.status(), StatusCode::OK, "{label}");
+            }
+            assert_eq!(placed_without_controller(&app, &[]), 0, "{label}");
+            assert_eq!(
+                decode.seen(),
+                vec!["stays", "leaves", "snug", "small"],
+                "controller best-fit must admit snug before small ({label})"
+            );
+            stop.send(()).expect("the controller still serves");
+        };
+        let (served, ()) = tokio::join!(served, gateway);
+        served.expect("the controller stops clean");
+    }
+}
+
+#[tokio::test]
+async fn controller_http_pair_sent_tokens_holds_on_prefill_and_decode() {
+    use super::holds::{tagged_prompt, GatedChats};
+
+    for role in ["prefill", "decode"] {
+        let spec_json = format!(
+            r#"{{"apiVersion":"smg.policy/v1","generation":1,
+                "plans":{{"pd-pair":{{"pairing":"lenient","decode":"with-prefill"}}}},
+                "profiles":{{"p":{{"filter":["healthy"],"pick":"round-robin","sent_report_delay_ms":600000}}}},
+                "admissions":{{"gate":{{"load_limits":{{"{role}":[{{"limit":60,"metrics":[{{"name":"sent.tokens"}}]}}]}},
+                    "scheduler":{{"retry_after_s":{{"min":1,"max":5}},
+                        "queues":[{{"size":4,"timeout_ms":60000}}]}}}}}},
+                "bindings":[{{"match":{{"model":"*"}},"plan":"pd-pair","profile":{{"prefill":"p","decode":"p"}},"admission":"gate"}}]}}"#
+        );
+        let spec: PolicySpec = serde_json::from_str(&spec_json).expect("spec");
+        let pushed = spec.digest().expect("the spec's digest");
+        let (controller, [address, control], _file) = controller_holding(&spec).await;
+        let admin = controller.addresses().admin;
+        let mut readiness = controller.readiness();
+        let (store, holder) = (controller.store(), controller.workers());
+        let (stop, stopped) = oneshot::channel::<()>();
+        let served = controller.serve(controller_shutdown(stopped));
+
+        let gateway = async {
+            assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
+            let prefill = GatedChats::start("{}").await;
+            let decode = GatedChats::start(DECODED).await;
+            let gated = if role == "prefill" { &prefill } else { &decode };
+            let (first_reached, first_release) = gated.hold("first");
+            tell_worker(&holder, &store, &prefill.url, Role::Prefill);
+            tell_worker(&holder, &store, &decode.url, Role::Decode);
+            let (app, router) = gateway_following(address).await;
+            controller_pair_ready(&app, &router, control, &store, pushed).await;
+
+            let (p1, _) = tagged_prompt("first", 65, false);
+            let fut1 = chat_saying(&router, "test-tenant", None, MODEL, &p1);
+            tokio::pin!(fut1);
+            tokio::select! {
+                biased;
+                waited = tokio::time::timeout(WITHIN, first_reached.notified()) => {
+                    waited.expect("first reached gated worker");
+                }
+                res = &mut fut1 => panic!("first finished early: {}", res.status()),
+            }
+
+            let (p2, _) = tagged_prompt("second", 65, false);
+            let fut2 = chat_saying(&router, "test-tenant", None, MODEL, &p2);
+            tokio::pin!(fut2);
+            tokio::select! {
+                biased;
+                () = wait_controller_held(admin, 1) => {}
+                res = &mut fut1 => panic!("first finished early: {}", res.status()),
+                res = &mut fut2 => panic!(
+                    "second must be held under controller sent.tokens on {role}, got {}",
+                    res.status()
+                ),
+            }
+            assert_eq!(controller_held(admin).await, 1, "role={role}");
+            assert_eq!(gated.seen(), vec!["first"], "role={role}");
+
+            first_release.notify_one();
+            let (r1, r2) = tokio::join!(fut1, fut2);
+            assert_eq!(r1.status(), StatusCode::OK, "role={role}");
+            assert_eq!(r2.status(), StatusCode::OK, "role={role}");
+            assert_eq!(placed_without_controller(&app, &[]), 0, "role={role}");
+            assert_eq!(gated.seen(), vec!["first", "second"], "role={role}");
+            stop.send(()).expect("the controller still serves");
+        };
+        let (served, ()) = tokio::join!(served, gateway);
+        served.expect("the controller stops clean");
+    }
+}
+
+#[tokio::test]
+async fn controller_http_pair_prefix_affinity_hash_index_honors_routing_tokens() {
+    use super::holds::{hash_prefix_affinity_pair_spec, tagged_prompt};
+
+    let spec: PolicySpec = serde_json::from_str(hash_prefix_affinity_pair_spec()).expect("spec");
+    let pushed = spec.digest().expect("the spec's digest");
+    let (controller, [address, control], _file) = controller_holding(&spec).await;
+    let mut readiness = controller.readiness();
+    let (store, holder) = (controller.store(), controller.workers());
+    let (stop, stopped) = oneshot::channel::<()>();
+    let served = controller.serve(controller_shutdown(stopped));
+
+    let gateway = async {
+        assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
+        let (p1_url, p1_seen) = spawn_recording_stub("{}").await;
+        let (p2_url, p2_seen) = spawn_recording_stub("{}").await;
+        let (d1_url, _) = spawn_recording_stub(DECODED).await;
+        let p1_id = tell(&holder, &store, facts(&p1_url, Role::Prefill));
+        let p2_id = tell(&holder, &store, facts(&p2_url, Role::Prefill));
+        tell_worker(&holder, &store, &d1_url, Role::Decode);
+        let (app, router) = gateway_following(address).await;
+        controller_pair_ready(&app, &router, control, &store, pushed).await;
+
+        let p1_obj = holder.object(p1_id).expect("p1 object");
+        let p2_obj = holder.object(p2_id).expect("p2 object");
+        let p1 = holder.registry().get(&p1_obj).expect("p1 worker");
+        let p2 = holder.registry().get(&p2_obj).expect("p2 worker");
+        let seen = |stub: &std::sync::Mutex<Vec<(String, Value)>>| {
+            stub.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .iter()
+                .filter(|(path, _)| path == ChatCompletionRequest::ROUTE)
+                .count()
+        };
+
+        p2.increment_load();
+        p2.increment_load();
+        let (prompt, headers) = tagged_prompt("prefix", 16, true);
+        let first = chat_saying(&router, "test-tenant", headers.as_ref(), MODEL, &prompt).await;
+        assert_eq!(first.status(), StatusCode::OK);
+        assert_eq!((seen(&p1_seen), seen(&p2_seen)), (1, 0));
+
+        p2.decrement_load();
+        p2.decrement_load();
+        p1.increment_load();
+        p1.increment_load();
+
+        let mut other = HeaderMap::new();
+        other.insert(
+            "x-smg-routing-tokens",
+            HeaderValue::from_static(
+                "101,102,103,104,105,106,107,108,109,110,111,112,113,114,115,116",
+            ),
+        );
+        let miss = chat_saying(&router, "test-tenant", Some(&other), MODEL, "other:hi").await;
+        assert_eq!(miss.status(), StatusCode::OK);
+        assert_eq!((seen(&p1_seen), seen(&p2_seen)), (1, 1));
+
+        for _ in 0..4 {
+            let repeat =
+                chat_saying(&router, "test-tenant", headers.as_ref(), MODEL, &prompt).await;
+            assert_eq!(repeat.status(), StatusCode::OK);
+        }
+        assert_eq!(placed_without_controller(&app, &[]), 0);
+        assert_eq!(
+            (seen(&p1_seen), seen(&p2_seen)),
+            (5, 1),
+            "controller hash-indexed prefix-affinity must route repeated x-smg-routing-tokens to p1"
+        );
         stop.send(()).expect("the controller still serves");
     };
     let (served, ()) = tokio::join!(served, gateway);

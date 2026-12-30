@@ -321,8 +321,65 @@ fn a_send_that_a_document_with_no_line_tells_reads_as_ended_in_a_copy() {
     standing.copy_told(&copy, 2);
     let (lease, target) = (leased(0, START), target(&row(7, 0)));
     standing.dispatched(&lease, &target, Side::Single, DELAY, || true);
-    assert_eq!(in_flight(&standing), 1, "the kept count counts it on");
+    let held = standing.pass(&clock(START + 500)).counts(&row(7, 0));
+    let read = (held.requests, in_flight(&standing));
+    assert_eq!(
+        read,
+        (1, 0),
+        "the kept count holds it, and takes no end of it"
+    );
     assert_eq!(in_flight(&copy), 0, "and the copy reads nothing of it");
     told(0, &copy, 0, START);
     assert_eq!(in_flight(&copy), 0, "as it does where it is told the send");
+}
+
+/// `present` is asked between a call's first step and its record, so a push goes through there.
+#[cfg(feature = "in-process")]
+#[test]
+fn each_way_to_tell_a_send_where_none_ends_records_one_of_a_replaced_generation_as_ended() {
+    use crate::tracking::{
+        dispatch_credit::SentSettings,
+        rank_credit::{RankSend, SendSize},
+    };
+    fn send() -> RankSend {
+        RankSend {
+            rank: (WorkerId(7), 0),
+            at_micros: START,
+            size: SendSize::stated(100),
+            share: decision::Overlap::NONE.share(),
+        }
+    }
+    type Tell = fn(&DispatchCredit, &Lease, &dyn Fn() -> bool);
+    let ways: [(&str, Tell); 4] = [
+        ("dispatched", |credit, lease, present| {
+            credit.dispatched(lease, &target(&row(7, 0)), Side::Single, 0, present);
+        }),
+        ("dispatched_holding", |credit, lease, present| {
+            credit.dispatched_holding(lease, &target(&row(7, 0)), Side::Single, 0, present, 60);
+        }),
+        ("sent", |credit, lease, present| {
+            credit.sent(lease.generation, send(), present);
+        }),
+        ("sent_holding", |credit, lease, present| {
+            credit.sent_holding(lease.generation, send(), present);
+        }),
+    ];
+    for (what, tell) in ways {
+        let credit = DispatchCredit::new(SentSettings {
+            uncached_floor: Some(1),
+            ..SentSettings::default()
+        });
+        let read = || {
+            let held = credit.pass(&clock(START + 500)).counts(&row(7, 0));
+            (held.requests, in_flight(&credit))
+        };
+        let pushed = || {
+            credit.ends_from(2);
+            true
+        };
+        tell(&credit, &leased(1, START), &pushed);
+        assert_eq!(read(), (1, 0), "{what}: held, and born ended");
+        tell(&credit, &leased(2, START), &|| true);
+        assert_eq!(read(), (2, 1), "{what}: one of the count's own stands");
+    }
 }

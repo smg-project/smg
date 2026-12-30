@@ -1,4 +1,4 @@
-//! Run: `cargo bench -p smg --features test-util --bench dispatch_tickets`.
+//! Run: `cargo bench -p smg-gateway-benches --features test-util --bench dispatch_tickets`.
 
 use std::{
     hint::black_box,

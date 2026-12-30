@@ -14,6 +14,8 @@ use super::{
     lease::{Outcome, Side},
     rank_credit::{RankSend, SendSize},
 };
+#[cfg(feature = "follower")]
+use crate::service::client::{DeferredClose, SessionGone};
 use crate::{
     engine::{
         decision::Share,
@@ -149,8 +151,7 @@ pub(super) struct SendOwed {
     decided: Instant,
     owes: Owes,
     share: Share,
-    /// Zero before the send, after its end, and where the counting document states no load limit:
-    /// no end is told.
+    /// Zero before the send, after its end, and where the counting document ends no send.
     ends: u32,
 }
 
@@ -1054,6 +1055,38 @@ impl Placement<'_> {
 
     pub(super) fn dispatch_deadline(&self) -> Option<Instant> {
         self.held.guard()?.dispatch_deadline()
+    }
+
+    #[cfg(feature = "follower")]
+    pub(super) fn is_remote_link(&self) -> bool {
+        self.held.guard().is_some_and(DecisionGuard::is_remote_link)
+    }
+
+    #[cfg(feature = "follower")]
+    pub(super) fn try_sent_on_session(
+        &mut self,
+        side: Side,
+        expected: u64,
+    ) -> Result<(), (SessionGone, Option<DeferredClose>)> {
+        let Some(held) = self.held.guard_mut() else {
+            self.encoders.send_said(side);
+            return Ok(());
+        };
+        let pair = held.pairs();
+        match side {
+            Side::Encode => Ok(()),
+            Side::Decode if pair => {
+                debug_assert!(
+                    !held.later_ended(),
+                    "a pair's decode is sent behind the end of both its sides: where it stood \
+                     chosen, its send or its second ask is said before the prefill's end"
+                );
+                held.try_dispatched_decode_on_session(expected, Instant::now())
+            }
+            Side::Single | Side::Prefill | Side::Decode => {
+                held.try_dispatched_on_session(expected, Instant::now())
+            }
+        }
     }
 
     /// A pair's decode still chosen when its prefill's end was said left with that end: its send

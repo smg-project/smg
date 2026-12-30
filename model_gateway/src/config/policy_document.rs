@@ -35,8 +35,8 @@ use crate::{
 
 const NO_TENANT_KEY: &str = "a tenant key of this gateway: `auth:` and an authenticated caller's id, `header:` and the trusted tenant header's value, `ip:` and an address, or `anonymous`";
 const HEADER_KEY_UNTRUSTED: &str = "a key any request resolves to while tenant_resolution.trust_tenant_header is off: trust the header, or name an `auth:` key, an `ip:` key or `anonymous`";
-const BESIDE_SCHEDULER: &str = "a mode this gateway takes while priority_scheduler_enabled is on: the scheduler holds a request for its class already, and a request waits in one hold alone; switch the scheduler off, or write `count-only`";
-const HOLDS_REACH_IN_FLIGHT: &str = "a cap that max_concurrent_requests leaves room for: a held request keeps its place in flight, and with this one the caps of the admissions under `enforce` reach that bound; lower a cap, or raise the bound";
+const BESIDE_SCHEDULER: &str = "a scheduler this gateway takes while priority_scheduler_enabled is on: the scheduler holds a request for its class already, and a request waits in one hold alone; switch priority_scheduler_enabled off, or leave `scheduler` out";
+const HOLDS_REACH_IN_FLIGHT: &str = "a cap that max_concurrent_requests leaves room for: a held request keeps its place in flight, and with this one the caps of the holding admissions reach that bound; lower a cap, or raise the bound";
 const ISSUED_UNDER_REQUEST_ID: &str = "issuing a session id under `x-request-id` (this gateway states its own id of each request there, over the issued one: name another header ahead of it)";
 
 struct GatewayCallers {
@@ -228,6 +228,7 @@ impl RouterConfig {
             .asking_by_placing_calls()
             .holding_labels()
             .issuing_session_ids()
+            .sending_no_copies()
     }
 
     /// Check a document over this table, the one the start plans over: [`Self::hosted_stages`]
@@ -243,12 +244,26 @@ impl RouterConfig {
             effective_max_concurrent_requests(self.max_concurrent_requests)
         };
         let stages = Self::hosted_stages(own).stating_tenants().naming_profiles();
+        // The HTTP router for single workers, alone or beside others, sends the copies of a `shadow`.
+        let alone = matches!(self.mode, RoutingMode::Regular { .. });
+        let http = self.enable_igw || alone && self.connection_mode == ConnectionMode::Http;
+        let stages = if http && self.grand_central_address.is_none() {
+            stages.sending_copies()
+        } else {
+            stages
+        };
         // Own process: every route holds a worker load guard for the life of each request, so the
         // table counts worker load and asks no controller.
         let stages = if self.grand_central_address.is_none() {
-            stages.counting_worker_load().asking_no_controller()
+            stages
+                .counting_worker_load()
+                .asking_no_controller()
+                .naming_peers()
         } else {
-            stages.counting_no_worker_load().asking_controller()
+            stages
+                .counting_no_worker_load()
+                .asking_controller()
+                .naming_no_peers()
         };
         let stages = if scheduler.is_none() {
             stages.holding_requests()
@@ -391,7 +406,11 @@ impl RouterConfig {
                 continue;
             };
             if let Some(reason) = no_hold {
-                return Err(refused(name, "mode", "enforce".to_owned(), reason));
+                return Err(SpecError::BadField {
+                    path: format!("admissions.{name}.scheduler"),
+                    value: "written".to_owned(),
+                    reason,
+                });
             }
             let cap = scheduler.cap();
             held = held.saturating_add(usize::try_from(cap).unwrap_or(usize::MAX));

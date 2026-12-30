@@ -370,8 +370,12 @@ impl Series {
     }
 }
 
-/// Removal on `replace` retires the earlier registration's active-request series.
+/// Removal on `replace` retires the earlier registration's active-request series. A provider's
+/// router books nothing on the worker it picks.
 fn placed_since_registration(seen: &Seen, worker: &Worker, counted: u64) -> bool {
+    if worker.is_provider() {
+        return false;
+    }
     let since = counted.saturating_sub(worker.prior_before_registration());
     let own_before = seen
         .own_before_replace
@@ -652,7 +656,7 @@ pub(crate) fn bound_admissions(spec: &Value) -> BTreeMap<&str, &Value> {
 }
 
 fn enforces(admission: &Value) -> bool {
-    admission["scheduler"]["mode"] == "enforce"
+    admission["scheduler"].is_object()
 }
 
 #[cfg(test)]

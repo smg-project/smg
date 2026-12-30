@@ -53,7 +53,7 @@ fn a_decode_after_prefill_counts_only_the_first_accepted_overload_fallback() {
         cases
     {
         let registry = one_pair();
-        let policies = PolicyRegistry::new(PolicyConfig::RoundRobin);
+        let policies = engine_registry();
         let heard = hearing_pairs_on(&policies, true);
         let decode = registry.get_by_url("grpc://d:1").expect("registered");
         registry.set_worker_overloaded(&decode, first_over);
@@ -124,7 +124,7 @@ fn a_pair_the_prefill_admission_refuses_counts_no_overload_fallback() {
     prefill
         .filter
         .retain(|stage| stage.name() != "has-capacity");
-    let policies = PolicyRegistry::new(PolicyConfig::RoundRobin);
+    let policies = engine_registry();
     engine_on(&policies, AppliedSpec::validate(&document).expect("valid"));
     let decode = registry.get_by_url("grpc://d:1").expect("registered");
     registry.set_worker_overloaded(&decode, true);
@@ -2542,5 +2542,26 @@ fn classic_pd_matches_grand_central_selection_counts_under_decode_and_prefill_ov
             classic, engine,
             "{state}: classic and grand central must record identical selection counts"
         );
+    }
+}
+
+#[tokio::test]
+async fn a_sole_worker_in_a_transport_cooldown_still_takes_requests() {
+    use smg_worker::health::liveness::on_request_transport_failure;
+
+    let document = PolicySpec::preset("round_robin").expect("a stock preset");
+    let engine = supplied_with(&document, false);
+    engine_on(&engine, AppliedSpec::validate(&document).expect("valid"));
+    // Consistent hashing misses on the live facts, round robin on the published state.
+    for (name, policies) in [
+        ("engine", engine),
+        ("published", PolicyRegistry::new(PolicyConfig::RoundRobin)),
+        ("live", PolicyRegistry::new(PolicyConfig::ConsistentHashing)),
+    ] {
+        let (registry, workers) = fleet(1);
+        on_request_transport_failure(&workers[0], "connection lost");
+        assert!(!workers[0].is_available());
+        let placed = pick(&registry, &policies, PlacementInputs::default());
+        assert_eq!(placed.url(), workers[0].url(), "{name}");
     }
 }

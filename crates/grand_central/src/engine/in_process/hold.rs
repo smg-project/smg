@@ -17,7 +17,7 @@ use super::{
     overlap, put_out,
     request::{would_refuse_into, Ticket},
     single,
-    tickets::{self, Asked, Tickets},
+    tickets::{self, Asked, Rooms, Tickets},
     with_shadow::Beside,
     Loaded, PoolMembers,
 };
@@ -584,7 +584,7 @@ fn step_as<'m>(
     if facts.attempt != 0 || !first_ask(late) {
         return Step::Go;
     }
-    // An admission that keeps no booking is under `count-only`.
+    // Only an admission that keeps bookings enforces.
     let enforce = keeps && load_limits.hold().enforce;
     let ticket = stated(late, asker, enforce);
     let part = Part {
@@ -597,7 +597,7 @@ fn step_as<'m>(
         return passed(load_limits, facts, true, booked, None);
     }
     if ticket.is_none() && load_limits.hold().entries.banded() {
-        let (booked, fits) = by_band(load_limits, part, booked_on, keeps, facts);
+        let (booked, fits) = by_band(load_limits, part, booked_on, keeps, facts, late);
         if fits {
             let booked = booked.then_some((part, booked_on));
             return passed(load_limits, facts, true, booked, None);
@@ -630,10 +630,11 @@ fn by_band(
     pools: u8,
     keeps: bool,
     facts: &RequestFacts<'_>,
+    late: Option<&Made<'_, '_>>,
 ) -> (bool, bool) {
     let entries = &load_limits.hold().entries;
     if entries.puts_out() {
-        return under_right(load_limits, part, pools, keeps, facts);
+        return under_right(load_limits, part, pools, keeps, facts, late);
     }
     let level = entries.lowered_level(facts.priority);
     by_level(load_limits, keeps, level)
@@ -653,22 +654,26 @@ fn under_right(
     pools: u8,
     keeps: bool,
     facts: &RequestFacts<'_>,
+    late: Option<&Made<'_, '_>>,
 ) -> (bool, bool) {
     let band = facts.priority;
     let level = load_limits.hold().entries.level_of(band);
     let judged = by_level(load_limits, keeps, level);
     if judged.0 && load_limits.prices_sends() {
-        put_out::offer(load_limits, part, pools, band, unheld(facts));
+        put_out::offer(load_limits, part, pools, band, unheld(facts, late));
     }
     judged
 }
 
-const fn unheld(facts: &RequestFacts<'_>) -> Carried {
+fn unheld(facts: &RequestFacts<'_>, late: Option<&Made<'_, '_>>) -> Carried {
+    let under = late
+        .is_some_and(Made::is_uncharged)
+        .then_some(tickets::UNCHARGED);
     Carried {
         seed: facts.seed,
         waited: Duration::ZERO,
         held_tokens: facts.held_tokens,
-        under: None,
+        under,
     }
 }
 
@@ -793,7 +798,21 @@ fn filed<'m>(
     // Under an entry that says an order other than `fifo` the order may
     // choose a ticket at its filing: the ask's own pass, out of line.
     let room = &**load_limits;
-    let (admitted, extra) = own.tickets.admit_with_aged(&asked, room, own.document, now);
+    let uncharged = || {
+        late.filter(|made| made.is_uncharged())
+            .map(|_| (Rooms::number(own.document), 0, false, Charged::NONE))
+    };
+    // With no rate limit on, no charge step has read the ticket.
+    let unread = |made: &Made<'_, '_>| {
+        let (id, admission) = (made.ticket()?.id, load_limits.name());
+        let tickets = &own.tickets;
+        tickets.turned_charged(id, admission, facts.model, booked_on)
+    };
+    let kept = late.and_then(|made| made.turned.get().or_else(|| unread(made)));
+    let charge = kept.or_else(uncharged);
+    let (admitted, extra) = own
+        .tickets
+        .admit_with_aged(&asked, room, own.document, now, charge);
     let (turned, taken_paid) = extra.map_or((None, None), |(t, id, p)| (t, Some((id, p))));
     let with_paid = |step, taken_paid| match (taken_paid, step) {
         (Some((id, paid)), Step::Booked(mut b)) => {
@@ -825,7 +844,7 @@ fn filed<'m>(
             if booked.is_some() && room.hold().entries.puts_out() {
                 let carried = taken_paid
                     .as_ref()
-                    .map_or_else(|| unheld(facts), |(_, p)| p.carried(facts.seed, now));
+                    .map_or_else(|| unheld(facts, late), |(_, p)| p.carried(facts.seed, now));
                 offered(room, listable, (part, booked_on), facts.priority, carried);
             }
             let step = passed(
@@ -1032,14 +1051,12 @@ fn charge_inside(
     }
 }
 
-#[cold]
-#[inline(never)]
-fn ticket_keeps(own: Loaded<'_, '_>, step: &Step<'_>, word: Charged) {
-    if let Step::Answer(Decision::Queue(queue)) = step {
-        let cached = word.cached();
-        if cached != 0 {
-            own.tickets.charged_cached(queue.ticket, cached);
-        }
+/// Call with the charge of each request that `answer` can newly hold. An answer for a ticket that
+/// is on file already needs no call: its record stands.
+#[inline]
+pub(super) fn ticket_keeps(own: Loaded<'_, '_>, answer: &Decision, word: Charged) {
+    if let Decision::Queue(queue) = answer {
+        own.tickets.charged(queue.ticket, word);
     }
 }
 
@@ -1113,7 +1130,9 @@ fn owing_step<'m>(
         keeps,
         left,
     );
-    ticket_keeps(own, &step, owing.word.get());
+    if let Step::Answer(answer) = &step {
+        ticket_keeps(own, answer, owing.word.get());
+    }
     step
 }
 
@@ -1567,7 +1586,10 @@ pub(super) fn sized_unleased(
     let mut d = run(own, request, &mut step_fn);
     let whole = || take(&request.facts, limits.left(request.facts.prompt_size(), 0));
     let booking = match taken.unwrap_or_else(whole) {
-        Step::Answer(answer) => return answer,
+        Step::Answer(answer) => {
+            ticket_keeps(own, &answer, word.unwrap_or_default());
+            return answer;
+        }
         Step::Go => None,
         Step::Booked(booked) => holds.then_some(booked),
     };

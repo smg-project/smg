@@ -7,7 +7,7 @@ Section 15 of [the design](design.md), on a page of its own: section 15 and its 
 Each is the maintainer's.
 Work inside the crate goes on where a decision is not needed for it.
 
-All nineteen at a glance.
+All twenty-one at a glance.
 An answer can be as short as the numbers with their letters.
 The last column says what of each is on main, and names the option that stands there.
 Its marks are the design's three: **[built]** is on main as described, **[partly]** is on main in part, and **[planned]** is not on main.
@@ -33,6 +33,8 @@ Its marks are the design's three: **[built]** is on main as described, **[partly
 | 17 | The pick among workers that tie at the fewest requests | decided: (a) the engine draws among them | rule 6, for `prefix_hash` where it places a request by load | (a) **[built]** |
 | 18 | The workers a tree decision reads over a large list | decided: (a) the engine reads a draw of 16 and the workers its host names | rule 6, for `cache_aware` in a tree over more than 32 workers, with its `kv-pressure` gate off | (a) **[built]** |
 | 19 | A worker whose card states a context window of 0 | decided: (a) a window of 0 states none, and such a card gives its worker's row no window | rule 6, for a found worker whose card states 0 itself | (a) **[built]** |
+| 20 | The requests that the KV limits leave to load | decided: (a) the engine judges the worker a request would follow, under every document | rule 6, for `cache_aware` where `--balance-token-usage-threshold` or `--overload-token-usage-threshold` is under 1 | (a) **[built]** |
+| 21 | An encoder over its thresholds beside an open one | decided: (a) the engine keeps the encoder overload veto while any encoder is open | rule 6, for an `epd` binding that steers, where an open encoder serves no pair classic can place | (a) **[built]** |
 
 ### Decision 1: the name of a cache partition
 
@@ -156,7 +158,7 @@ The costs of (b):
 
 - Gateways and controller must be built with the same stages.
 
-- The gateway decides without load reports and cache events, over a worker list that no longer changes: a worker that dies meanwhile is seen by the gateway's circuit breaker only.
+- The gateway decides without load reports and cache events, over a worker list that no longer changes: a worker that dies meanwhile is seen by the gateway's own failed requests only.
 
 - The controller's in-flight counts miss a request that a gateway placed by itself: its dispatch message names no worker.
 
@@ -165,6 +167,7 @@ The contract was written for it: it has a push of the document "for every fallba
 
 ### Decision 7: shadow and explain
 
+A document names a shadow under a binding's `compare`: a second profile whose decisions are only counted.
 The engine runs a single request's shadow, and counts as skipped one that reads affinity rows of its own.
 Inside a lent placement map a head stands by the live profile's test of a worker.
 So a shadow that reads the live rows is counted as skipped too where the engine cannot tell that both profiles hold a worker to one test.
@@ -184,7 +187,7 @@ Under the rule its shadow starts from the session pins the live side read, and w
 A shadow with a picker of its own runs its own profile beside a side the assignment alone placed.
 A shadow that reads a ring where neither live side does is stated its own place on the lent ring ahead of that run, as a single request's shadow is.
 A host reads the shadow counts in one call of the engine (`InProcess::shadow_counts`).
-A gateway shows them at each scrape of its metrics endpoint, as the series `smg_policy_shadow_decisions_total`.
+A gateway shows them at each scrape of its metrics endpoint, as the series `smg_policy_compare_decisions_total`.
 A served controller shows its own under that name at each scrape of its endpoint.
 A gateway takes a document that names a pair's shadows.
 A served controller asks each side's shadow at a pair's first decision, and counts it behind the filing of the pair's leases.
@@ -255,10 +258,10 @@ A canary may name its requests in the place of a share: the tenants whose reques
 Nothing is drawn then.
 A session whose requests differ in the header falls on both sides, and a pinned key keeps its worker whichever profile decides.
 A document that writes any other `canary` is refused: no engine runs it.
-An `admission` switched on runs under `mode: count-only` in an SMG gateway, in the standalone service and in a host that links the library.
-Under `enforce` it runs in a host that says it holds requests: such a host that links the library, and an SMG gateway whose priority scheduler is off.
-The standalone service takes that mode: an ask that says its host holds requests takes a ticket there, and any other ask is shed where it would be held.
-On an `epd` binding it takes that mode too: a frame with an item takes a ticket there.
+An `admission` switched on with unscheduled `load_limits` runs in an SMG gateway, in the standalone service and in a host that links the library.
+With a written `scheduler` it always enforces and runs in a host that says it holds requests: such a host that links the library, and an SMG gateway whose priority scheduler is off.
+The standalone service takes a written `scheduler`: an ask that says its host holds requests takes a ticket there, and any other ask is shed where it would be held.
+On an `epd` binding it takes one too: a frame with an item takes a ticket there.
 
 A `pd-pair` binding names its canary's profiles by side (`canary.profile`), as it names its own, and a side left out keeps the binding's profile.
 An `epd` binding names its canary the same way, for the two sides of its pair and for its encode side.
@@ -369,7 +372,7 @@ What that leaves of a binding's block:
   A binding with no block says the defaults.
   A standalone controller reads it at each document that takes force: its document door states the word on the holder of its worker objects behind each generation's entry, under the door's lock, and the objects the word changes are built again before the entry returns.
   Its default is off where every binding switches it off.
-  A controller refuses a document whose bindings disagree on it, by the path of the first binding that differs from the first, at every pass of its document door: a start, an apply, a dry run, a rollback, a spec store's bind and a leader's generation that a standby follows.
+  A controller refuses a document whose bindings disagree on it, by the path of the first binding that differs from the first, at every pass of its document door: a start, an apply, a dry run and a leader's generation that a standby follows.
   At a standby's restore the snapshot's rows are built ahead of its generation: where that generation moves the word, a row it changes is built twice.
   A worker's own thresholds veto either way.
 
@@ -518,7 +521,7 @@ Then its policy picks.
 
 The engine reads fewer workers where it draws for such a request.
 Over a list of 16 workers or more it reads the worker the list's counter points at, with no turn taken.
-Where the filters keep that worker, it reads the workers the draw then takes and a worker that another request claimed for the key meanwhile (`Engine::decide_claimed` in `engine/framework.rs`).
+Where the filters keep that worker, it reads the workers the draw then takes and a worker that another request claimed for the key meanwhile (`Engine::decide_claimed_with` in `engine/framework.rs`).
 Where they keep the worker the draw's own turn lands on too, the decision's cost does not grow with the list.
 In the other cases, a worker the filters refuse at either of those two reads among them, the engine reads every worker, as classic does.
 
@@ -591,9 +594,10 @@ The first token's 99th percentile read 20 to 35 percent above llm-d's at 4 to 16
 | Is issued and never sent | is not counted | counts until its worker's next report or the count's time limit, as a pair's decode does |
 
 The turn holds under a document whose admission states no load limit, not even a report-only one.
-Under any load limit the engine ends sends, and a later `sent.` limit trusts those ends.
+Under a load limit the engine ends sends, and a later `sent.` limit trusts those ends.
 A single counted at its issue and released unsent would then stand live until its worker's next report.
 So under a load limit, or behind a reload that superseded the decision, a single stays under (a); rate limits alone keep the turn.
+A spec of draws of two under report-only limits ([admission-spec.md](admission-spec.md) names its terms) ends none, and a later `sent.` limit starts from zero behind it; its singles still stay under (a).
 
 A prefill or decode frame that stands alone under a plan that pairs no side of its phase carries a single's lease and follows the same rule (if a host holds a standalone decode across prefill, it behaves as a pair's decode does).
 A request placed in the gateway's own process stays under (a) as well: its guard tells the dispatch where the guard is made, with no round trip.
@@ -683,3 +687,46 @@ Stated as the largest number, the demand is met by a worker of that window, and 
 
 **Decided: (a).**
 A window of 0 states none.
+
+### Decision 20: the requests that the KV limits leave to load
+
+*Needed for:* rule 6 (section 1), for `cache_aware` where `--balance-token-usage-threshold` or `--overload-token-usage-threshold` is under 1.
+
+Classic's `cache_aware` reads the two limits over the whole pool (`is_kv_imbalanced` in `model_gateway/src/policies/cache_aware.rs`).
+Where the fullest worker is over `--overload-token-usage-threshold`, or is more than `--balance-token-usage-threshold` above the emptiest, it places every request by expected wait.
+No request then follows its prefix, and no warming worker gets its share of the misses.
+
+The gateway's document writes the two flags into `kv-pressure` as `ceiling` and `spread`, and the engine judges each worker by them (`past_kv` in `policies/cache_aware.rs`).
+Where a worker that `prefix-affinity` would prefer for a request is past a limit, load places that request.
+Every other request follows its prefix as if the limits were off, and `warmup-slice` passes over the workers past a limit alone.
+
+So while one worker is past a limit, the two differ for a request whose prefix a worker under both limits holds, and for the share of the warming workers.
+With a ceiling of 0.82, three workers at 0.90, 0.30 and 0.20, and a prompt that the second alone holds, classic places the prompt by load and the engine keeps it on the second.
+Where no worker is past a limit, or the worker the request would follow is past one, both do the same: the first follows the prefix, the second goes by load.
+
+| Option | Cost |
+|---|---|
+| (a) One rule for every document: the engine judges the worker a request would follow. | While a worker is past a limit, the engine's pick can differ from classic's, by this decision. New conversations whose prefix one worker under the limits holds go to that worker until the spill gate's count of requests stops them. |
+| (b) A pool-wide mode of `kv-pressure`, written for the documents that the flags mean. | The two agree. One worker past a limit then costs all others the prefixes they hold, and the same limits mean one thing in a gateway's flags and another in a written document. |
+
+**Decided: (a).**
+The engine's rule stays, and the help of both flags says what each means under `--grand-central on`.
+
+### Decision 21: an encoder over its thresholds beside an open one
+
+*Needed for:* rule 6 (section 1), for an `epd` binding that steers, where an open encoder serves no pair classic can place and an overloaded one does.
+
+With overload shedding off, the encode pass lifts the encoder overload veto only where it left no encoder open (section 5.6, step 8).
+In a model with two encode classes, one open encoder keeps the veto on every overloaded encoder.
+Where that open encoder serves no usable prefill and decode pair, the engine answers 503 `no_available_workers` while classic places the request on the overloaded encoder's healthy pair.
+Where the open encoder serves a prefill under a liveness doubt while the overloaded encoder serves a healthy pair, the engine takes the doubted pair and classic takes the healthy one.
+The test `an_encoder_over_its_thresholds_beside_a_healthy_one_is_taken_by_classic_alone` in `model_gateway/src/routers/grpc/common/stages/worker_selection.rs` holds both cases.
+
+| Option | Cost |
+|---|---|
+| (a) The engine keeps the veto while an encoder is open. | A 503, or another pair, where classic places the request (`an_encoder_over_its_thresholds_beside_a_healthy_one_is_taken_by_classic_alone`). |
+| (b) Lift the veto where no open encoder serves a usable pair. | A further pass over the pairs for each refused request, and an encoder answer that hangs on pairs instead of on encoders. |
+
+**Decided: (a).**
+The case needs two encode classes in one model with one overloaded.
+The operator can end it with more encoders in that class or a higher load limit.

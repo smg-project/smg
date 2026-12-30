@@ -472,7 +472,7 @@
         },
         "spec": { "type": ["object", "null"] },
         "specStoreClaim": {
-          "description": "Removed: accepted as string or null so helm upgrade --reuse-values from charts 1.16.0-1.17.1 validates. Non-empty claims are refused at render: migrate the enforced base policy into grandCentral.spec (or rename reserved audit/ profiles and their shadow references if the last write was an audit).",
+          "description": "Removed: accepted as string or null so helm upgrade --reuse-values from charts 1.16.0-1.17.1 validates. Non-empty claims are refused at render: migrate the enforced base policy into grandCentral.spec and, with controller and gateway images of 1.19 or later, write its binding key shadow as compare (if the last write was an audit, also rename reserved audit/ profiles and the references to them).",
           "type": ["string", "null"]
         },
         "ports": {

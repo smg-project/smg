@@ -1,4 +1,4 @@
-//! Run: `cargo bench -p smg --features test-util --bench policy_selection`.
+//! Run: `cargo bench -p smg-gateway-benches --features test-util --bench policy_selection`.
 #![expect(
     clippy::unwrap_used,
     clippy::print_stderr,

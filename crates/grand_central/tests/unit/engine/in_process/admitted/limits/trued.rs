@@ -132,12 +132,8 @@ fn an_end_stated_through_the_guards_handle_trues_the_limit_up() {
 }
 
 #[test]
-fn an_end_that_is_not_good_or_states_no_count_keeps_the_charge() {
-    let failed = Outcome {
-        tokens_in: 10,
-        tokens_out: 5,
-        ..Outcome::reported(500, TransportClass::ServerError)
-    };
+fn an_end_that_states_no_count_keeps_the_charge() {
+    let failed = Outcome::reported(500, TransportClass::ServerError);
     let ended = |outcome: Outcome| {
         after(move |mut placed| {
             placed.sent(Side::Single);
@@ -146,7 +142,7 @@ fn an_end_that_is_not_good_or_states_no_count_keeps_the_charge() {
     };
     let (spent, kept) = ended(failed);
     about(spent, 40.0);
-    assert_eq!(kept, 0, "a failed end takes the word untrued");
+    assert_eq!(kept, 0, "an uncounted failed end takes the word untrued");
     let (spent, kept) = ended(good(0, 0));
     about(spent, 40.0);
     assert_eq!(kept, 0);
@@ -514,4 +510,69 @@ fn a_binding_that_names_no_admission_keeps_its_bare_place_under_a_limit_of_token
     drop(charged);
     assert_eq!(words(), 0, "its release took the word");
     assert_eq!(limits_of(engine), [([1, 0, 0, 0, 0], 1)]);
+}
+
+#[test]
+fn cancelled_and_failed_ends_carrying_counts_true_up_the_limit() {
+    let ended = |class: TransportClass, status: u16, tokens_in: u32, tokens_out: u32| {
+        after(move |mut placed| {
+            placed.sent(Side::Single);
+            placed.ended(
+                Side::Single,
+                Outcome {
+                    tokens_in,
+                    tokens_out,
+                    ..Outcome::reported(status, class)
+                },
+            );
+        })
+    };
+    let (spent, kept) = ended(TransportClass::Cancelled, 0, 40, 12);
+    about(spent, 52.0);
+    assert_eq!(kept, 0);
+    let (spent, kept) = ended(TransportClass::ServerError, 500, 10, 5);
+    about(spent, 45.0);
+    assert_eq!(kept, 0);
+    let (spent, kept) = ended(TransportClass::Cancelled, 0, 55, 8);
+    about(spent, 63.0);
+    assert_eq!(kept, 0);
+    let (spent, kept) = ended(TransportClass::ServerError, 500, 0, 0);
+    about(spent, 40.0);
+    assert_eq!(kept, 0);
+
+    let engine = hosted(&limiting(stock("round_robin"), 1, sixty()));
+    let list = pool(2);
+    let members = PublishedList::new(Arc::clone(&list));
+    let placement = engine.place(&sized(&members, 40)).expect("room");
+    let worker = Arc::clone(&placement.worker);
+    let side = Box::new(placement.kept().sides().0);
+    let placed = Placed::by_engine(worker, Some(side), None);
+    let guard = placed.guard(None);
+    let end = RequestEnd::of(&guard);
+    end.add_tokens(40, 12);
+    drop((placed, guard, end));
+    let (spent, kept) = stands(engine);
+    about(spent, 52.0);
+    assert_eq!(kept, 0);
+}
+
+#[test]
+fn a_partially_read_cancelled_batch_preserves_unreported_input_reservations() {
+    let limit = json!([{ "by": "admission", "tokens_per_minute": 200, "mode": "enforce" }]);
+    let engine = hosted(&limiting(stock("round_robin"), 1, limit));
+    let list = pool(2);
+    let members = PublishedList::new(Arc::clone(&list));
+    let mut placed = engine.place(&sized(&members, 100)).expect("room for batch");
+    placed.sent(Side::Single);
+    placed.ended(
+        Side::Single,
+        Outcome {
+            tokens_in: 50,
+            tokens_out: 2,
+            ..Outcome::reported(0, TransportClass::Cancelled)
+        },
+    );
+    let (spent, kept) = stands(engine);
+    about(spent, 102.0);
+    assert_eq!(kept, 0);
 }

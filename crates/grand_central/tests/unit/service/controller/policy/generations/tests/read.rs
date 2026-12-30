@@ -2,27 +2,17 @@ use std::sync::Arc;
 
 use super::{
     super::{Generations, Unanswered},
-    bind, enforce, generations, roll_back, stored, yaml,
+    generations, yaml,
 };
 use crate::{
     document::{
         operator::{
-            test_support::{bound_to, standing, stock, LEAST_LOAD, RANDOM},
-            ApplyOutcome, EnforceRefused, NotHeld, OnFile, SpecRejected,
+            test_support::{standing, stock, LEAST_LOAD, RANDOM},
+            ApplyOutcome, EnforceRefused, NotHeld,
         },
         spec::{AppliedSpec, PolicySpec},
     },
-    service::{
-        controller::{
-            spec_store::{
-                tests::{name_of, names},
-                SpecStore,
-            },
-            wire,
-            wire::unix_micros,
-        },
-        proto,
-    },
+    service::{controller::wire, proto},
 };
 
 #[test]
@@ -35,6 +25,10 @@ fn the_read_answer_is_the_sources_bytes_beside_the_number_and_the_digest() {
         on_file: None,
     };
     assert_eq!(generations.document(0), Err(nothing));
+    assert!(matches!(
+        generations.read(0),
+        Err(Unanswered::Manager(EnforceRefused::NotHeld(err))) if err == nothing
+    ));
 
     let written = format!("# routed by load\n{LEAST_LOAD}").into_bytes();
     assert_eq!(
@@ -45,8 +39,7 @@ fn the_read_answer_is_the_sources_bytes_beside_the_number_and_the_digest() {
         panic!("an applied generation has a digest");
     };
     for wanted in [0, 1] {
-        let answer =
-            wire::spec_document(generations.document(wanted).expect("the standing document"));
+        let answer = generations.read(wanted).expect("the standing document");
         assert_eq!(answer.generation, 1);
         assert_eq!(answer.digest, digest.to_string());
         assert_eq!(
@@ -64,6 +57,10 @@ fn the_read_answer_is_the_sources_bytes_beside_the_number_and_the_digest() {
         older.to_string(),
         "no document is held for generation 2: the spec source's document is generation 1, generation 1 stands, and the standing generation's document alone is retained"
     );
+    assert!(matches!(
+        generations.read(2),
+        Err(Unanswered::Manager(EnforceRefused::NotHeld(err))) if err == older
+    ));
 
     let mut preset = PolicySpec::preset("random").expect("a preset");
     preset.generation = 7;
@@ -80,7 +77,7 @@ fn the_read_answer_is_the_sources_bytes_beside_the_number_and_the_digest() {
 }
 
 #[test]
-fn the_status_names_the_standing_generation_and_what_a_rollback_can_name() {
+fn the_status_names_the_standing_generation() {
     let (_store, sourceless) = generations();
     assert_eq!(sourceless.status(), None);
 
@@ -98,57 +95,6 @@ fn the_status_names_the_standing_generation_and_what_a_rollback_can_name() {
             retained: Vec::new(),
             source: "file".to_owned(),
         }
-    );
-
-    let (dir, _store, stored) = stored();
-    let empty = proto::SpecStatus {
-        source: "api".to_owned(),
-        ..proto::SpecStatus::default()
-    };
-    assert_eq!(stored.status().map(wire::spec_status), Some(empty));
-    for (number, document) in [
-        (1, LEAST_LOAD.to_owned()),
-        (2, RANDOM.to_owned()),
-        (3, bound_to(3)),
-    ] {
-        let ran = enforce(&stored, document).map(|(number, _)| number);
-        assert_eq!(ran, Ok(number));
-    }
-    let status = stored.status().map(wire::spec_status).expect("a source");
-    assert_eq!(
-        (
-            status.generation,
-            status.retained.as_slice(),
-            status.source.as_str()
-        ),
-        (3, &[1, 2][..], "api")
-    );
-    assert_eq!(
-        status.digest,
-        stored.standing().1.expect("a digest").to_string()
-    );
-    assert_eq!(status.mode, i32::from(proto::ApplyMode::Enforce));
-    assert!(status.applied_unix_micros > 0, "{status:?}");
-
-    assert_eq!(roll_back(&stored, 1).map(|(number, _)| number), Ok(4));
-    let rolled = stored.status().map(wire::spec_status).expect("a source");
-    assert_eq!(
-        (rolled.generation, rolled.retained.as_slice()),
-        (4, &[1, 2, 3][..])
-    );
-
-    drop(stored);
-    let (_store, again) = generations();
-    bind(&again, dir.path());
-    let listed = again.status().map(wire::spec_status).expect("a source");
-    assert_eq!(
-        (
-            listed.generation,
-            listed.retained,
-            listed.digest,
-            listed.source
-        ),
-        (4, vec![1, 2, 3], rolled.digest, "api".to_owned())
     );
 }
 
@@ -172,114 +118,4 @@ fn the_status_tells_no_time_of_a_document_its_door_does_not_hold() {
     let told = second.status().map(wire::spec_status).expect("a source");
     assert_eq!(told.mode, i32::from(proto::ApplyMode::Enforce));
     assert!(told.applied_unix_micros > 0, "{told:?}");
-}
-
-#[tokio::test]
-async fn a_generation_whose_file_is_gone_under_the_list_is_not_held() {
-    let (dir, _store, generations) = stored();
-    enforce(&generations, LEAST_LOAD).expect("it runs");
-    enforce(&generations, RANDOM).expect("it runs");
-    std::fs::remove_file(dir.path().join(name_of(1, "yaml"))).expect("the file goes");
-
-    let gone = generations.read(1).await;
-    let Err(Unanswered::Manager(EnforceRefused::NotHeld(not_held))) = gone else {
-        panic!("generation 1 has no file: {gone:?}");
-    };
-    assert_eq!((not_held.asked, not_held.standing), (1, 2));
-}
-
-#[tokio::test]
-#[expect(
-    clippy::await_holding_lock,
-    reason = "the case holds the door's lock across the read: the read takes none"
-)]
-async fn the_read_call_answers_a_generation_on_file() {
-    let (dir, _store, generations) = stored();
-    let (_, first) = enforce(&generations, LEAST_LOAD).expect("it runs");
-    let (_, second) = enforce(&generations, RANDOM).expect("it runs");
-
-    let applying = generations.applying_lock().lock();
-    let old = generations.read(1).await.expect("on file");
-    drop(applying);
-    assert_eq!(
-        (old.generation, old.document.as_slice()),
-        (1, LEAST_LOAD.as_bytes())
-    );
-    assert_eq!(
-        (old.digest.clone(), old.format.as_str()),
-        (first.to_string(), "yaml")
-    );
-    let written = std::fs::metadata(dir.path().join(name_of(1, "yaml")))
-        .and_then(|file| file.modified())
-        .expect("the file's time");
-    assert_eq!(old.applied_unix_micros, unix_micros(written));
-    let stands = generations.read(0).await.expect("the standing one");
-    assert_eq!(
-        (stands.generation, stands.digest.clone()),
-        (2, second.to_string())
-    );
-
-    let Err(Unanswered::Manager(EnforceRefused::NotHeld(not_held))) = generations.read(7).await
-    else {
-        panic!("generation 7 is not on file");
-    };
-    let two = OnFile {
-        count: 2,
-        span: (1, 2),
-    };
-    assert_eq!(not_held.on_file, Some(two));
-
-    drop(generations);
-    let (_store, again) = self::generations();
-    bind(&again, dir.path());
-    let again = Arc::new(again);
-    assert_eq!(again.read(1).await.expect("on file"), old);
-    assert_eq!(again.read(2).await.expect("on file"), stands);
-}
-
-#[tokio::test]
-async fn the_read_call_reads_the_directory_held_where_the_path_leads_elsewhere() {
-    let base = tempfile::tempdir().expect("a temp dir");
-    let (dir, moved) = (base.path().join("store"), base.path().join("moved"));
-    std::fs::create_dir(&dir).expect("the directory");
-    std::fs::write(dir.join(name_of(1, "yaml")), LEAST_LOAD).expect("the first");
-    std::fs::write(dir.join(name_of(2, "yaml")), RANDOM).expect("the second");
-    let opened = SpecStore::open(dir.clone()).expect("the directory opens");
-    std::fs::rename(&dir, &moved).expect("the directory moves");
-    std::fs::create_dir(&dir).expect("another stands at its path");
-    std::fs::write(dir.join(name_of(1, "yaml")), "other").expect("the other's own");
-    let (_store, generations) = generations();
-    generations.bind_store(opened).expect("the store binds");
-    let old = generations.read(1).await.expect("on file");
-    assert_eq!(
-        (old.generation, old.document.as_slice()),
-        (1, LEAST_LOAD.as_bytes())
-    );
-}
-
-#[tokio::test]
-async fn an_older_file_that_is_no_document_is_left_on_file_and_not_read() {
-    let dir = tempfile::tempdir().expect("a temp dir");
-    std::fs::write(dir.path().join(name_of(1, "yaml")), "profiles: [").expect("the file");
-    std::fs::write(dir.path().join(name_of(2, "yaml")), LEAST_LOAD).expect("the file");
-    let (store, generations) = generations();
-    bind(&generations, dir.path());
-    let generations = Arc::new(generations);
-    assert_eq!(standing(&store).0, 2);
-
-    let Err(Unanswered::Manager(EnforceRefused::NotHeld(not_held))) = generations.read(1).await
-    else {
-        panic!("generation 1 is no document");
-    };
-    let one = OnFile {
-        count: 1,
-        span: (2, 2),
-    };
-    assert_eq!(not_held.on_file, Some(one));
-    let refused = roll_back(&generations, 1).expect_err("no document");
-    assert!(
-        matches!(refused, SpecRejected::Unparsed { .. }),
-        "{refused:?}"
-    );
-    assert_eq!(names(dir.path()).len(), 2);
 }

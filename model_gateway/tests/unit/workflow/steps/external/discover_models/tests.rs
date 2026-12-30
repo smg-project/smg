@@ -2,7 +2,10 @@ use openai_protocol::worker::{ProviderType, WorkerSpec};
 use smg_external_router::{known, ExternalRouterSpec};
 use smg_worker::test_support::RefusedAddress;
 
-use super::{fetch_models, group_models_into_cards, provider_support, ModelInfo};
+use super::{
+    fetch_models, group_models_into_cards, infer_provider_from_id, is_known_passthrough_model,
+    provider_support, ModelInfo,
+};
 use crate::workflow::steps::local::test_support::serve_json_routes;
 
 #[tokio::test]
@@ -72,6 +75,17 @@ fn group_models_into_cards_keeps_provider_prefixes_before_vendor_fallback() {
         ("codex-mini-latest", Some(ProviderType::OpenAI)),
         ("azure/gpt-4o", Some(ProviderType::OpenAI)),
         ("openai/gpt-oss-120b", None),
+        ("gpt-oss-20b", None),
+        ("gpt-oss:20b", None),
+        ("gpt-oss_20b", None),
+        ("gpt-oss.20b", None),
+        ("gpt-oss20b", None),
+        ("GPT-OSS-20B", None),
+        ("gpt-ossified", Some(ProviderType::OpenAI)),
+        ("Qwen/Qwen2.5-Omni-7B", None),
+        ("Qwen3-Omni-30B-A3B-Instruct", None),
+        ("omni-moderation-latest", Some(ProviderType::OpenAI)),
+        ("omni-moderation-2024-09-26", Some(ProviderType::OpenAI)),
         ("custom-local-model", None),
     ];
     let cards = group_models_into_cards(
@@ -114,4 +128,65 @@ fn group_models_into_cards_keeps_provider_prefixes_before_vendor_fallback() {
         provider_support::partition_routable_among(&spec, vec![gemini_card], &gemini_only);
     assert_eq!(routable.len(), 1);
     assert!(unroutable.is_empty());
+}
+
+#[test]
+fn is_known_passthrough_model_distinguishes_open_weights_from_unknown_aliases() {
+    for (id, expected) in [
+        ("grok-3", Some(ProviderType::XAI)),
+        ("gpt-4o", Some(ProviderType::OpenAI)),
+        ("omni-moderation-latest", Some(ProviderType::OpenAI)),
+        ("claude-3-5-sonnet", Some(ProviderType::Anthropic)),
+        ("gemini-2.5-pro", Some(ProviderType::Gemini)),
+    ] {
+        assert_eq!(infer_provider_from_id(id), expected, "{id}");
+        assert!(!is_known_passthrough_model(id), "{id}");
+    }
+
+    for id in [
+        "Qwen/Qwen2.5-Omni-7B",
+        "Qwen3-Omni-30B-A3B-Instruct",
+        "hf:Qwen/Qwen2.5-Omni-7B",
+        "meta-llama/Llama-3.3-70B-Instruct",
+        "mistralai/Mistral-Small-3.1-24B-Instruct",
+        "open-mistral-7b",
+        "deepseek-ai/DeepSeek-V3",
+        "google/gemma-3-27b-it",
+        "microsoft/Phi-4",
+        "phi3-mini",
+        "01-ai/Yi-1.5-34B-Chat",
+        "openai/gpt-oss-120b",
+        "gpt-oss-20b",
+        "gpt-oss:20b",
+        "gpt-oss_20b",
+        "gpt-oss.20b",
+        "gpt-oss20b",
+        "GPT-OSS-20B",
+        "moonshotai/Kimi-K2-Instruct",
+        "MiniMaxAI/MiniMax-M1-80k",
+        "zai-org/GLM-4.5",
+    ] {
+        assert_eq!(infer_provider_from_id(id), None, "{id}");
+        assert!(
+            is_known_passthrough_model(id),
+            "expected known passthrough for {id}"
+        );
+    }
+
+    for id in [
+        "private-xai-v2",
+        "private-ant-v2",
+        "custom-local-model",
+        "phishing-detector",
+        "phi-internal",
+        "yi-custom",
+        "yi3-custom",
+        "zaire-model",
+    ] {
+        assert_eq!(infer_provider_from_id(id), None, "{id}");
+        assert!(
+            !is_known_passthrough_model(id),
+            "expected unknown alias for {id}"
+        );
+    }
 }

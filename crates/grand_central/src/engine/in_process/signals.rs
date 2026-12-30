@@ -241,6 +241,7 @@ fn behind_charge<'a>(
                 kept,
             );
             if charged {
+                hold::ticket_keeps(own, &decision, word);
                 left(said, asker, &decision, word);
             }
             return decision;
@@ -387,7 +388,7 @@ pub(super) fn three(
     [prefills, decodes, encoders]
 }
 
-/// Every fact a decision writes must be copied back here, since the request's entry issues by the
+/// Every fact that an issue reads must be copied back here, since the request's entry issues by the
 /// request.
 pub(super) fn hand_back(request: &mut Request<'_>, lent: &Request<'_>) {
     request.facts.now_micros = lent.facts.now_micros;

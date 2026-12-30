@@ -2,7 +2,7 @@ use super::*;
 use crate::{document::spec::TenantSpec, engine::framework::admission::booked::tests::charged};
 
 fn reading() -> InProcess {
-    let mut document = admitting("enforce");
+    let mut document = admitting();
     let limit = json!({ "single": [{ "limit": 64, "metrics": [{ "name": "load.queued" }, { "name": "sent.requests" }] }] });
     let batch = document.admissions.get_mut("batch").expect("the admission");
     batch.load_limits = serde_json::from_value(limit).expect("a load limit");
@@ -61,24 +61,11 @@ async fn a_late_pick_is_placed_by_the_hosts_engine_and_held_nowhere() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_pick_given_up_counts_no_answer_under_count_only() {
-    let mut peer = Peer::speaking(8, 3);
-    peer.read_hello().await;
-    let host = Host::of(holds(admitting("count-only")), 2, &peer);
-    let request = host.request();
-    let given_up = placed_behind_a_pick_given_up(&host, &mut peer, &request).await;
-    assert_eq!(counted_and_made(&host), (0, 0), "no answer, no load limit");
-    let arrival = host.engine.place(&request).expect("no request is held");
-    assert_eq!(counted_and_made(&host).0, 1, "the arrival's one answer");
-    drop((given_up, arrival));
-}
-
-#[tokio::test(start_paused = true)]
 async fn a_pick_given_up_is_placed_over_the_hosts_full_load_limit() {
     let mut peer = Peer::speaking(8, 3);
     peer.read_hello().await;
     // Two workers of one send each: the load limit's ceiling is two.
-    let mut tight = admitting("enforce");
+    let mut tight = admitting();
     let limit = json!({ "single": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }] });
     let batch = tight.admissions.get_mut("batch").expect("the admission");
     batch.load_limits = serde_json::from_value(limit).expect("a load limit");
@@ -116,14 +103,14 @@ async fn a_pick_given_up_is_charged_no_second_time_by_the_hosts_rate_limits() {
 }
 
 fn limited(limits: serde_json::Value) -> InProcess {
-    let mut document = admitting("enforce");
+    let mut document = admitting();
     let batch = document.admissions.get_mut("batch").expect("the admission");
     batch.rate_limits = serde_json::from_value(limits).expect("well-formed limits");
     holds(document)
 }
 
 fn limited_reading(limits: serde_json::Value) -> InProcess {
-    let mut document = admitting("enforce");
+    let mut document = admitting();
     let reading = PolicySpec::preset("cache_aware").expect("a built-in preset");
     let stages = reading.profiles.into_values().next();
     let stages = stages.expect("the preset's one profile");
@@ -267,7 +254,7 @@ async fn a_retry_behind_a_pick_given_up_is_trued_up_by_no_limit_of_tokens_of_the
 }
 
 fn cutting() -> InProcess {
-    let mut document = admitting("enforce");
+    let mut document = admitting();
     let other = PolicySpec::preset("round_robin").expect("a built-in preset");
     let other = other.profiles.into_values().next();
     let other = other.expect("the preset's profile");

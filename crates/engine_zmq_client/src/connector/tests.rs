@@ -27,6 +27,9 @@ use crate::{
     transport::{connect_handshake, ENGINE_CORE_DEAD_SENTINEL},
 };
 
+#[path = "flush_aborts_tests.rs"]
+mod flush_aborts_tests;
+
 const TIMEOUT: Duration = Duration::from_secs(10);
 
 async fn connect() -> (EngineCoreClient, MockEngine, IpcNamespace) {
@@ -5077,6 +5080,80 @@ use crate::protocol::tokenspeed::request::TokenizedGenerateReqInput as TaggedWir
 
 async fn connect_tagged() -> (TokenSpeedClient, MockEngine, IpcNamespace) {
     connect_wire::<TokenSpeedProtocol>().await
+}
+
+#[tokio::test]
+async fn partial_load_keys_still_release_finished_generation_requests() {
+    use crate::protocol::tokenspeed::output::BatchTokenIDOutSlim;
+
+    let ns = IpcNamespace::new().unwrap();
+    let (hs, inp, out) = (
+        ns.handshake_endpoint(),
+        ns.input_endpoint(),
+        ns.output_endpoint(),
+    );
+    let ready = |rank: u32| EngineCoreReadyResponse {
+        data_parallel_rank: rank,
+        ..default_ready_response()
+    };
+    let (transport, e0, e1) = tokio::join!(
+        connect_handshake(&hs, 2, &inp, &out, TIMEOUT),
+        connect_to_frontend(&hs, EngineId::from_engine_index(0), ready(0)),
+        connect_to_frontend(&hs, EngineId::from_engine_index(1), ready(1)),
+    );
+    let client = TokenSpeedClient::with_load_keys(transport.unwrap(), HashSet::from([0]));
+    let _e0 = e0.unwrap();
+    let mut e1 = e1.unwrap();
+
+    let mut stream = client
+        .submit(TaggedWireRequest {
+            rid: "req-1".to_string(),
+            input_ids: vec![1, 2],
+            data_parallel_rank: Some(1),
+            ..TaggedWireRequest::default()
+        })
+        .await
+        .unwrap();
+    let (kind, rids) = recv_tagged(&mut e1).await;
+    assert_eq!((kind, rids), ("add", vec!["req-1".to_string()]));
+    assert!(client.inner.routing.lock().has_inflight("req-1"));
+
+    let done = BatchTokenIDOutSlim {
+        rids: vec!["req-1".into()],
+        output_ids: vec![vec![42]],
+        finished_reasons: vec!["stop".to_string()],
+        prompt_tokens: vec![2],
+        completion_tokens: vec![1],
+        cached_tokens: vec![0],
+        output_token_logprobs_val: vec![vec![]],
+        output_token_logprobs_idx: vec![vec![]],
+        engine_index: 1,
+        num_running: 3,
+        kv_total_pages: 1,
+        ..Default::default()
+    };
+    e1.send_output(vec![Bytes::from(encode_msgpack(&done).unwrap())])
+        .await
+        .unwrap();
+    let output = tokio::time::timeout(TIMEOUT, stream.next())
+        .await
+        .expect("terminal output arrives")
+        .expect("stream yields output")
+        .expect("terminal output succeeds");
+    assert!(output.finished());
+    assert_eq!(output.output_ids, vec![42]);
+    assert!(
+        tokio::time::timeout(TIMEOUT, stream.receiver.recv())
+            .await
+            .expect("registry drops the request's sender")
+            .is_none(),
+        "the registry must retire the request after its terminal output"
+    );
+    assert!(
+        !client.inner.routing.lock().has_inflight("req-1"),
+        "omitting index 1 from load keys must not leak its completed generation requests"
+    );
+    assert!(client.engine_load(1).is_none());
 }
 
 fn large_tagged_request(request_id: &str) -> TaggedWireRequest {

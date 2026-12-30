@@ -1,0 +1,224 @@
+[package]
+name = "smg-gateway-benches"
+version = "0.1.0"
+edition = "2021"
+rust-version.workspace = true
+publish = false
+description = "Benchmarks for the model gateway, split from `smg` so bench builds do not link the gateway binaries or compile test-only dev-dependencies."
+autobins = false
+autotests = false
+autobenches = false
+autoexamples = false
+
+# Mirrors the `smg` features the benchmarks gate on.
+[features]
+default = ["smg/default", "grpc-client", "jemalloc-stats", "providers"]
+gateway-api = ["smg/gateway-api"]
+tokenizers-v1 = ["smg/tokenizers-v1"]
+grpc-client = ["smg/grpc-client"]
+jemalloc-stats = ["smg/jemalloc-stats"]
+jemalloc-profiling = ["smg/jemalloc-profiling"]
+provider-openai = ["smg/provider-openai"]
+provider-anthropic = ["smg/provider-anthropic"]
+provider-gemini = ["smg/provider-gemini"]
+providers = ["smg/providers", "provider-openai", "provider-anthropic", "provider-gemini"]
+test-util = ["smg/test-util", "smg-worker/test-util"]
+# Opt-in heavy dependencies needed only by `kv_index_decision` (mock engine streams, Grand
+# Central's `CacheIndex`) and `decision_paths` (Grand Central's controller), kept off default bench
+# builds. Either feature builds the controller on Linux/macOS: `dep:` turns on both entries.
+kv-index-bench = [
+    "test-util",
+    "tokio/test-util",
+    "dep:engine-servicer",
+    "dep:mock-worker",
+    "dep:engine-zmq-client",
+    "dep:rmp-serde",
+    "dep:smg-grand-central",
+]
+decision-paths-bench = ["test-util", "dep:smg-grand-central"]
+
+[dependencies]
+# `default-features = false` so callers selecting non-default feature sets on
+# `smg` do not pull default provider routers back in through this crate.
+smg = { path = "..", default-features = false }
+
+# Workspace dependencies (matching `model_gateway/Cargo.toml` feature sets)
+async-trait.workspace = true
+axum = { workspace = true, features = ["macros", "multipart", "ws", "tracing"] }
+bytes.workspace = true
+futures.workspace = true
+http.workspace = true
+lru.workspace = true
+rand.workspace = true
+serde = { workspace = true, features = ["derive"] }
+tokio = { workspace = true, features = ["full"] }
+tokio-util.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+uuid = { workspace = true, features = ["serde", "fast-rng"] }
+wasmtime.workspace = true
+wasmtime-wasi.workspace = true
+
+# Workspace crates
+kv-index.workspace = true
+llm-tokenizer.workspace = true
+openai-protocol = { workspace = true, features = ["axum"] }
+smg-auth.workspace = true
+smg-grpc-client.workspace = true
+smg-worker = { workspace = true, features = ["axum", "metrics", "runtime", "workflow"] }
+
+# External dependencies (matching `model_gateway/Cargo.toml`)
+criterion = { version = "0.8", features = ["html_reports"] }
+http-body-util = "0.1"
+lazy_static = "1.5"
+metrics = "0.24.6"
+metrics-exporter-prometheus = { version = "0.18.3", default-features = false, features = ["http-listener"] }
+serde_json = { version = "1.0", default-features = false, features = ["std", "preserve_order", "raw_value"] }
+tempfile = "3.27"
+tokio-stream = { version = "0.1", features = ["sync"] }
+tower = { version = "0.5", features = ["full"] }
+wat = "1.252"
+
+# Optional benchmark-only dependencies
+engine-servicer = { workspace = true, optional = true }
+engine-zmq-client = { workspace = true, optional = true }
+mock-worker = { path = "../../crates/mock_worker", optional = true }
+rmp-serde = { workspace = true, optional = true }
+smg-grand-central = { workspace = true, features = ["in-process"], optional = true }
+
+[target.'cfg(all(not(target_env = "msvc"), not(target_env = "musl")))'.dependencies]
+tikv-jemallocator = { workspace = true }
+
+# Grand Central's controller builds on Linux and macOS alone (matching
+# `model_gateway/Cargo.toml`); `decision_paths` guards controller code by OS,
+# so other platforms still build its classic routing paths with this feature.
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
+smg-grand-central = { workspace = true, features = ["controller"], optional = true }
+
+[[bench]]
+name = "wasm_middleware_latency"
+harness = false
+path = "wasm_middleware_latency.rs"
+
+[[bench]]
+name = "request_processing"
+harness = false
+path = "request_processing.rs"
+
+[[bench]]
+name = "router_registry_bench"
+harness = false
+path = "router_registry_bench.rs"
+
+[[bench]]
+name = "tokenizer_benchmark"
+harness = false
+path = "tokenizer_benchmark.rs"
+
+[[bench]]
+name = "manual_policy_benchmark"
+harness = false
+path = "manual_policy_benchmark.rs"
+
+[[bench]]
+name = "radix_tree_benchmark"
+harness = false
+path = "radix_tree_benchmark.rs"
+
+[[bench]]
+name = "wasm_instantiation"
+harness = false
+path = "wasm_instantiation.rs"
+
+[[bench]]
+name = "routing_allocation_bench"
+harness = false
+path = "routing_allocation_bench.rs"
+
+[[bench]]
+name = "sync_alloc_bench"
+harness = false
+path = "sync_alloc_bench.rs"
+
+[[bench]]
+name = "workers_endpoint"
+harness = false
+path = "workers_endpoint.rs"
+
+[[bench]]
+name = "scheduler_admission"
+harness = false
+path = "scheduler_admission.rs"
+
+[[bench]]
+name = "rate_limit_reserve"
+harness = false
+path = "rate_limit_reserve.rs"
+
+[[bench]]
+name = "scheduler_load"
+harness = false
+path = "scheduler_load.rs"
+
+[[bench]]
+name = "policy_selection"
+harness = false
+path = "policy_selection.rs"
+required-features = ["test-util"]
+
+[[bench]]
+name = "kv_index_decision"
+harness = false
+path = "kv_index_decision.rs"
+required-features = ["kv-index-bench"]
+
+[[bench]]
+name = "access_log"
+harness = false
+path = "access_log.rs"
+
+[[bench]]
+name = "sse_rechunk"
+harness = false
+path = "sse_rechunk.rs"
+
+[[bench]]
+name = "dispatch_tickets"
+harness = false
+path = "dispatch_tickets.rs"
+required-features = ["test-util"]
+
+[[bench]]
+name = "stream_state_machines"
+harness = false
+path = "stream_state_machines.rs"
+required-features = ["test-util"]
+
+[[bench]]
+name = "forced_call_stream"
+harness = false
+path = "forced_call_stream.rs"
+required-features = ["test-util"]
+
+[[bench]]
+name = "symphony_messages_stream"
+harness = false
+path = "symphony_messages_stream.rs"
+required-features = ["test-util"]
+
+[[bench]]
+name = "stop_string_stream"
+harness = false
+path = "stop_string_stream.rs"
+required-features = ["test-util"]
+
+# One request's routing under the classic policies: a fixed count of
+# decisions a cell, so the same binary counts instructions.
+[[bench]]
+name = "decision_paths"
+harness = false
+path = "decision_paths.rs"
+required-features = ["decision-paths-bench"]
+
+[lints]
+workspace = true

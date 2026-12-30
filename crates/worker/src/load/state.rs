@@ -4,7 +4,8 @@
 #[cfg(any(test, feature = "test-util"))]
 use std::collections::HashMap;
 use std::{
-    num::NonZeroU32,
+    any::Any,
+    num::{NonZeroU32, NonZeroU64},
     ptr,
     sync::{
         atomic::{AtomicU64, Ordering},
@@ -16,16 +17,20 @@ use std::{
 use parking_lot::Mutex;
 use tokio::sync::{watch, Notify};
 
+#[cfg(any(test, feature = "test-util"))]
+pub use super::map::URL_LOOKUPS;
+#[doc(inline)]
+pub use super::scored::OverlapTable;
+pub use super::scored::{load_clock_packed, LoadKey, ScoredRow, ScoredRowTable, ScoredSummary};
 use super::{
     gauges::{EngineGauges, GaugeUpdate},
     map::PersistentMap,
     monitor::KEPT_REPORT_LIFE,
+    scored::{ScoredRowCell, ScoredRows},
 };
-#[cfg(any(test, feature = "test-util"))]
-use crate::identity::basic::BasicWorker;
 use crate::{
     identity::{
-        basic::Worker,
+        basic::{BasicWorker, Worker},
         running_window::{StatedWindow, WindowAccumulator},
     },
     registry::{Generation, WorkerRegistry},
@@ -80,6 +85,9 @@ pub(super) struct ReadBaselines {
     decode_window: DecodeWindow,
 }
 
+/// A placeholder's rank, when it was observed, and whether its servicer states that rank alone.
+pub(super) type PlaceholderObserve = (i32, Instant, bool);
+
 #[cfg_attr(test, derive(Clone, Debug))]
 pub(super) enum LoadOutcome {
     Start,
@@ -96,7 +104,7 @@ impl LoadOutcome {
 
     pub(super) fn report_with_observe(
         load: Arc<WorkerLoadResponse>,
-        placeholder_observe: &[(i32, Instant)],
+        placeholder_observe: &[PlaceholderObserve],
     ) -> Self {
         let sampled_at = load
             .sampled_at
@@ -152,6 +160,15 @@ impl LoadOutcome {
             }
             sample.window_transient = true;
             sample.retained_window = None;
+            sample.retained_window_pushed = false;
+        }
+        self
+    }
+
+    pub(super) fn with_pushed(mut self) -> Self {
+        if let Self::Report(sample, _) = &mut self {
+            sample.has_pushed = true;
+            sample.retained_window_pushed = sample.retained_window.is_some();
         }
         self
     }
@@ -280,8 +297,16 @@ pub(super) struct Reading {
     running_window: Option<NonZeroU32>,
     /// The window later reports inherit; a remap union keeps the one from before it.
     retained_window: Option<NonZeroU32>,
+    /// True when `retained_window` came from a pushed report or pushed-affected poll; only this
+    /// flag propagates through `inherit_window` (`false` when `retained_window` is `None`).
+    retained_window_pushed: bool,
     window_incomplete: bool,
     window_transient: bool,
+    /// True when this sample carries pushed stream data: an `Events` report, a poll affected by
+    /// its pushed file's rows or metadata (including poll-history width recorded in
+    /// `file.coverage`), or a report that inherited a pushed `retained_window`.
+    /// `retire_pushed_loads_if` withdraws such a sample even after eviction removes the file.
+    has_pushed: bool,
     state: SampleState,
     /// Effective retention timestamp: the older of the report's and newest busy rank's freshness
     /// instants (`None` when all current ranks are idle or the reading was not built `Live`).
@@ -291,7 +316,8 @@ pub(super) struct Reading {
     decode_slot: Option<NonZeroU32>,
     decode_mean: Option<DecodeMeanSample>,
     unmeasured_decode: bool,
-    overlap: Option<Box<[OverlapRank]>>,
+    overlap: Option<Arc<[OverlapRank]>>,
+    lone_estimate_lead_ms: u8,
     complete_at: Option<Instant>,
     complete_ranks: u32,
 }
@@ -305,9 +331,10 @@ impl Reading {
         load: Arc<WorkerLoadResponse>,
         sampled_at: Instant,
         state: SampleState,
-        placeholder_observe: &[(i32, Instant)],
+        placeholder_observe: &[PlaceholderObserve],
     ) -> Self {
         // A gateway rollup can hold a whole fleet. Classify it once before publication.
+        let has_pushed = load.source == LoadReportSource::Events;
         let mut window = WindowAccumulator::default();
         let (busy_at, n, lo, has_ph, has_wait) = load.current_ranks().fold(
             (None, 0, None, false, false),
@@ -361,7 +388,7 @@ impl Reading {
                     let observe_at = if row.is_placeholder {
                         placeholder_observe
                             .iter()
-                            .find_map(|&(rank, at)| (rank == row.dp_rank).then_some(at))
+                            .find_map(|&(rank, at, _)| (rank == row.dp_rank).then_some(at))
                             .unwrap_or(s_at)
                     } else {
                         s_at
@@ -376,8 +403,20 @@ impl Reading {
                     }
                 })
                 .collect::<Vec<_>>()
-                .into_boxed_slice()
+                .into()
         });
+        // A servicer of one rank reads an estimate and hands it to the stream in one poll; one of
+        // several reads them all first. A placeholder states no age, so a wait for a full HTTP/2
+        // window to open does not show here, nor does the trip.
+        let lone_estimate_lead_ms = match (load.loads.as_slice(), placeholder_observe) {
+            ([row], &[(_, at, true)])
+                if row.num_waiting_reqs == 0 && row.num_waiting_uncached_tokens > 0 =>
+            {
+                let lead = at.saturating_duration_since(row.sampled_at.unwrap_or(sampled_at));
+                u8::try_from(lead.as_millis()).unwrap_or(0)
+            }
+            _ => 0,
+        };
         Self {
             load,
             sampled_at,
@@ -386,8 +425,10 @@ impl Reading {
             baseline_slot: None,
             running_window,
             retained_window: running_window,
+            retained_window_pushed: running_window.is_some() && has_pushed,
             window_incomplete,
             window_transient: false,
+            has_pushed,
             state,
             retention_at,
             placeholder_waiting,
@@ -396,6 +437,7 @@ impl Reading {
             decode_mean: None,
             unmeasured_decode: false,
             overlap,
+            lone_estimate_lead_ms,
             complete_at,
             complete_ranks,
         }
@@ -404,6 +446,10 @@ impl Reading {
     fn complete(&self) -> Option<(usize, Instant)> {
         self.complete_at
             .map(|at| (self.complete_ranks as usize, at))
+    }
+
+    fn scored_complete_at(&self) -> Option<Instant> {
+        self.scored().then_some(self.complete_at).flatten()
     }
 
     fn decode_sampled_at(&self) -> Instant {
@@ -507,12 +553,22 @@ impl Reading {
         self.measure_decode_with_models(worker, counts, Arc::from(models), local_at_sample);
     }
 
-    fn inherit_window(&mut self, earlier: Option<NonZeroU32>) {
+    fn retained_window_origin(&self) -> Option<(NonZeroU32, bool)> {
+        self.retained_window
+            .map(|window| (window, self.retained_window_pushed))
+    }
+
+    fn inherit_window(&mut self, earlier: Option<(NonZeroU32, bool)>) {
+        let (window, pushed) = earlier.map_or((None, false), |(w, p)| (Some(w), p));
         if self.window_incomplete {
-            self.running_window = earlier;
-            self.retained_window = earlier;
+            self.running_window = window;
+            self.retained_window = window;
+            self.retained_window_pushed = pushed;
+            self.has_pushed |= pushed;
         } else if self.window_transient {
-            self.retained_window = earlier;
+            self.retained_window = window;
+            self.retained_window_pushed = pushed;
+            self.has_pushed |= pushed;
         }
     }
 
@@ -568,17 +624,55 @@ impl Reading {
     }
 }
 
+fn key_for_worker(worker: &dyn Worker) -> LoadKey {
+    let object: &dyn Any = worker;
+    if let Some(basic) = object.downcast_ref::<BasicWorker>() {
+        return basic.load_key().clone();
+    }
+    LoadKey::for_url(worker.url())
+}
+
 /// One publication per URL. A withdrawal keeps its owner and sequence
 /// number so an older snapshot cannot restore the withdrawn sample.
 #[derive(Clone)]
 struct LoadEntry {
     source: Weak<dyn Worker>,
+    key: LoadKey,
     publication: u64,
     published_at: Instant,
     sample: Option<Reading>,
 }
 
 impl LoadEntry {
+    fn scored_cell(&self) -> Option<ScoredRowCell> {
+        let sample = self.sample.as_ref().filter(|s| s.scored())?;
+        let publication = NonZeroU64::new(self.publication)?;
+        let (mut summary, oldest) = ScoredSummary::from_report(&sample.load, sample.sampled_at);
+        summary.lone_estimate_lead_ms = sample.lone_estimate_lead_ms;
+        #[cfg(any(test, feature = "test-util"))]
+        let source_addr = if Weak::ptr_eq(&self.source, &LoadSnapshot::no_source()) {
+            0
+        } else {
+            self.source.as_ptr() as *const () as usize
+        };
+        #[cfg(not(any(test, feature = "test-util")))]
+        let source_addr = self.source.as_ptr() as *const () as usize;
+        Some(ScoredRowCell {
+            source_addr,
+            row: ScoredRow {
+                publication,
+                oldest_packed: load_clock_packed(oldest).unwrap_or(i64::MIN),
+                summary,
+                decode_slot: sample.decode_slot,
+            },
+        })
+    }
+
+    fn scored_overlap(&self) -> Option<Arc<[OverlapRank]>> {
+        let sample = self.sample.as_ref().filter(|s| s.scored())?;
+        sample.overlap.as_ref().map(Arc::clone)
+    }
+
     fn came_from(&self, worker: &Arc<dyn Worker>) -> bool {
         ptr::addr_eq(self.source.as_ptr(), Arc::as_ptr(worker))
     }
@@ -626,6 +720,14 @@ impl LoadEntry {
 fn next_publication() -> u64 {
     static NEXT: AtomicU64 = AtomicU64::new(1);
     NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+static PUBLISHED_LOADS: AtomicU64 = AtomicU64::new(0);
+
+/// Process-wide counter across all load feeds: a value read before borrowing a feed, if still
+/// equal later, means that feed published nothing newer. Compare for equality only.
+pub fn published_loads() -> u64 {
+    PUBLISHED_LOADS.load(Ordering::Acquire)
 }
 
 /// A worker's latest publication: its sample, or the publication number of an empty answer that
@@ -677,8 +779,8 @@ pub struct LoadSample<'a> {
 pub struct OverlapRank {
     /// Data-parallel rank identifier (`SchedulerLoadSnapshot::dp_rank`).
     pub dp_rank: i32,
-    /// Gateway-clock observation instant: un-margined receipt minus age for pushed
-    /// non-ZMQ placeholders, and `sampled_at` for reported, ZMQ, and polled ranks.
+    /// Conservative gateway-clock observation anchor: un-margined `min(received_at, sent_by) - age`
+    /// for pushed non-ZMQ placeholders (may precede a burst sample), and `sampled_at` otherwise.
     pub observe_at: Instant,
     /// Row sample instant on the gateway clock (`SchedulerLoadSnapshot::sampled_at`), margin included.
     pub sampled_at: Instant,
@@ -1115,13 +1217,21 @@ impl<'a> Iterator for ChangedKeysIter<'a> {
 #[derive(Clone, Default)]
 pub struct LoadSnapshot {
     entries: PersistentMap<LoadEntry>,
+    scored_rows: ScoredRows,
     counts: DecodeCounts,
     placeholder_waiting: usize,
     baselines: LocalBaselines,
+    latest_complete_at: Option<Instant>,
     stream: u64,
     sequence: u64,
     delta_len: u8,
     deltas: [ChangedKeys; DELTA_HISTORY],
+}
+
+fn advance_complete(slot: &mut Option<Instant>, sample: Option<&Reading>) {
+    if let Some(at) = sample.and_then(Reading::scored_complete_at) {
+        *slot = Some(slot.map_or(at, |prev| prev.max(at)));
+    }
 }
 
 impl std::fmt::Debug for LoadSnapshot {
@@ -1380,6 +1490,50 @@ impl LoadSnapshot {
         self.scored_for(worker)?.0.overlap
     }
 
+    /// Borrow the precomputed scored-load column once for O(1) lookups by [`LoadKey`].
+    #[inline(always)]
+    pub fn scored_rows(&self) -> ScoredRowTable<'_> {
+        self.scored_rows.table()
+    }
+
+    /// Borrow the placeholder overlap column once for O(1) lookups by [`LoadKey::slot`].
+    #[inline(always)]
+    pub fn overlap_table(&self) -> OverlapTable<'_> {
+        self.scored_rows.overlap_table()
+    }
+
+    /// Precomputed scored load row for `worker` via its [`LoadKey`], verified against `worker`'s
+    /// incarnation.
+    #[inline]
+    pub fn scored_row_by_key(&self, key: &LoadKey, worker: &dyn Worker) -> Option<&ScoredRow> {
+        if key.slot().is_none() {
+            return self.scored_row_for(worker);
+        }
+        self.scored_rows.table().get(key, worker)
+    }
+
+    /// Precomputed scored load row for `worker` looked up by URL, verified against `worker`'s
+    /// incarnation.
+    #[inline]
+    pub fn scored_row_for(&self, worker: &dyn Worker) -> Option<&ScoredRow> {
+        self.scored_row_with_slot_for(worker).map(|(row, _)| row)
+    }
+
+    /// Precomputed scored load row and slot for `worker` looked up by URL, verified against
+    /// `worker`'s incarnation.
+    #[inline]
+    pub fn scored_row_with_slot_for(
+        &self,
+        worker: &dyn Worker,
+    ) -> Option<(&ScoredRow, NonZeroU32)> {
+        let entry = self
+            .entries
+            .get(worker.url())
+            .filter(|entry| entry.matches_worker(worker))?;
+        let slot = entry.key.slot()?;
+        Some((self.scored_rows.get_by_slot(Some(slot))?, slot))
+    }
+
     /// The live or kept-for-scoring report, only if `worker` produced it, with its publication
     /// number and its decode position in [`Self::decode_pages`].
     #[inline]
@@ -1404,6 +1558,26 @@ impl LoadSnapshot {
         })
     }
 
+    /// `worker`'s scored row and the running window kept for it, scored or not: by the slot of
+    /// `key`, or by one lookup by URL without one.
+    #[inline]
+    pub fn scored_row_and_window(
+        &self,
+        key: Option<&LoadKey>,
+        worker: &dyn Worker,
+    ) -> (Option<&ScoredRow>, Option<NonZeroU32>) {
+        let Some((key, slot)) = key.and_then(|key| Some((key, key.slot()?))) else {
+            let entry = self.entries.get(worker.url());
+            let entry = entry.filter(|entry| entry.matches_worker(worker));
+            let row = entry.and_then(|entry| self.scored_rows.get_by_slot(entry.key.slot()));
+            return (row, entry.and_then(|e| e.sample.as_ref()?.running_window));
+        };
+        let row = self.scored_rows.table().get(key, worker);
+        let stated = row.and_then(|row| NonZeroU32::new(row.summary.max_running));
+        let kept = || self.scored_rows.window(slot, worker);
+        (row, stated.or_else(kept))
+    }
+
     /// `worker`'s scored `(publication, published_at, complete_ranks)` for O(1) credit checks.
     #[inline]
     pub fn scored_coverage_for(&self, worker: &dyn Worker) -> Option<ScoredCoverage> {
@@ -1413,10 +1587,24 @@ impl LoadSnapshot {
             .then_some((e.publication, e.published_at, s.complete()))
     }
 
+    /// Newest complete scored sample instant published since the last clear.
+    #[inline]
+    pub fn latest_complete_at(&self) -> Option<Instant> {
+        self.latest_complete_at
+    }
+
     /// [`Self::report_for`] with the report's publication number and whether
     /// it is a starting record.
     pub fn sample_for(&self, worker: &Arc<dyn Worker>) -> Option<LoadSample<'_>> {
         self.update_for(worker)?.sample()
+    }
+
+    pub(super) fn sample_has_pushed(&self, worker: &Arc<dyn Worker>) -> Option<bool> {
+        self.entries
+            .get(worker.url())
+            .filter(|entry| entry.matches_worker(worker.as_ref()))
+            .and_then(|entry| entry.sample.as_ref())
+            .map(|sample| sample.has_pushed)
     }
 
     /// The latest publication for `worker`'s registration, a withdrawal by an answer that omitted
@@ -1523,11 +1711,11 @@ impl LoadSnapshot {
     }
 
     #[cfg(any(test, feature = "test-util"))]
-    fn prior_window(&self, url: &str) -> Option<NonZeroU32> {
+    fn prior_window(&self, url: &str) -> Option<(NonZeroU32, bool)> {
         self.entries
             .get(url)
             .and_then(|entry| entry.sample.as_ref())
-            .and_then(|sample| sample.retained_window)
+            .and_then(Reading::retained_window_origin)
     }
 
     /// A test snapshot of `loads` with no worker behind any report, so `sample_for` matches by URL.
@@ -1550,6 +1738,8 @@ impl LoadSnapshot {
         let mut counts = DecodeCounts::default();
         let mut placeholder_waiting = 0usize;
         let mut baselines = LocalBaselines::default();
+        let mut scored_rows = ScoredRows::default();
+        let mut latest_complete_at = None;
         let entries = loads
             .into_iter()
             .map(|(url, load)| {
@@ -1559,7 +1749,7 @@ impl LoadSnapshot {
                 };
                 let at = load.sampled_at.unwrap_or(published_at);
                 let mut sample = Reading::new(Arc::new(load), at, SampleState::Live);
-                if let Some(worker) = source.upgrade() {
+                let key = if let Some(worker) = source.upgrade() {
                     let baseline_at = sample.baseline_at(worker.as_ref());
                     let has_explicit_timestamp = sample.load.sampled_at.is_some()
                         || sample.load.loads.iter().any(|r| r.sampled_at.is_some());
@@ -1578,27 +1768,49 @@ impl LoadSnapshot {
                         &mut counts,
                         baseline.map(|b| b.local_at_sample as usize),
                     );
+                    key_for_worker(worker.as_ref())
                 } else {
                     sample.unmeasured_decode = true;
                     counts.unmeasured += 1;
-                }
+                    LoadKey::for_url(&url)
+                };
                 let entry = LoadEntry {
                     source,
+                    key,
                     publication,
                     published_at: at,
                     sample: Some(sample),
                 };
+                sync_scored_row(&mut scored_rows, &entry);
                 placeholder_waiting += usize::from(entry.has_placeholder_waiting());
+                advance_complete(&mut latest_complete_at, entry.sample.as_ref());
                 (Arc::<str>::from(url.as_str()), entry)
             })
             .collect();
+        PUBLISHED_LOADS.fetch_add(1, Ordering::Release);
         Arc::new(Self {
             entries,
+            scored_rows,
             counts,
             placeholder_waiting,
             baselines,
+            latest_complete_at,
             ..Self::default()
         })
+    }
+}
+
+fn sync_scored_row(scored_rows: &mut ScoredRows, entry: &LoadEntry) {
+    let cell = entry.scored_cell();
+    let source = entry.source.as_ptr() as *const () as usize;
+    let (source, stated) = cell.map_or((source, 0), |c| (c.source_addr, c.row.summary.max_running));
+    match cell {
+        Some(cell) => scored_rows.set(entry.key.slot(), cell, entry.scored_overlap()),
+        None => scored_rows.clear(entry.key.slot()),
+    }
+    let kept = entry.sample.as_ref().and_then(|s| s.running_window);
+    if let Some((slot, window)) = entry.key.slot().zip(kept).filter(|_| stated == 0) {
+        scored_rows.keep_window(slot, (source, window));
     }
 }
 
@@ -1615,6 +1827,14 @@ impl TestFeed {
         Self(tx)
     }
 
+    fn replace(&self, mut next: LoadSnapshot) {
+        self.0.send_modify(|snapshot| {
+            next.latest_complete_at = next.latest_complete_at.max(snapshot.latest_complete_at);
+            *snapshot = Arc::new(next);
+            PUBLISHED_LOADS.fetch_add(1, Ordering::Release);
+        });
+    }
+
     /// Publish `loads` as the current snapshot; a report without a sample instant is sampled now.
     pub fn publish(&self, loads: &HashMap<String, WorkerLoadResponse>) {
         let previous = self.0.borrow().clone();
@@ -1622,6 +1842,8 @@ impl TestFeed {
         let publication = next_publication();
         let mut counts = DecodeCounts::default();
         let mut placeholder_waiting = 0usize;
+        let mut scored_rows = ScoredRows::default();
+        let mut latest_complete_at = None;
         let entries = loads
             .iter()
             .map(|(url, load)| {
@@ -1632,20 +1854,25 @@ impl TestFeed {
                 counts.unmeasured += 1;
                 let entry = LoadEntry {
                     source: LoadSnapshot::no_source(),
+                    key: LoadKey::for_url(url),
                     publication,
                     published_at: at,
                     sample: Some(sample),
                 };
+                sync_scored_row(&mut scored_rows, &entry);
                 placeholder_waiting += usize::from(entry.has_placeholder_waiting());
+                advance_complete(&mut latest_complete_at, entry.sample.as_ref());
                 (Arc::<str>::from(url.as_str()), entry)
             })
             .collect();
-        self.0.send_replace(Arc::new(LoadSnapshot {
+        self.replace(LoadSnapshot {
             entries,
+            scored_rows,
             counts,
             placeholder_waiting,
+            latest_complete_at,
             ..LoadSnapshot::default()
-        }));
+        });
     }
 
     /// Publish `loads`, and a starting record for each of `joined`: the snapshot of a monitor whose
@@ -1683,24 +1910,31 @@ impl TestFeed {
                 )
             });
         let mut placeholder_waiting = 0usize;
+        let mut scored_rows = ScoredRows::default();
+        let mut latest_complete_at = None;
         let entries = reported
             .chain(starting)
             .map(|(url, sample)| {
                 let entry = LoadEntry {
                     source: LoadSnapshot::no_source(),
+                    key: LoadKey::for_url(url),
                     publication,
                     published_at: sample.sampled_at,
                     sample: Some(sample),
                 };
+                sync_scored_row(&mut scored_rows, &entry);
                 placeholder_waiting += usize::from(entry.has_placeholder_waiting());
+                advance_complete(&mut latest_complete_at, entry.sample.as_ref());
                 (Arc::<str>::from(url), entry)
             })
             .collect();
-        self.0.send_replace(Arc::new(LoadSnapshot {
+        self.replace(LoadSnapshot {
             entries,
+            scored_rows,
             placeholder_waiting,
+            latest_complete_at,
             ..LoadSnapshot::default()
-        }));
+        });
     }
 
     /// Publish `loads` while reconciling each worker's `local_at_sample` against its load timeline,
@@ -1721,6 +1955,8 @@ impl TestFeed {
         let mut placeholder_waiting = 0usize;
         let mut counts = DecodeCounts::default();
         let mut baselines = LocalBaselines::default();
+        let mut scored_rows = ScoredRows::default();
+        let mut latest_complete_at = None;
         let entries = loads
             .iter()
             .map(|(url, load)| {
@@ -1728,7 +1964,7 @@ impl TestFeed {
                 let mut sample =
                     Reading::new(Arc::new(load.clone()), sampled_at, SampleState::Live);
                 sample.inherit_window(previous.prior_window(url));
-                if let Some(worker) = by_url.get(url.as_str()) {
+                let key = if let Some(worker) = by_url.get(url.as_str()) {
                     let baseline_at = sample.baseline_at(worker.as_ref());
                     let baseline = reconcile_local_at_sample(worker.as_ref(), load, baseline_at);
                     sample.baseline_slot = baseline.and_then(|b| baselines.update(None, b));
@@ -1737,27 +1973,34 @@ impl TestFeed {
                         &mut counts,
                         baseline.map(|b| b.local_at_sample as usize),
                     );
+                    key_for_worker(worker.as_ref())
                 } else {
                     sample.unmeasured_decode = true;
                     counts.unmeasured += 1;
-                }
+                    LoadKey::for_url(url)
+                };
                 let entry = LoadEntry {
                     source: LoadSnapshot::no_source(),
+                    key,
                     publication,
                     published_at: sampled_at,
                     sample: Some(sample),
                 };
+                sync_scored_row(&mut scored_rows, &entry);
                 placeholder_waiting += usize::from(entry.has_placeholder_waiting());
+                advance_complete(&mut latest_complete_at, entry.sample.as_ref());
                 (Arc::<str>::from(url.as_str()), entry)
             })
             .collect();
-        self.0.send_replace(Arc::new(LoadSnapshot {
+        self.replace(LoadSnapshot {
             entries,
+            scored_rows,
             counts,
             placeholder_waiting,
             baselines,
+            latest_complete_at,
             ..LoadSnapshot::default()
-        }));
+        });
     }
 }
 
@@ -1848,9 +2091,10 @@ impl<G: Generation> LoadState<G> {
         self.tx.borrow().clone()
     }
 
-    /// Only the current Ready registration may change a URL's load, checked under the writer lock;
-    /// mirror scored changes to the engine gauges once the watch lock is released. Returns the
-    /// rank rows of exact push replays it left unpublished.
+    /// Only the current registration may change a URL's load, and only while Ready unless it
+    /// withdraws its own sample, checked under the writer lock; mirror scored changes to the
+    /// engine gauges once the watch lock is released. Returns the rank rows of exact push replays
+    /// it left unpublished.
     pub(super) fn publish(&self, mut outcomes: Vec<(Arc<dyn Worker>, LoadOutcome)>) -> usize {
         if outcomes.is_empty() {
             return 0;
@@ -1903,7 +2147,13 @@ impl<G: Generation> LoadState<G> {
         let publication = next_publication();
         let mut skipped = 0;
         for (worker, outcome) in outcomes {
-            if !self.is_current_incarnation(&worker) {
+            // The current registration withdraws its own sample even while not Ready: its queued
+            // eviction skips it once it is Ready again (`apply_pending_evictions`).
+            if !self.is_current_incarnation(&worker)
+                && !(matches!(outcome, LoadOutcome::Empty)
+                    && self.registry.is_current_handle(&worker)
+                    && snapshot.sample_for(&worker).is_some())
+            {
                 continue;
             }
             let url = worker.url();
@@ -1945,7 +2195,7 @@ impl<G: Generation> LoadState<G> {
                         worker.record_running_window(&report.load);
                     }
                     if let Some(old) = earlier {
-                        report.inherit_window(old.retained_window);
+                        report.inherit_window(old.retained_window_origin());
                     }
                     let prev_slot = earlier.and_then(|old| old.baseline_slot);
                     let resolved = earlier.map_or(read.baseline, |old| {
@@ -2003,6 +2253,7 @@ impl<G: Generation> LoadState<G> {
                                         if let Some(sample) = slot.sample.as_mut() {
                                             snapshot.counts.retire_mean(sample);
                                         }
+                                        sync_scored_row(&mut snapshot.scored_rows, slot);
                                         if let Some(key) = &key {
                                             touched.push(Arc::clone(key));
                                         }
@@ -2020,6 +2271,7 @@ impl<G: Generation> LoadState<G> {
                             snapshot.placeholder_waiting -=
                                 usize::from(old.has_placeholder_waiting());
                             snapshot.baselines.remove(old);
+                            snapshot.scored_rows.clear(old.key.slot());
                             snapshot.entries.remove(url);
                             if was_scored {
                                 touched.push(Arc::clone(&key));
@@ -2032,13 +2284,20 @@ impl<G: Generation> LoadState<G> {
             };
             let now_scored = sample.as_ref().is_some_and(Reading::scored);
             let kept_baseline_slot = sample.as_ref().and_then(|s| s.baseline_slot);
+            let load_key = snapshot
+                .entries
+                .get(url)
+                .map_or_else(|| key_for_worker(worker.as_ref()), |old| old.key.clone());
             let entry = LoadEntry {
                 source: Arc::downgrade(&worker),
+                key: load_key,
                 publication,
                 published_at: sample.as_ref().map_or(now, |s| now.max(s.sampled_at)),
                 sample,
             };
+            advance_complete(&mut snapshot.latest_complete_at, entry.sample.as_ref());
             let now_placeholder = entry.has_placeholder_waiting();
+            sync_scored_row(&mut snapshot.scored_rows, &entry);
             let mut was_scored = false;
             snapshot.entries.upsert(url, entry, |old| {
                 snapshot.counts.remove(old);
@@ -2151,6 +2410,7 @@ impl<G: Generation> LoadState<G> {
                 if let Some(key) = snapshot.entries.key(url) {
                     snapshot.counts.remove(entry);
                     snapshot.baselines.remove(entry);
+                    snapshot.scored_rows.clear(entry.key.slot());
                     if snapshot.entries.remove(url) {
                         snapshot.placeholder_waiting -= usize::from(was_placeholder);
                         if was_scored {
@@ -2188,6 +2448,7 @@ impl<G: Generation> LoadState<G> {
                             if let Some(sample) = entry.sample.as_mut() {
                                 snapshot.counts.retire_mean(sample);
                             }
+                            sync_scored_row(&mut snapshot.scored_rows, entry);
                             touched.push(Arc::clone(key));
                         }
                         changed.record(Arc::clone(key));
@@ -2196,6 +2457,7 @@ impl<G: Generation> LoadState<G> {
                     snapshot.counts.remove(entry);
                     snapshot.placeholder_waiting -= usize::from(entry.has_placeholder_waiting());
                     snapshot.baselines.remove(entry);
+                    snapshot.scored_rows.clear(entry.key.slot());
                     if entry.is_scored() {
                         touched.push(Arc::clone(key));
                     }
@@ -2217,13 +2479,17 @@ impl<G: Generation> LoadState<G> {
         let mut gauges = self.gauges.lock();
         self.rebuild(|snapshot, changed| {
             if !snapshot.entries.is_empty()
+                || !snapshot.scored_rows.is_empty()
                 || snapshot.counts.used != 0
                 || snapshot.baselines.used != 0
+                || snapshot.latest_complete_at.is_some()
             {
                 snapshot.entries = PersistentMap::default();
+                snapshot.scored_rows = ScoredRows::default();
                 snapshot.counts = DecodeCounts::default();
                 snapshot.placeholder_waiting = 0;
                 snapshot.baselines = LocalBaselines::default();
+                snapshot.latest_complete_at = None;
                 changed.record_all();
             }
         });
@@ -2236,15 +2502,15 @@ impl<G: Generation> LoadState<G> {
             let Some(key) = snapshot.entries.key(url) else {
                 return;
             };
-            let Some(sample) = snapshot
-                .entries
-                .get_mut(url)
-                .and_then(|entry| entry.sample.as_mut())
-            else {
+            let Some(entry) = snapshot.entries.get_mut(url) else {
+                return;
+            };
+            let Some(sample) = entry.sample.as_mut() else {
                 return;
             };
             sample.sampled_at -= by;
             sample.retention_at = sample.retention_at.map(|at| at - by);
+            sync_scored_row(&mut snapshot.scored_rows, entry);
             changed.record(key);
         });
     }
@@ -2280,6 +2546,7 @@ impl<G: Generation> LoadState<G> {
             };
             if changed {
                 self.publishes.fetch_add(1, Ordering::Relaxed);
+                PUBLISHED_LOADS.fetch_add(1, Ordering::Release);
             }
             changed
         });
@@ -4660,6 +4927,27 @@ mod tests {
         );
     }
 
+    #[test]
+    fn empty_outcome_withdraws_temporarily_not_ready_current_handle() {
+        let (registry, state) = setup();
+        let worker = ready_worker("grpc://not-ready-state.invalid:50051", "m");
+        registry.register(Arc::clone(&worker)).expect("register");
+        state.publish(vec![(Arc::clone(&worker), load(5))]);
+        assert_eq!(waiting_of(&state.snapshot(), worker.url()), Some(5));
+
+        worker.set_status(WorkerStatus::NotReady);
+        state.enqueue_eviction(Arc::clone(&worker));
+        state.publish(vec![(Arc::clone(&worker), Empty)]);
+
+        worker.set_status(WorkerStatus::Ready);
+        state.apply_pending_evictions();
+        assert_eq!(
+            waiting_of(&state.snapshot(), worker.url()),
+            None,
+            "current handle must withdraw its own sample while NotReady"
+        );
+    }
+
     fn publish_scored_baseline(
         state: &LoadState,
         worker: &Arc<dyn Worker>,
@@ -4931,6 +5219,10 @@ mod tests {
         let starting = state.snapshot();
         assert!(starting.scored_for(worker.as_ref()).is_none());
         assert!(starting.scored_with_baseline_for(worker.as_ref()).is_none());
+        assert!(starting
+            .scored_row_and_window(None, worker.as_ref())
+            .0
+            .is_none());
 
         let t0 = tick();
         let mut load0 = one_rank_load_reqs_only(0, 0.5, 10.0);
@@ -4950,8 +5242,15 @@ mod tests {
         assert_eq!(sb.sample.sampled_at, sf_sample.sampled_at);
         assert_eq!(sb.sample.starting, sf_sample.starting);
         assert_eq!(sb.decode_slot, sf_decode);
+        let decode0 = sb.decode_slot.expect("decode slot");
         let slot0 = sb.baseline_slot.expect("baseline slot");
         assert_eq!(slot0.get(), 1);
+        let row = live
+            .scored_row_and_window(None, worker.as_ref())
+            .0
+            .expect("row");
+        assert_eq!(row.publication.get(), sb.sample.publication);
+        assert_eq!(row.decode_slot, Some(decode0));
         assert_eq!(
             live.local_baseline(slot0),
             Some(LocalBaseline {
@@ -4967,6 +5266,10 @@ mod tests {
         assert!(live
             .scored_with_baseline_for(replacement.as_ref())
             .is_none());
+        assert!(live
+            .scored_row_and_window(None, replacement.as_ref())
+            .0
+            .is_none());
 
         state.publish(vec![(Arc::clone(&worker), Failed)]);
         let kept = state.snapshot();
@@ -4976,7 +5279,14 @@ mod tests {
             .expect("kept baseline");
         assert_eq!(kb.sample.publication, kf_sample.publication);
         assert_eq!(kb.decode_slot, kf_decode);
+        assert_eq!(kb.decode_slot, Some(decode0));
         assert_eq!(kb.baseline_slot, Some(slot0));
+        let row = kept
+            .scored_row_and_window(None, worker.as_ref())
+            .0
+            .expect("row");
+        assert_eq!(row.publication.get(), kb.sample.publication);
+        assert_eq!(row.decode_slot, Some(decode0));
         assert_eq!(
             kept.local_baseline(slot0),
             Some(LocalBaseline {
@@ -4990,11 +5300,19 @@ mod tests {
         let aged = state.snapshot();
         assert!(aged.scored_for(worker.as_ref()).is_none());
         assert!(aged.scored_with_baseline_for(worker.as_ref()).is_none());
+        assert!(aged
+            .scored_row_and_window(None, worker.as_ref())
+            .0
+            .is_none());
 
         state.publish(vec![(Arc::clone(&worker), Empty)]);
         let withdrawn = state.snapshot();
         assert!(withdrawn
             .scored_with_baseline_for(worker.as_ref())
+            .is_none());
+        assert!(withdrawn
+            .scored_row_and_window(None, worker.as_ref())
+            .0
             .is_none());
         assert_eq!(withdrawn.local_baseline(slot0), None);
         assert_eq!(
@@ -5871,6 +6189,106 @@ mod tests {
         );
     }
 
+    /// The scored row's own window and the kept one, which the worker's key gives as the URL does.
+    fn row_and_kept(
+        snapshot: &LoadSnapshot,
+        worker: &Arc<dyn Worker>,
+    ) -> (Option<u32>, Option<u32>) {
+        let (row, window) = snapshot.scored_row_and_window(None, worker.as_ref());
+        let entry = snapshot.entries.get(worker.url());
+        let key = entry.map_or_else(
+            || key_for_worker(worker.as_ref()),
+            |entry| entry.key.clone(),
+        );
+        URL_LOOKUPS.set(0);
+        let (by_key, kept) = snapshot.scored_row_and_window(Some(&key), worker.as_ref());
+        let lookups = usize::from(key.slot().is_none());
+        assert_eq!(URL_LOOKUPS.get(), lookups, "a slot needs no lookup by URL");
+        assert_eq!(by_key.map(ptr::from_ref), row.map(ptr::from_ref));
+        assert_eq!(kept, window);
+        let scored = snapshot.scored_row_for(worker.as_ref());
+        assert_eq!(row.map(ptr::from_ref), scored.map(ptr::from_ref));
+        (
+            row.map(|row| row.summary.max_running),
+            window.map(NonZeroU32::get),
+        )
+    }
+
+    #[test]
+    fn a_kept_window_stands_beside_its_row_and_outlives_it() {
+        for slotted in [true, false] {
+            let (registry, state) = setup();
+            let worker = ready_worker("http://w-win:8080", "m");
+            registry.register(Arc::clone(&worker)).unwrap();
+            let read = || row_and_kept(&state.snapshot(), &worker);
+            let report = |windows: &[(i32, bool)]| {
+                let outcome = windowed_outcome(2, windows, tick());
+                state.publish(vec![(Arc::clone(&worker), outcome)]);
+            };
+            // An entry without a slot has no scored row.
+            let row = |window: u32| slotted.then_some(window);
+            assert_eq!(read(), (None, None));
+            start_idle(&state, &worker);
+            if !slotted {
+                state.rebuild(|snapshot, changed| {
+                    let entry = snapshot.entries.get_mut(worker.url()).expect("started");
+                    entry.key = LoadKey::without_slot(worker.url());
+                    changed.record(Arc::from(worker.url()));
+                });
+            }
+            assert_eq!(read(), (None, None), "a start states no window");
+
+            report(&[(3, false), (3, false)]);
+            assert_eq!(read(), (row(6), Some(6)), "slotted: {slotted}");
+            let replacement = ready_worker(worker.url(), "m");
+            let replaced = || row_and_kept(&state.snapshot(), &replacement);
+            assert_eq!(replaced(), (None, None));
+            report(&[(3, false)]);
+            assert_eq!(read(), (row(0), Some(6)), "a partial report keeps it");
+            assert_eq!(replaced(), (None, None));
+            report(&[(4, false), (4, false)]);
+            assert_eq!(read(), (row(8), Some(8)), "a whole report takes its place");
+            report(&[(0, false), (0, false)]);
+            assert_eq!(read(), (row(0), None), "a whole report of none ends it");
+
+            report(&[(3, false), (3, false)]);
+            state.publish(vec![(Arc::clone(&worker), Failed)]);
+            assert_eq!(read(), (None, Some(6)), "an idle worker's failed poll");
+            assert_eq!(replaced(), (None, None));
+            report(&[(3, false), (3, false)]);
+            state.recover(Vec::new());
+            assert_eq!(read(), (None, Some(6)), "a report set aside at a restart");
+
+            state.publish(vec![(Arc::clone(&worker), Empty)]);
+            assert_eq!(read(), (None, None), "a withdrawal");
+            assert!(state.snapshot().scored_rows.is_empty());
+        }
+    }
+
+    #[test]
+    fn a_lookup_by_url_takes_the_kept_window_from_the_entry_it_found() {
+        let (registry, state) = setup();
+        let worker = ready_worker("http://w-win-url:8080", "m");
+        registry.register(Arc::clone(&worker)).unwrap();
+        for windows in [&[(3, false), (3, false)][..], &[(3, false)]] {
+            let outcome = windowed_outcome(2, windows, tick());
+            state.publish(vec![(Arc::clone(&worker), outcome)]);
+        }
+        let mut snapshot = LoadSnapshot::clone(&state.snapshot());
+        let key = key_for_worker(worker.as_ref());
+        let window = |snapshot: &LoadSnapshot, key| {
+            let (_, window) = snapshot.scored_row_and_window(key, worker.as_ref());
+            window.map(NonZeroU32::get)
+        };
+        assert_eq!(window(&snapshot, Some(&key)), Some(6));
+        // With nothing left by slot, a second lookup there comes back without a window.
+        snapshot.scored_rows.clear(key.slot());
+        assert_eq!(window(&snapshot, Some(&key)), None);
+        URL_LOOKUPS.set(0);
+        assert_eq!(window(&snapshot, None), Some(6));
+        assert_eq!(URL_LOOKUPS.get(), 1);
+    }
+
     #[test]
     fn publication_at_tracks_registration_and_withdrawals_without_reading_url() {
         use std::sync::atomic::{AtomicU8, Ordering::SeqCst};
@@ -6246,6 +6664,125 @@ mod tests {
         );
     }
 
+    #[test]
+    fn scored_row_column_tracks_publish_failure_withdrawal_replacement_eviction_and_clear() {
+        let registry = Arc::new(WorkerRegistry::new());
+        let state = LoadState::new(Arc::clone(&registry));
+        let url = "http://scored-column-sync:8000";
+        let first = ready_worker(url, "m");
+        let id = registry.register(Arc::clone(&first)).expect("registered");
+        let first_key = first
+            .as_any()
+            .downcast_ref::<BasicWorker>()
+            .expect("basic worker")
+            .load_key()
+            .clone();
+
+        state.publish(vec![(Arc::clone(&first), load(120))]);
+        let snap1 = state.snapshot();
+        let row1 = snap1
+            .scored_row_by_key(&first_key, first.as_ref())
+            .expect("live scored row");
+        assert_eq!(row1.summary.waiting_uncached_tokens, 120);
+        assert_eq!(
+            snap1
+                .scored_row_for(first.as_ref())
+                .map(|r| (r.publication, r.summary)),
+            Some((row1.publication, row1.summary))
+        );
+
+        // Fresh busy publish updates new snapshot while older held snapshot preserves its row.
+        state.publish(vec![(
+            Arc::clone(&first),
+            LoadOutcome::report(Arc::new(one_rank_load(450, 0.25, 100.0))),
+        )]);
+        let snap2 = state.snapshot();
+        assert_eq!(
+            snap1
+                .scored_row_by_key(&first_key, first.as_ref())
+                .map(|r| r.summary.waiting_uncached_tokens),
+            Some(120)
+        );
+        assert_eq!(
+            snap2
+                .scored_row_by_key(&first_key, first.as_ref())
+                .map(|r| r.summary.waiting_uncached_tokens),
+            Some(450)
+        );
+
+        // Recent failed poll retains scored row; aged-out failed poll clears it.
+        state.publish(vec![(Arc::clone(&first), Failed)]);
+        assert_eq!(
+            state
+                .snapshot()
+                .scored_row_by_key(&first_key, first.as_ref())
+                .map(|r| r.summary.waiting_uncached_tokens),
+            Some(450)
+        );
+        state.backdate_sample_for_test(url, KEPT_REPORT_LIFE + time::Duration::from_secs(1));
+        state.publish(vec![(Arc::clone(&first), Failed)]);
+        assert!(state
+            .snapshot()
+            .scored_row_by_key(&first_key, first.as_ref())
+            .is_none());
+        assert!(state.snapshot().scored_row_for(first.as_ref()).is_none());
+
+        // Republish then withdraw via Empty clears scored row.
+        state.publish(vec![(Arc::clone(&first), load(300))]);
+        assert!(state
+            .snapshot()
+            .scored_row_by_key(&first_key, first.as_ref())
+            .is_some());
+        state.publish(vec![(Arc::clone(&first), Empty)]);
+        assert!(state
+            .snapshot()
+            .scored_row_by_key(&first_key, first.as_ref())
+            .is_none());
+
+        // Same-URL replacement: new incarnation matches, old handle is rejected by source_addr.
+        let second = ready_worker(url, "m");
+        assert!(registry.replace(&id, Arc::clone(&second)));
+        let second_key = second
+            .as_any()
+            .downcast_ref::<BasicWorker>()
+            .expect("basic worker")
+            .load_key()
+            .clone();
+        assert_eq!(first_key.slot(), second_key.slot());
+        state.publish(vec![(Arc::clone(&second), load(777))]);
+        let replaced = state.snapshot();
+        assert!(replaced
+            .scored_row_by_key(&first_key, first.as_ref())
+            .is_none());
+        assert_eq!(
+            replaced
+                .scored_row_by_key(&second_key, second.as_ref())
+                .map(|r| r.summary.waiting_uncached_tokens),
+            Some(777)
+        );
+
+        // Eviction and clear both remove the scored row.
+        second.set_status(WorkerStatus::NotReady);
+        state.enqueue_eviction(Arc::clone(&second));
+        state.apply_pending_evictions();
+        assert!(state
+            .snapshot()
+            .scored_row_by_key(&second_key, second.as_ref())
+            .is_none());
+
+        second.set_status(WorkerStatus::Ready);
+        state.publish(vec![(Arc::clone(&second), load(888))]);
+        assert!(state
+            .snapshot()
+            .scored_row_by_key(&second_key, second.as_ref())
+            .is_some());
+        state.clear();
+        assert!(state
+            .snapshot()
+            .scored_row_by_key(&second_key, second.as_ref())
+            .is_none());
+    }
+
     #[tokio::test(start_paused = true)]
     async fn kept_report_expires_under_paused_clock() {
         let (registry, state) = setup();
@@ -6332,5 +6869,239 @@ mod tests {
         let snap = rx.borrow().clone();
         assert_eq!(snap.report(w1.url()).expect("published w1").1, t4);
         assert_eq!(snap.counts.unmeasured, 1);
+    }
+
+    #[test]
+    fn test_feed_publish_advances_published_loads_before_waking_readers() {
+        use std::{
+            hint::spin_loop,
+            sync::mpsc,
+            thread,
+            time::{Duration, Instant},
+        };
+
+        const STEPS: usize = 60;
+        const STEP_TIMEOUT: Duration = Duration::from_secs(5);
+        let (registry, state) = setup();
+        let w: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("http://rebuild-pub:8000")
+                .health_config(no_health_check())
+                .build(),
+        );
+        w.set_status(WorkerStatus::Ready);
+        registry.register(Arc::clone(&w)).expect("registered");
+        let before_rebuild = published_loads();
+        state.publish(vec![(
+            Arc::clone(&w),
+            LoadOutcome::report(Arc::new(WorkerLoadResponse {
+                dp_rank_count: 1,
+                loads: vec![SchedulerLoadSnapshot {
+                    dp_rank: 0,
+                    num_running_reqs: 1,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            })),
+        )]);
+        assert!(
+            published_loads() > before_rebuild,
+            "LoadState::publish must advance published_loads"
+        );
+
+        let mut rx = None;
+        let feed = TestFeed::attached_to(|r| rx = r);
+        let mut rx = rx.expect("receiver attached");
+        let url = "http://test-feed-order:8000";
+        let min_expected: Arc<Vec<AtomicU64>> =
+            Arc::new((0..=STEPS).map(|_| AtomicU64::new(0)).collect());
+        let reader_min = Arc::clone(&min_expected);
+        let (ack_tx, ack_rx) = mpsc::sync_channel::<usize>(1);
+        let reader = thread::spawn(move || {
+            for step in 1..=STEPS {
+                let deadline = Instant::now() + STEP_TIMEOUT;
+                loop {
+                    let snap = rx.borrow_and_update().clone();
+                    let current = snap
+                        .entries
+                        .get(url)
+                        .and_then(|e| e.sample.as_ref())
+                        .and_then(|s| s.load.loads.first())
+                        .and_then(|r| usize::try_from(r.num_running_reqs).ok())
+                        .unwrap_or(0);
+                    if current == step {
+                        let expected = reader_min[step].load(Ordering::Acquire);
+                        assert!(
+                            published_loads() >= expected,
+                            "snapshot {step} became visible before PUBLISHED_LOADS reached {expected}"
+                        );
+                        ack_tx.send(step).expect("writer awaiting ack");
+                        break;
+                    }
+                    assert!(
+                        current < step,
+                        "snapshot jumped from {} to {current} before ack",
+                        step - 1
+                    );
+                    assert!(
+                        Instant::now() < deadline,
+                        "timed out waiting for snapshot {step}"
+                    );
+                    spin_loop();
+                }
+            }
+        });
+
+        for step in 1..=STEPS {
+            let mut loads = HashMap::new();
+            loads.insert(
+                url.to_owned(),
+                WorkerLoadResponse {
+                    dp_rank_count: 1,
+                    loads: vec![SchedulerLoadSnapshot {
+                        dp_rank: 0,
+                        num_running_reqs: i32::try_from(step).expect("step fits in i32"),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+            );
+            min_expected[step].store(published_loads() + 1, Ordering::Release);
+            match step % 3 {
+                0 => feed.publish_with_workers(&[], &loads),
+                1 => feed.publish(&loads),
+                _ => feed.publish_with_starting(&loads, &[url]),
+            }
+            match ack_rx.recv_timeout(STEP_TIMEOUT) {
+                Ok(ack) => assert_eq!(ack, step),
+                Err(err) => {
+                    drop(feed);
+                    reader.join().expect("reader thread finished");
+                    panic!("timed out waiting for reader ack at step {step}: {err}");
+                }
+            }
+        }
+        reader.join().expect("reader thread finished");
+    }
+
+    #[test]
+    fn latest_complete_at_tracks_newest_scored_complete_sample() {
+        let (registry, state) = setup();
+        let w0: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("http://lca-0:8000")
+                .health_config(no_health_check())
+                .build(),
+        );
+        let w1: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("http://lca-1:8000")
+                .health_config(no_health_check())
+                .build(),
+        );
+        for w in [&w0, &w1] {
+            w.set_status(WorkerStatus::Ready);
+            registry.register(Arc::clone(w)).expect("registered");
+        }
+        assert_eq!(state.snapshot().latest_complete_at(), None);
+
+        let t0 = tick();
+        let incomplete = Arc::new(WorkerLoadResponse {
+            dp_rank_count: 2,
+            sampled_at: Some(t0),
+            loads: vec![SchedulerLoadSnapshot {
+                dp_rank: 0,
+                sampled_at: Some(t0),
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        state.publish(vec![(Arc::clone(&w0), LoadOutcome::report(incomplete))]);
+        assert_eq!(
+            state.snapshot().latest_complete_at(),
+            None,
+            "incomplete rank report must not advance latest_complete_at"
+        );
+
+        let t1 = tick();
+        let t2 = tick();
+        let complete = |at| WorkerLoadResponse {
+            dp_rank_count: 1,
+            sampled_at: Some(at),
+            loads: vec![SchedulerLoadSnapshot {
+                dp_rank: 0,
+                sampled_at: Some(at),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        state.publish(vec![
+            (Arc::clone(&w0), LoadOutcome::report(Arc::new(complete(t1)))),
+            (Arc::clone(&w1), LoadOutcome::report(Arc::new(complete(t2)))),
+        ]);
+        assert_eq!(state.snapshot().latest_complete_at(), Some(t2));
+
+        state.publish(vec![(Arc::clone(&w1), Empty)]);
+        assert_eq!(
+            state.snapshot().latest_complete_at(),
+            Some(t2),
+            "LoadState withdrawal must keep high-water mark until clear"
+        );
+
+        state.clear();
+        assert_eq!(state.snapshot().latest_complete_at(), None);
+
+        let before_src = published_loads();
+        let t_src = tick();
+        let from_src = LoadSnapshot::from_loads_with_sources_for_test(
+            vec![("http://lca-src:8000".to_owned(), complete(t_src))],
+            |_| None,
+        );
+        assert_eq!(from_src.latest_complete_at(), Some(t_src));
+        assert!(published_loads() > before_src);
+
+        let mut rx = None;
+        let feed = TestFeed::attached_to(|r| rx = r);
+        let rx = rx.expect("rx");
+        feed.publish_with_starting(&HashMap::new(), &["http://lca-start:8000"]);
+        assert_eq!(
+            rx.borrow().latest_complete_at(),
+            None,
+            "starting-only records must not advance latest_complete_at"
+        );
+
+        let t3 = tick();
+        feed.publish(&HashMap::from([(
+            "http://lca-feed:8000".to_owned(),
+            complete(t3),
+        )]));
+        assert_eq!(rx.borrow().latest_complete_at(), Some(t3));
+
+        let t4 = tick();
+        feed.publish_with_starting(
+            &HashMap::from([("http://lca-feed:8000".to_owned(), complete(t4))]),
+            &["http://lca-start:8000"],
+        );
+        assert_eq!(rx.borrow().latest_complete_at(), Some(t4));
+
+        let t5 = tick();
+        feed.publish_with_workers(
+            &[],
+            &HashMap::from([("http://lca-feed:8000".to_owned(), complete(t5))]),
+        );
+        assert_eq!(rx.borrow().latest_complete_at(), Some(t5));
+
+        feed.publish(&HashMap::new());
+        assert_eq!(
+            rx.borrow().latest_complete_at(),
+            Some(t5),
+            "TestFeed empty publish must preserve high-water mark"
+        );
+        feed.publish(&HashMap::from([(
+            "http://lca-feed:8000".to_owned(),
+            complete(t3),
+        )]));
+        assert_eq!(
+            rx.borrow().latest_complete_at(),
+            Some(t5),
+            "TestFeed older publish must not lower high-water mark"
+        );
     }
 }

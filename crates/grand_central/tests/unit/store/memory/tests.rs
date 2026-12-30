@@ -16,6 +16,16 @@ impl MemoryStore {
         self.loads.lock()
     }
 
+    #[cfg(feature = "controller")]
+    pub(crate) fn holding_lease_turn(&self) -> impl Sized + '_ {
+        self.turn_of(0)
+    }
+
+    #[cfg(feature = "controller")]
+    pub(crate) fn keeper_revisions(&self) -> (usize, usize) {
+        self.world.load().applied().keeper_revisions()
+    }
+
     pub(in crate::store) fn health_entries(&self) -> usize {
         self.health.lock().vetoes.len()
     }
@@ -147,14 +157,14 @@ impl MemoryStore {
         row.revision += 1;
         let change = MembershipChange::Relabelled { id: row.id };
         let seen = Some(before.revision);
-        let fits = self.follow_objects(change, Some(row), seen, Some(&mut before), None);
+        let fits = self.follow_objects(change, Some(row), seen, Some(&mut before), None, &|| true);
         fits.then_some(change)
     }
 
     pub(crate) fn remove_handed(&self, mut before: WorkerRow) -> Option<MembershipChange> {
         let change = MembershipChange::Removed { id: before.id };
         let seen = Some(before.revision);
-        let fits = self.follow_objects(change, None, seen, Some(&mut before), None);
+        let fits = self.follow_objects(change, None, seen, Some(&mut before), None, &|| true);
         fits.then_some(change)
     }
 
@@ -166,7 +176,7 @@ impl MemoryStore {
         let now = Instant::now();
         let (change, row) = WorkerRow::laid_over(facts, Some(&before), Registrant::Control, now);
         let seen = Some(before.revision);
-        let fits = self.follow_objects(change, Some(row), seen, Some(&mut before), None);
+        let fits = self.follow_objects(change, Some(row), seen, Some(&mut before), None, &|| true);
         fits.then_some(change)
     }
 }

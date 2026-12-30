@@ -9,4 +9,6 @@ mod log;
 #[path = "../../../tests/unit/service/replication/tests.rs"]
 mod tests;
 
+#[cfg(feature = "controller")]
+pub(crate) use log::JoinPlace;
 pub use log::{AdoptionGuard, Entry, Event, Log, LogPositionLost, NotLeading, ReadStamp};

@@ -1,6 +1,6 @@
 [package]
 name = "engine-zmq-client"
-version = "0.8.0"
+version = "0.9.0"
 edition = "2021"
 description = "Engine-agnostic ZMQ transport + per-engine protocol modules for same-host SMG backend connections"
 license = "Apache-2.0"
@@ -15,6 +15,7 @@ repository = "https://github.com/smg-project/smg"
 # (mock-worker) can run a mock vLLM EngineCore. Always compiled under `cfg(test)`
 # for the crate's own loopback tests.
 mock-engine = []
+test-util = []
 
 [dependencies]
 # Wire codec: msgpack + positional-tuple serde + zero-copy tensor aux-frames.

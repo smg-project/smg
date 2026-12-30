@@ -99,6 +99,20 @@ impl PushedLoadSink for PushedRecords {
             self.monitor.reset_pushed_verification(worker);
         }
     }
+
+    fn stream_retired(&self, worker: &Arc<dyn Worker>) {
+        let runs = self.runs.read();
+        if *runs {
+            self.monitor.retire_pushed_loads(worker);
+        }
+    }
+
+    fn stream_retired_if(&self, worker: &Arc<dyn Worker>, expected_seq: Option<u64>) {
+        let runs = self.runs.read();
+        if *runs {
+            self.monitor.retire_pushed_loads_if(worker, expected_seq);
+        }
+    }
 }
 
 impl LoadMonitor {

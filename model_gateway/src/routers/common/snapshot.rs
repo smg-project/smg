@@ -19,13 +19,13 @@ use symphony::grammar::GrammarStart;
 
 use crate::{
     endpoints::models::ServedModels,
-    policies::hash_ring::HashRing,
+    engine_host::hash_ring::HashRing,
     routers::{
         common::{
             pair_index::{PdPairIndex, PdWire},
             place_request::stated_facts,
         },
-        grpc::multimodal::MediaFacts,
+        grpc::{multimodal::MediaFacts, regular::stages::transcription::family_for_members},
     },
 };
 
@@ -48,7 +48,6 @@ pub(crate) struct ModelLabels {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct BodyFacts {
-    pub(crate) aliased: bool,
     pub(crate) mutates: bool,
 }
 
@@ -77,6 +76,11 @@ pub struct ModelWorkerSnapshot {
     encode_rules: [RuleCell; 4],
     hash_ring: OnceLock<Arc<HashRing>>,
     body_facts: OnceLock<Option<BodyFacts>>,
+    /// Whether the registry published this fleet with an active model alias; `false` on per-model
+    /// generations.
+    aliased: bool,
+    /// Minimum matching transcription family index across `members` on per-model generations.
+    transcription_family: Option<u8>,
     /// Published model entries for fleet generations; `None` on per-model generations.
     served_models: Option<Arc<ServedModels>>,
 }
@@ -98,6 +102,8 @@ impl ModelWorkerSnapshot {
             encode_rules: std::array::from_fn(|_| RuleCell::new()),
             hash_ring: OnceLock::new(),
             body_facts: OnceLock::new(),
+            aliased: false,
+            transcription_family: None,
             served_models: None,
         }
     }
@@ -154,6 +160,19 @@ impl ModelWorkerSnapshot {
         *self
             .body_facts
             .get_or_init(|| read(self.pool(RoutingPool::HttpRegular)))
+    }
+
+    pub(crate) fn aliased(&self) -> bool {
+        self.aliased
+    }
+
+    pub(crate) fn transcription_family(&self) -> Option<u8> {
+        self.transcription_family
+    }
+
+    fn with_family(mut self, family: Option<u8>) -> Self {
+        self.transcription_family = family;
+        self
     }
 
     /// Filled once a generation for each `(hinted, detailed)` by its first caller, so `offer`
@@ -292,12 +311,19 @@ impl Generation for ModelWorkerSnapshot {
         Self::new(members)
     }
 
+    fn of_model(_model_id: &str, members: &Arc<[Arc<dyn Worker>]>) -> Option<Self> {
+        Some(Self::new(Arc::clone(members)).with_family(family_for_members(members)))
+    }
+
     fn of_fleet(
         members: &Arc<[Arc<dyn Worker>]>,
         aliases: impl FnOnce() -> Vec<PublishedModelAlias>,
     ) -> Option<Self> {
-        let mut fleet = Self::new(Arc::clone(members));
-        fleet.served_models = Some(Arc::new(ServedModels::of(members, &aliases())));
+        let mut fleet =
+            Self::from_routing(Arc::new(RoutingSnapshot::of_fleet(Arc::clone(members))));
+        let aliases = aliases();
+        fleet.aliased = !aliases.is_empty();
+        fleet.served_models = Some(Arc::new(ServedModels::of(members, &aliases)));
         Some(fleet)
     }
 
@@ -307,12 +333,21 @@ impl Generation for ModelWorkerSnapshot {
 
     fn again_fleet(&self, _aliases: impl FnOnce() -> Vec<PublishedModelAlias>) -> Option<Self> {
         let mut fleet = self.again();
+        fleet.aliased = self.aliased;
         fleet.served_models.clone_from(&self.served_models);
         Some(fleet)
     }
 
     fn members(&self) -> &Arc<[Arc<dyn Worker>]> {
         self.routing.members()
+    }
+
+    fn again_model(&self, _model_id: &str) -> Option<Self> {
+        Some(self.again().with_family(self.transcription_family))
+    }
+
+    fn refreshed_model(&self, _model_id: &str) -> Option<Self> {
+        Some(Self::new(Arc::clone(self.members())).with_family(self.transcription_family))
     }
 }
 

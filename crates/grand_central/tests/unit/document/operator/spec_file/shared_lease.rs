@@ -1,4 +1,7 @@
-use super::*;
+use super::{
+    standby_unread::{debug_lines, faulted},
+    *,
+};
 
 pub(super) fn bed_under(document: &[u8], fence: Arc<Fence>) -> Bed {
     bed_of(document, AppliedSpec::validate_digested, Some(fence))
@@ -67,7 +70,7 @@ fn follow_at(door: &Generations, documents: &[&str]) {
             .apply(document.as_bytes().to_vec(), Format::Yaml);
         applied.expect("a document that runs");
     }
-    let told = leader.generations.standing_sent().expect("it stands");
+    let told = leader.generations.standing_sent();
     let following = door.following(&told);
     following
         .and_then(|following| following.land(None))
@@ -343,6 +346,73 @@ fn a_read_behind_a_take_applies_the_bytes_its_look_read() {
 }
 
 #[test]
+fn a_fault_of_a_moving_file_stands_until_a_look_has_judged_what_came_to_rest() {
+    let (bed, mut file, mut elector) = standby(LEAST_LOAD.as_bytes());
+    elector.tick(Instant::now()).expect("a take");
+    assert_eq!(file.poll(), Look::Same);
+    for nth in 0..RESTLESS_LOOKS {
+        let _ = file.poll_looking(|_| Seen::Unreadable(format!("moved {nth}")));
+    }
+    assert_eq!((bed.generations.file_faulted(), bed.rejected()), (true, 1));
+
+    replace(&bed.path, b"{ no policy");
+    assert_eq!(file.poll(), Look::Settling);
+    let mut looks = 0;
+    let retaken = file.poll_looking(|path| {
+        looks += 1;
+        if looks == 2 {
+            assert!(elector.release().expect("a release"), "it held the lease");
+            elector.tick(Instant::now()).expect("a second take");
+        }
+        look(path)
+    });
+    assert_eq!(retaken, Look::Waits(1));
+    assert!(bed.generations.file_faulted(), "nobody has read it yet");
+    assert!(settle(&mut file).is_err());
+    assert!(bed.generations.file_faulted(), "it does not pass");
+    replace(&bed.path, RANDOM.as_bytes());
+    assert_eq!(settle(&mut file), Ok(ApplyOutcome::Generation(2)));
+    assert!(!bed.generations.file_faulted());
+}
+
+#[test]
+fn a_fault_of_a_moving_file_ends_with_a_pass_whose_lead_is_lost_before_it_runs() {
+    thread_local! {
+        static LEAD: RefCell<Option<Elector>> = const { RefCell::new(None) };
+    }
+    const MOVES: &str = "policy spec file moves at each look of a standby";
+    fn lost_under(
+        document: &PolicySpec,
+        digest: Digest,
+        catalog: &StageRegistry,
+        denied_headers: &[&str],
+    ) -> Result<AppliedSpec, SpecError> {
+        if let Some(mut elector) = LEAD.with(|lead| lead.borrow_mut().take()) {
+            assert!(elector.release().expect("a release"), "it held the lease");
+        }
+        AppliedSpec::validate_digested(document, digest, catalog, denied_headers)
+    }
+    let (bed, mut file, mut elector) = standby_validating(LEAST_LOAD.as_bytes(), lost_under);
+    let (lines, _kept) = debug_lines();
+    let moves = |file: &mut SpecFile, run: &str| {
+        for nth in 0..RESTLESS_LOOKS {
+            let _ = file.poll_looking(|_| Seen::Unreadable(format!("{run} {nth}")));
+        }
+    };
+    moves(&mut file, "first");
+    assert_eq!(faulted(&bed, &lines, MOVES), (1, true));
+    elector.tick(Instant::now()).expect("a take");
+    replace(&bed.path, RANDOM.as_bytes());
+    assert_eq!(file.poll(), Look::Restless);
+    LEAD.with(|lead| *lead.borrow_mut() = Some(elector));
+    assert_eq!(file.poll(), Look::Waits(1));
+    assert_eq!(faulted(&bed, &lines, MOVES), (1, false), "it passed");
+    assert_eq!(bed.generation(), 1);
+    moves(&mut file, "second");
+    assert_eq!(faulted(&bed, &lines, MOVES), (2, true), "it moves again");
+}
+
+#[test]
 fn a_look_whose_lead_changed_under_its_read_applies_nothing_and_reads_again() {
     let mut elector = election();
     let bed = bed_under(LEAST_LOAD.as_bytes(), elector.fence());
@@ -468,6 +538,33 @@ fn a_refused_file_under_a_lease_of_its_own_is_told_again_at_each_take() {
 }
 
 #[test]
+fn a_look_that_fails_under_a_lease_of_its_own_is_told_once_at_each_take() {
+    for found in [false, true] {
+        let bed = bed(LEAST_LOAD.as_bytes());
+        let mut file = bed.start();
+        let mut fails = || {
+            let looked = |path: &Path| {
+                if found {
+                    look(path)
+                } else {
+                    Seen::LookupFailed("a stale handle".to_owned())
+                }
+            };
+            file.poll_reading(looked, failing(NO_DESCRIPTOR))
+        };
+        assert_eq!(fails(), Look::Settling);
+        for told in 1..=3 {
+            for _ in 0..2 {
+                let failed = fails();
+                assert!(matches!(failed, Look::Unread(_)), "{found}: {failed:?}");
+                assert_eq!(bed.rejected(), told, "found: {found}");
+            }
+            bed.generations.at_take();
+        }
+    }
+}
+
+#[test]
 fn a_generation_that_enters_under_a_standbys_pass_leaves_the_file_stood() {
     thread_local! {
         static DOOR: RefCell<Option<Arc<Generations>>> = const { RefCell::new(None) };
@@ -536,6 +633,88 @@ fn a_mount_one_step_behind_brings_nothing_older_back_at_a_take() {
         (bed.generation(), bed.answered().2),
         (3, bound_to(1).into())
     );
+}
+
+/// A standby that reads its file through a link, as through a mount, and that link.
+#[cfg(unix)]
+fn mounted(document: &[u8]) -> (Bed, SpecFile, Elector, PathBuf) {
+    use std::os::unix::fs::symlink;
+
+    let mut elector = election();
+    let bed = bed_under(document, elector.fence());
+    let mount = bed.dir.path().join("mount");
+    symlink(bed.dir.path(), &mount).expect("the mount");
+    let path = mount.join("policy.yaml");
+    let file = SpecFile::start(path, Arc::clone(&bed.generations)).expect("a file that runs");
+    let door = Arc::clone(&bed.generations);
+    elector.at_take(move || door.at_take());
+    (bed, file, elector, mount)
+}
+
+/// The mount as a link to itself: each lookup fails, and the file stays as it is.
+#[cfg(unix)]
+fn while_lookups_fail(mount: &Path, case: impl FnOnce()) {
+    use std::os::unix::fs::symlink;
+
+    let directory = fs::read_link(mount).expect("the mount's directory");
+    fs::remove_file(mount).expect("the mount goes");
+    symlink(mount, mount).expect("a link to itself");
+    case();
+    fs::remove_file(mount).expect("the link goes");
+    symlink(directory, mount).expect("the mount is back");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_file_whose_lookup_failed_for_a_while_is_the_file_it_was() {
+    for leads in [false, true] {
+        let (bed, mut file, mut elector, mount) = mounted(LEAST_LOAD.as_bytes());
+        follow(&bed, &[LEAST_LOAD]);
+        follow(&bed, &[LEAST_LOAD, RANDOM]);
+        if leads {
+            elector.tick(Instant::now()).expect("a take");
+        }
+        assert_eq!(file.poll(), Look::Same, "leads: {leads}");
+
+        while_lookups_fail(&mount, || {
+            for _ in 0..3 {
+                file.poll();
+            }
+        });
+        assert!(bed.generations.file_faulted(), "no look finds the file");
+        assert_eq!(bed.rejected(), u64::from(leads), "a leader tells it once");
+        if !leads {
+            elector.tick(Instant::now()).expect("a take");
+        }
+        let looks = [file.poll(), file.poll()];
+        let runs = (bed.generation(), bed.answered().2);
+        assert_eq!(runs, (2, RANDOM.into()), "leads: {leads}");
+        assert_eq!(looks, [Look::Same, Look::Same], "leads: {leads}");
+        assert!(!bed.generations.file_faulted(), "found as it passed");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_file_replaced_while_its_lookup_failed_runs_under_the_lead() {
+    let (bed, mut file, mut elector, mount) = mounted(LEAST_LOAD.as_bytes());
+    follow(&bed, &[LEAST_LOAD]);
+    follow(&bed, &[LEAST_LOAD, RANDOM]);
+    while_lookups_fail(&mount, || {
+        for _ in 0..3 {
+            file.poll();
+        }
+        assert_eq!(bed.rejected(), 0, "a standby refuses nothing");
+        elector.tick(Instant::now()).expect("a take");
+        for _ in 0..3 {
+            file.poll();
+        }
+        assert_eq!(bed.rejected(), 1, "told once under the lead");
+        replace(&bed.path, bound_to(1).as_bytes());
+    });
+    assert_eq!(settle(&mut file), Ok(ApplyOutcome::Generation(3)));
+    assert_eq!(bed.answered().2, bound_to(1).as_bytes());
+    assert!(!bed.generations.file_faulted());
 }
 
 #[test]

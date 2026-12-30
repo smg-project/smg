@@ -52,7 +52,7 @@ type LoadObserverEntry = (u64, Arc<dyn WorkerLoadObserver>);
 pub trait WorkerReadinessObserver: Send + Sync + fmt::Debug {
     /// Called after published state changes whether the worker is routable ignoring overload, or
     /// marks published state stale; re-read live readiness via the current handle's
-    /// `routing_state()` so a stale state is republished and cleared.
+    /// `routing_state()`, which republishes a stale state, from a single task: calls on two threads can overlap.
     fn on_readiness_changed(&self);
 }
 
@@ -151,7 +151,7 @@ use crate::{
         port::ResyncReason,
         stats::{KvBatchDisposition, KvEventStats, KvEventTotals, KvGapOutcome},
     },
-    load::state::decode_member_tag,
+    load::state::{decode_member_tag, LoadKey},
     worker::{WorkerStatus, WorkerType},
 };
 
@@ -173,18 +173,52 @@ impl StallReason {
 
     const fn from_u8(value: u8) -> Option<Self> {
         match value {
+            0 => None,
             1 => Some(Self::Unreachable),
-            2 => Some(Self::Wedged),
-            _ => None,
+            _ => Some(Self::Wedged),
         }
     }
 }
 
 const STALL_REASON_MASK: u8 = 0x7f;
-/// An uncommitted `Unreachable` in `stall`, set only inside `note_contact_failure` (under
+/// An uncommitted `Unreachable` in the stall byte, set only inside `note_contact_failure` (under
 /// `unreachable_since_ms` and `publish_lock`). `stall_reason()` masks it; a contact path tests it
 /// after moving the epoch, then waits on `liveness_lock` for that failure to commit or roll back.
 const STALL_PROVISIONAL_UNREACHABLE_BIT: u8 = 0x80;
+
+/// The places of a worker's [`Facts`] in their word, a byte each. The bits above count their moves.
+const STATUS: u32 = 0;
+const OVERLOADED: u32 = 8;
+const STALL: u32 = 16;
+const COOLDOWN: u32 = 24;
+const MOVE: u64 = 1 << 32;
+
+/// A worker's status, overload flag, liveness veto and cooldown as they stood at one moment.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct Facts(u64);
+
+impl Facts {
+    pub(super) fn status(self) -> WorkerStatus {
+        WorkerStatus::from_u8((self.0 >> STATUS) as u8)
+    }
+
+    pub(super) const fn overloaded(self) -> bool {
+        (self.0 >> OVERLOADED) as u8 != 0
+    }
+
+    /// `Unreachable` while a transport cooldown stands, over a wedge too; else the liveness veto.
+    pub(super) const fn stall(self) -> Option<StallReason> {
+        if (self.0 >> COOLDOWN) as u8 != 0 {
+            return Some(StallReason::Unreachable);
+        }
+        StallReason::from_u8((self.0 >> STALL) as u8)
+    }
+
+    /// Whether the worker is ready and has no veto but maybe its breaker's.
+    pub(super) fn eligible(self) -> bool {
+        self.status() == WorkerStatus::Ready && !self.overloaded() && self.stall().is_none()
+    }
+}
 
 /// A worker's health, breaker, load, overload and stall facts, read together for one routing
 /// decision.
@@ -274,6 +308,7 @@ const _: () = {
 
 /// Set by a retired instance when a fact it still writes moves; a stale code answers no routing
 /// read from the fast path, and the next publish by a registered instance clears it.
+/// A publish that finds no quiet moment sets it too, so the next one writes its gauge in any case.
 pub(super) const STALE_BIT: u8 = 0x80;
 pub(super) const SERIES_MASK: u8 = !(STALE_BIT | BREAKER_OPEN_BIT);
 const _: () = assert!(
@@ -364,6 +399,17 @@ impl PoolRoutingSnapshot {
             [.., 0] => Some(false),
             _ => None,
         }
+    }
+
+    /// How many members are healthy and how many of those are available, or `None` when an
+    /// open-breaker or stale member needs a live check.
+    #[inline]
+    pub const fn healthy_and_available(self) -> Option<(usize, usize)> {
+        let [avail, over, _, over_open, stalled, other] = self.counts;
+        if other != 0 {
+            return None;
+        }
+        Some((avail + over + over_open + stalled, avail))
     }
 
     /// `Unavailable` members are allowed because health and breaker filters exclude them before
@@ -919,12 +965,16 @@ impl LoadTimeline {
 /// Shared mutable worker state preserved across same-URL replacements.
 #[derive(Debug)]
 pub struct WorkerRuntime {
-    status: AtomicU8,
+    /// One word, so that a read has the [`Facts`] of one moment. The stall byte's low 7 bits hold a
+    /// [`StallReason`] (0 = none); its high bit is the private `STALL_PROVISIONAL_UNREACHABLE_BIT`.
+    facts: AtomicU64,
+    status_epoch: AtomicU64,
     cache_trace_epochs_valid: AtomicBool,
     consecutive_failures: AtomicUsize,
     consecutive_successes: AtomicUsize,
     total_pending_probes: AtomicUsize,
     load_counter: AtomicUsize,
+    load_key: LoadKey,
     load_timeline_enabled: AtomicBool,
     load_timeline: Mutex<LoadTimeline>,
     /// Admission must claim against the engine's running window, not read `load_counter`: two
@@ -937,17 +987,16 @@ pub struct WorkerRuntime {
     worker_routing_key_load: WorkerRoutingKeyLoad,
     revision: AtomicU64,
     drained_at: AtomicU64,
-    overloaded: AtomicBool,
-    /// Liveness veto: low 7 bits hold a [`StallReason`] (0 = none); high bit is the private
-    /// `STALL_PROVISIONAL_UNREACHABLE_BIT` (masked by `stall_reason()`).
-    stall: AtomicU8,
-    /// Serializes liveness's moves of `stall` and `engine_stalled`. Taken inside the load
+    /// When the transport cooldown ends, in [`super::health::liveness::now_ms`] milliseconds; 0 while
+    /// none stands. Moves with the fact, under `liveness_lock`.
+    cooldown_until_ms: AtomicU64,
+    /// Serializes liveness's moves of the veto and `engine_stalled`. Taken inside the load
     /// monitor's reports lock, the registry's mutation lock, and the collector's slot lock,
     /// outside `publish_lock` and `prefill`.
     liveness_lock: Mutex<()>,
     liveness_signalled: AtomicBool,
     /// Series table index plus one (0 = none yet), with `BREAKER_OPEN_BIT` when the breaker is open
-    /// and `STALE_BIT` when a retired instance marked it.
+    /// and `STALE_BIT` when a retired instance or a publish without a quiet moment marked it.
     published_state: AtomicU8,
     /// Held from the read of the facts to the last gauge write: racing publishes would otherwise
     /// leave two series at 1, or a stale code over a fresh one.
@@ -961,8 +1010,10 @@ pub struct WorkerRuntime {
     last_sibling_contact_ms: AtomicU64,
     last_waiting_reqs: AtomicI64,
     contact_state: AtomicU64,
+    stream_refused_ms: AtomicU64,
     unreachable_since_ms: Mutex<u64>,
     pushed_loads: AtomicBool,
+    load_record_seq: AtomicU64,
     engine_stalled: AtomicBool,
     contact_wake: Arc<Notify>,
     admitted_at_ms: AtomicU64,
@@ -971,9 +1022,6 @@ pub struct WorkerRuntime {
     divert_until_ms: AtomicU64,
     /// Per-engine streaming activity counters and busy clock.
     activity: ArcSwap<EngineActivity>,
-    /// One lock for the whole book: a request's end racing another's start would otherwise lose
-    /// the busy interval.
-    prefill: Mutex<PrefillBook>,
     has_load_observers: AtomicBool,
     load_observers: ArcSwapOption<Box<[LoadObserverEntry]>>,
     load_observers_write: Mutex<u64>,
@@ -996,6 +1044,11 @@ pub struct EngineActivity {
     tracked_in_flight: AtomicUsize,
     producing_streams: AtomicUsize,
     last_load_sample: AtomicUsize,
+    /// One lock for the whole book: a request's end racing another's start would otherwise lose
+    /// the busy interval.
+    prefill: Mutex<PrefillBook>,
+    encoded_cold_start_answered: AtomicBool,
+    encoded_cold_start: Mutex<ColdStartClock>,
 }
 
 impl EngineActivity {
@@ -1007,7 +1060,162 @@ impl EngineActivity {
             tracked_in_flight: AtomicUsize::new(0),
             producing_streams: AtomicUsize::new(0),
             last_load_sample: AtomicUsize::new(0),
+            prefill: Mutex::new(PrefillBook::default()),
+            encoded_cold_start_answered: AtomicBool::new(false),
+            encoded_cold_start: Mutex::new(ColdStartClock::default()),
         }
+    }
+
+    /// Record that a prefill started on this engine generation.
+    pub fn note_prefill_started(&self, tokens: u64, timed: bool) {
+        self.note_prefill_started_at(tokens, timed, super::health::liveness::now_ms().max(1));
+    }
+
+    /// [`Self::note_prefill_started`] at `now_ms` on the gateway clock.
+    pub fn note_prefill_started_at(&self, tokens: u64, timed: bool, now_ms: u64) {
+        self.prefill.lock().started(tokens, timed, now_ms);
+    }
+
+    /// Record that a prefill finished on this engine generation.
+    pub fn note_prefill_ended(&self, tokens: u64, timed: bool, cached: Option<u64>) {
+        self.note_prefill_ended_at(
+            tokens,
+            timed,
+            cached,
+            super::health::liveness::now_ms().max(1),
+        );
+    }
+
+    /// [`Self::note_prefill_ended`] at `now_ms` on the gateway clock.
+    pub fn note_prefill_ended_at(
+        &self,
+        tokens: u64,
+        timed: bool,
+        cached: Option<u64>,
+        now_ms: u64,
+    ) {
+        self.prefill.lock().ended(tokens, timed, cached, now_ms);
+    }
+
+    /// Estimated prefill throughput for this engine generation, or `0` until sampled.
+    pub fn prefill_rate_tps(&self) -> u64 {
+        self.prefill.lock().rate_tps
+    }
+
+    /// Estimated time to drain the prefill backlog on this engine generation.
+    pub fn prefill_backlog(&self) -> Duration {
+        self.prefill.lock().eta(0)
+    }
+
+    /// Estimated prefill time for `tokens` behind this engine generation's pending backlog.
+    pub fn prefill_eta(&self, tokens: u64) -> Duration {
+        self.prefill.lock().eta(tokens)
+    }
+
+    /// Time since this engine generation last answered a prefill, or `None` if it never has.
+    pub fn prefill_answered_ago(&self) -> Option<Duration> {
+        self.prefill_answered_ago_at(super::health::liveness::now_ms().max(1))
+    }
+
+    /// [`Self::prefill_answered_ago`] as of `now_ms` on the gateway clock.
+    pub fn prefill_answered_ago_at(&self, now_ms: u64) -> Option<Duration> {
+        self.prefill.lock().answered_ago(now_ms)
+    }
+
+    /// Stamp now as the last time a decode worker showed output from KV this engine generation
+    /// handed off.
+    pub fn note_prefill_handoff(&self) {
+        self.note_prefill_handoff_at(super::health::liveness::now_ms().max(1));
+    }
+
+    /// [`Self::note_prefill_handoff`] at `now_ms` on the gateway clock.
+    pub fn note_prefill_handoff_at(&self, now_ms: u64) {
+        self.prefill.lock().handed_off(now_ms);
+    }
+
+    /// Time since this engine generation's last decode-witnessed KV handoff, or `None`.
+    pub fn prefill_handed_off_ago(&self) -> Option<Duration> {
+        self.prefill_handed_off_ago_at(super::health::liveness::now_ms().max(1))
+    }
+
+    /// [`Self::prefill_handed_off_ago`] as of `now_ms` on the gateway clock.
+    pub fn prefill_handed_off_ago_at(&self, now_ms: u64) -> Option<Duration> {
+        self.prefill.lock().handed_off_ago(now_ms)
+    }
+
+    /// Whether `tokens` or a pending prompt exceeds the longest prompt this engine generation has
+    /// answered.
+    pub fn prefill_cold_shape(&self, tokens: u64) -> bool {
+        self.prefill.lock().cold_shape(tokens)
+    }
+
+    /// Duration of this engine generation's current unanswered prefill run, or `None`.
+    pub fn prefill_unanswered_run(&self) -> Option<Duration> {
+        self.prefill_unanswered_run_at(super::health::liveness::now_ms().max(1))
+    }
+
+    /// [`Self::prefill_unanswered_run`] as of `now_ms` on the gateway clock.
+    pub fn prefill_unanswered_run_at(&self, now_ms: u64) -> Option<Duration> {
+        self.prefill.lock().unanswered_run(now_ms)
+    }
+
+    /// Cumulative unanswered prefill time on this engine generation since its last answer.
+    pub fn prefill_unanswered_total(&self) -> Duration {
+        self.prefill_unanswered_total_at(super::health::liveness::now_ms().max(1))
+    }
+
+    /// [`Self::prefill_unanswered_total`] as of `now_ms` on the gateway clock.
+    pub fn prefill_unanswered_total_at(&self, now_ms: u64) -> Duration {
+        self.prefill.lock().unanswered_total(now_ms)
+    }
+
+    /// Whether this engine generation has answered a behind-encode prefill.
+    #[inline]
+    pub fn encoded_cold_start_answered(&self) -> bool {
+        self.encoded_cold_start_answered.load(Ordering::Acquire)
+    }
+
+    /// Record that a behind-encode prefill started on this engine generation.
+    pub fn note_encoded_cold_start_started(&self) {
+        self.note_encoded_cold_start_started_at(super::health::liveness::now_ms().max(1));
+    }
+
+    /// [`Self::note_encoded_cold_start_started`] at `now_ms` on the gateway clock.
+    pub fn note_encoded_cold_start_started_at(&self, now_ms: u64) {
+        if self.encoded_cold_start_answered() {
+            return;
+        }
+        self.encoded_cold_start.lock().started(now_ms);
+    }
+
+    /// Record that a behind-encode prefill finished on this engine generation.
+    pub fn note_encoded_cold_start_ended(&self, answered: bool) {
+        self.note_encoded_cold_start_ended_at(answered, super::health::liveness::now_ms().max(1));
+    }
+
+    /// [`Self::note_encoded_cold_start_ended`] at `now_ms` on the gateway clock.
+    pub fn note_encoded_cold_start_ended_at(&self, answered: bool, now_ms: u64) {
+        if self.encoded_cold_start_answered() {
+            return;
+        }
+        if self.encoded_cold_start.lock().ended(answered, now_ms) {
+            self.encoded_cold_start_answered
+                .store(true, Ordering::Release);
+        }
+    }
+
+    /// Unanswered behind-encode time before this engine generation's first encoded answer, or
+    /// `None` once warm.
+    pub fn encoded_cold_start_unanswered_total(&self) -> Option<Duration> {
+        self.encoded_cold_start_unanswered_total_at(super::health::liveness::now_ms().max(1))
+    }
+
+    /// [`Self::encoded_cold_start_unanswered_total`] as of `now_ms` on the gateway clock.
+    pub fn encoded_cold_start_unanswered_total_at(&self, now_ms: u64) -> Option<Duration> {
+        if self.encoded_cold_start_answered() {
+            return None;
+        }
+        self.encoded_cold_start.lock().unanswered_total(now_ms)
     }
 
     pub fn note_tracked_started(&self) {
@@ -1109,6 +1317,58 @@ fn bump_failure_seq(cur: u64) -> u64 {
 
 fn advance_epoch_word(cur: u64) -> u64 {
     (cur & CONTACT_EPOCH_MASK).wrapping_add(CONTACT_EPOCH_STEP) | (cur & FAILURE_SEQ_MASK)
+}
+
+#[derive(Debug, Default)]
+struct ColdStartClock {
+    answered: bool,
+    pending: u32,
+    run_since_ms: u64,
+    unanswered_ms: u64,
+}
+
+impl ColdStartClock {
+    fn started(&mut self, now_ms: u64) {
+        if self.answered {
+            return;
+        }
+        if self.pending == 0 {
+            self.run_since_ms = now_ms.max(1);
+        }
+        self.pending = self.pending.saturating_add(1);
+    }
+
+    fn ended(&mut self, answered: bool, now_ms: u64) -> bool {
+        if self.answered {
+            return false;
+        }
+        self.pending = self.pending.saturating_sub(1);
+        if answered {
+            self.answered = true;
+            self.pending = 0;
+            self.run_since_ms = 0;
+            self.unanswered_ms = 0;
+            return true;
+        }
+        if self.pending == 0 && self.run_since_ms > 0 {
+            self.unanswered_ms = self
+                .unanswered_ms
+                .saturating_add(now_ms.saturating_sub(self.run_since_ms));
+            self.run_since_ms = 0;
+        }
+        false
+    }
+
+    fn unanswered_total(&self, now_ms: u64) -> Option<Duration> {
+        (!self.answered).then(|| {
+            let open = if self.pending > 0 && self.run_since_ms > 0 {
+                now_ms.saturating_sub(self.run_since_ms)
+            } else {
+                0
+            };
+            Duration::from_millis(self.unanswered_ms.saturating_add(open))
+        })
+    }
 }
 
 /// Only streaming prompts are timed; a non-streaming prompt counts in the backlog but opens no busy
@@ -1402,7 +1662,8 @@ impl PdQueue {
 impl WorkerRuntime {
     pub fn new(url: &str, initial_status: WorkerStatus) -> Self {
         Self {
-            status: AtomicU8::new(initial_status as u8),
+            facts: AtomicU64::new((initial_status as u64) << STATUS),
+            status_epoch: AtomicU64::new(0),
             cache_trace_epochs_valid: AtomicBool::new(!matches!(
                 initial_status,
                 WorkerStatus::NotReady | WorkerStatus::Failed
@@ -1411,6 +1672,7 @@ impl WorkerRuntime {
             consecutive_successes: AtomicUsize::new(0),
             total_pending_probes: AtomicUsize::new(0),
             load_counter: AtomicUsize::new(0),
+            load_key: LoadKey::for_url(url),
             load_timeline_enabled: AtomicBool::new(false),
             load_timeline: Mutex::new(LoadTimeline::default()),
             pd_admitted: AtomicUsize::new(0),
@@ -1420,8 +1682,7 @@ impl WorkerRuntime {
             worker_routing_key_load: WorkerRoutingKeyLoad::new(url),
             revision: AtomicU64::new(0),
             drained_at: AtomicU64::new(0),
-            overloaded: AtomicBool::new(false),
-            stall: AtomicU8::new(0),
+            cooldown_until_ms: AtomicU64::new(0),
             liveness_lock: Mutex::new(()),
             liveness_signalled: AtomicBool::new(false),
             published_state: AtomicU8::new(0),
@@ -1436,8 +1697,10 @@ impl WorkerRuntime {
             last_sibling_contact_ms: AtomicU64::new(0),
             last_waiting_reqs: AtomicI64::new(0),
             contact_state: AtomicU64::new(0),
+            stream_refused_ms: AtomicU64::new(0),
             unreachable_since_ms: Mutex::new(u64::MAX),
             pushed_loads: AtomicBool::new(false),
+            load_record_seq: AtomicU64::new(0),
             engine_stalled: AtomicBool::new(false),
             contact_wake: Arc::new(Notify::new()),
             admitted_at_ms: AtomicU64::new(super::health::liveness::now_ms()),
@@ -1445,7 +1708,6 @@ impl WorkerRuntime {
             warmup_base_blocks: AtomicUsize::new(0),
             divert_until_ms: AtomicU64::new(0),
             activity: ArcSwap::from_pointee(EngineActivity::new(super::health::liveness::now_ms())),
-            prefill: Mutex::new(PrefillBook::default()),
             has_load_observers: AtomicBool::new(false),
             load_observers: ArcSwapOption::empty(),
             load_observers_write: Mutex::new(0),
@@ -1457,6 +1719,12 @@ impl WorkerRuntime {
             kv_events: OnceLock::new(),
             liveness_guard: ArcSwapOption::empty(),
         }
+    }
+
+    /// Dense slot handle for O(1) scored-load lookup in [`crate::load::state::LoadSnapshot`].
+    #[inline(always)]
+    pub fn load_key(&self) -> &LoadKey {
+        &self.load_key
     }
 
     pub fn note_admitted(&self) {
@@ -1545,7 +1813,7 @@ impl WorkerRuntime {
         {
             return None;
         }
-        let prev = self.stall_reason();
+        let prev = self.liveness_veto();
         if prev == Some(StallReason::Unreachable) {
             *since = super::health::liveness::now_ms();
             return None;
@@ -1557,15 +1825,12 @@ impl WorkerRuntime {
         // bit private from lock-free `stall_reason()` readers.
         let _publish = self.publish_lock.lock();
         let prev_raw = prev.map_or(0, |r| r as u8);
-        self.stall.store(
-            prev_raw | STALL_PROVISIONAL_UNREACHABLE_BIT,
-            Ordering::Release,
-        );
+        self.move_fact(STALL, prev_raw | STALL_PROVISIONAL_UNREACHABLE_BIT);
         fence(Ordering::SeqCst);
         #[cfg(test)]
         tests::fire_provisional_stall_hook(tests::ProvisionalStallPoint::BeforeEpochCheck);
         if self.contact_state.load(Ordering::Acquire) & CONTACT_EPOCH_MASK != observed_epoch {
-            self.stall.store(prev_raw, Ordering::Release);
+            self.move_fact(STALL, prev_raw);
             return None;
         }
         #[cfg(test)]
@@ -1577,18 +1842,36 @@ impl WorkerRuntime {
     pub(crate) fn try_release_unreachable_trial(&self, trial: Duration) -> bool {
         let mut since = self.unreachable_since_ms.lock();
         if trial.is_zero()
-            || self.stall_reason() != Some(StallReason::Unreachable)
-            || Self::age_of(*since) < trial
+            || self.liveness_veto() != Some(StallReason::Unreachable)
+            || Self::age_of(self.stream_refused_ms.load(Ordering::Acquire).max(*since)) < trial
         {
             return false;
         }
+        self.stream_refused_ms.store(0, Ordering::Release);
         self.contact_state
             .fetch_and(!TRANSPORT_FAILED_BIT, Ordering::Release);
         self.set_stall_locked(&mut since, None)
     }
 
+    /// A failure of the worker's own transport, or a sibling's stream that the engine refused with
+    /// nothing heard from the worker since.
     pub fn transport_failure_pending(&self) -> bool {
-        self.contact_state.load(Ordering::Acquire) & TRANSPORT_FAILED_BIT != 0
+        self.silent_since_failure(Duration::ZERO)
+    }
+
+    pub(crate) fn note_stream_refused(&self) {
+        let now = super::health::liveness::now_ms();
+        self.stream_refused_ms.store(now, Ordering::Release);
+    }
+
+    /// Whether nothing was heard for `stall` behind a failure: on the worker's own transport where
+    /// that failed, and on a sibling's too where the engine refused the sibling's stream.
+    pub(crate) fn silent_since_failure(&self, stall: Duration) -> bool {
+        let own = self.last_contact_ms.load(Ordering::Acquire);
+        let heard = own.max(self.last_sibling_contact_ms.load(Ordering::Relaxed));
+        let refused = self.stream_refused_ms.load(Ordering::Acquire) >= heard;
+        let failed = self.contact_state.load(Ordering::Acquire) & TRANSPORT_FAILED_BIT != 0;
+        (failed && Self::age_of(own) >= stall) || (refused && Self::age_of(heard) >= stall)
     }
 
     pub(crate) fn contact_failure_active(&self) -> bool {
@@ -1596,22 +1879,27 @@ impl WorkerRuntime {
     }
 
     pub fn stall_reason(&self) -> Option<StallReason> {
-        StallReason::from_u8(self.stall.load(Ordering::Acquire) & STALL_REASON_MASK)
+        self.facts().stall()
+    }
+
+    /// [`Self::stall_reason`] without the cooldown: what the liveness rules set and end.
+    pub(crate) fn liveness_veto(&self) -> Option<StallReason> {
+        StallReason::from_u8((self.facts().0 >> STALL) as u8)
     }
 
     pub(crate) fn unreachable_or_provisional(&self) -> bool {
-        let raw = self.stall.load(Ordering::Acquire);
+        let raw = (self.facts.load(Ordering::Acquire) >> STALL) as u8;
         raw & STALL_PROVISIONAL_UNREACHABLE_BIT != 0
             || StallReason::from_u8(raw & STALL_REASON_MASK) == Some(StallReason::Unreachable)
     }
 
     pub(crate) fn has_stall_or_provisional(&self) -> bool {
-        self.stall.load(Ordering::Acquire) != 0
+        (self.facts.load(Ordering::Acquire) >> STALL) as u8 != 0
     }
 
     fn set_stall_locked(&self, since: &mut u64, reason: Option<StallReason>) -> bool {
         let next = reason.map_or(0, |r| r as u8);
-        if self.stall.swap(next, Ordering::AcqRel) & STALL_REASON_MASK == next {
+        if self.move_fact(STALL, next) & STALL_REASON_MASK == next {
             return false;
         }
         *since = (reason == Some(StallReason::Unreachable))
@@ -1623,6 +1911,27 @@ impl WorkerRuntime {
     /// Set or clear the veto; `true` when it changed.
     pub fn set_stall(&self, reason: Option<StallReason>) -> bool {
         self.set_stall_locked(&mut self.unreachable_since_ms.lock(), reason)
+    }
+
+    /// Under [`Self::liveness_lock`], as the one below. `true` when this starts a cooldown, which
+    /// then needs a timer.
+    pub(crate) fn extend_transport_cooldown(&self) -> bool {
+        let until = super::health::liveness::now_ms() + super::health::liveness::COOLDOWN_MS;
+        self.cooldown_until_ms.store(until, Ordering::Relaxed);
+        self.move_fact(COOLDOWN, 1) == 0
+    }
+
+    /// The time left, which a newer failure has moved, or `None` once this has ended the cooldown.
+    /// `cut` ends it at once.
+    pub(crate) fn end_transport_cooldown(&self, cut: bool) -> Option<Duration> {
+        let until = self.cooldown_until_ms.load(Ordering::Relaxed);
+        let left = until.saturating_sub(super::health::liveness::now_ms());
+        if left > 0 && !cut {
+            return Some(Duration::from_millis(left));
+        }
+        self.cooldown_until_ms.store(0, Ordering::Relaxed);
+        self.move_fact(COOLDOWN, 0);
+        None
     }
 
     /// Returns `true` when no signal was waiting, which is when the caller sends one.
@@ -2035,11 +2344,33 @@ impl WorkerRuntime {
         self.pushed_loads.store(true, Ordering::Relaxed);
     }
 
+    /// Called only from `liveness::on_load_report_on`, under `liveness_lock` and after its
+    /// superseded check: the stall fences compare this seq under that lock, against accepted
+    /// pushed reports alone.
+    pub(crate) fn note_pushed_load_report(&self) {
+        self.load_record_seq.fetch_add(1, Ordering::Release);
+    }
+
+    pub(crate) fn load_record_seq(&self) -> u64 {
+        self.load_record_seq.load(Ordering::Acquire)
+    }
+
     /// The monitor that took this worker's load records stopped: the worker
     /// reads as one whose stream never pushed, until that stream's next
-    /// record ([`Self::note_load_record`]).
+    /// record ([`Self::note_load_record`]). Preserves `engine_stalled`.
     pub(crate) fn forget_load_records(&self) {
         self.pushed_loads.store(false, Ordering::Relaxed);
+    }
+
+    /// Clears `pushed_loads` and `engine_stalled` under `liveness_lock` if `expected_seq` matches.
+    pub(crate) fn retire_load_records(&self, expected_seq: Option<u64>) -> bool {
+        let _liveness = self.liveness_lock.lock();
+        if expected_seq.is_some_and(|seq| self.load_record_seq() != seq) {
+            return false;
+        }
+        self.pushed_loads.store(false, Ordering::Relaxed);
+        self.engine_stalled.store(false, Ordering::Relaxed);
+        true
     }
 
     pub fn pushes_load_records(&self) -> bool {
@@ -2107,22 +2438,23 @@ impl WorkerRuntime {
         self.activity.load().progress_reference_ms()
     }
 
+    /// Record a prefill start; capture [`Self::engine_activity`] once across engine replacements.
     pub fn note_prefill_started(&self, tokens: u64, timed: bool) {
-        self.note_prefill_started_at(tokens, timed, super::health::liveness::now_ms().max(1));
+        self.activity.load().note_prefill_started(tokens, timed);
     }
 
     /// [`Self::note_prefill_started`] at `now_ms` on the gateway clock.
     pub fn note_prefill_started_at(&self, tokens: u64, timed: bool, now_ms: u64) {
-        self.prefill.lock().started(tokens, timed, now_ms);
+        self.activity
+            .load()
+            .note_prefill_started_at(tokens, timed, now_ms);
     }
 
+    /// Record a prefill end; prefer one captured [`Self::engine_activity`] across replacements.
     pub fn note_prefill_ended(&self, tokens: u64, timed: bool, cached: Option<u64>) {
-        self.note_prefill_ended_at(
-            tokens,
-            timed,
-            cached,
-            super::health::liveness::now_ms().max(1),
-        );
+        self.activity
+            .load()
+            .note_prefill_ended(tokens, timed, cached);
     }
 
     /// [`Self::note_prefill_ended`] at `now_ms` on the gateway clock.
@@ -2133,70 +2465,72 @@ impl WorkerRuntime {
         cached: Option<u64>,
         now_ms: u64,
     ) {
-        self.prefill.lock().ended(tokens, timed, cached, now_ms);
+        self.activity
+            .load()
+            .note_prefill_ended_at(tokens, timed, cached, now_ms);
     }
 
     pub fn prefill_rate_tps(&self) -> u64 {
-        self.prefill.lock().rate_tps
+        self.activity.load().prefill_rate_tps()
     }
 
     pub fn prefill_backlog(&self) -> Duration {
-        self.prefill.lock().eta(0)
+        self.activity.load().prefill_backlog()
     }
 
     pub fn prefill_eta(&self, tokens: u64) -> Duration {
-        self.prefill.lock().eta(tokens)
+        self.activity.load().prefill_eta(tokens)
     }
 
     pub fn prefill_answered_ago(&self) -> Option<Duration> {
-        self.prefill_answered_ago_at(super::health::liveness::now_ms().max(1))
+        self.activity.load().prefill_answered_ago()
     }
 
     /// [`Self::prefill_answered_ago`] as of `now_ms` on the gateway clock.
     pub fn prefill_answered_ago_at(&self, now_ms: u64) -> Option<Duration> {
-        self.prefill.lock().answered_ago(now_ms)
+        self.activity.load().prefill_answered_ago_at(now_ms)
     }
 
     /// Stamp now as the last time a decode worker showed output from KV this prefill worker handed
     /// off, apart from its answers.
     pub fn note_prefill_handoff(&self) {
-        self.note_prefill_handoff_at(super::health::liveness::now_ms().max(1));
+        self.activity.load().note_prefill_handoff();
     }
 
     /// [`Self::note_prefill_handoff`] at `now_ms` on the gateway clock.
     pub fn note_prefill_handoff_at(&self, now_ms: u64) {
-        self.prefill.lock().handed_off(now_ms);
+        self.activity.load().note_prefill_handoff_at(now_ms);
     }
 
     pub fn prefill_handed_off_ago(&self) -> Option<Duration> {
-        self.prefill_handed_off_ago_at(super::health::liveness::now_ms().max(1))
+        self.activity.load().prefill_handed_off_ago()
     }
 
     /// [`Self::prefill_handed_off_ago`] as of `now_ms` on the gateway clock.
     pub fn prefill_handed_off_ago_at(&self, now_ms: u64) -> Option<Duration> {
-        self.prefill.lock().handed_off_ago(now_ms)
+        self.activity.load().prefill_handed_off_ago_at(now_ms)
     }
 
     pub fn prefill_cold_shape(&self, tokens: u64) -> bool {
-        self.prefill.lock().cold_shape(tokens)
+        self.activity.load().prefill_cold_shape(tokens)
     }
 
     pub fn prefill_unanswered_run(&self) -> Option<Duration> {
-        self.prefill_unanswered_run_at(super::health::liveness::now_ms().max(1))
+        self.activity.load().prefill_unanswered_run()
     }
 
     /// [`Self::prefill_unanswered_run`] as of `now_ms` on the gateway clock.
     pub fn prefill_unanswered_run_at(&self, now_ms: u64) -> Option<Duration> {
-        self.prefill.lock().unanswered_run(now_ms)
+        self.activity.load().prefill_unanswered_run_at(now_ms)
     }
 
     pub fn prefill_unanswered_total(&self) -> Duration {
-        self.prefill_unanswered_total_at(super::health::liveness::now_ms().max(1))
+        self.activity.load().prefill_unanswered_total()
     }
 
     /// [`Self::prefill_unanswered_total`] as of `now_ms` on the gateway clock.
     pub fn prefill_unanswered_total_at(&self, now_ms: u64) -> Duration {
-        self.prefill.lock().unanswered_total(now_ms)
+        self.activity.load().prefill_unanswered_total_at(now_ms)
     }
 
     pub fn swap_waiting_reqs(&self, waiting: i64) -> i64 {
@@ -2215,7 +2549,44 @@ impl WorkerRuntime {
     }
 
     pub fn status(&self) -> WorkerStatus {
-        WorkerStatus::from_u8(self.status.load(Ordering::Acquire))
+        self.facts().status()
+    }
+
+    pub(super) fn facts(&self) -> Facts {
+        summary_hook(18);
+        const PRIVATE: u64 = (STALL_PROVISIONAL_UNREACHABLE_BIT as u64) << STALL;
+        Facts(self.facts.load(Ordering::Acquire) & !PRIVATE)
+    }
+
+    /// The facts, and what `allows` answered while they stood. A move in between asks once more, and
+    /// after a second one there is no answer: a worker that does not hold still is out.
+    #[inline(always)]
+    pub(super) fn facts_with(self: &Arc<Self>, allows: impl Fn() -> bool) -> (Facts, Option<bool>) {
+        let (mut facts, mut allowed) = (self.facts(), allows());
+        let mut stood = self.facts() == facts;
+        if !stood {
+            (facts, allowed) = (self.facts(), allows());
+            stood = self.facts() == facts;
+        }
+        (facts, stood.then_some(allowed))
+    }
+
+    /// Stores one fact and counts the move in one step; returns the byte before. A store that
+    /// changes nothing but the private bit is no move.
+    fn move_fact(&self, fact: u32, to: u8) -> u8 {
+        let step = |word: u64| match (word >> fact) as u8 ^ to {
+            by @ (0 | STALL_PROVISIONAL_UNREACHABLE_BIT) => word ^ (u64::from(by) << fact),
+            by => (word ^ (u64::from(by) << fact)).wrapping_add(MOVE),
+        };
+        (self.facts.update(Ordering::AcqRel, Ordering::Acquire, step) >> fact) as u8
+    }
+
+    pub(crate) fn status_epoch(&self) -> u64 {
+        self.status_epoch.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn bump_status_epoch(&self) {
+        self.status_epoch.fetch_add(1, Ordering::AcqRel);
     }
 
     pub(super) fn cache_trace_epochs_valid(&self) -> bool {
@@ -2230,7 +2601,8 @@ impl WorkerRuntime {
         if status == WorkerStatus::Draining && self.status() != WorkerStatus::Draining {
             self.drained_at.store(self.revision(), Ordering::Release);
         }
-        self.status.store(status as u8, Ordering::Release);
+        self.move_fact(STATUS, status as u8);
+        self.status_epoch.fetch_add(1, Ordering::AcqRel);
     }
 
     #[cfg(feature = "workflow")]
@@ -2849,12 +3221,12 @@ impl WorkerRuntime {
     }
 
     pub fn is_overloaded(&self) -> bool {
-        self.overloaded.load(Ordering::Acquire)
+        self.facts().overloaded()
     }
 
     /// Returns `true` when the flag transitioned.
     pub fn set_overloaded(&self, overloaded: bool) -> bool {
-        self.overloaded.swap(overloaded, Ordering::AcqRel) != overloaded
+        self.move_fact(OVERLOADED, overloaded.into()) != u8::from(overloaded)
     }
 
     fn touch_summaries(&self, delta: i8, detach: bool) {
@@ -2950,6 +3322,10 @@ pub(crate) mod tests {
     }
 
     impl WorkerRuntime {
+        pub(crate) fn publishing(&self) -> bool {
+            self.publish_lock.is_locked()
+        }
+
         pub(crate) fn unreachable_age(&self) -> Option<Duration> {
             let since = *self.unreachable_since_ms.lock();
             (since != u64::MAX).then(|| Self::age_of(since))
@@ -3258,6 +3634,65 @@ pub(crate) mod tests {
             runtime.prefill_unanswered_total_at(21_000),
             Duration::from_secs(1),
             "the run after the answer, from its start"
+        );
+    }
+
+    #[test]
+    fn encoded_cold_start_tracks_burst_and_banked_time_independently_of_plain_answers() {
+        let runtime = WorkerRuntime::new("http://w1:8000", WorkerStatus::Ready);
+        let activity = runtime.engine_activity();
+        assert!(!activity.encoded_cold_start_answered());
+        assert_eq!(
+            activity.encoded_cold_start_unanswered_total_at(1_000),
+            Some(Duration::ZERO),
+            "fresh worker starts cold"
+        );
+        // Plain text prefill answers leave the behind-encode cold-start clock untouched.
+        activity.note_prefill_started_at(42, true, 1_000);
+        activity.note_prefill_ended_at(42, true, Some(0), 2_000);
+        assert_eq!(
+            activity.encoded_cold_start_unanswered_total_at(5_000),
+            Some(Duration::ZERO),
+            "plain text answers do not clear behind-encode cold start"
+        );
+        // Concurrent burst shares one open-run start and banks once the last request drops.
+        activity.note_encoded_cold_start_started_at(5_000);
+        activity.note_encoded_cold_start_started_at(8_000);
+        assert_eq!(
+            activity.encoded_cold_start_unanswered_total_at(10_000),
+            Some(Duration::from_secs(5)),
+            "burst measures from the first dispatch"
+        );
+        activity.note_encoded_cold_start_ended_at(false, 12_000);
+        assert_eq!(
+            activity.encoded_cold_start_unanswered_total_at(15_000),
+            Some(Duration::from_secs(10)),
+            "still open while one request remains in flight"
+        );
+        activity.note_encoded_cold_start_ended_at(false, 15_000);
+        assert_eq!(
+            activity.encoded_cold_start_unanswered_total_at(30_000),
+            Some(Duration::from_secs(10)),
+            "banked after burst ends without answer; idle time adds nothing"
+        );
+        activity.note_encoded_cold_start_started_at(30_000);
+        assert_eq!(
+            activity.encoded_cold_start_unanswered_total_at(34_000),
+            Some(Duration::from_secs(14)),
+            "banked plus open run"
+        );
+        activity.note_encoded_cold_start_ended_at(true, 34_000);
+        assert!(activity.encoded_cold_start_answered());
+        assert_eq!(
+            activity.encoded_cold_start_unanswered_total_at(40_000),
+            None,
+            "first encoded answer flips worker warm"
+        );
+        activity.note_encoded_cold_start_ended_at(false, 45_000);
+        assert_eq!(
+            activity.encoded_cold_start_unanswered_total_at(50_000),
+            None,
+            "late drop after answer stays warm"
         );
     }
 
@@ -5129,6 +5564,30 @@ pub(crate) mod tests {
         assert_eq!(runtime.pd_queue.lock().min_rooms, Some(usize::MAX));
         runtime.pd_dequeue(p);
         assert_eq!(runtime.pd_queue.lock().min_rooms, None);
+    }
+
+    #[test]
+    fn forget_load_records_preserves_engine_stalled_while_retire_clears_it() {
+        let runtime = WorkerRuntime::new("grpc://w:30002", WorkerStatus::Ready);
+        runtime.note_load_record();
+        runtime.note_engine_stall(true);
+        assert!(runtime.pushes_load_records());
+        assert!(runtime.engine_stalled());
+
+        runtime.forget_load_records();
+        assert!(!runtime.pushes_load_records());
+        assert!(
+            runtime.engine_stalled(),
+            "forgetting load records on monitor stop must preserve engine_stalled"
+        );
+
+        runtime.note_load_record();
+        assert!(runtime.retire_load_records(None));
+        assert!(!runtime.pushes_load_records());
+        assert!(
+            !runtime.engine_stalled(),
+            "retiring load records must clear engine_stalled"
+        );
     }
 
     #[test]

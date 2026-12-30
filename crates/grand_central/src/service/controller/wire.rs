@@ -14,7 +14,7 @@ pub(crate) use crate::service::protocol::frame_ranges::{
 };
 use crate::{
     document::{
-        operator::{Document, NeedsRow, Status, Stored},
+        operator::{Document, NeedsRow, Status},
         spec::AppliedSpec,
     },
     engine::{
@@ -29,7 +29,7 @@ use crate::{
     },
     service::{
         proto::{self, busy::Reason, decide_answer::Answer, decision::Outcome, identity::Form},
-        protocol::frame_ranges::named_profile,
+        protocol::frame_ranges::{canary_ring_positions, named_profile, tried_engines},
     },
     store::{DecodeIssue, Hand, MemoryStore},
     tracking::lease::{Lease, LeaseId, ReleaseReason, Said, Side},
@@ -79,6 +79,8 @@ pub(crate) struct Checked {
     ticket: u64,
     items: Option<Box<Items>>,
     named_profile: Box<[u8]>,
+    canary_ring_positions: Box<[u64]>,
+    tried_engines: Box<[u64]>,
 }
 
 #[derive(Debug)]
@@ -121,6 +123,15 @@ impl Checked {
         };
         named_profile(&request.named_profile)?;
         let named_profile = request.named_profile.into_boxed_slice();
+        canary_ring_positions(&request.canary_ring_positions)?;
+        let canary_ring_positions = request.canary_ring_positions.into_boxed_slice();
+        tried_engines(
+            &request.tried_engines,
+            phase,
+            demands.native_realtime,
+            later,
+        )?;
+        let tried_engines = request.tried_engines.into_boxed_slice();
         let rare = (u8::from(text) * TEXT)
             | (u8::from(request.again) * AGAIN)
             | (u8::from(later) * DECODE_LATER)
@@ -144,6 +155,8 @@ impl Checked {
             ticket,
             items,
             named_profile,
+            canary_ring_positions,
+            tried_engines,
         }))
     }
 
@@ -325,6 +338,11 @@ impl Checked {
     }
 
     #[inline]
+    pub(crate) fn tried_engines(&self) -> &[u64] {
+        &self.tried_engines
+    }
+
+    #[inline]
     pub(crate) fn media(&self) -> MediaCounts {
         let stated = self.facts.media.as_ref();
         stated
@@ -389,11 +407,16 @@ impl Checked {
             session_key_from_rid: facts.session_key_from_rid,
             held_tokens: 0,
             decode_kv: None,
+            estimates: false,
         }
     }
 
     pub(crate) fn ring_places(&self) -> &[u64] {
         &self.facts.ring_positions
+    }
+
+    pub(crate) fn canary_ring_places(&self) -> &[u64] {
+        &self.canary_ring_positions
     }
 
     #[inline]
@@ -765,24 +788,6 @@ pub(super) fn spec_document(document: Document) -> proto::PolicySpecDocument {
         applied_unix_micros: unix_micros(document.applied),
         mode: mode_of(document.audit).into(),
         acks: Vec::new(),
-    }
-}
-
-pub(super) fn stored_document(stored: Stored) -> proto::PolicySpecDocument {
-    match stored {
-        Stored::Read(document) => spec_document(document),
-        Stored::Unread {
-            generation,
-            document,
-            format,
-            applied,
-        } => proto::PolicySpecDocument {
-            generation,
-            document,
-            format: format.as_str().to_owned(),
-            applied_unix_micros: unix_micros(applied),
-            ..proto::PolicySpecDocument::default()
-        },
     }
 }
 

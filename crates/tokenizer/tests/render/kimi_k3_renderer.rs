@@ -383,6 +383,26 @@ fn segment_encoding_matches_vendor_token_ids() {
             "case {name}: deferred encoding differs from the reference"
         );
 
+        let owned = tok
+            .apply_chat_template_with_encoding_owned(messages.clone(), params(), None)
+            .expect("owned render should succeed");
+        assert_eq!(owned.text, rendered.text, "case {name}: owned text differs");
+        assert_eq!(
+            owned.unbilled_prompt_tokens, rendered.unbilled_prompt_tokens,
+            "case {name}: owned unbilled differs"
+        );
+        let PromptEncoding::Deferred(owned_job) = owned.encoding else {
+            panic!("case {name}: owned K3 must defer its encode");
+        };
+        assert_eq!(
+            owned_job
+                .run()
+                .expect("owned deferred encode should succeed")
+                .token_ids(),
+            &expected[..],
+            "case {name}: owned deferred encoding differs from the reference"
+        );
+
         let flat_ids = tok.encode(&flat, false).expect("flat encode");
         assert_eq!(
             flat_ids.token_ids() != &expected[..],

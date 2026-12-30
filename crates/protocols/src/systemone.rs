@@ -665,7 +665,7 @@ impl Serialize for SystemOneUsage {
 #[cfg(feature = "axum")]
 pub(crate) mod fast_json {
     use super::{SystemOneContent as C, SystemOneNoulCriteria as Nc, *};
-    use crate::decisions::fast_json::{mark, Cursor, FastJson};
+    use crate::decisions::fast_json::{mark, scan_plain, Cursor, FastJson};
 
     #[cold]
     #[inline(never)]
@@ -681,7 +681,7 @@ pub(crate) mod fast_json {
     fn read_state(cur: &mut Cursor<'_>, seen: &mut u8, req: &mut SystemOneRequest) -> Option<()> {
         mark(seen, 2)?;
         match &mut req.state {
-            C::Text(slot) if cur.0.starts_with('"') => *slot = cur.str_owned()?,
+            C::Text(slot) if cur.0.starts_with('"') => *slot = cur.str_hot()?,
             _ => req.state = content_compound(cur, 126)?,
         }
         Some(())
@@ -691,6 +691,18 @@ pub(crate) mod fast_json {
 
     #[inline(always)]
     fn plain_noul(cur: &mut Cursor<'_>) -> Option<NoulParts> {
+        if let Some(r) = cur
+            .0
+            .strip_prefix(r#"{"type":"noul","#)
+            .and_then(|t| t.strip_prefix(r#""instructions":""#))
+        {
+            if let Some((inst, tail)) = scan_plain(r) {
+                if let Some(after) = tail.strip_prefix('}') {
+                    cur.0 = after;
+                    return Some((Some(Some(C::Text(inst.to_owned()))), None));
+                }
+            }
+        }
         let (mut seen, mut instructions, mut criteria) = (0u8, None, None);
         let mut more = cur.open(b'{', b'}')?;
         while more {
@@ -699,7 +711,7 @@ pub(crate) mod fast_json {
                 cur.0 = cur.0.strip_prefix(r#""noul""#)?;
             } else if cur.field(r#""instructions""#) {
                 instructions = Some(if cur.0.starts_with('"') {
-                    Some(C::Text(cur.seen_str(&mut seen, 2)?))
+                    Some(C::Text(cur.seen_str_hot(&mut seen, 2)?))
                 } else {
                     cur.opt(&mut seen, 2, |c| content_compound(c, 124))?
                 });
@@ -718,12 +730,18 @@ pub(crate) mod fast_json {
         use SystemOneQuestion::Noul;
         mark(seen, 4)?;
         let mut qm = cur.open(b'{', b'}')?;
-        if qm {
-            req.questions = IndexMap::with_capacity(3);
-        }
+        let mut bad_score = false;
         while qm {
             let (k, start) = (cur.key()?.into_owned(), cur.0);
             if let Some((instructions, criteria)) = plain_noul(cur) {
+                qm = cur.more(b'}')?;
+                if req.questions.is_empty() {
+                    req.questions = if qm {
+                        IndexMap::with_capacity(4)
+                    } else {
+                        IndexMap::with_capacity(1)
+                    };
+                }
                 req.questions.insert(
                     k,
                     Noul {
@@ -733,9 +751,19 @@ pub(crate) mod fast_json {
                     },
                 );
             } else {
-                req.questions.insert(k, cur.rtag::<QFields>(start)?);
+                if req.questions.is_empty() {
+                    req.questions = IndexMap::with_capacity(3);
+                }
+                let (idx, _) = req.questions.insert_full(k, cur.rtag::<QFields>(start)?);
+                bad_score |= matches!(
+                    req.questions.get_index(idx),
+                    Some((_, SystemOneQuestion::Score { criteria, .. })) if criteria.is_empty()
+                );
+                qm = cur.more(b'}')?;
             }
-            qm = cur.more(b'}')?;
+        }
+        if bad_score {
+            *seen |= 0x10;
         }
         Some(())
     }
@@ -764,9 +792,23 @@ pub(crate) mod fast_json {
         }
 
         #[inline(never)]
-        fn try_deserialize(text: &str, req: &mut Self) -> Option<()> {
+        fn try_deserialize(text: &str, req: &mut Self) -> Option<bool> {
             let (mut cur, mut seen) = (Cursor(text), 0u8);
             let mut more = cur.open(b'{', b'}')?.then_some(true)?;
+            if let Some(r) = cur.0.strip_prefix(r#""model":"#) {
+                cur.0 = r;
+                cur.ws();
+                req.model = cur.seen_str(&mut seen, 1)?;
+                more = cur.more(b'}')?;
+                if more {
+                    if let Some(r2) = cur.0.strip_prefix(r#""state":"#) {
+                        cur.0 = r2;
+                        cur.ws();
+                        read_state(&mut cur, &mut seen, req)?;
+                        more = cur.more(b'}')?;
+                    }
+                }
+            }
             while more {
                 if cur.field(r#""model""#) {
                     req.model = cur.seen_str(&mut seen, 1)?;
@@ -780,7 +822,10 @@ pub(crate) mod fast_json {
                 more = cur.more(b'}')?;
             }
             cur.ws();
-            (cur.0.is_empty() && (seen & 7) == 7).then_some(())
+            (cur.0.is_empty() && (seen & 7) == 7).then_some(())?;
+            let skip = (seen & 0x10) == 0 && !req.questions.is_empty();
+            debug_assert!(!skip || req.validate().is_ok());
+            Some(skip)
         }
     }
 }

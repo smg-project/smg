@@ -559,6 +559,361 @@ async fn a_shadowed_flash_alias_chain_does_not_allow_tool_reference_on_glm52() {
 }
 
 #[tokio::test]
+async fn a_glm54_card_alias_allows_tool_reference_after_model_rewrite() {
+    const CARD_GLM54: &str = "card-glm54/glm-5.4";
+    const PROD: &str = "card-glm54/prod";
+
+    let ctx = grpc_ctx(regular_routing_mode()).await;
+    let seen = Seen::default();
+    serve(&ctx, &seen, ModelCard::new(PROD).with_alias(CARD_GLM54)).await;
+    let router = GrpcRouter::new(&ctx, Mode::Regular).expect("regular router");
+
+    let tenant = TenantRequestMeta::new(TenantKey::new("test-tenant"));
+    let chat = tool_reference_chat(CARD_GLM54).await;
+    let response = router
+        .route_chat(None, &tenant, Arc::new(chat), CARD_GLM54)
+        .await;
+    assert_eq!(
+        (response.status(), prompt_sent(&seen).is_some()),
+        (StatusCode::OK, true)
+    );
+}
+
+#[tokio::test]
+async fn a_shadowed_glm54_static_alias_does_not_allow_tool_reference_on_glm52() {
+    const CARD_GLM52: &str = "shadowed-glm54/glm-5.2";
+    const PROD: &str = "shadowed-glm54/prod";
+    ProviderProfile::register_model_aliases([(PROD, "shadowed-glm54/glm-5.4")]);
+
+    let ctx = grpc_ctx(regular_routing_mode()).await;
+    let seen = Seen::default();
+    serve(&ctx, &seen, ModelCard::new(PROD).with_alias(CARD_GLM52)).await;
+    let router = GrpcRouter::new(&ctx, Mode::Regular).expect("regular router");
+
+    let tenant = TenantRequestMeta::new(TenantKey::new("test-tenant"));
+    let chat = tool_reference_chat(CARD_GLM52).await;
+    let response = router
+        .route_chat(None, &tenant, Arc::new(chat), CARD_GLM52)
+        .await;
+    assert_refused_before_dispatch(response, &seen, "unsupported_content_part").await;
+}
+
+#[tokio::test]
+async fn direct_and_aliased_glm54_responses_refuse_effort_none_and_map_tiers() {
+    const DIRECT: &str = "responses-glm54/glm-5.4";
+    const LOOP_MODEL: &str = "responses-glm54/glm_loop";
+    const ALIAS: &str = "responses-glm54/fast";
+    const CARD_GLM54: &str = "responses-glm54-card/glm-5.4";
+    const CARD_PROD: &str = "responses-glm54-card/prod";
+    const SHADOW_CARD: &str = "responses-glm54-shadow/glm-5.2";
+    const SHADOW_PROD: &str = "responses-glm54-shadow/prod";
+    ProviderProfile::register_model_aliases([
+        (CARD_PROD, "responses-glm54-card/MiniMax-M3"),
+        (SHADOW_PROD, "responses-glm54-shadow/glm-5.4"),
+    ]);
+
+    let ctx = grpc_ctx(regular_routing_mode()).await;
+    let seen = Seen::default();
+    serve(&ctx, &seen, ModelCard::new(DIRECT).with_alias(ALIAS)).await;
+    serve(&ctx, &seen, ModelCard::new(LOOP_MODEL)).await;
+    serve(
+        &ctx,
+        &seen,
+        ModelCard::new(CARD_PROD).with_alias(CARD_GLM54),
+    )
+    .await;
+    serve(
+        &ctx,
+        &seen,
+        ModelCard::new(SHADOW_PROD).with_alias(SHADOW_CARD),
+    )
+    .await;
+    let router = GrpcRouter::new(&ctx, Mode::Regular).expect("regular router");
+    let tenant = TenantRequestMeta::new(TenantKey::new("test-tenant"));
+
+    for model in [DIRECT, LOOP_MODEL, ALIAS, CARD_GLM54] {
+        for stream in [false, true] {
+            let body: ResponsesRequest = validated(json!({
+                "model": model,
+                "input": "hi",
+                "stream": stream,
+                "reasoning": {"effort": "none"},
+            }))
+            .await;
+            let response = router.route_responses(None, &tenant, body, model).await;
+            assert_refused_before_dispatch(response, &seen, "reasoning_effort_not_allowed").await;
+        }
+
+        let mut prompts = Vec::new();
+        for (effort, expected_id) in [("minimal", LOW_ID), ("medium", HIGH_ID), ("xhigh", MAX_ID)] {
+            let body: ResponsesRequest = validated(json!({
+                "model": model,
+                "input": "hi",
+                "reasoning": {"effort": effort},
+            }))
+            .await;
+            let response = router.route_responses(None, &tenant, body, model).await;
+            assert_eq!(response.status(), StatusCode::OK, "{model} {effort}");
+            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .expect("body");
+            let payload: serde_json::Value = serde_json::from_slice(&bytes).expect("json body");
+            assert_eq!(payload["reasoning"]["effort"], effort, "{model} {effort}");
+            prompts.push((
+                prompt_sent(&seen).expect("the response reached the engine"),
+                vec![EFFORT_ID, expected_id],
+            ));
+        }
+        for (actual, expected) in prompts {
+            assert_eq!(actual, expected, "{model}");
+        }
+    }
+
+    let body: ResponsesRequest = validated(json!({
+        "model": SHADOW_CARD,
+        "input": "hi",
+        "reasoning": {"effort": "none"},
+    }))
+    .await;
+    let response = router
+        .route_responses(None, &tenant, body, SHADOW_CARD)
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(prompt_sent(&seen).is_some());
+}
+
+#[tokio::test]
+async fn direct_and_aliased_glm53_responses_refuse_effort_none() {
+    const DIRECT: &str = "responses-glm53/glm-5.3";
+    const FLASH: &str = "responses-glm53/glm-5.3-flash";
+    const ALIAS: &str = "responses-glm53/fast";
+    const OLDER: &str = "responses-glm53/glm-5.2";
+
+    let ctx = grpc_ctx(regular_routing_mode()).await;
+    let seen = Seen::default();
+    serve(&ctx, &seen, ModelCard::new(DIRECT).with_alias(ALIAS)).await;
+    serve(&ctx, &seen, ModelCard::new(FLASH)).await;
+    serve(&ctx, &seen, ModelCard::new(OLDER)).await;
+    let router = GrpcRouter::new(&ctx, Mode::Regular).expect("regular router");
+    let tenant = TenantRequestMeta::new(TenantKey::new("test-tenant"));
+
+    for (model, stream) in [
+        (DIRECT, false),
+        (DIRECT, true),
+        (FLASH, false),
+        (ALIAS, false),
+        (OLDER, false),
+    ] {
+        let body: ResponsesRequest = validated(json!({
+            "model": model,
+            "input": "hi",
+            "stream": stream,
+            "reasoning": {"effort": "none"},
+        }))
+        .await;
+        let response = router.route_responses(None, &tenant, body, model).await;
+        if model == OLDER {
+            assert_eq!(response.status(), StatusCode::OK);
+            assert!(prompt_sent(&seen).is_some());
+        } else {
+            assert_refused_before_dispatch(response, &seen, "reasoning_effort_not_allowed").await;
+        }
+    }
+}
+
+fn messages_body<T: serde::de::DeserializeOwned>(model: &str, effort: &str) -> T {
+    serde_json::from_value(json!({
+        "model": model,
+        "max_tokens": 16,
+        "messages": [{"role": "user", "content": "hi"}],
+        "output_config": {"effort": effort},
+    }))
+    .expect("a Messages request")
+}
+
+#[tokio::test]
+async fn glm53_messages_map_efforts_and_refuse_none_as_responses_do() {
+    const DIRECT: &str = "messages-glm53/glm-5.3";
+    const ALIAS: &str = "messages-glm53/fast";
+    const CARD_GLM54: &str = "messages-glm53/glm-5.4";
+    const PROD: &str = "messages-glm53/prod";
+    const OLDER: &str = "messages-glm53/glm-5.2";
+
+    let ctx = grpc_ctx(regular_routing_mode()).await;
+    let seen = Seen::default();
+    serve(&ctx, &seen, ModelCard::new(DIRECT).with_alias(ALIAS)).await;
+    serve(&ctx, &seen, ModelCard::new(PROD).with_alias(CARD_GLM54)).await;
+    serve(&ctx, &seen, ModelCard::new(OLDER)).await;
+    let router = GrpcRouter::new(&ctx, Mode::Regular).expect("regular router");
+    let tenant = TenantRequestMeta::new(TenantKey::new("test-tenant"));
+
+    for model in [DIRECT, ALIAS, CARD_GLM54] {
+        for (effort, level) in [("minimal", LOW_ID), ("medium", HIGH_ID), ("xhigh", MAX_ID)] {
+            let body = Arc::new(messages_body(model, effort));
+            let response = router.route_messages(None, &tenant, body, model).await;
+            assert_eq!(response.status(), StatusCode::OK, "{model} {effort}");
+            assert_eq!(
+                prompt_sent(&seen).expect("the message reached the engine"),
+                [EFFORT_ID, level],
+                "{model} {effort}"
+            );
+        }
+        let body = Arc::new(messages_body(model, "none"));
+        let response = router.route_messages(None, &tenant, body, model).await;
+        assert_refused_before_dispatch(response, &seen, "reasoning_effort_not_allowed").await;
+        let response = router
+            .route_messages_count_tokens(None, &tenant, messages_body(model, "none"), model)
+            .await;
+        assert_refused_before_dispatch(response, &seen, "reasoning_effort_not_allowed").await;
+    }
+
+    let body = Arc::new(messages_body(OLDER, "minimal"));
+    let response = router.route_messages(None, &tenant, body, OLDER).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(prompt_sent(&seen), Some(vec![EFFORT_ID, MINIMAL_ID]));
+}
+
+#[tokio::test]
+async fn a_refused_messages_effort_does_not_hide_a_missing_decode_worker() {
+    const MODEL: &str = "messages-partial/glm-5.3";
+    const UNSERVED: &str = "messages-unserved/glm-5.3";
+    assert!(ProviderProfile::for_resolved_model(UNSERVED, None)
+        .validate_messages_effort(UNSERVED, None, "none")
+        .is_err());
+    let ctx = grpc_ctx(pd_routing_mode()).await;
+    let seen = Seen::default();
+    serve_role(&ctx, &seen, ModelCard::new(MODEL), WorkerType::Prefill).await;
+    let router = GrpcRouter::new(&ctx, Mode::PrefillDecode).expect("router");
+    let tenant = TenantRequestMeta::new(TenantKey::new("test-tenant"));
+
+    let response = router
+        .route_messages(None, &tenant, Arc::new(messages_body(MODEL, "none")), MODEL)
+        .await;
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(response.headers().contains_key(RETRY_AFTER));
+
+    let response = router
+        .route_messages(
+            None,
+            &tenant,
+            Arc::new(messages_body(UNSERVED, "none")),
+            UNSERVED,
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+
+    let mut zero_ok: CreateMessageRequest = messages_body(MODEL, "minimal");
+    zero_ok.max_tokens = 0;
+    assert_eq!(
+        router
+            .route_messages(None, &tenant, Arc::new(zero_ok), MODEL)
+            .await
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        router
+            .route_messages_count_tokens(None, &tenant, messages_body(MODEL, "minimal"), MODEL)
+            .await
+            .status(),
+        StatusCode::OK
+    );
+
+    let mut zero_bad: CreateMessageRequest = messages_body(MODEL, "none");
+    zero_bad.max_tokens = 0;
+    let response = router
+        .route_messages(None, &tenant, Arc::new(zero_bad), MODEL)
+        .await;
+    assert_refused_before_dispatch(response, &seen, "reasoning_effort_not_allowed").await;
+
+    let response = router
+        .route_messages_count_tokens(None, &tenant, messages_body(MODEL, "none"), MODEL)
+        .await;
+    assert_refused_before_dispatch(response, &seen, "reasoning_effort_not_allowed").await;
+
+    let mut zero_unserved: CreateMessageRequest = messages_body(UNSERVED, "none");
+    zero_unserved.max_tokens = 0;
+    assert_eq!(
+        router
+            .route_messages(None, &tenant, Arc::new(zero_unserved), UNSERVED)
+            .await
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        router
+            .route_messages_count_tokens(None, &tenant, messages_body(UNSERVED, "none"), UNSERVED)
+            .await
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+}
+
+#[tokio::test]
+async fn epd_messages_effort_refusal_needs_an_encoder_only_when_media_is_encoded() {
+    use llm_tokenizer::traits::{MediaHandling, RendererCapabilities, Tokenizer};
+    const MODEL: &str = "messages-epd/glm-5.3";
+    for (handling, prepared, encode) in [
+        (MediaHandling::TemplateText, false, false),
+        (MediaHandling::TextOnly, false, false),
+        (MediaHandling::Preprocess, false, true),
+        (MediaHandling::TemplateText, true, true),
+    ] {
+        let config = grpc_config(epd_routing_mode())
+            .startup_worker_runtime_type(prepared.then_some(RuntimeType::Sglang))
+            .build_unchecked();
+        let ctx = grpc_ctx_from(&config, mcp_orchestrator().await);
+        assert_eq!(ctx.router_config.is_sglang_epd(), prepared);
+        let tokenizer: Arc<dyn Tokenizer> = Arc::new(
+            llm_tokenizer::MockTokenizer::new().with_renderer_capabilities(RendererCapabilities {
+                media_handling: handling,
+                ..Default::default()
+            }),
+        );
+        ctx.tokenizer_registry
+            .load(MODEL, MODEL, "mock", || async move { Ok(tokenizer) })
+            .await
+            .expect("tokenizer");
+        for (url, role) in [
+            ("grpc://127.0.0.1:9311", WorkerType::Prefill),
+            ("grpc://127.0.0.1:9312", WorkerType::Decode),
+        ] {
+            register_worker(&ctx, url, role, ModelCard::new(MODEL));
+        }
+        let router = GrpcRouter::new(&ctx, Mode::EncodePrefillDecode).expect("router");
+        let tenant = TenantRequestMeta::new(TenantKey::new("test-tenant"));
+        let image: CreateMessageRequest = serde_json::from_value(json!({
+            "model": MODEL,
+            "max_tokens": 16,
+            "messages": [{"role": "user", "content": [{
+                "type": "image",
+                "source": {"type": "url", "url": "https://example.com/image.png"}
+            }]}],
+            "output_config": {"effort": "none"},
+        }))
+        .expect("image Messages request");
+        let response = router
+            .route_messages(None, &tenant, Arc::new(image), MODEL)
+            .await;
+        if encode {
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert!(response.headers().contains_key(RETRY_AFTER));
+            assert!(placement::refusal_reason(&response)
+                .expect("missing role")
+                .contains("encode"));
+            let text = Arc::new(messages_body(MODEL, "none"));
+            assert_chat_error(
+                router.route_messages(None, &tenant, text, MODEL).await,
+                "reasoning_effort_not_allowed",
+            )
+            .await;
+        } else {
+            assert_chat_error(response, "reasoning_effort_not_allowed").await;
+        }
+    }
+}
+
+#[tokio::test]
 async fn an_active_glm53_alias_over_a_shadowed_minimax_alias_maps_minimal_effort_to_low() {
     const FAST: &str = "active-glm53-chain/fast";
     const PROD: &str = "active-glm53-chain/prod";
@@ -790,12 +1145,17 @@ async fn chat_under_alias(
         .await
 }
 
-async fn assert_refused_before_dispatch(response: Response, seen: &Seen, code: &str) {
-    assert_chat_error(response, code).await;
+async fn assert_refused_before_dispatch(
+    response: Response,
+    seen: &Seen,
+    code: &str,
+) -> serde_json::Value {
+    let payload = assert_chat_error(response, code).await;
     assert!(prompt_sent(seen).is_none(), "{code} must precede dispatch");
+    payload
 }
 
-async fn assert_chat_error(response: Response, code: &str) {
+async fn assert_chat_error(response: Response, code: &str) -> serde_json::Value {
     let status = response.status();
     let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
         .await
@@ -806,6 +1166,7 @@ async fn assert_chat_error(response: Response, code: &str) {
         (StatusCode::BAD_REQUEST, Some(code)),
         "{payload}"
     );
+    payload
 }
 
 #[tokio::test]
@@ -1498,6 +1859,116 @@ async fn a_changed_profile_keeps_the_missing_decode_refusal_during_content_valid
 }
 
 #[tokio::test]
+async fn a_shadowed_glm54_tool_reference_refusal_keeps_the_missing_decode_503() {
+    use crate::middleware::ReportedRefusal;
+
+    const CARD_GLM52: &str = "partial-shadow-glm54/glm-5.2";
+    const PROD: &str = "partial-shadow-glm54/prod";
+    ProviderProfile::register_model_aliases([(PROD, "partial-shadow-glm54/glm-5.4")]);
+    assert_eq!(ProviderProfile::for_model(PROD), ProviderProfile::Zai);
+    assert_eq!(
+        ProviderProfile::for_resolved_model(CARD_GLM52, Some(PROD)),
+        ProviderProfile::Zai
+    );
+
+    let ctx = grpc_ctx(pd_routing_mode()).await;
+    let seen = Seen::default();
+    serve_role(
+        &ctx,
+        &seen,
+        ModelCard::new(PROD).with_alias(CARD_GLM52),
+        WorkerType::Prefill,
+    )
+    .await;
+    let router = GrpcRouter::new(&ctx, Mode::PrefillDecode).expect("router");
+    let tenant = TenantRequestMeta::new(TenantKey::new("test-tenant"));
+
+    let mut undeclared = tool_reference_chat(CARD_GLM52).await;
+    undeclared.tools = None;
+    let response = router
+        .route_chat(None, &tenant, Arc::new(undeclared), CARD_GLM52)
+        .await;
+    assert!(!response.headers().contains_key(RETRY_AFTER));
+    assert_refused_before_dispatch(response, &seen, "unsupported_content_part").await;
+
+    let chat = tool_reference_chat(CARD_GLM52).await;
+    let response = router
+        .route_chat(None, &tenant, Arc::new(chat), CARD_GLM52)
+        .await;
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        error::extract_error_code_from_response(&response),
+        "no_available_workers"
+    );
+    assert!(response.headers().contains_key(RETRY_AFTER));
+    assert!(response.extensions().get::<ReportedRefusal>().is_some());
+    assert!(prompt_sent(&seen).is_none());
+
+    register_worker(
+        &ctx,
+        "grpc://127.0.0.1:9196",
+        WorkerType::Decode,
+        ModelCard::new(PROD).with_alias(CARD_GLM52),
+    );
+    let chat = tool_reference_chat(CARD_GLM52).await;
+    let response = router
+        .route_chat(None, &tenant, Arc::new(chat), CARD_GLM52)
+        .await;
+    assert_refused_before_dispatch(response, &seen, "unsupported_content_part").await;
+}
+
+#[tokio::test]
+async fn an_aliased_glm54_responses_effort_refusal_keeps_the_missing_decode_503() {
+    use crate::middleware::ReportedRefusal;
+
+    const FAST: &str = "partial-glm54-responses/fast";
+    const LIVE: &str = "partial-glm54-responses/glm-5.4";
+
+    let ctx = grpc_ctx(pd_routing_mode()).await;
+    let seen = Seen::default();
+    serve_role(
+        &ctx,
+        &seen,
+        ModelCard::new(LIVE).with_alias(FAST),
+        WorkerType::Prefill,
+    )
+    .await;
+    let router = GrpcRouter::new(&ctx, Mode::PrefillDecode).expect("router");
+    let tenant = TenantRequestMeta::new(TenantKey::new("test-tenant"));
+
+    let body: ResponsesRequest = validated(json!({
+        "model": FAST,
+        "input": "hi",
+        "reasoning": {"effort": "none"},
+    }))
+    .await;
+    let response = router.route_responses(None, &tenant, body, FAST).await;
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        error::extract_error_code_from_response(&response),
+        "no_available_workers"
+    );
+    assert!(response.headers().contains_key(RETRY_AFTER));
+    assert!(response.extensions().get::<ReportedRefusal>().is_some());
+    assert!(prompt_sent(&seen).is_none());
+
+    register_worker(
+        &ctx,
+        "grpc://127.0.0.1:9195",
+        WorkerType::Decode,
+        ModelCard::new(LIVE).with_alias(FAST),
+    );
+    let body: ResponsesRequest = validated(json!({
+        "model": FAST,
+        "input": "hi",
+        "reasoning": {"effort": "none"},
+    }))
+    .await;
+    let response = router.route_responses(None, &tenant, body, FAST).await;
+    assert_refused_before_dispatch(response, &seen, "reasoning_effort_not_allowed").await;
+}
+
+#[tokio::test]
 async fn media_plan_refusals_check_whether_the_canonical_tools_would_have_worked() {
     use crate::routers::grpc::testing::tools_message_tokenizer;
 
@@ -1895,11 +2366,27 @@ async fn non_flash_glm_restores_sampling_and_rejects_flash_only_values() {
             json!({"do_sample":false, "temperature":-0.5}),
             "decimal_below_min_value",
         ),
-        (json!({"do_sample":false, "top_k":0}), "invalid_value"),
     ] {
         assert_refused_before_dispatch(chat_under_alias(&router, ALIAS, fields).await, &seen, code)
             .await;
     }
+    let payload = assert_refused_before_dispatch(
+        chat_under_alias(&router, ALIAS, json!({"do_sample":false, "top_k":0})).await,
+        &seen,
+        "invalid_value",
+    )
+    .await;
+    assert_eq!(
+        (
+            payload["error"]["param"].as_str(),
+            payload["error"]["message"].as_str(),
+        ),
+        (
+            Some("top_k"),
+            Some("Invalid 'top_k': top_k must be -1 (disabled) or at least 1."),
+        ),
+        "{payload}"
+    );
     let response = chat_under_alias(
         &router,
         ALIAS,
@@ -2282,12 +2769,14 @@ async fn valid_chat_and_responses_leave_the_empty_pool_decision_to_grand_central
     use smg_worker::inference_pool::InferencePoolKey;
 
     use crate::routers::{
-        common::placement::hold::engine_under, inference_pool::InferencePoolScope,
+        common::placement::{hold::engine_under, tests::engine_registry},
+        inference_pool::InferencePoolScope,
     };
 
     const MODEL: &str = "scoped-decision/direct";
     const FAST: &str = "scoped-decision/fast";
-    let ctx = grpc_ctx(regular_routing_mode()).await;
+    let config = grpc_config(regular_routing_mode()).build_unchecked();
+    let ctx = grpc_ctx_placed_by(|_| engine_registry(), &config, mcp_orchestrator().await);
     let seen = Seen::default();
     serve(&ctx, &seen, ModelCard::new(MODEL).with_alias(FAST)).await;
     let policy = PolicySpec::preset("round_robin").expect("policy");

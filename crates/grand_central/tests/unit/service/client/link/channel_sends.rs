@@ -13,6 +13,8 @@ use parking_lot::Mutex;
 use tokio::runtime::Builder;
 
 use super::*;
+#[cfg(feature = "controller")]
+use crate::tests::shutdown;
 use crate::{
     service::proto::{Dispatched, LeaseKind, Pair, Pick},
     tracking::lease::LeaseId,
@@ -1421,9 +1423,7 @@ async fn raced_decode_of_ended_prefill_redial_with_ticket_frees_controller_pair(
     let gateway = GatewayId(fingerprint(GATEWAY.as_bytes()));
 
     let (stop, stopped) = oneshot::channel::<()>();
-    let serve = controller.serve(async {
-        let _ = stopped.await;
-    });
+    let serve = controller.serve(shutdown::requested(stopped));
 
     let probe = async {
         assert_eq!(
@@ -1800,9 +1800,7 @@ bindings:
     let addresses = controller.addresses();
     let mut readiness = controller.readiness();
     let (stop, stopped) = oneshot::channel::<()>();
-    let serve = controller.serve(async {
-        let _ = stopped.await;
-    });
+    let serve = controller.serve(shutdown::requested(stopped));
 
     let probe = async {
         assert_eq!(
@@ -2738,7 +2736,6 @@ admissions:
         - limit: 1
           metrics: [{{ name: sent.requests }}]
     scheduler:
-      mode: enforce
       retry_after_s: {{ min: 1, max: 2 }}
       queues: [{{ priority: 0, size: 4, timeout_ms: 60000 }}]
 bindings:
@@ -2776,9 +2773,7 @@ bindings:
     let mut readiness = controller.readiness();
     let gateway = GatewayId(fingerprint(GATEWAY.as_bytes()));
     let (stop, stopped) = oneshot::channel::<()>();
-    let serve = controller.serve(async {
-        let _ = stopped.await;
-    });
+    let serve = controller.serve(shutdown::requested(stopped));
 
     let probe = async {
         assert_eq!(
@@ -4552,9 +4547,7 @@ async fn session_cancelled_provisional_decode_after_ended_prefill_frees_controll
     let gateway = GatewayId(fingerprint(GATEWAY.as_bytes()));
 
     let (stop, stopped) = oneshot::channel::<()>();
-    let serve = controller.serve(async {
-        let _ = stopped.await;
-    });
+    let serve = controller.serve(shutdown::requested(stopped));
 
     let probe = async {
         assert_eq!(

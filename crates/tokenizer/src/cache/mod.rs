@@ -357,13 +357,6 @@ impl Decoder for CachedTokenizer {
         self.inner.uses_byte_fallback()
     }
 
-    fn decode_window_owners(
-        &self,
-        query: &crate::traits::WindowOwnersQuery<'_>,
-    ) -> Option<crate::traits::WindowOwners> {
-        self.inner.decode_window_owners(query)
-    }
-
     fn token_bytes(&self, token_id: TokenIdType) -> Option<Vec<u8>> {
         self.inner.token_bytes(token_id)
     }
@@ -561,6 +554,10 @@ impl Tokenizer for CachedTokenizer {
             .chat_template_content_format_for_request(has_tools)
     }
 
+    fn one_call_a_message(&self, tools: Option<usize>) -> bool {
+        self.inner.one_call_a_message(tools)
+    }
+
     fn rendered_message_order(&self, roles: &[&str], tools: Option<usize>) -> Option<Vec<usize>> {
         self.inner.rendered_message_order(roles, tools)
     }
@@ -599,6 +596,10 @@ impl Tokenizer for CachedTokenizer {
 
     fn messages_thinking_overrides_effort(&self) -> bool {
         self.inner.messages_thinking_overrides_effort()
+    }
+
+    fn keeps_empty_tool_calls(&self) -> bool {
+        self.inner.keeps_empty_tool_calls()
     }
 
     fn native_thinking_mode(

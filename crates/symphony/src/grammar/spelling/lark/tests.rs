@@ -295,6 +295,7 @@ fn on_every_table_an_owed_calls_optional_close_is_spelled_as_the_text_that_may_h
 fn a_triggered_call_names_the_tokens_its_free_text_may_hold_and_the_trigger_token() {
     let grammar = Grammar::TriggeredTags {
         triggers: vec!["<tool_call>".to_string()],
+        excludes: Vec::new(),
         tags: vec![tag(
             "<tool_call>\n",
             Grammar::Sequence(vec![
@@ -385,6 +386,7 @@ fn separated_calls_carry_pieces_bounds_choices_repeats_tokens_and_regexes() {
 fn a_trigger_spelled_across_tokens_constrains_the_text_around_each_piece() {
     let grammar = Grammar::TriggeredTags {
         triggers: vec!["<|open|>tools<|sep|>".to_string()],
+        excludes: Vec::new(),
         tags: vec![tag(
             "<|open|>tools<|sep|>",
             Grammar::Sequence(vec![
@@ -405,6 +407,27 @@ fn a_trigger_spelled_across_tokens_constrains_the_text_around_each_piece() {
         .to_lark(&vocabulary)
         .expect("a composite trigger is spelled");
     assert_eq!(lark.text, COMPOSITE_TRIGGER);
+}
+
+#[test]
+fn no_text_around_triggered_tags_holds_what_they_exclude() {
+    for stop_after_first in [false, true] {
+        let grammar = Grammar::TriggeredTags {
+            triggers: vec!["<t>".to_string()],
+            excludes: vec!["<x>".to_string()],
+            tags: vec![tag("<t>", text("a"), ends("</t>"))],
+            at_least_one: false,
+            stop_after_first,
+        };
+        let lark = grammar.to_lark(&AddedTokens::default()).expect("spelled");
+        let texts: Vec<_> = lark
+            .text
+            .lines()
+            .filter(|l| l.contains("(?s:.*)"))
+            .collect();
+        assert!(!texts.is_empty(), "{}", lark.text);
+        assert!(texts.iter().all(|l| l.contains("<x>")), "{}", lark.text);
+    }
 }
 
 #[test]
@@ -547,6 +570,7 @@ fn the_note_on_a_schema_s_excluded_words_is_given_once() {
     };
     let grammar = Grammar::TriggeredTags {
         triggers: vec!["<t>".to_string()],
+        excludes: Vec::new(),
         tags: vec![
             call(json!({"type": "object"})),
             call(json!({"type": "string"})),
