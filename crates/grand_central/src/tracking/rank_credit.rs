@@ -609,8 +609,9 @@ impl RankCredit {
     }
 
     /// [`Self::counts_through`] `rel`, how many of its tokens an estimate of `cap` tokens that
-    /// arrived at `hi` holds too, and where it can hold any, the sends of no stated size: one state
-    /// of the row, read under every lane's lock.
+    /// arrived at `hi` holds too, and where it can hold any, the sends of no stated size. Where no
+    /// held send is as old as `hi`, the counts are read with no lock and the rest is 0; else the
+    /// three are one state of the row, read under every lane's lock.
     #[cold]
     #[inline(never)]
     pub(crate) fn counts_reconciling_single(
