@@ -145,6 +145,8 @@ fn a_capped_four_slot_child_table_compacts_its_tombstone_and_accepts_the_fourth_
         (index.stats().child_entries, index.stats().child_tombstones),
         (3, 1)
     );
+    let parent_run = index.head_entry(parent.0).expect("parent").0;
+    let version_before = index.slab.run(parent_run).version.load(Ordering::Relaxed);
     index
         .apply_stored(w, &blocks_of(&chains[5]), None, &mut map)
         .expect("compaction frees the fourth slot on first call");
@@ -156,6 +158,10 @@ fn a_capped_four_slot_child_table_compacts_its_tombstone_and_accepts_the_fourth_
             stats.cap_refusals
         ),
         (4, 0, 0)
+    );
+    assert_eq!(
+        index.slab.run(parent_run).version.load(Ordering::Relaxed),
+        version_before + 2
     );
     assert!(matches!(
         index.apply_stored(w, &blocks_of(&chains[6]), None, &mut map),
@@ -173,6 +179,7 @@ fn a_capped_four_slot_child_table_compacts_its_tombstone_and_accepts_the_fourth_
     for idx in [0, 2, 3, 4, 5] {
         assert_eq!(scores(&index, &chains[idx]), vec![(w, 2)]);
     }
+    assert_eq!(scores(&index, &chains[1]), vec![(w, 1)]);
     assert_eq!(scores(&index, &chains[6]), vec![(w, 1)]);
 }
 
