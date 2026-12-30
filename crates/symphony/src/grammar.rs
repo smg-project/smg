@@ -606,7 +606,8 @@ impl Count<'_> {
 
     fn triggered(&self, triggers: Vec<String>, tags: Vec<Tag>) -> Grammar {
         // Free text after a required call is read as content beside it, so several required
-        // calls take none; only a table that says what its template writes between calls.
+        // calls take none: a table that says what its template writes between calls here, and
+        // one whose calls all go in one block in `one_block`, which ends the tag after it.
         if let (true, false, Some(between)) = (self.at_least_one, self.one, self.between) {
             let calls = if between.is_empty() {
                 self.separated(tags)

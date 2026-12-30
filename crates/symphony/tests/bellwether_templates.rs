@@ -1751,6 +1751,7 @@ fn a_required_tag_of_a_one_block_table_ends_after_one_block_and_auto_stays_open(
         let with_words = format!("{one}Done.");
         let two_blocks = format!("{one}{one}");
         let spaced_blocks = format!("{one}\n{one}");
+        let prose = "Done.".to_string();
 
         let required = format
             .grammar_for(
@@ -1767,6 +1768,7 @@ fn a_required_tag_of_a_one_block_table_ends_after_one_block_and_auto_stays_open(
             (&with_words, false, "required: words after the block"),
             (&two_blocks, false, "required: two blocks back to back"),
             (&spaced_blocks, false, "required: two blocks with a newline"),
+            (&prose, false, "required: words and no call"),
         ] {
             if accepts(&required, text) != taken {
                 let read = if taken { "refused" } else { "taken" };
@@ -1780,6 +1782,7 @@ fn a_required_tag_of_a_one_block_table_ends_after_one_block_and_auto_stays_open(
         for (text, taken, what) in [
             (&with_words, true, "auto: words after the block"),
             (&two_blocks, true, "auto: two blocks"),
+            (&prose, true, "auto: words and no call"),
         ] {
             if accepts(&auto, text) != taken {
                 let read = if taken { "refused" } else { "taken" };
@@ -1800,6 +1803,7 @@ fn a_required_tag_of_a_one_block_table_ends_after_one_block_and_auto_stays_open(
             (&one, true, "auto one_call: one call"),
             (&two_inside, false, "auto one_call: two calls"),
             (&with_words, false, "auto one_call: words after the block"),
+            (&prose, true, "auto one_call: words and no call"),
         ] {
             if accepts(&auto_one, text) != taken {
                 let read = if taken { "refused" } else { "taken" };
