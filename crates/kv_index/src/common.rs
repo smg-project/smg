@@ -519,6 +519,38 @@ impl NodeTenants {
         }
     }
 
+    /// Like [`Self::tenants_of_hit`], writing holder keys into a stack buffer with no heap
+    /// allocation or `Arc` clones. Returns the number of keys written (`0` when unowned).
+    #[cold]
+    #[inline(never)]
+    pub(super) fn capture_hit_keys(
+        &self,
+        named: &mut TenantKey,
+        out: &mut [Option<TenantKey>; MATCHED_TENANTS_CAP],
+    ) -> usize {
+        match &*self.entries.read() {
+            TenantEntries::Inline(None) => 0,
+            TenantEntries::Inline(Some(entry)) => {
+                *named = entry.key.clone();
+                out[0] = Some(entry.key.clone());
+                1
+            }
+            TenantEntries::Many(map) => {
+                let mut len = 0;
+                for key in map.keys().take(MATCHED_TENANTS_CAP) {
+                    out[len] = Some(key.clone());
+                    len += 1;
+                }
+                if !map.contains_key(named) {
+                    if let Some(first) = out[0].as_ref() {
+                        named.clone_from(first);
+                    }
+                }
+                len
+            }
+        }
+    }
+
     pub(super) fn first_key(&self) -> Option<TenantKey> {
         self.entries.read().first().map(|(key, _)| key.clone())
     }
