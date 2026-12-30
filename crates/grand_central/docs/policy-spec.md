@@ -2740,7 +2740,7 @@ With `--api-key`, a worker that the gateway's flags or its discovery name is reg
 So a worker of the `shadow` gets it with each copy.
 To keep it from such a worker, register the worker by `POST /workers` with a key of its own.
 
-A worker is a shadow worker when it registers with the label `smg.ai/shadow`, whose value names its set:
+A worker is a shadow worker when it registers with the label `smg.ai/shadow`, whose value names its set and is not empty:
 
 ```json
 { "url": "http://10.0.0.7:8000", "labels": { "smg.ai/shadow": "new-version" } }
@@ -2751,7 +2751,10 @@ A worker is a shadow worker when it registers with the label `smg.ai/shadow`, wh
 
 - Give the label by `POST /workers`, once every gateway of a mesh knows it.
   To an older gateway any worker is a live one.
-  Discovery does not read the label from a pod, and leaves a shadow worker at an address that it finds.
+
+- **Keep the pod of a shadow worker out of the discovery's selector.**
+  Discovery does not read the label from a pod.
+  It leaves a registered shadow worker alone, but once that worker is removed, by hand or as unhealthy, the next pass adds its pod as a live one.
 
 - To make it a live worker, `PUT` it without the label, or remove it and register it again.
   A `PATCH` cannot take a label out.

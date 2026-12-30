@@ -330,15 +330,6 @@ pub(super) async fn reconcile(
         }
     }
 
-    // An addition would replace a shadow worker by one without its label, which serves clients.
-    let mut shadows = host.workers();
-    shadows.retain(|(_, worker)| shadow_set(worker.as_ref()).is_some());
-    let shadows = shadows.iter().map(|(_, worker)| endpoint_key(worker.url()));
-    let shadows: HashSet<_> = shadows.flatten().collect();
-    actions
-        .add
-        .retain(|worker| !shadows.contains(&worker.endpoint.key()));
-
     let desired_count = desired.workers.len();
     if actions.add.is_empty() && actions.remove.is_empty() {
         series::set_workers_discovered(kind.metric_label(), desired_count);
@@ -369,9 +360,15 @@ pub(super) async fn reconcile(
         .filter(|worker| worker.drain == Drain::Reclaimable)
         .map(|worker| worker.endpoint.key())
         .collect();
+    // An addition would replace a shadow worker by one without its label, which serves clients.
+    let mut shadows = host.workers();
+    shadows.retain(|(_, worker)| shadow_set(worker.as_ref()).is_some());
+    let shadows = shadows.iter().map(|(_, worker)| endpoint_key(worker.url()));
+    let shadows: HashSet<_> = shadows.flatten().collect();
     let additions: Vec<&DiscoveredWorker> = actions
         .add
         .iter()
+        .filter(|worker| !shadows.contains(&worker.endpoint.key()))
         .filter(|worker| {
             draining.contains(&worker.endpoint.key()) || !in_flight(&worker.endpoint.render())
         })
