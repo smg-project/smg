@@ -95,7 +95,9 @@ use crate::{
         available_cpus, bind_socket_addr, dp_aware_deprecation_warning,
         dp_minimum_tokens_scheduler_scope_warning, redacted,
         runtime_worker_threads_oversubscription, unused_credentials_warnings,
-        validate_mesh_listener_port, validation::ConfigValidator, ConfigError, RouterConfig,
+        validate_mesh_listener_port,
+        validation::{tokenizer_source_on_workers_alone, ConfigValidator},
+        ConfigError, RouterConfig,
     },
     endpoints::{
         conversations, messages::MessagesHeaders, models, parse, responses as response_handlers,
@@ -1188,6 +1190,8 @@ pub struct ServerConfig {
     pub shutdown_settle_secs: Option<u64>,
     pub control_plane_auth: Option<smg_auth::ControlPlaneAuthConfig>,
     pub mesh_server_config: Option<MeshServerConfig>,
+    /// The mesh's join peers given as `host:port`, beside `init_peers` of `mesh_server_config`.
+    pub mesh_peer_names: Vec<String>,
     /// `None` means the default (0.0.0.0, auto-detect candidate IP).
     pub webrtc_bind_addr: Option<std::net::IpAddr>,
     /// host:port; defaults to `stun.l.google.com:19302`; `"none"` disables.
@@ -1225,6 +1229,7 @@ impl ServerConfig {
             shutdown_settle_secs: None,
             control_plane_auth: None,
             mesh_server_config: None,
+            mesh_peer_names: Vec::new(),
             webrtc_bind_addr: None,
             webrtc_stun_server: None,
             secret_sources: Default::default(),
@@ -2118,6 +2123,10 @@ async fn start_workflow_engines(
 
     if config.router_config.disable_tokenizer_autoload {
         info!("Tokenizer autoload disabled via config; skipping startup tokenizer load");
+    } else if let Some(source) = tokenizer_source_on_workers_alone(&config.router_config) {
+        info!(
+            "Startup tokenizer {source} is not on this host; gRPC workers' registrations load it"
+        );
     } else if let Some(tokenizer_source) = config
         .router_config
         .tokenizer_path
@@ -2760,7 +2769,9 @@ async fn startup_with_inner(
     // for an unregistered prefix would merge with the wrong last-writer-wins semantics.
     let (mesh_server, mesh_handler) = match &config.mesh_server_config {
         Some(mesh_server_config) => {
-            let (server, handler) = MeshServerBuilder::from(mesh_server_config).build();
+            let (server, handler) = MeshServerBuilder::from(mesh_server_config)
+                .with_init_peer_names(config.mesh_peer_names.clone())
+                .build();
             (Some(server), Some(Arc::new(handler)))
         }
         None => (None, None),
@@ -4277,6 +4288,39 @@ mod tests {
         .await
         .expect("the tokenizer of the import that left is still loaded");
         assert!(!context.tokenizer_registry.contains("registered-here"));
+    }
+
+    /// The configuration check accepts a local path that only the workers' hosts have. A load of
+    /// it here could only fail, and log that failure at each start.
+    #[tokio::test]
+    async fn a_startup_tokenizer_path_only_the_workers_have_is_not_loaded_here() {
+        use crate::workflow::tokenizer_registration::test_support::tokenizer_dir;
+
+        let present = tokenizer_dir();
+        let missing = present.path().join("on-the-workers");
+        for (source, is_here) in [(missing.as_path(), false), (present.path(), true)] {
+            let source = source.to_str().unwrap();
+            let config = ServerConfig::minimal(RouterConfig {
+                model_path: Some(source.to_owned()),
+                enable_igw: true,
+                ..RouterConfig::default()
+            });
+            ConfigValidator::validate(&config.router_config).unwrap();
+            let context = AppContext::from_config(config.router_config.clone(), 10, None, None);
+            let context = Arc::new(context.await.unwrap());
+            start_workflow_engines(&context, &config).await.unwrap();
+            if !is_here {
+                assert_eq!(context.tokenizer_load_failures.in_flight_count(source), 0);
+                continue;
+            }
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while !context.tokenizer_registry.contains(source) {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .expect("a source on this host is loaded at startup");
+        }
     }
 
     #[tokio::test]

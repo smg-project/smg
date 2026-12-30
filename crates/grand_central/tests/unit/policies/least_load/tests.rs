@@ -1,5 +1,6 @@
 #[cfg(feature = "controller")]
 mod ended;
+mod estimate;
 
 use super::*;
 use crate::{
@@ -2775,7 +2776,7 @@ fn scoped_walk_repricing_matches_owed_row_and_absorbs_transfer_excess() {
     let sends = pass.rows();
     let mut raw_waits = [0.0f32; 3];
     let mut walked = Walked::default();
-    ll.walk::<true, true>(
+    ll.walk::<true, true, false>(
         &facts,
         &candidates,
         &[0, 1, 2],
@@ -2833,7 +2834,7 @@ fn scoped_walk_repricing_matches_owed_row_and_absorbs_transfer_excess() {
     credited[1].in_flight = 4;
     let mut raced_waits = [0.0f32; 3];
     let mut raced_walked = Walked::default();
-    ll.walk::<true, true>(
+    ll.walk::<true, true, false>(
         &facts,
         &credited,
         &[0, 1, 2],
@@ -2870,7 +2871,7 @@ fn owed(ll: &LeastLoad, row: &Candidate) -> f32 {
     let (facts, report) = (RequestFacts::default(), row.load.expect("a report"));
     let pass = ll.sent.pass(&facts);
     let sends = pass.rows();
-    let (Ok(owed) | Err(owed)) = ll.owed_for(&facts, (row, &report), sends.entry(row), 256.0, None);
+    let (Ok(owed) | Err(owed)) = ll.owed_for::<false>(&facts, (row, &report), sends.entry(row), 256.0, None);
     owed
 }
 

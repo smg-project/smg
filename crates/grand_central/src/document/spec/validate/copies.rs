@@ -2,7 +2,7 @@
 
 use super::{check_unique, selector, At, Deferred};
 #[cfg(feature = "in-process")]
-use crate::document::spec::{BindingSpec, CopySpec, Digest, ExplainSpec};
+use crate::document::spec::{BindingSpec, CopySpec, Digest, ExplainSpec, ProfileNames};
 use crate::document::spec::{Match, Override, PlanName, PolicySpec, SpecError};
 
 const NOT_SENT_HERE: &str = "sending a request's copy to other workers";
@@ -105,13 +105,31 @@ impl PolicySpec {
             })
         };
         let bindings: Vec<_> = self.bindings.iter().filter_map(copied).collect();
-        (!bindings.is_empty()).then(|| Self {
+        // What no copy is placed by is left out, so an edit of it leaves this document as it is.
+        let mut read = (!bindings.is_empty()).then(|| self.clone())?;
+        read.profiles.retain(|name, _| {
+            let names = bindings.iter().flat_map(|binding| &binding.profile);
+            names.flat_map(ProfileNames::names).any(|own| own == name)
+        });
+        read.sessions.retain(|name, _| {
+            bindings
+                .iter()
+                .any(|own| own.sessions.as_ref() == Some(name))
+        });
+        read.plugins.retain(|name, _| {
+            read.profiles.values().any(|profile| {
+                profile.filter.iter().any(|stage| stage.name() == name)
+                    || profile.score.iter().any(|stage| stage.name() == name)
+                    || profile.pick.name() == name
+            })
+        });
+        Some(Self {
             for_copies: true,
             bindings,
             admissions: Default::default(),
             tenants: Default::default(),
             explain: ExplainSpec::default(),
-            ..self.clone()
+            ..read
         })
     }
 

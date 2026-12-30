@@ -1298,6 +1298,70 @@ fn hear_no_report_before_restate_keeps_takes_and_preemption_open() {
 }
 
 #[test]
+fn a_mixed_rules_request_terms_stop_no_put_out_where_no_report_is_heard() {
+    use crate::{
+        document::spec::QueuePreemptible,
+        engine::{
+            decision::Target,
+            framework::admission::{booked::Key, put_out::Carried, tests::look::putting_out},
+        },
+    };
+
+    let bands = [(0, i32::MAX), (i32::MIN, -1)];
+    let entries = bands.map(|bands| BandTerms {
+        bands,
+        queue_order: QueueOrder::BestFit,
+        ..BandTerms::default()
+    });
+    let hold = Hold {
+        entries: BandEntries::of(entries).putting_out([
+            (true, QueuePreemptible::Never),
+            (false, QueuePreemptible::BeforeFirstByte),
+        ]),
+        ..putting_out()
+    };
+    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let sends = load_limit(&[(CostTerm::SentRequests, 1.0)], 1.0, Some(&tally));
+    let mixed = LoadLimitRule {
+        index: 1,
+        request_terms: RequestTerms {
+            prompt: 1.0,
+            output: 0.0,
+        },
+        ..load_limit(
+            &[
+                (CostTerm::Load(LoadField::Running), 10.0),
+                (CostTerm::SentRequests, 1.0),
+            ],
+            100.0,
+            Some(&tally),
+        )
+    };
+    let room = room_holding(hold, |_| vec![sends, mixed], 1);
+    let start = Instant::now();
+    room.load_limits.waits(true);
+    room.staffed(&report_running(&room, &[(0, 8)], start), start);
+    let target = Target {
+        id: room.ids[0],
+        ..Target::default()
+    };
+    let limits = &room.load_limits;
+    assert!(room
+        .admitted
+        .record(Key::Seed(1), limits, of(1), FIRST, &target));
+    let listed =
+        room.admitted
+            .list_placed(limits, (of(1), FIRST, -50), &target, Carried::default());
+    assert!(listed.is_some());
+    assert_eq!(limits.put_out(0, Some((of(50), FIRST))), None);
+
+    room.admitted.hear_no_report();
+    assert_eq!(limits.put_out(0, Some((of(50), FIRST))), Some(-50));
+    room.admitted.unbook(Key::Seed(1), FIRST);
+    assert!(limits.fits(of(50), FIRST), "the arrival takes that room");
+}
+
+#[test]
 fn plain_report_only_rule_without_request_metric_stays_out_of_sized_queue() {
     let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
     let sends = load_limit(&[(CostTerm::SentRequests, 1.0)], 10.0, Some(&tally));

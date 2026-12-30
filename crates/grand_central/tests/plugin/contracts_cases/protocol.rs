@@ -128,6 +128,7 @@ fn proto_mirrors() -> Vec<ProtoMirror> {
                 "decode_ring_positions",
                 "held_tokens",
                 "decode_kv",
+                "estimates",
             ],
             wire_only: &["prompt_text"],
             wire: &[

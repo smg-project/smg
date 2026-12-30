@@ -158,7 +158,7 @@ impl std::fmt::Display for ConnectionMode {
 /// premature removal of workers that haven't been locally verified.
 ///
 /// Uses `#[repr(u8)]` with explicit discriminants so atomic storage
-/// (`AtomicU8`) and wire compatibility do not depend on enum ordering.
+/// (one byte) and wire compatibility do not depend on enum ordering.
 #[repr(u8)]
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default, schemars::JsonSchema,
