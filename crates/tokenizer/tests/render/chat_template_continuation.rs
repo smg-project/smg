@@ -3,7 +3,7 @@ mod tests {
     use std::{collections::HashMap, fs};
 
     use llm_tokenizer::{
-        chat_template::{ChatTemplateParams, ChatTemplateProcessor},
+        chat_template::{ChatTemplateParams, ChatTemplateProcessor, ChatTemplateState},
         huggingface::HuggingFaceTokenizer,
         TokenizerTrait,
     };
@@ -140,6 +140,104 @@ mod tests {
         continue_final(REASONING, &messages),
         "<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think>\nAsked about it.\n</think>\n\nThe weather"
     );
+    }
+
+    const RELOCATED_CALLS: &str = r"{%- for m in messages -%}
+{{- '<|im_start|>' + m.role + '\n' -}}
+{%- set tag = 'CONTINUE_FINAL_MESSAGE_TAG ' -%}
+{%- set moved = m.role == 'assistant' and m.tool_calls is defined and m.content.endswith(tag) -%}
+{%- if moved -%}{{- m.content[:(m.content | length) - (tag | length)] -}}
+{%- else -%}{{- m.content -}}{%- endif -%}
+{%- if m.role == 'assistant' and m.tool_calls is defined -%}
+{{- '<|call|>' -}}{%- for c in m.tool_calls -%}{{- c.function.name -}}{%- endfor -%}{{- '<|/call|>' -}}
+{%- endif -%}
+{%- if moved -%}{{- tag -}}{%- endif -%}
+{{- '<|im_end|>\n' -}}
+{%- endfor -%}
+{%- if add_generation_prompt -%}{{- '<|im_start|>assistant\n' -}}{%- endif -%}";
+
+    #[test]
+    fn keeps_tool_calls_when_the_template_relocates_the_continuation_marker() {
+        let call = json!({"id": "c1", "type": "function",
+            "function": {"name": "get_weather", "arguments": {"city": "Paris"}}});
+        let messages = chat(json!({"content": "Checking now.", "tool_calls": [call.clone()]}));
+        let expected = "<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\nChecking now.<|call|>get_weather<|/call|>";
+        let params = ChatTemplateParams {
+            continue_final_message: true,
+            ..Default::default()
+        };
+        let (prompt, continued) = ChatTemplateState::new(Some(RELOCATED_CALLS.to_string()))
+            .unwrap()
+            .apply_with_continuation(&messages, params)
+            .unwrap();
+        assert!(continued, "prompt fell back: {prompt}");
+        assert_eq!(prompt, expected);
+
+        let dir = TempDir::new().unwrap();
+        let specials = ["<|im_start|>", "<|im_end|>", "<|call|>", "<|/call|>"];
+        let added: Vec<Value> = specials
+            .iter()
+            .enumerate()
+            .map(|(i, t)| {
+                json!({"id": i + 1, "content": t, "single_word": false, "lstrip": false,
+                       "rstrip": false, "normalized": false, "special": true})
+            })
+            .collect();
+        let mut vocab = serde_json::Map::from_iter([("a".to_string(), json!(0))]);
+        specials.iter().enumerate().for_each(|(i, t)| {
+            vocab.insert((*t).to_string(), json!(i + 1));
+        });
+        let (tok_path, tmpl_path) = (
+            dir.path().join("tokenizer.json"),
+            dir.path().join("chat_template.jinja"),
+        );
+        fs::write(
+            &tok_path,
+            json!({"version": "1.0", "added_tokens": added,
+                   "model": {"type": "BPE", "vocab": vocab, "merges": []}})
+            .to_string(),
+        )
+        .unwrap();
+        fs::write(&tmpl_path, RELOCATED_CALLS).unwrap();
+        let hf = HuggingFaceTokenizer::from_file_with_chat_template(
+            tok_path.to_str().unwrap(),
+            tmpl_path.to_str(),
+        )
+        .unwrap();
+        let rendered = hf
+            .apply_chat_template_with_encoding(
+                &messages,
+                ChatTemplateParams {
+                    continue_final_message: true,
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap();
+        assert!(rendered.continued_final_message);
+        assert_eq!(rendered.text, expected);
+
+        let drops_text = "{%- for m in messages -%}<|im_start|>{{ m.role }}\n\
+            {%- if m.tool_calls -%}<|call|>CONTINUE_FINAL_MESSAGE_TAG \
+            {%- else -%}{{ m.content }}{%- endif -%}<|im_end|>\n{%- endfor -%}\
+            {%- if add_generation_prompt -%}<|im_start|>assistant\n{%- endif -%}";
+        for (template, text) in [
+            (ANSWER_ONLY, "<think>Asked.</think>The weather"),
+            (drops_text, "Checking now."),
+        ] {
+            let (fallback, continued) = ChatTemplateState::new(Some(template.to_string()))
+                .unwrap()
+                .apply_with_continuation(
+                    &chat(json!({"content": text, "tool_calls": [call.clone()]})),
+                    ChatTemplateParams {
+                        continue_final_message: true,
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            assert!(!continued, "must not continue: {fallback}");
+            assert!(fallback.ends_with(text));
+        }
     }
 
     #[test]

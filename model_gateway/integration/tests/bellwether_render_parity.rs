@@ -348,11 +348,6 @@ const KNOWN_DIFFERENCES: &[(&str, &str)] = &[
          alone (crates/protocols/src/chat.rs), so the template renders the thought empty",
     ),
     (
-        "lfm2.5-2.6b-base/render/native-continue-final-message-cut-behind-the-calls",
-        "under `continue_final_message` the gateway ends the prompt at the final message's \
-         content and drops its tool calls, which the reference writes (smg-project/smg#13180)",
-    ),
-    (
         "lfm2.5-2.6b-base/render/native-preserve-thinking-keeps-every-thought",
         "under `preserve_thinking` the gateway drops a message's `thinking` on this base \
          checkpoint, which the reference writes as a thought (smg-project/smg#13180)",
@@ -363,11 +358,6 @@ const KNOWN_DIFFERENCES: &[(&str, &str)] = &[
          checkpoint, which the reference writes as a thought (smg-project/smg#13180)",
     ),
     (
-        "lfm2.5-230m-base/render/native-continue-final-message-cut-behind-the-calls",
-        "under `continue_final_message` the gateway ends the prompt at the final message's \
-         content and drops its tool calls, which the reference writes (smg-project/smg#13180)",
-    ),
-    (
         "lfm2.5-230m-base/render/native-preserve-thinking-keeps-every-thought",
         "under `preserve_thinking` the gateway drops a message's `thinking` on this base \
          checkpoint, which the reference writes as a thought (smg-project/smg#13180)",
@@ -376,11 +366,6 @@ const KNOWN_DIFFERENCES: &[(&str, &str)] = &[
         "lfm2.5-230m-base/render/native-thinking-written-behind-the-last-user-turn-alone",
         "under `preserve_thinking` the gateway drops a message's `thinking` on this base \
          checkpoint, which the reference writes as a thought (smg-project/smg#13180)",
-    ),
-    (
-        "lfm2.5-230m/render/native-continue-final-message-cut-behind-the-calls",
-        "under `continue_final_message` the gateway ends the prompt at the final message's \
-         content and drops its tool calls, which the reference writes (smg-project/smg#13180)",
     ),
     (
         "llama-xlam-2-8b-fc-r/render/hermes-func-calling-*",

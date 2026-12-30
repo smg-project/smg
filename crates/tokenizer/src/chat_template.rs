@@ -5503,15 +5503,19 @@ fn tag_final_message(message: &mut JsonValue, marker: &str) -> Result<()> {
 /// there (whitespace aside), so the cut belongs to the final message;
 /// transformers only checks that the text appears somewhere in the prompt.
 fn cut_at_final_message(
-    mut rendered: String,
+    rendered: &mut String,
     text: &str,
     marker: &str,
     marked: bool,
-) -> Result<String> {
+    relocated_after: Option<&str>,
+) -> Result<()> {
     let tag_at = rendered
         .rfind(marker.trim_end())
         .filter(|&at| {
             let prefix = &rendered[..at];
+            if let Some(base) = relocated_after {
+                return prefix.starts_with(base);
+            }
             if !marked {
                 let text = text.trim_matches(python_isspace);
                 return prefix.trim_end_matches(python_isspace).ends_with(text);
@@ -5536,13 +5540,13 @@ fn cut_at_final_message(
     } else {
         rendered[..tag_at].trim_end_matches(python_isspace).len()
     };
-    rendered.truncate(cut);
-    if marked && !marks::are_balanced(&rendered) {
+    if marked && !marks::are_balanced(&rendered[..cut]) {
         return Err(anyhow!(
             "marked continuation produced unbalanced control marks"
         ));
     }
-    Ok(rendered)
+    rendered.truncate(cut);
+    Ok(())
 }
 
 /// Render with the final message left open, following transformers'
@@ -5605,14 +5609,34 @@ pub(crate) fn continue_final_message(
                 .ok_or_else(|| anyhow!("the final message has no text to continue"))?;
             let mut tagged = last.clone();
             tag_final_message(&mut tagged, &marker)?;
+            let has_calls = last
+                .get("tool_calls")
+                .and_then(JsonValue::as_array)
+                .is_some_and(|calls| !calls.is_empty());
             let params = ChatTemplateParams {
                 continue_final_message: false,
+                now: params.now.or_else(|| has_calls.then(render_instant)),
                 ..params
             };
             let mut tagged_messages = head.to_vec();
             tagged_messages.push(tagged);
-            let rendered = render(&tagged_messages, params)?;
-            cut_at_final_message(rendered, text, &marker, marked)
+            let mut rendered = render(&tagged_messages, ChatTemplateParams { ..params })?;
+            if let Err(err) = cut_at_final_message(&mut rendered, text, &marker, marked, None) {
+                if !has_calls || !rendered.contains(marker.trim_end()) {
+                    return Err(err);
+                }
+                if let Some(obj) = tagged_messages
+                    .last_mut()
+                    .and_then(JsonValue::as_object_mut)
+                {
+                    obj.remove("tool_calls");
+                }
+                let mut base = render(&tagged_messages, params)?;
+                cut_at_final_message(&mut base, text, &marker, marked, None)?;
+                let prefix = base.trim_end_matches(python_isspace);
+                cut_at_final_message(&mut rendered, text, &marker, marked, Some(prefix))?;
+            }
+            Ok(rendered)
         })();
         match continued {
             Ok(prompt) => return Ok((prompt, true)),
