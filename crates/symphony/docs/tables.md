@@ -74,8 +74,11 @@ What sets the table apart from `qwen3` is how the family reads a marker out of i
 
 Everything else reads as under `qwen3`: a `</think>` in the content stays content, a call with no
 `arguments` member takes an empty object, and a turn with no thought is content.
-The structural tags write a turn as under `qwen3` too: the table carries the layout `qwen3` gives
-the checkpoint.
+The structural tags carry the layout `qwen3` gives the checkpoint, except that the two newlines
+after `</think>` are optional when the grammar starts behind a reasoning parser or at an unknown
+start (`Format::thought_close_joins_after`): Ripple's tokenizer encodes `</think>\n\n` as `</`,
+`think`, `>\n\n`, so a reasoning parser that closes on that token has already consumed both
+newlines before the grammar starts. Under `FirstToken` the tag is unchanged.
 
 ## Step 5 (`step5`)
 

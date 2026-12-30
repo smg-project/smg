@@ -310,6 +310,7 @@ pub struct Format {
     needs_tool_descriptions: bool,
     one_call_a_message: bool,
     keeps_exits_out_of_json: bool,
+    thought_close_joins_after: bool,
     marker_tokens: Vec<String>,
     layout: Option<Box<Layout>>,
     answer_whitespace: Whitespace,
@@ -410,6 +411,7 @@ impl Format {
             needs_tool_descriptions: false,
             one_call_a_message: false,
             keeps_exits_out_of_json: false,
+            thought_close_joins_after: false,
             marker_tokens: Vec::new(),
             layout: None,
             answer_whitespace: Whitespace::Free,
@@ -818,6 +820,16 @@ impl Format {
 
     pub(crate) fn json_holds_no_exit(&self) -> bool {
         self.keeps_exits_out_of_json
+    }
+
+    #[must_use]
+    pub(crate) fn thought_close_joins_after(mut self) -> Self {
+        self.thought_close_joins_after = true;
+        self
+    }
+
+    pub(crate) fn joins_thought_close_with_after(&self) -> bool {
+        self.thought_close_joins_after
     }
 
     /// Limits the answer's JSON to runs of at most `run` whitespace characters between its tokens,

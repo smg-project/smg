@@ -670,22 +670,6 @@ struct Region<'a> {
     home: usize,
 }
 
-fn after_the_close(after: &str, body: Grammar) -> Grammar {
-    if after.is_empty() {
-        body
-    } else {
-        Grammar::Sequence(after_the_close_then(after, body))
-    }
-}
-
-fn after_the_close_then(after: &str, body: Grammar) -> Vec<Grammar> {
-    if after.is_empty() {
-        vec![body]
-    } else {
-        vec![Grammar::ConstString(after.to_string()), body]
-    }
-}
-
 fn after_then(first: Grammar, after: &str) -> Vec<Grammar> {
     if after.is_empty() {
         vec![first]
@@ -1230,7 +1214,7 @@ impl Format {
     ) -> Option<Grammar> {
         if reasoning_open {
             return match start {
-                GrammarStart::AfterReasoning => Some(after_the_close(after, body)),
+                GrammarStart::AfterReasoning => Some(self.after_the_close(after, body)),
                 // The thought, closed by its own marker, comes first whether or not the tag takes
                 // a prefix, else the engine would force the tag's first text (a way in restating
                 // the close, or the body itself) before the model has thought.
@@ -1307,8 +1291,31 @@ impl Format {
         } else {
             elements.push(Grammar::AnyText { excludes });
         }
-        elements.extend(after_the_close_then(after, body));
+        elements.extend(self.after_the_close_then(after, body));
         Some(Grammar::Sequence(elements))
+    }
+
+    fn after_the_close(&self, after: &str, body: Grammar) -> Grammar {
+        if after.is_empty() {
+            body
+        } else {
+            Grammar::Sequence(self.after_the_close_then(after, body))
+        }
+    }
+
+    /// Optional where the tokenizer joins the thought's close to `after` (`>\n\n`), so a grammar
+    /// starting behind a reasoning parser may see `after` already consumed.
+    fn after_the_close_then(&self, after: &str, body: Grammar) -> Vec<Grammar> {
+        if after.is_empty() {
+            return vec![body];
+        }
+        let text = Grammar::ConstString(after.to_string());
+        let lead = if self.joins_thought_close_with_after() {
+            Grammar::Optional(Box::new(text))
+        } else {
+            text
+        };
+        vec![lead, body]
     }
 
     /// For an engine that starts the grammar at the first token: the thought ends at one of its
@@ -1342,8 +1349,8 @@ impl Format {
             excludes: self.excluded_but(&[]),
         };
         let thought = Grammar::Tag(Tag::bounded(begin, text, end));
-        let mut elements = vec![thought];
-        elements.extend(after_the_close_then(after, body));
+        let mut elements = after_then(thought, after);
+        elements.push(body);
         Some(Grammar::Sequence(elements))
     }
 
@@ -1399,7 +1406,7 @@ impl Format {
         };
         if !self.closes_from_the_turn_start(close) {
             return if start == GrammarStart::AfterReasoning && !thought_closed {
-                after_the_close(after, body)
+                self.after_the_close(after, body)
             } else {
                 body
             };
@@ -1425,7 +1432,7 @@ impl Format {
         };
         let mut elements = vec![Grammar::Optional(Box::new(first))];
         if gated {
-            elements.extend(after_the_close_then(after, body));
+            elements.extend(self.after_the_close_then(after, body));
         } else {
             elements.push(body);
         }

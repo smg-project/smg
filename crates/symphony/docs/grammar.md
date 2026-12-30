@@ -220,8 +220,13 @@ once, as before. Besides writing what the model was trained on, this keeps the c
 being the grammar's first text: an engine that takes a call marker the model writes inside its
 thought for the thought's end (Seed-OSS rehearses the call format while thinking) would otherwise
 start the forced call there, and an engine that masks such a marker while the model reasons, when
-the grammar cannot start with it, cannot do so when the tag begins with the newline. Where the
-prompt leaves the thought closed and the engine starts the grammar at the first token, or does not
+the grammar cannot start with it, cannot do so when the tag begins with the newline. Where a
+checkpoint's tokenizer joins the close to the line breaks after it (Ripple's `</think>\n\n` encodes
+as `</`, `think`, `>\n\n`), an engine whose reasoning parser ends the thought on that token starts
+the grammar behind the line breaks; for such a table (`Format::thought_close_joins_after`), that
+text is optional on `AfterReasoning`, `Unknown` and `Either`, and stays required on `FirstToken`.
+Where the prompt leaves the thought closed and the engine starts the grammar at the first token, or
+does not
 say where (the grammar may then start at the turn's own start, where nothing stands after a close),
 such a table's tag is still the calls at once (the thought is not admitted before them: the shape
 MiniMax M3's bare-close row gives is the one that would). Where the prompt closed the thought itself
