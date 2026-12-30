@@ -834,6 +834,19 @@ fn a_plan_follows_the_tool_results_the_deepseek_v41_renderer_writes_in_call_orde
             ],
             vec!["B", "C"],
         ),
+        (
+            "an empty call list clears the prior call ranks",
+            vec![
+                ask.clone(),
+                calls(&["a", "b"]),
+                result("b", image("B")),
+                result("a", image("A")),
+                calls(&[]),
+                result("b", image("D")),
+                result("a", image("C")),
+            ],
+            vec!["A", "B", "D", "C"],
+        ),
     ];
     for (row, messages, images) in rows {
         for model in ["deepseek-ai/DeepSeek-V4.1-Flash-1214", "agent-7"] {

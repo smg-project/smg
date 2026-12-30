@@ -364,6 +364,7 @@ The table below sets the classic gateway's metrics beside those of a gateway tha
 | `smg_tokio_worker_busy_ratio`, `smg_tokio_event_loop_stalls_total`, `smg_tokio_event_loop_delay_seconds`, `smg_tokio_alive_tasks`, `smg_tokio_global_queue_depth`, `smg_log_dropped_lines` | Same | Kept. Runtime and logging. |
 | `smg_allocator_resident_bytes`, `smg_allocator_allocated_bytes` | Same | Kept. Available when the gateway runs with jemalloc statistics. |
 | `smg_pd_prefill_duration_seconds`, `smg_pd_kv_transfer_duration_seconds`, `smg_pd_decode_ttft_seconds`, `smg_pd_ttft_seconds`, `smg_pd_rendezvous_failures_total`, `smg_pd_bootstrap_failures_total`, `smg_pd_kv_transfer_failures_total`, `smg_pd_kv_connector_mode_total` | Same | Kept. Prefill and decode dispatch. |
+| `smg_rl_control_calls_total`, `smg_rl_control_call_duration_seconds`, `smg_rl_fanout_total`, `smg_rl_fanout_duration_seconds`, `smg_rl_cache_cleanup_failures_total` | Same | Kept. RL control-plane calls, fan-outs and failed gateway or controller prefix-cache cleanups after RL flushes. |
 
 ### The times of an answer
 
@@ -619,6 +620,30 @@ It is read from the engine at each scrape.
 - A classic gateway publishes no such family.
 
 - The standalone controller publishes it on its own metrics page, as [its table of series](#the-services-metrics) says.
+
+### Copies of a shadow
+
+`smg_mirror_dropped_total{binding,reason}` counts requests whose copy a gateway did not send, or whose copy ended early, under a binding's [`shadow`](policy-spec.md#a-shadow).
+A copy that was sent counts in `smg_worker_requests_total` of the worker that got it.
+
+`binding` is the binding's position in the policy spec from 0.
+`15` stands for every binding from the sixteenth on.
+
+| `reason` | What happened |
+|---|---|
+| `too_many` | 1,024 copies were in flight. |
+| `too_many_bytes` | The bodies, prompts, headers and request ids that the copies hold would pass 64 MiB. |
+| `no_worker` | No worker of the `shadow` can take a request. |
+| `refused` | The profile refused the copy, or the request names a live worker. |
+| `stale_tls` | The worker's client was built under an `InferencePool`'s `BackendTLSPolicy` that has since been rotated or removed. |
+| `send_failed` | The worker did not answer, or its answer broke off or passed the time limit. |
+| `worker_changed` | The worker left while the copy ran, or was registered again. |
+| `unjudged` | The request holds more than [what is copied](policy-spec.md#a-shadow), names no model or resolves to `unknown` (#14988), or its route has no copies. |
+| `inference_pool` | The request belongs to an `InferencePool`. |
+| `worker_edit` | The gateway edits the body for one worker's rank. |
+
+A copy past a bound is counted by that bound, before its request is judged.
+Under a `shadow`, `smg_router_request_body_path_total` counts a body as it does under retries: `retryable` where it is read whole, and `retry_forfeited` where it is too large to be.
 
 ### Faults of the engine
 

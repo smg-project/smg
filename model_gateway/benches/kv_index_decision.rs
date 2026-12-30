@@ -27,6 +27,7 @@ use smg::{
     policies::{cost, CacheAwareConfig, CacheAwarePolicy, LoadBalancingPolicy, SelectWorkerInfo},
     routers::grpc::backend_client::BasicWorkerBuilder,
 };
+use smg_grand_central::engine::CacheIndex;
 use smg_grpc_client::common_proto::{
     kv_cache_event, KvBlock, KvBlocksStored, KvCacheEvent, KvEventBatch,
 };
@@ -482,21 +483,18 @@ struct Dist {
     p99: f64,
     p999: f64,
     max: f64,
-    mean: f64,
     count: usize,
 }
 
 fn dist(mut samples: Vec<u64>) -> Dist {
     samples.sort_unstable();
     let count = samples.len();
-    let mean = samples.iter().sum::<u64>() as f64 / count.max(1) as f64 / 1000.0;
     Dist {
         p50: percentile(&samples, 0.5),
         p90: percentile(&samples, 0.9),
         p99: percentile(&samples, 0.99),
         p999: percentile(&samples, 0.999),
         max: percentile(&samples, 1.0),
-        mean,
         count,
     }
 }
@@ -569,9 +567,24 @@ fn decide(setup: &Setup, tokens: &[u32]) {
     black_box(setup.policy.select_worker(&setup.workers, &info));
 }
 
-fn lookup(setup: &Setup, tokens: &[u32]) {
-    let hashes = compute_request_content_hashes(tokens, BLOCK);
-    black_box(setup.index.find_matches(&hashes, false));
+/// The policy engine's lookup in this index, not the one inside `decide`: that one is crate-private.
+fn lookup(worker_count: usize) -> impl FnMut(&Setup, &[u32]) {
+    let every = vec![u64::MAX; worker_count.div_ceil(64)];
+    let (mut words, mut holders) = (Vec::new(), Vec::new());
+    move |setup, tokens| {
+        let hashes = compute_request_content_hashes(tokens, BLOCK);
+        words.clear();
+        words.extend(hashes.iter().map(|hash| hash.0));
+        setup.index.deepest_into(
+            &words,
+            BLOCK as u32,
+            &every,
+            worker_count,
+            &mut |_| 0,
+            &mut holders,
+        );
+        black_box(&holders);
+    }
 }
 
 fn hashing(_: &Setup, tokens: &[u32]) {
@@ -582,15 +595,11 @@ fn report(setup: &Setup, variant: &Variant, rate: u64, secs: u64) {
     let (decision, achieved) = sustained_decisions(setup, variant.threads, rate, secs);
     let decision = dist(decision);
     let lookup = if variant.tree {
-        "- | - | -".to_string()
+        "- | -".to_string()
     } else {
+        let lookup = lookup(setup.workers.len());
         let lookup = dist(sustained(setup, rate, secs.min(4), 0, lookup).0);
-        format!(
-            "{:.2} | {:.2} | {:.0}%",
-            lookup.p50,
-            lookup.p99,
-            100.0 * lookup.mean / decision.mean
-        )
+        format!("{:.2} | {:.2}", lookup.p50, lookup.p99)
     };
     let hash = dist(sustained(setup, rate, secs.min(4), 0, hashing).0);
     let mut lens: Vec<usize> = setup.requests.iter().map(Vec::len).collect();
@@ -638,10 +647,10 @@ fn main() {
     eprintln!(
         "| index | selection | temperature | decay | accounting ms | loads | threads | workers | memberships | \
          index MB | fill s | achieved/s | decisions | dec p50 us | p90 | p99 | p999 | max | \
-         lookup p50 | lookup p99 | lookup share | hash p50 | hash p99 | req tokens p50 | p99 |"
+         engine lookup p50 | p99 | hash p50 | hash p99 | req tokens p50 | p99 |"
     );
     eprintln!(
-        "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|"
+        "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|"
     );
     let setup = setup(workers, blocks_per_worker, &variant);
     let mut r = 0usize;

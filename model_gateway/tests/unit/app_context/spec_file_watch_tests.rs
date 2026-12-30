@@ -257,6 +257,41 @@ async fn an_edit_that_asks_a_requests_id_under_a_spec_that_asks_none_is_refused(
     assert_eq!(spec_counted(&app), (3, 3, 1));
 }
 
+const LIVE_ALONE: &str = "apiVersion: smg.policy/v1\nview:\n  labels: [lane=live, lane=trial]\nprofiles:\n  default:\n    pick: random\nbindings:\n  - labels: [lane=live]\n    profile: default\n";
+
+#[test]
+fn an_edit_that_adds_a_shadow_on_a_gateway_that_sends_no_copies_says_so() {
+    use crate::observability::logging::test_support::every_line;
+
+    // The watch reads and checks the file on the runtime's blocking threads.
+    let lines = every_line();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .on_thread_start(lines.on_thread_start())
+        .build()
+        .expect("a runtime");
+    runtime.block_on(async {
+        let file = spec_file("routing.yaml", LIVE_ALONE);
+        let settings = RouterConfig {
+            connection_mode: ConnectionMode::Grpc,
+            ..RouterConfig::default()
+        };
+        let start = AppContext::from_config(config_with(&file.path, settings), 60, None, None);
+        let app = Box::pin(start).await.expect("the gateway starts");
+        file.replace(&format!(
+            "{LIVE_ALONE}    shadow: {{ labels: [lane=trial] }}\n"
+        ));
+        let refused = "an edit of the policy spec file is refused";
+        until("the edit is refused", || lines.contain(refused)).await;
+        assert_eq!(spec_counted(&app).2, 1);
+    });
+    assert!(lines.contain("sending a request's copy to other workers is not in this build"));
+    assert!(
+        !lines.contain("restart it"),
+        "a restart would refuse it too"
+    );
+}
+
 #[tokio::test]
 async fn a_held_request_waits_on_across_an_edit_and_goes_where_an_edit_ends_the_hold() {
     let holding = serde_json::to_value(holding_spec(60_000, false)).expect("the spec's text");

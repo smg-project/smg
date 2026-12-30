@@ -978,7 +978,7 @@ fn clamped_effort(effort: &str) -> Option<&'static str> {
     Some(tier.as_str())
 }
 
-/// The thinking preference the prompt is rendered with: the typed toggle,
+/// The thinking preference when no native off effort words apply: the typed toggle,
 /// else the effective effort as the request's provider profile reads it
 /// (`ChatCompletionRequest::template_thinking_for`, with the profile the
 /// preparation stage derived once for the request).
@@ -1390,8 +1390,50 @@ pub(crate) struct CallTurns {
     pub(crate) one_call_a_message: bool,
 }
 
+/// Whether `msgs` has a multi-call turn safe to split: no continued multi-call turn, no media in
+/// its run, every tool in its run names one of its calls, and none lies outside until reissued.
+pub(crate) fn can_split_by_template(msgs: &[Value], anchors: &[ControlSpan], cont: bool) -> bool {
+    let media =
+        |p: &Value| modality_for_chat_part(p["type"].as_str().unwrap_or_default()).is_some();
+    let (mut several, mut current, mut past) = (false, None::<HashSet<&str>>, HashSet::new());
+    for (i, v) in msgs.iter().enumerate() {
+        if v["role"] == "tool" {
+            let id = v["tool_call_id"].as_str();
+            if id.is_some_and(|id| past.contains(id)) {
+                return false;
+            }
+            if let Some(cs) = &current {
+                let parts = v["content"].as_array().map_or(&[][..], Vec::as_slice);
+                if id.is_none_or(|id| !cs.contains(id))
+                    || anchors.iter().any(|s| s.message == i)
+                    || parts.iter().any(media)
+                {
+                    return false;
+                }
+            }
+            continue;
+        }
+        past.extend(current.take().into_iter().flatten());
+        if v["role"] == "assistant" {
+            let calls = v["tool_calls"].as_array().map_or(&[][..], Vec::as_slice);
+            for id in calls.iter().filter_map(|c| c["id"].as_str()) {
+                past.remove(id);
+            }
+            if calls.len() > 1 {
+                several = true;
+                current = Some(calls.iter().filter_map(|c| c["id"].as_str()).collect());
+            }
+        }
+    }
+    several && !(cont && current.is_some() && msgs.last().is_some_and(|v| v["role"] == "assistant"))
+}
+
 type SplitIndexMap = Option<Vec<Option<usize>>>;
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "chat render inputs and table asker"
+)]
 fn process_content_format_keyed(
     messages: &[ChatMessage],
     content_format: ChatTemplateContentFormat,
@@ -1400,6 +1442,7 @@ fn process_content_format_keyed(
     call_turns: &dyn Fn() -> CallTurns,
     message_index_map: Option<&[Option<usize>]>,
     anchors: &mut Vec<ControlSpan>,
+    keep_empty_tool_calls: bool,
 ) -> Result<(Vec<Value>, SplitIndexMap), PromptError> {
     // The transform below writes a media part without its text under the
     // OpenAI format, and under the string format wherever the template has
@@ -1494,6 +1537,11 @@ fn process_content_format_keyed(
                     ..
                 } = message
                 {
+                    if calls.is_empty() && !keep_empty_tool_calls {
+                        // Templates testing `'tool_calls' in m` take `[]` as a call turn;
+                        // renderers whose tool-result order clears on `[]` keep it.
+                        obj.shift_remove("tool_calls");
+                    }
                     several_calls |= calls.len() > 1;
                     let thought_beside_calls = !calls.is_empty()
                         && reasoning
@@ -1684,6 +1732,7 @@ pub(crate) fn process_content_format_with_order(
         &CallTurns::default,
         None,
         &mut Vec::new(),
+        false,
     )
     .map(|(values, _)| values)
 }
@@ -2598,7 +2647,14 @@ fn prepare_chat_template(
         call_turns,
         message_index_map,
         anchors,
+        tokenizer.keeps_empty_tool_calls(),
     )?;
+    if tokenizer.one_call_a_message(request.tools.as_deref().map(<[_]>::len))
+        && can_split_by_template(&messages, anchors, request.continues_final_assistant())
+    {
+        (messages, split_index_map) =
+            one_call_a_message_mapped(messages, content_format, message_index_map, anchors);
+    }
     let capabilities = tokenizer.renderer_capabilities();
     if let Some(policy) = capabilities
         .tool_call_arguments_policies
@@ -2679,7 +2735,12 @@ fn prepare_chat_template(
         tools,
         forced_calls: forced_calls.flatten(),
         kwargs,
-        thinking: resolve_template_thinking(request, provider),
+        // Render-side twin of `native_effort_thinking`: native off words own the effort switch.
+        thinking: if tokenizer.native_reasoning_effort_off_values().is_empty() {
+            resolve_template_thinking(request, provider)
+        } else {
+            request.thinking_toggle()
+        },
         add_generation_prompt: if continues {
             !native_continuation
         } else {
@@ -2890,7 +2951,9 @@ pub(crate) fn parse_finish_reason(
 }
 
 #[cfg(test)]
-pub(crate) use tests::{prompt_ids, tekken_with_string_template, PERMIT_CASES};
+pub(crate) use tests::QWEN4_TEMPLATE;
+#[cfg(test)]
+pub(crate) use tests::{prompt_ids, tekken_with_string_template, ONE_CALL_TEMPLATE, PERMIT_CASES};
 
 #[cfg(test)]
 #[path = "../../../../tests/unit/routers/grpc/utils/chat_utils/tests.rs"]
