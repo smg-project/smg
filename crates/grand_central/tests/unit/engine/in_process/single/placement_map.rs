@@ -317,7 +317,7 @@ fn a_heads_holders_are_asked_that_profiles_test_beside_a_shadow_too() {
     assert!(document.bindings[0].matcher.prompt_tokens.is_some());
     document.bindings.push(rest);
     document.bindings[1].profile = Some("roomed".into());
-    document.bindings[1].shadow = Some(ShadowSpec::Profile("plain".to_owned()));
+    document.bindings[1].compare = Some(ShadowSpec::Profile("plain".to_owned()));
     let sum = StageRegistry::builtin().asking_by_placing_calls();
     let spec = AppliedSpec::validate_in(&document, &sum, &[]).expect("the sum takes it");
     assert_eq!(spec.engine().most_rows(), 2, "the later profile's rows");
@@ -650,7 +650,12 @@ fn a_lent_map_is_read_and_written_at_the_decisions_instant() {
     let (engine, map) = lending_map(None);
     let list = pool(8);
     let members = PublishedList::new(Arc::clone(&list));
-    let life = Duration::from_secs(u64::from(IndexSpec::default().ttl_s));
+    let hash = IndexSpec {
+        kind: IndexKind::Hash,
+        ..IndexSpec::default()
+    };
+    assert_eq!(hash.ttl_seconds(), 180);
+    let life = Duration::from_secs(180);
     let (began, second) = (Instant::now(), Duration::from_secs(1));
     let said: Vec<u32> = (0..256).collect();
     let first = sent_by_map_at(&engine, &members, &said, 0, None, began);

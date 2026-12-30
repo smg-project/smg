@@ -954,8 +954,8 @@ impl Room for AgedRoom {
         self.0.ended(band, end, waited);
     }
 
-    fn put_out(&self, part: Part, pools: u8, band: i32) -> bool {
-        self.0.put_out(part, pools, band)
+    fn put_out_checked(&self, part: Part, pools: u8, band: (i32, bool), scan_open: bool) -> PutOut {
+        self.0.put_out_checked(part, pools, band, scan_open)
     }
 
     fn sought(&self, band: i32) -> (bool, bool) {

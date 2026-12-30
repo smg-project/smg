@@ -17,8 +17,8 @@ use super::*;
 use crate::{
     app_context::{testing::app_context_for_tests, AppContext},
     config::{PolicyConfig, RouterConfig},
+    kv_events::event_monitor::KvEventMonitor,
     observability::logging::test_support::traced_lines_assert,
-    policies::kv_index::event_monitor::KvEventMonitor,
     routers::{common::snapshot::WorkerRegistry, grpc::backend_client::BasicWorkerBuilder},
     workflow::steps::local::create_worker_update_workflow_data,
 };

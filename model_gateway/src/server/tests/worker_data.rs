@@ -25,7 +25,7 @@ use super::super::{build_app_context, Extensions, ServerConfig};
 use crate::{
     app_context::AppContext,
     config::{PolicyConfig, RouterConfig},
-    policies::kv_index::{event_monitor::bench_support::IndexFeed, index_backend::KvIndex},
+    kv_events::{event_monitor::bench_support::IndexFeed, index_backend::KvIndex},
     routers::{
         common::{
             placement::{select_single, PlacementInputs, Stated},

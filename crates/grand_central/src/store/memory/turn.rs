@@ -55,11 +55,6 @@ enum Entry {
 
 const _: () = assert!(size_of::<Entry>() == size_of::<Said>());
 
-#[cfg(feature = "controller")]
-pub(crate) use cross::CountAskedAgain;
-#[cfg(feature = "controller")]
-pub(super) use cross::RequestKey;
-
 type Handed = (GatewayId, LeaseId, Entry);
 
 mod ring {
@@ -870,110 +865,6 @@ impl MemoryStore {
                 }
             }
             Said::Completed(_) | Said::Released(..) => leases.forgotten(&key),
-        }
-    }
-}
-
-#[cfg(feature = "controller")]
-mod cross {
-    use super::*;
-
-    pub(in super::super) type RequestKey = (GatewayId, u64);
-
-    /// Records the outcome of an acted-on `asked_again` check without heap allocation;
-    /// unwind safety is a store-level invariant for any `tell_through` notifier.
-    pub(crate) trait CountAskedAgain {
-        fn record(&self, ended: bool);
-    }
-
-    /// Owns the exact-once synchronous count; `Drop` records once on both return and unwind.
-    struct SyncCount<C: CountAskedAgain> {
-        ended: bool,
-        counter: Option<C>,
-    }
-
-    impl<C: CountAskedAgain> SyncCount<C> {
-        fn new(counter: C) -> Self {
-            Self {
-                ended: false,
-                counter: Some(counter),
-            }
-        }
-
-        fn mark_ended(&mut self) {
-            self.ended = true;
-        }
-    }
-
-    impl<C: CountAskedAgain> Drop for SyncCount<C> {
-        fn drop(&mut self) {
-            if let Some(counter) = self.counter.take() {
-                counter.record(self.ended);
-            }
-        }
-    }
-
-    impl MemoryStore {
-        /// Whether a lease of a later ask stands on the file ([`Leases::end_asked_again`]).
-        fn end_retry(
-            &self,
-            at: usize,
-            leases: &mut Leases,
-            key: RequestKey,
-            received: Option<Instant>,
-            on_ended: impl FnOnce(),
-        ) -> bool {
-            let (found, later) = leases.end_asked_again(key, received);
-            if found.is_empty() {
-                return later;
-            }
-            // Mark `ended` before notifying so a notifier unwind still records `ended`, not `none`.
-            on_ended();
-            let world = self.world.load();
-            for sides in &found {
-                self.tell_abandoned(at, &world, sides);
-            }
-            later
-        }
-
-        pub(in super::super) fn scan_idle(
-            &self,
-            me: usize,
-            mut own: Turn<'_>,
-            key: RequestKey,
-            received: Option<Instant>,
-            counter: impl CountAskedAgain,
-        ) -> bool {
-            let mut sync = SyncCount::new(counter);
-            // This decider takes its jobs in order, so every waiting lease on `me` predates this ask.
-            self.end_retry(me, &mut own, key, None, || sync.mark_ended());
-            // Turn lock order allows at most one file turn at a time: release `me` before foreign files.
-            drop(own);
-
-            let mut late = false;
-            for (at, file) in self.files.iter().enumerate() {
-                if at == me {
-                    continue;
-                }
-                // Skip active files before `try_take` so retries never stall a busy file's turn mutex.
-                if !file.may_act() {
-                    continue;
-                }
-                // Non-blocking take prevents stalling on a contended turn or forming a lock cycle.
-                let Some(mut turn) = file.try_take() else {
-                    continue;
-                };
-                // Check for a matching waiter before `applied` so unrelated idle files stay untouched
-                // (deliberately skipping unapplied frames that could refile an expired remembered pair).
-                if !turn.has_waiting(key) {
-                    continue;
-                }
-                // `applied` drains preceding ring frames first and returns `false` if `at_work`.
-                if self.applied(at, &mut turn) {
-                    late |= self.end_retry(at, &mut turn, key, received, || sync.mark_ended());
-                }
-            }
-            late
         }
     }
 }

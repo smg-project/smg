@@ -12,9 +12,9 @@ use smg_worker::{
 use tracing::warn;
 
 use super::{InProcess, PoolMembers};
-use crate::engine::view::FixedFacts;
 #[cfg(feature = "follower")]
 use crate::engine::view::WorkerId;
+use crate::engine::view::{FixedFacts, Phase};
 
 enum ListMeta {
     Summary(Arc<PoolRoutingSummary>),
@@ -196,6 +196,8 @@ impl ListCell {
         workers: &Arc<[Arc<dyn Worker>]>,
         worker: &Arc<dyn Worker>,
     ) -> Option<usize> {
+        #[cfg(all(test, feature = "follower"))]
+        PLACE_SEARCHES.set(PLACE_SEARCHES.get() + 1);
         if workers.len() > WALKED {
             return self.looked_up(workers, worker);
         }
@@ -445,6 +447,13 @@ pub trait ModelLists: fmt::Debug + Send + Sync + 'static {
     /// do not wait here: waiting blocks event handling and load snapshot updates. A filled cell
     /// keeps its facts, so pass no list whose facts wait on a membership change not yet recorded.
     fn lists_of(&self, model: &str, hand: &mut dyn FnMut(LentList<'_>));
+
+    /// The lists that a request of `model` lends now, by its phase: one list alone, or a pair's
+    /// prefills and decodes and then its encoders. The upkeep joins those of each phase that the
+    /// document places to the load limits. Hand none where a request finds no worker: one waiting
+    /// request at a time then has a turn with nothing booked, as where none is ever handed, the
+    /// default. As in [`Self::lists_of`], do not wait here: the engine's task stands still.
+    fn pools_of(&self, _model: &str, _hand: &mut dyn FnMut(Phase, &[LentList<'_>])) {}
 }
 
 #[derive(Debug, Default)]
@@ -479,6 +488,9 @@ impl InProcess {
         0
     }
 }
+
+#[cfg(all(test, feature = "follower"))]
+thread_local!(pub(super) static PLACE_SEARCHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) });
 
 #[cfg(test)]
 #[path = "../../../tests/unit/engine/in_process/lists/tests.rs"]

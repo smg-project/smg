@@ -35,7 +35,7 @@ A host's start has these steps.
    A host with no load monitor or no index says `None`.
    The call returns the engine, which lives as long as the process, and the engine's own task.
 2. **It spawns that task, once,** on a runtime of its choice, which needs its timer on.
-   The task does six things:
+   The task does seven things:
 
    - it runs the upkeep once a second;
 
@@ -47,7 +47,9 @@ A host's start has these steps.
 
    - it fills the cells of the lists the host handed, ahead of their requests;
 
-   - it wakes orders owed a deferred pass after a starved promotion or a filing pass that emptied its queue.
+   - it wakes orders owed a deferred pass after a starved promotion or a filing pass that emptied its queue;
+
+   - it checks the workers every 100 ms while a request waits.
 
 3. **It keeps an empty cell beside each published worker list**: a `ListCell` in its value of a membership generation.
    The cell is lent with the list as a `LentList`, with `facts` where the host knows a fact of its workers that their objects do not hold.
@@ -57,7 +59,9 @@ A host's start has these steps.
 
 4. **It hands its worker lists by model, once**: `engine.set_lists(lists)`, beside the start, which does not take them yet.
    The host implements `ModelLists` over its registry.
-   The engine's task fills a list's cell after the registry's event of the membership change.
+   The engine's task fills a list's cell after the registry's event of the membership change (`ModelLists::lists_of`).
+   Its upkeep joins to a model's load limits the lists that a request of the model lends (`ModelLists::pools_of`).
+   The host says which lists those are at each phase, and the engine takes the phases that the document in force places.
    A later call is ignored.
 
 5. **It hands its load monitor's channel again where it builds another monitor**: `engine.set_loads(channel)`.
@@ -191,7 +195,7 @@ There is a trap for the lender: classic asks its ring for two different texts.
 
 | Policy | What classic asks its ring for |
 |---|---|
-| `prefix_hash` | the sixteen hex digits of the hash of the bytes a request is placed by, also where those bytes are a routing key's (`ring_key` and `find_worker_with_load_balance` in `model_gateway/src/policies/prefix_hash.rs`) |
+| `prefix_hash` | the sixteen hex digits of the hash of the bytes a request is placed by, also where those bytes are a routing key's (`ring_key` in `model_gateway/src/engine_host/hash_ring.rs` and `find_worker_with_load_balance` in `model_gateway/src/policies/prefix_hash.rs`) |
 | `consistent_hashing` | the routing key's own text (`find_by_consistent_hash` in `model_gateway/src/policies/consistent_hashing.rs`) |
 
 A lender that states a request's place from the wrong text sends routing keys to other workers than classic does, and no test in the crate sees it.
@@ -277,7 +281,7 @@ Each request gives its own.
 The engine's task asks only the lists a host hands it beside the start, to fill their cells (the fifth job below).
 
 The engine's background task does what a host did by hand.
-Six of its jobs are built (`InProcess::run`), the six that section 8.1's step 2 lists:
+Seven of its jobs are built (`InProcess::run`), the seven that section 8.1's step 2 lists:
 
 1. the upkeep, once a second;
 
@@ -289,7 +293,9 @@ Six of its jobs are built (`InProcess::run`), the six that section 8.1's step 2 
 
 5. a model's cells filled ahead of its requests, for a host that handed its lists;
 
-6. deferred passes woken on the orders owed one after a starved promotion or a filing pass that emptied its queue (a controller's `Gateways::run` runs the same wake).
+6. deferred passes woken on the orders owed one after a starved promotion or a filing pass that emptied its queue (a controller's `Gateways::run` runs the same wake);
+
+7. the workers checked every 100 ms while a request waits, by the admission's part of the upkeep (`Gateways::run` runs the same check).
 
 A host that builds another load monitor hands its channel again (`engine.set_loads`): a channel ends with its monitor.
 
@@ -942,7 +948,7 @@ So is `least-cost` where it prices a worker with no report over the least cost, 
 So is `consistent-hash` under a bounded-load rule.
 So the `cache_aware`, `least_load`, `power_of_two` and `prefix_hash` presets hold such a request.
 
-A first attempt that states no demand and no budget is the exception over 16 workers or more, where every single place of the document is a draw of two.
+A first attempt that states no demand and no budget is the exception over 16 workers or more, where every single place of the document is a draw of two under no load limit.
 Its draw asks the rule of each worker drawn; the list is asked where the draws run out, and where it holds a data-parallel engine's ranks (section 5.6).
 
 A rule that takes none sheds the request ahead of a decision, under the rule's name.

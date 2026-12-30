@@ -6,7 +6,7 @@ use serde_json::{json, Value};
 use tokio::time::{sleep, timeout_at};
 
 use super::{rows, try_again, worker::mock_worker, Bed, Worker, POLL, START_TIMEOUT};
-use crate::{cell::Role, http};
+use crate::{cell::Role, http, script::MODEL};
 
 const MEMBERSHIP_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -54,6 +54,12 @@ impl Bed {
         let url = worker.url.clone();
         let role = worker.role();
         let bootstrap_port = worker.place.bootstrap_port;
+        let spec = &worker.place.spec;
+        // The gateway asks a provider for its models only with a key.
+        let provided = spec.is_provider().then(|| {
+            let model = spec.mock_flag_value("--model");
+            model.unwrap_or(MODEL).to_owned()
+        });
         if self.controller.is_some() {
             let workers: Vec<&Worker> = self
                 .workers
@@ -68,6 +74,10 @@ impl Bed {
             }
             if let Some(port) = bootstrap_port {
                 body["bootstrap_port"] = json!(port);
+            }
+            if let Some(model) = provided {
+                body["runtime_type"] = json!("external");
+                body["models"] = json!([{ "id": model, "provider": "openai" }]);
             }
             let client = self.client.clone();
             for gateway in self.gateway_urls() {

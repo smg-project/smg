@@ -26,6 +26,11 @@ use rustc_hash::{FxBuildHasher, FxHasher};
 /// Interned tenant identifier: `Arc<str>` gives O(1) cloning and pointer-based equality checks.
 pub type TenantId = Arc<str>;
 
+/// Where the access counters start. A lower stamp is a peer's use before this gateway's start, by
+/// the seconds (any `u32`) before it, or, just below, one after it that no eviction pass dates.
+/// 0 marks a node on the way to a prompt, which no use of its own ends at.
+pub(super) const FIRST_STAMP: u64 = 1 << 33;
+
 /// Pool entry for a tenant name; `align(64)` isolates it on its own cache line.
 #[repr(align(64))]
 struct InternedTenant {
@@ -306,19 +311,62 @@ impl NodeTenants {
         false
     }
 
-    /// Overwrites instead of taking the max: a string-tree stamp may come from another process's
-    /// clock through `Tree::from_snapshot`, and a local touch must be able to lower it.
-    #[inline]
-    pub(super) fn store_existing(&self, key: &TenantKey, timestamp: u64) {
-        if let Some(stamp) = self.entries.read().get(key) {
-            stamp.store(timestamp, Ordering::Relaxed);
+    /// [`Self::restamp`] whose first draw is an `epoch` drawn before. Inlines the uncontended case.
+    /// False only if `key` is not here at first. Else, by when the lock goes, its stamp is `epoch`
+    /// or a newer one: a removal that takes it after that wins.
+    #[inline(always)]
+    pub(super) fn restamp_drawn(
+        &self,
+        key: &TenantKey,
+        epoch: u64,
+        next: impl Fn() -> u64,
+    ) -> bool {
+        let entries = self.entries.read();
+        let Some(stamp) = entries.get(key) else {
+            return false;
+        };
+        let seen = stamp.load(Ordering::Relaxed);
+        #[cfg(test)]
+        tests::touch_order_tests::before_exchange();
+        if seen <= epoch
+            && stamp
+                .compare_exchange(seen, epoch, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+        {
+            return true;
         }
+        self.restamp_contended(entries, key, seen, epoch, next);
+        true
+    }
+
+    /// A stamp that moved after it was `seen` may still be an old one: the lock goes only where a
+    /// newer one stands.
+    #[cold]
+    #[inline(never)]
+    fn restamp_contended(
+        &self,
+        entries: RwLockReadGuard<'_, TenantEntries>,
+        key: &TenantKey,
+        seen: u64,
+        epoch: u64,
+        next: impl Fn() -> u64,
+    ) {
+        let raised = |stamp: &AtomicU64| stamp.fetch_max(epoch, Ordering::Relaxed) <= epoch;
+        if seen <= epoch && entries.get(key).is_some_and(raised) {
+            return;
+        }
+        drop(entries);
+        #[cfg(test)]
+        tests::touch_order_tests::before_second_look();
+        let mut drawn = Some(epoch);
+        self.restamp(key, || drawn.take().unwrap_or_else(&next));
     }
 
     /// Stamps `key` with `next` under the read lock; drops to the write lock only to lower a
     /// foreign stamp ahead of the local clock. When `seen > draw`, a second `next()` distinguishes
     /// a foreign stamp (`seen >= second`) from a concurrent local writer (`seen < second`);
     /// drawing again under `write()` prevents ABA and stale-epoch regressions.
+    /// Every local stamp is older than that draw, so `fetch_min` lowers only a foreign one.
     pub(super) fn restamp(&self, key: &TenantKey, mut next: impl FnMut() -> u64) {
         let is_foreign = self.entries.read().get(key).is_some_and(|stamp| {
             let draw = next();
@@ -327,7 +375,7 @@ impl NodeTenants {
         });
         if is_foreign {
             if let Some(stamp) = self.entries.write().get(key) {
-                stamp.store(next(), Ordering::Relaxed);
+                stamp.fetch_min(next(), Ordering::Relaxed);
             }
         }
     }
@@ -913,4 +961,4 @@ pub const MATCHED_TENANTS_CAP: usize = 8;
 
 #[cfg(test)]
 #[path = "../tests/unit/common/tests.rs"]
-mod tests;
+pub(super) mod tests;

@@ -43,9 +43,9 @@ use crate::{
                 Charges,
             },
             pd_admission,
-            pd_failure::{PdSide, SidePhase},
+            pd_failure::{deregistered_response, PdSide, SidePhase},
             placement::{CountAtSend, Placed, RequestEnd},
-            prefill_admission::{PrefillAhead, PrefillLoadGuard},
+            prefill_load::{PrefillAhead, PrefillLoadGuard},
             retry::mark_non_retryable,
             snapshot::WorkerRegistry,
         },
@@ -68,8 +68,9 @@ use crate::{
             sequential_pd::{execute_sequential_pd, DecodeBehindPrefill, SequentialPlan},
             utils::{
                 account_pd_side_failure,
-                stream_failure::UpstreamClass,
-                tonic_ext::{is_receive_bound_refusal, TonicResultExt, TonicStatusExt},
+                isolation::unfinished,
+                stream_failure::{cool_down_if_disconnected, UpstreamClass},
+                tonic_ext::{is_receive_bound_refusal, LogStatus, TonicResultExt, TonicStatusExt},
             },
             zmq_client::CacheSessionHeaders,
         },
@@ -126,7 +127,7 @@ fn plan_sub_requests_on(plan: &ExecutionPlan, runtime: Option<RuntimeType>) -> u
 /// A multimodal payload is one SHM segment the prefill unlinks on read, so it cannot go to n
 /// prefills.
 fn pd_fanout_width(request: &ProtoGenerateRequest, protocol: PdProtocol) -> Option<u32> {
-    if protocol.dispatch != PdDispatch::Parallel
+    if !protocol.dispatch.splits_samples()
         || request.has_mm_inputs()
         || request.has_vllm_media_refs()
     {
@@ -280,7 +281,13 @@ pub(crate) fn execute_plan<'a>(
                         |runtime| plan_sub_requests_on(&execution_plan, Some(runtime)),
                     )
                 };
-                pd_admission::admit_decode(decode, never_fits, &ctx.model_id, sub_requests).await?
+                let admission =
+                    pd_admission::admit_decode(decode, never_fits, &ctx.model_id, sub_requests)
+                        .await?;
+                if admission.as_ref().is_some_and(|claim| claim.waited) {
+                    pair_still_registered(ctx.workers.as_ref(), selection.worker_registry())?;
+                }
+                admission
             }
             None => None,
         };
@@ -744,6 +751,21 @@ fn batch_decode_sent(
     let decode = workers.decode()?;
     behind.guards.map_decode(|ahead| decode.sent(ahead));
     Some(Instant::now())
+}
+
+/// A side can leave the registry while its request waits for a decode room.
+fn pair_still_registered(
+    workers: Option<&WorkerSelection>,
+    registry: &WorkerRegistry,
+) -> Result<(), Response> {
+    let prefill = workers.and_then(WorkerSelection::prefill_worker);
+    let decode = workers.and_then(WorkerSelection::decode_worker);
+    for (side, worker) in [(PdSide::Prefill, prefill), (PdSide::Decode, decode)] {
+        if let Some(gone) = worker.filter(|worker| !registry.is_current_handle(worker)) {
+            return Err(deregistered_response(side, gone.as_ref()));
+        }
+    }
+    Ok(())
 }
 
 #[expect(clippy::too_many_arguments)]
@@ -1229,14 +1251,18 @@ pub(super) fn launch_encode_dispatch(
     );
 
     let outcomes = sends.map(|join_res| match join_res {
-        Ok(outcome) => outcome.map_err(EncodeDispatchFailure::Transport),
+        Ok(outcome) => outcome,
         Err(join_err) => {
+            let logged = unfinished(&join_err);
             error!(
                 function = "execute_epd_dispatch",
-                error = %join_err,
-                "Encode dispatch task panicked after EPD dispatch"
+                error = logged,
+                "Encode dispatch task did not finish after EPD dispatch"
             );
-            Err(EncodeDispatchFailure::Transport(join_err.to_string()))
+            Err(EncodeDispatchFailure::Quoting {
+                message: join_err.to_string(),
+                logged: logged.to_string(),
+            })
         }
     });
     let (failed_tx, failed_rx) = watch::channel(None);
@@ -1284,9 +1310,10 @@ async fn supervise_encode_sends(
         };
         error!(
             function = "execute_epd_dispatch",
-            error = %failure,
+            error = %failure.logged(),
             "Backend encode dispatch failed after EPD dispatch; the prefill side's wait ends on it"
         );
+        debug!(error = %failure, "Encode dispatch failure text");
         failed.send_if_modified(|failed| {
             if failed.is_none() {
                 *failed = Some(failure);
@@ -1559,6 +1586,7 @@ pub(super) async fn execute_single(
 
     let stream = result.map_err(|e| {
         if let Some(worker) = workers.single() {
+            cool_down_if_disconnected(Some(worker), &e);
             UpstreamClass::account_dispatch_failure(
                 worker.worker_type().as_metric_label(),
                 worker.connection_mode().as_metric_label(),
@@ -1605,10 +1633,12 @@ pub(crate) fn start_failure_response(
     description: &str,
     code: &str,
 ) -> Response {
+    debug!(function = function, error = %e, "Worker failure text");
+    let logged = LogStatus(e);
     // The media failed, not the worker: another worker fetching the same URL would meet the same
     // host, so the request is not replayed.
     if let Some(fault) = e.media_fault() {
-        warn!(function = function, error = %e, ?fault, "{}: the request's media failed", description);
+        warn!(function = function, error = %logged, ?fault, "{}: the request's media failed", description);
         let mut response = e.to_http_error(e.media_code().as_str(), e.media_message(fault));
         mark_non_retryable(&mut response);
         return response;
@@ -1616,7 +1646,7 @@ pub(crate) fn start_failure_response(
     if let Some(response) = e.constraint_failure_response() {
         warn!(
             function = function,
-            error = %e,
+            error = %logged,
             "{}: the engine could not continue the request under its constraint",
             description
         );
@@ -1625,16 +1655,16 @@ pub(crate) fn start_failure_response(
     if let Some(response) = e.constraint_refusal_response() {
         warn!(
             function = function,
-            error = %e,
+            error = %logged,
             "{}: the worker refused the request's constraint",
             description
         );
         return response;
     }
     if e.http_status().is_client_error() {
-        warn!(function = function, error = %e, "{}: engine rejected the request", description);
+        warn!(function = function, error = %logged, "{}: engine rejected the request", description);
     } else {
-        error!(function = function, error = %e, "{}", description);
+        error!(function = function, error = %logged, "{}", description);
     }
     let detail = e.client_message();
     let mut response = e.to_http_error(code, format!("{description}: {detail}"));
@@ -1688,7 +1718,7 @@ async fn execute_embed(
     workers: &WorkerSelection,
     ledger: &AttemptLedger,
 ) -> Result<ExecutionResult, Response> {
-    use futures::future::join_all;
+    use futures::{future::join_all, TryFutureExt};
 
     let client = &*clients.single_or_mismatch("execute_embed")?;
 
@@ -1698,7 +1728,9 @@ async fn execute_embed(
         if let Some(worker) = worker {
             WorkerMetrics::record_worker_request(worker.as_ref());
         }
-        client.embed(request, counts.next().unwrap_or_default())
+        client
+            .embed(request, counts.next().unwrap_or_default())
+            .inspect_err(move |status| cool_down_if_disconnected(worker, status))
     });
     let answers = if calls.len() <= MAX_IN_FLIGHT_EMBED_CALLS {
         join_all(calls).await
@@ -2539,9 +2571,10 @@ pub(crate) fn retire_pd_side(
                     side = side.name(),
                     worker = worker.redacted_url(),
                     cause,
-                    error = %error,
+                    error = %LogStatus(&error),
                     "Abandoned PD side failed after its request had given up on it"
                 );
+                debug!(side = side.name(), error = %error, "Worker failure text");
             }
             Err(error) => {
                 debug!(
@@ -2732,7 +2765,7 @@ fn encode_failure_verdict(
         worker = worker.redacted_url(),
         worker_type = metrics_labels::WORKER_PREFILL,
         phase,
-        error = %failure,
+        error = %failure.logged(),
         "PD prefill side given up on: the request's encode dispatch failed, so its embedding is not coming"
     );
     if let EncodeDispatchFailure::Status(status) = failure {
@@ -6525,13 +6558,12 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_sequential_dispatch_holds_nothing_for_a_classic_pairs_decode() {
+    fn a_sequential_dispatch_holds_nothing_for_a_decode_no_end_is_owed_of() {
         use crate::{
-            config::types::PolicyConfig,
             policies::PolicyRegistry,
             routers::common::placement::{
                 select_pair,
-                tests::{hearing_pairs_on, one_pair, pairs_of, MODEL},
+                tests::{engine_registry, hearing_pairs_on, one_pair, pairs_of, placing, MODEL},
                 PlacementInputs, Stated,
             },
         };
@@ -6561,13 +6593,13 @@ pub(crate) mod tests {
             }
         };
 
-        let classic = PolicyRegistry::new(PolicyConfig::RoundRobin);
+        let owed_nothing = placing("round_robin");
         assert!(!decode_guard_is_made_ahead(
             &plan,
-            &selected(&classic, RuntimeType::Vllm)
+            &selected(&owed_nothing, RuntimeType::Vllm)
         ));
 
-        let by_engine = PolicyRegistry::new(PolicyConfig::RoundRobin);
+        let by_engine = engine_registry();
         let _heard = hearing_pairs_on(&by_engine, true);
         assert!(decode_guard_is_made_ahead(
             &plan,
@@ -6601,7 +6633,7 @@ pub(crate) mod tests {
         );
         assert!(!decode_guard_is_made_ahead(
             &batch,
-            &selected(&classic, RuntimeType::Vllm)
+            &selected(&owed_nothing, RuntimeType::Vllm)
         ));
     }
 
@@ -7978,19 +8010,16 @@ pub(crate) mod tests {
         use smg_worker::identity::basic::WorkerLoadGuard;
         use tokio::net::TcpListener;
 
-        use crate::{
-            config::types::PolicyConfig,
-            policies::PolicyRegistry,
-            routers::{
-                common::{
-                    placement::{
-                        hold::placed_or_limited, tests::engine_on, PlacementInputs, RequestEnd,
-                        Stated,
-                    },
-                    snapshot::WorkerRegistry,
+        use crate::routers::{
+            common::{
+                placement::{
+                    hold::placed_or_limited,
+                    tests::{engine_on, engine_registry},
+                    PlacementInputs, RequestEnd, Stated,
                 },
-                grpc::{backend_client::BackendClient, client::GrpcClient},
+                snapshot::WorkerRegistry,
             },
+            grpc::{backend_client::BackendClient, client::GrpcClient},
         };
 
         #[derive(Debug)]
@@ -8037,7 +8066,7 @@ pub(crate) mod tests {
         )
         .expect("a policy document");
         let spec = AppliedSpec::validate_in(&document, &stages, &[]).expect("valid");
-        let policies = PolicyRegistry::new(PolicyConfig::RoundRobin);
+        let policies = engine_registry();
         engine_on(&policies, spec);
         let registry = WorkerRegistry::new();
         let regular = BasicWorkerBuilder::new("grpc://w:30000")
@@ -8210,29 +8239,26 @@ pub(crate) mod tests {
         };
         use tokio::net::TcpListener;
 
-        use crate::{
-            config::types::PolicyConfig,
-            policies::PolicyRegistry,
-            routers::{
-                common::{
-                    pair_index::PdWire,
-                    placement::{
-                        select_pair, tests::engine_on, PipelinePin, PlacementInputs, Stated,
-                        WireConstraint,
-                    },
-                    prefill_admission::hold_unbounded,
-                    snapshot::{WorkerRegistry, WorkerRegistryExt},
+        use crate::routers::{
+            common::{
+                pair_index::PdWire,
+                placement::{
+                    select_pair,
+                    tests::{engine_on, engine_registry},
+                    PipelinePin, PlacementInputs, Stated, WireConstraint,
                 },
-                grpc::{
-                    backend_client::BackendClient,
-                    client::GrpcClient,
-                    common::stages::{
-                        cache_partition::CachePartitionDemand,
-                        worker_selection::{WorkerSelectionMode, WorkerSelectionStage},
-                        ContextRequirements,
-                    },
-                    context::{LoadGuards, RoutingSnapshot},
+                prefill_load::hold_unbounded,
+                snapshot::{WorkerRegistry, WorkerRegistryExt},
+            },
+            grpc::{
+                backend_client::BackendClient,
+                client::GrpcClient,
+                common::stages::{
+                    cache_partition::CachePartitionDemand,
+                    worker_selection::{WorkerSelectionMode, WorkerSelectionStage},
+                    ContextRequirements,
                 },
+                context::{LoadGuards, RoutingSnapshot},
             },
         };
 
@@ -8281,7 +8307,7 @@ pub(crate) mod tests {
         decode_profile.score = vec!["batch_outcomes".into()];
         decode_profile.pick = "best".into();
         let spec = AppliedSpec::validate_in(&document, &stages, &[]).expect("valid");
-        let policies = Arc::new(PolicyRegistry::new(PolicyConfig::RoundRobin));
+        let policies = Arc::new(engine_registry());
         engine_on(&policies, spec);
 
         let registry = Arc::new(WorkerRegistry::new());
@@ -8357,6 +8383,7 @@ pub(crate) mod tests {
             language_model_reads_grids: false,
             cache_partition: CachePartitionDemand::default(),
             runtime_pin: None,
+            compiled_reading: false,
         };
         let wire = WireConstraint {
             runtime: RuntimeType::Vllm,
@@ -8805,3 +8832,7 @@ mod classic_sticky_rank_rows;
 #[cfg(test)]
 #[path = "../../../../../tests/unit/routers/grpc/common/stages/request_execution/batch_decode_sent.rs"]
 mod batch_decode_sent;
+
+#[cfg(test)]
+#[path = "../../../../../tests/unit/routers/grpc/common/stages/request_execution/transport_cooldown.rs"]
+mod transport_cooldown;

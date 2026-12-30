@@ -1035,7 +1035,6 @@ impl Deciding {
             ..
         } = &self.reads;
         let term = lead.leading(now).ok_or(Reason::NotLeader)?;
-        let mut late = false;
         if request.says_more() {
             if request.has_text() {
                 counts.texts.fetch_add(1, Ordering::Relaxed);
@@ -1046,7 +1045,7 @@ impl Deciding {
                 // id's fingerprint could end another request's lease.
                 match request.decode_of() {
                     Some(lease) => self.decode_asked_again(gateway, lease),
-                    None => late = self.asked_again(request, gateway, received),
+                    None => self.asked_again(request, gateway, now),
                 }
             }
         }
@@ -1054,33 +1053,14 @@ impl Deciding {
             return Err(Reason::Unspecified);
         }
         let taken = DecisionCall::at(request, gateway, term, received, now);
-        let taken = taken.ok_or(Reason::BudgetGoneOnArrival)?;
-        // A later ask of this request holds its lease: a pick here would be a second one.
-        if late {
-            return Err(Reason::Unspecified);
-        }
-        Ok((term, taken))
+        Ok((term, taken.ok_or(Reason::BudgetGoneOnArrival)?))
     }
 
     #[cold]
-    fn asked_again(&self, request: &Checked, gateway: GatewayId, received: Instant) -> bool {
-        use crate::store::memory::CountAskedAgain;
-
-        struct DeciderAgain<'a>(&'a DecideStats);
-
-        impl CountAskedAgain for DeciderAgain<'_> {
-            fn record(&self, ended: bool) {
-                self.0.again[usize::from(ended)].fetch_add(1, Ordering::Relaxed);
-            }
-        }
-
+    fn asked_again(&self, request: &Checked, gateway: GatewayId, now: Instant) {
         let Reads { store, counts, .. } = &self.reads;
-        store.asked_again_counted(
-            gateway,
-            fingerprint(request.id()),
-            Some(received),
-            DeciderAgain(counts),
-        )
+        let ended = store.asked_again(gateway, fingerprint(request.id()), now);
+        counts.again[usize::from(ended)].fetch_add(1, Ordering::Relaxed);
     }
 
     #[cold]

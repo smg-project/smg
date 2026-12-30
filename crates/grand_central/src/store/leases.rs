@@ -78,15 +78,7 @@ pub struct PickRecord {
     /// The marks are a bit each, in one byte, so the record stays 40 bytes.
     #[cfg(feature = "controller")]
     marks: u8,
-    /// One more than the whole [`WAIT_UNIT`]s from the receipt of the lease's ask to its issue,
-    /// `u8::MAX` for any longer wait, and 0 where no decision stated it.
-    #[cfg(feature = "controller")]
-    waited: u8,
 }
-
-/// The longest answer wait a gateway can be configured with, 50 ms, is fewer than `u8::MAX` of them.
-#[cfg(feature = "controller")]
-const WAIT_UNIT: Duration = Duration::from_micros(256);
 
 impl PickRecord {
     #[cfg(feature = "controller")]
@@ -185,7 +177,6 @@ impl PickRecord {
 #[cfg(feature = "controller")]
 impl PickRecord {
     const RESTORED: u8 = 1 << 4;
-    const LISTED: u8 = 1 << 5;
 
     pub(crate) const fn restored(&self) -> bool {
         self.marks & Self::RESTORED != 0
@@ -195,35 +186,6 @@ impl PickRecord {
     pub(crate) const fn as_restored(mut self) -> Self {
         self.marks |= Self::RESTORED;
         self
-    }
-
-    /// A `Hello` listed the lease with a side sent: its answer arrived, so no retry ends it.
-    pub(crate) const fn listed(&self) -> bool {
-        self.marks & Self::LISTED != 0
-    }
-
-    #[must_use]
-    pub(crate) const fn as_listed(mut self) -> Self {
-        self.marks |= Self::LISTED;
-        self
-    }
-
-    #[must_use]
-    pub(crate) fn having_waited(mut self, waited: Duration) -> Self {
-        let units = waited.as_micros() / WAIT_UNIT.as_micros();
-        self.waited = u8::try_from(units + 1).unwrap_or(u8::MAX);
-        self
-    }
-
-    /// Whether the lease's ask waited for `span` or longer; `None` where the wait on record is too
-    /// coarse to say.
-    pub(crate) fn waited_for(&self, span: Duration) -> Option<bool> {
-        let whole = WAIT_UNIT * u32::from(self.waited.saturating_sub(1));
-        if span <= whole {
-            return Some(true);
-        }
-        let known = self.waited != 0 && self.waited != u8::MAX;
-        (known && span >= whole + WAIT_UNIT).then_some(false)
     }
 
     pub(crate) const fn issued_after(&self) -> u64 {
@@ -243,13 +205,12 @@ impl PickRecord {
 
 #[cfg(feature = "controller")]
 const _: () = {
-    const MARKS: [u8; 6] = [
+    const MARKS: [u8; 5] = [
         PickRecord::BOOKED,
         PickRecord::UNTAKEN,
         PickRecord::ISSUE_COUNTED,
         PickRecord::REPLAYED,
         PickRecord::RESTORED,
-        PickRecord::LISTED,
     ];
     let (mut seen, mut at) = (0_u8, 0);
     while at < MARKS.len() {

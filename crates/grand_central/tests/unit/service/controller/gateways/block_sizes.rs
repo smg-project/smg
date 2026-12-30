@@ -7,6 +7,7 @@ use crate::{
     document::spec::{AppliedSpec, PolicySpec},
     service::elector::Elector,
     store::MemoryStore,
+    tests::logs::subscribe,
     worker_host::{tests::block_size_of_record, KvTables},
 };
 
@@ -32,8 +33,6 @@ impl io::Write for Logged {
     }
 }
 
-/// Keep a second subscriber registered so the first thread at the callsite cannot decide
-/// whether the line is enabled for all threads.
 fn swept_twice(gateways: &Gateways) -> String {
     let lines = Logged::default();
     let writer = lines.clone();
@@ -41,8 +40,7 @@ fn swept_twice(gateways: &Gateways) -> String {
         .with_ansi(false)
         .with_writer(move || writer.clone())
         .finish();
-    let _beside = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
-    let _kept = tracing::subscriber::set_default(subscriber);
+    let _kept = subscribe(subscriber);
     for _ in 0..2 {
         gateways.sweep(Instant::now());
     }

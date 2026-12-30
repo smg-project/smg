@@ -27,7 +27,7 @@ fn the_pair_default_lifts_overload_only_for_partners_that_need_it() {
         (false, [busy, open], [0, 1], vec![1, 1]),
     ] {
         let mut spec = capacity_spec(
-            "plan: pd-pair, profile: { prefill: steer, decode: other }, shadow: { decode: bare }",
+            "plan: pd-pair, profile: { prefill: steer, decode: other }, compare: { decode: bare }",
         );
         if !veto {
             spec.profiles.get_mut("other").expect("decode").filter = vec!["healthy".into()];
@@ -83,7 +83,7 @@ fn the_pair_default_lifts_overload_only_for_partners_that_need_it() {
 fn both_shadows_and_a_later_decode_use_the_promoted_pairs_refusal() {
     let spec = capacity_spec(
         "plan: pd-pair, profile: { prefill: other, decode: other }, \
-         shadow: { prefill: bare, decode: refuse }",
+         compare: { prefill: bare, decode: refuse }",
     );
     let engine = spec.validate().expect("only the shadow pair refuses");
     let (req, pool, cx) = (facts(1), PoolFacts::default(), Constraints::default());

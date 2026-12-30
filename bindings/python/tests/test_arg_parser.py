@@ -856,7 +856,7 @@ class TestParseRouterArgs:
         defaults = parse_router_args([])
         assert defaults.cache_boundaries == []
         assert defaults.cache_index == "tree"
-        assert defaults.cache_ttl_secs == 180
+        assert defaults.cache_ttl_secs is None
 
     def test_parse_worker_overload_args(self):
         """Both overload flags round-trip, and both default as the Rust CLI does.
@@ -2061,6 +2061,12 @@ class TestHelpGroups:
         groups = self.options_by_group()
         assert flag in groups["Worker Configuration"], f"{flag} is listed under another heading"
         assert flag not in groups["PD/EPD Disaggregation"]
+
+
+def test_http2_connection_window_default_and_override():
+    assert parse_router_args([]).http2_connection_window_bytes is None
+    args = parse_router_args(["--http2-connection-window-bytes", "8388608"])
+    assert args.http2_connection_window_bytes == 8 * 1024 * 1024
 
 
 class TestConnectionTimeouts:

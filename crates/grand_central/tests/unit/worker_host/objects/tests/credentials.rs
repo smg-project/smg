@@ -304,10 +304,9 @@ fn http2_probe_client_selects_only_discovered_clear_text_http2_rows_not_already_
 
 #[test]
 fn http2_probe_client_logs_construction_error_and_retries_after_tls_reload() {
-    use tracing::{
-        subscriber::{self, NoSubscriber},
-        Dispatch, Level,
-    };
+    use tracing::Level;
+
+    use crate::tests::logs::subscribe;
 
     let unbuilt = clients_with(Some(b"no PEM"));
     let probe_pool = HttpPoolConfig {
@@ -337,8 +336,7 @@ fn http2_probe_client_logs_construction_error_and_retries_after_tls_reload() {
         .without_time()
         .with_writer(log.reopen().expect("reopen log"))
         .finish();
-    let _beside = Dispatch::new(NoSubscriber::default());
-    let _kept = subscriber::set_default(subscriber);
+    let _kept = subscribe(subscriber);
 
     assert!(objects.http2_probe_client(&id).is_none());
     let logged = std::fs::read_to_string(log.path()).expect("read log");

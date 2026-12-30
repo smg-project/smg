@@ -11,7 +11,7 @@ use std::{
 
 pub use engine_zmq_client::protocol::sglang::request::EncoderDispatchErrorReq;
 use engine_zmq_client::{codec::encode_msgpack, connector::SglangClient, EngineId};
-use tracing::warn;
+use tracing::{debug, warn};
 
 /// A `Send` boxed future, the shape a dispatcher's calls take.
 pub type EncodeFuture<T> = Pin<Box<dyn Future<Output = T> + Send + 'static>>;
@@ -159,9 +159,10 @@ impl EncodeNotice {
         let Some(rank) = rank else {
             warn!(
                 rid = %error.rid,
-                error = %error.error_msg,
+                error_bytes = error.error_msg.len(),
                 "encode dispatch failed for a request that never reached the scheduler; dropped"
             );
+            debug!(rid = %error.rid, error = %error.error_msg, "encode dispatch failure text");
             return;
         };
         let payload = match encode_msgpack(&error) {

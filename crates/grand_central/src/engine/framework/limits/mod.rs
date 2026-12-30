@@ -62,6 +62,13 @@ pub(crate) const AMOUNTS: [LimitAmount; 6] = [
 
 const INPUT_PARTS: [LimitAmount; 2] = [LimitAmount::UncachedTokens, LimitAmount::CachedTokens];
 
+/// A ticket's record has no cached part, so its turn never refunds a cached budget.
+pub(super) const REFUNDABLE: [LimitAmount; 3] = [
+    LimitAmount::Tokens,
+    LimitAmount::UncachedTokens,
+    LimitAmount::InputTokens,
+];
+
 const PLAIN: usize = 2;
 
 const EVERY: usize = AMOUNTS.len();
@@ -666,6 +673,9 @@ pub(crate) struct Limit {
     burst_s: u32,
     follows: bool,
     state: OnceLock<Arc<State>>,
+    /// The first spec from which this limit has carried each refundable budget without a break;
+    /// `u64::MAX` for a budget that it does not state.
+    carried_since: [AtomicU64; REFUNDABLE.len()],
     latched: AtomicU8,
     said: AtomicU8,
     superseded: Superseded,
@@ -688,6 +698,7 @@ impl Limit {
             burst_s: AdmissionRateLimit::MOST_BURST_SECONDS,
             follows: false,
             state: OnceLock::new(),
+            carried_since: array::from_fn(|_| AtomicU64::new(u64::MAX)),
             latched: AtomicU8::new(0),
             said: AtomicU8::new(0),
             superseded: Superseded::new(),
@@ -829,6 +840,22 @@ impl Limit {
             .get_or_init(|| Arc::new(State::new(self.by, self.by_kind)))
     }
 
+    /// Call as spec `number` takes this limit; [`Self::succeed`] then keeps the older stamps.
+    pub(crate) fn held_under(&self, number: u64) {
+        let states = self.budget.states();
+        for (stamp, amount) in self.carried_since.iter().zip(REFUNDABLE) {
+            if states[amount as usize] {
+                stamp.store(number, Relaxed);
+            }
+        }
+    }
+
+    pub(crate) fn carried_since(&self) -> [u64; REFUNDABLE.len()] {
+        self.carried_since
+            .each_ref()
+            .map(|stamp| stamp.load(Relaxed))
+    }
+
     /// Call ahead of this limit's first charge; the engine settles `standing` ahead of the swap so
     /// its amounts pay the time before the push.
     pub(crate) fn succeed(&self, standing: &Self) {
@@ -837,6 +864,13 @@ impl Limit {
             && self.state.set(Arc::clone(standing.state())).is_ok()
         {
             mark_superseded(&standing.superseded);
+            let states = self.budget.states();
+            let stamps = self.carried_since.iter().zip(standing.carried_since());
+            for ((stamp, since), amount) in stamps.zip(REFUNDABLE) {
+                if states[amount as usize] && since != u64::MAX {
+                    stamp.store(since, Relaxed);
+                }
+            }
         }
     }
 

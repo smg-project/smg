@@ -68,8 +68,9 @@ pub struct TokenizerConfigRequest {
     /// the step succeeds on a duplicate and uses the existing ID.
     #[serde(default)]
     pub fail_on_duplicate: bool,
-    /// Worker registration sets this so a new entry is released with the model's last worker.
-    /// Startup and operator requests leave it false.
+    /// Worker registration sets this: a new entry is released with the model's last worker, and a
+    /// source that does not load falls back to a gRPC worker's bundle. Startup and operator
+    /// requests leave it false.
     #[serde(skip)]
     pub for_worker: bool,
 }
@@ -1079,7 +1080,7 @@ impl StepExecutor<TokenizerWorkflowData> for LoadTokenizerStep {
         let chat_template = config.chat_template_path.clone();
         let cache_config = config.cache_config.clone();
         let for_worker = config.for_worker;
-        let attempt = context.attempt();
+        let attempt = for_worker.then(|| context.attempt());
 
         let result = app_context
             .tokenizer_registry
@@ -1141,7 +1142,8 @@ impl StepExecutor<TokenizerWorkflowData> for LoadTokenizerStep {
     }
 }
 
-/// Try a local path or Hugging Face first, then a gRPC worker bundle on failure.
+/// Try a local path or Hugging Face first. On failure only a worker's load, which gives its
+/// `worker_attempt`, tries a gRPC worker bundle: a startup or operator source loads or fails.
 /// With remote code enabled, a `ChatTemplateLoadError` skips the fallback even for
 /// an untrusted registration source.
 async fn load_tokenizer(
@@ -1151,7 +1153,7 @@ async fn load_tokenizer(
     source: &str,
     chat_template: Option<&str>,
     cache_cfg: Option<TokenizerCacheConfig>,
-    attempt: u32,
+    worker_attempt: Option<u32>,
 ) -> Result<Arc<dyn Tokenizer>, String> {
     let config = &app_context.router_config;
     // Only the source selected at startup may execute checkpoint code.
@@ -1198,10 +1200,10 @@ async fn load_tokenizer(
             return Err(error.to_string())
         }
         Err(local_err) => {
-            debug!(
-                    "Local tokenizer load failed for source '{}', attempting to fetch from worker. Error: {:?}",
-                    source, local_err
-                );
+            debug!("Local tokenizer load failed for source '{source}': {local_err:?}");
+            let Some(attempt) = worker_attempt else {
+                return Err(local_err.to_string());
+            };
 
             fetch_tokenizer_from_worker(
                 app_context,
@@ -1669,10 +1671,31 @@ async fn install_bundle(
 ) -> Result<Arc<dyn Tokenizer>, String> {
     let chat_template_path = chat_template_path.map(str::to_owned);
     let trust_remote_code = app_context.router_config.trust_remote_code;
-    let (tokenizer, mm_config) = on_the_pool(move || {
+    let bundle = Arc::new(bundle);
+    let (packed, held) = (Arc::clone(&bundle), Arc::clone(&bundle));
+    // A bundle with no digest is not shared: its parse below reports what is wrong with it.
+    let content = on_the_pool(move || packed.content_sha256().ok()).await;
+    let template = chat_template_path.clone();
+    let read = move || FilesRead::of_bundle(content.as_deref()?, template.as_deref());
+    let read_config =
+        move || tokenizer_bundle::with_extracted_bundle(&held, try_load_multimodal_config);
+    let parse = move || {
         load_tokenizer_from_bundle(&bundle, chat_template_path.as_deref(), trust_remote_code)
-    })
-    .await?;
+    };
+    let mut parsed = None;
+    let parsed_here = &mut parsed;
+    let tokenizer = tokenizer_shares::shares(trust_remote_code.then_some(true))
+        .load(read, || async move {
+            let (tokenizer, mm_config) = on_the_pool(parse).await?;
+            *parsed_here = Some(mm_config);
+            Ok::<_, String>(tokenizer)
+        })
+        .await?;
+    let mm_config = match parsed {
+        Some(mm_config) => mm_config,
+        // The tokenizer was parsed for another name: only the config is still to be read.
+        None => on_the_pool(read_config).await?,
+    };
     match mm_config {
         Some(cfg) => {
             app_context

@@ -5436,6 +5436,7 @@ mod fast_json {
         ResponseInput, ResponseInputOutputItem, ResponsesRequest, ResponsesRequestField,
         SimpleInputMessageTypeTag, StringOrContentParts, SummaryTextContent,
     };
+    use crate::rerank::fast_json::trim_spare;
 
     pub(crate) type ResponsesPoll = std::task::Poll<
         Result<crate::validated::ValidatedJson<ResponsesRequest>, axum::response::Response>,
@@ -5788,7 +5789,10 @@ mod fast_json {
                 out.push_str(body.get(seg..i)?);
             }
             match *bytes.get(i)? {
-                b'"' => return Some((out, body.get(i + 1..)?)),
+                b'"' => {
+                    trim_spare(&mut out);
+                    return Some((out, body.get(i + 1..)?));
+                }
                 b'\\' => {
                     let asc = match *bytes.get(i + 1)? {
                         e @ (b'"' | b'\\' | b'/') => e,

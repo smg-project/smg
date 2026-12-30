@@ -3497,14 +3497,14 @@ fn validate_non_trivial_tool_choice(
     };
     let not_declared = |name: &str| {
         invalid_at(
-            "tool_choice.tools",
+            "tool_choice.allowed_tools.tools",
             "tool_choice_tool_not_found",
             format!("Invalid value for 'tool_choice.allowed_tools.tools': tool '{name}' not found in 'tools'."),
         )
     };
     let no_function = |tool_ref: &ToolReference| {
         invalid_at(
-            "tool_choice.tools",
+            "tool_choice.allowed_tools.tools",
             "tool_choice_invalid_tool_type",
             format!(
                 "Invalid value for 'tool_choice.allowed_tools.tools': Chat Completion API only supports function tools, got '{}'.",
@@ -3523,7 +3523,7 @@ fn validate_non_trivial_tool_choice(
         )),
         ToolChoice::AllowedTools { mode, .. } if mode != "auto" && mode != "required" => {
             Err(invalid_at(
-                "tool_choice.mode",
+                "tool_choice.allowed_tools.mode",
                 "tool_choice_invalid_mode",
                 format!(
                     "Invalid value for 'tool_choice.allowed_tools.mode': must be 'auto' or 'required', got '{mode}'."
@@ -4179,8 +4179,16 @@ impl<'v_a> ValidateArgs<'v_a> for ChatCompletionRequest {
 }
 
 impl GenerationRequest for ChatCompletionRequest {
+    fn second_send(&self) -> crate::common::SecondSend {
+        crate::second_send::judged(self)
+    }
+
     fn rid(&self) -> Option<&str> {
         self.rid.as_deref()
+    }
+
+    fn hides_first_token(&self) -> bool {
+        !self.stream_reasoning || self.other.get("include_reasoning") == Some(&Value::Bool(false))
     }
 
     fn max_output_tokens(&self) -> Option<u32> {

@@ -8,7 +8,7 @@ use smg_worker::{
 
 use super::{normalize_model_key, LoadBalancingPolicy, PolicyRegistry, SelectWorkerInfo};
 use crate::{
-    policies::kv_index::{
+    kv_events::{
         event_monitor::KvEventMonitor,
         index_backend::{KvIndex, WorkerBlocks},
     },

@@ -56,6 +56,7 @@ use crate::{
         Journal, MembershipChange, MemoryStore, Position, Registrant, StoreCheckpoint, WorkerFacts,
         WorkerPatch, WorkerRow, WorkerStatus,
     },
+    tests::logs::subscribe,
     worker_host::{tests::stand, Members, Objects},
 };
 
@@ -598,8 +599,7 @@ async fn a_membership_entry_with_no_wire_form_is_logged_once_and_told_to_no_watc
         .with_ansi(false)
         .with_writer(move || writer.clone())
         .finish();
-    let _beside = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
-    let _kept = tracing::subscriber::set_default(subscriber);
+    let _kept = subscribe(subscriber);
 
     let leader = leader();
     let id = leader.register(0, 1, "model-a");

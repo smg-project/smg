@@ -12,7 +12,7 @@ use crate::{
 
 impl Remembered {
     pub(in crate::store::memory) fn held(&self) -> (usize, usize) {
-        let held = |tables: &Tables| (tables.leases.len(), tables.order.len());
+        let held = |tables: &Tables| (tables.leases.len(), tables.places());
         self.0.as_deref().map_or((0, 0), held)
     }
 
@@ -54,8 +54,17 @@ fn keep(table: &mut Remembered, id: u64, ended: Instant) -> bool {
     table.keep(key, single(key, ended), false, (false, 0, 0, false), ended)
 }
 
+fn keep_again(table: &mut Remembered, key: Key, ended: Instant) -> bool {
+    let ends = (false, true);
+    table.keep_as(key, single(key, ended), ends, (false, 0, 0, false), ended)
+}
+
 fn remembers(table: &mut Remembered, id: u64, now: Instant) -> bool {
-    table.get(&key(1, id), now).is_some()
+    remembers_of(table, 1, id, now)
+}
+
+fn remembers_of(table: &mut Remembered, gateway: u64, id: u64, now: Instant) -> bool {
+    table.get(&key(gateway, id), now).is_some()
 }
 
 #[test]
@@ -70,6 +79,71 @@ fn a_file_remembers_the_last_4096_ends_and_the_oldest_leaves_first() {
     assert!(!remembers(&mut table, 1, t0), "the first end left");
     assert!(remembers(&mut table, 2, t0), "the second stands");
     assert!(remembers(&mut table, ends, t0), "and so does the last");
+
+    // A repeat's place leaves ahead of every one a deadline made, and takes none of theirs.
+    assert!(!keep_again(&mut table, key(2, 1), t0));
+    assert!(!remembers_of(&mut table, 2, 1, t0) && remembers(&mut table, 2, t0));
+    let mut table = Remembered::default();
+    for id in 1..ends - 1 {
+        keep(&mut table, id, t0);
+    }
+    assert!(!keep_again(&mut table, key(2, 1), t0));
+    assert!(!keep_again(&mut table, key(2, 2), t0));
+    assert!(!remembers_of(&mut table, 2, 1, t0) && remembers_of(&mut table, 2, 2, t0));
+    keep(&mut table, ends, t0);
+    assert!(!remembers_of(&mut table, 2, 2, t0) && remembers(&mut table, 1, t0));
+    assert_eq!(table.held(), (REMEMBERED, REMEMBERED));
+
+    // Of the gateways that repeat, the one with the most places gives up its oldest.
+    let mut table = Remembered::default();
+    let of = |table: &mut Remembered, gateway: u64| {
+        let stands = |id: &u64| remembers_of(table, gateway, *id, t0);
+        (1..=2 * ends).filter(stands).collect::<Vec<_>>()
+    };
+    for (gateway, repeats) in [(1, 2), (2, ends - 1)] {
+        for id in 1..=repeats {
+            keep_again(&mut table, key(gateway, id), t0);
+        }
+    }
+    assert_eq!(of(&mut table, 1), [1, 2]);
+    assert_eq!(of(&mut table, 2), (3..ends).collect::<Vec<_>>());
+    for id in 1..=2 * ends {
+        keep_again(&mut table, key(3, id), t0);
+    }
+    assert_eq!(of(&mut table, 1), [1, 2]);
+    let [second, third] = [2, 3].map(|gateway| of(&mut table, gateway).len());
+    assert_eq!((second, third), (REMEMBERED / 2 - 1, REMEMBERED / 2 - 1));
+    table.forget_gateways(&[GatewayId(3)]);
+    let left = REMEMBERED / 2 + 1;
+    assert_eq!(table.held(), (left, left), "one that goes takes its places");
+    table.forget_gateways(&[GatewayId(1), GatewayId(2)]);
+    assert_eq!((table.held(), table.room()), ((0, 0), (0, 0)));
+
+    // A gone gateway's count leaves too, so it cannot block eviction at the bound.
+    let mut table = Remembered::default();
+    keep(&mut table, 1, t0);
+    for id in 1..REMEMBERED as u64 {
+        keep_again(&mut table, key(3, id), t0);
+    }
+    table.forget_gateways(&[GatewayId(3)]);
+    assert_eq!(table.held(), (1, 1));
+    for (gateway, count) in [(2, REMEMBERED / 2 - 1), (4, REMEMBERED / 2 + 1)] {
+        for id in 1..=count as u64 {
+            keep_again(&mut table, key(gateway, id), t0);
+        }
+    }
+    assert!(remembers(&mut table, 1, t0), "deadline stands");
+    assert!(remembers_of(&mut table, 4, REMEMBERED as u64 / 2 + 1, t0));
+
+    // Gone deadline places leave too, so a full table of a gone gateway blocks no live repeat.
+    let mut table = Remembered::default();
+    for id in 1..=REMEMBERED as u64 {
+        keep(&mut table, id, t0);
+    }
+    table.forget_gateways(&[GatewayId(1)]);
+    assert_eq!((table.held(), table.room()), ((0, 0), (0, 0)));
+    assert!(keep_again(&mut table, key(2, 1), t0));
+    assert!(remembers_of(&mut table, 2, 1, t0));
 }
 
 #[test]
@@ -106,6 +180,25 @@ fn the_sweep_lets_every_aged_place_go_and_an_end_two_at_most() {
     assert_eq!(table.held(), (1, 1));
     assert!(remembers(&mut table, 6, late));
     assert_eq!(table.first_leaves(), Some(late + REMEMBERED_FOR));
+
+    let (mut table, later) = (Remembered::default(), t0 + Duration::from_secs(1));
+    assert!(keep_again(&mut table, key(1, 1), t0), "a repeat's asks too");
+    assert!(!keep(&mut table, 2, later));
+    assert_eq!(table.first_leaves(), Some(late));
+    table.forget_aged(late);
+    assert_eq!(table.held(), (1, 1));
+    assert_eq!(table.first_leaves(), Some(later + REMEMBERED_FOR));
+    for id in 3..=5 {
+        keep_again(&mut table, key(1, id), later);
+    }
+    keep_again(&mut table, key(1, 6), later + REMEMBERED_FOR);
+    assert_eq!(
+        table.held(),
+        (2, 2),
+        "two aged repeats and the aged end left"
+    );
+    table.forget_aged(later + 2 * REMEMBERED_FOR);
+    assert_eq!((table.held(), table.room()), ((0, 0), (0, 0)));
 }
 
 #[test]
@@ -156,7 +249,7 @@ fn a_lease_leaves_by_a_take_a_word_its_gateway_or_its_files_emptying() {
         ),
         (true, true, 7, 16, true)
     );
-    assert_eq!(table.held(), (0, 5));
+    assert_eq!(table.held(), (0, 1));
     keep(&mut table, 5, t0);
     table.clear();
     assert_eq!((table.held(), table.room()), ((0, 0), (0, 0)));
@@ -174,6 +267,14 @@ fn a_lease_kept_again_under_its_key_outlives_the_place_of_its_first_end() {
     assert!(remembers(&mut table, 1, t0 + REMEMBERED_FOR));
     table.forget_aged(again + REMEMBERED_FOR);
     assert_eq!(table.held(), (0, 0));
+
+    // Both ends at one instant: the repeat's place leaves at the bound, the lease stands.
+    keep_again(&mut table, key(1, 1), t0);
+    for id in 1..=REMEMBERED as u64 {
+        keep(&mut table, id, t0);
+    }
+    assert_eq!(table.held(), (REMEMBERED, REMEMBERED));
+    assert!(remembers(&mut table, 1, t0));
 }
 
 #[cfg(feature = "controller")]
@@ -210,6 +311,18 @@ fn a_held_lease_is_let_go_by_no_later_end_and_leaves_no_table_behind() {
     assert_eq!(alone.held(), (1, 0));
     assert!(alone.take(&held).is_some());
     assert_eq!((alone.held(), alone.room()), ((0, 0), (0, 0)));
+    alone.hold(held, single(held, t0), false, (false, 0, 0, false), t0);
+    alone.forget(&held);
+    assert_eq!((alone.held(), alone.room()), ((0, 0), (0, 0)));
+    alone.hold(held, single(held, t0), false, (false, 0, 0, false), t0);
+    alone.forget_gateways(&[GatewayId(1)]);
+    assert_eq!((alone.held(), alone.room()), ((0, 0), (0, 0)));
+    alone.hold(held, single(held, t0), false, (false, 0, 0, false), t0);
+    assert!(alone.keep_held(held, false, None), "first place asks sweep");
+    let next = key(1, 2);
+    alone.hold(next, single(next, t0), false, (false, 0, 0, false), t0);
+    assert!(!alone.keep_held(next, false, Some(later)));
+    assert_eq!(alone.held(), (2, 2));
 }
 
 #[cfg(feature = "controller")]

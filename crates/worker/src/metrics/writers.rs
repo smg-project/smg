@@ -548,7 +548,8 @@ pub fn describe_series() {
         "smg_kv_event_batches_total",
         "KV event batches by worker and disposition (applied, stale, snapshot, load_only, \
          other_rank, not_indexed: a batch of events on a stream opened for load records alone, \
-         or one whose rank fits no rank)"
+         one whose rank fits no rank, or, on the controller, one for a row the model's KV index \
+         refused)"
     );
     describe_counter!(
         "smg_engine_load_polls_total",
@@ -620,7 +621,8 @@ pub fn describe_series() {
     );
     describe_gauge!(
         "smg_kv_event_degraded_ranks",
-        "KV event ranks whose index may be stale after an unreplayed gap, by worker"
+        "KV event ranks whose index may be stale after an unreplayed gap or a partial relay \
+         snapshot, or, on the controller, whose row the model's KV index refused, by worker"
     );
     describe_gauge!(
         "smg_kv_index_memberships",
@@ -690,7 +692,7 @@ pub fn describe_series() {
     );
     describe_gauge!(
         "smg_worker_state",
-        "Routing state of a worker: 1 on the series of its current state and reason, 0 on a series it left; state is available or excluded, reason the first fact of the routing decision that excludes the worker (pending, not_ready, failed, draining: its status; overloaded: the load monitor's veto; unreachable, wedged: the liveness veto; circuit_open: its breaker) or none while it is available"
+        "Routing state of a worker: 1 on the series of its current state and reason, 0 on a series it left; state is available or excluded, reason the first fact of the routing decision that excludes the worker (pending, not_ready, failed, draining: its status; overloaded: the load monitor's veto; unreachable, wedged: the liveness veto, or for unreachable a transport cooldown; circuit_open: its breaker) or none while it is available"
     );
     describe_counter!(
         "smg_worker_stall_transitions_total",

@@ -25,6 +25,7 @@ use crate::{
         ConversationStorage, ConversationStorageError, ListParams, NewConversation,
         NewConversationItem, ResponseId, ResponseResult, ResponseStorage, ResponseStorageError,
         SortOrder, StoreContactError, StoredResponse, TERMINAL_RESPONSE_STATUSES,
+        UNSTORED_RETENTION,
     },
     schema::SchemaConfig,
 };
@@ -1464,10 +1465,16 @@ impl ResponseStorage for RedisResponseStorage {
         }
         let key = self.response_key(&id.0);
         let json_raw_response = serde_json::to_string(&raw_response)?;
+        let closed = crate::core::object_is_closed(&raw_response);
+        let script = if closed && crate::core::object_is_unstored(&raw_response) {
+            &CLOSE_UNSTORED
+        } else {
+            &STORE_IF_OPEN
+        };
         let mut conn = self.conn().await?;
         let outcome = self
             .write_record(
-                &STORE_IF_OPEN,
+                script,
                 &mut conn,
                 &key,
                 &id.0,
@@ -1775,6 +1782,30 @@ return 0
 
 static EXPIRE_IF_EARLIER: LazyLock<redis::Script> =
     LazyLock::new(|| redis::Script::new(EXPIRE_IF_EARLIER_SCRIPT));
+
+static CLOSE_UNSTORED: LazyLock<redis::Script> =
+    LazyLock::new(|| redis::Script::new(&close_unstored_script()));
+
+/// `STORE_IF_OPEN` and then, in the same run, what `expire_response` does: a caller that loses the
+/// answer never calls it. A failure of that part does not fail the write, and the hash goes last,
+/// so it keeps its expiry when an item key cannot take one.
+fn close_unstored_script() -> String {
+    format!(
+        "
+local function store() {store} end
+local function expire(KEYS, ARGV) {EXPIRE_IF_EARLIER_SCRIPT} end
+local outcome = store()
+if outcome == 'stored' then
+  pcall(function()
+    for k = #KEYS, 1, -1 do expire({{KEYS[k]}}, {{'{window}'}}) end
+  end)
+end
+return outcome
+",
+        store = store_if_open_script(),
+        window = UNSTORED_RETENTION.as_millis(),
+    )
+}
 
 fn store_if_open_script() -> String {
     store_script(true)

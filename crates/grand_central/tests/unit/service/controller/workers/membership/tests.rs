@@ -48,6 +48,7 @@ mod changes;
 mod connect_signal;
 mod drain;
 mod engine_id;
+pub(in crate::service::controller) mod lease_end;
 mod lives;
 mod makers;
 mod objects;

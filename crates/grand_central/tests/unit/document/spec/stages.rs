@@ -318,7 +318,7 @@ fn a_profile_the_lent_ring_does_not_place_is_held_to_the_blocks() {
         ),
         (
             "a shadow of another depth than its live profile's",
-            two("live", "trial", r#"{"profile":"live","shadow":"trial"}"#),
+            two("live", "trial", r#"{"profile":"live","compare":"trial"}"#),
             Some("profiles.trial.score[0].consistent-hash.prefix_tokens"),
         ),
         (
@@ -329,7 +329,7 @@ fn a_profile_the_lent_ring_does_not_place_is_held_to_the_blocks() {
                     profile(&[ring(256)]),
                     profile(&[ring(256)])
                 ),
-                r#"{"profile":"live","shadow":"trial"}"#,
+                r#"{"profile":"live","compare":"trial"}"#,
             ),
             Some("profiles.trial.score[0].consistent-hash.prefix_tokens"),
         ),

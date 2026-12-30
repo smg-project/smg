@@ -10,8 +10,8 @@ use common::grpc_harness::{grpc_router_config, grpc_test_context, grpc_worker};
 use openai_protocol::{completion::CompletionRequest, model_card::ModelCard, worker::WorkerStatus};
 use smg::{
     app_context::AppContext,
+    kv_events::event_monitor::KvEventMonitor,
     middleware::TenantRequestMeta,
-    policies::kv_index::event_monitor::KvEventMonitor,
     routers::{RouterFactory, RouterTrait},
     tenant::TenantKey,
 };

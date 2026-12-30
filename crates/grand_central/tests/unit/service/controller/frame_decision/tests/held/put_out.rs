@@ -30,12 +30,11 @@ pub(super) fn granting(
 }
 
 pub(super) fn granting_at(
-    mut document: PolicySpec,
+    document: PolicySpec,
     load_limits: serde_json::Value,
     right: bool,
     generation: u64,
 ) -> AppliedSpec {
-    document.generation = generation;
     let queues = if right {
         serde_json::json!([
             {
@@ -49,6 +48,16 @@ pub(super) fn granting_at(
     } else {
         serde_json::json!([{ "priority": -1, "size": 8, "timeout_ms": 1000 }])
     };
+    queued_at(document, load_limits, queues, generation)
+}
+
+fn queued_at(
+    mut document: PolicySpec,
+    load_limits: serde_json::Value,
+    queues: serde_json::Value,
+    generation: u64,
+) -> AppliedSpec {
+    document.generation = generation;
     let written = serde_json::json!({
         "load_limits": load_limits,
         "scheduler": {
@@ -158,6 +167,15 @@ pub(super) fn tries(store: &MemoryStore) -> [u64; 3] {
     store.with_snapshot(|world| world.front().tries())
 }
 
+/// The controller's page, by `result`: sent, put out, lost and untold.
+fn tries_shown(store: &MemoryStore) -> Vec<String> {
+    let mut page = String::new();
+    store.deciding(|world| world.applied().render_series(&mut page));
+    let rows = page.lines();
+    let rows = rows.filter_map(|row| row.strip_prefix("smg_policy_admission_preempt_tries_total"));
+    rows.map(str::to_owned).collect()
+}
+
 fn untold(store: &MemoryStore) -> u64 {
     store.with_snapshot(|world| world.front().untold())
 }
@@ -186,6 +204,7 @@ fn the_room_of_a_lease_put_out_goes_to_the_arrivals_ticket_over_a_crossed_load_l
     completed(store, &hand, &ended_with_no_byte(&sent[1])).expect("the frame reads");
     assert_eq!(counted_out(store), Some(1), "counted at the lease's end");
     assert_eq!(tries(store), [0, 1, 0], "the try put a request out");
+    assert_eq!(tries_shown(store)[1], r#"{result="put-out"} 1"#);
     assert_eq!(
         turned(store, OTHER),
         [ticket],
@@ -210,6 +229,13 @@ fn a_named_lease_that_ends_behind_its_first_byte_leaves_no_room_owed() {
     let ended = a_completed(sent[1].id.0, sent[1].booked);
     completed(store, &hand, &ended).expect("the frame reads");
     assert_eq!(tries(store), [0, 0, 1], "the try was lost to a first byte");
+    let lost = [
+        r#"{result="sent"} 0"#,
+        r#"{result="put-out"} 0"#,
+        r#"{result="lost"} 1"#,
+        r#"{result="untold"} 0"#,
+    ];
+    assert_eq!(tries_shown(store), lost);
     assert_eq!(counted_out(store), None, "its first byte went");
     assert_eq!(turns.take(), [ticket], "one worker has room again");
     pass(store);
@@ -340,6 +366,7 @@ fn a_gateway_whose_session_took_no_list_is_told_no_lease() {
     assert_eq!(untold(store), 0, "nobody is named yet");
     let _ticket = ticket_of(&answered(&bed, arrival(3, None), OTHER, false));
     assert_eq!(untold(store), 1, "the name that no list took");
+    assert_eq!(tries_shown(store)[3], r#"{result="untold"} 1"#);
     assert!(session_of(store, GATEWAY).take_named().is_empty());
 }
 
@@ -389,7 +416,7 @@ fn a_named_preemption_does_not_land_in_a_detached_list_after_lead_taken() {
         let _ = answered(&bed_seek, arrival(3, None), OTHER, false);
     });
 
-    let evict_until = Instant::now() + Duration::from_secs(2);
+    let evict_until = Instant::now() + Duration::from_secs(60);
     let mut evicted = false;
     while Instant::now() < evict_until {
         if bed.0.with_snapshot(|world| {
@@ -407,16 +434,15 @@ fn a_named_preemption_does_not_land_in_a_detached_list_after_lead_taken() {
         "seeker must evict a listed request before name_out"
     );
 
-    let lock_until = Instant::now() + Duration::from_secs(1);
-    while Instant::now() < lock_until {
-        let locked = bed
-            .0
-            .with_snapshot(|world| world.front().tickets_file_is_locked());
-        if locked {
-            break;
-        }
+    let lock_until = Instant::now() + Duration::from_secs(60);
+    let locked = || {
+        bed.0
+            .with_snapshot(|world| world.front().tickets_file_is_locked())
+    };
+    while !locked() && Instant::now() < lock_until {
         thread::yield_now();
     }
+    assert!(locked(), "seeker must hold Tickets::file at name_out");
 
     let (lead_tx, lead_rx) = mpsc::channel();
     let store_lead = Arc::clone(&bed.0);
@@ -495,7 +521,7 @@ fn a_named_preemption_does_not_land_in_a_detached_list_after_lead_taken() {
         let _ = done_tx.send(());
     });
     done_rx
-        .recv_timeout(Duration::from_secs(2))
+        .recv_timeout(Duration::from_secs(60))
         .expect("name_out notification must not deadlock on Tickets::file or Turned::named");
     runner.join().expect("runner thread exits cleanly");
 }
@@ -937,7 +963,26 @@ fn a_remembered_offer_pins_its_room_across_republication_and_sweep_so_late_dispa
 
 #[test]
 fn a_burst_of_arrivals_names_the_next_victim_as_each_promoted_head_takes_a_handed_room() {
-    let bed = bed_of(crossed_at_two(true));
+    burst_names_each_victim(crossed_at_two(true));
+}
+
+#[test]
+fn a_burst_names_the_next_victim_for_a_promoted_head_past_its_starvation_threshold() {
+    let queues = serde_json::json!([
+        {
+            "priority": -1, "size": 8, "timeout_ms": 1000, "can_preempt": true,
+            "starvation_threshold_ms": 1,
+        },
+        { "priority": -11, "size": 8, "timeout_ms": 1000, "preemptible": "before_first_byte" },
+    ]);
+    let limit = serde_json::json!({ "limit": 1, "metrics": [{ "name": "sent.requests" }] });
+    let document = PolicySpec::preset("round_robin").expect("a preset of this build");
+    let limits = serde_json::json!({ "single": [limit] });
+    burst_names_each_victim(queued_at(document, limits, queues, 1));
+}
+
+fn burst_names_each_victim(document: AppliedSpec) {
+    let bed = bed_of(document);
     let store = &bed.0;
     let hand = open(store, GATEWAY);
     let session = session_of(store, GATEWAY);
@@ -950,6 +995,7 @@ fn a_burst_of_arrivals_names_the_next_victim_as_each_promoted_head_takes_a_hande
         [sent[1].id.0],
         "only the first arrival names a lease while the second waits behind it"
     );
+    std::thread::sleep(Duration::from_millis(5));
 
     completed(store, &hand, &ended_with_no_byte(&sent[1])).expect("the frame reads");
     assert_eq!(

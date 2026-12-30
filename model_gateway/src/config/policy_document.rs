@@ -228,6 +228,7 @@ impl RouterConfig {
             .asking_by_placing_calls()
             .holding_labels()
             .issuing_session_ids()
+            .sending_no_copies()
     }
 
     /// Check a document over this table, the one the start plans over: [`Self::hosted_stages`]
@@ -243,6 +244,14 @@ impl RouterConfig {
             effective_max_concurrent_requests(self.max_concurrent_requests)
         };
         let stages = Self::hosted_stages(own).stating_tenants().naming_profiles();
+        // The HTTP router for single workers, alone or beside others, sends the copies of a `shadow`.
+        let alone = matches!(self.mode, RoutingMode::Regular { .. });
+        let http = self.enable_igw || alone && self.connection_mode == ConnectionMode::Http;
+        let stages = if http && self.grand_central_address.is_none() {
+            stages.sending_copies()
+        } else {
+            stages
+        };
         // Own process: every route holds a worker load guard for the life of each request, so the
         // table counts worker load and asks no controller.
         let stages = if self.grand_central_address.is_none() {

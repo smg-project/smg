@@ -1,4 +1,4 @@
-# The live profile takes the two workers in turn; its shadow, twin, picks
+# The live profile takes the two workers in turn; its compare profile, twin, picks
 # the first healthy worker and is only counted.
 apiVersion: smg.policy/v1
 profiles:
@@ -9,4 +9,4 @@ profiles:
 bindings:
   - match: { model: "*" }
     profile: live
-    shadow: twin
+    compare: twin

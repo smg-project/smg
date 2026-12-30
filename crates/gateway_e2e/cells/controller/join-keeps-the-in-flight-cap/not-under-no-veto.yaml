@@ -1,0 +1,18 @@
+# The same limit, under a profile that does not skip a worker at it. The
+# overload block goes too: validation refuses it without `not-overloaded`.
+apiVersion: smg.policy/v1
+profiles:
+  default:
+    filter: [healthy]
+    pick: round-robin
+    sent_report_delay_ms: 192000
+admissions:
+  gate:
+    load_limits:
+      single:
+        - limit: 2
+          metrics: [{ name: sent.requests }]
+bindings:
+  - match: { model: "*" }
+    profile: default
+    admission: gate

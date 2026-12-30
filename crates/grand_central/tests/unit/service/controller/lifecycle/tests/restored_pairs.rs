@@ -16,9 +16,8 @@ use super::{
 use crate::{
     engine::{
         decision::{Pair, Target, Targets},
-        decision_slot::DecisionSlot,
         sticky_sessions::SessionVerdict,
-        view::{fingerprint, Session, WorkerId},
+        view::{Session, WorkerId},
     },
     service::{controller::gateways::tests::lease, proto},
     store::{DecodeSide, LeaseState, MemoryStore, PickRecord},
@@ -99,51 +98,6 @@ fn a_listed_pair_is_filed_by_its_prefills_dispatch_and_its_decode_follows() {
             ("dispatched", Side::Decode, DECODE),
         ]
     );
-}
-
-#[test]
-fn a_retry_beside_a_hello_ends_neither_side_of_a_pair_it_lists_as_dispatched() {
-    use std::sync::atomic::{AtomicBool, Ordering};
-
-    /// Set where the pages end, also by an unwind, so the threads beside them end too.
-    struct Ends<'a>(&'a AtomicBool);
-
-    impl Drop for Ends<'_> {
-        fn drop(&mut self) {
-            self.0.store(true, Ordering::Relaxed);
-        }
-    }
-
-    const PAIRS: u64 = 2_000;
-
-    let bed = Bed::new();
-    let (store, now) = (bed.store.with_decision_slots(2), bed.now);
-    let request = fingerprint(&sent(1).request_id);
-    let ends = AtomicBool::new(false);
-    let cut = thread::scope(|threads| {
-        for slot in [0, 1] {
-            let (store, ends) = (&store, &ends);
-            threads.spawn(move || {
-                let _acting = DecisionSlot::new(slot).enter();
-                while !ends.load(Ordering::Relaxed) {
-                    let _ = store.asked_again(GATEWAY, request);
-                }
-            });
-        }
-        let _ends = Ends(&ends);
-        let mut cut = 0;
-        for id in 1..=PAIRS {
-            let pages = listed(vec![
-                side(id, proto::Side::Prefill, true),
-                side(id, proto::Side::Decode, true),
-            ]);
-            assert_eq!(restored(&store, &pages, now), 2);
-            let whole = LeaseState::Dispatched { at: now };
-            cut += u64::from(stands(&store, id) != Some((whole, whole)));
-        }
-        cut
-    });
-    assert_eq!(cut, 0, "of {PAIRS} pairs");
 }
 
 #[test]

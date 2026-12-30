@@ -18,6 +18,7 @@ fn identity(ranks: usize) -> Identity {
         matches_string_stops: true,
         processes_media: true,
         reports_cache_hits: true,
+        serves_realtime: false,
     }
 }
 
@@ -25,6 +26,7 @@ fn snapshot() -> Snapshot {
     Snapshot {
         active: 0,
         state: Some(ServicerState::Serving),
+        realtime: None,
     }
 }
 

@@ -3,7 +3,7 @@
 //! form of a prompt such a renderer hands its backend: control tokens the
 //! renderer wrote, and plain text in which the same spellings stay text.
 
-use std::{borrow::Cow, collections::HashMap, fmt, ops::Deref};
+use std::{borrow::Cow, collections::HashMap};
 
 use serde_json::Value;
 
@@ -32,69 +32,33 @@ pub mod kimi_k25_tools;
 pub mod kimi_k3_xtml;
 pub(crate) mod marks;
 pub mod mistral_v15;
+mod segment;
+pub(crate) use segment::{join_segments, PromptSegment};
 
-/// Owned or `'static` text payload of a [`PromptSegment`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct SegmentText(Cow<'static, str>);
+/// Number of coalesced Kimi K3 static tags carrying piecewise seam tables (`1..=37`).
+pub(crate) const SEAM_TAG_COUNT: usize = 37;
+/// Total sealed Kimi K3 static tags and control/close tokens cached per tokenizer (`1..=53`).
+pub(crate) const STATIC_TAG_COUNT: usize = 53;
 
-impl SegmentText {
-    #[inline]
-    pub(crate) fn as_str(&self) -> &str {
-        &self.0
-    }
-
-    #[cfg(test)]
-    pub(crate) fn is_borrowed(&self) -> bool {
-        matches!(self.0, Cow::Borrowed(_))
-    }
-}
-
-impl Deref for SegmentText {
-    type Target = str;
-
-    #[inline]
-    fn deref(&self) -> &str {
-        &self.0
-    }
-}
-
-impl fmt::Display for SegmentText {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.pad(&self.0)
-    }
-}
-
-impl PartialEq<&str> for SegmentText {
-    #[inline]
-    fn eq(&self, other: &&str) -> bool {
-        self.as_str() == *other
-    }
-}
-
-impl From<String> for SegmentText {
-    #[inline]
-    fn from(s: String) -> Self {
-        Self(Cow::Owned(s))
-    }
-}
-
-/// Sealed static Kimi K3 message-open tags paired with their piecewise seam tables.
-/// Each entry validates its seam offsets against its text at compile time.
+/// Sealed static Kimi K3 tags and control/close tokens paired with their 1-based tag IDs
+/// (`1..=SEAM_TAG_COUNT` pieced; `38..=STATIC_TAG_COUNT` unsplit). Constructors are
+/// private so no caller can forge a tag ID with non-canonical text.
 pub(crate) mod k3_tags {
-    /// Static XTML tag text paired with its `STATIC_SEAM_TABLES` index (`0` = unsplit).
+    use super::{kimi_k3_xtml as k3, SEAM_TAG_COUNT, STATIC_TAG_COUNT};
+
+    /// Sealed static tag text paired with its 1-based tag ID (`CTRL == allow_special`).
     #[derive(Clone, Copy)]
-    pub(crate) struct StaticTag {
-        text: &'static str,
-        seams: u8,
-    }
+    pub(crate) struct SealedTag<const CTRL: bool>(&'static str, u8);
+    pub(crate) type StaticTag = SealedTag<false>;
+    pub(crate) type StaticControlTag = SealedTag<true>;
 
     impl StaticTag {
-        /// Builds a pieced static tag after verifying at compile time that `seams`
+        /// Builds a pieced static tag after verifying at compile time that `tag_id`
         /// indexes `expected` in `STATIC_SEAM_TABLES` and that every offset is
         /// strictly increasing, inside `text`, and on a UTF-8 character boundary.
-        const fn pieced(text: &'static str, seams: u8, expected: &'static [u8]) -> Self {
-            assert!(seams >= 1 && (seams as usize) <= STATIC_SEAM_TABLES.len());
-            let (row, bytes) = (STATIC_SEAM_TABLES[(seams - 1) as usize], text.as_bytes());
+        const fn pieced(text: &'static str, tag_id: u8, expected: &'static [u8]) -> Self {
+            assert!(tag_id >= 1 && (tag_id as usize) <= SEAM_TAG_COUNT);
+            let (row, bytes) = (STATIC_SEAM_TABLES[(tag_id - 1) as usize], text.as_bytes());
             assert!(!expected.is_empty() && row.len() == expected.len());
             let (mut prev, mut i) = (0usize, 0usize);
             while i < expected.len() {
@@ -104,22 +68,28 @@ pub(crate) mod k3_tags {
                 prev = end;
                 i += 1;
             }
-            Self { text, seams }
+            Self(text, tag_id)
         }
+    }
 
-        /// Builds an unsplit static tag (`seams == 0`), refusing text with `' '` or `'='`.
-        const fn unsplit(text: &'static str) -> Self {
+    impl<const CTRL: bool> SealedTag<CTRL> {
+        const fn unsplit(text: &'static str, tag_id: u8) -> Self {
+            assert!(!text.is_empty());
+            assert!((tag_id as usize) > SEAM_TAG_COUNT && (tag_id as usize) <= STATIC_TAG_COUNT);
+            if CTRL {
+                return Self(text, tag_id);
+            }
             let (bytes, mut i) = (text.as_bytes(), 0);
             while i < bytes.len() {
                 assert!(bytes[i] != b' ' && bytes[i] != b'=');
                 i += 1;
             }
-            Self { text, seams: 0 }
+            Self(text, tag_id)
         }
 
         #[inline(always)]
         pub(super) const fn parts(self) -> (&'static str, u8) {
-            (self.text, self.seams)
+            (self.0, self.1)
         }
     }
 
@@ -127,6 +97,20 @@ pub(crate) mod k3_tags {
         ($( $name:ident = ($id:literal, $text:literal, $seams:expr) ),* $(,)?) => {
             pub(super) const STATIC_SEAM_TABLES: &[&[u8]] = &[ $( $seams ),* ];
             $( pub(crate) const $name: StaticTag = StaticTag::pieced($text, $id, $seams); )*
+            const PIECED_IDS: &[u8] = &[ $( $id ),* ];
+            #[cfg(test)]
+            pub(super) const PIECED_TAGS: &[StaticTag] = &[ $( $name ),* ];
+        };
+    }
+
+    macro_rules! k3_unsplit_tags {
+        ($( $name:ident: $ty:ident = ($id:literal, $text:expr) ),* $(,)?) => {
+            $( pub(crate) const $name: $ty = $ty::unsplit($text, $id); )*
+            const UNSPLIT_IDS: &[u8] = &[ $( $id ),* ];
+            #[cfg(test)]
+            pub(super) fn unsplit_tag_segments() -> Vec<super::PromptSegment> {
+                vec![ $( super::PromptSegment::from_static_tag($name) ),* ]
+            }
         };
     }
 
@@ -141,106 +125,78 @@ pub(crate) mod k3_tags {
         SYS_THINKING_EFFORT = (8, "message role=\"system\" type=\"thinking-effort\"", &[7, 12, 14, 20, 21, 26, 28, 43]),
         SYS_TOOL_CHOICE = (9, "message role=\"system\" type=\"tool-choice\"", &[7, 12, 14, 20, 21, 26, 28, 39]),
         SYS_RESPONSE_FORMAT = (10, "message role=\"system\" type=\"response-format\"", &[7, 12, 14, 20, 21, 26, 28, 43]),
+        TYPE_BOOLEAN = (11, "\" type=\"boolean\"", &[1, 6, 8, 15]),
+        TYPE_NULL = (12, "\" type=\"null\"", &[1, 6, 8, 12]),
+        TYPE_NUMBER = (13, "\" type=\"number\"", &[1, 6, 8, 14]),
+        TYPE_STRING = (14, "\" type=\"string\"", &[1, 6, 8, 14]),
+        TYPE_OBJECT = (15, "\" type=\"object\"", &[1, 6, 8, 14]),
+        TYPE_ARRAY = (16, "\" type=\"array\"", &[1, 6, 8, 13]),
+        INDEX_1 = (17, "\" index=\"1\"", &[1, 7, 9, 10]),
+        INDEX_2 = (18, "\" index=\"2\"", &[1, 7, 9, 10]),
+        INDEX_3 = (19, "\" index=\"3\"", &[1, 7, 9, 10]),
+        INDEX_4 = (20, "\" index=\"4\"", &[1, 7, 9, 10]),
+        INDEX_5 = (21, "\" index=\"5\"", &[1, 7, 9, 10]),
+        INDEX_6 = (22, "\" index=\"6\"", &[1, 7, 9, 10]),
+        INDEX_7 = (23, "\" index=\"7\"", &[1, 7, 9, 10]),
+        INDEX_8 = (24, "\" index=\"8\"", &[1, 7, 9, 10]),
+        INDEX_9 = (25, "\" index=\"9\"", &[1, 7, 9, 10]),
+        INDEX_10 = (26, "\" index=\"10\"", &[1, 7, 9, 11]),
+        INDEX_11 = (27, "\" index=\"11\"", &[1, 7, 9, 11]),
+        INDEX_12 = (28, "\" index=\"12\"", &[1, 7, 9, 11]),
+        INDEX_13 = (29, "\" index=\"13\"", &[1, 7, 9, 11]),
+        INDEX_14 = (30, "\" index=\"14\"", &[1, 7, 9, 11]),
+        INDEX_15 = (31, "\" index=\"15\"", &[1, 7, 9, 11]),
+        INDEX_16 = (32, "\" index=\"16\"", &[1, 7, 9, 11]),
+        INDEX_MID_TAG = (33, "\" index=\"", &[1, 7]),
+        TOOL_OPEN_HEAD = (34, "message role=\"tool\" tool=\"", &[7, 12, 14, 18, 19, 24]),
+        CALL_OPEN_HEAD = (35, "call tool=\"", &[4, 9]),
+        ARG_OPEN_HEAD = (36, "argument key=\"", &[8, 12]),
+        JSON_OBJECT_TAG = (37, "json type=\"object\"", &[4, 9, 11, 17]),
     }
 
-    pub(crate) const QUOTE: StaticTag = StaticTag::unsplit("\"");
-}
+    pub(super) const STATIC_INDEX_TAILS: [StaticTag; 16] = [
+        INDEX_1, INDEX_2, INDEX_3, INDEX_4, INDEX_5, INDEX_6, INDEX_7, INDEX_8, INDEX_9, INDEX_10,
+        INDEX_11, INDEX_12, INDEX_13, INDEX_14, INDEX_15, INDEX_16,
+    ];
 
-/// One piece of a rendered prompt, tagged with how special-token strings in
-/// it must be encoded (the Kimi reference's `EncodeSegment { text,
-/// allow_special }`; the DeepSeek reference's special ranges). Each backend
-/// encodes a list of these: the tiktoken backend for the K3 renderer, the
-/// Hugging Face backend for the DeepSeek renderers (see `marks`).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct PromptSegment {
-    pub(crate) text: SegmentText,
-    /// `true`: special-token strings map to their control ids (structural
-    /// markers emitted by the renderer). `false`: ordinary BPE, so a literal
-    /// marker string inside message text stays text.
-    pub(crate) allow_special: bool,
-    /// `0` when encoded whole; `1..` indexes [`k3_tags::STATIC_SEAM_TABLES`] so
-    /// coalesced static tags encode piece by piece under any pretokenize pattern.
-    seams: u8,
-}
+    k3_unsplit_tags! {
+        THINK: StaticTag = (38, "think"),
+        RESPONSE: StaticTag = (39, "response"),
+        TOOLS: StaticTag = (40, "tools"),
+        MESSAGE: StaticTag = (41, "message"),
+        QUOTE: StaticTag = (42, "\""),
+        JSON: StaticTag = (43, "json"),
+        CALL: StaticTag = (44, "call"),
+        ARGUMENT: StaticTag = (45, "argument"),
+        TRUE_VAL: StaticTag = (46, "true"),
+        FALSE_VAL: StaticTag = (47, "false"),
+        NULL_VAL: StaticTag = (48, "null"),
+        OPEN: StaticControlTag = (49, k3::OPEN_TOKEN),
+        CLOSE: StaticControlTag = (50, k3::CLOSE_TOKEN),
+        SEP: StaticControlTag = (51, k3::SEP_TOKEN),
+        END_OF_MSG: StaticControlTag = (52, k3::END_OF_MSG_TOKEN),
+        MEDIA_ANCHOR: StaticControlTag = (53, k3::MEDIA_ANCHOR),
+    }
 
-const _: () = assert!(size_of::<PromptSegment>() == 32);
-
-impl PromptSegment {
-    pub(crate) fn control(text: impl Into<String>) -> Self {
-        Self {
-            text: SegmentText(Cow::Owned(text.into())),
-            allow_special: true,
-            seams: 0,
+    const _: () = {
+        assert!(STATIC_TAG_COUNT < u8::MAX as usize);
+        assert!(PIECED_IDS.len() == SEAM_TAG_COUNT);
+        assert!(UNSPLIT_IDS.len() == STATIC_TAG_COUNT - SEAM_TAG_COUNT);
+        let mut i = 0;
+        while i < SEAM_TAG_COUNT {
+            assert!(PIECED_IDS[i] as usize == i + 1);
+            i += 1;
         }
-    }
-
-    pub(crate) fn text(text: impl Into<String>) -> Self {
-        Self {
-            text: SegmentText(Cow::Owned(text.into())),
-            allow_special: false,
-            seams: 0,
+        while i < STATIC_TAG_COUNT {
+            assert!(UNSPLIT_IDS[i - SEAM_TAG_COUNT] as usize == i + 1);
+            i += 1;
         }
-    }
-
-    #[inline]
-    pub(crate) fn static_control(text: &'static str) -> Self {
-        Self {
-            text: SegmentText(Cow::Borrowed(text)),
-            allow_special: true,
-            seams: 0,
+        let mut k = 0;
+        while k < STATIC_INDEX_TAILS.len() {
+            assert!(STATIC_INDEX_TAILS[k].1 as usize == 17 + k);
+            k += 1;
         }
-    }
-
-    #[inline]
-    pub(crate) fn static_text(text: &'static str) -> Self {
-        Self {
-            text: SegmentText(Cow::Borrowed(text)),
-            allow_special: false,
-            seams: 0,
-        }
-    }
-
-    #[inline(always)]
-    pub(crate) const fn from_static_tag(tag: k3_tags::StaticTag) -> Self {
-        let (text, seams) = tag.parts();
-        Self {
-            text: SegmentText(Cow::Borrowed(text)),
-            allow_special: false,
-            seams,
-        }
-    }
-
-    #[inline(always)]
-    pub(crate) fn has_seams(&self) -> bool {
-        self.seams != 0
-    }
-
-    #[inline]
-    pub(crate) fn seam_offsets(&self) -> &'static [u8] {
-        match self.seams {
-            0 => &[],
-            i => k3_tags::STATIC_SEAM_TABLES[usize::from(i) - 1],
-        }
-    }
-
-    #[inline]
-    pub(crate) fn cow_text(text: Cow<'static, str>) -> Self {
-        Self {
-            text: SegmentText(text),
-            allow_special: false,
-            seams: 0,
-        }
-    }
-}
-
-/// The flat prompt string: segment texts concatenated in order.
-pub(crate) fn join_segments(segments: &[PromptSegment]) -> String {
-    let total: usize = segments.iter().map(|s| s.text.len()).sum();
-    let mut out = String::with_capacity(total);
-    for segment in segments {
-        out.push_str(segment.text.as_str());
-    }
-    out
+    };
 }
 
 /// Python's truthiness of a JSON value, the test the reference encoders and
@@ -349,6 +305,12 @@ impl TemplateAnswers<'_> {
         self.profile
             .and_then(|profile| profile.content_format)
             .unwrap_or_else(|| self.template.content_format_for_tools(has_tools))
+    }
+
+    pub(crate) fn one_call_a_message(&self, tools: Option<usize>) -> bool {
+        self.profile.is_none()
+            && self.template.python_chat_renderer().is_none()
+            && self.template.one_call_a_message(tools)
     }
 
     pub(crate) fn thinking_toggle(&self) -> ThinkingToggle {
@@ -542,7 +504,7 @@ pub(crate) fn tool_results_in_call_order(turns: &[ToolTurn<'_>]) -> Option<Vec<u
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -594,24 +556,15 @@ mod tests {
         assert!(!ends_with_generation_header_spans(&valid, &[]));
     }
 
-    #[test]
-    fn seam_offsets_panics_on_out_of_range_index() {
-        let broken = PromptSegment {
-            text: SegmentText(Cow::Borrowed("broken")),
-            allow_special: false,
-            seams: (k3_tags::STATIC_SEAM_TABLES.len() + 1) as u8,
-        };
-        assert!(broken.has_seams());
-        let err = std::panic::catch_unwind(|| broken.seam_offsets())
-            .expect_err("out-of-range seam index must panic in seam_offsets");
-        let msg = err
-            .downcast_ref::<String>()
-            .map(String::as_str)
-            .or_else(|| err.downcast_ref::<&str>().copied())
-            .unwrap_or("");
-        assert!(
-            msg.contains("index out of bounds"),
-            "unexpected panic payload: {msg:?}"
+    pub(crate) fn all_static_tag_segments() -> [PromptSegment; STATIC_TAG_COUNT] {
+        let mut out = Vec::with_capacity(STATIC_TAG_COUNT);
+        out.extend(
+            k3_tags::PIECED_TAGS
+                .iter()
+                .copied()
+                .map(PromptSegment::from_static_tag),
         );
+        out.extend(k3_tags::unsplit_tag_segments());
+        out.try_into().unwrap()
     }
 }

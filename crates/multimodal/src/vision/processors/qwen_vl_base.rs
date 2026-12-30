@@ -13,7 +13,7 @@ use crate::{
     pixel_convert::{F16Formula, F16FormulaVerdict, StripWriter, WireWriter},
     types::RgbFrameRef,
     vision::{
-        execution::{scope as parallel_scope, task_count},
+        execution::{scope as parallel_scope, task_count, task_count_above},
         preprocessor_config::PreProcessorConfig,
         processor::{
             reserve_video_buffer, ModelSpecificValue, PreprocessedEncoderInputs, VideoBuffer,
@@ -21,7 +21,7 @@ use crate::{
         },
         rgb_runs,
         transforms::{
-            buffer_over_decoder_limit, par_threads, pil_to_filter, resize, resize_bicubic_torch_aa,
+            buffer_over_decoder_limit, pil_to_filter, resize, resize_bicubic_torch_aa,
             resize_bicubic_torch_aa_pooled, resize_bicubic_torch_aa_rgb, resize_rgb_bytes,
             rgb_bytes, round_half_to_even, ClipBicubic, ClipResizeScratch, TransformError,
             TENSOR_PIXEL_BYTES,
@@ -350,13 +350,23 @@ macro_rules! with_split {
     };
 }
 
+/// Measured wire crossover: 512 and 640 px stay serial, 768 px and up split at grain 32.
+pub(in crate::vision) const PATCH_BLOCKS_SPLIT_MIN_BYTES: usize = 5 << 20;
+/// Fine grain above the byte gate so >= 256 blocks fill all 8 threads without a two-task valley.
+pub(in crate::vision) const PATCH_BLOCKS_GRAIN: usize = 32;
+
 fn dispatch_patch_blocks<T: Send + Sync>(
     region: &mut [T],
     n_blocks: usize,
     block_out: usize,
     write_blocks: impl Fn(usize, &mut [T]) + Sync,
 ) {
-    let nthreads = par_threads(size_of_val(region), n_blocks);
+    let nthreads = task_count_above(
+        PATCH_BLOCKS_SPLIT_MIN_BYTES,
+        size_of_val(region),
+        n_blocks,
+        PATCH_BLOCKS_GRAIN,
+    );
     if nthreads <= 1 {
         write_blocks(0, region);
         return;
@@ -3186,38 +3196,49 @@ mod buffer_pool_tests {
     #[test]
     fn the_band_writers_write_every_byte_of_their_band() {
         let processor = QwenVLProcessorBase::new(create_test_config());
-        let image = gradient(448, 448, 3);
-        let batch = processor.plan_image_batch(&[&image]).expect("planned");
-        let plan = &batch.plans[0];
-        assert!(!plan.needs_resize);
-        for dtype in [EncoderDtype::Float32, EncoderDtype::BFloat16] {
-            let writer = WireWriter::new(&batch.norm, dtype).expect("a float writer");
-            let len = plan.patch_values * writer.element_size();
-            let mut zeroed = vec![0u8; len];
-            let mut primed = vec![SENTINEL; len];
+        let mut max_patch_values = 0;
+        for side in [448_u32, 980_u32] {
+            let image = gradient(side, side, 3);
+            let batch = processor.plan_image_batch(&[&image]).expect("planned");
+            let plan = &batch.plans[0];
+            assert!(!plan.needs_resize);
+            max_patch_values = max_patch_values.max(plan.patch_values);
+            for dtype in [EncoderDtype::Float32, EncoderDtype::BFloat16] {
+                let writer = WireWriter::new(&batch.norm, dtype).expect("a float writer");
+                let len = plan.patch_values * writer.element_size();
+                let mut zeroed = vec![0u8; len];
+                let mut primed = vec![SENTINEL; len];
+                for band in [&mut zeroed, &mut primed] {
+                    processor
+                        .patchify_image_rgb_wire_with(
+                            &image,
+                            plan.grid_h,
+                            plan.grid_w,
+                            band,
+                            &writer,
+                        )
+                        .expect("written");
+                }
+                assert!(
+                    zeroed == primed,
+                    "{side} {dtype}: a byte of the wire band was left unwritten"
+                );
+            }
+            let mut zeroed = vec![0u8; plan.patch_values];
+            let mut primed = vec![SENTINEL; plan.patch_values];
             for band in [&mut zeroed, &mut primed] {
+                let mut written = 0;
                 processor
-                    .patchify_image_rgb_wire_with(&image, plan.grid_h, plan.grid_w, band, &writer)
+                    .patchify_image_rgb_into(&image, plan.grid_h, plan.grid_w, band, &mut written)
                     .expect("written");
+                assert_eq!(written, plan.patch_values);
             }
             assert!(
                 zeroed == primed,
-                "{dtype}: a byte of the wire band was left unwritten"
+                "{side}: a byte of the patch band was left unwritten"
             );
         }
-        let mut zeroed = vec![0u8; plan.patch_values];
-        let mut primed = vec![SENTINEL; plan.patch_values];
-        for band in [&mut zeroed, &mut primed] {
-            let mut written = 0;
-            processor
-                .patchify_image_rgb_into(&image, plan.grid_h, plan.grid_w, band, &mut written)
-                .expect("written");
-            assert_eq!(written, plan.patch_values);
-        }
-        assert!(
-            zeroed == primed,
-            "a byte of the patch band was left unwritten"
-        );
+        assert!(max_patch_values >= PATCH_BLOCKS_SPLIT_MIN_BYTES);
     }
 
     #[test]

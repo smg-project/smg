@@ -119,8 +119,8 @@ It also covers a gateway whose stream ends, and how a policy spec is updated.
 | The lease rows of a snapshot | 3,000, and 1 MiB |
 | The sides a snapshot reads of one file of leases | 4,096 |
 | The leases one hold of a file reads for those a `Hello`'s pages omit | 4,096 |
-| The leases one file remembers behind their dispatch deadline | 4,096, in under 2 MiB |
-| How long a file remembers such a lease | 120 seconds from the deadline's end |
+| The leases one file remembers behind their dispatch deadline or a repeat | 4,096, in under 2 MiB without their preemption offers |
+| How long a file remembers such a lease | 120 seconds from that end |
 | The gateway rows of a snapshot | 512 KiB |
 | The watched events kept for replication | 4,096 |
 | The snapshot restores a leader holds at once | 4 |
@@ -134,8 +134,8 @@ It also covers a gateway whose stream ends, and how a policy spec is updated.
 
 - A watch page's first row passes at any size.
 
-- A file remembers a lease that its dispatch deadline took off the file.
-  The two bounds hold together: 120 seconds, unless 4,096 newer leases of the file ended first.
+- A file remembers a lease that its dispatch deadline, or a repeat marked `again`, took off the file.
+  The two bounds hold together: 120 seconds, while the file has a place for the lease.
   [When a gateway loses its stream](#when-a-gateway-loses-its-stream) says what a late dispatch reads.
 
 - A controller keeps one file of leases for each deciding thread.
@@ -483,12 +483,18 @@ A pick carries a **lease** that books its worker.
   The crate's client says so for an encode request that its controller placed.
 
 - A lease whose last side is given up so leaves its file, and is remembered for 120 seconds: a single's, or a pair's with no side in flight.
+  So is a lease whose last side a repeat marked `again` ended.
   A dispatch said in that time files it again.
+
+- A lease that a repeat ended never takes a place from one that its deadline ended.
+  Where the 4,096 places are full, a repeat's lease leaves first: the oldest of the gateway with the most of them.
+  A `Hello`'s page ends that difference, unless a side stayed on file.
 
 - A pair is filed again by its prefill's dispatch, or by its decode's while that side waited or stood chosen: a parallel dispatch reports the decode first.
   One whose prefill had ended is filed again by its decode's: a decode sent later than its own deadline behind that prefill's end.
 
 - Each side that waited then books its worker again, a chosen decode books its worker at its dispatch, and the request is counted until its end.
+  No later repeat ends a side that waits so, unless a `Hello`'s page has listed the lease since.
 
 - A pair with a side in flight stays on file and is remembered too: a decode a call issued, or a prefill whose decode was sent first.
   A dispatch of the side given up, said in that time, takes that side up again on file.
@@ -498,7 +504,7 @@ A pick carries a **lease** that books its worker.
 
 - A pair with a side its gateway released as abandoned is not remembered.
 
-- Past 120 seconds, or behind 4,096 newer leases given up on the same file, a dispatch names no lease.
+- Past those 120 seconds, or once the file has given the lease's place to another, a dispatch names no lease.
   The request then runs uncounted: no count of requests in flight reads it, and its end reaches no circuit breaker and no stage.
 
 - A release or a completion that names a remembered lease finds none, and the lease is remembered no more.
@@ -526,6 +532,7 @@ What a gateway must hold to:
   The next ask of that request carries the mark again.
 
 - The earlier lease is found by a 64-bit fingerprint of the request's id, among that gateway's own leases.
+  Only the file of the thread that decides the repeat is searched: a repeat under another model can reach another thread.
 
 **A decode call differs in three points.**
 
@@ -955,7 +962,7 @@ A gateway tells it the requests it still holds, on the pages behind its `Hello` 
 ### An audit
 
 - `AUDIT` hands over a spec that serves no request.
-  Its profiles run as [shadows](policy-spec.md#a-shadow-profile) beside the standing spec's bindings.
+  Its profiles run as [compare profiles](policy-spec.md#a-compare-profile) beside the standing spec's bindings.
 
 - The controller composes one spec of the two and applies it as the next generation.
   It is the standing spec, with each audited profile copied in under `audit/` and its own name.
@@ -968,17 +975,17 @@ A gateway tells it the requests it still holds, on the pages behind its `Hello` 
 - The two specs agree on `view`, `index`, `signals`, `sessions`, `admissions`, [`tenants`](policy-spec.md#tenants), `plans`, `explain` and every `plugins` entry both name.
   A `plugins` entry is added where a copied profile names it.
 
-- A binding takes a shadow where its audited profile states something else than its standing one.
-  A pair names its shadows by side, and its encode side takes none.
+- A binding takes a compare profile where its audited profile states something else than its standing one.
+  A pair names its compare profiles by side, and its encode side takes none.
 
 - A profile the audited spec states unlike the standing one, or adds, is one a binding names for its live decisions.
-  One that no binding names so, or that a canary or a shadow names, refuses the audit by its name.
+  One that no binding names so, or that a canary or a compare profile names, refuses the audit by its name.
 
 - An audit that would change anything else is refused, by the first path that differs.
-  So is one that differs in no profile, and one that is due beside a shadow the standing binding names itself.
+  So is one that differs in no profile, and one that is due beside a compare profile the standing binding names itself.
 
 - The composed spec passes the validator as every spec does.
-  What a shadow cannot do in a build, an audit cannot.
+  What a compare profile cannot do in a build, an audit cannot.
 
 - The controller writes the composed spec out as YAML, under the cap of 128 KiB, which it refuses by the composed spec's own size.
 
@@ -993,19 +1000,17 @@ A gateway tells it the requests it still holds, on the pages behind its `Hello` 
 - No spec handed to a host's door writes a profile under `audit/`.
   A file, an apply in every mode and a dry run refuse it by the name, on a controller and in a host's own process.
 
-- A standby that follows an older leader's audit says `AUDIT` on reads and snapshots.
-  It holds its standing file as the audit's base under no `generation` line or a lower one, keeping the audit across take-over.
-
-- Two moves of that file end the audit on take-over: a changed spec, or a `generation` above the audit's number.
-  Rewriting the same bytes ends it when the leader looks; restating the audit's own number is refused.
+- A standby of this version follows no older leader's audit.
+  Such an audit names its compare profile under the old key `shadow`, which the standby refuses.
+  It then stops following and does not become ready.
 
 - A gateway that follows is pushed the composed spec.
   One that refuses it keeps its spec, and the audit then runs at the controller alone.
 
-- An audit's agreement is read in the shadow counts, by the standing binding's place.
+- An audit's agreement is read in the compare counts, by the standing binding's place.
 
 - A request that names its profile under `override: allowed` is decided by the standing spec's profile of that name.
-  An audit's shadow runs at the binding that names the profile for its own decisions.
+  An audit's compare profile runs at the binding that names the profile for its own decisions.
 
 - Not built: a dry run of an audit.
   `DRY_RUN` checks a spec as an enforce's.
@@ -1029,7 +1034,7 @@ A gateway tells it the requests it still holds, on the pages behind its `Hello` 
   Such a pair, encode request or decode call counts no side.
 
 - A served pair, encode request or decode call whose workers its gateway vetoes is decided by its profiles.
-  Where they shed it, its shadows are counted as `skipped`.
+  Where they shed it, its compare profiles are counted as `skipped`.
 
 ### In a host's process
 
@@ -1089,6 +1094,18 @@ A host that embeds the store takes the same door with the crate's `operator` fea
 
 - `smg_grand_central_spec_file_differs` reads 1 while that difference lasts, the replica does not lead, its standby is synced and no restore's loss stands.
   A file that cannot be read, or that the pass refuses for another reason than its line, differs in nothing.
+
+- `smg_grand_central_spec_file_fault` reads 1 from such a reading until one passes, on a leader too.
+  A standby also warns once for each such state of the file.
+
+- A file that moves at several looks in a row counts as one that cannot be read, until it rests.
+  A file that passed and is unchanged keeps 0 when a later read of it fails.
+
+- A path that cannot be looked up, as on a stale network mount, counts as a file that cannot be read, until a look finds it.
+  What was known of the file stands meanwhile: the same file found again is no change, a missing one is.
+
+- A file that a volume mounted anew shows under another device number counts as a change.
+  So does an empty mount point, which has no file.
 
 - A leader's snapshot always states its standing generation number to a standby sending `x-smg-snapshot-generation` set to `1`, even at generation 0 or with no document held.
   A standby whose generation differs from a document-less snapshot refuses it, drops sync and requests another snapshot on retry.

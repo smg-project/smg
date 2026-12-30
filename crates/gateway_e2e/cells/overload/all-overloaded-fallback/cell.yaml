@@ -1,4 +1,4 @@
-shows: When every worker is overloaded, the live profile still takes turns while its shadow refuses all four requests.
+shows: When every worker is overloaded, the live profile still takes turns while its compare profile refuses all four requests.
 
 workers:
   # A slow engine: its open request of 64 tokens, at 3 s a step, outlasts the cell's 120 s limit.
@@ -39,7 +39,7 @@ expect:
       labels: { stage: selection }
       is: 4
   - metric:
-      name: smg_policy_shadow_decisions_total
+      name: smg_policy_compare_decisions_total
       labels: { binding: "0", side: single, kind: other-outcome }
       is: 4
   - metric:

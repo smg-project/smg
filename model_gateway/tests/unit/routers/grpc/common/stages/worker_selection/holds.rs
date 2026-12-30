@@ -6,7 +6,7 @@ use smg_grand_central::{
 
 use super::{
     pair_callers::side_shadows,
-    tests::{prepared_ctx_of, register_pd_workers, round_robin_pd_stage},
+    tests::{prepared_ctx_of, register_pd_workers, stage_without_engine},
     *,
 };
 use crate::{
@@ -26,7 +26,7 @@ fn holding_stage(
 ) -> (WorkerSelectionStage, Arc<WorkerRegistry>) {
     let registry = Arc::new(WorkerRegistry::new());
     register_pd_workers(&registry, MODEL, 1);
-    let mut stage = round_robin_pd_stage(Arc::clone(&registry));
+    let mut stage = stage_without_engine(Arc::clone(&registry), WorkerSelectionMode::PrefillDecode);
     stage.mode = mode;
     let engine = holding_engine(&registry, wait_ms, true);
     stage.policy_registry.set_engine(engine);
@@ -104,7 +104,7 @@ fn limiting_encode_stage() -> (WorkerSelectionStage, Arc<WorkerRegistry>) {
             (9162, WorkerType::Decode, "ECCPUConnector"),
         ],
     );
-    let mut stage = round_robin_pd_stage(Arc::clone(&registry));
+    let mut stage = stage_without_engine(Arc::clone(&registry), WorkerSelectionMode::PrefillDecode);
     stage.mode = WorkerSelectionMode::EncodePrefillDecode;
     let presets = PolicySpec::epd_presets("round_robin", "round_robin", "round_robin");
     let limits = serde_json::json!([
@@ -150,7 +150,7 @@ async fn an_encode_request_over_its_bindings_limit_is_answered_429() {
 fn limiting_stage() -> (WorkerSelectionStage, Arc<WorkerRegistry>) {
     let registry = Arc::new(WorkerRegistry::new());
     register_pd_workers(&registry, MODEL, 1);
-    let mut stage = round_robin_pd_stage(Arc::clone(&registry));
+    let mut stage = stage_without_engine(Arc::clone(&registry), WorkerSelectionMode::PrefillDecode);
     let wait = Duration::from_secs(5);
     stage.prefill_admission = Some(Arc::new(PrefillAdmission::new(1, 1, wait)));
     let presets = PolicySpec::pair_presets("round_robin", "round_robin");
@@ -215,7 +215,7 @@ fn holding_encode_stage() -> (WorkerSelectionStage, Arc<WorkerRegistry>) {
                 "queues":[{"priority":0,"size":4,"timeout_ms":60000}]}}},
         "bindings":[{"match":{"model":"*"},"plan":"epd",
             "profile":{"encode":"p","prefill":"p","decode":"p"},
-            "shadow":{"prefill":"twin","decode":"twin"},"admission":"batch"}]}"#;
+            "compare":{"prefill":"twin","decode":"twin"},"admission":"batch"}]}"#;
     let document: PolicySpec = serde_json::from_str(text).expect("a policy spec");
     let config = RouterConfig::default();
     let spec = config.hosted_policy(&document, &config.stage_table(None));
@@ -227,7 +227,7 @@ fn holding_encode_stage() -> (WorkerSelectionStage, Arc<WorkerRegistry>) {
         reason = "A case's engine: its task ends with the case's runtime"
     )]
     let _upkeep = tokio::spawn(task);
-    let mut stage = round_robin_pd_stage(Arc::clone(&registry));
+    let mut stage = stage_without_engine(Arc::clone(&registry), WorkerSelectionMode::PrefillDecode);
     stage.mode = WorkerSelectionMode::EncodePrefillDecode;
     stage.policy_registry.set_engine(engine);
     (stage, registry)
@@ -291,7 +291,7 @@ fn held_now(stage: &WorkerSelectionStage) -> u64 {
 async fn a_burst_keeps_its_prefill_worker_at_the_limit(mode: WorkerSelectionMode) {
     let registry = Arc::new(WorkerRegistry::new());
     register_pd_workers(&registry, MODEL, 1);
-    let mut stage = round_robin_pd_stage(Arc::clone(&registry));
+    let mut stage = stage_without_engine(Arc::clone(&registry), WorkerSelectionMode::PrefillDecode);
     stage.mode = mode;
     let engine = engine_under(&registry, &in_flight_spec(2, 8));
     stage.policy_registry.set_engine(engine);

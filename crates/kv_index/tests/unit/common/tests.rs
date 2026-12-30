@@ -540,3 +540,5 @@ fn ensure_root_rows_populates_once_and_respects_bitset() {
 
 #[path = "node_tenants_tests.rs"]
 mod node_tenants_tests;
+#[path = "touch_order_tests.rs"]
+pub(crate) mod touch_order_tests;

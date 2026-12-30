@@ -313,6 +313,7 @@ A document a later one replaced is let go by a thread that writes the store, the
 That engine runs no task of its own.
 The store tells it each word of its membership, so the record forgets a worker that leaves, is replaced, serves a model no more or takes another role.
 The engine's upkeep runs at each pass of the presence sweep, a tenth of the grace period: once a second, the period of the engine's own task in a gateway's process.
+While a request waits in the engine's queue, the same loop checks the workers every 100 ms, whatever the grace period.
 A sessions rule's cap reads a key's requests on the worker object too: the store steps that count for the lease of each keyed request on file, a single's on its worker and a pair's on each side's worker, with a sessions rule or with none, under the session's number written as text.
 The object's count of keys with a request in flight follows the same leases.
 A registration, a drain or a deregistration is on the worker objects when its call answers: a decision behind the acknowledgment reads the fleet the call left.
@@ -610,10 +611,13 @@ The store is told first, and the object moves where the store took the status.
 The store tells the journal first, with the call's term.
 The journal compares that term in the same turn of its lock that stamps the event.
 Where the log has left the term, it takes no event, and the store moves nothing.
+Where the lease is shared with other replicas, a drain and a write of a record ask there too that the lease is held, and are refused in the same way.
+A connect signal and a veto that a call's write states again ask for the term alone: nothing would send them again after a renewal.
 
 A call's write of a record goes with the call's term too: a registration's write, a patch and a removal.
 The store tells the journal first and moves its tables behind the journal's yes.
-Where the log has left the term, nothing moves, and the call answers that the replica does not lead that term.
+Where the log has left the term or the lease is gone, nothing moves, and the call answers that the replica does not lead that term.
+A lease that is renewed right behind such a refusal does not change the answer: the log keeps the refusal for the rest of the call's turn.
 A removal's object leaves the registry behind the store's yes, so a removal that is refused leaves the object as it stood: the same object, under the same id.
 
 A probe's verdict, a health driver's connect signal and the settle behind an overload switch name no term.

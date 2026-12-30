@@ -185,6 +185,9 @@ impl Shared {
         (catalog, place): (Arc<StageRegistry>, &LeasePlace),
         deciders: usize,
     ) -> io::Result<Self> {
+        if place.is_shared() {
+            log.fenced_by(elector.fence());
+        }
         let gateways = Gateways::new(
             session::GRACE_PERIOD,
             session::PRESENT_MAX,

@@ -65,7 +65,7 @@ fn a_shadow_beside_a_canary_is_due_for_each_frame_that_names_another_profile() {
     fleet(&store, &objects);
     let canary = r#""canary":{"profile":"turns","percent":50}"#;
     let binding =
-        format!(r#"{{"profile":"first","shadow":"shade","override":"allowed",{canary}}}"#);
+        format!(r#"{{"profile":"first","compare":"shade","override":"allowed",{canary}}}"#);
     store
         .apply(served_spec(&binding))
         .expect("above the unbound start");

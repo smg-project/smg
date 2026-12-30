@@ -133,13 +133,10 @@ fn node_tenants_updates_stamps_under_a_held_read_guard() {
             assert_eq!(inline_map.get(&t1), Some(41));
             assert!(!inline_map.upsert_max(&t1, 10));
             assert_eq!(inline_map.get(&t1), Some(41));
-            inline_map.store_existing(&t1, 17);
-            assert_eq!(inline_map.get(&t1), Some(17));
-            inline_map.restamp(&t1, || 19);
-            assert_eq!(inline_map.get(&t1), Some(19));
-            let mut contended = [15_u64, 20].into_iter();
-            inline_map.restamp(&t1, || contended.next().expect("draw"));
-            assert_eq!(inline_map.get(&t1), Some(19));
+            inline_map.restamp_drawn(&t1, 43, || panic!("a second draw"));
+            assert_eq!(inline_map.get(&t1), Some(43));
+            inline_map.restamp_drawn(&t1, 42, || 44);
+            assert_eq!(inline_map.get(&t1), Some(43));
             assert!(inline_map.first_key().is_some());
             let touched = inline_map.touch_first(53).expect("touch_first");
             assert_eq!(inline_map.get(&touched), Some(53));
@@ -154,7 +151,7 @@ fn node_tenants_updates_stamps_under_a_held_read_guard() {
     recv_result.expect("shared-lock updates blocked on a held read guard");
 
     let t3 = intern_tenant("http://node-tenants-race-3:8000");
-    inline_map.store_existing(&t3, 88);
+    inline_map.restamp_drawn(&t3, 88, || 89);
     assert!(!inline_map.contains_key(&t3));
     assert_eq!(inline_map.insert(t3.clone(), 88), None);
     assert_eq!(inline_map.get(&t3), Some(88));
@@ -361,7 +358,7 @@ fn restamp_keeps_the_newest_draw_and_lowers_a_stamp_ahead_of_the_clock() {
         (10, &[10], 10, 1),               // an equal stamp: one draw, nothing to lower
         (12, &[10, 13], 12, 2),           // a later draw landed first: it stands
         (u64::MAX, &[10, 11, 12], 12, 3), // ahead of the clock: lowered, the last draw stands
-        (11, &[10, 11, 12], 12, 3),       // level with the second draw: no draw of this clock
+        (11, &[10, 11, 12], 11, 3), // level with the second draw, which the clock has passed since
         (u64::MAX - 1, &[0, 1, 2], 2, 3),
     ];
     for many in [false, true] {
@@ -426,6 +423,33 @@ fn restamp_keeps_the_newest_draw_and_lowers_a_stamp_ahead_of_the_clock() {
         worker.join().expect("worker panicked");
     });
     assert_eq!(map.get(&key), Some(30));
+}
+
+#[test]
+fn restamp_reads_the_stamp_again_under_the_write_lock() {
+    let key = intern_tenant("http://nt-restamp-again:8000");
+    // A stamp, what another thread leaves of it between the two locks of a restamp that draws 10, 11
+    // and 20, and where it ends: only a stamp ahead of the last draw is lowered.
+    let cases = [
+        (1_000, 1_000, 20),
+        (1_000, u64::MAX, 20),
+        (1_000, 15, 15),
+        (12, 12, 12),
+    ];
+    for (stamp, left, expected) in cases {
+        let map = NodeTenants::new();
+        map.insert(key.clone(), stamp);
+        let mut draws = [10, 11, 20].into_iter();
+        map.restamp(&key, || {
+            let draw = draws.next().expect("draw");
+            if draw == 11 {
+                assert!(!map.is_write_locked(), "drew again under the wrong lock");
+                map.insert(key.clone(), left);
+            }
+            draw
+        });
+        assert_eq!(map.get(&key), Some(expected), "{stamp} left at {left}");
+    }
 }
 
 #[test]

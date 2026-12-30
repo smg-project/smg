@@ -17,7 +17,7 @@ use super::{
     overlap, put_out,
     request::{would_refuse_into, Ticket},
     single,
-    tickets::{self, Asked, Tickets},
+    tickets::{self, Asked, Rooms, Tickets},
     with_shadow::Beside,
     Loaded, PoolMembers,
 };
@@ -798,10 +798,21 @@ fn filed<'m>(
     // Under an entry that says an order other than `fifo` the order may
     // choose a ticket at its filing: the ask's own pass, out of line.
     let room = &**load_limits;
-    let uncharged = late.is_some_and(Made::is_uncharged);
+    let uncharged = || {
+        late.filter(|made| made.is_uncharged())
+            .map(|_| (Rooms::number(own.document), 0, false, Charged::NONE))
+    };
+    // With no rate limit on, no charge step has read the ticket.
+    let unread = |made: &Made<'_, '_>| {
+        let (id, admission) = (made.ticket()?.id, load_limits.name());
+        let tickets = &own.tickets;
+        tickets.turned_charged(id, admission, facts.model, booked_on)
+    };
+    let kept = late.and_then(|made| made.turned.get().or_else(|| unread(made)));
+    let charge = kept.or_else(uncharged);
     let (admitted, extra) = own
         .tickets
-        .admit_with_aged(&asked, room, own.document, now, uncharged);
+        .admit_with_aged(&asked, room, own.document, now, charge);
     let (turned, taken_paid) = extra.map_or((None, None), |(t, id, p)| (t, Some((id, p))));
     let with_paid = |step, taken_paid| match (taken_paid, step) {
         (Some((id, paid)), Step::Booked(mut b)) => {
@@ -1040,14 +1051,12 @@ fn charge_inside(
     }
 }
 
-#[cold]
-#[inline(never)]
-fn ticket_keeps(own: Loaded<'_, '_>, step: &Step<'_>, word: Charged) {
-    if let Step::Answer(Decision::Queue(queue)) = step {
-        let cached = word.cached();
-        if cached != 0 {
-            own.tickets.charged_cached(queue.ticket, cached);
-        }
+/// Call with the charge of each request that `answer` can newly hold. An answer for a ticket that
+/// is on file already needs no call: its record stands.
+#[inline]
+pub(super) fn ticket_keeps(own: Loaded<'_, '_>, answer: &Decision, word: Charged) {
+    if let Decision::Queue(queue) = answer {
+        own.tickets.charged(queue.ticket, word);
     }
 }
 
@@ -1121,7 +1130,9 @@ fn owing_step<'m>(
         keeps,
         left,
     );
-    ticket_keeps(own, &step, owing.word.get());
+    if let Step::Answer(answer) = &step {
+        ticket_keeps(own, answer, owing.word.get());
+    }
     step
 }
 
@@ -1575,7 +1586,10 @@ pub(super) fn sized_unleased(
     let mut d = run(own, request, &mut step_fn);
     let whole = || take(&request.facts, limits.left(request.facts.prompt_size(), 0));
     let booking = match taken.unwrap_or_else(whole) {
-        Step::Answer(answer) => return answer,
+        Step::Answer(answer) => {
+            ticket_keeps(own, &answer, word.unwrap_or_default());
+            return answer;
+        }
         Step::Go => None,
         Step::Booked(booked) => holds.then_some(booked),
     };

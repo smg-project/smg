@@ -33,7 +33,7 @@ pub use lane_map::ChainBlockMap;
 pub use lane_pool::{
     Claimed, Control, LaneHooks, LanePool, LanePoolConfig, PoolMetrics, QueueFull,
 };
-pub use model_trees::ModelTrees;
+pub use model_trees::{ModelTrees, StampClock, StampKind};
 pub use path_hash::{hash_node_path, hash_token_path, GLOBAL_EVICTION_HASH};
 pub use placements::{
     hash_token_head, live_holders_in, record_in, ModelPlacements, PlacementHolder, PlacementMap,
