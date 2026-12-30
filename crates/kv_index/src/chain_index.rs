@@ -864,12 +864,19 @@ impl ChainIndex {
                     .then(|| self.arena.table_compacted(table))
                     .flatten();
                 if let Some(compacted) = compacted {
+                    let result = match self.arena.table_claim(compacted, key, child, generation) {
+                        Claim::Inserted => Ok(None),
+                        Claim::Exists(other, other_generation) => {
+                            Ok(Some((other, other_generation)))
+                        }
+                        Claim::Full | Claim::Changed => Err(AtCap),
+                    };
                     run.children.store(compacted, Ordering::Relaxed);
                     run.end_update();
                     self.arena.free_table(table);
-                } else {
-                    run.end_update();
+                    return result;
                 }
+                run.end_update();
                 return Err(AtCap);
             };
             run.children.store(grown, Ordering::Relaxed);
