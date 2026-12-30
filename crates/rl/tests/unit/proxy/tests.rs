@@ -349,16 +349,20 @@ fn non_json_media_type_with_json_parameter_stays_text() {
 }
 
 #[test]
-fn mixed_case_plus_json_media_type_parses_as_json() {
+fn mixed_case_json_and_plus_json_media_types_parse_as_json() {
     let ct = HeaderValue::from_static("Application/Problem+JSON; charset=utf-8");
     let (v, truncated) = parse_body(Some(&ct), br#"{"success":false}"#, false);
     assert!(!truncated);
-    assert_eq!(v, json!({"success": false}));
+    assert_eq!(
+        v,
+        json!({"success": false}),
+        "Application/Problem+JSON; charset=utf-8 must parse as JSON"
+    );
 
     let ct = HeaderValue::from_static("APPLICATION/JSON");
     let (v, truncated) = parse_body(Some(&ct), br#"{"ok":1}"#, false);
     assert!(!truncated);
-    assert_eq!(v, json!({"ok": 1}));
+    assert_eq!(v, json!({"ok": 1}), "APPLICATION/JSON must parse as JSON");
 }
 
 #[tokio::test]

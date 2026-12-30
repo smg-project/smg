@@ -375,19 +375,30 @@ async fn cache_flush_hook_uses_keyed_dp_lookup_defaults_update_weights_and_skips
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let mixed_ct_url = format!("http://{}", listener.local_addr().unwrap());
-    let mixed_app = axum::Router::new().route(
-        "/{*path}",
-        axum::routing::any(|| async {
-            (
-                StatusCode::OK,
-                [(
-                    http::header::CONTENT_TYPE,
-                    "Application/Problem+JSON; charset=utf-8",
-                )],
-                r#"{"success":false}"#,
-            )
-        }),
-    );
+    let mixed_app = axum::Router::new()
+        .route(
+            "/update_weights_from_disk",
+            axum::routing::post(|| async {
+                (
+                    StatusCode::OK,
+                    [(http::header::CONTENT_TYPE, "Application/JSON")],
+                    r#"{"success":false}"#,
+                )
+            }),
+        )
+        .route(
+            "/update_weights_from_distributed",
+            axum::routing::post(|| async {
+                (
+                    StatusCode::OK,
+                    [(
+                        http::header::CONTENT_TYPE,
+                        "Application/Problem+JSON; charset=utf-8",
+                    )],
+                    r#"{"success":false}"#,
+                )
+            }),
+        );
     #[expect(clippy::disallowed_methods, reason = "test stub server")]
     tokio::spawn(async move {
         let _ = axum::serve(listener, mixed_app).await;
@@ -417,9 +428,23 @@ async fn cache_flush_hook_uses_keyed_dp_lookup_defaults_update_weights_and_skips
     ));
     mixed_st.set_cache_flush_hook(mixed_hook);
     let mixed_router = router::<()>(mixed_st);
-    for uri in [
-        "/workers/m1/engine/update_weights_from_disk",
-        "/engine/update_weights_from_disk?selector=engine%3Dsglang",
+    for (uri, ct) in [
+        (
+            "/workers/m1/engine/update_weights_from_disk",
+            "Application/JSON",
+        ),
+        (
+            "/engine/update_weights_from_disk?selector=engine%3Dsglang",
+            "Application/JSON",
+        ),
+        (
+            "/workers/m1/engine/update_weights_from_distributed",
+            "Application/Problem+JSON; charset=utf-8",
+        ),
+        (
+            "/engine/update_weights_from_distributed?selector=engine%3Dsglang",
+            "Application/Problem+JSON; charset=utf-8",
+        ),
     ] {
         let r = Request::post(uri)
             .header("content-type", "application/json")
@@ -429,15 +454,15 @@ async fn cache_flush_hook_uses_keyed_dp_lookup_defaults_update_weights_and_skips
             mixed_router.clone().oneshot(r).await.unwrap().status(),
             StatusCode::OK
         );
+        assert!(
+            mixed_seen.lock().unwrap().is_empty(),
+            "{ct} 200 with success:false on {uri} must not invoke flush hook"
+        );
     }
-    assert!(
-        mixed_seen.lock().unwrap().is_empty(),
-        "Application/JSON 200 with success:false must not invoke flush hook on proxy or fanout"
-    );
 }
 
 #[test]
-fn cache_flush_warning_redacts_credentials_and_drop_outside_runtime_still_cleans() {
+fn cache_flush_warning_omits_url_credentials_and_drop_cleans_across_runtimes() {
     use std::{fmt, future::pending, sync::Mutex, time::Duration};
 
     use async_trait::async_trait;
