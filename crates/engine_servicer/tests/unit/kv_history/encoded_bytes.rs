@@ -23,7 +23,8 @@ impl Draws {
         self.next() % bound
     }
 
-    /// Any value, each encoded length as likely as the others; zero, which is not written, too.
+    /// Zero (omitted for plain scalars) or a value up to `1..=10` varint bytes wide: bucket `n`
+    /// draws `min(7 * n, 64)` random bits, so narrower widths also appear in wider buckets.
     fn wide(&mut self) -> u64 {
         match self.below(11) {
             0 => 0,
@@ -340,4 +341,59 @@ fn backward_path_runs_only_when_a_store_has_blocks() {
         event(Data::Stored(flat_stored)),
         event(Data::Stored(block_stored)),
     ])));
+}
+
+#[test]
+fn tightest_put_ids_headroom_and_neighbors_match_prost() {
+    let bare = |block_hash, token_ids| KvEventBatch {
+        events: vec![KvCacheEvent {
+            event_id: 0,
+            data: Some(Data::Stored(KvBlocksStored {
+                blocks: vec![KvBlock {
+                    block_hash,
+                    token_ids,
+                    block_size: 0,
+                    ..KvBlock::default()
+                }],
+                ..KvBlocksStored::default()
+            })),
+        }],
+        ..KvEventBatch::default()
+    };
+    let hex = |batch: &KvEventBatch| -> String {
+        let kept = EncodedBatch::new(batch);
+        assert_eq!(kept.0, batch.encode_to_vec(), "{batch:?}");
+        kept.0.iter().map(|byte| format!("{byte:02x}")).collect()
+    };
+
+    // Below 9 bytes (no ids: 6 B empty block, 8 B with 1-byte block_hash).
+    assert_eq!(hex(&bare(0, vec![])), "1a0412020a00");
+    assert_eq!(hex(&bare(1, vec![])), "1a0612040a020801");
+
+    // Exact 9-byte headroom (self.at == 9 inside put_ids) and 10 bytes (one byte above).
+    assert_eq!(hex(&bare(0, vec![0])), "1a0712050a03120100");
+    assert_eq!(hex(&bare(0, vec![7])), "1a0712050a03120107");
+    assert_eq!(hex(&bare(0, vec![127])), "1a0712050a0312017f");
+    assert_eq!(hex(&bare(0, vec![128])), "1a0812060a0412028001");
+    assert_eq!(hex(&bare(0, vec![1, 2])), "1a0812060a0412020102");
+
+    // Multi-width ids (3..=5 bytes) and all width borders at the tightest 8-byte prefix.
+    assert_eq!(hex(&bare(0, vec![16_384])), "1a0912070a051203808001");
+    assert_eq!(hex(&bare(0, vec![2_097_152])), "1a0a12080a06120480808001");
+    assert_eq!(hex(&bare(0, vec![u32::MAX])), "1a0b12090a071205ffffffff0f");
+    assert_eq!(
+        hex(&bare(
+            0,
+            vec![0, 127, 128, 16_383, 16_384, 2_097_151, 2_097_152, u32::MAX],
+        )),
+        "1a1b12190a171215007f8001ff7f808001ffff7f80808001ffffffff0f"
+    );
+
+    // Enclosing length-varint borders (events, stored, blocks, token_ids): prefix 8..=12 B.
+    for (len, prefix) in [(121, 8), (122, 9), (124, 10), (126, 11), (128, 12)] {
+        let batch = bare(0, vec![7; len]);
+        let kept = EncodedBatch::new(&batch);
+        assert_eq!(kept.0, batch.encode_to_vec(), "len={len}");
+        assert_eq!(kept.len(), prefix + len, "len={len}");
+    }
 }
