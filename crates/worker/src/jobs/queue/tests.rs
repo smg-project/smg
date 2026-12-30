@@ -974,65 +974,6 @@ async fn failed_job_passes_start_mark_id_so_late_release_keeps_retry_reservation
 }
 
 #[tokio::test]
-async fn keep_id_withholds_own_id_from_failed_with_id_in_process_job_and_run_kept() {
-    struct KeepHost {
-        id: WorkerId,
-        seen: Mutex<Vec<Option<WorkerId>>>,
-    }
-    #[async_trait]
-    impl JobHost for KeepHost {
-        type Job = Work;
-        const NAME: &'static str = "KeepHost";
-        fn mark_id(&self, _job: &Work) -> Option<WorkerId> {
-            Some(self.id.clone())
-        }
-        async fn execute(
-            self: &Arc<Self>,
-            _job: &Work,
-            run: &JobRun<'_>,
-        ) -> Result<String, String> {
-            run.keep_id.store(true, Ordering::Relaxed);
-            Err("failed with standing ranks".to_string())
-        }
-        fn failed_with_id(&self, _job: &Work, own_id: Option<&WorkerId>) {
-            self.seen.lock().unwrap().push(own_id.cloned());
-        }
-    }
-
-    let host = Arc::new(KeepHost {
-        id: WorkerId::new(),
-        seen: Mutex::new(Vec::new()),
-    });
-    let queue = JobQueue::new(JobQueueConfig::default(), Arc::downgrade(&host));
-    let url = Work::Other("first").key();
-    let outcome = queue
-        .submit_and_wait(Work::Other("first"), Duration::from_secs(5))
-        .await;
-    assert!(outcome.is_err());
-
-    let kept = DashMap::new();
-    let mut slot = Kept::default();
-    slot.place(Work::Other("kept"), true);
-    kept.insert(url.to_string(), slot);
-    let mut none = uncounted();
-    JobQueue::run_kept(
-        url,
-        &host,
-        &queue.status_map,
-        &queue.active_registrations,
-        &kept,
-        &queue.cancelled_before_start,
-        &mut none,
-    )
-    .await;
-    assert_eq!(
-        *host.seen.lock().unwrap(),
-        vec![None, None],
-        "keep_id withholds own_id in both process_job and run_kept"
-    );
-}
-
-#[tokio::test]
 async fn a_counted_registration_keeps_its_url_after_another_job_takes_its_entry() {
     let ScriptQueue {
         host,

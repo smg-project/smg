@@ -76,8 +76,6 @@ pub struct JobRun<'a> {
     pub cancelled_before_start: &'a DashSet<WorkerId>,
     pub own_id: Option<&'a WorkerId>,
     pub ended_by_delete: &'a AtomicBool,
-    /// Set by the job to keep its id bound after a failure.
-    pub keep_id: &'a AtomicBool,
 }
 
 /// The queue capacity and the number of dispatcher permits.
@@ -698,12 +696,10 @@ impl<H: JobHost> JobQueue<H> {
             let start = std::time::Instant::now();
             let own_id = host.mark_id(&job);
             let ended_by_delete = AtomicBool::new(false);
-            let keep_id = AtomicBool::new(false);
             let run = JobRun {
                 cancelled_before_start,
                 own_id: own_id.as_ref(),
                 ended_by_delete: &ended_by_delete,
-                keep_id: &keep_id,
             };
             let result = host.execute(&job, &run).await;
             if let (Some(id), Err(error)) = (&own_id, &result) {
@@ -718,8 +714,7 @@ impl<H: JobHost> JobQueue<H> {
                 );
             }
             if result.is_err() {
-                let id = own_id.as_ref().filter(|_| !keep_id.load(Ordering::Relaxed));
-                host.failed_with_id(&job, id);
+                host.failed_with_id(&job, own_id.as_ref());
             }
             Self::record_job_completion(
                 job_type,
@@ -948,12 +943,10 @@ impl<H: JobHost> JobQueue<H> {
                 // Read the id first. The host can release it when the job fails.
                 let own_id = host.mark_id(&job);
                 let ended_by_delete = AtomicBool::new(false);
-                let keep_id = AtomicBool::new(false);
                 let run = JobRun {
                     cancelled_before_start: &cancelled_before_start,
                     own_id: own_id.as_ref(),
                     ended_by_delete: &ended_by_delete,
-                    keep_id: &keep_id,
                 };
                 let result = host.execute(&job, &run).await;
                 let duration = start.elapsed();
@@ -969,8 +962,7 @@ impl<H: JobHost> JobQueue<H> {
                     );
                 }
                 if result.is_err() {
-                    let id = own_id.as_ref().filter(|_| !keep_id.load(Ordering::Relaxed));
-                    host.failed_with_id(&job, id);
+                    host.failed_with_id(&job, own_id.as_ref());
                 }
                 Self::record_job_completion(
                     job_type,

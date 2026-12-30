@@ -4,6 +4,7 @@ use std::{
 };
 
 use async_trait::async_trait;
+use parking_lot::Mutex;
 use smg_worker::{
     connection::{backend_tls::PoolTlsPolicyGuard, http_client::STALE_POOL_TLS_POLICY},
     health::bootstrap_probe,
@@ -40,11 +41,22 @@ pub fn registered_in<D: WorkflowData>(state: &WorkflowState<D>) -> bool {
 }
 
 /// Read from the registry, not from the step state, which a cancellation written while the step ran
-/// may not record as succeeded.
+/// may not record as succeeded. Acquired ids stay unguarded by revision so same-id rebuilds still
+/// leave while workers claimed under fresh ids stay.
 pub fn registered_entries<D: WorkerRegistrationData>(
     registry: &WorkerRegistry,
     state: &WorkflowState<D>,
-) -> HashMap<String, u64> {
+) -> HashMap<String, Option<u64>> {
+    if let Some(ids) = state.context.data.registered_ids() {
+        let ids = ids.lock();
+        if !ids.is_empty() {
+            return ids
+                .iter()
+                .filter(|id| registry.get(id).is_some())
+                .map(|id| (id.as_str().to_string(), None))
+                .collect();
+        }
+    }
     state
         .context
         .data
@@ -54,7 +66,7 @@ pub fn registered_entries<D: WorkerRegistrationData>(
         .filter_map(|worker| {
             let id = registry.get_id_by_url(worker.url())?;
             let entry = registry.get(&id)?;
-            Arc::ptr_eq(&entry, worker).then(|| (id.as_str().to_string(), entry.revision()))
+            Arc::ptr_eq(&entry, worker).then(|| (id.as_str().to_string(), Some(entry.revision())))
         })
         .collect()
 }
@@ -173,6 +185,7 @@ fn write_batch(
     registration_mode: &WorkerRegistrationMode,
     expected_pool_tls_digest: Option<[u8; 32]>,
     symphony_table: Option<&'static str>,
+    registered_ids: Option<&Arc<Mutex<Vec<WorkerId>>>>,
 ) -> WorkflowResult<()> {
     let registry = &app_context.worker_registry;
     check_batch(
@@ -186,6 +199,11 @@ fn write_batch(
     registry.batch_membership(workers.len(), || -> WorkflowResult<()> {
         for worker in workers {
             let worker_id = register_worker(registry, Arc::clone(worker), registration_mode)?;
+            if matches!(registration_mode, WorkerRegistrationMode::CreateOnly) {
+                if let Some(ids) = registered_ids {
+                    ids.lock().push(worker_id.clone());
+                }
+            }
             debug!(
                 "Registered worker {} (model: {}) with ID {:?}",
                 worker.redacted_url(),
@@ -252,6 +270,7 @@ impl<D: WorkerRegistrationData + WorkflowData> StepExecutor<D> for RegisterWorke
             &registration_mode,
             context.data.expected_pool_tls_digest(),
             context.data.symphony_table(),
+            context.data.registered_ids(),
         )?;
 
         for model_id in &left_models {
