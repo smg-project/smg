@@ -13,6 +13,8 @@ use super::{golden, *};
 use crate::{kv_state::CHUNK_BLOCKS, kv_wire::WireBatch, testing};
 
 mod load_stamps;
+#[cfg(target_os = "linux")]
+mod lock_holds;
 mod replay_live_read;
 mod replayed_join;
 mod slow_subscriber;
@@ -5471,75 +5473,6 @@ async fn a_snapshot_subscriber_that_falls_behind_is_refilled_from_its_cut() {
     assert_eq!(cut, BTreeMap::from([(Some(0), 100), (Some(1), 100)]));
     assert_eq!(after, expected);
     assert_eq!(lab.relay.counts().subscribers_lagged, 1);
-}
-
-/// While a 2M-block snapshot is copied, another taker of the relay's lock (a
-/// publisher task admitting a batch, a joining subscribe call) waits about
-/// one copy step for it, not the whole copy: the copy holds the lock one
-/// step at a time (a single hold waits 61-100 ms). It does not pin the fair
-/// handoff between steps: parking_lot's eventual fairness bounds the wait
-/// without it. Of three builds, the median's worst wait stays under 25 ms
-/// (50 in a debug build), so one descheduled prober on a loaded runner does
-/// not fail it. Linux only, where its bounds were measured.
-#[cfg(target_os = "linux")]
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[expect(
-    clippy::print_stderr,
-    reason = "the measured wait is this test's report; read it with --nocapture"
-)]
-async fn a_snapshot_copy_holds_the_relay_lock_one_step_at_a_time() {
-    const RANKS: i32 = 4;
-    const BATCHES: u64 = 8_000;
-    const PER_BATCH: i64 = 64;
-    const BUILDS: usize = 3;
-    let lab = start_rank_lab(RANKS, 50).await;
-    lab.relay.preload(ranked_batches(RANKS, BATCHES, PER_BATCH));
-    let stop = Arc::new(AtomicBool::new(false));
-    let worst_us = Arc::new(AtomicU64::new(0));
-    let prober = std::thread::spawn({
-        let (shared, stop, worst_us) = (
-            Arc::clone(&lab.relay.shared),
-            Arc::clone(&stop),
-            Arc::clone(&worst_us),
-        );
-        move || {
-            let mut taken = 0u32;
-            while !stop.load(Ordering::Relaxed) {
-                let started = Instant::now();
-                drop(shared.global());
-                let waited = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
-                worst_us.fetch_max(waited, Ordering::Relaxed);
-                taken += 1;
-                std::thread::sleep(Duration::from_millis(1));
-            }
-            taken
-        }
-    });
-    let mut worst = Vec::with_capacity(BUILDS);
-    for _ in 0..BUILDS {
-        worst_us.store(0, Ordering::Relaxed);
-        let started = Instant::now();
-        let mut stream = lab.subscribe(0).expect("a snapshot");
-        let first = timeout(Duration::from_secs(60), stream.next())
-            .await
-            .expect("the snapshot in time")
-            .expect("stream open")
-            .expect("a chunk");
-        assert_eq!(first.snapshot.map(|marker| marker.index), Some(0));
-        let waited = Duration::from_micros(worst_us.load(Ordering::Relaxed));
-        eprintln!(
-            "{} blocks built in {:?}: worst wait for the relay lock {waited:?}",
-            RANKS as u64 * BATCHES * PER_BATCH as u64,
-            started.elapsed()
-        );
-        worst.push(waited);
-    }
-    stop.store(true, Ordering::Relaxed);
-    let taken = prober.join().expect("the prober ran");
-    assert_eq!(lab.relay.counts().snapshots_built, BUILDS as u64);
-    worst.sort_unstable();
-    let bound = Duration::from_millis(if cfg!(debug_assertions) { 50 } else { 25 });
-    assert!(worst[BUILDS / 2] < bound, "{worst:?} over {taken} takes");
 }
 
 #[tokio::test]

@@ -763,6 +763,22 @@ fn snapshot_view(snapshot: Snapshot) -> (SnapshotView, u64) {
     (ranks, snapshot.blocks)
 }
 
+impl LiveState {
+    pub(crate) fn slots_uncopied(&self) -> usize {
+        let detached = self.detached.iter().map(|(_, blocks)| blocks);
+        let mut uncopied = 0;
+        for copy in self
+            .ranks
+            .values()
+            .chain(detached)
+            .flat_map(|blocks| &blocks.copying)
+        {
+            uncopied += copy.len - copy.next;
+        }
+        uncopied
+    }
+}
+
 #[test]
 fn a_stepped_snapshot_is_the_state_at_its_cut_whatever_lands_meanwhile() {
     let device = KvCacheTier::Device;
@@ -829,8 +845,10 @@ fn an_abandoned_stepped_snapshot_releases_what_the_state_kept_for_it() {
     state.apply(&batch(2, Some(0), vec![removed(&chain[50..], device)]));
     state.apply(&batch(2, Some(1), vec![cleared()]));
     assert_eq!(state.copies_in_flight(), 2);
+    assert_eq!(state.slots_uncopied(), 190);
     drop(state.abandon_snapshot(&copy));
     assert_eq!(state.copies_in_flight(), 0);
+    assert_eq!(state.slots_uncopied(), 0);
     assert!(state.detached.is_empty());
     assert_eq!(state.entries(), 50);
 }
