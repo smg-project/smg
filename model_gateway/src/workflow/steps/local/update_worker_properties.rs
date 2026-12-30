@@ -56,6 +56,10 @@ impl StepExecutor<WorkerUpdateWorkflowData> for UpdateWorkerPropertiesStep {
             .as_ref()
             .ok_or_else(|| WorkflowError::ContextValueNotFound("workers_to_update".to_string()))?
             .clone();
+        if workers_to_update.is_empty() {
+            context.data.updated_workers = Some(Vec::new());
+            return Ok(StepResult::Success);
+        }
 
         debug!(
             "Updating properties for {} worker(s)",

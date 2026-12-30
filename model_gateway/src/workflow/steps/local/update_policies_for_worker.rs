@@ -28,6 +28,9 @@ impl StepExecutor<WorkerUpdateWorkflowData> for UpdatePoliciesForWorkerStep {
             context.data.updated_workers.as_ref().ok_or_else(|| {
                 WorkflowError::ContextValueNotFound("updated_workers".to_string())
             })?;
+        if updated_workers.is_empty() {
+            return Ok(StepResult::Skip);
+        }
 
         if let Some(source) = &context.data.expanded_zmq_source {
             let mut unstarted = RetireUnstartedStalls(app_context, updated_workers);

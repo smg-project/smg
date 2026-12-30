@@ -784,11 +784,7 @@ impl WorkerService {
         let url = existing.url().to_string();
         let shown_url = existing.redacted_url();
         validate_spec(&config)?;
-        Self::check_key_for(
-            &url,
-            std::slice::from_ref(&existing),
-            config.api_key.as_deref(),
-        )?;
+        self.check_key_for(&url, &worker_id, config.api_key.as_deref())?;
         Self::require_provider_router(&config)?;
 
         if existing.is_dp_aware() {
@@ -1017,8 +1013,9 @@ impl WorkerService {
     }
 
     fn check_key_for(
+        &self,
         url: &str,
-        workers: &[Arc<dyn Worker>],
+        worker_id: &WorkerId,
         key: Option<&str>,
     ) -> Result<(), WorkerServiceError> {
         let Some(key) = key else {
@@ -1026,9 +1023,11 @@ impl WorkerService {
         };
         check_worker_key(url, None, !key.is_empty())
             .and_then(|()| {
-                workers.iter().try_for_each(|worker| {
-                    BasicWorkerBuilder::check_replacement_key(worker.as_ref(), key)
-                })
+                owned_by_id(&self.worker_registry, worker_id, url)
+                    .iter()
+                    .try_for_each(|worker| {
+                        BasicWorkerBuilder::check_replacement_key(worker.as_ref(), key)
+                    })
             })
             .map_err(|why| bad_request(why.to_owned()))
     }
@@ -1057,13 +1056,7 @@ impl WorkerService {
         update
             .check_grpc_key(&url)
             .map_err(|why| bad_request(why.to_owned()))?;
-        let group_ranks = (worker.is_none() && update.api_key.is_some())
-            .then(|| owned_by_id(&self.worker_registry, &worker_id, &url));
-        let targets = worker.as_ref().map_or_else(
-            || group_ranks.as_deref().unwrap_or(&[]),
-            std::slice::from_ref,
-        );
-        Self::check_key_for(&url, targets, update.api_key.as_deref())?;
+        self.check_key_for(&url, &worker_id, update.api_key.as_deref())?;
         if let (Some(labels), Some(worker)) = (&update.labels, &worker) {
             validate_merged_labels(&worker.metadata().spec.labels, labels)?;
         }
@@ -1080,22 +1073,6 @@ impl WorkerService {
                 .await
                 .map_err(|e| WorkerServiceError::QueueSubmitFailed { message: e })?;
         } else {
-            let r = &self.worker_registry;
-            let busy =
-                add_worker_in_flight(job_queue, &url) || job_queue.has_registration_in_flight(&url);
-            // A registration in flight at the URL this id reserves gets `CreateInProgress` from
-            // the refusal below; otherwise an id that owns no worker has nothing to update.
-            let registering =
-                busy && r.get_id_by_url_or_reservation(&url).as_ref() == Some(&worker_id);
-            let has_owned = group_ranks
-                .as_deref()
-                .is_some_and(|ranks| !ranks.is_empty())
-                || !owned_by_id(r, &worker_id, &url).is_empty();
-            if !registering && !has_owned {
-                return Err(WorkerServiceError::NotFound {
-                    worker_id: worker_id_raw.to_string(),
-                });
-            }
             // An update job for a registration in flight would overwrite its queue entry and the
             // claim that keeps a second POST off the id; check and claim are one entry operation.
             let admitted = job_queue

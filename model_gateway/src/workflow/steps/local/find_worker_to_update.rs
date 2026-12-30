@@ -66,12 +66,19 @@ impl StepExecutor<WorkerUpdateWorkflowData> for FindWorkerToUpdateStep {
         };
 
         if workers_to_update.is_empty() {
-            let why = target.map_or("not found", |_| {
-                "was replaced or removed since this update was queued, so no worker was updated"
-            });
+            if let Some(id) = target {
+                debug!(
+                    worker_url = %Endpoint::redacted_str(worker_url),
+                    target_worker_id = id,
+                    "Skipping stale worker update job after same-URL replacement or removal"
+                );
+                context.data.snapshot = Some(Vec::new());
+                context.data.workers_to_update = Some(Vec::new());
+                return Ok(StepResult::Success);
+            }
             return Err(WorkflowError::StepFailed {
                 step_id: StepId::new("find_worker_to_update"),
-                message: format!("Worker {} {why}", Endpoint::redacted_str(worker_url)),
+                message: format!("Worker {} not found", Endpoint::redacted_str(worker_url)),
             });
         }
 
