@@ -1,6 +1,7 @@
 mod alias_pipeline;
 mod build_parity;
 mod chat_logit_bias;
+mod copies;
 mod embeddings;
 mod generate_body;
 mod glm53;
@@ -132,6 +133,7 @@ struct GatedScheduler {
     /// Every call is refused as a gRPC server refuses a request above its receive limit
     /// (`grpc.max_receive_message_length`): `RESOURCE_EXHAUSTED` before the handler runs.
     fail_receive_limit: bool,
+    empty_stream: bool,
     hold_after_first: bool,
     gate_after_first: Option<Arc<AtomicBool>>,
     answer_after: Option<Duration>,
@@ -144,6 +146,7 @@ struct GatedScheduler {
     seen_original_texts: Arc<Mutex<Vec<String>>>,
     seen_mm_placeholders: Arc<Mutex<Vec<PlaceholderRanges>>>,
     seen_request_ids: Arc<Mutex<Vec<String>>>,
+    seen_dp_ranks: Arc<Mutex<Vec<Option<i32>>>>,
     seen_stops: Arc<Mutex<Vec<Vec<String>>>>,
     seen_logit_bias: Arc<Mutex<Vec<ReceivedBias>>>,
     aborted_request_ids: Arc<Mutex<Vec<String>>>,
@@ -245,6 +248,10 @@ impl TokenSpeedScheduler for GatedScheduler {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .push(request.request_id.clone());
+        self.seen_dp_ranks
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(request.data_parallel_rank);
         self.seen_stops
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -307,6 +314,9 @@ impl TokenSpeedScheduler for GatedScheduler {
             return Err(Status::resource_exhausted(
                 "SERVER: Received message larger than max (268435516 vs. 268435456)",
             ));
+        }
+        if self.empty_stream {
+            return Ok(TonicResponse::new(Box::pin(futures::stream::empty())));
         }
         if self.fail_constraint {
             let items: Vec<Result<ts::GenerateResponse, Status>> = vec![Err(

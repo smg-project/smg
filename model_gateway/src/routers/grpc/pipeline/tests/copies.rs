@@ -1,0 +1,673 @@
+use std::collections::{HashMap, HashSet};
+
+use bytes::Bytes;
+use serde_json::{json, Value};
+use smg_grand_central::{
+    document::{AppliedSpec, PolicySpec},
+    engine::{
+        Candidate, Decision, InProcess, Members, RequestFacts, Scorer, Target, TieBand, WorkerData,
+    },
+    stages::{Lifecycle, StageRegistry},
+    tracking::{EventSet, Lease, Outcome, ReleaseReason, Side, TransportClass},
+};
+use smg_worker::{
+    connection::backend_tls::{PoolBackendTlsRegistry, PoolTlsPolicyGuard},
+    health::{circuit_breaker::CircuitBreakerConfig, resilience::ResolvedResilience},
+    inference_pool::InferencePoolKey,
+    runtime::WorkerLoadObserver,
+};
+
+use super::*;
+use crate::{
+    config::PolicyConfig,
+    observability::metrics::test_support::render_with_recorder,
+    routers::{
+        common::{
+            copies::{tests::free, Copies, GrpcCopy, RequestCopy},
+            placement::{PipelinePin, Stated, WireConstraint},
+            request_lease::RoutingDerivatives,
+        },
+        grpc::proto_wrapper::ProtoGenerateRequest,
+    },
+};
+
+struct TransportHarness {
+    registry: Arc<WorkerRegistry>,
+    policies: Arc<PolicyRegistry>,
+    copies: &'static Copies,
+    trial_port: u16,
+}
+
+#[derive(Debug, Default)]
+struct LeaseEvents {
+    issued: AtomicUsize,
+    dispatched: AtomicUsize,
+    completed: AtomicUsize,
+    released: AtomicUsize,
+    outcomes: parking_lot::Mutex<Vec<(TransportClass, u16)>>,
+}
+
+impl LeaseEvents {
+    fn counts(&self) -> (usize, usize, usize, usize) {
+        (
+            self.issued.load(Ordering::SeqCst),
+            self.dispatched.load(Ordering::SeqCst),
+            self.completed.load(Ordering::SeqCst),
+            self.released.load(Ordering::SeqCst),
+        )
+    }
+
+    fn outcomes(&self) -> Vec<(TransportClass, u16)> {
+        self.outcomes.lock().clone()
+    }
+}
+
+#[derive(Debug)]
+struct RecordLeases(Option<Arc<LeaseEvents>>);
+
+impl Lifecycle for RecordLeases {
+    fn on_decision_issued(&self, _: &Lease, _: &Decision) {
+        if let Some(seen) = &self.0 {
+            seen.issued.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    fn on_dispatched(&self, _: &Lease, _: &Target, _: Side, _: u32) {
+        if let Some(seen) = &self.0 {
+            seen.dispatched.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    fn on_completed(&self, _: &Lease, outcome: &Outcome) {
+        if let Some(seen) = &self.0 {
+            seen.completed.fetch_add(1, Ordering::SeqCst);
+            seen.outcomes.lock().push((outcome.class, outcome.status));
+        }
+    }
+
+    fn on_released(&self, _: &Lease, _: ReleaseReason) {
+        if let Some(seen) = &self.0 {
+            seen.released.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    fn needs_lifecycle(&self) -> bool {
+        true
+    }
+
+    fn hears(&self) -> EventSet {
+        EventSet::LEASE
+    }
+}
+
+impl Scorer for RecordLeases {
+    fn name(&self) -> &'static str {
+        "record-leases"
+    }
+
+    fn score(
+        &self,
+        _: &RequestFacts<'_>,
+        _: &[Candidate],
+        kept: &[u32],
+        out: &mut [f32],
+    ) -> TieBand {
+        out[..kept.len()].fill(1.0);
+        TieBand(0.0)
+    }
+}
+
+fn worker_builder(port: u16, rt: RuntimeType, lane: &str) -> BasicWorkerBuilder {
+    BasicWorkerBuilder::new(format!("grpc://127.0.0.1:{port}"))
+        .worker_type(WorkerType::Regular)
+        .connection_mode(ConnectionMode::Grpc)
+        .runtime_type(rt)
+        .model(ModelCard::new(MODEL))
+        .health_config(HealthCheckConfig {
+            disable_health_check: true,
+            ..Default::default()
+        })
+        .label("lane", lane)
+}
+
+fn reg(reg: &WorkerRegistry, port: u16, rt: RuntimeType, lane: &str) {
+    reg.register_or_replace(Arc::new(worker_builder(port, rt, lane).build()));
+}
+
+async fn setup_transport(
+    trial: GatedScheduler,
+    copy_leases: Option<Arc<LeaseEvents>>,
+) -> TransportHarness {
+    let registry = Arc::new(WorkerRegistry::new());
+    let live_port = spawn_stub(GatedScheduler::default()).await;
+    let trial_port = spawn_stub(trial).await;
+    reg(&registry, live_port, RuntimeType::TokenSpeed, "live");
+    reg(&registry, trial_port, RuntimeType::TokenSpeed, "trial");
+    let profile: Value = if copy_leases.is_some() {
+        json!({ "filter": ["healthy"], "score": ["record-leases"], "pick": "best" })
+    } else {
+        json!({ "filter": ["healthy"], "pick": "round-robin" })
+    };
+    let doc: PolicySpec = serde_json::from_value(json!({
+        "apiVersion": "smg.policy/v1",
+        "view": { "labels": ["lane=live", "lane=trial"] },
+        "profiles": { "p": profile },
+        "bindings": [{
+            "labels": ["lane=live"],
+            "profile": "p",
+            "shadow": { "labels": ["lane=trial"], "percent": 100 }
+        }]
+    }))
+    .expect("shadow spec");
+    let mut live_stages = StageRegistry::builtin().holding_labels().sending_copies();
+    let mut copy_stages = StageRegistry::builtin().holding_labels().sending_copies();
+    if let Some(leases) = copy_leases {
+        live_stages
+            .scorer("record-leases", || Box::new(RecordLeases(None)))
+            .expect("live scorer");
+        copy_stages
+            .scorer("record-leases", move || {
+                Box::new(RecordLeases(Some(Arc::clone(&leases))))
+            })
+            .expect("copy scorer");
+    }
+    let spec = |d, s: &StageRegistry| AppliedSpec::validate_in(d, s, &[]).expect("valid");
+    let members = Arc::clone(&registry) as Arc<dyn Members>;
+    let (engine, task) = InProcess::start(
+        spec(&doc, &live_stages),
+        WorkerData::of(members, None, None),
+    );
+    #[expect(clippy::disallowed_methods, reason = "test engine ends with runtime")]
+    tokio::spawn(task);
+    let policies = Arc::new(PolicyRegistry::new(PolicyConfig::RoundRobin));
+    policies.set_engine(engine);
+    let copied = doc.for_copies().expect("copies doc");
+    let c = Copies::start(
+        &copied,
+        spec(&copied, &copy_stages),
+        Arc::clone(&registry),
+        None,
+        None,
+    );
+    let copies = *policies.copies.get_or_init(|| Box::leak(Box::new(c)));
+    TransportHarness {
+        registry,
+        policies,
+        copies,
+        trial_port,
+    }
+}
+
+fn wire_of(runtime: RuntimeType) -> WireConstraint {
+    WireConstraint {
+        runtime,
+        connection: ConnectionMode::Grpc,
+        requires_media_refs: false,
+        pipeline: PipelinePin::Any,
+        hints: false,
+        detail: false,
+    }
+}
+
+fn grpc_req(request_id: &str, stream: bool) -> ProtoGenerateRequest {
+    ProtoGenerateRequest::TokenSpeed(Box::new(ts::GenerateRequest {
+        request_id: request_id.to_owned(),
+        stream,
+        ..Default::default()
+    }))
+}
+
+fn send_copy(
+    h: &TransportHarness,
+    req: ProtoGenerateRequest,
+    rid: Option<&str>,
+    held: usize,
+    timeout: Option<Duration>,
+) {
+    let mut slot = None;
+    h.copies.send(0, held, &h.policies, &mut slot, || {
+        Some(RequestCopy {
+            model: MODEL.to_owned(),
+            route: "",
+            headers: http::HeaderMap::new(),
+            body: Bytes::new(),
+            grpc: Some(Box::new(GrpcCopy(
+                req,
+                wire_of(RuntimeType::TokenSpeed),
+                timeout,
+            ))),
+            routing: RoutingDerivatives::default(),
+            rid: rid.map(str::to_owned),
+            stated: Stated::nothing(),
+            is_stream: false,
+            hides_first_token: false,
+        })
+    });
+    if let Some(mirror) = slot {
+        mirror.finish(("ok", None));
+    }
+}
+
+fn page_of<F: Future<Output = ()>>(run: F) -> String {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("rt");
+    render_with_recorder(|| rt.block_on(run))
+}
+
+async fn until(what: &str, holds: impl Fn() -> bool) {
+    for _ in 0..1_000 {
+        if holds() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    panic!("never held: {what}");
+}
+
+fn dropped(page: &str) -> Vec<&str> {
+    let mut rows: Vec<_> = page
+        .lines()
+        .filter(|l| l.starts_with("smg_mirror_dropped_total{"))
+        .collect();
+    rows.sort_unstable();
+    rows
+}
+
+fn dropped_as(reason: &str, count: u32) -> String {
+    format!(r#"smg_mirror_dropped_total{{binding="0",reason="{reason}"}} {count}"#)
+}
+
+fn one_failure_opens() -> CircuitBreakerConfig {
+    CircuitBreakerConfig {
+        failure_threshold: 1,
+        ..CircuitBreakerConfig::DEFAULT
+    }
+}
+
+fn under_old_tls(b: BasicWorkerBuilder) -> BasicWorker {
+    let pool = InferencePoolKey::new("ml", "pool").expect("pool");
+    let reg = Arc::new(PoolBackendTlsRegistry::new());
+    let guard = PoolTlsPolicyGuard::plaintext(Arc::clone(&reg), pool);
+    reg.replace_snapshot(HashMap::new(), HashSet::new());
+    b.http_client_policy_guard(guard).build()
+}
+
+#[test]
+fn grpc_copy_transport_dispatches_restamps_dp_rank_and_guards_runtime_and_tls() {
+    // Dispatches gRPC copy, restamps worker dp_rank, and emits no HTTP comparison series.
+    let page = page_of(async {
+        let seen_dp = Arc::new(Mutex::new(Vec::new()));
+        let trial = GatedScheduler {
+            seen_dp_ranks: Arc::clone(&seen_dp),
+            ..Default::default()
+        };
+        let h = setup_transport(trial.clone(), None).await;
+        let ranked = worker_builder(h.trial_port, RuntimeType::TokenSpeed, "trial")
+            .dp_config(3, 4)
+            .build();
+        h.registry.register_or_replace(Arc::new(ranked));
+        send_copy(
+            &h,
+            grpc_req("req-1", true),
+            None,
+            64,
+            Some(Duration::from_secs(10)),
+        );
+        until("ranked copy done", || {
+            trial.started.load(Ordering::SeqCst) == 1 && free(h.copies) == (1024, 64 << 20)
+        })
+        .await;
+        assert_eq!(*seen_dp.lock().unwrap(), vec![Some(3)]);
+    });
+    assert!(dropped(&page).is_empty(), "{page}");
+    for series in [
+        "smg_mirror_answers_total",
+        "smg_mirror_first_token_seconds",
+        "smg_mirror_duration_seconds",
+    ] {
+        assert!(
+            !page.lines().any(|l| l.starts_with(series)),
+            "gRPC copy must not emit HTTP comparison series `{series}`: {page}"
+        );
+    }
+
+    // Mismatched trial runtime sheds as other_engine.
+    let page = page_of(async {
+        let trial = GatedScheduler::default();
+        let h = setup_transport(trial.clone(), None).await;
+        reg(&h.registry, h.trial_port, RuntimeType::Vllm, "trial");
+        send_copy(
+            &h,
+            grpc_req("req-other", false),
+            None,
+            64,
+            Some(Duration::from_secs(10)),
+        );
+        until("other_engine dropped", || {
+            free(h.copies) == (1024, 64 << 20)
+        })
+        .await;
+        assert_eq!(trial.started.load(Ordering::SeqCst), 0);
+    });
+    assert_eq!(dropped(&page), [dropped_as("other_engine", 1)]);
+
+    // Stale BackendTLSPolicy on trial worker drops as stale_tls before dialing.
+    let page = page_of(async {
+        let trial = GatedScheduler::default();
+        let h = setup_transport(trial.clone(), None).await;
+        let stale = under_old_tls(worker_builder(
+            h.trial_port,
+            RuntimeType::TokenSpeed,
+            "trial",
+        ));
+        h.registry.register_or_replace(Arc::new(stale));
+        send_copy(
+            &h,
+            grpc_req("req-tls", false),
+            None,
+            64,
+            Some(Duration::from_secs(10)),
+        );
+        until("stale_tls dropped", || free(h.copies) == (1024, 64 << 20)).await;
+        assert_eq!(trial.started.load(Ordering::SeqCst), 0);
+    });
+    assert_eq!(dropped(&page), [dropped_as("stale_tls", 1)]);
+}
+
+#[test]
+fn grpc_copy_transport_relabel_releases_unsent_lease_and_huge_timeout_reports_ok() {
+    #[derive(Debug)]
+    struct RelabelOnLoad {
+        registry: Arc<WorkerRegistry>,
+        port: u16,
+    }
+    impl WorkerLoadObserver for RelabelOnLoad {
+        fn on_load_incremented(&self) {
+            reg(&self.registry, self.port, RuntimeType::TokenSpeed, "live");
+        }
+        fn on_load_decremented(&self) {}
+    }
+
+    // Relabeling during placed.ahead drops as worker_changed, sends zero RPCs, leaves
+    // smg_worker_requests_total at zero, and releases the copy lease without a dispatch.
+    let mut trial_url = String::new();
+    let page = page_of(async {
+        let trial = GatedScheduler::default();
+        let leases = Arc::new(LeaseEvents::default());
+        let h = setup_transport(trial.clone(), Some(Arc::clone(&leases))).await;
+        trial_url = format!("grpc://127.0.0.1:{}", h.trial_port);
+        let tw = h.registry.get_by_url(&trial_url).expect("trial");
+        let obs = Arc::new(RelabelOnLoad {
+            registry: Arc::clone(&h.registry),
+            port: h.trial_port,
+        });
+        let _guard = tw
+            .runtime_state()
+            .expect("runtime")
+            .register_load_observer(obs);
+        send_copy(
+            &h,
+            grpc_req("req-relabel", false),
+            None,
+            64,
+            Some(Duration::from_secs(10)),
+        );
+        until("unsent copy dropped", || free(h.copies) == (1024, 64 << 20)).await;
+        assert_eq!(trial.started.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            leases.counts(),
+            (1, 0, 0, 1),
+            "relabelled unsent copy must be issued and released without dispatch"
+        );
+        assert!(leases.outcomes().is_empty());
+    });
+    assert_eq!(dropped(&page), [dropped_as("worker_changed", 1)]);
+    let trial_reqs: u64 = page
+        .lines()
+        .filter(|l| l.starts_with("smg_worker_requests_total{") && l.contains(&trial_url))
+        .filter_map(|l| l.split_whitespace().last()?.parse::<u64>().ok())
+        .sum();
+    assert_eq!(trial_reqs, 0, "{page}");
+
+    // u64::MAX timeout saturates cleanly and reports (TransportClass::Ok, 200) on completion.
+    let page = page_of(async {
+        let trial = GatedScheduler::default();
+        let leases = Arc::new(LeaseEvents::default());
+        let h = setup_transport(trial.clone(), Some(Arc::clone(&leases))).await;
+        send_copy(
+            &h,
+            grpc_req("req-huge", false),
+            None,
+            64,
+            Some(Duration::from_secs(u64::MAX)),
+        );
+        until("huge timeout copy done", || {
+            trial.started.load(Ordering::SeqCst) == 1 && free(h.copies) == (1024, 64 << 20)
+        })
+        .await;
+        assert_eq!(leases.counts(), (1, 1, 1, 0));
+        assert_eq!(
+            leases.outcomes(),
+            vec![(TransportClass::Ok, 200)],
+            "sent copy must report Ok/200 rather than drop-synthesized cancellation"
+        );
+    });
+    assert!(dropped(&page).is_empty(), "{page}");
+}
+
+#[test]
+fn grpc_copy_transport_suffixes_reused_client_rid_and_retains_request_id_bytes() {
+    let page = page_of(async {
+        let gate = Arc::new(AtomicBool::new(false));
+        let seen_ids = Arc::new(Mutex::new(Vec::new()));
+        let trial = GatedScheduler {
+            gate_after_first: Some(Arc::clone(&gate)),
+            seen_request_ids: Arc::clone(&seen_ids),
+            ..Default::default()
+        };
+        let h = setup_transport(trial.clone(), None).await;
+        let rid = "r".repeat(64 << 10);
+        let suffix_len = 1 + uuid::fmt::Hyphenated::LENGTH;
+        let expected_id_bytes = rid.len() + suffix_len;
+        let held = expected_id_bytes + 4096;
+
+        send_copy(
+            &h,
+            grpc_req(&rid, true),
+            Some(&rid),
+            held,
+            Some(Duration::from_secs(10)),
+        );
+        until(
+            "first copy open retaining exact suffixed request_id bytes",
+            || {
+                trial.started.load(Ordering::SeqCst) == 1
+                    && (64 << 20) - free(h.copies).1 == expected_id_bytes
+            },
+        )
+        .await;
+
+        send_copy(
+            &h,
+            grpc_req(&rid, true),
+            Some(&rid),
+            held,
+            Some(Duration::from_secs(10)),
+        );
+        until("second copy open concurrently", || {
+            trial.started.load(Ordering::SeqCst) == 2
+        })
+        .await;
+
+        gate.store(true, Ordering::SeqCst);
+        until("both copies done", || free(h.copies) == (1024, 64 << 20)).await;
+
+        let ids = seen_ids.lock().unwrap().clone();
+        assert_eq!(ids.len(), 2);
+        assert_ne!(
+            ids[0], ids[1],
+            "reused client rid must produce distinct copy request IDs"
+        );
+        let prefix = format!("{rid}-");
+        for id in &ids {
+            assert!(id.starts_with(&prefix));
+            assert_eq!(id.len(), expected_id_bytes);
+        }
+    });
+    assert!(dropped(&page).is_empty(), "{page}");
+}
+
+#[test]
+fn grpc_copy_transport_handles_eof_timeout_relabel_and_engine_error_breaker() {
+    // Clean EOF without Complete: marks stream completed (zero Abort RPCs), counts 500 on breaker,
+    // and drops as send_failed.
+    let page = page_of(async {
+        let aborted = Arc::new(Mutex::new(Vec::new()));
+        let trial = GatedScheduler {
+            empty_stream: true,
+            aborted_request_ids: Arc::clone(&aborted),
+            ..Default::default()
+        };
+        let h = setup_transport(trial.clone(), None).await;
+        let brk = worker_builder(h.trial_port, RuntimeType::TokenSpeed, "trial")
+            .circuit_breaker_config(one_failure_opens())
+            .build();
+        let trial_url = brk.url().to_owned();
+        h.registry.register_or_replace(Arc::new(brk));
+        send_copy(
+            &h,
+            grpc_req("req-eof", false),
+            None,
+            64,
+            Some(Duration::from_secs(10)),
+        );
+        until("eof copy dropped", || free(h.copies) == (1024, 64 << 20)).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(
+            aborted.lock().unwrap().is_empty(),
+            "clean EOF must not send Abort RPC"
+        );
+        let w = h.registry.get_by_url(&trial_url).expect("trial");
+        assert!(
+            !w.is_available(),
+            "clean EOF without Complete must charge 500"
+        );
+    });
+    assert_eq!(dropped(&page), [dropped_as("send_failed", 1)]);
+
+    // Timeout aborts stream, charges 504 on breaker, and drops as send_failed.
+    let page = page_of(async {
+        let aborted = Arc::new(Mutex::new(Vec::new()));
+        let trial = GatedScheduler {
+            hold_after_first: true,
+            aborted_request_ids: Arc::clone(&aborted),
+            ..Default::default()
+        };
+        let h = setup_transport(trial.clone(), None).await;
+        let res = ResolvedResilience {
+            retryable_status_codes: HashSet::from([504]),
+            ..ResolvedResilience::default()
+        };
+        let brk = worker_builder(h.trial_port, RuntimeType::TokenSpeed, "trial")
+            .resilience(res)
+            .circuit_breaker_config(one_failure_opens())
+            .build();
+        let trial_url = brk.url().to_owned();
+        h.registry.register_or_replace(Arc::new(brk));
+        send_copy(
+            &h,
+            grpc_req("req-timeout", true),
+            None,
+            64,
+            Some(Duration::from_millis(100)),
+        );
+        until("timed-out copy dropped", || {
+            free(h.copies) == (1024, 64 << 20)
+        })
+        .await;
+        until("abort rpc reached trial", || {
+            !aborted.lock().unwrap().is_empty()
+        })
+        .await;
+        let w = h.registry.get_by_url(&trial_url).expect("trial");
+        assert!(!w.is_available(), "timeout must charge 504 on breaker");
+    });
+    assert_eq!(dropped(&page), [dropped_as("send_failed", 1)]);
+
+    // Mid-stream relabel aborts stream within ~1s, drops as worker_changed, and leaves breaker closed.
+    let page = page_of(async {
+        let aborted = Arc::new(Mutex::new(Vec::new()));
+        let trial = GatedScheduler {
+            hold_after_first: true,
+            aborted_request_ids: Arc::clone(&aborted),
+            ..Default::default()
+        };
+        let h = setup_transport(trial.clone(), None).await;
+        send_copy(
+            &h,
+            grpc_req("req-mid", true),
+            None,
+            64,
+            Some(Duration::from_secs(10)),
+        );
+        until("copy in flight", || {
+            trial.started.load(Ordering::SeqCst) == 1
+        })
+        .await;
+        let live_now = worker_builder(h.trial_port, RuntimeType::TokenSpeed, "live")
+            .circuit_breaker_config(one_failure_opens())
+            .build();
+        let url = live_now.url().to_owned();
+        h.registry.register_or_replace(Arc::new(live_now));
+        until("relabelled copy aborted", || {
+            free(h.copies) == (1024, 64 << 20)
+        })
+        .await;
+        until("abort rpc sent", || !aborted.lock().unwrap().is_empty()).await;
+        let w = h.registry.get_by_url(&url).expect("relabeled");
+        assert!(
+            w.is_available(),
+            "relabelled worker breaker must stay closed"
+        );
+    });
+    assert_eq!(dropped(&page), [dropped_as("worker_changed", 1)]);
+
+    // Engine-reported errors skip the breaker on collected copies and charge it on streamed copies.
+    for (streamed, fail_engine_report, fail_mid_stream, still_up) in
+        [(false, true, false, true), (true, false, true, false)]
+    {
+        let page = page_of(async {
+            let trial = GatedScheduler {
+                fail_mid_stream,
+                fail_engine_report,
+                ..Default::default()
+            };
+            let h = setup_transport(trial.clone(), None).await;
+            let brk = worker_builder(h.trial_port, RuntimeType::TokenSpeed, "trial")
+                .circuit_breaker_config(one_failure_opens())
+                .build();
+            let trial_url = brk.url().to_owned();
+            h.registry.register_or_replace(Arc::new(brk));
+            send_copy(
+                &h,
+                grpc_req("req-eng", streamed),
+                None,
+                64,
+                Some(Duration::from_secs(10)),
+            );
+            until("engine-error copy dropped", || {
+                free(h.copies) == (1024, 64 << 20)
+            })
+            .await;
+            let w = h.registry.get_by_url(&trial_url).expect("trial");
+            assert_eq!(
+                w.is_available(),
+                still_up,
+                "streamed={streamed}: breaker state mismatch"
+            );
+        });
+        assert_eq!(dropped(&page), [dropped_as("send_failed", 1)]);
+    }
+}

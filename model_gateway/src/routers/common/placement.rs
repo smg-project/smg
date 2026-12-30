@@ -990,17 +990,21 @@ pub(crate) fn with_copy_request<R>(
     engine: &'static InProcess,
     registry: &WorkerRegistry,
     policies: &PolicyRegistry,
-    model_id: &str,
+    (model_id, wire): (&str, Option<WireConstraint>),
     inputs: &PlacementInputs<'_>,
     stated: Stated,
     ask: impl FnOnce(&PlaceRequest<'_>) -> R,
 ) -> R {
-    let list = registry.get_routing_snapshot(model_id);
-    let pool = RoutingPool::HttpRegular;
+    use RoutingPool::{GrpcPipelineRegular, HttpRegular};
+    let list = match wire {
+        Some(_) => registry.get_canonical_routing_snapshot(model_id),
+        None => registry.get_routing_snapshot(model_id),
+    };
+    let pool = wire.map_or(HttpRegular, |_| GrpcPipelineRegular);
     let ring = ModelRing::of(engine, policies, model_id, &list, &[Phase::Single]);
     let (ring, ask) = (ring.lent(), |request: &mut PlaceRequest<'_>| ask(request));
     with_single_request::<false, _>(
-        engine, model_id, &list, pool, ring, None, inputs, stated, ask, no_id,
+        engine, model_id, &list, pool, ring, wire, inputs, stated, ask, no_id,
     )
 }
 
