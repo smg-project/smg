@@ -20,7 +20,7 @@ use crate::common::{
 
 #[path = "hit_state_tests.rs"]
 mod hit_state_tests;
-pub(super) use hit_state_tests::{on_fallback_step, on_hit_gap};
+pub(super) use hit_state_tests::{on_fallback_enter, on_fallback_step, on_hit_gap};
 
 fn get_maintained_counts(tree: &Tree) -> HashMap<String, usize> {
     tree.tenant_char_count
@@ -6250,8 +6250,14 @@ fn merge_tree_concurrent_lookup_after_eviction_does_not_recreate_membership() {
         assert_eq!(resolved.as_ref(), "T");
         let ts_before = r_b.tenant_last_access_time.get("T").unwrap();
         let mut updated = false;
+        let tail = MatchTail {
+            matched_chars: 2,
+            input_char_count: 2,
+            ends_inside: false,
+            check_merge: None,
+        };
         for _ in 0..1_024 {
-            let _ = remote.finish_match("ab", &r_b, (resolved.clone(), slow), 2, 2, false);
+            let _ = remote.finish_match("ab", &r_b, (resolved.clone(), slow), tail);
             if r_b.tenant_last_access_time.get("T").unwrap() > ts_before {
                 updated = true;
                 break;
@@ -7118,7 +7124,9 @@ fn a_fused_insert_stamps_the_node_that_another_attaches_on_the_way_past_it() {
     let (start, beside) = (Tree::next_stamp(), Arc::clone(&tree));
     BEFORE_END_ATTACH_HOOK.with(|cell| {
         *cell.borrow_mut() = Some(Box::new(move || {
-            beside.match_and_insert("prompt, longer", "w2");
+            hit_state_tests::without_fallback(|| {
+                beside.match_and_insert("prompt, longer", "w2");
+            });
             assert_eq!(stamp_at(&beside, "prompt", "w2"), Some(0));
         }));
     });
