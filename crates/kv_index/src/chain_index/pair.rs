@@ -26,15 +26,9 @@ impl WordArena {
             };
             return Some((block, engine));
         }
-        let (class, recycled) = (wanted..ARRAY_CLASSES.min(wanted + ARRAY_FIT_SPAN + 1))
-            .find_map(|class| Self::freed(&self.free_pairs()[class]).map(|start| (class, start)))
-            .unwrap_or((wanted, 0));
+        let (class, start) =
+            self.take_or_bump(self.free_pairs(), wanted, 2 * class_capacity(wanted) + 1)?;
         let capacity = class_capacity(class);
-        let start = if recycled == 0 {
-            self.bump(2 * capacity + 1)?
-        } else {
-            recycled
-        };
         let block = start + 1;
         let engine = block + capacity as u32;
         for (slot, hash) in self.words(block, len).iter().zip(contents) {

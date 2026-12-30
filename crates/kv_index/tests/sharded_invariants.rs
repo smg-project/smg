@@ -603,7 +603,7 @@ fn stats_sums_all_live_counters_and_bytes_across_shards() {
         moved_hashes: 4,
         child_tombstone_groups: 5,
         cap_refusals: 6,
-        freed_ephemerals: 8,
+        freed_ephemerals: 9,
     };
 
     populate_shard_with_all_live_counters(&index, 0, &shard0, &oversized);
