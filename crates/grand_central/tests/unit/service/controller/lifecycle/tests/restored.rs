@@ -451,13 +451,14 @@ fn a_gateway_that_states_it_holds_nothing_is_released_each_dispatched_side() {
 }
 
 #[test]
-fn a_pair_held_for_its_encode_ends_its_prefill_at_a_resume_that_lists_it_no_more() {
-    use proto::Side::{Decode, Encode, Prefill};
+fn a_pair_held_for_its_encode_ends_at_a_resume_that_names_no_side_of_it() {
+    use proto::Side::{Decode, Encode};
 
-    for (named, held) in [
-        (vec![], false),
-        (vec![Prefill, Decode], true),
-        (vec![Decode], false),
+    // Only the word is said: the pair waits with neither side sent.
+    for (named, gone) in [
+        (None, true),
+        (Some(vec![]), true),
+        (Some(vec![Decode]), false),
     ] {
         let bed = Bed::new();
         let hand = open(&bed.store, GATEWAY);
@@ -471,40 +472,25 @@ fn a_pair_held_for_its_encode_ends_its_prefill_at_a_resume_that_lists_it_no_more
                 bed.now,
             );
         }
-        // The decode goes out; the prefill's dispatch and end are lost with the connection.
-        for side in [Encode, Decode] {
-            let frame = proto::Dispatched {
-                side: side.into(),
-                ..a_dispatched(1)
-            };
-            dispatched(&bed.store, &hand, &frame, bed.now).expect("the frame reads");
+        let word = proto::Dispatched {
+            side: Encode.into(),
+            ..a_dispatched(1)
+        };
+        dispatched(&bed.store, &hand, &word, bed.now).expect("the frame reads");
+        let (held, waits) = (sides(&bed.store, 1), sides(&bed.store, 2));
+        match &named {
+            Some(named) => {
+                let pages = named.iter().map(|&side| paired(1, side)).chain([sent(9)]);
+                release_unlisted(&bed.store, &hand, &listed(pages.collect()), true, || false);
+            }
+            None => release_held(&bed.store, &hand, || false),
         }
-        let waits = sides(&bed.store, 2);
-        let listed_now = named.iter().map(|&side| paired(1, side)).chain([sent(9)]);
-        release_unlisted(
-            &bed.store,
-            &hand,
-            &listed(listed_now.collect()),
-            true,
-            || false,
-        );
-        let prefill = sides(&bed.store, 1).is_some_and(|found| found.record.state.is_issued());
-        assert_eq!(prefill, held, "{named:?}");
+        let stands = if gone { None } else { held };
+        assert_eq!(sides(&bed.store, 1), stands, "{named:?}");
         assert_eq!(
             sides(&bed.store, 2),
             waits,
             "a pair no word holds waits for its deadline"
-        );
-
-        let ended = proto::Completed {
-            side: Decode.into(),
-            ..a_completed(1, WorkerId(9))
-        };
-        completed(&bed.store, &hand, &ended).expect("the frame reads");
-        assert_eq!(
-            sides(&bed.store, 1).is_some(),
-            held,
-            "{named:?}: the lease goes with its decode"
         );
     }
 }

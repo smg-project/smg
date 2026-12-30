@@ -2490,9 +2490,9 @@ impl Leases {
         }
         let matches = match found.decode {
             Some(decode) => match dispatch.side {
-                Side::Prefill | Side::Encode => found.record.state.is_issued(),
+                Side::Prefill => found.record.state.is_issued(),
                 Side::Decode => decode.state.is_issued() || decode.state.is_chosen(),
-                Side::Single => false,
+                Side::Single | Side::Encode => false,
             },
             None => true,
         };
@@ -3584,8 +3584,8 @@ impl MemoryStore {
     }
 
     /// This read takes the turn a decision takes, a file at a time; a table that changes between
-    /// holds can be read twice or skipped in part. A pair held back stands in it by its prefill,
-    /// which its gateway lists until it ends that side.
+    /// holds can be read twice or skipped in part. A pair held back stands in it whole (`None`):
+    /// its gateway lists it until it ends it.
     #[cfg(feature = "controller")]
     pub(crate) fn dispatched_sides(
         &self,
@@ -3618,7 +3618,7 @@ impl MemoryStore {
                     let held_back = pairs
                         && found.record.state.is_issued()
                         && filed.is_some_and(|filed| filed.encode_out);
-                    sides.extend(held_back.then_some((key.1, Some(Side::Prefill))));
+                    sides.extend(held_back.then_some((key.1, None)));
                 }
             }
         }

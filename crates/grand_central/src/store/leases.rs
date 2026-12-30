@@ -260,7 +260,7 @@ impl DecodeSide {
         }
         if side == Side::Decode && index == 0 {
             self.picked.marks |= PickRecord::REPLAYED;
-        } else if matches!(side, Side::Prefill | Side::Encode) {
+        } else if side == Side::Prefill {
             if let Some(elapsed) = at.checked_duration_since(from) {
                 let bytes = u32::try_from(elapsed.as_micros())
                     .unwrap_or(u32::MAX)
@@ -421,7 +421,7 @@ impl Sides {
                 abandoned(decode.state)
                     || (decode.state.is_chosen() && abandoned(self.record.state))
             }
-            (Side::Prefill | Side::Encode, _) | (_, None) => abandoned(self.record.state),
+            (Side::Prefill, _) | (_, None) => abandoned(self.record.state),
             _ => false,
         };
         named.then_some(at)

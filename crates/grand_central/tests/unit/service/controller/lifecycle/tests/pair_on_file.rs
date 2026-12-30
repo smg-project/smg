@@ -186,8 +186,7 @@ fn framed(side: Option<Side>) -> proto::Side {
     match side {
         Some(Side::Prefill) => proto::Side::Prefill,
         Some(Side::Decode) => proto::Side::Decode,
-        Some(Side::Encode) => proto::Side::Encode,
-        Some(Side::Single) => proto::Side::Single,
+        Some(_) => proto::Side::Single,
         None => proto::Side::Unspecified,
     }
 }
@@ -842,24 +841,6 @@ fn a_pair_filed_again_is_told_each_sides_issue_again_ahead_of_its_prefills_dispa
         ]
     );
     assert!(Books::left_by(&told).is_empty(), "the books balance");
-}
-
-#[test]
-fn a_pair_filed_again_by_the_word_of_its_encode_is_told_each_sides_issue_again() {
-    let bed = Bed::new();
-    bed.file_pair(1, LeaseState::ISSUED);
-    let late = bed.deadline_passes() + Duration::from_secs(30);
-    let _ = bed.told();
-    let at = bed.store.micros(late);
-    bed.frame(1, Said::Dispatched(dispatch(Side::Encode, 0), late));
-    assert_eq!(
-        bed.told(),
-        [
-            again(prefill(1), at, picked_on_file()),
-            again(decode(1), at, picked_on_file()),
-        ],
-        "no side is sent yet"
-    );
 }
 
 #[test]

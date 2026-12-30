@@ -7823,45 +7823,38 @@ mod tests {
                     else {
                         panic!("occupying decode slot");
                     };
-                    for late in [false, true] {
-                        let mut ctx = dispatch_ctx(MODEL, followed_wire(&app));
-                        let request = sglang::GenerateRequest {
-                            sampling_params: Some(sglang::SamplingParams {
-                                n: 1,
-                                ..Default::default()
-                            }),
+                    let mut ctx = dispatch_ctx(MODEL, followed_wire(&app));
+                    let request = sglang::GenerateRequest {
+                        sampling_params: Some(sglang::SamplingParams {
+                            n: 1,
                             ..Default::default()
-                        };
-                        let plan = ExecutionPlan::PrefillDecode(ProtoGenerateRequest::Sglang(
-                            Box::new(request),
+                        }),
+                        ..Default::default()
+                    };
+                    let plan = ExecutionPlan::PrefillDecode(ProtoGenerateRequest::Sglang(
+                        Box::new(request),
+                    ));
+                    let (asked, own) = reselect_recorded(&stage, &mut ctx, &plan)
+                        .await
+                        .expect("pair kept while decode window full");
+                    assert!(asked > 0 && own == 0);
+                    assert_eq!(store.live(gw), 1);
+                    {
+                        let mut sends = std::pin::pin!(execute_plan(
+                            &mut ctx,
+                            plan,
+                            true,
+                            None,
+                            GroupedDpSticky::Off,
+                            &stage
                         ));
-                        let (asked, own) = reselect_recorded(&stage, &mut ctx, &plan)
-                            .await
-                            .expect("pair kept while decode window full");
-                        assert!(asked > 0 && own == 0);
-                        assert_eq!(store.live(gw), 1);
-                        if late {
-                            until("the lease ends ahead of the queue", || store.live(gw) == 0)
-                                .await;
-                        }
-                        {
-                            let mut sends = std::pin::pin!(execute_plan(
-                                &mut ctx,
-                                plan,
-                                true,
-                                None,
-                                GroupedDpSticky::Off,
-                                &stage
-                            ));
-                            assert!(poll_pending(&mut sends).await);
-                            assert_eq!(decode_worker.pd_waiting_rooms(), 1);
-                            until("the waiting pair is counted", || store.live(gw) == 1).await;
-                            tokio::time::sleep(DISPATCH_TTL + Duration::from_secs(2)).await;
-                            assert_eq!(store.live(gw), 1, "the waiting pair stays counted");
-                        }
-                        drop(ctx);
-                        until("a pair given up leaves", || store.live(gw) == 0).await;
+                        assert!(poll_pending(&mut sends).await);
+                        assert_eq!(decode_worker.pd_waiting_rooms(), 1);
+                        tokio::time::sleep(DISPATCH_TTL + Duration::from_secs(2)).await;
+                        assert_eq!(store.live(gw), 1, "the waiting pair stays counted");
                     }
+                    drop(ctx);
+                    until("a pair given up leaves", || store.live(gw) == 0).await;
 
                     stop.send(()).expect("the controller still serves");
                 };
