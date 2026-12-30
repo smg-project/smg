@@ -428,11 +428,20 @@ struct Undecided {
 
 #[derive(Default)]
 struct FoldedLead {
+    prompt_begun: bool,
     begun: bool,
     held: Option<Text<'static>>,
 }
 
 impl FoldedLead {
+    fn for_assignment(assignment: &Assignment) -> Self {
+        Self {
+            prompt_begun: prompt_thought_begun(&assignment.format, &assignment.prompt),
+            begun: false,
+            held: None,
+        }
+    }
+
     fn hold(&mut self, text: Text<'_>) {
         match &mut self.held {
             Some(held) => append_text(held, text),
@@ -449,6 +458,37 @@ impl FoldedLead {
             None => text,
         }
     }
+}
+
+/// Whether `prompt` already wrote non-whitespace text inside the reasoning segment it left open.
+fn prompt_thought_begun(format: &Arc<Format>, prompt: &str) -> bool {
+    if !format.reasoning_open(prompt) {
+        return false;
+    }
+    let mut engine = Engine::shared(asked(Arc::clone(format), false, true), Declared::default());
+    let mut out = Events::new();
+    let _ = engine.feed(
+        Input::Prompt {
+            token_ids: &[],
+            text: prompt,
+        },
+        &mut out,
+    );
+    let _ = engine.feed(
+        Input::Delta {
+            token_ids: &[],
+            text: "\t",
+            spans: &[],
+        },
+        &mut out,
+    );
+    let _ = engine.feed(
+        Input::End {
+            finish: EngineFinish::Stop,
+        },
+        &mut out,
+    );
+    out.iter().any(|event| matches!(event, Event::Content(_)))
 }
 
 fn append_text(dst: &mut Text<'static>, src: Text<'_>) {
@@ -508,7 +548,9 @@ impl Reader {
             last_token: None,
             read: 0,
             ended: false,
-            fold: assignment.fold_reasoning.then(FoldedLead::default),
+            fold: assignment
+                .fold_reasoning
+                .then(|| FoldedLead::for_assignment(assignment)),
             first_call_only: false,
             forbidden: ForbiddenCalls {
                 any: forbids != Forbids::Nothing,
@@ -759,6 +801,7 @@ impl Reader {
     }
 
     fn feed<'d>(&mut self, input: Input<'d>, out: &mut Events<'d>) -> Result<(), SymphonyError> {
+        let is_prompt = matches!(input, Input::Prompt { .. });
         let before = out.len();
         let last = out.as_slice().last().map_or(0, telemetry::bytes_of);
         self.engine.feed(input, out).map_err(|e| {
@@ -787,13 +830,13 @@ impl Reader {
             return Ok(());
         }
         if let Some(fold) = &mut self.fold {
-            for event in fresh.iter_mut() {
-                match event {
+            for idx in 0..fresh.len() {
+                match &mut fresh[idx] {
                     Event::Reasoning(text)
                         if !fold.begun && text.text.chars().all(is_strip_space) =>
                     {
                         fold.hold(std::mem::take(text));
-                        *event = Event::Dropped {
+                        fresh[idx] = Event::Dropped {
                             text: Text::default(),
                             why: DropReason::Wrapper,
                         };
@@ -801,26 +844,44 @@ impl Reader {
                     Event::Reasoning(text) => {
                         fold.begun = true;
                         let content = fold.take_with(std::mem::take(text));
-                        *event = Event::Content(content);
+                        fresh[idx] = Event::Content(content);
                     }
                     Event::ReasoningStart => {
-                        *event = Event::Dropped {
+                        if is_prompt {
+                            fold.begun = fold.prompt_begun;
+                        }
+                        fresh[idx] = Event::Dropped {
                             text: Text::default(),
                             why: DropReason::Wrapper,
                         };
                     }
                     Event::ReasoningEnd => {
                         fold.begun = false;
-                        *event = match fold.held.take() {
-                            Some(held) => Event::Dropped {
-                                text: held,
-                                why: DropReason::Whitespace,
-                            },
-                            None => Event::Dropped {
-                                text: Text::default(),
-                                why: DropReason::Wrapper,
-                            },
-                        };
+                        match fold.held.take() {
+                            Some(held) => {
+                                fresh[idx] = Event::Dropped {
+                                    text: held,
+                                    why: DropReason::Whitespace,
+                                };
+                                if idx > 0
+                                    && matches!(
+                                        &fresh[idx - 1],
+                                        Event::Dropped {
+                                            text,
+                                            why: DropReason::Wrapper,
+                                        } if !text.text.is_empty()
+                                    )
+                                {
+                                    fresh.swap(idx - 1, idx);
+                                }
+                            }
+                            None => {
+                                fresh[idx] = Event::Dropped {
+                                    text: Text::default(),
+                                    why: DropReason::Wrapper,
+                                };
+                            }
+                        }
                     }
                     Event::Finish {
                         reasoning_tokens, ..
@@ -875,32 +936,6 @@ impl Reader {
                 at += bytes;
             }
         }
-        if !self.shown {
-            for event in fresh.iter() {
-                match event {
-                    Event::Dropped {
-                        text,
-                        why: DropReason::Whitespace,
-                    } => {
-                        hold_text(&mut self.unshown, &text.text);
-                    }
-                    Event::Content(_)
-                    | Event::Reasoning(_)
-                    | Event::Malformed { .. }
-                    | Event::ToolCallStart { .. }
-                    | Event::ToolCallArguments { .. }
-                    | Event::ToolCallEnd { .. } => {
-                        self.shown = true;
-                        self.unshown = String::new();
-                        break;
-                    }
-                    Event::Dropped { .. }
-                    | Event::ReasoningStart
-                    | Event::ReasoningEnd
-                    | Event::Finish { .. } => {}
-                }
-            }
-        }
         if self.forbidden.any {
             let (tally, first_call_only) = (&mut self.tally, self.first_call_only);
             self.forbidden.drop_from(fresh, |event, forbidden| {
@@ -927,6 +962,32 @@ impl Reader {
         }
         if self.first_call_only {
             symphony::event::first_call_only(fresh);
+        }
+        if !self.shown {
+            for event in fresh.iter() {
+                match event {
+                    Event::Dropped {
+                        text,
+                        why: DropReason::Whitespace,
+                    } => {
+                        hold_text(&mut self.unshown, &text.text);
+                    }
+                    Event::Content(_)
+                    | Event::Reasoning(_)
+                    | Event::Malformed { .. }
+                    | Event::ToolCallStart { .. }
+                    | Event::ToolCallArguments { .. }
+                    | Event::ToolCallEnd { .. } => {
+                        self.shown = true;
+                        self.unshown = String::new();
+                        break;
+                    }
+                    Event::Dropped { .. }
+                    | Event::ReasoningStart
+                    | Event::ReasoningEnd
+                    | Event::Finish { .. } => {}
+                }
+            }
         }
         Ok(())
     }

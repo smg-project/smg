@@ -3691,4 +3691,172 @@ fn harmony_folded_reasoning_holds_leading_whitespace_like_content() {
         message(0, &whole_lead).message.content.as_deref(),
         Some(" \nPlan. Hello")
     );
+
+    // Events::text() preserves exact output byte order (<|message|>\n<|end|>, not <|end|>\n)
+    // for blank folded thoughts, both whole and 1-char streamed.
+    for (name, table) in [("gpt_oss", formats::gpt_oss()), ("beam", formats::beam())] {
+        let blank_then_hello = "<|channel|>analysis<|message|> \n<|end|><|start|>assistant\
+             <|channel|>final<|message|>Hello";
+        for streamed in [false, true] {
+            let evs = run(
+                table.clone(),
+                json!({"separate_reasoning": false}),
+                blank_then_hello,
+                streamed,
+            );
+            assert_eq!(
+                message(0, &evs).message.content.as_deref(),
+                Some("Hello"),
+                "{name} streamed={streamed}"
+            );
+            let mut gathered = Events::new();
+            for event in evs {
+                gathered.push(event);
+            }
+            assert_eq!(
+                gathered.text(),
+                blank_then_hello,
+                "{name} streamed={streamed} broke Events::text() byte order"
+            );
+        }
+    }
+
+    // tool_choice: "none" + blank folded thought + forbidden call still releases "\n" once as empty.
+    let forbidden_call = "<|channel|>analysis<|message|>\n<|end|><|start|>assistant\
+         <|channel|>commentary to=functions.lookup <|constrain|>json<|message|>\
+         {\"q\": \"Paris\"}<|call|>";
+    for streamed in [false, true] {
+        let scrape = rendered(|| {
+            let evs = run(
+                formats::gpt_oss(),
+                json!({"separate_reasoning": false, "tools": declared, "tool_choice": "none"}),
+                forbidden_call,
+                streamed,
+            );
+            assert_eq!(content_events(&evs).0, vec!["\n"], "streamed={streamed}");
+            let sse: Vec<Option<String>> = evs
+                .iter()
+                .filter_map(|e| delta_without_role(0, e))
+                .map(|c| c.delta.content)
+                .collect();
+            assert_eq!(
+                sse,
+                vec![Some("\n".to_string()), None],
+                "streamed={streamed}"
+            );
+            let msg = message(0, &evs).message;
+            assert_eq!(msg.content, None, "streamed={streamed}");
+            assert!(msg.tool_calls.is_none(), "streamed={streamed}");
+        });
+        let empty = line_with(
+            &scrape,
+            "smg_symphony_outputs_total",
+            &["table=\"gpt_oss\"", "outcome=\"empty\""],
+        )
+        .expect("empty outcome counter");
+        assert!(empty.ends_with(" 1"), "streamed={streamed}: {empty}");
+        assert!(
+            line_with(
+                &scrape,
+                "smg_symphony_outputs_total",
+                &["table=\"gpt_oss\"", "outcome=\"clean\""],
+            )
+            .is_none(),
+            "streamed={streamed} recorded clean on forbidden blank answer"
+        );
+    }
+
+    // Prompt-begun thought preserves trailing whitespace ("\nOK"), while an open empty or
+    // whitespace-only prompt thought still holds leading whitespace ("OK"), and a later blank
+    // thought does not inherit prompt_begun.
+    let run_with_prompt =
+        |table: Format, prompt_text: &str, sep: bool, output: &str, streamed: bool| {
+            let req = request(json!({"separate_reasoning": sep}));
+            let assignment = assign_for(
+                Reading(Arc::new(table), false),
+                Asks::Chat(&req),
+                None,
+                prompt_text,
+                ProviderProfile::for_model(&req.model),
+                || GrammarStart::Unknown,
+            );
+            let mut all = Vec::new();
+            let mut events = Events::new();
+            let mut reader = Reader::new(&assignment, Arc::from([]), &mut events).expect("reader");
+            all.extend(events.into_owned().drain());
+            let tokenizer: Arc<dyn Tokenizer> = Arc::new(Refusing::default());
+            let mut decoder = StopSequenceDecoder::new(
+                tokenizer,
+                llm_tokenizer::StopSequenceConfig::default(),
+                false,
+            );
+            let ids: Vec<u32> = output.chars().map(u32::from).collect();
+            if streamed {
+                for id in ids {
+                    let mut delta = Delta::default();
+                    let mut step = Events::new();
+                    reader
+                        .read(&mut decoder, &[id], &mut delta, &mut step)
+                        .expect("read");
+                    all.extend(step.into_owned().drain());
+                }
+            } else {
+                let mut delta = Delta::default();
+                let mut step = Events::new();
+                reader
+                    .read(&mut decoder, &ids, &mut delta, &mut step)
+                    .expect("read");
+                all.extend(step.into_owned().drain());
+            }
+            let mut end = Events::new();
+            reader
+                .end(EngineFinish::Stop, who(), &mut end)
+                .expect("end");
+            all.extend(end.into_owned().drain());
+            all
+        };
+    let begun_prompt = format!("{PROMPT}<|channel|>analysis<|message|>Plan");
+    let empty_prompt = format!("{PROMPT}<|channel|>analysis<|message|>");
+    let ws_prompt = format!("{PROMPT}<|channel|>analysis<|message|>\n  ");
+    let continued = "\n<|end|><|start|>assistant<|channel|>final<|message|>OK";
+    let continued_with_second_blank =
+        "\n<|end|><|start|>assistant<|channel|>analysis<|message|>\t<|end|><|start|>assistant\
+         <|channel|>final<|message|>OK";
+    for (name, table) in [("gpt_oss", formats::gpt_oss()), ("beam", formats::beam())] {
+        for streamed in [false, true] {
+            let split = run_with_prompt(table.clone(), &begun_prompt, true, continued, streamed);
+            let split_msg = message(0, &split).message;
+            assert_eq!(split_msg.reasoning_content.as_deref(), Some("\n"), "{name}");
+            assert_eq!(split_msg.content.as_deref(), Some("OK"), "{name}");
+
+            let kept = run_with_prompt(table.clone(), &begun_prompt, false, continued, streamed);
+            assert_eq!(
+                message(0, &kept).message.content.as_deref(),
+                Some("\nOK"),
+                "{name} streamed={streamed} dropped trailing whitespace of prompt-begun thought"
+            );
+
+            let second = run_with_prompt(
+                table.clone(),
+                &begun_prompt,
+                false,
+                continued_with_second_blank,
+                streamed,
+            );
+            assert_eq!(
+                message(0, &second).message.content.as_deref(),
+                Some("\nOK"),
+                "{name} streamed={streamed} inherited prompt_begun into second thought"
+            );
+
+            for (kind, p) in [("empty", &empty_prompt), ("ws", &ws_prompt)] {
+                let open = run_with_prompt(table.clone(), p, false, continued, streamed);
+                assert_eq!(
+                    message(0, &open).message.content.as_deref(),
+                    Some("OK"),
+                    "{name} {kind} prompt streamed={streamed}"
+                );
+            }
+        }
+    }
 }
