@@ -8,7 +8,7 @@ pub use activate::ActivateWorkersStep;
 pub(crate) use activate::ACTIVATE_WORKERS_STEP;
 #[cfg(test)]
 pub(crate) use register::registration_hold;
-pub(crate) use register::{let_go_unserved, REGISTER_WORKERS_STEP};
+pub(crate) use register::{between_batches, let_go_unserved, REGISTER_WORKERS_STEP};
 pub use register::{registered_entries, registered_in, RegisterWorkersStep};
 use smg_worker::identity::basic::Worker;
 pub use update_policies::UpdatePoliciesStep;

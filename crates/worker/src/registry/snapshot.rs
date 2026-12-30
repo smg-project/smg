@@ -489,6 +489,7 @@ pub struct RoutingSnapshot {
     http_pd_paired: [bool; PdPairingMode::COUNT],
     on_wire: FxHashMap<(RoutingPool, Wire), WirePool>,
     ranks: [RanksByUrl; RoutingPool::COUNT],
+    http_places: FxHashMap<u64, u32>,
     empty: Workers,
     sglang_grpc: [usize; RoutingPool::COUNT],
     scoped: FxHashMap<InferencePoolKey, InferencePoolCounts>,
@@ -612,6 +613,9 @@ impl Generation for RoutingSnapshot {
                 ((pool, wire), (list, summary))
             })
             .collect();
+        let http_urls = ranks[RoutingPool::HttpRegular.index()].keys();
+        let mut http_hashes: Vec<_> = http_urls.map(|url| url_fingerprint(url)).collect();
+        http_hashes.sort_unstable();
         let ranks = ranks.map(|engines| {
             engines
                 .into_iter()
@@ -633,6 +637,7 @@ impl Generation for RoutingSnapshot {
             http_pd_paired,
             on_wire,
             ranks,
+            http_places: http_hashes.into_iter().zip(0..).collect(),
             empty,
             sglang_grpc,
             scoped,
@@ -812,6 +817,13 @@ impl RoutingSnapshot {
             .map_or(&[][..], |ranks| &**ranks)
     }
 
+    /// Whether `worker` is one of the first `count` HTTP workers in the order that a hash of their
+    /// addresses gives. The ranks of one address are one worker.
+    pub fn is_among_the_first(&self, worker: &dyn Worker, count: u32) -> bool {
+        let place = self.http_places.get(&url_fingerprint(worker.base_url()));
+        place.is_some_and(|place| *place < count)
+    }
+
     pub fn sglang_grpc_count(&self, pool: RoutingPool) -> usize {
         self.sglang_grpc[pool.index()]
     }
@@ -983,6 +995,36 @@ mod tests {
         assert_eq!(member_index.strong_count(), 0, "pool member index");
         for (pool, list) in pools {
             assert_eq!(list.strong_count(), 0, "{pool:?}");
+        }
+    }
+
+    #[test]
+    fn the_first_http_workers_are_the_same_in_any_order_and_ranks_are_one_worker() {
+        let worker = |url: &str| BasicWorkerBuilder::new(url);
+        let rank = |rank| worker("http://a:8000").dp_config(rank, 2).build();
+        let mut workers: Vec<Arc<dyn Worker>> = vec![
+            Arc::new(rank(0)),
+            Arc::new(rank(1)),
+            Arc::new(worker("http://b:8000").build()),
+            Arc::new(worker("http://c:8000").build()),
+        ];
+        let list = RoutingSnapshot::of(workers.clone().into());
+        workers.reverse();
+        let turned = RoutingSnapshot::of(workers.clone().into());
+        for count in 0..=4 {
+            let first = |list: &RoutingSnapshot| -> Vec<bool> {
+                let first = workers.iter();
+                first
+                    .map(|worker| list.is_among_the_first(worker.as_ref(), count))
+                    .collect()
+            };
+            assert_eq!(first(&list), first(&turned));
+            let [c, b, second, one] = first(&list)[..] else {
+                panic!("four workers");
+            };
+            assert_eq!(one, second, "both ranks or none");
+            let addresses = u32::from(one) + u32::from(b) + u32::from(c);
+            assert_eq!(addresses, count.min(3));
         }
     }
 

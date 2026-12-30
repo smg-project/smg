@@ -196,6 +196,12 @@ fn models_left(registry: &WorkerRegistry, workers: &[Arc<dyn Worker>]) -> HashSe
 /// another's check and its writes, nor between the two halves of [`let_go_unserved`].
 static WRITES: Mutex<()> = Mutex::new(());
 
+/// Makes one write to the registry, and never between a batch's check and its writes.
+pub(crate) fn between_batches<T>(write: impl FnOnce() -> T) -> T {
+    let _writes = WRITES.lock();
+    write()
+}
+
 /// Lets go of the policy of each of `models` that no worker of this node serves.
 pub(crate) fn let_go_unserved(app_context: &AppContext, models: impl IntoIterator<Item = String>) {
     let _writes = WRITES.lock();

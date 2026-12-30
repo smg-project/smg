@@ -2788,7 +2788,7 @@ Then nothing else keeps them from clients, so the `labels` of every binding must
   So a set of one worker gets the load of one live worker, however many there are.
   `live_workers: 2` follows two, and a number over the model's live workers follows all.
 
-- A hash of the workers' addresses picks them, so each gateway picks the same ones, and its log names them.
+- A hash of the workers' addresses picks them, so each gateway picks the same ones.
   A new worker can take the place of one, and one that leaves gives its place to the next.
 
 - A followed worker that is unhealthy, starting or draining keeps its place.
@@ -2802,6 +2802,7 @@ Then nothing else keeps them from clients, so the `labels` of every binding must
   `live_workers` stands only where neither the binding nor its `shadow` has `labels`.
 
 - The copies are placed by the binding's own profile and sessions rule, with session pins of their own.
+  A session id the gateway issues for the live request reaches the copy's placement too.
   They are under no admission.
 
 - A copy is placed by its request's headers.
@@ -2883,8 +2884,7 @@ Then nothing else keeps them from clients, so the `labels` of every binding must
 
 - It also refuses one that changes the binding's `match`, profile or sessions rule, or a part that all bindings share, as the `view` or the `index`.
 
-- A flush of a worker's cache does not reach the copies' own record of sent prompts.
-  The next copies may be placed by a prefix that the worker no longer holds.
+- A flush of a worker's cache clears its prefixes from the copies' own record of sent prompts too.
 
 - To swap two sets that `labels` name, take the `shadow` out on every gateway first, and then write the new one.
 

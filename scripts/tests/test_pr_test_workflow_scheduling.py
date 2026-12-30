@@ -510,10 +510,15 @@ def test_push_to_main_runs_all_cpu_jobs_and_skips_every_gpu_and_e2e_lane(
         for event, ref in (
             ("pull_request", "7/merge"),
             ("push", "release/1.2"),
+            ("push", "release/2.0"),
             ("schedule", "main"),
             ("workflow_dispatch", "main"),
         ):
-            assert _eval_gha_bool(step_if, event_name=event, ref_name=ref) is True, (step_id, event)
+            assert _eval_gha_bool(step_if, event_name=event, ref_name=ref) is True, (
+                step_id,
+                event,
+                ref,
+            )
 
     # Job-level gating across all 34 jobs.
     e2e_jobs = {name for name in jobs if name.startswith("e2e-") or name == "gateway-cells"}
@@ -530,13 +535,14 @@ def test_push_to_main_runs_all_cpu_jobs_and_skips_every_gpu_and_e2e_lane(
         check=True,
     ).stdout.strip()
     assert len(json.loads(shards_raw)) == 13
-    all_skip_outputs = {
+    # dorny/paths-filter is skipped on non-PR runs, so its outputs are empty strings there.
+    non_pr_skip_outputs = {
         "detect-changes": {
             "docs-only": "false",
-            "rust-ci": "true",
+            "rust-ci": "",
             "rust-shards": shards_raw,
-            "dependencies": "true",
-            "gateway-cells": "true",
+            "dependencies": "",
+            "gateway-cells": "",
             "skip-chat-one-engine": "true",
             "skip-chat-completions": "true",
             "skip-completions": "true",
@@ -546,10 +552,18 @@ def test_push_to_main_runs_all_cpu_jobs_and_skips_every_gpu_and_e2e_lane(
             "skip-vendor": "true",
         }
     }
-    full_outputs = {
+    non_pr_full_outputs = {
         "detect-changes": {
-            **all_skip_outputs["detect-changes"],
-            **{k: "false" for k in all_skip_outputs["detect-changes"] if k.startswith("skip-")},
+            **non_pr_skip_outputs["detect-changes"],
+            **{k: "false" for k in non_pr_skip_outputs["detect-changes"] if k.startswith("skip-")},
+        }
+    }
+    pr_matching_outputs = {
+        "detect-changes": {
+            **non_pr_full_outputs["detect-changes"],
+            "rust-ci": "true",
+            "dependencies": "true",
+            "gateway-cells": "true",
         }
     }
     amd_vars = {"SMG_RUN_AMD_LEGS": "true", "SMG_RUN_AMD_ON_PRS": "true"}
@@ -563,7 +577,7 @@ def test_push_to_main_runs_all_cpu_jobs_and_skips_every_gpu_and_e2e_lane(
                     job_if,
                     event_name="push",
                     ref_name="main",
-                    needs_outputs=all_skip_outputs,
+                    needs_outputs=non_pr_skip_outputs,
                     vars_map=amd_vars,
                 )
                 is True
@@ -575,7 +589,7 @@ def test_push_to_main_runs_all_cpu_jobs_and_skips_every_gpu_and_e2e_lane(
                 job_if,
                 event_name="push",
                 ref_name="main",
-                needs_outputs=all_skip_outputs,
+                needs_outputs=non_pr_skip_outputs,
                 vars_map=amd_vars,
             )
             is False
@@ -609,11 +623,12 @@ def test_push_to_main_runs_all_cpu_jobs_and_skips_every_gpu_and_e2e_lane(
 
     # Schedule, release push, dispatch, and matching PR: every CPU and E2E/GPU job still runs
     # when its prerequisites succeed, and second-stage GPU jobs skip when their 1-GPU prerequisite fails.
-    for event, ref in (
-        ("schedule", "main"),
-        ("push", "release/1.2"),
-        ("workflow_dispatch", "main"),
-        ("pull_request", "7/merge"),
+    for event, ref, outputs in (
+        ("schedule", "main", non_pr_full_outputs),
+        ("push", "release/1.2", non_pr_full_outputs),
+        ("push", "release/2.0", non_pr_full_outputs),
+        ("workflow_dispatch", "main", non_pr_full_outputs),
+        ("pull_request", "7/merge", pr_matching_outputs),
     ):
         for name in cpu_jobs | e2e_jobs:
             job_if = jobs[name].get("if")
@@ -628,7 +643,7 @@ def test_push_to_main_runs_all_cpu_jobs_and_skips_every_gpu_and_e2e_lane(
                     event_name=event,
                     ref_name=ref,
                     needs_results=all_ok,
-                    needs_outputs=full_outputs,
+                    needs_outputs=outputs,
                     vars_map=amd_vars,
                 )
                 is True
@@ -642,7 +657,7 @@ def test_push_to_main_runs_all_cpu_jobs_and_skips_every_gpu_and_e2e_lane(
                             event_name=event,
                             ref_name=ref,
                             needs_results=failed_dep,
-                            needs_outputs=full_outputs,
+                            needs_outputs=outputs,
                             vars_map=amd_vars,
                         )
                         is False
@@ -685,6 +700,7 @@ def test_every_pull_request_event_reference_is_guarded_for_push_runs(workflow: d
         for event, ref in (
             ("push", "main"),
             ("push", "release/1.2"),
+            ("push", "release/2.0"),
             ("schedule", "main"),
             ("workflow_dispatch", "main"),
         ):
@@ -713,16 +729,17 @@ def test_every_pull_request_event_reference_is_guarded_for_push_runs(workflow: d
         )
         is False
     )
-    assert (
-        _eval_gha_bool(
-            cells_if,
-            event_name="push",
-            ref_name="release/1.2",
-            needs_results={"detect-changes": "success"},
-            pr_labels=[],
-        )
-        is True
-    )
+    for rel_branch in ("release/1.2", "release/2.0"):
+        assert (
+            _eval_gha_bool(
+                cells_if,
+                event_name="push",
+                ref_name=rel_branch,
+                needs_results={"detect-changes": "success"},
+                pr_labels=[],
+            )
+            is True
+        ), rel_branch
     assert (
         _eval_gha_bool(
             cells_if,

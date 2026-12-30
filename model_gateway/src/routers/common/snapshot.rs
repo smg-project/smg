@@ -1,25 +1,21 @@
 use std::{
-    collections::BTreeSet,
     ops::Deref,
     sync::{Arc, OnceLock},
 };
 
 use openai_protocol::{worker::TagVocabulary, UNKNOWN_MODEL_ID};
-use rustc_hash::FxHashMap;
 use smg_grand_central::{
     engine::{EncodeClasses, EncodeMember, EncoderFacts, LentList, PublishedList, RuleCell},
     store::{EncodeHandoff, EncodeOffer},
 };
 pub(crate) use smg_worker::registry::RoutingPool;
 use smg_worker::{
-    identity::{basic::Worker, endpoint::Endpoint},
+    identity::basic::Worker,
     load,
     pd::pairing::PdPairingMode,
     registry::{self, Generation, PublishedModelAlias, RoutingSnapshot},
 };
 use symphony::grammar::GrammarStart;
-use tracing::info;
-use xxhash_rust::xxh3::xxh3_64;
 
 use crate::{
     endpoints::models::ServedModels,
@@ -79,7 +75,6 @@ pub struct ModelWorkerSnapshot {
     encode_columns: [OnceLock<EncodeColumns>; 4],
     encode_rules: [RuleCell; 4],
     hash_ring: OnceLock<Arc<HashRing>>,
-    copied_order: OnceLock<FxHashMap<Box<str>, u32>>,
     body_facts: OnceLock<Option<BodyFacts>>,
     /// Whether the registry published this fleet with an active model alias; `false` on per-model
     /// generations.
@@ -106,7 +101,6 @@ impl ModelWorkerSnapshot {
             encode_columns: std::array::from_fn(|_| OnceLock::new()),
             encode_rules: std::array::from_fn(|_| RuleCell::new()),
             hash_ring: OnceLock::new(),
-            copied_order: OnceLock::new(),
             body_facts: OnceLock::new(),
             aliased: false,
             transcription_family: None,
@@ -237,27 +231,6 @@ impl ModelWorkerSnapshot {
                 None => Arc::new(HashRing::new(urls())),
             }
         })
-    }
-
-    /// Whether a `shadow` with `live_workers: count` copies the requests of `worker`: it is one of
-    /// the first `count` HTTP workers in the order that a hash of their addresses gives. The ranks of
-    /// one address are one worker.
-    pub(crate) fn copies_all_of(&self, worker: &dyn Worker, count: u32, model: &str) -> bool {
-        let order = self.copied_order.get_or_init(|| {
-            let urls = self.pool(RoutingPool::HttpRegular).iter();
-            let urls = urls.map(|own| (xxh3_64(own.base_url().as_bytes()), own.base_url()));
-            let urls: BTreeSet<_> = urls.collect();
-            let first = urls.iter().take(count as usize);
-            let first: Vec<_> = first.map(|(_, url)| Endpoint::redacted_url(url)).collect();
-            info!("The `shadow` of {model} follows these live workers: {first:?}");
-            urls.into_iter()
-                .zip(0..)
-                .map(|((_, url), place)| (url.into(), place))
-                .collect()
-        });
-        order
-            .get(worker.base_url())
-            .is_some_and(|place| *place < count)
     }
 
     /// `ring` must be the ring over `listed` (the `listed_urls` of the generation it was filled
