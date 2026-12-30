@@ -224,7 +224,10 @@ the grammar cannot start with it, cannot do so when the tag begins with the newl
 prompt leaves the thought closed and the engine starts the grammar at the first token, or does not
 say where (the grammar may then start at the turn's own start, where nothing stands after a close),
 such a table's tag is still the calls at once (the thought is not admitted before them: the shape
-MiniMax M3's bare-close row gives is the one that would). Where the prompt closed the thought itself
+MiniMax M3's bare-close row gives is the one that would), save Seed-OSS (`admits_thought_before_calls`):
+its template has no thinking toggle and opens no thought in the prompt, so before a call the request
+owes its tag admits `<seed:think>…</seed:think>` (holding call markers as thought text) and an
+optional newline ahead of the calls. Where the prompt closed the thought itself
 and wrote the template's text after it (a request with thinking switched off: Qwen3's
 `<think>\n\n</think>\n\n`), the tag owes that text on no start, or it would write the newlines a
 second time; the gateway reads it from the rendered prompt as it reads `reasoning_open`

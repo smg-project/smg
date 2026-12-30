@@ -1378,11 +1378,25 @@ impl Format {
             return body;
         };
         if !self.closes_from_the_turn_start(close) {
-            return if start == GrammarStart::AfterReasoning && !thought_closed {
-                after_the_close(after, body)
-            } else {
-                body
-            };
+            if start == GrammarStart::AfterReasoning && !thought_closed {
+                return after_the_close(after, body);
+            }
+            if owed && !thought_closed && self.may_think_before_calls() {
+                // Only the thought's markers are excluded so the model may rehearse calls inside it.
+                let text = Grammar::AnyText {
+                    excludes: vec![open.to_string(), close.to_string()],
+                };
+                let thought = Grammar::Tag(Tag::new(open, text, close));
+                let mut elements = vec![Grammar::Optional(Box::new(thought))];
+                if !after.is_empty() {
+                    elements.push(Grammar::Optional(Box::new(Grammar::ConstString(
+                        after.to_string(),
+                    ))));
+                }
+                elements.push(body);
+                return Grammar::Sequence(elements);
+            }
+            return body;
         }
         // The prompt closed the thought in the model's place: a call the request forces starts
         // at once, since a model offered the thought again may never leave it.
@@ -4083,13 +4097,44 @@ mod tests {
             calls["tags"][0]["begin"],
             "<seed:tool_call>\n<function=get_weather>\n"
         );
-        for start in [GrammarStart::FirstToken, GrammarStart::Unknown] {
+        let seed_thought = value!({"type": "optional", "content": {
+            "type": "tag",
+            "begin": "<seed:think>",
+            "content": {"type": "any_text", "excludes": ["<seed:think>", "</seed:think>"]},
+            "end": "</seed:think>",
+        }});
+        for start in [
+            GrammarStart::FirstToken,
+            GrammarStart::Unknown,
+            GrammarStart::Either,
+        ] {
             assert_eq!(
                 calls_for(false, start)["format"],
-                *calls,
-                "{start:?}: the calls at once, as before"
+                value!({"type": "sequence", "elements": [
+                    seed_thought,
+                    {"type": "optional", "content": newline},
+                    calls,
+                ]}),
+                "{start:?}: Seed-OSS admits the thought the model opens"
             );
         }
+        assert_eq!(
+            formats::glm4()
+                .grammar_for(
+                    &tools,
+                    Options {
+                        at_least_one: true,
+                        reasoning_open: false,
+                        thought_closed: false,
+                        one_call: true,
+                        start: GrammarStart::FirstToken,
+                    },
+                )
+                .expect("a tag")
+                .payload()["format"]["type"],
+            "triggered_tags",
+            "other tables keep the calls at once"
+        );
         assert_eq!(calls_for(true, GrammarStart::AfterReasoning), gated);
         let closed = calls_for(true, GrammarStart::FirstToken);
         assert_eq!(closed["format"]["elements"][0]["type"], "tag");
@@ -4232,6 +4277,60 @@ mod tests {
                 .payload();
             assert_eq!(tag["format"]["type"], "triggered_tags", "{start:?}");
         }
+    }
+
+    #[test]
+    fn a_forced_call_on_seed_oss_admits_the_thought_the_model_opens() {
+        let tools = weather_tools();
+        let format = formats::seed_oss();
+        let tag = |format: &Format, at_least_one, thought_closed| {
+            format
+                .grammar_for(
+                    &tools,
+                    Options {
+                        at_least_one,
+                        reasoning_open: false,
+                        thought_closed,
+                        one_call: false,
+                        start: GrammarStart::FirstToken,
+                    },
+                )
+                .expect("a tag")
+                .payload()
+        };
+        let required = tag(&format, true, false);
+        assert_eq!(
+            required["format"]["elements"][0]["content"]["begin"],
+            "<seed:think>"
+        );
+        assert_eq!(
+            required["format"]["elements"][1],
+            value!({"type": "optional", "content": {"type": "const_string", "value": "\n"}})
+        );
+        assert_eq!(required["format"]["elements"][2]["type"], "plus");
+        assert_eq!(
+            tag(&format, true, true)["format"],
+            required["format"]["elements"][2]
+        );
+        let direct = tag(&format.clone().with_thought_after(""), true, false);
+        assert_eq!(
+            direct["format"]["elements"].as_array().map(Vec::len),
+            Some(2)
+        );
+        assert_eq!(
+            direct["format"]["elements"][1],
+            required["format"]["elements"][2]
+        );
+        let without = format.clone().without_reasoning();
+        assert!(!without.may_think_before_calls());
+        assert_eq!(
+            tag(&without, true, false)["format"]["type"],
+            "triggered_tags"
+        );
+        assert_eq!(
+            tag(&format, false, false)["format"]["type"],
+            "triggered_tags"
+        );
     }
 
     #[test]

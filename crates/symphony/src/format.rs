@@ -303,6 +303,7 @@ pub struct Format {
     engine_stops: Vec<(String, u32)>,
     values: Values,
     thinks_first: bool,
+    admits_thought_before_calls: bool,
     addressed_messages: bool,
     close_ends_every_message: bool,
     reads_undeclared_calls: bool,
@@ -403,6 +404,7 @@ impl Format {
             engine_stops: Vec::new(),
             values: Values::Inferred,
             thinks_first: false,
+            admits_thought_before_calls: false,
             addressed_messages: false,
             close_ends_every_message: false,
             reads_undeclared_calls: false,
@@ -781,6 +783,16 @@ impl Format {
     }
 
     #[must_use]
+    pub(crate) fn admits_thought_before_calls(mut self) -> Self {
+        self.admits_thought_before_calls = true;
+        self
+    }
+
+    pub(crate) fn may_think_before_calls(&self) -> bool {
+        self.admits_thought_before_calls
+    }
+
+    #[must_use]
     pub(crate) fn close_ends_every_message(mut self) -> Self {
         self.close_ends_every_message = true;
         self
@@ -943,6 +955,7 @@ impl Format {
             }
         }
         self.thinks_first = false;
+        self.admits_thought_before_calls = false;
         self.layout = None;
         self
     }
