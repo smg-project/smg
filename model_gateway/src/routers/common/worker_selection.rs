@@ -395,15 +395,22 @@ async fn refresh_worker_models(
         (Vec::new(), FxHashSet::default(), FxHashSet::default());
     let (mut after_id, mut complete) = (None::<String>, true);
 
+    let fail = |after_id: Option<&str>, why: &str| {
+        tracing::warn!(after_id, "Model refresh from {shown}: {why}");
+        Err(())
+    };
     for _ in 0..MAX_REFRESH_PAGES {
-        let json =
-            fetch_models_page(&client, &url, worker_auth.as_ref(), after_id.as_deref()).await?;
-        let data = json.get("data").and_then(Value::as_array).ok_or(())?;
+        let cursor_log = after_id.as_deref();
+        let json = fetch_models_page(&client, &url, worker_auth.as_ref(), cursor_log).await?;
+        let Some(data) = json.get("data").and_then(Value::as_array) else {
+            return fail(cursor_log, "missing data");
+        };
         let page_cards = ListModelsResponse::parse_upstream(&json, None);
         complete &= data.len() == page_cards.len();
         let has_more = match json.get("has_more") {
-            None | Some(Value::Null) => false,
-            Some(v) => v.as_bool().ok_or(())?,
+            None | Some(Value::Null) if after_id.is_none() => false,
+            Some(Value::Bool(more)) => *more,
+            _ => return fail(cursor_log, "invalid has_more"),
         };
         let next = has_more.then(|| {
             json.get("last_id")
@@ -418,7 +425,7 @@ async fn refresh_worker_models(
                 .filter(|c| seen_ids.insert(c.id.clone())),
         );
         if !has_more {
-            if !all_cards.is_empty() {
+            if (complete || after_id.is_none()) && !all_cards.is_empty() {
                 let model_cards = preserve_card_metadata(worker.as_ref(), all_cards);
                 tracing::info!(
                     "Model refresh: found {} models from {shown}",
@@ -426,13 +433,18 @@ async fn refresh_worker_models(
                 );
                 registry.refresh_models(worker, model_cards);
             }
-            return if complete { Ok(()) } else { Err(()) };
+            return if complete {
+                Ok(())
+            } else {
+                fail(cursor_log, "unreadable entries")
+            };
         }
-        let cursor = next.flatten().filter(|c| seen_cursors.insert(c.clone()));
-        after_id = Some(cursor.ok_or(())?);
+        let Some(cursor) = next.flatten().filter(|c| seen_cursors.insert(c.clone())) else {
+            return fail(cursor_log, "no new cursor");
+        };
+        after_id = Some(cursor);
     }
-    tracing::warn!("Model refresh exceeded {MAX_REFRESH_PAGES} pages from {shown}");
-    Err(())
+    fail(after_id.as_deref(), "exceeded page cap")
 }
 
 async fn fetch_models_page(
@@ -441,7 +453,13 @@ async fn fetch_models_page(
     auth: Option<&HeaderValue>,
     after_id: Option<&str>,
 ) -> Result<serde_json::Value, ()> {
-    let mut parsed = url::Url::parse(url).map_err(|_| ())?;
+    let mut parsed = url::Url::parse(url).map_err(|_| {
+        tracing::warn!(
+            after_id,
+            "Invalid model refresh URL {}",
+            Endpoint::redacted_str(url)
+        );
+    })?;
     if let Some(cursor) = after_id {
         parsed.query_pairs_mut().append_pair("after_id", cursor);
     }
@@ -455,6 +473,7 @@ async fn fetch_models_page(
                 Ok(json) => Ok(json),
                 Err(e) => {
                     tracing::warn!(
+                        after_id,
                         "Failed to parse models response from {}: {}",
                         Endpoint::redacted_str(url),
                         e.without_url()
@@ -465,6 +484,7 @@ async fn fetch_models_page(
         }
         Ok(response) => {
             tracing::debug!(
+                after_id,
                 "Model refresh returned non-success status {} from {}",
                 response.status(),
                 Endpoint::redacted_str(url)
@@ -473,6 +493,7 @@ async fn fetch_models_page(
         }
         Err(e) => {
             tracing::warn!(
+                after_id,
                 "Failed to fetch models from backend {}: {}",
                 Endpoint::redacted_str(url),
                 e.without_url()
@@ -3788,7 +3809,6 @@ mod tests {
         assert_eq!(effective_calls.load(Ordering::Relaxed), CARDS);
     }
 
-    #[cfg(feature = "provider-openai")]
     #[tokio::test]
     async fn paginated_model_refresh_collects_all_pages_and_keeps_declared_aliases_and_providers() {
         use std::sync::Mutex;
@@ -3815,7 +3835,7 @@ mod tests {
                             .push((cursor.clone(), recorded_credentials(&headers)));
                         match cursor.as_deref() {
                             None => Ok(Json(serde_json::json!({
-                                "data": [{"id": "claude-a"}],
+                                "data": [{"id": "claude-p1-only"}, {"id": "claude-a"}],
                                 "has_more": true,
                                 "last_id": "claude-a"
                             }))),
@@ -3869,7 +3889,13 @@ mod tests {
             .expect("page-2 model found after paginated refresh");
         assert_eq!(found.url(), url);
 
+        let listed_ids: Vec<String> = found.models().into_iter().map(|c| c.id).collect();
+        assert_eq!(
+            listed_ids,
+            ["claude-p1-only", "claude-a", "claude-b", "claude-new"]
+        );
         for (model, expected) in [
+            ("claude-p1-only", Some(ProviderType::Anthropic)),
             ("alias-p1", Some(ProviderType::Anthropic)),
             ("claude-b", Some(ProviderType::Anthropic)),
             ("alias-p2", Some(ProviderType::Anthropic)),
@@ -3917,18 +3943,31 @@ mod tests {
     async fn truncated_paginated_refresh_leaves_declared_cards_and_aliases_intact() {
         use axum::{extract::Query, http::StatusCode, routing::get, Json, Router};
 
-        for case in ["page2-500", "looping-cursor", "missing-cursor"] {
+        let mut bad = Vec::new();
+        for case in [
+            "page2-500",
+            "looping-cursor",
+            "missing-cursor",
+            "page-cap",
+            "bad-has-more",
+            "missing-has-more-on-page2",
+            "null-has-more-on-page2",
+            "malformed-entry-on-page2",
+        ] {
             let app = Router::new().route(
                 "/v1/models",
                 get(
                     move |Query(params): Query<std::collections::HashMap<String, String>>| async move {
                         let cursor = params.get("after_id").map(String::as_str);
-                        match (case, cursor) {
-                            ("page2-500", None) => Ok(Json(serde_json::json!({
+                        let p1 = || {
+                            Ok(Json(serde_json::json!({
                                 "data": [{"id": "claude-a"}],
                                 "has_more": true,
                                 "last_id": "claude-a"
-                            }))),
+                            })))
+                        };
+                        match (case, cursor) {
+                            ("page2-500", None) => p1(),
                             ("page2-500", Some(_)) => Err(StatusCode::INTERNAL_SERVER_ERROR),
                             ("looping-cursor", _) => Ok(Json(serde_json::json!({
                                 "data": [{"id": "claude-a"}],
@@ -3938,6 +3977,29 @@ mod tests {
                             ("missing-cursor", _) => Ok(Json(serde_json::json!({
                                 "data": [],
                                 "has_more": true
+                            }))),
+                            ("page-cap", c) => Ok(Json(serde_json::json!({
+                                "data": [{"id": "claude-a"}],
+                                "has_more": true,
+                                "last_id": format!("{}x", c.unwrap_or_default())
+                            }))),
+                            ("bad-has-more", _) => Ok(Json(serde_json::json!({
+                                "data": [{"id": "claude-a"}],
+                                "has_more": "true"
+                            }))),
+                            ("missing-has-more-on-page2", None) => p1(),
+                            ("missing-has-more-on-page2", Some(_)) => Ok(Json(serde_json::json!({
+                                "data": [{"id": "claude-c"}]
+                            }))),
+                            ("null-has-more-on-page2", None) => p1(),
+                            ("null-has-more-on-page2", Some(_)) => Ok(Json(serde_json::json!({
+                                "data": [{"id": "claude-c"}],
+                                "has_more": null
+                            }))),
+                            ("malformed-entry-on-page2", None) => p1(),
+                            ("malformed-entry-on-page2", Some(_)) => Ok(Json(serde_json::json!({
+                                "data": [{}],
+                                "has_more": false
                             }))),
                             _ => Err(StatusCode::BAD_REQUEST),
                         }
@@ -3972,23 +4034,31 @@ mod tests {
                 })
                 .await
                 .expect_err("truncated refresh must fail closed");
-            assert_eq!(status_and_code(&refusal), INVENTORY_UNAVAILABLE, "{case}");
-
+            if status_and_code(&refusal) != INVENTORY_UNAVAILABLE {
+                bad.push((case, format!("status {:?}", status_and_code(&refusal))));
+            }
             for model in ["claude-b", "fast-b"] {
-                let kept = selector
+                match selector
                     .select_worker(&SelectWorkerRequest {
                         model_id: model,
                         router: Some(known::ANTHROPIC),
                         ..Default::default()
                     })
                     .await
-                    .unwrap_or_else(|_| panic!("{case}: {model} must stay routable"));
-                assert_eq!(kept.url(), url, "{case}: {model}");
+                {
+                    Ok(kept) if kept.url() == url => {}
+                    other => bad.push((
+                        case,
+                        format!("{model}: {:?}", other.map(|w| w.url().to_owned())),
+                    )),
+                }
             }
             server.abort();
         }
+        assert_eq!(bad, Vec::<(&str, String)>::new());
     }
 
+    #[cfg(feature = "provider-openai")]
     #[tokio::test]
     async fn refresh_preserves_configured_aliases_for_surviving_canonical_models() {
         use axum::{http::StatusCode, routing::get, Json, Router};
