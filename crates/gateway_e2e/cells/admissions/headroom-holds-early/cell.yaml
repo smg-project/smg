@@ -8,9 +8,10 @@ workers:
 script:
   # Until the load limit counts the worker: see the README (#11676).
   - send:
+      path: /v1/completions
       as: prime
       headers: { x-smg-priority: bulk }
-      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: hello }] }
+      body: { model: mock-model, max_tokens: 1, prompt: hello }
   - until:
       metric:
         name: smg_policy_admission_load_limit_workers
@@ -23,23 +24,26 @@ script:
         is: 0
   # 24 passes of 250 ms: `short` runs 6 seconds, and `long` 24.
   - send:
+      path: /v1/completions
       as: short
       open: true
-      body: { model: mock-model, max_tokens: 24, messages: [{ role: user, content: hello }] }
+      body: { model: mock-model, max_tokens: 24, prompt: hello }
   - send:
+      path: /v1/completions
       as: long
       open: true
-      body: { model: mock-model, max_tokens: 96, messages: [{ role: user, content: hello }] }
+      body: { model: mock-model, max_tokens: 96, prompt: hello }
   - until:
       report_read: { worker: a, running: 2 }
   # Two of a ceiling of two: the worker is full, though the limit says four.
   - until:
       metric: { name: smg_policy_admission_load_limit_use_ratio, labels: { admission: gate }, is: 1 }
   - send:
+      path: /v1/completions
       as: behind
       open: true
       held: true
-      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: hello }] }
+      body: { model: mock-model, max_tokens: 1, prompt: hello }
   - until:
       metric: { name: smg_policy_admission_held, labels: { admission: gate }, is: 1 }
   # `short` ends after 6 seconds, and one of a ceiling of two reopens the

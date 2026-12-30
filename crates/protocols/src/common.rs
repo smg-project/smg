@@ -375,6 +375,11 @@ pub trait GenerationRequest: Send + Sync {
         None
     }
 
+    /// The HTTP budget field, when this worker's request may need a wire edit.
+    fn thinking_token_budget(&self) -> Option<i64> {
+        None
+    }
+
     /// Whether a second send of the request does no harm.
     fn second_send(&self) -> SecondSend {
         SecondSend::Unjudged

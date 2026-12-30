@@ -14,23 +14,26 @@ workers:
 script:
   # The session `talk-1` stays in flight on `a`, where the binding holds it.
   - send:
+      path: /v1/completions
       as: long
       open: true
       headers: { x-smg-routing-key: talk-1, x-pin: a }
-      body: { model: mock-model, max_tokens: 6000, messages: [{ role: user, content: hello }] }
+      body: { model: mock-model, max_tokens: 6000, prompt: hello }
   # No key: both go to `b`, which holds no session. So `a` holds one
   # session and one request in flight, `b` no session and two requests.
   - send:
+      path: /v1/completions
       as: side
       count: 2
       open: true
-      body: { model: mock-model, max_tokens: 6000, messages: [{ role: user, content: hello }] }
+      body: { model: mock-model, max_tokens: 6000, prompt: hello }
   # One pass each, one after the other: fewest-sessions scores `b` first,
   # least-requests scores `a` first.
   - send:
+      path: /v1/completions
       as: short
       count: 6
-      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: hello }] }
+      body: { model: mock-model, max_tokens: 1, prompt: hello }
 
 expect:
   # Three to one: `b` wins every conflict. At a request weight above
