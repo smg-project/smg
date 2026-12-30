@@ -11,12 +11,13 @@ use crate::{
     },
 };
 
-/// How a template spells the syntax: the token around a string's text, and the word for a null
-/// value.
+/// How a template spells the syntax: the token around a string's text, the word for a null value,
+/// and the marker that closes a call.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Spelling {
     pub string: &'static str,
     pub null: &'static str,
+    pub close: &'static str,
 }
 
 impl Spelling {
@@ -24,12 +25,14 @@ impl Spelling {
     pub const GEMMA4: Self = Self {
         string: "<|\"|>",
         null: "null",
+        close: "<tool_call|>",
     };
     /// FunctionGemma's: `<escape>` around a string, `None` (Python's word for the value, where
     /// `true` and `false` keep JSON's).
     pub const FUNCTION_GEMMA: Self = Self {
         string: "<escape>",
         null: "None",
+        close: "<end_function_call>",
     };
 }
 const HEADER: &str = "call:";
@@ -737,10 +740,16 @@ impl crate::engine::CallAssembler for Assembler {
         self.started && self.stage == Stage::Closed && !self.released
     }
 
-    /// Gemma 4's closing marker is the call's own, carried by its end.
+    /// Gemma 4's closing marker is the call's own, carried by its end; a recovery opener belongs
+    /// to the next call and is dropped by the engine.
     fn close(self: Box<Self>, terminal: &str, out: &mut Events) -> bool {
-        (*self).close(terminal, out);
-        true
+        if terminal == self.spelling.close {
+            (*self).close(terminal, out);
+            true
+        } else {
+            (*self).close("", out);
+            false
+        }
     }
 
     fn finish(self: Box<Self>, out: &mut Events) {

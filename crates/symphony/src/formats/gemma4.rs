@@ -34,7 +34,7 @@ mod tests {
     use crate::{
         adapt::chat,
         engine::Engine,
-        event::{Event, Events, FinishReason, MalformedReason},
+        event::{CallEnd, DropReason, Event, Events, FinishReason, MalformedReason},
         input::{EngineFinish, Input},
         parser::Parser,
         testing::{
@@ -143,7 +143,43 @@ mod tests {
             Event::ToolCallEnd { index: 1, source, .. } if source.text == "<tool_call|>"
         )));
         assert!(malformed(&events).is_empty());
-        let s = the_same_at_every_cut(|p| run(PROMPT, p), "<|tool_call>call:play{artist:<|\"|>a<|\"|>}<|tool_call>call:play{artist:<|\"|>b<|\"|>}<tool_call|>");
+    }
+
+    #[test]
+    fn a_call_left_unclosed_ends_at_the_next_opener_after_its_end() {
+        let missing_close = "<|tool_call>call:play{artist:<|\"|>a<|\"|>}\
+            <|tool_call>call:play{artist:<|\"|>b<|\"|>}<tool_call|>";
+        let events = run(PROMPT, &[missing_close]);
+        assert_eq!(bytes(&events), missing_close);
+        assert!(malformed(&events).is_empty());
+        assert!(events.iter().any(|event| matches!(
+            event,
+            Event::ToolCallEnd {
+                index: 0,
+                ended: CallEnd::Closed,
+                source,
+            } if source.text.is_empty()
+        )));
+        assert!(events.iter().any(|event| matches!(
+            event,
+            Event::ToolCallEnd {
+                index: 1,
+                ended: CallEnd::Closed,
+                source,
+            } if source.text == "<tool_call|>"
+        )));
+        let dropped: Vec<&str> = events
+            .iter()
+            .filter_map(|event| match event {
+                Event::Dropped {
+                    text,
+                    why: DropReason::Wrapper,
+                } => Some(&*text.text),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(dropped, ["<|tool_call>", "<|tool_call>"]);
+        let s = the_same_at_every_cut(|p| run(PROMPT, p), missing_close);
         assert_eq!((s.calls.len(), s.content.as_str()), (2, ""));
         assert_eq!(s.calls[1].1, r#"{"artist": "b"}"#);
         let s = the_same_at_every_cut(
@@ -163,7 +199,16 @@ mod tests {
             );
         }
         assert_eq!(
-            chat::message(0, &run(PROMPT, &["<|tool_call>call:play{artist:<|\"|>a<|\"|>} Use <|tool_call> to open.<tool_call|>"])).message.content.as_deref(),
+            chat::message(
+                0,
+                &run(
+                    PROMPT,
+                    &["<|tool_call>call:play{artist:<|\"|>a<|\"|>} Use <|tool_call> to open.<tool_call|>"]
+                )
+            )
+            .message
+            .content
+            .as_deref(),
             Some("Use <|tool_call> to open.")
         );
         let s = the_same_at_every_cut(
@@ -171,7 +216,10 @@ mod tests {
             "<|tool_call>call:bad name{<|tool_call>call:play{artist:<|\"|>b<|\"|>}<tool_call|>",
         );
         assert!(s.calls.is_empty());
-        let s = the_same_at_every_cut(|p| run(PROMPT, p), "<|tool_call>call:play{artist:<|\"|>a<|\"|>} \n<|tool_call>call:play{artist:<|\"|>b<|\"|>}<tool_call|>");
+        let s = the_same_at_every_cut(
+            |p| run(PROMPT, p),
+            "<|tool_call>call:play{artist:<|\"|>a<|\"|>} \n<|tool_call>call:play{artist:<|\"|>b<|\"|>}<tool_call|>",
+        );
         assert_eq!(s.calls.len(), 2);
     }
 

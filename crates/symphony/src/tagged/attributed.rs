@@ -574,7 +574,9 @@ impl Assembler {
             Stage::FunctionTail { .. } | Stage::ParameterTail { .. } if tag == END => {
                 self.end_tail(declared, out);
             }
-            Stage::Value(_) if tag == CLOSE => self.close_value(bytes, out),
+            Stage::Value(value) if tag == CLOSE && value.cdata != Cdata::Inside => {
+                self.close_value(bytes, out);
+            }
             Stage::Value(_) => self.text(bytes, declared, out),
             Stage::Json => self.json_text(bytes, out),
             Stage::AfterJson => self.release(bytes, MalformedReason::TagOutOfPlace, out),

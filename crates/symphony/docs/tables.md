@@ -1099,7 +1099,10 @@ newline between them, which the table's layout says, and no other text. The tabl
 close (`</think>\n\n` before the content or the first call) as its thought layout, so a forced call
 written where the close left the engine begins with them and not with `<function name="`; a prompt
 with thinking switched off has written them itself, and the tag owes none. The table's row out of
-the thought on a call's opener reads a call wherever it stands, inside the thought too.
+the thought on a call's opener reads a call wherever it stands, inside the thought too. A recovery
+row for the parser alone closes an unclosed call when another `<function name="` arrives with only
+whitespace after the header or a closed `</param>` and no held tag prefix; anywhere else the opener
+stays text, and the grammar keeps the canonical rows.
 
 ## dots3 (`dots3`)
 
@@ -1135,7 +1138,9 @@ with `<|turn>model`, so the prompt's replay starts there.
 The template sorts a call's keys, so a call's arguments come back with the keys in that order
 whatever order the request gave them: the replay counts such a case as respelled, not as a
 difference (bellwether #110). `Format::grammar` writes a forced call's tag in this spelling, the
-keys sorted the same way (the grammar's `gemma` module).
+keys sorted the same way (the grammar's `gemma` module). A recovery row for the parser alone closes
+an unclosed call when another `<|tool_call>` arrives with only whitespace after its closing `}`;
+anywhere else the opener stays text, and the grammar keeps the canonical rows.
 
 ## FunctionGemma (`function_gemma`)
 
@@ -1151,6 +1156,9 @@ What the table says beyond the others:
 - **No thought, content before the calls.** The generation prompt is `<start_of_turn>model\n`
   whatever the request says, and the template renders no `reasoning_content`; the calls follow the
   content one after another with nothing between them, and the turn ends after the last.
+- **Recovery on a missing close.** A recovery row for the parser alone closes an unclosed call when
+  another `<start_function_call>` arrives with only whitespace after its closing `}`; anywhere else
+  the opener stays text, and the grammar keeps the canonical rows.
 
 What the table leaves open: the spellings come from the recorded common set, since the template is
 gated on the Hub: `true`, `None`, integers and a decimal are seen there, `false` and an exponent
