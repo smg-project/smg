@@ -21,7 +21,7 @@ use crate::BoxStream;
 pub(crate) const CHUNK_SIZE: usize = 64 * 1024;
 
 /// Exact file names, in bundle order (the Python `TOKENIZER_FILES`).
-const TOKENIZER_FILES: [&str; 16] = [
+const TOKENIZER_FILES: [&str; 17] = [
     "tokenizer.json",
     "tokenizer_config.json",
     "config.json",
@@ -33,6 +33,7 @@ const TOKENIZER_FILES: [&str; 16] = [
     "tiktoken.model",
     "tekken.json",
     "chat_template.json",
+    "chat_template.jinja",
     "tokenizer-compat/chat_template.jinja",
     "preprocessor_config.json",
     "image_preprocessing.json",

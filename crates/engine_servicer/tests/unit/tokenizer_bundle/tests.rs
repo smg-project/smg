@@ -78,6 +78,35 @@ fn selection_includes_tokenizer_compat_chat_template() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn root_chat_template_is_selected_by_name_even_when_dir_is_not_listable() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    touch(dir.path(), "tiktoken.model");
+    touch(dir.path(), "chat_template.jinja");
+    fs::create_dir(dir.path().join("tokenizer-compat")).unwrap();
+    touch(dir.path(), "tokenizer-compat/chat_template.jinja");
+
+    let before = fs::metadata(dir.path()).unwrap().permissions();
+    fs::set_permissions(dir.path(), PermissionsExt::from_mode(0o311)).unwrap();
+    let names: Vec<String> = select_files(dir.path())
+        .into_iter()
+        .map(|(name, _)| name)
+        .collect();
+    fs::set_permissions(dir.path(), before).unwrap();
+
+    assert_eq!(
+        names,
+        [
+            "tiktoken.model",
+            "chat_template.jinja",
+            "tokenizer-compat/chat_template.jinja",
+        ]
+    );
+}
+
 #[test]
 fn an_empty_or_missing_directory_is_an_error() {
     let dir = tempfile::tempdir().unwrap();

@@ -34,6 +34,7 @@ TOKENIZER_FILES = [
     "tiktoken.model",  # tiktoken
     "tekken.json",  # the tekken vocabulary file
     "chat_template.json",
+    "chat_template.jinja",
     "tokenizer-compat/chat_template.jinja",
     "preprocessor_config.json",  # multimodal image preprocessor
     "image_preprocessing.json",  # native image preprocessing policy
