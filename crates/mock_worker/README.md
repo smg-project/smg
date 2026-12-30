@@ -1020,6 +1020,12 @@ rendezvous, so there is none to read. The encode role stays the gRPC wire's.
   completion alone (`prompt_tokens`, no output, `stop`), ahead of the script
   and of either engine mode, and advertises `disaggregation_mode: prefill`
   (in its server args on the gRPC wires, in `/server_info` on the HTTP wire).
+  On HTTP `POST /generate`, that completion uses the native shape (`text: ""`,
+  `output_ids: []`, `meta_info`, followed by `[DONE]` when streamed) rather
+  than an OpenAI chat object (known limits: no first sampled token or `length`
+  finish, no `meta_info.input_token_logprobs` under `return_logprob`, no KV
+  transfer parameters, and under an armed `finish=error` a bare `error` string
+  as `meta_info.finish_reason`, where SGLang writes a `{"type": ...}` object).
   With `--bootstrap-base-port <port>`, worker `i` also binds `port + i`,
   where a decode partner's engine would rendezvous for the KV handoff: it
   accepts and closes each connection (the gateway probes the port once the
@@ -1053,12 +1059,17 @@ rendezvous, so there is none to read. The encode role stays the gRPC wire's.
 
 - Either side refuses a request that carries no rendezvous, as the engines'
   disaggregated servers answer one: on the HTTP wire a 400 for a missing
-  `bootstrap_room`, on the gRPC wires `InvalidArgument` for a missing
-  `kv_bootstrap_info` (TokenSpeed), `disaggregated_params` (SGLang) or
-  `kv_transfer_params_json` (vLLM, the typed `kv_transfer_params` also
-  taken, and refused under its own name when it names no host or port), or
-  for a named rendezvous without a host or a port (a room of 0 is one the
-  gateway can mint, and is taken). On the
+  `bootstrap_room` (except on `/v1/chat/completions` and `/v1/completions`,
+  where a role worker also accepts a vLLM hand-off request carrying a
+  `kv_transfer_params` JSON object without a non-null `bootstrap_room`,
+  answering 200 instead of 400 even under the default connector; a request with
+  neither field still answers 400, where real vLLM would compute the prompt
+  locally, and an HTTP decode worker does not validate peer keys), on the gRPC
+  wires `InvalidArgument` for a missing `kv_bootstrap_info` (TokenSpeed),
+  `disaggregated_params` (SGLang) or `kv_transfer_params_json` (vLLM, the typed
+  `kv_transfer_params` also taken, and refused under its own name when it names
+  no host or port), or for a named rendezvous without a host or a port (a room
+  of 0 is one the gateway can mint, and is taken). On the
   vLLM wire the decode side alone refuses: the gateway names the pair to it,
   and the prefill request carries the connector's parameters only when a
   connector relays them. A prefill worker refuses one whose bootstrap port is
@@ -1067,6 +1078,36 @@ rendezvous, so there is none to read. The encode role stays the gRPC wire's.
   `bootstrap_port` reads as the engines' default, 8998 (what the gateway sends
   for a prefill worker registered without a port): the worker on that port
   takes it, one on another refuses it.
+
+- `--kv-connector mooncake|nixl|moriio` (default `mooncake`; also accepts
+  `MooncakeConnector`, `NixlConnector`, `MoRIIOConnector`; non-default values
+  require `--worker-type prefill` or `decode`; resolved in order from
+  `POST /admin/info/{port}`, `--server-arg kv_connector=...`, and
+  `--kv-connector`, where the first present source decides and an unknown name
+  yields no parameters without falling through) sets the default `kv_connector`
+  in vLLM gRPC `GetServerInfo` (leaving HTTP `/server_info` unchanged) and
+  selects what an HTTP prefill worker returns on a `/v1/chat/completions` or
+  `/v1/completions` hand-off request carrying
+  `kv_transfer_params.do_remote_decode: true` without a non-null
+  `bootstrap_room`: one token (`"x"`), `finish_reason: "length"`, usage
+  `prompt_tokens + 1`, and top-level `kv_transfer_params` for NIXL (port 5600)
+  or MoRI-IO (ports `moriio_handshake_port` / `moriio_notify_port` resolved
+  from `POST /admin/info/{port}` passing over non-port values, then
+  `--server-arg` validated at startup as a port in 1–65535 with whitespace
+  trimmed, then defaults 6301/61005; omitted when the request lacks
+  `transfer_id`), omitting `kv_transfer_params` for Mooncake and under
+  `finish=error`. Known limits: the hand-off echoes the request's pinned
+  `remote_dp_rank` and `remote_dp_size` (vLLM reports its own rank), uses
+  stand-in `remote_block_ids: [[1]]`, answers a prefill request carrying
+  `kv_transfer_params` without `do_remote_decode: true` with the plain
+  prompt-side completion (where vLLM would generate), sums multi-list token-ID
+  completion batches into `usage.prompt_tokens` and NIXL `remote_num_tokens`
+  while still serving one choice, keeps `bootstrap_room`
+  prefill answers as zero-token `"stop"` (including when `kv_transfer_params`
+  is also present), and does not yet emit `kv_transfer_params` on gRPC or ZMQ
+  prefill workers (so advertising a non-Mooncake connector on a vLLM gRPC
+  prefill worker sends a parameterless decode that the mock gRPC decode worker
+  refuses).
 
 No KV moves between the two: the decode side has the prompt. One process
 gives the role to its HTTP workers alone or to its gRPC workers and ZMQ ranks

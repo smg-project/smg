@@ -7,6 +7,7 @@ use crate::{
     json::{
         fragments::{Arrived, Fragments},
         outline::{Scanner, Span},
+        prefix::Prefix,
     },
 };
 
@@ -23,6 +24,8 @@ pub struct Assembler {
     id: String,
     text: String,
     scanner: Scanner,
+    strict: Option<Box<Prefix>>,
+    markers_in_strings: bool,
     started: bool,
     at_name: bool,
     unsaid: Option<usize>,
@@ -42,6 +45,8 @@ impl Assembler {
             id: id.into(),
             text: String::new(),
             scanner: Scanner::default(),
+            strict: None,
+            markers_in_strings: false,
             started: false,
             at_name: false,
             unsaid: None,
@@ -54,6 +59,12 @@ impl Assembler {
 
     pub(crate) fn start_at_name(&mut self, at_name: bool) {
         self.at_name = at_name;
+    }
+
+    /// Whether a marker inside a string is the string's text (see `closes`).
+    pub(crate) fn keeping_markers_in_strings(mut self, keep: bool) -> Self {
+        self.markers_in_strings = keep;
+        self
     }
 
     #[cfg(test)]
@@ -425,6 +436,17 @@ impl crate::engine::CallAssembler for Assembler {
 
     fn start_at_name(&mut self) {
         self.at_name = true;
+    }
+
+    /// A marker in a string's plain text is text while the call (opened with `\n`) holds strictly
+    /// valid JSON; the judge reads each byte once, however many markers arrive.
+    fn closes(&mut self, _terminal: &str) -> bool {
+        if !self.markers_in_strings || !self.scanner.in_string() || !self.text.starts_with('\n') {
+            return true;
+        }
+        let judge = self.strict.get_or_insert_with(Box::default);
+        judge.feed(&self.text[judge.judged()..]);
+        !judge.in_strict_string()
     }
 
     /// The object closed the call at its brace; the region's closing marker is the region's.

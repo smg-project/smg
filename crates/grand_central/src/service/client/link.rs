@@ -53,12 +53,22 @@ use crate::{
 mod records;
 mod session;
 
-const FRAME_QUEUE: usize = 65_536;
+pub(crate) const FRAME_QUEUE: usize = 65_536;
 
 /// Most reports kept with no session open: half a queue, so the next takes all and has room left.
 const LINE: usize = FRAME_QUEUE / 2;
 
 type Queued = (gateway_frame::Frame, Option<Instant>);
+
+/// Why a session-pinned `Dispatched` report was refused without enqueueing or buffering.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum SessionGone {
+    /// No controller session is currently open, or its report queue rejected the frame.
+    Closed,
+    /// A newer controller session has replaced the session that issued the lease.
+    Changed,
+}
 
 const UNANSWERED: usize = 4_096;
 
@@ -385,6 +395,30 @@ impl Link {
         self.shared.report(frame, false);
     }
 
+    #[cfg(test)]
+    pub(crate) fn queue_dispatched_on_session(
+        &self,
+        expected: u64,
+        frame: gateway_frame::Frame,
+    ) -> Result<(), SessionGone> {
+        self.shared
+            .report_dispatched_on_session(expected, frame)
+            .map_err(|(gone, teardown)| {
+                if let Some(teardown) = teardown {
+                    teardown.finish();
+                }
+                gone
+            })
+    }
+
+    pub(crate) fn queue_dispatched_on_session_deferred(
+        &self,
+        expected: u64,
+        frame: gateway_frame::Frame,
+    ) -> Result<(), (SessionGone, Option<DeferredClose>)> {
+        self.shared.report_dispatched_on_session(expected, frame)
+    }
+
     pub(crate) fn tell(&self, frame: gateway_frame::Frame) {
         self.shared.tell(frame);
     }
@@ -507,7 +541,20 @@ fn in_range(request: &DecideRequest) -> Result<(), Error> {
         if request.mirror {
             frame_ranges::asked_mirror(phase, decode_of, ticket, later, &request.named_profile)?;
         }
-        Ok(())
+        let effective_phase = if decode_of != 0 {
+            Phase::Decode
+        } else if request.encode.is_some() {
+            Phase::Prefill
+        } else {
+            phase
+        };
+        let native_realtime = request.demands.as_ref().is_some_and(|d| d.native_realtime);
+        frame_ranges::tried_engines(
+            &request.tried_engines,
+            effective_phase,
+            native_realtime,
+            later,
+        )
     });
     match checked {
         Ok(()) => Ok(()),
@@ -1192,6 +1239,30 @@ impl Open {
         }
         if let Some(panic) = first {
             resume_unwind(panic);
+        }
+    }
+}
+
+/// Session teardown returned to callers that must drop their own lock before waking `Link::closed`.
+#[must_use = "finish after dropping any caller lock"]
+pub(crate) struct DeferredClose(Option<Box<Open>>);
+
+impl DeferredClose {
+    fn new(open: Open) -> Self {
+        Self(Some(Box::new(open)))
+    }
+
+    pub(crate) fn finish(mut self) {
+        if let Some(open) = self.0.take() {
+            open.drop_contained();
+        }
+    }
+}
+
+impl Drop for DeferredClose {
+    fn drop(&mut self) {
+        if let Some(open) = self.0.take() {
+            open.drop_contained();
         }
     }
 }

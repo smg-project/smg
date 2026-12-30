@@ -29,7 +29,9 @@ use crate::{
     },
     service::{
         proto::{self, busy::Reason, decide_answer::Answer, decision::Outcome, identity::Form},
-        protocol::frame_ranges::{asked_mirror, canary_ring_positions, named_profile},
+        protocol::frame_ranges::{
+            asked_mirror, canary_ring_positions, named_profile, tried_engines,
+        },
     },
     store::{DecodeIssue, Hand, MemoryStore},
     tracking::lease::{Lease, LeaseId, ReleaseReason, Said, Side},
@@ -82,6 +84,7 @@ pub(crate) struct Checked {
     items: Option<Box<Items>>,
     named_profile: Box<[u8]>,
     canary_ring_positions: Box<[u64]>,
+    tried_engines: Box<[u64]>,
 }
 
 #[derive(Debug)]
@@ -129,6 +132,13 @@ impl Checked {
         if request.mirror {
             asked_mirror(phase, decode_of, ticket, later, &named_profile)?;
         }
+        tried_engines(
+            &request.tried_engines,
+            phase,
+            demands.native_realtime,
+            later,
+        )?;
+        let tried_engines = request.tried_engines.into_boxed_slice();
         let rare = (u8::from(text) * TEXT)
             | (u8::from(request.again) * AGAIN)
             | (u8::from(later) * DECODE_LATER)
@@ -154,6 +164,7 @@ impl Checked {
             items,
             named_profile,
             canary_ring_positions,
+            tried_engines,
         }))
     }
 
@@ -336,6 +347,11 @@ impl Checked {
     /// A present 0 is a decision over no candidates.
     pub(crate) const fn subset(&self) -> Option<u32> {
         self.constraints.subset_hint
+    }
+
+    #[inline]
+    pub(crate) fn tried_engines(&self) -> &[u64] {
+        &self.tried_engines
     }
 
     #[inline]

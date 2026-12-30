@@ -1715,3 +1715,87 @@ async fn a_failed_decide_open_still_applies_and_clears_welcome_hashing() {
         "an empty Welcome.hashing must clear obsolete sizes even if Decide fails to open"
     );
 }
+
+#[tokio::test]
+async fn client_decide_rejects_tried_engines_when_welcome_lacks_support() {
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    };
+
+    use crate::service::proto::Demands;
+
+    struct FixedLeader(LeaderInfo);
+    impl UnaryService<LeaderRequest> for FixedLeader {
+        type Response = LeaderInfo;
+        type Future = Ready<Result<tonic::Response<Self::Response>, Status>>;
+
+        fn call(&mut self, _request: Request<LeaderRequest>) -> Self::Future {
+            ready(Ok(tonic::Response::new(self.0.clone())))
+        }
+    }
+
+    let decide_hit = Arc::new(AtomicBool::new(false));
+    let decide_hit_srv = Arc::clone(&decide_hit);
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .expect("a listener");
+    let address = listener.local_addr().expect("its address");
+    let answer = Router::new().fallback(move |request: axum::extract::Request| {
+        let decide_hit = Arc::clone(&decide_hit_srv);
+        async move {
+            match request.uri().path().rsplit('/').next() {
+                Some("Leader") => {
+                    let info = LeaderInfo {
+                        term: 1,
+                        protocol_max: PROTOCOL_VERSION,
+                        ..LeaderInfo::default()
+                    };
+                    Grpc::new(tonic_prost::ProstCodec::<LeaderInfo, LeaderRequest>::default())
+                        .unary(FixedLeader(info), request)
+                        .await
+                        .map(Body::new)
+                }
+                Some("Session") => {
+                    let welcome = Welcome {
+                        supports_tried_engines: false,
+                        ..Welcome::default()
+                    };
+                    Response::builder()
+                        .header("content-type", "application/grpc")
+                        .body(one_frame(1, controller_frame::Frame::Welcome(welcome)))
+                        .expect("a response")
+                }
+                _ => {
+                    decide_hit.store(true, Ordering::SeqCst);
+                    Status::unavailable("decide must not be opened").into_http::<Body>()
+                }
+            }
+        }
+    });
+    let mut serving = JoinSet::new();
+    serving.spawn(
+        Server::builder()
+            .add_routes(Routes::from(answer))
+            .serve_with_incoming(TcpIncoming::from(listener)),
+    );
+    let endpoint = Endpoint::from_shared(format!("http://{address}")).expect("a URI");
+    let mut client = Client::connect_within(endpoint, "gateway-1", ROOM)
+        .await
+        .expect("connected");
+    let mut req = ask(b"rt");
+    req.demands = Some(Demands {
+        native_realtime: true,
+        ..Demands::default()
+    });
+    req.tried_engines = vec![1];
+    let err = client.decide(req).await;
+    assert!(
+        matches!(err, Err(Error::OutOfRange("tried_engines"))),
+        "expected local OutOfRange(\"tried_engines\"), got {err:?}"
+    );
+    assert!(
+        !decide_hit.load(Ordering::SeqCst),
+        "Decide RPC must not open when Welcome.supports_tried_engines is false"
+    );
+}

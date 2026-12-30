@@ -268,6 +268,131 @@ fn a_decode_step_on_a_byte_fallback_vocabulary_allocates_nothing_across_a_byte_r
     );
 }
 
+fn contiguous_byte_fallback_with(extra: &[&str]) -> Arc<dyn Tokenizer> {
+    let mut vocab = Vocab::default();
+    for (id, piece) in ["<unk>", "<s>", "</s>", "\u{2581}the", "\u{2581}dog"]
+        .iter()
+        .enumerate()
+    {
+        vocab.insert((*piece).to_string(), id as u32);
+    }
+    for b in 0..=255u8 {
+        vocab.insert(format!("<0x{b:02X}>"), 5 + u32::from(b));
+    }
+    for (off, piece) in extra.iter().enumerate() {
+        vocab.insert((*piece).to_string(), 261 + off as u32);
+    }
+    let model = BPE::builder()
+        .vocab_and_merges(vocab, Merges::new())
+        .byte_fallback(true)
+        .unk_token("<unk>".into())
+        .build()
+        .expect("contiguous byte-fallback BPE");
+    let mut tokenizer = HfTokenizer::new(model);
+    let chain: Vec<DecoderWrapper> = vec![
+        Replace::new("\u{2581}", " ")
+            .expect("the marker replace")
+            .into(),
+        ByteFallback::new().into(),
+        Fuse::new().into(),
+        Strip::new(' ', 1, 0).into(),
+    ];
+    tokenizer.with_decoder(Some(DecoderSequence::new(chain)));
+    tokenizer
+        .add_special_tokens([
+            AddedToken::from("<s>", true),
+            AddedToken::from("</s>", true),
+        ])
+        .expect("the special tokens");
+    Arc::new(HuggingFaceTokenizer::from_tokenizer(tokenizer))
+}
+
+#[test]
+fn a_contiguous_byte_fallback_valid_run_allocates_nothing_after_stream_creation() {
+    let direct = contiguous_byte_fallback_with(&[]);
+    let window = contiguous_byte_fallback_with(&[""]);
+    let bid = |b: u8| 5 + u32::from(b);
+    let unit: Vec<u32> = "Aé日😀".as_bytes().iter().map(|&b| bid(b)).collect();
+    let ids: Vec<u32> = unit
+        .iter()
+        .copied()
+        .cycle()
+        .take(unit.len() * 256)
+        .collect();
+
+    let (mut seq, ctor_calls) = allocations_during(|| Sequence::new(Arc::clone(&direct)));
+    assert_eq!(ctor_calls, 1, "building the stream allocates only its box");
+    let mut out = String::with_capacity(64);
+    let mut text = String::with_capacity("Aé日😀".len() * 256);
+    for (step, &id) in ids.iter().enumerate() {
+        out.clear();
+        let (_, calls) =
+            allocations_during(|| seq.append_token_into(id, &mut out).expect("run step"));
+        assert_eq!(
+            calls, 0,
+            "contiguous valid byte-run step {step} allocated {calls} times (expected 0)"
+        );
+        text.push_str(&out);
+    }
+    let (tail, finish_calls) = allocations_during(|| seq.finish().expect("run finish"));
+    assert_eq!(finish_calls, 0, "finishing a valid run allocates nothing");
+    text.push_str(&tail);
+    assert_eq!(text, "Aé日😀".repeat(256));
+
+    // Warm thread-local window buffers once, then pin spill allocations against window road.
+    let spill_ids = [3, bid(0xC3), bid(0xA9), bid(0xFF), 4];
+    for tok in [&direct, &window] {
+        let mut warm = Sequence::new(Arc::clone(tok));
+        for &id in &spill_ids {
+            out.clear();
+            let _ = warm.append_token_into(id, &mut out).expect("warm spill");
+        }
+        let _ = warm.finish().expect("warm finish");
+    }
+    let mut sd = Sequence::new(Arc::clone(&direct));
+    let mut sw = Sequence::new(Arc::clone(&window));
+    let mut d_allocs = 0usize;
+    let mut w_allocs = 0usize;
+    let (mut td, mut tw) = (String::with_capacity(64), String::with_capacity(64));
+    for &id in &spill_ids {
+        out.clear();
+        let (_, dc) = allocations_during(|| sd.append_token_into(id, &mut out).expect("d spill"));
+        d_allocs += dc;
+        td.push_str(&out);
+        out.clear();
+        let (_, wc) = allocations_during(|| sw.append_token_into(id, &mut out).expect("w spill"));
+        w_allocs += wc;
+        tw.push_str(&out);
+    }
+    assert_eq!(td, tw);
+    assert_eq!(
+        d_allocs,
+        w_allocs + 1,
+        "first spill allocates Box<BfWindow> plus window road's {w_allocs}"
+    );
+    let (mut steady_d, mut steady_w) = (0usize, 0usize);
+    for rep in 0..2 {
+        let (mut rd, mut rw) = (0usize, 0usize);
+        for &id in &spill_ids {
+            out.clear();
+            let (_, dc) =
+                allocations_during(|| sd.append_token_into(id, &mut out).expect("d spill repeat"));
+            rd += dc;
+            out.clear();
+            let (_, wc) =
+                allocations_during(|| sw.append_token_into(id, &mut out).expect("w spill repeat"));
+            rw += wc;
+        }
+        if rep == 1 {
+            (steady_d, steady_w) = (rd, rw);
+        }
+    }
+    assert_eq!(
+        steady_d, steady_w,
+        "steady spill allocs ({steady_d}) match window road ({steady_w})"
+    );
+}
+
 #[test]
 fn a_seeded_byte_fallback_stream_keeps_bounded_state_for_100k_ids() {
     let tokenizer = byte_fallback();

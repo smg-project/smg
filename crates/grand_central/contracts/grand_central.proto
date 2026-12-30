@@ -646,6 +646,9 @@ message Welcome {
   // when an entry had nothing remaining, repeated another, or named a worker
   // the controller holds no row for.
   uint32 vetoes_restored = 14;
+  // Whether this controller enforces `DecideRequest.tried_engines` on native
+  // Realtime single-worker requests. Absent (`false`) on older controllers.
+  bool supports_tried_engines = 15;
 }
 
 // What the transport verified, or what the caller stated on a listener that
@@ -980,6 +983,14 @@ message DecideRequest {
   // `RequestFacts.ring_positions`. Ignored by a controller older than the
   // field.
   repeated fixed64 canary_ring_positions = 14 [packed = true];
+  // Representative worker IDs of whole engines (every DP rank sharing `engine`)
+  // excluded for this attempt, carried separately from exact-rank `facts.tried`
+  // so multi-rank listeners take one `fixed64` instead of one per rank. At most
+  // 4,096 entries; the 64 KiB DecideRequest frame limit still governs total
+  // encoded size. Valid only on SINGLE-phase requests with
+  // `demands.native_realtime` set and without `decode_later`, `decode_of`, or
+  // `encode`. Sent only when `Welcome.supports_tried_engines` is true.
+  repeated fixed64 tried_engines = 15 [packed = true];
   // Choose a worker for this request's copy, from its binding's `shadow`,
   // under the copies' own pins, turns and sent-prefix record, with no
   // admission or rate limit. Valid on a single-phase frame that states no
@@ -1049,6 +1060,10 @@ message Demands {
   // encoder that takes prepared input).
   bool media_hints = 12;
   bool media_detail = 13;
+  // Native gRPC realtime set-up requires a gRPC worker advertising valid
+  // `realtime_native_capabilities` for the current protocol version and rank.
+  // Older controllers skip this field; the caller checks every returned target.
+  bool native_realtime = 14;
 }
 
 // The encode items of a request and what it asks for them.
