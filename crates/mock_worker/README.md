@@ -418,9 +418,31 @@ surviving rank still declares `--zmq-count` in its `HELLO`, so a frontend that
 takes the count from `HELLO` still waits for the failed rank, and so does a
 frontend given `--zmq-count` itself (the gateway's `dp_size`); only one told to
 expect the survivors' count is served.
+A realistic ZMQ rank executes the `reset_prefix_cache` utility call
+(`[reset_running_requests, reset_connector]`, up to two optional positional
+arguments read by Python truthiness of the decoded msgpack value, defaulting to
+`false`; more than two arguments fail the call, and other utility methods fail
+as unknown) synchronously on its engine between passes (including while paused)
+without blocking the rank's read loop: when `reset_running_requests` is false
+and any block is in use, it answers `false` without changing the cache, running
+requests, snapshot, or KV events; otherwise it preempts running requests LIFO
+when `reset_running_requests` is true, clears the local prefix cache and cache
+mirror (leaving waiting requests queued, `--global-l3-blocks` intact, and any
+pending `POST /admin/reset` untouched), hands `AllBlocksCleared` to the
+KV-event publisher at once (matching vLLM with the gateway's flush hook, where
+plain vLLM queues `AllBlocksCleared` until its next step), and answers `true`.
+In-flight utility replies flush before a graceful exit (the writer waits until
+every output sender closes), and no utility reply follows `ENGINE_CORE_DEAD` on
+`engine-dead` (the writer stops reading outputs at the dead frame).
 Known limits: prefill ranks do not read `fail`,
-and structured `RequestError` causes (`validation_error`, `engine_paused`) are
-not emitted. A rank waits for the frontend to
+structured `RequestError` causes (`validation_error`, `engine_paused`) are
+not emitted, canned ZMQ ranks have no prefix cache and always answer `true` to
+valid `reset_prefix_cache` calls, utility calls arriving during graceful drain
+are still answered rather than rejected with `"Server shutting down"` (matching
+vLLM's `_reject_utility_in_shutdown` is deferred), `reset_connector` is
+accepted as a no-op with no external KV connector or deferred-free refusal
+modeled, and a forced reset with a `mamba` group omits the free-time decode
+store before `AllBlocksCleared` as `POST /admin/reset` does. A rank waits for the frontend to
 bind its handshake endpoint in three rounds of 30 s, each round it misses
 logged (a gateway binds the handshake of a worker it was started with at that
 worker's first health probe, up to one check interval after its own start),

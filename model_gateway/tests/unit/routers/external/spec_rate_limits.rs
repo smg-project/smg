@@ -1,15 +1,18 @@
 //! A policy spec's rate limits on models that a provider's router serves.
 
-use std::{convert::Infallible, io::Write as _};
+use std::{convert::Infallible, io::Write as _, panic::AssertUnwindSafe};
 
 use axum::{
     body::Bytes,
     http::header::{CONTENT_LENGTH, CONTENT_TYPE, RETRY_AFTER},
     Json,
 };
-use futures_util::{future::BoxFuture, stream, StreamExt};
+use futures_util::{future::BoxFuture, stream, FutureExt, StreamExt};
 use openai_protocol::model_card::ModelCard;
-use smg_external_router::BuildFuture;
+use smg_external_router::{
+    usage::{CallUsage, UsageSink},
+    BuildFuture,
+};
 use smg_grand_central::document::PolicySpec;
 use smg_worker::{test_support::no_health_check, worker::WorkerStatus};
 
@@ -75,14 +78,25 @@ impl ExternalRouter for Scripted {
         }
     }
 
+    /// States one call where the prompt asks for it, and answers whether it could.
     async fn route_responses(
         &self,
         _: Option<&HeaderMap>,
-        _: &TenantRequestMeta,
-        _: ResponsesRequest,
+        caller: &TenantRequestMeta,
+        body: ResponsesRequest,
         _: &str,
     ) -> Response {
-        whole()
+        let prompt = body.extract_text_for_routing();
+        let sink = caller.extension::<UsageSink>();
+        if let Some(sink) = sink.filter(|_| prompt.contains("stated")) {
+            (sink.0)(CallUsage {
+                input: 100,
+                output: 300,
+                cached: 0,
+            });
+        }
+        assert!(!prompt.contains("panicking"), "the router panics");
+        Json(json!({ "counted": sink.is_some() })).into_response()
     }
 
     async fn route_messages(
@@ -179,6 +193,14 @@ impl Served {
 
     fn scripted(config: RouterConfig) -> BoxFuture<'static, Self> {
         Box::pin(Self::by(scripted(), config, "https://provider.example"))
+    }
+
+    async fn responses(&self, tenant: &str, input: &str, stream: bool) -> Response {
+        let body = json!({ "model": MODEL, "input": input, "stream": stream });
+        let body = serde_json::from_value(body).expect("a responses request");
+        self.router
+            .route_responses(None, &caller(tenant), body, MODEL)
+            .await
     }
 
     async fn chat(&self, tenant: &str, prompt: &str, more: Value) -> Response {
@@ -509,4 +531,107 @@ async fn a_provider_request_that_no_rate_limit_takes_is_not_charged() {
             assert_eq!(response.status(), StatusCode::OK, "{why}");
         }
     }
+}
+
+async fn text_of(response: Response) -> String {
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX).await;
+    String::from_utf8(body.expect("a whole body").to_vec()).expect("UTF-8")
+}
+
+#[tokio::test]
+async fn a_provider_reads_usage_only_where_a_limit_counts_tokens() {
+    let requests = json!({ "requests_per_minute": 9 });
+    let tokens = json!({ "tokens_per_minute": 900 });
+    for (why, config, counted) in [
+        (
+            "a limit of tokens",
+            under(limited("*", tokens.clone())),
+            true,
+        ),
+        ("a limit of requests", under(limited("*", requests)), false),
+        (
+            "another model's binding",
+            under(limited("local", tokens)),
+            false,
+        ),
+        ("Grand Central off", RouterConfig::default(), false),
+    ] {
+        let served = Served::scripted(config).await;
+        let answer = served.responses("alice", "hi", false).await;
+        let text = text_of(answer).await;
+        assert_eq!(text, json!({ "counted": counted }).to_string(), "{why}");
+    }
+}
+
+/// The prompt is charged about 1,300 tokens, and the call that is stated used 400. The refusal lies
+/// 300 tokens over the budget: 8 seconds of refill.
+#[tokio::test]
+async fn a_panic_behind_the_charge_gives_nothing_back() {
+    let limit = json!({ "tokens_per_minute": 2200 });
+    let served = Served::scripted(under(limited("*", limit))).await;
+    for (prompt, passes) in [("panicking", 1), ("stated panicking", 3), ("stated", 3)] {
+        let long = format!("{prompt} {}", "word ".repeat(1000));
+        for nth in 1..=passes {
+            let asked = AssertUnwindSafe(served.responses(prompt, &long, false));
+            let answer = asked.catch_unwind().await;
+            assert_eq!(
+                answer.is_err(),
+                prompt.contains("panicking"),
+                "{prompt} {nth}"
+            );
+            if let Ok(answer) = answer {
+                assert_eq!(answer.status(), StatusCode::OK, "{prompt} {nth}");
+            }
+        }
+        let over = served.responses(prompt, &long, false).await;
+        assert_refused(&over, prompt);
+    }
+}
+
+#[cfg(feature = "provider-openai")]
+#[tokio::test]
+async fn a_responses_answer_corrects_its_charge() {
+    use axum::routing::post;
+
+    let answer = post(|Json(body): Json<Value>| async move {
+        let output = if body["input"] == "hi" { 2000 } else { 5 };
+        let usage = json!({ "input_tokens": 10, "output_tokens": output, "total_tokens": 0 });
+        let answer = json!({ "id": "resp_1", "object": "response", "output": [], "usage": usage });
+        if body["stream"] != true {
+            return Json(answer).into_response();
+        }
+        let end = json!({ "type": "response.completed", "response": answer });
+        let end = format!("event: response.completed\ndata: {end}\n\n");
+        ([(CONTENT_TYPE, "text/event-stream")], end).into_response()
+    });
+    let app = axum::Router::new().route("/v1/responses", answer);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await;
+    let listener = listener.expect("a listener");
+    let url = format!("http://{}", listener.local_addr().expect("its address"));
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test-only stub upstream aborted at test end"
+    )]
+    let upstream = tokio::spawn(async move { axum::serve(listener, app).await });
+
+    let limit = json!({ "tokens_per_minute": 1000 });
+    let openai = spec_for_provider(Some(&ProviderType::OpenAI)).expect("the OpenAI spec");
+    let served = Box::pin(Served::by(openai, under(limited("*", limit)), &url)).await;
+    let long = "word ".repeat(600);
+    for stream in [false, true] {
+        let tenant = format!("long answer {stream}");
+        let text = text_of(served.responses(&tenant, "hi", stream).await).await;
+        assert!(text.contains(r#""output_tokens":2000"#), "{text}");
+        let next = served.responses(&tenant, "hi", stream).await;
+        assert_refused(&next, "the answer's tokens are over the budget");
+
+        // The prompt is charged about 800 tokens and used 15.
+        let tenant = format!("long prompt {stream}");
+        for nth in 1..=3 {
+            let answer = served.responses(&tenant, &long, stream).await;
+            assert_eq!(answer.status(), StatusCode::OK, "{tenant} {nth}");
+            drop(text_of(answer).await);
+        }
+    }
+    upstream.abort();
 }

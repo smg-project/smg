@@ -92,6 +92,19 @@ impl WordScan {
             between(low, b'\t', b'\r') | between(low, b' ', b' ')
         }
     }
+
+    #[inline(always)]
+    fn has_ascii<const SCAN: u8>(byte: u8) -> bool {
+        if SCAN == Self::LETTERS {
+            byte.is_ascii_alphabetic()
+        } else if SCAN == Self::LOWER {
+            byte.is_ascii_lowercase()
+        } else if SCAN == Self::UPPER {
+            byte.is_ascii_uppercase()
+        } else {
+            byte == b' ' || (b'\t'..=b'\r').contains(&byte)
+        }
+    }
 }
 
 const fn ascii_range(from: u8, to: u8) -> u128 {
@@ -362,6 +375,71 @@ impl Roles {
         self.words_end::<SCAN>(text, pos, bit, stop)
     }
 
+    /// With `ASCII`, `text` must be all ASCII and the word scan reads no `stop`: the caller has
+    /// read that no stop class holds an ASCII member of the set, as for `run_end_as_in`.
+    #[inline(always)]
+    pub(super) fn run_end_as_in_by<const SCAN: u8, const ASCII: bool>(
+        &self,
+        text: &str,
+        mut pos: usize,
+        bit: Bits,
+        stop: Bits,
+    ) -> usize {
+        if ASCII {
+            const {
+                assert!(
+                    SCAN >= WordScan::LETTERS && SCAN <= WordScan::SPACES,
+                    "one of the four word scans; a role with no scan runs through the byte loop"
+                );
+            };
+            debug_assert_eq!(bit.count_ones(), 1, "one role's bit");
+            if self.scans[bit.trailing_zeros() as usize % Bits::BITS as usize] != SCAN {
+                return self.run_end_in_by::<true>(text, pos, bit, stop);
+            }
+            debug_assert_eq!(
+                self.ascii_members(stop) & self.ascii_members(bit),
+                0,
+                "stop class holds an ASCII member of the word scan"
+            );
+            let bytes = text.as_bytes();
+            if SCAN != WordScan::LETTERS {
+                match bytes.get(pos) {
+                    Some(&lead) if WordScan::has_ascii::<SCAN>(lead) => pos += 1,
+                    _ => return pos,
+                }
+            }
+            let Some(word) = bytes.get(pos..).and_then(<[u8]>::first_chunk::<8>) else {
+                return Self::run_end_ascii_in_rest::<SCAN>(bytes, pos);
+            };
+            let outside = WordScan::outside_ascii::<SCAN>(u64::from_le_bytes(*word));
+            if outside != 0 {
+                return pos + (outside.trailing_zeros() / 8) as usize;
+            }
+            return Self::run_end_ascii_in_rest::<SCAN>(bytes, pos + 8);
+        }
+        self.run_end_as_in::<SCAN>(text, pos, bit, stop)
+    }
+
+    // Separate from `run_end_ascii_rest`: sharing perturbs the single-stage uncased layout.
+    #[cold]
+    #[inline(never)]
+    fn run_end_ascii_in_rest<const SCAN: u8>(bytes: &[u8], mut pos: usize) -> usize {
+        while let Some(word) = bytes.get(pos..).and_then(<[u8]>::first_chunk::<8>) {
+            let outside = WordScan::outside_ascii::<SCAN>(u64::from_le_bytes(*word));
+            if outside != 0 {
+                return pos + (outside.trailing_zeros() / 8) as usize;
+            }
+            pos += 8;
+        }
+        while let Some(&byte) = bytes.get(pos) {
+            if !WordScan::has_ascii::<SCAN>(byte) {
+                break;
+            }
+            pos += 1;
+        }
+        pos
+    }
+
     #[inline(always)]
     fn words_end<const SCAN: u8>(
         &self,
@@ -523,8 +601,22 @@ impl Roles {
     /// The stop test comes first: with the role's bit tested first the compiler emits one
     /// instruction more per character.
     #[inline(always)]
-    pub(super) fn run_end_in(&self, text: &str, mut pos: usize, bit: Bits, stop: Bits) -> usize {
-        while let Some((bits, len)) = self.at(text, pos).filter(|(bits, _)| bits & stop == 0) {
+    pub(super) fn run_end_in(&self, text: &str, pos: usize, bit: Bits, stop: Bits) -> usize {
+        self.run_end_in_by::<false>(text, pos, bit, stop)
+    }
+
+    #[inline(always)]
+    pub(super) fn run_end_in_by<const ASCII: bool>(
+        &self,
+        text: &str,
+        mut pos: usize,
+        bit: Bits,
+        stop: Bits,
+    ) -> usize {
+        while let Some((bits, len)) = self
+            .at_by::<ASCII>(text, pos)
+            .filter(|(bits, _)| bits & stop == 0)
+        {
             if bits & bit == 0 {
                 break;
             }
@@ -852,5 +944,15 @@ mod tests {
             reached.iter().all(|&times| times >= 100),
             "a run at once, one inside a word, one over two words, a tail after a word: {reached:?}"
         );
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "stop class holds an ASCII member of the word scan")]
+    fn run_end_as_in_by_ascii_rejects_stop_overlapping_word_scan() {
+        let pattern = Pattern::parse(r"\p{L}|[a-f]").expect("parses");
+        let classes: Vec<&Class> = pattern.classes().iter().collect();
+        let roles = Roles::build(&classes);
+        roles.run_end_as_in_by::<{ WordScan::LETTERS }, true>("abcdef", 0, 1, 2);
     }
 }

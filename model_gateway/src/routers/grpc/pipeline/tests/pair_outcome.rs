@@ -15,7 +15,9 @@ use vllm_proto::vllm_engine_server::{VllmEngine, VllmEngineServer};
 
 use super::{outcome::complete, *};
 use crate::routers::{
-    common::placement::tests::{hearing_later_pair_sides_on, hearing_pair_sides_on, Heard},
+    common::placement::tests::{
+        engine_registry, hearing_later_pair_sides_on, hearing_pair_sides_on, placing, Heard,
+    },
     grpc::{
         backend_client::get_backend_client,
         common::stages::request_execution::tests::bears_untold_end,
@@ -243,7 +245,7 @@ async fn hearing_within(
     Heard,
     Vec<Arc<dyn Worker>>,
 ) {
-    let policies = Arc::new(PolicyRegistry::new(PolicyConfig::RoundRobin));
+    let policies = Arc::new(engine_registry());
     let heard = hearing_pair_sides_on(&policies);
     let (pipeline, components, workers) =
         placed_by(shape, policies, prefill, vec![decode], request_timeout).await;
@@ -714,7 +716,7 @@ async fn a_moved_decodes_end_is_told_on_the_decode_the_request_went_to() {
         ..Default::default()
     };
     let decodes = [GatedScheduler::default(), GatedScheduler::default()];
-    let policies = Arc::new(PolicyRegistry::new(PolicyConfig::RoundRobin));
+    let policies = Arc::new(engine_registry());
     let heard = hearing_later_pair_sides_on(&policies);
     let (pipeline, components, workers) = placed_by(
         Shape::Sequential,
@@ -969,8 +971,8 @@ async fn a_prefill_that_falls_silent_is_told_its_timeout_through_its_load() {
     );
 }
 
-async fn classic_pair(shape: Shape, body: serde_json::Value) {
-    let policies = Arc::new(PolicyRegistry::new(PolicyConfig::RoundRobin));
+async fn stock_pair(shape: Shape, body: serde_json::Value) {
+    let policies = Arc::new(placing("round_robin"));
     let decodes = vec![GatedScheduler::default()];
     let (pipeline, components, workers) = placed_by(
         shape,
@@ -994,8 +996,8 @@ async fn classic_pair(shape: Shape, body: serde_json::Value) {
 }
 
 #[tokio::test]
-async fn a_classic_pair_sent_at_once_is_read_whole() {
-    classic_pair(
+async fn a_stock_pair_sent_at_once_is_read_whole() {
+    stock_pair(
         Shape::Parallel,
         serde_json::json!({"prompt": "Hello world"}),
     )
@@ -1003,14 +1005,14 @@ async fn a_classic_pair_sent_at_once_is_read_whole() {
 }
 
 #[tokio::test]
-async fn a_classic_pair_sent_at_once_is_streamed() {
+async fn a_stock_pair_sent_at_once_is_streamed() {
     let body = serde_json::json!({"prompt": "Hello world", "stream": true});
-    classic_pair(Shape::Parallel, body).await;
+    stock_pair(Shape::Parallel, body).await;
 }
 
 #[tokio::test]
-async fn a_classic_pair_sent_one_behind_the_other_is_read_whole() {
-    classic_pair(
+async fn a_stock_pair_sent_one_behind_the_other_is_read_whole() {
+    stock_pair(
         Shape::Sequential,
         serde_json::json!({"prompt": "Hello world"}),
     )
@@ -1018,19 +1020,19 @@ async fn a_classic_pair_sent_one_behind_the_other_is_read_whole() {
 }
 
 #[tokio::test]
-async fn a_classic_pair_sent_one_behind_the_other_is_streamed() {
+async fn a_stock_pair_sent_one_behind_the_other_is_streamed() {
     let body = serde_json::json!({"prompt": "Hello world", "stream": true});
-    classic_pair(Shape::Sequential, body).await;
+    stock_pair(Shape::Sequential, body).await;
 }
 
 #[tokio::test]
-async fn a_classic_fan_out_of_three_is_read_whole() {
+async fn a_stock_fan_out_of_three_is_read_whole() {
     let body = serde_json::json!({"prompt": "Hello world", "n": 3});
-    classic_pair(Shape::Parallel, body).await;
+    stock_pair(Shape::Parallel, body).await;
 }
 
 #[tokio::test]
-async fn a_classic_batch_of_two_pairs_is_read_whole() {
+async fn a_stock_batch_of_two_pairs_is_read_whole() {
     let body = serde_json::json!({"prompt": ["Hello world", "Hello again"]});
-    classic_pair(Shape::Parallel, body).await;
+    stock_pair(Shape::Parallel, body).await;
 }

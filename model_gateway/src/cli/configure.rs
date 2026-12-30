@@ -289,12 +289,15 @@ impl CliArgs {
             .integrations
             .mesh_peer_urls
             .iter()
+            .filter(|url| !crate::config::is_mesh_peer_name(url))
             .map(|url| {
                 url.parse::<std::net::SocketAddr>()
-                    .map_err(|e| ConfigError::InvalidValue {
+                    .ok()
+                    .filter(|peer| peer.port() != 0)
+                    .ok_or_else(|| ConfigError::InvalidValue {
                         field: "mesh_peer_urls".to_string(),
                         value: url.clone(),
-                        reason: format!("invalid socket address: {e}"),
+                        reason: "expected ip:port or host:port".to_string(),
                     })
             })
             .collect::<ConfigResult<Vec<_>>>()?;
@@ -1379,6 +1382,8 @@ impl CliArgs {
         };
 
         let mesh_server_config = self.build_mesh_server_config()?;
+        let mut mesh_peer_names = self.integrations.mesh_peer_urls.clone();
+        mesh_peer_names.retain(|peer| crate::config::is_mesh_peer_name(peer));
 
         Ok(ServerConfig {
             router_config,
@@ -1392,6 +1397,7 @@ impl CliArgs {
             shutdown_settle_secs: self.serving.shutdown_settle_secs,
             control_plane_auth,
             mesh_server_config,
+            mesh_peer_names,
             webrtc_bind_addr: self.integrations.webrtc_bind_addr,
             webrtc_stun_server: self.integrations.webrtc_stun_server.clone(),
             secret_sources: self.integrations.secret_sources,

@@ -2091,6 +2091,10 @@ dependencies = [
  "metrics",
  "metrics-exporter-prometheus",
  "openai-protocol",
+ "opentelemetry 0.32.0",
+ "opentelemetry-otlp",
+ "opentelemetry-proto 0.32.0",
+ "opentelemetry_sdk 0.32.1",
  "parking_lot 0.13.0",
  "portpicker",
  "prost",
@@ -5012,6 +5016,7 @@ dependencies = [
  "portable-atomic",
  "rand 0.9.5",
  "thiserror 2.0.21",
+ "tokio",
 ]
 
 [[package]]

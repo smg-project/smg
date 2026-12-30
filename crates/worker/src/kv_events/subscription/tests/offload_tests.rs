@@ -1,11 +1,18 @@
-use std::sync::mpsc;
+use std::{collections::HashMap, sync::mpsc};
+
+use futures::{stream, StreamExt as _};
+use tonic::{
+    codec::{BufferSettings, EncodeBody},
+    codegen::http::StatusCode,
+    Streaming,
+};
+use tonic_prost::{ProstDecoder, ProstEncoder};
 
 use super::*;
 
 const RUNS: Duration = Duration::from_secs(10);
 const STAYS: Duration = Duration::from_millis(100);
-/// The sequence number of a batch admitted in place among calls that are not: its probe waits
-/// [`STAYS`].
+/// The sequence number of the batch that [`round_calls`] expects to be admitted in place.
 const IN_PLACE: u64 = 2;
 
 /// A sink's calls in order, each with whether a task ran meanwhile.
@@ -16,6 +23,8 @@ struct ProbingSink {
     wait: Duration,
     /// Without it `resync` returns at once and is noted as `false`, so only `admit` is probed.
     probes_resync: bool,
+    /// The sequence number of a batch whose probe waits [`STAYS`] instead of `wait`.
+    in_place: Option<u64>,
     calls: Mutex<Calls>,
 }
 
@@ -37,7 +46,7 @@ impl KvEventSink for ProbingSink {
     type Id = u8;
 
     fn admit(&self, _: u8, _: u16, facts: BatchFacts, _: &KvEventBatch) -> BatchOutcome {
-        let in_place = facts.sequence == IN_PLACE;
+        let in_place = self.in_place == Some(facts.sequence);
         self.probe("admit", if in_place { STAYS } else { self.wait });
         BatchOutcome::Applied
     }
@@ -75,6 +84,7 @@ async fn calls_of(batch: KvEventBatch, wait: Duration, probes_resync: bool) -> C
     let sink = Arc::new(ProbingSink {
         wait,
         probes_resync,
+        in_place: None,
         calls: Mutex::default(),
     });
     let mut open = open_before(&batch);
@@ -86,7 +96,7 @@ async fn calls_of(batch: KvEventBatch, wait: Duration, probes_resync: bool) -> C
     )]
     let drain = tokio::spawn(async move {
         Rounds::process_stream(
-            TrackedStream::new(futures::stream::iter([Ok(batch)]), true, Instant::now()),
+            TrackedStream::new(stream::iter([Ok(batch)]), true, Instant::now()),
             None,
             URL,
             drained.as_ref(),
@@ -201,14 +211,14 @@ async fn a_runtime_of_one_thread_clears_in_place() {
     );
 }
 
-/// The sink's calls in one round of a subscription that the engine answers with `script`.
-async fn round_calls(script: Script, wait: Duration) -> Calls {
+/// The sink's calls in one round of a subscription to `worker`.
+async fn round_calls(worker: Arc<dyn Worker>, wait: Duration) -> Calls {
     let sink = Arc::new(ProbingSink {
         wait,
         probes_resync: true,
+        in_place: Some(IN_PLACE),
         calls: Mutex::default(),
     });
-    let (worker, _engine) = connected(script);
     let told = Arc::clone(&sink);
     // The round is a task of the worker thread, as in a host.
     #[expect(
@@ -226,56 +236,134 @@ async fn round_calls(script: Script, wait: Duration) -> Calls {
     calls
 }
 
-/// Two of a snapshot's three chunks. A call that hands the thread's tasks on leaves them with the
-/// other thread until the round is polled again, so load records use up the poll's budget between
-/// the chunks: the second is admitted by the thread that holds the tasks, as its probe shows.
-fn open_snapshot() -> Vec<Result<KvEventBatch, Status>> {
-    let record = KvEventBatch {
-        load: Some(EngineLoad {
-            load_only: true,
-            ..Default::default()
-        }),
-        ..Default::default()
-    };
-    let second = KvEventBatch {
-        sequence_number: IN_PLACE,
-        ..chunk_batch(1, 3, &[(2, 16)])
-    };
-    let mut batches = vec![record; 130];
-    batches.insert(0, chunk_batch(0, 3, &[(1, 16)]));
-    batches.push(second);
-    batches.into_iter().map(Ok).collect()
+/// An engine that streams the first of a snapshot's three chunks, is pending once, and streams the
+/// batches it holds. A call that hands the thread's tasks on leaves them with the other thread until
+/// the round is polled again. The pause brings that about, as the second chunk's probe shows.
+struct PausingEngine(Vec<KvEventBatch>);
+
+impl PausingEngine {
+    /// A worker whose engine streams the snapshot's second chunk after the pause, then `rest`.
+    fn worker(rest: Option<KvEventBatch>) -> Arc<dyn Worker> {
+        let second = KvEventBatch {
+            sequence_number: IN_PLACE,
+            ..chunk_batch(1, 3, &[(2, 16)])
+        };
+        let batches = std::iter::once(second).chain(rest).collect();
+        Arc::new(
+            BasicWorkerBuilder::new(URL)
+                .worker_type(WorkerType::Regular)
+                .connection_mode(ConnectionMode::Grpc)
+                .health_config(no_health_check())
+                .engine_connection(Self(batches))
+                .build(),
+        )
+    }
+}
+
+fn unscripted<T>() -> Result<T, Status> {
+    Err(Status::unimplemented("unscripted"))
+}
+
+#[async_trait::async_trait]
+impl EngineConnection for PausingEngine {
+    fn carries_admin_calls(&self) -> bool {
+        false
+    }
+
+    fn is_alive(&self) -> bool {
+        true
+    }
+
+    async fn health_answer(&self) -> Result<HealthAnswer, Status> {
+        unscripted()
+    }
+
+    async fn get_loads(&self) -> Result<WorkerLoadResponse, Status> {
+        unscripted()
+    }
+
+    async fn flush_cache(&self, _: f32) -> Result<AdminAnswer, Status> {
+        unscripted()
+    }
+
+    async fn start_profile(&self, _: &ProfileOptions) -> Result<AdminAnswer, Status> {
+        unscripted()
+    }
+
+    async fn stop_profile(&self) -> Result<AdminAnswer, Status> {
+        unscripted()
+    }
+
+    async fn model_labels(&self) -> Result<HashMap<String, String>, Status> {
+        unscripted()
+    }
+
+    async fn server_labels(&self) -> Result<HashMap<String, String>, Status> {
+        unscripted()
+    }
+
+    async fn subscribe_kv_events(&self, _: u64) -> Result<Streaming<KvEventBatch>, Status> {
+        let mut paused = false;
+        let pause = stream::poll_fn(move |cx| {
+            if std::mem::replace(&mut paused, true) {
+                return Poll::Ready(None);
+            }
+            cx.waker().wake_by_ref();
+            Poll::Pending
+        });
+        let batches = stream::iter([Ok(chunk_batch(0, 3, &[(1, 16)]))])
+            .chain(pause)
+            .chain(stream::iter(self.0.clone()).map(Ok));
+        // At a yield threshold of 0 no batch is held back, so the pause reaches the round.
+        let encoder = ProstEncoder::new(BufferSettings::new(1024, 0));
+        let body = EncodeBody::new_server(encoder, batches, None, Default::default(), None);
+        Ok(Streaming::new_response(
+            ProstDecoder::default(),
+            body,
+            StatusCode::OK,
+            None,
+            None,
+        ))
+    }
+
+    async fn subscribe_load_records(&self) -> Result<LoadRecordStream, Status> {
+        unscripted()
+    }
 }
 
 /// Rounds that end with a resync of the sink, each with the sink's calls.
-fn resynced_rounds() -> [(&'static str, Script, Calls); 4] {
+fn resynced_rounds() -> [(&'static str, Arc<dyn Worker>, Calls); 4] {
     let abandoned = vec![
         ("snapshot", true),
         ("admit", true),
         ("admit", false),
         ("snapshot_abandoned", true),
     ];
-    let mut broken_off = open_snapshot();
-    broken_off.push(Ok(stored_batch(&[(3, 16)])));
     [
         (
             "an expired cursor",
-            Script::Refuse(Status::out_of_range("the replay cursor expired")),
+            connected(Script::Refuse(Status::out_of_range(
+                "the replay cursor expired",
+            )))
+            .0,
             vec![("out_of_range", true)],
         ),
         (
             "a subscriber that fell behind",
-            Script::Stream(vec![Err(Status::data_loss("the subscriber fell behind"))]),
+            connected(Script::Stream(vec![Err(Status::data_loss(
+                "the subscriber fell behind",
+            ))]))
+            .0,
             vec![("data_loss", true)],
         ),
         (
             "a stream that ends inside a snapshot",
-            Script::Stream(open_snapshot()),
+            PausingEngine::worker(None),
             abandoned.clone(),
         ),
         (
             "a live batch inside a snapshot",
-            Script::Stream(broken_off),
+            PausingEngine::worker(Some(stored_batch(&[(3, 16)]))),
             abandoned,
         ),
     ]
@@ -283,15 +371,15 @@ fn resynced_rounds() -> [(&'static str, Script, Calls); 4] {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn a_task_runs_while_the_resync_that_ends_a_round_holds_the_sink() {
-    for (label, script, expected) in resynced_rounds() {
-        assert_eq!(round_calls(script, RUNS).await, expected, "{label}");
+    for (label, worker, expected) in resynced_rounds() {
+        assert_eq!(round_calls(worker, RUNS).await, expected, "{label}");
     }
 }
 
 #[tokio::test]
 async fn a_runtime_of_one_thread_resyncs_in_place() {
-    for (label, script, expected) in resynced_rounds() {
+    for (label, worker, expected) in resynced_rounds() {
         let in_place: Vec<_> = expected.iter().map(|&(call, _)| (call, false)).collect();
-        assert_eq!(round_calls(script, STAYS).await, in_place, "{label}");
+        assert_eq!(round_calls(worker, STAYS).await, in_place, "{label}");
     }
 }

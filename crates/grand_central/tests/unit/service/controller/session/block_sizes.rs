@@ -3,9 +3,9 @@
 use super::{counts::reading, *};
 use crate::worker_host::{tests::block_size_of_record, KvTables};
 
-/// Leading bed in its first grace period, where frames state gateway count 0.
+/// Leading bed in its first grace period, where frames state gateway count 0 and no pass tells it.
 async fn leading() -> (Bed, Arc<KvTables>) {
-    let mut bed = bed(PATIENT).await;
+    let mut bed = bed_with(PATIENT, Some((LONG_GRACE, PRESENT_MAX)), None).await;
     bed.leads(1);
     let tables = bed.shared.objects.kv_tables();
     (bed, tables.expect("the bed's objects keep KV tables"))
@@ -21,7 +21,7 @@ fn listed(models: &[(&str, u32)]) -> Vec<proto::ModelHashing> {
     models.iter().map(entry).collect()
 }
 
-fn sizes_told(seq: u64, models: &[(&str, u32)]) -> proto::ControllerFrame {
+pub(super) fn sizes_told(seq: u64, models: &[(&str, u32)]) -> proto::ControllerFrame {
     let models = listed(models);
     let push = controller_frame::Frame::Hashing(proto::HashingPush { models });
     proto::ControllerFrame {
@@ -193,7 +193,7 @@ async fn a_welcome_and_a_push_bound_hashing_within_the_session_frame_limit() {
 async fn a_complete_list_near_the_frame_limit_is_not_cut() {
     const LIMIT: usize = 4 * 1024 * 1024;
     let logs = CapturedLogs::start();
-    let (bed, tables) = leading().await;
+    let (mut bed, tables) = leading().await;
     let mut session = open(bed.addr).await;
     welcomed_reading(&mut session, GATEWAY).await;
 
@@ -208,9 +208,11 @@ async fn a_complete_list_near_the_frame_limit_is_not_cut() {
         panic!("a size that moved is told: {push:?}");
     };
     assert_eq!(pushed.models.len(), total);
+    assert!(pushed.models.iter().all(|model| model.block_size == 256));
     assert_eq!(push.encoded_len(), 4_194_261);
     assert!(push.encoded_len() <= LIMIT);
     assert_eq!(logs.text().matches("left_out=").count(), 0);
+    bed.shared.gateways.sweep(Instant::now());
 
     // Swap the last 239-byte entry for a 190-byte one so the Welcome frame sits between
     // 4 MiB - 64 and 4 MiB.
@@ -227,6 +229,11 @@ async fn a_complete_list_near_the_frame_limit_is_not_cut() {
     let size = welcome.encoded_len();
     assert!(size <= LIMIT && size > LIMIT - 64, "{size}");
     assert_eq!(logs.text().matches("left_out=").count(), 0);
+
+    // The pass with nothing moved told the first session nothing: this is its next frame.
+    assert!(bed.elector.release().expect("the release"));
+    bed.step("", 1);
+    assert_eq!(session.frame().await, not_leader(3, 1, ""));
 }
 
 #[test]

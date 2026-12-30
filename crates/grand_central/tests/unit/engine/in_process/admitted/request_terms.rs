@@ -1260,6 +1260,95 @@ async fn report_only_request_rule_reopen_hysteresis_holds_sized_queue_until_reop
     }
 }
 
+#[test]
+fn two_sized_tickets_get_one_turn_for_one_usable_worker_beside_a_refused_one() {
+    use crate::{
+        engine::Ticket,
+        tracking::{
+            lease::{Outcome, TransportClass},
+            Placement,
+        },
+    };
+
+    let ok = Outcome::reported(200, TransportClass::Ok);
+    // At 80 % after it was full, a worker stays refused under the first mark alone.
+    let marks = [
+        (50, [false, false], [true, false]),
+        (100, [true, false], [true, true]),
+    ];
+    let cases = ["first-fit", "best-fit"].map(|order| marks.map(|mark| (order, mark)));
+    for (order, (reopen_at, one_slot, two_slots)) in cases.into_iter().flatten() {
+        let limits = json!([
+            { "limit": 1, "metrics": [{ "name": "sent.requests" }] },
+            {
+                "limit": 100,
+                "reopen_at_percent": reopen_at,
+                "metrics": [
+                    { "name": "load.running", "multiplier": 10 },
+                    { "name": "request.prompt_tokens" }
+                ]
+            }
+        ]);
+        let doc = delayed_cap_spec(
+            json!({
+                "load_limits": { "single": limits },
+                "scheduler": {
+                    "retry_after_s": { "min": 1, "max": 2 },
+                    "queues": [{ "priority": -1, "size": 16, "timeout_ms": 600_000, "order": order }]
+                }
+            }),
+            json!({}),
+        );
+        let engine = hosted_with(&doc, &StageRegistry::builtin().holding_requests());
+        let list = pool(2);
+        let members = PublishedList::new(Arc::clone(&list));
+        let place = |ticket: Option<Ticket>| {
+            engine
+                .place(&PlaceRequest {
+                    ticket,
+                    ..sized_req(&members, &[1_u32; 10], 0, -100)
+                })
+                .map(Placement::kept)
+        };
+        let report = |running: [i32; 2]| {
+            let of = |at: usize| (list[at].url().to_owned(), report_with(running[at], 0));
+            publish_reports(engine, &HashMap::from([of(0), of(1)]));
+        };
+        let mut running = [(); 2].map(|()| {
+            let mut placed = place(None).expect("one request a worker");
+            placed.sent(Side::Single);
+            placed
+        });
+        running.sort_by_key(|placed| placed.worker.url() != list[0].url());
+        let [mut on_loaded, mut on_idle] = running;
+        let tickets = [(); 2].map(|()| {
+            let Err(Unplaced::Held(ticket)) = place(None) else {
+                panic!("{order}: both workers are full");
+            };
+            ticket
+        });
+        let turned = || tickets.map(|at| engine.tickets.turned_for(at.id, MODEL, 1));
+
+        report([10, 0]);
+        report([8, 0]);
+        on_loaded.ended(Side::Single, ok);
+        assert_eq!(turned(), one_slot, "{order}, {reopen_at} %: the loaded one");
+        on_idle.ended(Side::Single, ok);
+        assert_eq!(turned(), two_slots, "{order}, {reopen_at} %: both slots");
+        if reopen_at == 100 {
+            continue;
+        }
+        let mut first = place(Some(tickets[0])).expect("the usable worker");
+        assert_eq!(first.worker.url(), list[1].url());
+        first.sent(Side::Single);
+        assert!(!turned()[1], "{order}: the usable worker is full again");
+        report([5, 0]);
+        assert!(turned()[1], "{order}: the refused worker reopened");
+        let second = place(Some(tickets[1])).expect("the reopened worker");
+        assert_eq!(second.worker.url(), list[0].url());
+    }
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn unusable_signal_capacity_excludes_worker_from_sized_queue_until_positive() {
     use std::{

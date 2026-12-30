@@ -42,10 +42,6 @@ pub enum Values {
 }
 
 impl Values {
-    fn verbatim(self) -> bool {
-        self.verbatim_quote().is_some()
-    }
-
     fn verbatim_quote(self) -> Option<char> {
         match self {
             Self::Quoted => Some('"'),
@@ -876,7 +872,7 @@ fn cut_word(text: &str) -> String {
 }
 
 fn open_string(inner: &str, quote: char, scan: Extent, values: Values) -> String {
-    if !values.verbatim() {
+    if scan.escapes {
         let escape = last_escape_start(inner);
         let before_the_pair = escape.and_then(|at| {
             let start = at.checked_sub(6)?;
@@ -1515,7 +1511,7 @@ mod tests {
 
     #[test]
     fn a_member_the_stream_end_cuts_leaves_as_the_calls_own_fragment_and_nothing_as_content() {
-        let cases: [(Dialect, &str, &str, &[&str]); 31] = [
+        let cases: [(Dialect, &str, &str, &[&str]); 32] = [
             (
                 Dialect::OLMO3,
                 "get_weather(city=\"Par",
@@ -1677,6 +1673,12 @@ mod tests {
                 &[],
             ),
             (Dialect::LLAMA4, "[get_weather(city=", r#"{"city": "#, &[]),
+            (
+                Dialect::LFM2_5_QUOTED,
+                "[get_weather(city='it\\'s",
+                r#"{"city": "it's"#,
+                &[],
+            ),
         ];
         for (dialect, call, expected, wrapping) in cases {
             let characters = by_the_character(call);
