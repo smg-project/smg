@@ -76,9 +76,9 @@ pub struct BasicWorkerBuilder<D = NoConnector> {
     discovered_labels: HashMap<String, String>,
     discovered_models: bool,
     /// Card fields set by hand at registration; carried by `carrying`, cleared by `from_spec` and
-    /// by `models`/`model` when the model id or shape changes. Set after `.model(...)`/`.models(...)`.
+    /// by `models`/`model` when the model ids change. Set after `.model(...)`/`.models(...)`.
     #[cfg(feature = "workflow")]
-    pub(crate) explicit_card_fields: ExplicitCardFields,
+    pub(crate) explicit_card_fields: Vec<ExplicitCardFields>,
 }
 
 impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
@@ -113,7 +113,7 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
             discovered_labels: HashMap::new(),
             discovered_models: false,
             #[cfg(feature = "workflow")]
-            explicit_card_fields: ExplicitCardFields::empty(),
+            explicit_card_fields: Vec::new(),
         }
     }
 
@@ -158,7 +158,9 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
             builder.zmq_rank_discovery = previous.zmq_rank_discovery.clone();
             #[cfg(feature = "workflow")]
             {
-                builder.explicit_card_fields = previous.explicit_card_fields;
+                builder
+                    .explicit_card_fields
+                    .clone_from(&previous.explicit_card_fields);
             }
             builder
                 .http_request_base_url
@@ -400,17 +402,17 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
         self
     }
 
-    /// Set models this worker can serve. A change of model id or shape clears
+    /// Set models this worker can serve. A change of model ids clears
     /// `explicit_card_fields`, so callers must set `explicit_card_fields` after `.models(...)`.
     /// A change of the cards also clears `discovered_models`.
     pub fn models(mut self, models: impl Into<WorkerModels>) -> Self {
         let models = models.into();
         #[cfg(feature = "workflow")]
-        if !matches!(
-            (&self.spec.models, &models),
-            (WorkerModels::Single(prev), WorkerModels::Single(next)) if prev.id == next.id
-        ) {
-            self.explicit_card_fields = ExplicitCardFields::empty();
+        {
+            let (prev, next) = (self.spec.models.all(), models.all());
+            if prev.iter().map(|c| &c.id).ne(next.iter().map(|c| &c.id)) {
+                self.explicit_card_fields.clear();
+            }
         }
         if self.spec.models.all() != models.all() {
             self.discovered_models = false;

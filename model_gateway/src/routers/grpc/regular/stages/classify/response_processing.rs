@@ -7,6 +7,7 @@ use axum::response::Response;
 use openai_protocol::{
     classify::{ClassifyData, ClassifyResponse},
     common::UsageInfo,
+    worker::WorkerModels,
 };
 use tracing::error;
 
@@ -71,11 +72,13 @@ impl ClassifyResponseProcessingStage {
             WorkerSelection::Disaggregated { prefill, .. } => prefill,
         };
 
-        worker
-            .metadata()
-            .spec
-            .models
-            .primary()
+        let metadata = worker.metadata();
+        metadata
+            .find_model(&ctx.model_id)
+            .or_else(|| match &metadata.spec.models {
+                WorkerModels::Single(card) => Some(card.as_ref()),
+                _ => None,
+            })
             .map(|model| &model.id2label)
     }
 }

@@ -811,7 +811,7 @@ async fn create_local_worker_preserves_and_enriches_secondary_model_cards() {
     spec.models = WorkerModels::from(vec![
         ModelCard::new("model-a").with_context_length(4096),
         ModelCard::new("model-b")
-            .with_tool_parser("hermes")
+            .with_tool_parser("qwen3")
             .with_chat_template("/tpl/b.jinja"),
     ]);
     let mut data = local_data(spec, ConnectionMode::Http, Arc::clone(&host));
@@ -836,7 +836,7 @@ async fn create_local_worker_preserves_and_enriches_secondary_model_cards() {
     assert_eq!(cards[0].aliases, ["alias-a"]);
     assert_eq!(cards[1].id, "model-b");
     assert_eq!(cards[1].context_length, Some(8192));
-    assert_eq!(cards[1].tool_parser.as_deref(), Some("hermes"));
+    assert_eq!(cards[1].tool_parser.as_deref(), Some("qwen3"));
     assert_eq!(cards[1].chat_template.as_deref(), Some("/tpl/b.jinja"));
     assert_eq!(cards[1].hf_model_type.as_deref(), Some("llama"));
     assert!(cards[1].model_type.supports_vision());
@@ -850,6 +850,138 @@ async fn create_local_worker_preserves_and_enriches_secondary_model_cards() {
     assert_eq!(registry.get_by_model("model-a").len(), 1);
     assert_eq!(registry.get_by_model("model-b").len(), 1);
     assert_eq!(registry.get_by_model("alias-b").len(), 1);
+}
+
+#[tokio::test]
+async fn zmq_model_path_fallback_promotes_matching_configured_card_without_shadowing() {
+    let settings = RegistrationSettings {
+        model_path: Some("model-b".to_owned()),
+        ..registration_settings()
+    };
+    let host = ProbingHost::with_settings(settings, ScriptedConnector::default());
+    let mut spec = WorkerSpec::new("ipc:///tmp/smg-zmq/fallback-multi.ipc");
+    spec.runtime_type = RuntimeType::Vllm;
+    spec.models = WorkerModels::from(vec![
+        ModelCard::new(UNKNOWN_MODEL_ID),
+        ModelCard::new("model-b").with_context_length(4096),
+        ModelCard::new("model-c"),
+    ]);
+    let mut data = local_data(spec, ConnectionMode::Zmq, Arc::clone(&host));
+    data.discovered_labels = labels_of(&[("context_length", "8192")]);
+    let mut ctx = WorkflowContext::new(WorkflowInstanceId::new(), data);
+    assert_eq!(
+        CreateLocalWorkerStep.execute(&mut ctx).await.unwrap(),
+        StepResult::Success
+    );
+
+    let worker = &ctx.data.actual_workers.as_ref().unwrap()[0];
+    let cards = worker.models();
+    assert_eq!(
+        cards.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(),
+        ["model-b", "model-c"]
+    );
+    assert_eq!(
+        worker
+            .metadata()
+            .find_model("model-b")
+            .unwrap()
+            .context_length,
+        Some(4096)
+    );
+    assert_eq!(
+        worker
+            .metadata()
+            .find_model("model-c")
+            .unwrap()
+            .context_length,
+        Some(8192)
+    );
+    let (next, changed) = card_for_worker_labels(
+        worker.as_ref(),
+        &cards[0],
+        &labels_of(&[("context_length", "4096")]),
+        &labels_of(&[("context_length", "16384")]),
+    );
+    assert_eq!((next.context_length, changed), (Some(4096), Vec::new()));
+}
+
+#[tokio::test]
+async fn multi_model_worker_caps_synthetic_class_labels_across_all_cards() {
+    let host = ordinary_host();
+    let create = |url: &str, count: &str| {
+        let host = Arc::clone(&host);
+        let url = url.to_owned();
+        let count = count.to_owned();
+        async move {
+            let mut spec = WorkerSpec::new(url);
+            spec.models =
+                WorkerModels::from(vec![ModelCard::new("model-a"), ModelCard::new("model-b")]);
+            let mut data = local_data(spec, ConnectionMode::Http, host);
+            data.discovered_labels = labels_of(&[("num_labels", count.as_str())]);
+            let mut ctx = WorkflowContext::new(WorkflowInstanceId::new(), data);
+            assert_eq!(
+                CreateLocalWorkerStep.execute(&mut ctx).await.unwrap(),
+                StepResult::Success
+            );
+            Arc::clone(&ctx.data.actual_workers.as_ref().unwrap()[0])
+        }
+    };
+
+    let within = create("http://cap-within:8000", "2048").await;
+    for card in within.models() {
+        assert_eq!((card.id2label.len(), card.num_labels), (2048, 2048));
+    }
+
+    let over = create("http://cap-over:8000", "2049").await;
+    for card in over.models() {
+        assert_eq!((card.id2label.len(), card.num_labels), (0, 0));
+    }
+
+    let card = within.models().remove(1);
+    let (refreshed, changed) = card_for_worker_labels(
+        within.as_ref(),
+        &card,
+        &labels_of(&[("num_labels", "2048")]),
+        &labels_of(&[("num_labels", "2049")]),
+    );
+    assert_eq!(
+        (refreshed.id2label.len(), refreshed.num_labels, changed),
+        (0, 0, vec!["id2label", "num_labels"])
+    );
+}
+
+#[tracing_test::traced_test]
+#[tokio::test]
+async fn multi_model_worker_logs_malformed_shared_label_once() {
+    let host = ordinary_host();
+    let mut spec = WorkerSpec::new("http://warn-once:8000");
+    spec.models = WorkerModels::from(vec![
+        ModelCard::new("model-a"),
+        ModelCard::new("model-b"),
+        ModelCard::new("model-c"),
+    ]);
+    let mut data = local_data(spec, ConnectionMode::Http, Arc::clone(&host));
+    data.discovered_labels = labels_of(&[("context_length", "abc"), ("num_labels", "abc")]);
+    let mut ctx = WorkflowContext::new(WorkflowInstanceId::new(), data);
+    assert_eq!(
+        CreateLocalWorkerStep.execute(&mut ctx).await.unwrap(),
+        StepResult::Success
+    );
+
+    logs_assert(|lines: &[&str]| {
+        for label in ["label=context_length", "label=num_labels"] {
+            let count = lines
+                .iter()
+                .filter(|line| {
+                    line.contains("worker=http://warn-once:8000") && line.contains(label)
+                })
+                .count();
+            if count != 1 {
+                return Err(format!("expected 1 warning for {label}, got {count}"));
+            }
+        }
+        Ok(())
+    });
 }
 
 #[test]
@@ -2032,6 +2164,7 @@ fn num_labels_only_card_warns_at_registration_when_id2label_json_is_incompatible
         &labels_of(&[("id2label_json", r#"{"0":"neg","1":"neu","2":"pos"}"#)]),
         &labels_of(&[("id2label_json", r#"{"0":"a","5":"b"}"#)]),
         ExplicitCardFields::NUM_LABELS,
+        MAX_SYNTHETIC_CLASS_LABELS,
     );
     assert!(updated.id2label.is_empty());
     assert!(changed.is_empty());

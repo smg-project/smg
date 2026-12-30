@@ -220,7 +220,7 @@ mod tests {
             .labels(before.clone())
             .discovered_labels(before.clone())
             .zmq_rank_discovery(ZmqRankDiscovery::AwaitingHandshake);
-        builder.explicit_card_fields = ExplicitCardFields::from_operator_card(&own);
+        builder.explicit_card_fields = vec![ExplicitCardFields::from_operator_card(&own)];
         let source: Arc<dyn Worker> = Arc::new(builder.build());
         let id = registry.register(Arc::clone(&source)).unwrap();
 

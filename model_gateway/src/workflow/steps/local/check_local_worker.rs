@@ -53,27 +53,26 @@ impl StepExecutor<WorkerWorkflowData> for CheckLocalWorkerStep {
         let first = workers
             .first()
             .ok_or_else(|| WorkflowError::ContextValueNotFound("workers".to_string()))?;
-        // Creation gives every rank the same card.
-        let model_card = first
-            .models()
-            .into_iter()
-            .next()
+        // Creation gives every rank the same cards.
+        let cards = first.models();
+        let model_card = cards
+            .first()
             .ok_or_else(|| WorkflowError::ContextValueNotFound("model_card".to_string()))?;
         let config = &context.data.config;
         let connection_mode = first.connection_mode();
 
-        validate_parser_overrides(&model_card, &config.url).map_err(|message| {
-            WorkflowError::StepFailed {
-                step_id: StepId::new("create_worker"),
-                message,
-            }
-        })?;
+        for card in &cards {
+            validate_parser_overrides(card, &config.url).map_err(|message| {
+                WorkflowError::StepFailed {
+                    step_id: StepId::new("create_worker"),
+                    message,
+                }
+            })?;
+        }
 
-        warn_on_conflicting_parser_overrides(
-            &model_card,
-            &config.url,
-            &app_context.worker_registry,
-        );
+        for card in &cards {
+            warn_on_conflicting_parser_overrides(card, &config.url, &app_context.worker_registry);
+        }
 
         let flags = Names {
             table: None,
@@ -81,7 +80,7 @@ impl StepExecutor<WorkerWorkflowData> for CheckLocalWorkerStep {
             reasoning: app_context.router_config.reasoning_parser.clone(),
         };
         if let Some(message) = registry_reads_over_the_flags(
-            &model_card,
+            model_card,
             &config.url,
             &flags,
             &app_context.worker_registry,
@@ -89,7 +88,7 @@ impl StepExecutor<WorkerWorkflowData> for CheckLocalWorkerStep {
             warn!(model = %model_card.id, worker = %Endpoint::redacted_str(&config.url), "{message}");
         }
         if let Some(message) = mark_reads_over_the_names(
-            &model_card,
+            model_card,
             &config.url,
             *connection_mode,
             &flags,
@@ -98,7 +97,7 @@ impl StepExecutor<WorkerWorkflowData> for CheckLocalWorkerStep {
             warn!(model = %model_card.id, worker = %Endpoint::redacted_str(&config.url), "{message}");
         }
         if let Some((read, set_aside)) = read_by_an_alias(
-            &model_card,
+            model_card,
             *connection_mode,
             &flags,
             &app_context.by_alias,
@@ -123,7 +122,7 @@ impl StepExecutor<WorkerWorkflowData> for CheckLocalWorkerStep {
 
         // Publish the table's counters only after the worker is registered.
         context.data.host_notes.symphony_table =
-            symphony_table_of(&model_card, *connection_mode, &flags, &app_context.by_alias);
+            symphony_table_of(model_card, *connection_mode, &flags, &app_context.by_alias);
 
         if mm_settings().processing.value == MmProcessingMode::Worker {
             warn_about_media_processing(workers, &app_context.worker_registry);
