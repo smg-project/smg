@@ -1207,7 +1207,13 @@ fn ends(grammar: &Grammar, text: &str, at: usize) -> Vec<usize> {
             .collect(),
         Grammar::AnyText { excludes } => free(text, at, excludes),
         Grammar::JsonSchema { schema, .. } => json_ends(schema, text, at),
-        Grammar::Regex(_) | Grammar::Ebnf(_) => Vec::new(),
+        Grammar::Regex(pattern) => regex::Regex::new(&format!(r"\A(?:{pattern})"))
+            .ok()
+            .and_then(|regex| regex.find(&text[at..]))
+            .map(|found| at + found.end())
+            .into_iter()
+            .collect(),
+        Grammar::Ebnf(_) => Vec::new(),
         Grammar::Sequence(parts) => parts.iter().fold(vec![at], |starts, part| {
             starts
                 .iter()
@@ -1572,6 +1578,11 @@ const ONE_CALL_OF: &[(&str, &str, &str)] = &[
         "<tool_call>\n<function=get_weather>\n<parameter=city>Paris</parameter>\n</function>\n</tool_call>",
     ),
     (
+        "qwen3_tagged_direct",
+        "",
+        "<tool_call><function=get_weather><parameter=city>Paris</parameter></function></tool_call>",
+    ),
+    (
         "seed_oss",
         "\n",
         "<seed:tool_call>\n<function=get_weather>\n<parameter=city>Paris</parameter>\n</function>\n</seed:tool_call>",
@@ -1744,6 +1755,187 @@ fn a_required_tag_of_a_table_that_says_its_text_between_calls_takes_no_words_aft
             ),
         ] {
             if accepts(&required, &text) != taken {
+                let read = if taken { "refused" } else { "taken" };
+                wrong.push(format!("{name}: {what}: {read}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn qwen3_tagged_direct_takes_literal_function_close_inside_parameter_values() {
+    let tools: [Tool; 2] = [
+        serde_json::from_value(json!({
+            "type": "function",
+            "function": {
+                "name": "get_weather",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "city": {"type": "string"},
+                        "meta": {"type": "object"},
+                    },
+                    "required": ["city"],
+                },
+            },
+        }))
+        .expect("a tool"),
+        serde_json::from_value(json!({
+            "type": "function",
+            "function": {"name": "ping", "parameters": {"type": "object"}},
+        }))
+        .expect("a tool"),
+    ];
+    let format = symphony::formats::Table::Qwen3TaggedDirect.format();
+    let current = format
+        .grammar_for(
+            &tools,
+            Options {
+                at_least_one: true,
+                reasoning_open: false,
+                thought_closed: false,
+                one_call: false,
+                start: GrammarStart::FirstToken,
+            },
+        )
+        .expect("a tag");
+    let older = current.clone().in_older_vocabulary();
+    for call in [
+        "<tool_call><function=ping><parameter=patch>x</function>y</parameter></function></tool_call>",
+        "<tool_call>\n<function=ping>\n<parameter=patch>x</function>y</parameter>\n</function>\n</tool_call>",
+        "<tool_call><function=get_weather><parameter=city>x</function>y</parameter></function></tool_call>",
+        "<tool_call>\n<function=get_weather>\n<parameter=city>x</function>y</parameter>\n</function>\n</tool_call>",
+        r#"<tool_call><function=get_weather><parameter=city>x</function>y</parameter><parameter=meta>{"note":"x</function>y"}</parameter></function></tool_call>"#,
+        "<tool_call>\n<function=get_weather>\n<parameter=city>x</function>y</parameter>\n<parameter=meta>\n{\"note\":\"x</function>y\"}\n</parameter>\n</function>\n</tool_call>",
+    ] {
+        assert!(accepts(&current, call), "current refused {call}");
+        assert!(accepts(&older, call), "older refused {call}");
+    }
+}
+
+#[test]
+fn a_required_tag_of_a_one_block_table_ends_after_one_block_and_auto_stays_open() {
+    const JSON_CALL: &str = r#"{"name": "get_weather", "arguments": {"city": "Paris"}}"#;
+    const PY_CALL: &str = r#"get_weather(city="Paris")"#;
+    const PY_CALL_SINGLE: &str = "get_weather(city='Paris')";
+    const TABLES: &[(&str, &str, [&str; 3])] = &[
+        (
+            "command",
+            ", ",
+            ["<|START_ACTION|>[", JSON_CALL, "]<|END_ACTION|>"],
+        ),
+        (
+            "llama_nemotron",
+            ", ",
+            ["<TOOLCALL>[", JSON_CALL, "]</TOOLCALL>"],
+        ),
+        ("mistral", ", ", ["[TOOL_CALLS][", JSON_CALL, "]"]),
+        (
+            "minimax_m3",
+            "",
+            [
+                "<tool_call>\n",
+                "]<]minimax[>[<invoke name=\"get_weather\">]<]minimax[>[<city>Paris]<]minimax[>[</city>]<]minimax[>[</invoke>\n",
+                "]<]minimax[>[</tool_call>",
+            ],
+        ),
+        (
+            "lfm2.5",
+            ", ",
+            ["<|tool_call_start|>[", PY_CALL, "]<|tool_call_end|>"],
+        ),
+        (
+            "lfm2.5_quoted",
+            ", ",
+            ["<|tool_call_start|>[", PY_CALL, "]<|tool_call_end|>"],
+        ),
+        (
+            "lfm2.5_single_quoted",
+            ", ",
+            ["<|tool_call_start|>[", PY_CALL_SINGLE, "]<|tool_call_end|>"],
+        ),
+        ("olmo3", "\n", ["<function_calls>", PY_CALL, "</function_calls>"]),
+    ];
+    let tools: [Tool; 1] = [serde_json::from_value(json!({
+        "type": "function",
+        "function": {
+            "name": "get_weather",
+            "parameters": {
+                "type": "object",
+                "properties": {"city": {"type": "string"}},
+                "required": ["city"],
+            },
+        },
+    }))
+    .expect("a tool")];
+    let mut wrong = Vec::new();
+    for &(name, between, [open, call, close]) in TABLES {
+        let format = symphony::formats::Table::ALL
+            .iter()
+            .find(|table| table.name() == name)
+            .unwrap_or_else(|| panic!("{name}: not a table of the registry"))
+            .format();
+        let one = format!("{open}{call}{close}");
+        let two_inside = format!("{open}{call}{between}{call}{close}");
+        let with_words = format!("{one}Done.");
+        let two_blocks = format!("{one}{one}");
+        let spaced_blocks = format!("{one}\n{one}");
+        let prose = "Done.".to_string();
+
+        let required = format
+            .grammar_for(
+                &tools,
+                Options {
+                    at_least_one: true,
+                    ..Options::default()
+                },
+            )
+            .unwrap_or_else(|| panic!("{name}: no required tag"));
+        for (text, taken, what) in [
+            (&one, true, "required: one call"),
+            (&two_inside, true, "required: two calls in one block"),
+            (&with_words, false, "required: words after the block"),
+            (&two_blocks, false, "required: two blocks back to back"),
+            (&spaced_blocks, false, "required: two blocks with a newline"),
+            (&prose, false, "required: words and no call"),
+        ] {
+            if accepts(&required, text) != taken {
+                let read = if taken { "refused" } else { "taken" };
+                wrong.push(format!("{name}: {what}: {read}"));
+            }
+        }
+
+        let auto = format
+            .grammar_for(&tools, Options::default())
+            .unwrap_or_else(|| panic!("{name}: no auto tag"));
+        for (text, taken, what) in [
+            (&with_words, true, "auto: words after the block"),
+            (&two_blocks, true, "auto: two blocks"),
+            (&prose, true, "auto: words and no call"),
+        ] {
+            if accepts(&auto, text) != taken {
+                let read = if taken { "refused" } else { "taken" };
+                wrong.push(format!("{name}: {what}: {read}"));
+            }
+        }
+
+        let auto_one = format
+            .grammar_for(
+                &tools,
+                Options {
+                    one_call: true,
+                    ..Options::default()
+                },
+            )
+            .unwrap_or_else(|| panic!("{name}: no auto one-call tag"));
+        for (text, taken, what) in [
+            (&one, true, "auto one_call: one call"),
+            (&two_inside, false, "auto one_call: two calls"),
+            (&with_words, false, "auto one_call: words after the block"),
+            (&prose, true, "auto one_call: words and no call"),
+        ] {
+            if accepts(&auto_one, text) != taken {
                 let read = if taken { "refused" } else { "taken" };
                 wrong.push(format!("{name}: {what}: {read}"));
             }

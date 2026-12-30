@@ -23,8 +23,6 @@ use super::{
     rank_credit::RankSend,
     Placement, PlacementSide, SideEnd,
 };
-#[cfg(feature = "follower")]
-use crate::engine::WithoutController;
 use crate::{
     document::spec::routing_key::ISSUED_BYTES,
     engine::{
@@ -33,6 +31,8 @@ use crate::{
         IssuedSession,
     },
 };
+#[cfg(feature = "follower")]
+use crate::{engine::WithoutController, service::client::SessionGone};
 
 /// What a route states of its request for the engine alone, beyond what the host's own inputs
 /// hold.
@@ -1065,6 +1065,26 @@ impl Placed {
         }
     }
 
+    /// Like [`Self::sent`], rejecting remote dispatches if `expected` is no longer the open
+    /// controller session so `Dispatched` is never queued after a concurrent redial.
+    #[cfg(feature = "follower")]
+    #[inline]
+    pub fn try_sent_on_session(
+        &self,
+        ahead: WorkerLoadGuard,
+        expected: u64,
+    ) -> Result<WorkerLoadGuard, (WorkerLoadGuard, SessionGone)> {
+        debug_assert!(
+            ahead.counts(&self.worker),
+            "a guard is sent on the answer it was made ahead of"
+        );
+        match self.engine.as_deref() {
+            None => Ok(ahead),
+            Some(Kept::Engine(engine)) => engine.send_on_session(ahead, expected),
+            Some(kept) => Ok(kept.send(ahead, false)),
+        }
+    }
+
     /// The request went out under `ahead`, a guard [`Self::ahead`] made: the engine hears the
     /// dispatch now, and the returned guard's drop ends the placement's side.
     #[inline]
@@ -1339,15 +1359,120 @@ impl ByEngine {
         }
     }
 
-    fn send(&self, guard: WorkerLoadGuard, keeping_end: bool) -> WorkerLoadGuard {
-        let taken = {
+    #[cfg(feature = "follower")]
+    fn send_on_session(
+        &self,
+        guard: WorkerLoadGuard,
+        expected: u64,
+    ) -> Result<WorkerLoadGuard, (WorkerLoadGuard, SessionGone)> {
+        let (taken, primary) = {
             let mut slot = self.side.lock();
-            if let SideSlot::DropOnly(t) = *slot {
-                drop(slot);
-                return attach_in_flight(t, guard);
+            match &mut *slot {
+                SideSlot::DropOnly(t) => {
+                    let t = *t;
+                    drop(slot);
+                    return Ok(attach_in_flight(t, guard));
+                }
+                SideSlot::Sent(target) => {
+                    let target = *target;
+                    drop(slot);
+                    return Ok(Self::attach_sent_guard(guard, target));
+                }
+                SideSlot::Unsent(side) => {
+                    if !side.is_remote_link() {
+                        let taken = slot.take_for_send();
+                        drop(slot);
+                        return Ok(self.finish_taken_send(guard, taken, false));
+                    }
+                    // Record the primary guard ahead of `try_sent_on_session`, matching `send()`.
+                    let target = side.in_flight_target();
+                    let primary = target.and_then(|(door, (worker, rank), lease)| {
+                        if lease.is_some_and(|id| guard.has_kept::<GuardHold>(|h| h.lease() == id))
+                        {
+                            None
+                        } else {
+                            InProcess::primary_guard_added(door, worker, rank, lease)
+                        }
+                    });
+                    if let Err((gone, teardown)) = side.try_sent_on_session(expected) {
+                        debug_assert!(
+                            target.is_none(),
+                            "only remote link guards reject on session"
+                        );
+                        drop(slot);
+                        if let Some(teardown) = teardown {
+                            teardown.finish();
+                        }
+                        return Err((guard, gone));
+                    }
+                    (slot.take_for_send(), primary)
+                }
             }
-            slot.take_for_send()
         };
+        let (mut side, target) = match taken {
+            Ok(pair) => pair,
+            Err(target) => return Ok(Self::attach_sent_guard(guard, target)),
+        };
+        side.flush_held_prefill();
+        Ok(self.finish_sent_side(guard, side, target, primary, false))
+    }
+
+    #[inline]
+    fn finish_sent_side(
+        &self,
+        guard: WorkerLoadGuard,
+        mut side: Box<PlacementSide>,
+        target: Option<InFlightTarget>,
+        primary: Option<GuardHold>,
+        keeping_end: bool,
+    ) -> WorkerLoadGuard {
+        if keeping_end {
+            *self.end.lock() = side.side_end();
+        }
+        match primary {
+            Some(hold) => guard.keeping_with_release(Box::new(GuardedSide::new(side, hold))),
+            None => {
+                if let Some((door, (worker, rank), _)) = target {
+                    if !guard.has_kept::<InFlightDrop>(|d| d.matches(door, worker, rank))
+                        && !guard
+                            .has_kept::<AheadGuard<InProcess>>(|a| a.matches(door, worker, rank))
+                    {
+                        side.recheck_in_flight_on_drop();
+                    }
+                }
+                guard.keeping_with_release(side)
+            }
+        }
+    }
+
+    #[inline]
+    fn attach_sent_guard(
+        guard: WorkerLoadGuard,
+        target: Option<InFlightTarget>,
+    ) -> WorkerLoadGuard {
+        match target {
+            Some((door, (worker, rank), lease)) => {
+                let lease = lease.filter(|&id| !guard.has_kept::<GuardHold>(|h| h.lease() == id));
+                if let Some(hold) = InProcess::in_flight_guard_added(door, worker, rank, lease) {
+                    guard.keeping_with_release(Box::new(hold))
+                } else if !guard.has_kept::<InFlightDrop>(|d| d.matches(door, worker, rank))
+                    && !guard.has_kept::<AheadGuard<InProcess>>(|a| a.matches(door, worker, rank))
+                {
+                    guard.keeping_with_release(Box::new(InFlightDrop::new(door, worker, rank)))
+                } else {
+                    guard
+                }
+            }
+            None => guard,
+        }
+    }
+
+    fn finish_taken_send(
+        &self,
+        guard: WorkerLoadGuard,
+        taken: Result<(Box<PlacementSide>, Option<InFlightTarget>), Option<InFlightTarget>>,
+        keeping_end: bool,
+    ) -> WorkerLoadGuard {
         match taken {
             Ok((mut side, target)) => {
                 // Record the primary guard ahead of `side.sent()` so flipping `Listed::sent` never
@@ -1361,41 +1486,22 @@ impl ByEngine {
                     }
                 });
                 side.sent();
-                if keeping_end {
-                    *self.end.lock() = side.side_end();
-                }
-                match primary {
-                    Some(hold) => {
-                        guard.keeping_with_release(Box::new(GuardedSide::new(side, hold)))
-                    }
-                    None => {
-                        if let Some((door, (worker, rank), _)) = target {
-                            if !guard.has_kept::<InFlightDrop>(|d| d.matches(door, worker, rank))
-                                && !guard.has_kept::<AheadGuard<InProcess>>(|a| {
-                                    a.matches(door, worker, rank)
-                                })
-                            {
-                                side.recheck_in_flight_on_drop();
-                            }
-                        }
-                        guard.keeping_with_release(side)
-                    }
-                }
+                self.finish_sent_side(guard, side, target, primary, keeping_end)
             }
-            Err(Some((door, (worker, rank), lease))) => {
-                let lease = lease.filter(|&id| !guard.has_kept::<GuardHold>(|h| h.lease() == id));
-                if let Some(hold) = InProcess::in_flight_guard_added(door, worker, rank, lease) {
-                    guard.keeping_with_release(Box::new(hold))
-                } else if !guard.has_kept::<InFlightDrop>(|d| d.matches(door, worker, rank))
-                    && !guard.has_kept::<AheadGuard<InProcess>>(|a| a.matches(door, worker, rank))
-                {
-                    guard.keeping_with_release(Box::new(InFlightDrop::new(door, worker, rank)))
-                } else {
-                    guard
-                }
-            }
-            Err(None) => guard,
+            Err(target) => Self::attach_sent_guard(guard, target),
         }
+    }
+
+    fn send(&self, guard: WorkerLoadGuard, keeping_end: bool) -> WorkerLoadGuard {
+        let taken = {
+            let mut slot = self.side.lock();
+            if let SideSlot::DropOnly(t) = *slot {
+                drop(slot);
+                return attach_in_flight(t, guard);
+            }
+            slot.take_for_send()
+        };
+        self.finish_taken_send(guard, taken, keeping_end)
     }
 
     #[inline(never)]

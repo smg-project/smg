@@ -944,7 +944,9 @@ fn placed_under<'a>(
         WorkerLists::None => single(own, request, None, &mut Call::default()),
         // A pair's and an encode request's lists are read where the request holds them: a
         // copy here would cost every request a larger frame.
-        WorkerLists::Encode(ref lists) if own.document.spec.names_target() => {
+        WorkerLists::Encode(ref lists)
+            if own.document.spec.names_target() && !request.pair_already_targeted =>
+        {
             target::encode(own, request, lists)
         }
         WorkerLists::Encode(ref lists) => encode::three(own, request, lists),
