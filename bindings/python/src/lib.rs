@@ -2713,14 +2713,8 @@ impl Router {
                 .map_err(pyo3::exceptions::PyRuntimeError::new_err);
         }
 
-        let runtime = match server_config.router_config.runtime_worker_threads {
-            Some(threads) => tokio::runtime::Builder::new_multi_thread()
-                .worker_threads(threads)
-                .enable_all()
-                .build(),
-            None => tokio::runtime::Runtime::new(),
-        }
-        .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))?;
+        let runtime = server::build_runtime(server_config.router_config.runtime_worker_threads)
+            .map_err(pyo3::exceptions::PyRuntimeError::new_err)?;
 
         py.detach(|| {
             runtime.block_on(async move {

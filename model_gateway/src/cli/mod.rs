@@ -2203,13 +2203,7 @@ fn serve(
     server_config: ServerConfig,
     extensions: Extensions,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let runtime = match server_config.router_config.runtime_worker_threads {
-        Some(n) => tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(n)
-            .enable_all()
-            .build()?,
-        None => tokio::runtime::Runtime::new()?,
-    };
+    let runtime = server::build_runtime(server_config.router_config.runtime_worker_threads)?;
     server::run_with(&runtime, server_config, extensions)
 }
 
@@ -5420,6 +5414,120 @@ mod tests {
 
         let server_config = cli.to_server_config(router_config).unwrap();
         assert_eq!(server_config.router_config.runtime_worker_threads, None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn serve_returns_a_plain_error_when_host_refuses_runtime_worker_threads() {
+        use std::{
+            process::{Command, Stdio},
+            time::{Duration, Instant},
+        };
+
+        const CHILD: &str = "SMG_RUNTIME_LIMIT_TEST_CHILD";
+        const THREADS: usize = 32;
+        if let Ok(mode) = std::env::var(CHILD) {
+            if mode == "nproc" {
+                let cur = rustix::process::getrlimit(rustix::process::Resource::Nproc);
+                rustix::process::setrlimit(
+                    rustix::process::Resource::Nproc,
+                    rustix::process::Rlimit {
+                        current: Some(0),
+                        maximum: cur.maximum,
+                    },
+                )
+                .unwrap();
+            }
+            let cli = cli_args_from(&["--runtime-worker-threads", "32"]);
+            let router = cli.to_router_config(vec![], vec![]).unwrap();
+            let server_config = cli.to_server_config(router).unwrap();
+            let err = serve(server_config, Extensions::default())
+                .expect_err("host thread limit must refuse 32 runtime worker threads")
+                .to_string();
+            assert!(
+                err.contains(&format!("{THREADS} worker threads"))
+                    && err.contains("--runtime-worker-threads"),
+                "unexpected error: {err}"
+            );
+            if mode == "nproc" {
+                let default_err = server::build_runtime(None)
+                    .expect_err("RLIMIT_NPROC=0 must also refuse default runtime sizing");
+                assert!(
+                    default_err.contains("--runtime-worker-threads"),
+                    "unexpected default error: {default_err}"
+                );
+            }
+            return;
+        }
+
+        assert!(server::build_runtime(Some(0)).is_err());
+
+        let exe = std::env::current_exe().unwrap();
+        let test_args = [
+            "--exact",
+            "cli::tests::serve_returns_a_plain_error_when_host_refuses_runtime_worker_threads",
+            "--test-threads=1",
+            "--nocapture",
+        ];
+        let run_case = |label: &str, mut cmd: Command| {
+            let mut child = cmd
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let exited = loop {
+                if let Some(status) = child.try_wait().unwrap() {
+                    break Some(status);
+                }
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    break None;
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            };
+            let output = child.wait_with_output().unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let Some(status) = exited else {
+                panic!("{label}: child hung past 10s\nstdout:\n{stdout}\nstderr:\n{stderr}");
+            };
+            assert!(
+                status.success(),
+                "{label}: child failed ({status})\nstdout:\n{stdout}\nstderr:\n{stderr}"
+            );
+            assert!(
+                !stderr.contains("panicked"),
+                "{label}: child panicked\nstderr:\n{stderr}"
+            );
+        };
+
+        let mut ran = 0usize;
+        let has_scope = Command::new("systemd-run")
+            .args(["--user", "--scope", "--quiet", "-p", "TasksMax=8", "true"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+        if has_scope {
+            let mut cmd = Command::new("systemd-run");
+            cmd.args(["--user", "--scope", "--quiet", "-p", "TasksMax=8", "--"])
+                .arg(&exe)
+                .args(test_args)
+                .env(CHILD, "tasksmax");
+            run_case("TasksMax=8", cmd);
+            ran += 1;
+        }
+        if rustix::process::geteuid().as_raw() != 0 {
+            let mut cmd = Command::new(&exe);
+            cmd.args(test_args).env(CHILD, "nproc");
+            run_case("RLIMIT_NPROC=0", cmd);
+            ran += 1;
+        }
+        assert!(
+            ran > 0,
+            "neither systemd-run TasksMax nor non-root RLIMIT_NPROC was available"
+        );
     }
 
     /// Both values the validator bounds are checked on the command line's own
