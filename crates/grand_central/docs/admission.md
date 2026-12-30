@@ -808,7 +808,8 @@ This section is a host's own process.
   A host may drop a pool's list before a request asks the next.
   A host that hands its lists (`ModelLists::pools_of`) has the engine take the next one itself: once a second, and while a request waits every 100 ms and at a join or a leave.
   It takes those of each phase that a binding of the model places, but no list that counts no worker, and no pair with such a side.
-  An SMG gateway hands the regular single list of a model when one registered regular router serves it without the HTTP pair router mounted (not pairs, encoders, gateways with the HTTP pair router mounted, mixed HTTP/gRPC or provider-owned models, or a name that became an alias).
+  A single-router SMG gateway in regular HTTP, gRPC or ZMQ mode hands a model's regular single list when the model has no provider worker and its name is not an alias.
+  Pairs, encoders, every multi-router (`--enable-igw`) gateway (it always mounts the HTTP pair router) and controllers hand none yet.
 
 - **Between two lists of a host that hands none**, the pool counts no worker.
   One ticket's turn comes with no worker counted, each time that the engine looks and finds no list there.

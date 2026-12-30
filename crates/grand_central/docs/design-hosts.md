@@ -9,7 +9,7 @@ The gateway and a controller keep it differently on main.
 
 - **At start.**
   The gateway takes steps 1 to 3 of section 8.1's start.
-  It hands its regular single lists for the load limits (step 4), and no pair, encoder or warm-up list yet.
+  In single-router regular mode it hands its regular single lists for the load limits (step 4), and no pair, encoder, multi-router or warm-up list yet.
   A controller takes step 3 alone: its holder lends each role's list with its cell (section 4.1).
   Its store builds one engine object at its start, with no hand-over but the index of cache events the controller lends it (section 4.6), and puts each document it applies in force on it (section 10.2).
 
@@ -351,12 +351,12 @@ The policies are told the event all the same.
 
 The host keeps one empty cell beside each worker list it publishes.
 That is one field in the host's `Generation` type.
-The engine fills the cell at the list's first ask: the task's where the host implements `ModelLists::lists_of` (the fifth job above), upkeep's for a model with a load limit where it implements `ModelLists::pools_of`, and the first decision's otherwise.
+The engine fills the cell at the list's first ask: the task's where the host's `ModelLists::lists_of` hands the lists (the fifth job above; the gateway's hands none), upkeep's for a model with a load limit where its `ModelLists::pools_of` hands them, and the first decision's otherwise.
 
 The cell is built.
 A request's `WorkerLists` name each list as a `LentList`, and the decision that needs a list asks its cell.
 The start does not take the lists' trait yet.
-A host hands its lists by `InProcess::set_lists`, and the field of the start's data comes with the change in which the gateway hands its own lists.
+A host hands its lists by `InProcess::set_lists` once it has started; the gateway does so once its routers are mounted, and the start's data has no field for them.
 
 **2. For each request, one call.**
 

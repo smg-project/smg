@@ -552,7 +552,8 @@ async fn a_held_http_pair_token_count_keeps_its_retry_beside_full_regular_worker
         tokio::task::yield_now().await;
     }
 
-    // 1) Sole prefill leaves while token count waits and regular stays full: retry sheds at once.
+    // 1) Sole prefill leaves while token count waits and regular stays full: retry terminates
+    // with `NoCandidates` (what `PDRouter` answers as `no_prefill_servers`), not a second hold.
     let hold = RequestHold::default();
     assert!(ask(&registry, &policies, RoutingPool::HttpPrefill, Some(&hold)).is_none());
     let mut wait = Box::pin(placement::turn(hold, &policies).expect("token count waits"));
@@ -562,9 +563,35 @@ async fn a_held_http_pair_token_count_keeps_its_retry_beside_full_regular_worker
     let Poll::Ready(Ok(hold)) = wait.as_mut().poll(&mut cx) else {
         panic!("held token count must get its unlisted retry after the sole prefill leaves");
     };
+    let retried = placement::select_single(
+        &registry,
+        &policies,
+        MODEL,
+        RoutingPool::HttpPrefill,
+        None,
+        PlacementInputs {
+            hold: Some(&hold),
+            ..Default::default()
+        },
+        Stated::nothing,
+    );
+    let Err(miss) = retried else {
+        panic!("no prefill remains");
+    };
     assert!(
-        ask(&registry, &policies, RoutingPool::HttpPrefill, Some(&hold)).is_none(),
-        "no prefill remains, so the retry sheds with no_prefill_servers"
+        !hold.waits(),
+        "retry must terminate instead of queuing again"
+    );
+    assert!(placement::turn(hold, &policies).is_none());
+    let prefills = placement::candidates(&registry, MODEL, RoutingPool::HttpPrefill, None);
+    let verdict =
+        placement::classify_miss(miss, prefills.as_slice(), prefills.summary(), MODEL, false);
+    assert!(
+        matches!(
+            verdict,
+            placement::MissVerdict::Other(placement::PlacementFailure::NoCandidates)
+        ),
+        "expected terminal NoCandidates (-> no_prefill_servers)"
     );
 
     // 2) Prefill returns, holds again, then recovers after a membership drop while regular stays full.
@@ -593,4 +620,66 @@ async fn a_held_http_pair_token_count_keeps_its_retry_beside_full_regular_worker
         panic!("held token count must still get its unlisted retry toward the idle prefill");
     };
     assert!(ask(&registry, &policies, RoutingPool::HttpPrefill, Some(&hold)).is_some());
+}
+
+/// Real `Gateway::from_config` with `enable_igw: true` always mounts `HTTP_PD`, so `pools_of`
+/// hands no list for any model and waiting requests keep the once-a-second unlisted fallback.
+#[tokio::test]
+async fn from_config_with_enable_igw_hands_no_list_because_http_pd_is_mounted() {
+    let mut router_config = RouterConfig {
+        grand_central: true,
+        enable_igw: true,
+        policy_spec: Some(holding_spec(60_000, false)),
+        ..RouterConfig::default()
+    };
+    router_config.mode = RoutingMode::Regular {
+        worker_urls: Vec::new(),
+    };
+    let app = Arc::new(
+        AppContext::from_config(router_config.clone(), 60, None, None)
+            .await
+            .expect("app context"),
+    );
+    let gateway = Gateway::from_config(&ServerConfig::minimal(router_config), &app)
+        .await
+        .expect("igw gateway");
+
+    let (wreg, pol) = (&app.worker_registry, &app.policy_registry);
+    reg(
+        wreg,
+        "http://127.0.0.1:9501",
+        ConnectionMode::Http,
+        WorkerType::Regular,
+        ModelCard::new(MODEL),
+    );
+    reg(
+        wreg,
+        "grpc://127.0.0.1:9502",
+        ConnectionMode::Grpc,
+        WorkerType::Regular,
+        ModelCard::new("grpc-only"),
+    );
+    tokio::task::yield_now().await;
+
+    for name in [MODEL, "grpc-only"] {
+        gateway.single_lists().pools_of(name, &mut |phase, _| {
+            panic!("igw handed {phase:?} for {name}")
+        });
+    }
+
+    let guard = ask(wreg, pol, RoutingPool::HttpRegular, None)
+        .expect("room on http worker")
+        .into_guard(None);
+    let hold = RequestHold::default();
+    assert!(ask(wreg, pol, RoutingPool::HttpRegular, Some(&hold)).is_none());
+    let wait = placement::turn(hold, pol).expect("the request waits");
+    tokio::pin!(wait);
+
+    wreg.publish_again();
+    let turned = tokio::time::timeout(Duration::from_millis(1_500), &mut wait)
+        .await
+        .expect("igw keeps the once-a-second unlisted retry fallback")
+        .expect("a turn");
+    assert!(!turned.waits());
+    drop(guard);
 }
