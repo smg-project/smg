@@ -1153,3 +1153,41 @@ fn concurrent_registration_during_breaker_replacement_does_not_suppress_overload
     ));
     assert_eq!(take_selection_overloaded_scan_steps(), 0);
 }
+
+#[tokio::test]
+async fn a_transport_cooldown_reads_as_a_liveness_doubt() {
+    use smg_worker::health::liveness::on_request_transport_failure;
+
+    let steered = |pool: &[Arc<dyn Worker>], read| match evaluate_veto_miss(
+        pool,
+        "m",
+        STAGE_SELECTION,
+        false,
+        false,
+        false,
+        read,
+    ) {
+        VetoOutcome::Steered(worker) => worker.url().to_owned(),
+        other => panic!("{other:?}"),
+    };
+    let failed = worker("http://127.0.0.1:9891", "m");
+    on_request_transport_failure(&failed, "connection lost");
+    let sole = [Arc::clone(&failed)];
+    for read in [VetoRead::Published, VetoRead::Live] {
+        assert_eq!(
+            steered(&sole, read),
+            failed.url(),
+            "a sole worker still takes it"
+        );
+    }
+
+    let busy = worker("http://127.0.0.1:9892", "m");
+    busy.increment_load();
+    for worker in [&failed, &busy] {
+        worker.set_overloaded(true);
+    }
+    let both = [failed, Arc::clone(&busy)];
+    for read in [VetoRead::Published, VetoRead::Live] {
+        assert_eq!(steered(&both, read), busy.url(), "overload is lifted first");
+    }
+}

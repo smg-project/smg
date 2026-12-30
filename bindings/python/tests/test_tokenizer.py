@@ -1006,6 +1006,16 @@ def test_the_fingerprint_follows_the_files_and_a_pickle_refuses_changed_ones(
     assert pickle.dumps(edited) != pickled
     with pytest.raises(RuntimeError, match="changed since this tokenizer was pickled"):
         pickle.loads(pickled)
+    compat_dir = write_checkpoint(tmp_path / "compat", chat_template=None)
+    compat_template = compat_dir / "tokenizer-compat" / "chat_template.jinja"
+    compat_template.parent.mkdir()
+    compat_template.write_text("{% for message in messages %}[{{ message.content }}]{% endfor %}")
+    compat = Tokenizer(compat_dir, model=MODEL)
+    compat_pickled = pickle.dumps(compat)
+    compat_template.write_text("{% for message in messages %}<{{ message.content }}>{% endfor %}")
+    assert Tokenizer(compat_dir, model=MODEL).fingerprint != compat.fingerprint
+    with pytest.raises(RuntimeError, match="changed since this tokenizer was pickled"):
+        pickle.loads(compat_pickled)
     # A pickled path that is not there is refused, not read as a model name.
     moved = pickle.dumps(Tokenizer(write_checkpoint(tmp_path / "gpt-4o"), model=MODEL))
     (tmp_path / "gpt-4o").rename(tmp_path / "elsewhere")

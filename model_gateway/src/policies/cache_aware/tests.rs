@@ -7873,7 +7873,7 @@ fn overlap_holders_zero_alloc_across_policy_lookup_paths() {
             128,
             128,
             false,
-            Gather::TopGroup { cap: Some(32) },
+            Gather::TopGroup { cap: Some(8) },
         ),
         (
             "over_cap_128_all",
@@ -7895,7 +7895,7 @@ fn overlap_holders_zero_alloc_across_policy_lookup_paths() {
             128,
             128,
             true,
-            Gather::TopGroup { cap: Some(32) },
+            Gather::TopGroup { cap: Some(8) },
         ),
         (
             "grouped_128_all",
@@ -7917,6 +7917,9 @@ fn overlap_holders_zero_alloc_across_policy_lookup_paths() {
         let warm = CacheAwarePolicy::overlap_holders(
             &workers, &hashes, &table, &indexer, 4, gather, &info,
         );
+        if let Gather::TopGroup { cap: Some(cap) } = gather {
+            assert_eq!(warm.len(), cap, "{name}: more ties than the cap");
+        }
         drop(warm);
         let bytes = alloc_bytes_of(|| {
             let out = CacheAwarePolicy::overlap_holders(
@@ -7985,7 +7988,7 @@ fn overlap_holders_zero_alloc_across_policy_lookup_paths() {
     });
     report.push(("top_group_fallback", fallback_bytes));
 
-    // overlap_candidates_for_hashes path (called by select_from_event_index).
+    // overlap_candidates_for_hashes path (called by select_worker_event_driven).
     let tuning = default_tuning();
     let warm_cfh = CacheAwarePolicy::overlap_candidates_for_hashes(
         &workers,
@@ -8050,48 +8053,6 @@ fn overlap_holders_zero_alloc_across_policy_lookup_paths() {
 fn overlap_holders_matches_allocating_reference_across_seeded_inputs() {
     use std::collections::{BTreeMap, BTreeSet};
 
-    // Reference implementation matching the pre-PR allocating find_matches + cap_by_groups path.
-    let allocating_oracle = |workers: &[Arc<dyn Worker>],
-                             hashes: &[ContentHash],
-                             table: &PoolTable<'_>,
-                             indexer: &KvIndex,
-                             block_size: usize,
-                             info: &SelectWorkerInfo|
-     -> BTreeMap<usize, (f64, Option<(u32, u32)>)> {
-        if hashes.is_empty() {
-            return BTreeMap::new();
-        }
-        let mut overlap = indexer.find_matches(hashes, false);
-        if overlap.scores.is_empty() {
-            return BTreeMap::new();
-        }
-        let caps = indexer.cap_by_groups(hashes, block_size, &mut overlap);
-        if overlap.scores.is_empty() || !table.rows().numbered(indexer) {
-            return BTreeMap::new();
-        }
-        let mut map = BTreeMap::new();
-        for (&id, &score) in &overlap.scores {
-            if score == 0 {
-                continue;
-            }
-            let Some(idx) = table.candidate(id, workers) else {
-                continue;
-            };
-            if !crate::policies::is_pre_admitted() && !info.admits(workers[idx].routing_state()) {
-                continue;
-            }
-            map.insert(idx, (f64::from(score), None));
-        }
-        for cap in &caps {
-            if let Some(idx) = table.candidate(cap.worker, workers) {
-                if let Some(entry) = map.get_mut(&idx) {
-                    entry.1 = Some((cap.uncapped, cap.group));
-                }
-            }
-        }
-        map
-    };
-
     let info = SelectWorkerInfo::default();
     let mut seed = 0x517c_c1b7_2722_0a95u64;
     let mut next_u64 = || {
@@ -8109,6 +8070,9 @@ fn overlap_holders_matches_allocating_reference_across_seeded_inputs() {
             let indexer = Arc::new(KvIndex::chain());
             let tokens: Vec<u32> = (1..=32).collect();
             let hashes = compute_request_content_hashes(&tokens, 4);
+            // What each worker can reuse, by what is stored for it below: its score, and the depth
+            // and group of a hit that its group cuts short.
+            let mut oracle: BTreeMap<usize, (f64, Option<(u32, u32)>)> = BTreeMap::new();
             for (i, worker) in workers.iter().enumerate() {
                 let id = indexer.intern_worker(worker.url()).unwrap();
                 if i < holders {
@@ -8124,6 +8088,7 @@ fn overlap_holders_matches_allocating_reference_across_seeded_inputs() {
                         .collect();
                     let mut wb = WorkerBlocks::default();
                     indexer.apply_stored(id, &blocks, None, &mut wb).unwrap();
+                    oracle.insert(i, (depth as f64, None));
                     if grouped && i % 3 != 0 {
                         let view = indexer.groups().get_or_create(id);
                         let pairs: Vec<_> = blocks
@@ -8137,6 +8102,11 @@ fn overlap_holders_matches_allocating_reference_across_seeded_inputs() {
                             1 | 2 => depth.div_ceil(2),
                             _ => depth,
                         };
+                        if keep == 0 {
+                            oracle.remove(&i);
+                        } else if keep < depth {
+                            oracle.insert(i, (keep as f64, Some((depth as u32, 1))));
+                        }
                         if keep > 0 {
                             let retained: Vec<_> =
                                 blocks[..keep].iter().map(|b| b.seq_hash).collect();
@@ -8150,7 +8120,6 @@ fn overlap_holders_matches_allocating_reference_across_seeded_inputs() {
             }
             let table =
                 PoolTable::Workers(Arc::new(WorkersTable::build(&workers, &indexer, 1_000)));
-            let oracle = allocating_oracle(&workers, &hashes, &table, &indexer, 4, &info);
 
             // Empty hashes -> empty.
             assert!(CacheAwarePolicy::overlap_holders(
@@ -8333,7 +8302,15 @@ fn overlap_holders_matches_allocating_reference_across_seeded_inputs() {
     }
     let mut zero_scores = vec![(ids[0].0, 0u32)];
     let mut out = Vec::new();
-    CacheAwarePolicy::top_group(&workers, &table, &mut zero_scores, None, &info, &mut out);
+    CacheAwarePolicy::top_group(
+        &workers,
+        &table,
+        &mut zero_scores,
+        None,
+        &info,
+        &mut out,
+        rand::rng,
+    );
     assert!(out.is_empty());
     let mixed_zero = [(ids[0].0, 0u32), (ids[1].0, 3u32)];
     CacheAwarePolicy::all_holders(&workers, &table, &mixed_zero, None, &info, &mut out);
@@ -8651,6 +8628,82 @@ fn empty_outer_score_buf_does_not_clobber_warmed_tls() {
 }
 
 #[test]
+fn a_held_empty_result_keeps_no_scratch() {
+    use smg_external_router::metrics::handles::force_on_this_thread;
+
+    let miss = setup_lookup_fixture(8, 0, false);
+    let capped = setup_lookup_fixture(8, 1, true);
+    let holder = capped
+        .indexer
+        .worker_id(capped.workers[0].url())
+        .expect("interned");
+    let view = capped.indexer.groups().get_or_create(holder);
+    view.group_stored(1, &[SequenceHash(10_000)]);
+    view.group_removed(1, &[SequenceHash(10_000)]);
+    assert!(capped.table.rows().numbered(&capped.indexer));
+    let stale = setup_lookup_fixture(8, 1, false);
+    let gone = stale
+        .indexer
+        .worker_id(stale.workers[7].url())
+        .expect("interned");
+    stale.indexer.remove_worker(gone, WorkerBlocks::default());
+    stale
+        .indexer
+        .intern_worker("http://alloc-new:8000")
+        .unwrap();
+    assert!(!stale.table.rows().numbered(&stale.indexer));
+    let refused = setup_lookup_fixture(8, 1, false);
+    refused.workers[0].set_status(WorkerStatus::NotReady);
+    let mut outside = setup_lookup_fixture(8, 1, false);
+    outside.workers.remove(0);
+    let pool = WorkersTable::build(&outside.workers, &outside.indexer, 1_000);
+    outside.table = PoolTable::Workers(Arc::new(pool));
+    let hit = setup_lookup_fixture(32, 32, true);
+    std::thread::spawn(move || {
+        force_on_this_thread(Some(true));
+        let info = SelectWorkerInfo::default();
+        let look = |fixture: &LookupFixture, gather: Gather| {
+            CacheAwarePolicy::overlap_holders(
+                &fixture.workers,
+                &fixture.hashes,
+                &fixture.table,
+                &fixture.indexer,
+                4,
+                gather,
+                &info,
+            )
+        };
+        let all = Gather::All { cap: None };
+        for (name, outer) in [
+            ("miss", &miss),
+            ("capped", &capped),
+            ("stale", &stale),
+            ("refused", &refused),
+            ("outside the pool", &outside),
+        ] {
+            let found = !outer
+                .indexer
+                .find_matches(&outer.hashes, false)
+                .scores
+                .is_empty();
+            assert_eq!(found, name != "miss", "{name}: the index knows a holder");
+            for gather in [all, Gather::TopGroup { cap: None }] {
+                drop_scratch_with_caps(1, 0);
+                let empty = look(outer, gather);
+                assert!(empty.is_empty(), "{name}");
+                assert_eq!(look(&hit, all).len(), 32, "{name}");
+                drop(empty);
+                let bytes = alloc_bytes_of(|| assert_eq!(look(&hit, all).len(), 32));
+                assert_eq!(bytes, 0, "{name}: the next lookup allocates again");
+            }
+        }
+        force_on_this_thread(None);
+    })
+    .join()
+    .unwrap();
+}
+
+#[test]
 fn holders_at_draws_full_cap_from_eligible_ties_in_partial_pool() {
     use std::collections::BTreeSet;
 
@@ -8805,6 +8858,8 @@ fn top_group_draw_leaves_out_shallower_holders_when_too_few_ties_are_in_the_pool
 
 #[test]
 fn top_group_reads_each_tie_once_and_falls_back_to_the_deepest_holders_left() {
+    use rand::{rngs::StdRng, SeedableRng};
+
     let info = SelectWorkerInfo::default();
     let urls: Vec<String> = (0..15)
         .map(|i| format!("http://left-w{i:02}:8000"))
@@ -8820,6 +8875,7 @@ fn top_group_reads_each_tie_once_and_falls_back_to_the_deepest_holders_left() {
         .collect();
     let named_table = Arc::new(NamedTable::build(&list, &indexer, 1_000));
     let stranger = make_worker("http://left-other:8000");
+    let seeds = Cell::new(0u64);
     // A read of a holder whose place another worker has is counted, and gives no candidate.
     let top = |gone: std::ops::Range<usize>, cap: Option<usize>| -> (Vec<usize>, f64, u64) {
         let mut workers = list.to_vec();
@@ -8834,7 +8890,10 @@ fn top_group_reads_each_tie_once_and_falls_back_to_the_deepest_holders_left() {
             misplaced: &misplaced,
         };
         let mut out = Vec::new();
-        CacheAwarePolicy::top_group(&workers, &table, &mut pairs.clone(), cap, &info, &mut out);
+        seeds.set(seeds.get() + 1);
+        let make_rng = || StdRng::seed_from_u64(seeds.get());
+        let mut pairs = pairs.clone();
+        CacheAwarePolicy::top_group(&workers, &table, &mut pairs, cap, &info, &mut out, make_rng);
         let depth = out[0].raw_score;
         assert!(out.iter().all(|c| c.raw_score == depth), "one depth");
         let got = out.iter().map(|c| c.idx).collect();

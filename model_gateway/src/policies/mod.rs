@@ -52,7 +52,7 @@ pub use consistent_hashing::ConsistentHashingPolicy;
 pub use dp_min_token::MinimumTokensPolicy;
 pub use factory::PolicyFactory;
 pub use least_load::LeastLoadPolicy;
-pub(crate) use lent_trees::{EngineCaches, LentTrees};
+pub(crate) use lent_trees::{CopyTrees, EngineCaches, LentTrees};
 pub use manual::{ManualConfig, ManualPolicy};
 pub use passthrough::PassthroughPolicy;
 pub use power_of_two::PowerOfTwoPolicy;

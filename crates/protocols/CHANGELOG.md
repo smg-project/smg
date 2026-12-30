@@ -75,6 +75,8 @@ All notable changes to `openai-protocol` are recorded here, newest first.
   `ProviderProfile::validate_responses_reasoning_effort` for gRPC Responses effort validation.
   It returns the level the model takes, or refuses `none`, for GLM-5.3 too: the model cannot
   switch thinking off, and its template read the value as its deepest level.
+  `ProviderProfile::validate_messages_effort` does the same for a Messages
+  `output_config.effort`.
 - `ProviderProfile::for_resolved_model`, `ProviderProfile::responses_reasoning_effort`,
   `ProviderProfile::prepare_resolved_chat`, and (under `axum`)
   `validated::validation_error_response`. The first selects the profile a route applies given a
