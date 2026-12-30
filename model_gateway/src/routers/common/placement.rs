@@ -3514,6 +3514,7 @@ fn unpairable(
 }
 
 struct PairGates<'a> {
+    retained: Option<[u32; 2]>,
     prefills: &'a [Arc<dyn Worker>],
     decodes: &'a [Arc<dyn Worker>],
     capacity: Option<&'a PrefillSelectionContext<'a>>,
@@ -3535,12 +3536,18 @@ impl PairAdmission for PairGates<'_> {
         let Some(capacity) = self.capacity else {
             return true;
         };
+        if self.retained.is_some_and(|[p, _]| p as usize != prefill) {
+            return true;
+        }
         self.prefills
             .get(prefill)
             .is_some_and(|worker| capacity.has_capacity(worker))
     }
 
     fn has_room(&self, decode: usize) -> bool {
+        if self.retained.is_some_and(|[_, d]| d as usize != decode) {
+            return true;
+        }
         self.decodes
             .get(decode)
             .is_some_and(|worker| pd_admission::has_free_room(worker.as_ref()))
@@ -3608,8 +3615,25 @@ impl PairAdmission for ClaimedGates<'_> {
     }
 }
 
+/// Exclude every rank of each refused encoder without scanning the serving pool.
+fn tried_encode_positions(snap: &ModelWorkerSnapshot, tried: &[String]) -> Vec<u32> {
+    let Some(idx) = snap.routing().pool_member_index(RoutingPool::GrpcEncode) else {
+        return Vec::new();
+    };
+    let pool = snap.pool(RoutingPool::GrpcEncode);
+    let mut out: Vec<u32> = tried
+        .iter()
+        .flat_map(|u| snap.routing().ranks_at(RoutingPool::GrpcEncode, u))
+        .filter_map(|w| idx.position_of(pool, w)?.try_into().ok())
+        .collect();
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct EncodeAsk<'a> {
+    pub retained: Option<[u32; 2]>,
     pub generation: &'a ModelWorkerSnapshot,
     pub columns: &'a EncodeColumns,
     pub items: EncodeItems<'a>,
@@ -3649,7 +3673,10 @@ fn with_pair_request<'e, R>(
     use std::cell::Cell;
 
     let ([prefill, decode], classes) = pairs.lent();
+    let encode = encode.map(Into::into);
+    let retained = encode.and_then(|e| e.retained);
     let gates = PairGates {
+        retained,
         prefills: prefill.workers,
         decodes: decode.workers,
         capacity: prefill_capacity,
@@ -3664,21 +3691,24 @@ fn with_pair_request<'e, R>(
         None => &gates,
     };
     let lists = PairLists::of(prefill, decode, classes, admission);
-    let (mut tried, mut decodes_tried) = (TriedIds::new(), TriedIds::new());
-    let (prefills, decodes) = pairs.wire.pools();
-    tried_ids(pairs.generation(), prefills, inputs.tried, &mut tried);
-    tried_ids(
-        pairs.generation(),
-        decodes,
-        inputs.tried,
-        &mut decodes_tried,
-    );
-    tried.append(&mut decodes_tried);
+    let mut tried = TriedIds::new();
+    if retained.is_some() {
+        use smg_grand_central::engine::WorkerId;
+        // Settlement still needs the tried engine if it left during backoff.
+        tried.extend(inputs.tried.iter().map(|url| WorkerId::from_address(url)));
+    } else {
+        let mut side = TriedIds::new();
+        let (prefills, decodes) = pairs.wire.pools();
+        tried_ids(pairs.generation(), prefills, inputs.tried, &mut tried);
+        tried_ids(pairs.generation(), decodes, inputs.tried, &mut side);
+        tried.append(&mut side);
+    }
     let ring;
     let lacking = Cell::new(None);
     let block = Cell::new(None);
     let lifted = Cell::new(LiftedVeto::None);
     let paid = Cell::new(inputs.paid_admission.map(Arc::clone));
+    let excluded;
     let mut request = match encode {
         None => {
             let sides = [Phase::Prefill, Phase::Decode];
@@ -3693,7 +3723,6 @@ fn with_pair_request<'e, R>(
             )
         }
         Some(encode) => {
-            let encode: EncodeAsk<'_> = encode.into();
             let sides = [Phase::Encode, Phase::Prefill, Phase::Decode];
             ring = ModelRing::of(engine, policies, model_id, encode.generation, &sides);
             let mut lists = EncodeLists::of(
@@ -3703,8 +3732,19 @@ fn with_pair_request<'e, R>(
                 &encode.columns.prefill_classes,
             );
             lists.prepared_input = encode.columns.prepared_input;
+            if let Some([p, d]) = &retained {
+                lists.pair.prefill_places = Some(std::slice::from_ref(p));
+                lists.pair.decode_places = Some(std::slice::from_ref(d));
+                excluded = tried_encode_positions(encode.generation, inputs.tried);
+                lists.encoders_stalled = &excluded;
+                lists.encoders_held = &excluded;
+            }
             let lists = WorkerLists::Encode(lists);
             let mut request = place_request(model_id, lists, &inputs, &tried, wire, stated);
+            if retained.is_some() {
+                request.pair_already_targeted = true;
+                request.admits = None;
+            }
             request.encode = Some(encode.items);
             request.media = encode.media;
             request.demands.references = encode.references;
@@ -3719,7 +3759,12 @@ fn with_pair_request<'e, R>(
     if inputs.paid_admission.is_some() {
         request.paid_admission = Some(&paid);
     }
-    request.attempt = u8::try_from(inputs.tried.len().div_ceil(2)).unwrap_or(u8::MAX);
+    let attempts = if request.pair_already_targeted {
+        inputs.tried.len()
+    } else {
+        inputs.tried.len().div_ceil(2)
+    };
+    request.attempt = u8::try_from(attempts).unwrap_or(u8::MAX);
     request.decode_again = true;
     // An ask made again at this attempt says so: the engine then judges
     // and charges the request at its first ask alone.
