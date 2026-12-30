@@ -68,6 +68,15 @@ impl Ranked {
         let degraded = self.tables.lane_metrics()[&row].1;
         (degraded, (summary.live, summary.resyncing))
     }
+
+    /// A duplicate worker takes rank 1 over from `upper`, which leaves; names the duplicate's row.
+    fn takes_over(&self, upper: WorkerId) -> WorkerId {
+        let again = self.write(rank_facts(AGAIN, URL, 1));
+        let objects = &self.host.objects;
+        let revision = objects.read_row(upper).expect("the row").revision;
+        assert!(objects.remove(&self.store, upper, revision).is_some());
+        again
+    }
 }
 
 #[test]
@@ -113,11 +122,7 @@ fn a_lane_that_begins_behind_a_partial_chunk_starts_partial_whatever_laid_it() {
         }),
         ("its model changed", &|f, _| f.write(renamed.clone())),
         ("a duplicate took the rank over", &|f, upper| {
-            let again = f.write(rank_facts(AGAIN, URL, 1));
-            let objects = &f.host.objects;
-            let revision = objects.read_row(upper).expect("the row").revision;
-            assert!(objects.remove(&f.store, upper, revision).is_some());
-            again
+            f.takes_over(upper)
         }),
     ];
     for (name, lays) in laid {
@@ -147,10 +152,9 @@ fn what_ends_a_standing_rows_mark_ends_it_for_one_that_begins_later() {
                 f.upper();
             }
             f.snapshot(7, 10, true);
-            let last = (1, sequence);
-            // A lane asks for a gap's replay first.
-            if f.brings(publisher, last, data.clone()) != BatchOutcome::Applied && stands {
-                f.brings(publisher, last, data.clone());
+            // Twice in both cases, as the replay that a gap asks for brings the batch again.
+            for _ in 0..2 {
+                f.brings(publisher, (1, sequence), data.clone());
             }
             let upper = f.upper();
             f.brings(publisher, (1, sequence + 1), store(2));
@@ -169,8 +173,12 @@ fn what_ends_a_standing_rows_mark_ends_it_for_one_that_begins_later() {
     f.snapshot(7, 10, true);
     let newer = f.feed_at(URL);
     let upper = f.upper();
+    let same = BatchFacts {
+        publisher_incarnation: 7,
+        ..facts(11)
+    };
     for rank in [0, 1] {
-        let sent = newer.admit(f.lower, rank, facts(11), &wide(1, 16));
+        let sent = newer.admit(f.lower, rank, same, &wide(1, 16));
         assert_eq!(sent, BatchOutcome::Applied);
     }
     assert_eq!(f.seen(upper), WHOLE, "a newer feed");
@@ -187,16 +195,25 @@ fn a_standing_rows_mark_that_ended_stays_ended() {
         assert_eq!(f.brings(0, (1, sequence), store(1)), BatchOutcome::Applied);
         assert_eq!(f.seen(upper), WHOLE);
     }
+    let again = f.takes_over(upper);
+    assert_eq!(f.brings(0, (1, 7), store(1)), BatchOutcome::Applied);
+    assert_eq!(f.seen(again), WHOLE, "a row that took the rank over");
 }
 
 #[test]
 fn a_partial_chunk_stands_until_the_relay_or_the_engine_says_more_of_its_rank() {
-    let between: [(&str, Happens); 5] = [
+    let between: [(&str, Happens); 7] = [
         ("a stream that resumes", &|f| f.sink.reconnected(f.lower)),
         ("batches with a gap", &|f| {
             for sequence in [11, 14, 15] {
                 f.brings(7, (1, sequence), store(1));
             }
+        }),
+        ("a clear behind a gap", &|f| {
+            f.brings(7, (1, 14), clear(None));
+        }),
+        ("an old batch with a clear that the index applies", &|f| {
+            f.brings(7, (1, 9), clear(Some("engine")));
         }),
         ("a clear of rank 0", &|f| {
             f.brings(7, (0, 11), clear(None));

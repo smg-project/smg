@@ -32,8 +32,13 @@ mod tests;
 /// no lane until a later statement of it finds a place.
 pub const INDEX_WORKERS: usize = 1_024;
 
-trait Blocks {
+pub(super) trait Blocks {
     fn cleared(&mut self);
+}
+
+/// The blocks of a cursor that no lane holds.
+impl Blocks for () {
+    fn cleared(&mut self) {}
 }
 
 struct Held {
@@ -157,7 +162,7 @@ fn admitted<B: Blocks>(
     admitted_with(cursor, blocks, facts, facts.clears)
 }
 
-fn admitted_with<B: Blocks>(
+pub(super) fn admitted_with<B: Blocks>(
     cursor: &mut RankCursor,
     blocks: &mut B,
     facts: BatchFacts,

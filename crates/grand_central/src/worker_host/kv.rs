@@ -34,9 +34,10 @@ use smg_worker::{
 };
 
 use super::{
+    kv_cursor::RankCursor,
     kv_tables::{
-        AdmitFacts, ApplyError, CachedLane, ChainBlockMap, KvTables, LaneWriter, SequenceHash,
-        StoredBlock, WorkerGroups,
+        admitted_with, AdmitFacts, ApplyError, CachedLane, ChainBlockMap, KvTables, LaneWriter,
+        SequenceHash, StoredBlock, WorkerGroups,
     },
     Objects,
 };
@@ -310,9 +311,9 @@ struct Feed {
     /// until then. Steady-state stores skip the `sizes`, `feeds` and `tables` locks on it.
     learned_size: AtomicU64,
     has_other_ranks: AtomicBool,
-    /// The ranks that the relay knows only in part, each with the publisher it said so of. A lane
-    /// that begins behind that chunk lacks the same blocks.
-    partial: Mutex<FxHashMap<u16, u64>>,
+    /// For each rank that the relay knows only in part, the cursor that a lane standing since that
+    /// chunk would have. A lane that begins behind the chunk lacks the same blocks.
+    partial: Mutex<FxHashMap<u16, RankCursor>>,
 }
 
 /// Whether the index applies the event as a clear.
@@ -325,18 +326,23 @@ fn empties(event: &KvCacheEvent) -> bool {
 }
 
 impl Feed {
-    /// Called for each batch, whether or not a row stands for its rank.
-    fn hears(&self, rank: u16, facts: BatchFacts, batch: &KvEventBatch) {
-        let publisher = facts.publisher_incarnation;
+    /// Called for each batch, whether or not a row stands for its rank: the rank's cursor takes it
+    /// as a lane's does. Answers whether the rank is still known only in part.
+    fn hears(&self, rank: u16, facts: BatchFacts, batch: &KvEventBatch) -> bool {
         let mut partial = self.partial.lock();
         if facts.snapshot.is_some_and(|chunk| chunk.unknown_before) {
-            partial.insert(rank, publisher);
-        } else if let Some(&said_by) = partial.get(&rank) {
-            let anew = facts.snapshot.is_some() || facts.sequence <= 1 || publisher != said_by;
-            if anew || batch.events.iter().any(empties) {
-                partial.remove(&rank);
-            }
+            partial.entry(rank).or_default();
         }
+        let Some(cursor) = partial.get_mut(&rank) else {
+            return false;
+        };
+        let clears_cache = facts.clears || batch.events.iter().any(empties);
+        let _ = admitted_with(cursor, &mut (), facts, clears_cache);
+        let marked = cursor.view().degraded;
+        if !marked {
+            partial.remove(&rank);
+        }
+        marked
     }
 }
 
@@ -731,19 +737,21 @@ impl KvAdapter {
     fn admit_under(
         &self,
         id: WorkerId,
-        place: (WorkerId, u16),
+        (row, rank): (WorkerId, u16),
         feed: &Arc<Feed>,
         applied: Arc<AppliedCell>,
         facts: BatchFacts,
         batch: &KvEventBatch,
     ) -> BatchOutcome {
-        self.admit_under_ref(id, place, feed, &applied, facts, batch)
+        let partial = feed.partial.lock().contains_key(&rank);
+        self.admit_under_ref(id, (row, rank, partial), feed, &applied, facts, batch)
     }
 
+    /// `partial`: what [`Feed::hears`] answered for this batch.
     fn admit_under_ref(
         &self,
         id: WorkerId,
-        (row, rank): (WorkerId, u16),
+        (row, rank, partial): (WorkerId, u16, bool),
         feed: &Arc<Feed>,
         applied: &AppliedCell,
         facts: BatchFacts,
@@ -762,7 +770,7 @@ impl KvAdapter {
         let facts = AdmitFacts {
             batch: facts,
             clears_cache,
-            partial: feed.partial.lock().contains_key(&rank),
+            partial,
         };
         let mut record = None;
         let mut stats = None;
@@ -896,26 +904,33 @@ impl KvEventSink for KvAdapter {
         let Some(feed) = feeds.get(&id).filter(|feed| self.stands(feed)) else {
             return BatchOutcome::Skipped;
         };
-        feed.hears(rank, facts, batch);
+        let partial = feed.hears(rank, facts, batch);
         let Some(row) = self.routed(id, rank) else {
             return BatchOutcome::Skipped;
         };
+        let place = (row, rank, partial);
         let written = self.written_view.load();
         if let Some(entry) = written.get(&row) {
             if entry.stream == id
                 && (row == id || written.get(&id).is_some_and(|own| own.stream == id))
             {
-                return self.admit_under_ref(id, (row, rank), feed, &entry.applied, facts, batch);
+                return self.admit_under_ref(id, place, feed, &entry.applied, facts, batch);
             }
         }
         drop(written);
         let Some(applied) = self.applied(id, (row, rank)) else {
             return BatchOutcome::Skipped;
         };
-        self.admit_under_ref(id, (row, rank), feed, &applied, facts, batch)
+        self.admit_under_ref(id, place, feed, &applied, facts, batch)
     }
 
     fn reconnected(&self, id: WorkerId) {
+        let feeds = self.feeds_view.load();
+        if let Some(feed) = feeds.get(&id).filter(|feed| self.stands(feed)) {
+            for cursor in feed.partial.lock().values_mut() {
+                cursor.reconnected();
+            }
+        }
         for (row, applied) in self.written_by(id) {
             let locked = applied.state.lock();
             if self.closed(&locked) {
