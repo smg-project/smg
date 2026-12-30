@@ -629,6 +629,7 @@ It is read from the engine at each scrape.
 Three series compare both sides of a binding's [`shadow`](policy-spec.md#a-shadow) on streamed requests, by `model`, `binding` and `side` (`live` or `shadow`).
 Both sides are recorded only for streamed requests whose copy was sent.
 `binding` is the binding's position in the policy spec from 0, and `15` stands for every binding from the sixteenth on.
+A copy to a named set of shadow workers has the label `set` too, on both sides and in `smg_mirror_dropped_total`.
 
 | Series | What it holds |
 |---|---|
@@ -647,7 +648,7 @@ A copy that was sent counts in `smg_worker_requests_total` of the worker that go
 
 | `reason` | What happened |
 |---|---|
-| `too_many` | 1,024 copies were in flight. |
+| `too_many` | 1,024 copies to the set were in flight. |
 | `too_many_bytes` | The bodies, prompts, headers and request ids that the copies hold would pass 64 MiB. |
 | `no_worker` | No worker of the `shadow` can take a request. |
 | `refused` | The profile refused the copy, or the request names a live worker. |

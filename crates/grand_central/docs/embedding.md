@@ -1134,8 +1134,11 @@ These calls belong to a host's own code, not to a spec.
   Where a new spec gives an equal one (`PolicySpec::digest`), the second engine needs no change.
 
 - At a request's first send it asks the live engine: `InProcess::copied_under`, with the `PlaceRequest` that placed the request.
-  The answer is the place of the binding whose `shadow` gets a copy, or `None`.
+  The answer is `None`, or the binding whose `shadow` gets a copy and whether that `shadow` has `labels`.
   A request over a pair's lists and a retry get none.
+
+- Where the `shadow` has no `labels`, the host sends one copy to each set of `WorkerRegistry::shadow_sets`.
+  An engine of that set's own places it.
 
 - The second engine places the copy with `InProcess::place`, and the host sends it.
   The host keeps the live request from waiting for the copy, bounds the copies in flight, and counts the ones it drops.

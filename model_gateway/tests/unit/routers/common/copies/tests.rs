@@ -1,13 +1,25 @@
-use super::Copies;
+use super::{Arc, Copies};
 
-/// The places and the bytes that no copy holds.
+/// The places and the bytes that no copy to the set that a `shadow` names by `labels` holds.
 pub(crate) fn free(copies: &Copies) -> (usize, usize) {
-    let (places, bytes) = (&copies.places, &copies.bytes);
-    (places.available_permits(), bytes.available_permits())
+    free_of(copies, "")
+}
+
+pub(crate) fn free_of(copies: &Copies, set: &str) -> (usize, usize) {
+    let set = copies.set(Arc::from(set));
+    (
+        set.places.available_permits(),
+        set.bytes.available_permits(),
+    )
 }
 
 /// Takes `places` and `bytes` as copies in flight do.
-pub(crate) fn hold(copies: &'static Copies, places: u32, bytes: u32) -> impl Sized {
-    let held = copies.places.try_acquire_many(places).expect("places");
-    (held, copies.bytes.try_acquire_many(bytes).expect("bytes"))
+pub(crate) fn hold(copies: &Copies, places: u32, bytes: u32) -> impl Sized {
+    hold_in(copies, "", places, bytes)
+}
+
+pub(crate) fn hold_in(copies: &Copies, set: &str, places: u32, bytes: u32) -> impl Sized {
+    let set = copies.set(Arc::from(set));
+    let held = set.places.try_acquire_many(places).expect("places");
+    (held, set.bytes.try_acquire_many(bytes).expect("bytes"))
 }

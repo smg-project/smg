@@ -51,7 +51,7 @@ use crate::{
     rl_adapter,
     routers::{
         common::{
-            copies::Copies,
+            copies::{Copies, CopySpecs},
             openai_bridge::FormatRegistry,
             overload, pd_admission,
             placement::NO_PLAN_BOUND_CODE,
@@ -840,16 +840,19 @@ impl AppContextBuilder {
         // The policy document is checked first, before the stores, storage hooks and listeners, so
         // a refused document ends the start in its own words.
         let (policy, policy_stages, caps) = Self::spec_checked(&router_config, policy_stages)?;
+        let policy_stages = policy_stages.map(Arc::new);
         ConfigValidator::validate_grand_central_address(&router_config)
             .map_err(|refused| format!("Grand Central: {refused}"))?;
         let under_controller = router_config.grand_central_address.is_some();
         let mut copies = None;
         if let Some(document) = policy.as_ref().and_then(|(spec, _)| spec.for_copies()) {
-            let stock = router_config.stage_table(None);
-            let stages = policy_stages.as_ref().unwrap_or(&stock);
-            let spec = router_config.hosted_policy(&document, stages);
-            let spec = spec.map_err(|refused| format!("Grand Central: {refused}"))?;
-            copies = Some(Box::new((document, spec)));
+            let stock = || Arc::new(router_config.stage_table(None));
+            let stages = policy_stages.clone().unwrap_or_else(stock);
+            let spec = router_config.hosted_policy(&document, &stages);
+            spec.map_err(|refused| format!("Grand Central: {refused}"))?;
+            let config = router_config.clone();
+            let specs: CopySpecs = Box::new(move |own| config.hosted_policy(own, &stages).ok());
+            copies = Some((document, specs));
         }
         let supplied = router_config.policy_spec.is_some();
         let (respec, pushed_stages) = match (policy.is_some(), under_controller) {
@@ -1159,7 +1162,7 @@ impl AppContextBuilder {
     fn with_engine(
         self,
         policy: Option<(PolicySpec, AppliedSpec)>,
-        copies: Option<Box<(PolicySpec, AppliedSpec)>>,
+        copies: Option<(PolicySpec, CopySpecs)>,
         respec: Option<Respec>,
         pushed: bool,
     ) -> Result<Self, String> {
@@ -1191,9 +1194,9 @@ impl AppContextBuilder {
             Self::engine_caches(&document, &spec, events, policies, registry, later),
         );
         Self::start_engine(spec, data, policies, registry, respec)?;
-        if let Some((document, spec)) = copies.map(|own| *own) {
+        if let Some((document, specs)) = copies {
             let (workers, loads) = (Arc::clone(registry), monitor.subscribe());
-            let copies = Copies::start(&document, spec, workers, Some(loads), events.cloned());
+            let copies = Copies::of(document, specs, workers, Some(loads), events.cloned());
             policies.copies.get_or_init(|| Box::leak(Box::new(copies)));
         }
         Ok(self)
@@ -1201,11 +1204,11 @@ impl AppContextBuilder {
 
     fn respec(
         config: &RouterConfig,
-        stages: Option<StageRegistry>,
+        stages: Option<Arc<StageRegistry>>,
         caps: Option<SchedulerSettings>,
     ) -> Respec {
         let config = config.clone();
-        let stages = stages.unwrap_or_else(|| config.stage_table(None));
+        let stages = stages.unwrap_or_else(|| Arc::new(config.stage_table(None)));
         Box::new(move |labels, generation| {
             config.hosted_policy_with_caps(labels, generation, &stages, caps.as_ref())
         })
@@ -1252,7 +1255,7 @@ impl AppContextBuilder {
     fn with_worker_follower(
         mut self,
         config: &RouterConfig,
-        stages: Option<StageRegistry>,
+        stages: Option<Arc<StageRegistry>>,
         caps: Option<SchedulerSettings>,
     ) -> Result<Self, String> {
         let Some(address) = &config.grand_central_address else {
@@ -1311,6 +1314,8 @@ impl AppContextBuilder {
             let mut keeper = LinkKeeper::start(peer, store, Arc::clone(&objects), move || {
                 followed_windows.drain(&followed_registry, &followed_objects);
             });
+            // Under a controller there are no copies, which alone would share the stages.
+            let stages = stages.and_then(Arc::into_inner);
             let stages = stages.unwrap_or_else(|| config.stage_table(None));
             let denied = config.denied_view_headers().map(str::to_owned);
             keeper.link().say_breaker_vetoes();
@@ -1333,7 +1338,7 @@ impl AppContextBuilder {
     fn with_spec_watch(
         mut self,
         config: &RouterConfig,
-        stages: Option<StageRegistry>,
+        stages: Option<Arc<StageRegistry>>,
         caps: Option<SchedulerSettings>,
     ) -> Self {
         let (Some(_), Some(path)) = (&config.policy_spec, &config.policy_spec_path) else {
@@ -1352,7 +1357,7 @@ impl AppContextBuilder {
             let asks =
                 document.explain.sample != 0 || document.issued_session_headers().next().is_some();
             edited.policy_spec = Some(document);
-            let checked = Self::policy_in_force(&edited, stages.as_ref(), caps.as_ref())?;
+            let checked = Self::policy_in_force(&edited, stages.as_deref(), caps.as_ref())?;
             if edited.policy_spec.as_ref().and_then(for_copies) != copied {
                 return Err("Grand Central: the edit changes the workers of a `shadow`, or what its copies are placed by: this gateway reads both at its start alone: restart it".to_owned());
             }

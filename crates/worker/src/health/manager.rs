@@ -46,7 +46,7 @@ use crate::{
         error::{WorkerError, WorkerResult},
     },
     jobs::{WorkerJobAsker, WorkerJobs},
-    labels::DISCOVERY_PROVIDER_LABEL,
+    labels::{shadow_set, DISCOVERY_PROVIDER_LABEL},
     load::{
         metrics_aggregator::{self, MetricPack},
         state::LoadSnapshot,
@@ -2913,6 +2913,7 @@ impl WorkerManager {
         version: &str,
     ) -> WorkerLoadResponse {
         let mut workers = worker_registry.get_all();
+        workers.retain(|worker| shadow_set(worker.as_ref()).is_none());
         workers.sort_by(|a, b| a.url().cmp(b.url()));
 
         let now = tokio::time::Instant::now().into_std();

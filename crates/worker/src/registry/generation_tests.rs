@@ -9,12 +9,14 @@ use async_trait::async_trait;
 
 use super::*;
 use crate::{
-    connection::engine::EngineConnection,
+    connection::engine::{EngineConnection, NoConnector},
     health::{circuit_breaker::CircuitState, resilience::ResolvedResilience},
     identity::{
         basic::{ConnectionMode, WorkerMetadata},
+        builder::BasicWorkerBuilder,
         error::WorkerResult,
     },
+    labels::SHADOW_LABEL,
     runtime::WorkerRuntime,
     test_support::ready_worker,
     worker::{WorkerStatus, WorkerType},
@@ -92,6 +94,48 @@ fn the_first_global_read_after_a_write_builds_nothing() {
     check(1);
     registry.remove(&id).expect("remove");
     check(0);
+}
+
+#[test]
+fn a_shadow_worker_is_in_its_set_alone() {
+    let registry = WorkerRegistry::<Counted>::new();
+    let labelled = |url: &str, set: &str| {
+        let worker = BasicWorkerBuilder::<NoConnector>::new(url).models(vec![ModelCard::new("m")]);
+        Arc::new(worker.label(SHADOW_LABEL, set).build()) as Arc<dyn Worker>
+    };
+    let urls = |list: &[Arc<dyn Worker>]| -> Vec<String> {
+        list.iter().map(|worker| worker.url().to_owned()).collect()
+    };
+    let shows = |live: &[&str], sets: &[(&str, &str)]| {
+        assert_eq!(urls(&registry.get_by_model("m")), live);
+        assert_eq!(registry.global_generation().members().len(), live.len());
+        assert_eq!(registry.get_by_type(WorkerType::Regular).len(), live.len());
+        let shown = registry.shadow_sets("m").into_iter();
+        let shown: Vec<_> = shown
+            .map(|(name, set)| (name, urls(set.members())))
+            .collect();
+        let sets = sets
+            .iter()
+            .map(|&(name, url)| (name.into(), vec![url.to_owned()]));
+        assert_eq!(shown, sets.collect::<Vec<_>>());
+    };
+    let (a, b, c) = ("http://a:8000", "http://b:8000", "http://c:8000");
+    let joined = registry.register(labelled(b, "new")).expect("register");
+    shows(&[], &[("new", b)]);
+    registry.register(ready_worker(a, "m")).expect("register");
+    let other = registry.register(labelled(c, "flags")).expect("register");
+    shows(&[a], &[("flags", c), ("new", b)]);
+    assert!(registry.replace(&other, labelled(c, "")));
+    shows(&[a], &[("new", b)]);
+    assert!(registry.replace(&other, ready_worker(c, "m")));
+    shows(&[a, c], &[("new", b)]);
+    assert!(registry.replace(&other, labelled(c, "new2")));
+    registry.remove(&joined).expect("remove");
+    shows(&[a], &[("new2", c)]);
+    let moved = registry.get(&other).expect("registered");
+    assert!(registry.refresh_models(&moved, vec![ModelCard::new("n")]));
+    shows(&[a], &[]);
+    assert_eq!(registry.shadow_sets("n").len(), 1);
 }
 
 #[test]

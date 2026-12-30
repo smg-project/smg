@@ -42,10 +42,7 @@ fn refused(change: impl FnOnce(&mut Value)) -> String {
 fn a_shadow_is_taken_where_its_host_sends_the_copies() {
     let document = document(|_| {});
     let shadow = document.bindings[1].shadow.as_ref().expect("the shadow");
-    assert_eq!(
-        shadow.percent, 100,
-        "each request, where no share is written"
-    );
+    assert_eq!(shadow.percent, None, "each request is copied");
     AppliedSpec::validate_in(&document, &sending(), &[]).expect("the document validates");
 
     let silent = StageRegistry::builtin().holding_labels();
@@ -164,8 +161,9 @@ fn a_shadows_own_fields_are_read_by_their_place() {
         );
     }
     assert_eq!(
-        shadow("labels", json!([])),
-        "bindings[1].shadow.labels = [] is not a list of one label or more"
+        refused(|document| document["bindings"][1]["shadow"] = json!({})),
+        "bindings[1].shadow.percent = null is not a share from 1 to 100, which a `shadow` with \
+         no `labels` must write"
     );
     assert_eq!(
         shadow("labels", json!(["lane=trial", "lane=next"])),
@@ -180,6 +178,19 @@ fn a_shadows_own_fields_are_read_by_their_place() {
         "bindings[1].shadow.labels = [\"lane=live\", \"lane=trial\"] is not a list that a worker \
          can carry whole: it has one value of a key"
     );
+}
+
+#[test]
+fn a_shadow_with_no_labels_leaves_the_live_workers_as_they_are() {
+    let document = document(|document| {
+        document["bindings"][0]["labels"] = json!([]);
+        document["bindings"][1]["labels"] = json!([]);
+        document["bindings"][1]["shadow"] = json!({ "percent": 10 });
+    });
+    AppliedSpec::validate_in(&document, &sending(), &[]).expect("the document validates");
+    let copies = document.for_copies().expect("a binding has a shadow");
+    assert!(copies.bindings.len() == 1 && copies.bindings[0].labels.is_empty());
+    AppliedSpec::validate_in(&copies, &sending(), &[]).expect("the document validates");
 }
 
 #[test]

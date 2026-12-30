@@ -425,13 +425,13 @@ impl AppliedSpec {
         self.built_from.view.block_size
     }
 
-    /// The binding whose `shadow` gets copies of `model`'s requests, by its place, and the share.
+    /// The binding whose `shadow` gets copies of `model`'s requests, by its place, and that.
     #[cfg(feature = "in-process")]
-    pub(crate) fn copied_under(&self, model: &str) -> Option<(u32, u8)> {
+    pub(crate) fn copied_under(&self, model: &str) -> Option<(u32, &CopySpec)> {
         let at = self.engine.binding_position(model, Phase::Single)?;
         let copied = &self.copied.0;
         let own = copied.binary_search_by_key(&at, |(copied, _)| *copied);
-        Some((at, copied.get(own.ok()?)?.1.percent))
+        Some((at, &copied.get(own.ok()?)?.1))
     }
 
     /// What tells the sets of workers that the `shadow`s name from another document's.
@@ -452,7 +452,9 @@ impl AppliedSpec {
             held.get(key)
                 .is_some_and(|held| value.is_none_or(|value| value == held))
         };
-        let of_one = |(_, shadow): &(u32, CopySpec)| shadow.labels.iter().all(met);
+        let of_one = |(_, shadow): &(u32, CopySpec)| {
+            !shadow.labels.is_empty() && shadow.labels.iter().all(met)
+        };
         sets.map(|sets| (sets, copied.iter().any(of_one)))
     }
 

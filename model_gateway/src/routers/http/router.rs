@@ -1,5 +1,6 @@
 use std::{
     borrow::{Borrow, Cow},
+    cell::LazyCell,
     convert::Infallible,
     error::Error as _,
     future::Future,
@@ -1368,14 +1369,15 @@ impl Router {
         Self::with_attempt_inputs(attempt, Reask::Fresh, |inputs, request| {
             let stated = placement::Stated::of_limit(request.max_output_tokens());
             let live = policies.engine().filter(|_| inputs.tried.is_empty());
-            let binding = live.and_then(|live| {
+            let under = live.and_then(|live| {
                 let ask = |request: &PlaceRequest<'_>| live.copied_under(request);
-                let workers = &self.worker_registry;
-                placement::with_copy_request(live, workers, policies, served, &inputs, stated, ask)
+                let list = self.worker_registry.get_routing_snapshot(served);
+                placement::with_copy_request(live, &list, policies, served, &inputs, stated, ask)
             });
-            let Some(binding) = binding else {
+            let Some((binding, by_labels)) = under else {
                 return;
             };
+            let sets = copies.sets(by_labels, served);
             let reason = match (attempt.scope, request.get_model()) {
                 (Some(_), _) => "inference_pool",
                 (None, _) if worker.mutates_request() => "worker_edit",
@@ -1387,8 +1389,9 @@ impl Router {
                     let text = inputs.text.map_or(0, str::len) + inputs.rid.map_or(0, str::len);
                     let held = body.len() + head.sum::<usize>() + text;
                     let held = held + inputs.tokens.map_or(0, size_of_val);
-                    return copies.send(binding, held, policies, slot, || {
-                        (request.second_send() == SecondSend::Harmless).then(|| RequestCopy {
+                    let harmless = LazyCell::new(|| request.second_send() == SecondSend::Harmless);
+                    return copies.send(sets, binding, held, policies, slot, || {
+                        harmless.then(|| RequestCopy {
                             model: served.to_owned(),
                             route: attempt.route,
                             headers: inputs.headers.cloned().unwrap_or_default(),
@@ -1407,7 +1410,7 @@ impl Router {
                     });
                 }
             };
-            Metrics::record_copy_dropped(binding, reason);
+            sets.iter().for_each(|set| set.dropped(binding, reason));
         });
     }
 

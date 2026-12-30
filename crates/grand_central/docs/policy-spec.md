@@ -2712,23 +2712,19 @@ A pair's side has rules of its own:
 
 ### A shadow
 
-A `shadow` names a second set of workers.
-One worker of the set gets a copy of a request, and the client gets the live answer alone.
+A `shadow` sends copies of a binding's requests to shadow workers, and the client gets the live answer alone.
 Use it to try a new engine version, other engine flags or other hardware on live traffic.
 To compare two profiles without a second set of workers, use [`compare`](#a-compare-profile), which sends no request.
 
 <!-- refused -->
 ```yaml
 apiVersion: smg.policy/v1
-view:
-  labels: [lane=live, lane=trial]
 profiles:
   current: { pick: round-robin }
 bindings:
   - match: { model: "*" }
-    labels: [lane=live]
     profile: current
-    shadow: { labels: [lane=trial], percent: 100 }
+    shadow: { percent: 10 }
 ```
 
 ```text
@@ -2744,11 +2740,37 @@ With `--api-key`, a worker that the gateway's flags or its discovery name is reg
 So a worker of the `shadow` gets it with each copy.
 To keep it from such a worker, register the worker by `POST /workers` with a key of its own.
 
-- No worker is on both sides.
+A worker is a shadow worker when it registers with the label `smg.ai/shadow`, whose value names its set:
+
+```json
+{ "url": "http://10.0.0.7:8000", "labels": { "smg.ai/shadow": "new-version" } }
+```
+
+- **It never serves a client**, under any spec and also under one with no `shadow`.
+  What the gateway takes from all workers of a model, such as limits, aliases and loads, leaves it out.
+
+- Give the label by `POST /workers`, once every gateway of a mesh knows it.
+  Discovery does not read it from a pod.
+  A worker found that way is a live one, and so is any worker to an older gateway.
+
+- **Each set of the model gets one copy of the same requests**, at one of its workers.
+  So two sets, as a new version and other flags, can be compared with the live workers at once.
+
+- **The spec lists no sets.**
+  A set comes with its first worker and goes with its last one: no edit and no restart.
+  With no shadow worker, nothing is copied.
+
+- Each set has session pins, sent prompts and bounds of its own, so a slow set takes no copy from another.
+
+A `shadow` can also name one set by `labels`, as `shadow: { labels: [lane=trial], percent: 100 }`.
+Its workers carry each of these labels, which are in `view.labels`, and not `smg.ai/shadow`.
+Then nothing else keeps them from clients, so the `labels` of every binding must.
+
+- With `labels`, no worker is on both sides.
   The `labels` of every binding and the `labels` of every `shadow` give one key two different values, as `lane=live` and `lane=trial` do.
   A binding that does not is refused at its `labels`, because one worker can serve several models.
 
-- `percent` copies a share of the requests.
+- `percent` copies a share of the requests, and must be written where `labels` is not.
   It is drawn by the routing key, so a session is copied whole or not at all.
   Each request without a key is drawn by chance.
 
@@ -2758,7 +2780,7 @@ To keep it from such a worker, register the worker by `POST /workers` with a key
 - A copy is placed by its request's headers.
   Where a [target entry](#the-requests-key) holds the request to a live worker, the copy names that worker too, and is refused.
 
-- No worker [reads a cached prefix](route-by-cache.md#read-a-prefix-from-another-worker) from a worker of the other side.
+- No worker [reads a cached prefix](route-by-cache.md#read-a-prefix-from-another-worker) from a worker of the other side, or of another set.
 
 - A `shadow` stands on a `single` binding, with no `canary` and no `override: allowed`.
   Every binding of its spec matches by the model alone.
@@ -2769,7 +2791,7 @@ To keep it from such a worker, register the worker by `POST /workers` with a key
   A retry of the live request sends no second copy.
   A live request that fails before it is sent, as under an old `BackendTLSPolicy`, starts none.
 
-- At most 1,024 copies are in flight, and they hold at most 64 MiB of bodies, prompts, headers and request ids.
+- At most 1,024 copies to a set are in flight, and they hold at most 64 MiB of bodies, prompts, headers and request ids.
   A copy past either bound is dropped at once, before its request is judged.
 
 - The copy runs to its end, also after the live answer ends.
@@ -2833,10 +2855,10 @@ To keep it from such a worker, register the worker by `POST /workers` with a key
 - A flush of a worker's cache does not reach the copies' own record of sent prompts.
   The next copies may be placed by a prefix that the worker no longer holds.
 
-- To swap the two sets, take the `shadow` out on every gateway first, and then write the new one.
+- To swap two sets that `labels` name, take the `shadow` out on every gateway first, and then write the new one.
 
 - A worker registered again with other labels gets no new copy, and the copies it runs end within about a second, with no outcome on its breaker.
-  Drain a live worker before you give it the labels of the `shadow`: its live requests may still run there.
+  Drain a live worker before you give it the labels of the `shadow`, or `smg.ai/shadow`: its live requests may still run there.
 
 ### A canary profile
 

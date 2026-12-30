@@ -122,6 +122,7 @@ use crate::{
         metadata::http_route_url,
         running_window::{StatedWindow, WindowAccumulator},
     },
+    labels::shadow_set,
     load::{
         counts::{FetchFailure, PollCounts, PollTotals},
         port::{GroupTick, LoadSink, PollMode, PolledMember, PolledRanks, PolledReport},
@@ -2750,7 +2751,7 @@ impl<G: Generation> WorkerMonitor<G> {
         for mut task in ending {
             ended(&mut task).await;
         }
-        for worker in self.worker_registry.global_generation().members().iter() {
+        for worker in self.worker_registry.get_all() {
             if let Some(state) = worker.runtime_state() {
                 state.forget_load_records();
             }
@@ -3764,7 +3765,10 @@ pub(super) const KEPT_REPORT_LIFE: Duration =
     Duration::from_secs(10 * LOAD_POLL_DEADLINE.as_secs());
 
 fn sweep_liveness_once<G: Generation>(registry: &WorkerRegistry<G>) {
-    for worker in registry.global_generation().members().iter() {
+    let fleet = registry.global_generation();
+    let mut shadows = registry.get_all();
+    shadows.retain(|worker| shadow_set(worker.as_ref()).is_some());
+    for worker in fleet.members().iter().chain(&shadows) {
         registry.with_current_worker(worker, || liveness::sweep(worker));
     }
 }
@@ -4133,16 +4137,15 @@ async fn poll_group<G: Generation>(
     // A retired handle still in `model_index` mid-replace shares its runtime with its successor, so
     // poll only current, Ready workers.
     let listed = || -> Vec<Arc<dyn Worker>> {
-        monitor
-            .worker_registry
-            .get_workers_filtered(
-                Some(&group_key.model_id),
-                Some(group_key.worker_type),
-                Some(group_key.connection_mode),
-                None,
-                false,
-            )
-            .into_iter()
+        let (registry, model) = (&monitor.worker_registry, &group_key.model_id);
+        let (kind, wire) = (group_key.worker_type, group_key.connection_mode);
+        let live = registry.get_workers_filtered(Some(model), Some(kind), Some(wire), None, false);
+        // The model's shadow workers are in no list of it, and their copies are placed by load too.
+        let sets = registry.shadow_sets(model).into_iter();
+        let shadows = sets.flat_map(|(_, set)| set.members().to_vec());
+        let shadows = shadows.filter(|w| *w.worker_type() == kind && *w.connection_mode() == wire);
+        live.into_iter()
+            .chain(shadows)
             .filter(|w| {
                 monitor.load_state.is_current_incarnation(w) && monitor.sink.polls(w.as_ref())
             })

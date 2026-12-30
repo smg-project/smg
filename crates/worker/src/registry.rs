@@ -39,6 +39,7 @@ use crate::{
         endpoint::Endpoint,
         sampling_defaults::DEFAULT_SAMPLING_PARAMS_LABEL,
     },
+    labels::shadow_set,
     metrics::writers::Metrics,
     metrics_labels,
     model_card::ModelCard,
@@ -755,6 +756,9 @@ pub(crate) struct ProbeSnapshot {
 type ExternalUrls = [Arc<Vec<Arc<str>>>; UNREGISTERED_PROV];
 type PublishedExternalUrls = FxHashMap<Arc<str>, (Weak<dyn Worker>, usize)>;
 
+/// Each model's sets of shadow workers, in the order of their names.
+type ShadowSets<G> = FxHashMap<String, Vec<(Arc<str>, Arc<G>)>>;
+
 #[derive(Debug)]
 pub struct WorkerRegistry<G> {
     workers: Arc<DashMap<WorkerId, Arc<dyn Worker>>>,
@@ -774,6 +778,7 @@ pub struct WorkerRegistry<G> {
     has_pending_ready_promotions: AtomicU8,
     global_routing_update: parking_lot::Mutex<FleetUpdate>,
     global_routing_snapshot: ArcSwap<G>,
+    shadow_sets: ArcSwap<ShadowSets<G>>,
     empty_generation: Arc<G>,
 
     /// Lock order: `global_routing_update` precedes an entry of this map, which precedes
@@ -867,6 +872,7 @@ impl<G: Generation> WorkerRegistry<G> {
             has_pending_ready_promotions: AtomicU8::new(PROMOTIONS_NONE),
             global_routing_update: parking_lot::Mutex::default(),
             global_routing_snapshot: ArcSwap::from(Arc::clone(&empty_generation)),
+            shadow_sets: ArcSwap::default(),
             empty_generation,
             model_alias_index: Arc::new(DashMap::with_hasher(FxBuildHasher)),
             #[cfg(any(test, feature = "test-util"))]
@@ -1491,12 +1497,16 @@ impl<G: Generation> WorkerRegistry<G> {
         aliases
     }
 
-    /// Return all workers of a given type as an immutable shared slice.
+    /// Return all workers of a given type as an immutable shared slice, without shadow workers.
     pub fn get_by_type(&self, worker_type: WorkerType) -> Arc<[Arc<dyn Worker>]> {
         let workers: Vec<Arc<dyn Worker>> = self
             .type_workers
             .get(&worker_type)
-            .map(|ids| ids.iter().filter_map(|id| self.get(id)).collect())
+            .map(|ids| {
+                let workers = ids.iter().filter_map(|id| self.get(id));
+                let live = workers.filter(|w| shadow_set(w.as_ref()).is_none());
+                live.collect()
+            })
             .unwrap_or_default();
         Arc::from(workers.into_boxed_slice())
     }
@@ -3919,11 +3929,13 @@ impl<G: Generation> WorkerRegistry<G> {
         let members = if update.changed {
             self.workers
                 .iter()
+                .filter(|entry| shadow_set(entry.value().as_ref()).is_none())
                 .map(|entry| Arc::clone(entry.value()))
                 .collect()
         } else {
             Arc::clone(self.global_routing_snapshot.load().members())
         };
+        self.publish_shadow_sets();
         update.shown = models_shown_by(&members);
         let models = update.shown.len();
         // Raised before the swap and lowered after, so a reader that loads the fleet and then
@@ -3953,6 +3965,32 @@ impl<G: Generation> WorkerRegistry<G> {
             update.builds += 1;
         }
         previous
+    }
+
+    fn publish_shadow_sets(&self) {
+        let mut sets = BTreeMap::<(String, Arc<str>), Vec<Arc<dyn Worker>>>::new();
+        for entry in self.workers.iter() {
+            let worker = entry.value();
+            // No set has an empty name, so a worker with one gets nothing.
+            let name = shadow_set(worker.as_ref()).filter(|name| !name.is_empty());
+            let Some(name) = name else { continue };
+            for model in worker_model_ids(worker) {
+                let members = sets.entry((model, Arc::from(name))).or_default();
+                members.push(Arc::clone(worker));
+            }
+        }
+        let mut published = ShadowSets::default();
+        for ((model, name), members) in sets {
+            let members = Self::model_value(&model, members.into());
+            published.entry(model).or_default().push((name, members));
+        }
+        self.shadow_sets.store(Arc::new(published));
+    }
+
+    /// The sets of shadow workers that serve `model_id`, each with its name.
+    pub fn shadow_sets(&self, model_id: &str) -> Vec<(Arc<str>, Arc<G>)> {
+        let sets = self.shadow_sets.load();
+        sets.get(model_id).cloned().unwrap_or_default()
     }
 
     fn publish_global(&self, mut update: MutexGuard<'_, FleetUpdate>) {
