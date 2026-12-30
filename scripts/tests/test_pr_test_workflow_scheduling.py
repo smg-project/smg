@@ -4,16 +4,20 @@ The model benchmarks (the advisory `benchmarks` and `benchmarks-amd` jobs of
 `PR Test (SMG)`, and `nightly-benchmark-amd.yml`) never start by themselves: no
 push, pull request, label or schedule runs them, only a manual run that asks for
 them. `PR Test (SMG)` triggers on `pull_request` (`main`, `release/**`), `push`
-(`release/**` only), `schedule` (every 6h on `main`), and `workflow_dispatch`.
-Pull requests and `release/**` pushes cancel superseded runs in their group,
-scheduled `main` runs use an isolated group with `cancel-in-progress: false` so
-the full sweep and `main` caches complete, and a manual run has a group of its own.
+(`main`, `release/**`), `schedule` (every 6h on `main`), and `workflow_dispatch`.
+Pull requests and `release/**` pushes cancel superseded runs in their group.
+Pushes to `main` run CPU checks only (every Rust shard, no GPU or E2E lane) in
+their own group (`gateway-tests-main`) with `cancel-in-progress: false`, while
+scheduled `main` runs keep `gateway-tests-schedule-main` with
+`cancel-in-progress: false` for the 6-hour full sweep, and a manual run has a
+group of its own.
 """
 
 from __future__ import annotations
 
 import json
 import re
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -55,9 +59,12 @@ def _eval_gha_bool(
     expr: str,
     *,
     event_name: str,
+    ref_name: str = "main",
     benchmarks_input: bool = False,
     cancelled: bool = False,
     needs_results: dict[str, str] | None = None,
+    needs_outputs: dict[str, dict[str, str]] | None = None,
+    pr_labels: list[str] | None = None,
     vars_map: dict[str, str] | None = None,
 ) -> bool:
     """Evaluate a restricted GitHub Actions boolean `if:` expression for unit tests.
@@ -69,6 +76,8 @@ def _eval_gha_bool(
     evaluate: a new way to start the benchmarks has to be added here on purpose.
     """
     needs_results = needs_results or {}
+    needs_outputs = needs_outputs or {}
+    pr_labels = pr_labels or []
     vars_map = vars_map or {}
 
     stripped = expr.strip()
@@ -82,12 +91,17 @@ def _eval_gha_bool(
         return json.loads(raw)
 
     # Translate GitHub Actions operators and context paths into a small Python expression.
-    py = stripped
+    py = " ".join(stripped.split())
     py = py.replace("always()", "True")
     py = py.replace("!cancelled()", str(not cancelled))
     py = py.replace("cancelled()", str(cancelled))
     py = py.replace("&&", " and ")
     py = py.replace("||", " or ")
+    py = re.sub(
+        r"needs\.([a-z0-9_-]+)\.outputs\.([a-z0-9_-]+)",
+        lambda m: repr(needs_outputs.get(m.group(1), {}).get(m.group(2), "")),
+        py,
+    )
     py = re.sub(
         r"needs\.([a-z0-9_-]+)\.result",
         lambda m: repr(needs_results.get(m.group(1), "success")),
@@ -98,7 +112,9 @@ def _eval_gha_bool(
         lambda m: repr(vars_map.get(m.group(1), "")),
         py,
     )
+    py = py.replace("github.event.pull_request.labels.*.name", repr(pr_labels))
     py = py.replace("github.event_name", repr(event_name))
+    py = py.replace("github.ref_name", repr(ref_name))
     py = py.replace("inputs.benchmarks", repr(benchmarks_input))
 
     result = eval(py, {"__builtins__": {}}, {"contains": _contains, "fromJSON": _from_json})
@@ -319,13 +335,12 @@ def _cron_fire_minutes(cron: str) -> list[int]:
     return [hour * 60 + minute for hour in hours for minute in minutes]
 
 
-def test_main_runs_on_schedule_and_only_release_branches_trigger_on_push(
+def test_main_and_release_branches_trigger_on_push_with_schedule_kept(
     workflow: dict,
 ) -> None:
-    """`push` covers `release/**` alone; `main` runs full coverage on a staggered 6h schedule."""
+    """`push` covers `main` and `release/**`; `main` also keeps its staggered 6h schedule."""
     triggers = _triggers(workflow)
-    assert triggers["push"]["branches"] == ["release/**"]
-    assert "main" not in triggers["push"]["branches"]
+    assert triggers["push"]["branches"] == ["main", "release/**"]
     assert triggers["push"]["paths-ignore"] == ["*.md"]
     assert triggers["pull_request"]["branches"] == ["main", "release/**"]
 
@@ -353,30 +368,39 @@ def test_main_runs_on_schedule_and_only_release_branches_trigger_on_push(
             )
 
 
-def test_concurrency_groups_isolate_schedule_and_cancel_superseded_pushes(
+def test_concurrency_groups_isolate_main_pushes_schedule_prs_releases_and_manuals(
     workflow: dict,
 ) -> None:
-    """Scheduled `main` runs never cancel in-flight; PRs, `release/**` pushes, and manuals keep isolation."""
+    """`main` pushes and schedules each have a non-cancelling group; PRs, releases, and manuals stay unchanged."""
     concurrency = workflow["concurrency"]
     cancel_expr = concurrency["cancel-in-progress"]
-    assert _eval_gha_bool(cancel_expr, event_name="pull_request") is True
-    assert _eval_gha_bool(cancel_expr, event_name="push") is True
-    assert _eval_gha_bool(cancel_expr, event_name="workflow_dispatch") is True
-    assert _eval_gha_bool(cancel_expr, event_name="schedule") is False
+    assert _eval_gha_bool(cancel_expr, event_name="pull_request", ref_name="7/merge") is True
+    for rel_branch in ("release/1.2", "release/1.18", "release/2.0"):
+        assert _eval_gha_bool(cancel_expr, event_name="push", ref_name=rel_branch) is True
+    assert _eval_gha_bool(cancel_expr, event_name="push", ref_name="main") is False
+    assert _eval_gha_bool(cancel_expr, event_name="schedule", ref_name="main") is False
+    assert _eval_gha_bool(cancel_expr, event_name="workflow_dispatch", ref_name="main") is True
+    assert (
+        _eval_gha_bool(cancel_expr, event_name="workflow_dispatch", ref_name="release/1.2") is True
+    )
 
     group = concurrency["group"]
     assert _eval_group(group, event_name="pull_request", pr_number=7) == "gateway-tests-pr-7"
     assert (
         _eval_group(group, event_name="push", ref_name="release/1.2") == "gateway-tests-release/1.2"
     )
+    main_push = _eval_group(group, event_name="push", ref_name="main")
     sched = _eval_group(group, event_name="schedule", ref_name="main")
+    assert main_push == "gateway-tests-main"
     assert sched == "gateway-tests-schedule-main"
+    assert main_push != sched
     # A manual run shares no group with its branch or the scheduled sweep.
     manual = _eval_group(group, event_name="workflow_dispatch", run_id=11, ref_name="main")
     assert manual == "gateway-tests-manual-11"
     other = _eval_group(group, event_name="workflow_dispatch", run_id=12, ref_name="main")
     assert other != manual
     assert manual != sched
+    assert manual != main_push
 
     cancel_doc = yaml.safe_load(CANCEL_WORKFLOW.read_text())
     entries = cancel_doc["jobs"]["cancel"]["strategy"]["matrix"]["include"]
@@ -418,6 +442,7 @@ def test_scheduled_main_runs_keep_full_coverage_and_cache_saving(
     )
 
     rust_shards_step = next(s for s in detect["steps"] if s.get("id") == "rust-shards")
+    assert _eval_gha_bool(rust_shards_step["env"]["EVERY_SHARD"], event_name="push") is True
     assert _eval_gha_bool(rust_shards_step["env"]["EVERY_SHARD"], event_name="schedule") is True
     assert (
         _eval_gha_bool(rust_shards_step["env"]["EVERY_SHARD"], event_name="pull_request") is False
@@ -439,3 +464,284 @@ def test_scheduled_main_runs_keep_full_coverage_and_cache_saving(
         s for s in jobs["e2e-cpu-mock"]["steps"] if s.get("name") == "Save the tokenizer files"
     )
     assert "github.ref == 'refs/heads/main'" in save_tokenizers["if"]
+
+
+def test_push_to_main_runs_all_cpu_jobs_and_skips_every_gpu_and_e2e_lane(
+    workflow: dict, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A `push` to `main` runs CPU checks and Rust shards, skips all GPU/E2E lanes, and keeps other events as before."""
+    jobs = workflow["jobs"]
+    detect_steps = {s.get("id") or s.get("name"): s for s in jobs["detect-changes"]["steps"]}
+
+    # `lanes` outputs skip-<area>=true for every area on push to main, and false on other non-PR runs.
+    lanes_script = (
+        detect_steps["lanes"]["run"].split("python3 - <<'EOF'\n", 1)[1].rsplit("\nEOF", 1)[0]
+    )
+    assert (
+        detect_steps["lanes"]["env"]["MAIN_PUSH"]
+        == "${{ github.event_name == 'push' && github.ref_name == 'main' }}"
+    )
+    for main_push_flag, expected_skip in (("true", "true"), ("false", "false")):
+        outputs_file = tmp_path / f"lanes-{main_push_flag}"
+        for key, value in {
+            "PULL_REQUEST": "false",
+            "MAIN_PUSH": main_push_flag,
+            "FORCE_FULL": "false",
+            "CHANGED_FILES": "",
+            "DOCS": "",
+            "NON_DOCS": "",
+            "TESTS": "",
+            "CARD_TIER_FROM": "",
+            "COMMENT_ONLY": "false",
+            "GITHUB_OUTPUT": str(outputs_file),
+        }.items():
+            monkeypatch.setenv(key, value)
+        exec(compile(lanes_script, str(WORKFLOW), "exec"), {})
+        decisions = dict(line.split("=", 1) for line in outputs_file.read_text().splitlines())
+        assert decisions["docs-only"] == "false"
+        assert all(
+            value == expected_skip for key, value in decisions.items() if key.startswith("skip-")
+        ), (main_push_flag, decisions)
+
+    # Non-E2E steps skipped on push to main still run on schedule, release push, PR, and dispatch.
+    for step_id in ("tokenspeed-image", "version-only"):
+        step_if = detect_steps[step_id]["if"]
+        assert _eval_gha_bool(step_if, event_name="push", ref_name="main") is False, step_id
+        for event, ref in (
+            ("pull_request", "7/merge"),
+            ("push", "release/1.2"),
+            ("schedule", "main"),
+            ("workflow_dispatch", "main"),
+        ):
+            assert _eval_gha_bool(step_if, event_name=event, ref_name=ref) is True, (step_id, event)
+
+    # Job-level gating across all 34 jobs.
+    e2e_jobs = {name for name in jobs if name.startswith("e2e-") or name == "gateway-cells"}
+    bench_jobs = {"benchmarks", "benchmarks-amd", "summarize-benchmarks"}
+    cpu_jobs = set(jobs) - e2e_jobs - bench_jobs
+    assert len(e2e_jobs) == 20 and len(cpu_jobs) == 11
+
+    # Real shard matrix emitted for a non-PR run (all 13 shards).
+    shards_raw = subprocess.run(
+        ["bash", str(ROOT / "scripts" / "ci_rust_tests.sh"), "matrix", "", "true"],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.strip()
+    assert len(json.loads(shards_raw)) == 13
+    all_skip_outputs = {
+        "detect-changes": {
+            "docs-only": "false",
+            "rust-ci": "true",
+            "rust-shards": shards_raw,
+            "dependencies": "true",
+            "gateway-cells": "true",
+            "skip-chat-one-engine": "true",
+            "skip-chat-completions": "true",
+            "skip-completions": "true",
+            "skip-embeddings": "true",
+            "skip-realtime": "true",
+            "skip-agentic": "true",
+            "skip-vendor": "true",
+        }
+    }
+    full_outputs = {
+        "detect-changes": {
+            **all_skip_outputs["detect-changes"],
+            **{k: "false" for k in all_skip_outputs["detect-changes"] if k.startswith("skip-")},
+        }
+    }
+    amd_vars = {"SMG_RUN_AMD_LEGS": "true", "SMG_RUN_AMD_ON_PRS": "true"}
+
+    # Push to main: every CPU job runs, every E2E/GPU job skips (even if detect-changes failed).
+    for name in cpu_jobs:
+        job_if = jobs[name].get("if")
+        if job_if:
+            assert (
+                _eval_gha_bool(
+                    job_if,
+                    event_name="push",
+                    ref_name="main",
+                    needs_outputs=all_skip_outputs,
+                    vars_map=amd_vars,
+                )
+                is True
+            ), name
+    for name in e2e_jobs:
+        job_if = jobs[name]["if"]
+        assert (
+            _eval_gha_bool(
+                job_if,
+                event_name="push",
+                ref_name="main",
+                needs_outputs=all_skip_outputs,
+                vars_map=amd_vars,
+            )
+            is False
+        ), name
+        # Fail-closed: even with empty outputs (detect-changes crashed), no E2E/GPU lane starts.
+        assert (
+            _eval_gha_bool(
+                job_if,
+                event_name="push",
+                ref_name="main",
+                needs_results={"detect-changes": "failure"},
+                needs_outputs={},
+                vars_map=amd_vars,
+            )
+            is False
+        ), name
+
+    # When detect-changes fails, gated Rust CPU jobs skip on push to main (and finish catches it).
+    for name in ("rust-lint", "rust-tests", "cargo-audit", "rust-aarch64"):
+        assert (
+            _eval_gha_bool(
+                jobs[name]["if"],
+                event_name="push",
+                ref_name="main",
+                needs_results={"detect-changes": "failure"},
+                needs_outputs={},
+                vars_map=amd_vars,
+            )
+            is False
+        ), name
+
+    # Schedule, release push, dispatch, and matching PR: every CPU and E2E/GPU job still runs
+    # when its prerequisites succeed, and second-stage GPU jobs skip when their 1-GPU prerequisite fails.
+    for event, ref in (
+        ("schedule", "main"),
+        ("push", "release/1.2"),
+        ("workflow_dispatch", "main"),
+        ("pull_request", "7/merge"),
+    ):
+        for name in cpu_jobs | e2e_jobs:
+            job_if = jobs[name].get("if")
+            if not job_if:
+                continue
+            raw_needs = jobs[name].get("needs", [])
+            dep_list = [raw_needs] if isinstance(raw_needs, str) else list(raw_needs)
+            all_ok = dict.fromkeys(dep_list, "success")
+            assert (
+                _eval_gha_bool(
+                    job_if,
+                    event_name=event,
+                    ref_name=ref,
+                    needs_results=all_ok,
+                    needs_outputs=full_outputs,
+                    vars_map=amd_vars,
+                )
+                is True
+            ), (event, ref, name)
+            for dep in dep_list:
+                if dep != "detect-changes" and name != "finish":
+                    failed_dep = {**all_ok, dep: "failure"}
+                    assert (
+                        _eval_gha_bool(
+                            job_if,
+                            event_name=event,
+                            ref_name=ref,
+                            needs_results=failed_dep,
+                            needs_outputs=full_outputs,
+                            vars_map=amd_vars,
+                        )
+                        is False
+                    ), (event, ref, name, dep)
+
+
+def test_every_pull_request_event_reference_is_guarded_for_push_runs(workflow: dict) -> None:
+    """No `github.event.pull_request` expression can fail or post on a `push` run."""
+    non_comment = [
+        (lineno, line.strip())
+        for lineno, line in enumerate(WORKFLOW.read_text().splitlines(), 1)
+        if not line.lstrip().startswith("#")
+    ]
+    raw_lines = [(ln, text) for ln, text in non_comment if "github.event.pull_request" in text]
+    assert len(raw_lines) == 8, raw_lines
+    ref_lines = [
+        (ln, text)
+        for ln, text in non_comment
+        if "github.head_ref" in text or "github.base_ref" in text
+    ]
+    assert ref_lines == [], ref_lines
+
+    assert workflow["concurrency"]["group"].startswith(
+        "gateway-tests-${{ github.event_name == 'pull_request' && "
+    )
+
+    comment_step = next(
+        s
+        for s in workflow["jobs"]["pre-commit"]["steps"]
+        if s.get("name") == "Check the amount of Rust comments"
+    )
+    assert comment_step["if"] == "github.event_name == 'pull_request'"
+
+    detect_steps = {
+        s.get("id") or s.get("name"): s for s in workflow["jobs"]["detect-changes"]["steps"]
+    }
+    assert "scripts/ci_change_base.sh" in detect_steps["change-base"]["run"]
+    for step_id in ("comment-only", "version-only", "lanes"):
+        expr = detect_steps[step_id]["env"]["FORCE_FULL"]
+        for event, ref in (
+            ("push", "main"),
+            ("push", "release/1.2"),
+            ("schedule", "main"),
+            ("workflow_dispatch", "main"),
+        ):
+            assert (
+                _eval_gha_bool(expr, event_name=event, ref_name=ref, pr_labels=["ci:full"]) is False
+            ), (step_id, event, ref)
+        assert (
+            _eval_gha_bool(expr, event_name="pull_request", ref_name="7/merge", pr_labels=[])
+            is False
+        ), step_id
+        assert (
+            _eval_gha_bool(
+                expr, event_name="pull_request", ref_name="7/merge", pr_labels=["ci:full"]
+            )
+            is True
+        ), step_id
+
+    cells_if = workflow["jobs"]["gateway-cells"]["if"]
+    assert (
+        _eval_gha_bool(
+            cells_if,
+            event_name="push",
+            ref_name="main",
+            needs_results={"detect-changes": "success"},
+            pr_labels=["ci:full"],
+        )
+        is False
+    )
+    assert (
+        _eval_gha_bool(
+            cells_if,
+            event_name="push",
+            ref_name="release/1.2",
+            needs_results={"detect-changes": "success"},
+            pr_labels=[],
+        )
+        is True
+    )
+    assert (
+        _eval_gha_bool(
+            cells_if,
+            event_name="pull_request",
+            ref_name="7/merge",
+            needs_results={"detect-changes": "success"},
+            needs_outputs={"detect-changes": {"gateway-cells": "false"}},
+            pr_labels=[],
+        )
+        is False
+    )
+    assert (
+        _eval_gha_bool(
+            cells_if,
+            event_name="pull_request",
+            ref_name="7/merge",
+            needs_results={"detect-changes": "success"},
+            needs_outputs={"detect-changes": {"gateway-cells": "false"}},
+            pr_labels=["ci:full"],
+        )
+        is True
+    )

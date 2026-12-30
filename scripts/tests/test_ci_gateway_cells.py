@@ -15,7 +15,9 @@ REPO = Path(__file__).resolve().parents[2]
 WORKFLOW = REPO / ".github" / "workflows" / "pr-test-rust.yml"
 
 JOB_IF = (
-    "always() && !cancelled() && needs.detect-changes.result == 'success' && ("
+    "always() && !cancelled()"
+    " && (github.event_name != 'push' || github.ref_name != 'main')"
+    " && needs.detect-changes.result == 'success' && ("
     " github.event_name != 'pull_request'"
     " || needs.detect-changes.outputs.gateway-cells == 'true'"
     " || contains(github.event.pull_request.labels.*.name, 'ci:full') )"
@@ -120,8 +122,23 @@ def step(name):
     return next(s for s in job()["steps"] if s.get("name") == name)
 
 
-def job_runs(event, matched, labelled, detect_changes="success"):
-    return detect_changes == "success" and (event != "pull_request" or matched or labelled)
+def job_runs(event, matched, labelled, detect_changes="success", ref_name="release/1.2"):
+    expr = " ".join(job()["if"].split())
+    py = (
+        expr.replace("always()", "True")
+        .replace("!cancelled()", "True")
+        .replace("&&", " and ")
+        .replace("||", " or ")
+        .replace("needs.detect-changes.result", repr(detect_changes))
+        .replace("needs.detect-changes.outputs.gateway-cells", repr("true" if matched else "false"))
+        .replace(
+            "github.event.pull_request.labels.*.name",
+            repr(["ci:full"] if labelled else []),
+        )
+        .replace("github.event_name", repr(event))
+        .replace("github.ref_name", repr(ref_name))
+    )
+    return bool(eval(py, {"__builtins__": {}}, {"contains": lambda h, n: n in h}))
 
 
 def workspace(tmp_path, code, with_scripts=True):
@@ -234,6 +251,7 @@ def test_the_job_runs_on_every_event_but_an_unmatched_unlabelled_pull_request():
     for event, matched, labelled in EVENTS.values():
         assert job_runs(event, matched, labelled)
     assert not job_runs("pull_request", False, False)
+    assert not job_runs("push", False, False, ref_name="main")
     assert not job_runs("schedule", False, False, detect_changes="failure")
 
 
