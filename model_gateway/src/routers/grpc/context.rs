@@ -180,7 +180,6 @@ impl RequestType {
             Self::Chat(r) => ok(&**r, resolved),
             Self::Generate(r) => ok(&**r, resolved),
             Self::Completion(r) => ok(&**r, resolved),
-            Self::Messages(r) => ok(&**r, resolved),
             _ => false,
         }
     }

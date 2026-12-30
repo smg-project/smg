@@ -568,7 +568,7 @@ fn a_gateway_takes_a_shadow_where_a_router_serves_single_workers_and_no_controll
         (None, http, false, true, false),
         (None, grpc, false, false, true),
         (None, grpc, false, true, false),
-        (None, zmq, false, false, true),
+        (None, zmq, false, false, false),
         (None, grpc, true, false, true),
         (None, grpc, true, true, false),
         (Some(pairs()), http, false, false, false),

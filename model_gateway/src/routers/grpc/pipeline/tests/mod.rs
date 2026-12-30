@@ -132,6 +132,7 @@ struct GatedScheduler {
     /// Every call is refused as a gRPC server refuses a request above its receive limit
     /// (`grpc.max_receive_message_length`): `RESOURCE_EXHAUSTED` before the handler runs.
     fail_receive_limit: bool,
+    empty_stream: bool,
     hold_after_first: bool,
     gate_after_first: Option<Arc<AtomicBool>>,
     answer_after: Option<Duration>,
@@ -146,6 +147,7 @@ struct GatedScheduler {
     seen_request_ids: Arc<Mutex<Vec<String>>>,
     seen_stops: Arc<Mutex<Vec<Vec<String>>>>,
     seen_logit_bias: Arc<Mutex<Vec<ReceivedBias>>>,
+    seen_temperatures: Arc<Mutex<Vec<Option<f32>>>>,
     aborted_request_ids: Arc<Mutex<Vec<String>>>,
 }
 
@@ -273,6 +275,10 @@ impl TokenSpeedScheduler for GatedScheduler {
                     })
                     .unwrap_or_default(),
             );
+        self.seen_temperatures
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(request.sampling_params.as_ref().and_then(|p| p.temperature));
         let place = self.started.fetch_add(1, Ordering::SeqCst);
         // A fan-out names each sample's request by the sample's index.
         let of_sample = |index: Option<u32>| {
@@ -303,6 +309,9 @@ impl TokenSpeedScheduler for GatedScheduler {
             return Err(Status::resource_exhausted(
                 "SERVER: Received message larger than max (268435516 vs. 268435456)",
             ));
+        }
+        if self.empty_stream {
+            return Ok(TonicResponse::new(Box::pin(futures::stream::empty())));
         }
         if self.fail_constraint {
             let items: Vec<Result<ts::GenerateResponse, Status>> = vec![Err(

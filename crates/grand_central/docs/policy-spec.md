@@ -2788,8 +2788,7 @@ To keep it from such a worker, register the worker by `POST /workers` with a key
 
 **Which requests get a copy.**
 
-- **Text alone:** chat, `/v1/messages`, single-prompt completions and `/generate` (naming a model) over HTTP or gRPC, with text or token ids, sampling, and a response format.
-  Over gRPC, each plain turn of `/v1/responses` goes through the chat path and is copied too.
+- **Text alone:** chat, single-prompt completions and `/generate` (naming a model) over HTTP or gRPC, and `/v1/messages` over HTTP, with text or token ids, sampling, and a response format.
 
 - Over gRPC, both sets must run the same engine type and transport.
   A copy whose second set runs another engine counts as `other_engine`.
@@ -2814,10 +2813,10 @@ To keep it from such a worker, register the worker by `POST /workers` with a key
 - A request whose body names no model or resolves to `unknown`, as a `/generate` without `model`, gets none, and counts as `unjudged`.
   Copying a model-less request where one model is served is tracked in #14988.
 
-- Embeddings, rerank, classify, HTTP Responses, decisions, `/v1/systemone`, multi-prompt gRPC batches and token counts get none, and neither does a request of an `InferencePool`.
+- Embeddings, rerank, classify, Responses, decisions, `/v1/systemone`, gRPC `/v1/messages`, multi-prompt gRPC batches, gRPC audio transcriptions and token counts get none, and neither does a request of an `InferencePool`.
   Each is counted.
 
-- Realtime sessions and audio uploads get none, and are not counted yet.
+- Realtime sessions, direct-ZMQ gateways and HTTP audio uploads get none, and are not counted yet.
   Nor is an HTTP body over `--max-buffered-request-bytes`, which the gateway passes on unread.
 
 - Over HTTP, under a `shadow` the gateway reads every smaller body whole before it sends it, also where no retries are configured.

@@ -240,19 +240,17 @@ fn plain_grpc_requests_are_copied_without_waiting_on_a_slow_or_failing_trial_set
             chat_with(&h, None, plain_chat(), None).await,
             http::StatusCode::OK
         );
-        let msg = json!({ "model": MODEL, "max_tokens": 4, "messages": [{ "role": "user", "content": "hi" }] });
-        assert_eq!(messages(&h, msg).await, http::StatusCode::OK);
         let comp = json!({ "model": MODEL, "prompt": "hi", "max_tokens": 4 });
         assert_eq!(completion(&h, comp).await, http::StatusCode::OK);
         assert_eq!(
             generate_as(&h, MODEL, json!({ "model": MODEL, "text": "hi" })).await,
             http::StatusCode::OK
         );
-        until("four copies done", || {
-            trial.started.load(Ordering::SeqCst) == 4 && free(h.copies) == (1024, 64 << 20)
+        until("three copies done", || {
+            trial.started.load(Ordering::SeqCst) == 3 && free(h.copies) == (1024, 64 << 20)
         })
         .await;
-        assert_eq!(live.started.load(Ordering::SeqCst), 4);
+        assert_eq!(live.started.load(Ordering::SeqCst), 3);
     });
     assert!(dropped(&page).is_empty(), "{page}");
     let picks: u64 = page
@@ -260,7 +258,7 @@ fn plain_grpc_requests_are_copied_without_waiting_on_a_slow_or_failing_trial_set
         .filter(|l| l.starts_with("smg_worker_selection_total{"))
         .filter_map(|l| l.split_whitespace().last()?.parse::<u64>().ok())
         .sum();
-    assert_eq!(picks, 4, "{page}");
+    assert_eq!(picks, 3, "{page}");
 
     for (fail_always, hold_after_first) in [(true, false), (false, true)] {
         let page = page_of(async {
@@ -469,6 +467,30 @@ fn unjudged_grpc_requests_and_other_engine_trials_are_counted() {
             generate_as(&h, UNKNOWN_MODEL_ID, json!({ "text": "hi" })).await,
             http::StatusCode::OK
         );
+        // Plain /v1/messages and /v1/responses turns count as unjudged (not copied in this part).
+        let msg = json!({ "model": MODEL, "max_tokens": 4, "messages": [{ "role": "user", "content": "hi" }] });
+        assert_eq!(messages(&h, msg).await, http::StatusCode::OK);
+        let resp_pipe = RequestPipeline::build(Endpoint::Chat, Mode::Regular, &h.deps).expect("r");
+        let resp_req: Arc<ChatCompletionRequest> =
+            Arc::new(serde_json::from_value(plain_chat()).expect("chat"));
+        let prov = ProviderProfile::for_model(&resp_req.model);
+        assert_eq!(
+            resp_pipe
+                .execute_chat(
+                    resp_req,
+                    Some(ResponsesInputs(Arc::new(vec![]))),
+                    None,
+                    MODEL.into(),
+                    prov,
+                    Arc::clone(&h.comps),
+                    None,
+                    None,
+                    None,
+                )
+                .await
+                .status(),
+            http::StatusCode::OK
+        );
         // Body names alias "a", resolved model_id is UNKNOWN_MODEL_ID -> must count unjudged.
         assert_eq!(
             generate_as(&h, UNKNOWN_MODEL_ID, json!({ "model": "a", "text": "hi" })).await,
@@ -491,7 +513,7 @@ fn unjudged_grpc_requests_and_other_engine_trials_are_counted() {
         dropped(&page),
         [
             dropped_at(0, "other_engine", 1),
-            dropped_at(0, "unjudged", 5),
+            dropped_at(0, "unjudged", 7),
             dropped_at(1, "unjudged", 3),
         ]
     );
@@ -704,4 +726,186 @@ fn grpc_router_keeps_body_model_and_messages_tools_out_of_copies() {
         );
     });
     assert_eq!(dropped(&page), [dropped_as("unjudged", 4)]);
+}
+
+#[test]
+fn trial_copy_restamps_sampling_defaults_and_rejects_empty_stream() {
+    use smg_worker::identity::sampling_defaults::DEFAULT_SAMPLING_PARAMS_LABEL;
+
+    let page = page_of(async {
+        let (live, trial) = (GatedScheduler::default(), GatedScheduler::default());
+        let h = setup(live.clone(), trial.clone(), Duration::from_secs(10)).await;
+        let live_w = worker_builder(h.live_port, RuntimeType::TokenSpeed, "live")
+            .label(DEFAULT_SAMPLING_PARAMS_LABEL, r#"{"temperature":0.2}"#)
+            .build();
+        let trial_w = worker_builder(h.trial_port, RuntimeType::TokenSpeed, "trial")
+            .label(DEFAULT_SAMPLING_PARAMS_LABEL, r#"{"temperature":0.9}"#)
+            .build();
+        h.registry.register_or_replace(Arc::new(live_w));
+        h.registry.register_or_replace(Arc::new(trial_w));
+        assert_eq!(
+            chat_with(&h, None, plain_chat(), None).await,
+            http::StatusCode::OK
+        );
+        until("copy done", || {
+            trial.started.load(Ordering::SeqCst) == 1 && free(h.copies) == (1024, 64 << 20)
+        })
+        .await;
+        let live_t = live
+            .seen_temperatures
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        let trial_t = trial
+            .seen_temperatures
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        assert_eq!(live_t, [Some(0.2)]);
+        assert_eq!(trial_t, [Some(0.9)]);
+    });
+    assert!(dropped(&page).is_empty(), "{page}");
+
+    let page = page_of(async {
+        let trial = GatedScheduler {
+            empty_stream: true,
+            ..Default::default()
+        };
+        let h = setup(
+            GatedScheduler::default(),
+            trial.clone(),
+            Duration::from_secs(10),
+        )
+        .await;
+        let brk_w = worker_builder(h.trial_port, RuntimeType::TokenSpeed, "trial")
+            .circuit_breaker_config(one_failure_opens())
+            .build();
+        h.registry.register_or_replace(Arc::new(brk_w));
+        assert_eq!(
+            chat_with(&h, None, plain_chat(), None).await,
+            http::StatusCode::OK
+        );
+        until("empty stream ended", || {
+            trial.started.load(Ordering::SeqCst) == 1 && free(h.copies) == (1024, 64 << 20)
+        })
+        .await;
+        let url = format!("grpc://127.0.0.1:{}", h.trial_port);
+        assert!(
+            !h.registry.get_by_url(&url).expect("trial").is_available(),
+            "empty stream without Complete must fail breaker"
+        );
+    });
+    assert_eq!(dropped(&page), [dropped_as("send_failed", 1)]);
+}
+
+#[test]
+fn trial_copy_filters_by_context_window_and_cache_partition() {
+    use openai_protocol::common::CachePartition;
+    use smg_worker::labels::CACHE_PARTITION_FIELDS_LABEL;
+
+    use crate::routers::grpc::common::stages::cache_partition::CachePartitionDemand;
+
+    let page = page_of(async {
+        let trial = GatedScheduler::default();
+        let h = setup(
+            GatedScheduler::default(),
+            trial.clone(),
+            Duration::from_secs(10),
+        )
+        .await;
+        let live_w = worker_builder(h.live_port, RuntimeType::TokenSpeed, "live")
+            .models(vec![ModelCard::new(MODEL).with_context_length(65536)])
+            .build();
+        let small_trial = worker_builder(h.trial_port, RuntimeType::TokenSpeed, "trial")
+            .models(vec![ModelCard::new(MODEL).with_context_length(2)])
+            .build();
+        h.registry.register_or_replace(Arc::new(live_w));
+        h.registry.register_or_replace(Arc::new(small_trial));
+        assert_eq!(
+            generate_as(
+                &h,
+                MODEL,
+                json!({ "model": MODEL, "input_ids": [1, 2, 3, 4, 5, 6] })
+            )
+            .await,
+            http::StatusCode::OK
+        );
+        until("incompatible trial dropped", || {
+            free(h.copies) == (1024, 64 << 20)
+        })
+        .await;
+        assert_eq!(trial.started.load(Ordering::SeqCst), 0);
+    });
+    assert_eq!(dropped(&page), [dropped_as("no_worker", 1)]);
+
+    let demand = CachePartitionDemand::of(&CachePartition {
+        cache_salt: Some("s1"),
+        extra_key: None,
+        lora_path: None,
+    });
+    let plain_vllm = worker_builder(9991, RuntimeType::Vllm, "trial").build();
+    let salted_vllm = worker_builder(9992, RuntimeType::Vllm, "trial")
+        .label(CACHE_PARTITION_FIELDS_LABEL, "cache_salt")
+        .build();
+    assert!(!demand.met_by(&plain_vllm));
+    assert!(demand.met_by(&salted_vllm));
+}
+
+#[test]
+fn grpc_copy_charges_non_token_plus_token_bytes_and_retains_request_id_until_stream_ends() {
+    let page = page_of(async {
+        let trial = GatedScheduler::default();
+        let h = setup(
+            GatedScheduler::default(),
+            trial.clone(),
+            Duration::from_secs(10),
+        )
+        .await;
+        // 32,768 small token IDs (32 KiB wire, 128 KiB u32 buf) + 64 KiB rid (64 KiB in proto +
+        // 64 KiB separate rid) exceeds 220 KiB only when wire_len and token buf are summed.
+        let ids = vec![1_u32; 32_768];
+        let rid = "a".repeat(64 << 10);
+        let full = hold(h.copies, 0, (64 << 20) - (220 << 10));
+        assert_eq!(
+            generate_as(
+                &h,
+                MODEL,
+                json!({ "model": MODEL, "input_ids": ids, "rid": rid })
+            )
+            .await,
+            http::StatusCode::OK
+        );
+        drop(full);
+        assert_eq!(trial.started.load(Ordering::SeqCst), 0);
+    });
+    assert_eq!(dropped(&page), [dropped_as("too_many_bytes", 1)]);
+
+    let page = page_of(async {
+        let gate = Arc::new(AtomicBool::new(false));
+        let trial = GatedScheduler {
+            gate_after_first: Some(Arc::clone(&gate)),
+            ..Default::default()
+        };
+        let h = setup(
+            GatedScheduler::default(),
+            trial.clone(),
+            Duration::from_secs(10),
+        )
+        .await;
+        let mut body = plain_chat();
+        body["rid"] = json!("r".repeat(64 << 10));
+        assert_eq!(chat_with(&h, None, body, None).await, http::StatusCode::OK);
+        // Once the RPC opens, drop(bytes) frees the prompt/proto while AbortOnDropStream keeps the
+        // 64 KiB request_id reservation until the stream ends.
+        until("exact request_id bytes retained while stream open", || {
+            trial.started.load(Ordering::SeqCst) == 1 && (64 << 20) - free(h.copies).1 == (64 << 10)
+        })
+        .await;
+        gate.store(true, Ordering::SeqCst);
+        until("permit freed when stream ends", || {
+            free(h.copies) == (1024, 64 << 20)
+        })
+        .await;
+    });
+    assert!(dropped(&page).is_empty(), "{page}");
 }

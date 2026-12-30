@@ -711,11 +711,7 @@ impl GrpcRouter {
         canonical_body.model.clone_from(&model_id_cloned);
         // The request's own `tools` reads `None` from here on; the tools, and whether they were
         // set, travel beside the request in `MessagesTools`.
-        let tools = if self.messages_pipeline.has_copies() {
-            MessagesTools::from(&*canonical_body)
-        } else {
-            MessagesTools::take_from(canonical_body)
-        };
+        let tools = MessagesTools::take_from(canonical_body);
         Ok((body, model_id_cloned, tools))
     }
 
