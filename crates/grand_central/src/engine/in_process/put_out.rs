@@ -39,7 +39,7 @@ use crate::{
         decision::{ShedReason, Target, ADMISSION_PREEMPTED},
         decision_engine::{DecideOutcome, HeldDecision},
         framework::admission::{
-            put_out::{Carried, Handoff, List, Listed},
+            put_out::{drop_waker, Carried, Handoff, List, Listed},
             suppress_in_flight_decrement, Admitted, DeferredPayloads, LoadDefer, LoadLimits, Part,
             DECODES, FIRST,
         },
@@ -568,9 +568,11 @@ impl Drop for Preemptible {
                 let Some(list) = room.put_out_list() else {
                     return;
                 };
-                if !list.let_go(listed) {
+                let (keep, waker) = list.let_go_taking(listed);
+                if !keep {
                     drop(engine.listings.take(*lease));
                 }
+                drop_waker(waker);
             }
             #[cfg(feature = "follower")]
             Held::Named(mark) => {

@@ -69,8 +69,20 @@ impl Mark {
         }
     }
 
+    fn is_put_out(word: u8) -> bool {
+        matches!(word, PUT_OUT | HANDED | CUT | CUT_HANDED)
+    }
+
     fn was_put_out(&self) -> bool {
-        matches!(self.word.load(Acquire), PUT_OUT | HANDED | CUT | CUT_HANDED)
+        Self::is_put_out(self.word.load(Acquire))
+    }
+
+    fn take_waker(&self) -> Option<Waker> {
+        self.waker.lock().take()
+    }
+
+    fn clear_waker(&self) {
+        drop_waker(self.take_waker());
     }
 
     fn sent_none(&self) -> bool {
@@ -114,21 +126,34 @@ impl Mark {
     }
 
     /// The mark is read again under the waker's lock: a put-out that took the mark before that read
-    /// is seen there, and one after it finds the waker.
+    /// is seen there, and one after it finds the waker. Once the mark no longer stands, no waker
+    /// is kept so later prunes drop no host code under shard or admission locks.
     pub(crate) fn poll_put_out(&self, cx: &mut Context<'_>) -> Poll<()> {
-        if self.was_put_out() {
+        let word = self.word.load(Acquire);
+        if Self::is_put_out(word) {
             return Poll::Ready(());
+        }
+        if word > SENT {
+            return Poll::Pending;
         }
         let mut waker = self.waker.lock();
-        if self.was_put_out() {
+        let word = self.word.load(Acquire);
+        if Self::is_put_out(word) {
             return Poll::Ready(());
         }
-        if !waker
+        if word > SENT {
+            return Poll::Pending;
+        }
+        let replaced = if waker
             .as_ref()
             .is_some_and(|kept| kept.will_wake(cx.waker()))
         {
-            *waker = Some(cx.waker().clone());
-        }
+            None
+        } else {
+            waker.replace(cx.waker().clone())
+        };
+        drop(waker);
+        drop_waker(replaced);
         Poll::Pending
     }
 
@@ -163,6 +188,16 @@ impl Mark {
     #[cfg(feature = "follower")]
     pub(crate) fn ended(&self) -> bool {
         !self.take(ENDED) && self.unhanded()
+    }
+}
+
+pub(crate) fn drop_waker(waker: Option<Waker>) {
+    if let Some(waker) = waker {
+        if std::thread::panicking() {
+            super::contained(|| drop(waker));
+        } else {
+            drop(waker);
+        }
     }
 }
 
@@ -561,6 +596,7 @@ impl List {
     pub(crate) fn commit(&self, listed: &Listed) -> bool {
         if listed.take(COMMITTED) || (listed.always && listed.mark.turn(SENT, COMMITTED)) {
             self.left(listed);
+            listed.mark.clear_waker();
             return true;
         }
         !listed.mark.was_put_out()
@@ -573,6 +609,7 @@ impl List {
         listed.clear_holding();
         if ended {
             self.left(listed);
+            listed.mark.clear_waker();
             return false;
         }
         listed.mark.hands()
@@ -580,13 +617,20 @@ impl List {
 
     /// Whether the request stands put out with its placement still to end; the engine then keeps
     /// its listing for that end, which hands its room on.
-    pub(crate) fn let_go(&self, listed: &Listed) -> bool {
+    pub(crate) fn let_go_taking(&self, listed: &Listed) -> (bool, Option<Waker>) {
         if listed.mark.end() {
             listed.clear_holding();
             self.left(listed);
-            return false;
+            return (false, listed.mark.take_waker());
         }
-        listed.mark.unhanded()
+        (listed.mark.unhanded(), None)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn let_go(&self, listed: &Listed) -> bool {
+        let (keep, waker) = self.let_go_taking(listed);
+        drop_waker(waker);
+        keep
     }
 
     fn any_under(&self, floor: i32) -> bool {
