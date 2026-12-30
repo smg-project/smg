@@ -93,11 +93,11 @@ async fn normal_json_and_drained_sse_responses_dispatch_no_engine_abort() {
         assert_eq!(
             engine.in_flight(),
             1,
-            "sse={sse}: normal completion must not abort the tracked engine request"
+            "sse={sse} armed_unfired={armed_unfired}: normal completion must not abort the tracked engine request"
         );
         assert!(
             rx.try_recv().is_err(),
-            "sse={sse}: tracked request must not receive an abort event"
+            "sse={sse} armed_unfired={armed_unfired}: tracked request must not receive an abort event"
         );
     }
 }
