@@ -1321,6 +1321,10 @@ async fn a_cut_window_with_no_user_message_starts_at_a_call_with_its_output() {
 
 #[tokio::test]
 async fn a_cut_window_inside_a_mixed_turn_keeps_its_waiting_client_calls() {
+    use openai_protocol::profile::ProviderProfile;
+
+    use crate::routers::grpc::regular::responses::{responses_to_chat, ResponsesProfile};
+
     let raw_row = |item_type: &str, content: Value| NewConversationItem {
         id: None,
         response_id: None,
@@ -1339,61 +1343,152 @@ async fn a_cut_window_inside_a_mixed_turn_keeps_its_waiting_client_calls() {
             }),
         )
     };
-    // Plain mixed turn at the start of the 100-item cut window survives deserialization, `replays`,
-    // `from_turn_boundary`, and post-cut cleanup.
+    let answer_wait = ResponsesRequest {
+        model: "m".to_string(),
+        input: ResponseInput::Items(vec![ResponseInputOutputItem::FunctionCallOutput {
+            id: None,
+            call_id: Some("call_wait".to_string()),
+            caller: None,
+            name: None,
+            namespace: None,
+            output: StringOrContentParts::String("42".to_string()),
+            status: None,
+        }]),
+        conversation: Some(ConversationRef::Id("conv_1".to_string())),
+        ..Default::default()
+    };
+
+    // Open mixed turn filling the 100-item cut window with same-turn MCP calls: the client's
+    // follow-up output for `call_wait` must pass strict OpenAI and DeepSeek chat conversion.
     let stores_plain = Stores::with_conversation().await;
-    let mut rows = vec![message_row(1), call_row("call_0"), output_row("call_0")];
-    rows.push(reasoning_row(1));
-    rows.push(call_row("call_wait"));
-    rows.push(mcp_row("mcp_1"));
-    for step in 2..=33 {
-        rows.push(reasoning_row(step));
-        rows.push(call_row(&format!("call_{step}")));
-        rows.push(output_row(&format!("call_{step}")));
+    let mut rows = vec![
+        message_row(1),
+        call_row("call_0"),
+        output_row("call_0"),
+        reasoning_row(1),
+        call_row("call_wait"),
+    ];
+    for step in 1..=97 {
+        rows.push(mcp_row(&format!("mcp_{step}")));
     }
+    assert_eq!(rows.len(), 102);
     link_rows(&stores_plain, rows).await;
-    let plain_kinds = shape(&replayed_items(&stores_plain, "go on").await);
+    let loaded_plain = load_history(stores_plain.history(), &answer_wait, None)
+        .await
+        .expect("the conversation loads");
+    let ResponseInput::Items(plain_items) = &loaded_plain.input else {
+        panic!("loaded input is an item list");
+    };
+    let plain_kinds = shape(plain_items);
     assert_eq!(
         &plain_kinds[..3],
         ["reasoning", "function_call:call_wait", "mcp_call"],
         "{plain_kinds:?}"
     );
+    assert_eq!(
+        plain_kinds.last().map(String::as_str),
+        Some("function_call_output:call_wait")
+    );
     assert!(
         !plain_kinds.contains(&"function_call_output:call_0".to_string()),
         "{plain_kinds:?}"
     );
-
-    // Mixed turn with server-side tool_search_call + tool_search_output (no call_id) before mcp_call.
-    let stores_search = Stores::with_conversation().await;
-    let mut rows = vec![message_row(1), call_row("call_0"), output_row("call_0")];
-    rows.push(reasoning_row(1));
-    rows.push(call_row("call_wait"));
-    rows.push(raw_row(
-        "tool_search_call",
-        json!({"type": "tool_search_call", "id": "tsc_1", "arguments": {}, "execution": "server"}),
-    ));
-    rows.push(raw_row(
-        "tool_search_output",
-        json!({"type": "tool_search_output", "id": "tso_1", "execution": "server", "tools": []}),
-    ));
-    rows.push(mcp_row("mcp_1"));
-    for step in 2..=32 {
-        rows.push(reasoning_row(step));
-        rows.push(call_row(&format!("call_{step}")));
-        rows.push(output_row(&format!("call_{step}")));
+    for provider in [ProviderProfile::OpenAi, ProviderProfile::DeepSeek] {
+        responses_to_chat(
+            &loaded_plain,
+            ResponsesProfile {
+                provider,
+                prompt_effort: None,
+            },
+        )
+        .expect("strict conversion accepts the follow-up output for call_wait");
     }
-    rows.push(reasoning_row(33));
+
+    // Same open mixed turn with server-side tool_search_call + tool_search_output (no call_id).
+    let stores_search = Stores::with_conversation().await;
+    let mut rows = vec![
+        message_row(1),
+        call_row("call_0"),
+        output_row("call_0"),
+        reasoning_row(1),
+        call_row("call_wait"),
+        raw_row(
+            "tool_search_call",
+            json!({"type": "tool_search_call", "id": "tsc_1", "arguments": {}, "execution": "server"}),
+        ),
+        raw_row(
+            "tool_search_output",
+            json!({"type": "tool_search_output", "id": "tso_1", "execution": "server", "tools": []}),
+        ),
+    ];
+    for step in 1..=95 {
+        rows.push(mcp_row(&format!("mcp_{step}")));
+    }
     assert_eq!(rows.len(), 102);
     link_rows(&stores_search, rows).await;
-    let search_kinds = shape(&replayed_items(&stores_search, "go on").await);
+    let loaded_search = load_history(stores_search.history(), &answer_wait, None)
+        .await
+        .expect("the conversation loads");
+    let ResponseInput::Items(search_items) = &loaded_search.input else {
+        panic!("loaded input is an item list");
+    };
+    let search_kinds = shape(search_items);
     assert_eq!(
         &search_kinds[..3],
         ["reasoning", "function_call:call_wait", "mcp_call"],
         "{search_kinds:?}"
     );
+    assert_eq!(
+        search_kinds.last().map(String::as_str),
+        Some("function_call_output:call_wait")
+    );
     assert!(
         !search_kinds.contains(&"function_call_output:call_0".to_string()),
         "{search_kinds:?}"
+    );
+    for provider in [ProviderProfile::OpenAi, ProviderProfile::DeepSeek] {
+        responses_to_chat(
+            &loaded_search,
+            ResponsesProfile {
+                provider,
+                prompt_effort: None,
+            },
+        )
+        .expect("strict conversion accepts call_wait across tool_search_output");
+    }
+
+    // Once later assistant turns close the mixed turn, an unanswered call ahead of `mcp_1` stays
+    // trimmed so strict encoders never see a stale partial call group.
+    let stores_closed = Stores::with_conversation().await;
+    let mut rows = vec![
+        message_row(1),
+        call_row("call_0"),
+        output_row("call_0"),
+        reasoning_row(1),
+        call_row("call_abandoned"),
+        mcp_row("mcp_1"),
+    ];
+    for step in 2..=33 {
+        rows.push(reasoning_row(step));
+        rows.push(call_row(&format!("call_{step}")));
+        rows.push(output_row(&format!("call_{step}")));
+    }
+    assert_eq!(rows.len(), 102);
+    link_rows(&stores_closed, rows).await;
+    let closed_kinds = shape(&replayed_items(&stores_closed, "go on").await);
+    assert_eq!(
+        &closed_kinds[..4],
+        [
+            "mcp_call",
+            "reasoning",
+            "function_call:call_2",
+            "function_call_output:call_2"
+        ],
+        "{closed_kinds:?}"
+    );
+    assert!(
+        !closed_kinds.contains(&"function_call:call_abandoned".to_string()),
+        "{closed_kinds:?}"
     );
 }
 

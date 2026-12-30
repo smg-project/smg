@@ -7754,7 +7754,7 @@ pub fn without_calls_answered_by(
 /// among them (one long turn of the model's calls), the first tool call with
 /// its output (one an output among them answers, one that carries its
 /// output, a hosted call with its output or its failure), with its reasoning
-/// (or, when a hosted call shares that turn and waiting calls precede it, the
+/// (or, when an open mixed MCP turn holds waiting calls ahead of it, the
 /// turn's waiting calls, reasoning and text). Cut windows can open in a turn:
 /// the answer to a question the model does not see, the output of a call it
 /// did not make. What is before the first boundary is left out, a call with
@@ -7765,27 +7765,28 @@ pub fn from_turn_boundary(items: Vec<ResponseInputOutputItem>) -> Vec<ResponseIn
     let boundary = items.iter().position(is_client_message).or_else(|| {
         let answered: HashSet<&str> = items.iter().filter_map(tool_output_call_id).collect();
         let first = items.iter().position(|i| is_answered_call(i, &answered))?;
-        if !is_mixed_turn_item(&items[first]) {
-            return Some(first);
-        }
         let (mut walk, mut waiting) = (first, false);
-        while walk > 0 && is_mixed_turn_item(&items[walk - 1]) {
+        while walk > 0 && is_mixed_turn_item(&items[walk - 1], false) {
             walk -= 1;
             waiting |= tool_call_id(&items[walk]).is_some();
         }
-        // Gate on a hosted call so pure client turns keep their boundary (an abandoned sibling
-        // ahead of an answered call would otherwise turn into a prefix-order refusal).
-        let has_hosted = items[walk..]
-            .iter()
-            .take_while(|item| is_mixed_turn_item(item))
-            .any(|item| {
-                matches!(
-                    item,
-                    ResponseInputOutputItem::McpCall { .. }
-                        | ResponseInputOutputItem::WebSearchCall { .. }
-                )
-            });
-        Some(if waiting && has_hosted { walk } else { first })
+        if !waiting {
+            return Some(first);
+        }
+        // Only open mixed MCP turns keep waiting calls; pure client and closed turns keep `first`.
+        let (mut has_mcp, mut mcp_done, mut end) = (false, false, walk);
+        while let Some(item) = items.get(end).filter(|i| is_mixed_turn_item(i, mcp_done)) {
+            if matches!(item, ResponseInputOutputItem::McpCall { .. }) {
+                has_mcp = true;
+                mcp_done |= is_answered_call(item, &answered);
+            }
+            end += 1;
+        }
+        let open = has_mcp
+            && items[end..]
+                .iter()
+                .all(|i| tool_output_call_id(i).is_some());
+        Some(if open { walk } else { first })
     });
     let Some(boundary) = boundary else {
         return items;
@@ -7813,18 +7814,20 @@ pub fn from_turn_boundary(items: Vec<ResponseInputOutputItem>) -> Vec<ResponseIn
     kept
 }
 
-/// Whether `item` can stand inside a mixed assistant turn before its separate tool outputs.
-fn is_mixed_turn_item(item: &ResponseInputOutputItem) -> bool {
+/// Whether `item` stays inside a mixed assistant turn (`after_mcp` stops at prose that flushes).
+fn is_mixed_turn_item(item: &ResponseInputOutputItem, after_mcp: bool) -> bool {
     use ResponseInputOutputItem as I;
     match item {
         I::FunctionToolCall {
             output: Some(_), ..
         } => false,
-        I::McpCall { .. } | I::Reasoning { .. } | I::WebSearchCall { .. } => true,
-        I::ToolSearchCall { .. } | I::McpListTools { .. } => true,
+        I::Reasoning { .. } => !after_mcp,
+        I::Message { role, .. } | I::SimpleInputMessage { role, .. } => {
+            !after_mcp && role == "assistant"
+        }
+        I::McpCall { .. } | I::WebSearchCall { .. } | I::ToolSearchCall { .. } => true,
+        I::McpListTools { .. } | I::McpApprovalRequest { .. } | I::AdditionalTools { .. } => true,
         I::ToolSearchOutput { call_id, .. } => call_id.as_deref().is_none_or(str::is_empty),
-        I::McpApprovalRequest { .. } | I::AdditionalTools { .. } => true,
-        I::Message { role, .. } | I::SimpleInputMessage { role, .. } => role == "assistant",
         _ => tool_call_id(item).is_some(),
     }
 }
@@ -9970,7 +9973,7 @@ mod tests {
     }
 
     #[test]
-    fn from_turn_boundary_keeps_waiting_sibling_beside_web_search_call() {
+    fn from_turn_boundary_keeps_main_boundary_beside_web_search_without_mcp() {
         let with_web_search = items(serde_json::json!([
             {"type": "function_call_output", "call_id": "call_gone", "output": "0"},
             {"type": "function_call", "call_id": "call_a", "name": "calc",
@@ -9983,12 +9986,90 @@ mod tests {
         ]));
         assert_eq!(
             kinds(&from_turn_boundary(with_web_search)),
+            ["function_call", "web_search_call", "function_call_output"]
+        );
+    }
+
+    #[test]
+    fn from_turn_boundary_keeps_original_boundary_when_turn_is_already_closed() {
+        let closed_web_search = items(serde_json::json!([
+            {"type": "function_call", "call_id": "call_a", "name": "calc",
+             "arguments": "{}", "status": "completed"},
+            {"type": "function_call", "call_id": "call_b", "name": "calc",
+             "arguments": "{}", "status": "completed"},
+            {"type": "web_search_call", "id": "ws_1", "status": "completed",
+             "action": {"type": "search", "query": "rust"}},
+            {"type": "function_call_output", "call_id": "call_b", "output": "2"},
+            {"type": "function_call", "call_id": "call_c", "name": "calc",
+             "arguments": "{}", "status": "completed"},
+            {"type": "function_call_output", "call_id": "call_c", "output": "3"},
+        ]));
+        assert_eq!(
+            kinds(&from_turn_boundary(closed_web_search)),
             [
                 "function_call",
-                "function_call",
                 "web_search_call",
+                "function_call_output",
+                "function_call",
                 "function_call_output"
             ]
+        );
+
+        let closed_mcp_sibling = items(serde_json::json!([
+            {"type": "function_call", "call_id": "call_a", "name": "calc",
+             "arguments": "{}", "status": "completed"},
+            {"type": "function_call", "call_id": "call_b", "name": "calc",
+             "arguments": "{}", "status": "completed"},
+            {"type": "mcp_call", "id": "mcp_1", "name": "search", "server_label": "docs",
+             "arguments": "{}", "output": "found", "status": "completed"},
+            {"type": "function_call_output", "call_id": "call_b", "output": "2"},
+            {"type": "function_call", "call_id": "call_c", "name": "calc",
+             "arguments": "{}", "status": "completed"},
+            {"type": "function_call_output", "call_id": "call_c", "output": "3"},
+        ]));
+        assert_eq!(
+            kinds(&from_turn_boundary(closed_mcp_sibling)),
+            [
+                "function_call",
+                "mcp_call",
+                "function_call_output",
+                "function_call",
+                "function_call_output"
+            ]
+        );
+
+        let closed_mcp_by_reasoning = items(serde_json::json!([
+            {"type": "function_call", "call_id": "call_a", "name": "calc",
+             "arguments": "{}", "status": "completed"},
+            {"type": "mcp_call", "id": "mcp_1", "name": "search", "server_label": "docs",
+             "arguments": "{}", "output": "found", "status": "completed"},
+            {"type": "reasoning", "id": "rs_2", "summary": [],
+             "content": [{"type": "reasoning_text", "text": "next turn"}]},
+            {"type": "function_call", "call_id": "call_c", "name": "calc",
+             "arguments": "{}", "status": "completed"},
+            {"type": "function_call_output", "call_id": "call_c", "output": "3"},
+        ]));
+        assert_eq!(
+            kinds(&from_turn_boundary(closed_mcp_by_reasoning)),
+            [
+                "mcp_call",
+                "reasoning",
+                "function_call",
+                "function_call_output"
+            ]
+        );
+
+        let closed_mcp_by_text = items(serde_json::json!([
+            {"type": "function_call", "call_id": "call_a", "name": "calc",
+             "arguments": "{}", "status": "completed"},
+            {"type": "mcp_call", "id": "mcp_1", "name": "search", "server_label": "docs",
+             "arguments": "{}", "output": "found", "status": "completed"},
+            {"type": "message", "id": "msg_2", "role": "assistant",
+             "content": [{"type": "output_text", "text": "Done."}]},
+        ]));
+        assert_eq!(
+            kinds(&from_turn_boundary(closed_mcp_by_text)),
+            ["mcp_call", "message:assistant"]
         );
     }
 
