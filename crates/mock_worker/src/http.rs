@@ -33,19 +33,17 @@ use tokio::{
 use crate::{
     admin_ops::{AdminOps, Call, HttpConcurrency, ProfileOptions},
     bootstrap::{accept_and_close, bind},
-    config::{parse_port, Config, KvConnector, Role},
+    config::{Config, Role},
     drain::InFlight,
     engine::{self, Engine, NewRequest},
     grpc::KV_TRANSPORT,
+    kv_transfer::{vllm_prefill_transfer_params, PrefillHandoff},
     overrides::WorkerOverrides,
     script::{self, Answer, MatchedStop},
     stated_load,
 };
 
 const DEFAULT_BOOTSTRAP_PORT: u16 = 8998;
-const DEFAULT_NIXL_SIDE_CHANNEL_PORT: u16 = 5600;
-const DEFAULT_MORIIO_HANDSHAKE_PORT: u16 = 6301;
-const DEFAULT_MORIIO_NOTIFY_PORT: u16 = 61005;
 const DEFAULT_WEIGHT_VERSION: &str = "default";
 
 #[derive(Clone)]
@@ -514,115 +512,6 @@ fn vllm_prefill_prompt_len(endpoint: Endpoint, parsed: &Value, fallback: usize) 
     fallback
 }
 
-fn parse_port_value(value: &Value) -> Option<u16> {
-    value
-        .as_u64()
-        .and_then(|n| u16::try_from(n).ok())
-        .filter(|&p| p != 0)
-        .or_else(|| value.as_str().and_then(parse_port))
-}
-
-fn resolve_moriio_port(
-    info_overrides: &BTreeMap<String, Value>,
-    server_args: &BTreeMap<String, String>,
-    key: &str,
-    default: u16,
-) -> u16 {
-    info_overrides
-        .get(key)
-        .and_then(parse_port_value)
-        .or_else(|| server_args.get(key).and_then(|s| parse_port(s)))
-        .unwrap_or(default)
-}
-
-fn vllm_prefill_transfer_params(
-    state: &AppState,
-    request_id: &str,
-    prompt_len: usize,
-    req_params: &serde_json::Map<String, Value>,
-) -> Option<Value> {
-    let info_overrides = state.info_overrides();
-    let connector = state.cfg.effective_kv_connector(&info_overrides)?;
-    let engine_id = info_overrides
-        .get("kv_engine_id")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .or_else(|| {
-            state
-                .cfg
-                .server_args
-                .get("kv_engine_id")
-                .map(String::as_str)
-                .filter(|s| !s.is_empty())
-        })
-        .unwrap_or_else(|| state.ops.name());
-    let host = state.cfg.host.as_str();
-    match connector {
-        KvConnector::Mooncake => None,
-        KvConnector::Nixl => Some(json!({
-            "do_remote_prefill": true,
-            "do_remote_decode": false,
-            "remote_block_ids": [[1]],
-            "remote_engine_id": engine_id,
-            "remote_request_id": request_id,
-            "remote_host": host,
-            "remote_port": DEFAULT_NIXL_SIDE_CHANNEL_PORT,
-            "tp_size": 1,
-            "dcp_size": 1,
-            "pp_size": 1,
-            "remote_num_tokens": prompt_len,
-            "remote_blocks_expiry_time": Value::Null,
-            "remote_lease_extension": Value::Null,
-            "remote_registration_generation": 0,
-            "transfer_mode": "pull",
-            "remote_prefill_cached_tokens": 0,
-        })),
-        KvConnector::MoriIo => {
-            let dp_rank = req_params
-                .get("remote_dp_rank")
-                .and_then(Value::as_u64)
-                .unwrap_or(0);
-            let dp_size = req_params
-                .get("remote_dp_size")
-                .and_then(Value::as_u64)
-                .filter(|&n| n > 0)
-                .unwrap_or(1);
-            let transfer_id = req_params
-                .get("transfer_id")
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())?;
-            let handshake_port = resolve_moriio_port(
-                &info_overrides,
-                &state.cfg.server_args,
-                "moriio_handshake_port",
-                DEFAULT_MORIIO_HANDSHAKE_PORT,
-            );
-            let notify_port = resolve_moriio_port(
-                &info_overrides,
-                &state.cfg.server_args,
-                "moriio_notify_port",
-                DEFAULT_MORIIO_NOTIFY_PORT,
-            );
-            Some(json!({
-                "do_remote_prefill": true,
-                "do_remote_decode": false,
-                "remote_block_ids": [[1]],
-                "remote_engine_id": engine_id,
-                "remote_host": host,
-                "remote_handshake_port": handshake_port,
-                "remote_notify_port": notify_port,
-                "remote_dp_rank": dp_rank,
-                "remote_dp_rank_override": true,
-                "remote_dp_size": dp_size,
-                "remote_dp_size_local": dp_size,
-                "tp_size": 1,
-                "transfer_id": transfer_id,
-                "remote_prefill_cached_tokens": 0,
-            }))
-        }
-    }
-}
-
 fn vllm_prefill_response(
     endpoint: Endpoint,
     state: &AppState,
@@ -634,8 +523,18 @@ fn vllm_prefill_response(
     let errored = finish_reason == "error";
     let id = next_request_id();
     let reason = if errored { "error" } else { "length" };
-    let kv_params =
-        (!errored).then(|| vllm_prefill_transfer_params(state, &id, prompt_len, req_params));
+    let info_overrides = state.info_overrides();
+    let kv_params = (!errored).then(|| {
+        vllm_prefill_transfer_params(PrefillHandoff {
+            cfg: &state.cfg,
+            info_overrides: &info_overrides,
+            worker_name: state.ops.name(),
+            request_id: &id,
+            prompt_tokens: prompt_len,
+            cached_tokens: 0,
+            req_params,
+        })
+    });
     let kv_params = kv_params.flatten();
     let model = state.cfg.model_id.as_str();
     if stream {
@@ -2548,6 +2447,7 @@ mod tests {
     use tokio::sync::oneshot;
 
     use super::*;
+    use crate::config::KvConnector;
 
     async fn handle(route: Route, state: Arc<AppState>, body: Bytes) -> Response {
         super::handle(route, state, HeaderMap::new(), body).await
