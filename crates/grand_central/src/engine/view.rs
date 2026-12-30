@@ -406,11 +406,17 @@ pub struct LoadRow {
     /// milliseconds, if it holds waiting tokens and no count of requests; `0` for any other report
     /// (host-only).
     pub(crate) lone_estimate_lead_ms: u8,
-    /// Whole unread prompt tokens above a byte of 4,096-us steps since the sample (host-only).
+    /// Whole unread prompt tokens above a non-zero report sequence byte (host-only).
     pub(crate) unread: Option<std::num::NonZeroU32>,
 }
 
 impl LoadRow {
+    /// Prompt tokens of requests at this worker with no first output yet, when stated.
+    #[must_use]
+    pub fn unread_prompt_tokens(&self) -> Option<u32> {
+        self.unread.map(|w| w.get() >> 8)
+    }
+
     /// Backend queue work only where the report covers the worker, not where a partial
     /// report merely happened to contain an idle rank.
     pub(crate) fn complete_queue_tokens(&self) -> Option<u32> {

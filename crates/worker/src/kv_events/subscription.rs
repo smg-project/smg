@@ -34,10 +34,10 @@ use crate::{
     connection::engine::{EngineConnection, LoadRecordStream},
     health::liveness,
     identity::{basic::Worker, endpoint::Endpoint},
-    load::monitor::{pushed_count_at, WorkerMonitor},
+    load::monitor::WorkerMonitor,
     metrics::writers::Metrics,
     registry::Generation,
-    runtime::WorkerRuntime,
+    runtime::{enter_unread_stream, next_unread_stream, WorkerRuntime},
     worker::ConnectionMode,
 };
 
@@ -1303,20 +1303,21 @@ impl Rounds {
         // Direct-ZMQ load streams replay cached samples on reopen, defeating liveness vetoes.
         let silence_timeout = (*sub.worker.connection_mode() == ConnectionMode::Grpc)
             .then_some(STREAM_SILENCE_TIMEOUT);
-        struct UnreadGuard(Option<(Arc<EngineRoster>, Instant)>);
+        struct UnreadGuard(Option<Arc<EngineRoster>>, u32);
         impl Drop for UnreadGuard {
             fn drop(&mut self) {
-                if let Some((roster, at)) = self.0.take() {
-                    for s in roster.all().iter().filter_map(|w| w.runtime_state()) {
-                        s.forget_unread_through(at);
+                for w in self.0.take().iter().flat_map(|r| r.all()) {
+                    if let Some(s) = w.runtime_state() {
+                        s.forget_unread_of(self.1);
                     }
                 }
             }
         }
-        let mut last = UnreadGuard(None);
+        let mut last = UnreadGuard(None, next_unread_stream());
         let on_load = |b: &KvEventBatch, l: &EngineLoad, r, s| {
+            let _s = enter_unread_stream(last.1);
             if let Some(roster) = Self::forward_record(sub, b, l, r, s) {
-                last.0 = Some((roster, pushed_count_at(sub.worker.as_ref(), r, s)));
+                last.0 = Some(roster);
             }
         };
         let result = match sub.role {

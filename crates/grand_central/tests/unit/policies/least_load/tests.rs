@@ -273,14 +273,8 @@ fn decode_price_bounds_match_subtracting_kv_already_used_by_transfers() {
                     let excess = (f64::from(active) - base.max(reported * price)).max(0.0);
                     let extra = (missing * price - excess).max(missing * 1024.0);
                     let expected = (base.max(f64::from(active)) + 6024.0 + extra) as f32;
-                    let owed = ll.owed_row(
-                        &row,
-                        in_flight,
-                        sent,
-                        1024.0,
-                        Some((active, pool_mean)),
-                        None,
-                    );
+                    let owed =
+                        ll.owed_row(&row, in_flight, sent, 1024.0, Some((active, pool_mean)));
                     assert_eq!(
                         owed.to_bits(),
                         expected.to_bits(),
@@ -306,7 +300,7 @@ fn decode_transfer_counts_once_while_waiting_and_running() {
             unsized_requests: 0,
         };
         assert_eq!(
-            ll.owed_row(&row, 0, sent, 1024.0, Some((33_792, 0)), None),
+            ll.owed_row(&row, 0, sent, 1024.0, Some((33_792, 0))),
             expected + 256.0
         );
     }
@@ -441,7 +435,6 @@ fn decode_unaccounted_requests_price_at_pool_mean_and_absorb_pre_enqueue_transfe
             waiter_facts
                 .decode_kv
                 .and_then(|kv| Some((kv.slot_tokens(waiter.decode_slot?)?, kv.mean_active_tokens))),
-            None,
         )
     };
     assert_eq!(owed_at(0), 45_000.0);
@@ -731,7 +724,7 @@ fn a_dispatch_that_states_no_size_is_credited_at_the_stages_own_mean() {
     for mean in [512, 2_048] {
         let ll = LeastLoad::new(0.15, mean, 2000.0);
         let running_mean = mean as f32 * LeastLoad::running_work_share(pool[0].role);
-        let in_flight = ll.owed_row(report, 2, SentCredit::default(), running_mean, None, None);
+        let in_flight = ll.owed_row(report, 2, SentCredit::default(), running_mean, None);
         assert_eq!(in_flight, 2.0 * mean as f32);
         for _ in 0..2 {
             ll.on_dispatched(&unstated, &target_of(&pool[0]), Side::Single, 0);
@@ -749,7 +742,7 @@ fn a_dispatch_that_states_no_size_is_credited_at_the_stages_own_mean() {
             (0, 2)
         );
         assert_eq!(
-            ll.owed_row(report, 2, unstated_sent, running_mean, None, None),
+            ll.owed_row(report, 2, unstated_sent, running_mean, None),
             in_flight
         );
         assert_eq!(ll.held_word_at(pool[1].id, 0), (96, 2));
@@ -760,7 +753,7 @@ fn a_dispatch_that_states_no_size_is_credited_at_the_stages_own_mean() {
             unsized_requests: stated_read.unsized_requests,
         };
         assert_eq!(
-            ll.owed_row(report, 2, stated_sent, running_mean, None, None),
+            ll.owed_row(report, 2, stated_sent, running_mean, None),
             96.0
         );
     }
@@ -1665,8 +1658,7 @@ fn the_stages_costs_are_the_formulas_over_drawn_fleets() {
                     tokens: sent.tokens,
                     unsized_requests: sent.unsized_requests,
                 };
-                let owed =
-                    ll.owed_row(report, row.in_flight, sent_credit, running_mean, None, None);
+                let owed = ll.owed_row(report, row.in_flight, sent_credit, running_mean, None);
                 let drain = if LeastLoad::uses_default_rate(row.role) {
                     ll.default_throughput
                 } else if report.live_rate > 0 {
@@ -2787,14 +2779,7 @@ fn scoped_walk_repricing_matches_owed_row_and_absorbs_transfer_excess() {
     let r1 = candidates[1].load.as_ref().expect("d1 load");
     let expected_wait = ll.wait_of(
         r1,
-        ll.owed_row(
-            r1,
-            2,
-            SentCredit::default(),
-            1024.0,
-            Some((35_000, 10_000)),
-            None,
-        ),
+        ll.owed_row(r1, 2, SentCredit::default(), 1024.0, Some((35_000, 10_000))),
         ll.default_throughput,
     );
     assert_eq!(
@@ -2852,206 +2837,16 @@ fn scoped_walk_repricing_matches_owed_row_and_absorbs_transfer_excess() {
         tokens: 5_000,
         unsized_requests: 1,
     };
-    let owed = ll.owed_row(r1, 4, credit, 1024.0, Some((35_000, 10_000)), None);
+    let owed = ll.owed_row(r1, 4, credit, 1024.0, Some((35_000, 10_000)));
     assert_eq!(owed, 51_024.0);
     let late = racing.credit.sent_now();
     assert_eq!(
-        ll.owed_row(r1, 4, late, 1024.0, Some((35_000, 10_000)), None),
+        ll.owed_row(r1, 4, late, 1024.0, Some((35_000, 10_000))),
         42_048.0
     );
     assert_eq!(
         raced_waits[1].to_bits(),
         ll.wait_of(r1, owed, ll.default_throughput).to_bits(),
         "scoped pricing must include both sized and unsized sends exactly once"
-    );
-}
-
-/// The token work that a `single` row owes, at a mean of 1,024 tokens: 256 for each answer.
-fn owed(ll: &LeastLoad, row: &Candidate) -> f32 {
-    let (facts, report) = (RequestFacts::default(), row.load.expect("a report"));
-    let pass = ll.sent.pass(&facts);
-    let sends = pass.rows();
-    let (Ok(owed) | Err(owed)) =
-        ll.owed_for::<true>(&facts, (row, &report), sends.entry(row), 256.0, None);
-    owed
-}
-
-/// A row sampled at 1,000 microseconds, whose unread prompts were counted at 41,960.
-fn reading(running: u32, unread: Option<u32>, in_flight: u32) -> Candidate {
-    #[cfg(feature = "in-process")]
-    {
-        use smg_worker::{runtime::WorkerRuntime, worker::WorkerStatus};
-        WorkerRuntime::new("grpc://unread-unit", WorkerStatus::Ready)
-            .state_unread(Some((1, std::time::Instant::now())));
-    }
-    let mut row = candidate(0, in_flight);
-    row.load = Some(LoadRow {
-        unread: unread.and_then(|tokens| std::num::NonZeroU32::new(tokens << 8 | 10)),
-        ..report(running, 0)
-    });
-    row.load_sampled_at_micros = 1_000;
-    row
-}
-
-const READ_AT: u64 = 41_960;
-
-fn best_of(ll: &LeastLoad, pool: &[Candidate]) -> usize {
-    let mut scores = vec![0.0f32; pool.len()];
-    let kept = kept(pool.len() as u32);
-    ll.score(&RequestFacts::default(), pool, &kept, &mut scores);
-    let best = scores.iter().copied().fold(f32::MIN, f32::max);
-    let at = scores.iter().position(|score| *score == best);
-    at.expect("a best")
-}
-
-#[test]
-fn a_send_behind_the_count_adds_to_it_and_an_earlier_one_does_not() {
-    let pair = || {
-        let mut other = reading(3, Some(21_000), 0);
-        other.id = candidate(1, 0).id;
-        [reading(3, Some(20_000), 0), other]
-    };
-    for (sent_at, best) in [(2_000, 0), (READ_AT, 0), (READ_AT + 1, 1)] {
-        let (ll, pool) = (LeastLoad::new(0.15, 1024, 2000.0), pair());
-        assert_eq!(best_of(&ll, &pool), 0);
-        send_to(&ll, &pool[0], sent_at, 2_000);
-        assert_eq!(best_of(&ll, &pool), best, "sent at {sent_at}");
-    }
-}
-
-#[test]
-fn a_prompt_counts_once_in_whichever_order_its_send_and_the_count_come() {
-    let answers = 2.0 * 256.0;
-    let work = |stated: u32, sends: &[(u64, u32)]| {
-        let (ll, row) = (
-            LeastLoad::new(0.15, 1024, 2000.0),
-            reading(2, Some(stated), 0),
-        );
-        for &(at, tokens) in sends {
-            send_to(&ll, &row, at, tokens);
-        }
-        owed(&ll, &row) - answers
-    };
-    let (early, late) = (READ_AT - 1, READ_AT + 1);
-    assert_eq!(
-        work(4_000, &[(early, 4_000)]),
-        4_000.0,
-        "the count holds it"
-    );
-    assert_eq!(
-        work(9_000, &[(early, 700)]),
-        9_000.0,
-        "beside others' prompts"
-    );
-    assert_eq!(
-        work(0, &[(early, 4_000)]),
-        4_000.0,
-        "the count is too small to"
-    );
-    assert_eq!(work(1_500, &[(early, 4_000)]), 4_000.0);
-    assert_eq!(
-        work(9_000, &[(late, 700)]),
-        9_700.0,
-        "the count cannot hold it"
-    );
-    // Sends on both sides of the count are all added.
-    assert_eq!(work(9_000, &[(early, 700), (late, 2_000)]), 11_700.0);
-    assert_eq!(work(500, &[(early, 700), (late, 2_000)]), 3_200.0);
-    assert_eq!(work(9_000, &[(early, 0)]), 9_000.0);
-    assert_eq!(work(9_000, &[(late, 0)]), 10_024.0);
-    assert_eq!(
-        work(9_000, &[(early, 0), (late, 0), (late, 5_000)]),
-        16_048.0
-    );
-    assert_eq!(work(500, &[(early, 0)]), 1_024.0);
-}
-
-#[test]
-fn rows_are_compared_by_their_unread_prompts_only_if_each_with_a_report_states_them() {
-    let facts = RequestFacts::default();
-    let pool = |ll: &LeastLoad, unread: &[Option<Option<u32>>]| -> Vec<Candidate> {
-        let row = |(at, unread): (u32, &Option<Option<u32>>)| {
-            let mut row = reading(1 + at % 3, unread.flatten(), at % 2);
-            (row.position, row.id) = (at, candidate(at, 0).id);
-            row.load = row.load.filter(|_| unread.is_some());
-            row
-        };
-        let pool: Vec<Candidate> = (0..).zip(unread).map(row).collect();
-        for (at, row) in (0..).zip(&pool) {
-            send_to(ll, row, READ_AT + at % 2, 100 + 7 * at as u32);
-        }
-        pool
-    };
-    let as_silent = |ll: &LeastLoad, pool: &[Candidate], kept: &[u32]| {
-        let silent = |row: &Candidate| {
-            let mut row = *row;
-            row.load.iter_mut().for_each(|load| load.unread = None);
-            row
-        };
-        let silent: Vec<Candidate> = pool.iter().map(silent).collect();
-        let [as_is, silent] = [pool, &silent].map(|pool| {
-            let mut scores = vec![0.0f32; kept.len()];
-            let band = ll.score(&facts, pool, kept, &mut scores);
-            (scores, band)
-        });
-        as_is == silent
-    };
-    let states: Vec<Option<Option<u32>>> = (0..17).map(|at| Some(Some(900 * at))).collect();
-    let all = kept(17);
-    for at in 0..17_u32 {
-        let (one, five) = ((at + 1) % 17, (at + 5) % 17);
-        let others: Vec<u32> = all.iter().copied().filter(|&i| i != at).collect();
-        let mut unread = states.clone();
-        unread[at as usize] = Some(None);
-        let ll = LeastLoad::new(0.15, 1024, 2000.0);
-        let mixed = pool(&ll, &unread);
-        assert!(as_silent(&ll, &mixed, &all), "row {at}");
-        assert!(as_silent(&ll, &mixed, &[at, five]), "row {at}");
-        assert!(!as_silent(&ll, &mixed, &others), "row {at}");
-        assert!(!as_silent(&ll, &mixed, &[one, five]), "row {at}");
-        // A worker without a report states nothing and is asked nothing.
-        unread[at as usize] = None;
-        let ll = LeastLoad::new(0.15, 1024, 2000.0);
-        assert!(!as_silent(&ll, &pool(&ll, &unread), &all), "row {at}");
-    }
-}
-
-#[test]
-fn a_front_keeps_the_rule_of_the_whole_pass_behind_it() {
-    let (facts, ll) = (RequestFacts::default(), LeastLoad::new(0.15, 1024, 2000.0));
-    // The first reads 20,000 tokens and runs one answer; the second reads none and runs three.
-    let mut pool = [(1, Some(20_000)), (3, Some(0)), (1, None)].map(|(r, u)| reading(r, u, 0));
-    for (at, row) in (0..).zip(&mut pool) {
-        (row.position, row.id) = (at, candidate(at, 0).id);
-    }
-    for kept in [&[0, 1][..], &[0, 1, 2]] {
-        let mut whole = vec![0.0f32; kept.len()];
-        ll.score(&facts, &pool, kept, &mut whole);
-        let mut front = [0.0f32; 2];
-        ll.score_front(&facts, &pool, kept, &[0, 1], &mut front);
-        assert_eq!(front[0] > front[1], whole[0] > whole[1], "{kept:?}");
-        assert_eq!(front[1] > front[0], kept.len() == 2, "{kept:?}");
-    }
-}
-
-#[test]
-fn a_stated_figure_never_hides_the_engines_own_queue() {
-    let ll = LeastLoad::new(0.15, 1024, 2000.0);
-    let queued = |requests, tokens, unread| {
-        let mut row = reading(1, Some(unread), 0);
-        let load = row.load.as_mut().expect("a report");
-        (load.queued, load.waiting_uncached_tokens) = (requests, tokens);
-        owed(&ll, &row) - 256.0
-    };
-    assert_eq!(queued(5, 80_000, 0), 80_000.0);
-    assert_eq!(
-        queued(5, 0, 0),
-        5.0 * 1_024.0,
-        "a depth alone counts at the mean"
-    );
-    assert_eq!(
-        queued(5, 3_000, 80_000),
-        80_000.0,
-        "the queue is part of the figure"
     );
 }

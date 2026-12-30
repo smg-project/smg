@@ -1,3 +1,5 @@
+use std::num::NonZeroU32;
+
 use futures::stream;
 use tokio::sync::mpsc;
 
@@ -11,12 +13,32 @@ enum End {
     Dropped,
 }
 
+struct RecordingUnreadSink;
+
+impl PushedLoadSink for RecordingUnreadSink {
+    fn push_load(
+        self: Arc<Self>,
+        worker: &Arc<dyn Worker>,
+        _dp_rank: i32,
+        record: &EngineLoad,
+        _received_at: Instant,
+    ) {
+        if let Some(state) = worker.runtime_state() {
+            state.state_unread(0, record.prefill_pending_tokens.map(u64::from));
+        }
+    }
+
+    fn stream_connected(&self, _worker: &Arc<dyn Worker>) {}
+}
+
 /// Drains two load records, empties the roster as a stop does and hands the stream one more, then
-/// ends it: what the worker's count of unread prompts, made `counted_at`, reads after the end.
-async fn left_after(end: End, counted_at: Instant) -> Option<(u32, i64)> {
+/// ends it. When `replaced` is true, a newer stream overwrites the count at the same instant
+/// before the old stream drops.
+async fn left_after(end: End, replaced: bool) -> Option<NonZeroU32> {
     let (worker, _) = connected(Script::StreamOpen(Vec::new()));
     let state = worker.runtime_state().expect("a runtime");
-    state.state_unread(Some((9_000, counted_at)));
+    let sink: Arc<dyn PushedLoadSink> = Arc::new(RecordingUnreadSink);
+    let weak_sink = Arc::downgrade(&sink);
     let (avail, roster) = (
         parking_lot::Mutex::new(()),
         EngineRoster::single_cell(&worker),
@@ -27,7 +49,7 @@ async fn left_after(end: End, counted_at: Instant) -> Option<(u32, i64)> {
         roster: Arc::clone(&roster),
         role: Role::Loads,
         model_id: "m",
-        load_sink: None,
+        load_sink: Some(&weak_sink),
         wake: None,
         avail: &avail,
         incarnation: AtomicU64::new(0),
@@ -36,9 +58,10 @@ async fn left_after(end: End, counted_at: Instant) -> Option<(u32, i64)> {
     let batches = Box::pin(stream::unfold(rx, |mut rx| async move {
         rx.recv().await.map(|item| (item, rx))
     }));
-    let record = || {
+    let record = |tokens| {
         let load = EngineLoad {
             load_only: true,
+            prefill_pending_tokens: Some(tokens),
             ..Default::default()
         };
         let batch = KvEventBatch {
@@ -48,8 +71,8 @@ async fn left_after(end: End, counted_at: Instant) -> Option<(u32, i64)> {
         };
         Ok(batch)
     };
-    tx.send(record()).unwrap();
-    tx.send(record()).unwrap();
+    tx.send(record(9_000)).unwrap();
+    tx.send(record(9_000)).unwrap();
     let (shutdown_tx, mut shutdown_rx) = oneshot::channel();
     let (mut snapshot, opened_at) = (None, tokio::time::Instant::now().into_std());
     {
@@ -59,13 +82,17 @@ async fn left_after(end: End, counted_at: Instant) -> Option<(u32, i64)> {
         let waited = tokio::time::timeout(Duration::from_millis(50), &mut drained).await;
         assert!(waited.is_err(), "{end:?}: the stream is open");
         roster.store(Arc::new(EngineRoster::default()));
-        tx.send(record()).unwrap();
+        tx.send(record(9_000)).unwrap();
         let waited = tokio::time::timeout(Duration::from_millis(50), &mut drained).await;
         assert!(
             waited.is_err(),
             "{end:?}: the record behind the stop is taken"
         );
-        assert_eq!(state.unread().map(|(tokens, _)| tokens), Some(9_000));
+        assert_eq!(state.unread().map(|w| w.get() >> 8), Some(9_000));
+        if replaced {
+            let next_gen = next_unread_stream();
+            state.state_unread(next_gen, Some(4_000));
+        }
         match end {
             End::Closed => drop(tx),
             End::Failed => tx.send(Err(Status::unavailable("gone"))).unwrap(),
@@ -81,12 +108,10 @@ async fn left_after(end: End, counted_at: Instant) -> Option<(u32, i64)> {
 
 #[tokio::test(start_paused = true)]
 async fn every_end_of_a_stream_forgets_the_count_it_made_even_behind_a_stop() {
-    let minute = Duration::from_secs(60);
     for end in [End::Closed, End::Failed, End::Shutdown, End::Dropped] {
-        let made = Instant::now().checked_sub(minute).expect("a minute ago");
-        assert_eq!(left_after(end, made).await, None, "{end:?}");
-        // A count that a later stream made stands.
-        let later = left_after(end, Instant::now() + minute).await;
-        assert_eq!(later.map(|(tokens, _)| tokens), Some(9_000), "{end:?}");
+        assert_eq!(left_after(end, false).await, None, "{end:?}");
+        // A replacement stream writing at the same instant stands when the old guard drops.
+        let later = left_after(end, true).await;
+        assert_eq!(later.map(|w| w.get() >> 8), Some(4_000), "{end:?}");
     }
 }

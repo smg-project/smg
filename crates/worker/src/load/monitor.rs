@@ -1375,11 +1375,6 @@ fn keep_telemetry(
 /// A pushed record is sampled this much before its receipt on top of its own
 /// `age_ms`: the servicer-to-gateway one-way latency.
 pub(crate) const PUSHED_ONE_WAY_MARGIN: Duration = Duration::from_millis(20);
-pub(crate) fn pushed_count_at(w: &dyn Worker, at: Instant, sent_by: Instant) -> Instant {
-    let m = PUSHED_ONE_WAY_MARGIN * u32::from(*w.connection_mode() != ConnectionMode::Zmq);
-    let b = at.min(sent_by);
-    b.checked_sub(m).unwrap_or(b)
-}
 const PUSHED_PUBLISH_WINDOW: Duration = Duration::from_millis(20);
 const POLLED_PUBLISH_WINDOW: Duration = PUSHED_PUBLISH_WINDOW;
 
@@ -1637,8 +1632,7 @@ impl<G: Generation> WorkerMonitor<G> {
                 .filter(|&obs| obs != sampled_at);
             stated.alone = alone;
             if let Some(s) = &runtime {
-                let at = pushed_count_at(worker.as_ref(), received_at, sent_by);
-                s.state_unread(record.prefill_pending().filter(|_| alone).map(|t| (t, at)));
+                s.state_unread(0, record.prefill_pending().filter(|_| alone));
             }
             stated.verification = RankVerification::from_push(advertised);
             if file.pusher.dp_rank().is_none() {
@@ -2078,6 +2072,9 @@ impl<G: Generation> WorkerMonitor<G> {
         }
         let retained = file.report.loads.len();
         let departed = retained < on_file;
+        if let Some(s) = file.pusher.runtime_state().filter(|_| departed) {
+            s.state_unread(0, None);
+        }
         if file.pusher.dp_rank().is_none() {
             let ranks = if same_members {
                 width.ranks
@@ -2294,8 +2291,10 @@ impl<G: Generation> WorkerMonitor<G> {
                     outcomes.push((worker, LoadOutcome::Empty));
                     continue;
                 }
-                if let Some(s) = worker.runtime_state().filter(|_| load.dp_rank_count > 1) {
-                    s.state_unread(None);
+                let multi = load.loads.len() > 1
+                    || (load.dp_rank_count > 1 && !load.loads[0].is_placeholder);
+                if let Some(s) = worker.runtime_state().filter(|_| multi) {
+                    s.state_unread(0, None);
                 }
                 let load = Arc::new(load);
                 let mut report =

@@ -303,55 +303,8 @@ async fn every_writer_of_a_row_hands_on_the_lead_of_a_lone_ranks_estimate() {
     assert_eq!(converted, [Some(20), Some(0)]);
 }
 
-#[tokio::test]
-async fn least_load_goes_past_a_worker_that_still_reads_another_gateways_prompt() {
-    use smg_worker::{
-        common_proto::EngineLoad,
-        test_support::{LoadReaders, WorkerMonitor, WorkerRegistry},
-    };
-
-    let registry = Arc::new(WorkerRegistry::new());
-    let monitor = Arc::new(WorkerMonitor::new(
-        Arc::clone(&registry),
-        Arc::new(LoadReaders::Aware),
-        1,
-        false,
-        false,
-    ));
-    let workers = fleet(3);
-    let (spec, clock) = (applied("least_load"), DecisionClock::new());
-    for (round, free) in [0, 1, 2].into_iter().enumerate() {
-        let received = Instant::now() + Duration::from_millis(round as u64);
-        for (at, worker) in workers.iter().enumerate() {
-            if round == 0 {
-                registry.register(Arc::clone(worker)).expect("register");
-            }
-            // The engine runs three answers and has begun on every prompt, so none waits.
-            let record = EngineLoad {
-                running_requests: 3,
-                waiting_uncached_tokens: Some(0),
-                dp_rank_count: Some(1),
-                dp_rank_mask: Some(0b1),
-                prefill_pending_tokens: Some(if at == free { 0 } else { 20_000 }),
-                ..EngineLoad::default()
-            };
-            monitor.apply_pushed_load(worker, 0, &record, received);
-        }
-        monitor.flush_pushed_for_test();
-        let loads = monitor.load_snapshot();
-        let pool = PoolRecords::new(&workers, &spec, &clock);
-        for seed in 1..=16_u64 {
-            let live = Live::at(spec.engine(), &clock, Instant::now(), Some(&loads), None);
-            let mut facts = RequestFacts { seed, ..single() };
-            let cx = Constraints::default();
-            let decision = decide(spec.engine(), &pool, &workers, &live, &mut facts, &cx);
-            assert_eq!(picked(&decision).0 as usize, free, "seed {seed}");
-        }
-    }
-}
-
 /// One report a worker, sampled `now`, with the tokens it queues and, if it states them, its unread
-/// prompts, counted `now` too.
+/// prompts.
 fn stating(
     workers: &[Arc<dyn Worker>],
     stated: &[Option<(i32, Option<u32>)>],
@@ -360,7 +313,7 @@ fn stating(
     let report = |(at, stated): (usize, &Option<(i32, Option<u32>)>)| {
         let (queued, unread) = (*stated)?;
         let state = workers[at].runtime_state().expect("a runtime");
-        state.state_unread(unread.map(|tokens| (u64::from(tokens), now)));
+        state.state_unread(7, unread.map(u64::from));
         let mut report = one_rank_load(queued, 0.1, 1_000.0);
         report.sampled_at = Some(now);
         Some((url(at), report))
@@ -369,132 +322,127 @@ fn stating(
     LoadSnapshot::from_loads_for_test(loads)
 }
 
-/// Queues less than its peers, and reads more.
 const READS: Option<(i32, Option<u32>)> = Some((0, Some(20_000)));
 const FREE: Option<(i32, Option<u32>)> = Some((100, Some(0)));
 const SILENT: Option<(i32, Option<u32>)> = Some((300, None));
 
 #[test]
-fn a_worker_left_out_of_a_draw_of_two_in_a_whole_pass_does_not_change_its_pick() {
-    let (spec, clock) = (applied("power_of_two"), DecisionClock::new());
-    let workers = fleet(3);
-    let loads = stating(&workers, &[READS, FREE, SILENT], Instant::now());
-    let picks = |held: bool| -> Vec<[u32; 2]> {
-        let pool = pool_records(&workers, &spec, &clock);
-        // A held claim leaves the pass to write its rows from the snapshot.
-        let claim = held.then(|| pool.converting.try_lock().expect("the claim is free"));
-        let pick = |seed| {
-            let live = Live::of_front(spec.engine(), &clock, Instant::now(), Some(&loads), None);
-            let mut facts = RequestFacts { seed, ..single() };
-            let cx = Constraints::default();
-            let decision = decide(spec.engine(), &pool, &workers, &live, &mut facts, &cx);
-            let targets = decision.pick().expect("a pick").targets.as_slice();
-            [0, 1].map(|at: usize| targets[at].position)
-        };
-        let picks = (1..=60).map(pick).collect();
-        drop(claim);
-        picks
-    };
-    let converted = picks(false);
-    assert_eq!(picks(true), converted);
-    // The two that state them are compared by them, beside the silent one by their queues.
-    assert!(
-        converted.contains(&[1, 0]) && !converted.contains(&[0, 1]),
-        "{converted:?}"
+fn unrelated_silent_pool_keeps_zero_unread_summary_while_another_pool_states_counts() {
+    let (spec, clock) = (applied("least_load"), DecisionClock::new());
+    let (stating_workers, silent_workers) = (fleet(2), fleet(2));
+    let now = Instant::now();
+    let _loads = stating(&stating_workers, &[READS, FREE], now);
+    let stating_pool = pool_records(&stating_workers, &spec, &clock);
+    let silent_pool = pool_records(&silent_workers, &spec, &clock);
+    assert!(stating_pool.has_unread());
+    assert!(!silent_pool.has_unread());
+    assert_eq!(
+        stating_pool.summary.as_ref().unwrap().unread_count(),
+        Some(2)
     );
-    assert!(
-        converted.contains(&[0, 2]) && converted.contains(&[1, 2]),
-        "{converted:?}"
+    assert_eq!(
+        silent_pool.summary.as_ref().unwrap().unread_count(),
+        Some(0)
+    );
+    // Clearing one stream makes the pool mixed; clearing both returns it to silent (0).
+    stating_workers[0]
+        .runtime_state()
+        .unwrap()
+        .forget_unread_of(7);
+    assert!(stating_pool.has_unread());
+    assert_eq!(
+        stating_pool.summary.as_ref().unwrap().unread_count(),
+        Some(1)
+    );
+    stating_workers[1]
+        .runtime_state()
+        .unwrap()
+        .forget_unread_of(7);
+    assert!(!stating_pool.has_unread());
+    assert_eq!(
+        stating_pool.summary.as_ref().unwrap().unread_count(),
+        Some(0)
     );
 }
 
 #[test]
-fn an_ended_stream_leaves_no_stale_unread_count_on_a_replayed_snapshot() {
+fn aged_sample_preserves_fresh_unread_prompt_count() {
     let (spec, clock) = (applied("least_load"), DecisionClock::new());
-    let (workers, now) = (fleet(3), Instant::now());
-    let loads = stating(&workers, &[READS, FREE, READS], now);
+    let (workers, now) = (fleet(1), Instant::now());
+    let sampled = now.checked_sub(Duration::from_secs(2)).unwrap_or(now);
+    let loads = stating(&workers, &[READS], sampled);
     let pool = pool_records(&workers, &spec, &clock);
-    let pick = |seed| {
-        let live = Live::of_front(spec.engine(), &clock, now, Some(&loads), None);
-        let mut facts = RequestFacts { seed, ..single() };
-        let cx = Constraints::default();
-        picked(&decide(
-            spec.engine(),
-            &pool,
-            &workers,
-            &live,
-            &mut facts,
-            &cx,
-        ))
-        .0 as usize
-    };
-    assert_eq!(pick(1), 1, "all state unread: the free worker wins");
-    assert_eq!(pool.conversions(), 1);
-    // One stream ends and a poll replays the same snapshot (no new conversion).
-    workers[0]
-        .runtime_state()
-        .unwrap()
-        .forget_unread_through(now);
-    assert_ne!(pick(2), 1, "mixed pool after stream end: priced by queues");
-    assert_eq!(pool.conversions(), 1);
-    for w in &workers[1..] {
-        w.runtime_state().unwrap().forget_unread_through(now);
-    }
-    assert_ne!(pick(3), 1, "all streams ended on the same snapshot");
-    assert_eq!(pool.conversions(), 1);
     let live = Live::of_front(spec.engine(), &clock, now, Some(&loads), None);
     let mut rows = Vec::new();
     let (rows, _) = pool.write(&workers, &live, &mut rows);
-    assert!(rows.iter().all(|r| r.load.unwrap().unread.is_none()));
+    assert_eq!(
+        rows[0].load.expect("a report").unread_prompt_tokens(),
+        Some(20_000)
+    );
 }
 
 #[test]
-fn a_count_made_more_than_255_steps_after_its_report_is_not_used() {
-    let (spec, clock) = (applied("least_load"), DecisionClock::new());
-    let (workers, now) = (fleet(1), Instant::now());
-    let loads = stating(&workers, &[READS], now);
-    let state = workers[0].runtime_state().expect("a runtime");
-    // 256 steps of 4,096 microseconds take 1,048.576 ms; the count is kept to the millisecond.
-    for (after_ms, stated) in [(1_040, true), (1_050, false)] {
-        state.state_unread(Some((20_000, now + Duration::from_millis(after_ms))));
-        let pool = pool_records(&workers, &spec, &clock);
-        let live = Live::of_front(spec.engine(), &clock, now, Some(&loads), None);
-        let mut rows = Vec::new();
-        let (rows, _) = pool.write(&workers, &live, &mut rows);
-        let unread = rows[0].load.expect("a report").unread;
-        assert_eq!(unread.is_some(), stated, "{after_ms} ms");
-    }
-}
-
-#[test]
-fn a_draw_of_two_compares_by_unread_prompts_if_both_workers_drawn_state_them() {
+fn an_ended_stream_leaves_no_stale_unread_count_on_replayed_standing_or_constrained_held_writes() {
     let (spec, clock) = (applied("power_of_two"), DecisionClock::new());
-    let workers = fleet(16);
-    let stated: Vec<_> = (0..16).map(|at| [READS, FREE, SILENT][at % 3]).collect();
-    let loads = stating(&workers, &stated, Instant::now());
+    let (workers, now) = (fleet(3), Instant::now());
+    let loads = stating(&workers, &[READS, FREE, SILENT], now);
     let pool = pool_records(&workers, &spec, &clock);
-    let mut drawn = [0; 2];
-    for converted in [false, true] {
-        for seed in 1..=200 {
-            let live = Live::of_front(spec.engine(), &clock, Instant::now(), Some(&loads), None);
-            let mut facts = RequestFacts { seed, ..single() };
-            let cx = Constraints::default();
-            let decision = decide(spec.engine(), &pool, &workers, &live, &mut facts, &cx);
-            let targets = decision.pick().expect("a pick").targets.as_slice();
-            let [best, other] = [0, 1].map(|at: usize| targets[at].position as usize % 3);
-            let silent = best == 2 || other == 2;
-            drawn[usize::from(silent)] += 1;
-            assert!(
-                if silent { best <= other } else { best >= other },
-                "seed {seed}"
-            );
-        }
-        if !converted {
-            assert_eq!(pool.conversions(), 0);
-            let live = Live::of_front(spec.engine(), &clock, Instant::now(), Some(&loads), None);
-            let _ = pool.write(&workers, &live, &mut Vec::new());
-            assert_eq!(pool.conversions(), 1);
-        }
-    }
-    assert!(drawn.iter().all(|pairs| *pairs > 50), "{drawn:?}");
+    let live = Live::of_front(spec.engine(), &clock, now, Some(&loads), None);
+
+    // Whole write caches rows with unread: None in conversion and stamps live unread onto buffers.
+    let mut rows = Vec::new();
+    let mut stands = Standing::default();
+    let (written, _) = pool.write_over::<true, false>(&workers, &live, &mut rows, &mut stands);
+    assert_eq!(pool.conversions(), 1);
+    assert_eq!(
+        written[0].load.unwrap().unread_prompt_tokens(),
+        Some(20_000)
+    );
+    assert_eq!(written[1].load.unwrap().unread_prompt_tokens(), Some(0));
+    assert_eq!(written[2].load.unwrap().unread_prompt_tokens(), None);
+
+    // Make worker 2 unavailable so `counted()` returns None, forcing write_held's fallback branch.
+    workers[2].set_status(WorkerStatus::NotReady);
+    assert!(pool.counted().is_none());
+    workers[0].runtime_state().unwrap().forget_unread_of(7);
+    let (held, _) = pool.write_held(&workers, &live, &mut rows, &mut stands, &[0, 1]);
+    assert_eq!(held[0].load.unwrap().unread_prompt_tokens(), None);
+    assert_eq!(held[1].load.unwrap().unread_prompt_tokens(), Some(0));
+    assert_eq!(pool.conversions(), 1);
+
+    // Clear the last stating worker on the same snapshot: Standing::unread flips and clears buffer.
+    workers[1].runtime_state().unwrap().forget_unread_of(7);
+    assert!(!pool.has_unread());
+    let (held, _) = pool.write_held(&workers, &live, &mut rows, &mut stands, &[0, 1]);
+    assert!(held
+        .iter()
+        .all(|r| r.load.unwrap().unread_prompt_tokens().is_none()));
+    assert_eq!(pool.conversions(), 1);
+}
+
+#[test]
+fn singly_and_fallback_write_stamp_unread_without_conversion() {
+    let (spec, clock) = (applied("least_load"), DecisionClock::new());
+    let (workers, now) = (fleet(2), Instant::now());
+    let loads = stating(&workers, &[READS, FREE], now);
+    let pool = pool_records(&workers, &spec, &clock);
+    let live = Live::of_front(spec.engine(), &clock, now, Some(&loads), None);
+
+    // Hold conversion lock to exercise write_over's fallback branch (`None`).
+    let _claim = pool.converting.try_lock().expect("claim is free");
+    let mut rows = Vec::new();
+    let mut stands = Standing::default();
+    let (written, _) = pool.write_over::<true, false>(&workers, &live, &mut rows, &mut stands);
+    assert_eq!(pool.conversions(), 0);
+    assert_eq!(
+        written[0].load.unwrap().unread_prompt_tokens(),
+        Some(20_000)
+    );
+    assert_eq!(written[1].load.unwrap().unread_prompt_tokens(), Some(0));
+
+    // Singly draw path also reads live unread.
+    let singly = Singly::new(&pool, &workers, &live);
+    let mut row = pool.fixed[0];
+    singly.write_as::<false>(&pool.fixed[0], &mut row);
+    assert_eq!(row.load.unwrap().unread_prompt_tokens(), Some(20_000));
 }

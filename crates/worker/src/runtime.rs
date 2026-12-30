@@ -6,8 +6,11 @@ use std::{
     collections::{BTreeMap, VecDeque},
     fmt,
     marker::PhantomData,
+    num::NonZeroU32,
     sync::{
-        atomic::{fence, AtomicBool, AtomicI64, AtomicU64, AtomicU8, AtomicUsize, Ordering},
+        atomic::{
+            fence, AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering,
+        },
         Arc, OnceLock, Weak,
     },
     time::{Duration, Instant},
@@ -151,7 +154,7 @@ use crate::{
         port::ResyncReason,
         stats::{KvBatchDisposition, KvEventStats, KvEventTotals, KvGapOutcome},
     },
-    load::state::{decode_member_tag, load_clock_packed, LoadKey},
+    load::state::{decode_member_tag, LoadKey},
     worker::{WorkerStatus, WorkerType},
 };
 
@@ -497,6 +500,8 @@ impl DecodeMembers {
 /// decrement `counts[before]` before incrementing `counts[after]`; decrement `seq`.
 /// `RoutingMutationGuard` adds `EPOCH_STEP + 1` before storing any fact and subtracts `1` after
 /// publication (`mark_pending` applies active guards to summaries attaching mid-mutation).
+const UNREAD_INIT_BIT: usize = 1 << (usize::BITS - 1);
+
 #[derive(Debug)]
 pub struct PoolRoutingSummary {
     len: usize,
@@ -504,6 +509,7 @@ pub struct PoolRoutingSummary {
     seq: AtomicU64,
     pending_init: AtomicUsize,
     decode_members: DecodeMembers,
+    unread: AtomicUsize,
 }
 
 impl PoolRoutingSummary {
@@ -514,7 +520,14 @@ impl PoolRoutingSummary {
             seq: AtomicU64::new(if len == 0 { 0 } else { EPOCH_STEP + 1 }),
             pending_init: AtomicUsize::new(usize::from(len != 0)),
             decode_members,
+            unread: AtomicUsize::new(if len == 0 { 0 } else { UNREAD_INIT_BIT }),
         })
+    }
+
+    #[inline(always)]
+    pub fn unread_count(&self) -> Option<usize> {
+        let w = self.unread.load(Ordering::Acquire);
+        (w & UNREAD_INIT_BIT == 0).then_some(w)
     }
 
     /// Precomputed membership signature over the worker handle incarnations in this published pool,
@@ -526,6 +539,7 @@ impl PoolRoutingSummary {
 
     fn complete_init_step(&self) {
         if self.pending_init.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.unread.fetch_and(!UNREAD_INIT_BIT, Ordering::Release);
             self.seq.fetch_sub(1, Ordering::Release);
         }
     }
@@ -962,11 +976,21 @@ impl LoadTimeline {
     }
 }
 
-static ANY_UNREAD: AtomicBool = AtomicBool::new(false);
-#[inline(always)]
-pub fn any_unread() -> bool {
-    ANY_UNREAD.load(Ordering::Acquire)
+static NEXT_UNREAD_STREAM: AtomicU32 = AtomicU32::new(1);
+thread_local! { static UNREAD_STREAM: std::cell::Cell<u32> = const { std::cell::Cell::new(0) }; }
+pub(crate) fn next_unread_stream() -> u32 {
+    (NEXT_UNREAD_STREAM.fetch_add(2, Ordering::Relaxed) & 0xFF_FFFF) | 1
 }
+pub(crate) struct UnreadStream(u32);
+impl Drop for UnreadStream {
+    fn drop(&mut self) {
+        UNREAD_STREAM.with(|c| c.set(self.0));
+    }
+}
+pub(crate) fn enter_unread_stream(stream_gen: u32) -> UnreadStream {
+    UnreadStream(UNREAD_STREAM.with(|c| c.replace(stream_gen)))
+}
+
 /// Shared mutable worker state preserved across same-URL replacements.
 #[derive(Debug)]
 pub struct WorkerRuntime {
@@ -2026,10 +2050,14 @@ impl WorkerRuntime {
             return;
         };
         let state = classify_summary_bucket(self.published_state.load(Ordering::Relaxed));
+        let has_unread = self.unread.load(Ordering::Relaxed) & 0xFFFF_FFFF != 0;
         loop {
             if let Some(summary) = node.observer.upgrade() {
                 let _ = summaries.push(&summary);
                 summary.counts[state as usize].fetch_add(1, Ordering::AcqRel);
+                if has_unread {
+                    summary.unread.fetch_add(1, Ordering::AcqRel);
+                }
                 summary.complete_init_step();
             }
             let Some(next) = node.next.as_ref().cloned() else {
@@ -2060,6 +2088,9 @@ impl WorkerRuntime {
         if let Some(mut guard) = self.routing_summaries.try_lock() {
             let replaced = guard.push(summary);
             let code = self.published_state.load(Ordering::Relaxed);
+            if self.unread.load(Ordering::Relaxed) & 0xFFFF_FFFF != 0 {
+                summary.unread.fetch_add(1, Ordering::AcqRel);
+            }
             self.unlock_and_drain(guard);
             drop(replaced);
             return Some(classify_summary_bucket(code));
@@ -2367,6 +2398,7 @@ impl WorkerRuntime {
     /// record ([`Self::note_load_record`]). Preserves `engine_stalled`.
     pub(crate) fn forget_load_records(&self) {
         self.pushed_loads.store(false, Ordering::Relaxed);
+        self.state_unread(0, None);
     }
 
     /// Clears `pushed_loads` and `engine_stalled` under `liveness_lock` if `expected_seq` matches.
@@ -3227,26 +3259,54 @@ impl WorkerRuntime {
         self.processed_counter.fetch_add(1, Ordering::Relaxed);
     }
 
-    pub fn state_unread(&self, stated: Option<(u64, Instant)>) {
-        let w = stated.map_or(0, |(t, at)| {
-            let ms = load_clock_packed(at).map_or(0, |p| (p >> 10).max(0) as u64 / 1_000);
-            ms.min(u64::MAX >> 26) << 26 | (t.min((1 << 26) - 2) + 1)
-        });
-        if w != 0 && !ANY_UNREAD.load(Ordering::Relaxed) {
-            ANY_UNREAD.store(true, Ordering::Release);
+    fn set_unread(&self, only: Option<u64>, next: Option<(u32, u64)>) {
+        if next.is_none() && self.unread.load(Ordering::Acquire) & 0xFFFF_FFFF == 0 {
+            return;
         }
+        let mut s = self.routing_summaries.lock();
+        let cur = self.unread.load(Ordering::Relaxed);
+        let (was, want) = (cur & 0xFFFF_FFFF != 0, next.is_some());
+        let w = match next {
+            Some((g, t)) => {
+                u64::from(g & 0xFF_FFFF) << 40
+                    | u64::from(((cur >> 32) as u8).wrapping_add(1).max(1)) << 32
+                    | (t.min(0xFF_FFFF) + 1)
+            }
+            None if was && only.is_none_or(|g| cur >> 40 == g) => cur & !0xFFFF_FFFF,
+            None => return self.unlock_and_drain(s),
+        };
         self.unread.store(w, Ordering::Release);
+        if was != want {
+            let hit = |(w, wt): &(Weak<PoolRoutingSummary>, usize)| {
+                let d = if want { *wt } else { wt.wrapping_neg() };
+                w.upgrade()
+                    .inspect(|p| _ = p.unread.fetch_add(d, Ordering::AcqRel))
+                    .is_some()
+            };
+            for e in &mut s.inline {
+                if e.as_ref().is_some_and(|x| !hit(x)) {
+                    *e = None;
+                }
+            }
+            s.overflow.retain(hit);
+        }
+        self.unlock_and_drain(s);
     }
-    pub fn forget_unread_through(&self, at: Instant) {
-        let cut = load_clock_packed(at).map_or(0, |p| (p >> 10).max(0) as u64 / 1_000);
-        let ok = |w: u64| (w >> 26 <= cut).then_some(0);
-        let u = &self.unread;
-        let _ = u.try_update(Ordering::Release, Ordering::Relaxed, ok);
+    pub fn state_unread(&self, stream_gen: u32, stated: Option<u64>) {
+        let g = if stream_gen != 0 {
+            stream_gen
+        } else {
+            UNREAD_STREAM.with(std::cell::Cell::get)
+        };
+        self.set_unread(None, stated.map(|t| (g, t)));
     }
-    pub fn unread(&self) -> Option<(u32, i64)> {
+    pub fn forget_unread_of(&self, stream_gen: u32) {
+        self.set_unread(Some(u64::from(stream_gen & 0xFF_FFFF)), None);
+    }
+    pub fn unread(&self) -> Option<NonZeroU32> {
         let w = self.unread.load(Ordering::Acquire);
-        let t = (w % (1 << 26)).checked_sub(1)?;
-        Some((t as u32, ((w >> 26) as i64 * 1_000) << 10))
+        let t = (w & 0xFFFF_FFFF).checked_sub(1)?;
+        NonZeroU32::new(((t as u32) << 8) | (((w >> 32) & 0xFF) as u32))
     }
     pub fn is_overloaded(&self) -> bool {
         self.facts().overloaded()
