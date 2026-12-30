@@ -7519,7 +7519,7 @@ pub(crate) mod tests {
                 "c" => assert_eq!(RAW_SEGMENT_ESTIMATE.with(Cell::get), 110),
                 "par_7_zero_arg_calls" => assert_eq!(RAW_SEGMENT_ESTIMATE.with(Cell::get), 91),
                 "par_7_with_arg_calls" => assert_eq!(RAW_SEGMENT_ESTIMATE.with(Cell::get), 140),
-                "par_7_blank_str_calls" => assert_eq!(RAW_SEGMENT_ESTIMATE.with(Cell::get), 140),
+                "par_7_blank_str_calls" => assert_eq!(RAW_SEGMENT_ESTIMATE.with(Cell::get), 189),
                 "par_7_non_object_calls" => assert_eq!(RAW_SEGMENT_ESTIMATE.with(Cell::get), 91),
                 "single_empty_call_declared_tools" => {
                     assert_eq!(RAW_SEGMENT_ESTIMATE.with(Cell::get), 25);
@@ -7534,10 +7534,10 @@ pub(crate) mod tests {
                     assert_eq!(RAW_SEGMENT_ESTIMATE.with(Cell::get), 123);
                 }
                 "par_4_one_key_str_calls" => {
-                    assert_eq!(RAW_SEGMENT_ESTIMATE.with(Cell::get), 95);
+                    assert_eq!(RAW_SEGMENT_ESTIMATE.with(Cell::get), 123);
                 }
                 "par_4_one_key_comma_val_str_calls" => {
-                    assert_eq!(RAW_SEGMENT_ESTIMATE.with(Cell::get), 95);
+                    assert_eq!(RAW_SEGMENT_ESTIMATE.with(Cell::get), 123);
                 }
                 "tool_array_saturation_boundary_513" => {
                     assert_eq!(RAW_SEGMENT_ESTIMATE.with(Cell::get), 513);
@@ -7546,10 +7546,10 @@ pub(crate) mod tests {
                     assert_eq!(RAW_SEGMENT_ESTIMATE.with(Cell::get), 513);
                 }
                 "tool_calls_saturation_boundary" => {
-                    assert_eq!(RAW_SEGMENT_ESTIMATE.with(Cell::get), 514);
+                    assert_eq!(RAW_SEGMENT_ESTIMATE.with(Cell::get), 545);
                 }
                 "three_key_str_call_thinking_tools" => {
-                    assert_eq!(RAW_SEGMENT_ESTIMATE.with(Cell::get), 58);
+                    assert_eq!(RAW_SEGMENT_ESTIMATE.with(Cell::get), 51);
                 }
                 "sparse_512_empty_parts_tool" => {
                     assert_eq!(RAW_SEGMENT_ESTIMATE.with(Cell::get), 19);
@@ -7670,12 +7670,12 @@ pub(crate) mod tests {
         assert_eq!(bonus_100, 483);
         assert_eq!(
             tool_calls_bonus(&calls_100[..16], usize::MAX),
-            2 + 16 * 13,
+            2 + 16 * 20,
             "16 cached-index calls must not add the idx >= 16 dynamic-index bonus"
         );
         assert_eq!(
             tool_calls_bonus(&calls_100[..17], usize::MAX),
-            2 + 16 * 13 + 15,
+            2 + 16 * 20 + 22,
             "17th call (idx == 16) must add +2 dynamic-index segments"
         );
         assert!(
@@ -7710,8 +7710,8 @@ pub(crate) mod tests {
         )
         .expect("3x4-key string gap");
         assert_eq!(r_gap.segments.len(), 129);
-        assert_eq!(RAW_SEGMENT_ESTIMATE.with(Cell::get), 130);
-        assert_eq!(INITIAL_SEGMENT_CAP.with(Cell::get), 256);
+        assert_eq!(RAW_SEGMENT_ESTIMATE.with(Cell::get), 88);
+        assert_eq!(INITIAL_SEGMENT_CAP.with(Cell::get), 128);
         assert_eq!(r_gap.segments.capacity(), 256);
 
         INITIAL_SEGMENT_CAP.with(|c| c.set(usize::MAX));
@@ -9589,7 +9589,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn segment_estimate_covers_generated_shapes_up_to_key_cap() {
+    fn segment_estimate_covers_generated_shapes_for_flat_string_rule() {
         let mut state = 0x5EED_C0A1_E5CE_0005u64;
         let mut next = || -> u64 {
             state ^= state << 13;
@@ -9601,14 +9601,14 @@ pub(crate) mod tests {
             "type": "function",
             "function": {"name": "f", "description": "d", "parameters": {"type": "object"}}
         })];
-        let mut above_cap_shapes = 0usize;
-        let mut above_cap_checked = 0usize;
+        let mut str_multi_key_shapes = 0usize;
+        let mut str_checked = 0usize;
         let mut bounded_shapes = 0usize;
         for seed_case in 0..4_000usize {
             let n_msgs = 1 + (next() as usize % 50);
             let mut msgs = Vec::with_capacity(n_msgs);
-            let mut has_above_cap = false;
-            let mut cap_shortfall = 0usize;
+            let mut has_multi_key_str = false;
+            let mut str_shortfall = 0usize;
             for i in 0..n_msgs {
                 let kind = next() % 6;
                 let named = (next() % 3) == 0;
@@ -9659,14 +9659,11 @@ pub(crate) mod tests {
                                     let args = match next() % 5 {
                                         0 => json!({}),
                                         1 => json!({"a": 1, "b": "s", "c": true}),
-                                        2 => json!("{\"x\":1,\"y\":2,\"z\":3,\"w\":4}"),
+                                        2 => json!("{\"x\":1,\"y\":2}"),
                                         3 => {
-                                            has_above_cap = true;
-                                            let k = MAX_STR_CALL_KEY_ESTIMATE
-                                                + 1
-                                                + (next() as usize % 6);
-                                            cap_shortfall += (k - MAX_STR_CALL_KEY_ESTIMATE)
-                                                * OBJECT_ARG_SEGMENTS;
+                                            has_multi_key_str = true;
+                                            let k = 3 + (next() as usize % 8);
+                                            str_shortfall += (k - 2) * OBJECT_ARG_SEGMENTS;
                                             let mut obj = Map::with_capacity(k);
                                             for j in 0..k {
                                                 obj.insert(format!("k{j}"), json!(j));
@@ -9716,13 +9713,13 @@ pub(crate) mod tests {
             let raw = RAW_SEGMENT_ESTIMATE.with(Cell::get);
             let start_cap = INITIAL_SEGMENT_CAP.with(Cell::get);
             let len = rendered.segments.len();
-            if has_above_cap {
-                above_cap_shapes += 1;
+            if has_multi_key_str {
+                str_multi_key_shapes += 1;
                 if raw <= MAX_INITIAL_SEGMENTS / 2 {
-                    above_cap_checked += 1;
+                    str_checked += 1;
                     assert!(
-                        raw + cap_shortfall >= len,
-                        "seed={seed_case}: estimate {raw} + capped {cap_shortfall} < emitted {len}"
+                        raw + str_shortfall >= len,
+                        "seed={seed_case}: estimate {raw} + str {str_shortfall} < emitted {len}"
                     );
                 }
             } else {
@@ -9737,7 +9734,7 @@ pub(crate) mod tests {
                     assert_eq!(
                         rendered.segments.capacity(),
                         start_cap,
-                        "seed={seed_case} n={n_msgs} (<=cap): realloc {start_cap}->{}",
+                        "seed={seed_case} n={n_msgs} (non-str/<=2-key): realloc {start_cap}->{}",
                         rendered.segments.capacity()
                     );
                 }
@@ -9762,16 +9759,16 @@ pub(crate) mod tests {
                 "seed_case={seed_case}: user content must never become a sealed role tag"
             );
         }
-        assert!(bounded_shapes > 0 && above_cap_shapes > 0);
+        assert!(bounded_shapes > 0 && str_multi_key_shapes > 0);
         assert!(
-            above_cap_checked >= 1_000,
-            "above-cap shortfall checked only {above_cap_checked}/{above_cap_shapes} (<1000)"
+            str_checked >= 1_000,
+            "multi-key string shortfall checked only {str_checked}/{str_multi_key_shapes} (<1000)"
         );
-        assert_eq!(bounded_shapes + above_cap_shapes, 4_000);
+        assert_eq!(bounded_shapes + str_multi_key_shapes, 4_000);
     }
 
     #[test]
-    fn string_tool_arguments_with_commas_arrays_and_escaped_json_do_not_overreserve() {
+    fn string_tool_arguments_use_flat_allowance_without_reading_text() {
         let commas_code: String = (0..200).map(|i| format!("a{i},")).collect();
         let write_commas = serde_json::to_string(&json!({
             "path": "a.rs",
@@ -9817,7 +9814,7 @@ pub(crate) mod tests {
             thinking: Some(false),
             ..Default::default()
         };
-        let make_write_conv = |args: String| {
+        let make_write_conv = |args: &str| {
             vec![
                 json!({"role": "system", "content": "sys"}),
                 json!({"role": "user", "content": "edit"}),
@@ -9833,7 +9830,7 @@ pub(crate) mod tests {
                 json!({"role": "user", "content": "done"}),
             ]
         };
-        let make_short_conv = |args: String| {
+        let make_short_conv = |args: &str| {
             vec![
                 json!({
                     "role": "assistant",
@@ -9846,46 +9843,110 @@ pub(crate) mod tests {
                 json!({"role": "tool", "tool_call_id": "c1", "content": "ok"}),
             ]
         };
-        let conv_commas = make_write_conv(write_commas);
-        let conv_prose = make_write_conv(write_prose);
-        let conv_array = make_short_conv(array_80);
-        let conv_edits_short = make_short_conv(edits_args.clone());
-        let conv_edits_think = make_write_conv(edits_args);
-        let conv_list50_short = make_short_conv(list_50_args.clone());
-        let conv_list50_think = make_write_conv(list_50_args);
-        let conv_deep_short = make_short_conv(deep_args.clone());
-        let conv_deep_think = make_write_conv(deep_args);
-        let conv_ws_colon = make_short_conv(r#"{"a" :1,"b" :2}"#.to_owned());
-        let conv_ws_mixed = make_short_conv("{\"a\"\t\n :1,\"b\" \r\n:2}".to_owned());
 
-        for (label, msgs, p, main_cap, want_cap) in [
+        let cases = [
             (
                 "write_200_commas",
-                &conv_commas,
+                make_write_conv(&write_commas),
                 &p_think,
                 128usize,
                 64usize,
             ),
-            ("nested_array_80", &conv_array, &p_nogen, 64, 32),
-            ("prose_4k_escaped_json", &conv_prose, &p_think, 128, 64),
-            ("edits_20_short", &conv_edits_short, &p_nogen, 64, 64),
-            ("edits_20_think", &conv_edits_think, &p_think, 128, 128),
-            ("list_50x4_short", &conv_list50_short, &p_nogen, 64, 64),
-            ("list_50x4_think", &conv_list50_think, &p_think, 128, 128),
-            ("deep_d6_40k_short", &conv_deep_short, &p_nogen, 64, 64),
-            ("deep_d6_40k_think", &conv_deep_think, &p_think, 128, 128),
-            ("ws_before_colon", &conv_ws_colon, &p_nogen, 64, 64),
-            ("ws_mixed_before_colon", &conv_ws_mixed, &p_nogen, 64, 64),
-        ] {
+            (
+                "nested_array_80",
+                make_short_conv(&array_80),
+                &p_nogen,
+                64,
+                64,
+            ),
+            (
+                "prose_4k_escaped_json",
+                make_write_conv(&write_prose),
+                &p_think,
+                128,
+                64,
+            ),
+            (
+                "edits_20_short",
+                make_short_conv(&edits_args),
+                &p_nogen,
+                64,
+                64,
+            ),
+            (
+                "edits_20_think",
+                make_write_conv(&edits_args),
+                &p_think,
+                128,
+                64,
+            ),
+            (
+                "list_50x4_short",
+                make_short_conv(&list_50_args),
+                &p_nogen,
+                64,
+                64,
+            ),
+            (
+                "list_50x4_think",
+                make_write_conv(&list_50_args),
+                &p_think,
+                128,
+                64,
+            ),
+            (
+                "deep_d6_40k_short",
+                make_short_conv(&deep_args),
+                &p_nogen,
+                64,
+                64,
+            ),
+            (
+                "deep_d6_40k_think",
+                make_write_conv(&deep_args),
+                &p_think,
+                128,
+                64,
+            ),
+            (
+                "ws_before_colon",
+                make_short_conv(r#"{"a" :1,"b" :2}"#),
+                &p_nogen,
+                64,
+                64,
+            ),
+            (
+                "escaped_backslash_keys",
+                make_short_conv(r#"{"a\\":1,"b\\":2}"#),
+                &p_nogen,
+                64,
+                64,
+            ),
+            (
+                "value_space_colon",
+                make_short_conv(r#"{"separator":" : "}"#),
+                &p_nogen,
+                64,
+                64,
+            ),
+            (
+                "value_ipv6_colon",
+                make_short_conv(r#"{"ip":"::1"}"#),
+                &p_nogen,
+                64,
+                64,
+            ),
+        ];
+        for (label, msgs, p, main_cap, want_cap) in &cases {
             INITIAL_SEGMENT_CAP.with(|c| c.set(usize::MAX));
             let rendered =
                 render_kimi_k3_xtml_prompt_cow(KimiXtml::K3, Cow::Borrowed(msgs), p, None).unwrap();
             let start_cap = INITIAL_SEGMENT_CAP.with(Cell::get);
             assert!(
-                start_cap <= main_cap,
+                start_cap <= *main_cap,
                 "{label}: start_cap {start_cap} exceeded base {main_cap}"
             );
-            assert_eq!(start_cap, want_cap, "{label}: unexpected start_cap");
+            assert_eq!(start_cap, *want_cap, "{label}: unexpected start_cap");
             assert_eq!(
                 rendered.segments.capacity(),
                 start_cap,
@@ -9895,306 +9956,27 @@ pub(crate) mod tests {
             );
         }
 
-        // Above-cap call reserves the same start capacity as its 4-key truncation.
-        let conv_4k = make_short_conv(r#"{"k0":0,"k1":1,"k2":2,"k3":3}"#.to_owned());
-        let conv_7k =
-            make_short_conv(r#"{"k0":0,"k1":1,"k2":2,"k3":3,"k4":4,"k5":5,"k6":6}"#.to_owned());
-        INITIAL_SEGMENT_CAP.with(|c| c.set(usize::MAX));
-        let out_4k =
-            render_kimi_k3_xtml_prompt_cow(KimiXtml::K3, Cow::Borrowed(&conv_4k), &p_nogen, None)
-                .unwrap();
-        let cap_4k = INITIAL_SEGMENT_CAP.with(Cell::get);
-        INITIAL_SEGMENT_CAP.with(|c| c.set(usize::MAX));
-        let out_7k =
-            render_kimi_k3_xtml_prompt_cow(KimiXtml::K3, Cow::Borrowed(&conv_7k), &p_nogen, None)
-                .unwrap();
-        let cap_7k = INITIAL_SEGMENT_CAP.with(Cell::get);
-        assert_eq!(cap_7k, cap_4k);
-        assert_eq!(
-            out_7k.segments.len(),
-            out_4k.segments.len() + 3 * OBJECT_ARG_SEGMENTS
-        );
-    }
-
-    #[test]
-    fn string_call_key_estimate_property_bounds_arbitrary_json_and_matches_flat_calls() {
-        let mut state = 0x9E37_79B9_7F4A_7C15u64;
-        let mut next = || -> u64 {
-            state ^= state << 13;
-            state ^= state >> 7;
-            state ^= state << 17;
-            state
-        };
-        fn gen_val(depth: usize, next: &mut impl FnMut() -> u64) -> Value {
-            if depth == 0 {
-                return match next() % 6 {
-                    0 => json!(r#"a,b:c"d\"e\\f\\""#),
-                    1 => json!(r#"{"in":1,"str":"x,y:z"}"#),
-                    2 => json!((next() % 1000) as i64),
-                    3 => json!(next().is_multiple_of(2)),
-                    4 => Value::Null,
-                    _ => json!("plain, text: with \"quotes\" and \\"),
-                };
-            }
-            match next() % 4 {
-                0 => {
-                    let n = 1 + (next() as usize % 6);
-                    let mut m = Map::with_capacity(n);
-                    for i in 0..n {
-                        m.insert(format!("k{depth}_{i}"), gen_val(depth - 1, next));
-                    }
-                    Value::Object(m)
-                }
-                1 => {
-                    let n = 1 + (next() as usize % 6);
-                    Value::Array((0..n).map(|_| gen_val(depth - 1, next)).collect())
-                }
-                _ => gen_val(0, next),
-            }
-        }
-        let p_nogen = ChatTemplateParams {
-            add_generation_prompt: false,
-            thinking: Some(false),
-            ..Default::default()
-        };
-        let mut max_len = 0usize;
-        for case in 0..2_400usize {
-            let arg_str = match case % 6 {
-                0 => {
-                    let depth = 1 + (next() as usize % 6);
-                    serde_json::to_string(&gen_val(depth, &mut next)).unwrap()
-                }
-                1 => {
-                    let depth = 1 + (next() as usize % 5);
-                    let pretty = serde_json::to_string_pretty(&gen_val(depth, &mut next)).unwrap();
-                    if (case / 6) % 2 == 1 {
-                        pretty.replace("\": ", "\" : ")
-                    } else {
-                        pretty
-                    }
-                }
-                2 => {
-                    // Long payload up to ~16 KB with commas, colons, escaped quotes & backslashes.
-                    let reps = 1 + (next() as usize % 400);
-                    let mut s = String::with_capacity(reps * 36);
-                    for j in 0..reps {
-                        s.push_str(&format!(r#"p{j}, "k":"v", \"q\":1, \\"end\\","#));
-                    }
-                    serde_json::to_string(&json!({"blob": s})).unwrap()
-                }
-                3 => {
-                    if (case / 6).is_multiple_of(2) {
-                        // Leading colon or whitespace-only prefix before colon.
-                        let ws_len = (next() as usize) % 12;
-                        let mut s = String::with_capacity(ws_len + 16);
-                        for _ in 0..ws_len {
-                            s.push([' ', '\t', '\n', '\r'][(next() as usize) % 4]);
-                        }
-                        s.push(':');
-                        if !next().is_multiple_of(2) {
-                            s.push_str("1:2");
-                        }
-                        s
-                    } else {
-                        // Invalid or truncated JSON holding many `":` sequences.
-                        let reps = 1 + (next() as usize % 80);
-                        let mut s = String::from("{");
-                        for j in 0..reps {
-                            s.push_str(&format!("\"k{j}\":\"v\","));
-                        }
-                        s
-                    }
-                }
-                4 => {
-                    // Comma-free nested JSON <= 256 B (main's smallest 17-segment call class).
-                    let d = 1 + (next() as usize % 6);
-                    let mut v = json!(1);
-                    for j in 0..d {
-                        let mut m = Map::new();
-                        m.insert(format!("n{j}"), v);
-                        v = Value::Object(m);
-                    }
-                    serde_json::to_string(&v).unwrap()
-                }
-                _ => {
-                    let k = 1 + (next() as usize % 12);
-                    let mut m = Map::with_capacity(k);
-                    for j in 0..k {
-                        m.insert(format!("f{j}"), gen_val(1, &mut next));
-                    }
-                    serde_json::to_string(&m).unwrap()
-                }
-            };
-            max_len = max_len.max(arg_str.len());
-            let call = json!({
-                "id": "c1",
-                "function": {"name": "f", "arguments": arg_str}
-            });
-            let bonus = tool_calls_bonus(std::slice::from_ref(&call), usize::MAX);
-            assert!(
-                bonus <= 36,
-                "case={case}: bonus {bonus} exceeded literal 36-segment single-call bound"
-            );
-            let msgs = vec![
-                json!({"role": "assistant", "content": "", "tool_calls": [call]}),
-                json!({"role": "tool", "tool_call_id": "c1", "content": "ok"}),
-            ];
-            INITIAL_SEGMENT_CAP.with(|c| c.set(usize::MAX));
-            let _ =
-                render_kimi_k3_xtml_prompt_cow(KimiXtml::K3, Cow::Borrowed(&msgs), &p_nogen, None)
-                    .unwrap();
-            let start_cap = INITIAL_SEGMENT_CAP.with(Cell::get);
-            assert!(
-                start_cap <= 64,
-                "case={case}: single-call cap {start_cap} exceeded main's 64-slot class"
-            );
-        }
-        assert!(
-            max_len >= 12_000,
-            "property sweep must reach ~16 KB strings"
-        );
-
-        // Named 2-msg + generation prompt + prefix + 4-part tool result with 5-level comma-free
-        // nested JSON: main reserves 64 (raw 60); cap 4 reserves 64 (raw 58); cap 5 jumps to 128.
-        let p_gen = ChatTemplateParams {
-            add_generation_prompt: true,
-            thinking: Some(false),
-            ..Default::default()
-        };
-        let boundary_msgs = vec![
-            json!({
-                "role": "assistant",
-                "name": "bot",
-                "content": "",
-                "tool_calls": [{
-                    "id": "c1",
-                    "function": {
-                        "name": "f",
-                        "arguments": r#"{"a":{"b":{"c":{"d":{"e":1}}}}}"#
-                    }
-                }]
-            }),
-            json!({
-                "role": "tool",
-                "tool_call_id": "c1",
-                "content": [
-                    {"type": "text", "text": "p0"},
-                    {"type": "text", "text": "p1"},
-                    {"type": "text", "text": "p2"},
-                    {"type": "text", "text": "p3"},
-                ]
-            }),
-        ];
-        INITIAL_SEGMENT_CAP.with(|c| c.set(usize::MAX));
-        let boundary_out = render_kimi_k3_xtml_prompt_cow(
-            KimiXtml::K3,
-            Cow::Borrowed(&boundary_msgs),
-            &p_gen,
-            Some("pfx"),
-        )
-        .unwrap();
-        let boundary_cap = INITIAL_SEGMENT_CAP.with(Cell::get);
-        assert_eq!(
-            boundary_cap, 64,
-            "named 2-msg + gen + prefix boundary must stay in main's 64-slot class"
-        );
-        assert_eq!(boundary_out.segments.capacity(), boundary_cap);
-
-        // Flat objects of 1..=MAX_STR_CALL_KEY_ESTIMATE keys match emitted segments (0 reallocs).
-        for style in ["compact", "pretty", "space_before_colon"] {
-            for k in 1..=MAX_STR_CALL_KEY_ESTIMATE {
-                let mut m = Map::with_capacity(k);
-                for j in 0..k {
-                    m.insert(format!("key{j}"), json!(format!("val{j}")));
-                }
-                let args = match style {
-                    "compact" => serde_json::to_string(&m).unwrap(),
-                    "pretty" => serde_json::to_string_pretty(&m).unwrap(),
-                    _ => serde_json::to_string_pretty(&m)
-                        .unwrap()
-                        .replace("\": ", "\" : "),
-                };
-                let call = json!({"id": "c1", "function": {"name": "f", "arguments": args}});
-                let bonus = tool_calls_bonus(std::slice::from_ref(&call), usize::MAX);
-                assert_eq!(
-                    bonus,
-                    TOOLS_WRAPPER_SEGMENTS + EMPTY_CALL_SEGMENTS + k * OBJECT_ARG_SEGMENTS,
-                    "flat k={k} style={style}: estimate must be exact"
-                );
-                let msgs = vec![
-                    json!({"role": "assistant", "content": "", "tool_calls": [call]}),
-                    json!({"role": "tool", "tool_call_id": "c1", "content": "ok"}),
-                ];
-                INITIAL_SEGMENT_CAP.with(|c| c.set(usize::MAX));
-                let rendered = render_kimi_k3_xtml_prompt_cow(
-                    KimiXtml::K3,
-                    Cow::Borrowed(&msgs),
-                    &p_nogen,
-                    None,
-                )
-                .unwrap();
-                let start_cap = INITIAL_SEGMENT_CAP.with(Cell::get);
-                assert_eq!(
-                    rendered.segments.capacity(),
-                    start_cap,
-                    "flat k={k} style={style}: reallocated {start_cap}->{}",
-                    rendered.segments.capacity()
-                );
-            }
-        }
-
-        // Non-whitespace before `:` inside string values must never count as extra keys.
-        let one_key_bonus = TOOLS_WRAPPER_SEGMENTS + EMPTY_CALL_SEGMENTS + OBJECT_ARG_SEGMENTS;
-        for (label, args) in [
-            ("url", r#"{"url":"http://host:8080/a:b:c"}"#),
-            ("time", r#"{"t":"12:30:05"}"#),
-            ("prose", r#"{"note":"a:b:c"}"#),
-            ("win_path", r#"{"path":"C:\\dir\\a:b"}"#),
+        // Every non-empty string argument receives the same flat allowance without text parsing.
+        let want_flat = TOOLS_WRAPPER_SEGMENTS + NONEMPTY_STR_CALL_SEGMENTS;
+        for args in [
+            write_commas.as_str(),
+            write_prose.as_str(),
+            array_80.as_str(),
+            edits_args.as_str(),
+            list_50_args.as_str(),
+            deep_args.as_str(),
+            r#"{"a" :1,"b" :2}"#,
+            r#"{"a\\":1,"b\\":2}"#,
+            r#"{"separator":" : "}"#,
+            r#"{"ip":"::1"}"#,
+            ":",
+            "   \t\n:",
         ] {
             let call = json!({"id": "c1", "function": {"name": "f", "arguments": args}});
             assert_eq!(
                 tool_calls_bonus(std::slice::from_ref(&call), usize::MAX),
-                one_key_bonus,
-                "colon in {label} value must not count as a key"
-            );
-        }
-        let colon_vals = [
-            "http://host:8080/a:b:c",
-            "12:30:05",
-            "a:b:c:d",
-            r"C:\dir\x:y",
-        ];
-        for i in 0..300usize {
-            let k = 1 + (next() as usize % MAX_STR_CALL_KEY_ESTIMATE);
-            let mut m = Map::with_capacity(k);
-            for j in 0..k {
-                let v = colon_vals[(next() as usize) % colon_vals.len()];
-                m.insert(format!("k{j}"), json!(format!("{v}:{i}")));
-            }
-            let args = serde_json::to_string(&m).unwrap();
-            let call = json!({"id": "c1", "function": {"name": "f", "arguments": args}});
-            let want = TOOLS_WRAPPER_SEGMENTS + EMPTY_CALL_SEGMENTS + k * OBJECT_ARG_SEGMENTS;
-            assert_eq!(
-                tool_calls_bonus(std::slice::from_ref(&call), usize::MAX),
-                want,
-                "colon-value sweep i={i} k={k}: value colons inflated key estimate"
-            );
-        }
-
-        // Leading colons and whitespace-only prefixes must not underflow and bill minimum.
-        let empty_bonus = TOOLS_WRAPPER_SEGMENTS + EMPTY_CALL_SEGMENTS;
-        for (args, want) in [
-            ("", empty_bonus),
-            (":", one_key_bonus),
-            ("   \t\n:", one_key_bonus),
-            (" \r\n:1", one_key_bonus),
-            (": : : ", one_key_bonus),
-        ] {
-            let call = json!({"id": "c1", "function": {"name": "f", "arguments": args}});
-            assert_eq!(
-                tool_calls_bonus(std::slice::from_ref(&call), usize::MAX),
-                want,
-                "leading-colon input {args:?} must bill minimum without panic"
+                want_flat,
+                "non-empty string call must take flat allowance: {args:?}"
             );
         }
     }
