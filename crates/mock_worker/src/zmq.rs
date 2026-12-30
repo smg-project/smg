@@ -1306,7 +1306,7 @@ async fn run_rank_until_with_kv(
     let kv_guard = kv_zmq::KvPublisherGuard::spawn(
         engine.as_ref().zip(kv_bound).map(|(e, kv)| (e.clone(), kv)),
     );
-    let _retire = engine.clone().map(crate::engine::Retire);
+    let mut retire = engine.clone().map(|e| crate::engine::Retire(e, true));
 
     let (out_tx, mut out_rx) = mpsc::unbounded_channel::<OutMsg>();
     // Frontend admissions and aborts travel on one FIFO control lane to the writer so the writer
@@ -1905,6 +1905,8 @@ async fn run_rank_until_with_kv(
             for (request_id, entry) in inflight.drain() {
                 entry.engine.abort(&request_id);
             }
+            // EngineDead already aborted in-flight work while paused; keep the pause state.
+            retire.iter_mut().for_each(|r| r.1 = false);
             admitter.send_engine_dead();
             let _ = writer_dead_tx.send(true);
             drop(admitter);
@@ -1913,7 +1915,6 @@ async fn run_rank_until_with_kv(
             }
         }
         RankExit::InputClosed => {
-            inflight.drain().for_each(|(id, e)| e.engine.abort(&id));
             forwarders.detach_all();
         }
     }
@@ -8683,23 +8684,44 @@ mod tests {
         srv.shutdown().await;
     }
 
+    async fn start_admin_for_test() -> (u16, oneshot::Sender<()>, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind admin");
+        let port = listener.local_addr().expect("addr").port();
+        let (stop, stopped) = oneshot::channel::<()>();
+        #[expect(clippy::disallowed_methods, reason = "joined before returning")]
+        let server = tokio::spawn(admin::serve_with_listener_until(
+            Arc::new(Config::default()),
+            listener,
+            async move {
+                let _ = stopped.await;
+            },
+        ));
+        (port, stop, server)
+    }
+
+    async fn wait_live_rank_engine(name: &str) -> Engine {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Some(e) = fleet_engines()
+                    .into_iter()
+                    .find(|e| e.name() == name && e.is_live())
+                {
+                    return e;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("live replacement joins fleet")
+    }
+
     #[tokio::test]
     async fn replacing_a_paused_zmq_rank_on_input_close_drains_its_detached_forwarders() {
         use zeromq::SocketRecv;
 
-        let admin_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("bind admin");
-        let admin_port = admin_listener.local_addr().expect("addr").port();
-        let (admin_stop, admin_stopped) = oneshot::channel::<()>();
-        #[expect(clippy::disallowed_methods, reason = "joined before returning")]
-        let admin_server = tokio::spawn(admin::serve_with_listener_until(
-            Arc::new(Config::default()),
-            admin_listener,
-            async move {
-                let _ = admin_stopped.await;
-            },
-        ));
+        let (admin_port, admin_stop, admin_server) = start_admin_for_test().await;
         tls::install_crypto_provider();
         #[expect(clippy::disallowed_methods, reason = "crypto provider installed above")]
         let http = reqwest::Client::builder().no_proxy().build().expect("http");
@@ -8718,7 +8740,8 @@ mod tests {
         let ep = |name: &str| format!("ipc://{}", dir.path().join(name).display());
         let mut cfg = linear_cfg(false, 20.0);
         cfg.engine.max_running = 1;
-        cfg.output_tokens = 200;
+        cfg.output_tokens = 20;
+        cfg.zmq_add_delay_ms = 200;
         let cfg = Arc::new(cfg);
 
         let (_stop1, mut tasks1) = spawn_ranks(Arc::clone(&cfg), &ep("hs1.sock"), &[4_693]);
@@ -8742,7 +8765,7 @@ mod tests {
             &layout1,
             "paused-req",
             &[1, 2, 3, 4],
-            200,
+            20,
         )
         .await;
         loop {
@@ -8757,13 +8780,15 @@ mod tests {
         }
         old.pause();
         assert!(old.fault_status().paused);
+        assert_eq!(old.load().num_running_reqs, 1);
+        assert!(old.load().num_used_tokens > 0);
         send_raw_add(
             &mut t1.input_send,
             &engine_id1,
             &layout1,
             "paused-wait",
             &[5, 6, 7, 8],
-            200,
+            2,
         )
         .await;
         within(
@@ -8776,6 +8801,15 @@ mod tests {
         )
         .await;
 
+        send_raw_add(
+            &mut t1.input_send,
+            &engine_id1,
+            &layout1,
+            "paused-delayed",
+            &[9, 10, 11, 12],
+            2,
+        )
+        .await;
         send_message(
             &mut t1.input_send,
             &engine_id1,
@@ -8801,23 +8835,11 @@ mod tests {
         )
         .await
         .expect("handshake rank2");
-        let live = tokio::time::timeout(Duration::from_secs(5), async {
-            loop {
-                if let Some(e) = fleet_engines()
-                    .into_iter()
-                    .find(|e| e.name() == "zmq:4693" && e.is_live())
-                {
-                    return e;
-                }
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("live replacement joins fleet");
+        let live = wait_live_rank_engine("zmq:4693").await;
         assert!(live.is_live());
 
         // Replacement hides `old` from both single-rank and `all` selectors.
-        assert_eq!(post("fault/zmq:4693/resume").await.0, 200);
+        assert_eq!(post("fault/zmq:4693/pause").await.0, 200);
         let (status, all_body) = get("fault/all").await;
         assert_eq!(status, 200, "{all_body}");
         let all_json: serde_json::Value = serde_json::from_str(&all_body).expect("json");
@@ -8828,10 +8850,34 @@ mod tests {
             .filter(|w| w["worker"] == "zmq:4693")
             .collect();
         assert_eq!(rows.len(), 1, "{all_body}");
-        assert_eq!(rows[0]["paused"], false);
-        assert!(old.fault_status().paused);
+        assert_eq!(rows[0]["paused"], true);
+        assert!(live.fault_status().paused);
+        assert_eq!(post("fault/zmq:4693/resume").await.0, 200);
+
+        let mut finished = BTreeMap::new();
+        while finished.len() < 3 {
+            let frames = within(t1.output_socket.recv(), "detached forwarder terminal")
+                .await
+                .expect("recv")
+                .into_vec();
+            let batch = VllmProtocol::decode_batch(&frames, &layout1).expect("decode");
+            for out in batch.outputs {
+                if let Some(reason) = out.finish_reason {
+                    finished.insert(out.request_id.to_string(), reason);
+                }
+            }
+        }
+        assert_eq!(
+            finished,
+            BTreeMap::from([
+                ("paused-delayed".to_string(), EngineCoreFinishReason::Length),
+                ("paused-req".to_string(), EngineCoreFinishReason::Length),
+                ("paused-wait".to_string(), EngineCoreFinishReason::Length),
+            ])
+        );
 
         wait_engine_idle(&old).await;
+        assert!(!old.fault_status().paused);
         let load = old.load();
         assert_eq!(
             (
@@ -8841,31 +8887,149 @@ mod tests {
                 load.num_used_tokens,
             ),
             (0, 0, 0, 0),
-            "retired paused engine must release request and KV blocks on InputClosed"
+            "retired paused engine must complete requests and release KV blocks on InputClosed"
         );
-        let mut aborted = BTreeSet::new();
-        while aborted.len() < 2 {
-            let frames = within(t1.output_socket.recv(), "detached forwarder abort terminal")
+
+        let _ = stop2.send(true);
+        within(rank2, "rank2 clean stop").await.expect("join rank2");
+        let _ = admin_stop.send(());
+        within(admin_server, "admin stop")
+            .await
+            .expect("join admin");
+    }
+
+    #[tokio::test]
+    async fn aborting_a_paused_zmq_rank_reaps_cancelled_requests_and_kv_blocks() {
+        use zeromq::SocketRecv;
+
+        let (admin_port, admin_stop, admin_server) = start_admin_for_test().await;
+        tls::install_crypto_provider();
+        #[expect(clippy::disallowed_methods, reason = "crypto provider installed above")]
+        let http = reqwest::Client::builder().no_proxy().build().expect("http");
+        let post = async |path: &str| {
+            let url = format!("http://127.0.0.1:{admin_port}/admin/{path}");
+            let answer = http.post(url).send().await.expect("admin response");
+            (answer.status().as_u16(), answer.text().await.expect("text"))
+        };
+        let get = async |path: &str| {
+            let url = format!("http://127.0.0.1:{admin_port}/admin/{path}");
+            let answer = http.get(url).send().await.expect("admin response");
+            (answer.status().as_u16(), answer.text().await.expect("text"))
+        };
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ep = |name: &str| format!("ipc://{}", dir.path().join(name).display());
+        let mut cfg = linear_cfg(false, 20.0);
+        cfg.engine.max_running = 1;
+        cfg.output_tokens = 200;
+        let cfg = Arc::new(cfg);
+
+        let (_stop1, mut tasks1) = spawn_ranks(Arc::clone(&cfg), &ep("hs1.sock"), &[4_694]);
+        let rank1 = tasks1.pop().expect("rank1");
+        let mut t1 = connect_handshake(
+            &ep("hs1.sock"),
+            1,
+            &ep("in1.sock"),
+            &ep("out1.sock"),
+            Duration::from_secs(10),
+        )
+        .await
+        .expect("handshake rank1");
+        let engine_id1 = t1.engines[0].engine_id.clone();
+        let layout1 = VllmProtocol::read_layout(&t1.engines[0].ready_response);
+        let old = find_rank_engine("zmq:4694").await;
+
+        send_raw_add(
+            &mut t1.input_send,
+            &engine_id1,
+            &layout1,
+            "abort-run",
+            &[1, 2, 3, 4],
+            200,
+        )
+        .await;
+        loop {
+            let frames = within(t1.output_socket.recv(), "first token")
                 .await
                 .expect("recv")
                 .into_vec();
             let batch = VllmProtocol::decode_batch(&frames, &layout1).expect("decode");
-            for out in batch.outputs {
-                if out.finish_reason == Some(EngineCoreFinishReason::Abort) {
-                    aborted.insert(out.request_id.to_string());
-                }
+            if batch.outputs.iter().any(|o| o.request_id == "abort-run") {
+                break;
             }
         }
-        assert_eq!(
-            aborted,
-            BTreeSet::from(["paused-req".to_string(), "paused-wait".to_string()])
-        );
+        old.pause();
+        assert!(old.fault_status().paused);
+        assert_eq!(old.load().num_running_reqs, 1);
+        assert!(old.load().num_used_tokens > 0);
+        send_raw_add(
+            &mut t1.input_send,
+            &engine_id1,
+            &layout1,
+            "abort-wait",
+            &[5, 6, 7, 8],
+            200,
+        )
+        .await;
+        within(
+            async {
+                while old.in_flight() < 2 {
+                    tokio::task::yield_now().await;
+                }
+            },
+            "waiting request queues on paused engine",
+        )
+        .await;
 
-        let (pending_handoff, pending_state) = EngineHandOff::pending(old.clone());
-        pending_handoff.abort("pending-req");
-        let mut ran = false;
-        assert!(!EngineHandOff::try_submit(&pending_state, || ran = true));
-        assert!(!ran);
+        rank1.abort();
+        let err = within(rank1, "aborted paused rank1")
+            .await
+            .expect_err("rank1 cancelled");
+        assert!(err.is_cancelled());
+        assert!(!old.is_live());
+
+        let (stop2, mut tasks2) = spawn_ranks(Arc::clone(&cfg), &ep("hs2.sock"), &[4_694]);
+        let rank2 = tasks2.pop().expect("rank2");
+        let _t2 = connect_handshake(
+            &ep("hs2.sock"),
+            1,
+            &ep("in2.sock"),
+            &ep("out2.sock"),
+            Duration::from_secs(10),
+        )
+        .await
+        .expect("handshake rank2");
+        let live = wait_live_rank_engine("zmq:4694").await;
+        assert!(live.is_live());
+
+        assert_eq!(post("fault/zmq:4694/pause").await.0, 200);
+        let (status, all_body) = get("fault/all").await;
+        assert_eq!(status, 200, "{all_body}");
+        let all_json: serde_json::Value = serde_json::from_str(&all_body).expect("json");
+        let rows: Vec<_> = all_json["workers"]
+            .as_array()
+            .expect("workers")
+            .iter()
+            .filter(|w| w["worker"] == "zmq:4694")
+            .collect();
+        assert_eq!(rows.len(), 1, "{all_body}");
+        assert_eq!(rows[0]["paused"], true);
+        assert!(live.fault_status().paused);
+        assert_eq!(post("fault/zmq:4694/resume").await.0, 200);
+
+        wait_engine_idle(&old).await;
+        assert!(!old.fault_status().paused);
+        let load = old.load();
+        assert_eq!(
+            (
+                old.in_flight(),
+                load.num_running_reqs,
+                load.num_waiting_reqs,
+                load.num_used_tokens,
+            ),
+            (0, 0, 0, 0),
+            "aborted paused engine must reap cancelled requests and release KV blocks"
+        );
 
         let _ = stop2.send(true);
         within(rank2, "rank2 clean stop").await.expect("join rank2");

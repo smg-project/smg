@@ -518,6 +518,152 @@ fn a_retry_under_lfu_does_not_double_credit_detached_ancestors_or_splits() {
 }
 
 #[test]
+fn a_retry_under_lfu_credits_split_halves_by_credited_span() {
+    let below = |node: &NodeRef| Arc::clone(node.children.iter().next().unwrap().value());
+    let cd_key = page_key_of(&pages("cd"), PAGE_SIZE);
+
+    // Newly reached node M ("abcd") created after walk 1 and split by "abxy" before retry:
+    // both halves share M.creation_time and must each receive +1 on the retry.
+    for fused in [false, true] {
+        let tree = Arc::new(TokenTree::with_policy(EvictionPolicy::Lfu));
+        tree.insert_tokens(&pages("a"), "t0");
+        let inside = Arc::clone(&tree);
+        HIT_GAPS.with(|cell| {
+            *cell.borrow_mut() = (
+                1,
+                Some(Box::new(move |_| {
+                    inside.remove_tenant_all(&tenant("t0"));
+                    inside.insert_tokens(&pages("abcd"), "t1");
+                    inside.insert_tokens(&pages("abxy"), "t1");
+                })),
+            );
+        });
+        let hit = if fused {
+            tree.match_and_insert_with(&pages("abcd"), |_| None)
+        } else {
+            tree.match_prefix_with_counts(&pages("abcd"))
+        };
+        assert!(HIT_GAPS.with(|cell| cell.take().1).is_none());
+        assert_eq!(hit.matched_token_count, 4 * PAGE_SIZE);
+        assert_eq!(hit.tenant, tenant("t1"));
+        let prefix = below(&tree.root);
+        let suffix = Arc::clone(prefix.children.get(&cd_key).unwrap().value());
+        assert_eq!(prefix.creation_time, suffix.creation_time);
+        assert_eq!(
+            prefix.hit_count.load(Ordering::Relaxed),
+            3,
+            "new split prefix (+1 insert abcd, +1 split abxy, +1 hit), fused={fused}"
+        );
+        assert_eq!(
+            suffix.hit_count.load(Ordering::Relaxed),
+            2,
+            "new split suffix (+1 insert abcd, +1 hit), fused={fused}"
+        );
+    }
+
+    // Node already split before walk 1: walk 1 credits only the prefix while the suffix is unowned;
+    // once re-attached before retry, the prefix stays at +1 and the suffix gains its +1.
+    for fused in [false, true] {
+        let tree = Arc::new(TokenTree::with_policy(EvictionPolicy::Lfu));
+        tree.insert_tokens(&pages("abcd"), "t0");
+        tree.insert_tokens(&pages("abxy"), "t0");
+        let prefix = below(&tree.root);
+        let suffix = Arc::clone(prefix.children.get(&cd_key).unwrap().value());
+        assert_eq!(prefix.creation_time, suffix.creation_time);
+        suffix.tenant_last_access_time.clear();
+        let prefix_before = prefix.hit_count.load(Ordering::Relaxed);
+        let suffix_before = suffix.hit_count.load(Ordering::Relaxed);
+        let (p_ref, s_ref) = (Arc::clone(&prefix), Arc::clone(&suffix));
+        HIT_GAPS.with(|cell| {
+            *cell.borrow_mut() = (
+                2,
+                Some(Box::new(move |_| {
+                    p_ref.tenant_last_access_time.clear();
+                    HIT_GAPS.with(|cell| {
+                        *cell.borrow_mut() = (
+                            0,
+                            Some(Box::new(move |_| {
+                                p_ref.tenant_last_access_time.insert(intern_tenant("t1"), 1);
+                                s_ref.tenant_last_access_time.insert(intern_tenant("t1"), 1);
+                            })),
+                        );
+                    });
+                })),
+            );
+        });
+        let hit = if fused {
+            tree.match_and_insert_with(&pages("abcd"), |_| None)
+        } else {
+            tree.match_prefix_with_counts(&pages("abcd"))
+        };
+        assert!(HIT_GAPS.with(|cell| cell.take().1).is_none());
+        assert_eq!(hit.matched_token_count, 4 * PAGE_SIZE);
+        assert_eq!(hit.tenant, tenant("t1"));
+        assert_eq!(
+            prefix.hit_count.load(Ordering::Relaxed),
+            prefix_before + 1,
+            "already-credited prefix stays +1, fused={fused}"
+        );
+        assert_eq!(
+            suffix.hit_count.load(Ordering::Relaxed),
+            suffix_before + 1,
+            "uncredited pre-split suffix gains +1, fused={fused}"
+        );
+    }
+
+    // Depth-1 partial match on M ("abcd") for query "abc" that splits before retry: both halves
+    // lie within M's credited span [0, 4*PAGE_SIZE) and neither gets a second count.
+    for fused in [false, true] {
+        let tree = Arc::new(TokenTree::with_policy(EvictionPolicy::Lfu));
+        tree.insert_tokens(&pages("abcd"), "t0");
+        let orig = below(&tree.root);
+        let hits_before = orig.hit_count.load(Ordering::Relaxed);
+        let (inside, suffix_ref) = (Arc::clone(&tree), Arc::clone(&orig));
+        HIT_GAPS.with(|cell| {
+            *cell.borrow_mut() = (
+                1,
+                Some(Box::new(move |_| {
+                    inside.insert_tokens(&pages("abxy"), "t1");
+                    suffix_ref.tenant_last_access_time.clear();
+                    HIT_GAPS.with(|cell| {
+                        *cell.borrow_mut() = (
+                            0,
+                            Some(Box::new(move |_| {
+                                suffix_ref
+                                    .tenant_last_access_time
+                                    .insert(intern_tenant("t1"), 1);
+                            })),
+                        );
+                    });
+                })),
+            );
+        });
+        let hit = if fused {
+            tree.match_and_insert_with(&pages("abc"), |_| None)
+        } else {
+            tree.match_prefix_with_counts(&pages("abc"))
+        };
+        assert!(HIT_GAPS.with(|cell| cell.take().1).is_none());
+        assert_eq!(hit.matched_token_count, 3 * PAGE_SIZE);
+        assert_eq!(hit.tenant, tenant("t1"));
+        let prefix = below(&tree.root);
+        let suffix = Arc::clone(prefix.children.get(&cd_key).unwrap().value());
+        assert!(Arc::ptr_eq(&suffix, &orig));
+        assert_eq!(prefix.creation_time, suffix.creation_time);
+        assert_eq!(
+            prefix.hit_count.load(Ordering::Relaxed),
+            hits_before + 2,
+            "partial split prefix (+1 hit, +1 abxy, no second hit), fused={fused}"
+        );
+        assert_eq!(
+            suffix.hit_count.load(Ordering::Relaxed),
+            hits_before + 1,
+            "partial split suffix (+1 hit, no second hit), fused={fused}"
+        );
+    }
+}
+
+#[test]
 fn a_capture_walk_stamps_a_switched_tenant_only_on_a_full_edge_and_respects_lfu() {
     let below = |node: &NodeRef| Arc::clone(node.children.iter().next().unwrap().value());
 

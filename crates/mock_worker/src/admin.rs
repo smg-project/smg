@@ -1,7 +1,6 @@
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     future::{pending, Future},
-    io,
     sync::Arc,
     time::Duration,
 };
@@ -678,7 +677,7 @@ async fn restart_selected(selected: Result<Vec<Engine>, Response>) -> Response {
             let answers = join_all(engines.iter().map(Engine::restart_publisher)).await;
             for (e, answer) in engines.iter().zip(answers) {
                 let Err(err) = answer else { continue };
-                timeout |= err.kind() == io::ErrorKind::TimedOut;
+                timeout |= err.kind() == std::io::ErrorKind::TimedOut;
                 failed.push(format!("{}: restart not confirmed: {err}", e.name()));
             }
             if !failed.is_empty() {
@@ -745,7 +744,7 @@ fn apply(worker: &str, hook: impl Fn(&Engine)) -> Response {
     })
 }
 
-fn try_apply(worker: &str, hook: impl Fn(&Engine) -> io::Result<()>) -> Response {
+fn try_apply(worker: &str, hook: impl Fn(&Engine) -> std::io::Result<()>) -> Response {
     match select(worker) {
         Ok(engines) => {
             for e in &engines {

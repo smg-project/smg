@@ -1181,11 +1181,13 @@ pub struct Engine {
     shared: Arc<EngineShared>,
 }
 
-pub(crate) struct Retire(pub(crate) Engine);
+/// Retires an engine on drop and optionally resumes it so cancelled or detached work drains.
+pub(crate) struct Retire(pub(crate) Engine, pub(crate) bool);
 
 impl Drop for Retire {
     fn drop(&mut self) {
         self.0.retire_from_oracle();
+        let _ = self.1.then(|| self.0.resume());
     }
 }
 
@@ -2080,9 +2082,8 @@ async fn publish(
         tokio::time::sleep_until(release_at).await;
         if let Some(s) = (!item.dropped).then(|| shared.upgrade()).flatten() {
             let c = locked(&s.faults.controls);
-            if item.generation == c.generation.0 {
-                s.faults.restart_notice.store(false, Ordering::Relaxed);
-            }
+            let _ = (item.generation == c.generation.0)
+                .then(|| s.faults.restart_notice.store(false, Ordering::Relaxed));
         }
         let _ = kv_tx.send(item);
     }
@@ -13944,11 +13945,7 @@ mod tests {
         assert_eq!(batch.expect("the last sequence").sequence_number, last);
         for (id, token) in [("spent-1", 5), ("spent-2", 6)] {
             let mut rx = submit(&engine, id, vec![token; 64]);
-            while let Some(event) = rx.recv().await {
-                if matches!(event, GenEvent::Done { .. }) {
-                    break;
-                }
-            }
+            assert_eq!(drain_to_done(&mut rx).await, (1, "length"));
         }
         assert_eq!(engine.load_truth().num_kv_batches, i64::MAX);
 

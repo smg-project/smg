@@ -354,7 +354,7 @@ async fn serve_on(
         .zip(kv_bounds)
         .map(|(r, kv)| (r.engine.clone(), kv));
     let kv_guard = kv_zmq::KvPublisherGuard::spawn(kv_pairs);
-    let retire = Vec::from_iter(ranks.iter().map(|r| engine::Retire(r.engine.clone())));
+    let retire = Vec::from_iter(ranks.iter().map(|r| engine::Retire(r.engine.clone(), true)));
     let max_message_bytes = cfg.grpc_max_message_bytes;
     // The stop must reach the streams with no end of their own (a KV-event subscription) before
     // graceful shutdown begins, which waits for every open stream.

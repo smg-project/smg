@@ -33,19 +33,17 @@ use tokio::{
 use crate::{
     admin_ops::{AdminOps, Call, HttpConcurrency, ProfileOptions},
     bootstrap::{accept_and_close, bind},
-    config::{parse_port, Config, KvConnector, Role},
+    config::{Config, Role},
     drain::InFlight,
     engine::{self, Engine, NewRequest},
     grpc::KV_TRANSPORT,
+    kv_transfer::{vllm_prefill_transfer_params, PrefillHandoff},
     overrides::WorkerOverrides,
     script::{self, Answer, MatchedStop},
     stated_load,
 };
 
 const DEFAULT_BOOTSTRAP_PORT: u16 = 8998;
-const DEFAULT_NIXL_SIDE_CHANNEL_PORT: u16 = 5600;
-const DEFAULT_MORIIO_HANDSHAKE_PORT: u16 = 6301;
-const DEFAULT_MORIIO_NOTIFY_PORT: u16 = 61005;
 const DEFAULT_WEIGHT_VERSION: &str = "default";
 
 #[derive(Clone)]
@@ -163,6 +161,7 @@ pub async fn serve_with_listener_until(
     let engine = cfg
         .realistic
         .then(|| ops.start_http_engine(cfg.engine_for(name)));
+    let _retire = engine.clone().map(|e| engine::Retire(e, true));
     let state = AppState {
         cfg,
         engine,
@@ -529,115 +528,6 @@ fn vllm_prefill_prompt_len(endpoint: Endpoint, parsed: &Value, fallback: usize) 
     fallback
 }
 
-fn parse_port_value(value: &Value) -> Option<u16> {
-    value
-        .as_u64()
-        .and_then(|n| u16::try_from(n).ok())
-        .filter(|&p| p != 0)
-        .or_else(|| value.as_str().and_then(parse_port))
-}
-
-fn resolve_moriio_port(
-    info_overrides: &BTreeMap<String, Value>,
-    server_args: &BTreeMap<String, String>,
-    key: &str,
-    default: u16,
-) -> u16 {
-    info_overrides
-        .get(key)
-        .and_then(parse_port_value)
-        .or_else(|| server_args.get(key).and_then(|s| parse_port(s)))
-        .unwrap_or(default)
-}
-
-fn vllm_prefill_transfer_params(
-    state: &AppState,
-    request_id: &str,
-    prompt_len: usize,
-    req_params: &serde_json::Map<String, Value>,
-) -> Option<Value> {
-    let info_overrides = state.info_overrides();
-    let connector = state.cfg.effective_kv_connector(&info_overrides)?;
-    let engine_id = info_overrides
-        .get("kv_engine_id")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .or_else(|| {
-            state
-                .cfg
-                .server_args
-                .get("kv_engine_id")
-                .map(String::as_str)
-                .filter(|s| !s.is_empty())
-        })
-        .unwrap_or_else(|| state.ops.name());
-    let host = state.cfg.host.as_str();
-    match connector {
-        KvConnector::Mooncake => None,
-        KvConnector::Nixl => Some(json!({
-            "do_remote_prefill": true,
-            "do_remote_decode": false,
-            "remote_block_ids": [[1]],
-            "remote_engine_id": engine_id,
-            "remote_request_id": request_id,
-            "remote_host": host,
-            "remote_port": DEFAULT_NIXL_SIDE_CHANNEL_PORT,
-            "tp_size": 1,
-            "dcp_size": 1,
-            "pp_size": 1,
-            "remote_num_tokens": prompt_len,
-            "remote_blocks_expiry_time": Value::Null,
-            "remote_lease_extension": Value::Null,
-            "remote_registration_generation": 0,
-            "transfer_mode": "pull",
-            "remote_prefill_cached_tokens": 0,
-        })),
-        KvConnector::MoriIo => {
-            let dp_rank = req_params
-                .get("remote_dp_rank")
-                .and_then(Value::as_u64)
-                .unwrap_or(0);
-            let dp_size = req_params
-                .get("remote_dp_size")
-                .and_then(Value::as_u64)
-                .filter(|&n| n > 0)
-                .unwrap_or(1);
-            let transfer_id = req_params
-                .get("transfer_id")
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())?;
-            let handshake_port = resolve_moriio_port(
-                &info_overrides,
-                &state.cfg.server_args,
-                "moriio_handshake_port",
-                DEFAULT_MORIIO_HANDSHAKE_PORT,
-            );
-            let notify_port = resolve_moriio_port(
-                &info_overrides,
-                &state.cfg.server_args,
-                "moriio_notify_port",
-                DEFAULT_MORIIO_NOTIFY_PORT,
-            );
-            Some(json!({
-                "do_remote_prefill": true,
-                "do_remote_decode": false,
-                "remote_block_ids": [[1]],
-                "remote_engine_id": engine_id,
-                "remote_host": host,
-                "remote_handshake_port": handshake_port,
-                "remote_notify_port": notify_port,
-                "remote_dp_rank": dp_rank,
-                "remote_dp_rank_override": true,
-                "remote_dp_size": dp_size,
-                "remote_dp_size_local": dp_size,
-                "tp_size": 1,
-                "transfer_id": transfer_id,
-                "remote_prefill_cached_tokens": 0,
-            }))
-        }
-    }
-}
-
 fn vllm_prefill_response(
     endpoint: Endpoint,
     state: &AppState,
@@ -649,8 +539,18 @@ fn vllm_prefill_response(
     let errored = finish_reason == "error";
     let id = next_request_id();
     let reason = if errored { "error" } else { "length" };
-    let kv_params =
-        (!errored).then(|| vllm_prefill_transfer_params(state, &id, prompt_len, req_params));
+    let info_overrides = state.info_overrides();
+    let kv_params = (!errored).then(|| {
+        vllm_prefill_transfer_params(PrefillHandoff {
+            cfg: &state.cfg,
+            info_overrides: &info_overrides,
+            worker_name: state.ops.name(),
+            request_id: &id,
+            prompt_tokens: prompt_len,
+            cached_tokens: 0,
+            req_params,
+        })
+    });
     let kv_params = kv_params.flatten();
     let model = state.cfg.model_id.as_str();
     if stream {
@@ -2571,6 +2471,7 @@ mod tests {
     use tokio::sync::oneshot;
 
     use super::*;
+    use crate::config::KvConnector;
 
     async fn handle(route: Route, state: Arc<AppState>, body: Bytes) -> Response {
         super::handle(route, state, HeaderMap::new(), body).await
@@ -6843,6 +6744,19 @@ mod tests {
             "patch-engine"
         );
 
+        patch.insert("kv_engine_id".to_string(), json!(42));
+        overrides.patch_info(&patch);
+        let resp = json_of(
+            handle(
+                Route::Chat,
+                Arc::clone(&state),
+                Bytes::from(handoff.to_string()),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(resp["kv_transfer_params"]["remote_engine_id"], "42");
+
         patch.insert("kv_engine_id".to_string(), json!(""));
         overrides.patch_info(&patch);
         let resp = json_of(
@@ -7322,5 +7236,176 @@ mod tests {
                 canned_answer(route, &state.cfg)["usage"]
             );
         }
+    }
+
+    #[tokio::test]
+    async fn an_http_worker_refuses_publisher_restarts_after_shutdown_and_abort() {
+        let admin_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind admin");
+        let admin_port = admin_listener.local_addr().expect("addr").port();
+        let (admin_stop, admin_stopped) = oneshot::channel::<()>();
+        #[expect(clippy::disallowed_methods, reason = "joined before returning")]
+        let admin_server = tokio::spawn(crate::admin::serve_with_listener_until(
+            Arc::new(Config::default()),
+            admin_listener,
+            async move {
+                let _ = admin_stopped.await;
+            },
+        ));
+        crate::tls::install_crypto_provider();
+        #[expect(clippy::disallowed_methods, reason = "crypto provider installed above")]
+        let http = reqwest::Client::builder().no_proxy().build().expect("http");
+        let post = async |path: &str| {
+            let url = format!("http://127.0.0.1:{admin_port}/admin/{path}");
+            let answer = http.post(url).send().await.expect("admin response");
+            (answer.status().as_u16(), answer.text().await.expect("text"))
+        };
+        let wait_live = async |name: String| {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    if let Some(found) = engine::fleet_engines()
+                        .into_iter()
+                        .find(|e| e.name() == name && e.is_live())
+                    {
+                        return found;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("HTTP worker engine joins fleet")
+        };
+
+        for abort in [false, true] {
+            let http_port = crate::kv_zmq::alloc_non_ephemeral_port(1);
+            let listener = TcpListener::bind(("127.0.0.1", http_port))
+                .await
+                .expect("bind http");
+            let cfg = Arc::new(Config {
+                realistic: true,
+                http_base_port: http_port,
+                http_count: 1,
+                ..Config::default()
+            });
+            let (stop, stopped) = oneshot::channel::<()>();
+            #[expect(clippy::disallowed_methods, reason = "joined before returning")]
+            let worker = tokio::spawn(serve_with_listener_until(
+                Arc::clone(&cfg),
+                listener,
+                async move {
+                    let _ = stopped.await;
+                },
+            ));
+            let worker_name = format!("http:{http_port}");
+            let old = wait_live(worker_name.clone()).await;
+
+            let (status, body) = post(&format!("fault/{worker_name}/restart-publisher")).await;
+            assert_eq!(status, 200, "abort={abort}: {body}");
+            assert_eq!(old.fault_status().generation, 1);
+
+            let want_gen;
+            if abort {
+                want_gen = 1;
+                worker.abort();
+                let err = tokio::time::timeout(Duration::from_secs(5), worker)
+                    .await
+                    .expect("aborted worker completes")
+                    .expect_err("worker was cancelled");
+                assert!(err.is_cancelled());
+            } else {
+                // Graceful shutdown keeps the engine live until in-flight HTTP requests finish.
+                old.pause();
+                let in_flight_http = http.clone();
+                let req_url = format!("http://127.0.0.1:{http_port}/v1/chat/completions");
+                #[expect(clippy::disallowed_methods, reason = "joined before returning")]
+                let in_flight = tokio::spawn(async move {
+                    let resp = in_flight_http
+                        .post(req_url)
+                        .json(&json!({
+                            "model": "mock-model",
+                            "messages": [{"role": "user", "content": "hi"}],
+                            "max_tokens": 2,
+                            "stream": true,
+                        }))
+                        .send()
+                        .await
+                        .expect("in-flight response");
+                    assert_eq!(resp.status(), StatusCode::OK);
+                    resp.text().await.expect("stream body")
+                });
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    while old.in_flight() == 0 {
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .expect("request reaches engine");
+                let _ = stop.send(());
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    while tokio::net::TcpStream::connect(("127.0.0.1", http_port))
+                        .await
+                        .is_ok()
+                    {
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .expect("listener closes on graceful shutdown");
+                assert!(old.is_live(), "live while request is in flight");
+                let (status, body) = post(&format!("fault/{worker_name}/restart-publisher")).await;
+                assert_eq!(status, 200, "live during drain: {body}");
+                want_gen = 2;
+                assert_eq!(old.fault_status().generation, want_gen);
+                old.resume();
+                let body = tokio::time::timeout(Duration::from_secs(5), in_flight)
+                    .await
+                    .expect("in-flight finishes")
+                    .expect("in-flight join");
+                assert!(body.contains("[DONE]"), "{body}");
+                tokio::time::timeout(Duration::from_secs(5), worker)
+                    .await
+                    .expect("worker stops")
+                    .expect("worker join ok");
+            }
+
+            assert!(!old.is_live(), "abort={abort}: {worker_name} must retire");
+            let err = old
+                .restart_publisher()
+                .await
+                .expect_err("retired HTTP worker must refuse restart");
+            assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
+            let (status, why) = post(&format!("fault/{worker_name}/restart-publisher")).await;
+            assert_eq!(status, 503, "abort={abort}: {why}");
+            assert!(why.contains(&format!("{worker_name}: ")), "{why}");
+            assert_eq!(old.fault_status().generation, want_gen);
+
+            let listener2 = TcpListener::bind(("127.0.0.1", http_port))
+                .await
+                .expect("rebind http replacement");
+            let (stop2, stopped2) = oneshot::channel::<()>();
+            #[expect(clippy::disallowed_methods, reason = "joined before returning")]
+            let worker2 = tokio::spawn(serve_with_listener_until(cfg, listener2, async move {
+                let _ = stopped2.await;
+            }));
+            let live = wait_live(worker_name.clone()).await;
+            let (status, body) = post(&format!("fault/{worker_name}/restart-publisher")).await;
+            assert_eq!(status, 200, "abort={abort} replacement: {body}");
+            let parsed: Value = serde_json::from_str(&body).expect("json");
+            assert_eq!(parsed["workers"].as_array().expect("workers").len(), 1);
+            assert_eq!(live.fault_status().generation, 1);
+            assert_eq!(old.fault_status().generation, want_gen);
+
+            let _ = stop2.send(());
+            tokio::time::timeout(Duration::from_secs(5), worker2)
+                .await
+                .expect("replacement stops")
+                .expect("replacement join ok");
+            assert!(!live.is_live());
+        }
+
+        let _ = admin_stop.send(());
+        tokio::time::timeout(Duration::from_secs(5), admin_server)
+            .await
+            .expect("admin stops")
+            .expect("admin join ok");
     }
 }
