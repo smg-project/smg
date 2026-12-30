@@ -594,10 +594,11 @@ Moved to [`admission-spec.md`](admission-spec.md#sends-across-a-push).
   For a `first-fit` or `best-fit` ticket that has not starved, a worker that a separate limit with a `request.` metric refuses does not count either.
 
 - A turn puts nothing on a worker and names no worker to the request.
-  Under `first-fit` and `best-fit` its ticket keeps the worker that had room for its part.
-  When the request returns, that worker is asked first, and the pool's other workers only where it has no room for the part.
-  Where none has room, the ticket waits again in its place, unless it starved or its `timeout_ms` is over: then the request is placed whatever its size.
-  Where its queue filled while the turn was out, the request is refused instead, as at a full queue.
+  Under `first-fit` and `best-fit` its ticket keeps the worker that had room for its part, and when the request returns only that worker is asked again.
+  Where it has no room for the part, the ticket waits again in its place, also over the queue's `size` and the scheduler's cap, as a put-back does: a queue can so hold one ticket more for each turn out.
+  The pass that runs as it waits again books it for a worker with room, or a later pass does once a worker has room.
+  A starved ticket, or one whose `timeout_ms` is over, is placed whatever its size.
+  Where no worker has capacity beyond the other turns out, a returning ticket waits again within the caps, and its request is refused where its queue filled while the turn was out, as at a full queue.
 
 - **An arrival takes no turn.**
   It needs more workers with capacity than turns out in each required pool and no ticket waiting ahead.
@@ -921,7 +922,7 @@ Decision 57 gave the block these three parts.
 | In the gateway's priority scheduler | The word, in a queue of `scheduler.queues` | Bounds | Default |
 |---|---|---|---|
 | A class, by `X-SMG-Priority`. | `priority` is the highest band the queue holds after the tenant's cap. The spec's `view.priority` names the header. | A signed 32-bit integer that no other queue of the scheduler states. | Unset: the top queue, holding every priority above the others (one queue at most) |
-| `queue_size` | `size`: the most tickets of the queue's bands in one host, but for a request that is put back. | 1 to 65535, and at most the scheduler's `size` where one is written. | Required |
+| `queue_size` | `size`: the most tickets of the queue's bands in one host, but for a request that is put back or a turn that waits again after its worker filled up. | 1 to 65535, and at most the scheduler's `size` where one is written. | Required |
 | `queue_timeout_secs` | `timeout_ms`: the longest a ticket of those bands waits. | 1 to 3599999. | Required |
 | `reserved_floor`, `reserved_per_slot` | `limit_percent`: the percent of each worker's ceiling under which a request of the queue's bands passes, but for a starved ticket. | A whole number from 1 to 100. At most the percent of the queue above it. | 100 |
 | `starvation_threshold_secs` | `starvation_threshold_ms`: the age at which the queue's first ticket is tried first. | 1 to under the queue's `timeout_ms`. | Unset: no ageing |
@@ -941,7 +942,7 @@ Decision 57 gave the block these three parts.
 
 - **A band with no queue** is never held: its request passes the step.
   A queue that states its `size` and `timeout_ms` alone reads each worker's ceiling whole and does not age.
-  The scheduler's cap still bounds the tickets of all its queues together, but for the ticket of a request that is put back.
+  The scheduler's cap still bounds the tickets of all its queues together, but for the ticket of a request that is put back or of a turn that waits again after its worker filled up.
 
 - **What the engine keeps of a queue.**
   One queue is the hold itself: the one that states no threshold, is `fifo` and has the cap as its `size`, with the longest wait among such queues.
