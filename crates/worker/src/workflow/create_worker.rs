@@ -671,23 +671,6 @@ fn card_for_labels(
     (next, changed)
 }
 
-/// `hf_model_type` stated on the spec card for `model_id`, ignoring label-filled copies.
-pub fn explicit_hf_model_type<'a>(worker: &'a dyn Worker, model_id: &str) -> Option<&'a str> {
-    let meta = worker.metadata();
-    let (cards, card) = (meta.spec.models.all(), meta.find_model(model_id)?);
-    let stated = card.hf_model_type.as_deref()?;
-    let (base, addr) = (cards.as_ptr().addr(), std::ptr::from_ref(card).addr());
-    let i = addr.checked_sub(base)? / size_of::<ModelCard>();
-    let basic = worker.as_any().downcast_ref::<BasicWorker>();
-    basic
-        .is_none_or(|w| {
-            w.explicit_card_fields.len() != cards.len()
-                || (cards.get(i).is_some_and(|c| std::ptr::eq(c, card))
-                    && w.explicit_card_fields[i].contains(ExplicitCardFields::HF_MODEL_TYPE))
-        })
-        .then_some(stated)
-}
-
 /// As [`model_card_for_labels`], keeping fields from the operator's card at `index`.
 pub fn card_for_worker_labels(
     worker: &dyn Worker,

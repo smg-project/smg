@@ -25,7 +25,7 @@ use crate::{
             pair_index::{PdPairIndex, PdWire},
             place_request::stated_facts,
         },
-        grpc::{multimodal::MediaFacts, regular::stages::transcription::family_for_worker},
+        grpc::multimodal::MediaFacts,
     },
 };
 
@@ -72,7 +72,6 @@ pub struct ModelWorkerSnapshot {
     window_floors: [OnceLock<(Box<str>, WindowFloor)>; RoutingPool::COUNT],
     labels: [OnceLock<(Box<str>, ModelLabels)>; KEPT_SPELLINGS],
     media: OnceLock<MediaFacts>,
-    transcription_family: Option<usize>,
     encode_columns: [OnceLock<EncodeColumns>; 4],
     encode_rules: [RuleCell; 4],
     hash_ring: OnceLock<Arc<HashRing>>,
@@ -97,7 +96,6 @@ impl ModelWorkerSnapshot {
             window_floors: std::array::from_fn(|_| OnceLock::new()),
             labels: std::array::from_fn(|_| OnceLock::new()),
             media: OnceLock::new(),
-            transcription_family: None,
             encode_columns: std::array::from_fn(|_| OnceLock::new()),
             encode_rules: std::array::from_fn(|_| RuleCell::new()),
             hash_ring: OnceLock::new(),
@@ -148,10 +146,6 @@ impl ModelWorkerSnapshot {
 
     pub(crate) fn media(&self, read: impl FnOnce(&[Arc<dyn Worker>]) -> MediaFacts) -> &MediaFacts {
         self.media.get_or_init(|| read(self))
-    }
-
-    pub(crate) fn transcription_family(&self) -> Option<usize> {
-        self.transcription_family
     }
 
     /// A worker of a non-built-in type may change an answer, so `read` says `None` for its pool and
@@ -305,14 +299,6 @@ impl Generation for ModelWorkerSnapshot {
         Self::new(members)
     }
 
-    fn of_model(model_id: &str, members: &Arc<[Arc<dyn Worker>]>) -> Option<Self> {
-        let mut snapshot = Self::new(Arc::clone(members));
-        let pool = snapshot.pool(RoutingPool::GrpcPipelineRegular);
-        let of = |w: &Arc<dyn Worker>| family_for_worker(w.as_ref(), model_id);
-        snapshot.transcription_family = pool.iter().filter_map(of).min();
-        Some(snapshot)
-    }
-
     fn of_fleet(
         members: &Arc<[Arc<dyn Worker>]>,
         aliases: impl FnOnce() -> Vec<PublishedModelAlias>,
@@ -338,12 +324,6 @@ impl Generation for ModelWorkerSnapshot {
 
     fn members(&self) -> &Arc<[Arc<dyn Worker>]> {
         self.routing.members()
-    }
-
-    fn again_model(&self, _model_id: &str) -> Option<Self> {
-        let mut next = self.again();
-        next.transcription_family = self.transcription_family;
-        Some(next)
     }
 }
 

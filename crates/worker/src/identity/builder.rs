@@ -429,8 +429,7 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
     }
 
     /// Set a single model this worker can serve. Delegates to [`Self::models`], so a change of
-    /// model id or shape clears `explicit_card_fields`; set `explicit_card_fields` after
-    /// `.model(...)`.
+    /// model ids clears `explicit_card_fields`; set `explicit_card_fields` after `.model(...)`.
     pub fn model(self, model: ModelCard) -> Self {
         self.models(WorkerModels::Single(Box::new(model)))
     }
