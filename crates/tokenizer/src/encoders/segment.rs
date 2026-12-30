@@ -150,7 +150,9 @@ impl PromptSegment {
 
     #[inline(always)]
     pub(crate) fn piece_allow_special(&self, piece: &str) -> bool {
-        self.allow_special && piece.starts_with("<|") && piece.ends_with("|>")
+        self.allow_special
+            && (self.seam_offsets().is_empty()
+                || (piece.starts_with("<|") && piece.ends_with("|>")))
     }
 }
 

@@ -566,16 +566,10 @@ fn render_xtml_cow(
     };
     // Re-sort tool results by `tool_call_id` only when a run actually changes
     // order or resolved tool name; tool-call arguments normalize on the fly.
-    let (assistant_turns, prefix_tool_bonus, dirty_run) = scan_tool_runs(&messages);
-    let (mut messages, tool_bonus) = match dirty_run {
-        Some(at) => {
-            let (normalized, tail_tool_bonus) = normalize_from(&messages, at);
-            (
-                Cow::Owned(normalized),
-                prefix_tool_bonus.saturating_add(tail_tool_bonus),
-            )
-        }
-        None => (messages, prefix_tool_bonus),
+    let (assistant_turns, tool_bonus, dirty_run) = scan_tool_runs(&messages);
+    let mut messages = match dirty_run {
+        Some(at) => Cow::Owned(normalize_from(&messages, at)),
+        None => messages,
     };
 
     let thinking = resolve_thinking(params.template_kwargs, params.thinking);
@@ -1827,7 +1821,14 @@ fn tool_calls_bonus(calls: &[Value], limit: usize) -> usize {
                 {
                     EMPTY_CALL_SEGMENTS
                 } else {
-                    let keys = 1 + memchr::memchr_iter(b',', s.as_bytes()).take(limit).count();
+                    let bytes = s.as_bytes();
+                    let keys = memchr::memchr_iter(b':', bytes)
+                        .filter(|&p| {
+                            p > 0 && bytes[p - 1] == b'"' && (p < 2 || bytes[p - 2] != b'\\')
+                        })
+                        .take(limit)
+                        .count()
+                        .max(1);
                     EMPTY_CALL_SEGMENTS.saturating_add(keys.saturating_mul(OBJECT_ARG_SEGMENTS))
                 }
             }
@@ -1994,7 +1995,7 @@ fn scan_tool_runs<'a>(messages: &'a [Value]) -> (usize, usize, Option<DirtyToolR
     (assistant_turns, tool_bonus, None)
 }
 
-fn normalize_from<'a>(messages: &'a [Value], at: DirtyToolRun<'a>) -> (Vec<Value>, usize) {
+fn normalize_from<'a>(messages: &'a [Value], at: DirtyToolRun<'a>) -> Vec<Value> {
     let mut output = Vec::with_capacity(messages.len());
     let DirtyToolRun {
         start: mut i,
@@ -2063,7 +2064,7 @@ fn normalize_from<'a>(messages: &'a [Value], at: DirtyToolRun<'a>) -> (Vec<Value
         }
     }
 
-    (output, 0)
+    output
 }
 
 fn role_of(message: &Value) -> Option<&str> {
@@ -2503,11 +2504,7 @@ pub(crate) mod tests {
     }
 
     fn total_tool_bonus(messages: &[Value]) -> usize {
-        let (_, prefix_bonus, dirty) = scan_tool_runs(messages);
-        match dirty {
-            Some(at) => prefix_bonus.saturating_add(normalize_from(messages, at).1),
-            None => prefix_bonus,
-        }
+        scan_tool_runs(messages).1
     }
 
     fn needs_tool_result_normalization(messages: &[Value]) -> bool {
@@ -2522,7 +2519,6 @@ pub(crate) mod tests {
                 index: ToolCallIndex::Scan(&[]),
             },
         )
-        .0
     }
 
     fn params(thinking: Option<bool>, tools: Option<&[Value]>) -> ChatTemplateParams<'_> {
