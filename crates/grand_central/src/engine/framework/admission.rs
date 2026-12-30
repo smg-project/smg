@@ -2660,6 +2660,7 @@ struct Kept {
     /// snapshot; publications and sweeps force them, never `Update::Refresh`. A continuing key
     /// leaves only when a pass that reread and restated it ends, so an unwind keeps it (retire
     /// and a join's rebind remove it).
+    /// [`Admitted::joined_ahead`] adds those of each list that it joins.
     retry: RetryMap,
     /// Scratch touched room numbers (`LoadLimits::number`); cleared on pass entry and after latching.
     pending_latches: Vec<u64>,
@@ -3546,6 +3547,12 @@ impl Admitted {
         (0..self.admissions.len()).any(|admission| self.schedules(admission))
     }
 
+    /// The models that requests asked load limits of.
+    pub(crate) fn models(&self) -> FxHashSet<Arc<str>> {
+        let kept = self.kept.lock();
+        kept.known.iter().map(|of| Arc::clone(&of.model)).collect()
+    }
+
     pub(crate) fn load_limits(&self, admission: usize, model: &str) -> Option<Arc<LoadLimits>> {
         let of = self.admissions.get(admission)?;
         if let Some(load_limits) = of.rooms.load().get(model) {
@@ -3602,6 +3609,43 @@ impl Admitted {
         // Publish last so lock-free readers see a room already registered in `kept.known`.
         of.rooms.store(next);
         load_limits
+    }
+
+    /// The pools of `joins` whose list a pass has judged: a request with it needs no pass of its
+    /// own. Given the upkeep's drops it joins every other list, for its pass to judge by `loads`.
+    pub(crate) fn joined_ahead(
+        &self,
+        load_limits: &Arc<LoadLimits>,
+        joins: &[Option<PoolJoin<'_>>],
+        (mut ahead, loads): (Option<&mut DeferredDrops>, Option<&Arc<LoadSnapshot>>),
+    ) -> u8 {
+        let mut payloads = DeferredPayloads::default();
+        let _load_defer = LoadDefer::enter(&mut payloads);
+        let mut kept = self.kept.lock();
+        let Some(&at) = kept.known_by_number.get(&load_limits.number()) else {
+            return 0;
+        };
+        let mut judged = 0;
+        for &(pool, list) in joins.iter().flatten() {
+            let same = |(workers, token, labels, _): &Listed| {
+                std::ptr::addr_eq(workers.as_ptr(), Arc::as_ptr(list.0))
+                    && token.as_ref().map(Weak::as_ptr) == list.1.map(Arc::as_ptr)
+                    && *labels == list.4
+            };
+            if kept.known[at].lists[pool].iter().any(same) {
+                // Its keys stay pending until a pass reads them, so one read answers.
+                judged |= u8::from(kept.retry.is_empty()) << pool;
+            } else if let Some(drops) = ahead.as_deref_mut() {
+                kept.latch_all = true;
+                let drops = (&mut drops.workers, &mut drops.reopened);
+                self.join_pool(&mut kept, at, load_limits, pool, list, drops);
+                let kept = &mut *kept;
+                for &(_, key) in kept.known[at].lists[pool].last().map_or(&[][..], |l| &*l.3) {
+                    retain_retry(&mut kept.retry, key, &kept.workers[&key], loads);
+                }
+            }
+        }
+        judged
     }
 
     /// Lists join their pools' live lists in one `kept` turn so no concurrent pass observes a
