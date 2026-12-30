@@ -999,6 +999,7 @@ struct ClientInner<P: EngineProtocol> {
     writing_since: Mutex<Option<Instant>>,
     refused: AtomicUsize,
     engines: Vec<ConnectedEngine>,
+    admitted_load_keys: HashSet<u32>,
     engine_layouts: Vec<P::Layout>,
     registry: Mutex<RequestRegistry<P::Output>>,
     routing: Mutex<RoutingState>,
@@ -1853,6 +1854,15 @@ impl<P: EngineProtocol> Client<P> {
     /// Build a client over a connected transport, spawning the input writer, the output loop and
     /// the dispatcher.
     pub fn new(transport: ConnectedTransport) -> Self {
+        let keys = transport
+            .engines
+            .iter()
+            .filter_map(|e| e.engine_id.engine_index())
+            .collect();
+        Self::build(transport, keys)
+    }
+
+    fn build(transport: ConnectedTransport, admitted_load_keys: HashSet<u32>) -> Self {
         let ConnectedTransport {
             engines,
             input_send,
@@ -1900,6 +1910,7 @@ impl<P: EngineProtocol> Client<P> {
             writing_since: Mutex::new(None),
             refused: AtomicUsize::new(0),
             engines,
+            admitted_load_keys,
             engine_layouts,
             registry: Mutex::new(RequestRegistry::default()),
             routing: Mutex::new(RoutingState::default()),
@@ -2522,6 +2533,14 @@ impl<P: EngineProtocol> Client<P> {
 }
 
 impl Client<TokenSpeedProtocol> {
+    /// As [`Self::new`], admitting output-batch accounting only for `load_keys`.
+    pub fn with_load_keys(
+        transport: ConnectedTransport,
+        load_keys: impl IntoIterator<Item = u32>,
+    ) -> Self {
+        Self::build(transport, load_keys.into_iter().collect())
+    }
+
     /// Submit a generation tagged with `session_id` as its cache owner.
     pub async fn submit_with_cache_session(
         &self,
@@ -2730,13 +2749,7 @@ impl<P: EngineProtocol> Dispatcher<P> {
         let raw_counts = batch.load.map(|load| (load.num_running, load.num_waiting));
         // Only connected engines own entries in `routing.load`, `kv_transfer`, `cache_hits` and
         // `ranks`, keeping every per-rank map bounded by connected ranks.
-        let held = inner.engines.iter().any(|engine| {
-            engine
-                .engine_id
-                .engine_index()
-                .unwrap_or(engine.ready_response.data_parallel_rank)
-                == batch.engine_index
-        });
+        let held = inner.admitted_load_keys.contains(&batch.engine_index);
         if batch.load.is_some() || kv_transfer.is_some() || cache_hits.is_some() {
             if held {
                 let mut routing = inner.routing.lock();

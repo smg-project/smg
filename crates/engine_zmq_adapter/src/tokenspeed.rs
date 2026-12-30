@@ -572,7 +572,9 @@ impl LogprobColumns {
 }
 
 /// Indices follow the ranks' declared order, not connection order: the decode receiver looks up KV
-/// on the prefill rank of the room's residue, so a mismatch is a silent transfer miss.
+/// on the prefill rank of the room's residue, so a mismatch is a silent transfer miss. Outputs
+/// arrive on one shared PULL socket without a ZMQ identity, so `batch.engine_index` is the only
+/// attribution (engine index for indexed peers, declared rank for opaque encoders).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct RankIndices {
     indices: Vec<Option<u32>>,
@@ -595,10 +597,6 @@ impl RankIndices {
         }
     }
 
-    fn from_indices(indices: Vec<u32>, decode: bool) -> Self {
-        Self::from_slots(indices.into_iter().map(Some).collect(), decode)
-    }
-
     pub(crate) fn of(engines: &[ConnectedEngine]) -> Self {
         let decode = !engines.is_empty()
             && engines.iter().all(|engine| {
@@ -606,24 +604,23 @@ impl RankIndices {
             });
         let mut declared: Vec<(u32, u32)> = engines
             .iter()
-            .map(|engine| {
-                let rank = engine.ready_response.data_parallel_rank;
-                (rank, engine.engine_id.engine_index().unwrap_or(rank))
+            .map(|e| {
+                let r = e.ready_response.data_parallel_rank;
+                (r, e.engine_id.engine_index().unwrap_or(r))
             })
             .collect();
         declared.sort_unstable();
-        let permutation = declared
-            .iter()
-            .enumerate()
-            .all(|(rank, (declared_rank, _))| u32::try_from(rank) == Ok(*declared_rank));
+        let permutation = declared.len() == engines.len()
+            && declared
+                .iter()
+                .enumerate()
+                .all(|(rank, (declared_rank, _))| u32::try_from(rank) == Ok(*declared_rank));
         if permutation {
-            let mut counts = std::collections::HashMap::with_capacity(declared.len());
-            for &(_, index) in &declared {
-                *counts.entry(index).or_insert(0usize) += 1;
-            }
             let slots = declared
-                .into_iter()
-                .map(|(_, index)| (counts[&index] == 1).then_some(index))
+                .iter()
+                .map(|&(_, k)| {
+                    (declared.iter().filter(|&&(_, x)| x == k).count() == 1).then_some(k)
+                })
                 .collect();
             return Self::from_slots(slots, decode);
         }
@@ -633,6 +630,10 @@ impl RankIndices {
             .collect();
         indices.sort_unstable();
         Self::from_indices(indices, decode)
+    }
+
+    fn from_indices(indices: Vec<u32>, decode: bool) -> Self {
+        Self::from_slots(indices.into_iter().map(Some).collect(), decode)
     }
 
     #[cfg(test)]
@@ -653,11 +654,12 @@ impl RankIndices {
         self.decode
     }
 
+    pub(crate) fn load_keys(&self) -> impl Iterator<Item = u32> + '_ {
+        self.rank_by_index.keys().copied()
+    }
+
     pub(crate) fn index_of(&self, rank: u32) -> Option<u32> {
-        self.indices
-            .get(usize::try_from(rank).ok()?)
-            .copied()
-            .flatten()
+        self.indices.get(usize::try_from(rank).ok()?).copied()?
     }
 
     pub(crate) fn rank_of_index(&self, index: u32) -> Option<u32> {
@@ -689,7 +691,7 @@ impl TokenSpeedHandshakes {
         let encoders = if ranks.len() == engines.len()
             && engines
                 .iter()
-                .all(|engine| takes_encode(engine) && engine.engine_id.engine_index().is_some())
+                .all(|e| takes_encode(e) && e.engine_id.engine_index().is_some())
         {
             ranks
                 .indices
@@ -2289,14 +2291,14 @@ pub(crate) mod tests {
                 .collect()
         };
 
-        // Mixed group: indexed(4) declares rank 1, opaque enc-b declares rank 0.
         let mixed = TokenSpeedHandshakes::declared(&[
             peer(EngineId::from_engine_index(4), 1),
             peer(EngineId::from(b"enc-b"), 0),
         ]);
         assert_eq!(
             mixed.encoders,
-            [EngineId::from(b"enc-b"), EngineId::from_engine_index(4)]
+            [EngineId::from(b"enc-b"), EngineId::from_engine_index(4)],
+            "mixed group encoder order"
         );
         assert_eq!(
             (
@@ -2306,18 +2308,23 @@ pub(crate) mod tests {
                 mixed.ranks.rank_of_index(0),
                 mixed.ranks.rank_of_index(4),
             ),
-            (2, Some(0), Some(4), Some(0), Some(1))
+            (2, Some(0), Some(4), Some(0), Some(1)),
+            "mixed group rank mapping"
         );
-        assert_eq!(running(&mixed.ranks), vec![(0, 1), (1, 41)]);
+        assert_eq!(
+            running(&mixed.ranks),
+            vec![(0, 1), (1, 41)],
+            "mixed group rank loads"
+        );
 
-        // All-opaque group: enc-a declares rank 1, enc-b declares rank 0.
         let opaque = TokenSpeedHandshakes::declared(&[
             peer(EngineId::from(b"enc-a"), 1),
             peer(EngineId::from(b"enc-b"), 0),
         ]);
         assert_eq!(
             opaque.encoders,
-            [EngineId::from(b"enc-b"), EngineId::from(b"enc-a")]
+            [EngineId::from(b"enc-b"), EngineId::from(b"enc-a")],
+            "all-opaque group encoder order"
         );
         assert_eq!(
             (
@@ -2325,9 +2332,14 @@ pub(crate) mod tests {
                 opaque.ranks.index_of(0),
                 opaque.ranks.index_of(1),
             ),
-            (2, Some(0), Some(1))
+            (2, Some(0), Some(1)),
+            "all-opaque group rank mapping"
         );
-        assert_eq!(running(&opaque.ranks), vec![(0, 1), (1, 11)]);
+        assert_eq!(
+            running(&opaque.ranks),
+            vec![(0, 1), (1, 11)],
+            "all-opaque group rank loads"
+        );
 
         // Colliding wire key: indexed(0) at rank 1 and opaque enc-b at rank 0 both map to 0.
         let colliding = RankIndices::of(&[
@@ -2345,12 +2357,11 @@ pub(crate) mod tests {
         );
         assert!(running(&colliding).is_empty());
 
-        // Non-permutation opaque group keeps empty fallback.
         let invalid = RankIndices::of(&[
             peer(EngineId::from(b"enc-a"), 0),
             peer(EngineId::from(b"enc-b"), 0),
         ]);
-        assert_eq!(invalid.len(), 0);
+        assert_eq!(invalid.len(), 0, "non-permutation opaque group");
     }
 
     #[test]
