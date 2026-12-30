@@ -82,6 +82,39 @@ pub(crate) fn cause(error: &reqwest::Error) -> String {
     text
 }
 
+/// How the HTTP worker's connection failed (`None` for request timeouts, HTTP/2 resets, bad data).
+pub(crate) fn connection_failure(error: &reqwest::Error) -> Option<&'static str> {
+    use std::io::{Error as Io, ErrorKind as K};
+    // A connect timeout sets both `is_connect()` and `is_timeout()`, so this check comes first.
+    if error.is_connect() {
+        return Some("connect failed");
+    }
+    let lost_io = |e: &Io| {
+        matches!(
+            e.kind(),
+            K::UnexpectedEof | K::ConnectionReset | K::ConnectionAborted | K::BrokenPipe
+        )
+    };
+    let lost = !error.is_timeout()
+        && std::iter::successors(error.source(), |&e| e.source()).any(|e| {
+            e.downcast_ref::<hyper::Error>()
+                .is_some_and(hyper::Error::is_incomplete_message)
+                || e.downcast_ref::<smg_grpc_client::h2::Error>()
+                    .is_some_and(smg_grpc_client::h2::Error::is_io)
+                || e.downcast_ref::<Io>().is_some_and(lost_io)
+        });
+    lost.then_some("connection lost")
+}
+
+/// Takes a regular HTTP worker out of routing on connection failure, before its load guard drops.
+pub(crate) fn cool_down_if_disconnected(worker: &Arc<dyn Worker>, error: &reqwest::Error) {
+    use smg_worker::{health::liveness, identity::basic::WorkerType};
+    let regular = (*worker.worker_type() == WorkerType::Regular).then_some(worker);
+    if let (Some(worker), Some(cause)) = (regular, connection_failure(error)) {
+        liveness::on_request_transport_failure(worker, cause);
+    }
+}
+
 pub(crate) struct RelaySource {
     model: String,
     route: &'static str,
@@ -139,6 +172,10 @@ impl RelaySource {
 
     pub(crate) fn worker(&self) -> &dyn Worker {
         self.worker.as_ref()
+    }
+
+    pub(crate) fn cool_down_if_disconnected(&self, error: &reqwest::Error) {
+        cool_down_if_disconnected(&self.worker, error);
     }
 
     pub(crate) fn route(&self) -> &'static str {
