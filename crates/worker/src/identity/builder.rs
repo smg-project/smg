@@ -28,7 +28,7 @@ use crate::{
         resilience::{ResolvedResilience, StatusTables},
     },
     identity::basic::Worker,
-    labels::{MediaRefSchemes, PeerPrefix},
+    labels::{MediaRefSchemes, PeerPrefix, DECLARED_PROVIDER_LABEL},
     metrics::writers::WorkerHandles,
     model_card::ModelCard,
     pd::{pairing::PdPairing, prepared_input::PreparedInputCapability},
@@ -75,6 +75,7 @@ pub struct BasicWorkerBuilder<D = NoConnector> {
     overload_defaults: OverloadThresholds,
     discovered_labels: HashMap<String, String>,
     discovered_models: bool,
+    declared_provider: Option<String>,
     /// Card fields set by hand at registration; carried by `carrying`, cleared by `from_spec` and
     /// by `models`/`model` when the model id or shape changes. Set after `.model(...)`/`.models(...)`.
     #[cfg(feature = "workflow")]
@@ -112,6 +113,7 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
             overload_defaults: OverloadThresholds::default(),
             discovered_labels: HashMap::new(),
             discovered_models: false,
+            declared_provider: None,
             #[cfg(feature = "workflow")]
             explicit_card_fields: ExplicitCardFields::empty(),
         }
@@ -224,7 +226,11 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
 
     /// Set labels for worker identification.
     pub fn labels(mut self, labels: HashMap<String, String>) -> Self {
+        // The declared-provider mark stays as this spec has it, whatever the map says.
+        let mark = self.spec.labels.remove_entry(DECLARED_PROVIDER_LABEL);
         self.spec.labels = labels;
+        self.spec.labels.remove(DECLARED_PROVIDER_LABEL);
+        self.spec.labels.extend(mark);
         self
     }
 
@@ -414,6 +420,7 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
         }
         if self.spec.models.all() != models.all() {
             self.discovered_models = false;
+            self.spec.labels.remove(DECLARED_PROVIDER_LABEL);
         }
         self.spec.models = models;
         self
@@ -429,6 +436,13 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
     /// Mark the spec's models as upstream-discovered so refresh skips restoring dated variants.
     pub fn discovered_models(mut self, discovered: bool) -> Self {
         self.discovered_models = discovered;
+        self
+    }
+
+    /// The models the operator declared, where discovered ones take their place.
+    pub fn declared_models(mut self, declared: &WorkerModels) -> Self {
+        let p = super::basic::shared_card_provider(declared.all());
+        self.declared_provider = Some(p.map_or("", |p| p.as_str()).to_owned());
         self
     }
 
@@ -454,6 +468,13 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
 
         use tokio::sync::OnceCell;
 
+        let (key, labels) = (DECLARED_PROVIDER_LABEL, &mut self.spec.labels);
+        match (self.declared_provider.take(), self.discovered_models) {
+            (Some(mark), true) => _ = labels.insert(key.into(), mark),
+            (Some(_), false) => _ = labels.remove(key),
+            (None, true) => _ = labels.entry(key.into()).or_default(),
+            (None, false) => {}
+        }
         let candidate_connector = self.engine_connector.or_else(D::default_connector);
         let supports_tls = candidate_connector
             .as_deref()
@@ -1291,6 +1312,44 @@ mod tests {
             .connection_mode(ConnectionMode::Zmq)
             .build();
         assert_eq!(tcp.base_url(), "tcp://127.0.0.1:5555/");
+    }
+
+    #[test]
+    fn carrying_keeps_the_declared_cards_provider_until_the_cards_change() {
+        use crate::worker::ProviderType;
+
+        let card = |id: &str, provider| ModelCard::new(id).with_provider(provider);
+        let declared = WorkerModels::from(vec![card("claude-x", ProviderType::Anthropic)]);
+        let found = vec![ModelCard::new("claude-x"), ModelCard::new("local")];
+        let proxy: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("http://proxy:8000")
+                .runtime_type(RuntimeType::External)
+                .models(found.clone())
+                .discovered_models(true)
+                .declared_models(&declared)
+                .build(),
+        );
+        let carried = |models: Vec<ModelCard>| {
+            let again = BasicWorkerBuilder::carrying(&proxy).models(models).build();
+            again.registered_provider().cloned()
+        };
+        assert_eq!(carried(found), Some(ProviderType::Anthropic));
+        assert_eq!(
+            carried(vec![card("grok-3", ProviderType::XAI)]),
+            Some(ProviderType::XAI)
+        );
+        assert_eq!(carried(vec![ModelCard::new("local")]), None);
+
+        let relabeled = |labels: &[(&str, &str)]| {
+            let labels = labels.iter().map(|(k, v)| (k.to_string(), v.to_string()));
+            let again = BasicWorkerBuilder::carrying(&proxy)
+                .labels(labels.collect())
+                .build();
+            again.registered_provider().cloned()
+        };
+        let anthropic = Some(ProviderType::Anthropic);
+        assert_eq!(relabeled(&[("env", "prod")]), anthropic);
+        assert_eq!(relabeled(&[(DECLARED_PROVIDER_LABEL, "openai")]), anthropic);
     }
 
     #[test]

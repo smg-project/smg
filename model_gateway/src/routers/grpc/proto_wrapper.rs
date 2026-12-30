@@ -46,7 +46,7 @@ use crate::routers::{
     },
     grpc::{
         multimodal::{log_mm_timing_enabled, mm_rdma_exporter},
-        utils::tonic_ext::TonicStatusExt,
+        utils::{stream_failure::cool_down_if_disconnected, tonic_ext::TonicStatusExt},
         zmq_client::ZmqGenerateStream,
     },
 };
@@ -1186,6 +1186,9 @@ impl TrackedStream {
                 }
             }
             _ => self.output = None,
+        }
+        if let Some(Err(status)) = item {
+            cool_down_if_disconnected(Some(&self.worker), status);
         }
     }
 }
