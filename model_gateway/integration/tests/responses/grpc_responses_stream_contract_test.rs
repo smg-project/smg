@@ -1561,6 +1561,17 @@ async fn continuing_a_mixed_client_and_mcp_turn_succeeds_for_contract_models() {
             } else {
                 serde_json::from_slice(&turn_1_bytes).unwrap()
             };
+            let types: Vec<_> = turn_1["output"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|item| item["type"].as_str().unwrap())
+                .collect();
+            assert_eq!(
+                types,
+                ["mcp_list_tools", "function_call", "mcp_call", "mcp_call"],
+                "{model} stream={stream}"
+            );
             let turn_1_id = turn_1["id"].as_str().unwrap().to_string();
             let client_call_id = turn_1["output"]
                 .as_array()

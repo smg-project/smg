@@ -453,7 +453,7 @@ fn responses_to_chat_mapped_tracks_deferred_mcp_results_and_folded_turns() {
         responses_to_chat_mapped(&deferred, &def_items, super::profile_of(&deferred))
             .expect("converts");
     assert_eq!(chat.messages.len(), indices.len());
-    assert_eq!(indices, vec![None, Some(0), Some(1), Some(2), Some(3)]);
+    assert_eq!(indices, vec![None, Some(0), Some(1), Some(3), Some(2)]);
 
     let trailing_deferred: ResponsesRequest = serde_json::from_value(json!({
         "model": "custom-v32",

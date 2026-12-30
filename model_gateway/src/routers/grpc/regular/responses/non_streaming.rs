@@ -315,6 +315,7 @@ pub(super) async fn execute_tool_loop(
                 formats.len(),
             );
 
+            let earlier_calls = state.mcp_call_items.len();
             for (result, response_format) in results.into_iter().zip(formats) {
                 trace!(
                     "Tool '{}' (call_id: {}) completed in {:?}, success={}",
@@ -363,6 +364,9 @@ pub(super) async fn execute_tool_loop(
                             if mcp_call_ids.contains(call_id)
                     )
                 });
+                // A replay joins hosted calls to the turn only behind its client calls.
+                let own_calls = state.mcp_call_items.split_off(earlier_calls);
+                responses_response.output.extend(own_calls);
                 openai_bridge::inject_client_visible_mcp_output_items(
                     &session,
                     &mut responses_response.output,

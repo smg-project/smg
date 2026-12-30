@@ -7753,20 +7753,40 @@ pub fn without_calls_answered_by(
 /// sent (a user, developer or system message), or, when no client message is
 /// among them (one long turn of the model's calls), the first tool call with
 /// its output (one an output among them answers, one that carries its
-/// output, a hosted call with its output or its failure), with the reasoning
-/// right before that call. The newest items of a long conversation can begin
-/// inside a turn, with the tail of a turn whose request is not among them:
-/// the answer to a question the model does not see, the output of a call it
-/// did not make. What is before the first boundary is left out, a call with
-/// its output before the client's first message included (it is the tail of
-/// the turn the cut split, and a strict chat template reads a conversation
-/// that opens with the client); items with no boundary come back as they are.
+/// output, a hosted call with its output or its failure) or any waiting calls
+/// directly ahead of a hosted call in the same turn, with that turn's
+/// reasoning and assistant text. The newest items of a long conversation can
+/// begin inside a turn, with the answer to a question the model does not see.
+/// What is before the first boundary is left out, a call with its output
+/// before the client's first message included (the tail of the turn the cut
+/// split: a strict chat template reads a conversation that opens with the
+/// client); items with no boundary come back as they are.
 pub fn from_turn_boundary(items: Vec<ResponseInputOutputItem>) -> Vec<ResponseInputOutputItem> {
     let boundary = items.iter().position(is_client_message).or_else(|| {
         let answered: HashSet<&str> = items.iter().filter_map(tool_output_call_id).collect();
-        items
+        let first = items
             .iter()
-            .position(|item| is_answered_call(item, &answered))
+            .position(|item| is_answered_call(item, &answered))?;
+        if matches!(items[first], ResponseInputOutputItem::McpCall { .. }) {
+            // Walk back over waiting calls, reasoning, and text of this mixed turn only.
+            let (mut walk, mut has_waiting) = (first, false);
+            while walk > 0 {
+                match &items[walk - 1] {
+                    item if tool_call_id(item).is_some() => {
+                        has_waiting = true;
+                        walk -= 1;
+                    }
+                    ResponseInputOutputItem::Reasoning { .. }
+                    | ResponseInputOutputItem::Message { .. }
+                    | ResponseInputOutputItem::SimpleInputMessage { .. } => walk -= 1,
+                    _ => break,
+                }
+            }
+            if has_waiting {
+                return Some(walk);
+            }
+        }
+        Some(first)
     });
     let Some(boundary) = boundary else {
         return items;
@@ -9685,6 +9705,61 @@ mod tests {
                 "function_call"
             ]
         );
+    }
+
+    /// The model called the client's tools and a hosted one in one turn. The
+    /// client's calls still wait for their outputs, which the request brings,
+    /// while orphaned calls and outputs from an earlier cut turn are trimmed.
+    #[test]
+    fn from_turn_boundary_keeps_the_waiting_calls_ahead_of_a_hosted_call() {
+        let mixed = items(serde_json::json!([
+            {"type": "function_call", "call_id": "stale_orphan", "name": "old",
+             "arguments": "{}", "status": "completed"},
+            {"type": "function_call_output", "call_id": "call_gone", "output": "1"},
+            {"type": "reasoning", "id": "rs_1", "summary": [],
+             "content": [{"type": "reasoning_text", "text": "thinking"}]},
+            {"type": "message", "id": "msg_1", "role": "assistant",
+             "content": [{"type": "output_text", "text": "let me check", "annotations": []}]},
+            {"type": "function_call", "call_id": "call_1", "name": "calc",
+             "arguments": "{}", "status": "completed"},
+            {"type": "custom_tool_call", "id": "ct_2", "call_id": "call_2", "name": "editor",
+             "input": "patch"},
+            {"type": "mcp_call", "id": "mcp_1", "name": "search", "server_label": "docs",
+             "arguments": "{}", "output": "found", "status": "completed"},
+        ]));
+        assert_eq!(
+            kinds(&from_turn_boundary(mixed)),
+            [
+                "reasoning",
+                "message:assistant",
+                "function_call",
+                "custom_tool_call",
+                "mcp_call"
+            ]
+        );
+
+        let regular = items(serde_json::json!([
+            {"type": "function_call", "call_id": "stale_orphan", "name": "old",
+             "arguments": "{}", "status": "completed"},
+            {"type": "function_call_output", "call_id": "call_gone", "output": "1"},
+            {"type": "reasoning", "id": "rs_1", "summary": [],
+             "content": [{"type": "reasoning_text", "text": "thinking"}]},
+            {"type": "function_call", "call_id": "call_1", "name": "calc",
+             "arguments": "{}", "status": "completed"},
+            {"type": "function_call_output", "call_id": "call_1", "output": "2"},
+        ]));
+        assert_eq!(
+            kinds(&from_turn_boundary(regular)),
+            ["reasoning", "function_call", "function_call_output"]
+        );
+
+        let standalone_mcp = items(serde_json::json!([
+            {"type": "message", "id": "msg_old", "role": "assistant",
+             "content": [{"type": "output_text", "text": "earlier", "annotations": []}]},
+            {"type": "mcp_call", "id": "mcp_1", "name": "search", "server_label": "docs",
+             "arguments": "{}", "output": "found", "status": "completed"},
+        ]));
+        assert_eq!(kinds(&from_turn_boundary(standalone_mcp)), ["mcp_call"]);
     }
 
     /// A call with its output before the client's first message is the tail

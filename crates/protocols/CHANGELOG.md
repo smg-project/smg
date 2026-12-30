@@ -286,6 +286,10 @@ All notable changes to `openai-protocol` are recorded here, newest first.
   whatever order the aliases are recorded in: the worker registry resolves an alias one step.
   With `fast=prod` and `prod=MiniMax-M3` configured, `fast` selected the MiniMax profile or the
   default one by the order of the two. It selects the default one.
+- `responses::from_turn_boundary` keeps waiting calls standing directly ahead of a hosted call in
+  the same turn, with that turn's text and reasoning, while still trimming earlier cut turns. A cut
+  conversation lost the client's calls of a turn that also called a hosted tool, and the outputs
+  the next request brought for them were refused.
 - A function declared as a member of a Responses namespace is held to the two rules a top-level
   function is held to. `parameters` that are not a JSON object are refused (`400`, `error.code`
   `invalid_type`, `Invalid type for 'tools[0].tools[1].parameters': expected an object, but got a

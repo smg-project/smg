@@ -1,3 +1,4 @@
+use llm_tokenizer::{TiktokenModel, TiktokenTokenizer};
 use openai_protocol::{
     chat::ChatCompletionMessage,
     common::{StreamOptions, StringOrArray},
@@ -8,8 +9,11 @@ use openai_protocol::{
 use super::*;
 use crate::{
     observability::logging::test_support::traced_lines_assert,
-    routers::grpc::common::responses::utils::{
-        assert_responses_api_usage, namespace_test_request, responses_api_test_usage,
+    routers::grpc::{
+        common::responses::utils::{
+            assert_responses_api_usage, namespace_test_request, responses_api_test_usage,
+        },
+        utils::process_chat_messages,
     },
 };
 
@@ -389,9 +393,9 @@ fn a_streamed_mixed_client_and_mcp_turn_replays_as_one_assistant_generation() {
         ] {
             assert_eq!(chat.messages.len(), 5, "{model}: {:?}", chat.messages);
             assert_eq!(issued_call_ids(&chat, 1), ["call_c", "mcp_a", "mcp_b"]);
-            assert_eq!(answered_call_id(&chat, 2), "mcp_a");
-            assert_eq!(answered_call_id(&chat, 3), "mcp_b");
-            assert_eq!(answered_call_id(&chat, 4), "call_c");
+            assert_eq!(answered_call_id(&chat, 2), "call_c");
+            assert_eq!(answered_call_id(&chat, 3), "mcp_a");
+            assert_eq!(answered_call_id(&chat, 4), "mcp_b");
         }
         for bad_call_id in ["call_unknown", "mcp_a", "mcp_b"] {
             let bad_req = items_request(model, history(bad_call_id));
@@ -520,9 +524,9 @@ fn assistant_text_between_client_call_and_mcp_calls_keeps_turn_open() {
                     } if text == "Checking."
                 ));
                 assert_eq!(issued_call_ids(&chat, 1), ["call_c", "mcp_a", "mcp_b"]);
-                assert_eq!(answered_call_id(&chat, 2), "mcp_a");
-                assert_eq!(answered_call_id(&chat, 3), "mcp_b");
-                assert_eq!(answered_call_id(&chat, 4), "call_c");
+                assert_eq!(answered_call_id(&chat, 2), "call_c");
+                assert_eq!(answered_call_id(&chat, 3), "mcp_a");
+                assert_eq!(answered_call_id(&chat, 4), "mcp_b");
             }
             for dup_call_id in ["mcp_a", "mcp_b"] {
                 let dup_req = items_request(
@@ -665,9 +669,9 @@ fn reasoning_between_client_call_and_mcp_calls_keeps_turn_open() {
                 } if text == "Thinking."
             ));
             assert_eq!(issued_call_ids(&chat, 1), ["call_c", "mcp_a", "mcp_b"]);
-            assert_eq!(answered_call_id(&chat, 2), "mcp_a");
-            assert_eq!(answered_call_id(&chat, 3), "mcp_b");
-            assert_eq!(answered_call_id(&chat, 4), "call_c");
+            assert_eq!(answered_call_id(&chat, 2), "call_c");
+            assert_eq!(answered_call_id(&chat, 3), "mcp_a");
+            assert_eq!(answered_call_id(&chat, 4), "mcp_b");
         }
         let dup_req = items_request(model, reasoning_after_client_call("mcp_a"));
         for err in [
@@ -833,17 +837,117 @@ fn mcp_calls_after_an_open_client_call_join_only_that_generation() {
         assert_eq!(issued_call_ids(&chat, 1), ["mcp_a"]);
         assert_eq!(answered_call_id(&chat, 2), "mcp_a");
         assert_eq!(issued_call_ids(&chat, 3), ["call_c", "mcp_b"]);
-        assert_eq!(answered_call_id(&chat, 4), "mcp_b");
-        assert_eq!(answered_call_id(&chat, 5), "call_c");
+        assert_eq!(answered_call_id(&chat, 4), "call_c");
+        assert_eq!(answered_call_id(&chat, 5), "mcp_b");
 
         let custom = responses_to_chat(&items_request(model, custom_then_mcp.clone()))
             .expect("custom + MCP mixed turn converts");
         assert_eq!(custom.messages.len(), 5, "{model}: {:?}", custom.messages);
         assert_eq!(issued_call_ids(&custom, 1), ["call_c", "mcp_a", "mcp_b"]);
-        assert_eq!(answered_call_id(&custom, 2), "mcp_a");
-        assert_eq!(answered_call_id(&custom, 3), "mcp_b");
-        assert_eq!(answered_call_id(&custom, 4), "call_c");
+        assert_eq!(answered_call_id(&custom, 2), "call_c");
+        assert_eq!(answered_call_id(&custom, 3), "mcp_a");
+        assert_eq!(answered_call_id(&custom, 4), "mcp_b");
     }
+}
+
+/// Some templates write no call id, so the results stand in the order of the calls: the outputs
+/// the client sends, then the hosted results, and none of them behind a call of a later turn.
+#[test]
+fn hosted_results_follow_the_client_outputs_of_their_turn_and_no_later_call() {
+    let mcp = |id: &str| {
+        serde_json::json!({"type": "mcp_call", "id": id, "name": "search", "server_label": "wiki",
+            "arguments": "{}", "output": id, "status": "completed"})
+    };
+    let call = |id: &str| serde_json::json!({"type": "function_call", "call_id": id, "name": "user_tool", "arguments": "{}"});
+    let output =
+        |id: &str| serde_json::json!({"type": "function_call_output", "call_id": id, "output": id});
+    let user = serde_json::json!({"type": "message", "role": "user", "content": "Hi"});
+    let listed = serde_json::json!({"type": "mcp_list_tools", "id": "mcpl_1", "server_label": "wiki", "tools": []});
+    let text = serde_json::json!({"type": "message", "id": "msg_1", "role": "assistant",
+        "content": [{"type": "output_text", "text": "Next.", "annotations": []}]});
+    let without_call_id =
+        serde_json::json!({"type": "function_call_output", "name": "user_tool", "output": "late"});
+    let mixed = [user, call("c1"), call("c2"), mcp("a")];
+    let answered = ["calls c1,c2,a", "c1", "c2", "a"];
+    for (rest, later) in [
+        // A listing renders nothing, so it does not come between the outputs of a turn.
+        (vec![output("c1"), listed.clone(), output("c2")], vec![]),
+        (
+            vec![output("c1"), output("c2"), listed, mcp("b"), mcp("d")],
+            vec!["calls b", "b", "calls d", "d"],
+        ),
+        (
+            vec![output("c1"), output("c2"), text, mcp("b"), mcp("d")],
+            vec!["calls b", "b", "calls d", "d"],
+        ),
+        (
+            vec![output("c1"), output("c2"), call("c3"), mcp("b")],
+            vec!["calls c3,b", "b"],
+        ),
+        (
+            vec![output("c1"), output("c2"), without_call_id],
+            vec!["user"],
+        ),
+    ] {
+        let input: Vec<_> = mixed.iter().cloned().chain(rest).collect();
+        let chat = responses_to_chat(&items_request("gpt-4o", serde_json::json!(input)))
+            .expect("the history converts");
+        let read: Vec<String> = chat.messages[1..]
+            .iter()
+            .map(|message| match message {
+                ChatMessage::Assistant { tool_calls, .. } => {
+                    let ids: Vec<_> = tool_calls.iter().flatten().map(|call| &*call.id).collect();
+                    format!("calls {}", ids.join(","))
+                }
+                ChatMessage::Tool { tool_call_id, .. } => tool_call_id.clone(),
+                _ => "user".to_string(),
+            })
+            .collect();
+        assert_eq!(read, [answered.to_vec(), later].concat());
+    }
+
+    // One-call template (#14932): text/user-image replay splits, client output image stays 400.
+    let one_call = "{% for m in messages %}{% if m.tool_calls %}\
+        {% if m.tool_calls | length != 1 %}{{ raise_exception('single tool-calls at once') }}{% endif %}\
+        <call>{{ m.tool_calls[0].function.name }}{% else %}<{{ m.role }}>{{ m.content }}{% endif %}\
+        {% endfor %}";
+    let mut tokenizer = TiktokenTokenizer::new(TiktokenModel::Cl100kBase).unwrap();
+    tokenizer.set_chat_template(one_call.to_string()).unwrap();
+    let render_one_call = |input: serde_json::Value| {
+        let chat = responses_to_chat(&items_request("llama-3.1", input)).expect("converts");
+        process_chat_messages(&chat, &tokenizer, Some("<image>")).map(|processed| processed.text)
+    };
+    let user_img = serde_json::json!({
+        "type": "message", "role": "user", "content": [
+            {"type": "input_text", "text": "Hi"},
+            {"type": "input_image", "image_url": "https://a/i.png"}
+        ]
+    });
+    assert_eq!(
+        render_one_call(serde_json::json!([
+            user_img,
+            call("c1"),
+            mcp("a"),
+            mcp("b"),
+            output("c1")
+        ]))
+        .unwrap(),
+        "<user><image>\nHi<call>user_tool<tool>c1<call>search<tool>a<call>search<tool>b"
+    );
+    let img_output = serde_json::json!({
+        "type": "function_call_output", "call_id": "c1",
+        "output": [{"type": "input_image", "image_url": "https://a/i.png"}]
+    });
+    let refusal = render_one_call(serde_json::json!([
+        user_img,
+        call("c1"),
+        mcp("a"),
+        mcp("b"),
+        img_output
+    ]))
+    .unwrap_err()
+    .to_string();
+    assert!(refusal.contains("single tool-calls at once"), "{refusal}");
 }
 
 #[test]

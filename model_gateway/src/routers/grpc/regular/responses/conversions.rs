@@ -301,7 +301,9 @@ fn chat_request_over(
 }
 
 /// Defer `McpCall` results while an unanswered client call is open in the
-/// current assistant turn; flush them before tool outputs or later turns.
+/// current assistant turn; flush them behind the client's outputs. The gateway
+/// stores a turn's client calls first, so results then stand in call order, as
+/// a template that writes no call id needs.
 fn fold_items(
     messages: &mut Vec<ChatMessage>,
     input_indices: &mut Vec<Option<usize>>,
@@ -317,11 +319,12 @@ fn fold_items(
             .get(start_index + offset)
             .copied()
             .flatten();
-        if !keeps_pending_results(item) {
+        let answered = matches!(messages.last(), Some(ChatMessage::Tool { .. }));
+        if !keeps_pending_results(item, answered) {
             let flushed = !pending_results.is_empty();
             messages.append(&mut pending_results);
             input_indices.append(&mut pending_indices);
-            if flushed || !continues_assistant_turn(item) {
+            if flushed || answered || !continues_assistant_turn(item) {
                 client_call_open = false;
             }
         }
@@ -340,19 +343,24 @@ fn fold_items(
     Ok(())
 }
 
-fn keeps_pending_results(item: &ResponseInputOutputItem) -> bool {
-    matches!(
-        item,
+/// `answered`: an output of the turn stands behind its calls, so a further call is a later turn's.
+fn keeps_pending_results(item: &ResponseInputOutputItem, answered: bool) -> bool {
+    match item {
         ResponseInputOutputItem::AdditionalTools { .. }
-            | ResponseInputOutputItem::ToolSearchCall { .. }
-            | ResponseInputOutputItem::ToolSearchOutput { .. }
-            | ResponseInputOutputItem::WebSearchCall { .. }
-            | ResponseInputOutputItem::McpListTools { .. }
-            | ResponseInputOutputItem::McpApprovalRequest { .. }
-            | ResponseInputOutputItem::McpCall { .. }
-            | ResponseInputOutputItem::FunctionToolCall { output: None, .. }
-            | ResponseInputOutputItem::CustomToolCall { .. }
-    )
+        | ResponseInputOutputItem::ToolSearchCall { .. }
+        | ResponseInputOutputItem::ToolSearchOutput { .. }
+        | ResponseInputOutputItem::WebSearchCall { .. }
+        | ResponseInputOutputItem::McpListTools { .. }
+        | ResponseInputOutputItem::McpApprovalRequest { .. }
+        | ResponseInputOutputItem::CustomToolCallOutput { .. } => true,
+        ResponseInputOutputItem::FunctionCallOutput { call_id, .. } => {
+            call_id.as_deref().is_some_and(|id| !id.is_empty())
+        }
+        ResponseInputOutputItem::McpCall { .. }
+        | ResponseInputOutputItem::FunctionToolCall { output: None, .. }
+        | ResponseInputOutputItem::CustomToolCall { .. } => !answered,
+        _ => false,
+    }
 }
 
 fn continues_assistant_turn(item: &ResponseInputOutputItem) -> bool {
