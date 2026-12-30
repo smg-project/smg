@@ -3,7 +3,7 @@ use std::{
     future::{pending, Future},
     io,
     sync::{
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc,
     },
     task::Poll,
@@ -44,17 +44,17 @@ use crate::{
 const DEFAULT_BOOTSTRAP_PORT: u16 = 8998;
 const DEFAULT_WEIGHT_VERSION: &str = "default";
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum CutEnd {
     Status(u16),
-    EngineError,
+    EngineError(Arc<AtomicBool>),
 }
 
 impl CutEnd {
-    fn status(self) -> u16 {
+    fn status(&self) -> u16 {
         match self {
-            Self::Status(status) => status,
-            Self::EngineError => 500,
+            Self::Status(status) => *status,
+            Self::EngineError(_) => 500,
         }
     }
 }
@@ -473,7 +473,7 @@ struct RequestGuard {
     state: Arc<AppState>,
     abort_id: Option<String>,
     engine_abort: Option<String>,
-    abort_on_finish: bool,
+    engine_error_fired: Option<Arc<AtomicBool>>,
     admitted: bool,
 }
 
@@ -485,9 +485,15 @@ impl RequestGuard {
         }
     }
 
-    fn track_engine(&mut self, request_id: String, abort_on_finish: bool) {
+    fn track_engine(&mut self, request_id: String, engine_error_fired: Option<Arc<AtomicBool>>) {
         self.engine_abort = Some(request_id);
-        self.abort_on_finish = abort_on_finish;
+        self.engine_error_fired = engine_error_fired;
+    }
+
+    fn engine_error_fired(&self) -> bool {
+        self.engine_error_fired
+            .as_ref()
+            .is_some_and(|fired| fired.load(Ordering::Acquire))
     }
 
     async fn admit_canned(&mut self) {
@@ -512,9 +518,7 @@ impl RequestGuard {
 
     fn finish(mut self) {
         self.abort_id = None;
-        if !self.abort_on_finish {
-            self.engine_abort = None;
-        }
+        self.engine_abort = None;
     }
 
     fn finish_cut(mut self) {
@@ -543,7 +547,17 @@ impl RequestGuard {
                                 done.finish_cut();
                             }
                         }
-                        Poll::Ready(Some(Ok(_))) | Poll::Pending => {}
+                        Poll::Ready(Some(Ok(_))) => {
+                            if request
+                                .as_ref()
+                                .is_some_and(RequestGuard::engine_error_fired)
+                            {
+                                if let Some(done) = request.take() {
+                                    done.finish_cut();
+                                }
+                            }
+                        }
+                        Poll::Pending => {}
                     }
                     next
                 }))
@@ -594,7 +608,7 @@ async fn receive(
         state: Arc::clone(&state),
         abort_id: Some(rid.or(x_request_id).unwrap_or_default().to_string()),
         engine_abort: None,
-        abort_on_finish: false,
+        engine_error_fired: None,
         admitted: false,
     };
     let response = match incoming(&state, parsed) {
@@ -659,15 +673,17 @@ async fn submit_realistic(
     }
     // Streamed OpenAI routes report `finish=error` in band as vLLM's error frame;
     // the other HTTP paths answer or cut with 500.
+    let mut engine_error_fired = None;
     let cut = injected.and_then(|fault| {
+        let after = fault.after_tokens?;
         let end = if fault.finish_error {
-            CutEnd::EngineError
+            let fired = Arc::new(AtomicBool::new(false));
+            engine_error_fired = Some(Arc::clone(&fired));
+            CutEnd::EngineError(fired)
         } else {
             CutEnd::Status(fault.status)
         };
-        fault
-            .after_tokens
-            .map(|after| (after, end, engine.cut_counter()))
+        Some((after, end, engine.cut_counter()))
     });
     let prompt_tokens = u32::try_from(prompt_ids.len()).unwrap_or(u32::MAX);
     let max_new = extract_max_tokens(parsed).unwrap_or(request.state.cfg.output_tokens);
@@ -681,10 +697,7 @@ async fn submit_realistic(
         choice: 0,
         events: tx,
     });
-    request.track_engine(
-        request_id.clone(),
-        matches!(cut, Some((_, CutEnd::EngineError, _))),
-    );
+    request.track_engine(request_id.clone(), engine_error_fired);
     Ok(Submitted {
         request_id,
         rx,
@@ -1895,7 +1908,8 @@ fn realistic_frames(
                                         (St::Ended, request_id, model, token_frame),
                                     ));
                                 }
-                                CutEnd::EngineError => {
+                                CutEnd::EngineError(fired) => {
+                                    fired.store(true, Ordering::Release);
                                     return Some((
                                         Ok(Event::default().data(stream_error_frame().to_string())),
                                         (St::Closing, request_id, model, token_frame),
@@ -1978,7 +1992,7 @@ fn cut_after(cut: &Cut, seen: u32) -> Option<CutEnd> {
     let (after, end, cut_total) = cut.as_ref()?;
     (seen >= *after).then(|| {
         cut_total.fetch_add(1, Ordering::Relaxed);
-        *end
+        end.clone()
     })
 }
 
@@ -2769,17 +2783,32 @@ mod tests {
         engine.pause();
         engine.restart_publisher().await;
         assert_eq!(engine.in_flight(), 1);
-        let text = tokio::time::timeout(Duration::from_secs(5), text_of(response))
+        let mut stream = response.into_body().into_data_stream();
+        let error_bytes = tokio::time::timeout(Duration::from_secs(5), stream.next())
             .await
-            .expect("timed out draining error frame and [DONE]");
-        let chunks = sse_chunks(&text);
-        assert_eq!(chunks.len(), 1, "error frame before [DONE]: {text}");
-        assert_eq!(chunks[0]["error"]["type"], "InternalServerError");
-        assert_eq!(chunks[0]["error"]["code"], 500);
+            .expect("timed out waiting for error frame")
+            .expect("error frame")
+            .expect("clean error bytes");
+        // Assert release while the body is still open (before [DONE] / EOF is polled).
         engine.restart_publisher().await;
         assert_eq!(engine.in_flight(), 0);
         assert_eq!(state.concurrency.in_flight(), 0);
         assert_eq!(engine.fault_status().cut_total, 1);
+        assert_eq!(state.ops.status()["aborts"]["count"], 0);
+
+        let mut raw = error_bytes.to_vec();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(chunk) = stream.next().await {
+                raw.extend_from_slice(&chunk.expect("clean trailing frame"));
+            }
+        })
+        .await
+        .expect("timed out draining [DONE]");
+        let text = String::from_utf8(raw).expect("utf-8");
+        let chunks = sse_chunks(&text);
+        assert_eq!(chunks.len(), 1, "error frame before [DONE]: {text}");
+        assert_eq!(chunks[0]["error"]["type"], "InternalServerError");
+        assert_eq!(chunks[0]["error"]["code"], 500);
         assert_eq!(state.ops.status()["aborts"]["count"], 0);
     }
 
@@ -3154,7 +3183,11 @@ mod tests {
         assert!(frames.len() == 4 && frames[..3].iter().all(Result::is_ok));
         assert!(matches!(&frames[3], Err(e) if e.to_string() == "injected 502"));
         assert_eq!(cuts.load(Ordering::Relaxed), 2);
-        let engine_err = Some((1, CutEnd::EngineError, Arc::clone(&cuts)));
+        let engine_err = Some((
+            1,
+            CutEnd::EngineError(Arc::new(AtomicBool::new(false))),
+            Arc::clone(&cuts),
+        ));
         let err_frames: Vec<_> = messages_realistic_frames(
             gen_events(&[1, 2, 3], Some("length")),
             "m".into(),
@@ -3731,7 +3764,11 @@ mod tests {
         assert!(fs.len() == 2 && fs[0].is_ok());
         assert!(matches!(&fs[1], Err(e) if e.to_string() == "injected 502"));
         assert_eq!(cuts.load(Ordering::Relaxed), 1);
-        let engine_err = Some((1, CutEnd::EngineError, Arc::clone(&cuts)));
+        let engine_err = Some((
+            1,
+            CutEnd::EngineError(Arc::new(AtomicBool::new(false))),
+            Arc::clone(&cuts),
+        ));
         let fs: Vec<_> = run(&[1, 2], Some("length"), engine_err).collect().await;
         assert!(fs.len() == 2 && fs[0].is_ok());
         assert!(matches!(&fs[1], Err(e) if e.to_string() == "injected 500"));
@@ -4752,7 +4789,7 @@ mod tests {
                     state: Arc::clone(&state),
                     abort_id: None,
                     engine_abort: None,
-                    abort_on_finish: false,
+                    engine_error_fired: None,
                     admitted: false,
                 };
                 completion_response(route, state, input, &mut guard, Instant::now()).await
@@ -4793,7 +4830,7 @@ mod tests {
             state: Arc::clone(&state),
             abort_id: None,
             engine_abort: None,
-            abort_on_finish: false,
+            engine_error_fired: None,
             admitted: false,
         };
         let msg = super::handle_messages(Arc::clone(&state), msg_in, &mut guard).await;
