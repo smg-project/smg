@@ -142,6 +142,7 @@ fn stalled_digest_caches_multi_rank_index_skips_exact_only_and_expires() {
                 .stalled_digest_excluding(
                     key,
                     &place_engines,
+                    held.places,
                     held.stalled,
                     excl_places,
                     excl_engines,

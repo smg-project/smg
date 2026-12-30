@@ -47,8 +47,8 @@ use super::{
     framework::{Engine, Scratch},
     view::{
         contains_sorted_u32, Candidate, Constraints, DecodeKv, Engines, FixedFacts, Health,
-        LoadRow, MaskDigest, OverloadRegime, Phase, PoolFacts, Role, WireModes, WorkerId,
-        LOAD_REPORT_CLOCK_HISTORY_MS,
+        KeyedDigest, LoadRow, MaskDigest, OverloadRegime, Phase, PoolFacts, Role, WireModes,
+        WorkerId, LOAD_REPORT_CLOCK_HISTORY_MS,
     },
 };
 use crate::{
@@ -852,11 +852,10 @@ pub struct PoolRecords {
     places: Places,
     carrying: Box<[Cut]>,
     engine_rows: Box<[u32]>,
-    #[cfg(feature = "controller")]
     engine_places: Box<[u32]>,
     engine_ends: Box<[u32]>,
+    engine_digests: Box<[MaskDigest]>,
     place_engines: Box<[u32]>,
-    engines_key: u64,
     number: u32,
     generation: u64,
     signals: Arc<[SignalColumn]>,
@@ -956,7 +955,6 @@ impl PoolRecords {
         let ids: Box<[WorkerId]> = fixed.iter().map(|row| row.id).collect();
         let places = Places::of(&ids);
         let (engine_rows, engine_ends) = engines_of(workers, &mut fixed);
-        #[cfg(feature = "controller")]
         let engine_places: Box<[u32]> = if engine_rows.is_empty() {
             Box::default()
         } else {
@@ -971,25 +969,28 @@ impl PoolRecords {
             }
             by_pos
         };
+        let engine_digests: Box<[MaskDigest]> = if engine_rows.is_empty() {
+            Box::default()
+        } else {
+            let mut digests = Vec::with_capacity(engine_ends.len());
+            let mut start = 0usize;
+            for &end in &engine_ends {
+                let end = end as usize;
+                let mut digest = MaskDigest::EMPTY;
+                if let Some(slice) = engine_places.get(start..end) {
+                    for &place in slice {
+                        digest.add(place);
+                    }
+                }
+                digests.push(digest);
+                start = end;
+            }
+            digests.into()
+        };
         let place_engines: Box<[u32]> = if engine_rows.is_empty() {
             Box::default()
         } else {
             fixed.iter().map(|row| row.engine).collect()
-        };
-        let engines_key = {
-            use std::hash::Hasher;
-
-            let mut hasher = rustc_hash::FxHasher::default();
-            hasher.write_u64(0x656e_6769_6e65_736b);
-            hasher.write_usize(fixed.len());
-            hasher.write_usize(engine_ends.len());
-            for row in &fixed {
-                hasher.write_u32(row.position);
-                hasher.write_u32(row.engine);
-                hasher.write_u64(row.id.0);
-                hasher.write_u16(row.dp_rank);
-            }
-            hasher.finish()
         };
         let masks = spec.engine().label_masks();
         let carrying = if masks.is_empty() {
@@ -1021,7 +1022,7 @@ impl PoolRecords {
         });
         Self {
             states: states.unwrap_or_default(),
-            whole_key: RoundRobin::whole_key(&fixed),
+            whole_key: RoundRobin::snapshot_whole_key(&fixed),
             regular: fixed.iter().all(|row| row.role == Role::Single),
             fixed,
             ids,
@@ -1031,11 +1032,10 @@ impl PoolRecords {
             places,
             carrying,
             engine_rows,
-            #[cfg(feature = "controller")]
             engine_places,
             engine_ends,
+            engine_digests,
             place_engines,
-            engines_key,
             number: number as u32,
             generation: spec.generation(),
             signals: if spec.needs().signal_cells {
@@ -1259,10 +1259,112 @@ impl PoolRecords {
         self.serial
     }
 
-    /// Published engine-layout identity of this list snapshot for O(k) hard-retry keying.
+    /// Ascending positions belonging to `engine` in a multi-rank pool, or empty on single-rank.
     #[inline]
-    pub(crate) fn engines_key(&self) -> u64 {
-        self.engines_key
+    pub(crate) fn engine_places_of(&self, engine: u32) -> &[u32] {
+        let idx = engine as usize;
+        let start = idx
+            .checked_sub(1)
+            .and_then(|before| self.engine_ends.get(before).copied())
+            .unwrap_or(0) as usize;
+        let Some(&end) = self.engine_ends.get(idx) else {
+            return &[];
+        };
+        self.engine_places.get(start..end as usize).unwrap_or(&[])
+    }
+
+    /// Precomputes the canonical slot-domain digest of hard exclusions over `projected` (or whole
+    /// pool when `None`), omitting any excluded engine or place with no row in the projection.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn excluded_digest(
+        &self,
+        projected: Option<&[u32]>,
+        excluded_places: &[u32],
+        excluded_engines: &[u32],
+    ) -> KeyedDigest {
+        let len = self.fixed.len();
+        let projected = projected.map(|p| &p[..p.partition_point(|&q| (q as usize) < len)]);
+        if excluded_places.is_empty() && excluded_engines.is_empty() {
+            return KeyedDigest::of(projected, MaskDigest::EMPTY);
+        }
+        let single_rank = self.engine_places.is_empty();
+        let mut digest = MaskDigest::EMPTY;
+        match projected {
+            Some(places) => {
+                let mut prev_e = None;
+                for &engine in excluded_engines {
+                    if prev_e == Some(engine) {
+                        continue;
+                    }
+                    prev_e = Some(engine);
+                    if single_rank {
+                        if let Ok(slot) = places.binary_search(&engine) {
+                            digest.add(slot as u32);
+                        }
+                    } else {
+                        for &row in self.engine_places_of(engine) {
+                            if let Ok(slot) = places.binary_search(&row) {
+                                digest.add(slot as u32);
+                            }
+                        }
+                    }
+                }
+                let mut prev_p = None;
+                for &place in excluded_places {
+                    if prev_p == Some(place) {
+                        continue;
+                    }
+                    prev_p = Some(place);
+                    let Ok(slot) = places.binary_search(&place) else {
+                        continue;
+                    };
+                    let engine = self
+                        .place_engines
+                        .get(place as usize)
+                        .copied()
+                        .unwrap_or(place);
+                    if excluded_engines.is_empty() || !contains_sorted_u32(excluded_engines, engine)
+                    {
+                        digest.add(slot as u32);
+                    }
+                }
+                KeyedDigest::for_places(places, digest)
+            }
+            None => {
+                let mut prev_e = None;
+                for &engine in excluded_engines {
+                    if prev_e == Some(engine) {
+                        continue;
+                    }
+                    prev_e = Some(engine);
+                    if single_rank {
+                        if (engine as usize) < len {
+                            digest.add(engine);
+                        }
+                    } else if let Some(&part) = self.engine_digests.get(engine as usize) {
+                        digest.add_digest(part);
+                    }
+                }
+                let mut prev_p = None;
+                for &place in excluded_places {
+                    if prev_p == Some(place) || (place as usize) >= len {
+                        continue;
+                    }
+                    prev_p = Some(place);
+                    let engine = self
+                        .place_engines
+                        .get(place as usize)
+                        .copied()
+                        .unwrap_or(place);
+                    if excluded_engines.is_empty() || !contains_sorted_u32(excluded_engines, engine)
+                    {
+                        digest.add(place);
+                    }
+                }
+                KeyedDigest::whole(digest)
+            }
+        }
     }
 
     /// Precomputes a snapshot-bound [`StalledMask`] for `stalled` positions in this list so
@@ -1557,7 +1659,6 @@ impl PoolRecords {
             places: self.places.by_id(),
             whole_key: Some(self.whole_key),
             places_key: None,
-            engines_key: None,
         }
     }
 
@@ -1574,7 +1675,6 @@ impl PoolRecords {
         });
         PoolFacts {
             places_key,
-            engines_key: Some(self.engines_key),
             ..self.facts(live, reported)
         }
     }

@@ -602,6 +602,7 @@ fn decide_under_stalled_mask_stays_o1_as_vetoed_fleet_grows() {
         demands::Demands,
         framework::{DRAWN_FALLBACK_SCANS, HARD_CANDIDATE_READS},
         records::{StalledMask, RECORDS_WRITTEN},
+        PlaceRequest,
     };
 
     struct MaskedAsks<'a> {
@@ -689,4 +690,208 @@ fn decide_under_stalled_mask_stays_o1_as_vetoed_fleet_grows() {
         masked_reads[1] <= masked_reads[0] && masked_reads[2] <= masked_reads[0],
         "candidate reads must not grow from size=16 to size=256: {masked_reads:?}"
     );
+
+    // Precomputed StalledMask must share the exact same retry cursor as an uncached stalled slice.
+    {
+        let engine = preset("round_robin");
+        let list = pool(16);
+        let mut fact = FixedFacts::default();
+        fact.demands.support.native_realtime = true;
+        let members =
+            PublishedList::stating(Arc::clone(&list), vec![fact; list.len()].into_boxed_slice());
+        // Row 0 tried; rows 1..12 and 14..16 stalled so only rows 12 and 13 remain eligible.
+        let stalled: Vec<u32> = (1..12).chain(14..16).collect();
+        let mask = engine
+            .stalled_mask(members.lent(), &stalled)
+            .expect("mask builds");
+        let tried = [worker_id(list[0].as_ref())];
+        let pick_pos = |use_mask: bool| {
+            let mut req = request();
+            req.facts.attempt = 1;
+            req.facts.tried = &tried;
+            req.constraints.stalled = if use_mask { mask.stalled() } else { &stalled };
+            req.constraints.demands = Demands {
+                native_realtime: true,
+                ..Demands::default()
+            };
+            let decided = if use_mask {
+                let asks = MaskedAsks {
+                    request: req,
+                    members: &members,
+                    mask: &mask,
+                };
+                engine.decide_under(GatewayId::LOCAL, &asks, Instant::now())
+            } else {
+                let asks = Asks::of(req, Some(&members));
+                engine.decide_under(GatewayId::LOCAL, &asks, Instant::now())
+            }
+            .expect("decides");
+            decided
+                .whole()
+                .expect("whole")
+                .0
+                .decision
+                .pick()
+                .expect("pick")
+                .targets
+                .first()
+                .expect("target")
+                .position
+        };
+        let first = pick_pos(false);
+        let second = pick_pos(true);
+        assert!(
+            (first == 12 && second == 13) || (first == 13 && second == 12),
+            "uncached and StalledMask retries must share one cursor and alternate: got ({first}, {second})"
+        );
+        // Empty-after-exclusion stalled mask must also match an empty stalled slice.
+        let tried_only = engine
+            .stalled_mask(members.lent(), &[0])
+            .expect("single-row mask");
+        let pick_empty_equiv = |stalled_slice: &[u32], use_mask: bool| {
+            let mut req = request();
+            req.facts.attempt = 1;
+            req.facts.tried = &tried;
+            req.constraints.stalled = stalled_slice;
+            req.constraints.demands = Demands {
+                native_realtime: true,
+                ..Demands::default()
+            };
+            let decided = if use_mask {
+                let asks = MaskedAsks {
+                    request: req,
+                    members: &members,
+                    mask: &tried_only,
+                };
+                engine.decide_under(GatewayId::LOCAL, &asks, Instant::now())
+            } else {
+                let asks = Asks::of(req, Some(&members));
+                engine.decide_under(GatewayId::LOCAL, &asks, Instant::now())
+            }
+            .expect("decides");
+            decided
+                .whole()
+                .expect("whole")
+                .0
+                .decision
+                .pick()
+                .expect("pick")
+                .targets
+                .first()
+                .expect("target")
+                .position
+        };
+        let a = pick_empty_equiv(&[], false);
+        let b = pick_empty_equiv(tried_only.stalled(), true);
+        assert_ne!(
+            a, b,
+            "all-excluded StalledMask must share cursor with empty stalled slice"
+        );
+    }
+
+    // Cached vetoes outside a demand-narrowed projection must not split the retry rotation.
+    {
+        let engine = preset("round_robin");
+        let list = pool(16);
+        let mut facts = vec![FixedFacts::default(); 16];
+        for (i, fact) in facts.iter_mut().enumerate() {
+            fact.demands.support.native_realtime = true;
+            fact.vision = i < 4;
+        }
+        let members = PublishedList::stating(Arc::clone(&list), facts.into_boxed_slice());
+        let mask_in = engine.stalled_mask(members.lent(), &[2]).expect("mask_in");
+        let mask_extra = engine
+            .stalled_mask(members.lent(), &[2, 4])
+            .expect("mask_extra");
+        let tried = [worker_id(list[0].as_ref())];
+        let pick_with = |mask: &StalledMask| {
+            let mut req = request();
+            req.facts.attempt = 1;
+            req.facts.tried = &tried;
+            req.constraints.stalled = mask.stalled();
+            req.constraints.demands = Demands {
+                native_realtime: true,
+                vision: true,
+                ..Demands::default()
+            };
+            let asks = MaskedAsks {
+                request: req,
+                members: &members,
+                mask,
+            };
+            engine
+                .decide_under(GatewayId::LOCAL, &asks, Instant::now())
+                .expect("decides")
+                .whole()
+                .expect("whole")
+                .0
+                .decision
+                .pick()
+                .expect("pick")
+                .targets
+                .first()
+                .expect("target")
+                .position
+        };
+        let p1 = pick_with(&mask_in);
+        let p2 = pick_with(&mask_extra);
+        assert!(
+            (p1 == 1 && p2 == 3) || (p1 == 3 && p2 == 1),
+            "off-projection veto in StalledMask must not split cursor: got ({p1}, {p2})"
+        );
+    }
+
+    // Excluded engine with no projected ranks must not alter the projected retry cursor.
+    {
+        let engine = preset("round_robin");
+        let list = pool(16);
+        let mut facts = vec![FixedFacts::default(); 16];
+        for (i, fact) in facts.iter_mut().enumerate() {
+            fact.demands.support.native_realtime = true;
+            fact.vision = i < 4;
+        }
+        let members = PublishedList::stating(Arc::clone(&list), facts.into_boxed_slice());
+        let tried = [worker_id(list[0].as_ref())];
+        let off_engine = [worker_id(list[4].as_ref())];
+        let pick_projected = |tried_engines: &[WorkerId]| {
+            let own = engine.loaded();
+            let pool_members = own.members_of(members.lent());
+            let mut place_req = PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()));
+            place_req.tried = &tried;
+            place_req.tried_engines = tried_engines;
+            place_req.demands = Demands {
+                native_realtime: true,
+                vision: true,
+                ..Demands::default()
+            };
+            let made = Made::new(&engine, &place_req, &[]);
+            let mut req = made.make(&own.document.spec);
+            req.facts.attempt = 1;
+            let decision = decide_lent(
+                own,
+                &mut req,
+                pool_members,
+                &made,
+                Some(&made),
+                None,
+                Instant::now(),
+                WithoutShadow,
+                None,
+            );
+            decision
+                .pick()
+                .expect("pick")
+                .targets
+                .first()
+                .expect("target")
+                .position
+        };
+        let r1 = pick_projected(&[]);
+        let r2 = pick_projected(&off_engine);
+        assert_ne!(
+            r1, r2,
+            "adding an off-projection excluded engine must advance the same cursor instead of repeating {r1}"
+        );
+        assert!(r1 < 4 && r2 < 4 && r1 != 0 && r2 != 0);
+    }
 }

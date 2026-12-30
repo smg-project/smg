@@ -33,7 +33,7 @@ use crate::{
         },
         decision_engine::DecisionRefused,
         explain::shadow::Shadowed,
-        framework::{EncodeItems, EncodePlaced, NumberHolds},
+        framework::{EncodeItems, EncodePlaced, HardRetryNeeds, NumberHolds},
         in_process::{
             self,
             named_worker::{self, Reached, ReachedPair},
@@ -41,12 +41,12 @@ use crate::{
         },
         records::PoolRecords,
         view::{
-            contains_sorted_u32, HardExclusions, Identity, KeyedPlaces, MaskDigest, Phase,
-            RequestFacts, Role, Session, WorkerId,
+            contains_sorted_u32, HardExclusions, Identity, KeyedDigest, KeyedPlaces, MaskDigest,
+            Phase, RequestFacts, Role, Session, WorkerId,
         },
         EncodeLists, LentList, PairLists,
     },
-    policies::consistent_hashing::LentRing,
+    policies::{consistent_hashing::LentRing, round_robin::RoundRobin},
     stages::lifecycle::Lifecycle,
     store::{
         memory::HeldPair,
@@ -390,13 +390,14 @@ fn decide_at(
             let named_honored = frame
                 .named_worker()
                 .filter(|_| held_alone(spec, frame, &read, phase));
-            let (projected, stalled_digest) =
-                taken_of_digest(places, joins, leaving, list, asking, vetoes, || {
-                    if !has_native_exclusions {
-                        return None;
+            let mut cached_retry_needs = None;
+            let mut resolve_retry_needs = || {
+                *cached_retry_needs.get_or_insert_with(|| {
+                    if !has_native_exclusions || named_honored.is_some() {
+                        return HardRetryNeeds::default();
                     }
                     let initial_estimated = already_estimated;
-                    let needs_digest = spec.engine().needs_hard_retry_digest_for(
+                    spec.engine().hard_retry_needs_for(
                         model,
                         phase,
                         || {
@@ -407,23 +408,17 @@ fn decide_at(
                             facts
                         },
                         |_| {
-                            if named_honored.is_some() {
-                                already_estimated.unwrap_or(0)
-                            } else {
-                                let asker = taken.asker();
-                                *already_estimated.get_or_insert_with(|| {
-                                    estimate_held(
-                                        front,
-                                        members,
-                                        (frame, &read, depth),
-                                        &asker,
-                                        now,
-                                    )
-                                })
-                            }
+                            let asker = taken.asker();
+                            *already_estimated.get_or_insert_with(|| {
+                                estimate_held(front, members, (frame, &read, depth), &asker, now)
+                            })
                         },
-                    );
-                    if !needs_digest {
+                    )
+                })
+            };
+            let (projected, stalled_digest) =
+                taken_of_digest(places, joins, leaving, list, asking, vetoes, || {
+                    if !resolve_retry_needs().stalled_digest {
                         return None;
                     }
                     let place_engines = records.place_engines();
@@ -443,13 +438,13 @@ fn decide_at(
                     let maker = maker.held_to(held.places, held.stalled, held.held);
                     let excluded = has_native_exclusions
                         .then(|| {
+                            let retry_needs = resolve_retry_needs();
                             resolve_native_exclusions(
                                 records,
                                 joins,
-                                asking,
-                                held.places.filter(|_| {
-                                    named_honored.is_none() && spec.engine().turns_a_set()
-                                }),
+                                held.places,
+                                held.places_key,
+                                retry_needs,
                                 now,
                                 held.stalled,
                                 stalled_digest,
@@ -853,14 +848,15 @@ fn taken_of_digest<'a, 'b>(
 #[cold]
 #[expect(
     clippy::too_many_arguments,
-    reason = "resolves compact tried place/engine ids and cached projection/veto keys against the pool records"
+    reason = "resolves compact tried place/engine ids and published projection/veto keys against the pool records"
 )]
 #[inline(never)]
 fn resolve_native_exclusions<'a>(
     records: &PoolRecords,
     joins: &mut Joins,
-    asking: Asking,
     held_places: Option<&[u32]>,
+    held_places_key: Option<u64>,
+    retry_needs: HardRetryNeeds,
     now: Instant,
     stalled: &[u32],
     stalled_digest: Option<StalledDigest>,
@@ -882,41 +878,68 @@ fn resolve_native_exclusions<'a>(
     if places.is_empty() && engines.is_empty() && tried.is_empty() && tried_engines.is_empty() {
         return None;
     }
-    let places_key = held_places.map(|slice| {
-        let key = records
-            .hard_places_key(slice)
-            .unwrap_or_else(|| joins.places_key(records, asking, slice));
-        KeyedPlaces::new(slice, key)
+    let places_key = retry_needs.turn_key.then_some(()).and_then(|()| {
+        let slice = held_places?;
+        let key = records.hard_places_key(slice).or(held_places_key)?;
+        #[cfg(debug_assertions)]
+        debug_assert_eq!(
+            key,
+            RoundRobin::set_key_unchecked(records.fixed(), slice),
+            "published projection key must match RoundRobin::set_key"
+        );
+        Some(KeyedPlaces::new(slice, key))
     });
+    let excluded_digest = retry_needs
+        .turn_key
+        .then(|| records.excluded_digest(held_places, places, engines));
     let stalled_digest = stalled_digest.map(|tracked| {
         if stalled.is_empty() {
-            return MaskDigest::EMPTY;
+            return KeyedDigest::of(held_places, MaskDigest::EMPTY);
         }
         let place_engines = records.place_engines();
         let digest = match tracked {
             StalledDigest::Cached(key) => joins
-                .stalled_digest_excluding(key, place_engines, stalled, places, engines, now)
+                .stalled_digest_excluding(
+                    key,
+                    place_engines,
+                    held_places,
+                    stalled,
+                    places,
+                    engines,
+                    now,
+                )
                 .unwrap_or_else(|| {
-                    MaskDigest::from_admitted(
-                        records.fixed(),
-                        stalled,
-                        HardExclusions {
-                            places,
-                            engines,
-                            places_key: None,
-                            stalled_digest: None,
-                            written_stalled: false,
-                        },
-                    )
+                    let hard = HardExclusions {
+                        places,
+                        engines,
+                        places_key: None,
+                        excluded_digest: None,
+                        stalled_digest: None,
+                        written_stalled: false,
+                    };
+                    match held_places {
+                        Some(slice) => {
+                            MaskDigest::from_admitted_places(records.fixed(), slice, stalled, hard)
+                        }
+                        None => MaskDigest::from_admitted(records.fixed(), stalled, hard),
+                    }
                 }),
             StalledDigest::Inline(mut digest) => {
                 let single_rank = place_engines.is_empty();
+                let slot_of = |pos: u32| -> Option<u32> {
+                    match held_places {
+                        Some(slice) => slice.binary_search(&pos).ok().map(|s| s as u32),
+                        None => Some(pos),
+                    }
+                };
                 for &engine in engines.iter() {
                     if single_rank {
                         if (engine as usize) < records.len()
                             && stalled.binary_search(&engine).is_ok()
                         {
-                            digest.sub(engine);
+                            if let Some(slot) = slot_of(engine) {
+                                digest.sub(slot);
+                            }
                         }
                     } else if let Some(&contrib) = stalled_by_engine.get(&engine) {
                         digest.sub_digest(contrib);
@@ -934,7 +957,9 @@ fn resolve_native_exclusions<'a>(
                                 .is_some_and(|engine| contains_sorted_u32(engines, *engine))
                         };
                         if !by_engine && stalled.binary_search(&place).is_ok() {
-                            digest.sub(place);
+                            if let Some(slot) = slot_of(place) {
+                                digest.sub(slot);
+                            }
                         }
                     }
                 }
@@ -942,27 +967,36 @@ fn resolve_native_exclusions<'a>(
             }
         };
         #[cfg(debug_assertions)]
-        debug_assert_eq!(
-            digest,
-            MaskDigest::from_admitted_unchecked(
-                records.fixed(),
-                stalled,
-                HardExclusions {
-                    places,
-                    engines,
-                    places_key: None,
-                    stalled_digest: None,
-                    written_stalled: false,
-                },
-            ),
-            "adjusted stalled digest must match admitted stalled slice"
-        );
-        digest
+        {
+            let hard = HardExclusions {
+                places,
+                engines,
+                places_key: None,
+                excluded_digest: None,
+                stalled_digest: None,
+                written_stalled: false,
+            };
+            let expected = match held_places {
+                Some(slice) => MaskDigest::from_admitted_places_unchecked(
+                    records.fixed(),
+                    slice,
+                    stalled,
+                    hard,
+                ),
+                None => MaskDigest::from_admitted_unchecked(records.fixed(), stalled, hard),
+            };
+            debug_assert_eq!(
+                digest, expected,
+                "adjusted stalled digest must match admitted stalled slice"
+            );
+        }
+        KeyedDigest::of(held_places, digest)
     });
     Some(HardExclusions {
         places,
         engines,
         places_key,
+        excluded_digest,
         stalled_digest,
         written_stalled: false,
     })
@@ -1065,7 +1099,14 @@ fn decide_named(
         held.places
     };
     let reached = if records.stands() {
-        named_worker::reached_standing(records, counted, Some(number), held.stalled, hard_excluded)
+        named_worker::reached_standing_with_hint(
+            records,
+            counted,
+            Some(number),
+            held.stalled,
+            hard_excluded,
+            !narrowed,
+        )
     } else {
         let hard = hard_excluded.copied().unwrap_or_default();
         let has_hard = hard_excluded.is_some();
@@ -1229,6 +1270,7 @@ fn decide_sides(
                 } else {
                     Taken::Held(Held {
                         places: None,
+                        places_key: None,
                         stalled: &[],
                         held: &[],
                     })

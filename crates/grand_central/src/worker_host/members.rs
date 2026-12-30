@@ -20,6 +20,8 @@ use smg_worker::{
 
 #[cfg(feature = "in-process")]
 use super::reach::{ListReach, Reach};
+#[cfg(feature = "controller")]
+use crate::engine::records::{stated_rank, worker_id};
 #[cfg(feature = "in-process")]
 use crate::engine::{FixedFacts, LentList, ListCell, Role};
 
@@ -320,6 +322,29 @@ fn staged_for(members: &[Arc<dyn Worker>]) -> Option<Box<[Option<Stated>]>> {
 }
 
 #[cfg(feature = "controller")]
+fn rotation_name(worker: &dyn Worker, facts: FixedFacts) -> u64 {
+    let id = facts.id_or(worker_id(worker));
+    let rank = stated_rank(&worker.metadata().spec);
+    id.0 ^ (u64::from(rank) << 48)
+}
+
+#[cfg(feature = "controller")]
+fn reach_with_names(
+    reach: [Vec<Reach>; 4],
+    names: [Vec<u64>; 4],
+    eager: bool,
+) -> Arc<[ListReach; 4]> {
+    let mut r_iter = reach.into_iter();
+    let mut n_iter = names.into_iter();
+    let arr = std::array::from_fn(|_| {
+        let r = r_iter.next().unwrap_or_default();
+        let n = n_iter.next().unwrap_or_default().into_boxed_slice();
+        ListReach::with_names(r, n, eager)
+    });
+    Arc::new(arr)
+}
+
+#[cfg(feature = "controller")]
 fn staged_reach(members: &[Arc<dyn Worker>]) -> Option<Arc<[ListReach; 4]>> {
     if members.is_empty() {
         return None;
@@ -328,12 +353,15 @@ fn staged_reach(members: &[Arc<dyn Worker>]) -> Option<Arc<[ListReach; 4]>> {
         let borrow = slot.borrow();
         let staged = borrow.as_ref()?;
         let mut reach: [Vec<Reach>; 4] = Default::default();
+        let mut names: [Vec<u64>; 4] = Default::default();
         for member in members {
             if let Some(stated) = staged.lookup(member) {
-                reach[place(Role::from(*member.worker_type()))].push(stated.reach);
+                let at = place(Role::from(*member.worker_type()));
+                reach[at].push(stated.reach);
+                names[at].push(rotation_name(member.as_ref(), stated.facts));
             }
         }
-        Some(Arc::new(reach.map(ListReach::new)))
+        Some(reach_with_names(reach, names, true))
     })
 }
 
@@ -363,11 +391,30 @@ struct CutParts {
     workers: [Vec<Arc<dyn Worker>>; 4],
     facts: [Vec<FixedFacts>; 4],
     reach: [Vec<Reach>; 4],
+    #[cfg(feature = "controller")]
+    names: [Vec<u64>; 4],
     decode_members: DecodeMembers,
 }
 
 #[cfg(feature = "in-process")]
 impl CutParts {
+    #[cfg(feature = "controller")]
+    fn into_cut(
+        self,
+        reach_of: impl FnOnce([Vec<Reach>; 4], [Vec<u64>; 4]) -> Arc<[ListReach; 4]>,
+    ) -> Arc<Cut> {
+        Arc::new(Cut {
+            workers: self.workers.map(Into::into),
+            facts: self.facts.map(Into::into),
+            reach: reach_of(self.reach, self.names),
+            decode_members: self.decode_members,
+            ring: OnceLock::new(),
+            pairs: pairs::PairSets::default(),
+            encode: OnceLock::new(),
+        })
+    }
+
+    #[cfg(not(feature = "controller"))]
     fn into_cut(self, reach_of: impl FnOnce([Vec<Reach>; 4]) -> Arc<[ListReach; 4]>) -> Arc<Cut> {
         Arc::new(Cut {
             workers: self.workers.map(Into::into),
@@ -402,8 +449,15 @@ pub(super) enum StagedCut {
 }
 
 #[cfg(feature = "controller")]
-fn reach_matches_staged(staged: &[ListReach; 4], reach: &[Vec<Reach>; 4]) -> bool {
-    (0..4).all(|at| staged[at].workers() == reach[at].as_slice())
+fn reach_matches_staged(
+    staged: &[ListReach; 4],
+    reach: &[Vec<Reach>; 4],
+    names: &[Vec<u64>; 4],
+) -> bool {
+    (0..4).all(|at| {
+        staged[at].workers() == reach[at].as_slice()
+            && staged[at].names() == Some(names[at].as_slice())
+    })
 }
 
 #[cfg(feature = "in-process")]
@@ -466,12 +520,12 @@ impl Members {
         not(test),
         expect(clippy::unused_self, reason = "test miss counter checks members")
     )]
-    fn lazy_reach(&self, reach: [Vec<Reach>; 4]) -> Arc<[ListReach; 4]> {
+    fn lazy_reach(&self, reach: [Vec<Reach>; 4], names: [Vec<u64>; 4]) -> Arc<[ListReach; 4]> {
         #[cfg(test)]
         if !self.members.is_empty() {
             STAGED_REACH_MISSES.with(|n| n.set(n.get() + 1));
         }
-        Arc::new(reach.map(ListReach::lazy))
+        reach_with_names(reach, names, false)
     }
 
     #[inline]
@@ -494,17 +548,16 @@ impl Members {
         #[cfg(feature = "controller")]
         let _init = self.cut_init.lock();
         self.by_role.get_or_init(|| {
-            let cut = self.cut_parts(&state(&self.members)).into_cut(|reach| {
-                #[cfg(feature = "controller")]
-                {
-                    self.staged_reach
-                        .as_ref()
-                        .filter(|pre| reach_matches_staged(pre, &reach))
-                        .map_or_else(|| self.lazy_reach(reach), Arc::clone)
-                }
-                #[cfg(not(feature = "controller"))]
-                Arc::new(reach.map(ListReach::new))
+            let parts = self.cut_parts(&state(&self.members));
+            #[cfg(feature = "controller")]
+            let cut = parts.into_cut(|reach, names| {
+                self.staged_reach
+                    .as_ref()
+                    .filter(|pre| reach_matches_staged(pre, &reach, &names))
+                    .map_or_else(|| self.lazy_reach(reach, names), Arc::clone)
             });
+            #[cfg(not(feature = "controller"))]
+            let cut = parts.into_cut(|reach| Arc::new(reach.map(ListReach::new)));
             self.with_cells(cut)
         })
     }
@@ -562,7 +615,7 @@ impl Members {
                 }));
             }
             let parts = self.cut_parts(&stated);
-            if !reach_matches_staged(staged, &parts.reach) {
+            if !reach_matches_staged(staged, &parts.reach, &parts.names) {
                 return StagedCut::Miss(Some(PendingCut {
                     source: PendingSource::Parts(Box::new(parts)),
                     missed,
@@ -573,7 +626,7 @@ impl Members {
             let mut built = false;
             let by_role = self.by_role.get_or_init(|| {
                 built = true;
-                self.with_cells(parts.into_cut(|_| Arc::clone(staged)))
+                self.with_cells(parts.into_cut(|_, _| Arc::clone(staged)))
             });
             (built, missed, by_role)
         };
@@ -610,7 +663,7 @@ impl Members {
                     PendingSource::Stated(stated) => self.cut_parts(&stated),
                     PendingSource::Parts(parts) => *parts,
                 };
-                self.with_cells(parts.into_cut(|reach| self.lazy_reach(reach)))
+                self.with_cells(parts.into_cut(|reach, names| self.lazy_reach(reach, names)))
             });
         }
         if built {
@@ -647,9 +700,11 @@ impl Members {
 
     fn init_staged(&self, model: Option<&str>) {
         if let Some(stated) = staged_for(&self.members) {
-            let cut = self
-                .cut_parts(&stated)
-                .into_cut(|reach| Arc::new(reach.map(ListReach::new)));
+            let parts = self.cut_parts(&stated);
+            #[cfg(feature = "controller")]
+            let cut = parts.into_cut(|reach, names| reach_with_names(reach, names, true));
+            #[cfg(not(feature = "controller"))]
+            let cut = parts.into_cut(|reach| Arc::new(reach.map(ListReach::new)));
             let by_role = self.with_cells(cut);
             #[cfg(not(feature = "controller"))]
             let _ = model;
@@ -726,6 +781,8 @@ impl Members {
         let mut workers: [Vec<Arc<dyn Worker>>; 4] = Default::default();
         let mut facts_out: [Vec<FixedFacts>; 4] = Default::default();
         let mut reach: [Vec<Reach>; 4] = Default::default();
+        #[cfg(feature = "controller")]
+        let mut names: [Vec<u64>; 4] = Default::default();
         let mut decode_members = DecodeMembers::default();
         for (member, stated) in self.members.iter().zip(stated) {
             let Some(stated) = stated else {
@@ -743,6 +800,8 @@ impl Members {
             {
                 facts.demands.support.native_realtime = false;
             }
+            #[cfg(feature = "controller")]
+            names[at].push(rotation_name(member.as_ref(), facts));
             workers[at].push(Arc::clone(member));
             facts_out[at].push(facts);
             reach[at].push(stated.reach);
@@ -751,6 +810,8 @@ impl Members {
             workers,
             facts: facts_out,
             reach,
+            #[cfg(feature = "controller")]
+            names,
             decode_members,
         }
     }

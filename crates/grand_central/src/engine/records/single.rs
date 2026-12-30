@@ -313,7 +313,6 @@ impl PoolRecords {
                     .or_else(|| self.hard_places_key(p))
             });
         }
-        pool_facts.engines_key = Some(self.engines_key());
         self.pass::<ASKED, true>(engine, facts, &pool_facts, rows, cx, scratch)
     }
 
@@ -714,7 +713,6 @@ fn by_canary_hard<const VETOED: bool>(
                 .or_else(|| pool.hard_places_key(p))
         });
     }
-    pool_facts.engines_key = Some(pool.engines_key());
     if engine.turns_a_set() {
         pool.say_whole(rows, scratch);
     }

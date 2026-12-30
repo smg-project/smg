@@ -613,6 +613,7 @@ fn a_pick_of_two_writes_the_records_of_the_two_workers_it_draws() {
             places: &excl_places,
             engines: &[],
             places_key: None,
+            excluded_digest: None,
             stalled_digest: None,
             written_stalled: false,
         },
@@ -620,6 +621,7 @@ fn a_pick_of_two_writes_the_records_of_the_two_workers_it_draws() {
             places: &[],
             engines: &excl_engines,
             places_key: None,
+            excluded_digest: None,
             stalled_digest: None,
             written_stalled: false,
         },
@@ -1990,6 +1992,7 @@ fn scoped_plugin_sees_fresh_excluded_row_on_consecutive_decision() {
         places: &[0],
         engines: &[],
         places_key: None,
+        excluded_digest: None,
         stalled_digest: None,
         written_stalled: false,
     };
@@ -2119,6 +2122,7 @@ fn power_of_two_hard_exclusion_exhaustion_reads_sole_survivor_once() {
         places: &excluded,
         engines: &[],
         places_key: None,
+        excluded_digest: None,
         stalled_digest: None,
         written_stalled: false,
     };
@@ -2251,6 +2255,7 @@ fn round_robin_hard_exclusion_preserves_pool_turn_and_bounds_reads() {
                             places: &[],
                             engines: &engine_id,
                             places_key: None,
+                            excluded_digest: None,
                             stalled_digest: None,
                             written_stalled: false,
                         }
@@ -2259,6 +2264,7 @@ fn round_robin_hard_exclusion_preserves_pool_turn_and_bounds_reads() {
                             places: &[0],
                             engines: &[],
                             places_key: None,
+                            excluded_digest: None,
                             stalled_digest: None,
                             written_stalled: false,
                         }
@@ -2373,6 +2379,7 @@ fn round_robin_hard_exclusion_wraparound_shares_one_cursor() {
                         places: &[],
                         engines: &engines,
                         places_key: None,
+                        excluded_digest: None,
                         stalled_digest: None,
                         written_stalled: false,
                     }
@@ -2381,6 +2388,7 @@ fn round_robin_hard_exclusion_wraparound_shares_one_cursor() {
                         places: &places,
                         engines: &[],
                         places_key: None,
+                        excluded_digest: None,
                         stalled_digest: None,
                         written_stalled: false,
                     }
@@ -2543,6 +2551,7 @@ fn custom_turn_taking_picker_keeps_whole_pass_under_hard_exclusions() {
         places: &[15],
         engines: &[],
         places_key: None,
+        excluded_digest: None,
         stalled_digest: None,
         written_stalled: false,
     };
@@ -2632,6 +2641,7 @@ fn round_robin_hard_exclusion_soft_filter_fallback_visits_every_survivor() {
             places: &[0, 1],
             engines: &[],
             places_key: None,
+            excluded_digest: None,
             stalled_digest: None,
             written_stalled: false,
         };
@@ -2679,6 +2689,7 @@ fn round_robin_hard_exclusion_separates_gateway_veto_sets() {
         places: &[0],
         engines: &[],
         places_key: None,
+        excluded_digest: None,
         stalled_digest: None,
         written_stalled: false,
     };
@@ -2797,6 +2808,7 @@ fn round_robin_hard_exclusion_shares_cursor_across_keep_from_variants() {
         places: &[0],
         engines: &[],
         places_key: None,
+        excluded_digest: None,
         stalled_digest: None,
         written_stalled: false,
     };
@@ -2868,6 +2880,7 @@ bindings:
         places: &[0],
         engines: &[],
         places_key: None,
+        excluded_digest: None,
         stalled_digest: None,
         written_stalled: false,
     };
@@ -2962,6 +2975,7 @@ bindings:
         places: &[0],
         engines: &[],
         places_key: None,
+        excluded_digest: None,
         stalled_digest: None,
         written_stalled: false,
     };
@@ -3006,6 +3020,7 @@ fn hard_retry_turn_key_ignores_unrelated_pool_builds_and_separates_equal_sized_l
         places: &[0],
         engines: &[],
         places_key: None,
+        excluded_digest: None,
         stalled_digest: None,
         written_stalled: false,
     };
@@ -3443,6 +3458,7 @@ fn hard_retry_projected_exclusions_do_not_collide_across_reindexed_pools() {
                 places: &[],
                 engines: &[1],
                 places_key: None,
+                excluded_digest: None,
                 stalled_digest: None,
                 written_stalled: false,
             }
@@ -3451,6 +3467,7 @@ fn hard_retry_projected_exclusions_do_not_collide_across_reindexed_pools() {
                 places: &[1],
                 engines: &[],
                 places_key: None,
+                excluded_digest: None,
                 stalled_digest: None,
                 written_stalled: false,
             }
@@ -3534,6 +3551,7 @@ fn hard_retry_small_subset_power_of_two_draws_uniformly() {
         places: &[0, 2],
         engines: &[],
         places_key: None,
+        excluded_digest: None,
         stalled_digest: None,
         written_stalled: false,
     };
@@ -3586,6 +3604,7 @@ fn hard_retry_stale_out_of_bounds_place_does_not_panic() {
             places: &[1],
             engines: &[],
             places_key: None,
+            excluded_digest: None,
             stalled_digest: None,
             written_stalled: false,
         };

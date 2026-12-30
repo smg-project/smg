@@ -115,7 +115,6 @@ fn decide_as<const APART: bool, const FOUND: bool>(
                     .and_then(|hard| hard.key_for(p))
                     .or_else(|| pool.hard_places_key(p))
             });
-            pool_facts.engines_key = Some(pool.engines_key());
         }
         if engine.turns_a_set() {
             pool.say_whole(rows, scratch);

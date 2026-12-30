@@ -4,9 +4,7 @@
 use std::{
     cmp::Reverse,
     collections::hash_map::Entry,
-    mem,
-    num::NonZeroU64,
-    ptr,
+    mem, ptr,
     sync::{Arc, Weak},
     time::Instant,
 };
@@ -15,11 +13,7 @@ use rustc_hash::FxHashMap;
 
 use super::wire::Checked;
 use crate::{
-    engine::{
-        records::PoolRecords,
-        view::{contains_sorted_u32, MaskDigest, WireModes, WorkerId},
-    },
-    policies::round_robin::RoundRobin,
+    engine::view::{contains_sorted_u32, MaskDigest, WireModes, WorkerId},
     service::protocol::frame_ranges::VETOES_MAX,
     store::{
         snapshot::{GatewayVetoes, Kept, PinnedRun, StandingVeto},
@@ -60,6 +54,8 @@ pub(crate) enum Taken<'a> {
 pub(crate) struct Held<'a> {
     /// `None` for every place.
     pub(crate) places: Option<&'a [u32]>,
+    /// Precomputed `RoundRobin::set_key` for `places` published with the reach snapshot.
+    pub(crate) places_key: Option<u64>,
     pub(crate) stalled: &'a [u32],
     pub(crate) held: &'a [u32],
 }
@@ -106,7 +102,7 @@ fn project_places<'a>(
     undialed: &mut u64,
     reach: &'a ListReach,
     asking: Asking,
-) -> Result<Option<&'a [u32]>, Taken<'a>> {
+) -> Result<(Option<&'a [u32]>, Option<u64>), Taken<'a>> {
     (*cached, *undialed) = (None, 0);
     match reach.project(asking.gateway, asking.wires, asking.subset, cached) {
         Projected::Unreached => Err(Taken::Unreached),
@@ -114,10 +110,10 @@ fn project_places<'a>(
             *undialed = n;
             Err(Taken::Emptied(stage))
         }
-        Projected::Whole => Ok(None),
-        Projected::Narrowed(places, n) => {
+        Projected::Whole => Ok((None, None)),
+        Projected::Narrowed(places, n, key) => {
             *undialed = n;
-            Ok(Some(places))
+            Ok((Some(places), key))
         }
     }
 }
@@ -153,10 +149,11 @@ impl GatewayPlaces {
     ) -> (Taken<'a>, Option<StalledDigest>) {
         self.stalled.clear();
         self.held.clear();
-        let places = match project_places(&mut self.cached, &mut self.undialed, reach, asking) {
-            Ok(places) => places,
-            Err(early) => return (early, None),
-        };
+        let (places, places_key) =
+            match project_places(&mut self.cached, &mut self.undialed, reach, asking) {
+                Ok(projected) => projected,
+                Err(early) => return (early, None),
+            };
         let narrowed = places.is_some();
         let mut make_track = Some(make_track);
         let mut track: Option<StalledTrack<'b>> = None;
@@ -175,16 +172,27 @@ impl GatewayPlaces {
                     }
                 }
             }
-            match &mut track {
-                None => {}
-                Some(StalledTrack::TotalOnly) => digest.add(place),
-                Some(StalledTrack::ByEngine {
-                    place_engines,
-                    by_engine,
-                }) => {
-                    digest.add(place);
-                    if let Some(&engine) = place_engines.get(place as usize) {
-                        by_engine.entry(engine).or_default().add(place);
+            if track.is_some() {
+                let slot = match places {
+                    Some(slice) => match slice.binary_search(&place) {
+                        Ok(slot) => Some(slot as u32),
+                        Err(_) => None,
+                    },
+                    None => Some(place),
+                };
+                if let Some(slot) = slot {
+                    match &mut track {
+                        None => {}
+                        Some(StalledTrack::TotalOnly) => digest.add(slot),
+                        Some(StalledTrack::ByEngine {
+                            place_engines,
+                            by_engine,
+                        }) => {
+                            digest.add(slot);
+                            if let Some(&engine) = place_engines.get(place as usize) {
+                                by_engine.entry(engine).or_default().add(slot);
+                            }
+                        }
                     }
                 }
             }
@@ -198,6 +206,7 @@ impl GatewayPlaces {
         (
             Taken::Held(Held {
                 places,
+                places_key,
                 stalled: &self.stalled,
                 held: &self.held,
             }),
@@ -292,10 +301,11 @@ impl GatewayPlaces {
     ) -> (Taken<'a>, Option<StalledDigest>) {
         self.stalled.clear();
         self.held.clear();
-        let places = match project_places(&mut self.cached, &mut self.undialed, reach, asking) {
-            Ok(places) => places,
-            Err(early) => return (early, None),
-        };
+        let (places, places_key) =
+            match project_places(&mut self.cached, &mut self.undialed, reach, asking) {
+                Ok(projected) => projected,
+                Err(early) => return (early, None),
+            };
         let narrowed = places.is_some();
         let tag = usize::from(narrowed) * asking.wires.map_or(0, |w| usize::from(w.bits()));
         debug_assert_eq!(list.ids.as_ptr().addr() & (usize::from(WIRE_SETS) - 1), 0);
@@ -347,17 +357,26 @@ impl GatewayPlaces {
         let mut digest = MaskDigest::EMPTY;
         for StandingVeto { place, held } in standing {
             self.stalled.push(place);
-            if !use_cached_index {
-                match &mut track {
-                    None => {}
-                    Some(StalledTrack::TotalOnly) => digest.add(place),
-                    Some(StalledTrack::ByEngine {
-                        place_engines,
-                        by_engine,
-                    }) => {
-                        digest.add(place);
-                        if let Some(&engine) = place_engines.get(place as usize) {
-                            by_engine.entry(engine).or_default().add(place);
+            if !use_cached_index && track.is_some() {
+                let slot = match places {
+                    Some(slice) => match slice.binary_search(&place) {
+                        Ok(slot) => Some(slot as u32),
+                        Err(_) => None,
+                    },
+                    None => Some(place),
+                };
+                if let Some(slot) = slot {
+                    match &mut track {
+                        None => {}
+                        Some(StalledTrack::TotalOnly) => digest.add(slot),
+                        Some(StalledTrack::ByEngine {
+                            place_engines,
+                            by_engine,
+                        }) => {
+                            digest.add(slot);
+                            if let Some(&engine) = place_engines.get(place as usize) {
+                                by_engine.entry(engine).or_default().add(slot);
+                            }
                         }
                     }
                 }
@@ -375,6 +394,7 @@ impl GatewayPlaces {
         (
             Taken::Held(Held {
                 places,
+                places_key,
                 stalled: &self.stalled,
                 held: &self.held,
             }),
@@ -408,15 +428,6 @@ type Named = (GatewayId, usize);
 /// weak hold keep from reuse.
 type StalledIndexes = FxHashMap<Named, (usize, usize, StalledIndex)>;
 
-type PlacesKeyId = (NonZeroU64, GatewayId, u8);
-
-#[derive(Debug, Default)]
-struct PlacesKeys {
-    entries: FxHashMap<PlacesKeyId, u64>,
-    keys: Vec<PlacesKeyId>,
-    let_go: u64,
-}
-
 #[derive(Debug, Default)]
 pub(crate) struct Joins {
     joins: FxHashMap<Named, Join>,
@@ -424,7 +435,6 @@ pub(crate) struct Joins {
     runs: FxHashMap<usize, Hold>,
     // Kept outside `Join` so `(Named, Join)` stays within its 48-byte memory bound.
     stalled_indexes: Option<Box<StalledIndexes>>,
-    places_keys: Option<Box<PlacesKeys>>,
     let_go: u64,
     vetoes: usize,
     most: Most,
@@ -459,15 +469,22 @@ struct StalledIndex {
 }
 
 impl StalledIndex {
-    fn build(kept: &Kept, place_engines: &[u32], now: Instant) -> Self {
+    fn build(kept: &Kept, place_engines: &[u32], places: Option<&[u32]>, now: Instant) -> Self {
         let mut total = MaskDigest::EMPTY;
         let mut by_engine: FxHashMap<u32, MaskDigest> = FxHashMap::default();
         let mut expiring = Vec::new();
         for (place, until) in kept.standing_with_end(now) {
+            let slot = match places {
+                Some(slice) => match slice.binary_search(&place) {
+                    Ok(slot) => slot as u32,
+                    Err(_) => continue,
+                },
+                None => place,
+            };
             let engine = place_engines.get(place as usize).copied().unwrap_or(place);
-            total.add(place);
-            by_engine.entry(engine).or_default().add(place);
-            expiring.push((until, place, engine));
+            total.add(slot);
+            by_engine.entry(engine).or_default().add(slot);
+            expiring.push((until, slot, engine));
         }
         expiring.sort_unstable_by_key(|a| Reverse(a.0));
         Self {
@@ -479,14 +496,14 @@ impl StalledIndex {
     }
 
     fn expire(&mut self, now: Instant) {
-        while let Some(&(until, place, engine)) = self.expiring.last() {
+        while let Some(&(until, slot, engine)) = self.expiring.last() {
             if until > now {
                 break;
             }
             self.expiring.pop();
-            self.total.sub(place);
+            self.total.sub(slot);
             if let Entry::Occupied(mut entry) = self.by_engine.entry(engine) {
-                entry.get_mut().sub(place);
+                entry.get_mut().sub(slot);
                 if entry.get().is_empty() {
                     entry.remove();
                 }
@@ -608,43 +625,20 @@ impl Joins {
             || self.vetoes + comes + made.len() > most + goes
     }
 
-    /// Returns the cached `RoundRobin::set_key` for a narrowed gateway projection on this list
-    /// snapshot (`records.serial()`), computing it at most once per `(serial, gateway, wires)`.
+    /// Digest of standing `stalled` rows admitted by `excluded_places`/`excluded_engines` in
+    /// slot coordinates (`places` when narrowed, else pool positions), reading packed
+    /// `place_engines` from the generation-scoped cached index once per join.
     #[cold]
     #[inline(never)]
-    pub(crate) fn places_key(
-        &mut self,
-        records: &PoolRecords,
-        asking: Asking,
-        places: &[u32],
-    ) -> u64 {
-        let id = (
-            records.serial(),
-            asking.gateway,
-            asking.wires.map_or(u8::MAX, |w| w.bits()),
-        );
-        let cache = self.places_keys.get_or_insert_with(Box::default);
-        if let Some(&cached) = cache.entries.get(&id) {
-            return cached;
-        }
-        let computed = RoundRobin::set_key(records.fixed(), places);
-        if cache.entries.len() >= JOINS && !cache.keys.is_empty() {
-            let at = stride_pick(&mut cache.let_go, cache.keys.len());
-            cache.entries.remove(&cache.keys.swap_remove(at));
-        }
-        cache.keys.push(id);
-        cache.entries.insert(id, computed);
-        computed
-    }
-
-    /// Digest of standing `stalled` rows admitted by `excluded_places`/`excluded_engines`,
-    /// reading packed `place_engines` from the generation-scoped cached index once per join.
-    #[cold]
-    #[inline(never)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "takes join reference, engine map, optional projection slice, stalled/exclusion slices, and instant"
+    )]
     pub(crate) fn stalled_digest_excluding(
         &mut self,
         key: JoinRef,
         place_engines: &[u32],
+        places: Option<&[u32]>,
         stalled: &[u32],
         excluded_places: &[u32],
         excluded_engines: &[u32],
@@ -663,7 +657,7 @@ impl Joins {
             {
                 self.index_builds += 1;
             }
-            let built = StalledIndex::build(&join.kept, place_engines, now);
+            let built = StalledIndex::build(&join.kept, place_engines, places, now);
             indexes.insert(key.named, (key.run, key.of, built));
             &indexes.get(&key.named)?.2
         } else {
@@ -684,7 +678,14 @@ impl Joins {
                 if !contains_sorted_u32(excluded_engines, engine)
                     && stalled.binary_search(&place).is_ok()
                 {
-                    digest.sub(place);
+                    let slot = match places {
+                        Some(slice) => match slice.binary_search(&place) {
+                            Ok(slot) => slot as u32,
+                            Err(_) => continue,
+                        },
+                        None => place,
+                    };
+                    digest.sub(slot);
                 }
             }
         }

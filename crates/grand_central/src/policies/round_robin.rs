@@ -95,8 +95,24 @@ impl RoundRobin {
         Self::key_of(kept.iter().filter_map(|&i| candidates.get(i as usize)))
     }
 
+    #[cfg(all(debug_assertions, feature = "controller"))]
+    pub(crate) fn set_key_unchecked(candidates: &[Candidate], kept: &[u32]) -> u64 {
+        kept.iter()
+            .filter_map(|&i| candidates.get(i as usize))
+            .fold(Self::KEY_OF_NONE, |key, row| {
+                Self::key_with(key, Self::name_of(row))
+            })
+    }
+
     pub(crate) fn whole_key(rows: &[Candidate]) -> u64 {
         Self::key_of(rows.iter())
+    }
+
+    #[cfg(feature = "in-process")]
+    pub(crate) fn snapshot_whole_key(rows: &[Candidate]) -> u64 {
+        rows.iter().fold(Self::KEY_OF_NONE, |key, row| {
+            Self::key_with(key, Self::name_of(row))
+        })
     }
 
     pub(crate) const KEY_OF_NONE: u64 = 0xcbf2_9ce4_8422_2325;

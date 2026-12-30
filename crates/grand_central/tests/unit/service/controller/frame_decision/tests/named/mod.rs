@@ -862,9 +862,11 @@ fn reached_standing_matches_reached_for_single_and_dp_pools() {
         let dp_records = PoolRecords::new(&dp_workers, &spec, &clock);
         let place_engines = dp_records.place_engines();
         let every_even: Vec<u32> = (0..dp_workers.len() as u32).step_by(2).collect();
-        let large_stalled: Vec<u32> = (0..dp_workers.len() as u32).step_by(3).collect();
+        let large_stalled: Vec<u32> = (0..dp_workers.len() as u32).step_by(2).collect();
         type Case<'a> = (Option<&'a [u32]>, &'a [u32], &'a [u32], &'a [u32]);
-        let cases: [Case<'_>; 4] = [
+        let cases: [Case<'_>; 6] = [
+            (None, &[], &[], &[]),
+            (None, &large_stalled, &[1], &[]),
             (None, &[], &[], &[0]),
             (None, &[0, dp_size as u32], &[dp_size as u32 + 1], &[0, 2]),
             (Some(&every_even), &[0, 2], &[4], &[1]),
@@ -896,5 +898,64 @@ fn reached_standing_matches_reached_for_single_and_dp_pools() {
                 );
             }
         }
+    }
+
+    // Bounded metadata reads as pool grows: >32 stalls and projected off-projection engine exclusions.
+    use std::cell::Cell;
+
+    use crate::engine::in_process::named_worker::{
+        reached_standing_with_hint, Reached, STANDING_ENGINE_READS,
+    };
+    for size in [64usize, 256, 1024] {
+        let mut fleet: Vec<Arc<dyn Worker>> = Vec::with_capacity(size);
+        for i in 0..size {
+            fleet.push(Arc::new(
+                BasicWorkerBuilder::new(format!("http://named-scale-{size}-{i:04}:8000"))
+                    .status(WorkerStatus::Ready)
+                    .build(),
+            ));
+        }
+        let fleet_records = PoolRecords::new(&fleet, &spec, &clock);
+        let many_stalled: Vec<u32> = (0..size as u32).step_by(2).collect();
+        let last_ordinal = (size / 2 - 2) as u32;
+        STANDING_ENGINE_READS.with(|r| r.set(0));
+        let whole_got = reached_standing_with_hint(
+            &fleet_records,
+            None,
+            Some(last_ordinal),
+            &many_stalled,
+            Some(&HardExclusions {
+                engines: &[1],
+                ..HardExclusions::default()
+            }),
+            true,
+        );
+        assert_eq!(whole_got, Reached::Place((size - 1) as u32));
+        assert_eq!(
+            STANDING_ENGINE_READS.with(Cell::get),
+            0,
+            "whole-pool standing named lookup with >32 stalls must not scan place_engines (size={size})"
+        );
+
+        let proj: Vec<u32> = (0..(size - 1) as u32).collect();
+        let proj_stalled: Vec<u32> = (0..(size - 2) as u32).step_by(2).collect();
+        STANDING_ENGINE_READS.with(|r| r.set(0));
+        let proj_got = reached_standing_with_hint(
+            &fleet_records,
+            Some(&proj),
+            Some((proj.len() - proj_stalled.len() - 1) as u32),
+            &proj_stalled,
+            Some(&HardExclusions {
+                engines: &[(size - 1) as u32],
+                ..HardExclusions::default()
+            }),
+            true,
+        );
+        assert_eq!(proj_got, Reached::Place((size - 2) as u32));
+        assert_eq!(
+            STANDING_ENGINE_READS.with(Cell::get),
+            0,
+            "projected standing named lookup with off-projection engine exclusion must not scan place_engines (size={size})"
+        );
     }
 }

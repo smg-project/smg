@@ -4661,77 +4661,28 @@ fn hard_retry_turn_key(
     };
     key.write_u64(list_key);
     key.write_usize(list_len);
-    match projected {
-        Some(places) => {
-            key.write_u8(1);
-            // Prefix-free encoding (`1 + slot` per element, `0` terminator) prevents framing collisions.
-            for &place in hard.places {
-                if let Ok(slot) = places.binary_search(&place) {
-                    key.write_u8(1);
-                    key.write_usize(slot);
-                }
-            }
-            key.write_u8(0);
-            if hard.engines.is_empty() {
-                key.write_u8(0);
-            } else if let Some(engines_key) = pool.engines_key {
-                key.write_u8(1);
-                key.write_u64(engines_key);
-                key.write_usize(hard.engines.len());
-                for &engine in hard.engines {
-                    key.write_u32(engine);
-                }
-            } else {
-                key.write_u8(2);
-                key.write_u64(pool.whole_key.unwrap_or(pool.membership_epoch));
-                key.write_usize(pool.engines.len());
-                key.write_usize(hard.engines.len());
-                for &engine in hard.engines {
-                    key.write_u32(engine);
-                    let first = pool
-                        .engines
-                        .rows(engine as usize)
-                        .first()
-                        .copied()
-                        .unwrap_or(u32::MAX);
-                    key.write_u32(first);
-                }
-            }
-        }
-        None => {
-            key.write_u8(0);
-            key.write_usize(hard.places.len());
-            for &place in hard.places {
-                key.write_u32(place);
-            }
-            key.write_usize(hard.engines.len());
-            for &engine in hard.engines {
-                key.write_u32(engine);
-            }
-        }
-    }
+    let mut removed = hard
+        .excluded_digest
+        .and_then(|kd| kd.for_projection(projected))
+        .unwrap_or_else(|| {
+            MaskDigest::from_hard_excluded(candidates, projected, &pool.engines, *hard)
+        });
     let stalled = if !has_healthy || (cx.stalled.is_empty() && !hard.written_stalled) {
-        key.write_u8(0);
         MaskDigest::EMPTY
-    } else if let Some(digest) = hard.stalled_digest {
-        if projected.is_some() && digest != MaskDigest::EMPTY {
-            // Precomputed digests fold absolute pool indices; bind them to the pool identity.
-            key.write_u8(2);
-            key.write_u64(pool.whole_key.unwrap_or(pool.membership_epoch));
-        } else {
-            key.write_u8(1);
-        }
+    } else if let Some(digest) = hard
+        .stalled_digest
+        .and_then(|kd| kd.for_projection(projected))
+    {
         digest
     } else if let Some(places) = projected {
-        key.write_u8(3);
         MaskDigest::from_admitted_places(candidates, places, cx.stalled, *hard)
     } else {
-        key.write_u8(4);
         MaskDigest::from_admitted(candidates, cx.stalled, *hard)
     };
-    key.write_u32(stalled.count);
-    key.write_u64(stalled.xor);
-    key.write_u64(stalled.sum);
+    removed.add_digest(stalled);
+    key.write_u32(removed.count);
+    key.write_u64(removed.xor);
+    key.write_u64(removed.sum);
     let tests_tried = tests.map_or_else(
         || {
             profile
@@ -8911,37 +8862,66 @@ impl Engine {
     pub fn reads_for(&self, model: &str, phase: Phase) -> (Needs, bool, bool) {
         self.reads_as::<true>(model, phase)
     }
+}
 
+#[cfg(feature = "in-process")]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct HardRetryNeeds {
+    /// Selected profile uses a catalog `round-robin` picker (needs retry turn/projection keys).
+    pub(crate) turn_key: bool,
+    /// Selected profile is catalog `round-robin` with `Healthy` filtering (needs `stalled_digest`).
+    pub(crate) stalled_digest: bool,
+}
+
+#[cfg(feature = "in-process")]
+impl HardRetryNeeds {
+    #[inline]
+    const fn or(self, other: Self) -> Self {
+        Self {
+            turn_key: self.turn_key || other.turn_key,
+            stalled_digest: self.stalled_digest || other.stalled_digest,
+        }
+    }
+}
+
+impl Engine {
     #[cfg(feature = "in-process")]
-    fn profile_needs_hard_retry_digest(&self, at: usize, implicit_healthy: bool) -> bool {
-        self.set_turns.get(at).copied().unwrap_or(false)
+    fn profile_hard_retry_needs(&self, at: usize, implicit_healthy: bool) -> HardRetryNeeds {
+        let turn_key = self.set_turns.get(at).copied().unwrap_or(false);
+        let stalled_digest = turn_key
             && (implicit_healthy
                 || u16::try_from(at)
                     .ok()
-                    .is_some_and(|index| self.has_healthy(index)))
+                    .is_some_and(|index| self.has_healthy(index)));
+        HardRetryNeeds {
+            turn_key,
+            stalled_digest,
+        }
     }
 
     #[cfg(feature = "in-process")]
-    fn entry_own_needs_hard_retry_digest(&self, entry: &Entry, phase: Phase) -> bool {
+    fn entry_own_hard_retry_needs(&self, entry: &Entry, phase: Phase) -> HardRetryNeeds {
         let implicit_healthy = entry
             .binding
             .sessions
             .as_ref()
             .is_some_and(|rule| rule.sides.covers(phase == Phase::Decode));
-        profile_index(&entry.binding, phase)
-            .is_some_and(|i| self.profile_needs_hard_retry_digest(usize::from(i), implicit_healthy))
-            || shadow_index(&entry.binding, phase).is_some_and(|i| {
-                self.profile_needs_hard_retry_digest(usize::from(i), implicit_healthy)
-            })
+        let main = profile_index(&entry.binding, phase)
+            .map(|i| self.profile_hard_retry_needs(usize::from(i), implicit_healthy))
+            .unwrap_or_default();
+        let shadow = shadow_index(&entry.binding, phase)
+            .map(|i| self.profile_hard_retry_needs(usize::from(i), implicit_healthy))
+            .unwrap_or_default();
+        main.or(shadow)
     }
 
     #[cfg(feature = "in-process")]
-    fn entry_needs_hard_retry_digest(
+    fn entry_hard_retry_needs(
         &self,
         entry: &Entry,
         phase: Phase,
         facts: &RequestFacts<'_>,
-    ) -> bool {
+    ) -> HardRetryNeeds {
         if let Some(canary) = entry.canary.as_ref() {
             if canary.takes(facts) {
                 let implicit_healthy = entry
@@ -8949,38 +8929,38 @@ impl Engine {
                     .sessions
                     .as_ref()
                     .is_some_and(|rule| rule.sides.covers(phase == Phase::Decode));
-                return self.profile_needs_hard_retry_digest(canary.at(), implicit_healthy);
+                return self.profile_hard_retry_needs(canary.at(), implicit_healthy);
             }
         }
-        self.entry_own_needs_hard_retry_digest(entry, phase)
+        self.entry_own_hard_retry_needs(entry, phase)
     }
 
     /// Whether the profile selected on this post-override engine for `(model, phase)` is a catalog
-    /// `round-robin` picker applying `Healthy` filtering (consuming `stalled_digest`). Calls
-    /// `facts` only for ambiguous canaries or request-matched bindings, and `estimate` only when
-    /// an `uncached_tokens` gate can flip the answer (including a single conditional binding).
+    /// `round-robin` picker (needing retry turn/projection keys) and whether it applies `Healthy`
+    /// filtering (needing `stalled_digest`). Evaluates `facts` and `estimate` only when ambiguous.
     #[cfg(feature = "in-process")]
-    pub(crate) fn needs_hard_retry_digest_for<'a>(
+    pub(crate) fn hard_retry_needs_for<'a>(
         &self,
         model: &str,
         phase: Phase,
         facts: impl FnOnce() -> RequestFacts<'a>,
         estimate: impl FnOnce(&RequestFacts<'a>) -> u32,
-    ) -> bool {
+    ) -> HardRetryNeeds {
         if !self.turns_a_set {
-            return false;
+            return HardRetryNeeds::default();
         }
         if phase != Phase::Single {
             let has_sessions = self.bindings.iter().any(|e| e.binding.sessions.is_some());
-            return (0..self.set_turns.len())
-                .any(|at| self.profile_needs_hard_retry_digest(at, has_sessions));
+            return (0..self.set_turns.len()).fold(HardRetryNeeds::default(), |acc, at| {
+                acc.or(self.profile_hard_retry_needs(at, has_sessions))
+            });
         }
         match self.binding_position(model, phase) {
             Some(at) => {
                 let Some(entry) = self.bindings.get(at as usize) else {
-                    return false;
+                    return HardRetryNeeds::default();
                 };
-                let own = self.entry_own_needs_hard_retry_digest(entry, phase);
+                let own = self.entry_own_hard_retry_needs(entry, phase);
                 let Some(canary) = entry.canary.as_ref() else {
                     return own;
                 };
@@ -8989,8 +8969,7 @@ impl Engine {
                     .sessions
                     .as_ref()
                     .is_some_and(|rule| rule.sides.covers(phase == Phase::Decode));
-                let canary_needs =
-                    self.profile_needs_hard_retry_digest(canary.at(), implicit_healthy);
+                let canary_needs = self.profile_hard_retry_needs(canary.at(), implicit_healthy);
                 if own == canary_needs {
                     return own;
                 }
@@ -9005,8 +8984,10 @@ impl Engine {
                 let mut req = facts();
                 if self.matches_by_estimate() {
                     let size = req.prompt_size();
-                    let (mut any_needs, mut any_not, mut any_gate, mut last_uncond) =
-                        (false, false, false, false);
+                    let mut first: Option<HardRetryNeeds> = None;
+                    let mut differs = false;
+                    let mut any_gate = false;
+                    let mut last_uncond = false;
                     for at in self.estimate_takers(&req, phase) {
                         let gated = self.binding_has_uncached_gate(at, size);
                         any_gate |= gated;
@@ -9014,18 +8995,20 @@ impl Engine {
                         let needs = self
                             .bindings
                             .get(at)
-                            .is_some_and(|e| self.entry_needs_hard_retry_digest(e, phase, &req));
-                        any_needs |= needs;
-                        any_not |= !needs;
+                            .map(|e| self.entry_hard_retry_needs(e, phase, &req))
+                            .unwrap_or_default();
+                        match first {
+                            None => first = Some(needs),
+                            Some(prev) if prev != needs => differs = true,
+                            Some(_) => {}
+                        }
                     }
-                    if !last_uncond {
-                        any_not = true;
+                    let none = HardRetryNeeds::default();
+                    if !last_uncond && first.is_some_and(|prev| prev != none) {
+                        differs = true;
                     }
-                    if !any_needs {
-                        return false;
-                    }
-                    if !any_not {
-                        return true;
+                    if !differs {
+                        return first.unwrap_or_default();
                     }
                     if any_gate {
                         req.held_tokens = estimate(&req);
@@ -9033,10 +9016,23 @@ impl Engine {
                 }
                 self.binding_position_of(&req, phase)
                     .and_then(|at| self.bindings.get(at as usize))
-                    .is_some_and(|entry| self.entry_needs_hard_retry_digest(entry, phase, &req))
+                    .map(|entry| self.entry_hard_retry_needs(entry, phase, &req))
+                    .unwrap_or_default()
             }
-            None => false,
+            None => HardRetryNeeds::default(),
         }
+    }
+
+    #[cfg(feature = "in-process")]
+    pub(crate) fn needs_hard_retry_digest_for<'a>(
+        &self,
+        model: &str,
+        phase: Phase,
+        facts: impl FnOnce() -> RequestFacts<'a>,
+        estimate: impl FnOnce(&RequestFacts<'a>) -> u32,
+    ) -> bool {
+        self.hard_retry_needs_for(model, phase, facts, estimate)
+            .stalled_digest
     }
 
     #[cfg(any(test, feature = "controller"))]

@@ -1074,16 +1074,24 @@ fn concurrent_try_cut_staged_and_lent_serialize_initialization() {
     let fleet = replica.objects.registry().global_generation();
     assert!(!fleet.is_cut(), "fresh uncarried fleet starts uncut");
 
-    let matching_stated = || {
-        let stated = Stated {
-            facts: FixedFacts::default(),
-            reach: Reach {
-                wires: Default::default(),
-                from: Reachability::Any,
-            },
-        };
-        vec![Some(stated); fleet.members().len()].into_boxed_slice()
-    };
+    let matching_entries: Box<[Option<Stated>]> = fleet
+        .members()
+        .iter()
+        .map(|member| {
+            let row = replica.objects.read_row_under(member.url()).expect("row");
+            Some(Stated {
+                facts: FixedFacts {
+                    id: Some(row.id),
+                    ..FixedFacts::default()
+                },
+                reach: Reach {
+                    wires: Default::default(),
+                    from: Reachability::Any,
+                },
+            })
+        })
+        .collect();
+    let matching_stated = || matching_entries.clone();
 
     // A staging mismatch must leave by_role unfilled so a later matching attempt installs staged.
     let mismatch_calls = AtomicUsize::new(0);

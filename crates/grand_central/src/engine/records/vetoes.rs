@@ -3,7 +3,7 @@
 
 use crate::engine::{
     framework::Engine,
-    view::{Candidate, Constraints, HardExclusions, MaskDigest, Phase, RequestFacts},
+    view::{Candidate, Constraints, HardExclusions, KeyedDigest, MaskDigest, Phase, RequestFacts},
 };
 
 /// Call only for standing vetoes, with all rows written for this decision in its thread's buffer. A
@@ -59,11 +59,18 @@ pub(super) fn preserve_hard<'b, 'a: 'b>(
     ) {
         return cx.hard_excluded;
     }
+    let projected = cx
+        .places
+        .map(|p| &p[..p.partition_point(|&q| (q as usize) < fixed.len())]);
     let digest = hard
         .stalled_digest
-        .unwrap_or_else(|| MaskDigest::from_admitted(fixed, cx.stalled, *hard));
+        .and_then(|kd| kd.for_projection(projected))
+        .unwrap_or_else(|| match projected {
+            Some(places) => MaskDigest::from_admitted_places(fixed, places, cx.stalled, *hard),
+            None => MaskDigest::from_admitted(fixed, cx.stalled, *hard),
+        });
     *slot = HardExclusions {
-        stalled_digest: Some(digest),
+        stalled_digest: Some(KeyedDigest::of(projected, digest)),
         written_stalled: true,
         ..*hard
     };

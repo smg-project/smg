@@ -1796,16 +1796,122 @@ fn controller_narrowed_gateway_projection_reuses_cached_places_key_across_retrie
                     .id
             })
         };
-        // First retry caches the narrowed projection key in `Joins`; warm retries do zero scans.
-        let _ = run_retry();
+        // Published snapshot projection keys avoid any `RoundRobin::set_key` scan even on cold retries.
+        SET_KEY_READS.with(|r| r.set(0));
+        HARD_CANDIDATE_READS.with(|r| r.set(0));
+        DRAWN_FALLBACK_SCANS.with(|s| s.set(0));
+        let first = run_retry();
+        assert_ne!(first, reachable[0]);
+        assert!(reachable.contains(&first));
+        assert_eq!(SET_KEY_READS.with(Cell::get), 0, "cold size={size}");
+        assert!(
+            HARD_CANDIDATE_READS.with(Cell::get) <= 10,
+            "cold size={size}"
+        );
+        assert_eq!(DRAWN_FALLBACK_SCANS.with(Cell::get), 0, "cold size={size}");
+
         SET_KEY_READS.with(|r| r.set(0));
         HARD_CANDIDATE_READS.with(|r| r.set(0));
         DRAWN_FALLBACK_SCANS.with(|s| s.set(0));
         let picked = run_retry();
         assert_ne!(picked, reachable[0]);
         assert!(reachable.contains(&picked));
-        assert_eq!(SET_KEY_READS.with(Cell::get), 0, "size={size}");
-        assert!(HARD_CANDIDATE_READS.with(Cell::get) <= 10, "size={size}");
-        assert_eq!(DRAWN_FALLBACK_SCANS.with(Cell::get), 0, "size={size}");
+        assert_eq!(SET_KEY_READS.with(Cell::get), 0, "warm size={size}");
+        assert!(
+            HARD_CANDIDATE_READS.with(Cell::get) <= 10,
+            "warm size={size}"
+        );
+        assert_eq!(DRAWN_FALLBACK_SCANS.with(Cell::get), 0, "warm size={size}");
+    }
+
+    // Mixed-policy document without warming: a non-round-robin binding must never hash the
+    // projection even when an unrelated model binding uses round-robin.
+    for size in [18usize, 66, 258] {
+        let store = Arc::new(MemoryStore::new());
+        let objects = holder(&store);
+        let text = format!(
+            r#"{{
+          "apiVersion": "smg.policy/v1",
+          "profiles": {{
+            "rr": {{ "filter": ["healthy", "not-tried"], "pick": "round-robin" }},
+            "rnd": {{ "filter": ["healthy", "not-tried"], "pick": "random" }}
+          }},
+          "bindings": [
+            {{ "match": {{ "model": "rr-only-model" }}, "profile": "rr" }},
+            {{ "match": {{ "model": "{BOOKED}" }}, "profile": "rnd" }}
+          ]
+        }}"#
+        );
+        let mut document: PolicySpec = serde_json::from_str(&text).expect("mixed policy document");
+        document.generation = 1;
+        let spec = AppliedSpec::validate(&document).expect("mixed policy validates");
+        store.apply(spec).expect("apply mixed policy");
+        let mut reachable = Vec::new();
+        for i in 0..size {
+            let key = format!("grpc://mixed-{size}-{i:03}:50051");
+            let mut facts = WorkerFacts {
+                key: key.clone(),
+                engine: key,
+                incarnation: 1,
+                wire_modes: WireModes::GRPC,
+                models: vec![BOOKED.to_owned()],
+                dp_size: 1,
+                reachable_from: if i % 3 == 2 {
+                    Reachability::Gateway(other_gateway)
+                } else {
+                    Reachability::Any
+                },
+                ..WorkerFacts::default()
+            };
+            facts.labels.insert(
+                REALTIME_NATIVE_CAPABILITIES_LABEL.to_owned(),
+                encoded.clone(),
+            );
+            let id = written_ready(&store, &objects, facts);
+            if i % 3 != 2 {
+                reachable.push(id);
+            }
+        }
+        MemoryStore::set_term(&store, 1);
+        let now = Instant::now();
+        let _hand = open(&store, GATEWAY);
+        let (mut frames, own) = (FrameBuffers::default(), Part::default());
+        let loads = Arc::new(LoadSnapshot::default());
+        let mut frame = frame_for(BOOKED, 1, 1);
+        let facts = frame.facts.as_mut().expect("facts");
+        facts.attempt = 1;
+        facts.tried = vec![reachable[0].0];
+        frame.demands = Some(proto::Demands {
+            native_realtime: true,
+            ..proto::Demands::default()
+        });
+        let request = Checked::new(frame).expect("valid frame");
+        let taken = taken_at(&request, GATEWAY, (now, now), None);
+        SET_KEY_READS.with(|r| r.set(0));
+        HARD_CANDIDATE_READS.with(|r| r.set(0));
+        DRAWN_FALLBACK_SCANS.with(|s| s.set(0));
+        let picked = store.deciding(|world| {
+            let (decision, _) = decide(&store, world, &objects, &taken, &mut frames, &loads, &own)
+                .expect("decides");
+            decision
+                .pick()
+                .expect("pick")
+                .targets
+                .first()
+                .expect("target")
+                .id
+        });
+        assert_ne!(picked, reachable[0]);
+        assert!(reachable.contains(&picked));
+        assert_eq!(
+            SET_KEY_READS.with(Cell::get),
+            0,
+            "cold non-RR binding in mixed-policy doc must not hash projection (size={size})"
+        );
+        assert!(
+            HARD_CANDIDATE_READS.with(Cell::get) <= 10,
+            "mixed size={size}"
+        );
+        assert_eq!(DRAWN_FALLBACK_SCANS.with(Cell::get), 0, "mixed size={size}");
     }
 }

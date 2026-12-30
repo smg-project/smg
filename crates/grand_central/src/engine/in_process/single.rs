@@ -706,17 +706,62 @@ pub(super) fn decide_lent(
     whole: impl WholeDecision,
     lent: Option<Lent<'_>>,
 ) -> Decision {
+    let spec = &own.document.spec;
     let cx = request.constraints;
-    decide_lent_inner::<true>(
-        own, request, cx, members, maker, late, loads, now, whole, lent,
-    )
+    // These two declines are repeated in `names_the_shed` in `binding_labels`: a decline added here
+    // must be added there too.
+    if cx.subset_hint.is_some() {
+        return declined(own, request, SUBSET_HINT);
+    }
+    if !cx.wire_modes.is_empty() && !cx.wire_modes.contains(members.wires()) {
+        return declined(own, request, WIRES);
+    }
+    let records = members.records(spec, &own.clock);
+    let tried_engines = late.map_or(&[][..], |made| made.request.tried_engines);
+    let needs_hard = cx.demands.native_realtime
+        && cx.hard_excluded.is_none()
+        && (!request.facts.tried.is_empty() || !tried_engines.is_empty());
+    let mut meeting = None;
+    let mut held_cut = None;
+    let narrowed;
+    let cx = if cx.demands.is_none() {
+        &cx
+    } else {
+        match held(
+            records,
+            cx,
+            request.facts.phase,
+            needs_hard,
+            &mut meeting,
+            &mut held_cut,
+        ) {
+            Ok(held) => {
+                narrowed = held;
+                &narrowed
+            }
+            Err(unmet) => return left_nobody(own, request, meeting, unmet),
+        }
+    };
+    let decision = if needs_hard {
+        decide_lent_hard(
+            own, request, *cx, members, records, maker, late, loads, now, whole, lent,
+        )
+    } else {
+        decide_lent_body(
+            own, request, cx, members, records, maker, late, loads, now, whole, lent,
+        )
+    };
+    if let Some(meeting) = meeting {
+        MEETING.set(meeting);
+    }
+    decision
 }
 
 #[cold]
 #[inline(never)]
 #[expect(
     clippy::too_many_arguments,
-    reason = "resolves compact native realtime exclusions out of line before running `decide_lent_inner`"
+    reason = "resolves compact native realtime exclusions out of line against the final projected constraints"
 )]
 fn decide_lent_hard(
     own: Loaded<'_, '_>,
@@ -731,6 +776,8 @@ fn decide_lent_hard(
     whole: impl WholeDecision,
     lent: Option<Lent<'_>>,
 ) -> Decision {
+    use crate::engine::view::KeyedDigest;
+
     let tried_engines = late.map_or(&[][..], |made| made.request.tried_engines);
     let mut places = HARD_PLACES.take();
     let mut engines = HARD_ENGINES.take();
@@ -744,20 +791,32 @@ fn decide_lent_hard(
         || !engines.is_empty()
         || !request.facts.tried.is_empty()
         || !tried_engines.is_empty();
+    let excluded_digest = has_hard.then(|| records.excluded_digest(cx.places, &places, &engines));
+    // Whole-pool `StalledMask` is bound strictly to `cx.places.is_none()` so vetoes outside a
+    // demand-narrowed projection never split the projected retry cursor.
     let stalled_digest = if !has_hard {
         None
     } else if cx.stalled.is_empty() {
-        Some(MaskDigest::EMPTY)
-    } else {
+        Some(KeyedDigest::of(cx.places, MaskDigest::EMPTY))
+    } else if cx.places.is_none() {
         maker
             .stalled_mask()
             .filter(|mask| mask.matches(records.serial(), cx.stalled))
-            .map(|mask| mask.digest_excluding(records.place_engines(), &places, &engines))
+            .map(|mask| {
+                KeyedDigest::whole(mask.digest_excluding(
+                    records.place_engines(),
+                    &places,
+                    &engines,
+                ))
+            })
+    } else {
+        None
     };
     let hard = has_hard.then_some(HardExclusions {
         places: &places,
         engines: &engines,
         places_key: None,
+        excluded_digest,
         stalled_digest,
         written_stalled: false,
     });
@@ -769,8 +828,8 @@ fn decide_lent_hard(
     } else {
         cx
     };
-    let decision = decide_lent_inner::<false>(
-        own, request, next_cx, members, maker, late, loads, now, whole, lent,
+    let decision = decide_lent_body(
+        own, request, &next_cx, members, records, maker, late, loads, now, whole, lent,
     );
     HARD_PLACES.set(places);
     HARD_ENGINES.set(engines);
@@ -782,11 +841,12 @@ fn decide_lent_hard(
     clippy::too_many_arguments,
     reason = "shares `decide_lent` body between unexcluded calls and out-of-line native exclusions"
 )]
-fn decide_lent_inner<const CHECK_HARD: bool>(
+fn decide_lent_body(
     own: Loaded<'_, '_>,
     request: &mut Request<'_>,
-    cx: Constraints<'_>,
+    cx: &Constraints<'_>,
     members: &PoolMembers,
+    records: &PoolRecords,
     maker: &(impl RequestMaker + ?Sized),
     late: Option<&Made<'_, '_>>,
     loads: Option<&Arc<LoadSnapshot>>,
@@ -795,43 +855,6 @@ fn decide_lent_inner<const CHECK_HARD: bool>(
     lent: Option<Lent<'_>>,
 ) -> Decision {
     let spec = &own.document.spec;
-    // These two declines are repeated in `names_the_shed` in `binding_labels`: a decline added here
-    // must be added there too.
-    if cx.subset_hint.is_some() {
-        return declined(own, request, SUBSET_HINT);
-    }
-    if !cx.wire_modes.is_empty() && !cx.wire_modes.contains(members.wires()) {
-        return declined(own, request, WIRES);
-    }
-    let records = members.records(spec, &own.clock);
-    let mut meeting = None;
-    let mut held_cut = None;
-    let narrowed;
-    let cx = if cx.demands.is_none() {
-        &cx
-    } else {
-        if CHECK_HARD && cx.demands.native_realtime && cx.hard_excluded.is_none() {
-            let tried_engines = late.map_or(&[][..], |made| made.request.tried_engines);
-            if !request.facts.tried.is_empty() || !tried_engines.is_empty() {
-                return decide_lent_hard(
-                    own, request, cx, members, records, maker, late, loads, now, whole, lent,
-                );
-            }
-        }
-        match held(
-            records,
-            cx,
-            request.facts.phase,
-            &mut meeting,
-            &mut held_cut,
-        ) {
-            Ok(held) => {
-                narrowed = held;
-                &narrowed
-            }
-            Err(unmet) => return left_nobody(own, request, meeting, unmet),
-        }
-    };
     let facts = &mut request.facts;
     let mut name = [0; Session::TEXT_LEN];
     let key = if spec.engine().needs().session_in_flight {
@@ -857,7 +880,7 @@ fn decide_lent_inner<const CHECK_HARD: bool>(
         let engine = spec.engine();
         engine.every_retry_turns() && records.turns_a_retry(engine, cx)
     };
-    let decision = if facts.tried.is_empty()
+    if facts.tried.is_empty()
         || !((records.has_ranks() && !cx.demands.native_realtime)
             || (turns_retries(&whole) && !cx.has_hard_exclusions() && turned()))
     {
@@ -868,11 +891,7 @@ fn decide_lent_inner<const CHECK_HARD: bool>(
         retried(
             own, members, records, &live, facts, cx, maker, late, now, whole,
         )
-    };
-    if let Some(meeting) = meeting {
-        MEETING.set(meeting);
     }
-    decision
 }
 
 #[inline(never)]
@@ -1307,6 +1326,7 @@ fn held<'a>(
     records: &'a PoolRecords,
     cx: Constraints<'a>,
     phase: Phase,
+    cache_cut: bool,
     meeting: &'a mut Option<Vec<u32>>,
     held_cut: &'a mut Option<HeldPlaces<'a>>,
 ) -> Result<Constraints<'a>, UnmetDemand> {
@@ -1315,20 +1335,21 @@ fn held<'a>(
     if demands.is_none() {
         return Ok(cx);
     }
-    held_taking(records, cx, meeting, held_cut)
+    held_taking(records, cx, cache_cut, meeting, held_cut)
 }
 
 #[inline(never)]
 fn held_taking<'a>(
     records: &'a PoolRecords,
     cx: Constraints<'a>,
+    cache_cut: bool,
     meeting: &'a mut Option<Vec<u32>>,
     held_cut: &'a mut Option<HeldPlaces<'a>>,
 ) -> Result<Constraints<'a>, UnmetDemand> {
     if records.all_meet(cx.demands) {
         return Ok(cx);
     }
-    if cx.has_hard_exclusions() && cx.places.is_none() {
+    if (cx.has_hard_exclusions() || cache_cut) && cx.places.is_none() {
         return match records.held_to_cached(cx.demands) {
             (None, _) => Ok(cx),
             (Some(_), Some(places)) => Ok(Constraints {

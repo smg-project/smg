@@ -1967,6 +1967,13 @@ impl MaskDigest {
         self.sum = self.sum.wrapping_add(mixed);
     }
 
+    #[inline]
+    pub(crate) fn add_digest(&mut self, other: Self) {
+        self.count = self.count.wrapping_add(other.count);
+        self.xor ^= other.xor;
+        self.sum = self.sum.wrapping_add(other.sum);
+    }
+
     #[cfg(feature = "in-process")]
     #[inline]
     pub(crate) fn sub(&mut self, place: u32) {
@@ -2045,6 +2052,178 @@ impl MaskDigest {
         }
         digest
     }
+    #[cfg(all(debug_assertions, feature = "controller"))]
+    pub(crate) fn from_admitted_places_unchecked(
+        candidates: &[Candidate],
+        valid_places: &[u32],
+        slice: &[u32],
+        hard: HardExclusions<'_>,
+    ) -> Self {
+        let mut digest = Self::EMPTY;
+        for &place in slice {
+            let Ok(slot) = valid_places.binary_search(&place) else {
+                continue;
+            };
+            if candidates
+                .get(place as usize)
+                .is_some_and(|row| hard.admits(row.position, row.engine))
+            {
+                digest.add(slot as u32);
+            }
+        }
+        digest
+    }
+
+    pub(crate) fn from_hard_excluded(
+        candidates: &[Candidate],
+        projected: Option<&[u32]>,
+        engines: &Engines<'_>,
+        hard: HardExclusions<'_>,
+    ) -> Self {
+        if hard.places.is_empty() && hard.engines.is_empty() {
+            return Self::EMPTY;
+        }
+        let len = candidates.len();
+        let single_rank = engines.is_empty();
+        let mut digest = Self::EMPTY;
+        match projected {
+            Some(places) => {
+                let mut prev_e = None;
+                for &engine in hard.engines {
+                    if prev_e == Some(engine) {
+                        continue;
+                    }
+                    prev_e = Some(engine);
+                    if single_rank {
+                        if let Ok(slot) = places.binary_search(&engine) {
+                            digest.add(slot as u32);
+                        }
+                    } else {
+                        for &row in engines.rows(engine as usize) {
+                            if let Ok(slot) = places.binary_search(&row) {
+                                digest.add(slot as u32);
+                            }
+                        }
+                    }
+                }
+                let mut prev_p = None;
+                for &place in hard.places {
+                    if prev_p == Some(place) {
+                        continue;
+                    }
+                    prev_p = Some(place);
+                    let Ok(slot) = places.binary_search(&place) else {
+                        continue;
+                    };
+                    let by_engine = if hard.engines.is_empty() {
+                        false
+                    } else if single_rank {
+                        contains_sorted_u32(hard.engines, place)
+                    } else {
+                        candidates
+                            .get(place as usize)
+                            .is_some_and(|row| contains_sorted_u32(hard.engines, row.engine))
+                    };
+                    if !by_engine {
+                        digest.add(slot as u32);
+                    }
+                }
+            }
+            None => {
+                let mut prev_e = None;
+                for &engine in hard.engines {
+                    if prev_e == Some(engine) {
+                        continue;
+                    }
+                    prev_e = Some(engine);
+                    if single_rank {
+                        if (engine as usize) < len {
+                            digest.add(engine);
+                        }
+                    } else {
+                        for &row in engines.rows(engine as usize) {
+                            if (row as usize) < len {
+                                digest.add(row);
+                            }
+                        }
+                    }
+                }
+                let mut prev_p = None;
+                for &place in hard.places {
+                    if prev_p == Some(place) || (place as usize) >= len {
+                        continue;
+                    }
+                    prev_p = Some(place);
+                    let by_engine = if hard.engines.is_empty() {
+                        false
+                    } else if single_rank {
+                        contains_sorted_u32(hard.engines, place)
+                    } else {
+                        candidates
+                            .get(place as usize)
+                            .is_some_and(|row| contains_sorted_u32(hard.engines, row.engine))
+                    };
+                    if !by_engine {
+                        digest.add(place);
+                    }
+                }
+            }
+        }
+        digest
+    }
+}
+
+/// Slot-domain [`MaskDigest`] bound to either the whole pool or one borrowed `places` projection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct KeyedDigest {
+    projected: bool,
+    ptr: usize,
+    len: usize,
+    digest: MaskDigest,
+}
+
+impl KeyedDigest {
+    #[cfg(feature = "in-process")]
+    #[inline]
+    pub(crate) const fn whole(digest: MaskDigest) -> Self {
+        Self {
+            projected: false,
+            ptr: 0,
+            len: 0,
+            digest,
+        }
+    }
+
+    #[cfg(feature = "in-process")]
+    #[inline]
+    pub(crate) fn for_places(places: &[u32], digest: MaskDigest) -> Self {
+        Self {
+            projected: true,
+            ptr: places.as_ptr().addr(),
+            len: places.len(),
+            digest,
+        }
+    }
+
+    #[cfg(feature = "in-process")]
+    #[inline]
+    pub(crate) fn of(places: Option<&[u32]>, digest: MaskDigest) -> Self {
+        match places {
+            Some(slice) => Self::for_places(slice, digest),
+            None => Self::whole(digest),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn for_projection(self, projected: Option<&[u32]>) -> Option<MaskDigest> {
+        match (self.projected, projected) {
+            (false, None) => Some(self.digest),
+            (true, Some(slice)) if self.ptr == slice.as_ptr().addr() && self.len == slice.len() => {
+                Some(self.digest)
+            }
+            _ => None,
+        }
+    }
 }
 
 /// Cached rotation key bound to one exact borrowed `places` slice by address and length.
@@ -2081,7 +2260,8 @@ pub(crate) struct HardExclusions<'a> {
     pub(crate) engines: &'a [u32],
     #[cfg(feature = "in-process")]
     pub(crate) places_key: Option<KeyedPlaces>,
-    pub(crate) stalled_digest: Option<MaskDigest>,
+    pub(crate) excluded_digest: Option<KeyedDigest>,
+    pub(crate) stalled_digest: Option<KeyedDigest>,
     pub(crate) written_stalled: bool,
 }
 
@@ -2284,8 +2464,6 @@ pub struct PoolFacts<'a> {
     pub(crate) whole_key: Option<u64>,
     /// Precomputed ordered identity (`RoundRobin::set_key`) for the active `Constraints::places`.
     pub(crate) places_key: Option<u64>,
-    /// Published engine-layout identity (`PoolRecords::engines_key`) for O(k) hard-retry keying.
-    pub(crate) engines_key: Option<u64>,
 }
 
 #[cfg(test)]
