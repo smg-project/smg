@@ -61,7 +61,7 @@ impl Template {
 // reads this one place.
 const BOS: &str = "[gMASK]<sop>";
 const SYSTEM: &str = "<|system|>";
-const ASSISTANT: &str = "<|assistant|>";
+pub(crate) const ASSISTANT: &str = "<|assistant|>";
 const OBSERVATION: &str = "<|observation|>";
 const THINK_OPEN: &str = "<think>";
 const THINK_CLOSE: &str = "</think>";

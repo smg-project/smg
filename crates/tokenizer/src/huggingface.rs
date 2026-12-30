@@ -1825,6 +1825,13 @@ impl HuggingFaceTokenizer {
         let tokenizer = HfTokenizer::from(tokenizer);
         encoders.seed_native(tokenizer.get_model(), listing.as_deref(), walked);
         let glm = tokenizer_path.parent().and_then(glm::Checkpoint::load);
+        // GLM-5.3 can run on into another assistant turn, whose opener its configuration does not
+        // list as an end.
+        let eos_token_ids = with_tokenizer_eos(
+            eos_token_ids,
+            glm.as_ref()
+                .and_then(|_| tokenizer.token_to_id(glm53::ASSISTANT)),
+        );
         let mut chat_template = ChatTemplateState::from_checkpoint(
             ConfigChatTemplates {
                 default: chat_template_str,

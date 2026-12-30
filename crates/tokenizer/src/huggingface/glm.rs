@@ -1111,6 +1111,29 @@ mod tests {
         );
     }
 
+    /// GLM-4 models open `<|assistant|>` between the tool calls of one output.
+    #[test]
+    fn another_assistant_turn_ends_the_output_of_glm_5_but_not_of_glm_4() {
+        for (model_type, architecture, ends) in [
+            ("glm_moe_dsa", "GlmMoeDsaForCausalLM", true),
+            ("glm5_next", "Glm5NextForConditionalGeneration", true),
+            ("glm_loop", "GlmLoopForConditionalGeneration", true),
+            ("glm4", "Glm4ForCausalLM", false),
+            ("glm4_moe", "Glm4MoeForCausalLM", false),
+        ] {
+            let config = serde_json::json!({
+                "model_type": model_type, "architectures": [architecture], "eos_token_id": 7,
+            });
+            let tok = flash_tokenizer_with(FlashFixture {
+                config: Some(&config.to_string()),
+                ..Default::default()
+            });
+            let mut expected = vec![7];
+            expected.extend(ends.then(|| tok.token_to_id("<|assistant|>").unwrap()));
+            assert_eq!(tok.eos_token_ids(), expected, "{model_type}");
+        }
+    }
+
     /// GLM-5.4 shares the Flash template and its control vocabulary.
     #[test]
     fn glm_loop_encodes_a_user_think_close_as_text() {
