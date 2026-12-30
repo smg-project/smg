@@ -7,7 +7,10 @@ use openai_protocol::common::Tool;
 use serde_json::{json, Value};
 
 use super::{
-    schema::{alternatives, joined, keyword, shape, takes_alternatives, Definitions, Required},
+    repeated,
+    schema::{
+        alternatives, joined, keyword, kind, shape, takes_alternatives, Definitions, Required,
+    },
     words, CallMarkers, Count, Grammar, Tag,
 };
 use crate::{
@@ -167,24 +170,29 @@ fn pairs(parameters: &Value, values: Values, keys: Keys) -> Option<Grammar> {
         .unwrap_or_default();
     let required = Required::from(required);
     let definitions = Definitions::of(parameters);
+    Some(members(properties, &required, |key, schema| {
+        argument(key, schema, definitions, values, keys)
+    }))
+}
+
+fn members(
+    properties: &serde_json::Map<String, Value>,
+    required: &Required,
+    pair: impl Fn(&str, &Value) -> Grammar,
+) -> Grammar {
     let pairs: Vec<(Grammar, bool)> = properties
         .iter()
-        .map(|(key, schema)| {
-            (
-                argument(key, schema, definitions, values, keys),
-                required.holds(key),
-            )
-        })
+        .map(|(key, schema)| (pair(key, schema), required.holds(key)))
         .collect();
     let weights: Vec<(usize, bool)> = pairs
         .iter()
         .map(|(pair, required)| (pair.nodes(), *required))
         .collect();
-    Some(if takes_alternatives(&weights) {
+    if takes_alternatives(&weights) {
         alternatives(&pairs, ", ")
     } else {
         joined(&pairs, ", ")
-    })
+    }
 }
 
 /// In a dict, a value whose pointer names nothing is any JSON value, since no grammar compiles
@@ -200,16 +208,67 @@ fn argument(
         Keys::Keyword => (format!("{key}="), value(schema, definitions, values)),
         Keys::Dict => (
             format!("'{}': ", escape(key, '\'')),
-            pinned(schema, definitions, values).unwrap_or_else(|| {
-                open_json(if definitions.pointers_resolve(schema) {
-                    definitions.attached_to(schema)
-                } else {
-                    json!({})
-                })
-            }),
+            dict_value(schema, definitions, values, NESTED),
         ),
     };
     Grammar::Sequence(vec![Grammar::ConstString(key), value])
+}
+
+/// How many levels of a dict's objects and lists are written in Python's form; deeper, as JSON.
+const NESTED: usize = 4;
+
+/// An object with declared properties and a list with declared items are written as the
+/// template's `str()` of the arguments writes them, in Python's form like the rest of the dict.
+fn dict_value(
+    schema: &Value,
+    definitions: Definitions<'_>,
+    values: Values,
+    depth: usize,
+) -> Grammar {
+    let target = definitions.target_of(schema);
+    let python = depth
+        .checked_sub(1)
+        .and_then(|depth| match kind(schema, definitions)? {
+            "object" => {
+                let properties = keyword(schema, target, "properties")
+                    .and_then(Value::as_object)
+                    .filter(|properties| !properties.is_empty())?;
+                let required: Vec<&str> = keyword(schema, target, "required")
+                    .and_then(Value::as_array)
+                    .map(|names| names.iter().filter_map(Value::as_str).collect())
+                    .unwrap_or_default();
+                let pairs = members(properties, &Required::from(required), |key, schema| {
+                    Grammar::Sequence(vec![
+                        Grammar::ConstString(format!("'{}': ", escape(key, '\''))),
+                        dict_value(schema, definitions, values, depth),
+                    ])
+                });
+                Some(Grammar::Sequence(vec![
+                    Grammar::ConstString("{".to_string()),
+                    pairs,
+                    Grammar::ConstString("}".to_string()),
+                ]))
+            }
+            "array" => {
+                let items = keyword(schema, target, "items").filter(|items| items.is_object())?;
+                let item = dict_value(items, definitions, values, depth);
+                Some(Grammar::Sequence(vec![
+                    Grammar::ConstString("[".to_string()),
+                    Grammar::Optional(Box::new(repeated(item, ", "))),
+                    Grammar::ConstString("]".to_string()),
+                ]))
+            }
+            _ => None,
+        });
+    python
+        .or_else(|| pinned(schema, definitions, values))
+        .unwrap_or_else(|| {
+            open_json(if definitions.pointers_resolve(schema) {
+                definitions.attached_to(schema)
+            } else {
+                json!({})
+            })
+        })
 }
 
 fn value(schema: &Value, definitions: Definitions<'_>, values: Values) -> Grammar {
@@ -824,6 +883,25 @@ mod tests {
             );
             assert!(payload.contains(&pair), "{key}: {payload}");
         }
+    }
+
+    #[test]
+    fn a_dicts_nested_object_and_list_are_written_as_python_writes_them() {
+        let schema = value!({
+            "type": "object",
+            "properties": {
+                "env": {"type": "array", "items": {"type": "string"}},
+                "config": {
+                    "type": "object",
+                    "properties": {"tls": {"type": "boolean"}},
+                    "required": ["tls"],
+                },
+            },
+            "required": ["env", "config"],
+        });
+        let payload = dicts_payload(&[tool("deploy", schema)], true);
+        assert!(payload.contains(r#""value":"'tls': "#), "{payload}");
+        assert!(!payload.contains("json_schema"), "{payload}");
     }
 
     #[test]
