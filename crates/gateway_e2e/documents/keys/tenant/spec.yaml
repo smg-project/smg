@@ -1,0 +1,7 @@
+apiVersion: smg.policy/v1
+profiles: { main: { pick: round-robin } }
+tenants:
+  "*":
+    max_prio: 3
+bindings:
+  - profile: main

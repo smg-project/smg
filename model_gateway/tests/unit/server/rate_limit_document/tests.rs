@@ -24,8 +24,6 @@ use crate::{
 const START: &str = "default_policy:\n  tokens_per_minute: 1000\n  requests_per_minute: 60\ntenants:\n  - tenant_key: auth:team-red\n    tokens_per_minute: 500\n    requests_per_minute: 30\n";
 const NEXT: &str = r#"{"default_policy":{"tokens_per_minute":1000,"requests_per_minute":60},"tenants":[{"tenant_key":"auth:team-red","tokens_per_minute":600,"requests_per_minute":30}]}"#;
 
-/// A gateway state over a tenant rate limiter read from a start file in
-/// `dir`, the one tenant beside the default.
 fn documented_state(dir: &std::path::Path) -> Arc<AppState> {
     let path = dir.join("rate_limit.yaml");
     std::fs::write(&path, START).expect("the start file written");
@@ -49,7 +47,7 @@ fn documented_state(dir: &std::path::Path) -> Arc<AppState> {
             .conversation_item_storage(Arc::new(MemoryConversationItemStorage::new()))
             .worker_monitor(None)
             .worker_job_queue(Arc::new(OnceLock::new()))
-            .workflow_engines(Arc::new(OnceLock::new()))
+            .workflow_engines(Arc::default())
             .mcp_orchestrator(Arc::new(OnceLock::new()))
             .build()
             .expect("an app context"),
@@ -67,7 +65,6 @@ fn documented_state(dir: &std::path::Path) -> Arc<AppState> {
     })
 }
 
-/// The JSON body of `response`.
 async fn body_json(response: Response) -> serde_json::Value {
     let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
         .await
@@ -75,8 +72,6 @@ async fn body_json(response: Response) -> serde_json::Value {
     serde_json::from_slice(&bytes).expect("a JSON body")
 }
 
-/// A write of `document` against `etag` by the admin principal `ops`,
-/// as the control-plane gate hands it to the handler.
 fn write(path: &str, etag: &str, document: &str) -> Request {
     let mut request = Request::builder()
         .method("PUT")
@@ -96,13 +91,8 @@ fn write(path: &str, etag: &str, document: &str) -> Request {
     request
 }
 
-/// A client that leaves while its write is applied: the handler's future
-/// is dropped at its await of the blocking task, the task applies the
-/// revision all the same, and the applied write's log line is written
-/// under the request's span. The runtime's one blocking thread is held
-/// until the drop, so the first poll is pending by construction, and the
-/// line is awaited before the revision is read. A dry run, read to its
-/// end, logs nothing.
+/// The runtime's one blocking thread is held until the drop, so the first poll is pending by
+/// construction.
 #[traced_test]
 #[test]
 fn a_write_whose_client_leaves_still_logs_its_application() {
@@ -160,9 +150,6 @@ fn a_write_whose_client_leaves_still_logs_its_application() {
     });
 }
 
-/// A dry-run key spelt any other way is refused by name with nothing
-/// applied: a current `If-Match` and a valid document ride along, and the
-/// revision stays where it was.
 #[tokio::test]
 async fn a_misspelt_dry_run_key_is_refused_by_name_and_applies_nothing() {
     let dir = tempfile::tempdir().expect("a temp dir");

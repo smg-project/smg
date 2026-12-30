@@ -1,10 +1,5 @@
 use super::{FrameBudget, HeaderSet};
 
-/// A plugin that states no budget takes the default frame, clamped to
-/// the request's as a stated one is: under a request with no budget,
-/// which a stage is shown as the widest, under a larger frame and under
-/// a smaller one. A stated budget is the plugin's own on both sides of
-/// the default, and a request whose budget is gone gets no frame.
 #[test]
 fn a_plugin_with_no_budget_takes_the_default_frame_clamped_to_the_requests() {
     let default = FrameBudget::DEFAULT_MICROS;

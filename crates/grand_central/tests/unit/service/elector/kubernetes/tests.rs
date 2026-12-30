@@ -14,15 +14,10 @@ use crate::service::elector::{ElectionSettings, Elector, TickOutcome};
 
 const S: Duration = Duration::from_secs(1);
 
-/// How far ahead of the clock a case that steps through a wait starts its
-/// instants: the elector dates a first sight at the later of the caller's
-/// instant and its own clock, and an instant the real clock overtakes
-/// moves the wait.
+/// The elector dates a first sight at the later of the caller's instant and its own clock, so
+/// instants start ahead of the real clock.
 const AHEAD: Duration = S.saturating_mul(3_600);
 
-/// One `Lease` on an API server in this process: the three calls the
-/// backend makes, the resource version that makes a write conditional,
-/// and the answers a real server gives.
 struct Server {
     namespace: String,
     name: String,
@@ -33,11 +28,8 @@ struct Server {
 struct State {
     object: Option<Lease>,
     version: u64,
-    /// Writes that land and then answer 503, while above zero.
     lost_answers: u32,
-    /// Reads answered 403, while set.
     forbidden: bool,
-    /// Every request's method and path, in order.
     calls: Vec<String>,
 }
 
@@ -67,7 +59,6 @@ impl Server {
         })
     }
 
-    /// A client whose every request this server answers.
     fn client(self: &Arc<Self>) -> Client {
         let server = Arc::clone(self);
         let service = tower::service_fn(move |request: Request<Body>| {
@@ -121,8 +112,6 @@ impl Server {
         }
     }
 
-    /// An operator's label edit: the object's version moves, its record
-    /// does not.
     fn touch(&self) {
         let mut state = self.state.lock();
         let mut object = state.object.take().expect("an object to touch");
@@ -135,8 +124,6 @@ impl Server {
         state.store(object);
     }
 
-    /// An operator's deletion: the object is gone, whatever version a
-    /// candidate read last.
     fn delete(&self) {
         self.state.lock().object = None;
     }
@@ -163,8 +150,7 @@ fn failure(status: StatusCode, reason: &str) -> Response<Body> {
     json(status, &body)
 }
 
-/// A runtime, a server and the backends over it. The runtime outlives
-/// every backend declared after the cell.
+/// The runtime outlives every backend declared after the cell.
 pub(in crate::service::elector) struct Cell {
     runtime: Runtime,
     server: Arc<Server>,
@@ -207,6 +193,7 @@ fn record(holder: &str, term: u64, renewed_at_micros: u64) -> LeaseRecord {
         acquired_at_micros: 1_700_000_000_000_001,
         renewed_at_micros,
         duration_ms: 3_000,
+        ..LeaseRecord::default()
     }
 }
 
@@ -245,21 +232,29 @@ fn a_record_round_trips_through_the_lease_object() {
             .map(String::as_str),
         Some("1")
     );
-    // A release: no holder, no duration, the term kept.
     let released = LeaseRecord {
         holder: String::new(),
-        duration_ms: 0,
         renewed_at_micros: 1_700_000_000_000_003,
+        duration_ms: 0,
+        released_by: Some((first.holder.clone(), first.term)),
         ..first.clone()
     };
     assert_eq!(
         backend.write(Some(&first), &released).expect("release"),
         ConditionalWriteOutcome::Done
     );
-    assert_eq!(backend.read().expect("read"), Some(released));
-    let spec = cell.server.object().spec.expect("a spec");
+    assert_eq!(backend.read().expect("read"), Some(released.clone()));
+    let mut object = cell.server.object();
+    let spec = object.spec.as_mut().expect("a spec");
     assert_eq!(spec.holder_identity, None);
     assert_eq!(spec.lease_duration_seconds, None);
+    spec.acquire_time = micro_time(first.acquired_at_micros + 1).expect("a different stamp");
+    assert_eq!(
+        backend.record_of(&object).expect("old writer").released_by,
+        None
+    );
+    backend.write(Some(&released), &first).expect("take");
+    assert_eq!(backend.read().expect("read"), Some(first));
     assert!(cell
         .server
         .calls()
@@ -268,9 +263,35 @@ fn a_record_round_trips_through_the_lease_object() {
 }
 
 #[test]
+fn a_release_without_the_term_annotation_cannot_confirm_another_holders_frame() {
+    let cell = Cell::new();
+    let mut standby = cell.candidate("b@host:2");
+    let mut c = cell.candidate("c@host:3");
+    let at = Instant::now() + AHEAD;
+    c.lead_at(at);
+    let earlier = LeaseRecord {
+        holder: "a@host:1".to_owned(),
+        ..c.observed().expect("c's take").clone()
+    };
+    standby.observe(Some(&earlier), at);
+    assert!(c.release().expect("c's release"));
+    let mut object = cell.server.object();
+    object
+        .metadata
+        .annotations
+        .as_mut()
+        .expect("annotations")
+        .remove(TERM_ANNOTATION)
+        .expect("the release had a term");
+    let release = cell.backend().record_of(&object).expect("read");
+    assert_eq!(release.term, 0);
+    assert_eq!(release.released_by, Some(("c@host:3".to_owned(), 1)));
+    assert_eq!(standby.lease_take(Some(&release)), None);
+}
+
+#[test]
 fn an_object_without_a_record_is_a_released_lease() {
     let cell = Cell::new();
-    // A chart created the object; nothing has held it.
     cell.server.state.lock().store(Lease {
         metadata: ObjectMeta {
             name: Some("controller".to_string()),
@@ -286,9 +307,8 @@ fn an_object_without_a_record_is_a_released_lease() {
     let mut a = cell.candidate("a@host:1");
     let t0 = Instant::now() + AHEAD;
     assert_eq!(a.tick(t0).expect("take"), TickOutcome::Acquired { term: 1 });
-    // Term zero is no holder's word, and an apply that replaces the
-    // object leaves this shape under a live leader: the fence stays
-    // closed for one renew deadline, as over no record.
+    // Term zero is no holder's word, and an apply that replaces the object leaves this shape under
+    // a live leader: the fence stays closed for one renew deadline.
     assert_eq!(a.fence().leader_term(t0), None);
     let calls = cell.server.calls();
     assert!(calls.iter().any(|call| call.starts_with("PUT ")));
@@ -337,9 +357,8 @@ fn an_object_deleted_between_the_read_and_the_write_is_a_move() {
         ConditionalWriteOutcome::Done
     );
     assert_eq!(a.read().expect("read"), Some(first.clone()));
-    // An operator deletes the object under the holder: the renewal's
-    // replace answers 404, the re-read finds nothing, and the write is
-    // a move, never a recreation under the version read before it.
+    // An operator deletes the object under the holder: the renewal's replace answers 404, the
+    // re-read finds nothing, and the write is a move, never a recreation.
     cell.server.delete();
     assert_eq!(
         a.write(Some(&first), &record("a@host:1", 1, 11))
@@ -359,6 +378,61 @@ fn an_object_deleted_between_the_read_and_the_write_is_a_move() {
         ConditionalWriteOutcome::Done,
         "the next take creates the object afresh"
     );
+}
+
+#[test]
+fn a_recreated_lease_with_the_same_record_requires_a_new_take() -> Result<(), ElectError> {
+    for term in [0, 40] {
+        let cell = Cell::new();
+        let mut holder = cell.backend();
+        let release = LeaseRecord::term_only(term);
+        holder.write(None, &release)?;
+        let saved = cell.server.object();
+        let mut slow = cell.backend();
+        assert_eq!(slow.read()?, Some(release.clone()));
+        let taken = record("a", term + 1, 10);
+        holder.write(Some(&release), &taken)?;
+        cell.server.delete();
+        cell.server.state.lock().store(saved);
+        assert_eq!(
+            slow.write(Some(&release), &record("b", taken.term, 11))?,
+            ConditionalWriteOutcome::Moved,
+            "term {term}"
+        );
+        assert_eq!(slow.read()?, Some(release));
+    }
+    Ok(())
+}
+
+#[cfg(feature = "controller")]
+#[test]
+fn a_missing_lease_gets_a_version_before_the_clock_sets_the_term() -> Result<(), ElectError> {
+    use std::time::UNIX_EPOCH;
+
+    use crate::service::elector::TERMS_FROM;
+
+    let cell = Cell::new();
+    let mut candidate = cell.candidate("a");
+    let server = Arc::clone(&cell.server);
+    candidate.starts_at(40, move || {
+        let second = if server.state.lock().object.is_some() {
+            44
+        } else {
+            40
+        };
+        UNIX_EPOCH + TERMS_FROM + Duration::from_secs(second)
+    })?;
+    let now = Instant::now() + AHEAD;
+    assert_eq!(candidate.tick(now)?, TickOutcome::Acquired { term: 45 });
+    assert_eq!(candidate.fence().leader_term(now), None);
+    assert_eq!(
+        cell.server
+            .object()
+            .spec
+            .and_then(|spec| spec.lease_transitions),
+        Some(0)
+    );
+    Ok(())
 }
 
 #[test]
@@ -424,11 +498,6 @@ fn a_write_that_landed_with_a_lost_answer_is_adopted_on_the_next_tick() {
         a.tick(t0 + S).expect("own"),
         TickOutcome::Acquired { term: 1 }
     );
-    // No Lease record stood at the attempt, and an attempt in doubt
-    // dates nothing: the fence opens one renew deadline after the write
-    // that made the take this run's own. The take alone carries it
-    // nowhere, and with one renewal behind it the fence opens by
-    // itself, at no step.
     assert_eq!(a.fence().leader_term(t0 + 3 * S), None);
     assert_eq!(
         a.tick(t0 + 2 * S).expect("renew"),
@@ -461,9 +530,8 @@ fn a_duration_with_a_fraction_of_a_second_is_refused() {
 
 #[test]
 fn a_release_inside_the_takes_wait_is_written_in_whole_seconds() {
-    // The wait such a release hands on is what its take still owed, and
-    // the spec stores whole seconds: a wait with a fraction rounds up,
-    // the safe side of a wait, where a holder's duration is refused.
+    // The spec stores whole seconds: a wait with a fraction rounds up, the safe side of a wait,
+    // where a holder's duration is refused.
     let cell = Cell::new();
     let settings = ElectionSettings {
         duration: Duration::from_secs(3),
@@ -482,8 +550,49 @@ fn a_release_inside_the_takes_wait_is_written_in_whole_seconds() {
     assert!(a.release().expect("release"));
     let spec = cell.server.object().spec.expect("a spec");
     assert_eq!(spec.holder_identity, None);
-    // Half a second of the take's second and a half was still owed.
     assert_eq!(spec.lease_duration_seconds, Some(1));
+}
+
+#[test]
+fn a_term_raise_before_the_next_read_preserves_the_rounded_release_wait() {
+    let cell = Cell::new();
+    let start = Instant::now() + AHEAD;
+    for (elapsed_ms, named, stored_ms) in [
+        (2_000, true, 1_000),
+        (2_000, false, 0),
+        (1_999, false, 1_000),
+        (1_000, false, 1_000),
+        (999, false, 2_000),
+    ] {
+        let mut a = cell.candidate("a@host:1");
+        a.tick(start).expect("take");
+        let at = start + Duration::from_millis(elapsed_ms);
+        a.tick(at).expect("renew");
+        if named {
+            assert!(a.names_a_successor());
+        }
+        assert!(a.step_down(None, at).expect("release"));
+        for (term, label_changed) in [(3, false), (5, true)] {
+            if label_changed {
+                cell.server.touch();
+            }
+            assert!(!a.step_down(Some(term), at).expect("raise"));
+            let stored = cell.backend().read().expect("read").expect("release");
+            assert_eq!(
+                (stored.term, stored.duration_ms),
+                (term, stored_ms),
+                "{elapsed_ms} ms after the take, named {named}"
+            );
+            assert_eq!(stored.released_by, Some(("a@host:1".to_owned(), 1)));
+        }
+        let mut changed = cell.server.object();
+        changed.spec.as_mut().expect("spec").lease_duration_seconds = Some(3);
+        cell.server.state.lock().store(changed);
+        assert!(!a.step_down(Some(7), at).expect("the wait changed"));
+        let stored = cell.backend().read().expect("read").expect("release");
+        assert_eq!((stored.term, stored.duration_ms), (5, 3_000));
+        cell.server.delete();
+    }
 }
 
 #[test]
@@ -504,8 +613,6 @@ fn two_candidates_elect_over_one_lease_object() {
         a.tick(t0 + S).expect("renew"),
         TickOutcome::Renewed { term: 1 }
     );
-    // The holder stalls; b takes the lease once the record stood still
-    // for its duration from b's first sight of the renewal.
     let first_sight = t0 + S + S / 2;
     assert!(matches!(
         b.tick(first_sight).expect("follow"),

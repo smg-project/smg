@@ -6,11 +6,18 @@ and the backend registry (BACKEND_ARG_ADDERS, BACKEND_CHOICES, DEFAULT_BACKEND).
 """
 
 import argparse
+import importlib
+import os
 import signal
+import socket
 import subprocess
+import sys
+import tempfile
+import types
 from unittest.mock import MagicMock, patch
 
 import pytest
+from smg.router_args import RouterArgs
 from smg.serve import (
     BACKEND_ARG_ADDERS,
     BACKEND_CHOICES,
@@ -22,17 +29,37 @@ from smg.serve import (
     TrtllmWorkerLauncher,
     VllmWorkerLauncher,
     _add_trtllm_stub_args,
+    _add_vllm_frontend_args,
     _find_available_ports,
     _grpc_health_check,
     _http_health_check,
     _import_backend_args,
+    _is_ipc_socket_free,
     _is_port_available,
-    _reject_handshake_port_collisions,
     _zmq_handshake_port,
     _zmq_ipc_url,
     add_serve_args,
     parse_serve_args,
 )
+
+
+@pytest.fixture(autouse=True)
+def _no_inherited_environment(monkeypatch):
+    # Variables from the developer's shell would change what parses, how the
+    # gateway's secrets resolve and which ports the workers take.
+    for name in (
+        "SMG_API_KEY",
+        "SMG_API_KEY_FILE",
+        "VLLM_API_KEY",
+        "SMG_POSTGRES_DB_URL",
+        "SMG_POSTGRES_DB_URL_FILE",
+        "POSTGRES_DB_URL",
+        "SMG_REDIS_URL",
+        "SMG_REDIS_URL_FILE",
+        "REDIS_URL",
+        *(f"SMG_{backend.upper()}_SERVICER_METRICS_PORT" for backend in BACKEND_LAUNCHERS),
+    ):
+        monkeypatch.delenv(name, raising=False)
 
 
 class TestBackendRegistry:
@@ -198,6 +225,83 @@ class TestImportBackendArgs:
         assert exc_info.value.code == 2
 
 
+class TestAddVllmFrontendArgs:
+    """FrontendArgs is found wherever the installed vLLM release keeps it."""
+
+    @staticmethod
+    def _fake_vllm_modules(frontend_module: str) -> dict:
+        class FrontendArgs:
+            @classmethod
+            def add_cli_args(cls, parser):
+                parser.add_argument("--tool-call-parser")
+
+        modules = {}
+        names = ["vllm", "vllm.entrypoints", f"vllm.entrypoints.{frontend_module}"]
+        for name in names:
+            module = types.ModuleType(name)
+            module.__path__ = []
+            modules[name] = module
+        cli_args = types.ModuleType(f"vllm.entrypoints.{frontend_module}.cli_args")
+        setattr(cli_args, "FrontendArgs", FrontendArgs)
+        modules[cli_args.__name__] = cli_args
+        setattr(modules["vllm"], "entrypoints", modules["vllm.entrypoints"])
+        setattr(modules["vllm.entrypoints"], frontend_module, modules[names[2]])
+        setattr(modules[names[2]], "cli_args", cli_args)
+        return modules
+
+    @staticmethod
+    def _without_real_vllm():
+        for name in [n for n in sys.modules if n == "vllm" or n.startswith("vllm.")]:
+            del sys.modules[name]
+
+    @pytest.mark.parametrize("frontend_module", ["common", "launchers", "openai"])
+    def test_registers_frontend_flags(self, frontend_module):
+        fake = self._fake_vllm_modules(frontend_module)
+        with patch.dict(sys.modules):
+            self._without_real_vllm()
+            sys.modules.update(fake)
+            parser = argparse.ArgumentParser()
+            _add_vllm_frontend_args(parser)
+        args = parser.parse_args(["--tool-call-parser", "hermes"])
+        assert args.tool_call_parser == "hermes"
+
+    def test_no_vllm_registers_nothing(self):
+        with patch.dict(sys.modules):
+            self._without_real_vllm()
+            sys.modules["vllm"] = None  # type: ignore[assignment]
+            parser = argparse.ArgumentParser()
+            _add_vllm_frontend_args(parser)
+        assert parser.parse_args([]) == argparse.Namespace()
+
+    def test_installed_vllm_without_frontend_args_warns(self, caplog):
+        """A vLLM that moved FrontendArgs again is named, not left to "unrecognized arguments"."""
+        fake = self._fake_vllm_modules("common")
+        del fake["vllm.entrypoints.common.cli_args"]
+        with patch.dict(sys.modules), caplog.at_level("WARNING", logger="smg.serve"):
+            self._without_real_vllm()
+            sys.modules.update(fake)
+            _add_vllm_frontend_args(argparse.ArgumentParser())
+        assert "vllm.entrypoints.common.cli_args" in caplog.text
+
+    def test_fault_inside_frontend_module_propagates(self):
+        """A dependency missing inside an installed frontend module is not "absent"."""
+        fake = self._fake_vllm_modules("common")
+        broken = ModuleNotFoundError("No module named 'some_dep'", name="some_dep")
+        real_import = importlib.import_module
+
+        def _import(name, *a, **kw):
+            if name == "vllm.entrypoints.common.cli_args":
+                raise broken
+            return real_import(name, *a, **kw)
+
+        with patch.dict(sys.modules), patch("smg.serve.importlib.import_module", _import):
+            self._without_real_vllm()
+            sys.modules.update(fake)
+            with pytest.raises(ModuleNotFoundError) as exc_info:
+                _add_vllm_frontend_args(argparse.ArgumentParser())
+        assert exc_info.value is broken
+
+
 class TestAddTrtllmStubArgs:
     """Test the TRT-LLM stub argument group."""
 
@@ -289,6 +393,15 @@ class TestParseServeArgs:
         assert args.router_pd_disaggregation is False
         assert args.router_disable_retries is False
 
+    @pytest.mark.parametrize("backend", ["trtllm", "tokenspeed"])
+    @pytest.mark.parametrize("switch", ["--router-print-policy-spec", "--print-policy-spec"])
+    def test_a_policy_spec_switch_is_refused_and_reaches_no_worker(self, backend, switch, capsys):
+        # These backends hand unknown tokens to the worker command.
+        with pytest.raises(SystemExit) as refused:
+            parse_serve_args(["--backend", backend, switch])
+        assert refused.value.code == 2
+        assert f"{switch} is taken by smg launch alone" in capsys.readouterr().err
+
     def test_default_backend_is_sglang_exits(self):
         """Default backend (sglang) is not installed, so should exit with error."""
         with pytest.raises(SystemExit) as exc_info:
@@ -342,6 +455,427 @@ class TestParseServeArgs:
         assert "--enable-auto-tool-choice" in backend_args
         assert "--tool-call-parser" in backend_args
         assert "minimax_m2" in backend_args
+
+    def test_vllm_http_frontend_keeps_gateway_listener_and_one_api_key(self):
+        """The vLLM frontend's own --host/--port and list --api-key do not reach the gateway."""
+
+        def _mock_vllm_args(backend, parser):
+            parser.add_argument("--model", type=str)
+
+        def _mock_vllm_frontend_args(parser):
+            # The shapes vLLM 0.31 registers.
+            parser.add_argument("--host", type=str, default=None)
+            parser.add_argument("--port", type=int, default=8000)
+            parser.add_argument("--api-key", type=str, nargs="+", default=None)
+
+        argv = ["--backend", "vllm", "--connection-mode", "http", "--model", "/tmp/model"]
+        with (
+            patch("smg.serve._import_backend_args", side_effect=_mock_vllm_args),
+            patch("smg.serve._add_vllm_frontend_args", side_effect=_mock_vllm_frontend_args),
+        ):
+            _, args, _ = parse_serve_args(argv)
+            _, keyed, _ = parse_serve_args([*argv, "--api-key", "k1", "k2"])
+
+        assert (args.host, args.port) == ("127.0.0.1", 8080)
+        router_args = RouterArgs.from_cli_args(args, use_router_prefix=True)
+        assert (router_args.host, router_args.port) == ("127.0.0.1", 8080)
+        assert RouterArgs.from_cli_args(keyed, use_router_prefix=True).api_key == "k1"
+
+    def test_sglang_keeps_gateway_listener_defaults(self):
+        """SGLang's own --host/--port defaults do not replace the gateway's."""
+
+        def _mock_sglang_args(backend, parser):
+            # The shapes SGLang registers for its server.
+            parser.add_argument("--model-path", type=str)
+            parser.add_argument("--host", type=str, default="127.0.0.1")
+            parser.add_argument("--port", type=int, default=30000)
+
+        argv = ["--backend", "sglang", "--model-path", "/tmp/model"]
+        with patch("smg.serve._import_backend_args", side_effect=_mock_sglang_args):
+            _, args, _ = parse_serve_args(argv)
+            _, given, _ = parse_serve_args([*argv, "--port", "9000"])
+
+        assert (args.host, args.port) == ("127.0.0.1", 8080)
+        assert given.port == 9000
+
+    @pytest.mark.parametrize(
+        ("keys", "gateway_key", "accepted"),
+        [
+            (["k1", "k2"], "k2", True),
+            (["k1", "k2"], "other", False),
+            ([], "other", True),
+        ],
+    )
+    def test_vllm_http_gateway_key_must_be_a_worker_key(self, keys, gateway_key, accepted):
+        """A gateway key the workers reject would fail every request with 401."""
+
+        def _mock_vllm_args(backend, parser):
+            parser.add_argument("--model", type=str)
+
+        def _mock_vllm_frontend_args(parser):
+            parser.add_argument("--api-key", type=str, nargs="+", default=None)
+
+        argv = ["--backend", "vllm", "--connection-mode", "http", "--model", "/tmp/model"]
+        argv += ["--router-api-key", gateway_key]
+        if keys:
+            argv += ["--api-key", *keys]
+        with (
+            patch("smg.serve._import_backend_args", side_effect=_mock_vllm_args),
+            patch("smg.serve._add_vllm_frontend_args", side_effect=_mock_vllm_frontend_args),
+        ):
+            if accepted:
+                _, args, _ = parse_serve_args(argv)
+                assert args.router_api_key == gateway_key
+            else:
+                with pytest.raises(SystemExit):
+                    parse_serve_args(argv)
+
+    @pytest.mark.parametrize(
+        ("extra", "env", "accepted"),
+        [
+            # The gateway key from the environment, with no fallback to --api-key.
+            (["--router-disable-arg-fallback", "--api-key", "a", "b"], {"SMG_API_KEY": "z"}, False),
+            (["--router-disable-arg-fallback", "--api-key", "a", "b"], {"SMG_API_KEY": "b"}, True),
+            # No gateway key: its registration read of /v1/models would get 401.
+            (["--router-disable-arg-fallback", "--api-key", "a", "b"], {}, False),
+            # The worker's key from its own environment.
+            ([], {"VLLM_API_KEY": "w"}, False),
+            (["--router-api-key", "z"], {"VLLM_API_KEY": "w"}, False),
+            (["--router-api-key", "w"], {"VLLM_API_KEY": "w"}, True),
+            # An explicit --api-key list wins over VLLM_API_KEY, as in vLLM; one
+            # with no usable entry leaves the worker without keys.
+            (["--api-key", ""], {"VLLM_API_KEY": "w"}, True),
+            # The gateway's own sources replace the borrowed worker key.
+            (["--api-key", "a", "b"], {"SMG_API_KEY": "z"}, False),
+            (["--api-key", "a", "b"], {"SMG_API_KEY": "b"}, True),
+            # No key a client could present, the worker's or the gateway's own.
+            (["--api-key", " a"], {}, False),
+            (["--api-key", "valid", "k\u00e4"], {"SMG_API_KEY": "k\u00e4"}, False),
+        ],
+    )
+    def test_vllm_http_gateway_key_from_any_source(self, extra, env, accepted, monkeypatch):
+        """The gateway key is checked as it resolves, not only as the flag gives it."""
+        for name, value in env.items():
+            monkeypatch.setenv(name, value)
+        argv = ["--backend", "vllm", "--connection-mode", "http", "--model", "/tmp/model", *extra]
+        with (
+            patch("smg.serve._import_backend_args", side_effect=self._mock_model_arg),
+            patch("smg.serve._add_vllm_frontend_args", side_effect=self._mock_api_key_arg),
+        ):
+            if accepted:
+                parse_serve_args(argv)
+            else:
+                with pytest.raises(SystemExit):
+                    parse_serve_args(argv)
+
+    @pytest.mark.parametrize(
+        "file_flags",
+        [
+            ["--router-tenant-api-keys-file"],
+            ["--router-control-plane-api-keys-file"],
+            ["--router-history-backend", "redis", "--router-redis-url-file"],
+            ["--router-history-backend", "postgres", "--router-postgres-db-url-file"],
+        ],
+    )
+    def test_http_parsing_reads_no_secret_file(self, file_flags):
+        """The gateway reads its secret files once, when it starts: a pipe still holds them after parsing."""
+        read_end, write_end = os.pipe()
+        os.write(write_end, b"a\n")
+        os.close(write_end)
+        secret_file = f"/dev/fd/{read_end}"
+        argv = ["--backend", "vllm", "--connection-mode", "http", "--model", "/tmp/model"]
+        argv += ["--api-key", "a", *file_flags, secret_file]
+        try:
+            with (
+                patch("smg.serve._import_backend_args", side_effect=self._mock_model_arg),
+                patch("smg.serve._add_vllm_frontend_args", side_effect=self._mock_api_key_arg),
+            ):
+                parse_serve_args(argv)
+            assert os.read(read_end, 16) == b"a\n"
+        finally:
+            os.close(read_end)
+
+    @pytest.mark.parametrize(
+        ("file_key", "extra", "env", "accepted"),
+        [
+            ("a", ["--api-key", "a", "b"], {}, True),
+            ("z", ["--api-key", "a", "b"], {}, False),
+            ("w", [], {"VLLM_API_KEY": "w"}, True),
+            ("z", [], {"VLLM_API_KEY": "w"}, False),
+            ("k\u00e4", ["--api-key", "valid", "k\u00e4"], {}, False),
+        ],
+    )
+    def test_vllm_http_gateway_key_file_must_hold_a_worker_key(
+        self, file_key, extra, env, accepted, tmp_path, monkeypatch
+    ):
+        """With keyed workers, the key the gateway's file holds is checked like any other."""
+        key_file = tmp_path / "key"
+        key_file.write_text(f"{file_key}\n", encoding="utf-8")
+        for name, value in env.items():
+            monkeypatch.setenv(name, value)
+        argv = ["--backend", "vllm", "--connection-mode", "http", "--model", "/tmp/model", *extra]
+        argv += ["--router-api-key-file", str(key_file)]
+        with (
+            patch("smg.serve._import_backend_args", side_effect=self._mock_model_arg),
+            patch("smg.serve._add_vllm_frontend_args", side_effect=self._mock_api_key_arg),
+        ):
+            if accepted:
+                parse_serve_args(argv)
+            else:
+                with pytest.raises(SystemExit):
+                    parse_serve_args(argv)
+
+    def test_vllm_http_gateway_starts_with_the_key_file_value_it_checked(self, monkeypatch):
+        """One read: the gateway gets the value checked against the workers, not the file again."""
+        read_end, write_end = os.pipe()
+        os.write(write_end, b"a\n")
+        os.close(write_end)
+        monkeypatch.setenv("SMG_API_KEY_FILE", f"/dev/fd/{read_end}")
+        argv = ["--backend", "vllm", "--connection-mode", "http", "--model", "/tmp/model"]
+        argv += ["--api-key", "a", "--data-parallel-size", "1"]
+        try:
+            with (
+                patch("smg.serve._import_backend_args", side_effect=self._mock_model_arg),
+                patch("smg.serve._add_vllm_frontend_args", side_effect=self._mock_api_key_arg),
+            ):
+                _, args, _ = parse_serve_args(argv)
+            orch = ServeOrchestrator("vllm", args, [])
+            orch.workers = [(MagicMock(), 31000)]
+            router_args = orch._build_router_args()
+        finally:
+            os.close(read_end)
+        assert (router_args.api_key, router_args.api_key_file) == ("a", None)
+
+    @pytest.mark.parametrize(("key_at_start", "accepted"), [("a", True), ("b", True), ("c", False)])
+    def test_vllm_http_gateway_starts_with_the_checked_key_beside_its_key_file(
+        self, key_at_start, accepted, tmp_path
+    ):
+        """The gateway starts with its key file's key read last, if the workers accept it."""
+        key_file = tmp_path / "key"
+        key_file.write_text("a\n", encoding="utf-8")
+        argv = ["--backend", "vllm", "--connection-mode", "http", "--model", "/tmp/model"]
+        argv += ["--api-key", "a", "b", "--router-api-key-file", str(key_file)]
+        argv += ["--data-parallel-size", "1"]
+        with (
+            patch("smg.serve._import_backend_args", side_effect=self._mock_model_arg),
+            patch("smg.serve._add_vllm_frontend_args", side_effect=self._mock_api_key_arg),
+        ):
+            _, args, _ = parse_serve_args(argv)
+        key_file.write_text(f"{key_at_start}\n", encoding="utf-8")
+        orch = ServeOrchestrator("vllm", args, [])
+        orch.workers = [(MagicMock(), 31000)]
+        if accepted:
+            router_args = orch._build_router_args()
+            assert (router_args.api_key, router_args.api_key_file) == (key_at_start, str(key_file))
+        else:
+            with pytest.raises(ValueError, match="no longer holds a key the workers accept"):
+                orch._build_router_args()
+
+    def test_sglang_http_ignores_vllm_api_key(self, monkeypatch):
+        """VLLM_API_KEY is vLLM's; an SGLang worker does not read it."""
+        monkeypatch.setenv("VLLM_API_KEY", "w")
+
+        def _mock_sglang_args(backend, parser):
+            parser.add_argument("--model-path", type=str)
+
+        argv = ["--backend", "sglang", "--connection-mode", "http", "--model-path", "/tmp/model"]
+        with patch("smg.serve._import_backend_args", side_effect=_mock_sglang_args):
+            parse_serve_args(argv)
+
+    @pytest.mark.parametrize(
+        ("given", "env", "api_key", "api_key_file"),
+        [
+            # The worker keys lend the first one a client could present.
+            ({"api_key": [None, "", "k2"]}, {}, "k2", None),
+            ({"api_key": [" k1", "k1 ", "k2"]}, {}, "k2", None),
+            ({"api_key": ["k\n1", "k\u00e41", "k2"]}, {}, "k2", None),
+            ({"api_key": "k1"}, {}, "k1", None),
+            # Any source of the gateway's own replaces the borrowed key.
+            ({"api_key": ["k1"], "router_api_key": "g"}, {}, "g", None),
+            ({"api_key": ["k1"]}, {"SMG_API_KEY": "e"}, "e", None),
+            ({"api_key": ["k1"], "router_api_key_file": "/run/key"}, {}, None, "/run/key"),
+            ({"api_key": ["k1"]}, {"SMG_API_KEY_FILE": "/run/key"}, None, "/run/key"),
+        ],
+    )
+    def test_gateway_key_source(self, given, env, api_key, api_key_file, monkeypatch):
+        """The gateway's key: its own source first, else the first worker key a client can present."""
+        for name, value in env.items():
+            monkeypatch.setenv(name, value)
+        args = argparse.Namespace(connection_mode="http", **given)
+        router_args = RouterArgs.from_cli_args(args, use_router_prefix=True)
+        assert (router_args.api_key, router_args.api_key_file) == (api_key, api_key_file)
+
+    @pytest.mark.parametrize(
+        ("given", "env", "named"),
+        [
+            (
+                {"api_key": ["k1"], "router_api_key": "g", "router_api_key_file": "/run/key"},
+                {},
+                "by --router-api-key (or SMG_API_KEY) and by --router-api-key-file",
+            ),
+            (
+                {"router_api_key": "g"},
+                {"SMG_API_KEY_FILE": "/run/key"},
+                "by --router-api-key (or SMG_API_KEY) and by --router-api-key-file",
+            ),
+            (
+                {"router_tenant_api_key": ["t:k"], "router_tenant_api_keys_file": "/run/t"},
+                {},
+                "by --router-tenant-api-key (or SMG_TENANT_API_KEYS) and by"
+                " --router-tenant-api-keys-file",
+            ),
+        ],
+    )
+    def test_key_given_twice_names_the_flags_serve_takes(self, given, env, named, monkeypatch):
+        """A key given twice is refused by serve's --router-* names, not the worker's --api-key."""
+        for name, value in env.items():
+            monkeypatch.setenv(name, value)
+        args = argparse.Namespace(connection_mode="http", **given)
+        with pytest.raises(ValueError, match="given twice") as refusal:
+            RouterArgs.from_cli_args(args, use_router_prefix=True)
+        assert named in str(refusal.value)
+
+    @pytest.mark.parametrize(
+        ("given", "env"),
+        [
+            # The worker keys, none of which a client can send.
+            ({"api_key": [" k1"]}, {}),
+            ({"api_key": " k1"}, {}),
+            ({"api_key": " "}, {}),
+            ({"api_key": ["k\n1", "k\u00e41"]}, {}),
+            # The gateway's own key, from each of its sources.
+            ({"api_key": ["k\u00e4"], "router_api_key": "k\u00e4"}, {}),
+            ({"api_key": ["valid", "k\u00e4"]}, {"SMG_API_KEY": "k\u00e4"}),
+            ({"router_api_key": " g"}, {}),
+            ({}, {"SMG_API_KEY": " "}),
+        ],
+    )
+    def test_keys_no_client_can_present_are_refused(self, given, env, monkeypatch):
+        """Whatever its source, the gateway's key is one a client can send as a bearer token."""
+        for name, value in env.items():
+            monkeypatch.setenv(name, value)
+        args = argparse.Namespace(connection_mode="grpc", **given)
+        with pytest.raises(ValueError, match="Bearer"):
+            RouterArgs.from_cli_args(args, use_router_prefix=True)
+
+    def test_unpresentable_worker_keys_are_fixed_at_the_worker_first(self):
+        """HTTP workers are sent the gateway's key, so only a worker key a client can send helps."""
+        args = argparse.Namespace(connection_mode="http", api_key=[" padded"])
+        with pytest.raises(ValueError, match="give the workers one"):
+            RouterArgs.from_cli_args(args, use_router_prefix=True)
+
+    @pytest.mark.parametrize("store", ["redis", "postgres"])
+    def test_unreadable_store_url_file_names_the_flag_serve_takes(self, store, tmp_path):
+        """The refusal names serve's --router-* flag, not the unprefixed one serve lacks."""
+        flag = {"redis": "redis-url-file", "postgres": "postgres-db-url-file"}[store]
+        args = argparse.Namespace(
+            connection_mode="http",
+            router_history_backend=store,
+            **{f"router_{flag.replace('-', '_')}": str(tmp_path / "missing")},
+        )
+        with pytest.raises(ValueError, match=f"^--router-{flag} "):
+            RouterArgs.from_cli_args(args, use_router_prefix=True)
+
+    @pytest.mark.parametrize("connection_mode", ["grpc", "http"])
+    def test_sglang_unpresentable_worker_key_stops_serve(self, connection_mode, capsys):
+        """In every mode, the refusal comes before the workers launch."""
+
+        def _mock_sglang_args(backend, parser):
+            parser.add_argument("--model-path", type=str)
+            parser.add_argument("--api-key", type=str)
+
+        argv = ["--backend", "sglang", "--connection-mode", connection_mode]
+        argv += ["--model-path", "/tmp/model", "--api-key", " "]
+        with (
+            patch("smg.serve._import_backend_args", side_effect=_mock_sglang_args),
+            pytest.raises(SystemExit) as exc_info,
+        ):
+            parse_serve_args(argv)
+        assert exc_info.value.code == 2
+        assert "--api-key" in capsys.readouterr().err
+
+    @staticmethod
+    def _mock_model_arg(backend, parser):
+        parser.add_argument("--model", type=str)
+
+    @staticmethod
+    def _mock_api_key_arg(parser):
+        parser.add_argument("--api-key", type=str, nargs="+", default=None)
+
+    @staticmethod
+    def _parse_vllm_http(extra):
+        def _mock_vllm_args(backend, parser):
+            parser.add_argument("--model", type=str)
+
+        def _mock_vllm_frontend_args(parser):
+            parser.add_argument("--ssl-keyfile", type=str, default=None)
+            parser.add_argument("--ssl-certfile", type=str, default=None)
+            parser.add_argument("--chat-template", type=str, default=None)
+            parser.add_argument("--uds", type=str, default=None)
+            parser.add_argument("--grpc-mode", action="store_true")
+
+        argv = ["--backend", "vllm", "--connection-mode", "http", "--model", "/tmp/model"]
+        with (
+            patch("smg.serve._import_backend_args", side_effect=_mock_vllm_args),
+            patch("smg.serve._add_vllm_frontend_args", side_effect=_mock_vllm_frontend_args),
+        ):
+            return parse_serve_args([*argv, *extra])
+
+    @pytest.mark.parametrize(
+        ("extra", "hint"),
+        [
+            (["--ssl-keyfile", "/tmp/x.pem"], "--router-tls-cert-path"),
+            (["--ssl-certfile", "/tmp/x.pem"], "--router-tls-cert-path"),
+            (["--uds", "/tmp/s"], "drop --uds"),
+            (["--grpc-mode"], "--connection-mode grpc"),
+        ],
+    )
+    def test_http_worker_off_tcp_address_is_rejected(self, extra, hint, capsys):
+        """The launcher probes and routes HTTP workers over plain http on TCP."""
+        flag = extra[0]
+        with pytest.raises(SystemExit) as exc_info:
+            self._parse_vllm_http(extra)
+        assert exc_info.value.code == 2
+        err = capsys.readouterr().err
+        assert flag in err
+        assert hint in err
+
+    @pytest.mark.parametrize("flag", ["--grpc-mode", "--smg-grpc-mode"])
+    def test_sglang_http_worker_in_grpc_mode_is_rejected(self, flag, capsys):
+        """Either SGLang gRPC mode flag starts its gRPC servicer in place of the HTTP server."""
+
+        def _mock_sglang_args(backend, parser):
+            # The shapes SGLang registers: two separate store_true options.
+            parser.add_argument("--model-path", type=str)
+            parser.add_argument("--grpc-mode", action="store_true")
+            parser.add_argument("--smg-grpc-mode", action="store_true")
+
+        argv = ["--backend", "sglang", "--connection-mode", "http", "--model-path", "/tmp/model"]
+        with (
+            patch("smg.serve._import_backend_args", side_effect=_mock_sglang_args),
+            pytest.raises(SystemExit) as exc_info,
+        ):
+            parse_serve_args([*argv, flag])
+        assert exc_info.value.code == 2
+        assert f"error: {flag}:" in capsys.readouterr().err
+
+    def test_inline_chat_template_stays_with_the_worker(self, tmp_path):
+        """The gateway takes a backend chat template only when it names a file."""
+        _, inline, _ = self._parse_vllm_http(["--chat-template", "{{ messages }}"])
+        assert RouterArgs.from_cli_args(inline, use_router_prefix=True).chat_template is None
+
+        template = tmp_path / "template.jinja"
+        template.write_text("{{ messages }}")
+        _, from_file, _ = self._parse_vllm_http(["--chat-template", str(template)])
+        router_args = RouterArgs.from_cli_args(from_file, use_router_prefix=True)
+        assert router_args.chat_template == str(template)
+
+    def test_gateway_rendered_chat_template_is_kept(self):
+        """Where the gateway renders prompts, a non-file template reaches config validation."""
+        for mode in ("grpc", "zmq"):
+            args = argparse.Namespace(connection_mode=mode, chat_template="chatml")
+            router_args = RouterArgs.from_cli_args(args, use_router_prefix=True)
+            assert router_args.chat_template == "chatml"
 
     def test_vllm_grpc_rejects_frontend_args(self):
         def _mock_vllm_args(backend, parser):
@@ -744,24 +1278,6 @@ class TestZmqHandshakePort:
             hp = _zmq_handshake_port(_zmq_ipc_url(port))
             assert 20000 <= hp <= 29999
 
-    def test_reject_collisions_passes_for_distinct_ports(self):
-        # A normal contiguous port range must not raise.
-        _reject_handshake_port_collisions([30000, 30001, 30002])
-
-    def test_reject_collisions_raises_and_names_urls(self):
-        # Two ports whose ipc paths derive the same handshake port must be
-        # rejected before launch, naming both colliding URLs.
-        base = 30000
-        collider = next(
-            p
-            for p in range(base + 1, base + 20000)
-            if _zmq_handshake_port(_zmq_ipc_url(p)) == _zmq_handshake_port(_zmq_ipc_url(base))
-        )
-        with pytest.raises(ValueError) as exc:
-            _reject_handshake_port_collisions([base, collider])
-        assert _zmq_ipc_url(base) in str(exc.value)
-        assert _zmq_ipc_url(collider) in str(exc.value)
-
 
 class TestSglangWorkerLauncher:
     """Test SglangWorkerLauncher.build_command()."""
@@ -899,6 +1415,93 @@ class TestVllmWorkerLauncher:
         )
         http = argparse.Namespace(model="/tmp/model", connection_mode="http", servicer_impl="rust")
         assert "SMG_VLLM_SERVICER_IMPL" not in launcher.gpu_env(http, 0, dict(inherited))
+
+    @pytest.mark.parametrize(
+        ("mode", "version", "cap", "refused"),
+        [
+            ("zmq", "0.35.0", None, False),
+            ("zmq", "0.35.0", "128", False),
+            ("zmq", "0.35.0", " 1_28 ", False),
+            ("zmq", "0.35.0", "256", True),
+            ("zmq", "0.35.0", "64", True),
+            ("zmq", "0.35.0", "", True),
+            ("zmq", "0.34.1rc0", "64", True),
+            ("zmq", "dev", "64", True),
+            ("zmq", None, "64", True),
+            ("zmq", "0.34.0", "64", False),
+            ("zmq", "0.31.0+cu129", "64", False),
+            ("grpc", "0.35.0", "256", False),
+            ("http", "0.35.0", "256", False),
+        ],
+    )
+    def test_a_direct_zmq_engine_reading_a_stop_id_cap_is_launched_only_at_128(
+        self, monkeypatch, mode, version, cap, refused
+    ):
+        """The gateway's direct ZMQ link holds an engine of a release past 0.34.0, or of
+        none it can read, to 128 stop ids."""
+        import sys
+        import types
+
+        module = None if version is None else types.SimpleNamespace(__version__=version)
+        monkeypatch.setitem(sys.modules, "vllm.version", module)
+        launcher = VllmWorkerLauncher()
+        args = argparse.Namespace(model="/tmp/model", connection_mode=mode)
+        env = {"CUDA_VISIBLE_DEVICES": "0"}
+        if cap is not None:
+            env["VLLM_MAX_STOP_TOKEN_IDS"] = cap
+        if refused:
+            with pytest.raises(ValueError, match="--connection-mode grpc"):
+                launcher.gpu_env(args, 0, env)
+        else:
+            assert launcher.gpu_env(args, 0, env).get("VLLM_MAX_STOP_TOKEN_IDS") == cap
+
+    @pytest.mark.parametrize(
+        ("engine_has_flag", "wire_dtype", "operator_args", "passed", "warned"),
+        [
+            (True, None, [], "--no-mm-device-do-normalize", False),
+            (True, "float32", [], "--no-mm-device-do-normalize", False),
+            (True, "uint8", [], "--mm-device-do-normalize", False),
+            (True, " U8 ", [], "--mm-device-do-normalize", False),
+            (True, None, ["--no-mm-device-do-normalize"], "--no-mm-device-do-normalize", False),
+            (True, None, ["--mm-device-do-normalize"], "--no-mm-device-do-normalize", True),
+            (True, "uint8", ["--no-mm-device-do-normalize"], "--mm-device-do-normalize", True),
+            (False, None, [], None, False),
+            (False, None, ["--no-mm-device-do-normalize"], "--no-mm-device-do-normalize", False),
+            (False, "float32", [], None, False),
+            (False, "uint8", [], ValueError, False),
+            (False, "u8", ["--mm-device-do-normalize"], ValueError, False),
+            (None, None, [], None, False),
+            (None, "uint8", [], ValueError, False),
+        ],
+    )
+    def test_a_zmq_engine_normalizes_pixels_on_device_exactly_when_the_gateway_sends_raw_bytes(
+        self, monkeypatch, caplog, engine_has_flag, wire_dtype, operator_args, passed, warned
+    ):
+        """`engine_has_flag` None: vLLM cannot be imported. ValueError: the launch is refused."""
+        import logging
+        import sys
+        import types
+
+        fields = {"mm_device_do_normalize": None} if engine_has_flag else {}
+        engine_args = types.SimpleNamespace(EngineArgs=type("EngineArgs", (), fields))
+        monkeypatch.setitem(
+            sys.modules, "vllm.engine.arg_utils", None if engine_has_flag is None else engine_args
+        )
+        if wire_dtype is None:
+            monkeypatch.delenv("SMG_VLLM_ENCODER_INPUT_DTYPE", raising=False)
+        else:
+            monkeypatch.setenv("SMG_VLLM_ENCODER_INPUT_DTYPE", wire_dtype)
+        args = argparse.Namespace(model="/tmp/model", connection_mode="zmq")
+        backend_args = [*operator_args, "--max-model-len", "2048"]
+        if passed is ValueError:
+            with pytest.raises(ValueError, match="SMG_VLLM_ENCODER_INPUT_DTYPE"):
+                VllmWorkerLauncher().build_command(args, backend_args, "127.0.0.1", 31000)
+            return
+        with caplog.at_level(logging.WARNING, logger="smg.serve"):
+            cmd = VllmWorkerLauncher().build_command(args, backend_args, "127.0.0.1", 31000)
+        assert [arg for arg in cmd if "device-do-normalize" in arg] == ([passed] if passed else [])
+        assert cmd[cmd.index("--max-model-len") + 1] == "2048"
+        assert ("Dropping" in caplog.text) == warned
 
     def test_build_zmq_command_defaults_to_single_engine(self):
         launcher = VllmWorkerLauncher()
@@ -1390,6 +1993,57 @@ class TestFindAvailablePorts:
             with pytest.raises(RuntimeError, match="Could not find"):
                 _find_available_ports(65530, 10)
 
+    @pytest.mark.parametrize(
+        ("base_port", "count", "command_ports", "busy_sockets", "step", "expected"),
+        [
+            # A port the command of an earlier worker names.
+            (31000, 2, lambda port: (port // 2,), (), 1, [31000, 31002]),
+            # A port named twice by one command.
+            (31000, 1, lambda port: (port, 31000), (), 1, [31001]),
+            # An ipc socket a live listener holds.
+            (31000, 1, lambda port: (port,), ("/s/31000",), 1, [31001]),
+            # The search ends with the last port found, even next to the ceiling.
+            (65535, 1, lambda port: (port,), (), 5, [65535]),
+        ],
+    )
+    def test_a_candidate_is_taken_only_when_its_ports_and_sockets_are_its_own(
+        self, base_port, count, command_ports, busy_sockets, step, expected
+    ):
+        with (
+            patch("smg.serve._is_port_available", return_value=True),
+            patch("smg.serve._is_ipc_socket_free", side_effect=lambda p: p not in busy_sockets),
+            patch("smg.serve.random.randint", return_value=step),
+        ):
+            ports = _find_available_ports(
+                base_port,
+                count,
+                command_ports=command_ports,
+                ipc_sockets=lambda port: (f"/s/{port}",),
+            )
+        assert ports == expected
+
+    def test_ipc_socket_is_free_unless_a_listener_holds_it(self):
+        # A short directory: a socket path has a length limit (104 bytes on macOS).
+        with tempfile.TemporaryDirectory(dir="/tmp") as directory:
+            path = os.path.join(directory, "s")
+            assert _is_ipc_socket_free(path)
+            listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            listener.bind(path)
+            listener.listen()
+            assert not _is_ipc_socket_free(path)
+            listener.close()
+            assert _is_ipc_socket_free(path)
+
+    def test_ipc_socket_path_holding_no_socket_is_not_free(self):
+        """The gateway refuses to unlink anything but a socket at its ipc path."""
+        with tempfile.TemporaryDirectory(dir="/tmp") as directory:
+            regular_file = os.path.join(directory, "f")
+            open(regular_file, "w").close()
+            dangling_link = os.path.join(directory, "l")
+            os.symlink(os.path.join(directory, "absent"), dangling_link)
+            for path in (regular_file, directory, dangling_link):
+                assert not _is_ipc_socket_free(path), path
+
 
 class TestIsPortAvailable:
     """Test _is_port_available socket check."""
@@ -1426,6 +2080,8 @@ def _make_args(**overrides):
         "worker_base_port": 31000,
         "worker_startup_timeout": 10,
         "model_path": "/tmp/model",
+        "host": "127.0.0.1",
+        "port": 8080,
         # router args with router_ prefix
         "router_policy": "cache_aware",
         "router_pd_disaggregation": False,
@@ -1438,6 +2094,26 @@ def _make_args(**overrides):
 
 class TestServeOrchestrator:
     """Test ServeOrchestrator lifecycle methods."""
+
+    def test_build_router_args_keeps_listener_without_fallback(self):
+        """--host/--port have no --router-* form, so disabling fallback keeps them."""
+        args = _make_args(
+            data_parallel_size=1, host="10.0.0.5", port=9100, router_disable_arg_fallback=True
+        )
+        orch = ServeOrchestrator("sglang", args, [])
+        orch.workers = [(MagicMock(), 31000)]
+        result = orch._build_router_args()
+        assert (result.host, result.port) == ("10.0.0.5", 9100)
+
+    def test_build_router_args_keeps_the_key_file_for_reload(self, tmp_path):
+        """The gateway keeps its key file as the source, so it can reload a rotated key."""
+        key_file = tmp_path / "key"
+        key_file.write_text("a\n")
+        args = _make_args(data_parallel_size=1, router_api_key_file=str(key_file))
+        orch = ServeOrchestrator("vllm", args, [])
+        orch.workers = [(MagicMock(), 31000)]
+        result = orch._build_router_args()
+        assert result.api_key_file == str(key_file)
 
     def test_build_router_args_injects_worker_urls_grpc(self):
         args = _make_args(data_parallel_size=2, connection_mode="grpc")
@@ -1741,6 +2417,149 @@ class TestServeOrchestrator:
         assert len(orch.workers) == 1
         assert orch.workers[0][1] == 50051
 
+    @pytest.mark.parametrize(
+        ("backend", "mode", "listeners", "busy", "base_port", "workers", "worker_ports"),
+        [
+            ("vllm", "http", {"port": 8080}, (), 8080, 1, [8081]),
+            ("vllm", "http", {"port": 8080}, (), 8079, 2, [8079, 8081]),
+            ("vllm", "http", {"port": 8080}, (), 31000, 2, [31000, 31001]),
+            (
+                "vllm",
+                "http",
+                {"port": 28999, "router_prometheus_port": 29000},
+                (),
+                28999,
+                1,
+                [29001],
+            ),
+            ("vllm", "http", {"router_admin_port": 31000}, (), 31000, 1, [31001]),
+            ("vllm", "http", {"router_health_check_port": 31000}, (), 31000, 1, [31001]),
+            (
+                "vllm",
+                "http",
+                {"router_enable_mesh": True, "router_mesh_port": 31000},
+                (),
+                31000,
+                1,
+                [31001],
+            ),
+            ("vllm", "http", {"router_mesh_port": 31000}, (), 31000, 1, [31000]),
+            ("vllm", "http", {}, (31000,), 31000, 1, [31001]),
+            # ZMQ, socket directory pinned: handshakes 26477 -> 28993, 31000 -> 25567.
+            ("vllm", "zmq", {"port": 26477}, (), 26477, 1, [26477]),
+            ("vllm", "zmq", {"port": 28993}, (), 26477, 1, [26478]),
+            ("vllm", "zmq", {}, (25567,), 31000, 1, [31001]),
+            ("sglang", "zmq", {"port": 31000}, (), 31000, 1, [31001]),
+            ("sglang", "zmq", {}, (25567,), 31000, 1, [31001]),
+            # TokenSpeed's store port for 31000 is 31233.
+            ("tokenspeed", "zmq", {"router_prometheus_port": 31233}, (), 31000, 1, [31001]),
+            ("tokenspeed", "zmq", {}, (31233,), 31000, 1, [31001]),
+            ("tokenspeed", "zmq", {}, (25567,), 31000, 1, [31001]),
+        ],
+    )
+    def test_launch_workers_takes_no_port_a_listener_or_another_process_holds(
+        self, backend, mode, listeners, busy, base_port, workers, worker_ports, monkeypatch
+    ):
+        """No TCP port a worker's command names is a gateway listener or already in use."""
+        monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+        monkeypatch.delenv("VLLM_MAX_STOP_TOKEN_IDS", raising=False)
+        monkeypatch.setattr("smg.serve._ZMQ_SOCKET_DIR", "/tmp/smg-zmq-test")
+        args = _make_args(
+            backend=backend,
+            connection_mode=mode,
+            worker_base_port=base_port,
+            data_parallel_size=workers,
+            **listeners,
+        )
+        orch = ServeOrchestrator(backend, args, [])
+        with (
+            patch("smg.serve._is_port_available", side_effect=lambda port: port not in busy),
+            patch("smg.serve._is_ipc_socket_free", return_value=True),
+            patch("smg.serve.random.randint", return_value=1),
+            patch.object(orch.launcher, "launch", return_value=MagicMock(pid=1)),
+        ):
+            orch._launch_workers()
+        assert [port for _, port in orch.workers] == worker_ports
+
+    @pytest.mark.parametrize(
+        ("backend", "mode", "worker_args", "environ", "worker_ports"),
+        [
+            # The store port of TokenSpeed's worker on 31000 is 31233; its handshake is 25567.
+            (
+                "tokenspeed",
+                "zmq",
+                ["--kv-events-config", '{"endpoint":"tcp://*:31233"}'],
+                {},
+                [31001],
+            ),
+            ("tokenspeed", "zmq", ["--some-port=31233"], {}, [31001]),
+            ("sglang", "zmq", ["--disaggregation-bootstrap-port", "25567"], {}, [31001]),
+            ("sglang", "zmq", ["--dist-init-addr", "127.0.0.1:31000"], {}, [31001]),
+            ("sglang", "grpc", [], {"SMG_SGLANG_SERVICER_METRICS_PORT": "31000"}, [31001]),
+            ("trtllm", "grpc", [], {"SMG_TRTLLM_SERVICER_METRICS_PORT": "31000"}, [31001]),
+            # Only a gRPC worker starts the servicer that binds the metrics port.
+            ("vllm", "http", [], {"SMG_VLLM_SERVICER_METRICS_PORT": "31000"}, [31000]),
+            ("sglang", "zmq", [], {"SMG_SGLANG_SERVICER_METRICS_PORT": "31000"}, [31000]),
+            ("tokenspeed", "zmq", [], {"SMG_TOKENSPEED_SERVICER_METRICS_PORT": "31000"}, [31000]),
+            # A value read as a port though it is none only skips a candidate.
+            (
+                "vllm",
+                "grpc",
+                ["--served-model-name", "checkpoint:31000"],
+                {"SMG_VLLM_SERVICER_METRICS_PORT": "31001"},
+                [31002],
+            ),
+        ],
+    )
+    def test_launch_workers_takes_no_port_a_listener_of_the_worker_holds(
+        self, backend, mode, worker_args, environ, worker_ports, monkeypatch
+    ):
+        """No port a worker's options or environment give its own listeners is a worker's port."""
+        monkeypatch.setattr("smg.serve._ZMQ_SOCKET_DIR", "/tmp/smg-zmq-test")
+        for name, value in environ.items():
+            monkeypatch.setenv(name, value)
+        args = _make_args(
+            backend=backend, connection_mode=mode, worker_base_port=31000, data_parallel_size=1
+        )
+        orch = ServeOrchestrator(backend, args, worker_args)
+        with (
+            patch("smg.serve._is_port_available", return_value=True),
+            patch("smg.serve._is_ipc_socket_free", return_value=True),
+            patch("smg.serve.random.randint", return_value=1),
+            patch.object(orch.launcher, "launch", return_value=MagicMock(pid=1)),
+        ):
+            orch._launch_workers()
+        assert [port for _, port in orch.workers] == worker_ports
+
+    @pytest.mark.parametrize(
+        ("backend", "mode"),
+        [
+            ("sglang", "http"),
+            ("sglang", "grpc"),
+            ("sglang", "zmq"),
+            ("vllm", "http"),
+            ("vllm", "grpc"),
+            ("vllm", "zmq"),
+            ("tokenspeed", "zmq"),
+            ("trtllm", "grpc"),
+        ],
+    )
+    def test_command_ports_are_the_tcp_ports_the_command_names(self, backend, mode):
+        """The port check covers exactly the ports a worker's command line hands it."""
+        args = _make_args(backend=backend, connection_mode=mode)
+        launcher = BACKEND_LAUNCHERS[backend]()
+        cmd = launcher.build_command(args, [], "127.0.0.1", 31000)
+        port_flags = {
+            "--port",
+            "--data-parallel-rpc-port",
+            "--dist-init-addr",
+            "--zmq-handshake-address",
+        }
+        named = {
+            int(value.rsplit(":", 1)[-1]) for flag, value in zip(cmd, cmd[1:]) if flag in port_flags
+        }
+        assert set(launcher.command_ports(args, 31000)) == named
+
     def test_launch_workers_passes_gpu_env(self):
         """_launch_workers passes CUDA_VISIBLE_DEVICES via gpu_env for each dp_rank."""
         args = _make_args(data_parallel_size=2, tensor_parallel_size=2, connection_mode="grpc")
@@ -1824,3 +2643,24 @@ class TestIpv6WorkerHosts:
             probe.bind(("127.0.0.1", 0))
             port = probe.getsockname()[1]
         assert _is_port_available(port) is True
+
+
+class TestWorkerLaunchLog:
+    """The logged worker launch never shows an option value."""
+
+    def test_launch_log_has_no_option_values(self, caplog):
+        args = argparse.Namespace(model="/tmp/model", connection_mode="http")
+        backend_args = [
+            "--api-k",
+            "k1",
+            "k2",
+            "--api-key=k3",
+            "--chat-template",
+            "--- {{ secret_template }}",
+        ]
+        with patch("smg.serve.subprocess.Popen"), caplog.at_level("INFO", logger="smg.serve"):
+            VllmWorkerLauncher().launch(args, backend_args, "127.0.0.1", 31000, env={})
+        logged = caplog.text
+        assert "Launching worker:" in logged
+        for secret in ("k1", "k2", "k3", "secret_template", "/tmp/model", "127.0.0.1"):
+            assert secret not in logged

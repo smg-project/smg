@@ -1,0 +1,37 @@
+shows: A canary of one tenant decides every request of that tenant, and none of another tenant's or of a request that names none.
+
+gateway:
+  # The tenant is the value of the `x-smg-tenant-id` header.
+  args: [--trust-tenant-header]
+
+workers:
+  - name: a
+
+script:
+  # Counts of 3, 4 and 8: a canary that took a wrong tenant, or left one
+  # of acme's requests, would move a total.
+  - send: { as: acme, count: 3, headers: { x-smg-tenant-id: acme } }
+  # Read before the other sends: a total of 3 later could hold two of
+  # acme's requests and one of another tenant's.
+  - until:
+      metric:
+        name: smg_worker_selection_total
+        labels: { policy: next }
+        is: 3
+  - send: { as: other, count: 4, headers: { x-smg-tenant-id: globex } }
+  - send: { as: bare, count: 8 }
+
+expect:
+  - answers: { of: acme, status: 200 }
+  - answers: { of: other, status: 200 }
+  - answers: { of: bare, status: 200 }
+  - metric:
+      name: smg_worker_selection_total
+      labels: { policy: next }
+      is: 3
+  # 4 + 8.
+  - metric:
+      name: smg_worker_selection_total
+      labels: { policy: stable }
+      is: 12
+  - received: { a: 15 }

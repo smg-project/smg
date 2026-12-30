@@ -1,0 +1,13 @@
+apiVersion: smg.policy/v1
+generation: 1
+profiles:
+  passthrough:
+    filter: [healthy, not-overloaded, not-tried]
+    score: []
+    pick: passthrough
+tenants:
+  "*": { max_priority: 100 }
+bindings:
+  - match: { model: "*" }
+    profile: passthrough
+    overload: { enabled: false, shed_when_all_vetoed: false }

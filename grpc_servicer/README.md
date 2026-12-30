@@ -410,6 +410,26 @@ variable) is refused under it the same way. A planned warm-up's own requests
 go through the request path and are counted like any other, so the first
 scrapes include them.
 
+On vLLM, `smg_servicer_prompt_tokens_cached_by_source_total` (label `source`)
+counts the prompt tokens the engine found cached when it admitted a request, by
+the cache tier that supplied them, as vLLM's own
+`vllm:prompt_tokens_cached_by_source` does. `device` is the engine's own prefix
+cache; a KV connector (`--kv-transfer-config`) names the other tiers. As of
+vLLM 0.35, `OffloadingConnector` reports `host` for its CPU tier, `disk` for a
+file-system tier and `p2p` for a peer tier; `SimpleCPUOffloadConnector` reports
+`host` or `disk`; NIXL, Mooncake and MoRI-IO report `p2p` (another instance,
+under disaggregated prefill). `external_unspecified` takes a connector that
+names no tier, a tier this servicer does not know, and every connector hit of a
+vLLM before 0.32. A cache record or count of a shape it does not expect is
+skipped without a log, rather than failing the step. The first unknown tier
+name, or split that is no map or has a key that is no name, is logged once. The
+family needs the engine's statistics, so it is absent under
+`--disable-log-stats`, unless `--otlp-traces-endpoint` keeps them on. It counts
+at admission and leaves out a preempted request's re-admission, as vLLM does,
+so it need not match `smg_servicer_prompt_tokens_cached_total`, which counts at
+each request's first output. Each scrape adds what the engine reported since
+the one before.
+
 ```bash
 vllm serve Qwen/Qwen3-0.6B --grpc --port 50051 --metrics-port 29100
 curl -s http://127.0.0.1:29100/metrics | grep smg_servicer_requests_total
@@ -692,7 +712,9 @@ the context less the positions the engine keeps back (none on vLLM, where a
 prompt and an output budget may fill the context; two on TokenSpeed, or its
 speculative draft window when wider; six on SGLang), never the context
 itself. Every request carries its own token ids, so prefix caching never
-hides a prefill, and the engine's prefix cache is flushed at the end. One INFO line per shape
+hides a prefill, and the engine's prefix cache is flushed at the end (over gRPC, SGLang and
+vLLM get up to 5 s to become idle first, for example to finish copies to a host cache). One
+INFO line per shape
 with its time (a chunk remainder's at DEBUG, with an INFO progress line every
 500 remainders and one at their end); readiness (the gRPC health service, so the startup and
 readiness probes) stays NOT_SERVING until the pass ran, and flips SERVING
@@ -716,13 +738,13 @@ it over its in-process engine with its health service holding NOT_SERVING
 meanwhile. Under data parallelism every
 rank is a scheduler of its own: the plan runs the staircase once per rank and
 every prefill shape on every rank at once, each request pinned to its rank
-(`data_parallel_rank`), so the log's step count is per rank. The prefill side
-of a prefill/decode pair plans one request per rank (and the media step when
-the launcher asks for one) and nothing more (its decode steps run on its peer, and
-an engine release that gave no stand-in's slots back ran the side's pool dry
-under a ladder of them): the
-first forward and the transfer path are paid before SERVING, the length
-classes by the first request of each.
+(`data_parallel_rank`), so the log's step count is per rank. The SGLang prefill side skips the
+decode staircase. With `SMG_SGLANG_SERVICER_WARMUP_PREFILL_STEP=auto` (default),
+it runs the prefill ladder when the stand-in sender accepts an empty final
+chunk. This warms aligned and unaligned batches and input logprobs before
+SERVING. Other senders get one short text request per rank to limit held KV.
+Use `off` for that minimal plan or `on` to force the ladder only on engines that
+release stand-in KV. The optional media step follows either plan.
 
 Worker-side media processing uses the same `--mm-processor` /
 `SMG_VLLM_MM_PROCESSOR` setting as the Python servicer, with one more choice:
@@ -847,7 +869,7 @@ A constraint the engine's backend cannot enforce is refused before the engine,
 the same way on every Rust servicer: a JSON-schema feature xgrammar drops
 (`multipleOf`, `uniqueItems`, a string `format` it lacks, ...) wherever
 xgrammar is the backend, whether the schema is a `response_format`'s or inside
-a forced tool call's structural tag; bounds that leave no value (a `minimum`
+a constrained tool call's structural tag; bounds that leave no value (a `minimum`
 above its `maximum`, or at it where one of the two is exclusive, an integer
 range with no whole number in it, `minItems` above `maxItems`; read where
 the converter compiles a schema, not inside a `const`, `enum`, `default` or
@@ -875,19 +897,30 @@ backend the servicer does not know is left to the engine. The refusal is
 `INVALID_ARGUMENT` with the trailer `smg-constraint-refused: worker`, the
 message naming the constraint and why the engine cannot enforce it (for a
 JSON-schema feature xgrammar drops, the keyword and where it stands; for bounds
-that leave no value, the pair with its values and where it stands). Behind
-the servicers a router answers the client a 400 under the code
-`unsupported_constraint` with the servicer's message alone (not
-`start_generation_failed`, nor on a disaggregated pair the side's
-`prefill_worker_failed_to_start`), replays nothing and samples no circuit
-breaker against the worker. It replays nothing on the premise that every
-worker of the kind refuses the request alike. That need not hold in a pool
-that mixes backends for one model: the refusal of whichever worker an attempt
-picks is the client's answer, though another worker of the pool could serve
-the request. Pin one backend across a model's workers where that matters. On
+that leave no value, the pair with its values and where it stands).
+`propertyNames` beside an `additionalProperties` schema is refused only for an
+engine release that may run an xgrammar before 0.2.7: vLLM before 0.31, SGLang
+before 0.5.21, TensorRT-LLM before 1.4.0. Behind the servicers a router answers
+the client a 400 under the code `unsupported_constraint` with the servicer's
+message alone (not `start_generation_failed`, nor on a disaggregated pair the
+side's `prefill_worker_failed_to_start`), replays nothing and samples no
+circuit breaker against the worker. It replays nothing on the premise that
+every worker of the kind refuses the request alike. That need not hold in a
+pool that mixes backends or engine releases for one model: the refusal of
+whichever worker an attempt picks is the client's answer, though another worker
+of the pool could serve the request. Run one backend and one engine
+release across a model's workers where that matters. On
 `/v1/messages` the answer is the request's `invalid_request_error`, whose
 envelope carries no code (it rides in `X-SMG-Error-Code`). A router that
 predates the trailer answers a 400 under the code of whatever failed to start.
+A grammar vLLM's engine core fails to compile ends its request with the
+engine's `validation_error` (`Invalid structured outputs: ...`), which both
+vLLM servicers refuse the same way, in the engine's words naming the grammar
+(`Invalid structured outputs: the grammar failed to compile: ...`), cleaned as
+vLLM's own frontend cleans an error's words (no file paths, addresses or
+tracebacks). vLLM words every exception of the compile so, not only a schema
+it cannot compile: a compile that fails for a reason of that worker's own is
+refused as the request's too, and not replayed on another worker.
 
 A constraint the engine admitted and then could not continue the request under
 (a sampled token the grammar rejects, as speculative decoding can produce) is
@@ -941,11 +974,17 @@ nodes the engine's grammar compiler takes (`GetServerInfo.structural_tag_vocabul
 the `structural_tag_vocabulary` label): `older` when the xgrammar installed
 beside the engine predates the `optional`, `plus`, `star` and `token` nodes
 (0.1.33 is the first release with them) under `xgrammar` or `auto`, read off
-the distribution's metadata at start-up without importing it; absent for a
-current xgrammar or another backend. A router spells such a worker's structural
-tags without `optional`, `plus` and `star`, the same language, instead of a
-compile-time refusal per request; a `token` node stays as derived, so a table
-that writes single-token markers still meets the older compiler's refusal.
+the distribution's metadata at start-up without importing it;
+`xgrammar-0.2.7` from that release on; absent for one in between, for another
+backend, and for a vLLM engine without a tokenizer or with a diffusion model.
+The deprecated Python servicer does not pin xgrammar under `auto`, so it reports
+`xgrammar-0.2.7` under `xgrammar` alone. Under `constrained_decoding:
+requested`, a router sends a strict tool's grammar under `tool_choice: "auto"`
+only to a worker that reports `xgrammar-0.2.7`. It spells an `older` worker's
+structural tags without `optional`, `plus` and `star`, the same language,
+instead of a compile-time refusal per request; a `token` node stays as
+derived, so a table that writes single-token markers still meets the older
+compiler's refusal.
 
 #### CUDA-graph capture cap
 
@@ -1258,8 +1297,9 @@ it judges nothing ahead of the engine.
 The Rust servicer's launcher also writes the `structural_tag_vocabulary` key
 (`older`) when the xgrammar installed beside the engine predates the
 `optional`, `plus`, `star` and `token` structural-tag nodes (0.1.33 is the
-first release with them), under `xgrammar` or a backend not yet resolved; a
-router spells such a worker's structural tags without `optional`, `plus` and
+first release with them), under `xgrammar` or a backend not yet resolved, and
+`xgrammar-0.2.7` from that release on under `xgrammar`; a router spells an `older`
+worker's structural tags without `optional`, `plus` and
 `star` (a `token` node stays as derived).
 
 Both TokenSpeed servicers also report the engine's constrained-decoding policy,
@@ -1335,8 +1375,12 @@ livenessProbe:
 ### SGLang
 
 ```bash
-sglang serve --model-path meta-llama/Llama-2-7b-hf --grpc-mode
+python -m smg_grpc_servicer.sglang --model-path meta-llama/Llama-2-7b-hf --port 50051
 ```
+
+On SGLang `< 1.0`, `sglang serve --model-path meta-llama/Llama-2-7b-hf --grpc-mode`
+also launches the servicer. SGLang `1.0+` restricts `--grpc-mode` to
+`--encoder-only`, so use `python -m smg_grpc_servicer.sglang` directly.
 
 With an object storage source (`s3://`, `gs://`, or `az://`), the frontend
 prepares SGLang's metadata cache before reading model configuration. Weights
@@ -1395,16 +1439,62 @@ does not know (a plugin of the scheduler's) is left to the engine.
 The Rust servicer's launcher also writes the `structural_tag_vocabulary` key
 (`older`) when the xgrammar installed beside the engine predates the
 `optional`, `plus`, `star` and `token` structural-tag nodes (0.1.33 is the
-first release with them), under `xgrammar` or an unresolved backend; a router
-spells such a worker's structural tags without `optional`, `plus` and `star` (a
+first release with them), under `xgrammar` or an unresolved backend, and
+`xgrammar-0.2.7` from that release on under `xgrammar`; a router spells an `older`
+worker's structural tags without `optional`, `plus` and `star` (a
 `token` node stays as derived).
+
+#### Start settings for SGLang
+
+For a hybrid model on SGLang behind SMG, three engine start settings help keep cache hits high and avoid long pauses during generation:
+
+```bash
+python -m smg_grpc_servicer.sglang --model-path MODEL \
+    --enable-hierarchical-cache --hicache-ratio 2 \
+    --prefill-decode-interval 2 \
+    --mamba-radix-cache-strategy extra_buffer_lazy
+```
+
+- **`--enable-hierarchical-cache --hicache-ratio 2`** keeps cached prefixes and states in host memory as well as GPU memory so prefixes stay warm longer.
+  Grand Central's prefix index tracks blocks stored there too.
+  It needs host memory equal to twice each server's GPU KV-cache room (about 70 GB per server in the runs below) and adds about a minute to startup.
+  Reserve that memory on the pod: an explicit `--hicache-ratio` turns off SGLang's fitting of the host pool to the pod's memory limit, so a smaller pod can fail at startup.
+  Without `--hicache-ratio`, SGLang starts from the same ratio of 2 and lowers it until the host pool fits.
+- **`--prefill-decode-interval 2`** runs two decode steps between prefill chunks, so long prompts do not pause running answers for seconds.
+  The cost is time to first token: while answers are running, each next prefill chunk waits two decode steps, so a long prompt starts answering later.
+- **`--mamba-radix-cache-strategy extra_buffer_lazy`** reserves fewer recurrent-state slots per request, raising concurrent running requests (124 instead of 99 per server in the runs below).
+  Check `max_running_requests` in SGLang's startup log for your model.
+
+Set the gateway's `--max-concurrent-requests` to about 90 % of `max_running_requests * servers / gateways`.
+The default scales with gateway CPU cores rather than GPU slots.
+Do not add a Grand Central admission's `load_limits` with a `scheduler` ([the admission step](../crates/grand_central/docs/admission.md)) for this bound: a load limit bounds each server, so a held request goes on when any server has room, and the profile's `not-overloaded` filter keeps a full server out of the pick even when it holds the prefix.
+The gateway's own admission queue (`--queue-size`) bounds the gateway as a whole, so when a request goes on, cache-aware routing can still pick the server holding its prefix.
+
+To check the setup, read `max_running_requests` in SGLang's startup log and `smg_admission_queue_depth` on the gateway.
+`smg_admission_queue_depth` stays 0 except during bursts; sustained nonzero values mean the bound is limiting throughput.
+For tokens restored from host memory, start SGLang with `--enable-metrics` and read `sglang:prefill_effective_tokens_total{mode="host_hit"}` from `GET /metrics` on `--smg-http-sidecar-port` or `--port + 1`, not `--metrics-port` (see [Metrics](#metrics---metrics-port-1)).
+
+Measured on December 29, 2026 on single-GPU servers running one hybrid model (Qwen4-35B-A3B, FP8) with SGLang 1.0.1 behind the Rust servicer.
+In both measurements, the gateways' `--max-concurrent-requests` bounds together came to 90 % of the servers' summed `max_running_requests`.
+An answer counted as *in time* (not *missed*) when its first token arrived within 1 second or three times the prompt's time to first token on an idle server, whichever was longer.
+It also had to average at most 50 ms per output token with no pause over 1.5 seconds.
+With all three settings together:
+
+- Chats beside long documents (32 servers, two gateways, 4 requests a second per server, two pairs of runs): 76 to 79 % of answers finished in time without them, and 96 to 97 % with them.
+- Mixed chat, coding, and agent traffic (two fleets of 64 servers, two gateways, one run per fleet): sustained rate at 1 % missed answers or less moved from 4.3 to 5.1 requests a second per server, and the 99th-percentile mid-answer pause fell from 1.3–1.9 s to 0.24–0.27 s.
+
+When a setting does not help:
+
+- `--mamba-radix-cache-strategy extra_buffer_lazy` is for hybrid models with recurrent states and does not apply to plain transformer models.
+- When host memory is tight, leave `--hicache-ratio` unset so SGLang fits the pool to the pod, lower `--hicache-ratio`, or skip `--enable-hierarchical-cache`.
+- Only all three settings together were measured, on one model and SGLang 1.0.1; other models, traffic mixes, SGLang versions, or engines may behave differently.
 
 #### Preloaded LoRA adapters
 
 Both SGLang gRPC servicers support inference with adapters loaded at startup:
 
 ```bash
-sglang serve --model-path BASE_MODEL --grpc-mode \
+python -m smg_grpc_servicer.sglang --model-path BASE_MODEL \
     --enable-lora --lora-paths adapter=/weights/adapter
 ```
 
@@ -1495,8 +1585,8 @@ address wants the Rust servicer.
 
 #### Rust request path (`--servicer-impl rust`)
 
-`sglang serve --grpc-mode` (`python -m sglang.launch_server --grpc-mode`)
-hands the process to this package's `serve_grpc`. With `--servicer-impl rust`
+`python -m smg_grpc_servicer.sglang` (and `sglang serve --grpc-mode` on
+SGLang `< 1.0`) hands the process to this package's `serve_grpc`. With `--servicer-impl rust`
 that entry serves the `sglang.grpc.scheduler.SglangScheduler` contract from
 Rust (`smg.servicer.SglangGrpcServer`, which needs the `smg` wheel) instead:
 the scheduler runs headless in a spawned child over the msgpack ZMQ wire
@@ -1511,18 +1601,18 @@ deprecation line). A `SGLANG_PLUGINS` whitelist without
 
 ```bash
 # Rust request path (the default)
-sglang serve --model-path Qwen/Qwen3-0.6B --grpc-mode --port 30000
+python -m smg_grpc_servicer.sglang --model-path Qwen/Qwen3-0.6B --port 30000
 
 # The deprecated Python servicer, same entrypoint (the launcher logs the deprecation)
-sglang serve --model-path Qwen/Qwen3-0.6B --grpc-mode --port 30000 --servicer-impl python
+python -m smg_grpc_servicer.sglang --model-path Qwen/Qwen3-0.6B --port 30000 --servicer-impl python
 
 # The environment form, overridden by the flag when both are given
-SMG_SGLANG_SERVICER_IMPL=python sglang serve --model-path Qwen/Qwen3-0.6B --grpc-mode --port 30000
+SMG_SGLANG_SERVICER_IMPL=python python -m smg_grpc_servicer.sglang --model-path Qwen/Qwen3-0.6B --port 30000
 ```
 
-`python -m sglang.launch_server --help` lists the flag; `sglang serve --help`
-prints SGLang's help before it loads plugins, so the flag is missing from that
-listing but accepted. The Router cannot tell the two implementations apart: text
+`python -m smg_grpc_servicer.sglang --help` (and `python -m sglang.launch_server --help`)
+list the flag; `sglang serve --help` prints SGLang's help before it loads plugins, so the
+flag is missing from that listing but accepted. The Router cannot tell the two implementations apart: text
 generation with sampled and prompt logprobs, reasoning-token counts, LoRA ids
 and custom logit processors forwarded as the Python servicer forwards them,
 `Embed`, `FlushCache` and profiling (the scheduler's own control requests,
@@ -1615,9 +1705,16 @@ frontend dispatches to the encoders the plan ends its shapes with one image
 through them (the prompt the model's chat template renders around the
 engine's own minimal warm-up image; a template without an image placeholder
 leaves the media step out, a media step the encoders cannot serve yet is a logged step), so
-the scheduler's first media forward is paid before SERVING too; under
-data parallelism the servicer routes a request by load, not by rank, so each
-prefill shape warms one rank and the log says so),
+the scheduler's first media forward is paid before SERVING too — except on managed EPD
+Prefill/Decode workers, which have no frontend encoder dispatch and whose managed fence
+refuses raw `mm_inputs`, so they plan text-only stand-in warm-up; a managed
+encoder (`--encoder-only`) runs one minimal image through Rust preprocessing
+and the encoder forward before SERVING under the same knob; under
+data parallelism the Rust path (including managed EPD) pins each shape to every rank
+(dividing `--max-running-requests` by the attention-DP width), whereas the Python servicer
+routes a request by load, not by rank, so each prefill shape warms one rank and the log says so;
+on a prefill side, `SMG_SGLANG_SERVICER_WARMUP_PREFILL_STEP` selects the prefill
+ladder automatically by default, with explicit `on` and `off` overrides),
 `SMG_SGLANG_SERVICER_STARTUP_TIMEOUT_SECS` (default 1800) and
 `SMG_SGLANG_SERVICER_STARTUP_CEILING_SECS` (default 14400; the two startup
 bounds as for vLLM above: the launcher reports the scheduler process alive each
@@ -1642,7 +1739,9 @@ and labels are the ones every engine's Rust servicer exposes (see the vLLM
 section above); the scheduler matches string stops itself, so this servicer
 has no `smg_servicer_string_stops_total` series. A port equal to `--port` is
 refused before the scheduler starts, and the flag is refused under the Python
-servicer, which exposes no endpoint of its own.
+servicer, which exposes no endpoint of its own. `python -m smg_grpc_servicer.sglang`
+also refuses `--enable-metrics` under the Python servicer, which has no HTTP sidecar
+on this entrypoint.
 
 Under `--enable-metrics` the scheduler ranks record SGLang's scheduler series
 (running and queued requests, KV cache usage, generation throughput, queue
@@ -1655,7 +1754,7 @@ on this path; the families above are their counterparts. A listener that
 cannot start is logged, and the servicer runs on.
 
 ```bash
-sglang serve --model-path Qwen/Qwen3-0.6B --grpc-mode --port 30000 --metrics-port 29100
+python -m smg_grpc_servicer.sglang --model-path Qwen/Qwen3-0.6B --port 30000 --metrics-port 29100
 ```
 
 #### Headless over ZMQ (no SGLang change)
@@ -1726,8 +1825,8 @@ decodes them unchanged; a struct change upstream otherwise shows up in
 
 An engine whose tensor-parallel ranks span pods is launched on every pod with
 the same flags, `--nnodes N --dist-init-addr <the leader>:<port>` among them,
-and the pod's own `--node-rank <k>`: the gRPC servicer (`sglang serve
---grpc-mode`) or the headless launcher above on the leader pod (`--node-rank
+and the pod's own `--node-rank <k>`: the gRPC servicer (`python -m
+smg_grpc_servicer.sglang`, or `sglang serve --grpc-mode` on SGLang `< 1.0`) or the headless launcher above on the leader pod (`--node-rank
 0`), the scheduler ranks alone on the worker pods. Every rank joins the
 process group through the TCP store at `--dist-init-addr`, which rank 0 on
 the leader pod hosts, and keeps that connection for its lifetime, so the
@@ -1814,7 +1913,8 @@ engine's guided-decoding backend takes
 label): `older` when the xgrammar installed beside the engine predates the
 `optional`, `plus`, `star` and `token` nodes (0.1.33 is the first release with
 them) under `guided_decoding_backend: xgrammar`, read off the distribution's
-metadata at start-up; absent otherwise. A router spells such a worker's
+metadata at start-up; `xgrammar-0.2.7` from that release on; absent otherwise. A router
+spells an `older` worker's
 structural tags without `optional`, `plus` and `star` (a `token` node stays as
 derived). The engine's own servicer does not report the field.
 
@@ -1839,7 +1939,7 @@ smg-grpc-servicer[sglang]  ──optional dep──>  sglang     (lazy import)
 smg-grpc-servicer          ──external runtime──>  tensorrt_llm (the shim beside its LLM API, lazy)
 smg-grpc-servicer          ──depends on────>  smg-grpc-proto  (hard dependency)
 vllm                       ──optional──────>  smg-grpc-servicer (via vllm serve --grpc)
-sglang                     ──optional──────>  smg-grpc-servicer (via --grpc-mode)
+sglang                     ──optional──────>  smg-grpc-servicer (via python -m smg_grpc_servicer.sglang or --grpc-mode on SGLang < 1.0)
 ```
 
 Backend dependencies are isolated via extras or runtime installs to avoid conflicts between vLLM, MLX, TokenSpeed, SGLang, and TensorRT-LLM.

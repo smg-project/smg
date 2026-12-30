@@ -1,7 +1,5 @@
-//! TokenSpeed tokenized generate request — the native `TokenizedGenerateReqInput`
-//! from `io_struct.py`, a tagged `msgspec.Struct(array_like=True)`: on the wire
-//! it is a positional msgpack array with the class-name tag string as element 0.
-//! **Field order is the wire contract** — do not reorder.
+//! TokenSpeed's `TokenizedGenerateReqInput`, a tagged msgspec array_like struct: a positional
+//! msgpack array with the tag as element 0. Field order is the wire contract; do not reorder.
 
 use bytes::Bytes;
 use serde::{
@@ -27,29 +25,21 @@ use crate::{
 /// The msgspec tag for [`TokenizedGenerateReqInput`] (element 0 on the wire).
 pub const TOKENIZED_GENERATE_REQ_INPUT_TAG: &str = "TokenizedGenerateReqInput";
 
-/// Request types are single-byte protocol constants sent as a raw ZMQ frame
-/// ahead of the msgpack payload (TokenSpeed's `REQ_TYPE_ADD`/`REQ_TYPE_ABORT`/
-/// `REQ_TYPE_CONTROL`/`REQ_TYPE_ENCODE`), so the receiver can dispatch without
-/// decoding first. The wire's full set: add 0, abort 1, control 2 (the
-/// scheduler's control call), encode 3 (a disaggregated encode worker's
-/// request). A disaggregated encode worker takes [`Encode`](Self::Encode)
-/// alone, as its handshake lists
-/// ([`EngineCoreReadyResponse::request_types`](crate::protocol::handshake::EngineCoreReadyResponse::request_types)).
+/// A single-byte frame ahead of the msgpack payload so the receiver dispatches without decoding; a
+/// disaggregated encode worker takes `Encode` alone.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum TokenSpeedRequestType {
     Add = 0,
     Abort = 1,
-    /// A control call for a scheduler of the control-wire revision:
-    /// `(call_id, method, args)`, answered by a `ControlReplySlim` under the
-    /// same call id on the output socket. Sent only to a scheduler whose
-    /// handshake declared that reply.
+    /// Sent only to a scheduler whose handshake declared `ControlReplySlim`; the reply comes under
+    /// the same call id on the output socket.
     Control = 2,
     Encode = 3,
 }
 
 impl TokenSpeedRequestType {
-    /// Decode the single-byte request-type frame. `None` for unrecognized values.
+    /// Decode the single-byte request-type frame.
     pub fn from_frame(frame: &[u8]) -> Option<Self> {
         let [value] = frame else {
             return None;
@@ -77,16 +67,8 @@ impl TokenSpeedRequestType {
 /// The msgspec tag for [`TokenSpeedEncodeRequest`] (element 0 on the wire).
 pub const ENCODE_REQUEST_TAG: &str = "EncodeRequest";
 
-/// An encode worker's request: the engine's `EncodeRequest`
-/// (`runtime/epd/encode_worker.py`), a tagged positional struct on the same
-/// base as the generate request, so the wire is the tag, the base's two
-/// unset fields (`rid`, `http_worker_ipc`), then its own five in declaration
-/// order. `bootstrap_host`/`port` are the encode worker's own rendezvous (it
-/// hosts the transfer the prefill side pulls from), `bootstrap_room` the
-/// request's room; the items are the generate request's multimodal items
-/// with their features set (the worker runs the tower on them). Nothing
-/// answers it: the embedding reaches the prefill peer over the transfer
-/// engine.
+/// The engine's `EncodeRequest`: tag, the base's two unset fields (`rid`, `http_worker_ipc`), then
+/// its own five in order. Nothing answers it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TokenSpeedEncodeRequest {
     pub request_id: String,
@@ -97,7 +79,6 @@ pub struct TokenSpeedEncodeRequest {
 }
 
 impl TensorFields for TokenSpeedEncodeRequest {
-    /// The items' features and model-specific tensors, in item order.
     fn for_each_tensor(&self, visit: &mut dyn FnMut(&WireArrayData)) {
         self.items.for_each_tensor(visit);
     }
@@ -123,26 +104,17 @@ impl Serialize for TokenSpeedEncodeRequest {
     }
 }
 
-/// TokenSpeed tokenized generate request sent from frontend to engine.
-///
-/// Untimed text ends at `stream` (11 elements including the tag); timed text
-/// extends through `created_time` (16 elements).
-/// A multimodal or disaggregated request extends through `multimodal_inputs`
-/// (23 elements). A cache retention identity extends either form through
-/// `cache_session_id` (26 elements). The engine fills omitted trailing fields
-/// from their defaults.
+/// TokenSpeed tokenized generate request sent from frontend to engine. The engine fills omitted
+/// trailing fields from their defaults. Untimed text ends at `stream` (11 elements including the
+/// tag), timed text at `created_time` (16), a multimodal or disaggregated request at
+/// `multimodal_inputs` (23), a cache session at `cache_session_id` (26) and a peer holder at
+/// `peer_expected_tokens` (30).
 #[derive(Debug, Clone, PartialEq)]
 pub struct TokenizedGenerateReqInput {
-    /// Request id (the routing/registry key).
     pub rid: String,
-    /// In-process HTTP-worker return address; unused on this transport.
     pub http_worker_ipc: Option<String>,
-    /// Original prompt text. `None` on the token-id path (SMG detokenizes
-    /// downstream of the engine, so only ids are sent).
     pub input_text: Option<String>,
-    /// Pre-tokenized prompt token ids (SMG tokenizes upstream).
     pub input_ids: Vec<u32>,
-    /// Sampling parameters (nested untagged positional array).
     pub sampling_params: SamplingParams,
     /// Whether to return the sampled token's logprob for this request.
     pub return_logprob: bool,
@@ -164,28 +136,21 @@ pub struct TokenizedGenerateReqInput {
     /// 21). The engine detokenizes from these; the scheduler uses `input_ids`.
     /// Required whenever `multimodal_inputs` is set.
     pub input_ids_unpadded: Option<Vec<u32>>,
-    /// Multimodal payload (wire index 22). When set, `input_ids` must already
-    /// carry the pad-substituted placeholder ranges — the msgpack transport
-    /// bypasses the engine's `InputProcessor`, which does that rewriting on
-    /// other paths.
+    /// When set, `input_ids` must already carry the pad-substituted placeholders: this transport
+    /// bypasses the engine's `InputProcessor`, which does that rewriting.
     pub multimodal_inputs: Option<TokenSpeedWireMmInputs>,
-    /// The prefill/decode rendezvous of a disaggregated request (wire indices
-    /// 16-18): the prefill side's bootstrap server and the room both sides
-    /// meet in, as the gateway hands them to each side. All `None` on an
-    /// aggregated request. The host is `None` for an empty string, the port
-    /// and the room ride as given (0 kept): the Python servicer's rule.
+    /// A `None` host stands for an empty string; port and room ride as given (0 kept), the Python
+    /// servicer's rule.
     pub bootstrap_host: Option<String>,
     pub bootstrap_port: Option<i32>,
     pub bootstrap_room: Option<i64>,
-    /// The engine index this request goes out on (the connector's identity
-    /// of that engine): the attention data-parallel rank the sender decided
-    /// (a disaggregated request by its room's residue, the engine's own
-    /// dispatch rule; an aggregated one by its pin), already mapped through
-    /// `RankIndices`, the order the engines declared at their handshake. Not
-    /// a wire field (a scheduler rank reads no such slot of its own request)
-    /// and not the proto's `data_parallel_rank`: a rank written here unmapped
-    /// selects the wrong engine wherever the handshake order differs from
-    /// the rank order.
+    /// The replica to ask for this prompt's prefix, by its own endpoint name. The caller first
+    /// checks that the engine declares it (`TokenSpeedProtocol::supports_peer_holder`).
+    pub peer_holder: Option<String>,
+    /// Tokens the read should add past the reader's own prefix; not sent without a holder.
+    pub peer_expected_tokens: Option<u64>,
+    /// Not a wire field: the engine index, the DP rank already mapped through `RankIndices`; an
+    /// unmapped rank selects the wrong engine where handshake order differs from rank order.
     pub data_parallel_rank: Option<u32>,
 }
 
@@ -198,8 +163,6 @@ impl Default for TokenizedGenerateReqInput {
             input_ids: Vec::new(),
             sampling_params: SamplingParams::default(),
             return_logprob: false,
-            // Neutral logprob carry-over values, mirroring the engine's own
-            // input processor.
             logprob_start_len: -1,
             top_logprobs_num: 0,
             token_ids_logprob: None,
@@ -210,13 +173,14 @@ impl Default for TokenizedGenerateReqInput {
             bootstrap_host: None,
             bootstrap_port: None,
             bootstrap_room: None,
+            peer_holder: None,
+            peer_expected_tokens: None,
             data_parallel_rank: None,
         }
     }
 }
 
 impl TensorFields for TokenizedGenerateReqInput {
-    /// The multimodal payload's tensors; a text request has none.
     fn for_each_tensor(&self, visit: &mut dyn FnMut(&WireArrayData)) {
         self.multimodal_inputs.for_each_tensor(visit);
     }
@@ -247,8 +211,7 @@ impl Serialize for TaggedRequest<'_> {
     }
 }
 
-// msgspec omits trailing fields. Each group names the fields added by one wire
-// form and supplies their values. The handshake and encoder use this same order.
+// msgspec omits trailing fields; the handshake and encoder use this same order.
 macro_rules! positional_fields {
     ($names:ident, $write:ident($source:ident: $ty:ty) { $($name:ident: $value:expr),+ $(,)? }) => {
         const $names: &[&str] = &[$(stringify!($name)),+];
@@ -293,20 +256,45 @@ positional_fields!(EXTENDED_FIELDS, write_extended(req: &TokenizedGenerateReqInp
     multimodal_inputs: req.multimodal_inputs,
 });
 
-positional_fields!(SESSION_FIELDS, write_session(id: &str) {
+positional_fields!(SESSION_FIELDS, write_session(id: Option<&str>) {
     validation_error: NIL,
     data_parallel_rank: NIL, // The socket selects the rank.
     cache_session_id: id,
 });
 
+positional_fields!(PEER_FIELDS, write_peer(req: &TokenizedGenerateReqInput) {
+    cache_group_id: NIL,
+    shared_prefix_tokens: [0u32; 0], // A list on the engine: nil fails its decode.
+    peer_holder: req.peer_holder,
+    peer_expected_tokens: req.peer_expected_tokens,
+});
+
 /// Later fields are optional, but the full prefix we send must agree with the worker.
 pub(super) fn supports_cache_session_id(declared: &[String]) -> bool {
+    declares(
+        declared,
+        &[TEXT_FIELDS, TIMED_FIELDS, EXTENDED_FIELDS, SESSION_FIELDS],
+    )
+}
+
+pub(super) fn supports_peer_holder(declared: &[String]) -> bool {
+    declares(
+        declared,
+        &[
+            TEXT_FIELDS,
+            TIMED_FIELDS,
+            EXTENDED_FIELDS,
+            SESSION_FIELDS,
+            PEER_FIELDS,
+        ],
+    )
+}
+
+fn declares(declared: &[String], sent: &[&[&str]]) -> bool {
     let mut fields = declared.iter();
-    TEXT_FIELDS
-        .iter()
-        .chain(TIMED_FIELDS)
-        .chain(EXTENDED_FIELDS)
-        .chain(SESSION_FIELDS)
+    sent.iter()
+        .copied()
+        .flatten()
         .all(|name| fields.next().is_some_and(|field| field == name))
 }
 
@@ -332,7 +320,9 @@ impl TokenizedGenerateReqInput {
         serializer: S,
         session_id: Option<&str>,
     ) -> Result<S::Ok, S::Error> {
-        let extended = session_id.is_some()
+        let hinted = self.peer_holder.is_some();
+        let tagged = hinted || session_id.is_some();
+        let extended = tagged
             || self.multimodal_inputs.is_some()
             || self.input_ids_unpadded.is_some()
             || self.bootstrap_host.is_some()
@@ -346,8 +336,11 @@ impl TokenizedGenerateReqInput {
         if extended {
             length += EXTENDED_FIELDS.len();
         }
-        if session_id.is_some() {
+        if tagged {
             length += SESSION_FIELDS.len();
+        }
+        if hinted {
+            length += PEER_FIELDS.len();
         }
         let mut tuple = serializer.serialize_tuple(length)?;
         tuple.serialize_element(TOKENIZED_GENERATE_REQ_INPUT_TAG)?;
@@ -358,8 +351,11 @@ impl TokenizedGenerateReqInput {
         if extended {
             write_extended(&mut tuple, self)?;
         }
-        if let Some(id) = session_id {
-            write_session(&mut tuple, id)?;
+        if tagged {
+            write_session(&mut tuple, session_id)?;
+        }
+        if hinted {
+            write_peer(&mut tuple, self)?;
         }
         tuple.end()
     }
@@ -398,6 +394,8 @@ impl<'de> Deserialize<'de> for TokenizedGenerateReqInput {
                     bootstrap_host: None,
                     bootstrap_port: None,
                     bootstrap_room: None,
+                    peer_holder: None,
+                    peer_expected_tokens: None,
                     data_parallel_rank: None,
                 };
                 // Skip 11-14, then read the time at 15 and rendezvous at
@@ -431,10 +429,6 @@ mod tests {
         protocol::tokenspeed::sampling::TOP_K_DISABLED,
     };
 
-    /// A full-length (24-element) request array captured from the Python
-    /// encoder: rid "vec-1", input_ids [1, 2, 3], normalized SamplingParams
-    /// (temperature 0.5, top_p 0.9, top_k disabled, max_new_tokens 8,
-    /// stop_token_ids {2}, seed 42), return_logprob, stream.
     const PYTHON_REQUEST_VECTOR: &str =
         "dc0018b9546f6b656e697a656447656e6572617465526571496e707574a57665632d31c0c0\
          93010203dc001d08c09102cb3fe0000000000000cb3feccccccccccccdce40000000cb0000\
@@ -442,8 +436,6 @@ mod tests {
          c0c2c3c3c2c0c0c0c02ac0019000c3c3ff00c0c3c0c0c0c2cb0000000000000000c0c0c0c0\
          c0c0c0c0";
 
-    /// The logical request behind [`PYTHON_REQUEST_VECTOR`], built through the
-    /// same normalization path SMG uses.
     fn vector_request() -> TokenizedGenerateReqInput {
         let mut sampling_params = SamplingParams {
             max_new_tokens: Some(8),
@@ -480,9 +472,6 @@ mod tests {
         assert_eq!(TokenSpeedRequestType::from_frame(b""), None);
     }
 
-    /// The pinned cross-language vector decodes field-for-field: the Python
-    /// side emits all 24 elements, and the modeled 11-element prefix plus
-    /// trailing-field skip must recover every field SMG cares about.
     #[test]
     fn python_request_vector_decodes() {
         let decoded: TokenizedGenerateReqInput =
@@ -508,15 +497,9 @@ mod tests {
         assert_eq!(sp.stop_strs, Vec::<String>::new());
         assert!(sp.is_normalized);
 
-        // Full struct equality against the same logical request built in Rust.
         assert_eq!(decoded, vector_request());
     }
 
-    /// The encoder emits the shortest valid prefix: an 11-element array
-    /// (tag + fields through `stream`) that decodes back to the same request
-    /// the full-length Python vector decodes to. The nested sampling params
-    /// are always sent in full (29 elements), since `is_normalized` — the
-    /// last field — is always set.
     #[test]
     fn encoder_emits_tagged_prefix_through_stream() {
         let request = vector_request();
@@ -534,8 +517,6 @@ mod tests {
         assert_eq!(sampling.len(), 29);
         assert_eq!(array[10], Value::from(true)); // stream
 
-        // Round-trip: the prefix encoding is semantically identical to the
-        // full-length Python encoding.
         let roundtripped: TokenizedGenerateReqInput = decode_msgpack(&encoded).unwrap();
         assert_eq!(roundtripped, request);
         let from_vector: TokenizedGenerateReqInput =
@@ -613,7 +594,7 @@ mod tests {
 
     /// A multimodal request must reach wire index 22 (`multimodal_inputs`),
     /// emitting the engine's declared defaults for the unmodeled fields in
-    /// between; a text request keeps the 11-element prefix (previous test).
+    /// between. Untimed text keeps its 11-element prefix.
     #[test]
     fn mm_request_emits_wire_arity_through_multimodal_inputs() {
         use std::collections::BTreeMap;
@@ -660,10 +641,8 @@ mod tests {
 
         let encoded = encode_msgpack(&request).unwrap();
 
-        // Pinned cross-language vector: these exact bytes were decoded
-        // field-for-field by TokenSpeed's own `MsgpackDecoder` (msgspec
-        // 0.21.1, tokenspeed eaf66b5b) — including tensor dtypes/values and
-        // `set_pad_value()` independently reproducing `pad_value`.
+        // Pinned cross-language vector: these exact bytes were decoded field-for-field by
+        // TokenSpeed's own `MsgpackDecoder` (msgspec 0.21.1, tokenspeed eaf66b5b).
         const TS_MM_VECTOR: &str =
             "dc0017b9546f6b656e697a656447656e6572617465526571496e707574a46d6d2d31c0c0950\
              ace09811a46ce09811a46ce09811a4632dc001d08c09102cb3fe0000000000000cb3feccccc\
@@ -679,8 +658,6 @@ mod tests {
         };
         assert_eq!(array.len(), 23);
         assert_eq!(array[0], Value::from(TOKENIZED_GENERATE_REQ_INPUT_TAG));
-        // Unmodeled fields between `stream` (10) and `input_ids_unpadded` (21)
-        // carry the engine defaults.
         for nil_index in [11usize, 12, 13, 16, 17, 18, 19, 20] {
             assert_eq!(array[nil_index], Value::Nil, "index {nil_index}");
         }
@@ -689,8 +666,6 @@ mod tests {
         assert!(matches!(&array[21], Value::Array(ids) if ids.len() == 5));
         assert!(matches!(&array[22], Value::Array(mm) if mm.len() == 7));
 
-        // SMG never receives requests: the decoder models the text prefix and
-        // drains the multimodal tail.
         let decoded: TokenizedGenerateReqInput = decode_msgpack(&encoded).unwrap();
         assert_eq!(decoded.input_ids, request.input_ids);
         assert_eq!(decoded.input_ids_unpadded, None);
@@ -717,7 +692,7 @@ mod tests {
     /// A disaggregated request reaches wire index 22 like a multimodal one,
     /// with the rendezvous in the engine's own slots (`bootstrap_host` 16,
     /// `bootstrap_port` 17, `bootstrap_room` 18) and the engine's defaults
-    /// around them; the decoder reads the three back, and a text request
+    /// around them; the decoder reads the three back, and untimed text
     /// still keeps the 11-element prefix.
     #[test]
     fn a_disaggregated_request_emits_its_rendezvous_in_the_engines_slots() {
@@ -742,7 +717,6 @@ mod tests {
         assert_eq!(array[14], Value::from(false)); // return_hidden_states
         assert_eq!(array[15], Value::from(0.0f64)); // created_time
 
-        // The rendezvous decodes back; the placement is the sender's alone.
         let decoded: TokenizedGenerateReqInput = decode_msgpack(&encoded).unwrap();
         assert_eq!(decoded.bootstrap_host.as_deref(), Some("10.0.0.7"));
         assert_eq!(decoded.bootstrap_port, Some(8998));
@@ -750,8 +724,6 @@ mod tests {
         assert_eq!(decoded.data_parallel_rank, None);
         assert_eq!(decoded.input_ids, request.input_ids);
 
-        // The Python servicer's rule: a missing host is nil, a zero port or
-        // room is kept.
         let mut zeroes = vector_request();
         zeroes.bootstrap_port = Some(0);
         zeroes.bootstrap_room = Some(0);
@@ -773,7 +745,6 @@ mod tests {
             (None, Some(0), Some(0))
         );
 
-        // A text request keeps the short prefix and decodes with no rendezvous.
         let short = encode_msgpack(&vector_request()).unwrap();
         let Value::Array(array) = decode_value(&short).unwrap() else {
             panic!("expected positional array");
@@ -782,6 +753,65 @@ mod tests {
         let decoded: TokenizedGenerateReqInput = decode_msgpack(&short).unwrap();
         assert_eq!(decoded.bootstrap_room, None);
         assert_eq!(decoded, vector_request());
+    }
+
+    #[test]
+    fn a_peer_holder_rides_past_the_session_with_the_engines_defaults_between() {
+        let mut request = vector_request();
+        request.peer_holder = Some("10.0.0.2:7100/1".to_string());
+        request.peer_expected_tokens = Some(4096);
+        let sent = |bytes: &[u8]| {
+            let Value::Array(array) = decode_value(bytes).unwrap() else {
+                panic!("expected positional array");
+            };
+            assert_eq!(array.len(), 30);
+            assert_eq!(array[27], Value::Array(vec![])); // shared_prefix_tokens
+            assert_eq!(array[28], Value::from("10.0.0.2:7100/1"));
+            assert_eq!(array[29], Value::from(4096));
+            array
+        };
+
+        let array = sent(&encode_msgpack(&request).unwrap());
+        for nil_index in [23usize, 24, 25, 26] {
+            assert_eq!(array[nil_index], Value::Nil, "index {nil_index}");
+        }
+        request.created_time = 42.125;
+        let (tagged, _) = request.encode_for_session("session").unwrap();
+        let tagged = sent(&tagged);
+        assert_eq!(tagged[15], Value::from(request.created_time));
+        assert_eq!(tagged[25], Value::from("session"));
+
+        request.created_time = 0.0;
+        request.peer_holder = None;
+        let plain = encode_msgpack(&request).unwrap();
+        assert_eq!(plain, encode_msgpack(&vector_request()).unwrap());
+    }
+
+    #[test]
+    fn a_peer_holder_needs_the_whole_prefix_declared_in_order() {
+        let declared: Vec<String> = [
+            TEXT_FIELDS,
+            TIMED_FIELDS,
+            EXTENDED_FIELDS,
+            SESSION_FIELDS,
+            PEER_FIELDS,
+        ]
+        .concat()
+        .into_iter()
+        .chain(["return_full_vocab_topk"])
+        .map(str::to_owned)
+        .collect();
+        assert!(supports_peer_holder(&declared));
+        assert!(!supports_peer_holder(&declared[..28]));
+        let mut moved = declared;
+        moved.swap(25, 26);
+        assert!(!supports_peer_holder(&moved));
+        assert!(supports_cache_session_id(&moved));
+
+        moved.swap(25, 26);
+        moved.swap(14, 15); // created_time and bootstrap_host in the untagged declaration
+        assert!(!supports_cache_session_id(&moved));
+        assert!(!supports_peer_holder(&moved));
     }
 
     #[test]
@@ -797,8 +827,6 @@ mod tests {
 
     #[test]
     fn decode_rejects_truncated_prefix() {
-        // Missing modeled fields (here: everything after input_ids) must fail
-        // loudly, not silently default.
         let truncated = Value::Array(vec![
             Value::from(TOKENIZED_GENERATE_REQ_INPUT_TAG),
             Value::from("r1"),
@@ -845,11 +873,6 @@ mod tests {
         }
     }
 
-    /// The engine's `EncodeRequest` is a tagged positional struct on the
-    /// generate request's base: the tag, the base's two unset fields, then
-    /// request id, rendezvous host, port and room, then the items (the
-    /// prefix the engine's own wire test pins as
-    /// `["EncodeRequest", None, None, "e1", "h", 1, 7]`).
     #[test]
     fn encode_request_emits_the_engines_tagged_tuple() {
         let request = TokenSpeedEncodeRequest {
@@ -875,13 +898,9 @@ mod tests {
             panic!("expected the items array");
         };
         assert_eq!(items.len(), 1);
-        // One multimodal item is the generate request's 10-slot item.
         assert!(matches!(&items[0], Value::Array(item) if item.len() == 10));
     }
 
-    /// An item's feature at the auxiliary bar leaves the payload as a frame,
-    /// as a generate request's multimodal tensors do; a smaller one stays
-    /// inline.
     #[test]
     fn encode_request_rides_a_large_feature_as_an_auxiliary_frame() {
         use crate::codec::tensor::{encode_with_aux_frames, TENSOR_AUX_MIN_BYTES};

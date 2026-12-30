@@ -11,10 +11,6 @@ use crate::routers::grpc::{
 
 const MODEL: &str = "test-model";
 
-/// The builder's sequence on the fixed request of
-/// [`assert_fixed_request_plan`], asked as a Messages request with no
-/// worker selected and the prompt's thought decided closed: the plan and
-/// the stamp read as pinned there, with the id under the Messages prefix.
 #[tokio::test]
 async fn a_fixed_messages_request_builds_the_pinned_plan_and_stamp() {
     let (client, engine) = mock_backend_client(MODEL).await;

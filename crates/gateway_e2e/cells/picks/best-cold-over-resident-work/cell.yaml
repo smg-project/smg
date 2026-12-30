@@ -1,0 +1,40 @@
+shows: Under best-with-temperature near zero over resident-work every request goes to the worker that reports fewer resident tokens, as the best picker sends it.
+
+workers:
+  - name: a
+  - name: b
+
+script:
+  # The running counts only mark which statement a report carries.
+  - state_load: { worker: a, load: { num_running_reqs: 1, num_resident_tokens: 100000 } }
+  - state_load: { worker: b, load: { num_running_reqs: 2, num_resident_tokens: 1000 } }
+  - until:
+      report_read: { worker: a, running: 1 }
+  - until:
+      report_read: { worker: b, running: 2 }
+  # Even twenty dispatches at 1,024 tokens each leave `b` far below `a`.
+  - send: { as: before, count: 20 }
+  - state_load: { worker: a, load: { num_running_reqs: 3, num_resident_tokens: 1000 } }
+  - state_load: { worker: b, load: { num_running_reqs: 4, num_resident_tokens: 100000 } }
+  - until:
+      report_read: { worker: a, running: 3 }
+  - until:
+      report_read: { worker: b, running: 4 }
+  - send: { as: after, count: 20 }
+
+expect:
+  # At temperature 1 the worse worker weighs 1 / (1 + e): about five of
+  # each twenty, and none in a phase only once in about 500 runs.
+  - answers:
+      of: before
+      status: 200
+      worker: { b: 20 }
+  - answers:
+      of: after
+      status: 200
+      worker: { a: 20 }
+  - received: { a: 20, b: 20 }
+  - metric:
+      name: smg_worker_selection_total
+      labels: { policy: cold }
+      is: 40

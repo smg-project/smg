@@ -1,0 +1,25 @@
+# Under a remote controller, override: allowed stands beside match.uncached_tokens:
+# cold prompts stay on the locked fallback (worker b only), while cached repeats
+# cross the threshold to the warm binding where x-smg-policy-profile is honored.
+apiVersion: smg.policy/v1
+view:
+  labels: [max_context_length=32768]
+profiles:
+  cold:
+    filter: [healthy]
+    pick: round-robin
+  warm:
+    filter: [healthy]
+    pick: round-robin
+  cached:
+    filter: [healthy]
+    score:
+      - prefix-affinity: { weight: 4 }
+    pick: best
+bindings:
+  - match: { model: "*", uncached_tokens: { max: 32 } }
+    profile: warm
+    override: allowed
+  - match: { model: "*" }
+    labels: [max_context_length=32768]
+    profile: cold

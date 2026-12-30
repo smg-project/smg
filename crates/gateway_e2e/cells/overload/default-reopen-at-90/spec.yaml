@@ -1,0 +1,15 @@
+# A load limit that omits reopen_at_percent reopens at 90 percent of its ceiling.
+apiVersion: smg.policy/v1
+admissions:
+  worker_load:
+    load_limits:
+      single:
+        - { limit: 800, metrics: [{ name: load.active_kv_permille }] }
+profiles:
+  default:
+    filter: [healthy, not-overloaded]
+    pick: round-robin
+bindings:
+  - match: { model: "*" }
+    profile: default
+    admission: worker_load

@@ -32,8 +32,6 @@ const CONSUMER: [(&str, &str); 2] = [
     ("ec_zmq_addrs", r#"["tcp://127.0.0.1:9101"]"#),
 ];
 
-/// A push handoff plans the one encoder and the consumer's destination;
-/// a pull connector plans no destination.
 #[test]
 fn a_push_handoff_plans_one_encoder_and_the_consumers_destination() {
     let encoder = ec_worker("grpc://127.0.0.1:9000", "ec_producer", &[]);
@@ -56,10 +54,6 @@ fn a_push_handoff_plans_one_encoder_and_the_consumers_destination() {
     assert!(plan.destination.is_none());
 }
 
-/// The push arm refuses what the handoff cannot carry: more than one
-/// sample, more than one encoder without an anchor to fan out on, a
-/// consumer without the transfer; under an anchor the encoders are the
-/// fan-out.
 #[test]
 fn a_push_handoff_refuses_what_it_cannot_carry() {
     use axum::http::StatusCode;
@@ -109,11 +103,6 @@ fn empty_plan_is_empty_and_yields_no_jobs() {
     assert!(dispatch.into_jobs().is_empty());
 }
 
-/// An EPD plan whose encode server is on the direct ZMQ lane assembles
-/// its items inline (no /dev/shm), targets the server over its own
-/// connection with the rendezvous its engine declared, and the dispatch
-/// sends the encode frame on that connection with the rendezvous in it;
-/// a prefill side on the same lane takes the TokenSpeed items.
 #[tokio::test]
 async fn a_zmq_encode_server_takes_its_items_inline_at_its_declared_rendezvous() {
     use std::time::Duration;
@@ -136,8 +125,6 @@ async fn a_zmq_encode_server_takes_its_items_inline_at_its_declared_rendezvous()
     };
 
     let dir = tempfile::tempdir().unwrap();
-    // A rank that declared `ready`, behind a direct-ZMQ worker of `role`,
-    // the backend injected as the connect driver leaves it.
     let connected = |name: &'static str, role: WorkerType, ready: EngineCoreReadyResponse| {
         let dir = dir.path().join(name);
         async move {
@@ -246,7 +233,10 @@ async fn a_zmq_encode_server_takes_its_items_inline_at_its_declared_rendezvous()
         TokenSpeedTensorStorage::Inline(_)
     ));
 
-    let (sent, frames) = tokio::join!(job.dispatch(), encoder_rank.recv_request());
+    let (sent, frames) = tokio::join!(
+        job.dispatch(CountAtSend::default()),
+        encoder_rank.recv_request()
+    );
     sent.expect("the frame left on the server's connection");
     let frames = frames.unwrap();
     assert_eq!(
@@ -259,9 +249,6 @@ async fn a_zmq_encode_server_takes_its_items_inline_at_its_declared_rendezvous()
     );
 }
 
-/// A rendezvous plan's encode call ends with its request: once the
-/// request has let go of the dispatch's watch, a call the encoder still
-/// holds is cancelled there.
 #[tokio::test]
 async fn an_encode_call_ends_with_its_request() {
     use std::{collections::HashMap, time::Duration};
@@ -278,8 +265,6 @@ async fn an_encode_call_ends_with_its_request() {
         test_engine::serve_on_loopback,
     };
 
-    /// An encoder that holds every call, and hands out what closes when
-    /// the held call is dropped.
     struct Encoder {
         calls: mpsc::UnboundedSender<oneshot::Receiver<()>>,
     }
@@ -310,19 +295,21 @@ async fn an_encode_call_ends_with_its_request() {
     };
     let worker: Arc<dyn Worker> =
         Arc::new(BasicWorkerBuilder::new(format!("http://{address}")).build());
-    let watch = launch_encode_dispatch(EncodeDispatchPlan::new(vec![PreparedEncodeJob {
-        item: PreparedEncodeItem::tokenspeed(item, false, 0),
-        target: EncodeTarget::Grpc,
-        worker: Arc::clone(&worker),
-        bootstrap_room: 42,
-    }]));
+    let watch = launch_encode_dispatch(
+        EncodeDispatchPlan::new(vec![PreparedEncodeJob {
+            item: PreparedEncodeItem::tokenspeed(item, false, 0),
+            target: EncodeTarget::Grpc,
+            worker: Arc::clone(&worker),
+            bootstrap_room: 42,
+        }]),
+        CountAtSend::default(),
+    );
     let mut dropped = tokio::time::timeout(Duration::from_secs(5), held.recv())
         .await
         .expect("the encode send never reached the encoder")
         .expect("the encoder holds the call");
     assert_eq!(worker.load(), 1, "a call in flight counts in the load");
 
-    // While the request holds the watch, its call stays open.
     assert!(
         tokio::time::timeout(Duration::from_millis(200), &mut dropped)
             .await
@@ -330,7 +317,6 @@ async fn an_encode_call_ends_with_its_request() {
         "the call was dropped while its request still held the watch"
     );
 
-    // The request is over.
     drop(watch);
     tokio::time::timeout(Duration::from_secs(5), dropped)
         .await
@@ -339,12 +325,6 @@ async fn an_encode_call_ends_with_its_request() {
     assert_eq!(worker.load(), 0, "the load goes with the call");
 }
 
-/// An encode send that fails names its worker with the address masked:
-/// its text is the line the dispatch's supervisor writes at error level.
-/// Every worker here is registered with a password and a token in its
-/// query. The encoder call meets a refused connection, a failed call and
-/// a declined request; the frame's sender meets a worker out of reach,
-/// one without a backend connection and one off the ZMQ lane.
 #[tokio::test]
 async fn a_failed_encode_send_names_its_worker_masked() {
     use tokenspeed_encoder::token_speed_encoder_server::{
@@ -354,7 +334,6 @@ async fn a_failed_encode_send_names_its_worker_masked() {
 
     use crate::routers::grpc::test_engine::serve_on_loopback;
 
-    /// An encoder that fails every call, or declines it.
     struct Encoder {
         fails: bool,
     }
@@ -367,7 +346,7 @@ async fn a_failed_encode_send_names_its_worker_masked() {
         ) -> std::result::Result<tonic::Response<tokenspeed_encoder::EncodeResponse>, tonic::Status>
         {
             if self.fails {
-                return Err(tonic::Status::internal("the encoder failed"));
+                return Err(tonic::Status::internal("bad value: my private prompt"));
             }
             Ok(tonic::Response::new(tokenspeed_encoder::EncodeResponse {
                 accepted: false,
@@ -381,7 +360,6 @@ async fn a_failed_encode_send_names_its_worker_masked() {
         address.port()
     };
     let (failing, declining) = (serving(true).await, serving(false).await);
-    // Nothing listens on port 1: the connection is refused.
     let refusing = 1;
     let with_secrets = |port: u16| format!("http://user:s3cret@127.0.0.1:{port}/?token=s3cret");
     let worker = |port, mode| {
@@ -402,7 +380,13 @@ async fn a_failed_encode_send_names_its_worker_masked() {
         ("a failed call", failing),
         ("a declined request", declining),
     ] {
-        let sent = send_tokenspeed_encode_rpc(with_secrets(port), request()).await;
+        let sent = send_tokenspeed_encode_rpc(
+            &with_secrets(port),
+            EngineDial::default(),
+            request(),
+            CountAtSend::default(),
+        )
+        .await;
         failures.push((what, port, sent.expect_err(what)));
     }
     for (what, port, mode) in [
@@ -414,13 +398,24 @@ async fn a_failed_encode_send_names_its_worker_masked() {
         ),
         ("a worker off the ZMQ lane", declining, ConnectionMode::Grpc),
     ] {
-        let sent = send_tokenspeed_encode_frame(&worker(port, mode), &rendezvous, request()).await;
+        let sent = send_tokenspeed_encode_frame(
+            &worker(port, mode),
+            &rendezvous,
+            request(),
+            CountAtSend::default(),
+        )
+        .await;
         failures.push((what, port, sent.expect_err(what)));
     }
     let unmasked: Vec<_> = failures
         .iter()
-        .filter(|(_, port, text)| {
-            text.contains("s3cret") || !text.contains(&format!("http://***@127.0.0.1:{port}"))
+        .filter(|(_, port, failure)| {
+            let logged = failure.logged();
+            logged.contains("my private prompt")
+                || [failure.to_string(), logged].iter().any(|text| {
+                    text.contains("s3cret")
+                        || !text.contains(&format!("http://***@127.0.0.1:{port}"))
+                })
         })
         .collect();
     assert!(
@@ -429,8 +424,175 @@ async fn a_failed_encode_send_names_its_worker_masked() {
     );
 }
 
-/// Encode sends that reach a new endpoint together dial its pool of four
-/// connections between them, not a pool each.
+fn grpc_encode_item() -> PreparedEncodeItem {
+    use std::collections::HashMap;
+
+    use crate::routers::grpc::proto_wrapper::{TokenSpeedModality, TokenSpeedTensor};
+
+    let image = TokenSpeedMultimodalItem {
+        modality: TokenSpeedModality::Image,
+        encoder_input: TokenSpeedTensor::inline(vec![0; 4], vec![1], "float32".to_string()),
+        model_specific_tensors: HashMap::new(),
+        placeholder_token_id: None,
+        mm_placeholders: vec![(4, 2)],
+        content_hash: vec![7; 32],
+    };
+    PreparedEncodeItem::tokenspeed(image, false, 0)
+}
+
+#[tokio::test]
+async fn an_encode_call_sends_the_workers_api_key() {
+    use mock_worker::overrides::for_port;
+    use smg_grpc_client::{
+        channel::credential_refusal, tokenspeed_encoder::TokenSpeedEncoderClient,
+    };
+
+    use crate::routers::grpc::test_engine::mock_encoder_asking;
+
+    const KEY: &str = "made-up-key";
+    let (http_url, engine) = mock_encoder_asking(KEY).await;
+    let address = http_url.parse::<http::Uri>().expect("mock URL");
+    let encoder = for_port(address.port_u16().expect("mock port"));
+    let url = http_url.replacen("http://", "grpc://", 1);
+    let ambiguous = BasicWorkerBuilder::new(&http_url)
+        .connection_mode(ConnectionMode::Grpc)
+        .runtime_type(RuntimeType::TokenSpeed)
+        .api_key(KEY)
+        .build();
+    let refusal = grpc_encode_item()
+        .dispatch(&ambiguous, EncodeTarget::Grpc, 42, CountAtSend::default())
+        .await
+        .expect_err("the key needs an explicit grpc:// URL")
+        .to_string();
+    assert!(refusal.contains("explicit grpc:// URL"), "{refusal}");
+    assert_eq!(encoder.key_refusals(), 0);
+    let message = credential_refusal(tonic::Code::Unauthenticated).expect("redacted refusal");
+    // The rows share one cached endpoint in order, so a refused row after a keyed one shows no
+    // registration inherits a previous one's key.
+    for (rank, key, accepted) in [
+        (None, Some(KEY), true),
+        (Some(0), Some(KEY), true),
+        (Some(1), None, false),
+        (None, None, false),
+        (Some(1), Some(KEY), true),
+        (Some(0), Some("wrong"), false),
+        (None, Some(KEY), true),
+        (None, Some(""), false),
+    ] {
+        let mut builder = BasicWorkerBuilder::new(&url)
+            .connection_mode(ConnectionMode::Grpc)
+            .runtime_type(RuntimeType::TokenSpeed);
+        if let Some(rank) = rank {
+            builder = builder.dp_config(rank, 2);
+        }
+        if let Some(key) = key {
+            builder = builder.api_key(key);
+        }
+        let before = encoder.key_refusals();
+        let sent = grpc_encode_item()
+            .dispatch(
+                &builder.build(),
+                EncodeTarget::Grpc,
+                42,
+                CountAtSend::default(),
+            )
+            .await;
+        if accepted {
+            sent.expect("the keyed encode call is accepted");
+            assert_eq!(encoder.key_refusals(), before);
+        } else {
+            assert_eq!(encoder.key_refusals(), before + 1);
+            let error = sent.expect_err("the encoder refused the call").to_string();
+            assert_eq!(error, format!("encode RPC to {url} failed: {message}"));
+        }
+    }
+    TokenSpeedEncoderClient::forget_cached(&url);
+    engine.abort();
+}
+
+#[tokio::test]
+async fn a_queued_encode_rechecks_its_own_pool_before_sending() {
+    use std::collections::{HashMap, HashSet};
+
+    use smg_grpc_client::tokenspeed_encoder::TokenSpeedEncoderClient;
+    use smg_worker::{
+        connection::backend_tls::{PoolBackendTlsRegistry, PoolTlsPolicyGuard},
+        inference_pool::InferencePoolKey,
+    };
+
+    use crate::routers::grpc::test_engine::mock_encoder_asking;
+
+    const KEY: &str = "made-up-key";
+    let (url, engine) = mock_encoder_asking(KEY).await;
+    let url = url.replacen("http://", "grpc://", 1);
+    let pool = InferencePoolKey::new("ml", "encoders").expect("a pool");
+    TokenSpeedEncoderClient::forget_cached(&url);
+    // A cache hit must bind the caller's policy even when the pool was created without one.
+    for (seed_unguarded, revoke) in [(false, true), (false, false), (true, true)] {
+        if seed_unguarded {
+            TokenSpeedEncoderClient::forget_cached(&url);
+            let dial = EngineDial::for_key(Some(KEY));
+            TokenSpeedEncoderClient::connect_cached_with(&url, &dial)
+                .await
+                .expect("an unused pool");
+        }
+        let registry = Arc::new(PoolBackendTlsRegistry::new());
+        registry.replace_snapshot(HashMap::new(), HashSet::from([pool.clone()]));
+        let guard = PoolTlsPolicyGuard::plaintext(Arc::clone(&registry), pool.clone());
+        let worker = BasicWorkerBuilder::new(&url)
+            .connection_mode(ConnectionMode::Grpc)
+            .runtime_type(RuntimeType::TokenSpeed)
+            .api_key(KEY)
+            .http_client_policy_guard(guard)
+            .build();
+        let send =
+            grpc_encode_item().dispatch(&worker, EncodeTarget::Grpc, 42, CountAtSend::default());
+        tokio::pin!(send);
+        if revoke {
+            assert!(futures::poll!(&mut send).is_pending());
+            registry.replace(HashMap::new());
+            let error = send
+                .await
+                .expect_err("the queued encode was sent")
+                .to_string();
+            assert!(error.contains(STALE_POOL_TLS_POLICY), "{error}");
+        } else {
+            send.await.expect("this pool allows plaintext");
+        }
+    }
+    TokenSpeedEncoderClient::forget_cached(&url);
+    engine.abort();
+}
+
+#[tokio::test]
+async fn an_encode_call_is_not_sent_once_the_pool_revokes_plaintext() {
+    use smg_worker::{
+        connection::backend_tls::{PoolBackendTlsRegistry, PoolTlsPolicyGuard},
+        inference_pool::InferencePoolKey,
+    };
+
+    use crate::routers::grpc::test_engine::mock_encoder_asking;
+
+    const KEY: &str = "made-up-key";
+    let (url, engine) = mock_encoder_asking(KEY).await;
+    let url = url.replacen("http://", "grpc://", 1);
+    // A registry whose snapshot names no pool allows the pool no plaintext.
+    let registry = Arc::new(PoolBackendTlsRegistry::new());
+    let pool = InferencePoolKey::new("ml", "encoders").expect("a pool key");
+    let worker = BasicWorkerBuilder::new(&url)
+        .connection_mode(ConnectionMode::Grpc)
+        .runtime_type(RuntimeType::TokenSpeed)
+        .api_key(KEY)
+        .http_client_policy_guard(PoolTlsPolicyGuard::plaintext(registry, pool))
+        .build();
+    let sent = grpc_encode_item()
+        .dispatch(&worker, EncodeTarget::Grpc, 42, CountAtSend::default())
+        .await;
+    let refused = sent.map_err(|failure| failure.to_string());
+    assert_eq!(refused, Err(STALE_POOL_TLS_POLICY.to_string()));
+    engine.abort();
+}
+
 #[tokio::test]
 async fn encode_sends_that_meet_a_new_endpoint_together_share_its_pool() {
     use std::time::Duration;
@@ -439,18 +601,18 @@ async fn encode_sends_that_meet_a_new_endpoint_together_share_its_pool() {
         .await
         .expect("a loopback listener");
     let endpoint = format!("http://{}", listener.local_addr().expect("its address"));
-    // The peer answers nothing, so each send ends at its bound.
     let sends = futures::future::join_all((0..32).map(|_| {
         tokio::time::timeout(
             Duration::from_millis(200),
             send_tokenspeed_encode_rpc(
-                endpoint.clone(),
+                &endpoint,
+                EngineDial::default(),
                 tokenspeed_encoder::EncodeRequest::default(),
+                CountAtSend::default(),
             ),
         )
     }));
-    // Every dialled connection is taken and held: one the peer closed
-    // would be dialled again.
+    // Every dialled connection is held open, because one the peer closed would be dialled again.
     let dialled = async {
         let mut held = Vec::new();
         while let Ok(Ok((socket, _))) =
@@ -464,10 +626,6 @@ async fn encode_sends_that_meet_a_new_endpoint_together_share_its_pool() {
     assert_eq!(dialled, 4);
 }
 
-/// Real `/dev/shm` segments back the encode jobs, so these run only on
-/// Linux. They prove the encode jobs' SHM Drop guards move with the owning
-/// state: dropping it before dispatch reclaims the segment, while a
-/// dispatched item transfers ownership off the guard.
 #[cfg(target_os = "linux")]
 mod shm_lifecycle {
     use std::collections::HashMap;
@@ -486,9 +644,6 @@ mod shm_lifecycle {
         std::path::PathBuf::from("/dev/shm").join(name)
     }
 
-    /// Build a `PreparedEncodeItem` whose encoder input is a freshly-created
-    /// `/dev/shm` segment, plus the path to that segment. The item's `Drop`
-    /// (cleanup_on_drop=true) is expected to unlink the segment.
     fn tokenspeed_item_backed_by_shm() -> (PreparedEncodeItem, std::path::PathBuf) {
         let payload = vec![7u8; 4096];
         let handle: ShmHandle = write_tokenspeed_shm_with(payload.len(), |out| {
@@ -515,13 +670,9 @@ mod shm_lifecycle {
         )
     }
 
-    /// Dropping the owning `ProcessingState` (as a `RequestContext` drop
-    /// would, on early return / cancellation) before dispatch must reclaim
-    /// the encode jobs' `/dev/shm` segments via `PreparedEncodeItem`'s `Drop`.
     #[test]
     fn dropping_state_before_dispatch_reclaims_encode_shm() {
         if !mm_shm_dev_writable() {
-            // Linux container without a usable /dev/shm; skip rather than fail.
             return;
         }
 
@@ -542,13 +693,11 @@ mod shm_lifecycle {
             ..ProcessingState::default()
         };
 
-        // Segment is still live while the state owns the plan.
         assert!(
             path.exists(),
             "SHM segment must stay live until the owning state drops"
         );
 
-        // Drop the state without ever dispatching (cancellation / early return).
         drop(state);
 
         assert!(
@@ -557,10 +706,6 @@ mod shm_lifecycle {
         );
     }
 
-    /// dispatch() disarms the item's own Drop (cleanup_on_drop=false) and
-    /// hands cleanup to the send-path guard, which reclaims the segment after
-    /// the send attempt — so even a failed dispatch reclaims exactly once
-    /// (no leak, and the disarmed Drop cannot double-unlink).
     #[tokio::test]
     async fn dispatch_reclaims_shm_via_send_path_guard() {
         if !mm_shm_dev_writable() {
@@ -569,10 +714,10 @@ mod shm_lifecycle {
 
         let (item, path) = tokenspeed_item_backed_by_shm();
 
-        // Bogus endpoint: the encode RPC fails, but the send-path guard still
-        // reclaims the segment when dispatch() returns.
         let worker = BasicWorkerBuilder::new("http://127.0.0.1:1").build();
-        let _ = item.dispatch(&worker, EncodeTarget::Grpc, 7).await;
+        let _ = item
+            .dispatch(&worker, EncodeTarget::Grpc, 7, CountAtSend::default())
+            .await;
 
         assert!(
             !path.exists(),
@@ -581,12 +726,8 @@ mod shm_lifecycle {
     }
 }
 
-/// A prepared input's handoff may take this budget ahead of the pair's send.
-/// A controller's file remembers a lease that its dispatch deadline gave up
-/// for 120 seconds and no longer: Grand Central's
-/// `tracking::lease::REMEMBERED_FOR`, private to that crate. A send said
-/// behind that span is not counted. So the budget stays at that span or
-/// under it, and the two are raised together.
+/// PREPARED_INPUT_TIMEOUT must stay at or under 120 seconds, the span Grand Central's
+/// `tracking::lease::REMEMBERED_FOR` remembers a late lease; raise the two together.
 #[test]
 fn a_prepared_inputs_budget_stays_inside_the_span_a_controller_remembers_a_late_lease() {
     assert!(
@@ -595,7 +736,6 @@ fn a_prepared_inputs_budget_stays_inside_the_span_a_controller_remembers_a_late_
     );
 }
 
-/// The prepared-input handoff: its plan, its job and what both read.
 mod prepared_input_plan {
     use axum::http::StatusCode;
     use openai_protocol::worker::WorkerStatus;
@@ -733,8 +873,6 @@ mod prepared_input_plan {
         assert!(pipeline_ready(&ok, PdPairingMode::Lenient, false));
         assert!(pipeline_ready(&ok, PdPairingMode::Off, false));
 
-        // Overloaded encoders remain ready when `--worker-overload-shed` is off (steering-only),
-        // matching selection's overload fallback, and report not-ready when shedding is enabled.
         let overloaded_registry = WorkerRegistry::new();
         for w in &ok {
             overloaded_registry.register(Arc::clone(w)).unwrap();
@@ -790,8 +928,6 @@ mod prepared_input_plan {
     const IMAGE: common::Modality = common::Modality::Image;
     const VIDEO: common::Modality = common::Modality::Video;
 
-    /// A prepared request over `media`: each reference in prompt order with
-    /// the detail it named.
     fn prepared_over(media: &[(common::Modality, &str, Option<ImageDetail>)]) -> PreparedInputPlan {
         PreparedInputPlan {
             refs: vllm::MediaRefs {
@@ -810,10 +946,6 @@ mod prepared_input_plan {
         }
     }
 
-    /// Make the job of `media` for a ready triplet and compare what goes on the
-    /// wire with `control` and `parts`. The attempt id and the time left are
-    /// drawn inside `job`: both are checked, then set to fixed values, before
-    /// the bytes are compared.
     fn assert_wire_bytes(
         media: &[(common::Modality, &str, Option<ImageDetail>)],
         control: &[u8],
@@ -852,11 +984,6 @@ mod prepared_input_plan {
         assert_eq!(sent, parts);
     }
 
-    /// A job over three selected encoders, the first of them selected twice
-    /// ahead of the third: each part goes to the encoder the wire module
-    /// names by its place among the selected encoders taken once each, the
-    /// control lists those encoders in that order, and an encoder holds one
-    /// unit of load a part until the job is dropped.
     #[test]
     fn a_job_over_several_encoders_sends_each_part_to_the_encoder_of_its_place() {
         let registry = WorkerRegistry::new();
@@ -930,9 +1057,6 @@ mod prepared_input_plan {
         assert_eq!([first.load(), second.load(), third.load()], [0, 0, 0]);
     }
 
-    /// Encoders selected as c, a, c, b, a are taken once each, in the order
-    /// of their first selection: c, a, b, which is neither the order of their
-    /// addresses nor the order of their last selection.
     #[test]
     fn a_job_takes_each_encoder_once_in_the_order_of_its_first_selection() {
         let registry = WorkerRegistry::new();
@@ -998,9 +1122,99 @@ mod prepared_input_plan {
         );
     }
 
-    /// The control and the encode parts of one prepared request, to the byte:
-    /// images and a video with a low detail among them, images that name no
-    /// low or high detail, and a video alone.
+    #[test]
+    fn prepared_job_encoders_exclude_selected_encoders_that_received_no_parts() {
+        let registry = WorkerRegistry::new();
+        let ready = |role: &str, endpoint: &str| {
+            let worker = worker_with_contract(role, RuntimeType::Sglang, |cap| {
+                cap.receive_endpoint = endpoint.into();
+            });
+            let id = registry.register(Arc::clone(&worker)).unwrap();
+            registry.transition_status(&id, WorkerStatus::Ready);
+            worker
+        };
+        let a = ready("encoder-a", "10.0.0.9:5000");
+        let b = ready("encoder-b", "10.0.0.10:5000");
+        let c = ready("encoder-c", "10.0.0.11:5000");
+        let encode_assignments = [&a, &b, &c]
+            .into_iter()
+            .enumerate()
+            .map(|(item_index, worker)| EncodeWorkerAssignment {
+                item_index,
+                worker: Arc::clone(worker),
+            })
+            .collect();
+        let workers = WorkerSelection::Disaggregated {
+            encode_assignments: Some(encode_assignments),
+            prefill: ready("prefill", "10.0.0.9:5000"),
+            decode: ready("decode", "10.0.0.9:5000").into(),
+            runtime_type: RuntimeType::Sglang,
+        };
+
+        let mut request = base_gen_request();
+        let job = prepared_over(&[
+            (IMAGE, "https://example.test/img.png", None),
+            (VIDEO, "https://example.test/v1.mp4", None),
+            (VIDEO, "https://example.test/v2.mp4", None),
+        ])
+        .job(&mut request, &workers)
+        .unwrap();
+
+        let dispatched = job.encoders();
+        assert_eq!(
+            dispatched.iter().map(|w| w.url()).collect::<Vec<_>>(),
+            vec![a.url(), b.url()],
+            "unused encoder c received no part and must not be tracked as cold/warmed"
+        );
+    }
+
+    #[test]
+    fn prepared_job_negotiates_compact_layout_only_when_both_prefill_and_decode_support_it() {
+        use prost::Message;
+        use smg_grpc_client::sglang_managed::{proto as epd, LAYOUT, LAYOUT_COMPACT};
+
+        for (p_compact, d_compact, expected_layout) in [
+            (false, false, LAYOUT),
+            (true, false, LAYOUT),
+            (false, true, LAYOUT),
+            (true, true, LAYOUT_COMPACT),
+        ] {
+            let registry = WorkerRegistry::new();
+            let ready = |role: &str, compact: bool| {
+                let worker = worker_with_contract(role, RuntimeType::Sglang, |cap| {
+                    cap.receive_endpoint = "10.0.0.9:5000".into();
+                    if compact {
+                        cap.supported_layouts = vec![LAYOUT.into(), LAYOUT_COMPACT.into()];
+                    }
+                });
+                let id = registry.register(Arc::clone(&worker)).unwrap();
+                registry.transition_status(&id, WorkerStatus::Ready);
+                worker
+            };
+            let enc = ready("encoder", false);
+            let workers = WorkerSelection::Disaggregated {
+                encode_assignments: Some(vec![EncodeWorkerAssignment {
+                    item_index: 0,
+                    worker: enc,
+                }]),
+                prefill: ready("prefill", p_compact),
+                decode: ready("decode", d_compact).into(),
+                runtime_type: RuntimeType::Sglang,
+            };
+
+            let mut request = base_gen_request();
+            prepared_over(&[(IMAGE, "https://example.test/img.png", None)])
+                .job(&mut request, &workers)
+                .expect("mixed and matched compact layouts must both negotiate cleanly");
+            let control = epd::PrefillStart::decode(request.prepared_control.as_slice()).unwrap();
+            assert_eq!(
+                control.binding.unwrap().layout_contract,
+                expected_layout,
+                "p_compact={p_compact}, d_compact={d_compact}"
+            );
+        }
+    }
+
     #[test]
     fn build_writes_the_control_and_the_encode_parts_to_the_byte() {
         const A: &str = "https://example.test/a.png";
@@ -1036,8 +1250,6 @@ mod prepared_input_plan {
         );
     }
 
-    /// An encoder the gateway holds no engine connection for fails the send
-    /// with the words the encode watch reports.
     #[tokio::test]
     async fn dispatch_to_an_encoder_without_a_connection_says_so() {
         let encoder: Arc<dyn Worker> = Arc::new(
@@ -1056,7 +1268,10 @@ mod prepared_input_plan {
             deadline: tokio::time::Instant::now() + Duration::from_secs(1),
         };
         assert_eq!(
-            job.dispatch().await.unwrap_err().to_string(),
+            job.dispatch(CountAtSend::default(), Charges::default())
+                .await
+                .unwrap_err()
+                .to_string(),
             "encoder connection unavailable"
         );
     }
@@ -1102,7 +1317,6 @@ mod prepared_input_plan {
         }))
         .unwrap()
         .unwrap();
-        // The same image with and without a detail word: its digest differs.
         assert_ne!(plain.hashes()[0], detailed.hashes()[0]);
 
         let workers = selection(ready_workers(|role| {
@@ -1159,7 +1373,6 @@ mod prepared_input_plan {
             ]
         );
 
-        // Text-only requests (even with n > 1) bypass prepared-input completely.
         assert!(prepare_chat_json(serde_json::json!({
             "model": "qwen3-vl",
             "n": 2,
@@ -1247,7 +1460,6 @@ mod prepared_input_plan {
             ("video", 1, 2, 0)
         );
 
-        // Video detail forwards positional `ImageOption.detail` and alters routing digests.
         let video_detailed = prepare_chat_json(serde_json::json!({
             "model": "qwen3-vl",
             "messages": [{"role": "user", "content": [
@@ -1323,11 +1535,6 @@ mod prepared_input_plan {
         }
     }
 
-    /// A chat with media that names a LoRA adapter is refused by the plan,
-    /// before an encoder works: a prepared request holds no adapter, and the
-    /// engine would refuse it behind the encode. A blank name is left to the
-    /// wire builder, more than one sample stays planned, and so does a
-    /// messages request, whose wire request carries no adapter.
     #[test]
     fn a_chat_with_media_and_a_lora_adapter_is_refused_before_an_encoder_works() {
         let chat = |extra: serde_json::Value| {
@@ -1384,4 +1591,523 @@ mod prepared_input_plan {
             "a messages request stays planned"
         );
     }
+
+    #[tokio::test]
+    async fn prepared_input_dispatch_counts_every_encode_rpc_per_worker_and_skips_refusals() {
+        use openai_protocol::model_card::ModelCard;
+        use smg_grpc_client::{
+            sglang_encoder_proto::{
+                self as enc,
+                sglang_encoder_server::{SglangEncoder, SglangEncoderServer},
+            },
+            SglangSchedulerClient,
+        };
+        use tonic::transport::Server;
+
+        use crate::{
+            observability::metrics::test_support::worker_requests_total,
+            routers::grpc::{
+                regular::stages::testing::mock_backend_client, test_engine::serve_on_loopback,
+            },
+        };
+
+        struct ScriptedEncoder;
+
+        #[tonic::async_trait]
+        impl SglangEncoder for ScriptedEncoder {
+            async fn encode(
+                &self,
+                request: tonic::Request<EncodeRequest>,
+            ) -> std::result::Result<tonic::Response<enc::EncodeResponse>, tonic::Status>
+            {
+                if request.into_inner().req_id == "fail" {
+                    return Err(tonic::Status::internal("encoder failed"));
+                }
+                Ok(tonic::Response::new(enc::EncodeResponse::default()))
+            }
+
+            async fn send(
+                &self,
+                _: tonic::Request<enc::SendRequest>,
+            ) -> std::result::Result<tonic::Response<enc::SendResponse>, tonic::Status>
+            {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+
+            async fn scheduler_receive_url(
+                &self,
+                _: tonic::Request<enc::SchedulerReceiveUrlRequest>,
+            ) -> std::result::Result<tonic::Response<enc::SchedulerReceiveUrlResponse>, tonic::Status>
+            {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+        }
+
+        const MODEL: &str = "prepared-encode-counter-model";
+        let start_encoder = |endpoint: &'static str| async move {
+            let (addr, server) = serve_on_loopback(
+                Server::builder().add_service(SglangEncoderServer::new(ScriptedEncoder)),
+            )
+            .await;
+            let client = SglangSchedulerClient::connect(&format!("http://{addr}"))
+                .await
+                .expect("connect mock SGLang encoder");
+            let mut cap = test_capability(WorkerType::Encode, 1);
+            cap.bootstrap_host = "10.0.0.8".into();
+            cap.bootstrap_port = 8998;
+            cap.receive_endpoint = endpoint.into();
+            cap.ready = true;
+            let worker: Arc<dyn Worker> = Arc::new(
+                BasicWorkerBuilder::new(format!("grpc://{addr}"))
+                    .worker_type(WorkerType::Encode)
+                    .connection_mode(ConnectionMode::Grpc)
+                    .runtime_type(RuntimeType::Sglang)
+                    .model(ModelCard::new(MODEL))
+                    .health_config(no_health_check())
+                    .engine_connection(BackendClient::Grpc(GrpcClient::Sglang(client)))
+                    .label(
+                        prepared_input::CAPABILITY_LABEL,
+                        serde_json::to_string(&cap).unwrap(),
+                    )
+                    .build(),
+            );
+            (worker, server)
+        };
+
+        let (enc_a, server_a) = start_encoder("10.0.0.9:5000").await;
+        let (enc_b, server_b) = start_encoder("10.0.0.10:5000").await;
+        let prefill = worker_with_contract("prefill", RuntimeType::Sglang, |_| {});
+        let decode = worker_with_contract("decode", RuntimeType::Sglang, |_| {});
+        let unconnected: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("http://prepared-unconnected:30000")
+                .worker_type(WorkerType::Encode)
+                .connection_mode(ConnectionMode::Http)
+                .runtime_type(RuntimeType::Sglang)
+                .model(ModelCard::new(MODEL))
+                .health_config(no_health_check())
+                .build(),
+        );
+        let (vllm_client, vllm_engine) = mock_backend_client(MODEL).await;
+        let wrong_backend: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("grpc://prepared-wrong-backend:30000")
+                .worker_type(WorkerType::Encode)
+                .connection_mode(ConnectionMode::Grpc)
+                .runtime_type(RuntimeType::Vllm)
+                .model(ModelCard::new(MODEL))
+                .health_config(no_health_check())
+                .engine_connection(vllm_client)
+                .build(),
+        );
+
+        let selection_for = |assigned: &[&Arc<dyn Worker>]| WorkerSelection::Disaggregated {
+            encode_assignments: Some(
+                assigned
+                    .iter()
+                    .enumerate()
+                    .map(|(item_index, worker)| EncodeWorkerAssignment {
+                        item_index,
+                        worker: Arc::clone(worker),
+                    })
+                    .collect(),
+            ),
+            prefill: Arc::clone(&prefill),
+            decode: Arc::clone(&decode).into(),
+            runtime_type: RuntimeType::Sglang,
+        };
+
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let guard = metrics::set_default_local_recorder(&recorder);
+
+        prepared_over(&[(IMAGE, "https://example.test/single.png", None)])
+            .job(&mut base_gen_request(), &selection_for(&[&enc_a]))
+            .expect("single-encoder job")
+            .dispatch(CountAtSend::default(), Charges::default())
+            .await
+            .expect("single-encoder dispatch succeeds");
+
+        let after_single = handle.render();
+        assert_eq!(
+            worker_requests_total(&after_single, enc_a.url(), MODEL),
+            1,
+            "single-E dispatch must increment enc_a once:\n{after_single}"
+        );
+        assert_eq!(
+            worker_requests_total(&after_single, enc_b.url(), MODEL),
+            0,
+            "unselected enc_b must stay zero:\n{after_single}"
+        );
+
+        let stale_window = Duration::from_millis(25);
+        let rt_a = enc_a.runtime_state().expect("enc_a runtime state");
+        rt_a.note_load_record();
+        liveness::on_contact_failed(&enc_a, "primary transport");
+        tokio::time::sleep(Duration::from_millis(35)).await;
+        prepared_over(&[(IMAGE, "https://example.test/sibling-fresh.png", None)])
+            .job(&mut base_gen_request(), &selection_for(&[&enc_a]))
+            .expect("sibling-freshness job")
+            .dispatch(CountAtSend::default(), Charges::default())
+            .await
+            .expect("sibling encode succeeds");
+        assert!(rt_a.latest_contact_age() < stale_window);
+        assert!(rt_a.contact_age() >= stale_window);
+        assert!(rt_a.transport_failure_pending());
+        liveness::on_contact(&enc_a);
+
+        // enc_a receives 1 image part + 1 video part (2 RPCs); enc_b receives 1 image part.
+        prepared_over(&[
+            (IMAGE, "https://example.test/1.png", None),
+            (IMAGE, "https://example.test/2.png", None),
+            (VIDEO, "https://example.test/v.mp4", None),
+            (IMAGE, "https://example.test/3.png", None),
+            (IMAGE, "https://example.test/4.png", None),
+        ])
+        .job(
+            &mut base_gen_request(),
+            &selection_for(&[&enc_a, &enc_b, &enc_a, &enc_b, &enc_a]),
+        )
+        .expect("sharded multi-encoder job")
+        .dispatch(CountAtSend::default(), Charges::default())
+        .await
+        .expect("sharded multi-encoder dispatch succeeds");
+
+        for (worker, expected_err) in [
+            (&unconnected, "encoder connection unavailable"),
+            (&wrong_backend, "encoder requires SGLang gRPC"),
+        ] {
+            let err = send_sglang_encode_rpc(
+                worker.as_ref(),
+                EncodeRequest::default(),
+                Duration::from_secs(1),
+                CountAtSend::default(),
+                &Charges::default(),
+            )
+            .await
+            .expect_err("refused encoder send");
+            assert_eq!(err.to_string(), expected_err);
+        }
+
+        let post_send_err = send_sglang_encode_rpc(
+            enc_b.as_ref(),
+            EncodeRequest {
+                req_id: "fail".into(),
+                ..Default::default()
+            },
+            Duration::from_secs(1),
+            CountAtSend::default(),
+            &Charges::default(),
+        )
+        .await
+        .expect_err("post-send encoder failure");
+        assert!(
+            post_send_err.to_string().contains("encoder failed"),
+            "{post_send_err}"
+        );
+
+        let rendered = handle.render();
+        drop(guard);
+
+        assert_eq!(
+            worker_requests_total(&rendered, enc_a.url(), MODEL),
+            4,
+            "enc_a must count 2 single-E + 2 sharded RPCs:\n{rendered}"
+        );
+        assert_eq!(
+            worker_requests_total(&rendered, enc_b.url(), MODEL),
+            2,
+            "enc_b must count 1 sharded RPC + 1 post-send failure:\n{rendered}"
+        );
+        assert_eq!(
+            worker_requests_total(&rendered, unconnected.url(), MODEL),
+            0,
+            "unconnected refusal must stay zero:\n{rendered}"
+        );
+        assert_eq!(
+            worker_requests_total(&rendered, wrong_backend.url(), MODEL),
+            0,
+            "wrong-backend refusal must stay zero:\n{rendered}"
+        );
+
+        server_a.abort();
+        server_b.abort();
+        vllm_engine.abort();
+    }
+}
+
+#[tokio::test]
+async fn tokenspeed_grpc_encode_dispatch_counts_sent_rpcs_and_skips_pre_send_refusals() {
+    use std::collections::HashMap;
+
+    use openai_protocol::model_card::ModelCard;
+    use smg_grpc_client::tokenspeed_encoder::TokenSpeedEncoderClient;
+    use smg_worker::{
+        connection::backend_tls::{PoolBackendTlsRegistry, PoolTlsPolicyGuard},
+        inference_pool::InferencePoolKey,
+    };
+    use tokenspeed_encoder::token_speed_encoder_server::{
+        TokenSpeedEncoder, TokenSpeedEncoderServer,
+    };
+    use tonic::transport::Server;
+
+    use crate::{
+        observability::metrics::test_support::worker_requests_total,
+        routers::grpc::test_engine::serve_on_loopback,
+    };
+
+    struct ScriptedEncoder;
+
+    #[tonic::async_trait]
+    impl TokenSpeedEncoder for ScriptedEncoder {
+        async fn encode(
+            &self,
+            request: tonic::Request<tokenspeed_encoder::EncodeRequest>,
+        ) -> std::result::Result<tonic::Response<tokenspeed_encoder::EncodeResponse>, tonic::Status>
+        {
+            let accepted = request
+                .into_inner()
+                .items
+                .first()
+                .is_none_or(|item| item.bootstrap_room != 45);
+            Ok(tonic::Response::new(tokenspeed_encoder::EncodeResponse {
+                accepted,
+            }))
+        }
+    }
+
+    const MODEL: &str = "tokenspeed-grpc-encode-counter-model";
+    let (addr, server) = serve_on_loopback(
+        Server::builder().add_service(TokenSpeedEncoderServer::new(ScriptedEncoder)),
+    )
+    .await;
+    let base_url = format!("grpc://{addr}");
+    let builder = |url: String| {
+        BasicWorkerBuilder::new(url)
+            .worker_type(WorkerType::Encode)
+            .connection_mode(ConnectionMode::Grpc)
+            .runtime_type(RuntimeType::TokenSpeed)
+            .model(ModelCard::new(MODEL))
+    };
+    let ranked = builder(base_url.clone()).dp_config(1, 2).build();
+    let empty_registry = Arc::new(PoolBackendTlsRegistry::new());
+    empty_registry.replace(HashMap::new());
+    let pool = InferencePoolKey::new("ml", "encoders").expect("pool key");
+    let stale_tls = builder(base_url.clone())
+        .http_client_policy_guard(PoolTlsPolicyGuard::plaintext(empty_registry, pool))
+        .build();
+    let bad_dial = builder(format!("http://{addr}"))
+        .api_key("secret-key")
+        .build();
+
+    let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+    let handle = recorder.handle();
+    let guard = metrics::set_default_local_recorder(&recorder);
+
+    for room in [41, 42] {
+        grpc_encode_item()
+            .dispatch(&ranked, EncodeTarget::Grpc, room, CountAtSend::default())
+            .await
+            .expect("TokenSpeed gRPC encode dispatch succeeds");
+    }
+    let declined = grpc_encode_item()
+        .dispatch(&ranked, EncodeTarget::Grpc, 45, CountAtSend::default())
+        .await
+        .expect_err("post-send encoder rejection");
+    assert!(
+        declined.to_string().contains("did not accept"),
+        "{declined}"
+    );
+    assert_eq!(
+        grpc_encode_item()
+            .dispatch(&stale_tls, EncodeTarget::Grpc, 43, CountAtSend::default())
+            .await
+            .expect_err("stale TLS refused")
+            .to_string(),
+        STALE_POOL_TLS_POLICY
+    );
+    assert!(grpc_encode_item()
+        .dispatch(&bad_dial, EncodeTarget::Grpc, 44, CountAtSend::default())
+        .await
+        .expect_err("ambiguous http:// key refused")
+        .to_string()
+        .contains("explicit grpc:// URL"));
+
+    let rendered = handle.render();
+    drop(guard);
+
+    assert_eq!(
+        worker_requests_total(&rendered, ranked.url(), MODEL),
+        3,
+        "DP-ranked gRPC encoder must count 2 accepted + 1 post-send rejected RPC under worker.url():\n{rendered}"
+    );
+    assert_eq!(
+        worker_requests_total(&rendered, ranked.base_url(), MODEL),
+        0,
+        "stale-TLS worker and base_url must stay zero:\n{rendered}"
+    );
+    assert_eq!(
+        worker_requests_total(&rendered, bad_dial.url(), MODEL),
+        0,
+        "EngineDial refusal must stay zero:\n{rendered}"
+    );
+
+    TokenSpeedEncoderClient::forget_cached(&base_url);
+    server.abort();
+}
+
+#[tokio::test]
+async fn tokenspeed_zmq_encode_dispatch_counts_sent_frames_and_skips_refused_sends() {
+    use engine_zmq_client::{
+        mock_engine::{connect_to_frontend, default_ready_response, sglang_ready_response},
+        protocol::handshake::EngineCoreReadyResponse,
+        EngineId,
+    };
+    use openai_protocol::model_card::ModelCard;
+
+    use crate::{
+        observability::metrics::test_support::worker_requests_total,
+        routers::grpc::zmq_client::{EosTokenIds, ZmqEngineClient},
+    };
+
+    const MODEL: &str = "tokenspeed-zmq-encode-counter-model";
+    let dir = tempfile::tempdir().unwrap();
+    let connect = |name: &'static str, runtime: RuntimeType, ready: EngineCoreReadyResponse| {
+        let sub = dir.path().join(name);
+        async move {
+            std::fs::create_dir_all(&sub).unwrap();
+            let ep = |sock: &str| format!("ipc://{}", sub.join(sock).display());
+            let (hs, inp, out) = (ep("hs.sock"), ep("in.sock"), ep("out.sock"));
+            let (client, rank) = tokio::join!(
+                ZmqEngineClient::connect(
+                    &hs,
+                    &inp,
+                    &out,
+                    1,
+                    MODEL.to_owned(),
+                    EosTokenIds::default(),
+                    runtime,
+                    Duration::from_secs(10),
+                ),
+                connect_to_frontend(&hs, EngineId::from_engine_index(0), ready),
+            );
+            let worker = BasicWorkerBuilder::new(ep("worker.ipc"))
+                .worker_type(WorkerType::Encode)
+                .connection_mode(ConnectionMode::Zmq)
+                .runtime_type(runtime)
+                .model(ModelCard::new(MODEL))
+                .engine_connection(BackendClient::Zmq(client.expect("connect ZMQ")))
+                .build();
+            (worker, rank.expect("mock ZMQ engine"))
+        }
+    };
+
+    let encoder_ready = EngineCoreReadyResponse {
+        request_types: vec!["encode".to_string()],
+        disaggregation_mode: Some("encode".to_string()),
+        bootstrap_host: Some("10.0.0.9".to_string()),
+        bootstrap_port: Some(8998),
+        ..default_ready_response()
+    };
+    let (ts_encoder, mut ts_rank) = connect("ts", RuntimeType::TokenSpeed, encoder_ready).await;
+    let (sglang_zmq, _sglang_rank) =
+        connect("sglang", RuntimeType::Sglang, sglang_ready_response()).await;
+    let unconnected = BasicWorkerBuilder::new("http://zmq-unconnected:30000")
+        .worker_type(WorkerType::Encode)
+        .connection_mode(ConnectionMode::Http)
+        .runtime_type(RuntimeType::TokenSpeed)
+        .model(ModelCard::new(MODEL))
+        .build();
+    let rendezvous = EncodeRendezvous {
+        bootstrap_host: "10.0.0.9".to_string(),
+        bootstrap_port: 8998,
+    };
+
+    let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+    let handle = recorder.handle();
+    let guard = metrics::set_default_local_recorder(&recorder);
+
+    let (sent, frames) = tokio::join!(
+        grpc_encode_item().dispatch(
+            &ts_encoder,
+            EncodeTarget::Zmq {
+                rendezvous: EncodeRendezvous {
+                    bootstrap_host: rendezvous.bootstrap_host.clone(),
+                    bootstrap_port: rendezvous.bootstrap_port,
+                },
+            },
+            41,
+            CountAtSend::default(),
+        ),
+        ts_rank.recv_request()
+    );
+    sent.expect("ZMQ TokenSpeed encode frame succeeds");
+    frames.expect("mock engine received frame");
+
+    for refused in [&ts_encoder, &sglang_zmq, &unconnected] {
+        send_tokenspeed_encode_frame(
+            refused,
+            &rendezvous,
+            tokenspeed_encoder::EncodeRequest::default(),
+            CountAtSend::default(),
+        )
+        .await
+        .expect_err("refused ZMQ encode send");
+    }
+
+    let rendered = handle.render();
+    drop(guard);
+
+    assert_eq!(
+        worker_requests_total(&rendered, ts_encoder.url(), MODEL),
+        1,
+        "sent ZMQ encode frame must increment ts_encoder once (ignoring translation refusal):\n{rendered}"
+    );
+    assert_eq!(
+        worker_requests_total(&rendered, sglang_zmq.url(), MODEL),
+        0,
+        "adapter-refused ZMQ encode must stay zero:\n{rendered}"
+    );
+    assert_eq!(
+        worker_requests_total(&rendered, unconnected.url(), MODEL),
+        0,
+        "unconnected ZMQ encode must stay zero:\n{rendered}"
+    );
+}
+
+#[test]
+fn item_digest_uses_blake3_and_separates_modality_url_and_detail() {
+    let image = vllm::MediaRef {
+        modality: common_proto::Modality::Image as i32,
+        url: "data:image/png;base64,AAAA".to_string(),
+        ..Default::default()
+    };
+    let video = vllm::MediaRef {
+        modality: common_proto::Modality::Video as i32,
+        ..image.clone()
+    };
+    let other_url = vllm::MediaRef {
+        url: "data:image/png;base64,AAAB".to_string(),
+        ..image.clone()
+    };
+
+    let auto_none = item_digest(&image, None);
+    let auto_some = item_digest(&image, Some(ImageDetail::Auto));
+    let low = item_digest(&image, Some(ImageDetail::Low));
+    let high = item_digest(&image, Some(ImageDetail::High));
+    let video_auto = item_digest(&video, None);
+    let other_auto = item_digest(&other_url, None);
+
+    let mut expected = blake3::Hasher::new();
+    expected.update(&image.modality.to_le_bytes());
+    expected.update(&(image.url.len() as u64).to_le_bytes());
+    expected.update(image.url.as_bytes());
+    expected.update(&[0]);
+
+    assert_eq!(auto_none.len(), 32);
+    assert_eq!(auto_none, expected.finalize().as_bytes());
+    assert_eq!(auto_none, auto_some);
+    assert_ne!(auto_none, low);
+    assert_ne!(auto_none, high);
+    assert_ne!(low, high);
+    assert_ne!(auto_none, video_auto);
+    assert_ne!(auto_none, other_auto);
 }

@@ -1,44 +1,10 @@
-//! The tokenizer caches on the request path: what one request costs with the
-//! caches off, on an L0 hit, on an L1 prefix hit (the next turn of a
-//! conversation whose earlier turns were seen), on an L1 miss and under
-//! pressure (a working set twice the L1 budget, requested with a skew), next
-//! to the steps a lookup is made of, per vocabulary and prompt size.
+//! Benchmarks the request-path tokenizer caches (L0, L1 and the steps of a lookup) per vocabulary
+//! and prompt size.
 //!
-//! `PREFIX_BENCH_TOKENIZERS=name=dir[,name=dir...]` (directories holding a
-//! `tokenizer.json`), `PREFIX_BENCH_TOKENS=2048,8192,32768,81920` (the prompt
-//! sizes, default as shown), `PREFIX_BENCH_VARIANTS=40` (distinct requests
-//! prepared per scenario), `PREFIX_BENCH_SCENARIOS=encode,l0,l1,both,pressure,components`
-//! (the scenario groups to run, default all; a group left out constructs no
-//! cached tokenizer, so the inner tokenizer sees only that group's encodes).
-//! One JSON line per measurement and a table at the end. The L1 rows that
-//! store (`l1_next_turn_10`, `l1_next_turn_1`, `l1_unique`) each run on a
-//! cache at its working size: the default budget, filled before the clock
-//! starts, so a timed request evicts and stores into freed memory as on a
-//! serving process; an `l1_at_budget` line tells the charge and the
-//! evictions of the row. Where the fill evicts nothing (a tokenizer that
-//! registers none of the special tokens the bench writes stores nothing),
-//! the row is left out and an `l1_not_at_budget` line stands in its place.
-//!
-//! The group `agent` runs only when `PREFIX_BENCH_SCENARIOS` names it (it
-//! replays whole conversations and takes minutes): long tool-using
-//! conversations (`corpora/conversations.rs`), L1 alone against no cache.
-//! Its steps, per prompt size (`PREFIX_BENCH_AGENT_TOKENS=50000,100000,200000,300000`)
-//! and encode thread count (`PREFIX_BENCH_AGENT_THREADS=1,8`): the plain
-//! encode with the encoder's piece cache warm and cold (a tokenizer instance
-//! that never saw the text), the next turn with the previous turn cached,
-//! with the previous turn missing, with the shared system prompt alone
-//! cached, a miss warm and cold, and the boundary scan and the prefix hash
-//! of a lookup by themselves (`PREFIX_BENCH_AGENT_SAMPLES=9` per row). Its
-//! replay: `PREFIX_BENCH_AGENT_CONVERSATIONS=16` conversations interleaved,
-//! each growing from about 10k tokens to the largest size, requested without
-//! a cache and then with one cache that sees every turn (`one`) or two
-//! caches that take turns (`alternate`) or draw the request (`random`), per
-//! budget (`PREFIX_BENCH_AGENT_BUDGETS_MIB=50,1024,4096`): the time of a
-//! request at p50 and p99 by prompt size, the reused fraction (matched bytes
-//! over input bytes), evictions per lookup, entries, charged bytes and the
-//! growth of the resident set (run with `MALLOC_MMAP_THRESHOLD_=65536` so
-//! freed buffers leave it). Every cached result is compared with the
-//! uncached ids. `PREFIX_BENCH_AGENT_PARTS=steps,replay` selects a part.
+//! Variables: `PREFIX_BENCH_TOKENIZERS=name=dir[,name=dir...]`, `PREFIX_BENCH_TOKENS`,
+//! `PREFIX_BENCH_VARIANTS`, `PREFIX_BENCH_CORPUS=varied` and `PREFIX_BENCH_SCENARIOS`
+//! (`encode,l0,l1,both,pressure,components`, default all; `agent` runs only when named and reads
+//! the `PREFIX_BENCH_AGENT_*` variables).
 #![expect(
     clippy::expect_used,
     clippy::print_stdout,
@@ -101,9 +67,6 @@ const CODE: &[&str] = &[
      GROUP BY region\nORDER BY revenue DESC;\n",
 ];
 
-/// How a vocabulary's chat markers wrap a turn: enough structure for the
-/// boundaries a real conversation has (two special tokens per turn), without
-/// depending on a template file.
 enum Family {
     ChatMl,
     Llama3,
@@ -159,9 +122,7 @@ impl Family {
     }
 }
 
-/// The special-token strings the cache scans for, gathered as the cache
-/// gathers them (bos, eos, unk, sep, pad, cls, mask, then the additional
-/// ones; duplicates included).
+/// Must gather the special tokens in the cache's order, duplicates included.
 fn cache_specials(tokenizer: &dyn Tokenizer) -> Vec<String> {
     let s = tokenizer.get_special_tokens();
     let mut out = Vec::new();
@@ -188,9 +149,6 @@ const SYLLABLES: &[&str] = &[
     "for", "bli", "ost", "ure", "chi", "wen",
 ];
 
-/// A body of about `bytes` bytes of pseudo-words (two to four syllables),
-/// digits and short CJK runs: a vocabulary wide enough that the encoders'
-/// word and piece caches rarely hit, unlike [`body`]'s repeated paragraphs.
 fn body_varied(seed: u64, bytes: usize) -> String {
     let mut text = String::with_capacity(bytes + 64);
     let mut k = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
@@ -230,9 +188,6 @@ fn body_varied(seed: u64, bytes: usize) -> String {
     text
 }
 
-/// A body of about `bytes` bytes of mixed prose, CJK text and code, with a
-/// nonce woven in so two seeds never produce the same text; or, with
-/// `PREFIX_BENCH_CORPUS=varied`, pseudo-words that defeat the word caches.
 fn body(seed: u64, bytes: usize) -> String {
     if std::env::var("PREFIX_BENCH_CORPUS").is_ok_and(|v| v == "varied") {
         return body_varied(seed, bytes);
@@ -269,16 +224,10 @@ struct Stat {
     n: usize,
 }
 
-/// Runs `f(i)` for `i` in `0..count` (each at most once) until the budget is
-/// spent, at least five times; the median and the minimum of the samples.
 fn timed(count: usize, budget: Duration, mut f: impl FnMut(usize)) -> Stat {
     timed_with(count, budget, |i| i, |&i| f(i))
 }
 
-/// Like [`timed`], with the input of each sample built by `input(i)` before
-/// its clock starts and dropped after it stops: a row that encodes a fresh
-/// request times the encode, as the `encode` row does, and not the assembly
-/// of the request's text.
 fn timed_with<T>(
     count: usize,
     budget: Duration,
@@ -328,17 +277,7 @@ fn counters(t: &CachedTokenizer) -> [u64; 4] {
     ]
 }
 
-/// An L1 cache at its working size, as a serving process keeps one: the
-/// default budget, filled before any clock starts by the texts of `filler`
-/// (of about `tokens` ids each) until it evicts. A request timed on it stores
-/// into memory an eviction freed. On a cache that still grows it would pay the
-/// page faults of new memory, or not, by whether the allocator kept what the
-/// cache dropped before it: a state of the process, not of the code under test.
-///
-/// `None` where the fill evicted nothing: the cache is not at its budget (it
-/// stores nothing at all for a tokenizer that registers none of the special
-/// tokens the texts hold), so the row `scenario` is not timed and an
-/// `l1_not_at_budget` line says so in its place.
+/// `None` where the fill evicted nothing, so the row is not timed.
 fn at_budget(
     inner: &Arc<dyn Tokenizer>,
     tokens: usize,
@@ -349,9 +288,8 @@ fn at_budget(
     let budget = CacheConfig::default().l1_max_memory;
     let t = l1_only(inner, budget);
     let evicted = l1_evictions();
-    // A text with a special-token boundary stores at least the prefix at its
-    // deepest one, nearly all of its ids, so this many of them go over the
-    // budget.
+    // A text with a special-token boundary stores nearly all its ids, so this many texts go over
+    // the budget.
     for v in 0..=budget / (tokens * size_of::<u32>()) {
         t.encode(&filler(v), false).expect("fill");
     }
@@ -367,8 +305,6 @@ fn at_budget(
     None
 }
 
-/// What a row timed on [`at_budget`] says beside its time: the charge the
-/// cache holds against its budget and the evictions since `evicted`.
 fn at_budget_line(model: &str, scenario: &str, tokens: usize, t: &CachedTokenizer, evicted: u64) {
     println!(
         "{}",
@@ -379,8 +315,6 @@ fn at_budget_line(model: &str, scenario: &str, tokens: usize, t: &CachedTokenize
     );
 }
 
-/// A conversation of `turns` user/assistant exchanges after a system prompt,
-/// plus distinct last user messages: `head + turn(user, tail[v]) + generation`.
 struct Shape {
     head: String,
     tails: Vec<String>,
@@ -396,8 +330,6 @@ impl Shape {
         text
     }
 
-    /// The bytes past the boundary before the last user turn: what an L1 hit
-    /// at that boundary still encodes.
     fn suffix(&self, v: usize) -> String {
         let mut text = self.family.turn("user", &self.tails[v]);
         text.push_str(self.generation);
@@ -416,7 +348,6 @@ fn shape(
     let total = tokens as f64 * bytes_per_token;
     let tail_bytes = (total * tail_fraction) as usize;
     let head_bytes = total as usize - tail_bytes;
-    // Fixed per-turn overhead of the markers is small against the bodies.
     let turns = 4usize;
     let per_turn = head_bytes / (turns * 2 + 1);
     let mut head = String::from(family.prelude());
@@ -523,7 +454,6 @@ fn main() {
             let reference = ids(inner.as_ref(), &text0);
             let measured_tokens = reference.len();
 
-            // The encode itself, the baseline every cache row is read against.
             if wanted("encode") {
                 let stat = timed(usize::MAX, budget, |_| {
                     black_box(inner.encode(&text0, false).expect("encode"));
@@ -531,7 +461,6 @@ fn main() {
                 rows.push(("encode".into(), stat, [0; 4]));
             }
 
-            // L0 alone: a repeat (hit) and distinct inputs (miss + insert).
             if wanted("l0") {
                 let t = cached(&inner, true, false);
                 assert_eq!(ids(&t, &text0), reference);
@@ -548,13 +477,6 @@ fn main() {
                 rows.push(("l0_miss".into(), stat, delta(before, counters(&t))));
             }
 
-            // L1 alone: the same text again (a hit at the deepest boundary), the
-            // next turn of a seen conversation (10 % and 1 % new text; each
-            // request's text is built before its clock starts), and distinct
-            // conversations (a miss that seeds geometric checkpoints plus the
-            // deepest boundary). Each row that stores runs on a cache of its
-            // own at its working size, or is left out where that cache never
-            // reaches it (`at_budget`).
             if wanted("l1") {
                 let t = cached(&inner, false, true);
                 assert_eq!(ids(&t, &text0), reference);
@@ -563,9 +485,8 @@ fn main() {
                     black_box(t.encode(&text0, false).expect("encode"));
                 });
                 rows.push(("l1_repeat".into(), stat, delta(before, counters(&t))));
-                // What fills a cache before a row that stores: conversations of
-                // the row's size that share no prefix with it or with each
-                // other (the text ahead of the first special token differs).
+                // Fillers share no prefix with the row or each other: the text ahead of the first
+                // special token differs.
                 let filler = |v: usize| {
                     let family = Family::detect(&specials);
                     let seed = 1_000_000 + v as u64;
@@ -602,7 +523,6 @@ fn main() {
                 }
             }
 
-            // Both caches, the gateway's shape when L1 is switched on.
             if wanted("both") {
                 let t = cached(&inner, true, true);
                 t.encode(&tail10.request(0), false).expect("warm");
@@ -628,11 +548,6 @@ fn main() {
                 rows.push(("both_unique".into(), stat, delta(before, counters(&t))));
             }
 
-            // L1 under pressure: four times the variants' conversations at a
-            // budget that holds half of what they retain, requested with a
-            // skew (the hottest quarter of them gets half of the requests).
-            // The hit rate reads the sampler's choice of victim; the time per
-            // request, its cost. The same binary reads the same sequence.
             if wanted("pressure") {
                 let set: Vec<String> = (0..4 * variants)
                     .map(|v| {
@@ -689,7 +604,6 @@ fn main() {
                 rows.push(("l1_pressure".into(), stat, counts));
             }
 
-            // The steps a lookup is made of, on the same text.
             if wanted("components") {
                 let text_bytes = text0.as_bytes();
                 let stat = timed(usize::MAX, budget, |_| {
@@ -790,7 +704,6 @@ fn main() {
     }
 }
 
-/// The process-wide count of L1 evictions so far.
 fn l1_evictions() -> u64 {
     llm_tokenizer::cache::cache_activity_stats()
         .iter()
@@ -807,8 +720,6 @@ fn delta(before: [u64; 4], after: [u64; 4]) -> [u64; 4] {
     ]
 }
 
-/// The boundary scan the cache did before the one-pass matcher: every special
-/// string searched over the whole text on its own.
 fn boundaries_per_string(text: &str, specials: &[String]) -> Vec<usize> {
     let mut boundaries = Vec::new();
     for token in specials {
@@ -826,8 +737,7 @@ fn boundaries_per_string(text: &str, specials: &[String]) -> Vec<usize> {
     boundaries
 }
 
-/// One pass over the text with every special string in one automaton,
-/// leftmost-longest as the tokenizer's own added-token extraction matches.
+/// Leftmost-longest, as the tokenizer's added-token extraction matches.
 fn boundaries_one_pass(text: &str, automaton: &AhoCorasick) -> Vec<usize> {
     automaton
         .find_iter(text)
@@ -836,7 +746,6 @@ fn boundaries_one_pass(text: &str, automaton: &AhoCorasick) -> Vec<usize> {
         .collect()
 }
 
-/// What the `agent` group needs of one tokenizer.
 struct Agent<'a> {
     model: &'a str,
     path: &'a str,
@@ -846,8 +755,6 @@ struct Agent<'a> {
     automaton: &'a AhoCorasick,
 }
 
-/// A conversation rendered once: its text and where the history of each
-/// request ends (after the task, then after every tool result).
 struct Rendered {
     text: String,
     ends: Vec<usize>,
@@ -871,7 +778,6 @@ impl Rendered {
         }
     }
 
-    /// The prompt of request `step`: the history up to it and the generation prompt.
     fn request(&self, step: usize) -> String {
         let mut text = String::with_capacity(self.ends[step] + self.generation.len());
         text.push_str(&self.text[..self.ends[step]]);
@@ -890,7 +796,6 @@ fn env_list<T: std::str::FromStr>(name: &str, default: &str) -> Vec<T> {
         .collect()
 }
 
-/// The resident set of this process in bytes; 0 where the system does not tell.
 fn resident_bytes() -> u64 {
     std::fs::read_to_string("/proc/self/statm")
         .ok()
@@ -898,7 +803,6 @@ fn resident_bytes() -> u64 {
         .map_or(0, |pages| pages * 4096)
 }
 
-/// The process-wide L1 counters: hits, evictions, reused bytes.
 fn l1_activity() -> [u64; 3] {
     llm_tokenizer::cache::cache_activity_stats()
         .iter()
@@ -920,15 +824,12 @@ fn l1_only(inner: &Arc<dyn Tokenizer>, budget: usize) -> CachedTokenizer {
     )
 }
 
-/// One encode, timed: its milliseconds and its result, which the caller
-/// compares and drops outside the time.
 fn timed_encode(tokenizer: &dyn Tokenizer, text: &str) -> (f64, Encoding) {
     let t0 = Instant::now();
     let encoding = tokenizer.encode(text, false).expect("encode");
     (t0.elapsed().as_secs_f64() * 1e3, encoding)
 }
 
-/// The median and the 99th percentile of the samples (the highest of a small set).
 fn p50_p99(samples: &mut [f64]) -> (f64, f64) {
     if samples.is_empty() {
         return (f64::NAN, f64::NAN);
@@ -938,9 +839,6 @@ fn p50_p99(samples: &mut [f64]) -> (f64, f64) {
     (at(0.5), at(0.99))
 }
 
-/// The key of every prefix that ends at a boundary, as a lookup computes
-/// them: each segment hashed once, each key the keyed digest of its segment
-/// under the key before it.
 fn prefix_digests(bytes: &[u8], boundaries: &[usize]) -> Vec<[u8; 32]> {
     let mut key = *blake3::hash(&[0u8]).as_bytes();
     let mut last = 0;
@@ -984,8 +882,6 @@ impl Agent<'_> {
         }
     }
 
-    /// One line of the group: the samples without a cache beside the samples
-    /// of the row, in milliseconds.
     #[expect(clippy::too_many_arguments, reason = "one table line")]
     fn row(
         &self,
@@ -1012,8 +908,6 @@ impl Agent<'_> {
         ));
     }
 
-    /// The steps of one request of about `bytes` bytes on the current pool:
-    /// the plain encode beside each way a lookup can go.
     fn steps(&self, table: &mut Vec<String>, threads: usize, bytes: usize) {
         let samples = env_list("PREFIX_BENCH_AGENT_SAMPLES", "9")
             .first()
@@ -1043,9 +937,6 @@ impl Agent<'_> {
             f64::NAN,
         );
 
-        // A row of the cache: each sample on a cache of its own that saw
-        // `seen` (nothing for a miss), over a tokenizer that knows the text
-        // or, for a cold piece cache, never saw it.
         let mut cached_row = |row: &str, cold_pieces: bool, seen: Option<&str>| {
             let mut on = Vec::with_capacity(samples);
             let before = l1_activity();
@@ -1085,7 +976,6 @@ impl Agent<'_> {
         cached_row("steps miss", false, None);
         cached_row("steps miss, piece cache cold", true, None);
 
-        // What a lookup does before it can answer, on one thread whatever the pool.
         let clock = |f: &dyn Fn()| -> Vec<f64> {
             (0..samples)
                 .map(|_| {
@@ -1115,9 +1005,6 @@ impl Agent<'_> {
         self.row(table, threads, &row, tokens, &mut warm, &mut hash, f64::NAN);
     }
 
-    /// Interleaved conversations that grow to `bytes` bytes on the current
-    /// pool: every request without a cache, then with L1 in each arm and
-    /// budget, the cached ids compared with the uncached ones.
     fn replay(&self, table: &mut Vec<String>, threads: usize, bytes: usize) {
         let count = env_list("PREFIX_BENCH_AGENT_CONVERSATIONS", "16")
             .first()
@@ -1134,8 +1021,6 @@ impl Agent<'_> {
             })
             .collect();
 
-        // The requests in order: step by step, the conversations of a step in
-        // a drawn order, each with the replica the `random` arm sends it to.
         let mut state: u64 = 0x2545_F491_4F6C_DD1D;
         let mut draw = move || {
             state ^= state << 13;
@@ -1155,8 +1040,7 @@ impl Agent<'_> {
             }
         }
 
-        // Without a cache: one pass that brings the piece cache to its steady
-        // state, then the timed pass (tokens, bytes, milliseconds, digest of the ids).
+        // One untimed pass brings the piece cache to its steady state before the timed pass.
         let keys = foldhash::fast::RandomState::default();
         let mut off: Vec<(usize, usize, f64, u64)> = Vec::with_capacity(order.len());
         for timed in [false, true] {
@@ -1178,7 +1062,6 @@ impl Agent<'_> {
                     .map(|_| l1_only(self.inner, budget << 20))
                     .collect();
                 let start = l1_activity();
-                // Milliseconds and reused bytes of every request.
                 let mut on: Vec<(f64, u64)> = Vec::with_capacity(order.len());
                 for (at, &(c, step, drawn)) in order.iter().enumerate() {
                     let request = set[c].request(step);

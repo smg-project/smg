@@ -9,7 +9,6 @@ use crate::routers::grpc::{
     backend_client::BasicWorkerBuilder, proto_wrapper::ENGINE_ERROR_MESSAGE,
 };
 
-/// A prefill side on the loopback host whose partners are handed `port`.
 fn prefill_on(port: u16) -> Arc<dyn Worker> {
     Arc::new(
         BasicWorkerBuilder::new("grpc://127.0.0.1:30000")
@@ -20,7 +19,6 @@ fn prefill_on(port: u16) -> Arc<dyn Worker> {
     )
 }
 
-/// The rendered rendezvous series.
 fn rendezvous_series(rendered: &str) -> Vec<&str> {
     rendered
         .lines()
@@ -28,9 +26,6 @@ fn rendezvous_series(rendered: &str) -> Vec<&str> {
         .collect()
 }
 
-/// The engine's own report behind a prefill side whose bootstrap port
-/// nothing listens on is the dead rendezvous: counted under the request
-/// phase on the prefill side, worded for the client without the address.
 #[tokio::test]
 async fn the_engines_own_report_behind_a_dead_bootstrap_port_is_a_rendezvous_failure() {
     let refused = RefusedAddress::reserve();
@@ -68,10 +63,6 @@ async fn the_engines_own_report_behind_a_dead_bootstrap_port_is_a_rendezvous_fai
     );
 }
 
-/// Nothing is probed or counted without both a report that carries no
-/// reason and a dead port: a status with the engine's words (classed by
-/// phase above), a port that accepts, no prefill side, or a prefill side
-/// no partner is handed a port for.
 #[tokio::test]
 async fn nothing_is_probed_without_a_reasonless_report_and_a_dead_port() {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
@@ -116,20 +107,15 @@ async fn nothing_is_probed_without_a_reasonless_report_and_a_dead_port() {
     );
 }
 
-/// The texts a disaggregated engine's scheduler and transfer layer write
-/// for a side they retire, as their sources spell them, and the phase
-/// each names.
 #[test]
 fn an_engine_reported_rendezvous_failure_is_classed_by_phase() {
     let cases = [
-        // The prefill waited for the decode's KV indices past its deadline.
         (
             "Prefill bootstrap failed for request rank=0 req.rid='r1' req.bootstrap_room=41 \
                  with exception KVTransferError(bootstrap_room=41): Request 41 timed out after \
                  120.0s in KVPoll.Bootstrapping",
             RendezvousPhase::Bootstrap,
         ),
-        // The decode never reached the prefill's bootstrap server.
         (
             "Decode handshake failed for request rank=0 req.rid='r2' req.bootstrap_room=42 \
                  with exception KVTransferError(bootstrap_room=42): Failed to get kvcache from \
@@ -141,7 +127,6 @@ fn an_engine_reported_rendezvous_failure_is_classed_by_phase() {
                  to receive the KV indices from the decode instance of this request.",
             RendezvousPhase::Bootstrap,
         ),
-        // The sides met; the handoff itself failed.
         (
             "Decode transfer failed for request rank=0 req.rid='r3' req.bootstrap_room=43 \
                  with exception KVTransferError(bootstrap_room=43): KV transfer failed",
@@ -182,8 +167,6 @@ fn a_failure_that_does_not_name_the_rendezvous_is_not_classed() {
     }
 }
 
-/// A request's own fault, and capacity pushback, are not rendezvous
-/// failures whatever they mention.
 #[test]
 fn a_request_fault_is_not_a_rendezvous_failure_whatever_it_mentions() {
     for status in [

@@ -2,11 +2,8 @@ use std::io::{Error, ErrorKind};
 
 use super::super::*;
 
-/// The probe asks whether `ffmpeg` starts and nothing else: `ffprobe` is
-/// optional on the decode path (its probes fall back to `ffmpeg`), so a
-/// host with `ffmpeg` alone decodes video. A missing binary gets the install
-/// hint; one that is there but cannot run, or exits non-zero when probed, is
-/// told that instead.
+/// The probe asks only whether `ffmpeg` starts: `ffprobe` is optional on the decode path, so a host
+/// with `ffmpeg` alone decodes video.
 #[test]
 fn the_video_decoder_gap_is_about_ffmpeg_alone() {
     if cfg!(feature = "opencv-video") || std::env::var_os("SMG_VIDEO_DECODE_BACKEND").is_some() {
@@ -31,8 +28,6 @@ fn the_video_decoder_gap_is_about_ffmpeg_alone() {
     );
 }
 
-/// On this host the live probe agrees with starting `ffmpeg -version`
-/// itself, and a program that is not there is `NotFound`.
 #[test]
 fn the_live_probe_reads_this_hosts_ffmpeg() {
     if cfg!(feature = "opencv-video") || std::env::var_os("SMG_VIDEO_DECODE_BACKEND").is_some() {

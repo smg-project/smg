@@ -1,0 +1,42 @@
+shows: Under recovery latest a key that moved off its dead worker stays on the worker it moved to after the first one is registered again at its address.
+
+not_under:
+  - file: not-under-original.yaml
+    why: Under recovery original the key returns to its first worker.
+
+gateway:
+  args:
+    # One attempt a request: a request sent to the dead worker would fail,
+    # with no second try that could hide it.
+    - --retry-max-retries
+    - "1"
+    - --health-check-interval-secs
+    - "1"
+    - --health-failure-threshold
+    - "2"
+
+workers:
+  - name: a
+  - name: b
+    joins: later
+
+script:
+  # `a` stands alone: the key's first request pins it there.
+  - send: { as: first, headers: { x-session-id: talk-1 } }
+  - join: b
+  - kill: a
+  - until:
+      metric: { name: smg_worker_health, labels: { worker: "${a}" }, is: 0 }
+  # The healthy filter refuses the pin: the key takes `b` as its second pin.
+  - send: { as: moved, count: 2, headers: { x-session-id: talk-1 } }
+  # The dead worker leaves the list, and a new process registers at its
+  # address.
+  - replace: a
+  - send: { as: back, count: 3, headers: { x-session-id: talk-1 } }
+
+expect:
+  - answers: { of: first, status: 200, worker: { a: 1 } }
+  - answers: { of: moved, status: 200, worker: { b: 2 } }
+  # `latest`: the pin it moved to, `b`, keeps it.
+  - answers: { of: back, status: 200, worker: { b: 3 } }
+  - received: { a: 1, b: 5 }

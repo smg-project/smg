@@ -1,5 +1,3 @@
-//! A request sent under a model alias reaches preparation as the canonical model.
-
 use llm_tokenizer::{traits::Tokenizer, MockTokenizer, TokenizerRegistry};
 use openai_protocol::{
     generate::GenerateRequest, model_card::ModelCard, worker::HealthCheckConfig,
@@ -8,9 +6,8 @@ use serde_json::json;
 use smg_worker::identity::basic::{ConnectionMode, RuntimeType, WorkerType};
 
 use super::*;
-use crate::{
-    config::types::PolicyConfig,
-    routers::grpc::{backend_client::BasicWorkerBuilder, regular::symphony::template::Templates},
+use crate::routers::grpc::{
+    backend_client::BasicWorkerBuilder, regular::symphony::template::Templates,
 };
 
 const CANONICAL_MODEL: &str = "canonical-model";
@@ -49,7 +46,7 @@ async fn pd_generate_alias_is_canonical_before_preparation() {
         .await
         .unwrap();
 
-    let policy_registry = Arc::new(PolicyRegistry::new(PolicyConfig::RoundRobin));
+    let policy_registry = placing_by("round_robin");
     let deps = PipelineDeps::new(
         worker_registry.clone(),
         policy_registry,
@@ -78,8 +75,6 @@ async fn pd_generate_alias_is_canonical_before_preparation() {
     assert_eq!(ctx.input.model_id, CANONICAL_MODEL);
     assert_eq!(ctx.generate_request_arc().model, CANONICAL_MODEL);
 
-    // Ingress up to worker selection: the canonical id must already be in
-    // place when selection runs.
     pipeline.stages.preparation.execute(&mut ctx).await.unwrap();
     pipeline
         .stages

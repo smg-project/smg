@@ -1,0 +1,25 @@
+shows: A body over the lowered payload bound is refused with 413 request_body_too_large and reaches no worker, while a smaller one is served.
+
+gateway:
+  # 1 KiB: the default short chat fits, a prompt of 2,000 words does not.
+  args: [--max-payload-size, "1024"]
+
+workers:
+  - name: a
+
+script:
+  - send: { as: small, count: 2 }
+  - send: { as: big, count: 3, prompt_tokens: 2000 }
+
+expect:
+  - answers:
+      of: small
+      status: 200
+      worker: { a: 2 }
+  # The declared length is over the bound, so the gateway answers before
+  # it reads the body.
+  - answers:
+      of: big
+      status: 413
+      code: request_body_too_large
+  - received: { a: 2 }

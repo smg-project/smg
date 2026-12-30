@@ -1,10 +1,5 @@
-//! Cases of the field a refusal names: every refusal by its own field, and
-//! the path a refused document reads to edit.
-
 use super::*;
 
-/// Every refusal names the field it is about, in the document's own
-/// names; a path the validator built is handed back as it stands.
 #[test]
 fn every_refusal_names_its_field() {
     let word = || "x".to_owned();
@@ -99,6 +94,13 @@ fn every_refusal_names_its_field() {
                 model: word(),
             },
             "bindings[2].match.model",
+        ),
+        (
+            SpecError::OverloadWithoutFilter {
+                index: 2,
+                profile: word(),
+            },
+            "bindings[2].overload",
         ),
         (
             SpecError::BadSessions {
@@ -211,8 +213,6 @@ fn every_refusal_names_its_field() {
     }
 }
 
-/// The path is the validator's own finding's: a document refused for a
-/// stage, a weight, a binding or its version reads the field to edit.
 #[test]
 fn a_refused_document_reads_the_field_to_edit() {
     let refused = |document: &str| {

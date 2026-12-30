@@ -1,18 +1,10 @@
-//! Request body-path capability shared by every router family: the
-//! [`BodyPolicy`] a family declares, the per-request decision matrix a
-//! forward-capable router runs, and the counter vocabulary both feed.
-
 /// How a router family treats request bodies.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BodyPolicy {
-    /// May forward a raw body verbatim; the per-request buffer-vs-stream
-    /// decision applies.
     ForwardCapable,
-    /// Must parse every body; the reason feeds the body-path counter.
     MustBuffer(&'static str),
 }
 
-/// Per-request body-path decision with its dominant (first-match) reason.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum BodyPath {
     Buffer(&'static str),
@@ -39,7 +31,6 @@ pub(crate) const REASON_RETRYABLE: &str = "retryable";
 pub(crate) const REASON_RETRY_FORFEITED: &str = "retry_forfeited";
 pub(crate) const REASON_PURE_FORWARD: &str = "pure_forward";
 
-/// Per-request inputs, gathered by the caller before the body arrives.
 pub(crate) struct BodyPathInputs {
     pub routing_key_override: bool,
     pub policy_needs_text: bool,
@@ -49,26 +40,12 @@ pub(crate) struct BodyPathInputs {
     pub content_length: Option<u64>,
     pub retries_enabled: bool,
     pub max_buffered_request_bytes: u64,
-    /// A tenant rate limiter is on: every streamable route reserves an
-    /// estimate read from the request's body.
     pub tenant_rate_limited: bool,
-    /// The request names the message-threads beta: a thread turn is rebuilt
-    /// from its body before the route and its answer stored after it.
     pub message_thread: bool,
 }
 
-/// Decide the request body path before the body arrives. Buffer when
-/// something must read the body here: routing-key override (body `rid` supplies
-/// the fallback key), a text-routing policy without a valid hint-header
-/// waiver, a registry serving more than one model (content-blind selection
-/// could land the request on the wrong model's worker) or a model under an
-/// alias (the body may name it, and the worker knows the canonical id
-/// alone), a body-mutating worker, a WASM request hook, a tenant rate limiter
-/// (the reservation's estimate is read from the body), a message-thread turn
-/// (the thread layer reads the body), or a missing/invalid Content-Length.
-/// Otherwise, with router retries enabled, buffer up to
-/// `max_buffered_request_bytes` to keep the request replayable — a larger
-/// body streams and forfeits router retries. Otherwise stream, at any size.
+/// Checks run in order and the first match is the reason; with retries enabled a body over
+/// `max_buffered_request_bytes` streams and forfeits router retries.
 pub(crate) fn decide_body_path(inputs: &BodyPathInputs) -> BodyPath {
     if inputs.routing_key_override {
         return BodyPath::Buffer(REASON_ROUTING_KEY_OVERRIDE);

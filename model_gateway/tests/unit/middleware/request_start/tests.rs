@@ -40,7 +40,6 @@ async fn the_stamp_is_on_the_runtime_s_clock() {
     );
 }
 
-/// A wait counted from the entry, as the dispatch wait is.
 const WAIT: Duration = Duration::from_secs(9);
 
 #[test]
@@ -93,14 +92,11 @@ async fn a_task_of_its_own_carries_the_upload_wait_and_a_new_stamp_holds_none() 
         })
         .await
         .expect("the stamp inside the scope");
-    // A task of its own, run under the carried stamp, counts as the
-    // request's future does.
     let again = carried
         .scope(async { RequestStarted::carried() })
         .await
         .expect("the carried stamp");
     assert_eq!(again.instant(), entered.instant());
     assert_eq!(again.less_upload_wait(WAIT), Duration::from_secs(7));
-    // A stamp taken anew (a later turn's) holds no upload wait.
     assert_eq!(RequestStarted::now().less_upload_wait(WAIT), WAIT);
 }

@@ -1,0 +1,35 @@
+shows: Two timeouts inside the breaker's ten-second window add up to its threshold of 2, so the breaker opens and the failing worker then receives none.
+
+gateway:
+  args: [--request-timeout-secs, "1", --cb-failure-threshold, "2", --cb-window-duration-secs, "10", --retry-max-retries, "1"]
+
+workers:
+  # Every answer of slow takes longer than the gateway waits, so it ends 504.
+  - name: slow
+    args: [--gen-ms, "60000"]
+  - name: fast
+
+script:
+  # Two in turn: one reaches each worker, whichever comes first.
+  - send: { as: first, count: 2 }
+  # The next timeout comes over three seconds after this one, inside the
+  # window: the streak reaches two.
+  - wait: { ms: 2500 }
+  - send: { as: second, count: 2 }
+  - send: { as: after, count: 6 }
+
+expect:
+  - answers: { of: first, status: { 200: 1, 504: 1 } }
+  - answers: { of: second, status: { 200: 1, 504: 1 } }
+  - answers: { of: second, only: 504, status: 504, code: call_upstream_timeout }
+  # Round-robin alone would give slow three of these.
+  - answers: { of: after, status: 200, worker: { fast: 6 } }
+  - received: { slow: 2, fast: 8 }
+  - metric:
+      name: smg_worker_cb_transitions_total
+      labels: { worker: "${slow}", from: closed, to: open }
+      is: 1
+  - metric:
+      name: smg_worker_cb_state
+      labels: { worker: "${slow}" }
+      is: 1

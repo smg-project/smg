@@ -1,0 +1,83 @@
+shows: Under prefix-affinity with source predictor four repeats of a long prompt go to the gRPC worker that served it first, though its pushed report now states it busy, and a prompt that begins otherwise goes by load.
+
+gateway:
+  # One runtime thread: no scrape or pick runs between the engine's restating
+  # of the load limit and its storing of the loads that placement reads.
+  args: [--runtime-worker-threads, "1"]
+
+workers:
+  - name: a
+    wire: grpc
+  - name: b
+    wire: grpc
+
+# The mock workers here send no cache events: prefix affinity reads the
+# gateway's record of the prompts it sent. That record holds token ids, and
+# the fixture tokenizer reads a word outside its own as one unknown id: the
+# prompts are written in its words.
+script:
+  # Until the load limit counts both workers: see the README (#11676).
+  - send: { as: prime, count: 2, headers: { x-setup: "on" } }
+  - until:
+      metric: { name: smg_policy_admission_load_limit_workers, labels: { admission: setup }, is: 2 }
+  # The first ask goes to `a`, the one worker not busy. The running counts,
+  # the same on both, mark the reports stated here: a setup request puts
+  # one on a worker, and each mark is above any stated before it.
+  - state_load: { worker: a, load: { num_running_reqs: 2 } }
+  - state_load: { worker: b, load: { num_running_reqs: 2, num_waiting_reqs: 4, num_waiting_uncached_tokens: 64000 } }
+  - until:
+      report_read: { worker: a, running: 2, waiting: 0 }
+  - until:
+      report_read: { worker: b, running: 2, waiting: 4 }
+  # The engine takes each report on a task of its own. Its workers less its
+  # use, 2 - 4/128, holds once it has taken both.
+  - until:
+      metric:
+        name: smg_policy_admission_load_limit_workers{admission="setup"} - smg_policy_admission_load_limit_use_ratio
+        labels: { admission: setup }
+        is: 1.96875
+  - send:
+      as: first
+      body:
+        model: mock-model
+        max_tokens: 1
+        messages: [{ role: user, content: "hello tok w100 w101 w102 w103 w104 w105 w106 w107 w108 w109 w110 w111 w112 w113 w114 w115 hello tok w100 w101 w102 w103 w104 w105 w106 w107 w108 w109 w110 w111 w112 w113 w114 w115 hello tok w100 w101 w102 w103 w104 w105 w106 w107 w108 w109 w110 w111 w112 w113 w114 w115 hello tok w100 w101 w102 w103 w104 w105 w106 w107 w108 w109 w110 w111 w112 w113 w114 w115 hello tok w100 w101 w102 w103 w104 w105 w106 w107 w108 w109 w110 w111 w112 w113 w114 w115 hello tok w100 w101 w102 w103 w104 w105 w106 w107 w108 w109 w110 w111 w112 w113 w114 w115 hello tok w100 w101 w102 w103 w104 w105 w106 w107 w108 w109 w110 w111 w112 w113 w114 w115 hello tok w100 w101 w102 w103 w104 w105 w106 w107 w108 w109 w110 w111 w112 w113 w114 w115 hello tok w100 w101 w102 w103 w104 w105 w106 w107 w108 w109 w110 w111 w112 w113 w114 w115 hello tok w100 w101 w102 w103 w104 w105 w106 w107 w108 w109 w110 w111 w112 w113 w114 w115 hello tok w100 w101 w102 w103 w104 w105 w106 w107 w108 w109 w110 w111 w112 w113 w114 w115" }]
+  # Now `b` is the one worker not busy. The limit reads reported running
+  # counts alone, so a send adds nothing: one stale report gives a total of
+  # 6, and only both new reports give 8.
+  - state_load: { worker: a, load: { num_running_reqs: 4, num_waiting_reqs: 4, num_waiting_uncached_tokens: 64000 } }
+  - state_load: { worker: b, load: { num_running_reqs: 4, num_waiting_reqs: 0, num_waiting_uncached_tokens: 0 } }
+  - until:
+      report_read: { worker: a, running: 4, waiting: 4 }
+  - until:
+      report_read: { worker: b, running: 4, waiting: 0 }
+  - until:
+      metric:
+        name: smg_policy_admission_load_limit_workers{admission="setup"} - smg_policy_admission_load_limit_use_ratio
+        labels: { admission: setup }
+        is: 1.9375
+  - send:
+      as: repeat
+      count: 4
+      body:
+        model: mock-model
+        max_tokens: 1
+        messages: [{ role: user, content: "hello tok w100 w101 w102 w103 w104 w105 w106 w107 w108 w109 w110 w111 w112 w113 w114 w115 hello tok w100 w101 w102 w103 w104 w105 w106 w107 w108 w109 w110 w111 w112 w113 w114 w115 hello tok w100 w101 w102 w103 w104 w105 w106 w107 w108 w109 w110 w111 w112 w113 w114 w115 hello tok w100 w101 w102 w103 w104 w105 w106 w107 w108 w109 w110 w111 w112 w113 w114 w115 hello tok w100 w101 w102 w103 w104 w105 w106 w107 w108 w109 w110 w111 w112 w113 w114 w115 hello tok w100 w101 w102 w103 w104 w105 w106 w107 w108 w109 w110 w111 w112 w113 w114 w115 hello tok w100 w101 w102 w103 w104 w105 w106 w107 w108 w109 w110 w111 w112 w113 w114 w115 hello tok w100 w101 w102 w103 w104 w105 w106 w107 w108 w109 w110 w111 w112 w113 w114 w115 hello tok w100 w101 w102 w103 w104 w105 w106 w107 w108 w109 w110 w111 w112 w113 w114 w115 hello tok w100 w101 w102 w103 w104 w105 w106 w107 w108 w109 w110 w111 w112 w113 w114 w115 hello tok w100 w101 w102 w103 w104 w105 w106 w107 w108 w109 w110 w111 w112 w113 w114 w115" }]
+  # The same words in reverse order: its first block is held by no worker.
+  - send:
+      as: other
+      count: 3
+      body:
+        model: mock-model
+        max_tokens: 1
+        messages: [{ role: user, content: "w115 w114 w113 w112 w111 w110 w109 w108 w107 w106 w105 w104 w103 w102 w101 w100 tok hello w115 w114 w113 w112 w111 w110 w109 w108 w107 w106 w105 w104 w103 w102 w101 w100 tok hello w115 w114 w113 w112 w111 w110 w109 w108 w107 w106 w105 w104 w103 w102 w101 w100 tok hello w115 w114 w113 w112 w111 w110 w109 w108 w107 w106 w105 w104 w103 w102 w101 w100 tok hello w115 w114 w113 w112 w111 w110 w109 w108 w107 w106 w105 w104 w103 w102 w101 w100 tok hello w115 w114 w113 w112 w111 w110 w109 w108 w107 w106 w105 w104 w103 w102 w101 w100 tok hello w115 w114 w113 w112 w111 w110 w109 w108 w107 w106 w105 w104 w103 w102 w101 w100 tok hello w115 w114 w113 w112 w111 w110 w109 w108 w107 w106 w105 w104 w103 w102 w101 w100 tok hello w115 w114 w113 w112 w111 w110 w109 w108 w107 w106 w105 w104 w103 w102 w101 w100 tok hello w115 w114 w113 w112 w111 w110 w109 w108 w107 w106 w105 w104 w103 w102 w101 w100 tok hello w115 w114 w113 w112 w111 w110 w109 w108 w107 w106 w105 w104 w103 w102 w101 w100 tok hello" }]
+
+expect:
+  - answers: { of: prime, status: 200, worker: { a: 1, b: 1 } }
+  - answers: { of: first, status: 200, worker: { a: 1 } }
+  # Least load alone would send the repeats to `b`.
+  - answers: { of: repeat, status: 200, worker: { a: 4 } }
+  # A record that did not tell these ids from the first prompt's would send
+  # these to `a`.
+  - answers: { of: other, status: 200, worker: { b: 3 } }
+  - received: { a: 6, b: 4 }

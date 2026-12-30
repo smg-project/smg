@@ -13,28 +13,30 @@ mod backends;
 mod fence;
 mod lost_records;
 mod named_leave;
+mod restarts_on_file;
+mod synced_first;
 mod transitions;
 mod uncertain_writes;
 
-/// One second: the step between the tests' instants.
 const S: Duration = Duration::from_secs(1);
 
-/// How far ahead of the clock the tests' instants start. The elector
-/// dates a first sight at the later of the caller's instant and its own
-/// clock after the read, so a synthetic instant must never be overtaken
-/// by the real clock. One second ahead was overtaken where a host held
-/// the test or the lease file's writes for longer; an hour is not.
+/// The elector dates a first sight at the later of the caller's instant and its own clock after the
+/// read, so a synthetic instant must never be overtaken by the real clock.
 const AHEAD: Duration = S.saturating_mul(3_600);
 
 fn settings() -> ElectionSettings {
     ElectionSettings::default()
 }
 
+fn named_held(elector: &mut Elector, term: u64) {
+    let held = elector.held_take.as_ref().map(|(take, ..)| take.clone());
+    elector.named_under(term, &held.unwrap_or_default());
+}
+
 fn candidate(lease: &MemoryLease, identity: &str) -> Elector {
     Elector::new(Box::new(lease.clone()), identity, settings()).expect("valid settings")
 }
 
-/// A held record no candidate wrote.
 fn held_by(holder: &str, term: u64, duration_ms: u64) -> LeaseRecord {
     LeaseRecord {
         holder: holder.to_string(),
@@ -42,17 +44,13 @@ fn held_by(holder: &str, term: u64, duration_ms: u64) -> LeaseRecord {
         acquired_at_micros: 1,
         renewed_at_micros: 1,
         duration_ms,
+        ..LeaseRecord::default()
     }
 }
 
 impl Elector {
-    /// The take of a lease where no record stood and the renewals after
-    /// it, a period apart, up to `at`: the fence of such a take opens
-    /// one renew deadline after it, a renewal behind it, and the last
-    /// renewal here is the one at `at`. The wait is dated by the clock
-    /// where the clock is past the instant handed, so `at` is a renew
-    /// deadline ahead of the clock or more. An elector alone takes at
-    /// `at` and leads at once. For the cases of this crate.
+    /// `at` must be a renew deadline or more ahead of the clock, because the wait is dated by the
+    /// clock where the clock is past the instant handed.
     pub(crate) fn lead_at(&mut self, at: Instant) {
         if self.alone {
             let take = self.tick(at).expect("the take");
@@ -78,9 +76,14 @@ impl Elector {
     }
 }
 
+impl Elector {
+    #[cfg(feature = "controller")]
+    pub(crate) fn reads_unsynced(&self, at: Instant) -> Option<Option<bool>> {
+        self.unsynced.as_ref().map(|unsynced| unsynced(at))
+    }
+}
+
 impl MemoryLease {
-    /// The record gone by no holder's hand, as a deleted object or a
-    /// deleted file: for the cases of this crate.
     pub(crate) fn lose(&self) {
         *self.record.lock() = None;
     }
@@ -142,7 +145,6 @@ fn settings_out_of_order_are_refused_before_any_step() {
         let err = Elector::new(Box::new(MemoryLease::new()), "a", settings).expect_err("refused");
         assert_eq!(err.to_string(), format!("election settings: {why}"));
     }
-    // The design's profile for fewer leadership changes.
     let long = ElectionSettings {
         duration: Duration::from_secs(15),
         renew_period: Duration::from_secs(2),
@@ -153,7 +155,6 @@ fn settings_out_of_order_are_refused_before_any_step() {
 
 #[test]
 fn a_duration_too_large_for_the_record_is_refused() {
-    // The whole milliseconds fit; rounded up they do not.
     let edge = Duration::from_millis(u64::MAX) + Duration::from_nanos(1);
     for duration in [edge, Duration::MAX] {
         let settings = ElectionSettings {
@@ -177,6 +178,7 @@ fn a_record_serializes_as_one_json_object() {
         acquired_at_micros: 10,
         renewed_at_micros: 20,
         duration_ms: 3_000,
+        ..LeaseRecord::default()
     };
     let json = serde_json::to_string(&record).expect("serialize");
     assert_eq!(

@@ -8,8 +8,8 @@
 //! whatever Unicode tables the library carries. Regenerate with
 //! `cargo test -p llm-tokenizer --lib wordpiece::tests::print_the_class_tables -- --ignored --nocapture`
 //! and replace the tables below with the output between the markers. The
-//! test `every_code_point_encodes_as_the_library_does` fails with the code
-//! point when a table and the library part ways.
+//! test `every_code_point_leaves_the_words_of_the_library_under_every_rule_set`
+//! fails with the code point when a table and the library part ways.
 
 /// What `clean_text` removes: NUL, the replacement character and the
 /// library's control characters.

@@ -1,0 +1,44 @@
+shows: A key idle past its one-second TTL is swept from the session table, and its next request is placed afresh by the profile on the other worker.
+
+workers:
+  # One decode pass every 100 ms: a request of N output tokens runs N passes.
+  # Each serves its own context length: the label a binding pins `x-pin` requests by.
+  - name: a
+    args: [--context-length, "65536", --engine, realistic, --timing, linear, --decode-base-ms, "100", --decode-per-req-ms, "0"]
+  - name: b
+    args: [--context-length, "32768", --engine, realistic, --timing, linear, --decode-base-ms, "100", --decode-per-req-ms, "0"]
+
+script:
+  # One in flight on `a`: the key's first request goes to `b`.
+  - send:
+      as: held-a
+      open: true
+      headers: { x-pin: a }
+      body: { model: mock-model, max_tokens: 6000, messages: [{ role: user, content: hello }] }
+  - send:
+      as: first
+      headers: { x-session-id: talk-1 }
+      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: hello }] }
+  # Two in flight on `b`: the scorer alone would pick `a`.
+  - send:
+      as: held-b
+      count: 2
+      open: true
+      headers: { x-pin: b }
+      body: { model: mock-model, max_tokens: 6000, messages: [{ role: user, content: hello }] }
+  # The sweep forgets the idle key.
+  - wait: { ms: 3000 }
+  - until:
+      metric: { name: smg_manual_policy_cache_entries, is: 0 }
+  - send:
+      as: after
+      headers: { x-session-id: talk-1 }
+      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: hello }] }
+
+expect:
+  - answers: { of: first, status: 200, worker: { b: 1 } }
+  # Placed afresh: `a` holds fewer requests in flight.
+  - answers: { of: after, status: 200, worker: { a: 1 } }
+  - metric:
+      name: smg_manual_policy_cache_entries
+      is: 1

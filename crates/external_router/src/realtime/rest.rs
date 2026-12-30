@@ -11,9 +11,7 @@ use tracing::error;
 use super::RealtimeLabels;
 use crate::{
     header_utils::extract_auth_header,
-    metrics::{
-        error_reason_for_refused_selection, error_reason_from_status, metrics_labels, Metrics,
-    },
+    metrics::{error_reason_from_status, metrics_labels, Metrics},
     upstream_body,
     worker::ExternalWorker,
 };
@@ -48,14 +46,11 @@ pub async fn forward_realtime_rest(
     let worker = match worker {
         Ok(w) => w,
         Err(response) => {
-            Metrics::record_router_error(
-                labels.router,
-                labels.backend,
+            labels.record_refused_selection(
                 metrics_labels::CONNECTION_HTTP,
                 model,
                 endpoint_label,
-                metrics_labels::ERROR_NO_WORKERS,
-                error_reason_for_refused_selection(response.status()),
+                &response,
             );
             return response;
         }
@@ -79,6 +74,7 @@ pub async fn forward_realtime_rest(
 
     let upstream_url = format!("{}{endpoint}", worker.url().trim_end_matches('/'));
 
+    worker.on_send();
     let result = worker
         .http_client()
         .post(&upstream_url)
@@ -139,8 +135,8 @@ pub async fn forward_realtime_rest(
 
 /// The upstream's answer for the client: a success as it came, status, body
 /// and content type; a refusal through [`upstream_body::answer_error`]
-/// (the body bounded, the provider's account identifiers removed, its words
-/// in the log at warn).
+/// (the body bounded, the provider's account identifiers removed, its type
+/// and code in the log at warn, its words at debug).
 pub async fn proxy_response(resp: reqwest::Response, model: &str) -> Response {
     let status = resp.status();
     if !status.is_success() {

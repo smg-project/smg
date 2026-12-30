@@ -1,0 +1,18 @@
+# Requests of the tenant `ip:127.0.0.1`, the address the harness sends
+# from, use the profile by-address; every other request uses rest. With
+# the tenant header untrusted, a request's tenant is its address: the
+# gateway refuses a binding on a `header:` key, which no request could
+# resolve to.
+apiVersion: smg.policy/v1
+tenants:
+  "ip:127.0.0.1": {}
+profiles:
+  by-address:
+    pick: round-robin
+  rest:
+    pick: round-robin
+bindings:
+  - match: { model: "*", tenant: "ip:127.0.0.1" }
+    profile: by-address
+  - match: { model: "*" }
+    profile: rest

@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import tracemalloc
 from types import SimpleNamespace
 
 import pytest
@@ -726,6 +727,82 @@ def test_unknown_keys_and_bigram_cells_decode_and_a_bad_event_costs_itself():
     assert counts.dropped == {"malformed": 1, "unknown_type": 1}
 
 
+def test_out_of_range_multimodal_offsets_stay_opaque_and_unverifiable():
+    max_i64, min_i64 = (1 << 63) - 1, -(1 << 63)
+    assert kv_relay._extra_key(["mm", max_i64]) == ("multimodal", "mm", max_i64)
+    assert kv_relay._extra_key(["mm", min_i64]) == ("multimodal", "mm", min_i64)
+    assert kv_relay._extra_key(["mm", max_i64 + 1]) is None
+    assert kv_relay._extra_key(["mm", min_i64 - 1]) is None
+    assert kv_relay._extra_key(["mm", (1 << 64) - 1]) is None
+    assert kv_relay._extra_key(["mm", 1 << 64]) is None
+    assert kv_relay._extra_key(["mm", -(1 << 64) - 1]) is None
+    assert kv_relay._extra_keys([[["mm", 1 << 64]]]) == [[("opaque",)]]
+    assert kv_relay._vllm_hash_keys([("opaque",)], 0) is kv_relay._UNVERIFIABLE
+
+    max_digest = kv_relay.vllm_block(None, [1, 2, 3, 4], [("mm", "mm-max", max_i64)])
+    max_hash = kv_relay.vllm_event_int(max_digest)
+    normalizer = kv_relay.Normalizer(hash_check="vllm-sha256-cbor")
+    batch = normalizer.normalize_batch(
+        kv_relay.decode_batch(
+            _batch(
+                [
+                    _store([max_hash], [1, 2, 3, 4], extra_keys=[[["mm-max", max_i64]]]),
+                    _store([max_hash + 1], [1, 2, 3, 4], extra_keys=[[["mm-max", max_i64 + 1]]]),
+                    _store([max_hash + 2], [1, 2, 3, 4], extra_keys=[[["mm-max", (1 << 64) - 1]]]),
+                ]
+            )
+        ),
+        1,
+    )
+    assert len(batch.events) == 3
+    assert [_key_shape(k) for k in batch.events[0].stored.blocks[0].extra_keys] == [
+        {"multimodal": ["mm-max", max_i64]}
+    ]
+    assert list(batch.events[1].stored.blocks[0].extra_keys) == []
+    assert list(batch.events[2].stored.blocks[0].extra_keys) == []
+    assert _checked(normalizer) == (1, 0, 2)
+
+
+def test_invalid_group_idx_is_rejected_and_preserves_main_blocks():
+    max_valid, u32_max = (1 << 32) - 2, (1 << 32) - 1
+    bad_values = [u32_max, -1, 1 << 32, "bad", True]
+    events = [_store([100], [1, 2, 3, 4], group_idx=0, cache_salt="tenant-main")]
+    for index, bad in enumerate(bad_values, start=1):
+        events.append(_store([index], [1, 2, 3, 4], group_idx=bad))
+        events.append(
+            {"type": "BlockRemoved", "block_hashes": [100], "medium": "GPU", "group_idx": bad}
+        )
+        events.append(["BlockRemoved", [100], "GPU", bad, "LOCAL"])
+    events.extend(
+        [
+            {
+                "type": "BlockRemoved",
+                "block_hashes": [100],
+                "medium": "GPU",
+                "group_idx": u32_max,
+                "ownership": "kvcr",
+            },
+            _store([101], [5, 6, 7, 8], parent_block_hash=100, group_idx=0),
+            _store([102], [1, 2, 3, 4], group_idx=max_valid, kv_cache_spec_kind="full_attention"),
+            {
+                "type": "BlockRemoved",
+                "block_hashes": [102],
+                "medium": "GPU",
+                "group_idx": max_valid,
+            },
+            _store([103], [1, 2, 3, 4], group_idx=None),
+        ]
+    )
+    batches, counts = _normalize([_batch(events)])
+    forwarded = batches[0].events
+    assert len(forwarded) == 5
+    assert forwarded[1].stored.cache_salt == "tenant-main"
+    assert forwarded[2].stored.group_idx == max_valid
+    assert forwarded[3].removed.group_idx == max_valid
+    assert not forwarded[4].stored.HasField("group_idx")
+    assert counts.dropped == {"malformed": len(bad_values) * 3, "unsupported_ownership": 1}
+
+
 def test_a_parent_record_outlives_all_but_its_last_copy():
     """vLLM keeps up to two physical copies of a hash and removes them one at
     a time. The record a child inherits its namespace from, and the digest the
@@ -783,6 +860,1767 @@ def test_a_non_batch_payload_is_an_error():
         kv_relay.decode_batch(msgspec.msgpack.encode({"not": "a batch"}))
 
 
+def test_boolean_values_in_integer_fields_are_rejected_as_malformed():
+    i64_overflow = 1 << 63
+    bad_events = [
+        _store([1], [True, 2, 3, 4]),
+        _store([2], [[True, 2], [2, 3], [3, 4], [4, 5]]),
+        _store([3], [[1, False], [2, 3], [3, 4], [4, 5]]),
+        _store([True], [1, 2, 3, 4]),
+        {"type": "BlockRemoved", "block_hashes": [False], "medium": "GPU"},
+        _store([5], [1, 2, 3, 4], block_size=True),
+        _store([5], [1, 2, 3, 4], block_size=i64_overflow),
+        _store([6], [1, 2, 3, 4], parent_block_hash=True),
+        _store([6], [1, 2, 3, 4], parent_block_hash=False),
+        _store([7], [1, 2, 3, 4], group_idx=True),
+        {"type": "BlockRemoved", "block_hashes": [7], "medium": "GPU", "group_idx": False},
+    ]
+    decoded = kv_relay.decode_batch(_batch(bad_events))
+    assert [(event.kind, event.missing) for event in decoded.events[:9]] == [
+        ("malformed", "token_ids"),
+        ("malformed", "token_ids"),
+        ("malformed", "token_ids"),
+        ("malformed", "block_hashes"),
+        ("malformed", "block_hashes"),
+        ("malformed", "block_size"),
+        ("malformed", "block_size"),
+        ("malformed", "parent_block_hash"),
+        ("malformed", "parent_block_hash"),
+    ]
+    assert decoded.events[9].kind == "BlockStored"
+    assert decoded.events[9].group_idx == kv_relay._INVALID_GROUP_IDX
+    assert decoded.events[10].kind == "BlockRemoved"
+    assert decoded.events[10].group_idx == kv_relay._INVALID_GROUP_IDX
+
+    events = [
+        *bad_events,
+        _store(
+            [8],
+            [1, 2, 3, 4],
+            lora_id=True,
+            kv_cache_spec_sliding_window=True,
+            extra_keys=[[True, ["mm", False]]],
+        ),
+        _store([9], [1, 2, 3, 4], lora_id=i64_overflow),
+    ]
+    batches, counts = _normalize([_batch(events)])
+    forwarded = batches[0].events
+    assert len(forwarded) == 2
+    kept = forwarded[0].stored
+    assert kept.blocks[0].block_hash == 8
+    assert not kept.blocks[0].HasField("lora_id")
+    assert not kept.HasField("kv_cache_spec_sliding_window")
+    assert not kept.blocks[0].extra_keys
+    overflow_lora = forwarded[1].stored
+    assert overflow_lora.blocks[0].block_hash == 9
+    assert not overflow_lora.blocks[0].HasField("lora_id")
+    assert counts.dropped == {"malformed": 11}
+
+
+def test_unreadable_parent_block_hash_is_malformed_not_root():
+    payload = _batch(
+        [
+            _store([1], [1, 2, 3, 4], parent_block_hash="bad"),
+            _store([2], [1, 2, 3, 4], parent_block_hash=True),
+            _store([3], [1, 2, 3, 4], parent_block_hash=False),
+            _store([4], [1, 2, 3, 4], parent_block_hash=1.5),
+            _store([5], [1, 2, 3, 4], parent_block_hash=[1]),
+            _store([6], [1, 2, 3, 4], parent_block_hash={"a": 1}),
+            ["BlockStored", [7], "bad", [1, 2, 3, 4], 4, None, "GPU"],
+            ["BlockStored", [8], True, [1, 2, 3, 4], 4, None, "GPU"],
+            _store([10], [1, 2, 3, 4], parent_block_hash=None),
+            {
+                "type": "BlockStored",
+                "block_hashes": [11],
+                "token_ids": [1, 2, 3, 4],
+                "block_size": 4,
+                "medium": "GPU",
+            },
+            _store([12], [1, 2, 3, 4], parent_block_hash=0),
+            _store([13], [1, 2, 3, 4], parent_block_hash=-3),
+            _store([14], [1, 2, 3, 4], parent_block_hash=1 << 63),
+            ["BlockStored", [15], None, [1, 2, 3, 4], 4, None, "GPU"],
+            _store([16], [1, 2, 3, 4], parent_block_hash=b"\x00\x00\x00\x00\x00\x00\x00\x07"),
+        ]
+    )
+    batches, counts = _normalize([payload])
+    events = batches[0].events
+    assert [e.stored.blocks[0].block_hash for e in events] == [10, 11, 12, 13, 14, 15, 16]
+    assert _optional(events[0].stored, "parent_block_hash") is None
+    assert _optional(events[1].stored, "parent_block_hash") is None
+    assert _optional(events[2].stored, "parent_block_hash") == 0
+    assert _optional(events[3].stored, "parent_block_hash") == -3
+    assert _optional(events[4].stored, "parent_block_hash") == -(1 << 63)
+    assert _optional(events[5].stored, "parent_block_hash") is None
+    assert _optional(events[6].stored, "parent_block_hash") == 7
+    assert counts.dropped == {"malformed": 8}
+
+
+def test_unreadable_group_idx_is_malformed_on_stores_and_removals():
+    max_valid = 2**32 - 2
+    payload = _batch(
+        [
+            _store([1], [1, 2, 3, 4], group_idx=True),
+            _store([2], [1, 2, 3, 4], group_idx=False),
+            _store([3], [1, 2, 3, 4], group_idx="bad"),
+            _store([4], [1, 2, 3, 4], group_idx=-1),
+            _store([5], [1, 2, 3, 4], group_idx=2**32),
+            _store([5], [1, 2, 3, 4], group_idx=2**32 - 1),
+            _store([6], [1, 2, 3, 4], group_idx=1.5),
+            _store([7], [1, 2, 3, 4], group_idx=[0]),
+            _store([8], [1, 2, 3, 4], group_idx={"a": 1}),
+            _store([9], [1, 2, 3, 4], group_idx=b"\x00"),
+            {"type": "BlockRemoved", "block_hashes": [1], "medium": "GPU", "group_idx": True},
+            {"type": "BlockRemoved", "block_hashes": [2], "medium": "GPU", "group_idx": False},
+            {"type": "BlockRemoved", "block_hashes": [3], "medium": "GPU", "group_idx": "bad"},
+            {"type": "BlockRemoved", "block_hashes": [4], "medium": "GPU", "group_idx": -1},
+            {"type": "BlockRemoved", "block_hashes": [5], "medium": "GPU", "group_idx": 2**32},
+            {"type": "BlockRemoved", "block_hashes": [5], "medium": "GPU", "group_idx": 2**32 - 1},
+            {"type": "BlockRemoved", "block_hashes": [6], "medium": "GPU", "group_idx": 1.5},
+            {"type": "BlockRemoved", "block_hashes": [7], "medium": "GPU", "group_idx": [0]},
+            {"type": "BlockRemoved", "block_hashes": [8], "medium": "GPU", "group_idx": {"a": 1}},
+            {"type": "BlockRemoved", "block_hashes": [9], "medium": "GPU", "group_idx": b"\x00"},
+            ["BlockStored", [9], None, [1, 2, 3, 4], 4, None, "GPU", None, None, "bad"],
+            ["BlockStored", [9], None, [1, 2, 3, 4], 4, None, "GPU", None, None, -1],
+            ["BlockRemoved", [9], "GPU", "bad"],
+            ["BlockRemoved", [9], "GPU", True],
+            _store([10], [1, 2, 3, 4], group_idx=None),
+            {
+                "type": "BlockStored",
+                "block_hashes": [11],
+                "token_ids": [1, 2, 3, 4],
+                "block_size": 4,
+                "medium": "GPU",
+            },
+            _store([12], [1, 2, 3, 4], group_idx=0),
+            _store([13], [1, 2, 3, 4], group_idx=max_valid),
+            {"type": "BlockRemoved", "block_hashes": [10], "medium": "GPU", "group_idx": None},
+            {"type": "BlockRemoved", "block_hashes": [11], "medium": "GPU"},
+            {"type": "BlockRemoved", "block_hashes": [12], "medium": "GPU", "group_idx": 0},
+            {
+                "type": "BlockRemoved",
+                "block_hashes": [13],
+                "medium": "GPU",
+                "group_idx": max_valid,
+            },
+            ["BlockStored", [14], None, [1, 2, 3, 4], 4, None, "GPU"],
+            ["BlockRemoved", [14], "GPU"],
+            ["BlockRemoved", [15], "GPU", None],
+        ]
+    )
+    batches, counts = _normalize([payload])
+    events = batches[0].events
+    assert len(events) == 11
+    assert _optional(events[0].stored, "group_idx") is None
+    assert _optional(events[1].stored, "group_idx") is None
+    assert _optional(events[2].stored, "group_idx") == 0
+    assert _optional(events[3].stored, "group_idx") == max_valid
+    assert _optional(events[4].removed, "group_idx") is None
+    assert _optional(events[5].removed, "group_idx") is None
+    assert _optional(events[6].removed, "group_idx") == 0
+    assert _optional(events[7].removed, "group_idx") == max_valid
+    assert _optional(events[8].stored, "group_idx") is None
+    assert _optional(events[9].removed, "group_idx") is None
+    assert _optional(events[10].removed, "group_idx") is None
+    assert counts.dropped == {"malformed": 24}
+
+    precedence = [
+        _store([20], [1, 2, 3, 4], group_idx="bad", parent_block_hash="bad"),
+        _store("bad", [1, 2, 3, 4], group_idx="bad"),
+        _store([22], "bad", group_idx="bad"),
+        _store([23], [1, 2, 3, 4], block_size="bad", group_idx="bad"),
+        {"type": "BlockRemoved", "block_hashes": "bad", "medium": "GPU", "group_idx": "bad"},
+        {"type": "BlockRemoved", "block_hashes": [25], "medium": "GPU", "group_idx": "bad"},
+    ]
+    decoded_prec = kv_relay.decode_batch(_batch(precedence)).events
+    assert [(ev.kind, ev.missing) for ev in decoded_prec[:5]] == [
+        ("malformed", "parent_block_hash"),
+        ("malformed", "block_hashes"),
+        ("malformed", "token_ids"),
+        ("malformed", "block_size"),
+        ("malformed", "block_hashes"),
+    ]
+    assert decoded_prec[5].kind == "BlockRemoved"
+    assert decoded_prec[5].group_idx == kv_relay._INVALID_GROUP_IDX
+
+
+def test_malformed_first_non_main_store_does_not_evict_main_block():
+    batches, counts = _normalize(
+        [
+            _batch(
+                [
+                    _store(
+                        [10],
+                        [1, 2, 3, 4],
+                        group_idx=0,
+                        kv_cache_spec_kind="full_attention",
+                        cache_salt="tenant-a",
+                    ),
+                    _store(
+                        [10],
+                        [1, 2, 3, 4],
+                        parent_block_hash="bad",
+                        group_idx=1,
+                        kv_cache_spec_kind="sliding_window",
+                    ),
+                    {"type": "BlockRemoved", "block_hashes": [10], "medium": "GPU", "group_idx": 1},
+                    _store(
+                        [11],
+                        [5, 6, 7, 8],
+                        parent_block_hash=10,
+                        group_idx=0,
+                        kv_cache_spec_kind="full_attention",
+                    ),
+                ]
+            ),
+            _batch(
+                [
+                    {"type": "BlockRemoved", "block_hashes": [10], "medium": "GPU", "group_idx": 1},
+                    _store(
+                        [True],
+                        [1, 2, 3, 4],
+                        group_idx=2,
+                        kv_cache_spec_kind="sliding_window",
+                    ),
+                    {"type": "BlockRemoved", "block_hashes": [10], "medium": "GPU", "group_idx": 2},
+                ]
+            ),
+        ]
+    )
+    assert [e.WhichOneof("data") for e in batches[0].events] == ["stored", "stored"]
+    assert _optional(batches[0].events[1].stored, "cache_salt") == "tenant-a"
+    assert list(batches[1].events) == []
+    assert counts.dropped == {"malformed": 2, "non_main_attention_group": 3}
+
+
+def test_suppressed_group_drops_kindless_store_and_unlearned_kinded_removal():
+    batches, counts = _normalize(
+        [
+            _batch(
+                [
+                    _store(
+                        [10],
+                        [1, 2, 3, 4],
+                        parent_block_hash="bad",
+                        group_idx=2,
+                        kv_cache_spec_kind="sliding_window",
+                    ),
+                    _store([11], [1, 2, 3, 4], group_idx=2),
+                    {"type": "BlockRemoved", "block_hashes": [11], "medium": "GPU", "group_idx": 2},
+                    {
+                        "type": "BlockRemoved",
+                        "block_hashes": [1],
+                        "medium": "GPU",
+                        "group_idx": 7,
+                        "kv_cache_spec_kind": "sliding_window",
+                    },
+                ]
+            )
+        ]
+    )
+    assert list(batches[0].events) == []
+    assert counts.dropped == {"malformed": 1, "non_main_attention_group": 3}
+
+
+def test_rejected_non_main_store_does_not_suppress_earlier_kindless_main_copy():
+    simple, simple_counts = _normalize(
+        [
+            _batch([_store([1], [1, 2, 3, 4], group_idx=2)]),
+            _batch(
+                [
+                    _store(
+                        [9],
+                        [1, 2, 3, 4],
+                        parent_block_hash="bad",
+                        group_idx=2,
+                        kv_cache_spec_kind="sliding_window",
+                    )
+                ]
+            ),
+            _batch(
+                [{"type": "BlockRemoved", "block_hashes": [1], "medium": "GPU", "group_idx": 2}]
+            ),
+        ]
+    )
+    assert len(simple[2].events) == 1
+    assert list(simple[2].events[0].removed.block_hashes) == [1]
+    assert _optional(simple[2].events[0].removed, "group_idx") == 2
+    assert simple_counts.dropped == {"malformed": 1}
+
+    mixed, mixed_counts = _normalize(
+        [
+            _batch(
+                [
+                    _store([1], [1, 2, 3, 4], group_idx=2),
+                    _store([1], [1, 2, 3, 4], group_idx=2),
+                    _store(
+                        [9],
+                        [5, 6, 7, 8],
+                        group_idx=0,
+                        kv_cache_spec_kind="full_attention",
+                        cache_salt="tenant-a",
+                    ),
+                ]
+            ),
+            _batch(
+                [
+                    _store(
+                        [9],
+                        [1, 2, 3, 4],
+                        parent_block_hash="bad",
+                        group_idx=2,
+                        kv_cache_spec_kind="sliding_window",
+                    )
+                ]
+            ),
+            _batch(
+                [
+                    {
+                        "type": "BlockRemoved",
+                        "block_hashes": [1, 9],
+                        "medium": "GPU",
+                        "group_idx": 2,
+                    },
+                    {"type": "BlockRemoved", "block_hashes": [1], "medium": "GPU", "group_idx": 2},
+                    {"type": "BlockRemoved", "block_hashes": [1], "medium": "GPU", "group_idx": 2},
+                    {"type": "BlockRemoved", "block_hashes": [9], "medium": "GPU", "group_idx": 2},
+                    _store(
+                        [10],
+                        [9, 10, 11, 12],
+                        parent_block_hash=9,
+                        group_idx=0,
+                        kv_cache_spec_kind="full_attention",
+                    ),
+                ]
+            ),
+        ]
+    )
+    assert [e.WhichOneof("data") for e in mixed[2].events] == ["removed", "removed", "stored"]
+    assert list(mixed[2].events[0].removed.block_hashes) == [1]
+    assert list(mixed[2].events[1].removed.block_hashes) == [1]
+    assert _optional(mixed[2].events[2].stored, "cache_salt") == "tenant-a"
+    assert mixed_counts.dropped == {"malformed": 1, "non_main_attention_group": 2}
+
+
+def test_remote_non_main_stores_do_not_suppress_local_removals():
+    valid_remote = _store(
+        [9],
+        [1, 2, 3, 4],
+        group_idx=2,
+        kv_cache_spec_kind="sliding_window",
+        locality="REMOTE",
+    )
+    malformed_remote = _store(
+        [9],
+        [1, 2, 3, 4],
+        parent_block_hash="bad",
+        group_idx=2,
+        kv_cache_spec_kind="sliding_window",
+        locality="REMOTE",
+    )
+    for foreign, expected_drop in (
+        (valid_remote, "non_local_locality"),
+        (malformed_remote, "malformed"),
+    ):
+        batches, counts = _normalize(
+            [
+                _batch([_store([1], [1, 2, 3, 4]), foreign]),
+                _batch(
+                    [
+                        {
+                            "type": "BlockRemoved",
+                            "block_hashes": [1],
+                            "medium": "GPU",
+                            "group_idx": 2,
+                        }
+                    ]
+                ),
+            ]
+        )
+        assert len(batches[0].events) == 1
+        assert len(batches[1].events) == 1
+        assert list(batches[1].events[0].removed.block_hashes) == [1]
+        assert _optional(batches[1].events[0].removed, "group_idx") == 2
+        assert counts.dropped == {expected_drop: 1}
+
+
+def test_ungrouped_partial_eviction_reconciles_kindless_copy_counts():
+    batches, counts = _normalize(
+        [
+            _batch(
+                [
+                    _store([1], [1, 2, 3, 4], group_idx=2),
+                    _store([1], [1, 2, 3, 4], group_idx=2),
+                    {"type": "BlockRemoved", "block_hashes": [1], "medium": "GPU"},
+                ]
+            ),
+            _batch(
+                [
+                    _store(
+                        [1],
+                        [1, 2, 3, 4],
+                        group_idx=0,
+                        kv_cache_spec_kind="full_attention",
+                        cache_salt="tenant-a",
+                    ),
+                    _store(
+                        [1],
+                        [1, 2, 3, 4],
+                        parent_block_hash="bad",
+                        group_idx=2,
+                        kv_cache_spec_kind="sliding_window",
+                    ),
+                ]
+            ),
+            _batch(
+                [
+                    {"type": "BlockRemoved", "block_hashes": [1], "medium": "GPU", "group_idx": 2},
+                    {"type": "BlockRemoved", "block_hashes": [1], "medium": "GPU", "group_idx": 2},
+                    _store(
+                        [2],
+                        [5, 6, 7, 8],
+                        parent_block_hash=1,
+                        group_idx=0,
+                        kv_cache_spec_kind="full_attention",
+                    ),
+                ]
+            ),
+        ]
+    )
+    assert [e.WhichOneof("data") for e in batches[2].events] == ["removed", "stored"]
+    assert list(batches[2].events[0].removed.block_hashes) == [1]
+    assert _optional(batches[2].events[1].stored, "cache_salt") == "tenant-a"
+    assert counts.dropped == {"malformed": 1, "non_main_attention_group": 1}
+
+    cleared, cleared_counts = _normalize(
+        [
+            _batch(
+                [
+                    _store([5], [1, 2, 3, 4], group_idx=2),
+                    _store([5], [1, 2, 3, 4], group_idx=3),
+                    {"type": "BlockRemoved", "block_hashes": [5], "medium": "GPU", "group_idx": 2},
+                    {"type": "BlockRemoved", "block_hashes": [5], "medium": "GPU"},
+                ]
+            ),
+            _batch(
+                [
+                    _store([5], [1, 2, 3, 4], group_idx=0, kv_cache_spec_kind="full_attention"),
+                    _store(
+                        [5],
+                        [1, 2, 3, 4],
+                        parent_block_hash="bad",
+                        group_idx=3,
+                        kv_cache_spec_kind="sliding_window",
+                    ),
+                ]
+            ),
+            _batch(
+                [{"type": "BlockRemoved", "block_hashes": [5], "medium": "GPU", "group_idx": 3}]
+            ),
+        ]
+    )
+    assert list(cleared[2].events) == []
+    assert cleared_counts.dropped == {"malformed": 1, "non_main_attention_group": 1}
+
+
+def test_ungrouped_eviction_preserves_eligible_kindless_groups_against_shared_budget():
+    for suppressed_group in (2, 3):
+        batches, counts = _normalize(
+            [
+                _batch(
+                    [
+                        _store([1], [1, 2, 3, 4], group_idx=2),
+                        _store([1], [1, 2, 3, 4], group_idx=3),
+                        {"type": "BlockRemoved", "block_hashes": [1], "medium": "GPU"},
+                    ]
+                ),
+                _batch(
+                    [
+                        _store(
+                            [9],
+                            [1, 2, 3, 4],
+                            parent_block_hash="bad",
+                            group_idx=suppressed_group,
+                            kv_cache_spec_kind="sliding_window",
+                        )
+                    ]
+                ),
+                _batch(
+                    [
+                        {
+                            "type": "BlockRemoved",
+                            "block_hashes": [1],
+                            "medium": "GPU",
+                            "group_idx": suppressed_group,
+                        }
+                    ]
+                ),
+            ]
+        )
+        assert len(batches[2].events) == 1
+        assert list(batches[2].events[0].removed.block_hashes) == [1]
+        assert counts.dropped == {"malformed": 1}
+
+    shared, shared_counts = _normalize(
+        [
+            _batch(
+                [
+                    _store([1], [1, 2, 3, 4], group_idx=2),
+                    _store([1], [1, 2, 3, 4], group_idx=3),
+                    {"type": "BlockRemoved", "block_hashes": [1], "medium": "GPU"},
+                ]
+            ),
+            _batch(
+                [
+                    _store(
+                        [1],
+                        [1, 2, 3, 4],
+                        group_idx=0,
+                        kv_cache_spec_kind="full_attention",
+                        cache_salt="tenant-a",
+                    ),
+                    _store(
+                        [9],
+                        [1, 2, 3, 4],
+                        parent_block_hash="bad",
+                        group_idx=2,
+                        kv_cache_spec_kind="sliding_window",
+                    ),
+                    _store(
+                        [9],
+                        [1, 2, 3, 4],
+                        parent_block_hash="bad",
+                        group_idx=3,
+                        kv_cache_spec_kind="sliding_window",
+                    ),
+                ]
+            ),
+            _batch(
+                [
+                    {"type": "BlockRemoved", "block_hashes": [1], "medium": "GPU", "group_idx": 2},
+                    {"type": "BlockRemoved", "block_hashes": [1], "medium": "GPU", "group_idx": 3},
+                    _store(
+                        [2],
+                        [5, 6, 7, 8],
+                        parent_block_hash=1,
+                        group_idx=0,
+                        kv_cache_spec_kind="full_attention",
+                    ),
+                ]
+            ),
+        ]
+    )
+    assert [e.WhichOneof("data") for e in shared[2].events] == ["removed", "stored"]
+    assert list(shared[2].events[0].removed.block_hashes) == [1]
+    assert _optional(shared[2].events[1].stored, "cache_salt") == "tenant-a"
+    assert shared_counts.dropped == {"malformed": 2, "non_main_attention_group": 1}
+
+    capped, capped_counts = _normalize(
+        [
+            _batch(
+                [
+                    _store([1], [1, 2, 3, 4], group_idx=2),
+                    _store([1], [1, 2, 3, 4], group_idx=3),
+                    _store(
+                        [1],
+                        [1, 2, 3, 4],
+                        group_idx=0,
+                        kv_cache_spec_kind="full_attention",
+                        cache_salt="tenant-a",
+                    ),
+                ]
+            ),
+            _batch(
+                [
+                    _store(
+                        [9],
+                        [1, 2, 3, 4],
+                        parent_block_hash="bad",
+                        group_idx=2,
+                        kv_cache_spec_kind="sliding_window",
+                    )
+                ]
+            ),
+            _batch(
+                [
+                    {"type": "BlockRemoved", "block_hashes": [1], "medium": "GPU", "group_idx": 2},
+                    {"type": "BlockRemoved", "block_hashes": [1], "medium": "GPU", "group_idx": 2},
+                ]
+            ),
+        ]
+    )
+    assert [e.WhichOneof("data") for e in capped[2].events] == ["removed"]
+    assert capped_counts.dropped == {"malformed": 1, "non_main_attention_group": 1}
+
+
+def test_new_kindless_store_does_not_replenish_older_groups_shared_budget():
+    batches, counts = _normalize(
+        [
+            _batch(
+                [
+                    _store([1], [1, 2, 3, 4], group_idx=2),
+                    _store([1], [1, 2, 3, 4], group_idx=3),
+                    {"type": "BlockRemoved", "block_hashes": [1], "medium": "GPU"},
+                    _store([1], [1, 2, 3, 4], group_idx=4, cache_salt="tenant-a"),
+                ]
+            ),
+            _batch(
+                [
+                    _store(
+                        [9],
+                        [1, 2, 3, 4],
+                        parent_block_hash="bad",
+                        group_idx=2,
+                        kv_cache_spec_kind="sliding_window",
+                    ),
+                    _store(
+                        [9],
+                        [1, 2, 3, 4],
+                        parent_block_hash="bad",
+                        group_idx=3,
+                        kv_cache_spec_kind="sliding_window",
+                    ),
+                ]
+            ),
+            _batch(
+                [
+                    {"type": "BlockRemoved", "block_hashes": [1], "medium": "GPU", "group_idx": 2},
+                    {"type": "BlockRemoved", "block_hashes": [1], "medium": "GPU", "group_idx": 3},
+                    _store([2], [5, 6, 7, 8], parent_block_hash=1, group_idx=4),
+                ]
+            ),
+        ]
+    )
+    assert [e.WhichOneof("data") for e in batches[2].events] == ["removed", "stored"]
+    assert _optional(batches[2].events[1].stored, "cache_salt") == "tenant-a"
+    assert counts.dropped == {"malformed": 2, "non_main_attention_group": 1}
+
+    nested, nested_counts = _normalize(
+        [
+            _batch(
+                [
+                    _store([1], [1, 2, 3, 4], group_idx=2),
+                    _store([1], [1, 2, 3, 4], group_idx=3),
+                    {"type": "BlockRemoved", "block_hashes": [1], "medium": "GPU"},
+                    _store([1], [1, 2, 3, 4], group_idx=4),
+                    _store([1], [1, 2, 3, 4], group_idx=5),
+                    {"type": "BlockRemoved", "block_hashes": [1], "medium": "GPU"},
+                    _store([1], [1, 2, 3, 4], group_idx=6, cache_salt="tenant-b"),
+                ]
+            ),
+            _batch(
+                [
+                    _store(
+                        [9],
+                        [1, 2, 3, 4],
+                        parent_block_hash="bad",
+                        group_idx=g,
+                        kv_cache_spec_kind="sliding_window",
+                    )
+                    for g in (2, 4, 5)
+                ]
+            ),
+            _batch(
+                [
+                    {"type": "BlockRemoved", "block_hashes": [1], "medium": "GPU", "group_idx": 2},
+                    {"type": "BlockRemoved", "block_hashes": [1], "medium": "GPU", "group_idx": 4},
+                    {"type": "BlockRemoved", "block_hashes": [1], "medium": "GPU", "group_idx": 5},
+                    _store([2], [5, 6, 7, 8], parent_block_hash=1, group_idx=6),
+                ]
+            ),
+        ]
+    )
+    assert [e.WhichOneof("data") for e in nested[2].events] == ["removed", "removed", "stored"]
+    assert _optional(nested[2].events[2].stored, "cache_salt") == "tenant-b"
+    assert nested_counts.dropped == {"malformed": 3, "non_main_attention_group": 1}
+
+    newest, newest_counts = _normalize(
+        [
+            _batch(
+                [
+                    _store([1], [1, 2, 3, 4], group_idx=2),
+                    _store([1], [1, 2, 3, 4], group_idx=3),
+                    {"type": "BlockRemoved", "block_hashes": [1], "medium": "GPU"},
+                    _store([1], [1, 2, 3, 4], group_idx=2),
+                ]
+            ),
+            _batch(
+                [
+                    _store(
+                        [9],
+                        [1, 2, 3, 4],
+                        parent_block_hash="bad",
+                        group_idx=g,
+                        kv_cache_spec_kind="sliding_window",
+                    )
+                    for g in (2, 3)
+                ]
+            ),
+            _batch(
+                [
+                    {"type": "BlockRemoved", "block_hashes": [1], "medium": "GPU", "group_idx": 2},
+                    {"type": "BlockRemoved", "block_hashes": [1], "medium": "GPU", "group_idx": 3},
+                ]
+            ),
+        ]
+    )
+    assert [e.WhichOneof("data") for e in newest[2].events] == ["removed", "removed"]
+    assert newest_counts.dropped == {"malformed": 2}
+
+
+def test_explicit_main_removal_prefers_explicit_copy_over_ambiguous_fallback():
+    batches, counts = _normalize(
+        [
+            _batch(
+                [
+                    _store([1], [1, 2, 3, 4], group_idx=2),
+                    _store([1], [1, 2, 3, 4], group_idx=0),
+                    {"type": "BlockRemoved", "block_hashes": [1], "medium": "GPU"},
+                ]
+            ),
+            _batch(
+                [
+                    _store([1], [1, 2, 3, 4], group_idx=0, kv_cache_spec_kind="full_attention"),
+                    _store(
+                        [9],
+                        [1, 2, 3, 4],
+                        parent_block_hash="bad",
+                        group_idx=2,
+                        kv_cache_spec_kind="sliding_window",
+                    ),
+                ]
+            ),
+            _batch(
+                [
+                    {"type": "BlockRemoved", "block_hashes": [1], "medium": "GPU", "group_idx": 0},
+                    {"type": "BlockRemoved", "block_hashes": [1], "medium": "GPU", "group_idx": 2},
+                    {"type": "BlockRemoved", "block_hashes": [1], "medium": "GPU", "group_idx": 2},
+                ]
+            ),
+        ]
+    )
+    assert [e.WhichOneof("data") for e in batches[2].events] == ["removed", "removed"]
+    assert _optional(batches[2].events[0].removed, "group_idx") == 0
+    assert _optional(batches[2].events[1].removed, "group_idx") == 2
+    assert counts.dropped == {"malformed": 1, "non_main_attention_group": 1}
+
+
+def test_window_store_then_main_group_preserves_explicit_copy_on_group_eviction():
+    batches, counts = _normalize(
+        [
+            _batch([_store([1], [1, 2, 3, 4], group_idx=2)]),
+            _batch([_store([2], [5, 6, 7, 8], group_idx=2, kv_cache_spec_kind="sliding_window")]),
+            _batch(
+                [
+                    _store(
+                        [1],
+                        [1, 2, 3, 4],
+                        group_idx=0,
+                        kv_cache_spec_kind="full_attention",
+                        cache_salt="tenant-a",
+                    )
+                ]
+            ),
+            _batch(
+                [
+                    {"type": "BlockRemoved", "block_hashes": [1], "medium": "GPU", "group_idx": 2},
+                    {"type": "BlockRemoved", "block_hashes": [1], "medium": "GPU", "group_idx": 2},
+                    _store(
+                        [3],
+                        [9, 10, 11, 12],
+                        parent_block_hash=1,
+                        group_idx=0,
+                        kv_cache_spec_kind="full_attention",
+                    ),
+                ]
+            ),
+        ]
+    )
+    assert [e.WhichOneof("data") for e in batches[3].events] == ["removed", "stored"]
+    assert _optional(batches[3].events[0].removed, "group_idx") == 2
+    assert _optional(batches[3].events[1].stored, "cache_salt") == "tenant-a"
+    assert counts.dropped == {"non_main_attention_group": 2}
+
+
+def test_unresolved_kindless_group_tracking_is_bounded_by_cap():
+    setup = [_store([1], [1, 2, 3, 4], group_idx=100)]
+    for group in range(101, 151):
+        setup.append(_store([1], [1, 2, 3, 4], group_idx=group))
+        setup.append({"type": "BlockRemoved", "block_hashes": [1], "medium": "GPU"})
+    norm = kv_relay.Normalizer()
+    norm.normalize_batch(kv_relay.decode_batch(_batch(setup)), 0)
+    eras = norm.ranks[0].kindless_copies[(common_pb2.KV_CACHE_TIER_DEVICE, 1)]
+    assert sum(len(era[2]) for era in eras) == kv_relay.KINDLESS_GROUPS_CAP
+    norm.normalize_batch(
+        kv_relay.decode_batch(
+            _batch(
+                [
+                    _store(
+                        [9],
+                        [1, 2, 3, 4],
+                        parent_block_hash="bad",
+                        group_idx=100,
+                        kv_cache_spec_kind="sliding_window",
+                    ),
+                    _store(
+                        [9],
+                        [1, 2, 3, 4],
+                        parent_block_hash="bad",
+                        group_idx=150,
+                        kv_cache_spec_kind="sliding_window",
+                    ),
+                ]
+            )
+        ),
+        1,
+    )
+    removed_batch = norm.normalize_batch(
+        kv_relay.decode_batch(
+            _batch(
+                [
+                    {
+                        "type": "BlockRemoved",
+                        "block_hashes": [1],
+                        "medium": "GPU",
+                        "group_idx": 100,
+                    },
+                    {
+                        "type": "BlockRemoved",
+                        "block_hashes": [1],
+                        "medium": "GPU",
+                        "group_idx": 150,
+                    },
+                ]
+            )
+        ),
+        2,
+    )
+    assert [e.WhichOneof("data") for e in removed_batch.events] == ["removed"]
+    assert _optional(removed_batch.events[0].removed, "group_idx") == 150
+    assert norm.counts.dropped == {"malformed": 2, "non_main_attention_group": 1}
+
+
+def test_nameless_non_main_store_excluded_from_tier_accounting():
+    batches, counts = _normalize(
+        [
+            _batch(
+                [
+                    _store([1], [1, 2, 3, 4], group_idx=2),
+                    _store([1], [1, 2, 3, 4], kv_cache_spec_kind="sliding_window"),
+                ]
+            ),
+            _batch([{"type": "BlockRemoved", "block_hashes": [1], "medium": "GPU"}]),
+            _batch(
+                [
+                    _store([1], [1, 2, 3, 4], group_idx=0, kv_cache_spec_kind="full_attention"),
+                    _store(
+                        [1],
+                        [1, 2, 3, 4],
+                        parent_block_hash="bad",
+                        group_idx=2,
+                        kv_cache_spec_kind="sliding_window",
+                    ),
+                ]
+            ),
+            _batch(
+                [{"type": "BlockRemoved", "block_hashes": [1], "medium": "GPU", "group_idx": 2}]
+            ),
+        ]
+    )
+    assert len(batches[3].events) == 0
+    assert counts.duplicate_stores == 0
+    assert counts.dropped == {"malformed": 1, "non_main_attention_group": 1}
+
+
+def test_nameless_non_main_parent_preserves_bounded_cache_salt_without_copies():
+    batches, counts = _normalize(
+        [
+            _batch(
+                [
+                    _store(
+                        [1],
+                        [1, 2, 3, 4],
+                        kv_cache_spec_kind="sliding_window",
+                        extra_keys=[["tenant-a"]],
+                    )
+                ]
+            ),
+            _batch([_store([2], [5, 6, 7, 8], parent_block_hash=1)]),
+            _batch([{"type": "BlockRemoved", "block_hashes": [1], "medium": "GPU"}]),
+            _batch([_store([3], [9, 10, 11, 12], parent_block_hash=1)]),
+            _batch([_store([10], [1, 2, 3, 4], extra_keys=[["tenant-real"]])]),
+            _batch(
+                [
+                    _store(
+                        [10],
+                        [1, 2, 3, 4],
+                        kv_cache_spec_kind="sliding_window",
+                        extra_keys=[["tenant-bogus"]],
+                    )
+                ]
+            ),
+            _batch([_store([11], [5, 6, 7, 8], parent_block_hash=10)]),
+        ]
+    )
+    assert batches[1].events[0].stored.cache_salt == "tenant-a"
+    assert not batches[3].events[0].stored.HasField("cache_salt")
+    assert batches[6].events[0].stored.cache_salt == "tenant-real"
+    assert counts.duplicate_stores == 0
+
+    cap_events = [
+        _store(
+            [1000 + i],
+            [1, 2, 3, 4],
+            kv_cache_spec_kind="sliding_window",
+            extra_keys=[[f"tenant-{i}"]],
+        )
+        for i in range(300)
+    ]
+    cap_batches, _ = _normalize(
+        [
+            _batch(cap_events),
+            _batch(
+                [
+                    _store([5000], [5, 6, 7, 8], parent_block_hash=1000),
+                    _store([5001], [5, 6, 7, 8], parent_block_hash=1299),
+                ]
+            ),
+        ]
+    )
+    assert not cap_batches[1].events[0].stored.HasField("cache_salt")
+    assert cap_batches[1].events[1].stored.cache_salt == "tenant-299"
+
+
+def test_nameless_non_main_store_runs_hash_check_without_overwriting_resident_digest():
+    chain = kv_relay.sglang_chain([1, 2, 3, 4, 5, 6, 7, 8], 4, None)
+    root, child = chain[0][1], chain[1][1]
+    normalizer = kv_relay.Normalizer(hash_check="sglang")
+    batch = normalizer.normalize_batch(
+        kv_relay.decode_batch(
+            _batch(
+                [
+                    _store([root], [1, 2, 3, 4]),
+                    _store(
+                        [child + 1],
+                        [5, 6, 7, 8],
+                        parent_block_hash=root,
+                        kv_cache_spec_kind="sliding_window",
+                    ),
+                    _store(
+                        [root],
+                        [9, 9, 9, 9],
+                        kv_cache_spec_kind="sliding_window",
+                    ),
+                    _store([child], [5, 6, 7, 8], parent_block_hash=root),
+                ]
+            )
+        ),
+        1,
+    )
+    assert len(batch.events) == 4
+    counts = normalizer.counts
+    assert (counts.hash_checked, counts.hash_mismatch, counts.hash_unverifiable) == (4, 2, 0)
+    tier_blocks = normalizer.ranks[0].tiers[kv_relay.common_pb2.KV_CACHE_TIER_DEVICE]
+    assert tier_blocks[root][2] == 1
+    assert (child + 1) not in tier_blocks
+
+
+def test_nameless_non_main_hash_verification_preserves_namespaces_across_cap():
+    tokens_a = list(range(258 * 4))
+    chain_a = kv_relay.sglang_chain(tokens_a, 4, kv_relay.sglang_salt_seed("tenant-a"))
+    hashes_a = [h for _, h in chain_a]
+
+    tokens_b = list(range(10_000, 10_000 + 258 * 4))
+    chain_b = kv_relay.sglang_chain(tokens_b, 4, kv_relay.sglang_salt_seed("tenant-b"))
+    hashes_b = [h for _, h in chain_b]
+
+    normalizer = kv_relay.Normalizer(hash_check="sglang")
+    b0 = normalizer.normalize_batch(
+        kv_relay.decode_batch(
+            _batch(
+                [
+                    _store(
+                        hashes_a[:257],
+                        tokens_a[: 257 * 4],
+                        kv_cache_spec_kind="sliding_window",
+                        cache_salt="tenant-a",
+                    )
+                ]
+            )
+        ),
+        1,
+    )
+    b1 = normalizer.normalize_batch(
+        kv_relay.decode_batch(
+            _batch([_store([hashes_a[257]], tokens_a[257 * 4 :], parent_block_hash=hashes_a[256])])
+        ),
+        2,
+    )
+    b2 = normalizer.normalize_batch(
+        kv_relay.decode_batch(
+            _batch(
+                [
+                    _store(
+                        [hashes_b[0]],
+                        tokens_b[:4],
+                        kv_cache_spec_kind="sliding_window",
+                        cache_salt="tenant-b",
+                    )
+                ]
+            )
+        ),
+        3,
+    )
+    b3 = normalizer.normalize_batch(
+        kv_relay.decode_batch(
+            _batch(
+                [
+                    _store(
+                        hashes_b[1:257],
+                        tokens_b[4 : 257 * 4],
+                        parent_block_hash=hashes_b[0],
+                        kv_cache_spec_kind="sliding_window",
+                    )
+                ]
+            )
+        ),
+        4,
+    )
+    b4 = normalizer.normalize_batch(
+        kv_relay.decode_batch(
+            _batch([_store([hashes_b[257]], tokens_b[257 * 4 :], parent_block_hash=hashes_b[256])])
+        ),
+        5,
+    )
+
+    assert len(b0.events) == 1
+    assert b1.events[0].stored.cache_salt == "tenant-a"
+    assert len(b2.events) == 1
+    assert b3.events[0].stored.cache_salt == "tenant-b"
+    assert b4.events[0].stored.cache_salt == "tenant-b"
+    counts = normalizer.counts
+    assert (counts.hash_checked, counts.hash_mismatch, counts.hash_unverifiable) == (258 * 2, 0, 0)
+
+
+def test_repeated_nameless_store_preserves_namespace_when_parent_gone():
+    nameless_b = _store(
+        [2],
+        [5, 6, 7, 8],
+        parent_block_hash=1,
+        kv_cache_spec_kind="sliding_window",
+    )
+    nameless_lora_b = _store(
+        [11],
+        [5, 6, 7, 8],
+        parent_block_hash=10,
+        kv_cache_spec_kind="sliding_window",
+        lora_name="lora-1",
+    )
+    batches, _ = _normalize(
+        [
+            _batch([_store([1], [1, 2, 3, 4], extra_keys=[["tenant-a"]])]),
+            _batch([nameless_b]),
+            _batch([{"type": "BlockRemoved", "block_hashes": [1], "medium": "GPU"}]),
+            _batch([nameless_b]),
+            _batch([_store([3], [9, 10, 11, 12], parent_block_hash=2)]),
+            _batch([_store([10], [1, 2, 3, 4], lora_name="lora-1", cache_salt="tenant-b")]),
+            _batch([nameless_lora_b]),
+            _batch([{"type": "BlockRemoved", "block_hashes": [10], "medium": "GPU"}]),
+            _batch([nameless_lora_b]),
+            _batch([_store([12], [9, 10, 11, 12], parent_block_hash=11)]),
+        ]
+    )
+
+    assert batches[4].events[0].stored.cache_salt == "tenant-a"
+    child_lora = batches[9].events[0].stored
+    assert child_lora.lora_name == "lora-1"
+    assert child_lora.cache_salt == "tenant-b"
+
+
+def test_rejected_main_store_does_not_flip_non_main_group_back_to_main():
+    main_g0 = _store([1], [1, 2, 3, 4], group_idx=0, kv_cache_spec_kind="full_attention")
+    window_g2 = _store([9], [5, 6, 7, 8], group_idx=2, kv_cache_spec_kind="sliding_window")
+    bad_self_ref_main_g2 = _store(
+        [6],
+        [1, 2, 3, 4],
+        parent_block_hash=6,
+        group_idx=2,
+        kv_cache_spec_kind="full_attention",
+    )
+    bad_placeholder_main_g2 = _store([], [], group_idx=2, kv_cache_spec_kind="full_attention")
+    bad_unaligned_main_g2 = _store([7], [1, 2, 3], group_idx=2, kv_cache_spec_kind="full_attention")
+    kindless_g2_store = _store([1], [1, 2, 3, 4], group_idx=2)
+    kindless_g2_remove = {
+        "type": "BlockRemoved",
+        "block_hashes": [1],
+        "medium": "GPU",
+        "group_idx": 2,
+    }
+    valid_main_g2 = _store([8], [1, 2, 3, 4], group_idx=2, kv_cache_spec_kind="full_attention")
+    kindless_g2_after_valid = _store([10], [5, 6, 7, 8], group_idx=2)
+
+    batches, counts = _normalize(
+        [
+            _batch([main_g0, window_g2]),
+            _batch([bad_self_ref_main_g2, bad_placeholder_main_g2, bad_unaligned_main_g2]),
+            _batch([kindless_g2_store, kindless_g2_remove]),
+            _batch([valid_main_g2, kindless_g2_after_valid]),
+        ]
+    )
+
+    assert len(batches[0].events) == 1
+    assert batches[1].events == []
+    assert batches[2].events == []
+    assert len(batches[3].events) == 2
+    assert batches[3].events[0].stored.blocks[0].block_hash == 8
+    assert batches[3].events[1].stored.blocks[0].block_hash == 10
+    assert counts.dropped["non_main_attention_group"] == 3
+    assert counts.dropped["self_referencing_hashes"] == 1
+    assert counts.dropped["placeholder"] == 1
+    assert counts.dropped["unaligned_blocks"] == 1
+
+
+def test_nameless_duplicate_merge_discards_contradicted_inferred_salt():
+    inferred_first = _store(
+        [2],
+        [5, 6, 7, 8],
+        parent_block_hash=1,
+        lora_id=7,
+        extra_keys=[["adapter"]],
+        kv_cache_spec_kind="sliding_window",
+    )
+    inferred_replay = _store(
+        [2],
+        [5, 6, 7, 8],
+        parent_block_hash=1,
+        lora_id=7,
+        lora_name="adapter",
+        extra_keys=[["adapter"]],
+        kv_cache_spec_kind="sliding_window",
+    )
+    explicit_first = _store(
+        [12],
+        [5, 6, 7, 8],
+        parent_block_hash=11,
+        cache_salt="adapter",
+        kv_cache_spec_kind="sliding_window",
+    )
+    explicit_replay = _store(
+        [12],
+        [5, 6, 7, 8],
+        parent_block_hash=11,
+        lora_name="adapter",
+        kv_cache_spec_kind="sliding_window",
+    )
+    other_salt_first = _store(
+        [22],
+        [5, 6, 7, 8],
+        parent_block_hash=21,
+        extra_keys=[["tenant-a"]],
+        kv_cache_spec_kind="sliding_window",
+    )
+    other_salt_replay = _store(
+        [22],
+        [5, 6, 7, 8],
+        parent_block_hash=21,
+        lora_name="adapter",
+        kv_cache_spec_kind="sliding_window",
+    )
+    reverse_lora_first = _store(
+        [32],
+        [5, 6, 7, 8],
+        parent_block_hash=31,
+        lora_name="adapter",
+        kv_cache_spec_kind="sliding_window",
+    )
+    reverse_inferred_replay = _store(
+        [32],
+        [5, 6, 7, 8],
+        parent_block_hash=31,
+        lora_id=7,
+        extra_keys=[["adapter"]],
+        kv_cache_spec_kind="sliding_window",
+    )
+
+    batches, _ = _normalize(
+        [
+            _batch([inferred_first]),
+            _batch([inferred_replay]),
+            _batch([_store([3], [9, 10, 11, 12], parent_block_hash=2)]),
+            _batch([explicit_first]),
+            _batch([explicit_replay]),
+            _batch([_store([13], [9, 10, 11, 12], parent_block_hash=12)]),
+            _batch([other_salt_first]),
+            _batch([other_salt_replay]),
+            _batch([_store([23], [9, 10, 11, 12], parent_block_hash=22)]),
+            _batch([reverse_lora_first]),
+            _batch([reverse_inferred_replay]),
+            _batch([_store([33], [9, 10, 11, 12], parent_block_hash=32)]),
+        ]
+    )
+
+    child_inferred = batches[2].events[0].stored
+    assert child_inferred.lora_name == "adapter"
+    assert child_inferred.cache_salt == ""
+
+    child_explicit = batches[5].events[0].stored
+    assert child_explicit.lora_name == "adapter"
+    assert child_explicit.cache_salt == "adapter"
+
+    child_other = batches[8].events[0].stored
+    assert child_other.lora_name == "adapter"
+    assert child_other.cache_salt == "tenant-a"
+
+    child_reverse = batches[11].events[0].stored
+    assert child_reverse.lora_name == "adapter"
+    assert child_reverse.cache_salt == ""
+
+
+def test_rejected_non_main_and_main_stores_do_not_suppress_known_main_eviction():
+    main_g2 = _store([1], [1, 2, 3, 4], group_idx=2, kv_cache_spec_kind="full_attention")
+    bad_window_g2 = _store(
+        [6],
+        [1, 2, 3, 4],
+        parent_block_hash=6,
+        group_idx=2,
+        kv_cache_spec_kind="sliding_window",
+    )
+    bad_main_g2 = _store(
+        [7],
+        [1, 2, 3, 4],
+        parent_block_hash=7,
+        group_idx=2,
+        kv_cache_spec_kind="full_attention",
+    )
+    kindless_g2_remove = {
+        "type": "BlockRemoved",
+        "block_hashes": [1],
+        "medium": "GPU",
+        "group_idx": 2,
+    }
+
+    batches, counts = _normalize(
+        [
+            _batch([main_g2]),
+            _batch([bad_window_g2, bad_main_g2]),
+            _batch([kindless_g2_remove]),
+        ]
+    )
+
+    assert len(batches[0].events) == 1
+    assert batches[1].events == []
+    assert len(batches[2].events) == 1
+    assert list(batches[2].events[0].removed.block_hashes) == [1]
+    assert counts.dropped["non_main_attention_group"] == 1
+    assert counts.dropped["self_referencing_hashes"] == 1
+
+
+def test_nameless_duplicate_preserves_explicit_salt_provenance():
+    explicit_nameless = _store(
+        [2],
+        [5, 6, 7, 8],
+        parent_block_hash=1,
+        cache_salt="adapter",
+        extra_keys=[["adapter"]],
+        kv_cache_spec_kind="sliding_window",
+    )
+    inferred_repeat = _store(
+        [2],
+        [5, 6, 7, 8],
+        parent_block_hash=1,
+        extra_keys=[["adapter"]],
+        kv_cache_spec_kind="sliding_window",
+    )
+    explicit_root = _store(
+        [12],
+        [5, 6, 7, 8],
+        cache_salt="adapter",
+        extra_keys=[["adapter"]],
+        kv_cache_spec_kind="sliding_window",
+    )
+    inferred_root_repeat = _store(
+        [12],
+        [5, 6, 7, 8],
+        extra_keys=[["adapter"]],
+        kv_cache_spec_kind="sliding_window",
+    )
+    explicit_main = _store(
+        [22],
+        [5, 6, 7, 8],
+        cache_salt="adapter",
+        extra_keys=[["adapter"]],
+    )
+    inferred_main_repeat = _store(
+        [22],
+        [5, 6, 7, 8],
+        extra_keys=[["adapter"]],
+    )
+
+    batches, _ = _normalize(
+        [
+            _batch([explicit_nameless]),
+            _batch([inferred_repeat]),
+            _batch([_store([3], [9, 10, 11, 12], parent_block_hash=2, lora_name="adapter")]),
+            _batch([explicit_root]),
+            _batch([inferred_root_repeat]),
+            _batch([_store([13], [9, 10, 11, 12], parent_block_hash=12, lora_name="adapter")]),
+            _batch([explicit_main]),
+            _batch([inferred_main_repeat]),
+            _batch([_store([23], [9, 10, 11, 12], parent_block_hash=22, lora_name="adapter")]),
+        ]
+    )
+
+    for idx in (2, 5, 8):
+        child = batches[idx].events[0].stored
+        assert child.lora_name == "adapter"
+        assert child.cache_salt == "adapter"
+
+
+def test_late_lora_name_promotes_next_distinct_extra_key_as_salt():
+    nameless_root = _store(
+        [1],
+        [1, 2, 3, 4],
+        lora_id=7,
+        extra_keys=[["adapter", "tenant-a"]],
+        kv_cache_spec_kind="sliding_window",
+    )
+    multihop_root = _store(
+        [11],
+        [1, 2, 3, 4],
+        lora_id=7,
+        extra_keys=[["adapter", "adapter", "tenant-a"]],
+        kv_cache_spec_kind="sliding_window",
+    )
+    dup_first = _store(
+        [22],
+        [1, 2, 3, 4],
+        parent_block_hash=21,
+        lora_id=7,
+        extra_keys=[["adapter", "tenant-a"]],
+        kv_cache_spec_kind="sliding_window",
+    )
+    dup_late_lora = _store(
+        [22],
+        [1, 2, 3, 4],
+        parent_block_hash=21,
+        lora_name="adapter",
+        kv_cache_spec_kind="sliding_window",
+    )
+    main_root = _store(
+        [31],
+        [1, 2, 3, 4],
+        lora_id=7,
+        extra_keys=[["adapter", "tenant-a"]],
+    )
+
+    batches, _ = _normalize(
+        [
+            _batch([nameless_root]),
+            _batch([_store([2], [5, 6, 7, 8], parent_block_hash=1, lora_name="adapter")]),
+            _batch([multihop_root]),
+            _batch([_store([12], [5, 6, 7, 8], parent_block_hash=11)]),
+            _batch([_store([13], [9, 10, 11, 12], parent_block_hash=12, lora_name="adapter")]),
+            _batch([dup_first]),
+            _batch([dup_late_lora]),
+            _batch([_store([23], [5, 6, 7, 8], parent_block_hash=22)]),
+            _batch([main_root]),
+            _batch([_store([32], [5, 6, 7, 8], parent_block_hash=31, lora_name="adapter")]),
+        ]
+    )
+
+    for idx in (1, 4, 7, 9):
+        child = batches[idx].events[0].stored
+        assert child.lora_name == "adapter"
+        assert child.cache_salt == "tenant-a"
+
+
+def _normalizer_snapshot(normalizer: kv_relay.Normalizer) -> tuple[dict, tuple]:
+    ranks = {
+        rank: (
+            {tier: dict(blocks) for tier, blocks in state.tiers.items()},
+            dict(state.groups),
+            {
+                key: [[era[0], era[1], {g: list(c) for g, c in era[2].items()}] for era in eras]
+                for key, eras in state.kindless_copies.items()
+            },
+            {tier: dict(ns) for tier, ns in state.nameless_namespaces.items()},
+            {tier: dict(digests) for tier, digests in state.nameless_digests.items()},
+        )
+        for rank, state in normalizer.ranks.items()
+    }
+    counts = (
+        normalizer.counts.forwarded_stored,
+        normalizer.counts.forwarded_removed,
+        normalizer.counts.forwarded_cleared,
+        normalizer.counts.duplicate_stores,
+        normalizer.counts.bigram_stores,
+        normalizer.counts.hash_checked,
+        normalizer.counts.hash_mismatch,
+        normalizer.counts.hash_unverifiable,
+        dict(normalizer.counts.dropped),
+    )
+    return ranks, counts
+
+
+def test_out_of_range_dp_rank_decodes_none_and_keeps_stream_alive():
+    normalizer = kv_relay.Normalizer()
+    for bad_rank in (2**31, -(2**31) - 1, True):
+        wire = kv_relay.decode_batch(
+            msgspec.msgpack.encode([1.0, [_store([10], [1, 2, 3, 4])], bad_rank])
+        )
+        proto = normalizer.normalize_batch(wire, 1)
+        assert wire.dp_rank is None
+        assert not proto.HasField("dp_rank")
+        assert len(proto.events) == 1
+
+    for edge_rank in (2**31 - 1, -(2**31)):
+        wire = kv_relay.decode_batch(
+            msgspec.msgpack.encode([1.0, [_store([11], [5, 6, 7, 8])], edge_rank])
+        )
+        proto = normalizer.normalize_batch(wire, 2)
+        assert wire.dp_rank == edge_rank
+        assert proto.dp_rank == edge_rank
+
+    fresh = kv_relay.Normalizer()
+    malformed = kv_relay.parse_event(
+        _store(
+            [12],
+            [1, 2, 3, 4],
+            block_size=2**63,
+            group_idx=2,
+            kv_cache_spec_kind="sliding_window",
+        )
+    )
+    before = _normalizer_snapshot(fresh)
+    with pytest.raises(ValueError):
+        fresh.normalize_batch(kv_relay.WireBatch(1.0, [malformed], 2**31), 1)
+    assert _normalizer_snapshot(fresh) == before
+    ok = fresh.normalize_batch(kv_relay.decode_batch(_batch([_store([13], [1, 2, 3, 4])])), 2, 0)
+    assert [e.stored.blocks[0].block_hash for e in ok.events] == [13]
+
+
+def test_out_of_range_lora_id_marks_vllm_hash_check_unverifiable():
+    normalizer = kv_relay.Normalizer(hash_check="vllm-sha256-cbor")
+    overflow_wire = kv_relay.decode_batch(_batch([_store([10], [1, 2, 3, 4], lora_id=2**63)]))
+    out = normalizer.normalize_batch(overflow_wire, 1, 0)
+    assert not out.events[0].stored.blocks[0].HasField("lora_id")
+
+    underflow_ev = kv_relay.parse_event(_store([11], [5, 6, 7, 8], lora_id=-(2**63) - 1))
+    normalizer.normalize_batch(kv_relay.WireBatch(1.0, [underflow_ev], 0), 2, 0)
+
+    # Child of an overflow-LoRA parent must also stay unverifiable (no cached base digest).
+    normalizer.normalize_batch(
+        kv_relay.decode_batch(_batch([_store([12], [9, 10, 11, 12], parent_block_hash=10)])),
+        3,
+        0,
+    )
+    assert (
+        normalizer.counts.hash_checked,
+        normalizer.counts.hash_mismatch,
+        normalizer.counts.hash_unverifiable,
+    ) == (0, 0, 3)
+    assert overflow_wire.events[0].lora_id is None
+    assert overflow_wire.events[0].lora_id_overflow is True
+    assert underflow_ev.lora_id is None
+    assert underflow_ev.lora_id_overflow is True
+
+    # Bool lora_id is not an integer overflow; exact int64 bounds pass intact.
+    bool_ev = kv_relay.parse_event(_store([13], [1, 2, 3, 4], lora_id=True))
+    assert bool_ev.lora_id is None and bool_ev.lora_id_overflow is False
+    for edge in (2**63 - 1, -(2**63)):
+        edge_wire = kv_relay.decode_batch(_batch([_store([14], [1, 2, 3, 4], lora_id=edge)]))
+        assert edge_wire.events[0].lora_id == edge
+        assert edge_wire.events[0].lora_id_overflow is False
+
+    # A subsequent valid base-model store on the same stream is still verified and forwarded.
+    chain = kv_relay.vllm_chain([1, 2, 3, 4], 4)
+    base_hash = chain[0][1]
+    base_out = normalizer.normalize_batch(
+        kv_relay.decode_batch(_batch([_store([base_hash], [1, 2, 3, 4])])),
+        4,
+        0,
+    )
+    assert [e.stored.blocks[0].block_hash for e in base_out.events] == [base_hash]
+    assert (normalizer.counts.hash_checked, normalizer.counts.hash_mismatch) == (1, 0)
+
+
+def test_rejected_grouped_events_leave_normalizer_state_unchanged():
+    rejected_events = [
+        _store([], [], group_idx=1, kv_cache_spec_kind="full_attention"),
+        _store(
+            [10],
+            [1, 2, 3, 4],
+            block_size=2**31,
+            group_idx=1,
+            kv_cache_spec_kind="full_attention",
+        ),
+        _store([10], [1, 2, 3, 4], block_size=0, group_idx=1, kv_cache_spec_kind="full_attention"),
+        _store([10, 10], list(range(8)), group_idx=1, kv_cache_spec_kind="full_attention"),
+        _store([10], [1, 2, 3, 4], block_size=2**63, group_idx=1),
+        _store([10], [1, 2, 3, 4], group_idx=2**32 - 1),
+        {
+            "type": "BlockRemoved",
+            "block_hashes": [10],
+            "medium": "GPU",
+            "group_idx": 1,
+            "kv_cache_spec_kind": "sliding_window",
+        },
+    ]
+    for raw_event in rejected_events:
+        normalizer = kv_relay.Normalizer()
+        out = normalizer.normalize_batch(kv_relay.decode_batch(_batch([raw_event])), 1, 0)
+        assert list(out.events) == []
+        assert normalizer.ranks == {}
+        ok = normalizer.normalize_batch(
+            kv_relay.decode_batch(_batch([_store([99], [1, 2, 3, 4], group_idx=0)])),
+            2,
+            0,
+        )
+        assert [e.stored.blocks[0].block_hash for e in ok.events] == [99]
+
+    populated = kv_relay.Normalizer()
+    populated.normalize_batch(
+        kv_relay.decode_batch(_batch([_store([50], [1, 2, 3, 4], group_idx=0)])),
+        1,
+        0,
+    )
+    before_ranks, _ = _normalizer_snapshot(populated)
+    for seq, raw_event in enumerate(rejected_events, start=2):
+        out = populated.normalize_batch(kv_relay.decode_batch(_batch([raw_event])), seq, 0)
+        assert list(out.events) == []
+        assert _normalizer_snapshot(populated)[0] == before_ranks
+    after = populated.normalize_batch(
+        kv_relay.decode_batch(_batch([_store([51], [5, 6, 7, 8], group_idx=0)])),
+        len(rejected_events) + 2,
+        0,
+    )
+    assert [e.stored.blocks[0].block_hash for e in after.events] == [51]
+
+
+def test_failed_proto_construction_leaves_stored_state_unchanged():
+    fresh = kv_relay.Normalizer(hash_check="sglang")
+    before_fresh = _normalizer_snapshot(fresh)
+    bad_stores = [
+        kv_relay.WireEvent(
+            "BlockStored",
+            block_hashes=[10],
+            token_ids=[1, 2, 3, 4],
+            block_size=4,
+            lora_id=2**63,
+            group_idx=1,
+            kv_cache_spec_kind="full_attention",
+            bigrams=True,
+            bigram_words=[1, 2, 2, 3, 3, 4, 4, 5],
+        ),
+        kv_relay.WireEvent(
+            "BlockStored",
+            block_hashes=[10],
+            token_ids=[2**32, 2, 3, 4],
+            block_size=4,
+        ),
+        kv_relay.WireEvent(
+            "BlockStored",
+            block_hashes=[10],
+            token_ids=[1, 2, 3, 4],
+            block_size=4,
+            kv_cache_spec_sliding_window=2**32,
+        ),
+        kv_relay.WireEvent(
+            "BlockStored",
+            block_hashes=[10],
+            token_ids=[1, 2, 3, 4],
+            block_size=4,
+            extra_keys=[[("number", 2**63)]],
+        ),
+    ]
+    for bad in bad_stores:
+        with pytest.raises(ValueError):
+            fresh.normalize_batch(kv_relay.WireBatch(1.0, [bad], 0), 1, 0)
+        assert _normalizer_snapshot(fresh) == before_fresh
+
+    # Populated rank: failed grouped full_attention duplicate must not confirm group or mutate state.
+    populated = kv_relay.Normalizer(hash_check="sglang")
+    populated.normalize_batch(
+        kv_relay.decode_batch(_batch([_store([42], [1, 2, 3, 4], group_idx=1)])),
+        1,
+        0,
+    )
+    before_pop = _normalizer_snapshot(populated)
+    bad_dup = kv_relay.WireEvent(
+        "BlockStored",
+        block_hashes=[42],
+        token_ids=[1, 2, 3, 4],
+        block_size=4,
+        lora_id=2**63,
+        group_idx=1,
+        kv_cache_spec_kind="full_attention",
+        bigrams=True,
+        bigram_words=[1, 2, 2, 3, 3, 4, 4, 5],
+    )
+    with pytest.raises(ValueError):
+        populated.normalize_batch(kv_relay.WireBatch(1.0, [bad_dup], 0), 2, 0)
+    assert _normalizer_snapshot(populated) == before_pop
+    with pytest.raises(ValueError):
+        populated.normalize(kv_relay.parse_event(_store([43], [5, 6, 7, 8])), 0, -1)
+    assert _normalizer_snapshot(populated) == before_pop
+    ok = populated.normalize_batch(
+        kv_relay.decode_batch(_batch([_store([43], [5, 6, 7, 8], group_idx=1)])),
+        3,
+        0,
+    )
+    assert [e.stored.blocks[0].block_hash for e in ok.events] == [43]
+
+
+def test_failed_proto_construction_leaves_removed_and_cleared_state_unchanged():
+    # Main removal failing protobuf construction leaves tiers and kindless_copies untouched.
+    normalizer = kv_relay.Normalizer()
+    normalizer.normalize_batch(
+        kv_relay.decode_batch(
+            _batch(
+                [
+                    _store([42], [1, 2, 3, 4], group_idx=2),
+                    _store([42], [1, 2, 3, 4], group_idx=0, kv_cache_spec_kind="full_attention"),
+                ]
+            )
+        ),
+        1,
+        0,
+    )
+    before_main_rem = _normalizer_snapshot(normalizer)
+    bad_rem = kv_relay.WireEvent(
+        "BlockRemoved", block_hashes=[42, 2**63], medium="GPU", group_idx=0
+    )
+    with pytest.raises(ValueError):
+        normalizer.normalize_batch(kv_relay.WireBatch(1.0, [bad_rem], 0), 2, 0)
+    assert _normalizer_snapshot(normalizer) == before_main_rem
+
+    # Learned non-main kindless removal failing protobuf leaves its kindless credit untouched.
+    normalizer.normalize_batch(
+        kv_relay.decode_batch(
+            _batch([_store([99], [1, 2, 3, 4], group_idx=2, kv_cache_spec_kind="sliding_window")])
+        ),
+        3,
+        0,
+    )
+    before_kindless_rem = _normalizer_snapshot(normalizer)
+    kindless_rem = kv_relay.WireEvent(
+        "BlockRemoved", block_hashes=[42, 42], medium="GPU", group_idx=2
+    )
+    with pytest.raises(ValueError):
+        normalizer.normalize(kindless_rem, 0, -1)
+    assert _normalizer_snapshot(normalizer) == before_kindless_rem
+
+    # A bad hash anywhere in the removal is found before any credit is taken.
+    for bad_hashes in ([42.0], [42, 2**63]):
+        bad_kindless = kv_relay.WireEvent(
+            "BlockRemoved", block_hashes=bad_hashes, medium="GPU", group_idx=2
+        )
+        with pytest.raises((TypeError, ValueError)):
+            normalizer.normalize(bad_kindless, 0, 4)
+        assert _normalizer_snapshot(normalizer) == before_kindless_rem
+
+    # AllBlocksCleared failing protobuf construction leaves rank state and counter untouched.
+    with pytest.raises(ValueError):
+        normalizer.normalize(kv_relay.WireEvent("AllBlocksCleared"), 0, -1)
+    assert _normalizer_snapshot(normalizer) == before_kindless_rem
+
+    # Subsequent valid kindless removal (only 1 credit for [42, 42]) and clear still forward cleanly.
+    rem_out = normalizer.normalize_batch(
+        kv_relay.decode_batch(
+            _batch(
+                [
+                    {
+                        "type": "BlockRemoved",
+                        "block_hashes": [42, 42],
+                        "medium": "GPU",
+                        "group_idx": 2,
+                    }
+                ]
+            )
+        ),
+        4,
+        0,
+    )
+    assert list(rem_out.events[0].removed.block_hashes) == [42]
+    clr_out = normalizer.normalize_batch(
+        kv_relay.decode_batch(_batch([{"type": "AllBlocksCleared"}])),
+        5,
+        0,
+    )
+    assert clr_out.events[0].WhichOneof("data") == "cleared"
+    assert normalizer.ranks == {}
+
+
+def test_failed_proto_construction_keeps_nothing_of_the_malformed_pre_pass():
+    bad_store = kv_relay.WireEvent(
+        "BlockStored",
+        block_hashes=[10],
+        token_ids=[1, 2, 3, 4],
+        block_size=4,
+        lora_id=2**63,
+        group_idx=2,
+        kv_cache_spec_kind="full_attention",
+    )
+    malformed = kv_relay.parse_event(
+        _store(["unreadable"], [1, 2, 3, 4], group_idx=2, kv_cache_spec_kind="sliding_window")
+    )
+    clear = kv_relay.WireEvent("AllBlocksCleared")
+    for events in ([bad_store, malformed], [bad_store, clear, malformed]):
+        normalizer = kv_relay.Normalizer()
+        with pytest.raises(ValueError):
+            normalizer.normalize_batch(kv_relay.WireBatch(1.0, events, 0), 1, 0)
+        assert normalizer.ranks == {}
+        ok = normalizer.normalize_batch(
+            kv_relay.decode_batch(_batch([_store([11], [1, 2, 3, 4], group_idx=2)])), 2, 0
+        )
+        assert [e.stored.blocks[0].block_hash for e in ok.events] == [11]
+
+
+def test_malformed_pre_pass_reaches_the_stores_before_a_clear():
+    normalizer = kv_relay.Normalizer()
+    kindless = [_store([h], [1, 2, 3, 4], group_idx=2) for h in (10, 11, 12)]
+    malformed = _store(
+        ["unreadable"], [1, 2, 3, 4], group_idx=2, kv_cache_spec_kind="sliding_window"
+    )
+    out = normalizer.normalize_batch(
+        kv_relay.decode_batch(
+            _batch([kindless[0], {"type": "AllBlocksCleared"}, kindless[1], malformed, kindless[2]])
+        ),
+        1,
+        0,
+    )
+    forwarded = {e.event_id: e.WhichOneof("data") for e in out.events}
+    # Event 3, between the clear and the malformed store, is left open: kv_wire.rs drops it.
+    forwarded.pop(3, None)
+    assert forwarded == {2: "cleared"}
+
+
+def test_kindless_removal_does_not_copy_the_ownership_records():
+    hashes = list(range(1, 4097))
+    tokens = [1, 2, 3, 4] * len(hashes)
+    normalizer = kv_relay.Normalizer()
+    stores = [
+        _store(hashes, tokens, group_idx=1),
+        _store(hashes, tokens, group_idx=0, kv_cache_spec_kind="full_attention"),
+        _store([9999], [1, 2, 3, 4], group_idx=1, kv_cache_spec_kind="sliding_window"),
+    ]
+    normalizer.normalize_batch(kv_relay.decode_batch(_batch(stores)), 1, 0)
+    removal = kv_relay.WireEvent("BlockRemoved", block_hashes=hashes, medium="GPU", group_idx=1)
+    was_tracing = tracemalloc.is_tracing()
+    if not was_tracing:
+        tracemalloc.start()
+    try:
+        baseline = tracemalloc.get_traced_memory()[0]
+        tracemalloc.reset_peak()
+        out = normalizer.normalize(removal, 0, 4)
+        peak = tracemalloc.get_traced_memory()[1] - baseline
+    finally:
+        if not was_tracing:
+            tracemalloc.stop()
+    assert list(out.removed.block_hashes) == hashes
+    assert peak < 100 * len(hashes), f"{peak / len(hashes):.0f} bytes a hash"
+
+
 # ---------------------------------------------------------------------------
 # Streaming: ranks, cursors, replay
 # ---------------------------------------------------------------------------
@@ -834,6 +2672,8 @@ async def bridge(request):
             context,
             topic=config.topic,
             zmq_context=ctx,
+            load_records_before_first_batch=request.load_records_before_first_batch,
+            requested_incarnation=getattr(request, "publisher_incarnation", 0),
             **options,
         ):
             yield batch
@@ -862,8 +2702,14 @@ async def bridge(request):
         response_deserializer=common_pb2.KvEventBatch.FromString,
     )
 
-    def subscribe(cursor=0):
-        return rpc(common_pb2.SubscribeKvEventsRequest(start_sequence_number=cursor))
+    def subscribe(cursor=0, *, load_records_before_first_batch=False, publisher_incarnation=0):
+        return rpc(
+            common_pb2.SubscribeKvEventsRequest(
+                start_sequence_number=cursor,
+                load_records_before_first_batch=load_records_before_first_batch,
+                publisher_incarnation=publisher_incarnation,
+            )
+        )
 
     async def subscribed():
         # XPUB acknowledges each actual subscription; no timing sleeps needed.
@@ -967,6 +2813,33 @@ async def test_a_gap_is_filled_from_that_ranks_replay_before_later_batches(bridg
     assert hashes[3] == (0, 1)
     await bridge.publish(1, 4)
     assert (await read(call)).events[0].stored.blocks[0].block_hash == 5
+    call.cancel()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bridge", [{"publisher_incarnation": 77}], indirect=True)
+async def test_the_batches_of_a_gap_replay_are_marked_replayed_and_live_ones_are_not(bridge):
+    call = bridge.subscribe()
+    await bridge.subscribed()
+    await bridge.publish(1, 0)
+    assert (await read(call)).replayed is False
+    await bridge.publish(1, 3)  # 1 and 2 skipped
+    identity, start = await bridge.replay_request(1)
+    assert start == 1
+    await bridge.publish(0, 0)
+    for seq in (1, 2, 3):  # the replay overlaps the live batch 3
+        await bridge.replay_send(1, identity, seq)
+    await bridge.replay_send(1, identity, -1)
+    marks = []
+    for _ in range(4):
+        batch = await read(call)
+        assert batch.publisher_incarnation == 77  # a marked batch keeps the relay's stamp
+        marks.append((batch.dp_rank, batch.sequence_number, batch.replayed))
+    # Rank 1's replay is marked; rank 0's live batch, forwarded after it, is not.
+    assert marks == [(1, 1, True), (1, 2, True), (1, 3, True), (0, 0, False)]
+    await bridge.publish(1, 4)
+    batch = await read(call)
+    assert (batch.sequence_number, batch.replayed) == (4, False)
     call.cancel()
 
 
@@ -1316,10 +3189,15 @@ async def test_every_relayed_batch_carries_the_servicers_load_record(bridge):
     assert [batch.load.sample for batch in seen] == [1, 2]
     assert all(not batch.load.load_only for batch in seen)
     assert all(batch.load.running_requests == 1 for batch in seen)
-    # The telemetry rides the first record only; the core rides every batch.
-    assert seen[0].load.cache_hit_rate == 0.5 and seen[0].load.max_total_num_tokens == 400
-    assert not seen[1].load.HasField("cache_hit_rate")
-    assert seen[1].load.token_usage == 0.25
+    # Each rank's first record carries its telemetry; a rank's follow-up batch
+    # within the heartbeat interval carries the core only.
+    for batch in seen:
+        assert batch.load.cache_hit_rate == 0.5 and batch.load.max_total_num_tokens == 400
+    await bridge.publish(0, 1)
+    follow_up = await read(call)
+    assert (follow_up.dp_rank, follow_up.sequence_number, follow_up.load.sample) == (0, 1, 3)
+    assert not follow_up.load.HasField("cache_hit_rate")
+    assert follow_up.load.token_usage == 0.25
     call.cancel()
 
 
@@ -1369,4 +3247,169 @@ async def test_without_a_load_source_the_stream_carries_cache_events_only(bridge
     assert not batch.HasField("load")
     with pytest.raises(asyncio.TimeoutError):
         await asyncio.wait_for(call.read(), 0.5)  # no heartbeat either
+    call.cancel()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bridge", [_WITH_LOADS], indirect=True)
+async def test_idle_reconnect_emits_pre_first_batch_load_records_when_requested(bridge):
+    _LOADS.record.running_requests = 2
+    call = bridge.subscribe(load_records_before_first_batch=True)
+    await bridge.subscribed()
+    seen = [await read(call) for _ in range(2)]
+    assert sorted((b.dp_rank, b.sequence_number, list(b.events)) for b in seen) == [
+        (0, 0, []),
+        (1, 0, []),
+    ]
+    assert all(b.load.load_only and b.load.running_requests == 2 for b in seen)
+    assert [b.load.sample for b in seen] == [1, 2]
+    # A subsequent real batch still carries the record and advances the rank's sequence.
+    await bridge.publish(0, 7)
+    real = await read(call)
+    assert (real.dp_rank, real.sequence_number, real.load.load_only) == (0, 7, False)
+    call.cancel()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bridge", [_WITH_LOADS], indirect=True)
+async def test_idle_stream_without_records_before_first_batch_waits_for_first_event(bridge):
+    _LOADS.record.running_requests = 1
+    call = bridge.subscribe(load_records_before_first_batch=False)
+    await bridge.subscribed()
+    with pytest.raises(asyncio.TimeoutError):
+        await asyncio.wait_for(call.read(), 0.35)
+    call.cancel()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bridge", [_WITH_LOADS], indirect=True)
+async def test_a_quiet_rank_keeps_its_own_heartbeat_while_another_publishes(bridge):
+    _LOADS.record.running_requests = 1
+    call = bridge.subscribe()
+    await bridge.subscribed()
+    await bridge.publish(0, 0)
+    await bridge.publish(1, 0)
+    initial = [await read(call) for _ in range(2)]
+    assert sorted((b.dp_rank, b.sequence_number) for b in initial) == [(0, 0), (1, 0)]
+
+    stop = asyncio.Event()
+
+    async def flood_rank_zero():
+        seq = 1
+        while not stop.is_set():
+            await bridge.publish(0, seq)
+            seq += 1
+            await asyncio.sleep(0.005)
+
+    publisher = asyncio.create_task(flood_rank_zero())
+    quiet_beats = []
+    rank_zero_batches = 0
+    try:
+        deadline = asyncio.get_running_loop().time() + 1.5
+        while len(quiet_beats) < 2:
+            remaining = deadline - asyncio.get_running_loop().time()
+            assert remaining > 0, (
+                f"timed out waiting for quiet rank 1 heartbeats after {rank_zero_batches} rank-0 batches"
+            )
+            batch = await asyncio.wait_for(call.read(), remaining)
+            if batch.dp_rank == 1:
+                assert batch.load.load_only
+                assert batch.sequence_number == 0
+                assert list(batch.events) == []
+                quiet_beats.append(batch.load.sample)
+            else:
+                rank_zero_batches += 1
+        assert not publisher.done()
+    finally:
+        stop.set()
+        await publisher
+        call.cancel()
+
+    assert len(quiet_beats) >= 2
+    assert rank_zero_batches >= 20
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bridge", [{"publisher_incarnation": 77}], indirect=True)
+async def test_relay_stamps_publisher_incarnation_and_rejects_mismatch(bridge):
+    call = bridge.subscribe()
+    await bridge.subscribed()
+    await bridge.publish(0, 0)
+    batch = await read(call)
+    inc = batch.publisher_incarnation
+    assert inc == 77
+    call.cancel()
+
+    # Matching explicit incarnation with cursor 0 is accepted.
+    same = bridge.subscribe(cursor=0, publisher_incarnation=inc)
+    await bridge.subscribed()
+    await bridge.publish(0, 1)
+    second = await read(same)
+    assert second.publisher_incarnation == inc
+    same.cancel()
+
+    # Stale non-zero incarnation is rejected with OUT_OF_RANGE.
+    stale = bridge.subscribe(cursor=0, publisher_incarnation=inc ^ 1 or 2)
+    with pytest.raises(grpc.aio.AioRpcError) as exc_info:
+        await stale.read()
+    assert exc_info.value.code() == grpc.StatusCode.OUT_OF_RANGE
+
+
+@pytest.mark.asyncio
+async def test_relay_rejects_tagged_resume_after_in_process_restart(bridge):
+    call = bridge.subscribe()
+    await bridge.subscribed()
+    await bridge.publish(0, 0)
+    first = await read(call)
+    old_inc = first.publisher_incarnation
+    assert old_inc != 0
+    await bridge.publish(0, 1)
+    await read(call)
+    # In-process upstream publisher restart regresses the sequence and aborts the stream.
+    await bridge.publish(0, 0)
+    assert await read_error(call) == grpc.StatusCode.DATA_LOSS
+
+    # Reconnecting with (0, old_inc) must be rejected with OUT_OF_RANGE so the subscriber clears.
+    stale = bridge.subscribe(cursor=0, publisher_incarnation=old_inc)
+    assert await read_error(stale) == grpc.StatusCode.OUT_OF_RANGE
+
+    # Resubscribing from (0, 0) succeeds under a fresh incarnation.
+    fresh = bridge.subscribe(cursor=0, publisher_incarnation=0)
+    await bridge.subscribed()
+    await bridge.publish(0, 1)
+    second = await read(fresh)
+    assert second.publisher_incarnation != 0
+    assert second.publisher_incarnation != old_inc
+    fresh.cancel()
+
+    # Even without observing a mid-stream regression (disconnected at seq 0), a stateless
+    # per-RPC relay cannot prove publisher continuity and rejects (0, last_inc).
+    again = bridge.subscribe(cursor=0, publisher_incarnation=second.publisher_incarnation)
+    assert await read_error(again) == grpc.StatusCode.OUT_OF_RANGE
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bridge", [_WITH_LOADS], indirect=True)
+async def test_relay_stamps_publisher_incarnation_on_load_only_heartbeats(bridge):
+    _LOADS.record.running_requests = 2
+    call = bridge.subscribe(load_records_before_first_batch=True)
+    await bridge.subscribed()
+    beats = [await read(call) for _ in range(2)]
+    assert all(b.load.load_only for b in beats)
+    incarnation = beats[0].publisher_incarnation
+    assert incarnation != 0
+    assert all(b.publisher_incarnation == incarnation for b in beats)
+    await bridge.publish(0, 1)
+    deadline = asyncio.get_running_loop().time() + 3.0
+    real = None
+    while real is None:
+        remaining = deadline - asyncio.get_running_loop().time()
+        assert remaining > 0, "timed out waiting for rank-0 sequence-1 data batch"
+        batch = await asyncio.wait_for(call.read(), remaining)
+        if batch.load.load_only:
+            assert batch.publisher_incarnation == incarnation
+            continue
+        assert (batch.dp_rank, batch.sequence_number) == (0, 1)
+        real = batch
+    assert real.publisher_incarnation == incarnation
     call.cancel()

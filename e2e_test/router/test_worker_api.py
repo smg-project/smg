@@ -28,6 +28,7 @@ from infra import (
     stop_workers,
     worker_startup_timeout,
 )
+from infra.cloud_workers import check_provider_key, check_registration
 
 logger = logging.getLogger(__name__)
 
@@ -356,6 +357,13 @@ class TestIGWMixedWorkerClassification:
         if not xai_key:
             pytest.skip("XAI_API_KEY not set")
 
+        providers = (
+            ("OpenAI", "https://api.openai.com", openai_key),
+            ("xAI", "https://api.x.ai", xai_key),
+        )
+        for provider, url, key in providers:
+            check_provider_key(provider, url, key)
+
         engine = os.environ.get("E2E_ENGINE", "sglang")
 
         # Start local backends WITHOUT waiting — spawn processes and return immediately.
@@ -398,6 +406,8 @@ class TestIGWMixedWorkerClassification:
             gateway.start(
                 igw_mode=True,
                 extra_args=["--worker-startup-timeout-secs", str(startup_wait)],
+                # Discovery prefers nonempty admin keys over the keys we just checked.
+                env={"OPENAI_ADMIN_KEY": "", "XAI_ADMIN_KEY": ""},
             )
 
             try:
@@ -414,47 +424,31 @@ class TestIGWMixedWorkerClassification:
                     assert success, f"Failed to add gRPC worker {w.base_url}: {wid}"
                     logger.info("Queued gRPC worker: %s → %s", w.base_url, wid)
 
-                # External OpenAI worker (POST directly with api_key + disable_health_check)
-                resp = httpx.post(
-                    f"{gateway.base_url}/workers",
-                    json={
-                        "url": "https://api.openai.com",
-                        "api_key": openai_key,
-                        "runtime": "external",
-                        "disable_health_check": True,
-                    },
-                    timeout=10,
-                )
-                assert resp.status_code in (200, 202), f"Failed to add OpenAI worker: {resp.text}"
-                logger.info("Queued OpenAI worker: %s", resp.json().get("worker_id"))
-
-                # External xAI worker
-                resp = httpx.post(
-                    f"{gateway.base_url}/workers",
-                    json={
-                        "url": "https://api.x.ai",
-                        "api_key": xai_key,
-                        "runtime": "external",
-                        "disable_health_check": True,
-                    },
-                    timeout=10,
-                )
-                assert resp.status_code in (200, 202), f"Failed to add xAI worker: {resp.text}"
-                logger.info("Queued xAI worker: %s", resp.json().get("worker_id"))
+                external_ids = {}
+                for provider, url, key in providers:
+                    success, wid = gateway.add_worker(url, wait_ready=False, spec={"api_key": key})
+                    if not success or not wid:
+                        pytest.fail(f"Failed to add {provider} worker: {wid}", pytrace=False)
+                    external_ids[provider] = wid
+                    logger.info("Queued %s worker: %s", provider, wid)
 
                 # Wait for ALL 6 workers to register and become healthy.
                 # Local backends need time to load models (especially gRPC/DeepSeek).
-                # External workers are instant with disable_health_check.
                 expected_workers = 6  # 2 HTTP + 2 gRPC + OpenAI + xAI
                 deadline = time.perf_counter() + startup_wait
                 while time.perf_counter() < deadline:
-                    workers = gateway.list_workers()
-                    healthy = sum(1 for w in workers if w.status == "healthy")
-                    if healthy >= expected_workers:
+                    workers = gateway.list_workers(strict=True)
+                    healthy_ids = {w.id for w in workers if w.status == "healthy"}
+                    if len(healthy_ids) >= expected_workers and healthy_ids.issuperset(
+                        external_ids.values()
+                    ):
                         break
+                    for provider, wid in external_ids.items():
+                        if wid not in healthy_ids:
+                            check_registration(provider, gateway.base_url, wid)
                     time.sleep(5)
                 else:
-                    workers = gateway.list_workers()
+                    workers = gateway.list_workers(strict=True)
                     for w in workers:
                         logger.info(
                             "Worker: id=%s url=%s model=%s status=%s",
@@ -470,7 +464,7 @@ class TestIGWMixedWorkerClassification:
                     )
 
                 # Verify all workers registered
-                workers = gateway.list_workers()
+                workers = gateway.list_workers(strict=True)
                 worker_urls = [w.url for w in workers]
                 logger.info("All workers (%d): %s", len(workers), worker_urls)
                 assert len(workers) >= expected_workers, (

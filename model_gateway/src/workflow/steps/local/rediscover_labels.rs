@@ -1,13 +1,3 @@
-//! Step to re-read a registered worker's labels from its engine.
-//!
-//! Runs in the update workflow when a label refresh was requested: the
-//! worker's engine came back into service (a restart on the same address may
-//! run with other settings), or it finished loading after the worker was
-//! registered on provisional information. The labels the engine reports now
-//! (at its metadata endpoints; at the handshake its link holds, for a ZMQ
-//! engine) are handed to the update step, which rebuilds the worker only
-//! when they change anything. Without a refresh request the step is skipped.
-
 use async_trait::async_trait;
 use smg_worker::{
     identity::basic::{tls_policy_guard, try_http_client, ConnectionMode},
@@ -24,7 +14,7 @@ use crate::{
     workflow::data::{require_app_context, WorkerUpdateWorkflowData},
 };
 
-/// Step to re-read a worker's labels from its engine for a label refresh.
+/// Re-reads a worker's labels from its engine when the update is a label refresh, else skips.
 pub struct RediscoverLabelsStep;
 
 #[async_trait]
@@ -46,12 +36,8 @@ impl StepExecutor<WorkerUpdateWorkflowData> for RediscoverLabelsStep {
         };
         let connection_mode = *worker.connection_mode();
         if connection_mode == ConnectionMode::Zmq {
-            // A ZMQ engine reports its geometry at the handshake, not at an
-            // endpoint: the worker's own link holds it once the handshake is
-            // in (the refresh runs on that connect signal). Its window joins
-            // what registration read from the model's files; a link not up
-            // yet leaves the labels as they are, and the next transition
-            // into service refreshes again.
+            // A ZMQ engine reports its geometry at the handshake, not at an endpoint; a link not up
+            // yet leaves the labels as they are.
             let link = backend_client_if_initialized(worker.as_ref()).map_err(|e| {
                 WorkflowError::StepFailed {
                     step_id: StepId::new("rediscover_labels"),
@@ -65,14 +51,6 @@ impl StepExecutor<WorkerUpdateWorkflowData> for RediscoverLabelsStep {
             let BackendClient::Zmq(client) = link.as_ref() else {
                 return Ok(StepResult::Skip);
             };
-            // The seed is the worker's record, kept in rank space
-            // (`report_for_rank`); the update step passes the report
-            // through that rule again. That is the identity for what the
-            // record holds besides the link's own labels: sampling defaults
-            // and the grammar start, which no rank shares. The link's labels
-            // replace the record's in engine space: the context window, and
-            // a TokenSpeed group's running window with the width its ranks
-            // share it by (`refreshed_labels`).
             let fresh = zmq_client::refreshed_labels(
                 &worker.metadata().discovered_labels,
                 zmq_client::link_labels(client),
@@ -95,11 +73,8 @@ impl StepExecutor<WorkerUpdateWorkflowData> for RediscoverLabelsStep {
                     worker.redacted_url()
                 ),
             })?;
-        // A strict read: an endpoint that fails is an error (the step retries,
-        // then the next transition into service tries again), never a gap
-        // that would read as labels the engine dropped. Through the worker's
-        // own client, the one registration read with (built for its pool and
-        // HTTP/2 setting); the gRPC read ignores it.
+        // A strict read: an endpoint that fails is an error, never a gap that would read as labels
+        // the engine dropped.
         let policy_guard = tls_policy_guard(worker.as_ref());
         let (fresh, _) = discover_engine_labels_guarded(
             &http_client,
@@ -120,8 +95,7 @@ impl StepExecutor<WorkerUpdateWorkflowData> for RediscoverLabelsStep {
             ),
         })?;
         if fresh.is_empty() {
-            // Nothing to follow; a complete read that says nothing is not a
-            // reason to drop what registration found.
+            // A complete read that says nothing is not a reason to drop what registration found.
             debug!(worker_url = %worker.redacted_url(), "The engine reports no labels; nothing to refresh");
             return Ok(StepResult::Skip);
         }

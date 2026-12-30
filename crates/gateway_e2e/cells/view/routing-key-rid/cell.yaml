@@ -1,0 +1,19 @@
+shows: A routing key read from the body's rid keeps every request of one rid on one worker, and a new rid each time takes the workers in turn.
+
+workers:
+  - name: a
+  - name: b
+
+script:
+  - send:
+      as: one-rid
+      count: 4
+      body: { model: mock-model, rid: talk-1, messages: [{ role: user, content: hello }] }
+  - send:
+      as: new-rid
+      count: 4
+      body: { model: mock-model, rid: "talk-new-${n}", messages: [{ role: user, content: hello }] }
+
+expect:
+  - answers: { of: one-rid, status: 200, one_worker: true }
+  - answers: { of: new-rid, status: 200, worker: { a: 2, b: 2 } }

@@ -1,8 +1,5 @@
-//! A test binary's downloads from the model hub: one at a time per process, a
-//! rate-limited answer waited out and sent again, a GET that broke below HTTP
-//! sent again after a short wait, a cached file written whole or not at all.
-//! The tokenizer crate's tests and the gateway's `routers::grpc::tokenizer_cache`
-//! carry the same file.
+//! The tokenizer crate's tests and the gateway's `routers::grpc::tokenizer_cache` carry the same
+//! file.
 
 use std::{
     fs,
@@ -11,34 +8,24 @@ use std::{
     time::Duration,
 };
 
-/// How many times a GET the hub rate-limits (HTTP 429) is sent, waiting between
-/// tries what the answer says ([`rate_limit_wait`]): a run on a cold cache fetches
-/// a few files of several hundred models without a token, more than the hub
-/// serves one address in one window.
+/// Tries at a GET the hub rate-limits (HTTP 429) before [`fetch`] gives back the 429 answer.
 pub const RATE_LIMITED_TRIES: u32 = 6;
-/// The hub's rate-limit window (`ratelimit-policy: "fixed window";...;w=300`):
-/// the longest wait between two tries.
+/// The hub's rate-limit window (`w=300`): the longest wait between two tries.
 pub const RATE_LIMIT_WINDOW: Duration = Duration::from_secs(300);
-/// How many times a GET that broke below HTTP (no connection, a timeout, the
-/// request or the body cut short: `error sending request`, `error decoding
-/// response body`) is sent again: a run on a cold cache opens thousands of
-/// connections, and the hub breaks some of them for several seconds running.
+/// Retries of a GET that broke below HTTP: no connection, a timeout, or the request or body cut
+/// short.
 pub const TRANSPORT_ERROR_RETRIES: u32 = 6;
-/// The wait before the first of those, doubled before each later one up to
-/// [`TRANSPORT_ERROR_LONGEST_WAIT`] (1, 2, 4, 8, 8, 8 s): 31 seconds of waiting
-/// at most for a GET that never lands.
+/// The wait before the first retry, doubled each time up to [`TRANSPORT_ERROR_LONGEST_WAIT`] (1, 2,
+/// 4, 8, 8, 8 s: 31 seconds in all).
 pub const TRANSPORT_ERROR_WAIT: Duration = Duration::from_secs(1);
-/// The longest wait between two tries of a GET that broke below HTTP.
+/// The longest wait before a GET that broke below HTTP is sent again.
 pub const TRANSPORT_ERROR_LONGEST_WAIT: Duration = Duration::from_secs(8);
 
-/// The tests of a binary run in parallel and share the cache directory: one
-/// download at a time.
+/// Tests run in parallel and share the cache directory: one download at a time.
 static DOWNLOAD_LOCK: Mutex<()> = Mutex::new(());
 
-/// The download lock, taken back from a test that panicked while holding it.
-/// The lock guards no state of its own, and a download that did not finish
-/// left no file behind ([`cached_download`]), so the next test's download goes
-/// ahead instead of failing on the poison with the first test's cause.
+/// The download lock, taken back from a test that panicked while holding it: the lock guards
+/// no state, and an unfinished download left no file behind ([`cached_download`]).
 pub fn download_lock() -> MutexGuard<'static, ()> {
     DOWNLOAD_LOCK
         .lock()
@@ -52,7 +39,6 @@ pub struct Answer {
     pub body: Vec<u8>,
 }
 
-/// One GET: the headers of a rate-limited answer, else the answer read whole.
 enum Attempt {
     Limited(reqwest::header::HeaderMap),
     Answered(Answer),
@@ -68,10 +54,6 @@ fn attempt(client: &reqwest::blocking::Client, url: &str) -> reqwest::Result<Att
     Ok(Attempt::Answered(Answer { status, body }))
 }
 
-/// Whether a GET failed below HTTP: no connection, a timeout, the request or
-/// the body cut short. A malformed URL or a redirect loop is not sent again.
-/// Every such error is sent again; [`answered`] tells a caller afterwards
-/// whether the hub ever answered.
 fn is_transport_error(error: &reqwest::Error) -> bool {
     error.is_connect()
         || error.is_timeout()
@@ -80,21 +62,14 @@ fn is_transport_error(error: &reqwest::Error) -> bool {
         || error.is_decode()
 }
 
-/// Whether the hub answered the GET and the body broke under the read (the
-/// client's `error decoding response body`), as opposed to no answer at all
-/// (no connection, a timeout, the request cut short): a caller that skips
-/// when offline keeps failing loudly on a body the hub could not serve whole.
+/// Whether the hub answered the GET and the body broke under the read, as opposed to no answer at
+/// all (no connection, a timeout, the request cut short).
 pub fn answered(error: &reqwest::Error) -> bool {
     error.is_decode() || error.is_body()
 }
 
-/// GET `url` and read the answer whole, waiting out the hub's rate limit and
-/// sending a GET that broke below HTTP again after a short wait (said on
-/// stdout). The answer, whatever its status, after the last try: the limit
-/// itself, with an empty body, when every try was limited; when every try
-/// broke, the first error the hub answered with (a body cut under the read,
-/// see [`answered`]) if there was one, else the last try's error, so a caller
-/// reads whether the hub ever answered, not how the last try failed.
+/// GETs `url` and reads the answer whole, waiting out rate limits and retrying transport errors;
+/// after the last rate-limited try the answer is the 429.
 #[expect(
     clippy::print_stdout,
     reason = "test helper — a GET sent again is said in the log"
@@ -133,10 +108,7 @@ pub fn fetch(client: &reqwest::blocking::Client, url: &str) -> reqwest::Result<A
     }
 }
 
-/// The wait a rate-limited answer asks for: `Retry-After` in seconds, else the
-/// seconds left in the hub's window (`ratelimit: "resolvers";r=0;t=240`) and one
-/// more, since `t=` is whole seconds and a try at the boundary is limited again
-/// with `t=0`; else ten seconds; a whole window at most.
+/// `t=` is whole seconds and a try at the boundary is limited again with `t=0`, hence the plus one.
 pub fn rate_limit_wait(headers: &reqwest::header::HeaderMap) -> Duration {
     let seconds = |value: &reqwest::header::HeaderValue| -> Option<u64> {
         value.to_str().ok()?.trim().parse().ok()
@@ -156,32 +128,44 @@ pub fn rate_limit_wait(headers: &reqwest::header::HeaderMap) -> Duration {
     Duration::from_secs(retry_after.or(window_left).unwrap_or(10)).min(RATE_LIMIT_WINDOW)
 }
 
-/// The file at `url` cached at `path`: downloaded under the download lock
-/// unless it is there already, written beside it as `<file>.<pid>.part` and renamed
-/// into place, so a download that fails leaves nothing a later test would
-/// trust. Panics when the answer past the rate limit and the retries is no
-/// success, the body is under `min_bytes`, or the cache cannot be written.
-#[expect(
-    clippy::panic,
-    clippy::print_stdout,
-    reason = "test helper — diagnostics and loud failures are intentional"
-)]
+/// Downloads `url` to `path` unless the file is there, panicking on a failure or fewer than
+/// `min_bytes`; a failed download leaves no file at `path`.
+#[expect(clippy::panic, reason = "test helper — loud failures are intentional")]
 pub fn cached_download(
     client: &reqwest::blocking::Client,
     url: &str,
     path: &Path,
     min_bytes: usize,
 ) {
+    cached_download_if_answered(client, url, path, min_bytes)
+        .unwrap_or_else(|error| panic!("GET {url}: {error}"));
+}
+
+/// [`cached_download`], handing back the error when the hub gave no answer ([`answered`]).
+#[expect(
+    clippy::panic,
+    clippy::print_stdout,
+    reason = "test helper — diagnostics and loud failures are intentional"
+)]
+pub fn cached_download_if_answered(
+    client: &reqwest::blocking::Client,
+    url: &str,
+    path: &Path,
+    min_bytes: usize,
+) -> reqwest::Result<()> {
     let _guard = download_lock();
     if path.is_file() {
-        return;
+        return Ok(());
     }
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir)
             .unwrap_or_else(|error| panic!("cannot create {}: {error}", dir.display()));
     }
     println!("Downloading {url}...");
-    let answer = fetch(client, url).unwrap_or_else(|error| panic!("GET {url}: {error}"));
+    let answer = match fetch(client, url) {
+        Err(error) if is_transport_error(&error) && !answered(&error) => return Err(error),
+        answer => answer.unwrap_or_else(|error| panic!("GET {url}: {error}")),
+    };
     assert!(
         answer.status.is_success(),
         "GET {url}: HTTP {}",
@@ -193,9 +177,7 @@ pub fn cached_download(
         "GET {url}: {} bytes, expected at least {min_bytes}",
         content.len()
     );
-    // Named for this process, as the fixture loaders name theirs: a second
-    // process fetching the same file into the same directory renames its own
-    // whole file into place.
+    // Named for this process: a second process fetching the same file renames its own whole file.
     let mut part = path.as_os_str().to_owned();
     part.push(format!(".{}.part", std::process::id()));
     let part = Path::new(&part);
@@ -204,4 +186,5 @@ pub fn cached_download(
     fs::rename(part, path)
         .unwrap_or_else(|error| panic!("cannot rename {} into place: {error}", part.display()));
     println!("Cached {} ({} bytes)", path.display(), content.len());
+    Ok(())
 }

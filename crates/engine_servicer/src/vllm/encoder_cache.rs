@@ -1,9 +1,3 @@
-//! The encoder-cache handoff checks of an encode-prefill-decode request, as the
-//! Python servicer runs them per connector: a consumer's pixel-less batches
-//! need a usable handle for every media item, a producer's completion carries
-//! the request's media identity, and a CPU connector's producer must return a
-//! fetch address for every item it encoded.
-
 use serde_json::Value;
 use smg_grpc_client::{media_identity, vllm_proto as vllm};
 use tonic::Status;
@@ -13,31 +7,23 @@ use super::VllmModelInfo;
 const CPU_CONNECTOR: &str = "ECCPUConnector";
 const MOONCAKE_CONNECTOR: &str = "ECMooncakeConnector";
 
-/// The refusal of a consumer's request whose handles do not cover its pixel-less
-/// media, in the Python servicer's words.
+/// The refusal in the Python servicer's words.
 const HANDLES_SHORT: &str = "multimodal payload carries grid tensors but no pixel_values and \
                              ec_transfer_params_json is not usable for every pixel-less media \
                              item; a pixel-less request requires a handoff";
 
-/// Whether the engine consumes encoder caches (the prefill side), off the
-/// launcher's role.
 pub(super) fn is_consumer(model: &VllmModelInfo) -> bool {
     matches!(model.ec_role.as_str(), "ec_consumer" | "ec_both")
 }
 
-/// Whether the engine produces encoder caches (the encoder), off the
-/// launcher's role.
 pub(super) fn is_producer(model: &VllmModelInfo) -> bool {
     matches!(model.ec_role.as_str(), "ec_producer" | "ec_both")
 }
 
-/// Every multimodal batch of the request, `mm_inputs` first (a request
-/// mixing modalities carries one batch per modality).
 fn batches(req: &vllm::GenerateRequest) -> impl Iterator<Item = &vllm::MultimodalInputs> {
     req.mm_inputs.iter().chain(req.extra_mm_inputs.iter())
 }
 
-/// A CPU connector's handle names the address the encoding is fetched from.
 fn valid_cpu_handle(handle: Option<&Value>) -> bool {
     let Some(handle) = handle.and_then(Value::as_object) else {
         return false;
@@ -52,13 +38,6 @@ fn valid_cpu_handle(handle: Option<&Value>) -> bool {
             .is_some_and(|port| (1..=65535).contains(&port))
 }
 
-/// The consumer side's check of the encoder's handles before the engine sees
-/// the request: every pixel-less batch carries its hashes, and per connector
-/// each hash has what the engine fetches by (a CPU connector's address, a
-/// Mooncake transfer id per occurrence; any other connector takes a non-empty
-/// object). A request with encoder-cache parameters may not rely on remote KV
-/// alone, as the Python servicer rules; one without pixel-less batches needs
-/// no handle.
 pub(super) fn check_consumer_handoff(
     req: &vllm::GenerateRequest,
     model: &VllmModelInfo,
@@ -121,13 +100,6 @@ fn handles_cover(missing: &[&vllm::MultimodalInputs], connector: &str, params: &
     }
 }
 
-/// A producer's completion carries the media identity the Router hands the
-/// prefill side: the prompt's token ids and the request's batches without
-/// their pixels (the one rule of `smg_grpc_client::media_identity`,
-/// which the Router's decode side reads by too), for a request
-/// whose batches all carry pixels and hashes. A media-reference request gets
-/// its identity from the media stage instead; a request without batches, or
-/// a pixel-less one (the consumer's request), gets none.
 pub(super) fn producer_identity(
     req: &vllm::GenerateRequest,
     model: &VllmModelInfo,
@@ -150,11 +122,8 @@ pub(super) fn producer_identity(
     })
 }
 
-/// A CPU connector's producer must return a fetch address for every media
-/// item of the identity: the connector may evict an encoding before the
-/// completion and return metadata without one, and the prefill side has no
-/// pixels to recompute it, so the completion is refused before it becomes a
-/// handoff (the Python servicer's rule). Any other connector's answer passes.
+/// A CPU connector may evict an encoding and return metadata without its address, and the prefill
+/// side has no pixels to recompute it, so the completion is refused.
 pub(super) fn check_producer_handles(
     model: &VllmModelInfo,
     identity: &vllm::MediaIdentity,

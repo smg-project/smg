@@ -1,6 +1,7 @@
 # The full policy spec in one file
 
-**This page states the target design of the policy spec, which is not built yet; [What changed against the spec on main](#what-changed-against-the-spec-on-main) lists each difference.**
+**Main reads this target spec but for the keys and names below; [What changed against the spec on main](#what-changed-against-the-spec-on-main) lists the changes, and main has made some already.**
+**Unread on main: `candidate.in_flight` in a `decode` load limit.**
 
 The page shows every key of the target spec at once, as one annotated file.
 Each key is shown with its default, and a comment says what the key is for.
@@ -16,8 +17,7 @@ The spec that main reads today is on [Spec field reference](spec-field-reference
   The plan `single` has one role, `pd-pair` has `prefill` and `decode`, and `epd` has `encode` too.
 - A request's *priority* is a number: a bigger number is more urgent, and `view.priority` says how it is read.
 - A worker's *load* under a load limit is each metric times its multiplier, added up.
-- A worker is *overloaded* while its load is at or over a load limit that is not an admission's cap on requests in flight.
-  A written `reopen_at_percent` keeps it overloaded longer.
+- A worker is *overloaded* from reaching a non-cap load limit until its load falls to `reopen_at_percent` of it (90 by default) and below it.
 - A worker is *full* while it is at an admission's cap on requests in flight and is not overloaded.
   A request waits for a full worker, and no filter refuses for it.
 - To *evict* a request is to stop it at its worker, so that a more urgent one can go.
@@ -46,8 +46,7 @@ view:
   headers: []                      # request headers a stage may read; at most 256, lower case
   block_size:                      # token block size for prefix hashes; unset = the gateway's own
   boundaries: []                   # token positions the hash index and the prefix ring key on
-  max_block_hashes: 256            # prefix block hashes a request carries; 1 to 8190
-  max_report_age_ms:               # an older load report counts as missing; unset = no limit
+  max_block_hashes: 4096           # prefix block hashes a request carries; 1 to 8190
   labels: []                       # worker labels a stage may read; at most 64; key or key=value
   zones: []                        # zones a stage may tell apart; at most 256
   runtimes: []                     # runtime families a stage may tell apart; at most 64
@@ -79,9 +78,13 @@ view:
 index:
   "*":                             # a model pattern: an exact id, prefix*, *suffix or *
     kind: tree                     # tree | hash
-    ttl_s: 180                     # under hash: the seconds that a placement lives
+    ttl_s: 86400                   # the seconds that an unused prefix or placement lives
     max_size: 67108864             # a tree's size bound, summed over its workers
     sweep_s: 120                   # seconds between sweeps
+    peer_reads:                    # how a request names a peer: the worker its own worker reads a cached prefix from
+      enabled: true                # false = no request names one
+      min_tokens: 2048             # the fewest tokens a peer must hold past the worker's own share of the prompt
+      domain_label:                # example: rack; name only a peer with the worker's own value of this label
 
 # ====================================================================================================
 # 4. signals: named values from worker reports
@@ -146,21 +149,27 @@ sessions:                          # a map of name to rule; a binding names one
 admissions:                        # at most 16
   batch:                           # example name
     share: auto                    # auto | a number above 0, at most 1: the part of the limits and budgets that one gateway uses,
-                                   # where several decide by themselves; auto = one part in as many as there are gateways;
-                                   # a gateway counts the gateway pods that its --router-selector finds, itself among them;
-                                   # a gateway that states no count is one gateway alone
+                                   # where several decide by themselves. With auto, the share is 1 divided by the gateway count.
+                                   # The controller supplies the count for the specs it pushes.
+                                   # For a local spec, the gateway counts Ready, non-terminating pods under --router-selector.
+                                   # Without a selector, it counts live mesh members once per address.
+                                   # The count is at least one. With neither source, the gateway takes the whole.
 
     # ----- rate limits: each a tenant's own budget for a minute, or one budget for all tenants -----
-    rate_limits:                   # at most 4; default []; a limit that is written is enforced;
+    rate_limits:                   # at most 4, default []
                                    # the requests of no tenant share one budget, of the limit's own amounts
       - requests_per_minute:       # unset = no budget; a limit states one amount at least
         tokens_per_minute:         # tokens of every kind together: the prompt is charged at the decision, the answer at its end
+        input_tokens_per_minute:   # all prompt tokens
         output_tokens_per_minute:  # tokens of the answer
-        burst_s: 60                # 1 to 60; how many seconds of each amount a tenant may spend at once
+        cached_tokens_per_minute:  # prompt tokens the worker reuses
+        uncached_tokens_per_minute: # prompt tokens the worker computes
+        mode: count-only           # set enforce to refuse requests over budget
+        burst_s: 60                # each budget holds 1 to 60 seconds of each amount
         shared: false              # true = one budget for all tenants; such a limit writes no tenants
         tenants:                   # amounts of their own for named tenants; default {}
           team-a:                  # example; a tenant's id, listed under the top-level tenants; "*" is no entry here
-            requests_per_minute: 300   # example; any of the three amounts; an amount left out is the limit's own
+            requests_per_minute: 300   # override any of the six amounts and inherit the rest
         refusal:                   # how a request over a budget is answered; two limits of one admission that can
                                    # refuse with the same amount write the same block
           status: 429              # the answer's status
@@ -176,9 +185,10 @@ admissions:                        # at most 16
             - name: load.waiting_uncached_tokens   # required; one name of the list below
               multiplier: 1        # what one unit of the metric counts; above 0
             - name: sent.tokens    # a second metric: what the gateway sent since the worker's last report
-          reopen_at_percent: 100   # a worker that reached the limit is overloaded until its load falls to this percent of it;
-                                   # at 100, the default, it has capacity again as soon as its load is under the limit
-          headroom_percent: 0      # the percent of the limit kept free; 0 to under 100
+          reopen_at_percent: 90    # a worker that reached the limit is overloaded until its load falls to this percent of it;
+                                   # at 100 it has capacity again as soon as its load is under the limit;
+                                   # a whole number, 1 to 100
+          headroom_percent: 0      # the percent of the limit kept free; a whole number, 0 to 99
       decode:
         - limit: 800               # 800 thousandths of the KV cache, which is 80 percent
           metrics:
@@ -193,28 +203,30 @@ admissions:                        # at most 16
         max:
       size:                        # the most requests held over all queues; default the sum of the queues' sizes
       refusal:                     # how a request is answered that a full queue refuses, or that waited its queue's timeout_ms
-        status: 503                # the answer's status
+        status: 429                # the answer's status
         headers: {}                # headers added to the answer; Retry-After is computed
       queues:                      # required; 1 to 8; the queue of the higher priority goes first
-        - priority:                # one priority value, and no two queues share one; unset = every priority, in an only queue
+        - priority:                # one priority value, and no two queues share one; unset = the top queue, one at most
                                    # a queue takes its priority and every number under it, down to the next queue;
-                                   # a request whose number is over the highest queue never waits
+                                   # a request whose number is over the highest queue never waits;
+                                   # the unset top queue holds every number above the others
           size:                    # required; the most requests held in the queue at one time
           timeout_ms:              # required; the longest that a request waits in the queue
           limit_percent: 100       # the queue's own ceiling: its requests pass while a worker is under this percent of each load limit;
-                                   # not above that of the queue over it
-          starvation_threshold_ms: # the age at which the queue's first request goes ahead of higher priorities; unset = it never does
+                                   # a whole number, 1 to 100; not above that of the queue over it
+          starvation_threshold_ms: # the age at which the queue's first request goes ahead of higher priorities (and starts 1:3 interleaving under smallest-first); unset = it never does
           order: fifo              # fifo | first-fit | best-fit | smallest-first | tenant-fair: which waiting request goes next;
-                                   # a request that waited half of timeout_ms is passed no more;
+                                   # past half of timeout_ms a request is passed no more; smallest-first instead lets up to 3 smaller go per arrival-order turn, from that age or from starvation_threshold_ms;
                                    # first-fit and best-fit go as fifo where no load limit names a request. metric
-          can_preempt: false       # true: its request that would wait may evict a request of a lower queue
+          can_preempt: false       # true: its request that would wait may evict a request of a lower queue;
+                                   # true is refused where no queue under it writes preemptible: before_first_byte or always
           preemptible:             # never | before_first_byte | always: how far an eviction reaches into the queue's own requests;
                                    # unwritten: never
 
 # ====================================================================================================
 # 9. tenants
 # ====================================================================================================
-tenants:                           # at most 1,024 ids; a tenant that a binding, a canary or a rate limit names is listed here
+tenants:                           # at most 65,536 ids; a tenant that a binding, a canary or a rate limit names is listed here
   "*":                             # every tenant, for a key that its own entry does not write, and a request of no tenant
     priority:                      # the tenant's own priority, for a request whose header states none
     max_priority:                  # the cap: a request is raised only as far as this, and may always state less
@@ -257,7 +269,11 @@ bindings:                          # read in order, and the first match wins; de
     sessions:                      # the name of a rule of the block sessions; unset = no sticky rule
     labels: []                     # a worker must carry every label to serve the binding's requests; each listed in view.labels
     override: locked               # allowed | locked: may a request name the profile that decides it
-    shadow:                        # a profile's name, or a map by role: it decides beside the live one and is only counted
+    compare:                       # a profile's name, or a map by role: it decides beside the live one and is only counted
+
+    shadow:                        # the workers that get a copy of the binding's requests; no gateway sends copies yet
+      labels: []                   # a worker must carry every label to get the copies; each listed in view.labels
+      percent: 100                 # the percent of routing keys whose requests are copied; 1 to 100
 
     canary:                        # a second profile that decides a share of the requests
       profile:                     # a profile's name, or a map of role to profile name
@@ -357,7 +373,7 @@ The other scorers and two pickers have the settings below, as on main.
 | Stage | Setting | Default | What it is |
 |---|---|---|---|
 | `least-load` | `kv_pressure_weight` | `0.15` | The weight of the penalty that grows as active KV usage nears full. |
-| `least-load` | `mean_prefill_tokens` | `1024` | The token work assumed for a request whose count is unknown. |
+| `least-load` | `mean_prefill_tokens` | `1024` | The token work assumed for a request of unknown size; `single` workers charge a quarter per reported running or unreported in-flight request when a peer reports. |
 | `least-load` | `default_throughput` | `2000` | The drain rate assumed where no worker reports one, in tokens a second. |
 | `prefix-affinity` | `threshold` | `0.3` | A match from the record of sent prefixes must cover more than this share of the request. |
 | `prefix-affinity` | `decay` | `0` | How much a holder's waiting backlog lowers its match; 0 is off. |
@@ -368,8 +384,8 @@ The other scorers and two pickers have the settings below, as on main.
 | `prefix-affinity` | `spill.rel` | `1.5` | The first spill bound: this multiple of the workers' mean of requests in flight. |
 | `prefix-affinity` | `spill.prefix_margin_tokens` | `0` | Raises a holder's margin to one request for every N tokens of its match; 0 does not count the match. |
 | `prefix-affinity` | `spill.uncached_credit` | `false` | Whether a request sent to a holder adds only the part of its prompt outside the match to the sent tokens. |
-| `kv-pressure` | `spread` | `1` | The KV-use spread above which load wins over affinity; 1 or above is off. |
-| `kv-pressure` | `ceiling` | `1` | The KV use of the hottest worker at which load wins over affinity; 1 or above is off. |
+| `kv-pressure` | `spread` | `1` | A worker's KV use above the coldest worker's; load decides a request whose preferred holder is past it; 1 or above is off. |
+| `kv-pressure` | `ceiling` | `1` | A worker's KV use; load decides a request whose preferred holder is past it; 1 or above is off. |
 | `warmup-slice` | `secs` | `60` | How long after it joins a worker counts as young, in seconds; 0 is off. |
 | `warmup-slice` | `share` | `0.25` | The share of misses offered to young or thin workers. |
 | `warmup-slice` | `blocks` | `1024` | The index growth that ends a worker's youth, in blocks. |
@@ -382,6 +398,7 @@ The other scorers and two pickers have the settings below, as on main.
 | `consistent-hash` | `prefix_tokens` | Unset | The depth at which a request with no routing key is keyed by its prefix, in tokens. |
 | `consistent-hash` | `bounded_load.factor` | `1.25` | The relative part of the bounded-load rule. |
 | `consistent-hash` | `bounded_load.abs_margin` | `10` | The absolute part of the bounded-load rule, in requests. |
+| `consistent-hash` | `session_key_keeps_overloaded_owner` | `true` for a lone ring without `prefix_tokens` or `bounded_load` under bare `best`, otherwise `false` | While the binding steers, a session key can [keep its overloaded owner](policy-spec.md#a-ring-that-holds-a-key-across-the-overload-veto). |
 | `resident-work` | `request_tokens` | Required | What one request adds to a worker's resident tokens. |
 | `least-cost` | `terms` | Required | The value names whose weighted sum is a worker's cost. |
 | `least-cost` | `margin` | `0` | How far above the least cost a worker still ties for the top score: a number, or a map of `absolute` and `relative`. |
@@ -425,7 +442,7 @@ pick:
 
 Under the plan `single` a binding's `profile` is one name.
 Under `pd-pair` it is a map with a profile for `prefill` and for `decode`, and under `epd` for `encode` too.
-A `shadow` and a canary's `profile` are written the same way.
+A `compare` profile and a canary's `profile` are written the same way.
 
 ```text
 bindings:
@@ -437,8 +454,8 @@ bindings:
       decode: decode-live
     admission: batch
     sessions: sticky
-    shadow:                        # prefill, decode or both; a profile that no live decision uses
-      decode: decode-shadow
+    compare:                       # prefill, decode or both; a profile that no live decision uses
+      decode: decode-trial
     canary:
       profile:                     # prefill, decode or both; a role left out keeps the binding's own
         prefill: prefill-next
@@ -461,35 +478,17 @@ No release has shipped that format, so nothing reads the old layout: a spec is r
 
 | On main | In the target spec | What changed |
 |---|---|---|
-| A sticky rule's `sticky_header` and `headers` | Removed | The spec's `view.routing_key` is the one way to name a rule's key. |
-| No key: the gateway's four classes, by the header `x-smg-priority` | `view.priority`, with `header`, `values` and `default` | New: a spec may state a header and values of its own. |
 | The filter `not-overloaded` | Removed | `has-capacity` asks the question, and its two numbers stay built in: `load.queued` at 8, and KV usage at 800 thousandths. |
 | The filter `has-room`, with `used`, `capacity_per_worker` and `headroom` | Removed | `has-capacity` writes `limits` of its own. |
-| The filter `has-capacity`, with no setting | `has-capacity`, with `limits`, `refuse_when_all_overloaded` and `refusal` | It reads load limits, for each worker by itself. |
-| `admissions.<name>.share`, `auto` by default: the whole in a gateway, which states no count of gateways | `share`, `auto` by default | Under `auto` a gateway takes one part in as many as there are gateways. A number still states the part. |
-| `rate_limits[].by` | `rate_limits[].shared` | Every limit is each tenant's own budget, unless it writes `shared: true`: one budget for all tenants. |
-| `rate_limits[].uncached_tokens_per_minute` and `rate_limits[].cached_tokens_per_minute` | Removed | The amounts of requests, of tokens and of output tokens stay. |
-| No key | `rate_limits[].tenants` | New: amounts of their own for named tenants. |
-| `rate_limits[].mode` and `scheduler.mode` | Removed | What is written is enforced. |
-| No key: the status of a refusal is fixed | `refusal`, with `status` and `headers`, in a rate limit, in the scheduler and in `has-capacity` | New. A queue's refusal is 503 by default, where main answers 429. |
-| `load_limits`, a list | `load_limits`, a map by role | A role's limits stand under the role's name. |
-| `load_limits[].pool` | The map's key: `single`, `prefill`, `decode` or `encode` | The word `pool` goes. |
-| A load limit, added up over its pool's workers | A load limit, tested on each worker by itself | A worker that reaches any of its limits is overloaded. A spec with two limits can hold requests that it never held. |
-| `load_limits[].used`, a map of value name to multiplier | `metrics`, a list of metrics, each a `name` and a `multiplier` | The multiplier has a name, and it is 1 where none is written. |
-| No `candidate.` name and no `request.` name in a load limit | `candidate.in_flight`, `request.prompt_tokens` and `request.max_output_tokens` | New names of a metric. |
-| An admission's load limits name at least one `sent.` name | Each role's limits name at least one `sent.` name or `candidate.in_flight` | An admission of caps on `candidate.in_flight` alone stands. Every multiplier is above 0. |
-| `load_limits[].capacity_per_worker` | `limit` | Renamed. It also takes `load.max_running`, the worker's own running window. |
-| `load_limits[].headroom`, from 0 to under 1 | `headroom_percent`, from 0 to under 100 | A percent in the place of a share. |
-| `load_limits[].reopen`, `0.9` by default | `reopen_at_percent`, `100` by default | A percent in the place of a share. A written 90 keeps main's rest. |
-| `scheduler`, required with a load limit | `scheduler`, written only where requests wait | Load limits may stand with no scheduler. |
-| `scheduler.queues`, 1 to 4 | `scheduler.queues`, 1 to 8 | More queues. |
-| `queues[].priority`, a range of `min` and `max` | `queues[].priority`, one value | A queue holds its priority and every number under it, down to the next queue. |
-| `queues[].reserved_share`, on the queue that gains | `queues[].limit_percent`, on the queue that is limited | A queue states its own ceiling, as a percent of each load limit. |
-| `queues[].starvation_threshold_ms`, which every order but `fifo` needs | `queues[].starvation_threshold_ms`, optional on every queue | One job: the queue's first request goes ahead of higher priorities. |
-| No key | `queues[].preemptible` | New: how far an eviction reaches into a queue's requests. An evicted request is put back in its queue. `never` where it is not written: main's reach is `before_first_byte`. |
+| The filter `has-capacity`, with `refuse_when_all_overloaded` and `refusal` | `has-capacity`, with `limits`, `refuse_when_all_overloaded` and `refusal` | It reads load limits, for each worker by itself. |
+| `admissions.<name>.share` defaults to `auto`. Pushed specs use the controller's count. Local specs count Ready, non-terminating pods under `--router-selector`, otherwise live mesh members by address. With neither, each takes the whole. | `share`, `auto` by default | Under `auto` a gateway takes one part in as many as there are gateways. A number still states the part. |
+| `rate_limits[].shared` or the deprecated `rate_limits[].by` | `rate_limits[].shared` | For one release, a limit can still use `by: tenant` for `shared: false` or `by: admission` for `shared: true`. |
+| `rate_limits[].tenants`, overriding only amounts the limit states | `rate_limits[].tenants` | Named tenants may override any of the six amounts. |
+| `candidate.in_flight` in `single` and `prefill` alone (`request.prompt_tokens` and `request.max_output_tokens` are read) | `candidate.in_flight` in `decode` too, `request.prompt_tokens` and `request.max_output_tokens` | New names of a metric. |
+| Under a scheduler, each listed non-`encode` role's load limits name a `sent.` name, or `candidate.in_flight` on `single` or `prefill` | Each role's limits name at least one `sent.` name or `candidate.in_flight` | An admission of caps on `candidate.in_flight` alone stands. Every multiplier is above 0. |
+| `scheduler`, optional with load limits (written where requests wait) | `scheduler`, written only where requests wait | Load limits already stand with no scheduler on main. |
+| `queues[].preemptible`, `never` by default; only an embedded host puts an evicted request back | `queues[].preemptible` | The gateway also puts a request evicted before its first byte back in its queue, and under `always` ends a started stream with an error. |
 | `tenants` | `tenants` | A tenant that a binding, a canary or a rate limit names is listed there. |
-| No key | `tenants.<id>.priority` | New: a tenant's own priority, for a request whose header states none. |
-| `tenants.<id>.max_priority`, unset: no cap | `tenants.<id>.max_priority`, unset: that of `"*"`, then the table's `default` | A request may lower its priority freely. It is raised only as far as its tenant's `max_priority`. |
 | `bindings[].match.phase` | Removed | A single request passes over a binding of `pd-pair` or `epd`. A spec writes those bindings first. |
 | `bindings[].match.labels` | `bindings[].labels` | Moved out of `match`: labels choose workers, not requests. |
 | `bindings[].profile` and `bindings[].profiles` | `bindings[].profile` | One key: a name, or a map of role to profile name. |

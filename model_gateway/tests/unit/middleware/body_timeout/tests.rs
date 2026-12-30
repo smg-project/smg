@@ -1,6 +1,6 @@
 use std::convert::Infallible;
 
-use axum::{body::to_bytes, Router};
+use axum::{body::to_bytes, http::HeaderValue, Router};
 use futures::{stream, StreamExt};
 use tokio::time::Instant;
 use tower::ServiceExt;
@@ -25,7 +25,6 @@ fn timeouts(stall_secs: u64, total_secs: u64) -> RequestBodyTimeouts {
     }
 }
 
-/// One byte per `interval`, `frames` times, then the end of the body.
 fn trickle(frames: usize, interval: Duration) -> Body {
     Body::from_stream(stream::unfold(0usize, move |sent| async move {
         if sent == frames {
@@ -52,12 +51,6 @@ async fn a_complete_body_passes_through_untouched() {
     assert_eq!(&body[..], b"payload");
 }
 
-/// The upload wait of a body runs from the first poll that found it
-/// pending to where its reader drops it, before the handler has the
-/// bytes: under the entry stamp, a body that comes in two parts with a
-/// pause before each leaves its handler a stamp whose upload wait is the
-/// two pauses, on the clock the test holds, so a wait counted from the
-/// entry reads that much less. A body that came whole takes nothing off.
 #[tokio::test(start_paused = true)]
 async fn the_upload_wait_of_a_body_that_came_in_parts_is_what_its_read_waited() {
     const PAUSE: Duration = Duration::from_secs(2);
@@ -99,9 +92,6 @@ async fn the_upload_wait_of_a_body_that_came_in_parts_is_what_its_read_waited() 
     }
 }
 
-/// A reader outside the layer measures its body the same way: a body in
-/// two parts read through the measure leaves the two pauses in the
-/// request's stamp, and one that came whole leaves nothing.
 #[tokio::test(start_paused = true)]
 async fn a_body_read_through_the_measure_outside_the_layer_adds_its_wait() {
     const PAUSE: Duration = Duration::from_secs(2);
@@ -123,9 +113,6 @@ async fn a_body_read_through_the_measure_outside_the_layer_adds_its_wait() {
     }
 }
 
-/// A body that stops after its first bytes ends with 408 once a single
-/// client wait reaches the stall timeout, long before the request
-/// timeout.
 #[tokio::test(start_paused = true)]
 async fn a_stalled_body_is_408_request_body_stalled() {
     let body = Body::from_stream(
@@ -146,8 +133,6 @@ async fn a_stalled_body_is_408_request_body_stalled() {
     );
 }
 
-/// A trickle whose waits each stay under the stall timeout is still cut
-/// at the request timeout.
 #[tokio::test(start_paused = true)]
 async fn a_trickling_body_is_cut_at_the_request_timeout() {
     let started = Instant::now();
@@ -164,10 +149,6 @@ async fn a_trickling_body_is_cut_at_the_request_timeout() {
     );
 }
 
-/// The deadline is armed where this layer is reached, inside the
-/// admission layers: time the request spent before it (a wait for a
-/// permit; here an entry stamp 15 s in the past) is not the client's
-/// budget, which stays the whole request timeout.
 #[tokio::test(start_paused = true)]
 async fn time_before_this_layer_leaves_the_request_timeout_whole() {
     let started = Instant::now();
@@ -189,9 +170,6 @@ async fn time_before_this_layer_leaves_the_request_timeout_whole() {
     );
 }
 
-/// The request timeout counts from the wrap, where this layer is
-/// reached, not from the first read of the body: a handler that reads
-/// late is cut at the timeout the wrap started.
 #[tokio::test(start_paused = true)]
 async fn the_request_timeout_counts_from_the_wrap_not_from_the_first_read() {
     let wrapped_at = Instant::now();
@@ -210,9 +188,7 @@ async fn the_request_timeout_counts_from_the_wrap_not_from_the_first_read() {
     );
 }
 
-/// A `request_timeout_secs` no instant can hold (the "no timeout" idiom;
-/// validation rejects only zero) is a deadline that never comes, as the
-/// replaced `sleep` saturated to, not an overflow at the wrap.
+/// Only zero fails `request_timeout_secs` validation. Saturate on overflow for “no timeout”.
 #[tokio::test(start_paused = true)]
 async fn a_total_no_instant_can_hold_is_a_deadline_that_never_comes() {
     let (request, outcome) = timed(
@@ -227,8 +203,6 @@ async fn a_total_no_instant_can_hold_is_a_deadline_that_never_comes() {
     assert_ne!(outcome.load(Ordering::Acquire), TIMED_OUT);
 }
 
-/// Progress inside the stall window resets the watchdog: a slow but
-/// moving upload that completes before the request timeout is served.
 #[tokio::test(start_paused = true)]
 async fn a_slow_but_moving_body_is_served() {
     let response = app(timeouts(5, 60))
@@ -240,9 +214,7 @@ async fn a_slow_but_moving_body_is_served() {
     assert_eq!(&body[..], b"xxxx");
 }
 
-/// The stall clock alone (the upload route's form): a body whose waits
-/// each stay under the stall timeout is served past the request timeout,
-/// and a body that stops is still ended at the stall timeout.
+/// Multipart uploads use `stall_only` to allow long uploads while still detecting stalls.
 #[tokio::test(start_paused = true)]
 async fn the_stall_clock_alone_serves_a_moving_body_past_the_request_timeout() {
     let response = app(timeouts(5, 20).stall_only())
@@ -262,9 +234,6 @@ async fn the_stall_clock_alone_serves_a_moving_body_past_the_request_timeout() {
     assert_eq!(error_code(response).await, REQUEST_BODY_STALLED);
 }
 
-/// A body read in many waits boxes one stall timer: the timer of its first
-/// wait is held through each frame and set again at the next wait, to a full
-/// stall timeout from the start of that wait.
 #[tokio::test(start_paused = true)]
 async fn a_body_read_in_many_waits_holds_one_stall_timer() {
     let mut body = TimedBody::new(
@@ -281,14 +250,11 @@ async fn a_body_read_in_many_waits_holds_one_stall_timer() {
         let Some(timer) = body.stall_timer.as_ref() else {
             panic!("the stall timer of a body that waited is held past its frame");
         };
-        // The wait of this frame began 3 s ago, and its timer runs 5 s from then.
         assert_eq!(timer.deadline(), Instant::now() + Duration::from_secs(2));
     }
     assert_eq!(frames, 4);
 }
 
-/// With the stall watchdog off (0), only the request timeout bounds the
-/// read.
 #[tokio::test(start_paused = true)]
 async fn stall_watchdog_off_leaves_the_request_timeout() {
     let body = Body::from_stream(stream::pending::<Result<Bytes, Infallible>>());
@@ -302,10 +268,8 @@ async fn stall_watchdog_off_leaves_the_request_timeout() {
     assert!(started.elapsed() >= Duration::from_secs(10));
 }
 
-/// A read the payload limit cut short is 413 request_body_too_large,
-/// whatever the handler made of the failed read: the limit layer sits
-/// outside the watchdog, so its error reaches the handler boxed once
-/// more, past where the extractors look for it.
+/// The watchdog boxes the outer limit error beyond the extractors' search depth.
+/// For that error, `answers_too_large` makes the layer override the handler's response with 413.
 #[tokio::test(start_paused = true)]
 async fn a_body_over_the_payload_limit_is_413_request_body_too_large() {
     let app = app(timeouts(5, 60)).layer(RequestBodyLimitLayer::new(8));
@@ -317,7 +281,6 @@ async fn a_body_over_the_payload_limit_is_413_request_body_too_large() {
     assert_eq!(error_code(response).await, "request_body_too_large");
 }
 
-/// Any other failed read keeps the handler's own answer.
 #[tokio::test(start_paused = true)]
 async fn another_failed_read_keeps_the_handlers_answer() {
     let body = Body::from_stream(stream::iter([Err::<Bytes, _>(std::io::Error::other(
@@ -328,4 +291,52 @@ async fn another_failed_read_keeps_the_handlers_answer() {
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_refused_body_is_read_to_its_end_within_its_bounds() {
+    async fn waited(bounds: (u64, u64), reads: usize, request: Request<Body>) -> Duration {
+        let started = Instant::now();
+        timeouts(bounds.0, bounds.1)
+            .discard_within(&Semaphore::new(reads), request)
+            .await;
+        started.elapsed()
+    }
+    let upload = |frames| echo_request(trickle(frames, Duration::from_secs(1)));
+    let defaults = (300, 1800);
+    assert_eq!(
+        waited(defaults, 1, upload(10)).await,
+        Duration::from_secs(10)
+    );
+    assert_eq!(waited(defaults, 1, upload(100)).await, REFUSED_BODY_TIMEOUT);
+    // Shorter configured bounds hold, and with no read left the refusal answers at once.
+    assert_eq!(waited((0, 5), 1, upload(10)).await, Duration::from_secs(5));
+    let stalled = || echo_request(trickle(2, Duration::from_secs(4)));
+    assert_eq!(
+        waited((3, 1800), 1, stalled()).await,
+        Duration::from_secs(3)
+    );
+    assert_eq!(
+        waited((3, 1800), 1, upload(10)).await,
+        Duration::from_secs(10)
+    );
+    assert_eq!(waited(defaults, 0, upload(10)).await, Duration::ZERO);
+    // A read keeps its place until it ends: of two at once for one place, the second answers.
+    let (place, started) = (Semaphore::new(1), Instant::now());
+    let read = |request| timeouts(300, 1800).discard_within(&place, request);
+    tokio::join!(read(upload(10)), async {
+        read(upload(10)).await;
+        assert_eq!(started.elapsed(), Duration::ZERO);
+    });
+    assert_eq!(started.elapsed(), Duration::from_secs(10));
+    assert_eq!(place.available_permits(), 1);
+
+    let mut expecting = upload(10);
+    expecting
+        .headers_mut()
+        .insert(EXPECT, HeaderValue::from_static("100-continue"));
+    assert_eq!(waited(defaults, 1, expecting).await, Duration::ZERO);
+    let mut stream = upload(10);
+    *stream.version_mut() = Version::HTTP_2;
+    assert_eq!(waited(defaults, 1, stream).await, Duration::ZERO);
 }

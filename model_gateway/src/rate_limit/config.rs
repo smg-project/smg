@@ -1,30 +1,14 @@
-//! Multi-tenant rate limit config: on-disk YAML shape + validation.
-//!
-//! Loaded once at startup from the file `--tenant-rate-limit-config <path>`
-//! names (required with `--tenant-rate-limit-enabled`); the manager compiles
-//! the parsed policies for the reserve/settle engine. Mirrors the priority
-//! scheduler's `PrioritySchedulerYaml` (`middleware::scheduler::config`) —
-//! kept separate from `RouterConfig` so the actual policy content isn't
-//! crammed into the main config struct.
-
 use std::collections::{HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
 use crate::tenant::is_canonical_serving_tenant_key;
 
-/// A single tenant's (or the default) token/request-per-minute policy,
-/// plus optional per-model rules layered on top. At most one model rule
-/// matches per request — rules never stack with each other, only with
-/// the tenant-global limits.
+/// One tenant's per-minute limits and model rules; a request meets the tenant-wide limits and at
+/// most one model rule, in the default policy too.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TenantPolicySpec {
-    /// Canonical tenant key (e.g. `auth:team-red`). Must be `None` on
-    /// [`RateLimitYaml::default_policy`] and `Some` on every entry in
-    /// [`RateLimitYaml::tenants`]. Written only when present: the default
-    /// policy carries no `tenant_key` on the wire, as the document's
-    /// schema says.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tenant_key: Option<String>,
     pub tokens_per_minute: u32,
@@ -33,11 +17,9 @@ pub struct TenantPolicySpec {
     pub model_rules: Vec<ModelRuleSpec>,
 }
 
-/// A per-model rate-limit rule layered on top of the tenant-global limits.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ModelRuleSpec {
-    /// Stable identifier, unique within the tenant. `[A-Za-z0-9._-]+`.
     pub rule_id: String,
     pub matcher: ModelMatcherSpec,
     pub tokens_per_minute: u32,
@@ -51,8 +33,6 @@ pub enum ModelMatcherSpec {
     Prefix { value: String },
 }
 
-/// The YAML file `--tenant-rate-limit-config <path>` names, as read from
-/// disk at startup.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RateLimitYaml {
@@ -122,9 +102,6 @@ fn validate_policy(label: &str, spec: &TenantPolicySpec) -> Result<(), RateLimit
     }
 
     let mut seen_rule_ids = HashSet::new();
-    // Owned rather than borrowed: this only runs once at startup, so the
-    // clones are irrelevant, and it sidesteps borrowing two different
-    // locals (`seen_exact`/`seen_prefix`) through the same match arm.
     let mut seen_exact: HashMap<String, String> = HashMap::new();
     let mut seen_prefix: HashMap<String, String> = HashMap::new();
 
@@ -165,11 +142,7 @@ fn validate_policy(label: &str, spec: &TenantPolicySpec) -> Result<(), RateLimit
                 rule_id: rule.rule_id.clone(),
             });
         }
-        // A padded value (e.g. `"gpt-4 "`) would compile verbatim and never
-        // match a real request's model id — `matching_rule` does raw
-        // `HashMap::get`/`starts_with` checks against the model id as
-        // reported by the request, which is never padded — so the rule
-        // would silently never apply.
+        // `matching_rule` compares verbatim, so padding can silently miss unpadded model IDs.
         if trimmed_value != value {
             return Err(RateLimitConfigError::PaddedMatcherValue {
                 label: label.to_string(),
@@ -190,9 +163,8 @@ fn validate_policy(label: &str, spec: &TenantPolicySpec) -> Result<(), RateLimit
 }
 
 impl RateLimitYaml {
-    /// Positive limits, unique tenant keys, unique+valid rule ids per
-    /// tenant, no duplicate exact/prefix matcher within a tenant, no empty
-    /// matcher value. Rejects at load time rather than at first use.
+    /// Checks the document at load time: tenant keys present, canonical and unique, no key on the
+    /// default policy, and every policy's limits valid.
     pub fn validate(&self) -> Result<(), RateLimitConfigError> {
         if self.default_policy.tenant_key.is_some() {
             return Err(RateLimitConfigError::DefaultPolicyHasTenantKey);
@@ -205,27 +177,16 @@ impl RateLimitYaml {
                 return Err(RateLimitConfigError::MissingTenantKey { index });
             };
             let trimmed = tenant_key.trim();
-            // Empty/whitespace-only is functionally the same as missing: it
-            // would compile into a `TenantKey` that can never match a real
-            // resolved tenant identity (those are always `auth:`/`header:`/
-            // `ip:`-prefixed or `anonymous`), so the entry would silently
-            // never apply to anything.
+            // Blank, padded or noncanonical keys (e.g. a bare auth ID) would compile verbatim
+            // and miss serving requests. Those tenants could silently fall back to the default.
             if trimmed.is_empty() {
                 return Err(RateLimitConfigError::MissingTenantKey { index });
             }
-            // A padded key (leading/trailing whitespace, no surrounding
-            // quotes involved) would compile verbatim into `TenantKey` via
-            // `TenantKey::from`, but resolved auth/header tenant keys are
-            // always canonicalized without surrounding whitespace — the
-            // override would silently never be found, and the tenant
-            // falls back to the default policy instead.
             if trimmed != tenant_key {
                 return Err(RateLimitConfigError::PaddedTenantKey {
                     tenant_key: tenant_key.to_string(),
                 });
             }
-            // E.g. a bare tenant_id copy-pasted from tenant_api_keys,
-            // missing its auth: prefix — can never match a real tenant.
             if !is_canonical_serving_tenant_key(tenant_key) {
                 return Err(RateLimitConfigError::NonCanonicalTenantKey {
                     tenant_key: tenant_key.to_string(),

@@ -1,0 +1,15 @@
+# The first binding takes every request and keeps the workers of a
+# context length that none states. A binding's labels choose no request,
+# so the catch-all behind it never takes one.
+apiVersion: smg.policy/v1
+view:
+  labels: [max_model_len=8192]
+profiles:
+  rr:
+    pick: round-robin
+bindings:
+  - match: { model: "*" }
+    labels: [max_model_len=8192]
+    profile: rr
+  - match: { model: "*" }
+    profile: rr

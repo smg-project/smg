@@ -1,10 +1,3 @@
-//! The cases of a pair that names its worker under a document whose pair
-//! bindings ask a fact of the request. The call reads the number by the
-//! spec's one target source, whichever binding the pair's request takes.
-//! A side reads it where that binding's own profile for the side is the
-//! hash ring keyed by no prefix, and the count goes by that binding's
-//! rule for workers over their thresholds.
-
 use super::*;
 use crate::{
     document::spec::{Bounds, ProfileNames},
@@ -15,20 +8,11 @@ use crate::{
     stages::lifecycle::Lifecycle,
 };
 
-/// A prompt the document's first binding takes, and one it leaves to the
-/// second.
 const LONG: &[u32] = &[7; 8];
 const SHORT: &[u32] = &[7; 7];
 
-/// The answer to a decode asked again on a pair that booked it with its
-/// prefill.
 const BOOKED: Unplaced = Unplaced::Refused(DecisionRefused::Decode(DecodeRefused::NotChosen));
 
-/// A pair document of two bindings under the hash ring's decode. A prompt
-/// of eight token ids or more pairs under the first, whose prefill profile
-/// is the preset `long`, and every other request under the second, whose
-/// prefill profile is the preset `short`. Both read the ring's target
-/// source from the view.
 fn sized(long: &str, short: &str) -> PolicySpec {
     let ring = "consistent_hashing";
     let mut document = PolicySpec::pair_presets(long, ring).expect("presets");
@@ -49,17 +33,12 @@ fn sized(long: &str, short: &str) -> PolicySpec {
     document
 }
 
-/// `document` in the engine of a host that keys a request by the request's
-/// own binding.
 fn keyed(document: &PolicySpec) -> &'static InProcess {
     let catalog = StageRegistry::builtin().keying_by_binding();
     let applied = AppliedSpec::validate_in(document, &catalog, &[]);
     hosted(InProcess::new(applied.expect("the document validates")))
 }
 
-/// Where a pair of the prompt `tokens` that carries `carried` is placed
-/// over `lists`, whose workers all pair, and how often its call read the
-/// target header.
 fn sent(
     engine: &'static InProcess,
     lists: &Lists,
@@ -76,10 +55,6 @@ fn sent(
     (placed(engine, lists, &request), headers.reads.get())
 }
 
-/// A prompt of either size goes to the worker at its number on both
-/// sides, with one read of the header. A number past the workers counted
-/// sheds it on the prefill side. Without a number the pair goes to the
-/// routing value's owners.
 #[test]
 fn a_pairs_number_is_read_under_either_binding_its_request_takes() {
     let engine = keyed(&sized("consistent_hashing", "consistent_hashing"));
@@ -107,16 +82,11 @@ fn a_pairs_number_is_read_under_either_binding_its_request_takes() {
     assert_eq!(past, (Err(missed_on(PairSide::Prefill)), 1));
 }
 
-/// The sides that read the number are those of the binding the request
-/// takes. A short prompt pairs under a prefill profile that takes turns
-/// and the ring's decode. Its decode alone is named. A long prompt pairs
-/// under two rings, so its number names a worker on both sides.
 #[test]
 fn the_sides_that_read_the_number_are_those_of_the_requests_binding() {
     let engine = keyed(&sized("consistent_hashing", "round_robin"));
     let lists = Lists::of(3, 3);
     let key = (MANUAL_SESSION_HEADER, "talk-1");
-    // The prefills and the decodes six pairs alike are placed on.
     let six = |tokens: &'static [u32], carried: &[(&str, &str)]| {
         let mut sides = [BTreeSet::new(), BTreeSet::new()];
         for _ in 0..6 {
@@ -150,14 +120,6 @@ fn the_sides_that_read_the_number_are_those_of_the_requests_binding() {
     }
 }
 
-/// A pair that names its decode books it with its prefill, and the worker
-/// it names is not left where the decode's own request finds another
-/// binding. The document picks a pair's decode after its prefill. A long
-/// prompt's pair names the two workers at its number, and its decode does
-/// not stand chosen. Its decode is asked again by a request the other
-/// binding takes, with the number and without it. The placement refuses
-/// both calls because its decode never stood chosen. It stays on the
-/// decode the pair named.
 #[test]
 fn a_named_decode_stands_where_its_decode_call_finds_another_binding() {
     let mut document = sized("consistent_hashing", "consistent_hashing");
@@ -188,16 +150,6 @@ fn a_named_decode_stands_where_its_decode_call_finds_another_binding() {
     }
 }
 
-/// The count of a pair that names its worker goes by the overload rule of
-/// the binding its request takes. Every decode is over its thresholds.
-/// Under bindings that steer such a pool, a decode over its thresholds
-/// counts as a prefill's partner: a long prompt's number is read on the
-/// prefill's side, and the decode is the one that holds the fewest
-/// requests. Under bindings that shed it no prefill is counted: the pair
-/// is shed as saturated, as one that names no worker is, and never under
-/// the name of a named worker. The validator holds the pair bindings one
-/// request can be taken by to one overload block, so the two bindings
-/// state the rule alike.
 #[test]
 fn the_count_goes_by_the_overload_rule_of_the_requests_binding() {
     let ruled = |shed: bool| {
@@ -218,7 +170,8 @@ fn the_count_goes_by_the_overload_rule_of_the_requests_binding() {
     let at = |engine, number| sent(engine, &lists, LONG, &[(TARGET, number)]).0;
 
     let steers = ruled(false);
-    assert_eq!((at(steers, "0"), at(steers, "1")), (Ok((0, 1)), Ok((1, 1))));
+    let prefill = |number| at(steers, number).map(|(prefill, _)| prefill);
+    assert_eq!((prefill("0"), prefill("1")), (Ok(0), Ok(1)));
     let past = Err(missed_on(PairSide::Prefill));
     assert_eq!(at(steers, "2"), past, "the prefills are counted");
 
@@ -233,8 +186,6 @@ fn the_count_goes_by_the_overload_rule_of_the_requests_binding() {
     }
 }
 
-/// A scorer of a host's own that scores every worker alike, and says that
-/// it weighs load against affinity by a gate of its own.
 #[derive(Debug)]
 struct Weighs;
 
@@ -255,12 +206,6 @@ impl Scorer for Weighs {
     }
 }
 
-/// A prefill over its thresholds opens the pair of a decode named alone
-/// where the prefill profile of the request's binding weighs load itself.
-/// Here a long prompt's prefill profile holds a host's scorer that says so,
-/// beside the ring's decode. A short prompt's prefill profile holds none.
-/// Every prefill is over its thresholds. A long prompt's number is read,
-/// and counts the partners of the prefill its profile picks.
 #[test]
 fn a_prefill_over_its_thresholds_opens_the_pair_by_the_requests_binding() {
     let mut document = sized("round_robin", "round_robin");

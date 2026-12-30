@@ -1,0 +1,17 @@
+# One budget of ten requests a minute across both gateways, enforced.
+# Under a controller, the controller keeps one counter for the whole amount
+# and ignores share: auto.
+apiVersion: smg.policy/v1
+profiles:
+  default:
+    pick: round-robin
+admissions:
+  ten:
+    rate_limits:
+      - by: admission
+        requests_per_minute: 10
+        mode: enforce
+bindings:
+  - match: { model: "*" }
+    profile: default
+    admission: ten

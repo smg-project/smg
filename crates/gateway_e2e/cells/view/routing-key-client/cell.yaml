@@ -1,0 +1,16 @@
+shows: A client source's key pins no session, so one client's requests take the workers in turn, while one session's stay on one worker.
+
+workers:
+  - name: a
+  - name: b
+
+script:
+  # One after the other: never two in flight, so the rule's cap never
+  # moves the key.
+  - send: { as: session, count: 4, headers: { x-conv: talk-1 } }
+  # One client value, four times: pinned, they would all go to one worker.
+  - send: { as: client, count: 4, headers: { x-client: browser-1 } }
+
+expect:
+  - answers: { of: session, status: 200, one_worker: true }
+  - answers: { of: client, status: 200, worker: { a: 2, b: 2 } }

@@ -1,41 +1,7 @@
-//! The recorder of the sticky routing-key override where one key comes as a
-//! single request and as a pair: a pool of single workers beside a prefill
-//! pool and a decode pool of the pair placement recorder's own shape
-//! ([`super`]), under one registry and one sticky map, as a gateway of many
-//! routers holds them (`create_igw_routers` in `routers/factory.rs`). Every
-//! worker of the three pools serves the sheet's two models. A row
-//! names the main policy, which places a single request, the two side
-//! policies, the override's assignment mode, and a sequence of steps: a
-//! single request, a token count, a pair, a worker that stops or starts
-//! being routable, the requests a pool holds, and the requests of one key
-//! in flight on a pool's workers. Each request is answered by the worker or
-//! the pair it was placed on.
-//!
-//! A single request is placed among the single workers
-//! (`select_single` over the regular pool). A token count is a single
-//! request too, placed among the prefill workers
-//! (`route_messages_count_tokens` in `routers/http/pd_router.rs`): its key
-//! travels in the header alone. A pair asks the registry once a role
-//! (`pair_pass` in `placement.rs`).
-//!
-//! The override tags a key by its model and its role, single, prefill or
-//! decode (`PolicyRegistry::select_sticky`), so one key holds three pins
-//! apart in one map, and a single request and a token count read one of
-//! them over two pools. The count a cap reads is the worker's own count of
-//! the key's text, whatever the role of the requests that hold it: a step
-//! states it a pool at a time.
-//!
-//! A sequence row is recorded twenty times from fresh pools, fresh policies
-//! and a fresh map and must come out the same each time; a drawn row
-//! records how often each single worker took the row's last request over
-//! its draws.
-//!
-//! To record this sheet again:
-//!
-//! ```text
-//! CLASSIC_ROWS_OUT=<dir> CLASSIC_ROWS_COMMIT=<commit> \
-//!   cargo test -p smg --lib classic_pair_select_rows::classic_sticky_families_rows -- --ignored --nocapture
-//! ```
+//! Single requests, token counts and pairs share one registry and sticky map, as in
+//! `create_igw_routers`; a pair's prefill pin is separate, but both roles share the worker's count
+//! for the key. Run: `CLASSIC_ROWS_OUT=<dir> CLASSIC_ROWS_COMMIT=<commit> cargo test -p smg --lib
+//! classic_pair_select_rows::classic_sticky_families_rows -- --ignored --nocapture`.
 
 use std::sync::Arc;
 
@@ -63,13 +29,10 @@ use crate::{
     },
 };
 
-/// The fewest requests in flight decides: no draw, no state.
 const BY_COUNT: &str = "power_of_two:least_requests";
 
-/// A second model every worker of a row serves beside the sheet's own.
 const OTHER: &str = "n";
 
-/// A pool of the row.
 #[derive(Clone, Copy, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum Pool {
@@ -81,38 +44,25 @@ enum Pool {
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum Step {
-    /// One single request, placed among the single workers: the routing
-    /// key its header carries, if it carries one, the key of its own id,
-    /// if it states one, and its model.
     Single {
         key: Option<&'static str>,
         #[serde(skip_serializing_if = "Option::is_none")]
         id: Option<&'static str>,
         model: &'static str,
     },
-    /// One token count, a single request placed among the prefill
-    /// workers: the routing key its header carries, and its model.
     Count {
         key: Option<&'static str>,
         model: &'static str,
     },
-    /// One pair: its key, the key of its own id and its model, as a single
-    /// request states them.
     Pair {
         key: Option<&'static str>,
         #[serde(skip_serializing_if = "Option::is_none")]
         id: Option<&'static str>,
         model: &'static str,
     },
-    /// A worker of a pool stops being routable.
     Down(Pool, usize),
-    /// The worker is routable again.
     Up(Pool, usize),
-    /// The requests the router holds on each worker of a pool, from here
-    /// on.
     Loads(Pool, Vec<u32>),
-    /// The requests of one routing key in flight on each worker of a pool,
-    /// from here on: the count the override's cap reads.
     Held {
         key: &'static str,
         pool: Pool,
@@ -120,37 +70,26 @@ enum Step {
     },
 }
 
-/// Where one request went.
 #[derive(Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum Went {
-    /// A single request or a token count: the worker's place in the pool
-    /// it was placed among.
     Worker(usize),
-    /// A pair: the prefill's place in its pool, then the decode's.
     Pair(usize, usize),
 }
 
 #[derive(Serialize)]
 #[serde(rename_all = "snake_case")]
 enum Outcome {
-    /// Where each request went, in order.
     Sequence(Vec<Went>),
-    /// How often each single worker took the row's last request, a single
-    /// one, over `draws` runs of the row.
     Counts { draws: u32, workers: Vec<u32> },
 }
 
 #[derive(Serialize)]
 struct Row {
     name: &'static str,
-    /// The main policy, in its configuration spelling: it places a single
-    /// request and a token count.
     policy: &'static str,
-    /// Each side's policy, in its configuration spelling.
     prefill_policy: &'static str,
     decode_policy: &'static str,
-    /// The sticky map's assignment mode, in its configuration spelling.
     assignment: &'static str,
     singles: Vec<Member>,
     prefills: Vec<Member>,
@@ -159,7 +98,6 @@ struct Row {
     outcome: Outcome,
 }
 
-/// A row before its outcome is recorded.
 struct Families {
     cell: Cell,
     policy: &'static str,
@@ -168,8 +106,6 @@ struct Families {
     steps: Vec<Step>,
 }
 
-/// One single worker of a row: a regular worker over HTTP that serves the
-/// sheet's two models, in the row's starting state.
 fn single_worker(place: usize, member: Member) -> Arc<dyn Worker> {
     let cards = [MODEL, OTHER].map(ModelCard::new).to_vec();
     let worker = BasicWorkerBuilder::from_spec(WorkerSpec::new(format!("http://s{place}:8000")))
@@ -190,11 +126,6 @@ fn single_worker(place: usize, member: Member) -> Arc<dyn Worker> {
 }
 
 impl Families {
-    /// The pair placement recorder's bed in the row's starting state with
-    /// the row's single workers registered beside its two pools, and its
-    /// registry built again with the override on: a fresh map under the
-    /// row's assignment mode, the row's main policy and its two side
-    /// policies.
     fn bed(&self) -> (Bed, Vec<Arc<dyn Worker>>) {
         let mut bed = Bed::serving(&self.cell, &[MODEL, OTHER]);
         let singles: Vec<Arc<dyn Worker>> = self
@@ -216,7 +147,6 @@ impl Families {
             "delegate" => ManualAssignmentMode::Delegate,
             other => panic!("{}: no assignment mode {other}", self.cell.name),
         };
-        // No eviction task: a row runs far inside any idle time.
         bed.policies = PolicyRegistry::with_override(
             config_of(self.policy),
             RoutingKeyOverrideConfig {
@@ -235,7 +165,6 @@ impl Families {
         (bed, singles)
     }
 
-    /// One step; a request answers where it was placed.
     fn step(bed: &Bed, singles: &[Arc<dyn Worker>], step: &Step) -> Option<Went> {
         let pool = |pool: Pool| match pool {
             Pool::Single => singles,
@@ -249,8 +178,7 @@ impl Families {
             }
             headers
         };
-        // A single request of `model` placed among `among`, a pool of the
-        // registry: the worker's place in `list`.
+        // `list` must match the pool selected by `among` so the recorded index is pool-relative.
         let alone = |among: RoutingPool,
                      list: &[Arc<dyn Worker>],
                      key: &Option<&'static str>,
@@ -365,8 +293,6 @@ impl Families {
         }
     }
 
-    /// The row's requests, one after another: the same answers in each of
-    /// twenty recordings.
     fn sequence(self) -> Row {
         let first = self.run();
         for _ in 0..19 {
@@ -379,9 +305,6 @@ impl Families {
         self.row(Outcome::Sequence(first))
     }
 
-    /// The row drawn 600,000 times: how often each single worker took its
-    /// last request. A replay draws a hundredth of that, so one deviation
-    /// of the recording is a tenth of a replay's.
     fn drawn(self) -> Row {
         const DRAWS: u32 = 600_000;
         let mut workers = vec![0u32; self.singles.len()];
@@ -398,9 +321,6 @@ impl Families {
     }
 }
 
-/// Three single workers, three prefills and three decodes that name no
-/// transport, each by its requests in flight: every prefill pairs with
-/// every decode. `policies` are the main policy's and the two sides'.
 fn open(
     name: &'static str,
     policies: [&'static str; 3],
@@ -434,7 +354,6 @@ fn open(
     }
 }
 
-/// A single request of `key` for the sheet's model.
 fn single(key: &'static str) -> Step {
     single_of(key, MODEL)
 }
@@ -447,8 +366,6 @@ fn single_of(key: &'static str, model: &'static str) -> Step {
     }
 }
 
-/// A single request whose header carries `key`, if it carries one, and
-/// whose own id gives `id`.
 fn single_by_id(key: Option<&'static str>, id: &'static str) -> Step {
     Step::Single {
         key,
@@ -457,7 +374,6 @@ fn single_by_id(key: Option<&'static str>, id: &'static str) -> Step {
     }
 }
 
-/// A token count of `key` for the sheet's model.
 fn count(key: &'static str) -> Step {
     Step::Count {
         key: Some(key),
@@ -465,7 +381,6 @@ fn count(key: &'static str) -> Step {
     }
 }
 
-/// A pair of `key` for the sheet's model.
 fn pair(key: &'static str) -> Step {
     pair_of(key, MODEL)
 }
@@ -495,16 +410,10 @@ fn rows() -> Vec<Row> {
     use Step::{Down, Up};
     const DELEGATE: &str = "delegate";
     const COUNTS: [&str; 3] = [BY_COUNT, BY_COUNT, BY_COUNT];
-    // Policies that draw: a row whose answers do not draw shows that no
-    // policy was asked.
     const DRAWS: [&str; 3] = ["random", "random", "random"];
-    // Each pool with its second worker the least loaded.
     const SECOND: [[u32; 3]; 3] = [[3, 1, 2], [3, 1, 2], [2, 0, 1]];
     const SECOND_BY_ONE: [[u32; 3]; 3] = [[1, 0, 2], [1, 0, 2], [1, 0, 2]];
     vec![
-        // The pins: a key keeps its single worker and its pair, each under
-        // a pin of its own, whatever the loads say behind its first
-        // requests.
         open(
             "sticky-families-delegate-a-key-keeps-its-worker-and-its-pair-past-the-loads",
             COUNTS,
@@ -525,8 +434,6 @@ fn rows() -> Vec<Row> {
             ],
         )
         .sequence(),
-        // A request with no key is its policy's own, single or paired, and
-        // pins nothing.
         open(
             "sticky-families-a-request-with-no-key-is-each-policys-own",
             COUNTS,
@@ -559,8 +466,6 @@ fn rows() -> Vec<Row> {
             ],
         )
         .sequence(),
-        // One key under two models pins a single worker and a pair for
-        // each.
         open(
             "sticky-families-one-key-pins-apart-under-two-models",
             COUNTS,
@@ -584,8 +489,6 @@ fn rows() -> Vec<Row> {
             ],
         )
         .sequence(),
-        // A key from a single request's own id pins as a header's key
-        // does, and a header's key goes ahead of the id's.
         open(
             "sticky-families-a-key-from-a-single-requests-id-pins-as-a-headers-does-and-behind-it",
             COUNTS,
@@ -602,9 +505,6 @@ fn rows() -> Vec<Row> {
             ],
         )
         .sequence(),
-        // A token count is a single request among the prefill workers: it
-        // reads the pin a single request reads, over another pool, and the
-        // key holds a worker of each.
         open(
             "sticky-families-delegate-a-token-count-pins-beside-the-keys-single-request",
             COUNTS,
@@ -624,9 +524,6 @@ fn rows() -> Vec<Row> {
             ],
         )
         .sequence(),
-        // A token count's pin is no pin of the pair's prefill, and the
-        // pair's is none of the count's: the two roles pin apart on one
-        // pool.
         open(
             "sticky-families-a-token-count-and-a-pairs-prefill-pin-apart-on-one-pool",
             COUNTS,
@@ -643,10 +540,6 @@ fn rows() -> Vec<Row> {
             ],
         )
         .sequence(),
-        // One worker, two roles, one count: two of the key's requests in
-        // flight on a prefill worker place the key's token count again and
-        // the pair's prefill again, each to its policy's pick, which holds
-        // none of them. The decode keeps its pin.
         open(
             "sticky-families-a-prefills-count-of-the-key-is-one-for-a-token-count-and-a-pair",
             COUNTS,
@@ -666,8 +559,6 @@ fn rows() -> Vec<Row> {
             ],
         )
         .sequence(),
-        // The cap on a single worker moves the single request alone: the
-        // pair keeps both pins.
         open(
             "sticky-families-a-single-workers-cap-moves-the-single-request-alone",
             COUNTS,
@@ -687,9 +578,6 @@ fn rows() -> Vec<Row> {
             ],
         )
         .sequence(),
-        // A pinned single worker that stops being routable: under
-        // `delegate` the single request is placed again and the new worker
-        // leads the key's pins for good. No side of the pair moves.
         open(
             "sticky-families-delegate-a-single-worker-down-moves-its-pin-for-good-and-no-side",
             COUNTS,
@@ -707,9 +595,6 @@ fn rows() -> Vec<Row> {
             ],
         )
         .sequence(),
-        // A prefill that stops being routable moves the pair's prefill and
-        // the key's token count, each under its own pin, and no single
-        // worker.
         open(
             "sticky-families-delegate-a-prefill-down-moves-the-pairs-prefill-and-the-token-count",
             COUNTS,
@@ -729,9 +614,6 @@ fn rows() -> Vec<Row> {
             ],
         )
         .sequence(),
-        // The map's own modes place a key seen first in each pool, and the
-        // policies, which draw, are asked nothing. A token count joins
-        // behind the key's single worker.
         open(
             "sticky-families-min-load-a-new-key-takes-each-pools-least-load-and-keeps-it",
             DRAWS,
@@ -753,8 +635,6 @@ fn rows() -> Vec<Row> {
             ],
         )
         .sequence(),
-        // Under the map's own assignment the worker placed next joins
-        // behind the first, which leads again once it is routable.
         open(
             "sticky-families-min-load-a-single-worker-down-lends-the-key-another-until-it-is-back",
             DRAWS,
@@ -772,9 +652,6 @@ fn rows() -> Vec<Row> {
             ],
         )
         .sequence(),
-        // The fewest keys in flight decide in each pool, whatever the
-        // loads: the keys other requests hold on each worker are stated
-        // first.
         open(
             "sticky-families-min-group-a-new-key-takes-each-pools-fewest-keys",
             DRAWS,
@@ -796,8 +673,6 @@ fn rows() -> Vec<Row> {
             ],
         )
         .sequence(),
-        // Under the `random` mode a key's single request is drawn among
-        // the single workers, whatever pair the key holds.
         open(
             "sticky-families-random-a-keys-single-request-is-drawn-beside-its-pair",
             COUNTS,
@@ -809,11 +684,6 @@ fn rows() -> Vec<Row> {
     ]
 }
 
-/// Every worker of a row's three pools serves the sheet's two models. The
-/// gateway's own lookup gives a pair of a model the workers that serve it
-/// alone, while this recorder hands every pair the bed's one index: a pool
-/// that served one model would record the other's pairs over workers the
-/// gateway never gives them.
 #[test]
 fn every_pool_of_a_row_serves_the_sheets_two_models() {
     let row = open("a-bed", [BY_COUNT; 3], "delegate", [[0; 3]; 3], Vec::new());

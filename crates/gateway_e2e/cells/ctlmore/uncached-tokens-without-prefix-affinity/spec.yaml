@@ -1,0 +1,18 @@
+# Under a remote controller, match.uncached_tokens opens KV-event streams without prefix-affinity.
+apiVersion: smg.policy/v1
+view:
+  labels: [max_context_length=65536, max_context_length=32768]
+profiles:
+  warm:
+    filter: [healthy]
+    pick: round-robin
+  cold:
+    filter: [healthy]
+    pick: round-robin
+bindings:
+  - match: { model: "*", uncached_tokens: { max: 32 } }
+    labels: [max_context_length=65536]
+    profile: warm
+  - match: { model: "*" }
+    labels: [max_context_length=32768]
+    profile: cold

@@ -1,0 +1,9 @@
+# One round-robin profile takes both models: each model's workers turn in a
+# rotation of their own.
+apiVersion: smg.policy/v1
+profiles:
+  rr:
+    pick: round-robin
+bindings:
+  - match: { model: "*" }
+    profile: rr

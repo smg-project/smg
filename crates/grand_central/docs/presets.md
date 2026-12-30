@@ -76,9 +76,9 @@ The [preset constructors](../src/document/spec/presets.rs) build them.
 
 ## Each preset's spec
 
-The ring presets list their sources under `view.routing_key`, and `manual` names its header in its sessions rule.
+The ring presets and `manual` list their sources under `view.routing_key`.
 The host resolves a key from them and supplies it: a header in a `DecideRequest` alone creates no key.
-[Keys and shadows](embedding.md#keys-and-shadows-a-hosts-calls) has the calls.
+[Keys and compare profiles](embedding.md#keys-and-compare-profiles-a-hosts-calls) has the calls.
 
 ### `random`
 
@@ -185,6 +185,7 @@ The scorer favors the key's owner on a hash ring, then the ring's next members.
   The next three items are for a request that names none.
 
 - The key's source is the header `x-smg-routing-key`.
+  While the binding steers among regular workers, this session key keeps its owner even when the worker reaches an overload threshold.
 
 - With no such key the scorer takes the client's key.
   That key's source is `x-forwarded-for`, or `cookie` where the request carries no `x-forwarded-for`.
@@ -210,7 +211,9 @@ view:
 profiles:
   consistent_hashing:
     filter: [healthy, not-overloaded, not-tried]
-    score: [consistent-hash]
+    score:
+      - consistent-hash:
+          session_key_keeps_overloaded_owner: true
     pick: best
 bindings:
   - match: { model: "*" }
@@ -243,7 +246,7 @@ The ring places a request by its routing key, or by its prompt's prefix where it
 - A load bound can pass the key's owner over: [`consistent-hash`](stages.md#consistent-hash) has its two parameters.
 
 - `least-requests` places a request when no key can be used.
-  [A ring that holds a key across the overload veto](policy-spec.md#a-ring-that-holds-a-key-across-the-overload-veto) has a ring's other rules.
+  A prefix ring cannot set [`session_key_keeps_overloaded_owner`](policy-spec.md#a-ring-that-holds-a-key-across-the-overload-veto) to `true`.
 
 - A binding can name a sessions rule to pin the key of `x-smg-routing-key`.
   It pins no prefix's key.
@@ -292,13 +295,15 @@ The profile names no scorer.
 apiVersion: smg.policy/v1
 view:
   headers: [x-smg-routing-key]
+  routing_key:
+    sources:
+      - header: x-smg-routing-key
 profiles:
   manual:
     filter: [healthy, not-overloaded, not-tried]
     pick: manual
 sessions:
   manual:
-    sticky_header: x-smg-routing-key
     assignment: random
     ttl_s: 14400
     sweep_s: 60

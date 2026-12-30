@@ -32,7 +32,8 @@ on:
       - crates/symphony/**
       - crates/response_template/**
       - model_gateway/src/routers/grpc/**
-      - model_gateway/tests/bellwether_*.rs
+      - model_gateway/integration/tests/bellwether_*.rs
+      - model_gateway/integration/Cargo.toml
       - model_gateway/Cargo.toml
       - Cargo.toml
       - Cargo.lock
@@ -56,7 +57,8 @@ on:
       - crates/symphony/**
       - crates/response_template/**
       - model_gateway/src/routers/grpc/**
-      - model_gateway/tests/bellwether_*.rs
+      - model_gateway/integration/tests/bellwether_*.rs
+      - model_gateway/integration/Cargo.toml
       - model_gateway/Cargo.toml
       - Cargo.toml
       - Cargo.lock
@@ -257,7 +259,7 @@ jobs:
           path: |
             crates/tokenizer/.tokenizer_cache/bellwether
             model_gateway/.tokenizer_cache/bellwether
-          key: bellwether-tokenizers-shared-${{ hashFiles('.bellwether/fixtures-plain/*/manifest.toml', 'model_gateway/tests/bellwether_*.rs', 'crates/tokenizer/tests/bellwether_*.rs') }}
+          key: bellwether-tokenizers-shared-${{ hashFiles('.bellwether/fixtures-plain/*/manifest.toml', 'model_gateway/integration/tests/bellwether_*.rs', 'crates/tokenizer/tests/bellwether_*.rs') }}
           restore-keys: |
             bellwether-tokenizers-
 
@@ -273,7 +275,7 @@ jobs:
           path: |
             crates/tokenizer/.tokenizer_cache/bellwether
             model_gateway/.tokenizer_cache/bellwether
-          key: bellwether-tokenizers-shared-${{ hashFiles('.bellwether/fixtures-plain/*/manifest.toml', 'model_gateway/tests/bellwether_*.rs', 'crates/tokenizer/tests/bellwether_*.rs') }}
+          key: bellwether-tokenizers-shared-${{ hashFiles('.bellwether/fixtures-plain/*/manifest.toml', 'model_gateway/integration/tests/bellwether_*.rs', 'crates/tokenizer/tests/bellwether_*.rs') }}
           restore-keys: |
             bellwether-tokenizers-
 
@@ -295,13 +297,20 @@ jobs:
         run: |
           set -euo pipefail
           shared=model_gateway/.tokenizer_cache/bellwether
-          mirror=crates/tokenizer/.tokenizer_cache/bellwether
-          mkdir -p "$shared" "$(dirname "$mirror")"
-          if [ -d "$mirror" ] && ! [ -L "$mirror" ]; then
-            rm -r "$mirror"
-          fi
-          [ -L "$mirror" ] || ln -s "../../../$shared" "$mirror"
-          ls -ld "$mirror"
+          mkdir -p "$shared"
+          for pair in \
+            "crates/tokenizer/.tokenizer_cache/bellwether:../../../$shared" \
+            "model_gateway/integration/.tokenizer_cache/bellwether:../../.tokenizer_cache/bellwether"
+          do
+            mirror=${pair%%:*}
+            target=${pair#*:}
+            mkdir -p "$(dirname "$mirror")"
+            if [ -d "$mirror" ] && ! [ -L "$mirror" ]; then
+              rm -r "$mirror"
+            fi
+            [ -L "$mirror" ] || ln -s "$target" "$mirror"
+            ls -ld "$mirror"
+          done
 
       # One build for the test targets, so they build with the same features
       # (the tokenizer files are downloaded over the TLS backend the gateway
@@ -366,15 +375,15 @@ jobs:
           # `smg/tokenizers-v1` the opt-in pipeline serves most models' encodes
           # and the native encoder goes unchecked against the recorded prompts
           # (the opt-in pipeline keeps its own lane in scripts/ci_rust_tests.sh).
-          cargo test -p llm-tokenizer -p smg -p smg-symphony --test 'bellwether_*' --no-run
+          cargo test -p llm-tokenizer -p smg-gateway-tests -p smg-symphony --test 'bellwether_*' --no-run
           cargo test -p smg-response-template --features symphony --lib --test layout --no-run
           targets=()
-          for file in crates/symphony/tests/bellwether_*.rs model_gateway/tests/bellwether_*.rs crates/tokenizer/tests/bellwether_*.rs; do
+          for file in crates/symphony/tests/bellwether_*.rs model_gateway/integration/tests/bellwether_*.rs crates/tokenizer/tests/bellwether_*.rs; do
             targets+=("$(basename "$file" .rs)")
           done
           declare -A pid
           for target in "${targets[@]}"; do
-            cargo test -p llm-tokenizer -p smg -p smg-symphony --test "$target" -- --nocapture \
+            cargo test -p llm-tokenizer -p smg-gateway-tests -p smg-symphony --test "$target" -- --nocapture \
               > "$RUNNER_TEMP/$target.log" 2>&1 &
             pid[$target]=$!
           done

@@ -1,5 +1,3 @@
-//! The vLLM wire's batch message under the rule.
-
 use super::{Batch, Kept};
 use crate::vllm_proto::{tensor_data::Payload, MultimodalInputs};
 
@@ -105,8 +103,6 @@ mod tests {
         }
     }
 
-    /// The inline grid stays with its key-list entries; the pixels, a grid in
-    /// shared memory and a non-grid tensor go.
     #[test]
     fn keeps_the_inline_grids_alone() {
         let stripped = identity(&batch()).expect("an identity");
@@ -119,8 +115,6 @@ mod tests {
         assert_eq!(stripped.mm_hashes, vec!["h0", "h1"]);
     }
 
-    /// A flat grid rides with its inline sizes tensor; without an inline sizes
-    /// tensor it is dropped rather than left unsliceable.
     #[test]
     fn a_flat_grid_needs_its_inline_sizes() {
         let mut mm = batch();
@@ -145,9 +139,6 @@ mod tests {
         assert!(without_sizes.flat_keys.is_empty());
     }
 
-    /// The fields the rule carries as they are survive the cut: the token
-    /// id, the modality, the placeholders, the hashes and the encoder
-    /// input's key.
     #[test]
     fn the_passthrough_fields_survive() {
         let mut mm = batch();
@@ -172,7 +163,6 @@ mod tests {
         assert_eq!(stripped.encoder_input_key.as_deref(), Some("patches"));
     }
 
-    /// A hash-less batch has no identity worth keeping.
     #[test]
     fn a_hash_less_batch_has_no_identity() {
         let mut mm = batch();

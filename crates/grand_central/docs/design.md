@@ -6,9 +6,7 @@ The README beside this folder is the user's first page (the gateway's three mode
 A policy document's fields stand on a page of their own, [`policy-spec.md`](policy-spec.md), and [`REFERENCE.md`](../REFERENCE.md) holds the rest of the guide.
 This file is the design.
 
-It describes the crate as it stands on main and what is planned.
-It was read whole at commit `882be6f4f` (2026-11-22).
-Four subjects were read again at commit `ce421ddd3` (2026-11-23): the gateway's option (sections 1 and 9), who sends a worker's data (4.3, 4.5, 10.1 and 10.2), the one engine (5.7) and a gateway under a controller (11).
+It describes the crate and what is planned.
 Every part has one of three marks:
 
 - **[built]**: on main as described.
@@ -204,6 +202,7 @@ Moved to [`design-status.md`](design-status.md#16-the-order-of-work).
 
 The next shape of the policy document stands on [`design-target-spec.md`](design-target-spec.md), and [`full-spec.md`](full-spec.md) shows that document whole, in one file.
 Main now uses one `profile` key, holds workers to the binding's `labels` and requires each tenant a binding or canary names to be listed.
+The engine reads the [priority table and tenant priorities](policy-spec.md#tenants).
 In short:
 
 - One filter, `has-capacity`, asks whether a worker is overloaded, and it reads load limits.
@@ -215,8 +214,6 @@ In short:
   What a document writes is enforced: the key `mode` goes.
 
 - A rate limit is each tenant's own budget.
-
-- One table under `view` says how a request's priority is read.
 
 - A block `refusal` states the status and the headers of a refusal, at each place that refuses.
 

@@ -1,8 +1,4 @@
-//! A `PolicyPlugin` served in the test's process: one server per test over a
-//! Unix socket in a directory of its own (or TCP under mutual TLS), on a
-//! runtime of its own so the test's thread stays the deciding thread. A test
-//! sets how the plugin answers ([`Script`]) between decisions and reads what
-//! it was sent ([`Seen`]).
+//! Each in-process `PolicyPlugin` has its own runtime so the test thread can make decisions.
 
 use std::{
     net::SocketAddr,
@@ -33,49 +29,41 @@ pub const SCORE: u32 = proto::Stage::Score as u32;
 pub const PICK: u32 = proto::Stage::Pick as u32;
 pub const ALL: u32 = FILTER | SCORE | PICK;
 
-/// What the plugin does with a frame.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Behaviour {
-    /// The filter keeps the healthy rows, a score falls with the row's
-    /// in-flight count, the pick is the surviving row with the fewest in
-    /// flight; asked for the pick alone, the surviving row (a combined score
-    /// at or above zero) with the lowest combined score, which no native
-    /// picker would choose.
     #[default]
     Honest,
-    /// The filter keeps row 0 alone and the pick is row 0: the most loaded
-    /// row of the tests' pools, which no built-in stage would leave.
+    /// Keep and pick only row 0, the busiest here. With all stages native, the least busy row wins.
     KeepFirst,
-    /// A score that rises with the row's in-flight count: the most loaded
-    /// row scores highest, the opposite of the built-in scorer.
+    /// More in-flight requests score higher, reversing the built-in scorer's preference.
     ScoreMostLoaded,
     /// Honest scores with a tie band in thousandths.
     ScoreBand(u16),
     /// Declines these stages for this reason and answers the rest.
     Decline { stages: u32, reason: i32 },
-    /// Answers with no field at all.
+    /// Send a reply with no stage answers.
     Unanswered,
-    /// Never answers.
+    /// Leave the stream open without replying to the frame.
     Silent,
-    /// A surviving position past the candidates.
+    /// Name the first position past the pool and omit the pick.
     SurvivorOutOfRange,
-    /// A surviving position named twice.
+    /// Repeat position 0 and omit the pick.
     SurvivorTwice,
     /// One score too few.
     ScoreCount,
-    /// A score that is not a number.
+    /// Replace only the first score with NaN, if present.
     ScoreNan,
-    /// A band that is not a number.
+    /// Pair honest scores with a NaN tie band.
     BandNan,
-    /// A band above one.
+    /// A finite tie band above the maximum of 1.
     BandAboveOne,
-    /// A band below zero.
+    /// A finite tie band below the minimum of 0.
     BandBelowZero,
-    /// A band with a named decline of the scorer.
+    /// Send a tie band even though the scorer declined as not applicable.
     BandWithScoreDecline,
-    /// A band without scores.
+    /// Send a tie band without scores or a decline.
     BandWithoutScores,
-    /// A pick outside the plugin's own survivors.
+    /// Keep row 0 alone but pick row 1.
     PickOutsideOwnSurvivors,
     /// Asked for the pick alone: a row the frame marked as dropped.
     PickDroppedRow,
@@ -83,12 +71,10 @@ pub enum Behaviour {
     PickFirst,
     /// Declines the filter and fills its field too.
     DeclinedAndAnswered,
-    /// Ends the response stream instead of answering.
+    /// End the response stream in place of a decision. See `Script::end_status`.
     EndStream,
 }
 
-/// A gate a hello's ack waits at until a case opens it: an order two
-/// streams settle in is the case's own, at any load.
 #[derive(Clone, Debug)]
 pub struct Gate(Arc<Semaphore>);
 
@@ -99,42 +85,30 @@ impl Default for Gate {
 }
 
 impl Gate {
-    /// Every ack that waits here goes, and a later one does not wait.
     pub fn open(&self) {
         self.0.close();
     }
 
     async fn opened(&self) {
-        // No permit is ever given: the wait ends when the gate is closed.
+        // Opening the gate closes the semaphore, waking waiters without granting permits.
         let _ = self.0.acquire().await;
     }
 }
 
-/// How the plugin answers; a test changes it between decisions.
 #[derive(Clone, Debug)]
 pub struct Script {
     pub behaviour: Behaviour,
-    /// Waits this long before an answer.
     pub delay: Duration,
-    /// Waits this long before the hello's ack.
     pub hello_delay: Duration,
-    /// When set: the hello's ack waits until the gate is opened.
     pub hello_gate: Option<Gate>,
-    /// The ack: `ok`, its error, the version it names and the stages it
-    /// claims.
     pub ack_ok: bool,
     pub ack_error: String,
     pub ack_protocol: u32,
     pub implements: u32,
-    /// Counter increments every answer carries.
     pub counters: Vec<(u32, u64)>,
-    /// Keeps nothing it is sent: a bench's frames and events are millions.
+    /// Skip frames and events in `Seen` but keep hellos. Benchmarks can send millions of frames.
     pub forget: bool,
-    /// With `EndStream`: the status's words a `Decide` stream ends with,
-    /// when not empty; a clean end otherwise.
     pub end_status: String,
-    /// When not empty: the `Observe` call is answered at its next message
-    /// with an Ack that carries these words.
     pub observe_ack: String,
 }
 
@@ -157,16 +131,13 @@ impl Default for Script {
     }
 }
 
-/// What the plugin was sent.
 #[derive(Debug, Default)]
 pub struct Seen {
     pub hellos: Vec<proto::PluginHello>,
     pub frames: Vec<proto::PluginDecide>,
     pub observe_hellos: Vec<proto::PluginHello>,
     pub events: Vec<proto::LifecycleEvent>,
-    /// `Decide` streams whose request side ended.
     pub ended_streams: u32,
-    /// `Observe` calls answered with their Ack.
     pub acked_observes: u32,
 }
 
@@ -174,7 +145,6 @@ pub struct Seen {
 struct Shared {
     script: Arc<Mutex<Script>>,
     seen: Arc<Mutex<Seen>>,
-    /// One task per `Decide` stream, gone with the served plugin.
     streams: Arc<Mutex<JoinSet<()>>>,
 }
 
@@ -188,7 +158,6 @@ fn healthy(c: &proto::Candidate) -> bool {
     c.health & (proto::HealthFlag::Healthy as u32) != 0
 }
 
-/// The honest answer to `frame`: each asked stage's own field.
 fn honest(frame: &proto::PluginDecide) -> proto::PluginDecision {
     let asked = frame.stages;
     let pick_only = !frame.scores_in.is_empty();
@@ -239,7 +208,6 @@ fn honest(frame: &proto::PluginDecide) -> proto::PluginDecision {
     plugin_decision
 }
 
-/// The scripted answer to `frame`; `None` for no answer at all.
 fn answer(frame: &proto::PluginDecide, script: &Script) -> Option<proto::PluginDecision> {
     let count = frame.candidates.len() as u32;
     let mut out = honest(frame);
@@ -377,9 +345,7 @@ fn answer(frame: &proto::PluginDecide, script: &Script) -> Option<proto::PluginD
     Some(out)
 }
 
-/// Waits `delay` when the script sets one. The timer counts in whole
-/// milliseconds and rounds up, so a sleep of zero would hold every answer
-/// for up to one.
+/// The timer rounds up to whole milliseconds, so even a zero sleep could cost 1 ms.
 async fn pause(delay: Duration) {
     if !delay.is_zero() {
         tokio::time::sleep(delay).await;
@@ -427,9 +393,6 @@ impl PolicyPlugin for Shared {
                             lock(&shared.seen).frames.push(frame);
                         }
                         if script.behaviour == Behaviour::EndStream {
-                            // The response stream ends with its sender, after
-                            // the delay an answer would wait: cleanly, or
-                            // with the status the script names.
                             pause(script.delay).await;
                             if !script.end_status.is_empty() {
                                 let status = Status::internal(script.end_status);
@@ -500,19 +463,14 @@ impl PolicyPlugin for Shared {
     }
 }
 
-/// The server's side of mutual TLS: its identity and the authority that
-/// signs its clients, PEM.
 pub struct ServerTls {
     pub cert_pem: String,
     pub key_pem: String,
     pub client_ca_pem: String,
 }
 
-/// One served plugin; dropped, its server and every stream go.
 pub struct TestPlugin {
-    /// The Unix socket's path (empty for the TLS server).
     pub socket: PathBuf,
-    /// The TLS server's address.
     pub address: Option<SocketAddr>,
     shared: Shared,
     _dir: tempfile::TempDir,
@@ -528,7 +486,6 @@ impl TestPlugin {
             .expect("the test plugin's runtime")
     }
 
-    /// Serves a plugin on a Unix socket in a fresh directory.
     pub fn serve() -> Self {
         let dir = tempfile::tempdir().expect("a directory for the socket");
         let socket = dir.path().join("plugin.sock");
@@ -554,9 +511,7 @@ impl TestPlugin {
         }
     }
 
-    /// Serves a plugin on a loopback port under mutual TLS.
     pub fn serve_tls(tls: &ServerTls) -> Self {
-        // The process TLS provider, as a served plugin installs its own.
         let _ = ring::default_provider().install_default();
         let dir = tempfile::tempdir().expect("a directory");
         let runtime = Self::runtime();
@@ -586,7 +541,6 @@ impl TestPlugin {
         }
     }
 
-    /// Changes how the plugin answers from the next frame on.
     pub fn script(&self, change: impl FnOnce(&mut Script)) {
         change(&mut lock(&self.shared.script));
     }
@@ -595,17 +549,14 @@ impl TestPlugin {
         self.script(|s| s.behaviour = behaviour);
     }
 
-    /// What the plugin was sent so far.
     pub fn seen(&self) -> MutexGuard<'_, Seen> {
         lock(&self.shared.seen)
     }
 
-    /// The frames the plugin was sent so far.
     pub fn frames(&self) -> usize {
         self.seen().frames.len()
     }
 
-    /// Stops the server: every stream ends and the socket refuses.
     pub fn stop(&mut self) {
         if let Some(runtime) = self.runtime.take() {
             runtime.shutdown_background();
@@ -622,7 +573,7 @@ impl Drop for TestPlugin {
     }
 }
 
-/// Waits (at most five seconds) until `ready` holds; whether it did.
+/// Requested sleeps total at most five seconds. Elapsed time may be longer.
 pub fn eventually(mut ready: impl FnMut() -> bool) -> bool {
     for _ in 0..5_000 {
         if ready() {

@@ -148,11 +148,19 @@ def read_remainders_setting(environ: Mapping[str, str] | None = None) -> str:
         raise ServicerConfigError(str(error)) from None
 
 
-def default_kv_events_json(endpoint: str) -> str:
+def default_kv_events_json(endpoint: str, replay_endpoint: str | None = None) -> str:
     """What a launcher without --kv-events-config gets under the Rust servicer,
     as TokenSpeed's server args carry it (JSON text): the ZMQ publisher at
-    ``endpoint``, with TokenSpeed's own defaults for the rest (the topic)."""
-    return json.dumps({"enable_kv_cache_events": True, "publisher": "zmq", "endpoint": endpoint})
+    ``endpoint`` and optional replay ROUTER at ``replay_endpoint``, with
+    TokenSpeed's own defaults for the rest (the topic)."""
+    config: dict[str, Any] = {
+        "enable_kv_cache_events": True,
+        "publisher": "zmq",
+        "endpoint": endpoint,
+    }
+    if replay_endpoint:
+        config["replay_endpoint"] = replay_endpoint
+    return json.dumps(config)
 
 
 def add_servicer_impl_argument(parser: argparse.ArgumentParser) -> bool:
@@ -417,9 +425,7 @@ def server_facts(server_args: Any) -> dict[str, Any]:
             settled.resolve_model_defaults()
             grammar_backend = tokenspeed_grammar_backend(settled)
     grammar_backend_entry(args_dict, grammar_backend)
-    # The vocabulary of structural-tag nodes that backend takes, when the
-    # xgrammar installed beside the engine predates the current one: the
-    # Router spells such a worker's structural tags in the older vocabulary.
+    # The vocabulary of structural-tag nodes that backend takes.
     structural_tag_vocabulary_entry(args_dict, grammar_backend)
     # The encode role's worker names its own address in every encode request
     # (the Rust servicer reads it off these args, next to the bootstrap port).
@@ -551,6 +557,7 @@ def default_kv_events_config(
         ranks=EngineConfigView(server_args).server_args.attention_dp_size or 1,
         unless=unless or (lambda: kv_events_unpublishable(server_args, model_config)),
         exclude=exclude,
+        replay=True,
     )
 
 

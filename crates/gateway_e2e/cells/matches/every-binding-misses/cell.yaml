@@ -1,0 +1,33 @@
+shows: A request for which no binding's fields hold is refused with 501 no_policy_plan_for_model and no retry hint, and reaches no worker.
+
+workers:
+  - name: a
+
+script:
+  # One request each binding takes: the model has bindings that serve.
+  - send: { as: gold, count: 1, headers: { x-tier: gold } }
+  - send: { as: long, count: 2, prompt_tokens: 1000 }
+  # A short prompt of another tier holds for neither.
+  - send: { as: missed, count: 4, headers: { x-tier: silver }, prompt_tokens: 100 }
+
+expect:
+  - answers: { of: gold, status: 200 }
+  - answers: { of: long, status: 200 }
+  # As a request of a model no binding names: refused with a 501 under the
+  # code `no_policy_plan_for_model`, with no retry hint.
+  - answers:
+      of: missed
+      status: 501
+      code: no_policy_plan_for_model
+      headers:
+        retry-after: { present: false }
+  - metric:
+      name: smg_worker_selection_total
+      labels: { policy: listed }
+      is: 1
+  - metric:
+      name: smg_worker_selection_total
+      labels: { policy: long }
+      is: 2
+  # The 1 + 2 served; none of the 4 refused.
+  - received: { a: 3 }
