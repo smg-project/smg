@@ -3391,7 +3391,10 @@ fn leading_coverage_words_are_read_at_once_as_one_by_one() {
                 before[index] | if index < len { expected[index] } else { 0 }
             });
             assert_eq!(both, expected, "{laid} of {held} words, {len} added");
+            coverage.or_into(&mut both[..len]);
+            assert_eq!(both, expected, "{laid} of {held} words, {len} added again");
         }
+        assert_eq!(slab.chunk_bytes(), slab_chunk_bytes(held.max(laid)));
     }
 }
 
