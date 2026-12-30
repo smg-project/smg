@@ -2504,28 +2504,30 @@ async fn a_label_refresh_updates_every_card_of_a_multi_model_worker_while_keepin
         .register(Arc::clone(&worker))
         .unwrap();
 
-    // Rebuild on an unrelated label first so the next refresh proves explicit fields survived.
-    let unrelated = labels_of(&[
+    // First move a field no card pins (`hf_model_type`) with the pinned labels unchanged, so the
+    // next refresh proves explicit fields survive a rebuild whose cards changed.
+    let first = labels_of(&[
         ("context_length", "4096"),
         ("tool_parser", "qwen3"),
+        ("model_type", "llama"),
         ("tier", "warm"),
     ]);
-    let mut refresh = make_refresh_context(Arc::clone(&app_ctx), worker, unrelated);
+    let mut refresh = make_refresh_context(Arc::clone(&app_ctx), worker, first);
     step_succeeds(UpdateWorkerPropertiesStep.execute(&mut refresh).await);
     let rebuilt = app_ctx.worker_registry.get_by_url(url).unwrap();
     assert_eq!(
         rebuilt
-            .metadata()
-            .spec
-            .labels
-            .get("tier")
-            .map(String::as_str),
-        Some("warm")
+            .models()
+            .iter()
+            .map(|c| c.hf_model_type.as_deref())
+            .collect::<Vec<_>>(),
+        [Some("llama"), Some("llama")]
     );
 
     let fresh = labels_of(&[
         ("context_length", "8192"),
         ("tool_parser", "steptml"),
+        ("model_type", "llama"),
         ("tier", "warm"),
     ]);
     let mut refresh = make_refresh_context(Arc::clone(&app_ctx), rebuilt, fresh);

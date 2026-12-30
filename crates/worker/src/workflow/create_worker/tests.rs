@@ -1047,6 +1047,15 @@ async fn multi_model_worker_logs_malformed_shared_label_once() {
         &[("num_labels", "abc")],
     )
     .await;
+    run(
+        "http://warn-malformed-after-count:8000",
+        vec![
+            ModelCard::new("model-a").with_num_labels(2),
+            ModelCard::new("model-b"),
+        ],
+        &[("id2label_json", "not json")],
+    )
+    .await;
 
     logs_assert(|lines: &[&str]| {
         for (worker, needle) in [
@@ -1055,9 +1064,21 @@ async fn multi_model_worker_logs_malformed_shared_label_once() {
             ("worker=http://warn-secondary:8000", "label=context_length"),
             (
                 "worker=http://warn-secondary:8000",
-                "does not name classes 0..num_labels",
+                "num_labels=3 model=model-b",
+            ),
+            (
+                "worker=http://warn-secondary:8000",
+                "num_labels=3 model=model-c",
             ),
             ("worker=http://warn-secondary-num:8000", "label=num_labels"),
+            (
+                "worker=http://warn-malformed-after-count:8000",
+                "num_labels=2 model=model-a",
+            ),
+            (
+                "worker=http://warn-malformed-after-count:8000",
+                "skipped an unusable class label",
+            ),
         ] {
             let count = lines
                 .iter()

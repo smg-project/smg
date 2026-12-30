@@ -96,7 +96,7 @@ impl<H: WorkflowHost> StepExecutor<WorkerRegistrationWorkflowData<H>> for Create
             model_id
         };
 
-        let (worker_models, explicit_card_fields) =
+        let (worker_models, explicit_fields) =
             build_worker_models(model_id, config, &labels, &settings.model_aliases);
         let runtime_type = match context.data.detected_runtime_type.as_deref() {
             Some(s) => s.parse::<RuntimeType>().unwrap_or(config.runtime_type),
@@ -269,9 +269,7 @@ impl<H: WorkflowHost> StepExecutor<WorkerRegistrationWorkflowData<H>> for Create
                 if let Some(ref slot) = zmq_rank_connection {
                     builder = builder.shared_engine_connection(Arc::clone(slot));
                 }
-                builder
-                    .explicit_card_fields
-                    .clone_from(&explicit_card_fields);
+                builder.explicit_card_fields.clone_from(&explicit_fields);
                 builder = builder.connect_signal_tx(registry.connect_signal_sender());
 
                 Arc::new(builder.build()) as Arc<dyn Worker>
@@ -495,11 +493,15 @@ pub fn resolve_model_id<'a>(
 /// Upper bound on `LABEL_0..LABEL_{n-1}` entries synthesized from a `num_labels` label.
 pub const MAX_SYNTHETIC_CLASS_LABELS: u32 = 4_096;
 
-// Bits for `warn_once`: 1 = window labels, 2 = id2label_json, 4 = num_labels.
-fn warn_once<'a>(warn: Option<&mut (&'a str, u8)>, bit: u8) -> Option<&'a str> {
+const WARN_WINDOW: u8 = 1;
+const WARN_ID2LABEL: u8 = 2;
+const WARN_NUM_LABELS: u8 = 4;
+
+// Marks `family` logged; call only before a warning or a label-only check (`first_count`).
+fn warn_once<'a>(warn: Option<&mut (&'a str, u8)>, family: u8) -> Option<&'a str> {
     let (worker, seen) = warn?;
-    (*seen & bit == 0).then(|| {
-        *seen |= bit;
+    (*seen & family == 0).then(|| {
+        *seen |= family;
         *worker
     })
 }
@@ -534,8 +536,7 @@ fn build_worker_models(
     labels: &HashMap<String, String>,
     model_aliases: &HashMap<String, String>,
 ) -> (crate::worker::WorkerModels, Vec<ExplicitCardFields>) {
-    let name = config.redacted_url();
-    let cards = config.models.all();
+    let (name, cards) = (config.redacted_url(), config.models.all());
     let matched = cards
         .iter()
         .position(|c| c.id == model_id)
@@ -744,14 +745,14 @@ fn card_from_labels(
     } else if card.num_labels > 0 {
         if let Some(id2label) = compatible_id2label(labels, card.num_labels) {
             card.id2label = id2label;
-        } else if let Some(worker) = labels
-            .get("id2label_json")
-            .filter(|s| !s.is_empty())
-            .and_then(|_| warn_once(warn.as_deref_mut(), 2))
+        } else if let Some((worker, _)) = warn
+            .as_deref()
+            .filter(|_| labels.get("id2label_json").is_some_and(|s| !s.is_empty()))
         {
             warn!(
                 %worker,
                 num_labels = card.num_labels,
+                model = %card.id,
                 "skipped an id2label_json label that does not name classes 0..num_labels"
             );
         }
@@ -760,7 +761,8 @@ fn card_from_labels(
     }
 
     if card.context_length.is_none() {
-        card.context_length = first_count(labels, &CONTEXT_WINDOW_LABELS, warn_once(warn, 1));
+        card.context_length =
+            first_count(labels, &CONTEXT_WINDOW_LABELS, warn_once(warn, WARN_WINDOW));
     }
 
     if card.tokenizer_path.is_none() {
@@ -803,7 +805,8 @@ fn class_labels(
         if let Some(id2label) = parse_id2label_json(json) {
             return Some(id2label);
         }
-        warn_skipped_class_label(warn_once(warn.as_deref_mut(), 2), "id2label_json", json);
+        let worker = warn_once(warn.as_deref_mut(), WARN_ID2LABEL);
+        warn_skipped_class_label(worker, "id2label_json", json);
     }
     let raw = labels.get("num_labels").filter(|s| !s.is_empty())?;
     if let Some(n) = raw
@@ -815,12 +818,12 @@ fn class_labels(
         {
             return Some((0..n).map(|i| (i, format!("LABEL_{i}"))).collect());
         }
-        if let Some(worker) = warn_once(warn, 4) {
+        if let Some(worker) = warn_once(warn, WARN_NUM_LABELS) {
             warn!(%worker, num_labels = n, cards, "num_labels exceeds worker synthetic class-label budget; leaving classes unnamed");
         }
         return None;
     }
-    warn_skipped_class_label(warn_once(warn, 4), "num_labels", raw);
+    warn_skipped_class_label(warn_once(warn, WARN_NUM_LABELS), "num_labels", raw);
     None
 }
 
