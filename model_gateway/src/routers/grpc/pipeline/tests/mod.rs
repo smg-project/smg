@@ -2355,6 +2355,9 @@ fn a_failed_first_connect_is_a_503_that_charges_the_worker_and_its_error_metric(
                     "the answer names the worker's address: {body}"
                 );
                 assert_eq!(dead.circuit_breaker_state(), CircuitState::Closed);
+                let expects_cooldown =
+                    matches!(mode, Mode::Regular) && !matches!(kind, ConnectKind::Unobservable);
+                assert_eq!(dead.is_available(), !expects_cooldown);
 
                 let second =
                     run_completion(pipeline.clone(), Arc::clone(&components), &retry).await;
@@ -2662,6 +2665,8 @@ fn a_connect_the_gateway_refuses_itself_is_no_failure_of_the_worker() {
                     CircuitState::Closed,
                     "{refusal}"
                 );
+                assert!(worker.is_available(), "{refusal}");
+                assert_eq!(worker.stall_reason(), None, "{refusal}");
             });
         });
         let rendered = recorder.handle().render();
@@ -2670,6 +2675,380 @@ fn a_connect_the_gateway_refuses_itself_is_no_failure_of_the_worker() {
             "{refusal}: refused connect must not count as a worker error:\n{rendered}"
         );
     }
+}
+
+#[tokio::test]
+async fn a_failed_first_connect_takes_a_regular_grpc_worker_out_of_rotation() {
+    use smg_worker::{
+        connection::engine::{EngineConnectError, EngineConnection, EngineConnector, ZmqLink},
+        runtime::StallReason,
+        test_support::{NoEngine, RefusedAddress},
+    };
+
+    use crate::routers::grpc::{
+        backend_client::{BackendConnector, Fronting},
+        testing::{peer_ending, PeerEnd},
+    };
+
+    #[derive(Debug)]
+    struct StubFront;
+
+    #[async_trait::async_trait]
+    impl EngineConnector for StubFront {
+        async fn connect_grpc(
+            &self,
+            _: &str,
+            _: RuntimeType,
+        ) -> Result<Arc<dyn EngineConnection>, EngineConnectError> {
+            Ok(Arc::new(NoEngine))
+        }
+
+        async fn connect_zmq(&self, link: ZmqLink) -> Result<Arc<dyn EngineConnection>, String> {
+            BackendConnector::shared().connect_zmq(link).await
+        }
+
+        async fn dial_grpc(&self, _: &str, _: Duration) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    #[derive(Debug)]
+    struct TimingOutConnector;
+
+    #[async_trait::async_trait]
+    impl EngineConnector for TimingOutConnector {
+        async fn connect_grpc(
+            &self,
+            _: &str,
+            _: RuntimeType,
+        ) -> Result<Arc<dyn EngineConnection>, EngineConnectError> {
+            Err(EngineConnectError::failed("connect timed out"))
+        }
+
+        async fn connect_zmq(&self, link: ZmqLink) -> Result<Arc<dyn EngineConnection>, String> {
+            BackendConnector::shared().connect_zmq(link).await
+        }
+
+        async fn dial_grpc(&self, _: &str, _: Duration) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    enum Case {
+        StockRefusedAfterGoodPoll,
+        DialTimeout,
+        FrontedDies,
+        FrontedResetsWithFailedPoll,
+        FrontedGoawayWithFailedPoll,
+    }
+
+    for (label, case, cools_down) in [
+        ("stock refused", Case::StockRefusedAfterGoodPoll, true),
+        ("dial timeout", Case::DialTimeout, true),
+        ("fronted dies", Case::FrontedDies, true),
+        ("fronted resets", Case::FrontedResetsWithFailedPoll, false),
+        ("fronted goaway", Case::FrontedGoawayWithFailedPoll, false),
+    ] {
+        let closed = RefusedAddress::reserve();
+        let url = match case {
+            Case::StockRefusedAfterGoodPoll | Case::DialTimeout => {
+                format!("grpc://127.0.0.1:{}", closed.port())
+            }
+            Case::FrontedDies => peer_ending(PeerEnd::Dies).await,
+            Case::FrontedResetsWithFailedPoll => peer_ending(PeerEnd::ResetsTheStream).await,
+            Case::FrontedGoawayWithFailedPoll => peer_ending(PeerEnd::RefusesByGoaway).await,
+        };
+        let mut builder = BasicWorkerBuilder::new(&url)
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Grpc)
+            .runtime_type(RuntimeType::TokenSpeed)
+            .model(ModelCard::new(MODEL))
+            .circuit_breaker_config(CircuitBreakerConfig {
+                failure_threshold: 5,
+                success_threshold: 1,
+                timeout_duration: Duration::from_secs(60),
+                window_duration: Duration::from_secs(60),
+            })
+            .health_config(HealthCheckConfig {
+                disable_health_check: true,
+                ..Default::default()
+            });
+        match case {
+            Case::DialTimeout => {
+                builder = builder.engine_connector(Arc::new(TimingOutConnector));
+            }
+            Case::FrontedDies
+            | Case::FrontedResetsWithFailedPoll
+            | Case::FrontedGoawayWithFailedPoll => {
+                builder = builder.engine_connector(Fronting::around(Arc::new(StubFront)));
+            }
+            Case::StockRefusedAfterGoodPoll => {}
+        }
+        let worker: Arc<dyn Worker> = Arc::new(builder.build());
+        let state = worker.runtime_state().expect("basic worker runtime");
+        match case {
+            Case::StockRefusedAfterGoodPoll => state.note_load_record(),
+            Case::FrontedResetsWithFailedPoll | Case::FrontedGoawayWithFailedPoll => {
+                state.note_transport_failure();
+            }
+            Case::DialTimeout | Case::FrontedDies => {}
+        }
+
+        let registry = Arc::new(WorkerRegistry::new());
+        registry.register(Arc::clone(&worker)).expect("register");
+        let pipeline = completion_pipeline(&registry, Mode::Regular);
+        let components = components(Arc::clone(&registry)).await;
+        let retry = fast_retry_config(1);
+
+        let first = run_completion(pipeline.clone(), Arc::clone(&components), &retry).await;
+        assert_eq!(
+            first.status(),
+            http::StatusCode::SERVICE_UNAVAILABLE,
+            "{label}"
+        );
+        assert_eq!(
+            error::extract_error_code_from_response(&first),
+            "get_backend_client_failed",
+            "{label}"
+        );
+        assert_eq!(worker.is_available(), !cools_down, "{label}");
+        assert_eq!(
+            worker.stall_reason(),
+            cools_down.then_some(StallReason::Unreachable),
+            "{label}"
+        );
+
+        if matches!(case, Case::StockRefusedAfterGoodPoll) {
+            let live_port = spawn_stub(GatedScheduler::default()).await;
+            register_worker(&registry, live_port, WorkerType::Regular);
+            let next = run_completion(pipeline, components, &retry).await;
+            assert_eq!(next.status(), http::StatusCode::OK, "survivor serves next");
+        }
+    }
+}
+
+#[tokio::test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "bounded test fixture; aborted before exit"
+)]
+async fn queued_requests_behind_a_failed_first_connect_cool_down_the_worker() {
+    use smg_grpc_client::h2;
+    use smg_worker::{
+        connection::engine::{EngineConnectError, EngineConnection, EngineConnector, ZmqLink},
+        identity::error::WorkerError,
+        runtime::StallReason,
+        test_support::NoEngine,
+    };
+    use tokio::sync::Notify;
+
+    use crate::routers::grpc::{
+        backend_client::{get_backend_client, BackendConnector, Fronting},
+        common::stages::acquire_clients,
+        context::WorkerSelection,
+    };
+
+    #[derive(Debug)]
+    struct GatedFail {
+        connects: AtomicUsize,
+        entered: Arc<Notify>,
+        release: Arc<Notify>,
+    }
+
+    #[async_trait::async_trait]
+    impl EngineConnector for GatedFail {
+        async fn connect_grpc(
+            &self,
+            _: &str,
+            _: RuntimeType,
+        ) -> Result<Arc<dyn EngineConnection>, EngineConnectError> {
+            let n = self.connects.fetch_add(1, Ordering::SeqCst) + 1;
+            if n == 1 {
+                self.entered.notify_one();
+                let _ = tokio::time::timeout(CASE_CAP, self.release.notified()).await;
+            }
+            Err(EngineConnectError::failed("connection refused"))
+        }
+
+        async fn connect_zmq(&self, link: ZmqLink) -> Result<Arc<dyn EngineConnection>, String> {
+            BackendConnector::shared().connect_zmq(link).await
+        }
+
+        async fn dial_grpc(&self, _: &str, _: Duration) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    #[derive(Debug)]
+    struct StubFront;
+
+    #[async_trait::async_trait]
+    impl EngineConnector for StubFront {
+        async fn connect_grpc(
+            &self,
+            _: &str,
+            _: RuntimeType,
+        ) -> Result<Arc<dyn EngineConnection>, EngineConnectError> {
+            Ok(Arc::new(NoEngine))
+        }
+
+        async fn connect_zmq(&self, link: ZmqLink) -> Result<Arc<dyn EngineConnection>, String> {
+            BackendConnector::shared().connect_zmq(link).await
+        }
+
+        async fn dial_grpc(&self, _: &str, _: Duration) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    let make_worker = |url: &str, connector: Arc<dyn EngineConnector>| -> Arc<dyn Worker> {
+        Arc::new(
+            BasicWorkerBuilder::new(url)
+                .worker_type(WorkerType::Regular)
+                .connection_mode(ConnectionMode::Grpc)
+                .runtime_type(RuntimeType::TokenSpeed)
+                .model(ModelCard::new(MODEL))
+                .circuit_breaker_config(CircuitBreakerConfig {
+                    failure_threshold: 5,
+                    success_threshold: 1,
+                    timeout_duration: Duration::from_secs(60),
+                    window_duration: Duration::from_secs(60),
+                })
+                .health_config(HealthCheckConfig {
+                    disable_health_check: true,
+                    ..Default::default()
+                })
+                .engine_connector(connector)
+                .build(),
+        )
+    };
+
+    // Stock dial failure: leader dials directly (never starts cooldown) while the queued waiter
+    // runs through `acquire_clients`; the waiter replays the failure without redialing and starts
+    // cooldown.
+    let stock_entered = Arc::new(Notify::new());
+    let stock_release = Arc::new(Notify::new());
+    let slow = Arc::new(GatedFail {
+        connects: AtomicUsize::new(0),
+        entered: Arc::clone(&stock_entered),
+        release: Arc::clone(&stock_release),
+    });
+    let stock = make_worker(
+        "grpc://127.0.0.1:1",
+        Arc::clone(&slow) as Arc<dyn EngineConnector>,
+    );
+    let stock_sel = WorkerSelection::Single {
+        worker: Arc::clone(&stock).into(),
+    };
+    let stock_leader = tokio::spawn({
+        let w = Arc::clone(&stock);
+        async move { w.engine_connection().await }
+    });
+    tokio::time::timeout(CASE_CAP, stock_entered.notified())
+        .await
+        .expect("stock leader enters dial");
+    let mut stock_waiter = std::pin::pin!(acquire_clients(&stock_sel, MODEL, false));
+    assert!(
+        futures::poll!(stock_waiter.as_mut()).is_pending(),
+        "stock waiter must queue on the worker's cell before release"
+    );
+    stock_release.notify_one();
+    let leader_err = tokio::time::timeout(CASE_CAP, stock_leader)
+        .await
+        .expect("stock leader finishes")
+        .expect("stock leader join")
+        .err()
+        .expect("stock dial must fail");
+    assert!(
+        matches!(leader_err, WorkerError::NetworkError { .. }),
+        "{leader_err:?}"
+    );
+    let resp = tokio::time::timeout(CASE_CAP, stock_waiter)
+        .await
+        .expect("stock waiter finishes")
+        .err()
+        .expect("stock waiter must fail with 503");
+    assert_eq!(resp.status(), http::StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        error::extract_error_code_from_response(&resp),
+        "get_backend_client_failed"
+    );
+    assert_eq!(slow.connects.load(Ordering::SeqCst), 1);
+    assert!(!stock.is_available());
+    assert_eq!(stock.stall_reason(), Some(StallReason::Unreachable));
+
+    // Fronted back health call drops connection while a second caller is queued on `Fronted::make`:
+    // the listener keeps accepting to catch any redial, the leader calls `get_backend_client`
+    // (no cooldown), and the queued waiter runs through `acquire_clients` and starts cooldown.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let url = format!("grpc://{}", listener.local_addr().expect("addr"));
+    let accepts = Arc::new(AtomicUsize::new(0));
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let accepts_task = Arc::clone(&accepts);
+    let entered_task = Arc::clone(&entered);
+    let release_task = Arc::clone(&release);
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((socket, _)) = listener.accept().await else {
+                break;
+            };
+            let n = accepts_task.fetch_add(1, Ordering::SeqCst) + 1;
+            if n == 1 {
+                let mut peer = h2::server::handshake(socket).await.expect("handshake");
+                let call = peer.accept().await.expect("call").expect("stream");
+                entered_task.notify_one();
+                let _ = tokio::time::timeout(CASE_CAP, release_task.notified()).await;
+                drop((call, peer));
+            } else {
+                drop(socket);
+            }
+        }
+    });
+    let fronted = make_worker(&url, Fronting::around(Arc::new(StubFront)));
+    let fronted_sel = WorkerSelection::Single {
+        worker: Arc::clone(&fronted).into(),
+    };
+    let leader = tokio::spawn({
+        let w = Arc::clone(&fronted);
+        async move { get_backend_client(w.as_ref()).await }
+    });
+    tokio::time::timeout(CASE_CAP, entered.notified())
+        .await
+        .expect("fronted leader reaches back health ask");
+    let mut waiter = std::pin::pin!(acquire_clients(&fronted_sel, MODEL, false));
+    assert!(
+        futures::poll!(waiter.as_mut()).is_pending(),
+        "fronted waiter must queue on Fronted::make before release"
+    );
+    release.notify_one();
+    let e1 = tokio::time::timeout(CASE_CAP, leader)
+        .await
+        .expect("fronted leader finishes")
+        .expect("fronted leader join")
+        .err()
+        .expect("peer dropped connection");
+    assert!(
+        matches!(e1, WorkerError::NetworkError { .. }),
+        "leader behind fronted connection loss must get NetworkError: {e1:?}"
+    );
+    let w_resp = tokio::time::timeout(CASE_CAP, waiter)
+        .await
+        .expect("fronted waiter finishes")
+        .err()
+        .expect("queued waiter must fail with 503");
+    assert_eq!(w_resp.status(), http::StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        error::extract_error_code_from_response(&w_resp),
+        "get_backend_client_failed"
+    );
+    assert_eq!(accepts.load(Ordering::SeqCst), 1);
+    assert!(!fronted.is_available());
+    assert_eq!(fronted.stall_reason(), Some(StallReason::Unreachable));
+    server.abort();
 }
 
 #[tokio::test]
