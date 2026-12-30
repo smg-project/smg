@@ -956,10 +956,16 @@ fn unfinished_escape(rest: &str) -> bool {
     if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
         return false;
     }
-    hex.len() < need
-        || (need == 4
-            && hex.len() == 4
-            && u32::from_str_radix(hex, 16).is_ok_and(|code| (0xd800..=0xdbff).contains(&code)))
+    if hex.len() < need {
+        // A `\U` already past U+10FFFF however it ends never decodes.
+        return need != 8
+            || hex.is_empty()
+            || u32::from_str_radix(hex, 16)
+                .is_ok_and(|value| (value << (4 * (8 - hex.len()))) <= 0x10_ffff);
+    }
+    need == 4
+        && hex.len() == 4
+        && u32::from_str_radix(hex, 16).is_ok_and(|code| (0xd800..=0xdbff).contains(&code))
 }
 
 impl crate::engine::CallAssembler for Assembler {
@@ -1533,7 +1539,7 @@ mod tests {
 
     #[test]
     fn a_member_the_stream_end_cuts_leaves_as_the_calls_own_fragment_and_nothing_as_content() {
-        let cases: [(Dialect, &str, &str, &[&str]); 35] = [
+        let cases: [(Dialect, &str, &str, &[&str]); 45] = [
             (
                 Dialect::OLMO3,
                 "get_weather(city=\"Par",
@@ -1703,6 +1709,66 @@ mod tests {
             ),
             (
                 Dialect::LFM2_5_QUOTED,
+                "[get_weather(city='abc\\xZZtail",
+                r#"{"city": "abc\\xZZtail"#,
+                &[],
+            ),
+            (
+                Dialect::LFM2_5_QUOTED,
+                "[get_weather(city='abc\\x4",
+                r#"{"city": "abc"#,
+                &[],
+            ),
+            (
+                Dialect::LFM2_5_QUOTED,
+                "[get_weather(city='abc\\xZ",
+                r#"{"city": "abc\\xZ"#,
+                &[],
+            ),
+            (
+                Dialect::LFM2_5_QUOTED,
+                "[get_weather(city='abc\\U",
+                r#"{"city": "abc"#,
+                &[],
+            ),
+            (
+                Dialect::LFM2_5_QUOTED,
+                "[get_weather(city='abc\\U0001F6",
+                r#"{"city": "abc"#,
+                &[],
+            ),
+            (
+                Dialect::LFM2_5_QUOTED,
+                "[get_weather(city='abc\\U0010F",
+                r#"{"city": "abc"#,
+                &[],
+            ),
+            (
+                Dialect::LFM2_5_QUOTED,
+                "[get_weather(city='abc\\U1",
+                r#"{"city": "abc\\U1"#,
+                &[],
+            ),
+            (
+                Dialect::LFM2_5_QUOTED,
+                "[get_weather(city='abc\\U0011",
+                r#"{"city": "abc\\U0011"#,
+                &[],
+            ),
+            (
+                Dialect::LFM2_5_QUOTED,
+                "[get_weather(city='abc\\uDC00",
+                r#"{"city": "abc\\uDC00"#,
+                &[],
+            ),
+            (
+                Dialect::OLMO3,
+                "get_weather(city=\"abc\\xZZtail",
+                r#"{"city": "abc\\xZZtail"#,
+                &[],
+            ),
+            (
+                Dialect::LFM2_5,
                 "[get_weather(city='abc\\xZZtail",
                 r#"{"city": "abc\\xZZtail"#,
                 &[],
