@@ -1,0 +1,71 @@
+shows: Sent copies record side-by-side outcomes and latency figures for both live and shadow, and a client disconnect mid-stream cuts the copy and aborts the trial worker too.
+
+workers:
+  - name: live
+    args: [--context-length, "65536", --engine, realistic, --timing, linear, --decode-base-ms, "150", --decode-per-req-ms, "0"]
+  - name: trial
+    args: [--context-length, "32768", --engine, realistic, --timing, linear, --decode-base-ms, "150", --decode-per-req-ms, "0"]
+
+script:
+  - send:
+      as: ok-pair
+      count: 2
+      body: { model: mock-model, max_tokens: 3, stream: true, messages: [{ role: user, content: hello }] }
+  - until:
+      metric:
+        name: smg_mirror_answers_total
+        labels: { model: mock-model, binding: "0", side: shadow, outcome: ok }
+        is: 2
+  - send:
+      as: cut-pair
+      open: true
+      cancel: { after_events: 2 }
+      body: { model: mock-model, max_tokens: 40, stream: true, messages: [{ role: user, content: hello }] }
+  - until:
+      metric:
+        name: smg_mirror_answers_total
+        labels: { model: mock-model, binding: "0", side: shadow, outcome: cut }
+        is: 1
+      within_ms: 4000
+  - until:
+      aborts: { worker: trial, count: 1 }
+      within_ms: 4000
+  - until:
+      metric: { name: smg_worker_requests_active, labels: { worker: "${trial}" }, is: 0 }
+      within_ms: 4000
+
+expect:
+  - answers: { of: ok-pair, status: 200, worker: { live: 2 } }
+  - received: { live: 3, trial: 3 }
+  - metric:
+      name: smg_mirror_answers_total
+      labels: { model: mock-model, binding: "0", side: live, outcome: ok }
+      is: 2
+  - metric:
+      name: smg_mirror_answers_total
+      labels: { model: mock-model, binding: "0", side: shadow, outcome: ok }
+      is: 2
+  - metric:
+      name: smg_mirror_answers_total
+      labels: { model: mock-model, binding: "0", side: live, outcome: cut }
+      is: 1
+  - metric:
+      name: smg_mirror_answers_total
+      labels: { model: mock-model, binding: "0", side: shadow, outcome: cut }
+      is: 1
+  - metric:
+      name: smg_mirror_first_token_seconds_count
+      labels: { model: mock-model, binding: "0", side: live }
+      is: 2
+  - metric:
+      name: smg_mirror_first_token_seconds_count
+      labels: { model: mock-model, binding: "0", side: shadow }
+      is: 2
+  - metric:
+      name: smg_mirror_duration_seconds_count
+      labels: { model: mock-model, binding: "0", side: live }
+      is: 2
+  - metric:
+      name: smg_mirror_duration_seconds_count
+      labels: { model: mock-model, binding: "0", side: shadow }
+      is: 2

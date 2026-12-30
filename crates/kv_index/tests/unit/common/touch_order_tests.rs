@@ -2,7 +2,8 @@
 //! leaves that one the newer of the two, whatever older hits are still running.
 
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
+    rc::Rc,
     sync::{
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         mpsc, Arc,
@@ -14,11 +15,21 @@ use std::{
 use super::super::{intern_tenant, NodeTenants, TenantKey};
 
 thread_local! {
-    static BEFORE_EXCHANGE: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+    pub(crate) static BEFORE_EXCHANGE: RefCell<Option<Box<dyn FnOnce()>>> =
+        const { RefCell::new(None) };
+    /// Where a newer stamp stands, with the lock given up.
+    pub(crate) static BEFORE_SECOND_LOOK: RefCell<Option<Box<dyn FnOnce()>>> =
+        const { RefCell::new(None) };
 }
 
 pub(in super::super) fn before_exchange() {
     if let Some(hook) = BEFORE_EXCHANGE.with(|cell| cell.borrow_mut().take()) {
+        hook();
+    }
+}
+
+pub(in super::super) fn before_second_look() {
+    if let Some(hook) = BEFORE_SECOND_LOOK.with(|cell| cell.borrow_mut().take()) {
         hook();
     }
 }
@@ -92,6 +103,24 @@ impl Leaves {
         let stamp = |leaf: &NodeTenants| leaf.get(&self.key).expect("stamp");
         let (a, b) = (stamp(&self.alpha), stamp(&self.bravo));
         assert!(a != b && (a > b) == alpha, "{case}: alpha {a}, bravo {b}");
+    }
+}
+
+#[test]
+fn a_drawn_touch_gives_the_lock_up_only_where_a_newer_stamp_stands() {
+    for (stamp, is_newer) in [(5, false), (100, true)] {
+        let leaves = Arc::new(Leaves::new(1));
+        let (beside, found) = (Arc::clone(&leaves), Rc::new(Cell::new(None)));
+        let seen = Rc::clone(&found);
+        BEFORE_SECOND_LOOK.with(|cell| {
+            *cell.borrow_mut() = Some(Box::new(move || seen.set(beside.alpha.get(&beside.key))));
+        });
+        let epoch = touch_alpha_beside(&leaves, move |leaves| {
+            leaves.alpha.upsert_max(&leaves.key, stamp);
+        });
+        BEFORE_SECOND_LOOK.with(|cell| *cell.borrow_mut() = None);
+        assert_eq!(found.get(), is_newer.then_some(stamp));
+        assert!(leaves.alpha.get(&leaves.key) >= Some(epoch), "{stamp}");
     }
 }
 

@@ -74,7 +74,7 @@ Over any other it refuses the field as not in this build.
 |---|---|---|
 | `naming_profiles` | It places a request that names a profile with `InProcess::place_overriding`, or asks its controller with `InProcess::place_asked_overriding`, and hands that call the name. | `override: allowed` on a binding. |
 | `naming_peers` | It asks `InProcess::peer_source` as it sends a request to its worker, and sends the peer's name with it. It keeps an index of its workers' cache events. | `peer_reads` in an `index` entry. |
-| `sending_copies` | It asks `InProcess::copied_under` at a request's first send, and sends each copy to a worker that an engine under `PolicySpec::for_copies` picks. [The embedding page](embedding.md#keys-and-compare-profiles-a-hosts-calls) has the steps. | `shadow` on a binding. |
+| `sending_copies` | It asks `InProcess::copied_under` at a request's first send, and sends the copy to a worker that a second engine under `PolicySpec::for_copies` picks. [The embedding page](embedding.md#keys-and-compare-profiles-a-hosts-calls) has the steps. | `shadow` on a binding. |
 | `issuing_session_ids` | It lends each request an `engine::IssuedSession` in `PlaceRequest::issued_session`, which names the header that holds its own id of the request. It hands the issued id to its client. | `issue_session_id` in a sessions rule. |
 | `stating_tenants` | It states each request's tenant in `PlaceRequest::tenant`, as its own check of the caller resolved it, or the tenant's fingerprint in `PlaceRequest::tenant_hash`. | `match.tenant` on a binding, a canary by `tenants`, and a named tenant's `priority` or `max_priority`. |
 | `stating_hosts` | It states how many hosts decide alone under the spec, itself among them, with `InProcess::set_hosts`: ahead of its first request, and again as the count moves. | `share: auto` follows the count. Before the first count, load limits allow one request and rate limits stay shut. Without `stating_hosts` the host takes the whole. |
@@ -93,12 +93,12 @@ Each call takes the catalog by value, and a catalog can say more than one, as in
 
 The SMG gateway says `lending_rings`, `asking_by_placing_calls`, `holding_labels`, `naming_profiles`, `issuing_session_ids` and `stating_tenants`, and `holding_requests` where its priority scheduler is off.
 It also declares `answering_refusal_blocks` and applies the block to rate limits, full queues and queue timeouts.
-When deciding in its own process, it says `counting_worker_load` and `naming_peers`; under a controller address it says `asking_controller` instead.
+When deciding in its own process, it says `counting_worker_load` and `naming_peers`, and `sending_copies` where its HTTP router serves single workers; under a controller address it says `asking_controller` instead.
 
 The standalone service declares `stating_tenants`, `holding_labels`, `keying_by_binding`, `naming_profiles`, `issuing_session_ids`, `holding_requests` and `answering_refusal_blocks` over every catalog.
 Its clients' frames state the tenant, requested priority and key, and it decides every frame through that engine.
 For a custom `refusal` block on a rate limit, scheduler or `has-capacity` filter, the controller sends the block on `Decision.refusal`.
-Neither the gateway nor the service sends copies yet: each clears `sending_copies` from any catalog it is handed.
+A gateway that sends no copies clears `sending_copies` from a catalog it is handed, and so does the service.
 The service holds no worker load guards and clears `counting_worker_load` and `asking_controller`, so it refuses `candidate.in_flight` on a named admission.
 
 `stating_tenants` is said of every request the host places, under any plan.

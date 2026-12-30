@@ -56,7 +56,7 @@ fn copying(percent: u8) -> PolicySpec {
                 "profile":{{"prefill":"live","decode":"live"}}}},
               {{"match":{{"model":"tiny-*"}},"labels":["lane=live"],"profile":"live"}},
               {{"labels":["lane=live"],"profile":"live","sessions":"sticky",
-                "shadow":[{{"labels":["lane=trial"],"percent":{percent}}}]}}]}}"#
+                "shadow":{{"labels":["lane=trial"],"percent":{percent}}}}}]}}"#
     );
     serde_json::from_str(&text).expect("a policy document")
 }
@@ -87,8 +87,7 @@ fn copied_with(
         ..PlaceRequest::of("m", WorkerLists::Single(list.lent()))
     };
     let copied = engine.copied_under(&request);
-    let own = (2, vec![0]);
-    assert!(copied.as_ref().is_none_or(|copied| *copied == own));
+    assert!(copied.is_none_or(|at| at == 2), "{copied:?}");
     copied.is_some()
 }
 
@@ -105,10 +104,10 @@ fn a_copy_is_asked_for_by_the_binding_that_takes_a_single_request() {
         })
     };
     let copied = |engine: &InProcess, model: &str, lists| sent(engine, model, lists, 0, &[]);
-    assert_eq!(copied(&every, "large-1", single), Some((2, vec![0])));
+    assert_eq!(copied(&every, "large-1", single), Some(2));
     assert_eq!(copied(&every, "tiny-1", single), None);
     // The pair's binding passes a single request on.
-    assert_eq!(copied(&every, "small-1", single), Some((2, vec![0])));
+    assert_eq!(copied(&every, "small-1", single), Some(2));
 
     let classes = PartnerClasses::default();
     let pair = PairLists::of(list.lent(), list.lent(), &classes, &Open);
@@ -128,10 +127,7 @@ fn a_copy_is_asked_for_by_the_binding_that_takes_a_single_request() {
 
     let plain = engine(&PolicySpec::preset("random").expect("a preset"));
     assert_eq!(copied(&plain, "large-1", single), None);
-    let copies = copying(100)
-        .for_copies()
-        .next()
-        .expect("a binding has a shadow");
+    let copies = copying(100).for_copies().expect("a binding has a shadow");
     let copies = engine(&copies);
     assert_eq!(copied(&copies, "large-1", single), None, "a copy of a copy");
 }
@@ -174,45 +170,4 @@ fn a_session_the_host_issues_an_id_for_is_copied_from_its_first_request_on() {
         sessions += u32::from(on_the_first);
     }
     assert!((60..=140).contains(&sessions), "{sessions} of 200 sessions");
-}
-
-#[test]
-fn the_sets_of_a_shadow_share_one_draw() {
-    let mut document = copying(10);
-    document.view.labels.push("lane=next".to_owned());
-    document.view.labels.push("lane=twin".to_owned());
-    let own = document.bindings[2].shadow[0].clone();
-    for (lane, percent) in [("lane=next", 30), ("lane=twin", 30)] {
-        let mut set = own.clone();
-        set.labels = vec![lane.to_owned()];
-        set.percent = percent;
-        document.bindings[2].shadow.push(set);
-    }
-    let engine = engine(&document);
-    crate::same_seeds_each_run(0);
-    let list = PublishedList::new(pool(2));
-    let mut copies = [0; 3];
-    for request in 0..600 {
-        // Half of the requests have a routing key.
-        let key = format!("session-{request}");
-        let headers = [(SESSION, key.as_str())];
-        let keyed: &dyn HeaderRead = if request % 2 == 0 { &headers } else { &() };
-        let copied = engine.copied_under(&PlaceRequest {
-            headers: keyed,
-            ..PlaceRequest::of("m", WorkerLists::Single(list.lent()))
-        });
-        let Some((binding, sets)) = copied else {
-            continue;
-        };
-        assert_eq!(binding, 2);
-        assert!(
-            sets == [1, 2] || sets == [0, 1, 2],
-            "two sets with one share get the same requests, and a smaller share some of them: {sets:?}"
-        );
-        for set in sets {
-            copies[set] += 1;
-        }
-    }
-    assert!((130..=230).contains(&copies[1]), "{copies:?}");
-    assert!((30..=95).contains(&copies[0]), "{copies:?}");
 }

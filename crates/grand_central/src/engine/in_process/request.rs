@@ -85,30 +85,26 @@ impl<'a> ByKeptName<'a> {
 }
 
 impl InProcess {
-    /// The binding whose `shadow` gets copies of `request`, and which of its sets get one, each by
-    /// its place in the document. Ask once, at the first send, with the request as it was placed:
-    /// one over a pair's lists and a retry get none. The sets share one draw, and a request with no
-    /// routing key is drawn anew at each call.
+    /// The binding whose `shadow` gets a copy of `request`, by its place in the document. Ask at
+    /// the first send, with the request as it was placed: one over a pair's lists and a retry get
+    /// none. A request with no routing key is drawn anew at each call.
     #[must_use]
-    pub fn copied_under(&self, request: &PlaceRequest<'_>) -> Option<(u32, Vec<usize>)> {
+    pub fn copied_under(&self, request: &PlaceRequest<'_>) -> Option<u32> {
         if !matches!(request.lists, WorkerLists::Single(_)) || request.is_retry() {
             return None;
         }
         let spec = &self.in_force().spec;
-        let (at, shares) = spec.copied_under(request.model)?;
-        let mut drawn = 0;
-        if shares.iter().any(|&percent| percent < 100) {
+        let (at, percent) = spec.copied_under(request.model)?;
+        if percent < 100 {
             let sources = spec.key_sources_at(at);
             let read = ByKeptName::of(request);
             let key = sources.and_then(|sources| sources.session_found(&read, request.request_id));
             let key = key.map_or(0, |(found, _)| found.key.hash);
             let opened = if key == 0 { fresh_seed() } else { key };
-            drawn = Draw::for_stage(opened, "shadow").next_u64() % 100;
+            let drawn = Draw::for_stage(opened, "shadow").next_u64() % 100;
+            return (drawn < u64::from(percent)).then_some(at);
         }
-        let sets = shares.iter().enumerate();
-        let sets = sets.filter(|(_, &percent)| drawn < u64::from(percent));
-        let sets: Vec<_> = sets.map(|(set, _)| set).collect();
-        (!sets.is_empty()).then_some((at, sets))
+        Some(at)
     }
 }
 
@@ -338,6 +334,8 @@ pub struct PlaceRequest<'a> {
     pub asked_again: bool,
     #[cfg(feature = "follower")]
     pub without_controller: Option<super::series::ByHost>,
+    /// A retry keeps a pair already chosen by number. Its headers still select the policy.
+    pub pair_already_targeted: bool,
     pub decode_again: bool,
     pub counted_on_decode: bool,
     pub ring: Option<&'a dyn LentRing>,
@@ -389,6 +387,7 @@ impl<'a> PlaceRequest<'a> {
             asked_again: false,
             #[cfg(feature = "follower")]
             without_controller: None,
+            pair_already_targeted: false,
             decode_again: false,
             counted_on_decode: false,
             ring: None,

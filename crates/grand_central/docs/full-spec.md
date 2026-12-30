@@ -271,9 +271,9 @@ bindings:                          # read in order, and the first match wins; de
     override: locked               # allowed | locked: may a request name the profile that decides it
     compare:                       # a profile's name, or a map by role: it decides beside the live one and is only counted
 
-    shadow:                        # sets of workers that each get a copy of the binding's requests; no gateway sends copies yet
-      - labels: []                 # a worker must carry every label to get the copies; each listed in view.labels
-        percent: 100               # the percent of routing keys whose requests are copied; 1 to 100
+    shadow:                        # the workers that get a copy of the binding's requests, on a host that sends copies
+      labels: []                   # a worker must carry every label to get the copies; each listed in view.labels
+      percent: 100                 # the percent of routing keys whose requests are copied; 1 to 100
 
     canary:                        # a second profile that decides a share of the requests
       profile:                     # a profile's name, or a map of role to profile name

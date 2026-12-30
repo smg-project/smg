@@ -66,6 +66,7 @@ mod policy_explain;
 pub mod posture;
 mod rate_limit_document;
 pub(crate) mod tls;
+pub mod vertex_grpc;
 
 #[cfg(feature = "gateway-api")]
 use smg_service_discovery::DiscoveryHost;
@@ -116,6 +117,7 @@ use crate::{
         logging::LoggingConfig, metrics, metrics::PrometheusConfig, metrics_server, otel_trace,
         runtime_metrics,
     },
+    policies::PolicyRegistry,
     routers::{
         common::{placement, realtime::ws::RealtimeQueryParams, worker_selection::WorkerSelector},
         error as route_error,
@@ -776,19 +778,18 @@ async fn v1_realtime_transcription_session(
 async fn flush_cache(State(state): State<Arc<AppState>>, _req: Request) -> Response {
     let (result, flushed) =
         WorkerManager::flush_cache_all_with_keys(&state.context.worker_registry).await;
-    let cleanup = (!flushed.is_empty()).then(|| {
-        let policies = Arc::clone(&state.context.policy_registry);
-        let urls = flushed.clone();
-        tokio::task::spawn_blocking(move || policies.clear_cache_for_workers(&urls))
-    });
-    finish_flush_cache(Some(&state), result, &flushed, cleanup).await
+    finish_flush_cache(Some(&state), result, &flushed, None).await
 }
 
-async fn flush_controller_cache(state: &AppState, flushed: &[String]) -> Result<bool, String> {
+async fn flush_controller_cache(
+    policies: &PolicyRegistry,
+    remote: bool,
+    flushed: &[String],
+) -> Result<bool, String> {
     use prost::encoding::string::encoded_len;
     use smg_grand_central::service::{client as gc_client, proto::FlushWorkerCacheRequest};
-    let Some(under) = state.context.policy_registry.controller() else {
-        if state.context.router_config.grand_central_address.is_some() {
+    let Some(under) = policies.controller() else {
+        if remote {
             return Err("remote Grand Central controller link is unavailable".to_owned());
         }
         return Ok(false);
@@ -819,14 +820,19 @@ async fn flush_controller_cache(state: &AppState, flushed: &[String]) -> Result<
     Ok(false)
 }
 
-async fn finish_flush_cache(
-    state: Option<&AppState>,
-    result: smg_worker::worker::FlushCacheResult,
+async fn clear_flushed_caches(
+    target: Option<(&Arc<PolicyRegistry>, bool)>,
     flushed: &[String],
     cleanup: Option<tokio::task::JoinHandle<()>>,
-) -> Response {
-    let controller = match state.filter(|_| !flushed.is_empty()) {
-        Some(s) => flush_controller_cache(s, flushed).await,
+) -> (Option<String>, bool) {
+    let target = target.filter(|_| !flushed.is_empty());
+    let cleanup = cleanup.or_else(|| {
+        let (p, u) = (Arc::clone(target?.0), flushed.to_vec());
+        let task = tokio::task::spawn_blocking(move || p.clear_cache_for_workers(&u));
+        Some(task)
+    });
+    let controller = match target {
+        Some((p, remote)) => flush_controller_cache(p, remote, flushed).await,
         None => Ok(false),
     };
     let local = match cleanup {
@@ -838,6 +844,29 @@ async fn finish_flush_cache(
         (Some(l), Some(r)) => Some(format!("{l}; {r}")),
         (l, r) => l.or(r),
     };
+    (err, unsupported)
+}
+
+pub(crate) fn rl_flush_hook(p: &Arc<PolicyRegistry>, remote: bool) -> smg_rl::CacheFlushHook {
+    let p = Arc::clone(p);
+    Arc::new(move |urls| {
+        let p = Arc::clone(&p);
+        Box::pin(async move {
+            let (err, _) = clear_flushed_caches(Some((&p, remote)), &urls, None).await;
+            err.map_or(Ok(()), Err)
+        })
+    })
+}
+
+async fn finish_flush_cache(
+    state: Option<&AppState>,
+    result: smg_worker::worker::FlushCacheResult,
+    flushed: &[String],
+    cleanup: Option<tokio::task::JoinHandle<()>>,
+) -> Response {
+    let remote = state.is_some_and(|s| s.context.router_config.grand_central_address.is_some());
+    let target = state.map(|s| (&s.context.policy_registry, remote));
+    let (err, unsupported) = clear_flushed_caches(target, flushed, cleanup).await;
     if err.is_some() || unsupported {
         if let Some(error) = err {
             error!(%error, "Failed to clear policy caches after flush_cache");
@@ -1725,6 +1754,10 @@ pub fn build_apps(
         )
         .with_state(Arc::clone(&app_state))
     };
+    let finish_data = |app: Router<Arc<AppState>>| {
+        let workers = Arc::clone(&app_state.context.worker_registry);
+        vertex_grpc::mount(finish(app), workers, max_payload_size)
+    };
     if admin_listener {
         // The public `/loads` stays with the data routes: a gateway registered as a worker is
         // polled there by its parent's monitor.
@@ -1734,11 +1767,11 @@ pub fn build_apps(
             .route("/health", get(health));
         Ok(GatewayApps {
             admin: Some(finish(control_plane.merge(probes))),
-            data: finish(data),
+            data: finish_data(data),
         })
     } else {
         Ok(GatewayApps {
-            data: finish(data.merge(control_plane)),
+            data: finish_data(data.merge(control_plane)),
             admin: None,
         })
     }
@@ -2229,6 +2262,31 @@ async fn prepare_mesh_server(
         .await
         .map_err(|e| format!("Failed to start the mesh server ({flags}): {e:#}"))?;
     Ok(Some(prepared))
+}
+
+/// Builds the multi-threaded Tokio runtime, sizing its worker threads from `worker_threads` or
+/// Tokio's container-aware default when unset.
+pub fn build_runtime(worker_threads: Option<usize>) -> Result<tokio::runtime::Runtime, String> {
+    if worker_threads == Some(0) {
+        return Err("runtime_worker_threads must be at least 1".to_string());
+    }
+    let mut builder = tokio::runtime::Builder::new_multi_thread();
+    if let Some(n) = worker_threads {
+        builder.worker_threads(n);
+    }
+    builder.enable_all().build().map_err(|err| {
+        let sizing = worker_threads.map_or(String::new(), |n| format!(" with {n} worker threads"));
+        let hint = matches!(
+            err.kind(),
+            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::OutOfMemory
+        )
+        .then_some(
+            "; set --runtime-worker-threads (or --router-runtime-worker-threads for smg serve) \
+             lower or raise the host's thread limit",
+        )
+        .unwrap_or("");
+        format!("failed to start the async runtime{sizing}: {err}{hint}")
+    })
 }
 
 /// Run the gateway on `runtime` with no extension of a host.

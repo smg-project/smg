@@ -1,11 +1,8 @@
-//! A binding's `shadow`: sets of workers of their own that each get a copy of the binding's requests.
-
-#[cfg(feature = "in-process")]
-use std::sync::Arc;
+//! A binding's `shadow`: a set of workers of its own that gets a copy of the binding's requests.
 
 use super::{check_unique, selector, At, Deferred};
 #[cfg(feature = "in-process")]
-use crate::document::spec::{BindingSpec, Digest, ExplainSpec, ProfileNames};
+use crate::document::spec::{BindingSpec, CopySpec, Digest, ExplainSpec, ProfileNames};
 use crate::document::spec::{Match, Override, PlanName, PolicySpec, SpecError};
 
 const NOT_SENT_HERE: &str = "sending a request's copy to other workers";
@@ -13,7 +10,7 @@ const PAIRED: &str = "a `shadow` under a plan of several sides";
 const BESIDE_A_CANARY: &str = "a canary beside a `shadow`";
 const BESIDE_A_NAME: &str = "a request that names its profile beside a `shadow`";
 const BESIDE_A_MATCH: &str = "a match by more than the model in a document with a `shadow`";
-const APART: &str = "a set of workers apart from that set's: the two lists must give one key two different values, as `lane=live` and `lane=trial` do";
+const APART: &str = "a set of workers apart from that `shadow`'s: the two lists must give one key two different values, as `lane=live` and `lane=trial` do";
 const ONE_VALUE: &str = "a list that a worker can carry whole: it has one value of a key";
 
 /// Whether no worker carries both sets: it holds one value of a key, and they ask for two.
@@ -37,9 +34,9 @@ pub(super) fn check_shadows(
     let at = |index: usize| At::new(format!("bindings[{index}]"));
     let bindings = || spec.bindings.iter().enumerate();
     for (index, binding) in bindings() {
-        if binding.shadow.is_empty() {
+        let Some(shadow) = &binding.shadow else {
             continue;
-        }
+        };
         let own = at(index);
         if !sent_here {
             deferred.note(own.field("shadow"), NOT_SENT_HERE);
@@ -53,43 +50,32 @@ pub(super) fn check_shadows(
         if binding.profile_override == Override::Allowed {
             deferred.note(own.field("override"), BESIDE_A_NAME);
         }
-        for (set, shadow) in binding.shadow.iter().enumerate() {
-            let own = own.sub(&format!("shadow[{set}]"));
-            if !(1..=100).contains(&shadow.percent) {
-                return Err(own.bad("percent", shadow.percent, "between 1 and 100"));
+        let own = own.sub("shadow");
+        if !(1..=100).contains(&shadow.percent) {
+            return Err(own.bad("percent", shadow.percent, "between 1 and 100"));
+        }
+        if shadow.labels.is_empty() {
+            return Err(own.bad("labels", "[]", "a list of one label or more"));
+        }
+        let path = own.field("labels");
+        check_unique(&shadow.labels, &path)?;
+        for (entry, label) in shadow.labels.iter().enumerate() {
+            if !spec.view.labels.contains(label) {
+                let (path, name) = (format!("{path}[{entry}]"), label.clone());
+                return Err(SpecError::LabelNotListed { path, name });
             }
-            if shadow.labels.is_empty() {
-                return Err(own.bad("labels", "[]", "a list of one label or more"));
-            }
-            let path = own.field("labels");
-            check_unique(&shadow.labels, &path)?;
-            for (entry, label) in shadow.labels.iter().enumerate() {
-                if !spec.view.labels.contains(label) {
-                    let (path, name) = (format!("{path}[{entry}]"), label.clone());
-                    return Err(SpecError::LabelNotListed { path, name });
-                }
-            }
-            if apart(&shadow.labels, &shadow.labels) {
-                return Err(own.bad("labels", format!("{:?}", shadow.labels), ONE_VALUE));
-            }
-            let live = bindings().map(|(index, live)| (at(index), &live.labels));
-            let earlier = binding.shadow[..set].iter().enumerate();
-            let earlier = earlier.map(|(set, other)| {
-                let other_at = at(index).sub(&format!("shadow[{set}]"));
-                (other_at, &other.labels)
-            });
-            for (other_at, labels) in live.chain(earlier) {
-                if !apart(labels, &shadow.labels) {
-                    let labels = format!("{labels:?} beside {path} = {:?}", shadow.labels);
-                    return Err(other_at.bad("labels", labels, APART));
-                }
+        }
+        if apart(&shadow.labels, &shadow.labels) {
+            return Err(own.bad("labels", format!("{:?}", shadow.labels), ONE_VALUE));
+        }
+        for (index, live) in bindings() {
+            if !apart(&live.labels, &shadow.labels) {
+                let labels = format!("{:?} beside {path} = {:?}", live.labels, shadow.labels);
+                return Err(at(index).bad("labels", labels, APART));
             }
         }
     }
-    let shadowed = spec
-        .bindings
-        .iter()
-        .any(|binding| !binding.shadow.is_empty());
+    let shadowed = spec.bindings.iter().any(|binding| binding.shadow.is_some());
     for (index, live) in bindings().filter(|_| shadowed) {
         let mut by_model = Match::default();
         by_model.model.clone_from(&live.matcher.model);
@@ -102,21 +88,17 @@ pub(super) fn check_shadows(
 
 #[cfg(feature = "in-process")]
 impl PolicySpec {
-    /// The documents of the engines that place the copies: one for each place in the longest
-    /// `shadow`, over the sets at that place. None holds a live binding or an admission: its engine
-    /// can pick no live worker, and a copy waits nowhere and is charged to nobody. Validate each as
-    /// it is: written out and read again, it no longer says whose it is.
-    pub fn for_copies(&self) -> impl Iterator<Item = Self> + '_ {
-        let sets = self.copied_sets();
-        (0..).map_while(move |set| self.for_copies_at(set, &sets))
-    }
-
-    fn for_copies_at(&self, set: usize, sets: &Arc<[Vec<String>]>) -> Option<Self> {
+    /// The document of the engine that places the copies, or `None` where no binding has a
+    /// `shadow`. It holds no live binding, so that engine can pick no live worker, and no
+    /// admission, so a copy waits nowhere and is charged to nobody. Validate it as it is: written
+    /// out and read again, it no longer says whose it is.
+    #[must_use]
+    pub fn for_copies(&self) -> Option<Self> {
         let copied = |binding: &BindingSpec| {
-            let labels = binding.shadow.get(set)?.labels.clone();
+            let labels = binding.shadow.as_ref()?.labels.clone();
             Some(BindingSpec {
                 labels,
-                shadow: Vec::new(),
+                shadow: None,
                 compare: None,
                 admission: None,
                 ..binding.clone()
@@ -142,7 +124,7 @@ impl PolicySpec {
             })
         });
         Some(Self {
-            for_copies: Arc::clone(sets),
+            for_copies: true,
             bindings,
             admissions: Default::default(),
             tenants: Default::default(),
@@ -151,47 +133,22 @@ impl PolicySpec {
         })
     }
 
-    /// The labels of each set in a `shadow`, once where several bindings name it.
-    fn copied_sets(&self) -> Arc<[Vec<String>]> {
-        let sets = self.bindings.iter().flat_map(|binding| &binding.shadow);
-        let mut sets: Vec<_> = sets.map(|set| set.labels.clone()).collect();
-        sets.sort_unstable();
-        sets.dedup();
-        sets.into()
-    }
-}
-
-/// What an engine reads of the `shadow`s of its document.
-#[cfg(feature = "in-process")]
-#[derive(Debug, Default)]
-pub(crate) struct Copied {
-    /// The bindings with a `shadow`, each by its place, with the share of each of its sets.
-    pub(crate) shares: Vec<(u32, Vec<u8>)>,
-    /// The labels of each set of the operator's document, each once.
-    pub(crate) sets: Arc<[Vec<String>]>,
-    /// Of `sets`, where there are any.
-    pub(crate) digest: Option<Digest>,
-}
-
-#[cfg(feature = "in-process")]
-impl Copied {
-    /// A document for the copies names the sets of the one it is made from, and copies no request
-    /// again.
-    pub(crate) fn by(document: &PolicySpec) -> Self {
-        let shares = (0..).zip(&document.bindings).filter_map(|(at, binding)| {
-            let shares: Vec<_> = binding.shadow.iter().map(|set| set.percent).collect();
-            (!shares.is_empty()).then_some((at, shares))
-        });
-        let sets = if document.for_copies.is_empty() {
-            document.copied_sets()
-        } else {
-            Arc::clone(&document.for_copies)
+    /// The bindings with a `shadow`, each by its place, and a digest of the sets of workers they
+    /// name. The copies' own document names the same sets by its bindings' `labels`, and copies no
+    /// request again: its share is 0.
+    pub(crate) fn copied_bindings(&self) -> (Vec<(u32, CopySpec)>, Option<Digest>) {
+        let own = |binding: &BindingSpec| CopySpec {
+            labels: binding.labels.clone(),
+            percent: 0,
         };
-        Self {
-            shares: shares.collect(),
-            digest: (!sets.is_empty()).then(|| Digest::of(format!("{sets:?}").as_bytes())),
-            sets,
-        }
+        let copied = |(at, binding): (u32, &BindingSpec)| {
+            let own = self.for_copies.then(|| own(binding));
+            Some((at, own.or_else(|| binding.shadow.clone())?))
+        };
+        let copied: Vec<_> = (0..).zip(&self.bindings).filter_map(copied).collect();
+        let sets: Vec<_> = copied.iter().map(|(_, shadow)| &shadow.labels).collect();
+        let sets = (!sets.is_empty()).then(|| Digest::of(format!("{sets:?}").as_bytes()));
+        (copied, sets)
     }
 }
 

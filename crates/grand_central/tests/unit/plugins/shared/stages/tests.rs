@@ -1119,16 +1119,13 @@ fn the_copies_document_holds_the_plugins_that_a_copy_is_placed_by() {
                 "profiles": {{ "live": {live}, "next": {next} }},
                 "bindings": [
                     {{ "match": {{ "model": "small-*" }}, "labels": ["lane=live"], "profile": "{first}" }},
-                    {{ "labels": ["lane=live"], "profile": "live", {more} "shadow": [{{ "labels": ["lane=trial"] }}] }}
+                    {{ "labels": ["lane=live"], "profile": "live", {more} "shadow": {{ "labels": ["lane=trial"] }} }}
                 ] }}"#
         );
         let document: PolicySpec = serde_json::from_str(&written).expect("a well-formed document");
         let whole = document.validate_in(&catalog, &[]);
         assert!(whole.is_ok(), "{:?}: {written}", whole.err());
-        let copies = document
-            .for_copies()
-            .next()
-            .expect("a binding has a shadow");
+        let copies = document.for_copies().expect("a binding has a shadow");
         let read = copies.validate_in(&catalog, &[]);
         assert_eq!(read.is_ok(), validates, "{:?}: {written}", read.err());
         assert_eq!(copies.plugins.contains_key("told"), held, "{written}");

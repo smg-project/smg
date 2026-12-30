@@ -25,6 +25,7 @@ use crate::engine::{
 #[cfg(feature = "follower")]
 use crate::{
     engine::{DecodeAsked, GivenUp},
+    service::client::{DeferredClose, SessionGone},
     worker_host::Objects,
 };
 
@@ -199,6 +200,26 @@ impl Of {
         match self {
             Self::Whole(placement) => placement.dispatch_deadline(),
             Self::Shared(_) => None,
+        }
+    }
+
+    #[cfg(feature = "follower")]
+    fn is_remote_link(&self) -> bool {
+        match self {
+            Self::Whole(placement) => placement.is_remote_link(),
+            Self::Shared(pair) => pair.lock().placement.is_remote_link(),
+        }
+    }
+
+    #[cfg(feature = "follower")]
+    fn try_sent_on_session(
+        &mut self,
+        side: Side,
+        expected: u64,
+    ) -> Result<(), (SessionGone, Option<DeferredClose>)> {
+        match self {
+            Self::Whole(placement) => placement.try_sent_on_session(side, expected),
+            Self::Shared(pair) => pair.lock().placement.try_sent_on_session(side, expected),
         }
     }
 
@@ -407,6 +428,43 @@ impl PlacementSide {
         match &self.kept {
             Kept::Own(of) => of.dispatch_deadline(),
             Kept::Told(told) => told.lock().of.dispatch_deadline(),
+        }
+    }
+
+    #[cfg(feature = "follower")]
+    pub(super) fn is_remote_link(&self) -> bool {
+        match &self.kept {
+            Kept::Own(of) => of.is_remote_link(),
+            Kept::Told(told) => told.lock().of.is_remote_link(),
+        }
+    }
+
+    #[cfg(feature = "follower")]
+    pub(super) fn try_sent_on_session(
+        &mut self,
+        expected: u64,
+    ) -> Result<(), (SessionGone, Option<DeferredClose>)> {
+        match &mut self.kept {
+            Kept::Own(of) => of.try_sent_on_session(self.side, expected),
+            Kept::Told(told) => told.lock().of.try_sent_on_session(self.side, expected),
+        }
+    }
+
+    #[cfg(feature = "follower")]
+    pub(super) fn flush_held_prefill(&mut self) {
+        if self.side != Side::Decode {
+            return;
+        }
+        let pair = match &self.kept {
+            Kept::Own(Of::Shared(pair)) => Some(Arc::clone(pair)),
+            Kept::Told(told) => match &told.lock().of {
+                Of::Shared(pair) => Some(Arc::clone(pair)),
+                Of::Whole(_) => None,
+            },
+            Kept::Own(Of::Whole(_)) => None,
+        };
+        if let Some(pair) = pair {
+            pair.lock().end_held_prefill();
         }
     }
 

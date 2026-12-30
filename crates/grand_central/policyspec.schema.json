@@ -2390,11 +2390,15 @@
           ]
         },
         "shadow": {
-          "description": "Sets of workers of their own, each of which gets a copy of the binding's\nrequests, to try other set-ups on live traffic. The client gets the live\nanswer alone. A host that sends no copies refuses the field.",
-          "type": "array",
-          "items": {
-            "$ref": "#/$defs/CopySpec"
-          }
+          "description": "A set of workers of its own that gets copies of the binding's requests,\nto try a second set-up on live traffic. The client gets the live answer\nalone. A host that sends no copies refuses the field.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CopySpec"
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "canary": {
           "description": "A second profile deciding a share of the requests. Its decisions\nserve their requests, where a compare profile's are only counted.",
@@ -2642,11 +2646,11 @@
       ]
     },
     "CopySpec": {
-      "description": "One set of workers that gets a copy of a binding's requests, and of how many.",
+      "description": "The workers that get a copy of a binding's requests, and of how many.",
       "type": "object",
       "properties": {
         "labels": {
-          "description": "The labels a worker must carry to get the copies, each one a selector\nof the view's `labels`. They and the `labels` of every binding give one\nkey two different values, so that no worker serves both. The same holds\nbetween two sets of one binding.",
+          "description": "The labels a worker must carry to get the copies, each one a selector\nof the view's `labels`. They and the `labels` of every binding give one\nkey two different values, so that no worker serves both.",
           "type": "array",
           "items": {
             "type": "string"
@@ -2655,7 +2659,7 @@
           "uniqueItems": true
         },
         "percent": {
-          "description": "A share in a hundred, 1 to 100 (the default), drawn as a canary's is:\nthe requests of one routing key are all copied or none is. A binding's\nsets share the draw: two with one share get the same requests.",
+          "description": "A share in a hundred, 1 to 100 (the default), drawn as a canary's is:\nthe requests of one routing key are all copied or none is.",
           "type": "integer",
           "format": "uint8",
           "minimum": 1,

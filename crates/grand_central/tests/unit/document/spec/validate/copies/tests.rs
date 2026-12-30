@@ -26,7 +26,7 @@ fn document(change: impl FnOnce(&mut Value)) -> PolicySpec {
         "tenants": { "team": {} },
         "bindings": [
             { "match": { "model": "small-*" }, "labels": ["lane=live"], "profile": "next" },
-            { "labels": ["lane=live"], "profile": "live", "shadow": [{ "labels": ["lane=trial"] }] }
+            { "labels": ["lane=live"], "profile": "live", "shadow": { "labels": ["lane=trial"] } }
         ]
     });
     change(&mut document);
@@ -41,7 +41,7 @@ fn refused(change: impl FnOnce(&mut Value)) -> String {
 #[test]
 fn a_shadow_is_taken_where_its_host_sends_the_copies() {
     let document = document(|_| {});
-    let shadow = &document.bindings[1].shadow[0];
+    let shadow = document.bindings[1].shadow.as_ref().expect("the shadow");
     assert_eq!(
         shadow.percent, 100,
         "each request, where no share is written"
@@ -62,8 +62,8 @@ fn a_shadow_is_taken_where_its_host_sends_the_copies() {
         let refused = AppliedSpec::validate_in(&document, &silent, &[]);
         refused.expect_err("the document is refused").field_path()
     };
-    let share = |document: &mut Value| document["bindings"][1]["shadow"][0]["percent"] = json!(0);
-    assert_eq!(malformed(share), "bindings[1].shadow[0].percent");
+    let share = |document: &mut Value| document["bindings"][1]["shadow"]["percent"] = json!(0);
+    assert_eq!(malformed(share), "bindings[1].shadow.percent");
     let beside = |document: &mut Value| {
         document["bindings"][1]["override"] = json!("allowed");
         document["bindings"][0]["profile"] = json!("nobody");
@@ -78,8 +78,8 @@ fn no_worker_can_be_on_both_sides_of_a_shadow() {
     };
     let apart = |at: usize, labels: &str| {
         format!(
-            "bindings[{at}].labels = {labels} beside bindings[1].shadow[0].labels = [\"lane=trial\"] \
-             is not a set of workers apart from that set's: the two lists must give one key \
+            "bindings[{at}].labels = {labels} beside bindings[1].shadow.labels = [\"lane=trial\"] \
+             is not a set of workers apart from that `shadow`'s: the two lists must give one key \
              two different values, as `lane=live` and `lane=trial` do"
         )
     };
@@ -93,45 +93,19 @@ fn no_worker_can_be_on_both_sides_of_a_shadow() {
         assert_eq!(live(at, json!(["zone=b"])), apart(at, r#"["zone=b"]"#));
     }
     let of_two = refused(|document| {
-        document["bindings"][0]["shadow"] = json!([{ "labels": ["zone=b", "lane=trial"] }]);
+        document["bindings"][0]["shadow"] = json!({ "labels": ["zone=b", "lane=trial"] });
         document["bindings"][1]["labels"] = json!(["zone=b"]);
-        document["bindings"][1]["shadow"][0]["labels"] = json!(["zone=c"]);
+        document["bindings"][1]["shadow"]["labels"] = json!(["zone=c"]);
         document["view"]["labels"] = json!(["lane=live", "lane=trial", "zone=b", "zone=c"]);
     });
-    let named = "bindings[1].labels = [\"zone=b\"] beside bindings[0].shadow[0].labels = [\"zone=b\", \"lane=trial\"] is not";
+    let named = "bindings[1].labels = [\"zone=b\"] beside bindings[0].shadow.labels = [\"zone=b\", \"lane=trial\"] is not";
     assert!(of_two.starts_with(named), "{of_two}");
 
     let more = document(|document| {
         document["bindings"][0]["labels"] = json!(["zone=b", "lane=live"]);
-        document["bindings"][1]["shadow"][0]["labels"] = json!(["lane", "lane=trial"]);
+        document["bindings"][1]["shadow"]["labels"] = json!(["lane", "lane=trial"]);
     });
     AppliedSpec::validate_in(&more, &sending(), &[]).expect("one key apart is enough");
-}
-
-#[test]
-fn two_sets_of_a_shadow_are_apart_and_each_has_a_document_of_its_own() {
-    let two = |labels: Value| {
-        move |document: &mut Value| {
-            document["view"]["labels"] = json!(["lane=live", "lane=trial", "lane=next", "zone=b"]);
-            document["bindings"][0]["shadow"] = json!([{ "labels": ["lane=next"] }]);
-            document["bindings"][1]["shadow"] =
-                json!([{ "labels": ["lane=trial"] }, { "labels": labels }]);
-        }
-    };
-    let refused = refused(two(json!(["lane=trial", "zone=b"])));
-    let named =
-        "bindings[1].shadow[0].labels = [\"lane=trial\"] beside bindings[1].shadow[1].labels = ";
-    assert!(refused.starts_with(named), "{refused}");
-
-    let document = document(two(json!(["lane=next"])));
-    AppliedSpec::validate_in(&document, &sending(), &[]).expect("the document validates");
-    let labels = document.for_copies().map(|copies| {
-        AppliedSpec::validate_in(&copies, &sending(), &[]).expect("the document validates");
-        let bindings = copies.bindings.into_iter();
-        bindings.flat_map(|own| own.labels).collect::<Vec<_>>()
-    });
-    let labels: Vec<_> = labels.collect();
-    assert_eq!(labels, [vec!["lane=next", "lane=trial"], vec!["lane=next"]]);
 }
 
 #[test]
@@ -181,29 +155,29 @@ fn a_shadow_is_refused_beside_what_no_copy_follows() {
 #[test]
 fn a_shadows_own_fields_are_read_by_their_place() {
     let shadow = |field: &'static str, value: Value| {
-        refused(move |document| document["bindings"][1]["shadow"][0][field] = value)
+        refused(move |document| document["bindings"][1]["shadow"][field] = value)
     };
     for percent in [0, 101] {
         assert_eq!(
             shadow("percent", json!(percent)),
-            format!("bindings[1].shadow[0].percent = {percent} is not between 1 and 100")
+            format!("bindings[1].shadow.percent = {percent} is not between 1 and 100")
         );
     }
     assert_eq!(
         shadow("labels", json!([])),
-        "bindings[1].shadow[0].labels = [] is not a list of one label or more"
+        "bindings[1].shadow.labels = [] is not a list of one label or more"
     );
     assert_eq!(
         shadow("labels", json!(["lane=trial", "lane=next"])),
-        "bindings[1].shadow[0].labels[1]: label \"lane=next\" is not in view.labels"
+        "bindings[1].shadow.labels[1]: label \"lane=next\" is not in view.labels"
     );
     assert_eq!(
         shadow("labels", json!(["lane=trial", "lane=trial"])),
-        "bindings[1].shadow[0].labels: \"lane=trial\" appears twice"
+        "bindings[1].shadow.labels: \"lane=trial\" appears twice"
     );
     assert_eq!(
         shadow("labels", json!(["lane=live", "lane=trial"])),
-        "bindings[1].shadow[0].labels = [\"lane=live\", \"lane=trial\"] is not a list that a worker \
+        "bindings[1].shadow.labels = [\"lane=live\", \"lane=trial\"] is not a list that a worker \
          can carry whole: it has one value of a key"
     );
 }
@@ -218,24 +192,21 @@ fn the_document_for_the_copies_holds_no_live_binding_and_no_admission() {
         document["profiles"]["spare"] = json!({ "pick": "random" });
         document["explain"] = json!({ "sample": 1 });
     });
-    let copies = document
-        .for_copies()
-        .next()
-        .expect("a binding has a shadow");
+    let copies = document.for_copies().expect("a binding has a shadow");
     let [binding] = &copies.bindings[..] else {
         panic!("{:?}", copies.bindings);
     };
     assert_eq!(binding.labels, ["lane=trial"]);
     assert_eq!(binding.profile, document.bindings[1].profile);
     assert_eq!(binding.matcher, document.bindings[1].matcher);
-    assert!(binding.shadow.is_empty() && binding.compare.is_none() && binding.admission.is_none());
+    assert!(binding.shadow.is_none() && binding.compare.is_none() && binding.admission.is_none());
     assert!(copies.admissions.is_empty() && copies.tenants.is_empty());
     assert_eq!((copies.explain.sample, copies.generation), (0, 7));
     AppliedSpec::validate_in(&copies, &sending(), &[]).expect("the document validates");
 
     let mut plain = document;
-    plain.bindings[1].shadow.clear();
-    assert_eq!(plain.for_copies().count(), 0);
+    plain.bindings[1].shadow = None;
+    assert!(plain.for_copies().is_none());
 }
 
 #[test]
@@ -244,8 +215,6 @@ fn an_edit_that_no_copy_is_placed_by_leaves_their_document() {
         document["view"]["routing_key"] = json!({ "sources": [{ "header": "x-team" }] });
         document["sessions"] = json!({ "sticky": { "assignment": "random" } });
         document["bindings"][1]["sessions"] = json!("sticky");
-        let labels = &mut document["view"]["labels"];
-        labels.as_array_mut().unwrap().push(json!("lane=next"));
     };
     let digest = |edit: fn(&mut Value)| {
         let document = document(|document| {
@@ -253,16 +222,13 @@ fn an_edit_that_no_copy_is_placed_by_leaves_their_document() {
             edit(document);
         });
         AppliedSpec::validate_in(&document, &sending(), &[]).expect("the document validates");
-        let copies = document
-            .for_copies()
-            .next()
-            .expect("a binding has a shadow");
+        let copies = document.for_copies().expect("a binding has a shadow");
         AppliedSpec::validate_in(&copies, &sending(), &[]).expect("the document validates");
         copies.digest().expect("a digest")
     };
     let first = digest(|_| {});
     let kept: [fn(&mut Value); 5] = [
-        |document| document["bindings"][1]["shadow"][0]["percent"] = json!(1),
+        |document| document["bindings"][1]["shadow"]["percent"] = json!(1),
         |document| document["profiles"]["next"] = json!({ "pick": "random" }),
         |document| document["sessions"]["other"] = json!({ "assignment": "random" }),
         |document| document["tenants"]["second"] = json!({}),
@@ -277,17 +243,11 @@ fn an_edit_that_no_copy_is_placed_by_leaves_their_document() {
     for (at, edit) in kept.into_iter().enumerate() {
         assert_eq!(digest(edit), first, "edit {at}");
     }
-    let read: [fn(&mut Value); 5] = [
-        |document| document["bindings"][1]["shadow"][0]["labels"] = json!(["lane=trial", "zone=b"]),
+    let read: [fn(&mut Value); 4] = [
+        |document| document["bindings"][1]["shadow"]["labels"] = json!(["lane=trial", "zone=b"]),
         |document| document["profiles"]["live"] = json!({ "pick": "round-robin" }),
         |document| document["sessions"]["sticky"]["assignment"] = json!("min_load"),
         |document| document["bindings"][1]["match"] = json!({ "model": "large-*" }),
-        |document| {
-            // A set at another place: this document says which workers are peers too.
-            let sets = &mut document["bindings"][1]["shadow"];
-            let next = json!({ "labels": ["lane=next"] });
-            sets.as_array_mut().unwrap().push(next);
-        },
     ];
     for (at, edit) in read.into_iter().enumerate() {
         assert_ne!(digest(edit), first, "edit {at}");
@@ -312,10 +272,7 @@ fn timed(document: &mut Value) {
 fn a_time_of_a_send_that_only_an_admission_read_stands_in_the_document_for_the_copies() {
     let document = document(timed);
     AppliedSpec::validate_in(&document, &sending(), &[]).expect("the document validates");
-    let copies = document
-        .for_copies()
-        .next()
-        .expect("a binding has a shadow");
+    let copies = document.for_copies().expect("a binding has a shadow");
     assert_eq!(copies.profiles["live"], document.profiles["live"]);
     AppliedSpec::validate_in(&copies, &sending(), &[]).expect("the document validates");
 }
@@ -324,7 +281,6 @@ fn a_time_of_a_send_that_only_an_admission_read_stands_in_the_document_for_the_c
 fn no_text_says_that_a_document_is_for_the_copies() {
     let copies = document(timed)
         .for_copies()
-        .next()
         .expect("a binding has a shadow");
     let mut written = serde_json::to_value(&copies).expect("it writes");
     let read: PolicySpec = serde_json::from_value(written.clone()).expect("it reads");

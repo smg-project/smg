@@ -568,19 +568,18 @@ fn a_sessions_rule_that_writes_sticky_header_or_headers_is_told_view_routing_key
 
 #[test]
 fn a_shadow_in_its_old_form_is_told_compare() {
-    const TOLD: &str = "`shadow` lists the sets of workers that get a copy of each request, as \
-        `shadow: [{ labels: [lane=trial] }]`: where it names a second profile, or one for each \
-        side, write this value under `compare`";
+    const TOLD: &str = "`shadow` names the workers that get a copy of each request, as \
+        `shadow: { labels: [lane=trial] }`: to compare a second profile's decisions alone, write \
+        this value under `compare`";
     let single = r#""profile":"live","#;
     let pair = r#""plan":"pd-pair","profile":{"prefill":"live","decode":"live"},"#;
     let both = r#""profile":"live","compare":"next","#;
-    for (live, value) in [
-        (single, r#""next""#),
-        (pair, r#"{"prefill":"next","decode":"next"}"#),
-        (pair, r#"{"decode":"next"}"#),
-        (both, r#""next""#),
-        (single, r#""lane=trial""#),
-        (single, r#"{"labels":["lane=trial"]}"#),
+    for (live, value, side) in [
+        (single, r#""next""#, ""),
+        (pair, r#"{"prefill":"next","decode":"next"}"#, ".prefill"),
+        (pair, r#"{"decode":"next"}"#, ".decode"),
+        (both, r#""next""#, ""),
+        (single, r#""lane=trial""#, ""),
     ] {
         let document = |key: &str| {
             format!(
@@ -590,7 +589,7 @@ fn a_shadow_in_its_old_form_is_told_compare() {
         // JSON is YAML too, so one text is read under both names.
         for format in [Format::Yaml, Format::Json] {
             let refused = refusal(format, document("shadow").as_bytes());
-            let at = format!("bindings[1].shadow: {TOLD}");
+            let at = format!("bindings[1].shadow{side}: {TOLD}");
             assert_eq!(
                 refused,
                 format!("not a policy spec in {}: {at}", format.as_str())

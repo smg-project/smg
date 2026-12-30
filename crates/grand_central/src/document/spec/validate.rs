@@ -45,7 +45,7 @@ use crate::{
 
 mod admission;
 mod canary;
-pub(super) mod copies;
+mod copies;
 #[cfg(feature = "in-process")]
 mod load_limits;
 mod overload;
@@ -1790,7 +1790,7 @@ impl PolicySpec {
             _ => None,
         };
         let overriding = override_at.is_some();
-        let sent_checked = overriding || !self.for_copies.is_empty();
+        let sent_checked = overriding || self.for_copies;
         for (name, profile) in &self.profiles {
             let (built, by_key, asked, sizes_sends) = check_profile(
                 name,

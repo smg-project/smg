@@ -421,7 +421,7 @@ A request may always ask for less.
 | `overload` | map | See below | Unset | The binding's settings for the overload check. |
 | `sessions` | string | The name of a rule under `sessions` | Unset | The sticky rule the binding follows. |
 | `compare` | string, or a map of side to profile name | | Unset | A second profile that decides next to the live one, and is only counted. |
-| `shadow` | list of maps | See below | `[]` | The sets of workers that each get a copy of the binding's requests, on a host that sends copies. |
+| `shadow` | map | See below | Unset | The workers that get a copy of the binding's requests, on a host that sends copies. |
 | `canary` | map | See below | Unset | A second profile that decides a share of the requests. |
 | `override` | string | `allowed` or `locked` | `locked` | Whether a request may name the profile that decides it. |
 | `admission` | string | A name in `admissions` | Unset | The admission the binding's requests are under. |
@@ -449,7 +449,7 @@ A request may always ask for less.
 
 A block with `enabled` or `shed_when_all_vetoed` true is refused where a profile that can decide the binding's requests does not list `not-overloaded`.
 
-### `bindings[].shadow[]`
+### `bindings[].shadow`
 
 | Field | Type | Bounds | Default | Meaning |
 |---|---|---|---|---|

@@ -2544,3 +2544,24 @@ fn classic_pd_matches_grand_central_selection_counts_under_decode_and_prefill_ov
         );
     }
 }
+
+#[tokio::test]
+async fn a_sole_worker_in_a_transport_cooldown_still_takes_requests() {
+    use smg_worker::health::liveness::on_request_transport_failure;
+
+    let document = PolicySpec::preset("round_robin").expect("a stock preset");
+    let engine = supplied_with(&document, false);
+    engine_on(&engine, AppliedSpec::validate(&document).expect("valid"));
+    // Consistent hashing misses on the live facts, round robin on the published state.
+    for (name, policies) in [
+        ("engine", engine),
+        ("published", PolicyRegistry::new(PolicyConfig::RoundRobin)),
+        ("live", PolicyRegistry::new(PolicyConfig::ConsistentHashing)),
+    ] {
+        let (registry, workers) = fleet(1);
+        on_request_transport_failure(&workers[0], "connection lost");
+        assert!(!workers[0].is_available());
+        let placed = pick(&registry, &policies, PlacementInputs::default());
+        assert_eq!(placed.url(), workers[0].url(), "{name}");
+    }
+}

@@ -135,7 +135,7 @@ fn a_controllers_door_refuses_peer_reads_whatever_its_catalog_says() {
 fn a_controllers_door_refuses_a_shadow_whatever_its_catalog_says() {
     let served = Controller::served_catalog(StageRegistry::builtin().sending_copies());
     let door = Generations::new(Arc::new(MemoryStore::new()), Arc::new(served));
-    let text = "apiVersion: smg.policy/v1\nview: {labels: [lane=live, lane=trial]}\nprofiles: {p: {pick: random}}\nbindings: [{labels: [lane=live], profile: p, shadow: [{labels: [lane=trial]}]}]\n";
+    let text = "apiVersion: smg.policy/v1\nview: {labels: [lane=live, lane=trial]}\nprofiles: {p: {pick: random}}\nbindings: [{labels: [lane=live], profile: p, shadow: {labels: [lane=trial]}}]\n";
     let refused = yaml(&door, text.to_owned()).expect_err("it sends no copy");
     let refused = refused.to_string();
     assert!(
