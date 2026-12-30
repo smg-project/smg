@@ -19,8 +19,8 @@ use crate::{
     },
     tenant::{RouteRequestMeta, TenantKey},
     test_support::{
-        answering, keeping_credentials, text_of, RefusedAddress, StubWorker,
-        CREDENTIALED_WORKER_URL, CREDENTIAL_CASES, MASKED_WORKER_URL,
+        answering, credential_cases, keeping_credentials, text_of, RefusedAddress, StubWorker,
+        CREDENTIALED_WORKER_URL, MASKED_WORKER_URL,
     },
 };
 
@@ -140,7 +140,7 @@ async fn an_answer_under_an_id_of_another_tenant_leaves_its_record() {
 }
 
 #[tokio::test]
-async fn each_responses_path_sends_the_credential_as_the_models_provider_reads_it() {
+async fn each_responses_path_sends_the_credential_as_the_workers_provider_reads_it() {
     let hosted_search = Some((BuiltinToolType::WebSearchPreview, "search"));
     let components = Arc::new(ResponsesComponents {
         mcp_orchestrator: Arc::new(internal_orchestrator(hosted_search).await),
@@ -157,7 +157,7 @@ async fn each_responses_path_sends_the_credential_as_the_models_provider_reads_i
         (json!([{"type": "web_search_preview"}]), false),
         (json!([{"type": "web_search_preview"}]), true),
     ] {
-        for case in &CREDENTIAL_CASES {
+        for case in credential_cases() {
             let (addr, seen) = keeping_credentials("{}").await;
             let worker_url = format!("http://{addr}{}", case.path);
             let request: ResponsesRequest = serde_json::from_value(
@@ -171,7 +171,7 @@ async fn each_responses_path_sends_the_credential_as_the_models_provider_reads_i
                 ComponentRefs::Responses(Arc::clone(&components)),
             );
             ctx.state.worker = Some(WorkerSelection {
-                worker: StubWorker::for_case(&worker_url, case),
+                worker: StubWorker::for_case(&worker_url, &case),
                 provider: Arc::new(OpenAIProvider),
             });
             ctx.state.payload = Some(PayloadState {
@@ -189,8 +189,8 @@ async fn each_responses_path_sends_the_credential_as_the_models_provider_reads_i
             let sent = seen.lock().expect("the credentials").clone();
             if sent != [case.expected] {
                 wrong.push(format!(
-                    "stream {stream}, tools {tools}, inferred {}: {sent:?}, not {}",
-                    case.inferred, case.expected
+                    "stream {stream}, tools {tools}, worker {:?}, card {:?}: {sent:?}, not {}",
+                    case.worker, case.card, case.expected
                 ));
             }
         }

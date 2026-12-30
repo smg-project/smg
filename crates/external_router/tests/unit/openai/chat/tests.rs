@@ -7,8 +7,8 @@ use crate::{
     retry::REQUEST_TIMEOUT_CODE,
     tenant::TenantKey,
     test_support::{
-        answering, counting_alloc, http_client, keeping_credentials, text_of, upstream,
-        RefusedAddress, StubWorker, CREDENTIAL_CASES,
+        answering, counting_alloc, credential_cases, http_client, keeping_credentials, text_of,
+        upstream, RefusedAddress, StubWorker,
     },
     worker::{ExternalWorker, WorkerStats},
 };
@@ -273,12 +273,12 @@ async fn a_failed_chat_send_answers_without_the_workers_address() {
 }
 
 #[tokio::test]
-async fn a_chat_request_carries_the_credential_as_the_models_provider_reads_it() {
+async fn a_chat_request_carries_the_credential_as_the_workers_provider_reads_it() {
     let provider_registry = ProviderRegistry::new();
     let tenant = TenantRequestMeta::new(TenantKey::new("t"));
-    for case in &CREDENTIAL_CASES {
+    for case in credential_cases() {
         let (addr, seen) = keeping_credentials("{}").await;
-        let worker = StubWorker::for_case(&format!("http://{addr}{}", case.path), case);
+        let worker = StubWorker::for_case(&format!("http://{addr}{}", case.path), &case);
         let workers: Arc<dyn WorkerSource> = Arc::new(OneWorker(worker));
         let deps = ChatRouterContext {
             workers: &workers,

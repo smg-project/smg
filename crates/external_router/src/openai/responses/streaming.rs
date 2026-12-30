@@ -624,7 +624,7 @@ pub(super) async fn handle_simple_streaming_passthrough(
     req: StreamingRequest,
 ) -> Response {
     let mut request_builder = client.post(&req.url).json(&req.payload);
-    let provider = ApiProvider::for_model(worker.as_ref(), &req.original_body.model, &req.url);
+    let provider = ApiProvider::for_worker(worker.as_ref(), &req.url);
     let auth_header = provider.extract_auth_header(headers, worker.api_key());
     request_builder = provider.apply_headers(request_builder, auth_header.as_ref());
 
@@ -1142,7 +1142,7 @@ pub(super) fn handle_streaming_with_tool_interception(
             session: Some(&session),
             mcp_format_registry: Some(&format_registry),
         };
-        let provider = ApiProvider::for_model(worker.as_ref(), &original_request.model, &url_clone);
+        let provider = ApiProvider::for_worker(worker.as_ref(), &url_clone);
         let auth_header = provider.extract_auth_header(headers_opt.as_ref(), worker.api_key());
 
         let mut read_ahead_full_logged = false;

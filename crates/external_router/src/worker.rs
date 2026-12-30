@@ -24,9 +24,9 @@ pub trait ExternalWorker: Send + Sync + Debug {
     fn effective_provider_for_model(&self, model_id: &str) -> Option<ProviderType> {
         self.provider_for_model(model_id).cloned()
     }
-    /// Operator-declared provider for `model_id`; discovery-inferred cards do not count.
-    fn declared_provider_for_model(&self, model_id: &str) -> Option<&ProviderType> {
-        self.provider_for_model(model_id)
+    /// Worker-level declared provider, if any.
+    fn default_provider(&self) -> Option<&ProviderType> {
+        None
     }
     /// Report the upstream status so health and circuit state follow it.
     fn record_outcome(&self, status_code: u16);

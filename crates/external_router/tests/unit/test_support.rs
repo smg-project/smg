@@ -140,12 +140,11 @@ pub(crate) async fn answering(status: u16, body: &'static str, cut_short: bool) 
     addr
 }
 
-/// One credential case for `"m"` (not the worker's primary `"primary"`).
+/// One credential case for a worker's provider, a card provider, and the path.
 #[cfg(feature = "openai")]
 pub(crate) struct CredentialCase {
-    pub(crate) worker: ProviderType,
-    pub(crate) card: ProviderType,
-    pub(crate) inferred: bool,
+    pub(crate) worker: Option<ProviderType>,
+    pub(crate) card: Option<ProviderType>,
     pub(crate) path: &'static str,
     pub(crate) lone_gemini_key: bool,
     pub(crate) expected: &'static str,
@@ -169,56 +168,66 @@ impl CredentialCase {
 }
 
 #[cfg(feature = "openai")]
-pub(crate) const CREDENTIAL_CASES: [CredentialCase; 6] = [
-    CredentialCase {
-        worker: ProviderType::Anthropic,
-        card: ProviderType::OpenAI,
-        inferred: false,
-        path: "/anthropic",
-        lone_gemini_key: false,
-        expected: "authorization: Bearer caller-key",
-    },
-    CredentialCase {
-        worker: ProviderType::Anthropic,
-        card: ProviderType::OpenAI,
-        inferred: false,
-        path: "",
-        lone_gemini_key: false,
-        expected: "authorization: Bearer caller-key",
-    },
-    CredentialCase {
-        worker: ProviderType::Gemini,
-        card: ProviderType::OpenAI,
-        inferred: false,
-        path: "/googleapis.com",
-        lone_gemini_key: true,
-        expected: "authorization: Bearer worker-key",
-    },
-    CredentialCase {
-        worker: ProviderType::Gemini,
-        card: ProviderType::OpenAI,
-        inferred: true,
-        path: "/googleapis.com",
-        lone_gemini_key: true,
-        expected: "x-goog-api-key: native-key",
-    },
-    CredentialCase {
-        worker: ProviderType::Anthropic,
-        card: ProviderType::Anthropic,
-        inferred: false,
-        path: "",
-        lone_gemini_key: false,
-        expected: "authorization: Bearer caller-key",
-    },
-    CredentialCase {
-        worker: ProviderType::Anthropic,
-        card: ProviderType::Gemini,
-        inferred: false,
-        path: "/googleapis.com",
-        lone_gemini_key: false,
-        expected: "x-goog-api-key: native-key",
-    },
-];
+pub(crate) fn credential_cases() -> Vec<CredentialCase> {
+    vec![
+        CredentialCase {
+            worker: Some(ProviderType::OpenAI),
+            card: None,
+            path: "/anthropic",
+            lone_gemini_key: false,
+            expected: "authorization: Bearer caller-key",
+        },
+        CredentialCase {
+            worker: Some(ProviderType::OpenAI),
+            card: None,
+            path: "/googleapis.com",
+            lone_gemini_key: true,
+            expected: "authorization: Bearer worker-key",
+        },
+        CredentialCase {
+            worker: Some(ProviderType::XAI),
+            card: None,
+            path: "/anthropic",
+            lone_gemini_key: false,
+            expected: "authorization: Bearer caller-key",
+        },
+        CredentialCase {
+            worker: Some(ProviderType::Custom("own".to_owned())),
+            card: None,
+            path: "/anthropic",
+            lone_gemini_key: false,
+            expected: "authorization: Bearer caller-key",
+        },
+        CredentialCase {
+            worker: Some(ProviderType::Anthropic),
+            card: Some(ProviderType::OpenAI),
+            path: "",
+            lone_gemini_key: false,
+            expected: "authorization: Bearer caller-key",
+        },
+        CredentialCase {
+            worker: Some(ProviderType::Gemini),
+            card: Some(ProviderType::OpenAI),
+            path: "/googleapis.com",
+            lone_gemini_key: true,
+            expected: "x-goog-api-key: native-key",
+        },
+        CredentialCase {
+            worker: None,
+            card: Some(ProviderType::Anthropic),
+            path: "",
+            lone_gemini_key: false,
+            expected: "authorization: Bearer caller-key",
+        },
+        CredentialCase {
+            worker: None,
+            card: Some(ProviderType::Gemini),
+            path: "/googleapis.com",
+            lone_gemini_key: false,
+            expected: "x-goog-api-key: native-key",
+        },
+    ]
+}
 
 /// An upstream that answers `answer` to every request and keeps the credential headers of each.
 #[cfg_attr(
@@ -261,7 +270,6 @@ pub(crate) struct StubWorker {
     api_key: Option<String>,
     worker_provider: Option<ProviderType>,
     card_provider: Option<ProviderType>,
-    inferred: bool,
 }
 
 impl StubWorker {
@@ -278,7 +286,6 @@ impl StubWorker {
             api_key: None,
             worker_provider: None,
             card_provider: None,
-            inferred: false,
         })
     }
 
@@ -290,9 +297,8 @@ impl StubWorker {
             healthy: true,
             client: Arc::new(http_client()),
             api_key: Some("worker-key".to_owned()),
-            worker_provider: Some(case.worker.clone()),
-            card_provider: Some(case.card.clone()),
-            inferred: case.inferred,
+            worker_provider: case.worker.clone(),
+            card_provider: case.card.clone(),
         })
     }
 
@@ -309,7 +315,6 @@ impl StubWorker {
             api_key: None,
             worker_provider: None,
             card_provider: None,
-            inferred: false,
         })
     }
 }
@@ -337,7 +342,7 @@ impl ExternalWorker for StubWorker {
     }
 
     fn model_id(&self) -> &str {
-        self.card_provider.as_ref().map_or("m", |_| "primary")
+        "m"
     }
 
     fn is_healthy(&self) -> bool {
@@ -351,12 +356,8 @@ impl ExternalWorker for StubWorker {
             .or(self.worker_provider.as_ref())
     }
 
-    fn declared_provider_for_model(&self, model_id: &str) -> Option<&ProviderType> {
-        if self.inferred {
-            self.worker_provider.as_ref()
-        } else {
-            self.provider_for_model(model_id)
-        }
+    fn default_provider(&self) -> Option<&ProviderType> {
+        self.worker_provider.as_ref()
     }
 
     fn record_outcome(&self, _status_code: u16) {}

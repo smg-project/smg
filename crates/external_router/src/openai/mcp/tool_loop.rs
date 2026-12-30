@@ -1042,7 +1042,7 @@ pub(crate) async fn execute_tool_loop(
         "Starting tool loop: max_tool_calls={:?}, max_iterations={}",
         max_tool_calls, DEFAULT_MAX_ITERATIONS
     );
-    let provider = ApiProvider::for_model(worker, &original_body.model, url);
+    let provider = ApiProvider::for_worker(worker, url);
     let auth_header = provider.extract_auth_header(headers, worker.api_key());
 
     loop {

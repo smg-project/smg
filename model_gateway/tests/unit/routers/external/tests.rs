@@ -184,73 +184,54 @@ fn gateway_and_placed_external_workers_forward_effective_provider_overrides() {
 }
 
 #[test]
-fn gateway_and_placed_external_workers_ignore_inferred_card_providers() {
+fn gateway_and_placed_external_workers_forward_default_provider() {
     use openai_protocol::{model_card::ModelCard, worker::WorkerSpec};
 
-    use crate::workflow::steps::external::{group_models_into_cards, ModelInfo};
+    let worker_with = |url: &str, provider: Option<ProviderType>, discovered: bool| {
+        let mut spec = WorkerSpec::new(url);
+        spec.runtime_type = RuntimeType::External;
+        spec.provider = provider;
+        let worker: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::from_spec(spec)
+                .model(ModelCard::new("gpt-4o").with_provider(ProviderType::OpenAI))
+                .discovered_models(discovered)
+                .build(),
+        );
+        worker.set_models(vec![
+            ModelCard::new("gpt-4o").with_provider(ProviderType::OpenAI),
+            ModelCard::new("gpt-4.1").with_provider(ProviderType::OpenAI),
+        ]);
+        worker
+    };
 
-    let discovered_cards = group_models_into_cards(vec![ModelInfo {
-        id: "gpt-4o".to_owned(),
-        object: String::new(),
-        created: None,
-        owned_by: None,
-    }]);
-    let mut gemini_spec = WorkerSpec::new("https://proxy.googleapis.com");
-    gemini_spec.runtime_type = RuntimeType::External;
-    gemini_spec.provider = Some(ProviderType::Gemini);
-
-    let inferred: Arc<dyn Worker> = Arc::new(
-        BasicWorkerBuilder::from_spec(gemini_spec.clone())
-            .models(discovered_cards.clone())
-            .discovered_models(true)
-            .build(),
-    );
-    let configured: Arc<dyn Worker> = Arc::new(
-        BasicWorkerBuilder::from_spec(gemini_spec)
-            .model(ModelCard::new("gpt-4o").with_provider(ProviderType::OpenAI))
-            .build(),
-    );
-    configured.set_models(vec![
-        ModelCard::new("gpt-4o").with_provider(ProviderType::OpenAI),
-        ModelCard::new("gpt-4.1").with_provider(ProviderType::OpenAI),
-    ]);
-
-    let mut providerless_spec = WorkerSpec::new("http://proxy/googleapis.com");
-    providerless_spec.runtime_type = RuntimeType::External;
-    let providerless: Arc<dyn Worker> = Arc::new(
-        BasicWorkerBuilder::from_spec(providerless_spec)
-            .models(discovered_cards)
-            .discovered_models(true)
-            .build(),
-    );
-
-    for (worker, model, effective, declared) in [
+    for (worker, expected) in [
         (
-            &inferred,
-            "gpt-4o",
-            Some(ProviderType::OpenAI),
-            Some(&ProviderType::Gemini),
-        ),
-        (
-            &configured,
-            "gpt-4o",
-            Some(ProviderType::OpenAI),
+            worker_with("https://proxy/anthropic", Some(ProviderType::OpenAI), false),
             Some(&ProviderType::OpenAI),
         ),
         (
-            &configured,
-            "gpt-4.1",
-            Some(ProviderType::OpenAI),
+            worker_with(
+                "https://proxy.googleapis.com",
+                Some(ProviderType::Gemini),
+                false,
+            ),
             Some(&ProviderType::Gemini),
         ),
-        (&providerless, "gpt-4o", Some(ProviderType::OpenAI), None),
+        (
+            worker_with(
+                "https://proxy.googleapis.com",
+                Some(ProviderType::Gemini),
+                true,
+            ),
+            Some(&ProviderType::Gemini),
+        ),
+        (worker_with("http://proxy/googleapis.com", None, true), None),
     ] {
-        let handle = GatewayWorker::handle(Arc::clone(worker));
-        let placed = Placed::from(Arc::clone(worker));
+        let handle = GatewayWorker::handle(Arc::clone(&worker));
+        let placed = Placed::from(Arc::clone(&worker));
         let placed_worker = GatewayWorker::placed(&placed, None);
         for adapter in [&handle, &placed_worker] {
-            assert_eq!(adapter.effective_provider_for_model(model), effective);
-            assert_eq!(adapter.declared_provider_for_model(model), declared);
+            assert_eq!(adapter.default_provider(), expected);
         }
     }
 }

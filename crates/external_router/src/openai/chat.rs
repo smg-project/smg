@@ -220,6 +220,7 @@ pub(super) async fn route_chat(
     let worker_api_key = Arc::new(worker.api_key().cloned());
     let is_streaming = ctx.is_streaming();
     let model_name: Arc<str> = Arc::from(model);
+    let api_provider = ApiProvider::for_worker(worker.as_ref(), &url);
 
     let response = RetryExecutor::execute_response_with_retry(
         deps.retry_config,
@@ -240,7 +241,7 @@ pub(super) async fn route_chat(
                     &payload,
                     (*headers).as_ref(),
                     (*worker_api_key).as_ref(),
-                    ApiProvider::for_model(worker.as_ref(), &model_name, &url),
+                    api_provider,
                     is_streaming,
                 )
                 .await;

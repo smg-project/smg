@@ -295,11 +295,12 @@ impl ApiProvider {
         req
     }
 
-    /// Declared provider of the model's card or its worker where this router serves it, else `url`.
+    /// Worker's declared provider where this router serves it, else the one `url` names.
     #[cfg(feature = "openai")]
-    pub(crate) fn for_model(worker: &dyn ExternalWorker, model: &str, url: &str) -> Self {
-        let provider = worker.declared_provider_for_model(model);
-        let served = provider.filter(|provider| crate::known::OPENAI.takes(Some(provider)));
+    pub(crate) fn for_worker(worker: &dyn ExternalWorker, url: &str) -> Self {
+        let served = worker
+            .default_provider()
+            .filter(|provider| crate::known::OPENAI.takes(Some(provider)));
         Self::resolve(served, url)
     }
 }
