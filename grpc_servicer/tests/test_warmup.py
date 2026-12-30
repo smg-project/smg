@@ -978,7 +978,7 @@ class _Seen:
         self.bootstraps: list[tuple[str, int] | None] = []
         self.logprobs: list[tuple[bool, int]] = []
         self.repetition_penalties: list[float] = []
-        self.samplings: set[tuple[float, float, int]] = set()
+        self.samplings: set[tuple[float | None, float | None, int | None]] = set()
         self.flushes = 0
         self.inflight = 0
         self.max_inflight = 0
