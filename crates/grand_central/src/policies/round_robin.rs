@@ -223,21 +223,23 @@ impl RoundRobin {
     }
 
     /// Advances `key`'s rotation cursor by `step` when it still stands at `expected`.
-    pub(crate) fn commit_step(&self, key: u64, expected: u64, step: u64) {
+    pub(crate) fn commit_step(&self, key: u64, expected: u64, step: u64) -> bool {
         let (index, tag) = Self::bucket_of(key);
         let expected_word = tag | (expected & POSITION_MASK);
         let next_word = tag | (expected.wrapping_add(step) & POSITION_MASK);
         for way in &self.buckets[index].ways {
             if way.load(Ordering::Relaxed) == expected_word {
-                let _ = way.compare_exchange(
-                    expected_word,
-                    next_word,
-                    Ordering::Relaxed,
-                    Ordering::Relaxed,
-                );
-                return;
+                return way
+                    .compare_exchange(
+                        expected_word,
+                        next_word,
+                        Ordering::Relaxed,
+                        Ordering::Relaxed,
+                    )
+                    .is_ok();
             }
         }
+        false
     }
 
     /// Atomically reads `key`'s cursor, runs `next(cur) -> (value, step)`, and advances by `step`

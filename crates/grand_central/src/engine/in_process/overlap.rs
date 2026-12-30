@@ -2078,9 +2078,6 @@ impl Table {
         let predictor = record.predictor.read();
         let found = predictor.deepest_among(keys, &usable);
         deepest.extend(found.holders());
-        if direct.is_some() {
-            deepest.retain(|&id| usable(id));
-        }
         let (mut blocks, mut fresh) = (found.blocks(), found.fresh(tick));
         let timed = Self::timed(facts.hash_kind, reader);
         let (at, mut live) = if timed {
@@ -2097,11 +2094,36 @@ impl Table {
             let mask = waiting.standing_mask(record, epochs.left);
             if mask != 0 {
                 let mut replay = Replay::Pending;
+                let mut skipped_waiting = false;
+                let mut stamped_live = |i: usize, w: &WaitingWrite, d: usize| -> bool {
+                    let unheld = w.stamped_at(d, false, at, reader.0);
+                    match w.keys.get(d) {
+                        Some(&next) => {
+                            let held = w.stamped_at(d, true, at, reader.0);
+                            if unheld != held
+                                && waiting.held_before(
+                                    i,
+                                    w,
+                                    mask,
+                                    (d, next, keys.as_slice()),
+                                    &predictor,
+                                    &mut replay,
+                                )
+                            {
+                                held
+                            } else {
+                                unheld
+                            }
+                        }
+                        None => unheld,
+                    }
+                };
                 for (i, w) in waiting.standing_from(mask) {
                     let Some(row) = self.spoken_row(w.target, facts.hash_kind, reader) else {
                         continue;
                     };
                     if direct.is_some_and(|f| !f.admits(row)) {
+                        skipped_waiting = true;
                         continue;
                     }
                     let got = shared(&w.keys, keys) as u32;
@@ -2112,35 +2134,26 @@ impl Table {
                         (blocks, live, fresh, committed) = (got, !timed, false, 0);
                         deepest.clear();
                     }
-                    if timed && !live {
-                        let d = got as usize;
-                        let unheld = w.stamped_at(d, false, at, reader.0);
-                        let fresh_at = match w.keys.get(d) {
-                            Some(&next) => {
-                                let held = w.stamped_at(d, true, at, reader.0);
-                                if unheld != held
-                                    && waiting.held_before(
-                                        i,
-                                        w,
-                                        mask,
-                                        (d, next, keys.as_slice()),
-                                        &predictor,
-                                        &mut replay,
-                                    )
-                                {
-                                    held
-                                } else {
-                                    unheld
-                                }
-                            }
-                            None => unheld,
-                        };
-                        if fresh_at {
-                            live = true;
-                        }
+                    if timed && !live && stamped_live(i, w, got as usize) {
+                        live = true;
                     }
                     if !deepest.contains(&w.target) {
                         deepest.push(w.target);
+                    }
+                }
+                if skipped_waiting && timed && !live && blocks > 0 {
+                    let d = blocks as usize;
+                    for (i, w) in waiting.standing_from(mask) {
+                        let excluded = self
+                            .spoken_row(w.target, facts.hash_kind, reader)
+                            .is_some_and(|row| direct.is_some_and(|f| !f.admits(row)));
+                        if excluded
+                            && shared(&w.keys, keys) as u32 >= blocks
+                            && stamped_live(i, w, d)
+                        {
+                            live = true;
+                            break;
+                        }
                     }
                 }
             }
@@ -2149,7 +2162,9 @@ impl Table {
             let events = Reader::EVENTS;
             let (mut idx, mut kept) = (0usize, 0usize);
             deepest.retain(|&id| {
-                let keep = self.spoken_row(id, facts.hash_kind, events).is_some();
+                let keep = self
+                    .spoken_row(id, facts.hash_kind, events)
+                    .is_some_and(|row| direct.is_none_or(|f| f.admits(row)));
                 if keep && idx < committed {
                     kept += 1;
                 }
@@ -2483,6 +2498,11 @@ impl Table {
         if facts.block_hashes.is_empty() {
             return None;
         }
+        let active_direct = if DIRECT {
+            direct.filter(|f| !f.admits_every_row())
+        } else {
+            None
+        };
         let mut built = false;
         let tokens = facts.hash_kind == HashKind::Token;
         let index = self.index.as_deref();
@@ -2505,8 +2525,10 @@ impl Table {
                 let row = self.row_of.get(number as usize).copied().unwrap_or(NONE);
                 if let Some(entry) = column.write(row) {
                     entry.overlap_blocks = blocks;
-                    if let (true, Some(filter)) = (DIRECT, direct) {
+                    if let Some(filter) = active_direct {
                         column.note_direct(row, blocks, filter);
+                    } else if DIRECT {
+                        column.note_admitted(blocks);
                     } else {
                         column.note(row, blocks, mask);
                     }
@@ -2519,14 +2541,7 @@ impl Table {
         let speaks = self.recorded(facts.hash_kind, reader, None);
         let record = self.live_record().filter(|_| speaks)?;
         let (blocks, read) = with_hashes(facts, pred, |f| {
-            self.read_written_filtered(
-                record,
-                f,
-                reader,
-                (keys, deepest),
-                waiting,
-                if DIRECT { direct } else { None },
-            )
+            self.read_written_filtered(record, f, reader, (keys, deepest), waiting, active_direct)
         });
         let (mut queued, mut queued_len) = ([WorkerId(0); Waiting::MOST], 0u8);
         let committed = read.committed as usize;
@@ -2543,10 +2558,13 @@ impl Table {
             let Some(row) = self.spoken_row(id, facts.hash_kind, reader) else {
                 continue;
             };
+            if active_direct.is_some_and(|filter| !filter.admits(row)) {
+                continue;
+            }
             if let Some(entry) = column.write(row) {
                 (entry.predicted_blocks, entry.cut) = (blocks, read.cut);
-                if let (true, Some(filter)) = (DIRECT, direct) {
-                    column.note_direct(row, blocks, filter);
+                if DIRECT {
+                    column.note_admitted(blocks);
                 } else {
                     column.note(row, blocks, mask);
                 }
@@ -2584,6 +2602,14 @@ pub(super) struct ColumnFilter<'a> {
 }
 
 impl ColumnFilter<'_> {
+    #[inline]
+    pub(super) fn admits_every_row(&self) -> bool {
+        matches!(self.eligible, Eligible::All)
+            && self
+                .excluded
+                .is_none_or(|(hard, _)| hard.places.is_empty() && hard.engines.is_empty())
+    }
+
     #[inline]
     pub(super) fn admits(&self, row: u32) -> bool {
         let in_set = match self.eligible {
@@ -2710,6 +2736,13 @@ impl Column {
     #[inline(always)]
     fn note(&mut self, row: u32, blocks: u32, mask: Option<&[u64]>) {
         if blocks > self.deepest && mask.is_none_or(|bits| is_set(bits, row as usize)) {
+            self.deepest = blocks;
+        }
+    }
+
+    #[inline]
+    fn note_admitted(&mut self, blocks: u32) {
+        if blocks > self.deepest {
             self.deepest = blocks;
         }
     }

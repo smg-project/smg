@@ -4099,6 +4099,34 @@ fn session_keyed_hard_retries_honor_implicit_healthy_pins_and_canary() {
                 RECORDS_WRITTEN.with(Cell::get) <= 16,
                 "second sparse pick must not scan the pool twice"
             );
+
+            // Cursor now stands at slot 3 ahead of NotReady slots 3..15, forcing a whole-pool
+            // fallback that must run once, stay within 16 writes, and resume alternating 1 -> 2.
+            let mut f3 = single();
+            f3.session_key = Identity::plain("sess-sparse-3");
+            f3.now_micros = live.now_micros();
+            DRAWN_FALLBACK_SCANS.with(|s| s.set(0));
+            RECORDS_WRITTEN.with(|n| n.set(0));
+            let d3 = decide(spec.engine(), &pool, &workers, &live, &mut f3, &cx0);
+            let p3 = d3.pick().expect("third sparse pick");
+            assert_eq!(p3.targets.first().expect("t").position, 1);
+            assert!(matches!(p3.session_verdict, SessionVerdict::Claimed(_)));
+            assert_eq!(
+                DRAWN_FALLBACK_SCANS.with(Cell::get),
+                1,
+                "fallback across NotReady slots 3..15 must run exactly once"
+            );
+            assert!(
+                RECORDS_WRITTEN.with(Cell::get) <= 16,
+                "fallback sparse pick must not scan the pool twice"
+            );
+
+            let mut f4 = single();
+            f4.session_key = Identity::plain("sess-sparse-4");
+            f4.now_micros = live.now_micros();
+            let d4 = decide(spec.engine(), &pool, &workers, &live, &mut f4, &cx0);
+            let p4 = d4.pick().expect("fourth sparse pick");
+            assert_eq!(p4.targets.first().expect("t").position, 2);
         }
     }
 

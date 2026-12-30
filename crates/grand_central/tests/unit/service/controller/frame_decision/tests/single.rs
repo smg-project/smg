@@ -2496,6 +2496,31 @@ fn a_resized_vetoed_worker_rekeys_expiry_totals_and_handles_stale_worlds() {
         "affected model holding stale_world must recompute inline digest"
     );
 
+    // Fresh worlds while worker0 still holds rank 0 carry the rekeyed ExpiryTotals and match a
+    // renewed veto without splitting the survivor rotation.
+    let pick_fresh = |frames: &mut FrameBuffers| {
+        store.deciding(|world| {
+            decide(&store, world, &objects, &taken, frames, &loads, &own)
+                .expect("fresh decides")
+                .0
+                .pick()
+                .expect("fresh pick")
+                .targets
+                .first()
+                .expect("target")
+                .id
+        })
+    };
+    let first = pick_fresh(&mut frames);
+    assert!(first == worker2 || first == worker3);
+    store.gateway_veto(GATEWAY, worker0, Some(now + Duration::from_secs(120)));
+    let second = pick_fresh(&mut frames);
+    assert_ne!(
+        second, first,
+        "renewing the resized worker's veto must continue the same survivor rotation"
+    );
+    assert!(second == worker2 || second == worker3);
+
     // An out-of-band store-only resize followed by a same-rank holder relabel of that worker
     // publishes `oob_id` from the store, and a subsequent held resize of `worker0` publishes
     // `worker0` so snapshots taken after the store-only resize keep unrelated models' cached totals.
@@ -2591,28 +2616,4 @@ fn a_resized_vetoed_worker_rekeys_expiry_totals_and_handles_stale_worlds() {
         oob_id.0,
         "same-rank relabel after an out-of-band store resize must sync store.last_resized_worker"
     );
-
-    // Fresh worlds carry the rekeyed ExpiryTotals and match a renewed veto without splitting rotation.
-    let pick_fresh = |frames: &mut FrameBuffers| {
-        store.deciding(|world| {
-            decide(&store, world, &objects, &taken, frames, &loads, &own)
-                .expect("fresh decides")
-                .0
-                .pick()
-                .expect("fresh pick")
-                .targets
-                .first()
-                .expect("target")
-                .id
-        })
-    };
-    let first = pick_fresh(&mut frames);
-    assert!(first == worker2 || first == worker3);
-    store.gateway_veto(GATEWAY, worker0, Some(now + Duration::from_secs(120)));
-    let second = pick_fresh(&mut frames);
-    assert_ne!(
-        second, first,
-        "renewing the resized worker's veto must continue the same survivor rotation"
-    );
-    assert!(second == worker2 || second == worker3);
 }

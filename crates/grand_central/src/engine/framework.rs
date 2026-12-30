@@ -4784,40 +4784,50 @@ fn draw_turns_hard(
     }
     let row_at = |slot: usize| places.map_or(slot, |p| p[slot] as usize);
     let probes = (DRAW_BOUND as usize).min(total.saturating_sub(1));
-    let cur = turns.peek(retry_key);
-    let start = (cur as usize) % total;
-    let mut step = 0usize;
-    let mut misses = 0usize;
-    let mut pick = None;
-    while step < total && misses <= probes {
-        let slot = (start + step) % total;
-        let at = row_at(slot);
-        let Some(row) = candidates.get(at) else {
-            step += 1;
+    let mut picked = None;
+    for _ in 0..=(DRAW_BOUND as usize) {
+        let cur = turns.peek(retry_key);
+        let start = (cur as usize) % total;
+        let mut step = 0usize;
+        let mut misses = 0usize;
+        let mut candidate = None;
+        while step < total && misses <= probes {
+            let slot = (start + step) % total;
+            let at = row_at(slot);
+            let Some(row) = candidates.get(at) else {
+                step += 1;
+                misses += 1;
+                continue;
+            };
+            count_hard_candidate_read();
+            if hard.admits(row.position, row.engine)
+                && masked_cx.is_none_or(|cx| !cx.masks(row.position))
+                && keep(row)
+            {
+                candidate = Some((slot, at, step + 1));
+                break;
+            }
+            let skip = if !hard.engines.is_empty() && contains_sorted_u32(hard.engines, row.engine)
+            {
+                hard.contiguous_engine_run_from(places, row.engine, slot as u32)
+                    .clamp(1, total - step)
+            } else {
+                1
+            };
+            step += skip;
             misses += 1;
-            continue;
+        }
+        let Some((slot, row, advance)) = candidate else {
+            return false;
         };
-        count_hard_candidate_read();
-        if hard.admits(row.position, row.engine)
-            && masked_cx.is_none_or(|cx| !cx.masks(row.position))
-            && keep(row)
-        {
-            pick = Some((slot, at, step + 1));
+        if turns.commit_step(retry_key, cur, advance as u64) {
+            picked = Some((slot, row));
             break;
         }
-        let skip = if !hard.engines.is_empty() && contains_sorted_u32(hard.engines, row.engine) {
-            hard.contiguous_engine_run_from(places, row.engine, slot as u32)
-                .clamp(1, total - step)
-        } else {
-            1
-        };
-        step += skip;
-        misses += 1;
     }
-    let Some((pick_slot, pick_row, advance)) = pick else {
+    let Some((pick_slot, pick_row)) = picked else {
         return false;
     };
-    turns.commit_step(retry_key, cur, advance as u64);
     kept.push(pick_row as u32);
     let mut refused = 0;
     let mut step = 1usize;

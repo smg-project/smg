@@ -1559,3 +1559,77 @@ fn scorerless_best_matches_push_alike_with_shadows_canaries_and_filters() {
         }
     }
 }
+
+#[test]
+fn concurrent_hard_draws_synchronized_at_first_probe_receive_distinct_primaries() {
+    use std::sync::{Arc, Barrier};
+
+    let turns = Arc::new(RoundRobin::new());
+    let pool = pool_of(8, |_| false);
+    let hard = HardExclusions {
+        places: &[0],
+        ..HardExclusions::default()
+    };
+    let retry_key = 0x51a7_cafe_1234_5678u64;
+    let barrier = Arc::new(Barrier::new(2));
+
+    let primaries: Vec<u32> = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..2)
+            .map(|_| {
+                let turns = Arc::clone(&turns);
+                let pool = &pool;
+                let barrier = Arc::clone(&barrier);
+                scope.spawn(move || {
+                    let mut kept = Vec::new();
+                    let mut synced = false;
+                    let drew = draw_turns_hard(
+                        &turns,
+                        retry_key,
+                        pool,
+                        None,
+                        &hard,
+                        None,
+                        &mut |_| {
+                            if !synced {
+                                synced = true;
+                                barrier.wait();
+                            }
+                            true
+                        },
+                        &mut kept,
+                    );
+                    assert!(drew, "concurrent hard draw must succeed after retry");
+                    kept[0]
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().expect("draw thread"))
+            .collect()
+    });
+    assert_ne!(
+        primaries[0], primaries[1],
+        "overlapping draws must receive distinct primaries, got {primaries:?}"
+    );
+    assert_ne!(primaries[0], 0);
+    assert_ne!(primaries[1], 0);
+
+    let mut third_kept = Vec::new();
+    let drew_third = draw_turns_hard(
+        &turns,
+        retry_key,
+        &pool,
+        None,
+        &hard,
+        None,
+        &mut |_| true,
+        &mut third_kept,
+    );
+    assert!(drew_third);
+    assert!(
+        !primaries.contains(&third_kept[0]),
+        "cursor must advance twice across both concurrent draws: {primaries:?} then {}",
+        third_kept[0]
+    );
+}

@@ -3158,3 +3158,63 @@ fn under_an_accounting_time_evict_margin_checks_queued_holders_for_cleared_paren
             .expect("the writer");
     });
 }
+
+#[test]
+fn under_an_accounting_time_an_excluded_queued_writer_refreshes_eligible_holders() {
+    thread::scope(|scope| {
+        scope
+            .spawn(|| {
+                let bed = accounting_bed(Some(200));
+                let two = prompt(1_000, 2);
+                bed.decide(&request(&two, 7, NOW), Some(0));
+
+                let list = Asked {
+                    affinity: &bed.affinity,
+                    spec: &bed.spec,
+                    workers: &bed.workers,
+                    ids: &bed.ids,
+                    model: MODEL,
+                    phase: Phase::Single,
+                    now: NOW,
+                };
+                let candidates = records(&bed.ids);
+                let hard_b = HardExclusions {
+                    places: &[1],
+                    ..HardExclusions::default()
+                };
+                let filter = ColumnFilter {
+                    eligible: Eligible::All,
+                    excluded: Some((&hard_b, &candidates)),
+                };
+                let read_direct = |at: u64| {
+                    let facts = request(&two, 7, at);
+                    bed.pool.with_table(&list, |table| {
+                        let mut col = Column::default();
+                        with_buffers(|buffers| {
+                            table.fill_direct(&facts, &filter, buffers, &mut col, bed.ids.len());
+                        });
+                        (col.deepest(), held(col.rows()))
+                    })
+                };
+
+                let (queued_live, queued_expired) = bed.affinity.while_held(|| {
+                    bed.decide(&request(&two, 7, NOW + 150 * MS), Some(1));
+                    (read_direct(NOW + 250 * MS), read_direct(NOW + 351 * MS))
+                });
+                assert_eq!(queued_live.0, 2);
+                assert_eq!(queued_live.1[0], (0, 2));
+                assert_eq!(queued_live.1[1], (0, 0));
+                assert_eq!(queued_expired.0, 0);
+                assert_eq!(queued_expired.1[0], (0, 0));
+
+                with_buffers(|buffers| buffers.waiting.write_on(tick_of(NOW + 160 * MS)));
+                let flushed_live = read_direct(NOW + 250 * MS);
+                let flushed_expired = read_direct(NOW + 351 * MS);
+                assert_eq!(flushed_live, queued_live);
+                assert_eq!(flushed_expired, queued_expired);
+                assert_eq!(bed.affinity.left_out(), 0);
+            })
+            .join()
+            .expect("the writer");
+    });
+}
