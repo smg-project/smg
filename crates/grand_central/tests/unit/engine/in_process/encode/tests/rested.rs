@@ -179,8 +179,10 @@ fn an_encode_request_and_a_pair_at_rest_keep_one_copy_of_the_pairs_rows() {
 
     use crate::engine::records::RECORDS_WRITTEN;
 
-    let hosts = [(); 2].map(|()| rested("round_robin", [3, 3, 2]));
-    let said = (&[of(1), of(1)][..], &[1, 1, 1][..]);
+    let mut hosts = [(); 2].map(|()| rested("round_robin", [3, 3, 2]));
+    let mut prepared = of(1);
+    prepared.handoff = EncodeHandoff::PreparedInput;
+    let said = (&[prepared; 2][..], &[1, 1, 1][..]);
     let keys = [Identity::plain("item-a")];
     let named = |host: &Host, keys: &[Identity<'_>]| {
         let mut placed = EncodePlaced::new();
@@ -206,6 +208,22 @@ fn an_encode_request_and_a_pair_at_rest_keep_one_copy_of_the_pairs_rows() {
     for (turn, (kept, fresh)) in later.iter().enumerate() {
         assert_eq!(fresh - kept, 6, "turn {}: the pair's rows stand", turn + 1);
     }
+
+    hosts[0].places = [Some(vec![0]), Some(vec![0])];
+    hosts[0].tried = vec![worker_id(hosts[0].worker(2, 0).as_ref())];
+    hosts[0].encoder_vetoes = [vec![0], vec![0]];
+    let ((_, _, encoders), written) = named(&hosts[0], &keys);
+    assert_eq!(encoders, [1]);
+    assert_eq!(written, 2, "a held encoder leaves the pair's rows at rest");
+
+    // Only the refused encoder supports images. Exhaustion is not a vision mismatch.
+    hosts[0].images = true;
+    let (decision, ..) = hosts[0].decide(said, &keys, None, &mut EncodePlaced::new());
+    assert_eq!(gap(&decision), Some("encoders"));
+    hosts[0].images = false;
+
+    hosts[0].places = [None, None];
+    assert_eq!(named(&hosts[0], &keys).1, 8, "unpinned retry");
 }
 
 #[test]

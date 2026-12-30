@@ -1490,6 +1490,80 @@ fn a_required_tag_takes_its_calls_and_no_text_after_them() {
     }
 }
 
+#[test]
+fn an_auto_tag_keeps_a_call_inside_its_tag_with_the_thought_open() {
+    const CALL: &str = "<tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n</function>\n</tool_call>";
+    const BAD: &str = "<tool_call>\n<function=get_weather>\n<parameter=bad>1</parameter>\n</function>\n</tool_call>";
+    let tools = [Tool {
+        tool_type: "function".to_string(),
+        function: Function {
+            name: "get_weather".to_string(),
+            description: None,
+            parameters: Some(json!({
+                "type": "object",
+                "properties": {"city": {"type": "string"}},
+                "required": ["city"],
+            })),
+            strict: None,
+            extra: Default::default(),
+        },
+    }];
+    for (name, format) in [
+        (
+            "qwen3_tagged_direct",
+            symphony::formats::Table::Qwen3TaggedDirect.format(),
+        ),
+        (
+            "qwen3_tagged empty after",
+            symphony::formats::Table::Qwen3Tagged
+                .format()
+                .with_thought_after(""),
+        ),
+    ] {
+        for (ro, lead) in [(true, "t</think>"), (false, "")] {
+            let auto = format.grammar(&tools, false, ro).expect("a tag");
+            assert!(
+                !accepts(&auto, &format!("{lead}{BAD}")),
+                "{name} ro={ro}: a call past the tag"
+            );
+            assert!(
+                accepts(&auto, &format!("{lead}Sure.{CALL}")),
+                "{name} ro={ro}: prose, then a call"
+            );
+            assert!(
+                accepts(&auto, &format!("{lead}Yes.")),
+                "{name} ro={ro}: a plain answer"
+            );
+        }
+    }
+    let qwen3_one = symphony::formats::Table::Qwen3
+        .format()
+        .grammar_for(
+            &tools,
+            Options {
+                at_least_one: false,
+                reasoning_open: true,
+                thought_closed: false,
+                one_call: true,
+                start: GrammarStart::Unknown,
+            },
+        )
+        .expect("a tag");
+    let json_call = "<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Paris\"}}\n</tool_call>";
+    assert!(
+        !accepts(&qwen3_one, &format!("Rehearsing {json_call}")),
+        "qwen3 one_call: an early call before the separator cannot end the thought"
+    );
+    assert!(
+        accepts(&qwen3_one, &format!("Plan.</think>\n\n{json_call}")),
+        "qwen3 one_call: thought, separator, then call"
+    );
+    assert!(
+        accepts(&qwen3_one, "Plan.</think>\n\nDone."),
+        "qwen3 one_call: thought, separator, then plain answer"
+    );
+}
+
 const ONE_CALL_OF: &[(&str, &str, &str)] = &[
     (
         "qwen2.5",
@@ -1500,6 +1574,11 @@ const ONE_CALL_OF: &[(&str, &str, &str)] = &[
         "qwen3_tagged_direct",
         "",
         "<tool_call>\n<function=get_weather>\n<parameter=city>Paris</parameter>\n</function>\n</tool_call>",
+    ),
+    (
+        "qwen3_tagged_direct",
+        "",
+        "<tool_call><function=get_weather><parameter=city>Paris</parameter></function></tool_call>",
     ),
     (
         "seed_oss",
@@ -1680,6 +1759,57 @@ fn a_required_tag_of_a_table_that_says_its_text_between_calls_takes_no_words_aft
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn qwen3_tagged_direct_takes_literal_function_close_inside_parameter_values() {
+    let tools: [Tool; 2] = [
+        serde_json::from_value(json!({
+            "type": "function",
+            "function": {
+                "name": "get_weather",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "city": {"type": "string"},
+                        "meta": {"type": "object"},
+                    },
+                    "required": ["city"],
+                },
+            },
+        }))
+        .expect("a tool"),
+        serde_json::from_value(json!({
+            "type": "function",
+            "function": {"name": "ping", "parameters": {"type": "object"}},
+        }))
+        .expect("a tool"),
+    ];
+    let format = symphony::formats::Table::Qwen3TaggedDirect.format();
+    let current = format
+        .grammar_for(
+            &tools,
+            Options {
+                at_least_one: true,
+                reasoning_open: false,
+                thought_closed: false,
+                one_call: false,
+                start: GrammarStart::FirstToken,
+            },
+        )
+        .expect("a tag");
+    let older = current.clone().in_older_vocabulary();
+    for call in [
+        "<tool_call><function=ping><parameter=patch>x</function>y</parameter></function></tool_call>",
+        "<tool_call>\n<function=ping>\n<parameter=patch>x</function>y</parameter>\n</function>\n</tool_call>",
+        "<tool_call><function=get_weather><parameter=city>x</function>y</parameter></function></tool_call>",
+        "<tool_call>\n<function=get_weather>\n<parameter=city>x</function>y</parameter>\n</function>\n</tool_call>",
+        r#"<tool_call><function=get_weather><parameter=city>x</function>y</parameter><parameter=meta>{"note":"x</function>y"}</parameter></function></tool_call>"#,
+        "<tool_call>\n<function=get_weather>\n<parameter=city>x</function>y</parameter>\n<parameter=meta>\n{\"note\":\"x</function>y\"}\n</parameter>\n</function>\n</tool_call>",
+    ] {
+        assert!(accepts(&current, call), "current refused {call}");
+        assert!(accepts(&older, call), "older refused {call}");
+    }
 }
 
 #[test]
@@ -2481,7 +2611,7 @@ fn a_closed_empty_tool_takes_no_arguments_and_an_open_one_stays_free() {
         json!({"type": "object", "patternProperties": {"^(?!y)": false}, "additionalProperties": false}),
     ] {
         let tag = dsml.grammar_for(&mk(Some(schema)), opts).expect("a tag");
-        assert!(accepts(&tag, &dsml_call("")));
+        assert!(accepts(&tag, &dsml_call("")) && accepts(&tag, &dsml_call("\n")));
         assert!(!accepts(
             &tag,
             &dsml_call("<｜DSML｜ parameter name=\"y\" string=\"false\">1</｜DSML｜ parameter>\n")

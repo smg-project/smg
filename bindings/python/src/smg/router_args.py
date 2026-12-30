@@ -1737,8 +1737,8 @@ class RouterArgs:
                 "Most bytes the router may hold for a request it buffers only"
                 " to keep it retryable. Requests the router must parse buffer"
                 " regardless (bounded by max-payload-size); other eligible"
-                " requests buffer up to this many bytes when router retries"
-                " are enabled and otherwise stream to the worker verbatim,"
+                " requests buffer up to this many bytes under router retries"
+                " or a shadow and otherwise stream to the worker verbatim,"
                 " forfeiting router-level retries; a streamed request reaches"
                 " the worker as the client sent it: JSON validation defers to"
                 " the worker, and the provider profile's request normalization"
@@ -3605,7 +3605,7 @@ class RouterArgs:
             default=[],
             help=(
                 "Mesh listeners of other members to join, as ip:port (a hostname is"
-                " refused), separate values or one comma-separated list"
+                " looked up), separate values or one comma-separated list"
             ),
         )
         mesh_group.add_argument(

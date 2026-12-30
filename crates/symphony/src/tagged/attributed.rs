@@ -427,10 +427,18 @@ impl Assembler {
         let Stage::Value(value) = &mut self.stage else {
             return None;
         };
+        let tail = self.scanner.set_aside();
+        let mut cut_tag = None;
         if value.cdata == Cdata::Undecided {
             value.cdata = Cdata::Plain;
             let arrived = self.object.carried.split_off(value.start);
-            self.section_text(Cow::Owned(arrived), out);
+            // Only a start of the opener arrived: with nothing after it, the end cut the opener
+            // short; with a held tail after it, the opener never came and it is the value's text.
+            if tail.is_empty() && !arrived.is_empty() {
+                cut_tag = Some(arrived);
+            } else {
+                self.section_text(Cow::Owned(arrived), out);
+            }
         }
         let Stage::Value(value) = &self.stage else {
             return None;
@@ -440,8 +448,6 @@ impl Assembler {
         // A held tail after a closed section, one that begins with a structural token, or, where
         // tags are text, a start of the closing tag is a tag the end cut short; anything else
         // held is the value's text.
-        let tail = self.scanner.set_aside();
-        let mut cut_tag = None;
         if !tail.is_empty() {
             if section_closed
                 || self.tags.is_cut_tag(&tail)
@@ -2245,7 +2251,7 @@ mod tests {
 
     #[test]
     fn a_value_the_end_cut_leaves_as_the_calls_own_bytes_and_nothing_as_content() {
-        let cases: [(Tags, &str, &str, &[&str]); 30] = [
+        let cases: [(Tags, &str, &str, &[&str]); 33] = [
             (
                 Tags::MINIMAX_M2,
                 "f\">\n<parameter name=\"s\">Paris</parameter>\n<parameter name=\"o\">{\"size\": \"large\", \"temp",
@@ -2375,6 +2381,9 @@ mod tests {
                 r#"{"s": "x"#,
                 &["</par"],
             ),
+            (Tags::MINICPM5, "f\"><param name=\"s\"><![CDATA", r#"{"s": ""#, &["<![CDATA"]),
+            (Tags::MINICPM5, "f\"><param name=\"s\">", r#"{"s": ""#, &[]),
+            (Tags::MINICPM5, "f\"><param name=\"s\"><!</par", r#"{"s": "<!"#, &["</par"]),
             (
                 Tags::DOTS3,
                 "f\">\n<parameter name=\"n\">\n3\n</par",

@@ -57,3 +57,38 @@ pub(super) fn arguments(
         || Grammar::Star(Box::new(any())),
     )
 }
+
+/// What ends a value or a free argument's key: its closing tag, and the table's terminals out of
+/// the arguments state, which the engine takes wherever they stand inside a call.
+pub(super) struct Ends<'a> {
+    pub(super) close: &'a str,
+    pub(super) call_exits: &'a [&'a str],
+}
+
+impl Ends<'_> {
+    pub(super) fn text(&self) -> Grammar {
+        self.until(&[self.close])
+    }
+
+    pub(super) fn until(&self, tags: &[&str]) -> Grammar {
+        self.excluding(tags, |word| word)
+    }
+
+    /// Text before a fixed `end` character that completes none of `tags` and no call exit.
+    pub(super) fn until_before(&self, end: char, tags: &[&str]) -> Grammar {
+        self.excluding(tags, |word| {
+            word.strip_suffix(end)
+                .filter(|rest| !rest.is_empty())
+                .unwrap_or(word)
+        })
+    }
+
+    fn excluding<'a>(&'a self, tags: &[&'a str], each: impl Fn(&'a str) -> &'a str) -> Grammar {
+        let excludes = tags
+            .iter()
+            .chain(self.call_exits.iter())
+            .map(|word| each(word).to_string())
+            .collect();
+        Grammar::AnyText { excludes }
+    }
+}
