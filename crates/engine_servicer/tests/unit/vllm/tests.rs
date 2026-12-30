@@ -5223,6 +5223,82 @@ async fn an_engine_that_never_dials_in_fails_the_link_at_the_startup_bound() {
 }
 
 #[tokio::test]
+async fn stop_exports_the_last_span() {
+    use opentelemetry_otlp::OTEL_EXPORTER_OTLP_TRACES_PROTOCOL;
+    use opentelemetry_proto::tonic::{
+        collector::trace::v1::{
+            trace_service_server::{TraceService, TraceServiceServer},
+            ExportTraceServiceRequest, ExportTraceServiceResponse,
+        },
+        common::v1::any_value::Value,
+    };
+    use tokio::{net::TcpListener, sync::mpsc};
+    use tokio_stream::wrappers::TcpListenerStream;
+    use tonic::{Request, Response, Status};
+
+    struct Collector(mpsc::UnboundedSender<ExportTraceServiceRequest>);
+
+    #[tonic::async_trait]
+    impl TraceService for Collector {
+        async fn export(
+            &self,
+            request: Request<ExportTraceServiceRequest>,
+        ) -> Result<Response<ExportTraceServiceResponse>, Status> {
+            self.0.send(request.into_inner()).unwrap();
+            Ok(Response::new(ExportTraceServiceResponse::default()))
+        }
+    }
+
+    // The collector speaks gRPC only: unless the shell pins gRPC, a process of its own does.
+    if std::env::var(OTEL_EXPORTER_OTLP_TRACES_PROTOCOL).as_deref() != Ok("grpc") {
+        let this = std::env::current_exe().expect("this executable");
+        let child = std::process::Command::new(this)
+            .args(["--exact", "vllm::tests::stop_exports_the_last_span"])
+            .env(OTEL_EXPORTER_OTLP_TRACES_PROTOCOL, "grpc")
+            .output()
+            .expect("the run over gRPC");
+        let said = String::from_utf8_lossy(&child.stdout);
+        assert!(
+            child.status.success() && said.contains("1 passed"),
+            "{said}"
+        );
+        return;
+    }
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut model = model_info();
+    model.otlp_traces_endpoint = Some(listener.local_addr().unwrap().to_string());
+    let (exported, mut exports) = mpsc::unbounded_channel();
+    #[expect(clippy::disallowed_methods, reason = "aborted at the end of the test")]
+    let collector = tokio::spawn(
+        tonic::transport::Server::builder()
+            .add_service(TraceServiceServer::new(Collector(exported)))
+            .serve_with_incoming(TcpListenerStream::new(listener)),
+    );
+    let mut h = harness(model, None).await;
+    let mut stream = h
+        .client
+        .generate(generate_request("last", false, Vec::new()))
+        .await
+        .expect("generate")
+        .into_inner();
+    recv_add(&mut h.engine_in).await;
+    let done = batch("last", vec![7], Some(EngineCoreFinishReason::Length), None);
+    h.engine_out.send_outputs(&done).await.unwrap();
+    assert!(stream.message().bounded().await.unwrap().is_some());
+
+    let stop = tokio::task::spawn_blocking(move || h.server.stop(Duration::from_secs(20)));
+    stop.bounded().await.unwrap().expect("clean stop");
+    let export = exports.try_recv().expect("an export before stop returned");
+    let span = &export.resource_spans[0].scope_spans[0].spans[0];
+    assert_eq!(span.name, "llm_request");
+    let mut attributes = span.attributes.iter();
+    let id = attributes.find(|a| a.key == "gen_ai.request.id");
+    let id = id.and_then(|a| a.value.clone()?.value);
+    assert_eq!(id, Some(Value::StringValue("last".into())));
+    collector.abort();
+}
+
+#[tokio::test]
 async fn trace_init_failure_does_not_block_engine_connection() {
     let mut model = model_info();
     model.otlp_traces_endpoint = Some("invalid://collector".into());
