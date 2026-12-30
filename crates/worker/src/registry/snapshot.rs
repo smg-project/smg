@@ -846,8 +846,8 @@ impl RoutingSnapshot {
     /// Workers for `model_id` (card/alias or wildcard) matching `(wt, cm, rt)`, or `None` on a
     /// per-model snapshot built without [`Self::of_fleet`]. Where workers' providers differ (a
     /// providerless worker's cards never count), keeps what `takes` accepts by effective provider,
-    /// plus providerless if `takes(None)`. Else, when not `takes(None)` and a non-`Custom` card
-    /// matches (no shipped non-fallback takes `Custom`), drops cards naming a provider it refuses.
+    /// plus providerless if `takes(None)`. Else, if not `takes(None)` and it accepts a non-`Custom`
+    /// card's provider (no shipped non-fallback takes `Custom`), drops cards naming one it refuses.
     pub fn eligible_for_model<'a, F: Fn(Option<&ProviderType>) -> bool + 'a>(
         &'a self,
         model_id: &str,
