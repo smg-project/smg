@@ -365,7 +365,7 @@ fn sided(live: &str, copies: &str) -> PolicySpec {
         r#"{{"apiVersion":"smg.policy/v1","generation":1,
         "view":{{"labels":["lane=live","lane=trial","zone=a","zone=b"]}},
         "profiles":{{"live":{{"pick":"random"}}}},
-        "bindings":[{{"labels":["{live}"],"profile":"live","shadow":{{"labels":["{copies}"]}}}}]}}"#
+        "bindings":[{{"labels":["{live}"],"profile":"live","shadow":[{{"labels":["{copies}"]}}]}}]}}"#
     );
     serde_json::from_str(&text).expect("a policy document")
 }
@@ -373,7 +373,10 @@ fn sided(live: &str, copies: &str) -> PolicySpec {
 #[test]
 fn no_worker_reads_across_the_sides_of_a_shadow() {
     let shadowed = sided("lane=live", "lane=trial");
-    let copies = shadowed.for_copies().expect("a binding has a shadow");
+    let copies = shadowed
+        .for_copies()
+        .next()
+        .expect("a binding has a shadow");
     let holds = |live: u32, trial: u32| {
         [
             Holds("reader", 0, &[("lane", "live")]),
@@ -411,9 +414,30 @@ fn no_worker_reads_across_the_sides_of_a_shadow() {
 
     // The labels of a document with no `shadow` part no peers.
     let mut plain = shadowed;
-    plain.bindings[0].shadow = None;
+    plain.bindings[0].shadow.clear();
     let bed = Bed::under(plain, Index::default(), None, &holds(40, 60));
     assert_eq!(bed.peer_for("reader", &prompt()), named("trial:7100", 60));
+}
+
+#[test]
+fn no_worker_reads_across_two_sets_of_a_shadow() {
+    let mut document = sided("lane=live", "lane=trial");
+    document.view.labels.push("lane=next".to_owned());
+    let mut next = document.bindings[0].shadow[0].clone();
+    next.labels = vec!["lane=next".to_owned()];
+    document.bindings[0].shadow.push(next);
+    let holds = [
+        Holds("reader", 0, &[("lane", "next")]),
+        Holds("next", 40, &[("lane", "next")]),
+        Holds("trial", 60, &[("lane", "trial")]),
+        Holds("live", 60, &[("lane", "live")]),
+    ];
+    let bed = Bed::under(document.clone(), Index::default(), None, &holds);
+    let read = document
+        .for_copies()
+        .map(|copies| bed.beside(&copies).peer());
+    let own = named("next:7100", 40);
+    assert_eq!(read.collect::<Vec<_>>(), [own.clone(), own]);
 }
 
 /// Two workers that are of one side under [`by_lane`] and of two under [`by_zone`].
@@ -446,7 +470,7 @@ fn a_send_reads_no_label_of_a_shadow_however_many_a_spec_has() {
             } else {
                 format!("model-{at}")
             };
-            let copies = binding.shadow.as_mut().expect("a shadow");
+            let copies = &mut binding.shadow[0];
             let apart = [format!("a{}", at % 20), format!("b{}", at / 20)];
             copies.labels.extend(apart);
             binding
@@ -482,7 +506,7 @@ fn a_side_told_under_one_spec_says_nothing_under_the_next() {
     // An edit that leaves each `shadow`'s workers as they are moves nobody.
     let bed = Bed::under(by_lane(), Index::default(), None, &MOVED);
     let mut share = by_lane();
-    share.bindings[0].shadow.as_mut().expect("a shadow").percent = 5;
+    share.bindings[0].shadow[0].percent = 5;
     bed.push(&share);
     assert_eq!(bed.peer(), one_side);
 }

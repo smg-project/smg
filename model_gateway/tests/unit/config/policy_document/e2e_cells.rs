@@ -155,7 +155,7 @@ fn shadowed(mut document: PolicySpec) -> PolicySpec {
     for binding in &mut document.bindings {
         binding.labels.push("lane=live".to_owned());
         if binding.plan.unwrap_or_default() == PlanName::Single {
-            let copies = r#"{"labels":["lane=trial"]}"#;
+            let copies = r#"[{"labels":["lane=trial"]}]"#;
             binding.shadow = serde_json::from_str(copies).expect("a shadow");
         }
     }
@@ -182,7 +182,7 @@ fn every_spec_that_takes_a_shadow_gives_a_document_for_its_copies() {
         };
         let document = shadowed(document);
         // A document of pairs alone takes no `shadow`.
-        let Some(copies) = document.for_copies() else {
+        let Some(copies) = document.for_copies().next() else {
             continue;
         };
         if config.hosted_policy(&document, &stages).is_err() {

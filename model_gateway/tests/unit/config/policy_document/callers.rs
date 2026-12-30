@@ -546,7 +546,7 @@ fn a_gateway_takes_a_shadow_from_no_catalog() {
     let text = r#"{"apiVersion":"smg.policy/v1","view":{"labels":["lane=live","lane=trial"]},
                    "profiles":{"p":{"pick":"random"}},
                    "bindings":[{"labels":["lane=live"],"profile":"p",
-                                "shadow":{"labels":["lane=trial"]}}]}"#;
+                                "shadow":[{"labels":["lane=trial"]}]}]}"#;
     let document: PolicySpec = serde_json::from_str(text).expect("a policy spec");
     let refused = SpecError::NotInBuild {
         path: "bindings[0].shadow".to_owned(),

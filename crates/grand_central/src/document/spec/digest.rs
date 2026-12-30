@@ -52,7 +52,7 @@ impl PolicySpec {
             plans,
             bindings,
             explain,
-            for_copies: *for_copies,
+            for_copies,
         }
     }
 }
@@ -84,8 +84,8 @@ struct Lineless<'a> {
     bindings: &'a [BindingSpec],
     #[serde(skip_serializing_if = "is_default::<ExplainSpec>")]
     explain: &'a ExplainSpec,
-    #[serde(skip_serializing_if = "is_default")]
-    for_copies: bool,
+    #[serde(skip_serializing_if = "<[_]>::is_empty")]
+    for_copies: &'a [Vec<String>],
 }
 
 /// Match [`ViewSpec`] field order and serde attributes except for the runtime key (see [`Digest`]).

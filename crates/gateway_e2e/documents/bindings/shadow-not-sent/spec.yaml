@@ -6,4 +6,4 @@ profiles:
 bindings:
   - labels: [lane=live]
     profile: current
-    shadow: { labels: [lane=trial] }
+    shadow: [{ labels: [lane=trial] }]

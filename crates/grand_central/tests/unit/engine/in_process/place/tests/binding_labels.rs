@@ -192,9 +192,14 @@ fn the_engine_of_the_copies_places_on_the_shadows_workers_alone() {
         "profiles":{"live":{"filter":["healthy","not-tried"],"pick":"round-robin"}},
         "bindings":[
           {"match":{"model":"gold-*"},"labels":["tier=gold"],"profile":"live"},
-          {"labels":["tier=gold"],"profile":"live","shadow":{"labels":["tier=silver"]}}]}"#;
+          {"labels":["tier=gold"],"profile":"live","shadow":[{"labels":["tier=silver"]}]}]}"#;
     let document: PolicySpec = serde_json::from_str(text).expect("a well-formed document");
-    let engine = holding(&document.for_copies().expect("a binding has a shadow"));
+    let engine = holding(
+        &document
+            .for_copies()
+            .next()
+            .expect("a binding has a shadow"),
+    );
     let list = six();
     let members = PublishedList::new(Arc::clone(&list));
     let lists = WorkerLists::Single(members.lent());
@@ -215,9 +220,14 @@ fn a_copy_that_names_a_live_worker_is_refused() {
     document.generation = 1;
     document.view.labels = vec!["tier=gold".to_owned(), "tier=silver".to_owned()];
     document.bindings[0].labels = vec!["tier=gold".to_owned()];
-    let shadow = r#"{"labels":["tier=silver"]}"#;
+    let shadow = r#"[{"labels":["tier=silver"]}]"#;
     document.bindings[0].shadow = serde_json::from_str(shadow).expect("a shadow");
-    let engine = holding(&document.for_copies().expect("a binding has a shadow"));
+    let engine = holding(
+        &document
+            .for_copies()
+            .next()
+            .expect("a binding has a shadow"),
+    );
     let list = six();
     let members = PublishedList::new(Arc::clone(&list));
     let copy = |number: &str| {

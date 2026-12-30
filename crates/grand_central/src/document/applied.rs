@@ -10,8 +10,8 @@ use super::{Build, BuildFor, NamedBuilds};
 use crate::document::spec::KeySourceSpec;
 #[cfg(feature = "in-process")]
 use crate::document::spec::{
-    index_matching, selector, BindingSpec, CopySpec, IndexSpec, NamedPlugin, Override,
-    PeerReadSpec, ProfileNames, ProfileSpec, ScoreSpec, ScoreStage, ShadowSpec, SignalSpec,
+    index_matching, selector, BindingSpec, Copied, IndexSpec, NamedPlugin, Override, PeerReadSpec,
+    ProfileNames, ProfileSpec, ScoreSpec, ScoreStage, ShadowSpec, SignalSpec,
 };
 #[cfg(feature = "in-process")]
 use crate::engine::{sticky_sessions::SessionTable, Refusals};
@@ -91,7 +91,7 @@ pub struct AppliedSpec {
     #[cfg(feature = "in-process")]
     refusals: Arc<Refusals>,
     #[cfg(feature = "in-process")]
-    copied: (Vec<(u32, CopySpec)>, Option<Digest>),
+    copied: Copied,
 }
 
 impl AppliedSpec {
@@ -213,7 +213,7 @@ impl AppliedSpec {
             #[cfg(feature = "in-process")]
             refusals: Arc::new(Refusals::of(document)),
             #[cfg(feature = "in-process")]
-            copied: document.copied_bindings(),
+            copied: Copied::by(document),
         }
     }
 
@@ -425,25 +425,27 @@ impl AppliedSpec {
         self.built_from.view.block_size
     }
 
-    /// The binding whose `shadow` gets copies of `model`'s requests, by its place, and the share.
+    /// The binding whose `shadow` gets copies of `model`'s requests, by its place, and the share
+    /// of each of its sets.
     #[cfg(feature = "in-process")]
-    pub(crate) fn copied_under(&self, model: &str) -> Option<(u32, u8)> {
+    pub(crate) fn copied_under(&self, model: &str) -> Option<(u32, &[u8])> {
         let at = self.engine.binding_position(model, Phase::Single)?;
-        let copied = &self.copied.0;
-        let own = copied.binary_search_by_key(&at, |(copied, _)| *copied);
-        Some((at, copied.get(own.ok()?)?.1.percent))
+        let shares = &self.copied.shares;
+        let own = shares.binary_search_by_key(&at, |(copied, _)| *copied);
+        Some((at, &shares.get(own.ok()?)?.1))
     }
 
     /// What tells the sets of workers that the `shadow`s name from another document's.
     #[cfg(feature = "in-process")]
     pub(crate) fn copied_sets(&self) -> Option<Digest> {
-        self.copied.1
+        self.copied.digest
     }
 
-    /// Those sets, and whether `worker` is of one. It looks each label up, so ask at a join alone.
+    /// Those sets, and a digest of which `worker` is of. It looks each label up, so ask at a join
+    /// alone.
     #[cfg(feature = "in-process")]
-    pub(crate) fn side_of(&self, worker: &dyn Worker) -> Option<(Digest, bool)> {
-        let (copied, sets) = &self.copied;
+    pub(crate) fn side_of(&self, worker: &dyn Worker) -> Option<(Digest, Digest)> {
+        let sets = self.copied.digest?;
         let held = &worker.metadata().spec.labels;
         let met = |label: &String| {
             #[cfg(test)]
@@ -452,8 +454,9 @@ impl AppliedSpec {
             held.get(key)
                 .is_some_and(|held| value.is_none_or(|value| value == held))
         };
-        let of_one = |(_, shadow): &(u32, CopySpec)| shadow.labels.iter().all(met);
-        sets.map(|sets| (sets, copied.iter().any(of_one)))
+        let of = |labels: &Vec<String>| u8::from(labels.iter().all(met));
+        let own: Vec<_> = self.copied.sets.iter().map(of).collect();
+        Some((sets, Digest::of(&own)))
     }
 
     /// The peer reads of `model`'s index settings, or the default where they write none.

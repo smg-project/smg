@@ -324,7 +324,7 @@ Two workers can read from each other when their engines state the same cache ide
 TokenSpeed engines do when they run the same model, weights and KV layout.
 A pair's prefill can read from a decode worker, the only worker that caches the replies it wrote.
 The workers of an `InferencePool` read from each other alone.
-So do the workers of each side of a [`shadow`](policy-spec.md#a-shadow).
+So do the live workers beside a [`shadow`](policy-spec.md#a-shadow), and those of each of its sets.
 
 The gateway finds a holder by the workers' cache events.
 So a worker that takes part streams its events even under a profile that reads none.

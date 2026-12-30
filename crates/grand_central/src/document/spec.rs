@@ -31,6 +31,8 @@ use serde::{
     Deserialize, Deserializer, Serialize, Serializer,
 };
 
+#[cfg(feature = "in-process")]
+pub(crate) use self::validate::copies::Copied;
 pub(crate) use crate::document::applied::AppliedSpec;
 use crate::{
     document::spec::routing_key::BindingSources,
@@ -2877,11 +2879,11 @@ pub struct BindingSpec {
     /// profile's decision serves the request.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub compare: Option<ShadowSpec>,
-    /// A set of workers of its own that gets copies of the binding's requests,
-    /// to try a second set-up on live traffic. The client gets the live answer
-    /// alone. A host that sends no copies refuses the field.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub shadow: Option<CopySpec>,
+    /// Sets of workers of their own, each of which gets a copy of the binding's
+    /// requests, to try other set-ups on live traffic. The client gets the live
+    /// answer alone. A host that sends no copies refuses the field.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub shadow: Vec<CopySpec>,
     /// A second profile deciding a share of the requests. Its decisions
     /// serve their requests, where a compare profile's are only counted.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -2897,18 +2899,20 @@ pub struct BindingSpec {
     pub admission: Option<String>,
 }
 
-/// The workers that get a copy of a binding's requests, and of how many.
+/// One set of workers that gets a copy of a binding's requests, and of how many.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[non_exhaustive]
 pub struct CopySpec {
     /// The labels a worker must carry to get the copies, each one a selector
     /// of the view's `labels`. They and the `labels` of every binding give one
-    /// key two different values, so that no worker serves both.
+    /// key two different values, so that no worker serves both. So do they and
+    /// the `labels` of each other set of their binding.
     #[schemars(length(min = 1), extend("uniqueItems" = true))]
     pub labels: Vec<String>,
     /// A share in a hundred, 1 to 100 (the default), drawn as a canary's is:
-    /// the requests of one routing key are all copied or none is.
+    /// the requests of one routing key are all copied or none is. A binding's
+    /// sets share the draw: two with one share get the same requests.
     #[serde(default = "every_request")]
     #[schemars(range(min = 1, max = 100))]
     pub percent: u8,
@@ -3105,9 +3109,10 @@ pub struct PolicySpec {
     #[serde(default, skip_serializing)]
     #[schemars(skip)]
     kind: Option<String>,
-    /// Set by [`PolicySpec::for_copies`] alone: no text states it or shows it.
+    /// The labels of each `shadow` of the document that this one is for the copies of, set by
+    /// [`PolicySpec::for_copies`] alone: no text states it or shows it.
     #[serde(skip)]
-    for_copies: bool,
+    for_copies: Vec<Vec<String>>,
     /// What the host builds into every decision's view.
     #[serde(default, skip_serializing_if = "is_default")]
     pub view: ViewSpec,
@@ -3605,7 +3610,7 @@ impl PolicySpec {
             api_version: API_VERSION.to_string(),
             generation: 0,
             kind: None,
-            for_copies: false,
+            for_copies: Vec::new(),
             view: ViewSpec::default(),
             index: BTreeMap::new(),
             signals: BTreeMap::new(),

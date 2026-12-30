@@ -16,7 +16,7 @@ use super::overlap::{set, unset, NUMBERS};
 use crate::document::spec::{AppliedSpec, Digest, PeerReadSpec};
 
 /// Workers that read from each other: one identity, one `InferencePool`, one value of the label and
-/// one side of a `shadow`.
+/// the same sets of the `shadow`s.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct PeerGroup {
     pub(super) identity: Arc<str>,
@@ -25,8 +25,8 @@ pub struct PeerGroup {
     pub(super) side: Side,
 }
 
-/// The digest of the sets that a spec's `shadow`s name, and whether the worker is of one.
-type Side = Option<(Digest, bool)>;
+/// The digest of the sets that a spec's `shadow`s name, and that of which of them the worker is of.
+type Side = Option<(Digest, Digest)>;
 
 /// A worker's address, its labels as it joined (held, so no later ones get their place) and side.
 type Joined = (Arc<str>, Weak<WorkerSpec>, Side);

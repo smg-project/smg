@@ -1195,7 +1195,7 @@ Then come a binding's labels, `overload` and `sessions`, the spec's routing key,
 | `overload` | The binding's settings for the overload check. | [Overload](#overload) |
 | `sessions` | The name of a rule under `sessions`. | [Sessions](#sessions) |
 | `compare` | A second profile that decides next to the live one, and is only counted. | [A compare profile](#a-compare-profile) |
-| `shadow` | The workers that get a copy of the binding's requests. | [A shadow](#a-shadow) |
+| `shadow` | The sets of workers that each get a copy of the binding's requests. | [A shadow](#a-shadow) |
 | `canary` | A second profile that decides a share of the requests. | [A canary profile](#a-canary-profile) |
 | `override` | Whether a request may name the profile that decides it. | [A request that names its profile](#a-request-that-names-its-profile) |
 
@@ -2524,7 +2524,7 @@ An apply in audit mode names such compare profiles itself: [An audit](guarantees
 
 - Name a profile that no binding uses live.
 
-- Through v1.18 this key was `shadow`, which now names [a set of workers](#a-shadow): a profile's name written there is refused.
+- Through v1.18 this key was `shadow`, which now names [sets of workers](#a-shadow): a profile's name written there is refused.
   A gateway or a controller of v1.18 or earlier refuses `compare`.
 
 - A gateway or a controller whose own spec file holds the key that its version refuses does not start.
@@ -2712,23 +2712,29 @@ A pair's side has rules of its own:
 
 ### A shadow
 
-A `shadow` names a second set of workers.
-One worker of the set gets a copy of a request, and the client gets the live answer alone.
+A `shadow` lists sets of workers beside the live ones.
+One worker of each set gets a copy of a request, and the client gets the live answer alone.
 Use it to try a new engine version, other engine flags or other hardware on live traffic.
 To compare two profiles without a second set of workers, use [`compare`](#a-compare-profile), which sends no request.
+
+With two sets, one can run what the live workers run.
+Compare it with the other set, since neither serves a client and both get the same copies at the same `percent`.
+How far it differs from the live workers shows how far two equal set-ups differ anyway, their load included.
 
 <!-- refused -->
 ```yaml
 apiVersion: smg.policy/v1
 view:
-  labels: [lane=live, lane=trial]
+  labels: [lane=live, lane=twin, lane=trial]
 profiles:
   current: { pick: round-robin }
 bindings:
   - match: { model: "*" }
     labels: [lane=live]
     profile: current
-    shadow: { labels: [lane=trial], percent: 100 }
+    shadow:
+      - { labels: [lane=twin], percent: 10 }
+      - { labels: [lane=trial], percent: 10 }
 ```
 
 ```text
@@ -2740,12 +2746,17 @@ A gateway and the standalone controller refuse the field in these words.
 A program that embeds the engine can send them: [The embedding page](embedding.md#keys-and-compare-profiles-a-hosts-calls) says how.
 
 - No worker is on both sides.
-  The `labels` of every binding and the `labels` of every `shadow` give one key two different values, as `lane=live` and `lane=trial` do.
+  The `labels` of every binding and the `labels` of every set give one key two different values, as `lane=live` and `lane=trial` do.
   A binding that does not is refused at its `labels`, because one worker can serve several models.
+
+- No worker is in two sets of one `shadow`, by the same rule for their `labels`.
 
 - `percent` copies a share of the requests.
   It is drawn by the routing key, so a session is copied whole or not at all.
   Each request without a key is drawn by chance.
+
+- The sets of a `shadow` share the draw.
+  Two sets with one share get the same requests, and a set with a smaller share gets some of those.
 
 - The copies are placed by the binding's own profile and sessions rule, with session pins of their own.
   They are under no admission.
@@ -2753,7 +2764,8 @@ A program that embeds the engine can send them: [The embedding page](embedding.m
 - A copy carries its request's headers.
   Where a [target entry](#the-requests-key) holds the request to a live worker, the copy names that worker too, and is refused.
 
-- No worker [reads a cached prefix](route-by-cache.md#read-a-prefix-from-another-worker) from a worker of the other side.
+- No worker [reads a cached prefix](route-by-cache.md#read-a-prefix-from-another-worker) from a worker of the other side or of another set.
+  Where another binding's set holds only some of a set's workers, the two parts do not read from each other either.
 
 - A `shadow` stands on a `single` binding, with no `canary` and no `override: allowed`.
   Every binding of its spec matches by the model alone.
