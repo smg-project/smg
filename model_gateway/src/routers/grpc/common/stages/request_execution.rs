@@ -69,7 +69,7 @@ use crate::{
             utils::{
                 account_pd_side_failure,
                 isolation::unfinished,
-                stream_failure::UpstreamClass,
+                stream_failure::{cool_down_if_disconnected, UpstreamClass},
                 tonic_ext::{is_receive_bound_refusal, LogStatus, TonicResultExt, TonicStatusExt},
             },
             zmq_client::CacheSessionHeaders,
@@ -1586,6 +1586,7 @@ pub(super) async fn execute_single(
 
     let stream = result.map_err(|e| {
         if let Some(worker) = workers.single() {
+            cool_down_if_disconnected(Some(worker), &e);
             UpstreamClass::account_dispatch_failure(
                 worker.worker_type().as_metric_label(),
                 worker.connection_mode().as_metric_label(),
@@ -1717,7 +1718,7 @@ async fn execute_embed(
     workers: &WorkerSelection,
     ledger: &AttemptLedger,
 ) -> Result<ExecutionResult, Response> {
-    use futures::future::join_all;
+    use futures::{future::join_all, TryFutureExt};
 
     let client = &*clients.single_or_mismatch("execute_embed")?;
 
@@ -1727,7 +1728,9 @@ async fn execute_embed(
         if let Some(worker) = worker {
             WorkerMetrics::record_worker_request(worker.as_ref());
         }
-        client.embed(request, counts.next().unwrap_or_default())
+        client
+            .embed(request, counts.next().unwrap_or_default())
+            .inspect_err(move |status| cool_down_if_disconnected(worker, status))
     });
     let answers = if calls.len() <= MAX_IN_FLIGHT_EMBED_CALLS {
         join_all(calls).await
@@ -8829,3 +8832,7 @@ mod classic_sticky_rank_rows;
 #[cfg(test)]
 #[path = "../../../../../tests/unit/routers/grpc/common/stages/request_execution/batch_decode_sent.rs"]
 mod batch_decode_sent;
+
+#[cfg(test)]
+#[path = "../../../../../tests/unit/routers/grpc/common/stages/request_execution/transport_cooldown.rs"]
+mod transport_cooldown;

@@ -600,6 +600,9 @@ jobs:
           # Where the example policy plugin is built, the tests that load it
           # must run: a missing component fails them instead of skipping them.
           SMG_REQUIRE_POLICY_GUEST: ${{ contains(matrix.needs, 'policy-guest') && '1' || '' }}
+          # The gateway-unit runner is non-root Linux, so the RLIMIT_NPROC
+          # runtime-thread-refusal test must run instead of skipping silently.
+          SMG_REQUIRE_THREAD_LIMITS: ${{ matrix.shard == 'gateway-unit' && '1' || '' }}
         run: |
           source "$HOME/.cargo/env"
           bash scripts/ci_rust_tests.sh run ${{ matrix.shard }}

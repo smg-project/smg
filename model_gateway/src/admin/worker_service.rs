@@ -20,7 +20,7 @@ use smg_worker::{
         metadata::check_worker_key,
     },
     jobs::{queue::QueueJob, WorkerJobAsker},
-    labels::has_control_character,
+    labels::{has_control_character, DECLARED_PROVIDER_LABEL},
     registry::WorkerId,
     worker::JobStatus,
     workflow::{find_workers_by_url, WorkerRemovalRequest},
@@ -239,29 +239,34 @@ fn shown_key(key: &str) -> String {
     format!("{head:?}... ({} bytes)", key.len())
 }
 
+/// Labels a client set; the gateway's own mark is not counted against the cap.
+pub(crate) fn client_label_count(labels: &HashMap<String, String>) -> usize {
+    labels.len() - usize::from(labels.contains_key(DECLARED_PROVIDER_LABEL))
+}
+
 /// An update that does not grow the count passes, so a worker over the cap through labels
 /// discovered at registration can still be updated; the queued merge holds the cap again.
 fn validate_merged_labels(
     existing: &HashMap<String, String>,
     update: &HashMap<String, String>,
 ) -> Result<(), WorkerServiceError> {
-    let merged = merge_labels(existing, update).len();
-    if merged > existing.len() && merged > MAX_WORKER_LABELS {
+    let merged = client_label_count(&merge_labels(existing, update));
+    if merged > client_label_count(existing) && merged > MAX_WORKER_LABELS {
         return Err(bad_request(format!(
             "{merged} labels on the worker after this update ({} now, {} new); at most \
              {MAX_WORKER_LABELS} are accepted",
-            existing.len(),
-            merged - existing.len()
+            client_label_count(existing),
+            merged - client_label_count(existing)
         )));
     }
     Ok(())
 }
 
 fn validate_labels(labels: &HashMap<String, String>) -> Result<(), WorkerServiceError> {
-    if labels.len() > MAX_WORKER_LABELS {
+    if client_label_count(labels) > MAX_WORKER_LABELS {
         return Err(bad_request(format!(
             "{} labels; at most {MAX_WORKER_LABELS} are accepted",
-            labels.len()
+            client_label_count(labels)
         )));
     }
     for (key, value) in labels {

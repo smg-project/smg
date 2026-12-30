@@ -190,9 +190,10 @@ const STALL_PROVISIONAL_UNREACHABLE_BIT: u8 = 0x80;
 const STATUS: u32 = 0;
 const OVERLOADED: u32 = 8;
 const STALL: u32 = 16;
-const MOVE: u64 = 1 << 24;
+const COOLDOWN: u32 = 24;
+const MOVE: u64 = 1 << 32;
 
-/// A worker's status, overload flag and liveness veto as they stood at one moment.
+/// A worker's status, overload flag, liveness veto and cooldown as they stood at one moment.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct Facts(u64);
 
@@ -205,7 +206,11 @@ impl Facts {
         (self.0 >> OVERLOADED) as u8 != 0
     }
 
+    /// `Unreachable` while a transport cooldown stands, over a wedge too; else the liveness veto.
     pub(super) const fn stall(self) -> Option<StallReason> {
+        if (self.0 >> COOLDOWN) as u8 != 0 {
+            return Some(StallReason::Unreachable);
+        }
         StallReason::from_u8((self.0 >> STALL) as u8)
     }
 
@@ -988,6 +993,9 @@ pub struct WorkerRuntime {
     revision: AtomicU64,
     drained_at: AtomicU64,
     unread: AtomicU64,
+    /// When the transport cooldown ends, in [`super::health::liveness::now_ms`] milliseconds; 0 while
+    /// none stands. Moves with the fact, under `liveness_lock`.
+    cooldown_until_ms: AtomicU64,
     /// Serializes liveness's moves of the veto and `engine_stalled`. Taken inside the load
     /// monitor's reports lock, the registry's mutation lock, and the collector's slot lock,
     /// outside `publish_lock` and `prefill`.
@@ -1681,6 +1689,7 @@ impl WorkerRuntime {
             revision: AtomicU64::new(0),
             drained_at: AtomicU64::new(0),
             unread: AtomicU64::new(0),
+            cooldown_until_ms: AtomicU64::new(0),
             liveness_lock: Mutex::new(()),
             liveness_signalled: AtomicBool::new(false),
             published_state: AtomicU8::new(0),
@@ -1811,7 +1820,7 @@ impl WorkerRuntime {
         {
             return None;
         }
-        let prev = self.stall_reason();
+        let prev = self.liveness_veto();
         if prev == Some(StallReason::Unreachable) {
             *since = super::health::liveness::now_ms();
             return None;
@@ -1840,7 +1849,7 @@ impl WorkerRuntime {
     pub(crate) fn try_release_unreachable_trial(&self, trial: Duration) -> bool {
         let mut since = self.unreachable_since_ms.lock();
         if trial.is_zero()
-            || self.stall_reason() != Some(StallReason::Unreachable)
+            || self.liveness_veto() != Some(StallReason::Unreachable)
             || Self::age_of(self.stream_refused_ms.load(Ordering::Acquire).max(*since)) < trial
         {
             return false;
@@ -1880,6 +1889,11 @@ impl WorkerRuntime {
         self.facts().stall()
     }
 
+    /// [`Self::stall_reason`] without the cooldown: what the liveness rules set and end.
+    pub(crate) fn liveness_veto(&self) -> Option<StallReason> {
+        StallReason::from_u8((self.facts().0 >> STALL) as u8)
+    }
+
     pub(crate) fn unreachable_or_provisional(&self) -> bool {
         let raw = (self.facts.load(Ordering::Acquire) >> STALL) as u8;
         raw & STALL_PROVISIONAL_UNREACHABLE_BIT != 0
@@ -1904,6 +1918,27 @@ impl WorkerRuntime {
     /// Set or clear the veto; `true` when it changed.
     pub fn set_stall(&self, reason: Option<StallReason>) -> bool {
         self.set_stall_locked(&mut self.unreachable_since_ms.lock(), reason)
+    }
+
+    /// Under [`Self::liveness_lock`], as the one below. `true` when this starts a cooldown, which
+    /// then needs a timer.
+    pub(crate) fn extend_transport_cooldown(&self) -> bool {
+        let until = super::health::liveness::now_ms() + super::health::liveness::COOLDOWN_MS;
+        self.cooldown_until_ms.store(until, Ordering::Relaxed);
+        self.move_fact(COOLDOWN, 1) == 0
+    }
+
+    /// The time left, which a newer failure has moved, or `None` once this has ended the cooldown.
+    /// `cut` ends it at once.
+    pub(crate) fn end_transport_cooldown(&self, cut: bool) -> Option<Duration> {
+        let until = self.cooldown_until_ms.load(Ordering::Relaxed);
+        let left = until.saturating_sub(super::health::liveness::now_ms());
+        if left > 0 && !cut {
+            return Some(Duration::from_millis(left));
+        }
+        self.cooldown_until_ms.store(0, Ordering::Relaxed);
+        self.move_fact(COOLDOWN, 0);
+        None
     }
 
     /// Returns `true` when no signal was waiting, which is when the caller sends one.
