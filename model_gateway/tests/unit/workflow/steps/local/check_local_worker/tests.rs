@@ -1174,3 +1174,69 @@ async fn tokenspeed_discovery_bounds_each_rank_by_its_local_window() {
         }
     }
 }
+
+#[tokio::test]
+async fn check_local_worker_validates_and_warns_for_secondary_model_cards() {
+    use openai_protocol::worker::WorkerModels;
+
+    use crate::observability::logging::test_support::every_line;
+
+    async fn run(
+        host: Arc<AppContext>,
+        url: &str,
+        cards: Vec<ModelCard>,
+    ) -> WorkflowResult<StepResult> {
+        let mut spec = WorkerSpec::new(url);
+        spec.models = WorkerModels::from(cards);
+        let mut data = create_worker_workflow_data(
+            spec,
+            WorkerRegistrationMode::Upsert,
+            host,
+            WorkerJobAsker::Api,
+        );
+        data.worker_kind = Some(WorkerKind::Local);
+        data.connection_mode = Some(ConnectionMode::Grpc);
+        let mut ctx = WorkflowContext::new(WorkflowInstanceId::new(), data);
+        assert_eq!(
+            CreateLocalWorkerStep.execute(&mut ctx).await.unwrap(),
+            StepResult::Success
+        );
+        CheckLocalWorkerStep.execute(&mut ctx).await
+    }
+
+    let host = make_app_context();
+    let err = run(
+        Arc::clone(&host),
+        "grpc://bad-secondary:9000",
+        vec![
+            ModelCard::new("model-a").with_tool_parser("json"),
+            ModelCard::new("model-b").with_tool_parser("hermes"),
+        ],
+    )
+    .await
+    .expect_err("unknown secondary parser override must fail CheckLocalWorkerStep");
+    assert!(err.to_string().contains("model-b"), "{err}");
+
+    host.worker_registry
+        .register(Arc::new(
+            BasicWorkerBuilder::new("grpc://existing:9000")
+                .model(ModelCard::new("model-b").with_tool_parser("json"))
+                .build(),
+        ))
+        .unwrap();
+    let logs = every_line();
+    assert_eq!(
+        run(
+            Arc::clone(&host),
+            "grpc://conflict-secondary:9000",
+            vec![
+                ModelCard::new("model-a"),
+                ModelCard::new("model-b").with_tool_parser("qwen3"),
+            ],
+        )
+        .await
+        .unwrap(),
+        StepResult::Success
+    );
+    assert!(logs.contain("conflicting parser"));
+}

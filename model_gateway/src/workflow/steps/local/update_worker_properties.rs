@@ -369,13 +369,20 @@ fn models_for_labels(
     labels_now: &HashMap<String, String>,
 ) -> (WorkerModels, Vec<&'static str>) {
     let spec = &worker.metadata().spec;
-    match &spec.models {
-        WorkerModels::Single(card) if spec.runtime_type != RuntimeType::External => {
-            let (card, changed) = card_for_worker_labels(worker, card, labels_before, labels_now);
-            (WorkerModels::Single(Box::new(card)), changed)
-        }
-        models => (models.clone(), Vec::new()),
+    if spec.runtime_type == RuntimeType::External || spec.models.is_wildcard() {
+        return (spec.models.clone(), Vec::new());
     }
+    let (mut cards, mut changed) = (Vec::with_capacity(spec.models.all().len()), Vec::new());
+    for (i, card) in spec.models.iter().enumerate() {
+        let (next, fields) = card_for_worker_labels(worker, i, card, labels_before, labels_now);
+        cards.push(next);
+        for f in fields {
+            if !changed.contains(&f) {
+                changed.push(f);
+            }
+        }
+    }
+    (cards.into(), changed)
 }
 
 #[derive(Debug, Default)]

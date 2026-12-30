@@ -71,11 +71,11 @@ impl ClassifyResponseProcessingStage {
             WorkerSelection::Disaggregated { prefill, .. } => prefill,
         };
 
-        worker
-            .metadata()
-            .spec
-            .models
-            .primary()
+        let metadata = worker.metadata();
+        let models = &metadata.spec.models;
+        metadata
+            .find_model(&ctx.model_id)
+            .or_else(|| models.primary().filter(|_| models.all().len() == 1))
             .map(|model| &model.id2label)
     }
 }

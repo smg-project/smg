@@ -220,7 +220,7 @@ mod tests {
             .labels(before.clone())
             .discovered_labels(before.clone())
             .zmq_rank_discovery(ZmqRankDiscovery::AwaitingHandshake);
-        builder.explicit_card_fields = ExplicitCardFields::from_operator_card(&own);
+        builder.explicit_card_fields = vec![ExplicitCardFields::from_operator_card(&own)];
         let source: Arc<dyn Worker> = Arc::new(builder.build());
         let id = registry.register(Arc::clone(&source)).unwrap();
 
@@ -230,7 +230,7 @@ mod tests {
         assert_eq!(ranks.len(), 2);
         for (_, rank) in ranks {
             let card = rank.models().remove(0);
-            let (next, changed) = card_for_worker_labels(rank.as_ref(), &card, &before, &now);
+            let (next, changed) = card_for_worker_labels(rank.as_ref(), 0, &card, &before, &now);
             assert_eq!(next.hf_model_type.as_deref(), Some("llama"));
             assert_eq!(next.context_length, Some(8192));
             assert_eq!(changed, vec!["context_length"]);

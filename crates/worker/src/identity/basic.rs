@@ -1186,7 +1186,7 @@ pub struct BasicWorker {
     /// Card fields set by hand at registration; carried by `BasicWorkerBuilder::carrying`
     /// and replaced on registration.
     #[cfg(feature = "workflow")]
-    pub(crate) explicit_card_fields: ExplicitCardFields,
+    pub(crate) explicit_card_fields: Vec<ExplicitCardFields>,
 }
 
 impl Clone for BasicWorker {
@@ -1223,7 +1223,7 @@ impl Clone for BasicWorker {
             resilience: self.resilience.clone(),
             status_tables: self.status_tables.clone(),
             #[cfg(feature = "workflow")]
-            explicit_card_fields: self.explicit_card_fields,
+            explicit_card_fields: self.explicit_card_fields.clone(),
         }
     }
 }
