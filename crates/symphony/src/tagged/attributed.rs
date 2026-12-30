@@ -30,7 +30,7 @@ const CLOSE: usize = 1;
 const END: usize = 2;
 const STRING_TRUE: &str = " string=\"true\"";
 const STRING_FALSE: &str = " string=\"false\"";
-const TYPES: [&str; 6] = ["string", "number", "boolean", "null", "array", "object"];
+pub(crate) const TYPES: [&str; 6] = ["string", "number", "boolean", "null", "array", "object"];
 
 /// Where a value's type comes from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

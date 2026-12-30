@@ -206,6 +206,9 @@ impl Writer<'_> {
         let Some(properties) = properties else {
             return if is_closed_empty(schema, definitions) {
                 Grammar::ConstString(String::new())
+            } else if depth == DEPTH {
+                // The reader refuses text between a call's elements; inside one it is the value.
+                self.any_members()
             } else {
                 self.any_text(close)
             };
@@ -339,6 +342,23 @@ impl Writer<'_> {
         Grammar::Star(Box::new(item))
     }
 
+    /// The members of a call whose tool declares none: elements of a name and text, as the reader
+    /// takes them. Nothing pairs a closing tag's name with its opening one.
+    fn any_members(&self) -> Grammar {
+        let name = Grammar::Regex("[A-Za-z_][A-Za-z0-9_]*".to_string());
+        Grammar::Star(Box::new(Grammar::Sequence(vec![
+            Grammar::ConstString(format!("{}<", self.separator)),
+            name.clone(),
+            Grammar::ConstString(">".to_string()),
+            Grammar::AnyText {
+                excludes: vec!["<".to_string()],
+            },
+            Grammar::ConstString(format!("{}</", self.separator)),
+            name,
+            Grammar::ConstString(">".to_string()),
+        ])))
+    }
+
     fn text(&self, close: &str) -> Grammar {
         self.excluding(&[self.separator, close])
     }
@@ -460,7 +480,15 @@ mod tests {
         let ping = value!({
             "type": "tag",
             "begin": format!("{SEP}<invoke name=\"ping\">"),
-            "content": {"type": "any_text", "excludes": exits()},
+            "content": {"type": "star", "content": {"type": "sequence", "elements": [
+                {"type": "const_string", "value": format!("{SEP}<")},
+                {"type": "regex", "pattern": "[A-Za-z_][A-Za-z0-9_]*"},
+                {"type": "const_string", "value": ">"},
+                {"type": "any_text", "excludes": ["<"]},
+                {"type": "const_string", "value": format!("{SEP}</")},
+                {"type": "regex", "pattern": "[A-Za-z_][A-Za-z0-9_]*"},
+                {"type": "const_string", "value": ">"},
+            ]}},
             "end": format!("{SEP}</invoke>\n"),
         });
         assert_eq!(

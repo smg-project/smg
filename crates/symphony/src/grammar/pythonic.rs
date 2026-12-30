@@ -7,6 +7,7 @@ use openai_protocol::common::Tool;
 use serde_json::{json, Value};
 
 use super::{
+    repeated,
     schema::{
         alternatives, is_closed_empty, joined, keyword, shape, takes_alternatives, Definitions,
         Required,
@@ -159,7 +160,7 @@ fn arguments(parameters: &Value, values: Values) -> Grammar {
         if is_closed_empty(parameters, Definitions::of(parameters)) {
             Grammar::ConstString(String::new())
         } else {
-            any_arguments()
+            any_arguments(values)
         }
     })
 }
@@ -329,8 +330,28 @@ fn any_value() -> Grammar {
     }
 }
 
-fn any_arguments() -> Grammar {
-    any_value()
+/// Where the tool declares no parameters: keyword pairs, each value written as a declared value of
+/// one of JSON's types, so that the reader takes every pair as a member. A JSON string is a regex
+/// here: xgrammar's own looks ahead for a JSON delimiter and refuses a token that joins the closing
+/// quote to `)`, such as Olmo 3's `")`.
+fn any_arguments(values: Values) -> Grammar {
+    let root = Value::Null;
+    let definitions = Definitions::of(&root);
+    let value = ["string", "number", "boolean", "null", "array", "object"]
+        .into_iter()
+        .filter_map(|kind| match (kind, values) {
+            ("string", Values::Json) => Some(Grammar::Regex(
+                r#""[^"\\\x00-\x1f]*(\\(["\\/bfnrt]|u[0-9a-fA-F]{4})[^"\\\x00-\x1f]*)*""#
+                    .to_string(),
+            )),
+            _ => pinned(&json!({ "type": kind }), definitions, values),
+        })
+        .collect();
+    let pair = Grammar::Sequence(vec![
+        Grammar::Regex("[A-Za-z_][A-Za-z0-9_]*=".to_string()),
+        Grammar::Or(value),
+    ]);
+    Grammar::Optional(Box::new(repeated(pair, ", ")))
 }
 
 /// A double-quoted string that is a JSON string is read by the strict JSON read first, so JSON's
@@ -405,7 +426,7 @@ mod tests {
             grammar.to_json(),
             alternatives(&own(&schema(past), Keys::Keyword), ", ").to_json()
         );
-        assert_ne!(grammar.to_json(), any_arguments().to_json());
+        assert_ne!(grammar.to_json(), any_arguments(Values::Python).to_json());
         assert_eq!(
             pairs(&schema(past), Values::Python, Keys::Dict).map(|pairs| pairs.to_json()),
             Some(alternatives(&own(&schema(past), Keys::Dict), ", ").to_json())
@@ -542,9 +563,10 @@ mod tests {
         ]});
         let ping = value!({"type": "sequence", "elements": [
             {"type": "const_string", "value": "ping("},
-            {"type": "any_text", "excludes": [")"]},
+            any_arguments(Values::Json).to_json(),
             {"type": "const_string", "value": ")"},
         ]});
+        assert!(!ping.to_string().contains(r#"{"type":"string"}"#), "{ping}");
         let one_call = value!({"type": "or", "elements": [weather, ping]});
         assert_eq!(
             payload,

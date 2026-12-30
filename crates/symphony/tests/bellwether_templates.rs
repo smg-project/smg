@@ -2291,6 +2291,16 @@ fn a_closed_empty_tool_takes_no_arguments_and_an_open_one_stays_free() {
             assert!(accepts(&tag, empty) && accepts(&tag, bogus), "{} open", table.name());
         }
     }
+    for (table, unread) in [
+        (T::Olmo3, "<function_calls>ping(ok)</function_calls>"),
+        (T::MinimaxM3, "<tool_call>\n]<]minimax[>[<invoke name=\"ping\">ok]<]minimax[>[</invoke>\n]<]minimax[>[</tool_call>"),
+        (T::KimiK3, "<|open|>tools<|sep|><|open|>call tool=\"ping\" index=\"1\"<|sep|><|open|>argument key=\"x\" type=\"integer\"<|sep|>1<|close|>argument<|sep|><|close|>call<|sep|><|close|>tools<|sep|><|close|>message<|sep|>"),
+    ] {
+        for open_tools in &opens {
+            let tag = table.format().grammar_for(open_tools, opts).expect("a tag");
+            assert!(!accepts(&tag, unread), "{} open unread", table.name());
+        }
+    }
     let nested = mk(Some(json!({
         "type": "object",
         "properties": {
