@@ -34,7 +34,7 @@ use smg_worker::metrics::{
         KV_EVENT_LAG_SECONDS, PD_ADMISSION_WINDOW,
     },
 };
-use tracing::{debug, Span};
+use tracing::debug;
 
 use crate::{
     config::{ConfigError, ConfigResult},
@@ -1342,9 +1342,9 @@ pub struct LocalStopAbort<'a> {
 /// What [`Metrics::record_streaming_metrics`] records for one answer.
 #[derive(Default)]
 pub struct StreamingMetricsParams<'a> {
-    /// The ID on the answer's log line, the one of its `grpc_execute` span, and the request's span
-    /// for the line. `None` writes no line, as for a stream that ended without its token counts.
-    pub answered: Option<(&'a str, &'a Span)>,
+    /// The ID on the answer's log line, the one of its `grpc_execute` span. `None` writes no line,
+    /// as for a stream that ended without its token counts.
+    pub request_id: Option<&'a str>,
     pub router_type: &'static str,
     pub backend_type: &'static str,
     pub model_id: &'a str,
@@ -1889,7 +1889,7 @@ impl Metrics {
     /// a collected response.
     pub fn record_streaming_metrics(params: StreamingMetricsParams<'_>) {
         let StreamingMetricsParams {
-            answered,
+            request_id,
             router_type,
             backend_type,
             model_id,
@@ -1903,11 +1903,9 @@ impl Metrics {
             output_tokens,
             selection,
         } = params;
-        if let Some((request_id, span)) = answered {
-            // Not entered: that would move the end of the span that OpenTelemetry exports.
+        if let Some(request_id) = request_id {
             debug!(
                 target: "smg::generation",
-                parent: span,
                 request_id,
                 model = model_id,
                 endpoint,

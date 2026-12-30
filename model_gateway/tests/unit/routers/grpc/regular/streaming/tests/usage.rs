@@ -162,10 +162,6 @@ pub(super) async fn scheduler_stream(frames: Vec<scheduler::GenerateResponse>) -
     (ProtoStream::Sglang(stream), server)
 }
 
-fn request_span() -> Span {
-    tracing::debug_span!(target: "smg::generation", "http_request", request_id = "from-header")
-}
-
 fn dispatch() -> context::DispatchMetadata {
     context::DispatchMetadata {
         request_id: "cmpl-usage".to_string(),
@@ -173,7 +169,6 @@ fn dispatch() -> context::DispatchMetadata {
         created: 1,
         weight_version: None,
         selection: None,
-        span: request_span(),
     }
 }
 
@@ -362,7 +357,6 @@ async fn streamed_generate(
         expected_choices: choices,
         dispatch_wait: None,
         selection: None,
-        span: request_span(),
     };
     let (tx, rx) = sse_channel();
     let result = if with_input_logprobs {
@@ -1737,8 +1731,6 @@ fn each_answer_writes_one_generation_line_with_its_request_id_and_counts() {
             Some(ttft) => assert!(streamed && ttft <= duration, "{line}"),
             None => assert!(!streamed, "{line}"),
         }
-        // No span is current here, as where a streamed answer is read.
-        assert_eq!(line["span"]["request_id"], "from-header", "{line}");
     }
 }
 

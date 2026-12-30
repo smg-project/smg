@@ -21510,7 +21510,6 @@ mod tests {
             created: 0,
             weight_version: None,
             selection: None,
-            span: tracing::Span::none(),
         });
         ctx
     }

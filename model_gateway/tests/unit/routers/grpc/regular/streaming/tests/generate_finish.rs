@@ -20,7 +20,6 @@ async fn finish_event(reason: &str, completion_tokens: u32, with_logprobs: bool)
         expected_choices: 1,
         dispatch_wait: None,
         selection: None,
-        span: Span::none(),
     };
     let tokenizer: Arc<dyn Tokenizer> = Arc::new(CharacterTokenizer::default());
     let (tx, rx) = sse_channel();

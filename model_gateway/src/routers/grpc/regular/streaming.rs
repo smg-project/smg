@@ -551,7 +551,6 @@ struct GenerateStreamContext {
     expected_choices: u32,
     dispatch_wait: context::DispatchWait,
     selection: Option<PickClass>,
-    span: Span,
 }
 
 const CHAT_FIRST_BLOCK: usize = 4096;
@@ -877,7 +876,6 @@ impl StreamingProcessor {
             expected_choices: generate_request.expected_choices,
             dispatch_wait,
             selection: dispatch.selection,
-            span: dispatch.span.clone(),
         };
 
         let reading: Reading = match execution_result {
@@ -1478,7 +1476,7 @@ impl StreamingProcessor {
         let counts = usage.counts();
         let whole = usage.is_whole(ctx.expected_choices);
         Metrics::record_streaming_metrics(StreamingMetricsParams {
-            answered: whole.then_some((&*ctx.request_id, &ctx.span)),
+            request_id: whole.then_some(&ctx.request_id),
             router_type: metrics_labels::ROUTER_GRPC,
             backend_type: ctx.backend_type,
             model_id: &ctx.model,
@@ -2446,7 +2444,7 @@ impl StreamingProcessor {
                         return ReadingEnd::Complete;
                     }
                     Metrics::record_streaming_metrics(StreamingMetricsParams {
-                        answered: all_saw_complete.then_some(dispatch.logged_as()),
+                        request_id: all_saw_complete.then_some(&dispatch.request_id),
                         router_type: metrics_labels::ROUTER_GRPC,
                         backend_type: processor.backend_type,
                         model_id: &dispatch.model,
@@ -3529,9 +3527,9 @@ impl<'a> ChatStream<'a> {
         }
         let stream_base = self.start_time;
         Metrics::record_streaming_metrics(StreamingMetricsParams {
-            answered: self
+            request_id: self
                 .closed_every_choice()
-                .then_some(self.dispatch.logged_as()),
+                .then_some(&self.dispatch.request_id),
             router_type: metrics_labels::ROUTER_GRPC,
             backend_type: self.processor.backend_type,
             model_id: model,
@@ -4116,7 +4114,7 @@ impl<'a> MessagesStream<'a> {
         }
         let stream_base = self.start_time;
         Metrics::record_streaming_metrics(StreamingMetricsParams {
-            answered: whole.then_some(self.dispatch.logged_as()),
+            request_id: whole.then_some(&self.dispatch.request_id),
             router_type: metrics_labels::ROUTER_GRPC,
             backend_type: self.processor.backend_type,
             model_id: &self.dispatch.model,

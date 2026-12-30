@@ -103,7 +103,6 @@ async fn stream_bytes(scenario: &MessagesScenario) -> Vec<u8> {
         created: 1,
         weight_version: None,
         selection: None,
-        span: Span::none(),
     };
     let spec = MessagesResponseSpec {
         prompt_tokens: 0,
@@ -184,7 +183,6 @@ async fn ready_engine_messages_share_a_frame_after_the_first_token_on_the_messag
         created: 1,
         weight_version: None,
         selection: None,
-        span: Span::none(),
     };
     let processor = processor();
     let reading = async {

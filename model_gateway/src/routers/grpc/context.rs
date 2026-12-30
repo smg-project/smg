@@ -828,14 +828,6 @@ pub(crate) struct DispatchMetadata {
     pub created: u64,
     pub weight_version: Option<String>,
     pub selection: Option<PickClass>,
-    /// The request's span, which a streamed answer's reading runs outside of.
-    pub span: tracing::Span,
-}
-
-impl DispatchMetadata {
-    pub fn logged_as(&self) -> (&str, &tracing::Span) {
-        (&self.request_id, &self.span)
-    }
 }
 
 pub(crate) enum LoadGuards {
