@@ -2577,12 +2577,14 @@ async fn valid_chat_and_responses_leave_the_empty_pool_decision_to_grand_central
     use smg_worker::inference_pool::InferencePoolKey;
 
     use crate::routers::{
-        common::placement::hold::engine_under, inference_pool::InferencePoolScope,
+        common::placement::{hold::engine_under, tests::engine_registry},
+        inference_pool::InferencePoolScope,
     };
 
     const MODEL: &str = "scoped-decision/direct";
     const FAST: &str = "scoped-decision/fast";
-    let ctx = grpc_ctx(regular_routing_mode()).await;
+    let config = grpc_config(regular_routing_mode()).build_unchecked();
+    let ctx = grpc_ctx_placed_by(|_| engine_registry(), &config, mcp_orchestrator().await);
     let seen = Seen::default();
     serve(&ctx, &seen, ModelCard::new(MODEL).with_alias(FAST)).await;
     let policy = PolicySpec::preset("round_robin").expect("policy");

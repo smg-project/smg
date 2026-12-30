@@ -1424,11 +1424,14 @@ impl BasicWorker {
                 .update_published_state_raw(|p| (p & STALE_BIT == 0).then_some(p | STALE_BIT), None)
                 .1;
         }
+        // The breaker of the runtime's owner counts, also in a view that a replacement has overtaken.
+        let (owner, own) = (rt.liveness_guard.load(), self.circuit_breaker.load());
+        let breaker = owner.as_deref().map_or(&**own, |g| &*g.breaker);
         if forget_previous {
             let _ = rt.update_published_state_raw(|p| (p != 0).then_some(0), None);
         }
         let (status, stall) = (rt.status(), rt.stall_reason());
-        let circuit_open = self.circuit_breaker.load().peek_state() == CircuitState::Open;
+        let circuit_open = breaker.peek_state() == CircuitState::Open;
         let index = routing_state_series(status, rt.is_overloaded(), stall, circuit_open);
         let series = index as u8 + 1;
         let code = series | (u8::from(circuit_open) * BREAKER_OPEN_BIT);
@@ -1566,10 +1569,11 @@ impl BasicWorker {
             other.superseded.store(true, Ordering::Release);
             self.runtime.load().invalidate_routing_summaries();
         }
-        self.publish_state();
 
         self.adopt_backend_client_from(other);
+        // Ahead of the publish, which goes by the breaker of the guard.
         self.attach_liveness_guard(true);
+        self.publish_state();
         if !same_engine {
             let _liveness = shared_runtime.liveness_lock();
             shared_runtime.forget_load_records();

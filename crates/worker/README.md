@@ -362,8 +362,8 @@ return:
 At the other end only a tokio task may wait, with its own waker. The list is
 closed, because anything else can run host code in the hook, for example a
 `Drop`. A host's `WorkerReadinessObserver` must keep to the list too: the
-worker's own hook can run it. It is given no `TransportState`, which leaves it
-`store` and `notify_one`.
+worker's own hook can run it, and even drop it. It is given no `TransportState`,
+which leaves it `store` and `notify_one`.
 
 **Everything else is forbidden to these two.** It can wait for a worker or a
 lock that the hook itself holds up, and if it panics, the call that reported
@@ -373,6 +373,14 @@ panics with it. Examples that hung, not a complete list:
 - polling a call once;
 - taking a lock that is held over a call, on any channel;
 - a `send` on a full channel, or on a tokio `watch` that is borrowed.
+
+**What the worker's own hook may drop.** It holds all observers until it has
+called the last one. If a host unregisters one in that time and nothing else
+holds it any more, the hook drops it, under the report lock. So the `Drop` of an
+observer, and of all that it owns, must not panic and must not wait for
+anything, a lock included. A host's own `EngineConnection` can be dropped there
+too, when its worker is dropped while the hook runs. If that drop waits, all
+reports on the channel can stall.
 
 **Outside the list.** The worker's own hook stores the circuit breaker,
 takes locks of the worker, logs, sets metrics, wakes tasks and runs the

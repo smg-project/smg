@@ -351,8 +351,11 @@ impl GrpcRouter {
         debug!("Processing generate request for model: {}", model_id);
 
         // Native RL clients never send `model` on `/generate`; with exactly one served model,
-        // default to it. Untagged workers register under the wildcard, so they are filtered out.
-        let resolved_model_id: Cow<'_, str> = if model_id == UNKNOWN_MODEL_ID {
+        // default to it. Untagged workers register under the wildcard, so they are filtered out:
+        // more than two indexed names are several models, and none of them is copied.
+        let may_default =
+            model_id == UNKNOWN_MODEL_ID && self.worker_registry.indexed_model_count() <= 2;
+        let resolved_model_id: Cow<'_, str> = if may_default {
             let served_models: Vec<String> = self
                 .worker_registry
                 .get_models()
