@@ -48,23 +48,7 @@ fn shown_unranked(url: &str) -> String {
     }
 }
 
-const REFUSED_CONNECT_OP: &str = "Connection";
-
 impl WorkerError {
-    /// A connect this process refused before it dialed: not the worker's fault.
-    pub fn refused_connect(url: impl Into<String>, reason: impl Into<String>) -> Self {
-        Self::OperationFailed {
-            url: url.into(),
-            operation: REFUSED_CONNECT_OP.to_owned(),
-            reason: reason.into(),
-        }
-    }
-
-    /// Whether this process refused a connect before it dialed, which says nothing of the worker.
-    pub fn is_refused_connect(&self) -> bool {
-        matches!(self, Self::OperationFailed { operation, .. } if operation == REFUSED_CONNECT_OP)
-    }
-
     /// Formats this error with `redacted_url` when `url` matches `raw_url` (avoiding
     /// `Display`'s rank-reading mask on unranked `user@<digits>` addresses) and masks
     /// routed HTTP request URLs as unranked.

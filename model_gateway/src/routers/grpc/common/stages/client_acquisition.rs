@@ -8,7 +8,7 @@ use crate::routers::{
     common::{attempt_ledger::mark_pending_charge, overload},
     error,
     grpc::{
-        backend_client::{get_backend_client, BackendClient},
+        backend_client::{get_backend_client, is_local_connect_refusal, BackendClient},
         context::{ClientSelection, WorkerSelection},
         utils::stream_failure::UpstreamClass,
     },
@@ -76,7 +76,9 @@ async fn get_backend_client_from_worker(
                 "Failed to get backend client from worker"
             );
             let code = "get_backend_client_failed";
-            if *worker.connection_mode() != ConnectionMode::Grpc || e.is_refused_connect() {
+            if *worker.connection_mode() != ConnectionMode::Grpc
+                || is_local_connect_refusal(worker.as_ref(), &e)
+            {
                 return error::internal_error(code, format!("Failed to get backend client: {e}"));
             }
             let failed_redial = tonic::Status::unavailable("");

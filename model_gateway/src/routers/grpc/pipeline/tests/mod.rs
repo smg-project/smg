@@ -2169,7 +2169,47 @@ fn a_failed_first_connect_is_a_503_that_charges_the_worker_and_its_error_metric(
 
 #[tokio::test]
 async fn a_failed_connect_behind_the_build_is_a_503_charged_once_per_request() {
-    use smg_worker::test_support::RefusedAddress;
+    use smg_worker::{
+        connection::engine::{EngineConnection, EngineConnector, ZmqLink},
+        test_support::RefusedAddress,
+        worker::EngineDial,
+    };
+
+    use crate::routers::grpc::backend_client::BackendConnector;
+
+    #[derive(Debug)]
+    struct CountingBackend(Arc<AtomicUsize>);
+
+    #[async_trait::async_trait]
+    impl EngineConnector for CountingBackend {
+        async fn connect_grpc(
+            &self,
+            url: &str,
+            rt: RuntimeType,
+        ) -> Result<Arc<dyn EngineConnection>, String> {
+            BackendConnector::shared().connect_grpc(url, rt).await
+        }
+
+        async fn connect_grpc_with(
+            &self,
+            url: &str,
+            rt: RuntimeType,
+            dial: &EngineDial,
+        ) -> Result<Arc<dyn EngineConnection>, String> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            BackendConnector::shared()
+                .connect_grpc_with(url, rt, dial)
+                .await
+        }
+
+        async fn connect_zmq(&self, link: ZmqLink) -> Result<Arc<dyn EngineConnection>, String> {
+            BackendConnector::shared().connect_zmq(link).await
+        }
+
+        async fn dial_grpc(&self, url: &str, timeout: Duration) -> Result<(), String> {
+            BackendConnector::shared().dial_grpc(url, timeout).await
+        }
+    }
 
     let gate = Arc::new(AtomicBool::new(false));
     let started = Arc::new(AtomicUsize::new(0));
@@ -2186,14 +2226,38 @@ async fn a_failed_connect_behind_the_build_is_a_503_charged_once_per_request() {
     let pipeline = completion_pipeline(&registry, Mode::Regular);
     let components = components(Arc::clone(&registry)).await;
     let retry = fast_retry_config(4);
+    let dead_attempts = Arc::new(AtomicUsize::new(0));
 
     let (response, dead) = tokio::join!(
         run_completion(pipeline.clone(), Arc::clone(&components), &retry),
         async {
-            while started.load(Ordering::SeqCst) == 0 {
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-            let dead = register_worker_with_breaker(&registry, address.port(), 2);
+            tokio::time::timeout(CASE_CAP, async {
+                while started.load(Ordering::SeqCst) == 0 {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("attempt 0 reaches the scheduler");
+            let dead: Arc<dyn Worker> = Arc::new(
+                BasicWorkerBuilder::new(format!("grpc://127.0.0.1:{}", address.port()))
+                    .worker_type(WorkerType::Regular)
+                    .connection_mode(ConnectionMode::Grpc)
+                    .runtime_type(RuntimeType::TokenSpeed)
+                    .model(ModelCard::new(MODEL))
+                    .circuit_breaker_config(CircuitBreakerConfig {
+                        failure_threshold: 2,
+                        success_threshold: 1,
+                        timeout_duration: Duration::from_secs(60),
+                        window_duration: Duration::from_secs(60),
+                    })
+                    .health_config(HealthCheckConfig {
+                        disable_health_check: true,
+                        ..Default::default()
+                    })
+                    .engine_connector(Arc::new(CountingBackend(Arc::clone(&dead_attempts))))
+                    .build(),
+            );
+            registry.register(Arc::clone(&dead)).expect("register dead");
             gate.store(true, Ordering::SeqCst);
             dead
         }
@@ -2214,6 +2278,11 @@ async fn a_failed_connect_behind_the_build_is_a_503_charged_once_per_request() {
         "the answer names the worker's address: {body}"
     );
     assert_eq!(
+        dead_attempts.load(Ordering::SeqCst),
+        3,
+        "the dead worker must be attempted on all three retries behind the build"
+    );
+    assert_eq!(
         dead.circuit_breaker_state(),
         CircuitState::Closed,
         "multiple retry attempts of one request charge the dead worker once"
@@ -2227,78 +2296,109 @@ async fn a_failed_connect_behind_the_build_is_a_503_charged_once_per_request() {
 #[test]
 fn a_connect_the_gateway_refuses_itself_is_no_failure_of_the_worker() {
     use smg_worker::{
-        connection::engine::{EngineConnection, EngineConnector, GrpcResult, ZmqLink},
+        connection::engine::{EngineConnection, EngineConnector, ZmqLink},
+        identity::builder,
         worker::EngineDial,
     };
 
-    use crate::routers::grpc::backend_client::Fronting;
+    use crate::routers::grpc::backend_client::BackendConnector;
 
     #[derive(Debug)]
-    struct RefusesGeneric;
+    struct LegacyForwarder;
 
     #[async_trait::async_trait]
-    impl EngineConnector for RefusesGeneric {
+    impl EngineConnector for LegacyForwarder {
         async fn connect_grpc(
             &self,
-            _: &str,
+            url: &str,
             rt: RuntimeType,
         ) -> Result<Arc<dyn EngineConnection>, String> {
-            Err(format!("Unknown runtime type: {rt}"))
+            BackendConnector::shared().connect_grpc(url, rt).await
         }
 
-        async fn connect_grpc_err(&self, _: &str, rt: RuntimeType, _: &EngineDial) -> GrpcResult {
-            Err(smg_worker::worker::refuse_connect(format!(
-                "Unknown runtime type: {rt}"
-            )))
+        async fn connect_grpc_with(
+            &self,
+            url: &str,
+            rt: RuntimeType,
+            dial: &EngineDial,
+        ) -> Result<Arc<dyn EngineConnection>, String> {
+            BackendConnector::shared()
+                .connect_grpc_with(url, rt, dial)
+                .await
         }
 
-        async fn connect_zmq(&self, _: ZmqLink) -> Result<Arc<dyn EngineConnection>, String> {
-            Err("unused".to_string())
+        async fn connect_zmq(&self, link: ZmqLink) -> Result<Arc<dyn EngineConnection>, String> {
+            BackendConnector::shared().connect_zmq(link).await
         }
 
-        async fn dial_grpc(&self, _: &str, _: Duration) -> Result<(), String> {
-            Ok(())
+        async fn dial_grpc(&self, url: &str, timeout: Duration) -> Result<(), String> {
+            BackendConnector::shared().dial_grpc(url, timeout).await
         }
     }
 
     let rt = current_thread_runtime();
     let port = rt.block_on(spawn_stub(GatedScheduler::default()));
+    let cb = CircuitBreakerConfig {
+        failure_threshold: 1,
+        ..Default::default()
+    };
+    let no_hc = HealthCheckConfig {
+        disable_health_check: true,
+        ..Default::default()
+    };
     let base = |url: String, runtime| {
         BasicWorkerBuilder::new(url)
             .connection_mode(ConnectionMode::Grpc)
             .runtime_type(runtime)
             .model(ModelCard::new(MODEL))
-            .circuit_breaker_config(CircuitBreakerConfig {
-                failure_threshold: 1,
-                ..Default::default()
-            })
-            .health_config(HealthCheckConfig {
-                disable_health_check: true,
-                ..Default::default()
-            })
+            .circuit_breaker_config(cb.clone())
+            .health_config(no_hc.clone())
     };
-    let cases = [
+    let bare: Arc<dyn Worker> = Arc::new(
+        <builder::BasicWorkerBuilder>::new(format!("grpc://127.0.0.1:{port}"))
+            .connection_mode(ConnectionMode::Grpc)
+            .runtime_type(RuntimeType::TokenSpeed)
+            .model(ModelCard::new(MODEL))
+            .circuit_breaker_config(cb.clone())
+            .health_config(no_hc.clone())
+            .build(),
+    );
+    let cases: [(&str, Arc<dyn Worker>); 5] = [
         (
             "a key that no header takes",
-            base(format!("grpc://127.0.0.1:{port}"), RuntimeType::TokenSpeed)
-                .api_key("made-up\nkey"),
+            Arc::new(
+                base(format!("grpc://127.0.0.1:{port}"), RuntimeType::TokenSpeed)
+                    .api_key("made-up\nkey")
+                    .build(),
+            ),
         ),
         (
             "a TLS address and no TLS settings",
-            base(format!("grpcs://127.0.0.1:{port}"), RuntimeType::TokenSpeed),
+            Arc::new(base(format!("grpcs://127.0.0.1:{port}"), RuntimeType::TokenSpeed).build()),
         ),
         (
-            "an unsupported runtime through Fronting",
-            base(format!("grpc://127.0.0.1:{port}"), RuntimeType::Generic)
-                .engine_connector(Fronting::around(Arc::new(RefusesGeneric))),
+            "a TLS address behind a legacy forwarding adapter",
+            Arc::new(
+                base(format!("grpcs://127.0.0.1:{port}"), RuntimeType::TokenSpeed)
+                    .engine_connector(Arc::new(LegacyForwarder))
+                    .build(),
+            ),
         ),
+        (
+            "an unsupported runtime behind a legacy forwarding adapter",
+            Arc::new(
+                base(format!("grpc://127.0.0.1:{port}"), RuntimeType::Generic)
+                    .engine_connector(Arc::new(LegacyForwarder))
+                    .build(),
+            ),
+        ),
+        ("no engine connector", bare),
     ];
-    for (refusal, builder) in cases {
+    for (refusal, worker) in cases {
         let recorder = PrometheusBuilder::new().build_recorder();
         metrics::with_local_recorder(&recorder, || {
             rt.block_on(async {
                 let registry = Arc::new(WorkerRegistry::new());
-                let worker: Arc<dyn Worker> = Arc::new(builder.build());
                 registry.register(Arc::clone(&worker)).expect("register");
                 let pipeline = completion_pipeline(&registry, Mode::Regular);
                 let components = components(registry).await;

@@ -246,9 +246,6 @@ pub trait LoadSource: Send + Sync {
     async fn get_loads(&self) -> Result<WorkerLoadResponse, tonic::Status>;
 }
 
-/// Result of a gRPC connect keeping the error's type ([`crate::worker::refuse_connect`]).
-pub type GrpcResult = Result<Arc<dyn EngineConnection>, Box<dyn std::error::Error + Send + Sync>>;
-
 /// Makes a worker's engine connection. The host implements it over its own
 /// client. A worker gets it from its builder, handed in or as the builder's
 /// default ([`ConnectorDefault`]); a worker with neither refuses a gRPC or
@@ -275,13 +272,6 @@ pub trait EngineConnector: fmt::Debug + Send + Sync {
         _dial: &EngineDial,
     ) -> Result<Arc<dyn EngineConnection>, String> {
         self.connect_grpc(base_url, runtime).await
-    }
-
-    /// [`Self::connect_grpc_with`], keeping the error type for [`crate::worker::refuse_connect`].
-    async fn connect_grpc_err(&self, url: &str, rt: RuntimeType, dial: &EngineDial) -> GrpcResult {
-        self.connect_grpc_with(url, rt, dial)
-            .await
-            .map_err(Into::into)
     }
 
     /// Run the ZMQ handshake for `link` and check the role each engine declared against the

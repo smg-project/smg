@@ -2386,8 +2386,10 @@ impl Worker for BasicWorker {
         match self.metadata.spec.connection_mode {
             ConnectionMode::Http => Ok(None),
             ConnectionMode::Grpc => {
-                let refused =
-                    |reason: &str| WorkerError::refused_connect(&self.metadata.spec.url, reason);
+                let refused = |reason: &str| WorkerError::ConnectionFailed {
+                    url: self.metadata.spec.url.clone(),
+                    reason: reason.to_owned(),
+                };
                 self.key_check.result().map_err(refused)?;
                 let stale_err = || refused(STALE_POOL_TLS_POLICY);
                 if !self.http_client.is_policy_current() {
@@ -2423,10 +2425,10 @@ impl Worker for BasicWorker {
                                         .map_err(refused)?
                                         .with_transport_hook(Some(self.primary_transport_hook()));
                                     connector
-                                        .connect_grpc_err(self.metadata.base_url(), runtime, &dial)
+                                        .connect_grpc_with(self.metadata.base_url(), runtime, &dial)
                                         .await
                                 }
-                                None => Err(crate::worker::refuse_connect(NO_ENGINE_CONNECTOR)),
+                                None => Err(NO_ENGINE_CONNECTOR.to_string()),
                             };
                             if !self.http_client.is_policy_current() {
                                 return Err(stale_err());
@@ -2445,12 +2447,7 @@ impl Worker for BasicWorker {
                                         self.metadata.redacted_url,
                                         e
                                     );
-                                    if crate::worker::is_refused_connect(&*e) {
-                                        return Err(refused(&format!("{GRPC_CONNECT_FAILED}{e}")));
-                                    }
-                                    Err(failure(
-                                        &self.engine_connection.failed.record(e.to_string()),
-                                    ))
+                                    Err(failure(&self.engine_connection.failed.record(e)))
                                 }
                             }
                         })

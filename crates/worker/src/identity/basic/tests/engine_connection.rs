@@ -22,11 +22,11 @@ use crate::{
     common_proto::KvEventBatch,
     connection::engine::{
         AdminAnswer, ConnectorDefault, EngineConnection, EngineConnectionCache, EngineConnector,
-        GrpcResult, HealthAnswer, LoadRecordStream, ZmqLink, NO_ENGINE_CONNECTOR,
+        HealthAnswer, LoadRecordStream, ZmqLink, NO_ENGINE_CONNECTOR,
     },
     health::{
         circuit_breaker::CircuitState,
-        manager::{read_kv_engine_id_for_test, WorkerManager, WorkerManagerConfig},
+        manager::{WorkerManager, WorkerManagerConfig},
         resilience::ResolvedResilience,
     },
     identity::{
@@ -163,7 +163,7 @@ async fn a_grpc_worker_built_without_a_connector_refuses_its_connect() {
     assert!(
         matches!(
             &refusal,
-            WorkerError::OperationFailed { reason, .. } if reason.contains(NO_ENGINE_CONNECTOR)
+            WorkerError::ConnectionFailed { reason, .. } if reason.contains(NO_ENGINE_CONNECTOR)
         ),
         "{refusal}"
     );
@@ -226,80 +226,6 @@ async fn the_acquisitions_queued_behind_a_failed_connect_take_its_failure() {
     refused(worker.engine_connection().await.err());
     assert_eq!(connector.connects.load(Ordering::SeqCst), 2);
     assert!(worker.engine_connection_if_initialized().is_none());
-}
-
-/// Refuses its first connect without a dial. The next ones fail at theirs.
-#[derive(Debug, Default)]
-struct RefusesFirst(AtomicUsize);
-
-#[async_trait]
-impl EngineConnector for RefusesFirst {
-    async fn connect_grpc(
-        &self,
-        _: &str,
-        _: RuntimeType,
-    ) -> Result<Arc<dyn EngineConnection>, String> {
-        Err("the worker hands its dial".to_string())
-    }
-
-    async fn connect_grpc_err(&self, _: &str, _: RuntimeType, _: &EngineDial) -> GrpcResult {
-        if self.0.fetch_add(1, Ordering::SeqCst) == 0 {
-            return Err(crate::worker::refuse_connect("no TLS settings"));
-        }
-        Err("connection refused".into())
-    }
-
-    async fn connect_zmq(&self, _: ZmqLink) -> Result<Arc<dyn EngineConnection>, String> {
-        Err("a gRPC connector".to_string())
-    }
-
-    async fn dial_grpc(&self, _: &str, _: Duration) -> Result<(), String> {
-        Ok(())
-    }
-}
-
-#[tokio::test]
-async fn a_connect_refused_without_a_dial_is_told_from_one_that_failed() {
-    let worker = grpc_worker()
-        .engine_connector(Arc::new(RefusesFirst::default()) as Arc<dyn EngineConnector>)
-        .build();
-
-    let refused = worker.engine_connection().await.err().expect("no engine");
-    assert!(
-        matches!(
-            &refused,
-            WorkerError::OperationFailed { reason, .. }
-                if refused.is_refused_connect()
-                    && *reason == format!("{GRPC_CONNECT_FAILED}no TLS settings")
-        ),
-        "{refused:?}"
-    );
-    let failed = worker.engine_connection().await.err().expect("no engine");
-    assert!(
-        matches!(
-            &failed,
-            WorkerError::ConnectionFailed { reason, .. }
-                if !failed.is_refused_connect()
-                    && *reason == format!("{GRPC_CONNECT_FAILED}connection refused")
-        ),
-        "{failed:?}"
-    );
-
-    // A refusal on another caller (a KV engine-ID probe) cannot taint a later dial failure.
-    let probed = grpc_worker()
-        .engine_connector(Arc::new(RefusesFirst::default()) as Arc<dyn EngineConnector>)
-        .build();
-    assert!(read_kv_engine_id_for_test(&probed).await.is_err());
-    let after_probe = probed.engine_connection().await.err().expect("no engine");
-    assert!(
-        matches!(
-            &after_probe,
-            WorkerError::ConnectionFailed { reason, .. }
-                if !after_probe.is_refused_connect()
-                    && *reason == format!("{GRPC_CONNECT_FAILED}connection refused")
-        ),
-        "a refused probe must not mask a later dial failure: {after_probe:?}"
-    );
 }
 
 #[tokio::test]
@@ -484,7 +410,7 @@ async fn grpc_engine_connection_fails_closed_when_pool_tls_guard_turns_stale_dur
     assert!(
         matches!(
             &first_err,
-            WorkerError::OperationFailed { reason, .. } if reason == STALE_POOL_TLS_POLICY
+            WorkerError::ConnectionFailed { reason, .. } if reason == STALE_POOL_TLS_POLICY
         ),
         "expected STALE_POOL_TLS_POLICY, got {first_err:?}"
     );
@@ -502,7 +428,7 @@ async fn grpc_engine_connection_fails_closed_when_pool_tls_guard_turns_stale_dur
     assert!(
         matches!(
             &second_err,
-            WorkerError::OperationFailed { reason, .. } if reason == STALE_POOL_TLS_POLICY
+            WorkerError::ConnectionFailed { reason, .. } if reason == STALE_POOL_TLS_POLICY
         ),
         "expected STALE_POOL_TLS_POLICY, got {second_err:?}"
     );

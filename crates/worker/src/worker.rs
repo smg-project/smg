@@ -1251,28 +1251,6 @@ impl std::fmt::Display for GrpcPolicyRefusal {
 
 impl std::error::Error for GrpcPolicyRefusal {}
 
-/// Error returned by a connector that refuses a connect before it dials, not the worker's fault.
-#[derive(Debug)]
-struct RefusedConnect(String);
-
-impl std::fmt::Display for RefusedConnect {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
-impl std::error::Error for RefusedConnect {}
-
-/// Marks `reason` as a connect refused before any dial: not the worker's fault.
-pub fn refuse_connect(reason: impl std::fmt::Display) -> Box<dyn std::error::Error + Send + Sync> {
-    Box::new(RefusedConnect(reason.to_string()))
-}
-
-/// Whether `error` was marked by [`refuse_connect`].
-pub fn is_refused_connect(error: &(dyn std::error::Error + 'static)) -> bool {
-    std::iter::successors(Some(error), |err| err.source()).any(|err| err.is::<RefusedConnect>())
-}
-
 /// Primary HTTP/2 transport transitions reported on an [`EngineDial`] channel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TransportState {

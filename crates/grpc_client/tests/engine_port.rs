@@ -6,11 +6,9 @@ use std::{
     time::Duration,
 };
 
-use rustls::{crypto::ring, ClientConfig, RootCertStore};
 use smg_grpc_client::{
     common_proto as common, engine_load::LOAD_SECTIONS, engine_port, mlx_proto, sglang_proto,
-    tokenspeed_proto, trtllm_proto, vllm_proto, GrpcTlsConfig, MlxEngineClient,
-    SglangSchedulerClient,
+    tokenspeed_proto, trtllm_proto, vllm_proto, MlxEngineClient, SglangSchedulerClient,
 };
 use smg_worker::{
     connection::engine::{EngineConnection, EngineConnector, NoConnector, ZmqLink},
@@ -21,10 +19,7 @@ use smg_worker::{
     identity::{basic::Worker, builder::BasicWorkerBuilder},
     labels::SUPPORTS_VISION_LABEL,
     runtime::StallReason,
-    worker::{
-        is_refused_connect, ConnectionMode, EngineDial, HealthCheckConfig, ProfileOptions,
-        RuntimeType, WorkerType,
-    },
+    worker::{ConnectionMode, HealthCheckConfig, ProfileOptions, RuntimeType, WorkerType},
 };
 use tokio::sync::{mpsc, oneshot};
 use tokio_stream::{
@@ -218,14 +213,6 @@ async fn each_runtime_connects_to_its_own_family() {
 #[tokio::test]
 async fn a_runtime_with_no_grpc_family_is_refused_by_name() {
     let (url, seen) = engines(READY).await;
-    let tls_cfg = ClientConfig::builder_with_provider(Arc::new(ring::default_provider()))
-        .with_safe_default_protocol_versions()
-        .expect("protocol versions")
-        .with_root_certificates(RootCertStore::empty())
-        .with_no_client_auth();
-    let plain = engine_port::GrpcConnector;
-    let tls = engine_port::GrpcConnector::with_tls(GrpcTlsConfig::from_client_config(tls_cfg));
-    let dial = EngineDial::default();
     for runtime in [
         RuntimeType::Unspecified,
         RuntimeType::Generic,
@@ -233,26 +220,7 @@ async fn a_runtime_with_no_grpc_family_is_refused_by_name() {
     ] {
         let refused = engine_port::connect(&url, runtime).await.err();
         assert_eq!(refused, Some(format!("Unknown runtime type: {runtime}")));
-        for (name, connector) in [
-            ("plain", &plain as &dyn EngineConnector),
-            ("tls", &tls as &dyn EngineConnector),
-        ] {
-            let err = connector
-                .connect_grpc_err(&url, runtime, &dial)
-                .await
-                .err()
-                .expect("unsupported runtime");
-            assert!(is_refused_connect(&*err), "{name} {runtime}: {err}");
-        }
     }
-    let grpcs = url.replacen("http://", "grpcs://", 1);
-    assert!(grpcs.starts_with("grpcs://"), "{grpcs}");
-    let no_tls = plain
-        .connect_grpc_err(&grpcs, RuntimeType::Vllm, &dial)
-        .await
-        .err()
-        .expect("grpcs without TLS settings");
-    assert!(is_refused_connect(&*no_tls), "{no_tls}");
     assert!(lock(&seen.calls).is_empty());
 }
 
