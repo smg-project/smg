@@ -6054,6 +6054,7 @@ smg_servicer_requests_total{model="served",wire="vllm",rank="0",finish_reason="a
 smg_servicer_requests_total{model="served",wire="vllm",rank="0",finish_reason="cut"} 1
 smg_servicer_requests_total{model="served",wire="vllm",rank="0",finish_reason="error"} 0
 smg_servicer_requests_total{model="served",wire="vllm",rank="0",finish_reason="length"} 1
+smg_servicer_requests_total{model="served",wire="vllm",rank="0",finish_reason="repetition"} 0
 smg_servicer_requests_total{model="served",wire="vllm",rank="0",finish_reason="stop"} 2
 smg_servicer_start_time_seconds{model="served",wire="vllm"} <v>
 smg_servicer_state{model="served",wire="vllm",state="draining"} 1

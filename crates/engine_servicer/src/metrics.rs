@@ -110,15 +110,17 @@ pub(crate) enum FinishReason {
     Abort = 2,
     Error = 3,
     Cut = 4,
+    Repetition = 5,
 }
 
 impl FinishReason {
-    const ALL: [Self; 5] = [
+    const ALL: [Self; 6] = [
         Self::Stop,
         Self::Length,
         Self::Abort,
         Self::Error,
         Self::Cut,
+        Self::Repetition,
     ];
     const NONE: u8 = u8::MAX;
 
@@ -129,16 +131,17 @@ impl FinishReason {
             Self::Abort => "abort",
             Self::Error => "error",
             Self::Cut => "cut",
+            Self::Repetition => "repetition",
         }
     }
 
-    /// Anything other than `length`, `abort` or `error` counts as a stop, the way the adapters
-    /// normalize an unknown wire value.
+    /// Any other word counts as a stop, the way the adapters normalize an unknown wire value.
     pub(crate) fn from_wire(finish_reason: &str) -> Self {
         match finish_reason {
             "length" => Self::Length,
             "abort" => Self::Abort,
             "error" => Self::Error,
+            "repetition" => Self::Repetition,
             _ => Self::Stop,
         }
     }

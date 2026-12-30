@@ -2140,6 +2140,12 @@ fn the_engines_finish_reasons_map_and_the_rest_carry_through() {
         engine_finish("failed", None),
         EngineFinish::Other("failed".to_string())
     );
+    let repetition = Value::String("repetition_detected".to_string());
+    assert_eq!(
+        engine_finish("repetition", Some(&repetition)),
+        EngineFinish::Other("repetition".to_string()),
+        "vLLM's repetition check is another finish than the model's stop"
+    );
     let stop_sequence = Value::String("END".to_string());
     let stop_token = Value::from(7);
     assert_eq!(

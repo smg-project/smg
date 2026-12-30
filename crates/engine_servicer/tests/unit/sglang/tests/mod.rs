@@ -3641,6 +3641,7 @@ smg_servicer_requests_total{model="served",wire="sglang",rank="0",finish_reason=
 smg_servicer_requests_total{model="served",wire="sglang",rank="0",finish_reason="cut"} 1
 smg_servicer_requests_total{model="served",wire="sglang",rank="0",finish_reason="error"} 0
 smg_servicer_requests_total{model="served",wire="sglang",rank="0",finish_reason="length"} 1
+smg_servicer_requests_total{model="served",wire="sglang",rank="0",finish_reason="repetition"} 0
 smg_servicer_requests_total{model="served",wire="sglang",rank="0",finish_reason="stop"} 2
 smg_servicer_start_time_seconds{model="served",wire="sglang"} <v>
 smg_servicer_state{model="served",wire="sglang",state="draining"} 1

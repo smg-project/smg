@@ -505,6 +505,7 @@ fn vllm_forwards_repetition_detection() {
         })
     );
     translate_repetition_detection(0, 0, 0).expect("vLLM takes a check that is off");
+    translate_repetition_detection(4, 4, 2).expect("vLLM takes min equal to max and min_count 2");
 }
 
 #[test]
