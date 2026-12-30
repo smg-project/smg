@@ -678,8 +678,8 @@ async fn engine_port_from_channel_wraps_supported_runtimes() {
             .err()
             .expect("unsupported runtime should fail");
         assert!(
-            err.contains("Unknown runtime type"),
-            "unexpected error for {unsupported}: {err}"
+            err.is_refused() && err.reason().contains("Unknown runtime type"),
+            "unexpected error for {unsupported}: {err:?}"
         );
     }
 }

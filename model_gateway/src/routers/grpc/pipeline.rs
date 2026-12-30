@@ -75,7 +75,7 @@ use crate::{
     rate_limit::{RateLimitManager, UsageSettlement},
     routers::{
         common::{
-            json_response, placement,
+            attempt_ledger, json_response, placement,
             placement::{Candidates, IssuedHeader, WireConstraint},
             prefill_admission::PrefillAdmission,
             retry::{is_retryable_response, BackoffCalculator},
@@ -690,6 +690,7 @@ impl RequestPipeline {
             let build = match self.run_ingress(&mut ctx).await {
                 Ok(build) => build,
                 Err(response) => {
+                    attempt_ledger::charge_pending(&response);
                     self.record_error(metrics_endpoint, &ctx.input.model_id, &response);
                     return Err(response);
                 }

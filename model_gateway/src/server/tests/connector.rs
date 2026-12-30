@@ -133,7 +133,7 @@ impl EngineConnector for HostConnector {
         &self,
         url: &str,
         runtime: RuntimeType,
-    ) -> Result<Arc<dyn EngineConnection>, String> {
+    ) -> Result<Arc<dyn EngineConnection>, smg_worker::worker::EngineConnectError> {
         if url == HOST_URL {
             return Ok(Arc::new(HostConnection));
         }
@@ -290,7 +290,7 @@ async fn workers_built_or_rebuilt_by_the_gateway_carry_the_host_connector() {
     // request path refuses it by name, and dials nothing.
     assert!(matches!(
         get_backend_client(rebuilt.as_ref()).await,
-        Err(WorkerError::ConnectionFailed { reason, .. })
+        Err(WorkerError::OperationFailed { reason, .. })
             if reason == "its engine connection is not the gateway's backend client"
     ));
 }
@@ -410,7 +410,7 @@ impl EngineConnector for HostLoadsConnector {
         &self,
         url: &str,
         runtime: RuntimeType,
-    ) -> Result<Arc<dyn EngineConnection>, String> {
+    ) -> Result<Arc<dyn EngineConnection>, smg_worker::worker::EngineConnectError> {
         let stock = BackendConnector::shared()
             .connect_grpc(url, runtime)
             .await?;

@@ -541,7 +541,8 @@ async fn grpcs_server_tls_loopback_channel_connector_and_door() {
         .await
         .err()
         .expect("unknown runtime");
-    assert!(bad_rt.contains("Unknown runtime type"), "{bad_rt}");
+    assert!(bad_rt.is_refused(), "{bad_rt:?}");
+    assert!(bad_rt.reason().contains("Unknown runtime type"), "{bad_rt}");
 
     let zmq = ZmqLink {
         base_url: "tcp://127.0.0.1:1".to_string(),

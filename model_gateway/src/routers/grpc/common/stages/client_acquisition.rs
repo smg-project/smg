@@ -1,15 +1,16 @@
 use std::sync::Arc;
 
 use axum::response::Response;
-use smg_worker::identity::basic::Worker;
+use smg_worker::identity::basic::{ConnectionMode, Worker};
 use tracing::error;
 
 use crate::routers::{
-    common::overload,
+    common::{attempt_ledger::mark_pending_charge, overload},
     error,
     grpc::{
         backend_client::{get_backend_client, BackendClient},
         context::{ClientSelection, WorkerSelection},
+        utils::stream_failure::UpstreamClass,
     },
 };
 
@@ -74,10 +75,15 @@ async fn get_backend_client_from_worker(
                 error = %e,
                 "Failed to get backend client from worker"
             );
-            error::internal_error(
-                "get_backend_client_failed",
-                format!("Failed to get backend client: {e}"),
-            )
+            let code = "get_backend_client_failed";
+            if *worker.connection_mode() != ConnectionMode::Grpc || e.is_refused_connect() {
+                return error::internal_error(code, format!("Failed to get backend client: {e}"));
+            }
+            let failed_redial = tonic::Status::unavailable("");
+            UpstreamClass::account_collected_failure(worker.as_ref(), &failed_redial);
+            let mut failure = error::service_unavailable(code, "Failed to connect to the worker");
+            mark_pending_charge(&mut failure, worker, 503);
+            failure
         })?
         .ok_or_else(|| {
             error!(

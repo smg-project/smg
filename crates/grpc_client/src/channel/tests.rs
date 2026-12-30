@@ -791,6 +791,28 @@ async fn connect_channel_rejects_malformed_key_before_dialing() {
     );
 }
 
+#[tokio::test]
+async fn a_connect_error_marks_a_refusal_only_when_nothing_was_dialed() {
+    use smg_worker::worker::EngineConnectError;
+
+    let refused = testing::refused_endpoint();
+    let tls = refused.url.replacen("grpc://", "grpcs://", 1);
+    let dial = EngineDial::default();
+    for (endpoint, is_refusal) in [
+        (tls.as_str(), true),
+        ("worker:8080", true),
+        (refused.url.as_str(), false),
+    ] {
+        let connected = super::connect_channel_with(endpoint, DEFAULT_CONNECT_TIMEOUT, &dial).await;
+        let failure = connected.err().expect("nothing listens there");
+        assert_eq!(
+            EngineConnectError::from_boxed(failure).is_refused(),
+            is_refusal,
+            "{endpoint}"
+        );
+    }
+}
+
 #[test]
 fn the_header_maker_refuses_a_key_that_is_no_header_value_in_words_without_it() {
     for key in ["made-up-key ", "made-up-key\t", "made-up\nkey"] {

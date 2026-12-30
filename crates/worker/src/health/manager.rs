@@ -1972,6 +1972,7 @@ async fn read_kv_engine_id(worker: &dyn Worker) -> Result<Option<String>, String
             connector
                 .connect_grpc_with(&grpc_base_url(worker.base_url()), runtime, &dial)
                 .await
+                .map_err(|e| e.to_string())
         }
         None => Err(NO_ENGINE_CONNECTOR.to_string()),
     };

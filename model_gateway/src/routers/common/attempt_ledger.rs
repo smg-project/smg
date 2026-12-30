@@ -54,6 +54,12 @@ pub(crate) fn mark_pending_charge(
     });
 }
 
+pub(crate) fn charge_pending(response: &Response) {
+    if let Some(charge) = response.extensions().get::<PendingCharge>() {
+        charge.worker.record_outcome(charge.status_code);
+    }
+}
+
 pub(crate) fn failed_side_type(response: &Response) -> Option<WorkerType> {
     let side = response.extensions().get::<FailedSide>();
     side.map(|side| side.worker_type)

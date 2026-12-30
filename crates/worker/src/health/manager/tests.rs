@@ -6,6 +6,8 @@ use std::{
     },
 };
 
+use crate::worker::EngineConnectError;
+
 #[test]
 fn the_engine_id_is_re_read_after_a_failure_while_pending_without_one_or_until_confirmed() {
     let worker = |kv_engine_id: Option<&str>| -> Arc<dyn Worker> {
@@ -121,8 +123,8 @@ impl EngineConnector for EchoingConnector {
         &self,
         base_url: &str,
         _runtime: RuntimeType,
-    ) -> Result<Arc<dyn EngineConnection>, String> {
-        Err(base_url.to_string())
+    ) -> Result<Arc<dyn EngineConnection>, EngineConnectError> {
+        Err(EngineConnectError::failed(base_url))
     }
 
     async fn connect_zmq(&self, link: ZmqLink) -> Result<Arc<dyn EngineConnection>, String> {
@@ -172,7 +174,7 @@ impl EngineConnector for RevokingConnector {
         &self,
         _base_url: &str,
         _runtime: RuntimeType,
-    ) -> Result<Arc<dyn EngineConnection>, String> {
+    ) -> Result<Arc<dyn EngineConnection>, EngineConnectError> {
         self.connects.fetch_add(1, Ordering::SeqCst);
         self.registry
             .replace_snapshot(HashMap::new(), HashSet::new());
@@ -4957,9 +4959,9 @@ async fn a_grpc_dp_engine_deduplicates_timeouts_and_falls_back_past_a_broken_ran
             &self,
             _base_url: &str,
             _runtime: RuntimeType,
-        ) -> Result<Arc<dyn EngineConnection>, String> {
+        ) -> Result<Arc<dyn EngineConnection>, EngineConnectError> {
             self.0.fetch_add(1, Ordering::SeqCst);
-            Err("connect timed out".to_string())
+            Err(EngineConnectError::failed("connect timed out"))
         }
         async fn connect_zmq(&self, link: ZmqLink) -> Result<Arc<dyn EngineConnection>, String> {
             Err(link.base_url)
@@ -5104,10 +5106,12 @@ async fn a_grpc_dp_engine_falls_back_past_a_rank_with_unsupported_runtime() {
             &self,
             _base_url: &str,
             runtime: RuntimeType,
-        ) -> Result<Arc<dyn EngineConnection>, String> {
+        ) -> Result<Arc<dyn EngineConnection>, EngineConnectError> {
             match runtime {
                 RuntimeType::Sglang => Ok(Arc::new(self.0.clone())),
-                other => Err(format!("Unknown runtime type: {other}")),
+                other => Err(EngineConnectError::refused(format!(
+                    "Unknown runtime type: {other}"
+                ))),
             }
         }
         async fn connect_zmq(&self, link: ZmqLink) -> Result<Arc<dyn EngineConnection>, String> {
@@ -5229,8 +5233,8 @@ async fn an_uninitialized_grpc_dp_engine_deduplicates_auth_failures_by_connector
             &self,
             _base_url: &str,
             _runtime: RuntimeType,
-        ) -> Result<Arc<dyn EngineConnection>, String> {
-            Err("connect_grpc_with expected".to_string())
+        ) -> Result<Arc<dyn EngineConnection>, EngineConnectError> {
+            Err(EngineConnectError::refused("connect_grpc_with expected"))
         }
 
         async fn connect_grpc_with(
@@ -5238,7 +5242,7 @@ async fn an_uninitialized_grpc_dp_engine_deduplicates_auth_failures_by_connector
             _base_url: &str,
             _runtime: RuntimeType,
             dial: &EngineDial,
-        ) -> Result<Arc<dyn EngineConnection>, String> {
+        ) -> Result<Arc<dyn EngineConnection>, EngineConnectError> {
             match dial.api_key() {
                 Some("fresh-key") => {
                     self.fresh_connects.fetch_add(1, Ordering::SeqCst);
@@ -8073,8 +8077,8 @@ async fn a_grpc_dp_engine_profiles_once_across_ranks_and_falls_back_on_auth_or_p
             &self,
             _base_url: &str,
             _runtime: RuntimeType,
-        ) -> Result<Arc<dyn EngineConnection>, String> {
-            Err("connect_grpc_with expected".to_string())
+        ) -> Result<Arc<dyn EngineConnection>, EngineConnectError> {
+            Err(EngineConnectError::refused("connect_grpc_with expected"))
         }
 
         async fn connect_grpc_with(
@@ -8082,7 +8086,7 @@ async fn a_grpc_dp_engine_profiles_once_across_ranks_and_falls_back_on_auth_or_p
             _base_url: &str,
             _runtime: RuntimeType,
             dial: &EngineDial,
-        ) -> Result<Arc<dyn EngineConnection>, String> {
+        ) -> Result<Arc<dyn EngineConnection>, EngineConnectError> {
             match dial.api_key() {
                 Some("fresh-key") => {
                     self.fresh_connects.fetch_add(1, Ordering::SeqCst);
@@ -8152,9 +8156,9 @@ async fn a_grpc_dp_engine_profiles_once_across_ranks_and_falls_back_on_auth_or_p
             &self,
             _base_url: &str,
             _runtime: RuntimeType,
-        ) -> Result<Arc<dyn EngineConnection>, String> {
+        ) -> Result<Arc<dyn EngineConnection>, EngineConnectError> {
             self.0.fetch_add(1, Ordering::SeqCst);
-            Err("connect timed out".to_string())
+            Err(EngineConnectError::failed("connect timed out"))
         }
 
         async fn connect_zmq(&self, link: ZmqLink) -> Result<Arc<dyn EngineConnection>, String> {
@@ -8215,8 +8219,8 @@ async fn a_grpc_dp_engine_profile_falls_back_when_connector_rejects_stale_api_ke
             &self,
             _base_url: &str,
             _runtime: RuntimeType,
-        ) -> Result<Arc<dyn EngineConnection>, String> {
-            Err("connect_grpc_with expected".to_string())
+        ) -> Result<Arc<dyn EngineConnection>, EngineConnectError> {
+            Err(EngineConnectError::refused("connect_grpc_with expected"))
         }
 
         async fn connect_grpc_with(
@@ -8224,7 +8228,7 @@ async fn a_grpc_dp_engine_profile_falls_back_when_connector_rejects_stale_api_ke
             _base_url: &str,
             _runtime: RuntimeType,
             dial: &EngineDial,
-        ) -> Result<Arc<dyn EngineConnection>, String> {
+        ) -> Result<Arc<dyn EngineConnection>, EngineConnectError> {
             match dial.api_key() {
                 Some("fresh-key") => {
                     self.fresh_connects.fetch_add(1, Ordering::SeqCst);
@@ -8232,7 +8236,9 @@ async fn a_grpc_dp_engine_profile_falls_back_when_connector_rejects_stale_api_ke
                 }
                 _ => {
                     self.stale_connects.fetch_add(1, Ordering::SeqCst);
-                    Err("stale api key rejected at connect".to_string())
+                    Err(EngineConnectError::failed(
+                        "stale api key rejected at connect",
+                    ))
                 }
             }
         }
@@ -8325,8 +8331,8 @@ async fn a_grpc_dp_engine_reuses_transport_connect_failure_across_distinct_api_k
             &self,
             _base_url: &str,
             _runtime: RuntimeType,
-        ) -> Result<Arc<dyn EngineConnection>, String> {
-            Err("connect_grpc_with expected".to_string())
+        ) -> Result<Arc<dyn EngineConnection>, EngineConnectError> {
+            Err(EngineConnectError::refused("connect_grpc_with expected"))
         }
 
         async fn connect_grpc_with(
@@ -8334,14 +8340,16 @@ async fn a_grpc_dp_engine_reuses_transport_connect_failure_across_distinct_api_k
             _base_url: &str,
             _runtime: RuntimeType,
             dial: &EngineDial,
-        ) -> Result<Arc<dyn EngineConnection>, String> {
+        ) -> Result<Arc<dyn EngineConnection>, EngineConnectError> {
             self.connects.fetch_add(1, Ordering::SeqCst);
             if self.fail_transport {
-                return Err(TRANSPORT_ERR.to_string());
+                return Err(EngineConnectError::failed(TRANSPORT_ERR));
             }
             match dial.api_key() {
                 Some("fresh-key") => Ok(Arc::new(self.fresh_engine.clone())),
-                _ => Err("stale api key rejected at connect".to_string()),
+                _ => Err(EngineConnectError::failed(
+                    "stale api key rejected at connect",
+                )),
             }
         }
 
@@ -11253,7 +11261,7 @@ impl EngineConnector for GatedProbeConnector {
         &self,
         _base_url: &str,
         _runtime: RuntimeType,
-    ) -> Result<Arc<dyn EngineConnection>, String> {
+    ) -> Result<Arc<dyn EngineConnection>, EngineConnectError> {
         Ok(Arc::new(self.0.clone()))
     }
 

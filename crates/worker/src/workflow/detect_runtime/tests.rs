@@ -635,7 +635,7 @@ async fn detect_grpc_runtime_reserves_budget_when_first_runtime_stalls() {
             &self,
             _base_url: &str,
             runtime: RuntimeType,
-        ) -> Result<Arc<dyn EngineConnection>, String> {
+        ) -> Result<Arc<dyn EngineConnection>, crate::worker::EngineConnectError> {
             if runtime == GRPC_DETECTION_ORDER[0] {
                 std::future::pending::<()>().await;
             }
@@ -825,7 +825,7 @@ async fn detect_grpc_runtime_keeps_slow_first_runtime_eligible_under_shared_dead
             &self,
             _base_url: &str,
             runtime: RuntimeType,
-        ) -> Result<Arc<dyn EngineConnection>, String> {
+        ) -> Result<Arc<dyn EngineConnection>, crate::worker::EngineConnectError> {
             if runtime == GRPC_DETECTION_ORDER[0] {
                 tokio::time::sleep(self.delay).await;
                 return Ok(Arc::clone(&self.first) as Arc<dyn EngineConnection>);
