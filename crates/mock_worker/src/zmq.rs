@@ -8869,6 +8869,183 @@ mod tests {
         assert_eq!(counter.load(Ordering::Relaxed), 0);
     }
 
+    #[tokio::test]
+    async fn a_delayed_prefill_fault_beyond_the_rewake_budget_wakes_a_parked_lockstep_group() {
+        for (tag, start, prefill_engine) in [("short", 4_724u32, false), ("engine", 4_726, true)] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let ep = |name: &str| format!("ipc://{}", dir.path().join(name).display());
+            let (hs, inp, out) = (ep("hs.sock"), ep("in.sock"), ep("out.sock"));
+            let mut cfg = linear_cfg(false, 0.0);
+            cfg.role = Some(Role::Prefill);
+            cfg.prefill_engine = prefill_engine;
+            cfg.zmq_count = 2;
+            cfg.zmq_start_index = start;
+            cfg.zmq_step_ms = 10;
+            cfg.zmq_lockstep = true;
+            cfg.zmq_add_delay_ms = 300;
+            let (stop, stop_rx) = watch::channel(false);
+            let mut workers = JoinSet::new();
+            for rank in cohort_until(&Arc::new(cfg), &hs, || {
+                let mut rx = stop_rx.clone();
+                async move {
+                    let _ = rx.wait_for(|done| *done).await;
+                }
+            }) {
+                workers.spawn(rank);
+            }
+            let transport = connect_handshake(&hs, 2, &inp, &out, Duration::from_secs(10))
+                .await
+                .expect("handshake");
+            let client = EngineCoreClient::new(transport);
+            let r0 = format!("zmq:{start}");
+            let r1 = format!("zmq:{}", start + 1);
+            let eng0 = within(find_rank_engine(&r0), "find prefill rank 0").await;
+            let records_for = |worker: &str| {
+                crate::engine::records_since(0, usize::MAX)
+                    .into_iter()
+                    .filter(|r| r.worker == worker)
+                    .count()
+            };
+
+            // 1. Pre-engine status fault past the connector's re-wake budget.
+            arm_fault(&eng0, 503, 0, None, false, 1);
+            let mut s1 = within(
+                client.submit(EngineCoreRequest {
+                    request_id: format!("pf-ls-status-{tag}"),
+                    prompt_token_ids: Some(vec![1, 2, 3]),
+                    data_parallel_rank: Some(start),
+                    ..Default::default()
+                }),
+                "submit prefill status",
+            )
+            .await
+            .expect("submit");
+            let o1 = within(drain_outputs(&mut s1), "drain prefill status").await;
+            assert_eq!(
+                (o1.len(), o1[0].finish_reason),
+                (1, Some(EngineCoreFinishReason::Error)),
+                "{tag}: delayed prefill status fault must complete with Error"
+            );
+            let st1 = eng0.fault_status();
+            assert_eq!((st1.failed_total, st1.cut_total), (1, 0), "{tag}: status");
+            assert_eq!(
+                records_for(&r0),
+                0,
+                "{tag}: status fault refuses before engine"
+            );
+            for name in [&r0, &r1] {
+                let (parks, wakes, _) = at_rest(name, 1).await;
+                assert_eq!(parks, wakes, "{tag}/{name}: parked after status");
+            }
+
+            // 2. Pre-engine status + after_tokens fault past the re-wake budget.
+            arm_fault(&eng0, 502, 0, Some(4), false, 1);
+            let mut s2 = within(
+                client.submit(EngineCoreRequest {
+                    request_id: format!("pf-ls-cut-{tag}"),
+                    prompt_token_ids: Some(vec![4, 5, 6]),
+                    data_parallel_rank: Some(start),
+                    ..Default::default()
+                }),
+                "submit prefill status+after_tokens",
+            )
+            .await
+            .expect("submit");
+            let o2 = within(drain_outputs(&mut s2), "drain prefill status+after_tokens").await;
+            assert_eq!(
+                (o2.len(), o2[0].finish_reason),
+                (1, Some(EngineCoreFinishReason::Error)),
+                "{tag}: delayed prefill status+after_tokens must complete with Error"
+            );
+            let st2 = eng0.fault_status();
+            assert_eq!((st2.failed_total, st2.cut_total), (1, 1), "{tag}: cut");
+            assert_eq!(
+                records_for(&r0),
+                0,
+                "{tag}: status+after_tokens refuses before engine"
+            );
+            for name in [&r0, &r1] {
+                let (parks, wakes, _) = at_rest(name, 1).await;
+                assert_eq!(
+                    parks, wakes,
+                    "{tag}/{name}: parked after status+after_tokens"
+                );
+            }
+
+            // 3. finish=error past the re-wake budget (short-circuit vs engine prefill).
+            arm_fault(&eng0, 0, 0, Some(0), true, 1);
+            let mut s3 = within(
+                client.submit(EngineCoreRequest {
+                    request_id: format!("pf-ls-ferr-{tag}"),
+                    prompt_token_ids: Some(vec![7, 8, 9]),
+                    data_parallel_rank: Some(start),
+                    ..Default::default()
+                }),
+                "submit prefill finish=error",
+            )
+            .await
+            .expect("submit");
+            let o3 = within(drain_outputs(&mut s3), "drain prefill finish=error").await;
+            assert_eq!(
+                (o3.len(), o3[0].finish_reason),
+                (1, Some(EngineCoreFinishReason::Error)),
+                "{tag}: delayed prefill finish=error must complete with Error"
+            );
+            let st3 = eng0.fault_status();
+            assert_eq!((st3.failed_total, st3.cut_total), (1, 2), "{tag}: ferr");
+            assert_eq!(
+                records_for(&r0),
+                usize::from(prefill_engine),
+                "{tag}: finish=error runs engine iff prefill_engine"
+            );
+            for name in [&r0, &r1] {
+                let (parks, wakes, _) = at_rest(name, 1).await;
+                assert_eq!(parks, wakes, "{tag}/{name}: parked after finish=error");
+            }
+
+            // 4. Stall-only fault past the re-wake budget, then an unarmed request.
+            arm_fault(&eng0, 0, 30, None, false, 1);
+            for (req, expect_stalls) in [
+                (format!("pf-ls-stall-{tag}"), 1u64),
+                (format!("pf-ls-ok-{tag}"), 1),
+            ] {
+                let mut stream = within(
+                    client.submit(EngineCoreRequest {
+                        request_id: req,
+                        prompt_token_ids: Some(vec![10, 11, 12]),
+                        data_parallel_rank: Some(start),
+                        ..Default::default()
+                    }),
+                    "submit prefill stop",
+                )
+                .await
+                .expect("submit");
+                let outs = within(drain_outputs(&mut stream), "drain prefill stop").await;
+                assert_eq!(
+                    (outs.len(), outs[0].finish_reason),
+                    (1, Some(EngineCoreFinishReason::Stop)),
+                    "{tag}: stall/unarmed must complete with Stop"
+                );
+                let st = eng0.fault_status();
+                assert_eq!(
+                    (st.failed_total, st.cut_total, st.stalled_total),
+                    (1, 2, expect_stalls),
+                    "{tag}: counts after stall/unarmed"
+                );
+                for name in [&r0, &r1] {
+                    let (parks, wakes, _) = at_rest(name, 1).await;
+                    assert_eq!(parks, wakes, "{tag}/{name}: parked after stop");
+                }
+            }
+
+            drop(client);
+            let _ = stop.send(true);
+            while let Some(res) = within(workers.join_next(), tag).await {
+                res.expect("clean stop");
+            }
+        }
+    }
+
     async fn send_raw_add(
         input: &mut zeromq::RouterSendHalf,
         engine_id: &EngineId,
