@@ -163,6 +163,7 @@ async fn a_kept_connection_ends_after_its_next_answer_while_new_ones_are_taken()
     assert!(head.starts_with("HTTP/1.1 200"), "{head}");
     assert!(head.contains("connection: close"), "{head}");
     assert!(!head.contains("keep-alive"), "{head}");
+    assert!(head.contains("transfer-encoding: chunked"), "{head}");
     let mut body = Vec::new();
     tokio::time::timeout(Duration::from_secs(5), streamed.read_to_end(&mut body))
         .await
@@ -171,4 +172,5 @@ async fn a_kept_connection_ends_after_its_next_answer_while_new_ones_are_taken()
     let body = String::from_utf8(body).unwrap();
     assert!(body.contains("chunk-1\n"), "{body}");
     assert!(body.contains("chunk-2\n"), "{body}");
+    assert!(body.ends_with("0\r\n\r\n"), "{body}");
 }

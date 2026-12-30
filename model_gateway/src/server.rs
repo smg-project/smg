@@ -1782,44 +1782,35 @@ fn attach_edge_layers<S>(
 where
     S: Clone + Send + Sync + 'static,
 {
-    let inner = tower::ServiceBuilder::new()
-        .layer(middleware::RequestIdLayer::new(request_id_headers))
-        .layer(middleware::HttpMetricsLayer::new(Arc::clone(
-            &inflight_tracker,
-        )))
-        .layer(tower::util::MapResponseLayer::new(
-            middleware::debug_headers(debug_headers),
-        ))
-        .layer(middleware::create_logging_layer(access_log_fields))
-        .layer(tower::util::MapResponseLayer::new(
-            middleware::trace_context_on_response,
-        ))
-        .layer(middleware::MessagesErrorEnvelopeLayer)
-        .layer(middleware::shutdown_notice::ShutdownNoticeLayer::new(
-            Arc::clone(&inflight_tracker),
-        ))
-        .layer(middleware::RequestBodyLimitLayer::new(max_payload_size))
-        .layer(axum::extract::DefaultBodyLimit::max(max_payload_size));
-    let close_on_drain = middleware::shutdown_notice::CloseOnDrainLayer::new(inflight_tracker);
-    // The Messages envelope sits outside the body-size limit so an over-limit refusal still
-    // leaves in it; the shutdown notice sits inside the envelope and the log, while the
-    // connection-close rule sits outside CORS so draining preflights close too.
-    let app = app
-        .fallback(sink_handler)
-        .method_not_allowed_fallback(method_not_allowed_handler);
-    match create_cors_layer(cors_allowed_origins) {
-        Some(cors) => app.layer(
+    app.fallback(sink_handler)
+        .method_not_allowed_fallback(method_not_allowed_handler)
+        // The Messages envelope sits outside the body-size limit so an over-limit refusal still
+        // leaves in it; the shutdown notice sits inside the envelope and the log, while the
+        // connection-close rule sits outside CORS so draining preflights close too.
+        .layer(
             tower::ServiceBuilder::new()
-                .layer(close_on_drain)
-                .layer(cors)
-                .layer(inner),
-        ),
-        None => app.layer(
-            tower::ServiceBuilder::new()
-                .layer(close_on_drain)
-                .layer(inner),
-        ),
-    }
+                .layer(middleware::shutdown_notice::CloseOnDrainLayer::new(
+                    Arc::clone(&inflight_tracker),
+                ))
+                .option_layer(create_cors_layer(cors_allowed_origins))
+                .layer(middleware::RequestIdLayer::new(request_id_headers))
+                .layer(middleware::HttpMetricsLayer::new(Arc::clone(
+                    &inflight_tracker,
+                )))
+                .layer(tower::util::MapResponseLayer::new(
+                    middleware::debug_headers(debug_headers),
+                ))
+                .layer(middleware::create_logging_layer(access_log_fields))
+                .layer(tower::util::MapResponseLayer::new(
+                    middleware::trace_context_on_response,
+                ))
+                .layer(middleware::MessagesErrorEnvelopeLayer)
+                .layer(middleware::shutdown_notice::ShutdownNoticeLayer::new(
+                    inflight_tracker,
+                ))
+                .layer(middleware::RequestBodyLimitLayer::new(max_payload_size))
+                .layer(axum::extract::DefaultBodyLimit::max(max_payload_size)),
+        )
 }
 
 /// Dropping a bare `AbortHandle` does not stop its task; the guard aborts on drop so an early
