@@ -1652,6 +1652,76 @@ fn a_collected_answer_records_its_token_and_generation_families() {
 }
 
 #[test]
+fn each_answer_writes_one_generation_line_with_its_request_id_and_counts() {
+    use tracing::Level;
+    use tracing_subscriber::{filter::Targets, Layer as _};
+
+    use crate::observability::{
+        log_format::{JsonLine, SpanFields},
+        logging::test_support::{test_subscriber, Capture},
+    };
+
+    let counters = Counters {
+        prompt: 12,
+        cached: 4,
+        spec_accepted: 0,
+        spec_drafted: 0,
+    };
+    let chat_request: ChatCompletionRequest =
+        serde_json::from_value(json!({"model": "eof-test", "messages": [], "n": 1}))
+            .expect("chat request");
+    let completion_request: CompletionRequest =
+        serde_json::from_value(json!({"model": "eof-test", "prompt": "hi", "n": 1}))
+            .expect("completion request");
+    let capture = Capture::default();
+    let layer = tracing_subscriber::fmt::layer()
+        .with_writer(capture.clone())
+        .fmt_fields(SpanFields)
+        .event_format(JsonLine::new())
+        .with_filter(Targets::new().with_target("smg::generation", Level::DEBUG));
+    let _subscriber = test_subscriber(layer);
+    runtime().block_on(async {
+        let answer = || engine_stream(frames(&["ab", "c"], 1, counters));
+        non_streamed_chat(answer().await, &chat_request).await;
+        non_streamed_completion(answer().await, &completion_request).await;
+        non_streamed_generate(answer().await, metrics_labels::ENDPOINT_GENERATE).await;
+        non_streamed_messages(answer().await, messages_spec(false)).await;
+        streamed_chat_events(answer().await, &chat_request, None).await;
+        streamed_completion_events(answer().await, &completion_request, None).await;
+        streamed_generate(answer().await, false, 1, None).await;
+        streamed_messages(answer().await, messages_spec(false), None).await;
+    });
+
+    let text = capture.text();
+    let lines: Vec<Value> = text
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("a JSON line"))
+        .collect();
+    let endpoints = ["chat", "completions", "generate", "messages"];
+    assert_eq!(lines.len(), 2 * endpoints.len(), "{lines:#?}");
+    for (nth, line) in lines.iter().enumerate() {
+        let endpoint = endpoints[nth % endpoints.len()];
+        for (field, expected) in [
+            ("level", json!("DEBUG")),
+            ("request_id", json!("cmpl-usage")),
+            ("model", json!("eof-test")),
+            ("endpoint", json!(endpoint)),
+            ("input_tokens", json!(12)),
+            ("cached_tokens", json!(4)),
+            ("output_tokens", json!(3)),
+        ] {
+            assert_eq!(line[field], expected, "{field} of {line}");
+        }
+        let duration = line["duration_us"].as_u64().expect("a duration");
+        let streamed = nth >= endpoints.len();
+        match line["ttft_us"].as_u64() {
+            Some(ttft) => assert!(streamed && ttft <= duration, "{line}"),
+            None => assert!(!streamed, "{line}"),
+        }
+    }
+}
+
+#[test]
 fn a_collected_symphony_message_records_its_token_and_generation_families() {
     use crate::observability::metrics::test_support::render_with_recorder;
 

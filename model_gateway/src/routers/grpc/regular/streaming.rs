@@ -1472,6 +1472,7 @@ impl StreamingProcessor {
         ctx: &GenerateStreamContext,
     ) {
         Metrics::record_streaming_metrics(StreamingMetricsParams {
+            request_id: Some(&ctx.request_id),
             router_type: metrics_labels::ROUTER_GRPC,
             backend_type: ctx.backend_type,
             model_id: &ctx.model,
@@ -2439,6 +2440,7 @@ impl StreamingProcessor {
                         return ReadingEnd::Complete;
                     }
                     Metrics::record_streaming_metrics(StreamingMetricsParams {
+                        request_id: Some(&dispatch.request_id),
                         router_type: metrics_labels::ROUTER_GRPC,
                         backend_type: processor.backend_type,
                         model_id: &dispatch.model,
@@ -3521,6 +3523,7 @@ impl<'a> ChatStream<'a> {
         }
         let stream_base = self.start_time;
         Metrics::record_streaming_metrics(StreamingMetricsParams {
+            request_id: Some(&self.dispatch.request_id),
             router_type: metrics_labels::ROUTER_GRPC,
             backend_type: self.processor.backend_type,
             model_id: model,
@@ -4104,6 +4107,7 @@ impl<'a> MessagesStream<'a> {
         }
         let stream_base = self.start_time;
         Metrics::record_streaming_metrics(StreamingMetricsParams {
+            request_id: Some(&self.dispatch.request_id),
             router_type: metrics_labels::ROUTER_GRPC,
             backend_type: self.processor.backend_type,
             model_id: &self.dispatch.model,
