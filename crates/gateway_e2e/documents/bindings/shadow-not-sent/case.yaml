@@ -1,5 +1,5 @@
 kind: refused
-command: smg --check-policy-spec
+command: smg-grand-central --spec-file
 spec: spec.yaml
 exit: 1
 contains:
