@@ -143,6 +143,12 @@ impl Values<'_> {
                 }
             },
             Some((_, value)) => pinned(value),
+            None if self.spelling == Spelling::Python
+                && pythonic::is_python_container_ref(property, definitions) =>
+            {
+                pythonic::python_container(property, definitions, &self.text_excludes(), walk)
+                    .map_or_else(|| self.text(), pinned)
+            }
             None => self.text(),
         }
     }
@@ -506,6 +512,11 @@ mod tests {
             "minProperties > declared properties without additionalProperties gets additionalProperties: true"
         );
         assert_eq!(
+            slots[8]["content"]["elements"][4]["json_schema"],
+            value!({"type": "object", "minProperties": 1, "additionalProperties": true}),
+            "bad_ref merges sibling minProperties with resolved $ref target"
+        );
+        assert_eq!(
             slots[9]["content"]["elements"][3]["type"], "any_text",
             "$id resource schema stays any_text"
         );
@@ -514,13 +525,312 @@ mod tests {
             "local $defs + local $ref stays any_text"
         );
         assert_eq!(
-            slots[11]["content"]["elements"][4]["type"], "json_schema",
-            "marker in object key declines Python literal"
+            slots[11]["content"]["elements"][3]["type"], "any_text",
+            "marker in object key falls back to marker-safe any_text"
         );
         assert_eq!(
-            slots[12]["content"]["elements"][4]["content"]["content"]["elements"][0]["type"],
-            "json_schema",
-            "marker in nested const declines Python literal"
+            slots[12]["content"]["elements"][3]["type"], "any_text",
+            "marker in nested const falls back to marker-safe any_text"
+        );
+
+        let cured = formats::seed_oss()
+            .grammar(
+                &[tool(
+                    "check",
+                    value!({
+                        "type": "object",
+                        "properties": {
+                            "empty_items": {"type": "array", "items": {}},
+                            "empty_addl": {"type": "object", "additionalProperties": {}},
+                            "zero_min_props": {"type": "object", "minProperties": 0},
+                            "uneval_arr": {"type": "array", "minItems": 1, "unevaluatedItems": {"type": "integer"}},
+                            "uneval_obj": {"type": "object", "minProperties": 1, "unevaluatedProperties": {"type": "integer"}},
+                            "unique_arr": {"type": "array", "uniqueItems": true},
+                            "nullable_obj": {"type": "object", "nullable": true},
+                            "records": {"type": "array", "items": {"type": "object"}},
+                            "request": {
+                                "type": "object",
+                                "properties": {
+                                    "url": {"type": "string"},
+                                    "headers": {"type": "object"},
+                                    "ref_open": {"$ref": "#/$defs/Open"},
+                                },
+                                "required": ["url"],
+                            },
+                            "alias2": {"$ref": "#/$defs/A1"},
+                            "alias3": {"$ref": "#/$defs/B1"},
+                            "ref_nonempty_arr": {"$ref": "#/$defs/NonEmptyArr"},
+                            "ref_nonempty_obj": {"$ref": "#/$defs/NonEmptyObj"},
+                            "tuple_min": {"type": "array", "prefixItems": [{"type": "string"}], "minItems": 2},
+                            "ctrl_key": {"type": "object", "properties": {"a\nb": {"type": "string"}}},
+                        },
+                        "$defs": {
+                            "Open": {"type": "object"},
+                            "A1": {"$ref": "#/$defs/A2"},
+                            "A2": {"type": "array", "items": {"type": "integer"}},
+                            "B1": {"$ref": "#/$defs/B2"},
+                            "B2": {"$ref": "#/$defs/B3"},
+                            "B3": {"type": "object", "properties": {"id": {"type": "integer"}}, "required": ["id"]},
+                            "NonEmptyArr": {"type": "array", "minItems": 1},
+                            "NonEmptyObj": {"type": "object", "minProperties": 1},
+                        },
+                    }),
+                )],
+                false,
+                false,
+            )
+            .expect("a grammar");
+        assert!(cured.check().is_ok());
+        assert!(cured.clone().in_older_vocabulary().check().is_ok());
+        let cslots = cured.payload()["format"]["tags"][0]["content"]["elements"]
+            .as_array()
+            .expect("fifteen slots")
+            .clone();
+        for (idx, name) in [(0, "empty_items"), (1, "empty_addl"), (2, "zero_min_props")] {
+            assert_eq!(
+                cslots[idx]["content"]["elements"][3]["type"], "any_text",
+                "{name} stays open any_text"
+            );
+        }
+        assert!(
+            cslots[3]["content"]["elements"][4]["json_schema"]
+                .get("items")
+                .is_none(),
+            "unevaluatedItems suppresses items: true"
+        );
+        assert!(
+            cslots[4]["content"]["elements"][4]["json_schema"]
+                .get("additionalProperties")
+                .is_none(),
+            "unevaluatedProperties suppresses additionalProperties: true"
+        );
+        assert_eq!(
+            cslots[5]["content"]["elements"][4]["json_schema"]["items"],
+            value!(true),
+            "uniqueItems array gets items: true"
+        );
+        assert_eq!(
+            cslots[6]["content"]["elements"][4]["json_schema"]["additionalProperties"],
+            value!(true),
+            "nullable object gets additionalProperties: true"
+        );
+        assert_eq!(
+            cslots[7]["content"]["elements"][4]["content"]["content"]["elements"][0]["type"], "tag",
+            "records items uses Python open object tag"
+        );
+        assert_eq!(
+            cslots[7]["content"]["elements"][4]["content"]["content"]["elements"][0]["begin"], "{",
+            "records items opens with {{"
+        );
+        assert!(
+            cslots[7]
+                .to_string()
+                .contains(r#""additionalProperties":true"#),
+            "nested open object keeps hybrid nested JSON branch"
+        );
+        let req_str = cslots[8].to_string();
+        assert!(
+            req_str.contains("'headers': ") && req_str.contains("'ref_open': "),
+            "request keeps nested open headers and ref_open: {req_str}"
+        );
+        assert!(
+            !req_str.contains(r#""json_schema":{"type":"object"}"#),
+            "nested open objects must not emit closed json_schema: {req_str}"
+        );
+        assert_eq!(
+            cslots[9]["content"]["elements"][4]["type"], "tag",
+            "2-hop $ref array resolves to Python array tag"
+        );
+        assert_eq!(
+            cslots[9]["content"]["elements"][4]["begin"], "[",
+            "2-hop $ref array starts with ["
+        );
+        assert_eq!(
+            cslots[10]["content"]["elements"][4]["type"], "tag",
+            "3-hop $ref object resolves to Python object tag"
+        );
+        assert_eq!(
+            cslots[10]["content"]["elements"][4]["begin"], "{",
+            "3-hop $ref object starts with {{"
+        );
+        assert_eq!(
+            cslots[11]["content"]["elements"][4]["json_schema"]["$defs"]["NonEmptyArr"]["items"],
+            value!(true),
+            "$ref NonEmptyArr normalized recursively"
+        );
+        assert_eq!(
+            cslots[12]["content"]["elements"][4]["json_schema"]["$defs"]["NonEmptyObj"]
+                ["additionalProperties"],
+            value!(true),
+            "$ref NonEmptyObj normalized recursively"
+        );
+        assert_eq!(
+            cslots[13]["content"]["elements"][4]["json_schema"]["items"],
+            value!(true),
+            "prefixItems with minItems > len gets items: true"
+        );
+        assert_eq!(
+            cslots[14]["content"]["elements"][3]["type"], "any_text",
+            "control char in object key falls back to any_text"
+        );
+
+        let edge = formats::seed_oss()
+            .grammar(
+                &[tool(
+                    "edge",
+                    value!({
+                        "type": "object",
+                        "properties": {
+                            "nested_open_arr": {
+                                "type": "object",
+                                "properties": {"xs": {"type": "array"}},
+                                "required": ["xs"],
+                            },
+                            "merged_ref": {
+                                "$ref": "#/$defs/BaseObj",
+                                "required": ["b"],
+                                "minProperties": 3,
+                                "maxProperties": 4,
+                                "additionalProperties": false,
+                                "properties": {"b": {"type": "string"}},
+                            },
+                            "conflict_ref": {"$ref": "#/$defs/BaseObj", "type": "array"},
+                            "cyclic_sib": {"$ref": "#/$defs/CycSib", "minProperties": 1},
+                            "dangling_hop": {"$ref": "#/$defs/Dangling"},
+                            "tuple_ok": {"type": "array", "prefixItems": [{"type": "string"}, {"type": "integer"}], "minItems": 1},
+                            "obj_min2": {"type": "object", "properties": {"a": {"type": "string"}}, "minProperties": 2},
+                            "nested_min": {
+                                "type": "object",
+                                "properties": {"a": {"type": "array", "minItems": 1}},
+                                "additionalProperties": {"type": "string"},
+                            },
+                            "marker_enum": {"type": "array", "items": {"type": "string", "enum": ["ok", "x<parameter=y"]}},
+                            "marker_pat": {"type": "object", "properties": {"s": {"type": "string", "pattern": "a</parameter>b"}}},
+                            "ctrl_const": {"type": "array", "items": {"type": "string", "const": "a\tb"}},
+                        },
+                        "$defs": {
+                            "BaseObj": {
+                                "type": "object",
+                                "properties": {"a": {"type": "string"}},
+                                "required": ["a"],
+                                "minProperties": 1,
+                                "maxProperties": 6,
+                                "additionalProperties": true,
+                            },
+                            "CycSib": {
+                                "type": "object",
+                                "properties": {"next": {"$ref": "#/$defs/CycSib", "minProperties": 1}},
+                            },
+                            "Dangling": {"type": "array", "items": {"$ref": "#/$defs/Missing"}},
+                        },
+                    }),
+                )],
+                false,
+                false,
+            )
+            .expect("edge grammar");
+        assert!(edge.check().is_ok());
+        assert!(edge.clone().in_older_vocabulary().check().is_ok());
+        let eslots = edge.payload()["format"]["tags"][0]["content"]["elements"]
+            .as_array()
+            .expect("eleven edge slots")
+            .clone();
+        assert_eq!(
+            eslots[0]["content"]["elements"][4]["content"]["elements"][0]["elements"][1]["begin"],
+            "[",
+            "nested open array uses Python list tag"
+        );
+        let merged = &eslots[1]["content"]["elements"][4]["json_schema"];
+        assert_eq!(merged["required"], value!(["a", "b"]));
+        assert_eq!(merged["minProperties"], value!(3));
+        assert_eq!(merged["maxProperties"], value!(4));
+        assert_eq!(merged["additionalProperties"], value!(false));
+        assert!(merged["properties"].get("a").is_some() && merged["properties"].get("b").is_some());
+        assert_eq!(eslots[2]["content"]["elements"][3]["type"], "any_text");
+        assert_eq!(eslots[3]["content"]["elements"][3]["type"], "any_text");
+        assert_eq!(eslots[4]["content"]["elements"][3]["type"], "any_text");
+        assert!(
+            eslots[5]["content"]["elements"][4]["json_schema"]
+                .get("items")
+                .is_none(),
+            "prefixItems with minItems <= len does not insert items: true"
+        );
+        assert_eq!(
+            eslots[6]["content"]["elements"][4]["json_schema"]["additionalProperties"],
+            value!(true)
+        );
+        assert_eq!(
+            eslots[7]["content"]["elements"][4]["json_schema"]["properties"]["a"]["items"],
+            value!(true)
+        );
+        assert_eq!(eslots[8]["content"]["elements"][3]["type"], "any_text");
+        assert_eq!(eslots[9]["content"]["elements"][3]["type"], "any_text");
+        assert_eq!(eslots[10]["content"]["elements"][3]["type"], "any_text");
+
+        let hop_tool = tool(
+            "hop",
+            value!({
+                "type": "object",
+                "properties": {"a": {"$ref": "#/$defs/H1"}},
+                "$defs": {"H1": {"$ref": "#/$defs/H2"}, "H2": {"type": "array", "items": {"type": "integer"}}},
+            }),
+        );
+        let qwen_hop = formats::qwen3(CallSyntax::Tagged(Spelling::Json, Placement::OwnLine))
+            .grammar(&[hop_tool], false, false)
+            .expect("qwen hop")
+            .payload();
+        assert_eq!(
+            qwen_hop["format"]["tags"][0]["content"]["elements"][0]["content"]["elements"][3]
+                ["type"],
+            "any_text",
+            "Spelling::Json multi-hop $ref behavior stays unchanged"
+        );
+
+        let mut deep110 = value!({"type": "integer", "multipleOf": 2});
+        for _ in 0..110 {
+            deep110 = value!({"type": "array", "items": deep110});
+        }
+        let deep_tool = tool(
+            "forecast",
+            value!({"type": "object", "properties": {"x": deep110}, "required": ["x"]}),
+        );
+        for reasoning_open in [false, true] {
+            let deep_g = formats::seed_oss()
+                .grammar(std::slice::from_ref(&deep_tool), true, reasoning_open)
+                .expect("a grammar");
+            for text in [
+                deep_g.payload_text(),
+                deep_g.in_older_vocabulary().payload_text(),
+            ] {
+                let parsed: Value = serde_json::from_str(&text)
+                    .expect("110-nested Seed-OSS payload stays within serde_json 128 depth limit");
+                assert!(
+                    parsed.to_string().contains(r#""multipleOf":2"#),
+                    "flat JSON fallback preserves multipleOf for refusal checks"
+                );
+            }
+        }
+        let mut deep125 = value!({"type": "integer"});
+        for _ in 0..125 {
+            deep125 = value!({"type": "array", "items": deep125});
+        }
+        let deep125_g = formats::seed_oss()
+            .grammar(
+                &[tool(
+                    "deep125",
+                    value!({"type": "object", "properties": {"x": deep125}, "required": ["x"]}),
+                )],
+                true,
+                false,
+            )
+            .expect("deep125 grammar");
+        let parsed125: Value = serde_json::from_str(&deep125_g.payload_text())
+            .expect("125-nested Seed-OSS payload falls back to any_text under serde_json cap");
+        let parsed125_str = parsed125.to_string();
+        assert!(
+            parsed125_str.contains(r#""type":"any_text""#)
+                && !parsed125_str.contains(r#""type":"json_schema""#),
+            "125-nested Seed-OSS payload falls back to any_text: {parsed125_str}"
         );
 
         let mut cyc_props = serde_json::Map::new();
