@@ -464,11 +464,10 @@ class SGLangSchedulerServicer(sglang_scheduler_pb2_grpc.SglangSchedulerServicer)
                         )
                     elif (aborted := scheduler_abort(output)) is not None:
                         # The scheduler's own abort, with its status (a 400 for
-                        # the caller's input, a 503 when busy or unavailable):
-                        # the stream ends with the mapped status and the
-                        # scheduler's message, as the TokenSpeed servicer ends
-                        # it, not with a `Complete(finish_reason = "abort")`
-                        # that drops both.
+                        # the caller's input, a 503 when unavailable): the stream
+                        # ends with the mapped status and the scheduler's message,
+                        # as the TokenSpeed servicer ends it, not with a
+                        # `Complete(finish_reason = "abort")` that drops both.
                         await context.abort(
                             abort_code_from_output(output),
                             aborted.get("message") or "aborted by the scheduler",

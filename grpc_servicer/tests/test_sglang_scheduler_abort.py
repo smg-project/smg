@@ -100,7 +100,7 @@ def test_only_the_abort_the_scheduler_attributes_to_the_grammar_is_the_constrain
     # An abort with a status and another name is the scheduler's own.
     with_status = {
         "type": "abort",
-        "message": "The request queue is full",
+        "message": "The request queue is full.",
         "status_code": 503,
         "err_type": "ServiceUnavailable",
     }
