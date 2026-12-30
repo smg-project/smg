@@ -739,6 +739,9 @@ impl ByteFallbackStream {
         let first = table.at_window_start(last_text);
         w.token_ids.push(last_id);
         if first.is_empty() {
+            // Safe because `supports_direct_stream()` excludes empty non-special pieces and
+            // special byte tokens: the `" "` prefix matches `[last_id]`'s text and lost-run
+            // recovery without re-rendering it on every held byte step.
             w.token_ids.push(last_id);
             w.cached_prefix.push_str(last_text);
             w.prefix_index = 2;
@@ -3024,12 +3027,16 @@ pub(crate) mod tests {
                             skip: bool,
                             eager: bool,
                             seed: Option<u32>| {
-            let (mut sd, mut sw) = match seed {
-                Some(s) => (
+            let (mut sd, mut sw) = match (seed, eager) {
+                (Some(s), _) => (
                     Seq::with_tokens_and_options(Arc::clone(dir), vec![s], skip),
                     Seq::with_tokens_and_options(Arc::clone(win), vec![s], skip),
                 ),
-                None => (
+                (None, true) => (
+                    Seq::for_stop_matching(Arc::clone(dir), skip),
+                    Seq::for_stop_matching(Arc::clone(win), skip),
+                ),
+                (None, false) => (
                     Seq::new_with_options(Arc::clone(dir), skip),
                     Seq::new_with_options(Arc::clone(win), skip),
                 ),
@@ -3038,21 +3045,25 @@ pub(crate) mod tests {
             for &id in ids {
                 od.clear();
                 ow.clear();
-                let ad = if eager {
+                let ad = if seed.is_some() {
                     let s = sd.append_token(id).unwrap();
                     od.push_str(&s);
                     !s.is_empty()
                 } else {
                     sd.append_token_into(id, &mut od).unwrap()
                 };
-                let aw = if eager {
+                let aw = if seed.is_some() {
                     let s = sw.append_token(id).unwrap();
                     ow.push_str(&s);
                     !s.is_empty()
                 } else {
                     sw.append_token_into(id, &mut ow).unwrap()
                 };
-                assert_eq!((ad, &od), (aw, &ow), "id={id} ids={ids:?} skip={skip}");
+                assert_eq!(
+                    (ad, &od),
+                    (aw, &ow),
+                    "id={id} ids={ids:?} skip={skip} eager={eager}"
+                );
                 assert_eq!(sd.prefix_mismatches(), sw.prefix_mismatches());
                 full_d.push_str(&od);
             }
@@ -3117,7 +3128,8 @@ pub(crate) mod tests {
             for ids in &fixed {
                 for skip in [false, true] {
                     check_stream(&dir, &win, ids, strip, skip, false, None);
-                    check_stream(&dir, &win, ids, strip, skip, true, Some(2));
+                    check_stream(&dir, &win, ids, strip, skip, true, None);
+                    check_stream(&dir, &win, ids, strip, skip, false, Some(2));
                 }
             }
             // Pin contiguous tables take STREAM_RUN (0 window tokens) and shuffled stays on window.
@@ -3325,7 +3337,8 @@ pub(crate) mod tests {
         ])));
         let hf_tok = HuggingFaceTokenizer::from_tokenizer(hf);
         let table = Arc::clone(hf_tok.byte_fallback_pieces().expect("table"));
-        let probe: Arc<dyn TokTrait> = Arc::new(SeededProbe(Arc::new(hf_tok)));
+        let inner: Arc<dyn TokTrait> = Arc::new(hf_tok);
+        let probe: Arc<dyn TokTrait> = Arc::new(SeededProbe(Arc::clone(&inner)));
         let bid = |b: u8| 2 + u32::from(b);
 
         // Pending spill, multi-byte scalar + spill, and ASCII scalar + spill keep META_SEEDED.
@@ -3349,6 +3362,24 @@ pub(crate) mod tests {
             assert_eq!(st.finish().unwrap(), "", "seeded lost for ids={ids:?}");
             assert_eq!(st.prefix_mismatches(), 0, "mismatch for ids={ids:?}");
         }
+        // Seeded eager stop matching holds F0 80 80 AF until finish (differs from non-eager).
+        let mut s_eager =
+            ByteFallbackStream::new(Arc::clone(&table), Arc::clone(&inner), true, true, Some(1));
+        let mut s_norm =
+            ByteFallbackStream::new(Arc::clone(&table), Arc::clone(&inner), true, false, Some(1));
+        let mut out_e = String::new();
+        let mut out_n = String::new();
+        for b in [0xF0u8, 0x80, 0x80, 0xAF] {
+            let _ = s_eager.step_into(bid(b), &mut out_e).unwrap();
+            let _ = s_norm.step_into(bid(b), &mut out_n).unwrap();
+        }
+        assert_eq!(out_e, "");
+        assert_eq!(out_n, "\u{FFFD}\u{FFFD}\u{FFFD}\u{FFFD}");
+        assert_eq!(
+            s_eager.finish().unwrap(),
+            "\u{FFFD}\u{FFFD}\u{FFFD}\u{FFFD}"
+        );
+        assert_eq!(s_norm.finish().unwrap(), "");
     }
 
     #[test]
