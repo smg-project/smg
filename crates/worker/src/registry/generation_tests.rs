@@ -1960,9 +1960,7 @@ fn a_proxy_that_names_no_provider_moves_the_readiness_of_its_declared_cards_prov
             .health_config(crate::test_support::no_health_check())
     };
     let cards = declared().build().metadata().spec.models.clone();
-    let discovered = declared()
-        .discovered_models(true)
-        .declared_models(&Default::default());
+    let discovered = declared().discovered_models(true);
     let both = declared().discovered_models(true).declared_models(&cards);
     let moved = [declared(), discovered, both].map(|proxy| {
         let registry = WorkerRegistry::<RoutingSnapshot>::new();

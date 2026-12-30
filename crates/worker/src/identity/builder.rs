@@ -476,6 +476,12 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
             } else {
                 labels.remove(DECLARED_PROVIDER_LABEL);
             }
+        } else if self.discovered_models {
+            // Discovered cards are no declaration.
+            let labels = &mut self.spec.labels;
+            labels
+                .entry(DECLARED_PROVIDER_LABEL.to_owned())
+                .or_default();
         }
         let candidate_connector = self.engine_connector.or_else(D::default_connector);
         let supports_tls = candidate_connector

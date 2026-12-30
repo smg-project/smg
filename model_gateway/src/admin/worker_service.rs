@@ -20,7 +20,7 @@ use smg_worker::{
         metadata::check_worker_key,
     },
     jobs::{queue::QueueJob, WorkerJobAsker},
-    labels::has_control_character,
+    labels::{has_control_character, DECLARED_PROVIDER_LABEL},
     registry::WorkerId,
     worker::JobStatus,
     workflow::find_workers_by_url,
@@ -279,6 +279,12 @@ fn validate_labels(labels: &HashMap<String, String>) -> Result<(), WorkerService
             return Err(bad_request(format!(
                 "label '{key}' is under '{DISCOVERY_LABEL_PREFIX}', a prefix reserved for \
                  worker discovery"
+            )));
+        }
+        // The gateway's own record of whose keys may reach the worker.
+        if key == DECLARED_PROVIDER_LABEL {
+            return Err(bad_request(format!(
+                "label '{key}' is reserved for the gateway"
             )));
         }
         if value.len() > MAX_LABEL_VALUE_BYTES || has_control_character(value) {

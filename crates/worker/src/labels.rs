@@ -6,10 +6,6 @@ use std::{
 };
 
 pub use crate::inference_pool::{INFERENCE_POOL_DISCOVERY_PROVIDER, INFERENCE_POOL_LABEL};
-
-/// Set at registration where discovered models replace the declared ones: the provider these share,
-/// empty for none. It travels with the spec, so a rebuild and a mesh peer keep it.
-pub const DECLARED_PROVIDER_LABEL: &str = "smg.ai/declared-provider";
 #[cfg(feature = "runtime")]
 use crate::{
     identity::basic::{Worker, NIXL_CONNECTOR},
@@ -22,6 +18,11 @@ use crate::{
 /// health checker reads it to tell a worker that discovery registers again
 /// from one that nothing re-adds.
 pub const DISCOVERY_PROVIDER_LABEL: &str = "smg.ai/discovery-provider";
+
+/// Written only by the gateway, when it builds a worker whose models were discovered: the provider
+/// that its declared models share, empty for none. The admin API refuses it. It travels with the
+/// spec, so a rebuild and a mesh peer keep it.
+pub const DECLARED_PROVIDER_LABEL: &str = "smg.ai/declared-provider";
 
 /// The label that carries an engine's vision-input capability, as its model
 /// info reports it. `"false"` on a multimodal architecture means the engine

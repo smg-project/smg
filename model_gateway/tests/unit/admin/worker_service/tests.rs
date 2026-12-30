@@ -1085,7 +1085,7 @@ async fn update_worker_over_the_cap_takes_a_rewrite_through_the_endpoint() {
 }
 
 #[tokio::test]
-async fn a_label_under_the_discovery_prefix_is_refused_on_post_put_and_patch() {
+async fn a_reserved_label_is_refused_on_post_put_and_patch() {
     let registry = Arc::new(WorkerRegistry::new());
     register_worker(&registry, "grpc://10.0.0.8:8000", Some("m"));
     let id = registry.reserve_id_for_url("grpc://10.0.0.8:8000");
@@ -1094,7 +1094,7 @@ async fn a_label_under_the_discovery_prefix_is_refused_on_post_put_and_patch() {
         assert!(
             matches!(&err, WorkerServiceError::BadRequest { message }
                 if message.contains(&format!("'{key}'"))
-                    && message.contains("reserved for worker discovery")),
+                    && message.contains("reserved for")),
             "{key}: {err}"
         );
     };
@@ -1103,6 +1103,7 @@ async fn a_label_under_the_discovery_prefix_is_refused_on_post_put_and_patch() {
         "smg.ai/discovery-id",
         "smg.ai/discovery-spec-hash",
         "smg.ai/discovery-anything",
+        "smg.ai/declared-provider",
     ] {
         let labels = json!({ key: "file" });
         let post: WorkerSpec =
