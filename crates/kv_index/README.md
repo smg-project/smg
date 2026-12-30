@@ -680,10 +680,10 @@ four differences:
 On a gateway started with `--debug-headers`, sending `x-smg-cache-trace: 1` returns
 `x-smg-cache-trace` on that response regardless of both gateway switches. Without `--debug-headers`
 (unless `SMG_CACHE_TRACE_HEADER=1` is set on the gateway, which still returns the header on every
-response), the edge drops the request header so no trace is captured or returned: the record names
-workers by address, as `x-smg-routed-worker-id` does. The header writes no log line;
-`SMG_CACHE_TRACE=1` still logs every dispatch (opted-in ones included), and other requests keep
-both switches' behavior.
+response), the edge drops the request header so it neither triggers trace capture nor returns a
+trace header: the record names workers by address, as `x-smg-routed-worker-id` does. The header
+writes no log line; `SMG_CACHE_TRACE=1` still logs every dispatch (opted-in ones included), and
+other requests keep both switches' behavior.
 
 ## Testing without engines
 
