@@ -774,14 +774,13 @@ impl Engine {
         let retry_class = facts
             .retry_prefill(cx.places, decode_cx.places)
             .and_then(|p| encode.prefill_classes.get(p as usize));
-        let eligible = |row: &Candidate| {
+        let eligible = |row: &Candidate, of: EncoderFacts| {
             retry_class.is_none_or(|class| {
-                encode.facts[row.position as usize].class == *class
-                    && encode_cx.held.binary_search(&row.position).is_err()
+                of.class == *class && encode_cx.held.binary_search(&row.position).is_err()
             })
         };
-        let open = |cx: &Constraints<'_>, row: &Candidate| {
-            if !eligible(row) {
+        let open = |cx: &Constraints<'_>, row: &Candidate, of| {
+            if !eligible(row, of) {
                 return false;
             }
             let hard = profile.hard_filters();
@@ -793,7 +792,7 @@ impl Engine {
                 encode.facts,
                 encode_cx.places,
                 |at, row, of| wanted.takes(at, row, of),
-                |row| open(encode_cx, row),
+                |row, of| open(encode_cx, row, of),
             );
             if let Some(places) = encode_cx.places {
                 let mut at_places = reached(&encode, Some(places)).peekable();
@@ -809,7 +808,7 @@ impl Engine {
             }
             if !side.encoders.any_open() && !held_off {
                 let veto = saturation(profile, &encode_facts, encode_cx, &encode, |at, row, of| {
-                    eligible(row) && wanted.takes(at, row, of)
+                    eligible(row, of) && wanted.takes(at, row, of)
                 });
                 let Some(stage) = veto else {
                     *room = gap(encode_gap(&encode, &wanted, any_member));
@@ -829,7 +828,7 @@ impl Engine {
                     encode.facts,
                     encode_cx.places,
                     |at, row, of| wanted.takes(at, row, of),
-                    |row| open(&lifted, row),
+                    |row, of| open(&lifted, row, of),
                 );
                 if !opened {
                     *room = gap(encode_gap(&encode, &wanted, any_member));
