@@ -5224,11 +5224,40 @@ async fn an_engine_that_never_dials_in_fails_the_link_at_the_startup_bound() {
 
 #[tokio::test]
 async fn stop_exports_the_last_span() {
-    use tokio::io::AsyncReadExt;
+    use opentelemetry_proto::tonic::{
+        collector::trace::v1::{
+            trace_service_server::{TraceService, TraceServiceServer},
+            ExportTraceServiceRequest, ExportTraceServiceResponse,
+        },
+        common::v1::any_value::Value,
+    };
+    use tokio::{net::TcpListener, sync::mpsc};
+    use tokio_stream::wrappers::TcpListenerStream;
+    use tonic::{Request, Response, Status};
 
-    let collector = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    struct Collector(mpsc::UnboundedSender<ExportTraceServiceRequest>);
+
+    #[tonic::async_trait]
+    impl TraceService for Collector {
+        async fn export(
+            &self,
+            request: Request<ExportTraceServiceRequest>,
+        ) -> Result<Response<ExportTraceServiceResponse>, Status> {
+            self.0.send(request.into_inner()).unwrap();
+            Ok(Response::new(ExportTraceServiceResponse::default()))
+        }
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let mut model = model_info();
-    model.otlp_traces_endpoint = Some(collector.local_addr().unwrap().to_string());
+    model.otlp_traces_endpoint = Some(listener.local_addr().unwrap().to_string());
+    let (exported, mut exports) = mpsc::unbounded_channel();
+    #[expect(clippy::disallowed_methods, reason = "aborted at the end of the test")]
+    let collector = tokio::spawn(
+        tonic::transport::Server::builder()
+            .add_service(TraceServiceServer::new(Collector(exported)))
+            .serve_with_incoming(TcpListenerStream::new(listener)),
+    );
     let mut h = harness(model, None).await;
     let mut stream = h
         .client
@@ -5241,16 +5270,15 @@ async fn stop_exports_the_last_span() {
     h.engine_out.send_outputs(&done).await.unwrap();
     assert!(stream.message().bounded().await.unwrap().is_some());
 
-    let received = async {
-        let (mut socket, _) = collector.accept().await.unwrap();
-        let mut bytes = Vec::new();
-        while !bytes.windows(11).any(|w| w == b"llm_request") {
-            assert_ne!(socket.read_buf(&mut bytes).await.unwrap(), 0);
-        }
-    };
-    let stop = tokio::task::spawn_blocking(move || h.server.stop(Duration::from_secs(5)));
-    received.bounded().await;
+    let stop = tokio::task::spawn_blocking(move || h.server.stop(Duration::from_secs(20)));
     stop.bounded().await.unwrap().expect("clean stop");
+    let export = exports.try_recv().expect("an export before stop returned");
+    let span = &export.resource_spans[0].scope_spans[0].spans[0];
+    assert_eq!(span.name, "llm_request");
+    let last = Value::StringValue("last".into());
+    assert!(span.attributes.iter().any(|a| a.key == "gen_ai.request.id"
+        && a.value.as_ref().and_then(|v| v.value.as_ref()) == Some(&last)));
+    collector.abort();
 }
 
 #[tokio::test]
