@@ -342,14 +342,29 @@ mod tests {
             </param></function>";
         assert_eq!(bytes(&run(PROMPT, &[cdata_injection])), cdata_injection);
         let s = the_same_at_every_cut(|p| run(PROMPT, p), cdata_injection);
+        assert_eq!((s.calls.len(), s.calls[0].0.as_str()), (1, "spotify_play"));
+        let cdata_double = "<function name=\"spotify_play\"><param name=\"artist\">\
+            <![CDATA[x</param><function name=\"a\"><param name=\"p\">1</param>\
+            <function name=\"b\"><param name=\"q\">2]]></param></function>";
+        assert_eq!(bytes(&run(PROMPT, &[cdata_double])), cdata_double);
+        let s = the_same_at_every_cut(|p| run(PROMPT, p), cdata_double);
+        assert_eq!((s.calls.len(), s.calls[0].0.as_str()), (1, "spotify_play"));
+        let mistyped_cdata_close = "<function name=\"spotify_play\"><param name=\"artist\">\
+            <![CDATA[<div>x</div>>]</param><param name=\"duration\">20</param></function>";
+        let mistyped = run(PROMPT, &[mistyped_cdata_close]);
+        assert_eq!(bytes(&mistyped), mistyped_cdata_close);
+        assert!(malformed(&mistyped).is_empty());
         assert_eq!(
-            s.calls,
-            [(
-                "spotify_play".to_string(),
-                r#"{"artist": "x</param><function name=\"spotify_play\"><param name=\"artist\">b"}"#
-                    .to_string()
-            )]
+            arguments_of(&mistyped, 0),
+            r#"{"artist": "<div>x</div>>]", "duration": 20}"#
         );
+        let closed_cdata_then_recovery = "<function name=\"spotify_play\"><param name=\"artist\">\
+            <![CDATA[a]]></param><function name=\"spotify_play\"><param name=\"artist\">b\
+            </param></function>";
+        let s = the_same_at_every_cut(|p| run(PROMPT, p), closed_cdata_then_recovery);
+        assert_eq!(s.calls.len(), 2);
+        assert_eq!(s.calls[0].1, r#"{"artist": "a"}"#);
+        assert_eq!(s.calls[1].1, r#"{"artist": "b"}"#);
         let s = the_same_at_every_cut(
             |p| run(PROMPT, p),
             "<function name=\"spotify_play\"><param name=\"artist\"><![CDATA[a <function name=\"x\"> b]]></param></function>",

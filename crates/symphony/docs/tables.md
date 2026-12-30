@@ -1101,8 +1101,8 @@ written where the close left the engine begins with them and not with `<function
 with thinking switched off has written them itself, and the tag owes none. The table's row out of
 the thought on a call's opener reads a call wherever it stands, inside the thought too. A recovery
 row for the parser alone closes an unclosed call when another `<function name="` arrives with only
-whitespace after the header or a closed `</param>` and no held tag prefix; anywhere else the opener
-stays text, and the grammar keeps the canonical rows.
+whitespace after the header or a closed `</param>`, no unclosed CDATA section and no held tag
+prefix; anywhere else the opener stays text, and the grammar keeps the canonical rows.
 
 ## dots3 (`dots3`)
 

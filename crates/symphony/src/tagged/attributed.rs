@@ -244,6 +244,7 @@ pub struct Assembler {
     json: Option<Box<named_arguments::Object>>,
     function: Option<Box<str>>,
     released: bool,
+    unclosed_cdata: bool,
     /// A call in which the syntax refused bytes is no whole call, and nothing is made up for its
     /// close; a stuttered marker right before a parameter opener does not refuse it.
     refused: bool,
@@ -303,6 +304,7 @@ impl Assembler {
             json: None,
             function: None,
             released: false,
+            unclosed_cdata: false,
             refused: false,
             marker_held: None,
             close_held: false,
@@ -574,9 +576,7 @@ impl Assembler {
             Stage::FunctionTail { .. } | Stage::ParameterTail { .. } if tag == END => {
                 self.end_tail(declared, out);
             }
-            Stage::Value(value) if tag == CLOSE && value.cdata != Cdata::Inside => {
-                self.close_value(bytes, out);
-            }
+            Stage::Value(_) if tag == CLOSE => self.close_value(bytes, out),
             Stage::Value(_) => self.text(bytes, declared, out),
             Stage::Json => self.json_text(bytes, out),
             Stage::AfterJson => self.release(bytes, MalformedReason::TagOutOfPlace, out),
@@ -1092,6 +1092,7 @@ impl Assembler {
         let Stage::Value(value) = &self.stage else {
             return;
         };
+        let unclosed_cdata = value.cdata == Cdata::Inside;
         let fragment = if value.written {
             None
         } else {
@@ -1116,6 +1117,7 @@ impl Assembler {
         }
         self.stage = Stage::Between;
         self.released = false;
+        self.unclosed_cdata |= unclosed_cdata;
     }
 }
 
@@ -1198,7 +1200,10 @@ impl crate::engine::CallAssembler for Assembler {
     }
 
     fn reopens(&self) -> bool {
-        matches!(self.stage, Stage::Between) && !self.released && self.scanner.held().is_empty()
+        matches!(self.stage, Stage::Between)
+            && !self.released
+            && !self.unclosed_cdata
+            && self.scanner.held().is_empty()
     }
 
     fn close(self: Box<Self>, terminal: &str, out: &mut Events) -> bool {

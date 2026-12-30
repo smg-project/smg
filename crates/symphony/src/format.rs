@@ -3556,4 +3556,35 @@ mod tests {
     fn a_transition_to_a_state_the_table_lacks_is_a_programming_error() {
         let _ = two_states().transition("content", "open", "nowhere");
     }
+
+    #[test]
+    #[should_panic(expected = "a recovery row may only touch an arguments state to reopen it")]
+    fn a_recovery_row_may_not_enter_an_arguments_state_from_content() {
+        let _ = Format::new("t")
+            .terminal("open", "<call>")
+            .state("content", Emits::Content)
+            .state("call", Emits::Arguments)
+            .recovery_transition("content", "open", "call");
+    }
+
+    #[test]
+    #[should_panic(expected = "a recovery row may only touch an arguments state to reopen it")]
+    fn a_recovery_row_may_not_leave_an_arguments_state_to_content() {
+        let _ = Format::new("t")
+            .terminal("close", "</call>")
+            .state("content", Emits::Content)
+            .state("call", Emits::Arguments)
+            .recovery_transition("call", "close", "content");
+    }
+
+    #[test]
+    #[should_panic(expected = "a recovery row may only touch an arguments state to reopen it")]
+    fn a_recovery_row_may_not_move_between_two_arguments_states() {
+        let _ = Format::new("t")
+            .terminal("open", "<call>")
+            .state("content", Emits::Content)
+            .state("call1", Emits::Arguments)
+            .state("call2", Emits::Arguments)
+            .recovery_transition("call1", "open", "call2");
+    }
 }
