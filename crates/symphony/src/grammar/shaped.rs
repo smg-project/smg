@@ -265,7 +265,7 @@ impl<'l> Parameters<'l> {
             .and_then(Value::as_object)
             .filter(|properties| !properties.is_empty());
         let Some(properties) = properties else {
-            return if schema::is_closed_empty(parameters, Definitions::of(parameters)) {
+            return if schema::is_closed_empty_root(parameters, Definitions::of(parameters)) {
                 Some(text(""))
             } else {
                 self.any(layout, values, limited)

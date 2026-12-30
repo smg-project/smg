@@ -2244,6 +2244,9 @@ fn a_closed_empty_tool_takes_no_arguments_and_an_open_one_stays_free() {
     let absent_props = mk(Some(
         json!({"type": "object", "additionalProperties": false}),
     ));
+    let nullable_root = mk(Some(
+        json!({"type": "object", "additionalProperties": false, "nullable": true}),
+    ));
     let via_ref = mk(Some(
         json!({"$ref": "#/$defs/E", "$defs": {"E": {"type": "object", "properties": {}, "additionalProperties": false}}}),
     ));
@@ -2289,7 +2292,7 @@ fn a_closed_empty_tool_takes_no_arguments_and_an_open_one_stays_free() {
         (T::DeepSeekV4_1, "\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"ping\">\n</｜DSML｜ invoke>\n</｜DSML｜ calls>", "\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"ping\">\n<｜DSML｜ parameter name=\"x\" string=\"false\">1</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>"),
     ] {
         let format = table.format();
-        for strict_tools in [&closed, &absent_props, &via_ref] {
+        for strict_tools in [&closed, &absent_props, &nullable_root, &via_ref] {
             let tag = format.grammar_for(strict_tools, opts).expect("a tag");
             assert!(accepts(&tag, empty), "{} closed empty", table.name());
             assert!(!accepts(&tag, bogus), "{} closed bogus", table.name());
@@ -2362,6 +2365,13 @@ fn a_closed_empty_tool_takes_no_arguments_and_an_open_one_stays_free() {
     let m3_null = "<tool_call>\n]<]minimax[>[<invoke name=\"ping\">]<]minimax[>[<c>null]<]minimax[>[</c>]<]minimax[>[<r>null]<]minimax[>[</r>]<]minimax[>[</invoke>\n]<]minimax[>[</tool_call>";
     let m3_tag = m3.grammar_for(&nullable_nested, opts).expect("a tag");
     assert!(accepts(&m3_tag, m3_null), "minimax_m3 nullable nested");
+    assert!(accepts(
+        &T::Gemma4
+            .format()
+            .grammar_for(&nullable_nested, opts)
+            .expect("a tag"),
+        "<|tool_call>call:ping{c:{x:1},r:{y:2}}<tool_call|>",
+    ));
     let mut parser = Engine::new(m3, Declared::of(&nullable_nested));
     let events = replay_after(
         &mut parser as &mut dyn Parser,
@@ -2383,5 +2393,93 @@ fn a_closed_empty_tool_takes_no_arguments_and_an_open_one_stays_free() {
     assert_eq!(
         serde_json::from_str::<Value>(&args).expect("JSON arguments"),
         json!({"c": null, "r": null})
+    );
+    let dsml = T::DeepSeekV4_1.format();
+    let dsml_call = |params: &str| {
+        format!("\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"ping\">\n{params}</｜DSML｜ invoke>\n</｜DSML｜ calls>")
+    };
+    let dsml_pat = dsml.grammar_for(&opens[3], opts).expect("a tag");
+    assert!(accepts(
+        &dsml_pat,
+        &dsml_call("<｜DSML｜ parameter name=\"x\" string=\"false\">1</｜DSML｜ parameter>\n")
+    ));
+    for bad in ["y", "ax", "xa"] {
+        assert!(!accepts(
+            &dsml_pat,
+            &dsml_call(&format!(
+                "<｜DSML｜ parameter name=\"{bad}\" string=\"false\">1</｜DSML｜ parameter>\n"
+            ))
+        ));
+    }
+    assert!(!accepts(
+        &dsml_pat,
+        &dsml_call("<｜DSML｜ parameter name=\"x\" string=\"true\">1</｜DSML｜ parameter>\n")
+    ));
+    let dsml_ref_pat = mk(Some(json!({
+        "$ref": "#/$defs/P",
+        "$defs": {"P": {
+            "type": "object",
+            "patternProperties": {"^env_": {"type": "string"}, "_n$": {"type": "integer"}},
+            "additionalProperties": false,
+        }},
+    })));
+    let dsml_ref_tag = dsml.grammar_for(&dsml_ref_pat, opts).expect("a tag");
+    assert!(accepts(&dsml_ref_tag, &dsml_call("<｜DSML｜ parameter name=\"env_A\" string=\"true\">v</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"a_n\" string=\"false\">2</｜DSML｜ parameter>\n")));
+    assert!(!accepts(
+        &dsml_ref_tag,
+        &dsml_call("<｜DSML｜ parameter name=\"y\" string=\"true\">v</｜DSML｜ parameter>\n")
+    ));
+    let dsml_unsat = mk(Some(
+        json!({"type": "object", "patternProperties": {"^x$": false}, "additionalProperties": false}),
+    ));
+    let dsml_unsat_tag = dsml.grammar_for(&dsml_unsat, opts).expect("a tag");
+    assert!(
+        accepts(&dsml_unsat_tag, &dsml_call(""))
+            && !accepts(
+                &dsml_unsat_tag,
+                &dsml_call(
+                    "<｜DSML｜ parameter name=\"x\" string=\"false\">1</｜DSML｜ parameter>\n"
+                )
+            )
+    );
+    let dsml_lookahead = mk(Some(
+        json!({"type": "object", "patternProperties": {"^(?!y)": {"type": "integer"}}, "additionalProperties": false}),
+    ));
+    assert!(accepts(
+        &dsml.grammar_for(&dsml_lookahead, opts).expect("a tag"),
+        &dsml_call("<｜DSML｜ parameter name=\"x\" string=\"false\">1</｜DSML｜ parameter>\n")
+    ));
+    let m3_ref_untyped = mk(Some(json!({
+        "type": "object",
+        "properties": {"c": {"type": "object", "$ref": "#/$defs/E", "additionalProperties": true}},
+        "required": ["c"],
+        "$defs": {"E": {"additionalProperties": false}},
+    })));
+    let m3 = T::MinimaxM3.format();
+    let m3_braces = "<tool_call>\n]<]minimax[>[<invoke name=\"ping\">]<]minimax[>[<c>{}]<]minimax[>[</c>]<]minimax[>[</invoke>\n]<]minimax[>[</tool_call>";
+    let m3_empty_el = "<tool_call>\n]<]minimax[>[<invoke name=\"ping\">]<]minimax[>[<c>]<]minimax[>[</c>]<]minimax[>[</invoke>\n]<]minimax[>[</tool_call>";
+    let m3_ref_tag = m3.grammar_for(&m3_ref_untyped, opts).expect("a tag");
+    assert!(accepts(&m3_ref_tag, m3_braces) && !accepts(&m3_ref_tag, m3_empty_el));
+    let mut m3_p = Engine::new(m3, Declared::of(&m3_ref_untyped));
+    let m3_ev = replay_after(
+        &mut m3_p as &mut dyn Parser,
+        "",
+        m3_braces,
+        &[],
+        &EngineFinish::Stop,
+        false,
+    )
+    .expect("parse");
+    let m3_args = adapt::chat::message(0, &m3_ev)
+        .message
+        .tool_calls
+        .expect("call")[0]
+        .function
+        .arguments
+        .clone()
+        .expect("args");
+    assert_eq!(
+        serde_json::from_str::<Value>(&m3_args).expect("json"),
+        json!({"c": {}})
     );
 }

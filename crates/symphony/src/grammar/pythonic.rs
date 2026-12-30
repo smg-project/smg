@@ -8,8 +8,8 @@ use serde_json::{json, Value};
 
 use super::{
     schema::{
-        alternatives, is_closed_empty, joined, keyword, shape, takes_alternatives, Definitions,
-        Required,
+        alternatives, is_closed_empty_root, joined, keyword, shape, takes_alternatives,
+        Definitions, Required,
     },
     words, CallMarkers, Count, Grammar, Tag,
 };
@@ -156,7 +156,7 @@ fn call(name: &str, parameters: &Value, values: Values) -> Grammar {
 
 fn arguments(parameters: &Value, values: Values) -> Grammar {
     pairs(parameters, values, Keys::Keyword).unwrap_or_else(|| {
-        if is_closed_empty(parameters, Definitions::of(parameters)) {
+        if is_closed_empty_root(parameters, Definitions::of(parameters)) {
             Grammar::ConstString(String::new())
         } else {
             any_arguments()
