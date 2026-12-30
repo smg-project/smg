@@ -14,7 +14,6 @@ use rustc_hash::FxHashMap;
 use super::wire::Checked;
 use crate::{
     engine::view::{contains_sorted_u32, Candidate, EngineIndex, MaskDigest, WireModes, WorkerId},
-    policies::round_robin::RoundRobin,
     service::protocol::frame_ranges::VETOES_MAX,
     store::{
         snapshot::{GatewayVetoes, Kept, PinnedRun, StandingVeto},
@@ -396,7 +395,7 @@ impl GatewayPlaces {
                 None => {}
                 Some(StalledTrack::TotalOnly { fixed }) => {
                     if let Some(row) = fixed.get(place as usize) {
-                        digest.add_name(RoundRobin::name_of(row));
+                        digest.add_row(row);
                     }
                 }
                 Some(StalledTrack::ByEngine {
@@ -406,10 +405,10 @@ impl GatewayPlaces {
                     places_by_engine,
                 }) => {
                     if let Some(row) = fixed.get(place as usize) {
-                        let name = RoundRobin::name_of(row);
-                        digest.add_name(name);
+                        let key = MaskDigest::row_key(row);
+                        digest.add_key(key);
                         if let Some(&engine) = place_engines.get(place as usize) {
-                            by_engine.entry(engine).or_default().add_name(name);
+                            by_engine.entry(engine).or_default().add_key(key);
                             if let Some(map) = places_by_engine.as_deref_mut() {
                                 map.entry(engine).or_default().push(place);
                             }
@@ -578,8 +577,7 @@ impl GatewayPlaces {
         } else {
             None
         };
-        let use_cached_index =
-            last_join.is_some() && matches!(track, Some(StalledTrack::ByEngine { .. }));
+        let use_cached_index = last_join.is_some() && track.is_some();
         if !use_cached_index {
             if let Some(StalledTrack::ByEngine {
                 by_engine,
@@ -605,7 +603,7 @@ impl GatewayPlaces {
                     None => {}
                     Some(StalledTrack::TotalOnly { fixed }) => {
                         if let Some(row) = fixed.get(place as usize) {
-                            digest.add_name(RoundRobin::name_of(row));
+                            digest.add_row(row);
                         }
                     }
                     Some(StalledTrack::ByEngine {
@@ -615,10 +613,10 @@ impl GatewayPlaces {
                         places_by_engine,
                     }) => {
                         if let Some(row) = fixed.get(place as usize) {
-                            let name = RoundRobin::name_of(row);
-                            digest.add_name(name);
+                            let key = MaskDigest::row_key(row);
+                            digest.add_key(key);
                             if let Some(&engine) = place_engines.get(place as usize) {
-                                by_engine.entry(engine).or_default().add_name(name);
+                                by_engine.entry(engine).or_default().add_key(key);
                                 if let Some(map) = places_by_engine.as_deref_mut() {
                                     map.entry(engine).or_default().push(place);
                                 }
@@ -709,7 +707,8 @@ struct Hold {
 #[derive(Debug)]
 struct StalledIndex {
     total: MaskDigest,
-    by_engine: FxHashMap<u32, MaskDigest>,
+    // Built lazily when multi-rank engine exclusions need per-engine digest subtraction.
+    by_engine: Option<FxHashMap<u32, MaskDigest>>,
     // Built lazily only for named-ordinal DP queries; digest-only retries leave it `None`.
     places_by_engine: Option<FxHashMap<u32, PlaceSet>>,
     // Sorted descending by `until` so expired entries pop from the tail in O(1) / O(log K).
@@ -720,22 +719,20 @@ struct StalledIndex {
 impl StalledIndex {
     fn build(kept: &Kept, fixed: &[Candidate], place_engines: &[u32], now: Instant) -> Self {
         let mut total = MaskDigest::EMPTY;
-        let mut by_engine: FxHashMap<u32, MaskDigest> = FxHashMap::default();
         let mut expiring = Vec::new();
         for (place, until) in kept.standing_with_end(now) {
             let Some(row) = fixed.get(place as usize) else {
                 continue;
             };
-            let name = RoundRobin::name_of(row);
+            let key = MaskDigest::row_key(row);
             let engine = place_engines.get(place as usize).copied().unwrap_or(place);
-            total.add_name(name);
-            by_engine.entry(engine).or_default().add_name(name);
-            expiring.push((until, name, place, engine));
+            total.add_key(key);
+            expiring.push((until, key, place, engine));
         }
         expiring.sort_unstable_by_key(|a| Reverse(a.0));
         Self {
             total,
-            by_engine,
+            by_engine: None,
             places_by_engine: None,
             expiring,
             last_now: now,
@@ -743,16 +740,18 @@ impl StalledIndex {
     }
 
     fn expire(&mut self, now: Instant) {
-        while let Some(&(until, name, place, engine)) = self.expiring.last() {
+        while let Some(&(until, key, place, engine)) = self.expiring.last() {
             if until > now {
                 break;
             }
             self.expiring.pop();
-            self.total.sub_name(name);
-            if let Entry::Occupied(mut entry) = self.by_engine.entry(engine) {
-                entry.get_mut().sub_name(name);
-                if entry.get().is_empty() {
-                    entry.remove();
+            self.total.sub_key(key);
+            if let Some(by_engine) = &mut self.by_engine {
+                if let Entry::Occupied(mut entry) = by_engine.entry(engine) {
+                    entry.get_mut().sub_key(key);
+                    if entry.get().is_empty() {
+                        entry.remove();
+                    }
                 }
             }
             if let Some(places_by_engine) = &mut self.places_by_engine {
@@ -764,6 +763,16 @@ impl StalledIndex {
                 }
             }
         }
+    }
+
+    fn ensure_by_engine(&mut self) -> &FxHashMap<u32, MaskDigest> {
+        self.by_engine.get_or_insert_with(|| {
+            let mut map: FxHashMap<u32, MaskDigest> = FxHashMap::default();
+            for &(_, key, _, engine) in &self.expiring {
+                map.entry(engine).or_default().add_key(key);
+            }
+            map
+        })
     }
 
     fn ensure_places_by_engine(&mut self) -> &FxHashMap<u32, PlaceSet> {
@@ -956,9 +965,23 @@ impl Joins {
     ) -> Option<MaskDigest> {
         let index = self.ensure_stalled_index_mut(key, fixed, place_engines, now)?;
         let mut digest = index.total;
-        for &engine in excluded_engines {
-            if let Some(&part) = index.by_engine.get(&engine) {
-                digest.sub_digest(part);
+        let single_rank = place_engines.is_empty();
+        if !excluded_engines.is_empty() {
+            if single_rank {
+                for &engine in excluded_engines {
+                    if stalled.binary_search(&engine).is_ok() {
+                        if let Some(row) = fixed.get(engine as usize) {
+                            digest.sub_row(row);
+                        }
+                    }
+                }
+            } else {
+                let by_engine = index.ensure_by_engine();
+                for &engine in excluded_engines {
+                    if let Some(&part) = by_engine.get(&engine) {
+                        digest.sub_digest(part);
+                    }
+                }
             }
         }
         if !digest.is_empty() {
@@ -968,12 +991,20 @@ impl Joins {
                     && stalled.binary_search(&place).is_ok()
                 {
                     if let Some(row) = fixed.get(place as usize) {
-                        digest.sub_name(RoundRobin::name_of(row));
+                        digest.sub_row(row);
                     }
                 }
             }
         }
         Some(digest)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_by_engine_index(&self, key: JoinRef) -> bool {
+        self.stalled_indexes
+            .as_deref()
+            .and_then(|map| map.get(&key.named))
+            .is_some_and(|(_, _, idx)| idx.by_engine.is_some())
     }
 
     #[cfg(test)]

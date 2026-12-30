@@ -21,7 +21,10 @@ use smg_worker::{
 #[cfg(feature = "in-process")]
 use super::reach::{ListReach, Reach};
 #[cfg(feature = "controller")]
-use crate::engine::records::{stated_rank, worker_id};
+use crate::engine::{
+    records::{stated_rank, worker_id},
+    view::MaskDigest,
+};
 #[cfg(feature = "in-process")]
 use crate::engine::{FixedFacts, LentList, ListCell, Role};
 
@@ -325,7 +328,7 @@ fn staged_for(members: &[Arc<dyn Worker>]) -> Option<Box<[Option<Stated>]>> {
 fn rotation_name(worker: &dyn Worker, facts: FixedFacts) -> u64 {
     let id = facts.id_or(worker_id(worker));
     let rank = stated_rank(&worker.metadata().spec);
-    id.0 ^ (u64::from(rank) << 48)
+    MaskDigest::member_key(id, rank)
 }
 
 #[cfg(feature = "controller")]

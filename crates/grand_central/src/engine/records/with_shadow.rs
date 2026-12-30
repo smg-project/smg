@@ -12,7 +12,7 @@ use crate::{
         decision::{Decision, ShadowKind},
         explain::shadow::{budget_left, Shadow, Shadowed, SHADOW_FLOOR},
         framework::{release, Engine, ShadowDrawn, ShadowRows, DRAW_FROM},
-        view::{Candidate, Constraints, HardExclusions, KeyedDigest, PoolFacts, RequestFacts},
+        view::{Candidate, Constraints, HardExclusions, PoolFacts, RequestFacts},
     },
     policies::consistent_hashing::LentRing,
 };
@@ -109,29 +109,18 @@ fn decide_as<const APART: bool, const FOUND: bool>(
             }
         }
         let (rows, pool_facts, scratch) = buffers.write_whole(pool, workers, live);
-        let refreshed_hard;
+        let mut refreshed_hard = HardExclusions::default();
         let refreshed_cx;
-        let cx = if let Some(hard) = cx.hard_excluded.filter(|h| {
-            h.list_digest
-                .and_then(|kd| kd.for_projection(cx.places))
-                .is_none()
-        }) {
-            let digest = match cx.places {
-                Some(p) => pool.hard_places_digest(p),
-                None => Some(pool.whole_digest()),
-            };
-            if let Some(d) = digest {
-                refreshed_hard = HardExclusions {
-                    list_digest: Some(KeyedDigest::of(cx.places, d)),
-                    ..*hard
-                };
-                refreshed_cx = Constraints {
-                    hard_excluded: Some(&refreshed_hard),
-                    ..*cx
-                };
-                &refreshed_cx
-            } else {
-                cx
+        let cx = if cx.has_hard_exclusions() {
+            let need_turn_key = engine
+                .hard_retry_needs_for(facts.model, facts.phase, || *facts, |req| req.held_tokens)
+                .turn_key;
+            match pool.enrich_hard(cx, need_turn_key, &mut refreshed_hard) {
+                Some(next) => {
+                    refreshed_cx = next;
+                    &refreshed_cx
+                }
+                None => cx,
             }
         } else {
             cx

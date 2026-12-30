@@ -1935,14 +1935,14 @@ pub struct Constraints<'a> {
 }
 
 #[inline]
-fn mix_name(name: u64) -> u64 {
-    let mut z = name.wrapping_add(0x9E37_79B9_7F4A_7C15);
+const fn mix_u64(mut z: u64) -> u64 {
+    z = z.wrapping_add(0x9E37_79B9_7F4A_7C15);
     z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
     z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
     z ^ (z >> 31)
 }
 
-/// Order-independent digest of worker rotation names (`id ^ (dp_rank << 48)`), composable in O(1)
+/// Order-independent digest of worker identities (`(WorkerId, dp_rank)`), composable in O(1)
 /// across disjoint worker sets.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct MaskDigest {
@@ -1958,12 +1958,29 @@ impl MaskDigest {
         sum: 0,
     };
 
+    /// Mixes full 64-bit `WorkerId` and 16-bit `dp_rank` independently so `(1, 0)` and
+    /// `((1 << 48) | 1, 1)` stay distinct.
     #[inline]
-    pub(crate) fn add_name(&mut self, name: u64) {
-        let mixed = mix_name(name);
+    pub(crate) fn member_key(id: WorkerId, dp_rank: u16) -> u64 {
+        mix_u64(mix_u64(id.0) ^ mix_u64(u64::from(dp_rank) ^ 0x517C_C1B7_2722_0A95))
+    }
+
+    #[inline]
+    pub(crate) fn row_key(row: &Candidate) -> u64 {
+        Self::member_key(row.id, row.dp_rank)
+    }
+
+    #[inline]
+    pub(crate) fn add_key(&mut self, key: u64) {
+        let mixed = mix_u64(key);
         self.count = self.count.wrapping_add(1);
         self.xor ^= mixed;
         self.sum = self.sum.wrapping_add(mixed);
+    }
+
+    #[inline]
+    pub(crate) fn add_row(&mut self, row: &Candidate) {
+        self.add_key(Self::row_key(row));
     }
 
     #[inline]
@@ -1982,11 +1999,17 @@ impl MaskDigest {
 
     #[cfg(feature = "in-process")]
     #[inline]
-    pub(crate) fn sub_name(&mut self, name: u64) {
-        let mixed = mix_name(name);
+    pub(crate) fn sub_key(&mut self, key: u64) {
+        let mixed = mix_u64(key);
         self.count = self.count.wrapping_sub(1);
         self.xor ^= mixed;
         self.sum = self.sum.wrapping_sub(mixed);
+    }
+
+    #[cfg(feature = "in-process")]
+    #[inline]
+    pub(crate) fn sub_row(&mut self, row: &Candidate) {
+        self.sub_key(Self::row_key(row));
     }
 
     #[cfg(feature = "in-process")]
@@ -2003,8 +2026,51 @@ impl MaskDigest {
         self.count == 0
     }
 
+    #[inline]
+    fn fold_ordered(acc: u64, member_key: u64) -> u64 {
+        mix_u64(acc.rotate_left(17) ^ member_key)
+    }
+
+    pub(crate) fn ordered_all(candidates: &[Candidate]) -> u64 {
+        #[cfg(test)]
+        use crate::policies::round_robin::SET_KEY_READS;
+
+        let mut acc = 0x6F72_6465_7261_6C6C;
+        for row in candidates {
+            #[cfg(test)]
+            SET_KEY_READS.with(|reads| reads.set(reads.get().saturating_add(1)));
+            acc = Self::fold_ordered(acc, Self::row_key(row));
+        }
+        Self::fold_ordered(acc, candidates.len() as u64)
+    }
+
+    pub(crate) fn ordered_places(candidates: &[Candidate], valid_places: &[u32]) -> u64 {
+        #[cfg(test)]
+        use crate::policies::round_robin::SET_KEY_READS;
+
+        let mut acc = 0x6F72_6465_7270_6C63;
+        let mut count = 0u64;
+        for &place in valid_places {
+            if let Some(row) = candidates.get(place as usize) {
+                #[cfg(test)]
+                SET_KEY_READS.with(|reads| reads.set(reads.get().saturating_add(1)));
+                acc = Self::fold_ordered(acc, Self::row_key(row));
+                count += 1;
+            }
+        }
+        Self::fold_ordered(acc, count)
+    }
+
+    #[cfg(feature = "in-process")]
+    pub(crate) fn snapshot_ordered_all(candidates: &[Candidate]) -> u64 {
+        let mut acc = 0x6F72_6465_7261_6C6C;
+        for row in candidates {
+            acc = Self::fold_ordered(acc, Self::row_key(row));
+        }
+        Self::fold_ordered(acc, candidates.len() as u64)
+    }
+
     pub(crate) fn from_all(candidates: &[Candidate]) -> Self {
-        use crate::policies::round_robin::RoundRobin;
         #[cfg(test)]
         use crate::policies::round_robin::SET_KEY_READS;
 
@@ -2012,13 +2078,12 @@ impl MaskDigest {
         for row in candidates {
             #[cfg(test)]
             SET_KEY_READS.with(|reads| reads.set(reads.get().saturating_add(1)));
-            digest.add_name(RoundRobin::name_of(row));
+            digest.add_row(row);
         }
         digest
     }
 
     pub(crate) fn from_places(candidates: &[Candidate], valid_places: &[u32]) -> Self {
-        use crate::policies::round_robin::RoundRobin;
         #[cfg(test)]
         use crate::policies::round_robin::SET_KEY_READS;
 
@@ -2027,7 +2092,7 @@ impl MaskDigest {
             if let Some(row) = candidates.get(place as usize) {
                 #[cfg(test)]
                 SET_KEY_READS.with(|reads| reads.set(reads.get().saturating_add(1)));
-                digest.add_name(RoundRobin::name_of(row));
+                digest.add_row(row);
             }
         }
         digest
@@ -2035,23 +2100,19 @@ impl MaskDigest {
 
     #[cfg(feature = "in-process")]
     pub(crate) fn snapshot_all(candidates: &[Candidate]) -> Self {
-        use crate::policies::round_robin::RoundRobin;
-
         let mut digest = Self::EMPTY;
         for row in candidates {
-            digest.add_name(RoundRobin::name_of(row));
+            digest.add_row(row);
         }
         digest
     }
 
     #[cfg(feature = "in-process")]
     pub(crate) fn snapshot_places(candidates: &[Candidate], places: &[u32]) -> Self {
-        use crate::policies::round_robin::RoundRobin;
-
         let mut digest = Self::EMPTY;
         for &place in places {
             if let Some(row) = candidates.get(place as usize) {
-                digest.add_name(RoundRobin::name_of(row));
+                digest.add_row(row);
             }
         }
         digest
@@ -2062,14 +2123,12 @@ impl MaskDigest {
         slice: &[u32],
         hard: HardExclusions<'_>,
     ) -> Self {
-        use crate::policies::round_robin::RoundRobin;
-
         let mut digest = Self::EMPTY;
         for &place in slice {
             if let Some(row) = candidates.get(place as usize) {
                 super::framework::count_hard_candidate_read();
                 if hard.admits(row.position, row.engine) {
-                    digest.add_name(RoundRobin::name_of(row));
+                    digest.add_row(row);
                 }
             }
         }
@@ -2082,15 +2141,13 @@ impl MaskDigest {
         slice: &[u32],
         hard: HardExclusions<'_>,
     ) -> Self {
-        use crate::policies::round_robin::RoundRobin;
-
         let mut digest = Self::EMPTY;
         for &place in slice {
             if let Some(row) = candidates
                 .get(place as usize)
                 .filter(|row| hard.admits(row.position, row.engine))
             {
-                digest.add_name(RoundRobin::name_of(row));
+                digest.add_row(row);
             }
         }
         digest
@@ -2102,8 +2159,6 @@ impl MaskDigest {
         slice: &[u32],
         hard: HardExclusions<'_>,
     ) -> Self {
-        use crate::policies::round_robin::RoundRobin;
-
         let mut digest = Self::EMPTY;
         for &place in slice {
             if valid_places.binary_search(&place).is_err() {
@@ -2112,7 +2167,7 @@ impl MaskDigest {
             if let Some(row) = candidates.get(place as usize) {
                 super::framework::count_hard_candidate_read();
                 if hard.admits(row.position, row.engine) {
-                    digest.add_name(RoundRobin::name_of(row));
+                    digest.add_row(row);
                 }
             }
         }
@@ -2126,8 +2181,6 @@ impl MaskDigest {
         slice: &[u32],
         hard: HardExclusions<'_>,
     ) -> Self {
-        use crate::policies::round_robin::RoundRobin;
-
         let mut digest = Self::EMPTY;
         for &place in slice {
             if valid_places.binary_search(&place).is_err() {
@@ -2137,7 +2190,7 @@ impl MaskDigest {
                 .get(place as usize)
                 .filter(|row| hard.admits(row.position, row.engine))
             {
-                digest.add_name(RoundRobin::name_of(row));
+                digest.add_row(row);
             }
         }
         digest
@@ -2149,8 +2202,6 @@ impl MaskDigest {
         engines: &Engines<'_>,
         hard: HardExclusions<'_>,
     ) -> Self {
-        use crate::policies::round_robin::RoundRobin;
-
         if hard.places.is_empty() && hard.engines.is_empty() {
             return Self::EMPTY;
         }
@@ -2172,14 +2223,14 @@ impl MaskDigest {
             if single_rank {
                 if in_domain(engine) {
                     if let Some(row) = candidates.get(engine as usize) {
-                        digest.add_name(RoundRobin::name_of(row));
+                        digest.add_row(row);
                     }
                 }
             } else {
                 for &row_pos in engines.rows(engine as usize) {
                     if in_domain(row_pos) {
                         if let Some(row) = candidates.get(row_pos as usize) {
-                            digest.add_name(RoundRobin::name_of(row));
+                            digest.add_row(row);
                         }
                     }
                 }
@@ -2202,14 +2253,14 @@ impl MaskDigest {
                 contains_sorted_u32(hard.engines, row.engine)
             };
             if !by_engine {
-                digest.add_name(RoundRobin::name_of(row));
+                digest.add_row(row);
             }
         }
         digest
     }
 }
 
-/// Slot-domain [`MaskDigest`] bound to either the whole pool or one borrowed `places` projection.
+/// Worker-identity [`MaskDigest`] bound to either the whole pool or one borrowed `places` projection.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct KeyedDigest {
     projected: bool,
@@ -2294,7 +2345,7 @@ impl ProjectedEngines {
                 continue;
             };
             let entry = counts.entry(engine).or_insert((MaskDigest::EMPTY, 0));
-            entry.0.add_name(name_at(place));
+            entry.0.add_key(name_at(place));
             entry.1 += 1;
         }
         let mut by_engine: FxHashMap<u32, (MaskDigest, u32, u32)> =
@@ -2500,6 +2551,11 @@ impl<'a> BoundEngines<'a> {
             projected: places.map(|p| (p.as_ptr().addr(), p.len())),
             index,
         }
+    }
+
+    #[inline]
+    pub(crate) fn matches(self, places: Option<&[u32]>) -> bool {
+        places.map(|p| (p.as_ptr().addr(), p.len())) == self.projected
     }
 
     #[inline]
@@ -2760,10 +2816,8 @@ pub struct PoolFacts<'a> {
     /// length equal to the candidates slice handed beside it, `map[&id] == i`
     /// iff `candidates[i].id == id`; `None` when duplicate ids exist.
     pub(crate) places: Option<&'a FxHashMap<WorkerId, u32>>,
-    /// Stable ordered membership identity (`RoundRobin::whole_key`) of the full candidate list.
+    /// Order-sensitive worker-member identity (`MaskDigest::ordered_all`) of the full candidate list.
     pub(crate) whole_key: Option<u64>,
-    /// Precomputed ordered identity (`RoundRobin::set_key`) for the active `Constraints::places`.
-    pub(crate) places_key: Option<u64>,
 }
 
 #[cfg(test)]

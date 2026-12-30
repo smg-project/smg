@@ -768,7 +768,7 @@ fn cuts_of(fixed: &[Candidate], place_engines: &[u32], masks: Vec<u64>) -> Box<[
             let digest = MaskDigest::snapshot_places(fixed, &places);
             let engines = (!place_engines.is_empty()).then(|| {
                 ProjectedEngines::build(&places, place_engines, |p| {
-                    RoundRobin::name_of(&fixed[p as usize])
+                    MaskDigest::row_key(&fixed[p as usize])
                 })
             });
             Cut {
@@ -867,7 +867,7 @@ impl StalledMask {
             if single_rank {
                 if self.stalled.binary_search(&engine).is_ok() && in_domain(engine) {
                     if let Some(row) = fixed.get(engine as usize) {
-                        digest.sub_name(RoundRobin::name_of(row));
+                        digest.sub_row(row);
                     }
                 }
             } else if let Some(&part) = self.by_engine.get(&engine) {
@@ -887,7 +887,7 @@ impl StalledMask {
                 };
                 if !by_engine && self.stalled.binary_search(&place).is_ok() && in_domain(place) {
                     if let Some(row) = fixed.get(place as usize) {
-                        digest.sub_name(RoundRobin::name_of(row));
+                        digest.sub_row(row);
                     }
                 }
             }
@@ -930,6 +930,7 @@ pub struct PoolRecords {
     lost: AtomicU64,
     no_draw_before: AtomicU64,
     whole_key: u64,
+    order_key: u64,
     whole_digest: MaskDigest,
     /// A worker's state is not swapped once it can take a request, so this handle stays its own.
     /// Empty where any worker of the list is not the worker crate's own type or keeps no state.
@@ -1038,7 +1039,7 @@ impl PoolRecords {
                 if let Some(slice) = engine_places.get(start..end) {
                     for &place in slice {
                         if let Some(row) = fixed.get(place as usize) {
-                            digest.add_name(RoundRobin::name_of(row));
+                            digest.add_row(row);
                         }
                     }
                 }
@@ -1085,7 +1086,7 @@ impl PoolRecords {
             |places| {
                 (!place_engines.is_empty()).then(|| {
                     ProjectedEngines::build(places, &place_engines, |p| {
-                        RoundRobin::name_of(&fixed[p as usize])
+                        MaskDigest::row_key(&fixed[p as usize])
                     })
                 })
             },
@@ -1093,6 +1094,7 @@ impl PoolRecords {
         Self {
             states: states.unwrap_or_default(),
             whole_key: RoundRobin::snapshot_whole_key(&fixed),
+            order_key: MaskDigest::snapshot_ordered_all(&fixed),
             whole_digest: MaskDigest::snapshot_all(&fixed),
             regular: fixed.iter().all(|row| row.role == Role::Single),
             fixed,
@@ -1407,7 +1409,7 @@ impl PoolRecords {
                     if single_rank {
                         if places.binary_search(&engine).is_ok() {
                             if let Some(row) = self.fixed.get(engine as usize) {
-                                digest.add_name(RoundRobin::name_of(row));
+                                digest.add_row(row);
                             }
                         }
                     } else if let Some(proj) = indexed {
@@ -1418,7 +1420,7 @@ impl PoolRecords {
                             EXCLUDED_RANK_READS.with(|r| r.set(r.get().saturating_add(1)));
                             if places.binary_search(&row_pos).is_ok() {
                                 if let Some(row) = self.fixed.get(row_pos as usize) {
-                                    digest.add_name(RoundRobin::name_of(row));
+                                    digest.add_row(row);
                                 }
                             }
                         }
@@ -1438,7 +1440,7 @@ impl PoolRecords {
                     if excluded_engines.is_empty() || !contains_sorted_u32(excluded_engines, engine)
                     {
                         if let Some(row) = self.fixed.get(place as usize) {
-                            digest.add_name(RoundRobin::name_of(row));
+                            digest.add_row(row);
                         }
                     }
                 }
@@ -1453,7 +1455,7 @@ impl PoolRecords {
                     prev_e = Some(engine);
                     if single_rank {
                         if let Some(row) = self.fixed.get(engine as usize) {
-                            digest.add_name(RoundRobin::name_of(row));
+                            digest.add_row(row);
                         }
                     } else if let Some(&part) = self.engine_digests.get(engine as usize) {
                         digest.add_digest(part);
@@ -1473,7 +1475,7 @@ impl PoolRecords {
                     if excluded_engines.is_empty() || !contains_sorted_u32(excluded_engines, engine)
                     {
                         if let Some(row) = self.fixed.get(place as usize) {
-                            digest.add_name(RoundRobin::name_of(row));
+                            digest.add_row(row);
                         }
                     }
                 }
@@ -1561,11 +1563,11 @@ impl PoolRecords {
             let Some(row) = self.fixed.get(place as usize) else {
                 continue;
             };
-            let name = RoundRobin::name_of(row);
-            total.add_name(name);
+            let key = MaskDigest::row_key(row);
+            total.add_key(key);
             if multi_rank {
                 if let Some(&engine) = self.place_engines.get(place as usize) {
-                    by_engine.entry(engine).or_default().add_name(name);
+                    by_engine.entry(engine).or_default().add_key(key);
                 }
             }
         }
@@ -1862,8 +1864,7 @@ impl PoolRecords {
             engines: Engines::new(self.number, &self.engine_rows, &self.engine_ends),
             word: live.word,
             places: self.places.by_id(),
-            whole_key: Some(self.whole_key),
-            places_key: None,
+            whole_key: Some(self.order_key),
         }
     }
 
@@ -1872,19 +1873,25 @@ impl PoolRecords {
     pub(crate) fn enrich_hard<'b, 'a: 'b>(
         &'a self,
         cx: &Constraints<'a>,
+        need_turn_key: bool,
         slot: &'b mut HardExclusions<'a>,
     ) -> Option<Constraints<'b>> {
         let hard = cx.hard_excluded?;
-        let need_list = hard
-            .list_digest
-            .and_then(|kd| kd.for_projection(cx.places))
-            .is_none();
-        let need_slots =
-            hard.engine_slots.is_none() && !hard.engines.is_empty() && self.has_ranks();
-        let need_excluded = hard
-            .excluded_digest
-            .and_then(|kd| kd.for_projection(cx.places))
-            .is_none()
+        let need_list = need_turn_key
+            && hard
+                .list_digest
+                .and_then(|kd| kd.for_projection(cx.places))
+                .is_none();
+        let need_slots = !hard
+            .engine_slots
+            .is_some_and(|slots| slots.matches(cx.places))
+            && !hard.engines.is_empty()
+            && self.has_ranks();
+        let need_excluded = need_turn_key
+            && hard
+                .excluded_digest
+                .and_then(|kd| kd.for_projection(cx.places))
+                .is_none()
             && (!hard.places.is_empty() || !hard.engines.is_empty());
         if !need_list && !need_slots && !need_excluded {
             return None;

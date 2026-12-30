@@ -4013,6 +4013,32 @@ fn run_whole_hard(
     if by_rank {
         return run_ranked(engine, index, facts, pool, set, cx, buf);
     }
+    if let (Some(hard), Some(turns)) = (cx.hard_excluded, engine.hard_retry_turns(at)) {
+        let candidates = set.candidates;
+        let has_rows = cx.places.map_or(!candidates.is_empty(), |p| {
+            !valid_places(candidates.len(), p).is_empty()
+        });
+        if has_rows {
+            let eff_tests = set.fold;
+            let profile_has_healthy =
+                eff_tests.map_or_else(|| engine.unfolded_has_healthy(index), RowTests::has_healthy);
+            let has_healthy = set.healthy || profile_has_healthy;
+            let key = hard_retry_turn_key(
+                buf.turnless,
+                &engine.profiles[at],
+                facts,
+                pool,
+                candidates,
+                cx,
+                has_healthy,
+                eff_tests,
+                hard,
+            );
+            return run_whole_hard_turns(
+                engine, turns, index, facts, pool, set, cx, buf, key, None,
+            );
+        }
+    }
     run_single(profile(), index, facts, pool, set, cx, buf)
 }
 
@@ -4647,6 +4673,19 @@ fn hard_retry_turn_key(
     }
     key.write_u8(facts.phase as u8);
     let projected = cx.places.map(|p| valid_places(candidates.len(), p));
+    // Pin candidate order in O(1) via the snapshot's order key so permuted lists with the same
+    // worker set cannot collide on slot-indexed retry cursors.
+    if let Some(order_key) = pool.whole_key {
+        key.write_u8(1);
+        key.write_u64(order_key);
+    } else {
+        key.write_u8(0);
+        let ordered = match projected {
+            Some(places) => MaskDigest::ordered_places(candidates, places),
+            None => MaskDigest::ordered_all(candidates),
+        };
+        key.write_u64(ordered);
+    }
     let list_digest = hard
         .list_digest
         .and_then(|kd| kd.for_projection(projected))

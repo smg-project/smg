@@ -150,7 +150,7 @@ mod cache {
                         if split & (1 << m) != 0 && wires.bits() & m != 0 {
                             built[usize::from(m)].push(place);
                             if let (Some(ds), Some(name)) = (digests.as_mut(), name) {
-                                ds[usize::from(m)].add_name(name);
+                                ds[usize::from(m)].add_key(name);
                             }
                         }
                     }
@@ -267,7 +267,7 @@ mod cache {
             self.all.push(place);
             if let Some(name) = name {
                 let acc = self.all_digest.get_or_insert(MaskDigest::EMPTY);
-                acc.add_name(name);
+                acc.add_key(name);
             }
             self.or = self.or.union(wires);
             self.miss |= wire_miss(wires);
@@ -587,7 +587,7 @@ impl ListReach {
 
 #[cfg(feature = "controller")]
 impl ListReach {
-    /// Publishes reachability together with per-worker rotation names (`id ^ (dp_rank << 48)`)
+    /// Publishes reachability together with per-worker identity keys (`MaskDigest::member_key`)
     /// and optional multi-rank engine indices so projected keys and per-engine slot indexes are
     /// available without scanning candidates.
     pub(crate) fn with_meta(

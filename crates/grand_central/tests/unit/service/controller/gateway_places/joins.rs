@@ -100,8 +100,9 @@ fn stalled_digest_caches_multi_rank_index_skips_exact_only_and_expires() {
     assert_eq!(none, None);
     assert_eq!(table.index_builds, 0);
 
-    // Exact-rank-only tracking accumulates inline total without building `StalledIndex`.
-    let (Taken::Held(held), Some(StalledDigest::Inline(total_only))) = buffers.taken_under_digest(
+    // Exact-rank-only tracking uses the cached join total digest without building per-engine maps
+    // or position trees, and reuses the index on warm retries and expiry.
+    let (Taken::Held(held), Some(StalledDigest::Cached(total_key))) = buffers.taken_under_digest(
         &mut table,
         &list.reach,
         plain(ASKER),
@@ -110,11 +111,78 @@ fn stalled_digest_caches_multi_rank_index_skips_exact_only_and_expires() {
         base,
         Some(StalledTrack::TotalOnly { fixed: &fixed }),
     ) else {
-        panic!("expected inline total");
+        panic!("expected cached join ref for TotalOnly");
     };
-    let expected = MaskDigest::from_admitted(&fixed, held.stalled, HardExclusions::default());
+    let total_only = table
+        .stalled_digest_excluding(
+            total_key,
+            &fixed,
+            &place_engines,
+            held.stalled,
+            &[0],
+            &[],
+            base,
+        )
+        .expect("total digest");
+    let expected_all = MaskDigest::from_admitted(&fixed, held.stalled, HardExclusions::default());
+    let expected = MaskDigest::from_admitted(
+        &fixed,
+        held.stalled,
+        HardExclusions {
+            places: &[0],
+            ..HardExclusions::default()
+        },
+    );
     assert_eq!(total_only, expected);
-    assert_eq!(table.index_builds, 0);
+    assert_eq!(table.index_builds, 1);
+    assert!(
+        !table.has_by_engine_index(total_key),
+        "TotalOnly retry must not build per-engine digest map"
+    );
+    assert!(
+        !table.has_places_index(total_key),
+        "TotalOnly retry must not build per-engine position trees"
+    );
+
+    // Warm exact-rank-only retry after expiry reuses the same cached index.
+    let (Taken::Held(held_after), Some(StalledDigest::Cached(total_key_after))) = buffers
+        .taken_under_digest(
+            &mut table,
+            &list.reach,
+            plain(ASKER),
+            world.gateway_vetoes(ASKER),
+            list.listed(),
+            short + Duration::from_secs(1),
+            Some(StalledTrack::TotalOnly { fixed: &fixed }),
+        )
+    else {
+        panic!("expected cached join ref after expiry");
+    };
+    let total_after = table
+        .stalled_digest_excluding(
+            total_key_after,
+            &fixed,
+            &place_engines,
+            held_after.stalled,
+            &[1],
+            &[],
+            short + Duration::from_secs(1),
+        )
+        .expect("expired total digest");
+    let expected_after = MaskDigest::from_admitted(
+        &fixed,
+        held_after.stalled,
+        HardExclusions {
+            places: &[1],
+            ..HardExclusions::default()
+        },
+    );
+    assert_eq!(total_after, expected_after);
+    assert_eq!(table.index_builds, 1);
+    assert!(!table.has_by_engine_index(total_key_after));
+    assert!(!table.has_places_index(total_key_after));
+    // Rewind clock cleanly before exercising multi-rank ByEngine queries from `base`.
+    let mut table = Joins::default();
 
     let check_cached =
         |table: &mut Joins, now: Instant, excl_places: &[u32], excl_engines: &[u32]| {
@@ -194,7 +262,7 @@ fn stalled_digest_caches_multi_rank_index_skips_exact_only_and_expires() {
     ) else {
         panic!("expected inline uncached digest");
     };
-    assert_eq!(uncached, expected);
+    assert_eq!(uncached, expected_all);
     assert!(uncached_by_engine.contains_key(&0));
 
     // Ascending expiry of one DP engine's stalled slots keeps digest-only paths free of position

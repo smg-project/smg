@@ -1047,19 +1047,32 @@ fn reached_standing_matches_reached_for_single_and_dp_pools() {
             let mk_records = PoolRecords::with_fixed_facts(&workers, &spec, &clock, |_| {
                 fact_iter.next().expect("fact")
             });
+            let all_met_demands = Demands {
+                input_window: 64,
+                ..Demands::default()
+            };
+            // All-qualifying multi-kind demands short-circuit cleanly with no allocation or cut.
+            let (all_unmet, all_cut) = mk_records.held_to_cached(all_met_demands);
+            assert!(all_unmet.is_none());
+            assert!(all_cut.is_none());
+
             let multi_demands = Demands {
                 input_window: 512,
                 ..Demands::default()
             };
             PROJECTED_ENGINES_BUILDS.with(|n| n.set(0));
-            let (unmet_plain, cut_plain) = mk_records.held_to(multi_demands);
+            let (unmet_plain, cut_plain) = mk_records.held_to_cached(multi_demands);
             assert!(unmet_plain.is_some());
-            assert!(cut_plain.is_some());
+            let (plain_places, _, _) = cut_plain.expect("cached cut for plain named");
             assert_eq!(
                 PROJECTED_ENGINES_BUILDS.with(Cell::get),
                 0,
                 "plain multi-kind demand cut must not build ProjectedEngines (dp_size={dp_size})"
             );
+            // Second call reuses the exact same cached Arc slice without reallocating.
+            let (_, cut_plain_again) = mk_records.held_to_cached(multi_demands);
+            let (plain_places_again, _, _) = cut_plain_again.expect("reused cached cut");
+            assert_eq!(plain_places.as_ptr(), plain_places_again.as_ptr());
 
             PROJECTED_ENGINES_BUILDS.with(|n| n.set(0));
             EXCLUDED_RANK_READS.with(|r| r.set(0));

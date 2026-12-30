@@ -47,7 +47,7 @@ use crate::{
         },
         EncodeLists, LentList, PairLists,
     },
-    policies::{consistent_hashing::LentRing, round_robin::RoundRobin},
+    policies::consistent_hashing::LentRing,
     stages::lifecycle::Lifecycle,
     store::{
         memory::HeldPair,
@@ -945,7 +945,7 @@ fn resolve_native_exclusions<'a>(
                     if single_rank {
                         if stalled.binary_search(&engine).is_ok() {
                             if let Some(row) = fixed.get(engine as usize) {
-                                digest.sub_name(RoundRobin::name_of(row));
+                                digest.sub_row(row);
                             }
                         }
                     } else if let Some(&contrib) = stalled_by_engine.get(&engine) {
@@ -965,7 +965,7 @@ fn resolve_native_exclusions<'a>(
                         };
                         if !by_engine && stalled.binary_search(&place).is_ok() {
                             if let Some(row) = fixed.get(place as usize) {
-                                digest.sub_name(RoundRobin::name_of(row));
+                                digest.sub_row(row);
                             }
                         }
                     }
@@ -1102,18 +1102,13 @@ fn decide_named(
     let demands = frame.demands().held_by(phase.role());
     let mut cut_engines = None;
     let cached_meeting = if !demands.is_none() && held.places.is_none() {
-        if hard_excluded.is_some() {
-            let (unmet, cut) = records.held_to_cached(demands);
-            unmet.map(|_| {
-                cut.map(|(places, _, engines)| {
-                    cut_engines = engines;
-                    places
-                })
+        let (unmet, cut) = records.held_to_cached(demands);
+        unmet.map(|_| {
+            cut.map(|(places, _, engines)| {
+                cut_engines = engines;
+                places
             })
-        } else {
-            let (unmet, cut) = records.held_to(demands);
-            unmet.map(|_| cut)
-        }
+        })
     } else {
         None
     };

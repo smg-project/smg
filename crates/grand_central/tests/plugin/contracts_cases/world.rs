@@ -88,7 +88,6 @@ fn wit_mirrors() -> Vec<WitMirror> {
                 "word",
                 "places",
                 "whole_key",
-                "places_key",
             ],
             before: &[],
             beside: &[],

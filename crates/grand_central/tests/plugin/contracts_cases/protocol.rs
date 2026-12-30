@@ -190,7 +190,6 @@ fn proto_mirrors() -> Vec<ProtoMirror> {
                 "word",
                 "places",
                 "whole_key",
-                "places_key",
             ],
             wire_only: &[],
             wire: &[

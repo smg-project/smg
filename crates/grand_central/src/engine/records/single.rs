@@ -6,7 +6,7 @@ use super::{keep_left, vetoes, with_buffers, Buffers, Live, PoolRecords, Singly}
 use crate::engine::{
     decision::{Decision, Target},
     framework::{AloneProfile, Drawn, Engine, RetryDraw, Scratch, DRAW_FROM},
-    view::{Candidate, Constraints, HardExclusions, KeyedDigest, PoolFacts, RequestFacts},
+    view::{Candidate, Constraints, HardExclusions, PoolFacts, RequestFacts},
 };
 
 /// Ask it only of a list of two rows or more with no engine's ranks, every worker of which
@@ -306,29 +306,18 @@ impl PoolRecords {
             }
             _ => buffers.write_whole(self, workers, live),
         };
-        let refreshed_hard;
+        let mut refreshed_hard = HardExclusions::default();
         let refreshed_cx;
-        let cx = if let Some(hard) = cx.hard_excluded.filter(|h| {
-            h.list_digest
-                .and_then(|kd| kd.for_projection(cx.places))
-                .is_none()
-        }) {
-            let digest = match cx.places {
-                Some(p) => self.hard_places_digest(p),
-                None => Some(self.whole_digest()),
-            };
-            if let Some(d) = digest {
-                refreshed_hard = HardExclusions {
-                    list_digest: Some(KeyedDigest::of(cx.places, d)),
-                    ..*hard
-                };
-                refreshed_cx = Constraints {
-                    hard_excluded: Some(&refreshed_hard),
-                    ..*cx
-                };
-                &refreshed_cx
-            } else {
-                cx
+        let cx = if cx.has_hard_exclusions() {
+            let need_turn_key = engine
+                .hard_retry_needs_for(facts.model, facts.phase, || *facts, |req| req.held_tokens)
+                .turn_key;
+            match self.enrich_hard(cx, need_turn_key, &mut refreshed_hard) {
+                Some(next) => {
+                    refreshed_cx = next;
+                    &refreshed_cx
+                }
+                None => cx,
             }
         } else {
             cx
@@ -518,7 +507,10 @@ fn decide_as<const ASKED: bool, const RETRY: bool, const AGAIN: bool>(
         let mut enriched_hard = HardExclusions::default();
         let enriched_cx;
         let cx = if cx.has_hard_exclusions() {
-            match pool.enrich_hard(cx, &mut enriched_hard) {
+            let need_turn_key = engine
+                .hard_retry_needs_for(facts.model, facts.phase, || *facts, |req| req.held_tokens)
+                .turn_key;
+            match pool.enrich_hard(cx, need_turn_key, &mut enriched_hard) {
                 Some(next) => {
                     enriched_cx = next;
                     &enriched_cx
@@ -630,7 +622,15 @@ fn by_canary_as<const VETOED: bool>(
             let mut enriched_hard = HardExclusions::default();
             let enriched_cx;
             let cx = if cx.has_hard_exclusions() {
-                match pool.enrich_hard(cx, &mut enriched_hard) {
+                let need_turn_key = engine
+                    .hard_retry_needs_for(
+                        facts.model,
+                        facts.phase,
+                        || *facts,
+                        |req| req.held_tokens,
+                    )
+                    .turn_key;
+                match pool.enrich_hard(cx, need_turn_key, &mut enriched_hard) {
                     Some(next) => {
                         enriched_cx = next;
                         &enriched_cx
@@ -744,29 +744,18 @@ fn by_canary_hard<const VETOED: bool>(
         }
         _ => buffers.write_whole(pool, workers, live),
     };
-    let refreshed_hard;
+    let mut refreshed_hard = HardExclusions::default();
     let refreshed_cx;
-    let cx = if let Some(hard) = cx.hard_excluded.filter(|h| {
-        h.list_digest
-            .and_then(|kd| kd.for_projection(cx.places))
-            .is_none()
-    }) {
-        let digest = match cx.places {
-            Some(p) => pool.hard_places_digest(p),
-            None => Some(pool.whole_digest()),
-        };
-        if let Some(d) = digest {
-            refreshed_hard = HardExclusions {
-                list_digest: Some(KeyedDigest::of(cx.places, d)),
-                ..*hard
-            };
-            refreshed_cx = Constraints {
-                hard_excluded: Some(&refreshed_hard),
-                ..*cx
-            };
-            &refreshed_cx
-        } else {
-            cx
+    let cx = if cx.has_hard_exclusions() {
+        let need_turn_key = engine
+            .hard_retry_needs_for(facts.model, facts.phase, || *facts, |req| req.held_tokens)
+            .turn_key;
+        match pool.enrich_hard(cx, need_turn_key, &mut refreshed_hard) {
+            Some(next) => {
+                refreshed_cx = next;
+                &refreshed_cx
+            }
+            None => cx,
         }
     } else {
         cx

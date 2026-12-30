@@ -1194,4 +1194,205 @@ fn decide_under_stalled_mask_stays_o1_as_vetoed_fleet_grows() {
             .position;
         assert!(picked == 63 || picked == 64);
     }
+
+    // Interleaved permutations [X, A, B] and [X, B, A] with X tried must not collide on a shared
+    // slot-indexed retry cursor or starve either survivor (both with and without PoolFacts::whole_key).
+    {
+        use crate::{
+            engine::{
+                framework::Scratch,
+                view::{
+                    Candidate, Constraints, HardExclusions, MaskDigest, PoolFacts, RequestFacts,
+                },
+                Role,
+            },
+            policies::round_robin::SET_KEY_READS,
+        };
+
+        let engine = preset("round_robin");
+        let list_ab = pool(3);
+        let list_ba: Arc<[Arc<dyn Worker>]> = Arc::from([
+            Arc::clone(&list_ab[0]),
+            Arc::clone(&list_ab[2]),
+            Arc::clone(&list_ab[1]),
+        ]);
+        let mut fact = FixedFacts::default();
+        fact.demands.support.native_realtime = true;
+        let members_ab = PublishedList::stating(Arc::clone(&list_ab), vec![fact; 3].into());
+        let members_ba = PublishedList::stating(Arc::clone(&list_ba), vec![fact; 3].into());
+        let tried = [worker_id(list_ab[0].as_ref())];
+        let id_a = worker_id(list_ab[1].as_ref());
+        let id_b = worker_id(list_ab[2].as_ref());
+        let pick_from = |members: &PublishedList| {
+            let mut req = request();
+            req.facts.attempt = 1;
+            req.facts.tried = &tried;
+            req.constraints.demands = Demands {
+                native_realtime: true,
+                ..Demands::default()
+            };
+            let asks = Asks::of(req, Some(members));
+            engine
+                .decide_under(GatewayId::LOCAL, &asks, Instant::now())
+                .expect("decides")
+                .whole()
+                .expect("whole")
+                .0
+                .decision
+                .pick()
+                .expect("pick")
+                .targets
+                .first()
+                .expect("target")
+                .id
+        };
+        SET_KEY_READS.with(|r| r.set(0));
+        let mut picks_ab = Vec::new();
+        let mut picks_ba = Vec::new();
+        for _ in 0..4 {
+            picks_ab.push(pick_from(&members_ab));
+            picks_ba.push(pick_from(&members_ba));
+        }
+        assert_eq!(SET_KEY_READS.with(Cell::get), 0);
+        assert!(
+            picks_ab.contains(&id_a) && picks_ab.contains(&id_b),
+            "interleaved [X,A,B] retries must visit both A and B: {picks_ab:?}"
+        );
+        assert!(
+            picks_ba.contains(&id_a) && picks_ba.contains(&id_b),
+            "interleaved [X,B,A] retries must visit both A and B: {picks_ba:?}"
+        );
+
+        // Direct Engine::decide_hard with PoolFacts::whole_key == None also distinguishes order.
+        let raw_engine = engine.loaded().document.spec.engine();
+        let row = |pos: u32, id: WorkerId, dp_rank: u16| Candidate {
+            dp_rank,
+            ..Candidate::ready(pos, id, Role::Single)
+        };
+        let rows_ab = [
+            row(0, WorkerId(10), 0),
+            row(1, WorkerId(11), 0),
+            row(2, WorkerId(12), 0),
+        ];
+        let rows_ba = [
+            row(0, WorkerId(10), 0),
+            row(1, WorkerId(12), 0),
+            row(2, WorkerId(11), 0),
+        ];
+        let mut scratch = Scratch::default();
+        let hard = HardExclusions {
+            places: &[0],
+            ..HardExclusions::default()
+        };
+        let cx = Constraints {
+            hard_excluded: Some(&hard),
+            ..Constraints::default()
+        };
+        let facts = RequestFacts {
+            model: MODEL,
+            attempt: 1,
+            ..RequestFacts::default()
+        };
+        let pool_facts = PoolFacts {
+            pool_size: 3,
+            ..PoolFacts::default()
+        };
+        let mut raw_ab = Vec::new();
+        let mut raw_ba = Vec::new();
+        for _ in 0..4 {
+            raw_ab.push(
+                raw_engine
+                    .decide_hard(&facts, &pool_facts, &rows_ab, &cx, &mut scratch)
+                    .pick()
+                    .expect("ab")
+                    .targets
+                    .first()
+                    .expect("target")
+                    .id,
+            );
+            raw_ba.push(
+                raw_engine
+                    .decide_hard(&facts, &pool_facts, &rows_ba, &cx, &mut scratch)
+                    .pick()
+                    .expect("ba")
+                    .targets
+                    .first()
+                    .expect("target")
+                    .id,
+            );
+        }
+        assert!(
+            raw_ab.contains(&WorkerId(11)) && raw_ab.contains(&WorkerId(12)),
+            "direct [X,A,B] must not starve either survivor: {raw_ab:?}"
+        );
+        assert!(
+            raw_ba.contains(&WorkerId(11)) && raw_ba.contains(&WorkerId(12)),
+            "direct [X,B,A] must not starve either survivor: {raw_ba:?}"
+        );
+
+        // Distinct `(WorkerId, dp_rank)` pairs whose XOR-shifted rank collides (`(1, 0)` vs
+        // `((1 << 48) | 1, 1)`) must produce distinct veto digests and non-colliding retry cursors.
+        let id_lo = WorkerId(1);
+        let id_hi = WorkerId((1u64 << 48) | 1);
+        let rows_rank = [
+            row(0, WorkerId(99), 0),
+            row(1, id_lo, 0),
+            row(2, id_hi, 1),
+            row(3, WorkerId(100), 0),
+        ];
+        let mut d_lo = MaskDigest::EMPTY;
+        d_lo.add_row(&rows_rank[1]);
+        let mut d_hi = MaskDigest::EMPTY;
+        d_hi.add_row(&rows_rank[2]);
+        assert_ne!(
+            d_lo, d_hi,
+            "(1, 0) and ((1 << 48) | 1, 1) must produce distinct MaskDigest entries"
+        );
+        let mut picks_veto_lo = Vec::new();
+        let mut picks_veto_hi = Vec::new();
+        let pool_rank = PoolFacts {
+            pool_size: 4,
+            ..PoolFacts::default()
+        };
+        for _ in 0..4 {
+            let cx_lo = Constraints {
+                stalled: &[1],
+                hard_excluded: Some(&hard),
+                ..Constraints::default()
+            };
+            let cx_hi = Constraints {
+                stalled: &[2],
+                hard_excluded: Some(&hard),
+                ..Constraints::default()
+            };
+            picks_veto_lo.push(
+                raw_engine
+                    .decide_hard(&facts, &pool_rank, &rows_rank, &cx_lo, &mut scratch)
+                    .pick()
+                    .expect("lo")
+                    .targets
+                    .first()
+                    .expect("target")
+                    .id,
+            );
+            picks_veto_hi.push(
+                raw_engine
+                    .decide_hard(&facts, &pool_rank, &rows_rank, &cx_hi, &mut scratch)
+                    .pick()
+                    .expect("hi")
+                    .targets
+                    .first()
+                    .expect("target")
+                    .id,
+            );
+        }
+        assert!(
+            picks_veto_lo.contains(&id_hi) && picks_veto_lo.contains(&WorkerId(100)),
+            "vetoing (1, 0) must rotate across both survivors: {picks_veto_lo:?}"
+        );
+        assert!(
+            picks_veto_hi.contains(&id_lo) && picks_veto_hi.contains(&WorkerId(100)),
+            "vetoing ((1 << 48) | 1, 1) must rotate across both survivors: {picks_veto_hi:?}"
+        );
+    }
 }
