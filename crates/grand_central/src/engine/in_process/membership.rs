@@ -574,10 +574,12 @@ impl InProcess {
                         let members = self.members_of(lent);
                         if self.document.load().spec.has_pd_overflow() {
                             if let Some(records) = members.records.get() {
-                                if let Some(index) = records.overflow_index(lent.workers) {
+                                if let Some(index) = records.overflow_index() {
                                     self.register_overflow_pool(index);
                                     if let Some(newest) = self.loads.kept() {
                                         index.sync_loads(&newest);
+                                    } else {
+                                        index.drain_deferred_refreshes();
                                     }
                                 }
                             }

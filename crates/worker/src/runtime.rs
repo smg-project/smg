@@ -146,7 +146,9 @@ pub(crate) struct LivenessGuard<'a> {
 }
 
 use crate::{
-    identity::basic::{BasicWorker, Worker, WorkerLivenessGuard, WorkerRoutingKeyLoad},
+    identity::basic::{
+        BasicWorker, ConnectionMode, Worker, WorkerLivenessGuard, WorkerRoutingKeyLoad,
+    },
     kv_events::{
         port::ResyncReason,
         stats::{KvBatchDisposition, KvEventStats, KvEventTotals, KvGapOutcome},
@@ -571,17 +573,29 @@ pub struct PoolRoutingSummary {
     seq: AtomicU64,
     pending_init: AtomicUsize,
     decode_members: DecodeMembers,
+    overflow_roster: Option<Arc<PoolOverflowRoster>>,
 }
 
 impl PoolRoutingSummary {
-    fn new_empty(len: usize, decode_members: DecodeMembers) -> Arc<Self> {
+    fn new_empty(
+        len: usize,
+        decode_members: DecodeMembers,
+        overflow_roster: Option<Arc<PoolOverflowRoster>>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             len,
             counts: std::array::from_fn(|_| AtomicUsize::new(0)),
             seq: AtomicU64::new(if len == 0 { 0 } else { EPOCH_STEP + 1 }),
             pending_init: AtomicUsize::new(usize::from(len != 0)),
             decode_members,
+            overflow_roster,
         })
+    }
+
+    /// Pre-built overflow roster constructed during gRPC PD pool publication, if applicable.
+    #[inline]
+    pub fn overflow_roster(&self) -> Option<&Arc<PoolOverflowRoster>> {
+        self.overflow_roster.as_ref()
     }
 
     /// Precomputed membership signature over the worker handle incarnations in this published pool,
@@ -610,7 +624,7 @@ impl PoolRoutingSummary {
     /// A runtime whose summaries lock is held attaches when the holder unlocks; until then
     /// [`Self::try_snapshot`] returns `None`.
     pub fn from_runtimes(runtimes: &[Arc<WorkerRuntime>]) -> Arc<Self> {
-        let summary = Self::new_empty(runtimes.len(), DecodeMembers::default());
+        let summary = Self::new_empty(runtimes.len(), DecodeMembers::default(), None);
         let mut initial = [0usize; SUMMARY_BUCKETS];
         for rt in runtimes {
             if let Some(state) = rt.attach_routing_summary(&summary) {
@@ -633,7 +647,18 @@ impl PoolRoutingSummary {
         if workers.is_empty() || !workers.iter().all(|w| basic_of(w).is_some()) {
             return None;
         }
-        let summary = Self::new_empty(workers.len(), DecodeMembers::from_workers(workers));
+        let is_grpc_pd = workers.iter().all(|w| {
+            *w.connection_mode() == ConnectionMode::Grpc
+                && matches!(*w.worker_type(), WorkerType::Prefill | WorkerType::Decode)
+        });
+        let overflow_roster = is_grpc_pd
+            .then(|| PoolOverflowRoster::from_workers(workers))
+            .flatten();
+        let summary = Self::new_empty(
+            workers.len(),
+            DecodeMembers::from_workers(workers),
+            overflow_roster,
+        );
         let mut initial = [0usize; SUMMARY_BUCKETS];
         for worker in workers {
             let runtime = basic_of(worker)?.runtime.load();
@@ -2360,7 +2385,7 @@ impl WorkerRuntime {
                 PendingObserver::Overflow(weak, index) => {
                     if let Some(roster) = weak.upgrade() {
                         self.attach_overflow_locked(summaries, &roster, *index);
-                        roster.finish_attach();
+                        roster.finish_attach(*index as usize);
                     }
                 }
             }

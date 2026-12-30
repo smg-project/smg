@@ -1005,6 +1005,10 @@ impl Since {
     fn remark(&self, was: u64, next: u64) -> Result<u64, u64> {
         let over = &self.load.over;
         if was == next {
+            #[cfg(test)]
+            if self.pool == 0 {
+                super::record_prefill_unchanged_remark_for_test();
+            }
             return over.compare_exchange(was, next, SeqCst, SeqCst);
         }
         let _verdict_move = self.load_limits.begin_prefill_verdict_move(self.pool);

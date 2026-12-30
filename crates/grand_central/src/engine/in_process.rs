@@ -758,26 +758,35 @@ impl InProcess {
     #[cold]
     #[inline(never)]
     pub(super) fn sync_overflow_pools(&self, newest: &Arc<LoadSnapshot>) {
-        let live: Vec<Arc<PoolOverflowIndex>> = {
-            let mut pools = self.overflow_pools.lock();
-            let mut out = Vec::with_capacity(pools.len());
-            let mut i = 0;
-            while i < pools.len() {
-                if let Some(index) = pools[i].upgrade() {
-                    out.push(index);
-                    i += 1;
-                } else {
-                    pools.swap_remove(i);
-                }
-            }
-            if pools.is_empty() {
-                self.has_overflow_pools.store(false, Ordering::Release);
-            }
-            out
-        };
-        for index in live {
+        for index in self.live_overflow_pools() {
             let _synced = self.held(|| index.sync_loads(newest));
         }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn drain_overflow_refreshes(&self) {
+        for index in self.live_overflow_pools() {
+            let _drained = self.held(|| index.drain_deferred_refreshes());
+        }
+    }
+
+    fn live_overflow_pools(&self) -> Vec<Arc<PoolOverflowIndex>> {
+        let mut pools = self.overflow_pools.lock();
+        let mut out = Vec::with_capacity(pools.len());
+        let mut i = 0;
+        while i < pools.len() {
+            if let Some(index) = pools[i].upgrade() {
+                out.push(index);
+                i += 1;
+            } else {
+                pools.swap_remove(i);
+            }
+        }
+        if pools.is_empty() {
+            self.has_overflow_pools.store(false, Ordering::Release);
+        }
+        out
     }
 
     /// Keeps `document`'s booking table while it lives or still holds a booking; drops empty
@@ -2927,6 +2936,9 @@ impl DecisionEngine for InProcess {
         self.affinity.sweep();
         let _deferred = self.admitted_swept(now);
         self.tickets.sweep(&*self.in_force(), now);
+        if self.has_overflow_pools.load(Ordering::Acquire) {
+            self.drain_overflow_refreshes();
+        }
         self.listings.swept();
         #[cfg(feature = "follower")]
         self.asked_swept(now);

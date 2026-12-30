@@ -1085,28 +1085,18 @@ impl PoolRecords {
     }
 
     /// Lazily attach the policy's overflow index to a pre-built publication-time
-    /// [`PoolOverflowRoster`], falling back to building one once when an ordinary [`PublishedList`]
-    /// was constructed without a pre-attached roster. Does no work when overflow is disabled or
-    /// never requested on this pool.
+    /// [`PoolOverflowRoster`]. Does no work when no roster was attached or when local overflow is
+    /// disabled or never requested on this pool.
     #[cfg(feature = "in-process")]
     #[inline]
-    pub(crate) fn overflow_index(
-        &self,
-        workers: &[Arc<dyn Worker>],
-    ) -> Option<&Arc<PoolOverflowIndex>> {
+    pub(crate) fn overflow_index(&self) -> Option<&Arc<PoolOverflowIndex>> {
         let rule = self.overflow_rule?;
+        let roster = self.overflow_roster.as_ref()?;
         self.overflow
             .get_or_init(|| {
                 let cut_places: Vec<&[u32]> =
                     self.carrying.iter().map(|c| c.places.as_ref()).collect();
-                match self.overflow_roster.as_ref() {
-                    Some(roster) => {
-                        PoolOverflowIndex::from_roster(roster, rule, &cut_places).map(Arc::new)
-                    }
-                    None => PoolOverflowRoster::from_workers(workers).and_then(|roster| {
-                        PoolOverflowIndex::from_roster(&roster, rule, &cut_places).map(Arc::new)
-                    }),
-                }
+                PoolOverflowIndex::from_roster(roster, rule, &cut_places).map(Arc::new)
             })
             .as_ref()
     }
@@ -1117,7 +1107,7 @@ impl PoolRecords {
         workers: &[Arc<dyn Worker>],
         loads: Option<&Arc<LoadSnapshot>>,
     ) -> Option<Arc<PoolOverflowSnapshot>> {
-        self.overflow_index(workers)?.snapshot_for(workers, loads)
+        self.overflow_index()?.snapshot_for(workers, loads)
     }
 
     #[cfg(feature = "in-process")]

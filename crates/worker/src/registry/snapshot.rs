@@ -717,7 +717,10 @@ impl Generation for RoutingSnapshot {
                 pool_summaries[i] = PoolRoutingSummary::from_workers(&pools[i]);
                 pool_member_indexes[i] = Some(PoolMemberIndex::from_workers(&pools[i]));
                 if wants_roster {
-                    pool_overflow_rosters[i] = PoolOverflowRoster::from_workers(&pools[i]);
+                    pool_overflow_rosters[i] = pool_summaries[i]
+                        .as_ref()
+                        .and_then(|summary| summary.overflow_roster().cloned())
+                        .or_else(|| PoolOverflowRoster::from_workers(&pools[i]));
                 }
             }
         }

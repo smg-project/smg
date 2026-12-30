@@ -77,6 +77,10 @@ mod limit_hint;
 #[cfg(feature = "in-process")]
 pub(crate) mod limits;
 mod pair;
+#[cfg(all(test, feature = "in-process"))]
+pub(crate) use pair::{
+    ranked_overflow_scans_for_test, reset_ranked_overflow_scans_for_test, MAX_RANKED_SCANS_FOR_TEST,
+};
 pub(crate) mod pair_classes;
 mod pair_pools;
 #[cfg(any(test, feature = "in-process"))]

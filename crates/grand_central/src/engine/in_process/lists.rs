@@ -106,7 +106,14 @@ impl ListCell {
             (None, None) => None,
             (None, Some(roster)) => Some(ListMeta::Overflow(roster)),
             (Some(ListMeta::Summary(summary)), Some(roster)) => {
-                Some(ListMeta::SummaryWithOverflow(Box::new((summary, roster))))
+                if summary
+                    .overflow_roster()
+                    .is_some_and(|existing| Arc::ptr_eq(existing, &roster))
+                {
+                    Some(ListMeta::Summary(summary))
+                } else {
+                    Some(ListMeta::SummaryWithOverflow(Box::new((summary, roster))))
+                }
             }
             (Some(ListMeta::SummaryWithOverflow(mut pair)), Some(roster)) => {
                 pair.1 = roster;
@@ -138,6 +145,7 @@ impl ListCell {
             Some(ListMeta::SummaryWithOverflow(pair)) => Some(&pair.1),
             Some(ListMeta::MembersWithOverflow(pair)) => Some(&pair.1),
             Some(ListMeta::Overflow(roster)) => Some(roster),
+            Some(ListMeta::Summary(summary)) => summary.overflow_roster(),
             _ => None,
         }
     }

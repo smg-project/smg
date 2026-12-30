@@ -6147,6 +6147,25 @@ async fn pd_overflow_custom_scope_stalled_ranked_and_bounded_fallback() {
         hit_b,
         "bounded rotating fallback must still reach the 33rd eligible worker when request-specific checks reject all 32 ranked probes"
     );
+
+    // Case B2: unrestricted exact scope (`decode_places: None`) with 32 low-KV healthy workers
+    // rejected by `admits` must also reach the 33rd admissible worker via its reserved tail budget.
+    let mut hit_b2 = false;
+    for _ in 0..64 {
+        let lists_b2 = PairLists::of(p_list.lent(), d_list.lent(), &classes_a, &Open);
+        let mut req_b2 = PlaceRequest::of("m", WorkerLists::Pair(lists_b2));
+        req_b2.prompt.tokens = Some(&prompt);
+        req_b2.local_overflow = Some(&ov_admits);
+        let lease_b2 = engine_a.place(&req_b2).expect("case B2 placement");
+        if lease_b2.decode.is_none() && lease_b2.worker.url() == decodes_a[32].url() {
+            hit_b2 = true;
+            break;
+        }
+    }
+    assert!(
+        hit_b2,
+        "unrestricted exact scope must reserve rotating fallback budget so the 33rd admissible target is reachable"
+    );
     drop(feed_a);
     bg_a.abort();
 
@@ -6234,12 +6253,18 @@ async fn pd_overflow_custom_scope_stalled_ranked_and_bounded_fallback() {
     let classes_c = PartnerClasses::number(240, [all_240.as_slice()]);
     let mut hit_c = false;
     for _ in 0..64 {
+        reset_ranked_overflow_scans_for_test();
         let mut lists_c = PairLists::of(p_list_c.lent(), d_list_c.lent(), &classes_c, &Open);
         lists_c.decode_places = Some(&allowed_40);
         let mut req_c = PlaceRequest::of("m", WorkerLists::Pair(lists_c));
         req_c.prompt.tokens = Some(&prompt);
         req_c.local_overflow = Some(&local_overflow);
         let lease_c = engine_c.place(&req_c).expect("case C placement");
+        let scans = ranked_overflow_scans_for_test();
+        assert!(
+            scans > 0 && scans <= MAX_RANKED_SCANS_FOR_TEST,
+            "ranked walk must stay capped at MAX_RANKED_SCANS (got {scans})"
+        );
         if lease_c.decode.is_none() && lease_c.worker.url() == decodes_c[239].url() {
             hit_c = true;
             break;
@@ -6386,13 +6411,24 @@ async fn pd_overflow_plain_published_list_retains_indexed_surge_past_32_workers(
         tokio::task::yield_now().await;
     }
 
-    // Ordinary PublishedList::with_summary (no manual with_overflow_roster) must keep indexed D->P surge.
+    // Ordinary PublishedList::with_summary (no manual with_overflow_roster) must build the roster
+    // during list publication, never locking runtime summary lists on the first opted-in placement.
     let p_arr: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&p0)]);
     let d_arr: Arc<[Arc<dyn Worker>]> = Arc::from(decodes.as_slice());
     let p_list =
         PublishedList::with_summary(Arc::clone(&p_arr), PoolRoutingSummary::from_workers(&p_arr));
     let d_list =
         PublishedList::with_summary(Arc::clone(&d_arr), PoolRoutingSummary::from_workers(&d_arr));
+    assert!(p_list.overflow_roster().is_some());
+    assert!(d_list.overflow_roster().is_some());
+    let runtimes: Vec<_> = std::iter::once(&p0)
+        .chain(decodes.iter())
+        .map(|w| w.runtime_state().expect("basic worker runtime"))
+        .collect();
+    let rt_guards: Vec<_> = runtimes
+        .iter()
+        .map(|rt| rt.lock_routing_summaries_for_test())
+        .collect();
     let all_33: Vec<u32> = (0..33u32).collect();
     let classes = PartnerClasses::number(33, [all_33.as_slice()]);
     let prompt = [7u32; 8];
@@ -6405,6 +6441,7 @@ async fn pd_overflow_plain_published_list_retains_indexed_surge_past_32_workers(
     req.prompt.tokens = Some(&prompt);
     req.local_overflow = Some(&local_overflow);
     let lease = engine.place(&req).expect("plain list D->P surge");
+    drop(rt_guards);
     assert!(
         lease.decode.is_none() && lease.worker.url() == p0.url(),
         "33 surging decodes on ordinary PublishedList must still trigger indexed D->P overflow"
@@ -6438,7 +6475,10 @@ async fn pd_overflow_unchanged_admission_refresh_preserves_all_overloaded_verdic
         document::{AppliedSpec, PolicySpec},
         engine::{
             framework::{
-                admission::{prefill_verdict_moves_for_test, reset_prefill_verdict_moves_for_test},
+                admission::{
+                    prefill_unchanged_remarks_for_test, prefill_verdict_moves_for_test,
+                    reset_prefill_unchanged_remarks_for_test, reset_prefill_verdict_moves_for_test,
+                },
                 pair_classes::PartnerClasses,
             },
             InProcess, Members, PairAdmission, PairLists, PlaceRequest, PublishedList, WorkerData,
@@ -6479,40 +6519,46 @@ async fn pd_overflow_unchanged_admission_refresh_preserves_all_overloaded_verdic
     }
     registry.register(Arc::clone(&d0)).unwrap();
 
-    let mut entries: Vec<(String, WorkerLoadResponse)> = prefills
-        .iter()
-        .map(|p| {
-            (
-                p.url().to_owned(),
-                WorkerLoadResponse {
-                    dp_rank_count: 1,
-                    loads: vec![SchedulerLoadSnapshot {
-                        token_usage: 0.1,
-                        num_running_reqs: 1,
+    let base_at = std::time::Instant::now();
+    let build_entries = |sampled_at: std::time::Instant| {
+        let mut entries: Vec<(String, WorkerLoadResponse)> = prefills
+            .iter()
+            .map(|p| {
+                (
+                    p.url().to_owned(),
+                    WorkerLoadResponse {
+                        dp_rank_count: 1,
+                        sampled_at: Some(sampled_at),
+                        loads: vec![SchedulerLoadSnapshot {
+                            token_usage: 0.1,
+                            num_running_reqs: 1,
+                            ..Default::default()
+                        }],
                         ..Default::default()
-                    }],
+                    },
+                )
+            })
+            .collect();
+        entries.push((
+            d0.url().to_owned(),
+            WorkerLoadResponse {
+                dp_rank_count: 1,
+                sampled_at: Some(sampled_at),
+                loads: vec![SchedulerLoadSnapshot {
+                    token_usage: 0.1,
                     ..Default::default()
-                },
-            )
-        })
-        .collect();
-    entries.push((
-        d0.url().to_owned(),
-        WorkerLoadResponse {
-            dp_rank_count: 1,
-            loads: vec![SchedulerLoadSnapshot {
-                token_usage: 0.1,
+                }],
                 ..Default::default()
-            }],
-            ..Default::default()
-        },
-    ));
+            },
+        ));
+        entries
+    };
     let all: Vec<Arc<dyn Worker>> = prefills
         .iter()
         .cloned()
         .chain(std::iter::once(Arc::clone(&d0)))
         .collect();
-    let snap = LoadSnapshot::from_loads_with_sources_for_test(entries, |url| {
+    let snap = LoadSnapshot::from_loads_with_sources_for_test(build_entries(base_at), |url| {
         all.iter().find(|w| w.url() == url).cloned()
     });
     let (feed, loads) = watch::channel(Arc::clone(&snap));
@@ -6588,9 +6634,20 @@ async fn pd_overflow_unchanged_admission_refresh_preserves_all_overloaded_verdic
     assert!(lease1.decode.is_none() && lease1.worker.url() == d0.url());
     drop(lease1);
 
-    // Unchanged report refresh (`was == next`) must not open a seqlock verdict move.
+    // Newer publication with identical counts must execute `remark`'s unchanged-mark CAS path
+    // across all 33 prefills without opening any verdict transition.
+    let snap2 = LoadSnapshot::from_loads_with_sources_for_test(
+        build_entries(base_at + Duration::from_millis(10)),
+        |url| all.iter().find(|w| w.url() == url).cloned(),
+    );
     reset_prefill_verdict_moves_for_test();
-    engine.reported(&snap, std::time::Instant::now());
+    reset_prefill_unchanged_remarks_for_test();
+    engine.reported(&snap2, std::time::Instant::now());
+    assert_eq!(
+        prefill_unchanged_remarks_for_test(),
+        33,
+        "newer publication with identical counts must exercise remark's unchanged-mark branch"
+    );
     assert_eq!(
         prefill_verdict_moves_for_test(),
         0,

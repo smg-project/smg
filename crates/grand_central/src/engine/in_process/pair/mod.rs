@@ -215,10 +215,10 @@ fn build_pair_overflow<'a>(
     prefill_verdicts: PrefillVerdicts,
     local: Option<&'a super::request::LocalOverflow<'a>>,
 ) -> BuiltPairOverflow<'a> {
-    if let Some(index) = prefill_records.overflow_index(workers) {
+    if let Some(index) = prefill_records.overflow_index() {
         object.register_overflow_pool(index);
     }
-    if let Some(index) = decode_records.overflow_index(decode_workers) {
+    if let Some(index) = decode_records.overflow_index() {
         object.register_overflow_pool(index);
     }
     BuiltPairOverflow {

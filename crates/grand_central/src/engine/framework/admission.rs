@@ -639,6 +639,7 @@ const PREFILL_SEQ_EPOCH_STEP: u64 = 1u64 << PREFILL_SEQ_IN_FLIGHT_BITS;
 #[cfg(test)]
 std::thread_local! {
     static PREFILL_VERDICT_MOVES: Cell<usize> = const { Cell::new(0) };
+    static PREFILL_UNCHANGED_REMARKS: Cell<usize> = const { Cell::new(0) };
 }
 
 #[cfg(test)]
@@ -649,6 +650,21 @@ pub(crate) fn reset_prefill_verdict_moves_for_test() {
 #[cfg(test)]
 pub(crate) fn prefill_verdict_moves_for_test() -> usize {
     PREFILL_VERDICT_MOVES.get()
+}
+
+#[cfg(test)]
+pub(crate) fn reset_prefill_unchanged_remarks_for_test() {
+    PREFILL_UNCHANGED_REMARKS.set(0);
+}
+
+#[cfg(test)]
+pub(crate) fn prefill_unchanged_remarks_for_test() -> usize {
+    PREFILL_UNCHANGED_REMARKS.get()
+}
+
+#[cfg(test)]
+fn record_prefill_unchanged_remark_for_test() {
+    PREFILL_UNCHANGED_REMARKS.set(PREFILL_UNCHANGED_REMARKS.get() + 1);
 }
 
 /// RAII seqlock guard versioning pool-0 `load.over` transitions with `prefill_room` /
