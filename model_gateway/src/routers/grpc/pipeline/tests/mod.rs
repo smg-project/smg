@@ -62,12 +62,13 @@ use ts::token_speed_scheduler_server::{TokenSpeedScheduler, TokenSpeedSchedulerS
 
 use super::*;
 use crate::{
-    config::types::PolicyConfig,
     observability::logging::test_support::test_subscriber,
     routers::{
         common::{
-            openai_bridge::FormatRegistry, placement::tests::engine_on,
-            prefill_admission::test_support::select_worker, test_support::fast_retry_config,
+            openai_bridge::FormatRegistry,
+            placement::tests::{engine_on, engine_registry},
+            prefill_admission::test_support::select_worker,
+            test_support::fast_retry_config,
         },
         grpc::{
             backend_client::BasicWorkerBuilder,
@@ -761,7 +762,7 @@ async fn chat_pipeline_over(
     register_worker_of_runtime(&worker_registry, port, WorkerType::Regular, runtime, labels);
     let deps = PipelineDeps::new(
         worker_registry.clone(),
-        Arc::new(PolicyRegistry::new(PolicyConfig::Random)),
+        placing_by("random"),
         None,
         None,
         Duration::from_secs(60),
@@ -910,7 +911,7 @@ async fn messages_image_to_a_pool_whose_engine_takes_no_image_is_refused_before_
         register_worker_of_runtime(&worker_registry, port, WorkerType::Regular, runtime, &[]);
         let deps = PipelineDeps::new(
             worker_registry.clone(),
-            Arc::new(PolicyRegistry::new(PolicyConfig::Random)),
+            placing_by("random"),
             None,
             None,
             Duration::from_secs(60),
@@ -980,6 +981,10 @@ fn completion_request(stream: bool) -> Arc<CompletionRequest> {
     )
 }
 
+fn placing_by(preset: &str) -> Arc<PolicyRegistry> {
+    Arc::new(placement::tests::placing(preset))
+}
+
 fn completion_pipeline(worker_registry: &Arc<WorkerRegistry>, mode: Mode) -> RequestPipeline {
     completion_pipeline_with_admission(worker_registry, mode, None)
 }
@@ -991,7 +996,7 @@ fn completion_pipeline_with_admission(
 ) -> RequestPipeline {
     let deps = PipelineDeps::new(
         worker_registry.clone(),
-        Arc::new(PolicyRegistry::new(PolicyConfig::Random)),
+        placing_by("random"),
         prefill_admission,
         None,
         Duration::from_secs(60),
@@ -1001,11 +1006,11 @@ fn completion_pipeline_with_admission(
 
 fn completion_pipeline_with_policy(
     worker_registry: &Arc<WorkerRegistry>,
-    policy: PolicyConfig,
+    preset: &str,
 ) -> RequestPipeline {
     let deps = PipelineDeps::new(
         worker_registry.clone(),
-        Arc::new(PolicyRegistry::new(policy)),
+        placing_by(preset),
         None,
         None,
         Duration::from_secs(60),
@@ -1040,8 +1045,7 @@ async fn text_retry_with_optional_prepared_adapter(prepared: bool) {
     let worker_registry = Arc::new(WorkerRegistry::new());
     register_worker(&worker_registry, refusing_port, WorkerType::Regular);
     register_worker(&worker_registry, serving_port, WorkerType::Regular);
-    let mut pipeline =
-        completion_pipeline_with_policy(&worker_registry, PolicyConfig::ConsistentHashing);
+    let mut pipeline = completion_pipeline_with_policy(&worker_registry, "consistent_hashing");
     if prepared {
         pipeline.prepared_input = true;
     }
@@ -1106,7 +1110,7 @@ async fn a_pinned_pd_retry_moves_to_another_prefill_after_an_unavailable_start()
     register_worker(&worker_registry, decode_port, WorkerType::Decode);
     let deps = PipelineDeps::new(
         worker_registry.clone(),
-        Arc::new(PolicyRegistry::new(PolicyConfig::ConsistentHashing)),
+        placing_by("consistent_hashing"),
         None,
         None,
         Duration::from_secs(60),
@@ -1760,7 +1764,7 @@ async fn a_request_header_opts_into_the_decision_record_with_its_worker() {
         serde_json::from_str(response.headers()["x-smg-cache-trace"].to_str().unwrap()).unwrap();
     assert_eq!(trace["attempt"], 0);
     assert_eq!(trace["selections"][0]["worker"], worker.url());
-    assert_eq!(trace["selections"][0]["origin"], "policy");
+    assert_eq!(trace["selections"][0]["origin"], "engine");
     assert!(trace["selections"][0].get("candidates").is_none());
     assert_eq!(response.headers()["x-smg-routed-worker-id"], worker.url());
 
@@ -2113,7 +2117,7 @@ async fn pool_with_a_dead_worker(
     }
     let deps = PipelineDeps::new(
         worker_registry.clone(),
-        Arc::new(PolicyRegistry::new(PolicyConfig::ConsistentHashing)),
+        placing_by("consistent_hashing"),
         None,
         None,
         Duration::from_secs(60),
@@ -2233,8 +2237,7 @@ fn a_failed_first_connect_is_one_of_the_requests_attempts() {
                 .await;
                 register_worker(&worker_registry, port, WorkerType::Regular);
             }
-            let pipeline =
-                completion_pipeline_with_policy(&worker_registry, PolicyConfig::RoundRobin);
+            let pipeline = completion_pipeline_with_policy(&worker_registry, "round_robin");
             let components = components(worker_registry).await;
             for _ in 0..3 {
                 let response = run_completion(
@@ -2344,7 +2347,7 @@ async fn placing_in_order(
         profile.pick = "best".into();
     }
     let spec = AppliedSpec::validate_in(&document, &stages, &[]);
-    let policies = Arc::new(PolicyRegistry::new(PolicyConfig::RoundRobin));
+    let policies = Arc::new(engine_registry());
     engine_on(&policies, spec.expect("the stages hold the scorer"));
     let deps = PipelineDeps::new(
         Arc::clone(&registry),
@@ -2866,7 +2869,7 @@ async fn responses_context_over(
 ) -> ResponsesContext {
     let deps = PipelineDeps::new(
         worker_registry.clone(),
-        Arc::new(PolicyRegistry::new(PolicyConfig::Random)),
+        placing_by("random"),
         None,
         None,
         Duration::from_secs(60),
@@ -3238,7 +3241,7 @@ async fn v41_run_chat_on(
     register_worker_with_labels(&worker_registry, port, WorkerType::Regular, worker_labels);
     let deps = PipelineDeps::new(
         worker_registry.clone(),
-        Arc::new(PolicyRegistry::new(PolicyConfig::Random)),
+        placing_by("random"),
         None,
         None,
         Duration::from_secs(60),
@@ -3914,7 +3917,7 @@ async fn a_non_streamed_request_cut_at_the_request_timeout_counts_against_the_wo
     let decode = register_worker(&registry, decode_port, WorkerType::Decode);
     let deps = PipelineDeps::new(
         registry.clone(),
-        Arc::new(PolicyRegistry::new(PolicyConfig::Random)),
+        placing_by("random"),
         None,
         None,
         Duration::from_secs(60),
@@ -4017,7 +4020,7 @@ async fn a_request_that_completes_before_the_request_timeout_is_unchanged() {
     let worker = register_worker(&worker_registry, port, WorkerType::Regular);
     let deps = PipelineDeps::new(
         worker_registry.clone(),
-        Arc::new(PolicyRegistry::new(PolicyConfig::Random)),
+        placing_by("random"),
         None,
         None,
         Duration::from_secs(60),
@@ -4068,7 +4071,7 @@ async fn a_responses_stream_to_a_silent_worker_names_the_request_timeout() {
     register_worker(&worker_registry, port, WorkerType::Regular);
     let deps = PipelineDeps::new(
         worker_registry.clone(),
-        Arc::new(PolicyRegistry::new(PolicyConfig::Random)),
+        placing_by("random"),
         None,
         None,
         Duration::from_secs(60),
@@ -4128,7 +4131,7 @@ async fn a_refused_dial_is_answered_without_the_workers_address() {
     register_worker(&worker_registry, address.port(), WorkerType::Regular);
     let deps = PipelineDeps::new(
         worker_registry.clone(),
-        Arc::new(PolicyRegistry::new(PolicyConfig::Random)),
+        placing_by("random"),
         None,
         None,
         Duration::from_secs(60),
@@ -4258,7 +4261,7 @@ async fn silent_worker_pipeline(
     let worker = register_worker(&worker_registry, port, WorkerType::Regular);
     let deps = PipelineDeps::new(
         worker_registry.clone(),
-        Arc::new(PolicyRegistry::new(PolicyConfig::Random)),
+        placing_by("random"),
         None,
         None,
         Duration::from_secs(60),

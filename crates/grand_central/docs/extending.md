@@ -644,7 +644,7 @@ It reads its parameters there, and it can ask two things more.
 
 - The stage reads a row's `CreditedDispatches { requests, tokens, unsized_requests, estimated_tokens }` with `read`.
 
-- `tokens` holds the prompt tokens the sends stated, each send's count held under 2^31.
+- `tokens` holds the prompt tokens the sends stated, each send's count held under 2^30.
   `unsized_requests` counts the sends that stated none, and the stage chooses their price.
 
 - `estimated_tokens` is one price: the text bytes the host stated for each such send, over four, summed.

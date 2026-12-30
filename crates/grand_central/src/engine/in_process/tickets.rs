@@ -3589,17 +3589,6 @@ impl Tickets {
         (ticket.gateway == gateway).then_some(room)
     }
 
-    pub(crate) fn turned_for(&self, id: u64, model: &str, pools: u8) -> bool {
-        self.turned_under(id, model, pools).is_some()
-    }
-
-    /// The number of the spec that charged the request. After a spec change the end gives back only
-    /// by the ticket's record of that charge: a limit may have started to count tokens since.
-    pub(crate) fn turned_under(&self, id: u64, model: &str, pools: u8) -> Option<u64> {
-        self.turned_charged(id, "", model, pools)
-            .map(|(under, ..)| under)
-    }
-
     pub(crate) fn turned_charged(
         &self,
         id: u64,

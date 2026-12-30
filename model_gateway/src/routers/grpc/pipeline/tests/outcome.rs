@@ -207,7 +207,7 @@ async fn the_engine_hears_a_failed_call_before_its_retrys_backoff() {
 #[tokio::test]
 async fn the_engine_hears_a_failed_first_connect_as_a_placement_never_sent() {
     let address = RefusedAddress::reserve();
-    let policies = Arc::new(PolicyRegistry::new(PolicyConfig::RoundRobin));
+    let policies = Arc::new(engine_registry());
     let heard = hearing_engine_on(&policies);
     let registry = Arc::new(WorkerRegistry::new());
     register_worker(&registry, address.port(), WorkerType::Regular);

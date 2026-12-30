@@ -366,6 +366,17 @@ impl PoolRoutingSnapshot {
         }
     }
 
+    /// How many members are healthy and how many of those are available, or `None` when an
+    /// open-breaker or stale member needs a live check.
+    #[inline]
+    pub const fn healthy_and_available(self) -> Option<(usize, usize)> {
+        let [avail, over, _, over_open, stalled, other] = self.counts;
+        if other != 0 {
+            return None;
+        }
+        Some((avail + over + over_open + stalled, avail))
+    }
+
     /// `Unavailable` members are allowed because health and breaker filters exclude them before
     /// overload checks.
     #[inline]
