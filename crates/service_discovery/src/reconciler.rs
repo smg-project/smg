@@ -287,19 +287,22 @@ pub(super) fn drop_foreign_addresses(
         return;
     }
     desired.workers.retain(|key, worker| {
-        if foreign_keys.contains(key) {
-            warn!(
-                provider = kind.as_label(),
-                discovery_id = %worker.discovery_id,
-                endpoint = %worker.endpoint.redacted(),
-                "Skipping discovered worker because address is already owned by another source"
-            );
-            series::record_skip(kind.metric_label(), series::DISCOVERY_SKIP_CONFLICT);
-            false
-        } else {
-            true
+        let foreign = foreign_keys.contains(key);
+        if foreign {
+            skip_owned_address(worker, kind);
         }
+        !foreign
     });
+}
+
+fn skip_owned_address(worker: &DiscoveredWorker, kind: DiscoveryKind) {
+    warn!(
+        provider = kind.as_label(),
+        discovery_id = %worker.discovery_id,
+        endpoint = %worker.endpoint.redacted(),
+        "Skipping discovered worker because address is already owned by another source"
+    );
+    series::record_skip(kind.metric_label(), series::DISCOVERY_SKIP_CONFLICT);
 }
 
 pub(super) async fn reconcile(
@@ -368,7 +371,13 @@ pub(super) async fn reconcile(
     let additions: Vec<&DiscoveredWorker> = actions
         .add
         .iter()
-        .filter(|worker| !shadows.contains(&worker.endpoint.key()))
+        .filter(|worker| {
+            let held = shadows.contains(&worker.endpoint.key());
+            if held {
+                skip_owned_address(worker, kind);
+            }
+            !held
+        })
         .filter(|worker| {
             draining.contains(&worker.endpoint.key()) || !in_flight(&worker.endpoint.render())
         })

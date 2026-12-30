@@ -2754,7 +2754,8 @@ A worker is a shadow worker when it registers with the label `smg.ai/shadow`, wh
 
 - **Keep the pod of a shadow worker out of the discovery's selector.**
   Discovery does not read the label from a pod.
-  It leaves a registered shadow worker alone, but once that worker is removed, by hand or as unhealthy, the next pass adds its pod as a live one.
+  Once the worker is removed, the next pass adds its pod as a live one.
+  Until then, it leaves the address alone and counts a `conflict` in `smg_discovery_skipped_total`.
 
 - To make it a live worker, `PUT` it without the label, or remove it and register it again.
   A `PATCH` cannot take a label out.
@@ -2767,7 +2768,9 @@ A worker is a shadow worker when it registers with the label `smg.ai/shadow`, wh
   With no shadow worker, nothing is copied.
 
 - Each set has session pins, sent prompts and bounds of its own, so a slow set takes no copy from another.
-  The gateway keeps them for each name until it stops, so use a set's name again rather than a new one for each trial.
+
+- The gateway keeps them for each name until it stops, and for 64 names at most.
+  So use a set's name again rather than a new one for each trial: the copies to a further name count as `too_many_sets`.
 
 A `shadow` can also name one set by `labels`, as `shadow: { labels: [lane=trial], percent: 100 }`.
 Its workers carry each of these labels, which are in `view.labels`, and not `smg.ai/shadow`.
@@ -2796,13 +2799,13 @@ Then nothing else keeps them from clients, so the `labels` of every binding must
   Its requests get no copy, as under a `percent`, and count as `worker_edit`.
 
 - A `shadow` with no `labels` writes one of the two.
-  `live_workers` stands on a binding with no `labels`.
+  `live_workers` stands only where neither the binding nor its `shadow` has `labels`.
 
 - The copies are placed by the binding's own profile and sessions rule, with session pins of their own.
   They are under no admission.
 
 - A copy is placed by its request's headers.
-  Where a [target entry](#the-requests-key) holds the request to a live worker, the copy names that worker too, and is refused.
+  Where a [target entry](#the-requests-key) holds the request to a live worker, the copy is refused.
 
 - No worker [reads a cached prefix](route-by-cache.md#read-a-prefix-from-another-worker) from a worker of the other side, or of another set.
 
@@ -2835,17 +2838,21 @@ Then nothing else keeps them from clients, so the `labels` of every binding must
 
 **Which requests get a copy.**
 
-- **Text alone:** chat, `/v1/messages`, completions and `/generate` (naming a model) over HTTP, with text or token ids, sampling, and a response format.
+- **Text:** chat, `/v1/messages`, completions and `/generate` (naming a model) over HTTP, with text or token ids, sampling, and a response format.
+
+- **Images that the body holds, in chat and `/v1/messages`:** as base64 of a PNG, JPEG, GIF or WebP, or as a `data:image` URL.
 
 - **Tools that the client runs:** a chat tool of the type `function`, and a tool of `/v1/messages` that is `custom` or has no type.
-  Their calls and their results as text go along.
+  Their calls go along, and their results as text or as such images.
 
 - **What a coding agent sends with each request:** the model's thinking, `metadata.user_id`, `output_config`, `safeguards`, and the edit of `context_management` that clears earlier thinking.
 
 - **Nothing else is copied**, and each such request counts as `unjudged` in [`smg_mirror_dropped_total`](metrics.md#copies-of-a-shadow).
   Read that counter first: it says how much of the traffic the second set does not see.
+  Under a `shadow` with no `labels`, each set of the request's model counts it.
 
-- Requests with media get no copy yet, whether the file is in the body or named by a URL or an id.
+- Requests with other media get no copy yet: an image named by any other URL or by an id, an image of `/generate`, and any clip or document.
+  The second server would fetch a URL once more, and may not hold the file behind an id.
 
 - **An agent that uses the server's own tools is not mirrored.**
   Web search, code execution, an MCP server or a `container` in the body keeps the request on the live side.
@@ -2861,7 +2868,7 @@ Then nothing else keeps them from clients, so the `labels` of every binding must
   Each is counted.
 
 - gRPC requests, realtime sessions and audio uploads get none, and are not counted yet.
-  Nor is a body over `--max-buffered-request-bytes`, which the gateway passes on unread.
+  Nor is a body that the gateway passes on unread because it is over `--max-buffered-request-bytes` (1 MiB by default): raise it for larger images.
 
 - Under a `shadow` the gateway reads every smaller body whole before it sends it, also where no retries are configured.
   `smg_router_request_body_path_total` counts both kinds of body as it does under retries: `retryable` and `retry_forfeited`.

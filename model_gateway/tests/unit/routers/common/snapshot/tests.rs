@@ -1309,3 +1309,21 @@ fn snapshot_pool_summaries_stay_correct_across_membership_changes() {
         .summary()
         .is_none());
 }
+
+#[test]
+fn a_shadow_follows_the_ranks_of_one_engine_as_one_worker() {
+    let engine = |url| BasicWorkerBuilder::new(url).health_config(no_health_check());
+    let engines: Vec<Arc<dyn Worker>> = vec![
+        Arc::new(engine("http://a:8000").dp_config(0, 2).build()),
+        Arc::new(engine("http://a:8000").dp_config(1, 2).build()),
+        Arc::new(engine("http://b:8000").build()),
+        Arc::new(engine("http://c:8000").build()),
+    ];
+    let list = ModelWorkerSnapshot::new(engines.clone().into());
+    for count in 1..=3 {
+        let followed = engines.iter().map(|worker| worker.as_ref());
+        let followed = followed.filter(|worker| list.copies_all_of(*worker, count, "m"));
+        let addresses: HashSet<_> = followed.map(|worker| worker.base_url()).collect();
+        assert_eq!(addresses.len(), count as usize);
+    }
+}

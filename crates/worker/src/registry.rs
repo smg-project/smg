@@ -756,8 +756,8 @@ pub(crate) struct ProbeSnapshot {
 type ExternalUrls = [Arc<Vec<Arc<str>>>; UNREGISTERED_PROV];
 type PublishedExternalUrls = FxHashMap<Arc<str>, (Weak<dyn Worker>, usize)>;
 
-/// Each model's sets of shadow workers, in the order of their names.
-type ShadowSets<G> = FxHashMap<String, Vec<(Arc<str>, Arc<G>)>>;
+/// Sets of shadow workers by their names.
+pub type ShadowSets<G> = FxHashMap<Arc<str>, Arc<G>>;
 
 #[derive(Debug)]
 pub struct WorkerRegistry<G> {
@@ -778,7 +778,7 @@ pub struct WorkerRegistry<G> {
     has_pending_ready_promotions: AtomicU8,
     global_routing_update: parking_lot::Mutex<FleetUpdate>,
     global_routing_snapshot: ArcSwap<G>,
-    shadow_sets: ArcSwap<ShadowSets<G>>,
+    shadow_sets: ArcSwap<FxHashMap<String, Arc<ShadowSets<G>>>>,
     empty_generation: Arc<G>,
 
     /// Lock order: `global_routing_update` precedes an entry of this map, which precedes
@@ -3979,18 +3979,26 @@ impl<G: Generation> WorkerRegistry<G> {
                 members.push(Arc::clone(worker));
             }
         }
-        let mut published = ShadowSets::default();
+        let mut published = FxHashMap::<_, ShadowSets<G>>::default();
         for ((model, name), members) in sets {
             let members = Self::model_value(&model, members.into());
-            published.entry(model).or_default().push((name, members));
+            published.entry(model).or_default().insert(name, members);
         }
-        self.shadow_sets.store(Arc::new(published));
+        let published = published.into_iter();
+        let published = published.map(|(model, sets)| (model, Arc::new(sets)));
+        self.shadow_sets.store(Arc::new(published.collect()));
     }
 
-    /// The sets of shadow workers that serve `model_id`, each with its name.
-    pub fn shadow_sets(&self, model_id: &str) -> Vec<(Arc<str>, Arc<G>)> {
+    /// The sets of shadow workers that serve `model_id`, or `None` where it has none.
+    pub fn shadow_sets(&self, model_id: &str) -> Option<Arc<ShadowSets<G>>> {
+        self.shadow_sets.load().get(model_id).cloned()
+    }
+
+    /// Whether a shadow worker stands at `base_url`, as itself or as one of its ranks.
+    pub fn has_shadow_at(&self, base_url: &str) -> bool {
         let sets = self.shadow_sets.load();
-        sets.get(model_id).cloned().unwrap_or_default()
+        let mut sets = sets.values().flat_map(|sets| sets.values());
+        sets.any(|set| set.members().iter().any(|w| w.base_url() == base_url))
     }
 
     fn publish_global(&self, mut update: MutexGuard<'_, FleetUpdate>) {

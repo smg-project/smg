@@ -1375,16 +1375,16 @@ impl Router {
                 let copied = placement::with_copy_request(
                     live, &list, policies, served, &inputs, stated, ask,
                 )?;
-                Some((copied, list))
+                let followed = |count| list.copies_all_of(worker, count, served);
+                copied.live_workers.is_none_or(followed).then_some(copied)
             });
-            let Some((copied, list)) = under else {
+            let Some(copied) = under else {
                 return;
             };
-            let count = copied.live_workers;
-            if count.is_some_and(|count| !copies.follows(count, served, &list, worker)) {
-                return;
-            }
-            let (binding, sets) = (copied.binding, copies.sets(copied.by_labels, served));
+            let (binding, sets) = (
+                copied.binding,
+                copies.sets((copied.binding, copied.by_labels), served),
+            );
             let reason = match (attempt.scope, request.get_model()) {
                 (Some(_), _) => "inference_pool",
                 (None, _) if worker.mutates_request() => "worker_edit",
@@ -1397,18 +1397,21 @@ impl Router {
                     let held = body.len() + head.sum::<usize>() + text;
                     let held = held + inputs.tokens.map_or(0, size_of_val);
                     let harmless = LazyCell::new(|| request.second_send() == SecondSend::Harmless);
+                    let routing = LazyCell::new(|| {
+                        Arc::new(RoutingDerivatives {
+                            tokens: inputs.tokens.map(<[u32]>::to_vec),
+                            text: inputs.text.map(str::to_owned),
+                            rid_key: inputs.rid_key.map(str::to_owned),
+                            cache_namespace: inputs.cache_namespace,
+                        })
+                    });
                     return copies.send(sets, binding, held, policies, slot, || {
                         harmless.then(|| RequestCopy {
                             model: served.to_owned(),
                             route: attempt.route,
                             headers: inputs.headers.cloned().unwrap_or_default(),
                             body: body.clone(),
-                            routing: RoutingDerivatives {
-                                tokens: inputs.tokens.map(<[u32]>::to_vec),
-                                text: inputs.text.map(str::to_owned),
-                                rid_key: inputs.rid_key.map(str::to_owned),
-                                cache_namespace: inputs.cache_namespace,
-                            },
+                            routing: Arc::clone(&routing),
                             rid: inputs.rid.map(str::to_owned),
                             stated,
                             is_stream: attempt.is_stream,

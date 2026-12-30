@@ -1,5 +1,5 @@
 use openai_protocol::model_card::ModelCard;
-use smg_worker::jobs::WorkerJobAsker;
+use smg_worker::{jobs::WorkerJobAsker, labels::SHADOW_LABEL};
 
 use super::*;
 use crate::routers::grpc::backend_client::BasicWorkerBuilder;
@@ -211,6 +211,30 @@ fn upsert_replaces_the_worker_at_the_same_url() {
     assert_eq!(registry.get_id_by_url("http://worker:8080"), Some(new_id));
     assert_eq!(registry.get_by_model("replacement-model").len(), 1);
     assert!(registry.get_by_model("original-model").is_empty());
+}
+
+#[test]
+fn upsert_puts_no_live_worker_at_a_shadow_workers_address() {
+    let registry = WorkerRegistry::new();
+    let built = |url: &str| BasicWorkerBuilder::new(url).model(ModelCard::new("m"));
+    let shadow = |url: &str| built(url).label(SHADOW_LABEL, "new");
+    registry.register(Arc::new(shadow("http://alone:8000").build()));
+    let rank = shadow("http://ranks:8000").dp_config(1, 2).build();
+    registry.register(Arc::new(rank));
+
+    let upsert = |worker: BasicWorkerBuilder| {
+        let batch: [Arc<dyn Worker>; 1] = [Arc::new(worker.build())];
+        check_batch(&registry, &batch, &WorkerRegistrationMode::Upsert, None)
+    };
+    for url in ["http://alone:8000", "http://ranks:8000"] {
+        let refused = upsert(built(url));
+        assert!(
+            matches!(refused, Err(WorkflowError::StepFailed { .. })),
+            "{url}"
+        );
+        assert!(upsert(shadow(url)).is_ok(), "{url} stays in a set");
+    }
+    assert!(upsert(built("http://other:8000")).is_ok());
 }
 
 #[test]

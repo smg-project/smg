@@ -9,7 +9,9 @@ use std::{
 use smg_worker::identity::basic::Worker;
 
 use self::issued::IssuedSession;
-use super::{refusal::RefusalBlock, short_eq, InProcess, WorkerLists};
+use super::{
+    place::target::numbered_under, refusal::RefusalBlock, short_eq, InProcess, WorkerLists,
+};
 use crate::{
     document::spec::{
         routing_key::{issued_under, KeptName, SourceRead},
@@ -124,6 +126,18 @@ impl InProcess {
             return (drawn < u64::from(percent)).then_some(asked);
         }
         Some(asked)
+    }
+
+    /// Whether a target entry holds `request` to one worker by its number. That counts the live
+    /// workers, so a set of shadow workers has no place for its copy.
+    #[must_use]
+    pub fn names_a_worker(&self, request: &PlaceRequest<'_>) -> bool {
+        let spec = &self.in_force().spec;
+        let at = spec
+            .engine()
+            .binding_position(request.model, request.phase());
+        // A binding with a `shadow` has no canary to ask.
+        spec.names_target() && at.is_some_and(|at| numbered_under(spec, at, request, |_| false))
     }
 }
 

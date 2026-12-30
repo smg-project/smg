@@ -6,7 +6,7 @@ pub(crate) fn free(copies: &Copies) -> (usize, usize) {
 }
 
 pub(crate) fn free_of(copies: &Copies, set: &str) -> (usize, usize) {
-    let set = copies.set(Arc::from(set));
+    let set = copies.set(&Arc::from(set)).expect("a set");
     (
         set.places.available_permits(),
         set.bytes.available_permits(),
@@ -19,7 +19,7 @@ pub(crate) fn hold(copies: &Copies, places: u32, bytes: u32) -> impl Sized {
 }
 
 pub(crate) fn hold_in(copies: &Copies, set: &str, places: u32, bytes: u32) -> impl Sized {
-    let set = copies.set(Arc::from(set));
+    let set = copies.set(&Arc::from(set)).expect("a set");
     let held = set.places.try_acquire_many(places).expect("places");
     (held, set.bytes.try_acquire_many(bytes).expect("bytes"))
 }

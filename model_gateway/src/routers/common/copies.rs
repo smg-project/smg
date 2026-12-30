@@ -2,43 +2,31 @@
 //! holds and sends the body once more, to a worker that an engine of the copies' own picks. It does
 //! so for each set of workers that the `shadow` copies to.
 
-use std::{
-    collections::BTreeSet,
-    sync::{Arc, Weak},
-    time::Duration,
-};
+use std::{sync::Arc, time::Duration};
 
 use axum::http::{
     header::{AUTHORIZATION, CONTENT_TYPE},
     HeaderMap, HeaderValue,
 };
 use bytes::Bytes;
-use dashmap::DashMap;
+use parking_lot::RwLock;
+use rustc_hash::FxHashMap;
 use smg_grand_central::{
     document::{AppliedSpec, PolicySpec},
     engine::{
-        CacheIndexes, EngineCaches, InProcess, Members, ShedReason, Unplaced, WorkerData,
+        CacheIndexes, EngineCaches, InProcess, Members, Phase, ShedReason, Unplaced, WorkerData,
         TARGET_WORKER,
     },
 };
-use smg_worker::{
-    identity::{
-        basic::{self, Worker},
-        endpoint::Endpoint,
-    },
-    load::state::LoadReceiver,
-    metrics::writers,
-};
+use smg_worker::{identity::basic, load::state::LoadReceiver, metrics::writers};
 use tokio::sync::{watch, OnceCell, Semaphore, SemaphorePermit};
-use tracing::info;
-use xxhash_rust::xxh3::xxh3_64;
 
 use super::{
     attach_sized_body,
     header_utils::apply_forwarded_request_headers,
     placement::{self, Placed, PlacementInputs, Stated},
     request_lease::RoutingDerivatives,
-    snapshot::{ModelWorkerSnapshot, RoutingPool, WorkerRegistry, WorkerRegistryExt},
+    snapshot::{ModelWorkerSnapshot, WorkerRegistry, WorkerRegistryExt},
 };
 use crate::{
     kv_events::event_monitor::KvEventMonitor,
@@ -50,6 +38,8 @@ use crate::{
 
 const MAX_COPIES: usize = 1024;
 const MAX_COPY_BYTES: usize = 64 << 20;
+/// Sets by name in the life of the process, because each keeps its engine.
+pub(crate) const MAX_SETS: usize = 64;
 
 pub(crate) type AnswerEnd = (&'static str, Option<(Option<Duration>, Duration)>);
 
@@ -128,16 +118,9 @@ pub(crate) struct Copies {
     engine: Box<dyn Fn() -> Option<&'static InProcess> + Send + Sync>,
     workers: Arc<WorkerRegistry>,
     /// A set stands as long as the process, as its engine does: its workers can come back.
-    sets: DashMap<Arc<str>, &'static CopySet>,
-    /// By model, the live workers whose every request is copied.
-    followed: DashMap<String, Followed>,
-}
-
-/// Holds for the list of live workers that it was picked from, and for one count.
-struct Followed {
-    list: Weak<ModelWorkerSnapshot>,
-    count: u32,
-    urls: Vec<String>,
+    sets: RwLock<FxHashMap<Arc<str>, &'static CopySet>>,
+    /// Whether a `shadow` copies to the sets that workers name by their label.
+    pub(crate) to_named_sets: bool,
 }
 
 pub(crate) struct RequestCopy {
@@ -145,7 +128,7 @@ pub(crate) struct RequestCopy {
     pub(crate) route: &'static str,
     pub(crate) headers: HeaderMap,
     pub(crate) body: Bytes,
-    pub(crate) routing: RoutingDerivatives,
+    pub(crate) routing: Arc<RoutingDerivatives>,
     pub(crate) rid: Option<String>,
     pub(crate) stated: Stated,
     pub(crate) is_stream: bool,
@@ -164,6 +147,7 @@ impl Copies {
     ) -> Self {
         let all = Arc::clone(&workers);
         let by_labels = document.bindings.iter().any(|own| !own.labels.is_empty());
+        let to_named_sets = document.bindings.iter().any(|own| own.labels.is_empty());
         let engine = move || {
             let (spec, trees) = (specs(&document)?, Arc::default());
             if spec.needs().sent_prefixes {
@@ -180,78 +164,64 @@ impl Copies {
         let copies = Self {
             engine: Box::new(engine),
             workers,
-            sets: DashMap::new(),
-            followed: DashMap::new(),
+            sets: RwLock::default(),
+            to_named_sets,
         };
         if by_labels {
-            let _ = copies.set(Arc::default()).engine.set((copies.engine)());
+            if let Some(set) = copies.set(&Arc::default()) {
+                let _ = set.engine.set((copies.engine)());
+            }
         }
         copies
     }
 
-    fn set(&self, name: Arc<str>) -> &'static CopySet {
-        *self.sets.entry(Arc::clone(&name)).or_insert_with(|| {
+    /// `None` for a name past the first `MAX_SETS`.
+    fn set(&self, name: &Arc<str>) -> Option<&'static CopySet> {
+        if let Some(set) = self.sets.read().get(name) {
+            return Some(*set);
+        }
+        let mut sets = self.sets.write();
+        if sets.len() - usize::from(sets.contains_key("")) >= MAX_SETS {
+            return sets.get(name).copied();
+        }
+        let set = sets.entry(Arc::clone(name)).or_insert_with(|| {
             Box::leak(Box::new(CopySet {
-                name,
+                name: Arc::clone(name),
                 engine: OnceCell::new(),
                 places: Semaphore::new(MAX_COPIES),
                 bytes: Semaphore::new(MAX_COPY_BYTES),
             }))
-        })
+        });
+        Some(*set)
     }
 
     fn list(&self, set: &CopySet, model: &str) -> Option<Arc<ModelWorkerSnapshot>> {
         if set.name.is_empty() {
             return Some(self.workers.get_routing_snapshot(model));
         }
-        let mut sets = self.workers.shadow_sets(model).into_iter();
-        let (_, list) = sets.find(|(name, _)| *name == set.name)?;
-        list.fill_hash_ring(None);
-        Some(list)
+        self.workers.shadow_sets(model)?.get(&set.name).cloned()
     }
 
     /// The sets that get a copy: the one that the `shadow` names by `labels`, or each set of
     /// `model`'s shadow workers.
-    pub(crate) fn sets(&self, by_labels: bool, model: &str) -> Vec<&'static CopySet> {
-        if by_labels {
-            return vec![self.set(Arc::default())];
-        }
-        let sets = self.workers.shadow_sets(model).into_iter();
-        sets.map(|(name, _)| self.set(name)).collect()
-    }
-
-    /// Whether `worker` is one of the first `count` live workers of `model` in the order that a hash
-    /// of their addresses gives. The ranks of one address are one worker.
-    pub(crate) fn follows(
+    pub(crate) fn sets(
         &self,
-        count: u32,
+        (binding, by_labels): (u32, bool),
         model: &str,
-        live: &Arc<ModelWorkerSnapshot>,
-        worker: &dyn Worker,
-    ) -> bool {
-        let has = |urls: &[String]| urls.iter().any(|url| url == worker.base_url());
-        if let Some(known) = self.followed.get(model) {
-            if known.count == count && std::ptr::eq(known.list.as_ptr(), Arc::as_ptr(live)) {
-                return has(&known.urls);
+    ) -> Vec<&'static CopySet> {
+        if by_labels {
+            return self.set(&Arc::default()).into_iter().collect();
+        }
+        let sets = self.workers.shadow_sets(model);
+        let names = sets.iter().flat_map(|sets| sets.keys());
+        let kept = names.filter_map(|name| {
+            let set = self.set(name);
+            if set.is_none() {
+                Metrics::record_copy_dropped((binding, name), "too_many_sets");
             }
-        }
-        let peers = live.pool(RoutingPool::HttpRegular).iter();
-        let ranked = peers.map(|own| (xxh3_64(own.base_url().as_bytes()), own.base_url()));
-        let ranked: BTreeSet<_> = ranked.collect();
-        let first = ranked.into_iter().take(count as usize);
-        let urls: Vec<_> = first.map(|(_, url)| url.to_owned()).collect();
-        let (follows, list) = (has(&urls), Arc::downgrade(live));
-        let shown = urls.clone();
-        let own = Followed { list, count, urls };
-        let before = self.followed.insert(model.to_owned(), own);
-        if before.is_none_or(|before| before.urls != shown) {
-            let shown: Vec<_> = shown
-                .iter()
-                .map(|url| Endpoint::redacted_url(url))
-                .collect();
-            info!("The `shadow` of {model} follows these live workers: {shown:?}");
-        }
-        follows
+            set
+        });
+        kept.collect()
     }
 
     /// `held` is what one copy keeps, in bytes. Behind a set's bounds `copy` judges the request.
@@ -357,6 +327,10 @@ impl RequestCopy {
         // Reads the worker list as it is now: a worker that turned live since the live send gets
         // no copy.
         let list = copies.list(pair.set, &self.model).ok_or("no_worker")?;
+        let of_a_name = !pair.set.name.is_empty();
+        if of_a_name && engine.needs_ring(&[Phase::Single]) {
+            list.fill_hash_ring(None);
+        }
         let placed = placement::with_copy_request(
             engine,
             &list,
@@ -364,14 +338,19 @@ impl RequestCopy {
             &self.model,
             &inputs,
             self.stated,
-            |request| match engine.place(request) {
-                Ok(placement) => Placed::try_from(placement).map_err(|_| "refused"),
-                Err(Unplaced::Shed {
-                    reason: ShedReason::NoEndpoints,
-                    emptied_by,
-                    ..
-                }) if emptied_by != TARGET_WORKER => Err("no_worker"),
-                Err(_) => Err("refused"),
+            |request| {
+                if of_a_name && engine.names_a_worker(request) {
+                    return Err("refused");
+                }
+                match engine.place(request) {
+                    Ok(placement) => Placed::try_from(placement).map_err(|_| "refused"),
+                    Err(Unplaced::Shed {
+                        reason: ShedReason::NoEndpoints,
+                        emptied_by,
+                        ..
+                    }) if emptied_by != TARGET_WORKER => Err("no_worker"),
+                    Err(_) => Err("refused"),
+                }
             },
         )?;
         let worker = placed.worker();

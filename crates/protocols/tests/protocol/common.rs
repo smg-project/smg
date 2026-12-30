@@ -1629,7 +1629,8 @@ fn agents_messages_request() -> Value {
             ] },
             { "role": "user", "content": [
                 { "type": "tool_result", "tool_use_id": "toolu_1", "is_error": false,
-                    "content": [{ "type": "text", "text": "main.rs" }],
+                    "content": [{ "type": "text", "text": "main.rs" }, { "type": "image",
+                        "source": { "type": "base64", "media_type": "image/png", "data": "AA==" } }],
                     "cache_control": { "type": "ephemeral" } }
             ] }
         ],
@@ -1655,7 +1656,9 @@ fn agents_chat_request() -> Value {
         "stream_options": { "include_usage": true },
         "messages": [
             { "role": "system", "content": "You are a coding agent." },
-            { "role": "user", "content": [{ "type": "text", "text": "List the files." }] },
+            { "role": "user", "content": [{ "type": "text", "text": "List the files." },
+                { "type": "image_url", "image_url": { "url": "data:image/png;base64,AA==",
+                    "detail": "low", "max_long_side_pixel": 504 } }] },
             { "role": "assistant", "content": null, "reasoning_content": "I should look.",
                 "tool_calls": [{ "id": "call_1", "type": "function",
                     "function": { "name": "bash", "arguments": "{\"command\":\"ls\"}" } }] },
@@ -2104,13 +2107,23 @@ fn a_tool_of_the_kind_of_a_block_is_unjudged() {
 }
 
 #[test]
+fn an_image_is_harmless_where_the_body_holds_all_of_them() {
+    let image = |url: &str| json!({ "type": "image", "source": { "type": "url", "url": url } });
+    let turn = |parts: Value| json!({ "messages": [{ "role": "user", "content": parts }] });
+    let held = image("data:image/png;base64,AA==");
+    let mixed = json!([held, image("https://files.example/a")]);
+    assert_second_sends(SecondSend::Harmless, [("messages", turn(json!([held])))]);
+    assert_second_sends(SecondSend::Unjudged, [("messages", turn(mixed))]);
+}
+
+#[test]
 fn everything_else_is_unjudged() {
     let turn = |part: Value| json!({ "messages": [{ "role": "user", "content": [part] }] });
     let image = |source: Value| turn(json!({ "type": "image", "source": source }));
     let picture = |url: &str| turn(json!({ "type": "image_url", "image_url": { "url": url } }));
     let tools = |tool: Value| json!({ "tools": [{ "name": "f", "input_schema": { "type": "object" } }, tool] });
     let remote = json!({ "type": "url", "url": "https://files.example/a?signature=s" });
-    let held = json!({ "type": "base64", "media_type": "image/png", "data": "AA==" });
+    let held = json!({ "type": "base64", "media_type": "application/pdf", "data": "AA==" });
     let none = json!({});
     assert_second_sends(
         SecondSend::Unjudged,
@@ -2121,7 +2134,7 @@ fn everything_else_is_unjudged() {
             ("rerank", none.clone()),
             ("responses", none.clone()),
             ("count tokens", none),
-            // Media, wherever it is held.
+            // Media, but for an image that the body holds.
             ("messages", image(remote.clone())),
             ("messages", image(held.clone())),
             (
@@ -2143,7 +2156,8 @@ fn everything_else_is_unjudged() {
                 "content": [{ "type": "image", "source": held }] })),
             ),
             ("chat", picture("https://files.example/a?signature=s")),
-            ("chat", picture("data:image/png;base64,AA==")),
+            ("chat", picture("file:///data/a.png")),
+            ("chat", picture("data:application/pdf;base64,AA==")),
             (
                 "chat",
                 turn(

@@ -12,7 +12,7 @@ const BESIDE_A_NAME: &str = "a request that names its profile beside a `shadow`"
 const BESIDE_A_MATCH: &str = "a match by more than the model in a document with a `shadow`";
 const APART: &str = "a set of workers apart from that `shadow`'s: the two lists must give one key two different values, as `lane=live` and `lane=trial` do";
 const SHARE: &str =
-    "a share from 1 to 100: a `shadow` with no `labels` writes this or `live_workers`";
+    "a share from 1 to 100: a `shadow` with no `labels` writes this, or `live_workers` where its binding has none either";
 const ONE_AMOUNT: &str = "written alone: a `shadow` has a `percent` or `live_workers`";
 const LIVE_BY_LABELS: &str = "a `shadow` with `live_workers` on a binding with `labels`";
 const ONE_VALUE: &str = "a list that a worker can carry whole: it has one value of a key";
@@ -107,9 +107,8 @@ pub(super) fn check_shadows(
 #[cfg(feature = "in-process")]
 impl PolicySpec {
     /// The document of the engine that places the copies, or `None` where no binding has a
-    /// `shadow`. It holds no live binding, so that engine can pick no live worker, and no
-    /// admission, so a copy waits nowhere and is charged to nobody. Validate it as it is: written
-    /// out and read again, it no longer says whose it is.
+    /// `shadow`. It holds no live binding, and no admission, so a copy waits nowhere and is charged
+    /// to nobody. Validate it as it is: written out and read again, it no longer says whose it is.
     #[must_use]
     pub fn for_copies(&self) -> Option<Self> {
         let copied = |binding: &BindingSpec| {

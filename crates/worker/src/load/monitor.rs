@@ -4141,8 +4141,9 @@ async fn poll_group<G: Generation>(
         let (kind, wire) = (group_key.worker_type, group_key.connection_mode);
         let live = registry.get_workers_filtered(Some(model), Some(kind), Some(wire), None, false);
         // The model's shadow workers are in no list of it, and their copies are placed by load too.
-        let sets = registry.shadow_sets(model).into_iter();
-        let shadows = sets.flat_map(|(_, set)| set.members().to_vec());
+        let sets = registry.shadow_sets(model);
+        let sets = sets.iter().flat_map(|sets| sets.values());
+        let shadows = sets.flat_map(|set| set.members().to_vec());
         let shadows = shadows.filter(|w| *w.worker_type() == kind && *w.connection_mode() == wire);
         live.into_iter()
             .chain(shadows)
@@ -6322,6 +6323,33 @@ mod native_loads_tests {
         fn polls(&self, worker: &dyn Worker) -> bool {
             worker.url() != self.0
         }
+    }
+
+    #[tokio::test]
+    async fn a_shadow_worker_is_asked_for_its_load_as_a_live_one_is() {
+        let live = spawn_engine(StatusCode::OK, NATIVE_BODY).await;
+        let shadow = spawn_engine(StatusCode::OK, NATIVE_BODY).await;
+        let (registry, monitor) = monitor_with_readers(LoadReaders::Blind);
+        registry.register(gauge_worker(&live.url)).unwrap();
+        let labelled = BasicWorkerBuilder::new(&shadow.url)
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Http)
+            .runtime_type(RuntimeType::Vllm)
+            .model(ModelCard::new("a"))
+            .label(crate::labels::SHADOW_LABEL, "new")
+            .health_config(HealthCheckConfig {
+                disable_health_check: true,
+                ..Default::default()
+            });
+        registry.register(Arc::new(labelled.build())).unwrap();
+        let key = WorkerGroupKey {
+            model_id: "a".to_string(),
+            worker_type: WorkerType::Regular,
+            connection_mode: ConnectionMode::Http,
+        };
+        poll_group_once(&monitor, &key, Duration::from_secs(1), Instant::now()).await;
+        let loads = monitor.load_state.snapshot();
+        assert!(loads.get(&live.url).is_some() && loads.get(&shadow.url).is_some());
     }
 
     #[tokio::test]
