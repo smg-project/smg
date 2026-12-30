@@ -1909,6 +1909,7 @@ async fn await_prepared_prefill(
     limits: PreparedDeadline,
 ) -> Result<StreamResult, FailedEncode> {
     let deadline = limits.layout;
+    let expired = || encode_verdict(limits.expired());
     let (failure, prefill_error) = tokio::select! {
         biased;
         result = prefill => match result {
@@ -1923,16 +1924,17 @@ async fn await_prepared_prefill(
         },
         failure = encode_dispatch_failed(Some(&mut race.watch)) => (failure, None),
         // Neither the layout timer nor the encoder's own timeout is a prefill sample.
-        () = tokio::time::sleep_until(deadline) => return Ok(Err(encode_verdict(limits.expired()))),
+        () = tokio::time::sleep_until(deadline) => return Ok(Err(expired())),
     };
-    // Neither a refusal nor an encoder timeout can reopen an expired layout.
-    if prepared_budget_spent(deadline)
-        && (matches!(failure, EncodeDispatchFailure::Refused { .. })
-            || matches!(&failure, EncodeDispatchFailure::Status(s) if s.code() == tonic::Code::DeadlineExceeded))
-    {
-        return Ok(Err(
-            prefill_error.unwrap_or_else(|| encode_verdict(limits.expired()))
-        ));
+    if prepared_budget_spent(deadline) {
+        match &failure {
+            // A confirmed refusal accounts for the receiver abort. A timeout alone does not.
+            EncodeDispatchFailure::Refused { .. } => return Ok(Err(expired())),
+            EncodeDispatchFailure::Status(s) if s.code() == tonic::Code::DeadlineExceeded => {
+                return Ok(Err(prefill_error.unwrap_or_else(expired)));
+            }
+            _ => {}
+        }
     }
     let verdict = race.verdict(&failure);
     match failure {
@@ -4312,13 +4314,21 @@ pub(crate) mod tests {
         };
         // The encoder RPC can expire a fraction of a millisecond before the layout timer.
         tokio::time::advance(Duration::from_micros(99_500)).await;
-        for reply in [Some(timeout), None, Some(refused)] {
+        for reply in [Some(refused), Some(timeout), None] {
+            let cascade = matches!(reply, Some(EncodeDispatchFailure::Refused { .. }));
             tx.send_replace(reply);
             let failed: SideDispatch = Box::pin(async { Err(tonic::Status::not_found("prefill")) });
             let result =
                 tokio::time::timeout_at(at, await_prepared_prefill(failed, &mut race, limits))
                     .await;
-            assert!(matches!(result, Ok(Ok(Err(s))) if s.code() == tonic::Code::NotFound));
+            let Ok(Ok(Err(status))) = result else {
+                panic!("expected a terminal verdict")
+            };
+            if cascade {
+                assert_encode_timeout(&workers, &status, "call_upstream_timeout");
+            } else {
+                assert_eq!(status.code(), tonic::Code::NotFound);
+            }
             for (deadline, code) in [(local, "prepared_input"), (limits, "call_upstream_timeout")] {
                 for prefill in [never_answers(), silent(deadline)] {
                     let Ok(Err(status)) =
@@ -5310,7 +5320,14 @@ pub(crate) mod tests {
             tx.send(vec![7]).unwrap();
             attach_decode_layout(*at, rx, decode).await.unwrap();
         }
-        tokio::time::advance(delay).await;
+        tokio::time::advance(delay - Duration::from_micros(500)).await;
+        let mut capped = jobs[0].0.clone();
+        let timeout = tonic::Status::deadline_exceeded("ack");
+        capped.watch = watch::channel(Some(EncodeDispatchFailure::Status(Box::new(timeout)))).1;
+        let mut race = encode_race(workers.prefill_worker().unwrap(), capped);
+        let error = race.failed_verdict().await.unwrap();
+        assert_encode_timeout(&workers, &error, "call_upstream_timeout");
+        tokio::time::advance(Duration::from_micros(500)).await;
         tokio::time::resume();
         for (watch, _) in jobs {
             let race = encode_race(workers.prefill_worker().unwrap(), watch);
