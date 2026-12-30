@@ -5143,11 +5143,11 @@ async fn partial_load_keys_still_release_finished_generation_requests() {
     assert!(output.finished());
     assert_eq!(output.output_ids, vec![42]);
     assert!(
-        tokio::time::timeout(TIMEOUT, stream.next())
+        tokio::time::timeout(TIMEOUT, stream.receiver.recv())
             .await
-            .expect("stream closes")
+            .expect("registry drops the request's sender")
             .is_none(),
-        "stream must end cleanly after terminal output"
+        "the registry must retire the request after its terminal output"
     );
     assert!(
         !client.inner.routing.lock().has_inflight("req-1"),
