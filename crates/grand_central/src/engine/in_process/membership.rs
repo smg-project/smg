@@ -539,8 +539,10 @@ impl InProcess {
             }
             None => (follow.unread, follow.late) = (true, true),
         }
-        if follow.waiting() == 0 {
+        // A change of a worker's state owes nothing.
+        if follow.waiting() == 0 && !follow.owed.is_empty() {
             self.fill_owed(follow);
+            self.recheck();
         }
     }
 

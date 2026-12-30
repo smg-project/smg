@@ -31,7 +31,7 @@ pub(crate) fn decide(
     cx: &Constraints<'_>,
     shadow: (u32, ShadowRows, Lends<'_>),
 ) -> (Decision, Shadow) {
-    facts.now_micros = live.now_micros;
+    live.date(facts);
     if cx.stalled.is_empty() && !shadow.1.shown() {
         decide_as::<false, false>(engine, pool, workers, live, facts, cx, shadow)
     } else {
@@ -48,7 +48,7 @@ pub(crate) fn decide_by_request(
     cx: &Constraints<'_>,
     lends: Lends<'_>,
 ) -> (Decision, Shadow) {
-    facts.now_micros = live.now_micros;
+    live.date(facts);
     let unfound = (u32::MAX, ShadowRows::Apart, lends);
     decide_as::<true, true>(engine, pool, workers, live, facts, cx, unfound)
 }

@@ -57,7 +57,22 @@ fn unread<'a>() -> Prompt<'a> {
 }
 
 fn charge(engine: &InProcess, tenant: &str, body_tokens: u32) -> Result<(), Unplaced> {
-    engine.charge(&mut request_of(tenant), unread, || body_tokens)
+    let charged = engine.charge(&mut request_of(tenant), unread, || body_tokens);
+    charged.map(drop)
+}
+
+fn charged(engine: &InProcess, body_tokens: u32) -> TokenCharge {
+    let charged = engine.charge(&mut request_of("alice"), unread, || body_tokens);
+    let charged = charged.expect("room");
+    charged.expect("a limit of tokens keeps what it charged")
+}
+
+/// Whether `alice` has room for `passes` tokens and none for `over`. Her room lies 500 tokens from
+/// each: 3 seconds of refill in a budget of 10,000 a minute.
+fn assert_room(engine: &InProcess, passes: u32, over: u32) {
+    let refused = charge(engine, "alice", over).expect_err("no room for more");
+    assert!(shed_by_a_limit(&refused), "{refused:?}");
+    assert_eq!(charge(engine, "alice", passes), Ok(()));
 }
 
 /// Told from an engine fault, which refuses a request too.
@@ -114,9 +129,11 @@ fn a_body_is_sized_only_where_its_own_binding_counts_tokens() {
     let engine = InProcess::new(applied(spec));
     let ask = |model| {
         let mut request = PlaceRequest::of(model, WorkerLists::None);
-        engine.charge(&mut request, unread, || {
-            panic!("no limit of `{model}` counts tokens")
-        })
+        engine
+            .charge(&mut request, unread, || {
+                panic!("no limit of `{model}` counts tokens")
+            })
+            .map(drop)
     };
     for _ in 0..2 {
         assert_eq!(ask("batch-1"), Ok(()), "its binding names no admission");
@@ -184,7 +201,7 @@ fn a_declared_retry_is_not_charged_again() {
         (retry.attempt, retry.tried) = (1, tried);
         for _ in 0..3 {
             let charged = engine.charge(&mut retry, unread, || 1);
-            assert_eq!(charged, Ok(()), "tried {}", tried.len());
+            assert!(charged.is_ok(), "tried {}", tried.len());
         }
     }
     let second = charge(&engine, "alice", 1);
@@ -206,7 +223,7 @@ fn one_spec_answers_a_whole_charge() {
     let mut long = Prompt::NONE;
     long.tokens = Some(&[7; 8]);
     let first = engine.charge(&mut request_of("alice"), || long, || 8);
-    assert_eq!(first, Ok(()));
+    assert!(first.is_ok());
     let reloading = || {
         let mut open = spec_of(2, limits);
         open["bindings"] = json!([{ "match": { "model": "*" }, "profile": "p" }]);
@@ -216,7 +233,7 @@ fn one_spec_answers_a_whole_charge() {
     let over = engine.charge(&mut request_of("alice"), reloading, || 8);
     assert!(over.is_err(), "the first spec's budget is spent");
     let again = engine.charge(&mut request_of("alice"), || long, || 8);
-    assert_eq!(again, Ok(()), "the later spec limits nobody");
+    assert_eq!(again, Ok(None), "the later spec limits nobody");
 }
 
 #[test]
@@ -249,4 +266,105 @@ fn a_panic_of_the_host_while_it_sizes_a_body_is_its_own() {
     let faults = engine.held.decisions.load(Ordering::Relaxed);
     assert_eq!(faults, 0, "no fault of the engine");
     assert_eq!(charge(&engine, "alice", 100), Ok(()), "nothing was charged");
+}
+
+#[test]
+fn the_first_call_takes_the_place_of_the_estimate_and_a_further_one_is_added() {
+    let limits = json!([{ "tokens_per_minute": 10_000, "mode": "enforce" }]);
+    for (estimate, calls, (passes, over)) in [
+        // Over the first call, and under it.
+        (9_000, &[(1_000, 500, 0)][..], (8_000, 9_000)),
+        (10, &[(1_000, 500, 0)], (8_000, 9_000)),
+        // A further call gives nothing back, though it is under the estimate too.
+        (9_000, &[(1_000, 500, 0), (2_000, 1_000, 0)], (5_000, 6_000)),
+        (
+            9_000,
+            &[(1_000, 0, 0), (1_000, 0, 0), (1_000, 0, 0)],
+            (6_500, 7_500),
+        ),
+        // A call that states no usage keeps the estimate, and the next one is added.
+        (5_000, &[(0, 0, 0), (1_000, 500, 0)], (3_000, 4_000)),
+        // No input is stated: the estimate of it stands, the output is added.
+        (5_000, &[(0, 2_000, 0)], (2_500, 3_500)),
+        (5_000, &[], (4_500, 5_500)),
+    ] {
+        let engine = engine(limits.clone());
+        let mut kept = charged(&engine, estimate);
+        for (tokens_in, tokens_out, tokens_cached) in calls {
+            engine.correct(&mut kept, *tokens_in, *tokens_out, *tokens_cached);
+        }
+        assert_room(&engine, passes, over);
+    }
+}
+
+#[test]
+fn a_call_is_counted_in_the_budget_of_each_kind() {
+    let limit =
+        |kind: &str| json!([{ format!("{kind}_tokens_per_minute"): 10_000, "mode": "enforce" }]);
+    // The cached and the output budget take no estimate: they refuse only when in debt.
+    for (kind, calls, debt) in [
+        ("cached", &[(9_000, 9_000, 6_000)][..], false),
+        ("cached", &[(9_000, 0, 6_000), (9_000, 0, 6_000)], true),
+        ("output", &[(9_000, 6_000, 0)], false),
+        ("output", &[(9_000, 6_000, 0), (9_000, 6_000, 0)], true),
+    ] {
+        let engine = engine(limit(kind));
+        let mut kept = charged(&engine, 9_000);
+        for (tokens_in, tokens_out, tokens_cached) in calls {
+            engine.correct(&mut kept, *tokens_in, *tokens_out, *tokens_cached);
+        }
+        let refused = charge(&engine, "alice", 1).is_err();
+        assert_eq!(refused, debt, "{kind}, {} calls", calls.len());
+    }
+    let engine = engine(limit("uncached"));
+    let mut kept = charged(&engine, 9_000);
+    engine.correct(&mut kept, 9_000, 9_000, 8_000);
+    engine.correct(&mut kept, 9_000, 9_000, 8_000);
+    assert_room(&engine, 7_500, 8_500);
+}
+
+/// As for a worker's request sent under an earlier spec.
+#[test]
+fn a_charge_under_an_earlier_spec_stands_as_it_was_made() {
+    let limits = json!([{ "tokens_per_minute": 10_000, "mode": "enforce" }]);
+    for ahead in [false, true] {
+        let engine = engine(limits.clone());
+        let mut kept = charged(&engine, 5_000);
+        if ahead {
+            engine.correct(&mut kept, 1_000, 0, 0);
+        }
+        let later = applied(spec_of(2, limits.clone()));
+        engine.apply(later).expect("a later spec");
+        engine.correct(&mut kept, 1, 9_000, 0);
+        let (passes, over) = if ahead {
+            (8_500, 9_500)
+        } else {
+            (4_500, 5_500)
+        };
+        assert_room(&engine, passes, over);
+    }
+}
+
+/// Its first road charged it an estimate that this one cannot know, so nothing is given back.
+#[test]
+fn a_request_that_paid_already_is_corrected_upward_alone() {
+    let engine = engine(json!([{ "tokens_per_minute": 10_000, "mode": "enforce" }]));
+    assert_eq!(charge(&engine, "alice", 4_000), Ok(()));
+    let paid = Cell::new(Some(Arc::from("limited")));
+    let mut handed = request_of("alice");
+    handed.paid_admission = Some(&paid);
+    let kept = engine.charge(&mut handed, unread, || 4_000);
+    let mut kept = kept.expect("it paid").expect("a limit of tokens");
+    engine.correct(&mut kept, 1_000, 0, 0);
+    engine.correct(&mut kept, 1_000, 1_000, 0);
+    assert_room(&engine, 3_500, 4_500);
+}
+
+#[test]
+fn only_a_limit_of_tokens_keeps_a_charge() {
+    let engine = engine(json!([{ "requests_per_minute": 9, "mode": "enforce" }]));
+    let charged = engine.charge(&mut request_of("alice"), unread, || 1);
+    assert_eq!(charged, Ok(None));
+    let mut unlimited = PlaceRequest::of("batch-1", WorkerLists::None);
+    assert_eq!(engine.charge(&mut unlimited, unread, || 1), Ok(None));
 }

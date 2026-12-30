@@ -1975,10 +1975,9 @@ async fn build_chat_components(
 ) -> (Arc<RequestPipeline>, Arc<SharedComponents>) {
     use std::time::Duration;
 
-    use crate::{
-        config::PolicyConfig,
-        policies::PolicyRegistry,
-        routers::grpc::{
+    use crate::routers::{
+        common::placement::tests::placing,
+        grpc::{
             mode::Mode,
             pipeline::{Endpoint, PipelineDeps},
             regular::symphony::template::Templates,
@@ -1993,7 +1992,7 @@ async fn build_chat_components(
 
     let deps = PipelineDeps::new(
         Arc::clone(&worker_registry),
-        Arc::new(PolicyRegistry::new(PolicyConfig::Random)),
+        Arc::new(placing("random")),
         None,
         None,
         Duration::from_secs(60),
