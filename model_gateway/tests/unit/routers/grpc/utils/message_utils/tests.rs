@@ -1673,6 +1673,77 @@ fn jinja(template: &str) -> llm_tokenizer::TiktokenTokenizer {
 }
 
 #[test]
+fn qwen4_messages_preserves_explicit_between_tools_and_disabled_toggles() {
+    const QWEN4: &str = "\
+{%- set enable_thinking = enable_thinking | default(none) -%}\
+{%- set reasoning_effort = reasoning_effort | default(none) -%}\
+{%- if reasoning_effort is not none and reasoning_effort not in ('xhigh', 'high', 'low', 'off') -%}\
+{{- raise_exception('bad effort ' ~ reasoning_effort) -}}\
+{%- endif -%}\
+{%- if enable_thinking is none -%}\
+{%- set effort = reasoning_effort if reasoning_effort is not none else 'high' -%}\
+{%- elif enable_thinking -%}\
+{%- if reasoning_effort == 'off' -%}{{- raise_exception('conflict') -}}{%- endif -%}\
+{%- set effort = reasoning_effort if reasoning_effort is not none else 'high' -%}\
+{%- else -%}\
+{%- if reasoning_effort is not none and reasoning_effort != 'off' -%}{{- raise_exception('conflict') -}}{%- endif -%}\
+{%- set effort = 'off' -%}\
+{%- endif -%}effort={{ effort }}:<think>{% if effort == 'off' %}</think>{% endif %}";
+    let tokenizer = jinja(QWEN4);
+    for (body, expected) in [
+        (
+            json!({
+                "model": "qwen4", "max_tokens": 16,
+                "messages": [{"role": "user", "content": "hi"}],
+                "output_config": {"effort": "medium"}
+            }),
+            Some("effort=high:<think>"),
+        ),
+        (
+            json!({
+                "model": "qwen4", "max_tokens": 16,
+                "messages": [{"role": "user", "content": "hi"}],
+                "thinking": {"type": "enabled", "budget_tokens": 1024},
+                "output_config": {"effort": "max"}
+            }),
+            Some("effort=xhigh:<think>"),
+        ),
+        (
+            json!({
+                "model": "qwen4", "max_tokens": 16,
+                "messages": [{"role": "user", "content": "hi"}],
+                "thinking": {"type": "between_tools"},
+                "output_config": {"effort": "high"}
+            }),
+            None,
+        ),
+        (
+            json!({
+                "model": "qwen4", "max_tokens": 16,
+                "messages": [{"role": "user", "content": "hi"}],
+                "thinking": {"type": "disabled"},
+                "output_config": {"effort": "high"}
+            }),
+            None,
+        ),
+    ] {
+        let req: CreateMessageRequest = serde_json::from_value(body).unwrap();
+        let res = process_messages(
+            &req,
+            &tokenizer,
+            None,
+            None,
+            MediaPartOrder::MediaFirst,
+            ProviderProfile::Generic,
+        );
+        match expected {
+            Some(want) => assert_eq!(res.unwrap().0.text, want),
+            None => assert!(res.is_err(), "{res:?}"),
+        }
+    }
+}
+
+#[test]
 fn trailing_text_with_tool_use_is_a_closed_turn() {
     let request = ending_with(json!({"role": "assistant", "content": [
         {"type": "text", "text": "Sure"},

@@ -2679,7 +2679,11 @@ fn prepare_chat_template(
         tools,
         forced_calls: forced_calls.flatten(),
         kwargs,
-        thinking: resolve_template_thinking(request, provider),
+        thinking: if tokenizer.native_reasoning_effort_off_values().is_empty() {
+            resolve_template_thinking(request, provider)
+        } else {
+            request.thinking_toggle()
+        },
         add_generation_prompt: if continues {
             !native_continuation
         } else {
