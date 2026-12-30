@@ -2129,6 +2129,10 @@ fn an_image_is_harmless_where_the_body_holds_all_of_them() {
         ("chat", turn(json!([picture("data:video/mp4;base64,AA==")]))),
         ("messages", turn(source("application/pdf"))),
         ("generate", json!({ "image_data": held })),
+        (
+            "chat",
+            turn(json!([{ "type": "image", "source": { "type": "url", "url": [] } }])),
+        ),
     ];
     assert_second_sends(SecondSend::Unjudged, not_held);
 }

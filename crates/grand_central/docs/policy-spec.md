@@ -2790,7 +2790,7 @@ To keep it from such a worker, register the worker by `POST /workers` with a key
 - **Text:** chat, `/v1/messages`, completions and `/generate` (naming a model) over HTTP, with text or token ids, sampling, and a response format.
 
 - **Images that the body holds, in chat and `/v1/messages`:** as base64 with an `image/` type, or as a `data:image/` URL.
-  Many are larger than `--max-buffered-request-bytes` lets a copied body be, 1 MiB by default: raise it for them.
+  Where the gateway can pass a body on unread, one over `--max-buffered-request-bytes` (1 MiB by default) gets no copy: raise it for larger images.
 
 - **Tools that the client runs:** a chat tool of the type `function`, and a tool of `/v1/messages` that is `custom` or has no type.
   Their calls go along, and their results as text or as such images.

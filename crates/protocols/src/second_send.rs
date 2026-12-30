@@ -50,10 +50,10 @@ fn plain(place: &str, value: &Value) -> bool {
     match value {
         _ if place == "off" => *value == false,
         // The server decodes a `data:` URL; any other it would fetch once more.
-        Value::String(own) if place.ends_with('*') => {
+        _ if place.ends_with('*') => {
             let head = place.trim_end_matches('*');
-            own.get(..head.len())
-                .is_some_and(|own| own.eq_ignore_ascii_case(head))
+            let own = value.as_str().and_then(|own| own.get(..head.len()));
+            own.is_some_and(|own| own.eq_ignore_ascii_case(head))
         }
         _ if place.contains('|') => place.split('|').skip(1).any(|own| *value == own),
         Value::Array(items) => items.iter().all(|item| plain(place, item)),
