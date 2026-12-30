@@ -1498,6 +1498,11 @@ const ONE_CALL_OF: &[(&str, &str, &str)] = &[
         "<tool_call>\n<function=get_weather>\n<parameter=city>Paris</parameter>\n</function>\n</tool_call>",
     ),
     (
+        "qwen3_tagged_direct",
+        "",
+        "<tool_call><function=get_weather><parameter=city>Paris</parameter></function></tool_call>",
+    ),
+    (
         "seed_oss",
         "\n",
         "<seed:tool_call>\n<function=get_weather>\n<parameter=city>Paris</parameter>\n</function>\n</seed:tool_call>",

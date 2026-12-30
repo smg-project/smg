@@ -9,7 +9,7 @@ use serde_json::{json, Value};
 use super::{
     calls,
     schema::{self, shape, Definitions},
-    CallMarkers, Count, Grammar, WayIn,
+    CallMarkers, Count, Grammar, Tag, WayIn,
 };
 use crate::{
     format::Whitespace,
@@ -34,16 +34,18 @@ pub(super) fn calls(
         placement,
         call_exits: &markers.call_exits,
     };
-    let calls = if spelling == Spelling::Json && placement == Placement::Direct {
+    let calls = if values.framing_optional() {
         let mut functions: Vec<Grammar> = tools
             .iter()
             .map(|tool| {
-                Grammar::Sequence(vec![
-                    Grammar::ConstString(format!("{FUNCTION_OPEN}{}>", tool.function.name)),
-                    optional_newline(),
-                    arguments(&values, tool.function.parameters_schema(), true),
-                    Grammar::ConstString(FUNCTION_CLOSE.to_string()),
-                ])
+                Grammar::Tag(Tag::new(
+                    format!("{FUNCTION_OPEN}{}>", tool.function.name),
+                    Grammar::Sequence(vec![
+                        optional_newline(),
+                        arguments(&values, tool.function.parameters_schema()),
+                    ]),
+                    FUNCTION_CLOSE,
+                ))
             })
             .collect();
         let body = match functions.len() {
@@ -86,6 +88,12 @@ struct Slot {
 }
 
 impl Values<'_> {
+    /// `qwen3_tagged_direct` reads MiMo V2.5, which writes a newline after each framing tag, and
+    /// the V2.6 line, which writes none, so its tag takes either.
+    fn framing_optional(&self) -> bool {
+        self.spelling == Spelling::Json && self.placement == Placement::Direct
+    }
+
     /// A parameter's opener ends the value at its word, before its `=`: a model that runs on writes
     /// the word first, and a stop at the `=` would leave the word in the value.
     fn text(&self) -> Slot {
@@ -157,12 +165,13 @@ fn call(
 ) -> (String, Grammar, String) {
     (
         format!("{}\n{FUNCTION_OPEN}{name}>\n", markers.call_open),
-        arguments(values, parameters, false),
+        arguments(values, parameters),
         format!("{FUNCTION_CLOSE}\n{}", markers.call_close),
     )
 }
 
-fn arguments(values: &Values<'_>, parameters: &Value, optional_end_newline: bool) -> Grammar {
+fn arguments(values: &Values<'_>, parameters: &Value) -> Grammar {
+    let optional_end_newline = values.framing_optional();
     let parameter = |key: &str, property: &Value, definitions: Definitions<'_>| {
         argument(
             Grammar::ConstString(key.to_string()),
@@ -171,7 +180,7 @@ fn arguments(values: &Values<'_>, parameters: &Value, optional_end_newline: bool
         )
     };
     schema::arguments(parameters, parameter, || {
-        Grammar::Star(Box::new(any_argument(values, optional_end_newline)))
+        Grammar::Star(Box::new(any_argument(values)))
     })
 }
 
@@ -199,11 +208,11 @@ fn argument(key: Grammar, slot: Slot, optional_end_newline: bool) -> Grammar {
     Grammar::Sequence(elements)
 }
 
-fn any_argument(values: &Values<'_>, optional_end_newline: bool) -> Grammar {
+fn any_argument(values: &Values<'_>) -> Grammar {
     let key = Grammar::AnyText {
         excludes: vec![">".to_string()],
     };
-    argument(key, values.text(), optional_end_newline)
+    argument(key, values.text(), values.framing_optional())
 }
 
 #[cfg(test)]
@@ -377,29 +386,12 @@ mod tests {
         );
         assert_eq!(seed_slots[1], slot("days", days.clone()));
 
-        let direct = formats::qwen3(CallSyntax::Tagged(Spelling::Json, Placement::Direct));
-        let payload = direct
+        let direct = formats::qwen3(CallSyntax::Tagged(Spelling::Json, Placement::Direct))
             .grammar(&weather_tools(), false, false)
             .expect("a grammar")
             .payload();
-        let tag = &payload["format"]["tags"][0];
-        assert_eq!(tag["begin"], "<tool_call>");
-        assert_eq!(tag["end"], "</tool_call>");
-        assert_eq!(tag["content"]["elements"][0], newline);
-        assert_eq!(tag["content"]["elements"][2], newline);
-        let fns = tag["content"]["elements"][1]["elements"]
-            .as_array()
-            .expect("two tools");
-        assert_eq!(
-            fns[0]["elements"][0],
-            value!({"type": "const_string", "value": "<function=get_weather>"})
-        );
-        assert_eq!(fns[0]["elements"][1], newline);
-        assert_eq!(
-            fns[0]["elements"][3],
-            value!({"type": "const_string", "value": "</function>"})
-        );
-        let slots = fns[0]["elements"][2]["elements"]
+        let slots = direct["format"]["tags"][0]["content"]["elements"][1]["elements"][0]["content"]
+            ["elements"][1]["elements"]
             .as_array()
             .expect("five slots");
         assert_eq!(
@@ -426,17 +418,43 @@ mod tests {
                 newline,
             ]})
         );
-        // Open-empty tool (`ping`) also gets optional newline after `</parameter>`.
-        assert_eq!(fns[1]["elements"][2]["content"]["elements"][5], newline);
-        // Single tool omits the `or` wrapper around the one function.
+    }
+
+    #[test]
+    fn direct_json_placement_leaves_the_framing_newlines_optional() {
+        let newline =
+            value!({"type": "optional", "content": {"type": "const_string", "value": "\n"}});
+        let direct = formats::qwen3(CallSyntax::Tagged(Spelling::Json, Placement::Direct));
+        let payload = direct
+            .grammar(&weather_tools(), false, false)
+            .expect("a grammar")
+            .payload();
+        let tag = &payload["format"]["tags"][0];
+        assert_eq!(tag["begin"], "<tool_call>");
+        assert_eq!(tag["end"], "</tool_call>");
+        assert_eq!(tag["content"]["elements"][0], newline);
+        assert_eq!(tag["content"]["elements"][2], newline);
+        let choice = &tag["content"]["elements"][1];
+        assert_eq!(choice["type"], "or");
+        let fns = choice["elements"].as_array().expect("two tools");
+        assert_eq!(fns[0]["type"], "tag");
+        assert_eq!(fns[0]["begin"], "<function=get_weather>");
+        assert_eq!(fns[0]["end"], "</function>");
+        assert_eq!(fns[0]["content"]["elements"][0], newline);
+        assert_eq!(fns[1]["type"], "tag");
+        assert_eq!(fns[1]["begin"], "<function=ping>");
+        assert_eq!(fns[1]["end"], "</function>");
+        assert_eq!(
+            fns[1]["content"]["elements"][1]["content"]["elements"][5],
+            newline
+        );
         let one = direct
             .grammar(&weather_tools()[..1], true, false)
             .expect("a grammar")
             .payload();
-        assert_eq!(
-            one["format"]["tags"][0]["content"]["elements"][1]["type"],
-            "sequence"
-        );
+        let single = &one["format"]["tags"][0]["content"]["elements"][1];
+        assert_eq!(single["type"], "tag");
+        assert_eq!(single["begin"], "<function=get_weather>");
     }
 
     #[test]
