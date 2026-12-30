@@ -779,7 +779,7 @@ fn with_live_worker(
     f: impl FnOnce(&Arc<dyn Worker>),
 ) -> bool {
     match worker.as_any().downcast_ref::<BasicWorker>() {
-        Some(basic) => basic.with_liveness_target(runtime, worker, need_target, f),
+        Some(basic) => basic.with_liveness_target(runtime, worker, need_target, true, f),
         None => {
             f(worker);
             true
@@ -900,28 +900,39 @@ pub fn on_request_transport_failure(worker: &Arc<dyn Worker>, cause: &'static st
     let (Some(rt), Ok(tokio)) = (worker.runtime_state(), Handle::try_current()) else {
         return;
     };
-    let mut started = false;
-    move_cooldown(&rt, worker, || {
-        started = rt.extend_transport_cooldown();
+    let _defer = WorkerRuntime::defer_readiness_notifications();
+    let mut timer = CooldownTimer(None);
+    move_cooldown(&rt, worker, true, || {
+        let started = rt.extend_transport_cooldown();
+        if started {
+            timer.0 = Some((Arc::clone(worker), Arc::clone(&rt)));
+        }
         started
     });
-    if started {
+    if timer.0.is_some() {
+        // Outside the lock: a runtime that is shut down drops the timer at once, which takes it.
+        tokio.spawn(timer.run());
         warn!(
             worker_url = %worker.redacted_url(),
             cause,
             "Worker out of routing after a request failed with its transport"
         );
-        // Outside the lock: a runtime that is shut down drops the timer at once, which takes it.
-        tokio.spawn(CooldownTimer(Some((Arc::clone(worker), rt))).run());
     }
 }
 
-/// Runs `moves` and publishes when it says so, if `worker` still speaks for the connection that a
-/// cooldown is of. A replacement with a connection of its own puts itself in place and then clears
-/// the cooldown, under the lock that this holds from the check to the publish.
-fn move_cooldown(rt: &Arc<WorkerRuntime>, worker: &Arc<dyn Worker>, moves: impl FnOnce() -> bool) {
+/// Runs `moves` and publishes when it says so, while the runtime is not retired; with `match_slot`,
+/// only while `worker` still speaks for the current connection.
+fn move_cooldown(
+    rt: &Arc<WorkerRuntime>,
+    worker: &Arc<dyn Worker>,
+    match_slot: bool,
+    moves: impl FnOnce() -> bool,
+) {
+    let Some(basic) = worker.as_any().downcast_ref::<BasicWorker>() else {
+        return;
+    };
     let _liveness = rt.liveness_lock();
-    with_live_worker(rt, worker, true, |target| {
+    basic.with_liveness_target(rt, worker, true, match_slot, |target| {
         let _in_flight = rt.begin_routing_mutation();
         let basic = target.as_any().downcast_ref::<BasicWorker>();
         if let Some(basic) = basic.filter(|_| moves()) {
@@ -942,14 +953,15 @@ impl CooldownTimer {
     }
 
     fn end(&mut self, cut: bool) -> Option<Duration> {
-        let (worker, rt) = self.0.as_ref()?;
+        let _defer = WorkerRuntime::defer_readiness_notifications();
+        let (worker, rt) = self.0.take()?;
         let mut left = None;
-        move_cooldown(rt, worker, || {
+        move_cooldown(&rt, &worker, false, || {
             left = rt.end_transport_cooldown(cut);
             left.is_none()
         });
-        if left.is_none() {
-            self.0 = None;
+        if left.is_some() {
+            self.0 = Some((worker, rt));
         }
         left
     }

@@ -1,6 +1,10 @@
 use std::{
     cell::RefCell,
-    sync::{mpsc, Arc},
+    panic::{catch_unwind, AssertUnwindSafe},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc, Arc,
+    },
     time::{Duration, Instant},
 };
 
@@ -16,11 +20,12 @@ use crate::{
             on_request_transport_failure, on_token_progress_at, sweep,
         },
     },
+    model_card::ModelCard,
     runtime::{
         PoolRoutingSummary, PublishedRouting, WorkerReadinessObserver, WorkerRuntime,
         AVAILABLE_CODE, SUMMARY_HOOK,
     },
-    test_support::{no_health_check, BasicWorkerBuilder},
+    test_support::{no_health_check, BasicWorkerBuilder, WorkerRegistry},
     worker::WorkerStatus,
 };
 
@@ -163,8 +168,46 @@ async fn a_newer_failure_moves_the_end_also_as_the_timer_is_due() {
     assert_eq!(reads(&worker), [true; 3]);
 }
 
+fn state_for(rendered: &str, url: &str) -> String {
+    let prefix = format!("smg_worker_state{{worker=\"{url}\",");
+    let series: Vec<_> = rendered
+        .lines()
+        .filter_map(|line| {
+            let (labels, value) = line.strip_prefix(&prefix)?.split_once("} ")?;
+            let field = |name: &str| {
+                let after = labels.split_once(&format!("{name}=\""))?.1;
+                Some(after.split_once('"')?.0.to_owned())
+            };
+            Some((
+                (field("state")?, field("reason")?),
+                value.parse::<f64>().ok()?,
+            ))
+        })
+        .collect();
+    let mut on = series
+        .iter()
+        .filter(|(_, value)| *value == 1.0)
+        .map(|((state, reason), _)| format!("{state}/{reason}"));
+    let current = on.next().expect("one series at 1");
+    assert_eq!(on.next(), None, "two series at 1: {series:?}");
+    assert!(
+        series
+            .iter()
+            .all(|(_, value)| *value == 0.0 || *value == 1.0),
+        "{series:?}"
+    );
+    current
+}
+
+fn shares_slot(a: &Arc<dyn Worker>, b: &Arc<dyn Worker>) -> bool {
+    let a = a.as_any().downcast_ref::<BasicWorker>().expect("basic");
+    let b = b.as_any().downcast_ref::<BasicWorker>().expect("basic");
+    a.engine_connection
+        .slot_ptr_eq(&b.engine_connection.slot_weak())
+}
+
 #[tokio::test(start_paused = true)]
-async fn one_timer_serves_many_failures_and_an_engine_that_replaces_theirs_gets_its_own() {
+async fn one_timer_serves_many_failures_also_across_a_replacement() {
     let timers = || Handle::current().metrics().num_alive_tasks();
     let old = ready("grpc://engine:1");
     for _ in 0..50 {
@@ -175,10 +218,10 @@ async fn one_timer_serves_many_failures_and_an_engine_that_replaces_theirs_gets_
     fail(&same);
     assert_eq!(timers(), 1);
     let new = replaced(&same, built("grpc://engine:1", RuntimeType::Vllm, 3));
-    assert_eq!(reads(&new), [true; 3]);
+    assert_eq!(reads(&new), [false; 3]);
     pass(COOLDOWN / 2).await;
     fail(&new);
-    assert_eq!(timers(), 2, "the first has nothing left to end");
+    assert_eq!(timers(), 1, "one timer serves the replacement too");
     pass(COOLDOWN - MOMENT).await;
     assert_eq!(timers(), 1);
     assert_eq!(reads(&new), [false; 3], "from its own failure on");
@@ -190,8 +233,7 @@ async fn one_timer_serves_many_failures_and_an_engine_that_replaces_theirs_gets_
 /// Nothing reads the workers here: a routing read would publish the end that the timer left out.
 #[tokio::test(start_paused = true)]
 async fn the_end_of_a_cooldown_shows_whoever_replaced_its_worker() {
-    // The one that `current_state` looks for.
-    const URL: &str = "http://worker:8000";
+    const URL: &str = "grpc://worker:8000";
     const OUT: &str = "excluded/unreachable";
     const IN: &str = "available/none";
     let rekeyed = BasicWorkerBuilder::new(URL)
@@ -200,6 +242,8 @@ async fn the_end_of_a_cooldown_shows_whoever_replaced_its_worker() {
         .health_config(no_health_check())
         .api_key("another key")
         .build();
+    assert!(rekeyed.key_check.result().is_ok(), "a valid gRPC key");
+    rekeyed.set_status(WorkerStatus::Ready);
     for (name, new, takes_over) in [
         ("the same", ready(URL), true),
         ("another breaker", built(URL, RuntimeType::Sglang, 5), true),
@@ -209,23 +253,151 @@ async fn the_end_of_a_cooldown_shows_whoever_replaced_its_worker() {
         let recorder = PrometheusBuilder::new().build_recorder();
         let handle = recorder.handle();
         let _recorded = metrics::set_default_local_recorder(&recorder);
-        let shown = || current_state(&handle.render());
+        let shown = || state_for(&handle.render(), URL);
         let old = ready(URL);
         fail(&old);
         assert_eq!(shown(), OUT, "{name}");
         let new = replaced(&old, new);
-        let meanwhile = if takes_over { OUT } else { IN };
-        assert_eq!(shown(), meanwhile, "{name}, replaced");
+        assert_eq!(shares_slot(&new, &old), takes_over, "{name}, slot");
+        assert_eq!(shown(), OUT, "{name}, replaced");
+        let step = Duration::from_secs(1);
+        pass(step).await;
         fail(&old);
-        pass(COOLDOWN - MOMENT).await;
-        assert_eq!(shown(), meanwhile, "{name}, a late failure of the old one");
-        pass(MOMENT).await;
-        assert_eq!(shown(), IN, "{name}, at the end");
+        pass(COOLDOWN - step).await;
+        if takes_over {
+            assert_eq!(shown(), OUT, "{name}, a late failure of the old one");
+            pass(step).await;
+            assert_eq!(shown(), IN, "{name}, at the end");
+        } else {
+            assert_eq!(shown(), IN, "{name}, a late failure of the old one");
+        }
         fail(&new);
         assert_eq!(shown(), OUT, "{name}, its own failure");
         pass(COOLDOWN).await;
         assert_eq!(shown(), IN, "{name}, at the end of its own");
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_replacement_keeps_the_failed_connection_out_through_the_index_swap() {
+    const URL: &str = "grpc://worker:8000";
+    for (name, engine, key) in [
+        ("another key", RuntimeType::Sglang, Some("another key")),
+        ("another engine", RuntimeType::Vllm, None),
+    ] {
+        let registry = Arc::new(WorkerRegistry::new());
+        let build = |runtime, api_key: Option<&str>| {
+            let mut b = BasicWorkerBuilder::new(URL)
+                .connection_mode(ConnectionMode::Grpc)
+                .runtime_type(runtime)
+                .model(ModelCard::new("m"))
+                .health_config(no_health_check());
+            if let Some(key) = api_key {
+                b = b.api_key(key);
+            }
+            let worker = b.build();
+            assert!(worker.key_check.result().is_ok(), "{name}: valid key");
+            worker.set_status(WorkerStatus::Ready);
+            Arc::new(worker) as Arc<dyn Worker>
+        };
+        let old = build(RuntimeType::Sglang, None);
+        let id = registry.register(Arc::clone(&old)).expect("registers");
+        fail(&old);
+        assert_eq!(reads(&old), [false; 3], "{name}");
+
+        let new = build(engine, key);
+        let (reached_rx, resume_tx) = registry.arm_before_model_deindex_pause();
+        let (reg, id_move, new_move) = (Arc::clone(&registry), id.clone(), Arc::clone(&new));
+        let swapping = thread::spawn(move || reg.replace(&id_move, new_move));
+        reached_rx
+            .recv_timeout(STUCK)
+            .expect("replace pauses before model deindex");
+
+        let indexed = registry.get_workers_filtered(Some("m"), None, None, None, false);
+        assert_eq!(indexed.len(), 1, "{name}");
+        assert!(Arc::ptr_eq(&indexed[0], &old), "{name}: old still indexed");
+        assert_eq!(
+            reads(&old),
+            [false; 3],
+            "{name}: failed connection must stay out"
+        );
+        assert_ne!(runtime(&old).published_state(), AVAILABLE_CODE, "{name}");
+
+        resume_tx.send(()).expect("resume replace");
+        assert!(swapping.join().expect("replace finishes"), "{name}");
+
+        let indexed = registry.get_workers_filtered(Some("m"), None, None, None, false);
+        assert_eq!(indexed.len(), 1, "{name}");
+        assert!(Arc::ptr_eq(&indexed[0], &new), "{name}: new now indexed");
+        assert!(!shares_slot(&new, &old), "{name}: new connection slot");
+        assert_eq!(reads(&new), [false; 3], "{name}: finishes cooldown");
+        let step = Duration::from_secs(1);
+        pass(step).await;
+        fail(&old);
+        pass(COOLDOWN - step).await;
+        assert_eq!(reads(&new), [true; 3], "{name}: timer ends it");
+        assert_eq!(runtime(&new).published_state(), AVAILABLE_CODE, "{name}");
+    }
+}
+
+struct OnReady<F: Fn() + Send + Sync>(F);
+
+impl<F: Fn() + Send + Sync> fmt::Debug for OnReady<F> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("OnReady")
+    }
+}
+
+impl<F: Fn() + Send + Sync> WorkerReadinessObserver for OnReady<F> {
+    fn on_readiness_changed(&self) {
+        (self.0)();
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_panicking_readiness_observer_leaves_no_worker_stuck_in_cooldown() {
+    let timers = || Handle::current().metrics().num_alive_tasks();
+
+    // Unwinding on start must still leave the timer running so the cooldown ends.
+    let worker = ready("grpc://panic-start:1");
+    let guard = runtime(&worker).register_readiness_observer(Arc::new(OnReady(|| {
+        panic!("observer failed on start");
+    })));
+    assert!(catch_unwind(AssertUnwindSafe(|| fail(&worker))).is_err());
+    assert_eq!(reads(&worker), [false; 3]);
+    assert_eq!(timers(), 1, "timer spawned before observer unwound");
+    drop(guard);
+    pass(COOLDOWN).await;
+    assert_eq!(reads(&worker), [true; 3]);
+    assert_eq!(timers(), 0);
+
+    // Unwinding on expiry must not cut a fresh cooldown started from the observer.
+    let worker = ready("grpc://panic-end:1");
+    let armed = Arc::new(AtomicBool::new(false));
+    let (seen, observed) = (Arc::clone(&armed), Arc::clone(&worker));
+    let guard = runtime(&worker).register_readiness_observer(Arc::new(OnReady(move || {
+        if seen.load(Ordering::Acquire) && observed.routing_state().eligible() {
+            seen.store(false, Ordering::Release);
+            fail(&observed);
+            panic!("observer failed on expiry");
+        }
+    })));
+    fail(&worker);
+    armed.store(true, Ordering::Release);
+    assert_eq!(timers(), 1);
+    pass(COOLDOWN).await;
+    yield_now().await;
+    assert!(!armed.load(Ordering::Acquire), "expiry observer ran");
+    assert_eq!(
+        reads(&worker),
+        [false; 3],
+        "unwinding timer must not cut the second cooldown"
+    );
+    assert_eq!(timers(), 1);
+    drop(guard);
+    pass(COOLDOWN).await;
+    assert_eq!(reads(&worker), [true; 3]);
+    assert_eq!(timers(), 0);
 }
 
 #[tokio::test(start_paused = true)]
@@ -448,9 +620,12 @@ async fn no_read_lets_in_a_worker_that_a_cooldown_and_another_veto_kept_out_thro
 /// The timer holds the lock from its look at the time to its publish.
 #[tokio::test(start_paused = true)]
 async fn a_failure_that_meets_the_end_of_a_cooldown_waits_and_starts_another() {
+    let timers = || Handle::current().metrics().num_alive_tasks();
     let worker = ready("grpc://engine:1");
-    fail(&worker);
     let rt = runtime(&worker);
+    // Seed the cooldown without a task so only the second failure's fresh timer can end it.
+    assert!(rt.extend_transport_cooldown());
+    assert_eq!(timers(), 0);
     let (failed, failure) = mpsc::channel();
     let (tokio, other) = (Handle::current(), Arc::clone(&worker));
     let timer = rt.liveness_lock();
@@ -464,9 +639,11 @@ async fn a_failure_that_meets_the_end_of_a_cooldown_waits_and_starts_another() {
     end(&worker);
     drop(timer);
     assert_eq!(failure.recv_timeout(STUCK), Ok(()));
+    assert_eq!(timers(), 1, "the second failure started a fresh timer");
     assert_eq!(reads(&worker), [false; 3]);
     pass(COOLDOWN).await;
     assert_eq!(reads(&worker), [true; 3]);
+    assert_eq!(timers(), 0);
 }
 
 #[tokio::test(start_paused = true)]
@@ -521,7 +698,7 @@ async fn a_cooldown_leaves_a_wedge_the_breaker_and_the_status_as_they_were() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_replacement_keeps_the_cooldown_of_its_own_engine_alone() {
+async fn a_replacement_finishes_a_running_cooldown_and_ignores_late_failures() {
     let url = "grpc://engine:1";
     let old = ready(url);
     fail(&old);
@@ -532,25 +709,34 @@ async fn a_replacement_keeps_the_cooldown_of_its_own_engine_alone() {
 
     fail(&same);
     let other = replaced(&same, built(url, RuntimeType::Vllm, 3));
-    assert_eq!(reads(&other), [true; 3], "another engine answers there");
+    assert_eq!(reads(&other), [false; 3], "finishes the running cooldown");
+    let step = Duration::from_secs(1);
+    pass(step).await;
+    fail(&same);
+    pass(COOLDOWN - step).await;
+    assert_eq!(
+        reads(&other),
+        [true; 3],
+        "a late failure of the engine before it did not extend"
+    );
     fail(&same);
     assert_eq!(
         reads(&other),
         [true; 3],
-        "a request of the engine before it"
+        "a late failure of the engine before it does not start one"
     );
     fail(&other);
     assert_eq!(reads(&other), [false; 3]);
 }
 
-#[tokio::test]
-async fn a_failure_that_races_another_engines_replacement_leaves_it_in() {
+#[tokio::test(start_paused = true)]
+async fn a_failure_that_races_another_engines_replacement_still_ends_on_time() {
     let old = ready("grpc://engine:1");
     let new = built("grpc://engine:1", RuntimeType::Vllm, 3);
     let (replaced, replacement) = mpsc::channel();
     let (failed, failure) = mpsc::channel();
     // Between the check that the failure is of the current engine and its cooldown, the
-    // replacement puts itself in place and then goes as far as it can.
+    // replacement puts itself in place and finishes without deadlocking.
     let (rt, before, after) = (runtime(&old), Arc::clone(&old), Arc::clone(&new));
     assert!(rt.liveness_guard.load().is_none());
     let race = move || {
@@ -575,7 +761,10 @@ async fn a_failure_that_races_another_engines_replacement_leaves_it_in() {
     assert_eq!(raced, Ok(true), "the failure raced and ended");
     let taken_over = replacement.recv_timeout(STUCK);
     assert_eq!(taken_over, Ok(true), "the replacement ended");
+    assert_eq!(reads(&new), [false; 3]);
+    pass(COOLDOWN).await;
     assert_eq!(reads(&new), [true; 3]);
+    assert_eq!(runtime(&new).published_state(), AVAILABLE_CODE);
 }
 
 #[test]
@@ -608,11 +797,15 @@ async fn a_failure_through_a_replaced_handle_of_the_same_engine_counts() {
 #[tokio::test(start_paused = true)]
 async fn a_failure_on_a_connection_the_replacement_did_not_take_over_does_not_count() {
     let old = ready("grpc://engine:1");
-    let builder = BasicWorkerBuilder::new("grpc://engine:1")
+    let rekeyed = BasicWorkerBuilder::new("grpc://engine:1")
         .connection_mode(ConnectionMode::Grpc)
         .runtime_type(RuntimeType::Sglang)
-        .health_config(no_health_check());
-    let rekeyed = replaced(&old, Arc::new(builder.api_key("another key").build()));
+        .health_config(no_health_check())
+        .api_key("another key")
+        .build();
+    assert!(rekeyed.key_check.result().is_ok());
+    let rekeyed = replaced(&old, Arc::new(rekeyed));
+    assert!(!shares_slot(&rekeyed, &old));
     fail(&old);
     assert_eq!(reads(&rekeyed), [true; 3]);
     fail(&rekeyed);

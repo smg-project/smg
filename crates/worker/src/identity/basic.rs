@@ -1514,15 +1514,19 @@ impl BasicWorker {
         rt: &WorkerRuntime,
         worker: &Arc<dyn Worker>,
         need_target: bool,
+        match_slot: bool,
         f: impl FnOnce(&Arc<dyn Worker>),
     ) -> bool {
         let guard = rt.liveness_guard.load();
         if let Some(g) = guard.as_deref() {
-            if g.retired.load(Ordering::Acquire) || !self.engine_connection.slot_ptr_eq(&g.slot) {
+            if g.retired.load(Ordering::Acquire)
+                || (match_slot && !self.engine_connection.slot_ptr_eq(&g.slot))
+            {
                 return false;
             }
             if need_target
-                && (self.superseded.load(Ordering::Acquire)
+                && (!match_slot
+                    || self.superseded.load(Ordering::Acquire)
                     || !Arc::ptr_eq(&self.circuit_breaker.load(), &g.breaker))
             {
                 let view = self.liveness_view();
@@ -1597,21 +1601,13 @@ impl BasicWorker {
         self.adopt_backend_client_from(other);
         // Ahead of the publish, which goes by the breaker of the guard.
         self.attach_liveness_guard(true);
-        let _liveness = shared_runtime.liveness_lock();
-        let in_flight = shared_runtime.begin_routing_mutation();
+        self.publish_state();
         if !same_engine {
+            let _liveness = shared_runtime.liveness_lock();
             shared_runtime.forget_load_records();
             shared_runtime.note_engine_stall(false);
             shared_runtime.replace_activity(self.engine_activity.load_full());
         }
-        // A cooldown is of the connection that failed.
-        if !self
-            .engine_connection
-            .slot_ptr_eq(&other.engine_connection.slot_weak())
-        {
-            shared_runtime.clear_transport_cooldown();
-        }
-        self.publish_state_with(Some(in_flight));
     }
 
     /// Adopt the replaced worker's backend-client cell so a same-URL

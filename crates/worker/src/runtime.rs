@@ -1913,8 +1913,8 @@ impl WorkerRuntime {
         self.set_stall_locked(&mut self.unreachable_since_ms.lock(), reason)
     }
 
-    /// Under [`Self::liveness_lock`], as the two below. `true` when this starts a cooldown, which then
-    /// needs a timer.
+    /// Under [`Self::liveness_lock`], as the one below. `true` when this starts a cooldown, which
+    /// then needs a timer.
     pub(crate) fn extend_transport_cooldown(&self) -> bool {
         let until = super::health::liveness::now_ms() + super::health::liveness::COOLDOWN_MS;
         self.cooldown_until_ms.store(until, Ordering::Relaxed);
@@ -1929,13 +1929,9 @@ impl WorkerRuntime {
         if left > 0 && !cut {
             return Some(Duration::from_millis(left));
         }
-        self.clear_transport_cooldown();
-        None
-    }
-
-    pub(crate) fn clear_transport_cooldown(&self) {
         self.cooldown_until_ms.store(0, Ordering::Relaxed);
         self.move_fact(COOLDOWN, 0);
+        None
     }
 
     /// Returns `true` when no signal was waiting, which is when the caller sends one.
