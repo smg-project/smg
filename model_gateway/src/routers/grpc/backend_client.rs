@@ -1199,11 +1199,9 @@ pub(crate) async fn send_sglang_encode_rpc(
     let backend = match get_backend_client(worker).await {
         Ok(Some(backend)) => backend,
         Ok(None) => {
-            let outcome = Err(EncodeDispatchFailure::Transport(
+            return Err(EncodeDispatchFailure::LocalRefusal(
                 "encoder connection unavailable".to_string(),
             ));
-            record_sglang_encode_outcome(worker, &outcome, charges);
-            return outcome;
         }
         Err(err) => {
             if *worker.connection_mode() != ConnectionMode::Grpc
@@ -2095,12 +2093,13 @@ pub(crate) mod tests {
             NoTls,
             Retryable(&'static [u16]),
             Cap503,
+            Http,
             ZmqNoConnector,
             ZmqPending,
             Custom(fn(&str) -> WorkerError),
         }
 
-        let cases: [(&str, Kind, Option<u64>, CircuitState); 11] = [
+        let cases: [(&str, Kind, Option<u64>, CircuitState); 12] = [
             ("plain", Kind::Plain, Some(2), CircuitState::Open),
             ("wrapped", Kind::Wrapped, Some(2), CircuitState::Open),
             ("no-tls", Kind::NoTls, None, CircuitState::Closed),
@@ -2123,6 +2122,7 @@ pub(crate) mod tests {
                 CircuitState::Open,
             ),
             ("cap-503", Kind::Cap503, Some(2), CircuitState::Open),
+            ("http", Kind::Http, None, CircuitState::Closed),
             (
                 "zmq-no-connector",
                 Kind::ZmqNoConnector,
@@ -2153,11 +2153,6 @@ pub(crate) mod tests {
         for (label, kind, errors, breaker) in cases {
             let rendered = with_encode_metrics_rt(|_| async move {
                 let closed = RefusedAddress::reserve();
-                let scheme = if matches!(kind, Kind::NoTls) {
-                    "grpcs"
-                } else {
-                    "grpc"
-                };
                 let mut resilience = ResolvedResilience::default();
                 match kind {
                     Kind::Retryable(codes) => {
@@ -2169,6 +2164,7 @@ pub(crate) mod tests {
                     Kind::Plain
                     | Kind::Wrapped
                     | Kind::NoTls
+                    | Kind::Http
                     | Kind::ZmqNoConnector
                     | Kind::ZmqPending
                     | Kind::Custom(_) => {}
@@ -2188,16 +2184,13 @@ pub(crate) mod tests {
                         .build(),
                     )
                 } else {
-                    let mode = if matches!(kind, Kind::ZmqPending) {
-                        ConnectionMode::Zmq
-                    } else {
-                        ConnectionMode::Grpc
+                    let (mode, scheme) = match kind {
+                        Kind::Http => (ConnectionMode::Http, "http"),
+                        Kind::ZmqPending => (ConnectionMode::Zmq, "tcp"),
+                        Kind::NoTls => (ConnectionMode::Grpc, "grpcs"),
+                        _ => (ConnectionMode::Grpc, "grpc"),
                     };
-                    let url = if matches!(kind, Kind::ZmqPending) {
-                        format!("tcp://127.0.0.1:{}", closed.port())
-                    } else {
-                        format!("{scheme}://127.0.0.1:{}", closed.port())
-                    };
+                    let url = format!("{scheme}://127.0.0.1:{}", closed.port());
                     Arc::new(
                         BasicWorkerBuilder::new(url)
                             .worker_type(WorkerType::Encode)
@@ -2219,6 +2212,7 @@ pub(crate) mod tests {
                     | Kind::NoTls
                     | Kind::Retryable(_)
                     | Kind::Cap503
+                    | Kind::Http
                     | Kind::ZmqNoConnector
                     | Kind::ZmqPending => Arc::clone(&inner),
                 };
