@@ -111,6 +111,7 @@ enum EpdSelectionFailure {
     HintsNotApplied,
     DetailNotApplied,
     CachePartitionUnsupported(CachePartitionDemand),
+    Context(Box<Response>),
 }
 
 impl PrefillCandidateError for EpdSelectionFailure {
@@ -650,11 +651,7 @@ impl<'a> SelectionInputs<'a> {
         } = media_refs_selection;
         let media_refs = refs.is_some();
         let needs_vision = multimodal::request_needs_vision(intermediate, refs);
-        let context_requirements = if stage.mode == WorkerSelectionMode::EncodePrefillDecode {
-            ContextRequirements::default()
-        } else {
-            ContextRequirements::new(prep, &input.request_type)
-        };
+        let context_requirements = ContextRequirements::new(prep, &input.request_type);
         // Every request but these keeps `true`, the answer that keeps the refusal.
         let language_model_reads_grids = match (intermediate, refs) {
             (Some(intermediate), _) => intermediate.language_model_reads_grids(),
@@ -1133,6 +1130,7 @@ impl WorkerSelectionStage {
                                 decode_vision: inputs.demand.decode,
                                 image_fanout: ctx.state.image_anchor.is_some(),
                                 partition: inputs.partition,
+                                context: inputs.context_requirements,
                             },
                             move || EncodeStated {
                                 stated: caller()
@@ -1793,13 +1791,12 @@ impl WorkerSelectionStage {
             decider = own.decider(&self.policy_registry);
             if let placement::Decider::Controller(asking) = &mut decider {
                 let asked = inputs().at_ask(&ran);
+                let mut demands = demand.partition.demands();
+                demand.context.require_windows(&mut demands);
                 let ask = if encode_item_hashes.is_empty() {
                     let stated = stated().stated;
-                    self.ask_pd_pair(asking, model_id, asked, demand.wire, stated, |_| {
-                        demand.partition.demands()
-                    })
+                    self.ask_pd_pair(asking, model_id, asked, demand.wire, stated, |_| demands)
                 } else {
-                    let mut demands = demand.partition.demands();
                     if demand.encode.hints || demand.encode.detail {
                         demands.references = References::Any;
                         demands.media_hints = demand.encode.hints;
@@ -1868,6 +1865,7 @@ impl WorkerSelectionStage {
                     EpdSelectionFailure::CachePartitionUnsupported(partition) => {
                         return partition.refusal(model_id, "prefill/decode pairs that meet the other demands")
                     }
+                    EpdSelectionFailure::Context(response) => return *response,
                     EpdSelectionFailure::Unavailable => {
                         let snap = self.canonical_snapshot(model_id);
                         let empty = snap.pool(RoutingPool::GrpcPrefill).is_empty()
@@ -3468,12 +3466,14 @@ impl WorkerSelectionStage {
         model_id: &str,
         inputs: PlacementInputs<'_>,
         encode_item_hashes: &[Vec<u8>],
-        demand: EpdDemands,
+        mut demand: EpdDemands,
         prefill_capacity: Option<&PrefillSelectionContext<'_>>,
         stated: impl FnOnce() -> EncodeStated,
         answer: Option<placement::AskedPair<'_>>,
     ) -> Result<PlacedEpdSelection, EpdSelectionFailure> {
         let snapshot = self.canonical_snapshot(model_id);
+        let (p, d) = PdWire::Grpc.pools();
+        demand.context = demand.context.left_by(&snapshot, &[p, d], model_id);
         self.encode_selection_over(
             snapshot,
             model_id,
@@ -3520,6 +3520,7 @@ impl WorkerSelectionStage {
             states_runtime(worker)
                 && prepared_decode_is_served(serving, worker)
                 && partition.met_by(worker)
+                && demand.context.admits(worker, model_id)
         };
         let mut kept = EncodeKeys::default();
         let encode = Self::encode_ask(&snapshot, encode_item_hashes, demand, stated, &mut kept);
@@ -3573,7 +3574,9 @@ impl WorkerSelectionStage {
         // The three rules read what a worker holds from its construction,
         // the generation's encoders and the request's partition demand: the
         // generation keeps their word of its two lists a demand.
-        let cell = snapshot.encode_rule(partition.number());
+        let cell = snapshot
+            .encode_rule(partition.number())
+            .filter(|_| demand.context.binds_nobody());
         match ask_with(
             &ruled,
             placement::EncodeAsk {
@@ -3834,6 +3837,11 @@ impl WorkerSelectionStage {
         if missing_vision {
             return Err(EpdSelectionFailure::DecodeVisionUnsupported);
         }
+        let side = |w: &dyn Worker| applies(w) && (!demand.decode_vision || decode_vision(w));
+        pair_unheld_by(&pairs, demand.wire, demand.context, model_id, &|p, d| {
+            side(p) && side(d)
+        })
+        .map_err(|r| EpdSelectionFailure::Context(Box::new(r)))?;
         let again = again
             .transpose()
             .map_err(|miss| EpdSelectionFailure::Placement(miss.into_failure(model_id)))?;
@@ -3841,15 +3849,17 @@ impl WorkerSelectionStage {
         // when registered, but retain the stripped-hash path otherwise; the
         // post-encode dispatch check rejects actual grids before sending P/D.
         // Only a pair that applies the request's fields counts.
+        let fits = |w: &dyn Worker| demand.context.admits(w, model_id);
         let prefer_vision = demand.decode_vision
             || (demand.encode.media_refs
                 && demand.encode.vision
-                && pair_admitted_by(&pairs, demand.wire, &|worker| {
-                    applies(worker) && decode_vision(worker)
+                && pair_admitted_by(&pairs, demand.wire, &|w| {
+                    applies(w) && decode_vision(w) && fits(w)
                 }));
         let eligible_for = |encoders: &[Arc<dyn Worker>], worker: &dyn Worker| {
             (!prefer_vision || decode_vision(worker))
                 && partition.met_by(worker)
+                && fits(worker)
                 && (!needs_encode || encoders.iter().any(|e| compatible(e, worker)))
         };
         let mut fallback_encode = Vec::new();
@@ -3874,7 +3884,8 @@ impl WorkerSelectionStage {
         // A request that asks no vision decoder, no encoder and no cache
         // partition field admits every worker: that is read once here, not
         // once a worker.
-        let any_worker = !prefer_vision && !needs_encode && !partition.any();
+        let any_worker =
+            !prefer_vision && !needs_encode && !partition.any() && demand.context.binds_nobody();
         let eligible = |worker: &dyn Worker| {
             any_worker
                 || eligible_for(&available_encode, worker)
@@ -4013,6 +4024,7 @@ struct EpdDemands {
     decode_vision: bool,
     image_fanout: bool,
     partition: CachePartitionDemand,
+    context: ContextRequirements,
 }
 
 fn ec_role(worker: &dyn Worker, role: &str) -> bool {
@@ -4456,6 +4468,7 @@ impl SelectionBench {
             decode_vision: false,
             image_fanout: true,
             partition: CachePartitionDemand::default(),
+            context: self.context,
         };
         self.stage
             .select_encode_prefill_decode_workers(
@@ -4485,6 +4498,7 @@ impl SelectionBench {
             decode_vision: false,
             image_fanout: true,
             partition: CachePartitionDemand::default(),
+            context: self.context,
         };
         let admitted = self.stage.admit_encode_prefill_decode_workers(
             &self.model,
@@ -11381,6 +11395,7 @@ mod tests {
             decode_vision: false,
             image_fanout: items,
             partition: CachePartitionDemand::default(),
+            context: ContextRequirements::default(),
         };
         let rows = policies
             .iter()
@@ -11502,6 +11517,7 @@ mod tests {
                         decode_vision: false,
                         image_fanout: true,
                         partition: CachePartitionDemand::default(),
+                        context: ContextRequirements::default(),
                     },
                     None,
                 )
@@ -11608,6 +11624,7 @@ mod tests {
             decode_vision: false,
             image_fanout: items,
             partition: CachePartitionDemand::default(),
+            context: ContextRequirements::default(),
         }
     }
 
@@ -11709,6 +11726,7 @@ mod tests {
             decode_vision: false,
             image_fanout: true,
             partition: CachePartitionDemand::default(),
+            context: ContextRequirements::default(),
         };
         let refusal = stage
             .admit_encode_prefill_decode_workers(
@@ -11837,6 +11855,7 @@ mod tests {
             decode_vision: false,
             image_fanout: items,
             partition: CachePartitionDemand::default(),
+            context: ContextRequirements::default(),
         };
         let typed = stage.select_encode_prefill_decode_workers(
             model,
@@ -11967,6 +11986,7 @@ mod tests {
             decode_vision: false,
             image_fanout: items,
             partition: CachePartitionDemand::default(),
+            context: ContextRequirements::default(),
         };
         let refusal = stage
             .admit_encode_prefill_decode_workers(
@@ -12049,6 +12069,7 @@ mod tests {
             decode_vision: false,
             image_fanout: true,
             partition: CachePartitionDemand::default(),
+            context: ContextRequirements::default(),
         };
         for engine in UNDER_BOTH {
             let stage = |decodes: &[RuntimeType]| {
@@ -12182,6 +12203,7 @@ mod tests {
             decode_vision,
             image_fanout: true,
             partition: CachePartitionDemand::default(),
+            context: ContextRequirements::default(),
         }
     }
 
@@ -12731,6 +12753,7 @@ mod tests {
             decode_vision: false,
             image_fanout: false,
             partition: CachePartitionDemand::default(),
+            context: ContextRequirements::default(),
         };
         let pair = ("grpc://127.0.0.1:8972", "grpc://127.0.0.1:8973");
         let encoder = "grpc://127.0.0.1:8970";
@@ -12990,6 +13013,7 @@ mod tests {
             decode_vision: false,
             image_fanout: false,
             partition: CachePartitionDemand::default(),
+            context: ContextRequirements::default(),
         };
         let (encoders, ..) = stage
             .select_encode_prefill_decode_workers(
@@ -13082,6 +13106,7 @@ mod tests {
                     decode_vision: false,
                     image_fanout: false,
                     partition: CachePartitionDemand::default(),
+                    context: ContextRequirements::default(),
                 };
                 let decode_of = |_| {
                     let (_, _, decode, _) = stage
@@ -13326,6 +13351,7 @@ mod tests {
             decode_vision: false,
             image_fanout: false,
             partition: CachePartitionDemand::default(),
+            context: ContextRequirements::default(),
         }
     }
 
@@ -13711,6 +13737,7 @@ mod tests {
             decode_vision: false,
             image_fanout: true,
             partition: CachePartitionDemand::default(),
+            context: ContextRequirements::default(),
         };
         for engine in UNDER_BOTH {
             let stage = WorkerSelectionStage::new(
@@ -13780,6 +13807,7 @@ mod tests {
                         decode_vision: false,
                         image_fanout: true,
                         partition: CachePartitionDemand::default(),
+                        context: ContextRequirements::default(),
                     };
                     let admitted = stage
                         .admit_encode_prefill_decode_workers(
@@ -14061,6 +14089,7 @@ mod tests {
                 decode_vision: false,
                 image_fanout: true,
                 partition: CachePartitionDemand::default(),
+                context: ContextRequirements::default(),
             };
             let placed = stage.select_encode_prefill_decode_workers(
                 model,
@@ -14141,6 +14170,7 @@ mod tests {
                 decode_vision: carries,
                 image_fanout: carries,
                 partition: CachePartitionDemand::default(),
+                context: ContextRequirements::default(),
             };
             let rows = cache_trace::scope(true, async {
                 let placed = stage.select_encode_prefill_decode_workers(
@@ -14321,6 +14351,204 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn epd_selection_leaves_out_pairs_too_narrow_for_prompt_or_output_budget() {
+        let model = "test-model";
+        let ec_p = &[
+            ("supports_ec_transfer", "true"),
+            ("ec_role", "ec_producer"),
+            ("ec_connector", "ECCPUConnector"),
+        ];
+        let ec_c = &[
+            ("supports_ec_transfer", "true"),
+            ("ec_role", "ec_consumer"),
+            ("ec_connector", "ECCPUConnector"),
+        ];
+        for engine in UNDER_BOTH {
+            let registry = Arc::new(WorkerRegistry::new());
+            for worker in [
+                windowed_worker_on(
+                    "grpc://127.0.0.1:9070",
+                    model,
+                    WorkerType::Encode,
+                    ec_p,
+                    None,
+                    None,
+                ),
+                windowed_worker_on(
+                    "grpc://127.0.0.1:9071",
+                    model,
+                    WorkerType::Prefill,
+                    ec_c,
+                    Some("NixlConnector"),
+                    Some(16),
+                ),
+                windowed_worker_on(
+                    "grpc://127.0.0.1:9072",
+                    model,
+                    WorkerType::Prefill,
+                    ec_c,
+                    Some("NixlConnector"),
+                    Some(64),
+                ),
+                windowed_worker_on(
+                    "grpc://127.0.0.1:9073",
+                    model,
+                    WorkerType::Decode,
+                    &[],
+                    Some("NixlConnector"),
+                    Some(16),
+                ),
+                windowed_worker_on(
+                    "grpc://127.0.0.1:9074",
+                    model,
+                    WorkerType::Decode,
+                    &[],
+                    Some("NixlConnector"),
+                    Some(64),
+                ),
+            ] {
+                registry.register(worker).unwrap();
+            }
+            let policies = Arc::new(epd_policies(Some(PolicyConfig::RoundRobin), engine, false));
+            let stage = WorkerSelectionStage::new(
+                Arc::clone(&registry),
+                policies,
+                WorkerSelectionMode::EncodePrefillDecode,
+                None,
+            );
+            for (tokens, budget, pictured) in [
+                (24, None, false),
+                (24, None, true),
+                (4, Some(24), false),
+                (4, Some(24), true),
+            ] {
+                for _ in 0..4 {
+                    let body = match budget {
+                        Some(max) => {
+                            serde_json::json!({"model": model, "text": "Hi", "sampling_params": {"max_new_tokens": max}})
+                        }
+                        None => serde_json::json!({"model": model, "text": "Hi"}),
+                    };
+                    let mut ctx = prepared_ctx_of(Arc::clone(&registry), None, body);
+                    ctx.state.preparation = Some(PreparationOutput::Generate {
+                        original_text: None,
+                        token_ids: vec![1; tokens],
+                    });
+                    if pictured {
+                        ctx.state.multimodal_intermediate = Some(image_intermediate(None));
+                    }
+                    stage.execute(&mut ctx).await.expect("wide pair fits");
+                    let WorkerSelection::Disaggregated {
+                        prefill, decode, ..
+                    } = ctx.state.workers.as_ref().expect("selected")
+                    else {
+                        panic!("expected disaggregated selection");
+                    };
+                    assert_eq!(
+                        decode.url(),
+                        "grpc://127.0.0.1:9074",
+                        "engine={engine} tokens={tokens} budget={budget:?} pictured={pictured}"
+                    );
+                    if tokens > 16 {
+                        assert_eq!(
+                            prefill.url(),
+                            "grpc://127.0.0.1:9072",
+                            "engine={engine} tokens={tokens} pictured={pictured}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn epd_selection_refuses_requests_wider_than_every_pair_window() {
+        let model = "test-model";
+        let ec_p = &[
+            ("supports_ec_transfer", "true"),
+            ("ec_role", "ec_producer"),
+            ("ec_connector", "ECCPUConnector"),
+        ];
+        let ec_c = &[
+            ("supports_ec_transfer", "true"),
+            ("ec_role", "ec_consumer"),
+            ("ec_connector", "ECCPUConnector"),
+        ];
+        for engine in UNDER_BOTH {
+            let registry = Arc::new(WorkerRegistry::new());
+            for worker in [
+                windowed_worker_on(
+                    "grpc://127.0.0.1:9080",
+                    model,
+                    WorkerType::Encode,
+                    ec_p,
+                    None,
+                    None,
+                ),
+                windowed_worker_on(
+                    "grpc://127.0.0.1:9081",
+                    model,
+                    WorkerType::Prefill,
+                    ec_c,
+                    Some("NixlConnector"),
+                    Some(16),
+                ),
+                windowed_worker_on(
+                    "grpc://127.0.0.1:9082",
+                    model,
+                    WorkerType::Decode,
+                    &[],
+                    Some("NixlConnector"),
+                    Some(16),
+                ),
+            ] {
+                registry.register(worker).unwrap();
+            }
+            let policies = Arc::new(epd_policies(Some(PolicyConfig::RoundRobin), engine, false));
+            let stage = WorkerSelectionStage::new(
+                Arc::clone(&registry),
+                policies,
+                WorkerSelectionMode::EncodePrefillDecode,
+                None,
+            );
+            for (tokens, budget, pictured) in [
+                (24, None, false),
+                (24, None, true),
+                (4, Some(24), false),
+                (4, Some(24), true),
+            ] {
+                let body = match budget {
+                    Some(max) => {
+                        serde_json::json!({"model": model, "text": "Hi", "sampling_params": {"max_new_tokens": max}})
+                    }
+                    None => serde_json::json!({"model": model, "text": "Hi"}),
+                };
+                let mut ctx = prepared_ctx_of(Arc::clone(&registry), None, body);
+                ctx.state.preparation = Some(PreparationOutput::Generate {
+                    original_text: None,
+                    token_ids: vec![1; tokens],
+                });
+                if pictured {
+                    ctx.state.multimodal_intermediate = Some(image_intermediate(None));
+                }
+                let refusal = stage
+                    .execute(&mut ctx)
+                    .await
+                    .expect_err("oversized request must fail at selection");
+                assert_eq!(
+                    refusal.status(),
+                    StatusCode::BAD_REQUEST,
+                    "engine={engine} tokens={tokens} budget={budget:?} pictured={pictured}"
+                );
+                assert_eq!(
+                    error::extract_error_code_from_response(&refusal),
+                    "context_length_exceeded"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn an_encode_request_is_placed_by_its_bindings_canary_by_a_header() {
         use smg_grand_central::document::PolicySpec;
 
@@ -14480,7 +14708,7 @@ mod tests {
 
         let mut ctx = dispatch_ctx("test-model", grpc_wire(RuntimeType::Vllm));
         ctx.routing = first.state.routing_snapshot.take().expect("a snapshot");
-        assert_eq!(ctx.routing.context_requirements.output_tokens(), None);
+        assert_eq!(ctx.routing.context_requirements.output_tokens(), Some(64));
         ctx.workers = first.state.workers.take();
         for _ in 0..2 {
             let before = said().len();
@@ -14536,6 +14764,7 @@ mod tests {
                         decode_vision: false,
                         image_fanout: true,
                         partition: CachePartitionDemand::default(),
+                        context: ContextRequirements::default(),
                     },
                     None,
                 )
@@ -14622,6 +14851,7 @@ mod tests {
                         decode_vision: false,
                         image_fanout: false,
                         partition: CachePartitionDemand::default(),
+                        context: ContextRequirements::default(),
                     },
                     None,
                 )
@@ -14771,6 +15001,7 @@ mod tests {
                         decode_vision: false,
                         image_fanout: false,
                         partition: CachePartitionDemand::default(),
+                        context: ContextRequirements::default(),
                     },
                     None,
                 )
@@ -14995,6 +15226,7 @@ mod tests {
             decode_vision: false,
             image_fanout,
             partition: CachePartitionDemand::default(),
+            context: ContextRequirements::default(),
         };
         let (encoders, ..) = stage
             .select_encode_prefill_decode_workers(
@@ -15214,6 +15446,7 @@ mod tests {
             decode_vision: false,
             image_fanout: true,
             partition: CachePartitionDemand::default(),
+            context: ContextRequirements::default(),
         };
         let whole = [
             (8990, WorkerType::Encode, "ECCPUConnector"),
@@ -15319,6 +15552,7 @@ mod tests {
                 decode_vision: false,
                 image_fanout: false,
                 partition: CachePartitionDemand::default(),
+                context: ContextRequirements::default(),
             };
             stage
                 .select_encode_prefill_decode_workers(
@@ -15681,6 +15915,7 @@ mod tests {
                             decode_vision: true,
                             image_fanout,
                             partition: CachePartitionDemand::default(),
+                            context: ContextRequirements::default(),
                         },
                         None,
                     )
@@ -15732,6 +15967,7 @@ mod tests {
                         decode_vision: true,
                         image_fanout: false,
                         partition: CachePartitionDemand::default(),
+                        context: ContextRequirements::default(),
                     },
                     None,
                 )
@@ -15816,6 +16052,7 @@ mod tests {
                         decode_vision,
                         image_fanout: false,
                         partition: CachePartitionDemand::default(),
+                        context: ContextRequirements::default(),
                     },
                     None,
                 )
@@ -16042,6 +16279,7 @@ mod tests {
                         decode_vision: grids,
                         image_fanout: false,
                         partition: CachePartitionDemand::default(),
+                        context: ContextRequirements::default(),
                     },
                     None,
                 );
@@ -16086,6 +16324,7 @@ mod tests {
                                 decode_vision: grids,
                                 image_fanout: false,
                                 partition: CachePartitionDemand::default(),
+                                context: ContextRequirements::default(),
                             },
                             None
                         ),
@@ -16106,6 +16345,7 @@ mod tests {
                         decode_vision: false,
                         image_fanout: false,
                         partition: CachePartitionDemand::default(),
+                        context: ContextRequirements::default(),
                     };
                     assert!(
                         stage
@@ -17031,6 +17271,7 @@ mod tests {
                     decode_vision: false,
                     image_fanout: false,
                     partition: CachePartitionDemand::default(),
+                    context: ContextRequirements::default(),
                 },
                 None,
             );
@@ -17105,6 +17346,7 @@ mod tests {
                     decode_vision: false,
                     image_fanout: false,
                     partition: CachePartitionDemand::default(),
+                    context: ContextRequirements::default(),
                 },
                 None,
             );
@@ -17187,6 +17429,7 @@ mod tests {
                     decode_vision: false,
                     image_fanout: false,
                     partition: CachePartitionDemand::default(),
+                    context: ContextRequirements::default(),
                 },
                 None,
             );
@@ -17263,6 +17506,7 @@ mod tests {
                     decode_vision: false,
                     image_fanout: false,
                     partition: CachePartitionDemand::default(),
+                    context: ContextRequirements::default(),
                 },
                 None,
             );
@@ -21983,6 +22227,7 @@ mod tests {
                 decode_vision: false,
                 image_fanout: false,
                 partition: CachePartitionDemand::default(),
+                context: ContextRequirements::default(),
             },
             None,
         );
@@ -22049,6 +22294,7 @@ mod tests {
                 decode_vision: false,
                 image_fanout: false,
                 partition: CachePartitionDemand::default(),
+                context: ContextRequirements::default(),
             },
             None,
         );
@@ -22104,6 +22350,7 @@ mod tests {
                     decode_vision: false,
                     image_fanout: false,
                     partition: CachePartitionDemand::default(),
+                    context: ContextRequirements::default(),
                 },
                 None,
             )
@@ -22164,6 +22411,7 @@ mod tests {
                     decode_vision: false,
                     image_fanout: false,
                     partition: CachePartitionDemand::default(),
+                    context: ContextRequirements::default(),
                 },
                 None,
             )
@@ -22204,6 +22452,7 @@ mod tests {
                         decode_vision: false,
                         image_fanout: false,
                         partition: CachePartitionDemand::default(),
+                        context: ContextRequirements::default(),
                     },
                     None,
                 )

@@ -35,7 +35,7 @@ use smg_grand_central::{
         Filter, InProcess, IssuedSession, LiftedVeto, LimitAmount, MediaCounts, OverlapSource,
         PairAdmission, PairLists, PairSide, Phase, PlaceRequest, Prompt, References,
         Refusal as EngineRefusal, RefusalBlock, RequestHold as EngineHold, SelectionClass,
-        ShedReason, Ticket, TokenCharge, Turn, Unplaced, WorkerLists,
+        ShedReason, Ticket, TokenCharge, Turn, UnmetDemand, Unplaced, WorkerLists,
     },
     policies::consistent_hashing::LentRing,
     stages::NotOverloaded,
@@ -3898,6 +3898,9 @@ pub(crate) fn pair_and_encoders_by_engine<'e>(
                     return Err(EngineMiss::Saturated(
                         details.and_then(|details| details.block),
                     ));
+                }
+                _ if matches!(refused, Unplaced::Shed { emptied_by, .. } if emptied_by == UnmetDemand::Window.stage()) => {
+                    PlacementFailure::ShedUnder(UnmetDemand::Window.stage())
                 }
                 _ => return Err(fail(WorkerRole::Decode, PlacementFailure::Unavailable)),
             };

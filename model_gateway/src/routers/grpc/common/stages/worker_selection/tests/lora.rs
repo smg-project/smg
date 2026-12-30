@@ -124,6 +124,7 @@ async fn lora_epd_media_refuses_an_unsupported_handoff_instead_of_running_vllm()
                 decode_vision: false,
                 image_fanout: false,
                 partition: CachePartitionDemand::default(),
+                context: ContextRequirements::default(),
             },
             None,
         );

@@ -19,6 +19,7 @@ use tokio::sync::oneshot;
 use super::{
     tests::{
         dispatch_ctx, ec_registry, grpc_wire, image_intermediate, prepared_ctx_of, retained_plan,
+        windowed_worker_on,
     },
     *,
 };
@@ -382,6 +383,7 @@ fn one_image(wire: Option<WireConstraint>) -> EpdDemands {
         decode_vision: false,
         image_fanout: true,
         partition: CachePartitionDemand::default(),
+        context: ContextRequirements::default(),
     }
 }
 
@@ -809,6 +811,128 @@ async fn a_gateway_under_a_controller_asks_it_for_the_pair_of_a_request_with_no_
         assert_eq!(selected.placed, (0, 1));
         assert_eq!(selected.pair, pair);
     }
+}
+
+#[tokio::test]
+async fn a_gateway_under_a_controller_sends_context_windows_for_encode_requests() {
+    let spec = PolicySpec::epd_presets("round_robin", "round_robin", "round_robin")
+        .expect("the encode presets");
+    let pushed = spec.digest().expect("the spec's digest");
+    let served = served_under(spec).await;
+    let ec_p = &[
+        ("supports_ec_transfer", "true"),
+        ("ec_role", "ec_producer"),
+        ("ec_connector", "ECCPUConnector"),
+    ];
+    let ec_c = &[
+        ("supports_ec_transfer", "true"),
+        ("ec_role", "ec_consumer"),
+        ("ec_connector", "ECCPUConnector"),
+    ];
+    for worker in [
+        windowed_worker_on(
+            "grpc://127.0.0.1:9190",
+            MODEL,
+            WorkerType::Encode,
+            ec_p,
+            None,
+            None,
+        ),
+        windowed_worker_on(
+            "grpc://127.0.0.1:9191",
+            MODEL,
+            WorkerType::Prefill,
+            ec_c,
+            Some("NixlConnector"),
+            Some(64),
+        ),
+        windowed_worker_on(
+            "grpc://127.0.0.1:9192",
+            MODEL,
+            WorkerType::Decode,
+            &[],
+            Some("NixlConnector"),
+            Some(16),
+        ),
+        windowed_worker_on(
+            "grpc://127.0.0.1:9193",
+            MODEL,
+            WorkerType::Decode,
+            &[],
+            Some("NixlConnector"),
+            Some(64),
+        ),
+    ] {
+        served.tell(worker.as_ref());
+    }
+    let (app, stage) = encode_gateway(Some(served.address)).await;
+    joined(&app, 4).await;
+    let engine = app
+        .policy_registry
+        .engine()
+        .expect("the gateway's own engine");
+    until("the controller's spec in force", || {
+        engine.spec().digest() == Some(pushed)
+    })
+    .await;
+    let request = |tokens, budget: Option<u32>, pictured| {
+        let body = match budget {
+            Some(max) => {
+                serde_json::json!({"model": MODEL, "text": "Hi", "sampling_params": {"max_new_tokens": max}})
+            }
+            None => serde_json::json!({"model": MODEL, "text": "Hi"}),
+        };
+        let mut ctx = prepared_ctx_of(Arc::clone(&app.worker_registry), None, body);
+        MODEL.clone_into(&mut ctx.input.model_id);
+        ctx.state.preparation = Some(PreparationOutput::Generate {
+            original_text: None,
+            token_ids: vec![1; tokens],
+        });
+        if pictured {
+            ctx.state.multimodal_intermediate = Some(image_intermediate(None));
+        }
+        ctx
+    };
+    for (tokens, budget, pictured) in [
+        (24, None, false),
+        (24, None, true),
+        (4, Some(24), false),
+        (4, Some(24), true),
+    ] {
+        for _ in 0..4 {
+            let mut ctx = request(tokens, budget, pictured);
+            stage.execute(&mut ctx).await.expect("wide decode fits");
+            let WorkerSelection::Disaggregated { decode, .. } =
+                ctx.state.workers.as_ref().expect("selected")
+            else {
+                panic!("expected disaggregated selection");
+            };
+            assert_eq!(
+                decode.url(),
+                "grpc://127.0.0.1:9193",
+                "tokens={tokens} budget={budget:?} pictured={pictured}"
+            );
+            assert!(decode.tells_end(), "controller placed the pair");
+        }
+    }
+    for (tokens, budget, pictured) in [(128, None, false), (128, None, true), (4, Some(128), true)]
+    {
+        let mut ctx = request(tokens, budget, pictured);
+        let refusal = stage
+            .execute(&mut ctx)
+            .await
+            .expect_err("no decode holds 128");
+        assert_eq!(
+            refusal.status(),
+            StatusCode::BAD_REQUEST,
+            "tokens={tokens} budget={budget:?} pictured={pictured}"
+        );
+        assert_eq!(
+            error::extract_error_code_from_response(&refusal),
+            "context_length_exceeded"
+        );
+    }
+    served.stopped().await;
 }
 
 fn naming_two_decode_profiles() -> PolicySpec {

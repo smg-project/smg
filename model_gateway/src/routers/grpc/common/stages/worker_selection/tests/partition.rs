@@ -393,6 +393,7 @@ fn an_epd_pair_needs_a_decode_with_vision_and_the_fields() {
                 decode_vision,
                 image_fanout: false,
                 partition: salt(),
+                context: ContextRequirements::default(),
             },
             None,
         )
@@ -562,6 +563,7 @@ fn an_epd_pair_gap_is_judged_before_the_encoder_health() {
                 decode_vision: false,
                 image_fanout: false,
                 partition,
+                context: ContextRequirements::default(),
             },
             None,
         )
@@ -642,6 +644,7 @@ fn an_epd_pair_gap_counts_only_the_pairs_that_the_encoder_feeds() {
                 decode_vision: false,
                 image_fanout: false,
                 partition,
+                context: ContextRequirements::default(),
             },
             None,
         )
@@ -694,6 +697,7 @@ fn an_epd_pair_gap_counts_the_decode_vision_that_the_request_needs() {
                 decode_vision: true,
                 image_fanout: false,
                 partition,
+                context: ContextRequirements::default(),
             },
             None,
         )
@@ -735,6 +739,7 @@ fn an_epd_pair_gap_is_judged_with_no_encoder_registered() {
                 decode_vision: false,
                 image_fanout: false,
                 partition,
+                context: ContextRequirements::default(),
             },
             None,
         )
@@ -779,6 +784,7 @@ fn an_epd_request_goes_only_to_a_pair_that_applies_it(engine: bool) {
         decode_vision: false,
         image_fanout: false,
         partition: salt(),
+        context: ContextRequirements::default(),
     };
     let stage = |registry| {
         WorkerSelectionStage::new(

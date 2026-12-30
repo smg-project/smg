@@ -319,6 +319,7 @@ fn refusal(failure: EpdSelectionFailure) -> Answer {
         EpdSelectionFailure::HintsNotApplied => named("hints_not_applied"),
         EpdSelectionFailure::DetailNotApplied => named("detail_not_applied"),
         EpdSelectionFailure::CachePartitionUnsupported(_) => named("cache_partition_not_supported"),
+        EpdSelectionFailure::Context(_) => named("context_length_exceeded"),
         EpdSelectionFailure::Placement(failure) => Answer::Refused {
             name: "placement",
             role: Some(format!("{:?}", failure.role).to_lowercase()),
@@ -643,6 +644,7 @@ impl Bed {
                 decode_vision: request.decode_images,
                 image_fanout: request.fanout,
                 partition: CachePartitionDemand::default(),
+                context: ContextRequirements::default(),
             },
             None,
         );
