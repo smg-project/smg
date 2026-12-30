@@ -11,7 +11,8 @@ use openai_protocol::model_card::ModelCard;
 use serde_json::{json, Value};
 use smg_grand_central::{
     document::PolicySpec,
-    engine::{InProcess, WorkerData},
+    engine::{Candidate, Constraints, Filter, InProcess, RequestFacts, WorkerData},
+    stages::StageRegistry,
 };
 use smg_worker::{
     connection::backend_tls::{PoolBackendTlsRegistry, PoolTlsPolicyGuard},
@@ -192,16 +193,26 @@ fn document() -> PolicySpec {
 
 /// A router under `document`, with the engine of its copies as the start makes it.
 fn router_under(document: &PolicySpec, workers: Vec<BasicWorker>) -> Router {
+    router_under_with_stages(document, workers, |_, _| {})
+}
+
+fn router_under_with_stages(
+    document: &PolicySpec,
+    workers: Vec<BasicWorker>,
+    add_stages: impl FnOnce(&mut StageRegistry, &mut StageRegistry),
+) -> Router {
     let router = streaming_router(PolicyConfig::RoundRobin, 1024 * 1024, workers);
     let config = RouterConfig::default();
-    let stages = config.stage_table(None);
-    let spec_of = |document: &PolicySpec| {
-        let spec = config.hosted_policy(document, &stages);
+    let mut live_stages = config.stage_table(None);
+    let mut copy_stages = config.stage_table(None);
+    add_stages(&mut live_stages, &mut copy_stages);
+    let spec_of = |document: &PolicySpec, stages: &StageRegistry| {
+        let spec = config.hosted_policy(document, stages);
         spec.expect("the document validates")
     };
     let members = Arc::clone(&router.worker_registry);
     let data = WorkerData::of(members, None, None);
-    let (engine, task) = InProcess::start(spec_of(document), data);
+    let (engine, task) = InProcess::start(spec_of(document, &live_stages), data);
     #[expect(
         clippy::disallowed_methods,
         reason = "a case's engine: its task ends with the case's runtime"
@@ -211,7 +222,7 @@ fn router_under(document: &PolicySpec, workers: Vec<BasicWorker>) -> Router {
     policies.set_engine(engine);
     if let Some(copied) = document.for_copies() {
         let workers = Arc::clone(&router.worker_registry);
-        let copies = Copies::start(&copied, spec_of(&copied), workers, None, None);
+        let copies = Copies::start(&copied, spec_of(&copied, &copy_stages), workers, None, None);
         policies.copies.get_or_init(|| Box::leak(Box::new(copies)));
     }
     router
@@ -1284,6 +1295,30 @@ fn issued_session_stays_in_placement_and_x_smg_request_id_stays_targetable() {
     // PlaceRequest.issued_session without exposing a synthetic header, Turn 2 keeps its real
     // tracestate through placement so it stays on trial_b, and neither turn forwards tracestate.
     drop(page_of(async {
+        type SeenFacts = Arc<parking_lot::Mutex<Vec<(Option<String>, Option<String>)>>>;
+
+        #[derive(Debug)]
+        struct RecordFacts(Option<SeenFacts>);
+
+        impl Filter for RecordFacts {
+            fn name(&self) -> &'static str {
+                "record-facts"
+            }
+
+            fn keep(&self, facts: &RequestFacts<'_>, _: &Candidate, _: &Constraints<'_>) -> bool {
+                if let Some(seen) = &self.0 {
+                    let tracestate = facts
+                        .headers
+                        .iter()
+                        .find(|header| header.name == 0)
+                        .map(|header| header.value.to_owned());
+                    seen.lock()
+                        .push((facts.session_key.plain.map(str::to_owned), tracestate));
+                }
+                true
+            }
+        }
+
         let (live, trial_a, trial_b) = (
             stub(Does::Answers).await,
             stub(Does::Answers).await,
@@ -1297,7 +1332,11 @@ fn issued_session_stays_in_placement_and_x_smg_request_id_stays_targetable() {
                 "labels": ["lane=live", "lane=trial"]
             },
             "profiles": {
-                "p": { "filter": ["healthy"], "score": ["least-requests"], "pick": "best" }
+                "p": {
+                    "filter": ["healthy", "record-facts"],
+                    "score": ["least-requests"],
+                    "pick": "best"
+                }
             },
             "sessions": { "sticky": { "issue_session_id": true } },
             "bindings": [{
@@ -1308,13 +1347,25 @@ fn issued_session_stays_in_placement_and_x_smg_request_id_stays_targetable() {
             }]
         });
         let doc: PolicySpec = serde_json::from_value(written).expect("tracestate spec");
-        let router = router_under(
+        let copy_facts: SeenFacts = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&copy_facts);
+        let router = router_under_with_stages(
             &doc,
             vec![
                 worker(&live.url, "live"),
                 worker(&trial_a.url, "trial"),
                 worker(&trial_b.url, "trial"),
             ],
+            move |live_stages, copy_stages| {
+                live_stages
+                    .filter("record-facts", || Box::new(RecordFacts(None)))
+                    .expect("register live filter");
+                copy_stages
+                    .filter("record-facts", move || {
+                        Box::new(RecordFacts(Some(Arc::clone(&recorded))))
+                    })
+                    .expect("register copy filter");
+            },
         );
         let wa = router.worker_registry.get_by_url(&trial_a.url).expect("a");
         let wb = router.worker_registry.get_by_url(&trial_b.url).expect("b");
@@ -1328,11 +1379,28 @@ fn issued_session_stays_in_placement_and_x_smg_request_id_stays_targetable() {
             .get("tracestate")
             .expect("issued under tracestate")
             .clone();
+        let issued_text = issued.to_str().expect("ascii issued id").to_owned();
         until("turn 1 pinned on trial_b", || {
             trial_b.seen() == 1 && free(copies_of(&router)).0 == 1024
         })
         .await;
         drop(hold_a);
+        let turn1 = std::mem::take(&mut *copy_facts.lock());
+        assert!(
+            !turn1.is_empty(),
+            "test filter must run during first copy placement"
+        );
+        for (session_key, tracestate) in turn1 {
+            assert_eq!(
+                session_key.as_deref(),
+                Some(issued_text.as_str()),
+                "first copy placement must carry the issued session key"
+            );
+            assert!(
+                tracestate.is_none(),
+                "first copy placement must not expose a synthetic tracestate header"
+            );
+        }
 
         // Returning turn carries tracestate: placement must read it (staying on trial_b even with
         // load on trial_b), and forwarding must still strip tracestate from outbound headers.
@@ -1346,7 +1414,27 @@ fn issued_session_stays_in_placement_and_x_smg_request_id_stays_targetable() {
         .await;
         drop(hold_b);
         assert_eq!((trial_a.seen(), trial_b.seen()), (0, 2));
-        for sent in trial_b.seen.lock().iter() {
+
+        // A fresh unpinned client tracestate header reaches RequestFacts.headers during copy
+        // placement, proving the filter observes tracestate when present, and is still stripped.
+        copy_facts.lock().clear();
+        let mut h3 = HeaderMap::new();
+        h3.insert("tracestate", HeaderValue::from_static("k=v"));
+        assert_eq!(chat(&router, &h3).await.status(), StatusCode::OK);
+        until("turn 3 copied", || {
+            trial_a.seen() + trial_b.seen() == 3 && free(copies_of(&router)).0 == 1024
+        })
+        .await;
+        let turn3 = std::mem::take(&mut *copy_facts.lock());
+        assert!(
+            !turn3.is_empty(),
+            "test filter must run during fresh client-tracestate copy placement"
+        );
+        for (session_key, tracestate) in turn3 {
+            assert_eq!(session_key.as_deref(), Some("k=v"));
+            assert_eq!(tracestate.as_deref(), Some("k=v"));
+        }
+        for sent in trial_a.seen.lock().iter().chain(trial_b.seen.lock().iter()) {
             assert!(
                 sent.get("tracestate").is_none(),
                 "tracestate must be stripped before forwarding to trial worker"

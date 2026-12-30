@@ -18,6 +18,13 @@ script:
   - until:
       metric: { name: smg_worker_requests_total, labels: { worker: "${trial-a}" }, is: 1 }
   - join: trial-b
+  # Hold one slow copy in flight on trial-a so least-requests prefers trial-b for unpinned work.
+  - send:
+      as: hold
+      headers: { x-session-id: 2f71dd44c957e00d25919300e5b72a1c }
+      body: { model: mock-model, max_tokens: 30, messages: [{ role: user, content: hello }] }
+  - until:
+      metric: { name: smg_worker_requests_total, labels: { worker: "${trial-a}" }, is: 2 }
   # Excluded session (talk-2 -> dfaa2a82a3237ab0ae6a0e93229c0cd9, draw 96 >= 50): neither turn copies.
   - send:
       as: skip-first
@@ -28,13 +35,6 @@ script:
       count: 2
       headers: { x-session-id: dfaa2a82a3237ab0ae6a0e93229c0cd9 }
       body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: hello }] }
-  # Hold one slow copy in flight on trial-a so least-requests prefers trial-b for unpinned work.
-  - send:
-      as: hold
-      headers: { x-session-id: 2f71dd44c957e00d25919300e5b72a1c }
-      body: { model: mock-model, max_tokens: 30, messages: [{ role: user, content: hello }] }
-  - until:
-      metric: { name: smg_worker_requests_total, labels: { worker: "${trial-a}" }, is: 2 }
   - send:
       as: back
       count: 3
@@ -46,25 +46,27 @@ script:
       headers: { x-session-id: other-1 }
       body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: hello }] }
   - until:
-      metric: { name: smg_worker_requests_total, labels: { worker: "${trial-a}" }, is: 5 }
+      metric: { name: smg_worker_requests_total, labels: { worker: "${trial-a}" }, min: 5 }
   - until:
-      metric: { name: smg_worker_requests_total, labels: { worker: "${trial-b}" }, is: 2 }
+      metric: { name: smg_worker_requests_total, labels: { worker: "${trial-b}" }, min: 2 }
 
 expect:
   - answers:
       of: first
       status: 200
       worker: { live: 1 }
+      attempts: 2
       headers:
         x-session-id: "2f71dd44c957e00d25919300e5b72a1c"
   - answers:
       of: skip-first
       status: 200
       worker: { live: 1 }
+      attempts: 1
       headers:
         x-session-id: "dfaa2a82a3237ab0ae6a0e93229c0cd9"
-  - answers: { of: skip-back, status: 200, worker: { live: 2 } }
-  - answers: { of: hold, status: 200, worker: { live: 1 } }
-  - answers: { of: back, status: 200, worker: { live: 3 } }
-  - answers: { of: other, status: 200, worker: { live: 2 } }
+  - answers: { of: skip-back, status: 200, worker: { live: 2 }, attempts: 1 }
+  - answers: { of: hold, status: 200, worker: { live: 1 }, attempts: 2 }
+  - answers: { of: back, status: 200, worker: { live: 3 }, attempts: 2 }
+  - answers: { of: other, status: 200, worker: { live: 2 }, attempts: 2 }
   - received: { live: 10, trial-a: 5, trial-b: 2 }
