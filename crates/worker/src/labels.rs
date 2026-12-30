@@ -20,7 +20,8 @@ use crate::{
 pub const DISCOVERY_PROVIDER_LABEL: &str = "smg.ai/discovery-provider";
 
 /// Written by the gateway alone when discovered models replace declared ones (their shared
-/// provider, empty for none). Ignored from a client; kept across rebuilds and mesh peers.
+/// provider, empty for none), and kept across rebuilds, mesh peers, and echoed `PUT`s. A client's
+/// value is never taken; a `PUT` omitting or changing the mark or models declares anew.
 pub const DECLARED_PROVIDER_LABEL: &str = "smg.ai/declared-provider";
 
 /// The label that carries an engine's vision-input capability, as its model
