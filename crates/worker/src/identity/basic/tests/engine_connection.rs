@@ -207,7 +207,7 @@ async fn the_acquisitions_queued_behind_a_failed_connect_take_its_failure() {
         assert!(
             matches!(
                 &refusal,
-                WorkerError::ConnectionFailed { reason, .. } if reason.contains("no answer within")
+                WorkerError::NetworkError { error, .. } if error.contains("no answer within")
             ),
             "{refusal}"
         );
@@ -281,8 +281,8 @@ async fn a_connect_refused_without_a_dial_is_told_from_one_that_failed() {
     assert!(
         matches!(
             &failed,
-            WorkerError::ConnectionFailed { reason, .. }
-                if *reason == format!("{GRPC_CONNECT_FAILED}connection refused")
+            WorkerError::NetworkError { error, .. }
+                if *error == format!("{GRPC_CONNECT_FAILED}connection refused")
         ),
         "{failed:?}"
     );
@@ -295,8 +295,8 @@ async fn a_connect_refused_without_a_dial_is_told_from_one_that_failed() {
     assert!(
         matches!(
             &after_probe,
-            WorkerError::ConnectionFailed { reason, .. }
-                if *reason == format!("{GRPC_CONNECT_FAILED}connection refused")
+            WorkerError::NetworkError { error, .. }
+                if *error == format!("{GRPC_CONNECT_FAILED}connection refused")
         ),
         "a refused probe must not mask a later dial failure: {after_probe:?}"
     );
@@ -1535,9 +1535,9 @@ async fn grpc_health_check_surfaces_dial_failure_and_rpc_status_within_budget() 
     assert!(
         matches!(
             &err,
-            WorkerError::ConnectionFailed { url, reason }
+            WorkerError::NetworkError { url, error }
                 if url == "grpc://engine:50051"
-                    && *reason == format!("{GRPC_CONNECT_FAILED}connection refused")
+                    && *error == format!("{GRPC_CONNECT_FAILED}connection refused")
         ),
         "{err:?}"
     );

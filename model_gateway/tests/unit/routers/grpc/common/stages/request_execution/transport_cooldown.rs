@@ -40,12 +40,19 @@ fn sole_worker(url: &str, runtime: RuntimeType) -> (Arc<dyn Worker>, WorkerSelec
 
 #[tokio::test]
 async fn a_first_connect_that_fails_leaves_its_worker_in() {
+    use smg_worker::runtime::StallReason;
+
     let nobody = RefusedAddress::reserve();
     let url = format!("grpc://{}", nobody.addr());
-    // One dial is refused (503), and one runtime has no client to dial with (500).
-    for (runtime, expected_status) in [
-        (RuntimeType::Vllm, StatusCode::SERVICE_UNAVAILABLE),
-        (RuntimeType::Generic, StatusCode::INTERNAL_SERVER_ERROR),
+    // A failed dial (503) starts cooldown; a runtime with no client (500) stays in even with a
+    // pending transport failure from another rank's load poll.
+    for (runtime, expected_status, cools_down) in [
+        (RuntimeType::Vllm, StatusCode::SERVICE_UNAVAILABLE, true),
+        (
+            RuntimeType::Generic,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            false,
+        ),
     ] {
         let (worker, workers) = sole_worker(&url, runtime);
         let state = worker.runtime_state().expect("a basic worker's runtime");
@@ -56,8 +63,9 @@ async fn a_first_connect_that_fails_leaves_its_worker_in() {
         assert_eq!(refusal.status(), expected_status, "{runtime}");
         let code = &refusal.headers()[error::HEADER_X_SMG_ERROR_CODE];
         assert_eq!(code, "get_backend_client_failed", "{runtime}");
-        assert_eq!(state.stall_reason(), None, "{runtime}");
-        assert!(worker.is_available(), "{runtime}");
+        let expected_stall = cools_down.then_some(StallReason::Unreachable);
+        assert_eq!(state.stall_reason(), expected_stall, "{runtime}");
+        assert_eq!(worker.is_available(), !cools_down, "{runtime}");
     }
 }
 

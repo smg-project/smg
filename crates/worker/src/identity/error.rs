@@ -18,11 +18,13 @@ pub enum WorkerError {
     #[error("Invalid worker configuration: {message}")]
     InvalidConfiguration { message: String },
 
+    /// HTTP transport error, or a gRPC dial failure / fronted-back connection loss; the gateway
+    /// charges this and starts transport cooldown for regular gRPC workers.
     #[error("Network error for worker {}: {error}", shown(.url))]
     NetworkError { url: String, error: String },
 
-    /// A gRPC dial or engine ask that failed on the wire, which the gateway charges. ZMQ and HTTP
-    /// setup errors (no connector, an unfinished handshake, a client build) reuse it uncharged.
+    /// A gRPC health-ask no-answer without connection loss (charged without cooldown), or an
+    /// uncharged ZMQ/HTTP setup error (no connector, unfinished handshake, client build).
     #[error("Connection failed for worker {}: {reason}", shown(.url))]
     ConnectionFailed { url: String, reason: String },
 
