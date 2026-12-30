@@ -762,17 +762,14 @@ impl MuseSparkVisionProcessor {
         let pooled = wire.is_some()
             && images
                 .iter()
-                .all(|img| matches!(img, DynamicImage::ImageRgb8(_)))
-            && images
-                .first()
-                .zip(plans.first())
-                .is_some_and(|(first, fp)| {
-                    let sz = (first.width(), first.height());
-                    images
-                        .iter()
-                        .zip(plans)
-                        .all(|(img, p)| (img.width(), img.height()) == sz && p == fp)
-                });
+                .all(|i| matches!(i, DynamicImage::ImageRgb8(_)))
+            && images.first().zip(plans.first()).is_some_and(|(f, fp)| {
+                let sz = (f.width(), f.height());
+                images
+                    .iter()
+                    .zip(plans)
+                    .all(|(i, p)| (i.width(), i.height()) == sz && p == fp)
+            });
         let total_rows = plans.iter().fold(0usize, |rows, plan| {
             rows.saturating_add(plan.grid_h.saturating_mul(plan.grid_w))
         });
@@ -793,31 +790,24 @@ impl MuseSparkVisionProcessor {
         let mut grids = Vec::with_capacity(plans.len() * 3);
         let mut rows = Vec::with_capacity(plans.len());
         let mut written = 0;
-        #[derive(Default)]
         enum ReuseBuf {
-            #[default]
-            Empty,
             Fresh(Vec<u8>),
             Pooled(PooledFrame),
         }
-        impl ReuseBuf {
-            fn len(&self) -> usize {
-                match self {
-                    Self::Empty => 0,
-                    Self::Fresh(buf) => buf.len(),
-                    Self::Pooled(buf) => buf.0.len(),
-                }
+        impl Default for ReuseBuf {
+            fn default() -> Self {
+                Self::Fresh(Vec::new())
             }
+        }
+        impl ReuseBuf {
             fn as_slice(&self) -> &[u8] {
                 match self {
-                    Self::Empty => &[],
                     Self::Fresh(buf) => buf,
                     Self::Pooled(buf) => &buf.0,
                 }
             }
             fn as_mut_slice(&mut self) -> &mut [u8] {
                 match self {
-                    Self::Empty => &mut [],
                     Self::Fresh(buf) => buf,
                     Self::Pooled(buf) => &mut buf.0,
                 }
@@ -851,7 +841,7 @@ impl MuseSparkVisionProcessor {
             let reused = match run.shared.as_ref() {
                 Some(kernels) => {
                     let need = frame_byte_len(*plan)?;
-                    if run.reuse_buf.len() != need {
+                    if run.reuse_buf.as_slice().len() != need {
                         run.reuse_buf = if pooled {
                             ReuseBuf::Pooled(PooledFrame(
                                 buffer_pool::try_take(need).map_err(refused_frame)?,
@@ -2690,6 +2680,8 @@ mod tests {
         let img_pair_b = synth_pattern(350, 315, 28);
         let img_pair_c = synth_pattern(350, 315, 29);
         let img_640 = synth_pattern(640, 640, 30);
+        let img_horiz = synth_pattern(300, 308, 31);
+        let img_vert = synth_pattern(308, 300, 32);
 
         let seed_poison = |byte: u8| {
             for len in [256 << 10, 512 << 10, 1 << 20, 2 << 20, 4 << 20, 8 << 20] {
@@ -2706,11 +2698,13 @@ mod tests {
         };
 
         buffer_pool::with_pool(&TEST_POOL, || {
-            let cases: [(&str, Vec<&DynamicImage>); 12] = [
+            let cases: [(&str, Vec<&DynamicImage>); 14] = [
                 ("poison_308x308_aligned", vec![&img_a]),
                 ("poison_336x308_aligned", vec![&img_b]),
                 ("poison_560x336_aligned", vec![&img_c]),
                 ("poison_315x300_just_above_resize", vec![&img_just_above]),
+                ("poison_300x308_horiz_only", vec![&img_horiz]),
+                ("poison_308x300_vert_only", vec![&img_vert]),
                 ("poison_600x350_landscape_resize", vec![&img_landscape]),
                 ("poison_350x600_portrait_resize", vec![&img_portrait]),
                 ("poison_640x640_split", vec![&img_640]),

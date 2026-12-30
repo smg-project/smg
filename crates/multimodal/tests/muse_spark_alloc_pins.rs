@@ -700,5 +700,52 @@ fn muse_spark_one_pass_bf16_pooled_warm_alloc_pins() {
         );
         assert_eq!(tall_held, tall_wire_cap, "wire returned cleanly on refusal");
         assert_eq!(buffer_pool::trim_if_quiet(), 0, "pool drains after tall");
+
+        // Horizontal-only (21,845x28) and vertical-only (28x21,845) pooled resizes must refuse
+        // BandScratch and HeightPass tap buffers fallibly instead of aborting under PooledFrame.
+        for (label, w, h, budget) in [
+            ("horiz_only_21845x28", 21_845_u32, 28_u32, 2_200 << 10),
+            ("vert_only_28x21845", 28_u32, 21_845_u32, 2_200 << 10),
+        ] {
+            let img = make(w, h, 23);
+            let mut wire_cap = 0;
+            for _ in 0..2 {
+                let out = proc
+                    .preprocess_wire(&[&img], EncoderDtype::BFloat16)
+                    .expect("bf16")
+                    .expect("warm 1d kernels");
+                let bytes = out
+                    .encoder_input
+                    .into_bytes_as(EncoderDtype::BFloat16)
+                    .expect("bf16");
+                wire_cap = bytes.capacity();
+            }
+            let _ = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
+            buffer_pool::recycle(Vec::with_capacity(wire_cap));
+            let (res, held) = std::thread::scope(|s| {
+                s.spawn(|| {
+                    let _budget = common::counting_alloc::budget_all(budget);
+                    let res = proc
+                        .preprocess_wire(&[&img], EncoderDtype::BFloat16)
+                        .expect("bf16");
+                    drop(_budget);
+                    let held = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
+                    (res, held)
+                })
+                .join()
+                .expect("1d thread")
+            });
+            let err = res.expect_err("1d pooled resize under tight budget must refuse");
+            assert!(
+                matches!(err, TransformError::ReserveRefused(_)),
+                "{label} refusal must be ReserveRefused, got {err:?}"
+            );
+            assert_eq!(
+                held,
+                wire_cap + (2 << 20),
+                "{label} wire and pooled frame returned cleanly on refusal"
+            );
+            assert_eq!(buffer_pool::trim_if_quiet(), 0, "pool drains after {label}");
+        }
     }
 }
