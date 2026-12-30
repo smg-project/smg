@@ -2814,7 +2814,7 @@ To keep it from such a worker, register the worker by `POST /workers` with a key
   Copying a model-less request where one model is served is tracked in #14988.
 
 - Embeddings, rerank, classify, Responses, decisions, `/v1/systemone`, gRPC `/v1/messages`, multi-prompt gRPC batches, gRPC audio transcriptions and token counts get none.
-  Neither does an `InferencePool` request, a gRPC request with a grammar constraint, or a direct-ZMQ request under `--enable-igw` (#15034).
+  Neither does an `InferencePool` request, a gRPC request whose tool-call or answer grammar the gateway stamps for a worker, or a direct-ZMQ request under `--enable-igw` (#15034).
   Each is counted.
 
 - Realtime sessions and HTTP audio uploads get none, and are not counted yet.

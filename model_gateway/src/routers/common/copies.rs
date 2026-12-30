@@ -15,13 +15,14 @@ use smg_grand_central::{
         Unplaced, WorkerData, TARGET_WORKER,
     },
 };
+use smg_grpc_client::RequestDeadline;
 use smg_worker::{identity::basic, load::state::LoadReceiver, metrics::writers};
 use tokio::sync::{Semaphore, SemaphorePermit};
 
 use super::{
     attach_sized_body,
     header_utils::apply_forwarded_request_headers,
-    placement::{self, PipelinePin, Placed, PlacementInputs, Stated, WireConstraint},
+    placement::{self, PipelinePin, Placed, PlacementInputs, RequestEnd, Stated, WireConstraint},
     request_lease::RoutingDerivatives,
     snapshot::WorkerRegistry,
 };
@@ -199,7 +200,8 @@ impl Copies {
     ) -> Result<(), &'static str> {
         let worker = placed.worker();
         stamp.restamp(&mut req, worker);
-        let deadline = tokio::time::Instant::now() + timeout.unwrap_or(Duration::from_secs(1800));
+        let streamed = req.stream();
+        let deadline = RequestDeadline::after(timeout.unwrap_or(Duration::from_secs(1800))).at();
         let replaced = || async {
             let now = || self.workers.get_by_url(worker.url());
             while now().is_some_and(|n| Arc::ptr_eq(&n, worker)) {
@@ -208,8 +210,9 @@ impl Copies {
         };
         let dial = untraced(backend_client::get_backend_client(worker.as_ref()));
         let client = tokio::select! {
-            r = tokio::time::timeout_at(deadline, dial) => r,
+            biased;
             () = replaced() => return Err("worker_changed"),
+            r = tokio::time::timeout_at(deadline, dial) => r,
         };
         let cur = |f: &dyn Fn()| self.workers.with_current_worker(worker, f);
         let mut client = match client {
@@ -220,37 +223,44 @@ impl Copies {
                 return Err("send_failed");
             }
         };
-        cur(&|| ()).ok_or("worker_changed")?;
-        let _load = placed.guard_keeping_end(sticky.as_deref());
+        let ahead = placed.ahead(sticky.as_deref());
         drop(sticky);
+        let mut load = None;
         let answered = tokio::time::timeout_at(deadline, async {
+            cur(&|| ()).ok_or(None::<Option<tonic::Status>>)?;
+            load = Some(placed.sent(ahead));
             let _kept = bytes.split(req.request_id().len());
             writers::Metrics::record_worker_request(worker.as_ref());
             let call = client.generate_with_cache_session(req, None, placed.take_count());
-            let mut stream = untraced(call).await.map_err(Some)?;
+            let mut stream = untraced(call).await.map_err(|s| Some(Some(s)))?;
             drop(bytes);
             let mut ok = false;
             while let Some(item) = stream.next().await {
-                let f = item.map_err(Some)?;
+                let f = item.map_err(|s| Some(Some(s)))?;
                 ok |= matches!(f.into_response(), proto::ProtoResponseVariant::Complete(_));
             }
             stream.mark_completed();
-            ok.then_some(()).ok_or(None::<tonic::Status>)
+            ok.then_some(()).ok_or(Some(None::<tonic::Status>))
         });
         let outcome = tokio::select! {
-            answered = answered => answered,
+            biased;
             () = replaced() => return Err("worker_changed"),
+            answered = answered => answered,
         };
         let end = match &outcome {
             Ok(Ok(())) => Some((200, true, true)),
-            Ok(Err(Some(s))) => s.end_status().map(|(c, ok)| (c, ok, !own_err(s))),
-            Ok(Err(None)) => Some((500, true, true)),
+            Ok(Err(None)) => return Err("worker_changed"),
+            Ok(Err(Some(Some(s)))) => s
+                .end_status()
+                .map(|(c, ok)| (c, ok, streamed || !own_err(s))),
+            Ok(Err(Some(None))) => Some((500, true, true)),
             Err(_) => Some((504, false, true)),
         };
         let ch = end.filter(|e| e.2).map(|e| e.0);
         cur(&|| ch.into_iter().for_each(|c| worker.record_outcome(c))).ok_or("worker_changed")?;
-        end.into_iter()
-            .for_each(|(c, ok, _)| placed.ended(c, || ok));
+        if let (Some((c, ok, _)), Some(g)) = (end, &load) {
+            RequestEnd::of(g).report(c, || ok);
+        }
         outcome.ok().and_then(Result::ok).ok_or("send_failed")
     }
 }

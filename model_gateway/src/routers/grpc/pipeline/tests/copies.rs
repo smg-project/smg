@@ -794,6 +794,8 @@ fn trial_copy_restamps_sampling_defaults_and_rejects_empty_stream() {
             !h.registry.get_by_url(&url).expect("trial").is_available(),
             "empty stream without Complete must fail breaker"
         );
+        // A stream dropped unmarked spawns its abort asynchronously: wait before checking.
+        tokio::time::sleep(Duration::from_millis(200)).await;
         assert!(
             trial
                 .aborted_request_ids
@@ -805,37 +807,42 @@ fn trial_copy_restamps_sampling_defaults_and_rejects_empty_stream() {
     });
     assert_eq!(dropped(&page), [dropped_as("send_failed", 1)]);
 
-    // The engine's own error report counts as send_failed without tripping the trial breaker.
-    let page = page_of(async {
-        let trial = GatedScheduler {
-            fail_engine_report: true,
-            ..Default::default()
-        };
-        let h = setup(
-            GatedScheduler::default(),
-            trial.clone(),
-            Duration::from_secs(10),
-        )
-        .await;
-        let brk_w = worker_builder(h.trial_port, RuntimeType::TokenSpeed, "trial")
-            .circuit_breaker_config(one_failure_opens())
-            .build();
-        h.registry.register_or_replace(Arc::new(brk_w));
-        assert_eq!(
-            chat_with(&h, None, plain_chat(), None).await,
-            http::StatusCode::OK
-        );
-        until("engine report ended", || {
-            trial.started.load(Ordering::SeqCst) == 1 && free(h.copies) == (1024, 64 << 20)
-        })
-        .await;
-        let url = format!("grpc://127.0.0.1:{}", h.trial_port);
-        assert!(
-            h.registry.get_by_url(&url).expect("trial").is_available(),
-            "engine's own error report must not trip trial breaker"
-        );
-    });
-    assert_eq!(dropped(&page), [dropped_as("send_failed", 1)]);
+    // Engine-reported errors skip the breaker for collected answers, and charge it for streamed ones.
+    for (stream, fail_engine_report, fail_mid_stream, still_up) in
+        [(false, true, false, true), (true, false, true, false)]
+    {
+        let page = page_of(async {
+            let trial = GatedScheduler {
+                fail_mid_stream,
+                fail_engine_report,
+                ..Default::default()
+            };
+            let h = setup(
+                GatedScheduler::default(),
+                trial.clone(),
+                Duration::from_secs(10),
+            )
+            .await;
+            let brk_w = worker_builder(h.trial_port, RuntimeType::TokenSpeed, "trial")
+                .circuit_breaker_config(one_failure_opens())
+                .build();
+            h.registry.register_or_replace(Arc::new(brk_w));
+            let mut body = plain_chat();
+            body["stream"] = json!(stream);
+            assert_eq!(chat_with(&h, None, body, None).await, http::StatusCode::OK);
+            until("engine report ended", || {
+                trial.started.load(Ordering::SeqCst) == 1 && free(h.copies) == (1024, 64 << 20)
+            })
+            .await;
+            let url = format!("grpc://127.0.0.1:{}", h.trial_port);
+            assert_eq!(
+                h.registry.get_by_url(&url).expect("trial").is_available(),
+                still_up,
+                "stream={stream} breaker availability mismatch"
+            );
+        });
+        assert_eq!(dropped(&page), [dropped_as("send_failed", 1)]);
+    }
 }
 
 #[test]
@@ -1023,15 +1030,11 @@ fn grpc_copy_charges_non_token_plus_token_bytes_and_retains_request_id_until_str
     });
     assert!(dropped(&page).is_empty(), "{page}");
 
-    // Worst case of held.md: a tool-calling chat under constrained_decoding=always produces an
-    // AutoTag holding Arc<ChatCompletionRequest>. It must not keep the live request alive or copy.
+    // A tool-calling chat under constrained_decoding=always gets an AutoTag that holds the live
+    // Arc<ChatCompletionRequest>: the copy is dropped as unjudged and keeps nothing alive.
     let page = page_of(async {
         const QWEN: &str = "Qwen/Qwen2.5-7B-Instruct";
-        let gate = Arc::new(AtomicBool::new(false));
-        let trial = GatedScheduler {
-            gate_after_first: Some(Arc::clone(&gate)),
-            ..Default::default()
-        };
+        let trial = GatedScheduler::default();
         let h = setup(
             GatedScheduler::default(),
             trial.clone(),
@@ -1104,7 +1107,81 @@ fn grpc_copy_charges_non_token_plus_token_bytes_and_retains_request_id_until_str
             "AutoTag / CopyStamp must not retain Arc<ChatCompletionRequest> after live request ends"
         );
         assert_eq!(trial.started.load(Ordering::SeqCst), 0);
-        gate.store(true, Ordering::SeqCst);
     });
     assert_eq!(dropped(&page), [dropped_as("unjudged", 1)]);
+}
+
+#[test]
+fn grpc_copy_handles_relabel_during_load_and_huge_timeout() {
+    use smg_worker::runtime::WorkerLoadObserver;
+
+    #[derive(Debug)]
+    struct RelabelOnLoad {
+        registry: Arc<WorkerRegistry>,
+        port: u16,
+    }
+    impl WorkerLoadObserver for RelabelOnLoad {
+        fn on_load_incremented(&self) {
+            reg(&self.registry, self.port, RuntimeType::TokenSpeed, "live");
+        }
+        fn on_load_decremented(&self) {}
+    }
+
+    // Relabeling during load acquisition drops the unsent copy as worker_changed with zero RPCs.
+    let mut trial_url = String::new();
+    let page = page_of(async {
+        let trial = GatedScheduler::default();
+        let h = setup(
+            GatedScheduler::default(),
+            trial.clone(),
+            Duration::from_secs(10),
+        )
+        .await;
+        trial_url = format!("grpc://127.0.0.1:{}", h.trial_port);
+        let tw = h.registry.get_by_url(&trial_url).expect("trial");
+        let obs = Arc::new(RelabelOnLoad {
+            registry: Arc::clone(&h.registry),
+            port: h.trial_port,
+        });
+        let _obs_guard = tw
+            .runtime_state()
+            .expect("runtime")
+            .register_load_observer(obs);
+        assert_eq!(
+            chat_with(&h, None, plain_chat(), None).await,
+            http::StatusCode::OK
+        );
+        until("unsent copy dropped", || free(h.copies) == (1024, 64 << 20)).await;
+        assert_eq!(trial.started.load(Ordering::SeqCst), 0);
+    });
+    assert_eq!(dropped(&page), [dropped_as("worker_changed", 1)]);
+    let trial_reqs: u64 = page
+        .lines()
+        .filter(|l| l.starts_with("smg_worker_requests_total{") && l.contains(&trial_url))
+        .filter_map(|l| l.split_whitespace().last()?.parse::<u64>().ok())
+        .sum();
+    assert_eq!(
+        trial_reqs, 0,
+        "relabelled trial worker must not be counted or dispatched: {page}"
+    );
+
+    // A u64::MAX timeout saturates cleanly via RequestDeadline::after instead of panicking.
+    let page = page_of(async {
+        let trial = GatedScheduler::default();
+        let h = setup(
+            GatedScheduler::default(),
+            trial.clone(),
+            Duration::from_secs(u64::MAX),
+        )
+        .await;
+        assert_eq!(
+            chat_with(&h, None, plain_chat(), None).await,
+            http::StatusCode::OK
+        );
+        until("copy with huge timeout done", || {
+            trial.started.load(Ordering::SeqCst) == 1 && free(h.copies) == (1024, 64 << 20)
+        })
+        .await;
+    });
+    assert!(dropped(&page).is_empty(), "{page}");
 }
