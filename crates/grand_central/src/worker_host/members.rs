@@ -11,7 +11,7 @@ use std::sync::{
 use rustc_hash::FxHashMap;
 #[cfg(feature = "in-process")]
 use smg_worker::runtime::{DecodeMembers, PoolRoutingSummary};
-#[cfg(feature = "controller")]
+#[cfg(any(feature = "in-process", feature = "controller"))]
 use smg_worker::UNKNOWN_MODEL_ID;
 use smg_worker::{
     identity::basic::Worker,
