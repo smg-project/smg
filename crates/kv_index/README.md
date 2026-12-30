@@ -617,8 +617,8 @@ at the keepalive timeout (pings every `30 s`, answered within `10 s`—faster pi
 
 ## Routing evidence per request
 
-Two independent opt-in switches on the gateway expose dispatch evidence, and a per-request header
-enables capture on a single request without a restart.
+Two independent opt-in switches on the gateway expose dispatch evidence, and on a gateway started
+with `--debug-headers`, a per-request header returns the record for a single request.
 
 ### Structured trace logs
 
@@ -678,10 +678,12 @@ four differences:
 ### Per-request opt-in
 
 On a gateway started with `--debug-headers`, sending `x-smg-cache-trace: 1` returns
-`x-smg-cache-trace` on that response regardless of both gateway switches. Without the flag the
-request header returns nothing: the record names workers by address, as `x-smg-routed-worker-id`
-does. The header writes no log line; `SMG_CACHE_TRACE=1` still logs every dispatch (opted-in ones
-included), and other requests keep both switches' behavior.
+`x-smg-cache-trace` on that response regardless of both gateway switches. Without `--debug-headers`
+(unless `SMG_CACHE_TRACE_HEADER=1` is set on the gateway, which still returns the header on every
+response), the edge drops the request header so no trace is captured or returned: the record names
+workers by address, as `x-smg-routed-worker-id` does. The header writes no log line;
+`SMG_CACHE_TRACE=1` still logs every dispatch (opted-in ones included), and other requests keep
+both switches' behavior.
 
 ## Testing without engines
 

@@ -136,8 +136,8 @@ pub(crate) fn configured() -> bool {
     *ENABLED.get_or_init(|| log_enabled() || header_enabled())
 }
 
-/// The request header alone does not enable INFO logging, and its answer leaves the gateway only
-/// under `--debug-headers`.
+/// The request header alone does not enable INFO logging; the edge strips it and any response
+/// trace unless `--debug-headers` or `SMG_CACHE_TRACE_HEADER=1` is set.
 pub(crate) const REQUEST_HEADER: HeaderName = HeaderName::from_static("x-smg-cache-trace");
 
 pub(crate) fn requested(headers: Option<&HeaderMap>) -> bool {

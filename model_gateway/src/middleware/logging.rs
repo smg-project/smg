@@ -328,6 +328,19 @@ pub fn trace_context_on_response(mut response: Response) -> Response {
 static TRACESTATE: HeaderName = HeaderName::from_static("tracestate");
 static PARSER: HeaderName = HeaderName::from_static("x-smg-parser");
 
+/// Returns a request mapper that drops `x-smg-cache-trace` unless `enabled` or
+/// `SMG_CACHE_TRACE_HEADER=1`, so disabled gateways do not capture a trace they would strip.
+pub(crate) fn debug_request_headers(enabled: bool) -> fn(Request) -> Request {
+    if enabled || cache_trace::header_enabled() {
+        |request| request
+    } else {
+        |mut request| {
+            request.headers_mut().remove(cache_trace::REQUEST_HEADER);
+            request
+        }
+    }
+}
+
 /// Returns a response mapper that strips `x-smg-parser` and, unless `enabled`, the headers that name
 /// workers: the routed worker's ID, and the cache trace unless `SMG_CACHE_TRACE_HEADER=1` sends it.
 pub fn debug_headers(enabled: bool) -> fn(Response) -> Response {
