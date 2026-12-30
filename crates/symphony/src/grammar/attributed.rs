@@ -174,13 +174,10 @@ fn string_attribute_calls(
 /// DSML encoders write a blank line inside an empty invoke (`">\n\n</...invoke>`), which the
 /// checkpoints' tokenizers merge into a single `">\n\n` token.
 fn allow_blank_line(arguments: Grammar) -> Grammar {
+    let newline = || Grammar::Optional(Box::new(Grammar::ConstString("\n".to_string())));
     match arguments {
-        Grammar::ConstString(ref text) if text.is_empty() => {
-            Grammar::Optional(Box::new(Grammar::ConstString("\n".to_string())))
-        }
-        arguments if may_be_empty(&arguments) => {
-            Grammar::Or(vec![Grammar::ConstString("\n".to_string()), arguments])
-        }
+        Grammar::ConstString(ref text) if text.is_empty() => newline(),
+        arguments if may_be_empty(&arguments) => Grammar::Sequence(vec![newline(), arguments]),
         arguments => arguments,
     }
 }
@@ -551,35 +548,22 @@ mod tests {
                     strict_tool("imp", impossible.clone()),
                 ],
             );
-            assert_eq!(
-                tags[0]["content"],
-                value!({"type": "optional", "content": {"type": "const_string", "value": "\n"}}),
-                "{name}"
-            );
-            assert_eq!(tags[1]["content"]["type"], "or", "{name}");
-            assert_eq!(
-                tags[1]["content"]["elements"][0],
-                value!({"type": "const_string", "value": "\n"}),
-                "{name}"
-            );
+            let newline =
+                value!({"type": "optional", "content": {"type": "const_string", "value": "\n"}});
+            assert_eq!(tags[0]["content"], newline, "{name}");
+            assert_eq!(tags[1]["content"]["type"], "sequence", "{name}");
+            assert_eq!(tags[1]["content"]["elements"][0], newline, "{name}");
             assert_eq!(
                 tags[1]["content"]["elements"][1]["type"], "sequence",
                 "{name}"
             );
             assert_eq!(tags[2]["content"]["type"], "sequence", "{name}");
-            assert_eq!(tags[3]["content"]["type"], "or", "{name}");
-            assert_eq!(
-                tags[3]["content"]["elements"][0],
-                value!({"type": "const_string", "value": "\n"}),
-                "{name}"
-            );
+            assert_ne!(tags[2]["content"]["elements"][0], newline, "{name}");
+            assert_eq!(tags[3]["content"]["type"], "sequence", "{name}");
+            assert_eq!(tags[3]["content"]["elements"][0], newline, "{name}");
             assert_eq!(tags[3]["content"]["elements"][1]["type"], "star", "{name}");
-            assert_eq!(tags[4]["content"]["type"], "or", "{name}");
-            assert_eq!(
-                tags[4]["content"]["elements"][0],
-                value!({"type": "const_string", "value": "\n"}),
-                "{name}"
-            );
+            assert_eq!(tags[4]["content"]["type"], "sequence", "{name}");
+            assert_eq!(tags[4]["content"]["elements"][0], newline, "{name}");
             assert_eq!(
                 tags[4]["content"]["elements"][1],
                 value!({"type": "sequence", "elements": [{"type": "const_string", "value": ""}]}),

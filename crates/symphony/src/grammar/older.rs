@@ -54,10 +54,12 @@ fn older(grammar: Grammar, ends: &[String], tail: bool) -> Grammar {
         Grammar::Optional(content) => optional(older(*content, ends, false)),
         Grammar::Star(content) => list(older(*content, ends, false), String::new(), false, ends),
         Grammar::Plus(content) => list(older(*content, ends, false), String::new(), true, ends),
-        Grammar::Or(elements) => or(elements
-            .into_iter()
-            .map(|element| older(element, ends, tail))
-            .collect()),
+        Grammar::Or(elements) => Grammar::Or(
+            elements
+                .into_iter()
+                .map(|element| older(element, ends, tail))
+                .collect(),
+        ),
         Grammar::Sequence(elements) => sequence(elements, ends, tail),
         leaf @ (Grammar::ConstString(_)
         | Grammar::AnyText { .. }
@@ -77,26 +79,6 @@ fn in_tag(tag: Tag) -> Tag {
         content: Box::new(older(*tag.content, &ends, true)),
         ..tag
     }
-}
-
-/// xgrammar 0.1.33 refuses an `or` mixing limited and unlimited arms; beside a list that already
-/// matches empty, drop limited constant arms so older workers keep the list alone.
-fn or(mut elements: Vec<Grammar>) -> Grammar {
-    if elements.iter().any(|element| {
-        matches!(
-            element,
-            Grammar::TagsWithSeparator {
-                at_least_one: false,
-                ..
-            }
-        )
-    }) {
-        elements.retain(|element| !matches!(element, Grammar::ConstString(_)));
-        if elements.len() == 1 {
-            return elements.swap_remove(0);
-        }
-    }
-    Grammar::Or(elements)
 }
 
 fn optional(content: Grammar) -> Grammar {
@@ -645,40 +627,5 @@ mod tests {
             stop_after_first: true,
         };
         assert_eq!(grammar.clone().in_older_vocabulary(), grammar);
-    }
-
-    #[test]
-    fn an_or_beside_a_nullable_list_drops_constant_arms_in_the_older_vocabulary() {
-        let item = Grammar::Tag(tag("<p>", text("1"), "</p>"));
-        let Grammar::Tag(p) = item.clone() else {
-            panic!("a tag")
-        };
-        let mixed = Grammar::Or(vec![text("\n"), Grammar::Star(Box::new(item.clone()))]);
-        assert_eq!(
-            mixed.in_older_vocabulary(),
-            Grammar::TagsWithSeparator {
-                tags: vec![p.clone()],
-                separator: String::new(),
-                at_least_one: false,
-                stop_after_first: false,
-            }
-        );
-        let non_empty = Grammar::Or(vec![text("\n"), Grammar::Plus(Box::new(item))]);
-        assert_eq!(
-            non_empty.in_older_vocabulary(),
-            Grammar::Or(vec![
-                text("\n"),
-                Grammar::TagsWithSeparator {
-                    tags: vec![p],
-                    separator: String::new(),
-                    at_least_one: true,
-                    stop_after_first: false,
-                },
-            ])
-        );
-        let free_or_tag = Grammar::Or(vec![free(&[]), Grammar::Tag(tag("[", text("a"), "]"))]);
-        assert_eq!(free_or_tag.clone().in_older_vocabulary(), free_or_tag);
-        let limited = Grammar::Or(vec![text("\n"), text("")]);
-        assert_eq!(limited.clone().in_older_vocabulary(), limited);
     }
 }
