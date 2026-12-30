@@ -1,11 +1,17 @@
-use std::collections::{HashMap, HashSet};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::atomic::AtomicUsize,
+};
 
 use openai_protocol::UNKNOWN_MODEL_ID;
 use serde_json::{json, Value};
 use smg_grand_central::{
     document::{AppliedSpec, PolicySpec},
-    engine::{InProcess, Members, WorkerData},
-    stages::StageRegistry,
+    engine::{
+        Candidate, Decision, InProcess, Members, RequestFacts, Scorer, Target, TieBand, WorkerData,
+    },
+    stages::{Lifecycle, StageRegistry},
+    tracking::{EventSet, Lease, Outcome, ReleaseReason, Side},
 };
 use smg_worker::{
     connection::backend_tls::{PoolBackendTlsRegistry, PoolTlsPolicyGuard},
@@ -32,11 +38,86 @@ struct Harness {
     trial_port: u16,
 }
 
-async fn setup_with(
+#[derive(Debug, Default)]
+struct LeaseEvents {
+    issued: AtomicUsize,
+    dispatched: AtomicUsize,
+    completed: AtomicUsize,
+    released: AtomicUsize,
+}
+
+impl LeaseEvents {
+    fn counts(&self) -> (usize, usize, usize, usize) {
+        (
+            self.issued.load(Ordering::SeqCst),
+            self.dispatched.load(Ordering::SeqCst),
+            self.completed.load(Ordering::SeqCst),
+            self.released.load(Ordering::SeqCst),
+        )
+    }
+}
+
+#[derive(Debug)]
+struct RecordLeases(Option<Arc<LeaseEvents>>);
+
+impl Lifecycle for RecordLeases {
+    fn on_decision_issued(&self, _: &Lease, _: &Decision) {
+        if let Some(seen) = &self.0 {
+            seen.issued.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    fn on_dispatched(&self, _: &Lease, _: &Target, _: Side, _: u32) {
+        if let Some(seen) = &self.0 {
+            seen.dispatched.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    fn on_completed(&self, _: &Lease, _: &Outcome) {
+        if let Some(seen) = &self.0 {
+            seen.completed.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    fn on_released(&self, _: &Lease, _: ReleaseReason) {
+        if let Some(seen) = &self.0 {
+            seen.released.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    fn needs_lifecycle(&self) -> bool {
+        true
+    }
+
+    fn hears(&self) -> EventSet {
+        EventSet::LEASE
+    }
+}
+
+impl Scorer for RecordLeases {
+    fn name(&self) -> &'static str {
+        "record-leases"
+    }
+
+    fn score(
+        &self,
+        _: &RequestFacts<'_>,
+        _: &[Candidate],
+        kept: &[u32],
+        out: &mut [f32],
+    ) -> TieBand {
+        out[..kept.len()].fill(1.0);
+        TieBand(0.0)
+    }
+}
+
+async fn setup_with_profile(
+    profile: Value,
     bindings: Value,
     live: GatedScheduler,
     trial: GatedScheduler,
     timeout: Duration,
+    copy_leases: Option<Arc<LeaseEvents>>,
 ) -> Harness {
     let registry = Arc::new(WorkerRegistry::new());
     let (live_port, trial_port) = (spawn_stub(live).await, spawn_stub(trial).await);
@@ -45,20 +126,40 @@ async fn setup_with(
     let doc: PolicySpec = serde_json::from_value(json!({
         "apiVersion": "smg.policy/v1",
         "view": { "labels": ["lane=live", "lane=trial"] },
-        "profiles": { "p": { "filter": ["healthy"], "pick": "round-robin" } },
+        "profiles": { "p": profile },
         "bindings": bindings
     }))
     .expect("shadow spec");
-    let stages = StageRegistry::builtin().holding_labels().sending_copies();
-    let spec = |d| AppliedSpec::validate_in(d, &stages, &[]).expect("valid");
+    let mut live_stages = StageRegistry::builtin().holding_labels().sending_copies();
+    let mut copy_stages = StageRegistry::builtin().holding_labels().sending_copies();
+    if let Some(leases) = copy_leases {
+        live_stages
+            .scorer("record-leases", || Box::new(RecordLeases(None)))
+            .expect("register live lease scorer");
+        copy_stages
+            .scorer("record-leases", move || {
+                Box::new(RecordLeases(Some(Arc::clone(&leases))))
+            })
+            .expect("register copy lease scorer");
+    }
+    let spec = |d, stages: &StageRegistry| AppliedSpec::validate_in(d, stages, &[]).expect("valid");
     let members = Arc::clone(&registry) as Arc<dyn Members>;
-    let (engine, task) = InProcess::start(spec(&doc), WorkerData::of(members, None, None));
+    let (engine, task) = InProcess::start(
+        spec(&doc, &live_stages),
+        WorkerData::of(members, None, None),
+    );
     #[expect(clippy::disallowed_methods, reason = "test engine ends with runtime")]
     tokio::spawn(task);
     let policies = Arc::new(PolicyRegistry::new(PolicyConfig::RoundRobin));
     policies.set_engine(engine);
     let copied = doc.for_copies().expect("copies doc");
-    let c = Copies::start(&copied, spec(&copied), Arc::clone(&registry), None, None);
+    let c = Copies::start(
+        &copied,
+        spec(&copied, &copy_stages),
+        Arc::clone(&registry),
+        None,
+        None,
+    );
     let copies = *policies.copies.get_or_init(|| Box::leak(Box::new(c)));
     let deps = PipelineDeps::new(
         Arc::clone(&registry),
@@ -77,6 +178,43 @@ async fn setup_with(
         live_port,
         trial_port,
     }
+}
+
+async fn setup_with(
+    bindings: Value,
+    live: GatedScheduler,
+    trial: GatedScheduler,
+    timeout: Duration,
+) -> Harness {
+    setup_with_profile(
+        json!({ "filter": ["healthy"], "pick": "round-robin" }),
+        bindings,
+        live,
+        trial,
+        timeout,
+        None,
+    )
+    .await
+}
+
+async fn setup_observing_leases(
+    live: GatedScheduler,
+    trial: GatedScheduler,
+    timeout: Duration,
+) -> (Harness, Arc<LeaseEvents>) {
+    let leases = Arc::new(LeaseEvents::default());
+    let bindings = json!([{ "labels": ["lane=live"], "profile": "p",
+        "shadow": { "labels": ["lane=trial"], "percent": 100 } }]);
+    let h = setup_with_profile(
+        json!({ "filter": ["healthy"], "score": ["record-leases"], "pick": "best" }),
+        bindings,
+        live,
+        trial,
+        timeout,
+        Some(Arc::clone(&leases)),
+    )
+    .await;
+    (h, leases)
 }
 
 async fn setup(live: GatedScheduler, trial: GatedScheduler, timeout: Duration) -> Harness {
@@ -1127,11 +1265,12 @@ fn grpc_copy_handles_relabel_during_load_and_huge_timeout() {
         fn on_load_decremented(&self) {}
     }
 
-    // Relabeling during load acquisition drops the unsent copy as worker_changed with zero RPCs.
+    // Relabeling during load acquisition drops the unsent copy as worker_changed with zero RPCs
+    // and releases the placement in the copy engine without reporting a dispatch.
     let mut trial_url = String::new();
     let page = page_of(async {
         let trial = GatedScheduler::default();
-        let h = setup(
+        let (h, leases) = setup_observing_leases(
             GatedScheduler::default(),
             trial.clone(),
             Duration::from_secs(10),
@@ -1153,6 +1292,11 @@ fn grpc_copy_handles_relabel_during_load_and_huge_timeout() {
         );
         until("unsent copy dropped", || free(h.copies) == (1024, 64 << 20)).await;
         assert_eq!(trial.started.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            leases.counts(),
+            (1, 0, 0, 1),
+            "relabelled unsent copy must be issued and released without a dispatch (issued, dispatched, completed, released)"
+        );
     });
     assert_eq!(dropped(&page), [dropped_as("worker_changed", 1)]);
     let trial_reqs: u64 = page
@@ -1165,10 +1309,11 @@ fn grpc_copy_handles_relabel_during_load_and_huge_timeout() {
         "relabelled trial worker must not be counted or dispatched: {page}"
     );
 
-    // A u64::MAX timeout saturates cleanly via RequestDeadline::after instead of panicking.
+    // A u64::MAX timeout saturates cleanly via RequestDeadline::after instead of panicking,
+    // and its sent copy reports dispatch and completion without release.
     let page = page_of(async {
         let trial = GatedScheduler::default();
-        let h = setup(
+        let (h, leases) = setup_observing_leases(
             GatedScheduler::default(),
             trial.clone(),
             Duration::from_secs(u64::MAX),
@@ -1182,6 +1327,11 @@ fn grpc_copy_handles_relabel_during_load_and_huge_timeout() {
             trial.started.load(Ordering::SeqCst) == 1 && free(h.copies) == (1024, 64 << 20)
         })
         .await;
+        assert_eq!(
+            leases.counts(),
+            (1, 1, 1, 0),
+            "sent copy must be issued, dispatched and completed without release (issued, dispatched, completed, released)"
+        );
     });
     assert!(dropped(&page).is_empty(), "{page}");
 }
