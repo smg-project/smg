@@ -27,12 +27,14 @@ const OPEN_DEPTH: usize = 2;
 /// slots at most once more.
 const VALUES: usize = 256;
 const WORK: usize = VALUES * 2;
+const VISITS: usize = VALUES * 16;
 
 struct Walk {
     expanding: Vec<String>,
     depth: usize,
     values: usize,
     work: usize,
+    visits: usize,
     open: usize,
     used_open: usize,
     in_tag: bool,
@@ -47,6 +49,7 @@ impl Walk {
             depth: DEPTH,
             values: VALUES,
             work: WORK,
+            visits: VISITS,
             open: OPEN_DEPTH,
             used_open: 0,
             in_tag: false,
@@ -100,10 +103,17 @@ impl Ends<'_> {
         let Some(properties) = properties else {
             return any_pairs(self.open_value(walk));
         };
-        let required: Vec<&str> = keyword(schema, target, "required")
-            .and_then(Value::as_array)
-            .map(|names| names.iter().filter_map(Value::as_str).collect())
-            .unwrap_or_default();
+        let mut required: Vec<&str> = Vec::new();
+        let mut source = Some(schema);
+        for _ in 0..=DEPTH {
+            let Some(node) = source else {
+                break;
+            };
+            if let Some(names) = node.get("required").and_then(Value::as_array) {
+                required.extend(names.iter().filter_map(Value::as_str));
+            }
+            source = definitions.target_of(node);
+        }
         let required = Required::from(required);
         let mut sorted: Vec<(&String, &Value)> = properties.iter().collect();
         sorted.sort_by_cached_key(|(key, _)| key.to_lowercase());
@@ -142,11 +152,15 @@ impl Ends<'_> {
             walk.calls += 1;
         }
         walk.work = walk.work.saturating_sub(1);
-        let (Some(depth), Some(values)) = (walk.depth.checked_sub(1), walk.values.checked_sub(1))
-        else {
+        let (Some(depth), Some(values), Some(visits)) = (
+            walk.depth.checked_sub(1),
+            walk.values.checked_sub(1),
+            walk.visits.checked_sub(1),
+        ) else {
             return self.any_value(0, walk.in_tag);
         };
         walk.values = values;
+        walk.visits = visits;
         let pointer = schema.get("$ref").and_then(Value::as_str);
         if let Some(pointer) = pointer {
             if walk.expanding.iter().any(|seen| seen == pointer) {
@@ -1223,6 +1237,111 @@ mod tests {
         let chain_grammar = ends.members(&chain, Definitions::of(&chain), &mut walk);
         assert_eq!(chain_grammar, members(&chain, 0));
         assert!(walk.calls < 800, "walked {} values", walk.calls);
+
+        // A non-refundable `VISITS` cap bounds repeated list fallbacks across nested `$defs`.
+        let b_props = object(20, &value!({"type": "array", "items": {"type": "string"}}));
+        let a_props: serde_json::Map<String, Value> = (0..150)
+            .map(|at| {
+                (
+                    format!("b{at:03}"),
+                    value!({"type": "array", "items": {"$ref": "#/$defs/B"}}),
+                )
+            })
+            .collect();
+        let a_req: Vec<String> = (0..150).map(|at| format!("b{at:03}")).collect();
+        let r_props: serde_json::Map<String, Value> = (0..5)
+            .map(|at| {
+                (
+                    format!("a{at:02}"),
+                    value!({"type": "array", "items": {"$ref": "#/$defs/A"}}),
+                )
+            })
+            .collect();
+        let r_req: Vec<String> = (0..5).map(|at| format!("a{at:02}")).collect();
+        let nested_lists = value!({
+            "$defs": {
+                "A": {"type": "object", "properties": a_props, "required": a_req},
+                "B": b_props,
+            },
+            "type": "object",
+            "properties": r_props,
+            "required": r_req,
+        });
+        let mut visits_walk = Walk::new();
+        let _ = ends.members(
+            &nested_lists,
+            Definitions::of(&nested_lists),
+            &mut visits_walk,
+        );
+        assert_eq!(visits_walk.visits, 0);
+        assert!(
+            visits_walk.calls <= VISITS + 200,
+            "walked {} values",
+            visits_walk.calls
+        );
+
+        // A `$ref` wrapper unions its `required` list with its target chain before fitting.
+        let k23: serde_json::Map<String, Value> = (0..23)
+            .map(|at| {
+                (
+                    format!("k{at:02}"),
+                    value!({"type": "array", "items": {"type": "string"}}),
+                )
+            })
+            .collect();
+        let ref_required = value!({
+            "$defs": {"F": {"type": "object", "properties": k23, "required": ["k00"]}},
+            "type": "object",
+            "required": ["payload"],
+            "properties": {
+                "filters": {"$ref": "#/$defs/F", "required": ["k22"]},
+                "payload": {
+                    "type": "object",
+                    "required": ["x"],
+                    "properties": {
+                        "x": {
+                            "type": "object",
+                            "required": ["y"],
+                            "properties": {"y": {"type": "array", "items": {"type": "string"}}},
+                        }
+                    },
+                },
+            },
+        });
+        let ref_req_grammar = members(&ref_required, OPEN_DEPTH);
+        assert!(ref_req_grammar.nodes() <= NODES);
+        let ref_req_json = ref_req_grammar.to_json();
+        assert_eq!(ref_req_json["type"], "or");
+        assert_eq!(
+            ref_req_json["elements"][1]["elements"][0]["elements"][0]["value"],
+            "payload:"
+        );
+        let filters_body =
+            &ref_req_json["elements"][0]["elements"][0]["elements"][1]["elements"][1];
+        assert_eq!(filters_body["type"], "sequence");
+        assert_eq!(filters_body["elements"][0]["elements"][0]["value"], "k00:");
+        assert_eq!(filters_body["elements"][22]["type"], "sequence");
+        assert_eq!(
+            filters_body["elements"][22]["elements"][1]["elements"][0]["value"],
+            "k22:"
+        );
+
+        let two_hop_req = value!({
+            "$defs": {
+                "Mid": {
+                    "$ref": "#/$defs/Leaf",
+                    "type": "object",
+                    "properties": {"a": {"type": "string"}, "b": {"type": "string"}},
+                },
+                "Leaf": {"required": ["a"]},
+            },
+            "$ref": "#/$defs/Mid",
+            "required": ["b"],
+        });
+        assert_eq!(
+            members(&two_hop_req, OPEN_DEPTH).to_json(),
+            value!({"type": "sequence", "elements": [pair("a", text()), then(pair("b", text()))]})
+        );
 
         // Propertyless objects with `allOf`, `patternProperties`, or `$ref + properties: {}` keep
         // the open `any_pairs` fallback so no valid key or pattern regresses from `main`.
