@@ -578,5 +578,55 @@ fn muse_spark_one_pass_bf16_pooled_warm_alloc_pins() {
             "unpooled same-size batch 315x300 must succeed within 700 KiB"
         );
         assert_eq!(buffer_pool::trim_if_quiet(), 0, "pool drains after batch");
+
+        // Non-RGB8 same-size pair stays on exact-size ReuseBuf::Fresh so 950 KiB fits
+        // (283,500 B to_rgb8 + 310,464 B frame + 302,400 B band = 896,364 B <= 950 KiB).
+        let gray_a = DynamicImage::ImageLuma8(GrayImage::from_fn(315, 300, |x, y| {
+            Luma([((x * 7 + y * 13) & 0xff) as u8])
+        }));
+        let gray_b = DynamicImage::ImageLuma8(GrayImage::from_fn(315, 300, |x, y| {
+            Luma([((x * 11 + y * 17) & 0xff) as u8])
+        }));
+        let want_gray = {
+            let two = proc.preprocess(&[&gray_a, &gray_b]).expect("gray two-pass");
+            let view = two.encoder_input.view();
+            let mut buf = vec![0x11_u8; view.len() * EncoderDtype::BFloat16.element_size()];
+            view.write_into(EncoderDtype::BFloat16, &mut buf)
+                .expect("write_into");
+            buf
+        };
+        let _ = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
+        buffer_pool::recycle(Vec::with_capacity(batch_wire_cap));
+        let (gray_bytes, gray_held_before_recycle) = std::thread::scope(|s| {
+            s.spawn(|| {
+                let [base_held, _] = HELD_BYTES.get();
+                let _budget = common::counting_alloc::budget_large(base_held + (950 << 10));
+                let out = proc
+                    .preprocess_wire(&[&gray_a, &gray_b], EncoderDtype::BFloat16)
+                    .expect("bf16")
+                    .expect("non-RGB8 pair must fit main's 950 KiB budget");
+                drop(_budget);
+                let held_before = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
+                let bytes = out
+                    .encoder_input
+                    .into_bytes_as(EncoderDtype::BFloat16)
+                    .expect("bf16 bytes");
+                (bytes, held_before)
+            })
+            .join()
+            .expect("gray budget thread")
+        });
+        assert_eq!(gray_bytes, want_gray, "non-RGB8 pair bytes must match main");
+        assert_eq!(
+            gray_held_before_recycle, 0,
+            "non-RGB8 pair must hold 0 pooled resize buffers (as main)"
+        );
+        buffer_pool::recycle(gray_bytes);
+        assert_eq!(
+            buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet(),
+            batch_wire_cap,
+            "only the 4 MiB wire buffer is held after recycling non-RGB8 pair"
+        );
+        assert_eq!(buffer_pool::trim_if_quiet(), 0, "pool drains after gray");
     }
 }

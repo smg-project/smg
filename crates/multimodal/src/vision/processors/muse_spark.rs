@@ -836,7 +836,14 @@ impl MuseSparkVisionProcessor {
                 Some(kernels) => {
                     let need = frame_byte_len(*plan)?;
                     if run.reuse_buf.len() != need {
-                        run.reuse_buf = if pooled {
+                        let run_all_rgb8 = images[idx..]
+                            .iter()
+                            .zip(&plans[idx..])
+                            .take_while(|(img, p)| {
+                                (img.width(), img.height()) == source && *p == plan
+                            })
+                            .all(|(img, _)| matches!(img, DynamicImage::ImageRgb8(_)));
+                        run.reuse_buf = if pooled && run_all_rgb8 {
                             ReuseBuf::Pooled(PooledFrame(
                                 buffer_pool::try_take(need).map_err(refused_frame)?,
                             ))
@@ -844,13 +851,14 @@ impl MuseSparkVisionProcessor {
                             ReuseBuf::Fresh(frame_buffer(*plan)?)
                         };
                     }
+                    let pooled_run = matches!(run.reuse_buf, ReuseBuf::Pooled(_));
                     let resized = run.resize_scratch.resize_into(
                         kernels,
                         source.0,
                         source.1,
                         &data,
                         run.reuse_buf.as_mut_slice(),
-                        pooled,
+                        pooled_run,
                     )?;
                     debug_assert!(resized, "a run's kernel takes every image of the run");
                     resized
@@ -3690,6 +3698,121 @@ mod tests {
             }
 
             assert_eq!(checked, FALLIBLE_POINTS);
+            let _ = TEST_POOL.trim_if_quiet();
+            let _ = TEST_POOL.trim_if_quiet();
+            assert_eq!(TEST_POOL.held(), 0);
+        });
+    }
+
+    #[test]
+    fn one_pass_bf16_wire_non_rgb_color_types_match_two_pass() {
+        use image::{ImageBuffer, Luma, LumaA, Rgb, Rgba};
+
+        use crate::test_support::assert_same_bytes;
+
+        static TEST_POOL: buffer_pool::BufferPool = buffer_pool::BufferPool::new();
+        let proc = MuseSparkVisionProcessor::new();
+        let (w, h) = (315_u32, 300_u32);
+        let imgs: [(&str, DynamicImage); 9] = [
+            (
+                "luma8",
+                DynamicImage::ImageLuma8(ImageBuffer::from_fn(w, h, |x, y| {
+                    Luma([((x * 7 + y * 13) & 0xff) as u8])
+                })),
+            ),
+            (
+                "lumaa8",
+                DynamicImage::ImageLumaA8(ImageBuffer::from_fn(w, h, |x, y| {
+                    LumaA([((x * 5 + y * 11) & 0xff) as u8, ((x ^ y) & 0xff) as u8])
+                })),
+            ),
+            ("rgb8", synth_pattern(w, h, 101)),
+            (
+                "rgba8",
+                DynamicImage::ImageRgba8(ImageBuffer::from_fn(w, h, |x, y| {
+                    Rgba([
+                        (x * 3) as u8,
+                        (y * 5) as u8,
+                        ((x + y) * 7) as u8,
+                        ((x ^ y) & 0xff) as u8,
+                    ])
+                })),
+            ),
+            (
+                "luma16",
+                DynamicImage::ImageLuma16(ImageBuffer::from_fn(w, h, |x, y| {
+                    Luma([((x * 9 + y * 17) % 320) as u16])
+                })),
+            ),
+            (
+                "rgb16",
+                DynamicImage::ImageRgb16(ImageBuffer::from_fn(w, h, |x, y| {
+                    Rgb([(x * 257) as u16, (y * 257) as u16, ((x ^ y) * 257) as u16])
+                })),
+            ),
+            (
+                "rgba16",
+                DynamicImage::ImageRgba16(ImageBuffer::from_fn(w, h, |x, y| {
+                    Rgba([
+                        (x * 257) as u16,
+                        (y * 257) as u16,
+                        ((x + y) * 257) as u16,
+                        u16::MAX,
+                    ])
+                })),
+            ),
+            (
+                "rgb32f",
+                DynamicImage::ImageRgb32F(ImageBuffer::from_fn(w, h, |x, y| {
+                    Rgb([
+                        (x % 256) as f32 / 255.0,
+                        (y % 256) as f32 / 255.0,
+                        ((x + y) % 256) as f32 / 255.0,
+                    ])
+                })),
+            ),
+            (
+                "rgba32f",
+                DynamicImage::ImageRgba32F(ImageBuffer::from_fn(w, h, |x, y| {
+                    Rgba([
+                        (x % 256) as f32 / 255.0,
+                        (y % 256) as f32 / 255.0,
+                        ((x ^ y) % 256) as f32 / 255.0,
+                        1.0,
+                    ])
+                })),
+            ),
+        ];
+
+        buffer_pool::with_pool(&TEST_POOL, || {
+            for (name, img) in &imgs {
+                for (kind, batch) in [("single", vec![img]), ("pair", vec![img, img])] {
+                    let _ = TEST_POOL.trim_if_quiet();
+                    let _ = TEST_POOL.trim_if_quiet();
+                    let wire = proc
+                        .preprocess_wire(&batch, EncoderDtype::BFloat16)
+                        .unwrap()
+                        .unwrap();
+                    if kind == "pair" && *name != "rgb8" {
+                        assert_eq!(
+                            TEST_POOL.held(),
+                            0,
+                            "non-RGB8 same-size pair ({name}) must keep ReuseBuf unpooled"
+                        );
+                    }
+                    let two = proc.preprocess(&batch).unwrap();
+                    let view = two.encoder_input.view();
+                    let mut want =
+                        vec![0x11_u8; view.len() * EncoderDtype::BFloat16.element_size()];
+                    view.write_into(EncoderDtype::BFloat16, &mut want).unwrap();
+                    let got = wire
+                        .encoder_input
+                        .into_bytes_as(EncoderDtype::BFloat16)
+                        .unwrap();
+                    assert_same_bytes(&got, &want, &format!("{name}_{kind}"));
+                    buffer_pool::recycle(got);
+                }
+            }
             let _ = TEST_POOL.trim_if_quiet();
             let _ = TEST_POOL.trim_if_quiet();
             assert_eq!(TEST_POOL.held(), 0);
