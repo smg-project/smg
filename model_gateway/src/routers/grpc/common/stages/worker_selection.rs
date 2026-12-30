@@ -2,6 +2,8 @@
 
 use std::{
     borrow::Cow,
+    cell::RefCell,
+    collections::HashMap,
     future::Future,
     sync::{Arc, OnceLock},
     time::{Duration, Instant},
@@ -2289,43 +2291,123 @@ fn unheld_by(
     context.enforce(limit, model_id).err()
 }
 
-fn pair_unheld_by(
-    pairs: &PdPairIndex,
+/// Membership ignores health and attempt-local exclusions. With a stripped
+/// decode the prefill's ability to return a media identity also matters.
+struct PairMembership<'a> {
     wire: Option<WireConstraint>,
-    context: ContextRequirements,
-    model_id: &str,
-    takes_media: &dyn Fn(&dyn Worker, &dyn Worker) -> bool,
-) -> Result<(), Response> {
-    if context.binds_nobody() {
-        return Ok(());
+    accepts: &'a dyn Fn(&dyn Worker) -> bool,
+    fallback_paired: bool,
+}
+
+impl PairMembership<'_> {
+    fn admits(&self, worker: &dyn Worker, budget: bool) -> bool {
+        WireConstraint::admits(self.wire, worker)
+            && (!budget || supports_thinking_budget(worker))
+            && (self.accepts)(worker)
     }
-    let mut largest = None;
-    let mut widest_decode = None;
-    for (prefill, partners) in pairs.prefill.iter().zip(&pairs.partners) {
-        if !WireConstraint::admits(wire, prefill.as_ref()) {
-            continue;
+
+    fn returns_identity(&self, prefill: &dyn Worker) -> bool {
+        self.fallback_paired && multimodal::prefill_returns_media_identity(prefill)
+    }
+
+    fn admits_decode(&self, decode: &dyn Worker, budget: bool, identity: bool) -> bool {
+        self.admits(decode, budget)
+            && (!self.fallback_paired
+                || (!is_moriio_worker(decode)
+                    && (identity || !multimodal::decode_takes_media_identity(decode))))
+    }
+
+    fn check_context(
+        &self,
+        pairs: &PdPairIndex,
+        context: ContextRequirements,
+        model_id: &str,
+        budget: bool,
+    ) -> Result<(), Response> {
+        if context.binds_nobody() {
+            return Ok(());
         }
-        let runtime = prefill.metadata().spec.runtime_type;
-        for decode in partners.iter().filter(|decode| {
-            WireConstraint::admits(wire, decode.as_ref())
-                && decode.metadata().spec.runtime_type == runtime
-                && takes_media(prefill.as_ref(), decode.as_ref())
-        }) {
-            if context.admits(prefill.as_ref(), model_id)
-                && context.admits(decode.as_ref(), model_id)
-            {
-                return Ok(());
+        let mut largest = None;
+        let mut widest_decode = None;
+        let mut misses = HashMap::new();
+        for (prefill, partners) in pairs.prefill.iter().zip(&pairs.partners) {
+            let prefill = prefill.as_ref();
+            if !self.admits(prefill, budget) {
+                continue;
             }
-            let limit = pair_context_length(prefill.as_ref(), decode.as_ref(), model_id);
+            let runtime = prefill.metadata().spec.runtime_type;
+            let identity = self.returns_identity(prefill);
+            let fits = context.admits(prefill, model_id);
+            // A prefill too short for the prompt cannot rule out a later one
+            // sharing its decodes. Only remember a scan once it has missed.
+            let key = (partners.as_ptr(), runtime, identity, fits);
+            let widest = if let Some(&known) = misses.get(&key) {
+                known
+            } else {
+                let mut widest = None;
+                for decode in partners.iter().map(AsRef::as_ref) {
+                    if decode.metadata().spec.runtime_type != runtime
+                        || !self.admits_decode(decode, budget, identity)
+                    {
+                        continue;
+                    }
+                    if fits && context.admits(decode, model_id) {
+                        return Ok(());
+                    }
+                    // An unknown window puts no upper bound on this pair.
+                    let window = decode.context_length(model_id);
+                    let width = |limit: Option<u32>| (limit.is_none(), limit);
+                    if widest.is_none_or(|(_, current)| width(window) > width(current)) {
+                        widest = Some((decode, window));
+                    }
+                }
+                misses.insert(key, widest);
+                widest
+            };
+            let Some((decode, window)) = widest else {
+                continue;
+            };
+            let limit = pair_context_length(prefill, decode, model_id);
             largest = largest.max(limit);
-            // The budget is judged among the pairs that hold the input: two maxima from different
-            // pairs would pass a request no single pair holds.
+            // Only a pair that holds the input can contribute an output window.
             if limit.is_none_or(|limit| context.input_fits(limit)) {
-                widest_decode = widest_decode.max(decode.context_length(model_id));
+                widest_decode = widest_decode.max(window);
             }
         }
+        context.enforce_for_pair(largest, widest_decode, model_id)
     }
-    context.enforce_for_pair(largest, widest_decode, model_id)
+
+    fn lacks_thinking_budget(&self, pairs: &PdPairIndex, failure: &PairFailure) -> bool {
+        if matches!(
+            failure.verdict,
+            PlacementFailure::NoPlanBound(_)
+                | PlacementFailure::DecisionFailed(_)
+                | PlacementFailure::Refused(_)
+        ) {
+            return false;
+        }
+        // The index already encodes wire compatibility, including a peer
+        // whose runtime is unspecified. Check each eligible prefill before
+        // deduplicating the shared decode list, separately for both searches.
+        let has_pair = |budget| {
+            let mut seen = std::collections::HashSet::new();
+            pairs
+                .prefill
+                .iter()
+                .zip(&pairs.partners)
+                .any(|(prefill, partners)| {
+                    if !self.admits(prefill.as_ref(), budget) {
+                        return false;
+                    }
+                    let identity = self.returns_identity(prefill.as_ref());
+                    seen.insert((partners.as_ptr(), identity))
+                        && partners
+                            .iter()
+                            .any(|decode| self.admits_decode(decode.as_ref(), budget, identity))
+                })
+        };
+        has_pair(false) && !has_pair(true)
+    }
 }
 
 /// Read from the index, not the pools, so a worker that pairs with nothing cannot shut the pool.
@@ -2350,34 +2432,6 @@ fn pair_admitted_by(
                 .iter()
                 .any(|decode| admitted(decode) && decode.metadata().spec.runtime_type == runtime)
         })
-}
-
-/// Whether the requested wire and media have a registered pair, but no such
-/// pair advertises the budget on both generation workers. Availability and
-/// attempt-local exclusions do not affect this membership check.
-fn pair_lacks_thinking_budget(
-    pairs: &PdPairIndex,
-    wire: Option<WireConstraint>,
-    eligible: &dyn Fn(&dyn Worker, &dyn Worker) -> bool,
-) -> bool {
-    let mut has_pair = false;
-    for (prefill, partners) in pairs.prefill.iter().zip(&pairs.partners) {
-        if !WireConstraint::admits(wire, prefill.as_ref()) {
-            continue;
-        }
-        for decode in partners.iter().filter(|decode| {
-            WireConstraint::admits(wire, decode.as_ref())
-                && eligible(prefill.as_ref(), decode.as_ref())
-        }) {
-            if supports_thinking_budget(prefill.as_ref())
-                && supports_thinking_budget(decode.as_ref())
-            {
-                return false;
-            }
-            has_pair = true;
-        }
-    }
-    has_pair
 }
 
 /// What a retry's media demands of a candidate. The retained wire carries
@@ -3532,13 +3586,10 @@ impl WorkerSelectionStage {
                 && (!demand.prefill || prefill_vision_capable(worker))
                 && (fallback_paired || !require_decode_vision || demand.vision_met_by(worker))
         };
-        let takes_media = |prefill: &dyn Worker, decode: &dyn Worker| {
-            side_takes_media(prefill)
-                && side_takes_media(decode)
-                && (!fallback_paired
-                    || (!is_moriio_worker(decode)
-                        && (!multimodal::decode_takes_media_identity(decode)
-                            || returns_identity(prefill))))
+        let membership = PairMembership {
+            wire,
+            accepts: &side_takes_media,
+            fallback_paired,
         };
         let fits = |worker: &dyn Worker| {
             candidate_filter.is_none_or(|accepts| accepts(worker))
@@ -3547,12 +3598,14 @@ impl WorkerSelectionStage {
         // A request no pair holds is refused here, by membership. A demand
         // that binds nobody fits every pair there is.
         let binds = !demand.context.binds_nobody();
-        pair_unheld_by(pairs, wire, demand.context, model_id, &|prefill, decode| {
-            takes_media(prefill, decode)
-                && demand.budget_met_by(prefill)
-                && demand.budget_met_by(decode)
-        })
-        .map_err(|response| PdSelectionFailure::Context(Box::new(response)))?;
+        membership
+            .check_context(
+                pairs,
+                demand.context,
+                model_id,
+                demand.needs_thinking_budget,
+            )
+            .map_err(|response| PdSelectionFailure::Context(Box::new(response)))?;
         // The context demand adds its filter only while a window can refuse
         // it: otherwise the candidates reach the placement as they were.
         let inputs = PlacementInputs {
@@ -3560,15 +3613,7 @@ impl WorkerSelectionStage {
             ..inputs
         };
         select(inputs).map_err(|failure| {
-            if demand.needs_thinking_budget
-                && !matches!(
-                    failure.verdict,
-                    PlacementFailure::NoPlanBound(_)
-                        | PlacementFailure::DecisionFailed(_)
-                        | PlacementFailure::Refused(_)
-                )
-                && pair_lacks_thinking_budget(pairs, wire, &takes_media)
-            {
+            if demand.needs_thinking_budget && membership.lacks_thinking_budget(pairs, &failure) {
                 PdSelectionFailure::UnsupportedThinkingBudget
             } else {
                 failure.into()
@@ -3688,10 +3733,8 @@ impl WorkerSelectionStage {
         let ask = |rule: CandidateFilter<'_>| {
             ask_with(rule, encode, true).map_err(|miss| miss.into_failure(model_id))
         };
-        // The three rules read what a worker holds from its construction,
-        // the generation's encoders and the request's partition demand: the
-        // generation keeps their word of its two lists a demand.
-        // This cell is keyed only by the partition. A budget further narrows the pair.
+        // The generation caches encoder compatibility by partition. A budget
+        // also restricts both generation workers, so it needs a fresh selection.
         let cell = if demand.needs_thinking_budget {
             None
         } else {
@@ -3844,12 +3887,25 @@ impl WorkerSelectionStage {
         let compatible = |encoder: &Arc<dyn Worker>, worker: &dyn Worker| {
             encoder_feeds(encoder.as_ref(), worker)
         };
+        // A rank has its own handoff contract. Cache only registered
+        // compatibility within this snapshot, never current availability.
+        let fed_by_worker = RefCell::new(HashMap::new());
         let fed = |worker: &dyn Worker| {
-            !needs_encode
-                || registered_encode.is_empty()
-                || registered_encode
+            if !needs_encode || registered_encode.is_empty() {
+                return true;
+            }
+            let check = || {
+                registered_encode
                     .iter()
                     .any(|e| capable(e) && compatible(e, worker))
+            };
+            if !demand.needs_thinking_budget {
+                return check();
+            }
+            *fed_by_worker
+                .borrow_mut()
+                .entry(std::ptr::from_ref(worker).cast::<()>())
+                .or_insert_with(check)
         };
         let pairs = snapshot.pd_pairs(PdWire::Grpc, self.policy_registry.pd_pairing_mode());
         let partition = demand.partition;
@@ -4030,20 +4086,12 @@ impl WorkerSelectionStage {
             answer,
         )
         .map_err(|failure| {
-            if demand.needs_thinking_budget
-                && !matches!(
-                    failure.verdict,
-                    PlacementFailure::NoPlanBound(_)
-                        | PlacementFailure::DecisionFailed(_)
-                        | PlacementFailure::Refused(_)
-                )
-                && pair_lacks_thinking_budget(&pairs, demand.wire, &|prefill, decode| {
-                    applies(prefill)
-                        && applies(decode)
-                        && takes_vision(prefill)
-                        && takes_vision(decode)
-                })
-            {
+            let membership = PairMembership {
+                wire: demand.wire,
+                accepts: &|worker| takes_vision(worker) && applies(worker),
+                fallback_paired: false,
+            };
+            if demand.needs_thinking_budget && membership.lacks_thinking_budget(&pairs, &failure) {
                 EpdSelectionFailure::UnsupportedThinkingBudget
             } else {
                 EpdSelectionFailure::Placement(failure)
