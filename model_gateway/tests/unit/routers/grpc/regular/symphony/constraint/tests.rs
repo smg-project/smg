@@ -2782,6 +2782,78 @@ fn compiled_forced_calls_in_a_mixed_pool_work_on_xgrammar_and_refuse_on_outlines
     assert!(decoding(TagBackend::Outlines).decides_alike(&w_out_first));
     assert!(!decoding(TagBackend::Outlines).decides_alike(&w_out_after));
     assert!(!decoding(TagBackend::Outlines).decides_alike(&w_xgr));
+
+    // Mixed FirstToken Xgrammar + AfterReasoning Outlines pool (GrammarStart::Either): compiled
+    // forced call with open thought derives for the selected worker's FirstToken start (mandatory
+    // `</think>`, not Either's optional `</think>`) and attaches a restampable TagForStart.
+    let mixed_either = constraint_for(
+        &read,
+        Asks::Chat(&req),
+        &tools,
+        None,
+        true,
+        false,
+        false,
+        false,
+        symphony::GrammarStart::Either,
+        TagBackend::Outlines,
+        TagVocabulary::Current,
+    );
+    let direct_first = calls_tag(
+        &read.0,
+        true,
+        "qwen3-template",
+        &tools,
+        false,
+        true,
+        false,
+        false,
+        symphony::GrammarStart::FirstToken,
+        TagBackend::Xgrammar,
+        TagVocabulary::Current,
+        false,
+    )
+    .expect("direct FirstToken tag");
+    let direct_after = calls_tag(
+        &read.0,
+        true,
+        "qwen3-template",
+        &tools,
+        false,
+        true,
+        false,
+        false,
+        symphony::GrammarStart::AfterReasoning,
+        TagBackend::Xgrammar,
+        TagVocabulary::Current,
+        false,
+    )
+    .expect("direct AfterReasoning tag");
+    let selected = worker_constraint(
+        decoding(TagBackend::Xgrammar),
+        mixed_either,
+        || Ok(None),
+        dummy_auto,
+    )
+    .expect("selected FirstToken xgrammar worker succeeds");
+    assert!(selected.first_token);
+    assert!(selected.pins_backend);
+    assert_eq!(
+        selected.constraint.as_ref().map(ToolConstraint::to_tuple),
+        Some(("structural_tag".to_string(), told(&direct_first).0)),
+        "selected FirstToken xgrammar worker gets FirstToken tag, not Either"
+    );
+    let restamped = selected
+        .table_tag
+        .as_ref()
+        .expect("compiled call carries TagForStart for retry restamping")
+        .tag_for(
+            WorkerGrammarStart::AfterReasoning,
+            TagBackend::Xgrammar,
+            TagVocabulary::Current,
+        )
+        .expect("restamp to AfterReasoning xgrammar");
+    assert_eq!(restamped, Some(told(&direct_after).0));
 }
 
 #[test]
@@ -2979,7 +3051,7 @@ fn told(prepared: &Prepared) -> Told {
             table: true,
         }
         | Prepared::CompiledCall {
-            constraint,
+            constraint: Some(constraint),
             first_token,
             ..
         } => (
@@ -3352,7 +3424,7 @@ fn a_kept_tag_reads_back_as_it_was_built_and_only_a_tables_tag_is_kept() {
                 .to_keep()
                 .unwrap_or_else(|| panic!("{start:?}: {built:?} is kept"));
             assert_eq!(
-                told(&Prepared::of_kept(kept, start, false, "")),
+                told(&Prepared::of_kept(kept, start)),
                 told(&built),
                 "{start:?}: read back as built"
             );

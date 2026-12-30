@@ -3875,60 +3875,85 @@ mod tests {
     }
 
     #[test]
-    fn reads_json_calls_covers_json_syntax_cloning_stops_and_past_the_end() {
+    fn a_quoted_close_in_json_call_arguments_is_their_text_while_quotes_in_prose_move_nothing() {
         use crate::{
-            formats::{command, inkling, qwen3},
-            testing::{drive, said, the_same_at_every_cut},
-            CallSyntax, StopStrings,
+            formats::qwen3,
+            testing::{drive, the_same_at_every_cut},
+            CallSyntax,
         };
 
-        // qwen3 (CallSyntax::Json): quoted close stays in arguments; prose quotes stay plain text.
-        let qwen_output = concat!(
+        let output = concat!(
             "say \"unclosed",
             "<tool_call>{\"name\":\"lookup\",\"arguments\":{\"q\":\"a</tool_call>b\"}}</tool_call>"
         );
-        let qwen_read = |pieces: &[&str]| {
+        let read = |pieces: &[&str]| {
             let mut engine =
                 Engine::new(qwen3(CallSyntax::Json), Declared::default()).reads_json_calls();
             drive(&mut engine, "", pieces)
         };
-        let qwen_said = the_same_at_every_cut(qwen_read, qwen_output);
-        assert_eq!(qwen_said.content, "say \"unclosed");
+        let got = the_same_at_every_cut(read, output);
         assert_eq!(
-            qwen_said.calls,
+            got.content, "say \"unclosed",
+            "an unmatched quote in prose must not hide the call opener"
+        );
+        assert_eq!(
+            got.calls,
             [(
                 "lookup".to_string(),
                 "{\"q\":\"a</tool_call>b\"}".to_string()
-            )]
+            )],
+            "a quoted closing marker inside JSON call arguments stays argument text"
         );
+    }
 
-        // Engine::copied() preserves `json_calls_quoted`, and `assemble()` tracks JsonList values.
+    #[test]
+    fn a_copied_engine_keeps_reading_json_calls() {
+        use crate::{
+            formats::inkling,
+            testing::{drive, said},
+        };
+
         let base = Engine::new(inkling(), Declared::default()).reads_json_calls();
         let mut cloned = base.copied();
-        let ink_call = concat!(
+        let output = concat!(
             "<|message_model|>lookup<|content_invoke_tool_json|>",
             "{\"name\":\"lookup\",\"args\":{\"q\":\"a<|end_message|>b\"}}<|end_message|>"
         );
-        let cloned_said = said(&drive(&mut cloned, "", &[ink_call]));
+        let got = said(&drive(&mut cloned, "", &[output]));
         assert_eq!(
-            cloned_said.calls,
+            got.calls,
             [(
                 "lookup".to_string(),
                 "{\"q\":\"a<|end_message|>b\"}".to_string()
-            )]
+            )],
+            "a copied engine must preserve json_calls quote tracking"
         );
-        let mut cmd = Engine::new(command(), Declared::default()).reads_json_calls();
-        let cmd_out = "<|START_ACTION|>[{\"tool_name\":\"lookup\",\"parameters\":{\"q\":\"a<|END_ACTION|>b\"}}]<|END_ACTION|>";
-        let cmd_said = said(&drive(&mut cmd, "", &[cmd_out]));
+    }
+
+    #[test]
+    fn a_quoted_close_in_a_listed_calls_arguments_is_their_text() {
+        use crate::{
+            formats::command,
+            testing::{drive, said},
+        };
+
+        let mut engine = Engine::new(command(), Declared::default()).reads_json_calls();
+        let output = "<|START_ACTION|>[{\"tool_name\":\"lookup\",\"parameters\":{\"q\":\"a<|END_ACTION|>b\"}}]<|END_ACTION|>";
+        let got = said(&drive(&mut engine, "", &[output]));
         assert_eq!(
-            cmd_said.calls,
+            got.calls,
             [(
                 "lookup".to_string(),
                 "{\"q\":\"a<|END_ACTION|>b\"}".to_string()
-            )]
+            )],
+            "JsonList assemblers must track value quotes when reads_json_calls is enabled"
         );
+    }
 
-        // A quoted `<think>` inside a call string is text, so an overlapping stop still matches.
+    #[test]
+    fn a_quoted_opener_in_json_call_arguments_opens_no_thought_so_an_overlapping_stop_counts() {
+        use crate::{CallSyntax, StopStrings};
+
         let table = Format::new("json_call_with_think")
             .terminal("think_open", "<think>")
             .terminal("think_close", "</think>")
@@ -3944,7 +3969,10 @@ mod tests {
             .transition("calls", "think_open", "reasoning")
             .calls(CallSyntax::Json);
         let stops = StopStrings::new(&table, &["x<th".to_string()], &[]);
-        assert!(stops.rest_in_thoughts());
+        assert!(
+            stops.rest_in_thoughts(),
+            "the stop rule rests inside a real thought so only a non-opening quote matches"
+        );
         let mut stopping = Engine::new(table, Declared::default())
             .reads_json_calls()
             .stopping_at(&stops);
@@ -3977,8 +4005,16 @@ mod tests {
             Some("x<th"),
             "quoted thought opener inside JSON call arguments does not suppress overlapping stops"
         );
+    }
 
-        // Under `reads_json_calls`, an extra stop inside a call string still trips `past_the_end`.
+    #[test]
+    fn an_extra_stop_quoted_in_json_call_arguments_still_passes_the_end() {
+        use crate::{
+            formats::qwen3,
+            testing::{drive, said},
+            CallSyntax,
+        };
+
         let with_extra = qwen3(CallSyntax::Json)
             .terminal("to_frame", "<|frame|>")
             .state("frame", Emits::Content)
@@ -3988,7 +4024,7 @@ mod tests {
         let mut past = Engine::new(with_extra, Declared::default())
             .reads_json_calls()
             .past_the_end();
-        let past_said = said(&drive(
+        let got = said(&drive(
             &mut past,
             "",
             &[
@@ -3997,15 +4033,16 @@ mod tests {
             ],
         ));
         assert_eq!(
-            past_said.calls,
+            got.calls,
             [(
                 "lookup".to_string(),
                 "{\"q\":\"a<|endoftext|>b\"}".to_string()
-            )]
+            )],
+            "the call keeps its full JSON arguments containing the extra stop"
         );
         assert_eq!(
-            past_said.content, "after",
-            "extra stop inside call arguments tripped past_the_end: {past_said:?}"
+            got.content, "after",
+            "an extra stop inside call arguments must still trip past_the_end: {got:?}"
         );
     }
 }
