@@ -5,6 +5,7 @@ use std::{
 };
 
 use axum::http::{uri::Authority, HeaderName, HeaderValue, Uri};
+use llm_tokenizer::factory::names_a_path;
 use sha2::{Digest, Sha256};
 #[cfg(test)]
 use smg_worker::identity::url_door::listed_worker_url_refusal;
@@ -82,12 +83,17 @@ pub fn validate_mesh_listener_port(
 }
 
 fn names_a_local_path(source: &str) -> bool {
-    source.starts_with('/')
-        || source.starts_with("./")
-        || source.starts_with("../")
-        || source.starts_with('~')
-        || source.matches('/').count() > 1
-        || Path::new(source).exists()
+    names_a_path(source) || Path::new(source).exists()
+}
+
+/// The startup tokenizer source, when it is a local path that this host does not have: validation
+/// leaves such a path to the gRPC workers.
+pub(crate) fn tokenizer_source_on_workers_alone(config: &RouterConfig) -> Option<&str> {
+    let source = config.tokenizer_path.as_deref();
+    let source = source.or(config.model_path.as_deref())?;
+    let missing = Path::new(source).try_exists().is_ok_and(|found| !found);
+    let theirs = missing && names_a_path(source) && a_grpc_worker_may_register(config);
+    theirs.then_some(source)
 }
 
 /// The connection mode reflects startup URLs alone; IGW may accept a `grpc://` URL via `POST
