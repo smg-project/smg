@@ -6,7 +6,10 @@ use std::sync::Arc;
 use openai_protocol::common::Tool;
 use serde_json::Value;
 
-use super::{calls, CallMarkers, Count, Grammar, Tag, WayIn};
+use super::{
+    calls::{self, Ends},
+    CallMarkers, Count, Grammar, Tag, WayIn,
+};
 use crate::{format::Whitespace, tagged::keyed::Tags};
 
 pub(super) fn calls(
@@ -17,7 +20,7 @@ pub(super) fn calls(
     count: Count<'_>,
 ) -> Grammar {
     let ends = Ends {
-        value_close: tags.value_close,
+        close: tags.value_close,
         call_exits: &markers.call_exits,
     };
     let calls = tools.iter().map(|tool| {
@@ -71,26 +74,6 @@ pub(super) fn compact_calls(
         })
         .collect();
     count.triggered(vec![markers.call_open.to_string()], tags)
-}
-
-/// What ends a value: its closing tag, and the table's terminals out of the arguments state, which
-/// the engine takes wherever they stand inside a call.
-struct Ends<'a> {
-    value_close: &'a str,
-    call_exits: &'a [&'a str],
-}
-
-impl Ends<'_> {
-    fn text(&self) -> Grammar {
-        self.until(&[self.value_close])
-    }
-
-    /// Text that holds none of `tags` and no call exit.
-    fn until(&self, tags: &[&str]) -> Grammar {
-        let mut excludes: Vec<String> = tags.iter().map(|tag| tag.to_string()).collect();
-        excludes.extend(self.call_exits.iter().map(|exit| exit.to_string()));
-        Grammar::AnyText { excludes }
-    }
 }
 
 fn call(
