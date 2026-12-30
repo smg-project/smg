@@ -592,7 +592,8 @@ async fn run_output_loop_with<P, F>(
         let decoded = match P::decode_batch(&frames, &layout) {
             Ok(decoded) => Ok(decoded),
             Err(error) => {
-                warn!(%error, "failed to decode output message");
+                warn!(error = %error.logged(), "failed to decode output message");
+                debug!(%error, "decode error text");
                 Err(error)
             }
         };

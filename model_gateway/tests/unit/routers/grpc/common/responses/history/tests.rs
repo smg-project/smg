@@ -7,7 +7,10 @@ use smg_data_connector::{
 };
 
 use super::*;
-use crate::routers::common::persistence_utils::persist_conversation_items;
+use crate::{
+    observability::logging::test_support::every_line,
+    routers::common::persistence_utils::persist_conversation_items,
+};
 
 pub(crate) struct Stores {
     pub responses: Arc<dyn ResponseStorage>,
@@ -1409,4 +1412,39 @@ async fn continuations_preserve_inline_additional_tools() {
             ResponseInputOutputItem::Message { role, .. } if role == "user"
         ));
     }
+}
+
+#[test]
+fn an_unreadable_stored_item_is_logged_without_its_content() {
+    let logs = every_line();
+    let item = json!({"type": "message", "id": "msg_1", "role": "user", "content": {"text": "my private prompt"}});
+
+    assert!(stored_item_as_input(&item).is_none());
+    assert!(logs.contain("Failed to deserialize stored item"));
+    assert!(logs.contain("msg_1"));
+    logs.assert_only_debug_quotes("my private prompt");
+}
+
+#[test]
+fn stored_content_of_the_wrong_type_is_logged_without_its_text() {
+    let logs = every_line();
+    for (item_type, content) in [
+        ("message", json!("my private prompt")),
+        ("reasoning", json!(["my private prompt"])),
+    ] {
+        let item = ConversationItem {
+            id: ConversationItemId::from("item_1"),
+            response_id: None,
+            item_type: item_type.to_string(),
+            role: None,
+            content,
+            status: None,
+            created_at: chrono::Utc::now(),
+            tenant: None,
+        };
+        assert!(conversation_item_as_input(item).is_none());
+    }
+    assert!(logs.contain("Stored message item has no readable content"));
+    assert!(logs.contain("Stored reasoning item has no readable content"));
+    assert!(!logs.contain("my private prompt"));
 }

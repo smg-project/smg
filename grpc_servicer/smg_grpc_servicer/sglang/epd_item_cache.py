@@ -191,30 +191,49 @@ class PerItemEmbeddingCache:
             return evicted, resident
 
     async def wait_inflight(self, keys, timeout=None):
-        """Await completion of any in-flight D2H copies for ``keys`` up to ``timeout`` seconds."""
+        """Await active off-loop D2H copies for ``keys`` up to ``timeout`` seconds.
+
+        Returns True when at least one key was waited on or already became resident,
+        and False when no key was in-flight or resident (or the cache is closed).
+        """
         if not keys or (timeout is not None and timeout <= 0):
-            return
+            return False
         loop = asyncio.get_running_loop()
         pending = []
+        any_resident = False
         try:
             with self._lock:
                 if self._closed:
-                    return
+                    return False
+                if not self._inflight:
+                    return any(key in self._entries for key in keys)
                 seen = set()
                 for key in keys:
-                    if key not in seen and key in self._inflight:
-                        seen.add(key)
+                    if key in seen:
+                        continue
+                    seen.add(key)
+                    if key in self._inflight:
                         fut = loop.create_future()
                         pending.append((key, fut))
                         self._inflight_waiters.setdefault(key, []).append((loop, fut))
+                    elif key in self._entries:
+                        any_resident = True
             if not pending:
-                return
+                return any_resident
             await asyncio.wait_for(
                 asyncio.gather(*(fut for _, fut in pending)),
                 timeout=timeout,
             )
-        except (asyncio.TimeoutError, MemoryError):  # noqa: UP041 - Python 3.10
-            return
+            return True
+        except asyncio.TimeoutError:  # noqa: UP041 - Python 3.10
+            logger.debug(
+                "Item-cache in-flight D2H wait timed out after %.0f ms (%d keys)",
+                (timeout or 0.0) * 1000.0,
+                len(pending),
+            )
+            return True
+        except MemoryError:
+            return True
         finally:
             if pending:
                 with self._lock:
@@ -227,13 +246,37 @@ class PerItemEmbeddingCache:
                             if not waiters:
                                 self._inflight_waiters.pop(key, None)
 
-    def get(self, key, *, pin=False):
-        """Look up a cached item embedding, mark MRU, and optionally pin against eviction."""
+    def get(self, key, *, pin=False, expected_rows=None):
+        """Look up a cached item embedding, mark MRU, and optionally pin against eviction.
+
+        When ``expected_rows`` is set, entries without a matching leading dimension are dropped
+        (if unpinned) and rejected before updating LRU order or acquiring an eviction pin.
+        """
         with self._lock:
             entry = self._entries.get(key)
             if entry is None:
                 self.misses += 1
                 return None
+            if expected_rows is not None:
+                shape = getattr(entry, "shape", None)
+                if not shape or int(shape[0]) != expected_rows:
+                    can_drop = key not in self._pinned_keys
+                    logger.warning(
+                        "Item-cache entry %s has %s rows but the item needs %d; %s",
+                        key.hex()[:16] if isinstance(key, (bytes, bytearray)) else key,
+                        (shape[0] if shape else 0) if shape is not None else None,
+                        expected_rows,
+                        "dropping hit" if can_drop else "ignoring pinned hit",
+                    )
+                    if can_drop:
+                        nbytes = int(entry.numel()) * int(entry.element_size())
+                        new_bytes = max(0, self.current_bytes - nbytes)
+                        if isinstance(key, (bytes, bytearray)):
+                            self._pending_evictions.append(key.hex())
+                        self._entries.pop(key)
+                        self.current_bytes = new_bytes
+                    self.misses += 1
+                    return None
             self._entries.move_to_end(key)
             if pin:
                 self._pinned_keys[key] = self._pinned_keys.get(key, 0) + 1

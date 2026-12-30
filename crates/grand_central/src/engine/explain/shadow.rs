@@ -24,13 +24,13 @@ impl ShadowCounts {
     }
 }
 
-/// Keep `smg_policy_shadow_decisions_total` help and labels in sync with the gateway's
+/// Keep `smg_policy_compare_decisions_total` help and labels in sync with the gateway's
 /// separate text and the engine's `ShadowSide::as_str` and `ShadowKind::as_str`.
 #[cfg(feature = "controller")]
-pub(crate) const POLICY_SHADOW_DECISIONS_HELP: &str = "Shadow decisions of Grand Central beside \
+pub(crate) const POLICY_SHADOW_DECISIONS_HELP: &str = "Compare profiles' decisions beside the \
     live ones, by the binding's place in the policy document from 0 (15 stands for every binding \
-    from the sixteenth on), by the side the shadow is asked beside (single, prefill, decode, \
-    decode-again) and by kind (agreed, other-target, other-outcome, skipped); a shadow that \
+    from the sixteenth on), by the side the profile is asked beside (single, prefill, decode, \
+    decode-again) and by kind (agreed, other-target, other-outcome, skipped); a decision that \
     panicked is not counted";
 
 /// For monotonic series, keep one initially empty record per engine for its lifetime.

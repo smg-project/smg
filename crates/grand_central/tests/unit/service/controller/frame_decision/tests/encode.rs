@@ -374,7 +374,7 @@ fn shadowed_encode_by_size(named: [bool; 2], long: u32, rest: Option<Bounds<u32>
     document.bindings.insert(0, first);
     for (binding, named) in document.bindings.iter_mut().zip(named) {
         if !named {
-            binding.shadow = None;
+            binding.compare = None;
         }
     }
     staged(&document, &StageRegistry::builtin())
@@ -393,7 +393,7 @@ fn shadowed_encode_document() -> PolicySpec {
       "bindings": [
         { "plan": "epd",
           "profile": { "encode": "encoders", "prefill": "prefills", "decode": "decodes" },
-          "shadow": { "prefill": "next", "decode": "next" } }
+          "compare": { "prefill": "next", "decode": "next" } }
       ]
     }"#;
     serde_json::from_str(document).expect("a document of this build")

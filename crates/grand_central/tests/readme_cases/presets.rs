@@ -254,7 +254,7 @@ fn the_pair_table_shows_which_profile_each_pick_or_refusal_traces() {
 
 #[test]
 fn the_canary_table_shows_which_presets_work_with_and_without_a_shadow() {
-    let heading = "| Live profile | Canary profile | No shadow | With a `round_robin` shadow |";
+    let heading = "| Live profile | Canary profile | No compare profile | With a `round_robin` compare profile |";
     let rows = rows_under(TRY_A_CHANGE, heading).expect("the canary table");
     let preset = |name: &str| PolicySpec::preset(name).expect("a built-in preset");
     let accepted = |spec: &PolicySpec| match spec.validate() {
@@ -270,7 +270,7 @@ fn the_canary_table_shows_which_presets_work_with_and_without_a_shadow() {
         spec.bindings[0].canary = Some(serde_yaml::from_str(&share).expect("a canary"));
         let without_shadow = accepted(&spec);
         spec.profiles.extend(preset("round_robin").profiles);
-        spec.bindings[0].shadow = Some(ShadowSpec::Profile("round_robin".into()));
+        spec.bindings[0].compare = Some(ShadowSpec::Profile("round_robin".into()));
         let with_shadow = accepted(&spec);
         expected.push(format!(
             "| `{live}` | `{canary}` | {without_shadow} | {with_shadow} |"

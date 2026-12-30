@@ -115,7 +115,7 @@ const REFERENCE_COMMANDS: usize = 1;
 
 const SERVICE_COMMANDS: usize = 5;
 
-const REFUSALS: usize = 6;
+const REFUSALS: usize = 7;
 
 const FLAGS: usize = 54;
 

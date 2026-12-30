@@ -113,14 +113,8 @@ async fn main() -> ExitCode {
         ));
     }
     if let Some(handshake) = cfg.zmq_handshake.clone() {
-        for i in 0..cfg.zmq_count {
-            let engine_index = cfg.zmq_start_index + i as u32;
-            workers.spawn(zmq::serve_until(
-                cfg.clone(),
-                handshake.clone(),
-                engine_index,
-                stop_requested(stopped.clone()),
-            ));
+        for rank in zmq::cohort_until(&cfg, &handshake, || stop_requested(stopped.clone())) {
+            workers.spawn(rank);
         }
     }
 

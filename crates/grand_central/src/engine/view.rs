@@ -402,6 +402,10 @@ pub struct LoadRow {
     /// The engine's admission window (maximum running requests); `0` when
     /// unknown.
     pub max_running: u32,
+    /// How long after the row's sample an estimate of its only rank's queue was observed, in
+    /// milliseconds, if it holds waiting tokens and no count of requests; `0` for any other report
+    /// (host-only).
+    pub(crate) lone_estimate_lead_ms: u8,
 }
 
 impl LoadRow {
@@ -597,6 +601,9 @@ pub struct AffinityFacts {
     /// Blocks the index holds for the worker: what a warm-up stage reads
     /// thinness from, against the fleet's level.
     pub indexed_blocks: u32,
+    /// Whether the predicted match is of every block that the engine's record keys of a longer
+    /// prompt, so where it ends is unknown. A tree measures where its match ends: `false`.
+    pub(crate) cut: bool,
 }
 
 /// What a host that names rows feeds a decision in place of the affinity
@@ -647,6 +654,8 @@ pub struct AffinityRows<'a> {
     /// nothing for a naming that stands as made, which every naming of a
     /// host outside this crate is. The in-process engine alone says more.
     pub(crate) cap: Cap,
+    /// As [`AffinityFacts::cut`], for every holder with a prediction: one read of the record names them.
+    pub(crate) cut: bool,
 }
 
 /// What a host says of the cap on the holders it names
@@ -789,7 +798,10 @@ impl<'a> AffinityRows<'a> {
         let at = self.holders.partition_point(|holder| holder.row < index);
         let found = &self.holders[at.min(last)];
         let holder = if found.row == index { found } else { &NOBODY };
-        holder.facts()
+        AffinityFacts {
+            cut: self.cut & (holder.predicted_blocks > 0),
+            ..holder.facts()
+        }
     }
 
     /// Whether row `index` is named among the holders, whatever its whole
@@ -869,7 +881,7 @@ impl AffinityHolder {
 }
 
 /// One candidate row: a worker, or one DP rank of a data-parallel worker:
-/// what every decision reads. Its fields take 119 bytes, and the row is
+/// what every decision reads. Its fields take 123 bytes, and the row is
 /// aligned to a 64-byte cache line: 128 bytes in memory, every row on a
 /// line's start.
 ///
@@ -1018,6 +1030,8 @@ pub struct Candidate {
     /// only: no wire form carries it. After the contract's first cut (the
     /// wire numbers its fields in the record's order).
     pub engine: u32,
+    /// Retained report window or registration fallback (`max_num_seqs`); zero for none.
+    pub(crate) running_window: u32,
 }
 
 impl Candidate {
@@ -1547,6 +1561,9 @@ pub struct RequestFacts<'a> {
     pub(crate) held_tokens: u32,
     /// Worker-owned measurements for the decode side of a PD placement.
     pub(crate) decode_kv: Option<&'a DecodeKv<'a>>,
+    /// Whether the decision's load snapshot may hold a [`LoadRow::lone_estimate_lead_ms`]. A draw of
+    /// two rows leaves it unsaid.
+    pub(crate) estimates: bool,
 }
 
 /// The multiplier that spreads a session's model and phase over its key.

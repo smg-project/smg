@@ -27,9 +27,9 @@ mod vllm;
 mod vllm_cache_salt;
 
 pub use client::{
-    connect_for_worker, connect_with_eos, kv_transfer_rejection_params, AtSend, ManagedDecodeInput,
-    ManagedExternalEncode, ObservedRankLoad, RankLoadSample, RankLoadsSnapshot, ZmqDialect,
-    ZmqEngineClient, ZmqModelInfo, ZmqServerInfo,
+    connect_for_worker, connect_with_eos, is_own_report, kv_transfer_rejection_params, AtSend,
+    ManagedDecodeInput, ManagedExternalEncode, ObservedRankLoad, RankLoadSample, RankLoadsSnapshot,
+    ZmqDialect, ZmqEngineClient, ZmqModelInfo, ZmqServerInfo,
 };
 pub use embed::translate_embed_request;
 pub use engine_zmq_client::{
@@ -65,5 +65,7 @@ pub use tokenspeed::{
     PositionRule, RuleFamily, TokenSpeedCacheSession, TokenSpeedGenerateStream,
 };
 pub use trtllm::{to_trtllm_response, TrtllmGenerateStream};
-pub use vllm::{structured_outputs_backend_from_config, ProcessedMedia, VllmGenerateStream};
+pub use vllm::{
+    structured_outputs_backend_from_config, ProcessedMedia, VllmEngineTiming, VllmGenerateStream,
+};
 pub use vllm_cache_salt::validate_cache_salt;

@@ -1419,8 +1419,9 @@ nothing stripped; content on either side of a call; a call that writes no `argum
 call with an empty object. The format has no call id: the parser gives each call an id of its own,
 as for every table, and which result answers which call is the chat template's to write.
 
-What the table leaves out, for want of fixtures: no recorded set stands for the family yet, so
-its unit case holds these readings, and nothing holds a shape a served checkpoint may add to them.
+The recorded sets (16 common, 4 native and 12 multi-turn parse cases) replay through the corpus
+harness (`tests/bellwether_parse_fixtures.rs`), with call arguments compared as JSON values because
+the template writes them compact.
 
 The tag of a forced call writes the template's text inside the markers. A table under the JSON
 syntax takes the JSON family's tag where it says nothing else: the opener, a newline,

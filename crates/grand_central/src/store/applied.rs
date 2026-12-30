@@ -198,6 +198,8 @@ impl Applied {
     )]
     pub(crate) fn render_series(&self, out: &mut String) {
         self.engine.render_admissions(out);
+        #[cfg(feature = "controller")]
+        self.engine.render_preempt_tries(out);
         self.engine.render_hosts(out);
         self.engine.render_sessions(out);
     }

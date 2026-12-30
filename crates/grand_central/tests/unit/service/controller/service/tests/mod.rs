@@ -57,6 +57,7 @@ use crate::{
 mod admission;
 mod explain;
 mod flush_cache;
+mod lease_end;
 mod policy_spec;
 mod regimes;
 mod settings;

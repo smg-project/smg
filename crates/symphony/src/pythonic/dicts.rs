@@ -11,7 +11,7 @@ use crate::{
     Declared,
 };
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct Assembler {
     next_index: u32,
     ids: CallIds,
@@ -25,7 +25,7 @@ pub(crate) struct Assembler {
     said: bool,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 enum Stage {
     Start,
     Opening,
@@ -35,7 +35,7 @@ enum Stage {
     After,
 }
 
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 struct Extent {
     depth: u32,
     quote: Option<char>,

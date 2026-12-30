@@ -318,13 +318,13 @@ fn a_send_told_while_a_push_takes_over_reads_as_nothing() {
         id: WorkerId::from_address(list[0].url()),
         ..Candidate::default()
     };
-    let flying = || {
-        let count = &next.engine().sent_credits[0];
-        count.pass(&RequestFacts::default()).flying(&row).requests
+    let read = || {
+        let pass = next.engine().sent_credits[0].pass(&RequestFacts::default());
+        (pass.counts(&row).requests, pass.flying(&row).requests)
     };
-    assert_eq!(flying(), 1, "the take-over read the row ahead of the send");
+    assert_eq!(read(), (2, 0), "behind the take-over it is born ended");
     next.engine().succeed_again(standing.spec.engine(), None);
-    assert_eq!(flying(), 0, "the push's last step reads it as ended");
+    assert_eq!(read(), (2, 0), "and the push's last step leaves it so");
     drop(early);
 }
 

@@ -87,3 +87,98 @@ impl Tokenizer for CharacterTokenizer {
         self
     }
 }
+
+/// [`CharacterTokenizer`] with each of its markers as one token, as a model's vocabulary has a
+/// thought's or a table's: the marker at `index` is the token `FIRST_MARKER + index`.
+pub(crate) struct MarkerTokens {
+    markers: Vec<String>,
+    characters: CharacterTokenizer,
+}
+
+/// Past every character.
+const FIRST_MARKER: u32 = 0x11_0000;
+
+impl MarkerTokens {
+    pub(crate) fn new<M: Into<String>>(markers: impl IntoIterator<Item = M>) -> Self {
+        Self {
+            markers: markers.into_iter().map(Into::into).collect(),
+            characters: CharacterTokenizer::default(),
+        }
+    }
+
+    fn marker(&self, id: u32) -> Option<&str> {
+        let at = id.checked_sub(FIRST_MARKER)? as usize;
+        self.markers.get(at).map(String::as_str)
+    }
+
+    fn id(&self, marker: &str) -> Option<u32> {
+        let at = self.markers.iter().position(|known| known == marker)?;
+        Some(FIRST_MARKER + at as u32)
+    }
+}
+
+impl llm_tokenizer::traits::Encoder for MarkerTokens {
+    fn encode(&self, text: &str, _add_special_tokens: bool) -> anyhow::Result<Encoding> {
+        let mut ids = Vec::new();
+        let mut rest = text;
+        while let Some(character) = rest.chars().next() {
+            let marker = self
+                .markers
+                .iter()
+                .filter(|marker| rest.starts_with(marker.as_str()))
+                .max_by_key(|marker| marker.len());
+            let (id, len) = match marker.and_then(|marker| Some((self.id(marker)?, marker.len()))) {
+                Some(marked) => marked,
+                None => (u32::from(character), character.len_utf8()),
+            };
+            ids.push(id);
+            rest = &rest[len..];
+        }
+        Ok(Encoding::Plain(ids))
+    }
+
+    fn encode_batch(
+        &self,
+        texts: &[&str],
+        add_special_tokens: bool,
+    ) -> anyhow::Result<Vec<Encoding>> {
+        texts
+            .iter()
+            .map(|text| self.encode(text, add_special_tokens))
+            .collect()
+    }
+}
+
+impl llm_tokenizer::traits::Decoder for MarkerTokens {
+    fn decode(&self, ids: &[u32], skip_special_tokens: bool) -> anyhow::Result<String> {
+        ids.iter()
+            .map(|&id| match self.marker(id) {
+                Some(marker) => Ok(marker.to_string()),
+                None => self.characters.decode(&[id], skip_special_tokens),
+            })
+            .collect()
+    }
+}
+
+impl Tokenizer for MarkerTokens {
+    fn vocab_size(&self) -> usize {
+        self.characters.vocab_size() + self.markers.len()
+    }
+
+    fn get_special_tokens(&self) -> &SpecialTokens {
+        self.characters.get_special_tokens()
+    }
+
+    fn token_to_id(&self, token: &str) -> Option<u32> {
+        self.id(token)
+            .or_else(|| self.characters.token_to_id(token))
+    }
+
+    fn id_to_token(&self, id: u32) -> Option<String> {
+        llm_tokenizer::traits::Decoder::decode(self, &[id], false).ok()
+    }
+
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+}

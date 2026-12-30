@@ -185,12 +185,12 @@ fn an_engine_built_in_code_stamps_a_reports_age() {
 }
 
 #[test]
-fn the_two_words_on_a_row_read_back_as_they_were_said() {
-    for sessions in [false, true] {
-        for aged in [false, true] {
-            let words = RowWords::said(sessions, aged);
-            assert_eq!((words.sessions(), words.aged()), (sessions, aged));
-        }
+fn the_words_on_a_row_read_back_as_they_were_said() {
+    for said in 0..8 {
+        let [sessions, aged, window] = [1, 2, 4].map(|bit| said & bit != 0);
+        let words = RowWords::said(sessions, aged, window);
+        let read = (words.sessions(), words.aged(), words.window());
+        assert_eq!(read, (sessions, aged, window));
     }
     assert_eq!(size_of::<RowWords>(), size_of::<bool>());
 }

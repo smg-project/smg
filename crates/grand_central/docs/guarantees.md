@@ -955,7 +955,7 @@ A gateway tells it the requests it still holds, on the pages behind its `Hello` 
 ### An audit
 
 - `AUDIT` hands over a spec that serves no request.
-  Its profiles run as [shadows](policy-spec.md#a-shadow-profile) beside the standing spec's bindings.
+  Its profiles run as [compare profiles](policy-spec.md#a-compare-profile) beside the standing spec's bindings.
 
 - The controller composes one spec of the two and applies it as the next generation.
   It is the standing spec, with each audited profile copied in under `audit/` and its own name.
@@ -968,17 +968,17 @@ A gateway tells it the requests it still holds, on the pages behind its `Hello` 
 - The two specs agree on `view`, `index`, `signals`, `sessions`, `admissions`, [`tenants`](policy-spec.md#tenants), `plans`, `explain` and every `plugins` entry both name.
   A `plugins` entry is added where a copied profile names it.
 
-- A binding takes a shadow where its audited profile states something else than its standing one.
-  A pair names its shadows by side, and its encode side takes none.
+- A binding takes a compare profile where its audited profile states something else than its standing one.
+  A pair names its compare profiles by side, and its encode side takes none.
 
 - A profile the audited spec states unlike the standing one, or adds, is one a binding names for its live decisions.
-  One that no binding names so, or that a canary or a shadow names, refuses the audit by its name.
+  One that no binding names so, or that a canary or a compare profile names, refuses the audit by its name.
 
 - An audit that would change anything else is refused, by the first path that differs.
-  So is one that differs in no profile, and one that is due beside a shadow the standing binding names itself.
+  So is one that differs in no profile, and one that is due beside a compare profile the standing binding names itself.
 
 - The composed spec passes the validator as every spec does.
-  What a shadow cannot do in a build, an audit cannot.
+  What a compare profile cannot do in a build, an audit cannot.
 
 - The controller writes the composed spec out as YAML, under the cap of 128 KiB, which it refuses by the composed spec's own size.
 
@@ -993,19 +993,17 @@ A gateway tells it the requests it still holds, on the pages behind its `Hello` 
 - No spec handed to a host's door writes a profile under `audit/`.
   A file, an apply in every mode and a dry run refuse it by the name, on a controller and in a host's own process.
 
-- A standby that follows an older leader's audit says `AUDIT` on reads and snapshots.
-  It holds its standing file as the audit's base under no `generation` line or a lower one, keeping the audit across take-over.
-
-- Two moves of that file end the audit on take-over: a changed spec, or a `generation` above the audit's number.
-  Rewriting the same bytes ends it when the leader looks; restating the audit's own number is refused.
+- A standby of this version follows no older leader's audit.
+  Such an audit names its compare profile under the old key `shadow`, which the standby refuses.
+  It then stops following and does not become ready.
 
 - A gateway that follows is pushed the composed spec.
   One that refuses it keeps its spec, and the audit then runs at the controller alone.
 
-- An audit's agreement is read in the shadow counts, by the standing binding's place.
+- An audit's agreement is read in the compare counts, by the standing binding's place.
 
 - A request that names its profile under `override: allowed` is decided by the standing spec's profile of that name.
-  An audit's shadow runs at the binding that names the profile for its own decisions.
+  An audit's compare profile runs at the binding that names the profile for its own decisions.
 
 - Not built: a dry run of an audit.
   `DRY_RUN` checks a spec as an enforce's.
@@ -1029,7 +1027,7 @@ A gateway tells it the requests it still holds, on the pages behind its `Hello` 
   Such a pair, encode request or decode call counts no side.
 
 - A served pair, encode request or decode call whose workers its gateway vetoes is decided by its profiles.
-  Where they shed it, its shadows are counted as `skipped`.
+  Where they shed it, its compare profiles are counted as `skipped`.
 
 ### In a host's process
 
@@ -1089,6 +1087,18 @@ A host that embeds the store takes the same door with the crate's `operator` fea
 
 - `smg_grand_central_spec_file_differs` reads 1 while that difference lasts, the replica does not lead, its standby is synced and no restore's loss stands.
   A file that cannot be read, or that the pass refuses for another reason than its line, differs in nothing.
+
+- `smg_grand_central_spec_file_fault` reads 1 from such a reading until one passes, on a leader too.
+  A standby also warns once for each such state of the file.
+
+- A file that moves at several looks in a row counts as one that cannot be read, until it rests.
+  A file that passed and is unchanged keeps 0 when a later read of it fails.
+
+- A path that cannot be looked up, as on a stale network mount, counts as a file that cannot be read, until a look finds it.
+  What was known of the file stands meanwhile: the same file found again is no change, a missing one is.
+
+- A file that a volume mounted anew shows under another device number counts as a change.
+  So does an empty mount point, which has no file.
 
 - A leader's snapshot always states its standing generation number to a standby sending `x-smg-snapshot-generation` set to `1`, even at generation 0 or with no document held.
   A standby whose generation differs from a document-less snapshot refuses it, drops sync and requests another snapshot on retry.

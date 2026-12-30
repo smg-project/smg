@@ -62,6 +62,7 @@ pub(crate) fn load_row_of(summary: &ScoredSummary, role: Role, source: SignalSou
         report_age_ms: 0,
         source,
         max_running: summary.max_running,
+        lone_estimate_lead_ms: summary.lone_estimate_lead_ms,
     }
 }
 
@@ -81,6 +82,7 @@ pub(crate) fn load_row_regular(summary: &ScoredSummary, report_age_ms: u32) -> L
         report_age_ms,
         source: summary.source.into(),
         max_running: summary.max_running,
+        lone_estimate_lead_ms: summary.lone_estimate_lead_ms,
     }
 }
 

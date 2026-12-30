@@ -240,3 +240,65 @@ fn repeated_exhausted_draw_fallbacks_convert_once_and_reuse_reported_rows() {
         );
     }
 }
+
+#[tokio::test]
+async fn every_writer_of_a_row_hands_on_the_lead_of_a_lone_ranks_estimate() {
+    use smg_worker::{
+        common_proto::EngineLoad,
+        test_support::{LoadReaders, WorkerMonitor, WorkerRegistry},
+    };
+
+    let registry = Arc::new(WorkerRegistry::new());
+    let monitor = Arc::new(WorkerMonitor::new(
+        Arc::clone(&registry),
+        Arc::new(LoadReaders::Aware),
+        1,
+        false,
+        false,
+    ));
+    let workers = fleet(2);
+    let received = Instant::now();
+    for (worker, ranks) in workers.iter().zip([0b1, 0b11]) {
+        registry.register(Arc::clone(worker)).expect("register");
+        let record = EngineLoad {
+            waiting_uncached_tokens: Some(4_000),
+            dp_rank_count: Some(0),
+            dp_rank_mask: Some(ranks),
+            ..EngineLoad::default()
+        };
+        monitor.apply_pushed_load(worker, 0, &record, received);
+    }
+    monitor.flush_pushed_for_test();
+    let loads = monitor.load_snapshot();
+
+    let (spec, clock) = (applied("power_of_two"), DecisionClock::new());
+    let pool = pool_records(&workers, &spec, &clock);
+    let live = Live::of_front(spec.engine(), &clock, Instant::now(), Some(&loads), None);
+    let singly = Singly::standing(&pool, &workers, &live);
+    let (table, origin) = singly.fast_regular_parts().expect("a regular list");
+    let (pairs, _) = singly.fast_pair_parts::<false>().expect("a list to pair");
+    let lead_by = |write: &dyn Fn(&mut Candidate)| {
+        let mut row = Candidate::default();
+        write(&mut row);
+        row.load.expect("a report").lone_estimate_lead_ms
+    };
+    // The second worker's servicer has another rank.
+    for (fixed, lead) in pool.fixed().iter().zip([20, 0]) {
+        let read = || pool.read(&workers, &live, fixed.position).expect("a row");
+        let leads = [
+            lead_by(&|row| singly.write(fixed, row)),
+            lead_by(&|row| *row = read()),
+            lead_by(&|row| {
+                singly.write_fast_regular::<false, false, false>(table, origin, fixed, row);
+            }),
+            lead_by(&|row| singly.write_fast_pair::<false>(pairs, origin, fixed, row)),
+            lead_by(&|row| singly.write_fast_pair::<true>(pairs, origin, fixed, row)),
+        ];
+        assert_eq!(leads, [lead; 5]);
+    }
+    let mut rows = Vec::new();
+    let (rows, _) = pool.write(&workers, &live, &mut rows);
+    assert_eq!(pool.conversions(), 1);
+    let converted = [0, 1].map(|at: usize| rows[at].load.map(|load| load.lone_estimate_lead_ms));
+    assert_eq!(converted, [Some(20), Some(0)]);
+}

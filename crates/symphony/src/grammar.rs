@@ -13,7 +13,7 @@ pub use self::{
 };
 use crate::{
     format::{CallSyntax, Emits, Format, Whitespace},
-    shape::{Layout, Message},
+    shape::{Arguments, Layout, Message},
     tagged::{attributed::Typing, keyed::Tags as KeyedTags},
 };
 
@@ -722,6 +722,49 @@ impl Format {
         self.calls_from(tools, options, None, false)
     }
 
+    /// Whether a model held to `tag`, which owes no call, can write any answer it could write
+    /// without one. It cannot where the tag starts a call at text the table reads as none there (a
+    /// thought's close, a marker that counts in a message's header alone), where an answer that
+    /// opens like the list of calls must be one, or behind other fixed text.
+    pub fn leaves_the_answer_free(&self, tag: &Grammar) -> bool {
+        match tag {
+            Grammar::Sequence(elements) => {
+                elements.iter().all(|tag| self.leaves_the_answer_free(tag))
+            }
+            Grammar::TriggeredTags { triggers, .. } => triggers.iter().all(|trigger| {
+                self.transitions().any(|(source, on, target)| {
+                    Some(source) == self.answer_state()
+                        && self.is_call_state(target)
+                        && self.terminal_text(on) == trigger
+                })
+            }),
+            Grammar::ConstString(text) => text.trim().is_empty(),
+            Grammar::AnyText { .. } | Grammar::Optional(_) | Grammar::Tag(_) => true,
+            _ => false,
+        }
+    }
+
+    /// Whether the tag takes every value a tool's schema allows, save a string with `<parameter` in a
+    /// `<function=` call. A Python call's value of no single type ends at its first `)`, and Gemma's
+    /// untyped values hold no array or object.
+    pub fn takes_every_value(&self) -> bool {
+        !matches!(
+            self.call_syntax(),
+            Some(CallSyntax::Pythonic(_) | CallSyntax::Gemma(_))
+        )
+    }
+
+    /// Whether the tag of a tool without `properties` takes any arguments the model can write: a
+    /// `<function=` call's value holds no `<parameter`, and a shaped call may take one parameter
+    /// alone.
+    pub fn frees_arguments(&self) -> bool {
+        match self.call_syntax() {
+            Some(CallSyntax::Tagged(..)) => false,
+            Some(CallSyntax::Shaped(shape)) => !matches!(shape.arguments, Arguments::Params { .. }),
+            _ => self.takes_every_value(),
+        }
+    }
+
     /// [`Self::grammar_for`]'s tag where the thinking switch opened the thought but the prompt
     /// wrote no opener: from the first token the tag writes the opener, since the reader starts
     /// outside the thought. Elsewhere it is [`Self::grammar_for`]'s with the thought open.
@@ -822,11 +865,11 @@ impl Format {
                 let ways_in = self.ways_into_block(markers, options);
                 (keyed::calls(markers, &ways_in, tags, &named, count), true)
             }
-            CallSyntax::Tagged(spelling, _) => {
+            CallSyntax::Tagged(spelling, placement) => {
                 let markers = markers?;
                 let ways_in = self.ways_into_block(markers, options);
                 (
-                    tagged::calls(markers, &ways_in, *spelling, &named, count),
+                    tagged::calls(markers, &ways_in, *spelling, *placement, &named, count),
                     true,
                 )
             }
@@ -2417,6 +2460,88 @@ mod tests {
         assert_eq!(
             open["format"]["elements"][2]["elements"],
             grammar.payload()["format"]["elements"]
+        );
+    }
+
+    #[test]
+    fn the_tables_whose_strict_tools_take_no_grammar_under_auto() {
+        let tools = weather_tools();
+        let names = |which: &dyn Fn(&Format) -> bool| -> Vec<&str> {
+            formats::Table::ALL
+                .iter()
+                .filter(|table| which(&table.format()))
+                .map(|table| table.name())
+                .collect()
+        };
+        for (start, reasoning_open, one_call) in [
+            (GrammarStart::Unknown, false, false),
+            (GrammarStart::Unknown, false, true),
+            (GrammarStart::Unknown, true, false),
+            (GrammarStart::Unknown, true, true),
+            (GrammarStart::Either, true, true),
+            (GrammarStart::FirstToken, false, true),
+            (GrammarStart::FirstToken, true, false),
+            (GrammarStart::FirstToken, true, true),
+            (GrammarStart::AfterReasoning, false, true),
+            (GrammarStart::AfterReasoning, true, false),
+        ] {
+            let options = Options {
+                reasoning_open,
+                one_call,
+                start,
+                ..Options::default()
+            };
+            let mut without_a_tag = names(&|format| {
+                format
+                    .grammar_for(&tools, options)
+                    .is_none_or(|tag| !format.leaves_the_answer_free(&tag))
+            });
+            without_a_tag.sort_unstable();
+            assert_eq!(
+                without_a_tag,
+                [
+                    "beam",
+                    "deepseek_v3",
+                    "deepseek_v3.1",
+                    "gpt_oss",
+                    "inkling",
+                    "inkling2",
+                    "json",
+                    "kimi",
+                    "kimi_k2",
+                    "kimi_k3",
+                    "llama4",
+                    "muse_spark",
+                    "plain",
+                    "sarashina",
+                    "xlam",
+                ],
+                "{start:?} {reasoning_open} {one_call}"
+            );
+        }
+        assert_eq!(
+            names(&|format| !format.takes_every_value()),
+            [
+                "olmo3",
+                "lfm2.5",
+                "lfm2.5_quoted",
+                "lfm2.5_single_quoted",
+                "gemma4",
+                "function_gemma",
+                "llama4",
+            ]
+        );
+        assert_eq!(
+            names(&|format| format.takes_every_value() && !format.frees_arguments()),
+            [
+                "qwen3_tagged",
+                "qwen3_tagged_direct",
+                "seed_oss",
+                "muse_spark",
+                "zaya",
+                "step5",
+                "beam",
+            ]
         );
     }
 

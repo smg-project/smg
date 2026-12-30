@@ -5,6 +5,7 @@ use std::{
 };
 
 use axum::http::{uri::Authority, HeaderName, HeaderValue, Uri};
+use llm_tokenizer::factory::names_a_path;
 use sha2::{Digest, Sha256};
 #[cfg(test)]
 use smg_worker::identity::url_door::listed_worker_url_refusal;
@@ -32,6 +33,18 @@ const DENIED_HEADERS: [&str; 7] = [
     "api-key",
     "x-goog-api-key",
 ];
+
+/// Peers start with 65,535 bytes and WINDOW_UPDATE can only add credit (RFC 9113 §6.9).
+pub(crate) fn validate_http2_connection_window(bytes: Option<u32>) -> ConfigResult<()> {
+    if let Some(bytes) = bytes.filter(|n| !(65_535..=2_147_483_647).contains(n)) {
+        return Err(ConfigError::invalid_value(
+            "http2_connection_window_bytes",
+            bytes,
+            "--http2-connection-window-bytes must be in 65535..=2147483647",
+        ));
+    }
+    Ok(())
+}
 
 /// Report the first collision before a partial startup can expose the first listener.
 fn validate_distinct_listener_ports(listeners: &[(&str, &str, u16)]) -> ConfigResult<()> {
@@ -70,12 +83,17 @@ pub fn validate_mesh_listener_port(
 }
 
 fn names_a_local_path(source: &str) -> bool {
-    source.starts_with('/')
-        || source.starts_with("./")
-        || source.starts_with("../")
-        || source.starts_with('~')
-        || source.matches('/').count() > 1
-        || Path::new(source).exists()
+    names_a_path(source) || Path::new(source).exists()
+}
+
+/// The startup tokenizer source, when it is a local path that this host does not have: validation
+/// leaves such a path to the gRPC workers.
+pub(crate) fn tokenizer_source_on_workers_alone(config: &RouterConfig) -> Option<&str> {
+    let source = config.tokenizer_path.as_deref();
+    let source = source.or(config.model_path.as_deref())?;
+    let missing = Path::new(source).try_exists().is_ok_and(|found| !found);
+    let theirs = missing && names_a_path(source) && a_grpc_worker_may_register(config);
+    theirs.then_some(source)
 }
 
 /// The connection mode reflects startup URLs alone; IGW may accept a `grpc://` URL via `POST
@@ -1132,7 +1150,9 @@ impl ConfigValidator {
                     ));
                 }
 
-                require_positive("cache_ttl_secs", *cache_ttl_secs)?;
+                if let Some(secs) = *cache_ttl_secs {
+                    require_positive("cache_ttl_secs", secs)?;
+                }
 
                 if *cache_index == CacheIndexKind::Hash && cache_boundaries.is_empty() {
                     return Err(ConfigError::invalid_value(
@@ -1421,6 +1441,8 @@ impl ConfigValidator {
         }
 
         require_positive("request_timeout_secs", config.request_timeout_secs)?;
+
+        validate_http2_connection_window(config.http2_connection_window_bytes)?;
 
         // Connection limits count semaphore permits. Exceeding the maximum panics at construction.
         if config.max_connections > Semaphore::MAX_PERMITS {

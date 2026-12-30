@@ -135,6 +135,7 @@ pub fn candidate() -> &'static [&'static str] {
             load_sampled_at_micros,
             decode_slot,
             load_publication,
+            running_window,
             session_hit,
             session_in_flight,
             pair_class,
@@ -162,6 +163,7 @@ pub fn affinity_facts() -> &'static [&'static str] {
             admitted_age_ms,
             indexed_growth,
             indexed_blocks,
+            cut,
         }
     )
 }
@@ -204,6 +206,7 @@ pub fn request_facts() -> &'static [&'static str] {
             decode_ring_positions,
             held_tokens,
             decode_kv,
+            estimates,
         }
     )
 }
@@ -225,6 +228,7 @@ pub fn load_row() -> &'static [&'static str] {
             source,
             max_running,
             queue_complete,
+            lone_estimate_lead_ms,
         }
     )
 }

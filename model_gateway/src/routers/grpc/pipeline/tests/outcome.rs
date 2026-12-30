@@ -2,7 +2,7 @@ use super::*;
 use crate::{
     config::types::RetryConfig,
     routers::{
-        common::placement::tests::{hearing_engine_on, Heard},
+        common::placement::tests::{engine_registry, hearing_engine_on, placing, Heard},
         grpc::common::stages::request_execution::tests::bears_untold_end,
     },
 };
@@ -18,7 +18,7 @@ async fn hearing(
     Arc<SharedComponents>,
     Arc<dyn Worker>,
 ) {
-    let policies = Arc::new(PolicyRegistry::new(PolicyConfig::RoundRobin));
+    let policies = Arc::new(engine_registry());
     let heard = hearing_engine_on(&policies);
     let (pipeline, components, worker) = placed_by(policies, scheduler, request_timeout).await;
     (pipeline, heard, components, worker)
@@ -353,17 +353,19 @@ async fn the_answer_that_leaves_the_stage_bears_no_end_owed() {
 }
 
 #[tokio::test]
-async fn a_classic_requests_failed_answer_bears_no_end_owed() {
+async fn a_failed_answer_under_a_stock_spec_bears_no_end_owed() {
     let scheduler = GatedScheduler {
         fail_always: true,
         ..Default::default()
     };
-    let policies = Arc::new(PolicyRegistry::new(PolicyConfig::RoundRobin));
+    let calls = Arc::clone(&scheduler.started);
+    let policies = Arc::new(placing("round_robin"));
     let (pipeline, components, _worker) = placed_by(policies, scheduler, NO_DEADLINE).await;
 
     let response = complete(&pipeline, &components, completion_request(false), None).await;
 
     assert_eq!(response.status(), http::StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(calls.load(Ordering::SeqCst), 1, "the worker was asked");
     assert!(!bears_untold_end(&response));
 }
 

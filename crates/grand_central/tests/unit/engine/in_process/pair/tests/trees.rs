@@ -189,6 +189,12 @@ impl Lent {
         self.asked(tokens, seed, |_| {}, alone)
     }
 
+    fn decide_text(&self, said: &str, seed: u64) -> (usize, usize) {
+        let (spec, seeds) = (self.host.engine.spec(), HashSeeds::PLAIN);
+        let hashes = PromptHashes::under_document(&spec, Some(16), None, Some(said), seeds);
+        self.asked_of(&hashes, &[], seed, |_| {}, alone).0
+    }
+
     fn holders(&self, tokens: &[u32]) -> [Vec<String>; 2] {
         self.trees.each_ref().map(|tree| {
             let found = tree
@@ -380,19 +386,84 @@ fn a_pairs_request_of_text_reads_the_record_on_both_sides() {
     }
 }
 
+fn following(threshold: f32) -> Lent {
+    use crate::document::spec::{ScoreSpec, ScoreStage};
+
+    let mut document = aware();
+    for stage in document
+        .profiles
+        .values_mut()
+        .flat_map(|side| &mut side.score)
+    {
+        if let ScoreSpec::Params(ScoreStage::PrefixAffinity(prefix)) = stage {
+            prefix.threshold = Some(threshold);
+        }
+    }
+    Lent::under(document, [None; 2], None)
+}
+
+/// The texts of two tails differ behind their first `shared` bytes.
+fn text_of(shared: u32, tail: u64, bytes: u32) -> String {
+    let word = |at: u32| {
+        if at * 8 < shared {
+            format!("{at:08}")
+        } else {
+            format!("{tail:02}{at:06}")
+        }
+    };
+    (0..bytes / 8).map(word).collect()
+}
+
+/// The hashes end at 262,144 bytes: 0.3 of 873,813 bytes and 0.5 of 524,288.
+#[test]
+fn a_pairs_text_longer_than_its_hashes_returns_to_its_pair() {
+    let lengths = [
+        (0.3, 870_000),
+        (0.3, 880_000),
+        (0.5, 520_000),
+        (0.5, 530_000),
+    ];
+    let returned = lengths.map(|(threshold, bytes)| {
+        let lent = following(threshold);
+        let first = lent.decide_text(&text_of(bytes, 1, bytes), 1);
+        let turns = (2..18).filter(|&seed| {
+            let grown = text_of(bytes, 1, bytes + 80 * (seed as u32 - 2));
+            lent.decide_text(&grown, seed) == first
+        });
+        turns.count()
+    });
+    assert_eq!(
+        returned, [16; 4],
+        "of 16 turns, those that went to the first pair at {lengths:?}"
+    );
+}
+
+#[test]
+fn a_pairs_long_text_follows_another_by_the_share_known_or_through_every_hash() {
+    let went = |shared| {
+        let lent = following(0.3);
+        let pairs = (1..18).map(|tail| lent.decide_text(&text_of(shared, tail, 880_000), tail));
+        pairs.collect::<BTreeSet<(usize, usize)>>()
+    };
+    let known = went(200_000);
+    assert!(known.len() > 1, "0.23 of the text is a miss: {known:?}");
+    let through = went(262_144);
+    assert_eq!(through.len(), 1, "what lies behind is unknown: {through:?}");
+}
+
 /// The record stops at 4,096 hashes by default. Both trees match all 14,000 blocks, as in the gateway.
 #[test]
-fn a_long_conversation_returns_to_its_pair_inside_its_sides_trees() {
+fn a_long_conversation_returns_to_its_pair_inside_its_sides_trees_and_by_the_record() {
     let long = tokens(1_000, 14_000);
-    let lent = Lent::of([Some(16); 2]);
-    let first = lent.decide(&long, 1).0;
-    for seed in 2..18 {
-        assert_eq!(lent.decide(&long, seed).0, first, "seed {seed}");
+    for pages in [[Some(16); 2], [None; 2]] {
+        let lent = Lent::of(pages);
+        let first = lent.decide(&long, 1).0;
+        for seed in 2..18 {
+            assert_eq!(lent.decide(&long, seed).0, first, "{pages:?}, seed {seed}");
+        }
+        let by_the_record = !lent.recorded().is_empty();
+        assert_eq!(by_the_record, pages == [None; 2], "{pages:?}");
     }
-    let recorded = Lent::of([None; 2]);
-    let pairs: BTreeSet<(usize, usize)> =
-        (1..18).map(|seed| recorded.decide(&long, seed).0).collect();
-    assert!(pairs.len() > 1, "by the record: {pairs:?}");
 }
 
 #[test]
@@ -416,6 +487,28 @@ fn a_side_in_its_tree_stands_beside_a_side_in_the_record() {
                 "side {walks}, seed {seed}"
             );
         }
+    }
+}
+
+/// Prompts of twenty blocks share five, and four are hashed: a tree measures 0.25, and the record
+/// cannot say where its match ends.
+#[test]
+fn a_side_in_its_tree_keeps_the_share_it_measured_beside_a_record_cut_short() {
+    for walks in [0, 1] {
+        let mut document = aware();
+        document.view.max_block_hashes = 4;
+        let mut pages = [None; 2];
+        pages[walks] = Some(16);
+        let lent = Lent::under(document, pages, None);
+        let mut went = [BTreeSet::new(), BTreeSet::new()];
+        for tail in 1..18_u32 {
+            let sent = [tokens(1_000, 5), tokens(10_000 * tail, 15)].concat();
+            let ((prefill, decode), _) = lent.decide(&sent, u64::from(tail));
+            went[0].insert(prefill);
+            went[1].insert(decode);
+        }
+        assert!(went[walks].len() > 1, "side {walks} walks: {went:?}");
+        assert_eq!(went[1 - walks].len(), 1, "side {walks} walks: {went:?}");
     }
 }
 

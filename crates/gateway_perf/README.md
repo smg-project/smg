@@ -203,14 +203,15 @@ or hub id>`.
   the moment of reading, a few percent, and it is the part the gate judges. The file part
   (`RssFile`) is the file pages the kernel has mapped: mostly the gateway's own binary, and
   its shared libraries (3.8 MB of 40 at idle on the bed). A fault maps the cached
-  neighbours inside the 64 KB window around it, so the part follows two things that are
-  not the gateway's work. One is how much of the measured FILE is cached: two copies of
-  one binary read apart, and on the hosted runner the copy whose pages the cache has
-  dropped reads lower. The other is where the linker put the code that runs: a change
-  that touched nearly as many pages of its binary on both sides held one megabyte more,
-  the same code lying in more windows. So the whole set, its peak and the file part are
-  reported and never judged. To compare them, read
-  both binaries whole before the run on an idle machine, and on a machine under memory
+  neighbours inside the 64 KB window around it, and on the hosted runner more of a file
+  read back from disk, so the part follows two things that are
+  not the gateway's work. One is how much of the measured FILE is cached, and how it got
+  there: two copies of one binary read apart, and on the hosted runner the copy whose pages
+  the cache has dropped reads lower, and higher once it is read back from disk. The other is
+  where the linker put the code that runs: a change that touched nearly as many pages of
+  its binary on both sides held one megabyte more, the same code lying in more windows. So
+  the whole set, its peak and the file part are reported and never judged. To compare them,
+  copy both binaries right before the run on an idle machine, and on a machine under memory
   pressure keep both files locked in memory for its length. `perf-mem` separates a slope
   (growth per 10,000 requests on one gateway) from the band.
 - **The spread** in the setup column is the base's (max - min) / median over its repeats:
@@ -264,8 +265,8 @@ commit's first parent against the pull request, built by the same cargo line (`p
 on the chat, stream and tools paths, 4,000 requests per cell at half the bed's rates, 3+3 interleaved cells, judged by
 `.github/bench-gates/gateway-perf.toml` (allocation calls, KiB and user instructions at 2 %,
 anonymous RSS at 10 %; the whole RSS, its peak, its file part, CPU time and cycles report only). The
-job reads both gateway binaries whole right before it measures, so both files are in the
-page cache when the cells start. The job is ADVISORY: the tables go to the step
+job copies both gateway binaries right before it measures, so both files are in the
+page cache, written the same way, when the cells start. The job is ADVISORY: the tables go to the step
 summary, to a comment on the pull request when the token may write one, and to the
 `gateway-perf-<sha>` artifact (with `results.json`, the per-repeat values); its verdict never
 fails the job. A hosted runner exposes no hardware counters, so the instruction ids are

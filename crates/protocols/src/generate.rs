@@ -907,6 +907,7 @@ pub(crate) mod fast_json {
     use std::borrow::Cow;
 
     use super::*;
+    use crate::rerank::fast_json::trim_spare;
 
     #[inline(never)]
     fn write_hot_sp(slot: &mut Option<SamplingParams>, vals: (Option<f32>, Option<u32>)) {
@@ -989,6 +990,7 @@ pub(crate) mod fast_json {
                 out.push_str(&s[..i]);
                 if s.as_bytes()[i] == b'"' {
                     self.0 = &s[i + 1..];
+                    trim_spare(&mut out);
                     return Some(out);
                 }
                 let &esc = (s.as_bytes()[i] == b'\\').then(|| s.as_bytes().get(i + 1))??;
@@ -1467,6 +1469,10 @@ impl GenerateRequest {
 }
 
 impl GenerationRequest for GenerateRequest {
+    fn second_send(&self) -> crate::common::SecondSend {
+        crate::second_send::judged(self)
+    }
+
     fn rid(&self) -> Option<&str> {
         self.rid.as_deref()
     }

@@ -138,7 +138,10 @@ async fn tools_within<S: rmcp::service::Service<RoleClient>>(
     log_label: &str,
     category: ToolCategory,
 ) -> Result<Vec<ToolEntry>, String> {
-    let log_label = printable_label(log_label);
+    let log_label = match category {
+        ToolCategory::Static => configured_label(log_label),
+        _ => printable_label(log_label),
+    };
     let listing = Box::pin(tools_of(client, server_key, log_label, category));
     match tokio::time::timeout(bound, listing).await {
         Ok(listed) => listed,
@@ -171,7 +174,6 @@ async fn tools_of<S: rmcp::service::Service<RoleClient>>(
     log_label: &str,
     category: ToolCategory,
 ) -> Result<Vec<ToolEntry>, String> {
-    let log_label = printable_label(log_label);
     let listing = walk_pages(|cursor| async move {
         let page = client.peer().list_tools(Some(page_at(cursor))).await?;
         Ok::<_, ServiceError>((page.tools, page.next_cursor))
@@ -448,25 +450,67 @@ fn same_origin_redirects() -> reqwest::redirect::Policy {
     })
 }
 
-/// A refused redirect reads as the policy's reason: the HTTP library's error names only the address
-/// the redirect came from.
+/// States the cause from the failure's typed parts alone: the library's texts quote the server's
+/// address, credentials included, and what the server answered.
 fn streamable_connect_failed(context: &str, error: &ClientInitializeError) -> McpError {
-    let refused = if let ClientInitializeError::TransportError { error, .. } = error {
-        match error
-            .error
-            .downcast_ref::<StreamableHttpError<reqwest::Error>>()
-        {
-            Some(StreamableHttpError::Client(error)) if error.is_redirect() => {
-                std::error::Error::source(error)
+    type Failure = StreamableHttpError<reqwest::Error>;
+    let cause = match error {
+        ClientInitializeError::TransportError { error, .. } => {
+            match error.error.downcast_ref::<Failure>() {
+                Some(Failure::Client(error)) => client_failure(error),
+                Some(Failure::HttpStatus(error)) => format!("HTTP {}", error.status),
+                Some(Failure::AuthRequired(_)) => "HTTP 401".to_string(),
+                Some(Failure::InsufficientScope(_)) => "HTTP 403".to_string(),
+                Some(Failure::UnexpectedServerResponse(text)) => text
+                    // The library's `HTTP 404`; the server's words follow it.
+                    .get(..8)
+                    .filter(|head| head.starts_with("HTTP ") && head[5..].parse::<u16>().is_ok())
+                    .unwrap_or("an unexpected answer")
+                    .to_string(),
+                _ => "an unexpected answer".to_string(),
             }
-            _ => None,
         }
-    } else {
-        None
+        ClientInitializeError::JsonRpcError(error) => format!("JSON-RPC error {}", error.code.0),
+        _ => "no MCP handshake".to_string(),
     };
-    match refused {
-        Some(reason) => McpError::ConnectionFailed(format!("{context}: {reason}")),
-        None => McpError::ConnectionFailed(format!("{context}: {error}")),
+    McpError::ConnectionFailed(format!("{context}: {cause}"))
+}
+
+fn client_failure(error: &reqwest::Error) -> String {
+    use std::error::Error;
+
+    let mut causes = std::iter::successors(error.source(), |cause| (*cause).source());
+    if error.is_redirect() {
+        // The redirect policy's own reason.
+        return causes.next().map_or_else(String::new, ToString::to_string);
+    }
+    if error.is_timeout() {
+        return "timed out".to_string();
+    }
+    match causes.find_map(|cause| cause.downcast_ref::<std::io::Error>()) {
+        Some(io) => io_failure(io),
+        None => "the request failed".to_string(),
+    }
+}
+
+fn io_failure(io: &std::io::Error) -> String {
+    // The HTTPS connector wraps the TLS client's I/O error in another.
+    let io = std::iter::successors(Some(io), |io| io.get_ref()?.downcast_ref())
+        .last()
+        .unwrap_or(io);
+    let tls = io
+        .get_ref()
+        .and_then(|err| err.downcast_ref::<rustls::Error>());
+    match (tls, io.kind().to_string()) {
+        (Some(rustls::Error::InvalidCertificate(_)), _) => {
+            "its certificate was refused".to_string()
+        }
+        (Some(_), _) => "the TLS handshake failed".to_string(),
+        // The resolver's error has no stable kind name and no OS code; a socket error carries one.
+        (_, kind) if kind == "uncategorized error" && io.raw_os_error().is_none() => {
+            "the host was not found".to_string()
+        }
+        (_, kind) => format!("no answer: {kind}"),
     }
 }
 
@@ -500,11 +544,31 @@ fn sse_unsupported(server_name: &str) -> McpError {
     ))
 }
 
-pub(super) fn printable_label(label: &str) -> &str {
-    if label.is_empty() || label.contains("://") || label.contains(char::is_control) {
-        "unnamed"
-    } else {
+// Long enough for host-like names, short enough to mask signed tokens (68+ bytes) and long keys.
+const MAX_LABEL_LEN: usize = 64;
+
+/// Request-supplied label for logs and errors: kept when <= `MAX_LABEL_LEN` bytes, starting with
+/// an ASCII letter and using only ASCII letters, digits, `-`, and `_`; else `"unnamed"`.
+pub fn printable_label(label: &str) -> &str {
+    let plain = |c: char| c.is_ascii_alphanumeric() || c == '-' || c == '_';
+    if label.len() <= MAX_LABEL_LEN
+        && label.starts_with(|c: char| c.is_ascii_alphabetic())
+        && label.chars().all(plain)
+    {
         label
+    } else {
+        "unnamed"
+    }
+}
+
+/// Configured server name for tool-listing logs; request labels must use [`printable_label`].
+/// Kept for 1..=`MAX_LABEL_LEN` ASCII letters, digits, `.`, `-`, and `_`; else `"unnamed"`.
+fn configured_label(label: &str) -> &str {
+    let plain = |c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_');
+    if !label.is_empty() && label.len() <= MAX_LABEL_LEN && label.chars().all(plain) {
+        label
+    } else {
+        "unnamed"
     }
 }
 
@@ -550,6 +614,8 @@ pub struct ToolExecutionOutput {
     pub output: Value,
     pub is_error: bool,
     pub error_message: Option<String>,
+    /// [`McpError::kind`] of a call that failed, as opposed to a tool that answered an error.
+    pub error_kind: Option<&'static str>,
     pub duration: Duration,
 }
 
@@ -570,6 +636,7 @@ impl ToolExecutionOutput {
         output: Value,
         is_error: bool,
         error_message: Option<String>,
+        error_kind: Option<&'static str>,
         duration: Duration,
     ) -> Self {
         Self {
@@ -581,6 +648,7 @@ impl ToolExecutionOutput {
             output,
             is_error,
             error_message,
+            error_kind,
             duration,
         }
     }
@@ -625,6 +693,7 @@ impl ToolExecutionResult {
                 error_message: Some(
                     "Tool requires approval (not supported in this context)".to_string(),
                 ),
+                error_kind: Some(McpError::APPROVAL),
                 duration: pending.duration,
             },
         }
@@ -1204,6 +1273,7 @@ impl McpOrchestrator {
                     output: serde_json::json!({ "error": &err }),
                     is_error: true,
                     error_message: Some(err),
+                    error_kind: Some(McpError::TOOL_NOT_FOUND),
                     duration: start.elapsed(),
                 })
             }
@@ -1246,6 +1316,7 @@ impl McpOrchestrator {
                     output: Self::call_result_to_json(&raw_result),
                     is_error: raw_result.is_error.unwrap_or(false),
                     error_message: None,
+                    error_kind: None,
                     duration: call_start_time.elapsed(),
                 })
             }
@@ -1271,6 +1342,7 @@ impl McpOrchestrator {
                     output: serde_json::json!({ "error": &err }),
                     is_error: true,
                     error_message: Some(err),
+                    error_kind: Some(e.kind()),
                     duration: call_start_time.elapsed(),
                 })
             }
@@ -1945,7 +2017,9 @@ impl McpOrchestrator {
                                     .await
                                     .map_err(|e| streamable_connect_failed("streamable", &e))
                             }
-                            McpTransport::Sse { .. } => Err(sse_unsupported(&cfg.name)),
+                            McpTransport::Sse { .. } => {
+                                Err(sse_unsupported(printable_label(&cfg.name)))
+                            }
                             McpTransport::Stdio { .. } => Err(McpError::Transport(
                                 "Stdio not supported for dynamic connections".to_string(),
                             )),

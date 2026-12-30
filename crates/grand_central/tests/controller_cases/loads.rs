@@ -182,7 +182,7 @@ async fn the_serve_renders_its_probers_count_beside_a_bindings_shadow_series() {
     const PATIENCE: Duration = Duration::from_secs(30);
     const PROBED: &str = "smg_worker_health_checks_total{worker_type=\"regular\",result=";
     const SHADOW: &str =
-        "smg_policy_shadow_decisions_total{binding=\"0\",side=\"single\",kind=\"agreed\"} 0\n";
+        "smg_policy_compare_decisions_total{binding=\"0\",side=\"single\",kind=\"agreed\"} 0\n";
 
     let (addr, _engine) = polled_engine(1).await.expect("a mock engine");
     let controller = Controller::bind(config())
@@ -195,7 +195,7 @@ async fn the_serve_renders_its_probers_count_beside_a_bindings_shadow_series() {
     document
         .profiles
         .insert("twin".to_owned(), twin.expect("the preset's profile"));
-    document.bindings[0].shadow = Some(ShadowSpec::Profile("twin".to_owned()));
+    document.bindings[0].compare = Some(ShadowSpec::Profile("twin".to_owned()));
     document.generation = 1;
     let spec = AppliedSpec::validate(&document).expect("the document validates");
     store.apply(spec).expect("above the unbound start");
