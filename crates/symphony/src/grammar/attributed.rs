@@ -251,7 +251,12 @@ struct Ends<'a> {
 
 impl Ends<'_> {
     fn text(&self) -> Grammar {
-        let mut excludes = vec![self.parameter_close.to_string()];
+        self.until(&[self.parameter_close])
+    }
+
+    /// Text that holds none of `tags` and no call exit.
+    fn until(&self, tags: &[&str]) -> Grammar {
+        let mut excludes: Vec<String> = tags.iter().map(|tag| tag.to_string()).collect();
         excludes.extend(self.call_exits.iter().map(|exit| exit.to_string()));
         Grammar::AnyText { excludes }
     }
@@ -282,10 +287,10 @@ fn argument(tags: &Tags, key: Grammar, value: Grammar) -> Grammar {
     ])
 }
 
+/// The reader takes a tag of the syntax in a name as cutting it short, and the engine a call exit
+/// as ending the call; the quote stands in for the tags that hold one.
 fn any_argument(tags: &Tags, ends: &Ends<'_>) -> Grammar {
-    let key = Grammar::AnyText {
-        excludes: vec!["\"".to_string()],
-    };
+    let key = ends.until(&["\"", tags.parameter_close]);
     argument(tags, key, ends.text())
 }
 
@@ -564,7 +569,13 @@ mod tests {
                                 "type": "sequence",
                                 "elements": [
                                     {"type": "const_string", "value": "<parameter name=\""},
-                                    {"type": "any_text", "excludes": ["\""]},
+                                    {"type": "any_text", "excludes": [
+                                        "\"",
+                                        "</parameter>",
+                                        "</invoke>",
+                                        "<invoke name=\"",
+                                        "</minimax:tool_call>",
+                                    ]},
                                     {"type": "const_string", "value": "\">"},
                                     text,
                                     {"type": "const_string", "value": "</parameter>\n"},
