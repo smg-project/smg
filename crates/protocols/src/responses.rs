@@ -7766,7 +7766,7 @@ pub fn from_turn_boundary(items: Vec<ResponseInputOutputItem>) -> Vec<ResponseIn
         let answered: HashSet<&str> = items.iter().filter_map(tool_output_call_id).collect();
         let first = items.iter().position(|i| is_answered_call(i, &answered))?;
         let (mut walk, mut waiting) = (first, false);
-        while walk > 0 && is_mixed_turn_item(&items[walk - 1], false) {
+        while walk > 0 && turn_item(&items[walk - 1], 0) {
             walk -= 1;
             waiting |= tool_call_id(&items[walk]).is_some();
         }
@@ -7774,18 +7774,15 @@ pub fn from_turn_boundary(items: Vec<ResponseInputOutputItem>) -> Vec<ResponseIn
             return Some(first);
         }
         // Only open mixed MCP turns keep waiting calls; pure client and closed turns keep `first`.
-        let (mut has_mcp, mut mcp_done, mut end) = (false, false, walk);
-        while let Some(item) = items.get(end).filter(|i| is_mixed_turn_item(i, mcp_done)) {
+        let (mut has_mcp, mut phase, mut end) = (false, 0u8, walk);
+        while let Some(item) = items.get(end).filter(|i| turn_item(i, phase)) {
             if matches!(item, ResponseInputOutputItem::McpCall { .. }) {
                 has_mcp = true;
-                mcp_done |= is_answered_call(item, &answered);
+                phase |= u8::from(is_answered_call(item, &answered));
             }
             end += 1;
         }
-        let open = has_mcp
-            && items[end..]
-                .iter()
-                .all(|i| tool_output_call_id(i).is_some());
+        let open = has_mcp && items[end..].iter().all(|i| turn_item(i, 2));
         Some(if open { walk } else { first })
     });
     let Some(boundary) = boundary else {
@@ -7814,21 +7811,36 @@ pub fn from_turn_boundary(items: Vec<ResponseInputOutputItem>) -> Vec<ResponseIn
     kept
 }
 
-/// Whether `item` stays inside a mixed assistant turn (`after_mcp` stops at prose that flushes).
-fn is_mixed_turn_item(item: &ResponseInputOutputItem, after_mcp: bool) -> bool {
+/// Whether `item` fits a mixed turn phase: 0 before answered MCP, 1 after, 2 trailing open tail.
+fn turn_item(item: &ResponseInputOutputItem, phase: u8) -> bool {
     use ResponseInputOutputItem as I;
+    use ResponseReasoningContent::ReasoningText as RT;
     match item {
-        I::FunctionToolCall {
-            output: Some(_), ..
-        } => false,
-        I::Reasoning { .. } => !after_mcp,
-        I::Message { role, .. } | I::SimpleInputMessage { role, .. } => {
-            !after_mcp && role == "assistant"
+        I::WebSearchCall { .. } | I::ToolSearchCall { .. } | I::McpListTools { .. } => true,
+        I::McpApprovalRequest { .. } | I::AdditionalTools { .. } => true,
+        I::ToolSearchOutput { call_id: id, .. } => {
+            phase == 2 || id.as_deref().is_none_or(str::is_empty)
         }
-        I::McpCall { .. } | I::WebSearchCall { .. } | I::ToolSearchCall { .. } => true,
-        I::McpListTools { .. } | I::McpApprovalRequest { .. } | I::AdditionalTools { .. } => true,
-        I::ToolSearchOutput { call_id, .. } => call_id.as_deref().is_none_or(str::is_empty),
-        _ => tool_call_id(item).is_some(),
+        I::FunctionToolCall { output, .. } => phase < 2 && output.is_none(),
+        I::McpCall { .. } => phase < 2,
+        I::Reasoning {
+            content: c,
+            encrypted_content: e,
+            ..
+        } => {
+            phase == 0
+                || (phase == 2
+                    && e.as_deref().is_none_or(str::is_empty)
+                    && (c.is_empty() || matches!(c.as_slice(), [RT { text }] if text.is_empty())))
+        }
+        I::Message { role: r, .. } | I::SimpleInputMessage { role: r, .. } => {
+            phase == 0 && r == "assistant"
+        }
+        I::FunctionCallOutput { call_id: id, .. } => {
+            phase == 2 && id.as_deref().is_some_and(|s| !s.is_empty())
+        }
+        _ if phase < 2 => tool_call_id(item).is_some(),
+        _ => tool_output_call_id(item).is_some(),
     }
 }
 
@@ -10070,6 +10082,77 @@ mod tests {
         assert_eq!(
             kinds(&from_turn_boundary(closed_mcp_by_text)),
             ["mcp_call", "message:assistant"]
+        );
+    }
+
+    #[test]
+    fn from_turn_boundary_keeps_waiting_call_across_trailing_metadata_and_empty_reasoning() {
+        let trailing_metadata = items(serde_json::json!([
+            {"type": "function_call_output", "call_id": "call_gone", "output": "0"},
+            {"type": "function_call", "call_id": "call_a", "name": "calc",
+             "arguments": "{}", "status": "completed"},
+            {"type": "function_call", "call_id": "call_b", "name": "calc",
+             "arguments": "{}", "status": "completed"},
+            {"type": "mcp_call", "id": "mcp_1", "name": "search", "server_label": "docs",
+             "arguments": "{}", "output": "found", "status": "completed"},
+            {"type": "function_call_output", "call_id": "call_b", "output": "2"},
+            {"type": "mcp_list_tools", "id": "ml_1", "server_label": "docs", "tools": []},
+        ]));
+        assert_eq!(
+            kinds(&from_turn_boundary(trailing_metadata)),
+            [
+                "function_call",
+                "function_call",
+                "mcp_call",
+                "function_call_output",
+                "mcp_list_tools"
+            ]
+        );
+
+        let trailing_empty_reasoning = items(serde_json::json!([
+            {"type": "function_call_output", "call_id": "call_gone", "output": "0"},
+            {"type": "function_call", "call_id": "call_a", "name": "calc",
+             "arguments": "{}", "status": "completed"},
+            {"type": "mcp_call", "id": "mcp_1", "name": "search", "server_label": "docs",
+             "arguments": "{}", "output": "found", "status": "completed"},
+            {"type": "reasoning", "id": "rs_empty", "summary": [], "content": []},
+        ]));
+        assert_eq!(
+            kinds(&from_turn_boundary(trailing_empty_reasoning)),
+            ["function_call", "mcp_call", "reasoning"]
+        );
+
+        let empty_reasoning_then_later_turn = items(serde_json::json!([
+            {"type": "function_call", "call_id": "call_a", "name": "calc",
+             "arguments": "{}", "status": "completed"},
+            {"type": "mcp_call", "id": "mcp_1", "name": "search", "server_label": "docs",
+             "arguments": "{}", "output": "found", "status": "completed"},
+            {"type": "reasoning", "id": "rs_empty", "summary": [], "content": []},
+            {"type": "function_call", "call_id": "call_c", "name": "calc",
+             "arguments": "{}", "status": "completed"},
+            {"type": "function_call_output", "call_id": "call_c", "output": "3"},
+        ]));
+        assert_eq!(
+            kinds(&from_turn_boundary(empty_reasoning_then_later_turn)),
+            [
+                "mcp_call",
+                "reasoning",
+                "function_call",
+                "function_call_output"
+            ]
+        );
+
+        let encrypted_reasoning = items(serde_json::json!([
+            {"type": "function_call", "call_id": "call_a", "name": "calc",
+             "arguments": "{}", "status": "completed"},
+            {"type": "mcp_call", "id": "mcp_1", "name": "search", "server_label": "docs",
+             "arguments": "{}", "output": "found", "status": "completed"},
+            {"type": "reasoning", "id": "rs_enc", "summary": [], "content": [],
+             "encrypted_content": "opaque"},
+        ]));
+        assert_eq!(
+            kinds(&from_turn_boundary(encrypted_reasoning)),
+            ["mcp_call", "reasoning"]
         );
     }
 

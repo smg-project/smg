@@ -1490,6 +1490,77 @@ async fn a_cut_window_inside_a_mixed_turn_keeps_its_waiting_client_calls() {
         !closed_kinds.contains(&"function_call:call_abandoned".to_string()),
         "{closed_kinds:?}"
     );
+
+    // Trailing non-rendering metadata after a sibling output keeps `call_wait` answerable.
+    let stores_meta = Stores::with_conversation().await;
+    let mut rows = vec![
+        message_row(1),
+        call_row("call_0"),
+        output_row("call_0"),
+        reasoning_row(1),
+        call_row("call_wait"),
+        call_row("call_done"),
+    ];
+    for step in 1..=94 {
+        rows.push(mcp_row(&format!("mcp_{step}")));
+    }
+    rows.push(output_row("call_done"));
+    rows.push(raw_row(
+        "mcp_list_tools",
+        json!({"type": "mcp_list_tools", "id": "ml_1", "server_label": "docs", "tools": []}),
+    ));
+    assert_eq!(rows.len(), 102);
+    link_rows(&stores_meta, rows).await;
+    let loaded_meta = load_history(stores_meta.history(), &answer_wait, None)
+        .await
+        .expect("the conversation loads");
+    for provider in [ProviderProfile::OpenAi, ProviderProfile::DeepSeek] {
+        responses_to_chat(
+            &loaded_meta,
+            ResponsesProfile {
+                provider,
+                prompt_effort: None,
+            },
+        )
+        .expect("strict conversion accepts call_wait past trailing mcp_list_tools");
+    }
+
+    // Empty reasoning after a completed MCP call flushes without a new assistant turn.
+    let stores_empty_rs = Stores::with_conversation().await;
+    let mut rows = vec![
+        message_row(1),
+        call_row("call_0"),
+        output_row("call_0"),
+        reasoning_row(1),
+        call_row("call_wait"),
+    ];
+    for step in 1..=96 {
+        rows.push(mcp_row(&format!("mcp_{step}")));
+    }
+    rows.push(NewConversationItem {
+        id: None,
+        response_id: None,
+        item_type: "reasoning".to_string(),
+        role: None,
+        content: json!([]),
+        status: Some("completed".to_string()),
+        tenant: None,
+    });
+    assert_eq!(rows.len(), 102);
+    link_rows(&stores_empty_rs, rows).await;
+    let loaded_empty_rs = load_history(stores_empty_rs.history(), &answer_wait, None)
+        .await
+        .expect("the conversation loads");
+    for provider in [ProviderProfile::OpenAi, ProviderProfile::DeepSeek] {
+        responses_to_chat(
+            &loaded_empty_rs,
+            ResponsesProfile {
+                provider,
+                prompt_effort: None,
+            },
+        )
+        .expect("strict conversion accepts call_wait past trailing empty reasoning");
+    }
 }
 
 #[tokio::test]
