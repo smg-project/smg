@@ -149,9 +149,26 @@ PY
     case "$runs" in
       none) ;;
       "") echo "success https://example.invalid/runs/1" ;;
-      *) printf '%b\n' "$runs" | while read -r conclusion url event; do
-           [[ "$event" == pull_request && "$4" == *'.event != "pull_request"'* ]] || echo "$conclusion $url"
-         done ;;
+      *) printf '%b\n' "$runs" | python3 -c '
+import json, sys
+rows = []
+for raw in sys.stdin:
+    parts = raw.split()
+    if not parts:
+        continue
+    state, url = parts[0], parts[1]
+    event = parts[2] if len(parts) > 2 else "push"
+    branch = parts[3] if len(parts) > 3 else "release/1.14"
+    in_flight = state in ("queued", "in_progress", "waiting", "requested", "pending")
+    rows.append({
+        "status": state if in_flight else "completed",
+        "conclusion": None if in_flight else state,
+        "html_url": url,
+        "event": event,
+        "head_branch": branch,
+    })
+print(json.dumps({"workflow_runs": rows}))
+' | jq -r "$4" ;;
     esac ;;
 esac
 """
@@ -2494,6 +2511,58 @@ def test_check_takes_the_parents_run_for_a_head_that_changes_nothing_but_version
     assert pull_request.returncode == 1
     assert "[FAIL] CI: 0 green, 0 red, 1 pending" in pull_request.stdout
     assert "[FAIL] PR Test (SMG): no successful run on" in pull_request.stdout
+    # a CPU-only push run on main skips the card lanes too and stands for nothing,
+    # while schedule and workflow_dispatch runs on main still qualify
+    main_push = repo.tool(
+        "check",
+        "1.14.0-rc.1",
+        check=False,
+        GH_STUB_CHECKS="in_progress build",
+        GH_STUB_RUNS="queued https://example.invalid/runs/3",
+        **{
+            **passed,
+            f"GH_STUB_RUNS_{parent}": "success https://example.invalid/runs/8 push main",
+        },
+    )
+    assert main_push.returncode == 1
+    assert "[FAIL] PR Test (SMG): no successful run on" in main_push.stdout
+    for qualifying_event, run_id in (("schedule", "11"), ("workflow_dispatch", "12")):
+        qual = repo.tool(
+            "check",
+            "1.14.0-rc.1",
+            GH_STUB_CHECKS="in_progress build",
+            GH_STUB_RUNS="queued https://example.invalid/runs/3",
+            **{
+                **passed,
+                f"GH_STUB_RUNS_{parent}": (
+                    "success https://example.invalid/runs/8 push main\n"
+                    f"success https://example.invalid/runs/{run_id} {qualifying_event} main"
+                ),
+            },
+        ).stdout
+        assert f"https://example.invalid/runs/{run_id}" in qual, qualifying_event
+    # ci_rows on the head commit itself also ignores a CPU-only push run on main
+    head_main_push = repo.tool(
+        "check",
+        "1.14.0-rc.1",
+        check=False,
+        GH_STUB_CHECKS="success build",
+        GH_STUB_RUNS="success https://example.invalid/runs/8 push main",
+        **{**passed, f"GH_STUB_RUNS_{parent}": "none"},
+    )
+    assert head_main_push.returncode == 1
+    assert "[FAIL] PR Test (SMG): no run on" in head_main_push.stdout
+    head_sched = repo.tool(
+        "check",
+        "1.14.0-rc.1",
+        GH_STUB_CHECKS="success build",
+        GH_STUB_RUNS=(
+            "success https://example.invalid/runs/8 push main\n"
+            "success https://example.invalid/runs/14 schedule main"
+        ),
+    ).stdout
+    assert "[ok]   PR Test (SMG): a successful run on" in head_sched
+    assert "https://example.invalid/runs/14" in head_sched
     # code lands on the branch after the bump: that head inherits nothing, whatever the bump's run
     repo.git("switch", "--quiet", "--detach", "origin/release/1.14")
     repo.put("model_gateway/src/main.rs", 'fn main() {\n    println!("three");\n}\n')
