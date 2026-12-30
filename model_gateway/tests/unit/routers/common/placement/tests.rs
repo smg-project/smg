@@ -3205,6 +3205,7 @@ fn a_refusal_line_writes_the_kept_counts_and_reads_no_worker() {
                 Arc::new(VetoLiftsAfterARead {
                     worker: worker(at),
                     reads_left: Mutex::new(0),
+                    own_status: None,
                 })
             })
             .collect();
