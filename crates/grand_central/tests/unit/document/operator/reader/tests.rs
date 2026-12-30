@@ -568,9 +568,9 @@ fn a_sessions_rule_that_writes_sticky_header_or_headers_is_told_view_routing_key
 
 #[test]
 fn a_shadow_in_its_old_form_is_told_compare() {
-    const TOLD: &str = "`shadow` names the workers that get a copy of each request, as \
-        `shadow: [{ labels: [lane=trial] }]`: to compare a second profile's decisions alone, write \
-        this value under `compare`";
+    const TOLD: &str = "`shadow` lists the sets of workers that get a copy of each request, as \
+        `shadow: [{ labels: [lane=trial] }]`: where it names a second profile, or one for each \
+        side, write this value under `compare`";
     let single = r#""profile":"live","#;
     let pair = r#""plan":"pd-pair","profile":{"prefill":"live","decode":"live"},"#;
     let both = r#""profile":"live","compare":"next","#;

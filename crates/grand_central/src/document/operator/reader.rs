@@ -194,7 +194,7 @@ fn renamed(path: &serde_path_to_error::Path) -> Option<String> {
             Some("the key `mode` was removed: a written `scheduler` always enforces".to_owned())
         }
         [Some(Some("bindings")), Some(None), Some(Some("shadow")), None, None] => Some(
-            "`shadow` names the workers that get a copy of each request, as `shadow: [{ labels: [lane=trial] }]`: to compare a second profile's decisions alone, write this value under `compare`"
+            "`shadow` lists the sets of workers that get a copy of each request, as `shadow: [{ labels: [lane=trial] }]`: where it names a second profile, or one for each side, write this value under `compare`"
                 .to_owned(),
         ),
         [Some(Some("sessions")), Some(Some(_)), Some(Some(key @ ("sticky_header" | "headers"))), None, None] => {

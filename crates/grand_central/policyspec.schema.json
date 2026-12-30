@@ -2646,7 +2646,7 @@
       "type": "object",
       "properties": {
         "labels": {
-          "description": "The labels a worker must carry to get the copies, each one a selector\nof the view's `labels`. They and the `labels` of every binding give one\nkey two different values, so that no worker serves both. So do they and\nthe `labels` of each other set of their binding.",
+          "description": "The labels a worker must carry to get the copies, each one a selector\nof the view's `labels`. They and the `labels` of every binding give one\nkey two different values, so that no worker serves both. The same holds\nbetween two sets of one binding.",
           "type": "array",
           "items": {
             "type": "string"

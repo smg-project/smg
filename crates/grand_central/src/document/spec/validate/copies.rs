@@ -1,5 +1,8 @@
 //! A binding's `shadow`: sets of workers of their own that each get a copy of the binding's requests.
 
+#[cfg(feature = "in-process")]
+use std::sync::Arc;
+
 use super::{check_unique, selector, At, Deferred};
 #[cfg(feature = "in-process")]
 use crate::document::spec::{BindingSpec, Digest, ExplainSpec, ProfileNames};
@@ -100,14 +103,15 @@ pub(super) fn check_shadows(
 #[cfg(feature = "in-process")]
 impl PolicySpec {
     /// The documents of the engines that place the copies: one for each place in the longest
-    /// `shadow`, over the sets at that place. None holds a live binding, so its engine can pick no
-    /// live worker, or an admission, so a copy waits nowhere and is charged to nobody. Validate each
-    /// as it is: written out and read again, it no longer says whose it is.
+    /// `shadow`, over the sets at that place. None holds a live binding or an admission: its engine
+    /// can pick no live worker, and a copy waits nowhere and is charged to nobody. Validate each as
+    /// it is: written out and read again, it no longer says whose it is.
     pub fn for_copies(&self) -> impl Iterator<Item = Self> + '_ {
-        (0..).map_while(|set| self.for_copies_at(set))
+        let sets = self.copied_sets();
+        (0..).map_while(move |set| self.for_copies_at(set, &sets))
     }
 
-    fn for_copies_at(&self, set: usize) -> Option<Self> {
+    fn for_copies_at(&self, set: usize, sets: &Arc<[Vec<String>]>) -> Option<Self> {
         let copied = |binding: &BindingSpec| {
             let labels = binding.shadow.get(set)?.labels.clone();
             Some(BindingSpec {
@@ -138,7 +142,7 @@ impl PolicySpec {
             })
         });
         Some(Self {
-            for_copies: self.copied_sets().cloned().collect(),
+            for_copies: Arc::clone(sets),
             bindings,
             admissions: Default::default(),
             tenants: Default::default(),
@@ -147,10 +151,13 @@ impl PolicySpec {
         })
     }
 
-    /// The labels of each set that a `shadow` names.
-    fn copied_sets(&self) -> impl Iterator<Item = &Vec<String>> {
+    /// The labels of each set in a `shadow`, once where several bindings name it.
+    fn copied_sets(&self) -> Arc<[Vec<String>]> {
         let sets = self.bindings.iter().flat_map(|binding| &binding.shadow);
-        sets.map(|set| &set.labels)
+        let mut sets: Vec<_> = sets.map(|set| set.labels.clone()).collect();
+        sets.sort_unstable();
+        sets.dedup();
+        sets.into()
     }
 }
 
@@ -160,8 +167,8 @@ impl PolicySpec {
 pub(crate) struct Copied {
     /// The bindings with a `shadow`, each by its place, with the share of each of its sets.
     pub(crate) shares: Vec<(u32, Vec<u8>)>,
-    /// The labels of each set of the operator's document.
-    pub(crate) sets: Vec<Vec<String>>,
+    /// The labels of each set of the operator's document, each once.
+    pub(crate) sets: Arc<[Vec<String>]>,
     /// Of `sets`, where there are any.
     pub(crate) digest: Option<Digest>,
 }
@@ -175,8 +182,11 @@ impl Copied {
             let shares: Vec<_> = binding.shadow.iter().map(|set| set.percent).collect();
             (!shares.is_empty()).then_some((at, shares))
         });
-        let sets = document.for_copies.iter().chain(document.copied_sets());
-        let sets: Vec<_> = sets.cloned().collect();
+        let sets = if document.for_copies.is_empty() {
+            document.copied_sets()
+        } else {
+            Arc::clone(&document.for_copies)
+        };
         Self {
             shares: shares.collect(),
             digest: (!sets.is_empty()).then(|| Digest::of(format!("{sets:?}").as_bytes())),

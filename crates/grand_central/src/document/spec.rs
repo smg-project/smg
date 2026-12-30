@@ -22,7 +22,7 @@ use std::{
     collections::{btree_map, BTreeMap},
     fmt,
     marker::PhantomData,
-    sync::LazyLock,
+    sync::{Arc, LazyLock},
 };
 
 use schemars::{json_schema, JsonSchema, Schema, SchemaGenerator};
@@ -2906,8 +2906,8 @@ pub struct BindingSpec {
 pub struct CopySpec {
     /// The labels a worker must carry to get the copies, each one a selector
     /// of the view's `labels`. They and the `labels` of every binding give one
-    /// key two different values, so that no worker serves both. So do they and
-    /// the `labels` of each other set of their binding.
+    /// key two different values, so that no worker serves both. The same holds
+    /// between two sets of one binding.
     #[schemars(length(min = 1), extend("uniqueItems" = true))]
     pub labels: Vec<String>,
     /// A share in a hundred, 1 to 100 (the default), drawn as a canary's is:
@@ -3109,10 +3109,10 @@ pub struct PolicySpec {
     #[serde(default, skip_serializing)]
     #[schemars(skip)]
     kind: Option<String>,
-    /// The labels of each `shadow` of the document that this one is for the copies of, set by
+    /// On a document for the copies, the labels of every set in its source's `shadow`s. Set by
     /// [`PolicySpec::for_copies`] alone: no text states it or shows it.
     #[serde(skip)]
-    for_copies: Vec<Vec<String>>,
+    for_copies: Arc<[Vec<String>]>,
     /// What the host builds into every decision's view.
     #[serde(default, skip_serializing_if = "is_default")]
     pub view: ViewSpec,
@@ -3610,7 +3610,7 @@ impl PolicySpec {
             api_version: API_VERSION.to_string(),
             generation: 0,
             kind: None,
-            for_copies: Vec::new(),
+            for_copies: Arc::default(),
             view: ViewSpec::default(),
             index: BTreeMap::new(),
             signals: BTreeMap::new(),

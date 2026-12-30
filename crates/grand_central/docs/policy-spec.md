@@ -2758,6 +2758,9 @@ A program that embeds the engine can send them: [The embedding page](embedding.m
 - The sets of a `shadow` share the draw.
   Two sets with one share get the same requests, and a set with a smaller share gets some of those.
 
+- Each place in the list has an engine of its own, which counts only the copies that it placed.
+  So list a set at the same place in every `shadow` that names it.
+
 - The copies are placed by the binding's own profile and sessions rule, with session pins of their own.
   They are under no admission.
 

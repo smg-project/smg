@@ -485,6 +485,25 @@ fn a_send_reads_no_label_of_a_shadow_however_many_a_spec_has() {
 }
 
 #[test]
+fn a_join_reads_a_set_once_however_many_bindings_name_it() {
+    let reads = [1, 200].map(|bindings| {
+        let mut document = by_lane();
+        let own = document.bindings[0].clone();
+        let each = (0..bindings).map(|at| {
+            let mut binding = own.clone();
+            binding.matcher.model = format!("model-{at}");
+            binding
+        });
+        document.bindings = each.collect();
+        let bed = Bed::under(document, Index::default(), None, &MOVED);
+        let before = label_reads();
+        bed.join_each();
+        label_reads() - before
+    });
+    assert_eq!(reads[0], reads[1], "with 1 and with 200 bindings");
+}
+
+#[test]
 fn a_side_told_under_one_spec_says_nothing_under_the_next() {
     let one_side = named("holder:7100", 40);
     for (old, new, before, after) in [

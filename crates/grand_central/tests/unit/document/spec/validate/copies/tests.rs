@@ -244,6 +244,8 @@ fn an_edit_that_no_copy_is_placed_by_leaves_their_document() {
         document["view"]["routing_key"] = json!({ "sources": [{ "header": "x-team" }] });
         document["sessions"] = json!({ "sticky": { "assignment": "random" } });
         document["bindings"][1]["sessions"] = json!("sticky");
+        let labels = &mut document["view"]["labels"];
+        labels.as_array_mut().unwrap().push(json!("lane=next"));
     };
     let digest = |edit: fn(&mut Value)| {
         let document = document(|document| {
@@ -275,11 +277,17 @@ fn an_edit_that_no_copy_is_placed_by_leaves_their_document() {
     for (at, edit) in kept.into_iter().enumerate() {
         assert_eq!(digest(edit), first, "edit {at}");
     }
-    let read: [fn(&mut Value); 4] = [
+    let read: [fn(&mut Value); 5] = [
         |document| document["bindings"][1]["shadow"][0]["labels"] = json!(["lane=trial", "zone=b"]),
         |document| document["profiles"]["live"] = json!({ "pick": "round-robin" }),
         |document| document["sessions"]["sticky"]["assignment"] = json!("min_load"),
         |document| document["bindings"][1]["match"] = json!({ "model": "large-*" }),
+        |document| {
+            // A set at another place: this document says which workers are peers too.
+            let sets = &mut document["bindings"][1]["shadow"];
+            let next = json!({ "labels": ["lane=next"] });
+            sets.as_array_mut().unwrap().push(next);
+        },
     ];
     for (at, edit) in read.into_iter().enumerate() {
         assert_ne!(digest(edit), first, "edit {at}");
