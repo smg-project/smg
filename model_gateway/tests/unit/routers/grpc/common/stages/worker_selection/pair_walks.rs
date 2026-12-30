@@ -286,7 +286,13 @@ async fn prefills_with_lists_of_their_own_cost_no_more_than_asking_pair_by_pair(
         let fleet = Fleet::new(&prefills, &decodes, PdPairingMode::Lenient);
         fleet.reads();
         let takes = |prefill: &dyn Worker, _: &dyn Worker| !image || vision_capable(prefill);
-        let expected = pair_unheld_by(&fleet.pairs, None, context, MODEL, &takes, None);
+        let expected = pair_unheld_by(
+            &fleet.pairs,
+            None,
+            context,
+            MODEL,
+            PairTakes::Paired(&takes),
+        );
         let pair_by_pair = fleet.reads();
         let demand = PairDemands::new(image, image).with_context(context);
         let answer = fleet.checked(None, demand).await;
@@ -396,7 +402,14 @@ async fn random_pools_are_answered_as_by_asking_every_pair() {
             let expected = if blind {
                 "NoVisionCapablePrefill".to_owned()
             } else {
-                said(pair_unheld_by(pairs, wire, context, MODEL, &takes, None)).await
+                said(pair_unheld_by(
+                    pairs,
+                    wire,
+                    context,
+                    MODEL,
+                    PairTakes::Paired(&takes),
+                ))
+                .await
             };
             let demand = PairDemands::new(image, image).with_context(context);
             let answer = fleet.checked(wire, demand).await;
@@ -423,9 +436,12 @@ async fn random_pools_are_answered_as_by_asking_every_pair() {
             let mut placed = BTreeSet::new();
             for _ in 0..pairs.prefill.len() {
                 let inputs = PlacementInputs::default();
-                if let Ok((prefill, _, _)) = stage.select_pd_pair(MODEL, inputs, wire, None, demand)
-                {
-                    placed.insert(prefill.url().to_owned());
+                match stage.select_pd_pair(MODEL, inputs, wire, None, demand) {
+                    Ok((prefill, _, _)) => {
+                        assert!(!expected.is_empty(), "{case}: placed {}", prefill.url());
+                        placed.insert(prefill.url().to_owned());
+                    }
+                    Err(err) => assert!(expected.is_empty(), "{case}: {err:?}"),
                 }
             }
             assert!(

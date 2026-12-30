@@ -2232,16 +2232,25 @@ fn unheld_by(
     context.enforce(limit, model_id).err()
 }
 
-/// `alone` is what a worker takes, where that does not depend on its partner. A pair that holds the
-/// request is then looked for first, and in the refusal the widest decode stands for its list.
+#[derive(Clone, Copy)]
+enum PairTakes<'a> {
+    Alone(CandidateFilter<'a>),
+    Paired(&'a dyn Fn(&dyn Worker, &dyn Worker) -> bool),
+}
+
+/// With `Alone`, a pair that holds the request is looked for first, and in the refusal the widest
+/// decode stands for its list.
 fn pair_unheld_by(
     pairs: &PdPairIndex,
     wire: Option<WireConstraint>,
     context: ContextRequirements,
     model_id: &str,
-    takes_media: &dyn Fn(&dyn Worker, &dyn Worker) -> bool,
-    alone: Option<CandidateFilter<'_>>,
+    takes_media: PairTakes<'_>,
 ) -> Result<(), Response> {
+    let alone = match takes_media {
+        PairTakes::Alone(takes) => Some(takes),
+        PairTakes::Paired(_) => None,
+    };
     let takes = |worker: &dyn Worker| alone.is_none_or(|takes| takes(worker));
     let holds = |worker: &dyn Worker| takes(worker) && context.admits(worker, model_id);
     if context.binds_nobody() || (alone.is_some() && pair_admitted_by(pairs, wire, &holds)) {
@@ -2262,14 +2271,17 @@ fn pair_unheld_by(
             continue;
         }
         let runtime = prefill.metadata().spec.runtime_type;
-        let decodes = match alone {
-            Some(_) => widest(partners, runtime).map_or(&[][..], std::slice::from_ref),
-            None => &partners[..],
+        let decodes = match takes_media {
+            PairTakes::Alone(_) => widest(partners, runtime).map_or(&[][..], std::slice::from_ref),
+            PairTakes::Paired(_) => &partners[..],
         };
         for decode in decodes.iter().filter(|decode| {
+            let PairTakes::Paired(takes) = takes_media else {
+                return true;
+            };
             WireConstraint::admits(wire, decode.as_ref())
                 && decode.metadata().spec.runtime_type == runtime
-                && takes_media(prefill.as_ref(), decode.as_ref())
+                && takes(prefill.as_ref(), decode.as_ref())
         }) {
             if context.admits(prefill.as_ref(), model_id)
                 && context.admits(decode.as_ref(), model_id)
@@ -3449,13 +3461,11 @@ impl WorkerSelectionStage {
                 && (!demand.prefill || prefill_vision_capable(worker))
                 && (fallback_paired || !require_decode_vision || demand.vision_met_by(worker))
         };
-        let takes_media = |prefill: &dyn Worker, decode: &dyn Worker| {
+        let paired_takes_media = |prefill: &dyn Worker, decode: &dyn Worker| {
             side_takes_media(prefill)
                 && side_takes_media(decode)
-                && (!fallback_paired
-                    || (!is_moriio_worker(decode)
-                        && (!multimodal::decode_takes_media_identity(decode)
-                            || returns_identity(prefill))))
+                && !is_moriio_worker(decode)
+                && (!multimodal::decode_takes_media_identity(decode) || returns_identity(prefill))
         };
         let fits = |worker: &dyn Worker| {
             candidate_filter.is_none_or(|accepts| accepts(worker))
@@ -3465,8 +3475,12 @@ impl WorkerSelectionStage {
         // that binds nobody fits every pair there is.
         let binds = !demand.context.binds_nobody();
         // Only the identity fallback makes what a decode takes depend on its prefill.
-        let alone = (!fallback_paired).then_some(&side_takes_media as CandidateFilter<'_>);
-        pair_unheld_by(pairs, wire, demand.context, model_id, &takes_media, alone)
+        let takes_media = if fallback_paired {
+            PairTakes::Paired(&paired_takes_media)
+        } else {
+            PairTakes::Alone(&side_takes_media)
+        };
+        pair_unheld_by(pairs, wire, demand.context, model_id, takes_media)
             .map_err(|response| PdSelectionFailure::Context(Box::new(response)))?;
         // The context demand adds its filter only while a window can refuse
         // it: otherwise the candidates reach the placement as they were.
