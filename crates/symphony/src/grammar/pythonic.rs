@@ -84,7 +84,7 @@ pub(super) fn dicts_alone(tools: &[&Tool], count: Count<'_>, marker: Option<&str
                         }
                         Grammar::Sequence(vec![
                             Grammar::ConstString(head),
-                            open_json(narrowed, &[]),
+                            open_json(narrowed),
                             Grammar::ConstString("}".to_string()),
                         ])
                     }
@@ -249,14 +249,11 @@ fn argument(
         Keys::Dict => (
             format!("'{}': ", escape(key, '\'')),
             pinned(schema, definitions, values).unwrap_or_else(|| {
-                open_json(
-                    if definitions.pointers_resolve(schema) {
-                        definitions.attached_to(schema)
-                    } else {
-                        json!({})
-                    },
-                    &[],
-                )
+                open_json(if definitions.pointers_resolve(schema) {
+                    definitions.attached_to(schema)
+                } else {
+                    json!({})
+                })
             }),
         ),
     };
@@ -267,8 +264,6 @@ fn argument(
 const NESTED: usize = 4;
 const BYTES: usize = 64 * 1024;
 const HOPS: usize = 256;
-/// Leaves room for Seed-OSS's outer structural-tag framing under `serde_json`'s 128 nesting cap.
-const MAX_SEED_VALUE_DEPTH: usize = 113;
 
 const METADATA: [&str; 9] = [
     "title",
@@ -401,9 +396,6 @@ fn is_open_container(schema: &Value, definitions: &Definitions<'_>) -> bool {
 }
 
 pub(super) fn is_python_container_ref(schema: &Value, definitions: &Definitions<'_>) -> bool {
-    if !definitions.pointers_resolve(schema) {
-        return false;
-    }
     let mut seen = Vec::new();
     let mut node = schema;
     while node.get("type").is_none() {
@@ -477,7 +469,7 @@ fn pieces() -> &'static Pieces {
         let arr_ne = Grammar::Tag(Tag::new("[", arr_body.clone(), "]"));
         let arr_opt = Grammar::Tag(Tag::new("[", Grammar::Optional(Box::new(arr_body)), "]"));
         Pieces {
-            json_schema: json_len(&open_json(Value::Null, &[])) - json_len(&Value::Null),
+            json_schema: json_len(&open_json(Value::Null)) - json_len(&Value::Null),
             sequence,
             or,
             optional,
@@ -551,58 +543,37 @@ fn python_value<'a>(
     excludes: &[String],
     walk: &mut PythonWalk<'a>,
 ) -> Option<Grammar> {
+    if !excludes.is_empty() {
+        let saved = (walk.nodes, walk.bytes);
+        if let Some(kind) = open_container_kind(schema, definitions) {
+            if let Some(open) = open_python_container(kind, excludes, walk) {
+                return Some(open);
+            }
+            (walk.nodes, walk.bytes) = saved;
+        }
+        if let Some(py) = python_value_opt(schema, definitions, excludes, walk, false) {
+            return Some(py);
+        }
+        (walk.nodes, walk.bytes) = saved;
+        return None;
+    }
     if !definitions.pointers_resolve(schema) {
-        let leaf = open_json(json!({}), excludes);
+        let leaf = open_json(json!({}));
         walk.charge(leaf.nodes(), json_len(&leaf))?;
         return Some(leaf);
     }
     let saved = (walk.nodes, walk.bytes);
-    if !excludes.is_empty() {
-        if let Some(kind) = open_container_kind(schema, definitions) {
-            if let Some(open) = open_python_container(kind, excludes, walk) {
-                if serialized_json_depth(&open) <= MAX_SEED_VALUE_DEPTH {
-                    return Some(open);
-                }
-            }
-            (walk.nodes, walk.bytes) = saved;
-        }
-    }
-    if let Some(py) = python_value_opt(schema, definitions, excludes, walk, false) {
-        if excludes.is_empty() || serialized_json_depth(&py) <= MAX_SEED_VALUE_DEPTH {
-            return Some(py);
-        }
+    if let Some(py) = python_value_opt(schema, definitions, &[], walk, false) {
+        return Some(py);
     }
     (walk.nodes, walk.bytes) = saved;
     if declares_local_defs(schema) && has_local_reference(schema) {
         return None;
     }
     let byte_limit = walk.bytes / walk.copies.max(1);
-    let overhead = if excludes.is_empty() {
-        pieces().json_schema
-    } else {
-        json_len(&open_json(Value::Null, excludes)) - json_len(&Value::Null)
-    };
-    let schema_limit = byte_limit.checked_sub(overhead)?;
-    let attached = if excludes.is_empty() {
-        definitions.reached_within(schema, schema_limit, |v| sent_bytes_within(v, schema_limit))?;
-        definitions.attached_to(schema)
-    } else {
-        let merged = merge_ref_siblings(schema, definitions)?;
-        definitions.reached_within(&merged, schema_limit, |v| {
-            sent_bytes_within(v, schema_limit)
-        })?;
-        let mut attached = definitions.attached_to(&merged);
-        if !normalize_seed_json(&mut attached, definitions, &mut Vec::new())
-            || has_unsafe_json_literal(&attached, excludes)
-        {
-            return None;
-        }
-        attached
-    };
-    let leaf = open_json(attached, excludes);
-    if !excludes.is_empty() && serialized_json_depth(&leaf) > MAX_SEED_VALUE_DEPTH {
-        return None;
-    }
+    let schema_limit = byte_limit.checked_sub(pieces().json_schema)?;
+    definitions.reached_within(schema, schema_limit, |v| sent_bytes_within(v, schema_limit))?;
+    let leaf = open_json(definitions.attached_to(schema));
     walk.charge(leaf.nodes(), json_len(&leaf))?;
     Some(leaf)
 }
@@ -705,6 +676,12 @@ fn python_typed<'a>(
             } else {
                 excluded_python_string(excludes)
             }
+        }
+        "integer" if !excludes.is_empty() && has_only(node, &["type"]) => {
+            Grammar::Regex(r"-?(?:0|[1-9][0-9]*)".to_string())
+        }
+        "number" if !excludes.is_empty() && has_only(node, &["type"]) => {
+            Grammar::Regex(r"-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][-+]?[0-9]+)?".to_string())
         }
         "boolean" if has_only(node, &["type"]) => words(&["True", "False"]),
         "null" if has_only(node, &["type"]) => Grammar::ConstString("None".to_string()),
@@ -1039,28 +1016,37 @@ fn any_arguments() -> Grammar {
 }
 
 /// A double-quoted string that is a JSON string is read by the strict JSON read first, so JSON's
-/// escapes apply there. For marker-excluding callers, xgrammar's strict mode closes unannotated
-/// objects and arrays, so [`normalize_seed_json`] marks them open before emitting the leaf.
-fn open_json(schema: Value, excludes: &[String]) -> Grammar {
-    let scalar = matches!(
-        schema.get("type").and_then(Value::as_str),
-        Some("integer" | "number" | "boolean" | "null")
-    );
+/// escapes apply there.
+fn open_json(schema: Value) -> Grammar {
     Grammar::JsonSchema {
         schema: Arc::new(schema),
         style: None,
-        excludes: if scalar {
-            Vec::new()
-        } else {
-            excludes.to_vec()
-        },
+        excludes: Vec::new(),
         whitespace: Whitespace::Free,
     }
 }
 
-fn open_python_scalar(excludes: &[String]) -> Grammar {
+fn open_python_string(excludes: &[String]) -> Grammar {
+    let quoted = |quote: &str| {
+        let mut stopped = vec![
+            quote.to_string(),
+            "\\".to_string(),
+            "\n".to_string(),
+            "\r".to_string(),
+        ];
+        stopped.extend(excludes.iter().cloned());
+        Grammar::Tag(Tag::new(
+            quote,
+            Grammar::AnyText { excludes: stopped },
+            quote,
+        ))
+    };
+    Grammar::Or(vec![quoted("\""), quoted("'")])
+}
+
+fn open_python_scalar(string: Grammar) -> Grammar {
     Grammar::Or(vec![
-        excluded_python_string(excludes),
+        string,
         Grammar::Regex(
             r"-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][-+]?[0-9]+)?|True|False|None|true|false|null"
                 .to_string(),
@@ -1068,10 +1054,10 @@ fn open_python_scalar(excludes: &[String]) -> Grammar {
     ])
 }
 
-fn open_python_pairs(val: Grammar, excludes: &[String]) -> Grammar {
+fn open_python_pairs(key: Grammar, val: Grammar) -> Grammar {
     let pair = Grammar::Sequence(vec![
         Grammar::Regex(r"\s*".to_string()),
-        excluded_python_string(excludes),
+        key,
         Grammar::Regex(r"\s*:\s*".to_string()),
         val,
     ]);
@@ -1096,356 +1082,21 @@ fn open_python_container(
     excludes: &[String],
     walk: &mut PythonWalk<'_>,
 ) -> Option<Grammar> {
-    let scalar = open_python_scalar(excludes);
-    let hybrid = Grammar::Or(vec![
-        scalar.clone(),
-        open_json(
-            json!({"type": "object", "additionalProperties": true}),
-            excludes,
-        ),
-        open_json(json!({"type": "array", "items": true}), excludes),
+    let key = open_python_string(excludes);
+    let inner_scalar = open_python_scalar(key.clone());
+    let outer_scalar = open_python_scalar(excluded_python_string(excludes));
+    let nested = Grammar::Or(vec![
+        outer_scalar.clone(),
+        open_python_pairs(key.clone(), inner_scalar.clone()),
+        open_python_list(inner_scalar),
     ]);
-    for val in [hybrid, scalar] {
-        let g = if kind == "object" {
-            open_python_pairs(val, excludes)
-        } else {
-            open_python_list(val)
-        };
-        if walk.charge(g.nodes(), json_len(&g)).is_some() {
-            return Some(g);
-        }
-    }
-    None
-}
-
-fn merge_ref_siblings(schema: &Value, definitions: &Definitions<'_>) -> Option<Value> {
-    let map = schema.as_object()?;
-    if !map.contains_key("$ref") || has_only(schema, &["$ref", "$defs", "definitions"]) {
-        return Some(schema.clone());
-    }
-    let mut chain: Vec<&serde_json::Map<String, Value>> = vec![map];
-    let mut seen: Vec<&str> = Vec::new();
-    let mut cur = schema;
-    while let Some(pointer) = cur.get("$ref").and_then(Value::as_str) {
-        if seen.len() >= HOPS || seen.contains(&pointer) {
-            return None;
-        }
-        let target = definitions.target_of(cur)?;
-        let target_map = target.as_object()?;
-        seen.push(pointer);
-        chain.push(target_map);
-        cur = target;
-    }
-    let mut merged = chain.pop()?.clone();
-    merged.remove("$ref");
-    while let Some(outer) = chain.pop() {
-        for (k, v) in outer {
-            if k == "$ref" || k == "$defs" || k == "definitions" || METADATA.contains(&k.as_str()) {
-                continue;
-            }
-            match merged.get_mut(k) {
-                None => {
-                    merged.insert(k.clone(), v.clone());
-                }
-                Some(existing) if existing == v => {}
-                Some(Value::Array(base)) if k == "required" => {
-                    let extra = v.as_array()?;
-                    for item in extra {
-                        if !base.contains(item) {
-                            base.push(item.clone());
-                        }
-                    }
-                }
-                Some(existing)
-                    if matches!(
-                        k.as_str(),
-                        "minItems" | "minProperties" | "minLength" | "minimum" | "exclusiveMinimum"
-                    ) =>
-                {
-                    if v.as_f64()? > existing.as_f64()? {
-                        *existing = v.clone();
-                    }
-                }
-                Some(existing)
-                    if matches!(
-                        k.as_str(),
-                        "maxItems" | "maxProperties" | "maxLength" | "maximum" | "exclusiveMaximum"
-                    ) =>
-                {
-                    if v.as_f64()? < existing.as_f64()? {
-                        *existing = v.clone();
-                    }
-                }
-                Some(existing)
-                    if matches!(
-                        k.as_str(),
-                        "additionalProperties"
-                            | "items"
-                            | "unevaluatedProperties"
-                            | "unevaluatedItems"
-                    ) =>
-                {
-                    if *v == Value::Bool(false) || *existing == Value::Bool(true) {
-                        *existing = v.clone();
-                    } else if *existing != Value::Bool(false) && *v != Value::Bool(true) {
-                        return None;
-                    }
-                }
-                Some(Value::Object(base)) if k == "properties" => {
-                    let extra = v.as_object()?;
-                    for (pk, pv) in extra {
-                        match base.get(pk) {
-                            None => {
-                                base.insert(pk.clone(), pv.clone());
-                            }
-                            Some(old) if old == pv => {}
-                            Some(_) => return None,
-                        }
-                    }
-                }
-                _ => return None,
-            }
-        }
-    }
-    Some(Value::Object(merged))
-}
-
-fn normalize_seed_json(
-    node: &mut Value,
-    definitions: &Definitions<'_>,
-    inlined: &mut Vec<String>,
-) -> bool {
-    let mut pushed = false;
-    if let Some(pointer) = node
-        .as_object()
-        .and_then(|m| m.get("$ref"))
-        .and_then(Value::as_str)
-        .filter(|_| !has_only(node, &["$ref", "$defs", "definitions"]))
-    {
-        if inlined.len() >= HOPS || inlined.iter().any(|seen| seen == pointer) {
-            return false;
-        }
-        let pointer = pointer.to_string();
-        let Some(mut merged) = merge_ref_siblings(node, definitions) else {
-            return false;
-        };
-        if let (Some(old), Some(new)) = (node.as_object(), merged.as_object_mut()) {
-            for key in LOCAL_DEFS_KEYS {
-                if let Some(defs) = old.get(key) {
-                    new.entry(key.to_string()).or_insert_with(|| defs.clone());
-                }
-            }
-        }
-        *node = merged;
-        inlined.push(pointer);
-        pushed = true;
-    }
-    let ok = (|| {
-        let Some(map) = node.as_object_mut() else {
-            return true;
-        };
-        match map.get("type").and_then(Value::as_str) {
-            Some("array")
-                if !map.contains_key("items") && !map.contains_key("unevaluatedItems") =>
-            {
-                let prefix_len = map
-                    .get("prefixItems")
-                    .and_then(Value::as_array)
-                    .map(|a| a.len() as u64);
-                let min = map.get("minItems").and_then(Value::as_u64).unwrap_or(0);
-                if prefix_len.is_none_or(|len| min > len) {
-                    map.insert("items".to_string(), Value::Bool(true));
-                }
-            }
-            Some("object")
-                if !map.contains_key("additionalProperties")
-                    && !map.contains_key("patternProperties")
-                    && !map.contains_key("unevaluatedProperties") =>
-            {
-                let declared = map
-                    .get("properties")
-                    .and_then(Value::as_object)
-                    .map_or(0, |p| p.len() as u64);
-                let min = map
-                    .get("minProperties")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0);
-                if declared == 0 || min > declared {
-                    map.insert("additionalProperties".to_string(), Value::Bool(true));
-                }
-            }
-            _ => {}
-        }
-        for sub in [
-            "items",
-            "additionalProperties",
-            "unevaluatedItems",
-            "unevaluatedProperties",
-            "contains",
-            "not",
-            "if",
-            "then",
-            "else",
-        ] {
-            if let Some(v) = map.get_mut(sub) {
-                if !normalize_seed_json(v, definitions, inlined) {
-                    return false;
-                }
-            }
-        }
-        for arr in ["prefixItems", "anyOf", "oneOf", "allOf"] {
-            if let Some(list) = map.get_mut(arr).and_then(Value::as_array_mut) {
-                for v in list {
-                    if !normalize_seed_json(v, definitions, inlined) {
-                        return false;
-                    }
-                }
-            }
-        }
-        for obj_key in [
-            "properties",
-            "patternProperties",
-            "$defs",
-            "definitions",
-            "dependentSchemas",
-        ] {
-            if let Some(obj) = map.get_mut(obj_key).and_then(Value::as_object_mut) {
-                for v in obj.values_mut() {
-                    if !normalize_seed_json(v, definitions, inlined) {
-                        return false;
-                    }
-                }
-            }
-        }
-        true
-    })();
-    if pushed {
-        inlined.pop();
-    }
-    ok
-}
-
-fn value_holds_unsafe(v: &Value, excludes: &[String]) -> bool {
-    match v {
-        Value::String(s) => has_control(s) || holds_excluded(s, excludes),
-        Value::Array(items) => items.iter().any(|x| value_holds_unsafe(x, excludes)),
-        Value::Object(map) => map.iter().any(|(k, val)| {
-            has_control(k) || holds_excluded(k, excludes) || value_holds_unsafe(val, excludes)
-        }),
-        _ => false,
-    }
-}
-
-fn has_unsafe_json_literal(node: &Value, excludes: &[String]) -> bool {
-    let bad = |s: &str| has_control(s) || holds_excluded(s, excludes);
-    let Some(map) = node.as_object() else {
-        return false;
+    let g = if kind == "object" {
+        open_python_pairs(key, nested)
+    } else {
+        open_python_list(nested)
     };
-    if map
-        .get("const")
-        .is_some_and(|v| value_holds_unsafe(v, excludes))
-    {
-        return true;
-    }
-    if map
-        .get("enum")
-        .and_then(Value::as_array)
-        .is_some_and(|a| a.iter().any(|v| value_holds_unsafe(v, excludes)))
-    {
-        return true;
-    }
-    if map.get("pattern").and_then(Value::as_str).is_some_and(bad) {
-        return true;
-    }
-    for key_map in ["properties", "patternProperties"] {
-        if let Some(obj) = map.get(key_map).and_then(Value::as_object) {
-            if obj.keys().any(|k| bad(k))
-                || obj.values().any(|v| has_unsafe_json_literal(v, excludes))
-            {
-                return true;
-            }
-        }
-    }
-    for sub in [
-        "items",
-        "additionalProperties",
-        "unevaluatedItems",
-        "unevaluatedProperties",
-        "contains",
-        "not",
-        "if",
-        "then",
-        "else",
-    ] {
-        if let Some(v) = map.get(sub) {
-            if has_unsafe_json_literal(v, excludes) {
-                return true;
-            }
-        }
-    }
-    for arr in ["prefixItems", "anyOf", "oneOf", "allOf"] {
-        if let Some(list) = map.get(arr).and_then(Value::as_array) {
-            if list.iter().any(|v| has_unsafe_json_literal(v, excludes)) {
-                return true;
-            }
-        }
-    }
-    for defs_key in ["$defs", "definitions", "dependentSchemas"] {
-        if let Some(obj) = map.get(defs_key).and_then(Value::as_object) {
-            if obj.values().any(|v| has_unsafe_json_literal(v, excludes)) {
-                return true;
-            }
-        }
-    }
-    false
-}
-
-fn serialized_json_depth<T: serde::Serialize + ?Sized>(value: &T) -> usize {
-    struct Counter {
-        in_str: bool,
-        escaped: bool,
-        depth: usize,
-        max_depth: usize,
-    }
-    impl std::io::Write for Counter {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            for &b in bytes {
-                if self.in_str {
-                    if self.escaped {
-                        self.escaped = false;
-                    } else if b == b'\\' {
-                        self.escaped = true;
-                    } else if b == b'"' {
-                        self.in_str = false;
-                    }
-                } else {
-                    match b {
-                        b'"' => self.in_str = true,
-                        b'{' | b'[' => {
-                            self.depth += 1;
-                            self.max_depth = self.max_depth.max(self.depth);
-                        }
-                        b'}' | b']' => self.depth = self.depth.saturating_sub(1),
-                        _ => {}
-                    }
-                }
-            }
-            Ok(bytes.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-    let mut counter = Counter {
-        in_str: false,
-        escaped: false,
-        depth: 0,
-        max_depth: 0,
-    };
-    match serde_json::to_writer(&mut counter, value) {
-        Ok(()) => counter.max_depth,
-        Err(_) => usize::MAX,
-    }
+    walk.charge(g.nodes(), json_len(&g))?;
+    Some(g)
 }
 
 fn escape(value: &str, quote: char) -> String {
