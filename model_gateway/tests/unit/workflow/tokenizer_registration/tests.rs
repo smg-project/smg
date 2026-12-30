@@ -1336,9 +1336,11 @@ async fn a_template_that_cannot_be_loaded_falls_through_to_the_workers() {
     let dir = test_support::tokenizer_dir();
     std::fs::write(dir.path().join("chat_template.jinja"), [0xff_u8, 0xfe]).unwrap();
     let app_context = app_context(WorkerRegistry::new());
+    let mut unreadable = request("unreadable", dir.path());
+    unreadable.for_worker = true;
     let mut context = WorkflowContext::new(
         WorkflowInstanceId::new(),
-        create_tokenizer_workflow_data(request("unreadable", dir.path()), Arc::clone(&app_context)),
+        create_tokenizer_workflow_data(unreadable, Arc::clone(&app_context)),
     );
 
     let error = LoadTokenizerStep
@@ -1348,6 +1350,48 @@ async fn a_template_that_cannot_be_loaded_falls_through_to_the_workers() {
         .to_string();
 
     assert!(error.contains("and remotely from worker"), "{error}");
+}
+
+/// A source that does not load fails a startup or operator load with the source's own error: no
+/// worker is asked for its bundle, though one serves the name. A worker's own load takes it.
+#[tokio::test]
+async fn only_a_workers_load_falls_back_to_a_workers_bundle() {
+    let missing = std::path::Path::new("/no/such/tokenizer");
+    let dir = test_support::tokenizer_dir();
+    let tokenizer = std::fs::read_to_string(dir.path().join("tokenizer.json")).unwrap();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let bundle = Some(Arc::new(bundle_of([("tokenizer.json", tokenizer)])));
+    let (addr, server) = spawn_tokenizer_engine(Arc::clone(&calls), bundle, None).await;
+    let workers = WorkerRegistry::new();
+    let worker = BasicWorkerBuilder::new(format!("grpc://{addr}"))
+        .worker_type(WorkerType::Regular)
+        .connection_mode(ConnectionMode::Grpc)
+        .runtime_type(RuntimeType::TokenSpeed)
+        .model(ModelCard::new("m"))
+        .health_config(no_health_check())
+        .status(WorkerStatus::Ready)
+        .build();
+    workers.register(Arc::new(worker)).unwrap();
+    let app_context = app_context(workers);
+
+    let mut operators = WorkflowContext::new(
+        WorkflowInstanceId::new(),
+        create_tokenizer_workflow_data(request("m", missing), Arc::clone(&app_context)),
+    );
+    let ended = LoadTokenizerStep.execute(&mut operators).await;
+    let error = ended.expect_err("the source is not there").to_string();
+    assert!(
+        error.ends_with("File not found: /no/such/tokenizer"),
+        "{error}"
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    assert!(!app_context.tokenizer_registry.contains("m"));
+
+    let mut workers_own = request("m", missing);
+    workers_own.for_worker = true;
+    registered(&app_context, workers_own).await;
+    server.abort();
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
 }
 
 /// A model with no chat template answers the error it answered before the
@@ -1931,7 +1975,8 @@ async fn run_retry_rotation_scenario(
         );
     engine.register_workflow(workflow).unwrap();
 
-    let req = request("m", std::path::Path::new("/no/such/tokenizer"));
+    let mut req = request("m", std::path::Path::new("/no/such/tokenizer"));
+    req.for_worker = true;
     let instance_id = engine
         .start_workflow(
             wfaas::WorkflowId::new("tokenizer_retry_test"),
@@ -3995,7 +4040,8 @@ async fn a_tekken_snapshot_with_malformed_image_block_fails_registration_into_wo
     .unwrap();
 
     let app_context = app_context(WorkerRegistry::new());
-    let req = request("bad-tekken-image", dir.path());
+    let mut req = request("bad-tekken-image", dir.path());
+    req.for_worker = true;
     let id = req.id.clone();
     let mut context = WorkflowContext::new(
         WorkflowInstanceId::new(),

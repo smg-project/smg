@@ -70,8 +70,9 @@ pub struct TokenizerConfigRequest {
     /// the step succeeds on a duplicate and uses the existing ID.
     #[serde(default)]
     pub fail_on_duplicate: bool,
-    /// Worker registration sets this so a new entry is released with the model's last worker.
-    /// Startup and operator requests leave it false.
+    /// Worker registration sets this: a new entry is released with the model's last worker, and a
+    /// source that does not load falls back to a gRPC worker's bundle. Startup and operator
+    /// requests leave it false.
     #[serde(skip)]
     pub for_worker: bool,
 }
@@ -1081,7 +1082,7 @@ impl StepExecutor<TokenizerWorkflowData> for LoadTokenizerStep {
         let chat_template = config.chat_template_path.clone();
         let cache_config = config.cache_config.clone();
         let for_worker = config.for_worker;
-        let attempt = context.attempt();
+        let attempt = for_worker.then(|| context.attempt());
 
         let _unpublished_guard = UnpublishedGuard(&app_context, &id);
         let template = chat_template.as_deref();
@@ -1151,7 +1152,8 @@ impl StepExecutor<TokenizerWorkflowData> for LoadTokenizerStep {
     }
 }
 
-/// Try a local path or Hugging Face first, then a gRPC worker bundle on failure.
+/// Try a local path or Hugging Face first. On failure only a worker's load, which gives its
+/// `worker_attempt`, tries a gRPC worker bundle: a startup or operator source loads or fails.
 /// With remote code enabled, a `ChatTemplateLoadError` skips the fallback even for
 /// an untrusted registration source.
 async fn load_tokenizer(
@@ -1161,7 +1163,7 @@ async fn load_tokenizer(
     source: &str,
     chat_template: Option<&str>,
     cache_cfg: Option<TokenizerCacheConfig>,
-    attempt: u32,
+    worker_attempt: Option<u32>,
 ) -> Result<Arc<dyn Tokenizer>, String> {
     let config = &app_context.router_config;
     // Only the source selected at startup may execute checkpoint code.
@@ -1208,10 +1210,10 @@ async fn load_tokenizer(
             return Err(error.to_string())
         }
         Err(local_err) => {
-            debug!(
-                    "Local tokenizer load failed for source '{}', attempting to fetch from worker. Error: {:?}",
-                    source, local_err
-                );
+            debug!("Local tokenizer load failed for source '{source}': {local_err:?}");
+            let Some(attempt) = worker_attempt else {
+                return Err(local_err.to_string());
+            };
 
             fetch_tokenizer_from_worker(
                 app_context,
