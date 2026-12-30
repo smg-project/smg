@@ -528,8 +528,8 @@ thread_local! {
     pub(super) static WORD_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// Properties of a tool's `parameters` schema whose reachable subschemas name a `const` or `enum`
-/// string containing the opening word, built once per tool in O(|parameters JSON|).
+/// Properties whose reachable subschemas positively name a `const` or `enum` string holding the
+/// opening word (literals only under odd `not` keep the exclusion), built in O(|parameters JSON|).
 #[derive(Default)]
 pub(super) struct WordHolders<'a> {
     marked: HashSet<(*const Value, bool)>,
@@ -588,11 +588,17 @@ impl<'a> WordHolders<'a> {
             "dependentSchemas",
             "dependencies",
         ];
-        let mut rev_edges: HashMap<*const Value, Vec<(*const Value, bool)>> = HashMap::new();
+        #[derive(Clone, Copy)]
+        enum Bearing {
+            Same,
+            Flipped,
+            Both,
+        }
+        let mut rev_edges: HashMap<*const Value, Vec<(*const Value, Bearing)>> = HashMap::new();
         while let Some((parent, map)) = pending.pop() {
             #[cfg(test)]
             WORD_VISITS.with(|visits| visits.set(visits.get() + 1));
-            let mut link = |child: &'a Value, flips: bool| {
+            let mut link = |child: &'a Value, bearing: Bearing| {
                 let Value::Object(child_map) = child else {
                     return;
                 };
@@ -600,7 +606,7 @@ impl<'a> WordHolders<'a> {
                 rev_edges
                     .entry(child_ptr)
                     .or_default()
-                    .push((parent, flips));
+                    .push((parent, bearing));
                 if seen.insert(child_ptr) {
                     pending.push((child_ptr, child_map));
                 }
@@ -614,20 +620,34 @@ impl<'a> WordHolders<'a> {
                         .filter(|p| p.starts_with('/'))
                         .and_then(|p| parameters.pointer(p))
                     {
-                        link(target, false);
+                        link(target, Bearing::Same);
                     }
                 } else if ONE_SCHEMA.contains(&key) {
                     match value {
-                        Value::Array(items) => items.iter().for_each(|item| link(item, false)),
-                        one => link(one, key == "not"),
+                        Value::Array(items) => {
+                            items.iter().for_each(|item| link(item, Bearing::Same));
+                        }
+                        one => {
+                            let bearing = match key {
+                                "not" => Bearing::Flipped,
+                                "if" => Bearing::Both,
+                                _ => Bearing::Same,
+                            };
+                            link(one, bearing);
+                        }
                     }
                 } else if LISTED_SCHEMAS.contains(&key) {
+                    let bearing = if key == "oneOf" {
+                        Bearing::Both
+                    } else {
+                        Bearing::Same
+                    };
                     if let Value::Array(items) = value {
-                        items.iter().for_each(|item| link(item, false));
+                        items.iter().for_each(|item| link(item, bearing));
                     }
                 } else if NAMED_SUBSCHEMAS.contains(&key) {
                     if let Value::Object(named) = value {
-                        named.values().for_each(|child| link(child, false));
+                        named.values().for_each(|child| link(child, Bearing::Same));
                     }
                 }
             }
@@ -640,10 +660,17 @@ impl<'a> WordHolders<'a> {
             #[cfg(test)]
             WORD_VISITS.with(|visits| visits.set(visits.get() + 1));
             if let Some(parents) = rev_edges.get(&cur) {
-                for &(parent, flips) in parents {
-                    let next = (parent, negated ^ flips);
-                    if marked.insert(next) {
-                        queue.push(next);
+                for &(parent, bearing) in parents {
+                    let (first, second) = match bearing {
+                        Bearing::Same => (negated, None),
+                        Bearing::Flipped => (!negated, None),
+                        Bearing::Both => (false, Some(true)),
+                    };
+                    for polarity in std::iter::once(first).chain(second) {
+                        let next = (parent, polarity);
+                        if marked.insert(next) {
+                            queue.push(next);
+                        }
                     }
                 }
             }
@@ -1001,6 +1028,41 @@ mod tests {
             !not_holders.contains(&cloned),
             "contains matches by address, not value"
         );
+
+        let bearing_root = value!({
+            "properties": {
+                "if_not_then_false": {"type": "string", "if": {"not": {"const": "i<parameter_count"}}, "then": false},
+                "if_pos": {"type": "string", "if": {"const": "i<parameter_count"}, "then": {"minLength": 1}},
+                "not_if": {"not": {"if": {"const": "i<parameter_count"}, "then": {"minLength": 1}}},
+                "one_of_true_not": {"type": "string", "oneOf": [true, {"not": {"const": "i<parameter_count"}}]},
+                "one_of_not_str": {"type": "string", "oneOf": [{"not": {"const": "i<parameter_count"}}, {"type": "string"}]},
+                "not_one_of": {"type": "string", "not": {"oneOf": [{"const": "i<parameter_count"}, {"type": "string"}]}},
+                "any_of_not": {"anyOf": [{"not": {"const": "i<parameter_count"}}]},
+                "then_not": {"type": "string", "if": {"minLength": 1}, "then": {"not": {"const": "i<parameter_count"}}},
+                "props_not": {"properties": {"x": {"not": {"const": "i<parameter_count"}}}},
+                "items_arr_not": {"items": [{"not": {"const": "i<parameter_count"}}]},
+            }
+        });
+        let bearing_holders = WordHolders::of(&bearing_root, "<parameter");
+        for name in [
+            "if_not_then_false",
+            "if_pos",
+            "not_if",
+            "one_of_true_not",
+            "one_of_not_str",
+            "not_one_of",
+        ] {
+            assert!(
+                bearing_holders.contains(&bearing_root["properties"][name]),
+                "{name} must report true across if/oneOf bearing"
+            );
+        }
+        for name in ["any_of_not", "then_not", "props_not", "items_arr_not"] {
+            assert!(
+                !bearing_holders.contains(&bearing_root["properties"][name]),
+                "{name} must keep polarity without flipping or widening"
+            );
+        }
 
         WORD_VISITS.with(|v| v.set(0));
         let empty = value!({"type": "object", "properties": {}});

@@ -1124,6 +1124,91 @@ mod tests {
     }
 
     #[test]
+    fn if_oneof_and_not_polarity_match_on_minimax_and_dsml() {
+        let make_schema = |word: &str| {
+            value!({
+                "type": "object",
+                "properties": {
+                    "if_not": {"type": "string", "if": {"not": {"const": word}}, "then": false},
+                    "one_of_true": {"type": "string", "oneOf": [true, {"not": {"const": word}}]},
+                    "one_of_str": {"type": "string", "oneOf": [{"not": {"const": word}}, {"type": "string"}]},
+                    "not_one_of": {"type": "string", "not": {"oneOf": [{"const": word}, {"type": "string"}]}},
+                    "single_not": {"type": "string", "not": {"const": word}},
+                },
+                "required": ["if_not", "one_of_true", "one_of_str", "not_one_of", "single_not"],
+                "additionalProperties": false,
+            })
+        };
+
+        let mm_payload = formats::minimax_m2()
+            .grammar(
+                &[strict_tool("pol", make_schema("i<parameter_count"))],
+                true,
+                false,
+            )
+            .expect("minimax grammar")
+            .payload();
+        let mm_elems = mm_payload["format"]["elements"][1]["tags"][0]["content"]["elements"]
+            .as_array()
+            .expect("five minimax params");
+        let mm_ex = |i: usize| -> Vec<&str> {
+            mm_elems[i]["elements"][3]["excludes"]
+                .as_array()
+                .expect("any_text excludes")
+                .iter()
+                .filter_map(Value::as_str)
+                .collect()
+        };
+        for (idx, name) in [
+            (0, "if_not"),
+            (1, "one_of_true"),
+            (2, "one_of_str"),
+            (3, "not_one_of"),
+        ] {
+            let ex = mm_ex(idx);
+            assert!(!ex.contains(&"<parameter"), "minimax {name} omits word");
+            assert!(ex.contains(&"</parameter>"), "minimax {name} keeps close");
+        }
+        assert!(
+            mm_ex(4).contains(&"<parameter"),
+            "minimax single_not keeps word excluded"
+        );
+
+        let dsml_tags = invokes(
+            &formats::deepseek_v4_1(),
+            &[strict_tool("pol", make_schema("<｜DSML｜note>"))],
+        );
+        let dsml_elems = dsml_tags[0]["content"]["elements"]
+            .as_array()
+            .expect("five dsml params");
+        let dsml_ex = |i: usize| -> Vec<&str> {
+            dsml_elems[i]["content"]["elements"][1]["excludes"]
+                .as_array()
+                .expect("any_text excludes")
+                .iter()
+                .filter_map(Value::as_str)
+                .collect()
+        };
+        for (idx, name) in [
+            (0, "if_not"),
+            (1, "one_of_true"),
+            (2, "one_of_str"),
+            (3, "not_one_of"),
+        ] {
+            let ex = dsml_ex(idx);
+            assert!(!ex.contains(&"<｜DSML｜"), "dsml {name} omits sentinel");
+            assert!(
+                ex.iter().any(|w| w.contains("parameter>")),
+                "dsml {name} keeps close"
+            );
+        }
+        assert!(
+            dsml_ex(4).contains(&"<｜DSML｜"),
+            "dsml single_not keeps sentinel excluded"
+        );
+    }
+
+    #[test]
     fn minicpm5_cdata_and_bare_less_than_const_stay_writable() {
         let check = strict_tool(
             "check",
