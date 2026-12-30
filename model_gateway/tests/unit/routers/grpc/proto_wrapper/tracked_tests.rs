@@ -391,7 +391,7 @@ async fn a_cooled_stream_polls_ready_frames_without_extra_allocations() {
     use smg_worker::identity::basic::{ConnectionMode, WorkerType};
 
     use crate::routers::grpc::{
-        proto_wrapper::PrefillCachedTokens,
+        proto_wrapper::{PrefillCachedTokens, ProtoGenerateComplete},
         regular::streaming::tests::eof::{chunk, scripted_stream},
         testing::bytes_allocated_during,
     };
@@ -416,15 +416,29 @@ async fn a_cooled_stream_polls_ready_frames_without_extra_allocations() {
                 raw
             };
             let mut stream = if pair {
-                raw.tracked_decode_side(worker, None)
-                    .decode_side(PrefillCachedTokens::default())
+                let mut prefill = PrefillCachedTokens::default();
+                prefill.note(&ProtoGenerateComplete::Vllm(Box::new(
+                    vllm::GenerateComplete {
+                        cached_tokens: 7,
+                        ..Default::default()
+                    },
+                )));
+                let stream = raw.tracked_decode_side(worker, None).decode_side(prefill);
+                assert!(
+                    matches!(stream, ProtoStream::DecodeSide(_)),
+                    "pair case must wrap in DecodeSide"
+                );
+                stream
             } else {
                 raw.tracked(worker, 0, true)
             };
             let mut seen = 0usize;
             let bytes = bytes_allocated_during(|| {
                 while let Some(item) = stream.next().now_or_never().expect("ready frame") {
-                    assert!(item.is_ok());
+                    let resp = item.expect("ready ok");
+                    if pair {
+                        assert_eq!(resp.cached_tokens(), 7);
+                    }
                     seen += 1;
                 }
             });
