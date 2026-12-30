@@ -312,11 +312,18 @@ impl NodeTenants {
     }
 
     /// [`Self::restamp`] whose first draw is an `epoch` drawn before. Inlines the uncontended case.
+    /// False only if `key` is not here at first. Else, by when the lock goes, its stamp is `epoch`
+    /// or a newer one: a removal that takes it after that wins.
     #[inline(always)]
-    pub(super) fn restamp_drawn(&self, key: &TenantKey, epoch: u64, next: impl Fn() -> u64) {
+    pub(super) fn restamp_drawn(
+        &self,
+        key: &TenantKey,
+        epoch: u64,
+        next: impl Fn() -> u64,
+    ) -> bool {
         let entries = self.entries.read();
         let Some(stamp) = entries.get(key) else {
-            return;
+            return false;
         };
         let seen = stamp.load(Ordering::Relaxed);
         #[cfg(test)]
@@ -326,15 +333,31 @@ impl NodeTenants {
                 .compare_exchange(seen, epoch, Ordering::Relaxed, Ordering::Relaxed)
                 .is_ok()
         {
+            return true;
+        }
+        self.restamp_contended(entries, key, seen, epoch, next);
+        true
+    }
+
+    /// A stamp that moved after it was `seen` may still be an old one: the lock goes only where a
+    /// newer one stands.
+    #[cold]
+    #[inline(never)]
+    fn restamp_contended(
+        &self,
+        entries: RwLockReadGuard<'_, TenantEntries>,
+        key: &TenantKey,
+        seen: u64,
+        epoch: u64,
+        next: impl Fn() -> u64,
+    ) {
+        let raised = |stamp: &AtomicU64| stamp.fetch_max(epoch, Ordering::Relaxed) <= epoch;
+        if seen <= epoch && entries.get(key).is_some_and(raised) {
             return;
         }
         drop(entries);
-        self.restamp_contended(key, epoch, next);
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn restamp_contended(&self, key: &TenantKey, epoch: u64, next: impl Fn() -> u64) {
+        #[cfg(test)]
+        tests::touch_order_tests::before_second_look();
         let mut drawn = Some(epoch);
         self.restamp(key, || drawn.take().unwrap_or_else(&next));
     }
@@ -938,4 +961,4 @@ pub const MATCHED_TENANTS_CAP: usize = 8;
 
 #[cfg(test)]
 #[path = "../tests/unit/common/tests.rs"]
-mod tests;
+pub(super) mod tests;

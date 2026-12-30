@@ -1,5 +1,8 @@
 use super::*;
-use crate::routers::grpc::testing::grpc_ctx;
+use crate::{
+    policies::PolicyRegistry,
+    routers::grpc::testing::{grpc_config, grpc_ctx, grpc_ctx_placed_by, mcp_orchestrator},
+};
 
 #[tokio::test]
 async fn grpc_router_type_reflects_disaggregation_mode() {
@@ -42,7 +45,7 @@ async fn grpc_router_type_reflects_disaggregation_mode() {
 }
 
 #[tokio::test]
-async fn igw_routers_preserve_disaggregated_role_policies() {
+async fn classic_igw_routers_preserve_disaggregated_role_policies() {
     for mode in [
         RoutingMode::PrefillDecode {
             prefill_urls: vec![],
@@ -64,7 +67,9 @@ async fn igw_routers_preserve_disaggregated_role_policies() {
         let expected_encode_policy = mode
             .get_encode_policy(&PolicyConfig::ConsistentHashing)
             .name();
-        let ctx = grpc_ctx(mode).await;
+        let config = grpc_config(mode).build_unchecked();
+        let policies = PolicyRegistry::new(config.policy.clone());
+        let ctx = grpc_ctx_placed_by(|_| policies, &config, mcp_orchestrator().await);
         RouterFactory::create_igw_routers(&ctx.router_config.policy, &ctx).await;
 
         let policies = &ctx.policy_registry;

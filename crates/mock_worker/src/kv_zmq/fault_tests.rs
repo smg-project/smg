@@ -19,7 +19,10 @@ use zeromq::{
 };
 
 use super::*;
-use crate::engine::{Engine, EngineParams, FaultStatus, GenEvent, NewRequest, TimingModel};
+use crate::engine::{
+    locked, take_replay_action, Engine, EngineParams, FaultStatus, GenEvent, NewRequest,
+    TimingModel,
+};
 
 fn sample_batch() -> common::KvEventBatch {
     common::KvEventBatch {

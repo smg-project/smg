@@ -615,7 +615,7 @@ impl<'a> PairLists<'a> {
         let live = Live::of_front(spec.engine(), clock, now, loads, prefill_key)
             .judged_by(Role::Prefill, verdicts.as_ref().map(|v| v.as_dyn()))
             .unread(unread);
-        request.facts.now_micros = live.now_micros();
+        live.date(&mut request.facts);
         request.facts.budget_micros = super::budget::shown(request.facts.budget_micros);
         let (facts, cx) = (&request.facts, &request.constraints);
         let tried = if facts.tried.is_empty() {

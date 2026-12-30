@@ -975,7 +975,7 @@ impl PDRouter {
                     missed: None,
                     paid_admission,
                     paid_admission_kept: None,
-                    one_decode_room: false,
+                    one_decode_room: placement::OneDecodeRoom::Never,
                 },
                 sticky_key,
                 move || {

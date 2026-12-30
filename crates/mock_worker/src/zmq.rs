@@ -39,7 +39,7 @@ use tokio::{
 
 use crate::{
     bootstrap::{accept_and_close, bind},
-    config::{Config, Role},
+    config::{Config, Role, ZmqWire},
     drain::InFlight,
     engine::{Engine, GenEvent, Injected, LoadSnapshot, NewRequest, SchedEvent, SchedKind},
     kv_zmq,
@@ -52,16 +52,16 @@ use crate::{
 // frontend can consume it before input EOF fails the frontend's requests.
 // This is best-effort transport linger, not a delivery acknowledgement; the
 // process-wide drain deadline still bounds shutdown if the frontend is stuck.
-const OUTPUT_LINGER: Duration = Duration::from_secs(1);
+pub(crate) const OUTPUT_LINGER: Duration = Duration::from_secs(1);
 
 /// A gateway binds a worker's handshake at its first health probe, up to one check interval (60 s
 /// by default) after start; three 30 s rounds outlive that.
-const DIAL_ROUNDS: u32 = 3;
+pub(crate) const DIAL_ROUNDS: u32 = 3;
 
 #[derive(Default)]
 pub struct OutputCounts {
-    batch_messages: AtomicU64,
-    outputs: AtomicU64,
+    pub(crate) batch_messages: AtomicU64,
+    pub(crate) outputs: AtomicU64,
     parks: AtomicU64,
     wakes: AtomicU64,
     wave: AtomicU64,
@@ -104,7 +104,7 @@ impl OutputCounts {
 
 static OUTPUT_COUNTS: OnceLock<Mutex<HashMap<String, Arc<OutputCounts>>>> = OnceLock::new();
 
-fn output_counts(name: &str) -> Arc<OutputCounts> {
+pub(crate) fn output_counts(name: &str) -> Arc<OutputCounts> {
     OUTPUT_COUNTS
         .get_or_init(|| Mutex::new(HashMap::new()))
         .lock()
@@ -125,7 +125,7 @@ pub fn rank_output_counts(name: &str) -> Option<Arc<OutputCounts>> {
 
 static LIVE_RANKS: OnceLock<Mutex<HashMap<String, watch::Sender<bool>>>> = OnceLock::new();
 
-fn register_live_rank(name: &str, trigger: watch::Sender<bool>) {
+pub(crate) fn register_live_rank(name: &str, trigger: watch::Sender<bool>) {
     LIVE_RANKS
         .get_or_init(|| Mutex::new(HashMap::new()))
         .lock()
@@ -146,7 +146,7 @@ pub fn send_engine_dead(name: &str) -> bool {
     trigger.send(true).is_ok()
 }
 
-fn retire_live_rank(name: &str, die_rx: watch::Receiver<bool>) -> bool {
+pub(crate) fn retire_live_rank(name: &str, die_rx: watch::Receiver<bool>) -> bool {
     let Some(ranks) = LIVE_RANKS.get() else {
         return *die_rx.borrow();
     };
@@ -159,7 +159,7 @@ fn retire_live_rank(name: &str, die_rx: watch::Receiver<bool>) -> bool {
     fired
 }
 
-async fn wait_dead(rx: &mut watch::Receiver<bool>) {
+pub(crate) async fn wait_dead(rx: &mut watch::Receiver<bool>) {
     if rx.wait_for(|&dead| dead).await.is_err() {
         pending::<()>().await;
     }
@@ -879,7 +879,15 @@ impl Drop for StopOnDrop {
     }
 }
 
-async fn close_kv(kv: Option<kv_zmq::Bound>) {
+struct RetireOnDrop(Engine);
+
+impl Drop for RetireOnDrop {
+    fn drop(&mut self) {
+        self.0.retire_from_oracle();
+    }
+}
+
+pub(crate) async fn close_kv(kv: Option<kv_zmq::Bound>) {
     if let Some((_, bound)) = kv {
         bound.close().await;
     }
@@ -983,6 +991,12 @@ async fn run_rank_until_with_kv(
     group_size: Option<usize>,
     lockstep_member: Option<(Arc<LockstepGroup>, Membership)>,
 ) {
+    if cfg.zmq_wire == ZmqWire::TokenSpeed {
+        drop(lockstep_member);
+        crate::zmq_tokenspeed::run_rank_until(cfg, handshake_address, engine_index, kv, shutdown)
+            .await;
+        return;
+    }
     let Ok(rank_u16) = u16::try_from(engine_index) else {
         tracing::error!("zmq engine {engine_index}: engine_index exceeds u16::MAX");
         close_kv(kv).await;
@@ -1150,6 +1164,7 @@ async fn run_rank_until_with_kv(
     let kv_guard = kv_zmq::KvPublisherGuard::spawn(
         engine.as_ref().zip(kv_bound).map(|(e, kv)| (e.clone(), kv)),
     );
+    let _retire = engine.clone().map(RetireOnDrop);
 
     let (out_tx, mut out_rx) = mpsc::unbounded_channel::<OutMsg>();
     // Frontend admissions and aborts travel on one FIFO control lane to the writer so the writer
@@ -8389,6 +8404,22 @@ mod tests {
         .await;
         assert_eq!(load_err.code(), Code::Unavailable, "{load_err:?}");
         assert_eq!(load_err.message(), "engine is not alive");
+
+        // The gateway takes a status without a source as the engine's own, not its connection's.
+        let port = smg_grpc_client::VllmEngineClient::connect(&format!("grpc://{}", srv.address()))
+            .await
+            .expect("the servicer still takes connections");
+        let refused = match port.subscribe_load_records().await {
+            Ok(mut stream) => stream.message().await.expect_err("a dead engine's stream"),
+            Err(status) => status,
+        };
+        assert_eq!(refused.code(), Code::Unavailable, "{refused:?}");
+        for answered in [&load_err, &refused] {
+            assert!(
+                std::error::Error::source(answered).is_none(),
+                "{answered:?}"
+            );
+        }
 
         let later_gen = srv
             .client

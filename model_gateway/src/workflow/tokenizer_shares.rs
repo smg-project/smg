@@ -72,7 +72,7 @@ impl FilesRead {
         files.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
         let below = files.len();
         if let Some(template) = chat_template {
-            files.push((PathBuf::from(template), fs::metadata(template).ok()?));
+            files.push((PathBuf::from(template), regular_file(template)?));
         }
         let to_hash: u64 = files
             .iter()
@@ -106,6 +106,24 @@ impl FilesRead {
         }
         Some(Self(*hasher.finalize().as_bytes()))
     }
+
+    /// A worker's bundle, by the digest of its files and the chat template file loaded over it.
+    /// The key context keeps it apart from every hash of [`Self::of`].
+    pub(super) fn of_bundle(content: &str, chat_template: Option<&str>) -> Option<Self> {
+        let mut hasher = blake3::Hasher::new_derive_key("smg worker tokenizer bundle");
+        hasher.update(content.as_bytes());
+        if let Some(template) = chat_template {
+            regular_file(template)?;
+            hasher.update(blake3::hash(&fs::read(template).ok()?).as_bytes());
+            hasher.update(template.as_bytes());
+        }
+        Some(Self(*hasher.finalize().as_bytes()))
+    }
+}
+
+/// Anything else, such as a pipe, may give its bytes only once: they are left to the loader.
+fn regular_file(path: &str) -> Option<fs::Metadata> {
+    fs::metadata(path).ok().filter(fs::Metadata::is_file)
 }
 
 /// Hold the mutex through the load so concurrent callers can reuse the same tokenizer.

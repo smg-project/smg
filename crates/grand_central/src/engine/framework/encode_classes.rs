@@ -251,7 +251,7 @@ impl EncoderClasses {
         facts: &[EncoderFacts],
         places: Option<&[u32]>,
         takes: impl Fn(usize, &Candidate, EncoderFacts) -> bool,
-        open: impl Fn(&Candidate) -> bool,
+        open: impl Fn(&Candidate, EncoderFacts) -> bool,
     ) -> bool {
         let width = encoders.len() + 1;
         self.open.reset(width);
@@ -266,7 +266,7 @@ impl EncoderClasses {
                 if !self.member.insert(of.class) {
                     self.far_member.push(of.class);
                 }
-                if open(row) {
+                if open(row, *of) {
                     self.opened.push(at);
                     if !self.open.insert(of.class) {
                         self.far_open.push(of.class);
@@ -291,7 +291,7 @@ impl EncoderClasses {
         facts: &[EncoderFacts],
         places: Option<&[u32]>,
         takes: impl Fn(usize, &Candidate, EncoderFacts) -> bool,
-        open: impl Fn(&Candidate) -> bool,
+        open: impl Fn(&Candidate, EncoderFacts) -> bool,
     ) -> bool {
         self.read(encoders, facts, places, takes, open);
         self.any_open()

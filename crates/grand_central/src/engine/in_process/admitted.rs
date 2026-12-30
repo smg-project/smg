@@ -296,7 +296,7 @@ impl<'d> Loaded<'_, 'd> {
             }
         }
         if uncached {
-            return self.staff_pools_first((place, now), (pools, encoders), loads);
+            return self.staff_pools_first((place, now), (pools, encoders), (None, loads));
         }
         found
     }
@@ -307,7 +307,10 @@ impl<'d> Loaded<'_, 'd> {
         self,
         (place, now): ((&str, Phase), Instant),
         (pools, encoders): Pools<'m, '_>,
-        loads: Option<&Arc<LoadSnapshot>>,
+        (mut ahead, loads): (
+            Option<&mut admission::DeferredDrops>,
+            Option<&Arc<LoadSnapshot>>,
+        ),
     ) -> Option<(&'m Arc<LoadLimits>, bool)> {
         let spec = &self.document.spec;
         let engine = spec.engine();
@@ -355,6 +358,14 @@ impl<'d> Loaded<'_, 'd> {
             joins[pool] = Some((pool, (&m.workers, Some(m.live()), r.ids(), cut, labels)));
         }
         if joins.iter().any(Option::is_some) {
+            // A pair of which one side counts nobody finds no worker, and gives no room on the other.
+            let mut sides = joins.iter().take(LoadLimits::ENCODERS).flatten();
+            let empty = |(_, (list, .., cut, _)): &admission::PoolJoin<'_>| {
+                cut.map_or(list.is_empty(), <[_]>::is_empty)
+            };
+            if ahead.is_some() && sides.any(empty) {
+                return None;
+            }
             let load_limits = admitted.load_limits(admission, place.0)?;
             let mut wake = StaffWake(self, now, admission::DeferredDrops::default());
             let check = |p: usize| batch[p].load_limits[p].get().is_none();
@@ -365,6 +376,11 @@ impl<'d> Loaded<'_, 'd> {
                 }
                 let _ = batch[p].load_limits[p].set((place.0.into(), word));
             };
+            let judged = admitted.joined_ahead(&load_limits, &joins, (ahead.as_deref_mut(), loads));
+            (0..n).filter(|p| judged & (1 << p) != 0).for_each(commit);
+            if ahead.is_some() {
+                return None;
+            }
             admitted.staffed_into_pools(
                 &load_limits,
                 &joins,
@@ -563,20 +579,17 @@ fn charge_telling(
     let at = engine.binding_position_of(facts, facts.phase)?;
     let (list, enforces, named) = admitted.limited_of(at)?;
     let request = unmade.or_else(|| requested(late));
-    if already_paid(request, admitted, at) {
-        return None;
-    }
-    let (tickets, model) = (&own.tickets, facts.model);
     let charged = match asker {
-        Some(asker) => asker
-            .ticket
-            .is_some_and(|id| tickets.own_for(id, asker.gateway, named, model, pools)),
-        None => {
-            let carried = late.and_then(Made::ticket);
-            carried.is_some_and(|ticket| tickets.turned_for(ticket.id, model, pools))
-        }
+        Some(asker) => asker.ticket.is_some_and(|id| {
+            let tickets = &own.tickets;
+            tickets.own_for(id, asker.gateway, named, facts.model, pools)
+        }),
+        None => late
+            .and_then(|made| turned_ticket(own, made, (admitted, at), facts, pools))
+            .is_some(),
     };
-    if charged {
+    // Asked second: a paid request's ticket must be read too, for what it was charged.
+    if charged || already_paid(request, admitted, at) {
         return None;
     }
     let (tenant, now_micros) = (facts.tenant.hash, own.clock.micros(now));
@@ -720,6 +733,7 @@ fn charge_at(
     Err(limited_at(own, facts, no_room, late, asker, at))
 }
 
+#[inline(always)]
 fn turned_ticket(
     own: Loaded<'_, '_>,
     made: &Made<'_, '_>,
@@ -1094,11 +1108,46 @@ impl InProcess {
         }
     }
 
+    /// Joins the lists that the host hands for each phase that `document` places, for the caller's
+    /// pass. Hold them and the workers they replace past it: a list replaced meanwhile stands there.
+    pub(super) fn join_lists(
+        &self,
+        document: &InForce,
+        now: Instant,
+    ) -> (impl Sized, admission::DeferredDrops) {
+        let (mut held, mut drops) = (Vec::new(), admission::DeferredDrops::default());
+        let engine = document.spec.engine();
+        let Some((lists, admitted)) = self.lists.get().zip(engine.admitted()) else {
+            return (held, drops);
+        };
+        let (own, newest) = (self.under(document), self.loads.newest());
+        let loads = newest.as_deref().map(|kept| &kept.1);
+        for model in admitted.models() {
+            let mut join = |phase, lent: &[LentList<'_>]| {
+                // A `single` plan answers for a pair's phases too, and places no pair.
+                if !engine.plan_places(&model, phase) {
+                    return;
+                }
+                let _joined = self.held(|| {
+                    let pools: Vec<_> = lent.iter().map(|lent| own.members_of(*lent)).collect();
+                    let stand = pools.iter().map(|of| (&of.workers, of.live()));
+                    held.extend(stand.map(|(list, live)| (Arc::clone(list), Arc::clone(live))));
+                    let place = ((&*model, phase), now);
+                    own.staff_pools_first(place, (&pools, None), (Some(&mut drops), loads));
+                });
+            };
+            let _asked = self.held(|| lists.pools_of(&model, &mut join));
+        }
+        (held, drops)
+    }
+
     pub(super) fn admitted_swept(&self, now: Instant) -> admission::DeferredDrops {
         let document = self.in_force();
         self.follow_hosts(&document, now);
         if let Some(admitted) = document.spec.engine().admitted() {
-            let (deferred, faults) = admitted.swept(&self.clock, now);
+            let (_lists, mut joined) = self.join_lists(&document, now);
+            let (mut deferred, faults) = admitted.swept(&self.clock, now);
+            deferred.workers.append(&mut joined.workers);
             self.note_upkeep(faults);
             admitted.limits_swept(&self.clock, now);
             return deferred;

@@ -784,17 +784,15 @@ pub(crate) fn locked(controls: &PublisherControls) -> MutexGuard<'_, ControlStat
 /// Uses up one drop of an `(armed, taken)` pair, if one is left.
 fn take_armed((armed, taken): &mut (u32, u64)) -> bool {
     let took = *armed > 0;
-    *armed -= u32::from(took);
-    *taken += u64::from(took);
+    (*armed, *taken) = (*armed - u32::from(took), *taken + u64::from(took));
     took
 }
 
 /// Decides the next batch, the unreplayable drops first: `(dropped, unreplayable)`.
 fn take_batch_drop(controls: &PublisherControls) -> (bool, bool) {
     let mut controls = locked(controls);
-    let unreplayable = take_armed(&mut controls.unreplayable_drops);
-    let dropped = unreplayable || take_armed(&mut controls.replayable_drops);
-    (dropped, unreplayable)
+    let unrep = take_armed(&mut controls.unreplayable_drops);
+    (unrep || take_armed(&mut controls.replayable_drops), unrep)
 }
 
 /// The controls of one moment for one replay request, `None` for a request that is dropped.
@@ -841,23 +839,20 @@ pub struct RequestFault {
     pub scope: FaultScope,
 }
 
-impl RequestFault {
-    /// The fault as an engine arms it, `None` for one that would do nothing: the admin API and
-    /// [`Engine::fault_fail`] both check here.
-    pub(crate) fn checked(mut self) -> Result<Option<Self>, String> {
-        check_status(self.status)?;
-        if self.finish_error {
-            self.after_tokens.get_or_insert(0);
-        } else if self.status == 0 && self.after_tokens.is_some() {
-            return Err("after_tokens needs a status to cut the stream with".to_string());
-        } else if self.status == 0 && self.stall.is_zero() {
-            return Ok(None);
-        }
-        if self.scope == FaultScope::Requests(0) {
-            return Err("count must be at least 1".to_string());
-        }
-        Ok(Some(self))
+/// The fault as an engine arms it, `None` for one that would do nothing: the admin API and
+/// [`Engine::fault_fail`] both check here.
+pub(crate) fn check_fault(mut fault: RequestFault) -> Result<Option<RequestFault>, String> {
+    check_status(fault.status)?;
+    if fault.finish_error {
+        fault.after_tokens.get_or_insert(0);
+    } else if fault.status == 0 && fault.after_tokens.is_some() {
+        return Err("after_tokens needs a status to cut the stream with".to_string());
+    } else if fault.status == 0 && fault.stall.is_zero() {
+        return Ok(None);
     }
+    (fault.scope != FaultScope::Requests(0))
+        .then_some(Some(fault))
+        .ok_or_else(|| "count must be at least 1".to_string())
 }
 
 fn invalid(why: impl Into<String>) -> io::Error {
@@ -1265,6 +1260,10 @@ impl Engine {
         self.shared.oracle_retired.store(true, Ordering::Release);
     }
 
+    pub(crate) fn is_retired(&self) -> bool {
+        self.shared.oracle_retired.load(Ordering::Acquire)
+    }
+
     pub(crate) fn clock(&self) -> Instant {
         self.shared.output_clock
     }
@@ -1438,11 +1437,6 @@ impl Engine {
         Ok(finish_error)
     }
 
-    /// [`Self::restart_publisher_at`] sequence 0.
-    pub async fn restart_publisher(&self) -> io::Result<()> {
-        self.restart_publisher_at(0).await
-    }
-
     /// Restart the KV publisher at `start_seq`, clearing buffered replay batches: ZMQ numbers the
     /// next batch `start_seq`, gRPC `start_seq.max(1)` (its 0 is the restart notice). `u64::MAX` is
     /// ZMQ's `END_SEQ`: it is refused here, and a batch that would reach it is not published.
@@ -1454,10 +1448,15 @@ impl Engine {
         }
         let (ack, applied) = oneshot::channel();
         // An ended rank keeps its engine, not its publisher. Not sent, `ack` drops and ends the wait.
-        let live = !self.shared.oracle_retired.load(Ordering::Acquire);
+        let live = !self.is_retired();
         let _ = live.then(|| self.tx.send(EngineMsg::RestartPublisher(start_seq, ack)));
         let answer = tokio::time::timeout(Duration::from_secs(2), applied).await?;
         answer.map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "the engine has stopped"))
+    }
+
+    /// [`Self::restart_publisher_at`] sequence 0.
+    pub async fn restart_publisher(&self) -> io::Result<()> {
+        self.restart_publisher_at(0).await
     }
 
     /// Cap ZMQ replay responses to `max_batches` per page (`None` or `Some(0)` disables).
@@ -1528,7 +1527,7 @@ impl Engine {
     }
 
     pub fn fault_fail(&self, fault: Option<RequestFault>) -> io::Result<()> {
-        let fault = fault.map_or(Ok(None), |fault| fault.checked().map_err(invalid))?;
+        let fault = fault.map_or(Ok(None), |fault| check_fault(fault).map_err(invalid))?;
         *self
             .shared
             .faults
@@ -4301,6 +4300,10 @@ mod tests {
 
     use super::*;
 
+    // Held by each test that registers engines with the shared tier: an arrival scans the tier
+    // once for each class of them in the fleet.
+    static TIER_FLEET: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
     impl Engine {
         fn kv_incarnation(&self) -> u64 {
             self.shared.kv_incarnation.load(Ordering::Acquire)
@@ -6617,6 +6620,7 @@ mod tests {
             (cached, rec)
         }
 
+        let _tier_fleet = TIER_FLEET.lock().await;
         let fast = TimingModel::Linear {
             prefill_tps: 1e9,
             decode_base_ms: 0.0,
@@ -7212,6 +7216,8 @@ mod tests {
                 }
             }
         }
+
+        let _tier_fleet = TIER_FLEET.lock().await;
         let warm16 = Engine::spawn_named(step_params(Some(16)), "step-peer-16".into(), true);
         let cold32 = Engine::spawn_named(step_params(Some(32)), "step-recv-32".into(), true);
         let base_mix: Vec<u32> = (98_500..98_524).collect();

@@ -59,10 +59,7 @@ pub(crate) use bind::alloc_non_ephemeral_port;
 pub use bind::{bind, bind_ephemeral, BoundPublisher};
 pub(crate) use bind::{close_all, is_loopback_handshake, KvPublisherGuard};
 
-use crate::engine::{
-    locked, take_replay_action, unix_seconds, Engine, EngineParams, KvCacheGroup, Place, Published,
-    PublisherControls,
-};
+use crate::engine::{unix_seconds, Engine, EngineParams, KvCacheGroup, Place, Published};
 
 /// The engines' end-of-replay marker: `(-1).to_bytes(8, "big", signed=True)`.
 const END_SEQ: [u8; 8] = [0xff; 8];
@@ -165,7 +162,7 @@ pub(crate) fn check_compat(
 
 pub(crate) type Sub = (
     std::pin::Pin<Box<dyn futures::Stream<Item = Published> + Send>>,
-    PublisherControls,
+    crate::engine::PublisherControls,
 );
 
 pub(crate) fn subscribe(e: &Engine) -> Sub {
@@ -236,7 +233,7 @@ async fn run_sub(
 }
 
 async fn run(
-    (mut events, controls): Sub,
+    (mut events, ctrl): Sub,
     cfg: KvZmqConfig,
     publisher: &mut PubSocket,
     replay: &mut Option<RouterSocket>,
@@ -247,27 +244,27 @@ async fn run(
         cfg.dp_rank,
         cfg.wire,
     );
-    let (mut generation, start_seq) = locked(&controls).generation;
+    let (mut generation, start_seq) = crate::engine::locked(&ctrl).generation;
     state.restart_at(start_seq);
     // A restart keeps the cache, so a publisher that starts after one is no engine startup.
-    if cfg.wire == Wire::Sglang && generation == 0 {
+    let clear = cfg.wire == Wire::Sglang && generation == 0;
+    if let Some(message) = clear.then(|| state.publish(&startup_cleared())).flatten() {
         // SGLang's scheduler clears its cache at startup and says so.
-        if let Some(message) = state.publish(&startup_cleared()) {
-            let res = publisher.send(message).await;
-            let _ = res.inspect_err(|e| tracing::warn!("kv-events publish failed: {e}"));
+        if let Err(e) = publisher.send(message).await {
+            tracing::warn!("kv-events publish failed: {e}");
         }
     }
     'outer: loop {
         tokio::select! {
             item = events.next() => {
                 let Some(item) = item else { break };
-                forward(&controls, &mut state, &mut generation, publisher, &item).await;
+                forward(&ctrl, &mut state, &mut generation, publisher, &item).await;
             }
             request = recv_replay(replay) => {
                 let Ok(request) = request else { continue };
                 let Some(router) = replay.as_mut() else { continue };
                 let Some((routing, start)) = parse_replay(&request) else { continue };
-                let Some(now) = take_replay_action(&controls) else { continue };
+                let Some(now) = crate::engine::take_replay_action(&ctrl) else { continue };
                 sync_generation(now.generation, &mut state, &mut generation);
                 'replies: for reply in state.replay(&routing, start, now.replay_page_cap) {
                     let mut send = std::pin::pin!(router.send(reply));
@@ -277,8 +274,7 @@ async fn run(
                         tokio::select! {
                             ev = events.next() => {
                                 let Some(item) = ev else { break 'outer };
-                                forward(&controls, &mut state, &mut generation, publisher, &item)
-                                    .await;
+                                forward(&ctrl, &mut state, &mut generation, publisher, &item).await;
                             }
                             res = &mut send => {
                                 let Err(e) = res else { break };
@@ -301,13 +297,13 @@ fn sync_generation((current, start_seq): (u64, u64), state: &mut Publisher, gene
 }
 
 async fn forward(
-    controls: &PublisherControls,
+    ctrl: &crate::engine::PublisherControls,
     state: &mut Publisher,
     generation: &mut u64,
     publisher: &mut PubSocket,
     item: &Published,
 ) {
-    sync_generation(locked(controls).generation, state, generation);
+    sync_generation(crate::engine::locked(ctrl).generation, state, generation);
     if item.generation < *generation {
         return;
     }
@@ -371,8 +367,7 @@ impl Publisher {
     /// only [`END_SEQ`] is left.
     fn keep(&mut self, payload: Vec<u8>, unreplayable: bool) -> Option<ZmqMessage> {
         let seq = self.seq;
-        self.seq = seq.checked_add(1)?;
-        self.last.1 = Some(seq);
+        (self.seq, self.last.1) = (seq.checked_add(1)?, Some(seq));
         if unreplayable {
             return Some(frame(&self.topic, seq, payload));
         }
@@ -432,8 +427,7 @@ impl Publisher {
     }
 
     fn restart_at(&mut self, start_seq: u64) {
-        self.seq = start_seq;
-        self.last.1 = None;
+        (self.seq, self.last.1) = (start_seq, None);
         self.ahead = None;
         self.buffer.clear();
     }

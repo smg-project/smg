@@ -123,6 +123,17 @@ pub(in crate::engine::in_process) fn take_wake(notify: &Notify) -> bool {
     pin!(notify.notified()).poll(&mut cx).is_ready()
 }
 
+impl Tickets {
+    pub(crate) fn turned_for(&self, id: u64, model: &str, pools: u8) -> bool {
+        self.turned_under(id, model, pools).is_some()
+    }
+
+    pub(crate) fn turned_under(&self, id: u64, model: &str, pools: u8) -> Option<u64> {
+        self.turned_charged(id, "", model, pools)
+            .map(|(under, ..)| under)
+    }
+}
+
 thread_local! {
     /// A case's step, run once where this thread's request reaches the file's lock.
     static AT_THE_FILE: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
@@ -196,6 +207,8 @@ struct Pool {
     number: u64,
     ended: RefCell<Vec<(i32, TicketEnd, Duration)>>,
     seekers: RefCell<Vec<i32>>,
+    /// Of each seeker, whether its look said that it is starved.
+    aged: RefCell<Vec<bool>>,
     turns: RefCell<Vec<i32>>,
     carried: RefCell<Vec<Carried>>,
     sought: Cell<(bool, bool)>,
@@ -207,6 +220,7 @@ impl Pool {
     fn with_room(free: u32) -> Self {
         Self {
             seekers: RefCell::default(),
+            aged: RefCell::default(),
             turns: RefCell::default(),
             carried: RefCell::default(),
             sought: Cell::new((true, true)),
@@ -342,11 +356,12 @@ impl Room for Pool {
         self.ended.borrow_mut().push((band, end, waited));
     }
 
-    fn put_out_checked(&self, _: Part, _: u8, band: i32, _: bool) -> PutOut {
+    fn put_out_checked(&self, _: Part, _: u8, (band, aged): (i32, bool), _: bool) -> PutOut {
         if self.unbooking.get() {
             return PutOut::Deferred;
         }
         self.seekers.borrow_mut().push(band);
+        self.aged.borrow_mut().push(aged);
         PutOut::None
     }
 
