@@ -2324,6 +2324,12 @@ impl WorkerRuntime {
         Guard(self, Some(self.routing_summaries.lock()))
     }
 
+    /// Like [`Self::lock_routing_summaries_for_test`], but leaves pending observers queued on drop.
+    #[cfg(test)]
+    pub(crate) fn lock_routing_summaries_raw_for_test(&self) -> impl Drop + '_ {
+        self.routing_summaries.lock()
+    }
+
     #[inline]
     fn drain_pending(&self, summaries: &mut RoutingSummaries) {
         if self.has_pending_summaries.load(Ordering::Relaxed) {
@@ -2354,7 +2360,7 @@ impl WorkerRuntime {
                 PendingObserver::Overflow(weak, index) => {
                     if let Some(roster) = weak.upgrade() {
                         self.attach_overflow_locked(summaries, &roster, *index);
-                        roster.complete_init_step(*index as usize, self);
+                        roster.finish_attach();
                     }
                 }
             }

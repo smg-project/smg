@@ -636,6 +636,21 @@ const PREFILL_SEQ_IN_FLIGHT_BITS: u32 = 20;
 const PREFILL_SEQ_IN_FLIGHT_MASK: u64 = (1u64 << PREFILL_SEQ_IN_FLIGHT_BITS) - 1;
 const PREFILL_SEQ_EPOCH_STEP: u64 = 1u64 << PREFILL_SEQ_IN_FLIGHT_BITS;
 
+#[cfg(test)]
+std::thread_local! {
+    static PREFILL_VERDICT_MOVES: Cell<usize> = const { Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn reset_prefill_verdict_moves_for_test() {
+    PREFILL_VERDICT_MOVES.set(0);
+}
+
+#[cfg(test)]
+pub(crate) fn prefill_verdict_moves_for_test() -> usize {
+    PREFILL_VERDICT_MOVES.get()
+}
+
 /// RAII seqlock guard versioning pool-0 `load.over` transitions with `prefill_room` /
 /// `prefill_refused` updates so `Verdicts::prefill_verdicts` never reads an inconsistent pair.
 pub(super) struct PrefillVerdictMove<'a>(&'a LoadLimits);
@@ -814,6 +829,8 @@ impl LoadLimits {
         if pool != 0 {
             return None;
         }
+        #[cfg(test)]
+        PREFILL_VERDICT_MOVES.set(PREFILL_VERDICT_MOVES.get() + 1);
         self.prefill_verdict_seq
             .fetch_add(PREFILL_SEQ_EPOCH_STEP + 1, SeqCst);
         Some(PrefillVerdictMove(self))

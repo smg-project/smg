@@ -1003,8 +1003,11 @@ impl Since {
     /// Fails with the marks that stand where another write came first.
     #[inline]
     fn remark(&self, was: u64, next: u64) -> Result<u64, u64> {
-        let _verdict_move = self.load_limits.begin_prefill_verdict_move(self.pool);
         let over = &self.load.over;
+        if was == next {
+            return over.compare_exchange(was, next, SeqCst, SeqCst);
+        }
+        let _verdict_move = self.load_limits.begin_prefill_verdict_move(self.pool);
         over.compare_exchange(was, next, SeqCst, SeqCst)
             .inspect(|_| {
                 if self.pool == 0 && was & !next & OVER_MASK != 0 {

@@ -353,6 +353,10 @@ fn overflow_worker_load(
 /// checks ever scan an entire fleet.
 const MAX_OVERFLOW_PROBES: usize = 32;
 
+/// Cap ranked entries read per request, counting out-of-scope and unroutable ones.
+#[cfg(feature = "in-process")]
+const MAX_RANKED_SCANS: usize = 4 * MAX_OVERFLOW_PROBES;
+
 fn decode_pool_surging(
     decodes: &[Candidate],
     decode_cx: &Constraints<'_>,
@@ -522,51 +526,39 @@ fn select_overflow_targets(
         false
     };
     #[cfg(feature = "in-process")]
-    let fallback_unsorted = match indexed_targets {
-        Some((targets, true)) => {
-            for (probed, &(_kv, _load, pos)) in targets.iter().enumerate() {
-                if probed == MAX_OVERFLOW_PROBES {
+    let fallback_unsorted = match (indexed_targets, cx.places) {
+        (None, _) | (Some((_, false)), None) => true,
+        (Some((all_targets, false)), Some(allowed))
+            if allowed.len() <= MAX_OVERFLOW_PROBES && all_targets.len() > allowed.len() =>
+        {
+            true
+        }
+        (Some((targets, exact)), places) => {
+            let scope_filter = places.filter(|_| !exact);
+            let mut probed = 0usize;
+            for (scanned, &(_kv, _load, pos)) in targets.iter().enumerate() {
+                if scanned == MAX_RANKED_SCANS || probed == MAX_OVERFLOW_PROBES {
                     pick.stopped_early = true;
                     break;
                 }
-                if let Some(row) = candidates.get(pos as usize) {
-                    if consider(&mut pick, row, true) {
-                        break;
-                    }
+                if scope_filter.is_some_and(|allowed| allowed.binary_search(&pos).is_err()) {
+                    continue;
+                }
+                let Some(row) = candidates.get(pos as usize) else {
+                    continue;
+                };
+                // A stalled or masked row costs a scan, not a probe, so it cannot hide a healthy one.
+                if !row.health.routable() || cx.masks(row.position) {
+                    continue;
+                }
+                probed += 1;
+                if consider(&mut pick, row, true) {
+                    break;
                 }
             }
-            false
+            // An exact scope that used every probe on healthy rows stays paired.
+            pick.len == 0 && pick.stopped_early && (!exact || probed < MAX_OVERFLOW_PROBES)
         }
-        Some((all_targets, false)) => match cx.places {
-            Some(allowed) => {
-                if all_targets.is_empty() {
-                    false
-                } else if allowed.len() <= MAX_OVERFLOW_PROBES && all_targets.len() > allowed.len()
-                {
-                    true
-                } else {
-                    let mut in_scope = 0usize;
-                    for &(_kv, _load, pos) in all_targets {
-                        if allowed.binary_search(&pos).is_err() {
-                            continue;
-                        }
-                        if in_scope == MAX_OVERFLOW_PROBES {
-                            pick.stopped_early = true;
-                            break;
-                        }
-                        in_scope += 1;
-                        if let Some(row) = candidates.get(pos as usize) {
-                            if consider(&mut pick, row, true) {
-                                break;
-                            }
-                        }
-                    }
-                    false
-                }
-            }
-            None => true,
-        },
-        None => true,
     };
     #[cfg(not(feature = "in-process"))]
     let fallback_unsorted = true;

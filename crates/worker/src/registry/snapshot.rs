@@ -336,11 +336,8 @@ impl RoutingPool {
         self as usize
     }
 
-    const fn is_pd(self) -> bool {
-        matches!(
-            self,
-            Self::GrpcPrefill | Self::GrpcDecode | Self::HttpPrefill | Self::HttpDecode
-        )
+    const fn is_grpc_pd(self) -> bool {
+        matches!(self, Self::GrpcPrefill | Self::GrpcDecode)
     }
 
     fn of(worker: &dyn Worker, runtime: RuntimeType) -> Option<Self> {
@@ -699,7 +696,7 @@ impl Generation for RoutingSnapshot {
             if pools[i].is_empty() {
                 continue;
             }
-            let wants_roster = RoutingPool::ALL[i].is_pd();
+            let wants_roster = RoutingPool::ALL[i].is_grpc_pd();
             if let Some(j) = (0..i).find(|&j| {
                 Arc::ptr_eq(&pools[j], &pools[i])
                     || (pools[j].len() == pools[i].len()
@@ -856,8 +853,8 @@ impl RoutingSnapshot {
         self.pool_member_indexes[pool.index()].as_ref()
     }
 
-    /// Pre-built overflow roster (URL map + attached routing watchers) for a PD `pool`, built once
-    /// during list publication; `None` for non-PD or empty pools.
+    /// Pre-built overflow roster (URL map + attached routing watchers) for a gRPC PD `pool`, built
+    /// once during list publication; `None` for non-gRPC-PD or empty pools.
     pub fn pool_overflow_roster(&self, pool: RoutingPool) -> Option<&Arc<PoolOverflowRoster>> {
         self.pool_overflow_rosters[pool.index()].as_ref()
     }
