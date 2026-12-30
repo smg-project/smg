@@ -15,16 +15,17 @@ workers:
 script:
   # Open send disables retries on the gateway so bodies stream unread.
   - send:
+      path: /v1/completions
       as: first
       open: true
-      body: { model: mock-model, max_tokens: 64, messages: [{ role: user, content: hello }] }
+      body: { model: mock-model, max_tokens: 64, prompt: hello }
   - until:
       metric:
         of: lead
         name: smg_policy_admission_load_limit_workers{admission="gate"} - smg_policy_admission_load_limit_use_ratio
         labels: { admission: gate }
         is: 0
-  - send: { as: over }
+  - send: { as: over, path: /v1/completions, body: { model: mock-model, prompt: hello, max_tokens: 4 } }
 
 expect:
   - answers:

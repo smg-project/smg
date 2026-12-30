@@ -9,13 +9,16 @@ workers:
 script:
   # Open sends disable retries. The 64 decode steps keep both sends in flight for the next placement.
   - send:
+      path: /v1/completions
       as: first
       open: true
-      body: { model: mock-model, max_tokens: 64, messages: [{ role: user, content: hello }] }
+      body: { model: mock-model, max_tokens: 64, prompt: hello }
   - send:
+      path: /v1/completions
       as: second
       open: true
-      body: { model: mock-model, max_tokens: 64, messages: [{ role: user, content: hello }] }
+      body: { model: mock-model, max_tokens: 64, prompt: hello }
+  # The gateway can shed a Chat request before reading its body.
   - send: { as: over }
 
 expect:
