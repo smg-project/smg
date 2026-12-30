@@ -69,6 +69,7 @@ pub enum SnapshotLookup {
 std::thread_local! {
     static MASKED_READ_HOOK: std::cell::Cell<Option<fn()>> = const { std::cell::Cell::new(None) };
     static PUBLISH_SWAP_HOOK: std::cell::Cell<Option<fn()>> = const { std::cell::Cell::new(None) };
+    static INTERVAL_SWAP_HOOK: std::cell::Cell<Option<fn()>> = const { std::cell::Cell::new(None) };
 }
 
 #[inline(always)]
@@ -85,6 +86,28 @@ fn publish_swap_hook() {
     if let Some(f) = PUBLISH_SWAP_HOOK.get() {
         f();
     }
+}
+
+#[inline(always)]
+fn interval_swap_hook() {
+    #[cfg(test)]
+    if let Some(f) = INTERVAL_SWAP_HOOK.get() {
+        f();
+    }
+}
+
+/// Sorted disjoint `intervals` with `from..=to` merged in, or `None` when the list is full and
+/// the new interval touches none of them.
+fn with_interval(intervals: &[(u64, u64)], from: u64, to: u64) -> Option<Vec<(u64, u64)>> {
+    let start = intervals.partition_point(|&(_, end)| end.saturating_add(1) < from);
+    let end = intervals.partition_point(|&(start, _)| start <= to.saturating_add(1));
+    let touched = &intervals[start..end];
+    if touched.is_empty() && intervals.len() >= MAX_EXTRA_COVERAGE_INTERVALS {
+        return None;
+    }
+    let from = touched.first().map_or(from, |first| first.0.min(from));
+    let to = touched.last().map_or(to, |last| last.1.max(to));
+    Some([&intervals[..start], &[(from, to)], &intervals[end..]].concat())
 }
 
 /// Side-specific rule governing pool pressure detection and overflow target eligibility.
@@ -325,17 +348,18 @@ pub struct PoolOverflowSnapshot {
     source: Option<Weak<LoadSnapshot>>,
     /// Live `LoadSnapshot` generations covered by this snapshot (initial `source` plus any newer
     /// same-stream generations that advanced `verified_sequence`).
-    covered_sources: Mutex<Vec<Weak<LoadSnapshot>>>,
+    covered_sources: ArcSwap<Vec<Weak<LoadSnapshot>>>,
     source_stream: u64,
     source_sequence: u64,
     /// Highest sequence contiguous with `source_sequence` having zero load changes for this pool.
     verified_sequence: AtomicU64,
     /// Highest sequence covered across primary and disjoint extra intervals on `source_stream`.
     latest_sequence: AtomicU64,
-    /// Fast guard avoiding `extra_intervals` lock unless coalesced unchanged endpoints occurred.
+    /// Fast guard avoiding `extra_intervals` reads unless coalesced unchanged endpoints occurred.
     has_extra_intervals: AtomicBool,
-    /// Sorted disjoint `[start, end]` intervals covered on `source_stream` beyond primary range.
-    extra_intervals: Mutex<Vec<(u64, u64)>>,
+    /// Sorted disjoint `[start, end]` intervals covered on `source_stream` beyond primary range,
+    /// replaced whole so no lookup waits for an update.
+    extra_intervals: ArcSwap<Vec<(u64, u64)>>,
     rule: OverflowSideRule,
     pressure_enabled: bool,
     flags: Arc<MembershipFlags>,
@@ -379,7 +403,9 @@ impl PoolOverflowSnapshot {
                 {
                     return true;
                 }
-                self.has_extra_intervals.load(Ordering::Acquire) && self.extra_intervals_cover(seq)
+                seq == self.latest_sequence()
+                    || (self.has_extra_intervals.load(Ordering::Acquire)
+                        && self.extra_intervals_cover(seq))
             }
             _ => false,
         }
@@ -388,8 +414,9 @@ impl PoolOverflowSnapshot {
     #[cold]
     #[inline(never)]
     fn extra_intervals_cover(&self, seq: u64) -> bool {
-        let intervals = self.extra_intervals.lock();
-        intervals.iter().any(|&(s, e)| seq >= s && seq <= e)
+        let intervals = self.extra_intervals.load();
+        let after = intervals.partition_point(|&(start, _)| start <= seq);
+        after > 0 && seq <= intervals[after - 1].1
     }
 
     #[inline]
@@ -397,75 +424,63 @@ impl PoolOverflowSnapshot {
         self.latest_sequence.load(Ordering::Acquire)
     }
 
-    fn extend_coverage(&self, from: u64, to: u64, loads: &Arc<LoadSnapshot>) {
+    /// Covers `from..=to`, where `from` is already covered. `false` if the interval list is full.
+    fn extend_coverage(&self, from: u64, to: u64, loads: &Arc<LoadSnapshot>) -> bool {
         if !self.has_extra_intervals.load(Ordering::Acquire)
             && from <= self.verified_sequence.load(Ordering::Acquire)
         {
             if self.verified_sequence.fetch_max(to, Ordering::AcqRel) < to {
-                self.latest_sequence.fetch_max(to, Ordering::AcqRel);
                 self.record_covered_source(loads);
+                self.latest_sequence.fetch_max(to, Ordering::AcqRel);
             }
-            return;
+            return true;
         }
-        let _ = self.record_extra_interval(from, to, loads);
+        self.record_extra_interval(from, to, loads)
     }
 
     #[cold]
     #[inline(never)]
     fn record_extra_interval(&self, from: u64, to: u64, loads: &Arc<LoadSnapshot>) -> bool {
-        let mut intervals = self.extra_intervals.lock();
-        if intervals.len() >= MAX_EXTRA_COVERAGE_INTERVALS
-            && !intervals
-                .iter()
-                .any(|&(s, e)| from <= e.saturating_add(1) && to.saturating_add(1) >= s)
-        {
-            return false;
-        }
-        intervals.push((from, to));
-        intervals.sort_unstable();
-        let mut merged: Vec<(u64, u64)> = Vec::with_capacity(intervals.len());
-        for (s, e) in intervals.drain(..) {
-            if let Some(last) = merged.last_mut() {
-                if s <= last.1.saturating_add(1) {
-                    last.1 = last.1.max(e);
-                    continue;
-                }
+        let mut current = self.extra_intervals.load();
+        loop {
+            let Some(next) = with_interval(&current, from, to) else {
+                return false;
+            };
+            interval_swap_hook();
+            let held = self
+                .extra_intervals
+                .compare_and_swap(&current, Arc::new(next));
+            if Arc::ptr_eq(&current, &held) {
+                break;
             }
-            merged.push((s, e));
+            current = held;
         }
-        *intervals = merged;
         self.has_extra_intervals.store(true, Ordering::Release);
-        drop(intervals);
-        self.latest_sequence.fetch_max(to, Ordering::AcqRel);
         self.record_covered_source(loads);
+        // Raised last: `covers` answers for this sequence without reading the intervals.
+        self.latest_sequence.fetch_max(to, Ordering::AcqRel);
         true
     }
 
+    /// The newest covered generation still held, which can be later than the one built from.
     fn live_source(&self) -> Option<Arc<LoadSnapshot>> {
-        self.source.as_ref().and_then(Weak::upgrade).or_else(|| {
-            self.covered_sources
-                .lock()
-                .iter()
-                .rev()
-                .find_map(Weak::upgrade)
-        })
+        let sources = self.covered_sources.load();
+        let live = sources.iter().filter_map(Weak::upgrade);
+        live.max_by_key(|loads| loads.stream_sequence().1)
     }
 
     fn record_covered_source(&self, loads: &Arc<LoadSnapshot>) {
-        let mut sources = self.covered_sources.lock();
-        sources.retain(|w| w.strong_count() > 0);
-        if !sources
-            .iter()
-            .any(|w| ptr::eq(w.as_ptr(), Arc::as_ptr(loads)))
-        {
-            sources.push(Arc::downgrade(loads));
-        }
+        let added = Arc::downgrade(loads);
+        self.covered_sources.rcu(|sources| {
+            let live = sources.iter().filter(|w| w.strong_count() > 0);
+            let others = live.filter(|w| !w.ptr_eq(&added));
+            others.chain([&added]).cloned().collect::<Vec<_>>()
+        });
     }
 
     fn has_live_covered_source(&self) -> bool {
-        let mut sources = self.covered_sources.lock();
-        sources.retain(|w| w.strong_count() > 0);
-        !sources.is_empty()
+        let sources = self.covered_sources.load();
+        sources.iter().any(|w| w.strong_count() > 0)
     }
 
     #[cfg(test)]
@@ -967,8 +982,7 @@ impl PoolOverflowInner {
                 return false;
             }
         }
-        cached.extend_coverage(latest, seq, loads);
-        true
+        cached.extend_coverage(latest, seq, loads)
     }
 
     fn find_retained(
@@ -1074,7 +1088,7 @@ impl PoolOverflowInner {
             }
             None => (None, 0, 0),
         };
-        let covered_sources = Mutex::new(source.iter().cloned().collect());
+        let covered_sources = ArcSwap::from_pointee(source.iter().cloned().collect());
         let scope_count = if track_pressure {
             self.topology.num_cuts() + 1
         } else {
@@ -1088,7 +1102,7 @@ impl PoolOverflowInner {
             verified_sequence: AtomicU64::new(source_sequence),
             latest_sequence: AtomicU64::new(source_sequence),
             has_extra_intervals: AtomicBool::new(false),
-            extra_intervals: Mutex::new(Vec::new()),
+            extra_intervals: ArcSwap::from_pointee(Vec::new()),
             rule: self.rule,
             pressure_enabled: track_pressure,
             flags: Arc::clone(&self.roster.flags),
@@ -1215,8 +1229,9 @@ impl PoolOverflowInner {
                 }
                 if touched.is_empty() {
                     let (_, seq) = loads.stream_sequence();
-                    existing.extend_coverage(latest, seq, loads);
-                    return SnapshotLookup::Matched(Arc::clone(existing));
+                    if existing.extend_coverage(latest, seq, loads) {
+                        return SnapshotLookup::Matched(Arc::clone(existing));
+                    }
                 }
                 if let Some(updated) = self.update_from_delta(existing, workers, loads, &touched) {
                     return SnapshotLookup::Matched(updated);
@@ -1260,8 +1275,7 @@ impl PoolOverflowInner {
                     return Some(Arc::clone(existing));
                 }
                 let latest = existing.latest_sequence();
-                if seq == latest.saturating_add(1) {
-                    existing.extend_coverage(latest, seq, loads);
+                if seq == latest.saturating_add(1) && existing.extend_coverage(latest, seq, loads) {
                     return Some(Arc::clone(existing));
                 }
                 if seq > latest && existing.record_extra_interval(seq, seq, loads) {
@@ -1487,7 +1501,7 @@ impl PoolOverflowIndex {
         cs != 0 && ps == cs && cseq > pseq
     }
 
-    /// Returns a live [`LoadSnapshot`] for this index's current snapshot, if still held.
+    /// Returns the newest live [`LoadSnapshot`] this index's current snapshot covers.
     pub fn current_loads(&self) -> Option<Arc<LoadSnapshot>> {
         self.inner.snapshot.load_full()?.live_source()
     }
@@ -2594,5 +2608,129 @@ mod tests {
             .pool_overflow_roster(RoutingPool::HttpPrefill)
             .is_none());
         assert!(snap.pool_overflow_roster(RoutingPool::HttpDecode).is_none());
+    }
+
+    fn two_step_decode_index(
+        url: &str,
+    ) -> (
+        LoadState<RoutingSnapshot>,
+        Vec<Arc<dyn Worker>>,
+        PoolOverflowIndex,
+    ) {
+        let registry = Arc::new(WorkerRegistry::<RoutingSnapshot>::new());
+        let workers = vec![make_worker(url, WorkerType::Decode)];
+        registry.register(Arc::clone(&workers[0])).unwrap();
+        let rule = OverflowSideRule::Decode {
+            surge_kv_threshold_permille: 680,
+            target_ceiling_permille: 450,
+        };
+        let index = PoolOverflowIndex::new(&workers, rule, &[]).unwrap();
+        (LoadState::new(registry), workers, index)
+    }
+
+    #[test]
+    fn lookups_and_updates_finish_inside_an_interval_update() {
+        struct Case {
+            workers: Vec<Arc<dyn Worker>>,
+            index: PoolOverflowIndex,
+            surging: Vec<Arc<LoadSnapshot>>,
+        }
+        std::thread_local! {
+            static CASE: std::cell::RefCell<Option<Case>> = const { std::cell::RefCell::new(None) };
+            static RAN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        }
+        let (state, workers, index) = two_step_decode_index("grpc://ov-interval-d0:39695");
+        // Every report between two surging ones is skipped, so each is an interval of its own.
+        let mut skipped = Vec::new();
+        let mut surging = vec![publish_worker_load(
+            &state,
+            &workers[0],
+            load_resp(800, 1, 0),
+        )];
+        for _ in 0..3 {
+            skipped.push(publish_worker_load(
+                &state,
+                &workers[0],
+                load_resp(100, 0, 0),
+            ));
+            surging.push(publish_worker_load(
+                &state,
+                &workers[0],
+                load_resp(800, 1, 0),
+            ));
+        }
+        let view = index.snapshot_for(&workers, Some(&surging[0])).unwrap();
+        assert!(index.snapshot_for(&workers, Some(&surging[1])).is_some());
+
+        CASE.set(Some(Case {
+            workers: workers.clone(),
+            index: PoolOverflowIndex {
+                inner: Arc::clone(&index.inner),
+            },
+            surging: surging.clone(),
+        }));
+        INTERVAL_SWAP_HOOK.set(Some(|| {
+            // Once: the update started below comes through here too.
+            let Some(case) = CASE.take() else { return };
+            let read = |at: usize| {
+                let found = case
+                    .index
+                    .snapshot_for(&case.workers, Some(&case.surging[at]));
+                assert!(found.is_some(), "surging report {at}");
+            };
+            read(0);
+            read(1);
+            let (from, to) = (&case.surging[2], &case.surging[3]);
+            let view = case.index.inner.snapshot.load_full().unwrap();
+            let sequence = to.stream_sequence().1;
+            assert!(from.stream_sequence().1 < sequence);
+            assert!(view.record_extra_interval(sequence, sequence, to));
+            read(3);
+            RAN.set(true);
+        }));
+        let found = index.snapshot_for(&workers, Some(&surging[2]));
+        INTERVAL_SWAP_HOOK.set(None);
+        assert!(RAN.get(), "the update was interrupted");
+        assert!(found.is_some_and(|found| Arc::ptr_eq(&found, &view)));
+        assert!(surging.iter().all(|loads| view.covers(Some(loads))));
+        assert!(!skipped.iter().any(|loads| view.covers(Some(loads))));
+    }
+
+    #[test]
+    fn a_full_interval_list_takes_only_what_extends_it() {
+        let full: Vec<(u64, u64)> = (0..MAX_EXTRA_COVERAGE_INTERVALS as u64)
+            .map(|at| (10 * at + 10, 10 * at + 12))
+            .collect();
+        assert_eq!(with_interval(&full, 15, 16), None);
+        let grown = with_interval(&full, 13, 13).unwrap();
+        assert_eq!((grown.len(), grown[0]), (full.len(), (10, 13)));
+        let joined = with_interval(&full, 13, 28).unwrap();
+        assert_eq!((joined.len(), joined[0]), (full.len() - 1, (10, 28)));
+        assert_eq!(joined[1..], full[2..]);
+        assert_eq!(
+            with_interval(&full[..1], 1, 2),
+            Some(vec![(1, 2), (10, 12)])
+        );
+        assert_eq!(with_interval(&full[..1], 1, 40), Some(vec![(1, 40)]));
+    }
+
+    #[test]
+    fn current_loads_are_the_newest_held_report_of_the_view() {
+        let (state, workers, index) = two_step_decode_index("grpc://ov-newest-d0:39696");
+        let publish = |kv| publish_worker_load(&state, &workers[0], load_resp(kv, 1, 0));
+        let current = || index.current_loads().map(|loads| loads.stream_sequence().1);
+        let first = publish(800);
+        assert!(index.snapshot_for(&workers, Some(&first)).is_some());
+        let _skipped = publish(100);
+        let second = publish(800);
+        assert!(index.snapshot_for(&workers, Some(&second)).is_some());
+        assert_eq!(
+            current(),
+            Some(second.stream_sequence().1),
+            "`first` is held too"
+        );
+        let _later = publish(100);
+        drop(second);
+        assert_eq!(current(), Some(first.stream_sequence().1));
     }
 }

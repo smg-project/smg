@@ -81,7 +81,9 @@ fn side_shadows<'c>(
                 first,
             })
         };
-        let Some(pick) = live.pick().filter(|_| left >= SHADOW_FLOOR) else {
+        // No side's profile picks a local overflow target, and its pick opens no partner classes.
+        let by_profile = |pick: &&Pick| left >= SHADOW_FLOOR && pick.local_side().is_none();
+        let Some(pick) = live.pick().filter(by_profile) else {
             return said(ShadowKind::Skipped, None);
         };
         if engine.side_shown(at, side) {
@@ -153,14 +155,9 @@ fn shown<'f>(
 /// decode alongside it. Compare the shadow's first target with its own side's position.
 fn beside(side: PairSide, pick: &Pick, shadow: &Decision) -> (ShadowKind, Option<WorkerId>) {
     let first = shadow.pick().and_then(|pick| pick.targets.first());
-    let taken = pick.targets.first().and_then(|target| {
-        if let Some(local) = pick.local_side() {
-            return (local == side).then_some(target.position);
-        }
-        match side {
-            PairSide::Prefill => Some(target.position),
-            PairSide::Decode => target.pair.map(|pair| pair.decode_position),
-        }
+    let taken = pick.targets.first().and_then(|target| match side {
+        PairSide::Prefill => Some(target.position),
+        PairSide::Decode => target.pair.map(|pair| pair.decode_position),
     });
     let kind = match first {
         Some(first) if Some(first.position) == taken => ShadowKind::Agreed,

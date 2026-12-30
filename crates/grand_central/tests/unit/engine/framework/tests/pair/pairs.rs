@@ -7088,9 +7088,18 @@ async fn pd_overflow_reordered_list_validates_summary_and_explicit_roster() {
     assert_eq!(lease_a.worker.url(), d_b.url());
     drop(lease_a);
 
-    // (b) Explicit mismatched roster passed to PublishedList::with_overflow_roster is rejected.
-    let d_rejected = PublishedList::new(Arc::clone(&d_ba)).with_overflow_roster(Some(roster_ab));
+    // (b) Explicit mismatched roster passed to PublishedList::with_overflow_roster is rejected, and
+    // leaves the covering roster the summary's own mismatch was replaced by.
+    let d_rejected =
+        PublishedList::new(Arc::clone(&d_ba)).with_overflow_roster(Some(Arc::clone(&roster_ab)));
     assert!(d_rejected.overflow_roster().is_none());
+    let d_kept = PublishedList::with_summary(Arc::clone(&d_ba), Some(Arc::clone(&summary_ab)))
+        .with_overflow_roster(Some(roster_ab));
+    assert!(d_kept.overflow_roster().is_some_and(|r| r.covers(&d_ba)));
+    assert!(d_kept
+        .with_overflow_roster(None)
+        .overflow_roster()
+        .is_none());
 
     // (c) Raw ListCell::with_summary over [A, B] lent with [B, A] rejects mismatched roster in made_of.
     let raw_cell = ListCell::with_summary(Some(summary_ab));
@@ -7115,8 +7124,8 @@ async fn pd_overflow_reordered_list_validates_summary_and_explicit_roster() {
 }
 
 #[cfg(feature = "in-process")]
-#[test]
-fn pd_overflow_retired_pressure_snapshot_retries_coherently_on_large_pool() {
+#[tokio::test]
+async fn pd_overflow_retired_pressure_snapshot_retries_coherently_on_large_pool() {
     use std::{
         cell::RefCell,
         sync::{
@@ -7127,17 +7136,18 @@ fn pd_overflow_retired_pressure_snapshot_retries_coherently_on_large_pool() {
     };
 
     use smg_worker::{
+        common_proto::EngineLoad,
         identity::{
             basic::{ConnectionMode, Worker, WorkerType},
             builder::BasicWorkerBuilder,
         },
         labels::SUPPORTS_LOCAL_OVERFLOW_LABEL,
-        load::state::LoadSnapshot,
+        load::{monitor::WorkerMonitor, state::LoadSnapshot},
         model_card::ModelCard,
         registry::{RoutingSnapshot, WorkerRegistry},
         runtime::PoolRoutingSummary,
-        test_support::no_health_check,
-        worker::{SchedulerLoadSnapshot, WorkerLoadResponse},
+        test_support::{no_health_check, LoadReaders},
+        worker::WorkerStatus,
     };
 
     use crate::{
@@ -7214,57 +7224,36 @@ fn pd_overflow_retired_pressure_snapshot_retries_coherently_on_large_pool() {
         .into_iter()
         .chain(decodes.iter().cloned())
         .collect();
-    let registry = WorkerRegistry::<RoutingSnapshot>::new();
+    let registry = Arc::new(WorkerRegistry::<RoutingSnapshot>::new());
     for w in &all_workers {
         registry.register(Arc::clone(w)).unwrap();
+        w.set_status(WorkerStatus::Ready);
     }
+    // A retry only moves forward on one load stream, so every generation comes from one monitor.
+    let aware = Arc::new(LoadReaders::Aware);
+    let monitor = Arc::new(WorkerMonitor::new(registry, aware, 1, false, false));
     let make_surging = |step: usize| -> Arc<LoadSnapshot> {
         // Flip lower-KV prefill from p0 (step 0) to p1 (step 9) to prove retry is coherent on gen9.
-        let (p0_kv, p1_kv) = if step == 0 {
-            (0.10, 0.30)
+        let prefill_kv = if step == 0 {
+            [0.10, 0.30]
         } else {
-            (0.30, 0.10)
+            [0.30, 0.10]
         };
-        let mut entries = vec![
-            (
-                p0.url().to_owned(),
-                WorkerLoadResponse {
-                    dp_rank_count: 1,
-                    loads: vec![SchedulerLoadSnapshot {
-                        token_usage: p0_kv,
-                        ..Default::default()
-                    }],
-                    ..Default::default()
-                },
-            ),
-            (
-                p1.url().to_owned(),
-                WorkerLoadResponse {
-                    dp_rank_count: 1,
-                    loads: vec![SchedulerLoadSnapshot {
-                        token_usage: p1_kv,
-                        ..Default::default()
-                    }],
-                    ..Default::default()
-                },
-            ),
-        ];
-        for d in &decodes {
-            entries.push((
-                d.url().to_owned(),
-                WorkerLoadResponse {
-                    dp_rank_count: 1,
-                    loads: vec![SchedulerLoadSnapshot {
-                        token_usage: 0.80 + (step as f64) * 0.005,
-                        ..Default::default()
-                    }],
-                    ..Default::default()
-                },
-            ));
+        let decode_kv = std::iter::repeat(0.80 + (step as f64) * 0.005);
+        let now = Instant::now();
+        for (w, token_usage) in all_workers
+            .iter()
+            .zip(prefill_kv.into_iter().chain(decode_kv))
+        {
+            let load = EngineLoad {
+                token_usage,
+                dp_rank_count: Some(1),
+                ..EngineLoad::default()
+            };
+            monitor.apply_pushed_load(w, 0, &load, now);
         }
-        LoadSnapshot::from_loads_with_sources_for_test(entries, |url| {
-            all_workers.iter().find(|w| w.url() == url).cloned()
-        })
+        monitor.flush_pushed_for_test();
+        monitor.load_snapshot()
     };
 
     let p_arr: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&p0), Arc::clone(&p1)]);

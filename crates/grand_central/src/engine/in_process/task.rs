@@ -62,6 +62,9 @@ pub(super) struct Loads {
     feed: Mutex<(u64, u64, Option<LoadReceiver>)>,
     newest: ArcSwapOption<KeptLoad>,
     has_loads: AtomicBool,
+    /// Set by the first feed or kept snapshot and never cleared: from then on `newest` alone holds
+    /// loads that every stage has heard.
+    fed: AtomicBool,
     /// Complete-rank sample high-water mark in microseconds on `InProcess::clock`.
     pub(super) latest_sample: AtomicU64,
     /// A `published_loads()` value read before the borrow and stored after `newest`, under `feed`;
@@ -97,6 +100,7 @@ impl Loads {
     fn hand_over(&self, loads: LoadReceiver) {
         let mut feed = self.feed.lock();
         *feed = (feed.0 + 1, feed.1 + 1, Some(loads));
+        self.fed.store(true, Ordering::Release);
         self.seen_published.store(UNSEEN, Ordering::Release);
     }
 
@@ -153,6 +157,7 @@ impl Loads {
     ) {
         let _feed = self.feed.lock();
         if is_current() {
+            self.fed.store(true, Ordering::Release);
             self.has_loads.store(true, Ordering::Release);
             self.newest.store(Some(Arc::new(KeptLoad(
                 Some((generation, list_revision)),
@@ -375,6 +380,11 @@ impl InProcess {
 }
 
 impl Loaded<'_, '_> {
+    #[inline]
+    pub(super) fn has_load_feed(self) -> bool {
+        self.loads.fed.load(Ordering::Acquire)
+    }
+
     #[inline]
     pub(super) fn latest_loads(self) -> Option<Arc<LoadSnapshot>> {
         #[cfg(feature = "controller")]

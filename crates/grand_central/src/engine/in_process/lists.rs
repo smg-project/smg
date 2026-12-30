@@ -595,7 +595,12 @@ impl PublishedList {
     /// Attaches a pre-built overflow roster covering `self.workers()`, rejecting mismatched ones.
     #[must_use]
     pub fn with_overflow_roster(mut self, roster: Option<Arc<PoolOverflowRoster>>) -> Self {
-        let roster = roster.filter(|roster| roster.covers(&self.workers));
+        if roster
+            .as_ref()
+            .is_some_and(|roster| !roster.covers(&self.workers))
+        {
+            return self;
+        }
         self.cell = self.cell.with_overflow_roster(roster);
         self
     }
