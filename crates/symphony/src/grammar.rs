@@ -2367,7 +2367,10 @@ mod tests {
                         "tags": [{
                             "type": "tag",
                             "begin": "<｜DSML｜ invoke name=\"get_weather\">\n",
-                            "content": {"type": "star", "content": parameter},
+                            "content": {"type": "or", "elements": [
+                                {"type": "const_string", "value": "\n"},
+                                {"type": "star", "content": parameter},
+                            ]},
                             "end": "</｜DSML｜ invoke>\n",
                         }],
                         "separator": "",
@@ -2426,7 +2429,10 @@ mod tests {
                         "tags": [{
                             "type": "tag",
                             "begin": "<｜DSML｜invoke name=\"get_weather\">\n",
-                            "content": {"type": "star", "content": parameter},
+                            "content": {"type": "or", "elements": [
+                                {"type": "const_string", "value": "\n"},
+                                {"type": "star", "content": parameter},
+                            ]},
                             "end": "</｜DSML｜invoke>\n",
                         }],
                         "separator": "",
