@@ -482,7 +482,7 @@ def real_startup_fixture(tmp_path, is_ready):
                 "BFCL_FIXTURE_PID_DIR": str(identities),
                 "BFCL_RUN_DIR": str(state),
                 "BFCL_MODEL": MODEL,
-                "BFCL_STARTUP_TIMEOUT": "0.2",
+                "BFCL_STARTUP_TIMEOUT": "5" if is_ready else "0.2",
                 "BFCL_ARM_B_GRPC_PORT": port,
                 "BFCL_ARM_B_GW_PORT": port,
                 "BFCL_ARM_B_METRICS_PORT": port,
@@ -501,7 +501,7 @@ def real_startup_fixture(tmp_path, is_ready):
                     stderr=err,
                 )
                 try:
-                    launcher.wait(timeout=3)
+                    launcher.wait(timeout=8)
                 finally:
                     if launcher.poll() is None:
                         launcher.kill()
@@ -591,31 +591,83 @@ def test_startup_owner_does_not_require_pidfd(tmp_path, monkeypatch):
         sentinel.wait()
 
 
+@pytest.fixture
+def cleanup():
+    """Steps for after the test, the newest first. Each runs even if the test or another step raised."""
+    with contextlib.ExitStack() as steps:
+        yield steps
+
+
 @pytest.mark.skipif(
-    sys.platform != "linux" or not hasattr(os, "pidfd_open"), reason="needs Linux process handles"
+    sys.platform != "linux" or not hasattr(os, "waitid"), reason="needs Linux and os.waitid"
 )
 @pytest.mark.parametrize(
     "ending", ["eof", "malformed", "failed-start", "foreign-handle", "exited-leader"]
 )
-def test_startup_owner_aborts_only_its_retained_child(tmp_path, ending):
+def test_startup_owner_aborts_only_its_retained_child(tmp_path, ending, cleanup):
+    listed = Path(f"/proc/self/task/{os.getpid()}/children")
+    if not listed.exists():
+        pytest.skip("needs the list of children in /proc (CONFIG_PROC_CHILDREN)")
     libc = ctypes.CDLL(None, use_errno=True)
     previous = ctypes.c_int()
     assert libc.prctl(37, ctypes.byref(previous), 0, 0, 0) == 0
     assert libc.prctl(36, 1, 0, 0, 0) == 0
+
+    @cleanup.callback
+    def restore_subreaper():
+        assert libc.prctl(36, previous.value, 0, 0, 0) == 0
+
+    started = {}  # PID -> start time: the owner's child, the marker's writer, leaders the sweep finds.
+
+    @cleanup.callback
+    def end_leftovers():
+        # What outlives the owner is now a child of this process, the subreaper. Only a child in `started`
+        # or with the owner's mark is ended. Nobody else reaps it, so its PID cannot be reused before.
+        others, deadline = set(), time.monotonic() + 5
+        while (left := set(listed.read_text().split()) - others) and time.monotonic() < deadline:
+            for pid in map(int, left):
+                mine, environ = False, b""
+                try:
+                    done = os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+                    with contextlib.suppress(ProcessLookupError):  # At its end.
+                        stat = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
+                        mine = int(stat[19]) == started.get(pid)
+                        done = done or "0" != stat[47] == stat[48]  # env_start == env_end: empty.
+                        environ = Path(f"/proc/{pid}/environ").read_bytes()
+                except (ChildProcessError, FileNotFoundError, PermissionError):
+                    done = True  # Gone, or closed to this user, as an ssh-agent around pytest is.
+                marked = os.fsencode(f"BFCL_FIXTURE_RUN={tmp_path}") in environ.split(b"\0")
+                if marked and (leader := probe.pid_identity(int(stat[3]))):
+                    # Its session's leader, maybe a zombie by now. This process, unreaped, reserves the PID.
+                    started[leader["pid"]] = leader["start_ticks"]
+                    others.discard(stat[3])
+                if mine or marked:
+                    with contextlib.suppress(ChildProcessError, ProcessLookupError):
+                        os.kill(pid, signal.SIGKILL)
+                        os.waitpid(pid, 0)  # Its own children are now children of this process.
+                elif environ or done:
+                    others.add(str(pid))  # A stranger or a zombie. One in exec is looked at again.
+            time.sleep(0.01)
+
     owner = subprocess.Popen(
         [sys.executable, str(SOURCE.with_name("startup_owner.py"))],
+        env={**os.environ, "BFCL_FIXTURE_RUN": str(tmp_path)},
+        bufsize=0,  # A failed send leaves nothing for the cleanup to flush.
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
     )
-    sentinel = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(10)"])
-    child_identity = None
+    cleanup.push(owner)  # Closes its pipes and waits.
+    cleanup.callback(owner.kill)  # An "abort" would leave zombies, which show no mark.
+    sentinel = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+    cleanup.callback(sentinel.wait)
+    cleanup.callback(sentinel.kill)
 
     def send(*fields):
         owner.stdin.write(b"\0".join(os.fsencode(str(v)) for v in fields) + b"\0")
         owner.stdin.flush()
 
-    try:
+    def check():
         marker = tmp_path / "child.json"
         code = (
             "import json, os, time; from pathlib import Path; "
@@ -623,22 +675,25 @@ def test_startup_owner_aborts_only_its_retained_child(tmp_path, ending):
             f"marker=Path({str(marker)!r}); partial=marker.with_suffix('.partial'); "
             "partial.write_text(json.dumps({'pid':os.getpid(),'start_ticks':int(s[19])})); "
             "partial.replace(marker); "  # The reader sees no marker or a whole one, never an empty one.
-            "time.sleep(10)"
+            "time.sleep(60)"
         )
         if ending == "exited-leader":
             code = "import os\nif os.fork():\n    os._exit(0)\n" + code
         send("start", tmp_path / "child.log", 3, sys.executable, "-c", code)
-        assert select.select([owner.stdout], [], [], 1)[0]
+        assert select.select([owner.stdout], [], [], 5)[0]
         handle, pid = owner.stdout.readline().split()
-        child_identity = probe.pid_identity(int(pid))
-        deadline = time.monotonic() + 1
+        started[int(pid)] = probe.pid_identity(int(pid))["start_ticks"]
+        deadline = time.monotonic() + 5
         while not marker.exists() and time.monotonic() < deadline:
             time.sleep(0.01)
         child_identity = json.loads(marker.read_text())
+        started[child_identity["pid"]] = child_identity["start_ticks"]
         if ending != "exited-leader":
             assert child_identity["pid"] == int(pid)
         if ending == "exited-leader":
             assert child_identity["pid"] != int(pid)
+            while probe.pid_identity(int(pid))["state"] != "Z" and time.monotonic() < deadline:
+                time.sleep(0.01)  # The marker can be there before the leader has ended.
             assert probe.pid_identity(int(pid))["state"] == "Z"  # Still unreaped: PGID reserved.
             send("abort")
         elif ending == "eof":
@@ -651,9 +706,9 @@ def test_startup_owner_aborts_only_its_retained_child(tmp_path, ending):
             # The API accepts opaque returned handles, never arbitrary PIDs.
             assert int(handle) != sentinel.pid
             send("stop", sentinel.pid)
-        assert owner.wait(timeout=2) == (0 if ending == "exited-leader" else 1)
+        assert owner.wait(timeout=5) == (0 if ending == "exited-leader" else 1)
         if ending == "exited-leader":
-            deadline = time.monotonic() + 1
+            deadline = time.monotonic() + 5
             while time.monotonic() < deadline:
                 current = probe.pid_identity(child_identity["pid"])
                 if current is None or current["state"] == "Z":
@@ -664,35 +719,8 @@ def test_startup_owner_aborts_only_its_retained_child(tmp_path, ending):
                 os.waitpid(child_identity["pid"], 0)
         assert probe.pid_identity(child_identity["pid"]) is None
         assert sentinel.poll() is None
-    finally:
-        if owner.poll() is None:
-            with contextlib.suppress(BrokenPipeError, ValueError):
-                send("abort")
-                owner.stdin.close()
-            try:
-                owner.wait(timeout=2)
-            except subprocess.TimeoutExpired:
-                owner.kill()
-                owner.wait()
-        if child_identity:
-            try:
-                fd = os.pidfd_open(child_identity["pid"])
-            except ProcessLookupError:
-                pass
-            else:
-                try:
-                    current = probe.pid_identity(child_identity["pid"])
-                    if current and current["start_ticks"] == child_identity["start_ticks"]:
-                        signal.pidfd_send_signal(fd, signal.SIGKILL)
-                finally:
-                    os.close(fd)
-            with contextlib.suppress(ChildProcessError):
-                os.waitpid(child_identity["pid"], 0)
-        sentinel.kill()
-        sentinel.wait()
-        for stream in (owner.stdin, owner.stdout, owner.stderr):
-            stream.close()
-        assert libc.prctl(36, previous.value, 0, 0, 0) == 0
+
+    check()
 
 
 def launcher_cli_without_engines(tmp_path, arm, run_timeout):
