@@ -12,7 +12,10 @@ use openai_protocol::{
     worker::{ConstrainedDecoding, GrammarStart},
 };
 use serde_json::Value;
-use smg_worker::identity::basic::{Worker, WorkerType};
+use smg_worker::{
+    identity::basic::{Worker, WorkerType},
+    registry::merge_tag_backend,
+};
 
 use crate::routers::{
     common::snapshot::WorkerRegistry,
@@ -512,20 +515,41 @@ pub fn messages_user_thinking_for(
     )
 }
 
-/// The selected worker's constrained decoding; under PD the decode worker's, whose engine generates
-/// the tokens the grammar constrains.
+/// The selected worker's constrained decoding; under PD the decode worker's with the stricter of
+/// decode and prefill for `backend` and `strict_tools`, since PD sends the constraint to prefill.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct WorkerDecoding {
     pub policy: ConstrainedDecoding,
     pub start: GrammarStart,
     pub vocabulary: TagVocabulary,
     pub backend: TagBackend,
+    decode_backend: TagBackend,
+    prefill_backend: Option<TagBackend>,
     /// The engine says it compiles the grammar a strict tool's calls take under `auto`; under PD
     /// the prefill engine, which is sent it too, as well.
     pub strict_tools: bool,
 }
 
 impl WorkerDecoding {
+    #[cfg(test)]
+    pub fn single(
+        policy: ConstrainedDecoding,
+        start: GrammarStart,
+        vocabulary: TagVocabulary,
+        backend: TagBackend,
+        strict_tools: bool,
+    ) -> Self {
+        Self {
+            policy,
+            start,
+            vocabulary,
+            backend,
+            decode_backend: backend,
+            prefill_backend: None,
+            strict_tools,
+        }
+    }
+
     pub fn of(workers: Option<&WorkerSelection>) -> Self {
         match workers {
             Some(WorkerSelection::Single { worker }) => Self::of_worker(&**worker),
@@ -533,8 +557,11 @@ impl WorkerDecoding {
                 prefill, decode, ..
             }) => {
                 let decode = Self::of_worker(&**decode);
+                let prefill = prefill.metadata().decoding;
                 Self {
-                    strict_tools: decode.strict_tools && prefill.metadata().decoding.compiles_tags,
+                    backend: merge_tag_backend(decode.backend, prefill.backend),
+                    prefill_backend: Some(prefill.backend),
+                    strict_tools: decode.strict_tools && prefill.compiles_tags,
                     ..decode
                 }
             }
@@ -543,6 +570,8 @@ impl WorkerDecoding {
                 start: GrammarStart::Unknown,
                 vocabulary: TagVocabulary::Current,
                 backend: TagBackend::Xgrammar,
+                decode_backend: TagBackend::Xgrammar,
+                prefill_backend: None,
                 strict_tools: false,
             },
         }
@@ -555,6 +584,8 @@ impl WorkerDecoding {
             start: labels.start,
             vocabulary: labels.vocabulary,
             backend: labels.backend,
+            decode_backend: labels.backend,
+            prefill_backend: None,
             strict_tools: labels.compiles_tags,
         }
     }
@@ -564,14 +595,18 @@ impl WorkerDecoding {
         self.policy == ConstrainedDecoding::Always && self.start == GrammarStart::FirstToken
     }
 
-    /// A prefill worker generates no token a grammar constrains.
+    /// Under PD, prefill receives the same constraint as decode, so retries must keep both roles
+    /// on compatible grammar backends.
     pub fn decides_alike(self, worker: &dyn Worker) -> bool {
-        if *worker.worker_type() == WorkerType::Prefill {
-            return true;
-        }
         let other = Self::of_worker(worker);
+        if *worker.worker_type() == WorkerType::Prefill {
+            return self.prefill_backend.map_or(
+                self.backend != TagBackend::Xgrammar || other.backend == TagBackend::Xgrammar,
+                |prefill| other.backend == prefill,
+            );
+        }
         other.policy == self.policy
-            && other.backend == self.backend
+            && other.backend == self.decode_backend
             && (self.backend == TagBackend::Xgrammar || other.start == self.start)
             && other.takes_the_whole_turn() == self.takes_the_whole_turn()
             && (!self.takes_the_whole_turn() || other.vocabulary == self.vocabulary)

@@ -11,7 +11,7 @@ use openai_protocol::{
     profile::ProviderProfile,
     worker::ConstrainedDecoding,
 };
-use smg_worker::identity::basic::Worker;
+use smg_worker::identity::basic::{RuntimeType, Worker};
 use tracing::{debug, error};
 
 use crate::routers::{
@@ -19,7 +19,7 @@ use crate::routers::{
     error,
     grpc::{
         common::stages::helpers::TagForStart,
-        context::{RequestContext, SharedComponents},
+        context::{ClientSelection, RequestContext, SharedComponents, WorkerSelection},
         regular::symphony::{
             self, Asks, Assignment, AutoRequest, PreparedConstraint, PromptReplay, Reading,
             ToolConstraint,
@@ -208,6 +208,12 @@ fn together_among<T>(
     model: &str,
     take: impl FnOnce(&ModelLabels) -> T,
 ) -> T {
+    let snapshot = components.worker_registry.model_routing_snapshot(model_id);
+    let backend = snapshot
+        .as_deref()
+        .map_or(utils::TagBackend::Xgrammar, |snapshot| {
+            snapshot.tag_backend()
+        });
     let read = |workers: &[Arc<dyn Worker>]| {
         let Names {
             tool,
@@ -219,11 +225,10 @@ fn together_among<T>(
             tool_parser: tool,
             reasoning_parser: reasoning,
             grammar_start: symphony::grammar_start_of(workers),
-            backend: symphony::backend_of(workers),
+            backend,
             vocabulary: symphony::vocabulary_of(workers),
         }
     };
-    let snapshot = components.worker_registry.model_routing_snapshot(model_id);
     match snapshot.as_deref() {
         Some(snapshot) => match snapshot.labels(model, read) {
             Some(kept) => take(kept),
@@ -402,9 +407,21 @@ pub(crate) fn decide(
     if (decided.by_policy && !decoding.strict_tools) || decided.pins_backend {
         ctx.state.constraint_decided_on = Some(decoding);
     }
-    // Symphony's assignment reads only a constraint no table built (a `json_schema` pair there is a
-    // forced call's schema), never the table's, whatever kind the backend's spelling gave it.
+    // Read only a non-table `json_schema` actually sent to the engine; where a client's non-JSON
+    // constraint overrides the forced-call fallback, keep the table's normal reader.
     let tabled = decided.constraint.map(|constraint| constraint.to_tuple());
+    let client_overrides_schema = !decided.table
+        && !decided.whole_turn
+        && tabled
+            .as_ref()
+            .is_some_and(|(kind, _)| kind == "json_schema")
+        && asks.client_overrides_forced_schema()
+        && !client_prefers_tool_constraint(ctx);
+    let tabled = if client_overrides_schema {
+        None
+    } else {
+        tabled
+    };
     let untabled = if decided.table { None } else { tabled.as_ref() };
     let provider = ctx
         .state
@@ -432,6 +449,23 @@ pub(crate) fn decide(
         assignment,
         marked_by_the_model,
     })
+}
+
+/// Only vLLM lets a forced-call `json_schema` override a client's explicit `structural_tag` /
+/// `regex` / `ebnf`; SGLang, TokenSpeed, and TRT-LLM preserve the client constraint.
+fn client_prefers_tool_constraint(ctx: &RequestContext) -> bool {
+    let runtime = match &ctx.state.clients {
+        Some(ClientSelection::Single { client }) => Some(client.runtime_type()),
+        Some(ClientSelection::Disaggregated { decode, .. }) => Some(decode.runtime_type()),
+        None => match &ctx.state.workers {
+            Some(WorkerSelection::Single { worker }) => Some(worker.metadata().spec.runtime_type),
+            Some(WorkerSelection::Disaggregated { decode, .. }) => {
+                Some(decode.metadata().spec.runtime_type)
+            }
+            None => None,
+        },
+    };
+    runtime == Some(RuntimeType::Vllm)
 }
 
 #[cfg(test)]
@@ -2782,5 +2816,89 @@ mod tests {
             .map_err(|response| response.status())
             .expect("optional framing on MiniMax M3 keeps bare JSON fallback");
         }
+    }
+
+    #[test]
+    fn pd_outlines_prefill_with_xgrammar_decode_uses_schema_fallback_not_structural_tag() {
+        let registry = Arc::new(WorkerRegistry::new());
+        let card = ModelCard::new(MODEL);
+        let prefill: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("grpc://prefill:50051")
+                .worker_type(WorkerType::Prefill)
+                .model(card.clone())
+                .label(WorkerGrammarStart::LABEL, "first_token")
+                .label(utils::TagBackend::LABEL, "outlines")
+                .build(),
+        );
+        let decode: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("grpc://decode:50051")
+                .worker_type(WorkerType::Decode)
+                .model(card)
+                .label(WorkerGrammarStart::LABEL, "first_token")
+                .label(utils::TagBackend::LABEL, "xgrammar")
+                .build(),
+        );
+        registry.register(Arc::clone(&prefill)).expect("prefill");
+        registry.register(Arc::clone(&decode)).expect("decode");
+        let comps = components_over(Arc::new(TokenizerRegistry::new()), registry);
+        let tokenizer = hiding(&["<think>", "</think>"]);
+        let chat: Arc<ChatCompletionRequest> = Arc::new(
+            serde_json::from_value(json!({
+                "model": MODEL,
+                "messages": [{"role": "user", "content": "hi"}],
+                "tool_choice": "required",
+                "tools": [{
+                    "type": "function",
+                    "function": {
+                        "name": "lookup",
+                        "parameters": {"type": "object", "properties": {"q": {"type": "string"}}},
+                    },
+                }],
+            }))
+            .expect("chat request"),
+        );
+        let tools = chat.effective_tool_list();
+        let mut ctx = RequestContext::for_chat(Arc::clone(&chat), None, MODEL.into(), comps);
+        let prep = prepare(
+            &ctx,
+            Asks::Chat(&chat),
+            &tools,
+            None,
+            PROMPT,
+            false,
+            &tokenizer,
+            "test",
+        )
+        .map_err(|r| r.status())
+        .expect("prepared");
+        assert!(
+            prep.json_schema,
+            "RoutingSnapshot::tag_backend sees outlines PD prefill and prepares json_schema fallback"
+        );
+        ctx.state.workers = Some(WorkerSelection::Disaggregated {
+            encode_assignments: None,
+            prefill,
+            decode: decode.into(),
+            runtime_type: RuntimeType::Sglang,
+        });
+        let dec = decide(
+            &mut ctx,
+            Asks::Chat(&chat),
+            &tools,
+            PROMPT,
+            prep.constraint,
+            |_| Auto {
+                request: AutoRequest::Chat(Arc::clone(&chat), ProviderProfile::Generic),
+                reasoning_open: true,
+                thought_closed: false,
+            },
+        )
+        .map_err(|r| r.status())
+        .expect("decided");
+        assert_eq!(
+            dec.tool_constraints.as_ref().map(|(k, _)| k.as_str()),
+            Some("json_schema"),
+            "PD pair with outlines prefill must never send structural_tag to prefill"
+        );
     }
 }

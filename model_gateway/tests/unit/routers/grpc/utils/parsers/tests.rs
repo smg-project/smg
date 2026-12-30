@@ -103,6 +103,53 @@ fn a_retry_takes_only_workers_that_decide_the_constraint_alike() {
 }
 
 #[test]
+fn disaggregated_decoding_merges_prefill_backend_and_pins_retries() {
+    let make = |role: WorkerType, backend: &str| -> Arc<dyn Worker> {
+        Arc::new(
+            BasicWorkerBuilder::new("grpc://engine:50051")
+                .worker_type(role)
+                .label(TagBackend::LABEL, backend)
+                .build(),
+        )
+    };
+    let xgr_pre = make(WorkerType::Prefill, "xgrammar");
+    let out_pre = make(WorkerType::Prefill, "outlines");
+    let llg_pre = make(WorkerType::Prefill, "llguidance");
+    let xgr_dec = make(WorkerType::Decode, "xgrammar");
+    let out_dec = make(WorkerType::Decode, "outlines");
+
+    let pair =
+        |prefill: &Arc<dyn Worker>, decode: &Arc<dyn Worker>| WorkerSelection::Disaggregated {
+            encode_assignments: None,
+            prefill: Arc::clone(prefill),
+            decode: Arc::clone(decode).into(),
+            runtime_type: openai_protocol::worker::RuntimeType::Sglang,
+        };
+
+    let out_pre_xgr_dec = WorkerDecoding::of(Some(&pair(&out_pre, &xgr_dec)));
+    assert_eq!(out_pre_xgr_dec.backend, TagBackend::Outlines);
+    assert!(out_pre_xgr_dec.decides_alike(&*out_pre));
+    assert!(!out_pre_xgr_dec.decides_alike(&*xgr_pre));
+    assert!(out_pre_xgr_dec.decides_alike(&*xgr_dec));
+    assert!(!out_pre_xgr_dec.decides_alike(&*out_dec));
+
+    let both_xgr = WorkerDecoding::of(Some(&pair(&xgr_pre, &xgr_dec)));
+    assert_eq!(both_xgr.backend, TagBackend::Xgrammar);
+    assert!(both_xgr.decides_alike(&*xgr_pre));
+    assert!(!both_xgr.decides_alike(&*out_pre));
+    assert!(both_xgr.decides_alike(&*xgr_dec));
+
+    let xgr_pre_out_dec = WorkerDecoding::of(Some(&pair(&xgr_pre, &out_dec)));
+    assert_eq!(xgr_pre_out_dec.backend, TagBackend::Outlines);
+    assert!(xgr_pre_out_dec.decides_alike(&*xgr_pre));
+    assert!(!xgr_pre_out_dec.decides_alike(&*out_pre));
+    assert!(xgr_pre_out_dec.decides_alike(&*out_dec));
+
+    let llg_pre_out_dec = WorkerDecoding::of(Some(&pair(&llg_pre, &out_dec)));
+    assert_eq!(llg_pre_out_dec.backend, TagBackend::Llguidance);
+}
+
+#[test]
 fn a_strict_tool_takes_a_grammar_under_auto_where_every_engine_sent_it_compiles_one() {
     let compiles = ("structural_tag_vocabulary", "xgrammar-0.2.7");
     let always = ("constrained_decoding", "always");
