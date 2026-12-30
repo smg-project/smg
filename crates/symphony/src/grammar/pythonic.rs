@@ -147,6 +147,8 @@ fn calls_joined(dialect: Dialect, tools: &[&Tool], count: Count<'_>, between: &s
     count.calls_between(one_call, between)
 }
 
+/// An open call is a tag, not a sequence: xgrammar 0.1.33 refuses an element of any length that
+/// does not end its sequence.
 fn call(name: &str, parameters: &Value, values: Values) -> Grammar {
     match known_arguments(parameters, values) {
         Some(known) => Grammar::Sequence(vec![
