@@ -217,6 +217,20 @@ mod tests {
         assert!(rendered.continued_final_message);
         assert_eq!(rendered.text, expected);
 
+        let clocked = format!("{{{{- strftime_now('%s%f') -}}}}{RELOCATED_CALLS}");
+        let (prompt, continued) = ChatTemplateState::new(Some(clocked))
+            .unwrap()
+            .apply_with_continuation(
+                &messages,
+                ChatTemplateParams {
+                    continue_final_message: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(continued, "clocked prompt fell back: {prompt}");
+        assert!(prompt.ends_with(expected), "{prompt}");
+
         let drops_text = "{%- for m in messages -%}<|im_start|>{{ m.role }}\n\
             {%- if m.tool_calls -%}<|call|>CONTINUE_FINAL_MESSAGE_TAG \
             {%- else -%}{{ m.content }}{%- endif -%}<|im_end|>\n{%- endfor -%}\
@@ -224,6 +238,7 @@ mod tests {
         for (template, text) in [
             (ANSWER_ONLY, "<think>Asked.</think>The weather"),
             (drops_text, "Checking now."),
+            (drops_text, "<|cal"),
         ] {
             let (fallback, continued) = ChatTemplateState::new(Some(template.to_string()))
                 .unwrap()
@@ -238,6 +253,34 @@ mod tests {
             assert!(!continued, "must not continue: {fallback}");
             assert!(fallback.ends_with(text));
         }
+
+        let probe_refuses = "{%- for m in messages -%}<|im_start|>{{ m.role }}\n\
+            {%- if m.role == 'assistant' and not m.tool_calls -%}{{ raise_exception('tool_calls required') }}\
+            {%- elif m.role == 'assistant' and 'CONTINUE_FINAL_MESSAGE_TAG_' in m.content -%}{{ raise_exception('probe refused') }}\
+            {%- elif m.role == 'assistant' -%}<|call|>CONTINUE_FINAL_MESSAGE_TAG \
+            {%- else -%}{{ m.content }}{%- endif -%}<|im_end|>\n{%- endfor -%}";
+        let err = ChatTemplateState::new(Some(probe_refuses.to_string()))
+            .unwrap()
+            .apply_with_continuation(
+                &chat(json!({
+                    "content": "Checking now.",
+                    "tool_calls": [call],
+                    "reasoning_content": "Asked."
+                })),
+                ChatTemplateParams {
+                    continue_final_message: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap_err();
+        let text = err.to_string();
+        assert!(
+            text.contains("the final message does not appear in the rendered chat")
+                && text.contains("reasoning_content")
+                && !text.contains("tool_calls required")
+                && !text.contains("probe refused"),
+            "{text}"
+        );
     }
 
     #[test]

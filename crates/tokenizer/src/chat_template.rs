@@ -1078,7 +1078,7 @@ pub struct ChatTemplateParams<'a> {
     pub now: Option<DateTime<FixedOffset>>,
     /// Leave the final message open for the model to continue, as
     /// transformers' `continue_final_message` does: the conversation is
-    /// rendered with that message and cut right after its text. Not
+    /// rendered with that message and cut after its text or relocated calls. Not
     /// compatible with `add_generation_prompt`. Where the template cannot
     /// continue the message, its text follows the generation prompt instead
     /// (`ChatTemplateOutput::continued_final_message` says which happened),
@@ -5503,19 +5503,15 @@ fn tag_final_message(message: &mut JsonValue, marker: &str) -> Result<()> {
 /// there (whitespace aside), so the cut belongs to the final message;
 /// transformers only checks that the text appears somewhere in the prompt.
 fn cut_at_final_message(
-    rendered: &mut String,
+    mut rendered: String,
     text: &str,
     marker: &str,
     marked: bool,
-    relocated_after: Option<&str>,
-) -> Result<()> {
+) -> Result<String> {
     let tag_at = rendered
         .rfind(marker.trim_end())
         .filter(|&at| {
             let prefix = &rendered[..at];
-            if let Some(base) = relocated_after {
-                return prefix.starts_with(base);
-            }
             if !marked {
                 let text = text.trim_matches(python_isspace);
                 return prefix.trim_end_matches(python_isspace).ends_with(text);
@@ -5540,13 +5536,27 @@ fn cut_at_final_message(
     } else {
         rendered[..tag_at].trim_end_matches(python_isspace).len()
     };
-    if marked && !marks::are_balanced(&rendered[..cut]) {
+    rendered.truncate(cut);
+    if marked && !marks::are_balanced(&rendered) {
         return Err(anyhow!(
             "marked continuation produced unbalanced control marks"
         ));
     }
-    rendered.truncate(cut);
-    Ok(())
+    Ok(rendered)
+}
+
+/// Verify a relocated continuation marker with an end-of-text sentinel while keeping tool calls.
+fn probe_relocated(rendered: &str, text: &str, marker: &str, marked: bool, probe: &str) -> bool {
+    let (tag, sent) = (marker.trim_end(), format!("{}_", marker.trim_end()));
+    let Some(at) = probe.rfind(&sent) else {
+        return false;
+    };
+    let (end, after) = (at + sent.len(), &probe[at + sent.len()..]);
+    let mid = rendered
+        .strip_prefix(probe[..at].trim_end_matches(python_isspace))
+        .and_then(|r| r.strip_suffix(after));
+    mid.is_some_and(|m| after.contains(tag) && m.chars().all(python_isspace))
+        && cut_at_final_message(probe[..end].to_string(), text, &sent, marked).is_ok()
 }
 
 /// Render with the final message left open, following transformers'
@@ -5556,7 +5566,7 @@ fn cut_at_final_message(
 /// Where transformers raises instead (no text to continue, the template
 /// fails on the message, or the text never reaches the prompt, as with a
 /// template that renders no assistant turns), or would cut anywhere but
-/// right after the final message's text, the message is left out and
+/// after the final text (or its relocated calls), the message is left out and
 /// its text appended after the generation prompt, which is how every
 /// continued message rendered before. Speech-recognition prompts rely on
 /// this: their forced-language prefill follows a generation prompt the
@@ -5609,10 +5619,8 @@ pub(crate) fn continue_final_message(
                 .ok_or_else(|| anyhow!("the final message has no text to continue"))?;
             let mut tagged = last.clone();
             tag_final_message(&mut tagged, &marker)?;
-            let has_calls = last
-                .get("tool_calls")
-                .and_then(JsonValue::as_array)
-                .is_some_and(|calls| !calls.is_empty());
+            let calls = last.get("tool_calls").and_then(JsonValue::as_array);
+            let has_calls = calls.is_some_and(|c| !c.is_empty());
             let params = ChatTemplateParams {
                 continue_final_message: false,
                 now: params.now.or_else(|| has_calls.then(render_instant)),
@@ -5620,23 +5628,24 @@ pub(crate) fn continue_final_message(
             };
             let mut tagged_messages = head.to_vec();
             tagged_messages.push(tagged);
-            let mut rendered = render(&tagged_messages, ChatTemplateParams { ..params })?;
-            if let Err(err) = cut_at_final_message(&mut rendered, text, &marker, marked, None) {
-                if !has_calls || !rendered.contains(marker.trim_end()) {
+            let rendered = render(&tagged_messages, ChatTemplateParams { ..params })?;
+            if !has_calls {
+                return cut_at_final_message(rendered, text, &marker, marked);
+            }
+            cut_at_final_message(rendered.clone(), text, &marker, marked).or_else(|err| {
+                if !rendered.contains(marker.trim_end()) {
                     return Err(err);
                 }
-                if let Some(obj) = tagged_messages
-                    .last_mut()
-                    .and_then(JsonValue::as_object_mut)
-                {
-                    obj.remove("tool_calls");
+                tagged_messages[head.len()] = last.clone();
+                let sent = format!("{}_{marker}", marker.trim_end());
+                tag_final_message(&mut tagged_messages[head.len()], &sent)?;
+                let probe = render(&tagged_messages, params)
+                    .inspect_err(|e| tracing::debug!(%e, "continuation probe failed"));
+                if !probe.is_ok_and(|p| probe_relocated(&rendered, text, &marker, marked, &p)) {
+                    return Err(err);
                 }
-                let mut base = render(&tagged_messages, params)?;
-                cut_at_final_message(&mut base, text, &marker, marked, None)?;
-                let prefix = base.trim_end_matches(python_isspace);
-                cut_at_final_message(&mut rendered, text, &marker, marked, Some(prefix))?;
-            }
-            Ok(rendered)
+                cut_at_final_message(rendered, "", &marker, marked)
+            })
         })();
         match continued {
             Ok(prompt) => return Ok((prompt, true)),
