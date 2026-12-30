@@ -298,8 +298,9 @@ async fn cancel_registration_marked(
         return Ok(Some(1));
     }
     // A mark that is gone was taken by the job or by its end. With the id released as well, that
-    // job ended without a worker: this `DELETE` ended the registration.
-    let taken = !queue.take_back_cancel_mark(worker_id);
+    // job ended without a worker: this `DELETE` ended the registration. One answered `404`, or
+    // that fails, leaves the failure kept under the id to its poster.
+    let taken = !queue.take_back_cancel_mark(worker_id, matches!(found, Ok(Some(_))));
     Ok(match found? {
         None if taken => Some(1),
         found => found,

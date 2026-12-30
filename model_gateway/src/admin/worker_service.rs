@@ -966,18 +966,25 @@ impl WorkerService {
 
         #[cfg(test)]
         registration_hold::honour(worker_id.as_str()).await;
+        // While a registration is in flight, the ranks can be its own. The removal waits for its
+        // end, and then takes the group if it is this id's.
+        let standing = if in_flight {
+            Vec::new()
+        } else {
+            find_workers_by_url(&self.worker_registry, &url)
+        };
         // The removal is pinned by id at no revision: a worker rebuilt under its id meanwhile still
         // goes, one registered under a fresh id stays.
-        let mut entries = find_workers_by_url(&self.worker_registry, &url)
+        let mut entries = standing
             .into_iter()
             .filter_map(|worker| {
                 let id = self.worker_registry.get_id_by_url(worker.url())?;
                 Some((id.as_str().to_string(), None))
             })
             .collect::<HashMap<String, Option<u64>>>();
-        // These can be another registration's: once the id is given back, or while one is in
-        // flight. The removal waits for its end, and then takes the group if it is this id's.
-        if in_flight || self.worker_registry.get_url_by_id(&worker_id).is_none() {
+        // Read after the ranks: once the id is given back, they are another registration's.
+        let named = self.worker_registry.get_id_by_url_or_reservation(&url);
+        if named.as_ref() != Some(&worker_id) {
             entries.clear();
         }
         entries.extend(in_flight.then(|| (WorkerRemovalRequest::group_pin(&worker_id), None)));

@@ -1180,6 +1180,29 @@ async fn a_delete_whose_mark_the_job_took_ended_the_registration_of_the_released
     );
 }
 
+/// The job keeps its failure, gives its id back and ends between the `DELETE`'s first listing and
+/// its mark.
+#[tokio::test]
+async fn a_delete_that_finds_the_id_given_back_leaves_the_failure_kept_under_it() {
+    use crate::app_context::testing::live_app_context;
+    let url = "http://127.0.0.1:9";
+    let context = live_app_context();
+    let queue = context.worker_job_queue.get().expect("the queue");
+    let id = context.worker_registry.reserve_id_for_url(url);
+    let failure = JobStatus::failed(Job::REGISTRATION_TYPE, url, "refused".to_string());
+    QueueTest::state(queue)
+        .status_map
+        .insert(id.as_str().to_string(), failure);
+    context.worker_registry.release_reservation_if_id(url, &id);
+    queue.set_cancel_mark(&id);
+    let ended = cancel_registration_marked(queue, &context, url, &id).await;
+    assert_eq!(ended, Ok(None), "the `DELETE` is answered `404`");
+
+    let shown = context.worker_service.get_worker(id.as_str()).ok();
+    let shown = shown.and_then(|read| read.0.job_status);
+    assert_eq!(shown.map(|status| status.status).as_deref(), Some("failed"));
+}
+
 #[tokio::test]
 async fn a_delete_ends_nothing_for_a_released_id_and_marks_the_job_of_its_own() {
     use crate::app_context::testing::live_app_context;
@@ -2859,9 +2882,11 @@ async fn a_groups_id_stays_while_a_rank_stands_after_its_removal() {
         registered.expect("a rank registers")
     };
     let first = register(0);
+    // What `delete_worker` pins while a registration is in flight.
+    let pins = [id.as_str().to_owned(), WorkerRemovalRequest::group_pin(&id)];
     let removal = Job::RemoveWorker {
         url: base.to_string(),
-        expected_revisions: Some([(WorkerRemovalRequest::group_pin(&id), None)].into()),
+        expected_revisions: Some(pins.into_iter().map(|pin| (pin, None)).collect()),
         asker: WorkerJobAsker::Api,
     };
     let no_marks = DashSet::new();

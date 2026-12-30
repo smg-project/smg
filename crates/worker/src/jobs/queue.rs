@@ -872,11 +872,12 @@ impl<H: JobHost> JobQueue<H> {
 
     /// Takes back the mark one `DELETE` set for this id.
     pub fn clear_cancel_mark(&self, id: &WorkerId) {
-        self.take_back_cancel_mark(id);
+        self.take_back_cancel_mark(id, false);
     }
 
     /// As [`Self::clear_cancel_mark`]; `false` when the job, or the job's end, had taken the mark.
-    pub fn take_back_cancel_mark(&self, id: &WorkerId) -> bool {
+    /// An `accepted` `DELETE` takes the failure kept under the id along with a mark that stood.
+    pub fn take_back_cancel_mark(&self, id: &WorkerId, accepted: bool) -> bool {
         let Entry::Occupied(mut count) = self.mark_holders.entry(id.clone()) else {
             return false;
         };
@@ -884,7 +885,11 @@ impl<H: JobHost> JobQueue<H> {
         if *count.get() > 0 {
             return self.cancelled_before_start.contains(id);
         }
-        let stood = Self::end_mark(&self.status_map, &self.cancelled_before_start, id);
+        let stood = if accepted {
+            Self::end_mark(&self.status_map, &self.cancelled_before_start, id)
+        } else {
+            self.cancelled_before_start.remove(id).is_some()
+        };
         count.remove();
         stood
     }
