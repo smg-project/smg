@@ -2,7 +2,7 @@
 //! groups evict independently.
 
 use std::{
-    collections::HashMap,
+    collections::{hash_map::Entry, BTreeMap, HashMap},
     sync::{
         atomic::{AtomicUsize, Ordering},
         Arc,
@@ -26,6 +26,9 @@ const COPIES_CAP: u8 = 8;
 
 /// The index may never accept blocks from another rank or below the block of record.
 const PENDING_CAP: usize = 1 << 20;
+
+/// The wait's last slots go to the newest blocks, whose main store is likely to come next.
+const NEWEST_CAP: usize = 1 << 16;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GroupKind {
@@ -99,18 +102,71 @@ struct Named {
     mask: u16,
 }
 
+/// The groups that hold a block without a name, and its turn in `Newest` (0 if none).
+struct Waiting {
+    mask: u16,
+    turn: u64,
+}
+
+/// The newest blocks that wait, by turn. One that leaves the wait leaves here too.
+#[derive(Default)]
+struct Newest {
+    turn: u64,
+    blocks: BTreeMap<u64, SequenceHash>,
+}
+
+impl Newest {
+    fn join(&mut self, hash: SequenceHash, mut set_turn: impl FnMut(SequenceHash, u64)) -> u64 {
+        let turn = match self.turn.checked_add(1) {
+            Some(next) => next,
+            None => {
+                let mut fresh = BTreeMap::new();
+                let mut n = 0u64;
+                for (_, old) in std::mem::take(&mut self.blocks) {
+                    n += 1;
+                    fresh.insert(n, old);
+                    set_turn(old, n);
+                }
+                self.blocks = fresh;
+                n + 1
+            }
+        };
+        self.turn = turn;
+        self.blocks.insert(turn, hash);
+        if self.blocks.len() > NEWEST_CAP {
+            self.blocks.pop_first();
+        }
+        turn
+    }
+
+    fn leave(&mut self, waiting: &Waiting) {
+        if waiting.turn != 0 {
+            self.blocks.remove(&waiting.turn);
+        }
+    }
+
+    fn take_oldest(&mut self) -> Option<SequenceHash> {
+        self.blocks.pop_first().map(|(_, hash)| hash)
+    }
+}
+
 #[derive(Default)]
 struct Memberships {
     groups: Vec<Group>,
     by_engine: KeyedMap<SequenceHash, Named>,
     lingering: KeyedMap<SequenceHash, Named>,
     retained: KeyedMap<SequenceHash, u16>,
-    pending: KeyedMap<SequenceHash, u16>,
+    pending: KeyedMap<SequenceHash, Waiting>,
+    newest: Newest,
     dropped: u64,
     unnamed: u64,
     incomplete: bool,
-    /// Duplicate copies beyond the first per worker hash and group.
+    /// The groups that named no width since the last clear.
+    old_widths: u16,
+    /// Duplicate copies beyond the first per worker hash and group (named and lingering).
     extra_copies: KeyedMap<(SequenceHash, u8), u8>,
+    /// Duplicate copies beyond the first for blocks waiting in `pending`.
+    pending_extra: KeyedMap<(SequenceHash, u8), u8>,
     /// Extra worker hashes beyond the first retaining a group at the same prefix.
     shared_holders: KeyedMap<(SequenceHash, u8), usize>,
 }
@@ -175,11 +231,77 @@ impl Memberships {
         let fresh = mask & !named.mask;
         named.mask |= mask;
         self.add_prefix_bits(prefix, fresh);
-        for group in bits(again) {
-            let extra = self.extra_copies.entry((hash, group as u8)).or_insert(0);
-            *extra = extra.saturating_add(1).min(COPIES_CAP - 1);
+        if again != 0 {
+            count_again(&mut self.extra_copies, hash, again);
         }
         true
+    }
+
+    /// Queues one copy for each selected group; in a full wait the oldest late block goes. The copies of a
+    /// waiting block are counted as a placed one's are, and stay counted when it is placed.
+    #[inline(always)]
+    fn pend(&mut self, hash: SequenceHash, mask: u16) {
+        let late = self.pending.len() >= PENDING_CAP - NEWEST_CAP;
+        let turn = if late && !self.pending.contains_key(&hash) {
+            self.join_late(hash)
+        } else {
+            0
+        };
+        let waiting = self.pending.entry(hash);
+        let waiting = waiting.or_insert(Waiting { mask: 0, turn });
+        let again = waiting.mask & mask;
+        waiting.mask |= mask;
+        if again != 0 {
+            count_again(&mut self.pending_extra, hash, again);
+        }
+    }
+
+    #[cold]
+    fn join_late(&mut self, hash: SequenceHash) -> u64 {
+        if self.pending.len() >= PENDING_CAP {
+            if let Some(oldest) = self.newest.take_oldest() {
+                if let Some(dropped) = self.pending.remove(&oldest) {
+                    for group in bits(dropped.mask) {
+                        self.pending_extra.remove(&(oldest, group as u8));
+                    }
+                }
+                self.dropped += 1;
+            }
+        }
+        let pending = &mut self.pending;
+        self.newest.join(hash, |old, turn| {
+            if let Some(waiting) = pending.get_mut(&old) {
+                waiting.turn = turn;
+            }
+        })
+    }
+}
+
+fn count_again(
+    extra_copies: &mut KeyedMap<(SequenceHash, u8), u8>,
+    hash: SequenceHash,
+    again: u16,
+) {
+    for group in bits(again) {
+        let extra = extra_copies.entry((hash, group as u8)).or_insert(0);
+        *extra = extra.saturating_add(1).min(COPIES_CAP - 1);
+    }
+}
+
+fn transfer_copies(
+    from: &mut KeyedMap<(SequenceHash, u8), u8>,
+    to: &mut KeyedMap<(SequenceHash, u8), u8>,
+    hash: SequenceHash,
+    mask: u16,
+) {
+    if from.is_empty() {
+        return;
+    }
+    for group in bits(mask) {
+        if let Some(copies) = from.remove(&(hash, group as u8)) {
+            let dst = to.entry((hash, group as u8)).or_insert(0);
+            *dst = dst.saturating_add(copies).min(COPIES_CAP - 1);
+        }
     }
 }
 
@@ -188,6 +310,9 @@ fn take_copies(
     hash: SequenceHash,
     present: u16,
 ) -> u16 {
+    if extra_copies.is_empty() {
+        return present;
+    }
     let mut gone = 0u16;
     for group in bits(present) {
         if let Some(extra) = extra_copies.get_mut(&(hash, group as u8)) {
@@ -236,6 +361,10 @@ impl WorkerGroups {
             if group.kind == GroupKind::Unknown || kind != GroupKind::Unknown {
                 group.kind = kind;
             }
+        }
+        if width > 0 && inner.old_widths & mask_of(index) != 0 {
+            inner.old_widths &= !mask_of(index);
+            group.width = 0;
         }
         group.width = group.width.max(width);
     }
@@ -288,9 +417,17 @@ impl WorkerGroups {
                 None => 0,
             };
             inner.by_engine.insert(hash, Named { prefix, mask });
-            if let Some(pending) = inner.pending.remove(&hash) {
-                inner.place_mask(hash, pending);
-                for group in bits(pending) {
+            if let Some(waiting) = inner.pending.remove(&hash) {
+                inner.newest.leave(&waiting);
+                let mask = waiting.mask;
+                inner.place_mask(hash, mask);
+                transfer_copies(
+                    &mut inner.pending_extra,
+                    &mut inner.extra_copies,
+                    hash,
+                    mask,
+                );
+                for group in bits(mask) {
                     let at = inner.group_at(group);
                     inner.groups[at].placed += 1;
                 }
@@ -336,11 +473,7 @@ impl WorkerGroups {
                 placed += 1;
             } else {
                 unplaced += 1;
-                if inner.pending.len() < PENDING_CAP || inner.pending.contains_key(&hash) {
-                    *inner.pending.entry(hash).or_insert(0) |= mask;
-                } else {
-                    inner.dropped += 1;
-                }
+                inner.pend(hash, mask);
             }
         }
         for group in bits(mask) {
@@ -371,10 +504,12 @@ impl WorkerGroups {
                 }
                 (prefix, gone)
             } else {
-                if let Some(waiting) = inner.pending.get_mut(&hash) {
-                    *waiting &= !mask;
-                    if *waiting == 0 {
-                        inner.pending.remove(&hash);
+                if let Entry::Occupied(mut waiting) = inner.pending.entry(hash) {
+                    let present = waiting.get().mask & mask;
+                    let gone = take_copies(&mut inner.pending_extra, hash, present);
+                    waiting.get_mut().mask &= !gone;
+                    if waiting.get().mask == 0 {
+                        inner.newest.leave(&waiting.remove());
                     }
                 }
                 continue;
@@ -383,52 +518,59 @@ impl WorkerGroups {
         }
     }
 
-    /// An empty cache restores completeness.
+    /// An empty cache restores completeness. The next width that a group names replaces its old one,
+    /// since another engine may fill the cache.
     pub fn clear(&self) {
         let inner = &mut *self.inner.write();
+        inner.old_widths = u16::MAX;
         inner.by_engine.clear();
         inner.lingering.clear();
         inner.retained.clear();
         inner.pending.clear();
+        inner.newest = Newest::default();
         inner.extra_copies.clear();
+        inner.pending_extra.clear();
         inner.shared_holders.clear();
         inner.incomplete = false;
     }
 
-    /// Pending bits cannot represent extra copies, so those counts are discarded.
+    /// The blocks the groups hold wait for new names, with their copies.
     pub fn restarted(&self) {
         let inner = &mut *self.inner.write();
-        for (hash, named) in inner.by_engine.drain().chain(inner.lingering.drain()) {
-            if named.mask != 0 {
-                if inner.pending.len() < PENDING_CAP || inner.pending.contains_key(&hash) {
-                    *inner.pending.entry(hash).or_insert(0) |= named.mask;
-                } else {
-                    inner.dropped += 1;
-                }
+        let mut named = std::mem::take(&mut inner.by_engine);
+        let mut lingering = std::mem::take(&mut inner.lingering);
+        for (hash, Named { mask, .. }) in named.drain().chain(lingering.drain()) {
+            if mask != 0 {
+                inner.pend(hash, mask);
+                transfer_copies(
+                    &mut inner.extra_copies,
+                    &mut inner.pending_extra,
+                    hash,
+                    mask,
+                );
             }
         }
+        (inner.by_engine, inner.lingering) = (named, lingering);
         inner.retained.clear();
         inner.extra_copies.clear();
         inner.shared_holders.clear();
         inner.incomplete = false;
     }
 
-    /// For a nonzero mask, queue worker hashes for [`Self::main_stored`].
+    /// For a nonzero mask, queue one copy of each worker hash for [`Self::main_stored`]. Returns how
+    /// many wait at no other block's cost.
     pub fn waiting(&self, mask: u16, hashes: &[SequenceHash]) -> usize {
         if mask == 0 {
             return 0;
         }
         let inner = &mut *self.inner.write();
-        let mut waiting = 0;
+        let dropped = inner.dropped;
+        let room = PENDING_CAP.saturating_sub(inner.pending.len());
+        inner.pending.reserve(hashes.len().min(room));
         for &hash in hashes {
-            if inner.pending.len() < PENDING_CAP || inner.pending.contains_key(&hash) {
-                *inner.pending.entry(hash).or_insert(0) |= mask;
-                waiting += 1;
-            } else {
-                inner.dropped += 1;
-            }
+            inner.pend(hash, mask);
         }
-        waiting
+        hashes.len() - (inner.dropped - dropped) as usize
     }
 
     /// Pass the number of main blocks already indexed when the view was created.
@@ -457,7 +599,7 @@ impl WorkerGroups {
         self.inner.read().pending.len()
     }
 
-    /// Blocks refused at the pending limit.
+    /// Blocks that lost their place at the pending limit.
     pub fn dropped_blocks(&self) -> u64 {
         self.inner.read().dropped
     }
@@ -552,8 +694,12 @@ fn mask_of(index: u32) -> u16 {
     bit_of(index).unwrap_or(0)
 }
 
-fn bits(mask: u16) -> impl Iterator<Item = u32> {
-    (0..MAX_GROUPS).filter(move |group| mask & (1 << group) != 0)
+fn bits(mut mask: u16) -> impl Iterator<Item = u32> {
+    (0..MAX_GROUPS).map_while(move |_| {
+        let group = mask.trailing_zeros();
+        mask &= mask.checked_sub(1)?;
+        Some(group)
+    })
 }
 
 /// One model's views by interned worker ID.
