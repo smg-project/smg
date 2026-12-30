@@ -191,8 +191,8 @@ It also covers a gateway whose stream ends, and how a policy spec is updated.
 
 ### A gateway's session
 
-- The session expects `Hello` as its first frame, with a matching principal and protocol 2 or 3 in range.
-  A gateway that speaks protocol 1 alone is refused: upgrade it before its controller.
+- The session expects `Hello` as its first frame, with a matching principal and protocol 3 or 4 in range.
+  A gateway that speaks protocol 2 or earlier alone is refused: upgrade it before its controller.
 
 - For the count of gateways that a controller's frames state, either order of an upgrade is safe.
   A gateway older than the field reads past it.
@@ -511,8 +511,8 @@ Two rules keep one lease standing for one request.
   No gateway could use them.
 
 - **A request asked again.**
-  A gateway whose stream ended sends each unanswered request again and marks it `again` (`DecideRequest.again` in [`contracts`](../contracts)).
-  The controller ends the lease of the earlier ask at once, where it still waits for a dispatch, and decides the request anew.
+  After a stream ends, a gateway resends each unanswered request other than a `DecideRequest.mirror` copy with `DecideRequest.again` ([`contracts`](../contracts)).
+  The controller ends any waiting lease and decides anew; a copy keeps no retry marker and ends no lease.
 
 What a gateway must hold to:
 

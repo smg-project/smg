@@ -19,8 +19,8 @@ use parking_lot::{Mutex, MutexGuard};
 
 use super::{
     booked::{Booked, Left, DECODES, FIRST},
-    fits, has_room, over_bit, Admitted, BandEntries, LoadLimitRule, LoadLimits, Part, WorkerLoad,
-    WAITS,
+    fits, has_room, over_bit, Admitted, BandEntries, DeferredPayloads, LoadDefer, LoadLimitRule,
+    LoadLimits, Part, WorkerLoad, WAITS,
 };
 use crate::{
     document::spec::QueuePreemptible,
@@ -1057,6 +1057,8 @@ impl LoadLimits {
         if !scan_open && arrival.is_some_and(|(_, pools)| open_pools(pools) != 0) {
             return PutOut::OffPath;
         }
+        let mut p = DeferredPayloads::default();
+        let _defer = self.reads_in_flight().then(|| LoadDefer::enter(&mut p));
         // Read anew at each look: a dispatch between the two can take the room it saw.
         let untaken = || {
             arrival.map_or(0, |(part, pools)| {
