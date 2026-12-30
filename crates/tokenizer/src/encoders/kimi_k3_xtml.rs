@@ -493,12 +493,15 @@ const TOOLS_WRAPPER_SEGMENTS: usize = 2;
 const EMPTY_CALL_SEGMENTS: usize = 6;
 /// Segments per structured object argument (`<argument>...</argument>`).
 const OBJECT_ARG_SEGMENTS: usize = 7;
+/// Cap on speculative key separators counted in one stringified JSON tool call,
+/// bounding single-call reservation when nested objects or arrays carry many keys.
+const MAX_STR_CALL_KEY_ESTIMATE: usize = 4;
 
 /// Expected `render_xtml_cow` segment count before power-of-two rounding: 3 per internal
 /// directive, 2 for generation opener, 1 for prefill, 3 per plain non-assistant turn, 5/8
 /// per plain assistant turn (chat/thinking), plus `tool_bonus` (`+4` per named turn,
 /// extra content-array parts, `+3` + content + `+2` past 16 per tool result, `2` per
-/// wrapper, `6 + 7*keys` per call, `+2` at `17+`).
+/// wrapper, `6 + 7*keys` per call with strings capped at `MAX_STR_CALL_KEY_ESTIMATE`).
 fn raw_segment_estimate(
     messages: &[Value],
     directives: usize,
@@ -1826,7 +1829,7 @@ fn tool_calls_bonus(calls: &[Value], limit: usize) -> usize {
                         .filter(|&p| {
                             p > 0 && bytes[p - 1] == b'"' && (p < 2 || bytes[p - 2] != b'\\')
                         })
-                        .take(limit)
+                        .take(limit.min(MAX_STR_CALL_KEY_ESTIMATE))
                         .count()
                         .max(1);
                     EMPTY_CALL_SEGMENTS.saturating_add(keys.saturating_mul(OBJECT_ARG_SEGMENTS))
