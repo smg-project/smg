@@ -204,10 +204,14 @@ async fn a_gateway_deciding_alone_steers_around_and_sheds_controller_published_o
             tell_with_overload(&store, &holder, &url_b, Overload::default());
 
             let app = gateway_with_workers(address, &[&url_a, &url_b]).await;
-            let engine = app.policy_registry.engine().expect("engine");
             let expected_digest = store.with_snapshot(|world| world.spec().digest());
             until("pushed spec applied", || {
-                spec_applied(engine, |spec| spec.digest() == expected_digest)
+                app.policy_registry
+                    .engine()
+                    .expect("engine")
+                    .spec()
+                    .digest()
+                    == expected_digest
             })
             .await;
             until("controller published overload verdicts", || {
@@ -501,10 +505,14 @@ async fn session_loss_clears_followed_overload_so_an_outage_does_not_shed_idle_w
         tell_with_overload(&store, &holder, &url, Overload::default());
 
         let app = gateway_with_workers(address, &[&url]).await;
-        let engine = app.policy_registry.engine().expect("engine");
         let expected_digest = store.with_snapshot(|world| world.spec().digest());
         until("pushed spec applied", || {
-            spec_applied(engine, |spec| spec.digest() == expected_digest)
+            app.policy_registry
+                .engine()
+                .expect("engine")
+                .spec()
+                .digest()
+                == expected_digest
         })
         .await;
         until("controller published overload", || {
@@ -569,10 +577,14 @@ async fn quiet_reconnect_restores_followed_overload_without_any_status_event() {
         tell_with_overload(&store, &holder, &url, Overload::default());
 
         let app = gateway_with_workers(address, &[&url]).await;
-        let engine = app.policy_registry.engine().expect("engine");
         let expected_digest = store.with_snapshot(|world| world.spec().digest());
         until("pushed spec applied", || {
-            spec_applied(engine, |spec| spec.digest() == expected_digest)
+            app.policy_registry
+                .engine()
+                .expect("engine")
+                .spec()
+                .digest()
+                == expected_digest
         })
         .await;
         until("controller published overload", || {

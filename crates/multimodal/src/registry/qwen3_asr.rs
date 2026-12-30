@@ -16,7 +16,9 @@ use crate::{
 /// Qwen3-ASR's implementation of [`crate::registry::transcription`]: its model names, languages,
 /// prompt sanitizing and output framing.
 pub mod transcription {
-    use crate::registry::transcription::{PromptTooLong, TranscriptionFamily, UnsupportedLanguage};
+    use crate::registry::transcription::{
+        has_ascii_ci, PromptTooLong, TranscriptionFamily, UnsupportedLanguage,
+    };
 
     pub(crate) struct Qwen3Asr;
 
@@ -86,8 +88,7 @@ pub mod transcription {
     ];
 
     pub(crate) fn is_qwen3_asr_identifier(value: &str) -> bool {
-        let value = value.to_ascii_lowercase();
-        value.contains("qwen3-asr") || value.contains("qwen3_asr")
+        has_ascii_ci(value, "qwen3-asr") || has_ascii_ci(value, "qwen3_asr")
     }
 
     /// Strip control tokens and the [`ASR_TEXT_TAG`] to a fixpoint, so a prompt cannot smuggle
@@ -169,6 +170,8 @@ pub mod transcription {
         fn recognizes_family_identifiers() {
             assert!(is_qwen3_asr_identifier("Qwen/Qwen3-ASR-1.7B"));
             assert!(is_qwen3_asr_identifier("/models/qwen3_asr_0.6b"));
+            assert!(is_qwen3_asr_identifier("α/QWEN3-asr/β"));
+            assert!(!is_qwen3_asr_identifier(""));
             assert!(!is_qwen3_asr_identifier("Qwen/Qwen3-Omni-30B-A3B-Thinking"));
         }
 
