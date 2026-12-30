@@ -623,20 +623,20 @@ It is read from the engine at each scrape.
 
 ### Copies of a shadow
 
-Three series compare both sides of a binding's [`shadow`](policy-spec.md#a-shadow), by `model`, `binding` and `side` (`live` or `shadow`).
-Both sides are recorded only for requests whose copy was sent.
+Three series compare both sides of a binding's [`shadow`](policy-spec.md#a-shadow) on streamed requests, by `model`, `binding` and `side` (`live` or `shadow`).
+Both sides are recorded only for streamed requests whose copy was sent.
 `binding` is the binding's position in the policy spec from 0, and `15` stands for every binding from the sixteenth on.
 
 | Series | What it holds |
 |---|---|
-| `smg_mirror_answers_total{model,binding,side,outcome}` | Answers for copied requests, where `outcome` is `ok`, `error` or `cut`. |
+| `smg_mirror_answers_total{model,binding,side,outcome}` | Answers for copied streamed requests, where `outcome` is `ok`, `error` or `cut`. |
 | `smg_mirror_first_token_seconds{model,binding,side}` | Time to first token of clean streamed answers, on the fine first-token buckets. |
-| `smg_mirror_duration_seconds{model,binding,side}` | Whole generation time of clean answers, streamed or collected, from each side's send. |
+| `smg_mirror_duration_seconds{model,binding,side}` | Whole generation time of clean streamed answers, from each side's send. |
 
 When the live client leaves before its first send ends, the copy is cut too, and both sides count `cut` with no time.
 That holds even where the copy finished first.
 A copy cut by a worker change counts `cut` on `shadow` and `worker_changed` in `smg_mirror_dropped_total`.
-Collected 2xx `shadow` answers are drained without buffering, so an in-body JSON error on one counts `ok`.
+Non-streamed (collected) requests are still copied and cut with the client, but are not recorded in these three series (#ISSUE_COLLECTED_ANSWERS).
 
 `smg_mirror_dropped_total{binding,reason}` counts copies the gateway did not send or ended early from a worker error or replacement.
 Client disconnects are not counted here: one after send counts `cut` above, and one before send is not counted.

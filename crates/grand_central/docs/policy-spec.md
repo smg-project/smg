@@ -2784,7 +2784,7 @@ To keep it from such a worker, register the worker by `POST /workers` with a key
   The copy carries the key that its worker is registered with, or none.
   `x-request-id` stays, so the two answers can be matched.
 
-- Both sides of every sent copy are recorded in [`smg_mirror_answers_total`](metrics.md#copies-of-a-shadow) and its two time histograms.
+- Both sides of every sent streamed copy are recorded in [`smg_mirror_answers_total`](metrics.md#copies-of-a-shadow) and its two time histograms (#ISSUE_COLLECTED_ANSWERS).
   A dropped copy is counted by its reason in [`smg_mirror_dropped_total`](metrics.md#copies-of-a-shadow).
 
 **Which requests get a copy.**

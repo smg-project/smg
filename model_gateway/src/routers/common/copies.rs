@@ -48,6 +48,7 @@ struct PairState {
 struct MirrorPair {
     binding: u32,
     model: String,
+    compare: bool,
     cut: watch::Sender<bool>,
     state: parking_lot::Mutex<PairState>,
 }
@@ -55,7 +56,7 @@ struct MirrorPair {
 impl Drop for MirrorPair {
     fn drop(&mut self) {
         let s = self.state.get_mut();
-        if !s.sent {
+        if !s.sent || !self.compare {
             return;
         }
         let (live, cut) = (s.live.unwrap_or(("cut", None)), s.live.is_none());
@@ -155,10 +156,12 @@ impl Copies {
             return Metrics::record_copy_dropped(binding, "unjudged");
         };
         let (cut, cut_rx) = watch::channel(false);
-        let (model, state) = (copy.model.clone(), PairState::default().into());
+        let (model, compare) = (copy.model.clone(), copy.is_stream);
+        let state = PairState::default().into();
         let pair = Arc::new(MirrorPair {
             binding,
             model,
+            compare,
             cut,
             state,
         });

@@ -2,7 +2,10 @@
 
 use std::{
     collections::{HashMap, HashSet},
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        mpsc,
+    },
 };
 
 use axum::http::header::CONTENT_LENGTH;
@@ -30,7 +33,10 @@ use crate::{
     config::{types::PolicyConfig, RouterConfig},
     observability::metrics::test_support::render_with_recorder,
     routers::{
-        common::copies::tests::{free, hold},
+        common::{
+            bench_support::thread_allocated_bytes,
+            copies::tests::{free, hold},
+        },
         grpc::backend_client::BasicWorkerBuilder,
     },
     server::{http_client_builder, ServerConfig},
@@ -54,6 +60,10 @@ enum Does {
     AnswersWhenReleased,
     /// Answers a non-streamed 200 JSON body.
     AnswersJson,
+    /// Answers a non-streamed 200 JSON body with a top-level `error` object.
+    AnswersJsonError,
+    /// Answers a non-streamed 200 JSON body with `finish_reason: "abort"`.
+    AnswersJsonAbort,
     /// Sends a 200 JSON head with one chunk and never finishes the body.
     StallsJsonBody,
 }
@@ -123,6 +133,20 @@ async fn stub(does: Does) -> Stub {
                         return (
                             [(CONTENT_TYPE, "application/json")],
                             r#"{"choices":[{"message":{"content":"ok"}}]}"#,
+                        )
+                            .into_response();
+                    }
+                    Does::AnswersJsonError => {
+                        return (
+                            [(CONTENT_TYPE, "application/json")],
+                            r#"{"error":{"message":"boom"}}"#,
+                        )
+                            .into_response();
+                    }
+                    Does::AnswersJsonAbort => {
+                        return (
+                            [(CONTENT_TYPE, "application/json")],
+                            r#"{"choices":[{"message":{"content":"x"},"finish_reason":"abort"}]}"#,
                         )
                             .into_response();
                     }
@@ -571,12 +595,17 @@ fn a_copy_is_cut_when_the_client_leaves_before_the_live_head() {
         });
         let (live_url, trial_url) = urls.into_inner();
         assert!(dropped(&page).is_empty(), "{does:?}:\n{page}");
+        let expected = if stream {
+            vec![
+                mirror_answer("live", "cut", 1),
+                mirror_answer("shadow", "cut", 1),
+            ]
+        } else {
+            Vec::new()
+        };
         assert_eq!(
             mirror_rows(&page, "smg_mirror_answers_total{"),
-            [
-                mirror_answer("live", "cut", 1),
-                mirror_answer("shadow", "cut", 1)
-            ],
+            expected,
             "{does:?}"
         );
         assert!(mirror_rows(&page, "smg_mirror_duration_seconds_count{").is_empty());
@@ -669,49 +698,6 @@ fn both_sides_record_outcomes_and_times_for_sent_copies_only() {
         [mirror_count("smg_mirror_duration_seconds", "live", 1)]
     );
 
-    // Collected (non-streamed): duration on clean 200, error on 503, and no first-token time.
-    for (trial_does, shadow_outcome, dur_rows) in [
-        (
-            Does::AnswersJson,
-            "ok",
-            vec![
-                mirror_count("smg_mirror_duration_seconds", "live", 1),
-                mirror_count("smg_mirror_duration_seconds", "shadow", 1),
-            ],
-        ),
-        (
-            Does::Refuses,
-            "error",
-            vec![mirror_count("smg_mirror_duration_seconds", "live", 1)],
-        ),
-    ] {
-        let page = page_of(async {
-            let (live, trial) = (stub(Does::AnswersJson).await, stub(trial_does).await);
-            let router = two_sets(&live, &trial.url);
-            let req: ChatCompletionRequest = serde_json::from_value(json!({
-                "model": "m",
-                "stream": false,
-                "messages": [{ "role": "user", "content": "hello" }],
-            }))
-            .expect("a chat request");
-            let answer = router.route_chat(None, &tenant(), Arc::new(req), "m").await;
-            assert_eq!(answer.status(), StatusCode::OK);
-            until("copy ended", || free(copies_of(&router)).0 == 1024).await;
-        });
-        assert_eq!(
-            mirror_rows(&page, "smg_mirror_answers_total{"),
-            [
-                mirror_answer("live", "ok", 1),
-                mirror_answer("shadow", shadow_outcome, 1),
-            ]
-        );
-        assert!(mirror_rows(&page, "smg_mirror_first_token_seconds_count{").is_empty());
-        assert_eq!(
-            mirror_rows(&page, "smg_mirror_duration_seconds_count{"),
-            dur_rows
-        );
-    }
-
     // Empty trial set (`no_worker`): copy is never sent, so neither side records in mirror figures.
     let page = page_of(async {
         let live = stub(Does::Answers).await;
@@ -784,109 +770,210 @@ fn a_fast_copy_still_counts_cut_when_the_live_client_leaves_later() {
     assert!(mirror_rows(&page, "smg_mirror_duration_seconds_count{").is_empty());
 }
 
-#[cfg(all(
-    feature = "jemalloc-stats",
-    not(target_env = "msvc"),
-    not(target_env = "musl")
-))]
-fn current_thread_allocated() -> Option<u64> {
-    use tikv_jemalloc_ctl::thread::allocatedp;
-
-    allocatedp::read().ok().map(|allocated| allocated.get())
+#[test]
+fn a_collected_json_failure_does_not_bias_the_comparison() {
+    // Non-streamed (collected) requests are copied and drained without buffering, and neither side
+    // records in the comparison series so identical 200 in-body failures cannot score differently.
+    for (live_does, trial_does) in [
+        (Does::AnswersJson, Does::AnswersJson),
+        (Does::AnswersJsonError, Does::AnswersJsonError),
+        (Does::AnswersJsonAbort, Does::AnswersJsonAbort),
+        (Does::AnswersJson, Does::Refuses),
+    ] {
+        let page = page_of(async {
+            let (live, trial) = (stub(live_does).await, stub(trial_does).await);
+            let router = two_sets(&live, &trial.url);
+            let req: ChatCompletionRequest = serde_json::from_value(json!({
+                "model": "m",
+                "stream": false,
+                "messages": [{ "role": "user", "content": "hello" }],
+            }))
+            .expect("a chat request");
+            let answer = router.route_chat(None, &tenant(), Arc::new(req), "m").await;
+            assert_eq!(answer.status(), StatusCode::OK);
+            until("copy ended", || {
+                free(copies_of(&router)) == (1024, 64 << 20)
+            })
+            .await;
+            assert_eq!((live.seen(), trial.seen()), (1, 1));
+        });
+        assert!(
+            dropped(&page).is_empty(),
+            "{live_does:?}/{trial_does:?}:\n{page}"
+        );
+        assert!(
+            mirror_rows(&page, "smg_mirror_answers_total{").is_empty(),
+            "{live_does:?}/{trial_does:?}:\n{page}"
+        );
+        assert!(mirror_rows(&page, "smg_mirror_duration_seconds_count{").is_empty());
+        assert!(mirror_rows(&page, "smg_mirror_first_token_seconds_count{").is_empty());
+    }
 }
 
-#[cfg(not(all(
-    feature = "jemalloc-stats",
-    not(target_env = "msvc"),
-    not(target_env = "musl")
-)))]
-fn current_thread_allocated() -> Option<u64> {
-    None
+fn current_thread_retained() -> Option<u64> {
+    let allocated = thread_allocated_bytes()?;
+    #[cfg(all(
+        feature = "jemalloc-stats",
+        not(target_env = "msvc"),
+        not(target_env = "musl")
+    ))]
+    {
+        use tikv_jemalloc_ctl::thread::deallocatedp;
+
+        let freed = deallocatedp::read().ok()?.get();
+        Some(allocated.saturating_sub(freed))
+    }
+    #[cfg(not(all(
+        feature = "jemalloc-stats",
+        not(target_env = "msvc"),
+        not(target_env = "musl")
+    )))]
+    {
+        let _ = allocated;
+        None
+    }
 }
 
-/// Serves one collected 200 JSON response on a separate OS thread so server buffers stay off
-/// the test thread's allocator counter.
-fn serve_collected_on_own_thread(body: Vec<u8>) -> (String, std::thread::JoinHandle<()>) {
-    use std::io::{Read, Write};
+struct GatedCollectedServer {
+    url: String,
+    paused: Arc<AtomicBool>,
+    release: Option<mpsc::Sender<()>>,
+    stop: Arc<AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
 
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a local port");
-    let address = listener.local_addr().expect("its address");
-    let handle = std::thread::spawn(move || {
-        if let Ok((mut stream, _)) = listener.accept() {
+impl GatedCollectedServer {
+    /// Serves one collected 200 JSON body on its own OS thread, writing `prefix` first and pausing
+    /// before `suffix` until `release()` is called. Accept and pause waits are bounded so a
+    /// dropped copy never hangs the test.
+    fn start(prefix: Vec<u8>, suffix: Vec<u8>) -> Self {
+        use std::io::{ErrorKind, Read, Write};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a local port");
+        listener.set_nonblocking(true).expect("nonblocking accept");
+        let address = listener.local_addr().expect("its address");
+        let (paused, stop) = (
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let (release_tx, release_rx) = mpsc::channel();
+        let (paused_c, stop_c) = (Arc::clone(&paused), Arc::clone(&stop));
+        let handle = std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut stream = loop {
+                if stop_c.load(Ordering::SeqCst) || Instant::now() >= deadline {
+                    return;
+                }
+                match listener.accept() {
+                    Ok((stream, _)) => break stream,
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    Err(_) => return,
+                }
+            };
+            let _ = stream.set_nonblocking(false);
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+            let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
             let mut req_buf = [0u8; 4096];
             let _ = stream.read(&mut req_buf);
             let head = format!(
                 "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
-                body.len()
+                prefix.len() + suffix.len()
             );
-            let _ = stream.write_all(head.as_bytes());
-            for chunk in body.chunks(16 << 10) {
+            if stream.write_all(head.as_bytes()).is_err() {
+                return;
+            }
+            for chunk in prefix.chunks(16 << 10) {
                 if stream.write_all(chunk).is_err() {
-                    break;
+                    return;
                 }
             }
+            paused_c.store(true, Ordering::SeqCst);
+            if release_rx.recv_timeout(Duration::from_secs(5)).is_ok() {
+                let _ = stream.write_all(&suffix);
+            }
+        });
+        Self {
+            url: format!("http://{address}"),
+            paused,
+            release: Some(release_tx),
+            stop,
+            handle: Some(handle),
         }
-    });
-    (format!("http://{address}"), handle)
+    }
+
+    fn release(&mut self) {
+        if let Some(tx) = self.release.take() {
+            let _ = tx.send(());
+        }
+    }
+}
+
+impl Drop for GatedCollectedServer {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        self.release.take();
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
 }
 
 #[test]
 fn a_large_collected_answer_holds_no_whole_body_in_memory() {
-    // Worst case of bytes.md: a 1 MiB marked batch array (`[{"error":"x"},{},{},...]`) expands
-    // >50x into `Vec<Said>` if buffered and parsed, and must neither blow heap nor consume
-    // `copies.bytes`.
-    let mut marked = String::with_capacity((1 << 20) + 64);
-    marked.push_str(r#"[{"error":"x""#);
-    marked.push('}');
-    for _ in 0..340_000 {
-        marked.push_str(",{}");
-    }
-    marked.push(']');
-    let wire = marked.into_bytes();
+    // An 8 MiB collected 200 JSON answer is drained chunk by chunk with bounded retained memory
+    // while pending, and draws nothing from `copies.bytes`.
+    let mut prefix = Vec::with_capacity(8 << 20);
+    prefix.extend_from_slice(br#"{"choices":[{"message":{"content":""#);
+    prefix.resize(8 << 20, b'a');
+    let suffix = br#""},"finish_reason":"abort"}]}"#.to_vec();
 
-    // Full budget: measure actual heap bytes allocated on the copy's thread while draining it.
-    let (trial_url, server) = serve_collected_on_own_thread(wire.clone());
-    let allocated = parking_lot::Mutex::new(None);
+    // Measure live retained bytes on the copy's thread while the final chunk is still gated.
+    let mut server = GatedCollectedServer::start(prefix.clone(), suffix.clone());
+    let retained = parking_lot::Mutex::new(None);
     let page = page_of(async {
         let live = stub(Does::AnswersJson).await;
-        let router = two_sets(&live, &trial_url);
+        let router = two_sets(&live, &server.url);
         let req: ChatCompletionRequest = serde_json::from_value(json!({
             "model": "m",
             "stream": false,
             "messages": [{ "role": "user", "content": "hello" }],
         }))
         .expect("a chat request");
-        let before = current_thread_allocated();
+        let before = current_thread_retained();
         let answer = router.route_chat(None, &tenant(), Arc::new(req), "m").await;
         assert_eq!(answer.status(), StatusCode::OK);
+        until("server wrote the 8 MiB prefix and paused", || {
+            server.paused.load(Ordering::SeqCst)
+        })
+        .await;
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        let during = current_thread_retained();
+        *retained.lock() = before.zip(during).map(|(b, d)| d.saturating_sub(b));
+        server.release();
         until("copy freed", || {
             free(copies_of(&router)) == (1024, 64 << 20)
         })
         .await;
-        let after = current_thread_allocated();
-        *allocated.lock() = before.zip(after).map(|(b, a)| a.saturating_sub(b));
     });
-    server.join().expect("server thread finished");
-    if let Some(bytes) = allocated.into_inner() {
+    if let Some(bytes) = retained.into_inner() {
         assert!(
-            bytes < 16 << 20,
-            "draining a 1 MiB collected shadow answer must not buffer or parse it ({bytes} B allocated)"
+            bytes < 2 << 20,
+            "draining an 8 MiB collected shadow answer must not retain the body ({bytes} B live)"
         );
     }
     assert!(dropped(&page).is_empty(), "{page}");
-    assert_eq!(
-        mirror_rows(&page, "smg_mirror_answers_total{"),
-        [
-            mirror_answer("live", "ok", 1),
-            mirror_answer("shadow", "ok", 1)
-        ]
-    );
+    assert!(mirror_rows(&page, "smg_mirror_answers_total{").is_empty());
+    drop(server);
 
-    // Tight budget (only 32 KiB free): draining a 1 MiB collected answer draws no permits.
-    let (trial_url, server) = serve_collected_on_own_thread(wire);
+    // Tight budget (only 32 KiB free): draining an 8 MiB collected answer draws no permits.
+    let mut server = GatedCollectedServer::start(prefix, suffix);
     let page = page_of(async {
         let live = stub(Does::AnswersJson).await;
-        let router = two_sets(&live, &trial_url);
+        let router = two_sets(&live, &server.url);
         let copies = copies_of(&router);
         let held = hold(copies, 0, (64 << 20) - (32 << 10));
         let req: ChatCompletionRequest = serde_json::from_value(json!({
@@ -897,18 +984,17 @@ fn a_large_collected_answer_holds_no_whole_body_in_memory() {
         .expect("a chat request");
         let answer = router.route_chat(None, &tenant(), Arc::new(req), "m").await;
         assert_eq!(answer.status(), StatusCode::OK);
+        until("server paused before tail", || {
+            server.paused.load(Ordering::SeqCst)
+        })
+        .await;
+        server.release();
         until("copy freed", || free(copies).0 == 1024).await;
         drop(held);
     });
-    server.join().expect("server thread finished");
     assert!(dropped(&page).is_empty(), "{page}");
-    assert_eq!(
-        mirror_rows(&page, "smg_mirror_answers_total{"),
-        [
-            mirror_answer("live", "ok", 1),
-            mirror_answer("shadow", "ok", 1)
-        ]
-    );
+    assert!(mirror_rows(&page, "smg_mirror_answers_total{").is_empty());
+    drop(server);
 }
 
 #[derive(Debug, Default)]
