@@ -828,6 +828,7 @@ mod tests {
         config::Role,
         engine::{GenEvent, NewRequest},
         grpc::serve_with_listener,
+        kv_zmq,
         tls::install_crypto_provider,
     };
 
@@ -1080,6 +1081,84 @@ mod tests {
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
         assert!(why.contains("the engine has stopped"), "{why}");
         assert_eq!(engine.fault_status().generation, 0);
+    }
+
+    #[tokio::test]
+    async fn a_restart_of_a_zmq_rank_that_died_is_service_unavailable() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let (stop, stopped) = oneshot::channel::<()>();
+        #[expect(clippy::disallowed_methods, reason = "joined before returning")]
+        let server = tokio::spawn(serve_with_listener_until(
+            Arc::new(Config::default()),
+            listener,
+            async move {
+                let _ = stopped.await;
+            },
+        ));
+        install_crypto_provider();
+        #[expect(clippy::disallowed_methods, reason = "crypto provider installed above")]
+        let http = reqwest::Client::builder().no_proxy().build().expect("http");
+        let post = async |path: &str| {
+            let url = format!("http://127.0.0.1:{port}/admin/{path}");
+            let answer = http.post(url).send().await.expect("an answer");
+            (answer.status().as_u16(), answer.text().await.expect("text"))
+        };
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ep = |n: &str| format!("ipc://{}", dir.path().join(n).display());
+        let cfg = Arc::new(Config {
+            realistic: true,
+            ..Config::default()
+        });
+        let publisher = kv_zmq::bind_ephemeral(true).await.expect("bind publisher");
+        #[expect(clippy::disallowed_methods, reason = "joined before returning")]
+        let rank = tokio::spawn(crate::zmq::serve_until_with_kv(
+            cfg,
+            ep("hs.sock"),
+            4_618,
+            Some((kv_zmq::KvZmqConfig::default(), publisher)),
+            pending(),
+        ));
+        let _transport = engine_zmq_client::connect_handshake(
+            &ep("hs.sock"),
+            1,
+            &ep("in.sock"),
+            &ep("out.sock"),
+            Duration::from_secs(10),
+        )
+        .await
+        .expect("handshake");
+        let engine = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let Some(engine) = select("zmq:4618").ok().and_then(|mut found| found.pop()) {
+                    return engine;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the rank's engine joins the fleet");
+
+        let (status, body) = post("fault/zmq:4618/restart-publisher").await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(engine.fault_status().generation, 1);
+
+        assert_eq!(post("zmq/zmq:4618/engine-dead").await.0, 200);
+        tokio::time::timeout(Duration::from_secs(10), rank)
+            .await
+            .expect("the rank exits")
+            .expect("join rank");
+        let (status, why) = post("fault/zmq:4618/restart-publisher").await;
+        assert_eq!(status, 503, "{why}");
+        assert!(why.starts_with("zmq:4618: "), "{why}");
+        assert_eq!(engine.fault_status().generation, 1, "nothing restarted");
+
+        let _ = stop.send(());
+        tokio::time::timeout(Duration::from_secs(10), server)
+            .await
+            .expect("admin stops")
+            .expect("join admin");
     }
 
     #[tokio::test(start_paused = true)]

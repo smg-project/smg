@@ -1446,14 +1446,16 @@ impl Engine {
     /// Restart the KV publisher at `start_seq`, clearing buffered replay batches: ZMQ numbers the
     /// next batch `start_seq`, gRPC `start_seq.max(1)` (its 0 is the restart notice). `u64::MAX` is
     /// ZMQ's `END_SEQ`: it is refused here, and a batch that would reach it is not published.
-    /// `Ok` means the engine applied the restart; one that timed out may still apply later.
+    /// `Ok` means the engine applied the restart; one that timed out may still apply later. A
+    /// stopped engine and an ended ZMQ rank are `BrokenPipe`.
     pub async fn restart_publisher_at(&self, start_seq: u64) -> io::Result<()> {
         if start_seq == u64::MAX {
             return Err(invalid("start_seq u64::MAX is the end-of-replay marker"));
         }
         let (ack, applied) = oneshot::channel();
-        // A send that fails drops `ack`, which ends the wait below.
-        let _ = self.tx.send(EngineMsg::RestartPublisher(start_seq, ack));
+        // An ended rank keeps its engine, not its publisher. Not sent, `ack` drops and ends the wait.
+        let live = !self.shared.oracle_retired.load(Ordering::Acquire);
+        let _ = live.then(|| self.tx.send(EngineMsg::RestartPublisher(start_seq, ack)));
         let answer = tokio::time::timeout(Duration::from_secs(2), applied).await?;
         answer.map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "the engine has stopped"))
     }
@@ -2005,7 +2007,8 @@ fn stage_kv_batch(
             let mut buf = shared.kv_replay.lock().unwrap_or_else(|p| p.into_inner());
             // Counted under `buf`: whoever has read a replayable drop finds its batch kept.
             let (dropped, unreplayable) = take_batch_drop(&shared.faults.controls);
-            if !unreplayable {
+            // Lost live and kept nowhere, a batch leaves the restart notice standing.
+            if !unreplayable && (!dropped || replay_capacity > 0) {
                 shared.faults.restart_notice.store(false, Ordering::Relaxed);
                 buf.push_back(Arc::clone(&batch));
             }
@@ -2265,6 +2268,8 @@ fn handle_msg(
             }
             let _ = ack.send(true);
         }
+        // The rank ended while the restart was queued: dropping `ack` refuses it.
+        EngineMsg::RestartPublisher(..) if shared.oracle_retired.load(Ordering::Acquire) => {}
         EngineMsg::RestartPublisher(start_seq, ack) => {
             state.restart_publisher_at(start_seq);
             let mut buf = shared.kv_replay.lock().unwrap_or_else(|p| p.into_inner());
@@ -13877,6 +13882,31 @@ mod tests {
         assert_eq!(engine.fault_status().generation, 3);
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn an_ended_rank_applies_neither_a_queued_restart_nor_a_new_one() {
+        let engine = live();
+        engine.fault_cold_shape_ms(1_500);
+        let _rx = submit(&engine, "cold", vec![4; 64]);
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        let asked_at = Instant::now();
+        let (queued, new) = tokio::join!(engine.restart_publisher(), async {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+            engine.retire_from_oracle();
+            let new = engine.restart_publisher_at(5).await;
+            assert_eq!(asked_at.elapsed(), Duration::from_millis(1), "not queued");
+            new
+        });
+        assert!(
+            asked_at.elapsed() > Duration::from_secs(1),
+            "read after the hold"
+        );
+        for refused in [queued, new] {
+            let kind = refused.expect_err("the rank has ended").kind();
+            assert_eq!(kind, io::ErrorKind::BrokenPipe);
+        }
+        assert_eq!(engine.fault_status().generation, 0);
+    }
+
     #[tokio::test]
     async fn a_spent_sequence_publishes_nothing_until_the_next_restart() {
         let engine = live();
@@ -13936,6 +13966,42 @@ mod tests {
             (2, inc_b),
             "valid same-incarnation resume after real batch must not emit a false seq-0 restart"
         );
+    }
+
+    #[tokio::test]
+    async fn the_restart_notice_stands_until_a_batch_is_sent_or_kept_for_replay() {
+        use futures::FutureExt;
+
+        type Hook = fn(&Engine);
+        let sent: Hook = |_| ();
+        let lost_live: Hook = |engine| engine.fault_drop(1);
+        let lost: Hook = |engine| engine.fault_drop_unreplayable(1);
+        for (case, kv_replay_capacity, hook, next_subscriber_gets) in [
+            ("sent and kept", 8, sent, &[1][..]),
+            ("kept", 8, lost_live, &[1]),
+            ("lost", 8, lost, &[0]),
+            ("sent", 0, sent, &[]),
+            ("lost, with no buffer to keep it", 0, lost_live, &[0]),
+            ("lost, with no buffer", 0, lost, &[0]),
+        ] {
+            let engine = Engine::spawn(EngineParams {
+                kv_replay_capacity,
+                ..EngineParams::default()
+            });
+            engine.restart_publisher().await.expect("applied");
+            let mut published = engine.subscribe_published();
+            hook(&engine);
+            let _rx = submit(&engine, "first", vec![4; 64]);
+            assert_eq!(next_places(&mut published, 1).await, [(1, Place::InTurn)]);
+
+            let mut batches = engine.subscribe_kv(0);
+            let mut at_once = Vec::new();
+            while let Some(Some(Ok(batch))) = batches.next().now_or_never() {
+                assert_eq!(batch.publisher_incarnation, engine.kv_incarnation());
+                at_once.push(batch.sequence_number);
+            }
+            assert_eq!(at_once, next_subscriber_gets, "{case}");
+        }
     }
 
     #[tokio::test]

@@ -673,24 +673,40 @@ async fn every_read_beside_restarts_sees_one_generation_a_restart() {
     assert_eq!(read, every_restart);
 }
 
+/// Set by a thread that panics, for the one that waits on it.
+struct AbortOnPanic<'a>(&'a AtomicBool);
+
+impl Drop for AbortOnPanic<'_> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+}
+
 #[tokio::test]
 async fn a_replay_request_reads_the_controls_of_one_moment() {
     const ROUNDS: usize = 10_000;
     let engine = fast_engine();
     let controls = engine.publisher_controls();
     let (written, met) = (AtomicUsize::new(0), AtomicUsize::new(0));
+    let aborted = AtomicBool::new(false);
+    let peer_lives = || assert!(!aborted.load(Ordering::Acquire), "the peer panicked");
     let torn = std::thread::scope(|scope| {
         scope.spawn(|| {
+            let _abort = AbortOnPanic(&aborted);
             for round in 1..=ROUNDS {
                 locked(&controls).generation = (round as u64, 0);
                 engine.fault_replay_drop(1);
                 engine.fault_replay_page_cap(Some(round));
                 written.store(round, Ordering::Release);
                 while met.load(Ordering::Acquire) < round {
+                    peer_lives();
                     std::thread::yield_now();
                 }
             }
         });
+        let _abort = AbortOnPanic(&aborted);
         // The cap is set last: a request that reads it has the generation, and one before it took
         // the drop.
         let mut torn = 0;
@@ -698,6 +714,7 @@ async fn a_replay_request_reads_the_controls_of_one_moment() {
             let (mut dropped, mut generation, mut tries) = (false, None, 0);
             // Once the round is written, one request takes the drop and the next reads the cap.
             while generation.is_none() && tries < 2 {
+                peer_lives();
                 tries += usize::from(written.load(Ordering::Acquire) == round);
                 match take_replay_action(&controls) {
                     None => dropped = true,

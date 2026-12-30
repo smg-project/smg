@@ -1207,14 +1207,7 @@ fn canonicalize_responses_request<'a>(
             canonical_model.as_deref(),
             effort.as_str(),
         ) {
-            Ok(()) => (
-                Some(provider.responses_reasoning_effort(
-                    model_id,
-                    canonical_model.as_deref(),
-                    effort.as_str(),
-                )),
-                None,
-            ),
+            Ok(level) => (Some(level), None),
             Err(err) => (
                 None,
                 Some(openai_protocol::validated::validation_error_response(&err)),

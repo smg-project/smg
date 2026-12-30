@@ -95,6 +95,9 @@ const ADDRESS: &str = "10.0.0.7:30100";
 const IDENTITY: &str = "controller-0@10.0.0.7:30100";
 const GATEWAY: &str = "gateway-a";
 
+/// A first grace period that outlasts a stalled test and ends inside a [`PATIENT`] lease.
+const LONG_GRACE: Duration = Duration::from_secs(600);
+
 struct Bed {
     elector: Elector,
     standing: watch::Sender<ElectionObservation>,
@@ -131,12 +134,8 @@ async fn bed_with(
     )
     .expect("the deciders start");
     if let Some((grace, ceiling)) = table {
-        shared.gateways = Arc::new(Gateways::new(
-            grace,
-            ceiling,
-            elector.fence(),
-            Arc::clone(&store),
-        ));
+        let gateways = Gateways::new(grace, ceiling, elector.fence(), Arc::clone(&store));
+        shared.gateways = Arc::new(gateways.reading(shared.objects.kv_tables()));
     }
     if let Some(hello_deadline) = hello_deadline {
         shared.hello_deadline = hello_deadline;
@@ -338,8 +337,9 @@ fn not_leader(seq: u64, term: u64, leader_address: &str) -> proto::ControllerFra
 #[tokio::test]
 async fn a_hello_is_welcomed_under_the_fences_term_and_the_gateway_is_present() {
     let mut bed = bed(PATIENT).await;
-    bed.leads(1);
+    // Ahead of the take: a look behind it would start the grace period before the Hello comes.
     assert!(!bed.present(Instant::now()));
+    bed.leads(1);
 
     let mut session = open(bed.addr).await;
     session.send(hello(GATEWAY)).await;

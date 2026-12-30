@@ -364,8 +364,7 @@ impl Publisher {
     /// Encode `batch`, assign it the next sequence, keep it for replay and
     /// return the PUB message.
     fn publish(&mut self, batch: &common::KvEventBatch) -> Option<ZmqMessage> {
-        let payload = encode_batch(batch, self.dp_rank, self.wire, &[]);
-        self.keep(payload, false)
+        self.keep(encode_batch(batch, self.dp_rank, self.wire, &[]), false)
     }
 
     /// Give `payload` the next sequence and keep it for replay unless `unreplayable`; `None` once

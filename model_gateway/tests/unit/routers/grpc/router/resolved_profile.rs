@@ -683,6 +683,45 @@ async fn direct_and_aliased_glm54_responses_refuse_effort_none_and_map_tiers() {
 }
 
 #[tokio::test]
+async fn direct_and_aliased_glm53_responses_refuse_effort_none() {
+    const DIRECT: &str = "responses-glm53/glm-5.3";
+    const FLASH: &str = "responses-glm53/glm-5.3-flash";
+    const ALIAS: &str = "responses-glm53/fast";
+    const OLDER: &str = "responses-glm53/glm-5.2";
+
+    let ctx = grpc_ctx(regular_routing_mode()).await;
+    let seen = Seen::default();
+    serve(&ctx, &seen, ModelCard::new(DIRECT).with_alias(ALIAS)).await;
+    serve(&ctx, &seen, ModelCard::new(FLASH)).await;
+    serve(&ctx, &seen, ModelCard::new(OLDER)).await;
+    let router = GrpcRouter::new(&ctx, Mode::Regular).expect("regular router");
+    let tenant = TenantRequestMeta::new(TenantKey::new("test-tenant"));
+
+    for (model, stream) in [
+        (DIRECT, false),
+        (DIRECT, true),
+        (FLASH, false),
+        (ALIAS, false),
+        (OLDER, false),
+    ] {
+        let body: ResponsesRequest = validated(json!({
+            "model": model,
+            "input": "hi",
+            "stream": stream,
+            "reasoning": {"effort": "none"},
+        }))
+        .await;
+        let response = router.route_responses(None, &tenant, body, model).await;
+        if model == OLDER {
+            assert_eq!(response.status(), StatusCode::OK);
+            assert!(prompt_sent(&seen).is_some());
+        } else {
+            assert_refused_before_dispatch(response, &seen, "reasoning_effort_not_allowed").await;
+        }
+    }
+}
+
+#[tokio::test]
 async fn an_active_glm53_alias_over_a_shadowed_minimax_alias_maps_minimal_effort_to_low() {
     const FAST: &str = "active-glm53-chain/fast";
     const PROD: &str = "active-glm53-chain/prod";
