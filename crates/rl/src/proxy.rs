@@ -137,6 +137,14 @@ fn same_selected_target(selected: &RlWorkerInfo, live: &RlWorkerInfo) -> bool {
         && selected.control_dial_url == live.control_dial_url
 }
 
+pub(crate) fn flushes_cache(req: &ProxyRequest) -> bool {
+    req.path == "flush_cache"
+        || (req.method == Method::POST
+            && req.path.starts_with("update_weights_")
+            && !req.path.contains('/')
+            && serde_json::from_slice::<Value>(&req.body).is_ok_and(|v| v["flush_cache"] == true))
+}
+
 /// Send `req` to `worker`. `Err` only for transport failures; an upstream
 /// 4xx/5xx is a successful proxy with that status in the outcome.
 pub async fn call_worker(
@@ -144,7 +152,14 @@ pub async fn call_worker(
     worker: &RlWorkerInfo,
     req: &ProxyRequest,
 ) -> Result<RlCallOutcome, RlError> {
-    call_worker_matching(state, worker, req, None).await
+    let outcome = call_worker_matching(state, worker, req, None).await?;
+    if flushes_cache(req) && outcome.is_success() && outcome.body["success"] != false {
+        let dp = worker.is_dp_aware.then(|| worker.base_url.clone());
+        if let Some(task) = state.spawn_flush(vec![(worker.url.clone(), dp)]) {
+            let _ = task.await;
+        }
+    }
+    Ok(outcome)
 }
 
 /// The selector is re-evaluated against the live worker at slot admission, so selector-dependent

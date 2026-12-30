@@ -746,6 +746,10 @@ impl AppContextBuilder {
             .and_then(|follower| follower.http_client_cache())
             .unwrap_or_else(|| Arc::clone(&worker_client_cache));
         let rl = rl_adapter::build_rl_state(&worker_registry, &rl_client_cache, &router_config);
+        if let Some(ref rl) = rl {
+            let remote = router_config.grand_central_address.is_some();
+            rl.set_cache_flush_hook(crate::server::rl_flush_hook(&policy_registry, remote));
+        }
         let tokenizer_registry = self
             .tokenizer_registry
             .ok_or(AppContextBuildError::MissingField("tokenizer_registry"))?;
