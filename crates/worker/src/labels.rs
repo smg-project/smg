@@ -6,6 +6,10 @@ use std::{
 };
 
 pub use crate::inference_pool::{INFERENCE_POOL_DISCOVERY_PROVIDER, INFERENCE_POOL_LABEL};
+
+/// Set at registration where discovered models replace the declared ones: the provider these share,
+/// empty for none. It travels with the spec, so a rebuild and a mesh peer keep it.
+pub const DECLARED_PROVIDER_LABEL: &str = "smg.ai/declared-provider";
 #[cfg(feature = "runtime")]
 use crate::{
     identity::basic::{Worker, NIXL_CONNECTOR},

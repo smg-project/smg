@@ -7,7 +7,7 @@ use crate::{
         endpoint::Scheme,
         error::{WorkerError, WorkerResult},
     },
-    labels::{MediaRefSchemes, PeerPrefix},
+    labels::{MediaRefSchemes, PeerPrefix, DECLARED_PROVIDER_LABEL},
     model_card::ModelCard,
     model_type::{Endpoint, ModelType},
     pd::pairing::PdPairing,
@@ -19,24 +19,32 @@ use crate::{
 };
 
 /// Name index over the spec it was built from. The `Weak` pins that allocation, so a replaced
-/// `WorkerMetadata::spec` never shares its address and `find` falls back to a scan.
+/// `WorkerMetadata::spec` never shares its address and `find` falls back to a scan. The declared
+/// provider outlives the spec's cards when discovered ones replaced them.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct SpecCardIndex(
     std::sync::Weak<WorkerSpec>,
     Arc<rustc_hash::FxHashMap<String, usize>>,
     bool,
-    /// The provider that all cards the operator declared share.
-    pub(crate) Option<ProviderType>,
+    Option<ProviderType>,
 );
 
 impl SpecCardIndex {
     pub(crate) fn for_spec(spec: &Arc<WorkerSpec>) -> Self {
+        let declared = match spec.labels.get(DECLARED_PROVIDER_LABEL) {
+            Some(name) => serde_json::from_value(name.as_str().into()).ok(),
+            None => shared_card_provider(spec.models.all()).cloned(),
+        };
         Self(
             Arc::downgrade(spec),
             Arc::new(index_card_names(spec.models.all())),
             false,
-            shared_card_provider(spec.models.all()).cloned(),
+            declared.filter(|p: &ProviderType| !p.as_str().is_empty()),
         )
+    }
+
+    pub(crate) fn declared_provider(&self) -> Option<&ProviderType> {
+        self.3.as_ref()
     }
 
     pub(crate) fn with_discovered(mut self, discovered: bool) -> Self {

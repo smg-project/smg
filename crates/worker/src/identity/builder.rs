@@ -28,7 +28,7 @@ use crate::{
         resilience::{ResolvedResilience, StatusTables},
     },
     identity::basic::Worker,
-    labels::{MediaRefSchemes, PeerPrefix},
+    labels::{MediaRefSchemes, PeerPrefix, DECLARED_PROVIDER_LABEL},
     metrics::writers::WorkerHandles,
     model_card::ModelCard,
     pd::{pairing::PdPairing, prepared_input::PreparedInputCapability},
@@ -75,7 +75,7 @@ pub struct BasicWorkerBuilder<D = NoConnector> {
     overload_defaults: OverloadThresholds,
     discovered_labels: HashMap<String, String>,
     discovered_models: bool,
-    declared_provider: Option<ProviderType>,
+    declared_provider: Option<Option<ProviderType>>,
     /// Card fields set by hand at registration; carried by `carrying`, cleared by `from_spec` and
     /// by `models`/`model` when the model id or shape changes. Set after `.model(...)`/`.models(...)`.
     #[cfg(feature = "workflow")]
@@ -154,9 +154,6 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
             .zmq_startup_timeout(metadata.zmq_startup_timeout)
             .status(worker.status());
         builder.discovered_models = metadata.has_discovered_models();
-        builder
-            .declared_provider
-            .clone_from(&metadata.spec_card_index.3);
         if let Some(previous) = worker.as_any().downcast_ref::<BasicWorker>() {
             builder.key_check = previous.key_check.clone();
             builder = builder.circuit_breaker_config(previous.circuit_breaker_config());
@@ -419,6 +416,7 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
         }
         if self.spec.models.all() != models.all() {
             self.discovered_models = false;
+            self.spec.labels.remove(DECLARED_PROVIDER_LABEL);
         }
         self.spec.models = models;
         self
@@ -440,7 +438,7 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
     /// The models the operator declared, for [`Worker::registered_provider`] where discovered ones
     /// took their place.
     pub fn declared_models(mut self, declared: &WorkerModels) -> Self {
-        self.declared_provider = shared_card_provider(declared.all()).cloned();
+        self.declared_provider = Some(shared_card_provider(declared.all()).cloned());
         self
     }
 
@@ -466,6 +464,19 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
 
         use tokio::sync::OnceCell;
 
+        // A registration decides the label; a rebuild and a mesh import keep what the spec carries.
+        if let Some(declared) = self.declared_provider.take() {
+            let labels = &mut self.spec.labels;
+            if self.discovered_models {
+                let name = declared
+                    .as_ref()
+                    .map_or("", ProviderType::as_str)
+                    .to_owned();
+                labels.insert(DECLARED_PROVIDER_LABEL.to_owned(), name);
+            } else {
+                labels.remove(DECLARED_PROVIDER_LABEL);
+            }
+        }
         let candidate_connector = self.engine_connector.or_else(D::default_connector);
         let supports_tls = candidate_connector
             .as_deref()
@@ -506,9 +517,6 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
         };
         metadata.spec_card_index =
             SpecCardIndex::for_spec(&metadata.spec).with_discovered(self.discovered_models);
-        if self.discovered_models {
-            metadata.spec_card_index.3 = self.declared_provider;
-        }
 
         let engine_connector = if self.key_check.result().is_ok() {
             candidate_connector

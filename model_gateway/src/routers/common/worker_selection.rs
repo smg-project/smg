@@ -2970,36 +2970,29 @@ mod tests {
         let undeclared = serde_json::json!({"api_key": "proxy-key"});
         let key = Some("Bearer callers-key");
         let (openai, anthropic) = (known::OPENAI, known::ANTHROPIC);
+        let asked_with = |key: &str| (vec![vec![format!("authorization=Bearer {key}")]], Ok(()));
+        let not_asked = || (vec![], Err(404));
 
-        let mut answers = Vec::new();
-        for (spec, patched, router, callers_key) in [
-            (&keyless, false, openai, key),
-            (&keyless, false, anthropic, key),
-            (&own_key, false, openai, key),
-            (&own_key, true, openai, key),
-            (&own_key, false, anthropic, key),
-            (&own_key, false, openai, None),
-            (&undeclared, false, openai, key),
-        ] {
+        let mut cases = vec![
+            (&keyless, false, openai, key, not_asked()),
+            (&keyless, false, anthropic, key, asked_with("callers-key")),
+            (&own_key, false, openai, key, not_asked()),
+            (&own_key, true, openai, key, not_asked()),
+            (&own_key, false, anthropic, key, asked_with("callers-key")),
+            (&own_key, false, openai, None, asked_with("proxy-key")),
+        ];
+        // A proxy that declares no models registers only where the OpenAI-compatible router is built.
+        if cfg!(feature = "provider-openai") {
+            cases.push((&undeclared, false, openai, key, asked_with("callers-key")));
+        }
+        let (mut answers, mut expected) = (Vec::new(), Vec::new());
+        for (spec, patched, router, callers_key, answer) in cases {
             let miss =
                 a_miss_behind_a_registered_claude_proxy(spec.clone(), patched, router, callers_key);
             answers.push(Box::pin(miss).await);
+            expected.push(answer);
         }
-
-        let asked_with = |key: &str| (vec![vec![format!("authorization=Bearer {key}")]], Ok(()));
-        let not_asked = || (vec![], Err(404));
-        assert_eq!(
-            answers,
-            [
-                not_asked(),
-                asked_with("callers-key"),
-                not_asked(),
-                not_asked(),
-                asked_with("callers-key"),
-                asked_with("proxy-key"),
-                asked_with("callers-key"),
-            ]
-        );
+        assert_eq!(answers, expected);
     }
 
     #[tokio::test]
