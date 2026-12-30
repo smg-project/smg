@@ -96,11 +96,18 @@ fn one_chunk_tracked(worker: &Arc<dyn Worker>) -> ProtoStream {
             vllm::GenerateStreamChunk::default(),
         )),
     }));
+    tracked_over(worker, Ok(chunk))
+}
+
+fn tracked_over(
+    worker: &Arc<dyn Worker>,
+    item: Result<ProtoGenerateResponse, tonic::Status>,
+) -> ProtoStream {
     let engine: Arc<dyn Worker> = Arc::new(BasicWorkerBuilder::new("grpc://e:30000").build());
     let mut child =
         ProtoStream::Fanout(FanoutStream::new(Vec::new())).tracked(Arc::clone(&engine), 0, false);
     if let ProtoStream::Tracked(tracked) = &mut child {
-        tracked.replay = Some(Some(Ok(chunk)));
+        tracked.replay = Some(Some(item));
     }
     ProtoStream::Fanout(FanoutStream::new(vec![child])).tracked(Arc::clone(worker), 0, true)
 }
@@ -168,6 +175,54 @@ async fn a_tracked_streams_response_clears_a_failure_noted_through_another_handl
         "the response clears it"
     );
     assert!(!other.runtime_state().unwrap().transport_failure_pending());
+}
+
+#[tokio::test]
+async fn a_connection_lost_under_a_stream_takes_its_regular_worker_out_once_as_it_is_read() {
+    use std::time::Duration;
+
+    use smg_worker::{
+        identity::basic::{ConnectionMode, WorkerType},
+        test_support::no_health_check,
+    };
+
+    use super::ENGINE_ERROR_MESSAGE;
+    use crate::routers::grpc::testing::{call_ended, PeerEnd};
+
+    let lost = call_ended(PeerEnd::Dies).await;
+    let reset = call_ended(PeerEnd::ResetsTheStream).await;
+    let report = tonic::Status::internal(ENGINE_ERROR_MESSAGE);
+    let regular = WorkerType::Regular;
+    tokio::time::pause();
+    for (status, side, out) in [
+        (&lost, regular, true),
+        (&reset, regular, false),
+        (&report, regular, false),
+        (&lost, WorkerType::Prefill, false),
+        (&lost, WorkerType::Decode, false),
+    ] {
+        for ahead in [false, true] {
+            let worker: Arc<dyn Worker> = Arc::new(
+                BasicWorkerBuilder::new("grpc://w1:30000")
+                    .connection_mode(ConnectionMode::Grpc)
+                    .worker_type(side)
+                    .health_config(no_health_check())
+                    .build(),
+            );
+            let case = format!("{side:?} ahead {ahead}: {status:?}");
+            let mut stream = tracked_over(&worker, Err(status.clone()));
+            if ahead {
+                assert_eq!(stream.first_response().await, FirstItem::Failure);
+            } else {
+                assert!(stream.next().await.is_some_and(|item| item.is_err()));
+            }
+            assert_eq!(worker.is_available(), !out, "{case}");
+            tokio::time::advance(Duration::from_millis(2_500)).await;
+            tokio::task::yield_now().await;
+            assert_eq!(stream.next().await.is_some(), ahead, "{case}");
+            assert!(worker.is_available(), "{case}: held, then read again");
+        }
+    }
 }
 
 #[test]

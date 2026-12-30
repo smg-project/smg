@@ -1,6 +1,6 @@
 //! How long one thread holds the relay's lock at a time, on however busy a machine.
 
-use std::{path::PathBuf, sync::atomic::AtomicUsize, thread};
+use std::{mem::ManuallyDrop, ops::Deref, path::PathBuf, sync::atomic::AtomicUsize, thread};
 
 use tokio::{
     runtime::{Builder, Handle, Runtime},
@@ -12,6 +12,8 @@ use super::*;
 
 /// Of the 50 ms that are too long, 5 for a kernel that tells a thread's time late.
 const LONG: Duration = Duration::from_millis(45);
+/// Per-build wall-clock cap covering subscribe, copy and first chunk, matching the old test.
+const BUILD_DEADLINE: Duration = Duration::from_secs(60);
 
 struct OsThread(PathBuf);
 
@@ -27,7 +29,8 @@ impl OsThread {
     }
 
     fn ran(&self) -> Duration {
-        let times = std::fs::read_to_string(self.0.join("schedstat")).expect("a live thread");
+        let times = std::fs::read_to_string(self.0.join("schedstat"))
+            .expect("/proc/<tid>/schedstat unreadable (needs CONFIG_SCHED_INFO)");
         let ran = times.split(' ').next().and_then(|ns| ns.parse().ok());
         Duration::from_nanos(ran.expect("nanoseconds"))
     }
@@ -41,6 +44,14 @@ fn tells_of_a_wait(stat: &str) -> bool {
 
 fn waits(thread: &OnceLock<OsThread>) -> bool {
     thread.get().is_some_and(OsThread::waits)
+}
+
+struct CancelOnExit<'a>(&'a AtomicBool);
+
+impl Drop for CancelOnExit<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
 }
 
 /// Three takers pass the relay's lock on, each only once the others wait for it. So one of them is
@@ -61,10 +72,13 @@ struct Takers {
 }
 
 impl Takers {
-    fn take_turns(&self, me: usize, shared: &RelayCore, slots: usize) {
+    fn take_turns(&self, me: usize, shared: &RelayCore, slots: usize, deadline: Instant) {
+        let _cancel = CancelOnExit(&self.over);
         self.threads[me].get_or_init(OsThread::current);
         while !self.over.load(Ordering::SeqCst) {
-            let guard = shared.global();
+            let Some(guard) = shared.global.0.try_lock_until(deadline) else {
+                return;
+            };
             self.turns.fetch_add(1, Ordering::SeqCst);
             let left = guard.state.slots_uncopied();
             let before = self.slots_left.swap(left, Ordering::SeqCst);
@@ -72,12 +86,12 @@ impl Takers {
             self.most_slots.fetch_max(copied, Ordering::SeqCst);
             self.all_slots.fetch_add(copied, Ordering::SeqCst);
             while !self.others_wait(me) {
-                if self.over.load(Ordering::SeqCst) {
+                if self.over.load(Ordering::SeqCst) || Instant::now() >= deadline {
                     return;
                 }
                 thread::sleep(Duration::from_micros(100));
             }
-            if self.over.load(Ordering::SeqCst) {
+            if self.over.load(Ordering::SeqCst) || Instant::now() >= deadline {
                 return;
             }
             let ran = self.holder.get().map_or(Duration::ZERO, OsThread::ran);
@@ -100,21 +114,27 @@ impl Takers {
     }
 }
 
-/// The longest hold. Each look at a waiting holder adds the time since the last look, capped so a
-/// machine that stalls between two looks makes no hold long.
+/// The longest hold. Each look subtracts CPU run time from elapsed wall time before capping the
+/// wait contribution at 4 ms, so mixed intervals never double-count and stalls add no false wait.
 #[derive(Default)]
 struct Watch {
     turn: u64,
+    last_ran: Duration,
     waited: Duration,
     longest: Duration,
 }
 
 impl Watch {
     fn look(&mut self, turn: u64, ran: Duration, waits: bool, since: Duration) {
-        if turn != self.turn {
-            (self.turn, self.waited) = (turn, Duration::ZERO);
-        } else if waits {
-            self.waited += since.min(Duration::from_millis(4));
+        if turn == self.turn {
+            let step_ran = ran.saturating_sub(self.last_ran);
+            self.last_ran = ran;
+            if waits {
+                let step_waited = since.saturating_sub(step_ran);
+                self.waited += step_waited.min(Duration::from_millis(4));
+            }
+        } else {
+            (self.turn, self.last_ran, self.waited) = (turn, ran, Duration::ZERO);
         }
         self.longest = self.longest.max(ran + self.waited);
     }
@@ -127,32 +147,47 @@ struct Holds {
     all_slots: usize,
 }
 
-/// Runs `work`, and what it leaves to the runtime's one blocking thread, on that thread, and
-/// measures its holds of the relay's lock, in which it copies `slots`: how long it ran and waited
-/// in one, not how long it had no CPU.
-async fn holds_of<T: Send + 'static>(
+/// Runs `work` and any follow-up queued on the runtime's one blocking thread, measuring holds of
+/// the relay's lock up to `deadline`. Returns `Err` if `deadline` expires before the work finishes.
+async fn try_holds_of<T: Send + 'static>(
     shared: &Arc<RelayCore>,
     slots: usize,
+    deadline: Instant,
     work: impl FnOnce() -> T + Send + 'static,
-) -> (Holds, T) {
+) -> Result<(Holds, T), &'static str> {
+    let _ = OsThread::current().ran();
     let takers = Arc::new(Takers::default());
     let threads = [0, 1, 2].map(|me| {
         let (takers, shared) = (Arc::clone(&takers), Arc::clone(shared));
-        thread::spawn(move || takers.take_turns(me, &shared, slots))
+        thread::spawn(move || takers.take_turns(me, &shared, slots, deadline))
     });
     let begun = Arc::clone(&takers);
-    let work = spawn_blocking(move || {
+    let mut work = Some(spawn_blocking(move || {
         begun.holder.get_or_init(OsThread::current);
         while begun.turns.load(Ordering::SeqCst) == 0 {
+            if begun.over.load(Ordering::SeqCst) || Instant::now() >= deadline {
+                return None;
+            }
             thread::sleep(Duration::from_micros(100));
         }
-        work()
-    });
+        Some(work())
+    }));
     let mut rest: Option<JoinHandle<()>> = None;
+    let mut outcome = None;
     let mut watch = Watch::default();
     let mut looked = Instant::now();
-    while !rest.as_ref().is_some_and(JoinHandle::is_finished) {
-        if rest.is_none() && work.is_finished() {
+    let mut timed_out = false;
+    while !takers.over.load(Ordering::SeqCst) && !rest.as_ref().is_some_and(JoinHandle::is_finished)
+    {
+        if Instant::now() >= deadline {
+            timed_out = true;
+            break;
+        }
+        if work.as_ref().is_some_and(JoinHandle::is_finished) {
+            outcome = Some(work.take().expect("work").await);
+            if outcome.as_ref().is_some_and(Result::is_err) {
+                break;
+            }
             rest = Some(spawn_blocking(|| ()));
         }
         thread::sleep(Duration::from_millis(1));
@@ -170,22 +205,61 @@ async fn holds_of<T: Send + 'static>(
             }
         }
     }
-    takers.over.store(true, Ordering::SeqCst);
+    let cancelled = takers.over.swap(true, Ordering::SeqCst);
     for thread in threads {
         thread.join().expect("a taker");
     }
+    if timed_out || Instant::now() >= deadline && cancelled {
+        drop(outcome);
+        return Err("work exceeded deadline");
+    }
+    assert!(!cancelled, "a taker exited before the work finished");
+    let value = outcome
+        .expect("work finished")
+        .expect("the work")
+        .expect("work started");
     let holds = Holds {
         longest: watch.longest,
         most_slots: takers.most_slots.load(Ordering::SeqCst),
         all_slots: takers.all_slots.load(Ordering::SeqCst),
     };
-    (holds, work.await.expect("the work"))
+    Ok((holds, value))
 }
 
-fn one_blocking_thread() -> Runtime {
+async fn holds_of<T: Send + 'static>(
+    shared: &Arc<RelayCore>,
+    slots: usize,
+    deadline: Instant,
+    work: impl FnOnce() -> T + Send + 'static,
+) -> (Holds, T) {
+    try_holds_of(shared, slots, deadline, work)
+        .await
+        .expect("work finished before deadline")
+}
+
+/// Drops the runtime without blocking on a stuck blocking task if a test fails or times out.
+struct TestRuntime(Option<Runtime>);
+
+impl Deref for TestRuntime {
+    type Target = Runtime;
+
+    fn deref(&self) -> &Runtime {
+        self.0.as_ref().expect("live runtime")
+    }
+}
+
+impl Drop for TestRuntime {
+    fn drop(&mut self) {
+        if let Some(runtime) = self.0.take() {
+            runtime.shutdown_background();
+        }
+    }
+}
+
+fn one_blocking_thread() -> TestRuntime {
     let mut runtime = Builder::new_multi_thread();
     runtime.worker_threads(2).max_blocking_threads(1);
-    runtime.enable_all().build().expect("a runtime")
+    TestRuntime(Some(runtime.enable_all().build().expect("a runtime")))
 }
 
 /// While a snapshot is asked for, built and first read, the relay's other takers (a publisher task,
@@ -197,7 +271,7 @@ fn a_snapshot_copy_holds_the_relay_lock_one_step_at_a_time() {
     const RANKS: usize = 4;
     const SLOTS: usize = 1_048_576;
     one_blocking_thread().block_on(async {
-        let lab = start_rank_lab(RANKS as i32, 50).await;
+        let lab = ManuallyDrop::new(start_rank_lab(RANKS as i32, 50).await);
         let mut batches = ranked_batches(RANKS as i32, (SLOTS / RANKS / 64) as u64, 64);
         // Without most of the history, whose encoding would take most of the test.
         for batch in batches.by_ref().take(SLOTS / 64 - RANKS) {
@@ -206,16 +280,25 @@ fn a_snapshot_copy_holds_the_relay_lock_one_step_at_a_time() {
         lab.relay.preload(batches);
         let mut bad = Vec::new();
         for build in 1..=3 {
+            let deadline = Instant::now() + BUILD_DEADLINE;
             let relay = Arc::clone(&lab.relay);
-            let (holds, first) = holds_of(&lab.relay.shared, SLOTS, move || {
-                let mut stream = relay.subscribe(common::SubscribeKvEventsRequest::default())?;
-                // Behind the build, which waits for the same thread.
-                Ok::<_, Status>(spawn_blocking(move || {
-                    Handle::current().block_on(read(&mut stream))
-                }))
+            let (mut holds, stream) = holds_of(&lab.relay.shared, SLOTS, deadline, move || {
+                relay.subscribe(common::SubscribeKvEventsRequest::default())
             })
             .await;
-            let first = first.expect("a snapshot").await.expect("its first chunk");
+            let mut stream = stream.expect("a snapshot");
+            let (read_holds, first) = holds_of(&lab.relay.shared, 0, deadline, move || {
+                let left = deadline.saturating_duration_since(Instant::now());
+                Handle::current().block_on(async move {
+                    timeout(left, stream.next())
+                        .await
+                        .expect("first chunk in time")
+                        .expect("stream open")
+                        .expect("a batch")
+                })
+            })
+            .await;
+            holds.longest = holds.longest.max(read_holds.longest);
             assert_eq!(first.snapshot.map(|marker| marker.index), Some(0));
             assert_eq!(lab.relay.counts().snapshots_built, build);
             assert_eq!(holds.all_slots, SLOTS, "copied in holds that a taker saw");
@@ -224,6 +307,7 @@ fn a_snapshot_copy_holds_the_relay_lock_one_step_at_a_time() {
             }
         }
         assert!(bad.len() < 2, "{bad:?}");
+        drop(ManuallyDrop::into_inner(lab));
     });
 }
 
@@ -264,34 +348,42 @@ fn a_look_tells_a_wait_from_a_run_and_whose_the_lock_is() {
 
     let mut watch = Watch::default();
     for turn in [2, 4] {
-        watch.look(
-            turn,
-            Duration::from_millis(20),
-            true,
-            Duration::from_secs(10),
-        );
-        watch.look(
-            turn,
-            Duration::from_millis(20),
-            true,
-            Duration::from_secs(10),
-        );
-        (0..26).for_each(|_| {
+        watch.look(turn, Duration::ZERO, true, Duration::from_secs(10));
+        watch.look(turn, Duration::ZERO, true, Duration::from_secs(10));
+        for ms in 1..=16 {
             watch.look(
                 turn,
-                Duration::from_millis(20),
+                Duration::from_millis(ms),
                 true,
-                Duration::from_millis(1),
+                Duration::from_millis(2),
             );
-        });
+        }
         watch.look(
             turn,
-            Duration::from_millis(20),
+            Duration::from_millis(16),
             false,
-            Duration::from_millis(1),
+            Duration::from_millis(2),
         );
     }
-    assert_eq!(watch.longest, Duration::from_millis(50));
+    assert_eq!(watch.longest, Duration::from_millis(36));
+
+    let takers = Arc::new(Takers::default());
+    let shared = Arc::new(RelayCore::new(1, 1, 1024));
+    let peer = {
+        let (takers, shared) = (Arc::clone(&takers), Arc::clone(&shared));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        thread::spawn(move || takers.take_turns(0, &shared, 0, deadline))
+    };
+    while takers.turns.load(Ordering::SeqCst) == 0 {
+        thread::yield_now();
+    }
+    let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _guard = CancelOnExit(&takers.over);
+        panic!("taker failed");
+    }));
+    assert!(unwound.is_err() && takers.over.load(Ordering::SeqCst));
+    peer.join().expect("peer stops after cancellation");
+    drop(shared.global());
 }
 
 /// On holds that are known. A busy machine leaves few looks at one, so the long ones grow from try
@@ -304,14 +396,24 @@ fn a_hold_of_the_relay_lock_is_as_long_as_its_holder_ran_and_waited() {
         let end = me.ran() + Duration::from_millis(ms);
         while me.ran() < end {}
     }
+    fn spin(ms: u64) {
+        let end = Instant::now() + Duration::from_millis(ms);
+        while Instant::now() < end {}
+    }
     fn wait(ms: u64) {
         thread::sleep(Duration::from_millis(ms));
     }
-    let works: [(Work, Work, bool); 4] = [
+    let works: [(Work, Work, bool); 6] = [
         (|n| run(60 * n), |_| (), true),
         (|n| wait(60 * n), |_| (), true),
         (|n| (0..60 * n).for_each(|_| wait(1)), |_| (), true),
-        (|_| (run(8), wait(24)).0, |_| (run(60), wait(60)).0, false),
+        (
+            |n| (0..10 * n).for_each(|_| (run(4), wait(4)).0),
+            |_| (),
+            true,
+        ),
+        (|_| (0..6).for_each(|_| (spin(2), wait(2)).0), |_| (), false),
+        (|_| (spin(8), wait(20)).0, |_| (run(60), wait(60)).0, false),
     ];
     one_blocking_thread().block_on(async {
         let lab = start_rank_lab(1, 50).await;
@@ -321,7 +423,8 @@ fn a_hold_of_the_relay_lock_is_as_long_as_its_holder_ran_and_waited() {
             let mut tries = Vec::new();
             for longer in (0..9).map(|power| 1 << power) {
                 let core = Arc::clone(shared);
-                let (holds, ()) = holds_of(shared, 0, move || {
+                let deadline = Instant::now() + BUILD_DEADLINE;
+                let (holds, ()) = holds_of(shared, 0, deadline, move || {
                     for _ in 0..2 {
                         let guard = core.global();
                         held(longer);
@@ -342,7 +445,8 @@ fn a_hold_of_the_relay_lock_is_as_long_as_its_holder_ran_and_waited() {
         }
         for first in [1, 2] {
             let core = Arc::clone(shared);
-            let (holds, ()) = holds_of(shared, 192, move || {
+            let deadline = Instant::now() + BUILD_DEADLINE;
+            let (holds, ()) = holds_of(shared, 192, deadline, move || {
                 let (mut copy, mut slots, mut done) = (None, first, false);
                 while !done {
                     let mut guard = core.global();
@@ -355,5 +459,29 @@ fn a_hold_of_the_relay_lock_is_as_long_as_its_holder_ran_and_waited() {
             .await;
             assert_eq!((holds.most_slots, holds.all_slots), (first, 192));
         }
+
+        // A taker with a missing peer stops at the deadline instead of holding the lock forever.
+        let lone = Takers::default();
+        lone.take_turns(0, shared, 0, Instant::now() + Duration::from_millis(20));
+        assert!(lone.over.load(Ordering::SeqCst));
+        drop(shared.global());
     });
+
+    // A build that stalls while holding the lock still hits the deadline with bounded cleanup.
+    let (release, stuck) = oneshot::channel::<()>();
+    let core = Arc::new(RelayCore::new(1, 1, 1024));
+    let held = Arc::clone(&core);
+    let runtime = one_blocking_thread();
+    let stalled = runtime.block_on(try_holds_of(
+        &core,
+        0,
+        Instant::now() + Duration::from_millis(100),
+        move || {
+            let _guard = held.global();
+            let _ = stuck.blocking_recv();
+        },
+    ));
+    assert!(stalled.is_err());
+    drop(runtime);
+    let _ = release.send(());
 }

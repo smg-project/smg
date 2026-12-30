@@ -972,6 +972,12 @@ pub trait Tokenizer: Encoder + Decoder {
         self.chat_template_content_format()
     }
 
+    /// Whether the template selected for `tools` (`None`, `Some(0)`, or `Some(n)`) refuses several calls in one message.
+    fn one_call_a_message(&self, tools: Option<usize>) -> bool {
+        let _ = tools;
+        false
+    }
+
     /// `None` when the renderer's role rewrites and merge leave the request order. `tools` is
     /// `None` without a tools list and `Some(0)` for an empty one, which picks the with-tools
     /// template; the places of merged messages whose media reach no prompt are left out.
@@ -1029,6 +1035,13 @@ pub trait Tokenizer: Encoder + Decoder {
     /// Whether the Messages API must pass its explicit thinking toggle in the renderer's boolean
     /// kwarg, so that it takes precedence over the renderer's native reasoning effort.
     fn messages_thinking_overrides_effort(&self) -> bool {
+        false
+    }
+
+    /// Whether a caller must hand the renderer an empty `tool_calls` list rather than drop it:
+    /// true where [`Self::rendered_tool_result_order`] resets on an empty `ToolTurn::Calls`
+    /// (DeepSeek V4 and V4.1, whose renderers reset only where the key is present).
+    fn keeps_empty_tool_calls(&self) -> bool {
         false
     }
 
