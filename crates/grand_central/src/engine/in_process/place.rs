@@ -157,7 +157,7 @@ impl<'a> Made<'_, 'a> {
             self.found_alike(spec, &facts),
             "the facts stated with no request made find the binding the made request finds"
         );
-        Request {
+        let mut out = Request {
             id: request.request_id.map_or(&[], str::as_bytes),
             facts,
             constraints: Constraints {
@@ -167,16 +167,25 @@ impl<'a> Made<'_, 'a> {
                 counted_on_decode: request.counted_on_decode,
                 demands: request.demands,
                 target_worker: self.named_decode,
-                allow_local_overflow: request.local_overflow.is_some_and(|ov| {
-                    (request.admits.is_none() || ov.admits.is_some())
-                        && self.named_decode.is_none()
-                        && !self
-                            .of_call
-                            .is_some_and(|call| matches!(call.named, Named::Prefill | Named::Both))
-                }),
                 ..Constraints::default()
             },
+        };
+        if spec.has_pd_overflow() {
+            out.constraints.allow_local_overflow = self.allows_local_overflow();
         }
+        out
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn allows_local_overflow(&self) -> bool {
+        self.request.local_overflow.is_some_and(|ov| {
+            (self.request.admits.is_none() || ov.admits.is_some())
+                && self.named_decode.is_none()
+                && !self
+                    .of_call
+                    .is_some_and(|call| matches!(call.named, Named::Prefill | Named::Both))
+        })
     }
 }
 

@@ -146,6 +146,7 @@ fn side_trees(engine: Loaded<'_, '_>, lists: &PairLists<'_>) -> bool {
 
 /// `None` where no target holds: each side that could not be sent to joins the missed workers by
 /// its own id, never the pair whole.
+#[cfg(test)]
 pub(super) fn ask<'a, const RULE: bool, const TURNLESS: bool>(
     engine: Loaded<'static, '_>,
     request: &PlaceRequest<'a>,
@@ -170,12 +171,8 @@ pub(super) fn ask<'a, const RULE: bool, const TURNLESS: bool>(
     let (key, kept) = (made.key(), [made.sent.get(), made.decodes.get()]);
     let named = engine.document.spec.engine().seat_flags() & PAIR_CANARIES != 0;
     let canary = named && under_canary(whole.as_ref().map(|(first, _)| first));
-    // The maker's own cell, borrowed ahead of the call's own records: the
-    // maker borrows the call.
     let from = &made.key_from;
     let states = |guard: &mut _| states_key_read(engine, request, guard, from);
-    // Read where the decision wrote it: bound by value, the outcome was
-    // copied out of its room once more.
     let (None, Some((decided, later))) = (alone, &whole) else {
         return Err(Unplaced::Refused(DecisionRefused::Faulted));
     };
@@ -183,37 +180,103 @@ pub(super) fn ask<'a, const RULE: bool, const TURNLESS: bool>(
         return Err(Unplaced::PrefillsFull);
     }
     let now = dated.unwrap_or_else(Instant::now);
-    let local_side = if engine.document.spec.has_pd_overflow() {
-        decided.decision.pick().and_then(Pick::local_side)
-    } else {
-        None
-    };
-    let held = |target: &Target| match local_side {
-        Some(side) => local_side_worker(request, lists, side, target, &kept[side as usize]),
-        None => sides::<RULE>(request, lists, target, &kept),
-    };
+    if engine.document.spec.has_pd_overflow() {
+        if let Some(side) = decided.decision.pick().and_then(Pick::local_side) {
+            return take_local_overflow::<RULE>(
+                engine,
+                request,
+                lists,
+                decided,
+                (*later, now, side),
+                (key, kept[side as usize], from),
+                call,
+            );
+        }
+    }
+    let held = |target: &Target| sides::<RULE>(request, lists, target, &kept);
     let unsent = Some((&mut call.unsent, RULE.then(pair_turns).flatten()));
-    // A pair's pick is leased wherever a count of sends takes a dispatch:
-    // its placement owes no send of its own.
     let no_send = |_| Encoders::default();
     let missed = &mut call.missed;
-    let placement = walk_naming_side(
+    let Some(mut placement) = walk_naming_side(
         engine, decided, *later, now, missed, unsent, no_send, states, held,
-    )?;
-    Ok(placement.map(|mut placement| {
-        request.note_lifted(decided.decision.trace().lifted);
-        placement.routing_key = key;
-        if local_side.is_none() {
-            let label = decode_label_under(engine, request, call, canary, from, &mut placement);
-            placement.decode_profile = Some(label);
-        }
-        // The call's one count of estimated uncached tokens goes with the
-        // pair's lease: its decode decided again states it and takes none.
-        if engine.document.spec.engine().matches_by_estimate() {
-            placement.keep_held_tokens(call.held_tokens_taken());
-        }
-        placement
-    }))
+    )?
+    else {
+        return Ok(None);
+    };
+    request.note_lifted(decided.decision.trace().lifted);
+    placement.routing_key = key;
+    let label = decode_label_under(engine, request, call, canary, from, &mut placement);
+    placement.decode_profile = Some(label);
+    if engine.document.spec.engine().matches_by_estimate() {
+        placement.keep_held_tokens(call.held_tokens_taken());
+    }
+    Ok(Some(placement))
+}
+
+#[cold]
+#[inline(never)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "handles local-overflow placement and retry out of the hot pair path"
+)]
+fn finish_local_overflow<'a, const RULE: bool>(
+    engine: Loaded<'static, '_>,
+    request: &PlaceRequest<'a>,
+    lists: &PairLists<'_>,
+    lent: &WorkerLists<'_>,
+    decided: &DecideOutcome,
+    (later, now, side): (bool, Instant, PairSide),
+    (key, kept, from): (Option<&'a str>, Sent, &Cell<KeyRead>),
+    call: &mut Call,
+) -> Result<Placement<'a>, Unplaced> {
+    let shed = match take_local_overflow::<RULE>(
+        engine,
+        request,
+        lists,
+        decided,
+        (later, now, side),
+        (key, kept, from),
+        call,
+    ) {
+        Ok(Some(placement)) => return Ok(placement),
+        Ok(None) => None,
+        Err(shed) if goes_to_the_rule(request, lists, call, &shed) => Some(shed),
+        Err(unplaced) => return Err(unplaced),
+    };
+    let next = |lent: &WorkerLists<'_>, call: &mut Call| {
+        asks::<RULE, false>(engine, request, lists, lent, call)
+    };
+    again(engine, request, lists, lent, call, shed, &next)
+}
+
+#[cold]
+#[inline(never)]
+fn take_local_overflow<'a, const RULE: bool>(
+    engine: Loaded<'static, '_>,
+    request: &PlaceRequest<'a>,
+    lists: &PairLists<'_>,
+    decided: &DecideOutcome,
+    (later, now, side): (bool, Instant, PairSide),
+    (key, kept, from): (Option<&'a str>, Sent, &Cell<KeyRead>),
+    call: &mut Call,
+) -> Result<Option<Placement<'a>>, Unplaced> {
+    let states = |guard: &mut _| states_key_read(engine, request, guard, from);
+    let held = |target: &Target| local_side_worker(request, lists, side, target, &kept);
+    let unsent = Some((&mut call.unsent, RULE.then(pair_turns).flatten()));
+    let no_send = |_| Encoders::default();
+    let missed = &mut call.missed;
+    let Some(mut placement) = walk_naming_side(
+        engine, decided, later, now, missed, unsent, no_send, states, held,
+    )?
+    else {
+        return Ok(None);
+    };
+    request.note_lifted(decided.decision.trace().lifted);
+    placement.routing_key = key;
+    if engine.document.spec.engine().matches_by_estimate() {
+        placement.keep_held_tokens(call.held_tokens_taken());
+    }
+    Ok(Some(placement))
 }
 
 #[cold]
@@ -706,11 +769,82 @@ pub(super) fn asks<'a, const RULE: bool, const TURNLESS: bool>(
     lent: &WorkerLists<'_>,
     call: &mut Call,
 ) -> Result<Placement<'a>, Unplaced> {
-    let shed = match ask::<RULE, TURNLESS>(engine, request, lists, lent, call) {
-        Ok(Some(placement)) => return Ok(placement),
-        Ok(None) => None,
-        Err(shed) if goes_to_the_rule(request, lists, call, &shed) => Some(shed),
-        Err(unplaced) => return Err(unplaced),
+    let shed = {
+        let mut made = Made {
+            lists: lent,
+            named_decode: call.named_decode.get(),
+            budget_micros: call.left(request)?,
+            side_trees: side_trees(engine, lists),
+            turnless: turnless_for::<TURNLESS>(engine, request),
+            ..Made::asked(engine, request, call)
+        };
+        let mut whole = None;
+        let decided = decide(engine, &made, None, &mut whole);
+        if let Some(panic) = made.panicked.take() {
+            raise(engine.object, panic, whole, decided);
+        }
+        let (alone, dated) = decided.map_err(Unplaced::Refused)?;
+        let (key, kept) = (made.key(), [made.sent.get(), made.decodes.get()]);
+        let named = engine.document.spec.engine().seat_flags() & PAIR_CANARIES != 0;
+        let canary = named && under_canary(whole.as_ref().map(|(first, _)| first));
+        // The maker's own cell, borrowed ahead of the call's own records: the
+        // maker borrows the call.
+        let from = &made.key_from;
+        let states = |guard: &mut _| states_key_read(engine, request, guard, from);
+        // Read where the decision wrote it: bound by value, the outcome was
+        // copied out of its room once more.
+        let (None, Some((decided, later))) = (alone, &whole) else {
+            return Err(Unplaced::Refused(DecisionRefused::Faulted));
+        };
+        if prefills_full(&decided.decision) {
+            if goes_to_the_rule(request, lists, call, &Unplaced::PrefillsFull) {
+                Some(Unplaced::PrefillsFull)
+            } else {
+                return Err(Unplaced::PrefillsFull);
+            }
+        } else {
+            let now = dated.unwrap_or_else(Instant::now);
+            if engine.document.spec.has_pd_overflow() {
+                if let Some(side) = decided.decision.pick().and_then(Pick::local_side) {
+                    return finish_local_overflow::<RULE>(
+                        engine,
+                        request,
+                        lists,
+                        lent,
+                        decided,
+                        (*later, now, side),
+                        (key, kept[side as usize], from),
+                        call,
+                    );
+                }
+            }
+            let held = |target: &Target| sides::<RULE>(request, lists, target, &kept);
+            let unsent = Some((&mut call.unsent, RULE.then(pair_turns).flatten()));
+            // A pair's pick is leased wherever a count of sends takes a dispatch:
+            // its placement owes no send of its own.
+            let no_send = |_| Encoders::default();
+            let missed = &mut call.missed;
+            match walk_naming_side(
+                engine, decided, *later, now, missed, unsent, no_send, states, held,
+            ) {
+                Ok(Some(mut placement)) => {
+                    request.note_lifted(decided.decision.trace().lifted);
+                    placement.routing_key = key;
+                    let label =
+                        decode_label_under(engine, request, call, canary, from, &mut placement);
+                    placement.decode_profile = Some(label);
+                    // The call's one count of estimated uncached tokens goes with the
+                    // pair's lease: its decode decided again states it and takes none.
+                    if engine.document.spec.engine().matches_by_estimate() {
+                        placement.keep_held_tokens(call.held_tokens_taken());
+                    }
+                    return Ok(placement);
+                }
+                Ok(None) => None,
+                Err(shed) if goes_to_the_rule(request, lists, call, &shed) => Some(shed),
+                Err(unplaced) => return Err(unplaced),
+            }
+        }
     };
     let next = |lent: &WorkerLists<'_>, call: &mut Call| {
         asks::<RULE, false>(engine, request, lists, lent, call)

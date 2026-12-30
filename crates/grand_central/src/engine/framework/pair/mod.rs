@@ -612,7 +612,7 @@ fn select_overflow_targets(
     reason = "evaluates both opened side profiles, pools, and constraints for local overflow"
 )]
 fn try_pd_overflow(
-    overflow: PdOverflowSpec,
+    overflow: &PdOverflowSpec,
     plan: super::Plan,
     facts: &RequestFacts<'_>,
     prefill_facts: &RequestFacts<'_>,
@@ -625,14 +625,15 @@ fn try_pd_overflow(
     decode_cx: &Constraints<'_>,
     [prefill_profile, decode_profile]: [Planned<'_>; 2],
     [prefill_index, decode_index]: [u16; 2],
-) -> Option<Pick> {
+    room: &mut Decision,
+) -> bool {
     if !cx.allow_local_overflow
         || plan != super::Plan::PdPair
         || pools.part
         || cx.target_worker.is_some()
         || decode_cx.target_worker.is_some()
     {
-        return None;
+        return false;
     }
     let ov = pools.overflow.copied().unwrap_or_default();
     if decode_pool_surging(
@@ -657,7 +658,7 @@ fn try_pd_overflow(
             overflow.prefill_kv_ceiling_permille,
             |row| row.has_capacity,
         ) {
-            return Some(Pick {
+            *room = Decision::Pick(Pick {
                 targets,
                 trace: Trace {
                     profile: prefill_index,
@@ -668,6 +669,7 @@ fn try_pd_overflow(
                 },
                 session_verdict: SessionVerdict::None,
             });
+            return true;
         }
     }
 
@@ -700,7 +702,7 @@ fn try_pd_overflow(
             overflow.decode_kv_ceiling_permille,
             |row| row.has_room,
         ) {
-            return Some(Pick {
+            *room = Decision::Pick(Pick {
                 targets,
                 trace: Trace {
                     profile: decode_index,
@@ -711,10 +713,11 @@ fn try_pd_overflow(
                 },
                 session_verdict: SessionVerdict::None,
             });
+            return true;
         }
     }
 
-    None
+    false
 }
 
 impl Engine {
@@ -812,8 +815,8 @@ impl Engine {
         let _decode_opened =
             decode_shown.then(|| decode_profile.open(&decode_facts, decodes, pool));
         if let Some(overflow) = self.pd_overflow.as_deref() {
-            if let Some(pick) = try_pd_overflow(
-                *overflow,
+            if try_pd_overflow(
+                overflow,
                 binding.plan,
                 facts,
                 &prefill_facts,
@@ -826,8 +829,8 @@ impl Engine {
                 decode_cx,
                 [prefill_profile, decode_profile],
                 [prefill_index, decode_index],
+                room,
             ) {
-                *room = Decision::Pick(pick);
                 return;
             }
         }

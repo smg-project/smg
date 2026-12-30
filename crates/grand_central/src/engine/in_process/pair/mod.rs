@@ -1501,16 +1501,19 @@ fn decide_records(
 
 #[cold]
 #[inline(never)]
-fn issue_local_caught(
+fn issued_locally(
     own: Loaded<'_, '_>,
     facts: &RequestFacts<'_>,
-    decision: &Decision,
-    pick: &Pick,
-    id: LeaseId,
-) -> Option<(Lease, Session)> {
-    let first = pick.targets.first()?;
+    outcome: &mut DecideOutcome,
+    now: Instant,
+) -> bool {
+    let decision = &outcome.decision;
+    let local = decision.pick().filter(|pick| pick.local_side().is_some());
+    let Some((pick, first)) = local.and_then(|pick| Some((pick, pick.targets.first()?))) else {
+        return false;
+    };
     let lease = Lease {
-        id,
+        id: LeaseId(own.leases.0.fetch_add(1, Ordering::Relaxed) + 1),
         kind: LeaseKind::Credit,
         side: Side::Single,
         target_index: 0,
@@ -1529,7 +1532,12 @@ fn issue_local_caught(
             own.word_caught(|| engine.on_decision_issued(&lease, decision))
         });
     }
-    Some((lease, Session::NONE))
+    outcome.lease = Some(Leased {
+        lease,
+        due: now + DISPATCH_TTL,
+    });
+    outcome.decode_session = Session::NONE;
+    true
 }
 
 #[inline(always)]
@@ -1540,11 +1548,6 @@ fn issue_caught(
     id: LeaseId,
     later: bool,
 ) -> Option<(Lease, Session)> {
-    if own.document.spec.has_pd_overflow() {
-        if let Some(pick) = decision.pick().filter(|pick| pick.local_side().is_some()) {
-            return issue_local_caught(own, facts, decision, pick, id);
-        }
-    }
     let (lease, decode, session) = first_sides(facts, decision, id)?;
     let engine = own.document.spec.engine();
     let told = first_told(decision, later);
@@ -2404,6 +2407,14 @@ pub(super) fn issued(
     owed: bool,
 ) {
     let (facts, later) = (&request.facts, request.constraints.decode_later);
+    // Apart from the pair's road below, whose lease would otherwise be copied once more.
+    if own.document.spec.has_pd_overflow()
+        && held.is_none()
+        && owed
+        && issued_locally(own, facts, outcome, now)
+    {
+        return;
+    }
     let decision = &outcome.decision;
     debug_assert!(written(decision), "{UNWRITTEN_ROOM}");
     let issued = match held {
