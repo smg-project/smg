@@ -32,7 +32,6 @@ fn blank_window() -> Window {
     Window {
         block: NONE,
         base: 0,
-        engine: NONE,
         len: 0,
         children: NONE,
         partials: NONE,
