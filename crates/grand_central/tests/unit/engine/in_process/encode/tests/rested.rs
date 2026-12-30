@@ -216,6 +216,12 @@ fn an_encode_request_and_a_pair_at_rest_keep_one_copy_of_the_pairs_rows() {
     assert_eq!(encoders, [1]);
     assert_eq!(written, 2, "a held encoder leaves the pair's rows at rest");
 
+    // Only the refused encoder supports images. Exhaustion is not a vision mismatch.
+    hosts[0].images = true;
+    let (decision, ..) = hosts[0].decide(said, &keys, None, &mut EncodePlaced::new());
+    assert_eq!(gap(&decision), Some("encoders"));
+    hosts[0].images = false;
+
     hosts[0].places = [None, None];
     assert_eq!(named(&hosts[0], &keys).1, 8, "unpinned retry");
 }

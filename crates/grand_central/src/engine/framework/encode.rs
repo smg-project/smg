@@ -774,12 +774,16 @@ impl Engine {
         let retry_class = facts
             .retry_prefill(cx.places, decode_cx.places)
             .and_then(|p| encode.prefill_classes.get(p as usize));
-        let takes = |at, row: &Candidate, of: EncoderFacts| {
+        let eligible = |row: &Candidate| {
             retry_class.is_none_or(|class| {
-                of.class == *class && encode_cx.held.binary_search(&row.position).is_err()
-            }) && wanted.takes(at, row, of)
+                encode.facts[row.position as usize].class == *class
+                    && encode_cx.held.binary_search(&row.position).is_err()
+            })
         };
         let open = |cx: &Constraints<'_>, row: &Candidate| {
+            if !eligible(row) {
+                return false;
+            }
             let hard = profile.hard_filters();
             hard.into_iter().all(|f| f.keep(&encode_facts, row, cx))
         };
@@ -788,7 +792,7 @@ impl Engine {
                 encode.encoders,
                 encode.facts,
                 encode_cx.places,
-                takes,
+                |at, row, of| wanted.takes(at, row, of),
                 |row| open(encode_cx, row),
             );
             if let Some(places) = encode_cx.places {
@@ -796,7 +800,7 @@ impl Engine {
                 let named = at_places.peek().is_some();
                 held_off = any_member
                     && named
-                    && !at_places.any(|(at, row, of)| of.class != 0 && takes(at, row, *of));
+                    && !at_places.any(|(at, row, of)| of.class != 0 && wanted.takes(at, row, *of));
                 unplaced = Constraints {
                     places: None,
                     ..*encode_cx
@@ -804,7 +808,9 @@ impl Engine {
                 key_cx = &unplaced;
             }
             if !side.encoders.any_open() && !held_off {
-                let veto = saturation(profile, &encode_facts, encode_cx, &encode, takes);
+                let veto = saturation(profile, &encode_facts, encode_cx, &encode, |at, row, of| {
+                    eligible(row) && wanted.takes(at, row, of)
+                });
                 let Some(stage) = veto else {
                     *room = gap(encode_gap(&encode, &wanted, any_member));
                     return;
@@ -822,7 +828,7 @@ impl Engine {
                     encode.encoders,
                     encode.facts,
                     encode_cx.places,
-                    takes,
+                    |at, row, of| wanted.takes(at, row, of),
                     |row| open(&lifted, row),
                 );
                 if !opened {

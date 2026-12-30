@@ -1914,7 +1914,8 @@ async fn await_prepared_prefill(
         biased;
         result = prefill => match result {
             // An encoder's notify_forget can cancel the rendezvous before its RPC answers.
-            Err(error) if matches!(error.code(), tonic::Code::Cancelled | tonic::Code::NotFound) => {
+            Err(error) if matches!(error.code(), tonic::Code::Cancelled | tonic::Code::NotFound)
+                && !is_transport_failure(&error) => {
                 let Ok(Some(failure)) = tokio::time::timeout_at(deadline, await_encode_failure_grace(&mut race.watch)).await else {
                     return Ok(Err(error));
                 };
@@ -3837,7 +3838,11 @@ pub(crate) mod tests {
             attempt_ledger::is_definitive_failure, retry::is_retryable_response,
         };
 
-        for reason in [Reason::ENHANCE_YOUR_CALM, Reason::PROTOCOL_ERROR] {
+        for reason in [
+            Reason::ENHANCE_YOUR_CALM,
+            Reason::PROTOCOL_ERROR,
+            Reason::CANCEL,
+        ] {
             let status = tonic::Status::from_error(Box::new(Error::from(reason)));
             let failed = start_failure_response(
                 &status,
@@ -4325,7 +4330,13 @@ pub(crate) mod tests {
                 panic!("expected a terminal verdict")
             };
             if cascade {
+                use smg_grpc_client::h2::{Error, Reason};
+
                 assert_encode_timeout(&workers, &status, "call_upstream_timeout");
+                let reset = tonic::Status::from_error(Box::new(Error::from(Reason::CANCEL)));
+                let failed: SideDispatch = Box::pin(async move { Err(reset) });
+                let result = await_prepared_prefill(failed, &mut race, limits).await;
+                assert!(matches!(result, Ok(Err(s)) if is_transport_failure(&s)));
             } else {
                 assert_eq!(status.code(), tonic::Code::NotFound);
             }
