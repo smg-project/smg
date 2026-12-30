@@ -28,9 +28,9 @@ const LEVELS: usize = OPEN_DEPTH + 1;
 /// down a schema is depth first and eager, so this bounds its work whatever the schema's shape.
 const VALUES: usize = 256;
 
-const VALUE_IN: [usize; LEVELS] = [4, 38, 174];
+const VALUE_IN: [usize; LEVELS] = [6, 38, 174];
 const VALUE_OUT: [usize; LEVELS] = [6, 40, 176];
-const OPEN_OBJECT: [usize; LEVELS] = [20, 88, 360];
+const OPEN_OBJECT: [usize; LEVELS] = [26, 88, 360];
 
 struct Walk {
     expanding: Vec<String>,
@@ -61,6 +61,8 @@ struct Tree {
 
 enum Kind {
     Fixed(Grammar),
+    String(bool),
+    FixedScalar(bool),
     OpenValue(bool),
     OpenObject,
     Or(Vec<Tree>),
@@ -75,6 +77,24 @@ impl Tree {
         Self {
             kind: Kind::Fixed(grammar),
             costs: [nodes; LEVELS],
+            fits: [true; LEVELS],
+        }
+    }
+
+    fn string(in_tag: bool) -> Self {
+        let deep = if in_tag { 2 } else { 4 };
+        Self {
+            kind: Kind::String(in_tag),
+            costs: [4, deep, deep],
+            fits: [true; LEVELS],
+        }
+    }
+
+    fn fixed_scalar(in_tag: bool) -> Self {
+        let deep = if in_tag { 4 } else { 6 };
+        Self {
+            kind: Kind::FixedScalar(in_tag),
+            costs: [6, deep, deep],
             fits: [true; LEVELS],
         }
     }
@@ -119,12 +139,17 @@ impl Tree {
     }
 
     fn list(mut item: Self) -> Self {
-        if item.costs[0].saturating_mul(2).saturating_add(6) > NODES {
-            item = Self::open_value(true);
+        if item.costs[0].saturating_mul(2).saturating_add(8) > NODES {
+            item = if matches!(item.kind, Kind::Object(_)) {
+                Self::open_object()
+            } else {
+                Self::open_value(true)
+            };
         }
         let (mut costs, mut fits) = ([NODES + 1; LEVELS], [false; LEVELS]);
         for d in 0..LEVELS {
-            let nodes = item.costs[d].saturating_mul(2).saturating_add(6);
+            let overhead = if d == 0 { 8 } else { 6 };
+            let nodes = item.costs[d].saturating_mul(2).saturating_add(overhead);
             if item.fits[d] && nodes <= NODES {
                 (costs[d], fits[d]) = (nodes, true);
             }
@@ -180,7 +205,20 @@ impl Tree {
     fn build(self, ends: &Ends<'_>, depth: usize) -> Grammar {
         match self.kind {
             Kind::Fixed(grammar) => grammar,
-            Kind::OpenValue(in_tag) => ends.any_value(depth, in_tag),
+            Kind::String(in_tag) => {
+                if depth > 0 && in_tag {
+                    ends.string_tag()
+                } else {
+                    ends.string()
+                }
+            }
+            Kind::FixedScalar(in_tag) => ends.any_value(0, depth > 0 && in_tag),
+            Kind::OpenValue(in_tag) => ends.any_value(depth, depth > 0 && in_tag),
+            Kind::OpenObject if depth == 0 => Grammar::Sequence(vec![
+                Grammar::ConstString("{".to_string()),
+                any_pairs(ends.any_value(0, false)),
+                Grammar::ConstString("}".to_string()),
+            ]),
             Kind::OpenObject => Grammar::Tag(Tag::new(
                 "{".to_string(),
                 any_pairs(ends.any_value(depth, true)),
@@ -189,6 +227,11 @@ impl Tree {
             Kind::Or(branches) => {
                 Grammar::Or(branches.into_iter().map(|b| b.build(ends, depth)).collect())
             }
+            Kind::List(item) if depth == 0 => Grammar::Sequence(vec![
+                Grammar::ConstString("[".to_string()),
+                Grammar::Optional(Box::new(repeated(item.build(ends, 0), ","))),
+                Grammar::ConstString("]".to_string()),
+            ]),
             Kind::List(item) => Grammar::Tag(Tag::new(
                 "[".to_string(),
                 Grammar::Optional(Box::new(repeated(item.build(ends, depth), ","))),
@@ -290,13 +333,13 @@ impl Ends<'_> {
     fn value_tree(&self, schema: &Value, definitions: Definitions<'_>, walk: &mut Walk) -> Tree {
         let (Some(depth), Some(values)) = (walk.depth.checked_sub(1), walk.values.checked_sub(1))
         else {
-            return Tree::fixed(self.any_value(0, walk.in_tag));
+            return Tree::fixed_scalar(walk.in_tag);
         };
         walk.values = values;
         let pointer = schema.get("$ref").and_then(Value::as_str);
         if let Some(pointer) = pointer {
             if walk.expanding.iter().any(|seen| seen == pointer) {
-                return Tree::fixed(self.any_value(0, walk.in_tag));
+                return Tree::fixed_scalar(walk.in_tag);
             }
             walk.expanding.push(pointer.to_string());
         }
@@ -368,13 +411,7 @@ impl Ends<'_> {
             }
         }
         let in_tag = walk.in_tag;
-        match shape(schema, definitions, || {
-            if in_tag {
-                self.string_tag()
-            } else {
-                self.string()
-            }
-        }) {
+        match shape(schema, definitions, || self.string()) {
             Some(("boolean", _)) => Tree::fixed(Grammar::Or(vec![
                 Grammar::ConstString("true".to_string()),
                 Grammar::ConstString("false".to_string()),
@@ -382,6 +419,7 @@ impl Ends<'_> {
             Some(("object", _)) => Tree::object(self.members_tree(schema, definitions, walk)),
             Some(("array", _)) => self.list_tree(schema, definitions, walk),
             Some(("null", _)) => Tree::fixed(Grammar::ConstString(self.spelling.null.to_string())),
+            Some(("string", _)) => Tree::string(in_tag),
             Some((_, value)) => Tree::fixed(value),
             None => Tree::open_value(in_tag),
         }
@@ -1107,14 +1145,39 @@ mod tests {
             spelling: Spelling::GEMMA4,
         };
         for d in 0..LEVELS {
-            assert_eq!(ends.any_value(d, true).nodes(), VALUE_IN[d], "in d={d}");
-            assert_eq!(ends.any_value(d, false).nodes(), VALUE_OUT[d], "out d={d}");
+            assert_eq!(
+                Tree::open_value(true).build(&ends, d).nodes(),
+                VALUE_IN[d],
+                "in d={d}"
+            );
+            assert_eq!(
+                Tree::open_value(false).build(&ends, d).nodes(),
+                VALUE_OUT[d],
+                "out d={d}"
+            );
             assert_eq!(
                 Tree::open_object().build(&ends, d).nodes(),
                 OPEN_OBJECT[d],
                 "open_obj d={d}"
             );
+            for in_tag in [false, true] {
+                let st = Tree::string(in_tag);
+                let expected = st.costs[d];
+                assert_eq!(st.build(&ends, d).nodes(), expected, "str({in_tag}) d={d}");
+                let sc = Tree::fixed_scalar(in_tag);
+                let expected = sc.costs[d];
+                assert_eq!(sc.build(&ends, d).nodes(), expected, "sc({in_tag}) d={d}");
+            }
+            let lst = Tree::list(Tree::string(true));
+            let expected = lst.costs[d];
+            assert_eq!(lst.build(&ends, d).nodes(), expected, "list d={d}");
         }
+        let edge_item = Tree {
+            kind: Kind::Fixed(Grammar::ConstString("x".to_string())),
+            costs: [2_045; LEVELS],
+            fits: [true; LEVELS],
+        };
+        assert!(Tree::list(edge_item).fits[0]);
 
         let build =
             |schema: &Value| ends.members(schema, Definitions::of(schema), &mut Walk::new());
@@ -1240,11 +1303,135 @@ mod tests {
         });
         let rows20_g = build(&rows20);
         assert!(rows20_g.nodes() <= NODES);
+        let rows20_json = rows20_g.to_json();
+        assert_eq!(rows20_json["elements"][0]["elements"][0]["value"], "rows:");
         assert_eq!(
-            rows20_g.to_json()["elements"][0]["elements"][0]["value"],
-            "rows:"
+            rows20_json["elements"][0]["elements"][1]["content"]["content"]["elements"][0]["begin"],
+            "{"
         );
-        assert!(rows20_g.to_json().to_string().contains("\"begin\":\"{\""));
+
+        let str_arr15: serde_json::Map<String, Value> = (0..15)
+            .map(|i| {
+                (
+                    format!("k{i:02}"),
+                    value!({"type": "array", "items": {"type": "string"}}),
+                )
+            })
+            .collect();
+        let mut row_item_props = serde_json::Map::new();
+        row_item_props.insert(
+            "a".to_string(),
+            value!({"type": "object", "required": ["k14"], "properties": str_arr15}),
+        );
+        for i in 0..21 {
+            row_item_props.insert(format!("o{i:02}"), value!({"type": "object"}));
+        }
+        let rows_a_k14 = value!({
+            "type": "object",
+            "required": ["rows"],
+            "properties": {
+                "rows": {
+                    "type": "array",
+                    "minItems": 1,
+                    "items": {"type": "object", "required": ["a"], "properties": row_item_props},
+                },
+            },
+        });
+        let rows_a_g = build(&rows_a_k14);
+        assert_eq!(rows_a_g.nodes(), 729);
+        assert_eq!(
+            rows_a_g.to_json()["elements"][0]["elements"][1]["content"]["content"]["elements"][0]
+                ["begin"],
+            "{"
+        );
+
+        let mut rows17_and_23 = serde_json::Map::new();
+        for i in 0..23 {
+            rows17_and_23.insert(format!("a{i:02}"), value!({"type": "string"}));
+        }
+        rows17_and_23.insert(
+            "rows".to_string(),
+            value!({"type": "array", "minItems": 1, "items": object(17, &value!({"type": "object"}))}),
+        );
+        let rows17_schema = value!({
+            "type": "object",
+            "required": ["rows"],
+            "properties": rows17_and_23,
+        });
+        let rows17_g = build(&rows17_schema);
+        assert_eq!(rows17_g.nodes(), 3_974);
+        assert_eq!(depth_of(&rows17_schema), Some(0));
+        let rows17_written = rows17_g.to_json().to_string();
+        assert!(rows17_written.contains("\"rows:\""));
+        assert!(rows17_written.contains("\"value\":\"{\""));
+
+        let arr_of_3str =
+            value!({"type": "array", "items": object(3, &value!({"type": "string"}))});
+        let two_eight = value!({
+            "type": "object",
+            "required": ["a", "b"],
+            "properties": {
+                "a": object(8, &arr_of_3str),
+                "b": object(8, &arr_of_3str),
+            },
+        });
+        assert_eq!(depth_of(&two_eight), Some(2));
+        let two_eight_g = build(&two_eight);
+        assert!(two_eight_g.nodes() <= NODES);
+        let two_eight_json = two_eight_g.to_json();
+        assert_eq!(two_eight_json["elements"][0]["elements"][0]["value"], "a:");
+        assert_eq!(
+            two_eight_json["elements"][1]["elements"][1]["elements"][0]["value"],
+            "b:"
+        );
+
+        let str_arr23: serde_json::Map<String, Value> = (0..23)
+            .map(|i| {
+                (
+                    format!("k{i:02}"),
+                    value!({"type": "array", "items": {"type": "string"}}),
+                )
+            })
+            .collect();
+        let filters_payload = value!({
+            "type": "object",
+            "required": ["payload"],
+            "properties": {
+                "filters": {"$ref": "#/$defs/Filters", "required": ["k22"]},
+                "payload": {
+                    "type": "object",
+                    "required": ["x"],
+                    "properties": {
+                        "x": {
+                            "type": "object",
+                            "required": ["y"],
+                            "properties": {"y": {"type": "array", "items": {"type": "string"}}},
+                        },
+                    },
+                },
+            },
+            "$defs": {
+                "Filters": {"type": "object", "required": ["k00"], "properties": str_arr23},
+            },
+        });
+        assert_eq!(depth_of(&filters_payload), Some(2));
+        let fp_g = build(&filters_payload);
+        assert!(fp_g.nodes() <= NODES);
+        let fp_written = fp_g.to_json().to_string();
+        assert!(fp_written.contains("\"payload:\""));
+        assert!(fp_written.contains("\"y:\""));
+
+        let mid_props: serde_json::Map<String, Value> = (0..17)
+            .map(|i| (format!("o{i:02}"), value!({"type": "object"})))
+            .collect();
+        let mid_ref = value!({
+            "$ref": "#/$defs/Mid",
+            "$defs": {
+                "Mid": {"type": "object", "$ref": "#/$defs/Leaf", "properties": mid_props},
+                "Leaf": {"type": "object", "properties": {"id": {"type": "integer"}}, "required": ["id"]},
+            },
+        });
+        assert_eq!(build(&mid_ref).to_json(), any_pairs());
 
         for z_schema in [
             value!({"type": "boolean"}),
@@ -1318,8 +1505,8 @@ mod tests {
         });
         let cu_json = build(&container_union).to_json();
         let a_branch = cu_json["elements"][0]["elements"][0]["elements"][1].to_string();
-        assert!(a_branch.contains("\"begin\":\"[\""), "{a_branch}");
-        assert!(a_branch.contains("\"begin\":\"{\""), "{a_branch}");
+        assert!(a_branch.contains("\"value\":\"[\""), "{a_branch}");
+        assert!(a_branch.contains("\"value\":\"{\""), "{a_branch}");
 
         let bools255: serde_json::Map<String, Value> = (0..255)
             .map(|i| (format!("k{i:03}"), value!({"type": "boolean"})))
