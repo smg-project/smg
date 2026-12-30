@@ -18,7 +18,7 @@ autobenches = false
 
 [features]
 default = ["grpc-client", "jemalloc-stats", "providers"]
-gateway-api = ["dep:hyper", "hyper-util/client-legacy", "dep:hyper-rustls", "dep:x509-parser", "dep:smg-gateway-api", "smg-gateway-api/kubernetes"]
+gateway-api = ["hyper-util/client-legacy", "dep:hyper-rustls", "dep:x509-parser", "dep:smg-gateway-api", "smg-gateway-api/kubernetes"]
 tokenizers-v1 = ["llm-tokenizer/tokenizers-v1"]
 grpc-client = []
 jemalloc-stats = ["tikv-jemallocator/stats", "dep:tikv-jemalloc-ctl"]
@@ -133,7 +133,7 @@ serde_json = { version = "1.0", default-features = false, features = ["std", "pr
 bytes.workspace = true
 http-body = "1.0"
 http-body-util = "0.1"
-hyper = { version = "1", features = ["client", "http1", "http2"], optional = true }
+hyper = { version = "1", features = ["client", "http1", "http2"] }
 hyper-util = { version = "0.1", features = ["http1", "http2", "server-auto", "service", "tokio"] }
 hyper-rustls = { version = "0.27", default-features = false, features = ["http1", "http2", "ring", "tls12", "native-tokio", "webpki-tokio"], optional = true }
 futures-util = "0.3"

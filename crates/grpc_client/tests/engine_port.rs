@@ -219,15 +219,79 @@ async fn each_runtime_connects_to_its_own_family() {
 
 #[tokio::test]
 async fn a_runtime_with_no_grpc_family_is_refused_by_name() {
+    use std::net::{TcpListener, TcpStream};
+
+    use rustls::{crypto::ring, ClientConfig, RootCertStore};
+    use smg_grpc_client::GrpcTlsConfig;
+    use smg_worker::worker::{EngineConnectError, EngineDial};
+
     let (url, seen) = engines(READY).await;
+    let tls_cfg = ClientConfig::builder_with_provider(Arc::new(ring::default_provider()))
+        .with_safe_default_protocol_versions()
+        .expect("protocol versions")
+        .with_root_certificates(RootCertStore::empty())
+        .with_no_client_auth();
+    let plain = engine_port::GrpcConnector;
+    let tls = engine_port::GrpcConnector::with_tls(GrpcTlsConfig::from_client_config(tls_cfg));
+    let dial = EngineDial::default();
     for runtime in [
         RuntimeType::Unspecified,
         RuntimeType::Generic,
         RuntimeType::External,
     ] {
-        let refused = engine_port::connect(&url, runtime).await.err();
-        assert_eq!(refused, Some(format!("Unknown runtime type: {runtime}")));
+        let expected = EngineConnectError::NotDialed(format!("Unknown runtime type: {runtime}"));
+        assert_eq!(
+            engine_port::connect(&url, runtime).await.err(),
+            Some(expected.clone())
+        );
+        for (name, connector) in [
+            ("plain", &plain as &dyn EngineConnector),
+            ("tls", &tls as &dyn EngineConnector),
+        ] {
+            let err = connector
+                .connect_grpc_with(&url, runtime, &dial)
+                .await
+                .err()
+                .expect("unsupported runtime");
+            assert_eq!(err, expected, "{name} {runtime}");
+        }
     }
+    let grpcs = url.replacen("http://", "grpcs://", 1);
+    assert!(grpcs.starts_with("grpcs://"), "{grpcs}");
+    let no_tls = plain
+        .connect_grpc_with(&grpcs, RuntimeType::Vllm, &dial)
+        .await
+        .err()
+        .expect("grpcs without TLS settings");
+    assert!(
+        matches!(no_tls, EngineConnectError::NotDialed(_)),
+        "{no_tls:?}"
+    );
+    let schemeless = plain
+        .connect_grpc_with("worker:8080", RuntimeType::Vllm, &dial)
+        .await
+        .err()
+        .expect("schemeless origin");
+    assert!(
+        matches!(schemeless, EngineConnectError::NotDialed(_)),
+        "{schemeless:?}"
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let dead_addr = listener.local_addr().expect("addr");
+    let _held = (
+        TcpStream::connect(dead_addr).expect("connect"),
+        listener.accept().expect("accept"),
+    );
+    drop(listener);
+    let failed = plain
+        .connect_grpc_with(&format!("grpc://{dead_addr}"), RuntimeType::Vllm, &dial)
+        .await
+        .err()
+        .expect("dead port");
+    assert!(
+        matches!(failed, EngineConnectError::Failed(_)),
+        "{failed:?}"
+    );
     assert!(lock(&seen.calls).is_empty());
 }
 

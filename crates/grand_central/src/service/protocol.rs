@@ -17,7 +17,7 @@ use smg_worker::{connection::backend_tls, health::circuit_breaker::CircuitBreake
 use crate::{document::spec::Digest, engine::view, store};
 
 /// Raise it only when a peer must know its controller reads a change: the floor follows it.
-pub const PROTOCOL_VERSION: u32 = 3;
+pub const PROTOCOL_VERSION: u32 = 4;
 
 /// Upgrade the controller first. It accepts its own version and the preceding one.
 pub const PROTOCOL_FLOOR: u32 = PROTOCOL_VERSION - 1;
