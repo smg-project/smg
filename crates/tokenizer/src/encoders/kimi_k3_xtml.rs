@@ -302,10 +302,10 @@ impl StaticTagIdCache {
     }
 }
 
-/// Per-tokenizer cache of encoded IDs for Kimi K3's two constant 3-segment
-/// generation-prompt stubs. One cache per tokenizer isolates distinct
-/// vocabularies and immutable `native`/`checkpoint_pieces` (`may_cut` never
-/// splits 5–8 B stubs).
+/// Per-tokenizer cache of encoded IDs for Kimi K3's two constant single-segment
+/// generation-prompt stubs (`OPEN_THINK` and `OPEN_RESPONSE`), filled through
+/// `StaticTagIdCache`. One cache per tokenizer isolates distinct vocabularies
+/// and immutable `native`/`checkpoint_pieces` settings.
 #[derive(Default)]
 pub(crate) struct PendingStubCache {
     think: OnceLock<Box<[u32]>>,
@@ -1995,6 +1995,10 @@ fn scan_tool_runs<'a>(messages: &'a [Value]) -> (usize, usize, Option<DirtyToolR
     (assistant_turns, tool_bonus, None)
 }
 
+/// Re-sorts each consecutive `tool` run into the latest assistant `tool_calls`
+/// order by `tool_call_id`. Fully matched runs sort by 1-based position (stable
+/// on original offset) and rewrite `tool`/`name` to the call name; unmatched runs
+/// stay untouched. `at` must come from [`scan_tool_runs`] on the same `messages`.
 fn normalize_from<'a>(messages: &'a [Value], at: DirtyToolRun<'a>) -> Vec<Value> {
     let mut output = Vec::with_capacity(messages.len());
     let DirtyToolRun {

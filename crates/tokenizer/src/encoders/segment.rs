@@ -50,9 +50,8 @@ impl PartialEq<str> for SegmentText {
 #[derive(Debug, Clone)]
 pub(crate) struct PromptSegment {
     text: SegmentText,
-    /// `true`: special-token strings map to their control ids (structural
-    /// markers emitted by the renderer). `false`: ordinary BPE, so a literal
-    /// marker string inside message text stays text.
+    /// `true` allows special tokens (plain control spelling or pieced tag via
+    /// [`PromptSegment::piece_allow_special`]); `false` forces ordinary BPE.
     allow_special: bool,
     /// 1-based sealed static tag ID (`0` when uncached; `1..=SEAM_TAG_COUNT` pieced
     /// via [`k3_tags::STATIC_SEAM_TABLES`]; `48..=STATIC_TAG_COUNT` unsplit cached).
@@ -148,6 +147,10 @@ impl PromptSegment {
         }
     }
 
+    /// Whether `piece` may resolve as a special token. Pieced control tags
+    /// (`!seam_offsets().is_empty()`) mix structural `<|...|>` markers with plain
+    /// words and must be encoded piece by piece through this method, never as one
+    /// control spelling; unsplit segments defer directly to `allow_special`.
     #[inline(always)]
     pub(crate) fn piece_allow_special(&self, piece: &str) -> bool {
         self.allow_special
