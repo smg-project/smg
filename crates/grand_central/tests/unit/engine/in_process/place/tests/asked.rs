@@ -1813,6 +1813,7 @@ async fn native_retry_capability_non_native_ignore_departed_sentinel_and_local_r
             asked.unavailable()
         );
         assert!(silent(&mut peer));
+        assert!(poll(pin!(peer.requests.next())).is_pending());
     }
 
     // 3. Departed native retry at attempt 0 sends sentinel 0 in `tried_engines`;

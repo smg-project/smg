@@ -2017,6 +2017,7 @@ impl Table {
             && blocks_within(facts.prompt_size(), facts.hash_kind, block) > depth
     }
 
+    #[cfg(test)]
     fn read_record(
         &self,
         record: &PrefixRecord,
@@ -2025,6 +2026,23 @@ impl Table {
         keys: &mut Vec<u64>,
         deepest: &mut Vec<WorkerId>,
         waiting: Option<&Waiting>,
+    ) -> (u32, RecordRead) {
+        self.read_record_filtered(record, facts, reader, keys, deepest, waiting, None)
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "read_record_filtered takes prefix record, facts, reader, scratch buffers, waiting queue, and optional direct filter"
+    )]
+    fn read_record_filtered(
+        &self,
+        record: &PrefixRecord,
+        facts: &RequestFacts<'_>,
+        reader: Reader,
+        keys: &mut Vec<u64>,
+        deepest: &mut Vec<WorkerId>,
+        waiting: Option<&Waiting>,
+        direct: Option<&ColumnFilter<'_>>,
     ) -> (u32, RecordRead) {
         self.fold_keys(keys, facts);
         let tick = tick_of(facts.now_micros);
@@ -2054,12 +2072,15 @@ impl Table {
                     self.recorded(facts.hash_kind, reader, Some(row)),
                     "the read's two parts are the rule"
                 );
-                every || self.past_index(row)
+                (every || self.past_index(row)) && direct.is_none_or(|f| f.admits(row))
             })
         };
         let predictor = record.predictor.read();
         let found = predictor.deepest_among(keys, &usable);
         deepest.extend(found.holders());
+        if direct.is_some() {
+            deepest.retain(|&id| usable(id));
+        }
         let (mut blocks, mut fresh) = (found.blocks(), found.fresh(tick));
         let timed = Self::timed(facts.hash_kind, reader);
         let (at, mut live) = if timed {
@@ -2077,7 +2098,10 @@ impl Table {
             if mask != 0 {
                 let mut replay = Replay::Pending;
                 for (i, w) in waiting.standing_from(mask) {
-                    if self.spoken_row(w.target, facts.hash_kind, reader).is_none() {
+                    let Some(row) = self.spoken_row(w.target, facts.hash_kind, reader) else {
+                        continue;
+                    };
+                    if direct.is_some_and(|f| !f.admits(row)) {
                         continue;
                     }
                     let got = shared(&w.keys, keys) as u32;
@@ -2168,7 +2192,20 @@ impl Table {
         (keys, deepest): (&mut Vec<u64>, &mut Vec<WorkerId>),
         waiting: &Waiting,
     ) -> (u32, RecordRead) {
-        let (_, read) = self.read_record(record, facts, reader, keys, deepest, Some(waiting));
+        self.read_written_filtered(record, facts, reader, (keys, deepest), waiting, None)
+    }
+
+    fn read_written_filtered(
+        &self,
+        record: &PrefixRecord,
+        facts: &RequestFacts<'_>,
+        reader: Reader,
+        (keys, deepest): (&mut Vec<u64>, &mut Vec<WorkerId>),
+        waiting: &Waiting,
+        direct: Option<&ColumnFilter<'_>>,
+    ) -> (u32, RecordRead) {
+        let (_, read) =
+            self.read_record_filtered(record, facts, reader, keys, deepest, Some(waiting), direct);
         (read.depth, read)
     }
 
@@ -2482,7 +2519,14 @@ impl Table {
         let speaks = self.recorded(facts.hash_kind, reader, None);
         let record = self.live_record().filter(|_| speaks)?;
         let (blocks, read) = with_hashes(facts, pred, |f| {
-            self.read_written(record, f, reader, (keys, deepest), waiting)
+            self.read_written_filtered(
+                record,
+                f,
+                reader,
+                (keys, deepest),
+                waiting,
+                if DIRECT { direct } else { None },
+            )
         });
         let (mut queued, mut queued_len) = ([WorkerId(0); Waiting::MOST], 0u8);
         let committed = read.committed as usize;
@@ -2537,6 +2581,24 @@ pub(super) type HardExclude<'a> = (&'a HardExclusions<'a>, &'a [Candidate]);
 pub(super) struct ColumnFilter<'a> {
     pub(super) eligible: Eligible<'a>,
     pub(super) excluded: Option<HardExclude<'a>>,
+}
+
+impl ColumnFilter<'_> {
+    #[inline]
+    pub(super) fn admits(&self, row: u32) -> bool {
+        let in_set = match self.eligible {
+            Eligible::All => true,
+            Eligible::Bits(bits) => is_set(bits, row as usize),
+            Eligible::Places([]) => false,
+            Eligible::Places(places) => places.binary_search(&row).is_ok(),
+        };
+        in_set
+            && self.excluded.is_none_or(|(hard, fixed)| {
+                fixed
+                    .get(row as usize)
+                    .is_some_and(|candidate| hard.admits(row, candidate.engine))
+            })
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -2654,22 +2716,7 @@ impl Column {
 
     #[inline]
     fn note_direct(&mut self, row: u32, blocks: u32, filter: &ColumnFilter<'_>) {
-        if blocks <= self.deepest {
-            return;
-        }
-        let in_set = match filter.eligible {
-            Eligible::All => true,
-            Eligible::Bits(bits) => is_set(bits, row as usize),
-            Eligible::Places([]) => return,
-            Eligible::Places(places) => places.binary_search(&row).is_ok(),
-        };
-        if in_set
-            && filter.excluded.is_none_or(|(hard, fixed)| {
-                fixed
-                    .get(row as usize)
-                    .is_some_and(|candidate| hard.admits(row, candidate.engine))
-            })
-        {
+        if blocks > self.deepest && filter.admits(row) {
             self.deepest = blocks;
         }
     }

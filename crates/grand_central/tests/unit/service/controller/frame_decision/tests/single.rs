@@ -2496,8 +2496,9 @@ fn a_resized_vetoed_worker_rekeys_expiry_totals_and_handles_stale_worlds() {
         "affected model holding stale_world must recompute inline digest"
     );
 
-    // An out-of-band store-only resize followed by a same-rank holder relabel of a store-only
-    // worker must publish the unknown-worker sentinel (0) instead of retaining `worker0`.
+    // An out-of-band store-only resize followed by a same-rank holder relabel of that worker
+    // publishes `oob_id` from the store, and a subsequent held resize of `worker0` publishes
+    // `worker0` so snapshots taken after the store-only resize keep unrelated models' cached totals.
     let oob_facts = make_native(
         "grpc://store-only-b:50051",
         "store-only-b",
@@ -2520,6 +2521,58 @@ fn a_resized_vetoed_worker_rekeys_expiry_totals_and_handles_stale_worlds() {
         store.upsert(oob_resized),
         MembershipChange::Resized { id: oob_id }
     );
+    let after_oob_world = store.snapshot();
+    // Held resize of worker0 while objects was behind store.rank_epoch() still attributes
+    // the epoch delta from `after_oob_world` solely to `worker0`.
+    let mut resized_again = make_native("grpc://resize-veto-0:50051", BOOKED, 2, 1, &caps_dp2);
+    resized_again.incarnation = 1;
+    assert_eq!(
+        objects.upsert(&store, resized_again, Registrant::Control),
+        Some(MembershipChange::Resized { id: worker0 })
+    );
+    assert_eq!(
+        objects.last_resized_worker(),
+        worker0.0,
+        "held resize after a store-only resize must publish the newly resized worker id"
+    );
+    INLINE_VETO_DIGEST_CALLS.with(|n| n.set(0));
+    let after_oob_other = decide(
+        &store,
+        &after_oob_world,
+        &objects,
+        &other_taken,
+        &mut frames,
+        &loads,
+        &own,
+    )
+    .expect("other model after-oob stale world decides")
+    .0
+    .pick()
+    .expect("other pick")
+    .targets
+    .first()
+    .expect("target")
+    .id;
+    assert_eq!(after_oob_other, other2);
+    assert_eq!(
+        INLINE_VETO_DIGEST_CALLS.with(Cell::get),
+        0,
+        "snapshot taken after store-only resize must keep unrelated models' cached ExpiryTotals"
+    );
+
+    // A second store-only resize followed by a same-rank holder relabel syncs `oob_id`.
+    let mut oob_resized_back = make_native(
+        "grpc://store-only-b:50051",
+        "store-only-b",
+        1,
+        0,
+        &caps_other,
+    );
+    oob_resized_back.incarnation = 1;
+    assert_eq!(
+        store.upsert(oob_resized_back),
+        MembershipChange::Resized { id: oob_id }
+    );
     let mut relabel_after_oob = store.row(oob_id).expect("resized store-only-b row");
     relabel_after_oob.revision += 1;
     let oob_epoch = store.epoch() + 1;
@@ -2535,8 +2588,8 @@ fn a_resized_vetoed_worker_rekeys_expiry_totals_and_handles_stale_worlds() {
     ));
     assert_eq!(
         objects.last_resized_worker(),
-        0,
-        "same-rank relabel after an out-of-band store resize must clear last_resized_worker"
+        oob_id.0,
+        "same-rank relabel after an out-of-band store resize must sync store.last_resized_worker"
     );
 
     // Fresh worlds carry the rekeyed ExpiryTotals and match a renewed veto without splitting rotation.

@@ -2,8 +2,6 @@
 //! member, and a lease is filed on a member alone, the moment a decision picks the worker off the
 //! registry.
 
-#[cfg(feature = "controller")]
-use std::sync::atomic::Ordering::Relaxed;
 use std::{sync::atomic::Ordering::Release, time::Instant};
 
 use smg_worker::registry::{Generation, WorkerId as ObjectId};
@@ -212,10 +210,6 @@ impl<G: Generation> Objects<G> {
             OldLife::Ends
         };
         #[cfg(feature = "controller")]
-        let prev_holder_epoch = self.rank_epoch.load(Relaxed) >> 1;
-        #[cfg(feature = "controller")]
-        let prev_store_rank_epoch = store.rank_epoch();
-        #[cfg(feature = "controller")]
         let rank_changed = in_place
             && before
                 .as_deref()
@@ -224,33 +218,14 @@ impl<G: Generation> Objects<G> {
             self.leaving.fetch_add(1, Release);
         }
         #[cfg(feature = "controller")]
-        if rank_changed {
-            let prev = self.rank_epoch.load(Relaxed);
-            self.rank_epoch.store(prev | 1, Release);
-        }
+        let rank_write = rank_changed.then(|| self.begin_rank_write());
         let told = store.follow_objects(change, Some(row.clone()), seen, before, term, &|| true);
         if told {
-            #[cfg(feature = "controller")]
-            if rank_changed {
-                let next_store_rank_epoch = store.rank_epoch();
-                if next_store_rank_epoch != prev_store_rank_epoch {
-                    let wid = if prev_holder_epoch == prev_store_rank_epoch
-                        && next_store_rank_epoch == prev_store_rank_epoch.saturating_add(1)
-                    {
-                        row.id.0
-                    } else {
-                        0
-                    };
-                    self.last_resized_worker.store(wid, Release);
-                } else if prev_holder_epoch != prev_store_rank_epoch {
-                    self.last_resized_worker.store(0, Release);
-                }
-            }
             self.put(row, built, old);
         }
         #[cfg(feature = "controller")]
-        if rank_changed {
-            self.rank_epoch.store(store.rank_epoch() << 1, Release);
+        if let Some(prev_raw) = rank_write {
+            self.end_rank_write(store, told, prev_raw);
         }
         if next_life {
             self.leaving.fetch_sub(1, Release);

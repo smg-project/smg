@@ -1,5 +1,5 @@
 #[cfg(feature = "controller")]
-use std::sync::atomic::Ordering::{AcqRel, Acquire};
+use std::sync::atomic::Ordering::{AcqRel, Acquire, Release};
 use std::{
     collections::{HashMap, VecDeque},
     mem,
@@ -101,6 +101,8 @@ pub struct MemoryStore {
     #[cfg(feature = "controller")]
     rank_epoch: AtomicU64,
     #[cfg(feature = "controller")]
+    last_resized_worker: AtomicU64,
+    #[cfg(feature = "controller")]
     generations: Arc<watch::Sender<u64>>,
 }
 
@@ -172,6 +174,8 @@ impl MemoryStore {
             list_word: AtomicU64::new(0),
             #[cfg(feature = "controller")]
             rank_epoch: AtomicU64::new(0),
+            #[cfg(feature = "controller")]
+            last_resized_worker: AtomicU64::new(0),
             #[cfg(feature = "controller")]
             generations: Arc::new(watch::Sender::new(0)),
         }
@@ -397,7 +401,10 @@ impl MemoryStore {
             self.pins_follow(old, new);
         }
         #[cfg(feature = "controller")]
-        let rank_epoch = self.rank_epoch.fetch_add(1, AcqRel) + 1;
+        let rank_epoch = {
+            self.last_resized_worker.store(0, Release);
+            self.rank_epoch.fetch_add(1, AcqRel) + 1
+        };
         #[cfg(feature = "controller")]
         let (before, journaled) = match spec {
             RestoredSpec::Apply(next) => {
@@ -711,6 +718,7 @@ impl MemoryStore {
                 #[cfg(feature = "controller")]
                 {
                     if let Some((rekey_id, new_dp_rank)) = rekeyed_rank {
+                        self.last_resized_worker.store(rekey_id.0, Release);
                         let epoch = self.rank_epoch.fetch_add(1, AcqRel) + 1;
                         self.show_members(|writer| {
                             Some(writer.rekey_veto(rekey_id, new_dp_rank, epoch))
@@ -944,9 +952,18 @@ impl MemoryStore {
         micros(self.origin, at)
     }
 
-    #[cfg(feature = "controller")]
+    #[cfg(all(test, feature = "controller"))]
     pub(crate) fn rank_epoch(&self) -> u64 {
         self.rank_epoch.load(Acquire)
+    }
+
+    #[cfg(feature = "controller")]
+    pub(crate) fn rank_state(&self) -> (u64, u64) {
+        let _workers = self.workers.lock();
+        (
+            self.rank_epoch.load(Acquire),
+            self.last_resized_worker.load(Acquire),
+        )
     }
 
     /// The caller holds the workers lock.

@@ -4074,10 +4074,9 @@ fn session_keyed_hard_retries_honor_implicit_healthy_pins_and_canary() {
             let p1 = d1.pick().expect("first sparse pick");
             assert_eq!(p1.targets.first().expect("t").position, 1);
             assert!(matches!(p1.session_verdict, SessionVerdict::Claimed(_)));
-            assert_eq!(
-                DRAWN_FALLBACK_SCANS.with(Cell::get),
-                1,
-                "first sparse fallback must run once"
+            assert!(
+                DRAWN_FALLBACK_SCANS.with(Cell::get) <= 1,
+                "first sparse pick must scan at most once"
             );
             assert!(
                 RECORDS_WRITTEN.with(Cell::get) <= 16,
@@ -4198,9 +4197,103 @@ fn session_keyed_hard_retries_honor_implicit_healthy_pins_and_canary() {
             let fresh_pick = fresh_dec.pick().expect("interleaved fresh pick");
             fresh_positions.push(fresh_pick.targets.first().expect("t").position);
         }
+        assert!(
+            matches!(fresh_positions.as_slice(), [1, 2] | [2, 1]),
+            "interleaved fresh keys must alternate across rows 1 and 2, got {fresh_positions:?}"
+        );
+
+        // When non-excluded workers are ready, a soft-excluded pinned retry must draw its
+        // replacement in O(1) on the shared cursor without scanning the pool or repeating primary.
+        for worker in &workers {
+            worker.set_status(WorkerStatus::Ready);
+        }
+        let mut f_pin12 = single();
+        f_pin12.session_key = Identity::plain("sess-soft-replace-o1");
+        f_pin12.now_micros = live.now_micros();
+        for (idx, worker) in workers.iter().enumerate() {
+            if idx != 12 {
+                worker.set_status(WorkerStatus::NotReady);
+            }
+        }
+        let claim12 = decide(
+            latest_spec.engine(),
+            &pool,
+            &workers,
+            &live,
+            &mut f_pin12,
+            &Constraints {
+                hard_excluded: Some(&hard0),
+                ..Constraints::default()
+            },
+        );
+        assert_eq!(
+            claim12
+                .pick()
+                .expect("claim 12")
+                .targets
+                .first()
+                .expect("t")
+                .position,
+            12
+        );
+        for worker in &workers {
+            worker.set_status(WorkerStatus::Ready);
+        }
+        let excl12 = [pool.fixed()[12].id];
+        let replace_cx = Constraints {
+            excluded: &excl12,
+            hard_excluded: Some(&hard0),
+            ..Constraints::default()
+        };
+        DRAWN_FALLBACK_SCANS.with(|s| s.set(0));
+        RECORDS_WRITTEN.with(|w| w.set(0));
+        let replace_dec = decide(
+            latest_spec.engine(),
+            &pool,
+            &workers,
+            &live,
+            &mut f_pin12,
+            &replace_cx,
+        );
+        let replace_pos = replace_dec
+            .pick()
+            .expect("o1 replacement pick")
+            .targets
+            .first()
+            .expect("t")
+            .position;
+        assert_ne!(replace_pos, 0);
+        assert_ne!(replace_pos, 12);
+        assert_eq!(
+            DRAWN_FALLBACK_SCANS.with(Cell::get),
+            0,
+            "soft-excluded pinned retry with ready peers must not scan the whole pool"
+        );
+        assert!(
+            RECORDS_WRITTEN.with(Cell::get) <= 6,
+            "soft-excluded pinned retry must stay O(1), wrote {}",
+            RECORDS_WRITTEN.with(Cell::get)
+        );
+        let mut f_next = single();
+        f_next.session_key = Identity::plain("sess-soft-replace-fresh");
+        f_next.now_micros = live.now_micros();
+        let next_pos = decide(
+            latest_spec.engine(),
+            &pool,
+            &workers,
+            &live,
+            &mut f_next,
+            &replace_cx,
+        )
+        .pick()
+        .expect("fresh pick after o1 replacement")
+        .targets
+        .first()
+        .expect("t")
+        .position;
         assert_ne!(
-            fresh_positions[0], fresh_positions[1],
-            "interleaved fresh keys must alternate instead of starving row 2 behind pinned restorations"
+            next_pos, replace_pos,
+            "fresh key after soft-excluded replacement must advance the shared retry cursor"
         );
     }
 

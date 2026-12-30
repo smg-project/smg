@@ -441,3 +441,99 @@ fn a_sides_column_tracks_deepest_overlap_within_eligible_places() {
         }
     }
 }
+
+#[test]
+fn filtered_direct_record_read_surfaces_shallower_eligible_holder_under_excluded_deeper_holder() {
+    let (affinity, _, _) = hosted(false);
+    let bed = Bed::new(affinity, handed_whole(), 4);
+    let short_asked = prompt(1_000, 2);
+    let long_asked = prompt(1_000, 4);
+    let short_facts = request(&short_asked, 7, NOW);
+    let long_facts = request(&long_asked, 7, NOW);
+
+    let (col_short, read_short) = bed.column(&short_facts, Phase::Single);
+    let read_short = read_short.expect("record speaks for short prompt");
+    record_by_column(
+        &bed.pool,
+        Phase::Single,
+        &short_facts,
+        read_short,
+        &col_short,
+        bed.ids[0],
+    );
+
+    let (col_long, read_long) = bed.column(&long_facts, Phase::Single);
+    let read_long = read_long.expect("record speaks for long prompt");
+    record_by_column(
+        &bed.pool,
+        Phase::Single,
+        &long_facts,
+        read_long,
+        &col_long,
+        bed.ids[1],
+    );
+
+    let list = Asked {
+        affinity: &bed.affinity,
+        spec: &bed.spec,
+        workers: &bed.workers,
+        ids: &bed.ids,
+        model: MODEL,
+        phase: Phase::Single,
+        now: NOW,
+    };
+    let mut candidates = records(&bed.ids);
+    for (idx, c) in candidates.iter_mut().enumerate() {
+        c.engine = idx as u32;
+    }
+
+    let run_direct = |filter: ColumnFilter<'_>| {
+        bed.pool.with_table(&list, |table| {
+            let (mut buffers, mut col) = (Buffers::new(), Column::default());
+            table.fill_direct(&long_facts, &filter, &mut buffers, &mut col, 4);
+            (col.deepest(), held(col.rows()))
+        })
+    };
+
+    let (unfiltered_deepest, unfiltered_rows) = run_direct(ColumnFilter {
+        eligible: Eligible::All,
+        excluded: None,
+    });
+    assert_eq!(unfiltered_deepest, 4);
+    assert_eq!(unfiltered_rows[1], (0, 4));
+
+    let hard_place = HardExclusions {
+        places: &[1],
+        ..HardExclusions::default()
+    };
+    let (place_deepest, place_rows) = run_direct(ColumnFilter {
+        eligible: Eligible::All,
+        excluded: Some((&hard_place, &candidates)),
+    });
+    assert_eq!(
+        place_deepest, 2,
+        "hard-excluded deeper holder must not hide shallower eligible holder"
+    );
+    assert_eq!(place_rows[0], (0, 2));
+    assert_eq!(place_rows[1], (0, 0));
+
+    let hard_engine = HardExclusions {
+        engines: &[1],
+        ..HardExclusions::default()
+    };
+    let (engine_deepest, engine_rows) = run_direct(ColumnFilter {
+        eligible: Eligible::All,
+        excluded: Some((&hard_engine, &candidates)),
+    });
+    assert_eq!(engine_deepest, 2);
+    assert_eq!(engine_rows[0], (0, 2));
+    assert_eq!(engine_rows[1], (0, 0));
+
+    let (eligible_deepest, eligible_rows) = run_direct(ColumnFilter {
+        eligible: Eligible::Places(&[0, 2, 3]),
+        excluded: None,
+    });
+    assert_eq!(eligible_deepest, 2);
+    assert_eq!(eligible_rows[0], (0, 2));
+    assert_eq!(eligible_rows[1], (0, 0));
+}

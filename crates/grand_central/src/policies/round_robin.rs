@@ -192,6 +192,54 @@ impl RoundRobin {
         }
     }
 
+    /// Reads `key`'s rotation cursor, seeding an empty slot without advancing it.
+    pub(crate) fn peek(&self, key: u64) -> u64 {
+        let (index, tag) = Self::bucket_of(key);
+        let ways = &self.buckets[index].ways;
+        loop {
+            let mut empty = None;
+            for way in ways {
+                let word = way.load(Ordering::Relaxed);
+                if word & !POSITION_MASK == tag {
+                    return word & POSITION_MASK;
+                }
+                if word == EMPTY_SLOT && empty.is_none() {
+                    empty = Some((way, word));
+                }
+            }
+            let claim = self.claims.fetch_add(1, Ordering::Relaxed);
+            let start = Self::start_of(claim) & POSITION_MASK;
+            let (way, word) = empty.unwrap_or_else(|| {
+                let way = &ways[(claim as usize) % WAYS];
+                (way, way.load(Ordering::Relaxed))
+            });
+            if way
+                .compare_exchange(word, tag | start, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+            {
+                return start;
+            }
+        }
+    }
+
+    /// Advances `key`'s rotation cursor by `step` when it still stands at `expected`.
+    pub(crate) fn commit_step(&self, key: u64, expected: u64, step: u64) {
+        let (index, tag) = Self::bucket_of(key);
+        let expected_word = tag | (expected & POSITION_MASK);
+        let next_word = tag | (expected.wrapping_add(step) & POSITION_MASK);
+        for way in &self.buckets[index].ways {
+            if way.load(Ordering::Relaxed) == expected_word {
+                let _ = way.compare_exchange(
+                    expected_word,
+                    next_word,
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                );
+                return;
+            }
+        }
+    }
+
     /// Atomically reads `key`'s cursor, runs `next(cur) -> (value, step)`, and advances by `step`
     /// so bounded draws and fallback scans share one rotation cursor.
     pub(crate) fn advance_to<T>(&self, key: u64, next: impl Fn(u64) -> (T, u64)) -> T {

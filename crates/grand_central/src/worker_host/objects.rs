@@ -1060,6 +1060,24 @@ impl<G: Generation> Objects<G> {
         self.last_resized_worker.load(Acquire)
     }
 
+    #[cfg(feature = "controller")]
+    pub(super) fn begin_rank_write(&self) -> u64 {
+        let prev_raw = self.rank_epoch.load(Relaxed);
+        self.rank_epoch.store(prev_raw | 1, Release);
+        prev_raw
+    }
+
+    #[cfg(feature = "controller")]
+    pub(super) fn end_rank_write(&self, store: &MemoryStore, landed: bool, prev_raw: u64) {
+        if landed {
+            let (epoch, worker_id) = store.rank_state();
+            self.last_resized_worker.store(worker_id, Release);
+            self.rank_epoch.store(epoch << 1, Release);
+        } else {
+            self.rank_epoch.store(prev_raw, Release);
+        }
+    }
+
     #[cfg(feature = "in-process")]
     #[cfg_attr(
         not(any(test, feature = "follower")),
