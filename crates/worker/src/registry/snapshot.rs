@@ -830,6 +830,20 @@ impl RoutingSnapshot {
         self.several_models
     }
 
+    /// Effective provider of the first external worker explicitly listing `model_id` (active cards
+    /// or spec cards; wildcards excluded), or `None` when none lists it.
+    pub fn external_provider_for_model(&self, model_id: &str) -> Option<Option<&ProviderType>> {
+        let groups = self
+            .provider_index
+            .as_deref()?
+            .model_providers
+            .get(model_id)?;
+        groups
+            .iter()
+            .find(|(((_, (rt, _)), _, _), _)| *rt == RuntimeType::External)
+            .map(|((_, provider, _), _)| provider.as_ref())
+    }
+
     /// Workers for `model_id` (card/alias or wildcard) matching `(wt, cm, rt)`, or `None` on a
     /// per-model snapshot built without [`Self::of_fleet`]. The router filter applies only when
     /// the filtered workers' default providers differ or a worker with a default has a card for

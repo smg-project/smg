@@ -1922,3 +1922,87 @@ async fn a_thread_turn_sends_its_lineage_key_under_the_first_configured_name() {
     );
     assert_eq!(placed(&seen).as_deref(), Some("mine"));
 }
+
+#[test]
+fn select_router_for_model_follows_set_models_provider_overrides_and_fallback() {
+    use openai_protocol::worker::{ProviderType, WorkerSpec};
+    use smg_worker::identity::basic::Worker;
+
+    let router_name = |gateway: &Gateway, model: &str| {
+        gateway
+            .select_router_for_model(Some(model))
+            .map(|router| router.router_type())
+    };
+    let mount = || {
+        let registry = Arc::new(WorkerRegistry::new());
+        let mut gateway = Gateway::new(Arc::clone(&registry));
+        gateway.enable_igw = true;
+        let gateway = Arc::new(gateway);
+        gateway.register_router(
+            router_ids::HTTP_OPENAI,
+            Arc::new(NamedMessagesRouter("openai")),
+        );
+        gateway.register_router(
+            router_ids::HTTP_ANTHROPIC,
+            Arc::new(NamedMessagesRouter("anthropic")),
+        );
+        (registry, gateway)
+    };
+
+    // Case 1: wildcard external proxy learns an Anthropic card via refresh_models, then clears.
+    let (registry, gateway) = mount();
+    let wildcard: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("http://wildcard:8000")
+            .runtime_type(RuntimeType::External)
+            .build(),
+    );
+    registry.register(Arc::clone(&wildcard)).expect("register");
+    assert_eq!(router_name(&gateway, "claude-x"), Some("openai"));
+    registry.refresh_models(
+        &wildcard,
+        vec![ModelCard::new("claude-x").with_provider(ProviderType::Anthropic)],
+    );
+    assert_eq!(router_name(&gateway, "claude-x"), Some("anthropic"));
+    registry.refresh_models(&wildcard, vec![]);
+    assert_eq!(router_name(&gateway, "claude-x"), Some("openai"));
+
+    // Case 2: untagged spec card gets an Anthropic provider override, then clears back to None.
+    let (registry, gateway) = mount();
+    let untagged: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("http://untagged:8000")
+            .runtime_type(RuntimeType::External)
+            .model(ModelCard::new("custom-claude"))
+            .build(),
+    );
+    registry.register(Arc::clone(&untagged)).expect("register");
+    assert_eq!(router_name(&gateway, "custom-claude"), Some("openai"));
+    registry.refresh_models(
+        &untagged,
+        vec![ModelCard::new("custom-claude").with_provider(ProviderType::Anthropic)],
+    );
+    assert_eq!(router_name(&gateway, "custom-claude"), Some("anthropic"));
+    registry.refresh_models(&untagged, vec![]);
+    assert_eq!(router_name(&gateway, "custom-claude"), Some("openai"));
+
+    // Case 3: worker with default OpenAI provider overridden per card, then falls back to default.
+    let (registry, gateway) = mount();
+    let mut spec = WorkerSpec::new("http://default-openai:8000");
+    spec.runtime_type = RuntimeType::External;
+    spec.provider = Some(ProviderType::OpenAI);
+    let default_openai: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::from_spec(spec)
+            .model(ModelCard::new("proxied"))
+            .build(),
+    );
+    registry
+        .register(Arc::clone(&default_openai))
+        .expect("register");
+    assert_eq!(router_name(&gateway, "proxied"), Some("openai"));
+    registry.refresh_models(
+        &default_openai,
+        vec![ModelCard::new("proxied").with_provider(ProviderType::Anthropic)],
+    );
+    assert_eq!(router_name(&gateway, "proxied"), Some("anthropic"));
+    registry.refresh_models(&default_openai, vec![]);
+    assert_eq!(router_name(&gateway, "proxied"), Some("openai"));
+}
