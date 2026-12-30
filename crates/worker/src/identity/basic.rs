@@ -781,6 +781,12 @@ pub trait Worker: Any + Send + Sync + fmt::Debug + 'static {
         shared_card_provider(self.metadata().spec.models.all())
     }
 
+    /// Provider registered for: own, else shared by declared cards (discovered cards name none).
+    fn registered_provider(&self) -> Option<&ProviderType> {
+        self.default_provider()
+            .or_else(|| self.metadata().spec_card_index.declared_provider())
+    }
+
     /// Check if this worker supports a specific model.
     fn supports_model(&self, model_id: &str) -> bool {
         self.metadata().supports_model(model_id)
@@ -1119,7 +1125,7 @@ pub(crate) fn index_card_names(cards: &[ModelCard]) -> FxHashMap<String, usize> 
     out
 }
 
-fn shared_card_provider(cards: &[ModelCard]) -> Option<&ProviderType> {
+pub(crate) fn shared_card_provider(cards: &[ModelCard]) -> Option<&ProviderType> {
     let first = cards.first()?.provider.as_ref()?;
     cards
         .iter()
