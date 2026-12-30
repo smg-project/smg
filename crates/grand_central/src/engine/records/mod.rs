@@ -46,9 +46,10 @@ use super::{
     demands::{DemandFacts, Demands, LeastStated, UnmetDemand},
     framework::{Engine, Scratch},
     view::{
-        contains_sorted_u32, Candidate, Constraints, DecodeKv, EngineSlots, Engines, FixedFacts,
-        Health, KeyedDigest, LoadRow, MaskDigest, OverloadRegime, Phase, PoolFacts,
-        ProjectedEngines, Role, WireModes, WorkerId, LOAD_REPORT_CLOCK_HISTORY_MS,
+        contains_sorted_u32, BoundEngines, Candidate, Constraints, DecodeKv, EngineIndex, Engines,
+        FixedFacts, HardExclusions, Health, KeyedDigest, LoadRow, MaskDigest, OverloadRegime,
+        Phase, PoolFacts, ProjectedEngines, Role, WireModes, WorkerId,
+        LOAD_REPORT_CLOCK_HISTORY_MS,
     },
 };
 use crate::{
@@ -737,7 +738,8 @@ struct Cut {
     #[cfg(feature = "in-process")]
     bits: Box<[u64]>,
     key: u64,
-    engines: Option<Arc<ProjectedEngines>>,
+    digest: MaskDigest,
+    engines: Option<ProjectedEngines>,
 }
 
 #[cold]
@@ -763,14 +765,19 @@ fn cuts_of(fixed: &[Candidate], place_engines: &[u32], masks: Vec<u64>) -> Box<[
                 words.into()
             };
             let key = RoundRobin::set_key(fixed, &places);
-            let engines = (!place_engines.is_empty())
-                .then(|| Arc::new(ProjectedEngines::build(&places, place_engines)));
+            let digest = MaskDigest::snapshot_places(fixed, &places);
+            let engines = (!place_engines.is_empty()).then(|| {
+                ProjectedEngines::build(&places, place_engines, |p| {
+                    RoundRobin::name_of(&fixed[p as usize])
+                })
+            });
             Cut {
                 mask,
                 places,
                 #[cfg(feature = "in-process")]
                 bits,
                 key,
+                digest,
                 engines,
             }
         })
@@ -784,12 +791,25 @@ thread_local! {
 
 type Held = Guard<Option<Arc<Reported>>>;
 
+pub(crate) type CachedDemandCut<'a> = (HeldPlaces<'a>, Option<MaskDigest>, Option<EngineIndex<'a>>);
+
+#[derive(Clone, Debug)]
+enum MaskProjection {
+    Whole,
+    Retained {
+        ptr: usize,
+        len: usize,
+        _keep: Option<Arc<[u32]>>,
+    },
+    Unbound,
+}
+
 /// Precomputed identity of a gateway's standing veto mask (`Constraints::stalled`) for one
-/// worker-list snapshot (or cached demand cut), letting hard-excluded retries adjust in O(k).
+/// worker-list snapshot (or retained demand cut), letting hard-excluded retries adjust in O(k).
 #[derive(Clone, Debug)]
 pub struct StalledMask {
     serial: NonZeroU64,
-    projection: Option<(usize, usize)>,
+    projection: MaskProjection,
     stalled: Box<[u32]>,
     total: MaskDigest,
     by_engine: FxHashMap<u32, MaskDigest>,
@@ -810,16 +830,26 @@ impl StalledMask {
         projected: Option<&[u32]>,
         stalled: &[u32],
     ) -> bool {
-        self.serial == serial
-            && self.projection == projected.map(|p| (p.as_ptr().addr(), p.len()))
-            && ptr::eq(self.stalled.as_ptr(), stalled.as_ptr())
-            && self.stalled.len() == stalled.len()
+        if self.serial != serial
+            || !ptr::eq(self.stalled.as_ptr(), stalled.as_ptr())
+            || self.stalled.len() != stalled.len()
+        {
+            return false;
+        }
+        match (&self.projection, projected) {
+            (MaskProjection::Whole, None) => true,
+            (MaskProjection::Retained { ptr, len, .. }, Some(slice)) => {
+                *ptr == slice.as_ptr().addr() && *len == slice.len()
+            }
+            _ => false,
+        }
     }
 
     #[cold]
     #[inline(never)]
     pub(crate) fn digest_excluding_for(
         &self,
+        fixed: &[Candidate],
         place_engines: &[u32],
         projected: Option<&[u32]>,
         excluded_places: &[u32],
@@ -827,15 +857,17 @@ impl StalledMask {
     ) -> MaskDigest {
         let mut digest = self.total;
         let single_rank = place_engines.is_empty();
+        let in_domain = |place: u32| -> bool {
+            match projected {
+                Some(slice) => slice.binary_search(&place).is_ok(),
+                None => (place as usize) < fixed.len(),
+            }
+        };
         for &engine in excluded_engines {
             if single_rank {
-                if self.stalled.binary_search(&engine).is_ok() {
-                    let slot = match projected {
-                        Some(slice) => slice.binary_search(&engine).ok().map(|s| s as u32),
-                        None => Some(engine),
-                    };
-                    if let Some(slot) = slot {
-                        digest.sub(slot);
+                if self.stalled.binary_search(&engine).is_ok() && in_domain(engine) {
+                    if let Some(row) = fixed.get(engine as usize) {
+                        digest.sub_name(RoundRobin::name_of(row));
                     }
                 }
             } else if let Some(&part) = self.by_engine.get(&engine) {
@@ -853,13 +885,9 @@ impl StalledMask {
                         .get(place as usize)
                         .is_some_and(|engine| contains_sorted_u32(excluded_engines, *engine))
                 };
-                if !by_engine && self.stalled.binary_search(&place).is_ok() {
-                    let slot = match projected {
-                        Some(slice) => slice.binary_search(&place).ok().map(|s| s as u32),
-                        None => Some(place),
-                    };
-                    if let Some(slot) = slot {
-                        digest.sub(slot);
+                if !by_engine && self.stalled.binary_search(&place).is_ok() && in_domain(place) {
+                    if let Some(row) = fixed.get(place as usize) {
+                        digest.sub_name(RoundRobin::name_of(row));
                     }
                 }
             }
@@ -902,6 +930,7 @@ pub struct PoolRecords {
     lost: AtomicU64,
     no_draw_before: AtomicU64,
     whole_key: u64,
+    whole_digest: MaskDigest,
     /// A worker's state is not swapped once it can take a request, so this handle stays its own.
     /// Empty where any worker of the list is not the worker crate's own type or keeps no state.
     states: Box<[Arc<WorkerRuntime>]>,
@@ -1008,7 +1037,9 @@ impl PoolRecords {
                 let mut digest = MaskDigest::EMPTY;
                 if let Some(slice) = engine_places.get(start..end) {
                     for &place in slice {
-                        digest.add(place);
+                        if let Some(row) = fixed.get(place as usize) {
+                            digest.add_name(RoundRobin::name_of(row));
+                        }
                     }
                 }
                 digests.push(digest);
@@ -1050,14 +1081,19 @@ impl PoolRecords {
             fixed.len(),
             stated_at,
             |places| RoundRobin::set_key(&fixed, places),
+            |places| MaskDigest::snapshot_places(&fixed, places),
             |places| {
-                (!place_engines.is_empty())
-                    .then(|| Arc::new(ProjectedEngines::build(places, &place_engines)))
+                (!place_engines.is_empty()).then(|| {
+                    ProjectedEngines::build(places, &place_engines, |p| {
+                        RoundRobin::name_of(&fixed[p as usize])
+                    })
+                })
             },
         );
         Self {
             states: states.unwrap_or_default(),
             whole_key: RoundRobin::snapshot_whole_key(&fixed),
+            whole_digest: MaskDigest::snapshot_all(&fixed),
             regular: fixed.iter().all(|row| row.role == Role::Single),
             fixed,
             ids,
@@ -1294,26 +1330,32 @@ impl PoolRecords {
         self.serial
     }
 
-    /// Published ascending per-engine slot index for O(log D) excluded-block skipping during draw.
+    /// Published whole-pool worker-name digest.
+    #[inline]
+    pub(crate) fn whole_digest(&self) -> MaskDigest {
+        self.whole_digest
+    }
+
+    /// Published ascending per-engine lookup for O(log D) / O(k log² D) excluded-block skipping.
     #[inline]
     pub(crate) fn engine_slots<'a>(
         &'a self,
         projected: Option<&[u32]>,
-        proj_engines: Option<&'a ProjectedEngines>,
-    ) -> Option<EngineSlots<'a>> {
+        proj_engines: Option<EngineIndex<'a>>,
+    ) -> Option<BoundEngines<'a>> {
         if !self.has_ranks() {
             return None;
         }
         match projected {
-            None => Some(EngineSlots::Whole {
-                places: &self.engine_places,
-                ends: &self.engine_ends,
-            }),
-            Some(slice) => proj_engines.map(|engines| EngineSlots::Projected {
-                ptr: slice.as_ptr().addr(),
-                len: slice.len(),
-                engines,
-            }),
+            None => Some(BoundEngines::new(
+                None,
+                EngineIndex::Whole {
+                    places: &self.engine_places,
+                    ends: &self.engine_ends,
+                    digests: &self.engine_digests,
+                },
+            )),
+            Some(slice) => proj_engines.map(|index| BoundEngines::new(Some(slice), index)),
         }
     }
 
@@ -1331,14 +1373,14 @@ impl PoolRecords {
         self.engine_places.get(start..end as usize).unwrap_or(&[])
     }
 
-    /// Precomputes the canonical slot-domain digest of hard exclusions over `projected` (or whole
+    /// Precomputes the canonical worker-name digest of hard exclusions over `projected` (or whole
     /// pool when `None`), omitting any excluded engine or place with no row in the projection.
     #[cold]
     #[inline(never)]
     pub(crate) fn excluded_digest(
         &self,
         projected: Option<&[u32]>,
-        proj_engines: Option<&ProjectedEngines>,
+        proj_engines: Option<EngineIndex<'_>>,
         excluded_places: &[u32],
         excluded_engines: &[u32],
     ) -> KeyedDigest {
@@ -1351,14 +1393,10 @@ impl PoolRecords {
         let mut digest = MaskDigest::EMPTY;
         match projected {
             Some(places) => {
-                let owned_proj;
                 let indexed = if single_rank {
                     None
-                } else if let Some(proj) = proj_engines {
-                    Some(proj)
                 } else {
-                    owned_proj = self.hard_places_engines(places);
-                    owned_proj.as_deref()
+                    proj_engines.or_else(|| self.hard_places_engines(places))
                 };
                 let mut prev_e = None;
                 for &engine in excluded_engines {
@@ -1367,30 +1405,31 @@ impl PoolRecords {
                     }
                     prev_e = Some(engine);
                     if single_rank {
-                        if let Ok(slot) = places.binary_search(&engine) {
-                            digest.add(slot as u32);
+                        if places.binary_search(&engine).is_ok() {
+                            if let Some(row) = self.fixed.get(engine as usize) {
+                                digest.add_name(RoundRobin::name_of(row));
+                            }
                         }
                     } else if let Some(proj) = indexed {
                         digest.add_digest(proj.digest_of(engine));
                     } else {
-                        for &row in self.engine_places_of(engine) {
+                        for &row_pos in self.engine_places_of(engine) {
                             #[cfg(test)]
                             EXCLUDED_RANK_READS.with(|r| r.set(r.get().saturating_add(1)));
-                            if let Ok(slot) = places.binary_search(&row) {
-                                digest.add(slot as u32);
+                            if places.binary_search(&row_pos).is_ok() {
+                                if let Some(row) = self.fixed.get(row_pos as usize) {
+                                    digest.add_name(RoundRobin::name_of(row));
+                                }
                             }
                         }
                     }
                 }
                 let mut prev_p = None;
                 for &place in excluded_places {
-                    if prev_p == Some(place) {
+                    if prev_p == Some(place) || places.binary_search(&place).is_err() {
                         continue;
                     }
                     prev_p = Some(place);
-                    let Ok(slot) = places.binary_search(&place) else {
-                        continue;
-                    };
                     let engine = self
                         .place_engines
                         .get(place as usize)
@@ -1398,7 +1437,9 @@ impl PoolRecords {
                         .unwrap_or(place);
                     if excluded_engines.is_empty() || !contains_sorted_u32(excluded_engines, engine)
                     {
-                        digest.add(slot as u32);
+                        if let Some(row) = self.fixed.get(place as usize) {
+                            digest.add_name(RoundRobin::name_of(row));
+                        }
                     }
                 }
                 KeyedDigest::for_places(places, digest)
@@ -1411,8 +1452,8 @@ impl PoolRecords {
                     }
                     prev_e = Some(engine);
                     if single_rank {
-                        if (engine as usize) < len {
-                            digest.add(engine);
+                        if let Some(row) = self.fixed.get(engine as usize) {
+                            digest.add_name(RoundRobin::name_of(row));
                         }
                     } else if let Some(&part) = self.engine_digests.get(engine as usize) {
                         digest.add_digest(part);
@@ -1431,7 +1472,9 @@ impl PoolRecords {
                         .unwrap_or(place);
                     if excluded_engines.is_empty() || !contains_sorted_u32(excluded_engines, engine)
                     {
-                        digest.add(place);
+                        if let Some(row) = self.fixed.get(place as usize) {
+                            digest.add_name(RoundRobin::name_of(row));
+                        }
                     }
                 }
                 KeyedDigest::whole(digest)
@@ -1443,24 +1486,50 @@ impl PoolRecords {
     /// hard-excluded retries avoid linearly scanning vetoed candidates.
     #[must_use]
     pub fn stalled_mask(&self, stalled: &[u32]) -> StalledMask {
-        self.build_stalled_mask(None, stalled)
+        self.build_stalled_mask(MaskProjection::Whole, None, stalled)
     }
 
-    /// Precomputes a [`StalledMask`] bound to the cached demand-cut projection for `demands`
-    /// (or the whole pool when every worker meets `demands`).
+    /// Precomputes a [`StalledMask`] bound to a retained demand-cut projection for `demands`
+    /// (falling back to the whole pool when every worker meets `demands` or the cut is empty, and
+    /// leaving unretained `Own` cuts unbound so freed addresses can never alias).
     #[must_use]
     pub fn stalled_mask_for_demands(&self, demands: Demands, stalled: &[u32]) -> StalledMask {
         if demands.is_none() || self.all_meet(demands) {
-            return self.build_stalled_mask(None, stalled);
+            return self.build_stalled_mask(MaskProjection::Whole, None, stalled);
         }
         match self.held_to_cached(demands) {
-            (None, _) => self.build_stalled_mask(None, stalled),
-            (Some(_), Some(places)) => self.build_stalled_mask(Some(places.as_ref()), stalled),
-            (Some(_), None) => self.build_stalled_mask(None, &[]),
+            (None, _) | (Some(_), None) => {
+                self.build_stalled_mask(MaskProjection::Whole, None, stalled)
+            }
+            (Some(_), Some((HeldPlaces::Lent(places), _, _))) => self.build_stalled_mask(
+                MaskProjection::Retained {
+                    ptr: places.as_ptr().addr(),
+                    len: places.len(),
+                    _keep: None,
+                },
+                Some(places),
+                stalled,
+            ),
+            (Some(_), Some((HeldPlaces::Shared(places), _, _))) => {
+                let projection = MaskProjection::Retained {
+                    ptr: places.as_ptr().addr(),
+                    len: places.len(),
+                    _keep: Some(Arc::clone(&places)),
+                };
+                self.build_stalled_mask(projection, Some(&places), stalled)
+            }
+            (Some(_), Some((HeldPlaces::Own(_), _, _))) => {
+                self.build_stalled_mask(MaskProjection::Unbound, None, stalled)
+            }
         }
     }
 
-    fn build_stalled_mask(&self, projected: Option<&[u32]>, stalled: &[u32]) -> StalledMask {
+    fn build_stalled_mask(
+        &self,
+        projection: MaskProjection,
+        projected: Option<&[u32]>,
+        stalled: &[u32],
+    ) -> StalledMask {
         let len = self.fixed.len();
         let mut normalized: Vec<u32> = stalled
             .iter()
@@ -1471,27 +1540,38 @@ impl PoolRecords {
             normalized.sort_unstable();
         }
         normalized.dedup();
+        if matches!(projection, MaskProjection::Unbound) {
+            return StalledMask {
+                serial: self.serial,
+                projection,
+                stalled: normalized.into(),
+                total: MaskDigest::EMPTY,
+                by_engine: FxHashMap::default(),
+            };
+        }
         let mut total = MaskDigest::EMPTY;
         let mut by_engine: FxHashMap<u32, MaskDigest> = FxHashMap::default();
         let multi_rank = !self.place_engines.is_empty();
         for &place in &normalized {
-            let slot = match projected {
-                Some(slice) => match slice.binary_search(&place) {
-                    Ok(slot) => slot as u32,
-                    Err(_) => continue,
-                },
-                None => place,
+            if let Some(slice) = projected {
+                if slice.binary_search(&place).is_err() {
+                    continue;
+                }
+            }
+            let Some(row) = self.fixed.get(place as usize) else {
+                continue;
             };
-            total.add(slot);
+            let name = RoundRobin::name_of(row);
+            total.add_name(name);
             if multi_rank {
                 if let Some(&engine) = self.place_engines.get(place as usize) {
-                    by_engine.entry(engine).or_default().add(slot);
+                    by_engine.entry(engine).or_default().add_name(name);
                 }
             }
         }
         StalledMask {
             serial: self.serial,
-            projection: projected.map(|p| (p.as_ptr().addr(), p.len())),
+            projection,
             stalled: normalized.into(),
             total,
             by_engine,
@@ -1576,33 +1656,33 @@ impl PoolRecords {
         (unmet, places)
     }
 
-    /// Like [`Self::held_to`], caching multi-kind cuts and keys for hard-excluded retries.
+    /// Like [`Self::held_to`], caching multi-kind cuts and composing snapshot-published digests
+    /// and engine views without rebuilding tables on the decision path.
     #[cold]
     #[inline(never)]
     pub(crate) fn held_to_cached(
         &self,
         demands: Demands,
-    ) -> (Option<UnmetDemand>, Option<HeldPlaces<'_>>) {
+    ) -> (Option<UnmetDemand>, Option<CachedDemandCut<'_>>) {
         let Some(kinds) = &self.kinds else {
             let mut kept = Vec::with_capacity(self.fixed.len());
             let unmet = self.judged_by_row(demands, None, &mut kept);
-            let places = (!kept.is_empty()).then_some(HeldPlaces::Own(kept));
+            let places = (!kept.is_empty()).then_some((HeldPlaces::Own(kept), None, None));
             return (unmet, places);
         };
-        let (unmet, places) = kinds.held_to_cached(
-            demands,
-            |cut| RoundRobin::set_key(&self.fixed, cut),
-            |cut| {
-                (!self.place_engines.is_empty())
-                    .then(|| Arc::new(ProjectedEngines::build(cut, &self.place_engines)))
-            },
-        );
+        let (unmet, cut) = kinds.held_to_cached(demands);
+        let mapped = cut.map(|(places, digest, engines)| (places, Some(digest), engines));
         debug_assert!(
             unmet.is_none()
-                || self.rows_keep(demands, None, places.as_deref().unwrap_or_default(), unmet),
+                || self.rows_keep(
+                    demands,
+                    None,
+                    mapped.as_ref().map_or(&[], |(p, _, _)| p.as_ref()),
+                    unmet
+                ),
             "a list's kinds lend the places its rows keep, and answer as they do"
         );
-        (unmet, places)
+        (unmet, mapped)
     }
 
     #[inline]
@@ -1616,36 +1696,36 @@ impl PoolRecords {
         Some(key)
     }
 
-    /// Cached rotation key lookup used only on hard-excluded retry paths.
+    /// Cached worker-name digest lookup used only on hard-excluded retry paths.
     #[inline]
-    pub(crate) fn hard_places_key(&self, places: &[u32]) -> Option<u64> {
+    pub(crate) fn hard_places_digest(&self, places: &[u32]) -> Option<MaskDigest> {
         if places.is_empty() {
-            return Some(RoundRobin::KEY_OF_NONE);
+            return Some(MaskDigest::EMPTY);
         }
         if places.len() == self.fixed.len()
             && places.first() == Some(&0)
             && places.last() == Some(&(self.fixed.len() as u32 - 1))
         {
-            return Some(self.whole_key);
+            return Some(self.whole_digest);
         }
-        if let Some(key) = self
+        if let Some(digest) = self
             .kinds
             .as_ref()
-            .and_then(|kinds| kinds.hard_key_at(places))
+            .and_then(|kinds| kinds.hard_digest_at(places))
         {
-            return Some(key);
+            return Some(digest);
         }
         self.carrying
             .iter()
             .find(|cut| {
                 ptr::eq(cut.places.as_ptr(), places.as_ptr()) && cut.places.len() == places.len()
             })
-            .map(|cut| cut.key)
+            .map(|cut| cut.digest)
     }
 
-    /// Cached projected-engine index lookup for multi-rank demand or label cuts.
+    /// Composable projected-engine lookup for multi-rank demand or label cuts.
     #[inline]
-    pub(crate) fn hard_places_engines(&self, places: &[u32]) -> Option<Arc<ProjectedEngines>> {
+    pub(crate) fn hard_places_engines(&self, places: &[u32]) -> Option<EngineIndex<'_>> {
         if self.place_engines.is_empty() || places.is_empty() {
             return None;
         }
@@ -1661,7 +1741,7 @@ impl PoolRecords {
             .find(|cut| {
                 ptr::eq(cut.places.as_ptr(), places.as_ptr()) && cut.places.len() == places.len()
             })
-            .and_then(|cut| cut.engines.clone())
+            .and_then(|cut| cut.engines.as_ref().map(EngineIndex::Single))
     }
 
     fn rows_keep(
@@ -1787,21 +1867,60 @@ impl PoolRecords {
         }
     }
 
-    pub(crate) fn facts_hard<'a>(
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn enrich_hard<'b, 'a: 'b>(
         &'a self,
-        live: &Live<'a>,
-        reported: bool,
-        cx: &Constraints<'_>,
-    ) -> PoolFacts<'a> {
-        let places_key = cx.places.and_then(|p| {
-            cx.hard_excluded
-                .and_then(|hard| hard.key_for(p))
-                .or_else(|| self.hard_places_key(p))
-        });
-        PoolFacts {
-            places_key,
-            ..self.facts(live, reported)
+        cx: &Constraints<'a>,
+        slot: &'b mut HardExclusions<'a>,
+    ) -> Option<Constraints<'b>> {
+        let hard = cx.hard_excluded?;
+        let need_list = hard
+            .list_digest
+            .and_then(|kd| kd.for_projection(cx.places))
+            .is_none();
+        let need_slots =
+            hard.engine_slots.is_none() && !hard.engines.is_empty() && self.has_ranks();
+        let need_excluded = hard
+            .excluded_digest
+            .and_then(|kd| kd.for_projection(cx.places))
+            .is_none()
+            && (!hard.places.is_empty() || !hard.engines.is_empty());
+        if !need_list && !need_slots && !need_excluded {
+            return None;
         }
+        let proj = (need_slots || need_excluded)
+            .then(|| cx.places.and_then(|p| self.hard_places_engines(p)))
+            .flatten();
+        let list_digest = if need_list {
+            let digest = match cx.places {
+                Some(p) => self.hard_places_digest(p),
+                None => Some(self.whole_digest()),
+            };
+            digest.map(|d| KeyedDigest::of(cx.places, d))
+        } else {
+            hard.list_digest
+        };
+        let engine_slots = if need_slots {
+            self.engine_slots(cx.places, proj)
+        } else {
+            hard.engine_slots
+        };
+        let excluded_digest = if need_excluded {
+            Some(self.excluded_digest(cx.places, proj, hard.places, hard.engines))
+        } else {
+            hard.excluded_digest
+        };
+        *slot = HardExclusions {
+            list_digest,
+            engine_slots,
+            excluded_digest,
+            ..*hard
+        };
+        Some(Constraints {
+            hard_excluded: Some(slot),
+            ..*cx
+        })
     }
 
     #[inline]

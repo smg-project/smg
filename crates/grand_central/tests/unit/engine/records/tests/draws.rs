@@ -612,7 +612,7 @@ fn a_pick_of_two_writes_the_records_of_the_two_workers_it_draws() {
         HardExclusions {
             places: &excl_places,
             engines: &[],
-            places_key: None,
+            list_digest: None,
             engine_slots: None,
             excluded_digest: None,
             stalled_digest: None,
@@ -621,7 +621,7 @@ fn a_pick_of_two_writes_the_records_of_the_two_workers_it_draws() {
         HardExclusions {
             places: &[],
             engines: &excl_engines,
-            places_key: None,
+            list_digest: None,
             engine_slots: None,
             excluded_digest: None,
             stalled_digest: None,
@@ -1993,7 +1993,7 @@ fn scoped_plugin_sees_fresh_excluded_row_on_consecutive_decision() {
     let hard = HardExclusions {
         places: &[0],
         engines: &[],
-        places_key: None,
+        list_digest: None,
         engine_slots: None,
         excluded_digest: None,
         stalled_digest: None,
@@ -2124,7 +2124,7 @@ fn power_of_two_hard_exclusion_exhaustion_reads_sole_survivor_once() {
     let hard = HardExclusions {
         places: &excluded,
         engines: &[],
-        places_key: None,
+        list_digest: None,
         engine_slots: None,
         excluded_digest: None,
         stalled_digest: None,
@@ -2258,7 +2258,7 @@ fn round_robin_hard_exclusion_preserves_pool_turn_and_bounds_reads() {
                         HardExclusions {
                             places: &[],
                             engines: &engine_id,
-                            places_key: None,
+                            list_digest: None,
                             engine_slots: None,
                             excluded_digest: None,
                             stalled_digest: None,
@@ -2268,7 +2268,7 @@ fn round_robin_hard_exclusion_preserves_pool_turn_and_bounds_reads() {
                         HardExclusions {
                             places: &[0],
                             engines: &[],
-                            places_key: None,
+                            list_digest: None,
                             engine_slots: None,
                             excluded_digest: None,
                             stalled_digest: None,
@@ -2384,7 +2384,7 @@ fn round_robin_hard_exclusion_wraparound_shares_one_cursor() {
                     HardExclusions {
                         places: &[],
                         engines: &engines,
-                        places_key: None,
+                        list_digest: None,
                         engine_slots: None,
                         excluded_digest: None,
                         stalled_digest: None,
@@ -2394,7 +2394,7 @@ fn round_robin_hard_exclusion_wraparound_shares_one_cursor() {
                     HardExclusions {
                         places: &places,
                         engines: &[],
-                        places_key: None,
+                        list_digest: None,
                         engine_slots: None,
                         excluded_digest: None,
                         stalled_digest: None,
@@ -2558,7 +2558,7 @@ fn custom_turn_taking_picker_keeps_whole_pass_under_hard_exclusions() {
     let hard = HardExclusions {
         places: &[15],
         engines: &[],
-        places_key: None,
+        list_digest: None,
         engine_slots: None,
         excluded_digest: None,
         stalled_digest: None,
@@ -2649,7 +2649,7 @@ fn round_robin_hard_exclusion_soft_filter_fallback_visits_every_survivor() {
         let hard = HardExclusions {
             places: &[0, 1],
             engines: &[],
-            places_key: None,
+            list_digest: None,
             engine_slots: None,
             excluded_digest: None,
             stalled_digest: None,
@@ -2698,7 +2698,7 @@ fn round_robin_hard_exclusion_separates_gateway_veto_sets() {
     let hard = HardExclusions {
         places: &[0],
         engines: &[],
-        places_key: None,
+        list_digest: None,
         engine_slots: None,
         excluded_digest: None,
         stalled_digest: None,
@@ -2818,7 +2818,7 @@ fn round_robin_hard_exclusion_shares_cursor_across_keep_from_variants() {
     let hard = HardExclusions {
         places: &[0],
         engines: &[],
-        places_key: None,
+        list_digest: None,
         engine_slots: None,
         excluded_digest: None,
         stalled_digest: None,
@@ -2891,7 +2891,7 @@ bindings:
     let hard = HardExclusions {
         places: &[0],
         engines: &[],
-        places_key: None,
+        list_digest: None,
         engine_slots: None,
         excluded_digest: None,
         stalled_digest: None,
@@ -2987,7 +2987,7 @@ bindings:
     let hard = HardExclusions {
         places: &[0],
         engines: &[],
-        places_key: None,
+        list_digest: None,
         engine_slots: None,
         excluded_digest: None,
         stalled_digest: None,
@@ -3033,7 +3033,7 @@ fn hard_retry_turn_key_ignores_unrelated_pool_builds_and_separates_equal_sized_l
     let hard = HardExclusions {
         places: &[0],
         engines: &[],
-        places_key: None,
+        list_digest: None,
         engine_slots: None,
         excluded_digest: None,
         stalled_digest: None,
@@ -3190,7 +3190,7 @@ fn hard_excluded_retries_stay_o1_as_fleet_grows_for_whole_and_mixed_places() {
         RECORDS_WRITTEN.with(|w| w.set(0));
         DRAWN_FALLBACK_SCANS.with(|s| s.set(0));
         let (_, cut) = pool.held_to_cached(rt_demand);
-        let cut = cut.expect("two kinds satisfy native_realtime");
+        let (cut, _, _) = cut.expect("two kinds satisfy native_realtime");
         let cx = Constraints {
             places: Some(&cut),
             hard_excluded: Some(&hard),
@@ -3394,7 +3394,7 @@ fn hard_retry_projected_dp_engine_exclusion_stays_o1_as_dp_size_grows() {
         RECORDS_WRITTEN.with(|w| w.set(0));
         DRAWN_FALLBACK_SCANS.with(|s| s.set(0));
         let (_, cut) = pool.held_to_cached(rt_demand);
-        let cut = cut.expect("groups 0 and 1 satisfy native_realtime");
+        let (cut, _, _) = cut.expect("groups 0 and 1 satisfy native_realtime");
         let cx = Constraints {
             places: Some(&cut),
             hard_excluded: Some(&hard),
@@ -3472,7 +3472,7 @@ fn hard_retry_projected_exclusions_do_not_collide_across_reindexed_pools() {
             HardExclusions {
                 places: &[],
                 engines: &[1],
-                places_key: None,
+                list_digest: None,
                 engine_slots: None,
                 excluded_digest: None,
                 stalled_digest: None,
@@ -3482,7 +3482,7 @@ fn hard_retry_projected_exclusions_do_not_collide_across_reindexed_pools() {
             HardExclusions {
                 places: &[1],
                 engines: &[],
-                places_key: None,
+                list_digest: None,
                 engine_slots: None,
                 excluded_digest: None,
                 stalled_digest: None,
@@ -3567,7 +3567,7 @@ fn hard_retry_small_subset_power_of_two_draws_uniformly() {
     let hard = HardExclusions {
         places: &[0, 2],
         engines: &[],
-        places_key: None,
+        list_digest: None,
         engine_slots: None,
         excluded_digest: None,
         stalled_digest: None,
@@ -3621,7 +3621,7 @@ fn hard_retry_stale_out_of_bounds_place_does_not_panic() {
         let hard = HardExclusions {
             places: &[1],
             engines: &[],
-            places_key: None,
+            list_digest: None,
             engine_slots: None,
             excluded_digest: None,
             stalled_digest: None,

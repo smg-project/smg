@@ -2,7 +2,7 @@
 //! records that carry an address's fingerprint none finds its worker.
 
 use std::{
-    cmp::Reverse,
+    cmp::{Ordering, Reverse},
     collections::hash_map::Entry,
     mem, ptr,
     sync::{Arc, Weak},
@@ -13,7 +13,8 @@ use rustc_hash::FxHashMap;
 
 use super::wire::Checked;
 use crate::{
-    engine::view::{contains_sorted_u32, MaskDigest, ProjectedEngines, WireModes, WorkerId},
+    engine::view::{contains_sorted_u32, Candidate, EngineIndex, MaskDigest, WireModes, WorkerId},
+    policies::round_robin::RoundRobin,
     service::protocol::frame_ranges::VETOES_MAX,
     store::{
         snapshot::{GatewayVetoes, Kept, PinnedRun, StandingVeto},
@@ -54,10 +55,10 @@ pub(crate) enum Taken<'a> {
 pub(crate) struct Held<'a> {
     /// `None` for every place.
     pub(crate) places: Option<&'a [u32]>,
-    /// Precomputed `RoundRobin::set_key` for `places` published with the reach snapshot.
-    pub(crate) places_key: Option<u64>,
-    /// Precomputed per-engine slot index for `places` on multi-rank pools.
-    pub(crate) places_engines: Option<&'a ProjectedEngines>,
+    /// Precomputed worker-name digest for `places` published with the reach snapshot.
+    pub(crate) places_digest: Option<MaskDigest>,
+    /// Composable per-engine index for `places` on multi-rank pools.
+    pub(crate) places_engines: Option<EngineIndex<'a>>,
     pub(crate) stalled: &'a [u32],
     pub(crate) held: &'a [u32],
 }
@@ -83,52 +84,244 @@ pub(crate) enum StalledDigest {
 /// multi-rank per-engine tracking to a cached join index.
 pub(crate) enum StalledTrack<'a> {
     /// Accumulate only the total stalled digest (single-rank or exact-rank-only retries).
-    TotalOnly,
+    TotalOnly { fixed: &'a [Candidate] },
     /// Multi-rank engine retry: prefer [`Joins`] caching on cached joins, else populate inline.
     ByEngine {
+        fixed: &'a [Candidate],
         place_engines: &'a [u32],
         by_engine: &'a mut FxHashMap<u32, MaskDigest>,
-        slots_by_engine: Option<&'a mut FxHashMap<u32, Vec<u32>>>,
+        places_by_engine: Option<&'a mut FxHashMap<u32, Vec<u32>>>,
     },
+}
+
+/// Lookup over active stalled pool positions per engine for O(log K) named-ordinal overlap queries.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum StalledEngineLookup<'a> {
+    Tree(&'a FxHashMap<u32, PlaceSet>),
+    Sorted(&'a FxHashMap<u32, Vec<u32>>),
+}
+
+impl StalledEngineLookup<'_> {
+    #[inline]
+    pub(crate) fn count_le(self, engine: u32, max_place: u32) -> usize {
+        match self {
+            Self::Tree(map) => map.get(&engine).map_or(0, |set| set.count_le(max_place)),
+            Self::Sorted(map) => map
+                .get(&engine)
+                .map_or(0, |places| places.partition_point(|&p| p <= max_place)),
+        }
+    }
+}
+
+#[derive(Debug)]
+struct PlaceNode {
+    key: u32,
+    height: u8,
+    size: u32,
+    left: Option<Box<PlaceNode>>,
+    right: Option<Box<PlaceNode>>,
+}
+
+impl PlaceNode {
+    #[inline]
+    fn height(node: Option<&Self>) -> u8 {
+        node.map_or(0, |n| n.height)
+    }
+
+    #[inline]
+    fn size(node: Option<&Self>) -> u32 {
+        node.map_or(0, |n| n.size)
+    }
+
+    #[inline]
+    fn update(&mut self) {
+        self.height =
+            1 + Self::height(self.left.as_deref()).max(Self::height(self.right.as_deref()));
+        self.size = 1 + Self::size(self.left.as_deref()) + Self::size(self.right.as_deref());
+    }
+
+    #[inline]
+    fn balance(&self) -> i16 {
+        i16::from(Self::height(self.left.as_deref()))
+            - i16::from(Self::height(self.right.as_deref()))
+    }
+
+    fn rotate_left(mut x: Box<Self>) -> Box<Self> {
+        let Some(mut y) = x.right.take() else {
+            return x;
+        };
+        x.right = y.left.take();
+        x.update();
+        y.left = Some(x);
+        y.update();
+        y
+    }
+
+    fn rotate_right(mut y: Box<Self>) -> Box<Self> {
+        let Some(mut x) = y.left.take() else {
+            return y;
+        };
+        y.left = x.right.take();
+        y.update();
+        x.right = Some(y);
+        x.update();
+        x
+    }
+
+    fn rebalance(mut n: Box<Self>) -> Box<Self> {
+        n.update();
+        let bf = n.balance();
+        if bf > 1 {
+            if n.left.as_deref().is_some_and(|l| l.balance() < 0) {
+                n.left = n.left.take().map(Self::rotate_left);
+            }
+            return Self::rotate_right(n);
+        }
+        if bf < -1 {
+            if n.right.as_deref().is_some_and(|r| r.balance() > 0) {
+                n.right = n.right.take().map(Self::rotate_right);
+            }
+            return Self::rotate_left(n);
+        }
+        n
+    }
+
+    fn insert(node: Option<Box<Self>>, key: u32) -> Box<Self> {
+        let Some(mut n) = node else {
+            return Box::new(Self {
+                key,
+                height: 1,
+                size: 1,
+                left: None,
+                right: None,
+            });
+        };
+        match key.cmp(&n.key) {
+            Ordering::Less => {
+                n.left = Some(Self::insert(n.left.take(), key));
+                Self::rebalance(n)
+            }
+            Ordering::Greater => {
+                n.right = Some(Self::insert(n.right.take(), key));
+                Self::rebalance(n)
+            }
+            Ordering::Equal => n,
+        }
+    }
+
+    fn take_min(mut n: Box<Self>) -> (u32, Option<Box<Self>>) {
+        match n.left.take() {
+            Some(left) => {
+                let (min_key, next_left) = Self::take_min(left);
+                n.left = next_left;
+                (min_key, Some(Self::rebalance(n)))
+            }
+            None => (n.key, n.right.take()),
+        }
+    }
+
+    fn remove(node: Option<Box<Self>>, key: u32) -> Option<Box<Self>> {
+        let mut n = node?;
+        match key.cmp(&n.key) {
+            Ordering::Less => {
+                n.left = Self::remove(n.left.take(), key);
+                Some(Self::rebalance(n))
+            }
+            Ordering::Greater => {
+                n.right = Self::remove(n.right.take(), key);
+                Some(Self::rebalance(n))
+            }
+            Ordering::Equal => match (n.left.take(), n.right.take()) {
+                (None, right) => right,
+                (left, None) => left,
+                (left, Some(right)) => {
+                    let (min_key, next_right) = Self::take_min(right);
+                    n.key = min_key;
+                    n.left = left;
+                    n.right = next_right;
+                    Some(Self::rebalance(n))
+                }
+            },
+        }
+    }
+}
+
+/// Order-statistic AVL set of pool positions with worst-case O(log K) insert, remove, and rank.
+#[derive(Debug, Default)]
+pub(crate) struct PlaceSet {
+    root: Option<Box<PlaceNode>>,
+}
+
+impl PlaceSet {
+    pub(crate) fn insert(&mut self, key: u32) {
+        self.root = Some(PlaceNode::insert(self.root.take(), key));
+    }
+
+    pub(crate) fn remove(&mut self, key: u32) {
+        self.root = PlaceNode::remove(self.root.take(), key);
+    }
+
+    #[inline]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.root.is_none()
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn len(&self) -> usize {
+        PlaceNode::size(self.root.as_deref()) as usize
+    }
+
+    #[inline]
+    pub(crate) fn count_le(&self, max_place: u32) -> usize {
+        let mut cur = self.root.as_deref();
+        let mut count = 0usize;
+        while let Some(node) = cur {
+            if max_place < node.key {
+                cur = node.left.as_deref();
+            } else {
+                count += 1 + PlaceNode::size(node.left.as_deref()) as usize;
+                if max_place == node.key {
+                    break;
+                }
+                cur = node.right.as_deref();
+            }
+        }
+        count
+    }
 }
 
 #[derive(Debug, Default)]
 pub(crate) struct GatewayPlaces {
     cached: Option<Arc<[u32]>>,
-    cached_engines: Option<Arc<ProjectedEngines>>,
     stalled: Vec<u32>,
     held: Vec<u32>,
     undialed: u64,
 }
 
-type ProjectedSlice<'a> = (Option<&'a [u32]>, Option<u64>, Option<&'a ProjectedEngines>);
+type ProjectedSlice<'a> = (
+    Option<&'a [u32]>,
+    Option<MaskDigest>,
+    Option<EngineIndex<'a>>,
+);
 
 fn project_places<'a>(
     cached: &'a mut Option<Arc<[u32]>>,
-    cached_engines: &'a mut Option<Arc<ProjectedEngines>>,
     undialed: &mut u64,
     reach: &'a ListReach,
     asking: Asking,
-    need_meta: bool,
-) -> Result<ProjectedSlice<'a>, Taken<'a>> {
-    (*cached, *cached_engines, *undialed) = (None, None, 0);
-    match reach.project_with_meta(
-        asking.gateway,
-        asking.wires,
-        asking.subset,
-        need_meta,
-        cached,
-        need_meta.then_some(cached_engines),
-    ) {
-        Projected::Unreached => Err(Taken::Unreached),
+) -> Result<ProjectedSlice<'a>, Option<&'static str>> {
+    (*cached, *undialed) = (None, 0);
+    match reach.project(asking.gateway, asking.wires, asking.subset, cached) {
+        Projected::Unreached => Err(None),
         Projected::Emptied(stage, n) => {
             *undialed = n;
-            Err(Taken::Emptied(stage))
+            Err(Some(stage))
         }
         Projected::Whole => Ok((None, None, None)),
-        Projected::Narrowed(places, n, key, engines) => {
+        Projected::Narrowed(places, n, digest, engines) => {
             *undialed = n;
-            Ok((Some(places), key, engines))
+            Ok((Some(places), digest, engines))
         }
     }
 }
@@ -152,7 +345,7 @@ impl GatewayPlaces {
         vetoes: impl Iterator<Item = StandingVeto>,
         track: Option<StalledTrack<'_>>,
     ) -> (Taken<'a>, Option<StalledDigest>) {
-        self.taken_digest_with(reach, asking, vetoes, false, || track)
+        self.taken_digest_with(reach, asking, vetoes, || track)
     }
 
     pub(crate) fn taken_digest_with<'a, 'b>(
@@ -160,22 +353,17 @@ impl GatewayPlaces {
         reach: &'a ListReach,
         asking: Asking,
         vetoes: impl Iterator<Item = StandingVeto>,
-        need_meta: bool,
         make_track: impl FnOnce() -> Option<StalledTrack<'b>>,
     ) -> (Taken<'a>, Option<StalledDigest>) {
         self.stalled.clear();
         self.held.clear();
-        let (places, places_key, places_engines) = match project_places(
-            &mut self.cached,
-            &mut self.cached_engines,
-            &mut self.undialed,
-            reach,
-            asking,
-            need_meta,
-        ) {
-            Ok(projected) => projected,
-            Err(early) => return (early, None),
-        };
+        let (places, places_digest, places_engines) =
+            match project_places(&mut self.cached, &mut self.undialed, reach, asking) {
+                Ok(projected) => projected,
+                Err(early) => {
+                    return (early.map_or(Taken::Unreached, Taken::Emptied), None);
+                }
+            };
         let narrowed = places.is_some();
         let mut make_track = Some(make_track);
         let mut track: Option<StalledTrack<'b>> = None;
@@ -190,43 +378,40 @@ impl GatewayPlaces {
                 track = build();
                 if let Some(StalledTrack::ByEngine {
                     by_engine,
-                    slots_by_engine,
+                    places_by_engine,
                     ..
                 }) = &mut track
                 {
                     if !by_engine.is_empty() {
                         by_engine.clear();
                     }
-                    if let Some(slots) = slots_by_engine.as_deref_mut() {
-                        if !slots.is_empty() {
-                            slots.clear();
+                    if let Some(map) = places_by_engine.as_deref_mut() {
+                        if !map.is_empty() {
+                            map.clear();
                         }
                     }
                 }
             }
-            if track.is_some() {
-                let slot = match places {
-                    Some(slice) => match slice.binary_search(&place) {
-                        Ok(slot) => Some(slot as u32),
-                        Err(_) => None,
-                    },
-                    None => Some(place),
-                };
-                if let Some(slot) = slot {
-                    match &mut track {
-                        None => {}
-                        Some(StalledTrack::TotalOnly) => digest.add(slot),
-                        Some(StalledTrack::ByEngine {
-                            place_engines,
-                            by_engine,
-                            slots_by_engine,
-                        }) => {
-                            digest.add(slot);
-                            if let Some(&engine) = place_engines.get(place as usize) {
-                                by_engine.entry(engine).or_default().add(slot);
-                                if let Some(slots) = slots_by_engine.as_deref_mut() {
-                                    slots.entry(engine).or_default().push(slot);
-                                }
+            match &mut track {
+                None => {}
+                Some(StalledTrack::TotalOnly { fixed }) => {
+                    if let Some(row) = fixed.get(place as usize) {
+                        digest.add_name(RoundRobin::name_of(row));
+                    }
+                }
+                Some(StalledTrack::ByEngine {
+                    fixed,
+                    place_engines,
+                    by_engine,
+                    places_by_engine,
+                }) => {
+                    if let Some(row) = fixed.get(place as usize) {
+                        let name = RoundRobin::name_of(row);
+                        digest.add_name(name);
+                        if let Some(&engine) = place_engines.get(place as usize) {
+                            by_engine.entry(engine).or_default().add_name(name);
+                            if let Some(map) = places_by_engine.as_deref_mut() {
+                                map.entry(engine).or_default().push(place);
                             }
                         }
                     }
@@ -237,11 +422,11 @@ impl GatewayPlaces {
             }
         });
         if let Some(StalledTrack::ByEngine {
-            slots_by_engine: Some(slots),
+            places_by_engine: Some(map),
             ..
         }) = &mut track
         {
-            for vec in slots.values_mut() {
+            for vec in map.values_mut() {
                 vec.sort_unstable();
             }
         }
@@ -251,7 +436,7 @@ impl GatewayPlaces {
         (
             Taken::Held(Held {
                 places,
-                places_key,
+                places_digest,
                 places_engines,
                 stalled: &self.stalled,
                 held: &self.held,
@@ -291,7 +476,7 @@ impl GatewayPlaces {
         now: Instant,
         track: Option<StalledTrack<'_>>,
     ) -> (Taken<'a>, Option<StalledDigest>) {
-        self.taken_under_digest_with(joins, reach, asking, vetoes, list, now, false, || track)
+        self.taken_under_digest_with(joins, reach, asking, vetoes, list, now, || track)
     }
 
     #[inline]
@@ -307,18 +492,15 @@ impl GatewayPlaces {
         vetoes: GatewayVetoes<'_>,
         list: Listed<'_>,
         now: Instant,
-        need_meta: bool,
         make_track: impl FnOnce() -> Option<StalledTrack<'b>>,
     ) -> (Taken<'a>, Option<StalledDigest>) {
         if vetoes.is_none() {
-            return self.taken_digest_with(reach, asking, std::iter::empty(), need_meta, || None);
+            return self.taken_digest_with(reach, asking, std::iter::empty(), || None);
         }
         if list.ids.is_empty() {
-            return self.taken_with_no_ids(reach, asking, need_meta);
+            return self.taken_with_no_ids(reach, asking);
         }
-        self.remembered(
-            joins, reach, asking, vetoes, list, now, need_meta, make_track,
-        )
+        self.remembered(joins, reach, asking, vetoes, list, now, make_track)
     }
 
     /// Empty ids all read one address, which names no join: two lists would share a name and each
@@ -329,9 +511,8 @@ impl GatewayPlaces {
         &'a mut self,
         reach: &'a ListReach,
         asking: Asking,
-        need_meta: bool,
     ) -> (Taken<'a>, Option<StalledDigest>) {
-        self.taken_digest_with(reach, asking, std::iter::empty(), need_meta, || None)
+        self.taken_digest_with(reach, asking, std::iter::empty(), || None)
     }
 
     #[inline(never)]
@@ -347,22 +528,17 @@ impl GatewayPlaces {
         vetoes: GatewayVetoes<'_>,
         list: Listed<'_>,
         now: Instant,
-        need_meta: bool,
         make_track: impl FnOnce() -> Option<StalledTrack<'b>>,
     ) -> (Taken<'a>, Option<StalledDigest>) {
         self.stalled.clear();
         self.held.clear();
-        let (places, places_key, places_engines) = match project_places(
-            &mut self.cached,
-            &mut self.cached_engines,
-            &mut self.undialed,
-            reach,
-            asking,
-            need_meta,
-        ) {
-            Ok(projected) => projected,
-            Err(early) => return (early, None),
-        };
+        let (places, places_digest, places_engines) =
+            match project_places(&mut self.cached, &mut self.undialed, reach, asking) {
+                Ok(projected) => projected,
+                Err(early) => {
+                    return (early.map_or(Taken::Unreached, Taken::Emptied), None);
+                }
+            };
         let narrowed = places.is_some();
         let tag = usize::from(narrowed) * asking.wires.map_or(0, |w| usize::from(w.bits()));
         debug_assert_eq!(list.ids.as_ptr().addr() & (usize::from(WIRE_SETS) - 1), 0);
@@ -407,16 +583,16 @@ impl GatewayPlaces {
         if !use_cached_index {
             if let Some(StalledTrack::ByEngine {
                 by_engine,
-                slots_by_engine,
+                places_by_engine,
                 ..
             }) = &mut track
             {
                 if !by_engine.is_empty() {
                     by_engine.clear();
                 }
-                if let Some(slots) = slots_by_engine.as_deref_mut() {
-                    if !slots.is_empty() {
-                        slots.clear();
+                if let Some(map) = places_by_engine.as_deref_mut() {
+                    if !map.is_empty() {
+                        map.clear();
                     }
                 }
             }
@@ -424,28 +600,27 @@ impl GatewayPlaces {
         let mut digest = MaskDigest::EMPTY;
         for StandingVeto { place, held } in standing {
             self.stalled.push(place);
-            if !use_cached_index && track.is_some() {
-                let slot = match places {
-                    Some(slice) => match slice.binary_search(&place) {
-                        Ok(slot) => Some(slot as u32),
-                        Err(_) => None,
-                    },
-                    None => Some(place),
-                };
-                if let Some(slot) = slot {
-                    match &mut track {
-                        None => {}
-                        Some(StalledTrack::TotalOnly) => digest.add(slot),
-                        Some(StalledTrack::ByEngine {
-                            place_engines,
-                            by_engine,
-                            slots_by_engine,
-                        }) => {
-                            digest.add(slot);
+            if !use_cached_index {
+                match &mut track {
+                    None => {}
+                    Some(StalledTrack::TotalOnly { fixed }) => {
+                        if let Some(row) = fixed.get(place as usize) {
+                            digest.add_name(RoundRobin::name_of(row));
+                        }
+                    }
+                    Some(StalledTrack::ByEngine {
+                        fixed,
+                        place_engines,
+                        by_engine,
+                        places_by_engine,
+                    }) => {
+                        if let Some(row) = fixed.get(place as usize) {
+                            let name = RoundRobin::name_of(row);
+                            digest.add_name(name);
                             if let Some(&engine) = place_engines.get(place as usize) {
-                                by_engine.entry(engine).or_default().add(slot);
-                                if let Some(slots) = slots_by_engine.as_deref_mut() {
-                                    slots.entry(engine).or_default().push(slot);
+                                by_engine.entry(engine).or_default().add_name(name);
+                                if let Some(map) = places_by_engine.as_deref_mut() {
+                                    map.entry(engine).or_default().push(place);
                                 }
                             }
                         }
@@ -465,7 +640,7 @@ impl GatewayPlaces {
         (
             Taken::Held(Held {
                 places,
-                places_key,
+                places_digest,
                 places_engines,
                 stalled: &self.stalled,
                 held: &self.held,
@@ -535,65 +710,70 @@ struct Hold {
 struct StalledIndex {
     total: MaskDigest,
     by_engine: FxHashMap<u32, MaskDigest>,
-    // Sorted ascending slot indices per engine for O(log D) named-ordinal overlap queries.
-    slots_by_engine: FxHashMap<u32, Vec<u32>>,
-    // Sorted descending by `until` so expired entries pop from the tail.
-    expiring: Vec<(Instant, u32, u32)>,
+    // Built lazily only for named-ordinal DP queries; digest-only retries leave it `None`.
+    places_by_engine: Option<FxHashMap<u32, PlaceSet>>,
+    // Sorted descending by `until` so expired entries pop from the tail in O(1) / O(log K).
+    expiring: Vec<(Instant, u64, u32, u32)>,
     last_now: Instant,
 }
 
 impl StalledIndex {
-    fn build(kept: &Kept, place_engines: &[u32], places: Option<&[u32]>, now: Instant) -> Self {
+    fn build(kept: &Kept, fixed: &[Candidate], place_engines: &[u32], now: Instant) -> Self {
         let mut total = MaskDigest::EMPTY;
         let mut by_engine: FxHashMap<u32, MaskDigest> = FxHashMap::default();
-        let mut slots_by_engine: FxHashMap<u32, Vec<u32>> = FxHashMap::default();
         let mut expiring = Vec::new();
         for (place, until) in kept.standing_with_end(now) {
-            let slot = match places {
-                Some(slice) => match slice.binary_search(&place) {
-                    Ok(slot) => slot as u32,
-                    Err(_) => continue,
-                },
-                None => place,
+            let Some(row) = fixed.get(place as usize) else {
+                continue;
             };
+            let name = RoundRobin::name_of(row);
             let engine = place_engines.get(place as usize).copied().unwrap_or(place);
-            total.add(slot);
-            by_engine.entry(engine).or_default().add(slot);
-            slots_by_engine.entry(engine).or_default().push(slot);
-            expiring.push((until, slot, engine));
+            total.add_name(name);
+            by_engine.entry(engine).or_default().add_name(name);
+            expiring.push((until, name, place, engine));
         }
         expiring.sort_unstable_by_key(|a| Reverse(a.0));
         Self {
             total,
             by_engine,
-            slots_by_engine,
+            places_by_engine: None,
             expiring,
             last_now: now,
         }
     }
 
     fn expire(&mut self, now: Instant) {
-        while let Some(&(until, slot, engine)) = self.expiring.last() {
+        while let Some(&(until, name, place, engine)) = self.expiring.last() {
             if until > now {
                 break;
             }
             self.expiring.pop();
-            self.total.sub(slot);
+            self.total.sub_name(name);
             if let Entry::Occupied(mut entry) = self.by_engine.entry(engine) {
-                entry.get_mut().sub(slot);
+                entry.get_mut().sub_name(name);
                 if entry.get().is_empty() {
                     entry.remove();
                 }
             }
-            if let Entry::Occupied(mut entry) = self.slots_by_engine.entry(engine) {
-                if let Ok(pos) = entry.get().binary_search(&slot) {
-                    entry.get_mut().remove(pos);
-                }
-                if entry.get().is_empty() {
-                    entry.remove();
+            if let Some(places_by_engine) = &mut self.places_by_engine {
+                if let Entry::Occupied(mut entry) = places_by_engine.entry(engine) {
+                    entry.get_mut().remove(place);
+                    if entry.get().is_empty() {
+                        entry.remove();
+                    }
                 }
             }
         }
+    }
+
+    fn ensure_places_by_engine(&mut self) -> &FxHashMap<u32, PlaceSet> {
+        self.places_by_engine.get_or_insert_with(|| {
+            let mut map: FxHashMap<u32, PlaceSet> = FxHashMap::default();
+            for &(_, _, place, engine) in &self.expiring {
+                map.entry(engine).or_default().insert(place);
+            }
+            map
+        })
     }
 }
 
@@ -710,13 +890,13 @@ impl Joins {
             || self.vetoes + comes + made.len() > most + goes
     }
 
-    fn ensure_stalled_index(
+    fn ensure_stalled_index_mut(
         &mut self,
         key: JoinRef,
+        fixed: &[Candidate],
         place_engines: &[u32],
-        places: Option<&[u32]>,
         now: Instant,
-    ) -> Option<&StalledIndex> {
+    ) -> Option<&mut StalledIndex> {
         let join = self.joins.get(&key.named)?;
         if join.run != key.run || join.of.as_ptr().addr() != key.of {
             return None;
@@ -730,9 +910,9 @@ impl Joins {
             {
                 self.index_builds += 1;
             }
-            let built = StalledIndex::build(&join.kept, place_engines, places, now);
+            let built = StalledIndex::build(&join.kept, fixed, place_engines, now);
             indexes.insert(key.named, (key.run, key.of, built));
-            Some(&indexes.get(&key.named)?.2)
+            Some(&mut indexes.get_mut(&key.named)?.2)
         } else {
             let entry = &mut indexes.get_mut(&key.named)?.2;
             entry.expire(now);
@@ -741,41 +921,40 @@ impl Joins {
         }
     }
 
-    /// Per-engine sorted active stalled slots in projection coordinates (or pool positions when
-    /// `places` is `None`), built lazily once per cached join.
+    /// Per-engine order-statistic active stalled pool positions, populated lazily only for named
+    /// DP retries so digest-only round-robin retries never allocate or update position trees.
     #[cold]
     #[inline(never)]
-    pub(crate) fn stalled_engine_slots(
+    pub(crate) fn stalled_engine_places(
         &mut self,
         key: JoinRef,
+        fixed: &[Candidate],
         place_engines: &[u32],
-        places: Option<&[u32]>,
         now: Instant,
-    ) -> Option<&FxHashMap<u32, Vec<u32>>> {
-        self.ensure_stalled_index(key, place_engines, places, now)
-            .map(|index| &index.slots_by_engine)
+    ) -> Option<&FxHashMap<u32, PlaceSet>> {
+        self.ensure_stalled_index_mut(key, fixed, place_engines, now)
+            .map(StalledIndex::ensure_places_by_engine)
     }
 
     /// Digest of standing `stalled` rows admitted by `excluded_places`/`excluded_engines` in
-    /// slot coordinates (`places` when narrowed, else pool positions), reading packed
-    /// `place_engines` from the generation-scoped cached index once per join.
+    /// worker-name coordinates, reading the cached digest index without building position trees.
     #[cold]
     #[inline(never)]
     #[expect(
         clippy::too_many_arguments,
-        reason = "takes join reference, engine map, optional projection slice, stalled/exclusion slices, and instant"
+        reason = "takes join reference, fixed candidates, engine map, stalled/exclusion slices, and instant"
     )]
     pub(crate) fn stalled_digest_excluding(
         &mut self,
         key: JoinRef,
+        fixed: &[Candidate],
         place_engines: &[u32],
-        places: Option<&[u32]>,
         stalled: &[u32],
         excluded_places: &[u32],
         excluded_engines: &[u32],
         now: Instant,
     ) -> Option<MaskDigest> {
-        let index = self.ensure_stalled_index(key, place_engines, places, now)?;
+        let index = self.ensure_stalled_index_mut(key, fixed, place_engines, now)?;
         let mut digest = index.total;
         for &engine in excluded_engines {
             if let Some(&part) = index.by_engine.get(&engine) {
@@ -788,18 +967,21 @@ impl Joins {
                 if !contains_sorted_u32(excluded_engines, engine)
                     && stalled.binary_search(&place).is_ok()
                 {
-                    let slot = match places {
-                        Some(slice) => match slice.binary_search(&place) {
-                            Ok(slot) => slot as u32,
-                            Err(_) => continue,
-                        },
-                        None => place,
-                    };
-                    digest.sub(slot);
+                    if let Some(row) = fixed.get(place as usize) {
+                        digest.sub_name(RoundRobin::name_of(row));
+                    }
                 }
             }
         }
         Some(digest)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_places_index(&self, key: JoinRef) -> bool {
+        self.stalled_indexes
+            .as_deref()
+            .and_then(|map| map.get(&key.named))
+            .is_some_and(|(_, _, idx)| idx.places_by_engine.is_some())
     }
 
     fn evict(&mut self) {

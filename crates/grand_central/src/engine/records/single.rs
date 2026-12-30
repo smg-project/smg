@@ -6,7 +6,7 @@ use super::{keep_left, vetoes, with_buffers, Buffers, Live, PoolRecords, Singly}
 use crate::engine::{
     decision::{Decision, Target},
     framework::{AloneProfile, Drawn, Engine, RetryDraw, Scratch, DRAW_FROM},
-    view::{Candidate, Constraints, HardExclusions, PoolFacts, RequestFacts},
+    view::{Candidate, Constraints, HardExclusions, KeyedDigest, PoolFacts, RequestFacts},
 };
 
 /// Ask it only of a list of two rows or more with no engine's ranks, every worker of which
@@ -300,19 +300,39 @@ impl PoolRecords {
         cx: &Constraints<'_>,
         buffers: &mut Buffers,
     ) -> Decision {
-        let (rows, mut pool_facts, scratch) = match cx.places {
+        let (rows, pool_facts, scratch) = match cx.places {
             Some(places) if !engine.reads_for(facts.model, facts.phase).1 => {
                 buffers.write_held(self, workers, live, places)
             }
             _ => buffers.write_whole(self, workers, live),
         };
-        if pool_facts.places_key.is_none() {
-            pool_facts.places_key = cx.places.and_then(|p| {
-                cx.hard_excluded
-                    .and_then(|hard| hard.key_for(p))
-                    .or_else(|| self.hard_places_key(p))
-            });
-        }
+        let refreshed_hard;
+        let refreshed_cx;
+        let cx = if let Some(hard) = cx.hard_excluded.filter(|h| {
+            h.list_digest
+                .and_then(|kd| kd.for_projection(cx.places))
+                .is_none()
+        }) {
+            let digest = match cx.places {
+                Some(p) => self.hard_places_digest(p),
+                None => Some(self.whole_digest()),
+            };
+            if let Some(d) = digest {
+                refreshed_hard = HardExclusions {
+                    list_digest: Some(KeyedDigest::of(cx.places, d)),
+                    ..*hard
+                };
+                refreshed_cx = Constraints {
+                    hard_excluded: Some(&refreshed_hard),
+                    ..*cx
+                };
+                &refreshed_cx
+            } else {
+                cx
+            }
+        } else {
+            cx
+        };
         self.pass::<ASKED, true>(engine, facts, &pool_facts, rows, cx, scratch)
     }
 
@@ -495,11 +515,20 @@ fn decide_as<const ASKED: bool, const RETRY: bool, const AGAIN: bool>(
     // own copy of it, one more write a decision.
     let decide = move |buffers: &mut Buffers| {
         let (rows, scratch) = buffers.ready::<true>(live);
-        let unsaid = if cx.has_hard_exclusions() {
-            pool.facts_hard(live, false, cx)
+        let mut enriched_hard = HardExclusions::default();
+        let enriched_cx;
+        let cx = if cx.has_hard_exclusions() {
+            match pool.enrich_hard(cx, &mut enriched_hard) {
+                Some(next) => {
+                    enriched_cx = next;
+                    &enriched_cx
+                }
+                None => cx,
+            }
         } else {
-            pool.facts(live, false)
+            cx
         };
+        let unsaid = pool.facts(live, false);
         // Under the draw floor, a draw is asked only where no filter refuses a row (else its pick
         // may differ from the pass's), of no session key and no list with ranks.
         let drawn = if RETRY {
@@ -598,11 +627,20 @@ fn by_canary_as<const VETOED: bool>(
     with_buffers(move |buffers: &mut Buffers| {
         let (rows, scratch) = buffers.ready::<false>(live);
         if !VETOED && pool.len() >= DRAW_FROM {
-            let unsaid = if cx.has_hard_exclusions() {
-                pool.facts_hard(live, false, cx)
+            let mut enriched_hard = HardExclusions::default();
+            let enriched_cx;
+            let cx = if cx.has_hard_exclusions() {
+                match pool.enrich_hard(cx, &mut enriched_hard) {
+                    Some(next) => {
+                        enriched_cx = next;
+                        &enriched_cx
+                    }
+                    None => cx,
+                }
             } else {
-                pool.facts(live, false)
+                cx
             };
+            let unsaid = pool.facts(live, false);
             if let Some((drawn, unnamed)) =
                 engine.drawn_for_canary_with(facts, &unsaid, pool.len(), cx.has_hard_exclusions())
             {
@@ -700,19 +738,39 @@ fn by_canary_hard<const VETOED: bool>(
     cx: &Constraints<'_>,
     buffers: &mut Buffers,
 ) -> Decision {
-    let (rows, mut pool_facts, scratch) = match cx.places {
+    let (rows, pool_facts, scratch) = match cx.places {
         Some(places) if !engine.reads_for(facts.model, facts.phase).1 => {
             buffers.write_held(pool, workers, live, places)
         }
         _ => buffers.write_whole(pool, workers, live),
     };
-    if pool_facts.places_key.is_none() {
-        pool_facts.places_key = cx.places.and_then(|p| {
-            cx.hard_excluded
-                .and_then(|hard| hard.key_for(p))
-                .or_else(|| pool.hard_places_key(p))
-        });
-    }
+    let refreshed_hard;
+    let refreshed_cx;
+    let cx = if let Some(hard) = cx.hard_excluded.filter(|h| {
+        h.list_digest
+            .and_then(|kd| kd.for_projection(cx.places))
+            .is_none()
+    }) {
+        let digest = match cx.places {
+            Some(p) => pool.hard_places_digest(p),
+            None => Some(pool.whole_digest()),
+        };
+        if let Some(d) = digest {
+            refreshed_hard = HardExclusions {
+                list_digest: Some(KeyedDigest::of(cx.places, d)),
+                ..*hard
+            };
+            refreshed_cx = Constraints {
+                hard_excluded: Some(&refreshed_hard),
+                ..*cx
+            };
+            &refreshed_cx
+        } else {
+            cx
+        }
+    } else {
+        cx
+    };
     if engine.turns_a_set() {
         pool.say_whole(rows, scratch);
     }

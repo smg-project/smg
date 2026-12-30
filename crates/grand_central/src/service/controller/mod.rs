@@ -10,7 +10,7 @@ mod frame_block_sizes;
 mod frame_decision;
 mod frame_loads;
 mod frame_request;
-mod gateway_places;
+pub(crate) mod gateway_places;
 mod gateways;
 mod hello_pages;
 mod lease_words;

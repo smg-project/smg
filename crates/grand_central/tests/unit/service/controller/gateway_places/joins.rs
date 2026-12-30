@@ -108,7 +108,7 @@ fn stalled_digest_caches_multi_rank_index_skips_exact_only_and_expires() {
         world.gateway_vetoes(ASKER),
         list.listed(),
         base,
-        Some(StalledTrack::TotalOnly),
+        Some(StalledTrack::TotalOnly { fixed: &fixed }),
     ) else {
         panic!("expected inline total");
     };
@@ -128,9 +128,10 @@ fn stalled_digest_caches_multi_rank_index_skips_exact_only_and_expires() {
                 list.listed(),
                 now,
                 Some(StalledTrack::ByEngine {
+                    fixed: &fixed,
                     place_engines: &place_engines,
                     by_engine: &mut unused_map,
-                    slots_by_engine: None,
+                    places_by_engine: None,
                 }),
             ) else {
                 panic!("expected cached join ref");
@@ -142,14 +143,18 @@ fn stalled_digest_caches_multi_rank_index_skips_exact_only_and_expires() {
             let got = table
                 .stalled_digest_excluding(
                     key,
+                    &fixed,
                     &place_engines,
-                    held.places,
                     held.stalled,
                     excl_places,
                     excl_engines,
                     now,
                 )
                 .expect("digest");
+            assert!(
+                !table.has_places_index(key),
+                "digest-only retries must not build per-engine position trees"
+            );
             let want = MaskDigest::from_admitted(
                 &fixed,
                 held.stalled,
@@ -181,15 +186,101 @@ fn stalled_digest_caches_multi_rank_index_skips_exact_only_and_expires() {
         plain(ASKER),
         standing,
         Some(StalledTrack::ByEngine {
+            fixed: &fixed,
             place_engines: &place_engines,
             by_engine: &mut uncached_by_engine,
-            slots_by_engine: None,
+            places_by_engine: None,
         }),
     ) else {
         panic!("expected inline uncached digest");
     };
     assert_eq!(uncached, expected);
     assert!(uncached_by_engine.contains_key(&0));
+
+    // Ascending expiry of one DP engine's stalled slots keeps digest-only paths free of position
+    // trees and updates `PlaceSet` incrementally in O(log K) without index rebuilds.
+    {
+        const DP_RANKS: usize = 256;
+        let (dp_store, dp_ids) = fleet(DP_RANKS);
+        let dp_list = List::of(&dp_ids);
+        let dp_fixed: Vec<Candidate> = dp_list
+            .ids
+            .iter()
+            .enumerate()
+            .map(|(i, &(id, pos))| Candidate {
+                id,
+                position: pos,
+                engine: 0,
+                dp_rank: i as u16,
+                ..Candidate::default()
+            })
+            .collect();
+        let dp_place_engines = vec![0u32; DP_RANKS];
+        let dp_base = Instant::now();
+        for (i, &id) in dp_ids.iter().enumerate() {
+            let until = dp_base + Duration::from_millis((i as u64 + 1) * 10);
+            assert_eq!(
+                dp_store.gateway_veto_noted(ASKER, id, Some(until), Some(until), false, dp_base),
+                VetoWrite::Written
+            );
+        }
+        let dp_world = dp_store.snapshot();
+        let mut dp_table = Joins::default();
+        let mut dp_buf = GatewayPlaces::default();
+        let mut scratch = FxHashMap::default();
+        let (Taken::Held(dp_held), Some(StalledDigest::Cached(dp_key))) = dp_buf
+            .taken_under_digest(
+                &mut dp_table,
+                &dp_list.reach,
+                plain(ASKER),
+                dp_world.gateway_vetoes(ASKER),
+                dp_list.listed(),
+                dp_base,
+                Some(StalledTrack::ByEngine {
+                    fixed: &dp_fixed,
+                    place_engines: &dp_place_engines,
+                    by_engine: &mut scratch,
+                    places_by_engine: None,
+                }),
+            )
+        else {
+            panic!("expected cached dp join ref");
+        };
+        for step in 0..64u64 {
+            let t = dp_base + Duration::from_millis((step + 1) * 10);
+            let d = dp_table
+                .stalled_digest_excluding(
+                    dp_key,
+                    &dp_fixed,
+                    &dp_place_engines,
+                    dp_held.stalled,
+                    &[],
+                    &[],
+                    t,
+                )
+                .expect("digest");
+            assert_eq!(d.count as usize, DP_RANKS - (step as usize + 1));
+            assert!(!dp_table.has_places_index(dp_key));
+        }
+        let t_init = dp_base + Duration::from_millis(640);
+        let init_map = dp_table
+            .stalled_engine_places(dp_key, &dp_fixed, &dp_place_engines, t_init)
+            .expect("places index");
+        assert_eq!(init_map.get(&0).expect("eng 0").len(), DP_RANKS - 64);
+        assert!(dp_table.has_places_index(dp_key));
+        for step in 64..(DP_RANKS as u64 - 1) {
+            let t = dp_base + Duration::from_millis((step + 1) * 10);
+            let map = dp_table
+                .stalled_engine_places(dp_key, &dp_fixed, &dp_place_engines, t)
+                .expect("places index");
+            let set = map.get(&0).expect("eng 0 still has active rank 255");
+            let remaining = DP_RANKS - (step as usize + 1);
+            assert_eq!(set.len(), remaining);
+            assert_eq!(set.count_le(step as u32), 0);
+            assert_eq!(set.count_le((DP_RANKS - 1) as u32), remaining);
+        }
+        assert_eq!(dp_table.index_builds, 1);
+    }
 
     let validate = |name: &str| {
         let mut doc = PolicySpec::preset(name).expect("preset");
@@ -366,7 +457,6 @@ fn stalled_digest_caches_multi_rank_index_skips_exact_only_and_expires() {
         world.gateway_vetoes(ASKER),
         list.listed(),
         base,
-        false,
         || panic!("make_track must not run when reach projection empties candidates"),
     );
     assert!(matches!(proj, Taken::Emptied(_)));

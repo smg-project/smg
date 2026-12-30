@@ -1915,9 +1915,9 @@ fn controller_narrowed_gateway_projection_reuses_cached_places_key_across_retrie
         assert_eq!(DRAWN_FALLBACK_SCANS.with(Cell::get), 0, "mixed size={size}");
     }
 
-    // Cold Any + Gateway(GATEWAY) merge on a non-RR binding must not read reach rotation names,
-    // while a later RR binding upgrades the cached merge cleanly.
-    use crate::{engine::records::EXCLUDED_RANK_READS, worker_host::reach::REACH_NAME_READS};
+    // Cold Any + Gateway(GATEWAY) merge on a non-RR binding and an ordinary request followed by a
+    // hard retry against the same cached merge do zero name/DP table rebuilds on the decision path.
+    use crate::engine::{records::EXCLUDED_RANK_READS, view::PROJECTED_ENGINES_BUILDS};
     for size in [18usize, 66, 258] {
         let store = Arc::new(MemoryStore::new());
         let objects = holder(&store);
@@ -1981,7 +1981,7 @@ fn controller_narrowed_gateway_projection_reuses_cached_places_key_across_retrie
         let request = Checked::new(frame).expect("valid frame");
         let taken = taken_at(&request, GATEWAY, (now, now), None);
         SET_KEY_READS.with(|r| r.set(0));
-        REACH_NAME_READS.with(|r| r.set(0));
+        PROJECTED_ENGINES_BUILDS.with(|n| n.set(0));
         let picked = store.deciding(|world| {
             let (decision, _) = decide(&store, world, &objects, &taken, &mut frames, &loads, &own)
                 .expect("decides");
@@ -2001,13 +2001,15 @@ fn controller_narrowed_gateway_projection_reuses_cached_places_key_across_retrie
             "cold Any+Gateway(gw) non-RR retry must not hash set_key (size={size})"
         );
         assert_eq!(
-            REACH_NAME_READS.with(Cell::get),
+            PROJECTED_ENGINES_BUILDS.with(Cell::get),
             0,
-            "cold Any+Gateway(gw) non-RR retry must not read reach names (size={size})"
+            "cold Any+Gateway(gw) non-RR retry must not build ProjectedEngines (size={size})"
         );
     }
 
-    // Controller projected multi-rank DP retries use precomputed ProjectedEngines with zero rank walk.
+    // Controller projected multi-rank DP retries (including ordinary request followed by a hard
+    // retry against the same cached Any + Gateway(gw) merge) use composed EngineIndex with zero
+    // decision-path builds or rank walks.
     for dp_size in [6usize, 32, 128] {
         let dp_encoded = NativeRealtimeCapabilities {
             protocol_version: REALTIME_PROTOCOL_VERSION,
@@ -2045,6 +2047,8 @@ fn controller_narrowed_gateway_projection_reuses_cached_places_key_across_retrie
                 let key = format!("{engine}#{rank}");
                 let reach = if rank.is_multiple_of(2) {
                     Reachability::Any
+                } else if rank == 1 {
+                    Reachability::Gateway(GATEWAY)
                 } else {
                     Reachability::Gateway(other_gateway)
                 };
@@ -2066,7 +2070,7 @@ fn controller_narrowed_gateway_projection_reuses_cached_places_key_across_retrie
                 let id = written_ready(&store, &objects, facts);
                 if group == 0 {
                     group0.push(id);
-                } else if rank.is_multiple_of(2) {
+                } else if rank.is_multiple_of(2) || rank == 1 {
                     reachable_other.push(id);
                 }
             }
@@ -2076,6 +2080,68 @@ fn controller_narrowed_gateway_projection_reuses_cached_places_key_across_retrie
         let _hand = open(&store, GATEWAY);
         let (mut frames, own) = (FrameBuffers::default(), Part::default());
         let loads = Arc::new(LoadSnapshot::default());
+        // First issue an ordinary request to cache the merged Any + Gateway(GATEWAY) positions.
+        let ordinary_req = Checked::new(frame_for(BOOKED, 1, 1)).expect("valid ordinary frame");
+        let ordinary_taken = taken_at(&ordinary_req, GATEWAY, (now, now), None);
+        PROJECTED_ENGINES_BUILDS.with(|n| n.set(0));
+        store.deciding(|world| {
+            let (decision, _) = decide(
+                &store,
+                world,
+                &objects,
+                &ordinary_taken,
+                &mut frames,
+                &loads,
+                &own,
+            )
+            .expect("ordinary decides");
+            assert!(decision.pick().is_some());
+        });
+        assert_eq!(PROJECTED_ENGINES_BUILDS.with(Cell::get), 0);
+
+        // Exact-rank-only retry against the cached Any + Gateway(GATEWAY) merge also does zero
+        // decision-path builds or rank/key scans.
+        let mut exact_frame = frame_for(BOOKED, 1, 1);
+        let exact_facts = exact_frame.facts.as_mut().expect("facts");
+        exact_facts.attempt = 1;
+        exact_facts.tried = vec![group0[0].0];
+        exact_frame.demands = Some(proto::Demands {
+            native_realtime: true,
+            ..proto::Demands::default()
+        });
+        let exact_req = Checked::new(exact_frame).expect("valid exact frame");
+        let exact_taken = taken_at(&exact_req, GATEWAY, (now, now), None);
+        PROJECTED_ENGINES_BUILDS.with(|n| n.set(0));
+        EXCLUDED_RANK_READS.with(|r| r.set(0));
+        SET_KEY_READS.with(|r| r.set(0));
+        HARD_CANDIDATE_READS.with(|r| r.set(0));
+        DRAWN_FALLBACK_SCANS.with(|s| s.set(0));
+        let exact_pick = store.deciding(|world| {
+            let (decision, _) = decide(
+                &store,
+                world,
+                &objects,
+                &exact_taken,
+                &mut frames,
+                &loads,
+                &own,
+            )
+            .expect("exact decides");
+            decision
+                .pick()
+                .expect("pick")
+                .targets
+                .first()
+                .expect("target")
+                .id
+        });
+        assert_ne!(exact_pick, group0[0]);
+        assert_eq!(PROJECTED_ENGINES_BUILDS.with(Cell::get), 0);
+        assert_eq!(EXCLUDED_RANK_READS.with(Cell::get), 0);
+        assert_eq!(SET_KEY_READS.with(Cell::get), 0);
+        assert!(HARD_CANDIDATE_READS.with(Cell::get) <= 10);
+        assert_eq!(DRAWN_FALLBACK_SCANS.with(Cell::get), 0);
+
         let mut frame = frame_for(BOOKED, 1, 1);
         let facts = frame.facts.as_mut().expect("facts");
         facts.attempt = 1;
@@ -2086,6 +2152,7 @@ fn controller_narrowed_gateway_projection_reuses_cached_places_key_across_retrie
         });
         let request = Checked::new(frame).expect("valid frame");
         let taken = taken_at(&request, GATEWAY, (now, now), None);
+        PROJECTED_ENGINES_BUILDS.with(|n| n.set(0));
         EXCLUDED_RANK_READS.with(|r| r.set(0));
         SET_KEY_READS.with(|r| r.set(0));
         HARD_CANDIDATE_READS.with(|r| r.set(0));
@@ -2102,6 +2169,11 @@ fn controller_narrowed_gateway_projection_reuses_cached_places_key_across_retrie
                 .id
         });
         assert!(reachable_other.contains(&picked));
+        assert_eq!(
+            PROJECTED_ENGINES_BUILDS.with(Cell::get),
+            0,
+            "hard retry against cached mixed merge must not build ProjectedEngines (dp_size={dp_size})"
+        );
         assert_eq!(
             EXCLUDED_RANK_READS.with(Cell::get),
             0,

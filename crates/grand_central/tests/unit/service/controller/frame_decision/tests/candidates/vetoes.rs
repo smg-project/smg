@@ -239,7 +239,6 @@ fn a_removal_that_lands_among_a_decisions_reads_states_the_place_once() {
         (reach, records),
         asking,
         vetoes,
-        false,
         || None,
     );
     let Taken::Held(held) = taken else {
@@ -280,7 +279,6 @@ fn vetoes_of_an_older_world_than_the_holds_fail_its_assert() {
         (reach, records),
         asking,
         vetoes,
-        false,
         || None,
     );
     let Taken::Held(held) = taken else {

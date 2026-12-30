@@ -24,8 +24,8 @@ use crate::{
         records::{self, DecisionClock, HeldPlaces, PoolRecords},
         sticky_sessions::SessionVerdict,
         view::{
-            AffinityHolder, Constraints, HardExclusions, MaskDigest, Phase, RequestFacts, Role,
-            Session, WorkerId,
+            AffinityHolder, Constraints, EngineIndex, HardExclusions, MaskDigest, Phase,
+            RequestFacts, Role, Session, WorkerId,
         },
     },
     stages::Lifecycle,
@@ -723,6 +723,7 @@ pub(super) fn decide_lent(
         && (!request.facts.tried.is_empty() || !tried_engines.is_empty());
     let mut meeting = None;
     let mut held_cut = None;
+    let mut cut_meta = (None, None);
     let narrowed;
     let cx = if cx.demands.is_none() {
         &cx
@@ -734,6 +735,7 @@ pub(super) fn decide_lent(
             needs_hard,
             &mut meeting,
             &mut held_cut,
+            &mut cut_meta,
         ) {
             Ok(held) => {
                 narrowed = held;
@@ -744,7 +746,7 @@ pub(super) fn decide_lent(
     };
     let decision = if needs_hard {
         decide_lent_hard(
-            own, request, *cx, members, records, maker, late, loads, now, whole, lent,
+            own, request, *cx, members, records, cut_meta, maker, late, loads, now, whole, lent,
         )
     } else {
         decide_lent_body(
@@ -763,12 +765,13 @@ pub(super) fn decide_lent(
     clippy::too_many_arguments,
     reason = "resolves compact native realtime exclusions out of line against the final projected constraints"
 )]
-fn decide_lent_hard(
+fn decide_lent_hard<'a>(
     own: Loaded<'_, '_>,
     request: &mut Request<'_>,
-    cx: Constraints<'_>,
+    cx: Constraints<'a>,
     members: &PoolMembers,
-    records: &PoolRecords,
+    records: &'a PoolRecords,
+    cut_meta: (Option<MaskDigest>, Option<EngineIndex<'a>>),
     maker: &(impl RequestMaker + ?Sized),
     late: Option<&Made<'_, '_>>,
     loads: Option<&Arc<LoadSnapshot>>,
@@ -802,16 +805,26 @@ fn decide_lent_hard(
     } else {
         HardRetryNeeds::default()
     };
-    let owned_proj = (!engines.is_empty())
-        .then(|| cx.places.and_then(|p| records.hard_places_engines(p)))
+    let proj_engines = (!engines.is_empty())
+        .then(|| {
+            cx.places
+                .and_then(|p| cut_meta.1.or_else(|| records.hard_places_engines(p)))
+        })
         .flatten();
+    let list_digest = retry_needs.turn_key.then_some(()).and_then(|()| {
+        let digest = match cx.places {
+            Some(p) => cut_meta.0.or_else(|| records.hard_places_digest(p))?,
+            None => records.whole_digest(),
+        };
+        Some(KeyedDigest::of(cx.places, digest))
+    });
     let excluded_digest = retry_needs
         .turn_key
-        .then(|| records.excluded_digest(cx.places, owned_proj.as_deref(), &places, &engines));
+        .then(|| records.excluded_digest(cx.places, proj_engines, &places, &engines));
     let engine_slots = (!engines.is_empty())
-        .then(|| records.engine_slots(cx.places, owned_proj.as_deref()))
+        .then(|| records.engine_slots(cx.places, proj_engines))
         .flatten();
-    // Bind precomputed `StalledMask` strictly to its matching projection (`None` or cached cut).
+    // Bind precomputed `StalledMask` strictly to its matching projection (`None` or retained cut).
     let stalled_digest = if !retry_needs.stalled_digest {
         None
     } else if cx.stalled.is_empty() {
@@ -824,6 +837,7 @@ fn decide_lent_hard(
                 KeyedDigest::of(
                     cx.places,
                     mask.digest_excluding_for(
+                        records.fixed(),
                         records.place_engines(),
                         cx.places,
                         &places,
@@ -835,7 +849,7 @@ fn decide_lent_hard(
     let hard = has_hard.then_some(HardExclusions {
         places: &places,
         engines: &engines,
-        places_key: None,
+        list_digest,
         engine_slots,
         excluded_digest,
         stalled_digest,
@@ -1350,13 +1364,14 @@ fn held<'a>(
     cache_cut: bool,
     meeting: &'a mut Option<Vec<u32>>,
     held_cut: &'a mut Option<HeldPlaces<'a>>,
+    cut_meta: &mut (Option<MaskDigest>, Option<EngineIndex<'a>>),
 ) -> Result<Constraints<'a>, UnmetDemand> {
     let demands = cx.demands.held_by(phase.role());
     let cx = Constraints { demands, ..cx };
     if demands.is_none() {
         return Ok(cx);
     }
-    held_taking(records, cx, cache_cut, meeting, held_cut)
+    held_taking(records, cx, cache_cut, meeting, held_cut, cut_meta)
 }
 
 #[inline(never)]
@@ -1366,6 +1381,7 @@ fn held_taking<'a>(
     cache_cut: bool,
     meeting: &'a mut Option<Vec<u32>>,
     held_cut: &'a mut Option<HeldPlaces<'a>>,
+    cut_meta: &mut (Option<MaskDigest>, Option<EngineIndex<'a>>),
 ) -> Result<Constraints<'a>, UnmetDemand> {
     if records.all_meet(cx.demands) {
         return Ok(cx);
@@ -1373,10 +1389,13 @@ fn held_taking<'a>(
     if (cx.has_hard_exclusions() || cache_cut) && cx.places.is_none() {
         return match records.held_to_cached(cx.demands) {
             (None, _) => Ok(cx),
-            (Some(_), Some(places)) => Ok(Constraints {
-                places: Some(held_cut.insert(places)),
-                ..cx
-            }),
+            (Some(_), Some((places, digest, engines))) => {
+                *cut_meta = (digest, engines);
+                Ok(Constraints {
+                    places: Some(held_cut.insert(places)),
+                    ..cx
+                })
+            }
             (Some(unmet), None) => Err(unmet),
         };
     }

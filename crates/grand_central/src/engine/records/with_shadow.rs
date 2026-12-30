@@ -12,7 +12,7 @@ use crate::{
         decision::{Decision, ShadowKind},
         explain::shadow::{budget_left, Shadow, Shadowed, SHADOW_FLOOR},
         framework::{release, Engine, ShadowDrawn, ShadowRows, DRAW_FROM},
-        view::{Candidate, Constraints, HardExclusions, PoolFacts, RequestFacts},
+        view::{Candidate, Constraints, HardExclusions, KeyedDigest, PoolFacts, RequestFacts},
     },
     policies::consistent_hashing::LentRing,
 };
@@ -108,14 +108,34 @@ fn decide_as<const APART: bool, const FOUND: bool>(
                 );
             }
         }
-        let (rows, mut pool_facts, scratch) = buffers.write_whole(pool, workers, live);
-        if cx.has_hard_exclusions() {
-            pool_facts.places_key = cx.places.and_then(|p| {
-                cx.hard_excluded
-                    .and_then(|hard| hard.key_for(p))
-                    .or_else(|| pool.hard_places_key(p))
-            });
-        }
+        let (rows, pool_facts, scratch) = buffers.write_whole(pool, workers, live);
+        let refreshed_hard;
+        let refreshed_cx;
+        let cx = if let Some(hard) = cx.hard_excluded.filter(|h| {
+            h.list_digest
+                .and_then(|kd| kd.for_projection(cx.places))
+                .is_none()
+        }) {
+            let digest = match cx.places {
+                Some(p) => pool.hard_places_digest(p),
+                None => Some(pool.whole_digest()),
+            };
+            if let Some(d) = digest {
+                refreshed_hard = HardExclusions {
+                    list_digest: Some(KeyedDigest::of(cx.places, d)),
+                    ..*hard
+                };
+                refreshed_cx = Constraints {
+                    hard_excluded: Some(&refreshed_hard),
+                    ..*cx
+                };
+                &refreshed_cx
+            } else {
+                cx
+            }
+        } else {
+            cx
+        };
         if engine.turns_a_set() {
             pool.say_whole(rows, scratch);
         }

@@ -6,18 +6,9 @@
 use std::thread::LocalKey;
 use std::{cell::Cell, convert::Infallible, iter, slice, sync::Arc};
 
-#[cfg(feature = "controller")]
-use rustc_hash::FxHashMap;
 use smg_worker::identity::basic::Worker;
 
 use super::{super::request::shown, admitted, hold_to_rule, Call, Made, PlaceRequest, Unplaced};
-#[cfg(feature = "controller")]
-use crate::engine::{
-    decision::{Decision, Shed},
-    in_process::pair::shed_over,
-    records::PoolRecords,
-    view::ProjectedEngines,
-};
 use crate::{
     document::spec::AppliedSpec,
     engine::{
@@ -29,6 +20,16 @@ use crate::{
         Demands, EncodeLists, PairLists, WorkerLists,
     },
     tracking::Placement,
+};
+#[cfg(feature = "controller")]
+use crate::{
+    engine::{
+        decision::{Decision, Shed},
+        in_process::pair::shed_over,
+        records::PoolRecords,
+        view::EngineIndex,
+    },
+    service::controller::gateway_places::StalledEngineLookup,
 };
 
 const fn missed(side: Option<PairSide>) -> Unplaced {
@@ -237,15 +238,15 @@ pub(crate) fn reached_standing(
 #[cfg(feature = "controller")]
 #[expect(
     clippy::too_many_arguments,
-    reason = "resolves named ordinal over optional projection, engine index, and cached stalled-by-engine map"
+    reason = "resolves named ordinal over optional projection, composable engine index, and cached stalled-by-engine lookup"
 )]
 pub(crate) fn reached_standing_with_hint(
     records: &PoolRecords,
     counted: Option<&[u32]>,
-    proj_engines: Option<&ProjectedEngines>,
+    proj_engines: Option<EngineIndex<'_>>,
     number: Option<u32>,
     stalled: &[u32],
-    stalled_engines: Option<&FxHashMap<u32, Vec<u32>>>,
+    stalled_engines: Option<StalledEngineLookup<'_>>,
     hard: Option<&HardExclusions<'_>>,
     stalled_in_counted: bool,
 ) -> Reached {
@@ -393,9 +394,7 @@ pub(crate) fn reached_standing_with_hint(
                 prev_e = Some(engine);
                 count += records.count_engine_places_le(engine, mid);
                 if let Some(by_eng) = stalled_engines {
-                    if let Some(slots) = by_eng.get(&engine) {
-                        count -= slots.partition_point(|&s| s <= mid);
-                    }
+                    count -= by_eng.count_le(engine, mid);
                 }
             }
             if !use_cached_stalled {
@@ -426,16 +425,11 @@ pub(crate) fn reached_standing_with_hint(
         return Reached::Place(lo as u32);
     };
 
-    // Projected indexed resolution: use `ProjectedEngines` + `stalled_engines` (or single-rank
-    // binary search) to resolve in O((|engines| log D + |places| + log |stalled|) log P) with
-    // zero rank walks and zero candidate/place_engines scans.
-    let owned_proj = if records.has_ranks() && proj_engines.is_none() {
-        records.hard_places_engines(places)
-    } else {
-        None
-    };
+    // Projected indexed resolution: use composable `EngineIndex` + `stalled_engines` (or
+    // single-rank binary search) to resolve in O((|engines| k log D + |places| + log |stalled|) log P)
+    // with zero rank walks and zero candidate/place_engines scans.
     let indexed = if records.has_ranks() {
-        proj_engines.or(owned_proj.as_deref())
+        proj_engines.or_else(|| records.hard_places_engines(places))
     } else {
         None
     };
@@ -481,10 +475,11 @@ pub(crate) fn reached_standing_with_hint(
             }
         }
         let excluded_le_slot = |mid_slot: usize| -> usize {
+            let max_place = places[mid_slot];
             let mut count = if stalled_valid.is_empty() {
                 0
             } else {
-                stalled_valid.partition_point(|&s| s <= places[mid_slot])
+                stalled_valid.partition_point(|&s| s <= max_place)
             };
             if let Some(proj) = indexed {
                 let mut prev_e = None;
@@ -493,12 +488,10 @@ pub(crate) fn reached_standing_with_hint(
                         continue;
                     }
                     prev_e = Some(engine);
-                    count += proj.count_le(engine, mid_slot as u32);
+                    count += proj.count_places_le(engine, max_place);
                     if !stalled_valid.is_empty() {
                         if let Some(by_eng) = stalled_engines {
-                            if let Some(slots) = by_eng.get(&engine) {
-                                count -= slots.partition_point(|&s| (s as usize) <= mid_slot);
-                            }
+                            count -= by_eng.count_le(engine, max_place);
                         }
                     }
                 }

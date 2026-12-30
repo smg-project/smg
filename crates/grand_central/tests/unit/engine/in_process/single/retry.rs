@@ -1076,4 +1076,122 @@ fn decide_under_stalled_mask_stays_o1_as_vetoed_fleet_grows() {
             );
         }
     }
+
+    // Empty demand cut in `stalled_mask_for_demands` preserves vetoes for standalone prefill
+    // (which clears the output window bound so all workers become eligible).
+    {
+        use crate::engine::{demands::DemandFacts, view::Phase};
+
+        let engine = preset("round_robin");
+        let list = pool(4);
+        let mut facts = vec![FixedFacts::default(); 4];
+        for fact in &mut facts {
+            fact.demands = DemandFacts {
+                window: 8,
+                ..DemandFacts::default()
+            };
+            fact.demands.support.native_realtime = true;
+        }
+        let members = PublishedList::stating(Arc::clone(&list), facts.into_boxed_slice());
+        let demands = Demands {
+            native_realtime: true,
+            input_window: 4,
+            output_window: 64,
+            ..Demands::default()
+        };
+        let mask = engine
+            .stalled_mask_for_demands(members.lent(), demands, &[0, 1])
+            .expect("mask preserved on empty demand cut");
+        assert_eq!(mask.stalled(), &[0, 1]);
+        let tried = [worker_id(list[2].as_ref())];
+        for _ in 0..4 {
+            let mut req = request();
+            req.facts.phase = Phase::Prefill;
+            req.facts.attempt = 1;
+            req.facts.tried = &tried;
+            req.constraints.stalled = mask.stalled();
+            req.constraints.demands = demands;
+            let asks = MaskedAsks {
+                request: req,
+                members: &members,
+                mask: &mask,
+            };
+            let picked = engine
+                .decide_under(GatewayId::LOCAL, &asks, Instant::now())
+                .expect("decides")
+                .whole()
+                .expect("whole")
+                .0
+                .decision
+                .pick()
+                .expect("pick")
+                .targets
+                .first()
+                .expect("target")
+                .position;
+            assert_eq!(picked, 3, "standalone prefill must honor preserved vetoes");
+        }
+    }
+
+    // Over-64 demand kinds produce `HeldPlaces::Own`; `StalledMask` must stay unbound so a freed
+    // `Vec` address can never alias a later equal-length projection.
+    {
+        use crate::engine::demands::DemandFacts;
+
+        let engine = preset("round_robin");
+        let list = pool(65);
+        let mut facts = Vec::with_capacity(65);
+        for i in 0..65usize {
+            let mut f = FixedFacts::default();
+            let win = 100 + i as u32;
+            f.demands = DemandFacts {
+                window: win,
+                ..DemandFacts::default()
+            };
+            f.demands.support.native_realtime = true;
+            facts.push(f);
+        }
+        let members = PublishedList::stating(Arc::clone(&list), facts.into_boxed_slice());
+        let demands = Demands {
+            native_realtime: true,
+            input_window: 160,
+            ..Demands::default()
+        };
+        let mask = engine
+            .stalled_mask_for_demands(members.lent(), demands, &[60, 62])
+            .expect("unbound mask for >64 kinds");
+        assert_eq!(mask.stalled(), &[60, 62]);
+        let own = engine.loaded();
+        let records = own
+            .members_of(members.lent())
+            .records(&own.document.spec, &own.clock);
+        let other_slice = [60u32, 61, 62, 63, 64];
+        assert!(!mask.matches_projection(records.serial(), Some(&other_slice), mask.stalled()));
+        assert!(!mask.matches_projection(records.serial(), None, mask.stalled()));
+        let tried = [worker_id(list[61].as_ref())];
+        let mut req = request();
+        req.facts.attempt = 1;
+        req.facts.tried = &tried;
+        req.constraints.stalled = mask.stalled();
+        req.constraints.demands = demands;
+        let asks = MaskedAsks {
+            request: req,
+            members: &members,
+            mask: &mask,
+        };
+        let picked = engine
+            .decide_under(GatewayId::LOCAL, &asks, Instant::now())
+            .expect("decides")
+            .whole()
+            .expect("whole")
+            .0
+            .decision
+            .pick()
+            .expect("pick")
+            .targets
+            .first()
+            .expect("target")
+            .position;
+        assert!(picked == 63 || picked == 64);
+    }
 }

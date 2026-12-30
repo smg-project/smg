@@ -4647,20 +4647,16 @@ fn hard_retry_turn_key(
     }
     key.write_u8(facts.phase as u8);
     let projected = cx.places.map(|p| valid_places(candidates.len(), p));
-    let (list_key, list_len) = match projected {
-        Some(places) => (
-            pool.places_key
-                .unwrap_or_else(|| RoundRobin::set_key(candidates, places)),
-            places.len(),
-        ),
-        None => (
-            pool.whole_key
-                .unwrap_or_else(|| RoundRobin::whole_key(candidates)),
-            candidates.len(),
-        ),
-    };
-    key.write_u64(list_key);
-    key.write_usize(list_len);
+    let list_digest = hard
+        .list_digest
+        .and_then(|kd| kd.for_projection(projected))
+        .unwrap_or_else(|| match projected {
+            Some(places) => MaskDigest::from_places(candidates, places),
+            None => MaskDigest::from_all(candidates),
+        });
+    key.write_u32(list_digest.count);
+    key.write_u64(list_digest.xor);
+    key.write_u64(list_digest.sum);
     let mut removed = hard
         .excluded_digest
         .and_then(|kd| kd.for_projection(projected))
