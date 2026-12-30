@@ -985,6 +985,25 @@ fn single_over_by_engine<'k, const COUNTED: bool>(
     )
 }
 
+/// Asks `engine` for a request's copy: it writes none of the series of the live placements.
+pub(crate) fn with_copy_request<R>(
+    engine: &'static InProcess,
+    registry: &WorkerRegistry,
+    policies: &PolicyRegistry,
+    model_id: &str,
+    inputs: &PlacementInputs<'_>,
+    stated: Stated,
+    ask: impl FnOnce(&PlaceRequest<'_>) -> R,
+) -> R {
+    let list = registry.get_routing_snapshot(model_id);
+    let pool = RoutingPool::HttpRegular;
+    let ring = ModelRing::of(engine, policies, model_id, &list, &[Phase::Single]);
+    let (ring, ask) = (ring.lent(), |request: &mut PlaceRequest<'_>| ask(request));
+    with_single_request::<false, _>(
+        engine, model_id, &list, pool, ring, None, inputs, stated, ask, no_id,
+    )
+}
+
 #[inline(always)]
 pub(crate) fn select_single(
     registry: &WorkerRegistry,

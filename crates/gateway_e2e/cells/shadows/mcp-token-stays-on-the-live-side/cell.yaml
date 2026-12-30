@@ -1,0 +1,36 @@
+shows: A Messages request that names an MCP server with a token is answered by a live worker, and no copy of it reaches the other set.
+
+workers:
+  - name: live
+    args: [--context-length, "65536"]
+  - name: trial
+    args: [--context-length, "32768"]
+
+script:
+  - send:
+      as: with-token
+      count: 2
+      path: /v1/messages
+      body:
+        model: mock-model
+        max_tokens: 4
+        messages: [{ role: user, content: Read my mail }]
+        mcp_servers:
+          - { type: url, name: mail, url: "https://mcp.example/sse", authorization_token: secret }
+  # The name of the field in a prompt keeps nothing back.
+  - send:
+      as: plain
+      count: 1
+      path: /v1/messages
+      body:
+        model: mock-model
+        max_tokens: 4
+        messages: [{ role: user, content: 'What is "mcp_servers"?' }]
+  - until:
+      metric: { name: smg_worker_requests_total, labels: { worker: "${trial}" }, is: 1 }
+
+expect:
+  - answers: { of: with-token, status: 200, worker: { live: 2 } }
+  - answers: { of: plain, status: 200, worker: { live: 1 } }
+  - received: { live: 3, trial: 1 }
+  - metric: { name: smg_mirror_dropped_total, labels: { reason: unjudged }, is: 2 }
