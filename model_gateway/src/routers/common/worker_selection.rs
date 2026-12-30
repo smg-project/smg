@@ -393,7 +393,7 @@ async fn refresh_worker_models(
     });
     let (mut all_cards, mut seen_ids, mut seen_cursors) =
         (Vec::new(), FxHashSet::default(), FxHashSet::default());
-    let (mut after_id, mut complete) = (None::<String>, true);
+    let mut after_id: Option<String> = None;
 
     let fail = |after_id: Option<&str>, why: &str| {
         tracing::warn!(after_id, "Model refresh from {shown}: {why}");
@@ -406,18 +406,15 @@ async fn refresh_worker_models(
             return fail(cursor_log, "missing data");
         };
         let page_cards = ListModelsResponse::parse_upstream(&json, None);
-        if data.len() != page_cards.len() {
-            complete = false;
-            tracing::warn!(
-                after_id = cursor_log,
-                "Model refresh from {shown}: unreadable entries"
-            );
-        }
         let has_more = match json.get("has_more") {
             None | Some(Value::Null) if after_id.is_none() => false,
             Some(Value::Bool(more)) => *more,
             _ => return fail(cursor_log, "invalid has_more"),
         };
+        let readable = data.len() == page_cards.len();
+        if !readable && (has_more || after_id.is_some()) {
+            return fail(cursor_log, "unreadable entries");
+        }
         let next = has_more.then(|| {
             json.get("last_id")
                 .and_then(Value::as_str)
@@ -431,7 +428,7 @@ async fn refresh_worker_models(
                 .filter(|c| seen_ids.insert(c.id.clone())),
         );
         if !has_more {
-            if (complete || after_id.is_none()) && !all_cards.is_empty() {
+            if !all_cards.is_empty() {
                 let model_cards = preserve_card_metadata(worker.as_ref(), all_cards);
                 tracing::info!(
                     "Model refresh: found {} models from {shown}",
@@ -439,7 +436,11 @@ async fn refresh_worker_models(
                 );
                 registry.refresh_models(worker, model_cards);
             }
-            return if complete { Ok(()) } else { Err(()) };
+            return if readable {
+                Ok(())
+            } else {
+                fail(None, "unreadable entries")
+            };
         }
         let Some(cursor) = next.flatten().filter(|c| seen_cursors.insert(c.clone())) else {
             return fail(cursor_log, "no new cursor");
@@ -4080,35 +4081,43 @@ mod tests {
 
     #[tokio::test]
     async fn unreadable_entry_warning_logs_the_malformed_pages_cursor() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
         use axum::{extract::Query, http::StatusCode, routing::get, Json, Router};
 
         use crate::observability::logging::test_support::every_line;
 
-        for (malformed_page, expect_cursor) in [(1, false), (2, true)] {
+        for (malformed_page, expect_cursor) in [(1usize, false), (2usize, true)] {
+            let hits = Arc::new(AtomicUsize::new(0));
+            let counted = Arc::clone(&hits);
             let app = Router::new().route(
                 "/v1/models",
                 get(
-                    move |Query(params): Query<std::collections::HashMap<String, String>>| async move {
-                        match (malformed_page, params.get("after_id").map(String::as_str)) {
-                            (1, None) => Ok(Json(serde_json::json!({
-                                "data": [{"id": "claude-a"}, {}],
-                                "has_more": true,
-                                "last_id": "claude-a"
-                            }))),
-                            (1, Some("claude-a")) => Ok(Json(serde_json::json!({
-                                "data": [{"id": "claude-b"}],
-                                "has_more": false
-                            }))),
-                            (2, None) => Ok(Json(serde_json::json!({
-                                "data": [{"id": "claude-a"}],
-                                "has_more": true,
-                                "last_id": "claude-a"
-                            }))),
-                            (2, Some("claude-a")) => Ok(Json(serde_json::json!({
-                                "data": [{}],
-                                "has_more": false
-                            }))),
-                            _ => Err(StatusCode::BAD_REQUEST),
+                    move |Query(params): Query<std::collections::HashMap<String, String>>| {
+                        let counted = Arc::clone(&counted);
+                        async move {
+                            counted.fetch_add(1, Ordering::SeqCst);
+                            match (malformed_page, params.get("after_id").map(String::as_str)) {
+                                (1, None) => Ok(Json(serde_json::json!({
+                                    "data": [{"id": "claude-a"}, {}],
+                                    "has_more": true,
+                                    "last_id": "claude-a"
+                                }))),
+                                (1, Some("claude-a")) => Ok(Json(serde_json::json!({
+                                    "data": [{"id": "claude-b"}],
+                                    "has_more": false
+                                }))),
+                                (2, None) => Ok(Json(serde_json::json!({
+                                    "data": [{"id": "claude-a"}],
+                                    "has_more": true,
+                                    "last_id": "claude-a"
+                                }))),
+                                (2, Some("claude-a")) => Ok(Json(serde_json::json!({
+                                    "data": [{}],
+                                    "has_more": false
+                                }))),
+                                _ => Err(StatusCode::BAD_REQUEST),
+                            }
                         }
                     },
                 ),
@@ -4123,15 +4132,44 @@ mod tests {
             let result = refresh_worker_models(&registry, &proxy, None).await;
             server.abort();
             assert!(result.is_err(), "page {malformed_page}");
-            assert!(
-                logs.contain("unreadable entries"),
-                "page {malformed_page}: missing unreadable entries warning"
-            );
             assert_eq!(
-                logs.contain("claude-a"),
-                expect_cursor,
-                "page {malformed_page}: warning cursor mismatch"
+                hits.load(Ordering::SeqCst),
+                malformed_page,
+                "page {malformed_page}: must stop as soon as an unreadable entry is seen"
             );
+            logs.assert(|lines| {
+                let matching: Vec<_> = lines
+                    .iter()
+                    .copied()
+                    .filter(|line| line.contains("unreadable entries"))
+                    .collect();
+                if matching.len() != 1 {
+                    return Err(format!(
+                        "page {malformed_page}: expected 1 line, got {matching:?}"
+                    ));
+                }
+                let line = matching[0];
+                if line.split_whitespace().nth(1) != Some("WARN") {
+                    return Err(format!(
+                        "page {malformed_page}: expected WARN, got {line:?}"
+                    ));
+                }
+                let has_after_id = line.contains("after_id=");
+                let has_cursor = line
+                    .split_whitespace()
+                    .any(|tok| tok == "after_id=claude-a" || tok == r#"after_id="claude-a""#);
+                if expect_cursor && !has_cursor {
+                    return Err(format!(
+                        "page {malformed_page}: missing after_id=claude-a in {line:?}"
+                    ));
+                }
+                if !expect_cursor && has_after_id {
+                    return Err(format!(
+                        "page {malformed_page}: unexpected after_id in {line:?}"
+                    ));
+                }
+                Ok(())
+            });
         }
     }
 
