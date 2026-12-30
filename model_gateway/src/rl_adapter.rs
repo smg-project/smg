@@ -232,20 +232,13 @@ impl RlWorkerView for RegistryRlView {
     fn dp_rank_urls(&self, base_url: &str) -> Vec<String> {
         use smg_worker::registry::RoutingPool::*;
         let snap = self.registry.global_generation();
-        [
-            HttpRegular,
-            GrpcPipelineRegular,
-            HttpPrefill,
-            HttpDecode,
-            GrpcPrefill,
-            GrpcDecode,
-            GrpcEncode,
-        ]
-        .into_iter()
-        .flat_map(|p| snap.routing().ranks_at(p, base_url))
-        .filter(|w| w.is_dp_aware())
-        .map(|w| w.url().to_owned())
-        .collect()
+        [HttpRegular, HttpPrefill, HttpDecode, GrpcPipelineRegular]
+            .into_iter()
+            .chain([GrpcPrefill, GrpcDecode, GrpcEncode])
+            .flat_map(|p| snap.routing().ranks_at(p, base_url))
+            .filter(|w| w.is_dp_aware())
+            .map(|w| w.url().to_owned())
+            .collect()
     }
 }
 

@@ -1969,6 +1969,10 @@ mod remote_controller_flush {
         let router_config = RouterConfig {
             grand_central: true,
             grand_central_address: Some(addr.to_owned()),
+            rl: smg_rl::RlConfig {
+                enabled: true,
+                ..Default::default()
+            },
             ..RouterConfig::default()
         };
         let policy_registry = Arc::new(PolicyRegistry::new(PolicyConfig::RoundRobin));
@@ -2034,6 +2038,127 @@ mod remote_controller_flush {
     }
 
     #[tokio::test]
+    async fn rl_fanout_update_weights_propagates_flushed_urls_to_remote_controller() {
+        let ok_url = spawn_rl_stub(StatusCode::OK).await;
+        let fail_url = spawn_rl_stub(StatusCode::INTERNAL_SERVER_ERROR).await;
+        let (addr, recorded, server) = spawn_stub_controller(FlushOutcome::Ok).await;
+        let (context, keeper) = context_under_controller(&addr).await;
+        context
+            .worker_registry
+            .register(http_worker(&ok_url, "llama", WorkerType::Regular))
+            .unwrap();
+        context
+            .worker_registry
+            .register(http_worker(&fail_url, "llama", WorkerType::Regular))
+            .unwrap();
+
+        let status = post_rl(
+            app_of(Arc::clone(&context)),
+            "/v1/rl/engine/update_weights_from_distributed?selector=model%3Dllama",
+            r#"{"flush_cache":true}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::MULTI_STATUS);
+
+        let calls = recorded.lock().expect("recorded").clone();
+        assert_eq!(
+            calls.len(),
+            1,
+            "controller must receive FlushWorkerCache after RL refit flush"
+        );
+        assert_eq!(calls[0].worker_urls, vec![ok_url]);
+        assert!(calls[0].model.is_empty());
+
+        keeper.stop().await;
+        server.abort();
+    }
+
+    #[test]
+    fn rl_remote_controller_failure_and_link_down_keep_engine_status_and_count_failure() {
+        let recorder = PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("current_thread runtime");
+        let failure_count = || -> u64 {
+            handle
+                .render()
+                .lines()
+                .find_map(|line| {
+                    line.strip_prefix("smg_rl_cache_cleanup_failures_total ")
+                        .and_then(|v| v.trim().parse().ok())
+                })
+                .unwrap_or(0)
+        };
+        ::metrics::with_local_recorder(&recorder, || {
+            rt.block_on(async {
+                let ok_url = spawn_rl_stub(StatusCode::OK).await;
+                let (addr, _recorded, server) = spawn_stub_controller(FlushOutcome::Error(
+                    Code::FailedPrecondition,
+                    "not leader",
+                ))
+                .await;
+                let (context, keeper) = context_under_controller(&addr).await;
+                context
+                    .worker_registry
+                    .register(http_worker(&ok_url, "llama", WorkerType::Regular))
+                    .unwrap();
+                let id = context.worker_registry.get_id_by_url(&ok_url).unwrap();
+                let uri = format!("/v1/rl/workers/{}/engine/flush_cache", id.as_str());
+
+                assert_eq!(
+                    post_rl(app_of(Arc::clone(&context)), &uri, "{}").await,
+                    StatusCode::OK
+                );
+                assert_eq!(
+                    failure_count(),
+                    1,
+                    "refused controller RPC must increment cleanup failure counter"
+                );
+
+                keeper.stop().await;
+                server.abort();
+
+                assert_eq!(
+                    post_rl(app_of(Arc::clone(&context)), &uri, "{}").await,
+                    StatusCode::OK
+                );
+                assert_eq!(
+                    failure_count(),
+                    2,
+                    "disconnected controller link must increment cleanup failure counter"
+                );
+
+                let (old_addr, _old_rec, old_server) = spawn_stub_controller(FlushOutcome::Error(
+                    Code::Unimplemented,
+                    "older controller",
+                ))
+                .await;
+                let (old_ctx, old_keeper) = context_under_controller(&old_addr).await;
+                old_ctx
+                    .worker_registry
+                    .register(http_worker(&ok_url, "llama", WorkerType::Regular))
+                    .unwrap();
+                let old_id = old_ctx.worker_registry.get_id_by_url(&ok_url).unwrap();
+                let old_uri = format!("/v1/rl/workers/{}/engine/flush_cache", old_id.as_str());
+                assert_eq!(
+                    post_rl(app_of(Arc::clone(&old_ctx)), &old_uri, "{}").await,
+                    StatusCode::OK
+                );
+                assert_eq!(
+                    failure_count(),
+                    2,
+                    "older controller Unimplemented must remain nonfatal"
+                );
+
+                old_keeper.stop().await;
+                old_server.abort();
+            });
+        });
+    }
+
+    #[tokio::test]
     async fn flush_cache_ignores_unimplemented_from_older_controller() {
         let ok_url = spawn_flush_stub(StatusCode::OK).await;
         let fail_url = spawn_flush_stub(StatusCode::INTERNAL_SERVER_ERROR).await;
@@ -2092,7 +2217,12 @@ mod remote_controller_flush {
             .collect();
         assert!(urls.iter().all(|u| u.len() == 2_048));
 
-        let outcome = flush_controller_cache(&state, &urls).await;
+        let outcome = flush_controller_cache(
+            &state.context.policy_registry,
+            state.context.router_config.grand_central_address.is_some(),
+            &urls,
+        )
+        .await;
         assert_eq!(
             outcome,
             Ok(false),

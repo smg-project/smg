@@ -228,6 +228,7 @@ async fn cache_flush_hook_uses_keyed_dp_lookup_defaults_update_weights_and_skips
             Box::pin(async move {
                 urls.sort();
                 seen.lock().unwrap().push(urls);
+                Ok(())
             })
         })
     };
@@ -282,9 +283,10 @@ async fn cache_flush_hook_uses_keyed_dp_lookup_defaults_update_weights_and_skips
         app.clone().oneshot(req).await.unwrap().status(),
         StatusCode::OK
     );
+    let both_ranks = vec![format!("{}@0", ok.url), format!("{}@1", ok.url)];
     assert_eq!(
-        seen.lock().unwrap().len(),
-        2,
+        seen.lock().unwrap().get(1).cloned(),
+        Some(both_ranks.clone()),
         "omitted flush_cache must flush all DP sibling ranks"
     );
 
@@ -295,20 +297,156 @@ async fn cache_flush_hook_uses_keyed_dp_lookup_defaults_update_weights_and_skips
         app.clone().oneshot(get_req).await.unwrap().status(),
         StatusCode::OK
     );
-    assert_eq!(seen.lock().unwrap().len(), 3);
+    assert_eq!(
+        seen.lock().unwrap().get(2).cloned(),
+        Some(both_ranks.clone()),
+        "GET fan-out flush_cache must flush both DP sibling ranks"
+    );
 
     let post_req = Request::post("/workers/f1/engine/update_weights_from_disk")
         .header("content-type", "application/json")
         .body(Body::from(r#"{"flush_cache":true}"#))
         .unwrap();
     assert_eq!(
-        app.oneshot(post_req).await.unwrap().status(),
+        app.clone().oneshot(post_req).await.unwrap().status(),
         StatusCode::OK
     );
     assert_eq!(
         seen.lock().unwrap().len(),
         3,
         "200 with success:false must not clear cache"
+    );
+
+    let dup_true = Request::post("/workers/r0/engine/update_weights_from_disk")
+        .header("content-type", "application/json")
+        .body(Body::from(r#"{"flush_cache":false,"flush_cache":true}"#))
+        .unwrap();
+    assert_eq!(
+        app.clone().oneshot(dup_true).await.unwrap().status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        seen.lock().unwrap().get(3).cloned(),
+        Some(both_ranks),
+        "last duplicate flush_cache:true must clear both DP ranks"
+    );
+
+    let dup_false = Request::post("/workers/r0/engine/update_weights_from_disk")
+        .header("content-type", "application/json")
+        .body(Body::from(r#"{"flush_cache":true,"flush_cache":false}"#))
+        .unwrap();
+    assert_eq!(
+        app.oneshot(dup_false).await.unwrap().status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        seen.lock().unwrap().len(),
+        4,
+        "last duplicate flush_cache:false must not clear cache"
+    );
+}
+
+#[tokio::test]
+async fn cache_flush_hook_fires_for_completed_workers_when_fanout_is_cancelled() {
+    use std::{future::pending, sync::Mutex, time::Duration};
+
+    use async_trait::async_trait;
+    use tokio::sync::Notify;
+
+    use crate::calls::{CallFailure, RankReply, RlControlCalls};
+
+    #[derive(Debug)]
+    struct ParkCall(Arc<Notify>);
+    #[async_trait]
+    impl RlControlCalls for ParkCall {
+        async fn call(
+            &self,
+            _: &str,
+            _: Option<Value>,
+            _: Duration,
+        ) -> Result<Vec<RankReply>, CallFailure> {
+            self.0.notify_one();
+            pending().await
+        }
+    }
+
+    let ok = FakeEngine::start(StatusCode::OK, json!({}), 0).await;
+    let (seen, notify) = (Arc::new(Mutex::new(Vec::new())), Arc::new(Notify::new()));
+    let hook: crate::CacheFlushHook = {
+        let (seen, notify) = (Arc::clone(&seen), Arc::clone(&notify));
+        Arc::new(move |mut urls: Vec<String>| {
+            let (seen, notify) = (Arc::clone(&seen), Arc::clone(&notify));
+            Box::pin(async move {
+                urls.sort();
+                seen.lock().unwrap().push(urls);
+                notify.notify_waiters();
+                Ok(())
+            })
+        })
+    };
+    let slow_started = Arc::new(Notify::new());
+    let mut slow = worker("slow", "zmq://slow:1", RuntimeType::TokenSpeed);
+    (slow.connection_mode, slow.control_url) = (ConnectionMode::Zmq, None);
+    slow.control_calls = Some(Arc::new(ParkCall(Arc::clone(&slow_started))));
+    let targets = vec![worker("fast", &ok.url, RuntimeType::Sglang), slow];
+    let st = RlState::new(
+        Arc::new(FakeView(targets.clone())),
+        RlConfig {
+            enabled: true,
+            control_timeout_secs: 5,
+            fanout_concurrency: 1,
+        },
+    );
+    st.set_cache_flush_hook(hook);
+    let req = ProxyRequest::from_parts(
+        Method::POST,
+        "flush_cache",
+        None,
+        &HeaderMap::new(),
+        Bytes::new(),
+    )
+    .unwrap();
+    let mut fut = Box::pin(run_fanout(&st, targets, &req));
+    tokio::select! {
+        _ = &mut fut => panic!("slow target must stay parked"),
+        () = slow_started.notified() => {}
+    }
+    drop(fut);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while seen.lock().unwrap().is_empty() {
+        let notified = notify.notified();
+        if !seen.lock().unwrap().is_empty() {
+            break;
+        }
+        tokio::time::timeout_at(deadline, notified)
+            .await
+            .expect("drop hook must fire for already-flushed worker");
+    }
+    assert_eq!(seen.lock().unwrap()[0], vec![ok.url.clone()]);
+
+    let panic_st = Arc::new(RlState::new(
+        Arc::new(FakeView(vec![worker("w1", &ok.url, RuntimeType::Sglang)])),
+        RlConfig {
+            enabled: true,
+            control_timeout_secs: 5,
+            fanout_concurrency: 1,
+        },
+    ));
+    panic_st.set_cache_flush_hook(Arc::new(|_| {
+        Box::pin(async move { panic!("simulated hook panic") })
+    }));
+    let resp = router::<()>(panic_st)
+        .oneshot(
+            Request::post("/workers/w1/engine/flush_cache")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        resp.status(),
+        StatusCode::OK,
+        "a panicking flush hook must not fail an RL call the engine carried out"
     );
 }
 

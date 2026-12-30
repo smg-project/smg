@@ -747,19 +747,8 @@ impl AppContextBuilder {
             .unwrap_or_else(|| Arc::clone(&worker_client_cache));
         let rl = rl_adapter::build_rl_state(&worker_registry, &rl_client_cache, &router_config);
         if let Some(ref rl) = rl {
-            let policies = Arc::clone(&policy_registry);
-            rl.set_cache_flush_hook(Arc::new(move |urls| {
-                let policies = Arc::clone(&policies);
-                Box::pin(async move {
-                    if let Err(error) = tokio::task::spawn_blocking(move || {
-                        policies.clear_cache_for_workers(&urls);
-                    })
-                    .await
-                    {
-                        tracing::error!(%error, "RL local cache cleanup failed");
-                    }
-                })
-            }));
+            let remote = router_config.grand_central_address.is_some();
+            rl.set_cache_flush_hook(crate::server::rl_flush_hook(&policy_registry, remote));
         }
         let tokenizer_registry = self
             .tokenizer_registry

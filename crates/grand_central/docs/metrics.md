@@ -364,6 +364,7 @@ The table below sets the classic gateway's metrics beside those of a gateway tha
 | `smg_tokio_worker_busy_ratio`, `smg_tokio_event_loop_stalls_total`, `smg_tokio_event_loop_delay_seconds`, `smg_tokio_alive_tasks`, `smg_tokio_global_queue_depth`, `smg_log_dropped_lines` | Same | Kept. Runtime and logging. |
 | `smg_allocator_resident_bytes`, `smg_allocator_allocated_bytes` | Same | Kept. Available when the gateway runs with jemalloc statistics. |
 | `smg_pd_prefill_duration_seconds`, `smg_pd_kv_transfer_duration_seconds`, `smg_pd_decode_ttft_seconds`, `smg_pd_ttft_seconds`, `smg_pd_rendezvous_failures_total`, `smg_pd_bootstrap_failures_total`, `smg_pd_kv_transfer_failures_total`, `smg_pd_kv_connector_mode_total` | Same | Kept. Prefill and decode dispatch. |
+| `smg_rl_control_calls_total`, `smg_rl_control_call_duration_seconds`, `smg_rl_fanout_total`, `smg_rl_fanout_duration_seconds`, `smg_rl_cache_cleanup_failures_total` | Same | Kept. RL control-plane calls, fan-outs and failed gateway or controller prefix-cache cleanups after RL flushes. |
 
 ### The times of an answer
 

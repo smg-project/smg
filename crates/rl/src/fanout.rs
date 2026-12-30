@@ -8,7 +8,7 @@ use axum::{
     Json,
 };
 use futures::{stream, StreamExt};
-use openai_protocol::rl::{RlCallOutcome, RlFailedCall, RlFanoutResponse};
+use openai_protocol::rl::{RlFailedCall, RlFanoutResponse};
 use serde::Deserialize;
 use tracing::info;
 
@@ -18,7 +18,7 @@ use crate::{
     metrics::record_fanout,
     proxy::{call_worker_matching, flushes_cache, ProxyRequest},
     selector::Selector,
-    state::RlState,
+    state::{FlushKey, RlState},
     view::{RlWorkerInfo, RlWorkerView},
 };
 
@@ -54,6 +54,13 @@ pub async fn run_fanout(
     run_fanout_with_selector(state, targets, req, None).await
 }
 
+struct FlushOnDrop<'a>(&'a RlState, Vec<FlushKey>);
+impl Drop for FlushOnDrop<'_> {
+    fn drop(&mut self) {
+        let _ = self.0.spawn_flush(std::mem::take(&mut self.1));
+    }
+}
+
 /// The selector is re-evaluated against each live worker at concurrency-slot admission.
 pub async fn run_fanout_with_selector(
     state: &RlState,
@@ -62,25 +69,24 @@ pub async fn run_fanout_with_selector(
     selector: Option<&Selector>,
 ) -> RlFanoutResponse {
     let total = targets.len();
-    let outcomes: Vec<(RlWorkerInfo, Result<RlCallOutcome, RlError>)> = stream::iter(targets)
+    let should_flush = flushes_cache(req);
+    let mut pending = FlushOnDrop(state, Vec::new());
+    let mut outcomes = stream::iter(targets)
         .map(|w| async move {
             let r = call_worker_matching(state, &w, req, selector).await;
             (w, r)
         })
-        .buffer_unordered(state.config.fanout_concurrency.max(1))
-        .collect()
-        .await;
+        .buffer_unordered(state.config.fanout_concurrency.max(1));
 
     let mut report = RlFanoutResponse {
         total,
         ..RlFanoutResponse::default()
     };
-    let (should_flush, mut flushed) = (flushes_cache(req), Vec::new());
-    for (w, r) in outcomes {
+    while let Some((w, r)) = outcomes.next().await {
         match r {
             Ok(o) if o.is_success() => {
                 if should_flush && o.body["success"] != false {
-                    flushed.push((w.url, w.is_dp_aware.then_some(w.base_url)));
+                    pending.1.push((w.url, w.is_dp_aware.then_some(w.base_url)));
                 }
                 report.succeeded += 1;
                 report.results.insert(w.id, o);
@@ -114,7 +120,7 @@ pub async fn run_fanout_with_selector(
             }
         }
     }
-    state.notify_flush(flushed).await;
+    state.finish_flush(std::mem::take(&mut pending.1)).await;
     report.failed.sort_by(|a, b| a.worker_id.cmp(&b.worker_id));
     report
 }
