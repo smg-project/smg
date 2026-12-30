@@ -31,6 +31,7 @@ use crate::{
     },
     store::GatewayId,
     tracking::{
+        decision_guard::DecisionGuard,
         dispatch_credit::{DispatchCredit, SentSettings},
         lease::{Lease, Side},
     },
@@ -340,43 +341,66 @@ async fn buffered_grpc_placeholder_stalled_reader_observe_at_bounded_by_sent_by_
     );
 }
 
-#[tokio::test]
-async fn pd_decode_booking_inside_sent_report_delay_is_not_absorbed_by_placeholder() {
-    struct PairAsk<'a> {
-        lists: PairLists<'a>,
-        loads: &'a Arc<LoadSnapshot>,
-        tokens: u32,
-        seed: u64,
-        session: &'static str,
-    }
-    impl RequestMaker for PairAsk<'_> {
-        fn model(&self) -> &str {
-            "m"
-        }
-        fn make<'w>(&'w self, _: &'w AppliedSpec) -> Request<'w> {
-            Request {
-                id: b"pd",
-                facts: RequestFacts {
-                    model: "m",
-                    phase: Phase::Prefill,
-                    prompt_tokens: self.tokens,
-                    seed: self.seed,
-                    session_key: Identity::plain(self.session),
-                    ..RequestFacts::default()
-                },
-                constraints: Constraints::default(),
-            }
-        }
-        fn loads(&self) -> Option<&Arc<LoadSnapshot>> {
-            Some(self.loads)
-        }
-    }
-    impl LendsLists for PairAsk<'_> {
-        fn workers(&self) -> WorkerLists<'_> {
-            WorkerLists::Pair(self.lists)
-        }
-    }
+struct PairAsk<'a> {
+    lists: PairLists<'a>,
+    loads: &'a Arc<LoadSnapshot>,
+    tokens: u32,
+    seed: u64,
+    session: &'static str,
+}
 
+impl RequestMaker for PairAsk<'_> {
+    fn model(&self) -> &str {
+        "m"
+    }
+    fn make<'w>(&'w self, _: &'w AppliedSpec) -> Request<'w> {
+        Request {
+            id: b"pd",
+            facts: RequestFacts {
+                model: "m",
+                phase: Phase::Prefill,
+                prompt_tokens: self.tokens,
+                seed: self.seed,
+                session_key: Identity::plain(self.session),
+                ..RequestFacts::default()
+            },
+            constraints: Constraints::default(),
+        }
+    }
+    fn loads(&self) -> Option<&Arc<LoadSnapshot>> {
+        Some(self.loads)
+    }
+}
+
+impl LendsLists for PairAsk<'_> {
+    fn workers(&self) -> WorkerLists<'_> {
+        WorkerLists::Pair(self.lists)
+    }
+}
+
+#[tokio::test]
+async fn an_estimate_covers_a_booked_decode_only_past_the_profiles_report_delay() {
+    // The delay, how long after the booking the estimate arrives, and the next pair's decode.
+    for (delay_ms, arrives_after_ms, decode) in [
+        (None, 5, 1),
+        (None, 19, 1),
+        (None, 21, 0),
+        (Some(100), 5, 1),
+        (Some(100), 99, 1),
+        (Some(100), 101, 0),
+        (Some(100), 119, 0),
+    ] {
+        assert_eq!(
+            decode_after_a_booking(delay_ms, arrives_after_ms),
+            Some(decode),
+            "a delay of {delay_ms:?}, an estimate {arrives_after_ms} ms after the booking"
+        );
+    }
+}
+
+/// `d0` is booked 4,000 tokens and then estimates 4,000: 8,000 of its 5,000 if they are two
+/// requests'. `d1` is empty with more requests in flight.
+fn decode_after_a_booking(delay_ms: Option<u32>, arrives_after_ms: u64) -> Option<u32> {
     let registry = Arc::new(WorkerRegistry::new());
     let p0 = make_grpc_worker(
         &registry,
@@ -407,7 +431,7 @@ async fn pd_decode_booking_inside_sent_report_delay_is_not_absorbed_by_placehold
         "profiles": {
             "prefill": { "filter": ["healthy"], "pick": "round-robin" },
             "decode": {
-                "sent_report_delay_ms": 100,
+                "sent_report_delay_ms": delay_ms,
                 "filter": [
                     {
                         "has-room": {
@@ -469,39 +493,158 @@ async fn pd_decode_booking_inside_sent_report_delay_is_not_absorbed_by_placehold
     assert_eq!(decode_of(&snap1, 4_000, 1, "pd-s1", t_issue), Some(0));
     d0.increment_load();
 
-    // Inside the 100 ms delay, d0's pending 4k booking must not match the 4k placeholder (8k > 5k).
-    let t_early = t_issue + Duration::from_millis(20);
-    monitor.apply_pushed_load(&d0, 0, &lone_estimate(4_000), t_early);
-    monitor.apply_pushed_load(&d1, 0, &idle_load(), t_early);
+    let arrived = t_issue + Duration::from_millis(arrives_after_ms);
+    monitor.apply_pushed_load(&d0, 0, &lone_estimate(4_000), arrived);
+    monitor.apply_pushed_load(&d1, 0, &idle_load(), arrived);
     monitor.flush_pushed_for_test();
     let snap2 = monitor.load_snapshot();
-    assert_eq!(
-        decode_of(
-            &snap2,
-            1_000,
-            2,
-            "pd-s2",
-            t_early + Duration::from_millis(5)
-        ),
-        Some(1)
-    );
+    let next = arrived + Duration::from_millis(1);
+    decode_of(&snap2, 1_000, 2, "pd-s2", next)
+}
 
-    // Past the 100 ms delay (inside the 20 ms gRPC margin), d0 reconciles to 4k <= 5k.
-    let t_after = t_issue + Duration::from_millis(105);
-    monitor.apply_pushed_load(&d0, 0, &lone_estimate(4_000), t_after);
-    monitor.apply_pushed_load(&d1, 0, &idle_load(), t_after);
+/// The first pick books a decode on one worker. The host sends the pair to the alternate, whose
+/// decode is then credited at its dispatch, 5 ms before the alternate's estimate of it.
+#[tokio::test]
+async fn a_decode_sent_to_an_alternate_is_in_the_estimate_that_follows_it() {
+    let registry = Arc::new(WorkerRegistry::new());
+    let made = |name: &str, ty| {
+        let url = format!("grpc://alternate-{name}.invalid:50051");
+        make_grpc_worker(&registry, &url, ty)
+    };
+    let prefills = ["p0", "p1"].map(|name| made(name, WorkerType::Prefill));
+    let decodes = ["d0", "d1"].map(|name| made(name, WorkerType::Decode));
+    let monitor = new_monitor(&registry);
+    let engine = InProcess::new(spec_from_json(json!({
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "profiles": {
+            "prefill": { "score": ["least-requests"], "pick": "best" },
+            "decode": {
+                "filter": [{ "has-room": {
+                    "used": { "load.waiting_uncached_tokens": 1.0, "sent.tokens": 1.0 },
+                    "capacity_per_worker": 5_000.0
+                } }],
+                "score": ["least-requests"],
+                "pick": "best"
+            }
+        },
+        "bindings": [{
+            "match": { "model": "*" },
+            "plan": "pd-pair",
+            "profile": { "prefill": "prefill", "decode": "decode" }
+        }]
+    })));
+    let p_list = PublishedList::new(Arc::from(prefills.clone()));
+    let d_list = PublishedList::new(Arc::from(decodes.clone()));
+    let classes = PartnerClasses::number(2, [&[0u32, 1][..]; 2]);
+    let gates = OpenGates;
+    let lists = PairLists::of(p_list.lent(), d_list.lent(), &classes, &gates);
+    let sent_at = Instant::now() + Duration::from_secs(10);
+    for worker in prefills.iter().chain(&decodes) {
+        monitor.apply_pushed_load(worker, 0, &idle_load(), sent_at);
+    }
     monitor.flush_pushed_for_test();
-    let snap3 = monitor.load_snapshot();
-    assert_eq!(
-        decode_of(
-            &snap3,
-            1_000,
-            3,
-            "pd-s3",
-            t_after + Duration::from_millis(5)
-        ),
-        Some(0)
+    let guard_at = |loads: &Arc<LoadSnapshot>, seed, at| {
+        let ask = PairAsk {
+            lists,
+            loads,
+            tokens: 4_000,
+            seed,
+            session: "",
+        };
+        DecisionGuard::decide_under(&engine, GatewayId::LOCAL, &ask, at).expect("a decision")
+    };
+    let decode_of = |target: &Target| target.pair.expect("a pair").decode_position;
+
+    let mut guard = guard_at(&monitor.load_snapshot(), 1, sent_at);
+    let first = decode_of(&guard.decision().pick().expect("a pick").targets.as_slice()[0]);
+    let taken = decode_of(&guard.take(1).expect("the alternate target"));
+    assert_ne!(taken, first, "the alternate names the other decode");
+    guard.dispatched(sent_at);
+    guard.dispatched_decode(sent_at);
+
+    let [taken_worker, first_worker] = [taken, first].map(|at| &decodes[at as usize]);
+    taken_worker.increment_load();
+    let arrived = sent_at + Duration::from_millis(5);
+    monitor.apply_pushed_load(taken_worker, 0, &lone_estimate(4_000), arrived);
+    monitor.apply_pushed_load(first_worker, 0, &waiting_load(1, 5_500), arrived);
+    monitor.flush_pushed_for_test();
+    let next = guard_at(
+        &monitor.load_snapshot(),
+        2,
+        arrived + Duration::from_millis(1),
     );
+    let picked = next
+        .decision()
+        .pick()
+        .map(|pick| decode_of(&pick.targets.as_slice()[0]));
+    assert_eq!(picked, Some(taken), "it holds 4,000 of its 5,000");
+}
+
+/// The estimate arrives 5 ms behind the word of a send of 4,000 tokens, and holds 4,000.
+#[cfg(feature = "controller")]
+#[tokio::test]
+async fn a_send_counted_at_its_issue_is_in_no_estimate_but_by_the_report_delay() {
+    use crate::engine::framework::admission::booked::Key;
+
+    let registry = Arc::new(WorkerRegistry::new());
+    let workers = ["a", "b"].map(|name| {
+        let url = format!("grpc://issued-{name}.invalid:50051");
+        make_grpc_worker(&registry, &url, WorkerType::Regular)
+    });
+    workers[1].increment_load();
+    let clock = DecisionClock::new();
+    let told = Instant::now() + Duration::from_secs(10);
+    let arrived = told + Duration::from_millis(5);
+    let monitor = new_monitor(&registry);
+    monitor.apply_pushed_load(&workers[0], 0, &lone_estimate(4_000), arrived);
+    monitor.apply_pushed_load(&workers[1], 0, &idle_load(), arrived);
+    monitor.flush_pushed_for_test();
+    let loads = monitor.load_snapshot();
+    let issues = ["a single", "a decode", "a booked decode"];
+    let early = issues.map(|told| [(told, None, 1), (told, Some(4), 0), (told, Some(6), 1)]);
+    let sent = [("a dispatch", None, 0)];
+    for (told_of, delay_ms, picked) in early.into_iter().flatten().chain(sent) {
+        let spec = spec_from_json(json!({
+            "apiVersion": "smg.policy/v1",
+            "generation": 1,
+            "profiles": { "p": {
+                "sent_report_delay_ms": delay_ms,
+                "filter": ["healthy", { "has-room": {
+                    "used": { "load.waiting_uncached_tokens": 1.0, "sent.tokens": 1.0 },
+                    "capacity_per_worker": 5_000.0
+                } }],
+                "score": ["least-requests"],
+                "pick": "best"
+            } },
+            "bindings": [{ "match": { "model": "*" }, "profile": "p" }]
+        }));
+        let lease = Lease {
+            issued_micros: clock.micros(told),
+            tokens: 4_000,
+            ..Lease::default()
+        };
+        let target = Target {
+            id: worker_id(workers[0].as_ref()),
+            ..Target::default()
+        };
+        let engine = spec.engine();
+        match told_of {
+            "a single" => engine.single_issued(&lease, &target, || true, || 0),
+            "a decode" => engine.decode_issued(&lease, &target, || true),
+            "a booked decode" => {
+                let key = (lease.generation, Key::Lease(lease.id.0));
+                engine.decode_issued_booked(&lease, &target, || true, key);
+            }
+            _ => engine.dispatched_sent(&lease, &target, Side::Single, 0, || true),
+        }
+        let now = arrived + Duration::from_millis(1);
+        assert_eq!(
+            pick_pos(&spec, &workers, &loads, &clock, now),
+            Some(picked),
+            "{told_of}, a delay of {delay_ms:?}"
+        );
+    }
 }
 
 #[tokio::test]

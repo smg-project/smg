@@ -81,6 +81,15 @@ fn shape_prompt_top_logprobs(entries: &[TokenLogprob], top_k: usize) -> vllm::To
     top
 }
 
+/// Per-choice timestamps in seconds on EngineCore's monotonic clock.
+#[derive(Debug, Default)]
+pub struct VllmEngineTiming {
+    pub queued: Option<f64>,
+    pub scheduled: Option<f64>,
+    pub first_token: Option<f64>,
+    pub last_token: Option<f64>,
+}
+
 /// Streaming generate output for one vLLM EngineCore sub-request: chunks, then a complete, as
 /// vLLM-proto `GenerateResponse`s tagged with this sub's choice `index`.
 pub struct VllmGenerateStream {
@@ -94,7 +103,7 @@ pub struct VllmGenerateStream {
     /// Held back when the finish tick also carried new tokens: streaming frontends decode
     /// text/logprobs from chunks only, so the tick's delta goes out as a `Chunk` first.
     pending: Option<vllm::GenerateResponse>,
-    scheduled_at: Option<f64>,
+    timing: VllmEngineTiming,
     prefill_sample: Option<(u32, f64, f64)>,
     prefill_sampled: bool,
     prefill_preempted: bool,
@@ -121,7 +130,7 @@ impl VllmGenerateStream {
             first_prompt_token,
             input_logprobs_emitted: false,
             pending: None,
-            scheduled_at: None,
+            timing: VllmEngineTiming::default(),
             prefill_sample: None,
             prefill_sampled: false,
             prefill_preempted: false,
@@ -131,6 +140,11 @@ impl VllmGenerateStream {
     /// Initial queueing is excluded; preempted requests have no reliable interval.
     pub fn take_prefill_sample(&mut self) -> Option<(u32, f64, f64)> {
         self.prefill_sample.take()
+    }
+
+    /// The choice's timing, including the most recent engine output.
+    pub fn timing(&self) -> &VllmEngineTiming {
+        &self.timing
     }
 
     /// The choice `index` stamped on this stream's responses.
@@ -233,11 +247,11 @@ impl MappedGenerateStream for VllmGenerateStream {
     ) -> Result<vllm::GenerateResponse, tonic::Status> {
         for event in output.events.iter().flatten() {
             match event.r#type {
-                EngineCoreEventType::Scheduled if self.scheduled_at.is_none() => {
-                    self.scheduled_at = Some(event.timestamp);
+                EngineCoreEventType::Queued => self.timing.queued = Some(event.timestamp),
+                EngineCoreEventType::Scheduled => {
+                    self.timing.scheduled.get_or_insert(event.timestamp);
                 }
                 EngineCoreEventType::Preempted => self.prefill_preempted = true,
-                _ => {}
             }
         }
         if !self.prefill_sampled {
@@ -250,7 +264,8 @@ impl MappedGenerateStream for VllmGenerateStream {
                     )
                 {
                     self.prefill_sample = self
-                        .scheduled_at
+                        .timing
+                        .scheduled
                         .zip(output.batch_timestamp)
                         .map(|(start, end)| (stats.num_computed_tokens, start, end));
                 }
@@ -263,6 +278,13 @@ impl MappedGenerateStream for VllmGenerateStream {
             state.cached_tokens = stats.num_cached_tokens;
         }
         let token_ids = output.new_token_ids;
+        if !token_ids.is_empty() {
+            // A missing first timestamp must not be replaced by a later token's time.
+            if state.completion_tokens == 0 {
+                self.timing.first_token = output.batch_timestamp;
+            }
+            self.timing.last_token = output.batch_timestamp;
+        }
         state.completion_tokens += token_ids.len() as u32;
         state.output_ids.extend(token_ids.iter().copied());
 

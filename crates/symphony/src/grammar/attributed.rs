@@ -7,7 +7,7 @@ use openai_protocol::common::Tool;
 use serde_json::Value;
 
 use super::{
-    calls,
+    calls::{self, Ends},
     schema::{self, kind, Definitions},
     values::{Kind, Root, Source},
     Block, CallMarkers, Count, Grammar, Tag,
@@ -29,8 +29,8 @@ pub(super) fn calls(
         return string_attribute_calls(markers, tags, tools, count, in_thought);
     }
     let ends = Ends {
-        parameter_open: tags.parameter_open,
-        parameter_close: tags.parameter_close,
+        close: tags.parameter_close,
+        next_open: parameter_word(tags.parameter_open),
         call_exits: &markers.call_exits,
     };
     let line = if tags.tags_on_their_own_lines {
@@ -137,8 +137,8 @@ fn string_attribute_calls(
         )))
     };
     let ends = Ends {
-        parameter_open: tags.parameter_open,
-        parameter_close: tags.parameter_close,
+        close: tags.parameter_close,
+        next_open: parameter_word(tags.parameter_open),
         call_exits: &markers.call_exits,
     };
     let nothing = || Grammar::ConstString(String::new());
@@ -246,37 +246,18 @@ fn one_of(mut ways: Vec<Grammar>) -> Option<Grammar> {
     }
 }
 
-/// The opener's word before its `name` attribute: a model that runs on writes the word first, and
-/// a stop at the attribute's quote would leave `<parameter name=` in the value.
+/// The opener's word before its `name` attribute, or the DSML sentinel `<｜DSML｜` itself so the
+/// mask stops before the sentinel enters the value and holds out both DSML spellings.
 fn parameter_word(open: &str) -> &str {
-    open.trim_end_matches(" name=\"")
-}
-
-/// What a value cannot hold: its own closing tag, the next parameter's opening word (the value's
-/// text to the reader, held out only so a model that leaves out the close stops before it), and
-/// the terminals the table has a row for out of the arguments state, which the engine takes
-/// wherever they stand inside a call.
-struct Ends<'a> {
-    parameter_open: &'a str,
-    parameter_close: &'a str,
-    call_exits: &'a [&'a str],
-}
-
-impl Ends<'_> {
-    fn text(&self) -> Grammar {
-        let mut excludes = vec![
-            self.parameter_close.to_string(),
-            parameter_word(self.parameter_open).to_string(),
-        ];
-        excludes.extend(self.call_exits.iter().map(|exit| exit.to_string()));
-        Grammar::AnyText { excludes }
-    }
+    let word = open.trim_end_matches(" name=\"");
+    word.rfind('｜')
+        .map_or(word, |at| &word[..at + '｜'.len_utf8()])
 }
 
 fn arguments(tags: &Tags, ends: &Ends<'_>, parameters: &Value) -> Grammar {
     calls::arguments(
         parameters,
-        || ends.text(),
+        ends,
         |key, value| argument(tags, key, value),
         || any_argument(tags, ends),
     )
@@ -298,10 +279,10 @@ fn argument(tags: &Tags, key: Grammar, value: Grammar) -> Grammar {
     ])
 }
 
+/// The reader takes a tag of the syntax in a name as cutting it short, and the engine a call exit
+/// as ending the call; trimming a trailing quote keeps the closing `">` from completing one.
 fn any_argument(tags: &Tags, ends: &Ends<'_>) -> Grammar {
-    let key = Grammar::AnyText {
-        excludes: vec!["\"".to_string()],
-    };
+    let key = ends.until_before('"', &["\"", tags.parameter_open, tags.parameter_close]);
     argument(tags, key, ends.text())
 }
 
@@ -314,6 +295,7 @@ mod tests {
         format::Format,
         formats,
         grammar::{
+            Grammar,
             GrammarStart::{AfterReasoning, Either, Unknown},
             Options,
         },
@@ -417,7 +399,7 @@ mod tests {
                 "type": "any_text",
                 "excludes": [
                     close,
-                    format!("<{dsml}parameter"),
+                    "<｜DSML｜",
                     format!("</{dsml}invoke>"),
                     format!("<{dsml}invoke name=\""),
                     format!("</{dsml}{block}>"),
@@ -468,7 +450,7 @@ mod tests {
             "anyOf": [{"format": "date"}, {"format": "date-time"}]});
         let text = value!({"type": "any_text", "excludes": [
             "</｜DSML｜ parameter>",
-            "<｜DSML｜ parameter",
+            "<｜DSML｜",
             "</｜DSML｜ invoke>",
             "<｜DSML｜ invoke name=\"",
             "</｜DSML｜ calls>",
@@ -588,7 +570,14 @@ mod tests {
                                 "type": "sequence",
                                 "elements": [
                                     {"type": "const_string", "value": "<parameter name=\""},
-                                    {"type": "any_text", "excludes": ["\""]},
+                                    {"type": "any_text", "excludes": [
+                                        "\"",
+                                        "<parameter name=",
+                                        "</parameter>",
+                                        "</invoke>",
+                                        "<invoke name=",
+                                        "</minimax:tool_call>",
+                                    ]},
                                     {"type": "const_string", "value": "\">"},
                                     text,
                                     {"type": "const_string", "value": "</parameter>\n"},
@@ -728,5 +717,136 @@ mod tests {
             value!({"type": "optional", "content": {"type": "const_string", "value": "</think>"}})
         );
         assert_eq!(parts[2]["elements"][0]["value"], "\n<minimax:tool_call>\n");
+    }
+
+    fn free_argument_excludes(grammar: &Grammar) -> (&[String], &[String]) {
+        fn find(grammar: &Grammar) -> Option<(&[String], &[String])> {
+            match grammar {
+                Grammar::Star(inner) => match inner.as_ref() {
+                    Grammar::Sequence(elements) => match elements.as_slice() {
+                        [_, Grammar::AnyText { excludes: key }, _, Grammar::AnyText { excludes: value }, _] => {
+                            Some((key, value))
+                        }
+                        _ => None,
+                    },
+                    _ => None,
+                },
+                Grammar::Sequence(elements) | Grammar::Or(elements) => {
+                    elements.iter().find_map(find)
+                }
+                Grammar::Optional(inner) | Grammar::Plus(inner) => find(inner),
+                Grammar::Tag(tag) => find(&tag.content),
+                Grammar::TriggeredTags { tags, .. } | Grammar::TagsWithSeparator { tags, .. } => {
+                    tags.iter().find_map(|tag| find(&tag.content))
+                }
+                Grammar::ConstString(_)
+                | Grammar::AnyText { .. }
+                | Grammar::Regex(_)
+                | Grammar::JsonSchema { .. }
+                | Grammar::Ebnf(_)
+                | Grammar::Token(_) => None,
+            }
+        }
+        find(grammar).expect("a free argument's key and value texts")
+    }
+
+    #[test]
+    fn a_free_parameters_name_excludes_every_tag_its_closing_quote_would_complete() {
+        let tools = [tool("ping", value!({"type": "object"}))];
+        for (format, key_excludes, value_excludes) in [
+            (
+                formats::minimax_m2(),
+                &[
+                    "\"",
+                    "<parameter name=",
+                    "</parameter>",
+                    "</invoke>",
+                    "<invoke name=",
+                    "</minimax:tool_call>",
+                ][..],
+                &[
+                    "</parameter>",
+                    "<parameter",
+                    "</invoke>",
+                    "<invoke name=\"",
+                    "</minimax:tool_call>",
+                ][..],
+            ),
+            (
+                formats::steptml(),
+                &[
+                    "\"",
+                    "<steptml:parameter name=",
+                    "</steptml:parameter>",
+                    "</steptml:invoke><｜tool_call_end｜>",
+                    "<｜tool_call_begin｜>\nfunction<｜tool_sep｜><steptml:invoke name=",
+                    "<｜tool_call_begin｜>function<｜tool_sep｜><steptml:invoke name=",
+                    "<｜tool_calls_end｜>",
+                ][..],
+                &[
+                    "</steptml:parameter>",
+                    "<steptml:parameter",
+                    "</steptml:invoke><｜tool_call_end｜>",
+                    "<｜tool_call_begin｜>\nfunction<｜tool_sep｜><steptml:invoke name=\"",
+                    "<｜tool_call_begin｜>function<｜tool_sep｜><steptml:invoke name=\"",
+                    "<｜tool_calls_end｜>",
+                ][..],
+            ),
+            (
+                formats::dots3(),
+                &[
+                    "\"",
+                    "<parameter name=",
+                    "</parameter>",
+                    "</invoke>",
+                    "</dots_function_call>",
+                ][..],
+                &[
+                    "</parameter>",
+                    "<parameter",
+                    "</invoke>",
+                    "</dots_function_call>",
+                ][..],
+            ),
+            (
+                formats::minicpm5(),
+                &["\"", "<param name=", "</param>", "</function>"][..],
+                &["</param>", "<param", "</function>"][..],
+            ),
+        ] {
+            let grammar = format.grammar(&tools, true, false).expect("a grammar");
+            let (key, value) = free_argument_excludes(&grammar);
+            assert_eq!(key, key_excludes, "{}", format.name());
+            assert_eq!(value, value_excludes, "{}", format.name());
+        }
+    }
+
+    #[test]
+    fn a_string_const_holding_the_opening_word_is_written_as_a_literal() {
+        let tools = [strict_tool(
+            "check",
+            value!({
+                "type": "object",
+                "properties": {
+                    "expr": {"type": "string", "const": "i<parameter_count"},
+                    "unsafe_close": {"type": "string", "const": "a</parameter>b"},
+                    "unsafe_exit": {"type": "string", "const": "a</invoke>b"},
+                    "wrong_type": {"type": "integer", "const": "bad"},
+                },
+                "required": ["expr", "unsafe_close", "unsafe_exit", "wrong_type"],
+                "additionalProperties": false,
+            }),
+        )];
+        let tags = invokes(&formats::minimax_m2(), &tools);
+        let params = tags[0]["content"]["elements"]
+            .as_array()
+            .expect("four parameters");
+        assert_eq!(
+            params[0]["elements"][3],
+            value!({"type": "const_string", "value": "i<parameter_count"})
+        );
+        assert_eq!(params[1]["elements"][3]["type"], "any_text");
+        assert_eq!(params[2]["elements"][3]["type"], "any_text");
+        assert_eq!(params[3]["elements"][3]["type"], "json_schema");
     }
 }

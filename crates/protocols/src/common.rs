@@ -313,6 +313,16 @@ impl CachePartition<'_> {
     }
 }
 
+/// Whether a request may go to a second server too, as a host sends it to try that server.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum SecondSend {
+    /// The second server does the model's work again, and nothing else.
+    Harmless,
+    /// The request, or something in it, is not known to be plain.
+    Unjudged,
+}
+
 /// Trait for unified access to generation request properties
 /// Implemented by ChatCompletionRequest, CompletionRequest, GenerateRequest,
 /// EmbeddingRequest, RerankRequest, and ResponsesRequest
@@ -363,6 +373,11 @@ pub trait GenerationRequest: Send + Sync {
     /// samples or prompts: the limit of one answer.
     fn max_output_tokens(&self) -> Option<u32> {
         None
+    }
+
+    /// Whether a second send of the request does no harm.
+    fn second_send(&self) -> SecondSend {
+        SecondSend::Unjudged
     }
 
     /// The fields that partition the backend's prefix cache for this request.

@@ -821,6 +821,7 @@ impl Format {
         };
         let markers = self.call_markers();
         let markers = markers.as_ref();
+        let mut block_ways: Option<Vec<WayIn<'_>>> = None;
         let (calls, prefixed) = match self.call_syntax()? {
             CallSyntax::JsonList | CallSyntax::JsonAlone(_) => match markers {
                 None => match self.opened_list_markers() {
@@ -865,14 +866,14 @@ impl Format {
             }
             CallSyntax::Keyed(tags) => {
                 let markers = markers?;
-                let ways_in = self.ways_into_block(markers, options);
-                (keyed::calls(markers, &ways_in, tags, &named, count), true)
+                let ways_in = block_ways.insert(self.ways_into_block(markers, options));
+                (keyed::calls(markers, ways_in, tags, &named, count), true)
             }
-            CallSyntax::Tagged(spelling, _) => {
+            CallSyntax::Tagged(spelling, placement) => {
                 let markers = markers?;
-                let ways_in = self.ways_into_block(markers, options);
+                let ways_in = block_ways.insert(self.ways_into_block(markers, options));
                 (
-                    tagged::calls(markers, &ways_in, *spelling, &named, count),
+                    tagged::calls(markers, ways_in, *spelling, *placement, &named, count),
                     true,
                 )
             }
@@ -887,7 +888,7 @@ impl Format {
                 marker,
                 between_calls,
             } => {
-                let ways_in = markers.map(|markers| self.ways_into_block(markers, options));
+                block_ways = markers.map(|markers| self.ways_into_block(markers, options));
                 (
                     json::named_arguments_calls(
                         self,
@@ -896,7 +897,7 @@ impl Format {
                             between_calls,
                         },
                         markers,
-                        ways_in.as_deref().unwrap_or_default(),
+                        block_ways.as_deref().unwrap_or_default(),
                         &named,
                         count,
                     )?,
@@ -954,6 +955,25 @@ impl Format {
             return Some(self.bounded(tag));
         }
         let after = self.around(|layout| layout.thought.as_ref()).1;
+        // Under `auto` a bare triggered tag already takes free text before its trigger; an empty
+        // separator lets a call's opener split across an `AnyText` prefix and escape its schema.
+        // Keep the prefix when a separator guards the seam or a close into the block triggers it.
+        let prefixed = if prefixed
+            && !options.at_least_one
+            && options.reasoning_open
+            && matches!(options.start, GrammarStart::Unknown | GrammarStart::Either)
+            && after.is_empty()
+        {
+            let closes = |ways: &[WayIn<'_>]| ways.iter().any(|way| way.close.is_some());
+            match block_ways.as_deref() {
+                Some(ways) => closes(ways),
+                None => markers
+                    .and_then(|markers| markers.block.as_ref())
+                    .is_some_and(|block| closes(&self.ways_into(block.state))),
+            }
+        } else {
+            prefixed
+        };
         let tag = self.led(
             calls,
             options.reasoning_open,
@@ -2346,7 +2366,7 @@ mod tests {
                             {"type": "const_string", "value": "true\">"},
                             {"type": "any_text", "excludes": [
                                 "</｜DSML｜ parameter>",
-                                "<｜DSML｜ parameter",
+                                "<｜DSML｜",
                                 "</｜DSML｜ invoke>",
                                 "<｜DSML｜ invoke name=\"",
                                 "</｜DSML｜ calls>",
@@ -2407,7 +2427,7 @@ mod tests {
                             {"type": "const_string", "value": "true\">"},
                             {"type": "any_text", "excludes": [
                                 "</｜DSML｜parameter>",
-                                "<｜DSML｜parameter",
+                                "<｜DSML｜",
                                 "</｜DSML｜invoke>",
                                 "<｜DSML｜invoke name=\"",
                                 "</｜DSML｜tool_calls>",
@@ -2525,6 +2545,36 @@ mod tests {
                 ],
                 "{start:?} {reasoning_open} {one_call}"
             );
+            if reasoning_open && matches!(start, GrammarStart::Unknown | GrammarStart::Either) {
+                let starts_free = |format: &Format| match format.grammar_for(&tools, options) {
+                    Some(Grammar::Sequence(elements)) => {
+                        matches!(elements.first(), Some(Grammar::AnyText { .. }))
+                    }
+                    _ => false,
+                };
+                // A close into the block or a nonempty post-thought separator keeps the prefix.
+                let mut kept = names(&starts_free);
+                kept.sort_unstable();
+                assert_eq!(
+                    kept,
+                    [
+                        "deepseek_v3",
+                        "deepseek_v3.1",
+                        "glm4",
+                        "longcat",
+                        "qwen3",
+                        "qwen3_tagged",
+                        "ripple",
+                        "seed_oss",
+                        "zaya",
+                    ],
+                    "{start:?}"
+                );
+                assert!(
+                    !starts_free(&formats::Table::Qwen3Tagged.format().with_thought_after("")),
+                    "{start:?}: empty-separator override drops the prefix"
+                );
+            }
         }
         assert_eq!(
             names(&|format| !format.takes_every_value()),
@@ -3117,14 +3167,13 @@ mod tests {
                     .grammar(&tools, false, true)
                     .expect("a grammar")
                     .payload();
-                let calls = "/format/elements/1";
-                let stopping = stopping_at(owed_at(open, calls, at_least_one), calls);
+                let stopping = stopping_at(owed_at(open, "/format", at_least_one), "/format");
                 let expected = if at_least_one {
                     let mut owed = format
                         .grammar(&tools, true, true)
                         .expect("a grammar")
                         .payload();
-                    owed["format"]["elements"][2] = stopping["format"]["elements"][1].clone();
+                    owed["format"]["elements"][2] = stopping["format"].clone();
                     owed
                 } else {
                     stopping

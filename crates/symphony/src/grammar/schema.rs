@@ -189,6 +189,20 @@ pub(super) fn string_enum<'a>(schema: &'a Value, target: Option<&'a Value>) -> O
         .map(Vec::as_slice)
 }
 
+pub(super) fn string_const<'a>(schema: &'a Value, definitions: Definitions<'a>) -> Option<&'a str> {
+    if !definitions.pointers_resolve(schema) {
+        return None;
+    }
+    let target = definitions.target_of(schema);
+    if keyword(schema, target, "type")
+        .and_then(Value::as_str)
+        .is_some_and(|kind| kind != "string")
+    {
+        return None;
+    }
+    keyword(schema, target, "const").and_then(Value::as_str)
+}
+
 pub(super) fn shape(
     schema: &Value,
     definitions: Definitions<'_>,

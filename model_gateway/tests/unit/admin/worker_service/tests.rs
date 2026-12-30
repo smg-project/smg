@@ -347,7 +347,7 @@ async fn a_post_refused_for_a_registration_of_another_kind_leaves_no_reservation
 }
 
 #[tokio::test]
-async fn a_leftover_reservation_with_no_job_in_flight_is_admitted_under_its_id() {
+async fn a_post_over_a_leftover_reservation_is_admitted_under_an_id_of_its_own() {
     let registry = Arc::new(WorkerRegistry::new());
     let url = "grpc://10.0.0.5:8000";
     let reserved = registry.reserve_id_for_url(url);
@@ -367,8 +367,14 @@ async fn a_leftover_reservation_with_no_job_in_flight_is_admitted_under_its_id()
         .create_worker(worker_spec(url))
         .await
         .expect("a leftover reservation is no registration in flight");
-    assert_eq!(admitted.worker_id, reserved, "the 202 names the adopted id");
-    assert_eq!(registry.get_id_by_url_or_reservation(url), Some(reserved));
+    assert_ne!(
+        admitted.worker_id, reserved,
+        "a removal can still be kept for the group that left the id"
+    );
+    assert_eq!(
+        registry.get_id_by_url_or_reservation(url),
+        Some(admitted.worker_id)
+    );
 }
 
 #[tokio::test]
@@ -1772,37 +1778,284 @@ fn service_that_runs_no_job(
 }
 
 #[tokio::test]
-async fn a_delete_after_a_late_patch_sets_no_mark_and_keeps_its_removal_behind_the_registration() {
+async fn a_delete_during_a_registration_keeps_a_removal_of_its_ids_whole_group() {
     let (_context, queue, registry, service) = service_that_runs_no_job(10);
-    // A registration that has no worker yet, and a data-parallel one whose ranks stand already.
-    for (url, ranks) in [("http://10.0.0.8:8000", 0), ("http://10.0.0.9:8000", 2)] {
-        let id = registry.reserve_id_for_url(url);
-        queue.submit(registration(url)).await.expect("it is queued");
-        register_ranks(&registry, url, ranks);
-        // A late PATCH took the URL's entry and has ended.
+    let cases = [(0, false), (0, true), (2, false), (2, true)];
+    for (port, (ranks, entry_gone)) in (8000..).zip(cases) {
+        let case = format!("{ranks} ranks, entry gone: {entry_gone}");
+        let url = format!("http://10.0.0.8:{port}");
+        let id = registry.reserve_id_for_url(&url);
+        let queued = queue.submit(registration(&url)).await;
+        queued.expect("the registration is queued");
+        register_ranks(&registry, &url, ranks);
         let state = QueueTest::state(&queue);
-        state.status_map.remove(url);
+        // A late PATCH took the URL's entry and has ended.
+        if entry_gone {
+            state.status_map.remove(&url);
+        }
 
-        service
-            .delete_worker(id.as_str())
-            .await
-            .expect("the DELETE is admitted");
-        assert!(
-            !state.cancelled_before_start.contains(&id),
-            "{url}: a mark here outlives a dropped POST, and hides the ranks' removal"
+        let deleted = service.delete_worker(id.as_str()).await;
+        deleted.expect("the DELETE is admitted");
+        assert_eq!(
+            state.cancelled_before_start.contains(&id),
+            !entry_gone,
+            "{case}: the mark for a job that is still to start"
         );
-        let kept = state.kept.get(url).expect("the removal is kept");
+        let kept = state.kept.get(&url).expect("the removal is kept");
         let Some(Job::RemoveWorker {
             expected_revisions: Some(pins),
             ..
         }) = kept.removals.front()
         else {
-            panic!("{url}: the kept job is no pinned removal");
+            panic!("{case}: the kept job is no pinned removal");
         };
         assert_eq!(
-            pins.len(),
-            ranks + 1,
-            "{url}: the id and its ranks: {pins:?}"
+            *pins,
+            HashMap::from([
+                (id.as_str().to_string(), None),
+                (WorkerRemovalRequest::group_pin(&id), None),
+            ]),
+            "{case}: the ranks that stand can be another registration's"
+        );
+    }
+}
+
+/// A group's `DELETE` is kept behind the job that holds the URL, and the ranks that it saw leave.
+/// Whatever registers then came after the `DELETE`.
+async fn a_kept_delete_takes_nothing_that_registers_after_it(holder: &'static str) {
+    let url = "http://10.0.0.8:8000";
+    for (later, new_ranks) in [("a startup", 2), ("a POST", 2), ("a POST", 0)] {
+        let case = format!("behind {holder}, then {later} with {new_ranks} ranks");
+        let (context, queue, registry, service) = service_that_runs_no_job(10);
+        let ranks = || find_workers_by_url(&registry, url);
+        let mut named = registry.reserve_id_for_url(url);
+        register_ranks(&registry, url, 2);
+        QueueTest::hold_url_for_tests(&queue, url, holder);
+        let deleted = service.delete_worker(named.as_str()).await;
+        deleted.expect("the DELETE is admitted");
+        assert!(QueueTest::kept_for(&queue, url), "{case}");
+        for rank in ranks() {
+            registry.remove_by_url(rank.url());
+        }
+
+        if later == "a POST" {
+            let posted = service.create_worker(worker_spec(url)).await;
+            named = posted.expect("the POST is admitted").worker_id;
+        }
+        register_ranks(&registry, url, new_ranks);
+        let state = QueueTest::state(&queue);
+        state.status_map.remove(url);
+        let marks = state.cancelled_before_start;
+        QueueTest::run_kept(url, &context, state.status_map, state.kept, marks).await;
+        assert!(!QueueTest::kept_for(&queue, url), "{case}: it ran");
+        assert_eq!(ranks().len(), new_ranks, "{case}");
+        assert_eq!(
+            registry.get_id_by_url_or_reservation(url),
+            Some(named),
+            "{case}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_second_delete_of_a_group_takes_nothing_that_registers_after_it() {
+    a_kept_delete_takes_nothing_that_registers_after_it("RemoveWorker").await;
+}
+
+#[tokio::test]
+async fn a_groups_delete_behind_a_patch_takes_nothing_that_registers_after_it() {
+    a_kept_delete_takes_nothing_that_registers_after_it("UpdateWorker").await;
+}
+
+/// The removals of one URL that wait behind a job are merged into one. An older `DELETE` is kept, the
+/// ranks that it saw leave, `later` registers the next group, and that one is deleted as well.
+async fn a_kept_delete_hides_no_later_group_from_its_own_delete(later: WorkerRegistrationMode) {
+    let url = "http://10.0.0.8:8000";
+    let (context, queue, registry, service) = service_that_runs_no_job(10);
+    let mut id = registry.reserve_id_for_url(url);
+    register_ranks(&registry, url, 2);
+    QueueTest::hold_url_for_tests(&queue, url, "UpdateWorker");
+    let deleted = service.delete_worker(id.as_str()).await;
+    deleted.expect("the first DELETE is admitted");
+    for rank in find_workers_by_url(&registry, url) {
+        registry.remove_by_url(rank.url());
+    }
+
+    // The registration has its ranks and has not ended when the second DELETE comes.
+    if matches!(later, WorkerRegistrationMode::CreateOnly) {
+        let posted = service.create_worker(worker_spec(url)).await;
+        id = posted.expect("the POST is admitted").worker_id;
+    } else {
+        let startup = Job::AddWorker {
+            config: Box::new(worker_spec(url)),
+            registration_mode: later,
+            asker: WorkerJobAsker::Startup,
+            expected_pool_tls_digest: None,
+        };
+        queue.submit(startup).await.expect("the startup is queued");
+    }
+    register_ranks(&registry, url, 2);
+    let deleted = service.delete_worker(id.as_str()).await;
+    deleted.expect("the second DELETE is admitted");
+    let state = QueueTest::state(&queue);
+    let removals = state.kept.get(url).map(|kept| kept.removals.len());
+    assert_eq!(removals, Some(1), "one removal is kept for both");
+
+    state.status_map.remove(url);
+    let marks = state.cancelled_before_start;
+    QueueTest::run_kept(url, &context, state.status_map, state.kept, marks).await;
+    assert_eq!(find_workers_by_url(&registry, url).len(), 0);
+    assert_eq!(registry.get_id_by_url_or_reservation(url), None);
+    assert!(marks.is_empty(), "no job reads the mark any more");
+}
+
+#[tokio::test]
+async fn a_kept_delete_of_one_group_hides_no_later_group_of_another_id() {
+    a_kept_delete_hides_no_later_group_from_its_own_delete(WorkerRegistrationMode::CreateOnly)
+        .await;
+}
+
+#[tokio::test]
+async fn a_kept_delete_of_one_group_hides_no_later_group_of_the_same_id() {
+    a_kept_delete_hides_no_later_group_from_its_own_delete(WorkerRegistrationMode::Upsert).await;
+}
+
+/// A failed registration keeps its failure for a reader of its id, then a `DELETE` sets its mark,
+/// and the job ends while that `DELETE` runs.
+#[tokio::test]
+async fn a_delete_that_meets_the_end_of_a_failed_registration_leaves_no_failure() {
+    use std::time::Duration;
+
+    use crate::workflow::steps::shared::registration_hold;
+
+    let url = "http://10.0.0.8:8000";
+    let (_context, queue, registry, service) = service_that_runs_no_job(10);
+    let id = registry.reserve_id_for_url(url);
+    QueueTest::hold_url_for_tests(&queue, url, Job::REGISTRATION_TYPE);
+    let state = QueueTest::state(&queue);
+    let failure = JobStatus::failed(Job::REGISTRATION_TYPE, url, "refused".to_string());
+    state.status_map.insert(id.as_str().to_string(), failure);
+    let hold = registration_hold::place(id.as_str());
+    let the_job_ends = async {
+        let reached = tokio::time::timeout(Duration::from_secs(10), hold.reached.notified());
+        reached.await.expect("the DELETE has set its mark");
+        registry.release_reservation_if_id(url, &id);
+        type Queue<'a> = QueueTest<'a, AppContext>;
+        let (job, refused) = (Job::REGISTRATION_TYPE, Err("refused".to_string()));
+        Queue::record_job_completion(job, url, Duration::ZERO, &refused, state.status_map);
+        hold.release.notify_one();
+    };
+    let (deleted, ()) = tokio::join!(service.delete_worker(id.as_str()), the_job_ends);
+    deleted.expect("the DELETE is admitted");
+
+    // The last step of a job's end: its mark takes the failure along.
+    if state.cancelled_before_start.remove(&id).is_some() {
+        state.status_map.remove(id.as_str());
+    }
+    let shown = service.get_worker(id.as_str()).err();
+    assert!(
+        matches!(shown, Some(WorkerServiceError::NotFound { .. })),
+        "the deleted registration still shows its failure"
+    );
+}
+
+/// A registration's entry without its count is what a panic leaves (#14629).
+#[tokio::test]
+async fn a_delete_behind_a_panicked_registration_leaves_the_id_that_a_post_is_told() {
+    let url = "http://10.0.0.8:8000";
+    let (_context, queue, registry, service) = service_that_runs_no_job(10);
+    let id = registry.reserve_id_for_url(url);
+    QueueTest::hold_url_for_tests(&queue, url, Job::REGISTRATION_TYPE);
+    let deleted = service.delete_worker(id.as_str()).await;
+    deleted.expect("the DELETE is admitted");
+
+    let shown = service.get_worker(id.as_str()).ok();
+    let shown = shown.and_then(|read| read.0.job_status);
+    assert_eq!(
+        shown.map(|status| status.status).as_deref(),
+        Some("processing"),
+        "the id answers as long as the URL is blocked"
+    );
+    let refused = service.create_worker(worker_spec(url)).await;
+    assert!(
+        matches!(
+            &refused,
+            Err(WorkerServiceError::CreateInProgress {
+                worker_id: Some(named),
+                ..
+            }) if *named == id
+        ),
+        "{refused:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_delete_by_the_id_of_a_group_that_has_left_gives_the_id_back() {
+    let url = "http://10.0.0.8:8000";
+    for (holder, later_ranks) in [
+        ("RemoveWorker", 0),
+        ("RemoveWorker", 2),
+        ("UpdateWorker", 0),
+        ("UpdateWorker", 2),
+    ] {
+        let case = format!("behind {holder}, {later_ranks} ranks register after it");
+        let (context, queue, registry, service) = service_that_runs_no_job(10);
+        let id = registry.reserve_id_for_url(url);
+        QueueTest::hold_url_for_tests(&queue, url, holder);
+        let deleted = service.delete_worker(id.as_str()).await;
+        deleted.expect("the DELETE is admitted");
+        assert!(QueueTest::kept_for(&queue, url), "{case}");
+        register_ranks(&registry, url, later_ranks);
+
+        let state = QueueTest::state(&queue);
+        state.status_map.remove(url);
+        let marks = state.cancelled_before_start;
+        QueueTest::run_kept(url, &context, state.status_map, state.kept, marks).await;
+        let left = find_workers_by_url(&registry, url).len();
+        assert_eq!(left, later_ranks, "{case}");
+        let again = service.delete_worker(id.as_str()).await;
+        assert_eq!(
+            matches!(again, Err(WorkerServiceError::NotFound { .. })),
+            later_ranks == 0,
+            "{case}: {again:?}"
+        );
+    }
+}
+
+/// The registration of the id ends while the `DELETE` runs, and gives the id back.
+#[tokio::test]
+async fn a_delete_takes_no_worker_at_the_url_of_an_id_given_back_meanwhile() {
+    use crate::workflow::steps::shared::registration_hold;
+
+    let url = "http://10.0.0.8:8000";
+    for (at_the_url, ranks) in [("a startup's ranks", 2), ("a retry's worker", 0)] {
+        let (context, queue, registry, service) = service_that_runs_no_job(10);
+        let id = registry.reserve_id_for_url(url);
+        QueueTest::hold_url_for_tests(&queue, url, "UpdateWorker");
+        let hold = registration_hold::place(id.as_str());
+        let given_back = async {
+            let reached = hold.reached.notified();
+            let reached = tokio::time::timeout(std::time::Duration::from_secs(10), reached);
+            reached.await.expect("the DELETE has found its id");
+            registry.release_reservation_if_id(url, &id);
+            register_ranks(&registry, url, ranks);
+            if ranks == 0 {
+                register_worker(&registry, url, None);
+            }
+            hold.release.notify_one();
+        };
+        let (deleted, ()) = tokio::join!(service.delete_worker(id.as_str()), given_back);
+        deleted.expect("the DELETE has nothing left to do");
+
+        let stood = find_workers_by_url(&registry, url).len();
+        let state = QueueTest::state(&queue);
+        state.status_map.remove(url);
+        let marks = state.cancelled_before_start;
+        QueueTest::run_kept(url, &context, state.status_map, state.kept, marks).await;
+        assert_eq!(
+            find_workers_by_url(&registry, url).len(),
+            stood,
+            "{at_the_url}"
         );
     }
 }
@@ -1847,8 +2100,8 @@ async fn a_post_dropped_in_its_wait_leaves_no_id_to_a_delete_or_a_retry() {
                 state.cancelled_before_start.contains(&id),
                 QueueTest::kept_for(&queue, url)
             ),
-            (!entry_gone, entry_gone),
-            "the DELETE marks the POST, or its removal waits behind it"
+            (!entry_gone, true),
+            "the DELETE marks the POST, and its removal waits behind it"
         );
 
         drop(post);

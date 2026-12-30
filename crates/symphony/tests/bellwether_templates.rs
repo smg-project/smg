@@ -1490,6 +1490,80 @@ fn a_required_tag_takes_its_calls_and_no_text_after_them() {
     }
 }
 
+#[test]
+fn an_auto_tag_keeps_a_call_inside_its_tag_with_the_thought_open() {
+    const CALL: &str = "<tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n</function>\n</tool_call>";
+    const BAD: &str = "<tool_call>\n<function=get_weather>\n<parameter=bad>1</parameter>\n</function>\n</tool_call>";
+    let tools = [Tool {
+        tool_type: "function".to_string(),
+        function: Function {
+            name: "get_weather".to_string(),
+            description: None,
+            parameters: Some(json!({
+                "type": "object",
+                "properties": {"city": {"type": "string"}},
+                "required": ["city"],
+            })),
+            strict: None,
+            extra: Default::default(),
+        },
+    }];
+    for (name, format) in [
+        (
+            "qwen3_tagged_direct",
+            symphony::formats::Table::Qwen3TaggedDirect.format(),
+        ),
+        (
+            "qwen3_tagged empty after",
+            symphony::formats::Table::Qwen3Tagged
+                .format()
+                .with_thought_after(""),
+        ),
+    ] {
+        for (ro, lead) in [(true, "t</think>"), (false, "")] {
+            let auto = format.grammar(&tools, false, ro).expect("a tag");
+            assert!(
+                !accepts(&auto, &format!("{lead}{BAD}")),
+                "{name} ro={ro}: a call past the tag"
+            );
+            assert!(
+                accepts(&auto, &format!("{lead}Sure.{CALL}")),
+                "{name} ro={ro}: prose, then a call"
+            );
+            assert!(
+                accepts(&auto, &format!("{lead}Yes.")),
+                "{name} ro={ro}: a plain answer"
+            );
+        }
+    }
+    let qwen3_one = symphony::formats::Table::Qwen3
+        .format()
+        .grammar_for(
+            &tools,
+            Options {
+                at_least_one: false,
+                reasoning_open: true,
+                thought_closed: false,
+                one_call: true,
+                start: GrammarStart::Unknown,
+            },
+        )
+        .expect("a tag");
+    let json_call = "<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Paris\"}}\n</tool_call>";
+    assert!(
+        !accepts(&qwen3_one, &format!("Rehearsing {json_call}")),
+        "qwen3 one_call: an early call before the separator cannot end the thought"
+    );
+    assert!(
+        accepts(&qwen3_one, &format!("Plan.</think>\n\n{json_call}")),
+        "qwen3 one_call: thought, separator, then call"
+    );
+    assert!(
+        accepts(&qwen3_one, "Plan.</think>\n\nDone."),
+        "qwen3 one_call: thought, separator, then plain answer"
+    );
+}
+
 const ONE_CALL_OF: &[(&str, &str, &str)] = &[
     (
         "qwen2.5",
@@ -1890,6 +1964,7 @@ fn an_attributed_value_stops_before_the_next_parameters_opening_word() {
         second_param: &'static str,
         after_call: &'static str,
         word: &'static str,
+        other_word: Option<&'static str>,
         typed_tail: &'static str,
         next_call: Option<&'static str>,
     }
@@ -1904,6 +1979,7 @@ fn an_attributed_value_stops_before_the_next_parameters_opening_word() {
                 "<｜DSML｜parameter name=\"days\" string=\"false\">3</｜DSML｜parameter>\n",
             after_call: "</｜DSML｜invoke>\n</｜DSML｜function_calls>",
             word: "<｜DSML｜parameter",
+            other_word: Some("<｜DSML｜ parameter"),
             typed_tail: " string=\"false\">3",
             next_call: Some("<｜DSML｜invoke name=\"forecast\">"),
         },
@@ -1916,6 +1992,7 @@ fn an_attributed_value_stops_before_the_next_parameters_opening_word() {
                 "<｜DSML｜parameter name=\"days\" string=\"false\">3</｜DSML｜parameter>\n",
             after_call: "</｜DSML｜invoke>\n</｜DSML｜tool_calls>",
             word: "<｜DSML｜parameter",
+            other_word: Some("<｜DSML｜ parameter"),
             typed_tail: " string=\"false\">3",
             next_call: Some("<｜DSML｜invoke name=\"forecast\">"),
         },
@@ -1928,6 +2005,7 @@ fn an_attributed_value_stops_before_the_next_parameters_opening_word() {
                 "<｜DSML｜ parameter name=\"days\" string=\"false\">3</｜DSML｜ parameter>\n",
             after_call: "</｜DSML｜ invoke>\n</｜DSML｜ calls>",
             word: "<｜DSML｜ parameter",
+            other_word: Some("<｜DSML｜parameter"),
             typed_tail: " string=\"false\">3",
             next_call: Some("<｜DSML｜ invoke name=\"forecast\">"),
         },
@@ -1939,6 +2017,7 @@ fn an_attributed_value_stops_before_the_next_parameters_opening_word() {
             second_param: "<parameter name=\"days\">3</parameter>\n",
             after_call: "</invoke>\n</minimax:tool_call>",
             word: "<parameter",
+            other_word: None,
             typed_tail: ">3",
             next_call: None,
         },
@@ -1950,6 +2029,7 @@ fn an_attributed_value_stops_before_the_next_parameters_opening_word() {
             second_param: "<parameter name=\"days\">\n3\n</parameter>\n",
             after_call: "</invoke>\n</dots_function_call>",
             word: "<parameter",
+            other_word: None,
             typed_tail: ">\n3",
             next_call: None,
         },
@@ -1961,6 +2041,7 @@ fn an_attributed_value_stops_before_the_next_parameters_opening_word() {
             second_param: "<steptml:parameter name=\"days\">3</steptml:parameter>",
             after_call: "</steptml:invoke><｜tool_call_end｜><｜tool_calls_end｜>",
             word: "<steptml:parameter",
+            other_word: None,
             typed_tail: ">3",
             next_call: None,
         },
@@ -1971,6 +2052,7 @@ fn an_attributed_value_stops_before_the_next_parameters_opening_word() {
             second_param: "<param name=\"days\">3</param>",
             after_call: "</function>",
             word: "<param",
+            other_word: None,
             typed_tail: ">3",
             next_call: None,
         },
@@ -2010,6 +2092,10 @@ fn an_attributed_value_stops_before_the_next_parameters_opening_word() {
             assert!(
                 accepts(&tag, &wrap("London", true)),
                 "{what}: every value closed"
+            );
+            assert!(
+                accepts(&tag, &wrap("London", false)),
+                "{what}: optional parameter omitted"
             );
             assert!(
                 accepts(&tag, &wrap("London < Paris", true)),
@@ -2059,6 +2145,18 @@ fn an_attributed_value_stops_before_the_next_parameters_opening_word() {
                 !accepts(&tag, &wrap(&format!("London {}s>", case.word), true)),
                 "{what}: the opener's word in the plural"
             );
+            if let Some(other_word) = case.other_word {
+                assert!(
+                    !accepts(
+                        &tag,
+                        &wrap(
+                            &format!("London\n{other_word} name=\"days\"{}", case.typed_tail),
+                            false
+                        )
+                    ),
+                    "{what}: a value running over the other DSML spelling"
+                );
+            }
             if let Some(next_call) = case.next_call {
                 assert!(
                     !accepts(&tag, &wrap(&format!("London\n{next_call}"), false)),
@@ -2180,6 +2278,10 @@ fn a_keyed_value_stops_before_the_next_keys_opening_word() {
             assert!(
                 accepts(&tag, &wrap("London", true)),
                 "{what}: every value closed"
+            );
+            assert!(
+                accepts(&tag, &wrap("London", false)),
+                "{what}: optional parameter omitted"
             );
             assert!(
                 accepts(&tag, &wrap("London < Paris", true)),

@@ -6,7 +6,10 @@ use std::sync::Arc;
 use openai_protocol::common::Tool;
 use serde_json::Value;
 
-use super::{calls, CallMarkers, Count, Grammar, Tag, WayIn};
+use super::{
+    calls::{self, Ends},
+    CallMarkers, Count, Grammar, Tag, WayIn,
+};
 use crate::{format::Whitespace, tagged::keyed::Tags};
 
 pub(super) fn calls(
@@ -17,8 +20,8 @@ pub(super) fn calls(
     count: Count<'_>,
 ) -> Grammar {
     let ends = Ends {
-        key_open: tags.key_open,
-        value_close: tags.value_close,
+        close: tags.value_close,
+        next_open: tags.key_open.trim_end_matches('>'),
         call_exits: &markers.call_exits,
     };
     let calls = tools.iter().map(|tool| {
@@ -74,29 +77,6 @@ pub(super) fn compact_calls(
     count.triggered(vec![markers.call_open.to_string()], tags)
 }
 
-/// What a value cannot hold: its own closing tag, the next key's opening word (the value's text to
-/// the reader, held out only so a model that leaves out the close stops before it), and the
-/// table's terminals out of the arguments state, which the engine takes wherever they stand inside
-/// a call.
-struct Ends<'a> {
-    key_open: &'a str,
-    value_close: &'a str,
-    call_exits: &'a [&'a str],
-}
-
-impl Ends<'_> {
-    /// A key's opener ends the value at its word, before its `>`: where the tag spans several
-    /// tokens, a stop at the `>` would leave the word in the value.
-    fn text(&self) -> Grammar {
-        let mut excludes = vec![
-            self.value_close.to_string(),
-            self.key_open.trim_end_matches('>').to_string(),
-        ];
-        excludes.extend(self.call_exits.iter().map(|exit| exit.to_string()));
-        Grammar::AnyText { excludes }
-    }
-}
-
 fn call(
     markers: &CallMarkers<'_>,
     tags: &Tags,
@@ -117,7 +97,7 @@ fn call(
 fn arguments(tags: &Tags, ends: &Ends<'_>, parameters: &Value) -> Grammar {
     calls::arguments(
         parameters,
-        || ends.text(),
+        ends,
         |key, value| argument(tags, key, value),
         || any_argument(tags, ends),
     )
@@ -137,10 +117,15 @@ fn argument(tags: &Tags, key: Grammar, value: Grammar) -> Grammar {
     ])
 }
 
+/// The reader takes any other tag of the syntax in a key as cutting it short, and the engine a call
+/// exit as ending the call.
 fn any_argument(tags: &Tags, ends: &Ends<'_>) -> Grammar {
-    let key = Grammar::AnyText {
-        excludes: vec![tags.key_close.to_string()],
-    };
+    let key = ends.until(&[
+        tags.key_close,
+        tags.key_open,
+        tags.value_open,
+        tags.value_close,
+    ]);
     argument(tags, key, ends.text())
 }
 
@@ -214,7 +199,14 @@ mod tests {
                         "begin": "<tool_call>ping\n",
                         "content": {"type": "star", "content": {"type": "sequence", "elements": [
                             {"type": "const_string", "value": "<arg_key>"},
-                            {"type": "any_text", "excludes": ["</arg_key>"]},
+                            {"type": "any_text", "excludes": [
+                                "</arg_key>",
+                                "<arg_key>",
+                                "<arg_value>",
+                                "</arg_value>",
+                                "</tool_call>",
+                                "<tool_call>",
+                            ]},
                             {"type": "const_string", "value": "</arg_key>\n<arg_value>"},
                             text,
                             {"type": "const_string", "value": "</arg_value>"},
@@ -462,7 +454,7 @@ mod tests {
     #[test]
     fn ling_with_the_reasoning_open_takes_the_prefix_as_glm_does() {
         let payload = formats::ling()
-            .grammar(&weather_tools(), false, true)
+            .grammar(&weather_tools(), true, true)
             .expect("a grammar")
             .payload();
         assert_eq!(payload["format"]["type"], "sequence");
@@ -476,9 +468,14 @@ mod tests {
                 "</arg_key>",
                 "<arg_value>",
                 "</arg_value>",
+                "</think>",
             ])
         );
-        assert_eq!(payload["format"]["elements"][1]["at_least_one"], false);
+        let auto = formats::ling()
+            .grammar(&weather_tools(), false, true)
+            .expect("a grammar")
+            .payload();
+        assert_eq!(auto["format"]["type"], "triggered_tags");
     }
 
     #[test]
@@ -536,6 +533,37 @@ mod tests {
                 format.name()
             );
         }
+    }
+
+    #[test]
+    fn a_string_const_holding_the_opening_word_is_written_as_a_literal() {
+        let mut check = tool(
+            "check",
+            value!({
+                "type": "object",
+                "properties": {
+                    "expr": {"type": "string", "const": "i<arg_key_count"},
+                    "unsafe_close": {"type": "string", "const": "a</arg_value>b"},
+                    "unsafe_exit": {"type": "string", "const": "a<tool_call>b"},
+                },
+                "required": ["expr", "unsafe_close", "unsafe_exit"],
+                "additionalProperties": false,
+            }),
+        );
+        check.function.strict = Some(true);
+        let payload = formats::glm4()
+            .grammar(&[check], true, false)
+            .expect("a grammar")
+            .payload();
+        let pairs = required_calls(&payload)[0]["content"]["elements"]
+            .as_array()
+            .expect("three pairs");
+        assert_eq!(
+            pairs[0]["elements"][3],
+            value!({"type": "const_string", "value": "i<arg_key_count"})
+        );
+        assert_eq!(pairs[1]["elements"][3]["type"], "any_text");
+        assert_eq!(pairs[2]["elements"][3]["type"], "any_text");
     }
 
     #[test]

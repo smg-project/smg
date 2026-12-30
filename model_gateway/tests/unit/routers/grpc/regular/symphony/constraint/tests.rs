@@ -3394,7 +3394,7 @@ const STOPS_AT_THE_WORD: [(&str, &str, &str); 3] = [
     (
         "deepseek_v4.1",
         "deepseek-ai/DeepSeek-V4.1-Flash",
-        "<｜DSML｜ parameter",
+        "<｜DSML｜",
     ),
     ("minimax_m2", "MiniMaxAI/MiniMax-M2.5", "<parameter"),
     ("glm4", "zai-org/GLM-4.6", "<arg_key"),
