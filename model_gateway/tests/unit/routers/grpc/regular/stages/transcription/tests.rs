@@ -18,7 +18,15 @@ use smg_worker::{
 };
 
 use super::*;
-use crate::routers::grpc::backend_client::BasicWorkerBuilder;
+use crate::routers::{common::snapshot::WorkerRegistry, grpc::backend_client::BasicWorkerBuilder};
+
+fn resolve_in(
+    registry: &WorkerRegistry,
+    model_id: &str,
+) -> Option<&'static dyn TranscriptionFamily> {
+    let canonical = registry.canonical_model_generation(model_id);
+    resolve_family(canonical.as_deref(), model_id)
+}
 
 fn audio(file_name: &str, content_type: Option<&str>) -> AudioFile {
     AudioFile {
@@ -67,10 +75,61 @@ fn resolves_family_from_model_identity_labels_only() {
         ))
         .unwrap();
 
-    assert!(resolve_family(&registry, "Qwen/Qwen3-ASR-1.7B").is_some());
-    assert!(resolve_family(&registry, "asr-prod").is_some());
-    assert!(resolve_family(&registry, "chat-prod").is_none());
-    assert!(resolve_family(&registry, "unknown-model").is_none());
+    assert!(resolve_in(&registry, "Qwen/Qwen3-ASR-1.7B").is_some());
+    assert!(resolve_in(&registry, "asr-prod").is_some());
+    assert!(resolve_in(&registry, "chat-prod").is_none());
+    assert!(resolve_in(&registry, "unknown-model").is_none());
+}
+
+#[test]
+fn resolve_family_for_unknown_model_reads_only_wildcard_workers() {
+    use llm_tokenizer::TokenizerRegistry;
+    use openai_protocol::{transcription::TranscriptionRequest, UNKNOWN_MODEL_ID};
+
+    use crate::routers::grpc::{
+        context::{RequestType, SharedComponents},
+        regular::symphony::template::Templates,
+        utils::{chat_utils::canonical_model, ParserResolver},
+    };
+
+    let registry = Arc::new(WorkerRegistry::new());
+    let wildcard = Arc::new(
+        BasicWorkerBuilder::new("http://nemotron-wildcard:9000")
+            .label("model_path", "/models/Nemotron-3.5-Transcribe")
+            .build(),
+    );
+    registry.register(wildcard).unwrap();
+    registry
+        .register(labeled_worker(
+            "http://qwen:9000",
+            "Qwen/Qwen3-ASR-1.7B",
+            &[],
+        ))
+        .unwrap();
+
+    let tokenizer_registry = Arc::new(TokenizerRegistry::new());
+    let components = Arc::new(SharedComponents {
+        templates: Arc::new(Templates::new(Arc::clone(&tokenizer_registry))),
+        tokenizer_registry,
+        worker_registry: Arc::clone(&registry),
+        parser_resolver: ParserResolver::disabled(),
+        multimodal: None,
+        tokenizer_autoload: false,
+        tokenizer_load_failures: Arc::default(),
+    });
+    let body = TranscriptionRequest {
+        model: UNKNOWN_MODEL_ID.to_string(),
+        ..Default::default()
+    };
+    let ctx = RequestType::Transcription {
+        request: Arc::new(body),
+        audio: Arc::new(audio("clip.wav", Some("audio/wav"))),
+    }
+    .resolved(None, UNKNOWN_MODEL_ID.to_string(), components);
+
+    let snapshot = canonical_model(&ctx, "test").expect("wildcard lookup succeeds");
+    let family = resolve_family(snapshot.as_deref(), UNKNOWN_MODEL_ID).expect("wildcard family");
+    assert_eq!(family.name(), FAMILIES[1].name());
 }
 
 #[test]
@@ -128,7 +187,9 @@ const NEMOTRON_LABELS: &[(&str, &str)] = &[
 ];
 
 fn family_name(registry: &WorkerRegistry, model_id: &str) -> Option<&'static str> {
-    resolve_family(registry, model_id).map(TranscriptionFamily::name)
+    let canonical = registry.resolve_model_alias(model_id);
+    let id = canonical.as_deref().unwrap_or(model_id);
+    resolve_in(registry, id).map(TranscriptionFamily::name)
 }
 
 fn mesh_import_worker(origin: &Arc<dyn Worker>) -> Arc<dyn Worker> {
@@ -380,6 +441,22 @@ fn resolve_family_takes_the_lowest_family_across_id_and_workers() {
         assert_eq!(family_name(reg, "asr-primary-alias"), Some("Qwen3-ASR"));
         assert_eq!(family_name(reg, "speech-secondary"), Some("Qwen3-ASR"));
     }
+
+    // Production canonicalizes an alias before calling `resolve_family`, so a Qwen-named alias for
+    // a Nemotron-labeled model resolves from the canonical model's labels, not the alias string.
+    let cross_alias = WorkerRegistry::new();
+    cross_alias
+        .register(worker_with_cards(
+            "grpc://cross-alias:9000",
+            ConnectionMode::Grpc,
+            vec![ModelCard::new("speech-y").with_aliases(vec!["qwen3-asr-alias".to_string()])],
+            NEMOTRON_LABELS,
+        ))
+        .unwrap();
+    assert_eq!(
+        family_name(&cross_alias, "qwen3-asr-alias"),
+        Some("Nemotron-3.5-Transcribe")
+    );
 
     // A Qwen3-ASR label on a multi-card worker with a neutral primary outranks a recognized
     // Nemotron secondary card locally and after mesh import.

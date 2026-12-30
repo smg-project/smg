@@ -294,11 +294,12 @@ impl<'a> RunState<'a> {
 }
 
 enum Walk {
+    /// Every block placed; carries the mismatches whose destinations placed blocks.
     Done(usize),
     Restart,
     NoParent,
-    /// The count is the leading blocks placed before the cap (the locked walk returns it as 0), and
-    /// 0 where writing them made the index forget the worker.
+    /// From `store_walk_locked`, the mismatches whose destinations placed blocks before the cap;
+    /// `store_walk` turns it into the leading blocks placed (0 if writing cleared the worker).
     AtCap(usize),
 }
 
@@ -419,6 +420,7 @@ struct Compared {
 enum WalkPoint {
     AfterDescend,
     BeforeInsertChild,
+    BeforeConfirm,
 }
 
 #[cfg(test)]
@@ -439,9 +441,26 @@ fn hit_walk_hook(point: WalkPoint) {
     });
 }
 
-#[inline]
-fn mismatch_of(found: Option<Compared>) -> usize {
-    usize::from(found.is_some_and(|found| found.mismatch))
+/// Mismatches met during one walk: bit 0 is pending on the child just entered; upper bits are those
+/// whose destination run placed blocks.
+#[derive(Clone, Copy, Default)]
+struct Mismatches(usize);
+
+impl Mismatches {
+    #[inline]
+    fn defer(&mut self, mismatch: bool) {
+        self.0 |= usize::from(mismatch);
+    }
+
+    #[inline]
+    fn accept(&mut self) {
+        self.0 += self.0 & 1;
+    }
+
+    #[inline]
+    fn landed(self) -> usize {
+        self.0 >> 1
+    }
 }
 
 #[inline]
@@ -1641,7 +1660,7 @@ impl ChainIndex {
     ) -> Walk {
         // Kept until the walk moves: others can change a run faster than it is compared.
         let mut found: Option<Compared> = None;
-        let mut mismatches = 0usize;
+        let mut mismatches = Mismatches::default();
         let origin_name = origin.map(|origin| origin.0);
         let (mut run_id, mut offset, mut expected) = match origin {
             None => {
@@ -1698,13 +1717,17 @@ impl ChainIndex {
                 }
                 _ => Plan::Lock,
             };
+            #[cfg(test)]
+            if found.is_some() {
+                hit_walk_hook(WalkPoint::BeforeConfirm);
+            }
             if !run.confirm(version) {
                 continue;
             }
             match plan {
                 Plan::InsertAt(at) => {
                     if !self.arena.array_fits(capacity_for(remaining.len())) {
-                        return Walk::AtCap(mismatches);
+                        return Walk::AtCap(mismatches.landed());
                     }
                     // Nothing is published until pair and run are taken: at the end of the arena
                     // or the slab the store is declined as at a cap, with what it took given back.
@@ -1713,7 +1736,7 @@ impl ChainIndex {
                         remaining.iter().map(|stored| stored.seq_hash.0),
                         capacity_for(remaining.len()),
                     ) else {
-                        return Walk::AtCap(mismatches);
+                        return Walk::AtCap(mismatches.landed());
                     };
                     let Some(new_id) = self.slab.alloc(
                         0,
@@ -1729,14 +1752,13 @@ impl ChainIndex {
                         },
                     ) else {
                         self.arena.pair_release(block, engine);
-                        return Walk::AtCap(mismatches);
+                        return Walk::AtCap(mismatches.landed());
                     };
                     set(self.slab.coverage(new_id), worker);
                     #[cfg(test)]
                     hit_walk_hook(WalkPoint::BeforeInsertChild);
                     match self.insert_child(run_id, new_id, at, head, version) {
                         Claim::Inserted => {
-                            mismatches += mismatch_of(found);
                             pending.push(Placed {
                                 run: new_id,
                                 offset: 0,
@@ -1746,12 +1768,14 @@ impl ChainIndex {
                             });
                             self.credit(worker, remaining.len());
                             self.distinct_add(worker, remaining.len());
-                            return Walk::Done(mismatches);
+                            mismatches.defer(found.is_some_and(|found| found.mismatch));
+                            mismatches.accept();
+                            return Walk::Done(mismatches.landed());
                         }
                         Claim::Exists(child, generation) => {
                             #[cfg(test)]
                             self.arena.claim_exists.fetch_add(1, Ordering::Relaxed);
-                            mismatches += mismatch_of(found.take());
+                            mismatches.defer(found.take().is_some_and(|found| found.mismatch));
                             self.discard_run(new_id, worker);
                             run_id = child;
                             expected = generation;
@@ -1768,6 +1792,7 @@ impl ChainIndex {
                     }
                 }
                 Plan::Skip(matched, conflicts) => {
+                    mismatches.accept();
                     pending.push(Placed {
                         run: run_id,
                         offset: offset as u32,
@@ -1776,20 +1801,20 @@ impl ChainIndex {
                         conflicts,
                     });
                     if matched == remaining.len() {
-                        return Walk::Done(mismatches);
+                        return Walk::Done(mismatches.landed());
                     }
                     remaining = &remaining[matched..];
                     offset += matched;
                     found = None;
                 }
                 Plan::Descend(child, generation) => {
-                    let mismatch = mismatch_of(found.take());
-                    mismatches += mismatch;
+                    let mismatch = found.take().is_some_and(|found| found.mismatch);
+                    mismatches.defer(mismatch);
                     run_id = child;
                     expected = generation;
                     offset = 0;
                     #[cfg(test)]
-                    if mismatch != 0 {
+                    if mismatch {
                         hit_walk_hook(WalkPoint::AfterDescend);
                     }
                 }
@@ -1816,9 +1841,13 @@ impl ChainIndex {
                         None => InRun::Continue(remaining),
                     };
                     let next = match in_run {
-                        InRun::Done => return Walk::Done(mismatches),
+                        InRun::Done => {
+                            mismatches.accept();
+                            return Walk::Done(mismatches.landed());
+                        }
                         InRun::Again => continue,
                         InRun::Continue(rest) => {
+                            mismatches.accept();
                             remaining = rest;
                             let end = run.len();
                             let placed = blocks.len() - remaining.len();
@@ -1830,7 +1859,8 @@ impl ChainIndex {
                             )
                         }
                         InRun::ContinueAt(rest, at, mismatch) => {
-                            mismatches += usize::from(mismatch);
+                            mismatches.accept();
+                            mismatches.defer(mismatch);
                             remaining = rest;
                             let next = self.store_at(
                                 worker,
@@ -1861,8 +1891,11 @@ impl ChainIndex {
                             expected = generation;
                             offset = 0;
                         }
-                        Ok(None) => return Walk::Done(mismatches),
-                        Err(AtCap) => return Walk::AtCap(mismatches),
+                        Ok(None) => {
+                            mismatches.accept();
+                            return Walk::Done(mismatches.landed());
+                        }
+                        Err(AtCap) => return Walk::AtCap(mismatches.landed()),
                     }
                 }
             }
