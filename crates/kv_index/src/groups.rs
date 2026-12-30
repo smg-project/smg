@@ -2,7 +2,7 @@
 //! groups evict independently.
 
 use std::{
-    collections::{hash_map::Entry, BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap},
     sync::{
         atomic::{AtomicUsize, Ordering},
         Arc,
@@ -134,7 +134,9 @@ impl Newest {
         self.turn = turn;
         self.blocks.insert(turn, hash);
         if self.blocks.len() > NEWEST_CAP {
-            self.blocks.pop_first();
+            if let Some((_, demoted)) = self.blocks.pop_first() {
+                set_turn(demoted, 0);
+            }
         }
         turn
     }
@@ -491,30 +493,36 @@ impl WorkerGroups {
         }
         let inner = &mut *self.inner.write();
         for &hash in hashes {
-            let (prefix, gone) = if let Some(named) = inner.by_engine.get_mut(&hash) {
-                let gone = take_copies(&mut inner.extra_copies, hash, named.mask & mask);
+            let mut rest = mask;
+            if let Some(named) = inner.by_engine.get_mut(&hash) {
+                let present = named.mask & mask;
+                rest &= !present;
+                let gone = take_copies(&mut inner.extra_copies, hash, present);
                 named.mask &= !gone;
-                (named.prefix, gone)
+                let prefix = named.prefix;
+                inner.remove_prefix_bits(prefix, gone);
             } else if let Some(named) = inner.lingering.get_mut(&hash) {
-                let gone = take_copies(&mut inner.extra_copies, hash, named.mask & mask);
+                let present = named.mask & mask;
+                rest &= !present;
+                let gone = take_copies(&mut inner.extra_copies, hash, present);
                 named.mask &= !gone;
                 let prefix = named.prefix;
                 if named.mask == 0 {
                     inner.lingering.remove(&hash);
                 }
-                (prefix, gone)
-            } else {
-                if let Entry::Occupied(mut waiting) = inner.pending.entry(hash) {
-                    let present = waiting.get().mask & mask;
-                    let gone = take_copies(&mut inner.pending_extra, hash, present);
-                    waiting.get_mut().mask &= !gone;
-                    if waiting.get().mask == 0 {
-                        inner.newest.leave(&waiting.remove());
+                inner.remove_prefix_bits(prefix, gone);
+            }
+            if rest != 0 {
+                if let Some(waiting) = inner.pending.get_mut(&hash) {
+                    let gone = take_copies(&mut inner.pending_extra, hash, waiting.mask & rest);
+                    waiting.mask &= !gone;
+                    if waiting.mask == 0 {
+                        if let Some(waiting) = inner.pending.remove(&hash) {
+                            inner.newest.leave(&waiting);
+                        }
                     }
                 }
-                continue;
-            };
-            inner.remove_prefix_bits(prefix, gone);
+            }
         }
     }
 

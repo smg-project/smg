@@ -105,8 +105,7 @@ pub fn apply_event<I: BlockIndex>(
                 }
                 Placement::MainAndGroup(mask) => {
                     worker_blocks.counters.window_only_removals += 1;
-                    apply_removed(removed, worker_id, indexer, worker_blocks);
-                    apply_group_removed(removed, mask, worker_blocks);
+                    apply_main_and_group_removed(removed, mask, worker_id, indexer, worker_blocks);
                 }
                 Placement::Group(mask) => {
                     apply_group_removed(removed, mask, worker_blocks);
@@ -124,8 +123,71 @@ pub fn apply_event<I: BlockIndex>(
     }
 }
 
-/// Stores of cache groups other than main attention come last: the engines publish them ahead of
-/// the main group's store of the same blocks.
+fn owned_clear(event: &KvCacheEvent) -> bool {
+    matches!(
+        &event.data,
+        Some(kv_cache_event::Data::Cleared(cleared))
+            if !foreign_owner(cleared.ownership.as_deref())
+    )
+}
+
+fn promoting_group(stored: &KvBlocksStored) -> Option<u32> {
+    (!foreign(stored)
+        && stored
+            .kv_cache_spec_kind
+            .as_deref()
+            .is_some_and(|kind| MAIN_ATTENTION_KINDS.contains(&kind)))
+    .then_some(stored.group_idx?)
+}
+
+fn segment_promotions(
+    segment: &[KvCacheEvent],
+    shown: &GroupsShown,
+) -> Option<HashMap<u32, usize>> {
+    if !segment.iter().any(|e| {
+        matches!(&e.data, Some(kv_cache_event::Data::Stored(s)) if promoting_group(s).is_some())
+    }) {
+        return None;
+    }
+    let mut remaining: Option<HashMap<u32, usize>> = None;
+    let mut re_shown = GroupsShown::default();
+    for event in segment {
+        let Some(kv_cache_event::Data::Stored(stored)) = &event.data else {
+            continue;
+        };
+        if foreign(stored) {
+            continue;
+        }
+        if let Some(group) = promoting_group(stored) {
+            if shown.knows_group(group) || re_shown.knows_group(group) {
+                *remaining
+                    .get_or_insert_with(HashMap::new)
+                    .entry(group)
+                    .or_insert(0) += 1;
+            }
+        } else if let (Some(_), Some(group)) = (&stored.kv_cache_spec_kind, stored.group_idx) {
+            if !shown.knows_group(group) {
+                re_shown.show_group(group);
+            }
+        }
+    }
+    remaining
+}
+
+fn flush_deferred<I: BlockIndex>(
+    deferred: &mut Vec<&KvCacheEvent>,
+    worker_id: u32,
+    indexer: &I,
+    worker_blocks: &mut WorkerIndexState<I::Held>,
+) {
+    for stored in deferred.drain(..) {
+        apply_event(stored, worker_id, indexer, worker_blocks);
+    }
+}
+
+/// Stores of cache groups other than main attention are deferred past main stores (and redirected
+/// kindless stores), but flushed before any removal, clear, or other non-deferred store of a known
+/// group so event order holds across them.
 pub fn apply_events<I: BlockIndex>(
     events: &[KvCacheEvent],
     worker_id: u32,
@@ -149,18 +211,63 @@ pub fn apply_events<I: BlockIndex>(
         worker_blocks.view(indexer, worker_id).created_over(indexed);
     }
     let mut deferred = Vec::new();
-    for event in events {
-        if let Some(kv_cache_event::Data::Stored(stored)) = &event.data {
-            if worker_blocks.shown.is_group_store(stored) {
-                deferred.push(event);
-                continue;
+    for segment in events.split_inclusive(owned_clear) {
+        let mut promos = worker_blocks
+            .shown
+            .main_shown
+            .then(|| segment_promotions(segment, &worker_blocks.shown))
+            .flatten();
+        for event in segment {
+            match &event.data {
+                Some(kv_cache_event::Data::Stored(stored))
+                    if stored.kv_cache_spec_kind.is_none()
+                        && !foreign(stored)
+                        && stored.group_idx.is_some_and(|group| {
+                            worker_blocks.shown.knows_group(group)
+                                && promos.as_ref().is_some_and(|map| map.contains_key(&group))
+                        }) =>
+                {
+                    apply_stored(stored, worker_id, indexer, worker_blocks);
+                    continue;
+                }
+                Some(kv_cache_event::Data::Stored(stored))
+                    if worker_blocks.shown.is_group_store(stored) =>
+                {
+                    if !foreign(stored) {
+                        if let (Some(_), Some(group)) =
+                            (&stored.kv_cache_spec_kind, stored.group_idx)
+                        {
+                            worker_blocks.shown.show_group(group);
+                        }
+                    }
+                    deferred.push(event);
+                    continue;
+                }
+                Some(kv_cache_event::Data::Removed(_) | kv_cache_event::Data::Cleared(_)) => {
+                    flush_deferred(&mut deferred, worker_id, indexer, worker_blocks);
+                }
+                Some(kv_cache_event::Data::Stored(stored)) => {
+                    if stored
+                        .group_idx
+                        .is_some_and(|group| worker_blocks.shown.knows_group(group))
+                    {
+                        flush_deferred(&mut deferred, worker_id, indexer, worker_blocks);
+                    }
+                    if let (Some(map), Some(group)) = (promos.as_mut(), promoting_group(stored)) {
+                        if let Some(count) = map.get_mut(&group) {
+                            *count -= 1;
+                            if *count == 0 {
+                                map.remove(&group);
+                            }
+                        }
+                    }
+                }
+                _ => {}
             }
+            apply_event(event, worker_id, indexer, worker_blocks);
         }
-        apply_event(event, worker_id, indexer, worker_blocks);
     }
-    for event in deferred {
-        apply_event(event, worker_id, indexer, worker_blocks);
-    }
+    flush_deferred(&mut deferred, worker_id, indexer, worker_blocks);
 }
 /// The time, stored and removed block counts, and age of one batch from [`apply_batch_measured`].
 #[derive(Debug, Clone, Copy)]
@@ -451,6 +558,45 @@ fn apply_group_removed<H: HeldBlocks>(
             .map(|&hash| SequenceHash::from(hash))
             .collect();
         view.removed(mask, &hashes);
+    }
+}
+
+fn apply_main_and_group_removed<I: BlockIndex>(
+    removed: &KvBlocksRemoved,
+    mask: u16,
+    worker_id: u32,
+    indexer: &I,
+    worker_blocks: &mut WorkerIndexState<I::Held>,
+) {
+    let Some(tier) = indexed_tier(removed.tier, removed.cache_level) else {
+        worker_blocks.counters.untracked_tier += 1;
+        return;
+    };
+    let mut evict = Vec::new();
+    let mut evicted = FxHashSet::default();
+    let mut group_only = Vec::new();
+    for &hash in &removed.block_hashes {
+        let seq_hash = SequenceHash::from(hash);
+        if worker_blocks.has_copy(seq_hash, tier) && !evicted.contains(&seq_hash) {
+            if worker_blocks.release(seq_hash, tier) {
+                evict.push(seq_hash);
+                evicted.insert(seq_hash);
+            }
+        } else {
+            group_only.push(seq_hash);
+        }
+    }
+    if !evict.is_empty() {
+        indexer.apply_removed(worker_id, &evict, &mut worker_blocks.blocks);
+        if let Some(view) = &worker_blocks.groups {
+            view.main_removed(&evict);
+        }
+    }
+    if !group_only.is_empty() {
+        worker_blocks.counters.group_removals += 1;
+        if let Some(view) = &worker_blocks.groups {
+            view.removed(mask, &group_only);
+        }
     }
 }
 
@@ -1142,6 +1288,19 @@ impl<H: HeldBlocks> WorkerIndexState<H> {
             } else {
                 self.counters.capped_copies += 1;
             }
+        }
+    }
+
+    fn has_copy(&self, seq_hash: SequenceHash, tier: IndexedTier) -> bool {
+        if !self.blocks.contains_key(seq_hash) {
+            return false;
+        }
+        match self.copies.get(&seq_hash) {
+            Some(copies) => match tier {
+                IndexedTier::Device => copies.device != 0,
+                IndexedTier::Host => copies.host != 0,
+            },
+            None => tier == IndexedTier::Device,
         }
     }
 

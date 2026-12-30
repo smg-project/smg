@@ -759,6 +759,91 @@ fn a_wait_with_free_slots_drops_no_block() {
 }
 
 #[test]
+fn removing_group_copies_reaches_pending_when_named_lacks_the_bit() {
+    let (hash, c) = (engine(0), ContentHash(100));
+    for lingers in [false, true] {
+        // 1 named + 2 waiting in group 1: remove twice, main_stored, remove once -> 0 copies.
+        let view = state_groups(&[1, 2]);
+        view.main_stored(None, &[(hash, c)]);
+        view.group_stored(1, &[hash]);
+        if lingers {
+            view.group_stored(2, &[hash]);
+            view.main_removed(&[hash]);
+        }
+        view.waiting(0b10, &[hash, hash]);
+        view.group_removed(1, &[hash, hash]);
+        assert_eq!(view.pending_blocks(), 1, "lingers={lingers}");
+        view.main_stored(None, &[(hash, c)]);
+        view.group_removed(1, &[hash]);
+        if lingers {
+            assert_eq!(view.retained_blocks(), 1, "group 2 still holds it");
+            view.group_removed(2, &[hash]);
+        }
+        assert_eq!(view.retained_blocks(), 0, "lingers={lingers}");
+        assert_eq!(view.pending_blocks(), 0, "lingers={lingers}");
+    }
+    // 2 named + 1 waiting: removals debit named copies first without touching pending.
+    let view = state_groups(&[1]);
+    view.main_stored(None, &[(hash, c)]);
+    view.group_stored(1, &[hash, hash]);
+    view.waiting(0b10, &[hash]);
+    view.group_removed(1, &[hash]);
+    assert_eq!(view.pending_blocks(), 1);
+    view.group_removed(1, &[hash]);
+    assert_eq!(view.pending_blocks(), 1);
+    view.group_removed(1, &[hash]);
+    assert_eq!(view.pending_blocks(), 0);
+    // One multi-group removal hits lingering (group 1) and pending (group 2) together.
+    let view = state_groups(&[1, 2]);
+    view.main_stored(None, &[(hash, c)]);
+    view.group_stored(1, &[hash]);
+    view.main_removed(&[hash]);
+    view.waiting(0b100, &[hash]);
+    view.removed(0b110, &[hash]);
+    assert_eq!(view.retained_blocks(), 0);
+    assert_eq!(view.pending_blocks(), 0);
+}
+
+#[test]
+fn demoted_block_clears_its_turn_before_u64_max_rollover() {
+    let blocks = |from: u64, n: usize| -> Vec<SequenceHash> {
+        (from..from + n as u64).map(SequenceHash).collect()
+    };
+    let early = blocks(1_000, PENDING_CAP - NEWEST_CAP);
+    let late = blocks(5_000_000, NEWEST_CAP);
+    let view = state_groups(&[1]);
+    view.waiting(0b10, &early);
+    view.waiting(0b10, &late);
+    // Demote late[0] (turn 1) and late[1] (turn 2) by freeing two early slots and refilling.
+    view.group_removed(1, &early[..2]);
+    view.waiting(0b10, &blocks(9_000_000, 2));
+    {
+        let inner = view.inner.read();
+        assert_eq!(inner.pending[&late[0]].turn, 0);
+        assert_eq!(inner.pending[&late[1]].turn, 0);
+    }
+    // Roll over at u64::MAX: late[2] is evicted, late[3] gets turn 1, late[4] gets turn 2.
+    view.inner.write().newest.turn = u64::MAX;
+    view.waiting(0b10, &[SequenceHash(9_000_002)]);
+    // Removing demoted late[1] must not unlink late[4] (now turn 2) from Newest.
+    view.group_removed(1, &[late[1]]);
+    assert_eq!(view.inner.read().newest.blocks.get(&2), Some(&late[4]));
+    // Filling the freed slot demotes late[3] (turn 1), and the next join must evict late[4].
+    view.waiting(0b10, &blocks(9_000_003, 2));
+    let inner = view.inner.read();
+    assert!(!inner.pending.contains_key(&late[4]), "late[4] evicted");
+    assert!(inner.pending.contains_key(&late[5]), "late[5] kept");
+}
+
+#[test]
+fn removing_an_unknown_hash_does_not_allocate_pending() {
+    let view = state_groups(&[1]);
+    assert_eq!(view.inner.read().pending.capacity(), 0);
+    view.group_removed(1, &[engine(0), engine(1)]);
+    assert_eq!(view.inner.read().pending.capacity(), 0);
+}
+
+#[test]
 fn a_block_under_a_parent_the_view_does_not_know_is_not_named() {
     let view = WorkerGroups::new();
     assert_eq!(
