@@ -83,8 +83,12 @@ fn served_models(fleet: &ModelWorkerSnapshot) -> BTreeMap<String, ServedModel> {
             tell(metadata.model_id(), release);
         }
     }
-    for alias in fleet.aliases().iter().filter(|alias| alias.self_hosted) {
-        if let Some(model) = served.get_mut(&*alias.canonical_id) {
+    for alias in fleet.aliases() {
+        if !alias.self_hosted {
+            // A provider's alias reaches the provider.
+            let model = served.entry(alias.alias.clone()).or_default();
+            model.checkpoints.insert(UNKNOWN_MODEL_ID);
+        } else if let Some(model) = served.get_mut(&*alias.canonical_id) {
             model.aliases.insert(alias.alias.clone());
         }
     }

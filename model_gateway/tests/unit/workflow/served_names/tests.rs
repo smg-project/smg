@@ -210,13 +210,16 @@ fn a_worker_without_cards_counts_under_the_name_in_its_label() {
 fn an_external_worker_leaves_its_names_to_the_provider() {
     const FOO: &str = "followed-external/foo";
     const ALIAS: &str = "followed-external/prod";
+    const DATED: &str = "followed-external/prod-2026-12";
     // Another gateway of the same process served the name before.
     let mut before = Fleet::new();
     before.register(loaded("grpc://before:1", FOO, OPAQUE_PATH, "kimi_k3"));
+    before.register(loaded("grpc://before:2", DATED, OPAQUE_PATH, "kimi_k3"));
     assert_eq!(ProviderProfile::for_model(FOO), ProviderProfile::Kimi);
+    assert_eq!(ProviderProfile::for_model(DATED), ProviderProfile::Kimi);
     let mut fleet = Fleet::new();
     let card = ModelCard::new(FOO).with_hf_model_type("kimi_k3");
-    let external = card.with_alias(ALIAS);
+    let external = card.with_alias(ALIAS).with_alias(DATED);
     fleet.register(worker(
         "https://provider:443",
         external,
@@ -225,7 +228,11 @@ fn an_external_worker_leaves_its_names_to_the_provider() {
     ));
     let own = ModelCard::new("followed-external/MiniMax-M3").with_alias(ALIAS);
     fleet.register(worker("grpc://own:1", own, OPAQUE_PATH, RuntimeType::Vllm));
-    for name in [FOO, ALIAS] {
-        assert_eq!(ProviderProfile::for_model(name), ProviderProfile::Generic);
+    for name in [FOO, ALIAS, DATED] {
+        assert_eq!(
+            ProviderProfile::for_model(name),
+            ProviderProfile::Generic,
+            "{name}"
+        );
     }
 }
