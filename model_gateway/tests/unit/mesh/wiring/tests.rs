@@ -15,8 +15,6 @@ use crate::{
     routers::grpc::backend_client::BasicWorkerBuilder,
 };
 
-mod shared_prefixes;
-
 fn empty_cluster_state() -> ClusterState {
     Arc::new(RwLock::new(BTreeMap::new()))
 }

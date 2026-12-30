@@ -1032,7 +1032,6 @@ fn a_reload_beside_a_take_ends_the_old_tree_with_it_and_the_new_one_keeps_what_i
 const A: &str = "http://a:1";
 const B: &str = "http://b:1";
 
-/// The workers the model's tree names at the end of `text`.
 fn named_at(trees: &LentTrees, text: &str) -> Vec<String> {
     let found = trees.string_tree(MODEL).match_prefix_with_counts(text);
     if found.matched_char_count < text.len() {
@@ -1051,44 +1050,90 @@ fn credited(trees: &LentTrees, text: &str, worker: &str) -> bool {
     trees.credit((MODEL, hash_node_path(text)), worker, || true)
 }
 
+fn came(trees: &LentTrees, text: &str) -> usize {
+    trees.texts_came([text].into_iter(), |_, _| true)
+}
+
 #[test]
 fn a_peers_send_names_its_worker_at_once_or_when_its_text_comes() {
     let trees = owner(document(1_000_000, 3_600));
     let text = "a prompt a peer sent";
-    assert!(!trees.text_came(text, |_, _| true), "none waits for it");
-    assert!(named_at(&trees, text).is_empty());
     for worker in [B, A, B] {
         assert!(!credited(&trees, text, worker), "its text is not here");
     }
-    assert!(trees.text_came(text, |model, _| model == MODEL));
-    assert_eq!(named_at(&trees, text), [A, B], "each that waited");
-    assert!(!trees.text_came(text, |_, _| true), "once");
+    assert_eq!(came(&trees, text), 2, "each that waited");
+    assert_eq!(named_at(&trees, text), [A, B]);
+    assert_eq!(came(&trees, text), 0, "once");
 
     assert!(credited(&trees, text, "http://c:1"), "at once");
     assert_eq!(named_at(&trees, text), [A, B, "http://c:1"]);
 }
 
+/// The texts are kept for no worker, so no prompt is routed by one, and a purge leaves them.
 #[test]
-fn a_send_that_the_host_does_not_take_makes_no_tree_and_waits_for_no_text() {
+fn one_answer_serves_every_prompt_it_brought() {
+    let trees = owner(document(1_000_000, 3_600));
+    let text = |prompt| format!("a system prompt, then prompt {prompt}");
+    let texts: Vec<String> = (0..200).map(text).collect();
+    let mut answers = 0;
+    for text in &texts {
+        if !credited(&trees, text, A) {
+            answers += 1;
+            assert_eq!(
+                trees.texts_came(texts.iter().map(String::as_str), |_, _| true),
+                1
+            );
+        }
+        assert_eq!(named_at(&trees, text), [A]);
+    }
+    assert_eq!(answers, 1);
+
+    trees.forget_workers(&[A]);
+    assert!(named_at(&trees, &texts[7]).is_empty());
+    assert!(credited(&trees, &texts[7], B), "its text is still here");
+    assert_eq!(named_at(&trees, &texts[7]), [B]);
+    let mut sizes = trees.string_tree(MODEL).get_tenant_char_count();
+    sizes.retain(|_, size| *size > 0);
+    assert!(sizes.into_keys().eq([B]), "no name of the texts' own");
+}
+
+#[test]
+fn the_texts_of_peers_are_held_to_their_size() {
+    let trees = owner(document(1_000_000, 3_600));
+    let text = |prompt: usize| format!("{prompt:04}{}", "p".repeat(1 << 20));
+    let texts: Vec<String> = (0..40).map(text).collect();
+    for page in texts.chunks(2) {
+        trees.texts_came(page.iter().map(String::as_str), |_, _| true);
+        assert!(trees.heard.total_char_size() <= HEARD_KEPT);
+    }
+    assert!(!credited(&trees, &texts[0], A), "the oldest went");
+    assert!(credited(&trees, &texts[39], A));
+}
+
+#[test]
+fn a_send_that_the_host_does_not_take_makes_no_tree_and_names_nobody() {
     let trees = owner(document(1_000_000, 3_600));
     let (text, other) = ("a prompt of no use here", "one whose worker turned");
     assert!(trees.credit((MODEL, hash_node_path(text)), A, || false));
     assert!(trees.stores.lock().is_empty(), "no tree is made");
-    assert!(!trees.text_came(text, |_, _| true));
+    assert_eq!(came(&trees, text), 0);
 
     assert!(!credited(&trees, other, A));
-    assert!(!trees.text_came(other, |_, worker| worker != A));
+    let named = trees.texts_came([other].into_iter(), |_, worker| worker != A);
+    assert_eq!(named, 0);
     assert!(named_at(&trees, other).is_empty());
 }
 
 #[test]
-fn a_purge_drops_what_waits_for_its_text() {
+fn a_purge_drops_what_waits_for_the_worker_that_left_alone() {
     let trees = owner(document(1_000_000, 3_600));
-    let text = "a prompt sent ahead of a flush";
-    assert!(!credited(&trees, text, A));
+    let text = "a prompt sent to two workers ahead of a flush";
+    for worker in [A, B] {
+        assert!(!credited(&trees, text, worker));
+    }
     trees.forget_workers(&[A]);
-    assert!(!trees.text_came(text, |_, _| true));
-    assert!(named_at(&trees, text).is_empty());
+    assert_eq!(came(&trees, text), 1);
+    assert_eq!(named_at(&trees, text), [B]);
 }
 
 /// The worker leaves, and another registers at its address, between the check and the write.
@@ -1121,36 +1166,44 @@ fn a_purge_beside_a_credit_waits_for_it_and_takes_it_out() {
             thread::sleep(Duration::from_millis(50));
             !purge.is_finished()
         };
-        assert!(trees.text_came(waits, purge_beside));
+        let named = trees.texts_came([waits].into_iter(), purge_beside);
+        assert_eq!(named, 1);
     });
     assert!(named_at(&trees, waits).is_empty());
 }
 
+/// Each prompt past the bound drops the oldest that waits, and the drop is counted once.
 #[test]
-fn a_send_waits_for_its_text_no_longer_than_a_repair_lasts() {
+fn a_full_list_of_sends_that_wait_drops_the_oldest_alone() {
     let trees = owner(document(1_000_000, 3_600));
-    let text = "a prompt whose text never came in time";
-    for (seconds, comes) in [(29, true), (31, false)] {
-        assert!(!credited(&trees, text, A));
-        for (_, _, at) in trees.awaited.lock().values_mut().flatten() {
-            let ago = Duration::from_secs(seconds);
-            *at = Instant::now().checked_sub(ago).expect("the clock's reach");
-        }
-        assert_eq!(trees.text_came(text, |_, _| true), comes, "{seconds} s");
-        trees.forget_workers(&[A]);
+    let text = |at: usize| format!("prompt {at}");
+    for at in 0..SENT_KEPT {
+        assert!(!credited(&trees, &text(at), A));
     }
-}
+    assert!(
+        !credited(&trees, &text(SENT_KEPT - 1), B),
+        "it waits already"
+    );
+    assert_eq!(trees.take_sent(|_, _, _| ()), 0, "none is dropped for it");
+    for at in SENT_KEPT..SENT_KEPT + 3 {
+        assert!(!credited(&trees, &text(at), A));
+    }
+    assert_eq!(trees.awaited.lock().sends.len(), SENT_KEPT);
+    assert_eq!(trees.take_sent(|_, _, _| ()), 3);
+    assert_eq!(trees.take_sent(|_, _, _| ()), 0, "once");
+    let named = [2, 3, SENT_KEPT - 1, SENT_KEPT + 2].map(|at| came(&trees, &text(at)));
+    assert_eq!(named, [0, 1, 2, 1]);
 
-#[test]
-fn a_full_list_of_sends_that_wait_starts_anew() {
-    let trees = owner(document(1_000_000, 3_600));
-    for hash in 1..=SENT_KEPT as u64 {
-        assert!(!trees.credit((MODEL, hash), A, || true));
+    // A purged hash that enters again is not dropped behind its stale entry in the queue.
+    trees.forget_workers(&[A, B]);
+    let again = text(5);
+    assert!(!credited(&trees, &again, A));
+    for at in 0..SENT_KEPT - 1 {
+        assert!(!credited(&trees, &format!("fresh {at}"), B));
     }
-    assert_eq!(trees.awaited.lock().len(), SENT_KEPT);
-    assert!(!credited(&trees, "the newest", A));
-    assert_eq!(trees.awaited.lock().len(), 1);
-    assert!(trees.text_came("the newest", |_, _| true));
+    assert_eq!(trees.take_sent(|_, _, _| ()), 0);
+    assert_eq!(came(&trees, &again), 1);
+    assert!(trees.awaited.lock().order.len() <= SENT_KEPT * 2);
 }
 
 #[test]
@@ -1159,8 +1212,13 @@ fn a_model_whose_index_is_no_tree_has_no_text_tree() {
     stated.index.insert("hashed".to_owned(), hashed(180, 60));
     let trees = owner(stated);
     assert!(trees.text_tree("hashed").is_none());
+    assert!(trees.dated_text_tree("hashed").is_none());
     let lent = trees.text_tree(MODEL).expect("a tree");
     assert!(Arc::ptr_eq(&lent, &trees.string_tree(MODEL)));
+    let (clock, dated) = trees.dated_text_tree(MODEL).expect("a dated tree");
+    assert!(Arc::ptr_eq(&dated, &lent));
+    let old = clock.stamp(kv_index::StampKind::String, 60, Instant::now());
+    assert!(clock.idle_secs(kv_index::StampKind::String, old, Instant::now()) >= 60);
 }
 
 #[test]

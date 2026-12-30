@@ -41,8 +41,6 @@ const REPAIR_PAGE_BUFFER_BYTES: usize = 32 * 1024 * 1024;
 pub struct MeshAdapters {
     worker: Arc<WorkerSyncAdapter>,
     tree: Arc<TreeSyncAdapter>,
-    /// Its drop ends the thread, behind the pass at hand.
-    _shares: Option<smg_worker::periodic_task::PeriodicTask>,
 }
 
 impl MeshAdapters {
@@ -55,7 +53,6 @@ impl MeshAdapters {
         cluster_state: ClusterState,
         policy_registry: Arc<PolicyRegistry>,
     ) -> Arc<Self> {
-        let lent = super::lent_trees::handle(&policy_registry, &worker_registry);
         let worker_ns = mesh_kv.configure_crdt_prefix("worker:", MergeStrategy::LastWriterWins);
         let td_ns = mesh_kv.configure_stream_prefix(
             TENANT_DELTA_PREFIX,
@@ -92,7 +89,7 @@ impl MeshAdapters {
             td_ns,
             repair_req_ns,
             repair_page_ns,
-            lent.clone().map_or(tree_handle, |lent| lent as _),
+            tree_handle,
             peers,
             node_name,
         );
@@ -101,12 +98,7 @@ impl MeshAdapters {
         // Only after the adapter subscribes to `td:` may policies write to it; otherwise the first
         // delta races the subscription setup and is dropped.
         policy_registry.set_mesh_tree_sync(Some(tree.clone()));
-        let shares = lent.map(|lent| lent.share_sent(&tree));
-        Arc::new(Self {
-            worker,
-            tree,
-            _shares: shares,
-        })
+        Arc::new(Self { worker, tree })
     }
 
     pub fn worker(&self) -> &Arc<WorkerSyncAdapter> {
