@@ -1972,6 +1972,7 @@ async fn read_kv_engine_id(worker: &dyn Worker) -> Result<Option<String>, String
             connector
                 .connect_grpc_with(&grpc_base_url(worker.base_url()), runtime, &dial)
                 .await
+                .map_err(|e| e.to_string())
         }
         None => Err(NO_ENGINE_CONNECTOR.to_string()),
     };
@@ -2553,7 +2554,9 @@ impl WorkerManager {
             {
                 Ok(c) => c,
                 Err(e) => {
-                    if let WorkerError::ConnectionFailed { ref reason, .. } = e {
+                    if let WorkerError::ConnectionFailed { ref reason, .. }
+                    | WorkerError::ConnectRefused { ref reason, .. } = e
+                    {
                         if was_uninitialized
                             && reason.starts_with(GRPC_CONNECT_FAILED)
                             && !reason.contains(NO_ENGINE_CONNECTOR)

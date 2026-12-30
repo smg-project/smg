@@ -921,7 +921,7 @@ async fn fetch_grpc_metadata_records_realtime_capabilities_and_handles_absence_o
             &self,
             _base_url: &str,
             _runtime: RuntimeType,
-        ) -> Result<Arc<dyn EngineConnection>, String> {
+        ) -> Result<Arc<dyn EngineConnection>, crate::worker::EngineConnectError> {
             Ok(Arc::clone(&self.0))
         }
         async fn connect_zmq(&self, _link: ZmqLink) -> Result<Arc<dyn EngineConnection>, String> {

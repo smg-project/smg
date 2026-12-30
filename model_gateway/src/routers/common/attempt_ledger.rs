@@ -37,10 +37,16 @@ pub(crate) fn mark_failed_side(response: &mut Response, worker: &dyn Worker) {
     });
 }
 
+#[derive(Clone, Copy)]
+enum Charge {
+    Status(u16),
+    Failure,
+}
+
 #[derive(Clone)]
 pub(crate) struct PendingCharge {
     worker: Arc<dyn Worker>,
-    status_code: u16,
+    charge: Charge,
 }
 
 pub(crate) fn mark_pending_charge(
@@ -50,8 +56,24 @@ pub(crate) fn mark_pending_charge(
 ) {
     response.extensions_mut().insert(PendingCharge {
         worker: Arc::clone(worker),
-        status_code,
+        charge: Charge::Status(status_code),
     });
+}
+
+pub(crate) fn mark_pending_failure(response: &mut Response, worker: &Arc<dyn Worker>) {
+    response.extensions_mut().insert(PendingCharge {
+        worker: Arc::clone(worker),
+        charge: Charge::Failure,
+    });
+}
+
+pub(crate) fn charge_pending(response: &Response) {
+    if let Some(charge) = response.extensions().get::<PendingCharge>() {
+        match charge.charge {
+            Charge::Status(code) => charge.worker.record_outcome(code),
+            Charge::Failure => charge.worker.record_circuit_breaker_outcome(false),
+        }
+    }
 }
 
 pub(crate) fn failed_side_type(response: &Response) -> Option<WorkerType> {
@@ -79,15 +101,28 @@ pub(crate) struct AttemptLedger {
 pub(crate) struct Charges(Arc<Mutex<Vec<String>>>);
 
 impl Charges {
+    pub(crate) fn record_failure(&self, worker: &dyn Worker) {
+        self.record(worker, Charge::Failure);
+    }
+
     pub(crate) fn record_outcome(&self, worker: &dyn Worker, status_code: u16) {
-        if worker.is_breaker_failure(status_code) {
+        self.record(worker, Charge::Status(status_code));
+    }
+
+    fn record(&self, worker: &dyn Worker, charge: Charge) {
+        if matches!(charge, Charge::Failure)
+            || matches!(charge, Charge::Status(code) if worker.is_breaker_failure(code))
+        {
             let mut charged = self.0.lock();
             if charged.iter().any(|url| url == worker.url()) {
                 return;
             }
             charged.push(worker.url().to_string());
         }
-        worker.record_outcome(status_code);
+        match charge {
+            Charge::Status(code) => worker.record_outcome(code),
+            Charge::Failure => worker.record_circuit_breaker_outcome(false),
+        }
     }
 }
 
@@ -112,7 +147,10 @@ impl AttemptLedger {
 
     pub(crate) fn charge_pending(&self, response: &Response) {
         if let Some(charge) = response.extensions().get::<PendingCharge>() {
-            self.record_outcome(charge.worker.as_ref(), charge.status_code);
+            match charge.charge {
+                Charge::Status(code) => self.record_outcome(charge.worker.as_ref(), code),
+                Charge::Failure => self.charges().record_failure(charge.worker.as_ref()),
+            }
         }
     }
 

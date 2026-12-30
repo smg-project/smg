@@ -73,7 +73,7 @@ impl EngineConnector for HostConnector {
         &self,
         url: &str,
         runtime: RuntimeType,
-    ) -> Result<Arc<dyn EngineConnection>, String> {
+    ) -> Result<Arc<dyn EngineConnection>, smg_worker::worker::EngineConnectError> {
         BackendConnector::shared().connect_grpc(url, runtime).await
     }
 
