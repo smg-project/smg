@@ -901,10 +901,7 @@ async fn a_streamed_chat_whose_worker_edits_the_body_goes_back_unshed() {
     overload_all(&router);
     // The path was decided before the worker edited the body, as for a
     // worker that joined while the request was placed.
-    let unedited = BodyFacts {
-        aliased: false,
-        mutates: false,
-    };
+    let unedited = BodyFacts { mutates: false };
     let generation = router.worker_registry.global_generation();
     assert_eq!(generation.body_facts(|_| Some(unedited)), Some(unedited));
     let route = "/v1/chat/completions";
