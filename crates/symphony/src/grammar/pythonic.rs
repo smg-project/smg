@@ -331,20 +331,13 @@ fn any_value() -> Grammar {
 }
 
 /// Where the tool declares no parameters: keyword pairs of declared JSON values, which the reader
-/// takes as members. A string is a regex: xgrammar's own refuses a token that joins the closing
-/// quote to `)`, such as Olmo 3's `")`.
+/// takes as members.
 fn any_arguments(values: Values) -> Grammar {
     let root = Value::Null;
     let definitions = Definitions::of(&root);
     let value = ["string", "number", "boolean", "null", "array", "object"]
         .into_iter()
-        .filter_map(|kind| match (kind, values) {
-            ("string", Values::Json) => Some(Grammar::Regex(
-                r#""[^"\\\x00-\x1f]*(\\(["\\/bfnrt]|u[0-9a-fA-F]{4})[^"\\\x00-\x1f]*)*""#
-                    .to_string(),
-            )),
-            _ => pinned(&json!({ "type": kind }), definitions, values),
-        })
+        .filter_map(|kind| pinned(&json!({ "type": kind }), definitions, values))
         .collect();
     let pair = Grammar::Sequence(vec![
         Grammar::Regex("[A-Za-z_][A-Za-z0-9_]*=".to_string()),
@@ -560,12 +553,31 @@ mod tests {
             ]},
             {"type": "const_string", "value": ")"},
         ]});
+        let pair = value!({"type": "sequence", "elements": [
+            {"type": "regex", "pattern": "[A-Za-z_][A-Za-z0-9_]*="},
+            {"type": "or", "elements": [
+                json_string_json(),
+                {"type": "json_schema", "json_schema": {"type": "number"}},
+                {"type": "or", "elements": [
+                    {"type": "const_string", "value": "true"},
+                    {"type": "const_string", "value": "false"},
+                ]},
+                {"type": "const_string", "value": "null"},
+                {"type": "json_schema", "json_schema": {"type": "array"}},
+                {"type": "json_schema", "json_schema": {"type": "object"}},
+            ]},
+        ]});
         let ping = value!({"type": "sequence", "elements": [
             {"type": "const_string", "value": "ping("},
-            any_arguments(Values::Json).to_json(),
+            {"type": "optional", "content": {"type": "sequence", "elements": [
+                pair,
+                {"type": "star", "content": {"type": "sequence", "elements": [
+                    {"type": "const_string", "value": ", "},
+                    pair,
+                ]}},
+            ]}},
             {"type": "const_string", "value": ")"},
         ]});
-        assert!(!ping.to_string().contains(r#"{"type":"string"}"#), "{ping}");
         let one_call = value!({"type": "or", "elements": [weather, ping]});
         assert_eq!(
             payload,

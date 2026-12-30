@@ -345,7 +345,7 @@ impl Writer<'_> {
     /// The members of a call whose tool declares none: elements of a name and text, as the reader
     /// takes them. Nothing pairs a closing tag's name with its opening one.
     fn any_members(&self) -> Grammar {
-        let name = Grammar::Regex("[A-Za-z_][A-Za-z0-9_]*".to_string());
+        let name = Grammar::Regex(r"[^\s<>/]+".to_string());
         Grammar::Star(Box::new(Grammar::Sequence(vec![
             Grammar::ConstString(format!("{}<", self.separator)),
             name.clone(),
@@ -482,11 +482,11 @@ mod tests {
             "begin": format!("{SEP}<invoke name=\"ping\">"),
             "content": {"type": "star", "content": {"type": "sequence", "elements": [
                 {"type": "const_string", "value": format!("{SEP}<")},
-                {"type": "regex", "pattern": "[A-Za-z_][A-Za-z0-9_]*"},
+                {"type": "regex", "pattern": r"[^\s<>/]+"},
                 {"type": "const_string", "value": ">"},
                 {"type": "any_text", "excludes": ["<"]},
                 {"type": "const_string", "value": format!("{SEP}</")},
-                {"type": "regex", "pattern": "[A-Za-z_][A-Za-z0-9_]*"},
+                {"type": "regex", "pattern": r"[^\s<>/]+"},
                 {"type": "const_string", "value": ">"},
             ]}},
             "end": format!("{SEP}</invoke>\n"),

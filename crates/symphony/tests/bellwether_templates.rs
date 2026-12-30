@@ -2313,6 +2313,7 @@ fn a_closed_empty_tool_takes_no_arguments_and_an_open_one_stays_free() {
     }
     for (table, unread) in [
         (T::Olmo3, "<function_calls>ping(ok)</function_calls>"),
+        (T::Lfm2_5, "<|tool_call_start|>[ping(ok)]<|tool_call_end|>"),
         (T::MinimaxM3, "<tool_call>\n]<]minimax[>[<invoke name=\"ping\">ok]<]minimax[>[</invoke>\n]<]minimax[>[</tool_call>"),
         (T::KimiK3, "<|open|>tools<|sep|><|open|>call tool=\"ping\" index=\"1\"<|sep|><|open|>argument key=\"x\" type=\"integer\"<|sep|>1<|close|>argument<|sep|><|close|>call<|sep|><|close|>tools<|sep|><|close|>message<|sep|>"),
     ] {
@@ -2321,6 +2322,45 @@ fn a_closed_empty_tool_takes_no_arguments_and_an_open_one_stays_free() {
             assert!(!accepts(&tag, unread), "{} open unread", table.name());
         }
     }
+    let lfm_tag = T::Lfm2_5
+        .format()
+        .grammar_for(&opens[0], opts)
+        .expect("a tag");
+    assert!(accepts(
+        &lfm_tag,
+        "<|tool_call_start|>[ping(x=True)]<|tool_call_end|>"
+    ));
+    let m3_open_keys = "<tool_call>\n]<]minimax[>[<invoke name=\"ping\">]<]minimax[>[<max-results>5]<]minimax[>[</max-results>]<]minimax[>[<$filter>a]<]minimax[>[</$filter>]<]minimax[>[</invoke>\n]<]minimax[>[</tool_call>";
+    let m3_open_tag = T::MinimaxM3
+        .format()
+        .grammar_for(&opens[0], opts)
+        .expect("a tag");
+    assert!(
+        accepts(&m3_open_tag, m3_open_keys),
+        "minimax_m3 non-ident keys"
+    );
+    let mut m3_parser = Engine::new(T::MinimaxM3.format(), Declared::of(&opens[0]));
+    let m3_ev = replay_after(
+        &mut m3_parser as &mut dyn Parser,
+        "",
+        m3_open_keys,
+        &[],
+        &EngineFinish::Stop,
+        false,
+    )
+    .expect("parse");
+    let m3_args = adapt::chat::message(0, &m3_ev)
+        .message
+        .tool_calls
+        .expect("call")[0]
+        .function
+        .arguments
+        .clone()
+        .expect("args");
+    assert_eq!(
+        serde_json::from_str::<Value>(&m3_args).expect("json"),
+        json!({"max-results": 5, "$filter": "a"})
+    );
     let nested = mk(Some(json!({
         "type": "object",
         "properties": {
