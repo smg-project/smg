@@ -682,6 +682,16 @@ async fn a_mark_taken_back_takes_the_failure_along_if_one_holder_was_accepted() 
         assert_eq!(kept, !first && !last, "accepted: {first}, then {last}");
         assert!(marks.is_empty() && queue.mark_holders.is_empty());
     }
+
+    // A holder joins after an accepted take-back: the last holder still takes the failure along.
+    Queue::keep_own_failure(statuses, marks, &id, false, "Other", "one-key", "refused");
+    queue.set_cancel_mark(&id);
+    queue.set_cancel_mark(&id);
+    assert!(queue.take_back_cancel_mark(&id, true));
+    queue.set_cancel_mark(&id);
+    assert!(queue.take_back_cancel_mark(&id, false));
+    assert!(queue.take_back_cancel_mark(&id, false));
+    assert!(statuses.is_empty() && marks.is_empty());
 }
 
 #[tokio::test(start_paused = true)]
