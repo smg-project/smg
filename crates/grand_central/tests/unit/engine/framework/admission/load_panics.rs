@@ -3981,11 +3981,16 @@ fn a_returning_turn_reads_the_worker_it_was_booked_for_alone() {
     drop(hook);
 
     let two = Placed::from(Arc::clone(&room.workers[0])).guard(None);
-    assert!(
-        limits.still_taken(&takers, part, FIRST),
-        "the other three take it"
-    );
-    drop(two);
+    let seen = Rc::clone(&read);
+    let hook = on_worker_load(move |worker| seen.borrow_mut().push(worker.url().to_owned()));
+    read.borrow_mut().clear();
+    assert!(limits.fits(part, FIRST), "the other three take it");
+    let booked = read.take().len();
+    assert!(limits.still_taken(&takers, part, FIRST));
+    let returned = read.take().len();
+    let unread = "as many reads as a booking: the full worker's mark refuses it unread";
+    assert_eq!((booked, returned), (1, 1), "{unread}");
+    drop((hook, two));
     assert!(limits.still_taken(&takers, part, FIRST));
     let _hook = panic_load_while(&Arc::new(AtomicBool::new(true)));
     assert!(

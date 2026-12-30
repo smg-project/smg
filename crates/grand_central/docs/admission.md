@@ -596,7 +596,8 @@ Moved to [`admission-spec.md`](admission-spec.md#sends-across-a-push).
 - A turn puts nothing on a worker and names no worker to the request.
   Under `first-fit` and `best-fit` its ticket keeps the worker that had room for its part.
   When the request returns, that worker is asked first, and the pool's other workers only where it has no room for the part.
-  Where none has room, the ticket waits again in its place, unless it starved.
+  Where none has room, the ticket waits again in its place, unless it starved or its `timeout_ms` is over: then the request is placed whatever its size.
+  Where its queue filled while the turn was out, the request is refused instead, as at a full queue.
 
 - **An arrival takes no turn.**
   It needs more workers with capacity than turns out in each required pool and no ticket waiting ahead.

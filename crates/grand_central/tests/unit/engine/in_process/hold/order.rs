@@ -405,13 +405,14 @@ fn a_sized_turn_that_returns_after_its_worker_filled_up_waits_again() {
     }
 }
 
-/// Its queue fills while the turn is out: a refusal would end its ticket.
+/// Its queue fills while the turn is out, so a refusal ends its ticket.
 #[test]
-fn a_sized_turn_whose_worker_filled_up_goes_where_another_worker_takes_it() {
+fn a_sized_turn_behind_a_full_queue_is_refused_only_where_no_worker_takes_it() {
     use crate::tracking::Placement;
 
     let ids = [7_u32; 150];
-    for order in ["first-fit", "best-fit"] {
+    let cases = ["first-fit", "best-fit"].map(|order| [(order, false), (order, true)]);
+    for (order, both_full) in cases.into_iter().flatten() {
         let engine = ordered(Some(order));
         let members = PublishedList::new(pool(2));
         let place = |at: usize, priority: i32, tokens: usize| {
@@ -454,14 +455,22 @@ fn a_sized_turn_whose_worker_filled_up_goes_where_another_worker_takes_it() {
 
         let full = [60; 3].map(waits);
         let unheld = place(0, 0, 20);
-        drop(goes);
+        let second = if both_full {
+            Some(goes)
+        } else {
+            drop(goes);
+            None
+        };
         let placed = asks(40, Some(ticket)).map(Placement::kept);
-        let refused = placed.as_ref().err();
-        assert!(
-            refused.is_none(),
-            "{order}: the second worker takes it: {refused:?}"
-        );
-        drop((stays, half, unheld, placed, full));
+        let waiting: u32 = engine.tickets.waiting().iter().map(|(_, n)| n).sum();
+        match (both_full, placed.as_ref()) {
+            (false, Ok(_)) => {}
+            (true, Err(Unplaced::Shed { .. })) => {
+                assert_eq!(waiting, 3, "{order}: its ticket ends, the queue stays full");
+            }
+            (_, answer) => panic!("{order}, both full {both_full}: {:?}", answer.err()),
+        }
+        drop((stays, half, unheld, placed, full, second));
     }
 }
 
