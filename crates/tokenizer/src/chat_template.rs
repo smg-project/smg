@@ -5545,18 +5545,20 @@ fn cut_at_final_message(
     Ok(rendered)
 }
 
-/// Verify a relocated continuation marker with an end-of-text sentinel while keeping tool calls.
-fn probe_relocated(rendered: &str, text: &str, marker: &str, marked: bool, probe: &str) -> bool {
-    let (tag, sent) = (marker.trim_end(), format!("{}_", marker.trim_end()));
-    let Some(at) = probe.rfind(&sent) else {
+/// Whether cutting `out` at its last `marker` keeps `text`: `probe` renders the same
+/// conversation with `sentinel` between `text` and `marker` (`tags = (marker, sentinel)`),
+/// and must equal `out` with `sentinel` right after `text` (whitespace aside) and `marker` behind.
+fn probe_relocated(out: &str, probe: &str, text: &str, tags: (&str, &str), marked: bool) -> bool {
+    let (tag, sentinel) = (tags.0.trim_end(), tags.1);
+    let Some(at) = probe.rfind(sentinel) else {
         return false;
     };
-    let (end, after) = (at + sent.len(), &probe[at + sent.len()..]);
-    let mid = rendered
+    let (end, after) = (at + sentinel.len(), &probe[at + sentinel.len()..]);
+    let mid = out
         .strip_prefix(probe[..at].trim_end_matches(python_isspace))
         .and_then(|r| r.strip_suffix(after));
     mid.is_some_and(|m| after.contains(tag) && m.chars().all(python_isspace))
-        && cut_at_final_message(probe[..end].to_string(), text, &sent, marked).is_ok()
+        && cut_at_final_message(probe[..end].to_string(), text, sentinel, marked).is_ok()
 }
 
 /// Render with the final message left open, following transformers'
@@ -5636,14 +5638,20 @@ pub(crate) fn continue_final_message(
                 if !rendered.contains(marker.trim_end()) {
                     return Err(err);
                 }
+                let mut sent = String::from("z9k7x4q2");
+                while rendered.contains(&sent) || text.contains(&sent) {
+                    sent.push('x');
+                }
                 tagged_messages[head.len()] = last.clone();
-                let sent = format!("{}_{marker}", marker.trim_end());
-                tag_final_message(&mut tagged_messages[head.len()], &sent)?;
+                tag_final_message(&mut tagged_messages[head.len()], &format!("{sent}{marker}"))?;
                 let probe = render(&tagged_messages, params)
                     .inspect_err(|e| tracing::debug!(%e, "continuation probe failed"));
-                if !probe.is_ok_and(|p| probe_relocated(&rendered, text, &marker, marked, &p)) {
+                if !probe
+                    .is_ok_and(|p| probe_relocated(&rendered, &p, text, (&marker, &sent), marked))
+                {
                     return Err(err);
                 }
+                // `probe_relocated` already verified the final text precedes the relocated marker.
                 cut_at_final_message(rendered, "", &marker, marked)
             })
         })();

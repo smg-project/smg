@@ -231,14 +231,62 @@ mod tests {
         assert!(continued, "clocked prompt fell back: {prompt}");
         assert!(prompt.ends_with(expected), "{prompt}");
 
+        let split_at_tag = RELOCATED_CALLS.replace(
+            "m.content[:(m.content | length) - (tag | length)]",
+            "m.content.split('CONTINUE_FINAL_MESSAGE_TAG')[0]",
+        );
+        for text in ["Checking now.", "Checking z9k7x4q2."] {
+            let msgs = chat(json!({"content": text, "tool_calls": [call.clone()]}));
+            let (prompt, continued) = ChatTemplateState::new(Some(split_at_tag.clone()))
+                .unwrap()
+                .apply_with_continuation(
+                    &msgs,
+                    ChatTemplateParams {
+                        continue_final_message: true,
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            assert!(continued, "split template fell back: {prompt}");
+            assert_eq!(
+                prompt,
+                format!("<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n{text}<|call|>get_weather<|/call|>")
+            );
+        }
+
         let drops_text = "{%- for m in messages -%}<|im_start|>{{ m.role }}\n\
             {%- if m.tool_calls -%}<|call|>CONTINUE_FINAL_MESSAGE_TAG \
+            {%- else -%}{{ m.content }}{%- endif -%}<|im_end|>\n{%- endfor -%}\
+            {%- if add_generation_prompt -%}<|im_start|>assistant\n{%- endif -%}";
+        let cut_suffix = RELOCATED_CALLS.replace(
+            "m.content[:(m.content | length) - (tag | length)]",
+            "m.content.split(':')[0]",
+        );
+        let uppercased = RELOCATED_CALLS.replace(
+            "m.content[:(m.content | length) - (tag | length)]",
+            "m.content[:(m.content | length) - (tag | length)] | upper",
+        );
+        let escaped = RELOCATED_CALLS.replace(
+            "m.content[:(m.content | length) - (tag | length)]",
+            "m.content[:(m.content | length) - (tag | length)] | replace('<', '&lt;')",
+        );
+        let repeated = RELOCATED_CALLS.replace(
+            "m.content[:(m.content | length) - (tag | length)]",
+            "m.content[:(m.content | length) - (tag | length)] + '|' + m.content[:(m.content | length) - (tag | length)]",
+        );
+        let moved_before = "{%- for m in messages -%}<|im_start|>{{ m.role }}\n\
+            {%- if m.tool_calls -%}<|call|>CONTINUE_FINAL_MESSAGE_TAG {{ m.content.split('CONTINUE_FINAL_MESSAGE_TAG')[0] }}\
             {%- else -%}{{ m.content }}{%- endif -%}<|im_end|>\n{%- endfor -%}\
             {%- if add_generation_prompt -%}<|im_start|>assistant\n{%- endif -%}";
         for (template, text) in [
             (ANSWER_ONLY, "<think>Asked.</think>The weather"),
             (drops_text, "Checking now."),
             (drops_text, "<|cal"),
+            (cut_suffix.as_str(), "Checking:now."),
+            (uppercased.as_str(), "Checking now."),
+            (escaped.as_str(), "Check <now>"),
+            (repeated.as_str(), "Checking now."),
+            (moved_before, "Checking now."),
         ] {
             let (fallback, continued) = ChatTemplateState::new(Some(template.to_string()))
                 .unwrap()
@@ -256,7 +304,7 @@ mod tests {
 
         let probe_refuses = "{%- for m in messages -%}<|im_start|>{{ m.role }}\n\
             {%- if m.role == 'assistant' and not m.tool_calls -%}{{ raise_exception('tool_calls required') }}\
-            {%- elif m.role == 'assistant' and 'CONTINUE_FINAL_MESSAGE_TAG_' in m.content -%}{{ raise_exception('probe refused') }}\
+            {%- elif m.role == 'assistant' and (m.content | length) > 40 -%}{{ raise_exception('probe refused') }}\
             {%- elif m.role == 'assistant' -%}<|call|>CONTINUE_FINAL_MESSAGE_TAG \
             {%- else -%}{{ m.content }}{%- endif -%}<|im_end|>\n{%- endfor -%}";
         let err = ChatTemplateState::new(Some(probe_refuses.to_string()))
