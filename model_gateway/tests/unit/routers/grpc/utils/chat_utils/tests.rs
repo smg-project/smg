@@ -4089,6 +4089,70 @@ fn each_replayed_field_alone_stays_out_of_the_template() {
     }
 }
 
+#[test]
+fn empty_tool_calls_list_is_omitted_from_the_template_turn() {
+    let request: ChatCompletionRequest = serde_json::from_value(json!({
+        "model": "m",
+        "messages": [
+            {"role": "user", "content": "Hi."},
+            {"role": "assistant", "content": "", "tool_calls": []},
+            {"role": "user", "content": "Still there?"}
+        ]
+    }))
+    .unwrap();
+    assert_eq!(
+        serde_json::to_value(&request.messages[1]).unwrap()["tool_calls"],
+        json!([])
+    );
+
+    let template = "{%- for m in messages -%}<{{ m.role }}>\
+        {%- if 'tool_calls' in m -%}\
+        {%- if m.tool_calls -%}[{% for c in m.tool_calls %}{{ c.function.name }}{% endfor %}]\
+        {%- elif m.content -%}{{ m.content }}\
+        {%- else -%}[]\n{%- endif -%}\
+        {%- else -%}{{ m.content }}{%- endif -%}</{{ m.role }}>{%- endfor -%}\
+        {%- if add_generation_prompt -%}<assistant>{%- endif -%}";
+    let mut tok =
+        llm_tokenizer::TiktokenTokenizer::new(llm_tokenizer::TiktokenModel::Cl100kBase).unwrap();
+    tok.set_chat_template(template.to_string()).unwrap();
+    assert_eq!(
+        process_chat_messages(&request, &tok, None).unwrap().text,
+        "<user>Hi.</user><assistant></assistant><user>Still there?</user><assistant>"
+    );
+
+    let plain: Vec<ChatMessage> = serde_json::from_value(json!([
+        {"role": "user", "content": "Hi."},
+        {"role": "assistant", "content": ""},
+        {"role": "user", "content": "Still there?"}
+    ]))
+    .unwrap();
+    for format in [
+        ChatTemplateContentFormat::String,
+        ChatTemplateContentFormat::OpenAI,
+    ] {
+        assert_eq!(
+            process_content_format(&request.messages, format, None).unwrap(),
+            process_content_format(&plain, format, None).unwrap(),
+            "{format:?}"
+        );
+    }
+
+    let with_call: ChatCompletionRequest = serde_json::from_value(json!({
+        "model": "m",
+        "messages": [
+            {"role": "user", "content": "Hi."},
+            {"role": "assistant", "content": "", "tool_calls": [
+                {"id": "c1", "type": "function", "function": {"name": "ping", "arguments": "{}"}}
+            ]}
+        ]
+    }))
+    .unwrap();
+    assert_eq!(
+        process_chat_messages(&with_call, &tok, None).unwrap().text,
+        "<user>Hi.</user><assistant>[ping]</assistant><assistant>"
+    );
+}
+
 /// A list of content parts is written in the template's format in every role
 /// that takes one: under the string format each such turn reaches the
 /// template as one text.

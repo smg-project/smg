@@ -395,11 +395,6 @@ const KNOWN_DIFFERENCES: &[(&str, &str)] = &[
          differently (smg-project/smg#2783)",
     ),
     (
-        "llama-xlam-2-8b-fc-r/render/native-empty-call-list-with-no-content",
-        "an assistant turn with an empty `tool_calls` list renders as `[]` in the gateway and \
-         as nothing in the reference (smg-project/smg#13180)",
-    ),
-    (
         "longcat-2.5/render/native-observation-of-named-results",
         "the request names the tool result and the template writes that name in front of \
          it; the gateway's tool message carries no name (crates/protocols/src/chat.rs), so \
@@ -492,11 +487,6 @@ const KNOWN_DIFFERENCES: &[(&str, &str)] = &[
         "the request continues a final user message; the gateway continues a final \
          assistant message alone (`continues_final_assistant`, crates/protocols/src/chat.rs), \
          so it renders the user turn closed, where the reference leaves it open",
-    ),
-    (
-        "xlam-2-1b-fc-r/render/native-empty-call-list-with-no-content",
-        "an assistant turn with an empty `tool_calls` list renders as `[]` in the gateway and \
-         as nothing in the reference (smg-project/smg#13180)",
     ),
 ];
 const KNOWN_UNLOADED: &[(&str, &str)] = &[
