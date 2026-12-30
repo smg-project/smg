@@ -6,13 +6,14 @@ import argparse
 import asyncio
 import importlib.util
 import json
+import pickle
 import sys
 import threading
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 
 import pytest
-from smg_grpc_servicer.sglang import headless, rust, start_defaults
+from smg_grpc_servicer.sglang import rust, start_defaults
 
 
 class _SealedArgs:
@@ -27,6 +28,9 @@ class _SealedArgs:
 
     def resolve_once(self) -> None:
         self._resolution_finished = True
+
+    def check_server_args(self) -> None:
+        pass
 
     def __setattr__(self, name: str, value) -> None:
         if not name.startswith("_") and getattr(self, "_resolution_finished", False):
@@ -388,6 +392,10 @@ def test_multinode_follower_off_main_thread_passes_defaults_to_headless(monkeypa
 
 
 def test_standalone_headless_applies_defaults_and_respects_cli_auto(monkeypatch):
+    pytest.importorskip("msgspec")
+    pytest.importorskip("zmq")
+    from smg_grpc_servicer.sglang import headless
+
     for argv, want_strategy in (
         (["--model-path", "m"], "extra_buffer_lazy"),
         (["--model-path", "m", "--mamba-radix-cache-strategy", "auto"], "extra_buffer"),
@@ -468,8 +476,96 @@ def test_already_published_args_warns_once_per_refused_setting(monkeypatch, capl
     assert (view.prefill_decode_interval, view.mamba_radix_cache_strategy) == (0, "extra_buffer")
     warnings = [r.message for r in caplog.records if r.levelname == "WARNING"]
     assert len(warnings) == 2
-    assert any("--prefill-decode-interval" in w and "0" in w for w in warnings)
-    assert any("--mamba-radix-cache-strategy" in w and "extra_buffer" in w for w in warnings)
+    assert any("--prefill-decode-interval" in w and "keeping 0" in w for w in warnings)
+    assert any(
+        "--mamba-radix-cache-strategy" in w and "keeping 'extra_buffer'" in w for w in warnings
+    )
+
+
+@pytest.mark.parametrize("already_published", [False, True])
+def test_off_thread_headless_handoff_matches_advertised_defaults(monkeypatch, already_published):
+    pytest.importorskip("msgspec")
+    pytest.importorskip("zmq")
+    from smg_grpc_servicer.sglang import headless
+
+    args = _setup_env(monkeypatch)
+    if already_published:
+        args.resolve_once()
+
+        def refuse_when_published(target, source, **fields):
+            if target is args:
+                raise ValueError("already published")
+            target._resolved_overrides.append((source, dict(fields)))
+
+        monkeypatch.setitem(
+            sys.modules,
+            "sglang.srt.arg_groups.overrides",
+            _mod("sglang.srt.arg_groups.overrides", declare_resolution=refuse_when_published),
+        )
+        monkeypatch.setitem(
+            sys.modules,
+            "sglang.srt.runtime_context",
+            _mod(
+                "sglang.srt.runtime_context",
+                get_context=lambda: SimpleNamespace(server_args=args),
+            ),
+        )
+
+    facts = rust.SglangLauncher().facts(args)
+    advertised = json.loads(facts["server_args_json"])
+    want = (advertised["prefill_decode_interval"], advertised["mamba_radix_cache_strategy"])
+
+    # Simulate spawning headless.run in a fresh process where nothing is published yet.
+    child_args = pickle.loads(pickle.dumps(args))
+    assert child_args is not args
+    published = []
+
+    class _Stop(Exception):
+        pass
+
+    def fake_publish(a, *, role):
+        published.append(_view(a))
+        raise _Stop
+
+    def child_get_context():
+        raise ValueError("config not published")
+
+    for name, attrs in (
+        ("sglang.srt.entrypoints", {}),
+        (
+            "sglang.srt.entrypoints.engine",
+            {"Engine": object, "_set_envs_and_config": lambda _a: None},
+        ),
+        ("sglang.srt.managers", {}),
+        ("sglang.srt.managers.scheduler", {"run_scheduler_process": lambda *_a: None}),
+        ("sglang.srt.plugins", {"load_plugins": lambda: None}),
+        (
+            "sglang.srt.runtime_context",
+            {"publish": fake_publish, "get_context": child_get_context},
+        ),
+        ("sglang.srt.server_args", {"PortArgs": object}),
+        (
+            "sglang.srt.utils",
+            {"configure_logger": lambda _a: None, "kill_process_tree": lambda *_a, **_k: None},
+        ),
+        (
+            "smg_grpc_servicer.sglang.scheduler_launcher",
+            {"terminate_scheduler_processes": lambda _p: None},
+        ),
+    ):
+        monkeypatch.setitem(sys.modules, name, _mod(name, **attrs))
+    monkeypatch.setattr(
+        "smg_grpc_servicer.rust_lifecycle.ensure_spawn_start_method", lambda _w: None
+    )
+    monkeypatch.setattr("smg_grpc_servicer.sglang.compat.resolve_auto_parsers", lambda _a: None)
+
+    with pytest.raises(_Stop):
+        headless.run(child_args, "tcp://127.0.0.1:9999")
+    assert (published[0].prefill_decode_interval, published[0].mamba_radix_cache_strategy) == want
+    if already_published:
+        assert want == (0, "extra_buffer")
+    else:
+        assert want == (2, "extra_buffer_lazy")
 
 
 def test_yaml_config_explicit_auto_vs_omitted_with_sglang_installed(tmp_path):

@@ -1450,7 +1450,7 @@ On aggregated launches (`--disaggregation-mode` unset), the SGLang servicer sets
 - `--prefill-decode-interval 2` (runs two decode steps between prefill chunks to shorten mid-answer pauses; a long prompt that arrives while answers are running starts answering later, so pass `--prefill-decode-interval 0` where time to first token matters more; explicit values, including `0`, and SGLang's own model-specific intervals are kept).
 - `--mamba-radix-cache-strategy extra_buffer_lazy` on hybrid models where SGLang resolves `extra_buffer` with overlap enabled and `--pp-size 1` (reserves fewer recurrent-state slots per request, raising `max_running_requests`).
 
-Pass an explicit flag to override either setting, or set `SMG_SGLANG_SERVICER_DEFAULTS=off` (or `0`/`engine`) to leave all servicer start defaults off.
+Pass an explicit flag to override either setting, or set `SMG_SGLANG_SERVICER_DEFAULTS=off` (or `0`/`engine`) to leave all servicer start defaults off. On a multi-node launch, set it the same way on every pod and run the same servicer build on every pod: follower pods apply these defaults too, and ranks that disagree on them can hang.
 
 Two things remain for the operator to configure:
 

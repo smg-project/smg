@@ -58,17 +58,13 @@ def _choose(args: Any, field: str, value: Any, kept: Any, why: str, log: logging
             wrote = True
     flag = field.replace("_", "-")
     if not wrote and not declare_server_args(args, __name__, **{field: value}):
-        warned = getattr(args, "_smg_defaults_warned", ())
-        if field not in warned:
-            log.warning(
-                "Start default --%s %s cannot be set on %s; keeping %r",
-                flag,
-                value,
-                type(args).__name__,
-                kept,
-            )
-            with contextlib.suppress(AttributeError, TypeError):
-                args._smg_defaults_warned = (*warned, field)
+        log.warning(
+            "Start default --%s %s cannot be set on %s; keeping %r",
+            flag,
+            value,
+            type(args).__name__,
+            kept,
+        )
         return False
     log.info("Start default: --%s %s (%s; %s=off opts out)", flag, value, why, START_DEFAULTS_ENV)
     return True
@@ -77,37 +73,51 @@ def _choose(args: Any, field: str, value: Any, kept: Any, why: str, log: logging
 def apply_start_defaults(
     args: Any, *, environ: Mapping[str, str] | None = None, log: logging.Logger = logger
 ) -> dict[str, Any]:
-    if not start_defaults_enabled(environ):
+    if getattr(args, "_smg_start_defaults_decided", False):
         return {}
-    res = resolved_server_args(args)
-    if (
-        (getattr(res, "disaggregation_mode", None) or "null") != "null"
-        or getattr(res, "encoder_only", False)
-        or getattr(res, "is_embedding", False)
-    ):
-        return {}
+    enabled = start_defaults_enabled(environ)
     applied: dict[str, Any] = {}
-    cur_interval = getattr(res, "prefill_decode_interval", None)
-    if getattr(args, "prefill_decode_interval", _MISSING) is None and cur_interval in (None, 0):
-        why = "two decode steps per prefill chunk shorten pauses (may raise TTFT for long prompts)"
-        if _choose(args, "prefill_decode_interval", 2, cur_interval, why, log):
-            applied["prefill_decode_interval"] = 2
-    cmd = getattr(args, "_launch_command", None)
-    stated = getattr(args, "_smg_mamba_strategy_stated", False) or (
-        bool(cmd) and _mamba_flag_in(cmd.split() if isinstance(cmd, str) else cmd)
-    )
-    if (
-        getattr(args, "mamba_radix_cache_strategy", None) == "auto"
-        and not stated
-        and getattr(res, "uses_mamba_radix_cache", False)
-        and getattr(res, "mamba_radix_cache_strategy", None) == "extra_buffer"
-        and not getattr(res, "disable_radix_cache", False)
-        and not getattr(res, "disable_overlap_schedule", False)
-        and (getattr(res, "pp_size", 1) or 1) == 1
-    ):
-        why = "fewer recurrent-state slots per request raise hybrid concurrency"
-        if _choose(
-            args, "mamba_radix_cache_strategy", "extra_buffer_lazy", "extra_buffer", why, log
+    if enabled:
+        res = resolved_server_args(args)
+        if (
+            (getattr(res, "disaggregation_mode", None) or "null") == "null"
+            and not getattr(res, "encoder_only", False)
+            and not getattr(res, "is_embedding", False)
         ):
-            applied["mamba_radix_cache_strategy"] = "extra_buffer_lazy"
+            cur_interval = getattr(res, "prefill_decode_interval", None)
+            if getattr(args, "prefill_decode_interval", _MISSING) is None and cur_interval in (
+                None,
+                0,
+            ):
+                why = (
+                    "two decode steps per prefill chunk shorten pauses "
+                    "(may raise TTFT for long prompts)"
+                )
+                if _choose(args, "prefill_decode_interval", 2, cur_interval, why, log):
+                    applied["prefill_decode_interval"] = 2
+            cmd = getattr(args, "_launch_command", None)
+            stated = getattr(args, "_smg_mamba_strategy_stated", False) or (
+                bool(cmd) and _mamba_flag_in(cmd.split() if isinstance(cmd, str) else cmd)
+            )
+            if (
+                getattr(args, "mamba_radix_cache_strategy", None) == "auto"
+                and not stated
+                and getattr(res, "uses_mamba_radix_cache", False)
+                and getattr(res, "mamba_radix_cache_strategy", None) == "extra_buffer"
+                and not getattr(res, "disable_radix_cache", False)
+                and not getattr(res, "disable_overlap_schedule", False)
+                and (getattr(res, "pp_size", 1) or 1) == 1
+            ):
+                why = "fewer recurrent-state slots per request raise hybrid concurrency"
+                if _choose(
+                    args,
+                    "mamba_radix_cache_strategy",
+                    "extra_buffer_lazy",
+                    "extra_buffer",
+                    why,
+                    log,
+                ):
+                    applied["mamba_radix_cache_strategy"] = "extra_buffer_lazy"
+    with contextlib.suppress(AttributeError, TypeError):
+        args._smg_start_defaults_decided = True
     return applied
