@@ -419,6 +419,46 @@ async fn leases_named_as_fast_as_they_are_read_keep_no_session_past_its_lead() {
 }
 
 #[tokio::test]
+async fn a_named_lease_batch_returns_to_other_wakes_after_its_initial_count() {
+    for round in 0..40 {
+        let mut bed = bed_with(PATIENT, Some((LONG_GRACE, PRESENT_MAX)), None).await;
+        bed.leads(1);
+        let turns = bed.shared.turned_of(told(GATEWAY).gateway());
+        let mut session = driven(&bed, PROTOCOL_VERSION);
+        assert!((1..=5).all(|lease| turns.tell_named(lease)));
+        assert!(matches!(
+            session.poll(),
+            Poll::Ready(Some(Ok(told)))
+                if matches!(&told.frame, Some(controller_frame::Frame::Preempt(p)) if p.lease_id == 1)
+        ));
+        applied(&bed, &spec(false));
+        assert!(turns.tell_named(100));
+        // Frames 2..=5 finish the initial batch of 5; frame 6 is `Spec` when `entries` wins
+        // `select!` ahead of `told` (4 of 7 rounds), never if batch 1 took lease 100 too.
+        for id in 2..=5 {
+            assert!(matches!(
+                session.poll(),
+                Poll::Ready(Some(Ok(told)))
+                    if matches!(&told.frame, Some(controller_frame::Frame::Preempt(p)) if p.lease_id == id)
+            ));
+            assert!(turns.tell_named(100 + id));
+        }
+        match session.poll() {
+            Poll::Ready(Some(Ok(told)))
+                if matches!(told.frame, Some(controller_frame::Frame::Spec(_))) =>
+            {
+                return;
+            }
+            Poll::Ready(Some(Ok(told))) if matches!(&told.frame, Some(controller_frame::Frame::Preempt(p)) if p.lease_id == 100) =>
+                {}
+            other => panic!("round {round}: {other:?}"),
+        }
+        tokio::task::yield_now().await;
+    }
+    panic!("no round of 40 let the due spec ahead of a lease named behind the initial batch");
+}
+
+#[tokio::test]
 async fn a_spec_of_a_later_term_is_not_told_by_a_session_that_waited_past_its_own() {
     for round in 0..16 {
         let mut bed = counting().await;
