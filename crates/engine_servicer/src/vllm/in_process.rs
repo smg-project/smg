@@ -295,8 +295,10 @@ fn is_same_bound(path: &str, bound: &BoundRecord) -> bool {
     }
 }
 
+type PendingRemoval = (String, oneshot::Receiver<()>);
+
 async fn await_ipc_release(
-    pending_removals: &Mutex<Vec<oneshot::Receiver<()>>>,
+    pending_removals: &Mutex<Vec<PendingRemoval>>,
     bound_ipc: &Mutex<Vec<(String, BoundRecord)>>,
     deadline: Instant,
 ) -> bool {
@@ -307,9 +309,9 @@ async fn await_ipc_release(
             .lock()
             .unwrap_or_else(PoisonError::into_inner),
     );
-    for removal in removals {
+    for (path, removal) in removals {
         if timeout(rem(), removal).await.is_err() {
-            tracing::warn!("in-process servicer stale IPC unlink outlived shutdown");
+            tracing::warn!(%path, "in-process servicer stale IPC unlink outlived shutdown");
             timed_out = true;
         }
     }
@@ -360,9 +362,9 @@ pub struct VllmInProcessServicer {
 impl VllmInProcessServicer {
     /// Build a servicer from `config`, ignoring `metrics_bind_address` and refusing
     /// `media_processor` and `otlp_traces_endpoint`. `kv_relay` replaces `config`'s relay and
-    /// stays at handshake when it matches the connected ranks. It is refused over `tcp://`,
-    /// with a rank outside `0..=65535`, with duplicate ranks, or with more sources than
-    /// `engine_count`.
+    /// stays at handshake when it matches the connected ranks. It is refused if already started,
+    /// over `tcp://`, with a rank outside `0..=65535`, with duplicate ranks, or with more sources
+    /// than `engine_count`.
     pub fn new(
         mut config: VllmServicerConfig,
         kv_relay: Option<Arc<KvEventRelay>>,
@@ -375,6 +377,9 @@ impl VllmInProcessServicer {
             return refuse("in-process servicer does not support otlp_traces_endpoint");
         }
         if let Some(relay) = &kv_relay {
+            if relay.is_started() {
+                return refuse("a supplied KV event relay is already started");
+            }
             if config.servicer.ipc_base_url.starts_with("tcp://") {
                 return refuse("a supplied KV event relay needs an ipc:// ipc_base_url");
             }
@@ -449,10 +454,10 @@ impl VllmInProcessServicer {
     }
 
     /// Serve gRPC routes, engine connect, and stats logging on `incoming` until `shutdown` resolves
-    /// to the drain grace, or until `incoming` ends, which stops at once with no grace. A stop drops
-    /// `incoming` first and cuts what is still open after the grace. It then awaits state and IPC
-    /// release, for 5 s at most before `StopTimeout`, and raises a panic of the connect task again.
-    /// A supplied relay that already has a load source, such as one served before, is refused.
+    /// to the drain grace, or until `incoming` ends (stopping at once with no grace). Stop drops
+    /// `incoming` first, cuts open connections after grace, awaits state and IPC release (5 s cap
+    /// before `StopTimeout`), and re-raises a connect-task panic. Refuses a supplied relay that is
+    /// already started or already has a load source (such as one served before).
     pub async fn serve_with_incoming_shutdown<I, IO, IE, F>(
         self,
         incoming: I,
@@ -471,6 +476,10 @@ impl VllmInProcessServicer {
         let serve_rt = Handle::current();
         let source: Arc<dyn LoadSource> = Arc::new(LoadFromState(weak.clone()));
         if let Some(relay) = self.state.shared.kv_relay() {
+            if relay.is_started() {
+                let message = "KV event relay is already started".to_string();
+                return Err(ServicerError::InvalidConfig(message));
+            }
             if !relay.bind_load_source(Arc::clone(&source)) {
                 let message = "KV event relay already has a load source".to_string();
                 return Err(ServicerError::InvalidConfig(message));
@@ -481,8 +490,7 @@ impl VllmInProcessServicer {
         self.state.shared.set_kv_load_source(source);
         let bound_ipc: Arc<Mutex<Vec<(String, BoundRecord)>>> = Arc::new(Mutex::new(Vec::new()));
         let bound_ipc_cb = Arc::clone(&bound_ipc);
-        let pending_removals: Arc<Mutex<Vec<oneshot::Receiver<()>>>> =
-            Arc::new(Mutex::new(Vec::new()));
+        let pending_removals: Arc<Mutex<Vec<PendingRemoval>>> = Arc::new(Mutex::new(Vec::new()));
         let pending_removals_cb = Arc::clone(&pending_removals);
         let connect_state = Arc::clone(&self.state);
         let connect_last_error = Arc::clone(&self.inputs.last_error);
@@ -510,11 +518,11 @@ impl VllmInProcessServicer {
                     }
                 }),
                 engine_zmq_adapter::with_removal_observer(
-                    Arc::new(move |done| {
+                    Arc::new(move |path, done| {
                         pending_removals_cb
                             .lock()
                             .unwrap_or_else(PoisonError::into_inner)
-                            .push(done);
+                            .push((path.to_owned(), done));
                         #[cfg(test)]
                         if let Some(hook) = removal_hook
                             .lock()

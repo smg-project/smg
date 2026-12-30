@@ -51,7 +51,10 @@ use zeromq::{prelude::*, PubSocket};
 
 use super::*;
 use crate::{
-    kv_events::{golden, RankSource, RelayConfig, DEFAULT_LOAD_TICK, RELAY_START_ENV},
+    kv_events::{
+        golden, RankSource, RelayConfig, ReplayFrameStream, SubFrameStream, ZmqFrameTransport,
+        DEFAULT_LOAD_TICK, RELAY_START_ENV,
+    },
     requests::CancelReason,
     servicer::KvRelayState,
     testing::{handshake_address, servicer_config, thread_logs, Bounded},
@@ -666,10 +669,10 @@ async fn serves_health_generate_and_a_supplied_relay_and_releases_them_all() {
     let (mut publisher, endpoint) = bound_publisher(&sockets.path("kv")).await;
     let relay = KvEventRelay::new(RelayConfig::for_publisher(&endpoint, None, "kv", 1));
     let (served, address) = serve_tcp(sockets.servicer_with(&relay)).await;
-    publish_until_relayed(&mut publisher, &relay).await;
     let channel = channel(address).await;
     assert_eq!(health(&channel, "").await, ServingStatus::NotServing);
     assert!(!served.handle.engine_ready());
+    publish_until_relayed(&mut publisher, &relay).await;
 
     let (mut engine_in, mut engine_out) = sockets.engine(&served).await.split();
     assert!(sockets.data().iter().all(|path| path.exists()));
@@ -765,33 +768,227 @@ impl LoadSource for ForeignLoads {
 
 #[tokio::test]
 async fn serving_refuses_a_relay_that_already_has_a_load_source() {
-    async fn assert_refused(relay: &Arc<KvEventRelay>) {
+    async fn assert_serve_refused(relay: &Arc<KvEventRelay>, expected: &str) {
         let sockets = Sockets::new();
         let served = serve(sockets.servicer_with(relay));
         match served.stop(Duration::ZERO).await {
             Err(ServicerError::InvalidConfig(message)) => {
-                assert!(message.contains("load source"), "{message}");
+                assert!(message.contains(expected), "{message}");
             }
             other => panic!("expected InvalidConfig, got {other:?}"),
         }
         sockets.assert_released();
     }
+    async fn assert_reuse_refused(relay: &Arc<KvEventRelay>) {
+        let sockets = Sockets::new();
+        if relay.is_started() {
+            let message = refusal(sockets.config(), Some(Arc::clone(relay)));
+            assert!(message.contains("already started"), "{message}");
+        } else {
+            assert_serve_refused(relay, "load source").await;
+        }
+    }
     let running = |relay: &KvEventRelay| Some(relay.load_for_test(None)?.running_requests);
 
     let preset = idle_relay(&[0]);
     preset.set_load_source(Arc::new(ForeignLoads));
-    assert_refused(&preset).await;
+    assert_serve_refused(&preset, "load source").await;
     assert_eq!(running(&preset), Some(99));
+
+    let revoked = idle_relay(&[0]);
+    assert!(revoked.bind_load_source(Arc::new(ForeignLoads)));
+    revoked.revoke_load_source();
+    assert_eq!(running(&revoked), None);
+    assert_serve_refused(&revoked, "load source").await;
 
     let shared = idle_relay(&[0]);
     let sockets = Sockets::new();
     let served = serve(sockets.servicer_with(&shared));
     let _engine = sockets.engine(&served).await;
-    assert_refused(&shared).await;
+    assert_reuse_refused(&shared).await;
     shared.set_load_source(Arc::new(ForeignLoads));
     assert_eq!(running(&shared), Some(0));
     served.stop_clean().await;
-    assert_refused(&shared).await;
+    assert_reuse_refused(&shared).await;
+}
+
+struct FailingTransport;
+
+impl ZmqFrameTransport for FailingTransport {
+    fn subscribe(
+        &self,
+        _endpoint: &str,
+        _topic: &str,
+    ) -> futures::future::BoxFuture<'_, Result<Box<dyn SubFrameStream>, tonic::Status>> {
+        Box::pin(std::future::ready(Err(tonic::Status::internal(
+            "transport failed",
+        ))))
+    }
+
+    fn open_replay(
+        &self,
+        _endpoint: &str,
+        _from: u64,
+    ) -> futures::future::BoxFuture<'_, Result<Box<dyn ReplayFrameStream>, String>> {
+        Box::pin(std::future::ready(Err("replay failed".to_string())))
+    }
+}
+
+struct AheadRuntime {
+    start_tx: Option<mpsc::UnboundedSender<(Arc<KvEventRelay>, oneshot::Sender<()>)>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl AheadRuntime {
+    fn spawn(offset: Duration) -> Self {
+        let (start_tx, mut start_rx) =
+            mpsc::unbounded_channel::<(Arc<KvEventRelay>, oneshot::Sender<()>)>();
+        let (ready_tx, ready_rx) = std_mpsc::channel();
+        let thread = std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .start_paused(true)
+                .build()
+                .expect("ahead runtime");
+            rt.block_on(async move {
+                tokio::time::advance(offset).await;
+                let _ = ready_tx.send(());
+                while let Some((relay, done)) = start_rx.recv().await {
+                    relay.start();
+                    until("ahead relay subscribed", || relay.subscribed()).await;
+                    tokio::task::yield_now().await;
+                    let _ = done.send(());
+                }
+            });
+        });
+        ready_rx
+            .recv_timeout(MOCK_DEADLINE)
+            .expect("ahead runtime ready");
+        Self {
+            start_tx: Some(start_tx),
+            thread: Some(thread),
+        }
+    }
+
+    async fn start_relay(&self, relay: &Arc<KvEventRelay>) {
+        let (done_tx, done_rx) = oneshot::channel();
+        self.start_tx
+            .as_ref()
+            .expect("ahead runtime alive")
+            .send((Arc::clone(relay), done_tx))
+            .expect("send start request");
+        done_rx.bounded().await.expect("ahead started relay");
+    }
+}
+
+impl Drop for AheadRuntime {
+    fn drop(&mut self) {
+        drop(self.start_tx.take());
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_already_started_relay_on_another_runtime_is_refused_and_never_poisons_watchdog() {
+    let ahead = AheadRuntime::spawn(Duration::from_secs(10));
+    let sockets = Sockets::new();
+    let (mut publisher, endpoint) = bound_publisher(&sockets.path("kv")).await;
+    let relay_cfg = || RelayConfig::for_publisher(&endpoint, None, "kv", 1);
+
+    let prestarted = KvEventRelay::new(relay_cfg());
+    ahead.start_relay(&prestarted).await;
+    assert!(prestarted.is_started());
+    let message = refusal(sockets.config(), Some(Arc::clone(&prestarted)));
+    assert!(message.contains("already started"), "{message}");
+    assert!(prestarted.load_for_test(None).is_none());
+
+    let late_started = KvEventRelay::new(relay_cfg());
+    let late_sockets = Sockets::new();
+    let servicer = late_sockets.servicer_with(&late_started);
+    ahead.start_relay(&late_started).await;
+    assert!(late_started.is_started());
+    match serve(servicer).stop(Duration::ZERO).await {
+        Err(ServicerError::InvalidConfig(message)) => {
+            assert!(message.contains("already started"), "{message}");
+        }
+        other => panic!("expected InvalidConfig, got {other:?}"),
+    }
+    assert!(late_started.load_for_test(None).is_none());
+    late_sockets.assert_released();
+    publish_until_relayed(&mut publisher, &late_started).await;
+    assert!(late_started.load_for_test(None).is_none());
+
+    let failing_cfg = || RelayConfig::for_publisher("inproc://fail", None, "kv", 1);
+    let failed_early =
+        KvEventRelay::with_transport(failing_cfg(), None, Arc::new(FailingTransport));
+    ahead.start_relay(&failed_early).await;
+    assert!(failed_early.is_started());
+    let message = refusal(sockets.config(), Some(Arc::clone(&failed_early)));
+    assert!(message.contains("already started"), "{message}");
+
+    let failed_late = KvEventRelay::with_transport(failing_cfg(), None, Arc::new(FailingTransport));
+    let failed_sockets = Sockets::new();
+    let servicer = failed_sockets.servicer_with(&failed_late);
+    ahead.start_relay(&failed_late).await;
+    assert!(failed_late.is_started());
+    match serve(servicer).stop(Duration::ZERO).await {
+        Err(ServicerError::InvalidConfig(message)) => {
+            assert!(message.contains("already started"), "{message}");
+        }
+        other => panic!("expected InvalidConfig, got {other:?}"),
+    }
+    failed_sockets.assert_released();
+
+    let mut config = sockets.config();
+    config.servicer.engine_silence_timeout = Duration::from_secs(2);
+    let fresh = KvEventRelay::new(relay_cfg());
+    let served =
+        serve(VllmInProcessServicer::new(config, Some(Arc::clone(&fresh))).expect("servicer"));
+    let (mut engine_in, mut engine_out) = sockets.engine(&served).await.split();
+    let client = served.client();
+    client.note_reports_steps();
+    let state = served.held_state();
+    let mut stream = Box::pin(generate(&state, request("watchdog"), None).bounded())
+        .await
+        .expect("start generate");
+    drop(state);
+    let id = added(&mut engine_in).await;
+    send_tokens(&mut engine_out, &id, &[7], false).await;
+    let first = stream.next().bounded().await.expect("first token");
+    assert!(first.is_ok(), "{first:?}");
+    publish_until_relayed(&mut publisher, &fresh).await;
+
+    tokio::time::pause();
+    let before = fresh.counts().relayed;
+    let batch = golden::bytes(golden::BATCH1);
+    async {
+        let mut turn = 0u32;
+        while fresh.counts().relayed <= before {
+            if turn.is_multiple_of(64) {
+                let frame = golden::frame(b"kv", 1, &batch);
+                publisher.send(frame).await.expect("publish seq 1");
+            }
+            turn = turn.wrapping_add(1);
+            tokio::task::yield_now().await;
+        }
+    }
+    .bounded()
+    .await;
+    tokio::time::advance(Duration::from_secs(1)).await;
+    tokio::task::yield_now().await;
+    assert!(client.is_alive());
+    let silence = client.output_silence().expect("silence measured");
+    assert!(silence >= Duration::from_secs(1), "{silence:?}");
+
+    tokio::time::advance(Duration::from_secs(2)).await;
+    until("watchdog fires on serving clock", || !client.is_alive()).await;
+    tokio::time::resume();
+
+    drop((stream, client, engine_in, engine_out));
+    served.stop_clean().await;
+    drop((prestarted, late_started, fresh, publisher, ahead));
 }
 
 #[tokio::test]
@@ -1603,7 +1800,7 @@ fn a_stop_awaits_an_in_flight_stale_ipc_unlink_or_times_out() {
             let servicer = sockets.servicer().with_removal_hook_for_test(move || {
                 tokio::task::spawn_blocking(move || {
                     let _ = entered_tx.send(());
-                    let _ = release_rx.recv();
+                    let _ = release_rx.recv_timeout(MOCK_DEADLINE);
                 });
             });
             let served = serve(servicer);
@@ -1630,9 +1827,12 @@ fn a_stop_awaits_an_in_flight_stale_ipc_unlink_or_times_out() {
                 until("the state is released", || served.state.strong_count() == 0).await;
                 tokio::task::yield_now().await;
                 assert!(!served.server.is_finished());
-                tokio::time::advance(RELEASE_BOUND / 2).await;
+                tokio::time::advance(RELEASE_BOUND - Duration::from_millis(10)).await;
+                tokio::task::yield_now().await;
                 assert!(!served.server.is_finished());
-                tokio::time::advance(RELEASE_BOUND).await;
+                tokio::time::advance(Duration::from_millis(20)).await;
+                tokio::task::yield_now().await;
+                assert!(served.server.is_finished());
                 let stopped = served.server.bounded().await.expect("the server's task");
                 assert!(
                     matches!(stopped, Err(ServicerError::StopTimeout)),
@@ -1640,7 +1840,9 @@ fn a_stop_awaits_an_in_flight_stale_ipc_unlink_or_times_out() {
                 );
                 assert!(started.elapsed() >= RELEASE_BOUND);
                 tokio::time::resume();
-                assert_eq!(logs.lines_containing("stale IPC unlink outlived").len(), 1);
+                let lines = logs.lines_containing("stale IPC unlink outlived");
+                assert_eq!(lines.len(), 1);
+                assert!(lines[0].contains(text(&stale_in)), "{}", lines[0]);
                 assert!(stale_in.exists());
                 drop(release_tx);
                 await_gone(&stale_in).await;

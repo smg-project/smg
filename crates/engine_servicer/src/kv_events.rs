@@ -1955,6 +1955,12 @@ impl KvEventRelay {
         global.failed.is_some() || global.subscribed == self.config.sources.len()
     }
 
+    #[cfg(any(test, feature = "test-util"))]
+    pub(crate) fn is_started(&self) -> bool {
+        let tasks = self.tasks.lock().unwrap_or_else(PoisonError::into_inner);
+        tasks.iter().any(|task| !task.is_finished()) || self.shared.global().failed.is_some()
+    }
+
     /// Starts one subscription task per rank's publisher, unless they are still running or the
     /// relay has failed.
     pub fn start(&self) {

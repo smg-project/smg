@@ -224,6 +224,31 @@ fn stale_pool_tls_policy_invalidates_rl_control_client() {
     assert_eq!(err, STALE_POOL_TLS_POLICY);
 }
 
+#[test]
+fn dp_rank_urls_uses_snapshot_ranks_without_matching_non_dp_workers() {
+    let rank0: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("http://dp:8000")
+            .dp_config(0, 2)
+            .build(),
+    );
+    let rank1: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("http://dp:8000")
+            .dp_config(1, 2)
+            .build(),
+    );
+    let non_dp: Arc<dyn Worker> = Arc::new(BasicWorkerBuilder::new("http://dp:8000").build());
+    let other_dp: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("http://other:8001")
+            .dp_config(0, 1)
+            .build(),
+    );
+    let view = view_over(vec![rank0, rank1, non_dp, other_dp]);
+    let mut urls = view.dp_rank_urls("http://dp:8000");
+    urls.sort();
+    assert_eq!(urls, vec!["http://dp:8000@0", "http://dp:8000@1"]);
+    assert!(view.dp_rank_urls("http://missing:9999").is_empty());
+}
+
 #[tokio::test]
 async fn queued_rl_fanout_rechecks_pool_tls_guard_at_concurrency_slot_admission() {
     use std::{
