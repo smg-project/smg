@@ -332,7 +332,6 @@ impl InferencePoolCounts {
 struct ModelGroups {
     groups: ProviderGroups,
     named: Vec<((WorkerType, Wire), u8)>,
-    custom: Vec<((WorkerType, Wire), ProviderType)>,
 }
 
 #[derive(Default)]
@@ -697,10 +696,6 @@ impl RoutingSnapshot {
                         Some((_, bits)) => *bits |= 1 << slot,
                         None => entry.named.push((k, 1 << slot)),
                     }
-                } else if let Some(custom @ ProviderType::Custom(_)) = &p {
-                    if !entry.custom.iter().any(|(b, c)| *b == k && c == custom) {
-                        entry.custom.push((k, custom.clone()));
-                    }
                 }
                 group_workers(&mut entry.groups, (k, p, fallback)).push(Arc::clone(w));
             }
@@ -849,10 +844,10 @@ impl RoutingSnapshot {
     }
 
     /// Workers for `model_id` (card/alias or wildcard) matching `(wt, cm, rt)`, or `None` on a
-    /// per-model snapshot built without [`Self::of_fleet`]. Where the workers' providers differ (a
-    /// providerless worker's cards never count), keeps those `takes` accepts by effective provider,
-    /// plus providerless ones if `takes(None)`. Else, when not `takes(None)` and it accepts a
-    /// listed provider (`Custom` only when `may_take_custom`), drops cards naming one it refuses.
+    /// per-model snapshot built without [`Self::of_fleet`]. Where workers' providers differ (a
+    /// providerless worker's cards never count), keeps what `takes` accepts by effective provider,
+    /// plus providerless if `takes(None)`. Else, when not `takes(None)` and a non-`Custom` card
+    /// matches (no shipped non-fallback takes `Custom`), drops cards naming a provider it refuses.
     pub fn eligible_for_model<'a, F: Fn(Option<&ProviderType>) -> bool + 'a>(
         &'a self,
         model_id: &str,
@@ -862,7 +857,6 @@ impl RoutingSnapshot {
             Option<RuntimeType>,
         ),
         takes: Option<F>,
-        may_take_custom: bool,
     ) -> Option<impl Iterator<Item = &'a Arc<dyn Worker>>> {
         let index = self.provider_index.as_deref()?;
         let ok = move |w, (r, c)| {
@@ -883,11 +877,6 @@ impl RoutingSnapshot {
                     super::NAMED_PROVIDERS
                         .iter()
                         .any(|p| mask & (1u8 << super::prov_slot(Some(p))) != 0 && f(Some(p)))
-                        || (may_take_custom
-                            && entry
-                                .into_iter()
-                                .flat_map(|e| &e.custom)
-                                .any(|(b, p)| ok(b.0, b.1) && f(Some(p))))
                 })
         });
         let by_id = entry.into_iter().flat_map(|e| &e.groups);
@@ -2528,7 +2517,7 @@ mod tests {
             takes: Option<F>,
         ) -> Vec<String> {
             let mut out: Vec<String> = snap
-                .eligible_for_model(model, filter, takes, true)
+                .eligible_for_model(model, filter, takes)
                 .expect("fleet snapshot carries provider index")
                 .map(|w| w.url().to_owned())
                 .collect();
@@ -2808,7 +2797,6 @@ mod tests {
                 "model-3",
                 (None, None, None),
                 Some(|p: Option<&ProviderType>| matches!(p, Some(ProviderType::Anthropic))),
-                false,
             )
             .expect("fleet snapshot carries provider index")
             .map(|w| w.url())
@@ -2820,7 +2808,6 @@ mod tests {
                     "missing-model",
                     (None, None, None),
                     None::<fn(Option<&ProviderType>) -> bool>,
-                    false,
                 )
                 .expect("fleet snapshot distinguishes a genuine miss from an unavailable index")
                 .count(),
@@ -2833,7 +2820,6 @@ mod tests {
                     "model-3",
                     (None, None, None),
                     None::<fn(Option<&ProviderType>) -> bool>,
-                    false,
                 )
                 .is_none(),
             "per-model generation must return None rather than silently reporting empty"
@@ -2863,7 +2849,6 @@ mod tests {
                     "refreshed-0",
                     (None, None, None),
                     None::<fn(Option<&ProviderType>) -> bool>,
-                    false,
                 )
                 .is_none(),
             "RoutingSnapshot::of must report None when provider index is unavailable"
@@ -2894,7 +2879,7 @@ mod tests {
         let anthropic_takes = |p: Option<&ProviderType>| matches!(p, Some(ProviderType::Anthropic));
         let urls = |snap: &RoutingSnapshot, takes: &dyn Fn(Option<&ProviderType>) -> bool| {
             let mut out: Vec<String> = snap
-                .eligible_for_model("shared", (None, None, None), Some(takes), false)
+                .eligible_for_model("shared", (None, None, None), Some(takes))
                 .expect("fleet snapshot carries provider index")
                 .map(|w| w.url().to_owned())
                 .collect();
@@ -2997,7 +2982,6 @@ mod tests {
                 model,
                 (None, None, None),
                 Some(move |p: Option<&ProviderType>| p == Some(&router)),
-                false,
             )
             .expect("fleet snapshot carries provider index")
             .count()
@@ -3031,7 +3015,7 @@ mod tests {
             let snap = RoutingSnapshot::of_fleet(Arc::from(members));
             let anthropic = |p: Option<&ProviderType>| p == Some(&ProviderType::Anthropic);
             let mut urls: Vec<String> = snap
-                .eligible_for_model("shared", (None, None, None), Some(anthropic), false)
+                .eligible_for_model("shared", (None, None, None), Some(anthropic))
                 .expect("fleet snapshot carries provider index")
                 .map(|w| w.url().to_owned())
                 .collect();
@@ -3111,7 +3095,6 @@ mod tests {
                         }
                         p == Some(&ProviderType::Anthropic)
                     }),
-                    false,
                 )
                 .expect("fleet snapshot carries provider index");
             let before_iter = (
@@ -3143,35 +3126,6 @@ mod tests {
             "where no named provider lists the id, a router taking no custom provider asks none"
         );
         assert_eq!(calls(64, false).1, 0);
-    }
-
-    #[test]
-    fn custom_provider_router_keeps_only_its_own_providerless_proxy_on_shared_model() {
-        let proxy = |url: &str, name: &str| -> Arc<dyn Worker> {
-            Arc::new(
-                BasicWorkerBuilder::new(url)
-                    .runtime_type(RuntimeType::External)
-                    .model(
-                        ModelCard::new("shared")
-                            .with_provider(ProviderType::Custom(name.to_owned())),
-                    )
-                    .build(),
-            )
-        };
-        let mut members: Vec<Arc<dyn Worker>> = (0..8)
-            .map(|i| proxy(&format!("http://other-{i}:8000"), &format!("other-{i}")))
-            .collect();
-        members.push(proxy("http://together:8000", "together"));
-        members.push(proxy("http://oci:8000", "oci"));
-        let snap = RoutingSnapshot::of_fleet(Arc::from(members));
-        let oci = |p: Option<&ProviderType>| matches!(p, Some(ProviderType::Custom(name)) if name == "oci");
-        let mut urls: Vec<&str> = snap
-            .eligible_for_model("shared", (None, None, None), Some(oci), true)
-            .expect("fleet snapshot carries provider index")
-            .map(|w| w.url())
-            .collect();
-        urls.sort_unstable();
-        assert_eq!(urls, ["http://oci:8000"]);
     }
 
     #[test]
@@ -3221,7 +3175,6 @@ mod tests {
                         asked.fetch_add(1, Ordering::Relaxed);
                         p == Some(&ProviderType::Anthropic)
                     }),
-                    false,
                 )
                 .expect("fleet snapshot carries provider index")
                 .map(|w| w.url())
@@ -3280,7 +3233,6 @@ mod tests {
                 "shared",
                 (Some(WorkerType::Regular), Some(ConnectionMode::Http), None),
                 None::<fn(Option<&ProviderType>) -> bool>,
-                false,
             )
             .expect("fleet snapshot carries provider index")
             .map(|w| w.url())

@@ -232,3 +232,17 @@ fn may_take_custom_provider_covers_every_router_that_takes_custom() {
     };
     assert!(oci.may_take_custom_provider());
 }
+
+#[test]
+fn no_shipped_non_fallback_router_takes_a_custom_provider() {
+    let custom = ProviderType::Custom("x".to_string());
+    for spec in known::all() {
+        if !spec.fallback {
+            assert!(
+                !spec.may_take_custom_provider() && !spec.takes(Some(&custom)),
+                "{}: a non-fallback router taking a custom provider needs keyed custom lookup in RoutingSnapshot::eligible_for_model",
+                spec.router_id
+            );
+        }
+    }
+}
