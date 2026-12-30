@@ -6444,10 +6444,21 @@ mod tests {
         }
 
         async fn pair_spec_in_force_for(app: &AppContext, spec: &PolicySpec) {
-            let pushed = spec.digest().expect("the presets' digest");
+            let pushed = Some(spec.digest().expect("the presets' digest"));
             let engine = app.policy_registry.engine().expect("the engine runs");
-            let held = || engine.spec().digest() == Some(pushed);
-            until("the controller's pair spec in force", held).await;
+            let in_force = || engine.spec().digest();
+            let reached = async {
+                while in_force() != pushed {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            };
+            let waited = tokio::time::timeout(Duration::from_secs(20), reached).await;
+            assert!(
+                waited.is_ok(),
+                "the controller's pair spec is {pushed:?}, the one in force {:?}, a session stands: {}",
+                in_force(),
+                link(app).stands()
+            );
         }
 
         fn selected_pair(workers: Option<WorkerSelection>) -> (String, Placed) {
@@ -6727,6 +6738,8 @@ mod tests {
                     .await
                     .expect("the gateway starts");
                 until("the session with the controller", || link(&app).stands()).await;
+                // Where an answer is late the gateway decides by its spec: its own binds no pair.
+                pair_spec_in_force(&app).await;
                 let (prefills, decodes) = register_pd_workers(&app.worker_registry, MODEL, 1);
                 let own = [prefills[0].as_str(), decodes[0].as_str()];
                 let pool = app

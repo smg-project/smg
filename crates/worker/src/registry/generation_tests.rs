@@ -2372,6 +2372,86 @@ fn healthy_external_urls_follow_the_fleet_and_readiness_and_read_no_worker() {
 }
 
 #[test]
+fn healthy_external_urls_group_providerless_proxies_by_declared_card_provider() {
+    use crate::{
+        test_support::{no_health_check, BasicWorkerBuilder},
+        worker::WorkerModels,
+    };
+
+    let registry = WorkerRegistry::<RoutingSnapshot>::new();
+    let claude = ModelCard::new("claude-x").with_provider(ProviderType::Anthropic);
+    let gpt = ModelCard::new("gpt-4o").with_provider(ProviderType::OpenAI);
+    let declared = WorkerModels::from(vec![claude.clone()]);
+
+    let declared_proxy = BasicWorkerBuilder::new("http://declared-claude:8000")
+        .runtime_type(RuntimeType::External)
+        .models(vec![claude.clone()])
+        .health_config(no_health_check())
+        .build();
+    let discovered_declared = BasicWorkerBuilder::new("http://discovered-declared:8000")
+        .runtime_type(RuntimeType::External)
+        .models(vec![claude.clone(), gpt])
+        .discovered_models(true)
+        .declared_models(&declared)
+        .health_config(no_health_check())
+        .build();
+    let discovered_only = BasicWorkerBuilder::new("http://discovered-only:8000")
+        .runtime_type(RuntimeType::External)
+        .models(vec![claude])
+        .discovered_models(true)
+        .health_config(no_health_check())
+        .build();
+
+    let id_declared = registry.register(Arc::new(declared_proxy)).expect("reg");
+    registry
+        .register(Arc::new(discovered_declared))
+        .expect("reg");
+    registry.register(Arc::new(discovered_only)).expect("reg");
+
+    let urls = |provider: Option<ProviderType>, by_registered: bool| {
+        let mut scope =
+            ExternalReadinessScope::new(None, None, false, |p| p == provider.as_ref(), false);
+        if by_registered {
+            scope = scope.by_registered_provider();
+        }
+        let mut out: Vec<_> = registry
+            .healthy_external_urls(scope)
+            .flat_map(|list| list.to_vec())
+            .map(|u| u.to_string())
+            .collect();
+        out.sort_unstable();
+        out
+    };
+
+    let expected_anthropic = [
+        "http://declared-claude:8000",
+        "http://discovered-declared:8000",
+    ];
+    let expected_none = ["http://discovered-only:8000"];
+    assert_eq!(
+        urls(Some(ProviderType::Anthropic), false),
+        expected_anthropic
+    );
+    assert_eq!(
+        urls(Some(ProviderType::Anthropic), true),
+        expected_anthropic
+    );
+    assert_eq!(urls(None, false), expected_none);
+    assert_eq!(urls(None, true), expected_none);
+
+    registry.transition_status(&id_declared, WorkerStatus::NotReady);
+    assert_eq!(
+        urls(Some(ProviderType::Anthropic), true),
+        ["http://discovered-declared:8000"]
+    );
+    registry.transition_status(&id_declared, WorkerStatus::Ready);
+    assert_eq!(
+        urls(Some(ProviderType::Anthropic), true),
+        expected_anthropic
+    );
+}
+
+#[test]
 fn healthy_external_urls_of_any_number_of_custom_providers_are_one_list() {
     let registry = WorkerRegistry::<RoutingSnapshot>::new();
     for n in 0..40 {
