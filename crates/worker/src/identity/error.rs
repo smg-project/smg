@@ -18,8 +18,8 @@ pub enum WorkerError {
     #[error("Invalid worker configuration: {message}")]
     InvalidConfiguration { message: String },
 
-    /// HTTP transport error, or a gRPC dial failure / fronted-back connection loss; the gateway
-    /// charges this and starts transport cooldown for regular gRPC workers.
+    /// An HTTP transport error, or a gRPC dial failure or fronted-back connection loss. The
+    /// gateway charges only the gRPC ones, and starts transport cooldown for a regular worker.
     #[error("Network error for worker {}: {error}", shown(.url))]
     NetworkError { url: String, error: String },
 

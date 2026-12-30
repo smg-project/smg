@@ -2818,7 +2818,7 @@ async fn a_failed_first_connect_takes_a_regular_grpc_worker_out_of_rotation() {
     }
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 #[expect(
     clippy::disallowed_methods,
     reason = "bounded test fixture; aborted before exit"
@@ -2831,21 +2831,33 @@ async fn queued_requests_behind_a_failed_first_connect_cool_down_the_worker() {
         runtime::StallReason,
         test_support::NoEngine,
     };
+    use tokio::sync::Notify;
 
-    use crate::routers::grpc::backend_client::{get_backend_client, BackendConnector, Fronting};
+    use crate::routers::grpc::{
+        backend_client::{get_backend_client, BackendConnector, Fronting},
+        common::stages::acquire_clients,
+        context::WorkerSelection,
+    };
 
-    #[derive(Debug, Default)]
-    struct SlowFail(AtomicUsize);
+    #[derive(Debug)]
+    struct GatedFail {
+        connects: AtomicUsize,
+        entered: Arc<Notify>,
+        release: Arc<Notify>,
+    }
 
     #[async_trait::async_trait]
-    impl EngineConnector for SlowFail {
+    impl EngineConnector for GatedFail {
         async fn connect_grpc(
             &self,
             _: &str,
             _: RuntimeType,
         ) -> Result<Arc<dyn EngineConnection>, EngineConnectError> {
-            self.0.fetch_add(1, Ordering::SeqCst);
-            tokio::time::sleep(Duration::from_millis(50)).await;
+            let n = self.connects.fetch_add(1, Ordering::SeqCst) + 1;
+            if n == 1 {
+                self.entered.notify_one();
+                let _ = tokio::time::timeout(CASE_CAP, self.release.notified()).await;
+            }
             Err(EngineConnectError::failed("connection refused"))
         }
 
@@ -2902,62 +2914,130 @@ async fn queued_requests_behind_a_failed_first_connect_cool_down_the_worker() {
         )
     };
 
-    // Stock dial failure: two concurrent requests queue on the worker's cell, dial once, both get
-    // 503, and the worker enters cooldown.
-    let slow = Arc::new(SlowFail::default());
+    // Stock dial failure: leader dials directly (never starts cooldown) while the queued waiter
+    // runs through `acquire_clients`; the waiter replays the failure without redialing and starts
+    // cooldown.
+    let stock_entered = Arc::new(Notify::new());
+    let stock_release = Arc::new(Notify::new());
+    let slow = Arc::new(GatedFail {
+        connects: AtomicUsize::new(0),
+        entered: Arc::clone(&stock_entered),
+        release: Arc::clone(&stock_release),
+    });
     let stock = make_worker(
         "grpc://127.0.0.1:1",
         Arc::clone(&slow) as Arc<dyn EngineConnector>,
     );
-    let registry = Arc::new(WorkerRegistry::new());
-    registry.register(Arc::clone(&stock)).expect("register");
-    let pipeline = completion_pipeline(&registry, Mode::Regular);
-    let components = components(registry).await;
-    let retry = fast_retry_config(1);
-    let (r1, r2) = tokio::join!(
-        run_completion(pipeline.clone(), Arc::clone(&components), &retry),
-        run_completion(pipeline, components, &retry),
-    );
-    for resp in [r1, r2] {
-        assert_eq!(resp.status(), http::StatusCode::SERVICE_UNAVAILABLE);
-        assert_eq!(
-            error::extract_error_code_from_response(&resp),
-            "get_backend_client_failed"
-        );
+    let stock_sel = WorkerSelection::Single {
+        worker: Arc::clone(&stock).into(),
+    };
+    let stock_leader = tokio::spawn({
+        let w = Arc::clone(&stock);
+        async move { w.engine_connection().await }
+    });
+    tokio::time::timeout(CASE_CAP, stock_entered.notified())
+        .await
+        .expect("stock leader enters dial");
+    let stock_waiter = tokio::spawn(async move { acquire_clients(&stock_sel, MODEL, false).await });
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
     }
-    assert_eq!(slow.0.load(Ordering::SeqCst), 1);
+    stock_release.notify_one();
+    let leader_err = tokio::time::timeout(CASE_CAP, stock_leader)
+        .await
+        .expect("stock leader finishes")
+        .expect("stock leader join")
+        .err()
+        .expect("stock dial must fail");
+    assert!(
+        matches!(leader_err, WorkerError::NetworkError { .. }),
+        "{leader_err:?}"
+    );
+    let resp = tokio::time::timeout(CASE_CAP, stock_waiter)
+        .await
+        .expect("stock waiter finishes")
+        .expect("stock waiter join")
+        .err()
+        .expect("stock waiter must fail with 503");
+    assert_eq!(resp.status(), http::StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        error::extract_error_code_from_response(&resp),
+        "get_backend_client_failed"
+    );
+    assert_eq!(slow.connects.load(Ordering::SeqCst), 1);
     assert!(!stock.is_available());
     assert_eq!(stock.stall_reason(), Some(StallReason::Unreachable));
 
     // Fronted back health call drops connection while a second caller is queued on `Fronted::make`:
-    // both callers (including the queued one) receive `NetworkError`, and cooldown starts.
+    // the listener keeps accepting to catch any redial, the leader calls `get_backend_client`
+    // (no cooldown), and the queued waiter runs through `acquire_clients` and starts cooldown.
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("bind");
     let url = format!("grpc://{}", listener.local_addr().expect("addr"));
     let accepts = Arc::new(AtomicUsize::new(0));
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
     let accepts_task = Arc::clone(&accepts);
+    let entered_task = Arc::clone(&entered);
+    let release_task = Arc::clone(&release);
     let server = tokio::spawn(async move {
-        let (socket, _) = listener.accept().await.expect("accept");
-        accepts_task.fetch_add(1, Ordering::SeqCst);
-        let mut peer = h2::server::handshake(socket).await.expect("handshake");
-        let call = peer.accept().await.expect("call").expect("stream");
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        drop((call, peer));
+        loop {
+            let Ok((socket, _)) = listener.accept().await else {
+                break;
+            };
+            let n = accepts_task.fetch_add(1, Ordering::SeqCst) + 1;
+            if n == 1 {
+                let mut peer = h2::server::handshake(socket).await.expect("handshake");
+                let call = peer.accept().await.expect("call").expect("stream");
+                entered_task.notify_one();
+                let _ = tokio::time::timeout(CASE_CAP, release_task.notified()).await;
+                drop((call, peer));
+            } else {
+                drop(socket);
+            }
+        }
     });
     let fronted = make_worker(&url, Fronting::around(Arc::new(StubFront)));
-    let (e1, e2) = tokio::join!(
-        get_backend_client(fronted.as_ref()),
-        get_backend_client(fronted.as_ref()),
-    );
-    for res in [e1, e2] {
-        let err = res.err().expect("peer dropped connection");
-        assert!(
-            matches!(err, WorkerError::NetworkError { .. }),
-            "queued caller behind fronted connection loss must get NetworkError: {err:?}"
-        );
+    let fronted_sel = WorkerSelection::Single {
+        worker: Arc::clone(&fronted).into(),
+    };
+    let leader = tokio::spawn({
+        let w = Arc::clone(&fronted);
+        async move { get_backend_client(w.as_ref()).await }
+    });
+    tokio::time::timeout(CASE_CAP, entered.notified())
+        .await
+        .expect("fronted leader reaches back health ask");
+    let waiter = tokio::spawn(async move { acquire_clients(&fronted_sel, MODEL, false).await });
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
     }
+    release.notify_one();
+    let e1 = tokio::time::timeout(CASE_CAP, leader)
+        .await
+        .expect("fronted leader finishes")
+        .expect("fronted leader join")
+        .err()
+        .expect("peer dropped connection");
+    assert!(
+        matches!(e1, WorkerError::NetworkError { .. }),
+        "leader behind fronted connection loss must get NetworkError: {e1:?}"
+    );
+    let w_resp = tokio::time::timeout(CASE_CAP, waiter)
+        .await
+        .expect("fronted waiter finishes")
+        .expect("fronted waiter join")
+        .err()
+        .expect("queued waiter must fail with 503");
+    assert_eq!(w_resp.status(), http::StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        error::extract_error_code_from_response(&w_resp),
+        "get_backend_client_failed"
+    );
     assert_eq!(accepts.load(Ordering::SeqCst), 1);
+    assert!(!fronted.is_available());
+    assert_eq!(fronted.stall_reason(), Some(StallReason::Unreachable));
     server.abort();
 }
 

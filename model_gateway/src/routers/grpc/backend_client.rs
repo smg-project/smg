@@ -637,7 +637,8 @@ pub struct Fronted {
     back: Back,
 }
 
-/// The gateway's client behind a front.
+/// The back's failed connects: a count that moved by a caller's turn hands it the failure ahead
+/// of it (reason and whether the transport was lost), with no dial of its own.
 #[derive(Default)]
 struct BackFailed(parking_lot::Mutex<(u64, bool, String)>);
 
@@ -660,9 +661,11 @@ impl BackFailed {
 
 enum BackError {
     NotDialed(String),
+    /// `(transport, reason)`: `true` when the dial or transport was lost, `false` for non-transport no-answer.
     Failed(bool, String),
 }
 
+/// The gateway's client behind a front.
 enum Back {
     Handed(Arc<BackendClient>),
     Made {

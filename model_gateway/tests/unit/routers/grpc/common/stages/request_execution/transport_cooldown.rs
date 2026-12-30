@@ -39,7 +39,7 @@ fn sole_worker(url: &str, runtime: RuntimeType) -> (Arc<dyn Worker>, WorkerSelec
 }
 
 #[tokio::test]
-async fn a_first_connect_that_fails_leaves_its_worker_in() {
+async fn a_failed_dial_takes_its_worker_out_and_a_refusal_leaves_it_in() {
     use smg_worker::runtime::StallReason;
 
     let nobody = RefusedAddress::reserve();
