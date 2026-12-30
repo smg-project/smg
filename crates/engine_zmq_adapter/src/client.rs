@@ -811,9 +811,9 @@ impl ZmqEngineClient {
         let xgrammar_before_0_2_7 = xgrammar_before_0_2_7(dialect, &transport.engines);
         let backend = match dialect {
             ZmqDialect::Vllm => ZmqBackend::Vllm(Arc::new(EngineCoreClient::new(transport))),
-            ZmqDialect::TokenSpeed => {
-                ZmqBackend::TokenSpeed(Arc::new(TokenSpeedClient::new(transport)))
-            }
+            ZmqDialect::TokenSpeed => ZmqBackend::TokenSpeed(Arc::new(
+                TokenSpeedClient::with_load_keys(transport, tokenspeed.ranks.load_keys()),
+            )),
             ZmqDialect::Sglang => ZmqBackend::Sglang(Arc::new(SglangClient::new(transport))),
             ZmqDialect::Trtllm => ZmqBackend::Trtllm(Arc::new(TrtllmClient::new(transport))),
         };
@@ -1071,20 +1071,21 @@ impl ZmqEngineClient {
         self.engines().first().map(|engine| &engine.ready_response)
     }
 
-    /// The handshake `READY` response of the engine serving `dp_rank`, resolving TokenSpeed's
-    /// handshake rank table when running on TokenSpeed and matching by engine index (or a unique
-    /// opaque peer declaring `dp_rank`) otherwise.
+    /// The handshake `READY` response of the engine serving `dp_rank`, found by the engine index
+    /// TokenSpeed's handshake rank table gives (`dp_rank` itself on the other dialects), else a
+    /// unique peer declaring `dp_rank` (opaque-only on non-TokenSpeed dialects).
     pub fn ready_response_for_rank(&self, dp_rank: u32) -> Option<&EngineCoreReadyResponse> {
-        let index = self.engine_index_of_rank(dp_rank)?;
+        let index = self.engine_index_of_rank(dp_rank);
         self.engines()
             .iter()
-            .find(|engine| engine.engine_id.engine_index() == Some(index))
+            .find(|engine| index.is_some() && engine.engine_id.engine_index() == index)
             .or_else(|| {
-                if matches!(self.backend, ZmqBackend::TokenSpeed(_)) {
+                let ts = matches!(self.backend, ZmqBackend::TokenSpeed(_));
+                if ts && usize::try_from(dp_rank).ok()? >= self.meta.tokenspeed.ranks.len() {
                     return None;
                 }
                 let mut matches = self.engines().iter().filter(|engine| {
-                    engine.engine_id.engine_index().is_none()
+                    (ts || engine.engine_id.engine_index().is_none())
                         && engine.ready_response.data_parallel_rank == dp_rank
                 });
                 matches.next().filter(|_| matches.next().is_none())
@@ -4529,6 +4530,250 @@ mod tests {
             TokenSpeedRequestType::from_frame(frames[0].as_ref()),
             Some(TokenSpeedRequestType::Encode)
         );
+    }
+
+    #[tokio::test]
+    async fn tokenspeed_opaque_encoder_groups_report_each_ranks_own_load() {
+        use engine_zmq_client::{
+            codec::encode_msgpack, protocol::tokenspeed::output::BatchTokenIDOutSlim,
+        };
+
+        let cases = [
+            (
+                "mixed",
+                [
+                    (EngineId::from_engine_index(4), 1u32, 4u32, 11u64),
+                    (EngineId::from(b"enc-b"), 0, 0, 3),
+                ],
+            ),
+            (
+                "all-opaque",
+                [
+                    (EngineId::from(b"enc-a"), 1, 1, 9),
+                    (EngineId::from(b"enc-b"), 0, 0, 2),
+                ],
+            ),
+        ];
+
+        for (label, peers) in &cases {
+            let dir = tempfile::tempdir().unwrap();
+            let ep = |name: &str| format!("ipc://{}", dir.path().join(name).display());
+            let (hs, inp, out) = (ep("hs.sock"), ep("in.sock"), ep("out.sock"));
+            let ready = |rank: u32| EngineCoreReadyResponse {
+                num_gpu_blocks: 0,
+                data_parallel_rank: rank,
+                request_types: vec![REQUEST_KIND_ENCODE.to_string()],
+                ..default_ready_response()
+            };
+            let (client, first, second) = tokio::join!(
+                ZmqEngineClient::connect(
+                    &hs,
+                    &inp,
+                    &out,
+                    2,
+                    "test-model".into(),
+                    EosTokenIds::default(),
+                    RuntimeType::TokenSpeed,
+                    Duration::from_secs(10),
+                ),
+                connect_to_frontend(&hs, peers[0].0.clone(), ready(peers[0].1)),
+                connect_to_frontend(&hs, peers[1].0.clone(), ready(peers[1].1)),
+            );
+            let client = client.expect("connect");
+            let mut updates = client.load_updates();
+            let mut engines = [first.expect("first peer"), second.expect("second peer")];
+            for (engine, (_, _, wire_index, running)) in engines.iter_mut().zip(peers) {
+                updates.borrow_and_update();
+                let batch = BatchTokenIDOutSlim {
+                    engine_index: *wire_index,
+                    num_running: *running,
+                    kv_total_pages: 1,
+                    ..Default::default()
+                };
+                engine
+                    .send_output(vec![bytes::Bytes::from(encode_msgpack(&batch).unwrap())])
+                    .await
+                    .unwrap();
+                tokio::time::timeout(Duration::from_secs(2), updates.changed())
+                    .await
+                    .unwrap_or_else(|_| {
+                        panic!(
+                            "{label}: wire_index {wire_index} load report did not wake load_updates"
+                        )
+                    })
+                    .expect("load_updates channel stays open");
+            }
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while !client.get_loads_by_rank().lists_every_rank() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| {
+                panic!(
+                    "{label}: expected all ranks to report load, got {:?}",
+                    client.get_loads_by_rank()
+                )
+            });
+
+            let loads: Vec<(i32, i32)> = client
+                .get_loads_by_rank()
+                .loads
+                .iter()
+                .map(|row| (row.dp_rank, row.num_running_reqs))
+                .collect();
+            let mut expected: Vec<(i32, i32)> = peers
+                .iter()
+                .map(|(_, rank, _, running)| (*rank as i32, *running as i32))
+                .collect();
+            expected.sort_unstable_by_key(|&(rank, _)| rank);
+            assert_eq!(loads, expected, "{label}: get_loads_by_rank");
+            for (rank, expected_running) in expected {
+                let sample = client
+                    .rank_load_sample_by_rank(rank as u32)
+                    .unwrap_or_else(|| panic!("{label}: rank {rank} sample missing"));
+                assert_eq!(
+                    sample.snapshot.num_running_reqs, expected_running,
+                    "{label}"
+                );
+                assert_eq!(
+                    client
+                        .ready_response_for_rank(rank as u32)
+                        .map(|r| r.data_parallel_rank),
+                    Some(rank as u32),
+                    "{label}: ready_response_for_rank({rank})"
+                );
+            }
+        }
+
+        // Key collision (indexed 1 at rank 0, opaque enc-b at rank 1 -> both wire key 1):
+        // READY responses stay addressable by declared rank while colliding load batches are dropped.
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let ep = |name: &str| format!("ipc://{}", dir.path().join(name).display());
+            let (hs, inp, out) = (ep("hs.sock"), ep("in.sock"), ep("out.sock"));
+            let ready = |rank: u32, tokens: u64| EngineCoreReadyResponse {
+                num_gpu_blocks: 0,
+                data_parallel_rank: rank,
+                kv_cache_size_tokens: Some(tokens),
+                request_types: vec![REQUEST_KIND_ENCODE.to_string()],
+                ..default_ready_response()
+            };
+            let (client, mut indexed, mut opaque) = tokio::join!(
+                ZmqEngineClient::connect(
+                    &hs,
+                    &inp,
+                    &out,
+                    2,
+                    "test-model".into(),
+                    EosTokenIds::default(),
+                    RuntimeType::TokenSpeed,
+                    Duration::from_secs(10),
+                ),
+                connect_to_frontend(&hs, EngineId::from_engine_index(1), ready(0, 10_000)),
+                connect_to_frontend(&hs, EngineId::from(b"enc-b"), ready(1, 20_000)),
+            );
+            let client = client.expect("connect colliding TokenSpeed group");
+            assert_eq!(
+                client
+                    .ready_response_for_rank(0)
+                    .and_then(|r| r.kv_cache_size_tokens),
+                Some(10_000),
+                "colliding TokenSpeed rank 0 keeps its READY response"
+            );
+            assert_eq!(
+                client
+                    .ready_response_for_rank(1)
+                    .and_then(|r| r.kv_cache_size_tokens),
+                Some(20_000),
+                "colliding TokenSpeed rank 1 keeps its READY response"
+            );
+            let indexed = indexed.as_mut().expect("indexed peer");
+            let opaque = opaque.as_mut().expect("opaque peer");
+            for (peer, running) in [(indexed, 5u64), (opaque, 8)] {
+                let batch = BatchTokenIDOutSlim {
+                    engine_index: 1,
+                    num_running: running,
+                    kv_total_pages: 1,
+                    ..Default::default()
+                };
+                let frame = bytes::Bytes::from(encode_msgpack(&batch).unwrap());
+                send_output_past_dispatcher(&client, peer, frame).await;
+            }
+            assert!(client.get_loads_by_rank().loads.is_empty());
+            assert!(client.rank_load_sample_by_rank(0).is_none());
+            assert!(client.rank_load_sample_by_rank(1).is_none());
+            assert!(client.engine_load(1).is_none());
+        }
+    }
+
+    async fn send_output_past_dispatcher(
+        client: &ZmqEngineClient,
+        peer: &mut MockEngine,
+        frame: bytes::Bytes,
+    ) {
+        for _ in 0..2 {
+            let before = client.last_output_at();
+            peer.send_output(vec![frame.clone()]).await.unwrap();
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while client.last_output_at() <= before {
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                }
+            })
+            .await
+            .expect("dispatcher observed output batch");
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn opaque_non_tokenspeed_peers_do_not_admit_loads_by_declared_rank() {
+        use engine_zmq_client::{
+            codec::encode_msgpack,
+            protocol::vllm::{
+                output::{EngineCoreOutputs, RequestBatchOutputs},
+                stats::SchedulerStats,
+            },
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let ep = |name: &str| format!("ipc://{}", dir.path().join(name).display());
+        let (hs, inp, out) = (ep("hs.sock"), ep("in.sock"), ep("out.sock"));
+        let (client, mut a, mut b) = tokio::join!(
+            ZmqEngineClient::connect(
+                &hs,
+                &inp,
+                &out,
+                2,
+                "test-model".into(),
+                EosTokenIds::default(),
+                RuntimeType::Vllm,
+                Duration::from_secs(10),
+            ),
+            connect_to_frontend(&hs, EngineId::from(b"vllm-a"), default_ready_response()),
+            connect_to_frontend(&hs, EngineId::from(b"vllm-b"), default_ready_response()),
+        );
+        let client = client.expect("connect opaque vLLM pair");
+        let a = a.as_mut().expect("vllm-a");
+        let b = b.as_mut().expect("vllm-b");
+        for (peer, running) in [(a, 4u64), (b, 7)] {
+            let batch = EngineCoreOutputs::RequestBatch(RequestBatchOutputs {
+                engine_index: 0,
+                scheduler_stats: Some(SchedulerStats {
+                    num_running_reqs: running,
+                    kv_cache_usage: 0.5,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            });
+            let frame = bytes::Bytes::from(encode_msgpack(&batch).unwrap());
+            send_output_past_dispatcher(&client, peer, frame).await;
+        }
+        assert!(
+            client.engine_load(0).is_none(),
+            "opaque vLLM peers must not admit index-0 load by rank"
+        );
+        assert!(client.get_loads().loads.is_empty());
     }
 
     #[test]

@@ -52,6 +52,12 @@ pub(super) enum WindowKey {
     Edge,
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum InlineMiss {
+    Spill(usize),
+    Vacant(Vacancy),
+}
+
 /// The bytes little-endian in the low 120 bits, the length above them, so two keys are equal
 /// exactly when the pieces are.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -142,7 +148,7 @@ impl ShortPieceKey {
     #[inline(always)]
     pub(super) fn in_window(text: &[u8], start: usize, end: usize) -> Option<Self> {
         #[cfg(test)]
-        super::Walks::count_folded_read();
+        super::Walks::count_in_window_read();
         let len = Self::len_between(start, end)?;
         let window = Self::window(text, start)?;
         Some(Self::of_window(window, len))
@@ -450,6 +456,51 @@ impl ShortPieceTable {
             Ok(_) => Err(None),
             Err(vacancy) => Err(Some(vacancy)),
         }
+    }
+
+    /// Inline hit returning the matching slot on a spill (`> 4` ids) so the caller can append
+    /// off the hot hit path without a second probe.
+    #[inline(always)]
+    pub(super) fn lookup_inline_slot(
+        &self,
+        key: ShortPieceKey,
+        out: &mut Vec<u32>,
+    ) -> Result<(), InlineMiss> {
+        let (mut slot, tag) = self.first_slot(key);
+        loop {
+            let found = self.tags[slot];
+            if found == tag {
+                let entry = &self.entries[slot];
+                if entry.holds(key) {
+                    return if entry.append_inline(out) {
+                        Ok(())
+                    } else {
+                        Err(InlineMiss::Spill(slot))
+                    };
+                }
+            } else if found == EMPTY_TAG {
+                return Err(InlineMiss::Vacant(Vacancy {
+                    key,
+                    slot: slot as u32,
+                    mask: self.mask as u32,
+                    tag,
+                }));
+            }
+            slot = (slot + 1) & self.mask;
+        }
+    }
+
+    /// `slot` is an [`InlineMiss::Spill`] of this table as it is: a grow or clear since the
+    /// [`Self::lookup_inline_slot`] that returned it moves or drops the entry.
+    pub(super) fn append_spill_at(&self, slot: usize, out: &mut Vec<u32>) {
+        let entry = &self.entries[slot];
+        let count = (entry.key >> COUNT_SHIFT) as usize;
+        debug_assert!(
+            self.tags[slot] != EMPTY_TAG && count > INLINE_IDS,
+            "a spill slot holds more than INLINE_IDS ids"
+        );
+        let start = entry.ids[0] as usize;
+        out.extend_from_slice(&self.spill[start..start + count]);
     }
 
     #[inline(always)]
@@ -2008,6 +2059,9 @@ mod tests {
             let mut out = Vec::new();
             assert!(table.lookup_inline(key(piece), &mut out).is_ok());
             assert_eq!(out, expected);
+            out.clear();
+            assert!(table.lookup_inline_slot(key(piece), &mut out).is_ok());
+            assert_eq!(out, expected);
         }
 
         let mut out = Vec::new();
@@ -2016,6 +2070,13 @@ mod tests {
             Err(None)
         ));
         assert!(out.is_empty());
+        let spill_slot = match table.lookup_inline_slot(key(spilled), &mut out) {
+            Err(InlineMiss::Spill(slot)) => slot,
+            _ => panic!("spilled piece must return InlineMiss::Spill"),
+        };
+        assert!(out.is_empty());
+        table.append_spill_at(spill_slot, &mut out);
+        assert_eq!(out, [501, 502, 503, 504, 505]);
 
         type CollidingPair<'a> = (&'a str, &'a [u8], &'a [u8], (usize, u8));
         let colliding_pairs: &[CollidingPair<'_>] = &[
@@ -2069,6 +2130,14 @@ mod tests {
                 "{label}: same-(slot, tag) near-key must miss in lookup_inline"
             );
             assert!(out.is_empty());
+            assert!(
+                matches!(
+                    table.lookup_inline_slot(near_k, &mut out),
+                    Err(InlineMiss::Vacant(_))
+                ),
+                "{label}: same-(slot, tag) near-key must miss in lookup_inline_slot"
+            );
+            assert!(out.is_empty());
 
             let entry = table.entries[expected_home.0];
             assert!(entry.holds(stored_k), "{label}: entry must hold stored key");
@@ -2084,6 +2153,18 @@ mod tests {
             assert!(table.lookup_inline(near_k, &mut o_near).is_ok());
             assert_eq!(o_stored, [stored_id], "{label}: stored ids");
             assert_eq!(o_near, [near_id], "{label}: near-key ids");
+            o_stored.clear();
+            o_near.clear();
+            assert!(table.lookup_inline_slot(stored_k, &mut o_stored).is_ok());
+            assert!(table.lookup_inline_slot(near_k, &mut o_near).is_ok());
+            assert_eq!(o_stored, [stored_id], "{label}: slot stored ids");
+            assert_eq!(o_near, [near_id], "{label}: slot near-key ids");
+        }
+    }
+
+    impl ShortPieceTable {
+        pub(in super::super) fn spill_len(&self) -> usize {
+            self.spill.len()
         }
     }
 }

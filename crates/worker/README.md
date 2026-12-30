@@ -352,7 +352,8 @@ and holds locks meanwhile:
 
 **The rule.** The hook runs under the report lock, usually on a worker of the
 runtime, and every other report on the channel blocks a thread until it returns.
-So it may do only one of these, once, and must then return:
+So a hook that a host writes may do only one of these, once, and must then
+return:
 
 - `store` to a `std::sync::atomic` type;
 - `try_send` the `TransportState` itself on a tokio `mpsc` channel;
@@ -361,16 +362,39 @@ So it may do only one of these, once, and must then return:
 At the other end only a tokio task may wait, with its own waker. The list is
 closed, because anything else can run host code in the hook, for example a
 `Drop`. A host's `WorkerReadinessObserver` must keep to the list too: the
-worker's own hook can run it.
+worker's own hook can run it, and even drop it. It is given no `TransportState`,
+which leaves it `store` and `notify_one`.
 
-**Everything else is forbidden.** It can wait for a worker or a lock that the
-hook itself holds up, and if it panics, the call that reported panics with it.
-Examples that hung, not a complete list:
+**Everything else is forbidden to these two.** It can wait for a worker or a
+lock that the hook itself holds up, and if it panics, the call that reported
+panics with it. Examples that hung, not a complete list:
 
 - waiting for a call, a task or a timer, also in `block_in_place`;
 - polling a call once;
 - taking a lock that is held over a call, on any channel;
 - a `send` on a full channel, or on a tokio `watch` that is borrowed.
+
+**What the worker's own hook may drop.** It holds all observers until it has
+called the last one. If a host unregisters one in that time and nothing else
+holds it any more, the hook drops it, under the report lock. So the `Drop` of an
+observer, and of all that it owns, must not panic and must not wait for
+anything, a lock included. A host's own `EngineConnection` can be dropped there
+too, when its worker is dropped while the hook runs. If that drop waits, all
+reports on the channel can stall.
+
+**Outside the list.** The worker's own hook stores the circuit breaker,
+takes locks of the worker, logs, sets metrics, wakes tasks and runs the
+observers. On its own it does not stall the reports: this crate waits for no
+call, task or timer while it holds one of those locks. But each log line and
+each metric of the hook runs the host's log subscriber or metrics recorder
+before the hook returns. If one of them waits, for example for a lock whose
+holder makes a call, all reports on the channel can stall. What they may safely
+do is not listed here.
+
+**What a woken task knows.** A task that reads `routing_state()` only when an
+observer wakes it can act on an old answer, and nothing bounds how old. A change
+of overload alone is not told, nor that an open circuit breaker's time is up
+until that breaker is next read or changed.
 
 **The pattern.** The hook only calls `notify_one`, and a task asks the peer:
 

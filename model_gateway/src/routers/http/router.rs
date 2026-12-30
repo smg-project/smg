@@ -23,7 +23,7 @@ use futures_util::{
 use openai_protocol::{
     chat::ChatCompletionRequest,
     classify::ClassifyRequest,
-    common::GenerationRequest,
+    common::{GenerationRequest, SecondSend},
     completion::CompletionRequest,
     decisions::DecisionsRequest,
     embedding::EmbeddingRequest,
@@ -41,7 +41,7 @@ use openai_protocol::{
 };
 use reqwest::multipart::{Form, Part};
 use smg_external_router::worker::ExternalWorker;
-use smg_grand_central::engine::RefusalBlock;
+use smg_grand_central::engine::{PlaceRequest, RefusalBlock};
 #[cfg(feature = "gateway-api")]
 use smg_worker::connection::http_client::WorkerHttpClientCache;
 use smg_worker::{
@@ -88,6 +88,7 @@ use crate::{
                 REASON_NO_AVAILABLE_WORKER, REASON_POLICY_NEEDS_TEXT, REASON_WORKER_MUTATES_BODY,
             },
             cache_namespace::CacheNamespace,
+            copies::{Copies, RequestCopy},
             decisions::{SglangDecisionAdapter, UPSTREAM_ROUTE},
             header_utils,
             kv_transfer::DATA_PARALLEL_RANK_HEADER,
@@ -980,7 +981,7 @@ impl Router {
             };
 
         let response = self
-            .dispatch_attempt(attempt, &placed, &mut decision_adapter)
+            .dispatch_attempt(attempt, served, &placed, &mut decision_adapter)
             .await;
 
         let head_success_recorded = head_success_recorded(&response);
@@ -1288,6 +1289,7 @@ impl Router {
     async fn dispatch_attempt<T: GenerationRequest + serde::Serialize>(
         &self,
         attempt: &TypedAttempt<'_, T>,
+        served: &str,
         placed: &placement::Placed,
         decision_adapter: &mut Option<SglangDecisionAdapter>,
     ) -> Response {
@@ -1323,6 +1325,10 @@ impl Router {
             &mut mode.keeps_frame,
         ) {
             Ok(body) => {
+                let outbound = self.outbound_for(worker.as_ref(), upstream_route, attempt.scope);
+                if let (Some(copies), Ok(_)) = (self.policy_registry.copies.get(), &outbound) {
+                    self.copy_attempt(copies, attempt, served, worker.as_ref(), &body);
+                }
                 lease.release_dispatch();
                 if let Some(adapter) = decision_adapter.as_mut() {
                     adapter.release_request();
@@ -1334,12 +1340,67 @@ impl Router {
                     mode,
                     RelaySource::new(attempt.model_id, route, Arc::clone(worker)),
                     (load_guard, placed.take_count()),
-                    attempt.scope,
+                    outbound,
                 )
                 .await
             }
             Err(response) => response,
         }
+    }
+
+    /// Starts the copy that the request's binding asks for at its first send.
+    #[inline(never)]
+    fn copy_attempt<T: GenerationRequest>(
+        &self,
+        copies: &'static Copies,
+        attempt: &TypedAttempt<'_, T>,
+        served: &str,
+        worker: &dyn Worker,
+        body: &Bytes,
+    ) {
+        let policies = &self.policy_registry;
+        Self::with_attempt_inputs(attempt, Reask::Fresh, |inputs, request| {
+            let stated = placement::Stated::of_limit(request.max_output_tokens());
+            let live = policies.engine().filter(|_| inputs.tried.is_empty());
+            let binding = live.and_then(|live| {
+                let ask = |request: &PlaceRequest<'_>| live.copied_under(request);
+                let workers = &self.worker_registry;
+                placement::with_copy_request(live, workers, policies, served, &inputs, stated, ask)
+            });
+            let Some(binding) = binding else {
+                return;
+            };
+            let reason = match (attempt.scope, request.get_model()) {
+                (Some(_), _) => "inference_pool",
+                (None, _) if worker.mutates_request() => "worker_edit",
+                (None, None | Some(UNKNOWN_MODEL_ID)) => "unjudged",
+                (None, _) if attempt.model_id == UNKNOWN_MODEL_ID => "unjudged",
+                (None, _) => {
+                    let head = inputs.headers.into_iter().flatten();
+                    let head = head.map(|(name, value)| name.as_str().len() + value.len());
+                    let text = inputs.text.map_or(0, str::len) + inputs.rid.map_or(0, str::len);
+                    let held = body.len() + head.sum::<usize>() + text;
+                    let held = held + inputs.tokens.map_or(0, size_of_val);
+                    return copies.send(binding, held, policies, || {
+                        (request.second_send() == SecondSend::Harmless).then(|| RequestCopy {
+                            model: served.to_owned(),
+                            route: attempt.route,
+                            headers: inputs.headers.cloned().unwrap_or_default(),
+                            body: body.clone(),
+                            routing: RoutingDerivatives {
+                                tokens: inputs.tokens.map(<[u32]>::to_vec),
+                                text: inputs.text.map(str::to_owned),
+                                rid_key: inputs.rid_key.map(str::to_owned),
+                                cache_namespace: inputs.cache_namespace,
+                            },
+                            rid: inputs.rid.map(str::to_owned),
+                            stated,
+                        })
+                    });
+                }
+            };
+            Metrics::record_copy_dropped(binding, reason);
+        });
     }
 
     /// Choose the chat wire while the lease still holds the requested model name.
@@ -2165,7 +2226,7 @@ impl Router {
 
     #[expect(
         clippy::too_many_arguments,
-        reason = "internal HTTP dispatch helper threading route, relay mode, and optional InferencePool scope"
+        reason = "internal HTTP dispatch helper threading route, relay mode, and the resolved outbound"
     )]
     async fn send_serialized_request(
         &self,
@@ -2175,11 +2236,11 @@ impl Router {
         mode: StreamRelayMode,
         mut source: RelaySource,
         (load_guard, count): (WorkerLoadGuard, CountAtSend),
-        scope: Option<&InferencePoolScope>,
+        outbound: Result<Outbound, Response>,
     ) -> Response {
         let worker = source.worker();
         let api_key = worker.api_key().cloned();
-        let outbound = match self.outbound_for(worker, route, scope) {
+        let outbound = match outbound {
             Ok(outbound) => outbound,
             Err(mut resp) => {
                 mark_non_retryable(&mut resp);
@@ -3193,7 +3254,7 @@ fn is_pre_response_transport_error(e: &reqwest::Error) -> bool {
 
 /// hyper spawns each new pooled connection with `in_current_span()`, so a connection created under
 /// a request span would enter it on every poll for its life; poll the send under no dispatcher.
-async fn untraced<F: Future>(future: F) -> F::Output {
+pub(crate) async fn untraced<F: Future>(future: F) -> F::Output {
     let mut future = std::pin::pin!(future);
     std::future::poll_fn(|cx| {
         tracing::dispatcher::with_default(&tracing::Dispatch::none(), || future.as_mut().poll(cx))
@@ -3306,7 +3367,9 @@ impl Router {
             content_length: header_utils::content_length(Some(headers)).map(|len| len as u64),
             // The model sits inside the unread body, so any per-model retry override that still
             // allows retries counts as retries-enabled.
-            retries_enabled: self.retry_config.max_retries > 1
+            // A `shadow`'s copy needs the whole body, as a retry does.
+            retries_enabled: self.policy_registry.copies.get().is_some()
+                || self.retry_config.max_retries > 1
                 || self
                     .worker_registry
                     .any_model_retry_override_enables_retries(),
@@ -11349,3 +11412,7 @@ mod upstream_span_tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "../../../tests/unit/routers/http/router/copies.rs"]
+mod copies;
