@@ -19,8 +19,14 @@ fn closed_empty_node(node: &Value) -> bool {
         && node.get("additionalProperties") == Some(&Value::Bool(false))
 }
 
-/// Whether an object schema admits no properties (by name or pattern) and no `null`, checking each
-/// schema object on its own rather than overlaying keywords across a `$ref`.
+/// Whether a tool's root `parameters` schema admits no properties (by name or pattern), checking
+/// each schema object on its own. A call's arguments cannot be `null`, so `nullable` stays closed.
+pub(super) fn is_closed_empty_root(schema: &Value, definitions: Definitions<'_>) -> bool {
+    let target = definitions.target_of(schema);
+    closed_empty_node(schema) || target.is_some_and(closed_empty_node)
+}
+
+/// Whether a nested object schema admits no properties (by name or pattern) and no `null`.
 pub(super) fn is_closed_empty(schema: &Value, definitions: Definitions<'_>) -> bool {
     let target = definitions.target_of(schema);
     let nullable = |node: &Value| node.get("nullable") == Some(&Value::Bool(true));
@@ -40,7 +46,7 @@ pub(super) fn arguments(
         .and_then(Value::as_object)
         .filter(|properties| !properties.is_empty());
     let Some(properties) = properties else {
-        return if is_closed_empty(parameters, Definitions::of(parameters)) {
+        return if is_closed_empty_root(parameters, Definitions::of(parameters)) {
             Grammar::ConstString(String::new())
         } else {
             none()
