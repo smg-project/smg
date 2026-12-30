@@ -821,8 +821,8 @@ fn is_local_tokenizer(name: &str) -> Result<bool> {
     Ok(exists)
 }
 
-/// The Python binding's loader holds the same rule.
-fn names_a_path(name: &str) -> bool {
+/// Whether a tokenizer source has the form of a local path, which is never looked up on the Hub.
+pub fn names_a_path(name: &str) -> bool {
     starts_as_a_path(name) || name.matches('/').count() > 1
 }
 

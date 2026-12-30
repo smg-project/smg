@@ -1,5 +1,6 @@
 mod engine_connection;
 mod no_client;
+mod one_moment;
 mod published_routing;
 mod readiness_observer;
 mod running_window_label;
