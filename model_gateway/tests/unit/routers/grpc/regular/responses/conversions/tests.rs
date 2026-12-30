@@ -922,7 +922,7 @@ fn hosted_results_follow_the_client_outputs_of_their_turn_and_no_later_call() {
         );
     }
 
-    // On a template that prints no call ids, each result now stands behind its own call.
+    // On a template that prints no call ids, each result stands behind its own call.
     let idless = "{% for m in messages %}{% if m.tool_calls %}\
         {% for c in m.tool_calls %}<call>{{ c.function.name }}</call>{% endfor %}\
         {% elif m.role == 'tool' %}<tool_output>{{ m.content }}</tool_output>\
@@ -947,6 +947,84 @@ fn hosted_results_follow_the_client_outputs_of_their_turn_and_no_later_call() {
             .text,
         "<user>Hi<call>first</call><call>second</call><call>search</call>\
          <tool_output>c1</tool_output><tool_output>c2</tool_output><tool_output>a</tool_output>"
+    );
+
+    // Interleaved hosted and client calls merge hosted results at their call positions while
+    // keeping client outputs in their supplied order.
+    let user = serde_json::json!({"type": "message", "role": "user", "content": "Hi"});
+    let interleaved = responses_to_chat(&items_request(
+        "gpt-4o",
+        serde_json::json!([
+            {"type": "message", "role": "user", "content": "Hi"},
+            {"type": "function_call", "call_id": "a", "name": "first", "arguments": "{}"},
+            mcp("m"),
+            {"type": "function_call", "call_id": "b", "name": "second", "arguments": "{}"},
+            output("a"),
+            output("b")
+        ]),
+    ))
+    .expect("interleaved mixed turn converts");
+    assert_eq!(
+        describe_turn_messages(&interleaved.messages),
+        ["calls a,m,b", "a", "m", "b"]
+    );
+    assert_eq!(
+        process_chat_messages(&interleaved, &idless_tok, None)
+            .unwrap()
+            .text,
+        "<user>Hi<call>first</call><call>search</call><call>second</call>\
+         <tool_output>a</tool_output><tool_output>m</tool_output><tool_output>b</tool_output>"
+    );
+    let two_between = responses_to_chat(&items_request(
+        "gpt-4o",
+        serde_json::json!([
+            user.clone(),
+            call("a"),
+            mcp("m1"),
+            mcp("m2"),
+            call("b"),
+            output("a"),
+            output("b")
+        ]),
+    ))
+    .expect("two hosted calls between client calls convert");
+    assert_eq!(
+        describe_turn_messages(&two_between.messages),
+        ["calls a,m1,m2,b", "a", "m1", "m2", "b"]
+    );
+    let out_of_order = responses_to_chat(&items_request(
+        "gpt-4o",
+        serde_json::json!([
+            user.clone(),
+            call("a"),
+            mcp("m"),
+            call("b"),
+            output("b"),
+            output("a")
+        ]),
+    ))
+    .expect("interleaved turn with out-of-order client outputs converts");
+    assert_eq!(
+        describe_turn_messages(&out_of_order.messages),
+        ["calls a,m,b", "b", "m", "a"]
+    );
+    let partial_first = responses_to_chat(&items_request(
+        "deepseek-v3.2",
+        serde_json::json!([user.clone(), call("a"), mcp("m"), call("b"), output("a")]),
+    ))
+    .expect("partial reply answering first client call converts");
+    assert_eq!(
+        describe_turn_messages(&partial_first.messages),
+        ["calls a,m,b", "a", "m"]
+    );
+    let hosted_first = responses_to_chat(&items_request(
+        "gpt-4o",
+        serde_json::json!([user.clone(), mcp("m"), call("a"), output("a")]),
+    ))
+    .expect("hosted call ahead of client call converts");
+    assert_eq!(
+        describe_turn_messages(&hosted_first.messages),
+        ["calls m", "m", "calls a", "a"]
     );
 
     // One-call template (#14932): text/user-image replay splits, client output image stays 400.
@@ -994,7 +1072,7 @@ fn hosted_results_follow_the_client_outputs_of_their_turn_and_no_later_call() {
 }
 
 #[test]
-fn shared_hosted_and_client_id_forms_stay_equal_to_main() {
+fn shared_hosted_and_client_id_refuses_a_duplicate_output_and_keeps_every_call() {
     let dup_output = serde_json::json!([
         {"type": "message", "role": "user", "content": "Hi"},
         {"type": "function_call", "call_id": "dup", "name": "price", "arguments": "{}"},
@@ -1117,8 +1195,8 @@ fn empty_reasoning_items_after_completed_tool_run_stay_linear() {
     assert_eq!(baseline_chat.messages.len(), padded_chat.messages.len());
 
     #[cfg(all(
-        not(target_os = "macos"),
-        not(target_os = "windows"),
+        feature = "jemalloc-stats",
+        not(target_env = "msvc"),
         not(target_env = "musl")
     ))]
     {

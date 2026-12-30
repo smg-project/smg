@@ -301,8 +301,7 @@ fn chat_request_over(
 }
 
 /// Defer `McpCall` results while an unanswered client call is open in the
-/// current assistant turn; flush them behind the client's outputs so results
-/// stand in call order on templates that print no call id.
+/// current assistant turn; merge each at its call's position around client outputs.
 fn fold_items(
     messages: &mut Vec<ChatMessage>,
     input_indices: &mut Vec<Option<usize>>,
@@ -310,21 +309,61 @@ fn fold_items(
     start_index: usize,
     input_item_indices: &[Option<usize>],
 ) -> Result<(), ConversionError> {
+    use std::collections::HashMap;
+    use ResponseInputOutputItem as I;
     let mut pending_results = Vec::new();
     let mut pending_indices = Vec::new();
     let mut client_call_open = false;
+    let (mut pending_pos, mut open_clients) = (Vec::new(), None::<HashMap<&str, usize>>);
+    let (mut turn_start, mut calls, mut emitted) = (0, 0, 0);
     for (offset, item) in items.iter().enumerate() {
         let input_index = input_item_indices
             .get(start_index + offset)
             .copied()
             .flatten();
         let answered = matches!(messages.last(), Some(ChatMessage::Tool { .. }));
-        if !keeps_pending_results(item, answered) {
+        let is_call = matches!(
+            item,
+            I::McpCall { .. } | I::CustomToolCall { .. } | I::FunctionToolCall { output: None, .. }
+        );
+        let output_id = match item {
+            I::FunctionCallOutput { call_id: id, .. } => id.as_deref().filter(|s| !s.is_empty()),
+            I::CustomToolCallOutput { call_id: id, .. } => Some(id.as_str()),
+            _ => None,
+        };
+        let stays = match output_id {
+            Some(id) if !pending_results.is_empty() => {
+                let open = open_clients.get_or_insert_with(|| {
+                    let mut m = HashMap::new();
+                    for it in &items[turn_start..offset] {
+                        if let I::FunctionToolCall {
+                            call_id: k,
+                            output: None,
+                            ..
+                        }
+                        | I::CustomToolCall { call_id: k, .. } = it
+                        {
+                            *m.entry(k.as_str()).or_insert(0) += 1;
+                        }
+                    }
+                    m
+                });
+                open.get_mut(id).filter(|c| **c > 0).is_some_and(|c| {
+                    *c -= 1;
+                    true
+                })
+            }
+            Some(_) => true,
+            None => !(answered && is_call) && keeps_pending_results(item),
+        };
+        if !stays {
             let flushed = !pending_results.is_empty();
             messages.append(&mut pending_results);
             input_indices.append(&mut pending_indices);
+            pending_pos.clear();
             if flushed || answered || !continues_assistant_turn(item) {
                 client_call_open = false;
+                (open_clients, turn_start, calls, emitted) = (None, offset, 0, 0);
             }
         }
         let inserted_front =
@@ -335,6 +374,18 @@ fn fold_items(
             input_indices.resize(messages.len(), input_index);
         }
         pending_indices.resize(pending_results.len(), input_index);
+        calls += usize::from(is_call);
+        pending_pos.extend((pending_results.len() > pending_pos.len()).then(|| calls - 1));
+        if output_id.is_some() && stays {
+            emitted += 1;
+            let mut ready = 0;
+            while pending_pos.get(ready).is_some_and(|&p| p <= emitted) {
+                (ready, emitted) = (ready + 1, emitted + 1);
+            }
+            messages.extend(pending_results.drain(..ready));
+            input_indices.extend(pending_indices.drain(..ready));
+            pending_pos.drain(..ready);
+        }
     }
     messages.append(&mut pending_results);
     input_indices.append(&mut pending_indices);
@@ -342,19 +393,7 @@ fn fold_items(
     Ok(())
 }
 
-fn named_call(call_id: Option<&str>) -> Option<&str> {
-    call_id.filter(|id| !id.is_empty())
-}
-
-/// `answered`: an output of the turn stands behind its calls, so a further call is a later turn's.
-fn keeps_pending_results(item: &ResponseInputOutputItem, answered: bool) -> bool {
-    use ResponseInputOutputItem as I;
-    match item {
-        I::FunctionCallOutput { call_id, .. } => return named_call(call_id.as_deref()).is_some(),
-        I::McpCall { .. } | I::CustomToolCall { .. } if answered => return false,
-        I::FunctionToolCall { output: None, .. } if answered => return false,
-        _ => {}
-    }
+fn keeps_pending_results(item: &ResponseInputOutputItem) -> bool {
     matches!(
         item,
         ResponseInputOutputItem::AdditionalTools { .. }
@@ -363,7 +402,6 @@ fn keeps_pending_results(item: &ResponseInputOutputItem, answered: bool) -> bool
             | ResponseInputOutputItem::WebSearchCall { .. }
             | ResponseInputOutputItem::McpListTools { .. }
             | ResponseInputOutputItem::McpApprovalRequest { .. }
-            | ResponseInputOutputItem::CustomToolCallOutput { .. }
             | ResponseInputOutputItem::McpCall { .. }
             | ResponseInputOutputItem::FunctionToolCall { output: None, .. }
             | ResponseInputOutputItem::CustomToolCall { .. }
@@ -462,7 +500,7 @@ fn push_item(
             output,
             ..
         } => {
-            if let Some(call_id) = named_call(call_id.as_deref()) {
+            if let Some(call_id) = call_id.as_deref().filter(|id| !id.is_empty()) {
                 // Text parts join into one string; a part without text, such as an image,
                 // keeps the parts, which a chat tool message carries.
                 let content = match output {

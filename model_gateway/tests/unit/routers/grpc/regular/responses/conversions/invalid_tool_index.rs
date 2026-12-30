@@ -455,6 +455,35 @@ fn responses_to_chat_mapped_tracks_deferred_mcp_results_and_folded_turns() {
     assert_eq!(chat.messages.len(), indices.len());
     assert_eq!(indices, vec![None, Some(0), Some(1), Some(3), Some(2)]);
 
+    let interleaved: ResponsesRequest = serde_json::from_value(json!({
+        "model": "custom-v32",
+        "input": [
+            {"type": "message", "role": "user", "content": "hi"},
+            fn_call("a"),
+            {
+                "type": "mcp_call",
+                "id": "mcp_1",
+                "server_label": "srv",
+                "name": "search",
+                "arguments": "{}",
+                "output": "found"
+            },
+            fn_call("b"),
+            fn_output("a"),
+            fn_output("b"),
+        ]
+    }))
+    .expect("interleaved request");
+    let interleaved_items: Vec<_> = (0..6).map(Some).collect();
+    let (chat_mid, idx_mid) = responses_to_chat_mapped(
+        &interleaved,
+        &interleaved_items,
+        super::profile_of(&interleaved),
+    )
+    .expect("interleaved converts");
+    assert_eq!(chat_mid.messages.len(), idx_mid.len());
+    assert_eq!(idx_mid, vec![Some(0), Some(1), Some(4), Some(2), Some(5)]);
+
     let trailing_deferred: ResponsesRequest = serde_json::from_value(json!({
         "model": "custom-v32",
         "input": [
@@ -822,6 +851,117 @@ async fn responses_unmapped_history_and_mcp_generated_items_omit_bogus_index() {
         mcp_err.contains("DeepSeek V3.2 encode failed: Invalid messages: ")
             && !mcp_err.contains("Invalid messages at "),
         "mcp-generated tool result must omit bogus input index, got: {mcp_err}"
+    );
+}
+
+#[tokio::test]
+async fn responses_duplicate_hosted_output_blames_the_clients_output_index() {
+    let model = "deepseek-v3.2";
+    let (_dir, ctx) = deepseek_v32_responses_context(model).await;
+    let mcp = json!({
+        "type": "mcp_call",
+        "id": "mcp_m",
+        "server_label": "srv",
+        "name": "search",
+        "arguments": "{}",
+        "output": "found",
+        "status": "completed"
+    });
+
+    // Direct request: duplicate output for completed MCP call blames caller input index 3.
+    let direct_err = responses_error_message(
+        &ctx,
+        model,
+        json!({
+            "model": model,
+            "input": [
+                {"type": "message", "role": "user", "content": "hi"},
+                fn_call("call_c"),
+                mcp,
+                fn_output("mcp_m"),
+            ],
+        }),
+    )
+    .await;
+    assert!(
+        direct_err.contains("Invalid messages at 3:"),
+        "direct duplicate mcp output must blame input 3, got: {direct_err}"
+    );
+
+    // Stored history: MCP call from previous_response_id still blames incoming output index 0.
+    let turn_1: ResponsesRequest = serde_json::from_value(json!({
+        "model": model,
+        "input": [{"type": "message", "role": "user", "content": "hi"}],
+    }))
+    .expect("turn 1");
+    store_turn(
+        &ctx,
+        "resp_mcp_dup",
+        &turn_1,
+        json!([
+            {"type": "function_call", "id": "fc_c", "call_id": "call_c", "name": "lookup",
+             "arguments": "{}", "status": "completed"},
+            mcp,
+        ]),
+    )
+    .await;
+    let stored_err = responses_error_message(
+        &ctx,
+        model,
+        json!({
+            "model": model,
+            "previous_response_id": "resp_mcp_dup",
+            "input": [fn_output("mcp_m")],
+        }),
+    )
+    .await;
+    assert!(
+        stored_err.contains("Invalid messages at 0:"),
+        "stored mcp_call duplicate must blame incoming index 0, got: {stored_err}"
+    );
+
+    // Duplicate hosted output arriving after a valid client output still blames input 5.
+    let after_valid_err = responses_error_message(
+        &ctx,
+        model,
+        json!({
+            "model": model,
+            "input": [
+                {"type": "message", "role": "user", "content": "hi"},
+                fn_call("call_a"),
+                fn_call("call_b"),
+                mcp,
+                fn_output("call_a"),
+                fn_output("mcp_m"),
+            ],
+        }),
+    )
+    .await;
+    assert!(
+        after_valid_err.contains("Invalid messages at 5:"),
+        "duplicate mcp output after valid client output must blame input 5, got: {after_valid_err}"
+    );
+
+    // Duplicate client output ahead of deferred MCP result blames input 5.
+    let dup_client_err = responses_error_message(
+        &ctx,
+        model,
+        json!({
+            "model": model,
+            "input": [
+                {"type": "message", "role": "user", "content": "hi"},
+                fn_call("call_a"),
+                fn_call("call_b"),
+                mcp,
+                fn_output("call_a"),
+                fn_output("call_a"),
+            ],
+        }),
+    )
+    .await;
+    assert!(
+        dup_client_err.contains("Invalid messages at 5:"),
+        "duplicate client output must blame input 5, got: {dup_client_err}"
     );
 }
 
