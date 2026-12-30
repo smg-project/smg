@@ -497,12 +497,18 @@ async fn a_cancelled_registration_cleans_up_for_the_delete_and_a_failed_one_for_
         };
         let (result, ()) =
             tokio::join!(execute_job(&job, &context, &marks, Some(&id)), finish_write,);
-        assert!(result
-            .unwrap_err()
-            .contains("leave through a queued removal"));
+        let failure = result.unwrap_err();
+        assert!(failure.contains("leave through a"), "{failure}");
+        let mut cleanup = next_job();
+        if cancelled {
+            // The DELETE's own removal is the first; the job's cleanup waits behind it.
+            let queue = context.worker_job_queue.get().unwrap();
+            let kept = QueueTest::state(queue).kept.get(url).unwrap();
+            cleanup = kept.removals.front().unwrap().clone();
+        }
         assert!(
             matches!(
-                next_job(),
+                cleanup,
                 Job::RemoveWorker { asker, expected_revisions: Some(_), .. } if asker == expected
             ),
             "{url}"
@@ -1057,11 +1063,10 @@ fn add_worker(base: &str, registration_mode: WorkerRegistrationMode) -> Job {
 }
 
 fn standing_at(context: &AppContext, base: &str) -> Vec<String> {
-    let mut urls: Vec<String> =
-        smg_worker::workflow::find_workers_by_url(&context.worker_registry, base)
-            .iter()
-            .map(|worker| worker.url().to_string())
-            .collect();
+    let mut urls: Vec<String> = find_workers_by_url(&context.worker_registry, base)
+        .iter()
+        .map(|worker| worker.url().to_string())
+        .collect();
     urls.sort();
     urls
 }
@@ -1119,7 +1124,7 @@ async fn a_delete_of_a_released_id_ends_no_registration_at_its_address() {
             "the registration of the standing id still runs"
         );
         let ended = cancel_registration_states(&context, &url, &standing).await;
-        assert_eq!(ended, Ok(Some((1, false))), "the standing id ends its own");
+        assert_eq!(ended, Ok(Some(1)), "the standing id ends its own");
     };
     let (result, ()) = tokio::join!(
         execute_job(&job, &context, &marks, None),
@@ -1172,6 +1177,48 @@ async fn a_delete_whose_mark_the_job_took_ended_the_registration_of_the_released
         cancel_registration_marked(queue, &context, url, &kept).await,
         Ok(Some(0)),
         "a mark that a successful job's end took ended nothing: the removal goes on"
+    );
+}
+
+/// The job keeps its failure, gives its id back and ends between the `DELETE`'s first listing and
+/// its mark.
+#[tokio::test]
+async fn a_delete_that_finds_the_id_given_back_leaves_the_failure_kept_under_it() {
+    use crate::app_context::testing::live_app_context;
+    let url = "http://127.0.0.1:9";
+    let context = live_app_context();
+    let queue = context.worker_job_queue.get().expect("the queue");
+    let id = context.worker_registry.reserve_id_for_url(url);
+    let failure = JobStatus::failed(Job::REGISTRATION_TYPE, url, "refused".to_string());
+    QueueTest::state(queue)
+        .status_map
+        .insert(id.as_str().to_string(), failure);
+    context.worker_registry.release_reservation_if_id(url, &id);
+    queue.set_cancel_mark(&id);
+    let ended = cancel_registration_marked(queue, &context, url, &id).await;
+    assert_eq!(ended, Ok(None), "the `DELETE` is answered `404`");
+
+    let shown = context.worker_service.get_worker(id.as_str()).ok();
+    let shown = shown.and_then(|read| read.0.job_status);
+    assert_eq!(shown.map(|status| status.status).as_deref(), Some("failed"));
+}
+
+#[tokio::test]
+async fn a_delete_whose_listing_fails_leaves_the_failure_and_takes_its_mark_back() {
+    let no_engines = create_test_app_context();
+    let (queue, _) = QueueTest::recording(&no_engines);
+    let url = "http://127.0.0.1:9";
+    let id = WorkerId::new();
+    let failure = JobStatus::failed(Job::REGISTRATION_TYPE, url, "refused".to_string());
+    let state = QueueTest::state(&queue);
+    state.status_map.insert(id.as_str().to_string(), failure);
+    queue.set_cancel_mark(&id);
+    let ended = cancel_registration_marked(&queue, &no_engines, url, &id).await;
+    assert!(ended.is_err(), "{ended:?}");
+    assert!(queue.get_status(id.as_str()).is_some(), "the failure stays");
+    assert!(
+        state.cancelled_before_start.is_empty(),
+        "the mark is taken back"
     );
 }
 
@@ -1249,22 +1296,14 @@ async fn a_cancelled_registrations_warning_and_status_name_its_worker_masked() {
         .await
         .expect("two registrations running within the bound");
         let ended = cancel_registration_states(&context, &first, &first_id).await;
-        assert_eq!(
-            ended,
-            Ok(Some((1, false))),
-            "the first address ends its own"
-        );
+        assert_eq!(ended, Ok(Some(1)), "the first address ends its own");
         assert_eq!(
             registrations_running(&context).await,
             1,
             "the second, apart by its userinfo alone, still runs"
         );
         let ended = cancel_registration_states(&context, &second, &second_id).await;
-        assert_eq!(
-            ended,
-            Ok(Some((1, false))),
-            "the second address ends its own"
-        );
+        assert_eq!(ended, Ok(Some(1)), "the second address ends its own");
     };
     let [job_a, job_b] = &jobs;
     let (result_a, result_b, ()) = tokio::join!(
@@ -2609,6 +2648,391 @@ async fn a_plain_submission_dropped_in_its_slot_wait_leaves_the_entry_it_found()
         ("UpdateWorker", "processing"),
         "the entry survives the dropped plain submission"
     );
+}
+
+/// Sends a `POST` for an engine of two ranks and stops when its run has ended and its job has not
+/// read that yet. The run is refused when a startup registers the ranks first. The paused clock
+/// moves a millisecond at a time, and only when nothing else runs; `None` when the job read the end
+/// within the same millisecond.
+async fn a_post_whose_run_has_ended(
+    context: &Arc<AppContext>,
+    base: &str,
+    startup_first: bool,
+) -> Option<(WorkerId, WorkflowStatus)> {
+    use crate::workflow::steps::shared::registration_hold;
+
+    let hold = registration_hold::place(&format!("{base}@0"));
+    let posted = context
+        .worker_service
+        .create_worker(WorkerSpec::new(base))
+        .await;
+    let id = posted.expect("the POST is accepted").worker_id;
+    tokio::time::timeout(Duration::from_secs(30), hold.reached.notified())
+        .await
+        .expect("the run reaches its registry step");
+    if startup_first {
+        let startup = add_worker(base, WorkerRegistrationMode::Upsert);
+        let registered = execute_job(&startup, context, &DashSet::new(), None).await;
+        registered.expect("the startup registers its ranks");
+    }
+    tokio::time::pause();
+    hold.release.notify_one();
+    let queue = context.worker_job_queue.get().expect("the queue is set");
+    let engine = &workflow_engines(context)
+        .expect("the engines")
+        .worker_registration;
+    while queue.has_registration_in_flight(base) {
+        let states = engine.state_store().list_all().await.expect("the states");
+        let ended = states.iter().find(|state| {
+            matches!(
+                state.status,
+                WorkflowStatus::Completed | WorkflowStatus::Failed
+            )
+        });
+        if let Some(state) = ended {
+            return Some((id, state.status));
+        }
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    None
+}
+
+/// The base URL of [`a_post_whose_run_has_ended`], from as many tries as it takes to stop in time.
+async fn a_group_whose_job_has_not_read_its_runs_end(
+    context: &Arc<AppContext>,
+    startup_first: bool,
+) -> (String, WorkerId, WorkflowStatus) {
+    use http::StatusCode;
+    use serde_json::json;
+
+    for _ in 0..5 {
+        let info = || (StatusCode::OK, json!({ "dp_size": 2 }));
+        let (base, _) = engine_whose_server_info_turns(info(), info()).await;
+        if let Some((id, status)) = a_post_whose_run_has_ended(context, &base, startup_first).await
+        {
+            return (base, id, status);
+        }
+        tokio::time::resume();
+    }
+    panic!("no try stopped before the job's read");
+}
+
+async fn wait_for_the_jobs_at(context: &AppContext, base: &str) {
+    let queue = context.worker_job_queue.get().expect("the queue is set");
+    let in_flight = |status: JobStatus| matches!(status.status.as_str(), "pending" | "processing");
+    let ended = async {
+        while queue.has_registration_in_flight(base)
+            || QueueTest::kept_for(queue, base)
+            || queue.get_status(base).is_some_and(in_flight)
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(60), ended)
+        .await
+        .expect("the jobs end");
+}
+
+#[tokio::test]
+async fn a_delete_of_a_queued_post_whose_entry_another_job_took_leaves_no_rank() {
+    use http::StatusCode;
+    use serde_json::json;
+
+    use crate::app_context::testing::live_app_context;
+
+    let context = live_app_context();
+    let queue = context.worker_job_queue.get().expect("the queue is set");
+    let info = || (StatusCode::OK, json!({ "dp_size": 2 }));
+    let (base, _) = engine_whose_server_info_turns(info(), info()).await;
+
+    // No permit: the POST has its queue slot and no run yet when the DELETE comes.
+    let state = QueueTest::state(queue);
+    let permits = u32::try_from(state.concurrency_limit.available_permits()).unwrap();
+    let parked = state.concurrency_limit.acquire_many(permits).await.unwrap();
+    let service = &context.worker_service;
+    let posted = service.create_worker(WorkerSpec::new(base.as_str())).await;
+    let id = posted.expect("the POST is accepted").worker_id;
+    state.status_map.remove(&base);
+    let deleted = service.delete_worker(id.as_str()).await;
+    assert!(deleted.is_ok(), "{deleted:?}");
+    drop(parked);
+
+    wait_for_the_jobs_at(&context, &base).await;
+    assert_eq!(standing_at(&context, &base), Vec::<String>::new());
+    assert_eq!(context.worker_registry.get_url_by_id(&id), None);
+}
+
+#[tokio::test]
+async fn a_delete_before_the_job_reads_its_runs_end_removes_the_ranks_of_that_run_alone() {
+    use crate::app_context::testing::live_app_context;
+
+    // A startup registered the ranks and the POST's run is refused, or they are the POST's own.
+    for (startup_first, end) in [
+        (true, WorkflowStatus::Failed),
+        (false, WorkflowStatus::Completed),
+    ] {
+        let context = live_app_context();
+        let service = &context.worker_service;
+        let (base, id, status) =
+            a_group_whose_job_has_not_read_its_runs_end(&context, startup_first).await;
+        assert_eq!(status, end);
+        let ranks = standing_at(&context, &base);
+        assert_eq!(ranks.len(), 2);
+
+        let deleted = service.delete_worker(id.as_str()).await;
+        assert!(deleted.is_ok(), "{deleted:?}");
+        tokio::time::resume();
+        wait_for_the_jobs_at(&context, &base).await;
+
+        let left = if startup_first { ranks } else { Vec::new() };
+        assert_eq!(standing_at(&context, &base), left, "the run {end:?}");
+        assert_eq!(
+            context.worker_registry.get_url_by_id(&id),
+            None,
+            "the run {end:?}: the id is given back"
+        );
+        let queue = context.worker_job_queue.get().expect("the queue is set");
+        assert!(QueueTest::state(queue).cancelled_before_start.is_empty());
+        assert!(
+            queue.get_status(id.as_str()).is_none(),
+            "no failure is kept"
+        );
+        assert!(service.get_worker(id.as_str()).is_err(), "the run {end:?}");
+        assert!(
+            service.delete_worker(id.as_str()).await.is_err(),
+            "the run {end:?}: a second DELETE finds no id"
+        );
+    }
+}
+
+/// A rank is rebuilt under its own id by a `PATCH` of that rank or a label refresh, which do not
+/// wait behind the group's job.
+#[tokio::test]
+async fn a_delete_of_a_group_takes_the_ranks_rebuilt_since_its_registration() {
+    use crate::{
+        app_context::testing::live_app_context, routers::grpc::backend_client::BasicWorkerBuilder,
+    };
+
+    for rebuilt in [1, 2] {
+        let context = live_app_context();
+        let (service, registry) = (&context.worker_service, &context.worker_registry);
+        let (base, id, _) = a_group_whose_job_has_not_read_its_runs_end(&context, false).await;
+        for rank in 0..rebuilt {
+            let worker = BasicWorkerBuilder::new(base.as_str())
+                .dp_config(rank, 2)
+                .build();
+            let rank_id = registry.get_id_by_url(worker.url()).expect("the rank");
+            assert!(registry.replace(&rank_id, Arc::new(worker)));
+        }
+        assert_eq!(standing_at(&context, &base).len(), 2);
+
+        let deleted = service.delete_worker(id.as_str()).await;
+        assert!(deleted.is_ok(), "{deleted:?}");
+        tokio::time::resume();
+        wait_for_the_jobs_at(&context, &base).await;
+        assert_eq!(
+            (standing_at(&context, &base), registry.get_url_by_id(&id)),
+            (Vec::new(), None),
+            "{rebuilt} rebuilt"
+        );
+    }
+}
+
+/// Registers two ranks at `base`, as a startup or a peer does, and returns their URLs.
+fn register_two_ranks(context: &AppContext, base: &str) -> Vec<String> {
+    use crate::routers::grpc::backend_client::BasicWorkerBuilder;
+
+    for rank in 0..2 {
+        let worker = BasicWorkerBuilder::new(base).dp_config(rank, 2).build();
+        let registered = context.worker_registry.register(Arc::new(worker));
+        registered.expect("a rank registers");
+    }
+    standing_at(context, base)
+}
+
+/// The job has read its run's end and its mark for the last time. Its end drops the mark unread.
+#[tokio::test]
+async fn a_delete_after_the_jobs_last_read_of_its_mark_removes_the_group() {
+    use crate::app_context::testing::live_app_context;
+
+    let context = live_app_context();
+    let queue = context.worker_job_queue.get().expect("the queue is set");
+    let base = "http://10.0.0.21:8000";
+    let id = context.worker_registry.reserve_id_for_url(base);
+    register_two_ranks(&context, base);
+    QueueTest::hold_url_for_tests(queue, base, Job::REGISTRATION_TYPE);
+    let deleted = context.worker_service.delete_worker(id.as_str()).await;
+    assert!(deleted.is_ok(), "{deleted:?}");
+
+    let state = QueueTest::state(queue);
+    let done = Ok("done".to_string());
+    QueueTest::record_job_completion("AddWorker", base, Duration::ZERO, &done, state.status_map);
+    let marks = state.cancelled_before_start;
+    marks.remove(&id);
+    QueueTest::run_kept(base, &context, state.status_map, state.kept, marks).await;
+    assert_eq!(standing_at(&context, base), Vec::<String>::new());
+    assert_eq!(context.worker_registry.get_url_by_id(&id), None);
+}
+
+/// A startup or discovery registers a rank while the removal waits out its drain.
+#[tokio::test]
+async fn a_groups_id_stays_while_a_rank_stands_after_its_removal() {
+    use openai_protocol::worker::{HealthCheckConfig, WorkerStatus};
+    use smg_worker::workflow::WorkerRemovalRequest;
+
+    use crate::{
+        app_context::testing::live_app_context, routers::grpc::backend_client::BasicWorkerBuilder,
+    };
+
+    let context = live_app_context();
+    let registry = &context.worker_registry;
+    let base = "http://10.0.0.22:8000";
+    let id = registry.reserve_id_for_url(base);
+    let register = |rank| {
+        let worker = BasicWorkerBuilder::new(base)
+            .dp_config(rank, 3)
+            .status(WorkerStatus::Ready)
+            .health_config(HealthCheckConfig {
+                drain_settle_secs: 1,
+                ..Default::default()
+            })
+            .build();
+        let registered = registry.register(Arc::new(worker));
+        registered.expect("a rank registers")
+    };
+    let first = register(0);
+    // What `delete_worker` pins while a registration is in flight.
+    let pins = [id.as_str().to_owned(), WorkerRemovalRequest::group_pin(&id)];
+    let removal = Job::RemoveWorker {
+        url: base.to_string(),
+        expected_revisions: Some(pins.into_iter().map(|pin| (pin, None)).collect()),
+        asker: WorkerJobAsker::Api,
+    };
+    let no_marks = DashSet::new();
+    let join_the_group = async {
+        let draining = || {
+            let worker = registry.get(&first);
+            worker.is_some_and(|worker| worker.status() == WorkerStatus::Draining)
+        };
+        while !draining() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        register(1);
+    };
+    let run = execute_job(&removal, &context, &no_marks, None);
+    let both = async { tokio::join!(run, join_the_group) };
+    let (removed, ()) = tokio::time::timeout(Duration::from_secs(30), both)
+        .await
+        .expect("the removal ends");
+    removed.expect("the removal succeeds");
+    assert_eq!(standing_at(&context, base), [format!("{base}@1")]);
+    assert_eq!(registry.get_url_by_id(&id).as_deref(), Some(base));
+}
+
+/// A `DELETE` that listed the run as active writes `Cancelled` over its end, which the job has read.
+#[tokio::test]
+async fn a_delete_that_cancels_a_run_over_its_end_removes_the_group() {
+    use crate::app_context::testing::live_app_context;
+
+    let context = live_app_context();
+    let queue = context.worker_job_queue.get().expect("the queue is set");
+    let base = "http://127.0.0.1:9";
+    let id = context.worker_registry.reserve_id_for_url(base);
+    let engine = &workflow_engines(&context)
+        .expect("the engines")
+        .worker_registration;
+    let data = create_worker_workflow_data(
+        WorkerSpec::new(base),
+        WorkerRegistrationMode::CreateOnly,
+        Arc::clone(&context),
+        WorkerJobAsker::Api,
+    );
+    let run = engine.start_workflow(WorkflowId::new("worker_registration"), data);
+    run.await.expect("the run starts, and no job waits for it");
+    register_two_ranks(&context, base);
+
+    let deleted = context.worker_service.delete_worker(id.as_str()).await;
+    assert!(deleted.is_ok(), "{deleted:?}");
+    let states = engine.state_store().list_all().await.expect("the states");
+    let ends: Vec<_> = states.iter().map(|state| state.status).collect();
+    assert_eq!(ends, [WorkflowStatus::Cancelled]);
+    wait_for_the_jobs_at(&context, base).await;
+    assert_eq!(standing_at(&context, base), Vec::<String>::new());
+    assert!(!QueueTest::kept_for(queue, base));
+}
+
+/// #14785: a startup registers the URL of a `POST` that is still to start.
+#[tokio::test]
+async fn a_delete_of_a_post_leaves_the_ranks_of_a_startup_that_still_registers_them() {
+    use http::StatusCode;
+    use serde_json::json;
+
+    use crate::{
+        app_context::testing::live_app_context, workflow::steps::shared::registration_hold,
+    };
+
+    let context = live_app_context();
+    let queue = context.worker_job_queue.get().expect("the queue is set");
+    let info = || (StatusCode::OK, json!({ "dp_size": 2 }));
+    let (base, _) = engine_whose_server_info_turns(info(), info()).await;
+    let ranks = register_two_ranks(&context, &base);
+    let post = add_worker(&base, WorkerRegistrationMode::CreateOnly);
+    assert!(queue.claim_if_idle(&post));
+    let id = context.worker_registry.reserve_id_for_url(&base);
+
+    let hold = registration_hold::place(&format!("{base}@0"));
+    let startup = add_worker(&base, WorkerRegistrationMode::Upsert);
+    let no_marks = DashSet::new();
+    let delete = async {
+        tokio::time::timeout(Duration::from_secs(30), hold.reached.notified())
+            .await
+            .expect("the startup reaches its registry step");
+        let deleted = context.worker_service.delete_worker(id.as_str()).await;
+        assert!(deleted.is_ok(), "{deleted:?}");
+        let sent = queue.submit_claimed(post).await;
+        sent.expect("the POST has its slot");
+        wait_for_the_jobs_at(&context, &base).await;
+        let left = standing_at(&context, &base);
+        hold.release.notify_one();
+        left
+    };
+    let (started, left) = tokio::join!(execute_job(&startup, &context, &no_marks, None), delete);
+    started.expect("the startup registers");
+    assert_eq!(left, ranks, "the ranks are the startup's");
+    assert_eq!(context.worker_registry.get_url_by_id(&id), None);
+    let status = queue.get_status(id.as_str());
+    assert!(status.is_none(), "the POST is cancelled: {status:?}");
+}
+
+/// The id of an earlier `POST` names the group that a startup or discovery registers there.
+#[tokio::test]
+async fn a_delete_by_a_groups_id_waits_for_the_registration_that_renews_the_group() {
+    use http::StatusCode;
+    use serde_json::json;
+
+    use crate::{
+        app_context::testing::live_app_context, workflow::steps::shared::registration_hold,
+    };
+
+    let context = live_app_context();
+    let queue = context.worker_job_queue.get().expect("the queue is set");
+    let info = || (StatusCode::OK, json!({ "dp_size": 2 }));
+    let (base, _) = engine_whose_server_info_turns(info(), info()).await;
+    let id = context.worker_registry.reserve_id_for_url(&base);
+    let hold = registration_hold::place(&format!("{base}@0"));
+    let startup = add_worker(&base, WorkerRegistrationMode::Upsert);
+    queue.submit(startup).await.expect("the startup is queued");
+    tokio::time::timeout(Duration::from_secs(30), hold.reached.notified())
+        .await
+        .expect("the startup reaches its registry step");
+
+    let deleted = context.worker_service.delete_worker(id.as_str()).await;
+    assert!(deleted.is_ok(), "{deleted:?}");
+    hold.release.notify_one();
+    wait_for_the_jobs_at(&context, &base).await;
+    assert_eq!(standing_at(&context, &base), Vec::<String>::new());
+    let marks = QueueTest::state(queue).cancelled_before_start;
+    assert!(marks.is_empty(), "an upsert reads no mark");
 }
 
 #[tokio::test]

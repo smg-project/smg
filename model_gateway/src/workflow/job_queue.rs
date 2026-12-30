@@ -17,6 +17,7 @@ use smg_worker::{
         WorkerJob, WorkerJobAsker,
     },
     registry::WorkerId,
+    workflow::find_workers_by_url,
 };
 use tracing::{debug, info, warn};
 use wfaas::{
@@ -272,12 +273,10 @@ pub(crate) async fn cancel_registration(
             AppContext::NAME
         ));
     };
-    let Some((cancelled, upsert_running)) =
-        cancel_registration_states(&context, worker_url, worker_id).await?
-    else {
+    let Some(cancelled) = cancel_registration_states(&context, worker_url, worker_id).await? else {
         return Ok(None);
     };
-    if cancelled > 0 || upsert_running || !add_worker_in_flight(queue, worker_url) {
+    if cancelled > 0 || !add_worker_in_flight(queue, worker_url) {
         return Ok(Some(cancelled));
     }
     // The job may have saved its state since the listing above: a second listing catches that, and
@@ -295,15 +294,16 @@ async fn cancel_registration_marked(
 ) -> Result<Option<usize>, String> {
     let found = cancel_registration_states(context, worker_url, worker_id).await;
     // The mark stays for the job when this listing ended nothing and the job is still to start.
-    if matches!(found, Ok(Some((0, false)))) && add_worker_in_flight(queue, worker_url) {
+    if matches!(found, Ok(Some(0))) && add_worker_in_flight(queue, worker_url) {
         return Ok(Some(1));
     }
     // A mark that is gone was taken by the job or by its end. With the id released as well, that
-    // job ended without a worker: this `DELETE` ended the registration.
-    let taken = !queue.take_back_cancel_mark(worker_id);
+    // job ended without a worker: this `DELETE` ended the registration. One answered `404`, or
+    // that fails, leaves the failure kept under the id to its poster.
+    let taken = !queue.take_back_cancel_mark(worker_id, matches!(found, Ok(Some(_))));
     Ok(match found? {
         None if taken => Some(1),
-        found => found.map(|(cancelled, _)| cancelled),
+        found => found,
     })
 }
 
@@ -327,7 +327,7 @@ async fn cancel_registration_states(
     context: &AppContext,
     worker_url: &str,
     worker_id: &WorkerId,
-) -> Result<Option<(usize, bool)>, String> {
+) -> Result<Option<usize>, String> {
     let engine = &workflow_engines(context)?.worker_registration;
     let states = engine
         .state_store()
@@ -341,7 +341,6 @@ async fn cancel_registration_states(
         return Ok(None);
     }
     let mut cancelled = 0;
-    let mut upsert_running = false;
     for state in states {
         if state.context.data.config.url != worker_url {
             continue;
@@ -350,15 +349,6 @@ async fn cancel_registration_states(
             state.context.data.registration_mode,
             WorkerRegistrationMode::CreateOnly
         ) {
-            // A `PUT`'s registration (`ReplaceById`) owns no id without a
-            // worker behind it, so it blocks no mark.
-            upsert_running |= matches!(
-                state.context.data.registration_mode,
-                WorkerRegistrationMode::Upsert
-            ) && matches!(
-                state.status,
-                WorkflowStatus::Pending | WorkflowStatus::Running
-            );
             continue;
         }
         match state.status {
@@ -379,7 +369,7 @@ async fn cancel_registration_states(
             WorkflowStatus::Paused | WorkflowStatus::Completed | WorkflowStatus::Failed => {}
         }
     }
-    Ok(Some((cancelled, upsert_running)))
+    Ok(Some(cancelled))
 }
 
 /// A `POST`'s job reads the id from the URL's mapping itself, since the reservation has no worker
@@ -795,10 +785,23 @@ impl JobHost for AppContext {
                     instance_id
                 );
 
-                engines
+                let removed = engines
                     .worker_removal
                     .wait_for_completion(instance_id, &Job::workflow_label(url), removal_wait())
-                    .await
+                    .await;
+                // The registrations that it waited for have ended. A mark of an id that is still
+                // bound goes alone: a failure is kept only as its id goes back. With no worker left
+                // at the URL, the id names nothing.
+                let registry = &context.worker_registry;
+                let pin = |id: &WorkerId| expected_revisions.as_ref()?.get(id.as_str()).copied();
+                let named = registry.get_id_by_url_or_reservation(url);
+                if let Some(id) = named.filter(|id| pin(id) == Some(None)) {
+                    run.cancelled_before_start.remove(&id);
+                    if find_workers_by_url(registry, url).is_empty() {
+                        registry.release_reservation_if_id(url, &id);
+                    }
+                }
+                removed
             }
             Job::AddWasmModule { config } => {
                 let engines = workflow_engines(context)?;
