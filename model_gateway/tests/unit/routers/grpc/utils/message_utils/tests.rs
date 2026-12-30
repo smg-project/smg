@@ -2623,6 +2623,11 @@ fn inline_settings_apply_before_prompt_rendering() {
         ],
         "tool_choice":{"type":"tool","name":"lookup"}
     })).unwrap();
+    let tokenizer = llm_tokenizer::MockTokenizer::new().with_json_chat_template();
+    assert!(matches!(
+        process_messages_with_encoding(&request, &tokenizer, None),
+        Err(error) if error.contains("Inline controls")
+    ));
     let mut count: CountMessageTokensRequest =
         serde_json::from_value(serde_json::to_value(&request).unwrap()).unwrap();
     apply_inline_settings(

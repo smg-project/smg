@@ -182,8 +182,16 @@ fn running_tool_results_can_continue_until_completion() {
     assert_eq!(round_trip(&body)["messages"], body["messages"]);
     let mut reused = body.clone();
     reused["messages"][3] = reused["messages"][1].clone();
+    reused["messages"][4]["content"]
+        .as_array_mut()
+        .expect("blocks")
+        .insert(0, body["messages"][2]["content"][0].clone());
     let request: CreateMessageRequest = serde_json::from_value(reused).expect("request");
-    assert!(request.validate().is_err());
+    assert!(request
+        .validate()
+        .expect_err("reused running id")
+        .to_string()
+        .contains("still running"));
     for status in ["running", "completed"] {
         let mut repeated = body.clone();
         repeated["messages"][2]["content"]
@@ -227,10 +235,13 @@ fn inline_tool_choice_uses_the_declared_definition() {
     for tool in [
         Value::Null,
         json!({"server_name":null}),
+        json!({"type":"tool_definition","definition":{"type":"bogus","mcp_server_name":"srv"}}),
         json!({"type":"tool_definition","definition":{"name":"lookup"}}),
     ] {
         let mut bad = body.clone();
         bad["messages"][1]["content"][0]["tool"] = tool;
+        let count: CountMessageTokensRequest = serde_json::from_value(bad.clone()).expect("count");
+        assert!(count.validate().is_err());
         let request: CreateMessageRequest = serde_json::from_value(bad).expect("request");
         assert!(request.validate().is_err());
     }
@@ -240,6 +251,12 @@ fn inline_tool_choice_uses_the_declared_definition() {
         .as_array_mut()
         .expect("array")
         .push(json!({"role":"user","content":"again"}));
+    let parsed: CreateMessageRequest = serde_json::from_value(expired.clone()).expect("request");
+    assert!(
+        openai_protocol::messages::resolve_inline_tools(&parsed.messages, &[])
+            .expect("expired")
+            .is_none()
+    );
     let mut history = expired.clone();
     history["tools"] = json!([{"name":"other","input_schema":{"type":"object"}}]);
     history["tool_choice"]["name"] = json!("other");

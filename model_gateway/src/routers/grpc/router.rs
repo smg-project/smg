@@ -641,7 +641,7 @@ impl GrpcRouter {
         Ok(())
     }
 
-    /// Puts the level the resolved model takes in the place of a Messages `output_config.effort`.
+    /// Resolve inline tools and effort before applying the model's effort policy.
     /// On refusal, `check_scope` runs first so a missing worker or model wins.
     fn settle_messages_settings(
         messages: &[messages::InputMessage],

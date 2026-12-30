@@ -1826,7 +1826,9 @@ pub fn resolve_inline_tools(
         let InputContent::Blocks(blocks) = &message.content else {
             continue;
         };
-        let expired = message.expired(index, last_user);
+        if message.expired(index, last_user) {
+            continue;
+        }
         for (position, block) in blocks.iter().enumerate() {
             let (change, enabled) = match block {
                 InputContentBlock::ToolAddition(change) => (change, true),
@@ -1862,25 +1864,31 @@ pub fn resolve_inline_tools(
                         format_args!("messages.{index}.content.{position}.tool.definition"),
                         &definition,
                     )?;
+                    if matches!(&definition, Tool::McpToolset(set) if set.toolset_type != "mcp_toolset")
+                    {
+                        return Err(malformed());
+                    }
                     let id = key(&definition, entries.len());
                     if matches!(&id, Key::Named(name) | Key::Server(name) if name.is_empty()) {
                         return Err(malformed());
                     }
-                    if expired {
-                        entries.entry(id).or_insert((definition, false));
-                    } else {
-                        entries.insert(id, (definition, true));
-                    }
+                    entries.insert(id, (definition, true));
                 }
-                _ if expired => continue,
                 "tool_reference" => {
                     let id = Key::Named(field("name")?.to_owned());
-                    entries.get_mut(&id).ok_or_else(malformed)?.1 = enabled;
+                    match entries.get_mut(&id) {
+                        Some((_, active)) => *active = enabled,
+                        None if enabled => return Err(malformed()),
+                        None => continue, // A removal may refer to an expired definition.
+                    }
                 }
                 kind @ ("mcp_tool_reference" | "mcp_toolset_reference") => {
                     let id = Key::Server(field("server_name")?.to_owned());
                     let Some((Tool::McpToolset(set), active)) = entries.get_mut(&id) else {
-                        return Err(malformed());
+                        if enabled {
+                            return Err(malformed());
+                        }
+                        continue;
                     };
                     if kind == "mcp_toolset_reference" {
                         *active = enabled;

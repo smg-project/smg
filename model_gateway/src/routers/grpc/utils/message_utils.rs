@@ -89,6 +89,13 @@ pub fn process_messages(
     media_order: MediaPartOrder,
     provider: ProviderProfile,
 ) -> Result<(ProcessedMessages, PromptEncoding), PromptError> {
+    // This low-level entry takes a caller-prepared tool list. Only the router can
+    // settle inline controls before selecting tools and constraining generation.
+    if request.messages.iter().any(|message| {
+        message.output_config.is_some() || matches!(&message.content, InputContent::Blocks(blocks) if blocks.iter().any(is_tool_change))
+    }) {
+        return Err(PromptError::Refused("Inline controls require the Messages routing pipeline".into()));
+    }
     process_messages_with_kept_calls(
         request,
         tokenizer,
@@ -395,8 +402,8 @@ pub(crate) fn apply_inline_settings(
     let active = messages::resolve_inline_tools(history, tools.as_deref().unwrap_or_default())
         .map_err(|err| openai_protocol::validated::validation_error_response(&err))?;
     let changed = active.is_some();
-    if changed {
-        *tools = active;
+    if let Some(resolved) = active {
+        *tools = (!resolved.is_empty()).then_some(resolved);
     }
     for tool in tools.iter().flatten() {
         let reason = match tool {
@@ -443,6 +450,13 @@ pub(crate) fn apply_inline_settings(
     Ok(())
 }
 
+fn is_tool_change(block: &InputContentBlock) -> bool {
+    matches!(
+        block,
+        InputContentBlock::ToolAddition(_) | InputContentBlock::ToolRemoval(_)
+    )
+}
+
 fn process_message_content_format_keyed(
     messages: &[InputMessage],
     content_format: ChatTemplateContentFormat,
@@ -467,13 +481,7 @@ fn process_message_content_format_keyed(
                 }
                 if let InputContent::Blocks(blocks) = &message.content {
                     if (message.output_config.is_some() || !blocks.is_empty())
-                        && blocks.iter().all(|block| {
-                            matches!(
-                                block,
-                                InputContentBlock::ToolAddition(_)
-                                    | InputContentBlock::ToolRemoval(_)
-                            )
-                        })
+                        && blocks.iter().all(is_tool_change)
                     {
                         return Ok(result);
                     }
