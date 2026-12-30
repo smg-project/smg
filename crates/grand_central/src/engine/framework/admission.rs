@@ -1756,8 +1756,8 @@ thread_local! {
     static LOAD_PAYS: RefCell<Vec<Box<dyn Any + Send>>> = const { RefCell::new(Vec::new()) };
 }
 
-/// Defers `Worker::load` panic payloads caught under `kept`, `Tickets::file`, or `shard.listed`;
-/// declare before acquiring the lock. Nesting defers drops until the outermost guard ends.
+/// Defers `Worker::load` panic payloads past the outermost admission, ticket, handoff, reload, or
+/// label lock; declare before acquiring the lock. Nesting drops only when the outermost guard ends.
 pub(crate) struct LoadDefer<'a> {
     active: bool,
     sink: &'a mut DeferredPayloads,
