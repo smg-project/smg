@@ -33,7 +33,7 @@ use tokio::{
 use crate::{
     admin_ops::{AdminOps, Call, HttpConcurrency, ProfileOptions},
     bootstrap::{accept_and_close, bind},
-    config::{Config, KvConnector, Role},
+    config::{parse_port, Config, KvConnector, Role},
     drain::InFlight,
     engine::{self, Engine, NewRequest},
     grpc::KV_TRANSPORT,
@@ -487,10 +487,12 @@ fn vllm_prefill_prompt_len(endpoint: Endpoint, parsed: &Value, fallback: usize) 
             if is_u32_id_list(items) {
                 return items.len();
             }
-            if let [Value::Array(single)] = items.as_slice() {
-                if is_u32_id_list(single) {
-                    return single.len();
-                }
+            if !items.is_empty()
+                && items
+                    .iter()
+                    .all(|v| v.as_array().is_some_and(|inner| is_u32_id_list(inner)))
+            {
+                return items.iter().filter_map(Value::as_array).map(Vec::len).sum();
             }
         }
     }
@@ -502,7 +504,7 @@ fn parse_port_value(value: &Value) -> Option<u16> {
         .as_u64()
         .and_then(|n| u16::try_from(n).ok())
         .filter(|&p| p != 0)
-        .or_else(|| value.as_str().and_then(crate::config::parse_port))
+        .or_else(|| value.as_str().and_then(parse_port))
 }
 
 fn resolve_moriio_port(
@@ -514,11 +516,7 @@ fn resolve_moriio_port(
     info_overrides
         .get(key)
         .and_then(parse_port_value)
-        .or_else(|| {
-            server_args
-                .get(key)
-                .and_then(|s| crate::config::parse_port(s))
-        })
+        .or_else(|| server_args.get(key).and_then(|s| parse_port(s)))
         .unwrap_or(default)
 }
 
@@ -5816,11 +5814,13 @@ mod tests {
         for (prompt, want_prompt) in [
             (json!([11, 12, 13]), 3u64),
             (json!([[11, 12, 13]]), 3u64),
+            (json!([[11, 12], [13, 14]]), 4u64),
             (json!([]), 0u64),
             (json!([[]]), 0u64),
             (json!([["a", "b"]]), 0u64),
             (json!([[4_294_967_296u64]]), 0u64),
-            (json!([[11, 12], [13, 14]]), 0u64),
+            (json!([[11, 12], ["a"]]), 0u64),
+            (json!([[11, 12], []]), 0u64),
         ] {
             let id_prompt = json!({
                 "model": "mock-model",

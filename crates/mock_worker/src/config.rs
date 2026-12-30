@@ -143,10 +143,6 @@ impl KvConnector {
     }
 }
 
-pub(crate) fn parse_port(raw: &str) -> Option<u16> {
-    raw.trim().parse::<u16>().ok().filter(|&port| port != 0)
-}
-
 impl std::str::FromStr for KvConnector {
     type Err = String;
 
@@ -1132,6 +1128,10 @@ fn parse_ids(raw: String, flag: &str) -> Result<Vec<u32>, String> {
                 .map_err(|_| format!("invalid value for {flag}: {raw}"))
         })
         .collect()
+}
+
+pub(crate) fn parse_port(raw: &str) -> Option<u16> {
+    raw.trim().parse::<u16>().ok().filter(|&port| port != 0)
 }
 
 fn parse_per_worker<T: std::str::FromStr>(

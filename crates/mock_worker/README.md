@@ -1063,7 +1063,9 @@ rendezvous, so there is none to read. The encode role stays the gRPC wire's.
   `remote_dp_rank` and `remote_dp_size` (vLLM reports its own rank), uses
   stand-in `remote_block_ids: [[1]]`, answers a prefill request carrying
   `kv_transfer_params` without `do_remote_decode: true` with the plain
-  prompt-side completion (where vLLM would generate), keeps `bootstrap_room`
+  prompt-side completion (where vLLM would generate), sums multi-list token-ID
+  completion batches into `usage.prompt_tokens` and NIXL `remote_num_tokens`
+  while still serving one choice, keeps `bootstrap_room`
   prefill answers as zero-token `"stop"` (including when `kv_transfer_params`
   is also present), and does not yet emit `kv_transfer_params` on gRPC or ZMQ
   prefill workers (so advertising a non-Mooncake connector on a vLLM gRPC
