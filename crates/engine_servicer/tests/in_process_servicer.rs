@@ -891,6 +891,7 @@ async fn in_process_servicer_serves_a_supplied_relay_of_two_ranks_over_duplex() 
     let handshake = ipc("handshake");
     let engines = (0..2).map(|rank| {
         let ready = EngineCoreReadyResponse {
+            vllm_version: "0.33.0".to_string(),
             data_parallel_rank: rank,
             data_parallel_size: 2,
             ..default_ready_response()

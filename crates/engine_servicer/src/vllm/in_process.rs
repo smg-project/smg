@@ -295,6 +295,33 @@ fn is_same_bound(path: &str, bound: &BoundRecord) -> bool {
     }
 }
 
+async fn await_ipc_release(
+    pending_removals: &Mutex<Vec<oneshot::Receiver<()>>>,
+    bound_ipc: &Mutex<Vec<(String, BoundRecord)>>,
+    deadline: Instant,
+) -> bool {
+    let rem = || deadline.saturating_duration_since(Instant::now());
+    let mut timed_out = false;
+    let removals = std::mem::take(
+        &mut *pending_removals
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner),
+    );
+    for removal in removals {
+        if timeout(rem(), removal).await.is_err() {
+            tracing::warn!("in-process servicer stale IPC unlink outlived shutdown");
+            timed_out = true;
+        }
+    }
+    let bound_ipc = std::mem::take(&mut *bound_ipc.lock().unwrap_or_else(PoisonError::into_inner));
+    for (path, bound) in bound_ipc {
+        if !servicer::await_release_while(&path, rem(), || is_same_bound(&path, &bound)).await {
+            timed_out = true;
+        }
+    }
+    timed_out
+}
+
 /// Cloneable, read-only and weak view of a `VllmInProcessServicer`.
 #[derive(Clone)]
 pub struct VllmInProcessHandle {
@@ -326,14 +353,16 @@ pub struct VllmInProcessServicer {
     inputs: ConnectInputs,
     #[cfg(test)]
     connect_hook: Option<Box<dyn FnOnce() + Send>>,
+    #[cfg(test)]
+    removal_hook: Option<Box<dyn FnOnce() + Send>>,
 }
 
 impl VllmInProcessServicer {
     /// Build a servicer from `config`, ignoring `metrics_bind_address` and refusing
-    /// `media_processor` and `otlp_traces_endpoint`. `kv_relay` replaces the relay `config`
-    /// describes, and the handshake keeps it where it covers every connected rank. It is refused
-    /// over `tcp://` (where the handshake builds the relay), with a rank outside `0..=65535`, or
-    /// with two sources for one rank.
+    /// `media_processor` and `otlp_traces_endpoint`. `kv_relay` replaces `config`'s relay and
+    /// stays at handshake when it matches the connected ranks. It is refused over `tcp://`,
+    /// with a rank outside `0..=65535`, with duplicate ranks, or with more sources than
+    /// `engine_count`.
     pub fn new(
         mut config: VllmServicerConfig,
         kv_relay: Option<Arc<KvEventRelay>>,
@@ -357,6 +386,9 @@ impl VllmInProcessServicer {
                 if !ranks.insert(rank) {
                     return refuse("a supplied KV event relay has two sources for one rank");
                 }
+            }
+            if ranks.len() > config.servicer.engine_count {
+                return refuse("a supplied KV event relay has more sources than engine_count");
             }
         }
         config.servicer.metrics_bind_address = None;
@@ -383,12 +415,20 @@ impl VllmInProcessServicer {
             },
             #[cfg(test)]
             connect_hook: None,
+            #[cfg(test)]
+            removal_hook: None,
         })
     }
 
     #[cfg(test)]
     fn with_connect_hook_for_test(mut self, hook: impl FnOnce() + Send + 'static) -> Self {
         self.connect_hook = Some(Box::new(hook));
+        self
+    }
+
+    #[cfg(test)]
+    fn with_removal_hook_for_test(mut self, hook: impl FnOnce() + Send + 'static) -> Self {
+        self.removal_hook = Some(Box::new(hook));
         self
     }
 
@@ -441,11 +481,16 @@ impl VllmInProcessServicer {
         self.state.shared.set_kv_load_source(source);
         let bound_ipc: Arc<Mutex<Vec<(String, BoundRecord)>>> = Arc::new(Mutex::new(Vec::new()));
         let bound_ipc_cb = Arc::clone(&bound_ipc);
+        let pending_removals: Arc<Mutex<Vec<oneshot::Receiver<()>>>> =
+            Arc::new(Mutex::new(Vec::new()));
+        let pending_removals_cb = Arc::clone(&pending_removals);
         let connect_state = Arc::clone(&self.state);
         let connect_last_error = Arc::clone(&self.inputs.last_error);
         let inputs = self.inputs;
         #[cfg(test)]
         let connect_hook = self.connect_hook;
+        #[cfg(test)]
+        let removal_hook = Arc::new(Mutex::new(self.removal_hook));
         #[expect(
             clippy::disallowed_methods,
             reason = "aborted and awaited on shutdown or aborted by TeardownGuard on drop"
@@ -464,7 +509,23 @@ impl VllmInProcessServicer {
                         }
                     }
                 }),
-                connect_engine(Arc::clone(&connect_state), inputs),
+                engine_zmq_adapter::with_removal_observer(
+                    Arc::new(move |done| {
+                        pending_removals_cb
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .push(done);
+                        #[cfg(test)]
+                        if let Some(hook) = removal_hook
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .take()
+                        {
+                            hook();
+                        }
+                    }),
+                    connect_engine(Arc::clone(&connect_state), inputs),
+                ),
             )
             .await;
             #[cfg(test)]
@@ -490,8 +551,9 @@ impl VllmInProcessServicer {
         let (eof_tx, eof_rx) = oneshot::channel::<()>();
         let shutdown: crate::Shutdown = async move {
             tokio::select! {
-                grace = shutdown => grace,
+                biased;
                 Ok(()) = eof_rx => Duration::ZERO,
+                grace = shutdown => grace,
             }
         }
         .map(move |grace| {
@@ -588,13 +650,7 @@ impl VllmInProcessServicer {
         }
         drop(guard.pending_flush.take());
         drop(guard);
-        let bound_ipc =
-            std::mem::take(&mut *bound_ipc.lock().unwrap_or_else(PoisonError::into_inner));
-        for (path, bound) in bound_ipc {
-            if !servicer::await_release_while(&path, rem(), || is_same_bound(&path, &bound)).await {
-                timed_out = true;
-            }
-        }
+        timed_out |= await_ipc_release(&pending_removals, &bound_ipc, deadline).await;
         if let Some(payload) = task_panic {
             std::panic::resume_unwind(payload);
         }

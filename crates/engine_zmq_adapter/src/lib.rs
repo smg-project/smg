@@ -54,6 +54,8 @@ pub use sglang_mm_hash::SglangCpuMmHasher;
 #[cfg(unix)]
 pub use sockets::knock_ipc_socket;
 pub use sockets::{is_leftover_handshake_socket, zmq_handshake_address, Handshake};
+#[cfg(feature = "test-util")]
+pub use sockets::{with_removal_observer, RemovalObserver};
 pub use stream::{FrontendFinish, ZmqGenerateStream};
 pub use structured_outputs::{
     refuse_unenforceable_constraint, ConstraintKinds, ConstraintRef,

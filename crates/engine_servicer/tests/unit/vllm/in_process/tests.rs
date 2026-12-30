@@ -117,7 +117,7 @@ impl Sockets {
     }
 
     async fn engine(&self, served: &Served) -> MockEngine {
-        self.engine_with(served, default_ready_response()).await
+        self.engine_with(served, ready_response()).await
     }
 
     async fn engine_with(&self, served: &Served, ready: EngineCoreReadyResponse) -> MockEngine {
@@ -129,6 +129,18 @@ impl Sockets {
         until("the engine is ready", || served.handle.engine_ready()).await;
         engine
     }
+}
+
+fn ready_response() -> EngineCoreReadyResponse {
+    EngineCoreReadyResponse {
+        vllm_version: "0.33.0".to_string(),
+        ..default_ready_response()
+    }
+}
+
+fn assert_cancelled(outcome: Result<Result<(), ServicerError>, tokio::task::JoinError>) {
+    let err = outcome.expect_err("cancelled server task");
+    assert!(err.is_cancelled(), "expected cancellation, got {err:?}");
 }
 
 fn config_in(dir: &Path) -> VllmServicerConfig {
@@ -590,7 +602,9 @@ fn new_refuses_a_relay_with_two_publishers_for_one_rank() {
         let refused = refusal(sockets.config(), relay(ranks));
         assert!(refused.contains("two sources for one rank"), "{refused}");
     }
-    let servicer = VllmInProcessServicer::new(sockets.config(), relay(&[0, 1]));
+    let mut two = sockets.config();
+    two.servicer.engine_count = 2;
+    let servicer = VllmInProcessServicer::new(two, relay(&[0, 1]));
     servicer.expect("one publisher for each rank");
 }
 
@@ -610,11 +624,33 @@ fn new_refuses_a_relay_with_a_rank_outside_u16() {
         let refused = refusal(sockets.config(), Some(idle_relay(ranks)));
         assert!(refused.contains("0..=65535"), "{refused}");
     }
-    let servicer = VllmInProcessServicer::new(
-        sockets.config(),
-        Some(idle_relay(&[0, i32::from(u16::MAX)])),
-    );
+    let mut two = sockets.config();
+    two.servicer.engine_count = 2;
+    let servicer = VllmInProcessServicer::new(two, Some(idle_relay(&[0, i32::from(u16::MAX)])));
     servicer.expect("ranks at the u16 bounds");
+}
+
+#[test]
+fn new_refuses_a_relay_with_more_sources_than_engine_count() {
+    let sockets = Sockets::new();
+    let refused = refusal(sockets.config(), Some(idle_relay(&[0, 7])));
+    assert!(
+        refused.contains("more sources than engine_count"),
+        "{refused}"
+    );
+
+    let mut two = sockets.config();
+    two.servicer.engine_count = 2;
+    let refused = refusal(two.clone(), Some(idle_relay(&[0, 1, 2])));
+    assert!(
+        refused.contains("more sources than engine_count"),
+        "{refused}"
+    );
+
+    VllmInProcessServicer::new(two.clone(), Some(idle_relay(&[0, 1])))
+        .expect("sources matching engine_count");
+    VllmInProcessServicer::new(two, Some(idle_relay(&[0])))
+        .expect("fewer sources than engine_count");
 }
 
 #[tokio::test]
@@ -698,7 +734,7 @@ async fn the_handshake_builds_a_relay_where_the_first_omits_the_connected_rank()
                 max_queue_size: 10,
                 topic: "kv".to_string(),
             }),
-            ..default_ready_response()
+            ..ready_response()
         };
         let _engine = sockets.engine_with(&served, ready).await;
         let built = served.held_state().shared.kv_relay().expect("a relay");
@@ -921,7 +957,7 @@ async fn a_stream_that_outlives_the_connections_still_has_its_abort_flushed() {
         }
         if abort {
             server.abort();
-            assert!(server.await.is_err());
+            assert_cancelled(server.await);
             until("the stream alone holds the state", alone).await;
             tokio::task::yield_now().await;
             drop(stream);
@@ -949,7 +985,7 @@ async fn a_state_that_outlives_an_aborted_server_is_logged_at_the_bound_and_not_
     let (logs, _subscriber) = thread_logs(tracing::Level::WARN);
     tokio::time::pause();
     served.server.abort();
-    assert!(served.server.await.is_err());
+    assert_cancelled(served.server.await);
     let outlived = || !logs.lines_containing("outlived cancelled").is_empty();
     tokio::time::sleep(RELEASE_BOUND / 2).await;
     assert!(!outlived());
@@ -967,7 +1003,7 @@ async fn aborting_the_server_flushes_the_abort_of_an_open_stream() {
     assert!(relay.load_for_test(None).is_some());
 
     served.server.abort();
-    assert!(served.server.await.is_err());
+    assert_cancelled(served.server.await);
     assert_eq!(aborted(&mut engine_in).await, [id]);
     let state = served.state;
     until("the state is released", || state.strong_count() == 0).await;
@@ -988,6 +1024,7 @@ fn dropping_the_runtime_of_a_connected_server_does_not_panic() {
         (served, engine)
     });
     drop(runtime);
+    assert_cancelled(served.server.now_or_never().expect("server task finished"));
     assert_eq!(served.state.strong_count(), 0);
 }
 
@@ -1051,7 +1088,7 @@ async fn a_server_ended_during_the_handshake_releases_its_tasks_sockets_and_rela
         until_closed(&mut connection).await;
         drop((registration, state));
         if abort {
-            assert!(server.await.is_err());
+            assert_cancelled(server.await);
             until("the state is released", || weak.strong_count() == 0).await;
             sockets.await_released().await;
         } else {
@@ -1163,6 +1200,80 @@ async fn an_ended_incoming_stream_stops_the_servicer() {
     let stopped = served.server.bounded().await.expect("the server's task");
     stopped.expect("a clean stop without a shutdown signal");
     assert_eq!(logs.lines_containing("incoming stream ended").len(), 2);
+}
+
+struct DropSignalsShutdown<S> {
+    inner: S,
+    stop: Option<(oneshot::Sender<Duration>, Duration)>,
+}
+
+impl<S: Stream + Unpin> Stream for DropSignalsShutdown<S> {
+    type Item = S::Item;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        Pin::new(&mut self.inner).poll_next(cx)
+    }
+}
+
+impl<S> Drop for DropSignalsShutdown<S> {
+    fn drop(&mut self) {
+        if let Some((tx, grace)) = self.stop.take() {
+            let _ = tx.send(grace);
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_incoming_eof_whose_drop_resolves_shutdown_stops_without_grace() {
+    let grace = Duration::from_secs(3);
+    for _ in 0..16 {
+        let sockets = Sockets::new();
+        let (incoming, accepted) = mpsc::unbounded_channel::<io::Result<TcpStream>>();
+        let (stop_tx, stop_rx) = oneshot::channel();
+        let stream = DropSignalsShutdown {
+            inner: UnboundedReceiverStream::new(accepted),
+            stop: Some((stop_tx, grace)),
+        };
+        let servicer = sockets.servicer();
+        let state = Arc::downgrade(&servicer.state);
+        #[expect(clippy::disallowed_methods, reason = "awaited by the test")]
+        let server = tokio::spawn(servicer.serve_with_incoming_shutdown(stream, async {
+            stop_rx.await.unwrap_or(Duration::ZERO)
+        }));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let address = listener.local_addr().expect("address");
+        let accept = async {
+            let (conn, _) = listener.accept().await.expect("accept");
+            incoming.send(Ok(conn)).expect("a serving servicer");
+        };
+        let ((), chan) = tokio::join!(accept, channel(address));
+        let mut client = HealthClient::new(chan);
+        let mut watch = client
+            .watch(HealthCheckRequest::default())
+            .bounded()
+            .await
+            .expect("watch")
+            .into_inner();
+        assert_eq!(watched(&mut watch).await, ServingStatus::NotServing);
+
+        let (logs, _subscriber) = thread_logs(tracing::Level::INFO);
+        tokio::time::pause();
+        let started = Instant::now();
+        drop(incoming);
+        let stopped = server.bounded().await.expect("the server's task");
+        stopped.expect("immediate EOF stop");
+        let waited = started.elapsed();
+        tokio::time::resume();
+        assert!(
+            waited < Duration::from_secs(1),
+            "EOF waited grace: {waited:?}"
+        );
+        assert_eq!(logs.lines_containing("incoming stream ended").len(), 1);
+        assert_eq!(state.strong_count(), 0);
+        until_ended(&mut watch).await;
+        sockets.assert_released();
+    }
 }
 
 /// The hook ends either once the connection is closed, which a stop that closed it only after the
@@ -1472,5 +1583,68 @@ async fn an_own_socket_that_stays_linked_times_the_stop_out() {
                 served.stop_times_out().await;
             }
         }
+    }
+}
+
+#[test]
+fn a_stop_awaits_an_in_flight_stale_ipc_unlink_or_times_out() {
+    for ends_in_time in [true, false] {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .expect("runtime");
+        rt.block_on(async {
+            let sockets = Sockets::new();
+            let [stale_in, _] = sockets.data();
+            drop(UnixListener::bind(&stale_in).expect("bind stale socket"));
+            let (entered_tx, entered_rx) = oneshot::channel::<()>();
+            let (release_tx, release_rx) = std_mpsc::channel::<()>();
+            let servicer = sockets.servicer().with_removal_hook_for_test(move || {
+                tokio::task::spawn_blocking(move || {
+                    let _ = entered_tx.send(());
+                    let _ = release_rx.recv();
+                });
+            });
+            let served = serve(servicer);
+            entered_rx.bounded().await.expect("removal hook entered");
+            assert!(stale_in.exists());
+
+            if ends_in_time {
+                let _ = served.stop.send(Duration::ZERO);
+                until("the state is released", || served.state.strong_count() == 0).await;
+                tokio::task::yield_now().await;
+                assert!(!served.server.is_finished());
+                assert!(stale_in.exists());
+                drop(release_tx);
+                let stopped = served.server.bounded().await.expect("the server's task");
+                stopped.expect("a clean stop after stale unlink finishes");
+                assert!(!stale_in.exists());
+                let replacement = Replacement::bind(stale_in).await;
+                replacement.assert_untouched();
+            } else {
+                let (logs, _subscriber) = thread_logs(tracing::Level::WARN);
+                tokio::time::pause();
+                let started = Instant::now();
+                let _ = served.stop.send(Duration::ZERO);
+                until("the state is released", || served.state.strong_count() == 0).await;
+                tokio::task::yield_now().await;
+                assert!(!served.server.is_finished());
+                tokio::time::advance(RELEASE_BOUND / 2).await;
+                assert!(!served.server.is_finished());
+                tokio::time::advance(RELEASE_BOUND).await;
+                let stopped = served.server.bounded().await.expect("the server's task");
+                assert!(
+                    matches!(stopped, Err(ServicerError::StopTimeout)),
+                    "{stopped:?}"
+                );
+                assert!(started.elapsed() >= RELEASE_BOUND);
+                tokio::time::resume();
+                assert_eq!(logs.lines_containing("stale IPC unlink outlived").len(), 1);
+                assert!(stale_in.exists());
+                drop(release_tx);
+                await_gone(&stale_in).await;
+            }
+        });
     }
 }
