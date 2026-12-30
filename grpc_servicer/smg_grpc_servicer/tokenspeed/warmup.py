@@ -64,6 +64,7 @@ from smg_grpc_servicer.warmup import (
     WarmupInputs,
     WarmupRequest,
     refused,
+    sampling_cuts,
     unserved,
 )
 
@@ -199,8 +200,8 @@ def chunk_remainders(world_size: int | None, setting: str) -> bool:
 
 class GrpcWire:
     """The warm-up's requests over the servicer's own port, as a client sends
-    them: tokenized input, greedy sampling with the stop ignored, so a request
-    produces exactly the output it asked for."""
+    them: tokenized input and the request's sampling, the stop ignored, so a
+    request produces exactly the output it asked for."""
 
     def __init__(self, target: str, channel: Any = None) -> None:
         import grpc
@@ -226,9 +227,10 @@ class GrpcWire:
                 input_ids=list(request.token_ids), original_text="warm-up"
             ),
             sampling_params=tokenspeed_scheduler_pb2.SamplingParams(
-                temperature=0.0,
+                temperature=request.sampling.temperature,
                 max_new_tokens=request.max_tokens,
                 ignore_eos=True,
+                **sampling_cuts(request.sampling),
             ),
             stream=False,
         )

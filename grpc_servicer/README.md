@@ -700,7 +700,9 @@ count), so the shapes a traffic ramp reaches first were paid for by the ramp's
 requests, on every engine of a fleet at once. Both servicers now run a planned
 warm-up over the engine before they report SERVING: a decode staircase (as
 many concurrent requests as the running window holds, each asking for one more
-token than the last, so every running-batch size runs once), a prefill ladder
+token than the last, so every running-batch size runs once), two sampled
+requests (at a temperature, then with top-p and top-k too, so an engine that
+compiles its sampler on first use does it here), a prefill ladder
 (one request per 128-token length class up to `--max-num-batched-tokens`, the
 graph-capture sizes, lengths one above the tuners' bucket grid), a second
 pass over the bucket grid whose timings show what the first pass paid, and,

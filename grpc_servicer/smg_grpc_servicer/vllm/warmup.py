@@ -50,6 +50,7 @@ from smg_grpc_servicer.warmup import (
     plan_for,
     refused,
     run_warmup_async,
+    sampling_cuts,
     unserved,
 )
 
@@ -83,8 +84,8 @@ def warmup_inputs_from_config(vllm_config: Any) -> WarmupInputs | None:
 
 class GrpcWire:
     """The warm-up's requests over the servicer's own port, as a client sends
-    them: tokenized input, greedy sampling with the stop ignored, so a request
-    produces exactly the output it asked for."""
+    them: tokenized input and the request's sampling, the stop ignored, so a
+    request produces exactly the output it asked for."""
 
     def __init__(self, target: str, channel: Any = None) -> None:
         import grpc
@@ -110,10 +111,11 @@ class GrpcWire:
                 input_ids=list(request.token_ids), original_text="warm-up"
             ),
             sampling_params=vllm_engine_pb2.SamplingParams(
-                temperature=0.0,
+                temperature=request.sampling.temperature,
                 max_tokens=request.max_tokens,
                 ignore_eos=True,
                 skip_special_tokens=True,
+                **sampling_cuts(request.sampling),
             ),
             stream=False,
         )
@@ -163,7 +165,7 @@ def warmup_wire(target: str, channel: Any = None) -> GrpcWire:
 
 class EngineWire:
     """The warm-up's requests over the in-process engine client, on its
-    event loop: the same tokenized greedy requests, consumed to their end."""
+    event loop: the same tokenized requests, consumed to their end."""
 
     def __init__(self, async_llm: Any) -> None:
         self._engine = async_llm
@@ -172,7 +174,11 @@ class EngineWire:
         from vllm import SamplingParams, TokensPrompt
 
         params = SamplingParams(
-            max_tokens=request.max_tokens, ignore_eos=True, temperature=0.0, detokenize=False
+            max_tokens=request.max_tokens,
+            ignore_eos=True,
+            temperature=request.sampling.temperature,
+            detokenize=False,
+            **sampling_cuts(request.sampling),
         )
         # A pinned request names its rank the way the servicer's own requests
         # do; an unpinned one leaves the engine client's routing alone.

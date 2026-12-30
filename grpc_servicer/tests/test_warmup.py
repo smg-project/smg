@@ -34,6 +34,7 @@ from smg_grpc_servicer.tokenspeed import warmup as tokenspeed_warmup
 from smg_grpc_servicer.vllm import warmup as vllm_warmup
 from smg_grpc_servicer.warmup import (
     DEFAULT_BUDGET_SECS,
+    SAMPLED_SETTINGS,
     WarmupInputs,
     draw_nonce,
     hybrid_buckets,
@@ -343,6 +344,8 @@ def test_a_small_engine_gets_a_small_plan_in_the_same_order():
     plan = plan_warmup(SMALL, "full")
     assert [step.name for step in plan.steps] == [
         "decode batch 4 down to 1 (4 requests)",
+        "sampled decode (temperature)",
+        "sampled decode (temperature, top-p, top-k)",
         "prefill 1 tokens",
         "prefill 2 tokens",
         "prefill 4 tokens",
@@ -360,6 +363,21 @@ def test_a_small_engine_gets_a_small_plan_in_the_same_order():
         "prefill 32 tokens again",
         "prefill 64 tokens again",
     ]
+
+
+def test_the_sampled_decodes_reach_every_rank_and_fit_the_context():
+    ranks = plan_warmup(dataclasses.replace(SMALL, data_parallel_size=2), "fast")
+    sampled = [step for step in ranks.steps if step.kind == "sampled"]
+    assert [step.requests[0].sampling for step in sampled] == list(SAMPLED_SETTINGS.values())
+    assert all([r.data_parallel_rank for r in step.requests] == [0, 1] for step in sampled)
+    assert ", 2 sampled decodes, " in ranks.describe()
+
+    tight = plan_warmup(dataclasses.replace(SMALL, max_model_len=12), "fast")
+    longest = [r.prompt_tokens + r.max_tokens for s in tight.steps for r in s.requests]
+    assert max(longest) <= 12 and any(s.kind == "sampled" for s in tight.steps)
+
+    prefill = dataclasses.replace(SMALL, prefill_only=True, prefill_only_step=True)
+    assert not any(step.kind == "sampled" for step in plan_warmup(prefill, "fast").steps)
 
 
 def test_an_unknown_window_takes_the_default_and_an_unknown_step_plans_nothing():
@@ -959,6 +977,7 @@ class _Seen:
         self.bootstraps: list[tuple[str, int] | None] = []
         self.logprobs: list[tuple[bool, int]] = []
         self.repetition_penalties: list[float] = []
+        self.samplings: set[tuple[float, float, int]] = set()
         self.flushes = 0
         self.inflight = 0
         self.max_inflight = 0
@@ -981,6 +1000,10 @@ class _Seen:
             self.bootstraps.append(bootstrap)
             self.logprobs.append(logprob)
             self.repetition_penalties.append(repetition_penalty)
+
+    def sampled(self, params):
+        """The temperature, top-p and top-k as the wire spelled them."""
+        self.samplings.add((round(params.temperature, 3), round(params.top_p, 3), params.top_k))
 
     def leave(self):
         with self.lock:
@@ -1013,7 +1036,7 @@ class _VllmEngine(vllm_grpc.VllmEngineServicer):
 
     def Generate(self, request, context):
         assert request.HasField("tokenized") and request.sampling_params.ignore_eos
-        assert request.sampling_params.temperature == 0.0
+        self.seen.sampled(request.sampling_params)
         rank = request.data_parallel_rank if request.HasField("data_parallel_rank") else None
         shape = (len(request.tokenized.input_ids), request.sampling_params.max_tokens)
         self.seen.enter(*shape, rank)
@@ -1041,7 +1064,8 @@ class _SglangEngine(sgl_grpc.SglangSchedulerServicer):
 
     def Generate(self, request, context):
         params = request.sampling_params
-        assert params.ignore_eos and params.top_k == 1 and params.top_p == 1.0 and params.n == 1
+        assert params.ignore_eos and params.n == 1
+        self.seen.sampled(params)
         bootstrap = None
         if request.HasField("disaggregated_params"):
             disaggregated = request.disaggregated_params
@@ -1074,7 +1098,8 @@ class _TokenSpeedEngine(ts_grpc.TokenSpeedSchedulerServicer):
         self.refusal = refusal
 
     def Generate(self, request, context):
-        assert request.sampling_params.ignore_eos and request.sampling_params.temperature == 0.0
+        assert request.sampling_params.ignore_eos
+        self.seen.sampled(request.sampling_params)
         shape = (len(request.tokenized.input_ids), request.sampling_params.max_new_tokens)
         self.seen.enter(*shape)
         time.sleep(0.01)
@@ -1099,25 +1124,35 @@ def _serve(add, servicer):
 
 
 @pytest.mark.parametrize(
-    "add, engine, wire_of, flushable",
+    "add, engine, wire_of, flushable, neutral",
     [
-        (vllm_grpc.add_VllmEngineServicer_to_server, _VllmEngine, vllm_warmup.warmup_wire, True),
+        (
+            vllm_grpc.add_VllmEngineServicer_to_server,
+            _VllmEngine,
+            vllm_warmup.warmup_wire,
+            True,
+            (0.0, 0, 0),
+        ),
         (
             sgl_grpc.add_SglangSchedulerServicer_to_server,
             _SglangEngine,
             sglang_warmup.warmup_wire,
             False,
+            (1.0, 1, -1),
         ),
         (
             ts_grpc.add_TokenSpeedSchedulerServicer_to_server,
             _TokenSpeedEngine,
             tokenspeed_warmup.warmup_wire,
             True,
+            (0.0, 0, 0),
         ),
     ],
     ids=["vllm", "sglang", "tokenspeed"],
 )
-def test_each_wire_drives_the_plan_through_the_engines_own_service(add, engine, wire_of, flushable):
+def test_each_wire_drives_the_plan_through_the_engines_own_service(
+    add, engine, wire_of, flushable, neutral
+):
     seen = _Seen()
     server, target = _serve(add, engine(seen))
     try:
@@ -1132,6 +1167,9 @@ def test_each_wire_drives_the_plan_through_the_engines_own_service(add, engine, 
     assert report.covered == len(plan.steps) and report.errors == 0
     expected = [(len(r.token_ids), r.max_tokens) for step in plan.steps for r in step.requests]
     assert sorted(seen.requests) == sorted(expected)
+    # The engine's own spelling of no top-p, a greedy top-k and no top-k.
+    top_p, greedy_k, no_k = neutral
+    assert seen.samplings == {(0.0, top_p, greedy_k), (0.7, top_p, no_k), (0.7, 0.9, 50)}
     assert seen.max_inflight >= 2  # the staircase reached the engine together, not one by one
     assert report.flushed is flushable and seen.flushes == (1 if flushable else 0)
     # A refusal over the wire reaches the end line as the status' details.
@@ -1471,16 +1509,22 @@ def test_the_in_process_wire_counts_a_request_the_engine_ended_with_an_abort_as_
             self.finish, self.token_ids = finish, token_ids
 
         async def generate(self, prompt, params, request_id, **pinned):
+            sent.append({key: params.get(key) for key in ("temperature", "top_p", "top_k")})
             yield SimpleNamespace(
                 outputs=[SimpleNamespace(finish_reason=self.finish, token_ids=self.token_ids)]
             )
 
+    sent = []
     request = warmup.WarmupRequest("r", 3, 2, seed=0, vocab_size=100)
     assert (
         asyncio.run(vllm_warmup.EngineWire(AsyncLlm("length", [1, 2])).generate(request, 5)) is None
     )
     with pytest.raises(RuntimeError, match="finish_reason 'abort' before any token"):
         asyncio.run(vllm_warmup.EngineWire(AsyncLlm("abort", [])).generate(request, 5))
+    cut = dataclasses.replace(request, sampling=SAMPLED_SETTINGS["temperature, top-p, top-k"])
+    asyncio.run(vllm_warmup.EngineWire(AsyncLlm("length", [1, 2])).generate(cut, 5))
+    assert sent[0] == {"temperature": 0.0, "top_p": None, "top_k": None}
+    assert sent[-1] == {"temperature": 0.7, "top_p": 0.9, "top_k": 50}
 
 
 def test_the_vllm_wire_pins_each_request_to_its_rank_over_the_servicers_port():
@@ -2226,7 +2270,7 @@ def test_repetition_penalty_warmup_parses_defaults_and_plans_steps(monkeypatch):
         facts = {**base_facts, "default_sampling_params_json": raw}
         inputs = sglang_warmup.warmup_inputs(plain_args, facts)
         assert inputs.repetition_penalty is None, raw
-        assert len(plan_warmup(inputs).steps) == 112
+        assert len(plan_warmup(inputs).steps) == 114
 
     for bad in (True, False, float("nan"), float("inf"), 0.0, -0.5, 1.0, 2.01, 10**400, "1.05"):
         assert warmup.normalize_repetition_penalty(bad) is None, bad
@@ -2241,7 +2285,7 @@ def test_repetition_penalty_warmup_parses_defaults_and_plans_steps(monkeypatch):
     regular_inputs = sglang_warmup.warmup_inputs(plain_args, penalized_facts)
     assert regular_inputs.repetition_penalty == 1.05
     regular_plan = plan_warmup(regular_inputs)
-    assert len(regular_plan.steps) == 114
+    assert len(regular_plan.steps) == 116
     assert [s.name for s in regular_plan.steps[1:3]] == [
         "prefill 8 tokens (repetition penalty)",
         "prefill batch 2x8 tokens (repetition penalty)",
@@ -2656,7 +2700,7 @@ def test_a_one_process_engine_plans_the_ladder_and_a_wider_layout_the_remainders
             facts,
         )
     )
-    assert len(plan.steps) == 109 and len(sglang.steps) == 112
+    assert len(plan.steps) == 111 and len(sglang.steps) == 114
     assert plan.prompt_tokens < 400_000  # not the 33 million of every count
     # More than one process, or a layout the arguments do not state: every
     # count up to the step, as before, with the edge bounded.
@@ -2667,7 +2711,7 @@ def test_a_one_process_engine_plans_the_ladder_and_a_wider_layout_the_remainders
     )
     assert unknown.every_prefill_length is True
     wide = plan_warmup(tokenspeed(2))
-    assert len(wide.steps) == 8211
+    assert len(wide.steps) == 8213
     assert {s.requests[0].prompt_tokens for s in wide.steps if s.kind != "decode"} == set(
         range(1, 8190)
     )
@@ -2681,7 +2725,7 @@ def test_a_one_process_engine_plans_the_ladder_and_a_wider_layout_the_remainders
         ),
         facts,
     )
-    assert len(plan_warmup(chunk).steps) == 4117
+    assert len(plan_warmup(chunk).steps) == 4119
 
 
 def test_the_remainders_knob_reads_auto_on_or_off_and_names_itself_on_anything_else():
@@ -2735,7 +2779,7 @@ def test_the_remainders_setting_overrides_the_layout_rule_and_warns_when_it_open
     caplog.clear()
     off = plan_warmup(tokenspeed(4, "off"))
     assert [s.name for s in off.steps] == [s.name for s in auto.steps if s.kind != "remainder"]
-    assert len(off.steps) == 4117 - 4042
+    assert len(off.steps) == 4119 - 4042
     assert [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING] == [
         "Planned warm-up plans no chunk remainders "
         "(SMG_TOKENSPEED_SERVICER_WARMUP_REMAINDERS=off) on an engine of 4 processes: a prompt "
@@ -2904,7 +2948,7 @@ def test_the_servicer_serves_only_after_the_planned_warm_up_ran(caplog):
     messages = [r.getMessage() for r in caplog.records]
     assert any("the planned warm-up runs before the servicer is SERVING" in m for m in messages)
     assert any(
-        m.startswith("Warm-up over (0 of 17 steps covered")
+        m.startswith("Warm-up over (0 of 19 steps covered")
         and m.endswith("the servicer is SERVING")
         for m in messages
     )
@@ -3053,7 +3097,7 @@ def test_the_launchers_run_warmup_dials_the_servers_own_listener(monkeypatch):
         plan_warmup(SMALL, "fast"), warmup.WarmupSetting(True, "fast", 5.0), _ServerOf()
     )
     assert launcher.targets == ["127.0.0.1:50051"]
-    assert report.covered == 17
+    assert report.covered == 19
     assert rust_lifecycle.RustLauncher().warmup_inputs(None, {}) is None
 
 
