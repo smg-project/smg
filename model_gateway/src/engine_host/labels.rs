@@ -83,6 +83,8 @@ impl PolicyLabelHost for Host {
 
     fn before_apply(&self, document: PolicySpec, spec: &AppliedSpec) -> Option<PolicySpec> {
         let Maker { workers, trees, .. } = self.0.get()?;
+        #[cfg(test)]
+        tests::run_before_apply();
         trees_under(trees, workers, document, spec)
     }
 
@@ -134,4 +136,4 @@ pub(crate) fn cut_mark(model: &str) -> &'static str {
 
 #[cfg(test)]
 #[path = "../../tests/unit/engine_host/labels/tests.rs"]
-mod tests;
+pub(crate) mod tests;

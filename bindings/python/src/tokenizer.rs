@@ -36,7 +36,7 @@ use std::{
 
 use llm_tokenizer::{
     factory::{
-        create_tokenizer_with_chat_template_blocking, is_likely_openai_model,
+        create_tokenizer_with_chat_template_blocking, is_likely_openai_model, names_a_path,
         TOKENIZER_COMPAT_CHAT_TEMPLATE,
     },
     hub::{download_tokenizer_from_hf, is_tokenizer_file},
@@ -994,10 +994,7 @@ impl PyTokenizer {
             let location = absolute(path)?;
             let hub = hub_snapshot(Path::new(&location));
             (location, hub, None)
-        } else if path.is_absolute()
-            || source.starts_with(['.', '~'])
-            || source.matches('/').count() > 1
-        {
+        } else if names_a_path(source) {
             return Err(PyFileNotFoundError::new_err(format!(
                 "no such file or directory: {source}"
             )));
