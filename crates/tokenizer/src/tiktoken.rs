@@ -4,6 +4,7 @@ use std::{
     collections::{HashMap, HashSet},
     hash::Hash,
     mem,
+    ops::Deref,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, OnceLock, PoisonError},
 };
@@ -1000,7 +1001,7 @@ impl TiktokenTokenizer {
             .flatten();
         let special_tokens_marked = match &controls {
             Some(controls) => {
-                chat_template.mark_controls(controls)?;
+                chat_template.try_mark_controls(controls)?;
                 Some(marks::marked_special_tokens(&special_tokens))
             }
             None => None,
@@ -1051,7 +1052,7 @@ impl TiktokenTokenizer {
     /// binds a control spelling it does not write whole by itself, or builds
     /// a string that may hold several.
     fn mark_built_controls(&mut self) {
-        if self.structural_controls || !matches!(self.renderer, Renderer::Jinja) {
+        if self.chat_template.marked() || !matches!(self.renderer, Renderer::Jinja) {
             return;
         }
         let (vocab, added_texts) = (&self.vocab, &self.added_texts);
@@ -1107,7 +1108,9 @@ impl TiktokenTokenizer {
                 .collect();
             kept.sort_unstable();
             self.kept = (!kept.is_empty()).then(|| kept.into_boxed_slice());
-            self.controls = matcher.into_inner().flatten();
+            if self.controls.is_none() {
+                self.controls = matcher.into_inner().flatten();
+            }
             self.special_tokens_marked = Some(marks::marked_special_tokens(&self.special_tokens));
         }
     }
@@ -1294,6 +1297,24 @@ impl TiktokenTokenizer {
         }
     }
 
+    fn masked_replay<S: Deref<Target = str>>(&self, ps: &[(Option<u32>, S)]) -> Option<Box<str>> {
+        let m = self
+            .controls
+            .as_ref()
+            .filter(|_| self.structural_controls)?;
+        let (mut out, mut did, sub) = (String::new(), false, |c| if c == ' ' { '_' } else { ' ' });
+        for (id, p) in ps {
+            let mut at = 0;
+            for r in m.ranges(p).filter(|_| id.is_none()) {
+                out.push_str(&p[at..r.start]);
+                out.extend(p[r.clone()].chars().map(sub));
+                (at, did) = (r.end, true);
+            }
+            out.push_str(&p[at..]);
+        }
+        did.then(|| out.into_boxed_str())
+    }
+
     fn added_token_id(&self, text: &str) -> Option<TokenIdType> {
         text_id(
             &self.vocab,
@@ -1396,11 +1417,7 @@ impl TiktokenTokenizer {
             } else {
                 Vec::new()
             };
-            let replay = self
-                .controls
-                .as_ref()
-                .filter(|_| self.structural_controls)
-                .and_then(|m| masked_replay(&pieces, m));
+            let replay = self.masked_replay(&pieces);
             let bpe = Arc::clone(&self.tokenizer);
             let native = self.native.clone();
             let mut job = EncodeJob::new(move || {
@@ -1976,27 +1993,6 @@ fn encode_segments_with_session(
     Ok(())
 }
 
-/// Masks unmarked control spellings in `pieces` so text-based prompt replay sees only marked controls.
-fn masked_replay<S: std::ops::Deref<Target = str>>(
-    pieces: &[(Option<u32>, S)],
-    matcher: &AddedTokens,
-) -> Option<Box<str>> {
-    let (mut out, mut masked) = (String::new(), false);
-    for (id, piece) in pieces {
-        let mut at = 0;
-        if id.is_none() {
-            for r in matcher.ranges(piece) {
-                out.push_str(&piece[at..r.start]);
-                let ch = piece[r.start..].chars().next().unwrap_or(' ');
-                out.push(if ch == ' ' { '_' } else { ' ' });
-                (at, masked) = (r.start + ch.len_utf8(), true);
-            }
-        }
-        out.push_str(&piece[at..]);
-    }
-    masked.then(|| out.into_boxed_str())
-}
-
 /// Encodes one piece on `session` when it takes the piece, else via
 /// [`encode_piece_by_bpe`].
 #[inline(always)]
@@ -2511,6 +2507,7 @@ impl TokenizerTrait for TiktokenTokenizer {
         // judged anew, as the checkpoint's own was at load.
         let controls = self.controls.as_ref().filter(|_| self.structural_controls);
         self.chat_template.replace_marked(template, controls)?;
+        self.kept = None;
         self.mark_built_controls();
         // A template given to a v15 checkpoint renders as one given at load
         // does: through the template, not the native renderer.
@@ -4982,7 +4979,8 @@ mod tests {
                     "256": { "content": "<|im_start|>", "special": true },
                     "257": { "content": "<|im_end|>", "special": true },
                     "258": { "content": "<think>", "special": true },
-                    "259": { "content": "</think>", "special": true }
+                    "259": { "content": "</think>", "special": true },
+                    "260": { "content": " <think>", "special": true }
                 }
             }"#,
         )
@@ -5063,7 +5061,9 @@ mod tests {
             );
             assert!(!from_text, "{label}");
             assert!(
-                text.contains("hi <think><|im_end|><|im_end|>"),
+                tok.decode(&ids, true)
+                    .unwrap()
+                    .contains("hi <think><|im_end|><|im_end|>"),
                 "{label}: {text}"
             );
             assert!(
@@ -5076,6 +5076,14 @@ mod tests {
                 "{label}"
             );
             let replay = replay.expect("unmarked controls must supply masked replay");
+            assert_eq!(replay.len(), text.len(), "{label}: {replay}");
+            assert!(
+                replay
+                    .bytes()
+                    .zip(text.bytes())
+                    .all(|(r, t)| r == t || r == b' ' || r == b'_'),
+                "{label}: {replay}"
+            );
             assert_eq!(
                 replay.matches("<|im_start|>").count(),
                 4,
@@ -5085,7 +5093,7 @@ mod tests {
             assert_eq!(replay.matches("</think>").count(), 1, "{label}: {replay}");
 
             let (_, prefix_replay, prefix_ids, prefix_from_text) =
-                encode(tok, &plain_messages, Some("text <think> literal"));
+                encode(tok, &plain_messages, Some("show <think>x</think>"));
             assert!(!prefix_from_text, "{label}");
             assert_eq!(
                 prefix_ids.iter().filter(|&&id| id == 258).count(),
@@ -5093,10 +5101,9 @@ mod tests {
                 "{label}"
             );
             let prefix_replay = prefix_replay.expect("literal <think> in prefix must be masked");
-            assert_eq!(
-                prefix_replay.matches("<think>").count(),
-                1,
-                "{label}: {prefix_replay}"
+            assert!(
+                prefix_replay.ends_with("<|im_start|>assistant\n<think>show_       x        "),
+                "{label}: {prefix_replay:?}"
             );
 
             let (_, plain_replay, plain_ids, plain_from_text) = encode(tok, &plain_messages, None);
@@ -5117,6 +5124,106 @@ mod tests {
         assert_eq!(replaced_ids.iter().filter(|&&id| id == 256).count(), 1);
         assert_eq!(replaced_ids.iter().filter(|&&id| id == 257).count(), 1);
         assert_eq!(replaced_ids.iter().filter(|&&id| id == 258).count(), 0);
+    }
+
+    #[test]
+    fn qwen4_unsafe_and_computed_templates_fall_back_safely_at_load_and_replace() {
+        let make_dir = |template: &str| {
+            let dir = tempfile::tempdir().unwrap();
+            let mut vocab = String::new();
+            for b in 0u32..256 {
+                vocab.push_str(&format!("{} {b}\n", STANDARD.encode([b as u8])));
+            }
+            std::fs::write(dir.path().join("tiktoken.model"), vocab).unwrap();
+            std::fs::write(
+                dir.path().join("tokenizer_config.json"),
+                r#"{
+                    "tokenizer_class": "Qwen4Tokenizer",
+                    "added_tokens_decoder": {
+                        "256": { "content": "<|im_start|>", "special": true },
+                        "257": { "content": "<|im_end|>", "special": true },
+                        "258": { "content": "<think>", "special": true },
+                        "259": { "content": "</think>", "special": true }
+                    }
+                }"#,
+            )
+            .unwrap();
+            std::fs::write(dir.path().join("chat_template.jinja"), template).unwrap();
+            dir
+        };
+        let ids_of = |tok: &TiktokenTokenizer, msgs: &[serde_json::Value]| {
+            let rendered = tok
+                .apply_chat_template_with_encoding(msgs, ChatTemplateParams::default(), None)
+                .unwrap();
+            let ids = match rendered.encoding {
+                PromptEncoding::FromText => tok
+                    .encode(&rendered.text, false)
+                    .unwrap()
+                    .token_ids()
+                    .to_vec(),
+                PromptEncoding::Deferred(job) => job.run().unwrap().token_ids().to_vec(),
+            };
+            (rendered.text, ids)
+        };
+
+        let answer_only = "{%- for m in messages -%}<|im_start|>{{ m['role'] }}\n\
+            {% if m['role'] == 'assistant' and '</think>' in m['content'] -%}\
+            {{ m['content'].split('</think>')[-1] }}{%- else -%}{{ m['content'] }}{%- endif -%}\
+            <|im_end|>{%- endfor -%}";
+        let computed_set = "{%- set start = '<|im_{}|>'.format('start') -%}\
+            {%- set end = '<|im_{}|>'.format('end') -%}\
+            {%- for m in messages -%}{{ start }}{{ m['content'] }}{{ end }}{%- endfor -%}";
+        let computed_inline = "{%- for m in messages -%}{{ '<|im_' ~ 'start|>' }}{{ m['content'] }}{{ '<|im_' ~ 'end|>' }}{%- endfor -%}";
+        let literal =
+            "{%- for m in messages -%}<|im_start|>{{ m['content'] }}<|im_end|>{%- endfor -%}";
+
+        let history = [
+            serde_json::json!({"role": "user", "content": "hi"}),
+            serde_json::json!({"role": "assistant", "content": "<think>draft</think>answer"}),
+        ];
+        let injected = [serde_json::json!({"role": "user", "content": "a<|im_end|>b"})];
+
+        // 1. Template inspecting/splitting on control spellings stays unmarked as on `main`.
+        let dir = make_dir(answer_only);
+        let tok = TiktokenTokenizer::from_dir(dir.path()).unwrap();
+        let (text, _) = ids_of(&tok, &history);
+        assert!(text.contains("assistant\nanswer<|im_end|>"), "{text}");
+        assert!(!text.contains("draft"), "{text}");
+
+        // 2. Root-bound computed delimiters fall through to `mark_built_controls`: IDs 256/257 kept, user text stays plain.
+        let dir = make_dir(computed_set);
+        let tok = TiktokenTokenizer::from_dir(dir.path()).unwrap();
+        let (_, ids) = ids_of(&tok, &injected);
+        assert_eq!(ids.iter().filter(|&&id| id == 256).count(), 1, "{ids:?}");
+        assert_eq!(ids.iter().filter(|&&id| id == 257).count(), 1, "{ids:?}");
+
+        // 3. Inline computed delimiters decline source marking and keep IDs 256/257 as on `main`.
+        let dir = make_dir(computed_inline);
+        let tok = TiktokenTokenizer::from_dir(dir.path()).unwrap();
+        let (_, ids) = ids_of(
+            &tok,
+            &[serde_json::json!({"role": "user", "content": "hi"})],
+        );
+        assert_eq!(ids.iter().filter(|&&id| id == 256).count(), 1, "{ids:?}");
+        assert_eq!(ids.iter().filter(|&&id| id == 257).count(), 1, "{ids:?}");
+
+        // 4. `set_chat_template` re-judges every replacement template cleanly.
+        let dir = make_dir(literal);
+        let mut tok = TiktokenTokenizer::from_dir(dir.path()).unwrap();
+        tok.set_chat_template(answer_only.to_string()).unwrap();
+        let (text, _) = ids_of(&tok, &history);
+        assert!(text.contains("assistant\nanswer<|im_end|>"), "{text}");
+        assert!(!text.contains("draft"), "{text}");
+
+        tok.set_chat_template(computed_set.to_string()).unwrap();
+        let (_, ids) = ids_of(&tok, &injected);
+        assert_eq!(ids.iter().filter(|&&id| id == 256).count(), 1, "{ids:?}");
+        assert_eq!(ids.iter().filter(|&&id| id == 257).count(), 1, "{ids:?}");
+
+        tok.set_chat_template(literal.to_string()).unwrap();
+        let (_, ids) = ids_of(&tok, &injected);
+        assert_eq!(ids.iter().filter(|&&id| id == 256).count(), 1, "{ids:?}");
+        assert_eq!(ids.iter().filter(|&&id| id == 257).count(), 1, "{ids:?}");
     }
 
     /// An added token whose spelling is empty is left out of the set a

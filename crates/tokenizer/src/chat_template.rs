@@ -7224,6 +7224,54 @@ impl ChatTemplateState {
         self.mark_structural_controls(controls, false)
     }
 
+    /// Marks source controls only when delimiters are whole literals and none are inspected.
+    /// When in doubt, do not mark: a template wrongly left unmarked behaves as today;
+    /// a template wrongly marked is the harm.
+    pub(crate) fn try_mark_controls(&mut self, controls: &AddedTokens) -> Result<()> {
+        if self.source_safe(controls) {
+            self.mark_structural_controls(controls, false)?;
+        }
+        Ok(())
+    }
+
+    fn source_safe(&self, controls: &AddedTokens) -> bool {
+        use Token::*;
+        let Some(t) = self.env.as_ref().and_then(|e| e.get_template("chat").ok()) else {
+            return false;
+        };
+        let Ok(toks) = tokenize(self.source_of(&t), false, SyntaxConfig, render_whitespace())
+            .map(|r| r.map(|(t, _)| t))
+            .collect::<Result<Vec<_>, _>>()
+        else {
+            return false;
+        };
+        fn lit<'a>(t: &'a Token<'a>) -> Option<&'a str> {
+            match t {
+                Str(s) => Some(s),
+                String(s) => Some(s),
+                _ => None,
+            }
+        }
+        let mut ok = !self.writes_built_constants;
+        for (i, tok) in toks.iter().enumerate() {
+            let (p, n) = (i.checked_sub(1).and_then(|j| toks.get(j)), toks.get(i + 1));
+            match tok {
+                Ident("format") => ok = false,
+                Plus | Tilde => ok &= p.and_then(lit).is_none() || n.and_then(lit).is_none(),
+                _ if lit(tok).is_some_and(|s| controls.ranges(s).next().is_some()) => {
+                    ok &= matches!(p, Some(VariableStart | Plus | Tilde))
+                        && matches!(n, Some(VariableEnd | BlockEnd | Plus | Tilde));
+                }
+                _ => {}
+            }
+        }
+        ok && self
+            .tool_use
+            .iter()
+            .chain(&self.processor)
+            .all(|k| k.source_safe(controls))
+    }
+
     /// Mixed checkpoints may select Flash for just one of the two tool modes.
     pub(crate) fn mark_structural_controls(
         &mut self,
@@ -7872,7 +7920,7 @@ impl ChatTemplateState {
     ) -> Result<()> {
         let mut fresh = Self::new(Some(template))?;
         if let Some(controls) = controls {
-            fresh.mark_controls(controls)?;
+            fresh.try_mark_controls(controls)?;
         }
         *self = fresh;
         Ok(())
