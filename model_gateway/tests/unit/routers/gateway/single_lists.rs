@@ -323,6 +323,61 @@ async fn only_registered_regular_routers_hand_their_lists_and_aliases_hand_none(
     );
     assert_eq!(counted(engine), [(MODEL.to_owned(), 1)]);
 
+    // `GRPC_REGULAR` alone hands `GrpcPipelineRegular`; both regular routers hand per-model single
+    // pools and withhold ambiguous models served by both transports.
+    let grpc_only = Gateway::new(Arc::clone(&registry));
+    grpc_only.register_router(router_ids::GRPC_REGULAR, Arc::new(StubRouter));
+    let snap = registry.get_canonical_routing_snapshot(MODEL);
+    let mut handed = Vec::new();
+    grpc_only
+        .single_lists()
+        .pools_of(MODEL, &mut |phase, lists| {
+            assert_eq!(lists.len(), 1);
+            assert!(Arc::ptr_eq(
+                lists[0].workers,
+                snap.pool(RoutingPool::GrpcPipelineRegular)
+            ));
+            handed.push(phase);
+        });
+    assert_eq!(handed, [Phase::Single]);
+    drop(snap);
+
+    let both = Gateway::new(Arc::clone(&registry));
+    both.register_router(router_ids::HTTP_REGULAR, Arc::new(StubRouter));
+    both.register_router(router_ids::GRPC_REGULAR, Arc::new(StubRouter));
+    both.single_lists().pools_of(MODEL, &mut |phase, _| {
+        panic!("mixed model handed {phase:?}")
+    });
+    let m_http = reg(
+        &registry,
+        "http://127.0.0.1:9304",
+        ConnectionMode::Http,
+        WorkerType::Regular,
+        ModelCard::new("http-only"),
+    );
+    let m_grpc = reg(
+        &registry,
+        "grpc://127.0.0.1:9305",
+        ConnectionMode::Grpc,
+        WorkerType::Regular,
+        ModelCard::new("grpc-only"),
+    );
+    for (name, pool) in [
+        ("http-only", RoutingPool::HttpRegular),
+        ("grpc-only", RoutingPool::GrpcPipelineRegular),
+    ] {
+        let snap = registry.get_canonical_routing_snapshot(name);
+        let mut seen = 0usize;
+        both.single_lists().pools_of(name, &mut |phase, lists| {
+            assert_eq!((phase, lists.len()), (Phase::Single, 1));
+            assert!(Arc::ptr_eq(lists[0].workers, snap.pool(pool)));
+            seen += 1;
+        });
+        assert_eq!(seen, 1, "{name}");
+    }
+    registry.remove(&m_http).unwrap();
+    registry.remove(&m_grpc).unwrap();
+
     for router in [
         router_ids::HTTP_PD,
         router_ids::GRPC_PD,
@@ -359,8 +414,112 @@ async fn only_registered_regular_routers_hand_their_lists_and_aliases_hand_none(
     );
 }
 
-/// In mixed IGW mode with `HTTP_PD` mounted and an `HttpPrefill` standing, a token count held on
-/// `HttpPrefill` still gets its retry after a membership drop while regular workers stay full.
+/// With both regular routers mounted on a model served by full HTTP and idle gRPC workers, upkeep
+/// hands neither list, so the idle gRPC worker does not release queued HTTP-only requests.
+#[tokio::test(start_paused = true)]
+async fn a_mixed_http_and_grpc_model_does_not_let_an_idle_grpc_worker_release_http() {
+    let registry = Arc::new(WorkerRegistry::new());
+    let (http_url, grpc_url) = ("http://127.0.0.1:9351", "grpc://127.0.0.1:9352");
+    reg(
+        &registry,
+        http_url,
+        ConnectionMode::Http,
+        WorkerType::Regular,
+        ModelCard::new(MODEL),
+    );
+    reg(
+        &registry,
+        grpc_url,
+        ConnectionMode::Grpc,
+        WorkerType::Regular,
+        ModelCard::new(MODEL),
+    );
+    let (policies, engine, _feed) = hosted(
+        &registry,
+        &holding_by_load(8),
+        &[(http_url, 10), (grpc_url, 0)],
+    );
+    let mut gateway = Gateway::new(Arc::clone(&registry)).with_policies(Arc::clone(&policies));
+    gateway.enable_igw = true;
+    gateway.register_router(router_ids::HTTP_REGULAR, Arc::new(StubRouter));
+    gateway.register_router(router_ids::GRPC_REGULAR, Arc::new(StubRouter));
+    gateway.hand_lists();
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+    }
+
+    let mut waits: Vec<Pin<Box<dyn Future<Output = _>>>> = Vec::new();
+    for _ in 0..4 {
+        let hold = RequestHold::default();
+        assert!(ask(&registry, &policies, RoutingPool::HttpRegular, Some(&hold)).is_none());
+        waits.push(Box::pin(placement::turn(hold, &policies).expect("waits")));
+    }
+
+    registry.publish_again();
+    engine.sweep(Instant::now());
+    let mut cx = Context::from_waker(Waker::noop());
+    let turned: usize = waits
+        .iter_mut()
+        .map(|wait| usize::from(wait.as_mut().poll(&mut cx).is_ready()))
+        .sum();
+    assert_eq!(turned, 1, "only one unlisted turn, not idle gRPC room");
+    assert!(counted(engine).is_empty(), "idle gRPC worker is not joined");
+}
+
+/// Provider workers are filed under both `HttpRegular` and `External`. When a provider takes over
+/// a previously active model, upkeep hands nothing and the self-hosted room retires.
+#[tokio::test(start_paused = true)]
+async fn a_provider_takeover_stops_relisting_and_retires_the_room() {
+    let registry = Arc::new(WorkerRegistry::new());
+    let (own_url, ext_url) = ("http://127.0.0.1:9361", "https://api.example.invalid");
+    let own_id = reg(
+        &registry,
+        own_url,
+        ConnectionMode::Http,
+        WorkerType::Regular,
+        ModelCard::new(MODEL),
+    );
+    let (policies, engine, _feed) = hosted(
+        &registry,
+        &holding_spec_by(true, 60_000, false),
+        &[(own_url, 0), (ext_url, 0)],
+    );
+    let gateway = Gateway::new(Arc::clone(&registry)).with_policies(Arc::clone(&policies));
+    gateway.register_router(router_ids::HTTP_REGULAR, Arc::new(StubRouter));
+    gateway.hand_lists();
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+    }
+
+    drop(ask(&registry, &policies, RoutingPool::HttpRegular, None).expect("warm"));
+    assert_eq!(counted(engine), [(MODEL.to_owned(), 1)]);
+
+    registry.remove(&own_id).unwrap();
+    let external = BasicWorkerBuilder::new(ext_url)
+        .connection_mode(ConnectionMode::Http)
+        .worker_type(WorkerType::Regular)
+        .runtime_type(RuntimeType::External)
+        .models(vec![ModelCard::new(MODEL)])
+        .status(WorkerStatus::Ready)
+        .health_config(no_health_check())
+        .build();
+    registry.register(Arc::new(external)).unwrap();
+    let snap = registry.get_canonical_routing_snapshot(MODEL);
+    assert_eq!(snap.pool(RoutingPool::HttpRegular).len(), 1);
+    assert_eq!(snap.pool(RoutingPool::External).len(), 1);
+
+    gateway
+        .single_lists()
+        .pools_of(MODEL, &mut |phase, _| panic!("provider handed {phase:?}"));
+    engine.sweep(Instant::now());
+    assert!(
+        counted(engine).is_empty(),
+        "provider worker is not counted and the old room retires"
+    );
+}
+
+/// With `HTTP_PD` mounted beside full regular workers, a token count held on `HttpPrefill` keeps
+/// its unlisted retry both while prefills stand and after the sole prefill worker leaves.
 #[tokio::test(start_paused = true)]
 async fn a_held_http_pair_token_count_keeps_its_retry_beside_full_regular_workers() {
     let registry = Arc::new(WorkerRegistry::new());
@@ -372,7 +531,7 @@ async fn a_held_http_pair_token_count_keeps_its_retry_beside_full_regular_worker
         WorkerType::Regular,
         ModelCard::new(MODEL),
     );
-    reg(
+    let prefill_id = reg(
         &registry,
         prefill,
         ConnectionMode::Http,
@@ -393,10 +552,32 @@ async fn a_held_http_pair_token_count_keeps_its_retry_beside_full_regular_worker
         tokio::task::yield_now().await;
     }
 
+    // 1) Sole prefill leaves while token count waits and regular stays full: retry sheds at once.
     let hold = RequestHold::default();
     assert!(ask(&registry, &policies, RoutingPool::HttpPrefill, Some(&hold)).is_none());
     let mut wait = Box::pin(placement::turn(hold, &policies).expect("token count waits"));
+    registry.remove(&prefill_id).unwrap();
+    engine.sweep(Instant::now());
+    let mut cx = Context::from_waker(Waker::noop());
+    let Poll::Ready(Ok(hold)) = wait.as_mut().poll(&mut cx) else {
+        panic!("held token count must get its unlisted retry after the sole prefill leaves");
+    };
+    assert!(
+        ask(&registry, &policies, RoutingPool::HttpPrefill, Some(&hold)).is_none(),
+        "no prefill remains, so the retry sheds with no_prefill_servers"
+    );
 
+    // 2) Prefill returns, holds again, then recovers after a membership drop while regular stays full.
+    reg(
+        &registry,
+        prefill,
+        ConnectionMode::Http,
+        WorkerType::Prefill,
+        ModelCard::new(MODEL),
+    );
+    let hold = RequestHold::default();
+    assert!(ask(&registry, &policies, RoutingPool::HttpPrefill, Some(&hold)).is_none());
+    let mut wait = Box::pin(placement::turn(hold, &policies).expect("token count waits"));
     registry.publish_again();
     let loads = HashMap::from([
         (regular.to_owned(), one_rank_load_reqs_only(10, 0.0, 0.0)),
@@ -408,7 +589,6 @@ async fn a_held_http_pair_token_count_keeps_its_retry_beside_full_regular_worker
     }
     engine.sweep(Instant::now());
 
-    let mut cx = Context::from_waker(Waker::noop());
     let Poll::Ready(Ok(hold)) = wait.as_mut().poll(&mut cx) else {
         panic!("held token count must still get its unlisted retry toward the idle prefill");
     };

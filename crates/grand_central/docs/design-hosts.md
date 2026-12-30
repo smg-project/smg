@@ -351,7 +351,7 @@ The policies are told the event all the same.
 
 The host keeps one empty cell beside each worker list it publishes.
 That is one field in the host's `Generation` type.
-The engine fills the cell at the list's first ask: the task's where the host handed its lists (the fifth job above), and the first decision's otherwise.
+The engine fills the cell at the list's first ask: the task's where the host implements `ModelLists::lists_of` (the fifth job above), upkeep's for a model with a load limit where it implements `ModelLists::pools_of`, and the first decision's otherwise.
 
 The cell is built.
 A request's `WorkerLists` name each list as a `LentList`, and the decision that needs a list asks its cell.

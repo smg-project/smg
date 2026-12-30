@@ -312,20 +312,16 @@ impl Gateway {
     }
 
     pub(crate) fn hand_lists(&self) {
-        if let Some(engine) = self
-            .policies
-            .as_ref()
-            .and_then(|policies| policies.engine())
-        {
+        if let Some(engine) = self.policies.as_deref().and_then(|p| p.engine()) {
             engine.set_lists(self.single_lists());
         }
     }
 
     pub(crate) fn single_lists(&self) -> Arc<dyn ModelLists> {
-        Arc::new(SingleLists {
-            registry: Arc::clone(&self.worker_registry),
-            mounted: Arc::clone(&self.mounted_families),
-        })
+        Arc::new(SingleLists(
+            Arc::clone(&self.worker_registry),
+            Arc::clone(&self.mounted_families),
+        ))
     }
 
     fn family_weights(
@@ -1669,37 +1665,33 @@ impl std::fmt::Debug for Gateway {
 }
 
 #[derive(Debug)]
-struct SingleLists {
-    registry: Arc<WorkerRegistry>,
-    mounted: Arc<AtomicU8>,
-}
+struct SingleLists(Arc<WorkerRegistry>, Arc<AtomicU8>);
 
 impl ModelLists for SingleLists {
+    // Cell warm-up is not wired here; first use (or upkeep for models with load limits) fills the cell.
     fn lists_of(&self, _: &str, _: &mut dyn FnMut(LentList<'_>)) {}
 
     fn pools_of(&self, model: &str, hand: &mut dyn FnMut(Phase, &[LentList<'_>])) {
-        let mounted = self.mounted.load(Ordering::Acquire);
+        let mounted = self.1.load(Ordering::Acquire);
         let has = |family: usize| mounted & (1 << family) != 0;
-        if !has(HTTP_REGULAR_FAMILY) && !has(GRPC_REGULAR_FAMILY) {
+        // While the HTTP pair router is mounted, token counts hold on `HttpPrefill` under
+        // `Phase::Single` even after the last prefill leaves; handled with pairs.
+        if has(HTTP_PD_FAMILY) || (!has(HTTP_REGULAR_FAMILY) && !has(GRPC_REGULAR_FAMILY)) {
             return;
         }
-        let snapshot = self.registry.get_canonical_routing_snapshot(model);
-        if snapshot.is_empty() {
+        let snapshot = self.0.get_canonical_routing_snapshot(model);
+        if snapshot.is_empty() || !snapshot.pool(RoutingPool::External).is_empty() {
             return;
         }
-        // The HTTP pair router holds token counts as single requests on its prefills; handing
-        // regular workers alone would mask those prefills when a list drops.
-        if has(HTTP_PD_FAMILY) && !snapshot.pool(RoutingPool::HttpPrefill).is_empty() {
-            return;
-        }
-        for (family, pool) in [
-            (HTTP_REGULAR_FAMILY, RoutingPool::HttpRegular),
-            (GRPC_REGULAR_FAMILY, RoutingPool::GrpcPipelineRegular),
-        ] {
-            if has(family) && !snapshot.pool(pool).is_empty() {
-                hand(Phase::Single, &[snapshot.lent(pool)]);
-            }
-        }
+        let http = has(HTTP_REGULAR_FAMILY) && !snapshot.pool(RoutingPool::HttpRegular).is_empty();
+        let grpc =
+            has(GRPC_REGULAR_FAMILY) && !snapshot.pool(RoutingPool::GrpcPipelineRegular).is_empty();
+        let pool = match (http, grpc) {
+            (true, false) => RoutingPool::HttpRegular,
+            (false, true) => RoutingPool::GrpcPipelineRegular,
+            _ => return,
+        };
+        hand(Phase::Single, &[snapshot.lent(pool)]);
     }
 }
 
