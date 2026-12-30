@@ -138,7 +138,10 @@ async fn tools_within<S: rmcp::service::Service<RoleClient>>(
     log_label: &str,
     category: ToolCategory,
 ) -> Result<Vec<ToolEntry>, String> {
-    let log_label = printable_label(log_label);
+    let log_label = match category {
+        ToolCategory::Static => configured_label(log_label),
+        _ => printable_label(log_label),
+    };
     let listing = Box::pin(tools_of(client, server_key, log_label, category));
     match tokio::time::timeout(bound, listing).await {
         Ok(listed) => listed,
@@ -541,14 +544,24 @@ fn sse_unsupported(server_name: &str) -> McpError {
     ))
 }
 
-// Short enough to reject dotted bearer tokens such as JWTs while keeping host-like server names.
-const MAX_PRINTABLE_LABEL_LEN: usize = 64;
-
-/// A server name when it is at most `MAX_PRINTABLE_LABEL_LEN` ASCII letters, digits, `.`, `-`,
-/// and `_` (holding no credential or request address). Anything else reads `unnamed`.
+/// Returns `label` when it starts with an ASCII letter and contains only ASCII letters, digits,
+/// `-`, and `_`; returns `"unnamed"` otherwise.
 pub fn printable_label(label: &str) -> &str {
+    let plain = |c: char| c.is_ascii_alphanumeric() || c == '-' || c == '_';
+    if label.starts_with(|c: char| c.is_ascii_alphabetic()) && label.chars().all(plain) {
+        label
+    } else {
+        "unnamed"
+    }
+}
+
+const MAX_CONFIGURED_LABEL_LEN: usize = 64;
+
+/// Returns `label` when it is non-empty, at most `MAX_CONFIGURED_LABEL_LEN` bytes, and contains
+/// only ASCII letters, digits, `.`, `-`, and `_`; returns `"unnamed"` otherwise.
+fn configured_label(label: &str) -> &str {
     let plain = |c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_');
-    if !label.is_empty() && label.len() <= MAX_PRINTABLE_LABEL_LEN && label.chars().all(plain) {
+    if !label.is_empty() && label.len() <= MAX_CONFIGURED_LABEL_LEN && label.chars().all(plain) {
         label
     } else {
         "unnamed"

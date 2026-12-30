@@ -3235,6 +3235,7 @@ async fn connect_dynamic_server_listing_logs_use_sanitized_label_across_outcomes
         for (name, expected_label) in [
             ("dyn-secret", "dyn-secret"),
             (secret_url.as_str(), "unnamed"),
+            ("mF_9.B5f-4.1JqM", "unnamed"),
         ] {
             let mut orchestrator = McpOrchestrator::new_test();
             orchestrator.reconnect_attempt_bound = match outcome {

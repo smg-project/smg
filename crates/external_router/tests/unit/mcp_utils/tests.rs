@@ -1473,6 +1473,11 @@ async fn no_warning_of_an_unbound_server_shows_a_credential_or_the_servers_words
             "https://mcp.example.com: Transport error: server 'unnamed'".to_string(),
         ),
         (
+            "mF_9.B5f-4.1JqM",
+            Some("https://sse.example.com/sse".to_string()),
+            "https://sse.example.com: Transport error: server 'unnamed'".to_string(),
+        ),
+        (
             "tools",
             Some("https://user:s3cret/@mcp.example.com/mcp".to_string()),
             "Ignoring malformed MCP server_url: invalid port number".to_string(),
@@ -1503,6 +1508,7 @@ async fn no_warning_of_an_unbound_server_shows_a_credential_or_the_servers_words
     }
     assert!(missing.is_empty(), "not logged: {missing:#?}");
     assert!(!logs_contain("s3cret"));
+    assert!(!logs_contain("mF_9.B5f-4.1JqM"));
 }
 
 #[tracing_test::traced_test]
