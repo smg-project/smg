@@ -674,28 +674,26 @@ impl<H: TreeHost> LentTrees<H> {
         }
         // The stores are copied out and the lock let go first: a purge walks a
         // tree up to three times a worker, and a table's build asks under this lock.
-        let stores: Vec<_> = self.stores.lock().iter().map(SizedTrees::maps).collect();
+        let sized = |s: &SizedTrees| ((s.max_size, s.ttl_s, s.sweep_s), s.maps());
+        let stores: Vec<_> = self.stores.lock().iter().map(sized).collect();
+        let timed = |s: &TimedPlacements| ((s.ttl_s, s.sweep_s), Arc::clone(&s.maps));
+        let placed: Vec<_> = self.placements.lock().iter().map(timed).collect();
         let maps = || {
             stores
                 .iter()
-                .flat_map(|(trees, sides)| each_map(trees, sides))
+                .flat_map(|(_, (trees, sides))| each_map(trees, sides))
         };
-        // In every store that exists: a label can go before this runs, and its store is kept.
+        // In every store copied above, before the document is read: a label can go before this runs
+        // and its store is kept, and one that a reload makes later holds only newer entries.
         self.forget_dropped(left, |key, workers, kept| {
-            let sized = |e: &IndexSpec| (e.max_size, e.ttl_seconds(), e.sweep_s);
-            let kept: Vec<_> = kept.iter().map(sized).collect();
-            let gone = |s: &SizedTrees| !kept.contains(&(s.max_size, s.ttl_s, s.sweep_s));
-            let here = |s: &SizedTrees| gone(s).then(|| s.maps());
-            let found: Vec<_> = self.stores.lock().iter().filter_map(here).collect();
-            for (trees, sides) in &found {
+            let numbers = |e: &IndexSpec| (e.max_size, e.ttl_seconds(), e.sweep_s);
+            let kept: Vec<_> = kept.iter().map(numbers).collect();
+            for (_, (trees, sides)) in stores.iter().filter(|(at, _)| !kept.contains(at)) {
                 each_map(trees, sides).for_each(|map| map.remove_tenants_from_model(key, workers));
             }
-            let timed =
-                |s: &TimedPlacements| kept.iter().any(|k| (k.1, k.2) == (s.ttl_s, s.sweep_s));
-            let here = |s: &TimedPlacements| (!timed(s)).then(|| Arc::clone(&s.maps));
-            let found: Vec<_> = self.placements.lock().iter().filter_map(here).collect();
+            let timed = |at: &(u32, u32)| kept.iter().any(|k| (k.1, k.2) == *at);
             let workers: HashSet<_> = workers.iter().map(ToString::to_string).collect();
-            for maps in &found {
+            for (_, maps) in placed.iter().filter(|(at, _)| !timed(at)) {
                 maps.remove_workers_from_model(key, &workers);
             }
         });

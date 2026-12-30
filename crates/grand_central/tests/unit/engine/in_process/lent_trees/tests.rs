@@ -32,6 +32,17 @@ pub(in crate::engine::in_process) struct Host {
     said: Mutex<Vec<String>>,
     panics: AtomicBool,
     held: Mutex<Vec<usize>>,
+    ahead: Ahead,
+}
+
+/// A step run once, the next time the trees ask for the key of the empty id.
+#[derive(Default)]
+struct Ahead(Mutex<Option<Box<dyn FnOnce() + Send>>>);
+
+impl std::fmt::Debug for Ahead {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Ahead")
+    }
 }
 
 impl Host {
@@ -65,6 +76,10 @@ impl TreeHost for Host {
     }
 
     fn unnamed_key(&self) -> &str {
+        let step = self.ahead.0.lock().take();
+        if let Some(step) = step {
+            step();
+        }
         UNKNOWN_MODEL_ID
     }
 
@@ -1035,31 +1050,51 @@ fn a_replaced_worker_is_held_under_the_ids_the_registry_knows() {
     assert_eq!(dropped(left), [""; 0], "one key for both ids");
 }
 
-/// `""` and `unknown` share a key, and each finds its stores by its own lifetime.
+/// `""` and `unknown` share a key, and each finds its stores by its own lifetime. A reload gives
+/// `unknown` new stores between the purge's read of the document and its walk.
 #[test]
 fn a_replaced_worker_leaves_the_stores_of_the_id_it_dropped() {
     let mut stated = document(1_000_000, 3_600);
-    let unknown = IndexSpec {
-        ttl_s: Some(60),
+    let lasting = |ttl_s| IndexSpec {
+        ttl_s: Some(ttl_s),
         ..stated.index["*"].clone()
     };
+    let (unknown, reloaded) = (lasting(60), lasting(120));
+    let mut later = stated.clone();
+    later.index.insert(UNKNOWN_MODEL_ID.to_owned(), reloaded);
     stated.index.insert(UNKNOWN_MODEL_ID.to_owned(), unknown);
-    let trees = owner(stated);
-    for model in ["", UNKNOWN_MODEL_ID] {
-        sent(&trees, model, &[A, B]);
+    let trees = Arc::new(owner(stated.clone()));
+    let sent_to_both = |trees: &LentTrees, model: &str| {
+        sent(trees, model, &[A, B]);
         for worker in [A, B] {
             placed(&trees.placement_map(model), 1, worker, Instant::now());
         }
+    };
+    for model in ["", UNKNOWN_MODEL_ID] {
+        sent_to_both(&trees, model);
     }
+    // The purge asks for the key of the empty id behind its read of the document.
+    let reloads = Arc::clone(&trees);
+    *trees.host.ahead.0.lock() = Some(Box::new(move || {
+        reloads.follow(later);
+        sent_to_both(&reloads, UNKNOWN_MODEL_ID);
+    }));
     let regular = |models: &[&str]| serving(WorkerType::Regular, models);
     let both = regular(&[UNKNOWN_MODEL_ID, ""]);
     trees.forget_the_removed(&replaced(both, regular(&[UNKNOWN_MODEL_ID])));
     assert!(holds(&trees, "", &[B]), "the stores of the id it dropped");
+    let kept = "those of the id it kept";
     assert!(
         holds(&trees, UNKNOWN_MODEL_ID, &[A, B]),
-        "those of the id it kept"
+        "{kept}, after the reload"
     );
     assert_eq!(held(&trees.placement_map(""), 1), [B]);
+    assert_eq!(held(&trees.placement_map(UNKNOWN_MODEL_ID), 1), [A, B]);
+    trees.follow(stated);
+    assert!(
+        holds(&trees, UNKNOWN_MODEL_ID, &[A, B]),
+        "{kept}, before it"
+    );
     assert_eq!(held(&trees.placement_map(UNKNOWN_MODEL_ID), 1), [A, B]);
 }
 
