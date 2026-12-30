@@ -187,6 +187,7 @@ fn allow_blank_line(arguments: Grammar) -> Grammar {
 
 fn may_be_empty(grammar: &Grammar) -> bool {
     match grammar {
+        Grammar::ConstString(text) => text.is_empty(),
         Grammar::Optional(_) | Grammar::Star(_) => true,
         Grammar::Sequence(elements) => elements.iter().all(may_be_empty),
         _ => false,
@@ -520,7 +521,7 @@ mod tests {
     }
 
     #[test]
-    fn a_strict_dsml_tool_that_takes_nothing_is_called_with_nothing() {
+    fn dsml_invokes_that_may_be_empty_allow_a_blank_line_and_required_ones_do_not() {
         let closed = value!({"type": "object", "properties": {}, "additionalProperties": false});
         let all_opt = value!({"type": "object", "properties": {"a": {"type": "string"}}});
         let required = value!({
@@ -528,11 +529,18 @@ mod tests {
             "properties": {"a": {"type": "string"}},
             "required": ["a"],
         });
+        let impossible = value!({
+            "type": "object",
+            "properties": {"a": {"type": "string", "enum": []}},
+            "required": ["a"],
+            "additionalProperties": false,
+        });
         for format in [
             formats::deepseek_v3_2(),
             formats::deepseek_v4(),
             formats::deepseek_v4_1(),
         ] {
+            let name = format.name();
             let tags = invokes(
                 &format,
                 &[
@@ -540,27 +548,43 @@ mod tests {
                     strict_tool("opt", all_opt.clone()),
                     strict_tool("req", required.clone()),
                     tool("free", all_opt.clone()),
+                    strict_tool("imp", impossible.clone()),
                 ],
             );
             assert_eq!(
                 tags[0]["content"],
                 value!({"type": "optional", "content": {"type": "const_string", "value": "\n"}}),
-                "{}",
-                format.name()
+                "{name}"
             );
-            assert_eq!(tags[1]["content"]["type"], "or", "{}", format.name());
+            assert_eq!(tags[1]["content"]["type"], "or", "{name}");
             assert_eq!(
                 tags[1]["content"]["elements"][0],
-                value!({"type": "const_string", "value": "\n"})
+                value!({"type": "const_string", "value": "\n"}),
+                "{name}"
             );
-            assert_eq!(tags[1]["content"]["elements"][1]["type"], "sequence");
-            assert_eq!(tags[2]["content"]["type"], "sequence", "{}", format.name());
-            assert_eq!(tags[3]["content"]["type"], "or", "{}", format.name());
+            assert_eq!(
+                tags[1]["content"]["elements"][1]["type"], "sequence",
+                "{name}"
+            );
+            assert_eq!(tags[2]["content"]["type"], "sequence", "{name}");
+            assert_eq!(tags[3]["content"]["type"], "or", "{name}");
             assert_eq!(
                 tags[3]["content"]["elements"][0],
-                value!({"type": "const_string", "value": "\n"})
+                value!({"type": "const_string", "value": "\n"}),
+                "{name}"
             );
-            assert_eq!(tags[3]["content"]["elements"][1]["type"], "star");
+            assert_eq!(tags[3]["content"]["elements"][1]["type"], "star", "{name}");
+            assert_eq!(tags[4]["content"]["type"], "or", "{name}");
+            assert_eq!(
+                tags[4]["content"]["elements"][0],
+                value!({"type": "const_string", "value": "\n"}),
+                "{name}"
+            );
+            assert_eq!(
+                tags[4]["content"]["elements"][1],
+                value!({"type": "sequence", "elements": [{"type": "const_string", "value": ""}]}),
+                "{name}"
+            );
         }
     }
 
