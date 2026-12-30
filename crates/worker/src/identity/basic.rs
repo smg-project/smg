@@ -1665,6 +1665,15 @@ impl BasicWorker {
         None
     }
 
+    /// Parent registration id of a rank worker expanded from ZMQ handshake discovery, if any.
+    #[cfg(feature = "workflow")]
+    pub fn zmq_group_id(&self) -> Option<&crate::registry::WorkerId> {
+        match &self.zmq_rank_discovery {
+            ZmqRankDiscovery::Expanded { id, .. } => Some(id),
+            ZmqRankDiscovery::Disabled | ZmqRankDiscovery::AwaitingHandshake => None,
+        }
+    }
+
     /// Active model-card override set by [`Worker::set_models`], or [`WorkerModels::Wildcard`] when
     /// unset.
     pub fn models_override(&self) -> Arc<WorkerModels> {

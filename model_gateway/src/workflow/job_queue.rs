@@ -57,6 +57,7 @@ pub enum Job {
     UpdateWorker {
         url: String,
         update: Box<WorkerUpdateRequest>,
+        worker_id: Option<String>,
         asker: WorkerJobAsker,
     },
     RefreshWorkerLabels {
@@ -236,7 +237,12 @@ impl From<WorkerJob> for Job {
                 asker,
                 expected_pool_tls_digest,
             },
-            WorkerJob::Update { url, update, asker } => Self::UpdateWorker { url, update, asker },
+            WorkerJob::Update { url, update, asker } => Self::UpdateWorker {
+                url,
+                update,
+                worker_id: None,
+                asker,
+            },
             WorkerJob::RefreshLabels { url, asker } => Self::RefreshWorkerLabels { url, asker },
             WorkerJob::Remove {
                 url,
@@ -712,15 +718,21 @@ impl JobHost for AppContext {
                     outcome => outcome,
                 }
             }
-            Job::UpdateWorker { url, update, asker } => {
+            Job::UpdateWorker {
+                url,
+                update,
+                worker_id,
+                asker,
+            } => {
                 let engines = workflow_engines(context)?;
 
-                let workflow_data = create_worker_update_workflow_data(
+                let mut workflow_data = create_worker_update_workflow_data(
                     url.to_string(),
                     (**update).clone(),
                     Arc::clone(context),
                     asker.clone(),
                 );
+                workflow_data.target_worker_id.clone_from(worker_id);
 
                 run_workflow(
                     &engines.worker_update,

@@ -2,7 +2,10 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use smg_worker::{
-    identity::{basic::Worker, endpoint::Endpoint},
+    identity::{
+        basic::{BasicWorker, Worker},
+        endpoint::Endpoint,
+    },
     registry::WorkerId,
     workflow::find_workers_by_url,
 };
@@ -37,6 +40,47 @@ impl StepExecutor<WorkerUpdateWorkflowData> for FindWorkerToUpdateStep {
             });
         }
 
+        let guards = write_guards(
+            &app_context.worker_registry,
+            &workers_to_update,
+            context.data.refresh_discovered_labels,
+        )?;
+
+        if let Some(target_id) = context.data.target_worker_id.as_deref() {
+            let requested_id = WorkerId::from_string(target_id.to_owned());
+            let group_reserved = app_context.worker_registry.get(&requested_id).is_none()
+                && app_context
+                    .worker_registry
+                    .get_id_by_url_or_reservation(worker_url)
+                    .as_ref()
+                    == Some(&requested_id);
+            let owned = workers_to_update
+                .iter()
+                .zip(&guards)
+                .all(|(worker, (found_id, _))| {
+                    *found_id == requested_id
+                        || (group_reserved
+                            && match worker
+                                .as_any()
+                                .downcast_ref::<BasicWorker>()
+                                .and_then(BasicWorker::zmq_group_id)
+                            {
+                                Some(group_id) => *group_id == requested_id,
+                                None => worker.dp_rank().is_some() && worker.url() != worker_url,
+                            })
+                });
+            if !owned {
+                return Err(WorkflowError::StepFailed {
+                    step_id: StepId::new("find_worker_to_update"),
+                    message: format!(
+                        "worker {} was replaced or removed since this update was queued, so no \
+                         worker was updated",
+                        Endpoint::redacted_str(worker_url)
+                    ),
+                });
+            }
+        }
+
         // The admin check read the workers when the request arrived; one may
         // have changed transport since, so a key is checked again here.
         if let Some(key) = context.data.config.api_key.as_deref() {
@@ -56,11 +100,7 @@ impl StepExecutor<WorkerUpdateWorkflowData> for FindWorkerToUpdateStep {
             Endpoint::redacted_str(worker_url)
         );
 
-        context.data.snapshot = Some(write_guards(
-            &app_context.worker_registry,
-            &workers_to_update,
-            context.data.refresh_discovered_labels,
-        )?);
+        context.data.snapshot = Some(guards);
 
         context.data.workers_to_update = Some(workers_to_update);
 

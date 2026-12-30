@@ -30,6 +30,7 @@ async fn find_with_key(mode: ConnectionMode) -> WorkflowResult<StepResult> {
             health: None,
         },
         worker_url: url.to_owned(),
+        target_worker_id: None,
         app_context: Some(app_context_for_tests(
             RouterConfig::builder().build_unchecked(),
             registry,

@@ -110,6 +110,8 @@ pub struct WorkerUpdateWorkflowData {
     pub config: ProtocolWorkerUpdateRequest,
     pub asker: WorkerJobAsker,
     pub worker_url: String,
+    #[serde(default)]
+    pub target_worker_id: Option<String>,
     #[serde(skip, default)]
     pub app_context: Option<Arc<AppContext>>,
     #[serde(skip, default)]

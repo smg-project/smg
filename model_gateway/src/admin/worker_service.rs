@@ -778,7 +778,7 @@ impl WorkerService {
         let url = existing.url().to_string();
         let shown_url = existing.redacted_url();
         validate_spec(&config)?;
-        self.check_key_for(&url, config.api_key.as_deref())?;
+        self.check_key_for(&url, Some(&existing), config.api_key.as_deref())?;
         Self::require_provider_router(&config)?;
 
         if existing.is_dp_aware() {
@@ -1006,17 +1006,23 @@ impl WorkerService {
         Ok(DeleteWorkerResult { worker_id, url })
     }
 
-    fn check_key_for(&self, url: &str, key: Option<&str>) -> Result<(), WorkerServiceError> {
+    fn check_key_for(
+        &self,
+        url: &str,
+        worker: Option<&Arc<dyn Worker>>,
+        key: Option<&str>,
+    ) -> Result<(), WorkerServiceError> {
         let Some(key) = key else {
             return Ok(());
         };
         check_worker_key(url, None, !key.is_empty())
-            .and_then(|()| {
-                find_workers_by_url(&self.worker_registry, url)
+            .and_then(|()| match worker {
+                Some(worker) => BasicWorkerBuilder::check_replacement_key(worker.as_ref(), key),
+                None => find_workers_by_url(&self.worker_registry, url)
                     .iter()
                     .try_for_each(|worker| {
                         BasicWorkerBuilder::check_replacement_key(worker.as_ref(), key)
-                    })
+                    }),
             })
             .map_err(|why| bad_request(why.to_owned()))
     }
@@ -1035,7 +1041,18 @@ impl WorkerService {
             .ok_or_else(|| WorkerServiceError::NotFound {
                 worker_id: worker_id_raw.to_string(),
             })?;
-        let worker = self.worker_registry.get_by_url(&url);
+        let worker = self.worker_registry.get(&worker_id);
+        if worker.is_none()
+            && self
+                .worker_registry
+                .get_id_by_url_or_reservation(&url)
+                .as_ref()
+                != Some(&worker_id)
+        {
+            return Err(WorkerServiceError::NotFound {
+                worker_id: worker_id_raw.to_string(),
+            });
+        }
         // Decided before the body is validated, as for a PUT, so reserved labels sent to a
         // discovered worker are told where to make the change.
         if let (Some(_), Some(worker)) = (&update.labels, &worker) {
@@ -1045,13 +1062,14 @@ impl WorkerService {
         update
             .check_grpc_key(&url)
             .map_err(|why| bad_request(why.to_owned()))?;
-        self.check_key_for(&url, update.api_key.as_deref())?;
+        self.check_key_for(&url, worker.as_ref(), update.api_key.as_deref())?;
         if let (Some(labels), Some(worker)) = (&update.labels, &worker) {
             validate_merged_labels(&worker.metadata().spec.labels, labels)?;
         }
         let job = Job::UpdateWorker {
             url: url.clone(),
             update: Box::new(update),
+            worker_id: Some(worker_id.as_str().to_owned()),
             asker: WorkerJobAsker::Api,
         };
         let job_queue = self.get_job_queue()?;

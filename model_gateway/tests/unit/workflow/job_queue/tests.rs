@@ -397,6 +397,7 @@ async fn a_run_reads_its_jobs_asker() {
             Job::UpdateWorker {
                 url: url.to_string(),
                 update: Box::new(serde_json::from_str("{}").unwrap()),
+                worker_id: None,
                 asker: WorkerJobAsker::Startup,
             },
             WorkerJobAsker::Startup,
@@ -633,6 +634,7 @@ async fn a_worker_jobs_result_names_its_worker_masked() {
         add(&first),
         add(&second),
         Job::UpdateWorker {
+            worker_id: None,
             asker: WorkerJobAsker::Api,
             url: first.clone(),
             update: Box::new(update),
@@ -2496,6 +2498,7 @@ async fn an_update_submitted_unless_registering_leaves_a_registrations_entry() {
     );
     let url = "http://w:8003";
     let update = || Job::UpdateWorker {
+        worker_id: None,
         asker: WorkerJobAsker::Api,
         url: url.to_string(),
         update: Box::new(WorkerUpdateRequest {
@@ -2552,6 +2555,7 @@ async fn an_update_submitted_unless_registering_leaves_a_registrations_entry() {
 
 fn an_update(url: &str) -> Job {
     Job::UpdateWorker {
+        worker_id: None,
         asker: WorkerJobAsker::Api,
         url: url.to_string(),
         update: Box::new(WorkerUpdateRequest {
