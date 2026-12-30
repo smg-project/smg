@@ -689,62 +689,106 @@ async fn a_dial_by_name_skips_a_held_address_and_opens_no_stream() {
 async fn serve_headers_then_stall(
     listener: tokio::net::TcpListener,
     headers_sent: oneshot::Sender<()>,
-) {
+    cancelled: oneshot::Sender<tokio::time::Instant>,
+) -> Result<(), String> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    let Ok((mut stream, _)) = listener.accept().await else {
-        std::future::pending::<()>().await;
-        return;
-    };
+    let (mut stream, _) = listener
+        .accept()
+        .await
+        .map_err(|e| format!("accept: {e}"))?;
     let mut preface = [0u8; 24];
-    if stream.read_exact(&mut preface).await.is_ok()
-        && stream.write_all(&[0, 0, 0, 4, 0, 0, 0, 0, 0]).await.is_ok()
-    {
-        let mut headers_sent = Some(headers_sent);
-        let mut frame = [0u8; 9];
-        while stream.read_exact(&mut frame).await.is_ok() {
-            let len = (usize::from(frame[0]) << 16)
-                | (usize::from(frame[1]) << 8)
-                | usize::from(frame[2]);
-            let mut payload = vec![0u8; len];
-            if stream.read_exact(&mut payload).await.is_err() {
-                break;
+    stream
+        .read_exact(&mut preface)
+        .await
+        .map_err(|e| format!("preface: {e}"))?;
+    stream
+        .write_all(&[0, 0, 0, 4, 0, 0, 0, 0, 0])
+        .await
+        .map_err(|e| format!("settings: {e}"))?;
+    let mut headers_sent = Some(headers_sent);
+    let mut cancelled = Some(cancelled);
+    let mut ping_stream = None;
+    let mut frame = [0u8; 9];
+    loop {
+        if let Err(e) = stream.read_exact(&mut frame).await {
+            if cancelled.is_some() {
+                return Err(format!("client disconnected before cancelling stream: {e}"));
             }
-            match (frame[3], frame[4]) {
-                (4, flags) if flags & 1 == 0 => {
-                    let _ = stream.write_all(&[0, 0, 0, 4, 1, 0, 0, 0, 0]).await;
-                }
-                (6, flags) if flags & 1 == 0 && payload.len() == 8 => {
-                    let _ = stream.write_all(&[0, 0, 8, 6, 1, 0, 0, 0, 0]).await;
-                    let _ = stream.write_all(&payload).await;
-                }
-                (1, _) => {
-                    let hpack = b"\x88\x0f\x10\x10application/grpc";
-                    let resp = [
-                        0,
-                        0,
-                        u8::try_from(hpack.len()).expect("header length"),
-                        1,
-                        4,
-                        frame[5] & 0x7f,
-                        frame[6],
-                        frame[7],
-                        frame[8],
-                    ];
-                    if stream.write_all(&resp).await.is_err()
-                        || stream.write_all(hpack).await.is_err()
-                    {
-                        break;
-                    }
-                    if let Some(tx) = headers_sent.take() {
-                        let _ = tx.send(());
-                    }
-                }
-                _ => {}
+            break;
+        }
+        let len =
+            (usize::from(frame[0]) << 16) | (usize::from(frame[1]) << 8) | usize::from(frame[2]);
+        let mut payload = vec![0u8; len];
+        if let Err(e) = stream.read_exact(&mut payload).await {
+            if cancelled.is_some() {
+                return Err(format!("client disconnected mid-frame: {e}"));
             }
+            break;
+        }
+        let sid = [frame[5] & 0x7f, frame[6], frame[7], frame[8]];
+        match (frame[3], frame[4]) {
+            (4, flags) if flags & 1 == 0 => {
+                if let Err(e) = stream.write_all(&[0, 0, 0, 4, 1, 0, 0, 0, 0]).await {
+                    if cancelled.is_some() {
+                        return Err(format!("settings ack: {e}"));
+                    }
+                    break;
+                }
+            }
+            (6, flags) if flags & 1 == 0 && payload.len() == 8 => {
+                if let Err(e) = stream.write_all(&[0, 0, 8, 6, 1, 0, 0, 0, 0]).await {
+                    if cancelled.is_some() {
+                        return Err(format!("ping ack header: {e}"));
+                    }
+                    break;
+                }
+                if let Err(e) = stream.write_all(&payload).await {
+                    if cancelled.is_some() {
+                        return Err(format!("ping ack payload: {e}"));
+                    }
+                    break;
+                }
+            }
+            (1, _) => {
+                ping_stream = Some(sid);
+                let hpack = b"\x88\x0f\x10\x10application/grpc";
+                let resp = [
+                    0,
+                    0,
+                    u8::try_from(hpack.len()).expect("header length"),
+                    1,
+                    4,
+                    sid[0],
+                    sid[1],
+                    sid[2],
+                    sid[3],
+                ];
+                stream
+                    .write_all(&resp)
+                    .await
+                    .map_err(|e| format!("response headers: {e}"))?;
+                stream
+                    .write_all(hpack)
+                    .await
+                    .map_err(|e| format!("response hpack: {e}"))?;
+                if let Some(tx) = headers_sent.take() {
+                    let _ = tx.send(());
+                }
+            }
+            (3, _) if ping_stream == Some(sid) => {
+                if let Some(tx) = cancelled.take() {
+                    let _ = tx.send(tokio::time::Instant::now());
+                }
+            }
+            (7, _) if cancelled.is_some() => {
+                return Err("client sent GOAWAY before cancelling stream".into());
+            }
+            _ => {}
         }
     }
     std::future::pending::<()>().await;
+    Ok(())
 }
 
 #[tokio::test]
@@ -755,17 +799,66 @@ async fn a_stalled_named_ping_times_out_and_allows_the_next_lookup() {
     let stalled_addr = listener.local_addr().expect("bound");
     let (_, _, a_addr) = serving_member("A", Vec::new()).await;
     let (b, b_table, _) = serving_member("B", Vec::new()).await;
-    let (b, _) = with_lookups(b, vec![Some(vec![stalled_addr]), Some(vec![a_addr])]);
+    let (membership_tx, mut membership_rx) = watch::channel(0u64);
+    let mut b = b
+        .with_membership_watch(Arc::new(membership_tx))
+        .with_init_peer_names(vec!["smg:39527".into()]);
+    let lookups = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&lookups);
+    let (started_tx, started_rx) = oneshot::channel();
+    let started = parking_lot::Mutex::new(Some(started_tx));
+    b.look_up = Box::new(move |_| {
+        let nth = count.fetch_add(1, Ordering::Relaxed);
+        if nth == 0 {
+            if let Some(tx) = started.lock().take() {
+                let _ = tx.send(tokio::time::Instant::now());
+            }
+            Box::pin(std::future::ready(Ok(vec![stalled_addr])))
+        } else {
+            Box::pin(std::future::ready(Ok(vec![a_addr])))
+        }
+    });
+    let sought = Arc::clone(&b.peers_sought);
     let (headers_tx, headers_rx) = oneshot::channel();
+    let (cancelled_tx, cancelled_rx) = oneshot::channel();
     run_beside(b, async {
         tokio::select! {
-            () = serve_headers_then_stall(listener, headers_tx) => {}
+            ended = serve_headers_then_stall(listener, headers_tx, cancelled_tx) => {
+                panic!("stalled peer stopped unexpectedly: {ended:?}");
+            }
             () = async {
+                let first_started = tokio::time::timeout(Duration::from_secs(5), started_rx)
+                    .await
+                    .expect("first lookup ran")
+                    .expect("started instant");
                 tokio::time::timeout(Duration::from_secs(5), headers_rx)
                     .await
                     .expect("the stalled peer sent response headers")
                     .expect("headers signal");
-                holds(&b_table, "A", 12).await;
+                let before_timeout =
+                    first_started + super::PING_TIMEOUT - Duration::from_millis(500);
+                assert!(
+                    tokio::time::timeout_at(before_timeout, membership_rx.changed())
+                        .await
+                        .is_err(),
+                    "first attempt ended before PING_TIMEOUT"
+                );
+                assert!(
+                    !sought.load(Ordering::Acquire),
+                    "sought before PING_TIMEOUT"
+                );
+                assert_eq!(lookups.load(Ordering::Relaxed), 1, "retried early");
+                let cancelled_at = tokio::time::timeout(Duration::from_secs(10), cancelled_rx)
+                    .await
+                    .expect("the stalled ping cancelled after PING_TIMEOUT")
+                    .expect("cancel instant");
+                assert!(
+                    cancelled_at.duration_since(first_started) >= super::PING_TIMEOUT,
+                    "cancelled after {:?}, before {:?}",
+                    cancelled_at.duration_since(first_started),
+                    super::PING_TIMEOUT
+                );
+                holds(&b_table, "A", 8).await;
             } => {}
         }
     })
@@ -903,7 +996,11 @@ async fn a_stop_drops_an_in_flight_lookup_while_a_round_still_dials() {
         drop(round_dial);
         drop(silent);
     };
-    let (ended, ()) = tokio::join!(b.event_loop(signal), scenario);
+    let (ended, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(b.event_loop(signal), scenario)
+    })
+    .await
+    .expect("the loop stopped after the round's dial ended");
     ended.expect("a clean stop");
 }
 
