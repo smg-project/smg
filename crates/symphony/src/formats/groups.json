@@ -145,7 +145,6 @@
   {"model": "tencent/Hy4-preview", "also": [], "table": "hy4", "opener": null, "after": null},
   {"model": "thu-coai/IF-CRITIC-14B", "also": ["IF-CRITIC-Checklist-Generator-14B", "xlangai/AgentTrek-1.0-32B"], "table": "qwen2.5", "opener": null, "after": null},
   {"model": "thinkingmachines/Inkling", "also": ["Inkling-Small", "Inkling-NVFP4"], "table": "inkling", "opener": null, "after": null},
-  {"model": "thinkingmachines/Inkling-2-Mini", "also": [], "table": "inkling2", "opener": null, "after": null},
   {"model": "thinkingmachines/Inkling-2-Small", "also": ["Inkling-2-Small-MXFP8"], "table": "inkling2", "opener": null, "after": null},
   {"model": "internlm/Intern-Decision-0.8B", "also": ["Intern-Decision-2B"], "table": "qwen3_tagged", "opener": null, "after": null},
   {"model": "internlm/Intern-Decision-4B", "also": [], "table": "qwen3_tagged", "opener": null, "after": null},
