@@ -3,7 +3,7 @@ use std::{collections::HashMap, sync::Arc, time::Duration};
 use async_trait::async_trait;
 use smg_worker::{
     connection::{
-        engine::{EngineConnection, EngineConnector, ZmqLink},
+        engine::{EngineConnectError, EngineConnection, EngineConnector, ZmqLink},
         http_client::{WorkerHttpClientCache, WorkerHttpClientSettings},
     },
     identity::{
@@ -79,8 +79,8 @@ impl EngineConnector for NoConnection {
         &self,
         _: &str,
         _: RuntimeType,
-    ) -> Result<Arc<dyn EngineConnection>, String> {
-        Err("no connection".to_owned())
+    ) -> Result<Arc<dyn EngineConnection>, EngineConnectError> {
+        Err(EngineConnectError::failed("no connection"))
     }
 
     async fn connect_zmq(&self, _: ZmqLink) -> Result<Arc<dyn EngineConnection>, String> {

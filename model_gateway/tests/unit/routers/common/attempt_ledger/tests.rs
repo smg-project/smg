@@ -2,7 +2,10 @@ use std::time::Duration;
 
 use axum::response::IntoResponse;
 use smg_worker::{
-    health::circuit_breaker::{CircuitBreakerConfig, CircuitState},
+    health::{
+        circuit_breaker::{CircuitBreakerConfig, CircuitState},
+        resilience::ResolvedResilience,
+    },
     test_support::no_health_check,
 };
 
@@ -56,6 +59,80 @@ fn successes_and_capacity_pushback_pass_through_unchanged() {
     ledger.record_outcome(worker.as_ref(), 503);
     ledger.record_outcome(worker.as_ref(), 429);
     assert_eq!(worker.circuit_breaker_state(), CircuitState::Closed);
+}
+
+#[test]
+fn a_typed_failure_charges_once_regardless_of_configured_status_codes() {
+    let make = |retryable: Option<&[u16]>, capacity: Option<&[u16]>| -> Arc<dyn Worker> {
+        let mut resilience = ResolvedResilience::default();
+        if let Some(codes) = retryable {
+            resilience.retryable_status_codes = codes.iter().copied().collect();
+        }
+        if let Some(codes) = capacity {
+            resilience.capacity_status_codes = codes.iter().copied().collect();
+        }
+        Arc::new(
+            BasicWorkerBuilder::new("grpc://w1:8080")
+                .resilience(resilience)
+                .circuit_breaker_config(CircuitBreakerConfig {
+                    failure_threshold: 2,
+                    success_threshold: 1,
+                    timeout_duration: Duration::from_secs(60),
+                    window_duration: Duration::from_secs(60),
+                })
+                .health_config(no_health_check())
+                .build(),
+        )
+    };
+
+    for (label, retryable, capacity) in [
+        ("default", None, None),
+        ("retryable-503", Some(&[503][..]), None),
+        ("retryable-502", Some(&[502][..]), None),
+        ("retryable-empty", Some(&[][..]), None),
+        ("capacity-503", None, Some(&[503][..])),
+        ("capacity-502", None, Some(&[502][..])),
+    ] {
+        let w = make(retryable, capacity);
+        let mut failure = (StatusCode::SERVICE_UNAVAILABLE, "connect").into_response();
+        mark_pending_failure(&mut failure, &w);
+
+        let first = AttemptLedger::default();
+        first.charge_pending(&failure);
+        first.charge_pending(&failure);
+        first.charges().record_failure(w.as_ref());
+        assert_eq!(w.circuit_breaker_state(), CircuitState::Closed, "{label}");
+
+        let second = AttemptLedger::default();
+        second.charge_pending(&failure);
+        assert_eq!(w.circuit_breaker_state(), CircuitState::Open, "{label}");
+
+        // Ingress settlement (without an AttemptLedger) also counts a failure, never a success.
+        let ingress = make(retryable, capacity);
+        let mut ingress_resp = (StatusCode::SERVICE_UNAVAILABLE, "connect").into_response();
+        mark_pending_failure(&mut ingress_resp, &ingress);
+        charge_pending(&ingress_resp);
+        assert_eq!(
+            ingress.circuit_breaker_state(),
+            CircuitState::Closed,
+            "{label} ingress 1"
+        );
+        charge_pending(&ingress_resp);
+        assert_eq!(
+            ingress.circuit_breaker_state(),
+            CircuitState::Open,
+            "{label} ingress 2"
+        );
+    }
+
+    // A status failure and a typed failure in the same request still charge once.
+    let mixed = make(Some(&[503]), None);
+    let mut pending = (StatusCode::SERVICE_UNAVAILABLE, "connect").into_response();
+    mark_pending_failure(&mut pending, &mixed);
+    let ledger = AttemptLedger::default();
+    ledger.record_outcome(mixed.as_ref(), 503);
+    ledger.charge_pending(&pending);
+    assert_eq!(mixed.circuit_breaker_state(), CircuitState::Closed);
 }
 
 #[test]
