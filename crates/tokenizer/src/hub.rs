@@ -11,7 +11,7 @@ use hf_hub::{
     Cache, Repo, RepoType,
 };
 
-use crate::factory::Readings;
+use crate::factory::{Readings, TOKENIZER_COMPAT_CHAT_TEMPLATE};
 
 /// hf-hub's from_env() reads only the token file, not HF_TOKEN, so this env var is read explicitly
 /// for CI environments.
@@ -380,7 +380,7 @@ fn without_nested_copies(files: Vec<&Siblings>) -> Vec<&Siblings> {
     files
         .into_iter()
         .filter(|sib| {
-            sib.rfilename == "tokenizer-compat/chat_template.jinja"
+            sib.rfilename == TOKENIZER_COMPAT_CHAT_TEMPLATE
                 || !Path::new(sib.rfilename.as_str())
                     .ancestors()
                     .skip(1)

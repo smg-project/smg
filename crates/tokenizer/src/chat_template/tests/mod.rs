@@ -3631,6 +3631,58 @@ effort={{ effort }}:{{ messages[0]['content'] }}:<think>{% if effort == 'off' %}
 }
 
 #[test]
+fn qwen4_detector_requires_template_refusal_not_runtime_failure() {
+    const BROKEN_MEDIUM: &str = "\
+{%- set reasoning_effort = reasoning_effort | default('high') -%}\
+{%- if reasoning_effort == 'medium' -%}{{ reasoning_effort | no_such_filter }}\
+{%- elif reasoning_effort not in ('xhigh', 'high', 'low', 'off') -%}\
+{{- raise_exception('Unexpected reasoning effort ' ~ reasoning_effort) -}}\
+{%- endif -%}effort={{ reasoning_effort }}";
+
+    let state = ChatTemplateState::new(Some(BROKEN_MEDIUM.to_string())).unwrap();
+    assert!(state.native_reasoning_effort_values().is_empty());
+    let messages = [serde_json::json!({"role": "user", "content": "hi"})];
+    let kwargs = HashMap::from([("reasoning_effort".to_string(), serde_json::json!("medium"))]);
+    assert!(state
+        .apply(
+            &messages,
+            ChatTemplateParams {
+                add_generation_prompt: true,
+                template_kwargs: Some(&kwargs),
+                ..Default::default()
+            },
+        )
+        .is_err());
+}
+
+#[test]
+fn qwen4_detector_skips_templates_that_accept_ultra() {
+    const WITH_ULTRA: &str = "\
+{%- set reasoning_effort = reasoning_effort | default('high') -%}\
+{%- if reasoning_effort not in ('ultra', 'xhigh', 'high', 'low', 'off') -%}\
+{{- raise_exception('Unexpected reasoning effort ' ~ reasoning_effort) -}}\
+{%- endif -%}effort={{ reasoning_effort }}";
+
+    let state = ChatTemplateState::new(Some(WITH_ULTRA.to_string())).unwrap();
+    assert!(state.native_reasoning_effort_values().is_empty());
+    let messages = [serde_json::json!({"role": "user", "content": "hi"})];
+    let kwargs = HashMap::from([("reasoning_effort".to_string(), serde_json::json!("ultra"))]);
+    assert_eq!(
+        state
+            .apply(
+                &messages,
+                ChatTemplateParams {
+                    add_generation_prompt: true,
+                    template_kwargs: Some(&kwargs),
+                    ..Default::default()
+                },
+            )
+            .unwrap(),
+        "effort=ultra"
+    );
+}
+
+#[test]
 fn prepared_tools_tojson_cache_separates_marked_and_unmarked_templates() {
     let specs = [crate::native::Added::plain("<|im_start|>".to_owned(), 1)];
     let controls = AddedTokens::build(&specs).unwrap().unwrap();

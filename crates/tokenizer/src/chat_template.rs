@@ -96,6 +96,7 @@ const QWEN4_EFFORT_ON_VALUES: &[&str] =
     &["minimal", "low", "medium", "high", "xhigh", "max", "ultra"];
 const QWEN4_EFFORT_OFF_VALUES: &[&str] = &["none", "off"];
 
+/// Maps an OpenAI or Qwen4 `reasoning_effort` word to Qwen4's native level.
 fn map_qwen4_effort(value: &JsonValue) -> Option<&'static str> {
     match value.as_str()? {
         "none" | "off" => Some("off"),
@@ -1084,7 +1085,7 @@ pub struct ChatTemplateParams<'a> {
     /// Resolved thinking preference. When `Some`, `apply` sets the template's
     /// own thinking-toggle key (`enable_thinking`/`thinking`, per detection) to
     /// this value as a default. An explicit `template_kwargs` entry for that
-    /// key still wins.
+    /// key still wins, as does a mapped Qwen4 `reasoning_effort` word.
     pub thinking: Option<bool>,
     /// The instant the template's `strftime_now` writes, for a render that
     /// must come out the same each time; `None` is the clock (see
@@ -6607,6 +6608,9 @@ pub struct ChatTemplateState {
     /// template's thinking ahead of its boolean switch (DeepSeek-V4.1's), as
     /// its renders show.
     thinking_mode_words: bool,
+    /// Whether the template accepts Qwen4's `reasoning_effort` words (`off`,
+    /// `low`, `high`, `xhigh`) and refuses the mapped OpenAI words (`none`,
+    /// `minimal`, `medium`, `max`, `ultra`).
     qwen4_efforts: bool,
     /// Whether the template injects `<think>` in the generation prompt.
     think_in_prefill: bool,
@@ -6763,6 +6767,8 @@ impl ChatTemplateState {
                     tool_use_enable_thinking_alias = tool_use.enable_thinking_alias,
                     default_thinking_mode_words = state.thinking_mode_words,
                     tool_use_thinking_mode_words = tool_use.thinking_mode_words,
+                    default_qwen4_efforts = state.qwen4_efforts,
+                    tool_use_qwen4_efforts = tool_use.qwen4_efforts,
                     default_think_in_prefill = state.think_in_prefill,
                     tool_use_think_in_prefill = tool_use.think_in_prefill,
                     default_prefill_opens_think_block = state.prefill_opens_think_block,
@@ -6827,6 +6833,8 @@ impl ChatTemplateState {
                             processor_enable_thinking_alias = processor.enable_thinking_alias,
                             tool_use_thinking_mode_words = tool_use.thinking_mode_words,
                             processor_thinking_mode_words = processor.thinking_mode_words,
+                            tool_use_qwen4_efforts = tool_use.qwen4_efforts,
+                            processor_qwen4_efforts = processor.qwen4_efforts,
                             tool_use_think_in_prefill = tool_use.think_in_prefill,
                             processor_think_in_prefill = processor.think_in_prefill,
                             tool_use_prefill_opens_think_block = tool_use.prefill_opens_think_block,
@@ -6876,6 +6884,8 @@ impl ChatTemplateState {
                     processor_enable_thinking_alias = processor.enable_thinking_alias,
                     default_thinking_mode_words = state.thinking_mode_words,
                     processor_thinking_mode_words = processor.thinking_mode_words,
+                    default_qwen4_efforts = state.qwen4_efforts,
+                    processor_qwen4_efforts = processor.qwen4_efforts,
                     default_think_in_prefill = state.think_in_prefill,
                     processor_think_in_prefill = processor.think_in_prefill,
                     default_prefill_opens_think_block = state.prefill_opens_think_block,
@@ -7180,30 +7190,23 @@ impl ChatTemplateState {
         }
 
         let mut params = params;
-        let mapped_kwargs = if self.qwen4_efforts {
-            params
-                .template_kwargs
-                .and_then(|kwargs| kwargs.get("reasoning_effort"))
-                .and_then(map_qwen4_effort)
-                .and_then(|effort| {
-                    params.thinking = None;
-                    let unchanged = params
-                        .template_kwargs
-                        .and_then(|kwargs| kwargs.get("reasoning_effort"))
-                        .and_then(JsonValue::as_str)
-                        == Some(effort);
-                    (!unchanged).then(|| {
-                        let mut kwargs = params.template_kwargs.cloned().unwrap_or_default();
-                        kwargs.insert(
-                            "reasoning_effort".to_string(),
-                            JsonValue::String(effort.to_string()),
-                        );
-                        kwargs
-                    })
-                })
-        } else {
-            None
-        };
+        let mut mapped_kwargs = None;
+        let sent_effort = params
+            .template_kwargs
+            .filter(|_| self.qwen4_efforts)
+            .and_then(|kwargs| kwargs.get("reasoning_effort"));
+        if let Some(effort) = sent_effort.and_then(map_qwen4_effort) {
+            // The effort outranks the typed toggle, matching parser arming.
+            params.thinking = None;
+            if sent_effort.and_then(JsonValue::as_str) != Some(effort) {
+                let mut kwargs = params.template_kwargs.cloned().unwrap_or_default();
+                kwargs.insert(
+                    "reasoning_effort".to_string(),
+                    JsonValue::String(effort.to_string()),
+                );
+                mapped_kwargs = Some(kwargs);
+            }
+        }
         if let Some(kwargs) = mapped_kwargs.as_ref() {
             params.template_kwargs = Some(kwargs);
         }
@@ -8256,6 +8259,8 @@ impl ChatTemplateState {
         })
     }
 
+    /// Probes whether the template accepts Qwen4's native efforts distinctly
+    /// and refuses the mapped OpenAI words through `raise_exception`.
     fn uses_qwen4_efforts(&self) -> bool {
         if self.env.is_none() || !self.reads("reasoning_effort") {
             return false;
@@ -8273,26 +8278,26 @@ impl ChatTemplateState {
                 now: Some(now),
                 ..Default::default()
             };
-            self.apply(&messages, params).ok()
+            self.apply(&messages, params)
         };
-        let Some(off) = render("off") else {
+        let Ok(off) = render("off") else {
             return false;
         };
-        let Some(low) = render("low") else {
+        let Ok(low) = render("low") else {
             return false;
         };
-        let Some(high) = render("high") else {
+        let Ok(high) = render("high") else {
             return false;
         };
-        let Some(xhigh) = render("xhigh") else {
+        let Ok(xhigh) = render("xhigh") else {
             return false;
         };
         off != low
             && low != high
             && high != xhigh
-            && ["none", "minimal", "medium", "max"]
+            && ["none", "minimal", "medium", "max", "ultra"]
                 .into_iter()
-                .all(|effort| render(effort).is_none())
+                .all(|effort| render(effort).is_err_and(|err| TemplateRefusal::is(&err)))
     }
 
     /// The answers read from the template's behaviour once its environment

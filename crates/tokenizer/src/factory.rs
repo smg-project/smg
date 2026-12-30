@@ -304,6 +304,8 @@ fn is_likely_sentencepiece(buffer: &[u8]) -> bool {
     false
 }
 
+pub(crate) const TOKENIZER_COMPAT_CHAT_TEMPLATE: &str = "tokenizer-compat/chat_template.jinja";
+
 /// `chat_template.jinja` outranks the config's `chat_template`, as in transformers;
 /// `chat_template.json` is the processor's legacy file and serves only a config without one.
 pub fn discover_chat_template_in_dir(dir: &Path) -> Option<String> {
@@ -336,7 +338,7 @@ pub fn discover_chat_template_in_dir(dir: &Path) -> Option<String> {
         }
     }
 
-    let compat_jinja_path = dir.join("tokenizer-compat").join("chat_template.jinja");
+    let compat_jinja_path = dir.join(TOKENIZER_COMPAT_CHAT_TEMPLATE);
     if compat_jinja_path.is_file() {
         return compat_jinja_path.to_str().map(|s| s.to_string());
     }

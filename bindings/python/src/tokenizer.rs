@@ -688,6 +688,13 @@ fn fingerprint(
     if encoding.is_file() {
         files.push(("encoding/encoding.py".to_string(), encoding));
     }
+    let compat_template = dir.join("tokenizer-compat").join("chat_template.jinja");
+    if compat_template.is_file() {
+        files.push((
+            "tokenizer-compat/chat_template.jinja".to_string(),
+            compat_template,
+        ));
+    }
     files.sort();
     for (name, path) in files {
         field(&name, &read(&path)?);
@@ -1367,7 +1374,17 @@ mod tests {
         assert_ne!(edited, first);
         fs::create_dir(dir.path().join("encoding")).expect("encoding dir");
         fs::write(dir.path().join("encoding").join("encoding.py"), "x").expect("encoding");
-        assert_ne!(digest(Some("m")), edited);
+        let with_encoding = digest(Some("m"));
+        assert_ne!(with_encoding, edited);
+        let compat = dir.path().join("tokenizer-compat");
+        fs::create_dir(&compat).expect("compat dir");
+        fs::write(compat.join("chat_template.jinja"), "v1").expect("compat template");
+        let with_compat = digest(Some("m"));
+        assert_ne!(with_compat, with_encoding);
+        fs::write(compat.join("tokenizer.json"), "{}").expect("nested copy");
+        assert_eq!(digest(Some("m")), with_compat);
+        fs::write(compat.join("chat_template.jinja"), "v2").expect("compat template edit");
+        assert_ne!(digest(Some("m")), with_compat);
         let file = |name: &str| {
             let path = dir.path().join(name);
             fingerprint(path.to_str().expect("utf-8"), None, Some("m"))
