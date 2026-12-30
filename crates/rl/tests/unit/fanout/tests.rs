@@ -380,7 +380,10 @@ async fn cache_flush_hook_uses_keyed_dp_lookup_defaults_update_weights_and_skips
         axum::routing::any(|| async {
             (
                 StatusCode::OK,
-                [(http::header::CONTENT_TYPE, "Application/JSON")],
+                [(
+                    http::header::CONTENT_TYPE,
+                    "Application/Problem+JSON; charset=utf-8",
+                )],
                 r#"{"success":false}"#,
             )
         }),
