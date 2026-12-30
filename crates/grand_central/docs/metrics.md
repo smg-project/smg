@@ -620,6 +620,26 @@ It is read from the engine at each scrape.
 
 - The standalone controller publishes it on its own metrics page, as [its table of series](#the-services-metrics) says.
 
+### Copies of a shadow
+
+`smg_mirror_dropped_total{binding,reason}` counts requests whose copy a gateway did not send, or whose copy ended early, under a binding's [`shadow`](policy-spec.md#a-shadow).
+A copy that was sent counts in `smg_worker_requests_total` of the worker that got it.
+
+`binding` is the binding's position in the policy spec from 0.
+`15` stands for every binding from the sixteenth on.
+
+| `reason` | What happened |
+|---|---|
+| `too_many` | 1,024 copies were in flight. |
+| `too_many_bytes` | The bodies and prompts that the copies hold would pass 64 MiB. |
+| `no_worker` | No worker of the `shadow` can take a request. |
+| `refused` | The profile refused the copy, or the request names a live worker. |
+| `send_failed` | The worker did not answer, or its answer broke off or passed the time limit. |
+| `worker_changed` | The worker left while the copy ran, or was registered again. |
+| `unjudged` | The request holds more than [what is copied](policy-spec.md#a-shadow), as media or a tool that the server runs, or its route has no copies. |
+| `inference_pool` | The request belongs to an `InferencePool`. |
+| `worker_edit` | The gateway edits the body for one worker's rank. |
+
 ### Faults of the engine
 
 `smg_policy_faults_total{kind}` counts panics the engine held and counted.

@@ -12,18 +12,30 @@ use crate::{kv_events::event_monitor::KvEventMonitor, observability::metrics::Me
 
 pub(crate) type LentTrees = engine::LentTrees<Host>;
 
+/// The copies' trees: no gauge shows their size, for each is the live trees' own.
+pub(crate) type CopyTrees = engine::LentTrees<Host<false>>;
+
 pub(crate) type EngineCaches = engine::EngineCaches<KvEventMonitor, Host>;
 
 #[derive(Debug, Default)]
-pub(crate) struct Host;
+pub(crate) struct Host<const SHOWN: bool = true>;
 
-impl TreeHost for Host {
+impl<const SHOWN: bool> TreeHost for Host<SHOWN> {
     fn hold_to_size(&self, trees: &ModelTrees, max_size: usize, ttl: Duration) {
-        evict_trees(trees, max_size, ttl);
+        if SHOWN {
+            return evict_trees(trees, max_size, ttl);
+        }
+        trees.evict_idle(ttl, Instant::now());
+        trees.evict_string_trees(max_size, |_, _| {});
+        trees.evict_token_trees(max_size, |_, _| {});
     }
 
     fn sweep(&self, maps: &ModelPlacements, ttl: Duration, now: Instant) {
-        CacheAwarePolicy::sweep_placement_index(maps, ttl, now);
+        if SHOWN {
+            CacheAwarePolicy::sweep_placement_index(maps, ttl, now);
+        } else {
+            maps.sweep(ttl, now, |_, _| {});
+        }
     }
 
     /// Retiring a store stops the pass that refreshed its gauges. Clear them on retirement.

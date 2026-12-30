@@ -155,6 +155,51 @@ fn a_store_that_is_let_go_leaves_its_models_gauges_at_nothing() {
 }
 
 #[test]
+fn the_copies_trees_and_maps_are_held_to_their_bounds_and_show_no_size() {
+    use crate::observability::metrics::test_support::render_with_recorder;
+
+    let trees = ModelTrees::new(16);
+    let (text, tokens) = (
+        trees.string_tree_or_new(MODEL),
+        trees.token_tree_or_new(MODEL),
+    );
+    text.insert_text(&"x".repeat(64), "http://a:1");
+    tokens.insert_tokens(&head(1), "http://a:1");
+    let maps = ModelPlacements::new();
+    let map = maps.get_or_new(MODEL);
+    placed(&map, 1, "http://a:1", Instant::now());
+    let shown = render_with_recorder(|| {
+        Host::<true>.hold_to_size(&trees, 1_000_000, Duration::MAX);
+        Host::<true>.sweep(&maps, Duration::from_secs(60), Instant::now());
+    });
+    for series in [
+        "smg_cache_tree_chars",
+        "smg_cache_tree_tokens",
+        "smg_cache_placement_entries",
+    ] {
+        assert!(shown.contains(series), "{series}:\n{shown}");
+    }
+
+    let later = Instant::now() + Duration::from_secs(61);
+    let copies = render_with_recorder(|| {
+        Host::<false>.hold_to_size(&trees, 1_000_000, Duration::MAX);
+        assert_ne!((text.total_char_size(), tokens.total_token_size()), (0, 0));
+        Host::<false>.hold_to_size(&trees, 0, Duration::MAX);
+        Host::<false>.sweep(&maps, Duration::from_secs(60), later);
+    });
+    assert!(!copies.contains("smg_cache"), "{copies}");
+    assert_eq!((text.total_char_size(), tokens.total_token_size()), (0, 0));
+    assert!(map.is_empty());
+
+    text.insert_text(&"x".repeat(64), "http://a:1");
+    tokens.insert_tokens(&head(1), "http://a:1");
+    for _ in 0..2 {
+        Host::<false>.hold_to_size(&trees, 1_000_000, Duration::ZERO);
+    }
+    assert_eq!((text.total_char_size(), tokens.total_token_size()), (0, 0));
+}
+
+#[test]
 fn the_monitors_index_and_block_size_are_read_through_the_one_object() {
     let monitor = Arc::new(KvEventMonitor::new());
     let index = Arc::new(KvIndex::chain());
@@ -292,7 +337,7 @@ fn a_stores_timer_drops_a_holder_past_its_lifetime_by_the_classic_sweep() {
 
 #[test]
 fn the_empty_model_name_is_kept_under_the_classic_policys_name() {
-    assert_eq!(Host.unnamed_key(), UNKNOWN_MODEL_ID);
+    assert_eq!(Host::<true>.unnamed_key(), UNKNOWN_MODEL_ID);
     let trees = owner(document(1_000, 0));
     let unnamed = trees.token_tree("");
     assert!(Arc::ptr_eq(&unnamed, &trees.token_tree(UNKNOWN_MODEL_ID)));
@@ -307,7 +352,7 @@ fn the_owners_other_words_are_this_gateways_lines_at_their_levels() {
     use crate::observability::logging::test_support::every_line;
     let logs = every_line();
     drop(owner(document(1_000, 0)));
-    Host.says(TreeWord::PurgePanicked);
+    Host::<true>.says(TreeWord::PurgePanicked);
     const LINES: [&str; 2] = [
         "DEBUG smg::policies::lent_trees: No runtime is entered: no task takes a worker that leaves out of the lent trees and placement maps",
         "ERROR smg::policies::lent_trees: A purge of the lent trees and placement maps panicked: no worker that leaves is taken out of them from here on",

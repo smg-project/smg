@@ -1454,7 +1454,7 @@ struct ServingArgs {
     /// (text-routing policy without a routing hint, body-mutating worker,
     /// WASM request hooks, missing Content-Length, PD/batch backends) always
     /// buffers, bounded by max-payload-size; an eligible request buffers up
-    /// to this many bytes when router retries are enabled, and otherwise
+    /// to this many bytes under router retries or a `shadow`, and otherwise
     /// streams to the worker verbatim — forfeiting router-level retries. A
     /// streamed request reaches the worker as the client sent it: JSON
     /// validation defers to the worker, and the provider profile's request

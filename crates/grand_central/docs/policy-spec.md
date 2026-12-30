@@ -2735,9 +2735,14 @@ bindings:
 bindings[0].shadow: sending a request's copy to other workers is not in this build
 ```
 
-**No SMG gateway sends copies yet.**
-A gateway and the standalone controller refuse the field in these words.
-A program that embeds the engine can send them: [The embedding page](embedding.md#keys-and-compare-profiles-a-hosts-calls) says how.
+An SMG gateway sends the copies of requests that its HTTP router places on single workers.
+The words above are what a program that sends none answers.
+That is a gateway under a controller, one whose only router serves gRPC workers, pairs or a provider, and the standalone controller.
+A program that embeds the engine can send copies too: [The embedding page](embedding.md#keys-and-compare-profiles-a-hosts-calls) says how.
+
+With `--api-key`, a worker that the gateway's flags or its discovery name is registered with that key, which is the one that clients send.
+So a worker of the `shadow` gets it with each copy.
+To keep it from such a worker, register the worker by `POST /workers` with a key of its own.
 
 - No worker is on both sides.
   The `labels` of every binding and the `labels` of every `shadow` give one key two different values, as `lane=live` and `lane=trial` do.
@@ -2750,13 +2755,80 @@ A program that embeds the engine can send them: [The embedding page](embedding.m
 - The copies are placed by the binding's own profile and sessions rule, with session pins of their own.
   They are under no admission.
 
-- A copy carries its request's headers.
+- A copy is placed by its request's headers.
   Where a [target entry](#the-requests-key) holds the request to a live worker, the copy names that worker too, and is refused.
 
 - No worker [reads a cached prefix](route-by-cache.md#read-a-prefix-from-another-worker) from a worker of the other side.
 
 - A `shadow` stands on a `single` binding, with no `canary` and no `override: allowed`.
   Every binding of its spec matches by the model alone.
+
+**What a gateway does with a copy.**
+
+- It starts the copy as it sends the live request, and the live request waits for nothing of it.
+  A retry of the live request sends no second copy.
+
+- At most 1,024 copies are in flight, and they hold at most 64 MiB of bodies and prompts.
+  A copy past either bound is dropped at once.
+
+- The copy's answer is read to its end and thrown away, also where the client has left.
+  It is cut at the time limit of the gateway's requests, `--request-timeout-secs`.
+
+- The copy counts for no rate limit, no tenant and no series of the live requests.
+  Its worker's own load, breaker and request count hold it.
+
+- The client's `Authorization` is not in the copy, and neither are its trace headers.
+  The copy carries the key that its worker is registered with, or none.
+  `x-request-id` stays, so the two answers can be matched.
+
+- A dropped copy is counted by its reason in [`smg_mirror_dropped_total`](metrics.md#copies-of-a-shadow).
+
+**Which requests get a copy.**
+
+- **Text alone:** chat, `/v1/messages`, completions and `/generate` over HTTP, with text or token ids, sampling, and a response format.
+
+- **Tools that the client runs:** a chat tool of the type `function`, and a tool of `/v1/messages` that is `custom` or has no type.
+  Their calls and their results as text go along.
+
+- **What a coding agent sends with each request:** the model's thinking, `metadata.user_id`, `output_config`, `safeguards`, and the edit of `context_management` that clears earlier thinking.
+
+- **Nothing else is copied**, and each such request counts as `unjudged` in [`smg_mirror_dropped_total`](metrics.md#copies-of-a-shadow).
+  Read that counter first: it says how much of the traffic the second set does not see.
+
+- Requests with media get no copy yet, whether the file is in the body or named by a URL or an id.
+
+- **An agent that uses the server's own tools is not mirrored.**
+  Web search, code execution, an MCP server or a `container` in the body keeps the request on the live side.
+  So the token in an MCP server's entry does not reach the second set.
+
+- A field that is not on the gateway's list keeps the request on the live side too, at any depth.
+  Examples are a session, an adapter, a cache that another worker holds, `logit_bias`, and a grammar or another field that only one engine knows.
+
+- Embeddings, rerank, classify, Responses, decisions, `/v1/systemone` and token counts get none, and neither does a request of an `InferencePool`.
+  Each is counted.
+
+- gRPC requests, realtime sessions and audio uploads get none, and are not counted yet.
+  Nor is a body over `--max-buffered-request-bytes`, which the gateway passes on unread.
+
+- Under a `shadow` the gateway reads every smaller body whole before it sends it, also where no retries are configured.
+
+**When something changes.**
+
+- A live edit of `percent` takes force at the next request.
+  So does an edit of what no copy is placed by: the live `labels`, an admission, a tenant, or another binding with its profile.
+
+- A gateway reads the rest at its start: restart it to take such an edit.
+  It refuses an edit that adds a `shadow`, takes one out or changes its `labels`.
+
+- It also refuses one that changes the binding's `match`, profile or sessions rule, or a part that all bindings share, as the `view` or the `index`.
+
+- A flush of a worker's cache does not reach the copies' own record of sent prompts.
+  The next copies may be placed by a prefix that the worker no longer holds.
+
+- To swap the two sets, take the `shadow` out on every gateway first, and then write the new one.
+
+- A worker that is registered again with other labels gets no new copy, and the copies it runs are closed within about a second.
+  Drain a live worker before you give it the labels of the `shadow`: its live requests may still run there.
 
 ### A canary profile
 
