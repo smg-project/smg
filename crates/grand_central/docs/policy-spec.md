@@ -2750,8 +2750,11 @@ A worker is a shadow worker when it registers with the label `smg.ai/shadow`, wh
   What the gateway takes from all workers of a model, such as limits, aliases and loads, leaves it out.
 
 - Give the label by `POST /workers`, once every gateway of a mesh knows it.
-  Discovery does not read it from a pod.
-  A worker found that way is a live one, and so is any worker to an older gateway.
+  To an older gateway any worker is a live one.
+  Discovery does not read the label from a pod, and leaves a shadow worker at an address that it finds.
+
+- To make it a live worker, `PUT` it without the label, or remove it and register it again.
+  A `PATCH` cannot take a label out.
 
 - **Each set of the model gets one copy of the same requests**, at one of its workers.
   So two sets, as a new version and other flags, can be compared with the live workers at once.
@@ -2761,6 +2764,7 @@ A worker is a shadow worker when it registers with the label `smg.ai/shadow`, wh
   With no shadow worker, nothing is copied.
 
 - Each set has session pins, sent prompts and bounds of its own, so a slow set takes no copy from another.
+  The gateway keeps them for each name until it stops, so use a set's name again rather than a new one for each trial.
 
 A `shadow` can also name one set by `labels`, as `shadow: { labels: [lane=trial], percent: 100 }`.
 Its workers carry each of these labels, which are in `view.labels`, and not `smg.ai/shadow`.

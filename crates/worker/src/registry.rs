@@ -5000,7 +5000,8 @@ mod overload_edge {
     use rustc_hash::{FxHashMap, FxHashSet};
 
     use super::{
-        worker_model_ids, FleetUpdate, Generation, Metrics, Worker, WorkerId, WorkerRegistry,
+        shadow_set, worker_model_ids, FleetUpdate, Generation, Metrics, Worker, WorkerId,
+        WorkerRegistry,
     };
 
     pub(super) type CountedModels = FxHashMap<String, FxHashSet<String>>;
@@ -5024,7 +5025,7 @@ mod overload_edge {
             overloaded: bool,
         ) -> Vec<String> {
             let before = edge.counted.remove(worker.url()).unwrap_or_default();
-            let after = if overloaded {
+            let after = if overloaded && shadow_set(worker.as_ref()).is_none() {
                 worker_model_ids(worker).into_iter().collect()
             } else {
                 FxHashSet::default()

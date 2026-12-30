@@ -37,7 +37,7 @@ use smg_worker::{
     workflow::WorkflowHost,
 };
 use tokio::sync::broadcast::error::RecvError;
-use tracing::{debug, info};
+use tracing::{debug, info, warn};
 
 use crate::{
     admin::worker_service::WorkerService,
@@ -851,7 +851,11 @@ impl AppContextBuilder {
             let spec = router_config.hosted_policy(&document, &stages);
             spec.map_err(|refused| format!("Grand Central: {refused}"))?;
             let config = router_config.clone();
-            let specs: CopySpecs = Box::new(move |own| config.hosted_policy(own, &stages).ok());
+            let specs: CopySpecs = Box::new(move |own| {
+                let spec = config.hosted_policy(own, &stages);
+                spec.inspect_err(|error| warn!("A set of shadow workers gets no copies: {error}"))
+                    .ok()
+            });
             copies = Some((document, specs));
         }
         let supplied = router_config.policy_spec.is_some();
