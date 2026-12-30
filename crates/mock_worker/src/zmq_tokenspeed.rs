@@ -100,19 +100,31 @@ fn decode_inbound(idx: u32, frames: &[Bytes]) -> Option<Inbound> {
         {
             Ok(req) => Some(Inbound::Add(Box::new(req))),
             Err(error) => {
-                tracing::warn!("zmq tokenspeed {idx}: dropping malformed add: {error}");
+                tracing::warn!(
+                    "zmq tokenspeed {idx}: dropping malformed add ({} bytes)",
+                    body.len()
+                );
+                tracing::debug!(%error, "zmq tokenspeed {idx}: malformed add decode error");
                 None
             }
         },
         Some(TokenSpeedRequestType::Abort) => match decode_msgpack::<Vec<String>>(body) {
             Ok(rids) => Some(Inbound::Abort(rids)),
             Err(error) => {
-                tracing::warn!("zmq tokenspeed {idx}: dropping malformed abort: {error}");
+                tracing::warn!(
+                    "zmq tokenspeed {idx}: dropping malformed abort ({} bytes)",
+                    body.len()
+                );
+                tracing::debug!(%error, "zmq tokenspeed {idx}: malformed abort decode error");
                 None
             }
         },
         other => {
-            tracing::warn!("zmq tokenspeed {idx}: dropping unsupported frame {other:?}");
+            tracing::warn!(
+                "zmq tokenspeed {idx}: dropping unsupported frame {other:?} (type frame of {} bytes: {:?})",
+                ty.len(),
+                &ty[..ty.len().min(8)]
+            );
             None
         }
     }

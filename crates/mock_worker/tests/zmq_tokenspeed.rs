@@ -18,19 +18,19 @@ use engine_zmq_client::{
         },
         EngineProtocol,
     },
-    transport::send_message,
-    EngineCoreClient, Error, TokenSpeedClient, ENGINE_CORE_DEAD_SENTINEL,
+    transport::{send_message, ConnectedTransport},
+    EngineCoreClient, EngineId, Error, TokenSpeedClient, ENGINE_CORE_DEAD_SENTINEL,
 };
 use futures::StreamExt;
 use mock_worker::{
     config::{Config, ZmqWire},
     engine::EngineParams,
-    zmq,
+    kv_zmq, zmq,
 };
 use smg_grpc_client::tokenspeed_proto::{self as ts, generate_response::Response as TsResp};
 use tempfile::TempDir;
 use tokio::{sync::oneshot, task::JoinHandle, time::timeout};
-use zeromq::SocketRecv;
+use zeromq::{RouterSocket, Socket, SocketRecv, SocketSend, ZmqMessage};
 
 const TIMEOUT: Duration = Duration::from_secs(15);
 
@@ -1000,11 +1000,13 @@ async fn tokenspeed_duplicate_live_rid_supersedes_old_request_and_drops_stale_ou
     .expect("send fence");
 
     let mut saw_fence = false;
-    let mut stale_after_fence = 0u32;
+    let mut new_done = false;
+    let mut past_marker = false;
+    let mut stale_after_marker = 0u32;
     let mut new_tokens = Vec::new();
     let mut new_completions = Vec::new();
     timeout(TIMEOUT, async {
-        loop {
+        while !(saw_fence && new_done) {
             let msg = transport
                 .output_socket
                 .recv()
@@ -1015,23 +1017,25 @@ async fn tokenspeed_duplicate_live_rid_supersedes_old_request_and_drops_stale_ou
             for item in batch.outputs {
                 if item.request_id.as_str() == "fence" {
                     saw_fence = true;
+                    past_marker = true;
                     continue;
                 }
                 assert_eq!(item.request_id.as_str(), "dup");
                 if item.prompt_tokens == 2 {
                     old_tokens += item.output_ids.len() as u32;
-                    if saw_fence {
-                        stale_after_fence += 1;
+                    if past_marker {
+                        stale_after_marker += 1;
                     }
                     if item.finish_reason.is_some() {
                         old_finish = item.finish_reason;
                     }
                 } else {
                     assert_eq!(item.prompt_tokens, 5);
+                    past_marker = true;
                     new_tokens.extend(item.output_ids);
                     new_completions.push(item.completion_tokens);
                     if item.finish_reason.as_deref() == Some("stop") {
-                        return;
+                        new_done = true;
                     }
                 }
             }
@@ -1040,8 +1044,12 @@ async fn tokenspeed_duplicate_live_rid_supersedes_old_request_and_drops_stale_ou
     .await
     .expect("new dup finish timeout");
 
-    assert!(saw_fence, "fence must arrive before new dup completes");
-    assert_eq!(stale_after_fence, 0, "stale queued batches must be dropped");
+    assert!(saw_fence, "fence must arrive");
+    assert!(new_done, "replacement request must complete");
+    assert_eq!(
+        stale_after_marker, 0,
+        "stale queued batches must be dropped"
+    );
     assert_eq!(old_finish, None, "superseded request must never finish");
     assert!(old_tokens < asked, "superseded request must stop early");
     assert_eq!(new_tokens, vec![100, 101]);
@@ -1370,4 +1378,195 @@ async fn tokenspeed_shutdown_not_starved_by_backlogged_outputs() {
         .await
         .expect("rank exit")
         .expect("rank join");
+}
+
+#[tokio::test]
+async fn tokenspeed_malformed_inputs_are_dropped_and_rank_keeps_serving() {
+    let dir = TempDir::new().expect("tempdir");
+    let (hs, inp, out) = ipc_endpoints(&dir);
+    let index = 272u32;
+    let (stop_tx, stop_rx) = oneshot::channel::<()>();
+    let rank = spawn_rank(zmq::serve_until(
+        ts_config(index, 1, Duration::ZERO),
+        hs.clone(),
+        index,
+        async move {
+            let _ = stop_rx.await;
+        },
+    ));
+
+    let mut transport = timeout(TIMEOUT, connect_handshake(&hs, 1, &inp, &out, TIMEOUT))
+        .await
+        .expect("handshake timeout")
+        .expect("handshake ok");
+    let engine_id = transport.engines[0].engine_id.clone();
+    let layout = SlimOutputLayout::default();
+
+    async fn serve_one(
+        transport: &mut ConnectedTransport,
+        engine_id: &EngineId,
+        layout: &SlimOutputLayout,
+        index: u32,
+        rid: &'static str,
+        prompt: Vec<u32>,
+    ) {
+        let prompt_len = prompt.len() as u32;
+        let (p, a) = TokenSpeedProtocol::encode_add(&ts_request(rid, prompt, Some(1)), layout)
+            .expect("encode add");
+        send_message(
+            &mut transport.input_send,
+            engine_id,
+            TokenSpeedProtocol::add_frame(),
+            Bytes::from(p),
+            a,
+        )
+        .await
+        .expect("send add");
+        let mut tokens = Vec::new();
+        let mut finish = None;
+        timeout(TIMEOUT, async {
+            while finish.is_none() {
+                let msg = transport
+                    .output_socket
+                    .recv()
+                    .await
+                    .expect("recv")
+                    .into_vec();
+                let batch = TokenSpeedProtocol::decode_batch(&msg, layout).expect("decode");
+                assert_eq!(batch.engine_index, index);
+                for item in batch.outputs {
+                    assert_eq!(item.request_id.as_str(), rid);
+                    assert_eq!(item.prompt_tokens, prompt_len);
+                    tokens.extend(item.output_ids);
+                    if item.finish_reason.is_some() {
+                        finish = item.finish_reason;
+                    }
+                }
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("rank stopped or hung on {rid}"));
+        assert_eq!(tokens, vec![100]);
+        assert_eq!(finish.as_deref(), Some("stop"));
+    }
+
+    let short = ZmqMessage::try_from(vec![engine_id.to_frame(), TokenSpeedProtocol::add_frame()])
+        .expect("short message");
+    transport.input_send.send(short).await.expect("send short");
+    serve_one(
+        &mut transport,
+        &engine_id,
+        &layout,
+        index,
+        "after-short",
+        vec![1, 2],
+    )
+    .await;
+
+    send_message(
+        &mut transport.input_send,
+        &engine_id,
+        TokenSpeedProtocol::add_frame(),
+        Bytes::from_static(&[0xc1]),
+        Vec::new(),
+    )
+    .await
+    .expect("send bad add");
+    serve_one(
+        &mut transport,
+        &engine_id,
+        &layout,
+        index,
+        "after-bad-add",
+        vec![3, 4, 5],
+    )
+    .await;
+
+    send_message(
+        &mut transport.input_send,
+        &engine_id,
+        TokenSpeedProtocol::abort_frame(),
+        Bytes::from_static(&[0xc1]),
+        Vec::new(),
+    )
+    .await
+    .expect("send bad abort");
+    serve_one(
+        &mut transport,
+        &engine_id,
+        &layout,
+        index,
+        "after-bad-abort",
+        vec![6],
+    )
+    .await;
+
+    let _ = stop_tx.send(());
+    timeout(TIMEOUT, rank)
+        .await
+        .expect("rank stop")
+        .expect("rank join");
+}
+
+#[tokio::test]
+async fn tokenspeed_rank_refuses_unserved_configs_before_dialing() {
+    let dir = TempDir::new().expect("tempdir");
+
+    let check_refused =
+        |label: &'static str,
+         cfg: Config,
+         index: u32,
+         kv: Option<(kv_zmq::KvZmqConfig, kv_zmq::BoundPublisher)>| {
+            let hs = format!(
+                "ipc://{}",
+                dir.path().join(format!("{label}.sock")).display()
+            );
+            async move {
+                let mut hs_sock = RouterSocket::new();
+                hs_sock.bind(&hs).await.expect("bind handshake router");
+                let rank = zmq::serve_until_with_kv(
+                    Arc::new(cfg),
+                    hs,
+                    index,
+                    kv,
+                    std::future::pending::<()>(),
+                );
+                timeout(TIMEOUT, async {
+                    tokio::select! {
+                        () = rank => {}
+                        msg = hs_sock.recv() => {
+                            panic!("case {label}: rank dialed handshake socket: {msg:?}");
+                        }
+                    }
+                })
+                .await
+                .unwrap_or_else(|_| panic!("case {label}: rank did not return before dialing"));
+            }
+        };
+
+    let cfg_idx = (*ts_config(0, 1, Duration::ZERO)).clone();
+    check_refused("index-overflow", cfg_idx, u32::from(u16::MAX) + 1, None).await;
+
+    let mut cfg_ctx = (*ts_config(273, 1, Duration::ZERO)).clone();
+    cfg_ctx.context_length = 0;
+    check_refused("context-length-zero", cfg_ctx, 273, None).await;
+
+    let mut cfg_blk = (*ts_config(274, 1, Duration::ZERO)).clone();
+    cfg_blk.engine.block_size = 0;
+    cfg_blk.engine.kv_capacity_tokens = 0;
+    check_refused("block-size-zero", cfg_blk, 274, None).await;
+
+    let cfg_kv = (*ts_config(275, 1, Duration::ZERO)).clone();
+    let bound = kv_zmq::bind_ephemeral(false).await.expect("bind kv");
+    check_refused(
+        "prebound-kv",
+        cfg_kv,
+        275,
+        Some((kv_zmq::KvZmqConfig::default(), bound)),
+    )
+    .await;
+
+    let mut cfg_step = (*ts_config(276, 1, Duration::ZERO)).clone();
+    cfg_step.zmq_step_ms = 5;
+    check_refused("unserved-setting", cfg_step, 276, None).await;
 }
