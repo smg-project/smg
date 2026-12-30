@@ -172,6 +172,12 @@ fn process_messages_prompt(
         needs_object,
         &mut anchors,
     )?;
+    if tokenizer.one_call_a_message(chat_tools.map(<[_]>::len))
+        && chat_utils::can_split_by_template(&transformed_messages, &anchors, false)
+    {
+        transformed_messages =
+            chat_utils::one_call_a_message(transformed_messages, content_format, &mut anchors);
+    }
 
     if let Some(system) = request.system {
         let system_text = match system {
@@ -214,7 +220,12 @@ fn process_messages_prompt(
         .transpose()?
         .unzip();
 
-    let thinking = request.thinking;
+    // Render-side twin of `native_effort_thinking`: native off words own the effort switch.
+    let thinking = if tokenizer.native_reasoning_effort_off_values().is_empty() {
+        request.thinking
+    } else {
+        request.explicit_thinking
+    };
 
     let mut kwargs = messages_thinking_kwargs(request.explicit_thinking, tokenizer)
         .unwrap_or_else(|| HashMap::with_capacity(2));

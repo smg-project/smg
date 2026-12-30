@@ -158,7 +158,7 @@ The costs of (b):
 
 - Gateways and controller must be built with the same stages.
 
-- The gateway decides without load reports and cache events, over a worker list that no longer changes: a worker that dies meanwhile is seen by the gateway's circuit breaker only.
+- The gateway decides without load reports and cache events, over a worker list that no longer changes: a worker that dies meanwhile is seen by the gateway's own failed requests only.
 
 - The controller's in-flight counts miss a request that a gateway placed by itself: its dispatch message names no worker.
 

@@ -1,6 +1,9 @@
 use std::{collections::BTreeMap, time::Duration};
 
-use openai_protocol::{model_card::ModelCard, worker::WorkerStatus};
+use openai_protocol::{
+    model_card::ModelCard,
+    worker::{ProviderType, WorkerModels, WorkerStatus},
+};
 use smg_mesh::{gossip::NodeState, MergeStrategy, MeshKV};
 use smg_worker::identity::basic::WorkerType;
 use tokio::{sync::mpsc::error::TryRecvError, time::sleep};
@@ -1459,6 +1462,37 @@ async fn a_later_publication_of_the_earlier_life_is_outranked_after_the_claim() 
             .get_by_url(url)
             .map(|worker| worker.model_id().to_string())
     );
+}
+
+#[tokio::test]
+async fn a_peer_keeps_the_provider_declared_for_a_proxy_whose_models_were_discovered() {
+    use smg_worker::identity::basic::RuntimeType;
+
+    let card = |id: &str, provider| ModelCard::new(id).with_provider(provider);
+    let declared = WorkerModels::from(vec![card("claude-x", ProviderType::Anthropic)]);
+    let found = vec![
+        card("claude-x", ProviderType::Anthropic),
+        card("gpt-4o", ProviderType::OpenAI),
+    ];
+    let proxy: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("http://proxy:8080")
+            .runtime_type(RuntimeType::External)
+            .models(found)
+            .discovered_models(true)
+            .declared_models(&declared)
+            .build(),
+    );
+    let id = WorkerId::from_string("proxy-w1".to_string());
+    let sent = bincode::serialize(&worker_state_of(&id, &proxy, "node-a")).expect("encoded");
+    let peer = WorkerRegistry::new();
+    peer.on_remote_worker_state(&remote_worker_state(
+        decode_worker_state(&sent).expect("decoded"),
+    ));
+
+    let imported = peer.get_by_url("http://proxy:8080").expect("imported");
+    let anthropic = Some(&ProviderType::Anthropic);
+    assert_eq!(proxy.registered_provider(), anthropic);
+    assert_eq!(imported.registered_provider(), anthropic);
 }
 
 #[tokio::test]
