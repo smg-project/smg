@@ -741,7 +741,7 @@ pub(crate) struct ProbeSnapshot {
     pub(crate) origin: Option<WorkerOrigin>,
 }
 
-type ExternalUrls = [Arc<Vec<Arc<str>>>; ANY_PROV];
+type ExternalUrls = [Arc<Vec<Arc<str>>>; UNREGISTERED_PROV];
 type PublishedExternalUrls = FxHashMap<Arc<str>, (Weak<dyn Worker>, usize)>;
 
 #[derive(Debug)]
@@ -1240,15 +1240,17 @@ impl<G: Generation> WorkerRegistry<G> {
             .try_fold(0u64, |sum, p| Some(sum.wrapping_add(load(p)?)))
     }
 
-    /// URLs of the healthy external workers that reach a provider of `scope`: one shared list for
-    /// each kind of provider in it. Reads no worker.
+    /// URLs of the healthy external workers that reach a provider of `scope` (the worker's own
+    /// provider, its URL's, or the one all its declared models share): one shared list for each
+    /// kind of provider in `scope`. Reads no worker.
     pub fn healthy_external_urls(
         &self,
         scope: ExternalReadinessScope,
     ) -> impl Iterator<Item = Arc<Vec<Arc<str>>>> {
         let urls = self.healthy_external_urls.load_full();
-        (0..ANY_PROV)
-            .filter(move |p| scope.1 & (1 << p) != 0)
+        let mask = scope.1 | ((scope.1 >> UNREGISTERED_PROV) & 1);
+        (0..UNREGISTERED_PROV)
+            .filter(move |p| mask & (1 << p) != 0)
             .map(move |p| Arc::clone(&urls[p]))
     }
 
@@ -1260,7 +1262,8 @@ impl<G: Generation> WorkerRegistry<G> {
         for worker in self.global_generation().members().iter() {
             let spec = &worker.metadata().spec;
             if spec.runtime_type == RuntimeType::External {
-                let slot = prov_slot(spec.reached_provider().as_ref());
+                let reached = spec.reached_provider();
+                let slot = prov_slot(reached.as_ref().or_else(|| worker.registered_provider()));
                 let url: Arc<str> = worker.url().into();
                 published.insert(Arc::clone(&url), (Arc::downgrade(worker), slot));
                 if worker.is_healthy() {
