@@ -648,7 +648,8 @@ def test_the_budget_ends_the_pass_between_steps_and_the_report_says_where():
     wire = _Wire(delay=0.05)
     report = run_warmup(plan, wire, budget_secs=0.12)
     assert report.budget_hit and 0 < len(report.results) < len(plan.steps)
-    assert "the budget ended the pass before prefill" in report.summary()
+    after = plan.steps[len(report.results)].name
+    assert f"the budget ended the pass before {after}" in report.summary()
     assert wire.flushes == 1  # what ran is still flushed
 
 
@@ -1002,8 +1003,17 @@ class _Seen:
             self.repetition_penalties.append(repetition_penalty)
 
     def sampled(self, params):
-        """The temperature, top-p and top-k as the wire spelled them."""
-        self.samplings.add((round(params.temperature, 3), round(params.top_p, 3), params.top_k))
+        """The temperature, top-p and top-k as the wire spelled them; ``None``
+        for one it left out, where the message can tell."""
+        told = {field.name for field, _ in params.ListFields()}
+        self.samplings.add(
+            tuple(
+                round(getattr(params, name), 3)
+                if name in told or not params.DESCRIPTOR.fields_by_name[name].has_presence
+                else None
+                for name in ("temperature", "top_p", "top_k")
+            )
+        )
 
     def leave(self):
         with self.lock:
@@ -1145,7 +1155,7 @@ def _serve(add, servicer):
             _TokenSpeedEngine,
             tokenspeed_warmup.warmup_wire,
             True,
-            (0.0, 0, 0),
+            (None, None, None),
         ),
     ],
     ids=["vllm", "sglang", "tokenspeed"],
@@ -2686,8 +2696,8 @@ def test_a_one_process_engine_plans_the_ladder_and_a_wider_layout_the_remainders
         )
 
     # One process: no collective to deadlock against, so the length classes
-    # alone (109 steps); SGLang adds its two multi-sequence prefill batches
-    # (4x64, 4x65) and one logprob prefill step (112 steps).
+    # alone; SGLang adds its two multi-sequence prefill batches (4x64, 4x65)
+    # and one logprob prefill step.
     one = tokenspeed(1)
     assert one.every_prefill_length is False
     plan = plan_warmup(one)
