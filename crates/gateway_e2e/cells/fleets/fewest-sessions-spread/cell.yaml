@@ -23,22 +23,27 @@ workers:
 script:
   # One open send a key: each step ends once a worker counted its request,
   # so each decision finds every key placed before it in flight.
-  - send: { as: s0, open: true, headers: { x-smg-routing-key: key-0 } }
-  - send: { as: s1, open: true, headers: { x-smg-routing-key: key-1 } }
-  - send: { as: s2, open: true, headers: { x-smg-routing-key: key-2 } }
-  - send: { as: s3, open: true, headers: { x-smg-routing-key: key-3 } }
-  - send: { as: s4, open: true, headers: { x-smg-routing-key: key-4 } }
-  - send: { as: s5, open: true, headers: { x-smg-routing-key: key-5 } }
-  - send: { as: s6, open: true, headers: { x-smg-routing-key: key-6 } }
-  - send: { as: s7, open: true, headers: { x-smg-routing-key: key-7 } }
-  - send: { as: s8, open: true, headers: { x-smg-routing-key: key-8 } }
-  - send: { as: s9, open: true, headers: { x-smg-routing-key: key-9 } }
-  - send: { as: s10, open: true, headers: { x-smg-routing-key: key-10 } }
-  - send: { as: s11, open: true, headers: { x-smg-routing-key: key-11 } }
-  - send: { as: s12, open: true, headers: { x-smg-routing-key: key-12 } }
-  - send: { as: s13, open: true, headers: { x-smg-routing-key: key-13 } }
-  - send: { as: s14, open: true, headers: { x-smg-routing-key: key-14 } }
-  - send: { as: s15, open: true, headers: { x-smg-routing-key: key-15 } }
+  - send:
+      as: s0
+      open: true
+      headers: { x-smg-routing-key: key-0 }
+      path: /v1/completions
+      body: &completion { model: mock-model, prompt: hello, max_tokens: 4 }
+  - send: { as: s1, open: true, headers: { x-smg-routing-key: key-1 }, path: /v1/completions, body: *completion }
+  - send: { as: s2, open: true, headers: { x-smg-routing-key: key-2 }, path: /v1/completions, body: *completion }
+  - send: { as: s3, open: true, headers: { x-smg-routing-key: key-3 }, path: /v1/completions, body: *completion }
+  - send: { as: s4, open: true, headers: { x-smg-routing-key: key-4 }, path: /v1/completions, body: *completion }
+  - send: { as: s5, open: true, headers: { x-smg-routing-key: key-5 }, path: /v1/completions, body: *completion }
+  - send: { as: s6, open: true, headers: { x-smg-routing-key: key-6 }, path: /v1/completions, body: *completion }
+  - send: { as: s7, open: true, headers: { x-smg-routing-key: key-7 }, path: /v1/completions, body: *completion }
+  - send: { as: s8, open: true, headers: { x-smg-routing-key: key-8 }, path: /v1/completions, body: *completion }
+  - send: { as: s9, open: true, headers: { x-smg-routing-key: key-9 }, path: /v1/completions, body: *completion }
+  - send: { as: s10, open: true, headers: { x-smg-routing-key: key-10 }, path: /v1/completions, body: *completion }
+  - send: { as: s11, open: true, headers: { x-smg-routing-key: key-11 }, path: /v1/completions, body: *completion }
+  - send: { as: s12, open: true, headers: { x-smg-routing-key: key-12 }, path: /v1/completions, body: *completion }
+  - send: { as: s13, open: true, headers: { x-smg-routing-key: key-13 }, path: /v1/completions, body: *completion }
+  - send: { as: s14, open: true, headers: { x-smg-routing-key: key-14 }, path: /v1/completions, body: *completion }
+  - send: { as: s15, open: true, headers: { x-smg-routing-key: key-15 }, path: /v1/completions, body: *completion }
   # Every request has its answer before the script ends: none stays open.
   - wait: { ms: 6500 }
 

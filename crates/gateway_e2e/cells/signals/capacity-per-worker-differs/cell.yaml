@@ -17,22 +17,26 @@ script:
       report_read: { worker: b, waiting: 1 }
   # One send a step, so each placement counts the sends before it.
   - send:
+      path: /v1/completions
       as: first
       open: true
-      body: { model: mock-model, max_tokens: 64, messages: [{ role: user, content: hello }] }
+      body: { model: mock-model, max_tokens: 64, prompt: hello }
   - send:
+      path: /v1/completions
       as: second
       open: true
-      body: { model: mock-model, max_tokens: 64, messages: [{ role: user, content: hello }] }
+      body: { model: mock-model, max_tokens: 64, prompt: hello }
   - send:
+      path: /v1/completions
       as: third
       open: true
-      body: { model: mock-model, max_tokens: 64, messages: [{ role: user, content: hello }] }
+      body: { model: mock-model, max_tokens: 64, prompt: hello }
   - send:
+      path: /v1/completions
       as: fourth
       open: true
-      body: { model: mock-model, max_tokens: 64, messages: [{ role: user, content: hello }] }
-  - send: { as: over }
+      body: { model: mock-model, max_tokens: 64, prompt: hello }
+  - send: { as: over, path: /v1/completions, body: { model: mock-model, prompt: hello, max_tokens: 4 } }
 
 expect:
   - received: { a: 1, b: 3 }
