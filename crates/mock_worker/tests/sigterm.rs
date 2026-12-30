@@ -2,7 +2,7 @@
 #![expect(clippy::print_stderr, reason = "integration tests: diagnostic output")]
 
 use std::{
-    io::Read,
+    io::{ErrorKind, Read},
     net::{SocketAddr, TcpListener, TcpStream},
     process::{Child, Command, ExitStatus, Stdio},
     sync::{Mutex, MutexGuard, PoisonError},
@@ -153,8 +153,19 @@ impl Mock {
 fn assert_refuses_connections(port: u16) {
     let deadline = Instant::now() + Duration::from_secs(3);
     loop {
-        if TcpStream::connect_timeout(&addr(port), Duration::from_millis(200)).is_err() {
-            return;
+        match TcpStream::connect_timeout(&addr(port), Duration::from_millis(200)) {
+            Err(e) if e.kind() == ErrorKind::ConnectionRefused => return,
+            Ok(_) => {}
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    ErrorKind::TimedOut | ErrorKind::Interrupted | ErrorKind::ConnectionReset
+                ) => {}
+            Err(e) => assert_eq!(
+                e.kind(),
+                ErrorKind::ConnectionRefused,
+                "unexpected error probing port {port}: {e}"
+            ),
         }
         assert!(
             Instant::now() < deadline,
@@ -441,17 +452,18 @@ async fn a_second_signal_during_the_drain_exits_at_once() {
         .expect("generate");
     grpc.next().await.expect("a first frame").expect("ok");
 
-    let (_, first) = mock.signal("TERM").expect("the signal is sent");
-    assert_refuses_connections(mock.grpc_port);
     mock.signal("TERM").expect("the signal is sent");
+    // A refused port shows the first signal was taken, so the second cannot coalesce with it.
+    assert_refuses_connections(mock.grpc_port);
+    let (_, second) = mock.signal("TERM").expect("the signal is sent");
     let (status, exited, log) = mock
         .exit(Duration::from_secs(10))
         .expect("the mock worker exits");
     assert_eq!(status.code(), Some(0), "exit code; log:\n{log}");
     assert!(
-        exited - first < Duration::from_secs(2),
+        exited - second < Duration::from_secs(2),
         "the second signal cuts the drain short: {:?}",
-        exited - first
+        exited - second
     );
     assert!(
         log.contains("SIGTERM during the drain: exiting now with 1 request(s) in flight"),
