@@ -211,6 +211,9 @@ impl Answers {
 /// Returns the generation pushed last; the door shows the number and the bytes together, so no push
 /// names one generation over another's bytes.
 async fn push(shared: &Shared, term: u64, pushed: u64, answers: &mut Answers) -> u64 {
+    if shared.generations.generation() == pushed {
+        return pushed;
+    }
     match shared.generations.document(0) {
         Ok(document) if document.generation != pushed => {
             let generation = document.generation;
@@ -661,7 +664,25 @@ async fn session(
                     if let Some(status) = fenced(shared, term, Instant::now(), answers).await {
                         break Some(status);
                     }
-                    answers.alone(term, gateways).await;
+                    let last = answers.seq;
+                    let turns = turns.as_deref();
+                    if !tell_turns(turns, || seat.replaced(), term, answers).await {
+                        break Some(replaced());
+                    }
+                    if let Some(status) =
+                        tell_named(shared, turns, || seat.replaced(), term, last, answers).await
+                    {
+                        break Some(status);
+                    }
+                    // The count goes alone only where no other frame is due. One that went states
+                    // it, and may have waited past the lead: what else is due has its own wake.
+                    let sizes_due = newer(resized.borrow().epoch, sizes_told);
+                    if answers.seq == last && !sizes_due {
+                        pushed = push(shared, term, pushed, answers).await;
+                        if answers.seq == last {
+                            answers.alone(term, gateways).await;
+                        }
+                    }
                 }
             }
             moved = resized.changed(), if counting => {
@@ -691,10 +712,16 @@ async fn session(
                 }
                 // The seat is asked again under the list's lock: a newer session may have taken the
                 // seat since the question above.
-                if !tell_turns(turns.as_deref(), || seat.replaced(), term, answers).await {
+                let last = answers.seq;
+                let turns = turns.as_deref();
+                if !tell_turns(turns, || seat.replaced(), term, answers).await {
                     break Some(replaced());
                 }
-                tell_named(shared, turns.as_deref(), term, answers).await;
+                if let Some(status) =
+                    tell_named(shared, turns, || seat.replaced(), term, last, answers).await
+                {
+                    break Some(status);
+                }
             }
             () = seat.superseded() => break Some(replaced()),
         }
@@ -784,21 +811,31 @@ async fn tell_turns(
     true
 }
 
-async fn tell_named(shared: &Shared, turns: Option<&Turned>, term: u64, answers: &mut Answers) {
-    let Some(turns) = turns else {
-        return;
-    };
-    let named = turns.take_named();
-    if named.is_empty() {
-        return;
-    }
-    let sent = named.len();
-    for lease_id in named {
+/// One by one, up to `named_now()`, rechecking the fence behind any send since `last`. Leaves
+/// untold leases on replacement; a dropped stream leaves them too (`Tickets::turned_of` wakes).
+async fn tell_named(
+    shared: &Shared,
+    turns: Option<&Turned>,
+    gone: impl Fn() -> bool,
+    term: u64,
+    last: u64,
+    answers: &mut Answers,
+) -> Option<Status> {
+    for _ in 0..turns.map_or(0, Turned::named_now) {
+        if answers.seq != last {
+            if let Some(status) = fenced(shared, term, Instant::now(), answers).await {
+                return Some(status);
+            }
+        }
+        let Some(lease_id) = turns.and_then(|turns| turns.next_named_unless(&gone)) else {
+            break;
+        };
         let reason = String::new();
         let frame = controller_frame::Frame::Preempt(proto::Preempt { lease_id, reason });
         answers.frame(term, frame).await;
+        shared.named_sent(1);
     }
-    shared.named_sent(sent);
+    handed_on(turns, gone()).then(replaced)
 }
 
 /// `None` while the fence shows `term`.
