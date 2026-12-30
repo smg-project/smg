@@ -733,6 +733,17 @@ mod tests {
         set(PROD, &told(["deepseek-v4-pro"], []));
         assert_eq!(resolved.prepare_chat(&mut request), Ok(()));
         assert_eq!(request.reasoning_effort.as_deref(), Some("high"));
+
+        const BAZ: &str = "served-change/baz";
+        set(BAZ, &told(["minimax-m3"], []));
+        let root = json!({"messages": [{"role": "root", "content": "be brief"}, {"role": "user", "content": "hi"}]});
+        let mut request = parse(BAZ, &root).expect("MiniMax takes a root message");
+        set(BAZ, &told(["kimi-k3"], []));
+        let refused = ProviderProfile::resolve(BAZ, None).prepare_chat(&mut request);
+        assert_eq!(
+            refused.map_err(|e| e.code.into_owned()),
+            Err("invalid_role".to_owned())
+        );
     }
 
     #[test]

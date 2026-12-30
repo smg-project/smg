@@ -556,6 +556,10 @@ impl ProviderProfile {
         let k3 = self == Self::Kimi && is(kimi::is_k3_name);
         // Ingress read it by the rules of another model, so those of this one apply in full.
         let parsed_as = req.profile_rewrites.and_then(|rewrites| rewrites.parsed_as);
+        // Of the vendors MiniMax alone takes a `root` message.
+        if parsed_as == Some(Self::Minimax) && self != Self::Minimax {
+            reject_root(req)?;
+        }
         let routed = resolved.found.model.is_some()
             || parsed_as != self.is_vendor_contract().then_some(self);
         if let Some(original) = req.profile_rewrites.take() {
