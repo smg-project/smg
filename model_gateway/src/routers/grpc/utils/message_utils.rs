@@ -172,6 +172,12 @@ fn process_messages_prompt(
         needs_object,
         &mut anchors,
     )?;
+    if tokenizer.one_call_a_message(chat_tools.map(<[_]>::len))
+        && chat_utils::can_split_by_template(&transformed_messages, &anchors, false)
+    {
+        transformed_messages =
+            chat_utils::one_call_a_message(transformed_messages, content_format, &mut anchors);
+    }
 
     if let Some(system) = request.system {
         let system_text = match system {

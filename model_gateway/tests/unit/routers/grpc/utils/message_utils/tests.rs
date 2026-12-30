@@ -1744,6 +1744,160 @@ fn qwen4_messages_preserves_explicit_between_tools_and_disabled_toggles() {
 }
 
 #[test]
+fn several_tool_uses_reach_a_template_that_refuses_them_as_one_message_a_call() {
+    let tokenizer = jinja(chat_utils::ONE_CALL_TEMPLATE);
+    let mut media = PlaceholderTokens::default();
+    media.insert(Modality::Image, "<image>".to_string());
+    let image = json!({"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "AAAA"}});
+    let render =
+        |tok: &llm_tokenizer::TiktokenTokenizer, messages: Value, tools: Option<&[ChatTool]>| {
+            let request: CreateMessageRequest = serde_json::from_value(json!({
+                "model": "m",
+                "max_tokens": 1,
+                "messages": messages,
+            }))
+            .unwrap();
+            process_messages(
+                &request,
+                tok,
+                tools,
+                Some(&media),
+                MediaPartOrder::MediaFirst,
+                ProviderProfile::Generic,
+            )
+            .map(|(processed, _)| processed.text)
+        };
+    let two_calls = json!({"role": "assistant", "content": [
+        {"type": "tool_use", "id": "a", "name": "f", "input": {}},
+        {"type": "tool_use", "id": "b", "name": "g", "input": {}}
+    ]});
+    assert_eq!(
+        render(
+            &tokenizer,
+            json!([
+                {"role": "user", "content": "hi"},
+                two_calls,
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "a", "content": "of f"},
+                    {"type": "tool_result", "tool_use_id": "b", "content": "of g"}
+                ]}
+            ]),
+            None,
+        )
+        .unwrap(),
+        "<user>hi<call>f<tool>of f<call>g<tool>of g"
+    );
+    // An image in a result behind a multi-call turn puts a user message ahead of its tools, so the
+    // turn stays whole (400) instead of detaching results from their calls.
+    let refusal = render(
+        &tokenizer,
+        json!([
+            {"role": "user", "content": "hi"},
+            two_calls,
+            {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "b", "content": [image, {"type": "text", "text": "of g"}]},
+                {"type": "tool_result", "tool_use_id": "a", "content": "of f"}
+            ]}
+        ]),
+        None,
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(refusal.contains("single tool-calls at once"), "{refusal}");
+    // Splitting follows the request's own declared tools (absent, empty, or nonempty).
+    let tools_only = jinja(
+        "{% for m in messages %}{% if m.tool_calls %}\
+         {% if tools and m.tool_calls | length != 1 %}{{ raise_exception('single tool-calls at once') }}{% endif %}\
+         <call>{% for c in m.tool_calls %}{{ c.function.name }}{% endfor %}\
+         {% else %}<{{ m.role }}>{{ m.content }}{% endif %}{% endfor %}",
+    );
+    let declared: Vec<ChatTool> = serde_json::from_value(json!([
+        {"type": "function", "function": {"name": "f", "parameters": {"type": "object"}}}
+    ]))
+    .unwrap();
+    let history = json!([
+        {"role": "user", "content": "hi"},
+        two_calls,
+        {"role": "user", "content": [
+            {"type": "tool_result", "tool_use_id": "b", "content": "of g"},
+            {"type": "tool_result", "tool_use_id": "a", "content": "of f"}
+        ]}
+    ]);
+    assert_eq!(
+        render(&tools_only, history.clone(), None).unwrap(),
+        "<user>hi<call>fg<tool>of g<tool>of f"
+    );
+    assert_eq!(
+        render(&tools_only, history.clone(), Some(&[])).unwrap(),
+        "<user>hi<call>fg<tool>of g<tool>of f"
+    );
+    assert_eq!(
+        render(&tools_only, history, Some(&declared)).unwrap(),
+        "<user>hi<call>f<tool>of f<call>g<tool>of g"
+    );
+    // An intervening assistant message detaches the turn's results as well, so it stays whole.
+    let detached = render(
+        &tokenizer,
+        json!([
+            {"role": "user", "content": "hi"},
+            two_calls,
+            {"role": "assistant", "content": "Let me check that."},
+            {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "b", "content": [image, {"type": "text", "text": "of g"}]},
+                {"type": "tool_result", "tool_use_id": "a", "content": "of f"}
+            ]}
+        ]),
+        None,
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(detached.contains("single tool-calls at once"), "{detached}");
+    // Consecutive assistant messages whose earlier call's result sits inside the multi-call run
+    // keep the turn whole (400) instead of moving the earlier result behind the turn's last call.
+    let earlier_in_run = render(
+        &tokenizer,
+        json!([
+            {"role": "user", "content": "hi"},
+            {"role": "assistant", "content": [{"type": "tool_use", "id": "x", "name": "e", "input": {}}]},
+            two_calls,
+            {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "x", "content": "of e"},
+                {"type": "tool_result", "tool_use_id": "a", "content": "of f"},
+                {"type": "tool_result", "tool_use_id": "b", "content": "of g"}
+            ]}
+        ]),
+        None,
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(
+        earlier_in_run.contains("single tool-calls at once"),
+        "{earlier_in_run}"
+    );
+    // An image in an earlier single-call result does not block a later text-only multi-call turn.
+    assert_eq!(
+        render(
+            &tokenizer,
+            json!([
+                {"role": "user", "content": "hi"},
+                {"role": "assistant", "content": [{"type": "tool_use", "id": "x", "name": "e", "input": {}}]},
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "x", "content": [image]}
+                ]},
+                two_calls,
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "b", "content": "of g"},
+                    {"type": "tool_result", "tool_use_id": "a", "content": "of f"}
+                ]}
+            ]),
+            None,
+        )
+        .unwrap(),
+        "<user>hi<call>e<user><image><tool><call>f<tool>of f<call>g<tool>of g"
+    );
+}
+
+#[test]
 fn trailing_text_with_tool_use_is_a_closed_turn() {
     let request = ending_with(json!({"role": "assistant", "content": [
         {"type": "text", "text": "Sure"},

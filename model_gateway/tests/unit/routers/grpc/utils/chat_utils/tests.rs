@@ -2731,6 +2731,197 @@ async fn a_string_template_takes_the_gateways_media_anchor_as_a_control_and_a_ty
     }
 }
 
+/// A template that refuses a turn of several calls, as Llama 3.1's does.
+pub(crate) const ONE_CALL_TEMPLATE: &str = "{% for m in messages %}{% if m.tool_calls %}\
+     {% if m.tool_calls | length != 1 %}{{ raise_exception('single tool-calls at once') }}{% endif %}\
+     <call>{{ m.tool_calls[0].function.name }}{% else %}<{{ m.role }}>{{ m.content }}{% endif %}\
+     {% endfor %}";
+
+#[test]
+fn a_turn_of_several_calls_reaches_a_template_that_refuses_it_as_one_message_a_call() {
+    let mut tokenizer =
+        llm_tokenizer::TiktokenTokenizer::new(llm_tokenizer::TiktokenModel::Cl100kBase).unwrap();
+    tokenizer
+        .set_chat_template(ONE_CALL_TEMPLATE.to_string())
+        .unwrap();
+    let media = placeholders(&[(Modality::Image, "<image>")]);
+    let render = |messages: Value, continued: bool| {
+        let request: ChatCompletionRequest = serde_json::from_value(json!({
+            "model": "m", "messages": messages, "continue_final_message": continued,
+            "add_generation_prompt": !continued,
+        }))
+        .unwrap();
+        let order = MediaPartOrder::MediaFirst;
+        process_with_derived_profile(&request, &tokenizer, Some(&media), order)
+            .map(|(processed, _)| processed.text)
+    };
+    let call = |id: &str, name: &str| json!({"id": id, "type": "function", "function": {"name": name, "arguments": "{}"}});
+    let turn = |text: Option<&str>| json!({"role": "assistant", "content": text, "tool_calls": [call("a", "f"), call("b", "g")]});
+    let result =
+        |id: &str, content: Value| json!({"role": "tool", "tool_call_id": id, "content": content});
+    let image = json!({"type": "image_url", "image_url": {"url": "https://a/i.png"}});
+    let user = json!({"role": "user", "content": [{"type": "text", "text": "hi"}, image]});
+    let (of_f, of_g) = (result("a", json!("of f")), result("b", json!("of g")));
+
+    let served = "<user><image>\nhi<call>f<tool>of f<call>g<tool>of g";
+    assert_eq!(
+        render(json!([user, turn(None), of_g, of_f]), false).unwrap(),
+        served
+    );
+    let answer = json!({"role": "assistant", "content": "The answer is"});
+    let continued = render(json!([user, turn(None), of_f, of_g, answer]), true).unwrap();
+    assert!(continued.starts_with(served), "{continued}");
+    assert!(continued.ends_with("The answer is"), "{continued}");
+
+    // The text of a turn of several calls that is itself continued stays last.
+    let continued = render(json!([user, turn(Some("The answer is"))]), true).unwrap();
+    assert!(continued.ends_with("The answer is"), "{continued}");
+    // An image in a result of the multi-call turn stays whole; an image in an earlier single-call
+    // result does not block splitting a later text-only multi-call turn.
+    let refused = render(
+        json!([user, turn(None), result("a", json!([image])), of_g]),
+        false,
+    );
+    let refusal = refused.unwrap_err();
+    assert!(refusal.contains("single tool-calls at once"), "{refusal}");
+    // An intervening assistant message detaches a multi-call turn's results, so it stays whole.
+    let detached = render(
+        json!([
+            user,
+            turn(None),
+            {"role": "assistant", "content": "Let me check."},
+            result("b", json!([image])),
+            of_f
+        ]),
+        false,
+    )
+    .unwrap_err();
+    assert!(detached.contains("single tool-calls at once"), "{detached}");
+    // A second result for the same call outside the adjacent tool run also stays whole.
+    let repeated = render(
+        json!([
+            user,
+            turn(None),
+            result("a", json!("first")),
+            {"role": "user", "content": "more"},
+            result("a", json!("second"))
+        ]),
+        false,
+    )
+    .unwrap_err();
+    assert!(repeated.contains("single tool-calls at once"), "{repeated}");
+    // A later turn that reissues the same call id does not block splitting the earlier turn.
+    let reused = json!({"role": "assistant", "content": null, "tool_calls": [call("a", "e")]});
+    assert_eq!(
+        render(
+            json!([
+                user,
+                turn(None),
+                of_f,
+                of_g,
+                reused,
+                result("a", json!("reissued"))
+            ]),
+            false,
+        )
+        .unwrap(),
+        "<user><image>\nhi<call>f<tool>of f<call>g<tool>of g<call>e<tool>reissued"
+    );
+    // Missing or repeated results inside the adjacent run still split cleanly.
+    assert_eq!(
+        render(json!([user, turn(None), of_f]), false).unwrap(),
+        "<user><image>\nhi<call>f<tool>of f<call>g"
+    );
+    assert_eq!(
+        render(
+            json!([
+                user,
+                turn(None),
+                result("a", json!("first")),
+                result("a", json!("second")),
+                of_g
+            ]),
+            false,
+        )
+        .unwrap(),
+        "<user><image>\nhi<call>f<tool>first<tool>second<call>g<tool>of g"
+    );
+    let one_call = json!({"role": "assistant", "content": null, "tool_calls": [call("x", "e")]});
+    // A result of an earlier turn or an unknown id inside the run keeps the turn whole (400).
+    let second_turn = json!({"role": "assistant", "content": null, "tool_calls": [call("c", "h"), call("d", "k")]});
+    for foreign in [
+        json!([
+            user,
+            one_call,
+            turn(None),
+            result("x", json!("of e")),
+            of_f,
+            of_g
+        ]),
+        json!([user, turn(None), result("z", json!("unknown")), of_f, of_g]),
+        json!([
+            user,
+            turn(None),
+            of_g,
+            {"role": "user", "content": "next"},
+            reused,
+            second_turn,
+            result("a", json!("of e")),
+            result("c", json!("of h")),
+            result("d", json!("of k"))
+        ]),
+    ] {
+        let err = render(foreign, false).unwrap_err();
+        assert!(err.contains("single tool-calls at once"), "{err}");
+    }
+    assert_eq!(
+        render(
+            json!([
+                user,
+                one_call,
+                result("x", json!([image])),
+                turn(None),
+                of_g,
+                of_f
+            ]),
+            false,
+        )
+        .unwrap(),
+        "<user><image>\nhi<call>e<tool><image><call>f<tool>of f<call>g<tool>of g"
+    );
+
+    // Splitting follows the request's own declared tools.
+    let tools_only = "{% for m in messages %}{% if m.tool_calls %}\
+         {% if tools and m.tool_calls | length != 1 %}{{ raise_exception('single tool-calls at once') }}{% endif %}\
+         <call>{% for c in m.tool_calls %}{{ c.function.name }}{% endfor %}\
+         {% else %}<{{ m.role }}>{{ m.content }}{% endif %}{% endfor %}";
+    tokenizer.set_chat_template(tools_only.to_string()).unwrap();
+    let plain_user = json!({"role": "user", "content": "hi"});
+    let with_tools = |tools: Option<Value>| {
+        let mut body = json!({"model": "m", "messages": [plain_user, turn(None), of_g, of_f]});
+        if let Some(tools) = tools {
+            body["tools"] = tools;
+        }
+        let request: ChatCompletionRequest = serde_json::from_value(body).unwrap();
+        process_with_derived_profile(&request, &tokenizer, None, MediaPartOrder::MediaFirst)
+            .map(|(processed, _)| processed.text)
+    };
+    assert_eq!(
+        with_tools(None).unwrap(),
+        "<user>hi<call>fg<tool>of g<tool>of f"
+    );
+    assert_eq!(
+        with_tools(Some(json!([]))).unwrap(),
+        "<user>hi<call>fg<tool>of g<tool>of f"
+    );
+    let declared =
+        json!([{"type": "function", "function": {"name": "f", "parameters": {"type": "object"}}}]);
+    assert_eq!(
+        with_tools(Some(declared)).unwrap(),
+        "<user>hi<call>f<tool>of f<call>g<tool>of g"
+    );
+}
+
 /// An assistant turn that opens with a header the generation prompt
 /// lacks: the continued text must follow the header.
 const HEADER_TEMPLATE: &str = r"
