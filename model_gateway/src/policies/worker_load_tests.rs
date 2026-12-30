@@ -83,24 +83,32 @@ async fn one_engine_of_two_ranks() -> (
     (port, monitor, workers, key)
 }
 
-/// The rank workers of one gRPC engine share one `GetLoads` per tick: the
-/// engine answers once, and every rank worker gets its contact and its
-/// own rank's part of the answer, as its own poll would have had it (the
-/// canned engine names rank 0 only, so rank 1 has no report).
+/// Each rank worker of a gRPC engine is polled over its own connection:
+/// both send `GetLoads`, clear their own failure, and keep only their own
+/// rank's slice (the canned engine names rank 0 only).
 #[tokio::test]
-async fn the_rank_workers_of_one_grpc_engine_share_one_poll() {
+async fn each_rank_worker_of_one_grpc_engine_polls_over_its_own_connection() {
     let (port, monitor, workers, key) = one_engine_of_two_ranks().await;
     let polls_before = mock_worker::overrides::for_port(port).loads_polls();
-    // A transport failure noted on each rank worker: the one GetLoads'
-    // contact must clear it on both.
     for worker in &workers {
+        assert!(worker.engine_connection_if_initialized().is_none());
         worker.runtime_state().unwrap().note_transport_failure();
     }
     poll_group_once_for_test(&monitor, &key, Duration::from_secs(10), Instant::now()).await;
     assert_eq!(
         mock_worker::overrides::for_port(port).loads_polls() - polls_before,
-        1,
-        "one GetLoads for the engine's two rank workers"
+        2,
+        "one GetLoads per rank worker of the gRPC engine"
+    );
+    let c0 = workers[0]
+        .engine_connection_if_initialized()
+        .expect("rank 0 opened its own gRPC client");
+    let c1 = workers[1]
+        .engine_connection_if_initialized()
+        .expect("rank 1 opened its own gRPC client");
+    assert!(
+        !Arc::ptr_eq(&c0, &c1),
+        "the two rank workers hold distinct gRPC connections"
     );
 
     let snapshot = monitor.load_snapshot();
@@ -110,12 +118,12 @@ async fn the_rank_workers_of_one_grpc_engine_share_one_poll() {
     assert_eq!((report.loads.len(), report.loads[0].dp_rank), (1, 0));
     assert!(
         snapshot.get(workers[1].url()).is_none(),
-        "a rank the answer does not name has no report, as its own poll would have had it"
+        "a rank the answer does not name has no report"
     );
     for worker in &workers {
         assert!(
             !worker.runtime_state().unwrap().transport_failure_pending(),
-            "the contact is every member's: {}",
+            "each rank's own GetLoads clears its pending failure: {}",
             worker.url()
         );
     }
