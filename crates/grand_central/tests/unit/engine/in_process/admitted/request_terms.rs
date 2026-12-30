@@ -1079,13 +1079,10 @@ async fn first_fit_uncapped_ticket_waits_while_mixed_rule_room_invalidated_betwe
     go_look.wait();
 
     // Restate has now dropped `turn` (restating is even) with room still at -inf, paused right
-    // before `rejudged()` republishes valid room. Failing placement on t1 returns its turn via
-    // `Booking::end_turn` -> `wake_one` without acquiring `Admitted::kept`.
+    // before `rejudged()` republishes valid room. The size check on t1's return ends its turn and
+    // wakes the queue without acquiring `Admitted::kept`.
     in_rejudge.wait();
-    assert!(
-        place_tok(&tokens100, 0, -100, Some(t1)).is_err(),
-        "turned request t1 must be rejected while published room is -inf"
-    );
+    let returned = place_tok(&tokens100, 0, -100, Some(t1));
     let turned_while_invalidated = wait2.as_mut().poll(&mut cx);
     let placed_while_invalidated = if turned_while_invalidated == Poll::Ready(Turn::Now) {
         Some(place_tok(&tokens100, 0, -100, Some(t2)).is_ok())
@@ -1096,20 +1093,27 @@ async fn first_fit_uncapped_ticket_waits_while_mixed_rule_room_invalidated_betwe
     go_rejudge.wait();
     handle.join().expect("restate thread");
 
+    let Err(Unplaced::Held(again)) = returned else {
+        panic!("turned request t1 must wait again while published room is -inf");
+    };
+    assert_eq!(again.id, t1.id);
     assert_eq!(
         turned_while_invalidated,
         Poll::Pending,
         "uncapped first-fit ticket must not receive a turn while published room is invalidated (placed_while_invalidated={placed_while_invalidated:?})"
     );
+    let mut first = place_tok(&tokens100, 0, -100, Some(t1))
+        .expect("rejudged republishing valid room 300 must give t1 its turn again");
+    first.sent(Side::Single);
     assert_eq!(
         wait2.as_mut().poll(&mut cx),
         Poll::Ready(Turn::Now),
-        "rejudged republishing valid room 300 must wake the waiting ticket"
+        "t1's pick leaves room 200 and must wake the waiting ticket"
     );
     let mut placed = place_tok(&tokens100, 0, -100, Some(t2))
         .expect("ticket granted after valid room republish must place without being shed");
     placed.sent(Side::Single);
-    drop((a, b, c, placed));
+    drop((a, b, c, first, placed));
 }
 
 fn report_cap(cap: f64) -> WorkerLoadResponse {

@@ -352,6 +352,120 @@ async fn the_waiting_ticket_that_fills_the_room_goes_first_under_best_fit() {
 }
 
 #[test]
+fn a_sized_turn_that_returns_after_its_worker_filled_up_waits_again() {
+    let ids = [7_u32; 150];
+    for order in ["first-fit", "best-fit"] {
+        let engine = ordered(Some(order));
+        let members = PublishedList::new(pool(1));
+        let place = |priority: i32, tokens: usize, ticket: Option<Ticket>| {
+            let prompt = Prompt {
+                tokens: Some(&ids[..tokens]),
+                ..Prompt::NONE
+            };
+            let lists = WorkerLists::Single(members.lent());
+            engine.place(&PlaceRequest {
+                prompt,
+                ..request(priority, 0, ticket, lists)
+            })
+        };
+        let waits = |answer: Result<_, Unplaced>| match answer.map(|_| ()) {
+            Err(Unplaced::Held(ticket)) => ticket,
+            other => panic!("{order}: no room for it: {other:?}"),
+        };
+        let turned = |ticket: Ticket| engine.tickets.turned_for(ticket.id, MODEL, 1);
+        let stays = place(-100, 60, None).expect("room");
+        let ends = place(-100, 40, None).expect("room");
+        let ticket = waits(place(-100, 40, None));
+        drop(ends);
+        assert!(turned(ticket), "{order}: 40 fit beside 60");
+
+        let mut unheld = place(0, 20, None).expect("no queue holds it");
+        unheld.sent(Side::Single);
+        assert_eq!(held(engine).0, [80.0]);
+        let again = waits(place(-100, 40, Some(ticket)));
+        assert_eq!(again.id, ticket.id, "{order}: it keeps its place");
+        assert!(!turned(ticket), "{order}: 40 do not fit beside 80");
+        let one_booked = ((vec![80.0], 1), 0);
+        assert_eq!(
+            (held(engine), stood(engine).1),
+            one_booked,
+            "no turn is out"
+        );
+        drop(unheld);
+        assert!(turned(ticket), "{order}: they fit again");
+        let placed = place(-100, 40, Some(ticket)).expect("its turn came");
+
+        let aged = waits(place(-100, 50, None));
+        drop(placed);
+        assert!(!turned(aged), "{order}: 50 do not fit beside 60");
+        engine.sweep(Instant::now() + Duration::from_millis(599_999));
+        assert!(turned(aged), "{order}: it waited out its threshold");
+        let placed = place(-100, 50, Some(aged)).expect("an aged turn skips the size test");
+        drop((stays, placed));
+    }
+}
+
+/// Its queue fills while the turn is out: a refusal would end its ticket.
+#[test]
+fn a_sized_turn_whose_worker_filled_up_goes_where_another_worker_takes_it() {
+    use crate::tracking::Placement;
+
+    let ids = [7_u32; 150];
+    for order in ["first-fit", "best-fit"] {
+        let engine = ordered(Some(order));
+        let members = PublishedList::new(pool(2));
+        let place = |at: usize, priority: i32, tokens: usize| {
+            let on_one = |worker: &dyn Worker| worker.url() == url(at);
+            let prompt = Prompt {
+                tokens: Some(&ids[..tokens]),
+                ..Prompt::NONE
+            };
+            let lists = WorkerLists::Single(members.lent());
+            let asked = PlaceRequest {
+                prompt,
+                admits: Some(&on_one),
+                ..request(priority, 0, None, lists)
+            };
+            let mut placed = engine.place(&asked).map(Placement::kept).expect("room");
+            placed.sent(Side::Single);
+            placed
+        };
+        let asks = |tokens: usize, ticket: Option<Ticket>| {
+            let prompt = Prompt {
+                tokens: Some(&ids[..tokens]),
+                ..Prompt::NONE
+            };
+            let lists = WorkerLists::Single(members.lent());
+            engine.place(&PlaceRequest {
+                prompt,
+                ..request(-100, 0, ticket, lists)
+            })
+        };
+        let waits = |tokens| match asks(tokens, None).map(|_| ()) {
+            Err(Unplaced::Held(ticket)) => ticket,
+            other => panic!("{order}: no room for it: {other:?}"),
+        };
+        let (stays, half) = (place(0, -100, 60), place(1, -100, 50));
+        let (ends, goes) = (place(0, -100, 40), place(1, -100, 50));
+        let ticket = waits(40);
+        drop(ends);
+        let turned = engine.tickets.turned_for(ticket.id, MODEL, 1);
+        assert!(turned, "{order}: 40 fit beside 60 on the first worker");
+
+        let full = [60; 3].map(waits);
+        let unheld = place(0, 0, 20);
+        drop(goes);
+        let placed = asks(40, Some(ticket)).map(Placement::kept);
+        let refused = placed.as_ref().err();
+        assert!(
+            refused.is_none(),
+            "{order}: the second worker takes it: {refused:?}"
+        );
+        drop((stays, half, unheld, placed, full));
+    }
+}
+
+#[test]
 fn tenants_take_turns_under_tenant_fair_alone() {
     let ids = [7_u32; 150];
     for order in ["tenant-fair", "fifo"] {

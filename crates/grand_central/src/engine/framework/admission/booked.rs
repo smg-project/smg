@@ -25,7 +25,7 @@ use super::{
     member_among, reaches,
     worker::one,
     Admitted, DeferredPayloads, Engine, Hold, LoadDefer, LoadLimitRule, LoadLimits, Part, Senders,
-    Since, WorkerLoad, BEFORE_COUNT, REVISION, UNLISTED, WAITS,
+    Since, WorkerLoad, BEFORE_COUNT, POOLS, REVISION, UNLISTED, WAITS,
 };
 use crate::{
     engine::{
@@ -550,15 +550,34 @@ impl LoadLimits {
         tightest.map_or(Measure::NONE, |(_, measure)| measure)
     }
 
-    #[inline(never)]
     pub(crate) fn fits(&self, part: impl Booked, pools: u8) -> bool {
+        self.fits_on(part, pools, &mut Takers::default())
+    }
+
+    /// [`Self::fits`], and in `takers` the members that take the part.
+    #[inline(never)]
+    pub(crate) fn fits_on(&self, part: impl Booked, pools: u8, takers: &mut Takers) -> bool {
         let on = pools & self.enforced_queue_pools();
         // Read before any member is: a pick adds its part to one, then ends its turn.
         let usable = |pool| self.usable_beyond_turns(pool, part.level());
+        let asked = (part.level(), part.whole());
         self.candidate(part)
-            && (0..self.pools.len())
-                .filter(|pool| on & (1 << pool) != 0)
-                .all(|pool| usable(pool) && self.taken_on(pool, (part.level(), part.whole()), true))
+            && (takers.0.iter_mut().enumerate())
+                .filter(|(pool, _)| on & (1 << pool) != 0)
+                .all(|(pool, taker)| usable(pool) && self.taken_on(pool, asked, true, taker))
+    }
+
+    /// Whether the members of [`Self::fits_on`] take the part still. Where one does not, the other
+    /// members of its pool are read, so a part that another takes is not refused.
+    #[inline(never)]
+    pub(crate) fn still_taken(&self, takers: &Takers, part: impl Booked, pools: u8) -> bool {
+        let on = pools & self.enforced_queue_pools();
+        let asked = (part.level(), part.whole());
+        takers.0.iter().enumerate().all(|(pool, taker)| {
+            let taker = taker.as_ref().filter(|_| on & (1 << pool) != 0);
+            taker.is_none_or(|member| self.takes(member, pool, asked, true, None))
+                || self.taken_on(pool, asked, true, &mut None)
+        })
     }
 
     /// A turn out may take any usable worker, and none that a request limit refuses.
@@ -571,15 +590,23 @@ impl LoadLimits {
         i64::from(room.usable[level].load(SeqCst)) > i64::from(out)
     }
 
-    pub(super) fn taken_on(&self, pool: usize, asked: (usize, Part), rejudge: bool) -> bool {
+    pub(super) fn taken_on(
+        &self,
+        pool: usize,
+        asked: (usize, Part),
+        rejudge: bool,
+        taker: &mut Option<Arc<WorkerLoad>>,
+    ) -> bool {
         let Some(sizing) = self.pools.get(pool).and_then(|room| room.sizing.as_deref()) else {
             return true;
         };
         let plain = (self.request_rules == 0).then_some(self.queue_rules);
-        sizing
-            .members()
+        let members = sizing.members();
+        let taken = members
             .iter()
-            .any(|member| self.takes(member, pool, asked, rejudge, plain))
+            .find(|member| self.takes(member, pool, asked, rejudge, plain));
+        *taker = taken.cloned();
+        taker.is_some()
     }
 }
 
@@ -623,6 +650,10 @@ impl<B: Booked> Booked for Under<B> {
         self.level
     }
 }
+
+/// By pool, the member that takes a sized part.
+#[derive(Debug, Default)]
+pub(crate) struct Takers([Option<Arc<WorkerLoad>>; POOLS]);
 
 const SHARDS: usize = 16;
 

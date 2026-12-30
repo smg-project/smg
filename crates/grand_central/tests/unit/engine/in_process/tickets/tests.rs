@@ -37,6 +37,9 @@ mod tenants;
 mod ticket_ends;
 mod turned;
 
+/// The file's own record; `Ticket` is what a request states.
+type Filed = super::Ticket;
+
 const ADMISSION: &str = "batch";
 const MODEL: &str = "model-a";
 
@@ -260,14 +263,8 @@ impl Pool {
         };
         room && part.tokens <= self.largest.get()
     }
-}
 
-impl Room for Pool {
-    fn holds(&self, band: i32) -> bool {
-        (self.floor..=self.top).contains(&band)
-    }
-
-    fn book(&self, part: Part, _: u8, band: Option<i32>) -> bool {
+    fn take(&self, part: Part, band: Option<i32>) -> bool {
         if self.loses.get() != 0 {
             self.loses.set(self.loses.get() - 1);
             return false;
@@ -278,6 +275,16 @@ impl Room for Pool {
         }
         fits
     }
+}
+
+impl Room for Pool {
+    fn holds(&self, band: i32) -> bool {
+        (self.floor..=self.top).contains(&band)
+    }
+
+    fn book(&self, ticket: &mut Filed, aged: bool) -> bool {
+        self.take(ticket.part, (!aged).then_some(ticket.band))
+    }
 
     fn candidate(&self, part: Part, _: u8, band: i32) -> bool {
         if self.blind.get() {
@@ -287,16 +294,20 @@ impl Room for Pool {
         self.fits(part, Some(band))
     }
 
-    fn turn_stands(&self, _: u8, band: Option<i32>) -> bool {
-        let level = band.map_or(0, |band| self.entries.level_of(band));
+    fn turn_stands(&self, ticket: &Filed, aged: bool) -> bool {
+        let level = if aged {
+            0
+        } else {
+            self.entries.level_of(ticket.band)
+        };
         let ceiling = self.entries.ceiling_of(level, f64::from(self.free.get()));
         !self.unbooking.get() && f64::from(self.booked.get()) <= ceiling
     }
 
     /// An arrival that passes puts its part on its worker at its pick; the room's one load limit
     /// holds the part from here, as it holds a turn's.
-    fn arrives(&self, part: Part, pools: u8, band: i32) -> bool {
-        self.book(part, pools, Some(band))
+    fn arrives(&self, part: Part, _: u8, band: i32) -> bool {
+        self.take(part, Some(band))
     }
 
     /// The room's one load limit: its ceiling for the band less what is

@@ -895,23 +895,23 @@ impl Room for AgedRoom {
         self.0.holds(band)
     }
 
-    fn book(&self, part: Part, pools: u8, band: Option<i32>) -> bool {
-        if band.is_none() {
+    fn book(&self, ticket: &mut Filed, aged: bool) -> bool {
+        if aged {
             if self.0.booked.get() < self.0.free.get() {
                 self.0.booked.set(self.0.booked.get() + 1);
                 return true;
             }
             return false;
         }
-        self.0.book(part, pools, band)
+        self.0.book(ticket, aged)
     }
 
     fn candidate(&self, part: Part, pools: u8, band: i32) -> bool {
         self.0.candidate(part, pools, band)
     }
 
-    fn turn_stands(&self, pools: u8, band: Option<i32>) -> bool {
-        self.0.turn_stands(pools, band)
+    fn turn_stands(&self, ticket: &Filed, aged: bool) -> bool {
+        self.0.turn_stands(ticket, aged)
     }
 
     fn arrives(&self, part: Part, pools: u8, band: i32) -> bool {

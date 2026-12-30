@@ -2,7 +2,7 @@ use std::time::Duration;
 
 use super::*;
 use crate::engine::{
-    framework::admission::Part,
+    framework::admission::{booked::Under, LoadLimits, Part},
     in_process::tickets::{Room, Rooms},
 };
 
@@ -356,7 +356,7 @@ fn a_queue_covering_every_priority_sizes_a_ticket_only_until_it_starves() {
             uncached: 0,
             output: 0,
         };
-        assert!(Room::book(&room, turn, FIRST, Some(i32::MAX)));
+        assert!(room.fits(turn, FIRST) && LoadLimits::book(&room, turn, FIRST));
         let facts = RequestFacts {
             model: MODEL,
             prompt_tokens: 50,
@@ -416,7 +416,8 @@ fn a_rooms_look_says_what_its_booking_says_over_each_kind_of_load_limit() {
         for (band, free) in [(-100, lower), (-5, 2)] {
             for out in 0..=free {
                 let looked = Room::candidate(&room, part, FIRST, band);
-                let booked = Room::book(&room, part, FIRST, Some(band));
+                let level = room.entries().level_of(band);
+                let booked = LoadLimits::book(&room, Under { part, level }, FIRST);
                 let room_left = out < free;
                 assert_eq!(
                     (looked, booked),

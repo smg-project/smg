@@ -430,14 +430,14 @@ fn in_flight_deferred_seek_cannot_rearm_requeued_stale_turn() {
         fn arrives(&self, part: Part, pools: u8, band: i32) -> bool {
             self.pool.arrives(part, pools, band)
         }
-        fn book(&self, part: Part, pools: u8, band: Option<i32>) -> bool {
-            self.pool.book(part, pools, band)
+        fn book(&self, ticket: &mut Filed, aged: bool) -> bool {
+            self.pool.book(ticket, aged)
         }
         fn candidate(&self, part: Part, pools: u8, band: i32) -> bool {
             self.pool.candidate(part, pools, band)
         }
-        fn turn_stands(&self, pools: u8, band: Option<i32>) -> bool {
-            self.pool.turn_stands(pools, band)
+        fn turn_stands(&self, ticket: &Filed, aged: bool) -> bool {
+            self.pool.turn_stands(ticket, aged)
         }
         fn measure(&self, band: i32) -> Measure {
             self.pool.measure(band)
@@ -579,14 +579,14 @@ async fn seek_all_skips_second_order_head_expiring_during_first_seek() {
         fn arrives(&self, part: Part, pools: u8, band: i32) -> bool {
             self.pool.arrives(part, pools, band)
         }
-        fn book(&self, part: Part, pools: u8, band: Option<i32>) -> bool {
-            self.pool.book(part, pools, band)
+        fn book(&self, ticket: &mut Filed, aged: bool) -> bool {
+            self.pool.book(ticket, aged)
         }
         fn candidate(&self, part: Part, pools: u8, band: i32) -> bool {
             self.pool.candidate(part, pools, band)
         }
-        fn turn_stands(&self, pools: u8, band: Option<i32>) -> bool {
-            self.pool.turn_stands(pools, band)
+        fn turn_stands(&self, ticket: &Filed, aged: bool) -> bool {
+            self.pool.turn_stands(ticket, aged)
         }
         fn measure(&self, band: i32) -> Measure {
             self.pool.measure(band)
@@ -854,14 +854,14 @@ fn a_deferred_seek_canceled_or_turned_by_an_earlier_eviction_in_seek_all_does_no
         fn holds(&self, band: i32) -> bool {
             self.pool.holds(band)
         }
-        fn book(&self, part: Part, pools: u8, band: Option<i32>) -> bool {
-            self.pool.book(part, pools, band)
+        fn book(&self, ticket: &mut Filed, aged: bool) -> bool {
+            self.pool.book(ticket, aged)
         }
         fn candidate(&self, part: Part, pools: u8, band: i32) -> bool {
             self.pool.candidate(part, pools, band)
         }
-        fn turn_stands(&self, pools: u8, band: Option<i32>) -> bool {
-            self.pool.turn_stands(pools, band)
+        fn turn_stands(&self, ticket: &Filed, aged: bool) -> bool {
+            self.pool.turn_stands(ticket, aged)
         }
         fn arrives(&self, part: Part, pools: u8, band: i32) -> bool {
             self.pool.arrives(part, pools, band)
@@ -1165,14 +1165,14 @@ fn a_deferred_seek_displaced_by_a_higher_band_ticket_stays_deferred_until_head_a
         fn holds(&self, band: i32) -> bool {
             self.pool.holds(band)
         }
-        fn book(&self, part: Part, pools: u8, band: Option<i32>) -> bool {
-            self.pool.book(part, pools, band)
+        fn book(&self, ticket: &mut Filed, aged: bool) -> bool {
+            self.pool.book(ticket, aged)
         }
         fn candidate(&self, part: Part, pools: u8, band: i32) -> bool {
             self.pool.candidate(part, pools, band)
         }
-        fn turn_stands(&self, pools: u8, band: Option<i32>) -> bool {
-            self.pool.turn_stands(pools, band)
+        fn turn_stands(&self, ticket: &Filed, aged: bool) -> bool {
+            self.pool.turn_stands(ticket, aged)
         }
         fn arrives(&self, part: Part, pools: u8, band: i32) -> bool {
             self.pool.arrives(part, pools, band)
