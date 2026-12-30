@@ -2787,17 +2787,21 @@ To keep it from such a worker, register the worker by `POST /workers` with a key
 
 **Which requests get a copy.**
 
-- **Text alone:** chat, `/v1/messages`, completions and `/generate` (naming a model) over HTTP, with text or token ids, sampling, and a response format.
+- **Text:** chat, `/v1/messages`, completions and `/generate` (naming a model) over HTTP, with text or token ids, sampling, and a response format.
+
+- **Images that the body holds:** as base64, or as a `data:` URL.
+  Many are larger than `--max-buffered-request-bytes` lets a copied body be, 1 MiB by default: raise it for them.
 
 - **Tools that the client runs:** a chat tool of the type `function`, and a tool of `/v1/messages` that is `custom` or has no type.
-  Their calls and their results as text go along.
+  Their calls go along, and their results as text or as such images.
 
 - **What a coding agent sends with each request:** the model's thinking, `metadata.user_id`, `output_config`, `safeguards`, and the edit of `context_management` that clears earlier thinking.
 
 - **Nothing else is copied**, and each such request counts as `unjudged` in [`smg_mirror_dropped_total`](metrics.md#copies-of-a-shadow).
   Read that counter first: it says how much of the traffic the second set does not see.
 
-- Requests with media get no copy yet, whether the file is in the body or named by a URL or an id.
+- Requests with other media get no copy yet: an image named by any other URL or by an id, and any clip or document.
+  The second server would fetch a URL once more, and may not hold the file behind an id.
 
 - **An agent that uses the server's own tools is not mirrored.**
   Web search, code execution, an MCP server or a `container` in the body keeps the request on the live side.

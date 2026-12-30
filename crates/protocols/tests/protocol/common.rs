@@ -1629,7 +1629,8 @@ fn agents_messages_request() -> Value {
             ] },
             { "role": "user", "content": [
                 { "type": "tool_result", "tool_use_id": "toolu_1", "is_error": false,
-                    "content": [{ "type": "text", "text": "main.rs" }],
+                    "content": [{ "type": "text", "text": "main.rs" }, { "type": "image",
+                        "source": { "type": "base64", "media_type": "image/png", "data": "AA==" } }],
                     "cache_control": { "type": "ephemeral" } }
             ] }
         ],
@@ -1655,7 +1656,9 @@ fn agents_chat_request() -> Value {
         "stream_options": { "include_usage": true },
         "messages": [
             { "role": "system", "content": "You are a coding agent." },
-            { "role": "user", "content": [{ "type": "text", "text": "List the files." }] },
+            { "role": "user", "content": [{ "type": "text", "text": "List the files." },
+                { "type": "image_url", "image_url": { "url": "data:image/png;base64,AA==",
+                    "detail": "low", "max_long_side_pixel": 504 } }] },
             { "role": "assistant", "content": null, "reasoning_content": "I should look.",
                 "tool_calls": [{ "id": "call_1", "type": "function",
                     "function": { "name": "bash", "arguments": "{\"command\":\"ls\"}" } }] },
@@ -2104,13 +2107,30 @@ fn a_tool_of_the_kind_of_a_block_is_unjudged() {
 }
 
 #[test]
+fn an_image_is_harmless_where_the_body_holds_all_of_them() {
+    let picture = |url: &str| json!({ "type": "image_url", "image_url": { "url": url } });
+    let turn = |parts: Value| json!({ "messages": [{ "role": "user", "content": parts }] });
+    let (held, remote) = ("data:image/png;base64,AA==", "https://files.example/a");
+    let source = json!({ "type": "url", "url": held });
+    let both_held = [
+        (
+            "messages",
+            turn(json!([{ "type": "image", "source": source }])),
+        ),
+        ("chat", turn(json!([picture(held), picture(held)]))),
+    ];
+    assert_second_sends(SecondSend::Harmless, both_held);
+    let one_held = turn(json!([picture(held), picture(remote)]));
+    assert_second_sends(SecondSend::Unjudged, [("chat", one_held)]);
+}
+
+#[test]
 fn everything_else_is_unjudged() {
     let turn = |part: Value| json!({ "messages": [{ "role": "user", "content": [part] }] });
     let image = |source: Value| turn(json!({ "type": "image", "source": source }));
     let picture = |url: &str| turn(json!({ "type": "image_url", "image_url": { "url": url } }));
     let tools = |tool: Value| json!({ "tools": [{ "name": "f", "input_schema": { "type": "object" } }, tool] });
     let remote = json!({ "type": "url", "url": "https://files.example/a?signature=s" });
-    let held = json!({ "type": "base64", "media_type": "image/png", "data": "AA==" });
     let none = json!({});
     assert_second_sends(
         SecondSend::Unjudged,
@@ -2121,16 +2141,15 @@ fn everything_else_is_unjudged() {
             ("rerank", none.clone()),
             ("responses", none.clone()),
             ("count tokens", none),
-            // Media, wherever it is held.
+            // An image that the body does not hold, and any other media.
             ("messages", image(remote.clone())),
-            ("messages", image(held.clone())),
             (
                 "messages",
                 image(json!({ "type": "file", "file_id": "file_1" })),
             ),
             (
                 "messages",
-                turn(json!({ "type": "document", "source": remote })),
+                turn(json!({ "type": "document", "source": remote.clone() })),
             ),
             (
                 "messages",
@@ -2140,10 +2159,16 @@ fn everything_else_is_unjudged() {
             (
                 "messages",
                 turn(json!({ "type": "tool_result", "tool_use_id": "t",
-                "content": [{ "type": "image", "source": held }] })),
+                "content": [{ "type": "image", "source": remote }] })),
             ),
             ("chat", picture("https://files.example/a?signature=s")),
-            ("chat", picture("data:image/png;base64,AA==")),
+            ("chat", picture("file:///data/a.png")),
+            (
+                "chat",
+                turn(
+                    json!({ "type": "video_url", "video_url": { "url": "data:video/mp4;base64,AA==" } }),
+                ),
+            ),
             (
                 "chat",
                 turn(
