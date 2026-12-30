@@ -10052,6 +10052,107 @@ pub(crate) mod tests {
         assert_eq!(out_nine_str.segments, out_nine_obj.segments);
     }
 
+    /// Pins a mixed-width parallel string-call shape where the estimate falls short
+    /// by one slot (`59 -> 64` for `65` emitted) and bounds 2- and 3-call combinations.
+    #[test]
+    fn mixed_width_parallel_string_calls_bound_buffer_growth() {
+        let p_chat = params(Some(false), None);
+        let k_json = |k: usize| -> String {
+            let mut m = Map::with_capacity(k);
+            for j in 0..k {
+                m.insert(format!("k{j}"), json!(j));
+            }
+            serde_json::to_string(&m).unwrap()
+        };
+        let build_conv = |args: &[String]| -> Vec<Value> {
+            let calls: Vec<Value> = args
+                .iter()
+                .enumerate()
+                .map(|(idx, s)| {
+                    json!({
+                        "id": format!("c{idx}"),
+                        "function": {"name": "f", "arguments": s}
+                    })
+                })
+                .collect();
+            let mut msgs = Vec::with_capacity(2 + args.len());
+            msgs.push(json!({"role": "user", "content": "hi"}));
+            msgs.push(json!({"role": "assistant", "content": "", "tool_calls": calls}));
+            for idx in 0..args.len() {
+                msgs.push(json!({
+                    "role": "tool",
+                    "tool_call_id": format!("c{idx}"),
+                    "content": "ok"
+                }));
+            }
+            msgs
+        };
+
+        let mixed = build_conv(&[r#"{"a":1}"#.to_owned(), r#"{"a":1,"b":2,"c":3}"#.to_owned()]);
+        RAW_SEGMENT_ESTIMATE.with(|c| c.set(usize::MAX));
+        INITIAL_SEGMENT_CAP.with(|c| c.set(usize::MAX));
+        let out =
+            render_kimi_k3_xtml_prompt_cow(KimiXtml::K3, Cow::Borrowed(&mixed), &p_chat, None)
+                .unwrap();
+        assert_eq!(RAW_SEGMENT_ESTIMATE.with(Cell::get), 59);
+        assert_eq!(INITIAL_SEGMENT_CAP.with(Cell::get), 64);
+        assert_eq!(out.segments.len(), 65);
+        assert_eq!(out.segments.capacity(), 128);
+
+        let arg_table: Vec<String> = (1..=9).map(k_json).collect();
+        let sweep = |arity: usize| -> (usize, usize) {
+            let mut covered = 0usize;
+            let mut grow_once = 0usize;
+            let total = 9usize.pow(arity as u32);
+            let mut ks = vec![0usize; arity];
+            let mut args = vec![String::new(); arity];
+            for mut code in 0..total {
+                for slot in 0..arity {
+                    let k = (code % 9) + 1;
+                    code /= 9;
+                    ks[slot] = k;
+                    args[slot].clone_from(&arg_table[k - 1]);
+                }
+                let msgs = build_conv(&args);
+                let shortfall: usize = ks
+                    .iter()
+                    .map(|&k| k.saturating_sub(2) * OBJECT_ARG_SEGMENTS)
+                    .sum();
+                RAW_SEGMENT_ESTIMATE.with(|c| c.set(usize::MAX));
+                INITIAL_SEGMENT_CAP.with(|c| c.set(usize::MAX));
+                let rendered = render_kimi_k3_xtml_prompt_cow(
+                    KimiXtml::K3,
+                    Cow::Borrowed(&msgs),
+                    &p_chat,
+                    None,
+                )
+                .unwrap();
+                let raw = RAW_SEGMENT_ESTIMATE.with(Cell::get);
+                let cap_before = INITIAL_SEGMENT_CAP.with(Cell::get);
+                let len = rendered.segments.len();
+                let cap_after = rendered.segments.capacity();
+                if cap_before >= len {
+                    assert_eq!(cap_after, cap_before, "ks={ks:?}: unexpected growth");
+                    covered += 1;
+                } else {
+                    assert!(
+                        raw + shortfall >= len,
+                        "ks={ks:?}: raw {raw} + shortfall {shortfall} < len {len}"
+                    );
+                    assert_eq!(
+                        cap_after,
+                        cap_before * 2,
+                        "ks={ks:?}: expected single growth {cap_before}->{cap_after} (len={len})"
+                    );
+                    grow_once += 1;
+                }
+            }
+            (covered, grow_once)
+        };
+        assert_eq!(sweep(2), (52, 29));
+        assert_eq!(sweep(3), (165, 564));
+    }
+
     #[test]
     fn scan_msg_summary_matches_map_get_across_orders_sizes_duplicates_and_budget_edge() {
         let check = |label: &str, obj: &Map<String, Value>| {
