@@ -1190,10 +1190,9 @@ impl Format {
 
     /// `after` is what the template writes after the thought's close ([`Message::after`]), which
     /// the tag writes wherever it writes the close or starts right after it, so it begins as the
-    /// template does there, save before a call the request owes on a table that admits the thought
-    /// there (`Format::may_think_before_calls`), where it is optional. Empty where the table has
-    /// no layout or the caller writes it itself (an answer's tag); owed on no start where the
-    /// prompt closed the thought and wrote it.
+    /// template does there; it is optional before an owed call where `may_think_before_calls`.
+    /// Empty where the table has no layout or the caller writes it itself (an answer's tag); owed
+    /// on no start where the prompt closed the thought and wrote it.
     #[expect(
         clippy::too_many_arguments,
         reason = "the body, whether the request owes it, and where the prompt and the engine \
