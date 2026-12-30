@@ -8,8 +8,8 @@ use openai_protocol::{
     worker::{RuntimeType, WorkerType},
 };
 use smg::{
-    config::RouterConfig, observability::metrics_server::start_metrics_server,
-    policies::kv_index::event_monitor::KvEventMonitor,
+    config::RouterConfig, kv_events::event_monitor::KvEventMonitor,
+    observability::metrics_server::start_metrics_server,
     server::connection_timeouts::ConnectionTimeouts,
 };
 use smg_worker::{identity::basic::Worker, kv_events::SubscriptionKind, worker::LoadReportSource};

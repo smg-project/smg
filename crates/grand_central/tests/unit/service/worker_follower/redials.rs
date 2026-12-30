@@ -47,6 +47,7 @@ use crate::{
         },
     },
     store::MemoryStore,
+    tests::logs::{subscribe, ThreadSubscriber},
 };
 
 const LONG: Duration = Duration::from_secs(600);
@@ -200,8 +201,7 @@ impl<F: Future<Output = ()>> Future for ClockHeld<F> {
 
 struct Hearing {
     said: Said,
-    _beside: tracing::Dispatch,
-    _heard: tracing::subscriber::DefaultGuard,
+    _heard: ThreadSubscriber,
 }
 
 impl Hearing {
@@ -219,11 +219,9 @@ impl Hearing {
     }
 
     fn with_said(said: Said) -> Self {
-        let beside = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
-        let heard = tracing::subscriber::set_default(said.clone());
+        let heard = subscribe(said.clone());
         Self {
             said,
-            _beside: beside,
             _heard: heard,
         }
     }

@@ -25,7 +25,7 @@ pub(crate) fn shadowing_document() -> PolicySpec {
     document.profiles.extend(preset("random").profiles);
     let mut ahead = document.bindings[0].clone();
     ahead.matcher.model = "another-model".to_owned();
-    document.bindings[0].shadow = Some(ShadowSpec::Profile("random".to_owned()));
+    document.bindings[0].compare = Some(ShadowSpec::Profile("random".to_owned()));
     document.bindings.insert(0, ahead);
     document
 }
@@ -46,7 +46,7 @@ pub(crate) fn side_kinds(rendered: &str, binding: u32, side: &str) -> [Option<u6
             format!(r#"kind="{kind}""#),
         ];
         let of_kind = |line: &&str| {
-            line.starts_with("smg_policy_shadow_decisions_total{")
+            line.starts_with("smg_policy_compare_decisions_total{")
                 && labels.iter().all(|label| line.contains(label.as_str()))
         };
         let line = rendered.lines().find(of_kind)?;

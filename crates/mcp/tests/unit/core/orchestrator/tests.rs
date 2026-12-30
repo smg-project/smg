@@ -243,7 +243,9 @@ async fn an_expired_call_maps_to_the_timeout_error() {
     assert!(result.is_err(), "the bound must fire");
 
     let mapped = McpOrchestrator::map_call_result("srv", "order", 7, result);
-    assert!(matches!(mapped, Err(McpError::CallTimeout { secs: 7, .. })));
+    assert!(
+        matches!(&mapped, Err(e @ McpError::CallTimeout { secs: 7, .. }) if e.kind() == "timeout")
+    );
 }
 
 #[test]
@@ -1099,6 +1101,7 @@ async fn a_dynamic_call_uses_the_connection_its_own_caller_made() {
             output.error_message,
             Some(format!("Tool 'missing' not found on server '{named}'"))
         );
+        assert_eq!(output.error_kind, Some("tool_not_found"));
     }
     let who = ToolExecutionInput {
         tool_name: "who".to_string(),
@@ -1114,8 +1117,10 @@ async fn a_dynamic_call_uses_the_connection_its_own_caller_made() {
     );
 
     servers.remove(1).cancel().await.unwrap();
+    let failed = second.execute_tool(input()).await;
+    assert_eq!(failed.error_kind, Some("server_disconnected"));
     assert_eq!(
-        second.execute_tool(input()).await.error_message.as_deref(),
+        failed.error_message.as_deref(),
         Some("Tool call failed: Server disconnected: tools")
     );
     let write = ToolExecutionInput {

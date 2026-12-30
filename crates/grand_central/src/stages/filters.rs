@@ -1,7 +1,7 @@
 use std::{any::Any, sync::Arc};
 
 use crate::{
-    document::spec::Needs,
+    document::spec::{Needs, LOAD_LIMIT_MAX, LOAD_LIMIT_MIN, MAX_ADMISSION_LOAD_LIMITS},
     engine::{
         framework::{retain_healthy_rows, Filter},
         id_set::IdSets,
@@ -288,6 +288,43 @@ impl HasRoomRule {
         within(used)
     }
 
+    /// [`Self::fits_with`], where a token that both an estimate of the row's only rank and the sends
+    /// hold is priced once. That only lowers the sum, so a row that fits is not asked again.
+    #[inline(always)]
+    fn fits<const RESIDENT: bool, const WAITING: bool, const KV_OR_RUNNING: bool>(
+        &self,
+        asked: f64,
+        facts: &RequestFacts<'_>,
+        row: &Candidate,
+        sent: impl FnOnce() -> Option<DispatchCounts>,
+        within: impl Fn(f64) -> bool,
+    ) -> bool {
+        let fits =
+            self.fits_with::<RESIDENT, WAITING, KV_OR_RUNNING>(asked, facts, row, sent, &within);
+        #[cfg(feature = "in-process")]
+        if let (false, true, Some(sent)) = (fits, WAITING, &self.sent) {
+            if (row.load.as_ref()).is_some_and(|load| load.lone_estimate_lead_ms != 0) {
+                return self.fits_once::<RESIDENT, KV_OR_RUNNING>(asked, facts, *row, sent, within);
+            }
+        }
+        fits
+    }
+
+    #[cfg(feature = "in-process")]
+    #[cold]
+    #[inline(never)]
+    fn fits_once<const RESIDENT: bool, const KV_OR_RUNNING: bool>(
+        &self,
+        asked: f64,
+        facts: &RequestFacts<'_>,
+        mut row: Candidate,
+        sent: &DispatchCredit,
+        within: impl FnOnce(f64) -> bool,
+    ) -> bool {
+        let sent = sent.pass(facts).reconciled(&mut row, &self.terms);
+        self.fits_with::<RESIDENT, true, KV_OR_RUNNING>(asked, facts, &row, || Some(sent), within)
+    }
+
     /// One row's word, by its report and sends as the count holds them now.
     /// `within` closes the sum ([`Self::fits_with`]).
     #[inline(always)]
@@ -295,7 +332,7 @@ impl HasRoomRule {
         &self,
         facts: &RequestFacts<'_>,
         row: &Candidate,
-        within: impl FnOnce(f64) -> bool,
+        within: impl Fn(f64) -> bool,
     ) -> bool {
         // Mapped straight into the `Option`, this closure hands the pair back through memory,
         // costing instructions for each row drawn.
@@ -305,7 +342,7 @@ impl HasRoomRule {
                 .map_or_else(DispatchCounts::default, |sent| sent.pass(facts).counts(row))
         };
         let asked = self.asked(facts);
-        self.fits_with::<RESIDENT, WAITING, KV_OR_RUNNING>(
+        self.fits::<RESIDENT, WAITING, KV_OR_RUNNING>(
             asked,
             facts,
             row,
@@ -361,7 +398,7 @@ impl HasRoomRule {
         for at in 0..kept.len() {
             let i = kept[at];
             let row = &candidates[i as usize];
-            let fits = self.fits_with::<RESIDENT, WAITING, KV_OR_RUNNING>(
+            let fits = self.fits::<RESIDENT, WAITING, KV_OR_RUNNING>(
                 asked,
                 facts,
                 row,
@@ -396,7 +433,7 @@ impl HasRoomRule {
                     .filter(|sends| sends.holds_any())
             },
             |sends, row| {
-                self.fits_with::<RESIDENT, WAITING, KV_OR_RUNNING>(
+                self.fits::<RESIDENT, WAITING, KV_OR_RUNNING>(
                     asked,
                     facts,
                     row,
@@ -576,6 +613,136 @@ pub(crate) fn retain_has_room_with_healthy(
         rule,
         rows_healthy(facts, candidates, cx, bufs, within)
     ))
+}
+
+const UNDER_SLACK: f64 = 1.0 - 4096.0 * f64::EPSILON;
+
+pub(crate) fn percent_of(value: f64, percent: u8) -> f64 {
+    match percent {
+        100 => value,
+        p => value * f64::from(p) / 100.0,
+    }
+}
+
+#[derive(Debug)]
+pub(crate) enum CapacityTarget {
+    Fixed(f64),
+    Signal { column: SignalColumn, rest: u8 },
+    RunningWindow { rest: u8 },
+}
+
+#[derive(Debug)]
+pub(crate) struct CapacityRule {
+    pub(crate) terms: Coefficients,
+    pub(crate) request_tokens: f64,
+    pub(crate) output_tokens: f64,
+    pub(crate) signals: Box<[SignalTerm]>,
+    pub(crate) target: CapacityTarget,
+    pub(crate) loads: bool,
+}
+
+impl CapacityRule {
+    fn reads_signals(&self) -> bool {
+        !self.signals.is_empty() || matches!(self.target, CapacityTarget::Signal { .. })
+    }
+
+    #[inline(always)]
+    fn asked(&self, facts: &RequestFacts<'_>) -> f64 {
+        f64::from(facts.max_output_tokens) * self.output_tokens
+            + f64::from(facts.prompt_size()) * self.request_tokens
+    }
+
+    #[inline(always)]
+    fn fits(&self, asked: f64, facts: &RequestFacts<'_>, row: &Candidate) -> Option<bool> {
+        let mut used = f64::from(facts.in_flight(row)) * self.terms.in_flight + asked;
+        if let Some(report) = row.load.as_ref().filter(|_| self.loads) {
+            used += self.terms.report_sum(report)?;
+        }
+        let cells = facts.signal_cells.filter(|_| self.reads_signals());
+        let cells = cells.and_then(|c| c.row(row.position));
+        let has_sig = row.load.is_some() || cells.is_some_and(|c| c.iter().any(|x| !x.is_none()));
+        if !self.signals.is_empty() && has_sig {
+            let cells = cells?;
+            for (sig, coeff) in &self.signals {
+                used += sig.among(cells, sig.oldest(facts))?.max(0.0) * coeff;
+            }
+        }
+        let bound = match &self.target {
+            CapacityTarget::Fixed(b) => *b,
+            CapacityTarget::Signal { .. } if !has_sig => return Some(true),
+            CapacityTarget::Signal { column, rest } => {
+                let c = column.among(cells?, column.oldest(facts))?;
+                (c > 0.0).then(|| percent_of(c.clamp(LOAD_LIMIT_MIN, LOAD_LIMIT_MAX), *rest))?
+            }
+            CapacityTarget::RunningWindow { rest } => {
+                let w = row.load.as_ref().map(|r| r.max_running).filter(|&w| w > 0);
+                match w.unwrap_or(row.running_window) {
+                    0 => return Some(true),
+                    w => percent_of(f64::from(w), *rest),
+                }
+            }
+        };
+        Some(used < bound * UNDER_SLACK)
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct HasCapacityLimits(pub(crate) Box<[CapacityRule]>);
+
+#[cfg(feature = "in-process")]
+pub(crate) fn reads_running_window(filter: &dyn Filter) -> bool {
+    let limits = (filter as &dyn Any).downcast_ref::<HasCapacityLimits>();
+    let window = |r: &CapacityRule| matches!(r.target, CapacityTarget::RunningWindow { .. });
+    limits.is_some_and(|limits| limits.0.iter().any(window))
+}
+
+impl Filter for HasCapacityLimits {
+    fn name(&self) -> &'static str {
+        HasCapacity.name()
+    }
+    fn refuses_by_reports(&self) -> bool {
+        self.0.iter().any(|r| r.terms.in_flight != 0.0)
+    }
+    fn row_wise(&self) -> bool {
+        true
+    }
+    fn needs(&self) -> Needs {
+        let mut n = Needs::default();
+        for r in &self.0 {
+            n.loads |= r.loads || matches!(r.target, CapacityTarget::RunningWindow { .. });
+            n.prompt_size |= r.request_tokens != 0.0;
+            n.signal_cells |= r.reads_signals();
+        }
+        n
+    }
+    fn keep(&self, f: &RequestFacts<'_>, c: &Candidate, cx: &Constraints<'_>) -> bool {
+        cx.overload_lifted
+            || self
+                .0
+                .iter()
+                .all(|r| r.fits(r.asked(f), f, c) == Some(true))
+    }
+    fn retain(
+        &self,
+        facts: &RequestFacts<'_>,
+        rows: &[Candidate],
+        cx: &Constraints<'_>,
+        kept: &mut Vec<u32>,
+    ) {
+        if cx.overload_lifted {
+            return;
+        }
+        let mut asked = [0.0; MAX_ADMISSION_LOAD_LIMITS];
+        for (slot, r) in asked.iter_mut().zip(&self.0) {
+            *slot = r.asked(facts);
+        }
+        kept.retain(|&i| {
+            self.0.iter().enumerate().all(|(k, r)| {
+                let a = asked.get(k).copied().unwrap_or_else(|| r.asked(facts));
+                r.fits(a, facts, &rows[i as usize]) == Some(true)
+            })
+        });
+    }
 }
 
 /// Not tried by an earlier attempt and not excluded by the host.

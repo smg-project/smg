@@ -191,6 +191,23 @@ impl EveryLine {
         self.capture.text().lines().any(|line| line.contains(text))
     }
 
+    /// A line quotes `text`, and every line that does is at DEBUG or below.
+    pub(crate) fn assert_only_debug_quotes(&self, text: &str) {
+        self.assert(|lines| {
+            let quoting: Vec<_> = lines.iter().filter(|line| line.contains(text)).collect();
+            if !quoting.is_empty()
+                && quoting.iter().all(|line| {
+                    let level = line.split_whitespace().nth(1);
+                    matches!(level, Some("DEBUG" | "TRACE"))
+                })
+            {
+                Ok(())
+            } else {
+                Err(format!("the lines that quote {text:?}: {quoting:?}"))
+            }
+        });
+    }
+
     pub(crate) fn assert(&self, judge: impl Fn(&[&str]) -> Result<(), String>) {
         let text = self.capture.text();
         let lines: Vec<&str> = text.lines().collect();

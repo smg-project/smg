@@ -116,7 +116,7 @@ fn spec_at(number: u64, mut document: PolicySpec, stages: &StageRegistry) -> App
 fn with_shadow_profile(preset: &str, twin: ProfileSpec) -> PolicySpec {
     let mut document = PolicySpec::preset(preset).expect("a built-in preset");
     document.profiles.insert("twin".into(), twin);
-    document.bindings[0].shadow = Some(ShadowSpec::Profile("twin".into()));
+    document.bindings[0].compare = Some(ShadowSpec::Profile("twin".into()));
     document
 }
 
@@ -487,7 +487,7 @@ fn a_shadow_beside_a_request_match_is_answered_by_the_entry_that_issues_no_lease
           "twin":{"filter":["healthy"],"pick":"random"}},
         "bindings":[
           {"match":{"model":"*","prompt_tokens":{"min":8}},"profile":"rest"},
-          {"match":{"model":"*"},"profile":"live","shadow":"twin"}]}"#;
+          {"match":{"model":"*"},"profile":"live","compare":"twin"}]}"#;
     let document: PolicySpec = serde_json::from_str(text).expect("a well-formed document");
     let engine = engine_of(document, &StageRegistry::builtin());
     let list = pool(3);
@@ -585,7 +585,7 @@ fn what_a_shadow_said_names_its_binding_its_kind_and_its_first_target() {
     let (engine, _) = bed(Rule::Place(0), Rule::Place(1));
     let members = PublishedList::new(Arc::clone(&list));
     let word = engine.spec().engine().shadow_for(MODEL, Phase::Single);
-    let word = word.expect("the binding's shadow");
+    let word = word.expect("the binding's compare profile");
     let mut asked = request(7);
     let maker = Asks::of(asked, Some(&members));
     let now = Instant::now();
@@ -722,7 +722,7 @@ fn a_plain_request_of_a_binding_with_a_shadow_takes_the_whole_decision() {
     let mut document = with_shadow_profile("round_robin", profile_of("round_robin"));
     let mut named = document.bindings[0].clone();
     named.matcher.model = "alpha-*".to_owned();
-    named.shadow = None;
+    named.compare = None;
     document.bindings.insert(0, named);
     let engine = engine_of(document, &stages);
     let members = PublishedList::new(Arc::clone(&list));
@@ -946,7 +946,7 @@ fn lending_with_a_twin(turn: &dyn Fn(&mut ProfileSpec)) -> InProcess {
     let mut twin = live.clone();
     turn(&mut twin);
     document.profiles.insert("twin".into(), twin);
-    document.bindings[0].shadow = Some(ShadowSpec::Profile("twin".into()));
+    document.bindings[0].compare = Some(ShadowSpec::Profile("twin".into()));
     let (engine, _) = lending_under(&document);
     let word = engine.spec().engine().shadow_for(MODEL, Phase::Single);
     assert_eq!(word, Some((0, ShadowRows::Same)));
@@ -1016,8 +1016,8 @@ fn a_shadows_skip_inside_a_lent_map_asks_the_requests_own_binding() {
     document.profiles.insert("other".into(), other);
     let mut ahead = document.bindings[0].clone();
     ahead.matcher.model = "another-model".into();
-    ahead.shadow = Some(ShadowSpec::Profile("alike".into()));
-    document.bindings[0].shadow = Some(ShadowSpec::Profile("other".into()));
+    ahead.compare = Some(ShadowSpec::Profile("alike".into()));
+    document.bindings[0].compare = Some(ShadowSpec::Profile("other".into()));
     document.bindings.insert(0, ahead);
     let (engine, _) = lending_under(&document);
     let word = |model| engine.spec().engine().shadow_for(model, Phase::Single);
@@ -1050,7 +1050,7 @@ fn a_shadow_held_to_another_test_runs_behind_a_lent_trees_match() {
     let mut twin = live.clone();
     twin.filter.pop();
     document.profiles.insert("twin".into(), twin);
-    document.bindings[0].shadow = Some(ShadowSpec::Profile("twin".into()));
+    document.bindings[0].compare = Some(ShadowSpec::Profile("twin".into()));
     let spec = AppliedSpec::validate(&document).expect("the document validates");
     let (engine, _) = lending(spec);
     let word = engine.spec().engine().shadow_for(MODEL, Phase::Single);
@@ -1098,6 +1098,7 @@ fn a_shadow_runs_beside_the_rows_a_requests_host_named() {
         drawn_idle_peer: false,
         tree: Some(TreeMatch::head(matched, 256)),
         cap: Cap::Unsaid,
+        cut: false,
     };
     let mut asked = request(7);
     asked.facts.named = Some(named(&holders[..1], 64));
@@ -1227,7 +1228,7 @@ fn a_host_is_told_each_count_of_a_binding_that_names_a_shadow_and_zeros_too() {
     let ahead = |document: &mut PolicySpec| {
         let mut ahead = document.bindings[0].clone();
         ahead.matcher.model = "another-model".into();
-        ahead.shadow = None;
+        ahead.compare = None;
         document.bindings.insert(0, ahead);
     };
     let (engine, _) = bed_of("random", Rule::Place(0), Some(Rule::Place(1)), ahead);
@@ -1307,7 +1308,7 @@ fn a_pairs_binding_is_told_by_each_side_that_names_a_shadow() {
         let sides = named
             .iter()
             .map(|(side, twin)| ((*side).into(), (*twin).into()));
-        document.bindings[0].shadow = Some(ShadowSpec::Sides(sides.collect()));
+        document.bindings[0].compare = Some(ShadowSpec::Sides(sides.collect()));
         engine_of(document, &StageRegistry::builtin())
     };
     let zeros = |sides: &[ShadowSide]| {
@@ -1348,7 +1349,7 @@ fn the_bindings_from_the_sixteenth_on_are_told_as_one_row() {
                 binding.matcher.model = format!("model-{at}");
             }
             if ![2, 15, 16].contains(&at) {
-                binding.shadow = None;
+                binding.compare = None;
             }
             document.bindings.push(binding);
         }
@@ -1373,7 +1374,7 @@ fn a_binding_behind_the_sixteenth_that_alone_names_a_shadow_is_told() {
             let mut binding = shadowed.clone();
             if at != 16 {
                 binding.matcher.model = format!("model-{at}");
-                binding.shadow = None;
+                binding.compare = None;
             }
             document.bindings.push(binding);
         }
@@ -1589,7 +1590,7 @@ fn a_shadow_that_shows_its_rows_under_another_test_is_skipped_inside_a_lent_plac
     twin.filter.push("framed-by-row".into());
     twin.pick = PickStage::Best(BestParams { sample: 2 }).into();
     document.profiles.insert("twin".into(), twin);
-    document.bindings[0].shadow = Some(ShadowSpec::Profile("twin".into()));
+    document.bindings[0].compare = Some(ShadowSpec::Profile("twin".into()));
     let (engine, _) = lending_map_of(spec_at(1, document, &stages));
     let word = engine.spec().engine().shadow_for(MODEL, Phase::Single);
     assert_eq!(word, Some((0, ShadowRows::SameShown)));

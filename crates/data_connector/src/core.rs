@@ -477,6 +477,9 @@ impl StoredResponse {
 pub const TERMINAL_RESPONSE_STATUSES: [&str; 4] =
     ["completed", "incomplete", "failed", "cancelled"];
 
+/// The polling window of a closed [unstored](is_unstored) response, close to the public API's.
+pub const UNSTORED_RETENTION: Duration = Duration::from_secs(10 * 60);
+
 pub(crate) fn sql_string_list(values: &[&str]) -> String {
     values
         .iter()
@@ -485,11 +488,18 @@ pub(crate) fn sql_string_list(values: &[&str]) -> String {
         .join(", ")
 }
 
+pub(crate) fn object_is_closed(raw_response: &Value) -> bool {
+    let status = raw_response["status"].as_str();
+    status.is_some_and(|status| TERMINAL_RESPONSE_STATUSES.contains(&status))
+}
+
+pub(crate) fn object_is_unstored(raw_response: &Value) -> bool {
+    raw_response["store"] == false
+}
+
 impl StoredResponse {
     pub fn is_closed(&self) -> bool {
-        self.raw_response["status"]
-            .as_str()
-            .is_some_and(|status| TERMINAL_RESPONSE_STATUSES.contains(&status))
+        object_is_closed(&self.raw_response)
     }
 }
 
@@ -765,6 +775,7 @@ pub trait ResponseStorage: Send + Sync {
 
     /// Overrides write only the object, so hook columns survive a transition outside a request.
     /// When the schema skips `raw_response`, remote stores can report `Stored` without writing.
+    /// Redis asks for [`UNSTORED_RETENTION`] at most on an [unstored](is_unstored) record it closes.
     async fn update_response_object_if_open(
         &self,
         id: &ResponseId,
@@ -914,7 +925,7 @@ pub trait ResponseStorage: Send + Sync {
 /// A background response with `store: false` survives only for polling. The API cannot
 /// use it as a previous response or treat its items as stored.
 pub fn is_unstored(response: &StoredResponse) -> bool {
-    response.raw_response.get("store").and_then(Value::as_bool) == Some(false)
+    object_is_unstored(&response.raw_response)
 }
 
 /// Whether `response` is a closed [unstored](is_unstored) response that ended before `cutoff`, by

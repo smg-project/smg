@@ -1,6 +1,7 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use tempfile::TempDir;
+use tokio::{sync::mpsc, time::timeout};
 
 use super::*;
 use crate::document::{
@@ -294,33 +295,43 @@ fn a_file_swapped_as_a_mounted_volume_swaps_it_is_put_in_force() {
     assert_eq!(runs(mounted.engine), (1, digest_of(RANDOM)));
 }
 
-/// The clock is held and the file system's notice of the edit comes by the real one, so the case
-/// waits out the slow look, which takes the edit where the notice has not.
+/// The clock runs from the edit on: the notice comes from a thread that a held clock does not wait
+/// for, and the runtime could move that clock past each look before the notice wakes the watch.
 #[tokio::test(start_paused = true)]
 async fn a_started_watch_takes_an_edit_and_ends_where_it_is_dropped() {
     let host = host(LEAST_LOAD);
     let engine = host.engine;
-    let put = move |_: PolicySpec, spec: AppliedSpec| engine.apply(spec);
+    let (told, mut in_force) = mpsc::unbounded_channel();
+    let put = move |_: PolicySpec, spec: AppliedSpec| {
+        let put = engine.apply(spec);
+        told.send(runs(engine)).expect("the case listens");
+        put
+    };
     let watch = SpecFileWatch::start(host.path.clone(), engine, host.check(), put);
     sleep(POLL * 5 / 2).await;
-    assert_eq!(counted(engine), (0, 1, 0), "the start's document, read");
-
-    host.replace(RANDOM.as_bytes());
-    sleep(SLOW_LOOK + POLL * 9 / 4).await;
     assert_eq!(
-        runs(engine),
-        (1, digest_of(RANDOM)),
-        "applied, unchanged, rejected: {:?}",
+        counted(engine),
+        (0, 1, 0),
+        "nothing put in force, nothing refused"
+    );
+
+    tokio::time::resume();
+    host.replace(RANDOM.as_bytes());
+    let edit = timeout(SLOW_LOOK * 2, in_force.recv()).await;
+    assert_eq!(
+        edit,
+        Ok(Some((1, digest_of(RANDOM)))),
+        "generation, applied, rejected: {:?}",
         counted(engine)
     );
 
     drop(watch);
-    tokio::task::yield_now().await;
     host.replace(LEAST_LOAD.as_bytes());
-    sleep(SLOW_LOOK + POLL * 4).await;
+    let end = timeout(SLOW_LOOK * 2, in_force.recv()).await;
     assert_eq!(
-        runs(engine),
-        (1, digest_of(RANDOM)),
-        "no look behind the drop"
+        end,
+        Ok(None),
+        "the watch lets its hands go, and takes no edit"
     );
+    assert_eq!(runs(engine), (1, digest_of(RANDOM)));
 }

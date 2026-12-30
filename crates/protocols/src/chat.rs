@@ -4179,8 +4179,16 @@ impl<'v_a> ValidateArgs<'v_a> for ChatCompletionRequest {
 }
 
 impl GenerationRequest for ChatCompletionRequest {
+    fn second_send(&self) -> crate::common::SecondSend {
+        crate::second_send::judged(self)
+    }
+
     fn rid(&self) -> Option<&str> {
         self.rid.as_deref()
+    }
+
+    fn hides_first_token(&self) -> bool {
+        !self.stream_reasoning || self.other.get("include_reasoning") == Some(&Value::Bool(false))
     }
 
     fn max_output_tokens(&self) -> Option<u32> {

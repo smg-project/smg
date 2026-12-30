@@ -161,7 +161,7 @@ fn the_upkeeps_pass_drops_the_counters_that_have_filled_again() {
     for tenant in 1..=3 {
         limit.charge(tenant, 0, clock.micros(at(0)), |_| ());
     }
-    admitted.swept(&clock, at(0));
+    admitted.limits_swept(&clock, at(0));
     assert_eq!(
         counted(&admitted, "budget"),
         [(3, 0, 3)],
@@ -170,18 +170,18 @@ fn the_upkeeps_pass_drops_the_counters_that_have_filled_again() {
     for _ in 0..40 {
         limit.charge(3, 0, clock.micros(at(30)), |_| ());
     }
-    admitted.swept(&clock, at(31));
+    admitted.limits_swept(&clock, at(31));
     assert_eq!(
         counted(&admitted, "budget"),
         [(43, 0, 1)],
         "one request fills again in a second: the two that spent one are dropped"
     );
-    admitted.swept(&clock, at(60));
+    admitted.limits_swept(&clock, at(60));
     assert_eq!(
         counted(&admitted, "budget"),
         [(43, 0, 1)],
         "forty requests fill again in forty seconds"
     );
-    admitted.swept(&clock, at(71));
+    admitted.limits_swept(&clock, at(71));
     assert_eq!(counted(&admitted, "budget"), [(43, 0, 0)]);
 }

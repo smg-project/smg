@@ -109,6 +109,7 @@ pub async fn handle_non_streaming_response(mut ctx: RequestContext) -> Response 
                 existing_mcp_list_tools_labels: &existing_mcp_list_tools_labels,
                 session: &session,
                 format_registry: &mcp_format_registry,
+                usage: ctx.usage_sink(),
             },
         )
         .await
@@ -175,6 +176,7 @@ pub async fn handle_non_streaming_response(mut ctx: RequestContext) -> Response 
             }
         };
 
+        super::state_usage(ctx.usage_sink(), &response_json);
         restore_original_tools(&mut response_json, original_body, None);
     }
     patch_response_with_request_metadata(

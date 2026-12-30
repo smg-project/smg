@@ -5025,7 +5025,7 @@ pub(crate) fn shadowed_pair(epd: bool, canary: Option<serde_json::Value>) -> ser
         "match": { "model": "*" },
         "plan": if epd { "epd" } else { "pd-pair" },
         "profile": on_each_side("live"),
-        "shadow": on_each_side("twin"),
+        "compare": on_each_side("twin"),
     });
     if epd {
         binding["profile"]["encode"] = "live".into();
@@ -5065,7 +5065,7 @@ pub(crate) fn side_shadows_in(page: &str, side: &str, kind: Option<&str>) -> u64
     let kind = kind.map(|kind| format!(r#"kind="{kind}""#));
     let mut labels = vec![r#"binding="0""#, side.as_str()];
     labels.extend(kind.as_deref());
-    counted_in(page, "smg_policy_shadow_decisions_total{", &labels)
+    counted_in(page, "smg_policy_compare_decisions_total{", &labels)
 }
 
 pub(crate) fn each_side_is_shadowed(page: &str, least: u64, asked: u64) {
@@ -5112,11 +5112,11 @@ async fn gateway_under_the_limit(address: SocketAddr, url: &str) -> (Arc<AppCont
         grand_central: true,
         ..RouterConfig::default()
     };
-    let alone = AppContext::from_config(flags, 60, None, None)
+    let alone = Box::pin(AppContext::from_config(flags, 60, None, None))
         .await
         .expect("a gateway of its own flags starts");
     let own_number = in_force(&alone).0;
-    let app = gateway_following(address, url).await;
+    let app = Box::pin(gateway_following(address, url)).await;
     until("the controller's spec in force", || {
         in_force(&app).0 == own_number + 1
     })

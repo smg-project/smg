@@ -154,6 +154,30 @@ fn an_arrival_behind_a_starved_ticket_asks_nobody() {
 }
 
 #[test]
+fn a_starved_first_ticket_asks_unless_a_lower_one_has_starved_too() {
+    let entry = |bands, starvation_threshold_ms| BandTerms {
+        bands,
+        queue_timeout_ms: 10_000,
+        starvation_threshold_ms,
+        queue_size: 8,
+        queue_order: QueueOrder::Fifo,
+        limit_percent: 100,
+    };
+    let entries = || BandEntries::of([entry((-100, -11), 700), entry((-10, -1), 500)]);
+    let looks: [(u64, &[bool]); 4] = [(499, &[false]), (500, &[true]), (699, &[true]), (700, &[])];
+    for (waited, aged) in looks {
+        let spec = full(entries());
+        let (tickets, now) = (Tickets::default(), Instant::now());
+        held(tickets.admit(&asked(-100, 1), spec.pool(), &spec, now));
+        let first = held(tickets.admit(&asked(-10, 2), spec.pool(), &spec, now));
+        let later = now + Duration::from_millis(waited);
+        tickets.sought(first, spec.pool(), -10, later);
+        assert_eq!(*spec.pool().aged.borrow(), aged, "after {waited} ms");
+        assert_eq!(seekers(&spec), vec![-10; aged.len()]);
+    }
+}
+
+#[test]
 fn a_ticket_filed_so_tells_its_room_of_its_turns_take_up() {
     let spec = full(BandEntries::NONE);
     let (tickets, now) = (Tickets::default(), Instant::now());
@@ -369,7 +393,7 @@ fn higher_band_cancel_leaves_lower_waiter_unarmed() {
 }
 
 #[test]
-fn ineligible_filings_start_claimed_under_preempting_entries() {
+fn only_eligible_filings_can_claim_a_seek() {
     let entries = BandEntries::of([
         BandTerms {
             bands: (-5, -1),
@@ -409,11 +433,7 @@ fn ineligible_filings_start_claimed_under_preempting_entries() {
     let file = tickets.file.lock();
     assert_eq!(file.tickets[&head].seek, Seek::Claimed);
     assert_eq!(file.tickets[&behind].seek, Seek::Idle);
-    assert_eq!(
-        file.tickets[&no_right].seek,
-        Seek::Claimed,
-        "band without can_preempt must file Claimed so handed rooms never arm it"
-    );
+    assert_eq!(file.tickets[&no_right].seek, Seek::Ineligible);
 }
 
 #[test]
@@ -473,10 +493,7 @@ fn in_flight_deferred_seek_cannot_rearm_requeued_stale_turn() {
         fn ended(&self, band: i32, end: TicketEnd, waited: Duration) {
             self.pool.ended(band, end, waited);
         }
-        fn put_out(&self, part: Part, pools: u8, band: i32) -> bool {
-            self.pool.put_out(part, pools, band)
-        }
-        fn put_out_checked(&self, _: Part, _: u8, _: i32) -> PutOut {
+        fn put_out_checked(&self, _: Part, _: u8, _: (i32, bool), _: bool) -> PutOut {
             let n = self.calls.get() + 1;
             self.calls.set(n);
             if n == 1 {
@@ -555,7 +572,7 @@ fn in_flight_deferred_seek_cannot_rearm_requeued_stale_turn() {
     assert_eq!(
         tickets.file.lock().tickets[&t1].seek,
         Seek::Idle,
-        "requeued stale turn must remain Idle so defer_seek rejects it"
+        "a stale seek must not rearm a requeued turn"
     );
     assert!(
         tickets.file.lock().tickets[&t1]
@@ -625,10 +642,7 @@ async fn seek_all_skips_second_order_head_expiring_during_first_seek() {
         fn ended(&self, band: i32, end: TicketEnd, waited: Duration) {
             self.pool.ended(band, end, waited);
         }
-        fn put_out(&self, part: Part, pools: u8, band: i32) -> bool {
-            self.pool.put_out(part, pools, band)
-        }
-        fn put_out_checked(&self, _: Part, _: u8, _: i32) -> PutOut {
+        fn put_out_checked(&self, _: Part, _: u8, _: (i32, bool), _: bool) -> PutOut {
             self.calls.set(self.calls.get() + 1);
             if let Some(tx) = self.hit_tx.borrow_mut().take() {
                 let _ = tx.send(());
@@ -906,11 +920,8 @@ fn a_deferred_seek_canceled_or_turned_by_an_earlier_eviction_in_seek_all_does_no
         fn ended(&self, band: i32, end: TicketEnd, waited: Duration) {
             self.pool.ended(band, end, waited);
         }
-        fn put_out(&self, part: Part, pools: u8, band: i32) -> bool {
-            self.pool.put_out(part, pools, band)
-        }
-        fn put_out_checked(&self, part: Part, pools: u8, band: i32) -> PutOut {
-            let res = self.pool.put_out_checked(part, pools, band);
+        fn put_out_checked(&self, part: Part, pools: u8, band: (i32, bool), scan: bool) -> PutOut {
+            let res = self.pool.put_out_checked(part, pools, band, scan);
             if !matches!(res, PutOut::Deferred) {
                 (self.on_put_out)(self.model);
             }
@@ -1220,11 +1231,8 @@ fn a_deferred_seek_displaced_by_a_higher_band_ticket_stays_deferred_until_head_a
         fn ended(&self, band: i32, end: TicketEnd, waited: Duration) {
             self.pool.ended(band, end, waited);
         }
-        fn put_out(&self, part: Part, pools: u8, band: i32) -> bool {
-            self.pool.put_out(part, pools, band)
-        }
-        fn put_out_checked(&self, part: Part, pools: u8, band: i32) -> PutOut {
-            let res = self.pool.put_out_checked(part, pools, band);
+        fn put_out_checked(&self, part: Part, pools: u8, band: (i32, bool), scan: bool) -> PutOut {
+            let res = self.pool.put_out_checked(part, pools, band, scan);
             if !matches!(res, PutOut::Deferred) {
                 (self.on_put_out)(self.model);
             }

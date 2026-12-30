@@ -81,21 +81,18 @@ enum Unread {
 /// [`MAX_ERROR_RESPONSE_SIZE`] or cannot be read.
 pub async fn read_error(resp: reqwest::Response, model: &str) -> UpstreamError {
     let status = resp.status();
-    let content_type = resp.headers().get(CONTENT_TYPE).cloned();
+    let headers = resp.headers().clone();
+    let content_type = headers.get(CONTENT_TYPE).cloned();
     let body = match read_response_body_limited(resp, MAX_ERROR_RESPONSE_SIZE).await {
         ReadBodyResult::Ok(body) => {
-            warn!(
-                model = %model,
-                status = %status,
-                body_preview = %body.chars().take(200).collect::<String>(),
-                "Upstream error"
-            );
+            error::warn_upstream_error(model, status, &headers, &body);
             Ok(error::sanitize_error_body(&body))
         }
         ReadBodyResult::TooLarge => {
             warn!(
                 model = %model,
                 status = %status,
+                upstream_request_id = error::upstream_request_id(&headers),
                 max_size = MAX_ERROR_RESPONSE_SIZE,
                 "Upstream error body too large"
             );
@@ -105,6 +102,7 @@ pub async fn read_error(resp: reqwest::Response, model: &str) -> UpstreamError {
             warn!(
                 model = %model,
                 status = %status,
+                upstream_request_id = error::upstream_request_id(&headers),
                 error = %e,
                 "Failed to read upstream error body"
             );

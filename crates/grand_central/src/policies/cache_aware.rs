@@ -95,7 +95,7 @@ fn read_load(candidate: &Candidate) -> Option<&LoadRow> {
 }
 
 /// The gates the affinity stages of one profile share: the spill gate of `prefix-affinity`, the
-/// fleet KV gate of `kv-pressure`, and the block size a held prefix is priced by.
+/// KV limits of `kv-pressure`, and the block size a held prefix is priced by.
 #[derive(Clone, Copy, Debug, PartialEq)]
 #[non_exhaustive]
 pub struct Gates {
@@ -107,9 +107,9 @@ pub struct Gates {
     pub abs: u32,
     /// `0` leaves the margin to the swing.
     pub prefix_margin_tokens: u32,
-    /// Hottest minus coldest usage as a ratio; `1.0` and above is off.
+    /// A row's usage above the coldest row's, as a ratio; `1.0` and above is off.
     pub kv_spread: f32,
-    /// `1.0` and above is off.
+    /// A row's own usage; `1.0` and above is off.
     pub kv_ceiling: f32,
     pub block_size: u32,
 }
@@ -153,24 +153,21 @@ impl Gates {
         self.kv_spread < 1.0 || self.kv_ceiling < 1.0
     }
 
-    /// Read from the active share of the rows that report; a pool without a report is never under
-    /// pressure.
-    fn kv_imbalanced(&self, candidates: &[Candidate], kept: &[u32]) -> bool {
-        if !self.kv_configured() {
-            return false;
-        }
-        let mut bounds: Option<(f32, f32)> = None;
-        for &i in kept {
-            let Some(load) = read_load(&candidates[i as usize]) else {
-                continue;
-            };
-            let usage = load.active_kv();
-            bounds = Some(bounds.map_or((usage, usage), |(lo, hi)| (lo.min(usage), hi.max(usage))));
-        }
-        let Some((lo, hi)) = bounds else {
-            return false;
-        };
-        hi > self.kv_ceiling || hi - lo > self.kv_spread
+    /// The lowest active usage a kept row reports; `None` where both limits are off.
+    fn coldest(&self, candidates: &[Candidate], kept: &[u32]) -> Option<f32> {
+        let used = |&i: &u32| Some(read_load(&candidates[i as usize])?.active_kv());
+        self.kv_configured()
+            .then(|| kept.iter().filter_map(used).fold(f32::INFINITY, f32::min))
+    }
+
+    /// A row without a report is past no limit.
+    fn past_kv(&self, candidate: &Candidate, coldest: Option<f32>) -> bool {
+        coldest.is_some_and(|coldest| {
+            read_load(candidate).is_some_and(|load| {
+                let used = load.active_kv();
+                used > self.kv_ceiling || used - coldest > self.kv_spread
+            })
+        })
     }
 
     /// The swing is two standard deviations of a Poisson count, rounded up.
@@ -293,6 +290,8 @@ struct Pass<'a> {
     best: u32,
     request_blocks: u32,
     draw: Draw,
+    /// The usage the KV spread counts from; `None` where the KV limits are off.
+    coldest: Option<f32>,
 }
 
 impl Pass<'_> {
@@ -405,7 +404,7 @@ fn under_gate(out: &mut [f32], best: u32, proportional: bool) -> u32 {
 }
 
 /// Scores rows under the spill gate above those past it, and among them the deepest prefix match
-/// highest; under the fleet KV gate it scores every row alike.
+/// highest; where a row that leads is past a KV limit it scores every row alike.
 #[derive(Debug)]
 pub struct PrefixAffinity<const TEMPERED: bool = false> {
     threshold: f32,
@@ -531,7 +530,8 @@ impl<const TEMPERED: bool> PrefixAffinity<TEMPERED> {
             AffinitySource::Index => 0,
             AffinitySource::Predictor | AffinitySource::Merged
                 if held.predicted_blocks > 0
-                    && (whole.clears(held.predicted_blocks, self.threshold)
+                    && (held.cut && self.threshold < 1.0
+                        || whole.clears(held.predicted_blocks, self.threshold)
                         || (TEMPERED && self.accounts)) =>
             {
                 held.predicted_blocks
@@ -1024,6 +1024,19 @@ impl<const TEMPERED: bool> PrefixAffinity<TEMPERED> {
         }
     }
 
+    /// Whether a row that leads for its match is past a KV limit.
+    #[inline(never)]
+    fn hot_lead(&self, candidates: &[Candidate], kept: &[u32], out: &[f32]) -> bool {
+        let lead = out.iter().copied().fold(0.5, f32::max);
+        if lead <= 0.5 {
+            return false;
+        }
+        let coldest = self.gates.coldest(candidates, kept);
+        out.iter().zip(kept).any(|(&score, &i)| {
+            score == lead && self.gates.past_kv(&candidates[i as usize], coldest)
+        })
+    }
+
     /// The count is said only under a decision's targets ([`MAX_TARGETS`]) and not every row; a
     /// larger count would change which rows a caller of more is asked of.
     #[inline(never)]
@@ -1035,15 +1048,15 @@ impl<const TEMPERED: bool> PrefixAffinity<TEMPERED> {
         out: &mut [f32],
         named: AffinityRows<'_>,
     ) -> (TieBand, ScoreFront) {
-        if self.gates.kv_imbalanced(candidates, kept) {
-            self.unjudge();
-            return (neutral(out), ScoreFront::Unsaid);
-        }
         let (band, ceilings) = if self.decays() {
             self.rank_decayed(facts, candidates, kept, out)
         } else {
             self.rank_rows::<true>(facts, candidates, kept, out, named)
         };
+        if self.gates.kv_configured() && self.hot_lead(candidates, kept, out) {
+            self.unjudge();
+            return (neutral(out), ScoreFront::Unsaid);
+        }
         let said = if self.proportional {
             ScoreFront::Unsaid
         } else if (ceilings as usize) < MAX_TARGETS.min(out.len()) {
@@ -1102,7 +1115,7 @@ impl<const TEMPERED: bool> Scorer for PrefixAffinity<TEMPERED> {
 
     /// The row's match by the stage's source, of the request's blocks (`Overlap::of` halves both
     /// while the request's is too large), and whether the held prefix's price kept it in front
-    /// (never under the fleet's KV gate): a deepest holder of the deciding pass, over the swing's
+    /// (never past a KV limit): a deepest holder of the deciding pass, over the swing's
     /// margin and under the priced one at its mean. A followed tree's match is said to the rows it
     /// named ([`OverlapSource::Tree`](crate::engine::OverlapSource::Tree)), a miss to others.
     fn said(&self, facts: &RequestFacts<'_>, candidates: &[Candidate], row: u32) -> Overlap {
@@ -1147,10 +1160,6 @@ impl<const TEMPERED: bool> Scorer for PrefixAffinity<TEMPERED> {
         if let Some(named) = facts.named_alone() {
             return self.front_named(facts, candidates, asked, out, named);
         }
-        if self.gates.kv_imbalanced(candidates, asked) {
-            self.unjudge();
-            return (neutral(out), ScoreFront::Alike);
-        }
         let column = facts.affinity;
         let (band, ceilings) = if self.decays() {
             self.rank_decayed(facts, candidates, asked, out)
@@ -1159,6 +1168,10 @@ impl<const TEMPERED: bool> Scorer for PrefixAffinity<TEMPERED> {
                 |i: u32| column[i as usize]
             })
         };
+        if self.gates.kv_configured() && self.hot_lead(candidates, asked, out) {
+            self.unjudge();
+            return (neutral(out), ScoreFront::Alike);
+        }
         let said = if self.proportional {
             ScoreFront::Unsaid
         } else if ceilings as usize == out.len() {
@@ -1177,23 +1190,21 @@ impl<const TEMPERED: bool> Scorer for PrefixAffinity<TEMPERED> {
         kept: &[u32],
         out: &mut [f32],
     ) -> TieBand {
-        if self.gates.kv_imbalanced(candidates, kept) {
+        let (band, _) = if self.decays() {
+            self.rank_decayed(facts, candidates, kept, out)
+        } else if let Some(named) = facts.named_alone() {
+            self.rank_rows::<false>(facts, candidates, kept, out, named)
+        } else {
+            let column = facts.affinity;
+            self.rank(facts, candidates, kept, out, Feed::Column(column), || {
+                |i: u32| column[i as usize]
+            })
+        };
+        if self.gates.kv_configured() && self.hot_lead(candidates, kept, out) {
             self.unjudge();
             return neutral(out);
         }
-        if self.decays() {
-            return self.rank_decayed(facts, candidates, kept, out).0;
-        }
-        if let Some(named) = facts.named_alone() {
-            return self
-                .rank_rows::<false>(facts, candidates, kept, out, named)
-                .0;
-        }
-        let column = facts.affinity;
-        self.rank(facts, candidates, kept, out, Feed::Column(column), || {
-            |i: u32| column[i as usize]
-        })
-        .0
+        band
     }
 
     fn needs(&self) -> Needs {
@@ -1213,7 +1224,7 @@ impl<const TEMPERED: bool> Scorer for PrefixAffinity<TEMPERED> {
     }
 }
 
-/// The fleet KV gate: its parameters set the gate the profile's affinity stages read, and the stage
+/// The KV limits: its parameters set those the profile's affinity stages read, and the stage
 /// itself orders nothing.
 #[derive(Debug)]
 #[expect(clippy::exhaustive_structs, reason = "no field: its name is its value")]
@@ -1355,9 +1366,11 @@ impl WarmupSlice {
         warm: Warm<'_>,
     ) -> TieBand {
         let request_blocks = self.gates.request_blocks(facts);
+        let coldest = self.gates.coldest(candidates, kept);
         let mut reads = feed.reads();
         let best = kept
             .iter()
+            .filter(|&&i| !self.gates.past_kv(&candidates[i as usize], coldest))
             .map(|&i| feed.read::<DRAWN>(&mut reads, i).overlap_blocks)
             .max()
             .unwrap_or(0);
@@ -1372,6 +1385,7 @@ impl WarmupSlice {
             best,
             request_blocks,
             draw: Draw::new(facts.seed ^ 0x77a7_2d5e_6f1c_3b09),
+            coldest,
         };
         let slot = if thin_overlap {
             self.slice::<DRAWN>(&mut pass)
@@ -1448,12 +1462,16 @@ impl WarmupSlice {
     }
 
     /// A miss with no warming row moves no counter, so the period counts the misses a warming row
-    /// can take.
+    /// can take. A row past a KV limit is passed over, however few requests it has.
     fn slice<const DRAWN: bool>(&self, pass: &mut Pass<'_>) -> Option<usize> {
         let mut warming = self.warming::<DRAWN>(pass.warm, pass.feed);
         let (mut min_load, mut pick, mut tied) = (u32::MAX, None, 0usize);
         for (slot, &i) in pass.kept.iter().enumerate() {
-            let load = pass.facts.in_flight(&pass.candidates[i as usize]);
+            let candidate = &pass.candidates[i as usize];
+            if self.gates.past_kv(candidate, pass.coldest) {
+                continue;
+            }
+            let load = pass.facts.in_flight(candidate);
             if load < min_load {
                 (min_load, pick, tied) = (load, warming(i).then_some(slot), 0);
             } else if load == min_load && warming(i) {
@@ -1484,8 +1502,10 @@ impl WarmupSlice {
             warm,
             best,
             request_blocks,
+            coldest,
             ..
         } = *pass;
+        let past = |c: &Candidate| self.gates.past_kv(c, coldest);
         let shallow = best as f32 / request_blocks as f32 <= DIVERT_SHALLOW_SHARE;
         if shallow {
             self.shallow_seen.store(true, Ordering::Relaxed);
@@ -1503,7 +1523,9 @@ impl WarmupSlice {
             let mut reads = feed.reads();
             kept.iter()
                 .filter(|&&i| feed.read::<DRAWN>(&mut reads, i).overlap_blocks == best)
-                .map(|&i| facts.in_flight(&candidates[i as usize]))
+                .map(|&i| &candidates[i as usize])
+                .filter(|c| !past(c))
+                .map(|c| facts.in_flight(c))
                 .min()
         };
         // Eligibility and the window's reservation under one lock: two decisions due together
@@ -1513,6 +1535,7 @@ impl WarmupSlice {
             let (mut warming, mut held) = (self.warming::<DRAWN>(warm, feed), feed.reads());
             let slot = pass.least_loaded(|i, c, load| {
                 warming(i)
+                    && !past(c)
                     && !(load > 0 && until.get(&c.id).is_some_and(|&t| now < t))
                     && !(holder_load.is_some_and(|h| load >= h)
                         && feed.read::<DRAWN>(&mut held, i).overlap_blocks != best)
@@ -1609,7 +1632,7 @@ impl Scorer for WarmupSlice {
         // request without token ids a miss on every row.
         let no_ids = facts.hash_kind == HashKind::Text
             || (facts.prompt_size() == 0 && facts.block_hashes.is_empty());
-        if self.share <= 0.0 || no_ids || self.gates.kv_imbalanced(candidates, kept) {
+        if self.share <= 0.0 || no_ids {
             return neutral(out);
         }
         if let Some(named) = facts.named_alone() {

@@ -2380,6 +2380,143 @@ mod tests {
     }
 
     #[test]
+    fn vllm_mamba_on_free_decode_store_encodes_dense_block_and_relays_on_group_lane() {
+        let out: Vec<u32> = (201..=209).collect();
+        let p = EngineParams {
+            block_size: 4,
+            kv_cache_groups: vec![
+                KvCacheGroup::full_attention(),
+                KvCacheGroup {
+                    kind: "mamba".to_string(),
+                    sliding_window: 0,
+                },
+            ],
+            output_prefix: out.clone(),
+            ..EngineParams::default()
+        };
+        let full_seq: Vec<u32> = (1..=8).chain(out.iter().copied()).collect();
+        let keys = Engine::block_keys(&full_seq, 4);
+        let decode_events = |mut bytes: &[u8]| -> Vec<Value> {
+            let Value::Array(root) = rmpv::decode::read_value(&mut bytes).expect("msgpack") else {
+                panic!("batch array");
+            };
+            root[1].as_array().expect("events").clone()
+        };
+        let batches = crate::engine::step_batches_for_test(&p, (1..=8).collect(), 9, None);
+        let (mut relay, mut eid) = (Normalizer::new(), 0u64);
+        let mut raw_mamba_fin = None;
+        let mut relayed_mamba_fin = None;
+        for (seq, (batch, spans)) in batches.iter().enumerate() {
+            let bytes = encode_batch(batch, Some(0), Wire::Vllm, spans);
+            if seq + 1 == batches.len() {
+                assert!(spans.is_empty(), "finish batch with mamba store is dense");
+                raw_mamba_fin = decode_events(&bytes)
+                    .into_iter()
+                    .find(|ev| field(ev, "group_idx").as_u64() == Some(1));
+            }
+            let wire: WireBatch = rmp_serde::from_slice(&bytes).expect("decodes");
+            let norm = relay.normalize_batch(wire, seq as u64 + 1, &mut eid);
+            assert_eq!(relay.counts().dropped, [0; 9]);
+            if seq + 1 == batches.len() {
+                relayed_mamba_fin = norm.events.into_iter().find_map(|ev| match ev.data {
+                    Some(common::kv_cache_event::Data::Stored(s)) if s.group_idx == Some(1) => {
+                        Some(s)
+                    }
+                    _ => None,
+                });
+            }
+        }
+        let raw_ev = raw_mamba_fin.expect("raw finish mamba store");
+        let raw_keys: Vec<&str> = raw_ev
+            .as_map()
+            .expect("map")
+            .iter()
+            .filter_map(|(k, _)| k.as_str())
+            .collect();
+        assert!(!raw_keys.contains(&"kv_cache_spec_sliding_window"));
+        assert!(!raw_keys.contains(&"extra_keys"));
+        assert_eq!(field(&raw_ev, "kv_cache_spec_kind").as_str(), Some("mamba"));
+        assert_eq!(field(&raw_ev, "block_size").as_u64(), Some(4));
+        assert_eq!(field(&raw_ev, "parent_block_hash").as_u64(), Some(keys[2]));
+        assert_eq!(
+            field(&raw_ev, "block_hashes")
+                .as_array()
+                .expect("hashes")
+                .iter()
+                .map(|v| v.as_u64().expect("u64"))
+                .collect::<Vec<_>>(),
+            vec![keys[3]]
+        );
+        assert_eq!(
+            field(&raw_ev, "token_ids")
+                .as_array()
+                .expect("tokens")
+                .iter()
+                .map(|v| v.as_u64().expect("u64"))
+                .collect::<Vec<_>>(),
+            vec![205, 206, 207, 208]
+        );
+        let rel = relayed_mamba_fin.expect("relayed mamba store");
+        assert_eq!(rel.kv_cache_spec_kind.as_deref(), Some("mamba"));
+        assert_eq!(rel.kv_cache_spec_sliding_window, None);
+        assert_eq!(rel.parent_block_hash, Some(keys[2] as i64));
+        assert_eq!(rel.blocks.len(), 1);
+        assert_eq!(rel.blocks[0].block_hash, keys[3] as i64);
+        assert!(
+            rel.blocks[0].token_ids.is_empty(),
+            "Lane::Group hashes only"
+        );
+
+        let short_batches =
+            crate::engine::step_batches_for_test(&p, vec![1, 2], 3, Some("tenant-m".to_string()));
+        assert_eq!(short_batches.len(), 1);
+        let bytes_s = encode_batch(
+            &short_batches[0].0,
+            Some(0),
+            Wire::Vllm,
+            &short_batches[0].1,
+        );
+        let mamba_s = decode_events(&bytes_s)
+            .into_iter()
+            .find(|ev| field(ev, "group_idx").as_u64() == Some(1))
+            .expect("short mamba store");
+        assert!(field(&mamba_s, "parent_block_hash").is_nil());
+        assert_eq!(
+            field(&mamba_s, "extra_keys"),
+            &Value::Array(vec![Value::Array(vec![Value::from("tenant-m")])])
+        );
+        let mut relay_s = Normalizer::new();
+        let norm_s = relay_s.normalize_batch(
+            rmp_serde::from_slice::<WireBatch>(&bytes_s).expect("decodes"),
+            1,
+            &mut 0,
+        );
+        assert_eq!(relay_s.counts().dropped, [0; 9]);
+        let rel_main = norm_s
+            .events
+            .iter()
+            .find_map(|ev| match &ev.data {
+                Some(common::kv_cache_event::Data::Stored(s)) if s.group_idx == Some(0) => Some(s),
+                _ => None,
+            })
+            .expect("relayed short main");
+        assert_eq!(rel_main.cache_salt.as_deref(), Some("tenant-m"));
+        let rel_s = norm_s
+            .events
+            .iter()
+            .find_map(|ev| match &ev.data {
+                Some(common::kv_cache_event::Data::Stored(s)) if s.group_idx == Some(1) => Some(s),
+                _ => None,
+            })
+            .expect("relayed short mamba");
+        assert_eq!(rel_s.kv_cache_spec_kind.as_deref(), Some("mamba"));
+        assert_eq!(rel_s.parent_block_hash, None);
+        assert_eq!(rel_s.blocks.len(), 1);
+        assert_eq!(rel_s.blocks[0].block_hash, rel_main.blocks[0].block_hash);
+        assert!(rel_s.blocks[0].token_ids.is_empty());
+    }
+
+    #[test]
     fn vllm_sparse_store_splits_around_already_held_middle_block() {
         let p = EngineParams {
             block_size: 4,

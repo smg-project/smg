@@ -2502,7 +2502,10 @@ fn validate_interactions_request(req: &InteractionsRequest) -> Result<(), Valida
     }
 
     if req.response_format.is_some() && is_option_blank(req.response_mime_type.as_ref()) {
-        return Err(ValidationError::new("response_mime_type_required"));
+        return Err(invalid(
+            "response_mime_type_required",
+            "Invalid 'response_mime_type': required when 'response_format' is set.",
+        ));
     }
 
     if !is_option_blank(req.agent.as_ref()) && !req.background {

@@ -204,7 +204,7 @@ fn token_tree_match_and_insert_with_promotes_older_leaf_on_cold_and_warm_cache()
         page
     );
 
-    // Partial match inside a multi-page leaf also refreshes its LRU stamp.
+    // A match inside a multi-page leaf that inserts nothing is no use of the whole leaf.
     let tree = TokenTree::new();
     let mut first_long = token_page(400, page);
     first_long.extend(token_page(450, page));
@@ -223,12 +223,12 @@ fn token_tree_match_and_insert_with_promotes_older_leaf_on_cold_and_warm_cache()
     assert_eq!(tree.total_token_size(), 2 * page);
     assert_eq!(tree.tenant_token_size(&tenant), 2 * page);
     assert_eq!(
-        tree.match_prefix_with_counts(&second_long)
+        tree.match_prefix_with_counts(&first_long)
             .matched_token_count,
         0
     );
     assert_eq!(
-        tree.match_prefix_with_counts(&first_long)
+        tree.match_prefix_with_counts(&second_long)
             .matched_token_count,
         2 * page
     );

@@ -480,7 +480,7 @@ prefix missing from replay is marked in the snapshot, keeping that rank degraded
 
 ### Index integration and per-rank admission
 
-- **One index, one type:** `KvIndex` (`model_gateway/src/policies/kv_index/index_backend.rs`) holds
+- **One index, one type:** `KvIndex` (`model_gateway/src/kv_events/index_backend.rs`) holds
   `ChainIndex` while keeping the operations the monitor and policy used before. An in-gateway
   exactness test replays generated engine streams and a synthetic hole corpus through the monitor's
   own apply path into both the index and `ReferenceIndexer`.

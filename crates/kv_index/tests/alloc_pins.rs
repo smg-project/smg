@@ -4,6 +4,7 @@ use std::{
     alloc::{GlobalAlloc, Layout, System},
     cell::Cell,
     hash::BuildHasher,
+    sync::{Mutex, MutexGuard, PoisonError},
 };
 
 use kv_index::{
@@ -18,6 +19,7 @@ thread_local! {
     static CALLS: Cell<u64> = const { Cell::new(0) };
     static LARGE_CALLS: Cell<u64> = const { Cell::new(0) };
     static BYTES: Cell<u64> = const { Cell::new(0) };
+    static RUNS_ALONE: Cell<bool> = const { Cell::new(false) };
 }
 
 struct Counting;
@@ -55,13 +57,33 @@ unsafe impl GlobalAlloc for Counting {
 #[global_allocator]
 static GLOBAL: Counting = Counting;
 
+/// Every test holds one from its first line on, so no two run at once. All trees intern tenants in
+/// one process-wide map, and a thread that has to wait for one of its locks may allocate the lock
+/// library's parking table: inside a count, that looks like an allocation of the code under test.
+struct Alone(#[expect(dead_code, reason = "held until the test ends")] MutexGuard<'static, ()>);
+
+fn alone() -> Alone {
+    static TURN: Mutex<()> = Mutex::new(());
+    let turn = TURN.lock().unwrap_or_else(PoisonError::into_inner);
+    RUNS_ALONE.set(true);
+    Alone(turn)
+}
+
+impl Drop for Alone {
+    fn drop(&mut self) {
+        RUNS_ALONE.set(false);
+    }
+}
+
 fn counted(work: impl FnOnce()) -> (u64, u64) {
+    assert!(RUNS_ALONE.get(), "a count in a test without `alone()`");
     let before = (CALLS.get(), LARGE_CALLS.get());
     work();
     (CALLS.get() - before.0, LARGE_CALLS.get() - before.1)
 }
 
 fn counted_bytes(work: impl FnOnce()) -> (u64, u64) {
+    assert!(RUNS_ALONE.get(), "a count in a test without `alone()`");
     let before = (CALLS.get(), BYTES.get());
     work();
     (CALLS.get() - before.0, BYTES.get() - before.1)
@@ -92,6 +114,7 @@ fn fewest_calls(events: &[Vec<StoredBlock>], mut store: impl FnMut(&[StoredBlock
 
 #[test]
 fn an_event_that_opens_a_chain_builds_no_list_of_its_hashes() {
+    let _alone = alone();
     let fewest = [1, 16, 256].map(|len| {
         let index = ChainIndex::new();
         let worker = index.intern_worker("http://w1:8000").unwrap();
@@ -110,6 +133,7 @@ fn an_event_that_opens_a_chain_builds_no_list_of_its_hashes() {
 
 #[test]
 fn an_event_that_continues_a_shared_run_builds_no_list_of_its_hashes() {
+    let _alone = alone();
     let fewest = [1, 16, 256].map(|len| {
         let index = ChainIndex::new();
         let worker = index.intern_worker("http://w1:8000").unwrap();
@@ -146,6 +170,7 @@ fn an_event_that_continues_a_shared_run_builds_no_list_of_its_hashes() {
 
 #[test]
 fn a_leaf_grown_block_by_block_moves_with_no_copy_on_the_heap() {
+    let _alone = alone();
     const EVENTS: usize = 4096;
     let index = ChainIndex::new();
     let worker = index.intern_worker("http://w1:8000").unwrap();
@@ -170,10 +195,8 @@ fn a_leaf_grown_block_by_block_moves_with_no_copy_on_the_heap() {
 
 #[test]
 fn a_new_index_lays_out_no_slot_for_every_chunk_it_may_make() {
-    let before = BYTES.get();
-    let index = ChainIndex::new();
-    let made = BYTES.get() - before;
-    drop(index);
+    let _alone = alone();
+    let (_, made) = counted_bytes(|| drop(ChainIndex::new()));
     assert!(
         made < 2 << 20,
         "a new index asked the heap for {made} bytes"
@@ -184,6 +207,7 @@ fn a_new_index_lays_out_no_slot_for_every_chunk_it_may_make() {
 /// and run-boundary-drop lookups while `score_into` and pre-sized `deepest_into` allocate nothing.
 #[test]
 fn a_lookup_sizes_its_score_map_once() {
+    let _alone = alone();
     const EVERY: [u64; 16] = [u64::MAX; 16];
     let chain = blocks(0, 0, 88);
     let request: Vec<ContentHash> = chain.iter().map(|block| block.content_hash).collect();
@@ -412,6 +436,7 @@ fn a_lookup_sizes_its_score_map_once() {
 
 #[test]
 fn a_token_tree_fused_hit_allocates_no_map_shard_guards() {
+    let _alone = alone();
     let tree = TokenTree::new();
     let shared: Vec<u32> = (0..64).collect();
     let mut leaf = shared.clone();
@@ -454,6 +479,7 @@ fn a_token_tree_fused_hit_allocates_no_map_shard_guards() {
 
 #[test]
 fn a_token_tree_multi_owner_internal_eviction_allocates_one_holder_buffer() {
+    let _alone = alone();
     let owners = 128usize;
     let prefix: Vec<u32> = (0..16).collect();
     let child: Vec<u32> = (0..32).collect();
@@ -497,6 +523,7 @@ fn a_token_tree_multi_owner_internal_eviction_allocates_one_holder_buffer() {
 
 #[test]
 fn removing_many_unknown_hashes_stays_bounded_by_map() {
+    let _alone = alone();
     const UNKNOWN: usize = 65_536;
     let index = ChainIndex::new();
     let worker = index.intern_worker("http://w1:8000").unwrap();
@@ -539,6 +566,7 @@ fn removing_many_unknown_hashes_stays_bounded_by_map() {
 
 #[test]
 fn removing_few_held_blocks_in_a_large_batch_stays_bounded() {
+    let _alone = alone();
     const TOTAL: usize = 65_536;
     let index = ChainIndex::new();
     let worker = index.intern_worker("http://w1:8000").unwrap();
@@ -567,6 +595,7 @@ fn removing_few_held_blocks_in_a_large_batch_stays_bounded() {
 
 #[test]
 fn a_string_tree_fused_hit_allocates_no_map_shard_guards() {
+    let _alone = alone();
     let tree = Tree::new();
     let shared = "system prompt shared across tenants ";
     let leaf = format!("{shared}unique turn suffix");
@@ -616,6 +645,7 @@ fn a_string_tree_fused_hit_allocates_no_map_shard_guards() {
 
 #[test]
 fn a_string_tree_multi_owner_split_allocates_only_the_cloned_tenant_map() {
+    let _alone = alone();
     let setup = |owners: usize, prefix: &str| {
         let tree = Tree::new();
         let edge = format!("{prefix}-shared-edge-tail-a");
@@ -667,6 +697,7 @@ fn a_string_tree_multi_owner_split_allocates_only_the_cloned_tenant_map() {
 
 #[test]
 fn a_repair_snapshot_allocates_one_holder_buffer_per_multi_owner_node() {
+    let _alone = alone();
     let owners = 1_024usize;
     let prefix: Vec<u32> = (0..16).collect();
     let hash = kv_index::hash_token_path(&prefix);
@@ -714,6 +745,7 @@ fn a_repair_snapshot_allocates_one_holder_buffer_per_multi_owner_node() {
 
 #[test]
 fn a_sparse_node_tenants_table_shrinks_without_threshold_thrashing() {
+    let _alone = alone();
     let spread: Vec<String> = (0..64)
         .map(|i| format!("http://hyst-pin-{i}:8000"))
         .collect();

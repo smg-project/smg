@@ -42,10 +42,11 @@ const BOTH_ENDS: &str = "a range with both min and max";
 const UNCACHED_ELSEWHERE: &str =
     "a name this load limit takes: a load limit of the `single` role reads it, in a build with the engine over worker lists";
 
-const LIMIT_BOUNDS: &str = "a number from 1e-12 to 1e12: a role's ceiling adds it up over its \
+pub(super) const LIMIT_BOUNDS: &str =
+    "a number from 1e-12 to 1e12: a role's ceiling adds it up over its \
      workers, in fixed steps too fine to move a limit of 1e-12 or more";
 
-const ABOVE_ZERO: &str =
+pub(super) const ABOVE_ZERO: &str =
     "a number above zero, at most 1e15: each metric adds to a load limit's use, and none takes from it";
 
 const LIMIT_ON: &str = "a rate limit of an admission that a binding names";

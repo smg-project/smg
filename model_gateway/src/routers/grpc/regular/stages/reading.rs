@@ -9,6 +9,7 @@ use llm_tokenizer::traits::Tokenizer;
 use openai_protocol::{
     common::{Tool, ToolChoice},
     profile::ProviderProfile,
+    worker::ConstrainedDecoding,
 };
 use smg_worker::identity::basic::Worker;
 use tracing::{debug, error};
@@ -345,7 +346,10 @@ pub(crate) fn decide(
         .names_for(ctx.state.parser_names.as_ref(), model);
     let replay = ctx.state.replay_turn.take();
     let processed_text = replay.as_deref().unwrap_or(processed_text);
-    let decoding = utils::WorkerDecoding::of(ctx.state.workers.as_ref());
+    let mut decoding = utils::WorkerDecoding::of(ctx.state.workers.as_ref());
+    decoding.strict_tools = decoding.strict_tools
+        && decoding.policy == ConstrainedDecoding::Requested
+        && asks.may_call_a_strict_tool(declared);
     let decided = symphony::worker_constraint(
         decoding,
         prepared,
@@ -375,12 +379,13 @@ pub(crate) fn decide(
                 reasoning_open,
                 model_opens_thought,
                 thought_closed,
+                only_strict: decoding.strict_tools,
                 templates: Arc::clone(&ctx.components.templates),
             }
         },
     )
     .map_err(|why| error::bad_request("invalid_parser_configuration", why))?;
-    if decided.by_policy {
+    if decided.by_policy && !decoding.strict_tools {
         ctx.state.constraint_decided_on = Some(decoding);
     }
     // Symphony's assignment reads only a constraint no table built (a `json_schema` pair there is a
@@ -419,10 +424,8 @@ pub(crate) fn decide(
 mod tests {
     use llm_tokenizer::TokenizerRegistry;
     use openai_protocol::{
-        chat::ChatCompletionRequest,
-        messages::CreateMessageRequest,
-        model_card::ModelCard,
-        worker::{ConstrainedDecoding, GrammarStart as WorkerGrammarStart},
+        chat::ChatCompletionRequest, messages::CreateMessageRequest, model_card::ModelCard,
+        worker::GrammarStart as WorkerGrammarStart,
     };
     use serde_json::json;
     use smg_worker::identity::basic::WorkerType;
@@ -462,6 +465,139 @@ mod tests {
             ),
             constraint: decided.tool_constraints,
         }
+    }
+
+    #[test]
+    fn a_strict_tool_the_model_may_call_takes_a_grammar_where_the_engine_compiles_one() {
+        let tool = |name: &str, strict: bool| {
+            json!({"type": "function", "function": {
+                "name": name, "strict": strict, "parameters": {
+                    "type": "object", "properties": {"zip": {"type": "string"}},
+                    "required": ["zip"], "additionalProperties": false,
+                },
+            }})
+        };
+        let on = |labels: &[(&str, &str)], asked: serde_json::Value| {
+            let mut worker = BasicWorkerBuilder::new("grpc://engine:50051")
+                .worker_type(WorkerType::Regular)
+                .label("constrained_decoding_start", "after_reasoning");
+            for (label, value) in labels {
+                worker = worker.label(*label, *value);
+            }
+            let mut body = json!({"model": "deepseek-ai/DeepSeek-V4.1-Flash", "messages": []});
+            body.as_object_mut()
+                .expect("an object")
+                .extend(asked.as_object().expect("an object").clone());
+            let chat: Arc<ChatCompletionRequest> =
+                Arc::new(serde_json::from_value(body).expect("a chat request"));
+            let mut ctx = RequestContext::for_chat(
+                Arc::clone(&chat),
+                None,
+                chat.model.as_str().into(),
+                components(),
+            );
+            ctx.state.workers = Some(WorkerSelection::Single {
+                worker: Arc::new(worker.build()).into(),
+            });
+            let tools = chat.tools.clone().unwrap_or_default();
+            let decided = decide(
+                &mut ctx,
+                Asks::Chat(&chat),
+                &tools,
+                "",
+                Ok(symphony::Prepared::None),
+                |_| Auto {
+                    request: AutoRequest::Chat(
+                        Arc::clone(&chat),
+                        ProviderProfile::for_model(&chat.model),
+                    ),
+                    reasoning_open: false,
+                    thought_closed: false,
+                },
+            )
+            .map_err(|response| response.status())
+            .expect("nothing refused");
+            let for_strict_tools = decided
+                .table_tag
+                .is_none_or(|tag| tag.only_where_compiled());
+            let any_retry = ctx.state.constraint_decided_on.is_none();
+            (decided.tool_constraints, for_strict_tools, any_retry)
+        };
+        let constrained = |vocabulary: Option<&str>, asked| {
+            let label = vocabulary.map(|value| ("structural_tag_vocabulary", value));
+            let (constraint, for_strict_tools, any_retry) = on(label.as_slice(), asked);
+            assert!(for_strict_tools && any_retry, "a retry may take any worker");
+            constraint
+        };
+        let tools = json!([tool("a", true), tool("b", false)]);
+        let (kind, tag) = constrained(Some("xgrammar-0.2.7"), json!({"tools": tools}))
+            .expect("the strict tool's");
+        assert_eq!(kind, "structural_tag");
+        assert!(tag.contains("triggered_tags"), "{tag}");
+        let qwen = json!({"model": "Qwen/Qwen2.5-7B-Instruct", "tools": tools});
+        let (_, tag) = constrained(Some("xgrammar-0.2.7"), qwen).expect("the strict tool's");
+        assert_eq!(
+            tag.matches(r#""required":["zip"]"#).count(),
+            1,
+            "`b` is not held: {tag}"
+        );
+        let always = [
+            (ConstrainedDecoding::LABEL, "always"),
+            ("structural_tag_vocabulary", "xgrammar-0.2.7"),
+        ];
+        let (held, for_strict_tools, any_retry) = on(&always, json!({"tools": tools}));
+        assert!(
+            held.is_some() && !for_strict_tools && !any_retry,
+            "that policy's own grammar"
+        );
+        let by_model = |model: &str, tools| {
+            let asked = json!({"model": model, "tools": tools});
+            constrained(Some("xgrammar-0.2.7"), asked)
+        };
+        let coder = "Qwen/Qwen3-Coder-30B-A3B-Instruct";
+        assert!(by_model(coder, json!([tool("a", true)])).is_some());
+        assert_eq!(by_model(coder, tools.clone()), None, "`b` would be held");
+        for model in ["LiquidAI/LFM2.5-1.2B-Instruct", "google/gemma-4-E4B-it"] {
+            assert_eq!(
+                by_model(model, json!([tool("a", true)])),
+                None,
+                "{model}'s tag refuses values the schema allows"
+            );
+        }
+        let llama = json!({"model": "meta-llama/Llama-3.1-8B-Instruct", "tools": tools});
+        assert_eq!(
+            constrained(Some("xgrammar-0.2.7"), llama),
+            None,
+            "the answer would be held"
+        );
+        for free in [
+            json!({"tools": [tool("b", false)]}),
+            json!({"tools": tools, "tool_choice": "none"}),
+            json!({"tools": tools, "tool_choice": {
+                "type": "allowed_tools", "mode": "auto",
+                "tools": [{"type": "function", "name": "b"}],
+            }}),
+        ] {
+            assert_eq!(
+                constrained(Some("xgrammar-0.2.7"), free.clone()),
+                None,
+                "{free}"
+            );
+        }
+        for silent in [None, Some("older")] {
+            assert_eq!(constrained(silent, json!({"tools": tools})), None);
+        }
+        let mut loose = tool("b", true);
+        loose["function"]["parameters"]["properties"]["zip"] =
+            json!({"type": "array", "uniqueItems": true});
+        assert_eq!(
+            constrained(Some("xgrammar-0.2.7"), json!({"tools": [loose]})),
+            None,
+            "a schema SMG knows xgrammar does not hold leaves the tool free"
+        );
+        let both = json!({"model": "Qwen/Qwen2.5-7B-Instruct", "tools": [tool("a", true), loose]});
+        let (_, tag) = constrained(Some("xgrammar-0.2.7"), both).expect("the other tool's");
+        assert_eq!(tag.matches(r#""required":["zip"]"#).count(), 1, "{tag}");
     }
 
     #[test]

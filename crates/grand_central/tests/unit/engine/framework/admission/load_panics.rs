@@ -39,6 +39,10 @@ use crate::{
     tracking::Placed,
 };
 
+/// The wait for a thread that may be deadlocked. A busy machine can keep a sound thread off the
+/// processor for seconds, and a run that passes does not wait this out.
+const STUCK: Duration = Duration::from_secs(60);
+
 type WorkerLoadStep = Rc<dyn Fn(&dyn Worker)>;
 
 thread_local! {
@@ -857,7 +861,7 @@ fn sized_measure_and_fits_recover_without_deadlock_on_payload_drop() {
         let _ = done_tx.send(());
     });
     assert!(
-        done_rx.recv_timeout(Duration::from_secs(2)).is_ok(),
+        done_rx.recv_timeout(STUCK).is_ok(),
         "sized measure()/fits() deadlocked on reentrant sweep during panic payload drop"
     );
     handle.join().expect("recovery thread completed");
@@ -1841,7 +1845,7 @@ fn publish_request_room_panic_during_restate_preserves_leave_to_restate_handoff_
     let restate_woke = Arc::new(AtomicBool::new(false));
     let rejudge_observed = Arc::new(AtomicBool::new(false));
 
-    let wait = Duration::from_secs(2);
+    let wait = STUCK;
     let room_b = Arc::clone(&room);
     let member_b = Arc::clone(&member);
     let restate_woke_b = Arc::clone(&restate_woke);
@@ -1852,8 +1856,9 @@ fn publish_request_room_panic_during_restate_preserves_leave_to_restate_handoff_
         let rejudge_step = Arc::clone(&rejudge_observed_b);
         look::at_the_look(move || {
             in_turn_tx.send(()).expect("signal odd restating turn");
+            // Longer than the wait that watches it, and an end where no step releases it.
             release_restate_rx
-                .recv_timeout(wait)
+                .recv_timeout(2 * wait)
                 .expect("release restate");
             rejudge_step.store(member_step.load.rejudge.load(SeqCst), SeqCst);
         });
@@ -1872,6 +1877,8 @@ fn publish_request_room_panic_during_restate_preserves_leave_to_restate_handoff_
     let in_turn_rx = RefCell::new(Some(in_turn_rx));
     let done_rx = RefCell::new(Some(restate_done_rx));
     let release_tx_cb = Arc::clone(&release_tx);
+    let step_stuck = Arc::new(AtomicBool::new(false));
+    let step_stuck_cb = Arc::clone(&step_stuck);
     let hook = on_worker_load(move |_| {
         if armed_cb.swap(false, SeqCst) {
             start_tx
@@ -1888,13 +1895,16 @@ fn publish_request_room_panic_during_restate_preserves_leave_to_restate_handoff_
                 .expect("wait for odd restating turn");
             let release_step = Arc::clone(&release_tx_cb);
             let done_rx = done_rx.borrow_mut().take().expect("done_rx");
+            let step_stuck = Arc::clone(&step_stuck_cb);
             super::at_the_room_step(move || {
+                step_stuck.store(true, SeqCst);
                 if let Some(tx) = release_step.lock().take() {
-                    let _ = tx.send(());
+                    tx.send(()).expect("the restate waits for its release");
                 }
                 done_rx
                     .recv_timeout(wait)
                     .expect("wait for restate completion");
+                step_stuck.store(false, SeqCst);
             });
             panic_any("publish_request_room panics while restate is in turn");
         }
@@ -1907,9 +1917,13 @@ fn publish_request_room_panic_during_restate_preserves_leave_to_restate_handoff_
     super::at_the_room_step(|| {});
     super::run_the_room_step();
     if let Some(tx) = release_tx.lock().take() {
-        let _ = tx.send(());
+        tx.send(()).expect("the restate waits for its release");
     }
     restate_thread.join().expect("restate thread completes");
+    assert!(
+        !step_stuck.load(SeqCst),
+        "the restate must end while the room step holds its caller"
+    );
 
     assert!(
         restate_woke.load(SeqCst) || room.admitted.takes_owed(),
@@ -2199,7 +2213,7 @@ fn unbooking_request_in_flight_load_panic_recovers_on_drop_without_deadlocking_r
     });
 
     let first_log = done_rx
-        .recv_timeout(Duration::from_secs(3))
+        .recv_timeout(STUCK)
         .expect("unbooking with RecoverOnDrop payload must not deadlock on room_lock");
     assert_eq!(
         first_log
@@ -2584,7 +2598,7 @@ fn follow_hosts_request_in_flight_load_panic_drops_after_locks_and_allows_reentr
     });
 
     let first_log = done_rx
-        .recv_timeout(Duration::from_secs(3))
+        .recv_timeout(STUCK)
         .expect("follow_hosts with RecoverOnDrop payload must not deadlock on kept or turning");
     assert_eq!(
         first_log
@@ -3217,7 +3231,7 @@ fn pick_record_and_record_charged_load_panic_drops_payload_after_booking_shard_u
         });
 
         let booked = done_rx
-            .recv_timeout(Duration::from_secs(2))
+            .recv_timeout(STUCK)
             .expect("pick load panic payload drop must not deadlock on booking shard mutex");
         assert!(booked);
         assert_eq!(calls.load(SeqCst), 3);
@@ -3279,7 +3293,7 @@ fn orphaned_booking_unbook_after_worker_weak_expires_with_latched_panic_terminat
     });
 
     done_rx
-        .recv_timeout(Duration::from_secs(2))
+        .recv_timeout(STUCK)
         .expect("orphaned booking release after Weak expires must not spin in stabilize");
     handle
         .join()
@@ -4190,7 +4204,7 @@ fn record_and_record_charged_defer_load_panic_payload_past_booking_shard_lock() 
         } else {
             "record"
         };
-        match done_rx.recv_timeout(Duration::from_secs(2)) {
+        match done_rx.recv_timeout(STUCK) {
             Ok(booked) => {
                 assert!(booked, "{label}: seed 17 booking must succeed");
                 assert!(

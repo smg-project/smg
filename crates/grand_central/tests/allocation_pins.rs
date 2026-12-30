@@ -2237,6 +2237,44 @@ mod in_process {
     }
 
     #[test]
+    fn a_power_of_two_placement_under_the_default_overload_limits_allocates_as_classic_does() {
+        use smg_grand_central::{
+            document::{PolicySettings, RoutingSettings},
+            tracking::Placed,
+        };
+
+        let settings = RoutingSettings {
+            policy: PolicySettings::of_label("power_of_two").expect("a policy"),
+            ..RoutingSettings::default()
+        };
+        let mut document = settings.policy_document().expect("the settings' document");
+        document.generation = 1;
+        assert!(!document.admissions.is_empty(), "the protection is on");
+        let engine = engine_under(document, "power_of_two", None);
+        let list = ready_list(2);
+        let cell = ListCell::default();
+        let lent = LentList::of(&list, &cell);
+        let request = PlaceRequest::of(MODEL, WorkerLists::Single(lent));
+        let classic = || drop(Placed::from(Arc::clone(&list[0])).guard(None));
+        let placed = || {
+            let placement = engine.place(&request).expect("a worker of the list");
+            let placed = Placed::try_from(placement).expect("a single placement");
+            drop(placed.guard(None));
+        };
+        for _ in 0..3 * SENDS_KEPT {
+            placed();
+        }
+        classic();
+        let ((), of_classic) = allocations_during(classic);
+        for _ in 0..256 {
+            let freed = frees();
+            let ((), allocations) = allocations_during(placed);
+            let counted = (allocations, frees() - freed);
+            assert_eq!(counted, (of_classic, of_classic), "no lease and no end");
+        }
+    }
+
+    #[test]
     fn a_request_decided_inside_a_lent_placement_map_allocates_its_owed_send_alone() {
         for n in [8usize, 64] {
             let map = Arc::new(PlacementMap::default());
@@ -2701,6 +2739,87 @@ mod pair_derivations {
 }
 
 #[test]
+fn has_capacity_limits_decision_after_the_first_allocates_nothing() {
+    let build = |refuse: bool| {
+        let doc: PolicySpec = serde_json::from_value(serde_json::json!({
+            "apiVersion": "smg.policy/v1",
+            "generation": 1,
+            "profiles": {
+                "limited": {
+                    "filter": [
+                        "healthy",
+                        {
+                            "has-capacity": {
+                                "limits": [
+                                    {
+                                        "limit": 1000,
+                                        "headroom_percent": 10,
+                                        "metrics": [
+                                            { "name": "candidate.in_flight", "multiplier": 10 },
+                                            { "name": "load.running", "multiplier": 50 },
+                                            { "name": "request.prompt_tokens" },
+                                            { "name": "request.max_output_tokens" }
+                                        ]
+                                    }
+                                ],
+                                "refuse_when_all_overloaded": refuse
+                            }
+                        }
+                    ],
+                    "score": ["least-requests"],
+                    "pick": "best"
+                }
+            },
+            "bindings": [{ "match": { "model": "*" }, "profile": "limited" }]
+        }))
+        .expect("has-capacity.limits spec parses");
+        doc.validate().expect("has-capacity.limits spec validates")
+    };
+    let steer = build(false);
+    let shed = build(true);
+    let n = 512u32;
+    let view = fleet(n);
+    let pool = pool(n);
+    let cx = Constraints::default();
+    let mut scratch = Scratch::new();
+
+    let mut req = facts(1);
+    req.prompt_tokens = 100;
+    req.max_output_tokens = 50;
+    assert!(steer
+        .decide(&req, &pool, &view, &cx, &mut scratch)
+        .pick()
+        .is_some());
+    let (decision, allocations) =
+        allocations_during(|| steer.decide(&req, &pool, &view, &cx, &mut scratch));
+    assert!(decision.pick().is_some());
+    assert_eq!(allocations, 0, "has-capacity.limits normal pick allocated");
+
+    let mut over = facts(2);
+    over.prompt_tokens = 2000;
+    assert!(steer
+        .decide(&over, &pool, &view, &cx, &mut scratch)
+        .pick()
+        .is_some());
+    let (steered, allocations) =
+        allocations_during(|| steer.decide(&over, &pool, &view, &cx, &mut scratch));
+    assert_eq!(steered.trace().lifted, LiftedVeto::Overload);
+    assert_eq!(
+        allocations, 0,
+        "has-capacity.limits steer fallback allocated"
+    );
+
+    assert!(shed
+        .decide(&over, &pool, &view, &cx, &mut scratch)
+        .pick()
+        .is_none());
+    let (refused, allocations) =
+        allocations_during(|| shed.decide(&over, &pool, &view, &cx, &mut scratch));
+    assert!(refused.pick().is_none());
+    assert_eq!(allocations, 0, "has-capacity.limits shed allocated");
+}
+
+#[test]
 fn a_session_affinity_decision_after_the_first_allocates_nothing() {
     let doc: PolicySpec = serde_json::from_value(serde_json::json!({
         "apiVersion": "smg.policy/v1",
@@ -2775,4 +2894,159 @@ fn a_session_affinity_decision_after_the_first_allocates_nothing() {
         Some(1)
     );
     assert_eq!(allocations, 0, "a session-affinity decision allocated");
+}
+
+#[cfg(feature = "in-process")]
+#[tokio::test]
+async fn placeholder_has_room_after_the_first_decision_allocates_nothing() {
+    let has_room = serde_json::json!({
+        "filter": [
+            "healthy",
+            {
+                "has-room": {
+                    "used": {
+                        "load.waiting_uncached_tokens": 1.0,
+                        "sent.tokens": 1.0
+                    },
+                    "capacity_per_worker": 5_000.0
+                }
+            }
+        ],
+        "score": ["least-requests"],
+        "pick": "best"
+    });
+    estimated_worker_is_picked_without_allocating(has_room, 0);
+}
+
+/// The estimated worker owes 4,000 tokens, or 8,000 where its send counts twice; its peer 6,000.
+#[cfg(feature = "in-process")]
+#[tokio::test]
+async fn placeholder_least_load_after_the_first_decision_allocates_nothing() {
+    for pick in ["best", "power-of-two"] {
+        let least_load = serde_json::json!({ "score": ["least-load"], "pick": pick });
+        estimated_worker_is_picked_without_allocating(least_load, 6_000);
+    }
+}
+
+/// One worker estimates 4,000 waiting tokens 5 ms behind a send of 4,000, and its peer reports two
+/// requests and `peer_waiting` tokens.
+#[cfg(feature = "in-process")]
+fn estimated_worker_is_picked_without_allocating(profile: serde_json::Value, peer_waiting: u32) {
+    use std::sync::Arc;
+
+    use smg_grand_central::engine::{
+        decide as decide_pool, worker_id, DecisionClock, Live, PoolRecords,
+    };
+    use smg_worker::{
+        common_proto::EngineLoad,
+        identity::basic::Worker,
+        test_support::{BasicWorkerBuilder, LoadReaders, WorkerMonitor, WorkerRegistry},
+        worker::{ConnectionMode, RuntimeType, WorkerStatus},
+    };
+
+    let registry = Arc::new(WorkerRegistry::new());
+    let make = |url: &str| {
+        let w: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new(url)
+                .connection_mode(ConnectionMode::Grpc)
+                .runtime_type(RuntimeType::Vllm)
+                .build(),
+        );
+        w.set_status(WorkerStatus::Ready);
+        registry.register(Arc::clone(&w)).expect("register");
+        w
+    };
+    let a = make("grpc://alloc-estimate-a.invalid:50051");
+    let b = make("grpc://alloc-estimate-b.invalid:50051");
+    b.increment_load();
+    b.increment_load();
+    let workers = [Arc::clone(&a), Arc::clone(&b)];
+    let clock = DecisionClock::new();
+    let t0 = Instant::now() + Duration::from_secs(5);
+    let t_send = t0 + Duration::from_millis(95);
+    let t_ph = t0 + Duration::from_millis(100);
+    let t_after = t0 + Duration::from_millis(105);
+    let now = t0 + Duration::from_millis(110);
+
+    let monitor = Arc::new(WorkerMonitor::new(
+        Arc::clone(&registry),
+        Arc::new(LoadReaders::Aware),
+        1,
+        false,
+        false,
+    ));
+    let estimate = EngineLoad {
+        waiting_uncached_tokens: Some(4_000),
+        dp_rank_count: Some(0),
+        dp_rank_mask: Some(0b1),
+        ..EngineLoad::default()
+    };
+    let idle = EngineLoad {
+        dp_rank_count: Some(1),
+        waiting_requests: if peer_waiting == 0 { 0 } else { 2 },
+        waiting_uncached_tokens: Some(peer_waiting),
+        ..EngineLoad::default()
+    };
+    monitor.apply_pushed_load(&a, 0, &estimate, t_ph);
+    monitor.apply_pushed_load(&b, 0, &idle, t_ph);
+    monitor.flush_pushed_for_test();
+    let loads = monitor.load_snapshot();
+
+    let doc: PolicySpec = serde_json::from_value(serde_json::json!({
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "profiles": { "p": profile },
+        "bindings": [{ "match": { "model": "*" }, "profile": "p" }]
+    }))
+    .expect("parse");
+    let spec = AppliedSpec::validate(&doc).expect("valid");
+    let records = PoolRecords::new(&workers, &spec, &clock);
+    let mut lease = Lease::default();
+    lease.issued_micros = clock.micros(t_send);
+    lease.tokens = 4_000;
+    let mut target = Target::default();
+    target.id = worker_id(a.as_ref());
+    spec.engine()
+        .on_dispatched(&lease, &target, Side::Single, 0);
+    a.increment_load();
+
+    let cx = Constraints::default();
+    let live = Live::at(spec.engine(), &clock, now, Some(&loads), None);
+    let mut warm = RequestFacts::default();
+    let first = decide_pool(spec.engine(), &records, &workers, &live, &mut warm, &cx);
+    assert_eq!(
+        first
+            .pick()
+            .and_then(|p| p.targets.first())
+            .map(|t| t.position),
+        Some(0)
+    );
+
+    let mut run = RequestFacts::default();
+    let (dec, allocs) =
+        allocations_during(|| decide_pool(spec.engine(), &records, &workers, &live, &mut run, &cx));
+    assert_eq!(
+        dec.pick()
+            .and_then(|p| p.targets.first())
+            .map(|t| t.position),
+        Some(0)
+    );
+    assert_eq!(allocs, 0, "an estimate over covered sends allocated");
+
+    lease.issued_micros = clock.micros(t_after);
+    lease.tokens = 500;
+    spec.engine()
+        .on_dispatched(&lease, &target, Side::Single, 0);
+    let mut run_scan = RequestFacts::default();
+    let (dec_scan, allocs_scan) = allocations_during(|| {
+        decide_pool(spec.engine(), &records, &workers, &live, &mut run_scan, &cx)
+    });
+    assert_eq!(
+        dec_scan
+            .pick()
+            .and_then(|p| p.targets.first())
+            .map(|t| t.position),
+        Some(0)
+    );
+    assert_eq!(allocs_scan, 0, "an estimate behind a later send allocated");
 }

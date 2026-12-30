@@ -14,11 +14,11 @@ use smg_mcp::{McpConfig, McpOrchestrator};
 use smg_worker::identity::basic::{ConnectionMode, RuntimeType, Worker, WorkerType};
 
 use crate::{
-    config::types::PolicyConfig,
     middleware::TenantRequestMeta,
-    policies::PolicyRegistry,
     routers::{
-        common::{openai_bridge::FormatRegistry, snapshot::WorkerRegistry},
+        common::{
+            openai_bridge::FormatRegistry, placement::tests::placing, snapshot::WorkerRegistry,
+        },
         grpc::{
             backend_client::BasicWorkerBuilder,
             common::responses::{BackgroundResponses, ResponsesContext},
@@ -102,7 +102,7 @@ async fn deepseek_v32_responses_context_with_parser(
     });
     let deps = PipelineDeps::new(
         worker_registry,
-        Arc::new(PolicyRegistry::new(PolicyConfig::Random)),
+        Arc::new(placing("random")),
         None,
         None,
         Duration::from_secs(60),

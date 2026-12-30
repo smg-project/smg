@@ -134,7 +134,7 @@ async fn a_pair_put_out_ahead_of_its_head_reads_the_same_503() {
     text["admissions"]["batch"]["scheduler"] = scheduler.clone();
     let spec: PolicySpec = serde_json::from_value(text).expect("a pair's spec with the right");
     let registry = Arc::new(one_pair());
-    let policies = PolicyRegistry::new(PolicyConfig::RoundRobin);
+    let policies = engine_registry();
     policies.set_engine(engine_under(&registry, &spec));
     let pairs = pairs_of(&registry, &policies);
     let ask =
@@ -393,7 +393,7 @@ async fn a_watch_lends_its_cell_under_a_spec_with_the_right_alone() {
     assert!(lends_a_cell(&policies).await, "the right lends the cell");
     let (_registry, policies) = banded(serde_json::json!({}));
     assert!(!lends_a_cell(&policies).await, "no right, no cell");
-    let policies = PolicyRegistry::new(PolicyConfig::RoundRobin);
+    let policies = engine_registry();
     assert!(!lends_a_cell(&policies).await, "no engine, no cell");
 }
 
@@ -675,7 +675,7 @@ async fn a_handback_nobody_put_out_stays_a_handback() {
 
 #[test]
 fn a_watch_holds_its_work_once() {
-    let policies = PolicyRegistry::new(PolicyConfig::RoundRobin);
+    let policies = engine_registry();
     let work = || async {
         let held = [7u8; 4096];
         tokio::task::yield_now().await;

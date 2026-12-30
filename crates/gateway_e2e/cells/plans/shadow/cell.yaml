@@ -1,4 +1,4 @@
-shows: A shadow profile decides beside every live decision and is only counted, so the live profile alone places the requests and no worker receives one of the shadow's.
+shows: A compare profile decides beside every live decision and is only counted, so the live profile alone places the requests and no worker receives one of the compare profile's.
 
 workers:
   - name: a
@@ -18,17 +18,17 @@ expect:
       name: smg_worker_selection_total
       labels: { policy: live }
       is: 10
-  # The shadow's one worker meets the live turn every second request.
+  # The compare profile's one worker meets the live turn every second request.
   - metric:
-      name: smg_policy_shadow_decisions_total
+      name: smg_policy_compare_decisions_total
       labels: { binding: "0", side: single, kind: agreed }
       is: 5
   - metric:
-      name: smg_policy_shadow_decisions_total
+      name: smg_policy_compare_decisions_total
       labels: { binding: "0", side: single, kind: other-target }
       is: 5
   - metric:
-      name: smg_policy_shadow_decisions_total
+      name: smg_policy_compare_decisions_total
       labels: { binding: "0", side: single, kind: skipped }
       is: 0
   # No request to the gateway stays open, so it reads every body whole.

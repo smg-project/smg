@@ -656,12 +656,12 @@ impl JsonSchema for WorkerModels {
 }
 
 /// When the gateway hands a worker's engine a grammar: only when the request
-/// asks for one (a forced tool choice or a JSON response format), which every
-/// worker does unless told otherwise, or on every turn, for a model trained
-/// to be read through one. Set on the worker spec, as the `constrained_decoding`
-/// worker label, or reported by the engine's servicer in server info; the spec
-/// wins over the labels, and a configured label over a discovered one
-/// ([`ConstrainedDecoding::of`]).
+/// asks for one (a forced tool choice, a strict tool the model may call, or a
+/// JSON response format), which every worker does unless told otherwise, or on
+/// every turn, for a model trained to be read through one. Set on the worker
+/// spec, as the `constrained_decoding` worker label, or reported by the engine's
+/// servicer in server info; the spec wins over the labels, and a configured
+/// label over a discovered one ([`ConstrainedDecoding::of`]).
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default, schemars::JsonSchema,
 )]
@@ -738,6 +738,9 @@ pub enum TagVocabulary {
 impl TagVocabulary {
     /// The worker label that carries it.
     pub const LABEL: &'static str = "structural_tag_vocabulary";
+    /// The label's value for [`Self::Current`], from an engine known to compile a strict tool's tag
+    /// under `auto`. It names the first xgrammar release that does; later ones report it too.
+    pub const XGRAMMAR_0_2_7: &'static str = "xgrammar-0.2.7";
     /// The label's value for [`Self::Older`].
     pub const OLDER: &'static str = "older";
 
@@ -1254,6 +1257,7 @@ pub enum TransportState {
     Connected,
     Failed,
 }
+/// May do only one of the three things that the README lists, then return: "The transport hook of a gRPC channel".
 pub type TransportStateHook = Arc<dyn Fn(TransportState) + Send + Sync>;
 
 /// The live transport policy and bearer key for every gRPC call. Debug output masks the key.

@@ -21,6 +21,7 @@ There the place one pick decides owes no send over a list that shares no worker 
 A worker that enters a pool later is read without the sends such places put on it.
 The load limit reads it low by each until its request ends, or until a report of the worker sampled behind the send states it.
 A request the call built keeps its lease there, as a request whose binding names an admission with a load limit does.
+The second has none under a spec of draws of two and report-only load limits ([admission-spec.md](admission-spec.md) names its terms).
 Every other pick of a document whose counts alone take a lease event has a lease: a pair's, a request decided beside a shadow profile, and the pick of a host that takes its own decisions.
 Where the session table alone takes one, a pick the table is told nothing of has none, a request with no session key among them.
 The short path's pick is one of them (section 5.6).
@@ -203,7 +204,7 @@ Each stood before the folds, the last at 57,344 threads:
 
 - Two ranks whose waits round to the same 32-bit float tie.
 
-- A send's size is held under 2^31 tokens.
+- A send's size is held under 2^30 tokens.
 
 - The word that counts a rank's sends has room while fewer than 7,168 threads record a send into that rank at one instant.
 

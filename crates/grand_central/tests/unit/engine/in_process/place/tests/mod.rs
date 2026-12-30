@@ -7,6 +7,7 @@ mod binding_labels;
 mod by_answer;
 mod drawn;
 mod encode;
+mod estimated;
 mod first_ask;
 mod followed_pin;
 mod issued;
@@ -590,7 +591,7 @@ fn a_trace_names_its_best_rows_for_whoever_can_read_them() {
         document
             .profiles
             .insert("twin".into(), twin.expect("the preset's profile"));
-        document.bindings[0].shadow = Some(ShadowSpec::Profile("twin".into()));
+        document.bindings[0].compare = Some(ShadowSpec::Profile("twin".into()));
         document.generation = 1;
         hosted(engine_of(&document))
     };

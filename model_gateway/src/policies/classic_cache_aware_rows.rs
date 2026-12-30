@@ -12,15 +12,13 @@ use openai_protocol::worker::{SchedulerLoadSnapshot, WorkerLoadResponse, WorkerS
 use serde::Serialize;
 use smg_worker::{identity::basic::Worker, load::state::TestFeed, test_support::ready_worker};
 
-use super::{
-    kv_index::{
+use super::{normalize_model_key, PolicyRegistry};
+use crate::{
+    config::types::PolicyConfig,
+    kv_events::{
         event_monitor::KvEventMonitor,
         index_backend::{KvIndex, WorkerBlocks},
     },
-    normalize_model_key, PolicyRegistry,
-};
-use crate::{
-    config::types::PolicyConfig,
     routers::common::{
         placement::{self, PlacementFailure, PlacementInputs},
         snapshot::{RoutingPool, WorkerRegistry},

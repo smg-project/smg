@@ -347,7 +347,7 @@ fn reached_profiles_covers_direct_shadow_canary_override_and_empty_bindings() {
         },
         "bindings": [{
             "profile": "direct",
-            "shadow": "shadowed",
+            "compare": "shadowed",
             "canary": { "profile": "canaried", "percent": 10 }
         }]
     }))

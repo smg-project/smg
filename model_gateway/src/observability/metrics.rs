@@ -37,7 +37,7 @@ use smg_worker::metrics::{
 
 use crate::{
     config::{ConfigError, ConfigResult},
-    policies::selection_tag::PickClass,
+    observability::selection_tag::PickClass,
     routers::{common::placement, grpc::regular::symphony::telemetry as symphony_telemetry},
 };
 
@@ -673,7 +673,7 @@ pub(crate) fn init_metrics() {
 
     describe_histogram!(
         "smg_router_ttft_seconds",
-        "Time to first token of streamed answers by router_type, backend_type, model, endpoint (gRPC only; a collected answer records no first token); the clock starts at the answering attempt's RPC dispatch (the prefill dispatch of a prefill-decode pair, after the encode call when encode pushes), so a refused attempt's wait and its backoff are in smg_router_request_duration_seconds, the backoff alone in smg_worker_retry_backoff_seconds, and the refused attempt counted by smg_worker_retries_total, not here"
+        "Time to first token of streamed answers by router_type, backend_type, model, endpoint (gRPC, and single HTTP workers, where it is the first event with text; a collected answer records no first token, nor does an HTTP answer on /v1/messages or /v1/responses, or to a request passed on unread); the clock starts at the answering attempt's RPC dispatch or HTTP send (the prefill dispatch of a prefill-decode pair, after the encode call when encode pushes), so a refused attempt's wait and its backoff are in smg_router_request_duration_seconds, the backoff alone in smg_worker_retry_backoff_seconds, and the refused attempt counted by smg_worker_retries_total, not here"
     );
     describe_histogram!(
         DISPATCH_WAIT_SECONDS,
@@ -689,15 +689,15 @@ pub(crate) fn init_metrics() {
     );
     describe_histogram!(
         "smg_router_tpot_seconds",
-        "Time per output token of streamed answers by router_type, backend_type, model, endpoint (gRPC only; a collected answer records no first token, so no time per token)"
+        "Time per output token of streamed answers by router_type, backend_type, model, endpoint (gRPC, and single HTTP workers where the gateway read the usage; an answer without a first token in smg_router_ttft_seconds has no time per token)"
     );
     describe_histogram!(
         TIME_TO_FIRST_TOKEN_SECONDS,
-        "Time to first token of streamed answers by router_type, backend_type, model, endpoint (gRPC only; a collected answer records no first token): the observations of smg_router_ttft_seconds on buckets that resolve them (six per decade from 10 ms to 10 s; the request-duration bucket flag does not apply), on the same clock from the answering attempt's RPC dispatch"
+        "Time to first token of streamed answers by router_type, backend_type, model, endpoint (gRPC, and single HTTP workers): the observations of smg_router_ttft_seconds on buckets that resolve them (six per decade from 10 ms to 10 s; the request-duration bucket flag does not apply), on the same clock from the answering attempt's RPC dispatch or HTTP send"
     );
     describe_histogram!(
         REQUEST_TIME_PER_OUTPUT_TOKEN_SECONDS,
-        "Per-request mean time per output token of streamed answers by router_type, backend_type, model, endpoint (gRPC only; a collected answer records no first token, so no time per token): the observations of smg_router_tpot_seconds on buckets that resolve them (six per decade from 1 ms to 1 s; the request-duration bucket flag does not apply); a per-request mean, as the servicer's request_time_per_output_token family, not the per-interval gap"
+        "Per-request mean time per output token of streamed answers by router_type, backend_type, model, endpoint (gRPC, and single HTTP workers where the gateway read the usage; an answer without a first token in smg_router_ttft_seconds has no time per token): the observations of smg_router_tpot_seconds on buckets that resolve them (six per decade from 1 ms to 1 s; the request-duration bucket flag does not apply); a per-request mean, as the servicer's request_time_per_output_token family, not the per-interval gap"
     );
     describe_counter!(
         "smg_router_tokens_total",
@@ -713,7 +713,7 @@ pub(crate) fn init_metrics() {
     );
     describe_histogram!(
         "smg_router_generation_duration_seconds",
-        "Total generation time by router_type, backend_type, model, endpoint (gRPC only): from the answering attempt's RPC dispatch (the prefill dispatch of a prefill-decode pair, after the encode call when encode pushes) to the answer's end, so a refused attempt's wait and its backoff are in smg_router_request_duration_seconds, the backoff alone in smg_worker_retry_backoff_seconds, and the refused attempt counted by smg_worker_retries_total, not here"
+        "Total generation time by router_type, backend_type, model, endpoint (gRPC, and single HTTP workers outside /v1/responses and requests passed on unread): from the answering attempt's RPC dispatch or HTTP send (the prefill dispatch of a prefill-decode pair, after the encode call when encode pushes) to the answer's end, so a refused attempt's wait and its backoff are in smg_router_request_duration_seconds, the backoff alone in smg_worker_retry_backoff_seconds, and the refused attempt counted by smg_worker_retries_total, not here"
     );
     describe_counter!(
         "smg_router_local_stop_aborts_total",
@@ -910,11 +910,11 @@ pub(crate) fn init_metrics() {
          completion never arrived, by policy"
     );
     describe_counter!(
-        "smg_policy_shadow_decisions_total",
-        "Shadow decisions of Grand Central beside live ones, by the binding's place in the \
+        "smg_policy_compare_decisions_total",
+        "Compare profiles' decisions beside the live ones, by the binding's place in the \
          policy document from 0 (15 stands for every binding from the sixteenth on), by the side \
-         the shadow is asked beside (single, prefill, decode, decode-again) and by kind \
-         (agreed, other-target, other-outcome, skipped); a shadow that panicked is not counted"
+         the profile is asked beside (single, prefill, decode, decode-again) and by kind \
+         (agreed, other-target, other-outcome, skipped); a decision that panicked is not counted"
     );
     describe_counter!(POLICY_FAULTS_TOTAL, POLICY_FAULTS_HELP);
     describe_histogram!(
@@ -1151,7 +1151,7 @@ pub(super) fn record_policy_shadow_activity(engine: &InProcess, published: &Shad
         let grew = count.count.saturating_sub(*last);
         *last = count.count;
         counter!(
-            "smg_policy_shadow_decisions_total",
+            "smg_policy_compare_decisions_total",
             "binding" => count.binding.to_string(),
             "side" => count.side.as_str(),
             "kind" => count.kind.as_str()
@@ -1338,7 +1338,8 @@ pub struct LocalStopAbort<'a> {
     pub tail_tokens: u64,
 }
 
-/// What [`Metrics::record_streaming_metrics`] records for one gRPC answer.
+/// What [`Metrics::record_streaming_metrics`] records for one answer.
+#[derive(Default)]
 pub struct StreamingMetricsParams<'a> {
     pub router_type: &'static str,
     pub backend_type: &'static str,
@@ -1880,8 +1881,8 @@ impl Metrics {
         .increment(tail_tokens);
     }
 
-    /// Record once per gRPC answer (once per Responses tool turn), at stream end or when building a
-    /// collected response.
+    /// Record once per answer (once per Responses tool turn on gRPC), at stream end or when building
+    /// a collected response.
     pub fn record_streaming_metrics(params: StreamingMetricsParams<'_>) {
         let StreamingMetricsParams {
             router_type,
@@ -1939,6 +1940,8 @@ impl Metrics {
         let output_counter = || tokens_counter(metrics_labels::TOKEN_OUTPUT);
         let cached_counter = || tokens_counter(metrics_labels::TOKEN_CACHED);
 
+        // The HTTP router knows the counts of some answers only, so its answers join no token series.
+        let counted = router_type != metrics_labels::ROUTER_HTTP;
         if !handles::keep_handles() {
             if let Some(ttft) = ttft {
                 let seconds = ttft.as_secs_f64();
@@ -1957,6 +1960,9 @@ impl Metrics {
                 per_output_token_histogram().record(seconds);
             }
             generation_histogram().record(generation_duration.as_secs_f64());
+            if !counted {
+                return;
+            }
             if let Some(input) = input_tokens {
                 input_counter().increment(input);
             }
@@ -2005,6 +2011,9 @@ impl Metrics {
                     kept.generation
                         .get_or_init(generation_histogram)
                         .record(generation_duration.as_secs_f64());
+                    if !counted {
+                        return;
+                    }
                     if let Some(input) = input_tokens {
                         kept.input_tokens
                             .get_or_init(input_counter)

@@ -47,6 +47,7 @@ static PD_ADMISSION_DISABLED: AtomicBool = AtomicBool::new(false);
 #[cfg(test)]
 thread_local! {
     static DISABLED_FOR_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static WAIT_FOR_TEST: std::cell::Cell<Option<Duration>> = const { std::cell::Cell::new(None) };
 }
 
 #[cfg(test)]
@@ -64,6 +65,23 @@ impl Drop for TestDisableGuard {
 pub(crate) fn disable_for_thread(disabled: bool) -> TestDisableGuard {
     let prev = DISABLED_FOR_TEST.with(|cell| cell.replace(Some(disabled)));
     TestDisableGuard(prev)
+}
+
+#[cfg(test)]
+#[must_use = "the override ends when the guard drops"]
+pub(crate) struct TestWaitGuard(Option<Duration>);
+
+#[cfg(test)]
+impl Drop for TestWaitGuard {
+    fn drop(&mut self) {
+        WAIT_FOR_TEST.with(|cell| cell.set(self.0));
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn wait_for_thread(wait: Duration) -> TestWaitGuard {
+    let prev = WAIT_FOR_TEST.with(|cell| cell.replace(Some(wait)));
+    TestWaitGuard(prev)
 }
 
 pub(crate) fn configure(wait_secs: u64, disabled: bool) {
@@ -101,13 +119,18 @@ pub fn set_pd_admission_wait_secs(secs: u64) {
     PD_ADMISSION_WAIT_SECS.store(secs, Ordering::Relaxed);
 }
 
-fn admission_wait() -> Duration {
+pub(crate) fn admission_wait() -> Duration {
+    #[cfg(test)]
+    if let Some(wait) = WAIT_FOR_TEST.with(std::cell::Cell::get) {
+        return wait;
+    }
     Duration::from_secs(PD_ADMISSION_WAIT_SECS.load(Ordering::Relaxed))
 }
 
 pub(crate) struct PdAdmissionGuard {
     worker: Arc<dyn Worker>,
     rooms: usize,
+    pub(crate) waited: bool,
 }
 
 impl Drop for PdAdmissionGuard {
@@ -291,6 +314,7 @@ pub(crate) async fn admit_decode(
         Claim::Immediate => Ok(Some(PdAdmissionGuard {
             worker: Arc::clone(decode),
             rooms,
+            waited: false,
         })),
         Claim::Waited => {
             Metrics::record_pd_admission_wait();
@@ -301,6 +325,7 @@ pub(crate) async fn admit_decode(
             Ok(Some(PdAdmissionGuard {
                 worker: Arc::clone(decode),
                 rooms,
+                waited: true,
             }))
         }
         Claim::Refused => {
@@ -363,6 +388,7 @@ pub(crate) fn try_admit_decode(decode: &Arc<dyn Worker>, rooms: usize) -> Tried 
         Tried::Claimed(PdAdmissionGuard {
             worker: Arc::clone(decode),
             rooms,
+            waited: false,
         })
     } else {
         Tried::Full

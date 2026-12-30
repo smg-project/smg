@@ -61,6 +61,10 @@ All notable changes to `openai-protocol` are recorded here, newest first.
 
 ### Added
 
+- `GenerationRequest::second_send` says whether a request may go to a second server too, as a
+  `SecondSend`. A chat, Messages, completions or `/generate` request is `Harmless` where it holds
+  nothing but text or token ids, sampling, tools that the client runs, and the fields that a
+  coding agent sends with each request. Anything else is `Unjudged`, media included.
 - Z.AI profile support for GLM-5.4 (`glm-5.4` / `glm_loop`), matching GLM-5.3-Flash sampling
   defaults, `temperature` in `[0, 1]`, `do_sample` boolean validation, `tool_reference` content
   parts, forced thinking (refusing `thinking.type: disabled`), and three-tier effort mapping
@@ -69,6 +73,8 @@ All notable changes to `openai-protocol` are recorded here, newest first.
   Flash / GLM-5.4 decision recorded by `prepare_resolved_chat` across worker-card aliases before
   falling back to `supports_chat_tool_references`, and
   `ProviderProfile::validate_responses_reasoning_effort` for gRPC Responses effort validation.
+  It returns the level the model takes, or refuses `none`, for GLM-5.3 too: the model cannot
+  switch thinking off, and its template read the value as its deepest level.
 - `ProviderProfile::for_resolved_model`, `ProviderProfile::responses_reasoning_effort`,
   `ProviderProfile::prepare_resolved_chat`, and (under `axum`)
   `validated::validation_error_response`. The first selects the profile a route applies given a
@@ -124,7 +130,9 @@ All notable changes to `openai-protocol` are recorded here, newest first.
   images, documents, container uploads, images and documents nested in tool and MCP tool results,
   and web-fetch result documents. `DecisionsRequest` states the same for `input_image` parts.
   `InteractionsRequest` states the same for images, audio clips, documents, videos,
-  thought-summary images, and media nested in function and MCP server tool results.
+  thought-summary images, and media in function and MCP server tool results. In those results,
+  only media objects at `result`, `result[]`, or `result.items[]` with nonblank `data` or `uri`
+  get markers. Routing does not search `result.content` for media.
   The gateway's HTTP routes key chat, Messages and Decisions requests on it. The Interactions
   routing text is a contract for future cache-aware routing; no live Interactions route keys on it.
 - `into_chat_tools` and the by-value `From<CustomTool> for Tool` and `From<InputSchema> for Value`:

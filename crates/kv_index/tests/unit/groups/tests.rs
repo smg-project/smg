@@ -1,6 +1,8 @@
 use super::*;
 use crate::reference::request_prefix_hashes;
 
+mod reset;
+
 fn contents(blocks: usize) -> Vec<ContentHash> {
     (0..blocks as u64).map(|at| ContentHash(100 + at)).collect()
 }

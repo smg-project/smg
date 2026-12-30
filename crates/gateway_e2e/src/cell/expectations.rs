@@ -176,6 +176,8 @@ pub struct Answers {
     pub code: Option<String>,
     #[serde(default, deserialize_with = "non_null_param")]
     pub param: Option<String>,
+    #[serde(default, deserialize_with = "non_null_message")]
+    pub message: Option<String>,
     #[serde(default, deserialize_with = "header_rules")]
     pub headers: BTreeMap<String, HeaderRule>,
     #[serde(default)]
@@ -197,14 +199,27 @@ pub struct Answers {
     pub still_open: Written<u64>,
 }
 
-fn non_null_param<'de, D: Deserializer<'de>>(from: D) -> Result<Option<String>, D::Error> {
+fn non_null_str<'de, D: Deserializer<'de>>(
+    from: D,
+    msg: &'static str,
+) -> Result<Option<String>, D::Error> {
     Option::<String>::deserialize(from)?
-        .ok_or_else(|| {
-            serde::de::Error::custom(
-                "`answers.param` is null: name a parameter, or leave the key out",
-            )
-        })
+        .ok_or_else(|| serde::de::Error::custom(msg))
         .map(Some)
+}
+
+fn non_null_param<'de, D: Deserializer<'de>>(from: D) -> Result<Option<String>, D::Error> {
+    non_null_str(
+        from,
+        "`answers.param` is null: name a parameter, or leave the key out",
+    )
+}
+
+fn non_null_message<'de, D: Deserializer<'de>>(from: D) -> Result<Option<String>, D::Error> {
+    non_null_str(
+        from,
+        "`answers.message` is null: write a message, or leave the key out",
+    )
 }
 
 fn header_rules<'de, D: Deserializer<'de>>(

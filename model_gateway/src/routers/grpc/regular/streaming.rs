@@ -35,11 +35,13 @@ use super::{
     symphony::{engine_finish, finished, reasoning_text_tokens, telemetry::Who, Delta, Reader},
 };
 use crate::{
-    observability::metrics::{metrics_labels, LocalStopAbort, Metrics, StreamingMetricsParams},
-    policies::selection_tag::PickClass,
+    observability::{
+        metrics::{metrics_labels, LocalStopAbort, Metrics, StreamingMetricsParams},
+        selection_tag::PickClass,
+    },
     rate_limit::SharedReservationHandle,
     routers::{
-        common::{prefill_admission::PrefillLoadGuard, sse::SseSender, sse_rechunk},
+        common::{prefill_load::PrefillLoadGuard, sse::SseSender, sse_rechunk},
         grpc::{
             common::{
                 response_collection::{drain_prefill, StreamedAnswer},

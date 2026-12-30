@@ -191,7 +191,8 @@ pub enum PolicySettings {
         /// The temperature of the pick. Zero takes the best candidate.
         selection_temperature: f32,
         cache_index: IndexKind,
-        cache_ttl_secs: u64,
+        /// `None` takes the index kind's default.
+        cache_ttl_secs: Option<u64>,
         cache_boundaries: Vec<usize>,
         selection_policy: Option<String>,
         /// The milliseconds an optimistic booking lives. Zero books none.
@@ -287,7 +288,7 @@ impl PolicySettings {
                 overlap_decay: 0.0,
                 selection_temperature: 0.0,
                 cache_index: IndexKind::Tree,
-                cache_ttl_secs: 180,
+                cache_ttl_secs: None,
                 cache_boundaries: Vec::new(),
                 selection_policy: None,
                 selection_accounting_ttl_ms: 0,
@@ -626,6 +627,7 @@ impl RoutingSettings {
         said.generation = given.generation;
         said.match_saved_ring_defaults(&given);
         said.match_overload_defaults(&given);
+        said.match_index_ttl_defaults(&given);
         if said == given {
             return Ok(given);
         }

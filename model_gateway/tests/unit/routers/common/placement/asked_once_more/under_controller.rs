@@ -9,9 +9,9 @@ use smg_worker::test_support::RefusedAddress;
 use super::*;
 use crate::{
     app_context::worker_follower_tests::{until, Apart},
-    routers::common::prefill_admission::{
-        acquire_prefill, hold_unbounded, PrefillAcquireError, PrefillAdmissionRejection,
-        PrefillAhead,
+    routers::common::{
+        prefill_admission::{acquire_prefill, PrefillAcquireError, PrefillAdmissionRejection},
+        prefill_load::{hold_unbounded, PrefillAhead},
     },
 };
 
