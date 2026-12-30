@@ -54,7 +54,7 @@ use smg_worker::{
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 use tower::{Layer, Service};
-use tracing::{error, warn};
+use tracing::{debug, error, warn};
 
 use crate::{
     app_context::AppContext,
@@ -73,7 +73,7 @@ use crate::{
         metrics::{bool_to_static_str, error_reason_from_status, metrics_labels, Metrics},
         otel_trace::{inject_trace_context_http, with_trace_context_http},
     },
-    policies::{CacheNamespace, PolicyRegistry},
+    policies::PolicyRegistry,
     rate_limit::RateLimitManager,
     routers::{
         common::{
@@ -87,6 +87,7 @@ use crate::{
                 REASON_CONTENT_ENCODING, REASON_MODEL_AMBIGUOUS, REASON_MODEL_SELECTION,
                 REASON_NO_AVAILABLE_WORKER, REASON_POLICY_NEEDS_TEXT, REASON_WORKER_MUTATES_BODY,
             },
+            cache_namespace::CacheNamespace,
             decisions::{SglangDecisionAdapter, UPSTREAM_ROUTE},
             header_utils,
             kv_transfer::DATA_PARALLEL_RANK_HEADER,
@@ -121,6 +122,7 @@ use crate::{
             wire::Wire,
         },
         http::{
+            answer_times::{states_failure, AnswerTimes},
             request_body::{
                 ask_usage_frame, serialize_request_body, serialize_request_body_preserving_fields,
                 RequestBodyError,
@@ -128,7 +130,8 @@ use crate::{
             request_stream::{CappedBodyStream, StreamProgress},
             stream_failure::{cause, head_success_recorded, RelaySource},
             stream_relay::{relay_streaming_body, ChunkMode, Relay},
-            tenant_rate_limit::{self, TenantCharge, TenantEstimate, TenantReservation},
+            tenant_rate_limit::{self, TenantEstimate, TenantReservation},
+            token_estimate::TenantCharge,
             usage::{self, InterruptedUsage, StreamUsageObserver, TenantUsageTarget},
             ResolvedModel,
         },
@@ -160,6 +163,7 @@ struct StreamRelayMode {
     /// Whether the route asked the stream's worker for its usage frame: the relay then keeps that
     /// frame from the client, which did not ask for it.
     keeps_frame: bool,
+    hides_first_token: bool,
 }
 
 struct TypedAttempt<'a, T> {
@@ -901,6 +905,7 @@ impl Router {
         let named_by;
         let mut carried_placed = None;
         let mut reselect = false;
+        let mut paid_admission = None;
         if own.0.is_some() {
             if route_id == UNKNOWN_MODEL_ID {
                 named_by = self.worker_of_the_served_model();
@@ -911,24 +916,32 @@ impl Router {
                 Some(Carried::Answer(answer)) => return answer,
                 Some(Carried::Placed(placed)) => carried_placed = Some(placed),
                 Some(Carried::Reselect) => reselect = true,
+                Some(Carried::Paid(paid)) => paid_admission = Some(paid),
                 None => {}
             }
         }
+        let reask = if reselect {
+            Reask::Reselect
+        } else if let Some(paid) = paid_admission.as_ref() {
+            Reask::Paid(paid)
+        } else {
+            Reask::Fresh
+        };
         let selected = if let Some(placed) = carried_placed {
             Ok(placed)
         } else if own.0.is_none() {
-            self.select_worker_for_attempt(attempt, own, served, None, false)
+            self.select_worker_for_attempt(attempt, own, served, None, Reask::Fresh)
         } else {
             let decider = own.decider(&self.policy_registry);
             let mut hold = placement::RequestHold::default();
             loop {
                 let selected = match &decider {
                     placement::Decider::Here(own) => {
-                        self.select_worker_for_attempt(attempt, *own, served, Some(&hold), reselect)
+                        self.select_worker_for_attempt(attempt, *own, served, Some(&hold), reask)
                     }
                     placement::Decider::Controller(asking) => {
                         let asked =
-                            self.ask_worker_for_attempt(attempt, asking, served, &hold, reselect);
+                            self.ask_worker_for_attempt(attempt, asking, served, &hold, reask);
                         asked.await
                     }
                 };
@@ -991,9 +1004,9 @@ impl Router {
         own: placement::OwnPlacer,
         asked_under: &str,
         hold: Option<&placement::RequestHold>,
-        asked_again: bool,
+        reask: Reask<'_>,
     ) -> Result<placement::Placed, placement::SingleMiss> {
-        Self::with_attempt_inputs(attempt, asked_again, |inputs, request| {
+        Self::with_attempt_inputs(attempt, reask, |inputs, request| {
             let policies = &self.policy_registry;
             let stated = move || attempt.stated_of(policies.callers(), request);
             let inputs = PlacementInputs { hold, ..inputs };
@@ -1009,16 +1022,16 @@ impl Router {
         asking: &placement::Asking,
         model_id: &str,
         hold: &placement::RequestHold,
-        asked_again: bool,
+        reask: Reask<'_>,
     ) -> Result<placement::Placed, placement::SingleMiss> {
         let hold = Some(hold);
-        let ask = Self::with_attempt_inputs(attempt, asked_again, |inputs, request| {
+        let ask = Self::with_attempt_inputs(attempt, reask, |inputs, request| {
             let stated = attempt.stated_of(self.policy_registry.callers(), request);
             let inputs = PlacementInputs { hold, ..inputs };
             self.ask_worker(asking, model_id, &inputs, attempt.scope, stated)
         });
         let asked = ask.await;
-        Self::with_attempt_inputs(attempt, asked_again, |inputs, request| {
+        Self::with_attempt_inputs(attempt, reask, |inputs, request| {
             let policies = &self.policy_registry;
             let stated = move || attempt.stated_of(policies.callers(), request);
             let inputs = PlacementInputs { hold, ..inputs };
@@ -1075,8 +1088,10 @@ impl Router {
 
     fn carried_handback<T>(&self, attempt: &TypedAttempt<'_, T>, served: &str) -> Option<Carried> {
         let carried = attempt.caller?.extension::<HandedBack>()?;
-        let (outcome, preemptible) = carried.take_all();
-        let outcome = outcome?;
+        let (outcome, preemptible, paid) = carried.take_all();
+        let Some(outcome) = outcome else {
+            return paid.map(Carried::Paid);
+        };
         let mut answer = if carried.model.as_ref() == served {
             match outcome {
                 HandedBackOutcome::Placed(placed) => {
@@ -1113,11 +1128,15 @@ impl Router {
                     drop(preemptible);
                     self.selection_answer(STREAMED_SITE, served, refusal)
                 }
+                HandedBackOutcome::Paid => {
+                    drop(preemptible);
+                    return paid.map(Carried::Paid);
+                }
             }
         } else {
             drop((outcome, preemptible));
             if self.has_selection_candidates(served, attempt.scope) {
-                return None;
+                return paid.map(Carried::Paid);
             }
             let model = attempt.model_id;
             let response = placement_response(model, attempt.scope, PlacementFailure::NoCandidates);
@@ -1208,9 +1227,14 @@ impl Router {
 
     fn with_attempt_inputs<T: GenerationRequest, R>(
         attempt: &TypedAttempt<'_, T>,
-        asked_again: bool,
+        reask: Reask<'_>,
         place: impl FnOnce(PlacementInputs<'_>, &T) -> R,
     ) -> R {
+        let (asked_again, paid_admission) = match reask {
+            Reask::Fresh => (false, None),
+            Reask::Reselect => (true, None),
+            Reask::Paid(paid) => (false, Some(paid)),
+        };
         attempt.lease.with_view(|view| {
             let tried = attempt.tried.lock();
             attempt.ledger.with_candidate_filter(|candidate_filter| {
@@ -1227,6 +1251,9 @@ impl Router {
                     hold: None,
                     asked_again,
                     missed: None,
+                    paid_admission,
+                    paid_admission_kept: None,
+                    one_decode_room: Default::default(),
                 };
                 place(inputs, view.request)
             })
@@ -1333,6 +1360,9 @@ impl Router {
             usage: attempt.usage_target.cloned(),
             samples: Some(attempt.samples),
             keeps_frame: false,
+            hides_first_token: attempt
+                .lease
+                .with_view(|view| view.request.hides_first_token()),
         }
     }
 
@@ -1910,6 +1940,9 @@ impl Router {
                 hold: None,
                 asked_again: false,
                 missed: None,
+                paid_admission: None,
+                paid_admission_kept: None,
+                one_decode_room: Default::default(),
             })
         })
     }
@@ -2113,7 +2146,7 @@ impl Router {
         body: Bytes,
         route: &'static str,
         mode: StreamRelayMode,
-        source: RelaySource,
+        mut source: RelaySource,
         (load_guard, count): (WorkerLoadGuard, CountAtSend),
         scope: Option<&InferencePoolScope>,
     ) -> Response {
@@ -2152,6 +2185,7 @@ impl Router {
 
         WorkerMetrics::record_worker_request(worker);
         count.count();
+        let times = AnswerTimes::sent_now(source.route(), mode.hides_first_token);
         let res = match send_with_stale_conn_retry(request_builder).await {
             Ok(res) => res,
             Err(e) => {
@@ -2166,6 +2200,7 @@ impl Router {
             }
         };
 
+        source.times = times;
         self.forward_worker_response(res, mode, source, load_guard)
             .await
     }
@@ -2177,7 +2212,7 @@ impl Router {
         &self,
         res: reqwest::Response,
         mode: StreamRelayMode,
-        source: RelaySource,
+        mut source: RelaySource,
         load_guard: WorkerLoadGuard,
     ) -> Response {
         let StreamRelayMode {
@@ -2186,6 +2221,7 @@ impl Router {
             usage,
             samples,
             keeps_frame,
+            ..
         } = mode;
         let status = res.status();
 
@@ -2256,6 +2292,8 @@ impl Router {
             {
                 Ok(body) => {
                     if status.is_success() {
+                        source.times.take_if(|_| states_failure(&body));
+                        source.record_times(None);
                         // One reading for the tenant's metrics and for the
                         // request's end. Under a spec that limits tokens
                         // the end takes the answer's tokens, ahead of the
@@ -2396,6 +2434,7 @@ impl Router {
                 usage,
                 samples: None,
                 keeps_frame: false,
+                hides_first_token: false,
             },
             source,
             load_guard,
@@ -2451,7 +2490,13 @@ impl Router {
                     .get(CONTENT_TYPE)
                     .and_then(|value| value.to_str().ok())
                     .unwrap_or("no content type");
-                warn!(%status, content_type, "Rerank worker response is in no rerank shape: {e}");
+                warn!(
+                    %status,
+                    content_type,
+                    body_bytes = body_bytes.len(),
+                    "Rerank worker response is in no rerank shape"
+                );
+                debug!(error = %e, "Rerank worker response error text");
                 return keep_worker(error::bad_gateway(
                     "call_upstream_decode_error",
                     format!(
@@ -2711,17 +2756,27 @@ enum HandedBackOutcome {
     Placed(placement::Placed),
     PutOut(Response),
     Refusal(SelectionRefusal),
+    Paid,
 }
 
 enum Carried {
     Placed(placement::Placed),
     Answer(Response),
     Reselect,
+    Paid(Arc<str>),
+}
+
+#[derive(Clone, Copy)]
+enum Reask<'a> {
+    Fresh,
+    Reselect,
+    Paid(&'a Arc<str>),
 }
 
 struct HandedBackState {
     outcome: Option<HandedBackOutcome>,
     preemptible: Option<placement::Preemptible>,
+    paid_admission: Option<Arc<str>>,
 }
 
 #[derive(Clone)]
@@ -2731,7 +2786,12 @@ struct HandedBack {
 }
 
 impl HandedBack {
-    fn carry(req: &mut Request<Body>, model: &str, outcome: HandedBackOutcome) {
+    fn carry(
+        req: &mut Request<Body>,
+        model: &str,
+        outcome: HandedBackOutcome,
+        paid_admission: Option<Arc<str>>,
+    ) {
         let wait = matches!(outcome, HandedBackOutcome::Placed(_))
             .then(placement::take_preemptible)
             .flatten();
@@ -2739,6 +2799,7 @@ impl HandedBack {
             let state = HandedBackState {
                 outcome: Some(outcome),
                 preemptible: wait,
+                paid_admission,
             };
             caller.insert_extension(Self {
                 model: model.into(),
@@ -2747,12 +2808,20 @@ impl HandedBack {
         }
     }
 
-    fn carry_placed(req: &mut Request<Body>, model: &str, placed: placement::Placed) {
-        Self::carry(req, model, HandedBackOutcome::Placed(placed));
+    fn carry_paid(req: &mut Request<Body>, model: &str, paid: Option<Arc<str>>) {
+        if let Some(paid) = paid {
+            Self::carry(req, model, HandedBackOutcome::Paid, Some(paid));
+        }
     }
 
+    #[cfg(all(test, feature = "gateway-api"))]
+    fn carry_placed(req: &mut Request<Body>, model: &str, placed: placement::Placed) {
+        Self::carry(req, model, HandedBackOutcome::Placed(placed), None);
+    }
+
+    #[cfg(test)]
     fn carry_refusal(req: &mut Request<Body>, model: &str, refusal: SelectionRefusal) {
-        Self::carry(req, model, HandedBackOutcome::Refusal(refusal));
+        Self::carry(req, model, HandedBackOutcome::Refusal(refusal), None);
     }
 
     fn state_of(req: &Request<Body>) -> Option<Arc<parking_lot::Mutex<HandedBackState>>> {
@@ -2760,9 +2829,28 @@ impl HandedBack {
         Some(Arc::clone(&caller.extension::<Self>()?.state))
     }
 
-    fn take_all(&self) -> (Option<HandedBackOutcome>, Option<placement::Preemptible>) {
+    fn take_all(
+        &self,
+    ) -> (
+        Option<HandedBackOutcome>,
+        Option<placement::Preemptible>,
+        Option<Arc<str>>,
+    ) {
+        let mut state = self.state.lock();
+        (
+            state.outcome.take(),
+            state.preemptible.take(),
+            state.paid_admission.take(),
+        )
+    }
+
+    fn take_outcome(&self) -> (Option<HandedBackOutcome>, Option<placement::Preemptible>) {
         let mut state = self.state.lock();
         (state.outcome.take(), state.preemptible.take())
+    }
+
+    fn take_paid(&self) -> Option<Arc<str>> {
+        self.state.lock().paid_admission.take()
     }
 }
 
@@ -2773,6 +2861,10 @@ fn is_terminal_policy_refusal(answer: &Response) -> bool {
             | placement::PREEMPTED_CODE
             | placement::UNKNOWN_PROFILE_CODE
     )
+}
+
+pub(crate) fn take_paid_admission(caller: &TenantRequestMeta) -> Option<Arc<str>> {
+    caller.extension::<HandedBack>()?.take_paid()
 }
 
 pub(crate) fn take_handback(
@@ -2787,7 +2879,7 @@ pub(crate) fn take_handback(
         return None;
     }
     let carried = caller.extension::<HandedBack>()?;
-    let (outcome, wait) = carried.take_all();
+    let (outcome, wait) = carried.take_outcome();
     let canonical = registry.resolve_model_alias(model_id);
     let canonical = canonical.as_deref().unwrap_or(model_id);
     let same_model = carried.model.as_ref() == canonical;
@@ -2809,6 +2901,7 @@ pub(crate) fn take_handback(
     };
     drop(wait);
     let mut answer = answer?;
+    let _ = carried.take_paid();
     mark_non_retryable(&mut answer);
     let outcome = Router::begin_route_for(registry, route, canonical, is_stream);
     outcome.answered_typed(&answer, Instant::now());
@@ -3268,6 +3361,7 @@ impl Router {
         let mut served = model_id;
         let mut waited = false;
         let named_by;
+        let paid_admission = OnceLock::new();
         let selected = if own.0.is_none() {
             let selected = self.select_worker_for_model(own, model_id, inputs, scope, stated);
             selected.map_err(|_| None)
@@ -3291,6 +3385,7 @@ impl Router {
             loop {
                 let inputs = PlacementInputs {
                     hold: Some(&hold),
+                    paid_admission_kept: Some(&paid_admission),
                     ..inputs
                 };
                 let selected = match &decider {
@@ -3322,6 +3417,7 @@ impl Router {
                 stated = self.streamed_caller(&req).unwrap_or(stated);
             }
         };
+        let paid = paid_admission.into_inner();
         let of_model = !waited && matches!(selected, Err(Some(SelectionRefusal::OfModel(_))));
         if of_model || self.worker_registry.model_count() > 1 {
             let reason = if of_model {
@@ -3332,12 +3428,12 @@ impl Router {
             Metrics::record_request_body_path(BODY_PATH_BUFFERED, reason);
             match selected {
                 Ok(placed) if self.can_carry_placement(own, &placed) => {
-                    HandedBack::carry_placed(&mut req, served, placed);
+                    HandedBack::carry(&mut req, served, HandedBackOutcome::Placed(placed), paid);
                 }
                 Err(Some(refusal)) => {
-                    HandedBack::carry_refusal(&mut req, served, refusal);
+                    HandedBack::carry(&mut req, served, HandedBackOutcome::Refusal(refusal), paid);
                 }
-                Ok(_) | Err(None) => {}
+                Ok(_) | Err(None) => HandedBack::carry_paid(&mut req, served, paid),
             }
             return Err(req);
         }
@@ -3349,18 +3445,23 @@ impl Router {
             }
             Err(None) => {
                 Metrics::record_request_body_path(BODY_PATH_BUFFERED, REASON_NO_AVAILABLE_WORKER);
+                HandedBack::carry_paid(&mut req, served, paid);
                 return Err(req);
             }
         };
-        let worker = placed.worker();
-        if self.igw_external(worker.as_ref()) {
+        if self.igw_external(placed.worker().as_ref()) {
             Metrics::record_request_body_path(BODY_PATH_BUFFERED, REASON_MODEL_SELECTION);
+            drop(placed);
+            HandedBack::carry_paid(&mut req, served, paid);
             return Err(req);
         }
+        let worker = placed.worker();
         if worker.mutates_request() {
             Metrics::record_request_body_path(BODY_PATH_BUFFERED, REASON_WORKER_MUTATES_BODY);
             if self.can_carry_placement(own, &placed) {
-                HandedBack::carry_placed(&mut req, served, placed);
+                HandedBack::carry(&mut req, served, HandedBackOutcome::Placed(placed), paid);
+            } else {
+                HandedBack::carry_paid(&mut req, served, paid);
             }
             return Err(req);
         }
@@ -4108,6 +4209,10 @@ mod realtime_sessions;
 #[cfg(test)]
 #[path = "../../../tests/unit/routers/http/router/realtime_under_controller.rs"]
 mod realtime_under_controller;
+
+#[cfg(test)]
+#[path = "../../../tests/unit/routers/http/router/answer_times.rs"]
+mod answer_times;
 
 #[cfg(test)]
 #[path = "../../../tests/unit/routers/http/router/usage_frame.rs"]
@@ -5453,8 +5558,13 @@ mod tests {
         let site = "Router::route_typed_request";
         let select = || {
             let own = own_placer(&router);
-            let selected =
-                router.select_worker_for_attempt(&attempt, own, UNKNOWN_MODEL_ID, None, false);
+            let selected = router.select_worker_for_attempt(
+                &attempt,
+                own,
+                UNKNOWN_MODEL_ID,
+                None,
+                Reask::Fresh,
+            );
             let worker = router
                 .selected_or_refusal(site, UNKNOWN_MODEL_ID, UNKNOWN_MODEL_ID, None, selected)
                 .expect("the pool has a worker to give");
@@ -6122,7 +6232,7 @@ mod tests {
         )
     }
 
-    fn streaming_router_with_registry(
+    pub(super) fn streaming_router_with_registry(
         policy_registry: Arc<PolicyRegistry>,
         max_payload_size: usize,
         workers: Vec<BasicWorker>,
@@ -8195,6 +8305,7 @@ mod tests {
                     usage: None,
                     samples: None,
                     keeps_frame: false,
+                    hides_first_token: false,
                 },
                 RelaySource::new("m", "/v1/chat/completions", Arc::clone(&worker)),
                 WorkerLoadGuard::with_key(Arc::clone(&worker), None),
@@ -9436,6 +9547,56 @@ mod tests {
         let _heard = hearing_engine_on(&router.policy_registry);
         assert!(router.routing_derivatives(None, &request).text.is_none());
         assert!(router.routing_derivatives(None, &salted).text.is_some());
+    }
+
+    #[tokio::test]
+    async fn a_decisions_request_routes_on_a_marker_at_the_place_of_each_image() {
+        let make = |parts: Value| -> DecisionsRequest {
+            serde_json::from_value(json!({
+                "model": "m",
+                "input": [{"role": "user", "content": parts}],
+                "questions": [{"type": "predicate", "instructions": "Is this positive?"}],
+            }))
+            .unwrap()
+        };
+        let round_robin = streaming_router(PolicyConfig::RoundRobin, 1024 * 1024, vec![]);
+        let cache_aware = streaming_router(cache_aware_policy(), 1024 * 1024, vec![]);
+        let text = json!({"type": "input_text", "text": "what does it show"});
+        let image = |data: &str| {
+            json!({
+                "type": "input_image",
+                "image_url": format!("data:image/png;base64,{data}"),
+            })
+        };
+        let around = |part: Value| json!([text, part, text]);
+
+        let plain = make(json!([text, text]));
+        assert!(round_robin.routing_derivatives(None, &plain).text.is_none());
+        assert_eq!(
+            cache_aware
+                .routing_derivatives(None, &plain)
+                .text
+                .as_deref(),
+            Some("what does it show what does it show")
+        );
+
+        let with_a = make(around(image("AAAA")));
+        let with_b = make(around(image("BBBB")));
+        let first = cache_aware.routing_derivatives(None, &with_a).text.unwrap();
+        let other = cache_aware.routing_derivatives(None, &with_b).text.unwrap();
+        assert_eq!(
+            first,
+            cache_aware.routing_derivatives(None, &with_a).text.unwrap()
+        );
+        assert_eq!(first[..18], other[..18]);
+        assert_ne!(first[18..34], other[18..34]);
+        assert!(first.starts_with("what does it show ") && first.ends_with(" what does it show"));
+        assert_eq!(first.len(), 18 + 256 + 18);
+        assert_eq!(first[18..274], first[18..34].repeat(16));
+
+        let plain_words = plain.estimated_input_tokens(None);
+        assert_eq!(with_a.estimated_input_tokens(Some(&first)), plain_words);
+        assert_eq!(with_a.estimated_input_tokens(None), plain_words);
     }
 
     /// A typed request Grand Central placed reaches the engine by its

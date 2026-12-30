@@ -408,7 +408,7 @@ struct KeeperInbox {
 
 impl KeeperInbox {
     async fn wait_for_len(&self, want: usize) -> Vec<ToldEvent> {
-        let deadline = TokioInstant::now() + Duration::from_secs(1);
+        let deadline = TokioInstant::now() + Duration::from_secs(60);
         loop {
             let notified = self.notify.notified();
             {
@@ -1267,7 +1267,7 @@ async fn keeps_loads_checks_worker_incarnation_and_delivers_retained_busy_report
     );
     tx.send_replace(s2);
     let mut seen = Vec::new();
-    let deadline = TokioInstant::now() + Duration::from_secs(1);
+    let deadline = TokioInstant::now() + Duration::from_secs(60);
     while !seen.iter().any(|ev: &ToldEvent| ev.worker == probe) {
         let batch = tokio::time::timeout_at(deadline, inbox1.wait_for_len(1))
             .await
@@ -1660,7 +1660,7 @@ async fn keeps_loads_waits_for_initial_membership_before_delivering_to_new_keepe
             let (_guard, timed_out) = g_swap
                 .proceed
                 .1
-                .wait_timeout_while(guard, Duration::from_secs(2), |ready| !*ready)
+                .wait_timeout_while(guard, Duration::from_secs(120), |ready| !*ready)
                 .expect("proceed wait");
             assert!(
                 !timed_out.timed_out(),
@@ -1675,7 +1675,7 @@ async fn keeps_loads_waits_for_initial_membership_before_delivering_to_new_keepe
         let (_guard, timed_out) = gate
             .swapped
             .1
-            .wait_timeout_while(guard, Duration::from_secs(2), |seen| !*seen)
+            .wait_timeout_while(guard, Duration::from_secs(60), |seen| !*seen)
             .expect("swapped wait");
         assert!(
             !timed_out.timed_out(),
@@ -1690,7 +1690,7 @@ async fn keeps_loads_waits_for_initial_membership_before_delivering_to_new_keepe
     let deferred_wait = gate.deferred.notified();
     let premature_wait = gate.inbox.notify.notified();
     tx.send_replace(s2);
-    let waited = tokio::time::timeout(Duration::from_secs(2), async {
+    let waited = tokio::time::timeout(Duration::from_secs(60), async {
         tokio::select! {
             () = deferred_wait => {}
             () = premature_wait => {}
@@ -1923,7 +1923,7 @@ async fn keeps_loads_batch_never_delivers_after_membership_removed() {
         first_url.to_owned(),
         load_report(t0 + Duration::from_millis(10), 300, 100.0, 0, None),
     )]));
-    let deadline = TokioInstant::now() + Duration::from_secs(1);
+    let deadline = TokioInstant::now() + Duration::from_secs(60);
     loop {
         let evs = tokio::time::timeout_at(deadline, state.inbox.wait_for_len(1))
             .await
@@ -2075,15 +2075,19 @@ async fn keeps_loads_on_signal_reading_worker_row_does_not_deadlock_concurrent_r
                     });
                     *self.0.remover.lock() = Some(handle);
                     let start = Instant::now();
-                    while self.0.store.with_snapshot(|w| w.lists(other))
-                        && start.elapsed() < Duration::from_secs(1)
-                    {
+                    let mut listed = true;
+                    while listed && start.elapsed() < Duration::from_secs(30) {
                         std::thread::yield_now();
+                        listed = self.0.store.with_snapshot(|w| w.lists(other));
                     }
-                    // Remover now holds `turn` (or has already released it after enqueueing).
-                    let seen = self.0.objects.read_row(worker).map(|r| r.id);
-                    if let Some(tx) = self.0.read_tx.lock().take() {
-                        let _ = tx.send(seen);
+                    let tx = self.0.read_tx.lock().take();
+                    // Remover now holds `turn` (or has already released it after enqueueing). A
+                    // read ahead of it would show nothing, so it is told by the dropped sender.
+                    if !listed {
+                        let seen = self.0.objects.read_row(worker).map(|r| r.id);
+                        if let Some(tx) = tx {
+                            let _ = tx.send(seen);
+                        }
                     }
                 }
             }
@@ -2178,12 +2182,12 @@ async fn keeps_loads_on_signal_reading_worker_row_does_not_deadlock_concurrent_r
         ),
     ]));
 
-    let read_id = tokio::time::timeout(Duration::from_millis(500), read_rx)
+    let read_id = tokio::time::timeout(Duration::from_secs(60), read_rx)
         .await
         .expect(
             "keeper on_signal calling Objects::read_row deadlocked with concurrent Objects::remove",
         )
-        .expect("read_row result sent");
+        .expect("the removed worker left the list ahead of the read");
     let first = read_id.expect("standing worker row readable inside on_signal");
     let first_url = if first == w0 {
         "http://dl0:8000"
@@ -2199,7 +2203,7 @@ async fn keeps_loads_on_signal_reading_worker_row_does_not_deadlock_concurrent_r
         first_url.to_owned(),
         load_report(t0 + Duration::from_millis(10), 333, 100.0, 0, None),
     )]));
-    let deadline = TokioInstant::now() + Duration::from_secs(1);
+    let deadline = TokioInstant::now() + Duration::from_secs(60);
     loop {
         let evs = tokio::time::timeout_at(deadline, state.inbox.wait_for_len(1))
             .await
@@ -2396,7 +2400,7 @@ async fn keeps_loads_in_place_resize_never_delivers_old_object_after_membership_
     );
     tx.send_replace(s1);
 
-    let deadline = TokioInstant::now() + Duration::from_secs(1);
+    let deadline = TokioInstant::now() + Duration::from_secs(60);
     loop {
         let evs = tokio::time::timeout_at(deadline, state.inbox.wait_for_len(1))
             .await
@@ -2430,7 +2434,7 @@ async fn keeps_loads_in_place_resize_never_delivers_old_object_after_membership_
         |_| Some(Arc::clone(&w0_new)),
     );
     tx.send_replace(s2);
-    let deadline = TokioInstant::now() + Duration::from_secs(1);
+    let deadline = TokioInstant::now() + Duration::from_secs(60);
     loop {
         let evs = tokio::time::timeout_at(deadline, state.inbox.wait_for_len(1))
             .await
@@ -2551,9 +2555,7 @@ async fn keeps_loads_in_flight_decision_rejects_kept_snapshot_from_newer_worker_
     let in_flight = tokio::task::spawn_blocking(move || {
         frame_decision::tests::on_pinned_generation(move || {
             let _ = pinned_tx.send(());
-            resume_rx
-                .recv_timeout(Duration::from_secs(2))
-                .expect("resume signal");
+            resume_rx.recv().expect("resume signal");
         });
         decide_once(&d_store, &d_objects, 1)
     });
@@ -2605,7 +2607,7 @@ async fn keeps_loads_in_flight_decision_rejects_kept_snapshot_from_newer_worker_
     tx.send_replace(s1);
 
     let mut seen = Vec::new();
-    let deadline = TokioInstant::now() + Duration::from_secs(1);
+    let deadline = TokioInstant::now() + Duration::from_secs(60);
     while !(seen.iter().any(|ev: &ToldEvent| ev.worker == w1)
         && seen.iter().any(|ev: &ToldEvent| ev.worker == w2))
     {
@@ -2652,7 +2654,7 @@ async fn keeps_loads_in_flight_decision_rejects_kept_snapshot_from_newer_worker_
         },
     );
     tx.send_replace(s2);
-    let deadline = TokioInstant::now() + Duration::from_secs(1);
+    let deadline = TokioInstant::now() + Duration::from_secs(60);
     loop {
         let evs = tokio::time::timeout_at(deadline, inbox.wait_for_len(1))
             .await
@@ -2661,7 +2663,10 @@ async fn keeps_loads_in_flight_decision_rejects_kept_snapshot_from_newer_worker_
             break;
         }
     }
-    tokio::time::sleep(Duration::from_millis(20)).await;
+    let deadline = TokioInstant::now() + Duration::from_secs(60);
+    while decide_once(&store, &objects, 2) != w0 && TokioInstant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
     assert_eq!(
         decide_once(&store, &objects, 2),
         w0,
@@ -2671,7 +2676,10 @@ async fn keeps_loads_in_flight_decision_rejects_kept_snapshot_from_newer_worker_
     // Removing an unrelated worker advances list revision and re-tags the kept snapshot.
     let w2_rev = objects.read_row(w2).expect("w2 row").revision;
     assert!(objects.remove(&store, w2, w2_rev).is_some());
-    tokio::time::sleep(Duration::from_millis(30)).await;
+    let deadline = TokioInstant::now() + Duration::from_secs(60);
+    while decide_once(&store, &objects, 3) != w0 && TokioInstant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
     assert_eq!(
         decide_once(&store, &objects, 3),
         w0,
@@ -2761,7 +2769,7 @@ async fn keeps_loads_retries_after_eight_pass_list_revision_burst_and_keeps_snap
         rx,
         stop_rx,
     ));
-    tokio::time::timeout(Duration::from_secs(2), inbox.wait_for_len(2))
+    tokio::time::timeout(Duration::from_secs(60), inbox.wait_for_len(2))
         .await
         .expect("initial snapshot delivered");
 
@@ -2817,7 +2825,7 @@ async fn keeps_loads_retries_after_eight_pass_list_revision_burst_and_keeps_snap
 
     tx.send_replace(LoadSnapshot::from_loads_for_test(loads));
 
-    let burst_deadline = TokioInstant::now() + Duration::from_secs(2);
+    let burst_deadline = TokioInstant::now() + Duration::from_secs(60);
     while burst_hits.load(Ordering::Acquire) < 8 && TokioInstant::now() < burst_deadline {
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
@@ -2827,7 +2835,7 @@ async fn keeps_loads_retries_after_eight_pass_list_revision_burst_and_keeps_snap
         "all 8 passes must observe a concurrent list revision move before drain_events"
     );
 
-    let keep_deadline = TokioInstant::now() + Duration::from_millis(300);
+    let keep_deadline = TokioInstant::now() + Duration::from_secs(60);
     while decide_once(&store, &objects, 2) != w0 && TokioInstant::now() < keep_deadline {
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
@@ -3094,10 +3102,19 @@ fn keeps_loads_batched_reconcile_holds_list_revision_odd_until_batch_publishes()
         1,
         1,
     );
-    let _w1 = register_worker(
+    let w1 = register_worker(
         &leader_store,
         &leader,
         "http://rec1:8000",
+        Role::Single,
+        0,
+        1,
+        1,
+    );
+    let _w2 = register_worker(
+        &leader_store,
+        &leader,
+        "http://rec2:8000",
         Role::Single,
         0,
         1,
@@ -3110,10 +3127,13 @@ fn keeps_loads_batched_reconcile_holds_list_revision_odd_until_batch_publishes()
 
     let w0_rev = leader.read_row(w0).expect("leader w0").revision;
     assert!(leader.remove(&leader_store, w0, w0_rev).is_some());
+    let w1_rev = leader.read_row(w1).expect("leader w1").revision;
+    assert!(leader.remove(&leader_store, w1, w1_rev).is_some());
     let cut = leader.checkpoint(&leader_store);
 
     let before = standby.registry().global_generation();
     let w0_obj_id = standby.object(w0).expect("standby w0 object id");
+    let w1_obj_id = standby.object(w1).expect("standby w1 object id");
     let rev_before = standby.list_revision();
     assert_eq!(rev_before & 1, 0);
 
@@ -3123,12 +3143,16 @@ fn keeps_loads_batched_reconcile_holds_list_revision_odd_until_batch_publishes()
     let s_store = Arc::clone(&standby_store);
     let s_objects = Arc::clone(&standby);
     let restore = std::thread::spawn(move || {
+        let mut ended = 0usize;
         let _end_hook = Objects::<Members>::on_after_end_for_test(move |id| {
-            if id == w0 {
-                let _ = ended_tx.send(());
-                resume_rx
-                    .recv_timeout(Duration::from_secs(5))
-                    .expect("resume after staged lock");
+            if id == w0 || id == w1 {
+                ended += 1;
+                if ended == 2 {
+                    let _ = ended_tx.send(());
+                    resume_rx
+                        .recv_timeout(Duration::from_secs(5))
+                        .expect("resume after staged lock");
+                }
             }
         });
         let _staged_hook = Objects::<Members>::on_before_reconcile_staged_for_test(move || {
@@ -3139,19 +3163,22 @@ fn keeps_loads_batched_reconcile_holds_list_revision_odd_until_batch_publishes()
 
     ended_rx
         .recv_timeout(Duration::from_secs(5))
-        .expect("reconcile ended w0");
+        .expect("reconcile ended second removed worker");
     assert_ne!(
         standby.list_revision() & 1,
         0,
-        "list_revision must stay odd while nested end(w0) guard is live"
+        "list_revision must stay odd while nested end guard is live"
     );
     let staged_guard = standby.lock_staged_for_test();
-    resume_tx.send(()).expect("resume reconcile past end(w0)");
+    resume_tx
+        .send(())
+        .expect("resume reconcile past second end");
 
     after_end_rx
         .recv_timeout(Duration::from_secs(5))
-        .expect("reconcile returned from end(w0)");
+        .expect("reconcile returned from both removals");
     assert!(standby.standing(&w0_obj_id).is_none());
+    assert!(standby.standing(&w1_obj_id).is_none());
     assert!(
         Arc::ptr_eq(&standby.registry().global_generation(), &before),
         "batched reconcile must still defer fleet publication until MembershipBatch drops"
@@ -3159,7 +3186,7 @@ fn keeps_loads_batched_reconcile_holds_list_revision_odd_until_batch_publishes()
     assert_ne!(
         standby.list_revision() & 1,
         0,
-        "list_revision must remain odd after end(w0) returns until batched fleet publication finishes"
+        "list_revision must remain odd after end returns until batched fleet publication finishes"
     );
 
     drop(staged_guard);

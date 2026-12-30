@@ -344,6 +344,10 @@ async def serve_grpc(
         )
         sglang_scheduler_pb2_grpc.add_SglangSchedulerServicer_to_server(servicer, server)
 
+        from smg_grpc_servicer.realtime import register_unsupported_realtime
+
+        register_unsupported_realtime(server, "sglang")
+
         # Enable reflection
         SERVICE_NAMES = (
             sglang_scheduler_pb2.DESCRIPTOR.services_by_name["SglangScheduler"].full_name,
@@ -716,6 +720,9 @@ def _planned_warmup(server_args: ServerArgs, model_info: Any, channel: Any) -> A
         "is_generation": bool(getattr(model_info, "is_generation", True)),
         "max_context_length": getattr(model_info, "max_context_length", 0),
         "vocab_size": getattr(model_info, "vocab_size", 0),
+        "default_sampling_params_json": str(
+            getattr(model_info, "default_sampling_params_json", "") or ""
+        ),
     }
     # This servicer's generate path forwards no rank pin, so the plan is one
     # rank's (the engine's own load balancing places its requests).

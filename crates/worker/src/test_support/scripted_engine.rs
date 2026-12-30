@@ -216,8 +216,17 @@ impl EngineConnection for ScriptedEngine {
     }
 
     async fn subscribe_kv_events(&self, start_seq: u64) -> Result<Streaming<KvEventBatch>, Status> {
+        self.subscribe_kv_events_at(start_seq, 0).await
+    }
+
+    async fn subscribe_kv_events_at(
+        &self,
+        start_seq: u64,
+        publisher_incarnation: u64,
+    ) -> Result<Streaming<KvEventBatch>, Status> {
         self.subscribe(SubscribeKvEventsRequest {
             start_sequence_number: start_seq,
+            publisher_incarnation,
             ..Default::default()
         })
         .await

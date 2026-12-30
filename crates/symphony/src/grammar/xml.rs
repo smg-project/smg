@@ -146,13 +146,7 @@ pub(super) fn calls(
             )
         })
         .collect();
-    // The block holds at least one invoke whether or not the request asks for a call: an empty
-    // block is no answer.
-    let invokes = Count {
-        at_least_one: true,
-        ..count
-    }
-    .separated(invokes);
+    let invokes = count.separated(invokes);
     let block = count.triggered(
         vec![block.open.to_string()],
         vec![Tag::new(

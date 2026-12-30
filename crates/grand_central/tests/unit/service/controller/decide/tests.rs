@@ -297,6 +297,11 @@ impl Bed {
         }
     }
 
+    async fn warm(&self, name: &'static str) {
+        let mut stream = self.opened(name).await;
+        self.decides(&mut stream, 0, 1).await;
+    }
+
     async fn refused(&self, name: &'static str) -> (Code, String) {
         match self.open(name).await {
             Ok(_) => panic!("the stream's open is refused"),
@@ -571,8 +576,10 @@ async fn a_credit_frame_gives_back_a_refill_slice_each_time_that_many_answers_le
 #[tokio::test]
 async fn a_stream_flooded_past_its_credit_is_told_at_once_and_has_its_whole_window_after() {
     let (step, at_read, release) = hold();
-    let bed = bed_with((1, WINDOW as usize), None, [step]).await;
+    let bed = bed_with((1, WINDOW as usize), None, []).await;
     let _seat = bed.welcomed(NAME, 1);
+    bed.warm(NAME).await;
+    bed.script.steps.lock().push_back(step);
     let mut stream = bed.opened(NAME).await;
     for count in 0..2 * WINDOW {
         stream.send(keyed(count, 1)).await;
@@ -1190,8 +1197,10 @@ async fn a_request_id_out_of_its_range_ends_the_stream_and_no_answer_carries_it(
     stream.send(keyless).await;
     assert_eq!(stream.status().await, refused);
     let (step, at_read, release) = hold();
-    let bed = bed_with((1, WINDOW as usize), None, [step]).await;
+    let bed = bed_with((1, WINDOW as usize), None, []).await;
     let _seat = bed.welcomed(NAME, 1);
+    bed.warm(NAME).await;
+    bed.script.steps.lock().push_back(step);
     let mut stream = bed.opened(NAME).await;
     for count in 0..WINDOW {
         stream.send(keyed(count, 1)).await;
@@ -1311,8 +1320,10 @@ async fn rss_with_a_window_of_the_largest_frames_behind_a_held_decider() {
     }
 
     let (step, at_read, release) = hold();
-    let bed = bed_with((1, WINDOW as usize), None, [step]).await;
+    let bed = bed_with((1, WINDOW as usize), None, []).await;
     let _seat = bed.welcomed(NAME, 1);
+    bed.warm(NAME).await;
+    bed.script.steps.lock().push_back(step);
     let mut stream = bed.opened(NAME).await;
     let before = vm_rss_kib();
     for count in 0..WINDOW {

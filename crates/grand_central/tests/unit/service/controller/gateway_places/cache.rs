@@ -1634,7 +1634,7 @@ fn mixed_restore_preserves_outgoing_facts_and_leaves_intermediate_fleet_lazy() {
     patch_label("http://c-http:8000");
     let mixed_cut = leader.checkpoint(&leader_store);
 
-    // 1. Paused mid-restore after A's relabel publishes G1 and B's OldLife::Ends drops B from held.
+    // 1. Paused mid-restore after A's relabel is staged and B's OldLife::Ends drops B from held.
     let before_restore = standby.registry().global_generation();
     assert!(!before_restore.is_cut());
     let expected_total = before_restore.members().len();
@@ -1654,8 +1654,8 @@ fn mixed_restore_preserves_outgoing_facts_and_leaves_intermediate_fleet_lazy() {
         hook_ran_in_hook.store(true, Ordering::SeqCst);
         let mid_fleet = standby_in_hook.registry().global_generation();
         assert!(
-            !Arc::ptr_eq(&mid_fleet, &before_in_hook),
-            "A's relabel must have published an intermediate fleet"
+            Arc::ptr_eq(&mid_fleet, &before_in_hook),
+            "atomic reconciliation keeps the original fleet published until batch flush"
         );
         assert!(
             standby_in_hook.standing(&old_b_obj_id).is_none(),
@@ -1666,7 +1666,7 @@ fn mixed_restore_preserves_outgoing_facts_and_leaves_intermediate_fleet_lazy() {
                 .members()
                 .iter()
                 .any(|w| Arc::ptr_eq(w, &old_b_worker)),
-            "deferred batch publication keeps B's old incarnation in the intermediate fleet"
+            "deferred batch publication keeps B's old incarnation in the original fleet"
         );
         let unstated_before = standby_in_hook.unstated();
         let _ = ListReach::take_wire_index_builds();
@@ -1676,7 +1676,7 @@ fn mixed_restore_preserves_outgoing_facts_and_leaves_intermediate_fleet_lazy() {
             .ready_generation(Arc::clone(&mid_fleet), || {
                 Some(standby_in_hook.registry().global_generation())
             })
-            .expect("intermediate fleet for unfiltered ask");
+            .expect("original fleet for unfiltered ask");
         assert!(Arc::ptr_eq(&first_gen, &mid_fleet));
         let first_lent = standby_in_hook.lent(&first_gen, Role::Single);
         let first_reach = standby_in_hook.reach(&first_gen, Role::Single);
@@ -1690,7 +1690,7 @@ fn mixed_restore_preserves_outgoing_facts_and_leaves_intermediate_fleet_lazy() {
             .ready_generation(Arc::clone(&mid_fleet), || {
                 Some(standby_in_hook.registry().global_generation())
             })
-            .expect("intermediate fleet for HTTP ask");
+            .expect("original fleet for HTTP ask");
         assert!(Arc::ptr_eq(&second_gen, &mid_fleet));
         let second_lent = standby_in_hook.lent(&second_gen, Role::Single);
         let second_reach = standby_in_hook.reach(&second_gen, Role::Single);
@@ -1728,18 +1728,14 @@ fn mixed_restore_preserves_outgoing_facts_and_leaves_intermediate_fleet_lazy() {
     assert!(!final_fleet.is_cut(), "final restored fleet starts uncut");
     let _ = ListReach::take_wire_index_builds();
     let _ = Members::take_staged_reach_misses();
-    let advanced = standby
-        .ready_generation(Arc::clone(&before_restore), || {
+    let final_ready = standby
+        .ready_generation(Arc::clone(&final_fleet), || {
             Some(standby.registry().global_generation())
         })
-        .expect("stale pre-restore fleet advances to final fleet");
-    assert!(
-        Arc::ptr_eq(&advanced, &final_fleet),
-        "outgoing facts must clear after restore so stale uncut fleets advance"
-    );
-    assert!(!before_restore.is_cut());
-    let final_lent = standby.lent(&advanced, Role::Single);
-    let final_reach = standby.reach(&advanced, Role::Single);
+        .expect("final restored fleet");
+    assert!(Arc::ptr_eq(&final_ready, &final_fleet));
+    let final_lent = standby.lent(&final_ready, Role::Single);
+    let final_reach = standby.reach(&final_ready, Role::Single);
     let final_facts = final_lent.facts.expect("final restored facts");
     let mut buffers = GatewayPlaces::default();
     let Taken::Held(http_held) =
@@ -1764,15 +1760,35 @@ fn mixed_restore_preserves_outgoing_facts_and_leaves_intermediate_fleet_lazy() {
         (0, 0, 0)
     );
 
-    // 2. Unpaused mixed restore with a stray worker does not scan initial or intermediate fleets.
-    let lazy_store = MemoryStore::new();
-    let lazy: Objects<Members> = Objects::new(Arc::new(WorkerRegistry::new()));
+    // 2. Unpaused mixed restore clears outgoing facts so a stale uncut pre-restore fleet advances.
+    let stale_store = MemoryStore::new();
+    let stale: Objects<Members> = Objects::new(Arc::new(WorkerRegistry::new()));
     let initial_cut = {
         let s = MemoryStore::new();
         let o: Objects<Members> = Objects::new(Arc::new(WorkerRegistry::new()));
         seed(&s, &o);
         o.checkpoint(&s)
     };
+    assert!(stale.restore_from(&stale_store, initial_cut.clone()));
+    let stale_before = stale.registry().global_generation();
+    assert!(!stale_before.is_cut());
+    assert!(stale.restore_from(&stale_store, mixed_cut.clone()));
+    let stale_final = stale.registry().global_generation();
+    assert!(!stale_final.is_cut());
+    let advanced = stale
+        .ready_generation(Arc::clone(&stale_before), || {
+            Some(stale.registry().global_generation())
+        })
+        .expect("stale pre-restore fleet advances to final fleet");
+    assert!(
+        Arc::ptr_eq(&advanced, &stale_final),
+        "outgoing facts must clear after restore so stale uncut fleets advance"
+    );
+    assert!(!stale_before.is_cut());
+
+    // 3. Unpaused mixed restore with a stray worker does not scan initial or intermediate fleets.
+    let lazy_store = MemoryStore::new();
+    let lazy: Objects<Members> = Objects::new(Arc::new(WorkerRegistry::new()));
     assert!(lazy.restore_from(&lazy_store, initial_cut));
     assert!(lazy
         .registry()

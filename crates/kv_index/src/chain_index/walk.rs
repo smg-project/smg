@@ -74,13 +74,18 @@ impl ChainIndex {
         walked
     }
 
+    #[inline(never)]
     pub(crate) fn head_entry(&self, first: u64) -> Option<(u32, u32)> {
-        let (root_id, key) = self.root_for_key(first);
-        let root = self.slab.run(root_id);
+        let (shard, key) = self.root_for_key(first);
+        let root = &self.roots[shard as usize].run;
         loop {
-            let (window, version) = root.snapshot();
-            let found = self.arena.table_find(window.children, key);
-            if root.confirm(version) {
+            let (window, version) = root.run.snapshot();
+            let found = if window.children == NONE {
+                root.find_single(key)
+            } else {
+                self.arena.table_find(window.children, key)
+            };
+            if root.run.confirm(version) {
                 return found;
             }
         }
@@ -130,12 +135,11 @@ impl ChainIndex {
                 }
                 let len = window.len as usize;
                 let available = len.min(content_hashes.len() - position);
-                let hashes = self.arena.words(window.block + window.base, available);
-                let matched = content_hashes[position..position + available]
-                    .iter()
-                    .zip(hashes)
-                    .take_while(|(content, slot)| hash_of(content) == slot.load(Ordering::Relaxed))
-                    .count();
+                let matched = self.matched_blocks(
+                    window.block + window.base,
+                    &content_hashes[position..position + available],
+                    &hash_of,
+                );
                 let mut held = [0u64; MAX_WORDS];
                 for (index, word) in held[..words].iter_mut().enumerate() {
                     *word = coverage.word(index);
@@ -237,6 +241,17 @@ impl ChainIndex {
             emit(&alive[..words], position as u32, holders);
             walked
         })
+    }
+
+    /// Kept out of the walk: inlined there, the loop takes six or eight instructions a block, by
+    /// what else needs a register.
+    #[inline(never)]
+    fn matched_blocks<T>(&self, at: u32, contents: &[T], hash_of: impl Fn(&T) -> u64) -> usize {
+        contents
+            .iter()
+            .zip(self.arena.words(at, contents.len()))
+            .take_while(|(content, slot)| hash_of(content) == slot.load(Ordering::Relaxed))
+            .count()
     }
 
     #[cold]

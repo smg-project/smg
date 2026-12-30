@@ -1031,3 +1031,100 @@ fn lead_taken_arrival_that_unwinds_does_not_inflate_admission_counts() {
     );
     assert_eq!(counted(engine, AdmissionResult::Held), 1);
 }
+
+/// The charge a ticket keeps for a turn behind a pushed spec, on every road that files one.
+#[test]
+fn a_pairs_and_an_encodes_ticket_keeps_its_charge_for_a_host_and_a_controller() {
+    let requests = json!({
+        "prefill": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }],
+        "decode": [{ "limit": 4, "metrics": [{ "name": "sent.requests" }] }],
+    });
+    let sized = json!({
+        "prefill": [{ "limit": PROMPT, "metrics": [{ "name": "sent.uncached_tokens" }] }],
+        "decode": [{ "limit": PROMPT * 4, "metrics": [{ "name": "sent.uncached_tokens" }] }],
+    });
+    let budget = json!([{
+        "by": "admission", "tokens_per_minute": PROMPT * 8, "mode": "enforce"
+    }]);
+    let prompt = tokens(0);
+    let entry = PromptSlice(&prompt);
+    let gateway = GatewayId(23);
+    for (encode, load_limits, controller) in [false, true].into_iter().flat_map(|encode| {
+        [&requests, &sized]
+            .into_iter()
+            .flat_map(move |limits| [(encode, limits, false), (encode, limits, true)])
+    }) {
+        let presets = if encode {
+            PolicySpec::epd_presets("round_robin", "cache_aware", "round_robin")
+        } else {
+            PolicySpec::pair_presets("cache_aware", "round_robin")
+        };
+        let presets = keyed_by_block(presets.expect("presets"));
+        let (mut document, _, catalog) = with_panic_filter(presets, load_limits.clone(), 1);
+        for admission in document.admissions.values_mut() {
+            admission.rate_limits = serde_json::from_value(budget.clone()).expect("limits");
+        }
+        let engine = make_lending_engine(&document, &catalog);
+        let three = EncodeThree::one_prefill();
+        let lists = || {
+            if encode {
+                WorkerLists::Encode(three.lists())
+            } else {
+                WorkerLists::Pair(three.sides.lists())
+            }
+        };
+        let place = || {
+            engine.place(&PlaceRequest {
+                body_tokens: PROMPT,
+                encode: encode.then(encode_item),
+                prompt: Prompt {
+                    tokens: Some(&prompt),
+                    entry: Some(&entry),
+                    ..Prompt::NONE
+                },
+                ..request(-100, 0, None, lists())
+            })
+        };
+        let _fill = place().expect("fills the prefill");
+
+        let named = format!("encode {encode}, controller {controller}, {load_limits}");
+        let (id, gateway) = if controller {
+            let mut asked = stated();
+            asked.facts.phase = Phase::Prefill;
+            asked.facts.priority = -100;
+            asked.facts.prompt_tokens = PROMPT;
+            let asks = Asks {
+                members: lists(),
+                ..Asks::of(asked, None)
+            };
+            let asker = Asker {
+                body_tokens: PROMPT,
+                ..asker_for(None, gateway)
+            };
+            let in_force = engine.in_force();
+            let (front, now) = (engine.under(&in_force), Instant::now());
+            let decision = if encode {
+                let mut placed = EncodePlaced::default();
+                let item = encode_item();
+                front.decide_encode_without_lease(&asks, item, &mut placed, Some(&asker), now, None)
+            } else {
+                let decided = front.decide_without_lease_beside(&asks, Some(&asker), now, None);
+                decided.map(|(decision, _)| decision)
+            };
+            let Decision::Queue(queue) = decision.expect("a decision") else {
+                panic!("the prefill is full: {named}");
+            };
+            (queue.ticket, gateway)
+        } else {
+            let Err(Unplaced::Held(ticket)) = place().map(|_| ()) else {
+                panic!("the prefill is full: {named}");
+            };
+            (ticket.id, GatewayId::LOCAL)
+        };
+        let own = engine
+            .tickets
+            .own_under(id, gateway, "batch", MODEL, PAIR_POOLS);
+        let (.., charge) = own.expect("its ticket");
+        assert!(charge.is_first(), "{named}");
+    }
+}

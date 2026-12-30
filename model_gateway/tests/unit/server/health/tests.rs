@@ -553,7 +553,10 @@ mod a_followed_worker {
 
     use super::*;
     use crate::{
-        app_context::{worker_follower_tests::controller_config, AppContext},
+        app_context::{
+            worker_follower_tests::{controller_config, controller_shutdown},
+            AppContext,
+        },
         workflow::{
             tokenizer_registration::test_support::tokenizer_dir,
             worker_events::spawn_worker_event_reactions, JobQueue, JobQueueConfig, WorkflowEngines,
@@ -582,9 +585,7 @@ mod a_followed_worker {
         let mut leads = controller.readiness();
         let (store, holder) = (controller.store(), controller.workers());
         let (stop, stopped) = oneshot::channel::<()>();
-        let serve = controller.serve(async {
-            let _ = stopped.await;
-        });
+        let serve = controller.serve(controller_shutdown(stopped));
         let (unserved, plain) = (RefusedAddress::reserve(), RefusedAddress::reserve());
         let url = format!("grpc://{}", unserved.addr());
         let plain_url = format!("http://{}", plain.addr());
@@ -1857,7 +1858,7 @@ mod under_a_controller {
 
     use super::*;
     use crate::{
-        app_context::worker_follower_tests::controller_config,
+        app_context::worker_follower_tests::{controller_config, controller_shutdown},
         server::{build_app_context, start_observability, Extensions, ServerConfig},
     };
 
@@ -1926,9 +1927,7 @@ mod under_a_controller {
             .expect("the gateway's listener");
         let mut leads = controller.readiness();
         let (stop, stopped) = oneshot::channel::<()>();
-        let serve = controller.serve(async {
-            let _ = stopped.await;
-        });
+        let serve = controller.serve(controller_shutdown(stopped));
         let registry = Arc::new(WorkerRegistry::new());
         let followed = async {
             assert_eq!(leads.wait_for(State::Leader).await, Some(State::Leader));
@@ -2036,9 +2035,7 @@ mod under_a_controller {
         let mut leads = controller.readiness();
         let (store, holder) = (controller.store(), controller.workers());
         let (stop, stopped) = oneshot::channel::<()>();
-        let serve = controller.serve(async {
-            let _ = stopped.await;
-        });
+        let serve = controller.serve(controller_shutdown(stopped));
         let unserved = RefusedAddress::reserve();
         let url = format!("http://{}", unserved.addr());
         let followed = async {

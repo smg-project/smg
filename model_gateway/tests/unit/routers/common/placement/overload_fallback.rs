@@ -53,7 +53,7 @@ fn a_decode_after_prefill_counts_only_the_first_accepted_overload_fallback() {
         cases
     {
         let registry = one_pair();
-        let policies = PolicyRegistry::new(PolicyConfig::RoundRobin);
+        let policies = engine_registry();
         let heard = hearing_pairs_on(&policies, true);
         let decode = registry.get_by_url("grpc://d:1").expect("registered");
         registry.set_worker_overloaded(&decode, first_over);
@@ -124,7 +124,7 @@ fn a_pair_the_prefill_admission_refuses_counts_no_overload_fallback() {
     prefill
         .filter
         .retain(|stage| stage.name() != "has-capacity");
-    let policies = PolicyRegistry::new(PolicyConfig::RoundRobin);
+    let policies = engine_registry();
     engine_on(&policies, AppliedSpec::validate(&document).expect("valid"));
     let decode = registry.get_by_url("grpc://d:1").expect("registered");
     registry.set_worker_overloaded(&decode, true);

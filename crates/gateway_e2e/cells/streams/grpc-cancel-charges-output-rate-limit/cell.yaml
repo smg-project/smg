@@ -1,0 +1,53 @@
+shows: A gRPC chat stream cancelled after eight SSE events charges its gathered output tokens to an enforced output_tokens_per_minute budget, so the next request is refused with 429 policy_rate_limit_exceeded naming output_tokens.
+
+not_under:
+  - file: not-under-no-limit.yaml
+    why: Without the output-token rate limit `over` answers 200 instead of 429.
+
+workers:
+  - name: a
+    wire: grpc
+    args: [--engine, realistic, --timing, linear, --decode-base-ms, "150", --decode-per-req-ms, "0"]
+
+script:
+  - send:
+      as: cut
+      open: true
+      cancel: { after_events: 8 }
+      body: { model: mock-model, max_tokens: 40, stream: true, messages: [{ role: user, content: hello }] }
+  - until:
+      metric:
+        name: smg_http_responses_total
+        labels: { path: /v1/chat/completions, status_code: "499" }
+        is: 1
+  - until:
+      metric:
+        name: smg_worker_requests_active
+        labels: { worker: "${a}" }
+        is: 0
+  - until:
+      aborts: { worker: a, count: 1 }
+  - send:
+      as: over
+      body: { model: mock-model, max_tokens: 2, messages: [{ role: user, content: hello }] }
+
+expect:
+  - answers:
+      of: over
+      status: 429
+      code: policy_rate_limit_exceeded
+      headers:
+        retry-after: { min: 1 }
+  - received: { a: 1 }
+  - metric:
+      name: smg_policy_admission_rate_limit_requests_total
+      labels: { admission: output, result: passed }
+      is: 1
+  - metric:
+      name: smg_policy_admission_rate_limit_requests_total
+      labels: { admission: output, result: refused, amount: output_tokens }
+      is: 1
+  - metric:
+      name: smg_policy_admission_rate_limit_tokens_total
+      labels: { admission: output, kind: output }
+      min: 7

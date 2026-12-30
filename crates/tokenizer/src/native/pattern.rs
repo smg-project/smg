@@ -497,6 +497,25 @@ enum Matcher {
 }
 
 #[derive(Clone, Copy)]
+pub(super) struct CasedAscii<'p> {
+    classes: &'p [Class],
+    scanner: &'p cased::Scanner,
+}
+
+impl CasedAscii<'_> {
+    /// `text` must be pure ASCII (`text.is_ascii()`).
+    #[inline(always)]
+    pub(super) fn for_each_match<F: FnMut(usize, usize)>(self, text: &str, mut f: F) {
+        debug_assert!(
+            text.is_ascii(),
+            "the cased ASCII lean scan reads no byte beyond ASCII"
+        );
+        self.scanner
+            .for_each_ascii_match(self.classes, text, &mut f);
+    }
+}
+
+#[derive(Clone, Copy)]
 pub(crate) struct ByBlocks<'p, const CASED: bool>(&'p Pattern);
 
 impl<const CASED: bool> ByBlocks<'_, CASED> {
@@ -823,6 +842,17 @@ impl Pattern {
 
     pub(crate) fn has_lean_scan(&self) -> bool {
         matches!(self.matcher, Matcher::Template(_))
+    }
+
+    #[inline]
+    pub(super) fn cased_ascii(&self) -> Option<CasedAscii<'_>> {
+        match &self.matcher {
+            Matcher::Cased(scanner) => Some(CasedAscii {
+                classes: &self.classes,
+                scanner,
+            }),
+            _ => None,
+        }
     }
 
     /// With `ASCII`, `text` must be all ASCII and the lean scan may stop at a piece's end before
@@ -4592,6 +4622,220 @@ mod tests {
             cut_by_the_pass > 1_000_000,
             "the pass cuts the pieces: {cut_by_the_pass}"
         );
+    }
+
+    #[test]
+    fn cased_ascii_lean_scan_matches_general_on_all_pairs_apostrophe_triples_and_rules() {
+        let general_cuts = |parsed: &Pattern, text: &str| -> Vec<(usize, usize)> {
+            let mut out = Vec::new();
+            let stopped = parsed.for_each_match::<false, _>(text, true, |s, e| out.push((s, e)));
+            assert_eq!(stopped, text.len(), "general path stopped early");
+            out
+        };
+        let lean_cuts = |parsed: &Pattern, text: &str| -> Vec<(usize, usize)> {
+            let mut out = Vec::new();
+            let lean = parsed
+                .cased_ascii()
+                .expect("cased pattern yields CasedAscii handle");
+            lean.for_each_match(text, |s, e| out.push((s, e)));
+            out
+        };
+
+        let cl100k = Pattern::parse(CL100K).expect("CL100K parses");
+        assert!(cl100k.cased_ascii().is_none());
+        assert!(cl100k.has_lean_scan());
+
+        let shipped_cased: Vec<(String, String)> = PATTERNS
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, &raw)| {
+                let parsed = Pattern::parse(raw).expect("PATTERNS entry parses");
+                parsed
+                    .cased_ascii()
+                    .map(|_| (format!("PATTERNS[{idx}]"), raw.to_string()))
+            })
+            .collect();
+        assert_eq!(
+            shipped_cased.len(),
+            4,
+            "PATTERNS cased count changed: sweep any newly added cased pattern"
+        );
+        for (name, shipped) in [
+            ("KIMI_K2_PATTERN", crate::kimi_k2_tokenizer::KIMI_K2_PATTERN),
+            ("tekken::PATTERN", crate::tekken::PATTERN),
+        ] {
+            assert!(
+                shipped_cased.iter().any(|(_, raw)| raw == shipped),
+                "{name} must appear in PATTERNS cased sweep"
+            );
+        }
+
+        let ascii_run = format!(r"\p{{S}}+|{CASED}");
+        let ascii_run_parsed = Pattern::parse(&ascii_run).expect("ascii_run parses");
+        let Matcher::Cased(ascii_run_scanner) = &ascii_run_parsed.matcher else {
+            panic!("synthetic_ascii_run must parse as Matcher::Cased");
+        };
+        assert_ne!(
+            ascii_run_scanner
+                .roles()
+                .ascii_members(cased::Role::Run.bit()),
+            0,
+            "synthetic_ascii_run must place ASCII symbols in Role::Run"
+        );
+
+        let overlap_case = CASED
+            .replace(r"[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]", "[A-Z_]")
+            .replace(r"[\p{Ll}\p{Lm}\p{Lo}\p{M}]", "[a-z_]");
+        let overlap_parsed = Pattern::parse(&overlap_case).expect("overlap_case parses");
+        let Matcher::Cased(overlap_scanner) = &overlap_parsed.matcher else {
+            panic!("synthetic_overlap_case must parse as Matcher::Cased");
+        };
+        assert_ne!(
+            overlap_scanner
+                .roles()
+                .ascii_members(cased::Role::Upper1.bit())
+                & overlap_scanner
+                    .roles()
+                    .ascii_members(cased::Role::Lower1.bit()),
+            0,
+            "synthetic_overlap_case must have ASCII overlap between Upper1 and Lower1"
+        );
+        assert_ne!(
+            overlap_scanner.roles().scan_of(cased::Role::Lower1.bit()),
+            WordScan::LOWER,
+            "synthetic_overlap_case must force run_end_ascii byte fallback on Lower1"
+        );
+
+        let mut cases = shipped_cased;
+        cases.push(("synthetic_ascii_run".to_string(), ascii_run));
+        cases.push(("synthetic_overlap_case".to_string(), overlap_case));
+
+        for (label, raw) in &cases {
+            let parsed = Pattern::parse(raw).expect("cased pattern parses");
+            assert!(parsed.cased_ascii().is_some(), "{label}");
+            assert!(!parsed.has_lean_scan(), "{label}");
+
+            assert_eq!(
+                lean_cuts(&parsed, ""),
+                general_cuts(&parsed, ""),
+                "{label} empty"
+            );
+
+            let mut buf = [0u8; 4];
+            for b in 0u8..128 {
+                buf[0] = b;
+                let s = std::str::from_utf8(&buf[..1]).unwrap();
+                assert_eq!(
+                    lean_cuts(&parsed, s),
+                    general_cuts(&parsed, s),
+                    "{label} single 0x{b:02x}"
+                );
+            }
+            for a in 0u8..128 {
+                buf[0] = a;
+                for b in 0u8..128 {
+                    buf[1] = b;
+                    let s = std::str::from_utf8(&buf[..2]).unwrap();
+                    assert_eq!(
+                        lean_cuts(&parsed, s),
+                        general_cuts(&parsed, s),
+                        "{label} pair (0x{a:02x}, 0x{b:02x})"
+                    );
+                }
+            }
+            for a in 0u8..128 {
+                buf[0] = a;
+                buf[1] = b'\'';
+                for c in 0u8..128 {
+                    buf[2] = c;
+                    let s = std::str::from_utf8(&buf[..3]).unwrap();
+                    assert_eq!(
+                        lean_cuts(&parsed, s),
+                        general_cuts(&parsed, s),
+                        "{label} apostrophe triple (0x{a:02x}, ', 0x{c:02x})"
+                    );
+                }
+            }
+            buf[0] = b'\'';
+            for a in 0u8..128 {
+                buf[1] = a;
+                for c in *b" aElLe0\n'" {
+                    buf[2] = c;
+                    let s = std::str::from_utf8(&buf[..3]).unwrap();
+                    assert_eq!(
+                        lean_cuts(&parsed, s),
+                        general_cuts(&parsed, s),
+                        "{label} leading-apostrophe triple (', 0x{a:02x}, 0x{c:02x})"
+                    );
+                }
+            }
+
+            let leaders: [u8; 9] = *b"aZ0 \n\r!/\x00";
+            for b in 0u8..128 {
+                for &lead in &leaders {
+                    buf[0] = lead;
+                    buf[1] = b;
+                    buf[2] = b'a';
+                    let s = std::str::from_utf8(&buf[..3]).unwrap();
+                    assert_eq!(
+                        lean_cuts(&parsed, s),
+                        general_cuts(&parsed, s),
+                        "{label} after class 0x{lead:02x} byte 0x{b:02x}"
+                    );
+                    buf[0] = b;
+                    buf[1] = lead;
+                    buf[2] = b;
+                    let s2 = std::str::from_utf8(&buf[..3]).unwrap();
+                    assert_eq!(
+                        lean_cuts(&parsed, s2),
+                        general_cuts(&parsed, s2),
+                        "{label} first/last byte 0x{b:02x} mid 0x{lead:02x}"
+                    );
+                }
+            }
+
+            let targeted = [
+                "don't DON'T Don't it's IT'S we're WE'RE we'Re they've THEY'VE they'Ve",
+                "I'm I'M you'll YOU'LL you'Ll he'd HE'D x're X'RE x'll X'LL x've X'VE",
+                "a's A'S a't A'T a'm A'M a'd A'D a'x A'X 's 're '' '",
+                "0 12 123 1234 1234567 a123 123a A123B",
+                "a/b a//b !/ !/\n ?\r\n  \r\n\t\n  \t  a   ",
+                "   a",
+                "    \n",
+                "     ",
+                "\t\t\t\t\t\t\t\t\tx",
+                "abcdefghijk ABCDEFGHIJK AbCdEfGhIjK",
+                "$$$ +++ <=> ^`|~ $a +123 ~  \n",
+                "A_1 A_'s AA_B_1 __1 _'s +A_1 +A_'re a_b_c_d_e_f_g_h A_B_C_D_E_F_G_H",
+            ];
+            for sample in targeted {
+                assert_eq!(
+                    lean_cuts(&parsed, sample),
+                    general_cuts(&parsed, sample),
+                    "{label} sample={sample:?}"
+                );
+            }
+            for spaces in 1..=12 {
+                for tail in ["", "a", "A", "1", "!", "\n", "\r\n", "\t"] {
+                    let s = format!("{}{tail}", " ".repeat(spaces));
+                    assert_eq!(
+                        lean_cuts(&parsed, &s),
+                        general_cuts(&parsed, &s),
+                        "{label} spaces={spaces} tail={tail:?}"
+                    );
+                }
+            }
+            let bound_text =
+                "Don't stop! A_1 12345  $$$   a/b\r\nWe're testing 512B bounds. ".repeat(10);
+            for len in (0..=16).chain(62..=66).chain(126..=130).chain(509..=515) {
+                let slice = &bound_text[..len];
+                assert_eq!(
+                    lean_cuts(&parsed, slice),
+                    general_cuts(&parsed, slice),
+                    "{label} boundary len={len}"
+                );
+            }
+        }
     }
 
     #[test]

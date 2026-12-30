@@ -1,6 +1,8 @@
 //! Audio decode helpers: an in-process decoder first, then an external FFmpeg binary for difficult
 //! containers or codecs.
 
+#[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+use core::arch::x86_64::{__m256, __m256i};
 use std::{
     io::{Cursor, Write},
     mem::size_of,
@@ -13,6 +15,7 @@ use std::{
 use bytes::Bytes;
 use symphonia::{
     core::{
+        audio::{sample::Sample, Audio, AudioBuffer, GenericAudioBufferRef},
         codecs::audio::{well_known::CODEC_ID_VORBIS, AudioCodecParameters, AudioDecoderOptions},
         errors::Error as SymphoniaError,
         formats::{probe::Hint, FormatOptions, TrackType},
@@ -286,21 +289,141 @@ fn decode_audio_mono_f32_symphonia_only(
                 error,
             )
         })?;
-        if channels == 1 {
-            let start = mono.len();
-            mono.resize(start + additional_samples, 0.0);
-            audio_buf.copy_to_slice_interleaved(&mut mono[start..]);
-        } else {
-            interleaved.resize(interleaved_samples, 0.0);
-            audio_buf.copy_to_slice_interleaved(&mut interleaved);
-            mix_to_mono(&mut mono, &interleaved, channels);
-        }
+        append_symphonia_mono(
+            &audio_buf,
+            channels,
+            additional_samples,
+            interleaved_samples,
+            &mut mono,
+            &mut interleaved,
+        );
     }
 
     let sample_rate = sample_rate.ok_or_else(|| {
         TransformError::ShapeError("decoded audio is missing sample rate".to_string())
     })?;
     finish_decoded_audio(mono, sample_rate)
+}
+
+const PLANAR_MIX_MAX_CHANNELS: usize = 8;
+// Exact powers of two: matches Symphonia's `FromSample` (`s as f32 / 32_768.0` and
+// `(s as f64 / 2_147_483_648.0) as f32`) bit-for-bit across all 65,536 i16 and 2^32 i32 values.
+const S16_TO_F32_SCALE: f32 = 1.0 / 32_768.0;
+const S32_TO_F32_SCALE: f32 = 1.0 / 2_147_483_648.0;
+
+#[inline(always)]
+fn plane_of_len<S: Sample>(buf: &AudioBuffer<S>, ch: usize, frames: usize) -> Option<&[S]> {
+    buf.plane(ch).filter(|p| p.len() == frames)
+}
+
+#[inline(always)]
+fn append_planar_with<S: Sample>(
+    buf: &AudioBuffer<S>,
+    channels: usize,
+    frames: usize,
+    mono: &mut Vec<f32>,
+    to_f32: impl Fn(S) -> f32 + Copy,
+) -> bool {
+    if channels == 0 || buf.num_planes() != channels || channels > PLANAR_MIX_MAX_CHANNELS {
+        return false;
+    }
+    match channels {
+        1 => {
+            let Some(c0) = plane_of_len(buf, 0, frames) else {
+                return false;
+            };
+            mono.extend(c0.iter().map(|&s| to_f32(s)));
+            true
+        }
+        2 => {
+            let (Some(c0), Some(c1)) = (plane_of_len(buf, 0, frames), plane_of_len(buf, 1, frames))
+            else {
+                return false;
+            };
+            mono.extend(
+                c0.iter()
+                    .zip(c1)
+                    .map(|(&l, &r)| (to_f32(l) + to_f32(r)) * 0.5),
+            );
+            true
+        }
+        3..=PLANAR_MIX_MAX_CHANNELS => {
+            let mut planes: [&[S]; PLANAR_MIX_MAX_CHANNELS] = [&[]; PLANAR_MIX_MAX_CHANNELS];
+            for (ch, slot) in planes[..channels].iter_mut().enumerate() {
+                let Some(plane) = plane_of_len(buf, ch, frames) else {
+                    return false;
+                };
+                *slot = plane;
+            }
+            let active = &planes[..channels];
+            let count = channels as f32;
+            mono.extend(
+                (0..frames)
+                    .map(|i| active.iter().map(|plane| to_f32(plane[i])).sum::<f32>() / count),
+            );
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Caller must ensure `channels >= 1`, `interleaved_samples == audio_buf.samples_interleaved()`,
+/// `additional_samples == interleaved_samples / channels`, and `mono` has `additional_samples`
+/// reserved via `try_reserve`. Only `F32`, `S32`, and `S16`, the variants the common decoders
+/// emit, take the direct road; rarer variants keep Symphonia's own conversion.
+fn append_symphonia_mono(
+    audio_buf: &GenericAudioBufferRef<'_>,
+    channels: usize,
+    additional_samples: usize,
+    interleaved_samples: usize,
+    mono: &mut Vec<f32>,
+    interleaved: &mut Vec<f32>,
+) {
+    let direct = match audio_buf {
+        GenericAudioBufferRef::F32(buf) => {
+            if channels == 1 {
+                if buf.num_planes() == 1 {
+                    if let Some(c0) = plane_of_len(buf, 0, additional_samples) {
+                        mono.extend_from_slice(c0);
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                }
+            } else {
+                append_planar_with(buf, channels, additional_samples, mono, |s| s)
+            }
+        }
+        GenericAudioBufferRef::S32(buf) => {
+            append_planar_with(buf, channels, additional_samples, mono, |s| {
+                (s as f32) * S32_TO_F32_SCALE
+            })
+        }
+        GenericAudioBufferRef::S16(buf) => {
+            append_planar_with(buf, channels, additional_samples, mono, |s| {
+                f32::from(s) * S16_TO_F32_SCALE
+            })
+        }
+        _ => false,
+    };
+    if direct {
+        #[cfg(test)]
+        tests::symphonia_planar_test::record_direct();
+        return;
+    }
+    #[cfg(test)]
+    tests::symphonia_planar_test::record_fallback();
+    if channels == 1 {
+        let start = mono.len();
+        mono.resize(start + additional_samples, 0.0);
+        audio_buf.copy_to_slice_interleaved(&mut mono[start..]);
+    } else {
+        interleaved.resize(interleaved_samples, 0.0);
+        audio_buf.copy_to_slice_interleaved(&mut interleaved[..]);
+        mix_to_mono(mono, interleaved, channels);
+    }
 }
 
 /// RIFF/WAVE packet size used by Symphonia (`symphonia-format-riff/src/common.rs`).
@@ -319,6 +442,7 @@ thread_local! {
     static DIRECT_WAV_DEADLINE_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static DIRECT_WAV_EXPIRE_ON_CHECK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static DIRECT_WAV_RESERVATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static PCM16_STEREO_AVX2_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 fn check_direct_wav_deadline(started: Instant, timeout: Duration) -> Result<(), TransformError> {
@@ -517,18 +641,100 @@ fn decode_pcm16_mono_chunk(data: &[u8], out: &mut Vec<f32>) {
     );
 }
 
+// Exact power-of-two scale: `(i16 * 2^-15 + i16 * 2^-15) * 0.5 == (i32(l) + i32(r)) * 2^-16`.
+const PCM16_STEREO_SCALE: f32 = 1.0 / 65536.0;
+
+#[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+const PCM16_STEREO_STAGE_VECS: usize = 4;
+#[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+const _: () = assert!(PCM16_STEREO_STAGE_VECS > 0);
+
+#[inline(always)]
+fn decode_pcm16_stereo_frame(quad: &[u8; 4]) -> f32 {
+    let l = i16::from_le_bytes([quad[0], quad[1]]);
+    let r = i16::from_le_bytes([quad[2], quad[3]]);
+    (i32::from(l) + i32::from(r)) as f32 * PCM16_STEREO_SCALE
+}
+
+#[inline(always)]
+fn decode_pcm16_stereo_chunk_scalar(data: &[u8], out: &mut Vec<f32>) {
+    out.extend(
+        data.as_chunks::<4>()
+            .0
+            .iter()
+            .map(decode_pcm16_stereo_frame),
+    );
+}
+
 #[cfg_attr(
     target_arch = "x86_64",
     multiversion::multiversion(targets("x86_64+avx2"))
 )]
 fn decode_pcm16_stereo_chunk(data: &[u8], out: &mut Vec<f32>) {
-    // Exact power-of-two scale: `(i16 * 2^-15 + i16 * 2^-15) * 0.5 == (i32(l) + i32(r)) * 2^-16`.
-    const STEREO_SCALE: f32 = 1.0 / 65536.0;
-    out.extend(data.as_chunks::<4>().0.iter().map(|quad| {
-        let l = i16::from_le_bytes([quad[0], quad[1]]);
-        let r = i16::from_le_bytes([quad[2], quad[3]]);
-        (i32::from(l) + i32::from(r)) as f32 * STEREO_SCALE
-    }));
+    #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+    {
+        multiversion::target::match_target! {
+            "x86_64+avx2" => decode_pcm16_stereo_chunk_avx2(data, out),
+            _ => decode_pcm16_stereo_chunk_scalar(data, out),
+        }
+    }
+    #[cfg(not(all(target_arch = "x86_64", not(target_feature = "avx2"))))]
+    {
+        // Static +avx2 builds route to scalar; calling #[target_feature] here fails rustc E0133.
+        decode_pcm16_stereo_chunk_scalar(data, out);
+    }
+}
+
+#[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+#[target_feature(enable = "avx2")]
+#[inline]
+fn decode_pcm16_stereo_vec_avx2(chunk: &[u8; 32], ones: __m256i, scale: __m256) -> [f32; 8] {
+    use core::arch::x86_64::{_mm256_cvtepi32_ps, _mm256_madd_epi16, _mm256_mul_ps};
+    let v: __m256i = bytemuck::must_cast(*chunk);
+    let sums = _mm256_madd_epi16(v, ones);
+    bytemuck::must_cast(_mm256_mul_ps(_mm256_cvtepi32_ps(sums), scale))
+}
+
+#[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+#[target_feature(enable = "avx2")]
+fn decode_pcm16_stereo_chunk_avx2(data: &[u8], out: &mut Vec<f32>) {
+    use core::arch::x86_64::{_mm256_set1_epi16, _mm256_set1_ps};
+
+    #[cfg(test)]
+    PCM16_STEREO_AVX2_CALLS.with(|c| c.set(c.get() + 1));
+
+    out.reserve(data.len() / 4);
+    let ones = _mm256_set1_epi16(1);
+    let scale = _mm256_set1_ps(PCM16_STEREO_SCALE);
+
+    // Stage 32-frame blocks (`4 x 8` f32) on the stack so `extend_from_slice` stores directly
+    // into `out` without zero-filling output memory.
+    let (vecs, tail) = data.as_chunks::<32>();
+    let (full, rem) = vecs.as_chunks::<PCM16_STEREO_STAGE_VECS>();
+    for quad in full {
+        let mut stage = [[0.0_f32; 8]; PCM16_STEREO_STAGE_VECS];
+        for (slot, chunk) in stage.iter_mut().zip(quad) {
+            *slot = decode_pcm16_stereo_vec_avx2(chunk, ones, scale);
+        }
+        out.extend_from_slice(stage.as_flattened());
+    }
+    if !rem.is_empty() {
+        let mut stage = [[0.0_f32; 8]; PCM16_STEREO_STAGE_VECS];
+        for (slot, chunk) in stage.iter_mut().zip(rem) {
+            *slot = decode_pcm16_stereo_vec_avx2(chunk, ones, scale);
+        }
+        out.extend_from_slice(stage[..rem.len()].as_flattened());
+    }
+
+    let (tail_frames, _) = tail.as_chunks::<4>();
+    if !tail_frames.is_empty() {
+        let mut stage = [0.0_f32; 8];
+        let tail_buf = &mut stage[..tail_frames.len()];
+        for (slot, quad) in tail_buf.iter_mut().zip(tail_frames) {
+            *slot = decode_pcm16_stereo_frame(quad);
+        }
+        out.extend_from_slice(tail_buf);
+    }
 }
 
 fn decode_f32_mono_chunk(data: &[u8], out: &mut Vec<f32>) {
@@ -1220,6 +1426,565 @@ mod tests {
         let decoded = decode_audio_mono_f32_symphonia(Bytes::from(wav)).unwrap();
         assert_eq!(decoded.samples.len(), 3_000);
         assert_eq!(decoded.samples.capacity(), 3_000);
+    }
+
+    pub(super) mod symphonia_planar_test {
+        use std::cell::Cell;
+
+        thread_local! {
+            static DIRECT: Cell<usize> = const { Cell::new(0) };
+            static FALLBACK: Cell<usize> = const { Cell::new(0) };
+        }
+
+        pub(in super::super) fn record_direct() {
+            DIRECT.set(DIRECT.get() + 1);
+        }
+
+        pub(in super::super) fn record_fallback() {
+            FALLBACK.set(FALLBACK.get() + 1);
+        }
+
+        /// Tracks synchronous in-thread calls only (not async `spawn_blocking` hops).
+        pub(super) fn take() -> (usize, usize) {
+            (DIRECT.replace(0), FALLBACK.replace(0))
+        }
+    }
+
+    fn reference_symphonia_mono(
+        buf: &GenericAudioBufferRef<'_>,
+        channels: usize,
+        frames: usize,
+    ) -> Vec<f32> {
+        let total = frames * channels;
+        let mut out = Vec::new();
+        if channels == 1 {
+            out.resize(frames, 0.0);
+            buf.copy_to_slice_interleaved(&mut out[..]);
+        } else {
+            let mut inter = vec![0.0_f32; total];
+            buf.copy_to_slice_interleaved(&mut inter[..]);
+            mix_to_mono(&mut out, &inter, channels);
+        }
+        out
+    }
+
+    fn assert_planar_matches_reference(
+        label: &str,
+        buf: &GenericAudioBufferRef<'_>,
+        channels: usize,
+        frames: usize,
+        expect_direct: bool,
+    ) {
+        let _ = symphonia_planar_test::take();
+        let want = reference_symphonia_mono(buf, channels, frames);
+        let mut got = Vec::new();
+        let mut interleaved = Vec::new();
+        append_symphonia_mono(
+            buf,
+            channels,
+            frames,
+            frames * channels,
+            &mut got,
+            &mut interleaved,
+        );
+        let counts = symphonia_planar_test::take();
+        let expected_counts = if expect_direct { (1, 0) } else { (0, 1) };
+        assert_eq!(
+            counts, expected_counts,
+            "{label} ch={channels} n={frames} road"
+        );
+        if expect_direct {
+            assert_eq!(
+                interleaved.capacity(),
+                0,
+                "{label} ch={channels} n={frames} allocated interleaved scratch"
+            );
+        }
+        assert_eq!(
+            got.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            want.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            "{label} ch={channels} n={frames} bits"
+        );
+    }
+
+    fn make_planar_buf<S: Sample>(planes: &[Vec<S>]) -> AudioBuffer<S> {
+        use symphonia::core::audio::{AudioMut, AudioSpec, Channels};
+        let ch = planes.len();
+        let frames = planes[0].len();
+        let mut buf = AudioBuffer::new(
+            AudioSpec::new(16_000, Channels::Discrete(ch as u16)),
+            frames + 64,
+        );
+        if frames > 0 {
+            buf.render_silence(Some(frames));
+            for (c, data) in planes.iter().enumerate() {
+                buf.plane_mut(c).unwrap().copy_from_slice(data);
+            }
+        }
+        buf
+    }
+
+    #[test]
+    fn symphonia_planar_s16_matches_interleaved_reference_on_edges_and_channels() {
+        let edges = [
+            i16::MIN,
+            i16::MAX,
+            -32_767,
+            32_766,
+            -16_384,
+            16_384,
+            -1,
+            0,
+            1,
+            12_345,
+            -23_456,
+        ];
+        for ch in [1_usize, 2, 3, 6] {
+            let empty = make_planar_buf::<i16>(&vec![Vec::new(); ch]);
+            assert_planar_matches_reference(
+                "s16-empty",
+                &GenericAudioBufferRef::S16(&empty),
+                ch,
+                0,
+                true,
+            );
+            let mut planes: Vec<Vec<i16>> = (0..ch)
+                .map(|c| {
+                    edges
+                        .iter()
+                        .enumerate()
+                        .map(|(i, &v)| {
+                            if c == 0 {
+                                v
+                            } else {
+                                v.wrapping_add(((c * 1_021 + i * 37) as i16).wrapping_mul(3))
+                            }
+                        })
+                        .collect()
+                })
+                .collect();
+            for (c, plane) in planes.iter_mut().enumerate() {
+                plane.push(if c == 0 { 1 } else { 0 });
+            }
+            let buf = make_planar_buf(&planes);
+            assert_planar_matches_reference(
+                "s16",
+                &GenericAudioBufferRef::S16(&buf),
+                ch,
+                edges.len() + 1,
+                true,
+            );
+        }
+    }
+
+    #[test]
+    fn symphonia_planar_s32_matches_interleaved_reference_on_edges_and_channels() {
+        let edges = [
+            i32::MIN,
+            i32::MAX,
+            -1,
+            0,
+            1,
+            0x7fff_ff00,
+            0x7fff_ff80,
+            0x7fff_ff81,
+            -0x7fff_ff81,
+            0x4000_0001,
+            -0x3fff_ffff,
+        ];
+        for ch in [1_usize, 2, 6] {
+            let empty = make_planar_buf::<i32>(&vec![Vec::new(); ch]);
+            assert_planar_matches_reference(
+                "s32-empty",
+                &GenericAudioBufferRef::S32(&empty),
+                ch,
+                0,
+                true,
+            );
+            let planes: Vec<Vec<i32>> = (0..ch)
+                .map(|c| {
+                    edges
+                        .iter()
+                        .enumerate()
+                        .map(|(i, &v)| {
+                            if c == 0 {
+                                v
+                            } else {
+                                v.wrapping_add(((c as i32) * 19_997) ^ ((i as i32) * 4_093))
+                            }
+                        })
+                        .collect()
+                })
+                .collect();
+            let buf = make_planar_buf(&planes);
+            assert_planar_matches_reference(
+                "s32",
+                &GenericAudioBufferRef::S32(&buf),
+                ch,
+                edges.len(),
+                true,
+            );
+        }
+    }
+
+    #[test]
+    fn symphonia_planar_f32_and_fallback_variants_match_interleaved_reference() {
+        use symphonia::core::audio::sample::{i24, u24};
+        let edges = [
+            -1.0_f32,
+            1.0,
+            -0.0,
+            0.0,
+            f32::MIN_POSITIVE * 0.5,
+            -0.25,
+            0.75,
+            0.123_456_7,
+            -0.987_654_3,
+        ];
+        for ch in [1_usize, 2, 6, 8] {
+            let empty = make_planar_buf::<f32>(&vec![Vec::new(); ch]);
+            assert_planar_matches_reference(
+                "f32-empty",
+                &GenericAudioBufferRef::F32(&empty),
+                ch,
+                0,
+                true,
+            );
+            let mut planes: Vec<Vec<f32>> = (0..ch)
+                .map(|c| {
+                    edges
+                        .iter()
+                        .enumerate()
+                        .map(|(i, &v)| {
+                            if i == 2 {
+                                -0.0_f32
+                            } else {
+                                v + (c as f32) * 0.03125
+                            }
+                        })
+                        .collect()
+                })
+                .collect();
+            if ch == 2 {
+                for (l, r) in [
+                    (f32::from_bits(1), f32::from_bits(1)),
+                    (f32::MAX, f32::MAX),
+                    (f32::from_bits(0x7fc0_0001), f32::from_bits(0x7fc0_0001)),
+                    (f32::from_bits(0x7fc0_0001), 0.25_f32),
+                    (0.25_f32, f32::from_bits(0x7fc0_0002)),
+                ] {
+                    planes[0].push(l);
+                    planes[1].push(r);
+                }
+            } else if ch >= 6 {
+                for (c, plane) in planes.iter_mut().enumerate() {
+                    plane.push(match c {
+                        0 => 1.0,
+                        1 => -1.0,
+                        2 => 1e-7,
+                        _ => 0.0,
+                    });
+                }
+            }
+            let n = planes[0].len();
+            let buf = make_planar_buf(&planes);
+            assert_planar_matches_reference("f32", &GenericAudioBufferRef::F32(&buf), ch, n, true);
+        }
+
+        let empty9 = make_planar_buf::<f32>(&vec![Vec::new(); 9]);
+        assert_planar_matches_reference(
+            "f32-9ch-empty",
+            &GenericAudioBufferRef::F32(&empty9),
+            9,
+            0,
+            false,
+        );
+
+        let ch9: Vec<Vec<f32>> = (0..9)
+            .map(|c| vec![(c as f32) * 0.1 - 0.4, -0.0_f32, 0.5 - (c as f32) * 0.05])
+            .collect();
+        let b9 = make_planar_buf(&ch9);
+        assert_planar_matches_reference("f32-9ch", &GenericAudioBufferRef::F32(&b9), 9, 3, false);
+
+        let bu8 = make_planar_buf(&[vec![0_u8, 128, 255, 1, 254], vec![255, 128, 0, 64, 192]]);
+        assert_planar_matches_reference("u8", &GenericAudioBufferRef::U8(&bu8), 2, 5, false);
+
+        let bu16 = make_planar_buf(&[vec![0_u16, 32_768, u16::MAX], vec![u16::MAX, 1, 16_384]]);
+        assert_planar_matches_reference("u16", &GenericAudioBufferRef::U16(&bu16), 2, 3, false);
+
+        let bu24 = make_planar_buf(&[
+            vec![u24::MIN, u24::MID, u24::MAX],
+            vec![u24::MAX, u24(1), u24::MID],
+        ]);
+        assert_planar_matches_reference("u24", &GenericAudioBufferRef::U24(&bu24), 2, 3, false);
+
+        let bu32 = make_planar_buf(&[vec![0_u32, 1 << 31, u32::MAX], vec![u32::MAX, 1, 1 << 30]]);
+        assert_planar_matches_reference("u32", &GenericAudioBufferRef::U32(&bu32), 2, 3, false);
+
+        let bs8 = make_planar_buf(&[vec![i8::MIN, 0, i8::MAX], vec![i8::MAX, -1, 64]]);
+        assert_planar_matches_reference("s8", &GenericAudioBufferRef::S8(&bs8), 2, 3, false);
+
+        let bs24 = make_planar_buf(&[
+            vec![i24::MIN, i24::MAX, i24(-1), i24(0), i24(1)],
+            vec![i24(123_456), i24(-654_321), i24(1), i24(0), i24::MAX],
+        ]);
+        assert_planar_matches_reference("s24", &GenericAudioBufferRef::S24(&bs24), 2, 5, false);
+
+        let bf64 = make_planar_buf(&[
+            vec![-1.0_f64, 0.0, 1.0, 1.0 / 3.0],
+            vec![0.5_f64, -0.0, -0.25, -2.0 / 7.0],
+        ]);
+        assert_planar_matches_reference("f64", &GenericAudioBufferRef::F64(&bf64), 2, 4, false);
+    }
+
+    #[test]
+    fn symphonia_planar_declines_mismatched_shapes_to_fallback() {
+        let s16_1 = make_planar_buf(&[vec![1_i16, 2, 3, 4, 5]]);
+        let s32_2 = make_planar_buf(&[vec![1_i32, 2, 3, 4, 5], vec![5, 4, 3, 2, 1]]);
+        let f32_2 = make_planar_buf(&[
+            vec![0.1_f32, 0.2, 0.3, 0.4, 0.5],
+            vec![0.5, 0.4, 0.3, 0.2, 0.1],
+        ]);
+
+        // Mismatched frame or channel counts must decline the direct road and match fallback output.
+        for bad_frames in [0_usize, 3] {
+            let mut mono = Vec::new();
+            assert!(!append_planar_with(
+                &s16_1,
+                1,
+                bad_frames,
+                &mut mono,
+                |s| f32::from(s) * S16_TO_F32_SCALE
+            ));
+            assert!(!append_planar_with(
+                &s32_2,
+                2,
+                bad_frames,
+                &mut mono,
+                |s| (s as f32) * S32_TO_F32_SCALE
+            ));
+            assert!(!append_planar_with(&f32_2, 2, bad_frames, &mut mono, |s| s));
+            assert!(
+                mono.is_empty(),
+                "bad_frames={bad_frames} appended partial samples"
+            );
+        }
+        let s32_3 = make_planar_buf(&[
+            vec![1_i32, 2, 3, 4, 5],
+            vec![5, 4, 3, 2, 1],
+            vec![2, 3, 4, 5, 6],
+        ]);
+        let mut scratch_mono = Vec::new();
+        assert!(!append_planar_with(&s16_1, 2, 5, &mut scratch_mono, |s| {
+            f32::from(s) * S16_TO_F32_SCALE
+        }));
+        assert!(!append_planar_with(&s32_2, 1, 5, &mut scratch_mono, |s| {
+            (s as f32) * S32_TO_F32_SCALE
+        }));
+        assert!(!append_planar_with(&f32_2, 1, 5, &mut scratch_mono, |s| s));
+        assert!(!append_planar_with(&s32_3, 2, 5, &mut scratch_mono, |s| {
+            (s as f32) * S32_TO_F32_SCALE
+        }));
+        assert!(!append_planar_with(&s32_2, 3, 5, &mut scratch_mono, |s| {
+            (s as f32) * S32_TO_F32_SCALE
+        }));
+        let zero_plane = AudioBuffer::<f32>::default();
+        assert!(!append_planar_with(
+            &zero_plane,
+            0,
+            4,
+            &mut scratch_mono,
+            |s| s
+        ));
+        assert!(scratch_mono.is_empty());
+
+        for (lbl, buf, ch) in [
+            ("s16 2ch on 1p", GenericAudioBufferRef::S16(&s16_1), 2_usize),
+            ("s32 1ch on 2p", GenericAudioBufferRef::S32(&s32_2), 1),
+            ("f32 1ch on 2p", GenericAudioBufferRef::F32(&f32_2), 1),
+            ("s32 2ch on 3p", GenericAudioBufferRef::S32(&s32_3), 2),
+            ("s32 3ch on 2p", GenericAudioBufferRef::S32(&s32_2), 3),
+        ] {
+            let total = buf.samples_interleaved();
+            let additional = total / ch;
+            let mut want = Vec::new();
+            if ch == 1 {
+                want.resize(additional, 0.0);
+                buf.copy_to_slice_interleaved(&mut want[..]);
+            } else {
+                let mut ref_inter = vec![0.0_f32; total];
+                buf.copy_to_slice_interleaved(&mut ref_inter[..]);
+                mix_to_mono(&mut want, &ref_inter, ch);
+            }
+            let _ = symphonia_planar_test::take();
+            let mut got = Vec::new();
+            let mut inter = Vec::new();
+            append_symphonia_mono(&buf, ch, additional, total, &mut got, &mut inter);
+            assert_eq!(
+                symphonia_planar_test::take(),
+                (0, 1),
+                "{lbl}: mismatched num_planes != channels must decline to fallback"
+            );
+            assert_eq!(
+                got.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                want.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                "{lbl}: fallback output mismatch"
+            );
+        }
+    }
+
+    fn flac_verbatim_i16_mono(frames_a: &[i16], frames_b: &[i16]) -> Vec<u8> {
+        fn crc8(data: &[u8]) -> u8 {
+            data.iter().fold(0_u8, |mut c, &b| {
+                c ^= b;
+                for _ in 0..8 {
+                    c = if c & 0x80 != 0 {
+                        (c << 1) ^ 0x07
+                    } else {
+                        c << 1
+                    };
+                }
+                c
+            })
+        }
+        fn crc16(data: &[u8]) -> u16 {
+            data.iter().fold(0_u16, |mut c, &b| {
+                c ^= u16::from(b) << 8;
+                for _ in 0..8 {
+                    c = if c & 0x8000 != 0 {
+                        (c << 1) ^ 0x8005
+                    } else {
+                        c << 1
+                    };
+                }
+                c
+            })
+        }
+        let total = (frames_a.len() + frames_b.len()) as u64;
+        let mut out = b"fLaC".to_vec();
+        out.extend_from_slice(&[0x80, 0x00, 0x00, 0x22]);
+        let mut si = [0_u8; 34];
+        si[0..2].copy_from_slice(&16_u16.to_be_bytes());
+        si[2..4].copy_from_slice(&64_u16.to_be_bytes());
+        let packed: u64 = (16_000_u64 << 44) | (15_u64 << 36) | total;
+        si[10..18].copy_from_slice(&packed.to_be_bytes());
+        out.extend_from_slice(&si);
+        let mut sample_pos = 0_u8;
+        for chunk in [frames_a, frames_b] {
+            let mut frame = vec![0xFF, 0xF9, 0x65, 0x08, sample_pos, (chunk.len() - 1) as u8];
+            frame.push(crc8(&frame));
+            frame.push(0x02);
+            for &s in chunk {
+                frame.extend_from_slice(&s.to_be_bytes());
+            }
+            let c16 = crc16(&frame);
+            frame.extend_from_slice(&c16.to_be_bytes());
+            out.extend_from_slice(&frame);
+            sample_pos += chunk.len() as u8;
+        }
+        out
+    }
+
+    #[test]
+    fn symphonia_real_decode_uses_direct_and_fallback_roads_with_short_tail_packet() {
+        // Multi-packet WAVs (3,000 frames -> 1,152 + 1,152 + 696 short tail packet):
+        let _ = symphonia_planar_test::take();
+        let wav_s16 = wav_i16(16_000, 2, &vec![12_345_i16; 6_000]);
+        let d = decode_audio_mono_f32_symphonia(Bytes::from(wav_s16)).unwrap();
+        assert_eq!(d.samples.len(), 3_000);
+        assert_eq!(symphonia_planar_test::take(), (3, 0), "S16 stereo WAV road");
+
+        let wav_f32_bytes = wav_f32(16_000, 2, &vec![0.25_f32; 6_000]);
+        let d = decode_audio_mono_f32_symphonia(Bytes::from(wav_f32_bytes)).unwrap();
+        assert_eq!(d.samples.len(), 3_000);
+        assert_eq!(symphonia_planar_test::take(), (3, 0), "F32 stereo WAV road");
+
+        let s32_raw: Vec<u8> = (0..6_000_i32)
+            .flat_map(|i| (i * 100_000).to_le_bytes())
+            .collect();
+        let wav_s32 = make_wav((1, 2, 16_000, 32), &[], &[], &s32_raw, &[]);
+        let d = decode_audio_mono_f32_symphonia(Bytes::from(wav_s32)).unwrap();
+        assert_eq!(d.samples.len(), 3_000);
+        assert_eq!(symphonia_planar_test::take(), (3, 0), "S32 stereo WAV road");
+
+        // CAF S16 mono:
+        let d = decode_audio_mono_f32_symphonia(Bytes::from(caf_i16_mono(16, 16_384))).unwrap();
+        assert_eq!(d.samples.len(), 1);
+        assert_eq!(symphonia_planar_test::take(), (1, 0), "CAF S16 road");
+
+        // Real 2-frame verbatim FLAC (S32, capacity=64, 16-frame packet + 7-frame short tail):
+        let flac_a: Vec<i16> = (0..16).map(|i| i * 1_000 - 8_000).collect();
+        let flac_b: Vec<i16> = (0..7).map(|i| i * 2_000 - 6_000).collect();
+        let d =
+            decode_audio_mono_f32_symphonia(Bytes::from(flac_verbatim_i16_mono(&flac_a, &flac_b)))
+                .unwrap();
+        assert_eq!(d.samples.len(), 23);
+        assert_eq!(
+            symphonia_planar_test::take(),
+            (2, 0),
+            "FLAC S32 short-tail road"
+        );
+        for (got, &src) in d.samples.iter().zip(flac_a.iter().chain(&flac_b)) {
+            assert_eq!(got.to_bits(), (f32::from(src) * S16_TO_F32_SCALE).to_bits());
+        }
+
+        // Fallback WAV formats (U8, S24, F64) must take the fallback road and decode non-zero values:
+        use symphonia::core::audio::{conv::FromSample, sample::i24};
+        let u8_vals: [u8; 16] = [
+            0, 1, 17, 42, 64, 99, 127, 128, 129, 150, 192, 200, 220, 240, 254, 255,
+        ];
+        let wav_u8 = make_wav((1, 1, 16_000, 8), &[], &[], &u8_vals, &[]);
+        let got_u8 = decode_audio_mono_f32_symphonia(Bytes::from(wav_u8))
+            .unwrap()
+            .samples;
+        assert_eq!(symphonia_planar_test::take(), (0, 1), "U8 WAV fallback");
+        let want_u8: Vec<u32> = u8_vals
+            .iter()
+            .map(|&b| f32::from_sample(b).to_bits())
+            .collect();
+        assert_eq!(
+            got_u8.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            want_u8,
+            "U8 WAV values"
+        );
+
+        let s24_vals: [i32; 16] = [
+            -8_388_608, -4_194_304, -654_321, -123_456, -1_024, -1, 0, 1, 1_024, 123_456, 654_321,
+            2_097_152, 4_194_304, 6_291_456, 8_388_606, 8_388_607,
+        ];
+        let s24_raw: Vec<u8> = s24_vals
+            .iter()
+            .flat_map(|&v| v.to_le_bytes()[..3].to_vec())
+            .collect();
+        let wav_s24 = make_wav((1, 1, 16_000, 24), &[], &[], &s24_raw, &[]);
+        let got_s24 = decode_audio_mono_f32_symphonia(Bytes::from(wav_s24))
+            .unwrap()
+            .samples;
+        assert_eq!(symphonia_planar_test::take(), (0, 1), "S24 WAV fallback");
+        let want_s24: Vec<u32> = s24_vals
+            .iter()
+            .map(|&v| f32::from_sample(i24(v)).to_bits())
+            .collect();
+        assert_eq!(
+            got_s24.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            want_s24,
+            "S24 WAV values"
+        );
+
+        let f64_raw: Vec<u8> = [0.25_f64; 16]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        let wav_f64 = make_wav((3, 1, 16_000, 64), &[], &[], &f64_raw, &[]);
+        let got_f64 = decode_audio_mono_f32_symphonia(Bytes::from(wav_f64))
+            .unwrap()
+            .samples;
+        assert_eq!(symphonia_planar_test::take(), (0, 1), "F64 WAV fallback");
+        assert_eq!(
+            got_f64.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            vec![f32::from_sample(0.25_f64).to_bits(); 16],
+            "F64 WAV values"
+        );
     }
 
     #[test]
@@ -2442,5 +3207,210 @@ mod tests {
         let mut stereo_half_out = Vec::with_capacity(1200);
         decode_pcm16_stereo_chunk(&stereo_half, &mut stereo_half_out);
         assert_slice_bits(&stereo_half_out, &stereo_all, "stereo half frame");
+    }
+
+    fn assert_f32_bits_eq(got: &[f32], want: &[f32], label: &str) {
+        assert_eq!(got.len(), want.len(), "{label}: sample count mismatch");
+        for (idx, (g, w)) in got.iter().zip(want).enumerate() {
+            assert_eq!(
+                g.to_bits(),
+                w.to_bits(),
+                "{label}: sample {idx} got {g:?} vs want {w:?}"
+            );
+        }
+    }
+
+    fn pcm16_stereo_scalar_ref(data: &[u8]) -> Vec<f32> {
+        const STEREO_SCALE: f32 = 1.0 / 65536.0;
+        data.as_chunks::<4>()
+            .0
+            .iter()
+            .map(|quad| {
+                let l = i16::from_le_bytes([quad[0], quad[1]]);
+                let r = i16::from_le_bytes([quad[2], quad[3]]);
+                (i32::from(l) + i32::from(r)) as f32 * STEREO_SCALE
+            })
+            .collect()
+    }
+
+    #[test]
+    fn pcm16_stereo_chunk_matches_scalar_across_boundaries_extremes_and_truncation() {
+        let mut state = 0x51a9_c3e7_u32;
+        let mut next_i16 = || -> i16 {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            state as i16
+        };
+        let pack_pairs = |pairs: &[(i16, i16)]| -> Vec<u8> {
+            let mut raw = Vec::with_capacity(pairs.len() * 4);
+            for &(l, r) in pairs {
+                raw.extend_from_slice(&l.to_le_bytes());
+                raw.extend_from_slice(&r.to_le_bytes());
+            }
+            raw
+        };
+
+        let extremes = [
+            (i16::MIN, i16::MIN),
+            (i16::MAX, i16::MAX),
+            (i16::MIN, i16::MAX),
+            (i16::MAX, i16::MIN),
+            (0, 0),
+            (-1, 0),
+            (1, 0),
+            (-1, 1),
+            (i16::MIN, 0),
+            (0, i16::MAX),
+            (12_345, -23_456),
+        ];
+        let ext_raw = pack_pairs(&extremes);
+        let mut ext_out = Vec::with_capacity(extremes.len());
+        decode_pcm16_stereo_chunk(&ext_raw, &mut ext_out);
+        assert_f32_bits_eq(&ext_out, &pcm16_stereo_scalar_ref(&ext_raw), "extremes");
+
+        let mut lengths = Vec::new();
+        for full_blocks in 0_usize..=2 {
+            for rem_vecs in 0_usize..=3 {
+                for tail in [0_usize, 1, 7] {
+                    lengths.push(full_blocks * 32 + rem_vecs * 8 + tail);
+                }
+            }
+        }
+        lengths.extend_from_slice(&[255, 256, 257, 264, 511, 512, 513]);
+        for frames in lengths {
+            let pairs: Vec<(i16, i16)> = (0..frames)
+                .map(|i| {
+                    if i < extremes.len() {
+                        extremes[(i + frames) % extremes.len()]
+                    } else {
+                        (next_i16(), next_i16())
+                    }
+                })
+                .collect();
+            let base_raw = pack_pairs(&pairs);
+            let expected = pcm16_stereo_scalar_ref(&base_raw);
+            for extra_bytes in 0..=3_usize {
+                let mut raw = base_raw.clone();
+                raw.extend_from_slice(&[0xab, 0xcd, 0xef][..extra_bytes]);
+                let mut out = Vec::with_capacity(frames);
+                decode_pcm16_stereo_chunk(&raw, &mut out);
+                assert_f32_bits_eq(
+                    &out,
+                    &expected,
+                    &format!("frames={frames} extra={extra_bytes}"),
+                );
+            }
+        }
+    }
+
+    fn capacity_after_reserve(mut v: Vec<f32>, n: usize) -> usize {
+        v.reserve(n);
+        v.capacity()
+    }
+
+    #[test]
+    fn pcm16_stereo_chunk_reuses_output_vec_and_dispatches_expected_road() {
+        let make_raw = |frames: usize, seed: i16| -> Vec<u8> {
+            let mut raw = Vec::with_capacity(frames * 4);
+            for i in 0..frames {
+                let l = seed.wrapping_add((i as i16).wrapping_mul(113));
+                let r = (!seed).wrapping_sub((i as i16).wrapping_mul(71));
+                raw.extend_from_slice(&l.to_le_bytes());
+                raw.extend_from_slice(&r.to_le_bytes());
+            }
+            raw
+        };
+
+        let expect_avx2 = {
+            #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+            {
+                std::arch::is_x86_feature_detected!("avx2")
+            }
+            #[cfg(not(all(target_arch = "x86_64", not(target_feature = "avx2"))))]
+            {
+                false
+            }
+        };
+
+        let long_raw = make_raw(513, 1_234);
+        let mut reused_out = Vec::with_capacity(513);
+        let ptr_before = reused_out.as_ptr();
+        let cap_before = reused_out.capacity();
+
+        let c0 = PCM16_STEREO_AVX2_CALLS.with(std::cell::Cell::get);
+        decode_pcm16_stereo_chunk(&long_raw, &mut reused_out);
+        assert_f32_bits_eq(
+            &reused_out,
+            &pcm16_stereo_scalar_ref(&long_raw),
+            "reused long 513",
+        );
+
+        let mut calls = 1_usize;
+        for (frames, seed) in [(259_usize, -4_321_i16), (264, 9_876), (7, -11), (1, 30_000)] {
+            reused_out.clear();
+            let raw = make_raw(frames, seed);
+            decode_pcm16_stereo_chunk(&raw, &mut reused_out);
+            calls += 1;
+            assert_eq!(reused_out.len(), frames, "reused len frames={frames}");
+            assert_eq!(
+                reused_out.as_ptr(),
+                ptr_before,
+                "reused Vec must not reallocate for frames={frames}"
+            );
+            assert_eq!(
+                reused_out.capacity(),
+                cap_before,
+                "reused cap frames={frames}"
+            );
+            assert_f32_bits_eq(
+                &reused_out,
+                &pcm16_stereo_scalar_ref(&raw),
+                &format!("reused short {frames}"),
+            );
+        }
+
+        // Appending to a non-empty output preserves earlier samples with and without spare capacity.
+        let append_raw = make_raw(53, -7_777);
+        let append_expected = pcm16_stereo_scalar_ref(&append_raw);
+        let prefix = [-0.75_f32, 0.25, 0.5];
+        for (cap, label) in [
+            (prefix.len(), "append_grow_no_spare"),
+            (prefix.len() + 32, "append_grow_short_spare"),
+            (prefix.len() + 64, "append_spare"),
+        ] {
+            let mut out = Vec::with_capacity(cap);
+            out.extend_from_slice(&prefix);
+            let p0 = out.as_ptr();
+            decode_pcm16_stereo_chunk(&append_raw, &mut out);
+            calls += 1;
+            if cap >= prefix.len() + 53 {
+                assert_eq!(out.as_ptr(), p0, "{label}: spare capacity must not realloc");
+            }
+            assert_f32_bits_eq(&out[..prefix.len()], &prefix, &format!("{label} prefix"));
+            assert_f32_bits_eq(&out[prefix.len()..], &append_expected, label);
+        }
+
+        let unres_raw = make_raw(1_000, 77);
+        let mut unres_out = Vec::new();
+        decode_pcm16_stereo_chunk(&unres_raw, &mut unres_out);
+        calls += 1;
+        assert_eq!(
+            unres_out.capacity(),
+            capacity_after_reserve(Vec::new(), 1_000),
+            "upfront reserve capacity"
+        );
+        assert_f32_bits_eq(
+            &unres_out,
+            &pcm16_stereo_scalar_ref(&unres_raw),
+            "unreserved 1000",
+        );
+
+        let c1 = PCM16_STEREO_AVX2_CALLS.with(std::cell::Cell::get);
+        assert_eq!(
+            c1 - c0,
+            if expect_avx2 { calls } else { 0 },
+            "AVX2 road dispatch count mismatch"
+        );
     }
 }

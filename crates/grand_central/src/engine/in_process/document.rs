@@ -68,6 +68,7 @@ pub(in crate::engine) struct InForce {
     pub(super) settles: bool,
     pub(super) lists: bool,
     pub(super) settles_alone: bool,
+    pub(super) counts_ended: bool,
     tells_ends: bool,
     tells_in_line: u64,
     tells_own: u64,
@@ -295,6 +296,7 @@ impl InForce {
         let hears = spec.engine().hears_untrued();
         let hears_beside_table = spec.engine().hears_beside_table();
         let tells_ends = spec.engine().hears().contains(EventKind::Completed);
+        let counts_ended = spec.engine().counting_ended().next().is_some();
         let needs = spec.needs();
         let seat_flags = spec.engine().seat_flags();
         let any_shadow = seat_flags & SHADOWS != 0;
@@ -361,6 +363,7 @@ impl InForce {
             settles,
             lists,
             settles_alone: settles && !lists,
+            counts_ended,
             tells_ends,
             tells_in_line: spec.generation(),
             tells_own: spec.generation(),

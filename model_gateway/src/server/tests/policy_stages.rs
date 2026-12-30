@@ -17,8 +17,8 @@ use super::super::{build_app_context, Extensions, ServerConfig};
 use crate::{
     app_context::AppContext,
     config::RouterConfig,
+    kv_events::{event_monitor::bench_support::IndexFeed, index_backend::KvIndex},
     middleware::scheduler::PRIORITY_HEADER,
-    policies::kv_index::{event_monitor::bench_support::IndexFeed, index_backend::KvIndex},
     routers::{
         common::{
             place_request::PROFILE_HEADER,
@@ -232,7 +232,7 @@ async fn the_start_takes_a_routing_key_and_a_shadow_beside_a_match() {
                     "match": { "model": "*", "prompt_tokens": { "min": 8 } },
                     "profile": "default",
                     "sessions": "sticky",
-                    "shadow": "twin",
+                    "compare": "twin",
                 },
                 { "match": { "model": "*" }, "profile": "default" },
             ],
@@ -576,7 +576,7 @@ async fn the_start_takes_a_match_by_a_requests_estimated_uncached_tokens() {
                 {
                     "match": { "model": "*", "uncached_tokens": { "min": BOUND } },
                     "profile": "default",
-                    "shadow": "twin",
+                    "compare": "twin",
                 },
                 last,
             ],

@@ -1,7 +1,7 @@
 # Grand Central: the target design of the policy spec
 
 **Main reads this target spec but for the keys and names below; [What changes against main](#what-changes-against-main) lists the changes, and main has made some already.**
-**Unread on main: `has-capacity.limits` and `candidate.in_flight` in a `decode` load limit.**
+**Unread on main: `candidate.in_flight` in a `decode` load limit.**
 
 Section 17 of [the design](design.md), on a page of its own.
 [The full spec in one file](full-spec.md) shows every key of the target spec at once.
@@ -927,7 +927,7 @@ It is taken once a call, ahead of the binding.
 | `sessions` | One rule of the block `sessions`, by its name. |
 | `labels` | The labels that a worker must carry to serve the binding's requests. |
 | `override` | Whether a request may name the profile that decides it: `locked` or `allowed`. |
-| `shadow` | A second profile that decides beside the live one. Its choice is only counted, and no request is sent twice. |
+| `compare` | A second profile that decides beside the live one. Its choice is only counted, and no request is sent twice. |
 | `canary` | A second profile that decides a share of the requests. Exactly one of `percent`, `tenants` and `header` chooses the share. |
 
 The rules:
@@ -1108,7 +1108,6 @@ The interfaces that a gateway or a plugin builds on stay.
 | Where the numbers stand | The gateway's flags or a worker's registration, a rule of `has-room`, and a load limit. | Load limits. Today's two defaults stay built in where a spec writes no limit on a load. |
 | A load limit's test | Each worker by itself, for the scheduler alone: a filter judges a worker by a rule of its own. | One test for both: the filter `has-capacity` reads the load limits too. |
 | Load limits and a scheduler | Load limits may stand with no scheduler. A scheduler needs a `sent.` metric, or `candidate.in_flight` on `single` or `prefill`, for each listed non-`encode` role. | Load limits may stand with no scheduler. |
-| `scheduler.mode` | A scheduler only counts until `mode: enforce` is written. | A scheduler that is written holds requests. |
 | Eviction | `preemptible` sets how far eviction reaches, and an embedded host requeues eligible requests before first byte. The SMG gateway and controller never requeue and read `always` as `before_first_byte`. | The gateway also puts a request evicted before its first byte back in its queue, and under `always` ends a started stream with an error. |
 | A rate limit | A named tenant may override any amount that its limit states. | A named tenant may override any of the six amounts. The rest come from the limit. |
 | A request of no tenant, at a rate limit | It counts under one shared fallback budget of the limit's default amounts (and tenants past 65,536 share another). | It counts under one budget that such requests share. |

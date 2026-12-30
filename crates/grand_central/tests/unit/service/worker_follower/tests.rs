@@ -55,7 +55,7 @@ use crate::{
     },
     stages::StageRegistry,
     store::{MemoryStore, Position, Reachability, WorkerFacts, WorkerStatus},
-    tests::logs::CapturedLogs,
+    tests::{logs::CapturedLogs, shutdown},
     worker_host::{tests::stand, Members, Objects},
 };
 
@@ -194,9 +194,7 @@ impl Serving {
             )]
             let task = tokio::spawn(async move {
                 controller
-                    .serve(async {
-                        let _ = stopped.await;
-                    })
+                    .serve(shutdown::requested(stopped))
                     .await
                     .unwrap();
             });
@@ -1524,9 +1522,7 @@ async fn an_mtls_replaced_session_warning_names_the_certificate_subject() {
     )]
     let task = tokio::spawn(async move {
         controller
-            .serve(async {
-                let _ = stopped.await;
-            })
+            .serve(shutdown::requested(stopped))
             .await
             .unwrap();
     });

@@ -1,3 +1,5 @@
+#[cfg(feature = "controller")]
+use std::time::Duration;
 use std::{mem, time::Instant};
 
 use crate::{
@@ -48,14 +50,16 @@ impl LeaseState {
     }
 }
 
-/// A record's stated overlap, or a decode side's issue in µs after its record's (capped at
-/// `u32::MAX`, which only dates its end earlier). One slot holds both: only a record states an
-/// overlap (`of_decodes` never does), and only a decode side is issued after its record.
+/// A record's stated overlap, or a decode side's issue/re-issue in µs after its record's (capped
+/// at `u32::MAX`, which only dates its end earlier). One slot holds all three: only a record
+/// states an overlap, and a decode issued via `issue_decode` never replays via its prefill.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PickExtra {
     Stated(Overlap),
     #[cfg(feature = "controller")]
     After([u8; 4]),
+    #[cfg(feature = "controller")]
+    Reissued([u8; 4]),
 }
 
 impl Default for PickExtra {
@@ -172,7 +176,7 @@ impl PickRecord {
 
 #[cfg(feature = "controller")]
 impl PickRecord {
-    const RESTORED: u8 = 1 << 3;
+    const RESTORED: u8 = 1 << 4;
 
     pub(crate) const fn restored(&self) -> bool {
         self.marks & Self::RESTORED != 0
@@ -187,7 +191,7 @@ impl PickRecord {
     pub(crate) const fn issued_after(&self) -> u64 {
         match self.stated {
             PickExtra::After(bytes) => u32::from_le_bytes(bytes) as u64,
-            PickExtra::Stated(_) => 0,
+            PickExtra::Stated(_) | PickExtra::Reissued(_) => 0,
         }
     }
 
@@ -198,6 +202,23 @@ impl PickRecord {
         }
     }
 }
+
+#[cfg(feature = "controller")]
+const _: () = {
+    const MARKS: [u8; 5] = [
+        PickRecord::BOOKED,
+        PickRecord::UNTAKEN,
+        PickRecord::ISSUE_COUNTED,
+        PickRecord::REPLAYED,
+        PickRecord::RESTORED,
+    ];
+    let (mut seen, mut at) = (0_u8, 0);
+    while at < MARKS.len() {
+        assert!(MARKS[at].is_power_of_two() && seen & MARKS[at] == 0);
+        seen |= MARKS[at];
+        at += 1;
+    }
+};
 
 /// Closed like [`LeaseRecord`]: a store's door takes one whole, and each writer states every field.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -230,12 +251,22 @@ impl DecodeSide {
         }
     }
 
-    /// A told, issued decode filed again by a dispatch to the pick's first target ends the send
-    /// that `lease_words::issued_again` counted at that dispatch's instant, so only it sets this.
+    /// A told, issued decode filed again by its own dispatch to the pick's first target, or by its
+    /// prefill's dispatch, ends the send that `lease_words::issued_again` counted at that dispatch.
     #[cfg(feature = "controller")]
-    pub(crate) fn replayed(mut self, side: Side, index: u8) -> Self {
-        if side == Side::Decode && index == 0 && !self.untold && self.state.is_issued() {
+    pub(crate) fn replayed(mut self, side: Side, index: u8, from: Instant, at: Instant) -> Self {
+        if self.untold || !self.state.is_issued() {
+            return self;
+        }
+        if side == Side::Decode && index == 0 {
             self.picked.marks |= PickRecord::REPLAYED;
+        } else if side == Side::Prefill {
+            if let Some(elapsed) = at.checked_duration_since(from) {
+                let bytes = u32::try_from(elapsed.as_micros())
+                    .unwrap_or(u32::MAX)
+                    .to_le_bytes();
+                self.picked.stated = PickExtra::Reissued(bytes);
+            }
         }
         self
     }
@@ -246,6 +277,18 @@ impl DecodeSide {
             return (self.picked.marks & PickRecord::REPLAYED != 0).then_some(at);
         }
         None
+    }
+
+    #[cfg(feature = "controller")]
+    pub(crate) fn reissued_at(self, issued_at: Instant) -> Option<Instant> {
+        if self.target_index != 0 {
+            return None;
+        }
+        let PickExtra::Reissued(bytes) = self.picked.stated else {
+            return None;
+        };
+        let micros = u64::from(u32::from_le_bytes(bytes));
+        issued_at.checked_add(Duration::from_micros(micros))
     }
 
     /// A dispatch on the side settles its session's claim by the side's own verdict, never the
@@ -339,13 +382,17 @@ impl Sides {
 
     #[cfg(feature = "controller")]
     pub(crate) fn place_of(&self, page: &Self, side: Side) -> Option<u8> {
-        let own = match page.decode {
+        let index = |sides: &Self| match sides.decode {
             Some(decode) if side == Side::Decode => decode.target_index,
-            _ => page.record.lease.target_index,
+            _ => sides.record.lease.target_index,
         };
-        let named = page.target_of(side, own)?;
-        let mut places = (0..).map_while(|at| Some((at, self.target_of(side, at)?)));
-        places.find_map(|(at, held)| (held == named).then_some(at))
+        let named = page.target_of(side, index(page))?;
+        let held = index(self);
+        if self.target_of(side, held) == Some(named) {
+            return Some(held);
+        }
+        let mut places = 0..u8::try_from(MAX_TARGETS).unwrap_or(u8::MAX);
+        places.find(|&at| self.target_of(side, at) == Some(named))
     }
 
     /// The lease on `side` and that side's state; a pair's lease answers `None` for a side other
@@ -370,7 +417,10 @@ impl Sides {
         };
         let abandoned = |state| state == LeaseState::Released(ReleaseReason::Abandoned);
         let named = match (dispatch.side, self.decode) {
-            (Side::Decode, Some(decode)) => abandoned(decode.state),
+            (Side::Decode, Some(decode)) => {
+                abandoned(decode.state)
+                    || (decode.state.is_chosen() && abandoned(self.record.state))
+            }
             (Side::Prefill, _) | (_, None) => abandoned(self.record.state),
             _ => false,
         };
@@ -592,7 +642,7 @@ impl Sides {
         #[cfg(feature = "controller")]
         let stated = match self.record.picked.stated {
             PickExtra::Stated(stated) => stated,
-            PickExtra::After(_) => Overlap::NONE,
+            PickExtra::After(_) | PickExtra::Reissued(_) => Overlap::NONE,
         };
         #[cfg(not(feature = "controller"))]
         let PickExtra::Stated(stated) = self.record.picked.stated;

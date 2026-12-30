@@ -66,7 +66,8 @@ pub async fn run_ws_proxy_on_send(
     on_send();
     let (upstream_ws, _response) = tokio::time::timeout(
         std::time::Duration::from_secs(10),
-        tokio_tungstenite::connect_async_tls_with_config(request, None, false, Some(connector)),
+        // Avoid ~40 ms Nagle / delayed-ACK stalls on small audio and control frames.
+        tokio_tungstenite::connect_async_tls_with_config(request, None, true, Some(connector)),
     )
     .await
     .map_err(|_| anyhow::anyhow!("upstream WebSocket connect timed out after 10s"))??;

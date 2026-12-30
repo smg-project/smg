@@ -196,6 +196,8 @@ impl ListCell {
         workers: &Arc<[Arc<dyn Worker>]>,
         worker: &Arc<dyn Worker>,
     ) -> Option<usize> {
+        #[cfg(all(test, feature = "follower"))]
+        PLACE_SEARCHES.set(PLACE_SEARCHES.get() + 1);
         if workers.len() > WALKED {
             return self.looked_up(workers, worker);
         }
@@ -479,6 +481,9 @@ impl InProcess {
         0
     }
 }
+
+#[cfg(all(test, feature = "follower"))]
+thread_local!(pub(super) static PLACE_SEARCHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) });
 
 #[cfg(test)]
 #[path = "../../../tests/unit/engine/in_process/lists/tests.rs"]

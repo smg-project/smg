@@ -25,8 +25,8 @@ use crate::{
         handshake::EngineCoreReadyResponse,
         vllm::{
             output::{
-                decode_engine_core_outputs, DpControlMessage, EngineCoreFinishReason,
-                EngineCoreOutput, EngineCoreOutputs,
+                decode_engine_core_outputs, decode_packed_engine_core_outputs, DpControlMessage,
+                EngineCoreFinishReason, EngineCoreOutput, EngineCoreOutputs,
             },
             request::{EngineCoreRequest, EngineCoreRequestType, UtilityCall},
             stats::SchedulerStats,
@@ -85,17 +85,20 @@ impl EngineOutput for EngineCoreOutput {
     }
 }
 
-/// How the engine reads prompt token ids, told by the release its ready response reports; a version
-/// naming no release keeps the list, and one above 0.35 is sent the 0.34 array.
+/// The engine's positional layouts, told by the release its ready response reports: how it reads
+/// prompt token ids, and where it puts sample logprobs. A version naming no release keeps the list,
+/// and one above 0.36 is served as 0.36.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum VllmLayout {
     #[default]
     TokenList,
     TokenArray,
+    /// The array, and each batch's logprobs in its one `packed_logprobs`.
+    PackedLogprobs,
 }
 
 impl VllmLayout {
-    const NEWEST_READ: (u32, u32) = (0, 35);
+    const NEWEST_READ: (u32, u32) = (0, 36);
 
     /// `None` for a version that names no release (a source tree reports `dev`).
     fn release(version: &str) -> Option<(u32, u32)> {
@@ -108,6 +111,7 @@ impl VllmLayout {
 
     fn of_release(version: &str) -> Self {
         match Self::release(version) {
+            Some(release) if release >= (0, 36) => Self::PackedLogprobs,
             Some(release) if release >= (0, 34) => Self::TokenArray,
             _ => Self::TokenList,
         }
@@ -194,10 +198,11 @@ impl EngineProtocol for VllmProtocol {
             warn!(
                 vllm_version = version,
                 "the engine's vLLM release is above {major}.{minor}, the newest whose \
-                 add-request this client was read against, and is sent the add-request of \
-                 {major}.{minor}: if the release changed it, the first request the engine \
-                 cannot decode ends its input thread and every later request fails; serve it \
-                 with a servicer release that knows it"
+                 add-request and outputs this client was read against, and is served in the \
+                 form of {major}.{minor}: if the release changed the add-request, the first \
+                 request the engine cannot decode ends its input thread and every later request \
+                 fails; if it moved an output field, no reply is read; serve it with a servicer \
+                 release that knows it"
             );
         }
         VllmLayout::of_release(version)
@@ -235,8 +240,12 @@ impl EngineProtocol for VllmProtocol {
         )))
     }
 
-    fn decode_batch(frames: &[Bytes], _layout: &VllmLayout) -> Result<EngineBatch<Self::Output>> {
-        match decode_engine_core_outputs(frames)? {
+    fn decode_batch(frames: &[Bytes], layout: &VllmLayout) -> Result<EngineBatch<Self::Output>> {
+        let decoded = match layout {
+            VllmLayout::PackedLogprobs => decode_packed_engine_core_outputs(frames)?,
+            VllmLayout::TokenList | VllmLayout::TokenArray => decode_engine_core_outputs(frames)?,
+        };
+        match decoded {
             EngineCoreOutputs::RequestBatch(batch) => Ok(EngineBatch {
                 engine_index: batch.engine_index,
                 outputs: batch
@@ -512,7 +521,8 @@ mod tests {
             ("0.34.0rc1", VllmLayout::TokenArray),
             ("0.34.0.dev12+gabc", VllmLayout::TokenArray),
             ("0.35.0", VllmLayout::TokenArray),
-            ("1.0.0", VllmLayout::TokenArray),
+            ("0.36.0rc1.dev845+g22b45754a", VllmLayout::PackedLogprobs),
+            ("1.0.0", VllmLayout::PackedLogprobs),
             ("dev", VllmLayout::TokenList),
             ("tokenspeed-0.1.1", VllmLayout::TokenList),
             ("trtllm-1.4.0", VllmLayout::TokenList),

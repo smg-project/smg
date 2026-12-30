@@ -31,7 +31,11 @@ fn proto_mirrors() -> Vec<ProtoMirror> {
         ProtoMirror {
             message: "LoadRow",
             record: load_row_record(),
-            host_only: &["resident_counted", "queue_complete"],
+            host_only: &[
+                "resident_counted",
+                "queue_complete",
+                "lone_estimate_lead_ms",
+            ],
             wire_only: &[],
             wire: &[
                 ("running", Type::Uint32),
@@ -71,6 +75,7 @@ fn proto_mirrors() -> Vec<ProtoMirror> {
                 "engine",
                 "decode_slot",
                 "load_publication",
+                "running_window",
             ],
             wire_only: affinity_record(),
             wire: &[
@@ -630,6 +635,26 @@ fn the_named_worker_field_is_pinned() {
         .collect();
     let pinned = ("named_worker".to_owned(), 8, Type::Uint32, true);
     assert_eq!(found, [pinned], "the named worker's field moved");
+}
+
+#[test]
+fn the_canary_ring_positions_field_is_pinned() {
+    let set = compile_protocol().expect("protoc compiles the two protocol files");
+    let controller =
+        file(&set, CONTROLLER_PROTO).expect("the controller file is in the descriptor set");
+    let request = message(controller, "DecideRequest").expect("the request is a message");
+    let found: Vec<(String, i32, Type, bool, bool)> = fields(request)
+        .into_iter()
+        .filter(|(name, _, _, _, _)| name == "canary_ring_positions")
+        .collect();
+    let pinned = (
+        "canary_ring_positions".to_owned(),
+        14,
+        Type::Fixed64,
+        true,
+        false,
+    );
+    assert_eq!(found, [pinned], "the canary ring positions field moved");
 }
 
 /// `gateways` is optional: absent means the controller states no count, a stated 0 means it holds
@@ -1242,6 +1267,8 @@ const REPLICA_FIELDS: &[(&str, &[ReplicaField])] = &[
             ("last_applied_term", 5, Type::Uint64),
             ("settings_digest", 6, Type::Bytes),
             ("rate_limit_copies", 7, Type::Bool),
+            ("last_applied_acquired_at_micros", 8, Type::Uint64),
+            ("last_applied_acquired_by", 9, Type::String),
         ],
     ),
     (

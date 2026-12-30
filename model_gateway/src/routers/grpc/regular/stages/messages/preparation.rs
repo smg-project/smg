@@ -5,7 +5,6 @@ use openai_protocol::{
     messages::CreateMessageRequest,
     profile::ProviderProfile,
 };
-use tracing::{error, warn};
 
 use crate::routers::{
     common::snapshot::RoutingPool,
@@ -107,11 +106,10 @@ impl MessagePreparationStage {
                     // Only a refusal typed as the request's own gets WARN and the mark; other
                     // failures keep ERROR and stay unmarked.
                     let refused = e.is_refusal();
-                    if refused {
-                        warn!(function = "MessagePreparationStage::execute", error = %e, "Failed to process messages");
-                    } else {
-                        error!(function = "MessagePreparationStage::execute", error = %e, "Failed to process messages");
-                    }
+                    e.log(
+                        "MessagePreparationStage::execute",
+                        "Failed to process messages",
+                    );
                     let answer = e.answer();
                     return Err(if refused {
                         utils::reported(answer)
@@ -195,7 +193,10 @@ impl MessagePreparationStage {
                     == Some(false)
             },
             request.is_stream(),
-            &processed_messages.text,
+            ctx.state
+                .replay_turn
+                .as_deref()
+                .unwrap_or(&processed_messages.text),
             !matches!(tool_call_constraint, Ok(symphony::Prepared::None)),
             &stop_decoder,
         );

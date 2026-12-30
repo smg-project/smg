@@ -57,7 +57,7 @@ fn the_profiles_one_models_requests_reach_read_a_ring_alike_beside_a_request_mat
     assert_eq!(lacks_in(&apart, &lender), refused("zone"));
     assert_eq!(lacks_in(&apart, &stock), None);
     let shadowed = r#"{"match":{"model":"m","prompt_tokens":{"min":1}},"profile":"ring",
-          "shadow":"zone"},
+          "compare":"zone"},
         {"match":{"model":"m"},"profile":"first"}"#;
     assert_eq!(lacks(shadowed, &[("ring", heads), ("zone", heads)]), None);
     let other = [("ring", heads), ("zone", key)];
@@ -88,29 +88,25 @@ fn the_profiles_one_models_requests_reach_read_a_ring_alike_beside_a_request_mat
         let apart = deep(with_presets(one_model, &[("ring", heads)]), "zone");
         assert_eq!(lacks_in(&apart, &by_calls), None);
     }
-    // Frame validation rejects a canary's own ring place earlier, even without request matching.
     let canary = r#"{"match":{"model":"m","prompt_tokens":{"min":1}},"profile":"ring",
           "canary":{"profile":"zone","percent":5}},
         {"match":{"model":"m"},"profile":"first"}"#;
     assert_eq!(lacks(canary, &[("ring", heads), ("zone", heads)]), None);
     let other = [("ring", heads), ("zone", key)];
-    let by_canary = lacks(canary, &other);
     let own = "a canary profile that reads a hash ring by a place of its own";
-    assert_eq!(
-        by_canary,
-        Some(("bindings[0].canary.profile".to_owned(), own))
-    );
+    let by_canary = Some(("bindings[0].canary.profile".to_owned(), own));
+    assert_eq!(lacks(canary, &other), None, "stock");
     assert_eq!(lent(canary, &other), by_canary, "the lender");
     let deeper = deep(with_presets(canary, &[("ring", heads)]), "zone");
-    assert_eq!(lacks_in(&deeper, &stock), by_canary);
+    assert_eq!(lacks_in(&deeper, &stock), None, "stock deeper");
     assert_eq!(lacks_in(&deeper, &lender), by_canary, "the lender");
     #[cfg(feature = "in-process")]
     {
         let by_calls = StageRegistry::builtin()
             .lending_rings()
             .asking_by_placing_calls();
-        assert_eq!(over(&by_calls, canary, &other), by_canary, "the sum");
-        assert_eq!(lacks_in(&deeper, &by_calls), by_canary, "the sum");
+        assert_eq!(over(&by_calls, canary, &other), None, "the sum");
+        assert_eq!(lacks_in(&deeper, &by_calls), None, "the sum");
     }
     const PAIRS: &str = concat!(
         "a pair's side whose profile reads a hash ring by another rule than its other ",
@@ -179,16 +175,16 @@ fn the_profiles_one_models_requests_reach_read_a_ring_alike_beside_a_request_mat
     }
     // A side's shadow cannot read a ring here. This error takes precedence over conflicting rules.
     const SHADOWED: &str = concat!(
-        "a pair's side whose shadow reads a hash ring in a document that matches by a ",
+        "a pair's side whose compare profile reads a hash ring in a document that matches by a ",
         "fact of the request"
     );
     let own = r#""prefill":"ring","decode":"second""#;
     let shadowed = format!(
         r#"{{"match":{{"model":"m","prompt_tokens":{{"min":1}}}},"plan":"pd-pair",
-            "profile":{{{own}}},"shadow":{{"decode":"zone"}}}},
+            "profile":{{{own}}},"compare":{{"decode":"zone"}}}},
            {{"plan":"pd-pair","profile":{{{own}}}}}"#
     );
-    let path = Some(("bindings[0].shadow.decode".to_owned(), SHADOWED));
+    let path = Some(("bindings[0].compare.decode".to_owned(), SHADOWED));
     for host in [&says, &lends] {
         for zone in [heads, key] {
             let document = with_presets(&shadowed, &[("ring", heads), ("zone", zone)]);
@@ -278,7 +274,7 @@ fn one_profile_that_reads_a_ring_stands_beside_a_request_match() {
     assert_eq!(lacks(&bound, &ahead), second_at("ring"));
     let twice = [by_key, ("zone", "consistent_hashing")];
     assert_eq!(lacks(&bound, &twice), second_at("zone"));
-    let shadowed = format!(r#"{},"shadow":"ring"}}"#, &sized[..sized.len() - 1]);
+    let shadowed = format!(r#"{},"compare":"ring"}}"#, &sized[..sized.len() - 1]);
     assert_eq!(lacks(&shadowed, &[by_heads]), None);
     assert_eq!(
         lacks(&shadowed, &[by_heads, ("zone", "prefix_hash")]),
@@ -501,7 +497,7 @@ fn the_lent_ring_places_a_matched_models_one_ring_profile() {
     let live = spec(r#""profile":"ring""#);
     assert_eq!(held(&live, &lending), None);
     assert_eq!(held(&live, &StageRegistry::builtin()), Some(true));
-    let shadow = spec(r#""profile":"plain","shadow":"ring""#);
+    let shadow = spec(r#""profile":"plain","compare":"ring""#);
     assert_eq!(held(&shadow, &lending), Some(true));
     assert_eq!(held(&shadow, &StageRegistry::builtin()), Some(true));
 }

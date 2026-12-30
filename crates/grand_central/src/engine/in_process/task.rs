@@ -1,12 +1,12 @@
-//! Engine upkeep, deferred order wakes, registry events and load publications share one task, so a
-//! slow wake or a stage that blocks on a report delays all four.
+//! Engine upkeep, its early check, deferred order wakes, registry events and load publications share
+//! one task, so a slow wake or a stage that blocks on a report delays all five.
 
 use std::{
     fmt,
     future::pending,
     panic::{catch_unwind, AssertUnwindSafe},
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc,
     },
     time::{Duration, Instant},
@@ -14,7 +14,7 @@ use std::{
 
 use arc_swap::{ArcSwapOption, Guard};
 use parking_lot::Mutex;
-use smg_worker::load::state::{LoadReceiver, LoadSnapshot};
+use smg_worker::load::state::{published_loads, LoadReceiver, LoadSnapshot};
 use tokio::{
     sync::Notify,
     time::{self, MissedTickBehavior},
@@ -34,6 +34,8 @@ use crate::{
 };
 
 const UPKEEP: Duration = Duration::from_secs(1);
+const RECHECK: Duration = Duration::from_millis(100);
+const UNSEEN: u64 = u64::MAX;
 
 /// `Some((gen, list_rev))` when kept for one controller generation and worker-list revision;
 /// `None` when shared across generations by the gateway's own task.
@@ -57,9 +59,14 @@ impl KeptLoad {
 
 #[derive(Default)]
 pub(super) struct Loads {
-    feed: Mutex<(u64, Option<LoadReceiver>)>,
+    feed: Mutex<(u64, u64, Option<LoadReceiver>)>,
     newest: ArcSwapOption<KeptLoad>,
     has_loads: AtomicBool,
+    /// Complete-rank sample high-water mark in microseconds on `InProcess::clock`.
+    pub(super) latest_sample: AtomicU64,
+    /// A `published_loads()` value read before the borrow and stored after `newest`, under `feed`;
+    /// `UNSEEN` after a hand-over or a clear. Compare it for equality only.
+    seen_published: AtomicU64,
 }
 
 impl fmt::Debug for Loads {
@@ -89,26 +96,50 @@ impl Loads {
 
     fn hand_over(&self, loads: LoadReceiver) {
         let mut feed = self.feed.lock();
-        *feed = (feed.0 + 1, Some(loads));
+        *feed = (feed.0 + 1, feed.1 + 1, Some(loads));
+        self.seen_published.store(UNSEEN, Ordering::Release);
     }
 
     pub(super) fn handed_again(&self) {
         self.feed.lock().0 += 1;
     }
 
-    fn handed_past(&self, taken: u64) -> Option<(u64, Option<LoadReceiver>)> {
+    fn handed_past(&self, taken: u64) -> Option<(u64, u64, Option<LoadReceiver>)> {
         let feed = self.feed.lock();
         (feed.0 != taken).then(|| feed.clone())
     }
 
-    /// Finish `tell` before exposing the snapshot through `newest`.
-    fn keep(&self, feed: Option<&mut LoadReceiver>, tell: impl FnOnce(&Arc<LoadSnapshot>)) {
+    /// Finish `tell` before exposing the snapshot through `newest`, and publish `newest` before
+    /// `seen_published` so readers never observe an older snapshot after acknowledgment.
+    fn keep(
+        &self,
+        feed_gen: u64,
+        feed: Option<&mut LoadReceiver>,
+        tell: impl FnOnce(&Arc<LoadSnapshot>),
+    ) {
         if let Some(feed) = feed {
+            #[cfg(test)]
+            tests::run_at_the_borrow();
+            let published = published_loads();
             let newest = Arc::clone(&feed.borrow_and_update());
+            // Checked after the borrow: a feed replaced before it may hold a report newer than its
+            // replacement's, and `tell` would move the credit rows past that feed's reports.
+            if self.feed.lock().1 != feed_gen {
+                return;
+            }
             tell(&newest);
-            self.has_loads.store(true, Ordering::Release);
-            self.newest.store(Some(Arc::new(KeptLoad(None, newest))));
+            let current = self.feed.lock();
+            if current.1 == feed_gen {
+                self.has_loads.store(true, Ordering::Release);
+                self.newest.store(Some(Arc::new(KeptLoad(None, newest))));
+                self.seen_published.store(published, Ordering::Release);
+            }
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn seen_published(&self) -> u64 {
+        self.seen_published.load(Ordering::Acquire)
     }
 
     /// `InProcess::apply` stores the new document before `Applied::next` calls `clear_kept`, and
@@ -135,8 +166,10 @@ impl Loads {
     pub(super) fn clear_kept(&self) {
         let mut feed = self.feed.lock();
         feed.0 += 1;
+        feed.1 += 1;
         self.has_loads.store(false, Ordering::Release);
         self.newest.store(None);
+        self.seen_published.store(UNSEEN, Ordering::Release);
     }
 }
 
@@ -217,6 +250,28 @@ impl InProcess {
         let _swept = self.held(|| self.sweep(now));
     }
 
+    /// Each loop that drives an engine calls [`Self::recheck`] at this tick.
+    pub(crate) fn recheck_tick() -> time::Interval {
+        let mut tick = time::interval_at(time::Instant::now() + RECHECK, RECHECK);
+        tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        tick
+    }
+
+    /// While a request waits, the admission's sweep and the tickets' sweep behind it run ahead of
+    /// the upkeep, which keeps the rate limits' counters and the host count.
+    pub(crate) fn recheck(&self) {
+        if self.tickets.any_waits() {
+            let now = time::Instant::now().into_std();
+            let _checked = self.held(|| {
+                let document = self.in_force();
+                let admitted = document.spec.engine().admitted();
+                let swept = admitted.map(|admitted| admitted.swept_as(true, &self.clock, now));
+                self.note_upkeep(swept.as_ref().map_or(0, |(_, faults)| *faults));
+                self.tickets.sweep(&*document, now);
+            });
+        }
+    }
+
     pub(crate) fn reported(&self, loads: &Arc<LoadSnapshot>, now: Instant) {
         let _restated = self.held(|| self.admitted_loads(loads, now));
     }
@@ -234,23 +289,31 @@ impl InProcess {
         // and let a host decide first after yielding once.
         let mut tick = time::interval_at(time::Instant::now() + UPKEEP, UPKEEP);
         tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
-        let (mut taken, mut feed) = (0, None);
+        let mut recheck = Self::recheck_tick();
+        let (mut taken, mut feed_gen, mut feed) = (0, 0, None);
         let mut members = None;
         let mut told = SignalCells::default();
         let wake_orders = self.ticket_wake();
-        self.step(&upkeep, &mut members, &mut told, &mut taken, &mut feed);
+        self.step(
+            &upkeep,
+            &mut members,
+            &mut told,
+            (&mut taken, &mut feed_gen),
+            &mut feed,
+        );
         loop {
             tokio::select! {
                 _ = tick.tick() => {
-                    self.step(&upkeep, &mut members, &mut told, &mut taken, &mut feed);
+                    self.step(&upkeep, &mut members, &mut told, (&mut taken, &mut feed_gen), &mut feed);
                 }
+                _ = recheck.tick() => self.recheck(),
                 () = wake_orders.notified() => {
                     let now = time::Instant::now().into_std();
                     self.wake_tickets(now);
                 }
                 went_on = published(feed.as_mut()) => {
                     if went_on {
-                        self.keep_loads(&mut members, &mut told, feed.as_mut());
+                        self.keep_loads(&mut members, &mut told, feed_gen, feed.as_mut());
                     } else {
                         feed = None;
                     }
@@ -264,20 +327,24 @@ impl InProcess {
         &self,
         members: &mut Option<Follow>,
         told: &mut SignalCells,
+        feed_gen: u64,
         feed: Option<&mut LoadReceiver>,
     ) {
         let uses = self.uses_loads();
-        let tell = |newest: &_| {
+        let tell = |newest: &Arc<LoadSnapshot>| {
             if uses {
                 self.tell_loads(members, told, newest);
             }
+            if let Some(at) = newest.latest_complete_at() {
+                self.advance_latest_sample(self.clock.micros(at));
+            }
         };
-        self.loads.keep(feed, tell);
+        self.loads.keep(feed_gen, feed, tell);
     }
 
     fn uses_loads(&self) -> bool {
         let document = self.document.load();
-        document.reads_loads || document.spec.engine().keeps_loads()
+        document.reads_loads || document.counts_ended || document.spec.engine().keeps_loads()
     }
 
     /// Read the handover before following the registry, but deliver reports afterward; `apply`
@@ -287,7 +354,7 @@ impl InProcess {
         upkeep: &impl Fn(Instant),
         members: &mut Option<Follow>,
         told: &mut SignalCells,
-        taken: &mut u64,
+        (taken, feed_gen): (&mut u64, &mut u64),
         feed: &mut Option<LoadReceiver>,
     ) {
         let now = time::Instant::now().into_std();
@@ -295,8 +362,8 @@ impl InProcess {
         let handed = self.loads.handed_past(*taken);
         let again = self.follow_registry(members);
         if let Some(handed) = handed {
-            (*taken, *feed) = handed;
-            self.keep_loads(members, told, feed.as_mut());
+            (*taken, *feed_gen, *feed) = handed;
+            self.keep_loads(members, told, *feed_gen, feed.as_mut());
         } else if again && self.uses_loads() {
             if let Some(newest) = self.loads.kept() {
                 self.tell_loads(members, told, &newest);

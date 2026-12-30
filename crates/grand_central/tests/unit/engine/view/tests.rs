@@ -35,14 +35,14 @@ fn health_flags_compose_into_the_two_routability_reads() {
 
 #[test]
 #[expect(clippy::print_stdout, reason = "the case reports the candidate layout")]
-fn a_candidate_row_is_two_lines_and_its_affinity_facts_20_bytes() {
+fn a_candidate_row_is_two_lines_and_its_affinity_facts_24_bytes() {
     // The pin is exact, 128 bytes at a 64-byte alignment; a change must be checked against the
     // decision bench (`benches/decision.rs`).
     let size = size_of::<Candidate>();
     let alignment = align_of::<Candidate>();
     println!("Candidate size {size} bytes, alignment {alignment} bytes");
     assert_eq!((size, alignment), (128, 64));
-    assert_eq!(size_of::<AffinityFacts>(), 20);
+    assert_eq!(size_of::<AffinityFacts>(), 24);
 }
 
 #[test]
@@ -89,7 +89,7 @@ fn a_requests_facts_take_the_pinned_bytes() {
 }
 
 #[test]
-fn a_candidate_rows_fields_take_119_bytes() {
+fn a_candidate_rows_fields_take_123_bytes() {
     // The row is written once per candidate per decision, so what its
     // fields take is a cost every policy pays. The alignment leaves
     // spare bytes, so the row's size no longer says it, and a field
@@ -123,6 +123,7 @@ fn a_candidate_rows_fields_take_119_bytes() {
         load_sampled_at_micros,
         decode_slot,
         load_publication,
+        running_window,
         session_hit,
         session_in_flight,
         pair_class,
@@ -137,7 +138,7 @@ fn a_candidate_rows_fields_take_119_bytes() {
         key,
         engine,
     );
-    assert_eq!(ends.into_iter().max(), Some(119));
+    assert_eq!(ends.into_iter().max(), Some(123));
 }
 
 #[test]

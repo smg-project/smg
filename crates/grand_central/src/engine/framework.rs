@@ -12,6 +12,7 @@ use std::{
 
 use rustc_hash::FxHashMap;
 
+use self::builder::SentOf;
 #[cfg(feature = "in-process")]
 use super::{
     decision::PairFallback,
@@ -19,8 +20,6 @@ use super::{
     records::{PoolRecords, RowWords},
     RefusedPlaces,
 };
-#[cfg(feature = "in-process")]
-use crate::policies::cache_aware::DEFAULT_THRESHOLD;
 use crate::{
     document::spec::{Assignment, Needs},
     engine::{
@@ -46,7 +45,7 @@ use crate::{
     },
     stages::{
         filters::{retain_has_room_with_healthy, Healthy, NotTried, RowTests},
-        lifecycle::Lifecycle,
+        lifecycle::{sized_plugins_of, Lifecycle},
         pickers::{draw_four_alike, push_drawn, push_turn, target_of, Best},
         scorers::{FewestSessions, LeastRequests},
     },
@@ -55,6 +54,11 @@ use crate::{
         lease::{EventKind, EventSet},
     },
     Draw,
+};
+#[cfg(feature = "in-process")]
+use crate::{
+    policies::cache_aware::DEFAULT_THRESHOLD,
+    stages::{filters::reads_running_window, lifecycle::forwarding_graph},
 };
 
 #[cfg(feature = "in-process")]
@@ -140,6 +144,14 @@ pub trait Filter: Any + Send + Sync + Debug {
     fn needs(&self) -> Needs {
         Needs::default()
     }
+
+    /// Whether a shared plugin behind this filter reads prompt sizes from lease events.
+    fn sizes_leases(&self) -> bool {
+        false
+    }
+
+    #[doc(hidden)]
+    fn plugins_of(&self, _visit: &mut dyn FnMut(usize, bool)) {}
 
     /// The per-decision scope this stage reads, if it holds one.
     fn scope(&self) -> Option<&dyn DecisionScope> {
@@ -408,6 +420,11 @@ pub trait Scorer: Lifecycle + Debug {
     fn reads_session_pins(&self) -> bool {
         false
     }
+
+    /// Whether this scorer or a shared plugin behind it reads prompt sizes from lease events.
+    fn sizes_leases(&self) -> bool {
+        self.needs().prompt_size && self.hears().intersects(EventSet::LEASE)
+    }
 }
 
 /// Two counts over the survivors a picker's narrowing reordered, not a list
@@ -587,6 +604,11 @@ pub trait Picker: Lifecycle + Debug {
     /// What the host must feed for this picker to mean anything.
     fn needs(&self) -> Needs {
         Needs::default()
+    }
+
+    /// Whether this picker or a shared plugin behind it reads prompt sizes from lease events.
+    fn sizes_leases(&self) -> bool {
+        self.needs().prompt_size && self.hears().intersects(EventSet::LEASE)
     }
 
     /// As [`Scorer::reads_request`], for a picker: whether it reads a fact of the request it picks
@@ -798,9 +820,17 @@ impl Profile {
             sent: needs.affinity && needs.sent_prefixes,
             sent_alone: self.reads_sent_alone(),
             tree_alone: self.reads_tree_alone(),
+            sizes_sends: false,
             accounting: 0,
             held,
         }
+    }
+
+    pub(super) fn sized_plugins(&self, f: &mut dyn FnMut(usize)) {
+        for w in &self.scorers {
+            sized_plugins_of(&*w.scorer, f);
+        }
+        sized_plugins_of(&*self.picker, f);
     }
 
     /// Whether any stage holds a [`DecisionScope`].
@@ -4575,7 +4605,7 @@ impl Engine {
         }
     }
 
-    pub(crate) fn leave_unasked(&mut self, sent_of: &[Option<usize>]) {
+    pub(crate) fn leave_unasked(&mut self, sent_of: &[SentOf]) {
         let only_scores = |stage: &WeightedScorer| {
             let scorer = &stage.scorer;
             scorer.name() == ONLY_SCORES
@@ -4588,7 +4618,7 @@ impl Engine {
         let profiles = self.profiles.iter().zip(sent_of);
         for (unasked, (profile, sent)) in self.unasked.iter_mut().zip(profiles) {
             *unasked = PICKS_BY_NO_SCORE.contains(&profile.picker.name())
-                && sent.is_none()
+                && sent.credit().is_none()
                 && profile.scorers.iter().all(only_scores);
         }
     }
@@ -4920,6 +4950,7 @@ fn run_drawn_written<const AGAIN: bool, const IMPLICIT_HEALTHY: bool>(
     fixed: &[Candidate],
     rows: &mut [Candidate],
     write: &mut dyn FnMut(&Candidate, &mut Candidate),
+    on_fallback: &mut dyn FnMut(),
     cx: &Constraints<'_>,
     buf: &mut Buffers,
 ) -> Decision {
@@ -5139,6 +5170,7 @@ fn run_drawn_written<const AGAIN: bool, const IMPLICIT_HEALTHY: bool>(
     }
     #[cfg(test)]
     DRAWN_FALLBACK_SCANS.with(|scans| scans.set(scans.get() + 1));
+    on_fallback();
     let reported = if buf.before_soft.is_empty() && buf.kept.is_empty() {
         let mut reported = true;
         for (row, fixed) in rows.iter_mut().zip(fixed) {
@@ -5657,6 +5689,7 @@ pub(crate) struct NamedBy {
     pub(crate) sent: bool,
     pub(crate) sent_alone: bool,
     pub(crate) tree_alone: bool,
+    pub(crate) sizes_sends: bool,
     pub(crate) accounting: u32,
     held: Held,
 }
@@ -5949,6 +5982,7 @@ pub struct Engine {
     #[cfg(feature = "in-process")]
     some_stand: [bool; 2],
     seat_flags: u8,
+    canary_places_apart: bool,
     explain_sample: u32,
     #[cfg(feature = "follower")]
     host_holds: bool,
@@ -5964,7 +5998,7 @@ pub struct Engine {
     #[cfg(feature = "in-process")]
     tenant_bands: Option<Arc<TenantBands>>,
     #[cfg(feature = "in-process")]
-    sent_of: Vec<Option<usize>>,
+    sent_of: Vec<SentOf>,
     #[cfg(feature = "in-process")]
     sent_born: Vec<u64>,
     #[cfg(feature = "in-process")]
@@ -6342,7 +6376,8 @@ impl Marks {
             0
         };
         let weighing = |stage: &WeightedScorer| stage.scorer.balances_load_against_affinity();
-        let weighs = if profile.scorers.iter().any(weighing) {
+        let own = profile.filters.iter().any(|f| vetoed::is_limits(&**f));
+        let weighs = if !own && profile.scorers.iter().any(weighing) {
             Self::WEIGHS
         } else {
             0
@@ -7361,6 +7396,8 @@ impl Engine {
             needs.is_some_and(|needs| needs.ring)
         });
         let plans = profiles.iter().map(StagePlan::of).collect();
+        #[cfg(feature = "in-process")]
+        let window = (profiles.iter().flat_map(|p| &p.filters)).any(|f| reads_running_window(&**f));
         Self {
             #[cfg(feature = "in-process")]
             born: vec![generation; profiles.len()],
@@ -7447,6 +7484,7 @@ impl Engine {
             #[cfg(feature = "in-process")]
             some_stand: if rows_stand { [false; 2] } else { some_stand },
             seat_flags: u8::from(shadows) * SHADOWS,
+            canary_places_apart: false,
             explain_sample: 0,
             #[cfg(feature = "follower")]
             host_holds: false,
@@ -7474,7 +7512,7 @@ impl Engine {
             #[cfg(feature = "in-process")]
             stage_table: None,
             #[cfg(feature = "in-process")]
-            front_rows: RowWords::said(needs.active_sessions, true),
+            front_rows: RowWords::said(needs.active_sessions, true, window),
             hears,
             stages_hear,
         }
@@ -7558,7 +7596,7 @@ impl Engine {
         self.sent_credits[at].settings
     }
 
-    #[cfg(feature = "controller")]
+    #[cfg(feature = "in-process")]
     fn sent_counts_ended_at(&self, at: usize) -> bool {
         self.sent_counts_ended
             .get(at)
@@ -7577,7 +7615,7 @@ impl Engine {
     /// Its caller calls it before this engine takes a decision or a word: what a replaced object
     /// held until then is let go.
     #[cfg(feature = "in-process")]
-    pub(crate) fn keep_from(&mut self, standing: &Engine, same: impl Fn(&str) -> bool) {
+    pub(crate) fn keep_from(&mut self, standing: &Engine, same: impl Fn(&str) -> bool, ids: bool) {
         if self.stage_table.is_none() {
             return;
         }
@@ -7594,6 +7632,20 @@ impl Engine {
             let picker = (picker.name(), picker.needs(), picker.hears(), calls);
             filters.chain(scorers).chain([picker]).collect::<Vec<_>>()
         };
+        let forwarded = |of: &Profile| {
+            let mut filters = Vec::new();
+            for (i, flt) in of.filters.iter().enumerate() {
+                flt.plugins_of(&mut |id, _| filters.push((i, id)));
+            }
+            let scorers = of
+                .scorers
+                .iter()
+                .map(|w| forwarding_graph(&*w.scorer))
+                .collect::<Vec<_>>();
+            let picker = forwarding_graph(&*of.picker);
+            (filters, scorers, picker)
+        };
+        let check_ids = ids && self.stage_table != Some(0);
         let mut places = HashMap::with_capacity(standing.profiles.len());
         for (at, stood) in standing.profiles.iter().enumerate() {
             places.entry(stood.name.as_str()).or_insert(at);
@@ -7603,6 +7655,7 @@ impl Engine {
             let like = tables
                 && same(&built.name)
                 && said(built) == said(&standing.profiles[stood])
+                && (!check_ids || forwarded(built) == forwarded(&standing.profiles[stood]))
                 && self.read_as(at, standing, stood);
             like.then_some(stood)
         };
@@ -7610,7 +7663,7 @@ impl Engine {
         let mut kept: Vec<Option<usize>> = profiles.map(twin).collect();
         let (takes, gives) = self.lines_first(standing, &mut kept);
         debug_assert_eq!(self.sent_of.len(), self.profiles.len());
-        let read = |of: &Self, at: usize| of.sent_of.get(at).copied().flatten();
+        let read = |of: &Self, at: usize| of.sent_of.get(at).and_then(|sent| sent.credit());
         self.sent_born = vec![self.generation; self.sent_credits.len()];
         let own = self.sent_credits.iter().map(|count| count.settings);
         self.sent_under = own.collect();
@@ -7662,7 +7715,7 @@ impl Engine {
             return (takes, gives);
         };
         let free = |count: &DispatchCredit| count.takes_ends() && !count.credits_remainder();
-        let read = |of: &Self, at: usize| of.sent_of.get(at).copied().flatten();
+        let read = |of: &Self, at: usize| of.sent_of.get(at).and_then(|sent| sent.credit());
         let places = 0..self.profiles.len();
         let reads = |at: usize, count: usize| read(self, at) == Some(count);
         let readers = |count| places.clone().filter(move |&at| reads(at, count));
@@ -7761,7 +7814,7 @@ impl Engine {
 
     #[cfg(feature = "in-process")]
     fn read_as(&self, at: usize, standing: &Self, stood: usize) -> bool {
-        let asked = |of: &Self, at: usize| of.sent_of.get(at).is_some_and(Option::is_some);
+        let asked = |of: &Self, at: usize| of.sent_of.get(at).is_some_and(|s| s.credit().is_some());
         let threshold =
             |of: &Self, at: usize| of.selection_thresholds.get(at).copied().unwrap_or(-1.0);
         let listed = || {
@@ -7921,7 +7974,8 @@ impl Engine {
     /// Called behind each write of the needs, so the byte a front loads never lags them.
     #[cfg(feature = "in-process")]
     fn rows_said(&mut self, aged: bool) {
-        self.front_rows = RowWords::said(self.needs.active_sessions, aged);
+        let window = self.front_rows.window();
+        self.front_rows = RowWords::said(self.needs.active_sessions, aged, window);
     }
 
     #[cfg(feature = "in-process")]
@@ -8037,7 +8091,20 @@ impl Engine {
 
     #[cfg(feature = "in-process")]
     pub(crate) fn owes_sends_alone(&self) -> bool {
-        self.owes_sends_unadmitted() && self.seat_flags & ADMISSIONS == 0
+        self.owes_sends_unadmitted() && !self.ends_sends()
+    }
+
+    /// No limit here reads an end: a later push's `sent.` limit trusts them. A document where
+    /// draws of two alone place ends none and starts such a limit from zero, unless a shadow or a
+    /// charge of tokens keeps its leases.
+    #[cfg(feature = "in-process")]
+    fn ends_sends_under_reports(&self) -> bool {
+        let plain = |of: &Binding| of.plan == Plan::Single && of.shadow.is_none();
+        let drawn = |profile: &Arc<Profile>| DRAWS_TWO.contains(&profile.picker.name());
+        let drawn_alone = self.bindings.iter().all(|entry| plain(&entry.binding))
+            && self.profiles.iter().all(drawn);
+        let unleased = self.owes_sends_unadmitted() && !self.trues_up();
+        self.seat_flags & ADMISSIONS != 0 && !(drawn_alone && unleased)
     }
 
     #[cfg(feature = "in-process")]
@@ -8102,7 +8169,7 @@ impl Engine {
     pub(crate) fn sends_serve_load_limits(&self) -> bool {
         self.owes_sends_unadmitted()
             && self.seat_flags & ADMISSIONS != 0
-            && self.sent_of.iter().all(Option::is_none)
+            && self.sent_of.iter().all(|sent| sent.credit().is_none())
             && !self.admitted_reads_in_flight()
     }
 
@@ -8113,12 +8180,8 @@ impl Engine {
         let holding = self.sent_credits.iter().any(credits);
         #[cfg(feature = "in-process")]
         {
-            let ends = self.ends_sends();
             let load_limits = self.admitted_reads_sends();
-            debug_assert!(
-                !load_limits || ends,
-                "a load limit that reads sends ends them"
-            );
+            let ends = self.ends_sends_under_reports();
             self.tells = match (load_limits, ends, holding) {
                 (true, _, true) => Tells::LoadLimitsHolding,
                 (true, _, false) => Tells::LoadLimits,
@@ -8162,7 +8225,7 @@ impl Engine {
         let hears = hears.with(EventKind::Dispatched);
         #[cfg(feature = "in-process")]
         if let Some(admitted) = &self.admitted {
-            let hears = if admitted.has_load_limits() {
+            let hears = if self.ends_sends() {
                 hears.with(EventKind::Completed)
             } else {
                 hears
@@ -8480,6 +8543,31 @@ impl Engine {
     /// What any decision of `phase` may read, over every binding that covers the phase.
     pub fn needs_for_phase(&self, phase: Phase) -> Needs {
         self.phase_needs[slot(phase)]
+    }
+
+    /// Whether any reachable [`Phase::Prefill`] binding reads prompt-sized send counts or bookings on prefill workers.
+    pub fn sizes_prefill_sends(&self) -> bool {
+        let sizes = |i: u16| matches!(self.named_by.get(usize::from(i)), Some(b) if b.sizes_sends);
+        for (at, e) in (0_u32..)
+            .zip(&self.bindings)
+            .filter(|(_, e)| e.binding.covers(Phase::Prefill))
+        {
+            if sizes(e.binding.profile)
+                || shadow_index(&e.binding, Phase::Prefill).is_some_and(sizes)
+                || e.canary.as_ref().is_some_and(|c| sizes(c.profile))
+                || (e.override_allowed && self.named_by.iter().any(|b| b.sizes_sends))
+            {
+                return true;
+            }
+            #[cfg(feature = "in-process")]
+            if matches!(&self.admitted, Some(a) if a.sizes_prefill_sends_at(at)) {
+                return true;
+            }
+            if e.binding.model == "*" && !self.asks_at(at) {
+                break;
+            }
+        }
+        false
     }
 
     /// What a host must feed, as rows: one for each model glob the bindings write and each phase
@@ -9348,9 +9436,7 @@ impl Engine {
         self.row_tests[usize::from(drawn.index)].is_some()
     }
 
-    /// The host asks it of no request held to places; it asks `decide` for those, as a debug build
-    /// asserts.
-    #[cfg(feature = "in-process")]
+    #[cfg(all(test, feature = "in-process"))]
     #[expect(
         clippy::too_many_arguments,
         reason = "one decision's inputs, and the host's two halves of a row: the fixed rows, the buffer and the write"
@@ -9363,6 +9449,38 @@ impl Engine {
         fixed: &[Candidate],
         rows: &mut [Candidate],
         write: &mut dyn FnMut(&Candidate, &mut Candidate),
+        cx: &Constraints<'_>,
+        scratch: &mut Scratch,
+    ) -> Decision {
+        self.decide_drawn_with::<AGAIN>(
+            drawn,
+            facts,
+            pool,
+            fixed,
+            rows,
+            write,
+            &mut || {},
+            cx,
+            scratch,
+        )
+    }
+
+    /// The host asks it of no request held to places; it asks `decide` for those, as a debug build
+    /// asserts.
+    #[cfg(feature = "in-process")]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "one decision's inputs, and the host's two halves of a row: the fixed rows, the buffer and the write"
+    )]
+    pub(crate) fn decide_drawn_with<const AGAIN: bool>(
+        &self,
+        drawn: Drawn,
+        facts: &RequestFacts<'_>,
+        pool: &PoolFacts<'_>,
+        fixed: &[Candidate],
+        rows: &mut [Candidate],
+        write: &mut dyn FnMut(&Candidate, &mut Candidate),
+        on_fallback: &mut dyn FnMut(),
         cx: &Constraints<'_>,
         scratch: &mut Scratch,
     ) -> Decision {
@@ -9385,6 +9503,7 @@ impl Engine {
             fixed,
             rows,
             write,
+            on_fallback,
             cx,
             &mut scratch.single,
         )
@@ -9438,8 +9557,7 @@ impl Engine {
         )
     }
 
-    #[cfg(feature = "in-process")]
-    #[inline(never)]
+    #[cfg(all(test, feature = "in-process"))]
     #[expect(
         clippy::too_many_arguments,
         reason = "one decision's inputs, and the host's two halves of a row, as decide_drawn takes them"
@@ -9452,6 +9570,37 @@ impl Engine {
         fixed: &[Candidate],
         rows: &mut [Candidate],
         write: &mut dyn FnMut(&Candidate, &mut Candidate),
+        cx: &Constraints<'_>,
+        scratch: &mut Scratch,
+    ) -> Option<Decision> {
+        self.decide_claimed_with(
+            drawn,
+            facts,
+            pool,
+            fixed,
+            rows,
+            write,
+            &mut || {},
+            cx,
+            scratch,
+        )
+    }
+
+    #[cfg(feature = "in-process")]
+    #[inline(never)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "one decision's inputs, and the host's two halves of a row, as decide_drawn_with takes them"
+    )]
+    pub(crate) fn decide_claimed_with(
+        &self,
+        drawn: Drawn,
+        facts: &RequestFacts<'_>,
+        pool: &PoolFacts<'_>,
+        fixed: &[Candidate],
+        rows: &mut [Candidate],
+        write: &mut dyn FnMut(&Candidate, &mut Candidate),
+        on_fallback: &mut dyn FnMut(),
         cx: &Constraints<'_>,
         scratch: &mut Scratch,
     ) -> Option<Decision> {
@@ -9492,8 +9641,17 @@ impl Engine {
                 write(fixed, row);
             }
         };
-        let mut decision =
-            self.decide_drawn::<false>(drawn, facts, pool, fixed, rows, &mut once, cx, scratch);
+        let mut decision = self.decide_drawn_with::<false>(
+            drawn,
+            facts,
+            pool,
+            fixed,
+            rows,
+            &mut once,
+            on_fallback,
+            cx,
+            scratch,
+        );
         let Decision::Pick(pick) = &mut decision else {
             if rule.ttl_micros.is_none() {
                 self.sessions.unplaced(key, pins, facts.now_micros);
@@ -9627,7 +9785,7 @@ impl Engine {
     #[inline]
     #[expect(
         clippy::too_many_arguments,
-        reason = "one shadow draw's inputs, as decide_drawn takes them"
+        reason = "one shadow draw's inputs, as decide_drawn_with takes them"
     )]
     pub(crate) fn shadow_drawn(
         &self,
@@ -9638,6 +9796,7 @@ impl Engine {
         fixed: &[Candidate],
         rows: &mut [Candidate],
         write: &mut dyn FnMut(&Candidate, &mut Candidate),
+        on_fallback: &mut dyn FnMut(),
         cx: &Constraints<'_>,
         scratch: &mut Scratch,
     ) -> Decision {
@@ -9687,6 +9846,7 @@ impl Engine {
             fixed,
             rows,
             write,
+            on_fallback,
             cx,
             &mut scratch.single,
         )

@@ -1,8 +1,8 @@
 shows: Under a controller a request that finds the load limit crossed is held by the controller, and placed once the request ahead of it ends.
 
 not_under:
-  - file: not-under-count-only.yaml
-    why: Under count-only no request is held, so `behind` is placed beside `ahead` and ends before it.
+  - file: not-under-unqueued.yaml
+    why: Under a scheduler whose queue only holds priority -100, band 0 is never held, so `behind` is placed beside `ahead` and ends before it.
 
 controller: { replicas: [lead] }
 

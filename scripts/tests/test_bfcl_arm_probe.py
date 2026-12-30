@@ -447,13 +447,17 @@ def real_startup_fixture(tmp_path, is_ready):
         "import json, os, sys, time\nfrom pathlib import Path\n"
         "fields = Path('/proc/self/stat').read_text().rsplit(')', 1)[1].split()\n"
         "identity = {'pid': os.getpid(), 'start_ticks': int(fields[19])}\n"
+        "def save(path):\n"  # Renamed into place: a child stopped mid-write leaves no empty *.json.
+        "    partial = path.with_suffix('.partial')\n"
+        "    partial.write_text(json.dumps(identity))\n"
+        "    partial.replace(path)\n"
     )
     service = bins / "private-service"
     service.write_text(
         f"#!{sys.executable}\n"
         + record
         + "role = 'gateway' if '--model-path' in sys.argv else 'worker'\n"
-        "(Path(os.environ['BFCL_FIXTURE_PID_DIR']) / (role + '.json')).write_text(json.dumps(identity))\n"
+        "save(Path(os.environ['BFCL_FIXTURE_PID_DIR']) / (role + '.json'))\n"
         "time.sleep(10)\n"
     )
     service.chmod(0o755)
@@ -462,7 +466,7 @@ def real_startup_fixture(tmp_path, is_ready):
         f"#!{sys.executable}\n"
         + record
         + "target = Path(os.environ['BFCL_FIXTURE_PID_DIR']) / ('tail-' + str(os.getpid()) + '.json')\n"
-        "target.write_text(json.dumps(identity))\n"
+        "save(target)\n"
         "os.execv('/usr/bin/tail', ['/usr/bin/tail', *sys.argv[1:]])\n"
     )
     tail.chmod(0o755)
@@ -616,7 +620,9 @@ def test_startup_owner_aborts_only_its_retained_child(tmp_path, ending):
         code = (
             "import json, os, time; from pathlib import Path; "
             "s=Path('/proc/self/stat').read_text().rsplit(')',1)[1].split(); "
-            f"Path({str(marker)!r}).write_text(json.dumps({{'pid':os.getpid(),'start_ticks':int(s[19])}})); "
+            f"marker=Path({str(marker)!r}); partial=marker.with_suffix('.partial'); "
+            "partial.write_text(json.dumps({'pid':os.getpid(),'start_ticks':int(s[19])})); "
+            "partial.replace(marker); "  # The reader sees no marker or a whole one, never an empty one.
             "time.sleep(10)"
         )
         if ending == "exited-leader":

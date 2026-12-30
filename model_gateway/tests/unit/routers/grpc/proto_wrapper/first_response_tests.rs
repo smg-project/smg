@@ -55,7 +55,7 @@ fn a_prefill_ticket_answered_and_dropped_ends_its_prompt_once() {
         "both prompts are pending"
     );
 
-    first.first_response_at(0, 2);
+    first.first_response_at(0, true, 2);
     drop(first);
     assert_eq!(
         state.prefill_backlog(),

@@ -1128,6 +1128,7 @@ bindings:
                 tokens_out: 0,
                 tokens_cached: 0,
             },
+            false,
             || now,
         );
     });

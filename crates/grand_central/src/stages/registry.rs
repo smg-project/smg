@@ -166,12 +166,14 @@ impl StageBuild<'_> {
 pub(crate) struct SentSlot {
     pub(crate) asked: Option<Arc<DispatchCredit>>,
     pub(crate) shared: Option<Arc<DispatchCredit>>,
+    pub(crate) touched: bool,
 }
 
 /// Profiles under one pair of settings share one count: the engine tells every count each send it
 /// counts, so two would be told the same sends.
 pub(crate) fn profile_sent(slot: &mut SentSlot, settings: SentSettings) -> Arc<DispatchCredit> {
-    let SentSlot { asked, shared } = slot;
+    slot.touched = true;
+    let SentSlot { asked, shared, .. } = slot;
     Arc::clone(asked.get_or_insert_with(|| {
         shared
             .clone()
@@ -297,8 +299,10 @@ pub struct StageRegistry {
     lends_rings: bool,
     keys_by_binding: bool,
     names_profiles: bool,
+    names_peers: bool,
     issues_session_ids: bool,
     holds_labels: bool,
+    sends_copies: bool,
     holds_requests: bool,
     answers_refusal_blocks: bool,
     counts_worker_load: bool,
@@ -369,8 +373,10 @@ impl StageRegistry {
             lends_rings: false,
             keys_by_binding: false,
             names_profiles: false,
+            names_peers: false,
             issues_session_ids: false,
             holds_labels: false,
+            sends_copies: false,
             holds_requests: false,
             answers_refusal_blocks: false,
             counts_worker_load: false,
@@ -497,6 +503,27 @@ impl StageRegistry {
         self.names_profiles
     }
 
+    /// The host sends each request with the peer that `InProcess::peer_source` answers for it, and
+    /// indexes the cache events of the workers that `AppliedSpec::peer_groups` answers groups for.
+    #[cfg(feature = "in-process")]
+    #[must_use]
+    pub fn naming_peers(mut self) -> Self {
+        self.names_peers = true;
+        self
+    }
+
+    /// The registry without [`Self::naming_peers`], whatever it was handed.
+    #[cfg(any(feature = "in-process", feature = "controller"))]
+    #[must_use]
+    pub fn naming_no_peers(mut self) -> Self {
+        self.names_peers = false;
+        self
+    }
+
+    pub(crate) fn names_peers(&self) -> bool {
+        self.names_peers
+    }
+
     /// The registry of a host that issues session ids.
     #[cfg(feature = "in-process")]
     #[must_use]
@@ -520,6 +547,27 @@ impl StageRegistry {
 
     pub(crate) fn holds_labels(&self) -> bool {
         self.holds_labels
+    }
+
+    /// The registry of a host that sends the copies of a `shadow`: it asks `InProcess::copied_under`
+    /// at a request's first send, and runs a second engine under [`PolicySpec::for_copies`].
+    #[cfg(feature = "in-process")]
+    #[must_use]
+    pub fn sending_copies(mut self) -> Self {
+        self.sends_copies = true;
+        self
+    }
+
+    /// The registry without [`Self::sending_copies`], whatever it was handed.
+    #[cfg(any(feature = "in-process", feature = "controller"))]
+    #[must_use]
+    pub fn sending_no_copies(mut self) -> Self {
+        self.sends_copies = false;
+        self
+    }
+
+    pub(crate) fn sends_copies(&self) -> bool {
+        self.sends_copies
     }
 
     /// The catalog of a host that holds requests: it keeps a request an admission holds, with its
@@ -908,8 +956,10 @@ impl fmt::Debug for StageRegistry {
             .field("lends_rings", &self.lends_rings)
             .field("keys_by_binding", &self.keys_by_binding)
             .field("names_profiles", &self.names_profiles)
+            .field("names_peers", &self.names_peers)
             .field("issues_session_ids", &self.issues_session_ids)
             .field("holds_labels", &self.holds_labels)
+            .field("sends_copies", &self.sends_copies)
             .field("holds_requests", &self.holds_requests)
             .field("answers_refusal_blocks", &self.answers_refusal_blocks)
             .field("counts_worker_load", &self.counts_worker_load)

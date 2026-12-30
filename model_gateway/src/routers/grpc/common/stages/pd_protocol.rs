@@ -10,6 +10,14 @@ pub(crate) enum PdDispatch {
     Parallel,
 }
 
+impl PdDispatch {
+    /// Whether each sample goes out as a request of its own, with a decode room each. If not, one
+    /// request with one room carries them all, though the engine may run each in a slot of its own.
+    pub(crate) const fn splits_samples(self) -> bool {
+        matches!(self, Self::Parallel)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PdRendezvous {
     SglangBootstrap,

@@ -5,6 +5,7 @@ mod binding_labels;
 mod budget;
 mod by_canary;
 mod call;
+pub(super) mod charge;
 mod document;
 pub(super) mod encode;
 mod first_ask;
@@ -29,6 +30,8 @@ mod made;
 pub(super) mod membership;
 pub mod overlap;
 pub(super) mod pair;
+pub(super) mod peer_groups;
+pub(super) mod peer_source;
 pub(super) mod place;
 pub(super) mod policy_labels;
 pub(super) mod put_out;
@@ -154,7 +157,7 @@ pub const POLICY_FAULTS_TOTAL: &str = "smg_policy_faults_total";
 
 /// The help text of [`POLICY_FAULTS_TOTAL`]: what each fault kind counts.
 pub const POLICY_FAULTS_HELP: &str = "Panics Grand Central held under its own catches, by kind: \
-    decision (a decision that panicked, a shadow's beside a live decision among them), event (a \
+    decision (a decision that panicked, a compare profile's beside a live decision among them), event (a \
     stage at a word Grand Central told it), upkeep (a step of Grand Central's upkeep)";
 
 /// Must match the order of [`DecisionEngine::faults`], [`InProcess::unheard`] and
@@ -794,7 +797,7 @@ impl InProcess {
     }
 
     /// At a reused address call this before [`Self::joined`] or the serving worker will appear
-    /// gone.
+    /// gone. Mark the worker not ready first: a request can still hold an older list that names it.
     pub fn forget(&self, address: &str) {
         self.left(WorkerId::from_address(address));
     }
@@ -1198,6 +1201,9 @@ impl InProcess {
             self.hears(document.spec.engine(), word, |engine, now| {
                 self.word_caught(|| engine.membership_heard_at(word, now));
             });
+            if matches!(rev, RevisionChange::Snapshot(_)) {
+                self.keeper_dispatch.clear_revisions();
+            }
         }
     }
 
@@ -2068,7 +2074,10 @@ impl Loaded<'_, '_> {
                 });
                 match hold::pair(self, facts, sides, None, Some(asker), loads, now) {
                     hold::Step::Go => None,
-                    hold::Step::Answer(decision) => return Err(decision),
+                    hold::Step::Answer(decision) => {
+                        hold::ticket_keeps(self, &decision, word.unwrap_or_default());
+                        return Err(decision);
+                    }
                     hold::Step::Booked(booking) => Some(booking),
                 }
             }
@@ -2225,12 +2234,12 @@ impl Loaded<'_, '_> {
             let (model, phase) = (request.facts.model, request.facts.phase);
             match members.second(&self.document.spec, model, phase) {
                 Second::Canary(canary, _) if canary.takes(&request.facts) => {
-                    return match canary.ring_of_its_own().zip(late) {
+                    return match canary.ring_of_its_own() {
                         None => by_canary::decide(
                             self, request, members, maker, late, loads, now, stepped,
                         ),
-                        Some((profile, made)) => by_canary::decide_apart(
-                            self, profile, made, request, members, maker, loads, now, stepped,
+                        Some(profile) => by_canary::decide_apart(
+                            self, profile, request, members, maker, late, loads, now, stepped,
                         ),
                     };
                 }
@@ -2329,7 +2338,9 @@ impl Loaded<'_, '_> {
         let live = super::records::Live::of_front(engine, &self.clock, now, loads, None)
             .turning(&members.rotation.0);
         facts.now_micros = live.now_micros();
-        let drawn = rows >= 2 && !records.has_ranks() && records.stands();
+        let limited = engine.seat_flags() & super::framework::ADMISSIONS != 0;
+        let refuses = limited && self.refuses_one(facts, members, loads, now);
+        let drawn = !refuses && rows >= 2 && !records.has_ranks() && records.stands();
         if drawn {
             let target =
                 super::records::pick_drawn(engine, records, profile, workers, &live, facts);
@@ -2337,7 +2348,26 @@ impl Loaded<'_, '_> {
                 return Ok((target, LiftedVeto::None));
             }
         }
+        if limited {
+            return self.first_judged(members, records, live, facts, loads, now);
+        }
         self.first_decided(records, workers, live, facts)
+    }
+
+    #[inline(never)]
+    fn first_judged(
+        self,
+        members: &PoolMembers,
+        records: &PoolRecords,
+        live: super::records::Live<'_>,
+        facts: &mut super::view::RequestFacts<'_>,
+        loads: Option<&Arc<LoadSnapshot>>,
+        now: Instant,
+    ) -> Result<(Target, LiftedVeto), unplaced::Unplaced> {
+        let verdicts = self.worker_verdicts(facts, &[members], loads, now, true);
+        let verdicts = verdicts.as_ref().map(|verdicts| verdicts.as_dyn());
+        let live = live.judged_by(super::view::Role::Single, verdicts);
+        self.first_decided(records, members.workers(), live, facts)
     }
 
     /// On `None`, the caller must apply the rule to the list and decide among workers it accepts.

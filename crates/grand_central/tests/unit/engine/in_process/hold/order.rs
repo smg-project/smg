@@ -476,38 +476,49 @@ fn a_first_fit_arrival_puts_nobody_out_whose_end_leaves_no_room_for_its_part() {
     }
 }
 
+fn sized_pd_engine(order: &str, limits: Value) -> &'static InProcess {
+    let queues = json!([
+        {
+            "priority": -1, "size": 4, "timeout_ms": 60000, "can_preempt": true,
+            "order": order, "starvation_threshold_ms": 59000,
+        },
+        { "priority": -11, "size": 4, "timeout_ms": 60000, "preemptible": "before_first_byte" },
+    ]);
+    let presets = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
+    hosted(&queued(holding(presets, 1, limits, 4), queues))
+}
+
+fn sized_pair(sides: &Sides, priority: i32, tokens: usize) -> PlaceRequest<'_> {
+    PlaceRequest {
+        prompt: Prompt {
+            tokens: Some(&[7; 9][..tokens]),
+            ..Prompt::NONE
+        },
+        ..request(priority, 0, None, WorkerLists::Pair(sides.lists()))
+    }
+}
+
+fn two_prefills_one_decode(order: &str) -> (&'static InProcess, Sides) {
+    let load_limits = json!({
+        "prefill": [{
+            "limit": 1, "metrics": [{ "name": "sent.requests" }], "reopen_at_percent": 100,
+        }],
+        "decode": [{
+            "limit": 10, "metrics": [{ "name": "sent.tokens" }], "reopen_at_percent": 100,
+        }],
+    });
+    let engine = sized_pd_engine(order, load_limits);
+    let sides = Sides::two();
+    sides.published[1].workers()[1].set_status(WorkerStatus::NotReady);
+    (engine, sides)
+}
+
 #[test]
 fn a_first_fit_pair_puts_nobody_out_where_no_decode_takes_its_part_behind_the_end() {
-    let ids = [7_u32; 8];
     for (tokens, goes) in [(3, false), (2, true)] {
-        let load_limits = json!({
-            "prefill": [{
-                "limit": 1, "metrics": [{ "name": "sent.requests" }], "reopen_at_percent": 100,
-            }],
-            "decode": [{
-                "limit": 10, "metrics": [{ "name": "sent.tokens" }], "reopen_at_percent": 100,
-            }],
-        });
-        let queues = json!([
-            {
-                "priority": -1, "size": 4, "timeout_ms": 1000, "can_preempt": true,
-                "order": "first-fit", "starvation_threshold_ms": 999,
-            },
-            { "priority": -11, "size": 4, "timeout_ms": 1000, "preemptible": "before_first_byte" },
-        ]);
-        let presets = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
-        let engine = hosted(&queued(holding(presets, 1, load_limits, 4), queues));
-        let sides = Sides::two();
-        sides.published[1].workers()[1].set_status(WorkerStatus::NotReady);
-        let place = |priority: i32, tokens: usize| {
-            let request = PlaceRequest {
-                prompt: Prompt {
-                    tokens: Some(&ids[..tokens]),
-                    ..Prompt::NONE
-                },
-                ..request(priority, 0, None, WorkerLists::Pair(sides.lists()))
-            };
-            engine.preemptible(|| engine.place(&request))
+        let (engine, sides) = two_prefills_one_decode("first-fit");
+        let place = |priority, tokens| {
+            engine.preemptible(|| engine.place(&sized_pair(&sides, priority, tokens)))
         };
         let (listed, wait) = place(-100, 1);
         let (listed, wait) = (listed.expect("room on both pools"), wait.expect("listed"));
@@ -519,9 +530,221 @@ fn a_first_fit_pair_puts_nobody_out_where_no_decode_takes_its_part_behind_the_en
             matches!(arrival.map(|_| ()), Err(Unplaced::Held(_))),
             "{tokens}: both prefills are at their limit"
         );
+        assert!(
+            put_out::put_out(&wait).is_none(),
+            "wait for the open decode check"
+        );
+        engine.wake_tickets(Instant::now());
+        assert_eq!(engine.upkeep_faults(), 0);
         let out = put_out::put_out(&wait).is_some();
         assert_eq!(out, goes, "{tokens} tokens beside the 8 that stay");
         drop((stays, listed, wait));
+    }
+}
+
+#[test]
+fn a_deferred_seek_cannot_rearm_a_ticket_restated_under_a_new_leader() {
+    use crate::engine::{
+        framework::admission::{Part, DECODES},
+        in_process::tickets::{tests::at_the_seek_deferred, Admitted, Asked, Rooms},
+    };
+
+    let (engine, sides) = two_prefills_one_decode("first-fit");
+    let place = |priority| engine.place(&sized_pair(&sides, priority, 1));
+    let (pair, wait) = engine.preemptible(|| place(-100));
+    let (_pair, wait) = (pair.expect("room"), wait.expect("listed"));
+    let _other = place(-5).expect("second prefill");
+    let now = Instant::now();
+    let ask = move |ticket, term: u64| {
+        let doc = engine.in_force();
+        let pools = FIRST | DECODES;
+        let room = doc.room("batch", MODEL, pools).expect("pair");
+        let ask = Asked {
+            admission: "batch",
+            model: MODEL,
+            band: -5,
+            part: Part {
+                tokens: 9,
+                ..Part::default()
+            },
+            pools,
+            seed: 1,
+            tenant: 0,
+            ticket,
+            wait_left: None,
+            minted_under: term << LeaseId::MINTED_UNDER,
+            holds: true,
+            gateway: GatewayId(21),
+            held_tokens: 0,
+        };
+        let Admitted::Held { id, .. } = engine.tickets.admit(&ask, &*room, &*doc, now) else {
+            panic!("both prefills are full");
+        };
+        id
+    };
+    let id = ask(None, 1);
+    let restated = Rc::new(Cell::new(false));
+    let seen = Rc::clone(&restated);
+    at_the_seek_deferred(move || {
+        assert!(engine
+            .tickets
+            .lead_taken(&*engine.in_force(), 3 << LeaseId::MINTED_UNDER, now));
+        assert_eq!(ask(Some(id), 3), id);
+        seen.set(true);
+    });
+    engine.tickets.reported(&*engine.in_force(), now);
+    assert!(restated.get());
+    engine
+        .tickets
+        .wake_deferred_orders(&*engine.in_force(), now);
+    assert!(
+        put_out::put_out(&wait).is_none(),
+        "a restated ticket cannot preempt"
+    );
+    assert!(engine.tickets.give_up(id, &*engine.in_force(), now));
+}
+
+#[test]
+fn sized_pd_preemption_rearms_a_racing_wake_and_evicts_only_once() {
+    use crate::engine::in_process::tickets::tests::{at_the_seek_deferred, take_wake};
+
+    for order in ["first-fit", "best-fit"] {
+        let (engine, sides) = two_prefills_one_decode(order);
+        let place = |priority, tokens| engine.place(&sized_pair(&sides, priority, tokens));
+        // Either pair frees a prefill and leaves room for nine tokens on the decode.
+        let pairs = [(); 2].map(|()| {
+            let (pair, wait) = engine.preemptible(|| place(-100, 1));
+            (pair.expect("room"), wait.expect("listed"))
+        });
+        let wake = engine.tickets.orders_wake();
+        let Err(Unplaced::Held(ticket)) = place(-5, 9) else {
+            panic!("both prefills are full");
+        };
+        assert!(take_wake(&wake));
+        // Consume the owed order while the report owns the seek, before it can defer again.
+        at_the_seek_deferred(move || engine.wake_tickets(Instant::now()));
+        engine.tickets.reported(&*engine.in_force(), Instant::now());
+        assert!(pairs
+            .iter()
+            .all(|(_, wait)| put_out::put_out(wait).is_none()));
+        assert!(take_wake(&wake), "{order}: rearm upkeep after the race");
+
+        let start = std::sync::Barrier::new(3);
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                start.wait();
+                engine.tickets.woken(&*engine.in_force(), Instant::now());
+            });
+            s.spawn(|| {
+                start.wait();
+                engine.tickets.reported(&*engine.in_force(), Instant::now());
+            });
+            start.wait();
+            engine.wake_tickets(Instant::now());
+        });
+        if take_wake(&wake) {
+            engine.wake_tickets(Instant::now());
+        }
+        assert_eq!(engine.upkeep_faults(), 0);
+        let evicted = pairs
+            .iter()
+            .filter(|(_, wait)| put_out::put_out(wait).is_some())
+            .count();
+        assert_eq!(
+            evicted, 1,
+            "{order}: a single eviction for the waiting head"
+        );
+        assert!(engine
+            .tickets
+            .give_up(ticket.id, &*engine.in_force(), Instant::now()));
+    }
+}
+
+#[test]
+fn sized_pd_preemption_scans_the_open_pool_only_on_the_deferred_wake() {
+    use crate::engine::{
+        framework::admission::{booked::tests::preemption_visits, DECODES},
+        in_process::tickets::{tests::take_wake, Rooms},
+    };
+
+    for order in ["first-fit", "best-fit"] {
+        let workers = 8;
+        let limits = json!({
+            "prefill": [{ "limit": 10, "metrics": [{ "name": "sent.tokens" }] }],
+            "decode": [{ "limit": workers + 1, "metrics": [{ "name": "sent.requests" }] }],
+        });
+        let engine = sized_pd_engine(order, limits);
+        let sides = Sides {
+            published: [
+                PublishedList::new(side("p", WorkerType::Prefill, workers)),
+                PublishedList::new(side("d", WorkerType::Decode, 1)),
+            ],
+            classes: PartnerClasses::number(1, std::iter::repeat_n(&[0_u32][..], workers)),
+        };
+        let place = |at: Option<usize>, priority, tokens: usize| {
+            let rule = |w: &dyn Worker| {
+                at.is_none_or(|i| {
+                    w.url() == sides.published[0].workers()[i].url()
+                        || w.url() == sides.published[1].workers()[0].url()
+                })
+            };
+            engine
+                .place(&PlaceRequest {
+                    admits: Some(&rule),
+                    ..sized_pair(&sides, priority, tokens)
+                })
+                .map(crate::tracking::Placement::kept)
+        };
+
+        // All prefills hold 9 of 10. Ending the listed pair frees decode but only one more token.
+        let (victim, wait) = engine.preemptible(|| place(Some(0), -100, 1));
+        let (_victim, wait) = (victim.expect("listed pair"), wait.expect("preemptible"));
+        let _fills: Vec<_> = (0..workers)
+            .map(|i| place(Some(i), -5, if i == 0 { 8 } else { 9 }).expect("fill"))
+            .collect();
+        let wake = engine.tickets.orders_wake();
+        let before = preemption_visits();
+        let Err(Unplaced::Held(ticket)) = place(None, -5, 3).map(|_| ()) else {
+            panic!("decode is full");
+        };
+        assert_eq!(preemption_visits() - before, 0, "{order}: arrival");
+        assert!(take_wake(&wake), "notify upkeep");
+        let doc = engine.in_force();
+        engine.tickets.reported(&*doc, Instant::now());
+        engine.tickets.woken(&*doc, Instant::now());
+        let room = doc.room("batch", MODEL, FIRST | DECODES).expect("pair");
+        engine
+            .tickets
+            .wake_one((&room, MODEL), &*doc, Instant::now());
+        assert_eq!(preemption_visits() - before, 0, "{order}: inline wakes");
+        engine.wake_tickets(Instant::now());
+        assert_eq!(preemption_visits() - before, workers, "{order}: upkeep");
+        assert!(put_out::put_out(&wait).is_none(), "no prefill fits three");
+        engine.wake_tickets(Instant::now());
+        assert_eq!(preemption_visits() - before, workers, "no repeat scan");
+        assert!(engine.tickets.give_up(ticket.id, &*doc, Instant::now()));
+
+        // Two tokens would fit after the eviction. A cancellation must retire that attempt.
+        let ask_two = || {
+            let Err(Unplaced::Held(ticket)) = place(None, -5, 2).map(|_| ()) else {
+                panic!("decode is still full");
+            };
+            assert!(put_out::put_out(&wait).is_none(), "no inline eviction");
+            ticket
+        };
+        let canceled = ask_two();
+        assert!(engine.tickets.give_up(canceled.id, &*doc, Instant::now()));
+        engine.wake_tickets(Instant::now());
+        assert_eq!(preemption_visits() - before, workers, "skip canceled head");
+        assert!(put_out::put_out(&wait).is_none());
+        let live = ask_two();
+        engine.wake_tickets(Instant::now());
+        assert!(
+            put_out::put_out(&wait).is_some(),
+            "two tokens fit after eviction"
+        );
+        assert_eq!(engine.upkeep_faults(), 0);
+        assert!(engine.tickets.give_up(live.id, &*doc, Instant::now()));
     }
 }
 
@@ -599,4 +822,73 @@ fn first_fit_does_not_admit_against_dispatched_sends_drained_mid_restate() {
     assert!(!turned(second), "second ticket stays waiting after restate");
     assert!(turned(small), "10-token ticket turns once restate finishes");
     drop(stays);
+}
+
+#[tokio::test]
+async fn partial_clear_on_banded_first_fit_wakes_waiting_upper_band_ticket_immediately() {
+    let ids = [7_u32; 100];
+    let load_limits = json!({
+        "single": [
+            { "limit": 4, "metrics": [{ "name": "sent.requests" }], "reopen_at_percent": 100 },
+            { "limit": 100, "metrics": [{ "name": "sent.tokens" }], "reopen_at_percent": 100 },
+        ],
+    });
+    let queues = json!([
+        {
+            "priority": -11,
+            "size": 8,
+            "timeout_ms": 60_000,
+            "limit_percent": 50,
+            "order": "fifo",
+        },
+        {
+            "priority": -1,
+            "size": 8,
+            "timeout_ms": 60_000,
+            "limit_percent": 100,
+            "order": "first-fit",
+        },
+    ]);
+    let document = queued(holding(stock("round_robin"), 1, load_limits, 8), queues);
+    let engine = hosted(&document);
+    let members = PublishedList::new(pool(1));
+    let place = |tokens: usize, ticket: Option<Ticket>| {
+        let prompt = Prompt {
+            tokens: Some(&ids[..tokens]),
+            ..Prompt::NONE
+        };
+        engine.place(&PlaceRequest {
+            prompt,
+            ..request(-1, 0, ticket, WorkerLists::Single(members.lent()))
+        })
+    };
+
+    let big = place(60, None).expect("60-token booking fits").kept();
+    let small_a = place(10, None).expect("10-token booking fits").kept();
+    let small_b = place(10, None)
+        .expect("second 10-token booking fits")
+        .kept();
+    let fill = place(20, None)
+        .expect("20-token booking fills worker")
+        .kept();
+
+    let Err(Unplaced::Held(ticket)) = place(40, None) else {
+        panic!("40-token upper-band ticket must wait while worker is full");
+    };
+    drop(fill);
+    assert!(
+        !engine.tickets.turned_for(ticket.id, MODEL, FIRST),
+        "at 3 requests / 80 tokens, 40-token ticket still does not fit"
+    );
+
+    drop(big);
+    assert!(
+        engine.tickets.turned_for(ticket.id, MODEL, FIRST),
+        "clearing lower token mark at 2 requests / 20 tokens must wake 40-token upper-band ticket"
+    );
+    assert_eq!(engine.turn(ticket).await, Turn::Now);
+    let woken = place(40, Some(ticket))
+        .expect("woken 40-token ticket fits at 2 requests / 20 tokens")
+        .kept();
+    drop((woken, small_a, small_b));
 }

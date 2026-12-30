@@ -50,16 +50,21 @@ fn tokenizer_sources_prefer_ready_and_skip_unhealthy_workers() {
 /// A bundle as a worker serves it: a zip archive of `files` and its
 /// SHA-256.
 fn bundle_of<const N: usize>(files: [(&str, String); N]) -> StreamBundle {
+    bundle_packed_in(2026, files)
+}
+
+/// [`bundle_of`], its files stamped with `year` as a servicer stamps them with each call's time.
+fn bundle_packed_in<const N: usize>(year: u16, files: [(&str, String); N]) -> StreamBundle {
     use std::io::{Cursor, Write};
 
     use sha2::{Digest, Sha256};
-    use zip::{write::SimpleFileOptions, ZipWriter};
+    use zip::{write::SimpleFileOptions, DateTime, ZipWriter};
 
+    let packed_at = DateTime::from_date_and_time(year, 1, 1, 0, 0, 0).unwrap();
+    let options = SimpleFileOptions::default().last_modified_time(packed_at);
     let mut archive = ZipWriter::new(Cursor::new(Vec::new()));
     for (name, data) in files {
-        archive
-            .start_file(name, SimpleFileOptions::default())
-            .unwrap();
+        archive.start_file(name, options).unwrap();
         archive.write_all(data.as_bytes()).unwrap();
     }
     let compressed_data = archive.finish().unwrap().into_inner();
@@ -759,6 +764,57 @@ async fn two_names_loading_one_directory_at_once_hold_one_tokenizer() {
         assert!(entries
             .iter()
             .all(|entry| Arc::ptr_eq(&entry.tokenizer, &entries[0].tokenizer)));
+    }
+}
+
+/// Two names that fetch the same files hold one tokenizer, though each fetch packs them anew.
+/// Other bytes, another chat template or the remote-code policy make another tokenizer.
+#[tokio::test]
+async fn two_names_over_one_workers_files_hold_one_tokenizer() {
+    let dir = test_support::tokenizer_dir();
+    let template = dir.path().join("named.jinja");
+    std::fs::write(&template, "named").unwrap();
+    let tokenizer = std::fs::read_to_string(dir.path().join("tokenizer.json")).unwrap();
+    let mut year = 2000;
+    let mut packed = |model_type: &str| {
+        year += 1;
+        let config = format!(r#"{{"model_type": "{model_type}"}}"#);
+        let files = [
+            ("tokenizer.json", tokenizer.clone()),
+            ("config.json", config),
+        ];
+        bundle_packed_in(year, files)
+    };
+    assert_ne!(packed("one").sha256, packed("one").sha256);
+    let app_context = app_context(WorkerRegistry::new());
+    let trusting = app_context_for_tests(
+        RouterConfig {
+            trust_remote_code: true,
+            ..RouterConfig::default()
+        },
+        Arc::new(WorkerRegistry::new()),
+    );
+    let install = async |context: &AppContext, id: &str, bundle, template| {
+        install_bundle(context, id, id, bundle, template)
+            .await
+            .unwrap()
+    };
+
+    let first = install(&app_context, "first", packed("one"), None).await;
+    let second = install(&app_context, "second", packed("one"), None).await;
+    assert!(Arc::ptr_eq(&first, &second));
+    for id in ["first", "second"] {
+        let config = app_context.multimodal_config_registry.get(id);
+        assert!(config.is_some(), "{id} has the bundle's config");
+    }
+
+    let template = template.to_str();
+    for apart in [
+        install(&app_context, "bytes", packed("other"), None).await,
+        install(&app_context, "template", packed("one"), template).await,
+        install(&trusting, "policy", packed("one"), None).await,
+    ] {
+        assert!(!Arc::ptr_eq(&first, &apart));
     }
 }
 

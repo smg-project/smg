@@ -4,7 +4,7 @@ use crate::{
     document::spec::{CostMargin, Needs, Unreported},
     engine::{
         decision::Target,
-        framework::{active_session_pins, ScoreFront, Scorer, TieBand},
+        framework::{active_session_pins, Scorer, TieBand},
         sticky_sessions::SessionPins,
         view::{Candidate, LoadRow, RequestFacts, WorkerId},
     },
@@ -23,32 +23,6 @@ use crate::{
 /// Waits within this many seconds of the least tie. A wait is an `f32`, so past about 16 s it holds
 /// no microsecond of its own: waits that round together tie whatever the band.
 pub(crate) const TIE_EPSILON_SECS: f32 = 1e-6;
-
-pub(crate) trait ReadsLoad: Scorer {
-    fn score_with(
-        &self,
-        facts: &RequestFacts<'_>,
-        candidates: &[Candidate],
-        kept: &[u32],
-        out: &mut [f32],
-        load: impl Fn(&Candidate) -> Option<&LoadRow> + Copy,
-    ) -> TieBand;
-
-    fn score_front_with(
-        &self,
-        facts: &RequestFacts<'_>,
-        candidates: &[Candidate],
-        _kept: &[u32],
-        asked: &[u32],
-        out: &mut [f32],
-        load: impl Fn(&Candidate) -> Option<&LoadRow> + Copy,
-    ) -> (TieBand, ScoreFront) {
-        (
-            self.score_with(facts, candidates, asked, out, load),
-            ScoreFront::Unsaid,
-        )
-    }
-}
 
 const FEW_COSTS: usize = 16;
 

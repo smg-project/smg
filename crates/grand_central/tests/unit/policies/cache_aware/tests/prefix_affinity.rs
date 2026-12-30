@@ -13,22 +13,33 @@ fn the_deepest_holders_rank_first_and_a_miss_leaves_every_row_alike() {
 
 #[test]
 fn a_standalone_stage_does_not_read_the_loads_it_does_not_declare() {
-    let pool = [candidate(0, 0, 8), candidate(1, 0, 0)];
+    let mut pool = [candidate(0, 0, 8), candidate(1, 0, 0)];
+    pool[0].0.load = Some(LoadRow {
+        queue_complete: true,
+        queued: 1,
+        waiting_uncached_tokens: DEFAULT_MEAN_PREFILL_TOKENS + 1,
+        ..LoadRow::default()
+    });
+    pool[1].0.load = Some(LoadRow {
+        queue_complete: true,
+        ..LoadRow::default()
+    });
     let (rows, column) = (rows(&pool), column(&pool));
-    let mut out = [0.0; 2];
+    let facts = RequestFacts {
+        affinity: &column,
+        ..facts(16)
+    };
     let stage = affinity(None);
     assert!(!stage.needs().loads);
-    stage.score_with(
-        &RequestFacts {
-            affinity: &column,
-            ..facts(16)
-        },
-        &rows,
-        &kept(2),
-        &mut out,
-        |_| panic!("a standalone prefix-affinity stage declared no load reads"),
-    );
+    LOAD_READS.set(0);
+    let mut out = [0.0; 2];
+    stage.score(&facts, &rows, &kept(2), &mut out);
     assert_eq!(out, [1.0, 0.5]);
+    assert_eq!(LOAD_READS.get(), 0);
+    let (_, front) = stage.score_front(&facts, &rows, &kept(2), &kept(2), &mut out);
+    assert_eq!(out, [1.0, 0.5]);
+    assert_eq!(front, ScoreFront::At(1));
+    assert_eq!(LOAD_READS.get(), 0);
 }
 
 #[test]
@@ -39,23 +50,15 @@ fn the_affinity_pass_reads_a_kept_rows_entry_once() {
         affinity: &column,
         ..facts(16)
     };
-    let reads = std::cell::Cell::new(0u32);
+    let reads = Cell::new(0u32);
     let mut out = [0.0; 2];
     let feed = Feed::Column(&column);
-    affinity(None).rank(
-        &facts,
-        &rows,
-        &kept(2),
-        &mut out,
-        feed,
-        |_| None,
-        || {
-            |i: u32| {
-                reads.set(reads.get() + 1);
-                column[i as usize]
-            }
-        },
-    );
+    affinity(None).rank(&facts, &rows, &kept(2), &mut out, feed, || {
+        |i: u32| {
+            reads.set(reads.get() + 1);
+            column[i as usize]
+        }
+    });
     assert_eq!(out, [0.5, 1.0], "the deeper holder leads");
     assert_eq!(reads.get(), 2, "one read a kept row");
 }
@@ -225,6 +228,62 @@ fn a_sent_prefix_counts_by_its_share_of_the_whole_prompt() {
         ..hashed
     };
     assert_eq!(whole(text), (64, 200));
+}
+
+/// 64 blocks of a prompt of 312, each way a host states them, with the request's hashes and without.
+#[test]
+fn a_match_cut_short_counts_as_the_whole_prompt_and_a_measured_one_by_its_share() {
+    let pool = rows(&[candidate(0, 0, 0), candidate(1, 0, 0)]);
+    let follows = |cut, threshold| {
+        let params = PrefixAffinityParams {
+            threshold: Some(threshold),
+            source: Some(AffinitySource::Predictor),
+            ..PrefixAffinityParams::default()
+        };
+        let stage = PrefixAffinity::new(&params, Gates::of(Some(&params), None, Some(16)));
+        let held = AffinityFacts {
+            predicted_blocks: 64,
+            cut,
+            ..AffinityFacts::default()
+        };
+        let column = [held, AffinityFacts::default()];
+        let holders = [AffinityHolder {
+            predicted_blocks: 64,
+            ..AffinityHolder::default()
+        }];
+        let walked = AffinityRows {
+            cut,
+            ..named(&holders, &[], false)
+        };
+        let drawn = AffinityRows {
+            mean_in_flight: Some(0.0),
+            ..walked
+        };
+        let mut seen = Vec::new();
+        for hashed in [0, 64] {
+            for (affinity, named) in [(&column[..], None), (&[], Some(walked)), (&[], Some(drawn))]
+            {
+                let long = RequestFacts {
+                    prompt_tokens: 5_000,
+                    affinity,
+                    named,
+                    ..facts(hashed)
+                };
+                let mut out = [0.0; 2];
+                stage.score(&long, &pool, &kept(2), &mut out);
+                let said = stage.said(&long, &pool, 0);
+                assert_eq!(said.of, 312);
+                seen.push((out == [1.0, 0.5], said.blocks));
+            }
+        }
+        assert_eq!(seen, [seen[0]; 6], "cut {cut}, threshold {threshold}");
+        seen[0]
+    };
+    let (followed, missed) = ((true, 64), (false, 0));
+    assert_eq!(follows(true, 0.99), followed, "the part known is stated");
+    assert_eq!(follows(true, 1.0), missed, "as a short prompt's");
+    assert_eq!(follows(false, 0.3), missed, "1,024 tokens of 5,000");
+    assert_eq!(follows(false, 0.2), followed);
 }
 
 fn built_in() -> Engine {

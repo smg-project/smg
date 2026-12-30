@@ -117,10 +117,10 @@
 //!   takes, as the pile rule gives a worker its backlog.
 //!
 //! - **stale records** (an unreachable veto by another rule): a worker whose
-//!   KV-event stream has pushed load records is heard from every few
-//!   seconds while it is reachable (a record rides every event batch and a
-//!   heartbeat fills every silence), so no contact at all for the stale
-//!   threshold is a dead or one-way link that the transport has not
+//!   KV-event stream pushes load records is heard from every few seconds while
+//!   reachable (sparse stamps ride event batches; omitted `load` is no new
+//!   sample, not zero load, and heartbeats fill silence), so no contact for the
+//!   stale threshold is a dead or one-way link that the transport has not
 //!   reported yet: a one-way cut leaves the connection open until the
 //!   keepalive verdict, tens of seconds later, and a failed poll deadline
 //!   is deliberately not a transport failure. The veto is `unreachable`,
@@ -212,49 +212,104 @@ fn prefill_side_bound_with(
     side_bound_with(worker, prompt_tokens, wedge, 2)
 }
 
-/// [`prefill_side_bound`] for a side whose prompt's embeddings come from an
-/// encode worker (an encode-prefill-decode dispatch on the rendezvous
-/// handoff): its first response waits on the encode worker's forward and
-/// the embedding transfer before the prefill worker's own forward, work the
-/// worker's books never see (the encode call is acknowledged once the
-/// request is on the encoder's wire; the embeddings travel worker to
-/// worker). A worker that has answered nothing takes the cold-shape grace
-/// here, where [`prefill_side_bound`] judges it at the threshold: its first
-/// prompt is the encoder's first as well, and an encoder meeting its first
-/// shape builds its kernels in the same silence the grace exists for (a
-/// fresh three-role deployment answered its first image and its first video
-/// request with the silence verdict at the 3 s threshold, and both in about
-/// a second once warm). The grace is what is left of it against the time
-/// the worker's prompts have gone unanswered
-/// ([`WorkerRuntime::prefill_unanswered_total`]), as a side on a cold shape gets
-/// what is left of the grace since its dispatch
-/// ([`prefill_side_reprieve`]): the sides of a cold burst share one deadline
-/// about the grace after the run began, and a worker given up on without an
-/// answer is back at the threshold until it answers, so a real freeze met
-/// there costs the grace once. A worker that has answered is judged as a
-/// plain side is, the cold-shape grace for a longer prompt included.
+/// [`prefill_side_bound_behind_encoders`] with no per-encoder list.
 pub fn prefill_side_bound_behind_encode(
     worker: &Arc<dyn Worker>,
     prompt_tokens: u64,
 ) -> Option<Duration> {
-    let (_, wedge, _) = thresholds();
-    prefill_side_bound_behind_encode_with(worker, prompt_tokens, wedge)
+    prefill_side_bound_behind_encoders(worker, std::iter::empty(), prompt_tokens)
 }
 
-/// [`prefill_side_bound_behind_encode`] at the given wedge threshold.
+/// [`prefill_side_bound`] behind encode workers: waits on encoder forward and transfer before
+/// prefill, keeping cold-shape grace across plain answers until prefill and every assigned encoder
+/// answer an encoded prefill. Before prefill answers anything, grace deducts the max of plain and
+/// encoded unanswered time; after plain answers, prefill and each encoder spend once independently
+/// on their own engine-generation clock so a dead encoder cannot burn a cold peer's grace.
+pub fn prefill_side_bound_behind_encoders<'a>(
+    worker: &Arc<dyn Worker>,
+    encoders: impl IntoIterator<Item = &'a Arc<dyn Worker>>,
+    prompt_tokens: u64,
+) -> Option<Duration> {
+    let (_, wedge, _) = thresholds();
+    prefill_side_bound_behind_encoders_with(worker, encoders, prompt_tokens, wedge)
+}
+
+/// Ordinary prefill reprieve window for [`prefill_side_reprieve_within`]: `wedge.max(2 * eta)`
+/// capped at the wedge bound cap without cold-start grace, so a side behind encode workers does
+/// not let unrelated plain answers renew its initial behind-encode grace.
+pub fn prefill_side_reprieve_bound(
+    worker: &Arc<dyn Worker>,
+    prompt_tokens: u64,
+) -> Option<Duration> {
+    let (_, wedge, _) = thresholds();
+    prefill_side_reprieve_bound_with(worker, prompt_tokens, wedge)
+}
+
+fn prefill_side_reprieve_bound_with(
+    worker: &Arc<dyn Worker>,
+    prompt_tokens: u64,
+    wedge: Duration,
+) -> Option<Duration> {
+    let activity = worker.engine_activity();
+    side_bound_given(activity.as_deref(), prompt_tokens, wedge, 2, Duration::ZERO)
+}
+
+fn remaining_encoded_cold_grace(activity: Option<&EngineActivity>) -> Duration {
+    activity
+        .and_then(EngineActivity::encoded_cold_start_unanswered_total)
+        .map_or(Duration::ZERO, |spent| {
+            COLD_SHAPE_GRACE.saturating_sub(spent)
+        })
+}
+
+#[cfg(test)]
 fn prefill_side_bound_behind_encode_with(
     worker: &Arc<dyn Worker>,
     prompt_tokens: u64,
     wedge: Duration,
 ) -> Option<Duration> {
-    let state = worker.runtime_state();
-    let state = state.as_deref();
+    prefill_side_bound_behind_encoders_with(worker, std::iter::empty(), prompt_tokens, wedge)
+}
+
+fn prefill_side_bound_behind_encoders_with<'a>(
+    worker: &Arc<dyn Worker>,
+    encoders: impl IntoIterator<Item = &'a Arc<dyn Worker>>,
+    prompt_tokens: u64,
+    wedge: Duration,
+) -> Option<Duration> {
+    let activity = worker.engine_activity();
+    let activity = activity.as_deref();
     let grace = match worker.prefill_answered_ago() {
-        None => COLD_SHAPE_GRACE
-            .saturating_sub(state.map_or(Duration::ZERO, WorkerRuntime::prefill_unanswered_total)),
-        Some(_) => cold_shape_grace(state, prompt_tokens),
+        None => {
+            // Cap by the prefill worker's own spend-once budget until it proves alive.
+            let plain_spent =
+                activity.map_or(Duration::ZERO, EngineActivity::prefill_unanswered_total);
+            let encoded_spent = activity
+                .and_then(EngineActivity::encoded_cold_start_unanswered_total)
+                .unwrap_or(Duration::ZERO);
+            COLD_SHAPE_GRACE.saturating_sub(plain_spent.max(encoded_spent))
+        }
+        Some(_) => {
+            let prefill_grace = remaining_encoded_cold_grace(activity);
+            let encoder_grace = encoders
+                .into_iter()
+                .map(|encoder| remaining_encoded_cold_grace(encoder.engine_activity().as_deref()))
+                .max()
+                .unwrap_or(Duration::ZERO);
+            prefill_grace
+                .max(encoder_grace)
+                .max(cold_shape_grace_on(activity, prompt_tokens))
+        }
     };
-    side_bound_given(state, prompt_tokens, wedge, 2, grace)
+    side_bound_given(activity, prompt_tokens, wedge, 2, grace)
+}
+
+fn cold_shape_grace_on(activity: Option<&EngineActivity>, extra: u64) -> Duration {
+    if activity.is_some_and(|activity| activity.prefill_cold_shape(extra)) {
+        COLD_SHAPE_GRACE
+    } else {
+        Duration::ZERO
+    }
 }
 
 fn side_bound_with(
@@ -263,27 +318,29 @@ fn side_bound_with(
     wedge: Duration,
     times: u32,
 ) -> Option<Duration> {
-    let state = worker.runtime_state();
-    let state = state.as_deref();
+    let activity = worker.engine_activity();
+    let activity = activity.as_deref();
     side_bound_given(
-        state,
+        activity,
         prompt_tokens,
         wedge,
         times,
-        cold_shape_grace(state, prompt_tokens),
+        cold_shape_grace_on(activity, prompt_tokens),
     )
 }
 
 fn side_bound_given(
-    state: Option<&WorkerRuntime>,
+    activity: Option<&EngineActivity>,
     prompt_tokens: u64,
     wedge: Duration,
     times: u32,
     grace: Duration,
 ) -> Option<Duration> {
     (!wedge.is_zero()).then(|| {
-        let eta = state
-            .map_or(Duration::ZERO, |state| state.prefill_eta(prompt_tokens))
+        let eta = activity
+            .map_or(Duration::ZERO, |activity| {
+                activity.prefill_eta(prompt_tokens)
+            })
             .saturating_mul(times);
         bound_over(wedge, eta.max(grace))
     })
@@ -331,19 +388,33 @@ pub fn prefill_side_reprieve(
     dispatched_ago: Duration,
     backlog: &OnceLock<Duration>,
 ) -> SideReprieve {
-    let state = worker.runtime_state();
-    let state = state.as_deref();
+    prefill_side_reprieve_within(worker, bound, bound, dispatched_ago, backlog)
+}
+
+/// [`prefill_side_reprieve`] separating a side's initial deadline (`initial_bound`) from the
+/// ordinary reprieve window (`reprieve_bound`) so decode handoffs near `initial_bound` remain
+/// eligible while extensions stay bounded by `reprieve_bound`.
+pub fn prefill_side_reprieve_within(
+    worker: &Arc<dyn Worker>,
+    initial_bound: Duration,
+    reprieve_bound: Duration,
+    dispatched_ago: Duration,
+    backlog: &OnceLock<Duration>,
+) -> SideReprieve {
+    let activity = worker.engine_activity();
+    let activity = activity.as_deref();
     side_reprieve(
-        cold_shape_grace(state, 0),
+        cold_shape_grace_on(activity, 0),
         answered_or_handed_off(
             worker.prefill_answered_ago(),
             worker.prefill_handed_off_ago(),
-            bound,
+            initial_bound,
+            reprieve_bound,
             dispatched_ago,
         ),
-        state.and_then(WorkerRuntime::prefill_unanswered_run),
-        bound,
-        || *backlog.get_or_init(|| backlog_bound(state)),
+        activity.and_then(EngineActivity::prefill_unanswered_run),
+        reprieve_bound,
+        || *backlog.get_or_init(|| backlog_bound_on(activity)),
         dispatched_ago,
     )
 }
@@ -352,22 +423,29 @@ pub fn prefill_side_reprieve(
 fn answered_or_handed_off(
     answered: Option<Duration>,
     handed_off: Option<Duration>,
-    bound: Duration,
+    initial_bound: Duration,
+    reprieve_bound: Duration,
     dispatched_ago: Duration,
 ) -> Option<Duration> {
     let answered = answered?;
-    let past = answered.min(dispatched_ago).saturating_sub(bound);
+    // How far the side is past the later of its deadlines: the initial bound after its dispatch,
+    // or one reprieve window after the worker's last answer.
+    let past = answered
+        .saturating_sub(reprieve_bound)
+        .min(dispatched_ago.saturating_sub(initial_bound));
     Some(match handed_off {
-        Some(handed_off) if handed_off < answered && handed_off < bound && past < bound => {
+        Some(handed_off)
+            if handed_off < answered && handed_off < reprieve_bound && past < reprieve_bound =>
+        {
             handed_off.max(past)
         }
         _ => answered,
     })
 }
 
-fn backlog_bound(state: Option<&WorkerRuntime>) -> Duration {
-    state
-        .map_or(Duration::ZERO, WorkerRuntime::prefill_backlog)
+fn backlog_bound_on(activity: Option<&EngineActivity>) -> Duration {
+    activity
+        .map_or(Duration::ZERO, EngineActivity::prefill_backlog)
         .min(WEDGE_BOUND_CAP)
 }
 
@@ -590,6 +668,15 @@ fn is_superseded(worker: &Arc<dyn Worker>) -> bool {
         .is_some_and(|worker| worker.superseded.load(Ordering::Acquire))
 }
 
+/// Whether the registry has let go of `worker`. One whose replacement has another breaker config is
+/// superseded ahead of that, while its stream still speaks for the engine of both.
+fn is_retired(worker: &Arc<dyn Worker>) -> bool {
+    worker
+        .as_any()
+        .downcast_ref::<BasicWorker>()
+        .is_some_and(|worker| worker.liveness_retired.load(Ordering::Acquire))
+}
+
 /// A reachable transport is not health: a draining engine answering 503 on `/health` still relays
 /// KV batches and answers `GetLoads`, so only an outage demotion is signalled for promotion.
 pub fn on_contact(worker: &Arc<dyn Worker>) {
@@ -635,6 +722,7 @@ fn clear_unreachable_on_contact(worker: &Arc<dyn Worker>, state: Option<&WorkerR
     tests::fire_liveness_hook(tests::LivenessHook::ContactBeforeLivenessLock);
     let liveness = state.map(WorkerRuntime::liveness_lock);
     if stall_reason_of(worker, state) != Some(StallReason::Unreachable)
+        || state.is_some_and(|state| !is_of_same_engine(worker, state))
         || state.is_some_and(WorkerRuntime::contact_failure_active)
     {
         return;
@@ -647,8 +735,18 @@ fn clear_unreachable_on_contact(worker: &Arc<dyn Worker>, state: Option<&WorkerR
 /// Record freshness from a sibling transport without clearing primary transport failures or vetoes.
 pub fn on_sibling_contact(worker: &Arc<dyn Worker>) {
     if let Some(state) = worker.runtime_state() {
-        state.note_sibling_contact();
+        with_live_worker(&state, worker, false, |_| {
+            state.note_sibling_contact();
+        });
     }
+}
+
+/// Whether the worker has an unresolved primary transport failure or `Unreachable` veto.
+pub(crate) fn needs_recovery(worker: &Arc<dyn Worker>) -> bool {
+    worker.stall_reason() == Some(StallReason::Unreachable)
+        || worker
+            .runtime_state()
+            .is_some_and(|state| state.transport_failure_pending())
 }
 
 fn with_live_worker(
@@ -664,6 +762,13 @@ fn with_live_worker(
             true
         }
     }
+}
+
+/// Asked under `liveness_lock`, which a replacement by another engine holds as it takes over the
+/// runtime: past that, `worker` says nothing of the veto on it.
+fn is_of_same_engine(worker: &Arc<dyn Worker>, runtime: &WorkerRuntime) -> bool {
+    let activity = worker.engine_activity();
+    activity.is_none_or(|own| Arc::ptr_eq(&own, &runtime.engine_activity()))
 }
 
 /// Confirm primary-transport contact for a decoded reply, honoring any active liveness guard.
@@ -907,6 +1012,9 @@ pub fn on_token_contact_on(runtime: &WorkerRuntime, worker: &Arc<dyn Worker>, no
         #[cfg(test)]
         tests::fire_liveness_hook(tests::LivenessHook::TokenBeforeLivenessLock);
         let liveness = runtime.liveness_lock();
+        if !is_of_same_engine(target, runtime) {
+            return;
+        }
         match runtime.stall_reason() {
             Some(StallReason::Unreachable) if !runtime.contact_failure_active() => {
                 set(target, Some(runtime), None, "contact");
@@ -922,17 +1030,35 @@ pub fn on_token_contact_on(runtime: &WorkerRuntime, worker: &Arc<dyn Worker>, no
 }
 
 pub(crate) fn retire_engine_stall(worker: &Arc<dyn Worker>, cause: &'static str) {
+    retire_engine_stall_if(worker, None, false, cause);
+}
+
+pub(crate) fn retire_engine_stall_if(
+    worker: &Arc<dyn Worker>,
+    expected_seq: Option<u64>,
+    clear_pushed: bool,
+    cause: &'static str,
+) -> bool {
     let Some(state) = worker.runtime_state() else {
-        return;
+        return expected_seq.is_none_or(|seq| seq == 0);
     };
     let _liveness = state.liveness_lock();
-    if is_superseded(worker) || !state.engine_stalled() {
-        return;
+    if is_superseded(worker) {
+        return false;
     }
-    state.note_engine_stall(false);
-    if state.stall_reason() == Some(StallReason::Wedged) && state.tracked_load() == 0 {
-        set(worker, Some(&state), None, cause);
+    if expected_seq.is_some_and(|seq| state.load_record_seq() != seq) {
+        return false;
     }
+    if clear_pushed {
+        state.forget_load_records();
+    }
+    if state.engine_stalled() {
+        state.note_engine_stall(false);
+        if state.stall_reason() == Some(StallReason::Wedged) && state.tracked_load() == 0 {
+            set(worker, Some(&state), None, cause);
+        }
+    }
+    true
 }
 
 pub(crate) fn retire_stream_stalls(workers: &[Arc<dyn Worker>]) {
@@ -950,6 +1076,20 @@ enum Silence {
 pub(crate) fn on_load_poll(worker: &Arc<dyn Worker>, state: Option<&WorkerRuntime>, waiting: i64) {
     let (_, wedge, _) = thresholds();
     on_load_report_on(worker, state, waiting, Silence::Poll, false, None, wedge);
+}
+
+/// From its first load record on, `worker` is judged by its stream's cadence. A record that comes
+/// in behind the worker's replacement says nothing of the stream of the runtime's new owner.
+pub(crate) fn on_load_record(worker: &Arc<dyn Worker>, state: &WorkerRuntime) {
+    if state.pushes_load_records() {
+        return;
+    }
+    let _liveness = state.liveness_lock();
+    let activity = worker.engine_activity();
+    let same_engine = activity.is_none_or(|own| Arc::ptr_eq(&own, &state.engine_activity()));
+    if same_engine && !is_retired(worker) {
+        state.note_load_record();
+    }
 }
 
 pub(crate) fn on_load_report(
@@ -1040,10 +1180,13 @@ fn on_load_report_on(
         ),
         Silence::Poll => (false, state.is_some_and(WorkerRuntime::engine_stalled)),
     };
-    if let Some(state) =
-        state.filter(|_| pushed && stall_reason_of(worker, state) != Some(StallReason::Unreachable))
-    {
-        state.note_engine_stall(engine_stalled);
+    if pushed {
+        if let Some(state) = state {
+            state.note_pushed_load_report();
+            if stall_reason_of(worker, Some(state)) != Some(StallReason::Unreachable) {
+                state.note_engine_stall(engine_stalled);
+            }
+        }
     }
     match stall_reason_of(worker, state) {
         Some(StallReason::Wedged) => {
@@ -1213,8 +1356,11 @@ mod tests {
     use super::*;
     use crate::{
         health::circuit_breaker::CircuitBreakerConfig,
+        identity::basic::tests::transport_hook_of,
         registry::event::{WorkerConnected, WorkerSignal},
+        runtime::STALE_BIT,
         test_support::{no_health_check, BasicWorkerBuilder},
+        worker::{ConnectionMode, TransportState, WorkerSpec},
     };
 
     #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1593,11 +1739,12 @@ mod tests {
                     runtime.prefill_answered_ago_at(at),
                     runtime.prefill_handed_off_ago_at(at),
                     bound,
+                    bound,
                     waited,
                 ),
                 runtime.prefill_unanswered_run_at(at),
                 bound,
-                || backlog_bound(w.runtime_state().as_deref()),
+                || backlog_bound_on(w.engine_activity().as_deref()),
                 waited,
             )
         };
@@ -1670,8 +1817,13 @@ mod tests {
             [NEVER, 1_000, 3_000, NEVER],  // never answered: no credit
             [2_000, NEVER, 3_000, 2_000],  // no handoff
         ] {
-            let seen =
-                answered_or_handed_off(opt(answered), opt(handed_off), bound, ms(dispatched));
+            let seen = answered_or_handed_off(
+                opt(answered),
+                opt(handed_off),
+                bound,
+                bound,
+                ms(dispatched),
+            );
             assert_eq!(seen, opt(silent), "{answered} {handed_off} {dispatched}");
         }
         let judge = |silent: u64, run: u64, dispatched: u64| {
@@ -2173,6 +2325,32 @@ mod tests {
             w.circuit_breaker_can_execute(),
             "primary contact clears failure, lifts Unreachable, and resets the breaker"
         );
+
+        {
+            use crate::worker::RuntimeType;
+            let replacement: Arc<dyn Worker> = Arc::new(
+                BasicWorkerBuilder::new("http://w1:8000")
+                    .runtime_type(RuntimeType::Sglang)
+                    .health_config(no_health_check())
+                    .circuit_breaker_config(CircuitBreakerConfig::default())
+                    .build(),
+            );
+            assert!(replacement.inherit_shared_state_from(w.as_ref()));
+            let shared_rt = replacement.runtime_state().unwrap();
+            shared_rt.note_load_record();
+            thread::sleep(Duration::from_millis(35));
+            on_sibling_contact(&w);
+            assert!(
+                shared_rt.latest_contact_age() >= stale,
+                "retired worker sibling contact must not refresh replacement liveness"
+            );
+            sweep_with(&replacement, stall, DEFAULT_WEDGE, stale);
+            assert_eq!(
+                replacement.stall_reason(),
+                Some(StallReason::Unreachable),
+                "silent replacement still vetoes despite late retired sibling reply"
+            );
+        }
     }
 
     #[test]
@@ -4358,12 +4536,11 @@ mod tests {
 
     /// The prefill side of a request whose embeddings come from an encode
     /// worker has the encoder's forward and the transfer in front of its
-    /// first response, work the worker's books never see; on a worker that
-    /// has answered nothing its prompt is the encoder's first shape as well
-    /// (the first image prompt of a fresh deployment, 95 tokens), so the
-    /// side gets the grace a plain side is refused, once: a worker that has
-    /// answered is judged as a plain side is, the cold-shape grace for a
-    /// longer prompt (the first video prompt, 1,162 tokens) included.
+    /// first response, work the worker's plain books never see; its first
+    /// encoded prompt (e.g., 95 tokens) keeps the cold-shape grace even after
+    /// plain text answers, until an encoded prefill answers, after which it is
+    /// judged as a plain side is (including the cold-shape grace for a longer
+    /// prompt such as the first video prompt, 1,162 tokens).
     #[test]
     fn a_prefill_side_behind_an_encode_worker_gets_the_grace_until_its_worker_has_answered() {
         let w = worker();
@@ -4418,8 +4595,19 @@ mod tests {
             .note_prefill_ended(95, true, Some(0));
         assert_eq!(
             prefill_side_bound_behind_encode_with(&w, 95, DEFAULT_WEDGE),
+            Some(COLD_SHAPE_GRACE),
+            "plain text answers alone keep behind-encode cold-start grace"
+        );
+        w.engine_activity()
+            .unwrap()
+            .note_encoded_cold_start_started();
+        w.engine_activity()
+            .unwrap()
+            .note_encoded_cold_start_ended(true);
+        assert_eq!(
+            prefill_side_bound_behind_encode_with(&w, 95, DEFAULT_WEDGE),
             Some(DEFAULT_WEDGE),
-            "the worker has answered: the threshold, as a plain side"
+            "after an encoded answer: the threshold, as a plain side"
         );
         assert_eq!(
             prefill_side_bound_behind_encode_with(&w, 1_162, DEFAULT_WEDGE),
@@ -4430,7 +4618,7 @@ mod tests {
             assert_eq!(
                 prefill_side_bound_behind_encode_with(&w, prompt_tokens, DEFAULT_WEDGE),
                 prefill_side_bound_with(&w, prompt_tokens, DEFAULT_WEDGE),
-                "a worker that has answered is judged as a plain side is ({prompt_tokens} tokens)"
+                "a worker that has answered an encoded side is judged as a plain side is ({prompt_tokens} tokens)"
             );
         }
         w.runtime_state()
@@ -4440,6 +4628,259 @@ mod tests {
             prefill_side_bound_behind_encode_with(&w, 32_768, DEFAULT_WEDGE),
             prefill_side_bound_with(&w, 32_768, DEFAULT_WEDGE),
             "behind a backlog too"
+        );
+    }
+
+    #[test]
+    fn behind_encoders_keeps_cold_grace_for_text_then_media_and_cold_peer_encoder_with_spend_once_cap(
+    ) {
+        let prefill = worker();
+        let e1 = worker();
+        let e2 = worker();
+        let t0 = now_ms().max(1);
+
+        // Plain text answers warm prefill's text path, not its behind-encode path.
+        let p_rt = prefill.runtime_state().unwrap();
+        p_rt.note_prefill_started_at(42, true, t0);
+        p_rt.note_prefill_ended_at(42, true, Some(0), t0 + 100);
+        assert_eq!(
+            prefill_side_bound_behind_encoders_with(&prefill, [&e1], 35, DEFAULT_WEDGE),
+            Some(COLD_SHAPE_GRACE),
+            "first media prompt shorter than longest text prompt still gets grace"
+        );
+
+        // First encoded answer warms both prefill and e1.
+        let p_act = prefill.engine_activity().unwrap();
+        let e1_act = e1.engine_activity().unwrap();
+        p_act.note_encoded_cold_start_started_at(t0 + 100);
+        e1_act.note_encoded_cold_start_started_at(t0 + 100);
+        p_act.note_encoded_cold_start_ended_at(true, t0 + 5_000);
+        e1_act.note_encoded_cold_start_ended_at(true, t0 + 5_000);
+        assert_eq!(
+            prefill_side_bound_behind_encoders_with(&prefill, [&e1], 35, DEFAULT_WEDGE),
+            Some(DEFAULT_WEDGE),
+            "warm prefill + warm e1 returns to threshold"
+        );
+        assert_eq!(
+            prefill_side_bound_behind_encoders_with(&prefill, [&e1], 512, DEFAULT_WEDGE),
+            Some(COLD_SHAPE_GRACE),
+            "warm prefill + warm e1 still gets cold-shape grace for a longer prompt"
+        );
+
+        // Cold e2 in a 2E pool gets its own spend-once grace even after e1 warmed prefill.
+        assert_eq!(
+            prefill_side_bound_behind_encoders_with(&prefill, [&e2], 35, DEFAULT_WEDGE),
+            Some(COLD_SHAPE_GRACE),
+            "cold e2 gets grace after e1 answered"
+        );
+        let e2_act = e2.engine_activity().unwrap();
+        e2_act.note_encoded_cold_start_started_at(t0 + 5_000);
+        e2_act.note_encoded_cold_start_ended_at(false, t0 + 125_000);
+        assert_eq!(
+            prefill_side_bound_behind_encoders_with(&prefill, [&e2], 35, DEFAULT_WEDGE),
+            Some(DEFAULT_WEDGE),
+            "dead e2 spends grace once then drops to threshold"
+        );
+
+        // A dead prefill worker never gets a second grace across plain, encoded, or another encoder.
+        let dead_p = worker();
+        let fresh_e = worker();
+        let dead_act = dead_p.engine_activity().unwrap();
+        dead_act.note_prefill_started_at(30, false, t0);
+        dead_act.note_prefill_ended_at(30, false, None, t0 + 3_000);
+        assert_eq!(
+            prefill_side_bound_behind_encoders_with(&dead_p, [&fresh_e], 30, DEFAULT_WEDGE),
+            Some(Duration::from_secs(117)),
+            "plain silence deducts from dead prefill worker's budget"
+        );
+        dead_act.note_encoded_cold_start_started_at(t0 + 3_000);
+        dead_act.note_encoded_cold_start_ended_at(false, t0 + 123_000);
+        assert_eq!(
+            prefill_side_bound_behind_encoders_with(&dead_p, [&fresh_e], 30, DEFAULT_WEDGE),
+            Some(DEFAULT_WEDGE),
+            "dead prefill worker never gets another grace from a fresh encoder"
+        );
+    }
+
+    #[test]
+    fn behind_encoders_resets_encoded_grace_only_for_different_engine_replacement() {
+        use crate::worker::{ConnectionMode, RuntimeType, WorkerSpec, WorkerType};
+
+        let build = |url: &str, engine: &str, role: WorkerType| -> Arc<dyn Worker> {
+            let mut spec = WorkerSpec::new(url);
+            spec.worker_type = role;
+            spec.connection_mode = ConnectionMode::Grpc;
+            spec.runtime_type = RuntimeType::Sglang;
+            spec.dp_base_url = Some(engine.to_string());
+            Arc::new(
+                BasicWorkerBuilder::from_spec(spec)
+                    .health_config(no_health_check())
+                    .build(),
+            )
+        };
+
+        // Warm prefill and warm e1 on engine generation A.
+        let old_p = build(
+            "grpc://p-rep:30000",
+            "grpc://eng-p-a:30000",
+            WorkerType::Prefill,
+        );
+        let old_e = build(
+            "grpc://e-rep:30020",
+            "grpc://eng-e-a:30020",
+            WorkerType::Encode,
+        );
+        let t0 = now_ms().max(1);
+        old_p
+            .runtime_state()
+            .unwrap()
+            .note_prefill_started_at(64, true, t0);
+        old_p
+            .runtime_state()
+            .unwrap()
+            .note_prefill_ended_at(64, true, Some(0), t0 + 100);
+        old_p
+            .engine_activity()
+            .unwrap()
+            .note_encoded_cold_start_started_at(t0 + 100);
+        old_p
+            .engine_activity()
+            .unwrap()
+            .note_encoded_cold_start_ended_at(true, t0 + 500);
+        old_e
+            .engine_activity()
+            .unwrap()
+            .note_encoded_cold_start_started_at(t0 + 100);
+        old_e
+            .engine_activity()
+            .unwrap()
+            .note_encoded_cold_start_ended_at(true, t0 + 500);
+        assert_eq!(
+            prefill_side_bound_behind_encoders_with(&old_p, [&old_e], 35, DEFAULT_WEDGE),
+            Some(DEFAULT_WEDGE),
+            "warm prefill + warm encoder start at threshold"
+        );
+
+        // Same-engine metadata replacement preserves encoded warm state.
+        let same_p = build(
+            "grpc://p-rep:30000",
+            "grpc://eng-p-a:30000",
+            WorkerType::Prefill,
+        );
+        let same_e = build(
+            "grpc://e-rep:30020",
+            "grpc://eng-e-a:30020",
+            WorkerType::Encode,
+        );
+        assert!(same_p.inherit_shared_state_from(old_p.as_ref()));
+        assert!(same_e.inherit_shared_state_from(old_e.as_ref()));
+        assert_eq!(
+            prefill_side_bound_behind_encoders_with(&same_p, [&same_e], 35, DEFAULT_WEDGE),
+            Some(DEFAULT_WEDGE),
+            "same-engine replacement preserves encoded warm flag"
+        );
+
+        // Different-engine replacement resets encoded grace and isolates from old activity.
+        let old_e_act = same_e.engine_activity().unwrap();
+        let new_e = build(
+            "grpc://e-rep:30020",
+            "grpc://eng-e-b:30020",
+            WorkerType::Encode,
+        );
+        assert!(new_e.inherit_shared_state_from(same_e.as_ref()));
+        assert_eq!(
+            prefill_side_bound_behind_encoders_with(&same_p, [&new_e], 35, DEFAULT_WEDGE),
+            Some(COLD_SHAPE_GRACE),
+            "different-engine encoder replacement starts cold with full grace"
+        );
+        old_e_act.note_encoded_cold_start_ended_at(true, t0 + 1_000);
+        assert_eq!(
+            prefill_side_bound_behind_encoders_with(&same_p, [&new_e], 35, DEFAULT_WEDGE),
+            Some(COLD_SHAPE_GRACE),
+            "settling predecessor engine activity cannot warm replacement"
+        );
+
+        let new_p = build(
+            "grpc://p-rep:30000",
+            "grpc://eng-p-b:30000",
+            WorkerType::Prefill,
+        );
+        assert!(new_p.inherit_shared_state_from(same_p.as_ref()));
+        assert_eq!(
+            prefill_side_bound_behind_encoders_with(&new_p, [&same_e], 35, DEFAULT_WEDGE),
+            Some(COLD_SHAPE_GRACE),
+            "different-engine prefill replacement starts cold with full grace"
+        );
+
+        // Different-engine replacement of a never-answered prefill that spent 120 s plain silence
+        // must not inherit the predecessor's plain_spent or lose its cold-shape grace.
+        let dead_p = build(
+            "grpc://p-dead-rep:30000",
+            "grpc://eng-dead-a:30000",
+            WorkerType::Prefill,
+        );
+        let dead_act = dead_p.engine_activity().unwrap();
+        dead_act.note_prefill_started_at(35, false, t0);
+        dead_act.note_prefill_ended_at(35, false, None, t0 + 120_000);
+        assert_eq!(
+            prefill_side_bound_behind_encoders_with(&dead_p, [&same_e], 35, DEFAULT_WEDGE),
+            Some(DEFAULT_WEDGE),
+            "predecessor exhausted its own plain spend-once budget"
+        );
+        let fresh_p = build(
+            "grpc://p-dead-rep:30000",
+            "grpc://eng-dead-b:30000",
+            WorkerType::Prefill,
+        );
+        assert!(fresh_p.inherit_shared_state_from(dead_p.as_ref()));
+        assert_eq!(
+            prefill_side_bound_behind_encoders_with(&fresh_p, [&same_e], 35, DEFAULT_WEDGE),
+            Some(COLD_SHAPE_GRACE),
+            "different-engine replacement starts with a fresh prefill book and full grace"
+        );
+
+        // Reprieve bound excludes cold-shape grace so plain answers cannot renew it.
+        assert_eq!(
+            prefill_side_reprieve_bound_with(&old_p, 128, DEFAULT_WEDGE),
+            Some(DEFAULT_WEDGE),
+            "reprieve bound ignores cold-shape grace even when prompt exceeds longest_answered"
+        );
+
+        // Handoff near the 120 s initial bound stays eligible and caps extension to 3 s.
+        let initial = COLD_SHAPE_GRACE;
+        let reprieve = DEFAULT_WEDGE;
+        assert_eq!(
+            answered_or_handed_off(
+                Some(Duration::from_secs(130)),
+                Some(Duration::from_secs(1)),
+                initial,
+                reprieve,
+                Duration::from_secs(120),
+            ),
+            Some(Duration::from_secs(1)),
+            "decode handoff at 119 s stays eligible at the 120 s initial deadline"
+        );
+        assert_eq!(
+            answered_or_handed_off(
+                Some(Duration::from_secs(133)),
+                Some(Duration::from_millis(500)),
+                initial,
+                reprieve,
+                Duration::from_secs(123),
+            ),
+            Some(Duration::from_secs(133)),
+            "handoff extension stops once reprieve_bound past initial_bound has elapsed"
+        );
+        assert_eq!(
+            answered_or_handed_off(
+                Some(Duration::from_secs(73)),
+                Some(Duration::from_millis(500)),
+                initial,
+                reprieve,
+                Duration::from_secs(123),
+            ),
+            Some(Duration::from_secs(73)),
+            "an unrelated text answer at 50 s does not extend handoff eligibility past 123 s"
         );
     }
 
@@ -5043,6 +5484,143 @@ mod tests {
             rt.token_progress_age()
         );
         old_activity.note_output_ended();
+    }
+
+    type Recover = fn(&Arc<dyn Worker>, &WorkerRuntime);
+
+    const RECOVERIES: [(&str, LivenessHook, Recover); 3] = [
+        (
+            "contact",
+            LivenessHook::ContactBeforeLivenessLock,
+            |w, _| {
+                on_contact(w);
+            },
+        ),
+        ("token", LivenessHook::TokenBeforeLivenessLock, |w, rt| {
+            on_token_contact_on(rt, w, now_ms());
+        }),
+        (
+            "transport",
+            LivenessHook::ContactBeforeLivenessLock,
+            |w, _| {
+                transport_hook_of(w.as_ref())(TransportState::Connected);
+            },
+        ),
+    ];
+
+    /// Runs `recover` on `old` and `between` at the moment it has found its target and asks for the
+    /// liveness lock.
+    fn recover_around(
+        (point, recover): (LivenessHook, Recover),
+        old: &Arc<dyn Worker>,
+        between: impl Fn() + 'static,
+    ) {
+        use std::sync::atomic::AtomicBool;
+
+        let reached = Arc::new(AtomicBool::new(false));
+        let seen = Arc::clone(&reached);
+        LIVENESS_HOOK.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(move |at| {
+                if at == point && !seen.swap(true, Ordering::AcqRel) {
+                    between();
+                }
+            }));
+        });
+        recover(old, &old.runtime_state().unwrap());
+        LIVENESS_HOOK.with(|slot| *slot.borrow_mut() = None);
+        assert!(reached.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn a_recovery_overtaken_by_a_replacement_lets_no_request_past_its_open_breaker() {
+        use metrics_exporter_prometheus::PrometheusBuilder;
+
+        use crate::health::circuit_breaker::CircuitState;
+
+        let build = |failure_threshold| -> Arc<dyn Worker> {
+            Arc::new(
+                BasicWorkerBuilder::new("grpc://w-breaker-swap:8000")
+                    .connection_mode(ConnectionMode::Grpc)
+                    .health_config(no_health_check())
+                    .circuit_breaker_config(CircuitBreakerConfig {
+                        failure_threshold,
+                        ..CircuitBreakerConfig::default()
+                    })
+                    .build(),
+            )
+        };
+        for ((name, point, recover), opens) in
+            RECOVERIES.into_iter().flat_map(|r| [(r, true), (r, false)])
+        {
+            let recorder = PrometheusBuilder::new().build_recorder();
+            let handle = recorder.handle();
+            let third = metrics::with_local_recorder(&recorder, || {
+                let old = build(3);
+                old.set_stall(Some(StallReason::Unreachable));
+                let second = build(2);
+                assert!(second.inherit_shared_state_from(old.as_ref()));
+                let third = build(1);
+                let next = Arc::clone(&third);
+                recover_around((point, recover), &old, move || {
+                    assert!(next.inherit_shared_state_from(second.as_ref()));
+                    let published = next.runtime_state().unwrap().published_state();
+                    assert_eq!(published & STALE_BIT, 0, "it speaks for itself at once");
+                    if opens {
+                        next.record_circuit_breaker_outcome(false);
+                    }
+                });
+                third
+            });
+
+            assert_eq!(third.stall_reason(), None, "{name}: the engine was heard");
+            let reason = if opens { "circuit_open" } else { "none" };
+            let shown = handle.render();
+            let shown: Vec<_> = shown
+                .lines()
+                .filter(|line| line.starts_with("smg_worker_state{") && line.ends_with(" 1"))
+                .collect();
+            assert!(
+                shown.len() == 1 && shown[0].contains(&format!("reason=\"{reason}\"")),
+                "{name}: ahead of any read, with its breaker open: {opens}: {shown:?}"
+            );
+            assert_eq!(third.published_available(), !opens, "{name}");
+            let open = third.circuit_breaker_state() == CircuitState::Open;
+            assert_eq!(open, opens, "{name}");
+            assert_eq!(third.is_available(), !opens, "{name}: open: {opens}");
+            assert_eq!(third.routing_state().can_execute, !opens, "{name}");
+            third.reset_circuit_breaker();
+            assert!(third.published_available(), "{name}: its own publish holds");
+        }
+    }
+
+    #[test]
+    fn a_recovery_overtaken_by_a_replacement_keeps_the_veto_of_another_engine() {
+        let build = |engine: &str| -> Arc<dyn Worker> {
+            let mut spec = WorkerSpec::new("grpc://w-veto-swap:8000");
+            spec.connection_mode = ConnectionMode::Grpc;
+            spec.dp_base_url = Some(engine.to_string());
+            Arc::new(
+                BasicWorkerBuilder::from_spec(spec)
+                    .health_config(no_health_check())
+                    .build(),
+            )
+        };
+        let unreachable = Some(StallReason::Unreachable);
+        for (name, point, recover) in RECOVERIES {
+            for (engine, left) in [
+                ("grpc://eng-b:8000", unreachable),
+                ("grpc://eng-a:8000", None),
+            ] {
+                let old = build("grpc://eng-a:8000");
+                old.set_stall(unreachable);
+                let new = build(engine);
+                let (next, previous) = (Arc::clone(&new), Arc::clone(&old));
+                recover_around((point, recover), &old, move || {
+                    assert!(next.inherit_shared_state_from(previous.as_ref()));
+                });
+                assert_eq!(new.stall_reason(), left, "{name}: {engine}");
+            }
+        }
     }
 
     #[test]

@@ -173,14 +173,17 @@ Pass `--spec-file` on every start.
 |---|---|---|
 | `--shutdown-settle-secs` | 5 | The settle window, in seconds. At most half of the grace period. |
 | `--shutdown-grace-period-secs` | 30 | The grace period, in seconds. It is positive and includes the settle window. |
-| `--decide-shards` | available parallelism, at most 8 | From 1 to 256. Each model maps to one shard with room for 128 jobs. |
+| `--decide-shards` | available parallelism, at most 8 | From 1 to 256. Each model maps to one shard with room for up to 1,024 jobs, bounded by each request's budget. |
 | `--runtime-worker-threads` | the async runtime's default | From 1 to 4096 when set. |
 | `--log-level` | `info` | Also accepts `debug`, `warn` and `error`. |
 | `--log-json` | off | Write logs as JSON. Text output is the default. |
 
 - At a shutdown `/readiness` answers 503 at once; the listeners take calls for `--shutdown-settle-secs` more, then close within the grace period.
 
-- A full shard of `--decide-shards` answers `Busy` (`queue_depth`), and the gateway decides the request, or holds it and asks again.
+- A shard of `--decide-shards` answers `Busy` (`queue_depth`) when its 1,024-job queue is full, or when backlog reaches half the request's remaining budget at measured decision time.
+  The gateway then decides the request, or holds it and asks again.
+
+- Past 128 jobs in the shard that half is at most 2.5 ms, and a request that repeats an unanswered ask (`again`) is refused only by a full queue.
 
 - `RUST_LOG` can set the log filter.
 
@@ -802,6 +805,9 @@ It builds the protocol and the clients, and no part of the controller.
   Each frame then goes by the profile that decides its request.
   A key ring's frame states its key's place, and a prefix ring's frame states its heads' places at that profile's depth.
 
+- A `single` binding's canary may read a hash ring by a place of its own.
+  Its frame carries those places in `DecideRequest.canary_ring_positions`, and an older gateway that omits them falls back to the canary stage's own ring.
+
 - A realtime session's set-up is asked as a `single` request of its model, with the same wait.
   Its lease is dispatched at the set-up and ends with the session, with no outcome.
   A shed or a queue is the set-up's answer.
@@ -828,7 +834,7 @@ It builds the protocol and the clients, and no part of the controller.
 - One spec the gateway runs already is applied once more: the one it started under, where a `share` of `auto` stood as one host alone.
   Its first push puts it in force under the controller's count of gateways.
 
-- A pushed spec can be an [audit's](guarantees.md#an-audit): the standing spec with the audit's shadows, under profile names that begin with `audit/`.
+- A pushed spec can be an [audit's](guarantees.md#an-audit): the standing spec with the audit's compare profiles, under profile names that begin with `audit/`.
   The gateway checks it as it checks every pushed spec.
 
 - One reader takes the pushes.
@@ -1252,6 +1258,8 @@ The controller also records it on the served worker's circuit breaker, under a l
   The stream stays open and silent.
   Its watcher keeps the list it holds.
 
+- A position under a term reused by a restore from another take, an unverified restore or a rollback counts as another run's too.
+
 - A watch that resumes from a position that leader's own log passed and no longer holds follows this run.
   It gets `SnapshotRequired` at once, as ever, and turns nothing: the leader goes on deciding.
 
@@ -1292,7 +1300,8 @@ The controller also records it on the served worker's circuit breaker, under a l
 - A standby that is not synced answers `UNAVAILABLE` and names the leader it knows.
 
 - A watch that resumes from a position its standby has not applied yet is held until the standby applies it.
-  A position that standby's log cannot reach gets `SnapshotRequired`.
+  Under a term reused by a restore from another take, an unverified restore or a rollback, it gets `SnapshotRequired` instead.
+  A position that standby's log cannot reach also gets `SnapshotRequired`.
 
 - A watch held so ends with `SnapshotRequired` when its standby takes the lead: a leader holds no position past its own head.
   A standby that takes the lead over no row holds the watch on, as the leader of an unproven list.
@@ -1300,7 +1309,8 @@ The controller also records it on the served worker's circuit breaker, under a l
 - A watch that finds its standby out of sync ends with `UNAVAILABLE` and the known leader.
   The watcher can resume from its position at any synced replica.
 
-- If the standby has already restored and caught up, a watch whose position the log lost gets `SnapshotRequired`.
+- A watch open across any restore gets `SnapshotRequired` at its next read of the log, even at a place the new history holds.
+  If the standby has already restored and caught up, a watch whose position the log lost also gets `SnapshotRequired`.
 
 - A change of leader ends a watch on a standby, and that standby's own take can end it too.
   A watch that finds its replica leading first stands under the new term, and ends with `ABORTED` as a leader's does.
@@ -1315,8 +1325,11 @@ The controller also records it on the served worker's circuit breaker, under a l
 
 - A patch sets and removes labels and can replace overload thresholds.
 
-- A deregistration can mark draining, or remove.
-  A drain needs a later remove.
+- A deregistration with `drain` marks the row draining, or removes it at once when `drain_settle_secs` is zero.
+  With counted leases it leaves when the last ends or the drain window (`drain_settle_secs`, default 5 s) elapses; otherwise it waits the window.
+
+- A leader re-arms control-owned draining rows under its new term after a leadership change.
+  Re-registering the URL cancels pending removal, and a call without `drain` removes the row immediately.
 
 - A patch or a deregistration of a row that another maker holds is refused with `PERMISSION_DENIED`, whatever revision it names.
   A row that discovery wrote is one such.
@@ -1885,7 +1898,7 @@ let placement = asked.place(&request)?;
 - The ask of such a request waits for its answer as long as the ticket has left, where the host's wait is shorter and not zero.
   A late answer then means that the ticket's wait is over, and the request is refused with its retry hint.
 
-- One more request waits: a first ask with no answer, of a band the host's own spec holds under `enforce`.
+- One more request waits: a first ask with no answer, of a band the host's own spec holds.
   `Asked::place` answers it a ticket of the host's own (`Unplaced::Held`), which waits its band's longest wait at most.
 
 - That first frame states the band's longest wait, and the ticket keeps the ask where no answer came inside the host's wait.

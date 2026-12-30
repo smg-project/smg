@@ -39,6 +39,7 @@ mod decode_calls;
 mod encodes;
 mod ends;
 mod frames;
+mod half_snapshot;
 mod held_lists;
 mod pairs;
 mod placed_by_host;

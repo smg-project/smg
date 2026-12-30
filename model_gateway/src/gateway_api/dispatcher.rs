@@ -1004,7 +1004,7 @@ impl GatewayApiDispatcher {
             reason = "Gateway API RequestMirror is best-effort fire-and-forget and must not block the primary response; the task is bounded by count/byte semaphore permits and a deadline"
         )]
         tokio::spawn(async move {
-            let (_count_permit, _byte_permit) = (count_permit, byte_permit);
+            let (_count_permit, byte_permit) = (count_permit, byte_permit);
             apply_request_header_modifiers(mirror_target.filters(), req.headers_mut());
             let effective_host =
                 url_rewrite_host(mirror_target.filters()).or(rewrite_host.as_deref());
@@ -1019,9 +1019,25 @@ impl GatewayApiDispatcher {
                 timeouts,
                 req,
             );
-            match timeout(lifetime, forward).await {
-                Ok(resp) => {
-                    debug!(status = %resp.status(), "completed async RequestMirror dispatch");
+            let mirrored = async {
+                let resp = forward.await;
+                // The byte budget bounds a mirror until its reply's headers, not for a whole reply.
+                drop(byte_permit);
+                let status = resp.status();
+                // A model server aborts the generation when the connection closes, so the reply is
+                // read to its end.
+                let mut body = resp.into_body();
+                while let Some(frame) = body.frame().await {
+                    frame?;
+                }
+                Ok::<_, axum::Error>(status)
+            };
+            match timeout(lifetime, Box::pin(mirrored)).await {
+                Ok(Ok(status)) => {
+                    debug!(%status, "completed async RequestMirror dispatch");
+                }
+                Ok(Err(error)) => {
+                    debug!(%error, "async RequestMirror reply ended early");
                 }
                 Err(_) => {
                     debug!(

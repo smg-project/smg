@@ -37,14 +37,20 @@ async fn glm53_checkpoint_components(
     for id in 0..=100 {
         vocab.insert(format!("token{id}"), serde_json::json!(id));
     }
-    std::fs::write(
-        &path,
-        serde_json::json!({
-            "version": "1.0", "model": {"type": "WordLevel", "vocab": vocab, "unk_token": "token0"}
-        })
-        .to_string(),
-    )
-    .unwrap();
+    let mut tokenizer = serde_json::json!({
+        "version": "1.0", "model": {"type": "WordLevel", "vocab": vocab, "unk_token": "token0"}
+    });
+    if config["model_type"] == "glm5_next" {
+        tokenizer["added_tokens"] = serde_json::json!(["<|assistant|>", "<think>", "</think>"]
+            .into_iter()
+            .enumerate()
+            .map(|(i, content)| serde_json::json!({
+                "id":101+i, "content":content, "single_word":false, "lstrip":false,
+                "rstrip":false, "normalized":false, "special":true
+            }))
+            .collect::<Vec<_>>());
+    }
+    std::fs::write(&path, tokenizer.to_string()).unwrap();
     std::fs::write(dir.path().join("config.json"), config.to_string()).unwrap();
     std::fs::write(dir.path().join("chat_template.jinja"), template).unwrap();
     let tokenizer = HuggingFaceTokenizer::from_file(path.to_str().unwrap()).unwrap();
@@ -97,7 +103,7 @@ async fn glm53_media_returns_normal_completion_and_stream_without_media_processi
         register_worker_with_labels(&registry, port, WorkerType::Regular, LANGUAGE_MODEL_ONLY);
         let deps = PipelineDeps::new(
             registry.clone(),
-            Arc::new(PolicyRegistry::new(PolicyConfig::Random)),
+            placing_by("random"),
             None,
             None,
             Duration::from_secs(60),
@@ -163,7 +169,7 @@ async fn glm53_sglang_pd_builds_text_only_for_chat_and_messages() {
         }
         let deps = PipelineDeps::new(
             registry.clone(),
-            Arc::new(PolicyRegistry::new(PolicyConfig::Random)),
+            placing_by("random"),
             None,
             None,
             Duration::from_secs(60),
@@ -404,7 +410,7 @@ async fn glm53_medium_effort_is_rendered_as_high() {
     register_worker_with_labels(&registry, port, WorkerType::Regular, LANGUAGE_MODEL_ONLY);
     let deps = PipelineDeps::new(
         registry.clone(),
-        Arc::new(PolicyRegistry::new(PolicyConfig::Random)),
+        placing_by("random"),
         None,
         None,
         Duration::from_secs(60),
@@ -432,6 +438,54 @@ async fn glm53_medium_effort_is_rendered_as_high() {
     assert!(prompt.contains("Reasoning Effort: High"), "{prompt}");
 }
 
+/// A literal opener in the assistant prefill must leave the next delta in content.
+#[tokio::test]
+async fn glm53_flash_continues_an_answer_after_a_literal_think_opener() {
+    use serde_json::json;
+
+    let scheduler = GatedScheduler::default();
+    let seen_ids = Arc::clone(&scheduler.seen_input_ids);
+    let port = spawn_stub(scheduler).await;
+    let registry = Arc::new(WorkerRegistry::new());
+    register_worker_with_labels(&registry, port, WorkerType::Regular, LANGUAGE_MODEL_ONLY);
+    let deps = PipelineDeps::new(
+        registry.clone(),
+        placing_by("random"),
+        None,
+        None,
+        Duration::from_secs(60),
+    );
+    let pipeline = RequestPipeline::build(Endpoint::Chat, Mode::Regular, &deps).unwrap();
+    let mut components = glm53_checkpoint_components(
+        registry.clone(),
+        json!({"model_type":"glm5_next","architectures":["Glm5NextForConditionalGeneration"]}),
+        include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../crates/tokenizer/tests/fixtures/glm53/chat_template_flash.jinja"
+        )),
+    )
+    .await;
+    Arc::get_mut(&mut components).unwrap().parser_resolver =
+        utils::ParserResolver::new(registry, Some("glm".into()), None);
+    let tokenizer = components.tokenizer_registry.get(MODEL).unwrap();
+    let opener = tokenizer.token_to_id("<think>").unwrap();
+    let response = chat_response(&pipeline, components, json!({
+        "model":MODEL, "continue_final_message":true, "add_generation_prompt":false,
+        "messages":[{"role":"user","content":"example"},{"role":"assistant","content":"Example: <think>"}]
+    })).await;
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    // Only the template's empty thought contributes a control ID.
+    let prompts = seen_ids.lock().unwrap();
+    assert_eq!(prompts[0].iter().filter(|&&id| id == opener).count(), 1);
+    assert_eq!(
+        body["choices"][0]["message"]["content"], "token100",
+        "{body}"
+    );
+}
+
 #[tokio::test]
 async fn glm53_flash_tool_reference_reaches_the_prompt() {
     use axum::{body::Body, extract::FromRequest, http::Request};
@@ -445,7 +499,7 @@ async fn glm53_flash_tool_reference_reaches_the_prompt() {
     let registry = Arc::new(WorkerRegistry::new());
     let deps = PipelineDeps::new(
         registry.clone(),
-        Arc::new(PolicyRegistry::new(PolicyConfig::Random)),
+        placing_by("random"),
         None,
         None,
         Duration::from_secs(60),
@@ -482,10 +536,14 @@ async fn glm53_flash_tool_reference_reaches_the_prompt() {
         (MODEL_ID, "tool", json!([reference]), true),
         ("glm-5.3-flash", "tool", json!([reference]), true),
         ("GLM-5.3-Flash-BF16", "tool", json!([reference]), true),
+        ("zai-org/GLM-5.4", "tool", json!([reference]), true),
+        ("org/GLM_LOOP", "tool", json!([reference]), true),
         (ALIAS, "tool", json!([reference]), true),
         (TEXT_ALIAS, "tool", json!([reference]), false),
         ("glm-5.3", "tool", json!([reference]), false),
         ("glm-5.3-flashlight", "tool", json!([reference]), false),
+        ("glm-5.40", "tool", json!([reference]), false),
+        ("glm_looping", "tool", json!([reference]), false),
         ("local-model", "tool", json!([reference]), false),
         (MODEL_ID, "user", json!([reference]), false),
         (MODEL_ID, "tool", json!([undeclared]), false),

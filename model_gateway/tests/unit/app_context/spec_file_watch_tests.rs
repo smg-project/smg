@@ -277,7 +277,10 @@ async fn a_held_request_waits_on_across_an_edit_and_goes_where_an_edit_ends_the_
     let still = tokio::time::timeout(Duration::from_millis(300), &mut wait).await;
     assert!(still.is_err(), "the request waits on");
 
-    edited["admissions"]["batch"]["scheduler"]["mode"] = "count-only".into();
+    edited["admissions"]["batch"]
+        .as_object_mut()
+        .expect("the admission")
+        .remove("scheduler");
     file.replace(&edited.to_string());
     until_applied(&app, "the edit that ends the hold", 3).await;
     let hold = in_time(wait).await.expect("the turn comes");

@@ -2,12 +2,12 @@
 
 use axum::http::StatusCode;
 use smg_grand_central::{
-    document::{DecodePick, PolicySpec},
+    document::{AppliedSpec, DecodePick, PolicySpec},
     engine::{fingerprint, CacheIndexes, Members, WorkerData, ADMISSION, ADMISSION_CLOSED},
 };
 
 use super::{
-    tests::{one_pair, pairs_of, pd_registry, MODEL},
+    tests::{engine_registry, one_pair, pairs_of, pd_registry, MODEL},
     *,
 };
 use crate::{
@@ -45,7 +45,7 @@ pub(crate) fn holding_spec_by(by_report: bool, wait_ms: u32, pair: bool) -> Poli
             "profiles":{{"p":{{"filter":["healthy"],"pick":"round-robin"}}}},
             "admissions":{{"batch":{{
                 "load_limits":{{"{pool}":[{{"limit":1,"metrics":[{used}]}}]}},
-                "scheduler":{{"mode":"enforce","retry_after_s":{{"min":3,"max":3}},
+                "scheduler":{{"retry_after_s":{{"min":3,"max":3}},
                     "queues":[{{"priority":0,"size":1,"timeout_ms":{wait_ms}}}]}}}}}},
             "bindings":[{{"match":{{"model":"*"}},{plan},"admission":"batch"}}]}}"#
     );
@@ -60,7 +60,7 @@ pub(crate) fn in_flight_spec(limit: u32, size: u16) -> PolicySpec {
             "admissions":{{"batch":{{
                 "load_limits":{{"prefill":[{{"limit":{limit},
                     "metrics":[{{"name":"candidate.in_flight"}}]}}]}},
-                "scheduler":{{"mode":"enforce","retry_after_s":{{"min":3,"max":3}},
+                "scheduler":{{"retry_after_s":{{"min":3,"max":3}},
                     "queues":[{{"priority":0,"size":{size},"timeout_ms":60000}}]}}}}}},
             "bindings":[{{"match":{{"model":"*"}},"plan":"pd-pair",
                 "profile":{{"prefill":"p","decode":"p"}},"admission":"batch"}}]}}"#
@@ -84,6 +84,18 @@ pub(crate) fn holding_engine(
     engine_under(registry, &holding_spec(wait_ms, pair))
 }
 
+/// A registry whose engine places by the document the gateway writes for `settings`.
+pub(crate) fn placing_by(settings: &RouterConfig, registry: &WorkerRegistry) -> PolicyRegistry {
+    let policies = PolicyRegistry::for_engine(
+        settings.policy.clone(),
+        settings.routing_key_override.clone(),
+    );
+    let document = settings.unreported().policy_document();
+    let document = document.expect("the settings' document");
+    tests::lending_engine_on(&policies, &document, registry);
+    policies
+}
+
 pub(crate) fn engine_under(
     registry: &Arc<WorkerRegistry>,
     document: &PolicySpec,
@@ -99,14 +111,19 @@ pub(crate) fn lending_engine_under(
     started(registry, document, Some(policies))
 }
 
+/// `document`, checked over the gateway's own stages.
+pub(crate) fn hosted(document: &PolicySpec) -> AppliedSpec {
+    let config = RouterConfig::default();
+    let spec = config.hosted_policy(document, &config.stage_table(None));
+    spec.expect("the gateway's table takes the case's spec")
+}
+
 fn started(
     registry: &Arc<WorkerRegistry>,
     document: &PolicySpec,
     lender: Option<&PolicyRegistry>,
 ) -> &'static InProcess {
-    let config = RouterConfig::default();
-    let spec = config.hosted_policy(document, &config.stage_table(None));
-    let spec = spec.expect("the gateway's table takes the case's spec");
+    let spec = hosted(document);
     let caches = lender.map(|policies| {
         if spec.needs().sent_prefixes {
             policies.lend_trees(document, spec.block_size(), registry);
@@ -143,7 +160,7 @@ async fn until_aged(age: Duration) {
 }
 
 fn holding(registry: &Arc<WorkerRegistry>, wait_ms: u32, pair: bool) -> PolicyRegistry {
-    let policies = PolicyRegistry::new(PolicyConfig::RoundRobin);
+    let policies = engine_registry();
     policies.set_engine(holding_engine(registry, wait_ms, pair));
     policies
 }
@@ -307,7 +324,7 @@ fn with_scheduler_refusal(wait_ms: u32, pair: bool) -> PolicySpec {
 async fn a_full_queue_and_a_timeout_use_the_schedulers_refusal_block() {
     let spec = with_scheduler_refusal(50, true);
     let registry = Arc::new(one_pair());
-    let policies = PolicyRegistry::new(PolicyConfig::RoundRobin);
+    let policies = engine_registry();
     policies.set_engine(engine_under(&registry, &spec));
     let pairs = pairs_of(&registry, &policies);
     let ask = |hold: Option<&RequestHold>| ask_pair(&registry, &policies, &pairs, hold);
@@ -396,7 +413,7 @@ pub(crate) fn banded_spec(words: serde_json::Value) -> PolicySpec {
 
 fn single_under(document: &PolicySpec) -> (Arc<WorkerRegistry>, PolicyRegistry) {
     let registry = Arc::new(pd_registry(&[("http://w:1", WorkerType::Regular, None)]));
-    let policies = PolicyRegistry::new(PolicyConfig::RoundRobin);
+    let policies = engine_registry();
     policies.set_engine(engine_under(&registry, document));
     (registry, policies)
 }
@@ -680,7 +697,7 @@ fn ask_pair_as(
 async fn a_tenants_highest_band_holds_its_pair_that_asks_for_a_higher_one() {
     let registry = Arc::new(one_pair());
     let spec = tenant_bound(&holding_spec(60_000, true), BOUND_TENANT, false);
-    let policies = PolicyRegistry::new(PolicyConfig::RoundRobin);
+    let policies = engine_registry();
     policies.set_engine(engine_under(&registry, &spec));
     let pairs = pairs_of(&registry, &policies);
     let ask = |tenant: &str, class, hold: &RequestHold| {
@@ -1010,7 +1027,7 @@ async fn a_pair_that_is_placed_holds_no_place() {
 #[test]
 fn a_pair_the_hold_refused_is_answered_for_no_side() {
     let registry = one_pair();
-    let policies = PolicyRegistry::new(PolicyConfig::RoundRobin);
+    let policies = engine_registry();
     let pairs = pairs_of(&registry, &policies);
     let inputs = PlacementInputs::default();
     let shed = |reason: ShedReason, name: &'static str| Unplaced::Shed {
@@ -1053,7 +1070,7 @@ fn later_spec() -> PolicySpec {
 #[tokio::test(start_paused = true)]
 async fn a_decode_call_that_takes_no_decode_keeps_the_pairs_part_on_its_line() {
     let registry = Arc::new(one_pair());
-    let policies = PolicyRegistry::new(PolicyConfig::RoundRobin);
+    let policies = engine_registry();
     policies.set_engine(engine_under(&registry, &later_spec()));
     let pairs = pairs_of(&registry, &policies);
     let ask = |hold: Option<&RequestHold>| ask_pair(&registry, &policies, &pairs, hold);
@@ -1105,13 +1122,13 @@ fn logging_at_a_share(registry: &Arc<WorkerRegistry>) -> PolicyRegistry {
                 "queues":[{"priority":-1,"size":500,"timeout_ms":60000}]}}},
         "bindings":[{"match":{"model":"*"},"profile":"p","admission":"batch"}]}"#;
     let document: PolicySpec = serde_json::from_str(text).expect("a policy spec");
-    let policies = PolicyRegistry::new(PolicyConfig::RoundRobin);
+    let policies = engine_registry();
     policies.set_engine(engine_under(registry, &document));
     policies
 }
 
 fn logged(policies: &PolicyRegistry) -> [u64; 2] {
-    ["passed", "would-hold"].map(|result| {
+    ["passed", "held"].map(|result| {
         let row = format!(
             r#"smg_policy_admission_requests_total{{admission="batch",band="-100",result="{result}"}} "#
         );
@@ -1120,18 +1137,20 @@ fn logged(policies: &PolicyRegistry) -> [u64; 2] {
 }
 
 #[tokio::test]
-async fn a_log_only_admission_at_a_share_books_a_request_until_its_send() {
+async fn an_admission_at_a_share_books_a_request_until_its_send() {
     let registry = Arc::new(pd_registry(&[("http://w:1", WorkerType::Regular, None)]));
     let policies = logging_at_a_share(&registry);
-    let place = || ask(&registry, &policies, None).expect("no request waits under count-only");
-    let unsent = [place(), place(), place(), place()];
+    let place = || ask(&registry, &policies, None);
+    let unsent = [place().expect("1"), place().expect("2")];
+    assert!(place().is_err(), "third request holds");
+    assert!(place().is_err(), "fourth request holds");
     assert_eq!(
         logged(&policies),
         [2, 2],
         "two parts bring the worker to this host's half ahead of a send"
     );
     drop(unsent);
-    let next = place();
+    let next = place().expect("room reopened");
     assert_eq!(
         logged(&policies),
         [3, 2],
@@ -1148,7 +1167,7 @@ fn keeping_spec() -> PolicySpec {
                               "rule_placed":"untold"}},
         "admissions":{"batch":{
             "load_limits":{"single":[{"limit":2,"metrics":[{"name":"sent.requests"}]}]},
-            "scheduler":{"mode":"enforce","retry_after_s":{"min":3,"max":3},
+            "scheduler":{"retry_after_s":{"min":3,"max":3},
                 "queues":[{"priority":0,"size":1,"timeout_ms":60000}]}}},
         "bindings":[{"match":{"model":"*"},"profile":"p","admission":"batch",
             "sessions":"sticky"}]}"#;
@@ -1198,7 +1217,7 @@ async fn a_request_a_sessions_rule_kept_from_the_profile_leaves_its_line_at_its_
     use smg_worker::load::state::TestFeed;
 
     let registry = Arc::new(pd_registry(&[("http://w:1", WorkerType::Regular, None)]));
-    let policies = PolicyRegistry::new(PolicyConfig::RoundRobin);
+    let policies = engine_registry();
     let engine = engine_under(&registry, &keeping_spec());
     policies.set_engine(engine);
     // The engine's task takes the channel and reads the registry at its first run, ahead of the

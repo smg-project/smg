@@ -173,7 +173,54 @@ fn container_tables_agree_with_the_probe_tool() {
             probe_report(&path),
             "{case}"
         );
+        assert_eq!(
+            container_info.single_h264_track,
+            codec[0] == "libx264",
+            "{case}"
+        );
     }
+}
+
+#[tokio::test]
+async fn probe_video_metadata_carries_h264_sizing_hint_to_the_decode_command() {
+    if !video_tools_available() || !have_encoder("libx264") {
+        return;
+    }
+    let dir = tempfile::tempdir().expect("temp dir");
+    let path = write_clip(dir.path(), &["libx264"], "24", 2, "mp4");
+    let metadata = super::probe_video_metadata(&path)
+        .await
+        .expect("probe metadata");
+    assert!(metadata.from_container);
+    assert!(metadata.single_h264_track);
+    let expected_pixels = u64::from(metadata.width)
+        * u64::from(metadata.height)
+        * metadata.total_frames.expect("frame count") as u64;
+    assert_eq!(
+        super::estimated_h264_decoded_pixels(Some(metadata), None),
+        Some(expected_pixels)
+    );
+    let available = std::thread::available_parallelism()
+        .map(|p| p.get())
+        .unwrap_or(1);
+    let want_threads = if available == 1 { "1" } else { "2" };
+    let frame_args =
+        super::FfmpegFrameArgs::resampled("fps=1".to_string(), VideoFetchConfig::default());
+    let cmd = super::ffmpeg_ppm_decode_command(&path, &frame_args, 1024, 1, metadata, None);
+    let args: Vec<String> = cmd
+        .as_std()
+        .get_args()
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect();
+    let pos = args
+        .iter()
+        .position(|a| a == "-threads")
+        .expect("-threads flag");
+    assert_eq!(
+        args[pos + 1],
+        want_threads,
+        "single-track H.264 clip must carry the sizing hint from probe_video_metadata into -threads"
+    );
 }
 
 #[test]
@@ -461,6 +508,7 @@ fn ffprobe_metadata_prefers_short_video_stream_over_long_container() {
         total_frames: info.total_frames,
         container_frames: info.container_frames,
         from_container: false,
+        single_h264_track: false,
     };
     assert_eq!(expected_sampled_frame_count(metadata, cfg), Some(4));
     assert_eq!(fps_filter_for_metadata(metadata, cfg), "fps=4.000000");
@@ -1403,47 +1451,495 @@ fn budgeted_video_admits_bounded_pick_records_before_sampling() {
 
 #[test]
 fn ffmpeg_decodes_carry_the_thread_budget_ahead_of_the_input() {
-    let args = |autorotate: bool| {
-        super::ffmpeg_decode_command(3, autorotate)
+    let args_of = |command: tokio::process::Command| {
+        command
             .as_std()
             .get_args()
             .map(|arg| arg.to_string_lossy().into_owned())
             .collect::<Vec<_>>()
     };
-    assert_eq!(
-        args(true),
-        [
+    let main_args = |threads: &str, autorotate: bool, tail: &[&str]| -> Vec<String> {
+        let mut out = vec![
             "-hide_banner",
             "-loglevel",
             "error",
             "-nostdin",
             "-threads",
-            "3",
+            threads,
+        ];
+        if !autorotate {
+            out.push("-noautorotate");
+        }
+        out.extend([
             "-protocol_whitelist",
             "file",
             "-format_whitelist",
             super::CLIENT_FILE_FORMATS,
-            "-i"
-        ]
-    );
+            "-i",
+        ]);
+        out.extend(tail);
+        out.into_iter().map(str::to_string).collect()
+    };
+    let args = |autorotate: bool| args_of(super::ffmpeg_decode_command(3, autorotate));
+    assert_eq!(args(true), main_args("3", true, &[]));
     assert_eq!(args(false).last().map(String::as_str), Some("-i"));
     assert!(args(false).contains(&"-noautorotate".to_string()));
+
+    let available = std::thread::available_parallelism()
+        .map(|p| p.get())
+        .unwrap_or(1);
+    let h264_small = VideoMetadata {
+        width: 640,
+        height: 360,
+        duration_seconds: Some(20.0),
+        source_fps: Some(30.0),
+        total_frames: Some(600),
+        container_frames: Some(600),
+        from_container: true,
+        single_h264_track: true,
+    };
+    let non_h264 = VideoMetadata {
+        single_h264_track: false,
+        ..h264_small
+    };
+    let selection = super::FrameSelection::new(30.0, 600, 600, vec![0, 59]);
+    let cfg = VideoFetchConfig::default();
+    let frame_args = super::FfmpegFrameArgs::resampled("fps=1".to_string(), cfg);
+    let max_frames = cfg.max_frames.to_string();
+    let path = Path::new("clip.mp4");
+
+    let want_small_single = if available == 1 { 1 } else { 2 }.to_string();
+    let want_base_single = super::adaptive_decoder_threads(available, 1, None).to_string();
+    let want_base_burst = super::adaptive_decoder_threads(available, 2, None).to_string();
+
+    let ppm_tail = [
+        "clip.mp4",
+        "-vf",
+        "fps=1,format=rgba,format=rgb24",
+        "-frames:v",
+        max_frames.as_str(),
+        "-fs",
+        "1024",
+        "-f",
+        "image2pipe",
+        "-vcodec",
+        "ppm",
+        "-pix_fmt",
+        "rgb24",
+        "pipe:1",
+    ];
+    let raw_tail = [
+        "clip.mp4",
+        "-vf",
+        "fps=1,format=rgba,format=rgb24",
+        "-frames:v",
+        max_frames.as_str(),
+        "-fs",
+        "1024",
+        "-f",
+        "rawvideo",
+        "-pix_fmt",
+        "rgb24",
+        "pipe:1",
+    ];
+    let png_tail = [
+        "clip.mp4",
+        "-vf",
+        "fps=1,format=rgba,format=rgb24",
+        "-frames:v",
+        max_frames.as_str(),
+        "-fs",
+        "1024",
+        "-f",
+        "image2pipe",
+        "-vcodec",
+        "png",
+        "pipe:1",
+    ];
+
+    for (road, autorotate, tail, h264_cmd, non_h264_cmd, burst_cmd) in [
+        (
+            "ppm",
+            true,
+            &ppm_tail[..],
+            super::ffmpeg_ppm_decode_command(
+                path,
+                &frame_args,
+                1024,
+                1,
+                h264_small,
+                Some(&selection),
+            ),
+            super::ffmpeg_ppm_decode_command(
+                path,
+                &frame_args,
+                1024,
+                1,
+                non_h264,
+                Some(&selection),
+            ),
+            super::ffmpeg_ppm_decode_command(
+                path,
+                &frame_args,
+                1024,
+                2,
+                h264_small,
+                Some(&selection),
+            ),
+        ),
+        (
+            "raw",
+            false,
+            &raw_tail[..],
+            super::ffmpeg_raw_decode_command(
+                path,
+                &frame_args,
+                "1024",
+                1,
+                h264_small,
+                Some(&selection),
+            ),
+            super::ffmpeg_raw_decode_command(
+                path,
+                &frame_args,
+                "1024",
+                1,
+                non_h264,
+                Some(&selection),
+            ),
+            super::ffmpeg_raw_decode_command(
+                path,
+                &frame_args,
+                "1024",
+                2,
+                h264_small,
+                Some(&selection),
+            ),
+        ),
+        (
+            "png",
+            true,
+            &png_tail[..],
+            super::ffmpeg_png_decode_command(
+                path,
+                &frame_args,
+                "1024",
+                1,
+                Some(h264_small),
+                Some(&selection),
+            ),
+            super::ffmpeg_png_decode_command(
+                path,
+                &frame_args,
+                "1024",
+                1,
+                Some(non_h264),
+                Some(&selection),
+            ),
+            super::ffmpeg_png_decode_command(
+                path,
+                &frame_args,
+                "1024",
+                2,
+                Some(h264_small),
+                Some(&selection),
+            ),
+        ),
+    ] {
+        assert_eq!(
+            args_of(h264_cmd),
+            main_args(&want_small_single, autorotate, tail),
+            "road={road} single H.264 clip with 60-frame selection on 600-frame metadata"
+        );
+        assert_eq!(
+            args_of(non_h264_cmd),
+            main_args(&want_base_single, autorotate, tail),
+            "road={road} single non-H.264 clip keeps base args verbatim"
+        );
+        assert_eq!(
+            args_of(burst_cmd),
+            main_args(&want_base_burst, autorotate, tail),
+            "road={road} burst keeps base args verbatim"
+        );
+    }
+
+    let png_unknown = super::ffmpeg_png_decode_command(path, &frame_args, "1024", 1, None, None);
+    assert_eq!(
+        args_of(png_unknown),
+        main_args(&want_base_single, true, &png_tail),
+        "road=png unknown metadata keeps base args verbatim"
+    );
+    let png_retry = super::ffmpeg_png_decode_command(
+        path,
+        &frame_args,
+        "1024",
+        1,
+        Some(h264_small.without_sizing_hint()),
+        Some(&selection),
+    );
+    assert_eq!(
+        args_of(png_retry),
+        main_args(&want_base_single, true, &png_tail),
+        "road=png retry without sizing hint keeps base args verbatim"
+    );
 }
 
 #[test]
 fn decoder_threads_share_cpu_budget_across_active_decodes() {
-    assert_eq!(super::adaptive_decoder_threads(224, 1), 16);
-    assert_eq!(super::adaptive_decoder_threads(2, 1), 4);
-    assert_eq!(super::adaptive_decoder_threads(4, 2), 4);
-    assert_eq!(super::adaptive_decoder_threads(8, 4), 4);
-    assert_eq!(super::adaptive_decoder_threads(8, 8), 1);
-    assert_eq!(super::adaptive_decoder_threads(8, 9), 1);
-    assert_eq!(super::adaptive_decoder_threads(16, 8), 4);
-    assert_eq!(super::adaptive_decoder_threads(16, 16), 1);
-    assert_eq!(super::adaptive_decoder_threads(224, 8), 8);
-    assert_eq!(super::adaptive_decoder_threads(224, 32), 6);
-    assert_eq!(super::adaptive_decoder_threads(8, 32), 1);
-    assert_eq!(super::adaptive_decoder_threads(1, 0), 2);
+    let base_cases = [
+        (224, 1, 16),
+        (64, 1, 16),
+        (32, 1, 16),
+        (2, 1, 4),
+        (4, 2, 4),
+        (4, 4, 2),
+        (2, 2, 2),
+        (8, 4, 4),
+        (8, 8, 1),
+        (8, 9, 1),
+        (16, 8, 4),
+        (16, 12, 1),
+        (16, 16, 1),
+        (224, 8, 8),
+        (224, 32, 6),
+        (8, 32, 1),
+        (1, 0, 2),
+        (1, 1, 2),
+        (1, 2, 1),
+    ];
+    for unknown in [None, Some(0)] {
+        for (cpus, active, want) in base_cases {
+            let got = super::adaptive_decoder_threads(cpus, active, unknown);
+            assert_eq!(
+                got, want,
+                "unknown={unknown:?} cpus={cpus} active={active}: got {got}, want {want}"
+            );
+        }
+    }
+
+    let cases = [
+        (0, 0, Some(30_000_000), 1),
+        (1, 1, Some(1), 1),
+        (1, 1, Some(30_000_000), 1),
+        (1, 1, Some(150_000_000), 1),
+        (1, 1, Some(3_732_480_000), 1),
+        (1, 1, Some(1_000_000_000_000), 1),
+        (2, 1, Some(640 * 360 * 60), 2),
+        (4, 1, Some(640 * 360 * 60), 2),
+        (8, 1, Some(640 * 360 * 60), 2),
+        (16, 1, Some(640 * 360 * 130), 2),
+        (16, 1, Some(30_000_000), 2),
+        (32, 1, Some(30_000_000), 2),
+        (64, 1, Some(30_000_000), 2),
+        (16, 1, Some(30_000_001), 4),
+        (16, 1, Some(640 * 360 * 131), 4),
+        (2, 1, Some(640 * 360 * 300), 4),
+        (4, 1, Some(640 * 360 * 300), 4),
+        (8, 1, Some(1920 * 1080 * 60), 4),
+        (16, 1, Some(1920 * 1080 * 72), 4),
+        (16, 1, Some(150_000_000), 4),
+        (32, 1, Some(150_000_000), 4),
+        (64, 1, Some(150_000_000), 4),
+        (16, 1, Some(150_000_001), 16),
+        (16, 1, Some(1920 * 1080 * 73), 16),
+        (4, 1, Some(1280 * 720 * 240), 8),
+        (8, 1, Some(1280 * 720 * 240), 16),
+        (16, 1, Some(1280 * 720 * 240), 16),
+        (16, 1, Some(3840 * 2160 * 30), 16),
+        (16, 1, Some(1920 * 1080 * 300), 16),
+        (16, 1, Some(1920 * 1080 * 1800), 16),
+        (32, 1, Some(1920 * 1080 * 1800), 16),
+        (16, 1, Some(1_000_000_000_000), 16),
+        // Concurrency >= 2 always keeps base budget, including where budget < the work tier's cap.
+        (2, 2, Some(30_000_000), 2),
+        (4, 4, Some(30_000_000), 2),
+        (16, 2, Some(30_000_000), 16),
+        (16, 4, Some(150_000_000), 8),
+        (16, 8, Some(30_000_000), 4),
+        (16, 12, Some(30_000_000), 1),
+        (16, 12, Some(150_000_000), 1),
+        (224, 32, Some(30_000_000), 6),
+    ];
+    for (cpus, active, work, want) in cases {
+        let got = super::adaptive_decoder_threads(cpus, active, work);
+        assert_eq!(
+            got, want,
+            "cpus={cpus} active={active} work={work:?}: got {got}, want {want}"
+        );
+    }
+}
+
+#[test]
+fn h264_decoded_pixels_prefer_the_selection_then_the_count_then_the_duration() {
+    let meta = VideoMetadata {
+        width: 1920,
+        height: 1080,
+        duration_seconds: Some(10.0),
+        source_fps: Some(30.0),
+        total_frames: Some(240),
+        container_frames: Some(240),
+        from_container: true,
+        single_h264_track: true,
+    };
+    assert_eq!(
+        super::estimated_h264_decoded_pixels(Some(meta), None),
+        Some(1920_u64 * 1080 * 240)
+    );
+    let sel = super::FrameSelection::new(30.0, 240, 240, vec![0, 59]);
+    assert_eq!(
+        super::estimated_h264_decoded_pixels(Some(meta), Some(&sel)),
+        Some(1920_u64 * 1080 * 60)
+    );
+    assert_eq!(
+        super::estimated_h264_decoded_pixels(Some(meta.without_sizing_hint()), None),
+        None
+    );
+    let no_frames = VideoMetadata {
+        total_frames: None,
+        container_frames: None,
+        ..meta
+    };
+    assert_eq!(
+        super::estimated_h264_decoded_pixels(Some(no_frames), None),
+        Some(1920_u64 * 1080 * 300)
+    );
+    let zero_frames = VideoMetadata {
+        total_frames: Some(0),
+        duration_seconds: None,
+        source_fps: None,
+        ..no_frames
+    };
+    assert_eq!(
+        super::estimated_h264_decoded_pixels(Some(zero_frames), None),
+        None
+    );
+    assert_eq!(
+        super::estimated_h264_decoded_pixels(Some(VideoMetadata { width: 0, ..meta }), None),
+        Some(0)
+    );
+    assert_eq!(
+        super::estimated_h264_decoded_pixels(
+            Some(VideoMetadata {
+                duration_seconds: Some(f64::NAN),
+                ..no_frames
+            }),
+            None
+        ),
+        None
+    );
+    assert_eq!(
+        super::estimated_h264_decoded_pixels(
+            Some(VideoMetadata {
+                duration_seconds: Some(f64::MAX),
+                source_fps: Some(2.0),
+                ..no_frames
+            }),
+            None
+        ),
+        None
+    );
+    assert_eq!(
+        super::estimated_h264_decoded_pixels(
+            Some(VideoMetadata {
+                width: u32::MAX,
+                height: u32::MAX,
+                total_frames: Some(usize::MAX),
+                ..meta
+            }),
+            None
+        ),
+        None
+    );
+    assert_eq!(super::estimated_h264_decoded_pixels(None, None), None);
+}
+
+#[test]
+fn ffprobe_frame_count_matches_mains_saturating_conversion() {
+    let main_frames_in = |duration: Option<f64>, source_fps: Option<f64>| {
+        let frames = (duration? * source_fps?).round();
+        (frames.is_finite() && frames >= 1.0).then_some(frames as usize)
+    };
+    let umax_f = usize::MAX as f64;
+    let below_umax = f64::from_bits(umax_f.to_bits() - 1);
+    let above_umax = f64::from_bits(umax_f.to_bits() + 1);
+    let subnormal = f64::MIN_POSITIVE / 2.0;
+
+    let cases = [
+        ("nan_dur", "NaN", None, "30/1", Some(30.0)),
+        ("pos_inf_dur", "inf", None, "30/1", Some(30.0)),
+        ("neg_inf_dur", "-inf", None, "30/1", Some(30.0)),
+        ("zero_dur", "0", None, "30/1", Some(30.0)),
+        ("neg_dur", "-5.0", None, "30/1", Some(30.0)),
+        (
+            "subnormal_dur",
+            "1e-320",
+            Some(subnormal),
+            "30/1",
+            Some(30.0),
+        ),
+        (
+            "below_umax",
+            "18446744073709549568",
+            Some(below_umax),
+            "1/1",
+            Some(1.0),
+        ),
+        (
+            "at_umax",
+            "18446744073709551616",
+            Some(umax_f),
+            "1/1",
+            Some(1.0),
+        ),
+        (
+            "above_umax",
+            "18446744073709555712",
+            Some(above_umax),
+            "1/1",
+            Some(1.0),
+        ),
+        (
+            "f64_max_x2",
+            "1.7976931348623157e308",
+            Some(f64::MAX),
+            "2/1",
+            Some(2.0),
+        ),
+        ("zero_fps", "10.0", Some(10.0), "0/1", None),
+        ("neg_fps", "10.0", Some(10.0), "-30/1", None),
+        ("nan_fps", "10.0", Some(10.0), "NaN/1", None),
+    ];
+    for (label, dur_str, parsed_dur, fps_str, parsed_fps) in cases {
+        let json = format!(
+            r#"{{"streams":[{{"width":64,"height":64,"duration":"{dur_str}","avg_frame_rate":"{fps_str}"}}]}}"#
+        );
+        let info = parse_ffprobe_video_info(json.as_bytes()).expect("valid json");
+        let want = main_frames_in(parsed_dur, parsed_fps);
+        assert_eq!(info.total_frames, want, "case={label} total_frames");
+        assert_eq!(info.container_frames, want, "case={label} container_frames");
+    }
+}
+
+#[test]
+fn ffprobe_finite_overflow_frame_count_still_hits_decode_work_limit() {
+    let json =
+        br#"{"streams":[{"width":64,"height":64,"duration":"1e19","avg_frame_rate":"30/1"}]}"#;
+    let info = parse_ffprobe_video_info(json).expect("ffprobe parses");
+    assert_eq!(info.total_frames, Some(usize::MAX));
+    let metadata = video_metadata_from(info, false).expect("metadata");
+    let cfg = VideoFetchConfig::default();
+    let selection = super::FrameSelection::from_metadata(metadata, cfg)
+        .expect("Even sampling must produce a selection for saturated frame count");
+    let err = super::ensure_decode_work_limit(selection.sequential_frames(), &selection, metadata)
+        .expect_err("saturated frame count must hit SMG_VIDEO_MAX_DECODE_PIXELS");
+    assert!(
+        is_video_budget_error(&err),
+        "expected video budget error, got {err:?}"
+    );
+    assert!(
+        err.to_string().contains("SMG_VIDEO_MAX_DECODE_PIXELS"),
+        "unexpected error message: {err}"
+    );
 }
 
 #[tokio::test]

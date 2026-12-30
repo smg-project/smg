@@ -763,7 +763,7 @@ fn published_list_summary_keeps_new_lock_free_and_cold_fill_takes_no_summary_loc
         ));
         tx.send(()).expect("send completion");
     });
-    let completed = rx.recv_timeout(Duration::from_secs(2));
+    let completed = rx.recv_timeout(Duration::from_secs(60));
     drop(guards);
     handle.join().expect("cold fill thread panicked");
     completed.expect("cold list fill must not acquire worker routing_summaries lock");

@@ -507,7 +507,7 @@ fn a_row_in_place_keeps_the_tables_status_and_a_next_life_takes_its_rows() {
     let mut standing = stale.clone();
     let relabelled = MembershipChange::Relabelled { id };
     let mut before = replica.objects.read_row_under(A);
-    assert!(store.follow_objects(relabelled, stale, Some(1), before.as_mut(), None));
+    assert!(store.follow_objects(relabelled, stale, Some(1), before.as_mut(), None, &|| true));
     let status = |id: WorkerId| store.told().status(id);
     assert_eq!(status(id), Some(WorkerStatus::Ready));
     let now = Instant::now();
@@ -518,7 +518,14 @@ fn a_row_in_place_keeps_the_tables_status_and_a_next_life_takes_its_rows() {
         now,
     );
     assert_eq!(next.status, WorkerStatus::Pending, "as the holder read it");
-    assert!(store.follow_objects(change, Some(next), Some(2), standing.as_mut(), None));
+    assert!(store.follow_objects(
+        change,
+        Some(next),
+        Some(2),
+        standing.as_mut(),
+        None,
+        &|| true
+    ));
     assert_eq!(status(id), None, "the old life left");
     assert_eq!(status(change.id()), Some(WorkerStatus::Pending));
     let (_, laid, left) = replica.last();
@@ -542,7 +549,7 @@ fn a_row_a_write_takes_out_is_told_as_handed_in_the_status_the_table_holds() {
     let stood = replica.objects.told_row_under(store, A);
     let handed = read.as_ref().map(|row| std::ptr::from_ref(row).addr());
     let removed = MembershipChange::Removed { id };
-    assert!(store.follow_objects(removed, None, Some(1), read.as_mut(), None));
+    assert!(store.follow_objects(removed, None, Some(1), read.as_mut(), None, &|| true));
     assert_eq!(replica.took_at(), handed, "the handed row itself");
     let (_, _, left) = replica.last();
     assert_eq!(left, stood, "the handed row, in the table's status");
@@ -993,7 +1000,7 @@ fn a_write_over_a_row_written_around_the_holder_is_refused_and_lays_nothing() {
         ("a removal", |replica, mut read| {
             replica
                 .objects
-                .take_decided(&replica.store, &mut read, None)
+                .take_decided(&replica.store, &mut read, None, &|| true)
         }),
     ];
     let others: [(&str, Other); 2] = [

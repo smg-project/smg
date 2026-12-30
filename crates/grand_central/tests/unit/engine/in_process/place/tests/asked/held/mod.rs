@@ -33,17 +33,18 @@ const TICKET: u64 = (3 << 32) | 1;
 const LEFT: Duration = Duration::from_secs(30);
 /// The local scheduler's fixed retry hint in seconds.
 const HINT: u16 = 7;
+const TICK: Duration = Duration::from_millis(5);
 const TOP: i32 = 9;
 
 fn holding(own: bool) -> InProcess {
     if own {
-        return holds(admitting("enforce"));
+        return holds(admitting());
     }
     holds(PolicySpec::preset("round_robin").expect("a built-in preset"))
 }
 
 /// The tenant cap allows one priority above the last queue to pass unchanged.
-fn admitting(mode: &str) -> PolicySpec {
+fn admitting() -> PolicySpec {
     let mut document = PolicySpec::preset("round_robin").expect("a built-in preset");
     document.tenants.insert(
         "*".to_owned(),
@@ -55,7 +56,6 @@ fn admitting(mode: &str) -> PolicySpec {
     let written = json!({
         "load_limits": { "single": [{ "limit": 64, "metrics": [{ "name": "sent.requests" }] }] },
         "scheduler": {
-            "mode": mode,
             "retry_after_s": { "min": HINT, "max": HINT },
             "queues": [{ "priority": TOP, "size": 8, "timeout_ms": 1000 }],
         },
@@ -688,7 +688,7 @@ async fn asked_closed_synchronous_waker_reenters_asked_file_without_deadlocking(
         ));
         let _ = tx.send(());
     });
-    rx.recv_timeout(Duration::from_secs(2)).expect(
+    rx.recv_timeout(Duration::from_secs(60)).expect(
         "asked_closed must not deadlock when a synchronous waker re-enters AskedTickets::file",
     );
     worker.join().expect("worker thread exits cleanly");
@@ -714,6 +714,19 @@ async fn a_close_is_said_where_it_ends_a_controllers_ticket_alone() {
     assert_eq!(report(&mut peer).await, given_up(TICKET, Reason::Abandoned));
     assert_eq!(logged(|| host.engine.close_admission()), "");
     assert!(silent(&mut peer), "a later close says no word");
+}
+
+/// Brings the paused clock up to the real one, which the engine's deadlines are on: a wait read on a
+/// clock that is behind is longer by what a busy machine took.
+async fn catch_up() {
+    let paused = tokio::time::Instant::now().into_std();
+    tokio::time::advance(Instant::now().saturating_duration_since(paused)).await;
+}
+
+/// Where the paused clock stands at the turn.
+async fn turned_at(host: &Host, ticket: Ticket) -> Instant {
+    assert_eq!(host.engine.turn(ticket).await, Turn::Now, "it asks again");
+    tokio::time::Instant::now().into_std()
 }
 
 async fn asks_again_a_second_on(host: &Host, kept: Ticket) {

@@ -7,7 +7,7 @@ use crate::routers::{
     common::placement::controller_answers_within,
     error::extract_error_code_from_response,
     grpc::{mode::Mode, router::GrpcRouter},
-    http::tenant_rate_limit::TenantCharge,
+    http::token_estimate::TenantCharge,
 };
 
 mod kinds;
@@ -94,9 +94,7 @@ where
     let mut readiness = controller.readiness();
     let (store, holder) = (controller.store(), controller.workers());
     let (stop, stopped) = oneshot::channel::<()>();
-    let served = controller.serve(async {
-        let _ = stopped.await;
-    });
+    let served = controller.serve(controller_shutdown(stopped));
 
     let read = async {
         assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));

@@ -37,6 +37,22 @@ pub(super) fn answers(
             |answer| answer.came() && answer.code().as_deref() != Some(code),
         ));
     }
+    if let Some(param) = &want.param {
+        findings.extend(broken(
+            of,
+            got,
+            &format!("do not carry the param `{param}`"),
+            |answer| answer.came() && answer.param().as_deref() != Some(param),
+        ));
+    }
+    if let Some(message) = &want.message {
+        findings.extend(broken(
+            of,
+            got,
+            &format!("do not carry the message `{message}`"),
+            |answer| answer.came() && answer.message().as_deref() != Some(message),
+        ));
+    }
     for (name, rule) in &want.headers {
         let name = name.to_ascii_lowercase();
         let since = match rule {

@@ -139,9 +139,9 @@ fn lost_models(held: &[String], worker: &dyn Worker) -> Vec<String> {
     held.iter().filter(|model| !kept(model)).cloned().collect()
 }
 
-type Samples = RefCell<Vec<ReportSample>>;
+pub(super) type Samples = RefCell<Vec<ReportSample>>;
 type WorkerPair = (Arc<dyn Worker>, Arc<dyn Worker>);
-pub(super) type Joined<'a> = (Arc<dyn Worker>, Arc<dyn Worker>, &'a Samples);
+pub(super) type Joined<'a> = (Arc<dyn Worker>, Arc<dyn Worker>, Option<&'a Samples>);
 
 /// The pointers are weak: each keeps its address from reuse while the follow holds it.
 struct Held {
@@ -205,6 +205,7 @@ pub(super) struct Follow {
     lost: Vec<Lost>,
     pub(super) untold: FxHashSet<ObjectId>,
     pub(super) told_cursor: LoadCursor,
+    pub(super) told_gen: Option<u64>,
     pub(super) tell_all: bool,
 }
 
@@ -222,15 +223,17 @@ impl Follow {
         src.unwrap_or_else(|| Some(Arc::clone(w)))
     }
 
-    fn alone<'a>(&'a self, held: &'a Held) -> Option<(WorkerId, &'a Samples)> {
-        (self.under.get(&held.id) == Some(&1)).then_some((held.id, held.told.as_ref()?))
+    fn alone(&self, held: &Held) -> bool {
+        self.under.get(&held.id) == Some(&1)
     }
 
     /// While two workers are held under one id, neither is named: nothing says which of the two the
     /// id is now.
     #[cfg(test)]
     pub(super) fn joined(&self) -> impl Iterator<Item = WorkerId> + '_ {
-        let one = |h: &Held| (h.object.strong_count() > 0).then_some(self.alone(h)?.0);
+        let one = |h: &Held| {
+            (h.object.strong_count() > 0 && self.alone(h) && h.told.is_some()).then_some(h.id)
+        };
         self.workers.values().filter_map(one)
     }
 
@@ -323,13 +326,18 @@ impl InProcess {
         follow: &'a mut Follow,
         object: &ObjectId,
         standing: &mut StandingCache,
+        require_told: bool,
     ) -> Option<(WorkerId, Joined<'a>)> {
         let mut run = || -> Result<Option<WorkerPair>, ()> {
-            let Some(held) = follow.workers.get(object).filter(|h| h.told.is_some()) else {
+            let Some(held) = follow
+                .workers
+                .get(object)
+                .filter(|h| !require_told || h.told.is_some())
+            else {
                 return Ok(None);
             };
             let mut worker = match held.object.upgrade() {
-                Some(_) if follow.alone(held).is_none() => return Ok(None),
+                Some(_) if !follow.alone(held) => return Ok(None),
                 upgraded => upgraded,
             };
             let mut reacquired = false;
@@ -380,20 +388,25 @@ impl InProcess {
             follow.untold.insert(object.clone());
             None
         })?;
-        let (id, told) = follow.alone(&follow.workers[object])?;
-        Some((id, (worker, source, told)))
+        let held = &follow.workers[object];
+        let told = held.told.as_ref();
+        (follow.alone(held) && (!require_told || told.is_some()))
+            .then_some((held.id, (worker, source, told)))
     }
 
     pub(super) fn for_each_joined(
         &self,
         follow: &mut Follow,
         standing: &mut StandingCache,
+        require_told: bool,
         mut tell: impl FnMut(WorkerId, Joined<'_>),
     ) {
         for pass in 0..2 {
             for object in follow.workers.keys().cloned().collect::<Vec<_>>() {
                 if pass == 0 || !follow.untold.contains(&object) {
-                    if let Some((id, w)) = self.joined_object(follow, &object, standing) {
+                    if let Some((id, w)) =
+                        self.joined_object(follow, &object, standing, require_told)
+                    {
                         tell(id, w);
                     }
                 }
@@ -433,6 +446,7 @@ impl InProcess {
                     lost: Vec::new(),
                     untold: FxHashSet::default(),
                     told_cursor: LoadCursor::default(),
+                    told_gen: None,
                     tell_all: false,
                 })
             }
@@ -635,12 +649,13 @@ impl InProcess {
         if self.lists.get().is_some() {
             follow.owed.extend(models.iter().flatten().cloned());
         }
-        let keeps_loads = self.document.load().spec.engine().keeps_loads();
+        let document = self.document.load();
+        let keeps_loads = document.spec.engine().keeps_loads();
         // Built before the count: a panic of the object's code here
         // leaves the follow's count as it was.
         let record = Held::of(id, worker, source, models, keeps_loads);
         let previous = follow.workers.insert(object.clone(), record);
-        if keeps_loads {
+        if keeps_loads || document.counts_ended {
             if !follow.tell_all {
                 follow.untold.insert(object);
             }

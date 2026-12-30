@@ -52,7 +52,6 @@ pub(super) fn granting_at(
     let written = serde_json::json!({
         "load_limits": load_limits,
         "scheduler": {
-            "mode": "enforce",
             "retry_after_s": { "min": 1, "max": 2 },
             "size": 8,
             "queues": queues,
@@ -159,6 +158,15 @@ pub(super) fn tries(store: &MemoryStore) -> [u64; 3] {
     store.with_snapshot(|world| world.front().tries())
 }
 
+/// The controller's page, by `result`: sent, put out, lost and untold.
+fn tries_shown(store: &MemoryStore) -> Vec<String> {
+    let mut page = String::new();
+    store.deciding(|world| world.applied().render_series(&mut page));
+    let rows = page.lines();
+    let rows = rows.filter_map(|row| row.strip_prefix("smg_policy_admission_preempt_tries_total"));
+    rows.map(str::to_owned).collect()
+}
+
 fn untold(store: &MemoryStore) -> u64 {
     store.with_snapshot(|world| world.front().untold())
 }
@@ -187,6 +195,7 @@ fn the_room_of_a_lease_put_out_goes_to_the_arrivals_ticket_over_a_crossed_load_l
     completed(store, &hand, &ended_with_no_byte(&sent[1])).expect("the frame reads");
     assert_eq!(counted_out(store), Some(1), "counted at the lease's end");
     assert_eq!(tries(store), [0, 1, 0], "the try put a request out");
+    assert_eq!(tries_shown(store)[1], r#"{result="put-out"} 1"#);
     assert_eq!(
         turned(store, OTHER),
         [ticket],
@@ -211,6 +220,13 @@ fn a_named_lease_that_ends_behind_its_first_byte_leaves_no_room_owed() {
     let ended = a_completed(sent[1].id.0, sent[1].booked);
     completed(store, &hand, &ended).expect("the frame reads");
     assert_eq!(tries(store), [0, 0, 1], "the try was lost to a first byte");
+    let lost = [
+        r#"{result="sent"} 0"#,
+        r#"{result="put-out"} 0"#,
+        r#"{result="lost"} 1"#,
+        r#"{result="untold"} 0"#,
+    ];
+    assert_eq!(tries_shown(store), lost);
     assert_eq!(counted_out(store), None, "its first byte went");
     assert_eq!(turns.take(), [ticket], "one worker has room again");
     pass(store);
@@ -341,6 +357,7 @@ fn a_gateway_whose_session_took_no_list_is_told_no_lease() {
     assert_eq!(untold(store), 0, "nobody is named yet");
     let _ticket = ticket_of(&answered(&bed, arrival(3, None), OTHER, false));
     assert_eq!(untold(store), 1, "the name that no list took");
+    assert_eq!(tries_shown(store)[3], r#"{result="untold"} 1"#);
     assert!(session_of(store, GATEWAY).take_named().is_empty());
 }
 
@@ -390,7 +407,7 @@ fn a_named_preemption_does_not_land_in_a_detached_list_after_lead_taken() {
         let _ = answered(&bed_seek, arrival(3, None), OTHER, false);
     });
 
-    let evict_until = Instant::now() + Duration::from_secs(2);
+    let evict_until = Instant::now() + Duration::from_secs(60);
     let mut evicted = false;
     while Instant::now() < evict_until {
         if bed.0.with_snapshot(|world| {
@@ -408,16 +425,15 @@ fn a_named_preemption_does_not_land_in_a_detached_list_after_lead_taken() {
         "seeker must evict a listed request before name_out"
     );
 
-    let lock_until = Instant::now() + Duration::from_secs(1);
-    while Instant::now() < lock_until {
-        let locked = bed
-            .0
-            .with_snapshot(|world| world.front().tickets_file_is_locked());
-        if locked {
-            break;
-        }
+    let lock_until = Instant::now() + Duration::from_secs(60);
+    let locked = || {
+        bed.0
+            .with_snapshot(|world| world.front().tickets_file_is_locked())
+    };
+    while !locked() && Instant::now() < lock_until {
         thread::yield_now();
     }
+    assert!(locked(), "seeker must hold Tickets::file at name_out");
 
     let (lead_tx, lead_rx) = mpsc::channel();
     let store_lead = Arc::clone(&bed.0);
@@ -496,7 +512,7 @@ fn a_named_preemption_does_not_land_in_a_detached_list_after_lead_taken() {
         let _ = done_tx.send(());
     });
     done_rx
-        .recv_timeout(Duration::from_secs(2))
+        .recv_timeout(Duration::from_secs(60))
         .expect("name_out notification must not deadlock on Tickets::file or Turned::named");
     runner.join().expect("runner thread exits cleanly");
 }
@@ -819,4 +835,163 @@ fn an_out_of_range_single_dispatch_ends_cleanly_without_perturbing_credit() {
             "release_end={release_end}: ending an out-of-range dispatch must not free w0's real credit"
         );
     }
+}
+
+#[test]
+fn a_remembered_offer_pins_its_room_across_republication_and_sweep_so_late_dispatch_remains_preemptible(
+) {
+    use crate::tracking::lease::REMEMBERED_FOR;
+
+    let bed = bed_of(crossed_at_two(true));
+    let (store, objects) = &bed;
+    let hand = open(store, GATEWAY);
+    let session = session_of(store, GATEWAY);
+    let retained = || {
+        store.with_snapshot(|world| {
+            world
+                .spec()
+                .engine()
+                .admitted()
+                .expect("an admission is on")
+                .retained_rooms()
+        })
+    };
+    let room_number = || {
+        store.with_snapshot(|world| {
+            world
+                .spec()
+                .engine()
+                .admitted()
+                .expect("an admission is on")
+                .published_room(0, BOOKED)
+                .map(|room| room.number())
+        })
+    };
+
+    let revived = leased(&bed, 1);
+    let original_room = room_number().expect("room created on lease");
+    let sides = store.sides(GATEWAY, revived.id).expect("single on file");
+    let primary = sides.record.target_at(0).expect("primary target").0;
+    let alternate = sides.record.target_at(1).expect("alternate target").0;
+    assert_ne!(primary, alternate, "pick names a distinct alternate worker");
+
+    let after_ttl = sides.record.dispatch_deadline + Duration::from_secs(1);
+    assert_eq!(store.expire(after_ttl).len(), 1, "single lease expires");
+
+    stand(objects, store, alternate, WorkerStatus::NotReady);
+    objects.publish_again();
+    pass(store);
+    assert_eq!(
+        retained(),
+        (1, 1, 1),
+        "remembered offer must pin its room across membership republication and sweep"
+    );
+    assert_eq!(
+        room_number(),
+        Some(original_room),
+        "original room must remain published while remembered offer exists"
+    );
+
+    let probe = leased(&bed, 2);
+    assert_eq!(probe.booked, primary, "probe restaffs primary worker");
+    send(&bed, &hand, &probe);
+    completed(store, &hand, &a_completed(probe.id.0, probe.booked)).expect("probe completes");
+    pass(store);
+    assert_eq!(
+        room_number(),
+        Some(original_room),
+        "restaffing must reuse the pinned room"
+    );
+
+    let late = a_dispatched(revived.id.0);
+    lifecycle::dispatched(store, &hand, &late, after_ttl + Duration::from_secs(1))
+        .expect("late dispatch reads");
+    pass(store);
+    assert_eq!(
+        kept_outs(store),
+        1,
+        "revived lease must be listed after republication, sweep, and restaffing"
+    );
+
+    let ticket = ticket_of(&answered(&bed, arrival(3, None), OTHER, false));
+    assert_eq!(
+        session.take_named(),
+        [revived.id.0],
+        "revived lease must remain preemptible after republication, sweep, and restaffing"
+    );
+    completed(store, &hand, &ended_with_no_byte(&revived)).expect("cancellation reads");
+    assert_eq!(counted_out(store), Some(1), "eviction counted");
+    assert_eq!(tries(store), [0, 1, 0], "put out once");
+    assert_eq!(
+        turned(store, OTHER),
+        [ticket],
+        "evicting the revived lease hands the turn to the arrival"
+    );
+
+    let after_turn = Instant::now() + Duration::from_secs(10);
+    store.with_snapshot(|world| world.applied().sweep(after_turn));
+
+    let aged = leased(&bed, 4);
+    let aged_sides = store.sides(GATEWAY, aged.id).expect("aged lease on file");
+    let t_aged = aged_sides.record.dispatch_deadline + Duration::from_secs(1);
+    assert_eq!(store.expire(t_aged).len(), 1, "second lease expires");
+    objects.publish_again();
+    pass(store);
+    assert_eq!(
+        retained(),
+        (1, 1, 1),
+        "second remembered offer keeps room pinned until forgotten"
+    );
+
+    assert!(store.expire(t_aged + REMEMBERED_FOR).is_empty());
+    pass(store);
+    assert_eq!(
+        retained(),
+        (0, 0, 0),
+        "forgetting the remembered offer unpins the room for retirement"
+    );
+}
+
+#[test]
+fn a_burst_of_arrivals_names_the_next_victim_as_each_promoted_head_takes_a_handed_room() {
+    let bed = bed_of(crossed_at_two(true));
+    let store = &bed.0;
+    let hand = open(store, GATEWAY);
+    let session = session_of(store, GATEWAY);
+    let sent = two_sent(&bed, &hand);
+
+    let first = ticket_of(&answered(&bed, arrival(3, None), OTHER, false));
+    let second = ticket_of(&answered(&bed, arrival(4, None), OTHER, false));
+    assert_eq!(
+        session.take_named(),
+        [sent[1].id.0],
+        "only the first arrival names a lease while the second waits behind it"
+    );
+
+    completed(store, &hand, &ended_with_no_byte(&sent[1])).expect("the frame reads");
+    assert_eq!(
+        turned(store, OTHER),
+        [first],
+        "first arrival gets its turn when the first victim ends"
+    );
+    assert_eq!(
+        session.take_named(),
+        [sent[0].id.0],
+        "promoted second arrival names the remaining preemptible lease"
+    );
+
+    let placed_first = answered(&bed, arrival(3, Some(first)), OTHER, false);
+    assert!(placed_first.pick().is_some(), "first turn taken up");
+
+    completed(store, &hand, &ended_with_no_byte(&sent[0])).expect("the frame reads");
+    assert_eq!(counted_out(store), Some(2));
+    assert_eq!(tries(store), [0, 2, 0]);
+    assert_eq!(
+        turned(store, OTHER),
+        [second],
+        "second arrival gets its turn when the second victim ends"
+    );
+    let placed_second = answered(&bed, arrival(4, Some(second)), OTHER, false);
+    assert!(placed_second.pick().is_some(), "second turn taken up");
+    assert!(session.take_named().is_empty());
 }

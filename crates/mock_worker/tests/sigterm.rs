@@ -307,7 +307,7 @@ async fn sigterm_lets_the_streams_in_flight_finish_then_exits_zero() {
         body.push_str(&String::from_utf8_lossy(&chunk.expect("an SSE chunk")));
     }
     assert!(
-        body.contains("\"finish_reason\":\"stop\"") && body.contains("[DONE]"),
+        body.contains("\"finish_reason\":\"length\"") && body.contains("[DONE]"),
         "the HTTP stream ended with its finish frame and [DONE]:\n{body}"
     );
 

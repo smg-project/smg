@@ -784,7 +784,7 @@ impl InProcess {
         untrued
     }
 
-    /// Answers whether the room stands owed to the upkeep's pass.
+    /// Answers whether the room stands owed to the next pass.
     fn ended(&self, listing: &Listing, went: Option<&Target>) -> bool {
         let Some(list) = listing.room.put_out_list() else {
             return false;

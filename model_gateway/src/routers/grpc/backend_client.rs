@@ -11,6 +11,7 @@ use std::{
 
 use async_trait::async_trait;
 use engine_zmq_adapter::admin::{flush_reply_wait, PROFILE_WAIT};
+use http::StatusCode;
 use openai_protocol::{
     chat::ChatCompletionRequest,
     completion::CompletionRequest,
@@ -28,23 +29,28 @@ use smg_grpc_client::{
     SglangSchedulerClient, TokenSpeedSchedulerClient, VllmEngineClient,
 };
 use smg_worker::{
-    connection::engine::{
-        AdminAnswer, ConnectorDefault, EngineConnection, EngineConnector, FailedConnects,
-        HealthAnswer, LoadRecordStream, LoadSource, ZmqLink,
+    connection::{
+        engine::{
+            AdminAnswer, ConnectorDefault, EngineConnection, EngineConnector, FailedConnects,
+            HealthAnswer, LoadRecordStream, LoadSource, ZmqLink,
+        },
+        http_client::STALE_POOL_TLS_POLICY,
     },
     identity::{
-        basic::{RuntimeType, Worker},
+        basic::{ConnectionModeExt, RuntimeType, Worker, WorkerTypeExt},
         builder,
         endpoint::Endpoint,
         error::{WorkerError, WorkerResult},
     },
+    metrics::writers::Metrics as WorkerMetrics,
     worker::EngineDial,
 };
 use tokio::sync::OnceCell;
 
 use crate::{
+    observability::metrics::{metrics_labels, Metrics},
     routers::{
-        common::placement::CountAtSend,
+        common::{attempt_ledger::Charges, placement::CountAtSend},
         grpc::{
             client::{
                 GenerateRequestBuildOptions, GrpcClient, HealthCheckResponse, TokenSpeedMmBuilder,
@@ -55,7 +61,10 @@ use crate::{
                 finish_tokenspeed_request, finish_vllm_request, ProtoEmbedComplete,
                 ProtoEmbedRequest, ProtoGenerateRequest, ProtoStream,
             },
-            utils::tonic_ext::TonicStatusExt,
+            utils::{
+                stream_failure::UpstreamClass,
+                tonic_ext::{LogStatus, TonicStatusExt},
+            },
             zmq_client::{
                 self, fold_tokenizer_eos_backstop, CacheSessionHeaders, EncodeRendezvous,
                 SglangProfileStart, ZmqDialect, ZmqEngineClient,
@@ -447,12 +456,40 @@ impl EngineConnection for BackendClient {
         Ok(BackendClient::get_server_info(self).await?.to_labels())
     }
 
+    async fn realtime_capabilities(
+        &self,
+    ) -> Result<Option<smg_worker::realtime::NativeRealtimeCapabilities>, tonic::Status> {
+        match self {
+            Self::Grpc(client) => {
+                smg_grpc_client::RealtimeClient::from_channel(
+                    client.channel().clone(),
+                    Arc::new(smg_grpc_client::NoopTraceInjector),
+                )
+                .probe_capabilities()
+                .await
+            }
+            Self::Zmq(_) => Ok(None),
+        }
+    }
+
     async fn subscribe_kv_events(
         &self,
         start_seq: u64,
     ) -> Result<tonic::Streaming<common_proto::KvEventBatch>, tonic::Status> {
+        self.subscribe_kv_events_at(start_seq, 0).await
+    }
+
+    async fn subscribe_kv_events_at(
+        &self,
+        start_seq: u64,
+        publisher_incarnation: u64,
+    ) -> Result<tonic::Streaming<common_proto::KvEventBatch>, tonic::Status> {
         match self {
-            Self::Grpc(client) => client.subscribe_kv_events(start_seq).await,
+            Self::Grpc(client) => {
+                client
+                    .subscribe_kv_events_at(start_seq, publisher_incarnation)
+                    .await
+            }
             Self::Zmq(_) => Err(tonic::Status::unimplemented(
                 "SubscribeKvEvents not supported over ZMQ",
             )),
@@ -779,6 +816,12 @@ impl EngineConnection for Fronted {
         self.front.server_labels().await
     }
 
+    async fn realtime_capabilities(
+        &self,
+    ) -> Result<Option<smg_worker::realtime::NativeRealtimeCapabilities>, tonic::Status> {
+        self.front.realtime_capabilities().await
+    }
+
     async fn kv_engine_id(&self) -> Result<Option<String>, tonic::Status> {
         self.front.kv_engine_id().await
     }
@@ -788,6 +831,16 @@ impl EngineConnection for Fronted {
         start_seq: u64,
     ) -> Result<tonic::Streaming<common_proto::KvEventBatch>, tonic::Status> {
         self.front.subscribe_kv_events(start_seq).await
+    }
+
+    async fn subscribe_kv_events_at(
+        &self,
+        start_seq: u64,
+        publisher_incarnation: u64,
+    ) -> Result<tonic::Streaming<common_proto::KvEventBatch>, tonic::Status> {
+        self.front
+            .subscribe_kv_events_at(start_seq, publisher_incarnation)
+            .await
     }
 
     async fn subscribe_load_records(&self) -> Result<LoadRecordStream, tonic::Status> {
@@ -895,11 +948,13 @@ fn behind(connection: Arc<dyn EngineConnection>) -> Behind {
     }
 }
 
+const NOT_THE_GATEWAYS_REASON: &str = "its engine connection is not the gateway's backend client";
+
 #[cold]
 fn not_the_gateways(worker: &dyn Worker) -> WorkerError {
     WorkerError::ConnectionFailed {
         url: worker.url().to_string(),
-        reason: "its engine connection is not the gateway's backend client".to_string(),
+        reason: NOT_THE_GATEWAYS_REASON.to_string(),
     }
 }
 
@@ -961,20 +1016,26 @@ pub(crate) async fn send_tokenspeed_encode_frame(
     rendezvous: &EncodeRendezvous,
     request: tokenspeed_encoder::EncodeRequest,
     mut count: CountAtSend,
-) -> Result<(), String> {
+) -> Result<(), EncodeDispatchFailure> {
     let shown = worker.redacted_url();
     let client = get_backend_client(worker)
         .await
         .map_err(|e| format!("encode worker {shown} is not connected: {e}"))?
         .ok_or_else(|| format!("encode worker {shown} has no ZMQ connection"))?;
     let BackendClient::Zmq(client) = client.as_ref() else {
-        return Err(format!("encode worker {shown} is not a direct-ZMQ worker"));
+        return Err(format!("encode worker {shown} is not a direct-ZMQ worker").into());
     };
-    let at_send = &mut || std::mem::take(&mut count).count();
+    let at_send = &mut || {
+        WorkerMetrics::record_worker_request(worker);
+        std::mem::take(&mut count).count();
+    };
     client
         .encode_tokenspeed_at_send(request, rendezvous, at_send)
         .await
-        .map_err(|status| format!("encode request to {shown} failed: {}", status.message()))
+        .map_err(|status| {
+            let failed = format!("encode request to {shown} failed");
+            EncodeDispatchFailure::call(&failed, status.message(), &status)
+        })
 }
 
 /// Hand an encode request to a gRPC encode worker over its cached encoder
@@ -986,21 +1047,18 @@ pub(crate) async fn send_tokenspeed_encode_rpc(
     dial: EngineDial,
     request: tokenspeed_encoder::EncodeRequest,
     count: CountAtSend,
-) -> Result<(), String> {
+) -> Result<(), EncodeDispatchFailure> {
     let shown = || Endpoint::redacted_url(endpoint);
     count.count();
     let client = TokenSpeedEncoderClient::connect_cached_with(endpoint, &dial)
         .await
         .map_err(|e| format!("connect to encode worker {} failed: {e}", shown()))?;
-    let response = client
-        .encode(request)
-        .await
-        .map_err(|e| format!("encode RPC to {} failed: {}", shown(), e.client_message()))?;
+    let response = client.encode(request).await.map_err(|e| {
+        let failed = format!("encode RPC to {} failed", shown());
+        EncodeDispatchFailure::call(&failed, e.client_message(), &e)
+    })?;
     if !response.accepted {
-        return Err(format!(
-            "encode worker {} did not accept the request",
-            shown()
-        ));
+        return Err(format!("encode worker {} did not accept the request", shown()).into());
     }
     Ok(())
 }
@@ -1008,40 +1066,126 @@ pub(crate) async fn send_tokenspeed_encode_rpc(
 #[derive(Clone, Debug)]
 pub(crate) enum EncodeDispatchFailure {
     Status(Box<tonic::Status>),
+    /// The gateway's own words.
     Transport(String),
+    /// A transport failure whose `message` may quote the encoder; `logged` does not.
+    Quoting {
+        message: String,
+        logged: String,
+    },
+}
+
+impl From<String> for EncodeDispatchFailure {
+    fn from(message: String) -> Self {
+        Self::Transport(message)
+    }
+}
+
+impl EncodeDispatchFailure {
+    fn call(failed: &str, words: &str, status: &tonic::Status) -> Self {
+        Self::Quoting {
+            message: format!("{failed}: {words}"),
+            logged: format!("{failed}: {}", LogStatus(status)),
+        }
+    }
+
+    /// For a log line above DEBUG.
+    pub(crate) fn logged(&self) -> String {
+        match self {
+            Self::Status(status) => LogStatus(status).to_string(),
+            Self::Transport(message) => message.clone(),
+            Self::Quoting { logged, .. } => logged.clone(),
+        }
+    }
 }
 
 impl std::fmt::Display for EncodeDispatchFailure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Status(status) => std::fmt::Display::fmt(status, f),
-            Self::Transport(message) => f.write_str(message),
+            Self::Transport(message) | Self::Quoting { message, .. } => f.write_str(message),
         }
     }
 }
 
+/// Record a settled SGLang encode RPC: its breaker outcome through `charges` (at most one failure
+/// per encoder per request) and its worker-error metric once per RPC. A cancelled encode future
+/// never settles, so it leaves the encoder uncharged.
+pub(crate) fn record_sglang_encode_outcome(
+    worker: &dyn Worker,
+    outcome: &Result<(), EncodeDispatchFailure>,
+    charges: &Charges,
+) {
+    match outcome {
+        Ok(()) => charges.record_outcome(worker, StatusCode::OK.as_u16()),
+        Err(EncodeDispatchFailure::Status(status)) => {
+            if let Some(code) = status.breaker_status() {
+                charges.record_outcome(worker, code);
+            }
+            UpstreamClass::account_dispatch_failure(
+                worker.worker_type().as_metric_label(),
+                worker.connection_mode().as_metric_label(),
+                status,
+            );
+        }
+        Err(EncodeDispatchFailure::Transport(_) | EncodeDispatchFailure::Quoting { .. }) => {
+            charges.record_outcome(worker, StatusCode::BAD_GATEWAY.as_u16());
+            Metrics::record_worker_error(
+                worker.worker_type().as_metric_label(),
+                worker.connection_mode().as_metric_label(),
+                metrics_labels::ERROR_BACKEND,
+            );
+        }
+    }
+}
+
+/// Dispatch one SGLang `Encode` RPC to `worker` and record its circuit-breaker outcome (through
+/// `charges`) and worker error metric once the call resolves.
+///
+/// Local TLS policy refusals (`STALE_POOL_TLS_POLICY`) and backend-type mismatches do not charge
+/// the worker's breaker or error counter; a dropped future leaves the worker uncharged as well.
 pub(crate) async fn send_sglang_encode_rpc(
     worker: &dyn Worker,
     request: sglang_encoder::EncodeRequest,
     timeout: Duration,
     count: CountAtSend,
+    charges: &Charges,
 ) -> Result<(), EncodeDispatchFailure> {
-    let backend = get_backend_client(worker)
-        .await
-        .map_err(|e| EncodeDispatchFailure::Transport(e.to_string()))?
-        .ok_or_else(|| {
-            EncodeDispatchFailure::Transport("encoder connection unavailable".to_string())
-        })?;
+    let backend = match get_backend_client(worker).await {
+        Ok(Some(backend)) => backend,
+        Ok(None) => {
+            let outcome = Err(EncodeDispatchFailure::Transport(
+                "encoder connection unavailable".to_string(),
+            ));
+            record_sglang_encode_outcome(worker, &outcome, charges);
+            return outcome;
+        }
+        Err(err) => {
+            let is_local_refusal = matches!(
+                &err,
+                WorkerError::ConnectionFailed { reason, .. }
+                    if reason == STALE_POOL_TLS_POLICY || reason == NOT_THE_GATEWAYS_REASON
+            );
+            let outcome = Err(EncodeDispatchFailure::Transport(err.to_string()));
+            if !is_local_refusal {
+                record_sglang_encode_outcome(worker, &outcome, charges);
+            }
+            return outcome;
+        }
+    };
     let BackendClient::Grpc(GrpcClient::Sglang(client)) = backend.as_ref() else {
         return Err(EncodeDispatchFailure::Transport(
             "encoder requires SGLang gRPC".into(),
         ));
     };
+    WorkerMetrics::record_worker_request(worker);
     count.count();
-    client
+    let outcome = client
         .encode_native(request, timeout)
         .await
-        .map_err(|status| EncodeDispatchFailure::Status(Box::new(status)))
+        .map_err(|status| EncodeDispatchFailure::Status(Box::new(status)));
+    record_sglang_encode_outcome(worker, &outcome, charges);
+    outcome
 }
 
 fn build_zmq_request<B>(
@@ -1218,19 +1362,194 @@ fn mm_variant_mismatch(expected: &str, got: &MultimodalData) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::{
+        collections::VecDeque,
         fs,
         path::{Path, PathBuf},
     };
 
-    use smg_worker::{
-        identity::basic::ConnectionMode,
-        test_support::{no_health_check, NoEngine},
+    use metrics_exporter_prometheus::PrometheusBuilder;
+    use parking_lot::Mutex;
+    use smg_grpc_client::{
+        sglang_encoder_proto::sglang_encoder_server::{SglangEncoder, SglangEncoderServer},
+        stamp_media_code, WorkerMediaFault,
     };
+    use smg_worker::{
+        health::circuit_breaker::{CircuitBreakerConfig, CircuitState},
+        identity::basic::{ConnectionMode, WorkerType},
+        test_support::{no_health_check, NoEngine, RefusedAddress},
+    };
+    use tokio::sync::oneshot;
 
     use super::*;
-    use crate::routers::grpc::test_engine::{mock_engine, mock_engine_asking};
+    use crate::routers::grpc::test_engine::{mock_engine, mock_engine_asking, serve_on_loopback};
+
+    pub(crate) enum ScriptedEncodeReply {
+        Immediate(Result<(), tonic::Status>),
+        Delayed {
+            arrived: oneshot::Sender<()>,
+            release: oneshot::Receiver<Result<(), tonic::Status>>,
+            dropped: Option<oneshot::Sender<()>>,
+        },
+    }
+
+    struct NotifyOnDrop(Option<oneshot::Sender<()>>);
+
+    impl Drop for NotifyOnDrop {
+        fn drop(&mut self) {
+            if let Some(tx) = self.0.take() {
+                let _ = tx.send(());
+            }
+        }
+    }
+
+    struct ScriptedSglangEncoder {
+        replies: Mutex<VecDeque<ScriptedEncodeReply>>,
+    }
+
+    #[tonic::async_trait]
+    impl SglangEncoder for ScriptedSglangEncoder {
+        async fn encode(
+            &self,
+            _request: tonic::Request<sglang_encoder::EncodeRequest>,
+        ) -> Result<tonic::Response<sglang_encoder::EncodeResponse>, tonic::Status> {
+            let reply = self
+                .replies
+                .lock()
+                .pop_front()
+                .unwrap_or_else(|| ScriptedEncodeReply::Immediate(Ok(())));
+            match reply {
+                ScriptedEncodeReply::Immediate(result) => {
+                    result.map(|()| tonic::Response::new(sglang_encoder::EncodeResponse::default()))
+                }
+                ScriptedEncodeReply::Delayed {
+                    arrived,
+                    release,
+                    dropped,
+                } => {
+                    let _drop_guard = NotifyOnDrop(dropped);
+                    let _ = arrived.send(());
+                    match release.await {
+                        Ok(result) => result.map(|()| {
+                            tonic::Response::new(sglang_encoder::EncodeResponse::default())
+                        }),
+                        Err(_) => Err(tonic::Status::cancelled("test channel closed")),
+                    }
+                }
+            }
+        }
+
+        async fn send(
+            &self,
+            _request: tonic::Request<sglang_encoder::SendRequest>,
+        ) -> Result<tonic::Response<sglang_encoder::SendResponse>, tonic::Status> {
+            Err(tonic::Status::unimplemented("unused in unit test"))
+        }
+
+        async fn scheduler_receive_url(
+            &self,
+            _request: tonic::Request<sglang_encoder::SchedulerReceiveUrlRequest>,
+        ) -> Result<tonic::Response<sglang_encoder::SchedulerReceiveUrlResponse>, tonic::Status>
+        {
+            Err(tonic::Status::unimplemented("unused in unit test"))
+        }
+    }
+
+    pub(crate) async fn spawn_scripted_sglang_encoder(
+        replies: Vec<ScriptedEncodeReply>,
+        cb_config: CircuitBreakerConfig,
+    ) -> (Arc<dyn Worker>, tokio::task::JoinHandle<()>) {
+        spawn_scripted_sglang_encoder_with_labels(replies, cb_config, &[]).await
+    }
+
+    pub(crate) async fn spawn_scripted_sglang_encoder_with_labels(
+        replies: Vec<ScriptedEncodeReply>,
+        cb_config: CircuitBreakerConfig,
+        labels: &[(&str, &str)],
+    ) -> (Arc<dyn Worker>, tokio::task::JoinHandle<()>) {
+        let router = tonic::transport::Server::builder().add_service(SglangEncoderServer::new(
+            ScriptedSglangEncoder {
+                replies: Mutex::new(VecDeque::from(replies)),
+            },
+        ));
+        let (addr, server) = serve_on_loopback(router).await;
+        let mut builder = BasicWorkerBuilder::new(format!("grpc://{addr}"))
+            .worker_type(WorkerType::Encode)
+            .runtime_type(RuntimeType::Sglang)
+            .connection_mode(ConnectionMode::Grpc)
+            .circuit_breaker_config(cb_config)
+            .health_config(no_health_check());
+        for &(key, value) in labels {
+            builder = builder.label(key, value);
+        }
+        (Arc::new(builder.build()), server)
+    }
+
+    pub(crate) fn encode_cb(
+        failure_threshold: u32,
+        timeout_duration: Duration,
+    ) -> CircuitBreakerConfig {
+        CircuitBreakerConfig {
+            failure_threshold,
+            success_threshold: 1,
+            timeout_duration,
+            window_duration: Duration::from_secs(60),
+        }
+    }
+
+    pub(crate) fn with_encode_metrics_rt<F, Fut>(f: F) -> String
+    where
+        F: FnOnce(metrics_exporter_prometheus::PrometheusHandle) -> Fut,
+        Fut: Future<Output = ()>,
+    {
+        let recorder = PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let inner = handle.clone();
+        metrics::with_local_recorder(&recorder, || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("runtime")
+                .block_on(f(inner));
+        });
+        handle.render()
+    }
+
+    pub(crate) async fn send_encode(
+        worker: &dyn Worker,
+        req_id: &str,
+    ) -> Result<(), EncodeDispatchFailure> {
+        send_sglang_encode_rpc(
+            worker,
+            sglang_encoder::EncodeRequest {
+                req_id: req_id.to_string(),
+                mm_items: vec!["https://example.test/image.png".to_string()],
+                num_parts: 1,
+                part_idx: 0,
+                modality: "image".to_string(),
+                prefill_host: "127.0.0.1".to_string(),
+                ..Default::default()
+            },
+            Duration::from_secs(5),
+            CountAtSend::default(),
+            &Charges::default(),
+        )
+        .await
+    }
+
+    pub(crate) fn encode_error_count(rendered: &str, error_type: &str) -> Option<u64> {
+        rendered
+            .lines()
+            .find(|line| {
+                line.starts_with("smg_worker_errors_total{")
+                    && line.contains(r#"worker_type="encode""#)
+                    && line.contains(r#"connection_mode="grpc""#)
+                    && line.contains(&format!(r#"error_type="{error_type}""#))
+            })
+            .and_then(|line| line.rsplit(' ').next())
+            .and_then(|value| value.parse().ok())
+    }
 
     #[tokio::test]
     async fn a_connected_workers_client_is_the_slots_own_allocation() {
@@ -2026,5 +2345,268 @@ mod tests {
         ] {
             assert!(!names_the_crates_builder(other), "{other}");
         }
+    }
+
+    #[test]
+    fn repeated_unavailable_deadline_internal_and_transport_encode_errors_open_the_breaker_and_count_worker_errors(
+    ) {
+        use smg_worker::{
+            connection::backend_tls::{PoolBackendTlsRegistry, PoolTlsPolicyGuard},
+            inference_pool::InferencePoolKey,
+        };
+
+        let rendered = with_encode_metrics_rt(|_| async {
+            let (worker, server) = spawn_scripted_sglang_encoder(
+                vec![
+                    ScriptedEncodeReply::Immediate(Err(tonic::Status::unavailable("not ready"))),
+                    ScriptedEncodeReply::Immediate(Err(tonic::Status::unavailable("not ready"))),
+                ],
+                encode_cb(2, Duration::from_secs(60)),
+            )
+            .await;
+
+            assert!(send_encode(worker.as_ref(), "unavail-1").await.is_err());
+            assert_eq!(worker.circuit_breaker_state(), CircuitState::Closed);
+            assert!(worker.is_available());
+
+            assert!(send_encode(worker.as_ref(), "unavail-2").await.is_err());
+            assert_eq!(worker.circuit_breaker_state(), CircuitState::Open);
+            assert!(!worker.is_available());
+            server.abort();
+
+            let one_fault = encode_cb(1, Duration::from_secs(60));
+            for (req_id, status) in [
+                ("deadline-1", tonic::Status::deadline_exceeded("expired")),
+                ("internal-1", tonic::Status::internal("cuda oom")),
+            ] {
+                let (w, srv) = spawn_scripted_sglang_encoder(
+                    vec![ScriptedEncodeReply::Immediate(Err(status))],
+                    one_fault.clone(),
+                )
+                .await;
+                assert!(send_encode(w.as_ref(), req_id).await.is_err());
+                assert_eq!(w.circuit_breaker_state(), CircuitState::Open, "{req_id}");
+                srv.abort();
+            }
+
+            let refused = RefusedAddress::reserve();
+            let unreachable = BasicWorkerBuilder::new(format!("grpc://{}", refused.addr()))
+                .worker_type(WorkerType::Encode)
+                .runtime_type(RuntimeType::Sglang)
+                .connection_mode(ConnectionMode::Grpc)
+                .circuit_breaker_config(one_fault.clone())
+                .health_config(no_health_check())
+                .build();
+            let transport = send_encode(&unreachable, "transport-1").await;
+            assert!(matches!(
+                transport,
+                Err(EncodeDispatchFailure::Transport(_))
+            ));
+            assert_eq!(unreachable.circuit_breaker_state(), CircuitState::Open);
+
+            let registry = Arc::new(PoolBackendTlsRegistry::new());
+            let pool = InferencePoolKey::new("ml", "encoders").expect("pool key");
+            let policy_worker = BasicWorkerBuilder::new("grpc://policy-encode:50051")
+                .worker_type(WorkerType::Encode)
+                .runtime_type(RuntimeType::Sglang)
+                .connection_mode(ConnectionMode::Grpc)
+                .http_client_policy_guard(PoolTlsPolicyGuard::plaintext(registry, pool))
+                .circuit_breaker_config(one_fault.clone())
+                .health_config(no_health_check())
+                .build();
+            let refused_by_policy = send_encode(&policy_worker, "policy-1").await;
+            assert!(matches!(
+                refused_by_policy,
+                Err(EncodeDispatchFailure::Transport(_))
+            ));
+            assert_eq!(policy_worker.circuit_breaker_state(), CircuitState::Closed);
+
+            let non_gateway = BasicWorkerBuilder::new("grpc://non-gateway-encode:50051")
+                .worker_type(WorkerType::Encode)
+                .runtime_type(RuntimeType::Sglang)
+                .connection_mode(ConnectionMode::Grpc)
+                .engine_connection(NoEngine)
+                .circuit_breaker_config(one_fault)
+                .health_config(no_health_check())
+                .build();
+            assert!(matches!(
+                send_encode(&non_gateway, "non-gateway-1").await,
+                Err(EncodeDispatchFailure::Transport(_))
+            ));
+            assert_eq!(non_gateway.circuit_breaker_state(), CircuitState::Closed);
+        });
+        assert_eq!(
+            encode_error_count(&rendered, metrics_labels::ERROR_BACKEND),
+            Some(4),
+            "2x UNAVAILABLE + 1x INTERNAL + 1x connect refusal (excluding local refusals):\n{rendered}"
+        );
+        assert_eq!(
+            encode_error_count(&rendered, metrics_labels::ERROR_TIMEOUT),
+            Some(1),
+            "expected 1 encode timeout error:\n{rendered}"
+        );
+    }
+
+    #[test]
+    fn client_media_invalid_argument_and_capacity_encode_errors_do_not_open_the_breaker() {
+        let rendered = with_encode_metrics_rt(|handle| async move {
+            let client_media = || {
+                stamp_media_code(
+                    WorkerMediaFault::Client
+                        .stamp(tonic::Status::invalid_argument("corrupt image")),
+                    "invalid_multimodal_request",
+                )
+            };
+            let transient_media = || {
+                stamp_media_code(
+                    WorkerMediaFault::Transient
+                        .stamp(tonic::Status::unavailable("remote host timed out")),
+                    "media_fetch_failed",
+                )
+            };
+            let mut replies = Vec::new();
+            for _ in 0..3 {
+                replies.push(ScriptedEncodeReply::Immediate(Err(client_media())));
+                replies.push(ScriptedEncodeReply::Immediate(Err(transient_media())));
+                replies.push(ScriptedEncodeReply::Immediate(Err(
+                    tonic::Status::invalid_argument("too many images"),
+                )));
+                replies.push(ScriptedEncodeReply::Immediate(Err(
+                    tonic::Status::resource_exhausted("encoder admission full"),
+                )));
+            }
+            replies.extend([
+                ScriptedEncodeReply::Immediate(Err(tonic::Status::unavailable("not ready"))),
+                ScriptedEncodeReply::Immediate(Err(client_media())),
+                ScriptedEncodeReply::Immediate(Err(tonic::Status::unavailable("not ready"))),
+            ]);
+
+            let (worker, server) =
+                spawn_scripted_sglang_encoder(replies, encode_cb(2, Duration::from_secs(60))).await;
+            for idx in 0..12 {
+                assert!(send_encode(worker.as_ref(), &format!("client-{idx}"))
+                    .await
+                    .is_err());
+                assert_eq!(worker.circuit_breaker_state(), CircuitState::Closed);
+                assert!(worker.is_available());
+            }
+            let before = handle.render();
+            assert!(
+                !before.lines().any(|line| {
+                    line.starts_with("smg_worker_errors_total{")
+                        && line.contains(r#"worker_type="encode""#)
+                }),
+                "client/capacity errors must not increment smg_worker_errors_total:\n{before}"
+            );
+
+            // Media fault between two UNAVAILABLE calls must not reset the failure streak.
+            for req_id in ["streak-1", "streak-media", "streak-2"] {
+                assert!(send_encode(worker.as_ref(), req_id).await.is_err());
+            }
+            assert_eq!(worker.circuit_breaker_state(), CircuitState::Open);
+            server.abort();
+        });
+        assert_eq!(
+            encode_error_count(&rendered, metrics_labels::ERROR_BACKEND),
+            Some(2),
+            "only the two UNAVAILABLE errors should be counted:\n{rendered}"
+        );
+    }
+
+    #[test]
+    fn a_successful_encode_rpc_recovers_a_half_open_encoder() {
+        let rendered = with_encode_metrics_rt(|_| async {
+            let (worker, server) = spawn_scripted_sglang_encoder(
+                vec![
+                    ScriptedEncodeReply::Immediate(Err(tonic::Status::unavailable("restarting"))),
+                    ScriptedEncodeReply::Immediate(Err(tonic::Status::unavailable("restarting"))),
+                    ScriptedEncodeReply::Immediate(Ok(())),
+                ],
+                encode_cb(2, Duration::from_millis(20)),
+            )
+            .await;
+
+            assert!(send_encode(worker.as_ref(), "open-0").await.is_err());
+            assert!(send_encode(worker.as_ref(), "open-1").await.is_err());
+            assert_eq!(worker.circuit_breaker_state(), CircuitState::Open);
+
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            assert!(worker.circuit_breaker_can_execute());
+            assert_eq!(worker.circuit_breaker_state(), CircuitState::HalfOpen);
+
+            assert!(send_encode(worker.as_ref(), "recover-1").await.is_ok());
+            assert_eq!(worker.circuit_breaker_state(), CircuitState::Closed);
+            assert!(worker.is_available());
+            server.abort();
+        });
+        assert_eq!(
+            encode_error_count(&rendered, metrics_labels::ERROR_BACKEND),
+            Some(2),
+            "successful recovery must not add worker errors:\n{rendered}"
+        );
+    }
+
+    #[test]
+    fn sibling_cancellation_of_in_flight_encode_rpc_leaves_the_encoder_uncharged() {
+        let rendered = with_encode_metrics_rt(|_| async {
+            let one_fault = encode_cb(1, Duration::from_secs(60));
+            let (e1_arrived_tx, e1_arrived_rx) = oneshot::channel();
+            let (e1_release_tx, e1_release_rx) = oneshot::channel();
+            let (e2_arrived_tx, e2_arrived_rx) = oneshot::channel();
+            let (_e2_release_tx, e2_release_rx) = oneshot::channel();
+            let (e2_dropped_tx, e2_dropped_rx) = oneshot::channel();
+
+            let (e1, srv1) = spawn_scripted_sglang_encoder(
+                vec![ScriptedEncodeReply::Delayed {
+                    arrived: e1_arrived_tx,
+                    release: e1_release_rx,
+                    dropped: None,
+                }],
+                one_fault.clone(),
+            )
+            .await;
+            let (e2, srv2) = spawn_scripted_sglang_encoder(
+                vec![ScriptedEncodeReply::Delayed {
+                    arrived: e2_arrived_tx,
+                    release: e2_release_rx,
+                    dropped: Some(e2_dropped_tx),
+                }],
+                one_fault,
+            )
+            .await;
+
+            let fanout = futures::future::try_join_all([
+                Box::pin(send_encode(e1.as_ref(), "fanout-part-0"))
+                    as std::pin::Pin<Box<dyn Future<Output = Result<(), EncodeDispatchFailure>>>>,
+                Box::pin(send_encode(e2.as_ref(), "fanout-part-1")),
+            ]);
+            let (result, ()) = tokio::join!(fanout, async {
+                tokio::time::timeout(Duration::from_secs(2), e1_arrived_rx)
+                    .await
+                    .expect("part 0 timed out reaching e1")
+                    .expect("part 0 arrived on e1");
+                tokio::time::timeout(Duration::from_secs(2), e2_arrived_rx)
+                    .await
+                    .expect("part 1 timed out reaching e2")
+                    .expect("part 1 arrived on e2");
+                let _ = e1_release_tx.send(Err(tonic::Status::unavailable("e1 crashed")));
+            });
+            assert!(result.is_err());
+            tokio::time::timeout(Duration::from_secs(2), e2_dropped_rx)
+                .await
+                .expect("e2 RPC must cancel when sibling fails")
+                .expect("drop signal");
+
+            assert_eq!(e1.circuit_breaker_state(), CircuitState::Open);
+            assert_eq!(e2.circuit_breaker_state(), CircuitState::Closed);
+            assert!(e2.is_available());
+            srv1.abort();
+            srv2.abort();
+        });
+        assert_eq!(
+            encode_error_count(&rendered, metrics_labels::ERROR_BACKEND),
+            Some(1),
+            "only e1's failure may increment smg_worker_errors_total:\n{rendered}"
+        );
     }
 }

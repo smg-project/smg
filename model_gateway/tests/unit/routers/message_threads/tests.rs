@@ -272,6 +272,31 @@ async fn a_thread_stays_with_its_tenant() {
 }
 
 #[tokio::test]
+async fn a_store_that_keeps_none_answers_and_forgets_each_turn() {
+    let threads = MessageThreads::keeping_none();
+    for stream in [false, true] {
+        let (_, turn) = accepted(threads.resolve(create("hi", stream), None).await);
+        let sent = if stream {
+            streamed(&sse(&text_events("msg_1", "hello")), &[])
+        } else {
+            answer("msg_1", json!([{"type": "text", "text": "hello"}]))
+        };
+        let turn = turn.expect("a turn");
+        assert!(turn.record.is_none(), "the request is not copied");
+        let answered = threads.stored(turn, sent).await;
+        assert_eq!(answered.status(), StatusCode::OK);
+        let body = to_bytes(answered.into_body(), usize::MAX)
+            .await
+            .expect("a body");
+        assert!(String::from_utf8_lossy(&body).contains("hello"));
+
+        assert_eq!(threads.store.stored_record_count(), Some(0));
+        let refused = refusal(threads.resolve(continue_from("msg_1", "again"), None).await);
+        assert_eq!(refused.status(), StatusCode::NOT_FOUND);
+    }
+}
+
+#[tokio::test]
 async fn an_unstored_turn_cannot_be_continued() {
     let threads = MessageThreads::new();
     let create = |stream: bool| {

@@ -13,7 +13,7 @@ pub use self::{
 };
 use crate::{
     format::{CallSyntax, Emits, Format, Whitespace},
-    shape::{Layout, Message},
+    shape::{Arguments, Layout, Message},
     tagged::{attributed::Typing, keyed::Tags as KeyedTags},
 };
 
@@ -68,8 +68,11 @@ pub enum Grammar {
     /// One token of the model's vocabulary, by its text: a marker written as that token, never
     /// spelled in others ([`Format::marker_tokens`]).
     Token(String),
+    /// Tags that open from free text at a trigger; that text contains none of `excludes`, which
+    /// is not written when empty.
     TriggeredTags {
         triggers: Vec<String>,
+        excludes: Vec<String>,
         tags: Vec<Tag>,
         at_least_one: bool,
         stop_after_first: bool,
@@ -315,12 +318,16 @@ impl Serialize for Grammar {
             }
             Self::TriggeredTags {
                 triggers,
+                excludes,
                 tags,
                 at_least_one,
                 stop_after_first,
             } => {
                 map.serialize_entry("type", "triggered_tags")?;
                 map.serialize_entry("triggers", triggers)?;
+                if !excludes.is_empty() {
+                    map.serialize_entry("excludes", excludes)?;
+                }
                 map.serialize_entry("tags", tags)?;
                 map.serialize_entry("at_least_one", at_least_one)?;
                 if *stop_after_first {
@@ -386,11 +393,13 @@ fn bound(grammar: Grammar, tokens: &[String]) -> Grammar {
         Grammar::Tag(tag) => Grammar::Tag(in_tag(tag)),
         Grammar::TriggeredTags {
             triggers,
+            excludes,
             tags,
             at_least_one,
             stop_after_first,
         } => Grammar::TriggeredTags {
             triggers,
+            excludes,
             tags: tags.into_iter().map(in_tag).collect(),
             at_least_one,
             stop_after_first,
@@ -618,17 +627,19 @@ impl Count<'_> {
             .collect();
         Grammar::TriggeredTags {
             triggers,
+            excludes: Vec::new(),
             tags,
             at_least_one: self.at_least_one,
             stop_after_first: self.one,
         }
     }
 
+    /// At least one call whether or not the request asks for one: an empty block is no answer.
     fn separated(&self, tags: Vec<Tag>) -> Grammar {
         Grammar::TagsWithSeparator {
             tags,
             separator: String::new(),
-            at_least_one: self.at_least_one,
+            at_least_one: true,
             stop_after_first: self.one,
         }
     }
@@ -709,6 +720,49 @@ impl Format {
     /// table has one (Kimi K3's message close), since nothing may follow.
     pub fn grammar_for(&self, tools: &[Tool], options: Options) -> Option<Grammar> {
         self.calls_from(tools, options, None, false)
+    }
+
+    /// Whether a model held to `tag`, which owes no call, can write any answer it could write
+    /// without one. It cannot where the tag starts a call at text the table reads as none there (a
+    /// thought's close, a marker that counts in a message's header alone), where an answer that
+    /// opens like the list of calls must be one, or behind other fixed text.
+    pub fn leaves_the_answer_free(&self, tag: &Grammar) -> bool {
+        match tag {
+            Grammar::Sequence(elements) => {
+                elements.iter().all(|tag| self.leaves_the_answer_free(tag))
+            }
+            Grammar::TriggeredTags { triggers, .. } => triggers.iter().all(|trigger| {
+                self.transitions().any(|(source, on, target)| {
+                    Some(source) == self.answer_state()
+                        && self.is_call_state(target)
+                        && self.terminal_text(on) == trigger
+                })
+            }),
+            Grammar::ConstString(text) => text.trim().is_empty(),
+            Grammar::AnyText { .. } | Grammar::Optional(_) | Grammar::Tag(_) => true,
+            _ => false,
+        }
+    }
+
+    /// Whether the tag takes every value a tool's schema allows, save a string with `<parameter` in a
+    /// `<function=` call. A Python call's value of no single type ends at its first `)`, and Gemma's
+    /// untyped values hold no array or object.
+    pub fn takes_every_value(&self) -> bool {
+        !matches!(
+            self.call_syntax(),
+            Some(CallSyntax::Pythonic(_) | CallSyntax::Gemma(_))
+        )
+    }
+
+    /// Whether the tag of a tool without `properties` takes any arguments the model can write: a
+    /// `<function=` call's value holds no `<parameter`, and a shaped call may take one parameter
+    /// alone.
+    pub fn frees_arguments(&self) -> bool {
+        match self.call_syntax() {
+            Some(CallSyntax::Tagged(..)) => false,
+            Some(CallSyntax::Shaped(shape)) => !matches!(shape.arguments, Arguments::Params { .. }),
+            _ => self.takes_every_value(),
+        }
     }
 
     /// [`Self::grammar_for`]'s tag where the thinking switch opened the thought but the prompt
@@ -796,8 +850,15 @@ impl Format {
                 };
                 (xtml::calls(markers, &ways_in, tags, &named, count)?, false)
             }
+            // With no call owed this tag and a `Shaped` one take no prefix: an engine could end it
+            // inside the call's terminal and write the rest as free text, a call no tag constrains.
             CallSyntax::Attributed(tags) => {
-                (attributed::calls(markers?, tags, &named, count)?, true)
+                let unknown = matches!(options.start, GrammarStart::Unknown | GrammarStart::Either);
+                let in_thought = options.reasoning_open && unknown;
+                (
+                    attributed::calls(markers?, tags, &named, count, in_thought)?,
+                    options.at_least_one,
+                )
             }
             CallSyntax::Keyed(tags) => {
                 let markers = markers?;
@@ -844,8 +905,6 @@ impl Format {
             CallSyntax::NamedJson(marker) => {
                 (json::named_calls(self, marker, &named, count)?, false)
             }
-            // With no call owed the tag takes no prefix: an engine could end the prefix inside the
-            // call's terminal and write the rest as free text, a call no tag constrains.
             CallSyntax::Shaped(shape) => {
                 let ways_in = markers.map(|markers| self.ways_into_block(markers, options));
                 (
@@ -2405,6 +2464,88 @@ mod tests {
     }
 
     #[test]
+    fn the_tables_whose_strict_tools_take_no_grammar_under_auto() {
+        let tools = weather_tools();
+        let names = |which: &dyn Fn(&Format) -> bool| -> Vec<&str> {
+            formats::Table::ALL
+                .iter()
+                .filter(|table| which(&table.format()))
+                .map(|table| table.name())
+                .collect()
+        };
+        for (start, reasoning_open, one_call) in [
+            (GrammarStart::Unknown, false, false),
+            (GrammarStart::Unknown, false, true),
+            (GrammarStart::Unknown, true, false),
+            (GrammarStart::Unknown, true, true),
+            (GrammarStart::Either, true, true),
+            (GrammarStart::FirstToken, false, true),
+            (GrammarStart::FirstToken, true, false),
+            (GrammarStart::FirstToken, true, true),
+            (GrammarStart::AfterReasoning, false, true),
+            (GrammarStart::AfterReasoning, true, false),
+        ] {
+            let options = Options {
+                reasoning_open,
+                one_call,
+                start,
+                ..Options::default()
+            };
+            let mut without_a_tag = names(&|format| {
+                format
+                    .grammar_for(&tools, options)
+                    .is_none_or(|tag| !format.leaves_the_answer_free(&tag))
+            });
+            without_a_tag.sort_unstable();
+            assert_eq!(
+                without_a_tag,
+                [
+                    "beam",
+                    "deepseek_v3",
+                    "deepseek_v3.1",
+                    "gpt_oss",
+                    "inkling",
+                    "inkling2",
+                    "json",
+                    "kimi",
+                    "kimi_k2",
+                    "kimi_k3",
+                    "llama4",
+                    "muse_spark",
+                    "plain",
+                    "sarashina",
+                    "xlam",
+                ],
+                "{start:?} {reasoning_open} {one_call}"
+            );
+        }
+        assert_eq!(
+            names(&|format| !format.takes_every_value()),
+            [
+                "olmo3",
+                "lfm2.5",
+                "lfm2.5_quoted",
+                "lfm2.5_single_quoted",
+                "gemma4",
+                "function_gemma",
+                "llama4",
+            ]
+        );
+        assert_eq!(
+            names(&|format| format.takes_every_value() && !format.frees_arguments()),
+            [
+                "qwen3_tagged",
+                "qwen3_tagged_direct",
+                "seed_oss",
+                "muse_spark",
+                "zaya",
+                "step5",
+                "beam",
+            ]
+        );
+    }
+
+    #[test]
     fn the_json_family_wraps_each_tools_schema_in_the_call_markers() {
         let tools = weather_tools();
         for format in [formats::qwen3(CallSyntax::Json), formats::qwen2_5()] {
@@ -2728,6 +2869,7 @@ mod tests {
         ]);
         let tagged = |content: Grammar, end: Bound| Grammar::TriggeredTags {
             triggers: vec!["<c>".to_string()],
+            excludes: Vec::new(),
             tags: vec![Tag::bounded("<c>", content, end)],
             at_least_one: true,
             stop_after_first: false,
@@ -3324,7 +3466,7 @@ mod tests {
                 .grammar_for(
                     &tools,
                     Options {
-                        at_least_one: false,
+                        at_least_one: true,
                         reasoning_open: true,
                         thought_closed: false,
                         one_call: false,
@@ -3333,21 +3475,18 @@ mod tests {
                 )
                 .expect("a grammar")
                 .payload();
+            // An owed call's prefix also excludes the thought's close, as its last entry.
+            let mut prefix = call["format"]["elements"][0].clone();
+            prefix["excludes"].as_array_mut().expect("excludes").pop();
             assert_eq!(
                 format
                     .answer_grammar_for(&shared_schema(), true, GrammarStart::Either)
                     .map(|grammar| grammar.payload()),
                 Some(value!({"format": {"type": "sequence", "elements": [
-                    call["format"]["elements"][0].clone(),
+                    prefix,
                     schema,
                 ]}})),
                 "{}",
-                format.name()
-            );
-            assert_eq!(
-                call["format"]["elements"][0]["type"],
-                "any_text",
-                "{}: the prefix of a call that is not owed",
                 format.name()
             );
         }
@@ -5007,11 +5146,13 @@ mod tests {
             Grammar::Tag(tag) => Grammar::Tag(in_tag(tag)),
             Grammar::TriggeredTags {
                 triggers,
+                excludes,
                 tags,
                 at_least_one,
                 stop_after_first,
             } => Grammar::TriggeredTags {
                 triggers,
+                excludes,
                 tags: tags.into_iter().map(in_tag).collect(),
                 at_least_one,
                 stop_after_first,
@@ -5331,12 +5472,14 @@ mod tests {
         let grammar = Grammar::Sequence(vec![
             Grammar::TriggeredTags {
                 triggers: vec!["<a\"\n>".to_string()],
+                excludes: vec!["<x>".to_string()],
                 tags: vec![tag(Bound::Text("</a>".to_string()))],
                 at_least_one: true,
                 stop_after_first: false,
             },
             Grammar::TriggeredTags {
                 triggers: vec!["<b>".to_string()],
+                excludes: Vec::new(),
                 tags: vec![tag(Bound::Text("</b>".to_string()))],
                 at_least_one: false,
                 stop_after_first: true,

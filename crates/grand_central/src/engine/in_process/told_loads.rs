@@ -2,13 +2,12 @@
 //! snapshot taken between, the earlier is told to no stage.
 
 #[cfg(feature = "controller")]
+use std::{collections::VecDeque, fmt, sync::atomic::AtomicU64, thread::ThreadId};
 use std::{
-    collections::VecDeque,
-    fmt,
-    sync::atomic::{AtomicU64, Ordering},
-    thread::ThreadId,
+    mem,
+    sync::{atomic::Ordering, Arc},
+    time::Instant,
 };
-use std::{mem, sync::Arc, time::Instant};
 
 #[cfg(feature = "controller")]
 use parking_lot::{Condvar, Mutex, MutexGuard};
@@ -53,7 +52,8 @@ impl InProcess {
             let now = tokio::time::Instant::now().into_std();
             let _restated = self.held(|| self.admitted_loads(newest, now));
         }
-        if !engine.keeps_loads() {
+        let (keeps, counts) = (engine.keeps_loads(), document.counts_ended);
+        if !keeps && !counts {
             return;
         }
         self.follow_so_far(members);
@@ -62,29 +62,34 @@ impl InProcess {
         };
         let mut standing = None;
         let cursor = newest.cursor();
-        if !follow.tell_all {
+        let generation = document.spec.generation();
+        if !follow.tell_all && (!counts || follow.told_gen == Some(generation)) {
             let delta = newest.changed_since(follow.told_cursor);
             if let Some(urls) = delta.and_then(|c| self.delta_objects(follow, c)) {
                 let pending = mem::take(&mut follow.untold);
                 for object in pending.iter().chain(&urls) {
                     if !follow.untold.contains(object) {
-                        if let Some((id, w)) = self.joined_object(follow, object, &mut standing) {
-                            self.tell_one(&document, id, w, newest, cells);
+                        if let Some((id, w)) =
+                            self.joined_object(follow, object, &mut standing, !counts)
+                        {
+                            self.tell_one(&document, id, w, newest, cells, (counts, keeps));
                         }
                     }
                 }
                 if !follow.tell_all {
                     follow.told_cursor = cursor;
+                    follow.told_gen = counts.then_some(generation);
                     return;
                 }
             }
         }
         follow.tell_all = false;
         follow.untold.clear();
-        self.for_each_joined(follow, &mut standing, |id, worker| {
-            self.tell_one(&document, id, worker, newest, cells);
+        self.for_each_joined(follow, &mut standing, !counts, |id, worker| {
+            self.tell_one(&document, id, worker, newest, cells, (counts, keeps));
         });
         follow.told_cursor = cursor;
+        follow.told_gen = counts.then_some(generation);
     }
 
     fn tell_one(
@@ -94,7 +99,16 @@ impl InProcess {
         worker: Joined<'_>,
         newest: &LoadSnapshot,
         cells: &mut SignalCells,
+        (counts, keeps): (bool, bool),
     ) {
+        if counts {
+            let _ = self.held(|| {
+                self.tell_ended_one(document, id, worker.0.as_ref(), worker.1.as_ref(), newest);
+            });
+        }
+        if !keeps {
+            return;
+        }
         let Some(report) = self.new_report(document, id, worker, newest, cells) else {
             return;
         };
@@ -113,11 +127,12 @@ impl InProcess {
         newest: &LoadSnapshot,
         cells: &'c mut SignalCells,
     ) -> Option<Signal<'c>> {
+        let told = worker.2?;
         let (report, sampled_at, revision, rank_fresh_at) = self.held(|| {
             let (r, at, _, fresh) = newest.report_fresh_for_worker(&worker.1)?;
             Some((r, at, newest.update_with_revision_for(&worker.1)?.1, fresh))
         })??;
-        if !report_samples(report, sampled_at, revision, &mut worker.2.borrow_mut()) {
+        if !report_samples(report, sampled_at, revision, &mut told.borrow_mut()) {
             return None;
         }
         self.build_report(
@@ -160,6 +175,51 @@ impl InProcess {
             };
             Signal::load(id, stated_rank(spec), row, at).with_signals(signals)
         })
+    }
+
+    pub(super) fn advance_latest_sample(&self, sample_micros: u64) {
+        if sample_micros > self.loads.latest_sample.load(Ordering::Relaxed) {
+            self.loads
+                .latest_sample
+                .fetch_max(sample_micros, Ordering::Release);
+        }
+    }
+
+    fn sample_at(&self, min_ranks: usize, coverage: Option<(usize, Instant)>) -> u64 {
+        let Some((ranks, at)) = coverage else {
+            return 0;
+        };
+        if ranks < min_ranks {
+            return 0;
+        }
+        let sample_micros = self.clock.micros(at);
+        self.advance_latest_sample(sample_micros);
+        sample_micros
+    }
+
+    fn tell_ended_one(
+        &self,
+        document: &InForce,
+        id: WorkerId,
+        worker: &dyn Worker,
+        source: &dyn Worker,
+        snapshot: &LoadSnapshot,
+    ) {
+        if let Some((publication, published_at, coverage)) = snapshot.scored_coverage_for(source) {
+            let spec = &worker.metadata().spec;
+            let generation = document.spec.generation();
+            let sampled = self.sample_at(stated_ranks(spec), coverage);
+            let told_micros = self.clock.micros(published_at);
+            for (count, delay) in document.spec.engine().counting_ended() {
+                count.reported(
+                    (id, stated_rank(spec)),
+                    publication,
+                    || sampled,
+                    (generation, delay),
+                    told_micros,
+                );
+            }
+        }
     }
 
     #[cfg(feature = "controller")]

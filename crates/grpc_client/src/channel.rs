@@ -35,9 +35,10 @@ use std::io::{Error as IoError, ErrorKind, Result as IoResult};
 use std::{
     fmt,
     future::{poll_fn, Future},
+    net::SocketAddr,
     pin::{pin, Pin},
     sync::{
-        atomic::{fence, AtomicU64, Ordering},
+        atomic::{fence, AtomicU64, AtomicUsize, Ordering},
         Arc, Mutex, PoisonError, Weak,
     },
     task::{ready, Context, Poll, Waker},
@@ -46,6 +47,7 @@ use std::{
 
 use h2::{client, Reason, RecvStream, SendStream};
 use http_body::Frame;
+use http_body_util::{BodyExt, Full, LengthLimitError, Limited};
 use rustls::{
     crypto::{ring, CryptoProvider},
     pki_types::{pem::PemObject, CertificateDer, DnsName, PrivateKeyDer, ServerName},
@@ -58,13 +60,14 @@ use smg_worker::worker::{
 };
 #[cfg(feature = "test-util")]
 use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::sync::oneshot;
 use tokio_rustls::TlsConnector;
 use tonic::{
     codegen::{
         http::{
             header::{HeaderName, HeaderValue, AUTHORIZATION, USER_AGENT},
             uri::{Authority, Uri},
-            HeaderMap, Request, Response, Version,
+            HeaderMap, Request, Response, StatusCode, Version,
         },
         Body as _, Bytes, Service,
     },
@@ -78,6 +81,22 @@ use crate::RequestDeadline;
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
 static GRPC_STATUS: HeaderName = HeaderName::from_static("grpc-status");
+
+/// The response metadata key under which a servicer's health check names its instance.
+pub const INSTANCE_ID_METADATA_KEY: &str = "smg-instance-id";
+
+const MAX_PROBE_BODY_BYTES: usize = 64 * 1024;
+
+fn check_policy(policy: Option<&dyn GrpcSendPolicy>) -> Result<(), tonic::Status> {
+    if let Some(policy) = policy {
+        policy.check().map_err(|reason| {
+            let mut status = tonic::Status::unavailable(reason);
+            status.set_source(Arc::new(GrpcPolicyRefusal(reason)));
+            status
+        })?;
+    }
+    Ok(())
+}
 
 /// Without its own bound, a dial to a black-holing peer sits in `SYN_SENT` until the kernel gives
 /// up, about 127s with default `tcp_syn_retries`.
@@ -93,12 +112,30 @@ pub struct Channel {
     policy: Option<Arc<dyn GrpcSendPolicy>>,
 }
 
+#[derive(Debug)]
+struct AbortOnDrop(tokio::task::AbortHandle);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+#[derive(Debug)]
+enum WriteDriver {
+    Inline(BodyWrite),
+    Detached {
+        _guard: AbortOnDrop,
+        error: oneshot::Receiver<BoxError>,
+    },
+}
+
 /// The response's body: h2's receive stream as an HTTP body, each data frame's bytes released back
 /// to the stream's window as it is read, the trailers last.
 #[derive(Debug)]
 pub struct RecvBody {
     stream: RecvStream,
-    write: Option<BodyWrite>,
+    write: Option<WriteDriver>,
     end: Arc<End>,
     confirm: Option<Weak<Shared>>,
     framing: GrpcFraming,
@@ -172,32 +209,45 @@ impl Service<Request<tonic::body::Body>> for Channel {
             parts.headers.insert(AUTHORIZATION, authorization.clone());
         }
         let path = parts.uri.path();
+        let detach_write = path == crate::realtime::SESSION_PATH;
         let confirm = (self.shared.transport_hook.is_some()
             && !path.ends_with("/SubscribeKvEvents")
             && !path.ends_with("/HealthCheck")
             && !path.starts_with("/grpc.health.v1.Health/")
             && !path.ends_with("/GetLoads")
-            && !path.ends_with("/Generate"))
-        .then(|| Arc::downgrade(&self.shared));
+            && !path.ends_with("/Generate")
+            && !detach_write)
+            .then(|| Arc::downgrade(&self.shared));
         let request = Request::from_parts(parts, ());
         let ended = body.is_end_stream();
         let shared = Arc::clone(&self.shared);
         let policy = self.policy.clone();
         Box::pin(async move {
-            let mut connection = shared.ready().await?;
+            let mut connection = if let Some(pinned) = &shared.pinned {
+                let mut connection = pinned.clone();
+                poll_fn(|cx| connection.requests.poll_ready(cx))
+                    .await
+                    .map_err(|e| connection.end.failure(e))?;
+                connection
+            } else {
+                shared.ready().await?
+            };
             // A queued call or a retained client's Abort can outlive plaintext permission.
-            if let Some(policy) = policy {
-                policy.check().map_err(|reason| {
-                    let mut status = tonic::Status::unavailable(reason);
-                    status.set_source(Arc::new(GrpcPolicyRefusal(reason)));
-                    status
-                })?;
-            }
+            check_policy(policy.as_deref())?;
             let (response, stream) = connection
                 .requests
                 .send_request(request, ended)
                 .map_err(|e| connection.end.failure(e))?;
-            exchange(response, stream, body, connection.end, confirm, ended).await
+            exchange(
+                response,
+                stream,
+                body,
+                connection.end,
+                confirm,
+                ended,
+                detach_write,
+            )
+            .await
         })
     }
 }
@@ -455,6 +505,15 @@ type CustomDial = Arc<
         + Sync,
 >;
 
+/// Default pooled HTTP/2 connection count per encode endpoint.
+pub(crate) const ENCODE_CONNS_PER_ENDPOINT: usize = 4;
+
+struct SiblingPool {
+    peer: SocketAddr,
+    slots: Box<[Arc<Shared>]>,
+    next: AtomicUsize,
+}
+
 pub(crate) struct Shared {
     /// The `http://` or `https://` origin: the scheme and authority of every call's URI.
     origin: Uri,
@@ -478,6 +537,13 @@ pub(crate) struct Shared {
     dials: AtomicU64,
     transport_hook: Option<TransportStateHook>,
     notify_lock: Mutex<()>,
+    /// A pinned channel sends on this one connection and never dials.
+    pinned: Option<Connection>,
+    /// Optional peer address pinned on TCP dials and redials (used by siblings).
+    dial_pin: Option<SocketAddr>,
+    /// Encode siblings pinned to the live peer; `None` where none may be dialled. Locked before
+    /// `live`: `next_sibling` reads the peer under it, `dial` retires a stale pool under it.
+    siblings: Option<Mutex<Option<SiblingPool>>>,
     #[cfg(feature = "test-util")]
     custom_dial: Option<CustomDial>,
 }
@@ -511,6 +577,9 @@ impl Channel {
             dials: AtomicU64::new(0),
             transport_hook: None,
             notify_lock: Mutex::new(()),
+            pinned: None,
+            dial_pin: None,
+            siblings: None,
             custom_dial: Some(custom_dial),
         });
         Self {
@@ -585,6 +654,134 @@ impl Channel {
 
     pub(crate) fn peer(&self) -> String {
         peer_of(&self.shared.origin)
+    }
+
+    /// The next of this channel's `count` sibling connections, round-robin, under this handle's
+    /// send policy. The first call with `count > 0` sizes the pool for every clone, earlier ones
+    /// included; each sibling dials lazily, pins to the primary's live peer, and reports to no
+    /// transport hook. Non-pooling, off-TCP, unconnected/closed-primary, or `count == 0` channels
+    /// return `self.clone()`.
+    pub(crate) fn next_sibling(&self, count: usize) -> Self {
+        let Some(siblings) = self.shared.siblings.as_ref().filter(|_| count > 0) else {
+            return self.clone();
+        };
+        let mut guard = siblings.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(peer) = self.peer_addr() else {
+            *guard = None;
+            return self.clone();
+        };
+        let pool = match guard.as_ref() {
+            Some(existing) if existing.peer == peer => existing,
+            _ => guard.insert(SiblingPool {
+                peer,
+                slots: (0..count)
+                    .map(|_| self.shared.new_sibling(peer))
+                    .collect::<Vec<_>>()
+                    .into_boxed_slice(),
+                next: AtomicUsize::new(0),
+            }),
+        };
+        let index = pool.next.fetch_add(1, Ordering::Relaxed) % pool.slots.len();
+        Self {
+            shared: Arc::clone(&pool.slots[index]),
+            policy: self.policy.clone(),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn sibling_pool_initialized(&self) -> bool {
+        self.shared
+            .siblings
+            .as_ref()
+            .is_some_and(|s| s.lock().unwrap_or_else(PoisonError::into_inner).is_some())
+    }
+
+    /// The remote socket address of the live connection; `None` without one, or off TCP.
+    pub fn peer_addr(&self) -> Option<SocketAddr> {
+        self.shared
+            .pinned
+            .clone()
+            .or_else(|| self.shared.live())
+            .filter(|conn| !conn.end.closed.load(Ordering::Acquire))
+            .and_then(|conn| conn.end.peer_addr.get().copied())
+    }
+
+    /// The `smg-instance-id` that the peer's health check answers with on this channel's live
+    /// connection; `Ok(None)` when the peer names no instance. It does not connect: when no
+    /// connection is live it fails at once, so a caller that needs one makes a call first.
+    pub async fn probe_instance_id(&self) -> Result<Option<String>, tonic::Status> {
+        let connection = match &self.shared.pinned {
+            Some(pinned) => pinned.clone(),
+            None => self.shared.live().ok_or_else(|| {
+                tonic::Status::unavailable("channel has no live connection to probe")
+            })?,
+        };
+        let deadline = RequestDeadline::after(self.shared.connect_timeout);
+        let id = tokio::time::timeout_at(deadline.at(), self.probe_id(connection))
+            .await
+            .unwrap_or_else(|_| {
+                Err(tonic::Status::deadline_exceeded("identity probe timed out"))
+            })?;
+        Ok(id.and_then(|value| value.to_str().ok().map(str::to_owned)))
+    }
+
+    async fn probe_id(&self, connection: Connection) -> Result<Option<HeaderValue>, tonic::Status> {
+        let body = tonic::body::Body::new(Full::new(Bytes::from_static(&[0; 5])));
+        let request = Request::post("/grpc.health.v1.Health/Check")
+            .header("content-type", "application/grpc")
+            .header("te", "trailers")
+            .body(body)
+            .map_err(|e| tonic::Status::internal(e.to_string()))?;
+        let mut pinned = Self {
+            shared: self.shared.new_pinned(connection),
+            policy: self.policy.clone(),
+        };
+        let response = pinned
+            .call(request)
+            .await
+            .map_err(tonic::Status::from_error)?;
+        let http = response.status();
+        let id = response
+            .headers()
+            .get(INSTANCE_ID_METADATA_KEY)
+            .filter(|v| !v.is_empty())
+            .cloned();
+        let mut code = response
+            .headers()
+            .get(&GRPC_STATUS)
+            .map(|v| Code::from_bytes(v.as_bytes()));
+        if code.is_none() && !response.body().is_end_stream() {
+            let collected = Limited::new(response.into_body(), MAX_PROBE_BODY_BYTES)
+                .collect()
+                .await
+                .map_err(|e| {
+                    if e.is::<LengthLimitError>() {
+                        tonic::Status::unavailable(e.to_string())
+                    } else {
+                        tonic::Status::from_error(e)
+                    }
+                })?;
+            code = collected
+                .trailers()
+                .and_then(|t| t.get(&GRPC_STATUS))
+                .map(|v| Code::from_bytes(v.as_bytes()));
+        }
+        let code = code.or(match http {
+            StatusCode::NOT_FOUND => Some(Code::Unimplemented),
+            StatusCode::FORBIDDEN => Some(Code::PermissionDenied),
+            _ => None,
+        });
+        match code {
+            Some(Code::Ok) => Ok(id),
+            Some(Code::Unimplemented | Code::NotFound | Code::PermissionDenied) => Ok(None),
+            Some(other) => Err(tonic::Status::unavailable(format!(
+                "identity probe answered gRPC status {other:?}"
+            ))),
+            None => Err(tonic::Status::unavailable(format!(
+                "identity probe answered HTTP {} without grpc-status",
+                http.as_u16()
+            ))),
+        }
     }
 }
 
@@ -692,6 +889,9 @@ impl Shared {
             dials: AtomicU64::new(0),
             transport_hook,
             notify_lock: Mutex::new(()),
+            pinned: None,
+            dial_pin: None,
+            siblings: Some(Mutex::new(None)),
             #[cfg(feature = "test-util")]
             custom_dial: None,
         }))
@@ -718,6 +918,50 @@ impl Shared {
             }
             hook(state);
         }
+    }
+
+    fn new_pinned(&self, conn: Connection) -> Arc<Self> {
+        Arc::new(Self {
+            origin: self.origin.clone(),
+            authorization: self.authorization.clone(),
+            connect_timeout: self.connect_timeout,
+            tls: None,
+            live: Mutex::new(None),
+            dial: tokio::sync::Mutex::new(None),
+            dials: AtomicU64::new(0),
+            transport_hook: None,
+            notify_lock: Mutex::new(()),
+            pinned: Some(conn),
+            dial_pin: None,
+            siblings: None,
+            #[cfg(feature = "test-util")]
+            custom_dial: None,
+        })
+    }
+
+    /// Unconnected sibling sharing origin, auth, timeout, and TLS, pinned to `dial_pin`. Omits
+    /// `transport_hook` because worker liveness reads the hook as one primary transport, so
+    /// sibling churn must not fail the worker nor sibling success clear a primary failure.
+    fn new_sibling(&self, dial_pin: SocketAddr) -> Arc<Self> {
+        Arc::new(Self {
+            origin: self.origin.clone(),
+            authorization: self.authorization.clone(),
+            connect_timeout: self.connect_timeout,
+            tls: self
+                .tls
+                .as_ref()
+                .map(|TlsDial(connector, sni)| TlsDial(connector.clone(), sni.clone())),
+            live: Mutex::new(None),
+            dial: tokio::sync::Mutex::new(None),
+            dials: AtomicU64::new(0),
+            transport_hook: None,
+            notify_lock: Mutex::new(()),
+            pinned: None,
+            dial_pin: Some(dial_pin),
+            siblings: None,
+            #[cfg(feature = "test-util")]
+            custom_dial: None,
+        })
     }
 
     fn live(&self) -> Option<Connection> {
@@ -778,17 +1022,45 @@ impl Shared {
         let dialled = if let Some(custom_dial) = &self.custom_dial {
             custom_dial(dial_deadline, owner).await
         } else {
-            connection::connect(&self.origin, dial_deadline, self.tls.as_ref(), owner).await
+            connection::connect(
+                &self.origin,
+                dial_deadline,
+                self.tls.as_ref(),
+                self.dial_pin,
+                owner,
+            )
+            .await
         };
         #[cfg(not(feature = "test-util"))]
-        let dialled =
-            connection::connect(&self.origin, dial_deadline, self.tls.as_ref(), owner).await;
+        let dialled = connection::connect(
+            &self.origin,
+            dial_deadline,
+            self.tls.as_ref(),
+            self.dial_pin,
+            owner,
+        )
+        .await;
         let connection = dialled.inspect_err(|_| self.notify(None, TransportState::Failed))?;
-        let previous = self
-            .live
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .replace(connection.clone());
+        let previous = {
+            let mut siblings_guard = self
+                .siblings
+                .as_ref()
+                .map(|s| s.lock().unwrap_or_else(PoisonError::into_inner));
+            let previous = self
+                .live
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .replace(connection.clone());
+            if let Some(guard) = siblings_guard.as_mut() {
+                if guard
+                    .as_ref()
+                    .is_some_and(|pool| Some(pool.peer) != connection.end.peer_addr.get().copied())
+                {
+                    **guard = None;
+                }
+            }
+            previous
+        };
         fence(Ordering::SeqCst);
         if connection.end.closed.load(Ordering::Acquire) {
             self.notify(Some(&connection.end), TransportState::Failed);
@@ -812,6 +1084,7 @@ async fn exchange(
     end: Arc<End>,
     confirm: Option<Weak<Shared>>,
     ended: bool,
+    detach_write: bool,
 ) -> Result<Response<RecvBody>, BoxError> {
     let mut response = pin!(response);
     let mut write = (!ended).then(|| BodyWrite::new(stream, body));
@@ -848,6 +1121,25 @@ async fn exchange(
     if redact_grpc_status(&mut parts.headers) || stream.is_end_stream() {
         write = None;
     }
+    let write = write.map(|mut pending| {
+        if detach_write {
+            // Bidirectional realtime sessions must keep flushing appends, cancels, and closes even
+            // while a slow reader pauses polling `RecvBody` (which withholds h2 receive credit).
+            let (error_tx, error) = oneshot::channel();
+            pending.body_error = Some(error_tx);
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "aborted by AbortOnDrop when RecvBody drops; decouples bidi writes from receive polling"
+            )]
+            let handle = tokio::spawn(pending);
+            WriteDriver::Detached {
+                _guard: AbortOnDrop(handle.abort_handle()),
+                error,
+            }
+        } else {
+            WriteDriver::Inline(pending)
+        }
+    });
     let body = RecvBody {
         stream,
         write,
@@ -883,6 +1175,8 @@ struct BodyWrite {
     next: Option<Option<Result<Frame<Bytes>, tonic::Status>>>,
     pending: Option<(Bytes, bool)>,
     started: bool,
+    /// Set for detached writers so body errors are published before `RST_STREAM(CANCEL)`.
+    body_error: Option<oneshot::Sender<BoxError>>,
 }
 
 impl BodyWrite {
@@ -893,6 +1187,7 @@ impl BodyWrite {
             next: None,
             pending: None,
             started: false,
+            body_error: None,
         }
     }
 
@@ -956,8 +1251,15 @@ impl Future for BodyWrite {
                 // The body failed, not the stream, so nothing of the peer's will end it and the
                 // call resets it.
                 Some(Err(e)) => {
+                    let error: BoxError = e.into();
+                    if let Some(tx) = this.body_error.take() {
+                        debug!(%error, "realtime session request body failed; stream reset");
+                        let _ = tx.send(error);
+                        this.stream.send_reset(Reason::CANCEL);
+                        return Poll::Ready(Err(Unwritten::Stream));
+                    }
                     this.stream.send_reset(Reason::CANCEL);
-                    return Poll::Ready(Err(Unwritten::Body(e.into())));
+                    return Poll::Ready(Err(Unwritten::Body(error)));
                 }
                 Some(Ok(frame)) => match frame.into_data() {
                     Ok(data) => {
@@ -992,16 +1294,24 @@ impl http_body::Body for RecvBody {
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
         let this = &mut *self;
-        if let Some(write) = &mut this.write {
-            let written = Pin::new(write).poll(cx);
-            match written {
+        match &mut this.write {
+            Some(WriteDriver::Inline(write)) => match Pin::new(write).poll(cx) {
                 Poll::Ready(Ok(()) | Err(Unwritten::Stream)) => this.write = None,
                 Poll::Ready(Err(Unwritten::Body(e))) => {
                     this.write = None;
                     return Poll::Ready(Some(Err(e)));
                 }
                 Poll::Pending => {}
-            }
+            },
+            Some(WriteDriver::Detached { error, .. }) => match Pin::new(error).poll(cx) {
+                Poll::Ready(Ok(e)) => {
+                    this.write = None;
+                    return Poll::Ready(Some(Err(e)));
+                }
+                Poll::Ready(Err(_)) => this.write = None,
+                Poll::Pending => {}
+            },
+            None => {}
         }
         if let Some(data) = ready!(this.stream.poll_data(cx)) {
             let data = data.map_err(|e| this.end.failure(e))?;

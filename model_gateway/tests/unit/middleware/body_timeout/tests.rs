@@ -1,6 +1,6 @@
 use std::convert::Infallible;
 
-use axum::{body::to_bytes, Router};
+use axum::{body::to_bytes, http::HeaderValue, Router};
 use futures::{stream, StreamExt};
 use tokio::time::Instant;
 use tower::ServiceExt;
@@ -291,4 +291,52 @@ async fn another_failed_read_keeps_the_handlers_answer() {
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_refused_body_is_read_to_its_end_within_its_bounds() {
+    async fn waited(bounds: (u64, u64), reads: usize, request: Request<Body>) -> Duration {
+        let started = Instant::now();
+        timeouts(bounds.0, bounds.1)
+            .discard_within(&Semaphore::new(reads), request)
+            .await;
+        started.elapsed()
+    }
+    let upload = |frames| echo_request(trickle(frames, Duration::from_secs(1)));
+    let defaults = (300, 1800);
+    assert_eq!(
+        waited(defaults, 1, upload(10)).await,
+        Duration::from_secs(10)
+    );
+    assert_eq!(waited(defaults, 1, upload(100)).await, REFUSED_BODY_TIMEOUT);
+    // Shorter configured bounds hold, and with no read left the refusal answers at once.
+    assert_eq!(waited((0, 5), 1, upload(10)).await, Duration::from_secs(5));
+    let stalled = || echo_request(trickle(2, Duration::from_secs(4)));
+    assert_eq!(
+        waited((3, 1800), 1, stalled()).await,
+        Duration::from_secs(3)
+    );
+    assert_eq!(
+        waited((3, 1800), 1, upload(10)).await,
+        Duration::from_secs(10)
+    );
+    assert_eq!(waited(defaults, 0, upload(10)).await, Duration::ZERO);
+    // A read keeps its place until it ends: of two at once for one place, the second answers.
+    let (place, started) = (Semaphore::new(1), Instant::now());
+    let read = |request| timeouts(300, 1800).discard_within(&place, request);
+    tokio::join!(read(upload(10)), async {
+        read(upload(10)).await;
+        assert_eq!(started.elapsed(), Duration::ZERO);
+    });
+    assert_eq!(started.elapsed(), Duration::from_secs(10));
+    assert_eq!(place.available_permits(), 1);
+
+    let mut expecting = upload(10);
+    expecting
+        .headers_mut()
+        .insert(EXPECT, HeaderValue::from_static("100-continue"));
+    assert_eq!(waited(defaults, 1, expecting).await, Duration::ZERO);
+    let mut stream = upload(10);
+    *stream.version_mut() = Version::HTTP_2;
+    assert_eq!(waited(defaults, 1, stream).await, Duration::ZERO);
 }
