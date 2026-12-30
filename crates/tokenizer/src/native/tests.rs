@@ -11144,8 +11144,9 @@ fn single_stage_blocks_in_place_tail_edge_long_words_and_declined() {
     ] {
         let tok = tokenizer_of(shape, &mut state);
         let nat = seeded(&tok);
-        let check = |label: &str, text: &str| {
+        let check = |label: &str, text: &str| -> Walks {
             let want = tok.encode(text, false).expect("ref").get_ids().to_vec();
+            let mut last = Walks::NONE_YET;
             for pass in 0..2 {
                 Walks::reset();
                 let got = nat
@@ -11161,15 +11162,42 @@ fn single_stage_blocks_in_place_tail_edge_long_words_and_declined() {
                     "{} {label} must use block walk without folded misses: {w:?}",
                     shape.name
                 );
+                last = w;
             }
+            last
         };
-        // Every piece length 1..=48 ending at every offset 0..=20 from the unit's end.
-        let letters = "AbCdEfGhIjKlMnOpQrStUvWxYzAbCdEfGhIjKlMnOpQrStUv";
+        // Every single-piece length 1..=48 ending at every offset 0..=20 from the unit's end.
+        let letters = "abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuv";
         let pad = " 12345678901234567890";
-        for len in [1, 2, 3, 7, 14, 15, 16, 17, 31, 32, 33, 36, 47, 48] {
+        for len in 1..=48 {
             for off in 0..=20 {
-                let text = format!("{prefix} {}{}", &letters[..len], &pad[..off]);
-                check(&format!("tail_len{len}_off{off}"), &text);
+                let text = format!("{prefix}\n{}{}", &letters[..len], &pad[..off]);
+                let w = check(&format!("tail_len{len}_off{off}"), &text);
+                if walk == Walks::CASED_BLOCKS {
+                    assert_eq!(
+                        w.in_window_longs[walk],
+                        usize::from(len > SHORT_PIECE_MAX_BYTES),
+                        "len={len} off={off} must stay one piece across the 15/16-byte split"
+                    );
+                    if off == 0 && len == SHORT_PIECE_MAX_BYTES {
+                        assert_eq!(
+                            w.in_window_edges[walk], 1,
+                            "15-byte piece at off=0 must cross the tail-edge arm"
+                        );
+                    }
+                    if off == 1 && len == SHORT_PIECE_MAX_BYTES {
+                        assert_eq!(
+                            w.in_window_edges[walk], 1,
+                            "15-byte piece at off=1 stays in-window; only the pad hits tail-edge"
+                        );
+                    }
+                    if off == 0 && len == SHORT_PIECE_MAX_BYTES + 1 {
+                        assert_eq!(
+                            w.in_window_edges[walk], 0,
+                            "16-byte piece at off=0 must take the long arm, not the tail-edge arm"
+                        );
+                    }
+                }
             }
         }
         // Mixed case, non-ASCII scripts, and a >4-token short piece hitting the spill table.
@@ -11240,6 +11268,11 @@ fn single_stage_blocks_in_place_tail_edge_long_words_and_declined() {
         );
         assert_eq!(
             cache.packed.probed_inserts, 0,
+            "unseeded cold cased encode must reuse vacancy without re-inserting"
+        );
+        assert_eq!(
+            cache.packed.probe_count(),
+            0,
             "unseeded cold cased encode must reuse vacancy without re-probing"
         );
     }
@@ -11259,19 +11292,48 @@ fn single_stage_blocks_in_place_tail_edge_long_words_and_declined() {
     let mut declined_tok = tokenizer_of(&cased_shape, &mut state);
     declined_tok.with_model(bpe);
     let declined_nat = NativeEncoder::from_tokenizer(&declined_tok).expect("native");
-    for (label, sample) in [
+    for (label, sample, want_longs, want_edge) in [
         (
             "in_window",
             format!("{prefix} bad\u{7F} trailing words here"),
+            0,
+            None,
         ),
-        ("tail_edge", format!("{prefix} bad\u{7F}")),
-        ("long_word", format!("{prefix} {}bad\u{7F}", "a".repeat(20))),
+        ("tail_edge", format!("{prefix} bad\u{7F}"), 0, Some(true)),
+        (
+            "long_word",
+            format!("{prefix} x\u{7F}{}", "a".repeat(20)),
+            1,
+            Some(false),
+        ),
     ] {
+        Walks::reset();
+        let mut out = Vec::new();
         assert_eq!(
-            declined_nat.encode(Some(declined_tok.get_model()), &sample, false),
+            declined_nat.open_piece_session(sample.len()).encode_into(
+                Some(declined_tok.get_model()),
+                &sample,
+                false,
+                true,
+                &mut out,
+            ),
             Err(Fallback::PieceDeclined),
             "{label} must report PieceDeclined"
         );
+        assert!(out.is_empty(), "{label} must push no ids on PieceDeclined");
+        let w = Walks::counted();
+        assert_eq!(
+            w.in_window_longs[Walks::CASED_BLOCKS],
+            want_longs,
+            "{label} long-arm count mismatch: {w:?}"
+        );
+        if let Some(edge) = want_edge {
+            assert_eq!(
+                w.in_window_edges[Walks::CASED_BLOCKS] > 0,
+                edge,
+                "{label} tail-edge arm mismatch: {w:?}"
+            );
+        }
     }
 }
 

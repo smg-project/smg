@@ -416,6 +416,8 @@ struct Walks {
     units: [usize; Walks::COUNT],
     folded_reads: [usize; Walks::COUNT],
     in_window_reads: [usize; Walks::COUNT],
+    in_window_longs: [usize; Walks::COUNT],
+    in_window_edges: [usize; Walks::COUNT],
     split_reads: [usize; Walks::COUNT],
     split_hits: [usize; Walks::COUNT],
     split_longs: [usize; Walks::COUNT],
@@ -449,6 +451,8 @@ impl Walks {
         units: [0; Self::COUNT],
         folded_reads: [0; Self::COUNT],
         in_window_reads: [0; Self::COUNT],
+        in_window_longs: [0; Self::COUNT],
+        in_window_edges: [0; Self::COUNT],
         split_reads: [0; Self::COUNT],
         split_hits: [0; Self::COUNT],
         split_longs: [0; Self::COUNT],
@@ -495,6 +499,14 @@ impl Walks {
             walks.folded_reads[walks.walk] += 1;
             walks.in_window_reads[walks.walk] += 1;
         });
+    }
+
+    fn count_in_window_long() {
+        Self::update(|walks| walks.in_window_longs[walks.walk] += 1);
+    }
+
+    fn count_in_window_edge() {
+        Self::update(|walks| walks.in_window_edges[walks.walk] += 1);
     }
 
     fn count_split_arm(arm: WindowKey) {
@@ -4538,9 +4550,15 @@ impl NativeEncoder {
                 }
             },
             None if piece.len() > SHORT_PIECE_MAX_BYTES => {
+                #[cfg(test)]
+                Walks::count_in_window_long();
                 self.tokenize_piece_slow(model, &bytes[piece], None, mapped, ids, cache)
             }
-            None => self.tokenize_cased_miss(model, text, piece, None, mapped, ids, cache),
+            None => {
+                #[cfg(test)]
+                Walks::count_in_window_edge();
+                self.tokenize_cased_miss(model, text, piece, None, mapped, ids, cache)
+            }
         }
     }
 

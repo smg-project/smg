@@ -490,10 +490,22 @@ impl ShortPieceTable {
         }
     }
 
+    /// `slot` is an [`InlineMiss::Spill`] of this table as it is: a grow or clear since the
+    /// [`Self::lookup_inline_slot`] that returned it moves or drops the entry.
     pub(super) fn append_spill_at(&self, slot: usize, out: &mut Vec<u32>) {
         let entry = &self.entries[slot];
         let count = (entry.key >> COUNT_SHIFT) as usize;
+        debug_assert!(
+            self.tags[slot] != EMPTY_TAG && count > INLINE_IDS,
+            "a spill slot holds more than INLINE_IDS ids"
+        );
         let start = entry.ids[0] as usize;
+        debug_assert!(
+            start
+                .checked_add(count)
+                .is_some_and(|end| end <= self.spill.len()),
+            "a spill slice lies inside the table as it is"
+        );
         out.extend_from_slice(&self.spill[start..start + count]);
     }
 
