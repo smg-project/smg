@@ -459,9 +459,59 @@ fn prompt_side_response(
     Json(body).into_response()
 }
 
+fn is_vllm_handoff_only(parsed: &Value) -> bool {
+    parsed.get("bootstrap_room").is_none_or(Value::is_null)
+        && parsed
+            .get("kv_transfer_params")
+            .is_some_and(Value::is_object)
+}
+
 fn vllm_handoff_request(parsed: &Value) -> Option<&serde_json::Map<String, Value>> {
+    if !is_vllm_handoff_only(parsed) {
+        return None;
+    }
     let params = parsed.get("kv_transfer_params")?.as_object()?;
     (params.get("do_remote_decode") == Some(&Value::Bool(true))).then_some(params)
+}
+
+fn vllm_prefill_prompt_len(endpoint: Endpoint, parsed: &Value, fallback: usize) -> usize {
+    if matches!(endpoint, Endpoint::Completions) {
+        if let Some(items) = parsed.get("prompt").and_then(Value::as_array) {
+            if !items.is_empty()
+                && items
+                    .iter()
+                    .all(|v| v.as_u64().and_then(|n| u32::try_from(n).ok()).is_some())
+            {
+                return items.len();
+            }
+        }
+    }
+    fallback
+}
+
+fn parse_port_str(raw: &str) -> Option<u16> {
+    raw.parse::<u16>().ok().filter(|&p| p != 0)
+}
+
+fn parse_port_value(value: &Value) -> Option<u16> {
+    value
+        .as_u64()
+        .and_then(|n| u16::try_from(n).ok())
+        .filter(|&p| p != 0)
+        .or_else(|| value.as_str().and_then(parse_port_str))
+}
+
+fn resolve_moriio_port(
+    info_overrides: &BTreeMap<String, Value>,
+    server_args: &BTreeMap<String, String>,
+    key: &str,
+    default: u16,
+) -> u16 {
+    info_overrides
+        .get(key)
+        .and_then(parse_port_value)
+        .or_else(|| server_args.get(key).and_then(|s| parse_port_str(s)))
+        .unwrap_or(default)
 }
 
 fn vllm_prefill_transfer_params(
@@ -511,22 +561,39 @@ fn vllm_prefill_transfer_params(
                 .get("remote_dp_rank")
                 .and_then(Value::as_u64)
                 .unwrap_or(0);
+            let dp_size = req_params
+                .get("remote_dp_size")
+                .and_then(Value::as_u64)
+                .filter(|&n| n > 0)
+                .unwrap_or(1);
             let transfer_id = req_params
                 .get("transfer_id")
                 .and_then(Value::as_str)
                 .filter(|s| !s.is_empty())?;
+            let handshake_port = resolve_moriio_port(
+                &info_overrides,
+                &state.cfg.server_args,
+                "moriio_handshake_port",
+                DEFAULT_MORIIO_HANDSHAKE_PORT,
+            );
+            let notify_port = resolve_moriio_port(
+                &info_overrides,
+                &state.cfg.server_args,
+                "moriio_notify_port",
+                DEFAULT_MORIIO_NOTIFY_PORT,
+            );
             Some(json!({
                 "do_remote_prefill": true,
                 "do_remote_decode": false,
                 "remote_block_ids": [[1]],
                 "remote_engine_id": engine_id,
                 "remote_host": host,
-                "remote_handshake_port": DEFAULT_MORIIO_HANDSHAKE_PORT,
-                "remote_notify_port": DEFAULT_MORIIO_NOTIFY_PORT,
+                "remote_handshake_port": handshake_port,
+                "remote_notify_port": notify_port,
                 "remote_dp_rank": dp_rank,
                 "remote_dp_rank_override": true,
-                "remote_dp_size": 1,
-                "remote_dp_size_local": 1,
+                "remote_dp_size": dp_size,
+                "remote_dp_size_local": dp_size,
                 "tp_size": 1,
                 "transfer_id": transfer_id,
                 "remote_prefill_cached_tokens": 0,
@@ -751,10 +818,7 @@ fn incoming(state: &AppState, parsed: Value, allow_kv_handoff: bool) -> Result<I
     // The rendezvous check is pure and runs before anything is spent, so an armed fault waits for a
     // request this side serves.
     if state.cfg.role.is_some() {
-        let has_vllm_handoff = allow_kv_handoff
-            && parsed
-                .get("kv_transfer_params")
-                .is_some_and(Value::is_object);
+        let has_vllm_handoff = allow_kv_handoff && is_vllm_handoff_only(&parsed);
         if !has_vllm_handoff {
             if let Err(why) = bootstrap_of(&parsed, state.bootstrap_port) {
                 return Err(bad_request(why));
@@ -877,10 +941,11 @@ async fn completion_response(
         };
         if matches!(route, Route::Chat | Route::Completions) {
             if let Some(params) = vllm_handoff_request(&parsed) {
+                let prompt_len = vllm_prefill_prompt_len(endpoint, &parsed, prompt_ids.len());
                 return vllm_prefill_response(
                     endpoint,
                     &state,
-                    prompt_ids.len(),
+                    prompt_len,
                     params,
                     finish_reason,
                     stream_requested,
@@ -5531,6 +5596,70 @@ mod tests {
         assert_eq!(room_body["usage"]["completion_tokens"], 0);
         assert!(room_body.get("kv_transfer_params").is_none());
 
+        let mixed_bad_port = json!({
+            "model": "mock-model",
+            "messages": [{"role": "user", "content": "one two three"}],
+            "stream": false,
+            "bootstrap_room": 7,
+            "bootstrap_port": 8999,
+            "kv_transfer_params": {"do_remote_decode": true, "do_remote_prefill": false},
+        });
+        assert_eq!(
+            handle(
+                Route::Chat,
+                Arc::clone(&prefill),
+                Bytes::from(mixed_bad_port.to_string()),
+            )
+            .await
+            .status(),
+            StatusCode::BAD_REQUEST
+        );
+
+        let mixed_good_port = json!({
+            "model": "mock-model",
+            "messages": [{"role": "user", "content": "one two three"}],
+            "stream": false,
+            "bootstrap_room": 7,
+            "bootstrap_port": 8998,
+            "kv_transfer_params": {"do_remote_decode": true, "do_remote_prefill": false},
+        });
+        let mixed_body = json_of(
+            handle(
+                Route::Chat,
+                Arc::clone(&prefill),
+                Bytes::from(mixed_good_port.to_string()),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(mixed_body["choices"][0]["message"]["content"], "");
+        assert_eq!(mixed_body["choices"][0]["finish_reason"], "stop");
+        assert_eq!(mixed_body["usage"]["completion_tokens"], 0);
+        assert!(mixed_body.get("kv_transfer_params").is_none());
+
+        let null_room = json!({
+            "model": "mock-model",
+            "messages": [{"role": "user", "content": "one two three"}],
+            "stream": false,
+            "bootstrap_room": Value::Null,
+            "kv_transfer_params": {"do_remote_decode": true, "do_remote_prefill": false},
+        });
+        let null_room_resp = handle(
+            Route::Chat,
+            Arc::clone(&prefill),
+            Bytes::from(null_room.to_string()),
+        )
+        .await;
+        assert_eq!(null_room_resp.status(), StatusCode::OK);
+        let null_room_body = json_of(null_room_resp).await;
+        assert_eq!(null_room_body["choices"][0]["message"]["content"], "x");
+        assert_eq!(null_room_body["choices"][0]["finish_reason"], "length");
+        assert_eq!(
+            null_room_body["kv_transfer_params"]["transfer_mode"],
+            "pull"
+        );
+        assert_eq!(null_room_body["kv_transfer_params"]["remote_port"], 5600);
+
         let non_remote = json!({
             "model": "mock-model",
             "messages": [{"role": "user", "content": "one two three"}],
@@ -5565,6 +5694,7 @@ mod tests {
                     "do_remote_prefill": false,
                     "transfer_id": "tx-abc",
                     "remote_dp_rank": 2,
+                    "remote_dp_size": 4,
                 }),
                 "http:prefill-moriio",
             ),
@@ -5655,8 +5785,8 @@ mod tests {
                                     "remote_notify_port": 61005,
                                     "remote_dp_rank": 2,
                                     "remote_dp_rank_override": true,
-                                    "remote_dp_size": 1,
-                                    "remote_dp_size_local": 1,
+                                    "remote_dp_size": 4,
+                                    "remote_dp_size_local": 4,
                                     "tp_size": 1,
                                     "transfer_id": "tx-abc",
                                     "remote_prefill_cached_tokens": 0,
@@ -5668,6 +5798,34 @@ mod tests {
                 }
             }
         }
+
+        let token_id_prefill = vllm_role_state(
+            Role::Prefill,
+            KvConnector::Nixl,
+            None,
+            "http:prefill-nixl-ids",
+        );
+        let id_prompt = json!({
+            "model": "mock-model",
+            "prompt": [11, 12, 13],
+            "max_tokens": 1,
+            "stream": false,
+            "kv_transfer_params": {"do_remote_decode": true, "do_remote_prefill": false},
+        });
+        let id_answer = json_of(
+            handle(
+                Route::Completions,
+                token_id_prefill,
+                Bytes::from(id_prompt.to_string()),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(
+            id_answer["usage"],
+            json!({"prompt_tokens": 3, "completion_tokens": 1, "total_tokens": 4})
+        );
+        assert_eq!(id_answer["kv_transfer_params"]["remote_num_tokens"], 3);
 
         let moriio_no_id = vllm_role_state(
             Role::Prefill,
@@ -5682,10 +5840,38 @@ mod tests {
             "stream": false,
             "kv_transfer_params": {"do_remote_decode": true, "do_remote_prefill": false},
         });
-        let answer =
-            json_of(handle(Route::Chat, moriio_no_id, Bytes::from(no_tid.to_string())).await).await;
+        let answer = json_of(
+            handle(
+                Route::Chat,
+                Arc::clone(&moriio_no_id),
+                Bytes::from(no_tid.to_string()),
+            )
+            .await,
+        )
+        .await;
         assert_eq!(answer["choices"][0]["finish_reason"], "length");
         assert!(answer.get("kv_transfer_params").is_none(), "{answer}");
+
+        let zero_dp = json!({
+            "model": "mock-model",
+            "messages": [{"role": "user", "content": "one two three"}],
+            "max_tokens": 1,
+            "stream": false,
+            "kv_transfer_params": {
+                "do_remote_decode": true,
+                "do_remote_prefill": false,
+                "transfer_id": "tx-zero-dp",
+                "remote_dp_size": 0,
+            },
+        });
+        let zero_dp_resp =
+            json_of(handle(Route::Chat, moriio_no_id, Bytes::from(zero_dp.to_string())).await)
+                .await;
+        assert_eq!(zero_dp_resp["kv_transfer_params"]["remote_dp_size"], 1);
+        assert_eq!(
+            zero_dp_resp["kv_transfer_params"]["remote_dp_size_local"],
+            1
+        );
 
         let name = "http:prefill-nixl-fault";
         let cfg = Arc::new(Config {
@@ -5962,6 +6148,124 @@ mod tests {
             resp["kv_transfer_params"]["remote_engine_id"],
             "http:engine-id-default"
         );
+    }
+
+    #[tokio::test]
+    async fn vllm_prefill_moriio_ports_use_admin_patch_then_server_arg_then_default() {
+        let handoff = json!({
+            "model": "mock-model",
+            "messages": [{"role": "user", "content": "one two"}],
+            "max_tokens": 1,
+            "stream": false,
+            "kv_transfer_params": {
+                "do_remote_decode": true,
+                "do_remote_prefill": false,
+                "transfer_id": "tx-ports",
+            },
+        });
+        let overrides = crate::overrides::fresh_for_port(65493);
+        let mut server_args = BTreeMap::new();
+        server_args.insert("moriio_handshake_port".to_string(), "7301".to_string());
+        server_args.insert("moriio_notify_port".to_string(), "7302".to_string());
+        let cfg = Arc::new(Config {
+            role: Some(Role::Prefill),
+            kv_connector: KvConnector::MoriIo,
+            server_args,
+            ..Config::default()
+        });
+        let mut state = AppState::new(Arc::clone(&cfg), "http:moriio-ports-test", None);
+        state.overrides = Some(Arc::clone(&overrides));
+        let state = Arc::new(state);
+
+        let resp = json_of(
+            handle(
+                Route::Chat,
+                Arc::clone(&state),
+                Bytes::from(handoff.to_string()),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(resp["kv_transfer_params"]["remote_handshake_port"], 7301);
+        assert_eq!(resp["kv_transfer_params"]["remote_notify_port"], 7302);
+
+        let mut patch = serde_json::Map::new();
+        patch.insert("moriio_handshake_port".to_string(), json!(8301));
+        patch.insert("moriio_notify_port".to_string(), json!(8302));
+        overrides.patch_info(&patch);
+        let resp = json_of(
+            handle(
+                Route::Chat,
+                Arc::clone(&state),
+                Bytes::from(handoff.to_string()),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(resp["kv_transfer_params"]["remote_handshake_port"], 8301);
+        assert_eq!(resp["kv_transfer_params"]["remote_notify_port"], 8302);
+
+        patch.insert("moriio_handshake_port".to_string(), json!("9301"));
+        patch.insert("moriio_notify_port".to_string(), json!("9302"));
+        overrides.patch_info(&patch);
+        let resp = json_of(
+            handle(
+                Route::Chat,
+                Arc::clone(&state),
+                Bytes::from(handoff.to_string()),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(resp["kv_transfer_params"]["remote_handshake_port"], 9301);
+        assert_eq!(resp["kv_transfer_params"]["remote_notify_port"], 9302);
+
+        for (bad_hs, bad_nt) in [(json!(0), json!(65536)), (json!("abc"), json!(""))] {
+            patch.insert("moriio_handshake_port".to_string(), bad_hs);
+            patch.insert("moriio_notify_port".to_string(), bad_nt);
+            overrides.patch_info(&patch);
+            let resp = json_of(
+                handle(
+                    Route::Chat,
+                    Arc::clone(&state),
+                    Bytes::from(handoff.to_string()),
+                )
+                .await,
+            )
+            .await;
+            assert_eq!(resp["kv_transfer_params"]["remote_handshake_port"], 7301);
+            assert_eq!(resp["kv_transfer_params"]["remote_notify_port"], 7302);
+        }
+
+        patch.insert("moriio_handshake_port".to_string(), Value::Null);
+        patch.insert("moriio_notify_port".to_string(), Value::Null);
+        overrides.patch_info(&patch);
+        let resp = json_of(
+            handle(
+                Route::Chat,
+                Arc::clone(&state),
+                Bytes::from(handoff.to_string()),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(resp["kv_transfer_params"]["remote_handshake_port"], 7301);
+        assert_eq!(resp["kv_transfer_params"]["remote_notify_port"], 7302);
+
+        let mut bad_args = BTreeMap::new();
+        bad_args.insert("moriio_handshake_port".to_string(), "0".to_string());
+        bad_args.insert("moriio_notify_port".to_string(), "70000".to_string());
+        let bad_cfg = Arc::new(Config {
+            role: Some(Role::Prefill),
+            kv_connector: KvConnector::MoriIo,
+            server_args: bad_args,
+            ..Config::default()
+        });
+        let bad_state = Arc::new(AppState::new(bad_cfg, "http:moriio-ports-bad-arg", None));
+        let resp =
+            json_of(handle(Route::Chat, bad_state, Bytes::from(handoff.to_string())).await).await;
+        assert_eq!(resp["kv_transfer_params"]["remote_handshake_port"], 6301);
+        assert_eq!(resp["kv_transfer_params"]["remote_notify_port"], 61005);
     }
 
     #[tokio::test]

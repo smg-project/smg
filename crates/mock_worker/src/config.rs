@@ -744,6 +744,15 @@ impl Config {
                     .to_string(),
             );
         }
+        if cfg.kv_connector != KvConnector::Mooncake
+            && !matches!(cfg.role, Some(Role::Prefill | Role::Decode))
+        {
+            return Err(
+                "--kv-connector names the KV hand-off of a prefill or decode worker: it needs \
+                 --worker-type prefill or decode"
+                    .to_string(),
+            );
+        }
         if cfg.role == Some(Role::Prefill) && cfg.zmq_count > 0 && cfg.bootstrap_base_port.is_none()
         {
             return Err(
@@ -1359,7 +1368,9 @@ pub fn usage() -> String {
        --kv-connector <mooncake|nixl|moriio>  KV transfer connector for disaggregated HTTP\n\
                                 prefill hand-off and vLLM gRPC server info (default mooncake;\n\
                                 also takes MooncakeConnector|NixlConnector|MoRIIOConnector;\n\
-                                overridden by --server-arg kv_connector=... and POST /admin/info/{port})\n\
+                                needs --worker-type prefill or decode; gRPC/ZMQ prefill do not\n\
+                                emit kv_transfer_params yet; overridden by --server-arg\n\
+                                kv_connector=... and POST /admin/info/{port})\n\
        --encode-ms-per-item <ms>  how long an encode worker takes for each media reference it\n\
                                 encodes (default 0): an admitted request's answer waits that\n\
                                 long for each reference it takes, and a prefill worker on the\n\
@@ -3521,15 +3532,47 @@ mod tests {
             ("moriio", KvConnector::MoriIo),
             ("MoRIIOConnector", KvConnector::MoriIo),
         ] {
-            let parsed = parse(&["--http-count", "1", "--kv-connector", raw]).expect(raw);
+            let parsed = parse(&[
+                "--http-count",
+                "1",
+                "--worker-type",
+                "prefill",
+                "--kv-connector",
+                raw,
+            ])
+            .expect(raw);
             assert_eq!(parsed.kv_connector, want, "{raw}");
         }
-        assert!(parse(&["--http-count", "1", "--kv-connector", "other"])
-            .expect_err("unknown connector")
-            .contains("--kv-connector must be mooncake|nixl|moriio"));
+        assert!(parse(&[
+            "--http-count",
+            "1",
+            "--worker-type",
+            "prefill",
+            "--kv-connector",
+            "other",
+        ])
+        .expect_err("unknown connector")
+        .contains("--kv-connector must be mooncake|nixl|moriio"));
+        assert!(parse(&["--http-count", "1", "--kv-connector", "nixl"])
+            .expect_err("connector without role")
+            .contains("needs --worker-type prefill or decode"));
+        assert!(parse(&[
+            "--grpc-base-port",
+            "19000",
+            "--grpc-count",
+            "1",
+            "--worker-type",
+            "encode",
+            "--kv-connector",
+            "nixl",
+        ])
+        .expect_err("connector on encode role")
+        .contains("needs --worker-type prefill or decode"));
         let mut cfg = parse(&[
             "--http-count",
             "1",
+            "--worker-type",
+            "prefill",
             "--kv-connector",
             "nixl",
             "--server-arg",
