@@ -967,6 +967,7 @@ fn randomized_compact_wide_and_zero_matches_fxhashmap() {
         for step in 0..40_000u64 {
             let wide = step >= wide_step;
             let cap_before = table.capacity();
+            let occupied_before = table.len() - usize::from(table.zero.is_some());
             match rng.next() % 10 {
                 0..=3 => {
                     let k = draw_key(&mut rng);
@@ -1024,7 +1025,7 @@ fn randomized_compact_wide_and_zero_matches_fxhashmap() {
             assert_eq!(table.len(), model.len(), "len at step {step}");
             assert!(table.len() * 4 <= table.capacity() * 3 || table.capacity() == 0);
             let grew = table.capacity() != cap_before;
-            if cap_before > 0 && table.capacity() > cap_before {
+            if grew && occupied_before > 0 {
                 rehashes += 1;
             }
             if grew || step % 250 == 0 {
@@ -1038,6 +1039,7 @@ fn randomized_compact_wide_and_zero_matches_fxhashmap() {
         );
         let seen: Vec<(SequenceHash, BlockRef)> = table.iter().collect();
         assert_eq!(seen, checked_iter(&table));
+        assert_table_invariants(&table);
         let places: Vec<BlockRef> = seen.iter().map(|&(_, p)| p).collect();
         assert_eq!(table.places().collect::<Vec<_>>(), places);
         assert_eq!(seen.into_iter().collect::<FxHashMap<_, _>>(), model);
@@ -1139,6 +1141,24 @@ fn checked_iter(map: &ChainBlockMap) -> Vec<(SequenceHash, BlockRef)> {
         .collect()
 }
 
+fn verify_remove_at_against_oracle<V: Copy + PartialEq + std::fmt::Debug>(
+    keys: &[u64],
+    vals: &[V],
+    shift: u32,
+    hole: usize,
+) {
+    let mut keys_actual = keys.to_vec();
+    let mut keys_oracle = keys.to_vec();
+    let mut vals_actual = vals.to_vec();
+    let mut vals_oracle = vals.to_vec();
+    let actual = ChainBlockMap::remove_at(&mut keys_actual, &mut vals_actual, shift, hole);
+    let expected = checked_remove_at(&mut keys_oracle, &mut vals_oracle, shift, hole);
+    assert_eq!(
+        (actual, &keys_actual, &vals_actual),
+        (expected, &keys_oracle, &vals_oracle)
+    );
+}
+
 #[test]
 fn empty_map_and_empty_batch_slice_guards() {
     let mut empty = ChainBlockMap::default();
@@ -1183,7 +1203,10 @@ fn empty_map_and_empty_batch_slice_guards() {
             "insert_run_in must panic on empty slices"
         );
     }
+}
 
+#[test]
+fn slot_home_bounds_across_power_of_two_capacities() {
     for bits in 4u32..=16 {
         let cap = 1usize << bits;
         let shift = 64 - bits;
@@ -1194,12 +1217,79 @@ fn empty_map_and_empty_batch_slice_guards() {
 }
 
 #[test]
+fn insert_run_widens_on_run_id_overflow_alone() {
+    let mut map = ChainBlockMap::default();
+    let first_run = MAX_COMPACT_RUN + 1;
+    let keys = [SequenceHash(11), SequenceHash(22), SequenceHash(33)];
+    let mut moved = Vec::new();
+    map.insert_run(
+        keys.iter().copied(),
+        BlockRef {
+            run: first_run,
+            offset: 5,
+        },
+        |old, new| moved.push((old, new)),
+    );
+    assert!(moved.is_empty());
+    assert!(matches!(map.vals, Vals::Wide(_)));
+    for (idx, &k) in keys.iter().enumerate() {
+        assert_eq!(
+            map.get(k),
+            Some(BlockRef {
+                run: first_run,
+                offset: 5 + idx as u32,
+            })
+        );
+    }
+
+    let next_run = MAX_COMPACT_RUN + 2;
+    let update = [keys[1], SequenceHash(44)];
+    map.insert_run(
+        update.iter().copied(),
+        BlockRef {
+            run: next_run,
+            offset: 1,
+        },
+        |old, new| moved.push((old, new)),
+    );
+    assert_eq!(
+        moved,
+        vec![(
+            BlockRef {
+                run: first_run,
+                offset: 6,
+            },
+            BlockRef {
+                run: next_run,
+                offset: 1,
+            },
+        )]
+    );
+    assert_eq!(
+        map.get(keys[1]),
+        Some(BlockRef {
+            run: next_run,
+            offset: 1,
+        })
+    );
+    assert_eq!(
+        map.get(SequenceHash(44)),
+        Some(BlockRef {
+            run: next_run,
+            offset: 2,
+        })
+    );
+    assert_eq!(map.iter().collect::<Vec<_>>(), checked_iter(&map));
+    assert_table_invariants(&map);
+}
+
+#[test]
 fn single_entry_and_wrapped_cluster_deletion_in_compact_and_wide() {
     for wide in [false, true] {
         let val = if wide {
             BlockRef {
-                run: 1 << 20,
-                offset: 5000,
+                run: MAX_COMPACT_RUN + 1,
+                offset: OFFSET_MASK + 1,
             }
         } else {
             BlockRef { run: 9, offset: 3 }
@@ -1209,6 +1299,7 @@ fn single_entry_and_wrapped_cluster_deletion_in_compact_and_wide() {
         let zero_key = SequenceHash(zero_only.key(0));
         zero_only.insert(zero_key, val);
         assert_eq!(zero_only.len(), 1);
+        assert_eq!(matches!(zero_only.vals, Vals::Wide(_)), wide);
         assert_eq!(
             zero_only.iter().collect::<Vec<_>>(),
             checked_iter(&zero_only)
@@ -1217,41 +1308,30 @@ fn single_entry_and_wrapped_cluster_deletion_in_compact_and_wide() {
         zero_only.remove_all(&[zero_key], |r| removed.push(r));
         assert_eq!(removed, vec![val]);
         assert!(zero_only.is_empty());
+        assert_table_invariants(&zero_only);
 
         for target_slot in [0usize, MIN_SLOTS - 1] {
             let mut single = ChainBlockMap::default();
             single.reserve(1);
             let k = key_for_home(&single, target_slot, 1);
             single.insert(k, val);
+            assert_eq!(matches!(single.vals, Vals::Wide(_)), wide);
             assert_eq!(single.probe(k.0), Ok(target_slot));
             assert_eq!(single.iter().collect::<Vec<_>>(), checked_iter(&single));
 
-            if wide {
-                let mut k_new = single.keys.clone();
-                let mut k_ref = single.keys.clone();
-                let mut v_new = vec![BlockRef { run: 0, offset: 0 }; k_new.len()];
-                v_new[target_slot] = val;
-                let mut v_ref = v_new.clone();
-                let r_new =
-                    ChainBlockMap::remove_at(&mut k_new, &mut v_new, single.shift, target_slot);
-                let r_ref = checked_remove_at(&mut k_ref, &mut v_ref, single.shift, target_slot);
-                assert_eq!((r_new, &k_new, &v_new), (r_ref, &k_ref, &v_ref));
-            } else {
-                let mut k_new = single.keys.clone();
-                let mut k_ref = single.keys.clone();
-                let mut v_new = vec![0u32; k_new.len()];
-                v_new[target_slot] = pack_ref(val);
-                let mut v_ref = v_new.clone();
-                let r_new =
-                    ChainBlockMap::remove_at(&mut k_new, &mut v_new, single.shift, target_slot);
-                let r_ref = checked_remove_at(&mut k_ref, &mut v_ref, single.shift, target_slot);
-                assert_eq!((r_new, &k_new, &v_new), (r_ref, &k_ref, &v_ref));
+            match &single.vals {
+                Vals::Compact(vs) => {
+                    verify_remove_at_against_oracle(&single.keys, vs, single.shift, target_slot);
+                }
+                Vals::Wide(vs) => {
+                    verify_remove_at_against_oracle(&single.keys, vs, single.shift, target_slot);
+                }
             }
 
             // Exercise the real compact (`u32`) and wide (`BlockRef`) deletion paths end-to-end.
             assert_eq!(single.remove(k), Some(val));
             assert!(single.is_empty());
-            assert_eq!(single.iter().collect::<Vec<_>>(), checked_iter(&single));
+            assert_table_invariants(&single);
         }
     }
 
@@ -1269,13 +1349,10 @@ fn single_entry_and_wrapped_cluster_deletion_in_compact_and_wide() {
         );
     }
     assert_eq!(wrap.iter().collect::<Vec<_>>(), checked_iter(&wrap));
-    let mut k_new = wrap.keys.clone();
-    let mut k_ref = wrap.keys.clone();
-    let mut v_new: Vec<u32> = (0..k_new.len() as u32).collect();
-    let mut v_ref = v_new.clone();
-    let r_new = ChainBlockMap::remove_at(&mut k_new, &mut v_new, wrap.shift, last);
-    let r_ref = checked_remove_at(&mut k_ref, &mut v_ref, wrap.shift, last);
-    assert_eq!((r_new, &k_new, &v_new), (r_ref, &k_ref, &v_ref));
+    match &wrap.vals {
+        Vals::Compact(vs) => verify_remove_at_against_oracle(&wrap.keys, vs, wrap.shift, last),
+        Vals::Wide(vs) => verify_remove_at_against_oracle(&wrap.keys, vs, wrap.shift, last),
+    }
 
     // Masking loop-carried writes must never wrap an out-of-bounds initial hole into slot zero.
     let oob_compact = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -1344,6 +1421,7 @@ fn random_remove_at_matches_checked_oracle() {
                 if m == 0 {
                     m = 1;
                 }
+                // Pin a third of keys to home 0 or `mask` to force wraparound shifts.
                 if rng.next().is_multiple_of(3) {
                     let h = if rng.next().is_multiple_of(2) {
                         mask
@@ -1368,11 +1446,7 @@ fn random_remove_at_matches_checked_oracle() {
                 }
             }
             let hole = live[rng.next() as usize % live.len()];
-            let mut k_ref = ks.clone();
-            let mut v_ref = vs.clone();
-            let r_new = ChainBlockMap::remove_at(&mut ks, &mut vs, shift, hole);
-            let r_ref = checked_remove_at(&mut k_ref, &mut v_ref, shift, hole);
-            assert_eq!((r_new, &ks, &vs), (r_ref, &k_ref, &v_ref));
+            verify_remove_at_against_oracle(&ks, &vs, shift, hole);
         }
     }
 }
