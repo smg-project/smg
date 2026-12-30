@@ -739,20 +739,32 @@ fn ascending_prefix_staircase_splits_at_median_cutoff() {
 fn contiguous_full_run_removal_coalesces_without_allocating_partials() {
     let index = ChainIndex::new();
     let worker = index.intern_worker("w").unwrap();
+    let holder = index.intern_worker("p").unwrap();
     let mut map = ChainBlockMap::default();
+    let mut holder_map = ChainBlockMap::default();
     let blocks = blocks_of(&chain_contents(7, 4));
 
     index.apply_stored(worker, &blocks, None, &mut map).unwrap();
-    let before = index.stats().arena_bytes;
+    // Occupy the inline slot so an unmerged partial step would have to allocate a table.
+    index
+        .apply_stored(holder, &blocks[..2], None, &mut holder_map)
+        .unwrap();
+    let before = index.stats();
+    assert_eq!(before.partial_entries, 1);
 
     let all: Vec<_> = blocks.iter().map(|b| b.seq_hash).collect();
     index.apply_removed(worker, &all, &mut map);
 
-    let stats = index.stats();
+    let mid = index.stats();
     assert_eq!(
-        stats.arena_bytes, before,
+        mid.arena_bytes, before.arena_bytes,
         "coalesced full-run removal must not allocate a partial table"
     );
+    assert_eq!(mid.arena_free_bytes, before.arena_free_bytes);
+    assert_eq!(mid.partial_entries, 1);
+
+    index.apply_removed(holder, &all[..2], &mut holder_map);
+    let stats = index.stats();
     assert!(index.is_empty());
     assert_eq!(stats.runs_live, 0);
     assert_eq!(stats.partial_entries, 0);

@@ -1264,12 +1264,25 @@ fn removing_every_block_of_a_shared_run_allocates_no_partial_table() {
     let index = ChainIndex::with_max_workers(8);
     let v = index.intern_worker("v").expect("id");
     let w = index.intern_worker("w").expect("id");
-    let (mut mv, mut mw) = (ChainBlockMap::default(), ChainBlockMap::default());
-    let chain: Vec<ContentHash> = (0..4).map(|p| content(33, p)).collect();
+    let p = index.intern_worker("p").expect("id");
+    let (mut mv, mut mw, mut mp) = (
+        ChainBlockMap::default(),
+        ChainBlockMap::default(),
+        ChainBlockMap::default(),
+    );
+    let chain: Vec<ContentHash> = (0..4).map(|i| content(33, i)).collect();
     let blocks = blocks_of(&chain);
     index.apply_stored(v, &blocks, None, &mut mv).expect("v");
     index.apply_stored(w, &blocks, None, &mut mw).expect("w");
+    // Occupy the inline slot so an unmerged partial step would promote to a table and bump version.
+    index
+        .apply_stored(p, &blocks[..2], None, &mut mp)
+        .expect("p");
+    let run_id = mv.get(blocks[0].seq_hash).expect("mapped").run;
+    let run = index.slab.run(run_id);
+    assert!(is_inline_partial(run.partials.load(Ordering::Relaxed)));
     let before = index.stats();
+    let before_version = run.version.load(Ordering::Relaxed);
     assert_eq!(before.arena_free_bytes, 0);
     let hashes: Vec<SequenceHash> = blocks.iter().map(|block| block.seq_hash).collect();
     index.apply_removed(w, &hashes, &mut mw);
@@ -1277,8 +1290,10 @@ fn removing_every_block_of_a_shared_run_allocates_no_partial_table() {
     assert_eq!(after.arena_bytes, before.arena_bytes);
     assert_eq!(after.arena_free_bytes, 0);
     assert_eq!(after.splits_by_hole, 0);
+    assert_eq!(run.version.load(Ordering::Relaxed), before_version);
+    assert!(is_inline_partial(run.partials.load(Ordering::Relaxed)));
     assert_eq!(index.worker_block_count(w), 0);
-    assert_eq!(scores(&index, &chain), vec![(v, 4)]);
+    assert_eq!(scores(&index, &chain), vec![(v, 4), (p, 2)]);
 }
 
 /// `is_empty` follows the blocks: false from the first store, true again once every block
