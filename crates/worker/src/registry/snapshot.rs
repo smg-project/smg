@@ -329,9 +329,15 @@ impl InferencePoolCounts {
 }
 
 #[derive(Default)]
+struct ModelGroups {
+    groups: ProviderGroups,
+    named: Vec<((WorkerType, Wire), u8)>,
+}
+
+#[derive(Default)]
 struct FleetProviderIndex {
     providers: FxHashMap<(WorkerType, Wire), Option<Option<ProviderType>>>,
-    model_providers: FxHashMap<Box<str>, ProviderGroups>,
+    model_providers: FxHashMap<Box<str>, ModelGroups>,
     wildcard_workers: ProviderGroups,
 }
 
@@ -683,8 +689,15 @@ impl RoutingSnapshot {
                     record(k, p.as_ref());
                 }
                 let fallback = p.is_some() && default.is_none();
-                let groups = idx.model_providers.entry(id.into_boxed_str()).or_default();
-                group_workers(groups, (k, p, fallback)).push(Arc::clone(w));
+                let entry = idx.model_providers.entry(id.into_boxed_str()).or_default();
+                let slot = super::prov_slot(p.as_ref());
+                if (1..super::CUSTOM_PROV).contains(&slot) {
+                    match entry.named.iter_mut().find(|(b, _)| *b == k) {
+                        Some((_, bits)) => *bits |= 1 << slot,
+                        None => entry.named.push((k, 1 << slot)),
+                    }
+                }
+                group_workers(&mut entry.groups, (k, p, fallback)).push(Arc::clone(w));
             }
         }
         snap.provider_index = Some(Box::new(idx));
@@ -831,10 +844,10 @@ impl RoutingSnapshot {
     }
 
     /// Workers for `model_id` (card/alias or wildcard) matching `(wt, cm, rt)`, or `None` on a
-    /// per-model snapshot built without [`Self::of_fleet`]. The router filter applies when
-    /// the filtered workers' default providers differ or a worker with a default has a card for
-    /// another provider (a providerless worker's cards never count); it then keeps workers `takes`
-    /// accepts by effective provider, plus providerless workers when `takes(None)` holds.
+    /// per-model snapshot built without [`Self::of_fleet`]. Where the workers' providers differ (a
+    /// providerless worker's cards never count), keeps those `takes` accepts by effective provider,
+    /// plus providerless ones if `takes(None)`. Else, when not `takes(None)` and it accepts a named
+    /// provider listed for `model_id`, drops the cards naming a provider it refuses.
     pub fn eligible_for_model<'a, F: Fn(Option<&ProviderType>) -> bool + 'a>(
         &'a self,
         model_id: &str,
@@ -853,17 +866,24 @@ impl RoutingSnapshot {
         let mixed = index.providers.iter().any(|((w, wire), prov)| {
             ok(*w, *wire) && prov.as_ref().is_none_or(|p| *first.get_or_insert(p) != p)
         });
-        let by_id = index.model_providers.get(model_id).into_iter().flatten();
-        // Where a card of its own provider lists the model, a router that is no fallback leaves out
-        // the cards that name another one.
+        let entry = index.model_providers.get(model_id);
         let takes = takes.filter(|f| {
-            let mut listed = by_id.clone().filter(|((b, ..), _)| ok(b.0, b.1));
-            mixed || (!f(None) && listed.any(|((_, provider, _), _)| f(provider.as_ref())))
+            mixed
+                || (!f(None) && {
+                    let mask = entry
+                        .into_iter()
+                        .flat_map(|e| &e.named)
+                        .fold(0u8, |m, (b, bits)| if ok(b.0, b.1) { m | bits } else { m });
+                    super::NAMED_PROVIDERS
+                        .iter()
+                        .any(|p| mask & (1u8 << super::prov_slot(Some(p))) != 0 && f(Some(p)))
+                })
         });
+        let by_id = entry.into_iter().flat_map(|e| &e.groups);
         let groups = by_id.chain(&index.wildcard_workers);
         let groups = groups.filter(move |((bucket, provider, fallback), _)| {
             let unnamed = provider.is_none() && !mixed;
-            let taken = |f: &F| unnamed || f(provider.as_ref()) || (*fallback && f(None));
+            let taken = |f: &F| unnamed || f(provider.as_ref()) || (mixed && *fallback && f(None));
             ok(bucket.0, bucket.1) && takes.as_ref().is_none_or(taken)
         });
         Some(groups.flat_map(|(_, workers)| workers))
@@ -2977,6 +2997,110 @@ mod tests {
         assert_eq!(
             served, [1; 4],
             "a lone providerless worker stays selectable for every model on any router"
+        );
+    }
+
+    #[test]
+    fn untagged_and_model_less_proxies_stay_beside_a_card_of_the_routers_provider_unless_mixed() {
+        use crate::worker::WorkerSpec;
+
+        let proxy = |url: &str, card: Option<ModelCard>| -> Arc<dyn Worker> {
+            let builder = BasicWorkerBuilder::new(url).runtime_type(RuntimeType::External);
+            Arc::new(match card {
+                Some(card) => builder.model(card).build(),
+                None => builder.build(),
+            })
+        };
+        let on_anthropic = |members: &[Arc<dyn Worker>]| {
+            let snap = RoutingSnapshot::of_fleet(Arc::from(members));
+            let anthropic = |p: Option<&ProviderType>| p == Some(&ProviderType::Anthropic);
+            let mut urls: Vec<String> = snap
+                .eligible_for_model("shared", (None, None, None), Some(anthropic))
+                .expect("fleet snapshot carries provider index")
+                .map(|w| w.url().to_owned())
+                .collect();
+            urls.sort_unstable();
+            urls
+        };
+        let shared = || ModelCard::new("shared");
+        let mut members = vec![
+            proxy(
+                "http://claude:8000",
+                Some(shared().with_provider(ProviderType::Anthropic)),
+            ),
+            proxy(
+                "http://gpt:8000",
+                Some(shared().with_provider(ProviderType::OpenAI)),
+            ),
+            proxy("http://untagged:8000", Some(shared())),
+            proxy("http://wildcard:8000", None),
+        ];
+        assert_eq!(
+            on_anthropic(&members),
+            [
+                "http://claude:8000",
+                "http://untagged:8000",
+                "http://wildcard:8000"
+            ]
+        );
+
+        let mut spec = WorkerSpec::new("http://openai:8000");
+        spec.runtime_type = RuntimeType::External;
+        spec.provider = Some(ProviderType::OpenAI);
+        members.push(Arc::new(BasicWorkerBuilder::from_spec(spec).build()));
+        assert_eq!(
+            on_anthropic(&members),
+            ["http://claude:8000"],
+            "a mixed fleet keeps the old rule"
+        );
+    }
+
+    #[test]
+    fn non_mixed_provider_check_does_not_scan_custom_groups() {
+        use std::sync::atomic::AtomicUsize;
+
+        let setup_calls = |customs: usize| {
+            let mut members: Vec<Arc<dyn Worker>> = (0..customs)
+                .map(|i| {
+                    Arc::new(
+                        BasicWorkerBuilder::new(format!("http://custom-{i}:8000"))
+                            .runtime_type(RuntimeType::External)
+                            .model(
+                                ModelCard::new("shared")
+                                    .with_provider(ProviderType::Custom(format!("c-{i}"))),
+                            )
+                            .build(),
+                    ) as Arc<dyn Worker>
+                })
+                .collect();
+            members.push(Arc::new(
+                BasicWorkerBuilder::new("http://claude:8000")
+                    .runtime_type(RuntimeType::External)
+                    .model(ModelCard::new("shared").with_provider(ProviderType::Anthropic))
+                    .build(),
+            ));
+            let snap = RoutingSnapshot::of_fleet(Arc::from(members));
+            let asked = AtomicUsize::new(0);
+            let eligible = snap
+                .eligible_for_model(
+                    "shared",
+                    (None, None, None),
+                    Some(|p: Option<&ProviderType>| {
+                        asked.fetch_add(1, Ordering::Relaxed);
+                        p == Some(&ProviderType::Anthropic)
+                    }),
+                )
+                .expect("fleet snapshot carries provider index");
+            let before_iter = asked.load(Ordering::Relaxed);
+            let found: Vec<&str> = eligible.map(|w| w.url()).collect();
+            assert_eq!(found, ["http://claude:8000"]);
+            before_iter
+        };
+
+        assert_eq!(
+            setup_calls(64),
+            setup_calls(4),
+            "deciding whether the filter runs must not walk custom provider groups"
         );
     }
 
