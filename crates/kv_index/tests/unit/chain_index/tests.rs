@@ -3353,6 +3353,52 @@ fn a_chunk_made_at_the_ceiling_never_makes_a_further_block() {
 }
 
 #[test]
+fn leading_coverage_words_are_read_at_once_as_one_by_one() {
+    let slots = [0, 1, RUN_CHUNK as u32 - 1];
+    for (laid, held) in [
+        (1, 1),
+        (1, MAX_WORDS),
+        (3, 3),
+        (3, MAX_WORDS),
+        (MAX_WORDS, MAX_WORDS),
+    ] {
+        let slab = RunSlab::new(MAX_WORDS);
+        slab.live_words.store(laid, Ordering::Release);
+        for slot in slots {
+            for index in 0..held as u32 {
+                set(slab.coverage(slot), index * 64 + slot % 7 + index);
+            }
+        }
+        assert_eq!(slab.chunk_bytes(), slab_chunk_bytes(held.max(laid)));
+        for (slot, len) in slots
+            .into_iter()
+            .flat_map(|slot| (0..=MAX_WORDS).map(move |len| (slot, len)))
+        {
+            let coverage = slab.coverage(slot);
+            let mut expected = [!0u64; MAX_WORDS];
+            let mut read = expected;
+            for (index, word) in expected[..len].iter_mut().enumerate() {
+                *word = coverage.word(index);
+                assert_eq!(*word != 0, index < held);
+            }
+            coverage.read_into(&mut read[..len]);
+            assert_eq!(read, expected, "{laid} of {held} words, {len} read");
+
+            let before: [u64; MAX_WORDS] = std::array::from_fn(|index| 1 << (63 - index));
+            let mut both = before;
+            coverage.or_into(&mut both[..len]);
+            let expected: [u64; MAX_WORDS] = std::array::from_fn(|index| {
+                before[index] | if index < len { expected[index] } else { 0 }
+            });
+            assert_eq!(both, expected, "{laid} of {held} words, {len} added");
+            coverage.or_into(&mut both[..len]);
+            assert_eq!(both, expected, "{laid} of {held} words, {len} added again");
+        }
+        assert_eq!(slab.chunk_bytes(), slab_chunk_bytes(held.max(laid)));
+    }
+}
+
+#[test]
 fn a_worker_past_the_first_block_of_a_chunk_reads_and_writes_right() {
     let slab = RunSlab::new(MAX_WORDS);
     slab.live_words.store(1, Ordering::Release);

@@ -4182,6 +4182,10 @@ mod tests {
 
     use super::*;
 
+    // Held by each test that registers engines with the shared tier: an arrival scans the tier
+    // once for each class of them in the fleet.
+    static TIER_FLEET: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
     impl Engine {
         fn kv_incarnation(&self) -> u64 {
             self.shared.kv_incarnation.load(Ordering::Acquire)
@@ -6498,6 +6502,7 @@ mod tests {
             (cached, rec)
         }
 
+        let _tier_fleet = TIER_FLEET.lock().await;
         let fast = TimingModel::Linear {
             prefill_tps: 1e9,
             decode_base_ms: 0.0,
@@ -7093,6 +7098,8 @@ mod tests {
                 }
             }
         }
+
+        let _tier_fleet = TIER_FLEET.lock().await;
         let warm16 = Engine::spawn_named(step_params(Some(16)), "step-peer-16".into(), true);
         let cold32 = Engine::spawn_named(step_params(Some(32)), "step-recv-32".into(), true);
         let base_mix: Vec<u32> = (98_500..98_524).collect();

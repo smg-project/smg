@@ -6,7 +6,10 @@ use std::sync::Arc;
 use openai_protocol::common::Tool;
 use serde_json::Value;
 
-use super::{calls, CallMarkers, Count, Grammar, Tag, WayIn};
+use super::{
+    calls::{self, Ends},
+    CallMarkers, Count, Grammar, Tag, WayIn,
+};
 use crate::{format::Whitespace, tagged::keyed::Tags};
 
 pub(super) fn calls(
@@ -17,7 +20,7 @@ pub(super) fn calls(
     count: Count<'_>,
 ) -> Grammar {
     let ends = Ends {
-        value_close: tags.value_close,
+        close: tags.value_close,
         call_exits: &markers.call_exits,
     };
     let calls = tools.iter().map(|tool| {
@@ -73,21 +76,6 @@ pub(super) fn compact_calls(
     count.triggered(vec![markers.call_open.to_string()], tags)
 }
 
-/// What ends a value: its closing tag, and the table's terminals out of the arguments state, which
-/// the engine takes wherever they stand inside a call.
-struct Ends<'a> {
-    value_close: &'a str,
-    call_exits: &'a [&'a str],
-}
-
-impl Ends<'_> {
-    fn text(&self) -> Grammar {
-        let mut excludes = vec![self.value_close.to_string()];
-        excludes.extend(self.call_exits.iter().map(|exit| exit.to_string()));
-        Grammar::AnyText { excludes }
-    }
-}
-
 fn call(
     markers: &CallMarkers<'_>,
     tags: &Tags,
@@ -128,10 +116,15 @@ fn argument(tags: &Tags, key: Grammar, value: Grammar) -> Grammar {
     ])
 }
 
+/// The reader takes any other tag of the syntax in a key as cutting it short, and the engine a call
+/// exit as ending the call.
 fn any_argument(tags: &Tags, ends: &Ends<'_>) -> Grammar {
-    let key = Grammar::AnyText {
-        excludes: vec![tags.key_close.to_string()],
-    };
+    let key = ends.until(&[
+        tags.key_close,
+        tags.key_open,
+        tags.value_open,
+        tags.value_close,
+    ]);
     argument(tags, key, ends.text())
 }
 
@@ -205,7 +198,14 @@ mod tests {
                         "begin": "<tool_call>ping\n",
                         "content": {"type": "star", "content": {"type": "sequence", "elements": [
                             {"type": "const_string", "value": "<arg_key>"},
-                            {"type": "any_text", "excludes": ["</arg_key>"]},
+                            {"type": "any_text", "excludes": [
+                                "</arg_key>",
+                                "<arg_key>",
+                                "<arg_value>",
+                                "</arg_value>",
+                                "</tool_call>",
+                                "<tool_call>",
+                            ]},
                             {"type": "const_string", "value": "</arg_key>\n<arg_value>"},
                             text,
                             {"type": "const_string", "value": "</arg_value>"},
@@ -453,7 +453,7 @@ mod tests {
     #[test]
     fn ling_with_the_reasoning_open_takes_the_prefix_as_glm_does() {
         let payload = formats::ling()
-            .grammar(&weather_tools(), false, true)
+            .grammar(&weather_tools(), true, true)
             .expect("a grammar")
             .payload();
         assert_eq!(payload["format"]["type"], "sequence");
@@ -467,9 +467,14 @@ mod tests {
                 "</arg_key>",
                 "<arg_value>",
                 "</arg_value>",
+                "</think>",
             ])
         );
-        assert_eq!(payload["format"]["elements"][1]["at_least_one"], false);
+        let auto = formats::ling()
+            .grammar(&weather_tools(), false, true)
+            .expect("a grammar")
+            .payload();
+        assert_eq!(auto["format"]["type"], "triggered_tags");
     }
 
     #[test]

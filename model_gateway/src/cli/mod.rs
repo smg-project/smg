@@ -2122,11 +2122,11 @@ struct IntegrationArgs {
     #[arg(long, default_value_t = 39527)]
     mesh_port: u16,
 
-    /// Where to join, as `ip:port` of other members' mesh listeners, space- or
+    /// Where to join, as `ip:port` or `host:port` of other members' mesh listeners, space- or
     /// comma-separated. Each entry is dialed under its retry backoff until it
     /// answers live or a live member is held there, even while other members
     /// are live; with no live member, all entries are dialed in turn. On
-    /// Kubernetes `--router-selector` finds the members instead.
+    /// Kubernetes `--router-selector` finds the members instead. A host is looked up again and again.
     #[arg(long, num_args = 0.., value_delimiter = ',')]
     mesh_peer_urls: Vec<String>,
 
@@ -2203,13 +2203,7 @@ fn serve(
     server_config: ServerConfig,
     extensions: Extensions,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let runtime = match server_config.router_config.runtime_worker_threads {
-        Some(n) => tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(n)
-            .enable_all()
-            .build()?,
-        None => tokio::runtime::Runtime::new()?,
-    };
+    let runtime = server::build_runtime(server_config.router_config.runtime_worker_threads)?;
     server::run_with(&runtime, server_config, extensions)
 }
 
@@ -3204,7 +3198,7 @@ mod tests {
     }
 
     /// Every `--mesh-peer-urls` entry is a join peer, in the order given; an
-    /// entry that is no socket address is refused by name, whatever its
+    /// entry that is no `ip:port` or `host:port` is refused by name, whatever its
     /// position.
     #[test]
     fn every_mesh_peer_url_is_a_join_peer_and_a_bad_one_is_refused_by_name() {
@@ -3235,12 +3229,74 @@ mod tests {
         ])
         .build_mesh_server_config()
         .err()
-        .expect("a second entry that is no socket address must be refused");
+        .expect("a second entry that has no port must be refused");
         let text = err.to_string();
         assert!(
             text.contains("mesh_peer_urls") && text.contains("not-an-address"),
             "the refusal names the field and the value: {text}"
         );
+    }
+
+    #[test]
+    fn a_mesh_peer_url_may_name_its_host() {
+        let named = "smg-1.smg-headless.default.svc.cluster.local:39527";
+        let args = |peer: &str| {
+            cli_args_from(&[
+                "--enable-mesh",
+                "--mesh-host",
+                "127.0.0.1",
+                "--mesh-peer-urls",
+                peer,
+                "10.0.0.2:39527",
+            ])
+        };
+        let mesh = args(named)
+            .build_mesh_server_config()
+            .expect("a host name is a join peer")
+            .expect("the mesh is on");
+        assert_eq!(mesh.init_peers, ["10.0.0.2:39527".parse().unwrap()]);
+
+        let label = "a".repeat(63);
+        let long = [label.as_str(); 4].join(".");
+        for good in [
+            "smg_1.smg.:39527",
+            "0xcafe.example:39527",
+            "0xzz:39527",
+            &format!("{label}:39527"),
+            &format!("{}:39527", &long[..253]),
+        ] {
+            let built = args(good).build_mesh_server_config();
+            assert!(built.is_ok(), "{good}: {:?}", built.err());
+        }
+        let bad = [
+            "smg-1",
+            "smg-1:0",
+            "smg-1:99999",
+            ":39527",
+            "http://smg-1:39527",
+            "10.0.0.256:39527",
+            "0x7f000001:39527",
+            "0X7F000001:39527",
+            "127.0.0.0x1:39527",
+            "0x:39527",
+            "fd00::1:39527",
+            "127.0.0.1:0",
+            "[::1]:0",
+            "smg%2D1:39527",
+            "\u{ff53}mg-1:39527",
+            "smg..svc:39527",
+            &format!("a{label}:39527"),
+            &format!("{}:39527", &long[..254]),
+        ];
+        let accepted: Vec<&str> = bad
+            .into_iter()
+            .filter(|bad| {
+                let refused = args(bad).build_mesh_server_config().err();
+                let text = refused.map(|e| e.to_string()).unwrap_or_default();
+                !(text.contains("mesh_peer_urls") && text.contains(bad))
+            })
+            .collect();
+        assert_eq!(accepted, Vec::<&str>::new(), "accepted, or not named");
     }
 
     /// The peer URLs may stand as separate values or as one comma-separated
@@ -5420,6 +5476,162 @@ mod tests {
 
         let server_config = cli.to_server_config(router_config).unwrap();
         assert_eq!(server_config.router_config.runtime_worker_threads, None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[expect(
+        clippy::print_stderr,
+        reason = "a skip says so; the harness shows it under --nocapture"
+    )]
+    fn serve_returns_a_plain_error_when_host_refuses_runtime_worker_threads() {
+        use std::{
+            process::{Command, Output, Stdio},
+            time::{Duration, Instant},
+        };
+
+        use rustix::process::{geteuid, getrlimit, setrlimit, Resource, Rlimit};
+
+        const CHILD: &str = "SMG_RUNTIME_LIMIT_TEST_CHILD";
+        const REQUIRE_THREAD_LIMITS: &str = "SMG_REQUIRE_THREAD_LIMITS";
+        let skip_or_fail = |why: &str| {
+            let required =
+                std::env::var_os(REQUIRE_THREAD_LIMITS).is_some_and(|value| !value.is_empty());
+            assert!(!required, "{why}, and {REQUIRE_THREAD_LIMITS} is set");
+            eprintln!("{why}: skipping");
+        };
+
+        if let Ok(mode) = std::env::var(CHILD) {
+            if mode == "nproc" {
+                let cur = getrlimit(Resource::Nproc);
+                let zero = Rlimit {
+                    current: Some(0),
+                    maximum: cur.maximum,
+                };
+                if let Err(err) = setrlimit(Resource::Nproc, zero) {
+                    skip_or_fail(&format!("cannot set RLIMIT_NPROC=0 ({err})"));
+                    return;
+                }
+            }
+            let cli = cli_args_from(&["--runtime-worker-threads", "32"]);
+            let router = cli.to_router_config(vec![], vec![]).unwrap();
+            let server_config = cli.to_server_config(router).unwrap();
+            let err = serve(server_config, Extensions::default())
+                .expect_err("host thread limit must refuse 32 runtime worker threads")
+                .to_string();
+            for expected in [
+                "32 worker threads",
+                "--runtime-worker-threads",
+                "--router-runtime-worker-threads",
+            ] {
+                assert!(err.contains(expected), "missing {expected:?} in: {err}");
+            }
+            if mode == "nproc" {
+                let default_err = server::build_runtime(None)
+                    .expect_err("RLIMIT_NPROC=0 must also refuse default runtime sizing");
+                for expected in [
+                    "--runtime-worker-threads",
+                    "--router-runtime-worker-threads",
+                ] {
+                    assert!(
+                        default_err.contains(expected),
+                        "missing {expected:?} in: {default_err}"
+                    );
+                }
+            }
+            return;
+        }
+
+        assert!(server::build_runtime(Some(0)).is_err());
+
+        let exe = std::env::current_exe().unwrap();
+        let test_args = [
+            "--exact",
+            "cli::tests::serve_returns_a_plain_error_when_host_refuses_runtime_worker_threads",
+            "--test-threads=1",
+            "--nocapture",
+        ];
+        const TIMEOUT: Duration = Duration::from_secs(10);
+        let wait_child =
+            |mut cmd: Command, read_on_timeout: bool| -> io::Result<(bool, Option<Output>)> {
+                let mut child = cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
+                let deadline = Instant::now() + TIMEOUT;
+                let exited = loop {
+                    if child.try_wait()?.is_some() {
+                        break true;
+                    }
+                    if Instant::now() >= deadline {
+                        let _ = child.kill();
+                        break false;
+                    }
+                    std::thread::sleep(Duration::from_millis(25));
+                };
+                if !exited && !read_on_timeout {
+                    let _ = child.wait();
+                    return Ok((false, None));
+                }
+                Ok((exited, Some(child.wait_with_output()?)))
+            };
+        let run_case = |label: &str, cmd: Command| {
+            let (exited, output) = wait_child(cmd, true).unwrap();
+            let output = output.unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                exited,
+                "{label}: child hung past 10s\nstdout:\n{stdout}\nstderr:\n{stderr}"
+            );
+            let status = output.status;
+            assert!(
+                status.success(),
+                "{label}: child failed ({status})\nstdout:\n{stdout}\nstderr:\n{stderr}"
+            );
+            assert!(
+                !stderr.contains("panicked"),
+                "{label}: child panicked\nstderr:\n{stderr}"
+            );
+            assert!(
+                stdout.contains("test result: ok. 1 passed;"),
+                "{label}: child ran no test\nstdout:\n{stdout}\nstderr:\n{stderr}"
+            );
+            if stderr.contains(": skipping") {
+                eprint!("{stderr}");
+            }
+        };
+
+        let mut ran = 0usize;
+        let mut probe = Command::new("systemd-run");
+        probe
+            .args(["--user", "--scope", "--quiet", "-p", "TasksMax=8", "--"])
+            .args([
+                "sh",
+                "-c",
+                r#"cat "/sys/fs/cgroup$(cut -d: -f3- /proc/self/cgroup)/pids.max""#,
+            ]);
+        let has_scope = wait_child(probe, false)
+            .ok()
+            .and_then(|(exited, output)| output.filter(|_| exited))
+            .is_some_and(|o| o.status.success() && o.stdout.trim_ascii() == b"8");
+        if has_scope {
+            let mut cmd = Command::new("systemd-run");
+            cmd.args(["--user", "--scope", "--quiet", "-p", "TasksMax=8", "--"])
+                .arg(&exe)
+                .args(test_args)
+                .env(CHILD, "tasksmax");
+            run_case("TasksMax=8", cmd);
+            ran += 1;
+        }
+        if geteuid().as_raw() != 0 {
+            let mut cmd = Command::new(&exe);
+            cmd.args(test_args).env(CHILD, "nproc");
+            run_case("RLIMIT_NPROC=0", cmd);
+            ran += 1;
+        }
+        if ran == 0 {
+            skip_or_fail(
+                "neither a systemd-run TasksMax scope nor a non-root RLIMIT_NPROC is available",
+            );
+        }
     }
 
     /// Both values the validator bounds are checked on the command line's own
