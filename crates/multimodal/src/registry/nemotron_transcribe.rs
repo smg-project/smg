@@ -19,7 +19,9 @@ const AUDIO: &str = "<|audio|>";
 const ARCHITECTURE: &str = "Nemotron3_5TranscribeForConditionalGeneration";
 
 pub(crate) mod transcription {
-    use crate::registry::transcription::{PromptTooLong, TranscriptionFamily, UnsupportedLanguage};
+    use crate::registry::transcription::{
+        has_ascii_ci, PromptTooLong, TranscriptionFamily, UnsupportedLanguage,
+    };
 
     /// The instruction of the checkpoint's processor config; it asks for the language as spoken, so
     /// the model reads neither a caller prompt nor a requested language.
@@ -35,8 +37,8 @@ pub(crate) mod transcription {
         }
 
         fn is_identifier(&self, value: &str) -> bool {
-            let value = value.to_ascii_lowercase();
-            value.contains("nemotron-3.5-transcribe") || value.contains("nemotron3_5_transcribe")
+            has_ascii_ci(value, "nemotron-3.5-transcribe")
+                || has_ascii_ci(value, "nemotron3_5_transcribe")
         }
 
         fn sanitize_prompt(&self, _text: String) -> Result<String, PromptTooLong> {

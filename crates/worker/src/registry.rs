@@ -215,6 +215,17 @@ pub trait Generation: std::fmt::Debug + Send + Sync + 'static {
         Self::of_model(model_id, self.members())
     }
 
+    /// Rebuild for [`WorkerRegistry::refresh_models`] over unchanged members whose cards changed,
+    /// under the model index guard (same rules as [`Self::of`]: no blocking lock, no registry
+    /// calls). Keep only spec-derived facts and rebuild anything read from cards; return `None` to
+    /// fall back to [`Self::of_model`], which staged refreshes always use.
+    fn refreshed_model(&self, _model_id: &str) -> Option<Self>
+    where
+        Self: Sized,
+    {
+        None
+    }
+
     /// Return `None` to fall back to [`Self::again`]; runs under the fleet publication guard: take
     /// no blocking lock and call nothing of the registry.
     fn again_fleet(&self, aliases: impl FnOnce() -> Vec<PublishedModelAlias>) -> Option<Self>
@@ -2771,8 +2782,9 @@ impl<G: Generation> WorkerRegistry<G> {
     }
 
     fn published_again(model_id: &str, entry: &mut Arc<G>) -> Arc<G> {
-        let members = Arc::clone(entry.members());
-        std::mem::replace(entry, Self::model_value(model_id, members))
+        let next = entry.refreshed_model(model_id).map(Arc::new);
+        let next = next.unwrap_or_else(|| Self::model_value(model_id, Arc::clone(entry.members())));
+        std::mem::replace(entry, next)
     }
 
     fn indexed_under(&self, worker: &Arc<dyn Worker>) -> Vec<String> {
