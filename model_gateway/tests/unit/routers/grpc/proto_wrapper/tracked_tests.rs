@@ -380,6 +380,70 @@ async fn first_item_ahead_disconnect_cools_even_if_dropped_and_does_not_recool_o
     );
 }
 
+#[cfg(all(
+    feature = "jemalloc-stats",
+    not(target_env = "msvc"),
+    not(target_env = "musl")
+))]
+#[tokio::test]
+async fn a_cooled_stream_polls_ready_frames_without_extra_allocations() {
+    use futures::FutureExt as _;
+    use smg_worker::identity::basic::{ConnectionMode, WorkerType};
+
+    use crate::routers::grpc::{
+        proto_wrapper::PrefillCachedTokens,
+        regular::streaming::tests::eof::{chunk, scripted_stream},
+        testing::bytes_allocated_during,
+    };
+
+    for pair in [false, true] {
+        let measure = |cooled: bool| async move {
+            let worker: Arc<dyn Worker> = Arc::new(
+                BasicWorkerBuilder::new("grpc://alloc:30000")
+                    .connection_mode(ConnectionMode::Grpc)
+                    .worker_type(if pair {
+                        WorkerType::Decode
+                    } else {
+                        WorkerType::Regular
+                    })
+                    .build(),
+            );
+            let frames = (0..32).map(|_| chunk(0, "a")).collect();
+            let (raw, server) = scripted_stream(frames, "0").await;
+            let raw = if cooled {
+                raw.cool_on_disconnect(Arc::clone(&worker))
+            } else {
+                raw
+            };
+            let mut stream = if pair {
+                raw.tracked_decode_side(worker, None)
+                    .decode_side(PrefillCachedTokens::default())
+            } else {
+                raw.tracked(worker, 0, true)
+            };
+            let mut seen = 0usize;
+            let bytes = bytes_allocated_during(|| {
+                while let Some(item) = stream.next().now_or_never().expect("ready frame") {
+                    assert!(item.is_ok());
+                    seen += 1;
+                }
+            });
+            stream.mark_completed();
+            server.abort();
+            assert_eq!(seen, 32);
+            bytes
+        };
+        let _ = measure(false).await;
+        let _ = measure(true).await;
+        let plain = measure(false).await;
+        let cooled = measure(true).await;
+        assert_eq!(
+            cooled, plain,
+            "pair={pair}: cooled polling must allocate no extra bytes per frame"
+        );
+    }
+}
+
 #[test]
 fn a_non_streaming_generation_joins_no_pile_but_keeps_its_prefill_and_its_progress() {
     let worker: Arc<dyn Worker> = Arc::new(BasicWorkerBuilder::new("http://w1:8000").build());
