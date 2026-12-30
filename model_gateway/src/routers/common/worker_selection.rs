@@ -406,7 +406,13 @@ async fn refresh_worker_models(
             return fail(cursor_log, "missing data");
         };
         let page_cards = ListModelsResponse::parse_upstream(&json, None);
-        complete &= data.len() == page_cards.len();
+        if data.len() != page_cards.len() {
+            complete = false;
+            tracing::warn!(
+                after_id = cursor_log,
+                "Model refresh from {shown}: unreadable entries"
+            );
+        }
         let has_more = match json.get("has_more") {
             None | Some(Value::Null) if after_id.is_none() => false,
             Some(Value::Bool(more)) => *more,
@@ -433,11 +439,7 @@ async fn refresh_worker_models(
                 );
                 registry.refresh_models(worker, model_cards);
             }
-            return if complete {
-                Ok(())
-            } else {
-                fail(cursor_log, "unreadable entries")
-            };
+            return if complete { Ok(()) } else { Err(()) };
         }
         let Some(cursor) = next.flatten().filter(|c| seen_cursors.insert(c.clone())) else {
             return fail(cursor_log, "no new cursor");
@@ -3941,67 +3943,81 @@ mod tests {
 
     #[tokio::test]
     async fn truncated_paginated_refresh_leaves_declared_cards_and_aliases_intact() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
         use axum::{extract::Query, http::StatusCode, routing::get, Json, Router};
 
         let mut bad = Vec::new();
-        for case in [
-            "page2-500",
-            "looping-cursor",
-            "missing-cursor",
-            "page-cap",
-            "bad-has-more",
-            "missing-has-more-on-page2",
-            "null-has-more-on-page2",
-            "malformed-entry-on-page2",
+        for (case, expected_hits) in [
+            ("page2-500", 2),
+            ("looping-cursor", 2),
+            ("missing-cursor", 1),
+            ("page-cap", MAX_REFRESH_PAGES),
+            ("bad-has-more", 1),
+            ("missing-has-more-on-page2", 2),
+            ("null-has-more-on-page2", 2),
+            ("malformed-entry-on-page2", 2),
         ] {
+            let hits = Arc::new(AtomicUsize::new(0));
+            let counted = Arc::clone(&hits);
             let app = Router::new().route(
                 "/v1/models",
                 get(
-                    move |Query(params): Query<std::collections::HashMap<String, String>>| async move {
-                        let cursor = params.get("after_id").map(String::as_str);
-                        let p1 = || {
-                            Ok(Json(serde_json::json!({
-                                "data": [{"id": "claude-a"}],
-                                "has_more": true,
-                                "last_id": "claude-a"
-                            })))
-                        };
-                        match (case, cursor) {
-                            ("page2-500", None) => p1(),
-                            ("page2-500", Some(_)) => Err(StatusCode::INTERNAL_SERVER_ERROR),
-                            ("looping-cursor", _) => Ok(Json(serde_json::json!({
-                                "data": [{"id": "claude-a"}],
-                                "has_more": true,
-                                "last_id": "stuck"
-                            }))),
-                            ("missing-cursor", _) => Ok(Json(serde_json::json!({
-                                "data": [],
-                                "has_more": true
-                            }))),
-                            ("page-cap", c) => Ok(Json(serde_json::json!({
-                                "data": [{"id": "claude-a"}],
-                                "has_more": true,
-                                "last_id": format!("{}x", c.unwrap_or_default())
-                            }))),
-                            ("bad-has-more", _) => Ok(Json(serde_json::json!({
-                                "data": [{"id": "claude-a"}],
-                                "has_more": "true"
-                            }))),
-                            ("missing-has-more-on-page2", None) => p1(),
-                            ("missing-has-more-on-page2", Some(_)) => Ok(Json(serde_json::json!({
-                                "data": [{"id": "claude-c"}]
-                            }))),
-                            ("null-has-more-on-page2", None) => p1(),
-                            ("null-has-more-on-page2", Some(_)) => Ok(Json(serde_json::json!({
-                                "data": [{"id": "claude-c"}],
-                                "has_more": null
-                            }))),
-                            ("malformed-entry-on-page2", None) => p1(),
-                            ("malformed-entry-on-page2", Some(_)) => Ok(Json(serde_json::json!({
-                                "data": [{}],
-                                "has_more": false
-                            }))),
-                            _ => Err(StatusCode::BAD_REQUEST),
+                    move |Query(params): Query<std::collections::HashMap<String, String>>| {
+                        let counted = Arc::clone(&counted);
+                        async move {
+                            counted.fetch_add(1, Ordering::SeqCst);
+                            let cursor = params.get("after_id").map(String::as_str);
+                            let p1 = || {
+                                Ok(Json(serde_json::json!({
+                                    "data": [{"id": "claude-a"}],
+                                    "has_more": true,
+                                    "last_id": "claude-a"
+                                })))
+                            };
+                            match (case, cursor) {
+                                ("page2-500", None) => p1(),
+                                ("page2-500", Some(_)) => Err(StatusCode::INTERNAL_SERVER_ERROR),
+                                ("looping-cursor", _) => Ok(Json(serde_json::json!({
+                                    "data": [{"id": "claude-a"}],
+                                    "has_more": true,
+                                    "last_id": "stuck"
+                                }))),
+                                ("missing-cursor", _) => Ok(Json(serde_json::json!({
+                                    "data": [],
+                                    "has_more": true
+                                }))),
+                                ("page-cap", c) => Ok(Json(serde_json::json!({
+                                    "data": [{"id": "claude-a"}],
+                                    "has_more": true,
+                                    "last_id": format!("{}x", c.unwrap_or_default())
+                                }))),
+                                ("bad-has-more", _) => Ok(Json(serde_json::json!({
+                                    "data": [{"id": "claude-a"}],
+                                    "has_more": "true"
+                                }))),
+                                ("missing-has-more-on-page2", None) => p1(),
+                                ("missing-has-more-on-page2", Some(_)) => {
+                                    Ok(Json(serde_json::json!({
+                                        "data": [{"id": "claude-c"}]
+                                    })))
+                                }
+                                ("null-has-more-on-page2", None) => p1(),
+                                ("null-has-more-on-page2", Some(_)) => {
+                                    Ok(Json(serde_json::json!({
+                                        "data": [{"id": "claude-c"}],
+                                        "has_more": null
+                                    })))
+                                }
+                                ("malformed-entry-on-page2", None) => p1(),
+                                ("malformed-entry-on-page2", Some(_)) => {
+                                    Ok(Json(serde_json::json!({
+                                        "data": [{}],
+                                        "has_more": false
+                                    })))
+                                }
+                                _ => Err(StatusCode::BAD_REQUEST),
+                            }
                         }
                     },
                 ),
@@ -4034,6 +4050,10 @@ mod tests {
                 })
                 .await
                 .expect_err("truncated refresh must fail closed");
+            let actual_hits = hits.load(Ordering::SeqCst);
+            if actual_hits != expected_hits {
+                bad.push((case, format!("hits {actual_hits} != {expected_hits}")));
+            }
             if status_and_code(&refusal) != INVENTORY_UNAVAILABLE {
                 bad.push((case, format!("status {:?}", status_and_code(&refusal))));
             }
@@ -4056,6 +4076,63 @@ mod tests {
             server.abort();
         }
         assert_eq!(bad, Vec::<(&str, String)>::new());
+    }
+
+    #[tokio::test]
+    async fn unreadable_entry_warning_logs_the_malformed_pages_cursor() {
+        use axum::{extract::Query, http::StatusCode, routing::get, Json, Router};
+
+        use crate::observability::logging::test_support::every_line;
+
+        for (malformed_page, expect_cursor) in [(1, false), (2, true)] {
+            let app = Router::new().route(
+                "/v1/models",
+                get(
+                    move |Query(params): Query<std::collections::HashMap<String, String>>| async move {
+                        match (malformed_page, params.get("after_id").map(String::as_str)) {
+                            (1, None) => Ok(Json(serde_json::json!({
+                                "data": [{"id": "claude-a"}, {}],
+                                "has_more": true,
+                                "last_id": "claude-a"
+                            }))),
+                            (1, Some("claude-a")) => Ok(Json(serde_json::json!({
+                                "data": [{"id": "claude-b"}],
+                                "has_more": false
+                            }))),
+                            (2, None) => Ok(Json(serde_json::json!({
+                                "data": [{"id": "claude-a"}],
+                                "has_more": true,
+                                "last_id": "claude-a"
+                            }))),
+                            (2, Some("claude-a")) => Ok(Json(serde_json::json!({
+                                "data": [{}],
+                                "has_more": false
+                            }))),
+                            _ => Err(StatusCode::BAD_REQUEST),
+                        }
+                    },
+                ),
+            );
+            let (addr, server) = spawn_stub_server(app).await;
+            let proxy =
+                external_spec_worker(&format!("http://{addr}"), "anthropic", "declared", None);
+            let registry = WorkerRegistry::new();
+            registry.register(Arc::clone(&proxy)).expect("register");
+            let logs = every_line();
+
+            let result = refresh_worker_models(&registry, &proxy, None).await;
+            server.abort();
+            assert!(result.is_err(), "page {malformed_page}");
+            assert!(
+                logs.contain("unreadable entries"),
+                "page {malformed_page}: missing unreadable entries warning"
+            );
+            assert_eq!(
+                logs.contain("claude-a"),
+                expect_cursor,
+                "page {malformed_page}: warning cursor mismatch"
+            );
+        }
     }
 
     #[cfg(feature = "provider-openai")]
