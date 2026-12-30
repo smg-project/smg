@@ -40,7 +40,7 @@ use crate::{
     },
     workflow::{
         job_queue::{add_worker_in_flight, cancel_registration},
-        steps::local::workers_owned_by_id,
+        steps::local::owned_by_id,
         Job, JobQueue, WorkerRegistrationMode,
     },
 };
@@ -827,6 +827,7 @@ impl WorkerService {
             .submit(job)
             .await
             .map_err(|e| WorkerServiceError::QueueSubmitFailed { message: e })?;
+        job_queue.clear_status(worker_id.as_str(), "UpdateWorker");
 
         Ok(UpdateWorkerResult { worker_id, url })
     }
@@ -882,12 +883,11 @@ impl WorkerService {
             let worker_url = worker.url().to_string();
             let mut worker_info = worker_to_info(&worker);
             worker_info.id = worker_id.as_str().to_string();
-            let url_s = job_queue
+            let u = job_queue
                 .get_status(&worker_url)
                 .filter(|s| s.job_type != "UpdateWorker");
-            if let Some(status) = job_queue.get_status(worker_id.as_str()).or(url_s) {
-                worker_info.job_status = Some(status);
-            }
+            let i = job_queue.get_status(worker_id.as_str());
+            worker_info.job_status = [i, u].into_iter().flatten().max_by_key(|s| s.timestamp);
             return Ok(GetWorkerResponse(worker_info));
         }
 
@@ -923,7 +923,7 @@ impl WorkerService {
         // The read of the group's id answers with the least ready rank, so a client polling it
         // reads healthy once every rank is.
         let group = url.and_then(|url| {
-            workers_owned_by_id(&self.worker_registry, &worker_id, &url)
+            owned_by_id(&self.worker_registry, &worker_id, &url)
                 .iter()
                 .map(worker_to_info)
                 .min_by_key(|rank| rank.is_healthy)
@@ -1007,6 +1007,7 @@ impl WorkerService {
             .submit_or_defer(job)
             .await
             .map_err(|message| WorkerServiceError::QueueSubmitFailed { message })?;
+        job_queue.clear_status(worker_id.as_str(), "UpdateWorker");
 
         Ok(DeleteWorkerResult { worker_id, url })
     }
@@ -1022,7 +1023,7 @@ impl WorkerService {
         };
         check_worker_key(url, None, !key.is_empty())
             .and_then(|()| {
-                workers_owned_by_id(&self.worker_registry, id, url)
+                owned_by_id(&self.worker_registry, id, url)
                     .iter()
                     .try_for_each(|worker| {
                         BasicWorkerBuilder::check_replacement_key(worker.as_ref(), key)
@@ -1045,13 +1046,7 @@ impl WorkerService {
             .ok_or_else(|| WorkerServiceError::NotFound {
                 worker_id: worker_id_raw.to_string(),
             })?;
-        let reg = &self.worker_registry;
-        let worker = reg.get(&worker_id);
-        if worker.is_none() && reg.get_id_by_url_or_reservation(&url).as_ref() != Some(&worker_id) {
-            return Err(WorkerServiceError::NotFound {
-                worker_id: worker_id_raw.to_string(),
-            });
-        }
+        let worker = self.worker_registry.get(&worker_id);
         // Decided before the body is validated, as for a PUT, so reserved labels sent to a
         // discovered worker are told where to make the change.
         if let (Some(_), Some(worker)) = (&update.labels, &worker) {
@@ -1078,6 +1073,15 @@ impl WorkerService {
                 .await
                 .map_err(|e| WorkerServiceError::QueueSubmitFailed { message: e })?;
         } else {
+            let r = &self.worker_registry;
+            let busy =
+                add_worker_in_flight(job_queue, &url) || job_queue.has_registration_in_flight(&url);
+            let live = busy && r.get_id_by_url_or_reservation(&url).as_ref() == Some(&worker_id);
+            if !live && owned_by_id(r, &worker_id, &url).is_empty() {
+                return Err(WorkerServiceError::NotFound {
+                    worker_id: worker_id_raw.to_string(),
+                });
+            }
             // An update job for a registration in flight would overwrite its queue entry and the
             // claim that keeps a second POST off the id; check and claim are one entry operation.
             let admitted = job_queue

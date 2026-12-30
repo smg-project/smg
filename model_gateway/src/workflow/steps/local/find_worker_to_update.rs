@@ -14,19 +14,16 @@ use crate::{
     workflow::data::{require_app_context, WorkerUpdateWorkflowData},
 };
 
-pub(crate) fn workers_owned_by_id(
-    r: &WorkerRegistry,
-    id: &WorkerId,
-    url: &str,
-) -> Vec<Arc<dyn Worker>> {
+pub(crate) fn owned_by_id(r: &WorkerRegistry, id: &WorkerId, url: &str) -> Vec<Arc<dyn Worker>> {
     use smg_worker::identity::basic::BasicWorker;
     if let Some(worker) = r.get(id) {
         return vec![worker];
     }
+    let mut workers = find_workers_by_url(r, url);
+    // Read after the ranks: once the id is given back, they are another registration's.
     if r.get_id_by_url_or_reservation(url).as_ref() != Some(id) {
         return Vec::new();
     }
-    let mut workers = find_workers_by_url(r, url);
     workers.retain(|w| {
         let spec = &w.metadata().spec;
         let Some(base) = spec.dp_base_url.as_deref().filter(|_| spec.url_is_ranked()) else {
@@ -64,7 +61,7 @@ impl StepExecutor<WorkerUpdateWorkflowData> for FindWorkerToUpdateStep {
         let reg = &app_context.worker_registry;
         let target = context.data.target_worker_id.as_deref();
         let workers_to_update = match target {
-            Some(id) => workers_owned_by_id(reg, &WorkerId::from_string(id.to_owned()), worker_url),
+            Some(id) => owned_by_id(reg, &WorkerId::from_string(id.to_owned()), worker_url),
             None => find_workers_by_url(reg, worker_url),
         };
 

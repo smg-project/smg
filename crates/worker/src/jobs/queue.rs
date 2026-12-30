@@ -858,6 +858,10 @@ impl<H: JobHost> JobQueue<H> {
         self.status_map.get(worker_url).map(|entry| entry.clone())
     }
 
+    pub fn clear_status(&self, key: &str, job_type: &'static str) {
+        Self::record_own_status(&self.status_map, key, job_type, None, None);
+    }
+
     /// Gets the host if it is still alive.
     pub fn host(&self) -> Option<Arc<H>> {
         self.host.upgrade()
@@ -1045,9 +1049,9 @@ impl<H: JobHost> JobQueue<H> {
         stood
     }
 
-    fn note_key(map: &DashMap<String, JobStatus>, job: &H::Job, make: fn(&str, &str) -> JobStatus) {
-        if let Some(k) = job.status_key() {
-            map.insert(k.to_string(), make(job.job_type(), job.key()));
+    fn note_key(m: &DashMap<String, JobStatus>, j: &H::Job, f: fn(&str, &str) -> JobStatus) {
+        if let Some(k) = j.status_key() {
+            Self::record_own_status(m, k, j.job_type(), Some(f(j.job_type(), j.key())), None);
         }
     }
 
@@ -1078,7 +1082,7 @@ impl<H: JobHost> JobQueue<H> {
                 let on_url = status_key.is_none().then(|| failed.clone());
                 Self::record_own_status(status_map, worker_url, job_type, on_url, reg_guard);
                 if let Some(k) = status_key {
-                    status_map.insert(k.to_string(), failed);
+                    Self::record_own_status(status_map, k, job_type, Some(failed), None);
                 }
                 warn!(
                     "Failed job: type={}, worker={}, error={}",
