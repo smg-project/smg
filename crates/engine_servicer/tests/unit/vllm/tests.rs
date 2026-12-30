@@ -5249,8 +5249,19 @@ async fn stop_exports_the_last_span() {
         }
     }
 
-    // The collector speaks gRPC only.
-    if std::env::var(OTEL_EXPORTER_OTLP_TRACES_PROTOCOL).as_deref() == Ok("http/protobuf") {
+    // The collector speaks gRPC only: unless the shell pins gRPC, a process of its own does.
+    if std::env::var(OTEL_EXPORTER_OTLP_TRACES_PROTOCOL).as_deref() != Ok("grpc") {
+        let this = std::env::current_exe().expect("this executable");
+        let child = std::process::Command::new(this)
+            .args(["--exact", "vllm::tests::stop_exports_the_last_span"])
+            .env(OTEL_EXPORTER_OTLP_TRACES_PROTOCOL, "grpc")
+            .output()
+            .expect("the run over gRPC");
+        let said = String::from_utf8_lossy(&child.stdout);
+        assert!(
+            child.status.success() && said.contains("1 passed"),
+            "{said}"
+        );
         return;
     }
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
