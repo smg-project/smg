@@ -1026,8 +1026,7 @@ fn a_replaced_worker_is_held_under_the_ids_the_registry_knows() {
     let dropped = |left: Left| -> Vec<String> {
         assert!(left.addresses.is_empty());
         let mut keys = Vec::new();
-        let everywhere = |key: &str, kept: &[_]| kept.is_empty().then(|| key.to_owned());
-        trees.forget_dropped(&left, |key, _, kept| keys.extend(everywhere(key, kept)));
+        trees.forget_dropped(&left, |key, _| keys.push(key.to_owned()));
         keys
     };
     let aliased = BasicWorkerBuilder::new(A).model(ModelCard::new("n").with_alias(MODEL));
@@ -1050,19 +1049,21 @@ fn a_replaced_worker_is_held_under_the_ids_the_registry_knows() {
     assert_eq!(dropped(left), [""; 0], "one key for both ids");
 }
 
-/// `""` and `unknown` share a key, and each finds its stores by its own lifetime. A reload gives
-/// `unknown` new stores between the purge's read of the document and its walk.
+/// `""` and `unknown` share a key, which is the kept model's to the trees. Each finds its stores by
+/// its own lifetime, and a reload gives `unknown` the stores that another model made, while the
+/// purge runs.
 #[test]
-fn a_replaced_worker_leaves_the_stores_of_the_id_it_dropped() {
+fn a_replaced_worker_keeps_a_key_that_a_model_it_kept_shares() {
     let mut stated = document(1_000_000, 3_600);
     let lasting = |ttl_s| IndexSpec {
         ttl_s: Some(ttl_s),
         ..stated.index["*"].clone()
     };
     let (unknown, reloaded) = (lasting(60), lasting(120));
+    stated.index.insert(UNKNOWN_MODEL_ID.to_owned(), unknown);
+    stated.index.insert(MODEL.to_owned(), reloaded.clone());
     let mut later = stated.clone();
     later.index.insert(UNKNOWN_MODEL_ID.to_owned(), reloaded);
-    stated.index.insert(UNKNOWN_MODEL_ID.to_owned(), unknown);
     let trees = Arc::new(owner(stated.clone()));
     let sent_to_both = |trees: &LentTrees, model: &str| {
         sent(trees, model, &[A, B]);
@@ -1070,10 +1071,10 @@ fn a_replaced_worker_leaves_the_stores_of_the_id_it_dropped() {
             placed(&trees.placement_map(model), 1, worker, Instant::now());
         }
     };
-    for model in ["", UNKNOWN_MODEL_ID] {
+    for model in ["", UNKNOWN_MODEL_ID, MODEL] {
         sent_to_both(&trees, model);
     }
-    // The purge asks for the key of the empty id behind its read of the document.
+    // The purge asks for the key of the empty id while it runs.
     let reloads = Arc::clone(&trees);
     *trees.host.ahead.0.lock() = Some(Box::new(move || {
         reloads.follow(later);
@@ -1082,14 +1083,15 @@ fn a_replaced_worker_leaves_the_stores_of_the_id_it_dropped() {
     let regular = |models: &[&str]| serving(WorkerType::Regular, models);
     let both = regular(&[UNKNOWN_MODEL_ID, ""]);
     trees.forget_the_removed(&replaced(both, regular(&[UNKNOWN_MODEL_ID])));
-    assert!(holds(&trees, "", &[B]), "the stores of the id it dropped");
-    let kept = "those of the id it kept";
-    assert!(
-        holds(&trees, UNKNOWN_MODEL_ID, &[A, B]),
-        "{kept}, after the reload"
+    let models = [UNKNOWN_MODEL_ID, ""];
+    let kept = models.map(|model| holds(&trees, model, &[A, B]));
+    assert_eq!(
+        kept, [true; 2],
+        "the trees of the shared key, after the reload"
     );
-    assert_eq!(held(&trees.placement_map(""), 1), [B]);
-    assert_eq!(held(&trees.placement_map(UNKNOWN_MODEL_ID), 1), [A, B]);
+    let kept = models.map(|model| held(&trees.placement_map(model), 1));
+    assert_eq!(kept, [[A, B]; 2], "its placements");
+    let kept = "those of the id it kept";
     trees.follow(stated);
     assert!(
         holds(&trees, UNKNOWN_MODEL_ID, &[A, B]),
@@ -1098,7 +1100,8 @@ fn a_replaced_worker_leaves_the_stores_of_the_id_it_dropped() {
     assert_eq!(held(&trees.placement_map(UNKNOWN_MODEL_ID), 1), [A, B]);
 }
 
-/// A label can go before the purge runs, and its store waits for the label to come back.
+/// A label can go before the purge runs, and its store waits for the label to come back. A request
+/// makes the model's store under the document in force while the purge works through another key.
 #[test]
 fn a_replaced_worker_leaves_the_store_of_a_label_gone_before_the_purge() {
     let plain = document(1_000_000, 3_600);
@@ -1108,16 +1111,31 @@ fn a_replaced_worker_leaves_the_store_of_a_label_gone_before_the_purge() {
         ..plain.index["*"].clone()
     };
     labeled.index.insert(MODEL.to_owned(), entry);
-    let trees = owner(labeled.clone());
-    sent(&trees, MODEL, &[A, B]);
-    for worker in [A, B] {
-        placed(&trees.placement_map(MODEL), 1, worker, Instant::now());
-    }
+    let trees = Arc::new(owner(labeled.clone()));
+    let sent_to_both = |trees: &LentTrees| {
+        sent(trees, MODEL, &[A, B]);
+        for worker in [A, B] {
+            placed(&trees.placement_map(MODEL), 1, worker, Instant::now());
+        }
+    };
+    sent_to_both(&trees);
     trees.follow(plain);
-    let regular = |models: &[&str]| serving(WorkerType::Regular, models);
-    trees.forget_the_removed(&replaced(regular(&[MODEL]), regular(&["n"])));
+    // The purge asks for the key of the empty id ahead of the model's turn.
+    let late = Arc::clone(&trees);
+    *trees.host.ahead.0.lock() = Some(Box::new(move || sent_to_both(&late)));
+    let (old, new) = ([String::new(), MODEL.to_owned()], ["n".to_owned()]);
+    let left = Left {
+        replaced: vec![(A.into(), Arc::from(old), Arc::from(new))],
+        ..Left::default()
+    };
+    trees.forget_the_removed(&left);
+    assert!(
+        holds(&trees, MODEL, &[B]),
+        "the store made while the purge ran"
+    );
+    assert_eq!(held(&trees.placement_map(MODEL), 1), [B]);
     trees.follow(labeled);
-    assert!(holds(&trees, MODEL, &[B]));
+    assert!(holds(&trees, MODEL, &[B]), "the labeled store");
     assert_eq!(held(&trees.placement_map(MODEL), 1), [B]);
 }
 
@@ -1137,7 +1155,7 @@ fn a_reload_beside_the_purge_drops_no_model_the_worker_kept() {
         ..Left::default()
     };
     let mut keys = Vec::new();
-    trees.forget_dropped(&left, |key, _, _| {
+    trees.forget_dropped(&left, |key, _| {
         trees.follow(moved.clone());
         keys.push(key.to_owned());
     });

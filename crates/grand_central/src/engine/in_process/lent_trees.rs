@@ -651,17 +651,15 @@ impl<H: TreeHost> LentTrees<H> {
         self.forget_the_removed(&left);
     }
 
-    /// Hands `forget` each key that a replaced worker left, with the worker and the entries of the
-    /// models it kept under that key, all read off one document: it stays in the stores they pick.
-    fn forget_dropped(&self, left: &Left, mut forget: impl FnMut(&str, &[TenantId], &[IndexSpec])) {
-        let document = self.in_force.lock().document.clone();
-        let entry = |model: &String| document.index_for(model).map(|(_, entry)| entry.clone());
+    /// Hands `forget` each key that a replaced worker left, with the worker. A key that a model it
+    /// kept shares is that model's to the trees, and stays.
+    fn forget_dropped(&self, left: &Left, mut forget: impl FnMut(&str, &[TenantId])) {
         for (worker, held, holds) in &left.replaced {
             for model in held.iter().filter(|model| !holds.contains(model)) {
                 let key = self.key_of(model);
-                let kept = holds.iter().filter(|model| self.key_of(model) == key);
-                let kept: Vec<_> = kept.map(|model| entry(model).unwrap_or_default()).collect();
-                forget(key, std::slice::from_ref(worker), &kept);
+                if !holds.iter().any(|model| self.key_of(model) == key) {
+                    forget(key, std::slice::from_ref(worker));
+                }
             }
         }
     }
@@ -674,26 +672,23 @@ impl<H: TreeHost> LentTrees<H> {
         }
         // The stores are copied out and the lock let go first: a purge walks a
         // tree up to three times a worker, and a table's build asks under this lock.
-        let sized = |s: &SizedTrees| ((s.max_size, s.ttl_s, s.sweep_s), s.maps());
-        let stores: Vec<_> = self.stores.lock().iter().map(sized).collect();
-        let timed = |s: &TimedPlacements| ((s.ttl_s, s.sweep_s), Arc::clone(&s.maps));
-        let placed: Vec<_> = self.placements.lock().iter().map(timed).collect();
+        let stores: Vec<_> = self.stores.lock().iter().map(SizedTrees::maps).collect();
         let maps = || {
             stores
                 .iter()
-                .flat_map(|(_, (trees, sides))| each_map(trees, sides))
+                .flat_map(|(trees, sides)| each_map(trees, sides))
         };
-        // In every store copied above, before the document is read: a label can go before this runs
-        // and its store is kept, and one that a reload makes later holds only newer entries.
-        self.forget_dropped(left, |key, workers, kept| {
-            let numbers = |e: &IndexSpec| (e.max_size, e.ttl_seconds(), e.sweep_s);
-            let kept: Vec<_> = kept.iter().map(numbers).collect();
-            for (_, (trees, sides)) in stores.iter().filter(|(at, _)| !kept.contains(at)) {
+        // In every store that exists at the key's turn: a label can go before this runs, and its
+        // store is kept.
+        self.forget_dropped(left, |key, workers| {
+            let found: Vec<_> = self.stores.lock().iter().map(SizedTrees::maps).collect();
+            for (trees, sides) in &found {
                 each_map(trees, sides).for_each(|map| map.remove_tenants_from_model(key, workers));
             }
-            let timed = |at: &(u32, u32)| kept.iter().any(|k| (k.1, k.2) == *at);
+            let timed = |s: &TimedPlacements| Arc::clone(&s.maps);
+            let found: Vec<_> = self.placements.lock().iter().map(timed).collect();
             let workers: HashSet<_> = workers.iter().map(ToString::to_string).collect();
-            for (_, maps) in placed.iter().filter(|(at, _)| !timed(at)) {
+            for maps in &found {
                 maps.remove_workers_from_model(key, &workers);
             }
         });
