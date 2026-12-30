@@ -1,6 +1,6 @@
 use std::{any::Any, sync::Arc};
 
-use dashmap::DashMap;
+use dashmap::{mapref::entry::Entry, DashMap};
 use rustc_hash::FxBuildHasher;
 use thiserror::Error;
 use tokio::sync::Mutex;
@@ -61,10 +61,13 @@ pub struct TokenizerEntry {
 pub struct TokenizerRegistry {
     /// Loaded tokenizers by UUID
     tokenizers: DashMap<String, TokenizerEntry, FxBuildHasher>,
-    /// Secondary index: every published name maps to `(id, meta)` matching `tokenizers[id]`,
-    /// with its complete bundle attached before publication and evicted on every removal or clear.
+    /// Every `(id, meta)` in `name_to_id` has a live `tokenizers[id]` entry, `name_to_id` is
+    /// written last (under `publish_lock` and its shard write lock) and removed first, and
+    /// `get_meta_or_entry` returns an entry only while `name_to_id` publishes its ID.
     name_to_id: DashMap<String, (String, Option<Meta>), FxBuildHasher>,
     loading_locks: DashMap<String, Arc<Mutex<()>>>,
+    /// Writer-only mutex serializing final publication (`load_with_meta`, `register`) with `clear`.
+    publish_lock: std::sync::Mutex<()>,
 }
 
 /// Removes the loading lock entry only when no other load holds the lock; declared before the mutex
@@ -87,6 +90,7 @@ impl TokenizerRegistry {
             tokenizers: DashMap::with_hasher(FxBuildHasher),
             name_to_id: DashMap::with_hasher(FxBuildHasher),
             loading_locks: DashMap::new(),
+            publish_lock: std::sync::Mutex::new(()),
         }
     }
 
@@ -169,10 +173,22 @@ impl TokenizerRegistry {
             tokenizer,
         };
 
-        // Store the entry first, then publish its name and complete bundle together.
-        self.tokenizers.insert(id.to_string(), entry);
-        self.name_to_id
-            .insert(name.to_string(), (id.to_string(), meta));
+        // Serialize final publication against `clear` and hold `name_to_id`'s shard write lock
+        // across both writes so `name_to_id` never references a missing or overwritten UUID.
+        {
+            let _publish = self.publish_lock.lock().unwrap_or_else(|e| e.into_inner());
+            match self.name_to_id.entry(name.to_string()) {
+                Entry::Occupied(existing) => {
+                    return Ok(LoadOutcome::AlreadyExists {
+                        id: existing.get().0.clone(),
+                    });
+                }
+                Entry::Vacant(vacant) => {
+                    self.tokenizers.insert(id.to_string(), entry);
+                    vacant.insert((id.to_string(), meta));
+                }
+            }
+        }
 
         info!(
             "Successfully registered tokenizer '{}' with id: {}",
@@ -190,8 +206,7 @@ impl TokenizerRegistry {
         source: &str,
         tokenizer: Arc<dyn Tokenizer>,
     ) -> Option<String> {
-        use dashmap::mapref::entry::Entry;
-
+        let _publish = self.publish_lock.lock().unwrap_or_else(|e| e.into_inner());
         match self.name_to_id.entry(name.to_string()) {
             Entry::Occupied(_) => {
                 debug!(
@@ -238,12 +253,11 @@ impl TokenizerRegistry {
                 .or_else(|| self.tokenizers.get(&s.0).map(|e| Err(e.clone())));
         }
         let e = self.tokenizers.get(key)?.clone();
-        let m = self
-            .name_to_id
-            .get(&e.name)
-            .filter(|s| s.0 == e.id)
-            .and_then(|s| cast(&s.1));
-        Some(m.ok_or(e))
+        let s = self.name_to_id.get(&e.name)?;
+        if s.0 != e.id {
+            return None;
+        }
+        Some(cast(&s.1).ok_or(e))
     }
 
     /// Get a tokenizer, trying the name first, then the ID
@@ -339,8 +353,9 @@ impl TokenizerRegistry {
     }
 
     pub fn clear(&self) {
-        self.tokenizers.clear();
+        let _publish = self.publish_lock.lock().unwrap_or_else(|e| e.into_inner());
         self.name_to_id.clear();
+        self.tokenizers.clear();
         self.loading_locks.clear();
     }
 }
@@ -1029,6 +1044,186 @@ mod tests {
             assert!(registry.get_meta_or_entry::<Bundle>("m").is_none());
             assert!(registry.get_meta_or_entry::<Bundle>(id).is_none());
             assert!(w.upgrade().is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn uuid_meta_lookup_returns_none_when_unpublished_or_removed() {
+        #[derive(Debug, PartialEq, Eq)]
+        struct Bundle(&'static str);
+
+        let registry = TokenizerRegistry::new();
+        let tok_a = Arc::new(MockTokenizer::default()) as Arc<dyn Tokenizer>;
+
+        // Pre-publication state (between tokenizers.insert and name_to_id.insert): must return None.
+        registry.tokenizers.insert(
+            "id-pre".to_string(),
+            super::TokenizerEntry {
+                id: "id-pre".to_string(),
+                name: "m-pre".to_string(),
+                source: "/src".to_string(),
+                tokenizer: Arc::clone(&tok_a),
+            },
+        );
+        assert!(registry.get_meta_or_entry::<Bundle>("id-pre").is_none());
+
+        // Mid-removal state (name_to_id removed before tokenizers.remove): must return None.
+        let meta: super::Meta = Arc::new(Bundle("a"));
+        registry
+            .load_with_meta("id-a", "m", "/src", || async move {
+                Ok((Arc::clone(&tok_a), Some(meta)))
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            registry
+                .get_meta_or_entry::<Bundle>("id-a")
+                .unwrap()
+                .ok()
+                .unwrap()
+                .0,
+            "a"
+        );
+        registry.name_to_id.remove("m").unwrap();
+        assert!(registry.get_meta_or_entry::<Bundle>("id-a").is_none());
+
+        // Superseded entry (name_to_id maps "m" to "id-b" while "id-a" stays in tokenizers): None.
+        let meta_b: super::Meta = Arc::new(Bundle("b"));
+        registry
+            .load_with_meta("id-b", "m", "/src-b", || async move {
+                Ok((
+                    Arc::new(MockTokenizer::default()) as Arc<dyn Tokenizer>,
+                    Some(meta_b),
+                ))
+            })
+            .await
+            .unwrap();
+        assert!(registry.get_meta_or_entry::<Bundle>("id-a").is_none());
+        assert_eq!(
+            registry
+                .get_meta_or_entry::<Bundle>("id-b")
+                .unwrap()
+                .ok()
+                .unwrap()
+                .0,
+            "b"
+        );
+
+        // Published entry without metadata (direct load) still returns Err(entry).
+        registry
+            .load("id-bare", "m-bare", "/src-bare", || async {
+                Ok(Arc::new(MockTokenizer::default()) as Arc<dyn Tokenizer>)
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            registry.get_meta_or_entry::<Bundle>("id-bare"),
+            Some(Err(entry)) if entry.id == "id-bare"
+        ));
+    }
+
+    #[tokio::test]
+    async fn load_with_meta_and_clear_keep_both_indexes_in_agreement() {
+        use std::sync::Barrier;
+
+        use tokio::sync::Notify;
+
+        #[derive(Debug, PartialEq, Eq)]
+        struct Bundle(&'static str);
+
+        // Case 1: clear() mid-load lets a second load win; the first must not overwrite or orphan.
+        let registry = Arc::new(TokenizerRegistry::new());
+        let entered1 = Arc::new(Notify::new());
+        let proceed1 = Arc::new(Notify::new());
+        let entered1_in = Arc::clone(&entered1);
+        let proceed1_in = Arc::clone(&proceed1);
+        let reg1 = Arc::clone(&registry);
+        let load1 = tokio::spawn(async move {
+            let m: super::Meta = Arc::new(Bundle("v1"));
+            reg1.load_with_meta("id-1", "m", "/src1", || async move {
+                entered1_in.notify_one();
+                proceed1_in.notified().await;
+                Ok((
+                    Arc::new(MockTokenizer::default()) as Arc<dyn Tokenizer>,
+                    Some(m),
+                ))
+            })
+            .await
+            .unwrap()
+        });
+        tokio::time::timeout(Duration::from_secs(5), entered1.notified())
+            .await
+            .expect("load1 entered");
+        registry.clear();
+        let m2: super::Meta = Arc::new(Bundle("v2"));
+        registry
+            .load_with_meta("id-2", "m", "/src2", || async move {
+                Ok((
+                    Arc::new(MockTokenizer::default()) as Arc<dyn Tokenizer>,
+                    Some(m2),
+                ))
+            })
+            .await
+            .unwrap();
+        proceed1.notify_one();
+        let outcome1 = tokio::time::timeout(Duration::from_secs(5), load1)
+            .await
+            .expect("load1 finished")
+            .unwrap();
+        assert!(!outcome1.is_newly_loaded());
+        assert_eq!(outcome1.id(), "id-2");
+        assert_eq!(registry.len(), 1);
+        assert!(!registry.contains_id("id-1"));
+        assert_eq!(registry.get_by_name("m").unwrap().id, "id-2");
+        assert_eq!(
+            registry
+                .get_meta_or_entry::<Bundle>("m")
+                .unwrap()
+                .ok()
+                .unwrap()
+                .0,
+            "v2"
+        );
+
+        // Case 2: barrier-synchronized load_with_meta vs clear() never leaves an orphan bundle.
+        for i in 0..64 {
+            let reg = Arc::new(TokenizerRegistry::new());
+            let gate = Arc::new(Barrier::new(2));
+            let reg_a = Arc::clone(&reg);
+            let gate_a = Arc::clone(&gate);
+            let id = format!("id-{i}");
+            let id_a = id.clone();
+            let loader = tokio::task::spawn_blocking(move || {
+                let rt = tokio::runtime::Handle::current();
+                let m: super::Meta = Arc::new(Bundle("race"));
+                rt.block_on(reg_a.load_with_meta(&id_a, "m", "/src", || async move {
+                    gate_a.wait();
+                    Ok((
+                        Arc::new(MockTokenizer::default()) as Arc<dyn Tokenizer>,
+                        Some(m),
+                    ))
+                }))
+                .unwrap()
+            });
+            let reg_b = Arc::clone(&reg);
+            let gate_b = Arc::clone(&gate);
+            let clearer = tokio::task::spawn_blocking(move || {
+                gate_b.wait();
+                reg_b.clear();
+            });
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loader.await.unwrap();
+                clearer.await.unwrap();
+            })
+            .await
+            .expect("race iteration finished");
+            let has_meta = reg.get_meta_or_entry::<Bundle>("m").is_some();
+            let has_entry = reg.get_by_name("m").is_some();
+            assert_eq!(
+                has_meta, has_entry,
+                "name_to_id and tokenizers disagreed after load vs clear (iteration {i})"
+            );
+            assert_eq!(has_entry, reg.contains_id(&id));
         }
     }
 }

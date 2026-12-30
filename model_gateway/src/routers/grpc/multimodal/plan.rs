@@ -356,7 +356,7 @@ pub(crate) async fn prepare_placeholder_tokens(
     components: &MultimodalComponents,
     tokenizer_id: &str,
     tokenizer_source: &str,
-    config_policy: Option<Option<&RegisteredConfigSource>>,
+    config_policy: Option<&RegisteredConfigSource>,
     engine_limits: &HashMap<Modality, EngineItemLimit>,
     reads_format: impl Fn(EncoderInputFormat) -> bool,
 ) -> Result<(PlaceholderTokens, Arc<MultimodalModelConfig>)> {
@@ -436,16 +436,15 @@ async fn prepare_placeholder_tokens_with_env(
     components: &MultimodalComponents,
     tokenizer_id: &str,
     tokenizer_source: &str,
-    config_policy: Option<Option<&RegisteredConfigSource>>,
+    config_policy: Option<&RegisteredConfigSource>,
     engine_limits: &HashMap<Modality, EngineItemLimit>,
     reads_format: impl Fn(EncoderInputFormat) -> bool,
     env_override: impl Fn(Modality) -> Option<usize>,
 ) -> Result<(PlaceholderTokens, Arc<MultimodalModelConfig>)> {
     anyhow::ensure!(!plan.is_empty(), "multimodal media plan is empty");
-    let reg = &components.config_registry;
-    let p = config_policy.map_or_else(|| reg.policy_for(tokenizer_id), |o| o.cloned());
-    let model_config = reg
-        .get_or_load_for_policy(tokenizer_id, tokenizer_source, p.as_ref())
+    let model_config = components
+        .config_registry
+        .get_or_load_for_policy(tokenizer_id, tokenizer_source, config_policy)
         .await?;
     let registry_tokenizer = RegistryTokenizer(tokenizer);
     let metadata = ModelMetadata {
