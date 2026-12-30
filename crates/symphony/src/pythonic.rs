@@ -1556,7 +1556,7 @@ mod tests {
 
     #[test]
     fn a_member_the_stream_end_cuts_leaves_as_the_calls_own_fragment_and_nothing_as_content() {
-        let cases: [(Dialect, &str, &str, &[&str]); 67] = [
+        let cases: [(Dialect, &str, &str, &[&str]); 68] = [
             (
                 Dialect::OLMO3,
                 "get_weather(city=\"Par",
@@ -1920,6 +1920,12 @@ mod tests {
                 Dialect::LFM2_5_QUOTED,
                 "[get_weather(city='abc\\uD83D\\uD8",
                 r#"{"city": "abc\\uD83D\\uD8"#,
+                &[],
+            ),
+            (
+                Dialect::LFM2_5_QUOTED,
+                "[get_weather(city='abc\\uD7FF\\uDC",
+                r#"{"city": "abc\\uD7FF\\uDC"#,
                 &[],
             ),
             (
